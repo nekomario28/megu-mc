@@ -8,7 +8,216 @@ pub(crate) use crate::ber_vanilla_parity::creeper_swell_scale;
 use crate::ber_vanilla_parity::{
     creeper_swelling, creeper_tick_swell, creeper_white_overlay_progress, PI,
 };
-use crate::entity_rig::HumanoidModelPose;
+use crate::entity_rig::{entity_eye_height, EntityRigPose, EntityRigSpec, HumanoidModelPose, PRIMED_TNT_FLASH_TINT};
+use crate::model_baker::BakedModelQuad;
+use crate::vanilla_plus_3d::{ExtrudedMesh, ExtrudedQuad};
+
+/// Cardinal `BedBlock.FACING` for a sleeping entity's bed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BedDirection {
+    North,
+    South,
+    East,
+    West,
+}
+
+impl BedDirection {
+    /// `Direction.get2DDataValue()` order: south 0, west 1, north 2, east 3.
+    pub fn from_two_d_data_value(value: u8) -> Option<Self> {
+        Some(match value {
+            0 => Self::South,
+            1 => Self::West,
+            2 => Self::North,
+            3 => Self::East,
+            _ => return None,
+        })
+    }
+
+    /// Parse the block-state `facing` property token.
+    pub fn from_facing_name(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("north") {
+            Some(Self::North)
+        } else if name.eq_ignore_ascii_case("south") {
+            Some(Self::South)
+        } else if name.eq_ignore_ascii_case("east") {
+            Some(Self::East)
+        } else if name.eq_ignore_ascii_case("west") {
+            Some(Self::West)
+        } else {
+            None
+        }
+    }
+
+    pub fn step_x(self) -> f32 {
+        match self {
+            Self::East => 1.0,
+            Self::West => -1.0,
+            Self::North | Self::South => 0.0,
+        }
+    }
+
+    pub fn step_z(self) -> f32 {
+        match self {
+            Self::South => 1.0,
+            Self::North => -1.0,
+            Self::East | Self::West => 0.0,
+        }
+    }
+
+    /// `LivingEntityRenderer.sleepDirectionToRotation`.
+    pub fn sleep_direction_to_rotation_deg(self) -> f32 {
+        match self {
+            Self::South => 90.0,
+            Self::West => 0.0,
+            Self::North => 270.0,
+            Self::East => 180.0,
+        }
+    }
+}
+
+fn rotation_y_deg(deg: f32) -> [[f32; 3]; 3] {
+    let (s, c) = deg.to_radians().sin_cos();
+    [[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]]
+}
+
+fn rotation_z_deg(deg: f32) -> [[f32; 3]; 3] {
+    let (s, c) = deg.to_radians().sin_cos();
+    [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]
+}
+
+fn multiply_basis(a: [[f32; 3]; 3], b: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
+    let mut out = [[0.0; 3]; 3];
+    for (i, row) in out.iter_mut().enumerate() {
+        for (j, value) in row.iter_mut().enumerate() {
+            *value = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j];
+        }
+    }
+    out
+}
+
+/// `LivingEntityRenderer.setupRotations` sleep branch:
+/// `R_y(sleepDirectionToRotation) * R_z(getFlipDegrees = 90) * R_y(270)`.
+pub fn sleeping_pose_basis(bed: Option<BedDirection>, body_yaw_deg: f32) -> [[f32; 3]; 3] {
+    let yaw = match bed {
+        Some(direction) => direction.sleep_direction_to_rotation_deg(),
+        None => body_yaw_deg,
+    };
+    multiply_basis(
+        rotation_y_deg(yaw),
+        multiply_basis(rotation_z_deg(90.0), rotation_y_deg(270.0)),
+    )
+}
+
+/// `LivingEntityRenderer.render` pre-scale bed translation:
+/// `(-stepX * (eyeHeight - 0.1), 0, -stepZ * (eyeHeight - 0.1))`.
+pub fn sleeping_bed_translation(bed: Option<BedDirection>, eye_height: f32) -> [f32; 3] {
+    let Some(direction) = bed else {
+        return [0.0; 3];
+    };
+    let eye_height = if eye_height.is_finite() {
+        eye_height
+    } else {
+        0.1
+    };
+    let offset = eye_height - 0.1;
+    [-direction.step_x() * offset, 0.0, -direction.step_z() * offset]
+}
+
+/// Apply Vanilla's sleeping render transform to a finished rig mesh.
+pub fn apply_sleeping_rig_pose(mesh: &mut ExtrudedMesh, spec: EntityRigSpec, pose: EntityRigPose) {
+    let bed = pose.base.bed_facing;
+    if !pose.sleeping && bed.is_none() {
+        return;
+    }
+    mesh.affine(sleeping_pose_basis(bed, 0.0), [0.0; 3], [0.0; 3]);
+    if bed.is_some() {
+        if let Some(eye_height) = entity_eye_height(spec.entity_type_id) {
+            mesh.translate(sleeping_bed_translation(bed, eye_height));
+        }
+    }
+}
+
+/// Vanilla entity type ids for the two block-state object renderers.
+pub const FALLING_BLOCK_ENTITY_TYPE_ID: u16 = 40;
+pub const PRIMED_TNT_ENTITY_TYPE_ID: u16 = 106;
+
+/// `FallingBlockRenderer.render`'s `RenderShape.MODEL` gate: only a state with
+/// baked `MODEL` quads reaches the block model tessellator.
+pub fn block_render_shape_is_model(state_name: &str, baked_quad_count: Option<usize>) -> bool {
+    !state_name.is_empty() && baked_quad_count.is_some_and(|count| count > 0)
+}
+
+/// First opaque pure-white texel in an RGBA atlas, as normalized center UV.
+pub fn white_texel_uv(width: u32, height: u32, rgba: &[u8]) -> Option<[f32; 2]> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    for y in 0..height {
+        for x in 0..width {
+            let index = ((y * width + x) * 4) as usize;
+            if rgba.get(index..index + 4).is_some_and(|pixel| {
+                pixel[0] >= 250 && pixel[1] >= 250 && pixel[2] >= 250 && pixel[3] == 255
+            }) {
+                return Some([(x as f32 + 0.5) / width as f32, (y as f32 + 0.5) / height as f32]);
+            }
+        }
+    }
+    None
+}
+
+/// Pack an sRGB byte triple into the entity lane's packed-RGB tint word.
+pub fn packed_block_tint(rgb: [u8; 3]) -> i32 {
+    (1 << 30) | (i32::from(rgb[0]) << 16) | (i32::from(rgb[1]) << 8) | i32::from(rgb[2])
+}
+
+/// Convert baked block-model quads into a block-local `0..=1` entity mesh.
+/// Each quad's sprite rect is resolved through `texture_uv`; missing sprites
+/// fall back to `fallback_texel` with `fallback_rgb` so an unatlassed block is
+/// still visible and its state shape survives. `white_flash` reproduces
+/// `TntRenderer`'s white overlay pass.
+pub fn block_state_mesh_from_baked(
+    quads: &[BakedModelQuad],
+    mut texture_uv: impl FnMut(&str) -> Option<[f32; 4]>,
+    fallback_texel: Option<[f32; 2]>,
+    fallback_rgb: Option<[u8; 3]>,
+    white_flash: bool,
+) -> ExtrudedMesh {
+    let mut mesh = ExtrudedMesh::new();
+    for quad in quads {
+        if !quad.positions.iter().flatten().chain(quad.normal.iter()).all(|v| v.is_finite()) {
+            continue;
+        }
+        let rect = texture_uv(&quad.texture);
+        let mapped = rect.map(|rect| {
+            quad.uv.map(|[u, v]| {
+                [
+                    rect[0] + (u / 16.0) * (rect[2] - rect[0]),
+                    rect[1] + (v / 16.0) * (rect[3] - rect[1]),
+                ]
+            })
+        });
+        let (uv, tint) = if white_flash {
+            let uv = fallback_texel.map_or_else(
+                || mapped.unwrap_or_else(|| quad.uv.map(|[u, v]| [u / 16.0, v / 16.0])),
+                |texel| [[texel[0], texel[1]]; 4],
+            );
+            (uv, PRIMED_TNT_FLASH_TINT)
+        } else if let Some(uv) = mapped {
+            (uv, -1)
+        } else if let (Some(texel), Some(rgb)) = (fallback_texel, fallback_rgb) {
+            ([[texel[0], texel[1]]; 4], packed_block_tint(rgb))
+        } else {
+            (quad.uv.map(|[u, v]| [u / 16.0, v / 16.0]), -1)
+        };
+        mesh.quads.push(ExtrudedQuad {
+            positions: quad.positions,
+            normal: quad.normal,
+            uv,
+            tint_index: tint,
+        });
+    }
+    mesh
+}
 
 /// `AgeableListModel` baby constructor parameters (model pixels / boolean).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -320,4 +529,98 @@ mod tests {
         overlay.tick_death();
         assert!(overlay.hurt_overlay());
     }
+    #[test]
+    fn sleeping_bed_direction_translation_and_rotation_match_vanilla() {
+        assert_eq!(BedDirection::from_two_d_data_value(0), Some(BedDirection::South));
+        assert_eq!(BedDirection::from_facing_name("west"), Some(BedDirection::West));
+        assert_eq!(BedDirection::North.sleep_direction_to_rotation_deg(), 270.0);
+        assert_eq!(BedDirection::East.sleep_direction_to_rotation_deg(), 180.0);
+        // West bed: stepX -1 -> +x * (eyeHeight - 0.1).
+        let translation = sleeping_bed_translation(Some(BedDirection::West), 1.72);
+        assert!((translation[0] - 1.62).abs() < 1e-6);
+        assert_eq!(translation[1], 0.0);
+        assert_eq!(translation[2], 0.0);
+        // North bed: stepZ -1 -> +z * (eyeHeight - 0.1).
+        let north = sleeping_bed_translation(Some(BedDirection::North), 1.62);
+        assert!((north[2] - 1.52).abs() < 1e-6);
+        assert_eq!(sleeping_bed_translation(None, 1.62), [0.0; 3]);
+        // West yaw 0: R_z(90) * R_y(270) maps local up (0,1,0) to a
+        // horizontal axis; apply through the real rig mesh transform.
+        let basis = sleeping_pose_basis(Some(BedDirection::West), 0.0);
+        let up = [
+            basis[0][0] * 0.0 + basis[0][1] * 1.0 + basis[0][2] * 0.0,
+            basis[1][0] * 0.0 + basis[1][1] * 1.0 + basis[1][2] * 0.0,
+            basis[2][0] * 0.0 + basis[2][1] * 1.0 + basis[2][2] * 0.0,
+        ];
+        assert!((up[1]).abs() < 1e-6, "sleeping body must lie horizontally: {up:?}");
+        let spec = crate::entity_rig::classify_entity_rig(124).expect("zombie");
+        let mut pose = EntityRigPose::from(crate::entity_rig::EntityPose::default());
+        pose.sleeping = true;
+        pose.base.bed_facing = Some(BedDirection::South);
+        let mesh = crate::entity_rig::build_entity_rig_mesh_with_pose(spec, pose);
+        assert!(!mesh.quads.is_empty());
+        // North/south beds use opposite yaw axes and remain non-degenerate.
+        let mut transformed = mesh;
+        apply_sleeping_rig_pose(&mut transformed, spec, pose);
+        assert!(!transformed.quads.is_empty());
+        assert!(transformed.quads.iter().all(|q| q.positions.iter().flatten().all(|v| v.is_finite())));
+    }
+
+    #[test]
+    fn white_texel_scan_picks_opaque_white_only() {
+        let rgba = [0, 0, 0, 255, 255, 255, 255, 254, 255, 255, 255, 255, 0, 0, 0, 255];
+        assert_eq!(white_texel_uv(2, 2, &rgba), Some([0.25, 0.75]));
+        assert_eq!(white_texel_uv(0, 2, &rgba), None);
+        assert_eq!(white_texel_uv(1, 1, &[255, 255, 255, 128]), None);
+    }
+
+    #[test]
+    fn falling_block_render_shape_gate_and_baked_quad_mesh() {
+        assert!(block_render_shape_is_model("minecraft:sand", Some(6)));
+        assert!(!block_render_shape_is_model("minecraft:sand", None));
+        assert!(!block_render_shape_is_model("minecraft:air", Some(0)));
+        assert!(!block_render_shape_is_model("", Some(6)));
+        let quad = BakedModelQuad {
+            positions: [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]],
+            normal: [0.0, 0.0, -1.0],
+            texture: std::sync::Arc::from("minecraft:block/sand"),
+            texture_id: 1,
+            uv: [[0.0, 0.0], [16.0, 0.0], [16.0, 16.0], [0.0, 16.0]],
+            cullface: None,
+            tintindex: -1,
+            shade: true,
+        };
+        let mesh = block_state_mesh_from_baked(
+            std::slice::from_ref(&quad),
+            |_| Some([0.25, 0.5, 0.5, 0.75]),
+            Some([0.1, 0.2]),
+            Some([200, 180, 140]),
+            false,
+        );
+        assert_eq!(mesh.quads.len(), 1);
+        assert_eq!(mesh.quads[0].uv[0], [0.25, 0.5]);
+        assert_eq!(mesh.quads[0].uv[2], [0.5, 0.75]);
+        assert_eq!(mesh.quads[0].tint_index, -1);
+        // Missing texture uses the state's map-colour tint and fallback texel.
+        let fallback = block_state_mesh_from_baked(
+            std::slice::from_ref(&quad),
+            |_| None,
+            Some([0.1, 0.2]),
+            Some([200, 180, 140]),
+            false,
+        );
+        assert_eq!(fallback.quads[0].uv[0], [0.1, 0.2]);
+        assert_eq!(fallback.quads[0].tint_index, packed_block_tint([200, 180, 140]));
+        // TNT white flash overrides tint and samples the white texel.
+        let flash = block_state_mesh_from_baked(
+            std::slice::from_ref(&quad),
+            |_| Some([0.25, 0.5, 0.5, 0.75]),
+            Some([0.1, 0.2]),
+            None,
+            true,
+        );
+        assert_eq!(flash.quads[0].tint_index, PRIMED_TNT_FLASH_TINT);
+        assert_eq!(flash.quads[0].uv[0], [0.1, 0.2]);
+    }
+
 }

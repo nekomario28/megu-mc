@@ -9,7 +9,7 @@
 //! `BreakingItemParticle`) so the mesh/staging owners stay small and the
 //! parity arithmetic is unit-testable without a GPU.
 
-use crate::ber_instancing::{BerDyeColor, VanillaParticleKind};
+use crate::ber_instancing::{BerDyeColor, BerSkullKind, VanillaBerFacing, VanillaParticleKind};
 
 pub const TAU: f32 = std::f32::consts::TAU;
 pub const PI: f32 = std::f32::consts::PI;
@@ -469,6 +469,94 @@ impl BannerPatternLayer {
     }
 }
 
+/// `RotationSegment.convertToDegrees`: `SegmentedAnglePrecision(4).toDegrees`.
+pub fn rotation_segment_to_degrees(segment: u8) -> f32 {
+    let angle = f32::from(segment & 0x0f) * 22.5;
+    if angle >= 180.0 {
+        angle - 360.0
+    } else {
+        angle
+    }
+}
+
+/// `RotationSegment.convertToSegment(Direction)`: `get2DDataValue() << 2`.
+pub fn rotation_segment_from_direction(direction: VanillaBerFacing) -> u8 {
+    let data = match direction {
+        VanillaBerFacing::South => 0u8,
+        VanillaBerFacing::West => 1,
+        VanillaBerFacing::North => 2,
+        VanillaBerFacing::East => 3,
+        VanillaBerFacing::Up | VanillaBerFacing::Down => return 0,
+    };
+    data << 2
+}
+
+/// `Direction.getOpposite()` for the horizontal directions.
+pub fn opposite_horizontal_direction(direction: VanillaBerFacing) -> Option<VanillaBerFacing> {
+    Some(match direction {
+        VanillaBerFacing::North => VanillaBerFacing::South,
+        VanillaBerFacing::South => VanillaBerFacing::North,
+        VanillaBerFacing::East => VanillaBerFacing::West,
+        VanillaBerFacing::West => VanillaBerFacing::East,
+        VanillaBerFacing::Up | VanillaBerFacing::Down => return None,
+    })
+}
+
+/// `SkullBlockRenderer.render` yaw: standing `ROTATION` is used as its segment,
+/// a wall skull converts `facing.getOpposite()` to a segment first.
+pub fn skull_yaw_deg(wall: bool, facing_or_rotation: u8) -> Option<f32> {
+    if !wall {
+        return Some(rotation_segment_to_degrees(facing_or_rotation));
+    }
+    let facing = VanillaBerFacing::from_two_d_data_value(i32::from(facing_or_rotation));
+    let opposite = opposite_horizontal_direction(facing)?;
+    Some(rotation_segment_to_degrees(rotation_segment_from_direction(opposite)))
+}
+
+/// `AbstractSkullBlock.getType()` from the skull block's serialized type token.
+pub fn skull_kind_from_type_name(name: &str) -> Option<BerSkullKind> {
+    let name = name.strip_prefix("minecraft:").unwrap_or(name);
+    Some(match name {
+        "player" | "player_head" => BerSkullKind::Player,
+        "skeleton" | "skeleton_skull" => BerSkullKind::Skeleton,
+        "wither_skeleton" | "wither_skeleton_skull" => BerSkullKind::WitherSkeleton,
+        "zombie" | "zombie_head" => BerSkullKind::Zombie,
+        "creeper" | "creeper_head" => BerSkullKind::Creeper,
+        "piglin" | "piglin_head" => BerSkullKind::Piglin,
+        "dragon" | "dragon_head" => BerSkullKind::EnderDragon,
+        _ => return None,
+    })
+}
+
+/// Wall skull facing step `(stepX, stepZ)`, recovered from
+/// `facing.getOpposite().toYRot()` = `yaw_deg`.
+pub fn skull_wall_step(wall: bool, yaw_deg: f32) -> [f32; 2] {
+    if !wall {
+        return [0.0; 2];
+    }
+    let angle = if yaw_deg.is_finite() {
+        yaw_deg.rem_euclid(360.0)
+    } else {
+        0.0
+    };
+    match ((angle / 90.0).round() as i32) & 3 {
+        0 => [0.0, -1.0],
+        1 => [1.0, 0.0],
+        2 => [0.0, 1.0],
+        _ => [-1.0, 0.0],
+    }
+}
+
+/// `SkullBlockRenderer.renderSkull`: `translate(0.5 - stepX*0.25, 0.25,
+/// 0.5 - stepZ*0.25)` for wall skulls, `translate(0.5, 0, 0.5)` standing.
+pub fn skull_wall_translation(wall: bool, yaw_deg: f32) -> [f32; 3] {
+    if !wall {
+        return [0.5, 0.0, 0.5];
+    }
+    let step = skull_wall_step(true, yaw_deg);
+    [0.5 - step[0] * 0.25, 0.25, 0.5 - step[1] * 0.25]
+}
+
 /// Fixed-capacity ordered pattern list (`BannerPatternLayers.layers`, max 16).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BannerPatternSet {
@@ -613,6 +701,39 @@ mod tests {
         let idle = EnchantingBookState::seeded([0, 0, 0]);
         let idle_frame = idle.frame_sample(0.0);
         assert!((idle_frame.bob_y - 0.01).abs() < 1e-6);
+    }
+
+    #[test]
+    fn skull_rotation_segment_lookup_and_wall_placement_match_bytecode() {
+        assert_eq!(rotation_segment_to_degrees(0), 0.0);
+        assert!((rotation_segment_to_degrees(4) - 90.0).abs() < 1e-6);
+        assert!((rotation_segment_to_degrees(8) + 180.0).abs() < 1e-6);
+        assert!((rotation_segment_to_degrees(12) + 90.0).abs() < 1e-6);
+        assert!((rotation_segment_to_degrees(15) + 22.5).abs() < 1e-6);
+        assert_eq!(rotation_segment_from_direction(VanillaBerFacing::North), 8);
+        assert_eq!(rotation_segment_from_direction(VanillaBerFacing::East), 12);
+        assert_eq!(skull_yaw_deg(false, 6), Some(135.0));
+        // Wall north: opposite south has 2D data 0 -> segment 0 -> 0°.
+        assert_eq!(skull_yaw_deg(true, 2), Some(0.0));
+        assert_eq!(skull_yaw_deg(true, 0), Some(-180.0));
+        assert_eq!(skull_yaw_deg(true, 3), Some(90.0));
+        assert_eq!(skull_yaw_deg(true, 1), Some(-90.0));
+        assert_eq!(
+            skull_kind_from_type_name("wither_skeleton"),
+            Some(BerSkullKind::WitherSkeleton)
+        );
+        assert_eq!(skull_kind_from_type_name("dragon"), Some(BerSkullKind::EnderDragon));
+        assert_eq!(skull_kind_from_type_name("unknown"), None);
+        // Wall skull AABB placement matches SkullBlockRenderer.renderSkull.
+        let north = skull_wall_translation(true, 0.0);
+        assert!((north[0] - 0.5).abs() < 1e-6 && (north[1] - 0.25).abs() < 1e-6 && (north[2] - 0.75).abs() < 1e-6);
+        let south = skull_wall_translation(true, -180.0);
+        assert!((south[2] - 0.25).abs() < 1e-6);
+        let east = skull_wall_translation(true, 90.0);
+        assert!((east[0] - 0.25).abs() < 1e-6);
+        let west = skull_wall_translation(true, -90.0);
+        assert!((west[0] - 0.75).abs() < 1e-6);
+        assert_eq!(skull_wall_translation(false, 45.0), [0.5, 0.0, 0.5]);
     }
 
     #[test]

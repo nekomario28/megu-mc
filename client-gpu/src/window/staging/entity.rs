@@ -235,6 +235,8 @@ pub(in crate::window) struct LiveEntityRenderCache {
     /// index into. Owned here — not by the renderer — because the refs borrow
     /// slices of it for the duration of one staging call.
     pub(in crate::window) material_arena: Vec<Vec<crate::renderer::BerMaterialSlot>>,
+    /// Cached white texel `(atlas revision, uv)` for untextured block models.
+    pub(in crate::window) white_texel_uv: Option<(u64, [f32; 2])>,
 }
 
 impl Default for LiveEntityRenderCache {
@@ -271,6 +273,7 @@ impl Default for LiveEntityRenderCache {
             ber_refs: Vec::new(),
             animated_ber_refs: Vec::new(),
             material_arena: Vec::new(),
+            white_texel_uv: None,
         }
     }
 }
@@ -727,6 +730,13 @@ pub(in crate::window) fn entity_rig_pose_with_skins(
     pose.base.swimming |= visual.swimming;
     pose.sitting = visual.pose == Some(10);
     pose.sleeping = visual.pose == Some(2);
+    if pose.sleeping {
+        pose.base.bed_facing = live_entity_bed_direction(live, eid);
+    }
+    pose.base.block_state = live.entity_rig(eid)
+        .and_then(|spec| live_entity_block_state_id(live, spec.name, tracked, Some(&visual)))
+        .and_then(|id| i32::try_from(id).ok());
+    pose.primed_partial = live.tick_partial();
     pose.wither_armored = visual.wither_invul_ticks.is_some_and(|ticks| ticks > 0)
         || visual.health.is_some_and(|health| health < 150.0);
     pose.carried_block = visual.enderman_carried_block.is_some_and(|block| block > 0);
@@ -1161,6 +1171,21 @@ pub(in crate::window) fn extended_entity_pose_key(mut key: u64, pose: &EntityRig
         .primed_fuse
         .map_or(0, |fuse| i64::from(fuse) as u64 + 1);
     key = key.wrapping_mul(FNV1A64_PRIME);
+    key ^= (f64::from(pose.primed_partial) * 64.0).round() as i64 as u64;
+    key = key.wrapping_mul(FNV1A64_PRIME);
+    key ^= pose
+        .base
+        .block_state
+        .map_or(0, |state| i64::from(state) as u64 + 1);
+    key = key.wrapping_mul(FNV1A64_PRIME);
+    key ^= match pose.base.bed_facing {
+        Some(megu_client_mesh::entity_rig_vanilla::BedDirection::North) => 1,
+        Some(megu_client_mesh::entity_rig_vanilla::BedDirection::South) => 2,
+        Some(megu_client_mesh::entity_rig_vanilla::BedDirection::East) => 3,
+        Some(megu_client_mesh::entity_rig_vanilla::BedDirection::West) => 4,
+        None => 0,
+    };
+    key = key.wrapping_mul(FNV1A64_PRIME);
     let flags = u64::from(pose.sitting)
         | u64::from(pose.sleeping) << 1
         | u64::from(pose.spellcasting) << 2
@@ -1274,6 +1299,159 @@ pub(in crate::window) fn overlay_tint_projection(overlay: [f32; 4]) -> [f32; 3] 
 /// identity) unless `hurtTime > 0`; see [`live_entity_overlay`].
 pub(in crate::window) type LiveEntityRef = (i32, [f32; 3], [f32; 3], (u8, u8), [f32; 4]);
 
+/// `LivingEntity.getSleepingPos()` metadata slot (`SLEEPING_POS_ID`, index 14)
+/// resolved through the bed block state at that position.
+pub(in crate::window) fn live_entity_bed_direction(
+    live: &LiveSession,
+    eid: i32,
+) -> Option<megu_client_mesh::entity_rig_vanilla::BedDirection> {
+    let entries = live.world.entity_metadata.get(&eid)?;
+    let pos = entries.iter().find_map(|entry| match (&entry.value, entry.index) {
+        (megu_client::protocol::DecodedEntityMetadataValue::OptionalPosition(Some(pos)), 14) => {
+            Some(*pos)
+        }
+        _ => None,
+    })?;
+    let state = live.world.get_block_state(pos[0], pos[1], pos[2])?;
+    let name = live.world.blocks.state_name(state)?;
+    let base = megu_client::world::block_state_base_name(name);
+    if !base.ends_with("_bed") {
+        return None;
+    }
+    let facing = name
+        .split_once('[')?
+        .1
+        .trim_end_matches(']')
+        .split(',')
+        .find_map(|pair| pair.strip_prefix("facing="))?;
+    megu_client_mesh::entity_rig_vanilla::BedDirection::from_facing_name(facing)
+}
+
+/// Rendered block-state id for a block-state object entity: FallingBlock's
+/// spawn `object_data` or PrimedTnt's `DATA_BLOCK_STATE` (default `minecraft:tnt`).
+pub(in crate::window) fn live_entity_block_state_id(
+    live: &LiveSession,
+    entity_name: &str,
+    tracked: Option<&TrackedEntity>,
+    visual: Option<&megu_client::world::EntityVisualState>,
+) -> Option<u32> {
+    if entity_name == "minecraft:falling_block" {
+        return tracked.and_then(|entity| u32::try_from(entity.spawn_data).ok());
+    }
+    if entity_name == "minecraft:tnt" {
+        if let Some(id) = visual
+            .and_then(|state| state.tnt_block_state)
+            .and_then(|id| u32::try_from(id).ok())
+        {
+            return Some(id);
+        }
+        return live.world.blocks.state_names().iter().position(|name| {
+            let base = megu_client::world::block_state_base_name(name);
+            base == "minecraft:tnt" || base == "tnt"
+        }).map(|index| index as u32);
+    }
+    None
+}
+
+enum BlockStateEntityMesh {
+    Baked(ExtrudedMesh),
+    Skip,
+    Unavailable,
+}
+
+fn white_texel_uv(
+    appearance: Option<&RuntimeEntityAppearanceAtlas>,
+    cache: &mut Option<(u64, [f32; 2])>,
+) -> Option<[f32; 2]> {
+    let atlas = appearance?;
+    let revision = atlas.revision();
+    if let Some((cached_revision, uv)) = *cache {
+        if cached_revision == revision {
+            return Some(uv);
+        }
+    }
+    let image = atlas.atlas();
+    let found = megu_client_mesh::entity_rig_vanilla::white_texel_uv(
+        image.width, image.height, &image.rgba,
+    );
+    if let Some(uv) = found {
+        *cache = Some((revision, uv));
+    }
+    found
+}
+
+#[allow(clippy::too_many_arguments)]
+fn live_block_state_mesh(
+    live: &LiveSession,
+    appearance: Option<&RuntimeEntityAppearanceAtlas>,
+    white_cache: &mut Option<(u64, [f32; 2])>,
+    spec: EntityRigSpec,
+    state_id: Option<u32>,
+    pos: [f64; 3],
+    is_tnt: bool,
+    fuse: i32,
+    partial: f32,
+) -> BlockStateEntityMesh {
+    let Some(state_id) = state_id else {
+        return BlockStateEntityMesh::Unavailable;
+    };
+    if state_id == 0 || live.world.blocks.is_air(state_id) {
+        return BlockStateEntityMesh::Skip;
+    }
+    let entity_block = [pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32];
+    if spec.entity_type_id == megu_client_mesh::entity_rig_vanilla::FALLING_BLOCK_ENTITY_TYPE_ID
+        && live
+            .world
+            .get_block_state(entity_block[0], entity_block[1], entity_block[2])
+            == Some(state_id)
+    {
+        return BlockStateEntityMesh::Skip;
+    }
+    let Some(catalog) = live.world.block_model_catalog() else {
+        return BlockStateEntityMesh::Unavailable;
+    };
+    let Some(state_name) = live.world.blocks.state_name(state_id) else {
+        return BlockStateEntityMesh::Unavailable;
+    };
+    let model_pos = [entity_block[0], (pos[1] + f64::from(spec.height)).floor() as i32, entity_block[2]];
+    let Some(quads) = catalog.bake_state_quads_at(state_name, model_pos) else {
+        return BlockStateEntityMesh::Skip;
+    };
+    if !megu_client_mesh::entity_rig_vanilla::block_render_shape_is_model(
+        state_name,
+        Some(quads.len()),
+    ) {
+        return BlockStateEntityMesh::Skip;
+    }
+    let flash = is_tnt
+        && megu_client_mesh::entity_rig::vanilla_tnt_flash_overlay(fuse);
+    let fallback_texel = white_texel_uv(appearance, white_cache);
+    let fallback_rgb = megu_client::world::state_map_color_rgb(state_id)
+        .map(|rgb| rgb.map(|channel| (channel.clamp(0.0, 1.0) * 255.0).round() as u8));
+    let mut mesh = megu_client_mesh::entity_rig_vanilla::block_state_mesh_from_baked(
+        &quads,
+        |name| appearance.and_then(|atlas| atlas.texture_uv(name)),
+        fallback_texel,
+        fallback_rgb,
+        flash,
+    );
+    if mesh.quads.is_empty() {
+        return BlockStateEntityMesh::Skip;
+    }
+    mesh.translate([-0.5, 0.0, -0.5]);
+    if is_tnt {
+        let swell = megu_client_mesh::entity_rig::vanilla_tnt_swell_scale(fuse, partial);
+        if (swell - 1.0).abs() > 1e-6 {
+            mesh.affine(
+                [[swell, 0.0, 0.0], [0.0, swell, 0.0], [0.0, 0.0, swell]],
+                [0.0, 0.5, 0.0],
+                [0.0, 0.5, 0.0],
+            );
+        }
+    }
+    BlockStateEntityMesh::Baked(mesh)
+}
+
 /// One live entity staged into the entity/BER draw set: the rig mesh
 /// rebuilds only when the pose fingerprint changes, then
 /// `(eid, world origin, tint, packed light, overlay)` joins the draw refs.
@@ -1375,6 +1553,13 @@ pub(in crate::window) fn stage_live_entity(
         sample.creeper = interp.creeper;
     }
     let mut pose = entity_rig_pose_with_skins(live, eid, tracked, player_skins);
+    let is_block_state_object = spec.entity_type_id
+        == megu_client_mesh::entity_rig_vanilla::FALLING_BLOCK_ENTITY_TYPE_ID
+        || spec.entity_type_id == megu_client_mesh::entity_rig_vanilla::PRIMED_TNT_ENTITY_TYPE_ID;
+    let is_tnt = spec.entity_type_id == megu_client_mesh::entity_rig_vanilla::PRIMED_TNT_ENTITY_TYPE_ID;
+    let block_state_id = live_entity_block_state_id(live, spec.name, tracked, entity_visual.as_ref());
+    pose.base.block_state = block_state_id.and_then(|id| i32::try_from(id).ok());
+    pose.primed_partial = partial;
     if is_creeper {
         pose.swell_amount = sample.creeper.swelling(partial);
     }
@@ -1461,7 +1646,8 @@ pub(in crate::window) fn stage_live_entity(
     let billboard = (spec.entity_type_id == EXPERIENCE_ORB_ENTITY_TYPE_ID)
         .then_some([camera_basis[0], camera_basis[1]]);
     pose.camera_billboard = billboard;
-    let orientation = if billboard.is_some() {
+    let sleeping_orientation = pose.sleeping || pose.base.bed_facing.is_some();
+    let orientation = if billboard.is_some() || is_block_state_object || sleeping_orientation {
         rotation_y(0.0)
     } else {
         item_pose.map_or_else(
@@ -1478,7 +1664,10 @@ pub(in crate::window) fn stage_live_entity(
             .is_none_or(|(key, _)| *key != visual_key)
         {
             let query = entity_appearance_query(live, eid, spec, tracked, Some(appearance));
-            let resolved = appearance.resolve_entity(&query);
+            let mut resolved = appearance.resolve_entity(&query);
+            if is_block_state_object && block_state_id.is_some() && live.world.block_model_catalog().is_some() {
+                resolved.base_uv = Some([0.0, 0.0, 1.0, 1.0]);
+            }
             cache.entity_visuals.insert(eid, (visual_key, resolved));
         }
         // Vanilla `HumanoidArmorLayer` only runs with a non-empty armor slot,
@@ -1551,6 +1740,26 @@ pub(in crate::window) fn stage_live_entity(
         .is_none_or(|cached| cached.key != key)
     {
         let mut mesh = build_entity_rig_mesh_with_pose(spec, pose);
+        if is_block_state_object {
+            let fuse = pose
+                .primed_fuse
+                .unwrap_or(megu_client_mesh::entity_rig::PRIMED_TNT_DEFAULT_FUSE);
+            match live_block_state_mesh(
+                live,
+                appearance,
+                &mut cache.white_texel_uv,
+                spec,
+                block_state_id,
+                pos,
+                is_tnt,
+                fuse,
+                partial,
+            ) {
+                BlockStateEntityMesh::Skip => { cache.entity_meshes.remove(&eid); return; }
+                BlockStateEntityMesh::Baked(baked) => mesh = baked,
+                BlockStateEntityMesh::Unavailable => {}
+            }
+        }
         if death_tilt_rad > 0.001 {
             let (s, c) = death_tilt_rad.sin_cos();
             let fall = [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]];
@@ -1614,6 +1823,13 @@ pub(in crate::window) fn stage_live_entity(
     // both select the red overlay row.
     let white_overlay = if is_creeper {
         sample.creeper.white_overlay(partial)
+    } else if is_tnt
+        && megu_client_mesh::entity_rig::vanilla_tnt_flash_overlay(
+            pose.primed_fuse
+                .unwrap_or(megu_client_mesh::entity_rig::PRIMED_TNT_DEFAULT_FUSE),
+        )
+    {
+        1.0
     } else {
         ENTITY_WHITE_OVERLAY_NONE
     };

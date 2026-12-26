@@ -41,7 +41,6 @@ use crate::protocol::{
     decode_particle_options, visual_level_event,
 };
 use crate::visual_facts::{self, ChunkRenderLayer, TintSource};
-
 /// Texture-name to block-atlas sprite lookup used to certify when a baked
 /// full-cube model is compatible with the existing greedy terrain stream.
 pub type BlockAtlasSpriteLookup = Arc<dyn Fn(&str) -> Option<u32> + Send + Sync>;
@@ -49,7 +48,6 @@ pub type BlockAtlasSpriteLookup = Arc<dyn Fn(&str) -> Option<u32> + Send + Sync>
 // ---------------------------------------------------------------------------
 // Vertex packing and translucent sorting
 // ---------------------------------------------------------------------------
-
 /// Pack four 16-byte vertices per quad, corner order preserved.
 ///
 /// Delegates to the in-crate packer, which applies the same validation and the
@@ -60,7 +58,6 @@ pub fn pack_vertices(quads: &[Quad]) -> Result<Vec<PackedVertex>, i32> {
     pack_vertices_into(quads, &mut out)?;
     Ok(out)
 }
-
 /// Order translucent quad indices back-to-front from `camera`.
 ///
 /// Same single-pass rationale as [`pack_vertices`]: one walk of `quads`
@@ -3914,6 +3911,7 @@ const VISUAL_BLOCK_ENTITY_ID_MASK: u64 = (1 << 1)
     | (1 << 10)
     | (1 << 12)
     | (1 << 14)
+    | (1 << 15)
     | (1 << 19)
     | (1 << 23)
     | (1 << 24)
@@ -4040,6 +4038,9 @@ pub enum BlockEntityVisualSnapshot {
         /// upward order; empty for the plain white beam.
         beam_sections: Vec<(i32, [f32; 3])>,
     },
+    /// `SkullBlock`/`WallSkullBlock`: type token, wall flag, and standing
+    /// `ROTATION` (`0..=15`) or wall `FACING` (2D data order).
+    Skull { skull_type: String, wall: bool, rotation: u8 },
 }
 
 /// Block-entity type ids the snapshot lane needs that the BER-family table does
@@ -4274,6 +4275,12 @@ fn block_entity_snapshot_from(
             levels: nbt.and_then(|value| nbt_i32(value, "Levels")).unwrap_or(0),
             beam_sections: beam_sections(),
         },
+        "skull" => {
+            let wall = base.ends_with("_wall_skull") || base.ends_with("_wall_head");
+            let bare = base.rsplit(':').next().unwrap_or(base);
+            let skull_type = ["_wall_skull", "_wall_head", "_skull", "_head"].iter().copied().find_map(|suffix| bare.strip_suffix(suffix)).unwrap_or(bare).to_owned();
+            BlockEntityVisualSnapshot::Skull { skull_type, wall, rotation: if wall { horizontal_facing(state_name, "facing") } else { state_u8(state_name, "rotation").unwrap_or(0) } }
+        }
         _ => return None,
     })
 }

@@ -4,8 +4,8 @@
 use super::*;
 use super::super::*;
 use megu_client_mesh::ber_vanilla_parity::{
-    banner_sway_rad, sign_text_render_rgb, BannerPatternSet, BerOpenAnimation,
-    EnchantingBookState,
+    banner_sway_rad, sign_text_render_rgb, skull_kind_from_type_name, skull_yaw_deg,
+    BannerPatternSet, BerOpenAnimation, EnchantingBookState,
 };
 
 /// Per-position Vanilla client animation state the wire does not carry.
@@ -686,6 +686,12 @@ pub(in crate::window) fn animated_ber_state_oriented(
         // it; the lectern keeps no client-only visual state of its own, so
         // this arm fires on the snapshot alone.
         V::Generic => match inputs.snapshot {
+            Some(S::Skull { skull_type, wall, rotation }) => VanillaBerExtendedState::Skull {
+                skull: skull_kind_from_type_name(skull_type)?,
+                wall: *wall,
+                yaw_deg: skull_yaw_deg(*wall, *rotation)?,
+                jaw_open: 0.0,
+            },
             Some(S::Lectern { has_book, facing }) => VanillaBerExtendedState::Lectern {
                 has_book: *has_book,
                 facing: VanillaBerFacing::from_two_d_data_value(i32::from(*facing)),

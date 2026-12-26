@@ -2436,29 +2436,23 @@ pub fn build_extended_ber_mesh(kind: VanillaBerExtendedKind, state: VanillaBerEx
             ber_orient(&mut mesh, facing);
         }
         VanillaBerExtendedState::Skull { skull, wall, yaw_deg, jaw_open } => {
-            let base = match skull {
-                BerSkullKind::Player => 94,
-                BerSkullKind::Skeleton => 95,
-                BerSkullKind::WitherSkeleton => 96,
-                BerSkullKind::Zombie => 97,
-                BerSkullKind::Creeper => 98,
-                BerSkullKind::Piglin => 99,
-                BerSkullKind::EnderDragon => 100,
-            };
-            ber_box(&mut mesh, [0.27, 0.37, 0.27], [0.73, 0.78, 0.73], base);
-            for x in [0.35, 0.59] { ber_box(&mut mesh, [x, 0.55, 0.73], [x + 0.06, 0.62, 0.745], 101); }
-            ber_box(&mut mesh, [0.42, 0.40, 0.73], [0.58, 0.49, 0.745], 101);
+            let base = match skull { BerSkullKind::Player => 94, BerSkullKind::Skeleton => 95, BerSkullKind::WitherSkeleton => 96, BerSkullKind::Zombie => 97, BerSkullKind::Creeper => 98, BerSkullKind::Piglin => 99, BerSkullKind::EnderDragon => 100 };
+            ber_box(&mut mesh, [-0.25, -0.5, -0.25], [0.25, 0.0, 0.25], base);
+            for x in [-0.15, 0.09] { ber_box(&mut mesh, [x, -0.35, -0.25], [x + 0.06, -0.28, -0.23], 101); }
+            ber_box(&mut mesh, [-0.08, -0.24, -0.25], [0.08, -0.17, -0.23], 101);
             if matches!(skull, BerSkullKind::EnderDragon) {
                 let jaw = ber_unit(jaw_open) * 0.16;
-                ber_part_x(&mut mesh, [0.28, 0.30 - jaw, 0.48], [0.72, 0.38 - jaw, 0.82], base, 0.25 * ber_unit(jaw_open), [0.5, 0.38, 0.48]);
-                ber_box(&mut mesh, [0.20, 0.66, 0.36], [0.31, 0.78, 0.48], base);
-                ber_box(&mut mesh, [0.69, 0.66, 0.36], [0.80, 0.78, 0.48], base);
+                ber_part_x(&mut mesh, [-0.22, -0.42 + jaw, -0.02], [0.22, -0.34 + jaw, 0.25], base, 0.25 * ber_unit(jaw_open), [0.0, -0.42, -0.02]);
+                ber_box(&mut mesh, [-0.30, -0.34, -0.14], [-0.19, -0.22, -0.02], base);
+                ber_box(&mut mesh, [0.19, -0.34, -0.14], [0.30, -0.22, -0.02], base);
             } else if matches!(skull, BerSkullKind::Piglin) {
-                ber_box(&mut mesh, [0.18, 0.60, 0.34], [0.28, 0.75, 0.55], base);
-                ber_box(&mut mesh, [0.72, 0.60, 0.34], [0.82, 0.75, 0.55], base);
+                ber_box(&mut mesh, [-0.32, -0.40, -0.16], [-0.22, -0.25, 0.05], base);
+                ber_box(&mut mesh, [0.22, -0.40, -0.16], [0.32, -0.25, 0.05], base);
             }
-            if wall { ber_box(&mut mesh, [0.44, 0.48, 0.14], [0.56, 0.61, 0.27], 102); } else { ber_box(&mut mesh, [0.41, 0.28, 0.41], [0.59, 0.37, 0.59], 102); }
-            ber_rotate_y(&mut mesh, ber_yaw(yaw_deg.to_radians()));
+            if wall { ber_box(&mut mesh, [-0.06, -0.25, 0.17], [0.06, -0.13, 0.25], 102); } else { ber_box(&mut mesh, [-0.09, -0.08, -0.09], [0.09, 0.0, 0.09], 102); }
+            ber_rotate_y_origin(&mut mesh, ber_yaw(yaw_deg.to_radians()));
+            ber_scale(&mut mesh, [-1.0, -1.0, 1.0]);
+            mesh.translate(crate::ber_vanilla_parity::skull_wall_translation(wall, yaw_deg));
         }
         VanillaBerExtendedState::ItemFrame { facing, glow, rotation } => {
             let tint = if glow { 111 } else { 110 };

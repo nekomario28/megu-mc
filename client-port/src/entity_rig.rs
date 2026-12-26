@@ -15,9 +15,10 @@ use megu_core::json::{parse_json_with_limits, JsonLimits, JsonValue};
 use crate::vanilla_plus_3d::{
     vanilla_box_face_uvs, BoxUv, ExtrudedMesh, ExtrudedQuad, MAX_UPGRADE_QUADS,
 };
+pub use crate::entity_rig_vanilla::BedDirection;
 use crate::entity_rig_vanilla::{
-    ageable_baby_point, apply_humanoid_swim_pose, baby_limb_swing, creeper_swell_scale,
-    rotlerp_rad, AgeableBabyParams,
+    ageable_baby_point, apply_humanoid_swim_pose, apply_sleeping_rig_pose, baby_limb_swing,
+    creeper_swell_scale, rotlerp_rad, AgeableBabyParams,
 };
 /// Broad families of reusable procedural rigs. The first eight cover the
 /// canonical Vanilla registry; [`EntityRigArchetype::GenericProxy`] is the
@@ -473,7 +474,6 @@ impl EntityRigFacts {
         &self.source
     }
 }
-
 /// One `entity_types` row, validated the way `visual_facts` validates it.
 fn entity_type_facts(row: &JsonValue) -> Result<EntityTypeFacts, String> {
     let id = row
@@ -536,7 +536,6 @@ fn facts_integer(row: &JsonValue, key: &str) -> Result<i32, String> {
         .map(|value| value as i32)
         .ok_or_else(|| format!("{key} is not an integer"))
 }
-
 /// The process-wide facts slot: an explicit install (replaceable) and the
 /// one-shot asset-root resolution behind it.
 #[derive(Default)]
@@ -551,7 +550,6 @@ static ACTIVE_FACTS: OnceLock<RwLock<FactsSlot>> = OnceLock::new();
 fn facts_slot() -> &'static RwLock<FactsSlot> {
     ACTIVE_FACTS.get_or_init(|| RwLock::new(FactsSlot::default()))
 }
-
 /// A poisoned slot still holds a valid `Option`, and refusing to classify every
 /// entity because one thread panicked mid-install would be the worse failure.
 fn read_facts_slot() -> RwLockReadGuard<'static, FactsSlot> {
@@ -571,7 +569,6 @@ fn install_facts(facts: EntityRigFacts) -> &'static EntityRigFacts {
     write_facts_slot().installed = Some(facts);
     facts
 }
-
 /// Install the `entity_types` rows from one artifact document, replacing any
 /// previous install, and return them.
 ///
@@ -1049,6 +1046,10 @@ pub struct EntityPose {
     /// `entity.isPassenger()`): the biped family folds into the seated pose
     /// `HumanoidModel.setupAnim`'s riding block owns.
     pub riding: bool,
+    /// `LivingEntity.getBedOrientation()` for a sleeping entity.
+    pub bed_facing: Option<BedDirection>,
+    /// The entity's rendered block-state id (falling blocks, primed TNT).
+    pub block_state: Option<i32>,
 }
 
 fn finite_or_zero(value: f32) -> f32 {
@@ -1155,6 +1156,8 @@ pub struct EntityRigPose {
     /// `None` for every other entity. `TntRenderer` reads it for the
     /// last-ten-tick swell and the five-tick white-pulse overlay.
     pub primed_fuse: Option<i32>,
+    /// Render partial tick sampled for `TntRenderer`'s fuse interpolation.
+    pub primed_partial: f32,
     /// `ExperienceOrb`'s XP value (`btc.i`, the `count` field of the
     /// `add_experience_orb` packet), or `None` for every other entity.
     /// `ExperienceOrb.getIcon()` (`btc.s()`) turns it into the sprite frame;
@@ -1203,7 +1206,7 @@ impl From<EntityPose> for EntityRigPose {
         Self {
             base,
             sitting: false,
-            sleeping: false,
+            sleeping: base.bed_facing.is_some(),
             spellcasting: false,
             using_item: false,
             armor_visible: false,
@@ -1223,6 +1226,7 @@ impl From<EntityPose> for EntityRigPose {
             open_amount: 0.0,
             swell_amount: 0.0,
             primed_fuse: None,
+            primed_partial: 0.0,
             experience_value: None,
             camera_billboard: None,
             main_hand_offset: [0.0; 3],
@@ -1242,6 +1246,7 @@ impl EntityRigPose {
             base: self.base.sanitized(),
             open_amount: finite_or_zero(self.open_amount).clamp(0.0, 1.0),
             swell_amount: finite_or_zero(self.swell_amount).clamp(0.0, 2.0),
+            primed_partial: finite_or_zero(self.primed_partial).clamp(0.0, 1.0),
             main_hand_offset: sanitize_vec(self.main_hand_offset),
             main_hand_rotation_deg: sanitize_vec(self.main_hand_rotation_deg),
             offhand_offset: sanitize_vec(self.offhand_offset),
@@ -3095,12 +3100,10 @@ fn articulation(part: EntityRigPart, pose: EntityRigPose) -> [f32; 3] {
     let flap = (base.age_ticks * 0.7 + base.limb_swing).sin() * 0.5;
     let tail = (base.age_ticks * 0.35 + base.limb_swing).sin() * 0.35;
     let sitting = if pose.sitting { 1.0 } else { 0.0 };
-    let sleeping = if pose.sleeping { 1.0 } else { 0.0 };
     match part {
         Head => head_transform(base, pose),
         Torso => [
             crouch
-                + sleeping * 1.25
                 + sitting * 0.12
                 + if base.swimming || base.elytra_flying {
                     0.25
@@ -3110,19 +3113,19 @@ fn articulation(part: EntityRigPart, pose: EntityRigPose) -> [f32; 3] {
             0.0,
             0.0,
         ],
-        LeftArm => [-stride + flight + sleeping * 0.7, 0.0, sitting * 0.18],
+        LeftArm => [-stride + flight, 0.0, sitting * 0.18],
         RightArm => [
-            stride - attack + flight + sleeping * 0.7,
+            stride - attack + flight,
             0.0,
             -sitting * 0.18,
         ],
         LeftLeg => [
-            stride * 0.85 + crouch * 0.4 - sitting * 1.05 + sleeping * 0.9,
+            stride * 0.85 + crouch * 0.4 - sitting * 1.05,
             0.0,
             0.0,
         ],
         RightLeg => [
-            -stride * 0.85 + crouch * 0.4 - sitting * 1.05 + sleeping * 0.9,
+            -stride * 0.85 + crouch * 0.4 - sitting * 1.05,
             0.0,
             0.0,
         ],
@@ -3203,15 +3206,13 @@ pub fn vanilla_living_render_yaws(head_yaw_deg: f32, body_yaw_deg: f32) -> (f32,
 /// conjugates a rotation, which negates the X and Y angles. Without the
 /// negation the head looks up and to the *left* of the direction the wire
 /// reports.
-fn head_transform(base: EntityPose, pose: EntityRigPose) -> [f32; 3] {
-    let head_scale = if pose.sleeping { 0.35 } else { 1.0 };
-    let sleeping = if pose.sleeping { 1.0 } else { 0.0 };
+fn head_transform(base: EntityPose, _pose: EntityRigPose) -> [f32; 3] {
     // `LivingEntityRenderer.render` (`glk` 126-155): the net head yaw is
     // clamped to ±85° off the body axis for every living rig, humanoid or not.
     let head_yaw = vanilla_net_head_yaw_deg(base.head_yaw_deg);
     [
-        -(base.head_pitch_deg.to_radians() * head_scale) + sleeping * 0.35,
-        -(head_yaw.to_radians() * head_scale),
+        -base.head_pitch_deg.to_radians(),
+        -head_yaw.to_radians(),
         0.0,
     ]
 }
@@ -3609,16 +3610,15 @@ fn humanoid_part_transform(part: EntityRigPart, pose: EntityRigPose) -> PartTran
     };
     let (mut rotation, offset) = from_vanilla_model(ported);
     let sitting = if pose.sitting { 1.0 } else { 0.0 };
-    let sleeping = if pose.sleeping { 1.0 } else { 0.0 };
     // `HumanoidModel` has no swimming branch: `PlayerModel`/`HumanoidModel`
     // fold the glide into `swimAmount`, which the rig approximates with one
-    // arm pitch. Same for the sit/sleep limb folding, which Vanilla keeps in
+    // arm pitch. Same for the sit limb folding, which Vanilla keeps in
     // per-family models (`FelineModel`, `QuadrupedModel`, ...).
     let glide = if base.elytra_flying { -1.15 } else { 0.0 };
     match part {
         Head => {
             rotation = head_transform(base, pose);
-            if base.swim_amount > 0.0 && !pose.sleeping {
+            if base.swim_amount > 0.0 {
                 let current = base.head_pitch_deg.to_radians();
                 let target = if base.swimming || base.elytra_flying {
                     -std::f32::consts::FRAC_PI_4
@@ -3629,18 +3629,18 @@ fn humanoid_part_transform(part: EntityRigPart, pose: EntityRigPose) -> PartTran
             }
         }
         Torso => {
-            rotation[0] += sitting * 0.12 + sleeping * 1.25;
+            rotation[0] += sitting * 0.12;
         }
         LeftArm => {
-            rotation[0] += glide + sleeping * 0.7;
+            rotation[0] += glide;
             rotation[2] += sitting * 0.18;
         }
         RightArm => {
-            rotation[0] += glide + sleeping * 0.7;
+            rotation[0] += glide;
             rotation[2] -= sitting * 0.18;
         }
         LeftLeg | RightLeg => {
-            rotation[0] += -sitting * 1.05 + sleeping * 0.9;
+            rotation[0] += -sitting * 1.05;
         }
         _ => {}
     }
@@ -6769,11 +6769,9 @@ fn add_vanilla_block_entity(mesh: &mut ExtrudedMesh, spec: EntityRigSpec, pose: 
     let h = spec.height;
     let primed = spec.entity_type_id == PRIMED_TNT_ENTITY_TYPE_ID;
     let fuse = pose.primed_fuse.unwrap_or(PRIMED_TNT_DEFAULT_FUSE);
-    // The rig rebuilds on a 20 Hz pose clock, so the swell is evaluated at the
-    // tick boundary (`partialTicks = 0`) — the same quantisation every other
-    // tick-driven rig animation uses.
+    // `TntRenderer.render` evaluates the swell at the render partial tick.
     let swell = if primed {
-        vanilla_tnt_swell_scale(fuse, 0.0)
+        vanilla_tnt_swell_scale(fuse, pose.primed_partial)
     } else {
         1.0
     };
@@ -7699,6 +7697,7 @@ fn build_entity_rig_mesh_inner(
         ..spec
     };
     if build_dedicated_vanilla_rig(&mut mesh, spec, pose, mouth_item_rgb) {
+        apply_sleeping_rig_pose(&mut mesh, spec, pose);
         return mesh;
     }
     match spec.archetype {
@@ -7714,6 +7713,7 @@ fn build_entity_rig_mesh_inner(
         VehicleOrHanging => build_vehicle_or_hanging_proxy(&mut mesh, spec, pose),
         GenericProxy => build_generic_proxy(&mut mesh, spec, pose),
     }
+    apply_sleeping_rig_pose(&mut mesh, spec, pose);
     mesh
 }
 
