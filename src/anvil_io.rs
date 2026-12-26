@@ -14,6 +14,67 @@
 // vanilla tag types): kept under a local name so the file reads self-contained.
 type AnvilNbt = crate::nbt::Tag;
 
+// Lane 2C: pure Anvil/NBT/region codecs live in `megu_state_store::anvil_codecs`.
+pub(crate) use megu_state_store::anvil_codecs::*;
+
+/// Lower a server NBT tag into the state-store canonical `megu_core::nbt::Tag`.
+fn anvil_to_core_nbt(tag: &AnvilNbt) -> megu_core::nbt::Tag {
+    use crate::nbt::Tag as R;
+    use megu_core::nbt::{NbtString as CN, Tag as C};
+    fn cn(s: &crate::nbt::NbtString) -> CN {
+        CN(s.0.clone())
+    }
+    match tag {
+        R::End => C::End,
+        R::Byte(v) => C::Byte(*v),
+        R::Short(v) => C::Short(*v),
+        R::Int(v) => C::Int(*v),
+        R::Long(v) => C::Long(*v),
+        R::Float(v) => C::Float(*v),
+        R::Double(v) => C::Double(*v),
+        R::ByteArray(v) => C::ByteArray(v.clone()),
+        R::String(s) => C::String(cn(s)),
+        R::List(k, items) => C::List(*k, items.iter().map(anvil_to_core_nbt).collect()),
+        R::Compound(fields) => C::Compound(
+            fields
+                .iter()
+                .map(|(k, v)| (cn(k), anvil_to_core_nbt(v)))
+                .collect(),
+        ),
+        R::IntArray(v) => C::IntArray(v.clone()),
+        R::LongArray(v) => C::LongArray(v.clone()),
+    }
+}
+
+/// Raise a state-store canonical NBT tag back into the server NBT type.
+fn anvil_from_core_nbt(tag: megu_core::nbt::Tag) -> AnvilNbt {
+    use crate::nbt::Tag as R;
+    use megu_core::nbt::{NbtString as CN, Tag as C};
+    fn rn(s: &CN) -> crate::nbt::NbtString {
+        crate::nbt::NbtString(s.0.clone())
+    }
+    match tag {
+        C::End => R::End,
+        C::Byte(v) => R::Byte(v),
+        C::Short(v) => R::Short(v),
+        C::Int(v) => R::Int(v),
+        C::Long(v) => R::Long(v),
+        C::Float(v) => R::Float(v),
+        C::Double(v) => R::Double(v),
+        C::ByteArray(v) => R::ByteArray(v),
+        C::String(s) => R::String(rn(&s)),
+        C::List(k, items) => R::List(k, items.into_iter().map(anvil_from_core_nbt).collect()),
+        C::Compound(fields) => R::Compound(
+            fields
+                .into_iter()
+                .map(|(k, v)| (rn(&k), anvil_from_core_nbt(v)))
+                .collect(),
+        ),
+        C::IntArray(v) => R::IntArray(v),
+        C::LongArray(v) => R::LongArray(v),
+    }
+}
+
 // One entity record's identity: the dimension it lives in and its UUID. Both
 // entity registries (`ANVIL_ENTITIES`, `ANVIL_ENTITY_SPAWNS`) are keyed by it —
 // a UUID alone would fold a Nether passenger into its Overworld twin.
@@ -23,36 +84,11 @@ type AnvilEntityKey = (DimId, [u8; 16]);
 // lookup to a stored value.
 type AnvilSpawnLedger = OnceLock<Mutex<HashSet<AnvilEntityKey>>>;
 
-// A region file's slot: `(dimension, region x, region z)`, i.e. the chunk
-// coordinates in 32-chunk region units (`RegionFileStorage`'s `RegionPos`).
-type AnvilRegionSlot = (DimId, i32, i32);
-// One chunk column inside a region file.
-type AnvilChunkColumn = (i32, i32);
-// POI records per section Y inside one chunk column: the shape of one slot's
-// `Sections` compound, grouped exactly as the writer files it.
-type AnvilPoiSections = std::collections::BTreeMap<i32, Vec<AnvilPoiRecord>>;
-// Every region file a POI save must touch: slot -> chunk column -> sections.
-type AnvilPoiRegions = std::collections::BTreeMap<
-    AnvilRegionSlot,
-    std::collections::BTreeMap<AnvilChunkColumn, AnvilPoiSections>,
->;
-// Every region file an entity save must touch: slot -> chunk column -> the
-// compounds that column writes.
-type AnvilEntityRegions = std::collections::BTreeMap<
-    AnvilRegionSlot,
-    std::collections::BTreeMap<AnvilChunkColumn, Vec<AnvilNbt>>,
->;
-
 // The `version` field vanilla writes for this release, the DataVersion integer,
 // and one sector's size in bytes.
-const ANVIL_LEVEL_VERSION: i32 = 19133;
-const ANVIL_DATA_VERSION: i32 = megu_core::version::TargetVersion::V1_21_1.data_version();
-const ANVIL_SECTOR: usize = 4096;
 // Decompression budgets: one chunk payload is at most 255 sectors (~1 MiB) on
 // disk but can inflate far past that; level.dat is unbounded on disk. Both are
 // far above anything a legitimate 1.21.1 file contains.
-const ANVIL_CHUNK_NBT_BUDGET: usize = 64 << 20;
-const ANVIL_LEVEL_NBT_BUDGET: usize = 256 << 20;
 
 // Vanilla's `RegionFileVersion` type 4 wraps a slot in `lz4-java`'s
 // `LZ4BlockOutputStream` / `LZ4BlockInputStream` (`RegionFileVersion.<clinit>`
@@ -65,21 +101,14 @@ const ANVIL_LEVEL_NBT_BUDGET: usize = 256 << 20;
 // `LZ4BlockOutputStream.finish()` appends. A chunk under 64 KiB is one block;
 // a larger one is several. The block codec is `megu_core::lz4`; only this
 // framing lives here.
-const ANVIL_LZ4_MAGIC: [u8; 8] = *b"LZ4Block";
-const ANVIL_LZ4_HEADER_LEN: usize = 21;
 /// lz4-java's default block size: `LZ4BlockOutputStream(OutputStream)` uses
 /// `1 << 16`, so one header covers at most 64 KiB of uncompressed input.
-const ANVIL_LZ4_BLOCK_SIZE: usize = 64 << 10;
 /// The token's low nibble is the block-size exponent (`10 + nibble`); 6 is
 /// `1 << 16`, which is what every slot a 1.21.1 server writes carries.
-const ANVIL_LZ4_TOKEN_LEVEL: u8 = 6;
 /// The token's high nibble: the block is stored verbatim (it did not shrink).
-const ANVIL_LZ4_METHOD_RAW: u8 = 0x10;
 /// The token's high nibble: the block is LZ4 compressed.
-const ANVIL_LZ4_METHOD_LZ4: u8 = 0x20;
 /// lz4-java's `DEFAULT_SEED`, the seed of the per-block XXH32 trailer that
 /// `LZ4BlockInputStream` verifies (`XXHashFactory.newStreamingHash32(...)`).
-const ANVIL_LZ4_CHECK_SEED: u32 = 0x9747_b28c;
 
 // The Anvil writers use fixed sibling staging names (`.tmp`, `_new`, `_old`).
 // Keep each read/merge/write and level.dat rotation indivisible within this
@@ -87,7 +116,6 @@ const ANVIL_LZ4_CHECK_SEED: u32 = 0x9747_b28c;
 // stale region image. A single lock is deliberately conservative: region I/O
 // is infrequent and the on-disk transaction must be correct first.
 static ANVIL_SAVE_TRANSACTION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-static ANVIL_ATOMIC_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn anvil_save_transaction_lock() -> std::sync::MutexGuard<'static, ()> {
     anvil_lock(&ANVIL_SAVE_TRANSACTION_LOCK)
@@ -146,117 +174,6 @@ fn anvil_verify_and_restore_world_snapshot(
     Ok(())
 }
 
-// ---------- DataVersion schema table ----------
-//
-// Vanilla stamps every `level.dat` and chunk record with a `DataVersion`
-// integer that names the release's save schema. The codec writes 1.21.1
-// natively and reads the releases whose section layout is identical — the
-// 1.20.4-1.21.5 line plus latest vanilla 26.3, the second first-class
-// target: all store `sections[].Y`, `block_states`/`biomes` palettes and the
-// same packed `data` arrays. The table below maps each known milestone and
-// classifies everything around it.
-
-/// A Minecraft Java release line the anvil codec can name, keyed by the
-/// `DataVersion` integer vanilla writes for it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AnvilSchemaVersion {
-    V1_20_4,
-    V1_20_6,
-    V1_21,
-    /// 1.21.1 (`DataVersion` 3955): the codec's native format.
-    V1_21_1,
-    V1_21_3,
-    V1_21_4,
-    V1_21_5,
-    /// 26.3 (`DataVersion` 5023): the latest-vanilla release line, a
-    /// supported target next to native 1.21.1.
-    V26_3,
-    /// A `DataVersion` this table does not list — a snapshot between
-    /// milestones, an older save, or a release newer than the table.
-    Unknown(i32),
-}
-
-impl AnvilSchemaVersion {
-    fn data_version(self) -> i32 {
-        match self {
-            Self::V1_20_4 => 3700,
-            Self::V1_20_6 => 3839,
-            Self::V1_21 => 3953,
-            Self::V1_21_1 => 3955,
-            Self::V1_21_3 => 4082,
-            Self::V1_21_4 => 4189,
-            Self::V1_21_5 => 4325,
-            Self::V26_3 => 5023,
-            Self::Unknown(dv) => dv,
-        }
-    }
-
-    /// The `Version.Name` vanilla writes for the milestone; a custom target
-    /// has no release name to claim.
-    fn release_name(self) -> &'static str {
-        match self {
-            Self::V1_20_4 => "1.20.4",
-            Self::V1_20_6 => "1.20.6",
-            Self::V1_21 => "1.21",
-            Self::V1_21_1 => "1.21.1",
-            Self::V1_21_3 => "1.21.3",
-            Self::V1_21_4 => "1.21.4",
-            Self::V1_21_5 => "1.21.5",
-            Self::V26_3 => "26.3",
-            Self::Unknown(_) => "custom",
-        }
-    }
-
-    fn from_data_version(dv: i32) -> AnvilSchemaVersion {
-        match dv {
-            3700 => Self::V1_20_4,
-            3839 => Self::V1_20_6,
-            3953 => Self::V1_21,
-            3955 => Self::V1_21_1,
-            4082 => Self::V1_21_3,
-            4189 => Self::V1_21_4,
-            4325 => Self::V1_21_5,
-            5023 => Self::V26_3,
-            other => Self::Unknown(other),
-        }
-    }
-}
-
-/// How one observed `DataVersion` relates to what this codec reads and writes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AnvilVersionSupport {
-    /// `ANVIL_DATA_VERSION` itself: the codec's native 1.21.1 format.
-    Native,
-    /// A known milestone or a snapshot `DataVersion` between milestones: the
-    /// section/palette schema this codec implements has not changed across the
-    /// table, so decode is meaningful.
-    Compatible,
-    /// Older than the table's first milestone (or a missing/corrupt value):
-    /// the save predates the section schema this codec assumes.
-    LegacyUnsupported,
-    /// Newer than the table's last milestone: an unlisted release whose schema
-    /// cannot be assumed.
-    FutureUnknown,
-}
-
-/// Classify an observed chunk or level.dat `DataVersion` against the schema
-/// table. A value that is absent or corrupt decodes as 0 upstream and lands in
-/// `LegacyUnsupported` here — recorded, never silently upgraded to a known one.
-fn classify_anvil_data_version(dv: i32) -> AnvilVersionSupport {
-    match AnvilSchemaVersion::from_data_version(dv) {
-        AnvilSchemaVersion::V1_21_1 => AnvilVersionSupport::Native,
-        AnvilSchemaVersion::Unknown(d)
-            if d <= 0 || d < AnvilSchemaVersion::V1_20_4.data_version() =>
-        {
-            AnvilVersionSupport::LegacyUnsupported
-        }
-        AnvilSchemaVersion::Unknown(d) if d > AnvilSchemaVersion::V26_3.data_version() => {
-            AnvilVersionSupport::FutureUnknown
-        }
-        _ => AnvilVersionSupport::Compatible,
-    }
-}
-
 // ---------- small NBT accessors (AnvilNbt covers all 13 vanilla tags) ----------
 
 fn anvil_str_of(t: &AnvilNbt) -> Option<String> {
@@ -265,6 +182,13 @@ fn anvil_str_of(t: &AnvilNbt) -> Option<String> {
 fn anvil_i8(t: &AnvilNbt, key: &str) -> Option<i8> {
     match t.get(key) {
         Some(AnvilNbt::Byte(v)) => Some(*v),
+        _ => None,
+    }
+}
+#[cfg(test)]
+fn anvil_flag(tag: &AnvilNbt, key: &str) -> Option<bool> {
+    match tag.get(key) {
+        Some(AnvilNbt::Byte(value)) => Some(*value != 0),
         _ => None,
     }
 }
@@ -278,6 +202,7 @@ fn anvil_i64(t: &AnvilNbt, key: &str) -> Option<i64> {
         _ => None,
     }
 }
+#[cfg(test)]
 fn anvil_f64(t: &AnvilNbt, key: &str) -> Option<f64> {
     match t.get(key) {
         Some(AnvilNbt::Double(v)) => Some(f64::from_bits(*v)),
@@ -361,64 +286,6 @@ fn anvil_nbt_to_j(t: &AnvilNbt) -> Option<crate::json::J> {
     })
 }
 
-// ---------- bit-packed LongArray (1.16+ non-spanning layout) ----------
-//
-// Vanilla's SimpleBitStorage: `values_per_long = 64 / bits`, entries never cross
-// a 64-bit boundary, so a width that does not divide 64 wastes the tail bits of
-// every long (bits=9 -> 7 entries, 1 wasted bit). The palette-size -> width rule
-// is `max(min_bits, ceillog2(len))`: 4 for blockstates, 1 for biomes.
-fn anvil_bits_for(len: usize, min_bits: u8) -> u8 {
-    let len = len.max(2);
-    let bits = (usize::BITS - (len - 1).leading_zeros()) as u8;
-    bits.max(min_bits)
-}
-fn anvil_pack_longs(values: &[u64], bits: u8) -> Vec<i64> {
-    debug_assert!((1..=32).contains(&bits));
-    if bits <= 16 {
-        // Canonical non-straddling pack: entries under 17 bits feed through
-        // the shared u16 implementation without loss.
-        let mask = (1u64 << bits) - 1;
-        let values: Vec<u16> = values.iter().map(|&v| (v & mask) as u16).collect();
-        return megu_core::bits::pack_from_u16(&values, bits)
-            .into_iter()
-            .map(|w| w as i64)
-            .collect();
-    }
-    let bits = bits as usize;
-    let per = 64 / bits;
-    let mask = (1u64 << bits) - 1;
-    let mut words = vec![0u64; values.len().div_ceil(per)];
-    for (i, &v) in values.iter().enumerate() {
-        words[i / per] |= (v & mask) << ((i % per) * bits);
-    }
-    words.into_iter().map(|w| w as i64).collect()
-}
-fn anvil_unpack_longs(data: &[i64], bits: u8, count: usize) -> Result<Vec<u64>, String> {
-    if !(1..=32).contains(&bits) {
-        return Err(format!("invalid packed-array width {bits}"));
-    }
-    let per = 64 / bits as usize;
-    if data.len() < count.div_ceil(per) {
-        return Err(format!(
-            "packed array truncated: {} longs for {count} {bits}-bit entries",
-            data.len()
-        ));
-    }
-    if bits <= 16 {
-        // Canonical non-straddling unpack (the 4-bit arm reaches the SIMD
-        // nibble expander); entries under 17 bits read back losslessly.
-        let words: Vec<u64> = data.iter().map(|&w| w as u64).collect();
-        let mut out = vec![0u16; count];
-        megu_core::bits::unpack_to_u16(&words, bits, count, &mut out);
-        return Ok(out.into_iter().map(u64::from).collect());
-    }
-    let bits = bits as usize;
-    let mask = (1u64 << bits) - 1;
-    Ok((0..count)
-        .map(|i| ((data[i / per] as u64) >> ((i % per) * bits)) & mask)
-        .collect())
-}
-
 // ---------- blockstate <-> breg() state ids ----------
 
 /// One palette entry -> this registry's state id. Unknown blocks, properties or
@@ -490,24 +357,6 @@ struct AnvilRegion {
     chunks: std::collections::BTreeMap<(i32, i32), AnvilChunkRecord>,
 }
 
-/// `r.<rx>.<rz>.mca` -> (rx, rz); negative coords parse as written.
-fn anvil_region_coords(path: &std::path::Path) -> Result<(i32, i32), String> {
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .ok_or_else(|| format!("region path has no file name: {}", path.display()))?;
-    let parts: Vec<&str> = stem.split('.').collect();
-    if parts.len() != 3 || parts[0] != "r" {
-        return Err(format!("not a region file name: {}", path.display()));
-    }
-    let rx = parts[1]
-        .parse::<i32>()
-        .map_err(|_| format!("bad region x in {}", path.display()))?;
-    let rz = parts[2]
-        .parse::<i32>()
-        .map_err(|_| format!("bad region z in {}", path.display()))?;
-    Ok((rx, rz))
-}
 
 /// `RegionFile.getTimestamp()`: the unix epoch second a 1.21.1 server stamps into
 /// a slot's timestamp entry — on a write and on `RegionFile.clear` alike.
@@ -558,184 +407,6 @@ fn anvil_decompress(compression: u8, payload: &[u8]) -> Result<Vec<u8>, String> 
     Ok(out)
 }
 
-/// Decompress one `LZ4Block`-framed (type 4) chunk payload, failing closed.
-///
-/// Walks the stream one 21-byte header at a time, so a chunk that spans several
-/// 64 KiB blocks decodes block by block and stops at the empty terminator
-/// header `LZ4BlockOutputStream.finish()` appends — exactly what
-/// `LZ4BlockInputStream.refill` does. Every declared length is checked against
-/// the remaining budget and against the bytes actually present *before*
-/// allocation, and each block's XXH32 trailer must match the block it guards:
-/// vanilla's reader verifies the same value and fails the chunk on a mismatch,
-/// so a slot this codec accepts is a slot vanilla accepts.
-fn anvil_lz4_decompress(payload: &[u8]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    let mut rest = payload;
-    while !rest.is_empty() {
-        let header = rest
-            .get(..ANVIL_LZ4_HEADER_LEN)
-            .ok_or_else(|| format!("truncated LZ4 block header: {} bytes left", rest.len()))?;
-        if header.get(..8) != Some(ANVIL_LZ4_MAGIC.as_slice()) {
-            return Err("LZ4 chunk payload lacks the LZ4Block magic".to_string());
-        }
-        let method = header[8] & 0xf0;
-        let compressed_len =
-            u32::from_le_bytes([header[9], header[10], header[11], header[12]]) as usize;
-        let original_len =
-            u32::from_le_bytes([header[13], header[14], header[15], header[16]]) as usize;
-        let check = u32::from_le_bytes([header[17], header[18], header[19], header[20]]);
-        // The terminator: `finish()` writes zero lengths and a zero checksum.
-        if original_len == 0 && compressed_len == 0 {
-            if check != 0 {
-                return Err("LZ4 stream terminator carries a checksum".to_string());
-            }
-            return Ok(out);
-        }
-        if !matches!(method, ANVIL_LZ4_METHOD_RAW | ANVIL_LZ4_METHOD_LZ4) {
-            return Err(format!(
-                "LZ4 block declares unknown compression method {method:#04x}"
-            ));
-        }
-        if original_len > ANVIL_LZ4_BLOCK_SIZE {
-            return Err(format!(
-                "LZ4 block declares {original_len} bytes, over the {ANVIL_LZ4_BLOCK_SIZE}-byte block size"
-            ));
-        }
-        if out.len().saturating_add(original_len) > ANVIL_CHUNK_NBT_BUDGET {
-            return Err("chunk NBT exceeds size budget".to_string());
-        }
-        let body = &rest[ANVIL_LZ4_HEADER_LEN..];
-        let block = body.get(..compressed_len).ok_or_else(|| {
-            format!(
-                "LZ4 block declares {compressed_len} compressed bytes, {} present",
-                body.len()
-            )
-        })?;
-        let block_out = if method == ANVIL_LZ4_METHOD_RAW {
-            // A raw block is stored verbatim, so its lengths must agree.
-            if compressed_len != original_len {
-                return Err("raw LZ4 block lengths disagree".to_string());
-            }
-            block.to_vec()
-        } else {
-            megu_core::lz4::decompress_block_exact(block, original_len)
-                .map_err(|e| format!("invalid LZ4 chunk block: {e}"))?
-        };
-        if anvil_lz4_check(&block_out) != check {
-            return Err("LZ4 block checksum mismatch".to_string());
-        }
-        out.extend_from_slice(&block_out);
-        rest = &body[compressed_len..];
-    }
-    // `LZ4BlockInputStream` is built with `stopOnEmptyBlock`, so a payload that
-    // stops between blocks is a truncated stream, never a clean end.
-    Err(format!(
-        "LZ4 stream ends without its empty terminator block ({} bytes decoded)",
-        out.len()
-    ))
-}
-
-/// Encode one chunk payload as an `LZ4Block` stream: one 21-byte header per
-/// 64 KiB of uncompressed input, then the empty terminator header. The write
-/// lane re-encodes a read slot as deflate (`anvil_writable_compression`), but
-/// decoding and encoding have to agree byte for byte or a round-trip through
-/// an LZ4 slot is impossible.
-fn anvil_lz4_compress(nbt: &[u8]) -> Vec<u8> {
-    let blocks = nbt.len().div_ceil(ANVIL_LZ4_BLOCK_SIZE);
-    let mut out = Vec::with_capacity(nbt.len() + (blocks + 1) * ANVIL_LZ4_HEADER_LEN);
-    for block in nbt.chunks(ANVIL_LZ4_BLOCK_SIZE) {
-        let packed = megu_core::lz4::compress_block(block);
-        // lz4-java stores a block raw whenever compressing it did not shrink
-        // it, so the decoder's `compressed_len != original_len` rule holds.
-        let (method, body) = if packed.len() < block.len() {
-            (ANVIL_LZ4_METHOD_LZ4, packed.as_slice())
-        } else {
-            (ANVIL_LZ4_METHOD_RAW, block)
-        };
-        out.extend_from_slice(&ANVIL_LZ4_MAGIC);
-        out.push(method | ANVIL_LZ4_TOKEN_LEVEL);
-        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-        out.extend_from_slice(&(block.len() as u32).to_le_bytes());
-        out.extend_from_slice(&anvil_lz4_check(block).to_le_bytes());
-        out.extend_from_slice(body);
-    }
-    out.extend_from_slice(&ANVIL_LZ4_MAGIC);
-    out.push(ANVIL_LZ4_METHOD_RAW | ANVIL_LZ4_TOKEN_LEVEL);
-    out.extend_from_slice(&[0u8; 12]);
-    out
-}
-
-/// The per-block XXH32 trailer: lz4-java hashes the *uncompressed* block with
-/// `DEFAULT_SEED`, and `LZ4BlockInputStream` rejects a block whose trailer
-/// disagrees with what it inflated.
-///
-/// The trailer is the hash through lz4-java's `StreamingXXHash32.asChecksum()`
-/// adapter, whose `getValue()` returns `getValue() & 0x0FFFFFFF` — the writer and
-/// the reader both go through it, so the top four bits of the hash never reach
-/// the file and masking here is what makes a written slot readable by vanilla.
-fn anvil_lz4_check(block: &[u8]) -> u32 {
-    anvil_xxh32(block, ANVIL_LZ4_CHECK_SEED) & 0x0fff_ffff
-}
-
-/// XXH32 (32-bit XXHash), the checksum lz4-java's block stream carries per
-/// block. Kept local because this framing is its only consumer in the tree:
-/// [`anvil_lz4_check`] is the trailer, `megu_core` owns the block codec itself.
-fn anvil_xxh32(bytes: &[u8], seed: u32) -> u32 {
-    const P1: u32 = 0x9E37_79B1;
-    const P2: u32 = 0x85EB_CA77;
-    const P3: u32 = 0xC2B2_AE3D;
-    const P4: u32 = 0x27D4_EB2F;
-    const P5: u32 = 0x1656_67B1;
-    let lane =
-        |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
-    let mut at = 0usize;
-    let mut hash = if bytes.len() >= 16 {
-        let mut acc = [
-            seed.wrapping_add(P1).wrapping_add(P2),
-            seed.wrapping_add(P2),
-            seed,
-            seed.wrapping_sub(P1),
-        ];
-        while at + 16 <= bytes.len() {
-            for (nth, a) in acc.iter_mut().enumerate() {
-                *a = a
-                    .wrapping_add(lane(at + nth * 4).wrapping_mul(P2))
-                    .rotate_left(13)
-                    .wrapping_mul(P1);
-            }
-            at += 16;
-        }
-        acc[0]
-            .rotate_left(1)
-            .wrapping_add(acc[1].rotate_left(7))
-            .wrapping_add(acc[2].rotate_left(12))
-            .wrapping_add(acc[3].rotate_left(18))
-    } else {
-        seed.wrapping_add(P5)
-    };
-    hash = hash.wrapping_add(bytes.len() as u32);
-    while at + 4 <= bytes.len() {
-        hash = hash
-            .wrapping_add(lane(at).wrapping_mul(P3))
-            .rotate_left(17)
-            .wrapping_mul(P4);
-        at += 4;
-    }
-    while at < bytes.len() {
-        hash = hash
-            .wrapping_add(u32::from(bytes[at]).wrapping_mul(P5))
-            .rotate_left(11)
-            .wrapping_mul(P1);
-        at += 1;
-    }
-    hash ^= hash >> 15;
-    hash = hash.wrapping_mul(P2);
-    hash ^= hash >> 13;
-    hash = hash.wrapping_mul(P3);
-    hash ^= hash >> 16;
-    hash
-}
-
 fn anvil_compress(compression: u8, nbt: &[u8]) -> Result<Vec<u8>, String> {
     match compression {
         1 => {
@@ -759,25 +430,6 @@ fn anvil_compress(compression: u8, nbt: &[u8]) -> Result<Vec<u8>, String> {
     }
 }
 
-/// The compression flavour a region record is *written* with: a chunk read from
-/// an LZ4 slot is re-encoded as deflate.
-///
-/// Vanilla never carries a slot's previous flavour forward — `RegionFile`'s
-/// `ChunkBuffer` ctor writes `RegionFileVersion.getSelected().getId()` as the
-/// version byte of every slot it stores — so the written flavour is the
-/// configured one, and this codec's configuration is deflate. Deflate also
-/// keeps the external-chunk path (`> 255` sectors) available, whose stub
-/// carries the same selected id. `anvil_compress` still encodes a faithful
-/// type-4 stream, so an LZ4 round-trip is available to the codec.
-#[cfg(test)]
-fn anvil_writable_compression(compression: u8) -> u8 {
-    if compression == 4 {
-        2
-    } else {
-        compression
-    }
-}
-
 /// Read one `r.<rx>.<rz>.mca`: the 4 KiB location table, the 4 KiB timestamp
 /// table, then each live slot's `len | compression | payload` record. Strict:
 /// the first corrupt slot aborts the read — the merge-write path depends on
@@ -787,77 +439,6 @@ fn anvil_writable_compression(compression: u8) -> u8 {
 #[cfg(test)]
 fn read_region_file(path: &std::path::Path) -> Result<AnvilRegion, String> {
     read_region_file_impl(path, false).map(|(region, _)| region)
-}
-
-/// Drop a staged sibling file, reporting instead of swallowing a failure: a
-/// stranded `*.tmp`/`*_new` is recoverable on its own, but only if the operator
-/// can see that the cleanup failed.
-fn anvil_discard_staged(path: &std::path::Path) {
-    match std::fs::remove_file(path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => eprintln!("anvil: cannot remove staged {}: {e}", path.display()),
-    }
-}
-
-/// `path.tmp` -> `path`, fsynced before the rename — the same discipline
-/// `write_world_file` uses for the v2 save, minus its backup generations.
-fn anvil_atomic_write(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
-    let _write = anvil_lock(&ANVIL_ATOMIC_WRITE_LOCK);
-    let mut tmp_name = path.as_os_str().to_owned();
-    tmp_name.push(".tmp");
-    let tmp = std::path::PathBuf::from(tmp_name);
-    {
-        let mut f = std::fs::File::create(&tmp)
-            .map_err(|e| format!("cannot create {}: {e}", tmp.display()))?;
-        if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
-            drop(f);
-            anvil_discard_staged(&tmp);
-            return Err(format!("cannot write {}: {e}", tmp.display()));
-        }
-    }
-    std::fs::rename(&tmp, path).map_err(|e| {
-        anvil_discard_staged(&tmp);
-        format!(
-            "cannot rename {} over {}: {e}",
-            tmp.display(),
-            path.display()
-        )
-    })?;
-    // Pin the directory entry too: without it a crash can roll the rename back
-    // even though every staged byte was fsynced first.
-    anvil_sync_parent_dir(path);
-    Ok(())
-}
-
-/// Append one `len | compression | payload` record to a region body, padded to
-/// the next sector; returns its start sector.
-#[cfg(test)]
-fn anvil_region_record(body: &mut Vec<u8>, len: u32, compression: u8, payload: &[u8]) -> usize {
-    let offset = 2 + body.len() / ANVIL_SECTOR;
-    body.extend_from_slice(&len.to_be_bytes());
-    body.push(compression);
-    body.extend_from_slice(payload);
-    body.resize(body.len().div_ceil(ANVIL_SECTOR) * ANVIL_SECTOR, 0);
-    offset
-}
-
-/// Point one chunk slot at `offset`/`sectors` and stamp its record time.
-#[cfg(test)]
-fn anvil_region_locate(
-    locations: &mut [u8; ANVIL_SECTOR],
-    timestamps: &mut [u8; ANVIL_SECTOR],
-    cx: i32,
-    cz: i32,
-    offset: usize,
-    sectors: u8,
-    timestamp: u32,
-) {
-    let slot = ((cx & 31) + (cz & 31) * 32) as usize;
-    let offset = (offset as u32).to_be_bytes();
-    locations[slot * 4..slot * 4 + 3].copy_from_slice(&offset[1..]);
-    locations[slot * 4 + 3] = sectors;
-    timestamps[slot * 4..slot * 4 + 4].copy_from_slice(&timestamp.to_be_bytes());
 }
 
 /// Write `region` to `path`, which must be named `r.<rx>.<rz>.mca` for the chunk
@@ -928,26 +509,6 @@ include!("region.rs");
 
 // ---------- chunk NBT <-> megu section/state model ----------
 
-/// One 16x16x16 section decoded to this registry's state ids. `biomes` keeps the
-/// canonical names (import does not apply them; `anvil_remember_chunk` files them
-/// in `anvil_section_biomes` and an export re-emits them for the same section).
-/// `tombstones` maps a cell index whose palette entry the block registry could
-/// not resolve (a mod block like `mekanism:metallurgic_infuser`) to that entry's
-/// verbatim compound — decoding mapped the cell to air, but the original
-/// `{Name, Properties}` is kept so a re-encode restores it instead of erasing
-/// the block.
-#[derive(Clone, Debug, PartialEq)]
-struct AnvilSection {
-    y: i8,
-    blocks: Box<[u32; 4096]>,
-    /// Cell index -> original palette-entry compound for cells the registry
-    /// does not know. Empty for sections whose palette fully resolved.
-    tombstones: HashMap<u16, AnvilNbt>,
-    biomes: Option<Box<[String; 64]>>,
-    block_light: Option<Box<[u8; 2048]>>,
-    sky_light: Option<Box<[u8; 2048]>>,
-}
-
 /// A decoded vanilla chunk: everything `world()` needs plus the fields this
 /// server preserves but does not consume.
 #[derive(Clone, Debug, PartialEq)]
@@ -964,115 +525,34 @@ struct AnvilChunk {
     dropped_sections: usize,
 }
 
-fn anvil_light(sec: &AnvilNbt, key: &str) -> Option<Box<[u8; 2048]>> {
-    match sec.get(key) {
-        Some(AnvilNbt::ByteArray(v)) if v.len() == 2048 => {
-            let mut light = Box::new([0u8; 2048]);
-            light.copy_from_slice(v);
-            Some(light)
-        }
-        _ => None,
-    }
-}
-
-/// One section entry -> `Some(section)`, or `None` when the entry carries no
-/// section index (`Y` — or the lowercase `y` spelling some 1.21.2+ toolchains
-/// emit) and so cannot be placed. An unplaceable entry is dropped and counted,
-/// not a chunk-wide decode failure; the fields below stay optional exactly as
-/// they are on the wire (`block_states`, `biomes`, both light arrays), and any
-/// real structural error inside them still fails the chunk.
+/// Root-Tag adapter over the pure section decoder.
 fn anvil_section_from_nbt(
     sec: &AnvilNbt,
     unknown: &mut usize,
 ) -> Result<Option<AnvilSection>, String> {
-    let Some(y) = anvil_i8(sec, "Y").or_else(|| anvil_i8(sec, "y")) else {
-        return Ok(None);
-    };
-    let mut blocks = Box::new([0u32; 4096]);
-    let mut tombstones: HashMap<u16, AnvilNbt> = HashMap::new();
-    if let Some(bs) = sec.get("block_states") {
-        let palette_tag = bs
-            .get("palette")
-            .and_then(AnvilNbt::list)
-            .ok_or("block_states palette missing")?;
-        let mut palette = Vec::with_capacity(palette_tag.len());
-        // Palette positions whose entry resolved to no known state: those
-        // decode as air but keep their original compound so a re-encode can
-        // restore them instead of writing air over a mod block.
-        let mut unresolved: HashMap<usize, AnvilNbt> = HashMap::new();
-        for (pi, entry) in palette_tag.iter().enumerate() {
-            let before = *unknown;
-            palette.push(anvil_state_id(entry, unknown));
-            if *unknown != before {
-                unresolved.insert(pi, entry.clone());
+    let core = anvil_to_core_nbt(sec);
+    megu_state_store::anvil_codecs::chunk::codec_nbt_section_from_nbt(
+        &core,
+        &mut |entry: &megu_core::nbt::Tag| {
+            let root = anvil_from_core_nbt(entry.clone());
+            let mut local_unknown = 0usize;
+            let state = anvil_state_id(&root, &mut local_unknown);
+            if local_unknown > 0 {
+                None
+            } else {
+                Some(state)
             }
-        }
-        match bs.get("data") {
-            Some(AnvilNbt::LongArray(data)) => {
-                let bits = anvil_bits_for(palette.len(), 4);
-                for (i, p) in anvil_unpack_longs(data, bits, 4096)?.iter().enumerate() {
-                    let pi = *p as usize;
-                    blocks[i] = *palette
-                        .get(pi)
-                        .ok_or("block_states palette index out of range")?;
-                    if let Some(entry) = unresolved.get(&pi) {
-                        tombstones.insert(i as u16, entry.clone());
-                    }
-                }
-            }
-            Some(_) => return Err("block_states data is not a long array".to_string()),
-            None => {
-                if palette.len() != 1 {
-                    return Err("block_states data missing".to_string());
-                }
-                blocks.fill(palette[0]);
-                if let Some(entry) = unresolved.get(&0) {
-                    for i in 0..4096u16 {
-                        tombstones.insert(i, entry.clone());
-                    }
-                }
-            }
-        }
-    }
-    let mut biomes = None;
-    if let Some(bi) = sec.get("biomes") {
-        let palette_tag = bi
-            .get("palette")
-            .and_then(AnvilNbt::list)
-            .ok_or("biomes palette missing")?;
-        let mut names = Vec::with_capacity(palette_tag.len());
-        for entry in palette_tag {
-            names.push(anvil_str_of(entry).ok_or("biome palette entry is not a string")?);
-        }
-        let mut cells = Box::new(std::array::from_fn::<String, 64, _>(|_| String::new()));
-        match bi.get("data") {
-            Some(AnvilNbt::LongArray(data)) => {
-                let bits = anvil_bits_for(names.len(), 1);
-                for (i, p) in anvil_unpack_longs(data, bits, 64)?.iter().enumerate() {
-                    cells[i] = names
-                        .get(*p as usize)
-                        .ok_or("biomes palette index out of range")?
-                        .clone();
-                }
-            }
-            Some(_) => return Err("biomes data is not a long array".to_string()),
-            None => {
-                if names.len() != 1 {
-                    return Err("biomes data missing".to_string());
-                }
-                cells.fill(names[0].clone());
-            }
-        }
-        biomes = Some(cells);
-    }
-    Ok(Some(AnvilSection {
-        y,
-        blocks,
-        tombstones,
-        biomes,
-        block_light: anvil_light(sec, "BlockLight"),
-        sky_light: anvil_light(sec, "SkyLight"),
-    }))
+        },
+        unknown,
+    )
+}
+
+fn anvil_section_to_nbt(sec: &AnvilSection) -> AnvilNbt {
+    anvil_from_core_nbt(
+        megu_state_store::anvil_codecs::chunk::codec_nbt_section_to_nbt(sec, &|st: u32| {
+            anvil_to_core_nbt(&anvil_state_entry(st))
+        }),
+    )
 }
 
 /// Decode one chunk record's root compound. `fallback` supplies the position
@@ -1125,62 +605,6 @@ fn anvil_chunk_from_nbt(nbt: &AnvilNbt, fallback: (i32, i32)) -> Result<AnvilChu
 // silently destroys a player's world, so each is captured at decode into a
 // bounded per-record map and merged back when that record re-encodes.
 
-/// Root-compound keys `anvil_chunk_to_nbt` emits itself. Every other root
-/// entry a loaded chunk carries — including `block_ticks`/`fluid_ticks`,
-/// which pass straight back through — is preserved and merged on re-encode.
-const ANVIL_CHUNK_EMITTED_KEYS: &[&str] = &[
-    "DataVersion",
-    "xPos",
-    "zPos",
-    "yPos",
-    "Status",
-    "sections",
-    "block_entities",
-];
-
-/// Root-compound keys `playerdata_nbt_root` emits itself (the `PlayerSave`
-/// schema plus the `UUID` int array); every other root entry a player file
-/// carries is preserved and merged on re-encode.
-const ANVIL_PLAYER_EMITTED_KEYS: &[&str] = &[
-    "DataVersion",
-    "Dimension",
-    "Pos",
-    "Rotation",
-    "Health",
-    "AbsorptionAmount",
-    "foodLevel",
-    "foodSaturationLevel",
-    "foodExhaustionLevel",
-    "foodTickTimer",
-    "XpLevel",
-    "XpP",
-    "XpTotal",
-    "playerGameType",
-    "previousPlayerGameType",
-    "SelectedItemSlot",
-    "Inventory",
-    "EnderItems",
-    "ActiveEffects",
-    "active_effects",
-    "SpawnDimension",
-    "SpawnX",
-    "SpawnY",
-    "SpawnZ",
-    "SpawnAngle",
-    "SpawnForced",
-    // Read on the way in (that is how a file this build wrote before 1.21.1's
-    // block position is stepped back onto the block), never written: vanilla has
-    // no such key, so listing it here is also what drops a legacy byte from a
-    // file instead of carrying it forward as a preserved extra.
-    "SpawnKind",
-    "UUID",
-];
-
-/// Per-record bound on preserved root fields. A legitimate 1.21.1 chunk or
-/// player file carries well under a hundred root entries; the cap keeps a
-/// hostile file from growing the preservation maps without bound.
-const ANVIL_PRESERVE_MAX_FIELDS: usize = 128;
-
 /// The root-compound entries of `root` whose keys are not in `emitted`,
 /// sorted by the compound's own key order and bounded by `max` — the caller's
 /// per-record ceiling, since a chunk root and a `level.dat` root do not carry
@@ -1190,23 +614,16 @@ fn anvil_preserved_root_fields(
     emitted: &[&str],
     max: usize,
 ) -> std::collections::BTreeMap<crate::nbt::NbtString, AnvilNbt> {
-    let mut kept = std::collections::BTreeMap::new();
-    let AnvilNbt::Compound(fields) = root else {
-        return kept;
-    };
-    for (key, value) in fields {
-        if kept.len() >= max {
-            break;
-        }
-        if emitted
-            .iter()
-            .any(|k| String::from_utf16_lossy(&key.0) == *k)
-        {
-            continue;
-        }
-        kept.insert(key.clone(), value.clone());
-    }
-    kept
+    let core = anvil_to_core_nbt(root);
+    megu_state_store::anvil_codecs::nbt::anvil_preserved_root_fields_core(&core, emitted, max)
+        .into_iter()
+        .map(|(k, v)| {
+            (
+                crate::nbt::NbtString(k.0),
+                anvil_from_core_nbt(v),
+            )
+        })
+        .collect()
 }
 
 /// Unknown root-NBT entries of decoded chunks, keyed `(dim, cx, cz)`: what
@@ -1231,55 +648,6 @@ fn anvil_block_tombstones() -> &'static LockedMap<DimChunkKey, HashMap<i8, HashM
 {
     ANVIL_BLOCK_TOMBSTONES.get_or_init(|| Mutex::new(HashMap::new()))
 }
-
-/// One imported section's 4x4x4 biome cells, kept in the palette form the
-/// section itself stores them in: the source's names deduped in first-seen order
-/// plus one palette index per cell. Biome cells are data — the live world never
-/// edits them (`anvil_chunk_edits` applies blocks only), so a section an import
-/// decoded still holds exactly the source's cells when that chunk saves. The
-/// palette form costs one name plus 64 bytes for the common single-biome
-/// section, instead of 64 owned strings per section for every imported chunk.
-#[derive(Clone, Debug, PartialEq)]
-struct AnvilSectionBiomes {
-    palette: Vec<String>,
-    cells: [u8; 64],
-}
-
-impl AnvilSectionBiomes {
-    /// A decoded section's 64 cell names as a palette. `None` when the section
-    /// carries a name the encoder could not place — an empty string, which
-    /// vanilla never writes, so the section falls back to the generator answer
-    /// instead of inheriting a broken palette.
-    fn from_names(names: &[String; 64]) -> Option<AnvilSectionBiomes> {
-        if names.iter().any(|name| name.is_empty()) {
-            return None;
-        }
-        let mut palette: Vec<String> = Vec::new();
-        let mut cells = [0u8; 64];
-        for (cell, name) in names.iter().enumerate() {
-            cells[cell] = match palette.iter().position(|kept| kept == name) {
-                Some(index) => index as u8,
-                None => {
-                    palette.push(name.clone());
-                    (palette.len() - 1) as u8
-                }
-            };
-        }
-        Some(AnvilSectionBiomes { palette, cells })
-    }
-
-    /// The section's 64 cell names, the shape `anvil_section_to_nbt` writes.
-    fn to_names(&self) -> Box<[String; 64]> {
-        Box::new(std::array::from_fn(|cell| {
-            self.palette[self.cells[cell] as usize].clone()
-        }))
-    }
-}
-
-/// Bound on the sections one chunk's source biomes are retained for: vanilla's
-/// tallest dimension has 24, and a 1.21.1 section list is otherwise bounded only
-/// by the chunk NBT budget, so the cap only trims hostile input.
-const ANVIL_SOURCE_SECTIONS_PER_CHUNK: usize = 64;
 
 /// The imported biome overlay: `(dim, cx, cz)` -> section `Y` -> the source's
 /// cells. Captured at decode; an export re-emits them for the same section, so a
@@ -1353,50 +721,6 @@ fn anvil_playerdata_preserved(
     ANVIL_PLAYER_PRESERVED.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// `Data`-compound keys `anvil_level_dat_from_state` emits itself. Every other
-/// root entry a loaded `level.dat` carries — `Player`, `DataPacks`,
-/// `enabled_features`, `ServerBrands`, `initialized`, the newer
-/// `WorldGenSettings` shape, a mod's own world keys — is preserved and merged
-/// back on the next write, because a save that only emits the fields this
-/// codec models silently deletes them.
-const ANVIL_LEVEL_EMITTED_KEYS: &[&str] = &[
-    "DataVersion",
-    "version",
-    "Version",
-    "LevelName",
-    "WorldGenSettings",
-    "SpawnX",
-    "SpawnY",
-    "SpawnZ",
-    "SpawnAngle",
-    "Time",
-    "DayTime",
-    "Difficulty",
-    "DifficultyLocked",
-    "GameType",
-    "allowCommands",
-    "hardcore",
-    "raining",
-    "rainTime",
-    "thundering",
-    "thunderTime",
-    "clearWeatherTime",
-    "BorderCenterX",
-    "BorderCenterZ",
-    "BorderSize",
-    "BorderSizeLerpTarget",
-    "BorderSizeLerpTime",
-    "BorderWarningBlocks",
-    "BorderWarningTime",
-    "BorderDamagePerBlock",
-    "BorderSafeZone",
-    "GameRules",
-];
-
-/// Bound on the preserved `level.dat` root entries. One world per process and a
-/// legitimate file carries a few dozen, so the cap only trims hostile input.
-const ANVIL_LEVEL_PRESERVED_MAX_FIELDS: usize = ANVIL_PRESERVE_MAX_FIELDS;
-
 /// Unknown root-`Data` entries of the loaded `level.dat`. One world per process,
 /// so this is a single bounded slot rather than a keyed registry; the newest
 /// applied load wins, exactly as `anvil_chunk_preserved` does per chunk.
@@ -1412,8 +736,9 @@ fn anvil_level_preserved(
 /// `ANVIL_LEVEL_PRESERVED_MAX_FIELDS`. An empty capture clears the slot so a
 /// world swapped in without extras cannot inherit the previous world's keys.
 fn anvil_remember_level_dat(level: &AnvilLevelDat) {
+    let data = level.root_data();
     let extras = anvil_preserved_root_fields(
-        level.data(),
+        &data,
         ANVIL_LEVEL_EMITTED_KEYS,
         ANVIL_LEVEL_PRESERVED_MAX_FIELDS,
     );
@@ -1443,7 +768,14 @@ fn anvil_remember_chunk(dim: DimId, chunk: &AnvilChunk, root: &AnvilNbt) {
     let mut tombstones: HashMap<i8, HashMap<u16, AnvilNbt>> = HashMap::new();
     for section in &chunk.sections {
         if !section.tombstones.is_empty() {
-            tombstones.insert(section.y, section.tombstones.clone());
+            tombstones.insert(
+                section.y,
+                section
+                    .tombstones
+                    .iter()
+                    .map(|(cell, entry)| (*cell, anvil_from_core_nbt(entry.clone())))
+                    .collect(),
+            );
         }
     }
     let mut map = anvil_lock(anvil_block_tombstones());
@@ -1476,127 +808,6 @@ fn anvil_remember_chunk(dim: DimId, chunk: &AnvilChunk, root: &AnvilNbt) {
     }
 }
 
-/// The `data` long array for one section's 4096 palette indices, or `None`
-/// when a single-entry palette makes it implicit (the exact 1.21.1 omission).
-fn anvil_pack_section(cells: &[u32; 4096], palette: &mut Vec<u32>) -> Option<Vec<i64>> {
-    let mut index_of = HashMap::with_capacity(64);
-    let mut indices = Vec::with_capacity(4096);
-    for &st in cells {
-        let next = palette.len();
-        let idx = *index_of.entry(st).or_insert_with(|| {
-            palette.push(st);
-            next
-        });
-        indices.push(idx as u64);
-    }
-    if palette.len() == 1 {
-        return None;
-    }
-    Some(anvil_pack_longs(&indices, anvil_bits_for(palette.len(), 4)))
-}
-
-/// One cell's encode-time value: a live registry state id, or the verbatim
-/// palette-entry compound a mod block kept in the source file.
-#[derive(Clone, Debug, PartialEq)]
-enum AnvilSectionCell {
-    State(u32),
-    Tombstone(AnvilNbt),
-}
-
-/// Assemble one chunk's `sections` list entry: `Y`, `block_states`, `biomes`,
-/// and the two light arrays when they exist. Cells whose tombstone marks an
-/// unresolved mod-block palette entry contribute that entry verbatim — a
-/// cell that still decodes to air (its tombstone state) restores the mod
-/// block; a cell gameplay overwrote with a real state keeps the new state.
-fn anvil_section_to_nbt(sec: &AnvilSection) -> AnvilNbt {
-    let mut palette: Vec<AnvilSectionCell> = Vec::new();
-    let data = if sec.tombstones.is_empty() {
-        let mut ids = Vec::new();
-        let data = anvil_pack_section(&sec.blocks, &mut ids);
-        palette = ids.into_iter().map(AnvilSectionCell::State).collect();
-        data
-    } else {
-        // Tombstone-aware packing: palette entries are full compounds, so a
-        // mod block's `Properties` ride along byte-for-byte. A cell still at
-        // state 0 (the id a mod block decoded as) rewrites its tombstone;
-        // any other state wins over the tombstone.
-        let mut indices = Vec::with_capacity(4096);
-        for (i, &st) in sec.blocks.iter().enumerate() {
-            let cell = match (st == 0, sec.tombstones.get(&(i as u16))) {
-                (true, Some(entry)) => AnvilSectionCell::Tombstone(entry.clone()),
-                _ => AnvilSectionCell::State(st),
-            };
-            let idx = match palette.iter().position(|p| *p == cell) {
-                Some(p) => p,
-                None => {
-                    palette.push(cell);
-                    palette.len() - 1
-                }
-            };
-            indices.push(idx as u64);
-        }
-        if palette.len() <= 1 {
-            None
-        } else {
-            Some(anvil_pack_longs(&indices, anvil_bits_for(palette.len(), 4)))
-        }
-    };
-    let mut block_states = vec![(
-        "palette",
-        anvil_list(
-            palette
-                .iter()
-                .map(|cell| match cell {
-                    AnvilSectionCell::State(st) => anvil_state_entry(*st),
-                    AnvilSectionCell::Tombstone(entry) => entry.clone(),
-                })
-                .collect(),
-        ),
-    )];
-    if let Some(data) = data {
-        block_states.push(("data", AnvilNbt::LongArray(data)));
-    }
-    let mut fields = vec![
-        ("Y", AnvilNbt::Byte(sec.y)),
-        ("block_states", anvil_obj(&block_states)),
-    ];
-    let names: &[String] = sec.biomes.as_deref().map(|b| b.as_slice()).unwrap_or(&[]);
-    let mut bpal: Vec<&str> = Vec::new();
-    let mut bindices = Vec::with_capacity(64);
-    for name in names.iter().map(String::as_str) {
-        let idx = match bpal.iter().position(|&n| n == name) {
-            Some(i) => i,
-            None => {
-                bpal.push(name);
-                bpal.len() - 1
-            }
-        };
-        bindices.push(idx as u64);
-    }
-    if bpal.is_empty() {
-        bpal.push("minecraft:plains");
-        bindices = vec![0; 64];
-    }
-    let mut biomes = vec![(
-        "palette",
-        anvil_list(bpal.iter().map(|n| anvil_s(n)).collect()),
-    )];
-    if bpal.len() != 1 {
-        biomes.push((
-            "data",
-            AnvilNbt::LongArray(anvil_pack_longs(&bindices, anvil_bits_for(bpal.len(), 1))),
-        ));
-    }
-    fields.push(("biomes", anvil_obj(&biomes)));
-    if let Some(light) = &sec.block_light {
-        fields.push(("BlockLight", AnvilNbt::ByteArray(light.to_vec())));
-    }
-    if let Some(light) = &sec.sky_light {
-        fields.push(("SkyLight", AnvilNbt::ByteArray(light.to_vec())));
-    }
-    anvil_obj(&fields)
-}
-
 // ---------- Heightmaps recomputed from the cells being written ----------
 //
 // Vanilla recomputes a chunk's `Heightmaps` on every `setBlock`
@@ -1609,91 +820,26 @@ fn anvil_section_to_nbt(sec: &AnvilSection) -> AnvilNbt {
 // (`heightmap_counts`), the same question vanilla's `Types.isOpaque` and
 // `Types.isOpaqueAfterLeaves` answer.
 
-/// The four persisted heightmap types, keyed by vanilla's compound entry name.
-/// `WORLD_SURFACE_WG`/`OCEAN_FLOOR_WG` are generation scratch and never saved.
-const ANVIL_HEIGHTMAP_TYPES: [(&str, crate::block_registry::HeightmapKind); 4] = [
-    (
-        "WORLD_SURFACE",
-        crate::block_registry::HeightmapKind::WorldSurface,
-    ),
-    (
-        "OCEAN_FLOOR",
-        crate::block_registry::HeightmapKind::OceanFloor,
-    ),
-    (
-        "MOTION_BLOCKING",
-        crate::block_registry::HeightmapKind::MotionBlocking,
-    ),
-    (
-        "MOTION_BLOCKING_NO_LEAVES",
-        crate::block_registry::HeightmapKind::MotionBlockingNoLeaves,
-    ),
-];
-
-/// `Heightmaps` for the sections a chunk record is about to carry, or `None`
-/// when no block registry is loaded — a build without the vanilla data cannot ask
-/// the predicates, so the preserved source arrays stay authoritative there.
-///
-/// Each array is indexed `(z << 4) | x` and holds the first free `y` *relative to
-/// the dimension floor*: vanilla's `Heightmap.getFirstAvailable` adds `minY`
-/// back, which is what makes nine bits enough for a 384-block world
-/// (`tools/heightmap_diff.py` decodes a real chunk the same way). A column whose
-/// cells match no predicate keeps `0` — floor-relative `minY`, the answer
-/// `GenerationContext::heightmap_above` gives for an empty column.
+/// Root-registry adapter over the pure heightmap recomputation.
 fn anvil_heightmaps(dim: DimId, sections: &[AnvilSection]) -> Option<AnvilNbt> {
     use crate::block_registry::HeightmapKind;
     let reg = breg()?;
-    let min_y = dim.min_y();
-    let height = dim.height();
-    let bits = anvil_bits_for(height as usize + 1, 4);
-    // Sections are encoded in ascending `y` order by every caller, but a decoded
-    // record need not be: sort before scanning so "the highest matching cell"
-    // really is the first one the reverse walk meets.
-    let mut by_y: Vec<&AnvilSection> = sections.iter().collect();
-    by_y.sort_by_key(|sec| sec.y);
-    let mut types: Vec<(&str, AnvilNbt)> = Vec::with_capacity(ANVIL_HEIGHTMAP_TYPES.len());
-    for (name, kind) in ANVIL_HEIGHTMAP_TYPES {
-        let mut values = vec![0u64; 256];
-        for lz in 0..16i32 {
-            for lx in 0..16i32 {
-                let mut first_free = None;
-                for sec in by_y.iter().rev() {
-                    let base = i32::from(sec.y) * 16;
-                    for ly in (0..16i32).rev() {
-                        let y = base + ly;
-                        if y < min_y || y >= min_y + height {
-                            continue;
-                        }
-                        let cell = ((ly << 8) | (lz << 4) | lx) as usize;
-                        let state = sec.blocks[cell];
-                        // A tombstoned cell re-encodes the mod block it was only
-                        // while it still holds the air state the decode left in it
-                        // (`anvil_section_to_nbt` applies the same rule). No
-                        // predicate can be asked about that block, so count it for
-                        // the three maps every block satisfies and never for the
-                        // leaf variant: that reading cannot hide terrain from the
-                        // client's skylight. A cell gameplay overwrote keeps its
-                        // real state and is asked the real predicate.
-                        let counts = if state == 0 && sec.tombstones.contains_key(&(cell as u16)) {
-                            !matches!(kind, HeightmapKind::MotionBlockingNoLeaves)
-                        } else {
-                            reg.heightmap_counts(state, kind)
-                        };
-                        if counts {
-                            first_free = Some((y + 1 - min_y) as u64);
-                            break;
-                        }
-                    }
-                    if first_free.is_some() {
-                        break;
-                    }
-                }
-                values[((lz << 4) | lx) as usize] = first_free.unwrap_or(0);
-            }
-        }
-        types.push((name, AnvilNbt::LongArray(anvil_pack_longs(&values, bits))));
-    }
-    Some(anvil_obj(&types))
+    let mut counts = |state: u32, kind: u8| {
+        let kind = match kind {
+            0 => HeightmapKind::WorldSurface,
+            1 => HeightmapKind::OceanFloor,
+            2 => HeightmapKind::MotionBlocking,
+            _ => HeightmapKind::MotionBlockingNoLeaves,
+        };
+        reg.heightmap_counts(state, kind)
+    };
+    megu_state_store::anvil_codecs::chunk::anvil_heightmaps_core(
+        dim.min_y(),
+        dim.height(),
+        sections,
+        &mut counts,
+    )
+    .map(anvil_from_core_nbt)
 }
 
 /// Encode a decoded chunk to the 1.21.1 root compound: `DataVersion`,
@@ -1744,185 +890,70 @@ fn anvil_chunk_to_nbt(dim: DimId, chunk: &AnvilChunk, y_pos: i32) -> AnvilNbt {
 /// A decoded chunk's blocks as `world()` overlay cells for `dim`. Cells outside
 /// the dimension's y window (a corrupt or foreign section list) are skipped.
 fn anvil_chunk_edits(chunk: &AnvilChunk, dim: DimId) -> HashMap<u32, u32> {
-    let mut edits = HashMap::new();
-    let min_y = dim.min_y();
-    let top_y = min_y + dim.height();
-    for sec in &chunk.sections {
-        let sy = i32::from(sec.y) * 16;
-        if sy + 16 <= min_y || sy >= top_y {
-            continue;
-        }
-        for lz in 0..16i32 {
-            for ly in 0..16i32 {
-                for lx in 0..16i32 {
-                    let y = sy + ly;
-                    if y < min_y || y >= top_y {
-                        continue;
-                    }
-                    let st = sec.blocks[((ly << 8) | (lz << 4) | lx) as usize];
-                    edits.insert(local_idx(chunk.cx * 16 + lx, y, chunk.cz * 16 + lz), st);
-                }
-            }
-        }
-    }
-    edits
+    megu_state_store::anvil_codecs::chunk::anvil_chunk_edits_core(
+        dim.min_y(),
+        dim.min_y() + dim.height(),
+        chunk.cx,
+        chunk.cz,
+        &chunk.sections,
+        |x: i32, y: i32, z: i32| local_idx(x, y, z),
+    )
 }
 
 // ---------- level.dat (Gzip NBT, root { Data: {...} }) ----------
 
-/// A parsed `level.dat`: the whole `Data` compound is kept verbatim, so fields
-/// this server does not model (Player, DataPacks, enabled feature flags, custom
-/// generator settings) survive an import -> export cycle byte-for-byte.
-#[derive(Clone, Debug, PartialEq)]
-struct AnvilLevelDat {
-    data: AnvilNbt,
+/// Server-side seams on the pure `level.dat` accessor type.
+trait AnvilLevelDatRootSeam {
+    fn border(&self) -> (f64, f64, f64, f64, f64, f64, f64);
+    fn worldgen_overworld_generator(&self) -> Option<crate::json::J>;
+    fn root_data(&self) -> AnvilNbt;
 }
 
-impl AnvilLevelDat {
-    fn data(&self) -> &AnvilNbt {
-        &self.data
-    }
-    fn data_mut(&mut self) -> &mut AnvilNbt {
-        &mut self.data
+impl AnvilLevelDatRootSeam for AnvilLevelDat {
+    /// (center_x, center_z, size, warning_blocks, warning_time, damage/block, safe_zone).
+    fn border(&self) -> (f64, f64, f64, f64, f64, f64, f64) {
+        (
+            codec_nbt_f64(self.data(), "BorderCenterX").unwrap_or(0.0),
+            codec_nbt_f64(self.data(), "BorderCenterZ").unwrap_or(0.0),
+            codec_nbt_f64(self.data(), "BorderSize").unwrap_or(WORLD_BORDER_MAX_SIZE),
+            codec_nbt_f64(self.data(), "BorderWarningBlocks").unwrap_or(5.0),
+            codec_nbt_f64(self.data(), "BorderWarningTime").unwrap_or(15.0),
+            codec_nbt_f64(self.data(), "BorderDamagePerBlock").unwrap_or(0.2),
+            codec_nbt_f64(self.data(), "BorderSafeZone").unwrap_or(5.0),
+        )
     }
 
-    fn data_version(&self) -> i32 {
-        anvil_i32(self.data(), "DataVersion").unwrap_or(0)
-    }
-    #[cfg(all(test, megu_vanilla_data))]
-    fn version_id(&self) -> i32 {
-        anvil_i32(self.data(), "version").unwrap_or(0)
-    }
-    #[cfg(all(test, megu_vanilla_data))]
-    fn level_name(&self) -> String {
-        anvil_str(self.data(), "LevelName").unwrap_or_default()
-    }
-    fn seed(&self) -> i64 {
-        self.data()
-            .get("WorldGenSettings")
-            .and_then(|w| anvil_i64(w, "seed"))
-            .unwrap_or(0)
-    }
-    /// `WorldGenSettings.dimensions."minecraft:overworld".generator` lowered to
-    /// the shared [`crate::json::J`] shape — the same object a world preset's
-    /// `generator` field carries, so `worldgen::parse_overworld_generator`
-    /// reads an imported world's persisted generator verbatim.
-    pub(crate) fn worldgen_overworld_generator(&self) -> Option<crate::json::J> {
-        let generator = self
-            .data()
+    fn worldgen_overworld_generator(&self) -> Option<crate::json::J> {
+        let data = anvil_from_core_nbt(self.data().clone());
+        let generator = data
             .get("WorldGenSettings")?
             .get("dimensions")?
             .get("minecraft:overworld")?
             .get("generator")?;
         anvil_nbt_to_j(generator)
     }
-    /// (SpawnX, SpawnY, SpawnZ, SpawnAngle).
-    fn spawn(&self) -> (i32, i32, i32, f32) {
-        (
-            anvil_i32(self.data(), "SpawnX").unwrap_or(0),
-            anvil_i32(self.data(), "SpawnY").unwrap_or(0),
-            anvil_i32(self.data(), "SpawnZ").unwrap_or(0),
-            anvil_f32(self.data(), "SpawnAngle").unwrap_or(0.0),
-        )
-    }
-    fn time(&self) -> i64 {
-        anvil_i64(self.data(), "Time").unwrap_or(0)
-    }
-    fn day_time(&self) -> i64 {
-        anvil_i64(self.data(), "DayTime").unwrap_or(0)
-    }
-    fn difficulty(&self) -> i8 {
-        anvil_i8(self.data(), "Difficulty").unwrap_or(2)
-    }
-    /// Vanilla's `DifficultyLocked`: the difficulty may not be changed again.
-    fn difficulty_locked(&self) -> bool {
-        anvil_i8(self.data(), "DifficultyLocked").unwrap_or(0) != 0
-    }
-    /// Vanilla's `hardcore`: difficulty is fixed at hard and the world is marked
-    /// hardcore. A world that says so must keep saying so — the value is world
-    /// state, not a creation-time hint.
-    fn hardcore(&self) -> bool {
-        anvil_i8(self.data(), "hardcore").unwrap_or(0) != 0
-    }
-    /// Vanilla's `allowCommands` ("cheats"): absent means off, as
-    /// `PrimaryLevelData` reads the field. Only a world this server creates gets
-    /// the on default, and that lives in the save's world config record.
-    fn allow_commands(&self) -> bool {
-        anvil_i8(self.data(), "allowCommands").unwrap_or(0) != 0
-    }
-    #[cfg(all(test, megu_vanilla_data))]
-    fn game_type(&self) -> i32 {
-        anvil_i32(self.data(), "GameType").unwrap_or(0)
-    }
-    /// (raining, rainTime, thundering, thunderTime).
-    fn weather(&self) -> (bool, i32, bool, i32) {
-        (
-            anvil_i8(self.data(), "raining").unwrap_or(0) != 0,
-            anvil_i32(self.data(), "rainTime").unwrap_or(0),
-            anvil_i8(self.data(), "thundering").unwrap_or(0) != 0,
-            anvil_i32(self.data(), "thunderTime").unwrap_or(0),
-        )
-    }
-    /// (center_x, center_z, size, warning_blocks, warning_time, damage/block, safe_zone).
-    fn border(&self) -> (f64, f64, f64, f64, f64, f64, f64) {
-        (
-            anvil_f64(self.data(), "BorderCenterX").unwrap_or(0.0),
-            anvil_f64(self.data(), "BorderCenterZ").unwrap_or(0.0),
-            anvil_f64(self.data(), "BorderSize").unwrap_or(WORLD_BORDER_MAX_SIZE),
-            anvil_f64(self.data(), "BorderWarningBlocks").unwrap_or(5.0),
-            anvil_f64(self.data(), "BorderWarningTime").unwrap_or(15.0),
-            anvil_f64(self.data(), "BorderDamagePerBlock").unwrap_or(0.2),
-            anvil_f64(self.data(), "BorderSafeZone").unwrap_or(5.0),
-        )
-    }
-    /// `(BorderSizeLerpTarget, BorderSizeLerpTime)`: the size the border is
-    /// heading for and the level ticks left to get there. `(0, 0)` — or a file
-    /// without the pair — means the border is not moving.
-    fn border_lerp(&self) -> (f64, i64) {
-        (
-            anvil_f64(self.data(), "BorderSizeLerpTarget").unwrap_or(0.0),
-            anvil_i64(self.data(), "BorderSizeLerpTime").unwrap_or(0),
-        )
-    }
-    /// Vanilla's `clearWeatherTime`: ticks left of a `/weather clear` countdown,
-    /// absent (or a stored negative) reads as no countdown.
-    fn clear_weather_time(&self) -> i32 {
-        anvil_i32(self.data(), "clearWeatherTime")
-            .unwrap_or(0)
-            .max(0)
-    }
-    /// name -> the string-encoded value vanilla stores ("true"/"false"/digits).
-    fn game_rules(&self) -> std::collections::BTreeMap<String, String> {
-        let mut rules = std::collections::BTreeMap::new();
-        if let Some(AnvilNbt::Compound(values)) = self.data().get("GameRules") {
-            for (k, v) in values {
-                if let Some(v) = anvil_str_of(v) {
-                    rules.insert(String::from_utf16_lossy(&k.0), v);
-                }
-            }
-        }
-        rules
-    }
 
-    /// One field write into the `Data` compound.
-    fn set(&mut self, key: &str, value: AnvilNbt) {
-        if let AnvilNbt::Compound(values) = self.data_mut() {
-            anvil_put(values, key, value);
-        }
+    fn root_data(&self) -> AnvilNbt {
+        anvil_from_core_nbt(self.data().clone())
     }
+}
+
+#[cfg(test)]
+fn anvil_level_dat_root(data: AnvilNbt) -> AnvilLevelDat {
+    AnvilLevelDat::from_core(anvil_to_core_nbt(&data))
 }
 
 fn read_level_dat(bytes: &[u8]) -> Result<AnvilLevelDat, String> {
     let (_, root) = crate::nbt::read_gzip(bytes, ANVIL_LEVEL_NBT_BUDGET)
         .map_err(|e| format!("invalid level.dat NBT: {e}"))?;
     match root.get("Data") {
-        Some(data @ AnvilNbt::Compound(_)) => Ok(AnvilLevelDat { data: data.clone() }),
+        Some(data @ AnvilNbt::Compound(_)) => Ok(AnvilLevelDat::from_core(anvil_to_core_nbt(data))),
         _ => Err("level.dat has no Data compound".to_string()),
     }
 }
 
 fn write_level_dat(level: &AnvilLevelDat) -> Result<Vec<u8>, String> {
-    let root = anvil_obj(&[("Data", level.data().clone())]);
+    let root = anvil_obj(&[("Data", level.root_data())]);
     let nbt = crate::nbt::write_named(&crate::nbt::NbtString(Vec::new()), &root)
         .map_err(|e| format!("cannot encode level.dat: {e}"))?;
     let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
@@ -1941,34 +972,23 @@ fn write_level_dat_path(path: &std::path::Path, level: &AnvilLevelDat) -> Result
     anvil_atomic_write(path, &bytes)
 }
 
-/// Every gamerule value as vanilla's `GameRules` compound stores it: booleans as
-/// "true"/"false", integers as decimal strings.
-fn anvil_gamerule_string(is_bool: bool, value: i32) -> String {
-    if is_bool {
-        if value != 0 { "true" } else { "false" }.to_string()
-    } else {
-        value.to_string()
-    }
-}
-
 /// Live `GameRules` compound from `command_gamerules()` + the eight atomic rules
 /// `gamerule_value` treats as authoritative.
 fn anvil_gamerules_nbt() -> AnvilNbt {
     let rules = anvil_lock(command_gamerules());
-    anvil_obj(
-        &COMMAND_GAMERULE_DEFAULTS
-            .iter()
-            .map(|&(name, is_bool, _)| {
-                (
-                    name,
-                    anvil_s(&anvil_gamerule_string(
-                        is_bool,
-                        gamerule_value(name, &rules),
-                    )),
-                )
-            })
-            .collect::<Vec<_>>(),
-    )
+    let entries: Vec<(String, i32, bool)> = COMMAND_GAMERULE_DEFAULTS
+        .iter()
+        .map(|&(name, is_bool, _)| {
+            (
+                name.to_string(),
+                gamerule_value(name, &rules),
+                is_bool,
+            )
+        })
+        .collect();
+    anvil_from_core_nbt(megu_state_store::anvil_codecs::level::anvil_gamerules_nbt_core(
+        &entries,
+    ))
 }
 
 /// Apply a parsed `GameRules` compound: known rules update both the command
@@ -2001,78 +1021,23 @@ fn anvil_apply_gamerules(rules: &std::collections::BTreeMap<String, String>) {
 /// datapack; `generator` names the vanilla noise-settings/preset files the same
 /// way, so the written level.dat is loadable without any datapack in the world.
 fn anvil_level_dimensions() -> AnvilNbt {
-    let noise = |settings: &str, biome_source: AnvilNbt| {
-        anvil_obj(&[
-            ("type", anvil_s("minecraft:noise")),
-            ("settings", anvil_s(settings)),
-            ("biome_source", biome_source),
-        ])
-    };
-    let multi_noise = |preset: &str| {
-        anvil_obj(&[
-            ("type", anvil_s("minecraft:multi_noise")),
-            ("preset", anvil_s(preset)),
-        ])
-    };
-    // The overworld generator is the world preset's resolved choice — flat and
-    // debug presets persist their effective settings exactly like vanilla's
-    // `WorldGenSettings`; `None` (pre-init diagnostics) keeps the normal noise
-    // generator this function always wrote.
-    let overworld_generator = anvil_overworld_generator_nbt()
-        .unwrap_or_else(|| noise("minecraft:overworld", multi_noise("minecraft:overworld")));
-    let mut dims = anvil_obj(&[
-        (
-            "minecraft:overworld",
-            anvil_obj(&[
-                ("type", anvil_s("minecraft:overworld")),
-                ("generator", overworld_generator),
-            ]),
+    let overworld_generator = anvil_overworld_generator_nbt().map(|tag| anvil_to_core_nbt(&tag));
+    let custom = worldgen::custom_dimension_specs()
+        .into_iter()
+        .map(|spec| {
+            (
+                spec.key.to_string(),
+                anvil_to_core_nbt(&anvil_dimension_type_nbt(&spec)),
+                anvil_to_core_nbt(&anvil_custom_dim_generator_nbt(&spec)),
+            )
+        })
+        .collect();
+    anvil_from_core_nbt(
+        megu_state_store::anvil_codecs::level::anvil_level_dimensions_core(
+            overworld_generator,
+            custom,
         ),
-        (
-            "minecraft:the_nether",
-            anvil_obj(&[
-                ("type", anvil_s("minecraft:the_nether")),
-                (
-                    "generator",
-                    noise("minecraft:nether", multi_noise("minecraft:nether")),
-                ),
-            ]),
-        ),
-        (
-            "minecraft:the_end",
-            anvil_obj(&[
-                ("type", anvil_s("minecraft:the_end")),
-                (
-                    "generator",
-                    noise(
-                        "minecraft:end",
-                        anvil_obj(&[
-                            ("type", anvil_s("minecraft:the_end")),
-                            ("seed", AnvilNbt::Long(0)),
-                        ]),
-                    ),
-                ),
-            ]),
-        ),
-    ]);
-    // Registered custom dimensions ride along the same way vanilla writes
-    // them: `<ns>:<path>` -> {type, generator}. The type is emitted as a full
-    // inline compound — a holder accepts a direct value, and carrying every
-    // field means an import of this exact level.dat restores the dimension's
-    // real window instead of the fallback's.
-    if let AnvilNbt::Compound(fields) = &mut dims {
-        for spec in worldgen::custom_dimension_specs() {
-            anvil_put(
-                fields,
-                spec.key,
-                anvil_obj(&[
-                    ("type", anvil_dimension_type_nbt(&spec)),
-                    ("generator", anvil_custom_dim_generator_nbt(&spec)),
-                ]),
-            );
-        }
-    }
-    dims
+    )
 }
 
 /// A registered custom dimension's `dimension_type` as a full inline
@@ -2271,7 +1236,6 @@ fn anvil_clear_weather_time() -> i32 {
 /// model merge back at the end, so nothing vanilla or a mod wrote is dropped by
 /// a save.
 fn anvil_level_dat_from_state(level_name: &str, data_version: i32) -> AnvilLevelDat {
-    let schema = AnvilSchemaVersion::from_data_version(data_version);
     // One store per statement: each guard is dropped at its own block, so the
     // snapshot never holds the spawn point, the border and the preserved root
     // entries at the same time.
@@ -2287,143 +1251,57 @@ fn anvil_level_dat_from_state(level_name: &str, data_version: i32) -> AnvilLevel
     let raining = RAINING.load(Ordering::Relaxed);
     let thundering = THUNDERING.load(Ordering::Relaxed);
     let seed = WORLD_SEED.load(Ordering::Relaxed) as i64;
-    let mut level = AnvilLevelDat {
-        data: anvil_obj(&[]),
-    };
-    let mut put = |key: &str, value: AnvilNbt| level.set(key, value);
-    put("DataVersion", AnvilNbt::Int(schema.data_version()));
-    put("version", AnvilNbt::Int(ANVIL_LEVEL_VERSION));
-    put(
-        "Version",
-        anvil_obj(&[
-            ("Id", AnvilNbt::Int(schema.data_version())),
-            ("Name", anvil_s(schema.release_name())),
-            ("Series", anvil_s("main")),
-            ("Snapshot", AnvilNbt::Byte(0)),
-        ]),
-    );
-    put("LevelName", anvil_s(level_name));
-    put(
-        "WorldGenSettings",
-        anvil_obj(&[
-            ("seed", AnvilNbt::Long(seed)),
-            ("generate_features", AnvilNbt::Byte(1)),
-            ("bonus_chest", AnvilNbt::Byte(0)),
-            ("dimensions", anvil_level_dimensions()),
-        ]),
-    );
-    put("SpawnX", AnvilNbt::Int(spawn.0.floor() as i32));
-    put("SpawnY", AnvilNbt::Int(spawn.1.floor() as i32));
-    put("SpawnZ", AnvilNbt::Int(spawn.2.floor() as i32));
-    put("SpawnAngle", AnvilNbt::Float(spawn.3.to_bits()));
-    // `DayTime` is the time of day this server ticks; `Time` is the world age,
-    // which vanilla never lets fall below it. Persisting one counter in both
-    // fields would reset the age of a world every time it is saved.
     let day_time = WORLD_TIME.load(Ordering::Relaxed) as i64;
     let world_age = (ANVIL_WORLD_AGE.load(Ordering::Relaxed) as i64).max(day_time);
-    put("Time", AnvilNbt::Long(world_age));
-    put("DayTime", AnvilNbt::Long(day_time));
-    put(
-        "Difficulty",
-        AnvilNbt::Byte(DIFFICULTY.load(Ordering::Relaxed).min(3) as i8),
-    );
-    // The three world settings vanilla keeps beside `Difficulty` are live state,
-    // not constants: writing a fresh world's values here demotes a hardcore
-    // world and forgets that its difficulty was locked.
-    put(
-        "DifficultyLocked",
-        AnvilNbt::Byte(i8::from(DIFFICULTY_LOCKED.load(Ordering::Relaxed) != 0)),
-    );
-    put(
-        "GameType",
-        AnvilNbt::Int(i32::from(DEFAULT_GAME_MODE.load(Ordering::Relaxed))),
-    );
-    put(
-        "allowCommands",
-        AnvilNbt::Byte(i8::from(ALLOW_COMMANDS.load(Ordering::Relaxed))),
-    );
-    put(
-        "hardcore",
-        AnvilNbt::Byte(i8::from(HARDCORE.load(Ordering::Relaxed))),
-    );
-    put("raining", AnvilNbt::Byte((raining > 0) as i8));
-    put(
-        "rainTime",
-        AnvilNbt::Int(raining.min(i32::MAX as u64) as i32),
-    );
-    put("thundering", AnvilNbt::Byte((thundering > 0) as i8));
-    put(
-        "thunderTime",
-        AnvilNbt::Int(thundering.min(i32::MAX as u64) as i32),
-    );
-    // `clearWeatherTime` is `/weather clear <duration>`'s countdown: vanilla
-    // decrements it once per level tick and pins both flags clear while it holds.
-    // It lives in the ticked state machine, which is where the decay happens;
-    // the field here is that counter, so a save taken mid-countdown resumes the
-    // clear sky instead of raining 600 ticks early.
-    put(
-        "clearWeatherTime",
-        AnvilNbt::Int(anvil_clear_weather_time()),
-    );
-    put("BorderCenterX", AnvilNbt::Double(border.center_x.to_bits()));
-    put("BorderCenterZ", AnvilNbt::Double(border.center_z.to_bits()));
-    put(
-        "BorderSize",
-        AnvilNbt::Double(border.current_size(now_ms).to_bits()),
-    );
-    put(
-        "BorderSizeLerpTarget",
-        AnvilNbt::Double(border.new_size.to_bits()),
-    );
-    put(
-        "BorderSizeLerpTime",
-        // Vanilla's `BorderSizeLerpTime` is the remaining *level ticks*
-        // (`WorldBorder$Settings` writes `getLerpTime()`), while the border state
-        // here interpolates in milliseconds. Writing milliseconds made a border
-        // mid-shrink resume twenty times too slowly after a reload.
-        AnvilNbt::Long(border.lerp_remaining_ms(now_ms).max(0) / anvil_ms_per_tick()),
-    );
-    put(
-        "BorderWarningBlocks",
-        AnvilNbt::Double(f64::from(border.warning_blocks).to_bits()),
-    );
-    put(
-        "BorderWarningTime",
-        AnvilNbt::Double(f64::from(border.warning_time_secs).to_bits()),
-    );
-    put(
-        "BorderDamagePerBlock",
-        AnvilNbt::Double(border.damage_per_block.to_bits()),
-    );
-    put(
-        "BorderSafeZone",
-        AnvilNbt::Double(border.damage_safe_zone.to_bits()),
-    );
-    put("GameRules", anvil_gamerules_nbt());
-    // Everything the loaded `level.dat` carried that this snapshot does not
-    // emit (`Player`, `DataPacks`, `enabled_features`, `initialized`, a newer
-    // `WorldGenSettings` shape) merges back verbatim — never over an emitted
-    // key, so the live state above always wins.
+    let gamerules = anvil_to_core_nbt(&anvil_gamerules_nbt());
+    let dimensions = anvil_to_core_nbt(&anvil_level_dimensions());
     let preserved = {
         let store = anvil_lock(anvil_level_preserved());
-        store.clone()
+        store
+            .iter()
+            .map(|(key, value)| {
+                (
+                    megu_core::nbt::NbtString(key.0.clone()),
+                    anvil_to_core_nbt(value),
+                )
+            })
+            .collect()
     };
-    if let AnvilNbt::Compound(map) = level.data_mut() {
-        for (key, value) in preserved {
-            map.entry(key).or_insert(value);
-        }
-    }
-    level
+    let input = megu_state_store::anvil_codecs::level::LevelDatInput {
+        level_name: level_name.to_string(),
+        data_version,
+        spawn,
+        border_center_x: border.center_x,
+        border_center_z: border.center_z,
+        border_size: border.current_size(now_ms),
+        border_lerp_target: border.new_size,
+        border_lerp_ticks: border.lerp_remaining_ms(now_ms).max(0) / anvil_ms_per_tick(),
+        border_warning_blocks: f64::from(border.warning_blocks),
+        border_warning_time: f64::from(border.warning_time_secs),
+        border_damage_per_block: border.damage_per_block,
+        border_safe_zone: border.damage_safe_zone,
+        raining,
+        thundering,
+        seed,
+        day_time,
+        world_age,
+        difficulty: DIFFICULTY.load(Ordering::Relaxed),
+        difficulty_locked: DIFFICULTY_LOCKED.load(Ordering::Relaxed) != 0,
+        game_mode: DEFAULT_GAME_MODE.load(Ordering::Relaxed),
+        allow_commands: ALLOW_COMMANDS.load(Ordering::Relaxed),
+        hardcore: HARDCORE.load(Ordering::Relaxed),
+        clear_weather_time: anvil_clear_weather_time(),
+        gamerules,
+        dimensions,
+        preserved,
+    };
+    AnvilLevelDat::from_core(
+        megu_state_store::anvil_codecs::level::anvil_level_data_from_state(&input),
+    )
 }
 
-/// The `(world age, time of day)` a `level.dat` carries. `Time` is the total
-/// age and `DayTime` the time of day; vanilla's fallback when `DayTime` is
-/// absent or zero is the age itself, so a save written without it still moves
-/// the clock forward.
 fn anvil_level_times(level: &AnvilLevelDat) -> (u64, u64) {
-    let age = level.time().max(0) as u64;
-    let day = level.day_time().max(0) as u64;
-    (age, if day == 0 { age } else { day })
+    megu_state_store::anvil_codecs::level::anvil_level_times_core(level)
 }
 
 /// Apply a parsed `Data` compound to the live world state.
@@ -2669,67 +1547,39 @@ fn anvil_import_entity_dir(
     dim: DimId,
     report: &mut AnvilImportReport,
 ) -> Result<(), String> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Ok(());
-    };
-    let mut files: Vec<std::path::PathBuf> = entries
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|e| e == "mca"))
-        .collect();
-    files.sort();
-    for file in files {
-        let (region, slot_errors) =
-            read_region_file_tolerant(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-        report.chunk_errors.extend(
-            slot_errors
+    let summary = megu_state_store::anvil_codecs::entity::anvil_import_entity_dir_core(
+        dir,
+        |file| {
+            let (region, slot_errors) =
+                read_region_file_tolerant(file).map_err(|e| format!("{}: {e}", file.display()))?;
+            let records = region
+                .chunks
                 .iter()
-                .map(|e| format!("{}: {e}", file.display())),
-        );
-        for (&slot, record) in &region.chunks {
-            report.entity_chunks.push((dim, slot.0, slot.1));
-            // Vanilla's `EntityStorage.readChunkPos` cross-checks the slot against
-            // the chunk it names and reports a save that mis-filed it. Both
-            // outcomes are diagnostics there (`Failed to parse chunk {} position
-            // info`, `Chunk file at {} is in the wrong location`), and the
-            // entities still load, so neither costs this import a mob.
-            match anvil_entity_chunk_position(&record.nbt) {
-                Some(pos) if pos == slot => {}
-                Some(pos) => report.chunk_errors.push(format!(
-                    "{} ({},{}): entity chunk is in the wrong location: slot holds ({},{}), Position says ({},{})",
-                    file.display(),
-                    slot.0,
-                    slot.1,
-                    slot.0,
-                    slot.1,
-                    pos.0,
-                    pos.1
-                )),
-                None => report.chunk_errors.push(format!(
-                    "{} ({},{}): entity chunk carries no usable Position int array",
-                    file.display(),
-                    slot.0,
-                    slot.1
-                )),
-            }
-            let Some(AnvilNbt::List(_, entities)) = record.nbt.get("Entities") else {
-                continue;
-            };
-            for entity in entities {
-                match EntityPersistRecord::from_vanilla_nbt(entity) {
-                    Ok(mut decoded) => {
-                        decoded.dimension = dim.dimension_id().to_owned();
-                        report.entities.push((dim, decoded, entity.clone()));
-                    }
-                    Err(e) => report.chunk_errors.push(format!(
-                        "{} ({},{}): entity NBT did not decode: {e}",
-                        file.display(),
-                        slot.0,
-                        slot.1
-                    )),
-                }
-            }
-        }
-    }
+                .map(|(&slot, record)| (slot, anvil_to_core_nbt(&record.nbt)))
+                .collect();
+            Ok((records, slot_errors))
+        },
+        |entity| {
+            let root = anvil_from_core_nbt(entity.clone());
+            let mut decoded = EntityPersistRecord::from_vanilla_nbt(&root)?;
+            decoded.dimension = dim.dimension_id().to_owned();
+            Ok(decoded)
+        },
+    )?;
+    report.chunk_errors.extend(summary.errors);
+    report.entity_chunks.extend(
+        summary
+            .entity_chunks
+            .into_iter()
+            .map(|(cx, cz)| (dim, cx, cz)),
+    );
+    report.entities.extend(summary.entities.into_iter().map(|entry| {
+        (
+            dim,
+            entry.decoded,
+            anvil_from_core_nbt(entry.raw),
+        )
+    }));
     Ok(())
 }
 
@@ -2756,261 +1606,20 @@ fn anvil_import_entity_dir(
 // sectors — so the reader, the merge writer and the atomic staging are reused
 // verbatim; only the payload is modeled here.
 
-/// One `Records` entry: vanilla's `PoiRecord`.
-#[derive(Clone, Debug, PartialEq)]
-struct AnvilPoiRecord {
-    pos: (i32, i32, i32),
-    /// The `type` resource location, kept verbatim: a modded POI type has no
-    /// entry in this build's registry and must round-trip unchanged.
-    poi_type: String,
-    /// `free_tickets`: the tickets nobody holds. Vanilla defaults a missing
-    /// field to 0, so a record without it decodes as fully claimed.
-    free_tickets: i32,
-    /// `Records` keys this codec does not model, written back beside the rest.
-    extra: Vec<(String, AnvilNbt)>,
-}
-
-/// One `Sections["<sectionY>"]` entry: vanilla's `PoiSection`.
-#[derive(Clone, Debug, PartialEq)]
-struct AnvilPoiSection {
-    /// `Valid`: whether this section holds the complete POI set for its chunk.
-    valid: bool,
-    records: Vec<AnvilPoiRecord>,
-    /// The section tag as it read when any field of it did not decode. A
-    /// partially decoded section would re-encode as the surviving subset —
-    /// silently dropping records — so it is written back verbatim instead and
-    /// never offered to the village registry.
-    raw: Option<AnvilNbt>,
-}
-
-/// One `poi` region chunk slot.
-#[derive(Clone, Debug, PartialEq)]
-struct AnvilPoiChunk {
-    data_version: i32,
-    /// `Sections`, keyed exactly as the file keys it (`"<sectionY>"`, or a key
-    /// that does not parse as an integer, preserved as written).
-    sections: std::collections::BTreeMap<String, AnvilPoiSection>,
-    /// Root keys beyond `DataVersion`/`Sections`, preserved verbatim.
-    extra: Vec<(String, AnvilNbt)>,
-    /// Whether any part of the slot failed to decode. A degraded slot is copied
-    /// through on the next save instead of being rewritten from a partial read.
-    degraded: bool,
-}
-
-impl AnvilPoiChunk {
-    /// Every `(sectionY, record)` the village registry should be given.
-    fn records(&self) -> Vec<(i32, AnvilPoiRecord)> {
-        let mut out = Vec::new();
-        for (key, section) in &self.sections {
-            let Some(section_y) = key.parse::<i32>().ok() else {
-                continue;
-            };
-            for record in &section.records {
-                out.push((section_y, record.clone()));
-            }
-        }
-        out
-    }
-
-    /// `Sections` entries whose key is not a section index. Vanilla parses the
-    /// key with `Integer.toString(y)` in reverse (`Integer.parseInt`), so a
-    /// non-numeric key is a section no chunk section owns; it stays verbatim.
-    fn unparsed_section_keys(&self) -> Vec<&str> {
-        self.sections
-            .keys()
-            .filter(|key| key.parse::<i32>().is_err())
-            .map(String::as_str)
-            .collect()
-    }
-}
-
-/// `BlockPos.CODEC`: an int stream, which `NbtOps` writes as an `IntArray` and
-/// accepts from a `ByteArray`/`LongArray` too (its int-stream cast). Extra
-/// entries past the third are ignored, as the codec's consumer only reads x/y/z.
-fn anvil_poi_pos(tag: &AnvilNbt) -> Option<(i32, i32, i32)> {
-    match tag {
-        AnvilNbt::IntArray(values) if values.len() >= 3 => {
-            Some((values[0], values[1], values[2]))
-        }
-        AnvilNbt::ByteArray(values) if values.len() >= 3 => Some((
-            i32::from(values[0]),
-            i32::from(values[1]),
-            i32::from(values[2]),
-        )),
-        AnvilNbt::LongArray(values) if values.len() >= 3 => {
-            let at = |index: usize| i32::try_from(values[index]).ok();
-            Some((at(0)?, at(1)?, at(2)?))
-        }
-        _ => None,
-    }
-}
-
-/// Decode one `PoiRecord` compound. `Ok` keeps the keys this codec does not
-/// model so a re-encode is lossless for them.
-fn anvil_poi_record_from_nbt(tag: &AnvilNbt) -> Result<AnvilPoiRecord, String> {
-    let AnvilNbt::Compound(fields) = tag else {
-        return Err("record is not a compound".to_owned());
-    };
-    let pos = tag
-        .get("pos")
-        .and_then(anvil_poi_pos)
-        .ok_or_else(|| "record carries no usable `pos` int array".to_owned())?;
-    let poi_type = tag
-        .get("type")
-        .and_then(anvil_str_of)
-        .ok_or_else(|| "record carries no `type` string".to_owned())?;
-    // `PoiRecord.CODEC` defaults a missing `free_tickets` to 0.
-    let free_tickets = match tag.get("free_tickets") {
-        Some(AnvilNbt::Int(value)) => *value,
-        Some(other) => return Err(format!("`free_tickets` is not an Int: {other:?}")),
-        None => 0,
-    };
-    let mut extra = Vec::new();
-    for (key, value) in fields {
-        let key = key.to_utf8().unwrap_or_default();
-        if matches!(key.as_str(), "pos" | "type" | "free_tickets") {
-            continue;
-        }
-        extra.push((key, value.clone()));
-    }
-    Ok(AnvilPoiRecord {
-        pos,
-        poi_type,
-        free_tickets,
-        extra,
-    })
-}
-
-/// Decode one `PoiSection` compound. Any unreadable field turns the whole
-/// section into its verbatim tag: a section is one unit, and half of one is not
-/// a section.
-fn anvil_poi_section_from_nbt(tag: &AnvilNbt) -> AnvilPoiSection {
-    let torn = || AnvilPoiSection {
-        valid: false,
-        records: Vec::new(),
-        raw: Some(tag.clone()),
-    };
-    let AnvilNbt::Compound(_) = tag else {
-        return torn();
-    };
-    // `lenientOptionalFieldOf("Valid", false)`: absent means invalid.
-    let valid = match tag.get("Valid") {
-        None => false,
-        Some(AnvilNbt::Byte(value)) => *value != 0,
-        Some(AnvilNbt::Int(value)) => *value != 0,
-        Some(_) => return torn(),
-    };
-    let Some(records_tag) = tag.get("Records") else {
-        // `Records` is a required `fieldOf`, so a section without it is not a
-        // section vanilla could have written.
-        return torn();
-    };
-    let AnvilNbt::List(_, entries) = records_tag else {
-        return torn();
-    };
-    let mut records = Vec::with_capacity(entries.len());
-    for entry in entries {
-        match anvil_poi_record_from_nbt(entry) {
-            Ok(record) => records.push(record),
-            Err(_) => return torn(),
-        }
-    }
-    AnvilPoiSection {
-        valid,
-        records,
-        raw: None,
-    }
-}
-
-/// Decode one `poi` chunk slot. Problems are collected rather than returned:
-/// a world import keeps every record it can read and reports the rest, and the
-/// `degraded` flag keeps a partially read slot from being rewritten.
+#[cfg(test)]
 fn anvil_poi_chunk_from_nbt(nbt: &AnvilNbt, errors: &mut Vec<String>) -> AnvilPoiChunk {
-    let mut chunk = AnvilPoiChunk {
-        data_version: anvil_i32(nbt, "DataVersion").unwrap_or(0),
-        sections: std::collections::BTreeMap::new(),
-        extra: Vec::new(),
-        degraded: false,
-    };
-    if anvil_i32(nbt, "DataVersion").is_none() {
-        chunk.degraded = true;
-        errors.push("poi chunk carries no `DataVersion` int".to_owned());
-    }
-    if let AnvilNbt::Compound(root) = nbt {
-        for (key, value) in root {
-            let key = key.to_utf8().unwrap_or_default();
-            if matches!(key.as_str(), "DataVersion" | "Sections") {
-                continue;
-            }
-            chunk.extra.push((key, value.clone()));
-        }
-    }
-    let Some(AnvilNbt::Compound(fields)) = nbt.get("Sections") else {
-        chunk.degraded = true;
-        errors.push("poi chunk carries no `Sections` compound".to_owned());
-        return chunk;
-    };
-    for (key, value) in fields {
-        let key = key.to_utf8().unwrap_or_default();
-        let section = anvil_poi_section_from_nbt(value);
-        if section.raw.is_some() {
-            chunk.degraded = true;
-            errors.push(format!("poi section {key:?} did not decode; kept verbatim"));
-        }
-        chunk.sections.insert(key, section);
-    }
-    chunk
+    let core = anvil_to_core_nbt(nbt);
+    megu_state_store::anvil_codecs::poi::anvil_poi_chunk_from_nbt_core(&core, errors)
 }
 
-/// Encode one `PoiRecord`, the exact key set the codec writes.
-fn anvil_poi_record_nbt(record: &AnvilPoiRecord) -> AnvilNbt {
-    let mut pairs: Vec<(&str, AnvilNbt)> = vec![
-        (
-            "pos",
-            AnvilNbt::IntArray(vec![record.pos.0, record.pos.1, record.pos.2]),
-        ),
-        ("type", anvil_s(&record.poi_type)),
-        ("free_tickets", AnvilNbt::Int(record.free_tickets)),
-    ];
-    for (key, value) in &record.extra {
-        pairs.push((key.as_str(), value.clone()));
-    }
-    anvil_obj(&pairs)
-}
-
-/// Encode one `PoiSection`: `{Valid: 1b, Records: [...]}` with any unmodeled
-/// section keys beside them.
-fn anvil_poi_section_nbt(section: &AnvilPoiSection) -> AnvilNbt {
-    if let Some(raw) = &section.raw {
-        return raw.clone();
-    }
-    let records = section
-        .records
-        .iter()
-        .map(anvil_poi_record_nbt)
-        .collect::<Vec<_>>();
-    anvil_obj(&[
-        ("Valid", AnvilNbt::Byte(i8::from(section.valid))),
-        ("Records", anvil_list(records)),
-    ])
-}
-
-/// Encode one `poi` chunk slot: `{DataVersion: Int, Sections: {...}}` plus any
-/// root keys this codec does not model.
+#[cfg(test)]
 fn anvil_poi_chunk_nbt(chunk: &AnvilPoiChunk) -> AnvilNbt {
-    let sections = chunk
-        .sections
-        .iter()
-        .map(|(key, section)| (key.as_str(), anvil_poi_section_nbt(section)))
-        .collect::<Vec<_>>();
-    let mut pairs: Vec<(&str, AnvilNbt)> = vec![
-        ("DataVersion", AnvilNbt::Int(chunk.data_version)),
-        ("Sections", anvil_obj(&sections)),
-    ];
-    for (key, value) in &chunk.extra {
-        pairs.push((key.as_str(), value.clone()));
-    }
-    anvil_obj(&pairs)
+    anvil_from_core_nbt(megu_state_store::anvil_codecs::poi::anvil_poi_chunk_nbt_core(chunk))
+}
+
+#[cfg(test)]
+fn anvil_poi_record_from_nbt(tag: &AnvilNbt) -> Result<AnvilPoiRecord, String> {
+    megu_state_store::anvil_codecs::poi::anvil_poi_record_from_nbt_core(&anvil_to_core_nbt(tag))
 }
 
 /// `<dim>/poi` for one dimension: the region path with its trailing `region`
@@ -3042,48 +1651,25 @@ fn anvil_import_poi_dir(
     dim: DimId,
     report: &mut AnvilImportReport,
 ) -> Result<(), String> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Ok(());
-    };
-    let mut files: Vec<std::path::PathBuf> = entries
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|e| e == "mca"))
-        .collect();
-    files.sort();
-    for file in files {
+    let summary = megu_state_store::anvil_codecs::poi::anvil_import_poi_dir_core(dir, |file| {
         let (region, slot_errors) =
-            read_region_file_tolerant(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-        report.chunk_errors.extend(
-            slot_errors
-                .iter()
-                .map(|e| format!("{}: {e}", file.display())),
-        );
-        report.poi_files += 1;
-        for (&slot, record) in &region.chunks {
-            let mut errors = Vec::new();
-            let chunk = anvil_poi_chunk_from_nbt(&record.nbt, &mut errors);
-            // A `Sections` key that is not a section index is a section no chunk
-            // section owns; it stays in the tree verbatim, and the diagnostic
-            // says why nothing was registered from it.
-            for key in chunk.unparsed_section_keys() {
-                errors.push(format!(
-                    "poi section key {key:?} is not a section index; kept verbatim"
-                ));
-            }
-            report.chunk_errors.extend(
-                errors
-                    .into_iter()
-                    .map(|e| format!("{} ({},{}): {e}", file.display(), slot.0, slot.1)),
-            );
-            report.poi_chunks.push((dim, slot.0, slot.1));
-            report.poi_records += chunk
-                .sections
-                .values()
-                .map(|section| section.records.len())
-                .sum::<usize>();
-            report.poi.push((dim, slot.0, slot.1, chunk));
-        }
-    }
+            read_region_file_tolerant(file).map_err(|e| format!("{}: {e}", file.display()))?;
+        let records = region
+            .chunks
+            .iter()
+            .map(|(&slot, record)| (slot, anvil_to_core_nbt(&record.nbt)))
+            .collect();
+        Ok((records, slot_errors))
+    })?;
+    report.chunk_errors.extend(summary.errors);
+    report.poi_files += summary.poi_files;
+    report
+        .poi_chunks
+        .extend(summary.poi_chunks.into_iter().map(|(cx, cz)| (dim, cx, cz)));
+    report.poi_records += summary.poi_records;
+    report
+        .poi
+        .extend(summary.poi.into_iter().map(|(cx, cz, chunk)| (dim, cx, cz, chunk)));
     Ok(())
 }
 
@@ -3100,136 +1686,64 @@ fn anvil_write_poi_regions(
     data_version: i32,
 ) -> Result<(usize, usize), String> {
     let timestamp = anvil_region_timestamp();
-    // slot -> chunk column -> section Y -> records
-    let mut by_region: AnvilPoiRegions = Default::default();
-    let mut records = 0usize;
-    // The export key is `(dimension, chunk x, chunk z, section Y)`: a vanilla
-    // `Sections` map belongs to one chunk column, so the writer files the section
-    // under exactly the slot and band the registry named.
-    for (dim, cx, cz, section_y, section) in village_poi_export() {
-        if anvil_dim_poi_dir(dim).is_none() || section.is_empty() {
-            continue;
-        }
-        let mut entries = Vec::with_capacity(section.len());
-        for record in section {
-            if record.pos.0 >> 4 != cx || record.pos.2 >> 4 != cz {
-                // The key and the position disagree, which the export grouping
-                // cannot produce: report it instead of filing the record under a
-                // chunk it is not in.
-                eprintln!(
-                    "anvil: poi record ({}, {}, {}) is not in chunk ({cx}, _, {cz}); skipped",
-                    record.pos.0, record.pos.1, record.pos.2
-                );
-                continue;
-            }
-            records += 1;
-            entries.push(AnvilPoiRecord {
-                pos: record.pos,
-                poi_type: record.poi_type,
-                free_tickets: record.free_tickets,
-                extra: Vec::new(),
-            });
-        }
-        if entries.is_empty() {
-            continue;
-        }
-        by_region
-            .entry((dim, cx.div_euclid(32), cz.div_euclid(32)))
-            .or_default()
-            .entry((cx, cz))
-            .or_default()
-            .insert(section_y, entries);
-    }
-    // Every chunk this process has seen is a candidate for the clear half.
-    let known: Vec<(DimId, i32, i32)> = anvil_lock(anvil_poi_chunks()).iter().copied().collect();
-    let mut known_by_region: std::collections::BTreeMap<(DimId, i32, i32), HashSet<(i32, i32)>> =
-        Default::default();
-    for (dim, cx, cz) in known {
-        if anvil_dim_poi_dir(dim).is_none() {
-            continue;
-        }
-        by_region
-            .entry((dim, cx.div_euclid(32), cz.div_euclid(32)))
-            .or_default();
-        known_by_region
-            .entry((dim, cx.div_euclid(32), cz.div_euclid(32)))
-            .or_default()
-            .insert((cx, cz));
-    }
-    let mut files = 0usize;
-    let mut stored: HashSet<(DimId, i32, i32)> = HashSet::new();
-    for ((dim, rx, rz), chunks) in by_region {
-        let Some(rel) = anvil_dim_poi_dir(dim) else {
-            continue;
-        };
-        let dir = out_dir.join(rel);
-        let path = dir.join(format!("r.{rx}.{rz}.mca"));
-        // Decode the slots this save rewrites so their sections, root keys and
-        // timestamps survive: a chunk of a `poi` file carries sections this
-        // registry may know nothing about (a dimension-wide store, a mod's own
-        // type) and rewriting it from scratch would erase them.
-        let wanted: HashSet<(i32, i32)> = chunks.keys().copied().collect();
-        let (existing, decoded) = read_region_file_selected(&path, &wanted)?;
-        let mut updates: HashMap<(i32, i32), AnvilChunkRecord> = HashMap::new();
-        let mut present: HashSet<(i32, i32)> = HashSet::new();
-        for ((cx, cz), sections) in chunks {
-            present.insert((cx, cz));
-            stored.insert((dim, cx, cz));
-            // Start from what the directory already holds so sections and keys
-            // this save has no live data for are preserved, not erased.
-            let mut chunk = decoded
-                .get(&(cx, cz))
-                .map(|record| anvil_poi_chunk_from_nbt(&record.nbt, &mut Vec::new()))
-                .unwrap_or(AnvilPoiChunk {
-                    data_version,
-                    sections: std::collections::BTreeMap::new(),
-                    extra: Vec::new(),
-                    degraded: false,
-                });
-            if chunk.degraded {
-                eprintln!(
-                    "anvil: poi chunk ({}, {}) did not decode; leaving its slot untouched",
-                    cx, cz
-                );
-                continue;
-            }
-            chunk.data_version = data_version;
-            for (section_y, section_records) in sections {
-                // `PoiTypes` writes `Valid: 1b` for a section a server fully
-                // enumerated; the registry this save reads is the whole POI set
-                // this build knows for the position, so the section is complete.
-                chunk.sections.insert(
-                    section_y.to_string(),
-                    AnvilPoiSection {
-                        valid: true,
-                        records: section_records,
-                        raw: None,
-                    },
-                );
-            }
-            updates.insert(
-                (cx, cz),
-                AnvilChunkRecord {
-                    timestamp,
-                    compression: 2,
-                    nbt: anvil_poi_chunk_nbt(&chunk),
-                },
-            );
-        }
-        let cleared: HashSet<(i32, i32)> = known_by_region
-            .get(&(dim, rx, rz))
-            .map(|known| known.difference(&present).copied().collect())
-            .unwrap_or_default();
-        if updates.is_empty()
-            && !anvil_region_clears_disk_slot(existing.as_deref(), &cleared, &path)?
-        {
-            continue;
-        }
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-        anvil_merge_region(&path, &updates, &cleared, timestamp, existing.as_deref())?;
-        files += 1;
-    }
+    let export = village_poi_export()
+        .into_iter()
+        .map(|(dim, cx, cz, section_y, section)| {
+            (
+                dim,
+                cx,
+                cz,
+                section_y,
+                section
+                    .into_iter()
+                    .map(|record| megu_state_store::anvil_codecs::poi::PoiExportRecord {
+                        pos: record.pos,
+                        poi_type: record.poi_type,
+                        free_tickets: record.free_tickets,
+                    })
+                    .collect(),
+            )
+        })
+        .collect();
+    let known = anvil_lock(anvil_poi_chunks()).iter().copied().collect();
+    let (files, records, stored) =
+        megu_state_store::anvil_codecs::poi::anvil_write_poi_regions_core(
+            out_dir,
+            data_version,
+            timestamp,
+            export,
+            known,
+            anvil_dim_poi_dir,
+            &mut |path, wanted| {
+                let (existing, decoded) = read_region_file_selected(path, wanted)?;
+                Ok((
+                    existing,
+                    decoded
+                        .into_iter()
+                        .map(|(slot, record)| (slot, anvil_to_core_nbt(&record.nbt)))
+                        .collect(),
+                ))
+            },
+            &mut |existing, clear, path| {
+                anvil_region_clears_disk_slot(existing, clear, path)
+            },
+            &mut |path, updates, clear, ts, existing| {
+                let updates: HashMap<(i32, i32), AnvilChunkRecord> = updates
+                    .iter()
+                    .map(|(&slot, nbt)| {
+                        (
+                            slot,
+                            AnvilChunkRecord {
+                                timestamp: ts,
+                                compression: 2,
+                                nbt: anvil_from_core_nbt(nbt.clone()),
+                            },
+                        )
+                    })
+                    .collect();
+                anvil_merge_region(path, &updates, clear, ts, existing)
+            },
+        )?;
     {
         let mut chunks = anvil_lock(anvil_poi_chunks());
         for key in stored {
@@ -3253,346 +1767,35 @@ fn anvil_write_poi_regions(
 // strict vanilla envelope, the caps and the writer are
 // `megu_state_store::saved_data`'s, so this codec models no envelope of its own.
 
-/// One `data/<name>.dat` envelope as the leaf crate models it.
-type AnvilSavedDataEnvelope = megu_state_store::saved_data::SavedDataEnvelope;
-/// One dimension's envelopes: `data` + `DataVersion`, unknown root keys preserved.
-type AnvilSavedDataStore = megu_state_store::saved_data::SavedDataStore;
-/// The count/size budgets one dimension's store enforces.
-type AnvilSavedDataLimits = megu_state_store::saved_data::SavedDataLimits;
-
-/// The budgets an anvil import/export runs under by default: the leaf's
-/// `ANVIL_IMPORT_COMPAT` preset, i.e. the 256-document / 8 MiB-per-document /
-/// 64 MiB-per-store budgets this lane enforced before it adopted
-/// `SavedDataLimits`, so adopting the leaf changed no cap. A world that needs more
-/// passes `SavedDataLimits::MODDED` to `import_anvil_world_with_limits` or through
-/// `AnvilExportOptions::saved_data_limits`.
-fn anvil_saved_data_limits() -> AnvilSavedDataLimits {
-    AnvilSavedDataLimits::ANVIL_IMPORT_COMPAT
-}
-
-/// One dimension's `data/` directory between an import and the next write.
-///
-/// `store` holds the documents that passed the strict vanilla envelope and the
-/// configured caps. `verbatim` holds the ones this codec cannot model — raw NBT, a
-/// missing `data`/`DataVersion`, a `DataVersion` from a release whose `data/`
-/// schema this codec does not know, or a document a configured cap refused. Their
-/// exact bytes go back out unchanged and each one is reported, so a save cycle
-/// never silently drops data it failed to understand.
-#[derive(Clone, Debug)]
-struct AnvilSavedDataLane {
-    store: AnvilSavedDataStore,
-    verbatim: std::collections::BTreeMap<String, Vec<u8>>,
-}
-
-impl AnvilSavedDataLane {
-    /// An empty lane whose store enforces `limits`; an over-ceiling budget is
-    /// refused rather than silently clamped.
-    fn new(limits: AnvilSavedDataLimits) -> Result<AnvilSavedDataLane, String> {
-        Ok(AnvilSavedDataLane {
-            store: AnvilSavedDataStore::with_limits(limits)
-                .map_err(|error| format!("invalid SavedData limits: {error}"))?,
-            verbatim: std::collections::BTreeMap::new(),
-        })
-    }
-
-    fn is_empty(&self) -> bool {
-        self.store.is_empty() && self.verbatim.is_empty()
-    }
-
-    /// Aggregate bytes the refused documents occupy.
-    fn verbatim_bytes(&self) -> usize {
-        self.verbatim.values().map(Vec::len).sum()
-    }
-}
-
-/// The retained `(dimension, name)` documents. Vanilla's per-`ServerLevel`
-/// `DimensionDataStorage` is the key's first half, so a document in one dimension
-/// never hides, replaces or tombstones another dimension's document of the same
-/// name — and each dimension's `data/` directory is written back on its own.
-static ANVIL_SAVED_DATA: OnceLock<Mutex<std::collections::BTreeMap<String, AnvilSavedDataLane>>> =
-    OnceLock::new();
-fn anvil_saved_data() -> &'static Mutex<std::collections::BTreeMap<String, AnvilSavedDataLane>> {
-    ANVIL_SAVED_DATA.get_or_init(|| Mutex::new(std::collections::BTreeMap::new()))
-}
-
-/// Read one `data/<name>.dat` under a per-document budget. A file over the budget
-/// is refused from its metadata, before any of it is read.
-fn anvil_saved_data_read(path: &std::path::Path, cap: usize) -> Result<Vec<u8>, String> {
-    let metadata =
-        std::fs::metadata(path).map_err(|error| format!("cannot stat SavedData: {error}"))?;
-    if !metadata.is_file() {
-        return Err("not a regular file".to_owned());
-    }
-    if metadata.len() > cap as u64 {
-        return Err(format!(
-            "SavedData is {} bytes, over the {cap}-byte document budget",
-            metadata.len()
-        ));
-    }
-    std::fs::read(path).map_err(|error| format!("cannot read SavedData: {error}"))
-}
-
-/// Keep one document whose envelope this codec cannot model, under the same
-/// count/byte budgets the envelope store runs under. A refused document that would
-/// breach those budgets is reported instead of being dropped in silence.
-fn anvil_saved_data_preserve(
-    lane: &mut AnvilSavedDataLane,
-    limits: AnvilSavedDataLimits,
-    name: &str,
-    bytes: &[u8],
-    path: &std::path::Path,
-    report: &mut AnvilImportReport,
-) {
-    if lane.verbatim.len() >= limits.max_files
-        || lane.verbatim_bytes() + bytes.len() > limits.max_store_bytes
-    {
-        report.chunk_errors.push(format!(
-            "{}: more than {} refused SavedData documents or {} bytes in one dimension; \
-             the rest is skipped",
-            path.display(),
-            limits.max_files,
-            limits.max_store_bytes
-        ));
-        return;
-    }
-    lane.verbatim.insert(name.to_owned(), bytes.to_vec());
-}
-
-/// Scan one dimension's `data/` directory into a lane.
-///
-/// The directory comes from the leaf's `saved_data_dir_for_dimension`, so an unsafe
-/// dimension id is refused instead of being spliced into a path, and a missing
-/// directory is simply a dimension with no aux data. Each `*.dat` is read at most
-/// `limits.max_envelope_bytes` and handed to the strict reader
-/// ([`AnvilSavedDataEnvelope::from_vanilla_document`]: an RFC 1952 gzip member
-/// whose root compound carries `data` and an integer `DataVersion`).
-///
-/// A document this codec cannot model is preserved, never dropped: its bytes are
-/// kept verbatim and written back unchanged by the next save. That covers a raw or
-/// truncated NBT document, a missing or mistyped `data`/`DataVersion`, a document a
-/// configured cap refused, and a `DataVersion` from a release outside this codec's
-/// schema table — the last one is never re-stamped, because this codec runs no
-/// `data/` datafixer and writing the current version into it would assert a
-/// conversion that never ran.
 fn anvil_import_saved_data_dimension(
     world_root: &std::path::Path,
     dimension: &str,
     limits: AnvilSavedDataLimits,
     report: &mut AnvilImportReport,
 ) -> Result<AnvilSavedDataLane, String> {
-    let mut lane = AnvilSavedDataLane::new(limits)?;
-    let resolved =
-        megu_state_store::saved_data::saved_data_dir_for_dimension(world_root, dimension);
-    let dir = match resolved {
-        Ok(dir) => dir,
-        Err(error) => {
-            report.chunk_errors.push(format!(
-                "dimension '{dimension}': {error}; its SavedData is skipped"
-            ));
-            return Ok(lane);
-        }
-    };
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return Ok(lane); // no data directory: this dimension carries no aux data
-    };
-    let mut files: Vec<std::path::PathBuf> = entries
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .filter(|path| path.extension().is_some_and(|ext| ext == "dat"))
-        .collect();
-    files.sort();
-    for path in files {
-        let Some(name) = path.file_stem().and_then(|stem| stem.to_str()) else {
-            continue;
-        };
-        // A stem that cannot name a document inside `data/` is not one: report it and
-        // never echo it back into a path.
-        if !anvil_safe_path_segment(name) {
-            report.chunk_errors.push(format!(
-                "{}: SavedData name is not a safe file name; skipping",
-                path.display()
-            ));
-            continue;
-        }
-        let bytes = match anvil_saved_data_read(&path, limits.max_envelope_bytes) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                report
-                    .chunk_errors
-                    .push(format!("{}: {error}; skipping", path.display()));
-                continue;
-            }
-        };
-        let envelope = match AnvilSavedDataEnvelope::from_vanilla_document(name, &bytes) {
-            Ok(envelope) => envelope,
-            Err(error) => {
-                report.chunk_errors.push(format!(
-                    "{}: not a vanilla SavedData envelope ({error}); \
-                     preserving the document unchanged",
-                    path.display()
-                ));
-                anvil_saved_data_preserve(&mut lane, limits, name, &bytes, &path, report);
-                continue;
-            }
-        };
-        // The `DataVersion` decides whether the payload is a schema this codec knows.
-        // An unknown release's document stays verbatim and unstamped.
-        if !matches!(
-            classify_anvil_data_version(envelope.data_version()),
-            AnvilVersionSupport::Native | AnvilVersionSupport::Compatible
-        ) {
-            report.chunk_errors.push(format!(
-                "{}: SavedData DataVersion {} is outside the releases this codec models; \
-                 preserving the document unchanged",
-                path.display(),
-                envelope.data_version()
-            ));
-            anvil_saved_data_preserve(&mut lane, limits, name, &bytes, &path, report);
-            continue;
-        }
-        match lane.store.insert(envelope) {
-            Ok(()) => {
-                *report.saved_data_files.entry(dimension.to_owned()).or_insert(0) += 1;
-            }
-            Err(error) => {
-                report.chunk_errors.push(format!(
-                    "{}: {error}; preserving the document unchanged",
-                    path.display()
-                ));
-                anvil_saved_data_preserve(&mut lane, limits, name, &bytes, &path, report);
-            }
-        }
-    }
-    Ok(lane)
+    let mut errors = std::mem::take(&mut report.chunk_errors);
+    let mut files = std::mem::take(&mut report.saved_data_files);
+    let result = megu_state_store::anvil_codecs::saved_data::anvil_import_saved_data_dimension_core(
+        world_root,
+        dimension,
+        limits,
+        &mut errors,
+        &mut files,
+    );
+    report.chunk_errors = errors;
+    report.saved_data_files = files;
+    result
 }
 
-/// This lane's store with every envelope's `DataVersion` stamped to
-/// `target_data_version`. Vanilla's own `SavedData.save` writes the running game's
-/// version rather than the version the payload was read at, so a document this
-/// codec models is written as the release the save claims; the subclass `data`
-/// compound and every preserved root key are untouched.
-fn anvil_saved_data_stamped(
-    store: &AnvilSavedDataStore,
-    target_data_version: i32,
-) -> Result<AnvilSavedDataStore, String> {
-    let mut stamped = store.clone();
-    let names: Vec<String> = store.names().map(str::to_owned).collect();
-    for name in names {
-        let envelope = stamped
-            .get_mut(&name)
-            .ok_or_else(|| format!("{name}: envelope vanished"))?;
-        envelope
-            .set_data_version(target_data_version)
-            .map_err(|error| format!("{name}: {error}"))?;
-    }
-    Ok(stamped)
-}
-
-/// `true` when `dir` does not already hold this store's canonical documents and its
-/// generation manifest, so a save has something to publish. An autosave that
-/// touched no `SavedData` document therefore writes nothing at all.
-fn anvil_saved_data_dir_stale(
-    dir: &std::path::Path,
-    store: &AnvilSavedDataStore,
-) -> Result<bool, String> {
-    if !dir
-        .join(megu_state_store::saved_data::SAVED_DATA_MANIFEST_FILE)
-        .is_file()
-    {
-        return Ok(true);
-    }
-    for name in store.names() {
-        let envelope = store
-            .get(name)
-            .ok_or_else(|| format!("{name}: envelope vanished"))?;
-        let canonical = envelope
-            .to_nbt_bytes()
-            .map_err(|error| format!("{name}: {error}"))?;
-        match std::fs::read(dir.join(format!("{name}.dat"))) {
-            Ok(existing) if existing == canonical => {}
-            _ => return Ok(true),
-        }
-    }
-    Ok(false)
-}
-
-/// Write every retained `(dimension, name)` document back under its own `data/`
-/// directory — `<out>/data`, `<out>/DIM-1/data`, `<out>/DIM1/data` and
-/// `<out>/dimensions/<namespace>/<path>/data` — and report how many files were
-/// touched.
-///
-/// The envelopes are stamped to `options.target_data_version` and published through
-/// the leaf's `SavedDataStore::save_to_dir`, which stages every document, installs
-/// each with one atomic rename and publishes the sealed generation manifest last, so
-/// a failed write leaves the previous generation's documents and manifest intact.
-/// The refused documents go back out byte-for-byte through this codec's atomic
-/// writer. A dimension with nothing to write creates no directory.
-///
-/// `scoreboard.dat` is the one document this pass does not publish: it is rebuilt
-/// from the live scoreboard by [`anvil_write_scoreboard_dat`], so the imported copy
-/// never reaches disk and cannot resurrect what gameplay deleted.
 fn anvil_write_saved_data(
     out_root: &std::path::Path,
     options: &AnvilExportOptions,
 ) -> Result<usize, String> {
-    let lanes: Vec<(String, AnvilSavedDataLane)> = anvil_lock(anvil_saved_data())
-        .iter()
-        .map(|(dimension, lane)| (dimension.clone(), lane.clone()))
-        .collect();
-    let mut written = 0;
-    for (dimension, lane) in lanes {
-        if lane.is_empty() {
-            continue;
-        }
-        let dir = megu_state_store::saved_data::saved_data_dir_for_dimension(out_root, &dimension)
-            .map_err(|error| format!("{dimension}: {error}"))?;
-        if !lane.verbatim.is_empty() {
-            std::fs::create_dir_all(&dir)
-                .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
-        }
-        for (name, bytes) in &lane.verbatim {
-            // The scan rejected unsafe stems on the way in; re-check on the way out so a
-            // lane seeded directly cannot escape `data/` either.
-            if !anvil_safe_path_segment(name) {
-                eprintln!("[spine] refusing to write SavedData with unsafe name '{name}'");
-                continue;
-            }
-            if name == ANVIL_SCOREBOARD_DAT_NAME {
-                // Owned by `anvil_write_scoreboard_dat`: the live scoreboard is the
-                // canonical form, so publishing the imported bytes here would only
-                // be overwritten by it — or, worse, resurrect what gameplay deleted.
-                continue;
-            }
-            let path = dir.join(format!("{name}.dat"));
-            if std::fs::read(&path).is_ok_and(|existing| existing == *bytes) {
-                continue;
-            }
-            anvil_atomic_write(&path, bytes)?;
-            written += 1;
-        }
-        if lane.store.is_empty() {
-            continue;
-        }
-        // The export's configured budgets are the ones this write is held to, and a
-        // lane that cannot meet them is refused instead of being truncated.
-        let mut stamped = anvil_saved_data_stamped(&lane.store, options.target_data_version)?;
-        stamped
-            .set_limits(options.saved_data_limits)
-            .map_err(|error| format!("{dimension}: {error}"))?;
-        // `scoreboard.dat` leaves the lane here for the same reason: this file
-        // rebuilds it from the live registries instead of passing the import through.
-        stamped.remove(ANVIL_SCOREBOARD_DAT_NAME);
-        if stamped.is_empty() {
-            continue;
-        }
-        if !anvil_saved_data_dir_stale(&dir, &stamped)? {
-            continue; // every document and the manifest are already on disk
-        }
-        stamped
-            .save_to_dir(&dir)
-            .map_err(|error| format!("{dimension}: {error}"))?;
-        written += stamped.len();
-    }
-    Ok(written)
+    megu_state_store::anvil_codecs::saved_data::anvil_write_saved_data_core(
+        out_root,
+        options.target_data_version,
+        options.saved_data_limits,
+    )
 }
 
 // ---------- `data/scoreboard.dat` (`ScoreboardSaveData`) ----------
@@ -3627,35 +1830,6 @@ fn anvil_write_saved_data(
 // `trigger_enabled`. `format` and the per-score `display` component have no field
 // here and are omitted on write, which vanilla reads back as "no override".
 
-/// The `data/scoreboard.dat` document stem.
-const ANVIL_SCOREBOARD_DAT_NAME: &str = "scoreboard";
-/// `ScoreboardDisplaySlot`'s 19 entries.
-const ANVIL_SCOREBOARD_SLOT_COUNT: usize = 19;
-/// `ScoreboardDisplaySlot`'s serialised names in declaration order, which is the
-/// protocol display slot id, `DisplaySlot.values()` order, and the order
-/// `ScoreboardSaveData` walks when it loads `DisplaySlots`.
-const ANVIL_SCOREBOARD_SLOTS: [&str; ANVIL_SCOREBOARD_SLOT_COUNT] = [
-    "list",
-    "sidebar",
-    "below_name",
-    "sidebar.team.black",
-    "sidebar.team.dark_blue",
-    "sidebar.team.dark_green",
-    "sidebar.team.dark_aqua",
-    "sidebar.team.dark_red",
-    "sidebar.team.dark_purple",
-    "sidebar.team.gold",
-    "sidebar.team.gray",
-    "sidebar.team.dark_gray",
-    "sidebar.team.blue",
-    "sidebar.team.green",
-    "sidebar.team.aqua",
-    "sidebar.team.red",
-    "sidebar.team.light_purple",
-    "sidebar.team.yellow",
-    "sidebar.team.white",
-];
-
 /// One `data/scoreboard.dat` document in the live registries' shape.
 #[derive(Clone, Debug, Default)]
 struct ScoreboardDatSnapshot {
@@ -3672,109 +1846,6 @@ struct ScoreboardDatSnapshot {
 
 /// One compound boolean as vanilla writes it — `CompoundTag.putBoolean`, a `Byte`
 /// holding 0 or 1.
-fn anvil_bool_byte(value: bool) -> AnvilNbt {
-    AnvilNbt::Byte(if value { 1 } else { 0 })
-}
-
-/// `CompoundTag.getBoolean`: a `Byte`-only read, so an absent key or another tag
-/// type is `None` rather than a guess. Vanilla's own readers fall back to `false`.
-fn anvil_flag(tag: &AnvilNbt, key: &str) -> Option<bool> {
-    match tag.get(key) {
-        Some(AnvilNbt::Byte(value)) => Some(*value != 0),
-        _ => None,
-    }
-}
-
-/// One component in the form `wz$a.a` writes: the JSON object `{"text": "..."}`
-/// with the text escaped, or the empty string for the empty component.
-fn anvil_component_json(text: &str) -> String {
-    if text.is_empty() {
-        return String::new();
-    }
-    let mut out = String::with_capacity(text.len() + 12);
-    out.push_str("{\"text\": \"");
-    for c in text.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push_str("\"}");
-    out
-}
-
-/// The plain text one serialised component carries.
-///
-/// Vanilla writes components as JSON, so `DisplayName` is `{"text": "..."}` — `""`
-/// for the empty component, and a component tree may add `extra` runs. Every `text`
-/// value is concatenated in order. A payload that is not a JSON object at all (a
-/// hand-written document, or one an older toolchain wrote as bare text) is returned
-/// verbatim. The scan is deliberately shallow: a component this codec cannot read
-/// costs the display text, never the objective or team it belongs to, and no key of
-/// the document is re-encoded from it.
-fn anvil_component_text(value: &str) -> String {
-    let trimmed = value.trim();
-    if !trimmed.starts_with('{') {
-        return value.to_owned();
-    }
-    let mut text = String::new();
-    let mut rest = trimmed;
-    while let Some(found) = rest.find("\"text\"") {
-        rest = &rest[found + 6..];
-        let Some(colon) = rest.find(':') else { break };
-        let Some(open) = rest[colon + 1..].find('"') else {
-            break;
-        };
-        rest = &rest[colon + 2 + open..];
-        let mut chars = rest.char_indices();
-        let mut end = rest.len();
-        while let Some((index, c)) = chars.next() {
-            match c {
-                '"' => {
-                    end = index;
-                    break;
-                }
-                '\\' => match chars.next() {
-                    Some((_, 'n')) => text.push('\n'),
-                    Some((_, 'r')) => text.push('\r'),
-                    Some((_, 't')) => text.push('\t'),
-                    Some((_, 'u')) => {
-                        let unit: String = (0..4)
-                            .filter_map(|_| chars.next().map(|(_, digit)| digit))
-                            .collect();
-                        if let Some(c) =
-                            u32::from_str_radix(&unit, 16).ok().and_then(char::from_u32)
-                        {
-                            text.push(c);
-                        }
-                    }
-                    Some((_, other)) => text.push(other),
-                    None => break,
-                },
-                c => text.push(c),
-            }
-        }
-        rest = &rest[end..];
-    }
-    text
-}
-
-/// One `Team.Visibility`/`Team.CollisionRule` field: a name from the vanilla table,
-/// or `always` when the key is absent or names nothing this release knows —
-/// vanilla's own default for every one of the four settings.
-fn anvil_team_option(tag: &AnvilNbt, key: &str, allowed: &[&str]) -> String {
-    anvil_str(tag, key)
-        .filter(|value| allowed.contains(&value.as_str()))
-        .unwrap_or_else(|| "always".to_owned())
-}
-
 /// Read one `data/scoreboard.dat` (`ScoreboardSaveData`) document.
 fn read_scoreboard_dat(path: &std::path::Path) -> Result<ScoreboardDatSnapshot, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
@@ -3782,122 +1853,116 @@ fn read_scoreboard_dat(path: &std::path::Path) -> Result<ScoreboardDatSnapshot, 
 }
 
 /// [`read_scoreboard_dat`] over an already-read payload.
+fn scoreboard_snapshot_from_doc(
+    doc: megu_state_store::anvil_codecs::scoreboard::ScoreboardDoc,
+) -> ScoreboardDatSnapshot {
+    let mut snapshot = ScoreboardDatSnapshot::default();
+    for objective in doc.objectives {
+        let criteria = ScoreboardCriteria::parse(&objective.criteria)
+            .unwrap_or(ScoreboardCriteria::Dummy);
+        let render_type = match objective.render_type.as_deref() {
+            Some("hearts") => ScoreboardRenderType::Hearts,
+            Some("integer") => ScoreboardRenderType::Integer,
+            _ => criteria.render_type(),
+        };
+        snapshot.objectives.push(ScoreboardObjective {
+            name: objective.name,
+            criteria,
+            display_name: objective.display_name,
+            render_type,
+        });
+    }
+    snapshot.scores = doc.scores;
+    snapshot.slots = doc.slots;
+    let team_option = |value: Option<String>, allowed: &[&str]| {
+        value
+            .filter(|v| allowed.contains(&v.as_str()))
+            .unwrap_or_else(|| "always".to_owned())
+    };
+    for team_doc in doc.teams {
+        let mut team = Team::new(&team_doc.name, None);
+        if let Some(display_name) = team_doc.display_name {
+            team.display_name = display_name;
+        }
+        if let Some(color) = team_doc.color.as_deref().and_then(team_color_id) {
+            team.color = color;
+        }
+        team.friendly_fire = team_doc.friendly_fire;
+        team.see_friendly_invisibles = team_doc.see_friendly_invisibles;
+        team.prefix = team_doc.prefix.unwrap_or_default();
+        team.suffix = team_doc.suffix.unwrap_or_default();
+        team.nametag_visibility = team_option(
+            team_doc.nametag_visibility,
+            &TEAM_NAMETAG_VISIBILITIES,
+        );
+        team.collision_rule = team_option(team_doc.collision_rule, &TEAM_COLLISION_RULES);
+        let death_message_visibility = team_option(
+            team_doc.death_message_visibility,
+            &TEAM_DEATH_MESSAGE_VISIBILITIES,
+        );
+        for member in team_doc.members {
+            team.members.insert(member);
+        }
+        snapshot.teams.push((team, death_message_visibility));
+    }
+    snapshot
+}
+
+fn scoreboard_doc_from_snapshot(
+    snapshot: &ScoreboardDatSnapshot,
+) -> megu_state_store::anvil_codecs::scoreboard::ScoreboardDoc {
+    let objectives = snapshot
+        .objectives
+        .iter()
+        .map(|objective| {
+            megu_state_store::anvil_codecs::scoreboard::ScoreboardObjectiveDoc {
+                name: objective.name.clone(),
+                criteria: objective.criteria.name().to_owned(),
+                display_name: objective.display_name.clone(),
+                render_type: Some(
+                    match objective.render_type {
+                        ScoreboardRenderType::Integer => "integer",
+                        ScoreboardRenderType::Hearts => "hearts",
+                    }
+                    .to_owned(),
+                ),
+            }
+        })
+        .collect();
+    let teams = snapshot
+        .teams
+        .iter()
+        .map(|(team, death_message_visibility)| {
+            megu_state_store::anvil_codecs::scoreboard::ScoreboardTeamDoc {
+                name: team.name.clone(),
+                display_name: Some(team.display_name.clone()),
+                color: team_formatting_name(team.color as usize).map(str::to_owned),
+                friendly_fire: team.friendly_fire,
+                see_friendly_invisibles: team.see_friendly_invisibles,
+                nametag_visibility: Some(team.nametag_visibility.clone()),
+                collision_rule: Some(team.collision_rule.clone()),
+                prefix: Some(team.prefix.clone()),
+                suffix: Some(team.suffix.clone()),
+                death_message_visibility: Some(death_message_visibility.clone()),
+                members: team.members.iter().cloned().collect(),
+            }
+        })
+        .collect();
+    megu_state_store::anvil_codecs::scoreboard::ScoreboardDoc {
+        objectives,
+        scores: snapshot.scores.clone(),
+        slots: snapshot.slots.clone(),
+        teams,
+    }
+}
+
 fn read_scoreboard_dat_bytes(bytes: &[u8]) -> Result<ScoreboardDatSnapshot, String> {
     let (_, root) = crate::nbt::read_gzip(bytes, ANVIL_LEVEL_NBT_BUDGET)
         .map_err(|e| format!("invalid scoreboard.dat NBT: {e}"))?;
-    // The `SavedData` envelope: a `data` compound beside `DataVersion`.
-    let Some(data) = root.get("data") else {
-        return Err("scoreboard.dat has no `data` compound".to_owned());
-    };
-    let mut snapshot = ScoreboardDatSnapshot::default();
-    // Objectives first: the sections after it are validated against them, the same
-    // order vanilla writes and loads them in.
-    if let Some(AnvilNbt::List(_, objectives)) = data.get("Objectives") {
-        for tag in objectives {
-            let Some(name) = anvil_str(tag, "Name").filter(|name| !name.is_empty()) else {
-                continue;
-            };
-            // `eyj.a(String).orElseGet(<dummy>)`: a criterion this release does not
-            // know becomes `dummy`, as vanilla does, rather than costing the
-            // objective and every score under it.
-            let criteria = anvil_str(tag, "CriteriaName")
-                .as_deref()
-                .and_then(ScoreboardCriteria::parse)
-                .unwrap_or(ScoreboardCriteria::Dummy);
-            let display_name = anvil_str(tag, "DisplayName")
-                .map(|value| anvil_component_text(&value))
-                .unwrap_or_else(|| name.clone());
-            // `RenderType` names one of the two `RenderType` enum values; a missing
-            // or unknown name reads as the criterion's own default.
-            let render_type = match anvil_str(tag, "RenderType").as_deref() {
-                Some("hearts") => ScoreboardRenderType::Hearts,
-                Some("integer") => ScoreboardRenderType::Integer,
-                _ => criteria.render_type(),
-            };
-            snapshot.objectives.push(ScoreboardObjective {
-                name,
-                criteria,
-                display_name,
-                render_type,
-            });
-        }
-    }
-    if let Some(AnvilNbt::List(_, scores)) = data.get("PlayerScores") {
-        for tag in scores {
-            let (Some(owner), Some(objective)) =
-                (anvil_str(tag, "Name"), anvil_str(tag, "Objective"))
-            else {
-                continue;
-            };
-            // `Scoreboard.loadPlayerScores`: a score naming an objective the
-            // document does not carry is dropped, never invented.
-            if !snapshot.objectives.iter().any(|o| o.name == objective) {
-                continue;
-            }
-            let value = anvil_i32(tag, "Score").unwrap_or(0);
-            // `ScoreboardScore.locked` initialises to `true`, so an absent key is a
-            // locked trigger rather than an unlocked one.
-            let locked = anvil_flag(tag, "Locked").unwrap_or(true);
-            snapshot.scores.push((objective, owner, value, locked));
-        }
-    }
-    if let Some(display_slots @ AnvilNbt::Compound(_)) = data.get("DisplaySlots") {
-        for (index, slot) in ANVIL_SCOREBOARD_SLOTS.iter().enumerate() {
-            let Some(objective) = anvil_str(display_slots, slot) else {
-                continue;
-            };
-            // `Scoreboard.loadDisplaySlots`: a slot naming an unknown objective is
-            // skipped, so the live board keeps that slot empty.
-            if snapshot.objectives.iter().any(|o| o.name == objective) {
-                snapshot.slots[index] = Some(objective);
-            }
-        }
-    }
-    if let Some(AnvilNbt::List(_, teams)) = data.get("Teams") {
-        for tag in teams {
-            let Some(name) = anvil_str(tag, "Name").filter(|name| !name.is_empty()) else {
-                continue;
-            };
-            // `scoreboard.getOrCreatePlayerTeam`: a team is looked up by name, so a
-            // duplicate record merges into the first one instead of replacing it.
-            if snapshot.teams.iter().any(|(team, _)| team.name == name) {
-                continue;
-            }
-            let mut team = Team::new(&name, None);
-            if let Some(display_name) = anvil_str(tag, "DisplayName") {
-                team.display_name = anvil_component_text(&display_name);
-            }
-            // `ScoreboardSaveData` writes `TeamColor` only for a non-negative
-            // `ChatFormatting.getId()`, and `ChatFormatting.getByName(null)` is
-            // `reset` on load.
-            if let Some(color) = anvil_str(tag, "TeamColor").as_deref().and_then(team_color_id) {
-                team.color = color;
-            }
-            team.friendly_fire = anvil_flag(tag, "AllowFriendlyFire").unwrap_or(false);
-            team.see_friendly_invisibles =
-                anvil_flag(tag, "SeeFriendlyInvisibles").unwrap_or(false);
-            team.prefix = anvil_str(tag, "MemberNamePrefix")
-                .map(|value| anvil_component_text(&value))
-                .unwrap_or_default();
-            team.suffix = anvil_str(tag, "MemberNameSuffix")
-                .map(|value| anvil_component_text(&value))
-                .unwrap_or_default();
-            team.nametag_visibility =
-                anvil_team_option(tag, "NameTagVisibility", &TEAM_NAMETAG_VISIBILITIES);
-            team.collision_rule = anvil_team_option(tag, "CollisionRule", &TEAM_COLLISION_RULES);
-            let death_message_visibility =
-                anvil_team_option(tag, "DeathMessageVisibility", &TEAM_DEATH_MESSAGE_VISIBILITIES);
-            if let Some(AnvilNbt::List(_, players)) = tag.get("Players") {
-                for player in players {
-                    if let Some(member) = anvil_str_of(player).filter(|member| !member.is_empty()) {
-                        team.members.insert(member);
-                    }
-                }
-            }
-            snapshot.teams.push((team, death_message_visibility));
-        }
-    }
-    Ok(snapshot)
+    let doc = megu_state_store::anvil_codecs::scoreboard::anvil_scoreboard_doc_from_nbt_core(
+        &anvil_to_core_nbt(&root),
+    )?;
+    Ok(scoreboard_snapshot_from_doc(doc))
 }
 
 /// The overworld `data/` path a world keeps `scoreboard.dat` in. Vanilla's
@@ -3991,92 +2056,10 @@ fn scoreboard_dat_from_state(
 /// Encode one document as a real `data/scoreboard.dat`: the gzipped NBT root
 /// `{DataVersion, data}` vanilla's `NbtIo`/`GZIPInputStream` pair reads.
 fn write_scoreboard_dat_bytes(snapshot: &ScoreboardDatSnapshot) -> Result<Vec<u8>, String> {
-    let mut objectives = Vec::with_capacity(snapshot.objectives.len());
-    for objective in &snapshot.objectives {
-        objectives.push(anvil_obj(&[
-            ("Name", anvil_s(&objective.name)),
-            ("CriteriaName", anvil_s(objective.criteria.name())),
-            (
-                "DisplayName",
-                anvil_s(&anvil_component_json(&objective.display_name)),
-            ),
-            (
-                "RenderType",
-                anvil_s(match objective.render_type {
-                    ScoreboardRenderType::Integer => "integer",
-                    ScoreboardRenderType::Hearts => "hearts",
-                }),
-            ),
-            // `Objective.displayAutoUpdate`: this runtime models no auto-update flag,
-            // and vanilla's field default is `false`.
-            ("display_auto_update", anvil_bool_byte(false)),
-        ]));
-    }
-    let mut scores = Vec::with_capacity(snapshot.scores.len());
-    for (objective, owner, value, locked) in &snapshot.scores {
-        scores.push(anvil_obj(&[
-            ("Name", anvil_s(owner)),
-            ("Objective", anvil_s(objective)),
-            ("Score", AnvilNbt::Int(*value)),
-            ("Locked", anvil_bool_byte(*locked)),
-        ]));
-    }
-    let mut slots = Vec::new();
-    for (index, slot) in ANVIL_SCOREBOARD_SLOTS.iter().enumerate() {
-        if let Some(objective) = &snapshot.slots[index] {
-            slots.push((*slot, anvil_s(objective)));
-        }
-    }
-    let mut teams = Vec::with_capacity(snapshot.teams.len());
-    for (team, death_message_visibility) in &snapshot.teams {
-        // Key order follows `ScoreboardSaveData.save`; NBT is order-insensitive, but
-        // keeping the jar's order is what makes a diff against a vanilla file read.
-        let mut pairs: Vec<(&str, AnvilNbt)> = vec![
-            ("Name", anvil_s(&team.name)),
-            (
-                "DisplayName",
-                anvil_s(&anvil_component_json(&team.display_name)),
-            ),
-        ];
-        if let Some(color) = team_formatting_name(team.color as usize) {
-            pairs.push(("TeamColor", anvil_s(color)));
-        }
-        pairs.push(("AllowFriendlyFire", anvil_bool_byte(team.friendly_fire)));
-        pairs.push((
-            "SeeFriendlyInvisibles",
-            anvil_bool_byte(team.see_friendly_invisibles),
-        ));
-        pairs.push((
-            "MemberNamePrefix",
-            anvil_s(&anvil_component_json(&team.prefix)),
-        ));
-        pairs.push((
-            "MemberNameSuffix",
-            anvil_s(&anvil_component_json(&team.suffix)),
-        ));
-        pairs.push(("NameTagVisibility", anvil_s(&team.nametag_visibility)));
-        pairs.push(("DeathMessageVisibility", anvil_s(death_message_visibility)));
-        pairs.push(("CollisionRule", anvil_s(&team.collision_rule)));
-        pairs.push((
-            "Players",
-            anvil_list(team.members.iter().map(|member| anvil_s(member)).collect()),
-        ));
-        teams.push(anvil_obj(&pairs));
-    }
-    let mut payload: Vec<(&str, AnvilNbt)> = vec![
-        ("Objectives", anvil_list(objectives)),
-        ("PlayerScores", anvil_list(scores)),
-        ("Teams", anvil_list(teams)),
-    ];
-    // `DisplaySlots` is a compound of objective *names* and is written only when at
-    // least one slot is set, which is what vanilla's `isEmpty` guard does.
-    if !slots.is_empty() {
-        payload.push(("DisplaySlots", anvil_obj(&slots)));
-    }
-    let root = anvil_obj(&[
-        ("DataVersion", AnvilNbt::Int(ANVIL_DATA_VERSION)),
-        ("data", anvil_obj(&payload)),
-    ]);
+    let doc = scoreboard_doc_from_snapshot(snapshot);
+    let root = anvil_from_core_nbt(
+        megu_state_store::anvil_codecs::scoreboard::anvil_scoreboard_nbt_from_doc_core(&doc),
+    );
     let nbt = crate::nbt::write_named(&crate::nbt::NbtString(Vec::new()), &root)
         .map_err(|e| format!("cannot encode scoreboard.dat: {e}"))?;
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
@@ -4477,37 +2460,9 @@ fn anvil_sign_id(dim: DimId, x: i32, y: i32, z: i32) -> &'static str {
 /// each message a JSON string component. `filtered_messages` is omitted the way
 /// the game omits it for a sign that was never chat-filtered.
 fn anvil_sign_side(lines: &[String; 4], filled: bool, color: &str, glow: bool) -> AnvilNbt {
-    let to_list =
-        |values: Vec<String>| AnvilNbt::List(8, values.iter().map(|v| anvil_s(v)).collect());
-    anvil_obj(&[
-        ("color", anvil_s(color)),
-        ("has_glowing_text", AnvilNbt::Byte(i8::from(glow))),
-        (
-            "messages",
-            to_list(if filled {
-                lines
-                    .iter()
-                    .map(|l| {
-                        let mut s = String::from("\"");
-                        for c in l.chars() {
-                            match c {
-                                '"' => s.push_str("\\\""),
-                                '\\' => s.push_str("\\\\"),
-                                c if (c as u32) < 0x20 => {
-                                    s.push_str(&format!("\\u{:04x}", c as u32))
-                                }
-                                c => s.push(c),
-                            }
-                        }
-                        s.push('"');
-                        s
-                    })
-                    .collect()
-            } else {
-                vec![String::new(), String::new(), String::new(), String::new()]
-            }),
-        ),
-    ])
+    anvil_from_core_nbt(
+        megu_state_store::anvil_codecs::nbt::anvil_sign_side_core(lines, filled, color, glow),
+    )
 }
 
 /// The four raw text lines on one side of a stored sign entity, best-effort:
@@ -4672,42 +2627,6 @@ fn apply_anvil_import(report: &AnvilImportReport) {
     }
 }
 
-/// One path segment safe to splice into a world-relative export path: no
-/// separators, no `.`/`..` components, nothing outside the ResourceLocation
-/// character set — a crafted dimension key must never steer a region write
-/// outside the world directory.
-fn anvil_safe_path_segment(seg: &str) -> bool {
-    !seg.is_empty()
-        && seg != "."
-        && seg != ".."
-        && seg
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-}
-
-/// The region subdirectory a custom dimension exports to, relative to the
-/// world root: vanilla 1.21.1 stores non-`DIM±1` dimensions under
-/// `dimensions/<namespace>/<path>/region`.
-fn anvil_custom_dim_region_dir(key: &str) -> Option<String> {
-    let (ns, path) = key.split_once(':')?;
-    if !anvil_safe_path_segment(ns) {
-        return None;
-    }
-    let mut rel = String::with_capacity(key.len() + "dimensions//region".len());
-    rel.push_str("dimensions/");
-    rel.push_str(ns);
-    rel.push('/');
-    for seg in path.split('/') {
-        if !anvil_safe_path_segment(seg) {
-            return None;
-        }
-        rel.push_str(seg);
-        rel.push('/');
-    }
-    rel.push_str("region");
-    Some(rel)
-}
-
 /// The region subdirectory a dimension exports to, relative to the world root.
 /// Vanilla dimensions keep their historical paths; a registered custom
 /// dimension maps onto the vanilla `dimensions/<namespace>/<path>/region`
@@ -4722,205 +2641,10 @@ fn anvil_dim_region_dir(dim: DimId) -> Option<String> {
     }
 }
 
-/// A path segment legal inside a vanilla `dimensions/` tree: the lowercase
-/// ResourceLocation character set, never empty, never `.`/`..`. Anything else
-/// is not a dimension directory and is never descended into — the inverse of
-/// `anvil_safe_path_segment`'s export-side check.
-fn anvil_mc_path_segment(seg: &str) -> bool {
-    !seg.is_empty()
-        && seg != "."
-        && seg != ".."
-        && seg
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-' | '.'))
-}
 
-/// Depth bound on the `dimensions/<ns>/<path>/...` walk — a real save nests
-/// one segment deep; the bound keeps a pathological tree cheap to reject.
-const ANVIL_DIM_SCAN_MAX_DEPTH: usize = 8;
-
-/// `dimensions/<ns>/<path>/<leaf>` directories inside `world_root`, as
-/// `(canonical "ns:path", leaf_dir)` pairs in canonical order. `leaf` is the
-/// per-dimension directory vanilla keeps beside the region tree: `region` for the
-/// chunks and `data` for the `SavedData` documents. A symlinked `dimensions` root or
-/// any symlinked/invalid namespace or path segment skips that branch with a
-/// diagnostic, so a crafted tree can never steer the scan outside the world or into
-/// a name that fails ResourceLocation rules. A `<leaf>` directory directly under a
-/// namespace (`dimensions/<ns>/<leaf>`) has no dimension path to name and is
-/// ignored.
-fn anvil_custom_dim_leaf_dirs(
-    world_root: &std::path::Path,
-    leaf: &str,
-    errors: &mut Vec<String>,
-) -> Vec<(String, std::path::PathBuf)> {
-    let root = world_root.join("dimensions");
-    if root
-        .symlink_metadata()
-        .is_ok_and(|m| m.file_type().is_symlink() || !m.is_dir())
-    {
-        return Vec::new();
-    }
-    let mut found: Vec<(String, std::path::PathBuf)> = Vec::new();
-    // (directory, namespace, path-so-far, depth)
-    let mut stack: Vec<(std::path::PathBuf, String, String, usize)> = Vec::new();
-    let mut entries: Vec<std::fs::DirEntry> = std::fs::read_dir(&root)
-        .map(|read| read.flatten().collect())
-        .unwrap_or_default();
-    entries.sort_by_key(|e| e.file_name());
-    for entry in entries {
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        if !kind.is_dir() {
-            continue; // file_type() never follows: a symlinked dir fails is_dir
-        }
-        let Some(ns) = entry.file_name().to_str().map(str::to_string) else {
-            continue;
-        };
-        if anvil_mc_path_segment(&ns) {
-            stack.push((entry.path(), ns, String::new(), 0));
-        } else {
-            errors.push(format!(
-                "{}: unsafe dimension namespace segment",
-                entry.path().display()
-            ));
-        }
-    }
-    while let Some((dir, ns, path, depth)) = stack.pop() {
-        let mut entries: Vec<std::fs::DirEntry> = std::fs::read_dir(&dir)
-            .map(|read| read.flatten().collect())
-            .unwrap_or_default();
-        entries.sort_by_key(|e| e.file_name());
-        for entry in entries {
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            if !kind.is_dir() {
-                continue;
-            }
-            let Some(seg) = entry.file_name().to_str().map(str::to_string) else {
-                continue;
-            };
-            if seg == leaf && !path.is_empty() {
-                found.push((format!("{ns}:{path}"), entry.path()));
-            }
-            if depth + 1 >= ANVIL_DIM_SCAN_MAX_DEPTH {
-                continue;
-            }
-            if !anvil_mc_path_segment(&seg) {
-                errors.push(format!(
-                    "{}: unsafe dimension path segment",
-                    entry.path().display()
-                ));
-                continue;
-            }
-            let child = if path.is_empty() {
-                seg
-            } else {
-                format!("{path}/{seg}")
-            };
-            stack.push((entry.path(), ns.clone(), child, depth + 1));
-        }
-    }
-    found.sort();
-    found
-}
-
-/// One JSON string literal — `level.dat` NBT values become `dimension/*.json`
-/// bodies through this and `anvil_nbt_to_json_into`.
-fn anvil_json_string(value: &str, out: &mut String) {
-    out.push('"');
-    for c in value.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-}
-
-/// One JSON number for a float NBT tag: exact integers stay integers, a
-/// non-finite value degrades to 0 rather than emitting invalid JSON.
-fn anvil_json_f64(v: f64, out: &mut String) {
-    if v.is_finite() && v.fract() == 0.0 && v.abs() <= 9_007_199_254_740_992.0 {
-        out.push_str(&(v as i64).to_string());
-    } else if v.is_finite() {
-        out.push_str(&v.to_string());
-    } else {
-        out.push('0');
-    }
-}
-
-/// An NBT tag as a JSON literal, appended — how a `level.dat` dimension entry
-/// becomes the `dimension/*.json` body `register_datapack_dimensions` reads.
-/// Numbers keep their values; strings/compound keys escape the JSON minimum.
 fn anvil_nbt_to_json(tag: &AnvilNbt) -> String {
-    let mut out = String::new();
-    anvil_nbt_to_json_into(tag, &mut out);
-    out
+    megu_state_store::anvil_codecs::nbt::anvil_nbt_to_json(&anvil_to_core_nbt(tag))
 }
-
-/// Append one JSON array from already-stringifiable items.
-fn anvil_json_array<T: std::fmt::Display>(out: &mut String, items: impl IntoIterator<Item = T>) {
-    out.push('[');
-    for (i, item) in items.into_iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str(&item.to_string());
-    }
-    out.push(']');
-}
-
-fn anvil_nbt_to_json_into(tag: &AnvilNbt, out: &mut String) {
-    match tag {
-        AnvilNbt::End => out.push_str("null"),
-        AnvilNbt::Byte(v) => out.push_str(&v.to_string()),
-        AnvilNbt::Short(v) => out.push_str(&v.to_string()),
-        AnvilNbt::Int(v) => out.push_str(&v.to_string()),
-        AnvilNbt::Long(v) => out.push_str(&v.to_string()),
-        AnvilNbt::Float(v) => anvil_json_f64(f64::from(f32::from_bits(*v)), out),
-        AnvilNbt::Double(v) => anvil_json_f64(f64::from_bits(*v), out),
-        AnvilNbt::ByteArray(v) => anvil_json_array(out, v.iter()),
-        AnvilNbt::String(s) => anvil_json_string(&String::from_utf16_lossy(&s.0), out),
-        AnvilNbt::List(_, items) => {
-            out.push('[');
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                anvil_nbt_to_json_into(item, out);
-            }
-            out.push(']');
-        }
-        AnvilNbt::Compound(fields) => {
-            out.push('{');
-            for (i, (key, value)) in fields.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                anvil_json_string(&String::from_utf16_lossy(&key.0), out);
-                out.push(':');
-                anvil_nbt_to_json_into(value, out);
-            }
-            out.push('}');
-        }
-        AnvilNbt::IntArray(v) => anvil_json_array(out, v.iter()),
-        AnvilNbt::LongArray(v) => anvil_json_array(out, v.iter()),
-    }
-}
-
-/// The `dimension_type/*.json` body `anvil_register_dimension_for_import`
-/// falls back to when `level.dat` cannot supply a usable window: the vanilla
-/// `min_y -64` / `height 384` window. The imported terrain lives in the
-/// region files themselves — the window only bounds which sections apply.
-const ANVIL_FALLBACK_DIMENSION_TYPE_JSON: &str = "{\"min_y\":-64,\"height\":384}";
-
-/// The `generator` body used when `level.dat` names none this server can
-/// build: `debug` — an all-air void.
-const ANVIL_FALLBACK_GENERATOR_JSON: &str = "{\"type\":\"minecraft:debug\"}";
 
 /// Resolve or register the `DimId` a discovered `dimensions/<ns>/<path>`
 /// directory imports under. An already-registered key resolves directly;
@@ -4948,8 +2672,9 @@ fn anvil_register_dimension_for_import(key: &str, level: Option<&AnvilLevelDat>)
     // dimension_type: the dimension's key itself.
     let mut self_type = String::new();
     anvil_json_string(key, &mut self_type);
-    let entry = level
-        .map(|l| l.data())
+    let level_data = level.map(|l| l.root_data());
+    let entry = level_data
+        .as_ref()
         .and_then(|d| d.get("WorldGenSettings"))
         .and_then(|w| w.get("dimensions"))
         .and_then(|dims| dims.get(key));
@@ -5021,50 +2746,46 @@ fn anvil_export_sections(
     overlay: &HashMap<u32, u32>,
 ) -> Vec<AnvilSection> {
     let min_y = worldgen::min_y_dim(dim);
-    let tombstones = anvil_lock(anvil_block_tombstones())
-        .get(&(dim, cx, cz))
-        .cloned()
-        .unwrap_or_default();
+    let tombstones: HashMap<i8, HashMap<u16, megu_core::nbt::Tag>> =
+        anvil_lock(anvil_block_tombstones())
+            .get(&(dim, cx, cz))
+            .map(|sections| {
+                sections
+                    .iter()
+                    .map(|(sy, cells)| {
+                        (
+                            *sy,
+                            cells
+                                .iter()
+                                .map(|(cell, entry)| (*cell, anvil_to_core_nbt(entry)))
+                                .collect(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
     let source_biomes = anvil_lock(anvil_section_biomes())
         .get(&(dim, cx, cz))
         .cloned()
         .unwrap_or_default();
-    let mut sections = Vec::new();
-    for sec in 0..worldgen::height_dim(dim) / 16 {
-        let sy = min_y + sec * 16;
-        // The overlay edits below are the only writer, and `AnvilSection` owns its cells,
-        // so this is the one seam that takes a shared generator section by value.
-        let mut cells =
-            match worldgen::terrain_section_dim(dim, cx, sy, cz, crate::feature::populate) {
-                Some(base) => base.into_box(),
-                None => Box::new([0u32; 4096]),
-            };
-        for ly in 0..16i32 {
-            for lz in 0..16i32 {
-                for lx in 0..16i32 {
-                    let idx = local_idx(cx * 16 + lx, sy + ly, cz * 16 + lz);
-                    if let Some(&st) = overlay.get(&idx) {
-                        cells[((ly << 8) | (lz << 4) | lx) as usize] = st;
-                    }
-                }
-            }
-        }
-        sections.push(AnvilSection {
-            y: (sy >> 4) as i8,
-            blocks: cells,
-            tombstones: tombstones
-                .get(&((sy >> 4) as i8))
-                .cloned()
-                .unwrap_or_default(),
-            biomes: source_biomes
-                .get(&((sy >> 4) as i8))
-                .map(AnvilSectionBiomes::to_names)
-                .or_else(|| anvil_export_biomes(dim, cx, sy, cz)),
-            block_light: None,
-            sky_light: None,
-        });
-    }
-    sections
+    let base = (0..worldgen::height_dim(dim) / 16)
+        .map(|sec| {
+            let sy = min_y + sec * 16;
+            let base = worldgen::terrain_section_dim(dim, cx, sy, cz, crate::feature::populate)
+                .map(|base| base.into_box());
+            (sy, base)
+        })
+        .collect();
+    megu_state_store::anvil_codecs::chunk::anvil_export_sections_core(
+        base,
+        overlay,
+        cx,
+        cz,
+        &tombstones,
+        &source_biomes,
+        |x: i32, y: i32, z: i32| local_idx(x, y, z),
+        |sy: i32| anvil_export_biomes(dim, cx, sy, cz),
+    )
 }
 
 /// The 4x4x4 biome names for one section from the chunk's `fillBiomesFromNoise`
@@ -5230,35 +2951,14 @@ const ANVIL_MAX_ENTITY_SPAWNS: usize = 65_536;
 /// The chunk an entity compound's `Pos` places it in — `ChunkPos.containing`:
 /// `Mth.floor(coord) >> 4`, so a negative coordinate floors into its own chunk
 /// instead of folding into the neighbour a truncating cast would pick.
+#[cfg(test)]
 fn anvil_entity_chunk(tag: &AnvilNbt) -> Option<(i32, i32)> {
-    let AnvilNbt::List(_, pos) = tag.get("Pos")? else {
-        return None;
-    };
-    let x = anvil_position_component(pos.first()?)?;
-    let z = anvil_position_component(pos.get(2)?)?;
-    Some(((x.floor() as i32) >> 4, (z.floor() as i32) >> 4))
+    megu_state_store::anvil_codecs::nbt::anvil_entity_chunk_core(&anvil_to_core_nbt(tag))
 }
 
-/// One `Pos`/`Motion` component: a Double on the wire, accepted as a Float too
-/// because a hand-written or older-toolchain record writes the narrower tag.
-fn anvil_position_component(t: &AnvilNbt) -> Option<f64> {
-    match t {
-        AnvilNbt::Double(v) => Some(f64::from_bits(*v)),
-        AnvilNbt::Float(v) => Some(f64::from(f32::from_bits(*v))),
-        _ => None,
-    }
-}
-
-/// The chunk an entity region slot *claims* to hold: vanilla's
-/// `EntityStorage.readChunkPos` reads the root `Position` IntArray as
-/// `new ChunkPos(arr[0], arr[1])`. A missing key, a wrong tag type or a short
-/// array all fail there (empty array -> the index read throws), so `None` is the
-/// same "no usable position" answer; extra entries are ignored.
+#[cfg(test)]
 fn anvil_entity_chunk_position(tag: &AnvilNbt) -> Option<(i32, i32)> {
-    match tag.get("Position")? {
-        AnvilNbt::IntArray(values) if values.len() >= 2 => Some((values[0], values[1])),
-        _ => None,
-    }
+    megu_state_store::anvil_codecs::nbt::anvil_entity_chunk_position_core(&anvil_to_core_nbt(tag))
 }
 
 /// `<dim>/entities` for one dimension: the region path with its trailing `region`
@@ -5388,97 +3088,50 @@ fn anvil_write_entity_regions(
     out_dir: &std::path::Path,
     data_version: i32,
 ) -> Result<(usize, usize), String> {
-    let mut by_region: AnvilEntityRegions = Default::default();
-    for (dim, tag) in anvil_export_entities() {
-        // A dimension with no `entities/` path in vanilla's tree (an unregistered
-        // custom dimension) and a record whose `Pos` cannot be read are both
-        // skipped rather than failing the save: the terrain write already
-        // reported the dimension, and one unplaceable entity must not cost the
-        // rest of the world's mobs.
-        if anvil_dim_entity_dir(dim).is_none() {
-            continue;
-        }
-        let Some((cx, cz)) = anvil_entity_chunk(&tag) else {
-            continue;
-        };
-        by_region
-            .entry((dim, cx.div_euclid(32), cz.div_euclid(32)))
-            .or_default()
-            .entry((cx, cz))
-            .or_default()
-            .push(tag);
-    }
-    // Every chunk this process has seen is a candidate for the clear half: one
-    // that took part above writes its entities, one that did not is empty now.
-    // Only the known positions are ever cleared — a slot belonging to a chunk no
-    // pass of ours read is not ours to delete.
-    let known: Vec<(DimId, i32, i32)> = anvil_lock(anvil_entity_chunks()).iter().copied().collect();
-    let mut known_by_region: std::collections::BTreeMap<(DimId, i32, i32), HashSet<(i32, i32)>> =
-        Default::default();
-    for (dim, cx, cz) in known {
-        if anvil_dim_entity_dir(dim).is_none() {
-            continue;
-        }
-        by_region
-            .entry((dim, cx.div_euclid(32), cz.div_euclid(32)))
-            .or_default();
-        known_by_region
-            .entry((dim, cx.div_euclid(32), cz.div_euclid(32)))
-            .or_default()
-            .insert((cx, cz));
-    }
+    let exported = anvil_export_entities()
+        .into_iter()
+        .map(|(dim, tag)| (dim, anvil_to_core_nbt(&tag)))
+        .collect();
+    let known = anvil_lock(anvil_entity_chunks()).iter().copied().collect();
     let timestamp = anvil_region_timestamp();
-    let mut files = 0usize;
-    let mut records = 0usize;
-    let mut stored: HashSet<(DimId, i32, i32)> = HashSet::new();
-    for ((dim, rx, rz), chunks) in by_region {
-        let Some(rel) = anvil_dim_entity_dir(dim) else {
-            continue;
-        };
-        let dir = out_dir.join(rel);
-        let mut updates: HashMap<(i32, i32), AnvilChunkRecord> = HashMap::new();
-        let mut present: HashSet<(i32, i32)> = HashSet::new();
-        for ((cx, cz), entities) in chunks {
-            present.insert((cx, cz));
-            records += entities.len();
-            stored.insert((dim, cx, cz));
-            updates.insert(
-                (cx, cz),
-                AnvilChunkRecord {
-                    timestamp,
-                    compression: 2,
-                    nbt: anvil_obj(&[
-                        ("DataVersion", AnvilNbt::Int(data_version)),
-                        ("Entities", anvil_list(entities)),
-                        // `EntityStorage.writeChunkPos`: the slot names the chunk
-                        // it holds, so a reader can reject a mis-filed save.
-                        ("Position", AnvilNbt::IntArray(vec![cx, cz])),
-                    ]),
-                },
-            );
-        }
-        let cleared: HashSet<(i32, i32)> = known_by_region
-            .get(&(dim, rx, rz))
-            .map(|known| known.difference(&present).copied().collect())
-            .unwrap_or_default();
-        let path = dir.join(format!("r.{rx}.{rz}.mca"));
-        let (existing, _on_disk) = read_region_file_selected(&path, &HashSet::new())?;
-        // A region with nothing to write and nothing to clear on disk stays
-        // untouched, so a save never materializes an `entities/` file for a
-        // region whose chunks are all already absent.
-        if updates.is_empty()
-            && !anvil_region_clears_disk_slot(existing.as_deref(), &cleared, &path)?
-        {
-            continue;
-        }
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-        anvil_merge_region(&path, &updates, &cleared, timestamp, existing.as_deref())?;
-        files += 1;
-    }
-    // A chunk that was written with entities is worth clearing once its last one
-    // goes, so the set keeps it; a chunk that was cleared stays known for the
-    // same reason. The cap is the only bound a long-lived process needs.
+    let (files, records, stored) =
+        megu_state_store::anvil_codecs::entity::anvil_write_entity_regions_core(
+            out_dir,
+            data_version,
+            timestamp,
+            exported,
+            known,
+            anvil_dim_entity_dir,
+            &mut |path, wanted| {
+                let (existing, decoded) = read_region_file_selected(path, wanted)?;
+                Ok((
+                    existing,
+                    decoded
+                        .into_iter()
+                        .map(|(slot, record)| (slot, anvil_to_core_nbt(&record.nbt)))
+                        .collect(),
+                ))
+            },
+            &mut |existing, clear, path| {
+                anvil_region_clears_disk_slot(existing, clear, path)
+            },
+            &mut |path, updates, clear, ts, existing| {
+                let updates: HashMap<(i32, i32), AnvilChunkRecord> = updates
+                    .iter()
+                    .map(|(&slot, nbt)| {
+                        (
+                            slot,
+                            AnvilChunkRecord {
+                                timestamp: ts,
+                                compression: 2,
+                                nbt: anvil_from_core_nbt(nbt.clone()),
+                            },
+                        )
+                    })
+                    .collect();
+                anvil_merge_region(path, &updates, clear, ts, existing)
+            },
+        )?;
     {
         let mut chunks = anvil_lock(anvil_entity_chunks());
         for key in stored {
@@ -6310,13 +3963,8 @@ fn anvil_window_drain(
     }
 }
 
-/// A block-entity record's own `x`/`y`/`z`: the position the codec files it under.
 fn anvil_block_entity_pos(record: &AnvilNbt) -> Option<(i32, i32, i32)> {
-    Some((
-        anvil_i32(record, "x")?,
-        anvil_i32(record, "y")?,
-        anvil_i32(record, "z")?,
-    ))
+    megu_state_store::anvil_codecs::nbt::anvil_block_entity_pos_core(&anvil_to_core_nbt(record))
 }
 
 /// Land this window's authored block-entity records in one chunk's list.
@@ -6332,21 +3980,6 @@ fn anvil_merge_authored_block_entities(authored: &[AnvilNbt], records: &mut Vec<
         records.retain(|existing| anvil_block_entity_pos(existing) != Some(pos));
         records.push(record.clone());
     }
-}
-
-/// Deterministic `(dz, dx)` chunk enumeration for an `n x n` export window
-/// `[ox..ox+n) x [oz..oz+n)`. Kept independent of `.mca` region boundaries
-/// (`div_euclid(32)`) so generation order never shifts when a window straddles
-/// `cx = -1 | 0` or `cz = -1 | 0`.
-fn anvil_window_chunks(ox: i32, oz: i32, n: i32) -> Vec<(i32, i32)> {
-    let cap = usize::try_from(n).map_or(0, |s| s.saturating_mul(s));
-    let mut chunks = Vec::with_capacity(cap);
-    for dz in 0..n {
-        for dx in 0..n {
-            chunks.push((ox + dx, oz + dz));
-        }
-    }
-    chunks
 }
 
 /// Generate and export an explicit `n x n` chunk window (`[ox..ox+n) x [oz..oz+n)`)
@@ -6646,26 +4279,6 @@ struct AnvilSaveSummary {
 
 /// Does `dir` hold anything shaped like an Anvil world — a `level.dat` or at
 /// least one `.mca` in any of the three vanilla region directories.
-fn anvil_dir_has_data(dir: &std::path::Path) -> bool {
-    if dir.join("level.dat").is_file() {
-        return true;
-    }
-    let has_mca = |dir: &std::path::Path| {
-        std::fs::read_dir(dir).is_ok_and(|mut entries| {
-            entries.any(|e| e.is_ok_and(|e| e.path().extension().is_some_and(|x| x == "mca")))
-        })
-    };
-    ["region", "DIM-1/region", "DIM1/region"]
-        .iter()
-        .any(|rel| has_mca(&dir.join(rel)))
-        || {
-            let mut ignored = Vec::new();
-            anvil_custom_dim_leaf_dirs(dir, "region", &mut ignored)
-                .iter()
-                .any(|(_, region_dir)| has_mca(region_dir))
-        }
-}
-
 /// `level.dat` with vanilla's own rotation: the new contents are staged as
 /// `level.dat_new` (fsynced), any existing `level.dat` becomes `level.dat_old`,
 /// then the staged file takes the live name. A crash at any step leaves a
@@ -6674,66 +4287,7 @@ fn anvil_dir_has_data(dir: &std::path::Path) -> bool {
 fn write_level_dat_rotating(path: &std::path::Path, level: &AnvilLevelDat) -> Result<bool, String> {
     let _transaction = anvil_save_transaction_lock();
     let bytes = write_level_dat(level)?;
-    let mut new_name = path.as_os_str().to_owned();
-    new_name.push("_new");
-    let staged = std::path::PathBuf::from(new_name);
-    {
-        let mut f = std::fs::File::create(&staged)
-            .map_err(|e| format!("cannot create {}: {e}", staged.display()))?;
-        if let Err(e) = f.write_all(&bytes).and_then(|_| f.sync_all()) {
-            drop(f);
-            anvil_discard_staged(&staged);
-            return Err(format!("cannot write {}: {e}", staged.display()));
-        }
-    }
-    let mut old_name = path.as_os_str().to_owned();
-    old_name.push("_old");
-    let backup = std::path::PathBuf::from(old_name);
-    let mut rotated = false;
-    if path.exists() {
-        std::fs::rename(path, &backup).map_err(|e| {
-            anvil_discard_staged(&staged);
-            format!(
-                "cannot rotate {} to {}: {e}",
-                path.display(),
-                backup.display()
-            )
-        })?;
-        rotated = true;
-    }
-    match std::fs::rename(&staged, path) {
-        Ok(()) => {
-            anvil_sync_parent_dir(path);
-            Ok(rotated)
-        }
-        Err(e) => {
-            anvil_discard_staged(&staged);
-            // The rotation already moved the old file aside; put it back so a
-            // failed save leaves the world it found rather than none at all. A
-            // rollback that fails as well is reported, never swallowed: that
-            // leaves the only copy of `level.dat` under `level.dat_old`.
-            let rollback = if rotated {
-                std::fs::rename(&backup, path).err()
-            } else {
-                None
-            };
-            if let Some(rollback) = rollback {
-                let message = format!(
-                    "cannot rename {} over {}: {e}; rollback of {} failed too: {rollback}",
-                    staged.display(),
-                    path.display(),
-                    backup.display()
-                );
-                eprintln!("anvil: {message}");
-                return Err(message);
-            }
-            Err(format!(
-                "cannot rename {} over {}: {e}",
-                staged.display(),
-                path.display()
-            ))
-        }
-    }
+    megu_state_store::anvil_codecs::misc::write_bytes_rotating(path, &bytes)
 }
 
 // ---------- playerdata/<uuid>.dat (vanilla per-player NBT) ----------
@@ -6751,354 +4305,8 @@ fn write_level_dat_rotating(path: &std::path::Path, level: &AnvilLevelDat) -> Re
 // 0..=8 hotbar, 9..=35 main, 100..=103 feet..head and signed -106
 // (unsigned bit pattern 150) offhand.
 
-const PLAYER_HOTBAR_SLOT_COUNT: u8 = 9;
-const PLAYER_MAIN_SLOT_COUNT: u8 = 27;
-const PLAYER_ARMOR_SLOT_COUNT: u8 = 4;
-const PLAYER_MENU_HOTBAR_BASE: i16 = 36;
-const PLAYER_MENU_MAIN_BASE: i16 = 9;
-const PLAYER_MENU_ARMOR_FEET: i16 = 8;
-const PLAYER_MENU_OFFHAND: i16 = 45;
-const PLAYER_NBT_MAIN_BASE: u8 = 9;
-const PLAYER_NBT_ARMOR_BASE: u8 = 100;
-/// Vanilla writes the offhand as signed byte -106; keeping the raw bit pattern
-/// as 150 makes the checked domain conversion lossless in both signed and
-/// unsigned i16 representations.
-const PLAYER_NBT_OFFHAND_BITS: u8 = 150;
-/// Bound on one `active_effects` list: no vanilla effect set comes near it, and
-/// the cap keeps a hostile file from growing the decoded record without bound.
-const ANVIL_MAX_ACTIVE_EFFECTS: usize = 64;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum PlayerArmorSlot {
-    Feet,
-    Legs,
-    Chest,
-    Head,
-}
 
-impl PlayerArmorSlot {
-    fn index(self) -> u8 {
-        match self {
-            Self::Feet => 0,
-            Self::Legs => 1,
-            Self::Chest => 2,
-            Self::Head => 3,
-        }
-    }
-
-    fn from_index(index: u8) -> Option<Self> {
-        match index {
-            0 => Some(Self::Feet),
-            1 => Some(Self::Legs),
-            2 => Some(Self::Chest),
-            3 => Some(Self::Head),
-            _ => None,
-        }
-    }
-}
-
-/// The one canonical player-inventory identity shared by the menu and NBT
-/// slot domains. Indices are semantic inventory indices: hotbar/main both
-/// count upward from zero, while armor is explicitly ordered feet to head.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum PlayerInventorySlot {
-    Hotbar(u8),
-    Main(u8),
-    Armor(PlayerArmorSlot),
-    Offhand,
-}
-
-/// A window-0 player inventory slot after boundary validation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct PlayerMenuSlot(PlayerInventorySlot);
-
-/// A vanilla playerdata `Slot` byte after boundary validation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct PlayerNbtSlot(PlayerInventorySlot);
-
-fn checked_slot_index(raw: i16, base: i16, count: u8) -> Option<u8> {
-    u8::try_from(raw.checked_sub(base)?)
-        .ok()
-        .filter(|index| *index < count)
-}
-
-fn checked_inverse_slot_index(raw: i16, top: i16, count: u8) -> Option<u8> {
-    u8::try_from(top.checked_sub(raw)?)
-        .ok()
-        .filter(|index| *index < count)
-}
-
-impl PlayerInventorySlot {
-    fn from_menu_raw(raw: i16) -> Option<Self> {
-        if raw == PLAYER_MENU_OFFHAND {
-            return Some(Self::Offhand);
-        }
-        if let Some(index) =
-            checked_inverse_slot_index(raw, PLAYER_MENU_ARMOR_FEET, PLAYER_ARMOR_SLOT_COUNT)
-        {
-            return PlayerArmorSlot::from_index(index).map(Self::Armor);
-        }
-        if let Some(index) =
-            checked_slot_index(raw, PLAYER_MENU_HOTBAR_BASE, PLAYER_HOTBAR_SLOT_COUNT)
-        {
-            return Some(Self::Hotbar(index));
-        }
-        checked_slot_index(raw, PLAYER_MENU_MAIN_BASE, PLAYER_MAIN_SLOT_COUNT).map(Self::Main)
-    }
-
-    fn menu_raw(self) -> i16 {
-        match self {
-            Self::Hotbar(index) => PLAYER_MENU_HOTBAR_BASE + i16::from(index),
-            Self::Main(index) => PLAYER_MENU_MAIN_BASE + i16::from(index),
-            Self::Armor(slot) => PLAYER_MENU_ARMOR_FEET - i16::from(slot.index()),
-            Self::Offhand => PLAYER_MENU_OFFHAND,
-        }
-    }
-
-    fn from_nbt_bits(bits: u8) -> Option<Self> {
-        if bits == PLAYER_NBT_OFFHAND_BITS {
-            return Some(Self::Offhand);
-        }
-        let raw = i16::from(bits);
-        if bits < PLAYER_NBT_MAIN_BASE {
-            return Some(Self::Hotbar(bits));
-        }
-        if let Some(index) =
-            checked_slot_index(raw, i16::from(PLAYER_NBT_MAIN_BASE), PLAYER_MAIN_SLOT_COUNT)
-        {
-            return Some(Self::Main(index));
-        }
-        if let Some(index) = checked_slot_index(
-            raw,
-            i16::from(PLAYER_NBT_ARMOR_BASE),
-            PLAYER_ARMOR_SLOT_COUNT,
-        ) {
-            return PlayerArmorSlot::from_index(index).map(Self::Armor);
-        }
-        None
-    }
-
-    fn nbt_bits(self) -> u8 {
-        match self {
-            Self::Hotbar(index) => index,
-            Self::Main(index) => PLAYER_NBT_MAIN_BASE + index,
-            Self::Armor(slot) => PLAYER_NBT_ARMOR_BASE + slot.index(),
-            Self::Offhand => PLAYER_NBT_OFFHAND_BITS,
-        }
-    }
-}
-
-impl PlayerMenuSlot {
-    fn from_raw(raw: i16) -> Option<Self> {
-        PlayerInventorySlot::from_menu_raw(raw).map(Self)
-    }
-
-    fn raw(self) -> i16 {
-        self.0.menu_raw()
-    }
-
-    fn nbt_slot(self) -> PlayerNbtSlot {
-        PlayerNbtSlot(self.0)
-    }
-}
-
-impl PlayerNbtSlot {
-    /// Accept both the signed byte value NBT decoding produces (-106) and the
-    /// same byte's unsigned bit pattern (150); outside one byte is rejected.
-    fn from_raw(raw: i16) -> Option<Self> {
-        let bits = if raw >= 0 {
-            u8::try_from(raw).ok()?
-        } else {
-            i8::try_from(raw).ok()? as u8
-        };
-        PlayerInventorySlot::from_nbt_bits(bits).map(Self)
-    }
-
-    fn raw(self) -> i16 {
-        i16::from(self.0.nbt_bits())
-    }
-
-    fn menu_slot(self) -> PlayerMenuSlot {
-        PlayerMenuSlot(self.0)
-    }
-}
-
-/// A window-0 slot `PlayerSave` carries -> the `Slot` key vanilla writes.
-fn playerdata_slot_to_vanilla(slot: i16) -> Option<i16> {
-    PlayerMenuSlot::from_raw(slot).map(|slot| slot.nbt_slot().raw())
-}
-
-/// A `Slot` key read back from NBT -> the window-0 slot `PlayerSave` uses.
-fn playerdata_slot_from_vanilla(slot: i16) -> Option<i16> {
-    PlayerNbtSlot::from_raw(slot).map(|slot| slot.menu_slot().raw())
-}
-
-fn playerdata_slots_to_vanilla(slots: &HashMap<i16, Stack>) -> HashMap<i16, Stack> {
-    slots
-        .iter()
-        .filter_map(|(&slot, stack)| {
-            playerdata_slot_to_vanilla(slot).map(|key| (key, stack.clone()))
-        })
-        .collect()
-}
-
-fn playerdata_slots_from_vanilla(slots: HashMap<i16, Stack>) -> HashMap<i16, Stack> {
-    slots
-        .into_iter()
-        .filter_map(|(slot, stack)| playerdata_slot_from_vanilla(slot).map(|key| (key, stack)))
-        .collect()
-}
-
-#[cfg(test)]
-mod anvil_slot_conversion_tests {
-    use super::*;
-
-    fn all_player_inventory_slots() -> Vec<PlayerInventorySlot> {
-        (0..PLAYER_HOTBAR_SLOT_COUNT)
-            .map(PlayerInventorySlot::Hotbar)
-            .chain((0..PLAYER_MAIN_SLOT_COUNT).map(PlayerInventorySlot::Main))
-            .chain(
-                [
-                    PlayerArmorSlot::Feet,
-                    PlayerArmorSlot::Legs,
-                    PlayerArmorSlot::Chest,
-                    PlayerArmorSlot::Head,
-                ]
-                .into_iter()
-                .map(PlayerInventorySlot::Armor),
-            )
-            .chain(std::iter::once(PlayerInventorySlot::Offhand))
-            .collect()
-    }
-
-    #[test]
-    fn anvil_slot_nbt_slot_roundtrip_covers_all_41_player_slots() {
-        // Touches process-global server state; serialized on the world guard.
-
-        let _guard = crate::world_guard();
-
-        let slots = all_player_inventory_slots();
-        assert_eq!(slots.len(), 41);
-        let mut menu_raws = std::collections::HashSet::new();
-        let mut nbt_raws = std::collections::HashSet::new();
-        for inventory_slot in slots {
-            let menu = PlayerMenuSlot(inventory_slot);
-            let nbt = menu.nbt_slot();
-            assert!(menu_raws.insert(menu.raw()), "duplicate menu slot");
-            assert!(nbt_raws.insert(nbt.raw()), "duplicate NBT slot");
-            assert_eq!(nbt.menu_slot(), menu);
-            assert_eq!(PlayerMenuSlot::from_raw(menu.raw()), Some(menu));
-            assert_eq!(PlayerNbtSlot::from_raw(nbt.raw()), Some(nbt));
-            assert_eq!(
-                playerdata_slot_from_vanilla(playerdata_slot_to_vanilla(menu.raw()).unwrap()),
-                Some(menu.raw())
-            );
-
-            // The NBT codec exposes `Slot` as a signed byte. The offhand's
-            // unsigned 150 bit pattern must decode identically as -106.
-            let signed_raw = if nbt.raw() > i16::from(i8::MAX) {
-                i16::from(nbt.raw() as u8 as i8)
-            } else {
-                nbt.raw()
-            };
-            assert_eq!(playerdata_slot_from_vanilla(signed_raw), Some(menu.raw()));
-        }
-    }
-
-    #[test]
-    fn anvil_slot_domain_mapping_matches_vanilla_coordinates() {
-        for (menu, nbt) in [
-            (36, 0),
-            (44, 8),
-            (9, 9),
-            (35, 35),
-            (8, 100),
-            (7, 101),
-            (6, 102),
-            (5, 103),
-            (45, 150),
-        ] {
-            assert_eq!(playerdata_slot_to_vanilla(menu), Some(nbt), "menu {menu}");
-            assert_eq!(playerdata_slot_from_vanilla(nbt), Some(menu), "nbt {nbt}");
-        }
-        assert_eq!(playerdata_slot_from_vanilla(-106), Some(45));
-    }
-
-    #[test]
-    fn anvil_slot_nbt_slot_rejects_out_of_range_values() {
-        for menu in [i16::MIN, -1, 0, 4, 46, 100, i16::MAX] {
-            assert_eq!(playerdata_slot_to_vanilla(menu), None, "menu {menu}");
-            assert_eq!(PlayerMenuSlot::from_raw(menu), None, "menu {menu}");
-        }
-        for nbt in [
-            i16::MIN,
-            -107,
-            -105,
-            -1,
-            36,
-            99,
-            104,
-            149,
-            151,
-            255,
-            256,
-            i16::MAX,
-        ] {
-            assert_eq!(playerdata_slot_from_vanilla(nbt), None, "nbt {nbt}");
-            assert_eq!(PlayerNbtSlot::from_raw(nbt), None, "nbt {nbt}");
-        }
-    }
-}
-
-/// The lowercase dashed `<8-4-4-4-12>.dat` name vanilla gives a player file.
-fn playerdata_file_name(uuid: &[u8; 16]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut name = String::with_capacity(40);
-    for (index, byte) in uuid.iter().enumerate() {
-        if matches!(index, 4 | 6 | 8 | 10) {
-            name.push('-');
-        }
-        name.push(HEX[usize::from(byte >> 4)] as char);
-        name.push(HEX[usize::from(byte & 0xF)] as char);
-    }
-    name.push_str(".dat");
-    name
-}
-
-/// The 16 bytes a `<8-4-4-4-12>` file stem stands for: strict — exactly 36
-/// chars, hyphens only in the four canonical slots, hex elsewhere — so a `..`
-/// or otherwise odd name never resolves to a path the loader would touch.
-fn playerdata_uuid_of(stem: &str) -> Option<[u8; 16]> {
-    let b = stem.as_bytes();
-    if b.len() != 36 {
-        return None;
-    }
-    let mut uuid = [0u8; 16];
-    let mut nibble = true;
-    let mut out = 0usize;
-    for (index, &c) in b.iter().enumerate() {
-        if matches!(index, 8 | 13 | 18 | 23) {
-            if c != b'-' {
-                return None;
-            }
-            continue;
-        }
-        let digit = match c {
-            b'0'..=b'9' => c - b'0',
-            b'a'..=b'f' => c - b'a' + 10,
-            b'A'..=b'F' => c - b'A' + 10,
-            _ => return None,
-        };
-        if nibble {
-            uuid[out] = digit << 4;
-        } else {
-            uuid[out] |= digit;
-            out += 1;
-        }
-        nibble = !nibble;
-    }
-    Some(uuid)
-}
 
 /// `Tag::Float`/`Tag::Double` hold raw bits; this is the same coercion the
 /// `anvil_f*` key accessors apply, for list elements.
@@ -7219,30 +4427,6 @@ fn playerdata_nbt_of(save: &PlayerSave) -> AnvilNbt {
         }
     }
     root
-}
-
-fn uuid_to_int_array(uuid: &[u8; 16]) -> Vec<i32> {
-    (0..4)
-        .map(|i| {
-            i32::from_be_bytes([
-                uuid[4 * i],
-                uuid[4 * i + 1],
-                uuid[4 * i + 2],
-                uuid[4 * i + 3],
-            ])
-        })
-        .collect()
-}
-
-fn uuid_from_int_array(values: &[i32]) -> Option<[u8; 16]> {
-    if values.len() != 4 {
-        return None;
-    }
-    let mut uuid = [0u8; 16];
-    for (i, v) in values.iter().enumerate() {
-        uuid[4 * i..4 * i + 4].copy_from_slice(&v.to_be_bytes());
-    }
-    Some(uuid)
 }
 
 /// Read one player file's NBT back into a `PlayerSave`. Required fields that
@@ -7390,9 +4574,7 @@ fn playerdata_effects(tag: &AnvilNbt) -> Result<Vec<(i32, i32, i32)>, String> {
 /// `OptionalDynamic.asInt`, which coerces any numeric tag, so a file a mod
 /// rewrote with a `Short` still names its spawn block.
 fn anvil_spawn_coord(tag: &AnvilNbt, key: &str) -> Option<i32> {
-    tag.get(key)
-        .and_then(nbt_int_val)
-        .map(|v| v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
+    megu_state_store::anvil_codecs::nbt::anvil_spawn_coord_core(&anvil_to_core_nbt(tag), key)
 }
 
 /// The respawn role the block under a `Spawn*` record holds, resolved the way
@@ -7522,58 +4704,6 @@ fn playerdata_from_bytes(bytes: &[u8]) -> Result<AnvilPlayerdataRecord, String> 
 /// `level.dat_old` convention applied per player), `<uuid>.dat.corrupt` is a
 /// file the loader refused to parse, and `<uuid>.dat.tmp` is the staging name
 /// `anvil_recover_world_staging` sweeps after a crash.
-const PLAYERDATA_BACKUP_SUFFIX: &str = "_old";
-const PLAYERDATA_CORRUPT_SUFFIX: &str = ".corrupt";
-/// Bound on the quarantine suffix search; a directory that already holds this
-/// many copies of one player's rejects is not a state worth renaming into.
-const PLAYERDATA_CORRUPT_ATTEMPTS: u32 = 256;
-
-/// `<uuid>.dat` -> `<uuid>.dat_old`.
-fn playerdata_backup_path(path: &std::path::Path) -> std::path::PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(PLAYERDATA_BACKUP_SUFFIX);
-    std::path::PathBuf::from(name)
-}
-
-/// The file name one generation of a player's record carries, for diagnostics.
-fn playerdata_generation_name(uuid: &[u8; 16], backup: bool) -> String {
-    let live = playerdata_file_name(uuid);
-    if backup {
-        format!("{live}{PLAYERDATA_BACKUP_SUFFIX}")
-    } else {
-        live
-    }
-}
-
-/// Move one unparseable playerdata file aside instead of dropping it: the bytes
-/// are the only evidence of what went wrong, and leaving them under the live
-/// name would let the next save rotate the bad file over a good `.dat_old`.
-fn playerdata_quarantine(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
-    for attempt in 0..PLAYERDATA_CORRUPT_ATTEMPTS {
-        let mut name = path.as_os_str().to_owned();
-        name.push(PLAYERDATA_CORRUPT_SUFFIX);
-        if attempt > 0 {
-            name.push(format!(".{attempt}"));
-        }
-        let target = std::path::PathBuf::from(name);
-        if target.exists() {
-            continue;
-        }
-        std::fs::rename(path, &target).map_err(|e| {
-            format!(
-                "cannot quarantine {} as {}: {e}",
-                path.display(),
-                target.display()
-            )
-        })?;
-        return Ok(target);
-    }
-    Err(format!(
-        "cannot quarantine {}: every {PLAYERDATA_CORRUPT_SUFFIX} name is taken",
-        path.display()
-    ))
-}
-
 /// Write one player's `.dat` with the rotation `write_level_dat_rotating` gives
 /// `level.dat`: the new bytes are staged as `<uuid>.dat.tmp` (fsynced), an
 /// existing `<uuid>.dat` becomes `<uuid>.dat_old`, then the staged file takes
@@ -7585,60 +4715,8 @@ fn write_playerdata_dat(
     uuid: &[u8; 16],
     save: &PlayerSave,
 ) -> Result<(), String> {
-    let dir = world_dir.join("playerdata");
-    if dir
-        .symlink_metadata()
-        .is_ok_and(|m| m.file_type().is_symlink())
-    {
-        return Err(format!(
-            "{} is a symlink; refusing to write playerdata into it",
-            dir.display()
-        ));
-    }
-    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    playerdata_write_rotating(
-        &dir.join(playerdata_file_name(uuid)),
-        &playerdata_to_bytes(uuid, save)?,
-    )
-}
-
-/// Rotate then stage-and-rename, the two halves of
-/// `write_level_dat_rotating`'s discipline applied to one player file: the
-/// previous `<path>` moves to `<path>_old`, the new bytes go through
-/// `anvil_atomic_write` (fsynced `.tmp` staging, rename, parent fsync). A crash
-/// at any step leaves a complete file under one of the three names; a failed
-/// write puts the rotated file back rather than leaving the player with none,
-/// and a rollback that fails as well is reported instead of swallowed.
-fn playerdata_write_rotating(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
-    if !path.exists() {
-        return anvil_atomic_write(path, bytes);
-    }
-    let backup = playerdata_backup_path(path);
-    std::fs::rename(path, &backup).map_err(|e| {
-        format!(
-            "cannot rotate {} to {}: {e}",
-            path.display(),
-            backup.display()
-        )
-    })?;
-    match anvil_atomic_write(path, bytes) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            let rollback = std::fs::rename(&backup, path).err();
-            match rollback {
-                None => Err(e),
-                Some(rollback) => {
-                    let message = format!(
-                        "{e}; rollback of {} to {} failed too: {rollback}",
-                        backup.display(),
-                        path.display()
-                    );
-                    eprintln!("anvil: {message}");
-                    Err(message)
-                }
-            }
-        }
-    }
+    let bytes = playerdata_to_bytes(uuid, save)?;
+    megu_state_store::anvil_codecs::misc::write_player_bytes(world_dir, uuid, &bytes)
 }
 
 /// Every record a save should write: the persisted `saved_players` snapshots
@@ -7727,78 +4805,18 @@ fn playerdata_read_generation(path: &std::path::Path) -> Result<AnvilPlayerdataR
 /// exactly the state a crash between the two renames leaves behind, and unlike
 /// `level.dat_old` this file is the only copy of that player.
 fn load_all_playerdata_dat(world_dir: &std::path::Path) -> Result<usize, String> {
-    let dir = world_dir.join("playerdata");
-    if dir
-        .symlink_metadata()
-        .is_ok_and(|m| m.file_type().is_symlink())
-    {
-        return Err(format!(
-            "{} is a symlink; refusing to load playerdata from it",
-            dir.display()
-        ));
-    }
-    if !dir.is_dir() {
-        return Ok(0);
-    }
-    let mut entries: Vec<_> = std::fs::read_dir(&dir)
-        .map_err(|e| format!("cannot list {}: {e}", dir.display()))?
-        .collect::<Result<_, _>>()
-        .map_err(|e| format!("cannot list {}: {e}", dir.display()))?;
-    entries.sort_by_key(|e| e.file_name());
-    // Both generations per UUID: the live `.dat` and the previous `.dat_old`.
-    // Every other sibling name (`.dat.tmp`, `.dat.corrupt`, a mod's own file)
-    // is deliberately not a candidate — those are staging or evidence, never a
-    // record to restore.
-    let mut live: std::collections::BTreeMap<[u8; 16], std::path::PathBuf> = Default::default();
-    let mut previous: std::collections::BTreeMap<[u8; 16], std::path::PathBuf> = Default::default();
-    for entry in entries {
-        let file_type = entry
-            .file_type()
-            .map_err(|e| format!("cannot stat {}: {e}", entry.path().display()))?;
-        if file_type.is_symlink() {
-            eprintln!(
-                "[spine] {} is a symlink; skipping it",
-                entry.path().display()
-            );
-            continue;
-        }
-        if !file_type.is_file() {
-            continue;
-        }
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if let Some(stem) = name.strip_suffix(".dat") {
-            let Some(uuid) = playerdata_uuid_of(stem) else {
-                eprintln!("[spine] skipping malformed playerdata name {name}");
-                continue;
-            };
-            live.insert(uuid, entry.path());
-        } else if let Some(stem) = name.strip_suffix(PLAYERDATA_BACKUP_SUFFIX) {
-            let Some(stem) = stem.strip_suffix(".dat") else {
-                continue;
-            };
-            if let Some(uuid) = playerdata_uuid_of(stem) {
-                previous.insert(uuid, entry.path());
-            }
-        }
-    }
-    let candidates: std::collections::BTreeSet<[u8; 16]> =
-        live.keys().chain(previous.keys()).copied().collect();
+    let candidates = megu_state_store::anvil_codecs::misc::playerdata_candidates(world_dir)?;
     let mut loaded = 0;
-    for uuid in candidates {
+    for (uuid, live_path, backup_path) in candidates {
         // The live generation first, then the one a save rotated aside. A first
         // mismatch is quarantined on the way past, so the second is only skipped
         // when the first one really did produce a record.
-        let live_path = live.get(&uuid);
-        let backup_path = previous.get(&uuid);
         let mut found: Option<(AnvilPlayerdataRecord, String)> = None;
         for use_backup in [false, true] {
             if found.is_some() {
                 continue;
             }
-            let path = if use_backup { backup_path } else { live_path };
+            let path = if use_backup { &backup_path } else { &live_path };
             let Some(path) = path else {
                 continue;
             };
@@ -8234,10 +5252,6 @@ fn snapshot_chunk_block_entities(dim: DimId, cx: i32, cz: i32) -> Vec<AnvilNbt> 
     }
     snapshot_pending_loot_records(dim, cx, cz, &mut by_pos, &items_at);
     by_pos.into_values().collect()
-}
-
-fn anvil_in_chunk(cx: i32, cz: i32, x: i32, z: i32) -> bool {
-    x >> 4 == cx && z >> 4 == cz
 }
 
 /// Merge the live block-entity payloads (`beacon`, `lectern`, …) the export pass
@@ -9284,8 +6298,7 @@ let mut rules = Vec::new();
         for &(name, is_bool, default) in COMMAND_GAMERULE_DEFAULTS {
             rules.push((name, anvil_s(&anvil_gamerule_string(is_bool, default))));
         }
-        let mut level = AnvilLevelDat {
-            data: anvil_obj(&[
+        let mut level = anvil_level_dat_root(anvil_obj(&[
                 ("DataVersion", AnvilNbt::Int(ANVIL_DATA_VERSION)),
                 ("version", AnvilNbt::Int(ANVIL_LEVEL_VERSION)),
                 (
@@ -9328,10 +6341,9 @@ let mut rules = Vec::new();
                 ("BorderDamagePerBlock", AnvilNbt::Double(0.4f64.to_bits())),
                 ("BorderSafeZone", AnvilNbt::Double(7.5f64.to_bits())),
                 ("GameRules", anvil_obj(&rules)),
-            ]),
-        };
+            ]));
         // A field the reader does not model still survives, verbatim.
-        level.set("customField", anvil_s("kept"));
+        level.set("customField", anvil_to_core_nbt(&anvil_s("kept")));
 
         let bytes = write_level_dat(&level).unwrap();
         assert_eq!(&bytes[..2], &[0x1f, 0x8b], "level.dat must be gzip");
@@ -9362,7 +6374,7 @@ let mut rules = Vec::new();
             );
         }
         assert_eq!(
-            anvil_str(got.data(), "customField").as_deref(),
+            anvil_str(&got.root_data(), "customField").as_deref(),
             Some("kept")
         );
 
@@ -9883,7 +6895,8 @@ let mut rules = Vec::new();
         // level.dat carries the target version in both stamps plus its name.
         let level = read_level_dat_path(&out.join("level.dat")).unwrap();
         assert_eq!(level.data_version(), 4189);
-        let version = level.data().get("Version").unwrap();
+        let level_data = level.root_data();
+        let version = level_data.get("Version").unwrap();
         assert_eq!(anvil_i32(version, "Id"), Some(4189));
         assert_eq!(anvil_str(version, "Name").as_deref(), Some("1.21.4"));
         // So does every chunk record.
@@ -9937,7 +6950,8 @@ let mut rules = Vec::new();
         // level.dat stamps the 26.3 DataVersion and release name.
         let level = read_level_dat_path(&out.join("level.dat")).unwrap();
         assert_eq!(level.data_version(), 5023);
-        let version = level.data().get("Version").unwrap();
+        let level_data = level.root_data();
+        let version = level_data.get("Version").unwrap();
         assert_eq!(anvil_i32(version, "Id"), Some(5023));
         assert_eq!(anvil_str(version, "Name").as_deref(), Some("26.3"));
         // So does every chunk record.
@@ -11012,63 +8026,6 @@ let dir = anvil_tmp_dir("perf-staging");
 mod anvil_bit_packing_tests {
     use super::*;
 
-    /// The pre-migration non-straddling loop, kept as the reference that
-    /// pins `anvil_pack_longs`/`anvil_unpack_longs` to identical words on
-    /// every supported width — including the >16 fallback path.
-    fn ref_pack(values: &[u64], bits: u8) -> Vec<i64> {
-        let per = 64 / bits as usize;
-        let mask = (1u64 << bits) - 1;
-        let mut words = vec![0u64; values.len().div_ceil(per)];
-        for (i, &v) in values.iter().enumerate() {
-            words[i / per] |= (v & mask) << ((i % per) * bits as usize);
-        }
-        words.into_iter().map(|w| w as i64).collect()
-    }
-
-    #[test]
-    fn anvil_canonical_pack_unpack_matches_reference_all_widths() {
-        let mut values = vec![0u64; 4096];
-        let mut s = 0x243f_6a88_85a3_08d3u64;
-        for bits in 1u8..=32 {
-            for v in &mut values {
-                s ^= s << 13;
-                s ^= s >> 7;
-                s ^= s << 17;
-                *v = s % (1u64 << bits);
-            }
-            let words = anvil_pack_longs(&values, bits);
-            assert_eq!(
-                words,
-                ref_pack(&values, bits),
-                "bits={bits} packed words differ"
-            );
-            let round = anvil_unpack_longs(&words, bits, 4096).expect("unpack");
-            assert_eq!(round, values, "bits={bits} unpack mismatch");
-            // Spare cells in the last word read back zero, matching the
-            // reference: 4100 values leave room for extras in the tail word.
-            let mut padded = values.clone();
-            padded.extend_from_slice(&[0, 0, 0, 0]);
-            let padded_words = anvil_pack_longs(&padded, bits);
-            let extra = anvil_unpack_longs(&padded_words, bits, 4100).expect("unpack spare");
-            assert_eq!(extra, padded);
-        }
-    }
-
-    #[test]
-    fn anvil_canonical_unpack_still_rejects_bad_widths_and_truncation() {
-        // Touches process-global server state; serialized on the world guard.
-
-        let _guard = crate::world_guard();
-
-        let words = vec![0i64; 64];
-        assert!(anvil_unpack_longs(&words, 0, 8).is_err());
-        assert!(anvil_unpack_longs(&words, 33, 8).is_err());
-        assert!(anvil_unpack_longs(&words[..1], 15, 4096).is_err());
-        assert!(anvil_unpack_longs(&words[..1], 20, 4096).is_err());
-        let empty: Vec<i64> = Vec::new();
-        assert!(anvil_unpack_longs(&empty, 4, 1).is_err());
-    }
-
     /// The pre-migration FNV-1a-64 loop — the canonical `Fnv1a64`/`fnv1a64`
     /// calls must agree with it on every byte.
     fn ref_fnv1a(bytes: &[u8]) -> u64 {
@@ -12011,8 +8968,7 @@ mod anvil_lossless_tests {
     fn custom_dimension_import_and_export_roundtrip() {
 let _f = LosslessFixture::new();
         let dir = tmp_dir("custom-dim");
-        let level = AnvilLevelDat {
-            data: anvil_obj(&[(
+        let level = anvil_level_dat_root(anvil_obj(&[(
                 "WorldGenSettings",
                 anvil_obj(&[(
                     "dimensions",
@@ -12033,8 +8989,7 @@ let _f = LosslessFixture::new();
                         ]),
                     )]),
                 )]),
-            )]),
-        };
+            )])) ;
         write_level_dat_path(&dir.join("level.dat"), &level).unwrap();
         write_one_chunk_region(
             &dir.join("dimensions/mymod/sky_realm/region"),
@@ -12103,8 +9058,8 @@ let _f = LosslessFixture::new();
         // The exported level.dat keeps the dimension entry so a re-import
         // recovers the real window rather than the fallback's.
         let exported = read_level_dat_path(&out.join("level.dat")).unwrap();
-        let entry = exported
-            .data()
+        let exported_data = exported.root_data();
+        let entry = exported_data
             .get("WorldGenSettings")
             .and_then(|w| w.get("dimensions"))
             .and_then(|dims| dims.get("mymod:sky_realm"))
@@ -12777,8 +9732,7 @@ mod anvil_save_interop_tests {
                 // Reads and writes shared world-time state through the level.dat round trip.
         let _guard = crate::world_guard();
 let _guard = LevelWriteGuard::new();
-        let loaded = AnvilLevelDat {
-            data: anvil_obj(&[
+        let loaded = anvil_level_dat_root(anvil_obj(&[
                 ("DataVersion", AnvilNbt::Int(ANVIL_DATA_VERSION)),
                 ("LevelName", anvil_s("imported world")),
                 ("Time", AnvilNbt::Long(131_000)),
@@ -12796,14 +9750,11 @@ let _guard = LevelWriteGuard::new();
                     "enabled_features",
                     anvil_list(vec![anvil_s("minecraft:vanilla")]),
                 ),
-            ]),
-        };
+            ])) ;
         // The two clocks stay distinct on the way in; only a missing `DayTime`
         // falls back to the age, which is what a pre-1.6 file carries.
         assert_eq!(anvil_level_times(&loaded), (131_000, 17_500));
-        let ancient = AnvilLevelDat {
-            data: anvil_obj(&[("Time", AnvilNbt::Long(24_000))]),
-        };
+        let ancient = anvil_level_dat_root(anvil_obj(&[("Time", AnvilNbt::Long(24_000))])) ;
         assert_eq!(anvil_level_times(&ancient), (24_000, 24_000));
 
         anvil_remember_level_dat(&loaded);
@@ -12817,7 +9768,7 @@ let _guard = LevelWriteGuard::new();
 
         // Fields the snapshot owns come from live state, not from the file.
         assert_eq!(
-            anvil_str(written.data(), "LevelName").as_deref(),
+            anvil_str(&written.root_data(), "LevelName").as_deref(),
             Some("live world")
         );
         let written_day = written.day_time();
@@ -12846,20 +9797,20 @@ let _guard = LevelWriteGuard::new();
             ),
         ] {
             assert_eq!(
-                written.data().get(key),
+                written.root_data().get(key),
                 Some(&value),
                 "preserved level.dat entry {key} round-trips"
             );
         }
         // A key the snapshot emits still wins over the preserved copy.
         assert_eq!(
-            anvil_i32(written.data(), "DataVersion"),
+            anvil_i32(&written.root_data(), "DataVersion"),
             Some(ANVIL_DATA_VERSION)
         );
 
         // The gzip file round-trip keeps every preserved key and both clocks.
         let reread = read_level_dat(&write_level_dat(&written).unwrap()).unwrap();
-        assert_eq!(reread.data(), written.data());
+        assert_eq!(reread.root_data(), written.root_data());
         assert_eq!(
             (reread.time(), reread.day_time()),
             (written.time(), written.day_time())
@@ -13348,8 +10299,7 @@ mod a1_p0_level_dat_world_settings_tests {
 
     /// A vanilla hardcore `level.dat`: hard difficulty, locked, and cheats off.
     fn vanilla_hardcore_level_dat() -> AnvilLevelDat {
-        AnvilLevelDat {
-            data: anvil_obj(&[
+        anvil_level_dat_root(anvil_obj(&[
                 ("DataVersion", AnvilNbt::Int(ANVIL_DATA_VERSION)),
                 ("version", AnvilNbt::Int(ANVIL_LEVEL_VERSION)),
                 ("LevelName", anvil_s("hardcore world")),
@@ -13359,8 +10309,7 @@ mod a1_p0_level_dat_world_settings_tests {
                 ("DifficultyLocked", AnvilNbt::Byte(1)),
                 ("hardcore", AnvilNbt::Byte(1)),
                 ("allowCommands", AnvilNbt::Byte(0)),
-            ]),
-        }
+            ]))
     }
 
     fn settings(level: &AnvilLevelDat) -> (bool, bool, bool) {
@@ -13473,9 +10422,9 @@ mod a1_p0_level_dat_world_settings_tests {
             "an import -> export cycle must not demote a hardcore world"
         );
         assert_eq!(exported.difficulty(), 3);
-        assert_eq!(anvil_i8(exported.data(), "hardcore"), Some(1));
-        assert_eq!(anvil_i8(exported.data(), "DifficultyLocked"), Some(1));
-        assert_eq!(anvil_i8(exported.data(), "allowCommands"), Some(0));
+        assert_eq!(anvil_i8(&exported.root_data(), "hardcore"), Some(1));
+        assert_eq!(anvil_i8(&exported.root_data(), "DifficultyLocked"), Some(1));
+        assert_eq!(anvil_i8(&exported.root_data(), "allowCommands"), Some(0));
 
         // Re-importing the export answers exactly the same settings, so the
         // roundtrip is stable rather than merely non-destructive once.
@@ -13499,18 +10448,16 @@ mod a1_p0_level_dat_world_settings_tests {
         let fixture = WorldSettingsFixture::take();
         fixture.store(false, false, true);
         let level = anvil_level_dat_from_state("fresh", ANVIL_DATA_VERSION);
-        assert_eq!(anvil_i8(level.data(), "hardcore"), Some(0));
-        assert_eq!(anvil_i8(level.data(), "DifficultyLocked"), Some(0));
-        assert_eq!(anvil_i8(level.data(), "allowCommands"), Some(1));
+        assert_eq!(anvil_i8(&level.root_data(), "hardcore"), Some(0));
+        assert_eq!(anvil_i8(&level.root_data(), "DifficultyLocked"), Some(0));
+        assert_eq!(anvil_i8(&level.root_data(), "allowCommands"), Some(1));
     }
 
     /// Vanilla reads each field with `getBoolean`: an absent entry is off, not a
     /// default-on. Only a world this server creates starts with cheats on.
     #[test]
     fn a1_p0_level_dat_without_the_world_settings_reads_vanilla_defaults() {
-        let level = AnvilLevelDat {
-            data: anvil_obj(&[("DataVersion", AnvilNbt::Int(ANVIL_DATA_VERSION))]),
-        };
+        let level = anvil_level_dat_root(anvil_obj(&[("DataVersion", AnvilNbt::Int(ANVIL_DATA_VERSION))])) ;
         assert_eq!(settings(&level), (false, false, false));
     }
 
@@ -13796,7 +10743,7 @@ mod anvil_persistence_followup_tests {
             ("thunderTime", AnvilNbt::Int(0)),
             ("clearWeatherTime", AnvilNbt::Int(600)),
         ]);
-        anvil_apply_level_dat(&AnvilLevelDat { data: stored });
+        anvil_apply_level_dat(&anvil_level_dat_root(stored));
         assert_eq!(anvil_clear_weather_time(), 600);
         // The import left the mirror stamped, so the tick's external-write
         // reconciliation cannot mistake the loaded state for a command's write.
@@ -13810,7 +10757,7 @@ mod anvil_persistence_followup_tests {
         }
         assert_eq!(anvil_clear_weather_time(), 599);
         let emitted = anvil_level_dat_from_state("followup", ANVIL_DATA_VERSION);
-        assert_eq!(anvil_i32(emitted.data(), "clearWeatherTime"), Some(599));
+        assert_eq!(anvil_i32(&emitted.root_data(), "clearWeatherTime"), Some(599));
     }
 
     /// A border caught mid-move keeps moving: `BorderSizeLerpTarget` is where it is
@@ -13827,7 +10774,7 @@ mod anvil_persistence_followup_tests {
             ("BorderSizeLerpTarget", AnvilNbt::Double(50.0f64.to_bits())),
             ("BorderSizeLerpTime", AnvilNbt::Long(200)),
         ]);
-        anvil_apply_level_dat(&AnvilLevelDat { data: stored });
+        anvil_apply_level_dat(&anvil_level_dat_root(stored));
         let border = *anvil_lock(world_border());
         assert_eq!(border.old_size, 100.0);
         assert_eq!(border.new_size, 50.0);
@@ -13838,7 +10785,7 @@ mod anvil_persistence_followup_tests {
             "a resumed lerp keeps almost all of its time: {remaining}ms"
         );
         let emitted = anvil_level_dat_from_state("followup", ANVIL_DATA_VERSION);
-        let ticks = anvil_i64(emitted.data(), "BorderSizeLerpTime").expect("lerp ticks");
+        let ticks = anvil_i64(&emitted.root_data(), "BorderSizeLerpTime").expect("lerp ticks");
         // Ticks, not milliseconds: a millisecond stamp of the same deadline is
         // ~10_000, so the bound separates the two units even on a slow runner.
         assert!(
@@ -13846,7 +10793,7 @@ mod anvil_persistence_followup_tests {
             "remaining ticks, not milliseconds: {ticks}"
         );
         assert_eq!(
-            anvil_f64(emitted.data(), "BorderSizeLerpTarget"),
+            anvil_f64(&emitted.root_data(), "BorderSizeLerpTarget"),
             Some(50.0)
         );
     }
@@ -14154,7 +11101,11 @@ mod anvil_poi_region_tests {
         assert!(decoded.degraded, "a torn record degrades the slot");
         assert!(!errors.is_empty());
         let section = decoded.sections.get("4").expect("section kept");
-        assert_eq!(section.raw.as_ref(), Some(&torn), "kept verbatim");
+        assert_eq!(
+            section.raw.as_ref().map(|raw| anvil_from_core_nbt(raw.clone())),
+            Some(torn.clone()),
+            "kept verbatim"
+        );
         assert!(section.records.is_empty());
         assert_eq!(
             anvil_poi_chunk_nbt(&decoded),

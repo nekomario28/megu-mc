@@ -93,6 +93,7 @@ pub mod atomic;
 pub mod claims;
 pub mod claims_wire;
 pub mod custom_portal;
+pub mod datapack_parsers;
 pub mod directory;
 pub mod directional_shadow;
 pub mod eula;

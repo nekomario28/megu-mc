@@ -111,6 +111,7 @@
 //!   Vanilla/Mod `SavedData::save`, bridged through this crate's own
 //!   [`anvil_inspect`] NBT codec; the JSON front end is debug/inspection only.
 
+pub mod anvil_codecs;
 pub mod anvil_inspect;
 pub mod audit_log;
 pub mod chunk_packet_cache;
