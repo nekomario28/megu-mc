@@ -321,7 +321,9 @@ pub struct GpuApp {
     gui_left_held: bool,
     gui_right_held: bool,
     last_container_click: Option<(Instant, i16)>,
-    /// Fractional vertical scroll accumulator for smooth trackpad deltas.
+    /// Fractional scroll accumulators for smooth trackpad deltas
+    /// (`MouseHandler.accumulatedScrollX`/`Y`).
+    scroll_accum_x: f32,
     scroll_accum_y: f32,
     /// `F3 + H` state the container/inventory slots were last filled with —
     /// a toggle has to re-decorate already-rendered stacks, and the

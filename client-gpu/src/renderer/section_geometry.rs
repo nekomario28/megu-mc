@@ -512,6 +512,19 @@ impl ShapedTerrainGeometry {
     }
 }
 
+/// Brightest corner sample per channel, used when smooth lighting is off so
+/// every corner of a shaped face carries one uniform flat light value.
+fn flat_light<'a>(lights: impl Iterator<Item = &'a Light>) -> Light {
+    let mut block = 0u8;
+    let mut sky = 0u8;
+    for light in lights {
+        block = block.max(light.block());
+        sky = sky.max(light.sky());
+    }
+    Light::new(block, sky)
+}
+
+#[cfg(test)]
 pub(super) fn append_baked_face(
     geometry: &mut ShapedTerrainGeometry,
     face: &BakedTerrainFace,
@@ -519,6 +532,27 @@ pub(super) fn append_baked_face(
     uv_shrink: f32,
     constant_ambient_light: bool,
     cutout_mipped: &[bool],
+) {
+    append_baked_face_with_smooth_lighting(
+        geometry,
+        face,
+        sprites,
+        uv_shrink,
+        constant_ambient_light,
+        cutout_mipped,
+        true,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn append_baked_face_with_smooth_lighting(
+    geometry: &mut ShapedTerrainGeometry,
+    face: &BakedTerrainFace,
+    sprites: &mut SpriteLookup<'_>,
+    uv_shrink: f32,
+    constant_ambient_light: bool,
+    cutout_mipped: &[bool],
+    smooth_lighting: bool,
 ) {
     let translucent = face.layer == Layer::Translucent;
     let normal = face.quad.normal;
@@ -571,19 +605,29 @@ pub(super) fn append_baked_face(
             uv[1] = centre[1] + (uv[1] - centre[1]) * (1.0 - uv_shrink);
         }
     }
+    let flat = flat_light(face.light.iter());
     for (corner, uv) in uvs.iter().enumerate() {
         // Vanilla `AmbientOcclusionFace.calculate` folds the directional shade
         // into the corner colour and `putBulkData` multiplies it in
         // per-vertex, so the AO step belongs in this corner's albedo next to
         // the face shade — the 32-byte vertex record has no spare lane.
-        let brightness = ao_brightness(face.ao[corner]);
+        // Smooth Lighting off flattens both the AO step and the corner light.
+        let brightness = if smooth_lighting {
+            ao_brightness(face.ao[corner])
+        } else {
+            1.0
+        };
         let factor = shade * brightness;
         let albedo = [
             (tile[0] * factor).min(1.0),
             (tile[1] * factor).min(1.0),
             (tile[2] * factor).min(1.0),
         ];
-        let light = face.light[corner];
+        let light = if smooth_lighting {
+            face.light[corner]
+        } else {
+            flat
+        };
         geometry.push_vertex(
             translucent,
             face.quad.positions[corner],
@@ -650,11 +694,12 @@ pub(super) fn face_cutout_mipped_mask(flags: u8) -> u32 {
     }
 }
 
-pub(super) fn append_unpacked_quad(
+pub(super) fn append_unpacked_quad_with_smooth_lighting(
     geometry: &mut ShapedTerrainGeometry,
     quad: &Quad,
     face_material: impl Fn(u32, Direction) -> u32,
     constant_ambient_light: bool,
+    smooth_lighting: bool,
 ) {
     let translucent = quad.layer == Layer::Translucent;
     let normal = quad_normal(&quad.positions);
@@ -686,8 +731,22 @@ pub(super) fn append_unpacked_quad(
         geometry.opaque_vertices.len()
     }) as u32;
     const AO_SHADE: [f32; 4] = [0.4, 0.6, 0.8, 1.0];
+    let flat_block = if smooth_lighting {
+        0
+    } else {
+        quad.block_light.iter().copied().max().unwrap_or(0)
+    };
+    let flat_sky = if smooth_lighting {
+        0
+    } else {
+        quad.sky_light.iter().copied().max().unwrap_or(0)
+    };
     for corner in 0..4 {
-        let ao = AO_SHADE[usize::from(quad.ao[corner].min(3))];
+        let ao = if smooth_lighting {
+            AO_SHADE[usize::from(quad.ao[corner].min(3))]
+        } else {
+            1.0
+        };
         let factor = shade * ao;
         let albedo = [
             (tint[0] * factor).min(1.0),
@@ -695,6 +754,11 @@ pub(super) fn append_unpacked_quad(
             (tint[2] * factor).min(1.0),
         ];
         let position = quad.positions[corner];
+        let (block_light, sky_light) = if smooth_lighting {
+            (quad.block_light[corner], quad.sky_light[corner])
+        } else {
+            (flat_block, flat_sky)
+        };
         geometry.push_vertex(
             translucent,
             position,
@@ -702,7 +766,7 @@ pub(super) fn append_unpacked_quad(
             albedo,
             [position[u_axis], position[v_axis]],
             sprite,
-            (quad.block_light[corner], quad.sky_light[corner]),
+            (block_light, sky_light),
         );
     }
     geometry.push_indices(translucent, base, quad.indices());

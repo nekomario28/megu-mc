@@ -361,12 +361,19 @@ impl ApplicationHandler for GpuApp {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                let delta_y = match delta {
-                    winit::event::MouseScrollDelta::LineDelta(_, y) => f64::from(y),
-                    winit::event::MouseScrollDelta::PixelDelta(pos) => {
-                        scroll_pixels_to_lines(pos.y, self.scale_factor)
-                    }
+                let (delta_x, delta_y) = match delta {
+                    winit::event::MouseScrollDelta::LineDelta(x, y) => (f64::from(x), f64::from(y)),
+                    winit::event::MouseScrollDelta::PixelDelta(pos) => (
+                        scroll_pixels_to_lines(pos.x, self.scale_factor),
+                        scroll_pixels_to_lines(pos.y, self.scale_factor),
+                    ),
                 };
+                let steps_x = resolve_scroll_steps(
+                    &mut self.scroll_accum_x,
+                    delta_x,
+                    self.ui.settings.vanilla.mouse_wheel_sensitivity,
+                    self.ui.settings.vanilla.discrete_mouse_scroll,
+                );
                 let steps = resolve_scroll_steps(
                     &mut self.scroll_accum_y,
                     delta_y,
@@ -436,12 +443,16 @@ impl ApplicationHandler for GpuApp {
                 if !self.cursor_grabbed && !self.paused && self.container_scroll_tweak(steps) {
                     return;
                 }
-                // Grabbed scroll cycles the held hotbar slot (vanilla
-                // `mouseScrolling$scrollHotbar`).
-                if self.cursor_grabbed && !self.paused && self.live.is_some() && steps != 0 {
-                    let current = i32::from(self.input_router.active_hotbar_slot);
-                    let next = (current - steps).rem_euclid(9) as u8;
-                    self.apply_window_input(WindowInputEvent::SelectHotbar(next));
+                // Grabbed scroll cycles the held hotbar slot (or spectator fly
+                // speed) per vanilla `MouseHandler.onScroll`: vertical wins and
+                // horizontal scroll acts as `-steps_x` when vertical is 0.
+                let hotbar_steps = if steps == 0 { -steps_x } else { steps };
+                if self.cursor_grabbed
+                    && !self.has_gameplay_modal()
+                    && self.live.is_some()
+                    && hotbar_steps != 0
+                {
+                    self.scroll_hotbar(hotbar_steps);
                 }
             }
             WindowEvent::RedrawRequested => self.render_frame(),

@@ -49,6 +49,7 @@ pub mod shaderpack_reflect;
 pub mod space_sky_bridge;
 pub mod tactile_effects;
 pub mod upload_budget;
+pub mod vanilla_model_part;
 pub mod vanilla_plus_3d;
 pub mod vanilla_plus_nature;
 pub mod vanilla_plus_visuals;

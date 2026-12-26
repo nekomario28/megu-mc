@@ -643,6 +643,27 @@ impl GpuApp {
         self.modifiers = state;
     }
 
+    /// Vanilla `MouseHandler.onScroll` in-world wheel dispatch: adjusts
+    /// spectator flying speed while spectating, otherwise cycles the
+    /// authoritative hotbar slot (`Inventory.swapPaint`) without consulting
+    /// stale router shadows.
+    pub(in crate::window) fn scroll_hotbar(&mut self, steps: i32) {
+        if steps == 0 {
+            return;
+        }
+        if let Some(live) = &mut self.live {
+            if live.is_spectator() {
+                let speed =
+                    (live.player_abilities.flying_speed + steps as f32 * 0.005).clamp(0.0, 0.2);
+                live.player_abilities.flying_speed = speed;
+                return;
+            }
+            let current = i32::from(live.hud.selected_slot.min(8) as u8);
+            let next = (current - steps).rem_euclid(9) as u8;
+            self.apply_window_input(WindowInputEvent::SelectHotbar(next));
+        }
+    }
+
     /// Drive one [`WindowInputEvent`] through the same handler `handle_key`
     /// uses — the display-free way tests exercise the keybind path.
     pub fn dispatch_input(&mut self, event: WindowInputEvent) {
@@ -918,10 +939,12 @@ impl GpuApp {
                 live.begin_mining(hit.block_pos, hit.face as i8);
             }
             None => {
+                // `Minecraft.startAttack` MISS: creative has no miss time,
+                // but every game mode resets the attack-strength ticker.
                 if live.game_mode != crate::live_session::GAME_MODE_CREATIVE {
                     self.miss_time = 10;
-                    live.reset_attack_strength_ticker();
                 }
+                live.reset_attack_strength_ticker();
             }
         }
         live.swing(0);
@@ -941,7 +964,10 @@ impl GpuApp {
         let Some(live) = &mut self.live else {
             return;
         };
-        match live.crosshair_pick() {
+        let previous_item = live
+            .item_in_hand(LiveSession::MAIN_HAND)
+            .map(str::to_owned);
+        let picked = match live.crosshair_pick() {
             Some(CrosshairPick::Block(hit)) => {
                 let block_name = live
                     .looking_at_block
@@ -964,9 +990,13 @@ impl GpuApp {
                 if control && live.game_mode == crate::live_session::GAME_MODE_CREATIVE {
                     live.query_block_entity_tag(hit.block_pos);
                 }
-                live.pick_item(item_id);
+                live.pick_item(item_id)
             }
             Some(CrosshairPick::Entity(hit)) => {
+                // Vanilla `Minecraft.pickBlock`: entity pick is creative-only.
+                if live.game_mode != crate::live_session::GAME_MODE_CREATIVE {
+                    return;
+                }
                 let Some(entity_type) = live
                     .world
                     .entities
@@ -984,9 +1014,17 @@ impl GpuApp {
                 ) else {
                     return;
                 };
-                live.pick_item(item_id);
+                live.pick_item(item_id)
             }
-            None => {}
+            None => false,
+        };
+        if picked {
+            let slot = live.hud.selected_slot.min(8);
+            self.ui.hud.selected_slot = slot;
+            self.input_router.active_hotbar_slot = slot as u8;
+            if previous_item.as_deref() != live.item_in_hand(LiveSession::MAIN_HAND) {
+                live.reset_attack_strength_ticker();
+            }
         }
     }
 
@@ -1852,11 +1890,18 @@ impl GpuApp {
                 }
             }
             WindowInputEvent::SelectHotbar(slot) => {
-                let changed = self.ui.hud.selected_slot != usize::from(slot);
+                let slot = slot.min(8);
+                self.input_router.active_hotbar_slot = slot;
                 self.ui.hud.selected_slot = usize::from(slot);
                 if let Some(live) = &mut self.live {
+                    // `Player.tick`: reset the ticker only when the held item
+                    // type changed (`!ItemStack.isSameItem`), not on switching
+                    // between two empty slots or two stacks of the same item.
+                    let previous_item = live
+                        .item_in_hand(LiveSession::MAIN_HAND)
+                        .map(str::to_owned);
                     live.hud.selected_slot = usize::from(slot);
-                    if changed {
+                    if previous_item.as_deref() != live.item_in_hand(LiveSession::MAIN_HAND) {
                         live.reset_attack_strength_ticker();
                     }
                     live.sync_hud_map();

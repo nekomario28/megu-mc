@@ -155,6 +155,8 @@ pub struct BlockTable {
     /// O(1) state→material table built once alongside `state_names`
     /// (empty → StoneLike fallback in builtin mode).
     acoustic_lut: crate::spatial_audio::AcousticMaterialLut,
+    /// Vanilla `Options.graphicsMode`: Fancy leaves are cutout/mipped, Fast opaque.
+    fancy_leaves: bool,
     pub loaded_from_json: bool,
     pub source_path: Option<PathBuf>,
 }
@@ -694,7 +696,6 @@ const RING_PAD: usize = 2;
 const RING_SIDE: usize = 4 + 2 * RING_PAD;
 const RING_CELLS: usize = RING_SIDE * RING_SIDE;
 const RING_QUART_Y: usize = 4;
-
 /// Vanilla `ClientLevel.calculateBlockTint` neighbourhood for one section: the
 /// section's own 4×4 quart cells plus one quart cell of XZ context on every
 /// side, with each cell's biome colour already resolved.
@@ -712,7 +713,6 @@ pub struct BiomeTintRing {
     row_uniform: [Option<[u32; 3]>; RING_QUART_Y],
     uniform: Option<[u32; 3]>,
 }
-
 impl BiomeTintRing {
     /// A ring whose every cell resolves through `biome_id`, for a section with
     /// no neighbour context and for unit tests.
@@ -728,7 +728,6 @@ impl BiomeTintRing {
             uniform: if positional { None } else { Some(color) },
         }
     }
-
     /// Ring built from one section's own quart cells, with out-of-section
     /// border clamped to the nearest cell — the same fail-closed fill the
     /// world uses for unloaded neighbours.
@@ -743,7 +742,6 @@ impl BiomeTintRing {
             section.biomes.get(quart_y * 16 + lz * 4 + lx).copied()
         })
     }
-
     fn build(
         resolver: &BiomeTintResolver,
         origin_x: i32,
@@ -794,7 +792,6 @@ impl BiomeTintRing {
             .filter(|&first| ring.row_uniform[1..].iter().all(|&r| r == Some(first)));
         ring
     }
-
     fn new(radius: i32, origin_x: i32, origin_z: i32) -> Self {
         let default_color = [
             biome_tint_default(BiomeTintKind::Grass),
@@ -810,7 +807,6 @@ impl BiomeTintRing {
             uniform: Some(default_color),
         }
     }
-
     fn resolve_cell(resolver: &BiomeTintResolver, biome_id: u32) -> [u32; 3] {
         let mut colors = [
             BiomeTintKind::Grass,
@@ -823,13 +819,11 @@ impl BiomeTintRing {
         }
         colors
     }
-
     /// True when every cell resolves to the same colour, i.e. the tint does
     /// not vary with position and the uniform mesh collapse stays exact.
     pub fn is_uniform(&self) -> bool {
         self.uniform.is_some()
     }
-
     /// Vanilla `ClientLevel.calculateBlockTint` for one block cell: sum the
     /// `(2r+1)²` XZ samples per channel, then integer-divide by the count.
     pub fn blend(&self, kind: BiomeTintKind, lx: usize, ly: usize, lz: usize) -> u32 {
@@ -874,7 +868,6 @@ impl BiomeTintRing {
         (((red / count) & 0xff) << 16) | (((green / count) & 0xff) << 8) | ((blue / count) & 0xff)
     }
 }
-
 /// Vanilla per-kind colour when a biome id carries no climate and no override;
 /// matches the registry-constant fallbacks the block table already uses, so an
 /// unknown biome id keeps its pre-biome look.
@@ -885,31 +878,51 @@ const fn biome_tint_default(kind: BiomeTintKind) -> u32 {
         BiomeTintKind::Water => 0x003f_76e4,
     }
 }
-
 impl BlockTable {
     pub fn set_biome_tint_resolver(&mut self, resolver: BiomeTintResolver) {
         self.biome_tints = resolver;
     }
-
     /// Install the asset colormaps without dropping biome climates or
     /// `effects` overrides already loaded from the registry.
     pub fn set_biome_colormap(&mut self, colormap: BiomeColormap) {
         self.biome_tints.set_colormap(colormap);
     }
-
     pub fn biome_tint_resolver(&self) -> &BiomeTintResolver {
         &self.biome_tints
     }
-
     pub fn biome_blend_radius(&self) -> u8 {
         self.biome_tints.blend_radius() as u8
     }
-
     pub fn set_biome_blend_radius(&mut self, radius: u8) {
         self.biome_tints.set_blend_radius(i32::from(radius));
     }
+    pub fn fancy_leaves(&self) -> bool { self.fancy_leaves }
+    /// Vanilla `ItemBlockRenderTypes.setFancy`: Fancy keeps cutout/mipped
+    /// non-occluding leaves, Fast uses opaque `ALL_FACES` same-state culling.
+    pub fn set_fancy_leaves(&mut self, fancy: bool) -> bool {
+        if self.fancy_leaves == fancy { return false; }
+        self.fancy_leaves = fancy;
+        let leaves: Vec<bool> = (0..self.mesh_blocks.len())
+            .map(|s| self.state_names.get(s).is_some_and(|n| state_name_is_leaves(n)))
+            .collect();
+        for (state, block) in self.mesh_blocks.iter_mut().enumerate() {
+            if !leaves[state] { continue; }
+            let (tint_flag, fluid_flags, solid) = (
+                block.flags & TINTED,
+                block.flags & (WATERLOGGED | FLUID_TINTED),
+                block.occlusion & SOLID,
+            );
+            if fancy {
+                block.flags = CUTOUT | tint_flag | fluid_flags;
+                block.occlusion = solid;
+            } else {
+                block.flags = OPAQUE | SAME_STATE_CULL | tint_flag | fluid_flags;
+                block.occlusion = ALL_FACES | solid;
+            }
+        }
+        true
+    }
 }
-
 impl BlockTable {
     pub fn load(explicit_path: Option<&Path>) -> Self {
         if let Some(path) = explicit_path {
@@ -948,7 +961,6 @@ impl BlockTable {
         );
         Self::builtin()
     }
-
     /// Load the launcher's block facts, with a coarse fallback for the
     /// zero-setup runtime that ships only the block registry. The graphics
     /// facts are installed from the same `assets/` directory first, because
@@ -977,10 +989,8 @@ impl BlockTable {
             None => table,
         }
     }
-
     fn from_blocks_json(raw: &[u8]) -> Result<Self, String> {
         use megu_core::json::JsonValue;
-
         let mut table = Self::builtin();
         table
             .state_names
@@ -1070,6 +1080,7 @@ impl BlockTable {
             dynamic_state_limit: 0,
             biome_tints: BiomeTintResolver::default(),
             acoustic_lut: crate::spatial_audio::AcousticMaterialLut::from_state_names(&[]),
+            fancy_leaves: true,
             loaded_from_json: false,
             source_path: None,
         }
@@ -1158,6 +1169,7 @@ impl BlockTable {
             dynamic_states: BTreeMap::new(),
             dynamic_state_limit: 0,
             biome_tints: BiomeTintResolver::default(),
+            fancy_leaves: true,
             loaded_from_json: true,
             source_path: None,
         })
@@ -1696,6 +1708,13 @@ fn state_tint(short: &str, state_name: &str) -> (u32, bool) {
     )
 }
 
+/// Vanilla leaves family (`ItemBlockRenderTypes.setFancy(false)` -> solid).
+fn state_name_is_leaves(name: &str) -> bool {
+    let base = block_state_base_name(name);
+    let short = base.strip_prefix("minecraft:").unwrap_or(base);
+    visual_facts::active().is_some_and(|facts| facts.is_leaves_block(short))
+}
+
 /// Classify one `block_states_1211.json` row into its mesh block and fluid
 /// cell. `state_name` is the canonical name, with properties when the sibling
 /// registry manifest supplied them. Air rows get the air block and an empty
@@ -1729,7 +1748,7 @@ fn classify_parsed_state(
     // Rust copy of vanilla's table is the defect this section removes.
     let facts = visual_facts::active();
     let layer = facts.and_then(|facts| facts.block_render_layer(short));
-    let is_leaves = facts.is_some_and(|facts| facts.is_leaves_block(short));
+    let is_leaves = state_name_is_leaves(state_name);
     let is_translucent = layer == Some(ChunkRenderLayer::Translucent);
     let (tint, _) = state_tint(short, state_name);
     let tint_flag = if tint != 0 { TINTED } else { 0 };
@@ -4898,6 +4917,21 @@ impl WorldState {
             self.mesh_cache.insert_compressed(coord, mesh_sec);
             self.mesh_cache.mark_dirty(coord);
         }
+        true
+    }
+
+    pub fn fancy_leaves(&self) -> bool { self.blocks.fancy_leaves() }
+
+    /// Toggle Fast vs Fancy leaves and re-dirty every loaded non-air section.
+    pub fn set_fancy_leaves(&mut self, fancy: bool) -> bool {
+        if !self.blocks.set_fancy_leaves(fancy) { return false; }
+        let min_sy = self.dimension.min_section_y();
+        let affected: Vec<SectionCoord> = self.columns.iter().flat_map(|(&(cx, cz), column)| {
+            column.sections.iter().enumerate()
+                .filter(|(_, s)| s.has_non_air)
+                .map(move |(index, _)| SectionCoord(cx, min_sy + index as i32, cz))
+        }).collect();
+        for coord in affected { self.mesh_cache.mark_dirty(coord); }
         true
     }
 
@@ -8730,7 +8764,6 @@ mod tests {
                     {{"name":"LOWEST","slot":3,"modifier":135}}]}}"#
         )
     }
-
     #[test]
     fn map_pixel_colours_come_from_the_loaded_artifact() {
         // Sentinel palette: id 1 is 0x123456, so packed (1 << 2) | 1 must shade
@@ -8750,7 +8783,6 @@ mod tests {
             "the observable no-fact fallback is transparent"
         );
     }
-
     #[test]
     fn map_color_facts_reject_foreign_provenance() {
         let doc = map_color_sentinel_doc().replace(
@@ -8764,7 +8796,6 @@ mod tests {
         );
         assert!(MapColorFacts::parse(&doc).is_err(), "wrong epoch must fail closed");
     }
-
     #[test]
     fn map_pixel_matches_the_pinned_artifact_when_present() {
         // `assets/**` is gitignored: on a host without the generated pack this
@@ -8783,7 +8814,6 @@ mod tests {
         assert_eq!(map_pixel_with(Some(&facts), 18), [255, 0, 0, 255]);
         assert_eq!(map_pixel_with(Some(&facts), 255), [0; 4]);
     }
-
     #[test]
     fn scoreboard_team_modes_move_members_and_apply_both_collision_rules() {
         let mut world = WorldState::new(DimensionMeta::default(), BlockTable::load(None));
@@ -8904,7 +8934,6 @@ mod tests {
         assert_eq!(table.mesh_block_for_biome(80, 39).fluid_tint, 0x3f76e4);
         assert_eq!(table.mesh_block_for_biome(80, 53).fluid_tint, 0x617b64);
     }
-
     /// The chunk pass decides the mesh flags, not a list in this file: a
     /// `cutout` full cube (glass) must not occlude, a `translucent` block takes
     /// the blended layer, and `grass_block` keeps occluding because its own
@@ -8938,25 +8967,20 @@ mod tests {
             ChunkRenderLayer::Solid
         );
         assert!(facts.block_render_layer("megu:not_a_block").is_some());
-
         let table = chunk_pass_table();
         let index = |name: &str| chunk_pass_state(&table, name);
         let mesh = |state: u32| table.mesh_block(state);
-
         let stone = mesh(index("minecraft:stone"));
         assert_ne!(stone.flags & OPAQUE, 0);
         assert_eq!(stone.occlusion & ALL_FACES, ALL_FACES);
-
         // Glass is a full cube with a cutout sheet, so it neither takes the
         // solid pass nor occludes its neighbours.
         let glass = mesh(index("minecraft:glass"));
         assert_ne!(glass.flags & CUTOUT, 0);
         assert_eq!(glass.occlusion & ALL_FACES, 0);
-
         let grass = mesh(index("minecraft:grass_block"));
         assert_ne!(grass.flags & OPAQUE, 0);
         assert_eq!(grass.occlusion & ALL_FACES, ALL_FACES);
-
         for (name, pass) in [
             ("minecraft:ice", ChunkRenderLayer::Translucent),
             ("minecraft:slime_block", ChunkRenderLayer::Translucent),
@@ -8967,12 +8991,10 @@ mod tests {
             assert_ne!(cell.flags & TRANSLUCENT, 0, "{name}");
             assert_eq!(cell.occlusion & ALL_FACES, 0, "{name}");
         }
-
         let leaves = mesh(index("minecraft:oak_leaves"));
         assert_ne!(leaves.flags & CUTOUT, 0);
         assert_eq!(leaves.occlusion & ALL_FACES, 0);
         assert!(facts.is_leaves_block("minecraft:oak_leaves"));
-
         let grass_plant = mesh(index("minecraft:short_grass"));
         assert_ne!(grass_plant.flags & CUTOUT, 0);
         // `tripwire` answers its own pass; this client has no separate tripwire
@@ -8983,7 +9005,6 @@ mod tests {
         );
         assert_ne!(mesh(index("minecraft:tripwire")).flags & CUTOUT, 0);
     }
-
     /// The state id whose canonical name is exactly `name`, for the fixture
     /// [`chunk_pass_table`] builds. `survival_wiring_tests` has its own
     /// `state_named` over its own table, and a sibling module's items are not
@@ -8993,7 +9014,6 @@ mod tests {
             .find(|state| table.state_name(*state) == Some(name))
             .unwrap_or_else(|| panic!("{name} is not in the chunk-pass fixture"))
     }
-
     /// The `block_states_1211.json` side of [`mesh_flags_follow_the_extracted_chunk_pass`]:
     /// one row per block under test, with the `flags`/`full_sides` the real table
     /// carries for it (glass and grass are full cubes; leaves and the plants are
@@ -9498,6 +9518,7 @@ mod tests {
             dynamic_states: BTreeMap::new(),
             dynamic_state_limit: 0,
             acoustic_lut: crate::spatial_audio::AcousticMaterialLut::from_state_names(&[]),
+            fancy_leaves: true,
             loaded_from_json: false,
             source_path: None,
         };
@@ -10597,14 +10618,12 @@ mod tests {
                 "collision_shapes":[{empty}]}}"#
         )
     }
-
     fn redstone_wire_registry() -> String {
         r#"[{"name":"redstone_wire","minStateId":0,"maxStateId":15,
             "states":[{"name":"power","type":"integer","num_values":16,
             "values":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]}]}]"#
             .to_string()
     }
-
     /// Vanilla 1.21.1 `RedStoneWireBlock` power colours, pinned from the jar.
     /// The production path is `redstone_wire_tint.rgb` in the graphics facts;
     /// this constant only exists so the pin fails if the artifact is edited.
@@ -10617,7 +10636,6 @@ mod tests {
         0x4c0000, 0x700000, 0x7a0000, 0x840000, 0x8e0000, 0x990000, 0xa30000, 0xad0000, 0xb70000,
         0xc10000, 0xcc0000, 0xd60000, 0xe00000, 0xea0600, 0xf41b00, 0xff3200,
     ];
-
     /// The graphics facts are a local generator output (`assets/**` is
     /// gitignored), so a checkout without them prints why the artifact-driven
     /// assertions skip instead of passing them silently.
@@ -10631,7 +10649,6 @@ mod tests {
         }
         facts
     }
-
     /// The level-event sound facts are a local generator output too, so a
     /// checkout without them prints why these assertions skip.
     fn level_event_sounds_present() -> bool {
@@ -10644,7 +10661,6 @@ mod tests {
         );
         false
     }
-
     /// Applying a `level_event` keeps the visual record *and* queues the sound
     /// the vanilla `LevelRenderer` case plays at the block centre.
     #[test]
@@ -10702,7 +10718,6 @@ mod tests {
             .expect("a retired id still applies as a visual record");
         assert_eq!(world.level_event_sound_cues.len(), before);
     }
-
     #[test]
     fn redstone_wire_power_gradient_matches_the_vanilla_sixteen_entries() {
         let Some(facts) = crate::visual_facts::active() else {
@@ -10734,7 +10749,6 @@ mod tests {
         assert_eq!(table.mesh_block(0).tint, 0x4c0000, "unpowered is #4C0000");
         assert_eq!(table.mesh_block(15).tint, 0xff3200, "full power is #FF3200");
     }
-
     #[test]
     fn state_property_reads_only_bracketed_pairs() {
         assert_eq!(
@@ -10759,11 +10773,9 @@ mod tests {
             {"min":[0,0,0],"max":[1,0.5,1]},
             {"min":[0,0.5,0],"max":[1,1,1]}],
         "collision_shapes":[[1],[1],[2],[2],[0],[0]]}"#;
-
     const SLAB_REGISTRY: &str = r#"[{"name":"oak_slab","minStateId":0,"maxStateId":5,
         "states":[{"name":"type","values":["bottom","top","double"]},
             {"name":"waterlogged","type":"bool"}]}]"#;
-
     fn waterlogged_slab_table() -> BlockTable {
         BlockTable::from_json_bytes_with_registry(
             SLAB_ROWS.as_bytes(),
@@ -10771,7 +10783,6 @@ mod tests {
         )
         .expect("fixture must load")
     }
-
     #[test]
     fn waterlogged_states_carry_a_real_water_source() {
         let table = waterlogged_slab_table();
@@ -10783,7 +10794,6 @@ mod tests {
             table.state_name(1),
             Some("minecraft:oak_slab[type=bottom,waterlogged=false]")
         );
-
         let wet = table.mesh_block(0);
         assert_ne!(wet.flags & WATERLOGGED, 0, "FLAG_FLUID is the water bit");
         assert_ne!(wet.flags & FLUID_TINTED, 0, "water quads take the water tint");
@@ -11526,7 +11536,6 @@ mod survival_wiring_tests {
             rotations.join(","),
         )
     }
-
     /// A block table whose state names are property complete, through the same
     /// `blocks_1211.json` merge production uses.
     fn snapshot_table() -> BlockTable {
@@ -11556,14 +11565,12 @@ mod survival_wiring_tests {
         BlockTable::from_json_bytes_with_registry(states.as_bytes(), Some(registry.as_bytes()))
             .expect("the snapshot fixture must load")
     }
-
     /// The state id whose canonical name is exactly `name`.
     fn state_named(table: &BlockTable, name: &str) -> u32 {
         (0..table.state_count() as u32)
             .find(|state| table.state_name(*state) == Some(name))
             .unwrap_or_else(|| panic!("{name} is not in the fixture table"))
     }
-
     /// A one-section world holding exactly `placements`.
     fn snapshot_world(table: BlockTable, placements: &[([i32; 3], u32)]) -> WorldState {
         let dimension = DimensionMeta {
@@ -11601,7 +11608,6 @@ mod survival_wiring_tests {
         );
         world
     }
-
     /// Track one block entity with already-decoded NBT. The wire decode path is
     /// covered by `protocol_visual_sync_tests`; these tests pin the projection.
     fn track_block_entity(world: &mut WorldState, pos: [i32; 3], kind: i32, nbt: NbtValue) {
@@ -11614,7 +11620,6 @@ mod survival_wiring_tests {
         );
         world.block_entity_visual_nbt.insert(pos, nbt);
     }
-
     /// Like [`track_block_entity`], supplying the NBT `"id"` fallback only on
     /// clean checkouts where `assets/block_entity_facts_1211.json` is absent.
     /// When the generated asset is present, `"id"` is omitted so the registry
@@ -11634,7 +11639,6 @@ mod survival_wiring_tests {
         }
         track_block_entity(world, pos, kind, nbt);
     }
-
     fn nbt_compound(fields: Vec<(&str, NbtValue)>) -> NbtValue {
         NbtValue::Compound(
             fields
@@ -11643,11 +11647,9 @@ mod survival_wiring_tests {
                 .collect::<std::collections::HashMap<_, _>>(),
         )
     }
-
     fn nbt_text(text: &str) -> NbtValue {
         NbtValue::String(text.to_string())
     }
-
     /// `LecternBlock.HAS_BOOK` plus `FACING` reach the renderer, and the state
     /// wins over the block entity's own `Book` (the renderer reads the state).
     #[test]
@@ -11699,7 +11701,6 @@ mod survival_wiring_tests {
             })
         );
     }
-
     /// `CampfireBlock.FACING` plus the four `Items` slots, in slot order and not
     /// in list order.
     #[test]
@@ -11761,7 +11762,6 @@ mod survival_wiring_tests {
             })
         );
     }
-
     /// Both sign faces: four lines each, the glowing flag per face, each face's
     /// dye colour, and the orientation the state carries (a standing sign's
     /// `rotation`, a wall sign's `facing`).

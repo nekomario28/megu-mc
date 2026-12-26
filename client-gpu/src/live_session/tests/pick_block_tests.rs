@@ -172,6 +172,10 @@ fn creative_pick_swaps_then_creates() {
     assert!(live.pick_item(emerald));
     assert!(matches!(
         rx.try_recv(),
+        Ok(WorkerCommand::SetCarriedItem { slot: 0 })
+    ));
+    assert!(matches!(
+        rx.try_recv(),
         Ok(WorkerCommand::CreativeModeSlot {
             slot: 36,
             item_id: id,
@@ -179,12 +183,13 @@ fn creative_pick_swaps_then_creates() {
         }) if id == emerald
     ));
 
-    // Every hotbar slot occupied: overwrite the selected one (36 + 3).
+    // Every hotbar slot occupied: overwrite the selected one (36 + 0, since
+    // picking emerald selected hotbar slot 0).
     live.player_inventory.insert(36, stack(diamond, 1));
     assert!(live.pick_item(item_id("minecraft:gold_ingot")));
     assert!(matches!(
         rx.try_recv(),
-        Ok(WorkerCommand::CreativeModeSlot { slot: 39, .. })
+        Ok(WorkerCommand::CreativeModeSlot { slot: 36, .. })
     ));
 }
 

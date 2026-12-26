@@ -386,7 +386,12 @@ impl GpuRenderer {
             &[],
             None,
             true,
-            None,
+            // Vanilla `RenderType.solid()` / `cutout()` / `cutoutMipped()`
+            // cull back faces. Cross-plant models (`tinted_cross.json`) emit
+            // mirrored north+south and west+east planes on the same quad, so
+            // double-sided drawing would superimpose both copies and z-fight;
+            // leaf cubes likewise must drop their interior faces.
+            Some(wgpu::Face::Back),
         );
         let shaped_packed_alpha_pipeline = composite_pipeline(
             "composite-shaped-baked-alpha",

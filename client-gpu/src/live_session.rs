@@ -323,6 +323,10 @@ pub struct LiveSession {
     /// server sends, so they ride the same accumulator here.
     entity_motion: BTreeMap<i32, EntityMotionFacts>,
     entity_motion_accumulator: f32,
+    /// `true` while the physics lane owns the single 20 Hz clock: the
+    /// physics step advances entity-motion facts and the arm swing once per
+    /// drained tick, so `tick_gameplay_frame` must not advance a second copy.
+    pub(in crate::live_session) physics_clock_active: bool,
     /// Active mob effects per entity from `update_mob_effect` /
     /// `remove_mob_effect` (bounded per entity).
     pub mob_effects: BTreeMap<i32, BTreeMap<i32, LiveMobEffect>>,

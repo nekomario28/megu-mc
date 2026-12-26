@@ -495,11 +495,6 @@ impl LiveSession {
         let dt = dt_secs.min(4.0 * STEP);
         let base = self.pose?;
         self.physics_accumulator = (self.physics_accumulator + dt).min(4.0 * STEP);
-        // One 20 Hz clock: the entity-motion accumulator is this same value, so
-        // `tick_partial()` (entities, the beacon beam, the walk animation) and
-        // `tick_phase()` (the pose, the camera, the FOV) can never be sampled
-        // from two accumulators that disagree by a tick.
-        self.entity_motion_accumulator = self.physics_accumulator;
         // `Player.travel` runs its flying branch on `abilities.flying` while
         // `!this.isPassenger()`: a ridden player is moved by the vehicle, so
         // riding never turns the local player into a flyer.
@@ -513,6 +508,11 @@ impl LiveSession {
         // is then the tick's only pose writer.
         if self.riding_vehicle.is_some() {
             let ticks = self.step_ridden_passenger(yaw, pitch, sneak);
+            // The physics lane owns the 20 Hz clock on the ridden path too;
+            // mirror the drained remainder and keep `tick_gameplay_frame` off
+            // the entity-motion/swing clocks.
+            self.entity_motion_accumulator = self.physics_accumulator;
+            self.physics_clock_active = true;
             return self.interpolated_physics_output(yaw, pitch, ticks);
         }
         let mut ticks_advanced = 0u32;
@@ -520,6 +520,8 @@ impl LiveSession {
             self.physics_accumulator -= STEP;
             ticks_advanced += 1;
             self.advance_attack_strength(1);
+            self.tick_entity_motion_facts(1);
+            self.tick_local_swing(1);
             self.snapshot_physics_pose();
             let was_ground = self.was_on_ground;
             let was_wet = self.was_submerged;
@@ -600,7 +602,21 @@ impl LiveSession {
                 self.tick_local_move_cloak(pose.feet);
             }
         }
+        // One 20 Hz clock: the entity-motion accumulator mirrors the drained
+        // physics accumulator, so `tick_partial()` (entities, the beacon beam,
+        // the walk animation) and `tick_phase()` (the pose, the camera, the
+        // FOV) can never be sampled from two accumulators that disagree by a
+        // tick. `physics_clock_active` tells `tick_gameplay_frame` that the
+        // entity-motion/swing ticks already ran above.
+        self.entity_motion_accumulator = self.physics_accumulator;
+        self.physics_clock_active = true;
         self.interpolated_physics_output(yaw, pitch, ticks_advanced)
+    }
+
+    /// Hand the entity-motion/swing clock back to [`Self::tick_gameplay_frame`]
+    /// when the physics step is not running this frame (spectator/dead).
+    pub fn set_physics_clock_inactive(&mut self) {
+        self.physics_clock_active = false;
     }
 
     /// The frame's interpolated pose — vanilla's partial tick between the
@@ -689,6 +705,8 @@ impl LiveSession {
             self.physics_accumulator -= STEP;
             ticks_advanced += 1;
             self.advance_attack_strength(1);
+            self.tick_entity_motion_facts(1);
+            self.tick_local_swing(1);
             let Some(mount) = self.riding_vehicle_position() else {
                 // Untracked mount: no seat fact to write this tick. The pose
                 // keeps its last value instead of falling back to a walk.
@@ -917,7 +935,7 @@ impl LiveSession {
 
     /// The stack carried in `hand`, or `None` for an empty slot (vanilla
     /// `LocalPlayer.getItemInHand(hand).isEmpty()`).
-    pub(in crate::live_session) fn item_in_hand(&self, hand: i32) -> Option<&str> {
+    pub(crate) fn item_in_hand(&self, hand: i32) -> Option<&str> {
         let name = if hand == Self::OFF_HAND {
             self.hud.offhand.as_deref()
         } else {
@@ -1773,7 +1791,11 @@ impl LiveSession {
             .min_by_key(|slot| if (36..=44).contains(slot) { 0 } else { 1 });
         if let Some(slot) = found {
             if (36..=44).contains(&slot) {
-                self.set_carried_item(slot - 36);
+                let hotbar = slot - 36;
+                self.hud.selected_slot = hotbar as usize;
+                self.hud_revision = self.hud_revision.wrapping_add(1);
+                self.sync_hud_map();
+                self.set_carried_item(hotbar);
                 return true;
             }
             if self.game_mode == GAME_MODE_CREATIVE {
@@ -1782,8 +1804,14 @@ impl LiveSession {
                     .player_inventory
                     .get(&slot)
                     .map_or(1, |stack| stack.count);
+                let prev = self
+                    .player_inventory
+                    .get(&selected)
+                    .filter(|stack| stack.count > 0)
+                    .map(|stack| (stack.item_id, stack.count))
+                    .unwrap_or((0, 0));
                 self.send_creative_mode_slot(selected as i16, item_id, count);
-                self.send_creative_mode_slot(slot as i16, 0, 0);
+                self.send_creative_mode_slot(slot as i16, prev.0, prev.1);
                 return true;
             }
             let _ = self.send_cmd(WorkerCommand::PickItem { slot });
@@ -1793,13 +1821,21 @@ impl LiveSession {
             return false;
         }
         // Creative creates the stack: the first empty hotbar slot, else the
-        // selected one (vanilla's `if (i == -1) { slot = 36 + selected }`).
+        // selected one (vanilla's `if (i == -1) { slot = 36 + selected }`), and
+        // selects that hotbar slot immediately.
         let empty = (36..=44).find(|slot| {
             self.player_inventory
                 .get(slot)
                 .is_none_or(|stack| stack.count <= 0)
         });
         let target = empty.unwrap_or(36 + self.hud.selected_slot as i32);
+        if empty.is_some() {
+            let hotbar = target - 36;
+            self.hud.selected_slot = hotbar as usize;
+            self.hud_revision = self.hud_revision.wrapping_add(1);
+            self.sync_hud_map();
+            self.set_carried_item(hotbar);
+        }
         self.send_creative_mode_slot(target as i16, item_id, 1);
         true
     }

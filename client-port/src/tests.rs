@@ -379,7 +379,7 @@ fn ambient_occlusion_flips_the_diagonal_and_keeps_smooth_corner_light() {
     let q = quads.iter().find(|q| top(q)).unwrap();
     assert_eq!(q.ao, [3, 2, 3, 2]);
     assert_eq!(q.block_light, [2, 2, 0, 0]);
-    assert_eq!(q.sky_light, [14, 10, 15, 11]);
+    assert_eq!(q.sky_light, [14, 14, 15, 15]);
     assert_eq!(q.diagonal, 1);
     assert_eq!(q.indices(), [0, 1, 3, 1, 2, 3]);
 
@@ -1005,12 +1005,12 @@ mod reference {
             let d = if open { diag_samples[diag] } else { side_samples[0] };
             let level = is_cube(a.block) + is_cube(b.block) + is_cube(d.block) + centre_full;
             let ao = 3u8.saturating_sub(level);
-            let [block_sum, sky_sum] = [face, a.light, b.light, d.light]
+            let sub = |s: Light| if s.0 == 0 { face } else { s };
+            let [bl, sk] = [face, sub(a.light), sub(b.light), sub(d.light)]
                 .into_iter()
                 .fold([0, 0], |[bl, sk], s| [bl + s.block(), sk + s.sky()]);
             result.ao[index] = ao;
-            result.corners[index] =
-                Light::new(((block_sum + 2) / 4).max(light.block()), (sky_sum + 2) / 4);
+            result.corners[index] = Light::new((bl >> 2).max(light.block()), sk >> 2);
         }
         result
     }
@@ -1624,9 +1624,9 @@ fn parity_against_scalar_reference_on_bench_and_complex_fixtures() {
     }
     for (name, section, expected_hash) in [
         ("solid", &solid, 0x2b5a_c837_b128_f678u64),
-        // Re-pinned with vanilla five-level AmbientOcclusionFace corner shade +
-        // diagonal gate (still verified bit-identical to `mesh_section_scalar`).
-        ("checkerboard", &checkerboard, 0xe68c_8731_23b9_1d31u64),
+        // Re-pinned with vanilla `AmbientOcclusionFace.blend` (zero substitution +
+        // truncating >>2; still verified bit-identical to `mesh_section_scalar`).
+        ("checkerboard", &checkerboard, 0x4468_3388_22b6_4051u64),
     ] {
         let view = section.view();
         let actual = mesh_section(&view);

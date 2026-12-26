@@ -777,6 +777,7 @@ pub(in crate::window) fn lit_armor_overlays_paint_only_their_own_slot_shells() {
             mesh,
             armor_shells,
             translucent_shell: ExtrudedMesh::new(),
+            extra_overlays: Vec::new(),
         };
         let fact = |mesh: &ExtrudedMesh| {
             let which = if std::ptr::eq(mesh, &cached.mesh) {
@@ -933,6 +934,7 @@ pub(in crate::window) fn a_trimmed_rig_paints_its_trim_shells_on_the_per_slot_li
         mesh: body,
         armor_shells,
         translucent_shell: ExtrudedMesh::new(),
+        extra_overlays: Vec::new(),
     };
 
     // The base row the entity stream draws carries no trim shell.

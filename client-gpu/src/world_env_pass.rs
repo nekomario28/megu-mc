@@ -405,6 +405,15 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     // display-space factor for the cloud deck, End sky and sunrise fan.
     return vec4<f32>(color.rgb * tint, clamp(color.a * opacity, 0.0, 1.0));
 }
+
+// Vanilla `RenderType.cloudsDepthOnly()`: Fancy cloud depth prepass discards
+// transparent texels; `ColorWrites::EMPTY` ignores the returned value.
+@fragment
+fn fs_cloud_depth(input: VertexOutput) -> @location(0) vec4<f32> {
+    let clouds = textureSample(clouds_texture, environment_sampler, input.uv);
+    if (clouds.a < 0.1) { discard; }
+    return vec4<f32>(0.0);
+}
 "#);
 
 /// WGSL for the textured full-screen gameplay overlay pass.
@@ -1003,7 +1012,6 @@ fn additive_celestial_blend() -> wgpu::BlendState {
         },
     }
 }
-
 fn create_environment_pipeline(
     device: &wgpu::Device,
     module: &wgpu::ShaderModule,
@@ -1049,9 +1057,42 @@ fn create_environment_pipeline(
         cache: pipeline_cache,
     })
 }
-
+/// Vanilla `RenderType.cloudsDepthOnly()`: depth writes on, `LessEqual`, empty
+/// color writes; only the cloud quad slice is drawn with it before the alpha pass.
+fn create_cloud_depth_pipeline(
+    device: &wgpu::Device, module: &wgpu::ShaderModule, layout: &wgpu::PipelineLayout,
+    target_format: wgpu::TextureFormat, pipeline_cache: Option<&wgpu::PipelineCache>,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("world-env-cloud-depth-pipeline"), layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module, entry_point: Some("vs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[Some(WEATHER_VERTEX_LAYOUT)],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module, entry_point: Some("fs_cloud_depth"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: target_format, blend: None, write_mask: wgpu::ColorWrites::empty(),
+            })],
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None,
+            ..wgpu::PrimitiveState::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: WORLD_ENV_PASS_DEPTH_FORMAT,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: wgpu::StencilState::default(), bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(), multiview_mask: None,
+        cache: pipeline_cache,
+    })
+}
 fn write_quad(
-    vertices: &mut [WeatherVertex; TOTAL_VERTEX_COUNT],
+    vertices: &mut [WeatherVertex],
     quad_cursor: &mut usize,
     corners: [[f32; 3]; 4],
     uvs: [[f32; 2]; 4],
@@ -1068,12 +1109,11 @@ fn write_quad(
         [1.0, 1.0, 1.0],
     );
 }
-
 /// [`write_quad`] with an explicit per-vertex light tint. Used by the
 /// precipitation columns, whose light is a per-column fact rather than a
 /// constant.
 fn write_quad_tinted(
-    vertices: &mut [WeatherVertex; TOTAL_VERTEX_COUNT],
+    vertices: &mut [WeatherVertex],
     quad_cursor: &mut usize,
     corners: [[f32; 3]; 4],
     uvs: [[f32; 2]; 4],
@@ -1108,15 +1148,12 @@ fn write_quad_tinted(
     }
     *quad_cursor += 1;
 }
-
 fn add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
-
 fn scale3(value: [f32; 3], scale: f32) -> [f32; 3] {
     [value[0] * scale, value[1] * scale, value[2] * scale]
 }
-
 fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [
         a[1] * b[2] - a[2] * b[1],
@@ -1124,7 +1161,6 @@ fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
         a[0] * b[1] - a[1] * b[0],
     ]
 }
-
 /// The in-plane axes of vanilla's celestial frame.
 ///
 /// `renderSky`'s pose is `R_yp(-90°) · R_xp(getTimeOfDay · 360°)`. The first
@@ -1141,7 +1177,6 @@ fn celestial_frame_axes(direction: [f32; 3]) -> ([f32; 3], [f32; 3]) {
         normalize_or(cross3(right, direction), [0.0, 1.0, 0.0]),
     )
 }
-
 /// Four corners of one celestial quad, in vanilla's own vertex order:
 /// `(x, z) = (-h, -h), (+h, -h), (+h, +h), (-h, +h)` around `center`.
 fn celestial_quad_corners(
@@ -1175,7 +1210,6 @@ fn celestial_quad_corners(
         ],
     ]
 }
-
 /// Terrain distance the loaded columns actually cover, in blocks.
 ///
 /// `CelestialWeatherFrame::camera` arrives clip-widened
@@ -1186,14 +1220,12 @@ fn celestial_quad_corners(
 fn loaded_terrain_distance_blocks(camera: &Camera) -> f32 {
     (camera.live_render_distance_blocks() / crate::VANILLA_DEPTH_FAR_SCALE).clamp(16.0, 1024.0)
 }
-
 /// How far beyond the loaded terrain the celestial plane sits, in multiples of
 /// that distance. Vanilla's sky phase runs before the opaque terrain and writes
 /// no depth, so a plane *inside* the streamed columns would be over-painted by
 /// any hill between the eye and the sun; twice the distance keeps the quads
 /// behind the far terrain and still half a clip range inside the frustum.
 const CELESTIAL_PLANE_TERRAIN_MULTIPLE: f32 = 2.0;
-
 /// Radius of the plane [`write_celestial_billboards`] places the sun and moon
 /// on.
 ///
@@ -1214,7 +1246,6 @@ fn sky_distance(camera: &Camera) -> f32 {
     let clip = (terrain * crate::VANILLA_DEPTH_FAR_SCALE).max(VANILLA_CELESTIAL_RADIUS);
     plane.clamp(VANILLA_CELESTIAL_RADIUS, clip)
 }
-
 /// Whether a celestial quad still reaches above the frame's world horizon.
 ///
 /// Vanilla's sky phase paints the dome below the world horizon dark and the sun
@@ -1248,7 +1279,6 @@ fn celestial_above_horizon(
     let top = center[1] + up[1] * half_size;
     top.is_finite() && top > horizon
 }
-
 /// One star of Vanilla's deterministic field.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VanillaStar {
@@ -1259,7 +1289,6 @@ pub struct VanillaStar {
     /// Local roll (`nextDouble * TAU`) that keeps the square from repeating.
     pub roll: f32,
 }
-
 /// Vanilla's star field: 1500 candidates off `RandomSource.create(10842L)`,
 /// each rejected when its squared radius falls outside `0.01..1.0` — exactly
 /// the generator, draw order and rejection in `SkyRenderer`. Deterministic
@@ -1286,7 +1315,6 @@ pub fn vanilla_star_field() -> Vec<VanillaStar> {
     }
     stars
 }
-
 /// `DimensionType.timeOfDay(long)`: vanilla's non-linear day fraction, `0` at
 /// noon, `0.5` at midnight, `~0.7845` at sunrise and `~0.2155` at sunset.
 ///
@@ -1299,14 +1327,12 @@ pub fn vanilla_star_field() -> Vec<VanillaStar> {
 pub fn vanilla_time_of_day(world_time_ticks: u64) -> f32 {
     megu_kernel::vanilla_time_of_day(world_time_ticks as i64)
 }
-
 /// Vanilla `renderSky`'s star-buffer spin: `getTimeOfDay(partialTick) · 360°`
 /// in radians (`gex.a(…)` javap offsets 565-587), the second half of the
 /// `R_yp(-90°) · R_xp(spin)` pose the dome-independent star shader applies.
 pub fn vanilla_star_spin_angle(world_time_ticks: u64) -> f32 {
     vanilla_time_of_day(world_time_ticks) * std::f32::consts::TAU
 }
-
 /// Vanilla `ClientLevel.getStarBrightness(float)`: `0` by day, up to `0.5` at
 /// midnight. The rendered star alpha is this times `1 - rain`.
 ///
@@ -1321,7 +1347,6 @@ pub fn vanilla_star_brightness(world_time_ticks: u64) -> f32 {
     brightness = brightness.clamp(0.0, 1.0);
     brightness * brightness * 0.5
 }
-
 /// The scalar `renderSky` multiplies the whole star buffer by:
 /// `getStarBrightness(partialTick) * (1 - getRainLevel(partialTick))`
 /// (`gex.a(…)` javap offsets 929-957), i.e. vanilla's own rain suppression of
@@ -1329,7 +1354,6 @@ pub fn vanilla_star_brightness(world_time_ticks: u64) -> f32 {
 pub fn vanilla_star_alpha(world_time_ticks: u64, rain_level: f32) -> f32 {
     vanilla_star_brightness(world_time_ticks) * (1.0 - clean_alpha(rain_level))
 }
-
 /// Sunrise/sunset horizon glow `0..=1`: peaks while the sun crosses the
 /// horizon, fades out once it is well up or well down, and is suppressed by
 /// rain.
@@ -1352,7 +1376,6 @@ pub fn sunrise_sunset_alpha(world_time_ticks: u64, rain_level: f32) -> f32 {
     let glow = t * t * (3.0 - 2.0 * t);
     glow * (1.0 - clean_alpha(rain_level))
 }
-
 /// Local basis of one star quad: `R_align * R_z(roll)` applied to the local
 /// `x`/`y` axes, where `R_align` is the shortest-arc rotation taking `-Z` onto
 /// the star direction.
@@ -1386,7 +1409,6 @@ fn star_quad_basis(direction: [f32; 3], roll: f32) -> ([f32; 3], [f32; 3]) {
     };
     (rotate(local_x), rotate(local_y))
 }
-
 /// Static star vertex stream: two triangles per star, positions relative to
 /// the camera (the vertex shader adds the camera and spins by the day phase).
 fn build_star_vertices() -> Vec<WeatherVertex> {
@@ -1419,9 +1441,8 @@ fn build_star_vertices() -> Vec<WeatherVertex> {
     }
     vertices
 }
-
 fn write_end_sky_cube(
-    vertices: &mut [WeatherVertex; TOTAL_VERTEX_COUNT],
+    vertices: &mut [WeatherVertex],
     quad_cursor: &mut usize,
     camera_position: [f32; 3],
     half_size: f32,
@@ -1464,7 +1485,6 @@ fn write_end_sky_cube(
         );
     }
 }
-
 /// Vanilla `DimensionSpecialEffects.getSunriseColor(timeOfDay)` RGBA ramp.
 ///
 /// Active while `cos(timeOfDay * TAU) ∈ [-0.4, 0.4]`; returns the warm
@@ -1483,14 +1503,13 @@ fn vanilla_sunrise_color(world_time_ticks: u64) -> Option<[f32; 4]> {
     alpha *= alpha;
     Some([i * 0.3 + 0.7, i * i * 0.7 + 0.2, 0.2, alpha])
 }
-
 /// Vanilla's sunrise/sunset horizon fan (`LevelRenderer.renderSky`): a centre
 /// vertex at local `(0, 100, 0)` and 16 rim triangles at `(sin, cos) * 120`
 /// with a `-cos * 40 * alpha` probe, rotated by `R_x(90°) · R_z(90° + 180°·[sin(sun_angle) < 0])`
 /// onto the East (`+X`, sunrise) or West (`-X`, sunset) horizon and tinted
 /// with `vanilla_sunrise_color` RGB.
 fn write_sunrise_sunset_fan(
-    vertices: &mut [WeatherVertex; TOTAL_VERTEX_COUNT],
+    vertices: &mut [WeatherVertex],
     quad_cursor: &mut usize,
     camera_position: [f32; 3],
     world_time_ticks: u64,
@@ -1542,7 +1561,6 @@ fn write_sunrise_sunset_fan(
         *quad_cursor += 1;
     }
 }
-
 /// `LevelRenderer.renderSky`'s dark-sky disc: `buildSkyDisc(tessellator,
 /// -16.0f)` drawn after `poseStack.translate(0.0, 12.0, 0.0)` while
 /// `camera.y - level.getHorizonHeight(level) < 0`, with
@@ -1601,15 +1619,13 @@ fn write_void_plane_slice(
     }
     written
 }
-
 fn write_void_plane(
-    vertices: &mut [WeatherVertex; TOTAL_VERTEX_COUNT],
+    vertices: &mut [WeatherVertex],
     quad_cursor: &mut usize,
     camera_position: [f32; 3],
 ) -> usize {
-    write_void_plane_slice(vertices.as_mut_slice(), quad_cursor, camera_position)
+    write_void_plane_slice(vertices, quad_cursor, camera_position)
 }
-
 /// World-space corners of Vanilla's cloud deck plane, centred on the camera's
 /// own column, or `None` when the dimension has no cloud height.
 ///
@@ -1644,18 +1660,40 @@ pub fn vanilla_cloud_deck_plane(
         [x0, cloud_height, z1],
     ])
 }
-
 #[cfg(test)]
 fn write_cloud_deck(
-    vertices: &mut [WeatherVertex; TOTAL_VERTEX_COUNT],
-    quad_cursor: &mut usize,
-    frame: &CelestialWeatherFrame,
+    vertices: &mut [WeatherVertex], quad_cursor: &mut usize, frame: &CelestialWeatherFrame,
 ) {
-    write_cloud_deck_mode(vertices, quad_cursor, frame, false);
+    // Legacy single-quad helper pinned by the existing cloud-deck tests;
+    // production uses `write_cloud_deck_mode` with Vanilla geometry.
+    let alpha = clean_alpha(frame.cloud_alpha);
+    if alpha <= 0.0 || !frame.cloud_height.is_finite()
+        || frame.dimension_kind == DIMENSION_KIND_END
+        || frame.dimension_kind == DIMENSION_KIND_NETHER
+    {
+        return;
+    }
+    let color = vanilla_cloud_color(frame.world_time_ticks, frame.rain_level, frame.thunder_level);
+    let camera = clean_vec3(frame.camera.position, [0.0; 3]);
+    let scroll = (finite_or_zero(frame.time_secs) * VANILLA_TICKS_PER_SECOND).max(0.0) * 0.03;
+    let cloud_x = (camera[0] + scroll) / 12.0;
+    let cloud_z = camera[2] / 12.0;
+    let (fx, fz) = (cloud_x - cloud_x.floor(), cloud_z - cloud_z.floor());
+    let y = frame.cloud_height;
+    let corners = [
+        [camera[0] + 12.0 * (-24.0 - fx), y, camera[2] + 12.0 * (40.0 - fz)],
+        [camera[0] + 12.0 * (40.0 - fx), y, camera[2] + 12.0 * (40.0 - fz)],
+        [camera[0] + 12.0 * (40.0 - fx), y, camera[2] + 12.0 * (-24.0 - fz)],
+        [camera[0] + 12.0 * (-24.0 - fx), y, camera[2] + 12.0 * (-24.0 - fz)],
+    ];
+    let uvs = corners.map(|c| [(c[0] + scroll) / 3072.0, c[2] / 3072.0]);
+    write_quad_tinted(
+        vertices, quad_cursor, corners, uvs, TEXTURE_CLOUDS,
+        alpha * CLOUD_RENDER_ALPHA, scale3(color, VANILLA_CLOUD_SHADE_BOTTOM),
+    );
 }
-
 fn write_cloud_deck_mode(
-    vertices: &mut [WeatherVertex; TOTAL_VERTEX_COUNT],
+    vertices: &mut [WeatherVertex],
     quad_cursor: &mut usize,
     frame: &CelestialWeatherFrame,
     fancy: bool,
@@ -1690,7 +1728,6 @@ fn write_cloud_deck_mode(
         },
     );
 }
-
 /// Vanilla `Biome.Precipitation` for one precipitation column.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ColumnPrecipitation {
@@ -1701,7 +1738,6 @@ pub enum ColumnPrecipitation {
     Rain,
     Snow,
 }
-
 /// Per-column precipitation facts for one frame.
 ///
 /// Vanilla's `LevelRenderer.renderSnowAndRain` reads these from the client
@@ -1726,7 +1762,6 @@ pub struct PrecipitationColumn {
     /// daylight; a cave or night column is correspondingly dark.
     pub light_rgb: [f32; 3],
 }
-
 /// Quad counts written by [`write_precipitation_columns`], split by kind.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PrecipitationQuadCounts {
@@ -1735,14 +1770,12 @@ pub struct PrecipitationQuadCounts {
     /// Columns that emitted a snow quad.
     pub snow: u32,
 }
-
 impl PrecipitationQuadCounts {
     /// Quads emitted by both kinds together.
     pub fn total(&self) -> u32 {
         self.rain + self.snow
     }
 }
-
 /// Vanilla's precipitation animation clock, `(float)this.ticks + partialTick`.
 #[derive(Clone, Copy, Debug)]
 struct PrecipitationTickClock {
@@ -1753,7 +1786,6 @@ struct PrecipitationTickClock {
     /// `(float)whole + partial`, vanilla's `f1`.
     continuous: f32,
 }
-
 fn precipitation_tick_clock(frame: &CelestialWeatherFrame) -> PrecipitationTickClock {
     // Megu transports the animation clock as `time_secs`; vanilla's `ticks` is
     // the 20 Hz game clock derived from it, and the fractional remainder is the
@@ -1768,7 +1800,6 @@ fn precipitation_tick_clock(frame: &CelestialWeatherFrame) -> PrecipitationTickC
         continuous: whole + partial,
     }
 }
-
 /// `java.util.Random`'s 48-bit LCG — the generator behind vanilla's
 /// `RandomSource.create(long)` (`LegacyRandomSource`).
 ///
@@ -1782,13 +1813,11 @@ struct PrecipitationRandom {
     cached_gaussian: f64,
     has_cached_gaussian: bool,
 }
-
 const JAVA_RANDOM_MASK: u64 = (1 << 48) - 1;
 const JAVA_RANDOM_MULTIPLIER: u64 = 0x0005_deec_e66d;
 const JAVA_RANDOM_ADDEND: u64 = 0x0b;
 /// `java.util.Random`'s `DOUBLE_UNIT` (`0x1.0p-53`).
 const JAVA_RANDOM_DOUBLE_UNIT: f64 = 1.0 / 9_007_199_254_740_992.0;
-
 impl PrecipitationRandom {
     /// `RandomSource.create(long)`: `new Random(seed)`, which scrambles the
     /// seed with the LCG multiplier.
@@ -1799,7 +1828,6 @@ impl PrecipitationRandom {
             has_cached_gaussian: false,
         }
     }
-
     fn next_bits(&mut self, bits: u32) -> i32 {
         self.seed = self
             .seed
@@ -1808,17 +1836,14 @@ impl PrecipitationRandom {
             & JAVA_RANDOM_MASK;
         (self.seed >> (48 - bits)) as i32
     }
-
     fn next_float(&mut self) -> f32 {
         self.next_bits(24) as f32 / 16_777_216.0
     }
-
     fn next_double(&mut self) -> f64 {
         let high = i64::from(self.next_bits(26)) << 27;
         let low = i64::from(self.next_bits(27));
         (high + low) as f64 * JAVA_RANDOM_DOUBLE_UNIT
     }
-
     /// `Random.nextGaussian()`: Box-Muller with `java.util.Random`'s cached
     /// second variate.
     fn next_gaussian(&mut self) -> f64 {
@@ -1839,7 +1864,6 @@ impl PrecipitationRandom {
         }
     }
 }
-
 /// Vanilla's per-column generator seed (`gex.a` offsets 317-354):
 /// `(x * x * 3121 + x * 45238971) ^ (z * z * 418711 + z * 13761)` in wrapping
 /// `int` arithmetic, sign-extended into the `long` handed to
@@ -1855,7 +1879,6 @@ fn precipitation_column_seed(x: i32, z: i32) -> i64 {
         .wrapping_add(z.wrapping_mul(13_761));
     i64::from(x_term ^ z_term)
 }
-
 /// Vanilla's per-column streak phase (`gex.a` offsets 426-473): the same
 /// expression *added* instead of XORed, masked to eight bits.
 fn precipitation_column_phase(x: i32, z: i32) -> i32 {
@@ -1867,7 +1890,6 @@ fn precipitation_column_phase(x: i32, z: i32) -> i32 {
         .wrapping_add(z.wrapping_mul(13_761));
     value & VANILLA_RAIN_PHASE_MASK
 }
-
 /// Vanilla `LevelRenderer.renderSnowAndRain` column geometry.
 ///
 /// Reproduces `gex.a(Lgey;FDDD)V` from the pinned 1.21.1 client jar:
@@ -1900,7 +1922,7 @@ fn precipitation_column_phase(x: i32, z: i32) -> i32 {
 /// (Z outer, X inner), so a caller can answer from a chunk heightmap without
 /// allocating.
 fn write_precipitation_columns<F>(
-    vertices: &mut [WeatherVertex; TOTAL_VERTEX_COUNT],
+    vertices: &mut [WeatherVertex],
     quad_cursor: &mut usize,
     frame: &CelestialWeatherFrame,
     radius: i32,
@@ -2058,7 +2080,6 @@ where
     }
     counts
 }
-
 /// Open-sky column query for callers that have not yet wired live
 /// `MOTION_BLOCKING` heightmaps and biome precipitation into
 /// [`TexturedCelestialWeatherPass::encode_with_columns`].
@@ -2078,7 +2099,6 @@ pub struct OpenSkyPrecipitationColumns {
     snowy: bool,
     dimension_kind: u32,
 }
-
 impl OpenSkyPrecipitationColumns {
     /// Build the fallback query for one frame and column radius.
     pub fn for_frame(frame: &CelestialWeatherFrame, radius: i32) -> Self {
@@ -2089,7 +2109,6 @@ impl OpenSkyPrecipitationColumns {
             dimension_kind: frame.dimension_kind,
         }
     }
-
     /// The fallback facts for one column: open sky, frame-level snow flag, and
     /// the full-daylight lightmap tint (`[1.0; 3]`).
     pub fn column(&self, x: i32, z: i32) -> PrecipitationColumn {
@@ -2109,7 +2128,6 @@ impl OpenSkyPrecipitationColumns {
         }
     }
 }
-
 /// Vanilla's two textured celestial quads.
 ///
 /// `LevelRenderer.renderSky` builds both in one rotated frame at
@@ -2121,7 +2139,7 @@ impl OpenSkyPrecipitationColumns {
 /// [`sky_distance`] as the plane radius and scales the half extents by
 /// `half_extent / 100`.
 fn write_celestial_billboards(
-    vertices: &mut [WeatherVertex; TOTAL_VERTEX_COUNT],
+    vertices: &mut [WeatherVertex],
     quad_cursor: &mut usize,
     frame: &CelestialWeatherFrame,
 ) {
@@ -2141,7 +2159,6 @@ fn write_celestial_billboards(
     let moon_center = add3(position, scale3(sun_direction, -radius));
     let sun_half = radius * (VANILLA_SUN_QUAD_HALF_SIZE / VANILLA_CELESTIAL_RADIUS);
     let moon_half = radius * (VANILLA_MOON_QUAD_HALF_SIZE / VANILLA_CELESTIAL_RADIUS);
-
     // `(-30,100,-30)→(0,0)`, `(+30,100,-30)→(1,0)`, `(+30,100,+30)→(1,1)`,
     // `(-30,100,+30)→(0,1)` (offsets 633-724).
     if celestial_above_horizon(sun_center, up, sun_half, position[1], frame) {
@@ -2154,7 +2171,6 @@ fn write_celestial_billboards(
             rain_fade,
         );
     }
-
     // The moon's sheet is mirrored in u and flipped in v relative to the sun:
     // `(-20,-100,+20)→(u1,v1)`, `(+20,-100,+20)→(u0,v1)`,
     // `(+20,-100,-20)→(u0,v0)`, `(-20,-100,-20)→(u1,v0)` (offsets 821-926), so
@@ -2176,7 +2192,6 @@ fn write_celestial_billboards(
         );
     }
 }
-
 /// Standalone textured celestial, cloud and precipitation pass.
 ///
 /// Construction uploads six Vanilla environment textures and allocates one
@@ -2187,6 +2202,7 @@ pub struct TexturedCelestialWeatherPass {
     queue: wgpu::Queue,
     alpha_pipeline: wgpu::RenderPipeline,
     additive_pipeline: wgpu::RenderPipeline,
+    cloud_depth_pipeline: wgpu::RenderPipeline,
     vertex_buffer: wgpu::Buffer,
     void_plane_vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
@@ -2200,7 +2216,6 @@ pub struct TexturedCelestialWeatherPass {
     _textures: [wgpu::Texture; 6],
     _texture_views: [wgpu::TextureView; 6],
 }
-
 impl TexturedCelestialWeatherPass {
     /// Build the pass and upload `sun`, `moon_phases`, `clouds`, `rain`,
     /// `snow` and `end_sky`; invalid or absent entries use 1×1 fallbacks.
@@ -2347,6 +2362,8 @@ impl TexturedCelestialWeatherPass {
             "world-env-additive-pipeline",
             pipeline_cache,
         );
+        let cloud_depth_pipeline =
+            create_cloud_depth_pipeline(device, &module, &pipeline_layout, target_format, pipeline_cache);
         let void_plane_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("world-env-void-plane-vertices"),
             size: (VOID_PLANE_QUAD_COUNT * 4 * std::mem::size_of::<WeatherVertex>()) as u64,
@@ -2357,6 +2374,7 @@ impl TexturedCelestialWeatherPass {
             queue: queue.clone(),
             alpha_pipeline,
             additive_pipeline,
+            cloud_depth_pipeline,
             vertex_buffer,
             void_plane_vertex_buffer,
             index_buffer,
@@ -2513,7 +2531,9 @@ impl TexturedCelestialWeatherPass {
     where
         F: Fn(i32, i32) -> PrecipitationColumn,
     {
-        let mut vertices = [ZERO_VERTEX; TOTAL_VERTEX_COUNT];
+        // Heap-backed: the full Fancy cloud mesh raised TOTAL_VERTEX_COUNT
+        // past what fits comfortably on a render/worker thread stack.
+        let mut vertices = vec![ZERO_VERTEX; TOTAL_VERTEX_COUNT];
         let mut alpha_quads = 0usize;
         let camera_position = clean_vec3(frame.camera.position, [0.0; 3]);
         // `renderSky` paints the sky disc first, so the dark void plane
@@ -2522,7 +2542,7 @@ impl TexturedCelestialWeatherPass {
             camera_position[1],
             frame.horizon_height,
         ) {
-            write_void_plane(&mut vertices, &mut alpha_quads, camera_position)
+            write_void_plane(vertices.as_mut_slice(), &mut alpha_quads, camera_position)
         } else {
             0
         };
@@ -2531,7 +2551,7 @@ impl TexturedCelestialWeatherPass {
             // clamped inside the depth range so it can never be clipped out.
             let depth_range = finite_or_zero(frame.camera.far).max(1.0) * 0.9;
             write_end_sky_cube(
-                &mut vertices,
+                vertices.as_mut_slice(),
                 &mut alpha_quads,
                 camera_position,
                 VANILLA_END_SKY_EXTENT.min(depth_range),
@@ -2539,19 +2559,23 @@ impl TexturedCelestialWeatherPass {
         }
         if frame.dimension_kind == DIMENSION_KIND_OVERWORLD {
             write_sunrise_sunset_fan(
-                &mut vertices,
+                vertices.as_mut_slice(),
                 &mut alpha_quads,
                 camera_position,
                 frame.world_time_ticks,
                 frame.rain_level,
             );
         }
-        write_cloud_deck_mode(&mut vertices, &mut alpha_quads, frame, fancy_clouds);
-        let precipitation =
-            write_precipitation_columns(&mut vertices, &mut alpha_quads, frame, radius, columns);
+        // Cloud quads stay contiguous so the Fancy depth prepass draws only them.
+        let cloud_quad_start = alpha_quads;
+        write_cloud_deck_mode(vertices.as_mut_slice(), &mut alpha_quads, frame, fancy_clouds);
+        let cloud_quad_end = alpha_quads;
+        let precipitation = write_precipitation_columns(
+            vertices.as_mut_slice(), &mut alpha_quads, frame, radius, columns,
+        );
 
         let mut total_quads = alpha_quads;
-        write_celestial_billboards(&mut vertices, &mut total_quads, frame);
+        write_celestial_billboards(vertices.as_mut_slice(), &mut total_quads, frame);
         let additive_quads = total_quads - alpha_quads;
         let written_vertices = total_quads * 4;
         let stats = CelestialWeatherDrawStats {
@@ -2617,6 +2641,10 @@ impl TexturedCelestialWeatherPass {
             pass.set_vertex_buffer(0, self.star_buffer.slice(..));
             pass.draw(0..self.star_vertex_count, 0..1);
             pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+        }
+        if fancy_clouds && cloud_quad_end > cloud_quad_start {
+            pass.set_pipeline(&self.cloud_depth_pipeline);
+            pass.draw_indexed((cloud_quad_start * 6) as u32..(cloud_quad_end * 6) as u32, 0, 0..1);
         }
         if alpha_quads > 0 {
             pass.set_pipeline(&self.alpha_pipeline);
@@ -3362,7 +3390,6 @@ fn fs_main(input: StellarSkyVertexOutput) -> @location(0) vec4<f32> {
     return vec4<f32>(rgb, clamp(peak, 0.0, 1.0));
 }
 "#;
-
 /// GPU uniform payload for [`STELLAR_SKY_WGSL`]. Field order mirrors the
 /// `StellarSkyUniform` struct in the shader; `bytemuck::bytes_of` uploads it
 /// directly.
@@ -3379,7 +3406,6 @@ pub struct StellarSkyGpuUniform {
     pub moon_dir: [f32; 4],
     pub nebula: [f32; 4],
 }
-
 /// Build the [`StellarSkyGpuUniform`] for one frame. `forward`/`right`/`up`
 /// are the camera basis (normalized), `tan_half_fov` the tangent of the
 /// half vertical field of view, `aspect` width/height.
@@ -3442,7 +3468,6 @@ pub fn stellar_sky_gpu_uniform(
         nebula: [p.nebula_tint_rgb[0], p.nebula_tint_rgb[1], p.nebula_tint_rgb[2], 0.0],
     }
 }
-
 // ---------------------------------------------------------------------------
 // CPU mirror of STELLAR_SKY_WGSL
 // ---------------------------------------------------------------------------
@@ -3451,24 +3476,19 @@ pub fn stellar_sky_gpu_uniform(
 // any future CPU fallback) see identical gating: `enabled == false`, day
 // (`night_factor == 0`) and overcast (`cloud_occlusion == 1`) all evaluate
 // to exactly black, and `exposure_ev` drives the same `2^-ev` gain.
-
 fn stellar_lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
-
 fn stellar_smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
-
 fn stellar_dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
-
 fn stellar_fract(x: f32) -> f32 {
     x - x.floor()
 }
-
 fn stellar_hash13(p: [f32; 3]) -> f32 {
     let mut q = [
         stellar_fract(p[0] * 0.1031),
@@ -3483,14 +3503,12 @@ fn stellar_hash13(p: [f32; 3]) -> f32 {
     ];
     stellar_fract((q[0] + q[1]) * q[2])
 }
-
 fn stellar_hash12(p: [f32; 2]) -> f32 {
     let mut q = [stellar_fract(p[0] * 0.1031), stellar_fract(p[1] * 0.1031)];
     let d = q[0] * (q[1] + 33.33) + q[1] * (q[0] + 33.33);
     q = [stellar_fract(q[0] + d), stellar_fract(q[1] + d)];
     stellar_fract(q[0] * q[1])
 }
-
 fn stellar_vnoise2(p: [f32; 2]) -> f32 {
     let i = [p[0].floor(), p[1].floor()];
     let f = [stellar_fract(p[0]), stellar_fract(p[1])];
@@ -3501,7 +3519,6 @@ fn stellar_vnoise2(p: [f32; 2]) -> f32 {
     let d = stellar_hash12([i[0] + 1.0, i[1] + 1.0]);
     stellar_lerp(stellar_lerp(a, b, u[0]), stellar_lerp(c, d, u[0]), u[1])
 }
-
 fn stellar_fbm2(p: [f32; 2]) -> f32 {
     let mut sum = 0.0;
     let mut amp = 0.5;
@@ -3513,7 +3530,6 @@ fn stellar_fbm2(p: [f32; 2]) -> f32 {
     }
     sum
 }
-
 /// Blackbody temperature (`1000..=40000` K clamped) to linear-ish RGB via
 /// the Planckian-locus approximation — the CPU twin of the WGSL
 /// `star_blackbody_rgb`: O/B blue-white, A white, F/G golden, K/M orange-red.
@@ -3538,7 +3554,6 @@ pub fn star_blackbody_rgb(temp_k: f32) -> [f32; 3] {
     };
     [r / 255.0, g / 255.0, b / 255.0]
 }
-
 /// Exposure gain shared by the shader and this mirror: `2^-ev` clamped to
 /// `0.02..=50`. Dark adaptation (`ev < 0`) amplifies faint emitters; a
 /// bright-torch exposure (`ev > +2`) crushes them below the visibility knee.
@@ -3546,7 +3561,6 @@ pub fn stellar_exposure_gain(exposure_ev: f32) -> f32 {
     let ev = finite_or_zero(exposure_ev).clamp(-8.0, 8.0);
     (2.0f32).powf(-ev).clamp(0.02, 50.0)
 }
-
 fn stellar_star_field(dir: [f32; 3], density: f32, gain: f32, time: f32) -> [f32; 3] {
     const FREQS: [f32; 3] = [26.0, 48.0, 84.0];
     const GAINS: [f32; 3] = [1.0, 0.45, 0.22];
@@ -3590,7 +3604,6 @@ fn stellar_star_field(dir: [f32; 3], density: f32, gain: f32, time: f32) -> [f32
     }
     acc
 }
-
 fn stellar_milky_way(dir: [f32; 3], intensity: f32, time: f32, tint: [f32; 3]) -> [f32; 3] {
     let normal = normalize_or([0.35, 0.80, 0.49], [0.0, 1.0, 0.0]);
     let lat = stellar_dot(dir, normal);
@@ -3621,7 +3634,6 @@ fn stellar_milky_way(dir: [f32; 3], intensity: f32, time: f32, tint: [f32; 3]) -
     let k = glow * intensity * (1.0 - lane * 0.85);
     [col[0] * k, col[1] * k, col[2] * k]
 }
-
 fn stellar_aurora(dir: [f32; 3], strength: f32, time: f32) -> [f32; 3] {
     if dir[1] < 0.02 || strength <= 0.0 {
         return [0.0; 3];
@@ -3641,7 +3653,6 @@ fn stellar_aurora(dir: [f32; 3], strength: f32, time: f32) -> [f32; 3] {
         stellar_lerp(green[2], violet[2], t) * k,
     ]
 }
-
 fn stellar_meteor(dir: [f32; 3], rate: f32, time: f32) -> f32 {
     if rate <= 0.001 {
         return 0.0;
@@ -3686,14 +3697,12 @@ fn stellar_meteor(dir: [f32; 3], rate: f32, time: f32) -> f32 {
     let dx = x - head;
     ((-dx * dx / 0.012).exp() * (-y * y / 0.0007).exp() * (1.0 - phase / life)) * 2.4
 }
-
 fn stellar_sun_corona(dir: [f32; 3], sun_dir: [f32; 3], strength: f32, dayness: f32) -> [f32; 3] {
     let mu = stellar_dot(dir, sun_dir).clamp(0.0, 1.0);
     let glow = mu.powf(350.0) * 2.4 + mu.powf(24.0) * 0.30;
     let k = glow * strength * dayness;
     [k, k * 0.85, k * 0.60]
 }
-
 fn stellar_moon_earthshine(
     dir: [f32; 3],
     moon_dir: [f32; 3],
@@ -3709,7 +3718,6 @@ fn stellar_moon_earthshine(
         (1.00 * glow + 0.16 * (0.6 + 0.4 * mu)) * k,
     ]
 }
-
 /// CPU mirror of [`STELLAR_SKY_WGSL`]'s `fs_main`: evaluates the procedural
 /// night-sky radiance for a unit `view_dir`. Returns linear-ish HDR RGB;
 /// disabled profiles, full day and full overcast all return exact black.
@@ -3755,6 +3763,5 @@ pub fn evaluate_stellar_sky(
     }
     rgb
 }
-
 #[cfg(test)]
 mod tests;

@@ -1505,6 +1505,19 @@ struct PadStrides {
     v: isize,
 }
 
+/// Replace every zero byte lane of `values` with `replacement`: Vanilla
+/// `AmbientOcclusionFace.blend` substitutes the centre sample for `Light(0)`
+/// before averaging. `(b & 0x7f) + 0x7f` sets bit 7 for `1..=127`, `b | 0x7f`
+/// for `128..=255`, so neither sets it only for `b == 0` with no cross-lane carry.
+#[inline(always)]
+fn sub_zero_lanes(values: u32, replacement: u8) -> u32 {
+    let low7 = values & 0x7f7f_7f7f;
+    let zero_high = !(low7.wrapping_add(0x7f7f_7f7f) | values | 0x7f7f_7f7f) & 0x8080_8080;
+    let mask = (zero_high >> 7) * 0xff;
+    let replacement = u32::from(replacement) * 0x0101_0101;
+    (values & !mask) | (replacement & mask)
+}
+
 /// SAFETY invariant for callers: `pad_idx` must address an interior cell with
 /// padded coordinates `(px, py, pz)` each in `1..=16`; when `!on_border`, the
 /// slice along `step` must not lie on the outermost face so
@@ -1644,18 +1657,24 @@ unsafe fn shade_fast(
         let bm = ((closed * 0x0020_4081) & 0x0101_0101) * 0xFF;
         let vd = (vd0 & !bm) | (side0_splat & bm);
 
-        // SWAR nibble averaging over the four corner lanes at once. Every
-        // lane sum is at most 15*3 + 17 = 62, so bytes cannot carry into each
-        // other and one `>> 2` applies the +2 rounding to all four corners.
+        // Vanilla `blend` substitutes the centre for zero light terms first.
+        let (va, vb, vd) = (
+            sub_zero_lanes(va, face),
+            sub_zero_lanes(vb, face),
+            sub_zero_lanes(vd, face),
+        );
+
+        // SWAR nibble averaging: lane sums <= 60, and vanilla's `>> 2`
+        // truncates (no rounding offset, matching `ambient_occlusion::blend`).
         const NIB: u32 = 0x0f0f_0f0f;
         let lo = (va & NIB)
             + (vb & NIB)
             + (vd & NIB)
-            + (u32::from(face_bl) + 2) * 0x0101_0101;
+            + u32::from(face_bl) * 0x0101_0101;
         let hi = ((va >> 4) & NIB)
             + ((vb >> 4) & NIB)
             + ((vd >> 4) & NIB)
-            + (u32::from(face_sk) + 2) * 0x0101_0101;
+            + u32::from(face_sk) * 0x0101_0101;
         let bl_avg = (lo >> 2) & NIB;
         let sk_avg = (hi >> 2) & NIB;
 
@@ -3598,13 +3617,11 @@ pub struct DirectionBuckets {
     /// Number of quads in each bucket.
     pub count: [u32; DIRECTION_BUCKETS],
 }
-
 impl DirectionBuckets {
     /// Bucket index of a face direction: the `Direction` value itself.
     pub const fn index_of(direction: Direction) -> usize {
         direction as usize
     }
-
     /// Ranges for `count` laid out contiguously starting at `base`.
     pub(crate) fn laid_out(count: [u32; DIRECTION_BUCKETS], base: u32) -> Self {
         let mut buckets = Self {
@@ -3618,7 +3635,6 @@ impl DirectionBuckets {
         }
         buckets
     }
-
     /// Stable regrouping: a copy of `quads` ordered by bucket with input order
     /// preserved inside each bucket, plus its ranges.
     pub fn group(quads: &[Quad]) -> (Vec<Quad>, Self) {
@@ -3626,7 +3642,6 @@ impl DirectionBuckets {
         let buckets = Self::group_into(quads, &mut grouped);
         (grouped, buckets)
     }
-
     /// Appends the same stable regrouping to `out`. The returned ranges index
     /// `out` directly, so quads already held there shift every offset by the
     /// length `out` had before the call. Panics when the result would exceed
@@ -3661,11 +3676,9 @@ impl DirectionBuckets {
         buckets
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
     /// The anchor cells the AO pad has to classify: air, a full opaque cube, a
     /// waterlogged solid, a slab, a stair, glass and leaves. Each is built from
     /// the mesher's own flag, shape and fluid encoding, so the test covers the
@@ -3710,7 +3723,6 @@ mod tests {
             Block::opaque_cube(8),
         ]
     }
-
     /// The pre-classified byte carries exactly the three predicates
     /// `baked_face_lighting` used to ask of every sample.
     #[test]
@@ -3742,7 +3754,6 @@ mod tests {
         // split `ambient_occlusion::gate_open` exists to keep.
         assert_eq!(glass, AO_FLAG_COLLISION_FULL);
     }
-
     /// The shell fill derives the missing cell's class from the occupancy byte
     /// [`missing_encoded`] produces; that derivation must equal the direct
     /// classification of the block the policy stands for.
@@ -3762,7 +3773,6 @@ mod tests {
             AO_FLAG_COLLISION_FULL | AO_FLAG_VIEW_BLOCKING | AO_FLAG_LIGHT_BLOCKING
         );
     }
-
     /// The pad answers, bit for bit, what the direct `view.sample` path
     /// answered: same packed light and same AO class for every cell the baked
     /// walk can read — the interior, the halo, and the gate plane beyond the
@@ -3823,7 +3833,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn direction_strides_match_canonical_offsets() {
         let canonical_pad: [(isize, isize, isize, isize); 6] = [
@@ -3842,7 +3851,6 @@ mod tests {
             (1, EDGE, FACE_CELLS, -1),
             (1, FACE_CELLS, EDGE, 1),
         ];
-
         assert_eq!(DIR_PAD_STRIDES, canonical_pad);
         assert_eq!(DIR_SEC_STRIDES, canonical_sec);
         for direction in Direction::ALL {
@@ -3861,7 +3869,6 @@ mod tests {
             );
         }
     }
-
     /// One ring cell of the padded fixture: the occupancy byte it stores and
     /// the light it carries.
     #[derive(Clone, Copy, Debug)]
@@ -3873,7 +3880,6 @@ mod tests {
         bl: u8,
         sk: u8,
     }
-
     impl RingCell {
         const fn open(bl: u8, sk: u8) -> Self {
             Self {
@@ -3883,7 +3889,6 @@ mod tests {
                 sk,
             }
         }
-
         const fn occluder(bl: u8, sk: u8) -> Self {
             Self {
                 occ: true,
@@ -3892,7 +3897,6 @@ mod tests {
                 sk,
             }
         }
-
         const fn glass(bl: u8, sk: u8) -> Self {
             Self {
                 occ: false,
@@ -3902,7 +3906,6 @@ mod tests {
             }
         }
     }
-
     /// The vanilla corner level: the two sides, the gated diagonal and the
     /// centre, i.e. how many of the four samples are full cubes (`0..=4`).
     /// A closed gate drops the diagonal and reads side sample 0 (`fload 14`).
@@ -3917,7 +3920,6 @@ mod tests {
             + u8::from(diagonal_full)
             + u8::from(centre_full)
     }
-
     /// A scalar transcription of `shade_fast` that repeats the vanilla level
     /// rule directly instead of sharing its packing, so the exhaustive parity
     /// test below compares two independent implementations.
@@ -3944,7 +3946,6 @@ mod tests {
         let i_pm = i_pu.wrapping_add_signed(-strides.v);
         let i_pp = i_pu.wrapping_add_signed(strides.v);
         let i_mp = i_mu.wrapping_add_signed(strides.v);
-
         // SAFETY: the caller's fixture keeps every index inside the pads.
         unsafe {
             let src_bl = *light.get_unchecked(pad_idx) & 15;
@@ -3952,7 +3953,6 @@ mod tests {
             let face_bl = (center & 15).max(src_bl);
             let face_sk = center >> 4;
             let face = face_bl | (face_sk << 4);
-
             let o = [
                 *occ.get_unchecked(i_mu),
                 *occ.get_unchecked(i_pu),
@@ -3980,7 +3980,6 @@ mod tests {
                 sk: l[index] >> 4,
             };
             let centre_full = (*occ.get_unchecked(out) & CUBE_BIT) != 0;
-
             let mut fields = 0u64;
             for (corner, &(side_a, side_b, diagonal)) in CORNER_SAMPLES.iter().enumerate() {
                 let a = ring(side_a);
@@ -3989,21 +3988,20 @@ mod tests {
                 let open = ((gate >> side_a) | (gate >> side_b)) & 1 != 0;
                 // A closed gate reads side sample 0 for both the level and the
                 // light, exactly as `fload 14` does.
-                let (diagonal_full, d_bl, d_sk) = if open {
-                    (d.full, d.bl, d.sk)
-                } else {
-                    (ring(0).full, l[0] & 15, l[0] >> 4)
-                };
+                let (diagonal_full, d_light) =
+                    if open { (d.full, l[diagonal]) } else { (ring(0).full, l[0]) };
+                // Vanilla `blend`: zero packed lights use the centre, then truncate.
+                let sub = |v: u8| if v == 0 { face } else { v };
+                let (a_l, b_l, d_l) = (sub(l[side_a]), sub(l[side_b]), sub(d_light));
                 let level = vanilla_level(a, b, diagonal_full, centre_full);
-                let c_bl = ((face_bl + a.bl + b.bl + d_bl + 2) >> 2).max(src_bl);
-                let c_sk = (face_sk + a.sk + b.sk + d_sk + 2) >> 2;
+                let c_bl = ((face_bl + (a_l & 15) + (b_l & 15) + (d_l & 15)) >> 2).max(src_bl);
+                let c_sk = (face_sk + (a_l >> 4) + (b_l >> 4) + (d_l >> 4)) >> 2;
                 let corner_field = u64::from(c_bl | (c_sk << 4)) | (u64::from(level) << 8);
                 fields |= corner_field << (12 * corner);
             }
             fields | (u64::from(face) << 48)
         }
     }
-
     /// Neighbour pad indices in the ring order `mu, pu, mv, pv, mm, pm, pp, mp`.
     fn neighbor_indices(out: usize, su: isize, sv: isize) -> [usize; 8] {
         let i_mu = out.wrapping_add_signed(-su);
@@ -4021,7 +4019,6 @@ mod tests {
             i_mu.wrapping_add_signed(sv),
         ]
     }
-
     /// Builds the pad fixture for one face and returns
     /// `(shade_fast, shade_ref)`.
     fn shade_pair(
@@ -4059,7 +4056,6 @@ mod tests {
             )
         }
     }
-
     /// The production fast path against the scalar transcription, over every
     /// face bit, every gate combination and both centre classes.
     #[test]
@@ -4085,6 +4081,13 @@ mod tests {
                 RingCell::occluder(9, 4),
                 RingCell::open(0, 15),
             ],
+            // Opaque/unlit zero samples in every lane exercise `blend`'s substitute.
+            [
+                RingCell::occluder(0, 0), RingCell::open(0, 15),
+                RingCell::open(15, 0), RingCell::occluder(0, 0),
+                RingCell::glass(0, 0), RingCell::open(0, 0),
+                RingCell::occluder(0, 0), RingCell::open(face & 15, face >> 4),
+            ],
         ];
         let centres = [lit, occluder, glass];
         let mut cases = 0usize;
@@ -4103,9 +4106,48 @@ mod tests {
                 }
             }
         }
-        assert_eq!(cases, 6 * 4 * 16 * 3);
+        assert_eq!(cases, 6 * 5 * 16 * 3);
     }
-
+    /// A daylight face on opaque `(0, 0)` cells keeps sky light 15 (not 8) and
+    /// agrees with the production `ambient_occlusion::face_corners` oracle.
+    #[test]
+    fn shade_fast_substitutes_zero_light_lanes_like_ambient_occlusion() {
+        let opp_bit = Direction::Up.opposite().bit();
+        let face = 0xF0u8;
+        let floor = RingCell::occluder(0, 0);
+        let ring = [
+            floor, RingCell::open(0, 0), floor, RingCell::open(0, 15),
+            RingCell::glass(0, 0), floor, RingCell::open(0, 15), floor,
+        ];
+        let centre = RingCell::open(face & 15, face >> 4);
+        let ao_cell = |cell: RingCell| {
+            let light = Light::new(cell.bl, cell.sk);
+            if cell.occ {
+                AoCell { light, collision_full: cell.full, view_blocking: true, light_block: 15 }
+            } else {
+                AoCell { light, collision_full: cell.full, view_blocking: false, light_block: 0 }
+            }
+        };
+        for gate in [0u8, 0b0101, 0b1111] {
+            let (got, want) = shade_pair(&ring, gate, centre, 0, face, opp_bit);
+            assert_eq!(got, want, "gate={gate:#06b}");
+            let fields = shade_fields(got);
+            assert_eq!(fields.sky_light, [15; 4], "gate={gate:#06b}");
+            assert_eq!(fields.block_light, [0; 4]);
+            let sides = [ring[0], ring[1], ring[2], ring[3]].map(ao_cell);
+            let diagonals = [ring[4], ring[5], ring[6], ring[7]].map(ao_cell);
+            let gates = std::array::from_fn(|side| {
+                if gate >> side & 1 != 0 { AoCell::open(Light::new(0, 0)) }
+                else { AoCell::opaque(Light::new(0, 0)) }
+            });
+            let corners = face_corners(&face_samples(sides, diagonals, gates, ao_cell(centre)));
+            for (corner, expected) in corners.iter().enumerate() {
+                assert_eq!(fields.block_light[corner], expected.light.block());
+                assert_eq!(fields.sky_light[corner], expected.light.sky());
+                assert_eq!(fields.ao[corner], ao_slot(expected.shade));
+            }
+        }
+    }
     /// The 32 on-plane full-cube cases the audit enumerated: two sides, the
     /// diagonal cell and the two front-adjacent gate cells, against vanilla's
     /// `(sideA + sideB + gatedDiagonal + centre) * 0.25`.
@@ -4164,7 +4206,6 @@ mod tests {
         // Every level the domain can reach, brightest first: 1.0 .. 0.4.
         assert_eq!(seen.into_iter().collect::<Vec<_>>(), vec![0, 1, 2, 3]);
     }
-
     /// A collision-full centre — glass directly in front of the face — reaches
     /// vanilla's darkest `0.2`, which the four-slot `AO_SHADE` wire clamps to
     /// its `0.4` slot while the packed word keeps the exact level.
@@ -4214,12 +4255,12 @@ mod tests {
         let centre = RingCell::open(10, 10);
         // Gate closed: the diagonal is dropped for side sample 0 (the `-u` side,
         // bl 3), so corner 0 sums three full samples and averages
-        // (10 + 3 + 1 + 3 + 2) >> 2 = 4.
+        // (10 + 3 + 1 + 3) >> 2 = 4 (truncating, vanilla `blend`).
         let (closed, _) = shade_pair(&ring, 0, centre, 0, 0xAA, opp_bit);
         assert_eq!((closed >> 8) & 7, 3, "two sides plus the substituted side 0");
         assert_eq!(shade_fields(closed).block_light[0], 4);
         // Gate open: the bright diagonal participates instead, lifting the
-        // corner one level and the light to (10 + 3 + 1 + 15 + 2) >> 2 = 7.
+        // corner one level and the light to (10 + 3 + 1 + 15) >> 2 = 7.
         let (open, _) = shade_pair(&ring, 0b0101, centre, 0, 0xAA, opp_bit);
         assert_eq!((open >> 8) & 7, 2);
         assert_eq!(shade_fields(open).block_light[0], 7);

@@ -986,6 +986,7 @@ impl GpuRenderer {
             },
             gamma_pct: 100,
             smooth_lighting: true,
+            clouds_mode: CloudMode::Fancy,
             mipmap_levels: 4,
             entity_light_daylight: 1.0,
             light_texture: crate::lightmap::LightTexture::default(),

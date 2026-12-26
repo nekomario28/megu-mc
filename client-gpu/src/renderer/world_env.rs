@@ -783,6 +783,16 @@ impl GpuRenderer {
         self.smooth_lighting = enabled;
     }
 
+    /// Select Vanilla `Options.clouds` (`Off`, `Fast`, `Fancy`).
+    pub fn set_clouds_mode(&mut self, mode: megu_client::settings::CloudMode) {
+        self.clouds_mode = mode;
+    }
+
+    /// Current Vanilla cloud mode.
+    pub fn clouds_mode(&self) -> megu_client::settings::CloudMode {
+        self.clouds_mode
+    }
+
     /// Current block-atlas mipmap level cap (`0..=4`).
     pub fn mipmap_levels(&self) -> u8 {
         self.mipmap_levels

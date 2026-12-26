@@ -1066,7 +1066,7 @@ pub(in crate::window) fn the_staging_seam_materializes_and_strips_armor_trim_she
         .expect("the live entity staging entry point must exist");
     let tail = &source[stage..];
     let stage_end = tail
-        .find("/// Re-stage the `entity_translucent` shells")
+        .find("fn stage_cached_translucent_shells(")
         .expect("the staging function end must be locatable");
     assert!(
         tail[..stage_end].contains("without_armor_trim_shells("),
@@ -1080,7 +1080,7 @@ pub(in crate::window) fn the_staging_seam_materializes_and_strips_armor_trim_she
         .expect("the refresh-level trim staging pass must exist");
     let tail = &source[batch..];
     let batch_end = tail
-        .find("/// Turn one staged entity's additive facts into overlay draws.")
+        .find("fn stage_additive_overlays<")
         .expect("the staging pass end must be locatable");
     let body = &tail[..batch_end];
     assert!(
@@ -1145,6 +1145,7 @@ pub(in crate::window) fn glowing_entity_stages_outline_triangles_for_the_outline
             mesh: megu_client_mesh::vanilla_plus_3d::extrude_alpha_mask_16x16(&[255; 256], 0.5),
             armor_shells: crate::entity_overlay_pass::EntityArmorShells::default(),
             translucent_shell: ExtrudedMesh::new(),
+            extra_overlays: Vec::new(),
         },
     );
     cache.entity_interpolation.insert(

@@ -1,0 +1,13 @@
+{
+  "artifact": "assets/entity_models_1211.json",
+  "artifact_bytes": 384789,
+  "artifact_sha256": "b9ec1765c250c19c10840d21b4ba9b72dc4cd58ba6aa5640ebd80f1e67ffa92a",
+  "extractor": "tools/vanilla_data/extract_entity_models.py",
+  "extractor_version": 1,
+  "format": 1,
+  "jar_sha1": "30c73b1c5da787909b2f73340419fdf13b9def88",
+  "layer_count": 213,
+  "mappings_sha256": "140c47931cccc8fc9e4c22d7603e2d714d1a953a146f51ea7397d95c955536ec",
+  "minecraft": "1.21.1",
+  "note": "Digests only: the generated artifact itself is a local output that .gitignore keeps out of the index, the same as every other assets/**/*_1211* table. tools/vanilla_data/extract_entity_models.py --write regenerates both files from the pinned client jar; --verify checks the artifact and this manifest."
+}

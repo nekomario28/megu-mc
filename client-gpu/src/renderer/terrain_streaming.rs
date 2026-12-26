@@ -188,12 +188,16 @@ impl GpuRenderer {
             // `constantAmbientLight` row, so a dimension switch must
             // rebuild the section even when the mesh revision is unchanged.
             crate::lightmap::dimension_constant_ambient_light(self.world_env_dimension_kind),
+            // Smooth Lighting off flattens shaped/baked AO and corner light
+            // just like the greedy cube stream, so toggling it re-stages.
+            self.smooth_lighting,
         );
         if self.shaped_terrain_revisions.get(&coord) == Some(&key) {
             return;
         }
 
         let constant_ambient_light = key.2;
+        let smooth_lighting = key.3;
         let mut geometry = ShapedTerrainGeometry::default();
         // Copied out before the atlas is mutably borrowed below: the fluid rows
         // are what a `Layer::Fluid` quad's face lookup must use.
@@ -215,13 +219,14 @@ impl GpuRenderer {
         if use_external {
             if let Some(faces) = self.external_baked_sections.get(&coord).cloned() {
                 for face in faces.iter() {
-                    append_baked_face(
+                    append_baked_face_with_smooth_lighting(
                         &mut geometry,
                         face,
                         &mut sprites,
                         uv_shrink,
                         constant_ambient_light,
                         state_cutout_mipped,
+                        smooth_lighting,
                     );
                 }
             }
@@ -234,7 +239,7 @@ impl GpuRenderer {
                     if let Some(row) = quad_fluid_state_row(&quad, fluid_state_rows) {
                         quad.state_id = row;
                     }
-                    append_unpacked_quad(
+                    append_unpacked_quad_with_smooth_lighting(
                         &mut geometry,
                         &quad,
                         |state, direction| {
@@ -244,19 +249,21 @@ impl GpuRenderer {
                                 .unwrap_or(NO_FACE_SPRITE)
                         },
                         constant_ambient_light,
+                        smooth_lighting,
                     );
                 }
             }
         } else {
             if let Some(faces) = world.baked_terrain_faces(coord) {
                 for face in faces {
-                    append_baked_face(
+                    append_baked_face_with_smooth_lighting(
                         &mut geometry,
                         face,
                         &mut sprites,
                         uv_shrink,
                         constant_ambient_light,
                         state_cutout_mipped,
+                        smooth_lighting,
                     );
                 }
             }
@@ -266,7 +273,7 @@ impl GpuRenderer {
                     if let Some(row) = quad_fluid_state_row(&quad, fluid_state_rows) {
                         quad.state_id = row;
                     }
-                    append_unpacked_quad(
+                    append_unpacked_quad_with_smooth_lighting(
                         &mut geometry,
                         &quad,
                         |state, direction| {
@@ -276,6 +283,7 @@ impl GpuRenderer {
                                 .unwrap_or(NO_FACE_SPRITE)
                         },
                         constant_ambient_light,
+                        smooth_lighting,
                     );
                 }
             }

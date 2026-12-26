@@ -203,12 +203,14 @@ impl LiveSession {
         self.ambient_bgm_clock += dt;
         self.status_effect_accumulator += dt;
         let effect_ticks = (self.status_effect_accumulator / 0.05).floor() as i32;
-        self.entity_motion_accumulator += dt;
-        let motion_ticks = (self.entity_motion_accumulator / 0.05).floor() as i32;
-        if motion_ticks > 0 {
-            self.entity_motion_accumulator -= motion_ticks as f32 * 0.05;
-            self.tick_entity_motion_facts(motion_ticks as u32);
-            self.tick_local_swing(motion_ticks as u32);
+        if !self.physics_clock_active {
+            self.entity_motion_accumulator += dt;
+            let motion_ticks = (self.entity_motion_accumulator / 0.05).floor() as i32;
+            if motion_ticks > 0 {
+                self.entity_motion_accumulator -= motion_ticks as f32 * 0.05;
+                self.tick_entity_motion_facts(motion_ticks as u32);
+                self.tick_local_swing(motion_ticks as u32);
+            }
         }
         if effect_ticks > 0 {
             self.status_effect_accumulator -= effect_ticks as f32 * 0.05;

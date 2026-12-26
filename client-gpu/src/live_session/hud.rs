@@ -485,13 +485,19 @@ pub(in crate::live_session) fn selection_fallback_boxes(block_path: &str) -> Vec
             [9.0 / 16.0, 10.0 / 16.0, 9.0 / 16.0],
         )];
     }
+    // `TallGrassBlock.SHAPE` (`short_grass`/`fern`) and the double-plant
+    // grasses: `Block.box(2.0, 0.0, 2.0, 14.0, 13.0, 14.0)`.
+    if matches!(path, "short_grass" | "fern" | "tall_grass" | "large_fern") {
+        return vec![one(
+            [2.0 / 16.0, 0.0, 2.0 / 16.0],
+            [14.0 / 16.0, 13.0 / 16.0, 14.0 / 16.0],
+        )];
+    }
     if path.contains("flower")
         || path.contains("sapling")
         || path.contains("mushroom")
         || path.contains("fungus")
         || path.contains("roots")
-        || path.contains("short_grass")
-        || path == "fern"
     {
         return vec![one(
             [5.0 / 16.0, 0.0, 5.0 / 16.0],

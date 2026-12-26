@@ -834,6 +834,8 @@ impl GpuApp {
     pub fn apply_settings(&mut self, settings: &UiSettings) {
         let video = &settings.video;
         let smooth_lighting_changed = self.render_config.smooth_lighting != video.smooth_lighting;
+        let view_distance_changed =
+            self.render_config.view_distance != Some(i32::from(video.view_distance));
         self.ui.ui_scale = settings.gui_scale.min(4);
         self.sync_local_skin_settings(settings);
         self.camera_controller
@@ -1004,6 +1006,7 @@ impl GpuApp {
             active
                 .renderer
                 .set_graphics_mode(settings.vanilla.graphics_mode);
+            active.renderer.set_clouds_mode(self.render_config.clouds);
             // Offer the pack (or the toggle-off) only when the selection
             // actually moved: re-reading an unchanged pack from disk on every
             // unrelated settings change would re-compile every module for a
@@ -1099,10 +1102,19 @@ impl GpuApp {
         // push subtitle translations into the session.
         self.refresh_vanilla_locales_and_translations();
         self.refresh_subtitle_translations();
+        let mut biome_blend_changed = false;
+        let mut leaves_changed = false;
         if let Some(live) = &mut self.live {
             live.set_vanilla_gameplay_options(&settings.vanilla);
-            live.world
+            biome_blend_changed = live
+                .world
                 .set_biome_blend_radius(settings.vanilla.biome_blend_radius);
+            leaves_changed = live.world.set_fancy_leaves(
+                settings.vanilla.graphics_mode != megu_ui::vanilla_options::GRAPHICS_MODE_FAST,
+            );
+            if view_distance_changed {
+                live.resend_client_information(video.view_distance.clamp(2, 32) as i8);
+            }
         }
         // `3D Blocks & Skins` owns the inventory-icon raster: a flip re-stages
         // the retained vanilla atlas pixels on the next frame instead of
@@ -1121,20 +1133,14 @@ impl GpuApp {
         // mixer preset all take the same toggles the settings screen
         // exposes.
         if let Some(live) = &mut self.live {
-            if smooth_lighting_changed {
-                live.rebuild_loaded_sections_for_lighting(
-                    self.camera.position,
-                    video.view_distance,
-                );
-            }
-            // The water tier moved with the visual style. Every loaded section
-            // was meshed against the old tier, so it goes through the same
-            // loaded-section rebuild a lighting-policy change takes: the mesh
-            // lanes re-mesh from chunk data and the renderer stages the
-            // replacement quads against the tier it now holds. Toggling
-            // `Vanilla` <-> `MeguNatural` therefore re-stages the water a
-            // player is standing in on the next frame, not after a restart.
-            if fluid_surface_changed {
+            // Smooth lighting, the visual style's water tier, biome blend and
+            // fancy leaves all change the mesh a loaded section decodes to, so
+            // one rebuild covers every policy change in this apply.
+            if smooth_lighting_changed
+                || fluid_surface_changed
+                || biome_blend_changed
+                || leaves_changed
+            {
                 live.rebuild_loaded_sections_for_lighting(
                     self.camera.position,
                     video.view_distance,

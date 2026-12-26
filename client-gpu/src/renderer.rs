@@ -354,8 +354,9 @@ use rings::stage_particle_instances;
 use section_geometry::LiveTerrainSection;
 use section_geometry::PendingSectionUpload;
 use section_geometry::ShapedTerrainGeometry;
+#[cfg(test)]
 use section_geometry::append_baked_face;
-use section_geometry::append_unpacked_quad;
+use section_geometry::{append_baked_face_with_smooth_lighting, append_unpacked_quad_with_smooth_lighting};
 use section_geometry::build_translucent_tail;
 use section_geometry::decode_packed_local;
 use section_geometry::face_cutout_mipped_mask;
@@ -427,6 +428,7 @@ use bytemuck::{Pod, Zeroable};
 use megu_client::shaders::{
     validate_wgsl_module, WgslStage, TERRAIN_OPAQUE_WGSL, TERRAIN_TRANSLUCENT_WGSL,
 };
+use megu_client::settings::CloudMode;
 use megu_client::world::WorldState;
 use megu_client_mesh::atlas::{
     blend_frame_pixels, extract_sprite_levels, AtlasMip, AtlasTileRect, PackedAtlas,
@@ -460,7 +462,7 @@ use megu_client_mesh::wgsl_common::{SRGB_DECODE_WGSL, SRGB_ENCODE_WGSL};
 use megu_client_mesh::compact_vertex::emit_wgsl_baked_quad_pull;
 use megu_client_mesh::{
     ao_brightness, box_in_frustum, face_dir_direction, BakedTerrainFace, ChunkUploadBudget,
-    Direction, DirectionBuckets, HiZPyramid, Layer, Quad, RenderRegions, SectionCoord,
+    Direction, DirectionBuckets, HiZPyramid, Layer, Light, Quad, RenderRegions, SectionCoord,
     SectionGraph, DIRECTION_BUCKETS, DIRECTION_BUCKET_UNASSIGNED, EDGE, REGION_X, REGION_Y,
     REGION_Z,
 };
@@ -937,10 +939,10 @@ pub struct GpuRenderer {
     /// pipeline, one bind-group set and one vertex/index buffer pair for the
     /// whole batch.
     pub translucent_direct_batched_draws: u64,
-    /// `(mesh/content revision, atlas epoch, constantAmbientLight)` per
-    /// section currently mirrored in `shaped_terrain_bank`; equality skips
-    /// all conversion work.
-    shaped_terrain_revisions: CoordMap<SectionCoord, (u64, u64, bool)>,
+    /// `(mesh/content revision, atlas epoch, constantAmbientLight,
+    /// smooth_lighting)` per section currently mirrored in
+    /// `shaped_terrain_bank`; equality skips all conversion work.
+    shaped_terrain_revisions: CoordMap<SectionCoord, (u64, u64, bool, bool)>,
     /// Cumulative shaped-terrain vertex uploads admitted through the
     /// revision-gated lane (test/telemetry surface).
     pub shaped_terrain_uploads: u64,
@@ -1499,6 +1501,8 @@ pub struct GpuRenderer {
     /// User brightness multiplier, `50..=200` percent.
     gamma_pct: u16,
     smooth_lighting: bool,
+    /// Vanilla `Options.clouds`: Off / Fast slab / Fancy 3D mesh + depth prepass.
+    clouds_mode: CloudMode,
     /// Vanilla `Options.mipmapLevels` (`0..=4`), clamped on setter.
     mipmap_levels: u8,
     /// Sky-light daylight factor for the `Shadows: Off` entity/BER
@@ -3381,6 +3385,7 @@ impl GpuRenderer {
             let aspect = width.max(1) as f32 / height.max(1) as f32;
             let mut env_frame =
                 self.celestial_weather_frame(&target.camera, aspect, target.world_time_ticks);
+            if self.clouds_mode == CloudMode::Off { env_frame.cloud_alpha = 0.0; }
             // The dark void plane already painted during the sky phase of
             // `encode_composed_world_pass` (`LevelRenderer.renderSky`), before
             // entities, translucent terrain, and particles.
@@ -3398,13 +3403,14 @@ impl GpuRenderer {
                 let columns = &self.precipitation_columns;
                 let params = self.light_texture.params();
                 let radius = crate::world_env_pass::precipitation_column_radius(fancy);
+                let fancy_clouds = self.clouds_mode == CloudMode::Fancy;
                 self.celestial_weather_pass.encode_with_columns_mode(
                     encoder,
                     view,
                     depth_view,
                     &env_frame,
                     radius,
-                    fancy,
+                    fancy_clouds,
                     |x, z| columns.column(x, z, &params),
                 );
             } else {
@@ -3429,7 +3435,6 @@ impl GpuRenderer {
             }
         }
     }
-
     #[allow(clippy::too_many_arguments)]
     fn encode_viewmodels(
         &mut self,
@@ -3552,7 +3557,6 @@ impl GpuRenderer {
             }
         }
     }
-
     /// Render a full composed frame offscreen and read the pixels back:
     /// terrain with smooth chunk fade + atmosphere clear/fog, 6-DOF
     /// sub-worlds, instanced mechanical parts, VFX1 colored lights, and the
@@ -3631,7 +3635,6 @@ impl GpuRenderer {
             self.gpu_indirect_enabled && self.indirect_execution_supported,
         );
         self.ensure_draw_capacity(draw_count.max(8));
-
         // The world pass renders into the scaled target (or straight into
         // the readback texture at native scale).
         let native_view = self.prepare_offscreen_target(width, height, self.target_format);
@@ -3696,11 +3699,9 @@ impl GpuRenderer {
         self.encode_gameplay_screen_overlay(&mut encoder, &native_view, width, height);
         self.record_ui_overlay(&mut encoder, &native_view, width, height);
         self.encode_inventory_paper_doll(&mut encoder, &native_view, width, height);
-
         self.read_offscreen_target(encoder)
     }
 }
-
 fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
@@ -3713,7 +3714,6 @@ fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
         count: None,
     }
 }
-
 /// Generic `bytemuck::Pod` vertex upload — used by the decoded
 /// `WaterVertex`/`LitTerrainVertex`/`StainedCasterVertex` streams
 /// (`PackedVertex` uploads go through the compact staging path — it has
@@ -3735,7 +3735,6 @@ fn typed_vertex_buffer<T: bytemuck::Pod>(
     }
     buffer
 }
-
 fn index_buffer(
     device: &wgpu::Device,
     queue: &wgpu::Queue,

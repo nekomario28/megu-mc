@@ -189,6 +189,7 @@ impl GpuApp {
             gui_left_held: false,
             gui_right_held: false,
             last_container_click: None,
+            scroll_accum_x: 0.0,
             scroll_accum_y: 0.0,
             container_tooltip_advanced: false,
             screenshot_pending: false,

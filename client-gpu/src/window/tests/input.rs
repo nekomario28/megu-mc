@@ -1108,6 +1108,35 @@ pub(in crate::window) fn hidpi_scroll_deltas_are_normalized_into_logical_units()
 }
 
 #[test]
+pub(in crate::window) fn mouse_wheel_hotbar_scroll_cycles_all_nine_slots_and_spectator_speed() {
+    let mut app = GpuApp::new(GpuCliConfig::default());
+    app.live = Some(crate::live_session::LiveSession::offline_with_null_audio());
+
+    // Repeated wheel-down steps must cycle 0 -> 1 -> 2 -> ... -> 8 -> 0 rather
+    // than stalling on a stale `input_router.active_hotbar_slot`.
+    for expected in [1usize, 2, 3, 4, 5, 6, 7, 8, 0] {
+        app.scroll_hotbar(-1);
+        assert_eq!(app.ui.hud.selected_slot, expected);
+        assert_eq!(app.input_router.active_hotbar_slot as usize, expected);
+        assert_eq!(app.live.as_ref().unwrap().hud.selected_slot, expected);
+    }
+    // Wheel-up wraps backwards 0 -> 8 -> 7.
+    app.scroll_hotbar(1);
+    assert_eq!(app.ui.hud.selected_slot, 8);
+    app.scroll_hotbar(1);
+    assert_eq!(app.ui.hud.selected_slot, 7);
+
+    // Spectator wheel adjusts flying speed (`±0.005`, clamped `0.0..=0.2`) and
+    // leaves the hotbar slot untouched.
+    let live = app.live.as_mut().unwrap();
+    live.game_mode = crate::live_session::GAME_MODE_SPECTATOR;
+    live.player_abilities.flying_speed = 0.05;
+    app.scroll_hotbar(2);
+    assert_eq!(app.ui.hud.selected_slot, 7);
+    assert!((app.live.as_ref().unwrap().player_abilities.flying_speed - 0.06).abs() < 1e-6);
+}
+
+#[test]
 pub(in crate::window) fn mouse_buttons_and_wire_stacks_map_one_to_one() {
     assert_eq!(
         creative_mouse_button(MouseButton::Left),

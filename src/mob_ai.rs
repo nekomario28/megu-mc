@@ -75,102 +75,30 @@ pub(crate) struct MalusClass {
 /// and fails on a missing class, a missing path type or a changed value, so the
 /// numbers cannot drift from the bytecode that produced them.
 pub(crate) const MALUS_CLASSES: &[MalusClass] = &[
-    MalusClass {
-        class: "AbstractPiglin",
-        entries: &[PathMalus { path_type: BlockPathType::DangerFire, malus: 16.0 }, PathMalus { path_type: BlockPathType::DamageFire, malus: -1.0 }],
-    },
-    MalusClass {
-        class: "AbstractVillager",
-        entries: &[PathMalus { path_type: BlockPathType::DangerFire, malus: 16.0 }, PathMalus { path_type: BlockPathType::DamageFire, malus: -1.0 }],
-    },
-    MalusClass {
-        class: "Animal",
-        entries: &[PathMalus { path_type: BlockPathType::DangerFire, malus: 16.0 }, PathMalus { path_type: BlockPathType::DamageFire, malus: -1.0 }],
-    },
-    MalusClass {
-        class: "Axolotl",
-        entries: &[PathMalus { path_type: BlockPathType::Water, malus: 0.0 }],
-    },
-    MalusClass {
-        class: "Bee",
-        entries: &[PathMalus { path_type: BlockPathType::DangerFire, malus: -1.0 }, PathMalus { path_type: BlockPathType::Water, malus: -1.0 }, PathMalus { path_type: BlockPathType::WaterBorder, malus: 16.0 }, PathMalus { path_type: BlockPathType::Cocoa, malus: -1.0 }, PathMalus { path_type: BlockPathType::Fence, malus: -1.0 }],
-    },
-    MalusClass {
-        class: "Blaze",
-        entries: &[PathMalus { path_type: BlockPathType::Water, malus: -1.0 }, PathMalus { path_type: BlockPathType::Lava, malus: 8.0 }, PathMalus { path_type: BlockPathType::DangerFire, malus: 0.0 }, PathMalus { path_type: BlockPathType::DamageFire, malus: 0.0 }],
-    },
-    MalusClass {
-        class: "Breeze",
-        entries: &[PathMalus { path_type: BlockPathType::DangerTrapdoor, malus: -1.0 }, PathMalus { path_type: BlockPathType::DamageFire, malus: -1.0 }],
-    },
-    MalusClass {
-        class: "Chicken",
-        entries: &[PathMalus { path_type: BlockPathType::Water, malus: 0.0 }],
-    },
-    MalusClass {
-        class: "Drowned",
-        entries: &[PathMalus { path_type: BlockPathType::Water, malus: 0.0 }],
-    },
-    MalusClass {
-        class: "EnderMan",
-        entries: &[PathMalus { path_type: BlockPathType::Water, malus: -1.0 }],
-    },
-    MalusClass {
-        class: "Fox",
-        entries: &[PathMalus { path_type: BlockPathType::DangerOther, malus: 0.0 }, PathMalus { path_type: BlockPathType::DamageOther, malus: 0.0 }],
-    },
-    MalusClass {
-        class: "Frog",
-        entries: &[PathMalus { path_type: BlockPathType::Water, malus: 4.0 }, PathMalus { path_type: BlockPathType::Trapdoor, malus: -1.0 }],
-    },
-    MalusClass {
-        class: "Goat",
-        entries: &[PathMalus { path_type: BlockPathType::PowderSnow, malus: -1.0 }, PathMalus { path_type: BlockPathType::DangerPowdersnow, malus: -1.0 }],
-    },
-    MalusClass {
-        class: "Guardian",
-        entries: &[PathMalus { path_type: BlockPathType::Water, malus: 0.0 }],
-    },
-    MalusClass {
-        class: "Parrot",
-        entries: &[PathMalus { path_type: BlockPathType::DangerFire, malus: -1.0 }, PathMalus { path_type: BlockPathType::DamageFire, malus: -1.0 }, PathMalus { path_type: BlockPathType::Cocoa, malus: -1.0 }],
-    },
-    MalusClass {
-        class: "Ravager",
-        entries: &[PathMalus { path_type: BlockPathType::Leaves, malus: 0.0 }],
-    },
-    MalusClass {
-        class: "Sniffer",
-        entries: &[PathMalus { path_type: BlockPathType::Water, malus: -1.0 }, PathMalus { path_type: BlockPathType::DangerPowdersnow, malus: -1.0 }, PathMalus { path_type: BlockPathType::DamageCautious, malus: -1.0 }],
-    },
-    MalusClass {
-        class: "Strider",
-        entries: &[PathMalus { path_type: BlockPathType::Water, malus: -1.0 }, PathMalus { path_type: BlockPathType::Lava, malus: 0.0 }, PathMalus { path_type: BlockPathType::DangerFire, malus: 0.0 }, PathMalus { path_type: BlockPathType::DamageFire, malus: 0.0 }],
-    },
-    MalusClass {
-        class: "Turtle",
-        entries: &[PathMalus { path_type: BlockPathType::Water, malus: 0.0 }, PathMalus { path_type: BlockPathType::DoorIronClosed, malus: -1.0 }, PathMalus { path_type: BlockPathType::DoorWoodClosed, malus: -1.0 }, PathMalus { path_type: BlockPathType::DoorOpen, malus: -1.0 }],
-    },
-    MalusClass {
-        class: "Warden",
-        entries: &[PathMalus { path_type: BlockPathType::UnpassableRail, malus: 0.0 }, PathMalus { path_type: BlockPathType::DamageOther, malus: 8.0 }, PathMalus { path_type: BlockPathType::PowderSnow, malus: 8.0 }, PathMalus { path_type: BlockPathType::Lava, malus: 8.0 }, PathMalus { path_type: BlockPathType::DamageFire, malus: 0.0 }, PathMalus { path_type: BlockPathType::DangerFire, malus: 0.0 }],
-    },
-    MalusClass {
-        class: "WaterAnimal",
-        entries: &[PathMalus { path_type: BlockPathType::Water, malus: 0.0 }],
-    },
-    MalusClass {
-        class: "WitherSkeleton",
-        entries: &[PathMalus { path_type: BlockPathType::Lava, malus: 8.0 }],
-    },
-    MalusClass {
-        class: "Wolf",
-        entries: &[PathMalus { path_type: BlockPathType::PowderSnow, malus: -1.0 }, PathMalus { path_type: BlockPathType::DangerPowdersnow, malus: -1.0 }],
-    },
-    MalusClass {
-        class: "ZombifiedPiglin",
-        entries: &[PathMalus { path_type: BlockPathType::Lava, malus: 8.0 }],
-    },
+    MalusClass { class: "AbstractPiglin", entries: &[PathMalus { path_type: BlockPathType::DangerFire, malus: 16.0 }, PathMalus { path_type: BlockPathType::DamageFire, malus: -1.0 }] },
+    MalusClass { class: "AbstractVillager", entries: &[PathMalus { path_type: BlockPathType::DangerFire, malus: 16.0 }, PathMalus { path_type: BlockPathType::DamageFire, malus: -1.0 }] },
+    MalusClass { class: "Animal", entries: &[PathMalus { path_type: BlockPathType::DangerFire, malus: 16.0 }, PathMalus { path_type: BlockPathType::DamageFire, malus: -1.0 }] },
+    MalusClass { class: "Axolotl", entries: &[PathMalus { path_type: BlockPathType::Water, malus: 0.0 }] },
+    MalusClass { class: "Bee", entries: &[PathMalus { path_type: BlockPathType::DangerFire, malus: -1.0 }, PathMalus { path_type: BlockPathType::Water, malus: -1.0 }, PathMalus { path_type: BlockPathType::WaterBorder, malus: 16.0 }, PathMalus { path_type: BlockPathType::Cocoa, malus: -1.0 }, PathMalus { path_type: BlockPathType::Fence, malus: -1.0 }] },
+    MalusClass { class: "Blaze", entries: &[PathMalus { path_type: BlockPathType::Water, malus: -1.0 }, PathMalus { path_type: BlockPathType::Lava, malus: 8.0 }, PathMalus { path_type: BlockPathType::DangerFire, malus: 0.0 }, PathMalus { path_type: BlockPathType::DamageFire, malus: 0.0 }] },
+    MalusClass { class: "Breeze", entries: &[PathMalus { path_type: BlockPathType::DangerTrapdoor, malus: -1.0 }, PathMalus { path_type: BlockPathType::DamageFire, malus: -1.0 }] },
+    MalusClass { class: "Chicken", entries: &[PathMalus { path_type: BlockPathType::Water, malus: 0.0 }] },
+    MalusClass { class: "Drowned", entries: &[PathMalus { path_type: BlockPathType::Water, malus: 0.0 }] },
+    MalusClass { class: "EnderMan", entries: &[PathMalus { path_type: BlockPathType::Water, malus: -1.0 }] },
+    MalusClass { class: "Fox", entries: &[PathMalus { path_type: BlockPathType::DangerOther, malus: 0.0 }, PathMalus { path_type: BlockPathType::DamageOther, malus: 0.0 }] },
+    MalusClass { class: "Frog", entries: &[PathMalus { path_type: BlockPathType::Water, malus: 4.0 }, PathMalus { path_type: BlockPathType::Trapdoor, malus: -1.0 }] },
+    MalusClass { class: "Goat", entries: &[PathMalus { path_type: BlockPathType::PowderSnow, malus: -1.0 }, PathMalus { path_type: BlockPathType::DangerPowdersnow, malus: -1.0 }] },
+    MalusClass { class: "Guardian", entries: &[PathMalus { path_type: BlockPathType::Water, malus: 0.0 }] },
+    MalusClass { class: "Parrot", entries: &[PathMalus { path_type: BlockPathType::DangerFire, malus: -1.0 }, PathMalus { path_type: BlockPathType::DamageFire, malus: -1.0 }, PathMalus { path_type: BlockPathType::Cocoa, malus: -1.0 }] },
+    MalusClass { class: "Ravager", entries: &[PathMalus { path_type: BlockPathType::Leaves, malus: 0.0 }] },
+    MalusClass { class: "Sniffer", entries: &[PathMalus { path_type: BlockPathType::Water, malus: -1.0 }, PathMalus { path_type: BlockPathType::DangerPowdersnow, malus: -1.0 }, PathMalus { path_type: BlockPathType::DamageCautious, malus: -1.0 }] },
+    MalusClass { class: "Strider", entries: &[PathMalus { path_type: BlockPathType::Water, malus: -1.0 }, PathMalus { path_type: BlockPathType::Lava, malus: 0.0 }, PathMalus { path_type: BlockPathType::DangerFire, malus: 0.0 }, PathMalus { path_type: BlockPathType::DamageFire, malus: 0.0 }] },
+    MalusClass { class: "Turtle", entries: &[PathMalus { path_type: BlockPathType::Water, malus: 0.0 }, PathMalus { path_type: BlockPathType::DoorIronClosed, malus: -1.0 }, PathMalus { path_type: BlockPathType::DoorWoodClosed, malus: -1.0 }, PathMalus { path_type: BlockPathType::DoorOpen, malus: -1.0 }] },
+    MalusClass { class: "Warden", entries: &[PathMalus { path_type: BlockPathType::UnpassableRail, malus: 0.0 }, PathMalus { path_type: BlockPathType::DamageOther, malus: 8.0 }, PathMalus { path_type: BlockPathType::PowderSnow, malus: 8.0 }, PathMalus { path_type: BlockPathType::Lava, malus: 8.0 }, PathMalus { path_type: BlockPathType::DamageFire, malus: 0.0 }, PathMalus { path_type: BlockPathType::DangerFire, malus: 0.0 }] },
+    MalusClass { class: "WaterAnimal", entries: &[PathMalus { path_type: BlockPathType::Water, malus: 0.0 }] },
+    MalusClass { class: "WitherSkeleton", entries: &[PathMalus { path_type: BlockPathType::Lava, malus: 8.0 }] },
+    MalusClass { class: "Wolf", entries: &[PathMalus { path_type: BlockPathType::PowderSnow, malus: -1.0 }, PathMalus { path_type: BlockPathType::DangerPowdersnow, malus: -1.0 }] },
+    MalusClass { class: "ZombifiedPiglin", entries: &[PathMalus { path_type: BlockPathType::Lava, malus: 8.0 }] },
 ];
 
 /// A Vanilla mob and the malus-declaring classes it extends, base-most first.
@@ -187,86 +115,26 @@ pub(crate) struct MobMalusChain {
 /// ported as code until the extractor emits the hierarchy. The *values* stay in
 /// `MALUS_CLASSES`, and the oracle decides both tables.
 pub(crate) const MOB_MALUS_CHAINS: &[MobMalusChain] = &[
-    MobMalusChain {
-        entity: "armadillo",
-        classes: &["Animal"],
-    },
-    MobMalusChain {
-        entity: "axolotl",
-        classes: &["Animal", "Axolotl"],
-    },
-    MobMalusChain {
-        entity: "bee",
-        classes: &["Animal", "Bee"],
-    },
-    MobMalusChain {
-        entity: "blaze",
-        classes: &["Blaze"],
-    },
-    MobMalusChain {
-        entity: "breeze",
-        classes: &["Breeze"],
-    },
-    MobMalusChain {
-        entity: "camel",
-        classes: &["Animal"],
-    },
-    MobMalusChain {
-        entity: "cat",
-        classes: &["Animal"],
-    },
-    MobMalusChain {
-        entity: "chicken",
-        classes: &["Animal", "Chicken"],
-    },
-    MobMalusChain {
-        entity: "cod",
-        classes: &["WaterAnimal"],
-    },
-    MobMalusChain {
-        entity: "cow",
-        classes: &["Animal"],
-    },
-    MobMalusChain {
-        entity: "dolphin",
-        classes: &["WaterAnimal"],
-    },
-    MobMalusChain {
-        entity: "donkey",
-        classes: &["Animal"],
-    },
-    MobMalusChain {
-        entity: "drowned",
-        classes: &["Drowned"],
-    },
-    MobMalusChain {
-        entity: "elder_guardian",
-        classes: &["Guardian"],
-    },
-    MobMalusChain {
-        entity: "enderman",
-        classes: &["EnderMan"],
-    },
-    MobMalusChain {
-        entity: "fox",
-        classes: &["Animal", "Fox"],
-    },
-    MobMalusChain {
-        entity: "frog",
-        classes: &["Animal", "Frog"],
-    },
-    MobMalusChain {
-        entity: "glow_squid",
-        classes: &["WaterAnimal"],
-    },
-    MobMalusChain {
-        entity: "goat",
-        classes: &["Animal", "Goat"],
-    },
-    MobMalusChain {
-        entity: "guardian",
-        classes: &["Guardian"],
-    },
+    MobMalusChain { entity: "armadillo", classes: &["Animal"] },
+    MobMalusChain { entity: "axolotl", classes: &["Animal", "Axolotl"] },
+    MobMalusChain { entity: "bee", classes: &["Animal", "Bee"] },
+    MobMalusChain { entity: "blaze", classes: &["Blaze"] },
+    MobMalusChain { entity: "breeze", classes: &["Breeze"] },
+    MobMalusChain { entity: "camel", classes: &["Animal"] },
+    MobMalusChain { entity: "cat", classes: &["Animal"] },
+    MobMalusChain { entity: "chicken", classes: &["Animal", "Chicken"] },
+    MobMalusChain { entity: "cod", classes: &["WaterAnimal"] },
+    MobMalusChain { entity: "cow", classes: &["Animal"] },
+    MobMalusChain { entity: "dolphin", classes: &["WaterAnimal"] },
+    MobMalusChain { entity: "donkey", classes: &["Animal"] },
+    MobMalusChain { entity: "drowned", classes: &["Drowned"] },
+    MobMalusChain { entity: "elder_guardian", classes: &["Guardian"] },
+    MobMalusChain { entity: "enderman", classes: &["EnderMan"] },
+    MobMalusChain { entity: "fox", classes: &["Animal", "Fox"] },
+    MobMalusChain { entity: "frog", classes: &["Animal", "Frog"] },
+    MobMalusChain { entity: "glow_squid", classes: &["WaterAnimal"] },
+    MobMalusChain { entity: "goat", classes: &["Animal", "Goat"] },
+    MobMalusChain { entity: "guardian", classes: &["Guardian"] },
     MobMalusChain {
         entity: "hoglin",
         classes: &["Animal"],
@@ -2073,19 +1941,14 @@ pub(crate) struct RandomLookAroundGoal {
     /// Mob eye height; the look point shares it so the pitch stays level.
     eye_height: f64,
     seed: u64,
-    rel: (f64, f64),
+    rel_x: f64,
+    rel_z: f64,
     look_time: i32,
 }
 
 impl RandomLookAroundGoal {
     pub fn new(priority: i32, eye_height: f64, seed: u64) -> Self {
-        Self {
-            priority,
-            eye_height,
-            seed,
-            rel: (1.0, 0.0),
-            look_time: 0,
-        }
+        Self { priority, eye_height, seed, rel_x: 1.0, rel_z: 0.0, look_time: 0 }
     }
 }
 
@@ -2096,8 +1959,9 @@ impl Goal for RandomLookAroundGoal {
         true
     }
     fn can_use(&mut self, _: &GoalContext<'_>) -> bool {
-        // Vanilla `mob.getRandom().nextFloat() < 0.02`.
-        goal_seed_draw(&mut self.seed).is_multiple_of(50)
+        // Vanilla `mob.getRandom().nextFloat() < 0.02f`.
+        let roll = (goal_seed_draw(&mut self.seed) & 0xFF_FFFF) as f32 / 16_777_216.0;
+        roll < 0.02
     }
     fn can_continue_to_use(&mut self, _: &GoalContext<'_>) -> bool {
         self.look_time >= 0
@@ -2106,17 +1970,18 @@ impl Goal for RandomLookAroundGoal {
         // Vanilla picks a uniform angle on the unit circle and looks from the
         // mob toward `pos + (cos, eyeY, sin)`.
         let angle = (goal_seed_draw(&mut self.seed) >> 11) as f64
-            * (std::f64::consts::TAU / f64::from(1_u32 << 21));
-        self.rel = (angle.cos(), angle.sin());
+            * (std::f64::consts::TAU / (1_u64 << 53) as f64);
+        self.rel_x = angle.cos();
+        self.rel_z = angle.sin();
         self.look_time = 20 + (goal_seed_draw(&mut self.seed) % 20) as i32;
     }
     fn tick(&mut self, ctx: &GoalContext<'_>) -> Option<GoalOutput> {
         self.look_time -= 1;
         Some(GoalOutput {
             look_target: Some((
-                ctx.position.0 + self.rel.0,
+                ctx.position.0 + self.rel_x,
                 ctx.position.1 + self.eye_height,
-                ctx.position.2 + self.rel.1,
+                ctx.position.2 + self.rel_z,
             )),
             ..GoalOutput::default()
         })
@@ -3148,15 +3013,19 @@ pub(crate) struct WaterAvoidingRandomStrollGoal {
     pub priority: i32,
     seed: u64,
     destination: Option<(f64, f64, f64)>,
+    interval: u32, // RandomStrollGoal.DEFAULT_INTERVAL is 120
+    force_trigger: bool,
 }
 
 impl WaterAvoidingRandomStrollGoal {
     pub fn new(priority: i32, seed: u64) -> Self {
-        Self {
-            priority,
-            seed,
-            destination: None,
-        }
+        Self { priority, seed, destination: None, interval: 120, force_trigger: false }
+    }
+
+    #[cfg(test)]
+    fn with_immediate_trigger(mut self) -> Self {
+        self.force_trigger = true;
+        self
     }
 
     fn next_random(&mut self) -> u64 {
@@ -3203,7 +3072,14 @@ impl WaterAvoidingRandomStrollGoal {
 impl Goal for WaterAvoidingRandomStrollGoal {
     goal_accessors!(GoalFlags::MOVE);
     fn can_use(&mut self, ctx: &GoalContext<'_>) -> bool {
-        ctx.world.is_some() && self.destination.is_none()
+        if ctx.world.is_none() || self.destination.is_some() {
+            return false;
+        }
+        if !self.force_trigger && !self.next_random().is_multiple_of(u64::from(self.interval.max(1))) {
+            return false;
+        }
+        self.force_trigger = false;
+        true
     }
     fn can_continue_to_use(&mut self, ctx: &GoalContext<'_>) -> bool {
         self.destination
@@ -3227,24 +3103,49 @@ impl Goal for WaterAvoidingRandomStrollGoal {
 pub(crate) struct LookAtPlayerGoal {
     pub priority: i32,
     pub look_distance: f64,
+    probability: f32,
+    seed: u64,
+    look_time: i32,
+}
+
+impl LookAtPlayerGoal {
+    pub fn new(priority: i32, look_distance: f64, seed: u64) -> Self {
+        Self { priority, look_distance, probability: 0.02, seed, look_time: 0 }
+    }
+
+    fn player_in_range(&self, ctx: &GoalContext<'_>) -> bool {
+        ctx.nearest_player.is_some_and(|player| {
+            entity_distance_sq(ctx.position, player.position) <= self.look_distance * self.look_distance
+        })
+    }
 }
 
 impl Goal for LookAtPlayerGoal {
     goal_accessors!(GoalFlags::LOOK);
+    fn requires_update_every_tick(&self) -> bool { true }
     fn can_use(&mut self, ctx: &GoalContext<'_>) -> bool {
-        ctx.nearest_player.is_some_and(|player| {
-            entity_distance_sq(ctx.position, player.position)
-                <= self.look_distance * self.look_distance
-        })
+        // Vanilla `mob.getRandom().nextFloat() < probability`.
+        let roll = (goal_seed_draw(&mut self.seed) & 0xFF_FFFF) as f32 / 16_777_216.0;
+        roll < self.probability && self.player_in_range(ctx)
     }
-    fn start(&mut self, _: &GoalContext<'_>) {}
+    fn can_continue_to_use(&mut self, ctx: &GoalContext<'_>) -> bool {
+        self.look_time > 0 && self.player_in_range(ctx)
+    }
+    fn start(&mut self, _: &GoalContext<'_>) {
+        // Vanilla `40 + random.nextInt(40)` (2-4 s); the every-tick update
+        // keeps the raw count instead of vanilla's halved adjustedTickDelay.
+        self.look_time = 40 + (goal_seed_draw(&mut self.seed) % 40) as i32;
+    }
     fn tick(&mut self, ctx: &GoalContext<'_>) -> Option<GoalOutput> {
+        self.look_time -= 1;
         Some(GoalOutput {
             look_target: Some(ctx.nearest_player?.position),
             ..GoalOutput::default()
         })
     }
-    fn stop(&mut self, _: &GoalContext<'_>) {}
+    fn stop(&mut self, _: &GoalContext<'_>) {
+        self.look_time = 0;
+    }
 }
 
 /// Vanilla `AvoidEntityGoal` constructor arguments: which entity types to
@@ -4263,10 +4164,9 @@ impl MobGoalPlan {
                 MobGoalKind::WaterAvoidingRandomStroll => {
                     Box::new(WaterAvoidingRandomStrollGoal::new(priority, seed))
                 }
-                MobGoalKind::LookAtPlayer => Box::new(LookAtPlayerGoal {
-                    priority,
-                    look_distance: 8.0,
-                }),
+                MobGoalKind::LookAtPlayer => {
+                    Box::new(LookAtPlayerGoal::new(priority, 8.0, seed))
+                }
                 MobGoalKind::RandomLookAround => {
                     Box::new(RandomLookAroundGoal::new(priority, self.eye_height, seed))
                 }
@@ -4300,6 +4200,7 @@ enum AnimalGoal {
     Tempt,
     WaterAvoidingStroll,
     LookAtPlayer,
+    RandomLookAround,
 }
 
 /// One animal class's verified `registerGoals` rows and the `TemptGoal`
@@ -4314,9 +4215,8 @@ enum AnimalGoal {
 /// about its members.
 ///
 /// Rows vanilla registers that `mob_ai` has no goal kind for yet
-/// (`FollowParentGoal`, `RandomLookAroundGoal` for these classes,
-/// `EatBlockGoal`, `TurtleLayEggGoal`, the rabbit/ocelot avoid-and-panic
-/// subclasses) are omitted rather than approximated. `FloatGoal` at priority 0
+/// (`FollowParentGoal`, `EatBlockGoal`, `TurtleLayEggGoal`, the rabbit/ocelot
+/// avoid-and-panic subclasses) are omitted rather than approximated. `FloatGoal` at priority 0
 /// is the row every class here registers and the one the previous generic
 /// schedule installed for every mob, so it stays first.
 #[derive(Clone, Copy, Debug)]
@@ -4333,6 +4233,7 @@ const COW_ANIMAL_PLAN: AnimalGoalPlan = AnimalGoalPlan {
         (3, AnimalGoal::Tempt),
         (5, AnimalGoal::WaterAvoidingStroll),
         (6, AnimalGoal::LookAtPlayer),
+        (7, AnimalGoal::RandomLookAround),
     ],
     tempting: &[TemptSource::Tag("minecraft:cow_food")],
 };
@@ -4345,6 +4246,7 @@ const SHEEP_ANIMAL_PLAN: AnimalGoalPlan = AnimalGoalPlan {
         (3, AnimalGoal::Tempt),
         (6, AnimalGoal::WaterAvoidingStroll),
         (7, AnimalGoal::LookAtPlayer),
+        (8, AnimalGoal::RandomLookAround),
     ],
     tempting: &[TemptSource::Tag("minecraft:sheep_food")],
 };
@@ -4360,6 +4262,7 @@ const PIG_ANIMAL_PLAN: AnimalGoalPlan = AnimalGoalPlan {
         (4, AnimalGoal::Tempt),
         (6, AnimalGoal::WaterAvoidingStroll),
         (7, AnimalGoal::LookAtPlayer),
+        (8, AnimalGoal::RandomLookAround),
     ],
     tempting: &[
         TemptSource::Tag("minecraft:pig_food"),
@@ -4375,6 +4278,7 @@ const CHICKEN_ANIMAL_PLAN: AnimalGoalPlan = AnimalGoalPlan {
         (3, AnimalGoal::Tempt),
         (5, AnimalGoal::WaterAvoidingStroll),
         (6, AnimalGoal::LookAtPlayer),
+        (7, AnimalGoal::RandomLookAround),
     ],
     tempting: &[TemptSource::Tag("minecraft:chicken_food")],
 };
@@ -4403,6 +4307,7 @@ const STRIDER_ANIMAL_PLAN: AnimalGoalPlan = AnimalGoalPlan {
         (2, AnimalGoal::Breed),
         (2, AnimalGoal::Tempt),
         (8, AnimalGoal::LookAtPlayer),
+        (8, AnimalGoal::RandomLookAround),
     ],
     tempting: &[TemptSource::Tag("minecraft:strider_tempt_items")],
 };
@@ -4426,6 +4331,7 @@ const LLAMA_ANIMAL_PLAN: AnimalGoalPlan = AnimalGoalPlan {
         (5, AnimalGoal::Tempt),
         (7, AnimalGoal::WaterAvoidingStroll),
         (8, AnimalGoal::LookAtPlayer),
+        (9, AnimalGoal::RandomLookAround),
     ],
     tempting: &[TemptSource::Tag("minecraft:llama_tempt_items")],
 };
@@ -4465,7 +4371,11 @@ fn animal_movement_speed(name: &str) -> f64 {
     }
 }
 
-fn build_animal_selector(plan: &AnimalGoalPlan, seed: u64) -> GoalSelector {
+fn build_animal_selector(
+    plan: &AnimalGoalPlan,
+    seed: u64,
+    eye_height: f64,
+) -> GoalSelector {
     let mut selector = GoalSelector::default();
     for &(priority, kind) in plan.goals {
         let goal: Box<dyn Goal> = match kind {
@@ -4476,10 +4386,12 @@ fn build_animal_selector(plan: &AnimalGoalPlan, seed: u64) -> GoalSelector {
             AnimalGoal::WaterAvoidingStroll => {
                 Box::new(WaterAvoidingRandomStrollGoal::new(priority, seed))
             }
-            AnimalGoal::LookAtPlayer => Box::new(LookAtPlayerGoal {
-                priority,
-                look_distance: 8.0,
-            }),
+            AnimalGoal::LookAtPlayer => {
+                Box::new(LookAtPlayerGoal::new(priority, 8.0, seed))
+            }
+            AnimalGoal::RandomLookAround => {
+                Box::new(RandomLookAroundGoal::new(priority, eye_height, seed))
+            }
         };
         selector.add_goal(goal);
     }
@@ -4516,7 +4428,7 @@ pub(crate) fn build_goal_selector_for_etype(etype: i64) -> GoalSelector {
     // Breedable animals answer their class's `registerGoals` plan, whose
     // temptation row resolves through the datapack's `tags/item` files.
     if let Some(plan) = animal_goal_plan(spec.name) {
-        return build_animal_selector(plan, seed);
+        return build_animal_selector(plan, seed, f64::from(spec.eye_height));
     }
 
     let mut selector = GoalSelector::default();
@@ -4541,10 +4453,12 @@ pub(crate) fn build_goal_selector_for_etype(etype: i64) -> GoalSelector {
         }
     }
     selector.add_goal(Box::new(WaterAvoidingRandomStrollGoal::new(6, seed)));
-    selector.add_goal(Box::new(LookAtPlayerGoal {
-        priority: 7,
-        look_distance: 8.0,
-    }));
+    selector.add_goal(Box::new(LookAtPlayerGoal::new(7, 8.0, seed)));
+    selector.add_goal(Box::new(RandomLookAroundGoal::new(
+        8,
+        f64::from(spec.eye_height),
+        seed,
+    )));
     selector
 }
 
@@ -5581,10 +5495,10 @@ mod mob_ai_tests {
         // Float + BreakDoor + attack + egg stomp + village + stroll + look +
         // look-around — the live schedule registers every vanilla goal.
         assert_eq!(zombie.goals.len(), 8);
-        assert_eq!(cow.goals.len(), 6);
+        assert_eq!(cow.goals.len(), 7);
         assert_eq!(build_goal_selector_for_etype(-1).goals.len(), 0);
         assert_eq!(build_goal_selector_for_etype(128).goals.len(), 0);
-        assert_eq!(build_goal_selector_for_etype(53).goals.len(), 3);
+        assert_eq!(build_goal_selector_for_etype(53).goals.len(), 4);
 
         let close_target = GoalContext {
             position: (0.0, 1.0, 0.0),
@@ -6440,15 +6354,13 @@ mod mob_ai_tests {
     }
 
     #[test]
-    fn seeded_stroll_prefers_dry_walkable_locations_and_look_goal_tracks_player() {
+    fn seeded_stroll_prefers_dry_walkable_locations_and_pauses_between_strolls() {
         let mut world = GridWorld::default();
         world.set(3, 1, 0, BlockPathType::Water);
-        let ctx = GoalContext {
-            position: (0.5, 1.0, 0.5),
-            world: Some(&world),
-            ..GoalContext::default()
-        };
-        let mut first = WaterAvoidingRandomStrollGoal::new(8, 44);
+        let ctx = GoalContext { position: (0.5, 1.0, 0.5), world: Some(&world), ..GoalContext::default() };
+        let mut first = WaterAvoidingRandomStrollGoal::new(8, 44).with_immediate_trigger();
+        assert_eq!(first.interval, 120);
+        assert!(first.can_use(&ctx));
         let mut second = WaterAvoidingRandomStrollGoal::new(8, 44);
         first.start(&ctx);
         second.start(&ctx);
@@ -6460,18 +6372,45 @@ mod mob_ai_tests {
         ));
         first.stop(&ctx);
         assert!(first.destination.is_none());
-        let mut selector = GoalSelector::default();
-        selector.add_goal(Box::new(LookAtPlayerGoal {
-            priority: 5,
-            look_distance: 10.0,
-        }));
+        let mut goal = WaterAvoidingRandomStrollGoal::new(8, 44);
+        let mut starts = 0;
+        for _ in 0..1200 {
+            if goal.can_use(&ctx) {
+                starts += 1;
+                goal.start(&ctx);
+                goal.stop(&ctx);
+            }
+        }
+        assert!((1..=30).contains(&starts), "stroll fired {starts} times");
+    }
+
+    #[test]
+    fn look_at_player_goal_rolls_two_percent_and_expires_after_look_time() {
         let view = GoalContext {
             nearest_player: Some(target(99, 3.0, 1.0, 0.0)),
             ..GoalContext::default()
         };
-        assert_eq!(selector.tick(&view).look_target, Some((3.0, 1.0, 0.0)));
-        assert_eq!(selector.tick(&GoalContext::default()).look_target, None);
-        assert_eq!(selector.running_count(), 0);
+        let far = GoalContext { nearest_player: Some(target(99, 11.0, 1.0, 0.0)), ..view };
+        let mut far_goal = LookAtPlayerGoal::new(5, 10.0, 7);
+        assert!(!(0..1000).any(|_| far_goal.can_use(&far)));
+        let mut probe = LookAtPlayerGoal::new(5, 10.0, 7);
+        let starts = (0..5000).filter(|_| probe.can_use(&view)).count();
+        assert!((50..=150).contains(&starts), "look-at rolled {starts}/5000");
+        let mut goal = LookAtPlayerGoal::new(5, 10.0, 7);
+        assert!((0..5000).any(|_| goal.can_use(&view)));
+        goal.start(&view);
+        assert!((40..=79).contains(&goal.look_time));
+        let duration = goal.look_time;
+        let mut ticks = 0;
+        while goal.can_continue_to_use(&view) {
+            assert_eq!(goal.tick(&view).unwrap().look_target, Some((3.0, 1.0, 0.0)));
+            ticks += 1;
+        }
+        assert_eq!(ticks, duration);
+        assert!((40..=79).contains(&ticks));
+        assert!(!goal.can_continue_to_use(&view));
+        goal.stop(&view);
+        assert_eq!(goal.look_time, 0);
     }
 
     struct CrowdedWorld(Option<(usize, usize, u32)>);
@@ -6922,7 +6861,11 @@ mod mob_ai_tests {
             }
         }
         assert!(armed_at.is_some(), "look-around never armed");
+        let mut probe = RandomLookAroundGoal::new(8, 1.62, 1234);
+        let starts = (0..5000).filter(|_| probe.can_use(&ctx)).count();
+        assert!((50..=150).contains(&starts), "look-around rolled {starts}/5000");
         goal.start(&ctx);
+        assert!((20..=39).contains(&goal.look_time));
         let out = goal.tick(&ctx).unwrap();
         let (lx, ly, lz) = out.look_target.unwrap();
         // The look point sits on the eye line at unit distance in the XZ
@@ -6940,6 +6883,9 @@ mod mob_ai_tests {
             ticks += 1;
         }
         assert!((21..=40).contains(&ticks), "look run lasted {ticks} ticks");
+        assert!(!goal.can_continue_to_use(&ctx));
+        goal.stop(&ctx);
+        assert_eq!(goal.look_time, 0);
     }
 
     #[test]

@@ -26,12 +26,7 @@ pub(in crate::window) fn viewmodel_held_is_block(name: &str) -> bool {
     .any(|kind| name.contains(kind))
 }
 
-/// `GameRenderer.renderLevel`'s main-hand gate: first person, not sleeping,
-/// game mode not spectator and `!options.hideGui` (F1).
-///
-/// Vanilla reads the last term off `Minecraft.options.hideGui`, which `F1`
-/// flips; Megu's equivalent is `HudState::hud_hidden`, so the HUD and the
-/// hand are hidden by the same flag and can never disagree.
+/// `GameRenderer.renderLevel` main-hand gate: first person, awake, non-spectator, `!hideGui`.
 pub(in crate::window) fn first_person_hand_visible(
     first_person: bool,
     sleeping: bool,
@@ -87,24 +82,14 @@ pub(in crate::window) fn offhand_first_person_viewmodel(
     }
 }
 
-/// One cached rig mesh, its pose fingerprint, and the worn-armor shell
-/// selections the armor overlay lanes paint.
-///
-/// The shells are selected once per rig rebuild (they follow `armor_visible`,
-/// already part of the pose key) instead of being filtered per frame, and they
-/// are empty for an entity with no armor overlay.
+/// One cached rig mesh, its pose fingerprint, and overlay shell meshes.
 pub(in crate::window) struct CachedEntityMesh {
     pub(in crate::window) key: u64,
     pub(in crate::window) mesh: ExtrudedMesh,
-    /// Every worn shell for the additive `ARMOR_ENTITY_GLINT` lane, plus the
-    /// per-model split the **lit** armor layers paint: vanilla's layer-1 sheet
-    /// only ever covers the head/chest/feet model and the layer-2 sheet the
-    /// leggings model.
     pub(in crate::window) armor_shells: crate::entity_overlay_pass::EntityArmorShells,
-    /// The slime's `TRANSLUCENT_SHELL_TINT_INDEX` quads, split out at rig
-    /// rebuild — `SlimeOuterLayer` (`gpa`) paints exactly these through
-    /// `entity_translucent` while `mesh` keeps the opaque inner model.
     pub(in crate::window) translucent_shell: ExtrudedMesh,
+    pub(in crate::window) extra_overlays:
+        Vec<(crate::entity_appearance::EntityOverlayKind, ExtrudedMesh)>,
 }
 
 /// One `entity_translucent` slime-shell fact: `(eid, origin, tint, packed
@@ -1739,7 +1724,24 @@ pub(in crate::window) fn stage_live_entity(
         .get(&eid)
         .is_none_or(|cached| cached.key != key)
     {
-        let mut mesh = build_entity_rig_mesh_with_pose(spec, pose);
+        let use_vanilla_model = !spec.is_player
+            && !is_block_state_object
+            && !pose.armor_visible
+            && pose.armor_trim_slots == 0
+            && !pose.cape_visible
+            && !pose.sleeping
+            && !pose.base.swimming
+            && !pose.base.elytra_flying
+            && !pose.rolled_up
+            && mouth_item_id.is_none()
+            && item_pose.is_none()
+            && billboard.is_none();
+        let vanilla_main = use_vanilla_model
+            .then(|| megu_client_mesh::vanilla_model_part::build_vanilla_entity_layer(spec, "main", pose))
+            .flatten();
+        let mut mesh = vanilla_main
+            .clone()
+            .unwrap_or_else(|| build_entity_rig_mesh_with_pose(spec, pose));
         if is_block_state_object {
             let fuse = pose
                 .primed_fuse
@@ -1760,55 +1762,69 @@ pub(in crate::window) fn stage_live_entity(
                 BlockStateEntityMesh::Unavailable => {}
             }
         }
-        if death_tilt_rad > 0.001 {
-            let (s, c) = death_tilt_rad.sin_cos();
-            let fall = [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]];
-            mesh.affine(fall, [0.0; 3], [0.0; 3]);
-        }
-        mesh.affine(orientation, [0.0; 3], [0.0; 3]);
-        // `HumanoidArmorLayer` re-renders exactly the shell quads — the whole
-        // worn set under `ARMOR_ENTITY_GLINT`, and per model under the lit
-        // armor layers — so they are split out beside the rig once, here, and
-        // never re-filtered per frame. The `renderTrim` shells are its second
-        // pass and exist independently of the armor sheets, so a trimmed piece
-        // whose sheet did not resolve still splits its trim geometry out.
-        // `CapeLayer` owns the cloak quads even when the wearer has no armor:
-        // the cape sheet is a layer texture, so the split has to happen for a
-        // cloaked player too.
+        let apply_orient = |m: &mut ExtrudedMesh| {
+            if death_tilt_rad > 0.001 {
+                let (s, c) = death_tilt_rad.sin_cos();
+                let fall = [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]];
+                m.affine(fall, [0.0; 3], [0.0; 3]);
+            }
+            m.affine(orientation, [0.0; 3], [0.0; 3]);
+        };
+        apply_orient(&mut mesh);
         let cape_visible = spec.is_player && pose.cape_visible && !pose.elytra_equipped;
         let armor_shells = if pose.armor_visible || pose.armor_trim_slots != 0 || cape_visible {
             crate::entity_overlay_pass::EntityArmorShells::from_rig(&mesh)
         } else {
             crate::entity_overlay_pass::EntityArmorShells::default()
         };
-        // `renderTrim`'s shells are never part of the base draw: they sit
-        // [`ARMOR_TRIM_SHELL_OFFSET`](megu_client_mesh::entity_rig::ARMOR_TRIM_SHELL_OFFSET)
-        // *outside* the armor plate, so leaving them on the entity stream
-        // painted the wearer's skin across a shell standing proud of the armor
-        // — the armor-trim skin bleed. The trim overlays own those quads now.
         let mesh = crate::entity_overlay_pass::without_armor_trim_shells(mesh);
-        // The cloak leaves the base stream for the same reason: `PlayerModel`
-        // samples it from the cape sheet, never from the skin, so the skin
-        // model must not paint the cape box.
         let mesh = crate::entity_overlay_pass::without_cape_shell(mesh);
-        // `SlimeOuterLayer` (`gpa`): the rig stamps the outer gel cube with
-        // `TRANSLUCENT_SHELL_TINT_INDEX`; those quads belong to the
-        // `entity_translucent` lit lane, never the opaque entity stream, so
-        // they split out here exactly like the armor shells above.
         let (mesh, translucent_shell) = if spec.translucent_shell {
-            let mut inner = ExtrudedMesh::new();
-            let mut shell = ExtrudedMesh::new();
-            for quad in mesh.quads {
-                if translucent_shell_slot(quad.tint_index) {
-                    shell.quads.push(quad);
-                } else {
-                    inner.quads.push(quad);
+            if let Some(mut outer) = use_vanilla_model
+                .then(|| {
+                    megu_client_mesh::vanilla_model_part::build_vanilla_entity_layer(
+                        spec, "outer", pose,
+                    )
+                })
+                .flatten()
+            {
+                apply_orient(&mut outer);
+                (mesh, outer)
+            } else {
+                let mut inner = ExtrudedMesh::new();
+                let mut shell = ExtrudedMesh::new();
+                for quad in mesh.quads {
+                    if translucent_shell_slot(quad.tint_index) {
+                        shell.quads.push(quad);
+                    } else {
+                        inner.quads.push(quad);
+                    }
                 }
+                (inner, shell)
             }
-            (inner, shell)
         } else {
             (mesh, ExtrudedMesh::new())
         };
+        let mut extra_overlays = Vec::new();
+        if let Some((_, layers)) = cache.entity_visuals.get(&eid) {
+            for layer in &layers.overlays {
+                let suffix = match layer.kind {
+                    EntityOverlayKind::SheepWool => Some("fur"),
+                    EntityOverlayKind::CreeperCharge => Some("armor"),
+                    _ => None,
+                };
+                if let Some(suffix) = suffix {
+                    if let Some(mut om) =
+                        megu_client_mesh::vanilla_model_part::build_vanilla_entity_layer(
+                            spec, suffix, pose,
+                        )
+                    {
+                        apply_orient(&mut om);
+                        extra_overlays.push((layer.kind, om));
+                    }
+                }
+            }
+        }
         cache.entity_meshes.insert(
             eid,
             CachedEntityMesh {
@@ -1816,6 +1832,7 @@ pub(in crate::window) fn stage_live_entity(
                 mesh,
                 armor_shells,
                 translucent_shell,
+                extra_overlays,
             },
         );
     }
@@ -1887,16 +1904,7 @@ pub(in crate::window) fn stage_live_entity(
     }
 }
 
-/// Re-stage the `entity_translucent` shells (`SlimeOuterLayer`, `gpa`) into
-/// the lit fx geometry the pass consumes this frame.
-///
-/// The shell mesh was split from the rig at the 20 Hz refresh; it re-stages
-/// every frame with the beams so one [`EntityFxLitGeometry`] feeds the pass.
-/// Vanilla forwards one `getOverlayCoords` word to *every* layer of one entity,
-/// the outer gel layer included, so the shell rides
-/// [`EntityFxLitGeometry::build_mesh_with_overlay`] with the entity's own
-/// `OverlayTexture` colour — a hurt slime's gel flashes with its body instead
-/// of staying at `NO_OVERLAY`.
+/// Re-stage `SlimeOuterLayer` translucent shells into the lit fx pass with the entity's overlay.
 pub(in crate::window) fn stage_cached_translucent_shells(
     cache: &LiveEntityRenderCache,
     lit: &mut EntityFxLitGeometry,
@@ -1920,41 +1928,22 @@ pub(in crate::window) fn stage_cached_translucent_shells(
     }
 }
 
-/// The geometry one **lit** overlay paints: that layer's own vanilla model.
-///
-/// `HumanoidArmorLayer` (`gol`) re-renders a slot-filtered humanoid model per
-/// worn piece — head/chest/feet under the layer-1 model, legs under the layer-2
-/// leggings model — so an armor sheet paints
-/// [`EntityArmorShells`](crate::entity_overlay_pass::EntityArmorShells) and
-/// never the whole rig. A whole-rig row smeared one sheet across the mob's
-/// skin, the unworn slots and the other layer's parts. Every other lit layer
-/// (`SheepWoolLayer`, the collars, `VillagerProfessionLayer`,
-/// `HorseArmorLayer`, the cape, the tropical-fish pattern) re-renders the whole
-/// model, so it keeps the rig.
+/// The geometry one **lit** overlay paints: dedicated layer model (`#fur`),
+/// armor/cape shell, or base rig fallback.
 pub(in crate::window) fn lit_overlay_mesh<'a>(
     cached: &'a CachedEntityMesh,
     layer: &crate::entity_appearance::EntityOverlayLayer,
 ) -> &'a ExtrudedMesh {
     cached
-        .armor_shells
-        .for_layer(layer)
+        .extra_overlays
+        .iter()
+        .find(|(kind, _)| *kind == layer.kind)
+        .map(|(_, mesh)| mesh)
+        .or_else(|| cached.armor_shells.for_layer(layer))
         .unwrap_or(&cached.mesh)
 }
 
-/// Stage every worn `renderTrim` sprite this refresh needs, then re-pack the
-/// appearance atlas at most once.
-///
-/// `HumanoidArmorLayer.renderTrim` (`gol.a(jm,…)` offsets 0-74) binds a
-/// pattern × material sprite per trimmed piece, and this atlas is assembled
-/// from a packed archive rather than from vanilla's one stitched
-/// `armor_trims` texture — so a sprite only exists after its palette
-/// permutation has run. Running it per piece would re-pack the whole atlas per
-/// sprite; collecting the refresh's worn set first keeps that at one.
-///
-/// The set is the one [`stage_live_entity`] will actually draw: the same
-/// camera / scaled-distance gates and the same `NoopRenderer` skip. Staging a
-/// wearer the refresh culls would let an off-screen crowd spend the atlas's
-/// bounded armor-trim sprite budget before a visible piece gets its sprite.
+/// Stage worn `HumanoidArmorLayer.renderTrim` sprites once per refresh before flushing the atlas.
 pub(in crate::window) fn stage_refresh_armor_trims(
     live: &LiveSession,
     appearance: &mut RuntimeEntityAppearanceAtlas,
@@ -2017,16 +2006,7 @@ pub(in crate::window) fn stage_refresh_armor_trims(
     }
 }
 
-/// Turn one staged entity's additive facts into overlay draws.
-///
-/// The two vanilla owners are `HumanoidArmorLayer`'s foil pass
-/// (`RenderType.armorEntityGlint` over [`ARMOR_SHELL_TINT_INDEX`] quads only),
-/// `EyesLayer` (`RenderType.eyes` over the whole rig), and
-/// `EnergySwirlLayer`/`CreeperPowerLayer` (`RenderType.energy_swirl` over the
-/// whole creeper model with the `(age * 0.01) % 1` texture scroll).
-/// `swirl_scroll` is that scroll for this staging pass. All paint facts the
-/// appearance atlas resolved; this function never synthesises an overlay from
-/// an entity's identity, so a bare mob stages nothing.
+/// Stage additive overlays: armor glint, emissive eyes, and energy swirl.
 pub(in crate::window) fn stage_additive_overlays<'a>(
     layers: &crate::entity_appearance::EntityVisualLayers,
     cached: &'a CachedEntityMesh,
@@ -2064,10 +2044,14 @@ pub(in crate::window) fn stage_additive_overlays<'a>(
         });
     }
     for overlay in energy_swirl_overlays(layers) {
-        // `gfh.b(tex, u, v)` — `u` and `v` are the same scroll for creeper
-        // (`gny.a(x) = x * 0.01` applied to both arguments upstream).
+        let mesh = cached
+            .extra_overlays
+            .iter()
+            .find(|(kind, _)| *kind == overlay.kind)
+            .map(|(_, mesh)| mesh)
+            .unwrap_or(&cached.mesh);
         out.push(EntityAdditiveOverlay {
-            mesh: &cached.mesh,
+            mesh,
             origin,
             uv: Some(overlay.uv),
             tint: overlay.tint,

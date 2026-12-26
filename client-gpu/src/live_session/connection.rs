@@ -1486,6 +1486,7 @@ impl LiveSession {
             entity_metadata: BTreeMap::new(),
             entity_motion: BTreeMap::new(),
             entity_motion_accumulator: 0.0,
+            physics_clock_active: false,
             mob_effects: BTreeMap::new(),
             sneaking: false,
             sprinting: false,

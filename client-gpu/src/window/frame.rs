@@ -821,7 +821,9 @@ impl GpuApp {
         // the screen fact is published before the tick that consumes it — the
         // overlay opens and closes without a settings change.
         live.set_music_screen_hint(self.ui.end_credits.is_some());
-        live.tick_gameplay_frame(dt);
+        // A paused level is a stopped clock: hurt flash, status effects and
+        // every other frame-clock overlay freeze with the arm swing.
+        live.tick_gameplay_frame(if self.paused { 0.0 } else { dt });
         // Vanilla `Minecraft`'s `player == null` music branch: with no level
         // live — the title and connecting/loading screens — `MusicManager`
         // plays the menu track. A paused level keeps the level's own
@@ -1002,6 +1004,9 @@ impl GpuApp {
                     frame_yaw,
                     frame_pitch,
                 ));
+                // No physics step ran for this frame, so hand the entity-motion
+                // and swing clocks back to `tick_gameplay_frame`.
+                live.set_physics_clock_inactive();
             }
             self.ui.hud.hardcore = live.is_hardcore();
             if can_move {

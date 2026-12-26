@@ -815,6 +815,7 @@ pub(in crate::window) fn staged_additive_overlays_follow_the_appearance_facts() 
             mesh,
             armor_shells,
             translucent_shell: ExtrudedMesh::new(),
+            extra_overlays: Vec::new(),
         };
         let mut out = Vec::new();
         stage_additive_overlays(
@@ -971,6 +972,7 @@ pub(in crate::window) fn charged_creeper_stages_the_energy_swirl_lane() {
         mesh,
         armor_shells: crate::entity_overlay_pass::EntityArmorShells::default(),
         translucent_shell: ExtrudedMesh::new(),
+        extra_overlays: Vec::new(),
     };
     let mut out = Vec::new();
     stage_additive_overlays(&layers, &cached, [0.0, 64.0, 0.0], true, 0.37, &mut out);
@@ -1169,7 +1171,11 @@ pub(in crate::window) fn staged_fox_orientation_follows_vanilla_setup_rotations(
         let tracked = live.world.entities.get(&61);
         // The staged mesh is built from this exact rig, so its rig-space
         // muzzle corners are the marker the rotation has to move.
-        let rig = build_entity_rig_mesh_with_pose(spec, entity_rig_pose(&live, 61, tracked));
+        let pose = entity_rig_pose(&live, 61, tracked);
+        let rig = megu_client_mesh::vanilla_model_part::build_vanilla_entity_layer(
+            spec, "main", pose,
+        )
+        .unwrap_or_else(|| build_entity_rig_mesh_with_pose(spec, pose));
         let min_z = rig
             .quads
             .iter()
