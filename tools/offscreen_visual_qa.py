@@ -93,6 +93,22 @@ SCENES: Dict[str, Dict[str, object]] = {
         },
         "max": {},
     },
+    "offscreen_world_items_and_multiface_hand": {
+        "min": {
+            "green_px": 500.0,
+            "gold_brown_px": 1500.0,
+            "cyan_sword_px": 600.0,
+        },
+        "max": {},
+    },
+    "offscreen_ber_chests_and_sign_text": {
+        "min": {
+            "wood_px": 4000.0,
+            "ender_teal_px": 600.0,
+            "dark_glyph_px": 80.0,
+        },
+        "max": {},
+    },
 }
 
 

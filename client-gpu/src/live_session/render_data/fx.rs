@@ -304,7 +304,7 @@ pub(in crate::live_session) fn block_particle_sprite(
 
 /// Packed cubes use the first model layer facing each direction. The
 /// baked-geometry path draws additional layers such as the grass fringe.
-pub(in crate::live_session) fn block_face_sprites(
+pub(crate) fn block_face_sprites(
     meta: &CompiledAssetMeta,
     state_name: &str,
     has_sprite: impl Fn(&str) -> bool,

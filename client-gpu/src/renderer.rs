@@ -681,10 +681,9 @@ pub struct GpuRenderer {
     /// Region-vertex variant of `terrain_pipeline` for the no-camera
     /// plain path's arena draws.
     terrain_region_pipeline: wgpu::RenderPipeline,
-    /// Distant-horizon LOD terrain (`megu_client_mesh::lod`). `None` until
-    /// [`Self::stage_lod_mesh`] uploads a non-empty ring, so `LodMode::Off`
-    /// holds no LOD vertex/index memory and records no draw.
+    /// Distant-horizon LOD terrain (`megu_client_mesh::lod`).
     lod_terrain: Option<LodTerrainPass>,
+    fog_view_distance_blocks: Option<f32>,
     /// Vanilla `Options.graphicsMode`: `0` Fast, `1` Fancy, `2` Fabulous!.
     /// Published by the window through [`Self::set_graphics_mode`]; the
     /// constructor default is vanilla's own (`1`, Fancy).
@@ -766,6 +765,8 @@ pub struct GpuRenderer {
     /// one textured world-quad batch per resident texture key, drained by the
     /// same call that drains the live maps.
     pending_canvas_stages: Vec<LiveMapStage>,
+    /// Unified world-space textured items (dropped items, item frames, third-person held items).
+    pending_world_item_stages: Vec<LiveMapStage>,
     /// Uploaded canvas textures, keyed by content address and tier.
     canvas_stage_textures: Vec<CanvasStageTexture>,
     /// Composed map textures uploaded by [`Self::stage_live_maps`],
@@ -2325,6 +2326,7 @@ impl GpuRenderer {
         // `megu:media_v1` wall canvases ride the same textured-quad lane, one
         // batch per resident texture key.
         map_stages.append(&mut self.pending_canvas_stages);
+        map_stages.append(&mut self.pending_world_item_stages);
         // Lazily build the map-stage GPU and pre-size its pipeline/vertex
         // buffer here: once `pass` opens it holds shared `self` borrows
         // (`depth_view`, the opaque-terrain `&'a self`), so no `&mut self`

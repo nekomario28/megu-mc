@@ -4,6 +4,7 @@
 //! inputs (sky, clouds, biome tint, block selection, graphics settings).
 
 use super::*;
+use crate::viewmodel_pass::HeldFaceUvs;
 
 // ---------------------------------------------------------------------------
 // World-border walls (`LevelRenderer.renderWorldBorder`)
@@ -225,6 +226,87 @@ impl GpuRenderer {
         self.pending_canvas_stages.len()
     }
 
+    /// Stage unified world-space textured item batches (dropped items, item
+    /// frames, third-person held items): up to two draws sharing the resident
+    /// `item_icon_atlas` (flat item cards) and `block-atlas` (3D multi-face
+    /// block cubes) through `MapStageGpu` with alpha cutout and depth test.
+    pub fn stage_world_item_batches(
+        &mut self,
+        item_icon_vertices: &[MapStageVertex],
+        block_atlas_vertices: &[MapStageVertex],
+    ) {
+        const IDENTITY: Mat4 = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        self.pending_world_item_stages.clear();
+        if !item_icon_vertices.is_empty() && self.ui_quad.icon_atlas_bound {
+            self.pending_world_item_stages.push(LiveMapStage {
+                vertices: item_icon_vertices.to_vec(),
+                model: IDENTITY,
+                view: self.ui_quad.icon_view.clone(),
+                viewmodel_space: false,
+                tile: false,
+            });
+        }
+        if !block_atlas_vertices.is_empty() {
+            self.pending_world_item_stages.push(LiveMapStage {
+                vertices: block_atlas_vertices.to_vec(),
+                model: IDENTITY,
+                view: self.composite.atlas.view.clone(),
+                viewmodel_space: false,
+                tile: false,
+            });
+        }
+    }
+
+    /// Resolve the 6 normalized `[u0, v0, u1, v1]` block-atlas UV rects in
+    /// `Direction::ALL` order (`[Down, Up, North, South, West, East]`), or
+    /// `None` if no sprite is present in the uploaded block atlas.
+    pub fn resolve_block_face_uvs(&self, sprite_names: [Option<&str>; 6]) -> Option<[[f32; 4]; 6]> {
+        let mut rects = [[0.0_f32; 4]; 6];
+        let mut fallback = None;
+        for (i, name) in sprite_names.iter().enumerate() {
+            if let Some([u0, v0, us, vs]) = name.and_then(|n| self.block_atlas_sprite_rect(n)) {
+                let r = [u0, v0, u0 + us, v0 + vs];
+                rects[i] = r;
+                if fallback.is_none() {
+                    fallback = Some(r);
+                }
+            }
+        }
+        let fb = fallback?;
+        for r in &mut rects {
+            if r[2] == 0.0 && r[3] == 0.0 {
+                *r = fb;
+            }
+        }
+        Some(rects)
+    }
+
+    /// Reorder `Direction::ALL` (`[Down, Up, North, South, West, East]`) UV
+    /// rects into `HeldFaceUvs` (`[Up, Down, East, West, South, North]`).
+    pub fn held_face_uvs_from_directions(d: [[f32; 4]; 6]) -> HeldFaceUvs {
+        HeldFaceUvs([d[1], d[0], d[5], d[4], d[3], d[2]])
+    }
+
+    /// Store resolved 6-face block-atlas UVs for the active first-person hand
+    /// (`main_hand = true`) or offhand (`false`), so held multi-face blocks
+    /// (grass block, crafting table, furnace, TNT, oak log) paint every face
+    /// from the real block atlas instead of smearing one icon across all 6.
+    pub fn set_viewmodel_face_uvs(&mut self, main_hand: bool, face_uvs: Option<HeldFaceUvs>) {
+        if main_hand {
+            self.viewmodel_pass.set_pending_face_uvs(face_uvs);
+        } else {
+            let pass = self
+                .offhand_viewmodel_pass
+                .get_or_insert_with(|| self.viewmodel_pass.new_offhand(&self.ctx.device));
+            pass.set_pending_face_uvs(face_uvs);
+        }
+    }
+
     /// Upload world-space F3+G/F3+B segments. Invalid segments are omitted,
     /// and uploads are capped to keep remote diagnostics bounded.
     ///
@@ -428,6 +510,12 @@ impl GpuRenderer {
 
     pub fn has_title_panorama(&self) -> bool {
         self.panorama_pass.has_panorama()
+    }
+
+    /// Real-chunk view distance in blocks so terrain fog never vanishes when
+    /// `LodMode` stretches `camera.far` before distant LOD columns arrive.
+    pub fn set_fog_view_distance_blocks(&mut self, blocks: Option<f32>) {
+        self.fog_view_distance_blocks = blocks.filter(|v| v.is_finite() && *v > 0.0);
     }
 
     pub fn set_viewmodel_extras(

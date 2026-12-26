@@ -151,6 +151,10 @@ pub(in crate::window) struct LiveEntityRenderCache {
     /// overlay lane and never an albedo tint — so the fact is carried here and
     /// staged as a glint overlay beside the item's own lit mesh.
     pub(in crate::window) foil_entity_ids: std::collections::HashSet<i32>,
+    /// Dropped-item entity ids rendered via `WorldItemStageBuffers` this frame
+    /// (so the untextured procedural drop slab is suppressed only when a real
+    /// textured 3D block or item card actually staged).
+    pub(in crate::window) textured_item_eids: std::collections::HashSet<i32>,
     /// Earliest next rebuild instant (20 Hz — the server tick cadence).
     pub(in crate::window) next_refresh: Option<Instant>,
     /// `true` while the renderer's entity/BER ring holds a non-empty
@@ -242,6 +246,7 @@ impl Default for LiveEntityRenderCache {
             vanilla_shadow_quads: Vec::new(),
             staged_entity_ids: std::collections::HashSet::new(),
             foil_entity_ids: std::collections::HashSet::new(),
+            textured_item_eids: std::collections::HashSet::new(),
             next_refresh: None,
             staged: false,
             flame_meshes: Vec::new(),
@@ -1453,12 +1458,29 @@ pub(in crate::window) fn stage_live_entity(
         }
     }
     key = key.wrapping_mul(FNV1A64_PRIME);
+    let is_dying = live
+        .world
+        .entity_visual_state(eid)
+        .and_then(|v| v.health)
+        .is_some_and(|hp| hp <= 0.0);
+    if is_dying {
+        // Vanilla `LivingEntityRenderer.setupRotations` 90° Z fall-over tilt.
+        key = (key ^ 0xDEAD_0090u64).wrapping_mul(FNV1A64_PRIME);
+    }
     if cache
         .entity_meshes
         .get(&eid)
         .is_none_or(|cached| cached.key != key)
     {
         let mut mesh = build_entity_rig_mesh_with_pose(spec, pose);
+        if is_dying {
+            let fall = [
+                [0.0, -1.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+            ];
+            mesh.affine(fall, [0.0; 3], [0.0, 0.25, 0.0]);
+        }
         mesh.affine(orientation, [0.0; 3], [0.0; 3]);
         // `HumanoidArmorLayer` re-renders exactly the shell quads — the whole
         // worn set under `ARMOR_ENTITY_GLINT`, and per model under the lit
@@ -1513,10 +1535,12 @@ pub(in crate::window) fn stage_live_entity(
             },
         );
     }
-    // `EntityRenderer.getOverlayCoords` — the vanilla `OverlayTexture` colour
-    // this entity's vertices carry. Unhurt entities get `NO_OVERLAY`, so the
-    // vanilla `mix` is the identity and no albedo is touched.
-    let overlay = live_entity_overlay(sample.hurt_ticks, ENTITY_WHITE_OVERLAY_NONE);
+    // `EntityRenderer.getOverlayCoords` — Vanilla `hurtTime > 0 || deathTime > 0`
+    // both select the red overlay row.
+    let overlay = live_entity_overlay(
+        if is_dying { 1.0 } else { sample.hurt_ticks },
+        ENTITY_WHITE_OVERLAY_NONE,
+    );
     // The opaque entity/BER lane can only express the overlay as an albedo
     // multiply (see [`overlay_tint_projection`]: debt owned by `renderer.rs`).
     let tint = overlay_tint_projection(overlay);
@@ -1543,25 +1567,27 @@ pub(in crate::window) fn stage_live_entity(
         light,
     );
     match item_pose {
-        // Vanilla `renderMultipleFromCount`: the stack count decides how many
-        // item models share the entity origin, each offset in entity space
-        // *after* the spin, which is why the offsets ride the draw origin
-        // instead of the cached mesh.
+        // Unified `world_items` renders textured 3D block cubes / item cards
+        // for every dropped stack with a valid item id, replacing the generic
+        // untextured placeholder slab. Keep the fallback slab only if the
+        // stack carries no item id yet.
         Some(item) => {
-            let layers = dropped_item_layer_count(item_stack.map_or(1, |stack| stack.count));
-            let seed = dropped_item_seed(item_stack.map_or(0, |stack| stack.item_id));
-            for offset in dropped_item_layer_offsets(layers, seed) {
-                entity_refs.push((
-                    eid,
-                    [
-                        origin[0] + offset[0],
-                        origin[1] + item.lift_y + offset[1],
-                        origin[2] + offset[2],
-                    ],
-                    tint,
-                    light,
-                    overlay,
-                ));
+            if !cache.textured_item_eids.contains(&eid) {
+                let layers = dropped_item_layer_count(item_stack.map_or(1, |stack| stack.count));
+                let seed = dropped_item_seed(item_stack.map_or(0, |stack| stack.item_id));
+                for offset in dropped_item_layer_offsets(layers, seed) {
+                    entity_refs.push((
+                        eid,
+                        [
+                            origin[0] + offset[0],
+                            origin[1] + item.lift_y + offset[1],
+                            origin[2] + offset[2],
+                        ],
+                        tint,
+                        light,
+                        overlay,
+                    ));
+                }
             }
         }
         None => entity_refs.push((eid, origin, tint, light, overlay)),

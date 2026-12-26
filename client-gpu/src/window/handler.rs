@@ -129,49 +129,34 @@ impl ApplicationHandler for GpuApp {
                 } else if self.chat_bar.is_some() {
                     self.chat_bar_key(&event, event_loop);
                 } else if let PhysicalKey::Code(code) = event.physical_key {
-                    if !event.repeat {
+                    let text_focused = self.text_input_active() || self.book_editor.is_some();
+                    let allow_repeat = text_focused
+                        && event.state == ElementState::Pressed
+                        && (matches!(
+                            code,
+                            KeyCode::Backspace
+                                | KeyCode::Delete
+                                | KeyCode::ArrowLeft
+                                | KeyCode::ArrowRight
+                                | KeyCode::ArrowUp
+                                | KeyCode::ArrowDown
+                                | KeyCode::Home
+                                | KeyCode::End
+                        ) || event.text.as_deref().is_some_and(|t| !t.is_empty()));
+                    if !event.repeat || allow_repeat {
                         self.handle_key(code, event.state, event_loop);
-                        // Text entry for UI screens (the recipe browser's
-                        // search field and its `r`/`u`/`p`/`+` item keys
-                        // all ride `CharTyped`, which winit reports via
-                        // `event.text`). A payload that only echoes the
-                        // `Ime::Commit` delivered moments ago must not
-                        // insert twice.
+                        // Unified text-input router: every text surface (Book,
+                        // Recipe Book Search, Anvil Rename, Creative Search,
+                        // Recipe Overlay, UI fields) goes through
+                        // `committed_text_actions` so typing and IME commit
+                        // cannot diverge.
                         if event.state == ElementState::Pressed
-                            && (self.ui_wants_input()
-                                || self.text_input_active()
-                                || self.book_editor.is_some()
-                                || self
-                                    .container_screen
-                                    .as_ref()
-                                    .is_some_and(|screen| screen.rename_focused))
+                            && (self.ui_wants_input() || text_focused)
                         {
                             if let Some(text) = &event.text {
                                 if !self.swallow_ime_echo(text) {
-                                    if self
-                                        .container_screen
-                                        .as_ref()
-                                        .is_some_and(|screen| screen.rename_focused)
-                                    {
-                                        for action in self.committed_text_actions(text) {
-                                            self.apply_ui_action(&action, event_loop);
-                                        }
-                                    } else if let Some(book) = self.book_editor.as_mut() {
-                                        for ch in text.chars().filter(|c| !c.is_control()) {
-                                            book.type_char(ch);
-                                        }
-                                    } else if self.creative_inventory.is_some() {
-                                        for action in self.committed_text_actions(text) {
-                                            self.apply_ui_action(&action, event_loop);
-                                        }
-                                    } else {
-                                        for ch in text.chars().filter(|c| !c.is_control()) {
-                                            for action in
-                                                self.ui.handle_input(UiInputEvent::CharTyped(ch))
-                                            {
-                                                self.apply_ui_action(&action, event_loop);
-                                            }
-                                        }
+                                    for action in self.committed_text_actions(text) {
+                                        self.apply_ui_action(&action, event_loop);
                                     }
                                 }
                             }

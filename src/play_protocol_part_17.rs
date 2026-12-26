@@ -216,13 +216,16 @@ fn play_c2s_world_interaction_inner(
                         return PlayPacketControl::Skip;
                     }
                     let holds_launcher = held_role == bow_item || held_role == crossbow_item;
-                    if let (true, Some(asl)) = (holds_launcher && can_fire, arrow_slot) {
-                        let ammo_stack = me
-                            .inv
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .get(&asl)
-                            .cloned()
+                    let creative = *me.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1;
+                    if holds_launcher && can_fire && (creative || arrow_slot.is_some()) {
+                        let ammo_stack = arrow_slot
+                            .and_then(|asl| {
+                                me.inv
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .get(&asl)
+                                    .cloned()
+                            })
                             .unwrap_or((arrow_item.unwrap_or(0), 1, Vec::new()));
                         let ammo_name = item_to_name(ammo_stack.0).unwrap_or("arrow");
                         let arrow_kind: u8 = if ammo_name == "spectral_arrow" { 2 } else { 0 };
@@ -240,27 +243,24 @@ fn play_c2s_world_interaction_inner(
                                 16,
                             ) > 0
                         };
-                        // Vanilla: Infinity only spares plain `minecraft:arrow`,
-                        // never tipped or spectral arrows.
-                        if !(inf && ammo_name == "arrow") {
-                            let consumed = {
-                                let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
-                                // `asl` was found under a previous guard; RCON
-                                // or console inventory edits (`/clear`, `/item
-                                // replace`) may have taken the stack since, so
-                                // the slot is consumed only if it is still there.
-                                if let Some(stack) = inv.get_mut(&asl) {
-                                    stack.1 = stack.1.saturating_sub(1);
-                                    if stack.1 == 0 {
-                                        inv.remove(&asl);
+                        // Vanilla: Creative and Infinity spare plain arrows; non-creative consumes.
+                        if !creative && !(inf && ammo_name == "arrow") {
+                            if let Some(asl) = arrow_slot {
+                                let consumed = {
+                                    let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+                                    if let Some(stack) = inv.get_mut(&asl) {
+                                        stack.1 = stack.1.saturating_sub(1);
+                                        if stack.1 == 0 {
+                                            inv.remove(&asl);
+                                        }
+                                        true
+                                    } else {
+                                        false
                                     }
-                                    true
-                                } else {
-                                    false
+                                };
+                                if consumed {
+                                    inventory_slot_resync(&me, asl);
                                 }
-                            };
-                            if consumed {
-                                inventory_slot_resync(&me, asl);
                             }
                         }
                         let (x, y, z, yaw, pitch, _g) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
@@ -406,25 +406,9 @@ fn play_c2s_world_interaction_inner(
                                 1.0,
                             );
                         }
-                        {
-                            let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner()).get(&asl).cloned();
-                            let mut p = vec![4u8];
-                            write_varint(&mut p, 0);
-                            p.extend_from_slice(&held_player_menu_slot(held_slot).to_be_bytes());
-                            let held_now = {
-                                let i2 = me.inv.lock().unwrap_or_else(|e| e.into_inner());
-                                i2.get(&held_player_menu_slot(held_slot))
-                                    .cloned()
-                                    .unwrap_or((0, 0, Vec::new()))
-                            };
-                            p.extend_from_slice(&slot_wire(&held_now));
-                            let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x15, p);
-                            let mut p2 = vec![4u8];
-                            write_varint(&mut p2, 0);
-                            p2.extend_from_slice(&asl.to_be_bytes());
-                            let iv = inv.unwrap_or((0, 0, Vec::new()));
-                            p2.extend_from_slice(&slot_wire(&iv));
-                            let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x15, p2);
+                        inventory_slot_resync(&me, held_player_menu_slot(held_slot));
+                        if let Some(asl) = arrow_slot {
+                            inventory_slot_resync(&me, asl);
                         }
                     }
                     if hit == name_to_item("trident").unwrap_or(-9) && draw_t >= server_ticks(10) {
@@ -1620,28 +1604,49 @@ fn play_c2s_world_interaction_inner(
                     let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x56, spawn);
                     let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x6c, system_chat("Respawn point set"));
                     let sleep_ok = sleep_window_open();
-                    if sleep_ok && !occupied {
+                    let creative = *me.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1;
+                    let monsters_nearby = !creative && {
+                        let (bx, by, bz) = (f64::from(head.0) + 0.5, f64::from(head.1), f64::from(head.2) + 0.5);
+                        mobs().lock().unwrap_or_else(|e| e.into_inner()).iter().any(|m| {
+                            if m.dim != dim
+                                || *m.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0
+                                || entity_category_1211(m.etype) != EntityMobCategory::Monster
+                            {
+                                return false;
+                            }
+                            let (mx, my, mz, ..) = *m.pos.lock().unwrap_or_else(|e| e.into_inner());
+                            (mx - bx).abs() <= 8.0 && (my - by).abs() <= 5.0 && (mz - bz).abs() <= 8.0
+                        })
+                    };
+                    if sleep_ok && !occupied && !monsters_nearby {
                         enter_bed(&me, head.0, head.1, head.2);
                     } else {
-                        let key = if occupied { "block.minecraft.bed.occupied" } else { "block.minecraft.bed.no_sleep" };
+                        let key = if occupied {
+                            "block.minecraft.bed.occupied"
+                        } else if !sleep_ok {
+                            "block.minecraft.bed.no_sleep"
+                        } else {
+                            "block.minecraft.bed.not_safe"
+                        };
                         let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x4c, translate_component_nbt(key));
                     }
                 }
                 let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
                 return PlayPacketControl::Skip;
             }
-            // door toggle: flip `open` on both halves. The target is a
-            // shared value, not an xor of each half's state: `note_doors`
-            // mirrors a written half into its partner, so toggling the
-            // partner again would undo the click.
+            // door toggle: flip `open` on both halves + play vanilla open/close sound.
             if let Some(base) = door_base(clicked).filter(|_| default_block_use) {
                 let mut opened = None;
+                let mut toggle_sound: Option<&'static str> = None;
                 if let Some(reg) = block_registry::breg() {
                     let clicked = block_at_dim(dim, x, y, z);
-                    let was_open =
-                        reg.get_prop(clicked, "open").as_deref() == Some("true");
+                    let was_open = reg.get_prop(clicked, "open").as_deref() == Some("true");
                     let to = if was_open { "false" } else { "true" };
-                    opened = Some(!was_open);
+                    let now_open = !was_open;
+                    opened = Some(now_open);
+                    toggle_sound = block_behaviour_facts()
+                        .and_then(|facts| facts.block(reg.name_of(clicked)))
+                        .and_then(|fact| if now_open { fact.open_sound } else { fact.close_sound });
                     for dy in [-1i32, 0, 1] {
                         let st = block_at_dim(dim, x, y + dy, z);
                         if door_base(st) == Some(base) {
@@ -1651,36 +1656,28 @@ fn play_c2s_world_interaction_inner(
                         }
                     }
                 }
-                // `DoorBlock.useWithoutItem` -> `gameEvent(open ? BLOCK_OPEN :
-                // BLOCK_CLOSE, pos, player)`; the door's own halves are the
-                // cells the vibration belongs to.
                 if let Some(open) = opened {
-                    emit_game_event(
-                        dim,
-                        if open { "block_open" } else { "block_close" },
-                        x,
-                        y,
-                        z,
-                    );
+                    if let Some(snd) = toggle_sound {
+                        play_world_sound(dim, snd, SOUND_SOURCE_BLOCKS, f64::from(x) + 0.5, f64::from(y) + 0.5, f64::from(z) + 0.5, 1.0, 1.0);
+                    }
+                    emit_game_event(dim, if open { "block_open" } else { "block_close" }, x, y, z);
                 }
                 let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
                 return PlayPacketControl::Skip;
             }
-            // `FenceGateBlock.useWithoutItem` (powered->close, else open and
-            // face the player) lives in `try_use_block_family` above.
             if default_block_use && trapdoor_state(clicked) {
                 if let Some(reg) = block_registry::breg() {
-                    // `TrapdoorBlock.useWithoutItem` emits BLOCK_OPEN/BLOCK_CLOSE
-                    // from the state it toggles away from.
                     let was_open = reg.get_prop(clicked, "open").as_deref() == Some("true");
-                    try_toggle_trapdoor(dim, x, y, z);
-                    emit_game_event(
-                        dim,
-                        if was_open { "block_close" } else { "block_open" },
-                        x,
-                        y,
-                        z,
-                    );
+                    if try_toggle_trapdoor(dim, x, y, z) {
+                        let now_open = !was_open;
+                        if let Some(snd) = block_behaviour_facts()
+                            .and_then(|facts| facts.block(reg.name_of(clicked)))
+                            .and_then(|fact| if now_open { fact.open_sound } else { fact.close_sound })
+                        {
+                            play_world_sound(dim, snd, SOUND_SOURCE_BLOCKS, f64::from(x) + 0.5, f64::from(y) + 0.5, f64::from(z) + 0.5, 1.0, 1.0);
+                        }
+                        emit_game_event(dim, if now_open { "block_open" } else { "block_close" }, x, y, z);
+                    }
                 } else {
                     try_toggle_trapdoor(dim, x, y, z);
                 }

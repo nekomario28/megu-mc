@@ -7235,21 +7235,16 @@ impl WorldState {
             PlayEvent::SetEntityData { eid, raw_entries } => {
                 self.apply_entity_metadata(*eid, raw_entries)?;
             }
-            PlayEvent::UpdateAttributes { eid, attributes } => bounded_insert(
-                &mut self.entity_attributes,
-                *eid,
-                attributes.clone(),
-                MAX_TRACKED_ENTITIES,
-            ),
-            PlayEvent::SetPassengers {
-                vehicle,
-                passengers,
-            } => bounded_insert(
-                &mut self.passengers,
-                *vehicle,
-                passengers.clone(),
-                MAX_TRACKED_ENTITIES,
-            ),
+            PlayEvent::UpdateAttributes { eid, attributes } => {
+                if let Some(existing) = self.entity_attributes.get_mut(eid) {
+                    for attr in attributes {
+                        if let Some(slot) = existing.iter_mut().find(|a| a.attribute == attr.attribute) { *slot = attr.clone(); } else { existing.push(attr.clone()); }
+                    }
+                } else {
+                    bounded_insert(&mut self.entity_attributes, *eid, attributes.clone(), MAX_TRACKED_ENTITIES);
+                }
+            }
+            PlayEvent::SetPassengers { vehicle, passengers } => bounded_insert(&mut self.passengers, *vehicle, passengers.clone(), MAX_TRACKED_ENTITIES),
             PlayEvent::SetEntityLink {
                 source,
                 destination,

@@ -49,9 +49,16 @@ impl GpuRenderer {
         } else {
             camera.position.map(f64::from)
         };
-        // The window supplies the render distance in blocks; the fog and the
-        // vanilla depth far both derive from it before normalization.
-        let render_distance_blocks = camera.live_render_distance_blocks();
+        // The window supplies the render distance in blocks; when Distant
+        // Horizon (`LodMode`) stretches `camera.far` past `view_distance` but
+        // no LOD columns are staged yet, keep fog pinned to `view_distance` so
+        // real chunks fade smoothly instead of cutting off as a razor cliff.
+        let mut render_distance_blocks = camera.live_render_distance_blocks();
+        if self.lod_index_count() == 0 {
+            if let Some(view_blocks) = self.fog_view_distance_blocks {
+                render_distance_blocks = render_distance_blocks.min(view_blocks);
+            }
+        }
         let eye_y = eye[1] as f32;
         let camera = camera.with_vanilla_clip_planes();
         self.window_camera.set(Some(camera));

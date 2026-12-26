@@ -287,6 +287,11 @@ impl GpuRenderer {
             &self.composite,
             &self.composite.atlas.texture,
         );
+        self.viewmodel_pass
+            .set_block_atlas_view(&self.ctx.device, &self.composite.atlas.view);
+        if let Some(offhand) = self.offhand_viewmodel_pass.as_mut() {
+            offhand.set_block_atlas_view(&self.ctx.device, &self.composite.atlas.view);
+        }
         self.atlas_epoch += 1;
         Ok(())
     }

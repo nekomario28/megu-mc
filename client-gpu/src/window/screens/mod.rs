@@ -405,6 +405,9 @@ impl GpuApp {
         hud.xp_progress.to_bits().hash(&mut hasher);
         hud.air.hash(&mut hasher);
         hud.attack_cooldown.to_bits().hash(&mut hasher);
+        self.ime_state.active.hash(&mut hasher);
+        self.ime_state.preedit.hash(&mut hasher);
+        self.ime_state.ime_cursor_area.hash(&mut hasher);
         if let Some((cur, max)) = hud.mount_health {
             true.hash(&mut hasher);
             cur.to_bits().hash(&mut hasher);
@@ -549,6 +552,42 @@ impl GpuApp {
                 w,
                 h,
                 &mut self.ui_draw_list,
+            );
+        }
+        // Unified IME preedit pill: whenever an OS IME is actively composing
+        // Japanese/CJK text in ANY text surface (Chat, Sign, Book, Anvil,
+        // Creative/Recipe Search, Command Block, UI field), paint the live
+        // preedit with an underline right above the active IME cursor anchor.
+        if self.ime_state.active && !self.ime_state.preedit.is_empty() {
+            let preedit = self.ime_state.preedit.clone();
+            let scale = ime_gui_scale(w as i32, u32::from(self.ui.settings.gui_scale), true).max(1);
+            let text_px = (8 * scale) as i32;
+            let pad = (4 * scale) as i32;
+            let est_w = ((preedit.chars().count().max(1) as i32 * text_px) + pad * 2)
+                .min((w as i32 - 16).max(16));
+            let box_h = text_px + pad * 2;
+            let (raw_x, raw_y, raw_w, raw_h) = self.ime_state.ime_cursor_area;
+            let (ax, ay) = if raw_w > 1 || raw_h > 1 {
+                (raw_x, (raw_y - box_h - 4).max(8))
+            } else {
+                (16, (h as i32 - box_h - 36).max(8))
+            };
+            let bx = ax.clamp(8, (w as i32 - est_w - 8).max(8));
+            let by = ay.clamp(8, (h as i32 - box_h - 8).max(8));
+            let rect = UiRect::new(bx, by, est_w as u32, box_h as u32);
+            self.ui_draw_list.fill_rect(rect, UiColor::rgba(16, 16, 22, 232));
+            self.ui_draw_list
+                .border_rect(rect, UiColor::rgba(160, 210, 255, 220), 1);
+            self.ui_draw_list.text(
+                bx + pad,
+                by + pad,
+                scale,
+                UiColor::rgba(255, 255, 220, 255),
+                preedit,
+            );
+            self.ui_draw_list.fill_rect(
+                UiRect::new(bx + pad, by + box_h - 3, (est_w - pad * 2).max(4) as u32, 2),
+                UiColor::rgba(140, 210, 255, 240),
             );
         }
         true

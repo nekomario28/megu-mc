@@ -152,6 +152,40 @@ pub(in crate::window) struct BerVisualInputs<'a> {
     pub(in crate::window) sign_hanging: bool,
 }
 
+fn ber_state_facing_and_double(live: &LiveSession, pos: [i32; 3]) -> (VanillaBerFacing, bool) {
+    let Some(state_id) = live.world.get_block_state(pos[0], pos[1], pos[2]) else {
+        return (VanillaBerFacing::South, false);
+    };
+    let Some(name) = live.world.blocks.state_name(state_id) else {
+        return (VanillaBerFacing::South, false);
+    };
+    let Some((_, props)) = name.split_once('[') else {
+        return (VanillaBerFacing::South, false);
+    };
+    let props = props.trim_end_matches(']');
+    let mut facing = VanillaBerFacing::South;
+    let mut double = false;
+    for pair in props.split(',') {
+        if let Some((k, v)) = pair.split_once('=') {
+            match k {
+                "facing" => {
+                    facing = match v {
+                        "north" => VanillaBerFacing::North,
+                        "east" => VanillaBerFacing::East,
+                        "west" => VanillaBerFacing::West,
+                        _ => VanillaBerFacing::South,
+                    };
+                }
+                "type" => {
+                    double = matches!(v, "left" | "right");
+                }
+                _ => {}
+            }
+        }
+    }
+    (facing, double)
+}
+
 /// `DyeColor` serialized name → [`BerDyeColor`] through the active graphics
 /// facts; unknown names keep Vanilla's sign-text default (black).
 pub(in crate::window) fn ber_dye_from_name(name: &str) -> BerDyeColor {
@@ -185,25 +219,19 @@ pub(in crate::window) fn live_animated_ber_state(
         snapshot,
         Some(megu_client::world::BlockEntityVisualSnapshot::Sign { wall: true, .. })
     );
+    let (facing, chest_double) = ber_state_facing_and_double(live, pos);
     let inputs = BerVisualInputs {
         snapshot,
         beacon_yaw_rad: beacon_beam_yaw(live.world.world_age, live.tick_partial()),
         sign_hanging: !wall_sign
             && tracked_be_id_tail(be).is_some_and(|id| id.contains("hanging_sign")),
     };
-    animated_ber_state(visual, pos, phase, &inputs, &mut |pos, target| {
+    animated_ber_state_oriented(visual, pos, phase, &inputs, facing, chest_double, &mut |pos, target| {
         ease_ber_animation(cache, pos, target)
     })
 }
 
-/// Visual state → extended BER state. Split from
-/// [`live_animated_ber_state`] so the whole family table is testable without a
-/// live session: `phase` is the world-age angle the idle rotations ride,
-/// `inputs` carries the block-entity snapshot facts the visual enum does not
-/// transport, and `ease` is the per-position animation integrator. Every arm
-/// is explicit — a new `BlockEntityVisualState` variant must decide here
-/// whether it owns an animated BER path or falls through to the static family
-/// template.
+#[cfg(test)]
 pub(in crate::window) fn animated_ber_state(
     visual: megu_client::world::BlockEntityVisualState,
     pos: [i32; 3],
@@ -211,8 +239,19 @@ pub(in crate::window) fn animated_ber_state(
     inputs: &BerVisualInputs<'_>,
     ease: &mut dyn FnMut([i32; 3], f32) -> f32,
 ) -> Option<VanillaBerExtendedState> {
+    animated_ber_state_oriented(visual, pos, phase, inputs, VanillaBerFacing::South, false, ease)
+}
+
+pub(in crate::window) fn animated_ber_state_oriented(
+    visual: megu_client::world::BlockEntityVisualState,
+    pos: [i32; 3],
+    phase: f32,
+    inputs: &BerVisualInputs<'_>,
+    facing: VanillaBerFacing,
+    chest_double: bool,
+    ease: &mut dyn FnMut([i32; 3], f32) -> f32,
+) -> Option<VanillaBerExtendedState> {
     use megu_client::world::{BlockEntityVisualSnapshot as S, BlockEntityVisualState as V};
-    let facing = VanillaBerFacing::South;
     Some(match visual {
         V::Chest {
             open_count,
@@ -220,7 +259,7 @@ pub(in crate::window) fn animated_ber_state(
             ender,
         } => VanillaBerExtendedState::Chest {
             lid_open: ease(pos, if open_count > 0 { 1.0 } else { 0.0 }),
-            double: false,
+            double: !ender && chest_double,
             facing,
             chest: if ender {
                 BerChestKind::Ender

@@ -130,6 +130,7 @@ use mod_offload::portal_link::{
 // compiles the canonical `megu-core` sources exactly once.
 pub use megu_client::protocol::ClientInformationOptions;
 pub use megu_core::{hw_adaptive_engine, sys_metrics};
+pub(crate) use render_data::fx::block_face_sprites;
 
 use megu_core::coords::CoordMap;
 use megu_core::dye_and_items::{parse_dye_family_item, DyeFamily};

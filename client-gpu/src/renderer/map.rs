@@ -707,7 +707,11 @@ struct MapOut {
     return o;
 }
 @fragment fn fs_main(in: MapOut) -> @location(0) vec4<f32> {
-    return textureSample(map_tex, map_samp, in.uv) * in.color;
+    let s = textureSample(map_tex, map_samp, in.uv) * in.color;
+    if s.a < 0.1 {
+        discard;
+    }
+    return s;
 }
 "#;
 
@@ -733,8 +737,11 @@ pub(super) const MAP_STAGE_VERTEX_LAYOUT: wgpu::VertexBufferLayout<'static> = wg
     ],
 };
 
-/// GPU state for [`MAP_STAGE_WGSL`]: one grow-only vertex buffer, one
-/// 128-byte MVP uniform and a `{texture, sampler}` group per staged map.
+const MAP_STAGE_UNIFORM_STRIDE: u64 = 256;
+
+/// GPU state for [`MAP_STAGE_WGSL`]: one grow-only vertex buffer packed
+/// sequentially across all stages in a pass, one dynamic-offset uniform buffer
+/// (256 B per stage), and a `{texture, sampler}` group per staged batch.
 pub(super) struct MapStageGpu {
     /// One pipeline per color-target format seen so far — the composed
     /// world pass renders into `target_format` on the surface path but
@@ -742,8 +749,10 @@ pub(super) struct MapStageGpu {
     pub(super) pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     pub(super) pipeline_layout: wgpu::PipelineLayout,
     pub(super) module: wgpu::ShaderModule,
+    pub(super) uniform_layout: wgpu::BindGroupLayout,
     pub(super) uniform: wgpu::Buffer,
     pub(super) uniform_bg: wgpu::BindGroup,
+    pub(super) uniform_capacity: usize,
     pub(super) tex_layout: wgpu::BindGroupLayout,
     pub(super) sampler: wgpu::Sampler,
     /// `Repeat`-addressed twin of `sampler`, for stages whose sheet tiles.
@@ -757,6 +766,7 @@ pub(super) struct MapStageGpu {
 
 impl MapStageGpu {
     pub(in crate::renderer) fn new(device: &wgpu::Device, pipeline_cache: Option<&wgpu::PipelineCache>) -> Self {
+        let uniform_size = std::num::NonZeroU64::new(std::mem::size_of::<MapStageUniforms>() as u64);
         let uniform_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("map-stage-uniform-layout"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -764,8 +774,8 @@ impl MapStageGpu {
                 visibility: wgpu::ShaderStages::VERTEX,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+                    has_dynamic_offset: true,
+                    min_binding_size: uniform_size,
                 },
                 count: None,
             }],
@@ -800,9 +810,10 @@ impl MapStageGpu {
             label: Some("map-stage"),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(MAP_STAGE_WGSL)),
         });
+        let uniform_capacity = 8usize;
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("map-stage-uniform"),
-            size: std::mem::size_of::<MapStageUniforms>() as u64,
+            size: MAP_STAGE_UNIFORM_STRIDE * uniform_capacity as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -811,7 +822,11 @@ impl MapStageGpu {
             layout: &uniform_layout,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
-                resource: uniform.as_entire_binding(),
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &uniform,
+                    offset: 0,
+                    size: uniform_size,
+                }),
             }],
         });
         let sampler = device.create_sampler(&linear_color_sampler(wgpu::AddressMode::ClampToEdge));
@@ -830,8 +845,10 @@ impl MapStageGpu {
             pipelines: Vec::new(),
             pipeline_layout,
             module,
+            uniform_layout,
             uniform,
             uniform_bg,
+            uniform_capacity,
             tex_layout,
             sampler,
             tile_sampler,
@@ -906,13 +923,12 @@ impl MapStageGpu {
             return;
         }
         self.pipeline_for(device, target_format);
-        let needed = stages
+        let needed_bytes: usize = stages
             .iter()
             .map(|stage| stage.vertices.len() * std::mem::size_of::<MapStageVertex>())
-            .max()
-            .unwrap_or(0);
-        if needed as u64 > self.vertices.size() {
-            let capacity = needed.next_power_of_two();
+            .sum();
+        if needed_bytes as u64 > self.vertices.size() {
+            let capacity = needed_bytes.next_power_of_two().max(4096);
             self.vertices = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("map-stage-vertices"),
                 size: capacity as u64,
@@ -921,15 +937,35 @@ impl MapStageGpu {
             });
             self.vertex_capacity = capacity / std::mem::size_of::<MapStageVertex>();
         }
+        if stages.len() > self.uniform_capacity {
+            let new_cap = stages.len().next_power_of_two();
+            let uniform_size = std::num::NonZeroU64::new(std::mem::size_of::<MapStageUniforms>() as u64);
+            self.uniform = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("map-stage-uniform"),
+                size: MAP_STAGE_UNIFORM_STRIDE * new_cap as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.uniform_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("map-stage-uniform-bg"),
+                layout: &self.uniform_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &self.uniform,
+                        offset: 0,
+                        size: uniform_size,
+                    }),
+                }],
+            });
+            self.uniform_capacity = new_cap;
+        }
     }
 
     /// Record every staged batch into an already-open `pass` (the
-    /// composed world pass or a viewmodel-space pass). `proj` is that
-    /// pass's projection — world `view_proj` for scene maps, the
-    /// viewmodel projection for first-person maps — and each batch's
-    /// MVP is `proj * stage.model`. The vertex buffer grows
-    /// geometrically in [`Self::prepare_stages`] and is rewritten per
-    /// batch; `&self` only because the pass already holds shared borrows.
+    /// composed world pass or a viewmodel-space pass). Each stage gets its own
+    /// non-overlapping vertex range and dynamic uniform slot so multiple
+    /// batches in one submission never overwrite one another on the queue.
     pub(in crate::renderer) fn record_stages(
         &self,
         device: &wgpu::Device,
@@ -949,23 +985,26 @@ impl MapStageGpu {
             .map(|(_, pipeline)| pipeline.clone())
             .expect("map-stage pipeline prepared before the pass");
         pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &self.uniform_bg, &[]);
-        for stage in stages {
+        let mut vert_offset: u64 = 0;
+        for (stage_idx, stage) in stages.iter().enumerate() {
             if stage.vertices.is_empty() {
                 continue;
             }
             let bytes = bytemuck::cast_slice(&stage.vertices);
+            let byte_len = bytes.len() as u64;
             assert!(
-                bytes.len() <= self.vertices.size() as usize,
+                vert_offset + byte_len <= self.vertices.size(),
                 "map-stage vertex capacity prepared before the pass"
             );
-            queue.write_buffer(&self.vertices, 0, bytes);
+            queue.write_buffer(&self.vertices, vert_offset, bytes);
             let mvp = mat4_mul(proj, &stage.model);
             let uniforms = MapStageUniforms {
                 mvp,
                 _pad: [[0.0; 4]; 3],
             };
-            queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniforms));
+            let uniform_offset = stage_idx as u64 * MAP_STAGE_UNIFORM_STRIDE;
+            queue.write_buffer(&self.uniform, uniform_offset, bytemuck::bytes_of(&uniforms));
+            pass.set_bind_group(0, &self.uniform_bg, &[uniform_offset as u32]);
             let tex_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("map-stage-tex-bg"),
                 layout: &self.tex_layout,
@@ -985,8 +1024,9 @@ impl MapStageGpu {
                 ],
             });
             pass.set_bind_group(1, &tex_bg, &[]);
-            pass.set_vertex_buffer(0, self.vertices.slice(..));
+            pass.set_vertex_buffer(0, self.vertices.slice(vert_offset..vert_offset + byte_len));
             pass.draw(0..stage.vertices.len() as u32, 0..1);
+            vert_offset += byte_len;
         }
     }
 }

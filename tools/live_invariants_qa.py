@@ -317,6 +317,8 @@ def run_qa(server_bin: pathlib.Path, seed: int, min_chunks: int, max_save_ms: fl
             chunks = 0
             non_empty_chunks = 0
             dark_open_sky = 0
+            update_attrs_pkts = 0
+            add_entity_pkts = 0
             sample_bugs: list[tuple] = []
             t_stream = time.monotonic()
             while time.monotonic() - t_stream < 5.0 and chunks < max(min_chunks, 25):
@@ -335,6 +337,13 @@ def run_qa(server_bin: pathlib.Path, seed: int, min_chunks: int, max_save_ms: fl
                 else:
                     if pid == 0x26:
                         send_pkt(sock, 0x18, data)
+                    elif pid == 0x0C:
+                        # Acknowledge ChunkBatchFinished so streaming keeps flowing.
+                        send_pkt(sock, 0x08, struct.pack(">f", 25.0))
+                    elif pid == 0x75:
+                        update_attrs_pkts += 1
+                    elif pid == 0x01:
+                        add_entity_pkts += 1
                     elif pid == 0x27:
                         cx, cz, sections, sm, esm, sarrs = decode_chunk(data)
                         sky_cur = 1 if bs_get(sm, 0) else 0
@@ -397,6 +406,7 @@ def run_qa(server_bin: pathlib.Path, seed: int, min_chunks: int, max_save_ms: fl
                 proc.wait()
 
         save_writes = sum(1 for line in err.splitlines() if "[save-trace] write total" in line)
+        map_colors_missing = any("map_colors_1211.json is missing" in line for line in err.splitlines())
         overlay_ok = (td / "world_overlay.bin").is_file()
         manifest_ok = (td / "world_snapshot_manifest.bin").is_file()
 
@@ -409,6 +419,12 @@ def run_qa(server_bin: pathlib.Path, seed: int, min_chunks: int, max_save_ms: fl
             failures.append("all received chunks were empty")
         if dark_open_sky > 0:
             failures.append(f"open-sky skylight defect: {dark_open_sky} dark cells (samples: {sample_bugs})")
+        if update_attrs_pkts == 0:
+            failures.append("server never sent UpdateAttributes (0x75) on join")
+        if add_entity_pkts > 220:
+            failures.append(f"mob spawn explosion on join: {add_entity_pkts} AddEntity packets (> 220)")
+        if map_colors_missing:
+            failures.append("server failed to locate assets/map_colors_1211.json outside repo CWD")
         if proc.returncode != 0:
             failures.append(f"non-zero SIGTERM exit code {proc.returncode}")
         if save_ms > max_save_ms:
@@ -422,8 +438,8 @@ def run_qa(server_bin: pathlib.Path, seed: int, min_chunks: int, max_save_ms: fl
         print(
             f"live_invariants_qa: {status} "
             f"(boot={boot_ms:.0f}ms, chunks={chunks}, non_empty={non_empty_chunks}, "
-            f"dark_open_sky={dark_open_sky}, save_exit={save_ms:.1f}ms, save_writes={save_writes}, "
-            f"durable={overlay_ok and manifest_ok})"
+            f"dark_open_sky={dark_open_sky}, attrs={update_attrs_pkts}, entities={add_entity_pkts}, "
+            f"save_exit={save_ms:.1f}ms, save_writes={save_writes}, durable={overlay_ok and manifest_ok})"
         )
         for f in failures:
             print(f"  FAIL: {f}", file=sys.stderr)

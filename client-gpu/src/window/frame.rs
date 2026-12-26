@@ -1279,6 +1279,16 @@ impl GpuApp {
             self.camera.position[2],
         );
         let light = (f32::from(block_light.max(sky_light)) / 15.0).clamp(0.2, 1.0);
+        active.renderer.set_fog_view_distance_blocks(Some(
+            f32::from(self.ui.settings.video.view_distance) * 16.0,
+        ));
+        let main_face_uvs = vm.held_item_name.as_deref().and_then(|name| {
+            viewmodel_held_is_block(name)
+                .then(|| staging::world_items::resolve_item_block_face_uvs(live, &active.renderer, name))
+                .flatten()
+                .map(GpuRenderer::held_face_uvs_from_directions)
+        });
+        active.renderer.set_viewmodel_face_uvs(true, main_face_uvs);
         active.renderer.set_viewmodel_extras(
             uv_rect,
             enchanted,
@@ -1327,10 +1337,124 @@ impl GpuApp {
                 .player_inventory
                 .get(&45)
                 .is_some_and(crate::live_session::item_stack_has_foil);
+        let offhand_face_uvs = offhand_name.as_deref().and_then(|name| {
+            viewmodel_held_is_block(name)
+                .then(|| staging::world_items::resolve_item_block_face_uvs(live, &active.renderer, name))
+                .flatten()
+                .map(GpuRenderer::held_face_uvs_from_directions)
+        });
+        active.renderer.set_viewmodel_face_uvs(false, offhand_face_uvs);
         active
             .renderer
             .set_offhand_viewmodel_extras(offhand_uv_rect, offhand_enchanted);
         active.renderer.set_offhand_viewmodel(offhand_vm);
+        // Unified world-space textured items: dropped item entities (`minecraft:item`),
+        // item frames (regular items & blocks), and third-person held items.
+        self.world_item_buffers.clear();
+        self.entity_render_cache.textured_item_eids.clear();
+        let daylight = crate::atmosphere::vanilla_daylight_weight(live.world.time_of_day.unsigned_abs());
+        for (&eid, sample) in &self.entity_render_cache.entity_interpolation {
+            let Some(tracked) = live.world.entities.get(&eid) else {
+                continue;
+            };
+            let spec = live.entity_rig(eid).cloned().unwrap_or_else(|| {
+                classify_entity_rig_or_fallback(
+                    u32::try_from(tracked.entity_type).unwrap_or(u32::MAX),
+                    entity_type_registry_name(tracked.entity_type),
+                )
+            });
+            let origin = [sample.position[0] as f32, sample.position[1] as f32, sample.position[2] as f32];
+            let light = entity_packed_light(live, eid, origin, live_entity_on_fire(live, eid));
+            // 1. Dropped item entity (`minecraft:item`, type 58)
+            if spec.entity_type_id == 58 {
+                if let Some(stack) = live.entity_metadata.get(&eid).and_then(|m| m.item_stack.as_ref()) {
+                    if stack.item_id > 0 {
+                        let name = crate::recipe_ingest::item_name_for_id(stack.item_id as u32);
+                        let is_block = viewmodel_held_is_block(&name);
+                        let age = sample.first_seen.map_or(0.0, |t| t.elapsed().as_secs_f32() * 20.0);
+                        let bob_off = dropped_item_bob_off(eid);
+                        let ipose = megu_client_mesh::entity_rig::dropped_item_pose(age, 0.0, bob_off);
+                        let layers = megu_client_mesh::entity_rig::dropped_item_layer_count(stack.count);
+                        let seed = megu_client_mesh::entity_rig::dropped_item_seed(stack.item_id);
+                        let mut emitted = false;
+                        for off in megu_client_mesh::entity_rig::dropped_item_layer_offsets(layers, seed) {
+                            let pos = [origin[0] + off[0], origin[1] + ipose.lift_y + off[1], origin[2] + off[2]];
+                            let xf = staging::world_items::dropped_item_transform(pos, ipose.spin_rad, is_block);
+                            if staging::world_items::append_world_item_visual(
+                                &mut self.world_item_buffers, live, &active.renderer, &self.item_icon_atlas,
+                                &name, &xf, light, daylight,
+                            ) {
+                                emitted = true;
+                            }
+                        }
+                        if emitted {
+                            self.entity_render_cache.textured_item_eids.insert(eid);
+                        }
+                    }
+                }
+                continue;
+            }
+            // 2. Item frame regular items & blocks
+            if spec.name == "minecraft:item_frame" || spec.name == "minecraft:glow_item_frame" {
+                if let Some(visual) = live.world.entity_visual_state(eid) {
+                    if let Some(frame) = visual.item_frame.filter(|f| f.map_id.is_none() && f.item_id > 0) {
+                        let name = crate::recipe_ingest::item_name_for_id(frame.item_id as u32);
+                        if crate::item_visuals_3d::builtin_entity_mesh(&name).is_none() {
+                            if let Some(normal) = item_frame_direction_normal(tracked.spawn_data) {
+                                let mut chain = crate::viewmodel_pass::HandTransformChain::new();
+                                chain.push(crate::viewmodel_pass::HandTransformOp::Translate(item_frame_anchor(normal, origin)));
+                                chain.push(crate::viewmodel_pass::HandTransformOp::RotateX(sample.pitch.to_radians()));
+                                chain.push(crate::viewmodel_pass::HandTransformOp::RotateY((180.0 - sample.body_yaw).to_radians()));
+                                chain.push(crate::viewmodel_pass::HandTransformOp::Translate([0.0, 0.0, if visual.invisible { 0.5 } else { 0.4375 }]));
+                                chain.push(crate::viewmodel_pass::HandTransformOp::RotateZ(frame.rotation as f32 * std::f32::consts::FRAC_PI_4));
+                                chain.push(crate::viewmodel_pass::HandTransformOp::Scale([0.5, 0.5, 0.5]));
+                                let frame_light = if spec.name == "minecraft:glow_item_frame" { (15, 15) } else { light };
+                                staging::world_items::append_world_item_visual(
+                                    &mut self.world_item_buffers, live, &active.renderer, &self.item_icon_atlas,
+                                    &name, &chain.compose(), frame_light, daylight,
+                                );
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            // 3. Third-person held regular items & blocks (non-builtin/entity)
+            if entity_passes_camera_gate(live, eid, self.camera_controller.mode != CameraMode::FirstPerson) {
+                if let Some(stack) = live.entity_equipment_stack(eid, EQUIPMENT_SLOT_MAIN_HAND) {
+                    if stack.item_id > 0 {
+                        let name = crate::recipe_ingest::item_name_for_id(stack.item_id as u32);
+                        if crate::item_visuals_3d::builtin_entity_mesh(&name).is_none() {
+                            let orient = megu_client_mesh::entity_rig::entity_rig_orientation(sample.body_yaw);
+                            let hand_local = [0.30, spec.height * 0.72, 0.16];
+                            let hand_pos = [
+                                origin[0] + orient[0][0] * hand_local[0] + orient[0][1] * hand_local[1] + orient[0][2] * hand_local[2],
+                                origin[1] + orient[1][0] * hand_local[0] + orient[1][1] * hand_local[1] + orient[1][2] * hand_local[2],
+                                origin[2] + orient[2][0] * hand_local[0] + orient[2][1] * hand_local[1] + orient[2][2] * hand_local[2],
+                            ];
+                            let is_block = viewmodel_held_is_block(&name);
+                            let scale = if is_block { 0.34 } else { 0.55 };
+                            let xf = crate::viewmodel_pass::HandTransform {
+                                basis: [
+                                    [orient[0][0] * scale, orient[0][1] * scale, orient[0][2] * scale],
+                                    [orient[1][0] * scale, orient[1][1] * scale, orient[1][2] * scale],
+                                    [orient[2][0] * scale, orient[2][1] * scale, orient[2][2] * scale],
+                                ],
+                                offset: hand_pos,
+                            };
+                            staging::world_items::append_world_item_visual(
+                                &mut self.world_item_buffers, live, &active.renderer, &self.item_icon_atlas,
+                                &name, &xf, light, daylight,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        active.renderer.stage_world_item_batches(
+            &self.world_item_buffers.item_icon_verts,
+            &self.world_item_buffers.block_atlas_verts,
+        );
         // Off-thread/priority-0 mesh payloads the session published
         // this poll ride the reconcile below — the renderer treats
         // them as authoritative until the world derives its own. The
@@ -1464,6 +1588,7 @@ impl GpuApp {
                     // A world/dimension reset invalidates every cached
                     // column: the section index behind them is gone.
                     self.lod_column_meshes.clear();
+                    self.lod_requested_columns.clear();
                 }
                 let loaded_full = live.active_full_detail_columns();
                 // Strict horizon boundary: LOD never draws inside the player's
@@ -1604,11 +1729,50 @@ impl GpuApp {
                 self.lod_last_camera_chunk = Some(cam_chunk);
                 self.lod_full_detail_epoch_seen = combined_epoch;
             }
+            // Forward `megu:lod_v1` `REQ1` streamer: proactively request missing
+            // horizon columns beyond `effective_full_radius` (nearest-first,
+            // bounded to 6/frame) so Distant Horizon populates ahead on new worlds.
+            let effective_full_r = i32::from(self.ui.settings.video.view_distance).min(
+                live.world
+                    .server_chunk_cache_radius
+                    .map_or(i32::MAX, i32::from),
+            );
+            let cfg = lod.config();
+            let max_req_r = cfg.coarse_lod_radius.min(effective_full_r + 24);
+            let mut sent = 0usize;
+            'lod_req: for ring in (effective_full_r + 1)..=max_req_r {
+                let res = if ring <= cfg.fine_lod_radius {
+                    megu_client_mesh::LOD_FINE as u8
+                } else {
+                    megu_client_mesh::LOD_COARSE as u8
+                };
+                for d in -ring..=ring {
+                    for (cx, cz) in [
+                        (cam_chunk.0 + d, cam_chunk.1 - ring),
+                        (cam_chunk.0 + d, cam_chunk.1 + ring),
+                        (cam_chunk.0 - ring, cam_chunk.1 + d),
+                        (cam_chunk.0 + ring, cam_chunk.1 + d),
+                    ] {
+                        if lod.contains(cx, cz) || self.lod_requested_columns.contains(&(cx, cz)) {
+                            continue;
+                        }
+                        if !live.request_lod_column(cx, cz, res) {
+                            break 'lod_req;
+                        }
+                        self.lod_requested_columns.insert((cx, cz));
+                        sent += 1;
+                        if sent >= 6 {
+                            break 'lod_req;
+                        }
+                    }
+                }
+            }
         } else if active.renderer.lod_index_count() > 0 {
             active.renderer.stage_lod_mesh(&[], &[]);
             self.lod_last_camera_chunk = None;
             self.lod_full_detail_epoch_seen = 0;
             self.lod_column_meshes.clear();
+            self.lod_requested_columns.clear();
             self.lod_mesh_pending = false;
         }
     }

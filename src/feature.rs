@@ -7141,10 +7141,9 @@ fn freg() -> &'static FReg {
     FREG.get_or_init(load_freg)
 }
 
-/// The pinned biome's weighted spawner list for one MobCategory (serialized name).
-pub(crate) fn spawners_for(biome: &str, category: &str) -> Option<&'static [SpawnerData]> {
-    freg().spawners.get(biome)?.get(category).map(Vec::as_slice)
-}
+/// Pinned biome spawner list and creature_spawn_probability.
+pub(crate) fn spawners_for(biome: &str, category: &str) -> Option<&'static [SpawnerData]> { freg().spawners.get(biome)?.get(category).map(Vec::as_slice) }
+pub(crate) fn spawn_probability_for(biome: &str) -> Option<f32> { freg().spawn_probability.get(biome).copied() }
 
 /// The pinned biome's spawn cost for an entity id, if the data declares one.
 pub(crate) fn spawn_cost_for(biome: &str, entity: &str) -> Option<SpawnCost> {

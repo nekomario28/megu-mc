@@ -1876,14 +1876,15 @@ fn official_composite_catalog(
             });
         out.insert(tex_key, image);
     }
-    for key in [
-        "misc/enchanted_glint_entity.png",
-        "misc/enchanted_glint_item.png",
-    ] {
-        out.entry(key.to_owned()).or_insert_with(|| {
-            procedural += 1;
-            procedural_texture(key)
-        });
+    for key in ["misc/enchanted_glint_entity.png", "misc/enchanted_glint_item.png"] {
+        out.entry(key.to_owned()).or_insert_with(|| { procedural += 1; procedural_texture(key) });
+    }
+    let font_key = "font/ascii.png";
+    if !out.contains_key(font_key) {
+        let img = atlas_extras.and_then(|ex| ex.texture(font_key))
+            .and_then(|im| TexturePixels::new(im.width, im.height, im.rgba.clone()))
+            .unwrap_or_else(|| { let fa = megu_ui::draw::FontAtlas::builtin(); let mut buf = vec![0u8; 128 * 128 * 4]; let copy = (fa.height as usize).min(48) * 128 * 4; if fa.width == 128 && fa.rgba.len() >= copy { buf[16 * 128 * 4..16 * 128 * 4 + copy].copy_from_slice(&fa.rgba[..copy]); } TexturePixels::new(128, 128, buf).unwrap_or_else(|| procedural_texture(font_key)) });
+        out.insert(font_key.to_owned(), img);
     }
     (out, procedural)
 }
@@ -3340,7 +3341,6 @@ mod tests {
         let (equipment, _) = trimmed_equipment();
         let trims = EntityArmorTrims::default();
         assert!(trims.is_empty());
-
         assert_eq!(atlas.stage_worn_armor_trims(&equipment, &trims), 0);
         assert_eq!(atlas.flush_armor_trims(), 0);
         let revision = atlas.revision();
@@ -3350,13 +3350,7 @@ mod tests {
             armor_trims: trims,
             ..EntityAppearanceQuery::default()
         });
-        assert!(
-            layers
-                .overlays
-                .iter()
-                .all(|layer| !is_armor_trim_overlay(layer.kind)),
-            "no trim facts, no trim draw"
-        );
+        assert!(layers.overlays.iter().all(|l| !is_armor_trim_overlay(l.kind)), "no trim facts, no trim draw");
         assert_eq!(atlas.revision(), revision, "the atlas was never touched");
         assert_eq!(atlas.materialized_armor_trims, 0);
     }

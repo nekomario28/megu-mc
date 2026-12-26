@@ -2718,16 +2718,7 @@ fn tick_environment_players(
                     broadcast_seen(c.eid, |_c| (0x58, p.clone()));
                 }
             }
-            // `Player.isInvulnerableTo` already answers for Creative and
-            // Spectator here: the sample stays fresh in every mode, the
-            // `fly_into_wall` damage arm does not fire for them.
-            elytra_wall_collision_tick(
-                c,
-                *c.dim.lock().unwrap_or_else(|e| e.into_inner()),
-                px,
-                py,
-                pz,
-            );
+            // `Player.isInvulnerableTo` handles Creative/Spectator.
             elytra_wall_collision_tick(
                 c,
                 *c.dim.lock().unwrap_or_else(|e| e.into_inner()),
@@ -2784,17 +2775,14 @@ fn tick_environment_players(
                 // drowning: 1.21.1 Entity.updateFluidOnEyes + LivingEntity.baseTick (!bubble_column)
                 let max_air = server_ticks(AIR_SUPPLY_GT) as i32;
                 let mut air = c.air.lock().unwrap_or_else(|e| e.into_inner());
+                let prev_air = *air;
                 if !submerged {
                     *air = (*air + 4).min(max_air);
                 } else if !can_breathe_underwater {
                     if *air > 0 {
-                        // respiration: air drains (lvl+1)x slower
                         let resp: i64 = {
                             let iv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
-                            enchant_level(
-                                &iv.get(&5i16).map(|v| v.2.clone()).unwrap_or_default(),
-                                30,
-                            )
+                            enchant_level(&iv.get(&5i16).map(|v| v.2.clone()).unwrap_or_default(), 30)
                         };
                         if resp == 0 || t.is_multiple_of((resp + 1) as u64) {
                             *air -= 1;
@@ -2803,13 +2791,20 @@ fn tick_environment_players(
                         && t.is_multiple_of(server_ticks(20))
                         && GR_DROWNING_DAMAGE.load(Ordering::Relaxed) != 0
                     {
+                        drop(air);
                         drop(h);
                         if live_env_damage(c, 2.0, "drown").is_some() {
                             lethal_damage_type = Some("drown");
                             dirty = true;
                         }
                         h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
+                        air = c.air.lock().unwrap_or_else(|e| e.into_inner());
                     }
+                }
+                let cur_air = *air;
+                drop(air);
+                if cur_air != prev_air {
+                    send_player_varint_meta(c, 1, i64::from(cur_air));
                 }
             }
             {
@@ -2913,10 +2908,10 @@ fn tick_environment_players(
                         })
                     };
                     let max_frozen = server_ticks(140);
-                    let frozen = {
-                        let mut timers =
-                            w1_frozen_ticks().lock().unwrap_or_else(|e| e.into_inner());
-                        if in_powder && !has_leather_armor {
+                    let (prev_frozen, frozen) = {
+                        let mut timers = w1_frozen_ticks().lock().unwrap_or_else(|e| e.into_inner());
+                        let prev = timers.get(&c.eid).copied().unwrap_or(0);
+                        let cur = if in_powder && !has_leather_armor {
                             let entry = timers.entry(c.eid).or_insert(0);
                             *entry = (*entry + 1).min(max_frozen);
                             *entry
@@ -2929,8 +2924,12 @@ fn tick_environment_players(
                             v
                         } else {
                             0
-                        }
+                        };
+                        (prev, cur)
                     };
+                    if frozen != prev_frozen {
+                        send_player_varint_meta(c, 7, frozen as i64);
+                    }
                     if !is_creative
                         && frozen >= max_frozen
                         && t.is_multiple_of(server_ticks(40))
@@ -2944,10 +2943,8 @@ fn tick_environment_players(
                         h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
                     }
                 }
-                // void: 4hp per 0.5s below y=-64, ignores armor (vanilla). This
-                // is the one environmental source `BYPASSES_INVULNERABILITY`
-                // names, so it reaches Creative and Spectator alike.
-                if py < -64.0 && t.is_multiple_of(server_ticks(10)) {
+                // void: 4hp per 0.5s below `dim.min_y() - 64` (vanilla -128 in Overworld).
+                if py < f64::from(player_dim.min_y() - 64) && t.is_multiple_of(server_ticks(10)) {
                     drop(h);
                     if live_env_damage(c, 4.0, "out_of_world").is_some() {
                         lethal_damage_type = Some("out_of_world");
@@ -2955,11 +2952,12 @@ fn tick_environment_players(
                     }
                     h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
                 }
-                // suffocation: solid block at head height, 1hp/0.5s (vanilla)
+                // suffocation: Vanilla `Entity.isInWall` (`isSuffocating` only;
+                // never triggers inside leaves, glass, ice, slabs, or fences).
                 if !is_creative
                     && t.is_multiple_of(server_ticks(10))
                     && head_st != u32::MAX
-                    && !mob_passable(head_st)
+                    && mob_cell_solid_dim(player_dim, px, py + 1.62, pz)
                 {
                     drop(h);
                     if live_env_damage(c, 1.0, "in_wall").is_some() {
@@ -2968,14 +2966,18 @@ fn tick_environment_players(
                     }
                     h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
                 }
-                // contact damage: cactus adjacent (1hp/0.5s), magma underfoot
-                // (1hp/0.5s, sneaking & frost walker safe, fire kind), berry bush inside
+                // contact damage: cactus AABB overlap, magma underfoot, berry bush
                 if !is_creative && t.is_multiple_of(server_ticks(10)) {
                     let near_cactus = t.is_multiple_of(server_ticks(20))
                         && [[1, 0], [-1, 0], [0, 1], [0, -1], [0, 0]].iter().any(|&[dx, dz]| {
-                            let st =
-                                block_at_loaded_dim(player_dim, bx + dx, by, bz + dz).unwrap_or(0);
-                            block_name_is(st, "minecraft:cactus")
+                            let (cx, cz) = (bx + dx, bz + dz);
+                            let st = block_at_loaded_dim(player_dim, cx, by, cz).unwrap_or(0);
+                            if !block_name_is(st, "minecraft:cactus") {
+                                return false;
+                            }
+                            let (min_x, max_x) = (f64::from(cx) + 0.0625, f64::from(cx) + 0.9375);
+                            let (min_z, max_z) = (f64::from(cz) + 0.0625, f64::from(cz) + 0.9375);
+                            (px + 0.305) > min_x && (px - 0.305) < max_x && (pz + 0.305) > min_z && (pz - 0.305) < max_z
                         });
                     if near_cactus {
                         drop(h);
@@ -2987,12 +2989,9 @@ fn tick_environment_players(
                     }
                     let has_frost_walker = {
                         let iv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
-                        iv.get(&8i16)
-                            .is_some_and(|v| enchant_level(&v.2, 14) > 0)
+                        iv.get(&8i16).is_some_and(|v| enchant_level(&v.2, 14) > 0)
                     };
-                    let underfoot_st =
-                        block_at_loaded_dim(player_dim, bx, (py - 0.5).floor() as i32, bz)
-                            .unwrap_or(0);
+                    let underfoot_st = block_at_loaded_dim(player_dim, bx, (py - 0.5).floor() as i32, bz).unwrap_or(0);
                     let on_magma = !fire_immune
                         && GR_FIRE_DAMAGE.load(Ordering::Relaxed) != 0
                         && !sneaking
@@ -3006,12 +3005,11 @@ fn tick_environment_players(
                         }
                         h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
                     }
-                    let bst = feet_st;
                     if t.is_multiple_of(server_ticks(20))
-                        && block_name_is(bst, "minecraft:sweet_berry_bush")
+                        && block_name_is(feet_st, "minecraft:sweet_berry_bush")
                     {
                         drop(h);
-                        if live_env_damage(c, 0.5, "sweet_berry_bush").is_some() {
+                        if live_env_damage(c, 1.0, "sweet_berry_bush").is_some() {
                             lethal_damage_type = Some("sweet_berry_bush");
                             dirty = true;
                         }
@@ -4815,14 +4813,10 @@ impl spawner::ChunkGenerationWorld for LiveChunkGenWorld {
             return false;
         };
         let below = block_at_dim(self.dim, pos.0, pos.1 - 1, pos.2);
-        let below_name = reg.name_of(below);
-        let below_path = block_path(below_name);
-        ((reg.in_tag(below, "minecraft:animals_spawnable_on")
+        let below_path = block_path(reg.name_of(below));
+        (reg.in_tag(below, "minecraft:animals_spawnable_on")
             || below_path == "grass_block"
             || below_path.ends_with("_grass_block"))
-            || (reg.side_solid(below, 1)
-                && !reg.in_tag(below, "minecraft:leaves")
-                && !below_name.ends_with("_leaves")))
             && live_spawn_clear(reg, self.dim, pos.0, pos.1, pos.2)
     }
 
@@ -4893,48 +4887,39 @@ fn live_chunkgen_visit(dim: DimId, cx: i32, cz: i32) -> bool {
 /// Split from the once-per-chunk gate so a test can pin the spawn mechanics
 /// separately from the visit tracking. Returns whether the pass executed.
 fn live_chunkgen_run(dim: DimId, cx: i32, cz: i32, probability: Option<f32>) -> bool {
-    if GR_MOB_SPAWNING.load(Ordering::Relaxed) != 1 {
+    if GR_MOB_SPAWNING.load(Ordering::Relaxed) != 1
+        || (probability.is_none() && mobs().lock().unwrap_or_else(|e| e.into_inner()).len() >= 180)
+    {
         return false;
     }
-    let anchor_x = cx * 16 + 8;
-    let anchor_z = cz * 16 + 8;
-    let biome_y = dim.min_y() + dim.height() - 1;
-    let biome =
-        worldgen::try_with_gen_dim(dim, |g| g.biome_name_at(anchor_x, biome_y, anchor_z))
-            .flatten()
-            .unwrap_or_else(|| "minecraft:plains".to_string());
-    let mut world = LiveChunkGenWorld {
-        dim,
-        added: 0,
-        herd: None,
+    let (anchor_x, anchor_z, biome_y) = (cx * 16 + 8, cz * 16 + 8, dim.min_y() + dim.height() - 1);
+    let biome = match worldgen::try_with_gen_dim(dim, |g| g.biome_name_at(anchor_x, biome_y, anchor_z)).flatten() {
+        Some(b) => b,
+        None if probability.is_none() => return false,
+        None => "minecraft:plains".to_string(),
     };
-    // Vanilla's spawnOriginalMobs uses the chunk's setDecorationSeed result.
-    let mut rng = generation_math::Lcg::new(chunk_decoration_seed(
-        WORLD_SEED.load(Ordering::Relaxed),
-        cx,
-        cz,
-    ));
+    let effective_prob = probability.or_else(|| feature::spawn_probability_for(&biome));
+    let mut world = LiveChunkGenWorld { dim, added: 0, herd: None };
+    let mut rng = generation_math::Lcg::new(chunk_decoration_seed(WORLD_SEED.load(Ordering::Relaxed), cx, cz));
     spawner::spawn_mobs_for_chunk_generation(
-        cx,
-        cz,
-        &biome,
-        probability,
+        cx, cz, &biome, effective_prob,
         |b, category| {
-            feature::spawners_for(b, category)
-                .unwrap_or_default()
-                .iter()
-                .map(|entry| spawner::CreatureSpawnerData {
-                    kind: entry.kind.clone(),
-                    min_count: entry.min_count,
-                    max_count: entry.max_count,
-                    weight: entry.weight,
-                })
-                .collect()
+            feature::spawners_for(b, category).unwrap_or_default().iter().map(|e| spawner::CreatureSpawnerData {
+                kind: e.kind.clone(), min_count: e.min_count, max_count: e.max_count, weight: e.weight,
+            }).collect()
         },
-        &mut world,
-        &mut rng,
+        &mut world, &mut rng,
     );
     true
+}
+fn send_player_varint_meta(c: &Client, index: u8, value: i64) {
+    let mut p = Vec::with_capacity(12);
+    write_varint(&mut p, i64::from(c.eid));
+    p.push(index);
+    write_varint(&mut p, 1);
+    write_varint(&mut p, value);
+    p.push(0xff);
+    if let Ok(mut sock) = c.sock.lock() { let _ = send_packet(&mut sock, 0x58, p); }
 }
 
 /// `WorldgenRandom.setDecorationSeed` for a chunk anchor: seed the worldgen
@@ -6844,7 +6829,7 @@ fn new_live_mob_profile(mob: &Mob) -> MobAiProfile {
             offset: 10 + (mob.eid as u64 % 50),
         }));
     }
-    if etype == 91 {
+    if etype_any(etype, &["skeleton", "stray", "bogged"]) {
         let Some(plan) = MobGoalPlan::for_entity(
             etype,
             MobGoalSettings {
@@ -13099,10 +13084,10 @@ fn commit_live_mob_dimension(
             prey,
         );
         if let Some(player) = target.filter(|p| result.attack_target == Some(p.client.eid)) {
-            if etype_is(m.etype, "skeleton") {
+            if etype_any(m.etype, &["skeleton", "stray", "bogged"]) {
                 live_skeleton_shoot(m, pos, player.pos);
             } else if result.ranged_attack.is_none()
-                && !etype_is(m.etype, "skeleton")
+                && !etype_any(m.etype, &["skeleton", "stray", "bogged"])
                 && !w1_hostile_ai_owns(m.etype)
                 && perception.is_some_and(|p| p.line_of_sight)
             {
@@ -13193,11 +13178,17 @@ fn commit_live_mob_dimension(
                 } else {
                     let dist = (ox - pos[0]).hypot(oz - pos[2]).max(1e-6);
                     let step = 0.14_f64.min(dist);
-                    let nx = pos[0] + (ox - pos[0]) / dist * step;
-                    let nz = pos[2] + (oz - pos[2]) / dist * step;
-                    let mut mp = m.pos.lock().unwrap_or_else(|e| e.into_inner());
-                    mp.0 = nx;
-                    mp.2 = nz;
+                    let (nx, nz) = (pos[0] + (ox - pos[0]) / dist * step, pos[2] + (oz - pos[2]) / dist * step);
+                    let (fbx, fby, fbz) = (nx.floor() as i32, pos[1].floor() as i32, nz.floor() as i32);
+                    if mob_passable(block_at_cached_dim(dim, fbx, fby, fbz)) && mob_passable(block_at_cached_dim(dim, fbx, fby + 1, fbz)) {
+                        let yaw = (-(ox - pos[0])).atan2(oz - pos[2]).to_degrees() as f32;
+                        let (ry, rp) = { let mut mp = m.pos.lock().unwrap_or_else(|e| e.into_inner()); mp.0 = nx; mp.2 = nz; mp.3 = yaw; (mp.3, mp.4) };
+                        let mut tp = Vec::with_capacity(32);
+                        write_varint(&mut tp, i64::from(m.eid));
+                        tp.extend_from_slice(&nx.to_be_bytes()); tp.extend_from_slice(&pos[1].to_be_bytes()); tp.extend_from_slice(&nz.to_be_bytes());
+                        tp.extend_from_slice(&[(ry * 256.0 / 360.0).floor() as i32 as u8, (rp * 256.0 / 360.0).floor() as i32 as u8, 1]);
+                        broadcast_seen_packet(m.eid, 0x70, &tp);
+                    }
                 }
             }
         }

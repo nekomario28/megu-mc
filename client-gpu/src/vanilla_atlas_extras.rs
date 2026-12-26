@@ -381,6 +381,7 @@ fn asset_key(name: &str) -> Option<&str> {
         || key.starts_with("gui/sprites/hud/")
         || key.starts_with("gui/sprites/toast/")
         || key == BREWING_SHEET
+        || key == "font/ascii.png"
         || EMPTY_SLOTS.iter().any(|(_, path)| *path == key);
     recognized.then_some(key)
 }

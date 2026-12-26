@@ -443,29 +443,20 @@ impl VersionAssetPaths {
         }
     }
 
-    /// The bundled pack: `assets/<name>_TAG.<ext>` for every file.
+    /// Bundled pack: checks CWD, `CARGO_MANIFEST_DIR`, and exe-relative `assets/`.
     fn default_pack() -> VersionAssetPaths {
-        let dir = Path::new("assets");
+        let mut roots = vec![PathBuf::from("assets"), Path::new(env!("CARGO_MANIFEST_DIR")).join("assets")];
+        if let Some(d) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
+            roots.push(d.join("assets"));
+            if let Some(p) = d.parent() { roots.extend([p.join("assets"), p.join("share/megu/assets")]); }
+        }
         let mut it = VERSION_ASSET_FILES.iter();
         let mut next = || {
-            let (stem, ext) = it
-                .next()
-                .expect("nine pack files")
-                .split_once('.')
-                .expect("version asset names carry one extension");
-            dir.join(format!("{stem}_{VERSION_ASSET_TAG}.{ext}"))
+            let (stem, ext) = it.next().expect("nine pack files").split_once('.').expect("ext");
+            let tagged = format!("{stem}_{VERSION_ASSET_TAG}.{ext}");
+            roots.iter().map(|r| r.join(&tagged)).find(|p| p.is_file()).unwrap_or_else(|| PathBuf::from("assets").join(tagged))
         };
-        VersionAssetPaths {
-            blocks: next(),
-            block_states: next(),
-            block_predicates: next(),
-            block_state_facts: next(),
-            mineshaft_support: next(),
-            multiface_support: next(),
-            template_solid: next(),
-            map_colors: next(),
-            block_entity_facts: next(),
-        }
+        VersionAssetPaths { blocks: next(), block_states: next(), block_predicates: next(), block_state_facts: next(), mineshaft_support: next(), multiface_support: next(), template_solid: next(), map_colors: next(), block_entity_facts: next() }
     }
 }
 

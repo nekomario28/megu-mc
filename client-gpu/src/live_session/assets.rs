@@ -651,6 +651,12 @@ impl LiveSession {
         }
     }
 
+    /// Resident asset metadata (`blockstates`, `models`, `placements`) once
+    /// the compiled asset bundle has landed.
+    pub fn atlas_meta(&self) -> Option<&CompiledAssetMeta> {
+        self.atlas_meta.as_ref()
+    }
+
     /// Consumes any pending atlas pixel payloads by uploading them through
     /// `renderer`, then drops the CPU copies so VRAM holds the sole copy of
     /// the atlas texels (RAM/VRAM role separation: no resident duplicate).

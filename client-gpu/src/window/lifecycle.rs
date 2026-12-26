@@ -380,6 +380,8 @@ impl GpuApp {
             lod_vertices_scratch: Vec::new(),
             lod_indices_scratch: Vec::new(),
             lod_column_meshes: BTreeMap::new(),
+            lod_requested_columns: std::collections::HashSet::new(),
+            world_item_buffers: staging::world_items::WorldItemStageBuffers::default(),
             lod_mesh_pending: false,
         };
         for message in startup_status {

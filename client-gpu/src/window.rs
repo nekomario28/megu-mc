@@ -841,6 +841,10 @@ pub struct GpuApp {
     /// re-meshes the columns whose summary revision or tier moved, so a chunk
     /// crossing never decodes and re-emits the whole ring in one frame.
     lod_column_meshes: BTreeMap<(i32, i32), CachedLodColumn>,
+    /// Columns already requested from the server via `megu:lod_v1` `REQ1`.
+    lod_requested_columns: std::collections::HashSet<(i32, i32)>,
+    /// Reusable unified world-item batches (drops, item frames, 3rd-person held items).
+    world_item_buffers: staging::world_items::WorldItemStageBuffers,
     /// `true` while columns still await a (re)mesh after the per-frame budget
     /// ran out — the next frame continues the batch.
     lod_mesh_pending: bool,

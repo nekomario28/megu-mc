@@ -143,6 +143,9 @@ fn safe_data_relative(path: &str) -> Option<&str> {
 }
 
 fn usable_vanilla_jar(path: &Path) -> Option<(PathBuf, VanillaJarDataFallback)> {
+    if !path.is_file() {
+        return None;
+    }
     match VanillaJarDataFallback::load_from_jar(path) {
         Ok(data) if data.has_required_vanilla_markers() => Some((path.to_path_buf(), data)),
         Ok(_) => {

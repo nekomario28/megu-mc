@@ -1080,3 +1080,334 @@ fn offscreen_lod_horizon_voxy_quality() {
         meta.adapter.as_str(),
     );
 }
+
+// ---------------------------------------------------------------------------
+// Scene 8: Unified world-space textured items (3D dropped multi-face block
+// cube + flat alpha-cutout item card) alongside a first-person multi-face
+// held block sampling the real `block-atlas` per face.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn offscreen_world_items_and_multiface_hand() {
+    use megu_client_gpu::renderer::{FirstPersonViewmodel, MapStageVertex};
+    use megu_client_mesh::atlas::{PackedAtlas, SpritePlacement};
+    use std::collections::BTreeMap;
+
+    let Some(ctx) = gpu_device_for_test(RenderBackendPreference::Auto) else {
+        return;
+    };
+    let mut renderer = GpuRenderer::new(ctx, OFFSCREEN_FORMAT);
+
+    // 32x32 2x2 synthetic block atlas:
+    //   (0,0) = bright grass green top
+    //   (16,0) = earthy brown side
+    //   (0,16) = warm gold front (crafting table / furnace style)
+    //   (16,16) = stone gray bottom
+    let mut rgba = vec![0u8; 32 * 32 * 4];
+    let fill_tile = |buf: &mut [u8], tx: usize, ty: usize, col: [u8; 4]| {
+        for y in 0..16 {
+            for x in 0..16 {
+                let idx = ((ty + y) * 32 + (tx + x)) * 4;
+                buf[idx..idx + 4].copy_from_slice(&col);
+            }
+        }
+    };
+    fill_tile(&mut rgba, 0, 0, [70, 210, 60, 255]);
+    fill_tile(&mut rgba, 16, 0, [185, 115, 55, 255]);
+    fill_tile(&mut rgba, 0, 16, [235, 185, 45, 255]);
+    fill_tile(&mut rgba, 16, 16, [135, 140, 150, 255]);
+    let mut placements = BTreeMap::new();
+    placements.insert("minecraft:block/top".to_owned(), SpritePlacement { x: 0, y: 0, width: 16, height: 16 });
+    placements.insert("minecraft:block/side".to_owned(), SpritePlacement { x: 16, y: 0, width: 16, height: 16 });
+    placements.insert("minecraft:block/front".to_owned(), SpritePlacement { x: 0, y: 16, width: 16, height: 16 });
+    placements.insert("minecraft:block/bottom".to_owned(), SpritePlacement { x: 16, y: 16, width: 16, height: 16 });
+    let block_atlas = PackedAtlas {
+        width: 32,
+        height: 32,
+        padding: 0,
+        mip_levels: 0,
+        rgba,
+        placements,
+    };
+    renderer
+        .upload_block_atlas(&block_atlas, &[])
+        .expect("upload synthetic block atlas");
+
+    // Synthetic item icon atlas with a crisp cyan diamond blade surrounded by
+    // fully transparent pixels (verifying alpha-cutout discard in MAP_STAGE_WGSL).
+    let mut icon_builder = ItemIconAtlasBuilder::new();
+    let mut sword_px = vec![0u8; 16 * 16 * 4];
+    for i in 2..14 {
+        for off in 0..3 {
+            let x = (i + off).min(15);
+            let y = 15 - i;
+            let idx = (y * 16 + x) * 4;
+            sword_px[idx..idx + 4].copy_from_slice(&[55, 225, 245, 255]);
+        }
+    }
+    assert!(icon_builder.add("minecraft:diamond_sword", 16, 16, &sword_px));
+    let icon_atlas = icon_builder.finish();
+    let sword_uv = icon_atlas.uv("minecraft:diamond_sword").expect("sword uv");
+    renderer.upload_item_icon_atlas(&icon_atlas);
+
+    let dir_uvs = renderer
+        .resolve_block_face_uvs([
+            Some("minecraft:block/bottom"),
+            Some("minecraft:block/top"),
+            Some("minecraft:block/front"),
+            Some("minecraft:block/side"),
+            Some("minecraft:block/side"),
+            Some("minecraft:block/front"),
+        ])
+        .expect("resolve 6-face block atlas UVs");
+    renderer.set_viewmodel_face_uvs(true, Some(GpuRenderer::held_face_uvs_from_directions(dir_uvs)));
+    renderer.set_first_person_viewmodel(FirstPersonViewmodel {
+        visible: true,
+        held_item_name: Some("minecraft:grass_block".to_owned()),
+        held_color_rgb: [1.0, 1.0, 1.0],
+        is_block: true,
+        ..FirstPersonViewmodel::default()
+    });
+
+    // Stage one 3D multi-face dropped block cube + one alpha-cutout world sword card
+    // in front of the camera (yaw=180 looks down -Z).
+    let mut block_verts: Vec<MapStageVertex> = Vec::new();
+    let push_quad = |out: &mut Vec<MapStageVertex>, p: [[f32; 3]; 4], uv: [f32; 4], shade: f32| {
+        let c = [shade, shade, shade, 1.0];
+        let uvs = [[uv[0], uv[1]], [uv[2], uv[1]], [uv[2], uv[3]], [uv[0], uv[3]]];
+        for i in [0, 1, 2, 0, 2, 3] {
+            out.push(MapStageVertex { position: p[i], uv: uvs[i], color: c });
+        }
+    };
+    let top_uv = dir_uvs[1];
+    let front_uv = dir_uvs[2];
+    let side_uv = dir_uvs[3];
+    // Cube centered near (-0.75, -0.05, -2.5)
+    let (cx, cy, cz, h) = (-0.75_f32, -0.05_f32, -2.5_f32, 0.42_f32);
+    push_quad(
+        &mut block_verts,
+        [
+            [cx - h, cy + h, cz - h],
+            [cx + h, cy + h, cz - h],
+            [cx + h, cy + h, cz + h],
+            [cx - h, cy + h, cz + h],
+        ],
+        top_uv,
+        1.0,
+    );
+    push_quad(
+        &mut block_verts,
+        [
+            [cx - h, cy + h, cz + h],
+            [cx + h, cy + h, cz + h],
+            [cx + h, cy - h, cz + h],
+            [cx - h, cy - h, cz + h],
+        ],
+        front_uv,
+        0.85,
+    );
+    push_quad(
+        &mut block_verts,
+        [
+            [cx + h, cy + h, cz + h],
+            [cx + h, cy + h, cz - h],
+            [cx + h, cy - h, cz - h],
+            [cx + h, cy - h, cz + h],
+        ],
+        side_uv,
+        0.72,
+    );
+
+    let mut item_verts: Vec<MapStageVertex> = Vec::new();
+    let (ix, iy, iz, ih) = (0.35_f32, 0.05_f32, -2.2_f32, 0.58_f32);
+    push_quad(
+        &mut item_verts,
+        [
+            [ix - ih, iy + ih, iz],
+            [ix + ih, iy + ih, iz],
+            [ix + ih, iy - ih, iz],
+            [ix - ih, iy - ih, iz],
+        ],
+        sword_uv,
+        1.0,
+    );
+    renderer.stage_world_item_batches(&item_verts, &block_verts);
+
+    let camera = Camera {
+        position: [0.0, 0.85, 0.35],
+        yaw_deg: 0.0,
+        pitch_deg: -20.0,
+        far: 128.0,
+        ..Camera::default()
+    };
+    let (px, meta) = capture_rgba(&mut renderer, FRAME_W, FRAME_H, &camera);
+
+    let mut green_px = 0usize;
+    let mut gold_brown_px = 0usize;
+    let mut cyan_sword_px = 0usize;
+    for p in px.chunks_exact(4) {
+        let (r, g, b) = (p[0], p[1], p[2]);
+        if g > r.saturating_add(40) && g > b.saturating_add(40) {
+            green_px += 1;
+        } else if r > 120 && g > 70 && b < 85 && r > b.saturating_add(45) {
+            gold_brown_px += 1;
+        } else if g > 160 && b > 175 && r < 110 {
+            cyan_sword_px += 1;
+        }
+    }
+    assert!(
+        green_px >= 500 && gold_brown_px >= 1_500 && cyan_sword_px >= 600,
+        "Scene 8 must show distinct multi-face green top ({green_px}), gold/brown sides ({gold_brown_px}), and cyan cutout sword ({cyan_sword_px})"
+    );
+
+    write_scene_artifacts(
+        "offscreen_world_items_and_multiface_hand",
+        FRAME_W,
+        FRAME_H,
+        &px,
+        &[
+            ("green_px", green_px as f64),
+            ("gold_brown_px", gold_brown_px as f64),
+            ("cyan_sword_px", cyan_sword_px as f64),
+        ],
+        meta.adapter.as_str(),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Scene 9: Oriented single + double Chest BERs and a standing oak Sign BER
+// rendering real `font/ascii.png` glyphs packed into the entity atlas.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn offscreen_ber_chests_and_sign_text() {
+    use megu_client_gpu::entity_appearance::RuntimeEntityAppearanceAtlas;
+    use megu_client_gpu::renderer::BerMaterialSlot;
+    use megu_client_gpu::vanilla_atlas_extras::VanillaAtlasExtras;
+    use megu_client_gpu::vanilla_jar::load_vanilla_entity_atlas_from_jar_bytes;
+    use megu_client_gpu::vanilla_official_extras::VanillaOfficialExtras;
+    use megu_client_mesh::ber_instancing::{
+        build_extended_ber_mesh, build_sign_ber_mesh_with_glyphs, BerChestKind, BerDyeColor,
+        VanillaBerExtendedKind, VanillaBerExtendedState, VanillaBerFacing,
+    };
+
+    let Some(ctx) = gpu_device_for_test(RenderBackendPreference::Auto) else {
+        return;
+    };
+    let mut renderer = GpuRenderer::new(ctx, OFFSCREEN_FORMAT);
+
+    // Pack builtin `font/ascii.png` into the entity appearance atlas via the
+    // real production path (`VanillaAtlasExtras::fallback` -> `RuntimeEntityAppearanceAtlas`).
+    let base = load_vanilla_entity_atlas_from_jar_bytes(&[], &[]);
+    let extras = VanillaOfficialExtras::default();
+    let atlas_extras = VanillaAtlasExtras::fallback();
+    let appearance =
+        RuntimeEntityAppearanceAtlas::new_with_atlas_extras(&base, &extras, Some(&atlas_extras));
+    let font_uv = appearance
+        .texture_uv("font/ascii.png")
+        .expect("font/ascii.png must always be packed into RuntimeEntityAppearanceAtlas");
+    renderer.upload_entity_texture_atlas(appearance.atlas());
+
+    // Build an oriented open double chest, an oriented closed single chest, and
+    // a standing sign with bold high-contrast text rendered via `font/ascii.png`.
+    let double_chest = build_extended_ber_mesh(
+        VanillaBerExtendedKind::Chest,
+        VanillaBerExtendedState::Chest {
+            lid_open: 0.65,
+            double: true,
+            facing: VanillaBerFacing::South,
+            chest: BerChestKind::Normal,
+        },
+    );
+    let single_chest = build_extended_ber_mesh(
+        VanillaBerExtendedKind::Chest,
+        VanillaBerExtendedState::Chest {
+            lid_open: 0.0,
+            double: false,
+            facing: VanillaBerFacing::West,
+            chest: BerChestKind::Ender,
+        },
+    );
+    let sign_mesh = build_sign_ber_mesh_with_glyphs(
+        false,
+        false,
+        false,
+        false,
+        0.0,
+        BerDyeColor::Black,
+        &["MEGU", "1.21.1", "HELLO", "SIGN"],
+        &[],
+    );
+    assert!(
+        double_chest.quads.len() > 6 && sign_mesh.quads.len() > 10,
+        "double chest and glyph sign meshes must carry full multi-part geometry"
+    );
+
+    // Map only the SignText glyph material slot (`BerDyeColor::Black.tint_index()`)
+    // to `font/ascii.png`, leaving the oak board (30) and post (32) unpainted wood.
+    let sign_glyph_mat = u16::try_from(BerDyeColor::Black.tint_index()).unwrap();
+    let sign_slots = [BerMaterialSlot {
+        material: sign_glyph_mat,
+        uv_rect: Some(font_uv),
+        tint: Some([0.08, 0.08, 0.08]),
+    }];
+
+    renderer.set_entity_and_ber_meshes_textured(
+        vec![
+            (&double_chest, [-2.2, 0.0, -3.2], [0.76, 0.56, 0.30], None, Some((15, 15)), None),
+            (&single_chest, [1.4, 0.0, -3.0], [0.22, 0.34, 0.38], None, Some((15, 15)), None),
+            (
+                &sign_mesh,
+                [-0.1, 0.0, -2.0],
+                [0.84, 0.72, 0.52],
+                None,
+                Some((15, 15)),
+                Some(sign_slots.as_slice()),
+            ),
+        ],
+        |_, _, _| (15, 15),
+    );
+
+    let camera = Camera {
+        position: [0.0, 1.05, 0.6],
+        yaw_deg: 0.0,
+        pitch_deg: -10.0,
+        far: 128.0,
+        ..Camera::default()
+    };
+    let (px, meta) = capture_rgba(&mut renderer, FRAME_W, FRAME_H, &camera);
+
+    let mut wood_px = 0usize;
+    let mut ender_teal_px = 0usize;
+    let mut dark_glyph_px = 0usize;
+    for y in (FRAME_H / 4)..(FRAME_H * 3 / 4) {
+        for x in (FRAME_W / 6)..(FRAME_W * 5 / 6) {
+            let idx = ((y * FRAME_W + x) * 4) as usize;
+            let (r, g, b) = (px[idx], px[idx + 1], px[idx + 2]);
+            if r > 110 && g > 75 && b < 110 && r > b.saturating_add(25) {
+                wood_px += 1;
+            } else if b > r.saturating_add(12) && g > r.saturating_add(10) && r < 95 && b < 140 {
+                ender_teal_px += 1;
+            } else if r < 65 && g < 65 && b < 65 {
+                dark_glyph_px += 1;
+            }
+        }
+    }
+    assert!(
+        wood_px >= 4_000 && ender_teal_px >= 600 && dark_glyph_px >= 80,
+        "Scene 9 must render double chest + oak sign ({wood_px}), ender chest ({ender_teal_px}), and crisp dark sign text ({dark_glyph_px})"
+    );
+
+    write_scene_artifacts(
+        "offscreen_ber_chests_and_sign_text",
+        FRAME_W,
+        FRAME_H,
+        &px,
+        &[
+            ("wood_px", wood_px as f64),
+            ("ender_teal_px", ender_teal_px as f64),
+            ("dark_glyph_px", dark_glyph_px as f64),
+        ],
+        meta.adapter.as_str(),
+    );
+}

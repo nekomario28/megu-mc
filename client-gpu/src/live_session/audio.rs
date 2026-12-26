@@ -469,6 +469,46 @@ impl LiveSession {
             .emit_footstep_or_landing(pos, surface, landing_speed, tick);
     }
 
+    /// Vanilla `MultiPlayerGameMode.continueDestroyBlock` 4-tick mining hit
+    /// sound: resolves the block's data-driven `hit_sound` group.
+    pub(in crate::live_session) fn play_block_hit_sound(&mut self, pos: [i32; 3]) {
+        let hit = self
+            .world
+            .get_block_state(pos[0], pos[1], pos[2])
+            .and_then(|state| state_block_name(&self.world, self.mod_registry.as_ref(), state))
+            .and_then(block_sound_group_fact)
+            .filter(|group| group.hit_sound != "intentionally_empty")
+            .map(|group| {
+                (
+                    format!("minecraft:{}", group.hit_sound),
+                    (group.volume + 1.0) * 0.125,
+                    group.pitch * 0.5,
+                )
+            });
+        if let Some((sound, volume, pitch)) = hit {
+            self.emit_effect_sound(
+                &sound,
+                4, // SoundSource.BLOCKS
+                volume,
+                pitch,
+                [pos[0] as f32 + 0.5, pos[1] as f32 + 0.5, pos[2] as f32 + 0.5],
+            );
+        }
+    }
+
+    /// Vanilla `LivingEntity.triggerItemUseEffects` periodic eating/drinking cue.
+    pub(in crate::live_session) fn play_item_use_effect_sound(&mut self, drink: bool) {
+        let pos = self.pose.map_or([0.0f32; 3], |p| [p.feet[0] as f32, p.feet[1] as f32 + 1.2, p.feet[2] as f32]);
+        let sound = if drink {
+            "minecraft:entity.generic.drink"
+        } else {
+            "minecraft:entity.generic.eat"
+        };
+        let pitch = 0.9 + ((self.ambience_rng & 0x1f) as f32 / 31.0) * 0.2;
+        self.ambience_rng = self.ambience_rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+        self.emit_effect_sound(sound, 7, 0.5, pitch, pos);
+    }
+
     /// Brief crisp sparks on an ore strike, shield block, crit or arrow
     /// flyby. Silent while the preset is `Off`.
     pub fn on_impact_sparks(&mut self, pos: [f32; 3], normal: [f32; 3], material: ImpactMaterial) {

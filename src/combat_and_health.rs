@@ -10897,74 +10897,53 @@ fn synced_equip_attrs() -> &'static Mutex<SyncedEquipAttrs> {
 /// The two caches are read one after the other, never nested: `attr_of` reads
 /// `attrs()` before `equip_attrs()`, and this keeps that order.
 fn sync_equip_attribute_rows(c: &Client) {
-    let current: Vec<(i32, Vec<EquipAttributeModifier>)> = lk(equip_attrs())
+    let mut current: Vec<(i32, Vec<EquipAttributeModifier>)> = lk(equip_attrs())
         .get(&c.name)
-        .map(|layer| {
-            let mut rows: Vec<(i32, Vec<EquipAttributeModifier>)> = layer
-                .enchantment
-                .iter()
-                .map(|(id, modifiers)| (*id, modifiers.clone()))
-                .collect();
-            rows.sort_by_key(|(id, _)| *id);
-            rows
-        })
+        .map(|l| l.enchantment.iter().map(|(id, m)| (*id, m.clone())).collect())
         .unwrap_or_default();
-    let previous: Vec<(i32, Vec<EquipAttributeModifier>)> = {
-        let mut published = lk(synced_equip_attrs());
-        let previous = published.get(&c.eid).cloned().unwrap_or_default();
-        if previous == current {
-            return;
+    if let Some(speed_id) = attr_key_id(ATTR_ATTACK_SPEED_NAME).map(|id| id as i32) {
+        let held_slot = *c.held.lock().unwrap_or_else(|e| e.into_inner());
+        let held_item = c.inv.lock().unwrap_or_else(|e| e.into_inner())
+            .get(&held_player_menu_slot(held_slot)).map(|v| v.0).unwrap_or(0);
+        let delta = melee_attack_speed(c, held_item) - BASE_ATTACK_SPEED;
+        if delta.abs() > 1e-6 {
+            let m = EquipAttributeModifier { id: "minecraft:base_attack_speed".into(), amount: delta, operation: ItemAttrOp::AddValue };
+            if let Some((_, mods)) = current.iter_mut().find(|(id, _)| *id == speed_id) { mods.push(m); } else { current.push((speed_id, vec![m])); }
         }
+    }
+    current.sort_by_key(|(id, _)| *id);
+    let previous = {
+        let mut published = lk(synced_equip_attrs());
+        let prev = published.get(&c.eid).cloned().unwrap_or_default();
+        if prev == current { return; }
         published.insert(c.eid, current.clone());
-        previous
+        prev
     };
     let key = format!("p:{}", c.name);
-    let mut ids: Vec<i32> = current
-        .iter()
-        .chain(previous.iter())
-        .map(|(id, _)| *id)
-        .collect();
+    let mut ids: Vec<i32> = current.iter().chain(previous.iter()).map(|(id, _)| *id).collect();
     ids.sort_unstable();
     ids.dedup();
-    let mut rows: Vec<(i64, f64, Vec<EquipAttributeModifier>)> = Vec::with_capacity(ids.len());
-    for id in ids {
-        // An extension attribute has no protocol id, so it stays server-side.
-        if i64::from(id) >= ATTR_DYNAMIC_BASE {
-            continue;
-        }
-        let Some(name) = attr_key_name(i64::from(id)) else {
-            continue;
-        };
+    let rows: Vec<(i64, f64, Vec<EquipAttributeModifier>)> = ids.into_iter().filter_map(|id| {
+        if i64::from(id) >= ATTR_DYNAMIC_BASE { return None; }
+        let name = attr_key_name(i64::from(id))?;
         let base = attr_base_value(&key, name.trim_start_matches("minecraft:"));
-        let modifiers = current
-            .iter()
-            .find(|(current_id, _)| *current_id == id)
-            .map(|(_, modifiers)| modifiers.clone())
-            .unwrap_or_default();
-        rows.push((i64::from(id), base, modifiers));
-    }
-    if rows.is_empty() {
-        return;
-    }
-    let packet = attrs_pkt_rows(c.eid, &rows);
-    if let Ok(mut sock) = c.sock.lock() {
-        let _ = send_packet(&mut sock, 0x75, packet);
+        let mods = current.iter().find(|(cid, _)| *cid == id).map(|(_, m)| m.clone()).unwrap_or_default();
+        Some((i64::from(id), base, mods))
+    }).collect();
+    if !rows.is_empty() {
+        let packet = attrs_pkt_rows(c.eid, &rows);
+        if let Ok(mut sock) = c.sock.lock() { let _ = send_packet(&mut sock, 0x75, packet); }
     }
 }
 
-// send a client's full attribute set to themselves (join/set paths)
 fn send_attrs(c: &Arc<Client>) {
-    let m = lk(attrs())
-        .get(&format!("p:{}", c.name))
-        .cloned()
-        .unwrap_or_default();
-    if m.is_empty() {
-        return;
+    let mut m = lk(attrs()).get(&format!("p:{}", c.name)).cloned().unwrap_or_default();
+    for (k, v) in [("generic.attack_speed", BASE_ATTACK_SPEED), ("generic.movement_speed", 0.1), ("generic.max_health", 20.0), ("generic.armor", 0.0)] {
+        m.entry(k.to_string()).or_insert(v);
     }
     let p = attrs_pkt(c.eid, &m);
-    if let Ok(mut w) = c.sock.lock() {
-        let _ = send_packet(&mut w, 0x75, p);
-    }
+    if let Ok(mut w) = c.sock.lock() { let _ = send_packet(&mut w, 0x75, p); }
+    sync_equip_attribute_rows(c);
 }
 
 #[cfg(test)]

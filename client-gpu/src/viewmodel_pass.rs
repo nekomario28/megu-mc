@@ -806,6 +806,8 @@ pub struct FirstPersonViewmodelPass {
     surface_view: wgpu::TextureView,
     arm_skin_texture: wgpu::Texture,
     arm_skin_bind_group: wgpu::BindGroup,
+    block_atlas_bind_group: Option<(wgpu::TextureView, wgpu::BindGroup)>,
+    pending_face_uvs: Option<HeldFaceUvs>,
     glint_texture: wgpu::Texture,
     glint_view: wgpu::TextureView,
     sampler: wgpu::Sampler,
@@ -1000,6 +1002,8 @@ impl FirstPersonViewmodelPass {
             surface_view,
             arm_skin_texture,
             arm_skin_bind_group,
+            block_atlas_bind_group: None,
+            pending_face_uvs: None,
             glint_texture,
             glint_view,
             sampler,
@@ -1049,13 +1053,15 @@ impl FirstPersonViewmodelPass {
         // defaults.
         offhand.glint_speed = self.glint_speed;
         offhand.glint_strength = self.glint_strength;
-        // Each hand keeps its own model index: the two passes never share a
-        // mutable borrow, and a per-hand cache costs at most one archive read
-        // per item the offhand actually draws.
         offhand.use_glint_from(device, self);
         offhand.use_arm_skin_from(device, self);
+        if let Some((view, _)) = &self.block_atlas_bind_group { offhand.set_block_atlas_view(device, view); }
         offhand
     }
+    pub fn set_block_atlas_view(&mut self, device: &wgpu::Device, view: &wgpu::TextureView) {
+        self.block_atlas_bind_group = Some((view.clone(), make_bind_group(device, &self.bind_group_layout, &self.uniform_buffer, view, &self.sampler, &self.glint_view, &self.glint_sampler)));
+    }
+    pub fn set_pending_face_uvs(&mut self, face_uvs: Option<HeldFaceUvs>) { self.pending_face_uvs = face_uvs; }
 
     /// Arm structure this pass draws.
     pub const fn arm_model(&self) -> ArmModel {
@@ -1274,57 +1280,29 @@ impl FirstPersonViewmodelPass {
             &mut self.vertices,
             &mut self.indices,
         );
+        let resolved_face_uvs = self.pending_face_uvs.filter(|_| self.block_atlas_bind_group.is_some());
+        let use_block_atlas = builtin.is_none() && resolved_face_uvs.is_some();
         let Some(info) = builtin.or_else(|| {
-            // IR-3: the live pass still resolves no per-face block UVs — the
-            // `HeldItemModel` wire carries only the uniform sprite rect, so
-            // `HeldFaceUvs::UNIFORM` (the documented legacy mapping) is the
-            // resolved value for the asset-free builder, which owns the
-            // face-UV path for callers that do have the atlas lookup.
-            if !offhand && held_model.is_none() && self.arm_model == ArmModel::Wide {
-                build_viewmodel_geometry_with_face_uvs(
-                    vm,
-                    aspect,
-                    Some(&HeldFaceUvs::UNIFORM),
-                    time_secs,
-                    &mut self.vertices,
-                    &mut self.indices,
-                )
+            if !offhand && held_model.is_none() && self.arm_model == ArmModel::Wide && !use_block_atlas {
+                build_viewmodel_geometry_with_face_uvs(vm, aspect, Some(&HeldFaceUvs::UNIFORM), time_secs, &mut self.vertices, &mut self.indices)
             } else {
-                build_hand_geometry(
-                    vm,
-                    aspect,
-                    time_secs,
-                    &mut self.vertices,
-                    &mut self.indices,
-                    offhand,
-                    self.arm_model,
-                    held_model.as_deref(),
-                    None,
-                )
+                build_hand_geometry(vm, aspect, time_secs, &mut self.vertices, &mut self.indices, offhand, self.arm_model, held_model.as_deref(), resolved_face_uvs.as_ref())
             }
         }) else {
             return false;
         };
         let bare_arm = info.kind == ViewmodelGeometryKind::BareArm;
         self.upload_pending_fallbacks(queue, bare_arm);
-        queue.write_buffer(
-            &self.vertex_buffer,
-            0,
-            bytemuck::cast_slice(&self.vertices[..info.vertex_count]),
-        );
+        queue.write_buffer(&self.vertex_buffer, 0, bytemuck::cast_slice(&self.vertices[..info.vertex_count]));
         let index_write_count = info.index_count + (info.index_count & 1);
-        queue.write_buffer(
-            &self.index_buffer,
-            0,
-            bytemuck::cast_slice(&self.indices[..index_write_count]),
-        );
+        queue.write_buffer(&self.index_buffer, 0, bytemuck::cast_slice(&self.indices[..index_write_count]));
         let uniforms = make_uniforms(
             aspect,
             light_rgb,
-            uv_rect.filter(|_| !bare_arm),
+            if use_block_atlas { None } else { uv_rect.filter(|_| !bare_arm) },
             held_item_glint_enabled(enchanted && !bare_arm, held_model.as_deref()),
             time_secs,
-            bare_arm || self.surface_loaded,
+            bare_arm || use_block_atlas || self.surface_loaded,
             !bare_arm && self.glint_loaded,
             (self.glint_speed, self.glint_strength),
         );
@@ -1355,6 +1333,8 @@ impl FirstPersonViewmodelPass {
         pass.set_pipeline(&self.pipeline);
         let bind_group = if bare_arm {
             &self.arm_skin_bind_group
+        } else if use_block_atlas {
+            self.block_atlas_bind_group.as_ref().map(|(_, bg)| bg).unwrap_or(&self.surface_bind_group)
         } else {
             &self.surface_bind_group
         };
@@ -1548,8 +1528,8 @@ fn item_predicate_value(vm: &FirstPersonViewmodel, predicate: &str) -> Option<f3
             }
             _ => Some(0.0),
         },
-        // `custom_model_data`, `time` (clock), `compass`, `charged` and
-        // `firework` read stack components the held-item mirror does not carry.
+        "blocking" => Some(if vm.using_kind == FirstPersonUseKind::ShieldBlock { 1.0 } else { 0.0 }),
+        "throwing" => Some(if vm.using_kind == FirstPersonUseKind::TridentThrow { 1.0 } else { 0.0 }),
         _ => None,
     }
 }
@@ -1923,7 +1903,9 @@ pub fn render_arm_with_item_chain(
             }
             push_item_arm_transform(&mut chain, sign, equip);
         }
-        HandUseAnim::Block => push_item_arm_transform(&mut chain, sign, equip),
+        HandUseAnim::Block => {
+            push_item_arm_transform(&mut chain, sign, equip);
+        }
         HandUseAnim::Bow => {
             push_item_arm_transform(&mut chain, sign, equip);
             chain.push(HandTransformOp::Translate([

@@ -1342,9 +1342,12 @@ impl LiveSession {
         }
         self.mining.progress += dt_secs / self.mining.duration.max(0.05);
         self.mining.swing_timer += dt_secs;
-        if self.mining.swing_timer >= 0.3 {
-            self.mining.swing_timer = 0.0;
+        if self.mining.swing_timer >= 0.2 {
+            self.mining.swing_timer %= 0.2;
             self.trigger_arm_swing();
+            if let Some((pos, _)) = self.mining.target {
+                self.play_block_hit_sound(pos);
+            }
         }
         if self.mining.progress >= 1.0 {
             let Some((pos, face)) = self.mining.target else {
@@ -1428,16 +1431,20 @@ impl LiveSession {
         if !self.item_use.active || !dt_secs.is_finite() || dt_secs <= 0.0 {
             return false;
         }
+        let prev_elapsed = self.item_use.elapsed;
         self.item_use.elapsed += dt_secs;
         self.item_use.place_timer += dt_secs;
-        if matches!(
-            self.item_use.kind,
-            FirstPersonUseKind::Eat | FirstPersonUseKind::Drink
-        ) {
+        if matches!(self.item_use.kind, FirstPersonUseKind::Eat | FirstPersonUseKind::Drink) {
+            // Vanilla `LivingEntity.shouldTriggerItemUseEffects`: after 7 ticks, every 4 ticks.
+            if self.item_use.elapsed >= 0.35 {
+                let prev_step = ((prev_elapsed - 0.35).max(0.0) / 0.2).floor() as i32;
+                let cur_step = ((self.item_use.elapsed - 0.35) / 0.2).floor() as i32;
+                if prev_elapsed < 0.35 || cur_step > prev_step {
+                    self.play_item_use_effect_sound(self.item_use.kind == FirstPersonUseKind::Drink);
+                }
+            }
             let duration = self.item_use_duration_ticks();
             let required_ticks = if duration > 0.0 { duration } else { 32.0 };
-            // Complete consumption automatically while right-click stays held
-            // (with 1 tick of clock-alignment margin for the server tick check).
             if self.item_use_ticks() >= required_ticks + 1.0 {
                 self.release_item_use();
                 return false;

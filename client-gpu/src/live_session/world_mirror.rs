@@ -1549,6 +1549,24 @@ impl LiveSession {
         &self.lod_server_columns
     }
 
+    /// Send a 13-byte `REQ1` distant-horizon summary request on `megu:lod_v1`
+    /// (`b"REQ1"`, `resolution` 16 or 4, `cx`/`cz` little-endian) when the
+    /// server supports `megu:lod_v1`.
+    pub fn request_lod_column(&self, cx: i32, cz: i32, resolution: u8) -> bool {
+        if !self.server_megu_channels().iter().any(|c| c == "megu:lod_v1") {
+            return false;
+        }
+        let mut payload = Vec::with_capacity(13);
+        payload.extend_from_slice(b"REQ1");
+        payload.push(resolution);
+        payload.extend_from_slice(&cx.to_le_bytes());
+        payload.extend_from_slice(&cz.to_le_bytes());
+        self.send_cmd(WorkerCommand::SendCustomPayload {
+            channel: "megu:lod_v1".to_owned(),
+            payload,
+        })
+    }
+
     /// Feed the GPU distant-LOD store from the live world: summarize every
     /// loaded column whose mesh moved since the previous call into `lod`.
     ///

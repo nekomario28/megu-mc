@@ -4,6 +4,7 @@
 pub(in crate::window) mod ber;
 pub(in crate::window) mod entity;
 pub(in crate::window) mod fx;
+pub(in crate::window) mod world_items;
 
 use self::ber::*;
 use self::entity::*;

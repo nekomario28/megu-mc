@@ -6874,25 +6874,20 @@ fn drop_tick() {
                         .map(|(_, hi)| hi[1])
                         .fold(0.0_f64, f64::max);
                     let floor_y = f64::from(below_y) + if top_y > 0.0 { top_y } else { 1.0 };
-                    if next_y < floor_y {
-                        if y >= floor_y { floor_y } else { y }
-                    } else {
-                        next_y
-                    }
-                } else {
-                    next_y
-                }
+                    if next_y < floor_y { if y >= floor_y { floor_y } else { y } } else { next_y }
+                } else { next_y }
             };
-            if (target_y - y).abs() > 1e-9 {
-                settled.push((eid, target_y));
-            }
+            if (target_y - y).abs() > 1e-9 { settled.push((eid, target_y)); }
         }
         if !settled.is_empty() {
-            let mut dl = drops().lock().unwrap_or_else(|e| e.into_inner());
-            for (eid, new_y) in settled {
-                if let Some(d) = dl.iter_mut().find(|d| d.eid == eid) {
-                    d.y = new_y;
-                }
+            let moved: Vec<(i32, f64, f64, f64)> = {
+                let mut dl = drops().lock().unwrap_or_else(|e| e.into_inner());
+                settled.into_iter().filter_map(|(eid, ny)| dl.iter_mut().find(|d| d.eid == eid).map(|d| { d.y = ny; (d.eid, d.x, d.y, d.z) })).collect()
+            };
+            for (eid, dx, dy, dz) in moved {
+                let mut tp = Vec::with_capacity(32); write_varint(&mut tp, i64::from(eid));
+                tp.extend_from_slice(&dx.to_be_bytes()); tp.extend_from_slice(&dy.to_be_bytes()); tp.extend_from_slice(&dz.to_be_bytes());
+                tp.extend_from_slice(&[0, 0, 1]); broadcast_seen_packet(eid, 0x70, &tp);
             }
         }
     }

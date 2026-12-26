@@ -83,8 +83,15 @@ incremental = true
 # Incremental dev profile for fast edit-check-test loops on modular crates
 [profile.dev-fast]
 inherits = "dev"
+opt-level = 1
+debug = "line-tables-only"
+split-debuginfo = "unpacked"
 codegen-units = 16
 incremental = true
+
+[profile.dev-fast.package."*"]
+debug = 0
+opt-level = 2
 
 [features]
 # Opt-in CI-only Java fixtures; tests hard-fail without native files.

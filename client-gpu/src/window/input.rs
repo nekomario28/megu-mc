@@ -1498,14 +1498,9 @@ impl GpuApp {
                 return;
             }
         }
-        if self.has_gameplay_modal()
-            && self.ui.screen == Screen::InGameHud
-            && code != KeyCode::Escape
-        {
-            return;
-        }
-        let f3_chord_pressed =
-            pressed && self.input_router.f3_held && f3_chord_for_key(code).is_some();
+        // Modal text-input Backspace and recipe-overlay hotkeys MUST run BEFORE
+        // the `has_gameplay_modal()` swallow below, or Backspace is dead in
+        // Creative Search, Anvil Rename, and Recipe Book Search.
         if pressed
             && code == KeyCode::Backspace
             && self
@@ -1552,17 +1547,9 @@ impl GpuApp {
             }
             return;
         }
-        // recipe overlay side overlay hotkeys (`Ctrl+O` toggle, `A` bookmark,
-        // `R`/`U` detail, `Backspace`/`Esc` history) — the whole chord
-        // lives in `handle_overlay_key` so headless tests drive the same
-        // code path without `ActiveEventLoop`.
         if self.handle_overlay_key(code, pressed) {
             return;
         }
-        // recipe browser hover hotkeys while a container/inventory surface is up:
-        // `R` shows recipes, `U` uses, `W` the MachineTutorial scene — but only when
-        // the overlay is opted in and a resolvable stack sits under the cursor.
-        // Otherwise the key keeps its usual binding (`R` sorts, `W` moves forward).
         if pressed
             && !self.paused
             && self.ui.settings.qol.recipe_overlay_enabled
@@ -1579,6 +1566,14 @@ impl GpuApp {
             self.apply_window_input(WindowInputEvent::RecipeBrowserFocus(focus));
             return;
         }
+        if self.has_gameplay_modal()
+            && self.ui.screen == Screen::InGameHud
+            && code != KeyCode::Escape
+        {
+            return;
+        }
+        let f3_chord_pressed =
+            pressed && self.input_router.f3_held && f3_chord_for_key(code).is_some();
         let player = self.live.as_ref().and_then(|live| {
             let pose = live.pose?;
             let gamemode = match live.game_mode {
@@ -1854,9 +1849,13 @@ impl GpuApp {
                 }
             }
             WindowInputEvent::SelectHotbar(slot) => {
+                let changed = self.ui.hud.selected_slot != usize::from(slot);
                 self.ui.hud.selected_slot = usize::from(slot);
                 if let Some(live) = &mut self.live {
                     live.hud.selected_slot = usize::from(slot);
+                    if changed {
+                        live.reset_attack_strength_ticker();
+                    }
                     live.sync_hud_map();
                     live.hud_revision += 1;
                     live.set_carried_item(i32::from(slot));
