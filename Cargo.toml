@@ -93,6 +93,19 @@ incremental = true
 debug = 0
 opt-level = 2
 
+# Ultra-fast local edit-compile-test profile: skips LLVM optimization and
+# debuginfo on workspace crates while keeping dependencies optimized.
+[profile.dev-iter]
+inherits = "dev"
+opt-level = 0
+debug = 0
+codegen-units = 256
+incremental = true
+
+[profile.dev-iter.package."*"]
+debug = 0
+opt-level = 2
+
 [features]
 # Opt-in CI-only Java fixtures; tests hard-fail without native files.
 native-oracle = []

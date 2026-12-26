@@ -5,7 +5,10 @@
 Answers the questions that otherwise cost an agent a turn of manual parsing:
 
     class   <Query>                        Mojang <-> obfuscated names, fields, methods
+    java    <ClassQuery> [MethodQuery]     de-obfuscated Vanilla 1.21.1 Java source (0.01s cached)
+    search  <Pattern> [--pkg net/...]      search across all 5,300+ Vanilla 1.21.1 Java classes
     method  <ClassQuery> <MethodQuery>     one method's bytecode, de-obfuscated inline
+    consts  <ClassQuery>                   static final constants & <clinit> bytecode
     lang    <Pattern> [--locale ja_jp]     matching translation "key = value" lines
     sprite  <Pattern>                      GUI sprite paths + PNG size + .mcmeta
     locales [--filter <substr>]            installed locale codes with display names
@@ -50,7 +53,17 @@ ASSETS_CANDIDATES = (
     "~/.minecraft/assets",
     "~/.var/app/com.mojang.Minecraft/.minecraft/assets",
 )
+SRC_DIR_CANDIDATES = (
+    "/data/mcaudit/vanilla-1.21.1-src",
+    "~/.cache/megu-work/mc121/vanilla-1.21.1-src",
+)
+CFR_CANDIDATES = (
+    "/data/tmp/rtaudit/cfr.jar",
+    "~/.cache/megu-work/mc121/cfr.jar",
+    "/usr/share/java/cfr.jar",
+)
 DEFAULT_INDEX = "17"
+REPO_ROOT = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 LANG_PREFIX = "assets/minecraft/lang/"
 GUI_TEXTURE_PREFIX = "assets/minecraft/textures/gui/"
 
@@ -82,7 +95,7 @@ def _first_dir(candidates):
 class Paths:
     """Resolved local Mojang inputs; any field may be ``None``."""
 
-    def __init__(self, jar=None, mappings=None, assets=None, index=None):
+    def __init__(self, jar=None, mappings=None, assets=None, index=None, src_dir=None, cfr=None):
         self.jar = _expand(jar) or _expand(os.environ.get("MEGU_VANILLA_JAR")) or _first_file(JAR_CANDIDATES)
         self.mappings = (
             _expand(mappings)
@@ -93,6 +106,12 @@ class Paths:
             _expand(assets) or _expand(os.environ.get("MEGU_ASSETS_DIR")) or _first_dir(ASSETS_CANDIDATES)
         )
         self.index = index or os.environ.get("MEGU_ASSET_INDEX") or DEFAULT_INDEX
+        self.src_dir = (
+            _expand(src_dir)
+            or _expand(os.environ.get("MEGU_VANILLA_SRC_DIR"))
+            or _first_dir(SRC_DIR_CANDIDATES)
+        )
+        self.cfr = _expand(cfr) or _expand(os.environ.get("MEGU_CFR_JAR")) or _first_file(CFR_CANDIDATES)
 
     def require_jar(self):
         if not self.jar:
@@ -118,6 +137,8 @@ class Paths:
                 "mappings %s" % (self.mappings or "-"),
                 "assets   %s" % (self.assets or "-"),
                 "index    %s" % self.index,
+                "src_dir  %s" % (self.src_dir or "-"),
+                "cfr      %s" % (self.cfr or "-"),
             )
         )
 
@@ -1036,6 +1057,234 @@ def cmd_consts(args, paths):
     return 0
 
 
+def _assert_outside_repo(path):
+    resolved = os.path.realpath(path)
+    if resolved == REPO_ROOT or resolved.startswith(REPO_ROOT + os.sep):
+        raise RefError("refusing to read/write Mojang source inside repository (%s)" % resolved)
+    return resolved
+
+
+def _brace_delta(line, state):
+    """Track `{` / `}` depth outside string/char literals and comments."""
+    in_block = state["block"]
+    delta = 0
+    i = 0
+    n = len(line)
+    in_str = None
+    while i < n:
+        ch = line[i]
+        nxt = line[i + 1] if i + 1 < n else ""
+        if in_block:
+            if ch == "*" and nxt == "/":
+                in_block = False
+                i += 2
+                continue
+            i += 1
+            continue
+        if in_str is not None:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+            i += 1
+            continue
+        if ch == "/" and nxt == "/":
+            break
+        if ch == "/" and nxt == "*":
+            in_block = True
+            i += 2
+            continue
+        if ch in ('"', "'"):
+            in_str = ch
+            i += 1
+            continue
+        if ch == "{":
+            delta += 1
+        elif ch == "}":
+            delta -= 1
+        i += 1
+    state["block"] = in_block
+    return delta
+
+
+def extract_java_methods(source, method_query):
+    """Extract every method/constructor body matching ``method_query`` with 1-based line numbers."""
+    lines = source.splitlines()
+    # Match method/constructor declarations like `public void foo(...) {` or `static int foo(...) throws X {`.
+    name_re = re.compile(
+        r"^\s*(?:(?:public|protected|private|static|final|synchronized|abstract|native|default|strictfp)\s+)*"
+        r"(?:<[^>]+>\s+)?"
+        r"(?:[A-Za-z_][\w$.<>,\s\[\]?]*\s+)?"
+        + re.escape(method_query)
+        + r"\s*\("
+    )
+    matches = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        stripped = line.strip()
+        if (
+            name_re.match(line)
+            and not stripped.startswith(("if ", "if(", "for ", "for(", "while ", "while(", "switch ", "switch(", "return ", "new ", "throw ", "//", "*"))
+            and "=" not in line.split("(", 1)[0]
+        ):
+            start = i
+            # Include immediate preceding annotations like @Override.
+            while start > 0 and lines[start - 1].strip().startswith("@"):
+                start -= 1
+            state = {"block": False}
+            depth = 0
+            seen_open = False
+            j = i
+            while j < n:
+                d = _brace_delta(lines[j], state)
+                if "{" in lines[j] and d >= 0:
+                    seen_open = True
+                depth += d
+                if seen_open and depth <= 0:
+                    j += 1
+                    break
+                if not seen_open and lines[j].rstrip().endswith(";"):
+                    j += 1
+                    break
+                j += 1
+            matches.append((start + 1, j, lines[start:j]))
+            i = j
+            continue
+        i += 1
+    return matches
+
+
+def _read_or_decompile_java(mojang, obf, paths, timeout=120):
+    """Load cached deobfuscated Java for ``mojang``, or decompile on-demand via CFR."""
+    outer_mojang = mojang.split("$", 1)[0]
+    outer_obf = obf.split("$", 1)[0]
+    rel_java = outer_mojang.replace(".", os.sep) + ".java"
+    if paths.src_dir:
+        src_root = _assert_outside_repo(paths.src_dir)
+        cached = os.path.join(src_root, rel_java)
+        if os.path.isfile(cached):
+            with open(cached, "r", encoding="utf-8", errors="replace") as fh:
+                return fh.read(), cached
+
+    java_bin = shutil.which("java")
+    if not java_bin:
+        raise RefError("java not found on PATH (needed for on-demand CFR decompilation)")
+    if not paths.cfr or not os.path.isfile(paths.cfr):
+        raise RefError(
+            "no cached source in %s and no cfr.jar found; set MEGU_VANILLA_SRC_DIR or MEGU_CFR_JAR"
+            % (paths.src_dir or SRC_DIR_CANDIDATES[0])
+        )
+    jar_path = paths.require_jar()
+    mappings_path = paths.require_mappings()
+    cmd = [
+        java_bin,
+        "-jar",
+        paths.cfr,
+        jar_path,
+        "--obfuscationpath",
+        mappings_path,
+        "--jarfilter",
+        "^%s(\\$.*)?$" % re.escape(outer_obf),
+        "--silent",
+        "true",
+        "--comments",
+        "false",
+    ]
+    try:
+        finished = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RefError("cfr decompilation failed: %s" % exc) from exc
+    if finished.returncode != 0 or not finished.stdout.strip():
+        raise RefError(
+            "cfr exited %d for %s (%s)\n%s"
+            % (finished.returncode, mojang, outer_obf, finished.stderr.strip()[:2000])
+        )
+    text = finished.stdout
+    if paths.src_dir:
+        src_root = _assert_outside_repo(paths.src_dir)
+        cached = os.path.join(src_root, rel_java)
+        os.makedirs(os.path.dirname(cached), exist_ok=True)
+        with open(cached, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        return text, cached
+    return text, "<cfr-on-demand>"
+
+
+def cmd_java(args, paths):
+    index = MappingIndex(paths.require_mappings())
+    idx = index.resolve(args.class_query)
+    mojang, obf = index.name_of(idx)
+    source, origin = _read_or_decompile_java(mojang, obf, paths, timeout=args.timeout)
+    print("# %s -> %s (%s)" % (mojang, obf, origin))
+    if args.method_query:
+        query = mojang.rsplit(".", 1)[-1].rsplit("$", 1)[-1] if args.method_query == "<init>" else args.method_query
+        blocks = extract_java_methods(source, query)
+        if not blocks:
+            raise RefError("no method named %r found in %s" % (args.method_query, mojang))
+        for start_line, end_line, block_lines in blocks:
+            print("\n// --- %s:%d-%d ---" % (mojang, start_line, end_line))
+            for offset, text_line in enumerate(block_lines):
+                print("%5d | %s" % (start_line + offset, text_line))
+        return 0
+    lines = source.splitlines()
+    start = max(1, args.start_line)
+    end = min(len(lines), start + args.max_lines - 1) if args.max_lines > 0 else len(lines)
+    for lineno in range(start, end + 1):
+        print("%5d | %s" % (lineno, lines[lineno - 1]))
+    if end < len(lines):
+        print("# ... (%d more lines; pass --start-line %d)" % (len(lines) - end, end + 1))
+    return 0
+
+
+def cmd_search(args, paths):
+    if not paths.src_dir:
+        raise RefError(
+            "no deobfuscated Vanilla 1.21.1 source directory found; set MEGU_VANILLA_SRC_DIR"
+        )
+    src_root = _assert_outside_repo(paths.src_dir)
+    target = src_root
+    if args.pkg:
+        rel = args.pkg.replace(".", os.sep).strip(os.sep)
+        cand = os.path.join(src_root, rel)
+        if not os.path.exists(cand):
+            raise RefError("package path not found under %s: %s" % (src_root, args.pkg))
+        target = cand
+    rg = shutil.which("rg")
+    if rg:
+        cmd = [rg, "-n", "--no-heading", "--color=never"]
+        if not args.regex:
+            cmd.append("-F")
+        if args.ignore_case:
+            cmd.append("-i")
+        cmd.extend([args.pattern, target])
+        finished = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        out_lines = finished.stdout.splitlines()
+        for line in out_lines[: args.limit]:
+            print(line.replace(src_root + os.sep, "", 1))
+        if len(out_lines) > args.limit:
+            print("# ... %d more matches (pass --limit)" % (len(out_lines) - args.limit))
+        return 0
+    matcher = make_matcher(args.pattern, args.regex)
+    shown = 0
+    for root, _dirs, files in os.walk(target):
+        for fname in sorted(files):
+            if not fname.endswith(".java"):
+                continue
+            full = os.path.join(root, fname)
+            rel = os.path.relpath(full, src_root)
+            with open(full, "r", encoding="utf-8", errors="replace") as fh:
+                for lineno, line in enumerate(fh, 1):
+                    if matcher(line):
+                        print("%s:%d:%s" % (rel, lineno, line.rstrip()))
+                        shown += 1
+                        if shown >= args.limit:
+                            return 0
+    return 0
+
+
 def cmd_paths(args, paths):
     print(paths.describe())
     return 0
@@ -1222,6 +1471,28 @@ def run_self_test():
     _expect(not make_matcher("zzz", False)("options.video"), "substring matcher reject", failures)
     _expect(make_matcher(r"^options\.video", True)("options.videoTitle"), "regex matcher", failures)
 
+    # Java method extraction and repo-escape guard.
+    sample_java = (
+        "public class Demo {\n"
+        "    @Override\n"
+        "    public int foo(int x) {\n"
+        "        String s = \"}\";\n"
+        "        if (x > 0) {\n"
+        "            return x;\n"
+        "        }\n"
+        "        return 0;\n"
+        "    }\n"
+        "    public void bar() {}\n"
+        "}\n"
+    )
+    extracted = extract_java_methods(sample_java, "foo")
+    _expect(len(extracted) == 1 and extracted[0][0] == 2 and extracted[0][1] == 9, "extract java method", failures)
+    try:
+        _assert_outside_repo(os.path.join(REPO_ROOT, "audit"))
+        failures.append("repo-escape guard should reject inside-repo dir")
+    except RefError:
+        pass
+
     if failures:
         print("SELF-TEST FAILED (%d)" % len(failures))
         for failure in failures:
@@ -1245,14 +1516,16 @@ def build_parser():
     )
     common.add_argument("--assets", help="assets directory (or MEGU_ASSETS_DIR)")
     common.add_argument("--index", help="asset index id (default %s)" % DEFAULT_INDEX)
+    common.add_argument("--src-dir", help="external deobfuscated Java cache dir (or MEGU_VANILLA_SRC_DIR)")
+    common.add_argument("--cfr", help="path to cfr.jar (or MEGU_CFR_JAR)")
 
     parser = argparse.ArgumentParser(
         prog="vanilla_ref",
         description="Instant Vanilla 1.21.1 ground truth from your local client jar, mappings and assets.",
-        epilog="examples: class ItemInHandRenderer | method ItemInHandRenderer renderArmWithItem | "
-        "sprite widget/button | lang options.video | locales",
+        epilog="examples: java Creeper tick | search getSwelling --pkg net/minecraft/client | "
+        "method ItemInHandRenderer renderArmWithItem | sprite widget/button | lang options.video",
     )
-    for flag in ("--jar", "--mappings", "--assets", "--index"):
+    for flag in ("--jar", "--mappings", "--assets", "--index", "--src-dir", "--cfr"):
         parser.add_argument(flag, help=argparse.SUPPRESS)
     parser.add_argument("--self-test", action="store_true", help="run offline unit tests and exit")
     parser.add_argument("--show-paths", action="store_true", help="print the resolved inputs and exit")
@@ -1264,6 +1537,28 @@ def build_parser():
     )
     klass.add_argument("query", help="short name, full Mojang name, or obfuscated name")
     klass.add_argument("--filter", help="only rows whose name/type contains this substring")
+
+    java_cmd = subparsers.add_parser(
+        "java",
+        parents=[common],
+        help="de-obfuscated Vanilla 1.21.1 Java source (cached or on-demand CFR)",
+    )
+    java_cmd.add_argument("class_query", help="short name, full Mojang name, or obfuscated name")
+    java_cmd.add_argument("method_query", nargs="?", help="optional method name (or <init>) to slice")
+    java_cmd.add_argument("--start-line", type=int, default=1, help="first line when printing full class")
+    java_cmd.add_argument("--max-lines", type=int, default=300, help="max lines when printing full class (0=all)")
+    java_cmd.add_argument("--timeout", type=int, default=120, help="CFR timeout in seconds")
+
+    search_cmd = subparsers.add_parser(
+        "search",
+        parents=[common],
+        help="fast grep across all local de-obfuscated Vanilla 1.21.1 Java sources",
+    )
+    search_cmd.add_argument("pattern", help="text or regex pattern")
+    search_cmd.add_argument("--pkg", help="optional package prefix (e.g. net/minecraft/client/renderer)")
+    search_cmd.add_argument("--limit", type=int, default=60, help="max matches to print (default 60)")
+    search_cmd.add_argument("--regex", action="store_true", help="treat pattern as a regex")
+    search_cmd.add_argument("-i", "--ignore-case", action="store_true", help="case-insensitive search")
 
     method = subparsers.add_parser(
         "method", parents=[common], help="one method's de-obfuscated javap bytecode"
@@ -1299,7 +1594,7 @@ def build_parser():
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
-    paths = Paths(args.jar, args.mappings, args.assets, args.index)
+    paths = Paths(args.jar, args.mappings, args.assets, args.index, args.src_dir, args.cfr)
 
     if args.command is None:
         if args.self_test:
@@ -1311,6 +1606,8 @@ def main(argv=None):
 
     handlers = {
         "class": cmd_class,
+        "java": cmd_java,
+        "search": cmd_search,
         "method": cmd_method,
         "consts": cmd_consts,
         "lang": cmd_lang,
