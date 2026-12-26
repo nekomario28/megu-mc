@@ -18,6 +18,7 @@ Vanilla visual and content facts must be data-driven; do not add hand-maintained
 Eliminate defect classes at the owning abstraction and assemble the vanilla design; do not merely patch visible symptoms.
 
 - Every graphics or gameplay fix should identify the vanilla owner and the Megu owner for the behavior, then repair the smallest incorrect link between them rather than compensating downstream for missing or corrupted upstream facts.
+- Before implementing or modifying any Vanilla 1.21.1 gameplay, protocol, physics, audio, UI, or rendering behavior, inspect the real Vanilla bytecode via `python3 tools/vanilla_ref.py method <Class> <Method>` (or `tools/vanilla_src.sh` / `tools/bytecode_probe.sh` for server-only classes) rather than writing formulas or predicates from memory.
 - Prefer transporting authoritative facts through the pipeline over recomputing them with parallel heuristics. Carry state properties, model attributes, material classes, light values, animation clocks, and interaction state explicitly through the owning wire/session/mesh/render seam.
 - Silent approximate fallback is a defect. Resilience fallbacks must be observable in logs, metrics, or tests, and must never be the normal path when vanilla assets loaded successfully.
 - The default render and gameplay path is pure Vanilla 1.21.1. Megu-enhanced visuals and extensions must be opt-in, isolated from vanilla state, and must not reshape vanilla models or behavior when disabled.

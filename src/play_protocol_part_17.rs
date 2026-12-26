@@ -1658,7 +1658,8 @@ fn play_c2s_world_interaction_inner(
                 }
                 if let Some(open) = opened {
                     if let Some(snd) = toggle_sound {
-                        play_world_sound(dim, snd, SOUND_SOURCE_BLOCKS, f64::from(x) + 0.5, f64::from(y) + 0.5, f64::from(z) + 0.5, 1.0, 1.0);
+                        let pitch = 0.9 + ((WORLD_TIME.load(Ordering::Relaxed).wrapping_mul(31) % 100) as f32) * 0.001;
+                        play_world_sound(dim, snd, SOUND_SOURCE_BLOCKS, f64::from(x) + 0.5, f64::from(y) + 0.5, f64::from(z) + 0.5, 1.0, pitch);
                     }
                     emit_game_event(dim, if open { "block_open" } else { "block_close" }, x, y, z);
                 }
@@ -1674,7 +1675,8 @@ fn play_c2s_world_interaction_inner(
                             .and_then(|facts| facts.block(reg.name_of(clicked)))
                             .and_then(|fact| if now_open { fact.open_sound } else { fact.close_sound })
                         {
-                            play_world_sound(dim, snd, SOUND_SOURCE_BLOCKS, f64::from(x) + 0.5, f64::from(y) + 0.5, f64::from(z) + 0.5, 1.0, 1.0);
+                            let pitch = 0.9 + ((WORLD_TIME.load(Ordering::Relaxed).wrapping_mul(31) % 100) as f32) * 0.001;
+                            play_world_sound(dim, snd, SOUND_SOURCE_BLOCKS, f64::from(x) + 0.5, f64::from(y) + 0.5, f64::from(z) + 0.5, 1.0, pitch);
                         }
                         emit_game_event(dim, if now_open { "block_open" } else { "block_close" }, x, y, z);
                     }

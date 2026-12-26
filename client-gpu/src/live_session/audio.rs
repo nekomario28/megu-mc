@@ -496,17 +496,24 @@ impl LiveSession {
         }
     }
 
-    /// Vanilla `LivingEntity.triggerItemUseEffects` periodic eating/drinking cue.
+    /// Vanilla `LivingEntity.triggerItemUseEffects` (`btn.b` offsets 15-123)
+    /// periodic eating/drinking sound cadence, volume, and pitch.
     pub(in crate::live_session) fn play_item_use_effect_sound(&mut self, drink: bool) {
         let pos = self.pose.map_or([0.0f32; 3], |p| [p.feet[0] as f32, p.feet[1] as f32 + 1.2, p.feet[2] as f32]);
-        let sound = if drink {
-            "minecraft:entity.generic.drink"
-        } else {
-            "minecraft:entity.generic.eat"
+        let next_f = |rng: &mut u64| -> f32 {
+            *rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((*rng >> 40) as f32) / ((1u32 << 24) as f32)
         };
-        let pitch = 0.9 + ((self.ambience_rng & 0x1f) as f32 / 31.0) * 0.2;
-        self.ambience_rng = self.ambience_rng.wrapping_mul(6364136223846793005).wrapping_add(1);
-        self.emit_effect_sound(sound, 7, 0.5, pitch, pos);
+        let (sound, volume, pitch) = if drink {
+            let r = next_f(&mut self.ambience_rng);
+            ("minecraft:entity.generic.drink", 0.5, r * 0.1 + 0.9)
+        } else {
+            let bit = ((self.ambience_rng >> 63) & 1) as f32;
+            let r1 = next_f(&mut self.ambience_rng);
+            let r2 = next_f(&mut self.ambience_rng);
+            ("minecraft:entity.generic.eat", 0.5 + 0.5 * bit, (r1 - r2) * 0.2 + 1.0)
+        };
+        self.emit_effect_sound(sound, 7, volume, pitch, pos);
     }
 
     /// Brief crisp sparks on an ore strike, shield block, crit or arrow

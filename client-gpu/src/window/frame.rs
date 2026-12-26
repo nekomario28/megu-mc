@@ -195,6 +195,9 @@ impl GpuApp {
             let Some(kind) = classify_tracked_block_entity(be) else {
                 continue;
             };
+            if kind == VanillaBerExtendedKind::Chest && is_double_chest_left_partner(live, *block_pos) {
+                continue;
+            }
             let sign_hanging = kind == VanillaBerExtendedKind::Sign
                 && tracked_be_id_tail(be).is_some_and(|id| id.contains("hanging_sign"));
             let be_uv =

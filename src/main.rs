@@ -2736,6 +2736,7 @@ fn tick_environment_players(
             // feeds `causeFoodExhaustion`, which returns early for an invulnerable
             // (creative) player, so a creative player's food never moves — and
             // `FoodData.starve` can therefore never reach them either.
+            let horiz_moved = { let (lx, _, lz) = *lk(&c.lastp); (px - lx).abs() >= 0.003 || (pz - lz).abs() >= 0.003 };
             let (mut h, mut dirty) = if is_creative {
                 (c.hp.lock().unwrap_or_else(|e| e.into_inner()), false)
             } else {
@@ -2952,13 +2953,8 @@ fn tick_environment_players(
                     }
                     h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
                 }
-                // suffocation: Vanilla `Entity.isInWall` (`isSuffocating` only;
-                // never triggers inside leaves, glass, ice, slabs, or fences).
-                if !is_creative
-                    && t.is_multiple_of(server_ticks(10))
-                    && head_st != u32::MAX
-                    && mob_cell_solid_dim(player_dim, px, py + 1.62, pz)
-                {
+                // suffocation: Vanilla `Entity.isInWall` (`bsr.bF`: 0.48×1e-6×0.48 eye AABB).
+                if !is_creative && t.is_multiple_of(server_ticks(10)) && head_st != u32::MAX && [(-0.24, -0.24), (0.24, -0.24), (-0.24, 0.24), (0.24, 0.24)].iter().any(|&(ox, oz)| mob_cell_solid_dim(player_dim, px + ox, py + 1.62, pz + oz)) {
                     drop(h);
                     if live_env_damage(c, 1.0, "in_wall").is_some() {
                         lethal_damage_type = Some("in_wall");
@@ -3005,9 +3001,8 @@ fn tick_environment_players(
                         }
                         h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
                     }
-                    if t.is_multiple_of(server_ticks(20))
-                        && block_name_is(feet_st, "minecraft:sweet_berry_bush")
-                    {
+                    // Vanilla `SweetBerryBushBlock.entityInside` (`doc.a`): age > 0 and horizontal movement >= 0.003.
+                    if horiz_moved && block_name_is(feet_st, "minecraft:sweet_berry_bush") && breg().and_then(|r| r.get_prop(feet_st, "age")).is_some_and(|a| a != "0") {
                         drop(h);
                         if live_env_damage(c, 1.0, "sweet_berry_bush").is_some() {
                             lethal_damage_type = Some("sweet_berry_bush");

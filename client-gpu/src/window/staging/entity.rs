@@ -276,6 +276,8 @@ pub(in crate::window) struct EntityInterpolation {
     /// First staging pass for this entity — seeds the dropped-item `age`
     /// (`Entity.tickCount`, which the wire never carries).
     pub(in crate::window) first_seen: Option<Instant>,
+    /// First frame the entity reached `health <= 0.0` (Vanilla `LivingEntity.deathTime` clock).
+    pub(in crate::window) death_start: Option<Instant>,
     pub(in crate::window) position: [f64; 3],
     pub(in crate::window) target_position: [f64; 3],
     pub(in crate::window) body_yaw: f32,
@@ -344,6 +346,7 @@ pub(in crate::window) fn interpolate_entity(
     let target = EntityInterpolation {
         initialized: true,
         first_seen: sample.first_seen,
+        death_start: sample.death_start,
         position: target_position,
         target_position,
         body_yaw: tracked.map_or(0.0, |entity| entity.yaw_deg),
@@ -1463,9 +1466,32 @@ pub(in crate::window) fn stage_live_entity(
         .entity_visual_state(eid)
         .and_then(|v| v.health)
         .is_some_and(|hp| hp <= 0.0);
-    if is_dying {
-        // Vanilla `LivingEntityRenderer.setupRotations` 90° Z fall-over tilt.
-        key = (key ^ 0xDEAD_0090u64).wrapping_mul(FNV1A64_PRIME);
+    // Vanilla `LivingEntityRenderer.setupRotations` (`glk.a` offsets 62-126) +
+    // `SpiderRenderer.getFlipDegrees` (`gmq.b` = 180°): smooth 20-tick sqrt curve.
+    let death_tilt_rad = if is_dying {
+        let start = *cache
+            .entity_interpolation
+            .entry(eid)
+            .or_default()
+            .death_start
+            .get_or_insert_with(Instant::now);
+        let elapsed_ticks = start.elapsed().as_secs_f32() * 20.0;
+        let f = (((elapsed_ticks - 1.0).max(0.0) / 20.0) * 1.6).sqrt().min(1.0);
+        let flip_deg = if matches!(spec.name, "minecraft:spider" | "minecraft:cave_spider") {
+            180.0_f32
+        } else {
+            90.0_f32
+        };
+        (f * flip_deg).to_radians()
+    } else {
+        if let Some(interp) = cache.entity_interpolation.get_mut(&eid) {
+            interp.death_start = None;
+        }
+        0.0
+    };
+    if death_tilt_rad > 0.001 {
+        let q = (death_tilt_rad * 64.0).round() as u64;
+        key = (key ^ 0xDEAD_0090u64 ^ q).wrapping_mul(FNV1A64_PRIME);
     }
     if cache
         .entity_meshes
@@ -1473,13 +1499,10 @@ pub(in crate::window) fn stage_live_entity(
         .is_none_or(|cached| cached.key != key)
     {
         let mut mesh = build_entity_rig_mesh_with_pose(spec, pose);
-        if is_dying {
-            let fall = [
-                [0.0, -1.0, 0.0],
-                [1.0, 0.0, 0.0],
-                [0.0, 0.0, 1.0],
-            ];
-            mesh.affine(fall, [0.0; 3], [0.0, 0.25, 0.0]);
+        if death_tilt_rad > 0.001 {
+            let (s, c) = death_tilt_rad.sin_cos();
+            let fall = [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]];
+            mesh.affine(fall, [0.0; 3], [0.0; 3]);
         }
         mesh.affine(orientation, [0.0; 3], [0.0; 3]);
         // `HumanoidArmorLayer` re-renders exactly the shell quads — the whole

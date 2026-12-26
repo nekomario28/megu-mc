@@ -516,7 +516,14 @@ class Deobfuscator:
         return "%s.%s" % (simple_class_name(detail.mojang), name)
 
     def _resolve(self, owner, keyword, member_obf, descriptor):
-        """Find the declaring class along the superclass chain (exact or nothing)."""
+        """Find the declaring class along the superclass chain.
+
+        Pass 1 walks the full hierarchy for an exact `(obf_name, descriptor)`
+        match so an unrelated overload in a subclass (e.g. `LivingEntity.a`)
+        never shadows an inherited method with the right signature (e.g.
+        `Entity.hasPose` or `Entity.playSound`). Pass 2 falls back to
+        name-only matching when no exact signature exists.
+        """
         key = (owner, keyword, member_obf, descriptor)
         if key in self._cache:
             return self._cache[key]
@@ -526,26 +533,35 @@ class Deobfuscator:
             detail = self.index.detail_for_obf(node)
             if detail is None:
                 continue
-            name = self._member(detail, keyword, member_obf, descriptor)
+            name = self._member_exact(detail, keyword, member_obf, descriptor)
             if name is not None:
                 found = (detail, name)
                 break
+        if found is None and keyword != "Field":
+            for node in nodes:
+                detail = self.index.detail_for_obf(node)
+                if detail is None:
+                    continue
+                name = detail.method_by_obf.get(member_obf)
+                if name is not None:
+                    found = (detail, name)
+                    break
         self._cache[key] = found
         return found
 
     @staticmethod
-    def _member(detail, keyword, member_obf, descriptor):
+    def _member_exact(detail, keyword, member_obf, descriptor):
         if keyword == "Field":
             return detail.field_by_name.get(member_obf)
-        name = None
-        if descriptor.startswith("("):
-            parsed = descriptor_tokens(descriptor)
+        desc = (descriptor or "").lstrip(":")
+        if desc.startswith("("):
+            parsed = descriptor_tokens(desc)
             if parsed is not None:
                 args, ret = parsed
-                name = detail.method_by_sig.get(
+                return detail.method_by_sig.get(
                     (member_obf, signature_key(member_obf, args, ret))
                 )
-        return name if name is not None else detail.method_by_obf.get(member_obf)
+        return None
 
     def _class_name(self, ref):
         text = ref.strip().strip('"')
@@ -796,15 +812,30 @@ def cmd_method(args, paths):
         )
 
     expected = set()
-    for _ret_full, name, call_args, obf_name in matched:
+    expected_sigs = set()
+    for ret_full, name, call_args, obf_name in matched:
         args_display = tuple(index.obf_display(arg) for arg in call_args)
         expected.add((obf_name, args_display))
+        sig = signature_key(
+            obf_name, [index.obf_token(arg) for arg in call_args], index.obf_token(ret_full)
+        )
+        expected_sigs.add((obf_name, sig))
         if name == CONSTRUCTOR_NAME:
             expected.add((simple_class_name(obf), args_display))
+            expected_sigs.add(
+                (
+                    simple_class_name(obf),
+                    signature_key(
+                        simple_class_name(obf),
+                        [index.obf_token(arg) for arg in call_args],
+                        index.obf_token(ret_full),
+                    ),
+                )
+            )
     javap = javap_available()
     if not javap:
         raise RefError("javap not found on PATH; install a JDK 21+ to read bytecode")
-    command = [javap, "-p", "-c", "-constants", "-cp", jar_path, obf]
+    command = [javap, "-p", "-c", "-s", "-constants", "-cp", jar_path, obf]
     try:
         finished = subprocess.run(
             command, capture_output=True, text=True, timeout=args.timeout, check=False
@@ -818,7 +849,22 @@ def cmd_method(args, paths):
 
     _preamble, blocks = split_members(finished.stdout)
     headers = [member_header(block) for block in blocks]
-    selected = [block for block, header in zip(blocks, headers) if header in expected]
+    def _block_sig(block, hdr):
+        mname = hdr[0]
+        if not mname:
+            return None
+        for line in block[1:4]:
+            s = line.strip()
+            if s.startswith("descriptor:"):
+                parsed = descriptor_tokens(s[len("descriptor:") :].strip())
+                if parsed is not None:
+                    return (mname, signature_key(mname, parsed[0], parsed[1]))
+        return None
+    selected = [
+        block
+        for block, header in zip(blocks, headers)
+        if header in expected or _block_sig(block, header) in expected_sigs
+    ]
     if not selected:
         # javap can spell a signature differently from the mapping (varargs);
         # fall back to the obfuscated member name alone rather than failing.

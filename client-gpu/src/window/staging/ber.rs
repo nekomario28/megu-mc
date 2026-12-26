@@ -152,19 +152,38 @@ pub(in crate::window) struct BerVisualInputs<'a> {
     pub(in crate::window) sign_hanging: bool,
 }
 
-fn ber_state_facing_and_double(live: &LiveSession, pos: [i32; 3]) -> (VanillaBerFacing, bool) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChestHalf {
+    Single,
+    Left,
+    Right,
+}
+
+fn chest_connected_offset(facing: VanillaBerFacing, half: ChestHalf) -> Option<[i32; 3]> {
+    // Vanilla `ChestBlock.getConnectedDirection` (`dhb.h`):
+    // LEFT -> facing.getClockWise(), RIGHT -> facing.getCounterClockWise().
+    match (facing, half) {
+        (VanillaBerFacing::South, ChestHalf::Left) | (VanillaBerFacing::North, ChestHalf::Right) => Some([-1, 0, 0]),
+        (VanillaBerFacing::South, ChestHalf::Right) | (VanillaBerFacing::North, ChestHalf::Left) => Some([1, 0, 0]),
+        (VanillaBerFacing::East, ChestHalf::Left) | (VanillaBerFacing::West, ChestHalf::Right) => Some([0, 0, 1]),
+        (VanillaBerFacing::East, ChestHalf::Right) | (VanillaBerFacing::West, ChestHalf::Left) => Some([0, 0, -1]),
+        _ => None,
+    }
+}
+
+fn ber_state_facing_and_chest_half(live: &LiveSession, pos: [i32; 3]) -> (VanillaBerFacing, ChestHalf) {
     let Some(state_id) = live.world.get_block_state(pos[0], pos[1], pos[2]) else {
-        return (VanillaBerFacing::South, false);
+        return (VanillaBerFacing::South, ChestHalf::Single);
     };
     let Some(name) = live.world.blocks.state_name(state_id) else {
-        return (VanillaBerFacing::South, false);
+        return (VanillaBerFacing::South, ChestHalf::Single);
     };
     let Some((_, props)) = name.split_once('[') else {
-        return (VanillaBerFacing::South, false);
+        return (VanillaBerFacing::South, ChestHalf::Single);
     };
     let props = props.trim_end_matches(']');
     let mut facing = VanillaBerFacing::South;
-    let mut double = false;
+    let mut half = ChestHalf::Single;
     for pair in props.split(',') {
         if let Some((k, v)) = pair.split_once('=') {
             match k {
@@ -177,13 +196,33 @@ fn ber_state_facing_and_double(live: &LiveSession, pos: [i32; 3]) -> (VanillaBer
                     };
                 }
                 "type" => {
-                    double = matches!(v, "left" | "right");
+                    half = match v {
+                        "left" => ChestHalf::Left,
+                        "right" => ChestHalf::Right,
+                        _ => ChestHalf::Single,
+                    };
                 }
                 _ => {}
             }
         }
     }
-    (facing, double)
+    (facing, half)
+}
+
+/// `true` when `pos` is the `type=left` partner of a loaded double chest whose
+/// `type=right` owner already draws the full 2-block-wide `double: true` mesh
+/// (matching `ChestBlock.getConnectedDirection` + `ber_orient`).
+pub(in crate::window) fn is_double_chest_left_partner(live: &LiveSession, pos: [i32; 3]) -> bool {
+    let (facing, half) = ber_state_facing_and_chest_half(live, pos);
+    if half != ChestHalf::Left {
+        return false;
+    }
+    let Some([dx, dy, dz]) = chest_connected_offset(facing, ChestHalf::Left) else {
+        return false;
+    };
+    let partner = [pos[0] + dx, pos[1] + dy, pos[2] + dz];
+    live.world.block_entities.contains_key(&partner)
+        && ber_state_facing_and_chest_half(live, partner) == (facing, ChestHalf::Right)
 }
 
 /// `DyeColor` serialized name → [`BerDyeColor`] through the active graphics
@@ -211,7 +250,7 @@ pub(in crate::window) fn live_animated_ber_state(
     cache: &mut LiveEntityRenderCache,
     pos: [i32; 3],
     be: &TrackedBlockEntity,
-    visual: megu_client::world::BlockEntityVisualState,
+    mut visual: megu_client::world::BlockEntityVisualState,
     snapshot: Option<&megu_client::world::BlockEntityVisualSnapshot>,
 ) -> Option<VanillaBerExtendedState> {
     let phase = (live.world.world_age.rem_euclid(24_000) as f32 / 24_000.0) * std::f32::consts::TAU;
@@ -219,7 +258,24 @@ pub(in crate::window) fn live_animated_ber_state(
         snapshot,
         Some(megu_client::world::BlockEntityVisualSnapshot::Sign { wall: true, .. })
     );
-    let (facing, chest_double) = ber_state_facing_and_double(live, pos);
+    let (facing, chest_half) = ber_state_facing_and_chest_half(live, pos);
+    let mut chest_double = false;
+    if chest_half == ChestHalf::Right {
+        if let Some([dx, dy, dz]) = chest_connected_offset(facing, ChestHalf::Right) {
+            let partner = [pos[0] + dx, pos[1] + dy, pos[2] + dz];
+            if ber_state_facing_and_chest_half(live, partner) == (facing, ChestHalf::Left) {
+                chest_double = true;
+                // Vanilla `ChestBlock.opennessCombiner`: max openness across both halves.
+                if let (
+                    megu_client::world::BlockEntityVisualState::Chest { open_count, .. },
+                    Some(megu_client::world::BlockEntityVisualState::Chest { open_count: p_open, .. }),
+                ) = (&mut visual, live.world.block_entity_visual_state(partner))
+                {
+                    *open_count = (*open_count).max(p_open);
+                }
+            }
+        }
+    }
     let inputs = BerVisualInputs {
         snapshot,
         beacon_yaw_rad: beacon_beam_yaw(live.world.world_age, live.tick_partial()),
