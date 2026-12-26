@@ -689,8 +689,8 @@ def make_root(root):
     put(root, "client-port/src/png_decode.rs", PNG_DECODE)
     put(root, "client-port/src/inflate.rs", INFLATE_CALLER)
     put(root, "core/src/simd_voxel.rs", SIMD_FILE)
-    put(root, "src/worldgen.rs", WORLDGEN)
-    put(root, "src/generation_math.rs", SIMD_FILE)
+    put(root, "worldgen/src/worldgen.rs", WORLDGEN)
+    put(root, "worldgen/src/generation_math.rs", SIMD_FILE)
     put(root, "src/play_protocol.rs", PLAY_PROTOCOL)
     put(root, "src/main.rs", MAIN)
     put(root, "src/connection_limits.rs", CONNECTION_LIMITS)
@@ -829,7 +829,7 @@ mod tests {
     }
 }
 """
-            put(root, "src/worldgen.rs", test_only)
+            put(root, "worldgen/src/worldgen.rs", test_only)
             ok, _ = check_status(root, "opt-simd-guard-worldgen")
             self.assertFalse(ok)
 
@@ -855,7 +855,7 @@ fn dispatch(x: &[f32]) -> f32 {
     x[0]
 }
 """
-            put(root, "src/generation_math.rs", transitive)
+            put(root, "worldgen/src/generation_math.rs", transitive)
             ok, _ = check_status(root, "opt-simd-guard-generation-math")
             self.assertTrue(ok)
 

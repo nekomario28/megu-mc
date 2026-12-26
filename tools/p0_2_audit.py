@@ -5,7 +5,7 @@
 
 Walks the pinned vanilla datapack (`datapacks/vanilla/`) across Overworld,
 Nether, and End and cross-checks what is actually reachable against the Rust
-parsers in `src/worldgen.rs`, `src/generation_providers.rs`, and `src/feature.rs`:
+parsers in `worldgen/src/worldgen.rs`, `worldgen/src/generation_providers.rs`, and `worldgen/src/feature.rs`:
 
   1. Density functions reachable from `noise_settings/{overworld,nether,end}`:
      implemented vs explicitly constant/zero-folded vs unsupported/missing refs.
@@ -18,7 +18,7 @@ parsers in `src/worldgen.rs`, `src/generation_providers.rs`, and `src/feature.rs
 Exits 1 if any reachable `noise_router` density function, `surface_rule`,
 `surface_condition`, `biome_is`, `Cond::Biome(u128)` mask bound, or `placement`
 modifier lacks a parser arm or target reference in the pinned datapack, or when
-the `Cond::Biome(u128)` type anchor is reverted or mismatched in src/worldgen.rs.
+the `Cond::Biome(u128)` type anchor is reverted or mismatched in worldgen/src/worldgen.rs.
 Unmapped, malformed, or unreachable natural spawn entries also fail the audit.
 """
 import argparse
@@ -93,15 +93,15 @@ def extract_match_arms(src_text, fn_marker, end_marker=None):
 
 
 def parse_rust_parsers(root=ROOT):
-    wg_src = (root / "src/worldgen.rs").read_text()
-    gp_src = (root / "src/generation_providers.rs").read_text()
-    feat_src = (root / "src/feature.rs").read_text()
+    wg_src = (root / "worldgen/src/worldgen.rs").read_text()
+    gp_src = (root / "worldgen/src/generation_providers.rs").read_text()
+    feat_src = (root / "worldgen/src/feature.rs").read_text()
     return {
         "df": extract_match_arms(wg_src, "fn parse_df(", "fn eval("),
         "surface_rule": extract_match_arms(wg_src, "fn rule_node(", "fn resolve_cond("),
         "surface_cond": extract_match_arms(wg_src, "fn parse_cond(", "fn resolve_ref("),
         "placement_modifier": extract_match_arms(
-            gp_src, "pub(crate) fn p_mod(", "// ---------- predicate / survival ----------"
+            gp_src, "fn p_mod(j: &J)", "// ---------- predicate / survival ----------"
         ),
         "configured_feature": extract_match_arms(
             feat_src, "fn p_cf(j: &J) -> Option<Cf> {", "\n}\n"
@@ -110,7 +110,7 @@ def parse_rust_parsers(root=ROOT):
 
 
 def parse_cond_biome_anchor(wg_src):
-    """Confirm the `Cond::Biome(u128)` type anchor exists in src/worldgen.rs.
+    """Confirm the `Cond::Biome(u128)` type anchor exists in worldgen/src/worldgen.rs.
 
     Fail-closed: raises AuditError when `enum Cond` or the `Biome(u128)`
     variant is missing or the variant type is not `u128`, so a revert of
@@ -119,11 +119,11 @@ def parse_cond_biome_anchor(wg_src):
     """
     m = re.search(r"enum\s+Cond\b", wg_src)
     if not m:
-        raise AuditError("missing 'enum Cond' in src/worldgen.rs")
+        raise AuditError("missing 'enum Cond' in worldgen/src/worldgen.rs")
     m2 = re.search(r"\bBiome\s*\(\s*([A-Za-z0-9_]+)\s*\)", wg_src[m.end():])
     if not m2 or m2.group(1) != "u128":
         raise AuditError(
-            f"Cond::Biome anchor is {m2.group(1) if m2 else 'missing'} in src/worldgen.rs; "
+            f"Cond::Biome anchor is {m2.group(1) if m2 else 'missing'} in worldgen/src/worldgen.rs; "
             "the u128 mask bound audit requires Biome(u128)"
         )
     return m2.group(1)
@@ -441,8 +441,11 @@ def require_runtime(body, pattern, label):
 def parse_spawn_runtime(root=ROOT, sources=None):
     """Read executable spawn dispatch rather than trusting function names alone."""
     if sources is None:
+        source_paths = {
+            "feature": "worldgen/src/feature.rs",
+        }
         sources = {
-            name: (root / f"src/{name}.rs").read_text()
+            name: (root / source_paths.get(name, f"src/{name}.rs")).read_text()
             for name in ("entity_registry", "feature", "spawn_costs", "natural_spawner",
                          "nether_spawn_rules", "spawner", "main")
         }
@@ -820,7 +823,7 @@ def audit_spawn_reachability(biomes, dim_biomes, runtime):
 
 def run_audit(root=ROOT):
     parsers = parse_rust_parsers(root)
-    anchor = parse_cond_biome_anchor((root / "src/worldgen.rs").read_text())
+    anchor = parse_cond_biome_anchor((root / "worldgen/src/worldgen.rs").read_text())
     noise_settings = load_json_dir("noise_settings")
     df_files = load_json_dir("density_function")
     noise_files = load_json_dir("noise")

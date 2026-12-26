@@ -2,15 +2,15 @@
 
 Scope: Megu `v0.1.0-beta.19` (2026-12-23), Minecraft `1.21.1`.
 
-The tree has 20 `Cargo.toml` manifests: the root `megu` server package, 15
-standalone crates (the 14 top-level crate directories plus
+The tree has 21 `Cargo.toml` manifests: the root `megu` server package, 16
+standalone crates (the 15 top-level crate directories plus
 `sdk/megu-mod-sdk`), one SDK example crate
 (`sdk/examples/wasm-counter-mod`), and three tool crates
 (`tools/offload_ffi_probe`, `tools/palette_bench`, `tools/storage_bench`).
 [`tools/layers.json`](../tools/layers.json) classifies every manifest into the
 `engine` / `platform` / `extras` tiers and `bash tools/layers_check.sh` fails on
 one it does not know, so an uncatalogued crate is a red build, not a doc gap.
-The map below shows the in-tree dependencies of the server and the 15 crates;
+The map below shows the in-tree dependencies of the server and the 16 crates;
 each package's manifest is the source of truth.
 
 ## Packages
@@ -18,6 +18,7 @@ each package's manifest is the source of truth.
 | path | package | what it owns |
 |---|---|---|
 | [../core](../core/Cargo.toml) | `megu-core` | canonical `1.21.1`/`26.3` version constants, validated `ResourceLocation`, Java-exact `LegacyRandom`/`Xoroshiro128++` RNG, vanilla `Mth` math, and the shared primitives both binaries bind to: the delta algebra and Merkle CAS ([src/block_delta.rs](../core/src/block_delta.rs), [src/merkle_cas.rs](../core/src/merkle_cas.rs)), typed coordinates and slots ([src/dim_pos.rs](../core/src/dim_pos.rs), [src/slot_coords.rs](../core/src/slot_coords.rs)), shared simulation math ([src/pose_ray.rs](../core/src/pose_ray.rs), [src/xp_curve.rs](../core/src/xp_curve.rs), [src/break_progress.rs](../core/src/break_progress.rs), [src/entity_sweep.rs](../core/src/entity_sweep.rs), [src/dye_and_items.rs](../core/src/dye_and_items.rs)) and the single wire frame envelope ([src/wire_envelope.rs](../core/src/wire_envelope.rs)) |
+| [../worldgen](../worldgen/Cargo.toml) | `megu-worldgen` | vanilla `1.21.1` world generation extracted from the root crate: datapack/noise/density pipeline ([src/worldgen.rs](../worldgen/src/worldgen.rs)), block-state registry and predicates ([src/block_registry.rs](../worldgen/src/block_registry.rs)), placements and features ([src/feature.rs](../worldgen/src/feature.rs)), trees ([src/tree.rs](../worldgen/src/tree.rs)), structure templates, jigsaw/stronghold/fortress/monument/end-city generation ([src/structure_template.rs](../worldgen/src/structure_template.rs), [src/mineshaft.rs](../worldgen/src/mineshaft.rs)), NBT/JSON/pack sources ([src/nbt.rs](../worldgen/src/nbt.rs), [src/json.rs](../worldgen/src/json.rs), [src/pack_source.rs](../worldgen/src/pack_source.rs)) |
 | [../command](../command/Cargo.toml) | `megu-command` | standalone Brigadier 1.3.10 command tree, parser/dispatcher, selector/`execute` IR and the protocol-767 command wire codec ([src/brigadier.rs](../command/src/brigadier.rs), [src/brigadier_wire.rs](../command/src/brigadier_wire.rs)); zero crates.io dependencies |
 | [../proto](../proto/Cargo.toml) | `megu-proto` | canonical protocol IR, versioned packet tables (767 and 777), the protocol-767 codec, the `VCR1` UDP proximity voice relay with its `VCFG` `megu:voice_v1` config advertisement ([src/voice_relay.rs](../proto/src/voice_relay.rs)), the bidirectional `megu:claims_v1` claim-sync codec ([src/claims_wire.rs](../proto/src/claims_wire.rs)) and the `CKH1` chunk-hash differential sync ([src/chunk_hash_sync.rs](../proto/src/chunk_hash_sync.rs)) |
 | [../state-store](../state-store/Cargo.toml) | `megu-state-store` | 64-shard `DimensionState`/`ServerContext` runtime store, the `STV1` snapshot codec, the declarative `1.21.1 ↔ 26.3` DataFixer pipeline, the pure-`std` vanilla `level.dat`/`.mca` inspector with its own gzip + binary-NBT codecs ([src/anvil_inspect.rs](../state-store/src/anvil_inspect.rs)) |
@@ -56,6 +57,7 @@ Edges point at what a crate depends on; the graph is acyclic.
 
 ```
 megu-core            (no in-tree deps)
+megu-worldgen        → megu-core, megu-proto, create-adapter?
 megu-proto           → megu-core                  [bins: megu-voice-relay, megu-friend-relay]
 megu-command         → megu-core
 megu-state-store     → megu-core                  [bin: megu-world-migrate]
@@ -73,8 +75,8 @@ megu-client          → megu-core, megu-kernel, megu-client-mesh, megu-proto
 megu-client-gpu      → megu-client, megu-client-mesh, megu-core, megu-proto,
                        megu-kernel, megu-client-ui, mod-adapter-core, mod-offload
                                                       [bin: megu-client-gpu]
-megu (root)          → megu-core, megu-command, megu-proto, megu-server-files,
-                       megu-state-store,
+megu (root)          → megu-core, megu-command, megu-proto, megu-worldgen,
+                       megu-server-files, megu-state-store,
                        mod-adapter-core?, create-adapter?, mod-offload?,
                        megu-wasm-mod-runtime?          [dev-dep: megu-client]
 ```
@@ -108,7 +110,7 @@ Twelve strict-visibility domains, each with a single state owner:
 | `network` | socket ingress, connection limits, compression, chunk ack, disconnect bookkeeping | new domain, extracted from `src/main.rs` / `src/play_protocol.rs` |
 | `world` | block registry, chunk state, dimension state, block-entity lookup | `state-store` + a new `world` domain |
 | `simulation` | tick scheduling, due machines, entity/block tick drivers | new domain, extracted from `src/main.rs` / `src/tick_queue.rs` |
-| `worldgen` | density functions, noise, carvers, features, structure templates | already one `policy.json` layer; becomes a `worldgen` crate |
+| `worldgen` | density functions, noise, carvers, features, structure templates | extracted to `worldgen/` (`megu-worldgen`); `worldgen_policy.json` owns its layer rules |
 | `gameplay` | menus, items, combat, fishing, redstone, raids, villager logic | new domain |
 | `persistence` | Anvil I/O, NBT, Save v2, tick persistence, snapshots | `state-store` + a new `persistence` domain |
 | `mod-runtime` | `java_compat`, `landing`, the live mod bridge, capability-bus wiring | new domain |
@@ -120,8 +122,10 @@ Twelve strict-visibility domains, each with a single state owner:
 
 `tools/layers_check.sh` reads
 [`evidence/foundation/module-layers/policy.json`](../evidence/foundation/module-layers/policy.json)
-as the single source of truth for allowed dependency directions — its 11
-layers already pin the source-level module graph of `src/`
+and [`worldgen_policy.json`](../evidence/foundation/module-layers/worldgen_policy.json)
+as the source of truth for allowed dependency directions — their shared
+11-layer ranks pin the source-level module graphs of root `src/` and the
+extracted `worldgen/` crate
 (fail-closed, expansion-projected; see
 [docs/development.md](development.md) 「ソースの歩き方」). The roadmap moves
 those layers from flat `src/` files into domain crates one stage at a time:
@@ -157,14 +161,15 @@ blueprint (`A1`–`A8`, `B1`–`B6`). The ratchets stay the acceptance test — 
 stage that changes any behaviour number, save-format byte, or packet byte is
 rejected, not shipped.
 
-## Standalone crates, not a workspace
+## Workspace and standalone crates
 
-There is deliberately no `[workspace]` table. Each crate is an
-independent package — its own `Cargo.toml`, version and build directory —
-held together by `path` dependencies. `cargo build` in a crate directory
-builds that crate and its path deps without touching the root; `cargo
-build` at the repository root builds the `megu` package only. `client-gpu/Cargo.lock` pins the third-party GPU stack. Cargo
-profiles are read from the package being built, so
+The root [../Cargo.toml](../Cargo.toml) defines the Cargo `[workspace]` with
+all product crates as members and `default-members = ["."]`, so `cargo build`
+at the repository root still builds the `megu` package only while `-p` or
+`--workspace` selects the other members against one `Cargo.lock` and shared
+target cache. Each crate keeps its own `Cargo.toml` and version and is held
+together by `path` dependencies. Cargo profiles are read from the root
+manifest, so
 `cargo build --profile fast` refers to the `fast` profile defined in the
 root [../Cargo.toml](../Cargo.toml) (inherits `release`, `lto = false`,
 `codegen-units = 16`, `incremental = true`).
@@ -177,7 +182,7 @@ The toolchain is pinned — `channel = "1.98.0"` in
 | package | license |
 |---|---|
 | `megu` (root) | `LGPL-3.0-or-later` |
-| all 15 standalone crates, including `megu-mod-sdk` | `LGPL-3.0-or-later` |
+| all 16 standalone crates, including `megu-mod-sdk` | `LGPL-3.0-or-later` |
 | the three tool crates and `sdk/examples/wasm-counter-mod` | `LGPL-3.0-or-later` |
 
 Every manifest declares `LGPL-3.0-or-later` in its `[package]` table, and
@@ -207,7 +212,7 @@ CARGO_TARGET_DIR=$HOME/.cache/megu-target cargo build --profile fast
 
 # Map changed paths to the harnesses that cover them before running
 # the whole suite (also: --git-diff REF, --changed-files FILE).
-python3 tools/parity_cache.py map --paths src/worldgen.rs core/src/lib.rs
+python3 tools/parity_cache.py map --paths worldgen/src/worldgen.rs core/src/lib.rs
 ```
 
 The full gates are `bash tests/verify.sh`, `bash tools/layers_check.sh`,

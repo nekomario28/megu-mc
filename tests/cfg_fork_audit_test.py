@@ -157,6 +157,23 @@ mod prod_only;
         self.source('src/prod.rs', 'let is_win = cfg!(windows);\n')
         self.check(0)
 
+    def test_dev_only_test_support_feature_gate_passes(self):
+        self.source('src/prod.rs', (
+            '#[cfg(any(test, feature = "test-support"))]\n'
+            'pub fn hook() {}\n'
+            '#[cfg(all(any(test, feature = "test-support"), megu_vanilla_data))]\n'
+            'pub fn fixture_hook() {}\n'
+        ))
+        self.check(0)
+
+    def test_cfg_test_use_import_does_not_fork_behaviour(self):
+        self.source('src/prod.rs', (
+            '#[cfg(test)]\n'
+            'use crate::fixture::helper;\n'
+            'pub fn production() {}\n'
+        ))
+        self.check(0)
+
     def test_comments_and_strings_cannot_forge(self):
         self.source('src/prod.rs', '''// #[cfg(test)] fn fake() {}
 /* cfg!(test) */

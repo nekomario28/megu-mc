@@ -217,7 +217,7 @@ let value = r#"aether:skyroot"#;
 
     def test_biome_table_from_the_datapack_fails(self):
         self.registry(blocks=None, items=None)
-        self.source('src/worldgen.rs', self.table([f'minecraft:{biome}'
+        self.source('worldgen/src/worldgen.rs', self.table([f'minecraft:{biome}'
                                                    for biome in self.BIOMES]))
         data = self.check(1, 'vanilla_registry_tables')
         self.assertEqual(data['registry']['families'], {'biomes': 8})
@@ -273,11 +273,11 @@ let value = r#"aether:skyroot"#;
 
     def test_partial_registry_artifacts_still_guard_their_family(self):
         self.registry(blocks=None, items=None)
-        self.source('src/worldgen.rs', self.table([f'minecraft:{biome}'
+        self.source('worldgen/src/worldgen.rs', self.table([f'minecraft:{biome}'
                                                    for biome in self.BIOMES]))
         self.source('src/blocks.rs', self.table(self.BLOCKS[:9]))
         findings = self.check(1, 'vanilla_registry_tables')['findings']
-        self.assertEqual([finding['file'] for finding in findings], ['src/worldgen.rs'])
+        self.assertEqual([finding['file'] for finding in findings], ['worldgen/src/worldgen.rs'])
 
     def test_malformed_registry_artifact_fails_closed(self):
         (self.root / 'assets').mkdir(parents=True, exist_ok=True)

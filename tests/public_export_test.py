@@ -120,8 +120,8 @@ def test_export(from_worktree):
         # Every clean first-party crate, the tools a public user needs to
         # regenerate data and package a release, the container entrypoint, the
         # operator docs, and the manual Pages deploy must survive the export.
-        for path in ('core/Cargo.toml', 'proto/Cargo.toml', 'state-store/Cargo.toml',
-                     'server-files/Cargo.toml', 'mod-adapter-core/Cargo.toml',
+        for path in ('core/Cargo.toml', 'proto/Cargo.toml', 'worldgen/Cargo.toml',
+                     'state-store/Cargo.toml', 'server-files/Cargo.toml', 'mod-adapter-core/Cargo.toml',
                      'create-adapter/Cargo.toml', 'mod-offload/Cargo.toml',
                      'client-port/Cargo.toml', 'client-kernel/Cargo.toml',
                      'client-app/Cargo.toml', 'tools/vanilla_data/version_pack.py',

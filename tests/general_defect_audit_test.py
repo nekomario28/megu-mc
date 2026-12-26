@@ -421,8 +421,17 @@ class PanicPathGuardTest(FixtureCase):
         })
         self.assert_guard_fails(report, self.GUARD)
 
+    def test_dev_only_test_support_feature_gates_are_test_only(self):
+        report = self.audit_files({
+            "proto/src/codec.rs": (
+                "#[cfg(any(test, feature = \"test-support\"))]\n"
+                "fn probe() { let _ = Some(1).unwrap(); }\n"
+            ),
+        })
+        self.assert_guard_passes(report, self.GUARD)
+
     def test_baseline_ceiling_boundary(self):
-        # src/worldgen.rs is pinned at 370; a fixture at exactly the pinned
+        # worldgen/src/worldgen.rs is pinned at 370; a fixture at exactly the pinned
         # count for a *new* path is impossible, so prove the boundary on a
         # path that exists in the baseline by checking a clean file passes
         # and one excess fails via the synthetic path above. Here: a file

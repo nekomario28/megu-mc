@@ -1014,18 +1014,9 @@ fn end_portal_ring_cell(
 fn end_portal_ring_matches(
     ox: i32,
     oz: i32,
-    mut cell: impl FnMut(i32, i32, &str) -> bool,
+    cell: impl FnMut(i32, i32, &str) -> bool,
 ) -> bool {
-    for d in 1..=3 {
-        if !cell(ox + d, oz, "south")
-            || !cell(ox + d, oz + 4, "north")
-            || !cell(ox, oz + d, "east")
-            || !cell(ox + 4, oz + d, "west")
-        {
-            return false;
-        }
-    }
-    true
+    megu_worldgen::end_portal_ring_matches(ox, oz, cell)
 }
 
 /// Vanilla `EndPortalBlock`'s `?vvv? / >???<x3 / ?^^^?` aisle: the 5x5 ring

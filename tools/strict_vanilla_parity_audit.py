@@ -99,28 +99,28 @@ class AuditError(Exception):
 # text loading + small structural helpers
 # ---------------------------------------------------------------------------
 
-# Every src/*.rs file a gate reads. Keeping the set explicit (instead of
-# globbing all of src/) keeps a full audit under a second and makes the
+# Every repository-relative source file a gate reads. Keeping the set explicit
+# (instead of globbing src/) keeps a full audit under a second and makes the
 # inputs a gate sees deterministic.
 AUDIT_FILES = (
-    "chest_loot.rs",
-    "combat_and_health.rs",
-    "entity_fluid.rs",
-    "entity_push.rs",
-    "feature.rs",
-    "generated_content.rs",
-    "main.rs",
-    "menus_and_items.rs",
-    "mob_behaviors.rs",
-    "natural_spawner.rs",
-    "play_protocol.rs",
-    "player_mechanisms.rs",
-    "redstone.rs",
-    "redstone_world.rs",
-    "single_piece_structures.rs",
-    "structure_template.rs",
-    "villager_raid.rs",
-    "world_mechanisms.rs",
+    "src/chest_loot.rs",
+    "src/combat_and_health.rs",
+    "src/entity_fluid.rs",
+    "src/entity_push.rs",
+    "worldgen/src/feature.rs",
+    "src/generated_content.rs",
+    "src/main.rs",
+    "src/menus_and_items.rs",
+    "src/mob_behaviors.rs",
+    "src/natural_spawner.rs",
+    "src/play_protocol.rs",
+    "src/player_mechanisms.rs",
+    "src/redstone.rs",
+    "src/redstone_world.rs",
+    "worldgen/src/single_piece_structures.rs",
+    "worldgen/src/structure_template.rs",
+    "src/villager_raid.rs",
+    "src/world_mechanisms.rs",
 )
 
 
@@ -137,12 +137,11 @@ def load_texts(root):
     """
     from rust_module_files import read_rust_module_text
 
-    src = root / "src"
-    if not src.is_dir():
+    if not (root / "src").is_dir():
         raise AuditError(f"no src/ directory under root {root}")
     texts = {}
-    for name in AUDIT_FILES:
-        path = src / name
+    for rel in AUDIT_FILES:
+        path = root / rel
         if not path.is_file():
             continue
         try:
@@ -152,7 +151,7 @@ def load_texts(root):
         live, tests = vpa.mask_test_regions(
             vpa.live_text(raw), vpa.code_skeleton(raw)
         )
-        texts[f"src/{path.name}"] = (live, tests, vpa.code_skeleton(live))
+        texts[rel] = (live, tests, vpa.code_skeleton(live))
     return texts
 
 
@@ -418,7 +417,7 @@ def gate3_structure_loot(texts):
     ):
         if table not in all_live:
             g["findings"].append(f"no live structure emits loot table {table}")
-    structures = _live(texts, "src/single_piece_structures.rs")
+    structures = _live(texts, "worldgen/src/single_piece_structures.rs")
     if "desert_pyramid" in structures and "tnt" not in structures:
         g["findings"].append(
             "desert_pyramid has no TNT trap in structure generation")

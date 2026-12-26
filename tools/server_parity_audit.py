@@ -188,16 +188,24 @@ def line_number_at(text: str, offset: int) -> int:
 
 
 def collect_prod_rust_files(repo: Path) -> list[tuple[str, str]]:
-    """Return `(rel_path, cleaned_non_test_source)` for production `src/**/*.rs`."""
-    src_dir = repo / "src"
-    if not src_dir.is_dir():
-        return []
+    """Return `(rel_path, cleaned_non_test_source)` for production crate sources.
+
+    Scans the root `src/` plus the extracted `worldgen/src/` crate so moving a
+    generation module into its own crate keeps it under the same invariants.
+    """
+    source_dirs = [repo / "src"]
+    worldgen = repo / "worldgen" / "src"
+    if worldgen.is_dir():
+        source_dirs.append(worldgen)
     files: list[tuple[str, str]] = []
-    for rs_file in sorted(src_dir.rglob("*.rs")):
-        if rs_file.name.endswith("_tests.rs"):
+    for src_dir in source_dirs:
+        if not src_dir.is_dir():
             continue
-        rel = rs_file.relative_to(repo).as_posix()
-        files.append((rel, clean_non_test(rs_file.read_text(encoding="utf-8"))))
+        for rs_file in sorted(src_dir.rglob("*.rs")):
+            if rs_file.name.endswith("_tests.rs"):
+                continue
+            rel = rs_file.relative_to(repo).as_posix()
+            files.append((rel, clean_non_test(rs_file.read_text(encoding="utf-8"))))
     return files
 
 

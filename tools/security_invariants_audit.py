@@ -29,7 +29,7 @@ NETWORK_FILES = (
 )
 FILES_STATIC = (
     "src/server_ops.rs",
-    "src/nbt.rs",
+    "worldgen/src/nbt.rs",
     "client-app/src/integrated.rs",
     "src/main.rs",
     "proto/src/wire.rs",
@@ -156,7 +156,7 @@ def audit(root):
             has("src/ingress_guard.rs", r"const MAX_PLAY_FRAME:\s*usize\s*=\s*2\s*\*\s*1024\s*\*\s*1024\s*-\s*1\s*;")
             and has(play, r"if len == 0 \|\| len as usize > ingress_guard::MAX_PLAY_FRAME\s*\{")),
         "exact bounded decompression": has(limits, r"fn inflate_exact\([\s\S]*?reserve_spare\(length\.saturating_add\(1\)\)[\s\S]*?status\s*!=\s*Status::StreamEnd\s*\|\|\s*self\.inflate\.total_out\(\)\s*!=\s*length as u64\s*\|\|\s*self\.inflate\.total_in\(\)\s*!=\s*body\.len\(\) as u64"),
-        "NBT container depth cap": len(re.findall(r"if depth >= 512\s*\{\s*return Err\(\"NBT exceeds container depth\"\)", sources["src/nbt.rs"])) >= 4,
+        "NBT container depth cap": len(re.findall(r"if depth >= 512\s*\{\s*return Err\(\"NBT exceeds container depth\"\)", sources["worldgen/src/nbt.rs"])) >= 4,
         "server push rejects JARs": has(mod, r"if is_server_push_url\(&entry\.download_url\)\s*\{\s*if !has_suffix_ci\(&entry\.file_name, \"\.mmod\"\)\s*\{\s*return Err\([^;]*;\s*\}\s*validate_mmod_file_name\(&entry\.file_name\)\?;\s*return Ok\(\(ModSourceKind::ServerDeclarativeMmod, true\)\)"),
         "integrated loopback ephemeral port": has("client-app/src/integrated.rs", r"INTEGRATED_BIND_IP:\s*Ipv4Addr\s*=\s*Ipv4Addr::LOCALHOST\s*;") and has("client-app/src/integrated.rs", r"TcpListener::bind\(\(INTEGRATED_BIND_IP,\s*0\)\)"),
         "canonical protocol 767 frame cap": (

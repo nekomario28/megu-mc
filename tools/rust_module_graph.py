@@ -12,7 +12,9 @@ import re
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
-POLICY = ROOT / "evidence/foundation/module-layers/policy.json"
+POLICY_DIR = "evidence/foundation/module-layers"
+POLICY = ROOT / POLICY_DIR / "policy.json"
+WORLDGEN_POLICY = ROOT / POLICY_DIR / "worldgen_policy.json"
 IDENT = re.compile(r"[A-Za-z_][A-Za-z_0-9]*")
 RAW = re.compile(r'(?:br|cr|r)(#*)"')
 CHAR = re.compile(r"'(?:[^'\\\n]|\\(?:[nrt0'\"\\]|x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}))'")
@@ -99,19 +101,96 @@ def split_modules(items):
     return modules
 
 
-def expanded_modules(root):
+def _policy_data(root=ROOT):
+    """Root-crate and megu-worldgen policy documents for one checkout."""
+    base = Path(root) / POLICY_DIR
+    return (
+        json.loads((base / "policy.json").read_text()),
+        json.loads((base / "worldgen_policy.json").read_text()),
+    )
+
+
+def _union(items):
+    out = []
+    for item in items:
+        if item not in out:
+            out.append(item)
+    return out
+
+
+def merged_policy(root=ROOT):
+    """Combined policy view for the source-bound inspector.
+
+    Each on-disk policy keeps only the modules and outgoing edges owned by its
+    crate; the inspector still needs one graph with the shared layer ordering,
+    so this view merges the layer ranks, explicit-generation owners, forbidden
+    edges, allowed edges and accepted identities without editing either file.
+    """
+    root_policy, worldgen_policy = _policy_data(root)
+    layers = []
+    for index in range(max(len(root_policy["layers"]), len(worldgen_policy["layers"]))):
+        layer = []
+        for policy in (root_policy, worldgen_policy):
+            if index < len(policy["layers"]):
+                for name in policy["layers"][index]:
+                    if name not in layer:
+                        layer.append(name)
+        layers.append(layer)
+    merged = dict(root_policy)
+    merged["scope"] = (
+        "Merged view of policy.json (root megu crate) and worldgen_policy.json "
+        "(megu-worldgen crate): non-test rustc expansion projected onto explicit "
+        "module paths."
+    )
+    merged["layers"] = layers
+    for key in ("explicit_generation_modules", "forbidden", "allowed_edges",
+                "accepted_errors", "allowed_root_bindings"):
+        merged[key] = _union(list(root_policy.get(key, []))
+                             + list(worldgen_policy.get(key, [])))
+    return merged
+
+
+class _MergedPolicy:
+    """Path-like policy view: check_layers.py reads POLICY.read_text()."""
+
+    def __init__(self, root=ROOT):
+        self.root = Path(root)
+
+    @property
+    def primary(self):
+        return self.root / POLICY_DIR / "policy.json"
+
+    def __fspath__(self):
+        return str(self.primary)
+
+    def __str__(self):
+        return str(self.primary)
+
+    def exists(self):
+        return self.primary.is_file()
+
+    def read_text(self, encoding="utf-8"):
+        return json.dumps(merged_policy(self.root), indent=2)
+
+
+POLICY = _MergedPolicy(ROOT)
+
+
+def expanded_modules(root, package="megu", target=("--bin", "megu"),
+                     features=("--all-features",)):
     env = dict(os.environ)
     # This private diagnostic flag is isolated to this subprocess and this crate.
     # The dedicated cache never supplies a runtime executable or substitutes a
     # prior source dump. Empty/failed expansion is a hard failure.
-    env["RUSTC_BOOTSTRAP"] = "megu"
-    cache = Path(env.get("CARGO_TARGET_DIR", str(root / "target"))).resolve() / "module-graph"
+    env["RUSTC_BOOTSTRAP"] = package.replace("-", "_")
+    cache = Path(env.get("CARGO_TARGET_DIR", str(root / "target"))).resolve() / f"module-graph-{package}"
     env["CARGO_TARGET_DIR"] = str(cache)
     result = subprocess.run(
-        ["cargo", "rustc", "--offline", "--locked", "--all-features", "--bin", "megu",
-         "--", "-Zunpretty=expanded"], cwd=root, env=env, capture_output=True, text=True, timeout=300)
+        ["cargo", "rustc", "--offline", "--locked", "-p", package, *target,
+         *features, "--", "-Zunpretty=expanded"],
+        cwd=root, env=env, capture_output=True, text=True, timeout=300)
     if result.returncode or not result.stdout.strip():
-        raise ValueError(f"Rust expansion unavailable (exit {result.returncode}): {result.stderr[-3000:]}")
+        raise ValueError(f"Rust expansion unavailable for {package} (exit {result.returncode}): {result.stderr[-3000:]}")
     return split_modules(strip_macro_definitions(tokens(result.stdout)))
 
 
@@ -130,7 +209,8 @@ def group_names(items, start):
     return names
 
 
-def references(items, modules, strict=False):
+def references(items, modules, strict=False, root_bindings=()):
+    allowed_bindings = set(root_bindings)
     found = set()
     for i, item in enumerate(items):
         if item == "mod":
@@ -147,26 +227,44 @@ def references(items, modules, strict=False):
         names = group_names(items, start) if items[start] == "{" else [items[start]]
         for name in names:
             if name in modules: found.add(name)
-            elif strict: raise ValueError(f"generation dependency hidden behind root binding {name!r}")
+            elif strict and name not in allowed_bindings:
+                raise ValueError(f"generation dependency hidden behind root binding {name!r}")
     return found
 
 
 def source_graph(root=ROOT):
-    policy = json.loads((root / "evidence/foundation/module-layers/policy.json").read_text())
-    bodies = expanded_modules(root)
+    root = Path(root)
+    root_policy = json.loads((root / POLICY_DIR / "policy.json").read_text())
+    worldgen_policy = json.loads((root / POLICY_DIR / "worldgen_policy.json").read_text())
+    root_bodies = expanded_modules(root, "megu", ("--bin", "megu"), ("--all-features",))
+    worldgen_bodies = expanded_modules(
+        root, "megu-worldgen", ("--lib",),
+        ("--no-default-features", "--features", "mod-suite"))
     if any(items[i:i + 3] == ["extern", "crate", "self"]
+           for bodies in (root_bodies, worldgen_bodies)
            for items in bodies.values() for i in range(len(items) - 2)):
         raise ValueError("indirect self-crate aliases require a resolved-symbol graph")
-    modules = set(bodies)
-    expected = {name for layer in policy["layers"] for name in layer}
+    modules = set(root_bodies) | set(worldgen_bodies)
+    worldgen_modules = set(worldgen_bodies)
+    expected = ({name for layer in root_policy["layers"] for name in layer}
+                | {name for layer in worldgen_policy["layers"] for name in layer})
     if modules != expected:
         raise ValueError(f"module policy mismatch: added={sorted(modules - expected)}, missing={sorted(expected - modules)}")
     edges = {("main", name) for name in modules - {"main"}}
-    for name, items in bodies.items():
-        for target in references(items, modules, name in policy["explicit_generation_modules"]):
+    root_strict = set(root_policy["explicit_generation_modules"])
+    worldgen_strict = set(worldgen_policy["explicit_generation_modules"])
+    root_bindings = set(root_policy.get("allowed_root_bindings", []))
+    worldgen_bindings = set(worldgen_policy.get("allowed_root_bindings", []))
+    for name, items in root_bodies.items():
+        for target in references(items, modules, name in root_strict, root_bindings):
             if name != target: edges.add((name, target))
+    for name, items in worldgen_bodies.items():
+        for target in references(items, worldgen_modules, name in worldgen_strict,
+                                 worldgen_bindings):
+            if name != target: edges.add((name, target))
+    merged = merged_policy(root)
     return dict(modules=sorted(modules), depends=sorted(edges), roots=["main"],
-                layers=policy["layers"], forbidden=policy["forbidden"])
+                layers=merged["layers"], forbidden=merged["forbidden"])
 
 
 if __name__ == "__main__":

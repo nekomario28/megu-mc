@@ -669,13 +669,22 @@ def line_of(text, pos):
     return text.count('\n', 0, pos) + 1
 
 
+def source_roots(root):
+    """Production crate source roots: the server crate plus extracted worldgen."""
+    roots = [root / 'src']
+    worldgen = root / 'worldgen' / 'src'
+    if worldgen.is_dir():
+        roots.append(worldgen)
+    return roots
+
+
 def parse_tree(root):
     """Read all src/**/*.rs once; collect providers and per-file texts."""
-    srcdir = root / 'src'
     items = []
     providers = {'accessors': {}, 'statics': {}, 'wrappers': {}, 'proxies': {},
                  'proxy_escapes': {}}
-    for file in sorted(srcdir.rglob('*.rs')):
+    files = sorted(file for srcdir in source_roots(root) for file in srcdir.rglob('*.rs'))
+    for file in files:
         path = file.relative_to(root).as_posix()
         text = file.read_text(encoding='utf-8')
         prep = prepare_file(path, text)
@@ -785,7 +794,8 @@ def audit(root, baseline, bootstrap=False):
             improvements.append(dict(file=path, current=0, baseline=limit))
     report_findings.sort(key=lambda f: (f['file'], f['line'], f['rule']))
     return dict(ok=not report_findings,
-                files_scanned=sum(1 for _ in (root / 'src').rglob('*.rs')),
+                files_scanned=sum(1 for srcdir in source_roots(root)
+                                  for _ in srcdir.rglob('*.rs')),
                 findings=report_findings, improvements=improvements,
                 counts={p: n for p, n in sorted(counts.items()) if n},
                 providers=dict(accessors=len(providers['accessors']),

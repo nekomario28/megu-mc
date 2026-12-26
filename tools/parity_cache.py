@@ -57,6 +57,7 @@ STANDALONE_CRATES = (
     "state-store",
     "server-files",
     "core",
+    "worldgen",
 )
 
 # Extra harnesses a crate change can affect beyond its own cargo test.
@@ -90,10 +91,6 @@ FOCUSED_RUST = {
     "src/anvil_io.rs": ("anvil_io",),
     "src/server_reliability.rs": ("server_reliability_tests",),
     "src/operator_ux.rs": ("operator_ux_tests",),
-    "src/worldgen.rs": ("generation_contract_tests",),
-    "src/mineshaft.rs": ("mineshaft_tests",),
-    "src/mineshaft_layout.rs": ("mineshaft_tests",),
-    "src/mineshaft_piece.rs": ("mineshaft_tests",),
     "command/src/brigadier.rs": ("brigadier_tests",),
     "command/src/brigadier_wire.rs": ("brigadier_wire_tests",),
     "src/minecart.rs": ("minecart_tests",),
@@ -103,7 +100,6 @@ FOCUSED_RUST = {
     "src/scheduled_ticks.rs": ("tick_tests",),
     "src/save_v2.rs": ("persistence_tests",),
     "src/tick_persistence.rs": ("persistence_tests",),
-    "src/block_registry.rs": ("registry_tests",),
     "src/entity_registry.rs": ("registry_tests",),
 }
 
@@ -523,7 +519,7 @@ class CacheContract(unittest.TestCase):
 
 class MapContract(unittest.TestCase):
     def test_every_standalone_crate_maps_to_its_own_cargo_test(self):
-        self.assertEqual(len(STANDALONE_CRATES), 10)
+        self.assertEqual(len(STANDALONE_CRATES), 11)
         for crate in STANDALONE_CRATES:
             commands = map_changed_files([f"{crate}/src/lib.rs"])
             self.assertIn(crate_test(crate), commands, crate)
@@ -576,18 +572,21 @@ class MapContract(unittest.TestCase):
                          ["python3 tests/mod_fallback_test.py"])
 
     def test_src_paths_get_gates_and_focused_hints(self):
-        commands = map_changed_files(["src/worldgen.rs"])
+        commands = map_changed_files(["src/anvil_io.rs"])
         for gate in SRC_GATES:
             self.assertIn(gate, commands)
-        self.assertIn(focused_test("generation_contract_tests"), commands)
+        self.assertIn(focused_test("anvil_io"), commands)
         self.assertNotIn(RUST_SUITE, commands,
                          "a focused hint exists; the full suite is the fallback only")
-        commands = map_changed_files(["src/anvil_io.rs"])
-        self.assertIn(focused_test("anvil_io"), commands)
         commands = map_changed_files(["src/server_reliability.rs"])
         self.assertIn(focused_test("server_reliability_tests"), commands)
         commands = map_changed_files(["src/operator_ux.rs"])
         self.assertIn(focused_test("operator_ux_tests"), commands)
+
+    def test_worldgen_crate_changes_map_to_its_own_crate_tests(self):
+        commands = map_changed_files(["worldgen/src/worldgen.rs"])
+        self.assertIn(crate_test("worldgen"), commands)
+        self.assertNotIn(RUST_SUITE, commands)
 
     def test_src_test_module_maps_to_itself_and_unknown_src_falls_back(self):
         self.assertIn(focused_test("mineshaft_tests"),
@@ -595,10 +594,12 @@ class MapContract(unittest.TestCase):
         self.assertIn(RUST_SUITE, map_changed_files(["src/mob_ai.rs"]))
 
     def test_multi_path_union_and_normalization(self):
-        commands = map_changed_files(["./proto/src/lib.rs", "src/worldgen.rs",
-                                      "README.md", "tools/mod_launcher.py"])
+        commands = map_changed_files(["./proto/src/lib.rs", "src/anvil_io.rs",
+                                      "worldgen/src/worldgen.rs", "README.md",
+                                      "tools/mod_launcher.py"])
         self.assertIn(crate_test("proto"), commands)
-        self.assertIn(focused_test("generation_contract_tests"), commands)
+        self.assertIn(focused_test("anvil_io"), commands)
+        self.assertIn(crate_test("worldgen"), commands)
         self.assertIn("python3 tests/mod_fallback_test.py", commands)
         self.assertEqual(commands, sorted(commands))
         self.assertEqual(map_changed_files(["unmapped/file.py"]), [])

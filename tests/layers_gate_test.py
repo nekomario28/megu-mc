@@ -69,10 +69,17 @@ def local_path_dep_closure(root, manifest):
 def fixture():
     with tempfile.TemporaryDirectory(prefix="spine-layers-") as tmp:
         root = Path(tmp)
-        for name in ("src", "tools", "bin", "evidence/foundation/module-layers"):
+        for name in ("src", "worldgen/src", "tools", "bin",
+                     "evidence/foundation/module-layers"):
             (root / name).mkdir(parents=True)
         for path in (ROOT / "src").glob("*.rs"):
             shutil.copy2(path, root / "src" / path.name)
+        # The extracted worldgen crate is the second policy owner. Copy its
+        # sources into the fixture so a planted edge never mutates the checkout.
+        for name in ("Cargo.toml", "build.rs"):
+            shutil.copy2(ROOT / "worldgen" / name, root / "worldgen" / name)
+        for path in (ROOT / "worldgen" / "src").glob("*.rs"):
+            shutil.copy2(path, root / "worldgen" / "src" / path.name)
         # `cargo rustc` expands the crate but never runs it, and `config_packets.bin`
         # is read at run time (src/main.rs). It used to be committed; it is generated
         # now (tools/vanilla_data/gen_vanilla_data.sh), so the fixture must not need it
@@ -96,6 +103,8 @@ def fixture():
                              len(parts) - 1)
                     mounts.add(str(Path(*parts[:i + 1])))
         for dep in sorted(mounts):
+            if dep == "worldgen":
+                continue  # copied above so mutations stay inside the fixture
             src_dep = (ROOT / dep).resolve()
             if src_dep.is_dir():
                 dst = root / dep
@@ -103,7 +112,8 @@ def fixture():
                 dst.symlink_to(src_dep, target_is_directory=True)
         for name in ("rust_module_graph.py", "check_layers.py"):
             shutil.copy2(ROOT / "tools" / name, root / "tools" / name)
-        for name in ("deps.py", "deps_target.py", "policy.json", "gate_probe.py"):
+        for name in ("deps.py", "deps_target.py", "policy.json",
+                     "worldgen_policy.json", "gate_probe.py"):
             shutil.copy2(ROOT / "evidence/foundation/module-layers" / name,
                          root / "evidence/foundation/module-layers" / name)
         yield root
@@ -138,7 +148,7 @@ class LayerGateTests(unittest.TestCase):
                          "use crate::{tree::TreeExtra, block_registry::BReg as _};\n",
                          "use crate::{{tree as hidden}};\n"]:
             with self.subTest(imported=imported), fixture() as root:
-                p = root / "src/worldgen.rs"
+                p = root / "worldgen/src/worldgen.rs"
                 p.write_text(imported + p.read_text())
                 code, output = run(root)
                 self.assertNotEqual(code, 0, output)
@@ -146,7 +156,7 @@ class LayerGateTests(unittest.TestCase):
 
     def test_same_checkout_changes_and_restoration_reexpand(self):
         with fixture() as root:
-            p = root / "src/worldgen.rs"
+            p = root / "worldgen/src/worldgen.rs"
             original = p.read_text()
             code, output = run(root)
             self.assertEqual(code, 0, output)
@@ -168,7 +178,7 @@ class LayerGateTests(unittest.TestCase):
 
     def test_terrain_cannot_depend_on_population_implementation_again(self):
         with fixture() as root:
-            p = root / "src/worldgen.rs"
+            p = root / "worldgen/src/worldgen.rs"
             original = p.read_text()
             code, output = run(root)
             self.assertEqual(code, 0, output)
@@ -182,7 +192,7 @@ class LayerGateTests(unittest.TestCase):
 
     def test_tree_cannot_depend_on_feature_again(self):
         with fixture() as root:
-            p = root / "src/tree.rs"
+            p = root / "worldgen/src/tree.rs"
             original = p.read_text()
             code, output = run(root)
             self.assertEqual(code, 0, output)
@@ -196,7 +206,7 @@ class LayerGateTests(unittest.TestCase):
 
     def test_generation_context_cannot_depend_on_placement_implementations(self):
         with fixture() as root:
-            p = root / "src/generation_context.rs"
+            p = root / "worldgen/src/generation_context.rs"
             original = p.read_text()
             code, output = run(root)
             self.assertEqual(code, 0, output)
@@ -211,7 +221,7 @@ class LayerGateTests(unittest.TestCase):
     def test_shared_primitives_cannot_depend_on_terrain_generation(self):
         for owner in ["json", "generation_math"]:
             with self.subTest(owner=owner), fixture() as root:
-                p = root / f"src/{owner}.rs"
+                p = root / f"worldgen/src/{owner}.rs"
                 original = p.read_text()
                 code, output = run(root)
                 self.assertEqual(code, 0, output)
@@ -225,22 +235,21 @@ class LayerGateTests(unittest.TestCase):
 
     def test_macro_shadow_is_seen_at_the_expanded_call_site(self):
         with fixture() as root:
-            p = root / "src/main.rs"
+            p = root / "worldgen/src/worldgen.rs"
             macro = '''macro_rules! println {
                 () => {{ let _: Option<crate::tree::TreeExtra> = None; }};
                 ($($args:tt)+) => { ::std::println!($($args)*) };
             }
             '''
-            p.write_text(p.read_text().replace("mod landing;", macro + "mod landing;", 1))
-            p = root / "src/worldgen.rs"
-            p.write_text(p.read_text() + "\nfn gate_shadow_proof() { println!(); }\n")
+            p.write_text(macro + p.read_text()
+                         + "\nfn gate_shadow_proof() { println!(); }\n")
             code, output = run(root)
             self.assertNotEqual(code, 0, output)
             self.assertIn("deps.py: [forbidden-dependency] worldgen", output)
 
     def test_cfg_and_stringify_are_decided_by_rustc(self):
         with fixture() as root:
-            p = root / "src/worldgen.rs"
+            p = root / "worldgen/src/worldgen.rs"
             p.write_text(p.read_text() + '''
                 #[cfg(all(test))] use crate::tree::TreeExtra;
                 #[cfg(all(test, feature="java-compat"))]

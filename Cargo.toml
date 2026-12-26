@@ -5,6 +5,7 @@ members = [
     "core",
     "command",
     "proto",
+    "worldgen",
     "state-store",
     "server-files",
     "mod-offload",
@@ -20,7 +21,7 @@ members = [
 ]
 # Keep `cargo build`/`cargo test` at repo root focused on the root server crate
 # by default (preserving CI & mutation-harness semantics) while unifying one
-# Cargo.lock and shared target cache across all 16 product crates (`-p ...` or
+# Cargo.lock and shared target cache across all 17 product crates (`-p ...` or
 # `--workspace`).
 default-members = ["."]
 exclude = [
@@ -106,6 +107,9 @@ incremental = true
 debug = 0
 opt-level = 2
 
+[profile.dev-iter.package.megu-worldgen]
+opt-level = 2
+
 [features]
 # Opt-in CI-only Java fixtures; tests hard-fail without native files.
 native-oracle = []
@@ -128,6 +132,7 @@ mod-suite = [
     "dep:create-adapter",
     "dep:mod-offload",
     "dep:megu-wasm-mod-runtime",
+    "megu-worldgen/mod-suite",
 ]
 
 [dependencies]
@@ -140,6 +145,7 @@ create-adapter = { path = "create-adapter", optional = true }
 megu-core = { path = "core" }
 megu-command = { path = "command" }
 megu-proto = { path = "proto" }
+megu-worldgen = { path = "worldgen" }
 megu-server-files = { path = "server-files" }
 megu-state-store = { path = "state-store" }
 mod-offload = { path = "mod-offload", optional = true }
@@ -163,3 +169,4 @@ signal-hook = "0.4.4"
 # client's production `encode_*`/decode surface against the server's own
 # codecs. `client-app` does not depend on `megu`, so the edge stays acyclic.
 megu-client = { path = "client-app" }
+megu-worldgen = { path = "worldgen", features = ["test-support"] }

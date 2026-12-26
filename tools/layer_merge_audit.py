@@ -136,9 +136,6 @@ SITES = {
     ('client-port/src/vanilla_plus_nature.rs', 'layered_clouds_inner'): (
         'low-to-high', 'last-wins', 'not-a-merge',
         'cloud deck layers, a rendering stack.'),
-    ('client-ui/src/retained_cache.rs', 'composite'): (
-        'low-to-high', 'last-wins', 'not-a-merge',
-        'UI layer compositing, a draw order.'),
     ('client-gpu/src/recipe_ingest.rs', 'build_item_icon_atlas_with_colors'): (
         'high-to-low', 'first-wins', 'high',
         'layers arrive lowest-first, the `.rev()` walk visits the highest '
@@ -171,11 +168,11 @@ EXTRAS = {
         'single-layer', 'last-wins', 'high',
         'folds the official JAR, the lowest layer; resource packs fold after '
         'it in the caller.'),
-    ('src/worldgen.rs', 'dp_files_one'): (
+    ('worldgen/src/worldgen.rs', 'dp_files_one'): (
         'low-to-high', 'delegated', 'high',
         'walks `dp_pack_worldgen_files` (low-to-high over `wg_packs`) and inserts '
         'each key over the vanilla JAR base so later packs win.'),
-    ('src/worldgen.rs', 'register_datapack_dimensions'): (
+    ('worldgen/src/worldgen.rs', 'register_datapack_dimensions'): (
         'low-to-high', 'last-wins', 'high',
         'dimension sources arrive in pack order; a later pack re-registers '
         'the same key.'),
@@ -184,13 +181,17 @@ EXTRAS = {
         'per-id sound event merge in a helper: `replace: true` overwrites and '
         'a merge appends variants in layer order. The sound fixture owns it; '
         'declared here so the file is not silently unexamined.'),
-    ('src/block_registry.rs', 'dp_tag_files'): (
+    ('worldgen/src/block_registry.rs', 'dp_tag_files'): (
         'low-to-high', 'last-wins', 'high',
         'walks `pack_source::pack_dirs()`, which sorts `datapacks/vanilla` '
         'first and the rest by name (low-to-high); `insert` keeps the last '
         'write, so the highest-priority pack supplies a tag id two packs '
         'define. The caller owns the member-level merge, including '
         '`required` resolution.'),
+    ('client-ui/src/retained_cache.rs', 'composite'): (
+        'delegated', 'delegated', 'not-a-merge',
+        'UI layer compositing delegates the single-pass merge to `merge_once`; '
+        'a draw order, not a resource-layer priority merge.'),
 }
 
 # Declared sites that resolve to the lowest layer today. Each entry names the

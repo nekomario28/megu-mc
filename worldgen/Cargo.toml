@@ -1,0 +1,19 @@
+[package]
+name = "megu-worldgen"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "LGPL-3.0-or-later"
+
+[features]
+mod-suite = ["dep:create-adapter"]
+# Exposes process-global test hooks (`WORLD_TEST_LOCK`, `worldgen_test_support`,
+# `block_*_test_support`, `mineshaft_test_support`) for root `megu` integration
+# tests without shipping them in production builds.
+test-support = []
+
+[dependencies]
+megu-core = { path = "../core" }
+megu-proto = { path = "../proto" }
+flate2 = { version = "1.1.10", default-features = false, features = ["rust_backend"] }
+create-adapter = { path = "../create-adapter", optional = true }

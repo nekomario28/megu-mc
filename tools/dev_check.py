@@ -110,6 +110,7 @@ STANDALONE_CRATES = (
     "state-store",
     "server-files",
     "core",
+    "worldgen",
 )
 
 # Tracked tool/test files the workspace check inventories next to the crates.
@@ -236,8 +237,12 @@ def check_toolchain_installed(timeout_ms):
 
 
 def check_build_inputs():
-    """Every literal include_str!/include_bytes! path must exist, or the crate cannot build."""
-    sources = sorted((ROOT / "src").glob("*.rs"))
+    """Every literal include_str!/include_bytes! path must exist, or a crate cannot build."""
+    roots = [ROOT / "src"]
+    worldgen_src = ROOT / "worldgen" / "src"
+    if worldgen_src.is_dir():
+        roots.append(worldgen_src)
+    sources = sorted(path for root in roots for path in root.glob("*.rs"))
     executed = f"ran: scanned {len(sources)} src/*.rs for include_str!/include_bytes!"
     if not sources:
         return Result("build_inputs", MISSING, "no src/*.rs", executed, required=True,
@@ -462,8 +467,8 @@ def check_workspace():
     if not fast:
         missing.append("[profile.fast] in Cargo.toml")
     missing.extend(rel for rel in WORKSPACE_FILES if not (ROOT / rel).is_file())
-    executed = ("ran: checked the 10 standalone crates, [profile.fast] and "
-                + ", ".join(WORKSPACE_FILES))
+    executed = (f"ran: checked the {len(STANDALONE_CRATES)} standalone crates, "
+                + "[profile.fast] and " + ", ".join(WORKSPACE_FILES))
     if missing:
         return Result("workspace", MISSING, f"{len(missing)} piece(s) absent", executed,
                       detail="missing: " + "; ".join(missing))

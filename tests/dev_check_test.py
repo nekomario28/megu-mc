@@ -522,7 +522,7 @@ class WorkspaceInventoryContract(unittest.TestCase):
         for crate in ("client-port", "client-kernel", "client-app", "client-ui",
                       "client-gpu", "mod-offload", "mod-adapter-core",
                       "create-adapter", "proto", "state-store",
-                      "server-files", "core"):
+                      "server-files", "core", "worldgen"):
             crate_dir = self.fixture.root / crate
             crate_dir.mkdir(exist_ok=True)
             (crate_dir / "Cargo.toml").write_text(
@@ -550,14 +550,14 @@ class WorkspaceInventoryContract(unittest.TestCase):
         code, output = self.fixture.run()
         self.assertEqual(code, 0, output)
         self.assertEqual(self.fixture.statuses(output)["workspace"], "OK")
-        self.assertIn("12 crates", output)
+        self.assertIn("13 crates", output)
 
-    def test_each_of_the_twelve_crates_is_individually_inventoried(self):
+    def test_each_of_the_thirteen_crates_is_individually_inventoried(self):
         self.fill_workspace()
         crates = ("core", "proto", "state-store", "server-files", "mod-adapter-core",
                   "create-adapter", "mod-offload", "client-kernel", "client-port",
-                  "client-ui", "client-app", "client-gpu")
-        self.assertEqual(len(set(crates)), 12)
+                  "client-ui", "client-app", "client-gpu", "worldgen")
+        self.assertEqual(len(set(crates)), 13)
         for crate in crates:
             with self.subTest(crate=crate):
                 shutil.rmtree(self.fixture.root / crate)

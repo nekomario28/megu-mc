@@ -219,7 +219,7 @@ GENERIC_PREFIXES = (
 # Directory prefixes whose production code is scanned for both mod-ID
 # literals and vanilla-only namespace suffix traps.
 SCANNED_PREFIXES = (
-    'src/', 'client-port/src/', 'client-gpu/src/', 'client-app/src/',
+    'src/', 'worldgen/src/', 'client-port/src/', 'client-gpu/src/', 'client-app/src/',
     'mod-adapter-core/src/',
 )
 TRAP_PREFIXES = SCANNED_PREFIXES + GENERIC_PREFIXES
@@ -421,15 +421,16 @@ def audit(root, baseline, trap_baseline=None, table_baseline=None,
     names, families = registry_vocabulary(root)
     clients = client_prefixes(root)
     dirs = tuple(dict.fromkeys((
-        'src', 'client-port/src', 'client-gpu/src', 'client-app/src',
+        'src', 'worldgen/src', 'client-port/src', 'client-gpu/src', 'client-app/src',
         'mod-adapter-core/src', 'mod-offload/src', 'server-files/src', 'proto/src',
         'client-kernel/src', 'wasm-mod-runtime/src', 'core/src', 'command/src', 'state-store/src',
         *(prefix.rstrip('/') for prefix in clients))))
-    spread_dirs = ('src/', 'client-port/src/', 'client-gpu/src/', 'client-app/src/')
-    registry_dirs = ('src/',) + clients
+    spread_dirs = ('src/', 'worldgen/src/', 'client-port/src/', 'client-gpu/src/', 'client-app/src/')
+    registry_dirs = ('src/', 'worldgen/src/') + clients
     # Texture paths are loaded by the client, so the rule reads the client crates and
-    # the server's own `src/`; `*_tests.rs` and `#[cfg(test)]` fixtures stay out.
-    texture_dirs = ('src/',) + clients
+    # the server's own `src/` and extracted worldgen crate; `*_tests.rs` and
+    # `#[cfg(test)]` fixtures stay out.
+    texture_dirs = ('src/', 'worldgen/src/') + clients
     # The mod adapters exist to name the mods they adapt. The exemption follows
     # the file's hub, so splitting `live_mod_bridge.rs` into flat
     # `live_mod_bridge_*.rs` `include!` siblings (or into a `foo/` module tree)

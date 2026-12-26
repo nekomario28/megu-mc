@@ -199,6 +199,7 @@ def check_named(result, name):
 RUNTIME_DIFF_SOURCES = (
     "src/teams_and_commands.rs",
     "src/datapack.rs",
+    "server-files/src/datapack_parsers.rs",
     "src/world_mechanisms.rs",
     "src/landing.rs",
     "client-app/src/sound_assets.rs",
@@ -209,7 +210,7 @@ RUNTIME_DIFF_SOURCES = (
     "client-port/src/entity_rig.rs",
     "assets/vanilla_world_facts_1211.json",
     "client-port/src/ber_instancing.rs",
-    "src/feature.rs",
+    "worldgen/src/feature.rs",
     "src/play_protocol.rs",
     "src/workstations_and_mounts.rs",
     "src/chest_loot.rs",
@@ -583,8 +584,12 @@ class PlantedDivergenceTests(unittest.TestCase):
     @requires_mappings
     def test_a_renamed_display_slot_is_detected(self):
         root = plant_root(self, {
-            "src/anvil_io.rs": planted("src/anvil_io.rs",
-                                      '"sidebar.team.dark_aqua"', '"sidebar.team.orange"'),
+            "state-store/src/anvil_codecs/nbt.rs": planted(
+                "state-store/src/anvil_codecs/nbt.rs",
+                '"sidebar.team.dark_aqua"', '"sidebar.team.orange"'),
+            "state-store/src/anvil_codecs/scoreboard.rs": read_source(
+                "state-store/src/anvil_codecs/scoreboard.rs"),
+            "src/anvil_io.rs": read_source("src/anvil_io.rs"),
             "src/world_mechanisms.rs": read_source("src/world_mechanisms.rs"),
         })
         with CorpusContext(root=root) as context:
@@ -660,7 +665,7 @@ class PlantedDivergenceTests(unittest.TestCase):
     @requires_jar
     def test_a_short_biome_artifact_is_detected(self):
         root = plant_root(self, {
-            "src/worldgen.rs": read_source("src/worldgen.rs"),
+            "worldgen/src/worldgen.rs": read_source("worldgen/src/worldgen.rs"),
             "client-app/src/visual_facts.rs": read_source("client-app/src/visual_facts.rs"),
             "assets/vanilla_world_facts_1211.json": json.dumps({
                 "biome_visuals": {
@@ -843,6 +848,7 @@ class LiveCorporaTests(unittest.TestCase):
     """Every corpus against this machine's pinned JAR."""
 
     @requires_jar
+    @requires_mappings
     def test_every_corpus_runs_clean(self):
         failures = []
         with CorpusContext() as context:
@@ -860,6 +866,7 @@ class LiveCorporaTests(unittest.TestCase):
         self.assertEqual(failures, [], "\n".join(failures))
 
     @requires_jar
+    @requires_mappings
     def test_the_runner_passes_everything_in_one_process(self):
         stream = io.StringIO()
         with contextlib.redirect_stdout(stream):
@@ -869,6 +876,7 @@ class LiveCorporaTests(unittest.TestCase):
         self.assertNotIn("FAIL", stream.getvalue())
 
     @requires_jar
+    @requires_mappings
     def test_the_report_counts_every_selected_corpus(self):
         with CorpusContext() as context:
             results = [run_corpus(name, context) for name in corpora()]

@@ -580,7 +580,7 @@ class Evidence:
         vr = find_file(self.files, "src/villager_raid.rs")
         ch = find_file(self.files, "src/combat_and_health.rs")
         dp = find_file(self.files, "src/datapack.rs")
-        wg = find_file(self.files, "src/worldgen.rs")
+        wg = find_file(self.files, "worldgen/src/worldgen.rs")
         main = find_file(self.files, "src/main.rs")
         sv = find_file(self.files, "src/save_v2.rs")
         an = find_file(self.files, "src/anvil_io.rs")

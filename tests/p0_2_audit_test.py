@@ -53,8 +53,9 @@ class P02AuditTests(unittest.TestCase):
 
     @staticmethod
     def spawn_sources():
+        source_paths = {"feature": "worldgen/src/feature.rs"}
         return {
-            name: (ROOT / f"src/{name}.rs").read_text()
+            name: (ROOT / source_paths.get(name, f"src/{name}.rs")).read_text()
             for name in ("entity_registry", "feature", "spawn_costs", "natural_spawner",
                          "nether_spawn_rules", "spawner", "main")
         }
@@ -238,7 +239,7 @@ class P02AuditTests(unittest.TestCase):
         self.assertIn("minecraft:cow registry category Creature differs from biome Monster", "\n".join(failures))
 
     def test_cond_biome_anchor_fails_closed_on_revert_or_mismatch(self):
-        wg_src = (ROOT / "src/worldgen.rs").read_text()
+        wg_src = (ROOT / "worldgen/src/worldgen.rs").read_text()
         self.assertEqual(audit.parse_cond_biome_anchor(wg_src), "u128")
         with self.assertRaises(audit.AuditError):
             audit.parse_cond_biome_anchor(wg_src.replace("Biome(u128)", "Biome(u64)"))

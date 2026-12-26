@@ -2048,6 +2048,7 @@ fn lod_summary_finds_top_block_tint_and_light_per_column() {
         ..Block::AIR
     };
     upper.set(2, 3, 1, leaves, Light::new(1, 14));
+    upper.set(2, 4, 1, Block::AIR, Light::new(1, 14));
     let mut out = [LodCell::EMPTY; LOD_FINE * LOD_FINE];
     let views = [lower.view(), upper.view()];
     summarize_column(&views, LOD_FINE, &mut out);
@@ -2062,7 +2063,7 @@ fn lod_summary_finds_top_block_tint_and_light_per_column() {
     assert_eq!(low.top_y, 15);
     assert_eq!(low.state_id, STONE.state_id);
     assert_eq!(low.tint, 0);
-    assert_eq!(low.light, DARK.0);
+    assert_eq!(low.light, Light::new(0, 15).0);
 
     for (i, cell) in out.iter().enumerate() {
         if i != EDGE + 2 && i != 0 {
@@ -2121,13 +2122,12 @@ fn lod_summary_empty_column_and_boundary_cells() {
         .iter()
         .all(|cell| cell.is_empty()));
 
-    // The highest possible cell is reachable.
+    // The highest possible cell is reachable (open sky `0xf0` above top).
     let mut section = air();
     section.set(15, 15, 15, STONE, Light::new(15, 0));
     summarize_column(&[section.view()], LOD_FINE, &mut out);
     let cell = out[15 * EDGE + 15];
-    assert_eq!(cell.top_y, 15);
-    assert_eq!(cell.light, Light::new(15, 0).0);
+    assert_eq!((cell.top_y, cell.light), (15, Light::new(0, 15).0));
 }
 
 #[test]
@@ -2977,7 +2977,7 @@ fn tall_column_meshes_summarizes_and_traverses_across_negative_sec_y() {
     let cells = summary.update(&views).to_vec();
     assert_eq!(summary.height(), SECTIONS * EDGE);
     let top = cells[8 * EDGE + 8];
-    assert_eq!((top.top_y, top.state_id, top.light), (1279, 70_000, 0xf3));
+    assert_eq!((top.top_y, top.state_id, top.light), (1279, 70_000, 0xf0));
     for (i, cell) in cells.iter().enumerate() {
         if i != 8 * EDGE + 8 {
             assert_eq!(

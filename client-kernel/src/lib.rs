@@ -11,7 +11,7 @@ mod ffi;
 mod gzip;
 #[rustfmt::skip]
 #[allow(dead_code, clippy::all)]
-#[path = "../../src/json.rs"]
+#[path = "../../worldgen/src/json.rs"]
 mod json;
 mod light;
 pub mod occlusion_table;

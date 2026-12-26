@@ -51,7 +51,7 @@ case "${MUTATION_STABILITY:-0}" in
 # The manifest also resolves path crates (`create-offload` optionals plus the
 # default `megu-server-files` dependency), so their manifests travel with the
 # copy or cargo cannot read the dependency graph at all.
-INPUTS=(Cargo.toml Cargo.lock rust-toolchain.toml src tests tools assets datapacks evidence \
+INPUTS=(Cargo.toml Cargo.lock rust-toolchain.toml src worldgen tests tools assets datapacks evidence \
     core command proto mod-adapter-core create-adapter mod-offload state-store server-files \
     wasm-mod-runtime client-kernel client-port client-ui client-app client-gpu sdk)
 RUNTIME_INPUTS=(config_packets.bin)
@@ -127,7 +127,7 @@ fi
 
 source_root=$(pwd -P) || fail "could not resolve the working tree"
 stale_mutation_backups=""
-for backup in src/*.mutation-backup core/src/*.mutation-backup; do
+for backup in src/*.mutation-backup core/src/*.mutation-backup worldgen/src/*.mutation-backup; do
   [ -e "$backup" ] || continue
   stale_mutation_backups="${stale_mutation_backups}${backup}
 "
@@ -135,7 +135,7 @@ done
 if [ -n "$stale_mutation_backups" ]; then
   echo "refusing to run: a previous mutation was left applied in the source tree:" >&2
   printf '%s' "$stale_mutation_backups" >&2
-  echo 'restore with: for f in src/*.mutation-backup core/src/*.mutation-backup; do [ -e "$f" ] || continue; cp "$f" "${f%.mutation-backup}" && touch "${f%.mutation-backup}" && rm "$f"; done' >&2
+  echo 'restore with: for f in src/*.mutation-backup core/src/*.mutation-backup worldgen/src/*.mutation-backup; do [ -e "$f" ] || continue; cp "$f" "${f%.mutation-backup}" && touch "${f%.mutation-backup}" && rm "$f"; done' >&2
   exit 2
 fi
 if [ ! -d "$source_root/src" ]; then
@@ -346,6 +346,35 @@ restore() {
 # campaign ever writes to.
 trap 'restore; rm -f "$log" "$artifacts"; cleanup' EXIT
 
+# A filter whose test owner now lives in the extracted megu-worldgen crate runs
+# there with `-p megu-worldgen`. Root integration tests keep running against the
+# root megu package: the `mineshaft` and `structure_template` shims still own
+# `mineshaft::tests::` and `structure_template::tests::`, and `registry_tests::`
+# is a root module.
+is_worldgen_filter() {
+  case "$1" in
+    mineshaft::tests::* | structure_template::tests::* | registry_tests::*)
+      return 1 ;;
+    worldgen::* | feature::* | tree::* | generation_*::* | block_registry::* | nbt::* | \
+      json::* | pack_source::* | structure_placement::* | structure_transform::* | \
+      voxel_faces::* | world_rng::* | mineshaft_layout::* | mineshaft_piece::* | \
+      mineshaft::set_loader_tests* | structure_template::template_structures_tests* | \
+      structure_template::end_city_mansion_tests*)
+      return 0 ;;
+    aquifer_* | biome_* | block_column_* | carver_* | context_overrides_* | \
+      converted_carver_* | desert_well_* | dripstone_cluster* | end_spike_* | \
+      face_support_* | feature_context_* | feature_population_* | freeze_top_layer_* | \
+      geode_* | heightmap_reads_* | ice_spike_* | iceberg_* | jigsaw_container_states_* | \
+      jigsaw_furnace_* | large_dripstone_* | next_int_streams_* | ore_air_exposure_* | \
+      overworld_chunk_matches_* | pinned_fact_tables_* | pinned_surface_* | \
+      provider_values_* | required_feature_children_* | single_piece_container_loot_* | \
+      state_facts_* | surface_build_scan_* | surface_conditions_* | surface_sequence_* | \
+      surface_steep_* | the_ore_vein_geometry_* | weird_sampler_*)
+      return 0 ;;
+  esac
+  return 1
+}
+
 # One execution owner for positive controls and mutants. Status is local to check().
 run_filter() {
   local filter="$1" executable
@@ -358,6 +387,10 @@ run_filter() {
       fi
     else
       compiled=no
+    fi
+  elif is_worldgen_filter "$filter"; then
+    if cargo test ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} -p megu-worldgen "$filter" -- --test-threads=1 >"$log" 2>&1; then
+      status=green
     fi
   elif cargo test ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"} "$filter" -- --test-threads=1 >"$log" 2>&1; then
     status=green
@@ -558,23 +591,23 @@ verify_restored() {
 }
 
 check "an unclipped tree rejects a clipped top" \
-  src/tree.rs 'top >= height || min_clipped.is_some_and(|min| top >= min)' \
+  worldgen/src/tree.rs 'top >= height || min_clipped.is_some_and(|min| top >= min)' \
   'true' \
   tree::tests::a_clipped_tree_needs_a_min_clipped_height_that_the_clip_reaches
 
 check "a tree parser reads the pinned dirt provider" \
-  src/tree.rs 'dirt_provider: js(j, "dirt_provider")
+  worldgen/src/tree.rs 'dirt_provider: js(j, "dirt_provider")
             .or_else(|| js(j, "below_trunk_provider"))' \
   'dirt_provider: js(j, "below_trunk_provider")' \
   tree::tests::a_tree_reads_the_dirt_provider_field_the_pinned_data_uses
 
 check "aquifer barrier below ocean receives surface material" \
-  src/worldgen.rs '        if in_ext || aq.is_none() {' \
+  worldgen/src/worldgen.rs '        if in_ext || aq.is_none() {' \
   '        if in_ext {' \
   worldgen::wg_tests::aquifer_barrier_below_ocean_receives_surface_material
 
 check "a non-fluid aquifer state above nonpositive density stays solid" \
-  src/worldgen.rs '    } else {
+  worldgen/src/worldgen.rs '    } else {
         SurfaceCell::Solid
     }
 }' \
@@ -585,7 +618,7 @@ check "a non-fluid aquifer state above nonpositive density stays solid" \
   worldgen::wg_tests::a_nonpositive_density_with_an_aquifer_barrier_is_still_solid
 
 check "a chunk claims its carver pass once" \
-  src/worldgen.rs '        if let Some(rec) = self.carve_c.get_mut(&key) {
+  worldgen/src/worldgen.rs '        if let Some(rec) = self.carve_c.get_mut(&key) {
             if rec.blocks_live {
                 return false;
             }' \
@@ -593,27 +626,27 @@ check "a chunk claims its carver pass once" \
   feature::generation_contract_tests::a_chunk_claims_its_carver_pass_once
 
 check "a carve claim does not outlive the block output it stands for" \
-  src/worldgen.rs '        if let Some(rec) = self.carve_c.get_mut(&key) {
+  worldgen/src/worldgen.rs '        if let Some(rec) = self.carve_c.get_mut(&key) {
             rec.blocks_live = false;
         }' \
   '' \
   worldgen::wg_tests::repeated_stage_updates_keep_one_slot_per_chunk
 
 check "the feature bucket bound does not truncate the WG retention to 384" \
-  src/worldgen.rs '        if let Some(rec) = self.carve_c.get_mut(&key) {
+  worldgen/src/worldgen.rs '        if let Some(rec) = self.carve_c.get_mut(&key) {
             rec.blocks_live = false;
         }' \
   '        self.carve_c.remove(&key);' \
   worldgen::wg_tests::post_carve_wg_outlives_the_feature_cache_but_not_its_claim
 
 check "an evicted post-carve WG value takes its claim with it" \
-  src/worldgen.rs '        self.carve_c.remove(&key);
+  worldgen/src/worldgen.rs '        self.carve_c.remove(&key);
         self.forget_feature_bucket(key);' \
   '        self.forget_feature_bucket(key);' \
   worldgen::wg_tests::the_wg_retention_bound_drops_the_value_and_the_claim_together
 
 check "the fancy centre layer is half the trunk half-height" \
-  src/tree.rs '    if g == 0.0 {
+  worldgen/src/tree.rs '    if g == 0.0 {
         // Vanilla assigns `h2 = f` for the exact centre layer, then still
         // returns `h2 * 0.5`; returning h2 here made the centre limb twice as
         // long and moved its candidate by a cell.
@@ -623,7 +656,7 @@ check "the fancy centre layer is half the trunk half-height" \
   tree::tests::the_centre_fancy_layer_is_half_the_trunk_half_height
 
 check "a fancy branch treats replaceables and logs as free" \
-  src/tree.rs 'fn fancy_branch_open(reg: &BReg, cur: u32) -> bool {
+  worldgen/src/tree.rs 'fn fancy_branch_open(reg: &BReg, cur: u32) -> bool {
     tree_tables(reg).is_replaceable_or_log(reg, cur)
 }' \
   'fn fancy_branch_open(reg: &BReg, cur: u32) -> bool {
@@ -632,17 +665,17 @@ check "a fancy branch treats replaceables and logs as free" \
   tree::tests::a_fancy_branch_passes_through_replaceables_and_logs_only
 
 check "a fancy tree starts its attachment list below the branch end" \
-  src/tree.rs 'list.push(((start.0, start.1 + j - 5, start.2), m));' \
+  worldgen/src/tree.rs 'list.push(((start.0, start.1 + j - 5, start.2), m));' \
   'list.push(((start.0, start.1 + k, start.2), m));' \
   feature_population_output_matches_the_pre_refactor_capture
 
 check "the tree path passes the dirt provider to the trunk placer" \
-  src/tree.rs '        &t.dirt_provider,' \
+  worldgen/src/tree.rs '        &t.dirt_provider,' \
   '        &None,' \
   feature_population_output_matches_the_pre_refactor_capture
 
 check "the tree path uses the clip decision" \
-  src/tree.rs 'if !clip_allows_top(top, height, t.min_clipped) {' \
+  worldgen/src/tree.rs 'if !clip_allows_top(top, height, t.min_clipped) {' \
   'if false && !clip_allows_top(top, height, t.min_clipped) {' \
   feature_population_output_matches_the_pre_refactor_capture
 
@@ -650,7 +683,7 @@ check "the tree path uses the clip decision" \
 # "claims" the chunk without running the population input at all leaves an empty feature layer, and
 # the discipline's cross-chunk writes are what make an order observable in returned values.
 check "lazy feature lookup applies its population input and retains cached overrides" \
-  src/worldgen.rs '                if nbr {
+  worldgen/src/worldgen.rs '                if nbr {
                     self.populate_request_box(cx, cz, cx, cz, &mut populate);
                 } else {' \
   '                if nbr {
@@ -792,7 +825,7 @@ check "a migrated legacy cell is explicitly air" \
   a_legacy_fal1_save_converts_its_blocks_to_entities
 
 check "a block that drops twice keeps its second drop" \
-  src/block_registry.rs '                reg.drops_second[st] = drop1;' \
+  worldgen/src/block_registry.rs '                reg.drops_second[st] = drop1;' \
   '                reg.drops_second[st] = -1;' \
   a_potted_plant_drops_both_entries_the_asset_lists
 
@@ -846,7 +879,7 @@ check "breaking a chest drops the slots it owned" \
   a_broken_chest_leaves_no_orphan_entry_across_a_save_and_load
 
 check "a state whose metadata row cannot be matched is reported as unpaired" \
-  src/block_registry.rs 'match state_flags.get(st) {' \
+  worldgen/src/block_registry.rs 'match state_flags.get(st) {' \
   'match state_flags.get(st + 1) {' \
   every_wire_state_has_complete_metadata
 
@@ -885,82 +918,82 @@ check "broken sign text cannot survive its block" \
 # mutation moves to the column it reads. The pumpkin `state_flags` load it used to break is
 # covered by the metadata-offset entries above.
 check "solid metadata must reach every note block state" \
-  src/block_registry.rs '        self.pred_of(st) & FACT_BLOCKS_MOTION != 0' \
+  worldgen/src/block_registry.rs '        self.pred_of(st) & FACT_BLOCKS_MOTION != 0' \
   '        self.pred_of(st) & FACT_IS_AIR != 0' \
   note_block_keeps_solid_and_light_values_for_every_instrument
 
 check "the pinned facts separate the predicates vanilla separates" \
-  src/block_registry.rs '        self.pred_of(st) & FACT_IS_AIR != 0' \
+  worldgen/src/block_registry.rs '        self.pred_of(st) & FACT_IS_AIR != 0' \
   '        st == 0' \
   state_facts_answer_the_predicates_vanilla_separates
 
 check "an empty collision shape is not a full one" \
-  src/block_registry.rs '        self.pred_of(st) & FACT_COLLISION_EMPTY != 0' \
+  worldgen/src/block_registry.rs '        self.pred_of(st) & FACT_COLLISION_EMPTY != 0' \
   '        self.pred_of(st) & FACT_COLLISION_FULL != 0' \
   state_facts_answer_the_predicates_vanilla_separates
 
 check "a fluid state is not a liquid block" \
-  src/block_registry.rs '        self.pred_of(st) & FACT_FLUID_EMPTY == 0' \
+  worldgen/src/block_registry.rs '        self.pred_of(st) & FACT_FLUID_EMPTY == 0' \
   '        self.pred_of(st) & FACT_LIQUID != 0' \
   state_facts_answer_the_predicates_vanilla_separates
 
 check "the light columns are emission then block, not one shifted" \
-  src/block_registry.rs '        self.light_of_byte(st) >> 4' \
+  worldgen/src/block_registry.rs '        self.light_of_byte(st) >> 4' \
   '        self.light_of_byte(st) & 0xf' \
   state_facts_answer_the_predicates_vanilla_separates
 
 check "the face planes are indexed by support type, not by direction" \
-  src/block_registry.rs '        (faces >> (support as usize * 6)) & 0x3f & (1 << direction) != 0' \
+  worldgen/src/block_registry.rs '        (faces >> (support as usize * 6)) & 0x3f & (1 << direction) != 0' \
   '        (faces >> direction) & 0x3f & (1 << direction) != 0' \
   face_support_answers_the_support_type_the_caller_asks_for
 
 check "a fact record is five bytes, one per state" \
-  src/block_registry.rs '    let at = st as usize * STATE_FACT_BYTES;' \
+  worldgen/src/block_registry.rs '    let at = st as usize * STATE_FACT_BYTES;' \
   '    let at = st as usize;' \
   pinned_fact_tables_agree_with_the_older_oracle_assets
 
 check "property remapping cannot reuse positional state offsets" \
-  src/block_registry.rs '                let o = off as i64 + (nd as i64 - digit as i64) * mult as i64;' \
+  worldgen/src/block_registry.rs '                let o = off as i64 + (nd as i64 - digit as i64) * mult as i64;' \
   '                let o = off as i64 + nd as i64 * mult as i64;' \
   setting_a_property_lower_than_its_current_value_stays_inside_the_block
 
 check "a predicate reads solidity, not replaceability" \
-  src/generation_providers.rs '            reg.is_solid(st) || reg.name_of(st) == "minecraft:cobweb"' \
+  worldgen/src/generation_providers.rs '            reg.is_solid(st) || reg.name_of(st) == "minecraft:cobweb"' \
   '            reg.is_replaceable(st) || reg.name_of(st) == "minecraft:cobweb"' \
   provider_values_and_following_rng_match_pre_extraction
 
 check "block columns read native provider fields" \
-  src/feature.rs 'p_bsp(js(e, "provider").or_else(|| js(e, "contents"))?)?' \
+  worldgen/src/feature.rs 'p_bsp(js(e, "provider").or_else(|| js(e, "contents"))?)?' \
   'p_bsp(js(e, "contents")?)?' \
   block_column_provider_accepts_native_and_legacy_keys
 
 check "biased integer heights use the nested bound" \
-  src/generation_providers.rs '                a + r.next_bound(bound)' \
+  worldgen/src/generation_providers.rs '                a + r.next_bound(bound)' \
   '                a + r.next_bound(b - a + 1)' \
   block_column_up_matches_native_cells_and_rng
 
 check "block-column predicates read their configured offset" \
-  src/generation_providers.rs 'supports_offset && offset != [0, 0, 0]' \
+  worldgen/src/generation_providers.rs 'supports_offset && offset != [0, 0, 0]' \
   'supports_offset && offset == [0, 0, 0]' \
   block_column_up_matches_native_cells_and_rng
 
 check "randomized state providers sample their integer provider" \
-  src/generation_providers.rs '                    let value = vals.get(r);' \
+  worldgen/src/generation_providers.rs '                    let value = vals.get(r);' \
   '                    let value = vals.min_inclusive();' \
   block_column_down_matches_native_cells_and_rng
 
 check "selectors cannot shrink after a nested parser failure" \
-  src/feature.rs '        "simple_random_selector" => Cf::SimpleRand(placed_feature_list(j)?),' \
+  worldgen/src/feature.rs '        "simple_random_selector" => Cf::SimpleRand(placed_feature_list(j)?),' \
   '        "simple_random_selector" => Cf::SimpleRand(jarr(j, "features")?.iter().filter_map(pf_any).collect()),' \
   required_feature_children_cannot_silently_disappear
 
 check "sequences cannot shrink after a nested parser failure" \
-  src/feature.rs '        "sequence" => Cf::Seq(placed_feature_list(j)?),' \
+  worldgen/src/feature.rs '        "sequence" => Cf::Seq(placed_feature_list(j)?),' \
   '        "sequence" => Cf::Seq(jarr(j, "features")?.iter().filter_map(pf_any).collect()),' \
   required_feature_children_cannot_silently_disappear
 
 check "required placement modifiers cannot disappear" \
-  src/feature.rs '            return None;
+  worldgen/src/feature.rs '            return None;
         };
         mods.push(pm);
     }
@@ -973,7 +1006,7 @@ check "required placement modifiers cannot disappear" \
   required_feature_children_cannot_silently_disappear
 
 check "all-of predicates cannot drop an unsupported child" \
-  src/generation_providers.rs '        "all_of" => Pr::All(
+  worldgen/src/generation_providers.rs '        "all_of" => Pr::All(
             jarr(j, "predicates")?
                 .iter()
                 .map(p_pred)
@@ -983,7 +1016,7 @@ check "all-of predicates cannot drop an unsupported child" \
   required_feature_children_cannot_silently_disappear
 
 check "any-of predicates cannot drop an unsupported child" \
-  src/generation_providers.rs '        "any_of" => Pr::Any(
+  worldgen/src/generation_providers.rs '        "any_of" => Pr::Any(
             jarr(j, "predicates")?
                 .iter()
                 .map(p_pred)
@@ -993,48 +1026,48 @@ check "any-of predicates cannot drop an unsupported child" \
   required_feature_children_cannot_silently_disappear
 
 check "a context override outranks the cached terrain read" \
-  src/generation_context.rs '        if let Some(&s) = self.wr.get(&(x, y, z)) {' \
+  worldgen/src/generation_context.rs '        if let Some(&s) = self.wr.get(&(x, y, z)) {' \
   '        if let Some(&s) = self.rc.get(&(x, y, z)) {' \
   context_overrides_heights_bounds_and_biomes_track_live_state
 
 check "placement modifiers advance positions in vanilla's draw order" \
-  src/feature.rs '            let (x, z) = (pos.0 + rng.next_bound(16), pos.2 + rng.next_bound(16));' \
+  worldgen/src/feature.rs '            let (x, z) = (pos.0 + rng.next_bound(16), pos.2 + rng.next_bound(16));' \
   '            let z = pos.2 + rng.next_bound(16);
             let x = pos.0 + rng.next_bound(16);' \
   feature_population_output_matches_the_pre_refactor_capture
 check "certain air-exposure discard still places buried ore without an RNG draw" \
-  src/feature.rs '    if discard < 1.0 && r.next_f32() >= discard {' \
+  worldgen/src/feature.rs '    if discard < 1.0 && r.next_f32() >= discard {' \
   '    if discard >= 1.0 { return false; }
     if r.next_f32() >= discard {' \
   ore_air_exposure_matches_native_decisions_and_rng
 # Native feature-contract guards; select this group with
 # MUTATION_FILTER=feature::generation_contract_tests::
 check "ore early-out reads the frozen worldgen floor" \
-  src/feature.rs '            if o <= ctx.hm_oc_wg(xp, zp) {' \
+  worldgen/src/feature.rs '            if o <= ctx.hm_oc_wg(xp, zp) {' \
   '            if o <= ctx.hm_oc(xp, zp) {' \
   feature::generation_contract_tests::ore_uses_frozen_worldgen_floor
 check "surface-relative placement keeps its configured heightmap" \
-  src/feature.rs '        PM::SurfaceRel(kind, min, max) => {
+  worldgen/src/feature.rs '        PM::SurfaceRel(kind, min, max) => {
             if within_surface_range(ctx, pos, *kind, *min, *max) {' \
   '        PM::SurfaceRel(_, min, max) => {
             if within_surface_range(ctx, pos, HeightmapKind::WorldSurface, *min, *max) {' \
   feature::generation_contract_tests::surface_relative_filter_keeps_its_heightmap_and_long_bounds
 check "dungeon loot uses the wrapped nextLong method" \
-  src/feature.rs '                        if reg.block_id_of(ctx.get(cx, pos.1, cz)) == Some(ft.chest_bid) {
+  worldgen/src/feature.rs '                        if reg.block_id_of(ctx.get(cx, pos.1, cz)) == Some(ft.chest_bid) {
                             let loot_seed = rng.next_i64();' \
   '                        if reg.block_id_of(ctx.get(cx, pos.1, cz)) == Some(ft.chest_bid) {
                             let loot_seed = rng.next_long();' \
   feature::generation_contract_tests::monster_room_cells_and_rng_match_native
 check "simple double plants write both halves" \
-  src/feature.rs '                    for (dy, half) in [(0, "lower"), (1, "upper")] {' \
+  worldgen/src/feature.rs '                    for (dy, half) in [(0, "lower"), (1, "upper")] {' \
   '                    for (dy, half) in [(0, "lower")] {' \
   feature::generation_contract_tests::simple_block_places_both_halves_or_neither
 check "mushroom canSurvive asks isSolidRender, not the dirt tag" \
-  src/generation_providers.rs '                || (ctx.feature_brightness(x, y, z) < 13 && reg.is_solid_render(below))' \
+  worldgen/src/generation_providers.rs '                || (ctx.feature_brightness(x, y, z) < 13 && reg.is_solid_render(below))' \
   '                || (ctx.feature_brightness(x, y, z) < 13 && true)' \
   feature::generation_contract_tests::nether_mushrooms_survive_a_solid_render_support
 check "an uninitialized sky light reads 0 in every dimension" \
-  src/generation_context.rs '        15
+  worldgen/src/generation_context.rs '        15
     }' \
   '        0
     }' \
@@ -1042,11 +1075,11 @@ check "an uninitialized sky light reads 0 in every dimension" \
 # The chunk-promotion pass' two new branches. `worldgen`'s own test pins the fill's mark
 # gate on the measured cell; `structure_template`'s pins the fluid tap.
 check "the fill marks a settled aquifer fluid" \
-  src/worldgen.rs '        let fill_mark = if self.aq_sched { MARK_FILL } else { 0 };' \
+  worldgen/src/worldgen.rs '        let fill_mark = if self.aq_sched { MARK_FILL } else { 0 };' \
   '        let fill_mark = 0;' \
   worldgen::wg_tests::the_fill_marks_a_settled_aquifer_fluid_and_nothing_else
 check "the promotion pass ticks a marked fluid cell" \
-  src/template_structures.rs '        if reg.fluid_name(state) != "minecraft:empty" {
+  worldgen/src/template_structures.rs '        if reg.fluid_name(state) != "minecraft:empty" {
             if let Some(tick) = ticker {
                 tick(world, pos);
                 mutated = true;
@@ -1063,7 +1096,7 @@ check "the promotion pass ticks a marked fluid cell" \
 # promotion window that leaves the plan cannot be evidence of a missing pass; and a fluid
 # replaces a cell whose collision shape is empty instead of refusing it.
 check "a recorded plan's window is native's decoration, not this model's" \
-  src/worldgen.rs '                let c = (cx + dx, cz + dz);
+  worldgen/src/worldgen.rs '                let c = (cx + dx, cz + dz);
                 !in_window(c) || self.pop_done.contains(&c)' \
   '                let c = (cx + dx, cz + dz);
                 self.pop_done.contains(&c)' \
@@ -1073,40 +1106,40 @@ check "a fluid replaces a cell whose collision shape is empty" \
   '            LiquidCell::Air | LiquidCell::Passable => Ok(()),' \
   flowing_fluid::tests::a_source_replaces_an_empty_collision_shape_cell_sideways
 check "a traced column names the layer that answered it" \
-  src/generation_context.rs '        } else if rc_key(x, y, z).is_some_and(|k| self.rc.contains_key(&k)) {
+  worldgen/src/generation_context.rs '        } else if rc_key(x, y, z).is_some_and(|k| self.rc.contains_key(&k)) {
             "rc"' \
   '        } else if rc_key(x, y, z).is_some_and(|k| self.rc.contains_key(&k)) {
             "terrain"' \
   feature::generation_contract_tests::cel_column_trace_tags_the_layer_that_answered
 check "matching_fluids uses the fluid rather than block type" \
-  src/generation_providers.rs '            let f = reg.fluid_name(st);' \
+  worldgen/src/generation_providers.rs '            let f = reg.fluid_name(st);' \
   '            let f = reg.name_of(st);' \
   feature::generation_contract_tests::matching_fluids_reads_the_fluid_state_not_the_block_name
 check "multiface growth performs native spreading" \
-  src/feature.rs '        if rng.next_f32() < cfg.spread {' \
+  worldgen/src/feature.rs '        if rng.next_f32() < cfg.spread {' \
   '        if rng.next_f32() < 0.0 {' \
   feature::generation_contract_tests::multiface_cells_and_following_rng_match_native
 check "the lake grid is anchored down only" \
-  src/feature.rs '            let anchor = (pos.0, pos.1 - 4, pos.2);' \
+  worldgen/src/feature.rs '            let anchor = (pos.0, pos.1 - 4, pos.2);' \
   '            let anchor = (pos.0 - 8, pos.1 - 4, pos.2 - 8);' \
   feature::generation_contract_tests::lake_grid_anchor_is_down_only
 check "the vegetation patch walks its surface set in HashSet order" \
-  src/feature.rs '            let h = spread_hash(p);' \
+  worldgen/src/feature.rs '            let h = spread_hash(p);' \
   '            let h = self.size as i32;' \
   feature::generation_contract_tests::java_hashset_order_matches_java_util_hashset_iteration
 
 check "the ore vein radius matches vanilla's own output" \
-  src/feature.rs '        ds[ki + 3] = (s1 as f64 * hh + 1.0) / 2.0;' \
+  worldgen/src/feature.rs '        ds[ki + 3] = (s1 as f64 * hh + 1.0) / 2.0;' \
   '        ds[ki + 3] = (s1 as f64 * hh + 1.0) / 2.0 + 0.01;' \
   the_ore_vein_geometry_matches_vanillas_own_output
 
 check "the frozen population digest notices shared provider changes" \
-  src/generation_providers.rs '            IP::Uniform(a, b) => r.next_inbetween(*a, *b),' \
+  worldgen/src/generation_providers.rs '            IP::Uniform(a, b) => r.next_inbetween(*a, *b),' \
   '            IP::Uniform(a, b) => (*a + *b) / 2,' \
   feature_population_output_matches_the_pre_refactor_capture
 
 check "the deep-state memo returns the value it computed" \
-  src/worldgen.rs '        if let Some(&v) = self.deep_c.get(&(x, y, z)) {
+  worldgen/src/worldgen.rs '        if let Some(&v) = self.deep_c.get(&(x, y, z)) {
             inc_if(m3_read, M3_DEEP_HIT);
             return v;
         }' \
@@ -1116,7 +1149,7 @@ check "the deep-state memo returns the value it computed" \
         }' \
   deep_state_memo_returns_the_value_it_computed
 check "the noise-value cache returns the value it computed" \
-  src/generation_math.rs '            if slot.0 == key {
+  worldgen/src/generation_math.rs '            if slot.0 == key {
                 slot.1
             } else {' \
   '            if slot.0 == key {
@@ -1124,7 +1157,7 @@ check "the noise-value cache returns the value it computed" \
             } else {' \
   feature_population_output_matches_the_pre_refactor_capture
 check "the shared biome cache returns the value it computed" \
-  src/worldgen.rs '                        raw[idx] = leaf.unwrap_or(u16::MAX);' \
+  worldgen/src/worldgen.rs '                        raw[idx] = leaf.unwrap_or(u16::MAX);' \
   '                        raw[idx] = leaf.unwrap_or(u16::MAX).wrapping_add(1);' \
   worldgen::wg_tests::surface_biomes_follow_fuzzy_palettes_and_preserve_climate_ties
 
@@ -1202,32 +1235,32 @@ check "an update packet sends block light only" \
   update_light_packet_sends_block_light_only
 
 check "a large dripstone body is built in the empty cells" \
-  src/feature.rs 'if drip_is_empty_or_water_or_lava(ctx, q) {' \
+  worldgen/src/feature.rs 'if drip_is_empty_or_water_or_lava(ctx, q) {' \
   'if drip_is_dripstone_base(reg, st) {' \
   large_dripstone_hangs_and_stands_a_tapered_spike
 
 check "the wind displaces a large dripstone cell by the distance to the origin" \
-  src/feature.rs '                    p.0 + (vx * dy).floor() as i32,' \
+  worldgen/src/feature.rs '                    p.0 + (vx * dy).floor() as i32,' \
   '                    p.0,' \
   large_dripstone_sways_when_both_spikes_clear_the_wind_gate
 
 check "a dripstone tip rejects a lava ceiling, not a stone one" \
-  src/feature.rs 'Some(c) if roll1 && !drip_is_lava(ctx, (pos.0, c, pos.2)) => {' \
+  worldgen/src/feature.rs 'Some(c) if roll1 && !drip_is_lava(ctx, (pos.0, c, pos.2)) => {' \
   'Some(c) if roll1 && !drip_can_be_adjacent_to_water(ctx, (pos.0, c, pos.2)) => {' \
   dripstone_cluster_hangs_stalactites_below_and_stands_stalagmites_above
 
 check "a pointed dripstone carries the direction it was grown in" \
-  src/feature.rs 'let st = drip_pointed(reg, up, t);' \
+  worldgen/src/feature.rs 'let st = drip_pointed(reg, up, t);' \
   'let st = drip_pointed(reg, true, t);' \
   dripstone_cluster_hangs_stalactites_below_and_stands_stalagmites_above
 
 check "an iceberg re-anchors itself to sea level" \
-  src/feature.rs '    let pos = (origin.0, ctx.g.sea, origin.2);' \
+  worldgen/src/feature.rs '    let pos = (origin.0, ctx.g.sea, origin.2);' \
   '    let pos = (origin.0, origin.1, origin.2);' \
   iceberg_builds_a_shape_around_sea_level
 
 check "an iceberg is built out of the config's state" \
-  src/feature.rs '    let st = if snow {
+  worldgen/src/feature.rs '    let st = if snow {
         reg.state_of("minecraft:snow_block", None)
     } else {
         state
@@ -1240,27 +1273,27 @@ check "an iceberg is built out of the config's state" \
   iceberg_builds_a_shape_around_sea_level
 
 check "a desert well's roof centre is sandstone, not a slab" \
-  src/feature.rs '            let st = if dx == 0 && dz == 0 { sandstone } else { slab };' \
+  worldgen/src/feature.rs '            let st = if dx == 0 && dz == 0 { sandstone } else { slab };' \
   '            let st = if dx == 0 && dz == 0 { slab } else { slab };' \
   desert_well_builds_its_shape_on_sand
 
 check "a desert well picks its suspicious sand with nextInt(5)" \
-  src/feature.rs '    let i1 = rng.next_bound(shaft.len() as i32) as usize;' \
+  worldgen/src/feature.rs '    let i1 = rng.next_bound(shaft.len() as i32) as usize;' \
   '    let i1 = rng.next_bound(shaft.len() as i32 - 1) as usize;' \
   desert_well_builds_its_shape_on_sand
 
 check "an ice spike's tip is the drawn height above the drawn base" \
-  src/feature.rs '    let height = rng.next_bound(4) + 7;' \
+  worldgen/src/feature.rs '    let height = rng.next_bound(4) + 7;' \
   '    let height = rng.next_bound(4) + 6;' \
   ice_spike_builds_a_tapering_spike_on_snow
 
 check "an ice spike is built out of packed ice" \
-  src/feature.rs '                        ctx.set(q.0, q.1, q.2, packed);' \
+  worldgen/src/feature.rs '                        ctx.set(q.0, q.1, q.2, packed);' \
   '                        ctx.set(q.0, q.1, q.2, ice_block);' \
   ice_spike_builds_a_tapering_spike_on_snow
 
 check "a geode walks its generation box x-fastest, as betweenClosed does" \
-  src/feature.rs '    for z in (origin.2 + g.min_gen_offset)..=(origin.2 + g.max_gen_offset) {
+  worldgen/src/feature.rs '    for z in (origin.2 + g.min_gen_offset)..=(origin.2 + g.max_gen_offset) {
         for y in (origin.1 + g.min_gen_offset)..=(origin.1 + g.max_gen_offset) {
             for x in (origin.0 + g.min_gen_offset)..=(origin.0 + g.max_gen_offset) {' \
   '    for x in (origin.0 + g.min_gen_offset)..=(origin.0 + g.max_gen_offset) {
@@ -1269,26 +1302,26 @@ check "a geode walks its generation box x-fastest, as betweenClosed does" \
   geode_walks_the_generation_box_in_between_closed_order
 
 check "a geode's crack blanks only the neighbours that hold a fluid" \
-  src/feature.rs '                            if let Some(fluid_id) = generated_fluid_id(reg.fluid_name(ns)) {' \
+  worldgen/src/feature.rs '                            if let Some(fluid_id) = generated_fluid_id(reg.fluid_name(ns)) {' \
   '                            if let Some(fluid_id) = generated_fluid_id(reg.fluid_name(ns))
                                 .or_else(|| (!reg.is_air(ns)).then_some(0))
                             {' \
   geode_crack_resets_only_neighbours_that_hold_a_fluid
 
 check "a geode hangs a crystal only in air or a water source, not a liquid" \
-  src/feature.rs '                || (reg.name_of(ns) == "minecraft:water"
+  worldgen/src/feature.rs '                || (reg.name_of(ns) == "minecraft:water"
                     && reg.get_prop(ns, "level").is_some_and(|l| l == "0"));' \
   '                || (reg.is_liquid(ns)
                     && reg.get_prop(ns, "level").is_some_and(|l| l == "0"));' \
   geode_hangs_crystals_only_in_air_or_a_water_source
 
 check "the heightmap a feature reads is the floor the blocks are at" \
-  src/generation_context.rs '        self.heightmap_above(x, z, start, kind)' \
+  worldgen/src/generation_context.rs '        self.heightmap_above(x, z, start, kind)' \
   '        base' \
   heightmap_reads_the_floor_the_blocks_are_at_not_the_noise_surface
 
 check "a WG heightmap read is the carved top, not the uncarved terrain" \
-  src/generation_context.rs '            if let Some(v) = self.wg_after_carve_height(
+  worldgen/src/generation_context.rs '            if let Some(v) = self.wg_after_carve_height(
                 matches!(kind, HeightmapKind::OceanFloorWg),
                 x,
                 z,
@@ -1467,32 +1500,32 @@ check "player pickup uses the 1.21.1 inflated touch AABB" \
 
 # Pinned surface-loader slice: codecs, weather dispatch, and its shared noise owner.
 check "the pinned inline surface rule is actually installed" \
-  src/worldgen.rs 'ns.get("surface_rule").or_else(|| ns.get("material_rule"))' \
+  worldgen/src/worldgen.rs 'ns.get("surface_rule").or_else(|| ns.get("material_rule"))' \
   'ns.get("material_rule")' \
   pinned_surface_rule_places_bedrock_and_deepslate
 
 check "surface block states retain their properties" \
-  src/worldgen.rs '            Some(props) => Some(breg()?.state_of(&name, Some(props))),' \
+  worldgen/src/worldgen.rs '            Some(props) => Some(breg()?.state_of(&name, Some(props))),' \
   '            Some(_props) => Some(default),' \
   pinned_surface_block_states_match_the_native_codec
 
 check "the surface temperature condition uses biome weather" \
-  src/worldgen.rs '.is_some_and(|weather| weather.cold(c.x, c.y, c.z))' \
+  worldgen/src/worldgen.rs '.is_some_and(|weather| weather.cold(c.x, c.y, c.z))' \
   '.is_some_and(|weather| !weather.cold(c.x, c.y, c.z))' \
   pinned_surface_temperature_matches_the_native_biome
 
 check "the frozen-temperature simplex stack keeps octave zero at its own index" \
-  src/generation_math.rs '        let zi = j;' \
+  worldgen/src/generation_math.rs '        let zi = j;' \
   '        let zi = -first;' \
   pinned_surface_temperature_matches_the_native_biome
 
 check "simplex frequency starts at the highest octave, not the layer count" \
-  src/generation_math.rs '        let mut e = 2.0f64.powi(self.highest_octave);' \
+  worldgen/src/generation_math.rs '        let mut e = 2.0f64.powi(self.highest_octave);' \
   '        let mut e = 2.0f64.powi(self.layers.len() as i32 - 1);' \
   pinned_surface_temperature_matches_the_native_biome
 
 check "a surface sequence cannot silently discard an undecoded child" \
-  src/worldgen.rs '                    .map(|c| self.rule_node(c, files, rf, cf, res))
+  worldgen/src/worldgen.rs '                    .map(|c| self.rule_node(c, files, rf, cf, res))
                     .collect::<Option<_>>()?,' \
   '                    .filter_map(|c| self.rule_node(c, files, rf, cf, res))
                     .collect(),' \
@@ -1572,17 +1605,17 @@ check "arrow tick uses the continuous segment rather than just its end" \
 
 # Pinned weird sampler: mapper, production path, context and native noise seams.
 check "weird sampler type_1 thresholds are strict" \
-  src/worldgen.rs $'Self::Type1 => {\n                if input < -0.5 {' \
+  worldgen/src/worldgen.rs $'Self::Type1 => {\n                if input < -0.5 {' \
   $'Self::Type1 => {\n                if input <= -0.5 {' \
   weird_sampler_matches_native_mapper_and_samples
 
 check "weird sampler type_2 thresholds are strict" \
-  src/worldgen.rs '                if input < -0.75 {' \
+  worldgen/src/worldgen.rs '                if input < -0.75 {' \
   '                if input <= -0.75 {' \
   weird_sampler_matches_native_mapper_and_samples
 
 check "weird sampler installed definitions do not become zero" \
-  src/worldgen.rs '                let rarity = mapper.rarity(self.eval_c(*input, x, y, z, memo, cc));
+  worldgen/src/worldgen.rs '                let rarity = mapper.rarity(self.eval_c(*input, x, y, z, memo, cc));
                 let xd = x as f64 / rarity;
                 let yd = y as f64 / rarity;
                 let zd = z as f64 / rarity;
@@ -1595,7 +1628,7 @@ check "weird sampler installed definitions do not become zero" \
   weird_sampler_installed_nodes_are_nonzero
 
 check "weird sampler divides the vertical coordinate by rarity" \
-  src/worldgen.rs '                let rarity = mapper.rarity(self.eval_c(*input, x, y, z, memo, cc));
+  worldgen/src/worldgen.rs '                let rarity = mapper.rarity(self.eval_c(*input, x, y, z, memo, cc));
                 let xd = x as f64 / rarity;
                 let yd = y as f64 / rarity;' \
   '                let rarity = mapper.rarity(self.eval_c(*input, x, y, z, memo, cc));
@@ -1604,7 +1637,7 @@ check "weird sampler divides the vertical coordinate by rarity" \
   weird_sampler_matches_native_mapper_and_samples
 
 check "weird sampler takes absolute noise before scaling" \
-  src/worldgen.rs '                let rarity = mapper.rarity(self.eval_c(*input, x, y, z, memo, cc));
+  worldgen/src/worldgen.rs '                let rarity = mapper.rarity(self.eval_c(*input, x, y, z, memo, cc));
                 let xd = x as f64 / rarity;
                 let yd = y as f64 / rarity;
                 let zd = z as f64 / rarity;
@@ -1617,42 +1650,42 @@ check "weird sampler takes absolute noise before scaling" \
   weird_sampler_matches_native_mapper_and_samples
 
 check "weird sampler keeps its input in grid reachability" \
-  src/worldgen.rs 'DF::WeirdScaledSampler { input, .. } => out.push(*input),' \
+  worldgen/src/worldgen.rs 'DF::WeirdScaledSampler { input, .. } => out.push(*input),' \
   'DF::WeirdScaledSampler { .. } => {}' \
   weird_sampler_input_is_reachable_through_the_interpolated_node
 
 check "weird sampler retains the callers interpolation context" \
-  src/worldgen.rs 'mapper.rarity(self.eval_c(*input, x, y, z, memo, cc))' \
+  worldgen/src/worldgen.rs 'mapper.rarity(self.eval_c(*input, x, y, z, memo, cc))' \
   'mapper.rarity(self.eval_c(*input, x, y, z, memo, None))' \
   weird_sampler_uses_the_callers_interpolation_context
 
 check "weird sampler failed named parses do not cache a zero" \
-  src/worldgen.rs '                self.names.remove(name);' \
+  worldgen/src/worldgen.rs '                self.names.remove(name);' \
   '                // broken: retain the failed recursion placeholder' \
   weird_sampler_failed_named_reference_is_retried_not_cached_as_zero
 
 check "weird sampler native noise uses the pinned final normalization" \
-  src/generation_math.rs 'NATIVE_VALUE_FACTOR_NUMERATOR / (0.1 * (1.0 + 1.0 / span.wrapping_add(1) as f64))' \
+  worldgen/src/generation_math.rs 'NATIVE_VALUE_FACTOR_NUMERATOR / (0.1 * (1.0 + 1.0 / span.wrapping_add(1) as f64))' \
   '(NATIVE_VALUE_FACTOR_NUMERATOR * 2.0) / (0.1 * (1.0 + 1.0 / span.wrapping_add(1) as f64))' \
   weird_sampler_matches_native_mapper_and_samples
 
 check "weird sampler native noise scales after adding both stacks" \
-  src/generation_math.rs '(first + second) * native.value_factor' \
+  worldgen/src/generation_math.rs '(first + second) * native.value_factor' \
   'first * native.value_factor + second * native.value_factor' \
   weird_sampler_matches_native_mapper_and_samples
 
 check "weird sampler native noise counts gaps in the amplitude span" \
-  src/generation_math.rs 'let span = native_amplitude_span(amps);' \
+  worldgen/src/generation_math.rs 'let span = native_amplitude_span(amps);' \
   'let span = amps.iter().filter(|a| **a != 0.0).count() as i32 - 1;' \
   weird_sampler_matches_native_mapper_and_samples
 
 check "weird sampler native noise keeps per-octave multiplication order" \
-  src/generation_math.rs 'first += o.a * o.n.get(x * o.f, y * o.f, z * o.f) * weight;' \
+  worldgen/src/generation_math.rs 'first += o.a * o.n.get(x * o.f, y * o.f, z * o.f) * weight;' \
   'first += (o.a * weight) * o.n.get(x * o.f, y * o.f, z * o.f);' \
   worldgen::weird_sampler_tests::weird_sampler_matches_native_mapper_and_samples
 
 check "weird sampler multiplies the absolute noise by rarity" \
-  src/worldgen.rs '                let rarity = mapper.rarity(self.eval_c(*input, x, y, z, memo, cc));
+  worldgen/src/worldgen.rs '                let rarity = mapper.rarity(self.eval_c(*input, x, y, z, memo, cc));
                 let xd = x as f64 / rarity;
                 let yd = y as f64 / rarity;
                 let zd = z as f64 / rarity;
@@ -1665,17 +1698,17 @@ check "weird sampler multiplies the absolute noise by rarity" \
   worldgen::weird_sampler_tests::weird_sampler_matches_native_mapper_and_samples
 
 check "aquifer preliminary surface uses the pinned threshold" \
-  src/worldgen.rs '            _ => (id, top, self.noise_cell_h.max(1), 0.390625),' \
+  worldgen/src/worldgen.rs '            _ => (id, top, self.noise_cell_h.max(1), 0.390625),' \
   '            _ => (id, top, self.noise_cell_h.max(1), 0.0),' \
   aquifer_matches_the_pinned_chunk_through_its_public_api
 
 check "aquifer preliminary surface scans quart columns" \
-  src/worldgen.rs '                let (ax, az) = (k.0 << 2, k.1 << 2);' \
+  worldgen/src/worldgen.rs '                let (ax, az) = (k.0 << 2, k.1 << 2);' \
   '                let (ax, az) = ((k.0 << 2) & !15, (k.1 << 2) & !15);' \
   aquifer_matches_the_pinned_chunk_through_its_public_api
 
 check "aquifer spline keeps the native float interpolation order" \
-  src/worldgen.rs '        let lerp = |delta: f32, start: f32, end: f32| start + delta * (end - start);
+  worldgen/src/worldgen.rs '        let lerp = |delta: f32, start: f32, end: f32| start + delta * (end - start);
         (lerp(t, v0, v1) + t * (1.0 - t) * lerp(t, d0t, d1t)) as f64
     }
 
@@ -1688,67 +1721,67 @@ check "aquifer spline keeps the native float interpolation order" \
   aquifer_matches_the_pinned_chunk_through_its_public_api
 
 check "aquifer deep test keeps the depth threshold" \
-  src/worldgen.rs '&& self.eval_flat(c[4], x, y, z, &mut flat) > 0.9f32 as f64' \
+  worldgen/src/worldgen.rs '&& self.eval_flat(c[4], x, y, z, &mut flat) > 0.9f32 as f64' \
   '&& self.eval_flat(c[4], x, y, z, &mut flat) > -2.0' \
   aquifer_deep_level_reads_erosion_and_depth_in_f32
 
 check "aquifer deep test reads erosion and depth" \
-  src/worldgen.rs $'                    let is_deep = self.eval_flat(c[3], x, y, z, &mut flat) < -0.225f32 as f64\n                        && self.eval_flat(c[4], x, y, z, &mut flat) > 0.9f32 as f64;' \
+  worldgen/src/worldgen.rs $'                    let is_deep = self.eval_flat(c[3], x, y, z, &mut flat) < -0.225f32 as f64\n                        && self.eval_flat(c[4], x, y, z, &mut flat) > 0.9f32 as f64;' \
   $'                    let is_deep = self.eval_flat(c[2], x, y, z, &mut flat) < -0.225f32 as f64\n                        && self.eval_flat(c[3], x, y, z, &mut flat) > 0.9f32 as f64;' \
   aquifer_deep_level_reads_erosion_and_depth_in_f32
 
 check "aquifer deep test promotes the f32 threshold" \
-  src/worldgen.rs 'self.eval_flat(c[3], x, y, z, &mut flat) < -0.225f32 as f64' \
+  worldgen/src/worldgen.rs 'self.eval_flat(c[3], x, y, z, &mut flat) < -0.225f32 as f64' \
   'self.eval_flat(c[3], x, y, z, &mut flat) < -0.225' \
   aquifer_deep_level_reads_erosion_and_depth_in_f32
 
 check "converted bare carver lists still parse" \
-  src/feature.rs '        _ => carvers,' \
+  worldgen/src/feature.rs '        _ => carvers,' \
   '        _ => return None,' \
   converted_carver_lists_still_parse
 
 check "biome carvers parse a single AIR id" \
-  src/feature.rs 'J::Str(s) => Some(vec![ns_name(s)]),' \
+  worldgen/src/feature.rs 'J::Str(s) => Some(vec![ns_name(s)]),' \
   'J::Str(_) => None,' \
   carver_lists_match_the_pinned_biomes
 
 check "biome carvers read the AIR object key" \
-  src/feature.rs 'J::Obj(_) => match carvers.get("air") {' \
+  worldgen/src/feature.rs 'J::Obj(_) => match carvers.get("air") {' \
   'J::Obj(_) => match carvers.get("liquid") {' \
   carver_lists_match_the_pinned_biomes
 
 check "biome carvers preserve the list order" \
-  src/feature.rs 'J::Arr(a) => Some(a.iter().map(|v| ns_name(v.str())).collect()),' \
+  worldgen/src/feature.rs 'J::Arr(a) => Some(a.iter().map(|v| ns_name(v.str())).collect()),' \
   'J::Arr(a) => Some(a.iter().rev().map(|v| ns_name(v.str())).collect()),' \
   carver_lists_match_the_pinned_biomes
 
 check "nextInt takes the 32-bit unsigned redraw threshold" \
-  src/generation_math.rs 'let threshold = u64::from((bound.wrapping_neg() as u32) % (bound as u32));' \
+  worldgen/src/generation_math.rs 'let threshold = u64::from((bound.wrapping_neg() as u32) % (bound as u32));' \
   'let threshold = (bound.wrapping_neg() as u64) % (bound as u64);' \
   next_int_streams_match_the_game_for_every_class_seed_and_bound
 
 check "biome tree scans children in array order for ties" \
-  src/worldgen.rs '        for ci in start..end {' \
+  worldgen/src/worldgen.rs '        for ci in start..end {' \
   '        for ci in (start..end).rev() {' \
   biome_tree_breaks_ties_the_way_vanilla_scans_children
 
 check "spawner entries keep the pinned entity type" \
-  src/feature.rs 'kind: ns_name(&jstr(j, "type")?),' \
+  worldgen/src/feature.rs 'kind: ns_name(&jstr(j, "type")?),' \
   'kind: "minecraft:zombie".to_string(),' \
   biome_spawn_tables_match_the_pinned_classes
 
 check "nightly hostile respects the biome weighted roll" \
-  src/feature.rs 'let mut point = (roll % total as u64) as i64;' \
+  worldgen/src/feature.rs 'let mut point = (roll % total as u64) as i64;' \
   'let mut point = 0i64;' \
   nightly_hostile_type_uses_the_pinned_biome_spawners
 
 check "surface steep keeps the four-block threshold" \
-  src/worldgen.rs 'let s = t(lx, lz + 1) >= t(lx, lz - 1) + 4 || t(lx - 1, lz) >= t(lx + 1, lz) + 4;' \
+  worldgen/src/worldgen.rs 'let s = t(lx, lz + 1) >= t(lx, lz - 1) + 4 || t(lx - 1, lz) >= t(lx + 1, lz) + 4;' \
   'let s = t(lx, lz + 1) >= t(lx, lz - 1) + 3 || t(lx - 1, lz) >= t(lx + 1, lz) + 3;' \
   surface_steep_reads_the_world_surface_heightmap
 
 check "surface stone depth selects the ceiling/below fields" \
-  src/worldgen.rs '                if ceil {
+  worldgen/src/worldgen.rs '                if ceil {
                     if let Some(lz) = sdb_lazy {
                         self.sdb_le_limit(c, lz, limit)
                     } else {
@@ -1769,7 +1802,7 @@ check "surface stone depth selects the ceiling/below fields" \
   surface_conditions_match_the_pinned_context_formulas
 
 check "surface scan keeps stone depth above the column" \
-  src/worldgen.rs '                        for sy in (min_y..y).rev() {
+  worldgen/src/worldgen.rs '                        for sy in (min_y..y).rev() {
                             if cells[(sy - min_y) as usize] != SurfaceCell::Solid {
                                 min = sy + 1;
                                 break;
@@ -1788,37 +1821,37 @@ check "surface scan keeps stone depth above the column" \
   surface_build_scan_matches_the_pinned_classes_on_synthetic_columns
 
 check "End decoration selects its own source feature indices" \
-  src/feature.rs '    let order = fr.order.get(&g.preset).expect("dimension feature order");' \
+  worldgen/src/feature.rs '    let order = fr.order.get(&g.preset).expect("dimension feature order");' \
   '    let order = fr.order.get(&NoisePreset::Overworld).expect("dimension feature order");' \
   worldgen::wg_tests::end_features_match_native_full_feature_chunks
 
 check "basalt pillar keeps a dead hang-off direction dead" \
-  src/feature.rs '                hang[i] = false;' \
+  worldgen/src/feature.rs '                hang[i] = false;' \
   '                hang[i] = true;' \
   feature::generation_contract_tests::basalt_pillar_matches_native_cells_and_rng
 
 check "basalt pillar reads the ceiling above the origin" \
-  src/feature.rs '|| ctx.is_air(pos.0, pos.1 + 1, pos.2)' \
+  worldgen/src/feature.rs '|| ctx.is_air(pos.0, pos.1 + 1, pos.2)' \
   '|| ctx.is_air(pos.0, pos.1 - 1, pos.2)' \
   feature::generation_contract_tests::basalt_pillar_matches_native_cells_and_rng
 
 check "void start platform stays inside the start chunks" \
-  src/feature.rs '    if cx.abs().max(cz.abs()) > 1 {' \
+  worldgen/src/feature.rs '    if cx.abs().max(cz.abs()) > 1 {' \
   '    if cx.abs().max(cz.abs()) > 0 {' \
   feature::generation_contract_tests::void_start_platform_matches_native_cells
 
 check "end platform covers the obsidian row" \
-  src/feature.rs '            for dy in -1i32..3 {' \
+  worldgen/src/feature.rs '            for dy in -1i32..3 {' \
   '            for dy in 0i32..3 {' \
   feature::generation_contract_tests::end_platform_matches_native_cells
 
 check "nether forest vegetation reads the nylium tag under the plant" \
-  src/feature.rs '    if !reg.in_tag(ctx.get(pos.0, pos.1 - 1, pos.2), "minecraft:nylium") {' \
+  worldgen/src/feature.rs '    if !reg.in_tag(ctx.get(pos.0, pos.1 - 1, pos.2), "minecraft:nylium") {' \
   '    if !reg.in_tag(ctx.get(pos.0, pos.1 - 1, pos.2), "minecraft:netherrack") {' \
   feature::generation_contract_tests::nether_forest_vegetation_matches_native_cells_and_rng
 
 check "nether roots accept soul soil (the BushBlock dirt/farmland set too)" \
-  src/generation_providers.rs '        "minecraft:crimson_roots" | "minecraft:warped_roots" | "minecraft:nether_sprouts" => {
+  worldgen/src/generation_providers.rs '        "minecraft:crimson_roots" | "minecraft:warped_roots" | "minecraft:nether_sprouts" => {
             reg.in_tag(below, "minecraft:nylium")
                 || reg.name_of(below) == "minecraft:soul_soil"' \
   '        "minecraft:crimson_roots" | "minecraft:warped_roots" | "minecraft:nether_sprouts" => {
@@ -1827,12 +1860,12 @@ check "nether roots accept soul soil (the BushBlock dirt/farmland set too)" \
   feature::generation_contract_tests::nether_roots_sprouts_and_fungi_keep_their_own_may_place_on
 
 check "basalt columns treat cave_air and void_air as no support" \
-  src/feature.rs '    !reg.is_air(below_st) && !bc_cannot_place_on(reg, below_st)' \
+  worldgen/src/feature.rs '    !reg.is_air(below_st) && !bc_cannot_place_on(reg, below_st)' \
   '    reg.name_of(below_st) != "minecraft:air" && !bc_cannot_place_on(reg, below_st)' \
   feature::generation_contract_tests::basalt_columns_need_a_non_air_support
 
 check "count_on_every_layer re-samples the count for every candidate" \
-  src/feature.rs '        let mut j = 0i32;
+  worldgen/src/feature.rs '        let mut j = 0i32;
         while j < ip.get(rng) {' \
   '        let mut j = 0i32;
         let n = ip.get(rng);
@@ -1840,19 +1873,19 @@ check "count_on_every_layer re-samples the count for every candidate" \
   feature::generation_contract_tests::count_on_every_layer_walks_motion_blocking_layers
 
 check "count_on_every_layer counts a fluid cell as an empty layer" \
-  src/feature.rs '    reg.is_air(st) || matches!(reg.name_of(st), "minecraft:water" | "minecraft:lava")' \
+  worldgen/src/feature.rs '    reg.is_air(st) || matches!(reg.name_of(st), "minecraft:water" | "minecraft:lava")' \
   '    reg.is_air(st)' \
   feature::generation_contract_tests::count_on_every_layer_walks_motion_blocking_layers
 
 check "count_on_every_layer will not stack a layer on bedrock" \
-  src/feature.rs '            let boundary = !cel_empty(reg, below)
+  worldgen/src/feature.rs '            let boundary = !cel_empty(reg, below)
                 && cel_empty(reg, cur)
                 && reg.name_of(below) != "minecraft:bedrock";' \
   '            let boundary = !cel_empty(reg, below) && cel_empty(reg, cur);' \
   feature::generation_contract_tests::count_on_every_layer_walks_motion_blocking_layers
 
 check "the count_on_every_layer column trace lists the layers the walk places on" \
-  src/feature.rs '    cel_layers(ctx, reg, x, top, z).collect()' \
+  worldgen/src/feature.rs '    cel_layers(ctx, reg, x, top, z).collect()' \
   '    let mut layers: Vec<_> = cel_layers(ctx, reg, x, top, z).collect();
     let (mut y, mut cur) = (top, ctx.get(x, top, z));
     while y > ctx.g.min_y {
@@ -1868,56 +1901,56 @@ check "the count_on_every_layer column trace lists the layers the walk places on
   feature::generation_contract_tests::cel_layer_trace_lists_exactly_the_layers_cel_find_y_walks
 
 check "feature writes stay inside the FEATURES write window" \
-  src/worldgen.rs '        (cx - px).abs() <= 1 && (cz - pz).abs() <= 1' \
+  worldgen/src/worldgen.rs '        (cx - px).abs() <= 1 && (cz - pz).abs() <= 1' \
   '        (cx - px).abs() <= 1 && (cz - pz).abs() <= 2' \
   feature::generation_contract_tests::feature_writes_outside_the_population_window_are_dropped
 
 check "nether forest vegetation keeps the ceiling guard" \
-  src/feature.rs '    if y < ctx.g.world_min_y + 1 || y + 1 >= ctx.g.world_min_y + ctx.g.world_height {' \
+  worldgen/src/feature.rs '    if y < ctx.g.world_min_y + 1 || y + 1 >= ctx.g.world_min_y + ctx.g.world_height {' \
   '    if y < ctx.g.world_min_y + 1 {' \
   feature::generation_contract_tests::nether_forest_vegetation_matches_native_cells_and_rng
 
 check "delta feature draws a double, not a float" \
-  src/feature.rs '    let flag = rng.next_f64() < 0.9;' \
+  worldgen/src/feature.rs '    let flag = rng.next_f64() < 0.9;' \
   '    let flag = rng.next_f32() < 0.9;' \
   feature::generation_contract_tests::delta_feature_matches_native_cells_and_rng
 
 check "manhattan iteration keeps the native order" \
-  src/feature.rs '    cells.sort_by_key(|&(d, x, y, z)| (d, x, y, z.abs(), i32::from(z < 0)));' \
+  worldgen/src/feature.rs '    cells.sort_by_key(|&(d, x, y, z)| (d, x, y, z.abs(), i32::from(z < 0)));' \
   '    cells.sort_by_key(|&(d, x, y, z)| (d, x, y, z, i32::from(z < 0)));' \
   feature::generation_contract_tests::within_manhattan_keeps_the_native_order
 
 check "netherrack replace blobs samples the radius three times" \
-  src/feature.rs '    let (i, j, k) = (radius.get(rng), radius.get(rng), radius.get(rng));' \
+  worldgen/src/feature.rs '    let (i, j, k) = (radius.get(rng), radius.get(rng), radius.get(rng));' \
   '    let (i, j, k) = { let r = radius.get(rng); (r, r, r) };' \
   feature::generation_contract_tests::netherrack_replace_blobs_matches_native_cells_and_rng
 
 check "twisting vines grows upward from the planted cell" \
-  src/feature.rs '    let (start, step) = if down { (0, -1) } else { (1, 1) };' \
+  worldgen/src/feature.rs '    let (start, step) = if down { (0, -1) } else { (1, 1) };' \
   '    let (start, step) = if down { (0, -1) } else { (0, 1) };' \
   feature::generation_contract_tests::twisting_vines_matches_native_cells_and_rng
 
 check "weeping vines keeps the wart neighbour count at one" \
-  src/feature.rs '        if adjacent == 1 {
+  worldgen/src/feature.rs '        if adjacent == 1 {
             ctx.set(x, y, z, wart);' \
   '        if adjacent >= 1 {
             ctx.set(x, y, z, wart);' \
   feature::generation_contract_tests::weeping_vines_matches_native_cells_and_rng
 
 check "end gateway clears its own y layer" \
-  src/feature.rs '                } else if dy == 0 {
+  worldgen/src/feature.rs '                } else if dy == 0 {
                     air' \
   '                } else if dy == 1 {
                     air' \
   feature::generation_contract_tests::end_gateway_matches_native_cells
 
 check "huge brown mushroom keeps the cap's corner-adjacent rim" \
-  src/feature.rs '                st = reg.with_prop(st, "west", rim(west || (dz_edge && dx == 1 - r)));' \
+  worldgen/src/feature.rs '                st = reg.with_prop(st, "west", rim(west || (dz_edge && dx == 1 - r)));' \
   '                st = reg.with_prop(st, "west", rim(west));' \
   feature::generation_contract_tests::huge_brown_mushroom_matches_native_cells_and_height
 
 check "huge brown mushroom omits the four cap corners" \
-  src/feature.rs '            if dx_edge && dz_edge {
+  worldgen/src/feature.rs '            if dx_edge && dz_edge {
                 continue;
             }' \
   '            if false && dx_edge && dz_edge {
@@ -1926,17 +1959,17 @@ check "huge brown mushroom omits the four cap corners" \
   feature::generation_contract_tests::huge_brown_mushroom_matches_native_cells_and_height
 
 check "independent generators cannot share generated tick queues" \
-  src/worldgen.rs '            generated_ticks: GeneratedTickQueues::default(),' \
+  worldgen/src/worldgen.rs '            generated_ticks: GeneratedTickQueues::default(),' \
   '            generated_ticks: GEN_TICK_QUEUES.lock().unwrap().get_or_insert_with(GeneratedTickQueues::default).clone(),' \
   worldgen::wg_tests::generated_ticks_belong_to_their_generator
 
 check "runtime drains the published generator queues" \
-  src/worldgen.rs '        *GEN_TICK_QUEUES.lock().unwrap_or_else(|e| e.into_inner()) = Some(ticks);' \
+  worldgen/src/worldgen.rs '        *GEN_TICK_QUEUES.lock().unwrap_or_else(|e| e.into_inner()) = Some(ticks);' \
   '        *GEN_TICK_QUEUES.lock().unwrap_or_else(|e| e.into_inner()) = None;' \
   worldgen::wg_tests::runtime_drains_only_published_ticks_without_the_gen_lock
 
 check "runtime tick drain does not wait for the generation lock" \
-  src/worldgen.rs 'pub fn take_generated_leaf_ticks() -> Vec<GeneratedTick> {
+  worldgen/src/worldgen.rs 'pub fn take_generated_leaf_ticks() -> Vec<GeneratedTick> {
     let queues = GEN_TICK_QUEUES' \
   'pub fn take_generated_leaf_ticks() -> Vec<GeneratedTick> {
     let _guard = gen_lock();
@@ -1994,7 +2027,7 @@ check "staged containers reach the live store" \
   staged_container_contents_reach_the_store_and_survive_a_save
 
 check "staged containers are taken from the generator once" \
-  src/worldgen.rs $'                .unwrap_or_else(|e| e.into_inner());\n            std::mem::take(&mut effects.staged_payloads)' \
+  worldgen/src/worldgen.rs $'                .unwrap_or_else(|e| e.into_inner());\n            std::mem::take(&mut effects.staged_payloads)' \
   $'                .unwrap_or_else(|e| e.into_inner());\n            Vec::new()' \
   staged_container_contents_reach_the_store_and_survive_a_save
 
@@ -2005,21 +2038,21 @@ check "the backoff guard holds a visit past the queue cap" \
   a_backoff_past_the_queue_cap_waits_for_its_real_deadline
 
 check "freeze_top_layer reads MOTION_BLOCKING rather than WORLD_SURFACE" \
-  src/feature.rs '                    let top = ctx.heightmap(HeightmapKind::MotionBlocking, x, z);
+  worldgen/src/feature.rs '                    let top = ctx.heightmap(HeightmapKind::MotionBlocking, x, z);
                     let Some(biome) = ctx.biome_leaf(x, top, z) else {' '                    let top = ctx.heightmap(HeightmapKind::WorldSurface, x, z);
                     let Some(biome) = ctx.biome_leaf(x, top, z) else {' \
   freeze_top_layer_matches_native_oracle
 
 check "freeze_top_layer temperature guard gates snow placement" \
-  src/feature.rs '                        && ctx.cold_enough_to_snow(biome, x, top, z)' '                        && true' \
+  worldgen/src/feature.rs '                        && ctx.cold_enough_to_snow(biome, x, top, z)' '                        && true' \
   freeze_top_layer_matches_native_oracle
 
 check "freeze_top_layer sets snowy=true on the dirt below placed snow" \
-  src/feature.rs '                                ctx.set(x, below_y, z, reg.with_prop(below, "snowy", "true"));' '                                let _ = below_y;' \
+  worldgen/src/feature.rs '                                ctx.set(x, below_y, z, reg.with_prop(below, "snowy", "true"));' '                                let _ = below_y;' \
   freeze_top_layer_matches_native_oracle
 
 check "freeze_top_layer refuses snow on snow_layer_cannot_survive_on blocks" \
-  src/feature.rs '    if cannot {
+  worldgen/src/feature.rs '    if cannot {
         return false;
     }' '    if cannot {
         return true;
@@ -2027,17 +2060,17 @@ check "freeze_top_layer refuses snow on snow_layer_cannot_survive_on blocks" \
   freeze_top_layer_matches_native_oracle
 
 check "end_spike seed cache masks nextLong with 0xFFFF" \
-  src/feature.rs '    let key = (seed_rng.next_i64() as u64) & 0xFFFF;' \
+  worldgen/src/feature.rs '    let key = (seed_rng.next_i64() as u64) & 0xFFFF;' \
   '    let key = seed_rng.next_i64() as u64;' \
   end_spike_matches_native_oracle
 
 check "end_spike clears surrounding air only above y = 65" \
-  src/feature.rs '                } else if y > 65 && !ctx.out_of_h(y) {' \
+  worldgen/src/feature.rs '                } else if y > 65 && !ctx.out_of_h(y) {' \
   '                } else if y >= 65 && !ctx.out_of_h(y) {' \
   end_spike_matches_native_oracle
 
 check "end_spike sets iron_bars cage edge connections when guarded" \
-  src/feature.rs '                        if connect_x && dz != -2 {
+  worldgen/src/feature.rs '                        if connect_x && dz != -2 {
                             st = reg.with_prop(st, "north", "true");
                         }' \
   '                        if false && connect_x && dz != -2 {
@@ -2046,16 +2079,16 @@ check "end_spike sets iron_bars cage edge connections when guarded" \
   end_spike_matches_native_oracle
 
 check "end_spike consumes crystal yaw next_f32 draw" \
-  src/feature.rs '    let crystal_yaw = rng.next_f32() * 360.0;' \
+  worldgen/src/feature.rs '    let crystal_yaw = rng.next_f32() * 360.0;' \
   '    let crystal_yaw = 0.0f32;' \
   end_spike_matches_native_oracle
 
 check "the canonical state keeps its properties" \
-  src/block_registry.rs '            format!("{}[{}]", name, parts.join(","))' '            name' \
+  worldgen/src/block_registry.rs '            format!("{}[{}]", name, parts.join(","))' '            name' \
   overworld_chunk_matches_native_capture_state_for_state
 
 check "an Overworld chunk falls back to the deep state" \
-  src/worldgen.rs '            let st = match uniform_deep {
+  worldgen/src/worldgen.rs '            let st = match uniform_deep {
                 Some(st) => st,
                 None => self.deep_state_cached(x, y, z, cc),
             };
@@ -2077,19 +2110,19 @@ check "an Overworld chunk falls back to the deep state" \
   overworld_chunk_matches_native_capture_state_for_state
 
 check "an entity offset flips the axis native flips" \
-  src/structure_transform.rs '        Mirror::LeftRight => z = 1.0 - z,' '        Mirror::LeftRight => x = 1.0 - x,' \
+  worldgen/src/structure_transform.rs '        Mirror::LeftRight => z = 1.0 - z,' '        Mirror::LeftRight => x = 1.0 - x,' \
   structure_transform::tests::entity_offset_transform_matches_native
 
 check "an entity offset keeps the pivot" \
-  src/structure_transform.rs '            f64::from(px.wrapping_add(pz).wrapping_add(1)) - z,' '            f64::from(px.wrapping_sub(pz).wrapping_add(1)) - z,' \
+  worldgen/src/structure_transform.rs '            f64::from(px.wrapping_add(pz).wrapping_add(1)) - z,' '            f64::from(px.wrapping_sub(pz).wrapping_add(1)) - z,' \
   structure_transform::tests::entity_offset_transform_matches_native
 
 check "a placed sign stages its front lines" \
-  src/structure_template.rs '            return Ok(GenerationPayload::Sign(Self::sign_lines(tag)?));' '            return Ok(GenerationPayload::Sign(Default::default()));' \
+  worldgen/src/structure_template.rs '            return Ok(GenerationPayload::Sign(Self::sign_lines(tag)?));' '            return Ok(GenerationPayload::Sign(Default::default()));' \
   template_sign_text_matches_native_and_reaches_the_sign_store
 
 check "a sign message that is not a string component is refused" \
-  src/structure_template.rs '                return Err("a sign message must be a string component");' '                lines[slot] = String::new(); continue;' \
+  worldgen/src/structure_template.rs '                return Err("a sign message must be a string component");' '                lines[slot] = String::new(); continue;' \
   unsupported_sign_components_are_refused
 
 check "staged signs reach the sign store" \
@@ -2097,7 +2130,7 @@ check "staged signs reach the sign store" \
   template_sign_text_matches_native_and_reaches_the_sign_store
 
 check "a furnace is staged as a furnace, not a chest" \
-  src/generation_payload.rs '            "minecraft:furnace" | "minecraft:blast_furnace" | "minecraft:smoker" => {
+  worldgen/src/generation_payload.rs '            "minecraft:furnace" | "minecraft:blast_furnace" | "minecraft:smoker" => {
                 ContainerKind::Furnace
             }' '            "minecraft:furnace" | "minecraft:blast_furnace" | "minecraft:smoker" => {
                 ContainerKind::Chest
@@ -2105,7 +2138,7 @@ check "a furnace is staged as a furnace, not a chest" \
   template_furnace_contents_reach_the_furnace_store
 
 check "a furnace's loot table is not dropped for want of a store" \
-  src/generation_payload.rs '            "minecraft:furnace" | "minecraft:blast_furnace" | "minecraft:smoker" => {
+  worldgen/src/generation_payload.rs '            "minecraft:furnace" | "minecraft:blast_furnace" | "minecraft:smoker" => {
                 ContainerKind::Furnace
             }' '            "minecraft:furnace" | "minecraft:blast_furnace" | "minecraft:smoker" => {
                 return None;
@@ -2113,11 +2146,11 @@ check "a furnace's loot table is not dropped for want of a store" \
   jigsaw_container_states_reach_the_store_that_owns_them
 
 check "a jigsaw piece stages its container Items" \
-  src/jigsaw_structures.rs 'Ok(payload) => ctx.payloads.push((p, payload)),' 'Ok(_payload) => {}' \
+  worldgen/src/jigsaw_structures.rs 'Ok(payload) => ctx.payloads.push((p, payload)),' 'Ok(_payload) => {}' \
   jigsaw_furnace_contents_reach_the_furnace_store
 
 check "a jungle temple dispenser is staged as a dispenser, not a chest" \
-  src/single_piece_structures.rs '                kind: ContainerKind::BlockContainer(9),' '                kind: ContainerKind::Chest,' \
+  worldgen/src/single_piece_structures.rs '                kind: ContainerKind::BlockContainer(9),' '                kind: ContainerKind::Chest,' \
   single_piece_container_loot_is_staged_and_archaeology_is_not
 
 check "a small container rolls only into its own slots" \
@@ -2125,7 +2158,7 @@ check "a small container rolls only into its own slots" \
   container_loot_roll_stays_inside_the_block_its_table_came_from
 
 check "a container with no store is refused" \
-  src/structure_template.rs '        let kind = ContainerKind::for_block(name)
+  worldgen/src/structure_template.rs '        let kind = ContainerKind::for_block(name)
             .ok_or("template container NBT on a block with no supported store")?;' \
   '        let kind = ContainerKind::for_block(name).unwrap_or(ContainerKind::Chest);' \
   unsupported_container_states_are_refused
@@ -2135,12 +2168,12 @@ check "furnace contents land in the furnace store" \
   template_furnace_contents_reach_the_furnace_store
 
 check "a placed container stages its contents" \
-  src/structure_template.rs '        ctx.payloads.push((p, Template::staged_payload(tag, state, reg)?));' \
+  worldgen/src/structure_template.rs '        ctx.payloads.push((p, Template::staged_payload(tag, state, reg)?));' \
   '        let _ = Template::staged_payload(tag, state, reg)?;' \
   template_container_items_match_native_placement
 
 check "template NBT other than container Items is refused" \
-  src/structure_template.rs '            |key| key == "Items",' '            |_| true,' \
+  worldgen/src/structure_template.rs '            |key| key == "Items",' '            |_| true,' \
   the_fossil_contract_still_refuses_a_container
 
 check "a block write is not split from its tick booking by a save" \
@@ -2167,202 +2200,202 @@ check "block dispatcher imports its published generator queue" \
   tick_tests::generated_dispatchers_unpack_the_published_generator_queues
 
 check "shared voxel faces retain native axis order" \
-  src/voxel_faces.rs '2 | 3 => (0, p.0, p.1, p.2.wrapping_add(positive)),' \
+  worldgen/src/voxel_faces.rs '2 | 3 => (0, p.0, p.1, p.2.wrapping_add(positive)),' \
   '2 | 3 => (3, p.0, p.1, p.2.wrapping_add(positive)),' \
   voxel_faces::tests::exposed_faces_match_actual_native_sequence
 
 check "shared voxel faces omit internal occupied neighbors" \
-  src/voxel_faces.rs 'if !occupied.contains(&q) {' 'if occupied.contains(&q) {' \
+  worldgen/src/voxel_faces.rs 'if !occupied.contains(&q) {' 'if occupied.contains(&q) {' \
   voxel_faces::tests::exposed_faces_match_actual_native_sequence
 
 check "shared voxel faces deduplicate written positions" \
-  src/voxel_faces.rs 'let occupied: HashSet<_> = points.into_iter().collect();' \
+  worldgen/src/voxel_faces.rs 'let occupied: HashSet<_> = points.into_iter().collect();' \
   'let occupied: Vec<_> = points.into_iter().collect();' \
   voxel_faces::tests::exposed_faces_match_actual_native_sequence
 
 check "shared voxel faces preserve transition direction" \
-  src/voxel_faces.rs 'faces.push((direction, p, q));' 'faces.push((direction ^ 1, p, q));' \
+  worldgen/src/voxel_faces.rs 'faces.push((direction, p, q));' 'faces.push((direction ^ 1, p, q));' \
   voxel_faces::tests::exposed_faces_match_actual_native_sequence
 
 check "tree consumes shared voxel faces in native order" \
-  src/tree.rs '            for x in 0..=xs {
+  worldgen/src/tree.rs '            for x in 0..=xs {
                 let cur = x < xs && filled[x * yz + line];' \
   '            for x in (0..=xs).rev() {
                 let cur = x < xs && filled[x * yz + line];' \
   tree::tests::leaf_edge_schedules_match_native_order
 
 check "solid template consumes shared voxel faces in native order" \
-  src/structure_template.rs '    for (direction, p, q) in crate::voxel_faces::exposed_faces(written.iter().copied()) {' \
+  worldgen/src/structure_template.rs '    for (direction, p, q) in crate::voxel_faces::exposed_faces(written.iter().copied()) {' \
   '    for (direction, p, q) in crate::voxel_faces::exposed_faces(written.iter().copied()).into_iter().rev() {' \
   feature::generation_contract_tests::fossil_feature_matches_actual_native_placement
 
 check "fossil parser resolves the production type rather than Unknown" \
-  src/feature.rs '"fossil" => Cf::Fossil(Box::new(Fossil::parse(j)?)),' \
+  worldgen/src/feature.rs '"fossil" => Cf::Fossil(Box::new(Fossil::parse(j)?)),' \
   '"fossil" => Cf::Unknown("fossil".to_owned()),' \
   feature::generation_contract_tests::fossil_production_dispatch_matches_native
 
 check "fossil production dispatch executes placement" \
-  src/feature.rs 'config.place(ctx, rng, pos);' 'let _ = (config, ctx, rng, pos);' \
+  worldgen/src/feature.rs 'config.place(ctx, rng, pos);' 'let _ = (config, ctx, rng, pos);' \
   feature::generation_contract_tests::fossil_production_dispatch_matches_native
 
 check "fossil overlay uses the selected paired index" \
-  src/feature.rs 'self.overlay[index]' 'self.overlay[(index + 1) % self.overlay.len()]' \
+  worldgen/src/feature.rs 'self.overlay[index]' 'self.overlay[(index + 1) % self.overlay.len()]' \
   feature::generation_contract_tests::fossil_feature_matches_actual_native_placement
 
 check "fossil reads the frozen ocean floor stage" \
-  src/feature.rs 'ctx.hm_oc_wg(centered.0.wrapping_add(dx), centered.1.wrapping_add(dz))' \
+  worldgen/src/feature.rs 'ctx.hm_oc_wg(centered.0.wrapping_add(dx), centered.1.wrapping_add(dz))' \
   'ctx.hm_oc(centered.0.wrapping_add(dx), centered.1.wrapping_add(dz))' \
   feature::generation_contract_tests::fossil_feature_matches_actual_native_placement
 
 check "fossil centers the rotated footprint" \
-  src/feature.rs 'Rotation::Clockwise90 | Rotation::Counterclockwise90 => (sz, sx),' \
+  worldgen/src/feature.rs 'Rotation::Clockwise90 | Rotation::Counterclockwise90 => (sz, sx),' \
   'Rotation::Clockwise90 | Rotation::Counterclockwise90 => (sx, sz),' \
   feature::generation_contract_tests::fossil_feature_matches_actual_native_placement
 
 check "fossil depth clamps above the dimension minimum" \
-  src/feature.rs '(floor.wrapping_sub(15).wrapping_sub(rng.next_bound(10))).max(ctx.g.min_y + 10)' \
+  worldgen/src/feature.rs '(floor.wrapping_sub(15).wrapping_sub(rng.next_bound(10))).max(ctx.g.min_y + 10)' \
   '(floor.wrapping_sub(15).wrapping_sub(rng.next_bound(10)))' \
   feature::generation_contract_tests::fossil_feature_matches_actual_native_placement
 
 check "fossil empty-corner threshold retains equality" \
-  src/feature.rs 'if empty > self.max_empty_corners {' 'if empty >= self.max_empty_corners {' \
+  worldgen/src/feature.rs 'if empty > self.max_empty_corners {' 'if empty >= self.max_empty_corners {' \
   feature::generation_contract_tests::fossil_feature_matches_actual_native_placement
 
 check "fossil writes the base before processing the overlay" \
-  src/feature.rs $'        base.place_solid_blocks(ctx, rng, placement, &self.base_processors, clip)\n            .expect("prevalidated fossil base");\n        self.overlay[index]\n            .place_solid_blocks(ctx, rng, placement, &self.overlay_processors, clip)\n            .expect("prevalidated fossil overlay");' \
+  worldgen/src/feature.rs $'        base.place_solid_blocks(ctx, rng, placement, &self.base_processors, clip)\n            .expect("prevalidated fossil base");\n        self.overlay[index]\n            .place_solid_blocks(ctx, rng, placement, &self.overlay_processors, clip)\n            .expect("prevalidated fossil overlay");' \
   $'        self.overlay[index].place_solid_blocks(ctx, rng, placement, &self.overlay_processors, clip).unwrap();\n        base.place_solid_blocks(ctx, rng, placement, &self.base_processors, clip).unwrap();' \
   feature::generation_contract_tests::fossil_feature_matches_actual_native_placement
 
 check "solid template palette selection advances the shared RNG" \
-  src/structure_template.rs 'let palette = rng.next_bound(self.palettes.len() as i32) as usize;' 'let palette = 0;' \
+  worldgen/src/structure_template.rs 'let palette = rng.next_bound(self.palettes.len() as i32) as usize;' 'let palette = 0;' \
   feature::generation_contract_tests::fossil_feature_matches_actual_native_placement
 
 check "solid template clipping does not skip processor draws" \
-  src/structure_template.rs '|_| rng.next_f32(),' \
+  worldgen/src/structure_template.rs '|_| rng.next_f32(),' \
   '|p| if p.0 < clip[0] || p.1 < clip[1] || p.2 < clip[2] || p.0 > clip[3] || p.1 > clip[4] || p.2 > clip[5] { 0.0 } else { rng.next_f32() },' \
   feature::generation_contract_tests::fossil_feature_matches_actual_native_placement
 
 check "solid template clipping retains the upper window face" \
-  src/structure_template.rs '|| p.0 > clip[3]' '|| p.0 >= clip[3]' \
+  worldgen/src/structure_template.rs '|| p.0 > clip[3]' '|| p.0 >= clip[3]' \
   feature::generation_contract_tests::fossil_window_clipping_matches_native
 
 check "solid template states rotate at placement" \
-  src/structure_template.rs $'    let state = crate::structure_transform::state_with(\n        block.state,\n        placement.mirror,\n        placement.rotation,' \
+  worldgen/src/structure_template.rs $'    let state = crate::structure_transform::state_with(\n        block.state,\n        placement.mirror,\n        placement.rotation,' \
   $'    let state = crate::structure_transform::state_with(\n        block.state,\n        placement.mirror,\n        crate::structure_transform::Rotation::None,' \
   feature::generation_contract_tests::fossil_feature_matches_actual_native_placement
 
 check "solid template boundary schedules source water" \
-  src/structure_template.rs '"minecraft:water" => ctx.g.schedule_generated_fluid(q, 0),' '"minecraft:water" => (),' \
+  worldgen/src/structure_template.rs '"minecraft:water" => ctx.g.schedule_generated_fluid(q, 0),' '"minecraft:water" => (),' \
   feature::generation_contract_tests::fossil_feature_matches_actual_native_placement
 
 check "solid template boundary schedules source lava" \
-  src/structure_template.rs '"minecraft:lava" => ctx.g.schedule_generated_fluid(q, 2),' '"minecraft:lava" => (),' \
+  worldgen/src/structure_template.rs '"minecraft:lava" => ctx.g.schedule_generated_fluid(q, 2),' '"minecraft:lava" => (),' \
   feature::generation_contract_tests::fossil_feature_matches_actual_native_placement
 
 check "fossil parser rejects unimplemented template outputs" \
-  src/feature.rs 'template.validate_solid_placement(processors, reg).ok()?;' 'let _ = (template, processors, reg);' \
+  worldgen/src/feature.rs 'template.validate_solid_placement(processors, reg).ok()?;' 'let _ = (template, processors, reg);' \
   feature::generation_contract_tests::fossil_required_resources_and_children_fail_closed
 
 check "datapack resource lookup keeps the highest-priority pack" \
-  src/worldgen.rs 'for pack in packs.iter().rev() {' 'for pack in packs.iter() {' \
+  worldgen/src/worldgen.rs 'for pack in packs.iter().rev() {' 'for pack in packs.iter() {' \
   worldgen::wg_tests::datapack_resources_respect_priority_and_confine_id_paths
 
 check "non-directory pack entries do not mask lower resources" \
-  src/worldgen.rs '|| e.kind() == std::io::ErrorKind::NotADirectory' '|| false' \
+  worldgen/src/worldgen.rs '|| e.kind() == std::io::ErrorKind::NotADirectory' '|| false' \
   worldgen::wg_tests::datapack_resources_respect_priority_and_confine_id_paths
 
 check "datapack resource namespaces cannot escape data roots" \
-  src/worldgen.rs '            || matches!(namespace, "." | "..")' '' \
+  worldgen/src/worldgen.rs '            || matches!(namespace, "." | "..")' '' \
   worldgen::wg_tests::datapack_resources_respect_priority_and_confine_id_paths
 
 check "datapack resource paths cannot traverse the resource kind" \
-  src/worldgen.rs 'std::path::Component::Normal(_)' 'std::path::Component::Normal(_) | std::path::Component::ParentDir' \
+  worldgen/src/worldgen.rs 'std::path::Component::Normal(_)' 'std::path::Component::Normal(_) | std::path::Component::ParentDir' \
   worldgen::wg_tests::datapack_resources_respect_priority_and_confine_id_paths
 
 check "template rot eligibility uses the original state snapshot" \
-  src/structure_template.rs 'reg.name_of(original.state)' 'reg.name_of(current.state)' \
+  worldgen/src/structure_template.rs 'reg.name_of(original.state)' 'reg.name_of(current.state)' \
   structure_template::tests::processor_stage_matches_native_cells_and_rng
 
 check "template rules see preceding processor output" \
-  src/structure_template.rs 'r.input.matches(current.state, reg)' 'r.input.matches(original.state, reg)' \
+  worldgen/src/structure_template.rs 'r.input.matches(current.state, reg)' 'r.input.matches(original.state, reg)' \
   structure_template::tests::processor_stage_matches_native_cells_and_rng
 
 check "template protection reads the world rather than the candidate" \
-  src/structure_template.rs 'reg.in_tag(world(current.pos), tag)' 'reg.in_tag(current.state, tag)' \
+  worldgen/src/structure_template.rs 'reg.in_tag(world(current.pos), tag)' 'reg.in_tag(current.state, tag)' \
   structure_template::tests::processor_stage_matches_native_cells_and_rng
 
 check "template processors use transformed world coordinates" \
-  src/structure_template.rs '    current.pos = transformed_block_pos(original.pos, placement.mirror, placement.rotation, placement.pivot, placement.origin);' \
+  worldgen/src/structure_template.rs '    current.pos = transformed_block_pos(original.pos, placement.mirror, placement.rotation, placement.pivot, placement.origin);' \
   '    current.pos = transformed_block_pos(original.pos, placement.mirror, placement.rotation, placement.pivot, (0, placement.origin.1, placement.origin.2));' \
   structure_template::tests::processor_stage_matches_native_cells_and_rng
 
 check "template state rotation belongs after processors" \
-  src/structure_template.rs 'let mut current = original.clone();' \
+  worldgen/src/structure_template.rs 'let mut current = original.clone();' \
   'let mut current = original.clone(); current.state = crate::structure_transform::state(current.state, placement.mirror, placement.rotation).unwrap();' \
   structure_template::tests::processor_stage_matches_native_cells_and_rng
 
 check "template rot still draws at full integrity" \
-  src/structure_template.rs '&& draw(current.pos) > *integrity' \
+  worldgen/src/structure_template.rs '&& draw(current.pos) > *integrity' \
   '&& *integrity < 1.0 && draw(current.pos) > *integrity' \
   structure_template::tests::processor_stage_matches_native_cells_and_rng
 
 check "template rot retains equality at zero integrity" \
-  src/structure_template.rs 'draw(current.pos) > *integrity' 'draw(current.pos) >= *integrity' \
+  worldgen/src/structure_template.rs 'draw(current.pos) > *integrity' 'draw(current.pos) >= *integrity' \
   structure_template::tests::processor_stage_matches_native_cells_and_rng
 
 check "template processor lists do not drop unsupported children" \
-  src/structure_template.rs 'processors.iter().map(|p| Self::parse(p, reg)).collect()' \
+  worldgen/src/structure_template.rs 'processors.iter().map(|p| Self::parse(p, reg)).collect()' \
   'processors.iter().filter_map(|p| Self::parse(p, reg).ok()).map(Ok).collect()' \
   structure_template::tests::processor_lists_reject_unsupported_required_children
 
 check "template integrity codec rejects negative zero" \
-  src/structure_template.rs ' || integrity.is_sign_negative()' '' \
+  worldgen/src/structure_template.rs ' || integrity.is_sign_negative()' '' \
   structure_template::tests::processor_lists_reject_unsupported_required_children
 
 check "template gravity keeps original block y offset" \
-  src/structure_template.rs 'current.pos.1 = surface.wrapping_add(*offset).wrapping_add(original.pos.1);' \
+  worldgen/src/structure_template.rs 'current.pos.1 = surface.wrapping_add(*offset).wrapping_add(original.pos.1);' \
   'current.pos.1 = surface.wrapping_add(*offset);' \
   structure_template::tests::gravity_processor_shifts_y_by_heightmap_offset_and_original_y
 
 check "template blackstone replace drops unrelated state properties" \
-  src/structure_template.rs 'for prop in ["facing", "half", "type"] {' \
+  worldgen/src/structure_template.rs 'for prop in ["facing", "half", "type"] {' \
   'for prop in ["facing", "half", "type", "waterlogged"] {' \
   structure_template::tests::blackstone_replace_processor_preserves_facing_half_type_and_drops_unrelated_props
 
 check "template lava submerged skips collision-full blocks" \
-  src/structure_template.rs '&& !reg.is_collision_shape_full_block(current.state)' \
+  worldgen/src/structure_template.rs '&& !reg.is_collision_shape_full_block(current.state)' \
   '&& true' \
   structure_template::tests::lava_submerged_block_processor_replaces_non_full_blocks_in_lava
 
 check "template capped processor derives factory seed from world seed LCG" \
-  src/structure_template.rs 'let factory_seed = crate::generation_math::Lcg::new(world_seed).next_i64();' \
+  worldgen/src/structure_template.rs 'let factory_seed = crate::generation_math::Lcg::new(world_seed).next_i64();' \
   'let factory_seed = world_seed as i64;' \
   structure_template::tests::capped_processor_uses_world_seed_positional_rng_and_shuffled_limit
 
 check "template capped processor enforces limit count" \
-  src/structure_template.rs 'if replaced >= cap {' \
+  worldgen/src/structure_template.rs 'if replaced >= cap {' \
   'if replaced > cap {' \
   structure_template::tests::capped_processor_uses_world_seed_positional_rng_and_shuffled_limit
 
 check "template rottable tag membership evaluates tag" \
-  src/structure_template.rs 'Some(RottableBlocks::Tag(tag)) => reg.in_tag(original.state, tag),' \
+  worldgen/src/structure_template.rs 'Some(RottableBlocks::Tag(tag)) => reg.in_tag(original.state, tag),' \
   'Some(RottableBlocks::Tag(_)) => false,' \
   structure_template::tests::rule_processor_supports_tag_blockstate_random_axis_pos_and_rottable_tag
 
 check "template tag_match rule evaluates tag" \
-  src/structure_template.rs 'Self::Tag(tag) => reg.in_tag(state, tag),' \
+  worldgen/src/structure_template.rs 'Self::Tag(tag) => reg.in_tag(state, tag),' \
   'Self::Tag(_) => false,' \
   structure_template::tests::rule_processor_supports_tag_blockstate_random_axis_pos_and_rottable_tag
 
 check "template loot container staging reads LootTable" \
-  src/structure_template.rs '        if tag.get("LootTable").is_some() {
+  worldgen/src/structure_template.rs '        if tag.get("LootTable").is_some() {
             return loot_container_payload(tag, kind);' \
   '        if tag.get("MissingLootTable").is_some() {
             return loot_container_payload(tag, kind);' \
   structure_template::tests::loot_table_chest_and_decorative_block_entities_place_and_materialize
 
 check "template placement passes decorative block entities through without staging failure" \
-  src/structure_template.rs '.filter(|tag| !Template::is_passthrough_block_entity(state, tag, reg))' \
+  worldgen/src/structure_template.rs '.filter(|tag| !Template::is_passthrough_block_entity(state, tag, reg))' \
   '.filter(|_| true)' \
   structure_template::tests::loot_table_chest_and_decorative_block_entities_place_and_materialize
 
@@ -2381,7 +2414,7 @@ check "template loot container materialization rolls mineshaft cart loot" \
   structure_template::tests::loot_table_chest_and_decorative_block_entities_place_and_materialize
 
 check "template placement updates inside boundary block shapes" \
-  src/structure_template.rs '        if let Some(state) = template_shape_at(ctx, reg, air, p, inside, outside, direction) {
+  worldgen/src/structure_template.rs '        if let Some(state) = template_shape_at(ctx, reg, air, p, inside, outside, direction) {
             ctx.set(p.0, p.1, p.2, state);
             inside = state;
         }
@@ -2460,26 +2493,26 @@ fn finalize_neighbour_shapes(ctx: &mut crate::generation_context::FC, reg: &BReg
   structure_template::tests::place_blocks_updates_inside_boundary_shapes_and_schedules_inside_fluids
 
 check "template placement schedules generated water on inside boundary" \
-  src/structure_template.rs '"minecraft:water" => ctx.g.schedule_generated_fluid(p, 0),' \
+  worldgen/src/structure_template.rs '"minecraft:water" => ctx.g.schedule_generated_fluid(p, 0),' \
   '"minecraft:water" => (),' \
   structure_template::tests::place_blocks_updates_inside_boundary_shapes_and_schedules_inside_fluids
 
 check "sculk vein spreads from a present face toward an absent face" \
-  src/feature.rs 'if is_vein && !(spc_has_face(reg, state, from) && !spc_has_face(reg, state, to)) {' \
+  worldgen/src/feature.rs 'if is_vein && !(spc_has_face(reg, state, from) && !spc_has_face(reg, state, to)) {' \
   'if is_vein && !(spc_has_face(reg, state, to) && !spc_has_face(reg, state, from)) {' \
   feature::generation_contract_tests::sculk_vein_spreads_from_its_existing_face
 
 check "sculk wrap-around uses the source corner" \
-  src/feature.rs 'let side = (pos.0 + ox, pos.1 + oy, pos.2 + oz);' \
+  worldgen/src/feature.rs 'let side = (pos.0 + ox, pos.1 + oy, pos.2 + oz);' \
   'let side = (target.0 + ox, target.1 + oy, target.2 + oz);' \
   feature::generation_contract_tests::sculk_vein_wrap_checks_the_source_corner
 
 check "sculk vein rereads faces after spread" \
-  src/feature.rs 'if kind != SpcKind::Sculk {' 'if kind == SpcKind::Other {' \
+  worldgen/src/feature.rs 'if kind != SpcKind::Sculk {' 'if kind == SpcKind::Other {' \
   feature::generation_contract_tests::sculk_vein_cursor_remembers_faces_added_by_spread
 
 check "sculk exhausted cursor discharges its captured state" \
-  src/feature.rs '        spc_decay(ctx, reg, cursor, kind, state);
+  worldgen/src/feature.rs '        spc_decay(ctx, reg, cursor, kind, state);
         return;' \
   '        let live = ctx.get(cursor.pos.0, cursor.pos.1, cursor.pos.2);
         spc_decay(ctx, reg, cursor, kind, live);
@@ -2487,7 +2520,7 @@ check "sculk exhausted cursor discharges its captured state" \
   feature::generation_contract_tests::sculk_cursor_discharges_the_captured_state_after_conversion
 
 check "sculk moving cursor discharges its captured state" \
-  src/feature.rs '        spc_decay(ctx, reg, cursor, kind, state);
+  worldgen/src/feature.rs '        spc_decay(ctx, reg, cursor, kind, state);
         cursor.pos = next;' \
   '        let live = ctx.get(cursor.pos.0, cursor.pos.1, cursor.pos.2);
         spc_decay(ctx, reg, cursor, kind, live);
@@ -2495,31 +2528,31 @@ check "sculk moving cursor discharges its captured state" \
   feature::generation_contract_tests::sculk_cursor_discharges_the_captured_state_after_conversion
 
 check "sculk known empty faces are not unknown" \
-  src/feature.rs 'cursor.facings = Some(spc_face_mask(reg, state));' \
+  worldgen/src/feature.rs 'cursor.facings = Some(spc_face_mask(reg, state));' \
   'cursor.facings = (spc_face_mask(reg, state) != 0).then_some(spc_face_mask(reg, state));' \
   feature::generation_contract_tests::sculk_cursor_keeps_empty_faces_distinct_from_unknown
 
 check "sculk decay numerator squares the excess distance" \
-  src/feature.rs 'let over = excess * excess;' 'let over = excess;' \
+  worldgen/src/feature.rs 'let over = excess * excess;' 'let over = excess;' \
   feature::generation_contract_tests::sculk_charge_decay_matches_native
 
 check "sculk decay denominator uses square(int), not ceil" \
-  src/feature.rs 'let denom = (24 - SPC_NO_GROWTH_RADIUS).pow(2) as f32;' \
+  worldgen/src/feature.rs 'let denom = (24 - SPC_NO_GROWTH_RADIUS).pow(2) as f32;' \
   'let denom = (24 - SPC_NO_GROWTH_RADIUS) as f32;' \
   feature::generation_contract_tests::sculk_charge_decay_matches_native
 
 check "recorded population mode accepts observed extra sources" \
-  src/worldgen.rs 'if !allow_extra && (x < x0 || x > x1 || z < z0 || z > z1) {' \
+  worldgen/src/worldgen.rs 'if !allow_extra && (x < x0 || x > x1 || z < z0 || z > z1) {' \
   'if x < x0 || x > x1 || z < z0 || z > z1 {' \
   worldgen::wg_tests::recorded_population_plan_preserves_extras_without_hiding_missing_sources
 
 check "recorded population mode does not silently drop extra sources" \
-  src/worldgen.rs '        order.push((x, z));' \
+  worldgen/src/worldgen.rs '        order.push((x, z));' \
   '        if x0 <= x && x <= x1 && z0 <= z && z <= z1 { order.push((x, z)); }' \
   worldgen::wg_tests::recorded_population_plan_preserves_extras_without_hiding_missing_sources
 
 check "recorded population extras cannot replace a missing required source" \
-  src/worldgen.rs '    let covered = seen
+  worldgen/src/worldgen.rs '    let covered = seen
         .iter()
         .filter(|&&(x, z)| x0 <= x && x <= x1 && z0 <= z && z <= z1)
         .count();' \
@@ -2527,7 +2560,7 @@ check "recorded population extras cannot replace a missing required source" \
   worldgen::wg_tests::recorded_population_plan_preserves_extras_without_hiding_missing_sources
 
 check "typed feature draws exclude raw positional RNGs" \
-  src/generation_math.rs 'let source = if wrapped { "DRAW" } else { "RAW_DRAW" };' \
+  worldgen/src/generation_math.rs 'let source = if wrapped { "DRAW" } else { "RAW_DRAW" };' \
   'let source = "DRAW";' \
   generation_math::tests::draw_trace_separates_wrapped_and_raw_sources
 
@@ -2538,7 +2571,7 @@ check "dump-only requests cannot fall through to runtime persistence" \
 # Both huge mushrooms and huge fungus double height. Bind this mutation to the
 # mushroom's initial height draw; a bare `height *= 2` now matches both bodies.
 check "huge brown mushroom doubles its height on a nextInt(12) draw" \
-  src/feature.rs '    let mut height = rng.next_bound(3) + 4;
+  worldgen/src/feature.rs '    let mut height = rng.next_bound(3) + 4;
     if rng.next_bound(12) == 0 {
         height *= 2;
     }' \
@@ -2549,104 +2582,104 @@ check "huge brown mushroom doubles its height on a nextInt(12) draw" \
   feature::generation_contract_tests::huge_brown_mushroom_matches_native_cells_and_height
 
 check "huge brown mushroom accepts the whole dirt tag as ground" \
-  src/feature.rs '    if !reg.in_tag(below, "minecraft:dirt") && !reg.in_tag(below, "minecraft:mushroom_grow_block") {' \
+  worldgen/src/feature.rs '    if !reg.in_tag(below, "minecraft:dirt") && !reg.in_tag(below, "minecraft:mushroom_grow_block") {' \
   '    if !reg.in_tag(below, "minecraft:mushroom_grow_block") {' \
   feature::generation_contract_tests::huge_brown_mushroom_matches_native_cells_and_height
 
 check "huge red mushroom checks the centre column only" \
-  src/feature.rs '            if (y < b && y >= b - 3) || y == b {' \
+  worldgen/src/feature.rs '            if (y < b && y >= b - 3) || y == b {' \
   '            if y > 3 {' \
   feature::generation_contract_tests::huge_red_mushroom_matches_native_cells_and_layers
 
 check "huge red mushroom writes only the rim below its top layer" \
-  src/feature.rs '                if dy < height && dx_edge == dz_edge {' \
+  worldgen/src/feature.rs '                if dy < height && dx_edge == dz_edge {' \
   '                if dy < height && dx_edge && dz_edge {' \
   feature::generation_contract_tests::huge_red_mushroom_matches_native_cells_and_layers
 
 check "huge red mushroom shrinks its top layer by one radius" \
-  src/feature.rs '        let r = if dy < height { radius } else { radius - 1 };' \
+  worldgen/src/feature.rs '        let r = if dy < height { radius } else { radius - 1 };' \
   '        let r = radius;' \
   feature::generation_contract_tests::huge_red_mushroom_matches_native_cells_and_layers
 
 check "huge red mushroom sets up on the two top layers" \
-  src/feature.rs '                    st = reg.with_prop(st, "up", side(dy >= height - 1));' \
+  worldgen/src/feature.rs '                    st = reg.with_prop(st, "up", side(dy >= height - 1));' \
   '                    st = reg.with_prop(st, "up", side(dy >= height));' \
   feature::generation_contract_tests::huge_red_mushroom_matches_native_cells_and_layers
 
 check "huge red mushroom uses the foliageRadius-2 rim threshold" \
-  src/feature.rs '    let rim = radius - 2;' \
+  worldgen/src/feature.rs '    let rim = radius - 2;' \
   '    let rim = radius - 1;' \
   feature::generation_contract_tests::huge_red_mushroom_matches_native_cells_and_layers
 
 check "pointed dripstone hangs and stands in the drawn direction" \
-  src/feature.rs '        !rng.next_bool() // `nextBoolean() ? DOWN : UP`' \
+  worldgen/src/feature.rs '        !rng.next_bool() // `nextBoolean() ? DOWN : UP`' \
   '        rng.next_bool() // `nextBoolean() ? DOWN : UP`' \
   feature::generation_contract_tests::pointed_dripstone_matches_native_cells_and_rng
 
 check "pointed dripstone gates its taller tip on the configured chance" \
-  src/feature.rs '    let taller = rng.next_f32() < c.taller && drip_is_empty_or_water(ctx, beyond);' \
+  worldgen/src/feature.rs '    let taller = rng.next_f32() < c.taller && drip_is_empty_or_water(ctx, beyond);' \
   '    let taller = rng.next_f32() < 1.0 && drip_is_empty_or_water(ctx, beyond);' \
   feature::generation_contract_tests::pointed_dripstone_matches_native_cells_and_rng
 
 check "pointed dripstone only grows its taller tip into empty or water" \
-  src/feature.rs '    let taller = rng.next_f32() < c.taller && drip_is_empty_or_water(ctx, beyond);' \
+  worldgen/src/feature.rs '    let taller = rng.next_f32() < c.taller && drip_is_empty_or_water(ctx, beyond);' \
   '    let taller = rng.next_f32() < c.taller;' \
   feature::generation_contract_tests::pointed_dripstone_matches_native_cells_and_rng
 
 check "pointed dripstone spreads with a six-way direction draw" \
-  src/feature.rs '    VALUES[rng.next_bound(6) as usize]' \
+  worldgen/src/feature.rs '    VALUES[rng.next_bound(6) as usize]' \
   '    VALUES[rng.next_bound(4) as usize]' \
   feature::generation_contract_tests::pointed_dripstone_matches_native_cells_and_rng
 
 check "pointed dripstone spreads in the horizontal plane order" \
-  src/feature.rs '    // `Direction.Plane.HORIZONTAL`: NORTH, EAST, SOUTH, WEST
+  worldgen/src/feature.rs '    // `Direction.Plane.HORIZONTAL`: NORTH, EAST, SOUTH, WEST
     for (dx, dz) in [(0, -1), (1, 0), (0, 1), (-1, 0)] {' \
   '    // `Direction.Plane.HORIZONTAL`: NORTH, EAST, SOUTH, WEST
     for (dx, dz) in [(1, 0), (0, -1), (0, 1), (-1, 0)] {' \
   feature::generation_contract_tests::pointed_dripstone_matches_native_cells_and_rng
 
 check "coral shuffle draws nextInt(i) and keeps the last slot for the swap" \
-  src/feature.rs '        let j = rng.next_bound(i as i32) as usize;' \
+  worldgen/src/feature.rs '        let j = rng.next_bound(i as i32) as usize;' \
   '        let j = rng.next_bound(i as i32 + 1) as usize;' \
   feature::generation_contract_tests::coral_tree_matches_native_cells_and_rng
 
 check "coral claw runs its tail along the drawn direction, not the arm" \
-  src/feature.rs '            m.0 += ddx;' \
+  worldgen/src/feature.rs '            m.0 += ddx;' \
   '            m.0 += adx;' \
   feature::generation_contract_tests::coral_claw_matches_native_cells_and_rng
 
 check "coral mushroom keeps only the box's faces" \
-  src/feature.rs '                    && (lx == 0 || lx == xb || ly == 0 || ly == yb || lz == 0 || lz == zb);' \
+  worldgen/src/feature.rs '                    && (lx == 0 || lx == xb || ly == 0 || ly == yb || lz == 0 || lz == zb);' \
   '                    && (lx == 0 || lx == xb || ly == 0 || ly == yb || lz == 0 || lz == zb || true);' \
   feature::generation_contract_tests::coral_mushroom_matches_native_cells_and_rng
 
 check "coral mushroom lowers its cap by the drawn length" \
-  src/feature.rs '                    coral_piece(ctx, rng, (pos.0 + lx, pos.1 + ly - len, pos.2 + lz), state);' \
+  worldgen/src/feature.rs '                    coral_piece(ctx, rng, (pos.0 + lx, pos.1 + ly - len, pos.2 + lz), state);' \
   '                    coral_piece(ctx, rng, (pos.0 + lx, pos.1 + ly, pos.2 + lz), state);' \
   feature::generation_contract_tests::coral_mushroom_matches_native_cells_and_rng
 
 check "coral piece accepts a coral plant as its own cell" \
-  src/feature.rs '    if !(water(at) || reg.in_tag(at, "minecraft:corals")) || !water(at_above) {' \
+  worldgen/src/feature.rs '    if !(water(at) || reg.in_tag(at, "minecraft:corals")) || !water(at_above) {' \
   '    if !water(at) || !water(at_above) {' \
   feature::generation_contract_tests::coral_tree_matches_native_cells_and_rng
 
 check "huge fungus extends its hat from the block below" \
-  src/feature.rs '    if reg.name_of(ctx.get(p.0, p.1 - 1, p.2)) == reg.name_of(hat) {' \
+  worldgen/src/feature.rs '    if reg.name_of(ctx.get(p.0, p.1 - 1, p.2)) == reg.name_of(hat) {' \
   '    if reg.name_of(ctx.get(p.0, p.1 + 1, p.2)) == reg.name_of(hat) {' \
   feature::generation_contract_tests::huge_fungus_matches_native_cells_and_rng
 
 check "huge fungus widens its widest hat rows" \
-  src/feature.rs '        if layers > 8 && dy < start + 4 {' \
+  worldgen/src/feature.rs '        if layers > 8 && dy < start + 4 {' \
   '        if layers > 9 && dy < start + 4 {' \
   feature::generation_contract_tests::huge_fungus_matches_native_cells_and_rng
 
 check "huge fungus keeps the top hat row solid" \
-  src/feature.rs '                let interior = !x_edge && !z_edge && dy != height;' \
+  worldgen/src/feature.rs '                let interior = !x_edge && !z_edge && dy != height;' \
   '                let interior = !x_edge && !z_edge;' \
   feature::generation_contract_tests::huge_fungus_matches_native_cells_and_rng
 
 check "huge fungus doubles a half of its vine lengths" \
-  src/feature.rs '    let mut len = rng.next_inbetween(1, 5);
+  worldgen/src/feature.rs '    let mut len = rng.next_inbetween(1, 5);
     if rng.next_bound(7) == 0 {
         len *= 2;' \
   '    let mut len = rng.next_inbetween(1, 5);
@@ -2655,12 +2688,12 @@ check "huge fungus doubles a half of its vine lengths" \
   feature::generation_contract_tests::huge_fungus_crimson_matches_native_cells_and_rng
 
 check "huge fungus only grows its hat into replaceable cells" \
-  src/feature.rs '                if !hf_can_place(ctx, p, c, false) {' \
+  worldgen/src/feature.rs '                if !hf_can_place(ctx, p, c, false) {' \
   '                if !hf_can_place(ctx, p, c, true) {' \
   feature::generation_contract_tests::huge_fungus_matches_native_cells_and_rng
 
 check "feature writes preserve frozen WG heightmaps while moving live heights" \
-  src/generation_context.rs '    pub(crate) fn heightmap(&mut self, kind: HeightmapKind, x: i32, z: i32) -> i32 {' \
+  worldgen/src/generation_context.rs '    pub(crate) fn heightmap(&mut self, kind: HeightmapKind, x: i32, z: i32) -> i32 {' \
   '    pub(crate) fn heightmap(&mut self, kind: HeightmapKind, x: i32, z: i32) -> i32 {
         let kind = match kind {
             HeightmapKind::WorldSurfaceWg => HeightmapKind::WorldSurface,
@@ -2670,85 +2703,85 @@ check "feature writes preserve frozen WG heightmaps while moving live heights" \
   feature::generation_contract_tests::wg_heightmaps_stay_frozen_while_live_heightmaps_follow_writes
 
 check "basalt columns draws the candidate's y as well" \
-  src/feature.rs '        let y = pos.1 + rng.next_bound(1);' \
+  worldgen/src/feature.rs '        let y = pos.1 + rng.next_bound(1);' \
   '        let y = pos.1;' \
   feature::generation_contract_tests::basalt_columns_matches_native_cells_and_rng
 
 check "basalt columns walks down to a cell that can start a column" \
-  src/feature.rs '        if bc_can_start(ctx, reg, sea, m) {' \
+  worldgen/src/feature.rs '        if bc_can_start(ctx, reg, sea, m) {' \
   '        if bc_air_or_lava_ocean(ctx, reg, sea, m) {' \
   feature::generation_contract_tests::basalt_columns_matches_native_cells_and_rng
 
 check "basalt columns' origin must have a buildable block below" \
-  src/feature.rs '    if !bc_can_start(ctx, reg, sea, pos) {' \
+  worldgen/src/feature.rs '    if !bc_can_start(ctx, reg, sea, pos) {' \
   '    if !bc_air_or_lava_ocean(ctx, reg, sea, pos) {' \
   feature::generation_contract_tests::basalt_columns_matches_native_cells_and_rng
 
 check "basalt columns keeps bedrock out of its start cells" \
-  src/feature.rs '    crate::block_registry::block_behaviour_facts()
+  worldgen/src/feature.rs '    crate::block_registry::block_behaviour_facts()
         .is_some_and(|facts| facts.basalt_columns_cannot_place_on(reg.name_of(st)))' \
   '    crate::block_registry::block_behaviour_facts()
         .is_some_and(|facts| facts.basalt_columns_cannot_place_on(reg.name_of(st)) && false)' \
   feature::generation_contract_tests::basalt_columns_matches_native_cells_and_rng
 
 check "basalt columns' clustered roll picks 50 attempts" \
-  src/feature.rs '    let attempts = if clustered { 50 } else { 15 };' \
+  worldgen/src/feature.rs '    let attempts = if clustered { 50 } else { 15 };' \
   '    let attempts = if clustered { 15 } else { 50 };' \
   feature::generation_contract_tests::basalt_columns_matches_native_cells_and_rng
 
 check "feature context reads carver overrides" \
-  src/generation_context.rs '        if let Some(st) = self.feature_override(x, y, z) {' \
+  worldgen/src/generation_context.rs '        if let Some(st) = self.feature_override(x, y, z) {' \
   '        if let Some(st) = Option::<u32>::None {' \
   feature_context_sees_carver_writes
 
 check "normal mineshaft layout consumes the discarded double before its room" \
-  src/mineshaft_layout.rs '    random.next_f64();' '    // omitted draw' \
+  worldgen/src/mineshaft_layout.rs '    random.next_f64();' '    // omitted draw' \
   mineshaft_layout::tests::normal_layout_matches_native_pieces_and_rng_boundaries
 
 check "normal mineshaft layout permits children at parent depth eight" \
-  src/mineshaft_layout.rs 'if parent_depth > 8' 'if parent_depth > 7' \
+  worldgen/src/mineshaft_layout.rs 'if parent_depth > 8' 'if parent_depth > 7' \
   mineshaft_layout::tests::normal_layout_matches_native_pieces_and_rng_boundaries
 
 check "rail corridors skip the spider RNG roll" \
-  src/mineshaft_layout.rs 'let spider = !rails && self.random.next_bound(23) == 0;' \
+  worldgen/src/mineshaft_layout.rs 'let spider = !rails && self.random.next_bound(23) == 0;' \
   'let spider = self.random.next_bound(23) == 0;' \
   mineshaft_layout::tests::normal_layout_matches_native_pieces_and_rng_boundaries
 
 check "mineshaft pieces recursively append their children" \
-  src/mineshaft_layout.rs '        self.grow(index);' '        // omitted expansion' \
+  worldgen/src/mineshaft_layout.rs '        self.grow(index);' '        // omitted expansion' \
   mineshaft_layout::tests::normal_layout_matches_native_pieces_and_rng_boundaries
 
 check "normal mineshaft height adjustment also moves room entrances" \
-  src/mineshaft_layout.rs '*entrance = translated(*entrance, 0, vertical_shift, 0);' \
+  worldgen/src/mineshaft_layout.rs '*entrance = translated(*entrance, 0, vertical_shift, 0);' \
   '*entrance = translated(*entrance, 0, 0, 0);' \
   mineshaft_layout::tests::normal_layout_matches_native_pieces_and_rng_boundaries
 
 check "large feature seeding uses the requested start chunk x" \
-  src/generation_math.rs 'i64::from(x).wrapping_mul(a)' 'i64::from(0).wrapping_mul(a)' \
+  worldgen/src/generation_math.rs 'i64::from(x).wrapping_mul(a)' 'i64::from(0).wrapping_mul(a)' \
   mineshaft_layout::tests::normal_layout_matches_native_pieces_and_rng_boundaries
 
 # Admission, real structure dispatch and typed-stage writer contracts.
 check "mineshaft admission retries a rejected weighted entry" \
-  src/mineshaft.rs '        choices.remove(selected);' '        return None;' \
+  worldgen/src/mineshaft.rs '        choices.remove(selected);' '        return None;' \
   mineshaft::tests::native_admission_retries_with_fresh_layout_and_noise_biomes
 
 check "mineshaft decoration follows registry slots rather than selector order" \
-  src/mineshaft.rs '    result.sort_by_key(|(_, e)| e.slot);' \
+  worldgen/src/mineshaft.rs '    result.sort_by_key(|(_, e)| e.slot);' \
   '    result.sort_by_key(|(_, e)| std::cmp::Reverse(e.slot));' \
   mineshaft::tests::native_registry_dispatch_order_is_independent_of_selector_order
 
 check "mineshaft dispatcher uses the native structure slot" \
-  src/mineshaft.rs '.wrapping_add(e.slot as u64)' '.wrapping_add(0)' \
+  worldgen/src/mineshaft.rs '.wrapping_add(e.slot as u64)' '.wrapping_add(0)' \
   mineshaft::tests::native_dispatcher_preserves_registry_slot_and_shared_piece_rng
 
 check "mineshaft pieces share their caller RNG rather than reseeding" \
-  src/mineshaft_piece.rs '    for (i, piece) in pieces.iter_mut().enumerate() {' \
+  worldgen/src/mineshaft_piece.rs '    for (i, piece) in pieces.iter_mut().enumerate() {' \
   '    for (i, piece) in pieces.iter_mut().enumerate() {
         *random = Xor::seed_worldgen(0);' \
   mineshaft::tests::native_dispatcher_preserves_registry_slot_and_shared_piece_rng
 
 check "mineshaft writer respects its chunk clip" \
-  src/mineshaft_piece.rs '        if !contains(&self.clip, p) {
+  worldgen/src/mineshaft_piece.rs '        if !contains(&self.clip, p) {
             return;
         }
         let old = self.ctx.get(p.0, p.1, p.2);' \
@@ -2756,36 +2789,36 @@ check "mineshaft writer respects its chunk clip" \
   mineshaft::tests::native_writer_order_clipping_and_rng_on_authored_scenes
 
 check "mineshaft interior reads typed OCEAN_FLOOR_WG" \
-  src/mineshaft_piece.rs 'HeightmapKind::OceanFloorWg' 'HeightmapKind::WorldSurfaceWg' \
+  worldgen/src/mineshaft_piece.rs 'HeightmapKind::OceanFloorWg' 'HeightmapKind::WorldSurfaceWg' \
   mineshaft::tests::native_writer_order_clipping_and_rng_on_authored_scenes
 
 check "mineshaft interior compares transformed y plus one" \
-  src/mineshaft_piece.rs 'let p = self.pos((p.0, p.1 + 1, p.2));' 'let p = self.pos(p);' \
+  worldgen/src/mineshaft_piece.rs 'let p = self.pos((p.0, p.1 + 1, p.2));' 'let p = self.pos(p);' \
   mineshaft::tests::native_writer_order_clipping_and_rng_on_authored_scenes
 
 check "mineshaft production reaches floors below nominal corridor bounds" \
-  src/mineshaft_piece.rs 'self.floor((x, -1, z));' 'self.floor((x, 0, z));' \
+  worldgen/src/mineshaft_piece.rs 'self.floor((x, -1, z));' 'self.floor((x, 0, z));' \
   mineshaft::tests::production_populate_reaches_admission_dispatch_and_out_of_bounds_floor
 
 check "mineshaft Mesa target uses an inclusive height draw" \
-  src/mineshaft_layout.rs 'builder.random.next_bound(surface - sea_level + 1)' \
+  worldgen/src/mineshaft_layout.rs 'builder.random.next_bound(surface - sea_level + 1)' \
   'builder.random.next_bound(surface - sea_level)' \
   mineshaft::tests::native_mesa_adjustment_uses_generator_height_and_preserves_rng
 
 check "mineshaft anchors reject falling CENTER supports" \
-  src/block_registry.rs 'v & 192 == 64' 'v & 64 != 0' \
+  worldgen/src/block_registry.rs 'v & 192 == 64' 'v & 64 != 0' \
   mineshaft::tests::mineshaft_support_distinguishes_full_faces_center_and_falling_blocks
 
 check "shared fastutil mix preserves mineshaft reference iteration" \
-  src/generation_math.rs '    h ^ (h >> 16)' '    key' \
+  worldgen/src/generation_math.rs '    h ^ (h >> 16)' '    key' \
   mineshaft::tests::native_reference_iteration_survives_duplicates_zero_and_rehash
 
 check "shared fastutil mix preserves scheduled chunk ordering" \
-  src/generation_math.rs '    h ^ (h >> 16)' '    key' \
+  worldgen/src/generation_math.rs '    h ^ (h >> 16)' '    key' \
   scheduled_ticks::tests::native_collection_order_and_deduplication
 
 check "mineshaft structure dispatch is not gated by placed features" \
-  src/feature.rs '    for step in 0..order.len().max(structures.step_count()) {
+  worldgen/src/feature.rs '    for step in 0..order.len().max(structures.step_count()) {
         // Structures have steps even when the biome has no placed features.
         // Their registry slots and RNG streams are independent.
         structures.place_step(&mut ctx, step, pop, sx, sz);' \
@@ -2796,15 +2829,15 @@ check "mineshaft structure dispatch is not gated by placed features" \
   tests/mineshaft_dispatch_test.py 'mineshaft dispatch: FAIL structures without placed features'
 
 check "mineshaft spawner block stages its native block entity" \
-  src/mineshaft_piece.rs '.push((p, crate::generation_payload::GenerationPayload::Spawner));' '.extend(std::iter::empty());' \
+  worldgen/src/mineshaft_piece.rs '.push((p, crate::generation_payload::GenerationPayload::Spawner));' '.extend(std::iter::empty());' \
   mineshaft::tests::native_writer_order_clipping_and_rng_on_authored_scenes
 
 check "mineshaft chest entities retain their actual native loot seed" \
-  src/mineshaft_piece.rs 'GenerationPayload::ChestMinecart { loot_seed },' 'GenerationPayload::ChestMinecart { loot_seed: 0 },' \
+  worldgen/src/mineshaft_piece.rs 'GenerationPayload::ChestMinecart { loot_seed },' 'GenerationPayload::ChestMinecart { loot_seed: 0 },' \
   mineshaft::tests::native_writer_order_clipping_and_rng_on_authored_scenes
 
 check "structure types own independent native reference containers" \
-  src/mineshaft.rs 'groups.entry(entry).or_default().push(key);' 'groups.entry(0).or_default().push(key);' \
+  worldgen/src/mineshaft.rs 'groups.entry(entry).or_default().push(key);' 'groups.entry(0).or_default().push(key);' \
   mineshaft::tests::native_reference_containers_do_not_share_capacity_between_types
 
 check "generated objects are serialized before scheduled ticks" \
@@ -2812,15 +2845,15 @@ check "generated objects are serialized before scheduled ticks" \
   mineshaft::tests::generated_entities_and_mutated_spawner_nbt_resume_in_a_new_process_once
 
 check "generated object source claims survive restart" \
-  src/worldgen.rs '        effects.payload_sources.clone(),' '        HashSet::new(),' \
+  worldgen/src/worldgen.rs '        effects.payload_sources.clone(),' '        HashSet::new(),' \
   mineshaft::tests::generated_entities_and_mutated_spawner_nbt_resume_in_a_new_process_once
 
 check "mineshaft one-shot piece flags survive restart" \
-  src/worldgen.rs '        effects.mineshaft_spawners.clone(),' '        HashSet::new(),' \
+  worldgen/src/worldgen.rs '        effects.mineshaft_spawners.clone(),' '        HashSet::new(),' \
   mineshaft::tests::generated_entities_and_mutated_spawner_nbt_resume_in_a_new_process_once
 
 check "regenerating cached blocks cannot recreate generated entities" \
-  src/worldgen.rs '        if effects.payload_sources.insert(source) {' '        if { effects.payload_sources.insert(source); true } {' \
+  worldgen/src/worldgen.rs '        if effects.payload_sources.insert(source) {' '        if { effects.payload_sources.insert(source); true } {' \
   mineshaft::tests::generated_entities_and_mutated_spawner_nbt_resume_in_a_new_process_once
 
 check "generated chest minecarts reach the actual entity tracker" \
@@ -2930,57 +2963,57 @@ check "chest minecart tick persists updated motion into generated NBT" \
   mineshaft_runtime_tests::cart_runtime_tick_motion_collision_comparator_tracker_and_persistence
 
 check "buried treasure neighbor casing tests block below neighbor rather than above" \
-  src/single_piece_structures.rs '                        let below_np = ctx.get(np.0, np.1 - 1, np.2);' \
+  worldgen/src/single_piece_structures.rs '                        let below_np = ctx.get(np.0, np.1 - 1, np.2);' \
   '                        let below_np = ctx.get(np.0, np.1 + 1, np.2);' \
   mineshaft_piece::single_piece_tests::single_piece_structures_match_all_1211_native_oracle_vectors
 
 check "swamp hut stilts fill downward starting below corner log base" \
-  src/single_piece_structures.rs '                w.fill_column_down(oak_log, x, -1, z);' \
+  worldgen/src/single_piece_structures.rs '                w.fill_column_down(oak_log, x, -1, z);' \
   '                w.fill_column_down(oak_log, x, 0, z);' \
   mineshaft_piece::single_piece_tests::single_piece_structures_match_all_1211_native_oracle_vectors
 
 check "desert pyramid collapsed roof picker includes the upper inclusive bound" \
-  src/single_piece_structures.rs '        let rx = roof_rng.next_inbetween(roof_x0, roof_x1);' \
+  worldgen/src/single_piece_structures.rs '        let rx = roof_rng.next_inbetween(roof_x0, roof_x1);' \
   '        let rx = roof_rng.next_inbetween(roof_x0, roof_x1 - 1);' \
   mineshaft_piece::single_piece_tests::single_piece_structures_match_all_1211_native_oracle_vectors
 
 check "desert pyramid afterPlace uses exclusive nextInt(5, 8) count" \
-  src/single_piece_structures.rs '        let mut count = unique_positions.len().min((rng.next_bound(8 - 5) + 5) as usize);' \
+  worldgen/src/single_piece_structures.rs '        let mut count = unique_positions.len().min((rng.next_bound(8 - 5) + 5) as usize);' \
   '        let mut count = unique_positions.len().min(rng.next_inbetween(5, 8) as usize);' \
   mineshaft_piece::single_piece_tests::single_piece_structures_match_all_1211_native_oracle_vectors
 
 check "jungle temple moss selector preserves 0.4f cobblestone threshold" \
-  src/single_piece_structures.rs '            if r.next_f32() < 0.4f32 {' \
+  worldgen/src/single_piece_structures.rs '            if r.next_f32() < 0.4f32 {' \
   '            if r.next_f32() < 0.5f32 {' \
   mineshaft_piece::single_piece_tests::single_piece_structures_match_all_1211_native_oracle_vectors
 
 check "igloo basement probability draws nextDouble rather than nextFloat" \
-  src/template_structures.rs '        if rng.next_f64() < 0.5 {' \
+  worldgen/src/template_structures.rs '        if rng.next_f64() < 0.5 {' \
   '        if (rng.next_f32() as f64) < 0.5 {' \
   structure_template::template_structures_tests::template_structures_match_1211_native_fixture
 
 check "nether fossil column scan requires air above soul sand or sturdy floor" \
-  src/template_structures.rs '        if reg.is_air(above) && (reg.name_of(below) == "minecraft:soul_sand" || sturdy) {' \
+  worldgen/src/template_structures.rs '        if reg.is_air(above) && (reg.name_of(below) == "minecraft:soul_sand" || sturdy) {' \
   '        if reg.is_air(above) && sturdy {' \
   structure_template::template_structures_tests::template_structures_match_1211_native_fixture
 
 check "beached shipwreck height lowers by half height plus random offset" \
-  src/template_structures.rs '                    min_height - size.1 / 2 - post_rng.next_bound(3)' \
+  worldgen/src/template_structures.rs '                    min_height - size.1 / 2 - post_rng.next_bound(3)' \
   '                    min_height - size.1 / 2' \
   structure_template::template_structures_tests::template_structures_match_1211_native_fixture
 
 check "igloo top snow plug skips ladder shaft when basement is present" \
-  src/template_structures.rs '                    if !reg.is_air(state) && reg.name_of(state) != "minecraft:ladder" {' \
+  worldgen/src/template_structures.rs '                    if !reg.is_air(state) && reg.name_of(state) != "minecraft:ladder" {' \
   '                    if !reg.is_air(state) {' \
   structure_template::template_structures_tests::template_structures_match_1211_native_fixture
 
 check "ruined portal cold variant replaces lava with netherrack" \
-  src/template_structures.rs '            if props.cold {' \
+  worldgen/src/template_structures.rs '            if props.cold {' \
   '            if false && props.cold {' \
   structure_template::template_structures_tests::template_structures_match_1211_native_fixture
 
 check "jigsaw expansion hack applies to candidate boxes up to 16 blocks tall" \
-  src/jigsaw_structures.rs '                                    let expansion = if structure.use_expansion_hack
+  worldgen/src/jigsaw_structures.rs '                                    let expansion = if structure.use_expansion_hack
                                         && bb_yspan(cand_zero_bb) <= 16
                                     {' \
   '                                    let expansion = if false
@@ -2990,7 +3023,7 @@ check "jigsaw expansion hack applies to candidate boxes up to 16 blocks tall" \
   feature::jigsaw_structures::tests::jigsaw_structures_match_1211_native_fixture
 
 check "jigsaw legacy single pool element appends STRUCTURE_AND_AIR after jigsaw replacement" \
-  src/jigsaw_structures.rs '    if legacy {
+  worldgen/src/jigsaw_structures.rs '    if legacy {
         // `Projection.getProcessors()` is appended before this, and `ekw.a(...)` appends
         // `STRUCTURE_AND_AIR` last: after `JigsawReplacement` has turned jigsaw blocks into
         // their `final_state` (often `minecraft:air`), every air cell is dropped.
@@ -3003,12 +3036,12 @@ check "jigsaw legacy single pool element appends STRUCTURE_AND_AIR after jigsaw 
   feature::jigsaw_structures::tests::jigsaw_structures_match_1211_native_fixture
 
 check "jigsaw capped processor shuffles candidate indices before applying limit" \
-  src/jigsaw_structures.rs '            util_shuffle(&mut indices, &mut cap_rng);' \
+  worldgen/src/jigsaw_structures.rs '            util_shuffle(&mut indices, &mut cap_rng);' \
   '            let _ = &mut cap_rng;' \
   feature::jigsaw_structures::tests::jigsaw_structures_match_1211_native_fixture
 
 check "jigsaw replacement final_state parser accepts trailing brackets like vanilla BlockStateParser" \
-  src/jigsaw_structures.rs '        let props_str = rest.split_once('\'']'\'').map(|(p, _)| p)?;' \
+  worldgen/src/jigsaw_structures.rs '        let props_str = rest.split_once('\'']'\'').map(|(p, _)| p)?;' \
   '        let props_str = rest.strip_suffix('\'']'\'')?;' \
   feature::jigsaw_structures::tests::jigsaw_structures_match_1211_native_fixture
 
@@ -3018,17 +3051,17 @@ check "jigsaw replacement final_state parser accepts trailing brackets like vani
 # run pinned.
 
 check "beardifier kernel keeps vanilla's /16 exponent scale" \
-  src/worldgen.rs '    std::f64::consts::E.powf(-squared / 16.0) as f32' \
+  worldgen/src/worldgen.rs '    std::f64::consts::E.powf(-squared / 16.0) as f32' \
   '    std::f64::consts::E.powf(-squared / 8.0) as f32' \
   feature::pipeline_tests::beardifier_density_and_structure_admission_match_1211_native
 
 check "beardifier ground-plane term uses Mth.fastInvSqrt, not 1/sqrt" \
-  src/worldgen.rs '    let f = -d * fast_inv_sqrt(squared / 2.0) / 2.0;' \
+  worldgen/src/worldgen.rs '    let f = -d * fast_inv_sqrt(squared / 2.0) / 2.0;' \
   '    let f = -d * (squared / 2.0).sqrt().recip() / 2.0;' \
   feature::pipeline_tests::beardifier_density_and_structure_admission_match_1211_native
 
 check "beardifier kernel's +0.5 belongs to the y offset" \
-  src/worldgen.rs '                    v[i * 576 + j * 24 + k] = beard_kernel_value(
+  worldgen/src/worldgen.rs '                    v[i * 576 + j * 24 + k] = beard_kernel_value(
                         j as i32 - BEARD_KERNEL_RADIUS,
                         k as i32 - BEARD_KERNEL_RADIUS,' \
   '                    v[i * 576 + j * 24 + k] = beard_kernel_value(
@@ -3037,12 +3070,12 @@ check "beardifier kernel's +0.5 belongs to the y offset" \
   feature::pipeline_tests::beardifier_density_and_structure_admission_match_1211_native
 
 check "structure exclusion zone actually forbids the chunk" \
-  src/structure_pipeline.rs $'    !mineshaft::exclusion_forbids(count, x, z, |ox, oz| {\n        set_admits(d, g, other, seed, ox, oz, depth + 1)\n    })' \
+  worldgen/src/structure_pipeline.rs $'    !mineshaft::exclusion_forbids(count, x, z, |ox, oz| {\n        set_admits(d, g, other, seed, ox, oz, depth + 1)\n    })' \
   $'    {\n        let _ = (count, other);\n        true\n    }' \
   feature::pipeline_tests::beardifier_density_and_structure_admission_match_1211_native
 
 check "preliminary (structure-free) columns stay out of the column cache" \
-  src/worldgen.rs '        if self.beard_depth == 0 {' \
+  worldgen/src/worldgen.rs '        if self.beard_depth == 0 {' \
   '        if true {' \
   feature::pipeline_tests::preliminary_columns_are_not_cached_as_final
 
@@ -3050,7 +3083,7 @@ check "preliminary (structure-free) columns stay out of the column cache" \
 # mutant restores the pre-fix chunk-centre read, which in the Nether answers a different
 # biome (seed 4242 (-24,22): centre soul_sand_valley, scan position basalt_deltas).
 check "a template structure's biome gate reads the start, not the chunk centre" \
-  src/structure_pipeline.rs '            if !valid_biome_fast(fc.g, &def.biomes, biome_mask, stub) {
+  worldgen/src/structure_pipeline.rs '            if !valid_biome_fast(fc.g, &def.biomes, biome_mask, stub) {
                 return None;
             }
             let pieces = with_templates(|templates| build(&mut fc, templates, &mut gen, reg).ok())?;' \
@@ -3061,28 +3094,28 @@ check "a template structure's biome gate reads the start, not the chunk centre" 
   feature::pipeline_tests::nether_fossil_biome_gate_reads_the_start_not_the_chunk_centre
 
 check "fortress fillColumnDown stops above the build floor" \
-  src/fortress_monument.rs '        let floor = self.ctx.g.min_y + 1;' \
+  worldgen/src/fortress_monument.rs '        let floor = self.ctx.g.min_y + 1;' \
   '        let floor = self.ctx.g.min_y + 2;' \
   mineshaft_piece::fortress_monument_tests::fortress_and_monument_match_all_1211_native_oracle_vectors
 
 check "monument water box compares against sea level inclusively" \
-  src/fortress_monument.rs '                    if wy >= sea_level && st != s.water {' \
+  worldgen/src/fortress_monument.rs '                    if wy >= sea_level && st != s.water {' \
   '                    if wy > sea_level && st != s.water {' \
   mineshaft_piece::fortress_monument_tests::fortress_and_monument_match_all_1211_native_oracle_vectors
 
 check "fortress turn pieces draw nextInt(3) for their chest flag" \
-  src/fortress_monument.rs '            chest_pending = rng.next_bound(3) == 0;' \
+  worldgen/src/fortress_monument.rs '            chest_pending = rng.next_bound(3) == 0;' \
   '            chest_pending = rng.next_bound(3) != 0;' \
   mineshaft_piece::fortress_monument_tests::fortress_and_monument_match_all_1211_native_oracle_vectors
 
 check "monument core claims the east/north/up corner room" \
-  src/fortress_monument.rs '    let Some(core_east_north_up) = g.room(core_east_north).connections[DIR_UP] else {
+  worldgen/src/fortress_monument.rs '    let Some(core_east_north_up) = g.room(core_east_north).connections[DIR_UP] else {
         return;
     };' \
   '    let core_east_north_up = core_east_north;' \
   mineshaft_piece::fortress_monument_tests::fortress_and_monument_match_all_1211_native_oracle_vectors
 check "end city admission reads the first occupied height and refuses below sixty" \
-  src/end_city_mansion.rs '    if pos.1 < 60 {
+  worldgen/src/end_city_mansion.rs '    if pos.1 < 60 {
         return None;
     }
     let builder: EndCityMansionPieceBuilder = Box::new(move |_world, templates, rng, reg| {
@@ -3097,7 +3130,7 @@ check "end city admission reads the first occupied height and refuses below sixt
   structure_template::end_city_mansion_tests::end_city_mansion_match_1211_native_fixture
 
 check "end city house tower anchors its base floor at the caller's offset" \
-  src/end_city_mansion.rs '        offset: Pos,
+  worldgen/src/end_city_mansion.rs '        offset: Pos,
         list: &mut Vec<TemplatePiece>,
     ) -> Result<(), &'"'"'static str> {
         let mut current = self.attach(list, parent, offset, "base_floor", true)?;' \
@@ -3108,39 +3141,39 @@ check "end city house tower anchors its base floor at the caller's offset" \
   structure_template::end_city_mansion_tests::end_city_mansion_match_1211_native_fixture
 
 check "mansion room origin corner probes the base grid for a corridor" \
-  src/end_city_mansion.rs '        if !base.edges_to(origin_x, origin_y, GRID_CORRIDOR) {
+  worldgen/src/end_city_mansion.rs '        if !base.edges_to(origin_x, origin_y, GRID_CORRIDOR) {
             origin_x = flip(origin_x, min_x, max_x);' \
   '        if !rooms.edges_to(origin_x, origin_y, GRID_CORRIDOR) {
             origin_x = flip(origin_x, min_x, max_x);' \
   structure_template::end_city_mansion_tests::end_city_mansion_match_1211_native_fixture
 
 check "mansion 2x2 room mirror is the front-back flip only for the west-south entrance" \
-  src/end_city_mansion.rs '            (West, South) => ((15, 0, 0), NoTurn, FrontBack),' \
+  worldgen/src/end_city_mansion.rs '            (West, South) => ((15, 0, 0), NoTurn, FrontBack),' \
   '            (West, South) => ((15, 0, 0), NoTurn, LeftRight),' \
   structure_template::end_city_mansion_tests::end_city_mansion_match_1211_native_fixture
 
 check "mansion foundation stops at the first solid cell above sea level" \
-  src/end_city_mansion.rs '                if !is_air_state(reg, state) && !reg.is_liquid_block(state) {' \
+  worldgen/src/end_city_mansion.rs '                if !is_air_state(reg, state) && !reg.is_liquid_block(state) {' \
   '                if !is_air_state(reg, state) && reg.is_liquid_block(state) {' \
   structure_template::end_city_mansion_tests::mansion_foundation_fills_through_liquid_and_stops_at_solid
 # The piece stream is `Lcg`, seeded with `seed + attempt`; the chunk-position mix lives
 # in `Lcg::for_large_feature` and is mutated by the "large feature seeding" entry above.
 check "stronghold retry re-seeds the legacy stream with the attempt index" \
-  src/stronghold_structures.rs 'seed.wrapping_add(attempts as u64 - 1),' 'seed,' \
+  worldgen/src/stronghold_structures.rs 'seed.wrapping_add(attempts as u64 - 1),' 'seed,' \
   mineshaft_piece::stronghold_tests::stronghold_layouts_and_writes_match_all_1211_native_oracle_vectors
 
 check "stronghold smooth-stone selector keeps the native cracked-stone threshold" \
-  src/stronghold_structures.rs '        if f < 0.2 {' \
+  worldgen/src/stronghold_structures.rs '        if f < 0.2 {' \
   '        if f < 0.1 {' \
   mineshaft_piece::stronghold_tests::stronghold_layouts_and_writes_match_all_1211_native_oracle_vectors
 
 check "stronghold library piece refuses to spawn above depth four" \
-  src/stronghold_structures.rs '                        StrongholdKind::Library => depth > 4,' \
+  worldgen/src/stronghold_structures.rs '                        StrongholdKind::Library => depth > 4,' \
   '                        StrongholdKind::Library => true,' \
   mineshaft_piece::stronghold_tests::stronghold_layouts_and_writes_match_all_1211_native_oracle_vectors
 
 check "stronghold small-door iron door keeps the block default facing" \
-  src/stronghold_structures.rs '                let lower = state(self.reg, "minecraft:iron_door", &[]);' \
+  worldgen/src/stronghold_structures.rs '                let lower = state(self.reg, "minecraft:iron_door", &[]);' \
   '                let lower = state(self.reg, "minecraft:iron_door", &[("facing", "east")]);' \
   mineshaft_piece::stronghold_tests::stronghold_layouts_and_writes_match_all_1211_native_oracle_vectors
 
@@ -3149,36 +3182,36 @@ check "stronghold small-door iron door keeps the block default facing" \
 # sentence in the native body, so each gets its own mutant.
 
 check "bonus chest shuffles the chunk's X list before the Z list" \
-  src/feature.rs '    feature_util_shuffle(&mut xs, rng);
+  worldgen/src/feature.rs '    feature_util_shuffle(&mut xs, rng);
     feature_util_shuffle(&mut zs, rng);' \
   '    feature_util_shuffle(&mut zs, rng);
     feature_util_shuffle(&mut xs, rng);' \
   feature::generation_contract_tests::bonus_chest_places_chest_loot_seed_and_supported_torches
 
 check "bonus chest reads the no-leaves heightmap" \
-  src/feature.rs 'let y = ctx.heightmap(HeightmapKind::MotionBlockingNoLeaves, x, z);' \
+  worldgen/src/feature.rs 'let y = ctx.heightmap(HeightmapKind::MotionBlockingNoLeaves, x, z);' \
   'let y = ctx.heightmap(HeightmapKind::MotionBlocking, x, z);' \
   feature::generation_contract_tests::bonus_chest_skips_a_collision_shape_and_accepts_a_plant
 
 check "bonus chest's cell test is an empty collision shape, not a missing one" \
-  src/feature.rs 'if !(reg.is_air(cur) || reg.is_collision_empty(cur)) {' \
+  worldgen/src/feature.rs 'if !(reg.is_air(cur) || reg.is_collision_empty(cur)) {' \
   'if !reg.is_air(cur) {' \
   feature::generation_contract_tests::bonus_chest_skips_a_collision_shape_and_accepts_a_plant
 
 check "bonus chest reads the support cell below each torch, not two below" \
-  src/feature.rs '                let below = ctx.get(x + dx, y - 1, z + dz);' \
+  worldgen/src/feature.rs '                let below = ctx.get(x + dx, y - 1, z + dz);' \
   '                let below = ctx.get(x + dx, y - 2, z + dz);' \
   feature::generation_contract_tests::bonus_chest_places_chest_loot_seed_and_supported_torches
 
 check "bonus chest spends one nextLong on the spawn-bonus loot seed" \
-  src/feature.rs '            ctx.set(x, y, z, chest);
+  worldgen/src/feature.rs '            ctx.set(x, y, z, chest);
             let loot_seed = rng.next_i64();' \
   '            ctx.set(x, y, z, chest);
             let loot_seed = 0;' \
   feature::generation_contract_tests::bonus_chest_places_chest_loot_seed_and_supported_torches
 
 check "bonus chest refuses a chest outside the build height" \
-  src/feature.rs '            if ctx.out_of_h(y) {
+  worldgen/src/feature.rs '            if ctx.out_of_h(y) {
                 // A column filled to the build limit' \
   '            if false {
                 // A column filled to the build limit' \
@@ -3186,17 +3219,17 @@ check "bonus chest refuses a chest outside the build height" \
 
 # StructurePiece.placeBlock's postprocess marks and the two shape rules behind them.
 check "a multiface face is cleared only when its own support is gone" \
-  src/template_structures.rs '            && !reg.supports_multiface(neighbor, direction)' \
+  worldgen/src/template_structures.rs '            && !reg.supports_multiface(neighbor, direction)' \
   '            && false' \
   structure_template::template_structures_tests::postprocess_clears_a_multiface_face_whose_support_is_gone
 
 check "the postprocess mark set keeps iron bars and drops glass panes" \
-  src/block_registry.rs '        block_behaviour_facts().is_some_and(|facts| facts.shape_check_block(self.name_of(st)))' \
+  worldgen/src/block_registry.rs '        block_behaviour_facts().is_some_and(|facts| facts.shape_check_block(self.name_of(st)))' \
   '        block_behaviour_facts().is_some_and(|_| true)' \
   structure_template::template_structures_tests::the_postprocess_shape_set_is_exactly_the_native_eleven
 
 check "a mineshaft fence is marked for the owning chunk's promotion" \
-  src/mineshaft_piece.rs '        if self.reg.needs_postprocess_shape(st) {
+  worldgen/src/mineshaft_piece.rs '        if self.reg.needs_postprocess_shape(st) {
             self.ctx.mark_shape(p.0, p.1, p.2);
         }' \
   '        if false {
@@ -3205,7 +3238,7 @@ check "a mineshaft fence is marked for the owning chunk's promotion" \
   worldgen::wg_tests::structure_chunk_matches_native_capture_state_for_state
 
 check "a shape pass waits for the whole 3x3, not just its own chunk" \
-  src/feature.rs '            if !ctx.g.promotion_window_ready(cx, cz) {
+  worldgen/src/feature.rs '            if !ctx.g.promotion_window_ready(cx, cz) {
                 continue;
             }' \
   '            if false {
@@ -3214,38 +3247,38 @@ check "a shape pass waits for the whole 3x3, not just its own chunk" \
   worldgen::wg_tests::structure_chunk_matches_native_capture_state_for_state
 
 check "an end-ship frame faces where the piece rotation puts it" \
-  src/end_city_mansion.rs '                facing: rotate_direction(rotation, Dir::South).data_3d(),' \
+  worldgen/src/end_city_mansion.rs '                facing: rotate_direction(rotation, Dir::South).data_3d(),' \
   '                facing: Dir::South.data_3d(),' \
   structure_template::end_city_mansion_tests::end_ship_elytra_marker_stages_a_rotated_item_frame_with_the_elytra
 
 check "an end-ship frame carries the elytra" \
-  src/end_city_mansion.rs '                item: Some(("minecraft:elytra".to_string(), 1)),' \
+  worldgen/src/end_city_mansion.rs '                item: Some(("minecraft:elytra".to_string(), 1)),' \
   '                item: None,' \
   structure_template::end_city_mansion_tests::end_ship_elytra_marker_stages_a_rotated_item_frame_with_the_elytra
 
 check "a hanging spawn stages its own payload, not a mob" \
-  src/template_structures.rs '        if let Some(hanging) = entity.hanging {' \
+  worldgen/src/template_structures.rs '        if let Some(hanging) = entity.hanging {' \
   '        if let Some(hanging) = entity.hanging.filter(|_| false) {' \
   structure_template::template_structures_tests::a_hanging_spawn_stages_an_item_frame_payload
 
 check "a template's hanging entity turns its facing with the piece" \
-  src/template_structures.rs '        facing: rotate_direction(rotation, mirrored_direction(mirror, direction)).data_3d(),' \
+  worldgen/src/template_structures.rs '        facing: rotate_direction(rotation, mirrored_direction(mirror, direction)).data_3d(),' \
   '        facing: rotate_direction(rotation, direction).data_3d(),' \
   structure_template::template_structures_tests::a_hanging_entity_reads_its_facing_and_stack_from_template_nbt
 
 check "the tree decorator lists are bucket-ordered, not insertion-ordered" \
-  src/tree.rs '        let spread = h ^ ((h as u32 >> 16) as i32);
+  worldgen/src/tree.rs '        let spread = h ^ ((h as u32 >> 16) as i32);
         let b = (spread as usize) & mask;' \
   '        let b = (h as usize) & mask;' \
   feature::generation_contract_tests::tree_decorator_lists_use_hash_bucket_order_then_y
 
 check "a trunk buries a log below it and keeps only a dirt member" \
-  src/tree.rs $'        if reg.in_tag(cur, "minecraft:dirt")\n            && name != "minecraft:grass_block"\n            && name != "minecraft:mycelium"\n        {\n            return;\n        }' \
+  worldgen/src/tree.rs $'        if reg.in_tag(cur, "minecraft:dirt")\n            && name != "minecraft:grass_block"\n            && name != "minecraft:mycelium"\n        {\n            return;\n        }' \
   $'        if reg.in_tag(cur, "minecraft:logs")\n            && name != "minecraft:grass_block"\n            && name != "minecraft:mycelium"\n        {\n            return;\n        }' \
   feature::generation_contract_tests::trunk_dirt_joins_the_log_list_and_only_dirt_members_are_kept
 
 check "the live heightmaps use each type's own predicate" \
-  src/generation_context.rs 'if reg.is_some_and(|r| r.heightmap_counts(st, kind)) {' \
+  worldgen/src/generation_context.rs 'if reg.is_some_and(|r| r.heightmap_counts(st, kind)) {' \
   'if reg.is_some_and(|r| r.heightmap_counts(st, HeightmapKind::MotionBlocking)) {' \
   feature::generation_contract_tests::live_heightmap_types_differ_on_leaves
 
@@ -3262,17 +3295,17 @@ check "a frame's spawn carries its facing as the object data" \
 # the port had wrong, and each one was measured to move cells of the (4,-32)+3x3 fixture.
 
 check "a sapling's support is the dirt tag or farmland, not dirt_path" \
-  src/generation_providers.rs 'reg.in_tag(below, "minecraft:dirt") || reg.name_of(below) == "minecraft:farmland"' \
+  worldgen/src/generation_providers.rs 'reg.in_tag(below, "minecraft:dirt") || reg.name_of(below) == "minecraft:farmland"' \
   'is_dirtish(reg, below) || reg.name_of(below) == "minecraft:farmland"' \
   feature::generation_contract_tests::bush_block_family_support_is_the_dirt_tag_or_farmland
 
 check "spore blossom hangs from the cell above, not two above" \
-  src/generation_providers.rs 'reg.side_solid(ctx.get(x, y + 1, z), 0) && !is_water_st(reg, ctx.get(x, y, z))' \
+  worldgen/src/generation_providers.rs 'reg.side_solid(ctx.get(x, y + 1, z), 0) && !is_water_st(reg, ctx.get(x, y, z))' \
   'reg.side_solid(ctx.get(x, y + 2, z), 0) && !is_water_st(reg, ctx.get(x, y, z))' \
   feature::generation_contract_tests::spore_blossom_needs_a_sturdy_ceiling_and_a_dry_cell
 
 check "small dripleaf's placeable supports do not need water in the cell" \
-  src/generation_providers.rs '            reg.in_tag(below, "minecraft:small_dripleaf_placeable")
+  worldgen/src/generation_providers.rs '            reg.in_tag(below, "minecraft:small_dripleaf_placeable")
                 || ((reg.in_tag(below, "minecraft:dirt")' \
   '            is_water_st(reg, ctx.get(x, y, z))
                 && reg.in_tag(below, "minecraft:small_dripleaf_placeable")
@@ -3280,32 +3313,32 @@ check "small dripleaf's placeable supports do not need water in the cell" \
   feature::generation_contract_tests::small_dripleaf_supports_are_the_placeable_tag_or_dirt_under_water
 
 check "vines try the UP support before any horizontal one" \
-  src/feature.rs 'for d in [1u8, 2, 3, 4, 5] {' \
+  worldgen/src/feature.rs 'for d in [1u8, 2, 3, 4, 5] {' \
   'for d in [2u8, 3, 4, 5] {' \
   feature::generation_contract_tests::vines_attach_to_the_first_support_in_direction_values_order
 
 check "the vine property names the support direction, not a fixed one" \
-  src/feature.rs '                    1 => "up",' \
+  worldgen/src/feature.rs '                    1 => "up",' \
   '                    1 => "north",' \
   feature::generation_contract_tests::vines_attach_to_the_first_support_in_direction_values_order
 
 check "a vegetation patch column whose ground is already the patch block still joins the set" \
-  src/feature.rs 'let mut add_point = true;' \
+  worldgen/src/feature.rs 'let mut add_point = true;' \
   'let mut add_point = false;' \
   feature::generation_contract_tests::vegetation_patch_keeps_a_column_whose_ground_is_already_the_patch_block
 
 check "underwater magma's column scan tests the fifth position" \
-  src/feature.rs 'while steps < *floor && is_water_block(ctx, (pos.0, y, pos.2)) {' \
+  worldgen/src/feature.rs 'while steps < *floor && is_water_block(ctx, (pos.0, y, pos.2)) {' \
   'while steps + 1 < *floor && is_water_block(ctx, (pos.0, y, pos.2)) {' \
   feature::generation_contract_tests::underwater_magma_scans_five_positions_and_ignores_the_cell_above
 
 check "underwater magma's validity test does not look at the cell above" \
-  src/feature.rs 'if wet_air(ctx, p) || wet_air(ctx, (p.0, p.1 - 1, p.2)) {' \
+  worldgen/src/feature.rs 'if wet_air(ctx, p) || wet_air(ctx, (p.0, p.1 - 1, p.2)) {' \
   'if wet_air(ctx, p) || wet_air(ctx, (p.0, p.1 - 1, p.2)) || wet_air(ctx, (p.0, p.1 + 1, p.2)) {' \
   feature::generation_contract_tests::underwater_magma_scans_five_positions_and_ignores_the_cell_above
 
 check "underwater magma draws in betweenClosed order (x fastest, then y, then z)" \
-  src/feature.rs '            for dz in -r..=r {
+  worldgen/src/feature.rs '            for dz in -r..=r {
                 for dy in -r..=r {
                     for dx in -r..=r {' \
   '            for dx in -r..=r {
@@ -3314,14 +3347,14 @@ check "underwater magma draws in betweenClosed order (x fastest, then y, then z)
   feature::generation_contract_tests::underwater_magma_binds_its_probability_draws_in_betweenclosed_order
 
 check "a disk walks its radius box in betweenClosed order (z slowest)" \
-  src/feature.rs '            for cz in -rr..=rr {
+  worldgen/src/feature.rs '            for cz in -rr..=rr {
                 for cx in -rr..=rr {' \
   '            for cx in -rr..=rr {
                 for cz in -rr..=rr {' \
   feature::generation_contract_tests::disk_walks_the_radius_box_in_between_closed_order
 
 check "attached_to_leaves draws its probability before the required-empty check" \
-  src/tree.rs '                    if rng.next_f32() >= *prob {
+  worldgen/src/tree.rs '                    if rng.next_f32() >= *prob {
                         continue;
                     }
                     let mut ok = true;
@@ -3345,14 +3378,14 @@ check "attached_to_leaves draws its probability before the required-empty check"
   feature::generation_contract_tests::attached_to_leaves_draws_its_probability_before_the_required_empty_check
 
 check "blue ice runs exactly two hundred attempts" \
-  src/feature.rs '            for _ in 0..200 {
+  worldgen/src/feature.rs '            for _ in 0..200 {
                 let j = rng.next_bound(5) - rng.next_bound(6);' \
   '            for _ in 0..199 {
                 let j = rng.next_bound(5) - rng.next_bound(6);' \
   feature::generation_contract_tests::blue_ice_spends_the_native_two_ints_per_attempt_stream
 
 check "the horizontal plane is walked north, east, south, west" \
-  src/tree.rs '    match i {
+  worldgen/src/tree.rs '    match i {
         0 => 2, // north
         1 => 5, // east
         2 => 3, // south
@@ -3367,7 +3400,7 @@ check "the horizontal plane is walked north, east, south, west" \
   feature::generation_contract_tests::horizontal_plane_order_is_north_east_south_west
 
 check "cocoa binds its draws to the plane order, not the reversed array" \
-  src/tree.rs '                    // `for (Direction dir : Direction.Plane.HORIZONTAL)`: NORTH, EAST,
+  worldgen/src/tree.rs '                    // `for (Direction dir : Direction.Plane.HORIZONTAL)`: NORTH, EAST,
                     // SOUTH, WEST, one `nextFloat()` per direction. `p = pos.relative(
                     // dir.getOpposite())` and `FACING = dir` (`ji.g()` is read before the
                     // offset, so the cocoa sits on the near side of the log).
@@ -3385,7 +3418,7 @@ check "cocoa binds its draws to the plane order, not the reversed array" \
 # 1.21.1 declares both: the Nether and the End generate 0..127 and store 0..255. These
 # entries pin the split at every place a "widen everything" edit would silently collapse it.
 check "a dimension window that cuts the generator's terrain is refused" \
-  src/worldgen.rs '    if min_y > gen_min_y || min_y + height < gen_min_y + gen_height {
+  worldgen/src/worldgen.rs '    if min_y > gen_min_y || min_y + height < gen_min_y + gen_height {
         return None;
     }' \
   '    if false {
@@ -3394,7 +3427,7 @@ check "a dimension window that cuts the generator's terrain is refused" \
   worldgen::wg_tests::dimension_window_falls_back_to_the_generator_when_the_object_is_unusable
 
 check "the loaded world height is the dimension_type file's, not the generator's" \
-  src/worldgen.rs '                Some((min_y, height)) => {
+  worldgen/src/worldgen.rs '                Some((min_y, height)) => {
                     self.world_min_y = min_y;
                     self.world_height = height;' \
   '                Some((min_y, _height)) => {
@@ -3403,7 +3436,7 @@ check "the loaded world height is the dimension_type file's, not the generator's
   worldgen::wg_tests::dimension_type_declares_a_world_window_containing_the_generator
 
 check "the terrain reader answers air above the generator window" \
-  src/worldgen.rs '        if y < self.min_y || y >= self.min_y + self.height {
+  worldgen/src/worldgen.rs '        if y < self.min_y || y >= self.min_y + self.height {
             return 0;
         }
         let cc = match self.cols(x >> 4, z >> 4) {' \
@@ -3414,7 +3447,7 @@ check "the terrain reader answers air above the generator window" \
   worldgen::wg_tests::nether_and_end_dumps_cover_the_world_window_with_air_above_the_generator
 
 check "the FEATURES storage gate is the world window" \
-  src/worldgen.rs '        if y < self.world_min_y || y >= self.world_min_y + self.world_height {
+  worldgen/src/worldgen.rs '        if y < self.world_min_y || y >= self.world_min_y + self.world_height {
             return;
         }' \
   '        if y < self.min_y || y >= self.min_y + self.height {
@@ -3423,17 +3456,17 @@ check "the FEATURES storage gate is the world window" \
   feature::pipeline_tests::end_city_stores_cells_above_the_generator_top
 
 check "isOutsideBuildHeight is the world window" \
-  src/generation_context.rs '        y < self.g.world_min_y || y >= self.g.world_min_y + self.g.world_height' \
+  worldgen/src/generation_context.rs '        y < self.g.world_min_y || y >= self.g.world_min_y + self.g.world_height' \
   '        y < self.g.min_y || y >= self.g.min_y + self.g.height' \
   feature::generation_contract_tests::out_of_h_follows_the_world_window_not_the_generator
 
 check "a heightmap scan reaches the world top" \
-  src/generation_context.rs '        let mut y = from.min(self.g.world_min_y + self.g.world_height - 1);' \
+  worldgen/src/generation_context.rs '        let mut y = from.min(self.g.world_min_y + self.g.world_height - 1);' \
   '        let mut y = from.min(self.g.min_y + self.g.height - 1);' \
   feature::pipeline_tests::end_city_stores_cells_above_the_generator_top
 
 check "a template piece writes above the generator top" \
-  src/template_structures.rs '        if y < self.g.world_min_y || y >= self.g.world_min_y + self.g.world_height {
+  worldgen/src/template_structures.rs '        if y < self.g.world_min_y || y >= self.g.world_min_y + self.g.world_height {
             return false;
         }' \
   '        if y < self.g.min_y || y >= self.g.min_y + self.g.height {
@@ -3442,12 +3475,12 @@ check "a template piece writes above the generator top" \
   feature::pipeline_tests::end_city_stores_cells_above_the_generator_top
 
 check "height_range still samples the generator window" \
-  src/feature.rs '        PM::HeightRange(hp) => out.push((pos.0, hp.get(rng, ctx.g.min_y, ctx.g.height), pos.2)),' \
+  worldgen/src/feature.rs '        PM::HeightRange(hp) => out.push((pos.0, hp.get(rng, ctx.g.min_y, ctx.g.height), pos.2)),' \
   '        PM::HeightRange(hp) => out.push((pos.0, hp.get(rng, ctx.g.world_min_y, ctx.g.world_height), pos.2)),' \
   feature::window_tests::height_range_positions_sample_the_generator_window
 
 check "nether_fossil anchors on the generator window" \
-  src/template_structures.rs '    let min_y = world.gen_min_y();
+  worldgen/src/template_structures.rs '    let min_y = world.gen_min_y();
     let depth = world.gen_height();' \
   '    let min_y = world.min_y();
     let depth = world.height();' \
@@ -3523,12 +3556,12 @@ check "two equally old xp orbs keep the lower index" \
 # make. Either mutation puts the four Nether residual cells back into the chunk
 # (`evidence/gameplay/feature-parity/haspostprocess-contract-20261118.md`).
 check "only a hasPostProcess state is marked for post-processing" \
-  src/generation_context.rs $'        if chunk_update\n            && self.g.pop_active.is_some()\n            && reg.is_some_and(|r| r.has_post_process(st))\n        {' \
+  worldgen/src/generation_context.rs $'        if chunk_update\n            && self.g.pop_active.is_some()\n            && reg.is_some_and(|r| r.has_post_process(st))\n        {' \
   $'        if chunk_update\n            && self.g.pop_active.is_some()\n        {' \
   generation_contract_tests::a_written_post_process_state_files_a_mark_on_the_owning_chunk
 
 check "the promotion shape pass keeps a mushroom whose raw brightness is under 13" \
-  src/template_structures.rs '        return if lit < 13 && reg.is_solid_render(below) {' \
+  worldgen/src/template_structures.rs '        return if lit < 13 && reg.is_solid_render(below) {' \
   '        return if lit <= 13 && reg.is_solid_render(below) {' \
   generation_contract_tests::promotion_removes_a_mushroom_the_lit_engine_reaches
 
@@ -3539,7 +3572,7 @@ check "the promotion shape pass keeps a mushroom whose raw brightness is under 1
 # sequence behind - the first batch is still the min corner's 3x3 window - which is why the golden
 # ordered list, not a shape check, is the gate.
 check "a request's queue level is its Chebyshev ring + 31, one level per step" \
-  src/worldgen.rs '            .unwrap_or(0);
+  worldgen/src/worldgen.rs '            .unwrap_or(0);
         POP_REQUEST_LEVEL + ring
     };' \
   '            .unwrap_or(0);
@@ -3548,7 +3581,7 @@ check "a request's queue level is its Chebyshev ring + 31, one level per step" \
   worldgen::wg_tests::default_dispatch_runs_the_named_population_order
 
 check "the population queue pops the lowest non-empty level" \
-  src/worldgen.rs '    while let Some(level) = buckets
+  worldgen/src/worldgen.rs '    while let Some(level) = buckets
         .iter()
         .find(|(_, bucket)| !bucket.is_empty())
         .map(|(level, _)| *level)' \
@@ -3560,7 +3593,7 @@ check "the population queue pops the lowest non-empty level" \
   worldgen::wg_tests::default_dispatch_runs_the_named_population_order
 
 check "a compiled cache node still returns its input" \
-  src/worldgen.rs '            DF::Cache(a) | DF::BlendD(a) => self.emit(*a),' \
+  worldgen/src/worldgen.rs '            DF::Cache(a) | DF::BlendD(a) => self.emit(*a),' \
   '            DF::Cache(_) => {
                 self.ops.push(Op::Push(0.0));
                 self.stack_push(1);
@@ -3569,7 +3602,7 @@ check "a compiled cache node still returns its input" \
   worldgen::wg_tests::compiled_density_matches_interpreter_without_chunk_grids
 
 check "a compiled interpolated node reads its own grid slot" \
-  src/worldgen.rs '                let slot = id as u32;' \
+  worldgen/src/worldgen.rs '                let slot = id as u32;' \
   '                let slot = id as u32 + 1;' \
   worldgen::wg_tests::compiled_density_matches_interpreter_per_block
 
@@ -3578,12 +3611,12 @@ check "a compiled interpolated node reads its own grid slot" \
 # measurement had to survive: the draft short circuited on UP, and read the cell below instead of
 # the one above.
 check "the vine edge pass short circuits on DOWN, not UP" \
-  src/tree.rs '    if toward_neighbor == 0 {' \
+  worldgen/src/tree.rs '    if toward_neighbor == 0 {' \
   '    if toward_neighbor == 1 {' \
   tree::tests::the_tree_edge_pass_applies_vine_update_shape
 
 check "the vine edge pass reads the cell above, not the one below" \
-  src/tree.rs '    let above = (cell.0, cell.1 + 1, cell.2);' \
+  worldgen/src/tree.rs '    let above = (cell.0, cell.1 + 1, cell.2);' \
   '    let above = (cell.0, cell.1 - 1, cell.2);' \
   tree::tests::the_tree_edge_pass_applies_vine_update_shape
 
@@ -3594,12 +3627,12 @@ check "the vine edge pass reads the cell above, not the one below" \
 # filled" assertion can see it), and a worker must fill the chunk whose columns it was handed
 # (a misaligned column slice still produces a full round of rows, just not that chunk's rows).
 check "a terrain round claims every chunk of the group" \
-  src/worldgen.rs '            let start = i * per;' \
+  worldgen/src/worldgen.rs '            let start = i * per;' \
   '            let start = i * per + 1;' \
   worldgen::wg_tests::terrain_prefetch_fills_more_than_one_chunk_at_a_time
 
 check "a prefetched section is consumed by its own section key" \
-  src/worldgen.rs '        let rows = match self.terr_c.get(&(cx, sy, cz)) {' \
+  worldgen/src/worldgen.rs '        let rows = match self.terr_c.get(&(cx, sy, cz)) {' \
   '        let rows = match self.terr_c.get(&(cx, sy + 16, cz)) {' \
   worldgen::wg_tests::a_prefetched_section_is_identical_to_the_serial_section_with_features
 
@@ -3609,7 +3642,7 @@ check "a prefetched section is consumed by its own section key" \
 # reached .5 by one cell, which is what sent `pointed_dripstone`'s `random_offset` candidates
 # through the biome filter at a different cell (47 cells at jungle (74,-41), seed 4242).
 check "clamped_normal as an IntProvider truncates toward zero, it does not round" \
-  src/generation_providers.rs '                };
+  worldgen/src/generation_providers.rs '                };
                 v as i32
             }' \
   '                };
@@ -3621,7 +3654,7 @@ check "clamped_normal as an IntProvider truncates toward zero, it does not round
 # fixture's `min_inclusive`/`max_inclusive` are ints the JSON declares in that order, and reading
 # them the other way round turns every draw into a constant.
 check "clamped_normal's int clamp keeps min_inclusive and max_inclusive apart" \
-  src/generation_providers.rs '                let v = if v < *lo as f32 {
+  worldgen/src/generation_providers.rs '                let v = if v < *lo as f32 {
                     *lo as f32
                 } else {
                     v.min(*hi as f32)
@@ -3769,7 +3802,7 @@ check "entity_selector_push_other_teams_denies_different_team" \
 
 # P2-1-T0: StructurePiece.placeBlock SHAPE_CHECK_BLOCKS marks on template placement.
 check "p2_1_t0_template_place_marks_shape_check_blocks" \
-  src/template_structures.rs '        if reg.needs_postprocess_shape(state) {
+  worldgen/src/template_structures.rs '        if reg.needs_postprocess_shape(state) {
             world.mark_shape(block.pos);
         }' \
   '        if false {
@@ -3779,7 +3812,7 @@ check "p2_1_t0_template_place_marks_shape_check_blocks" \
 
 # Promotion-only BushBlock / DoublePlantBlock removal (`village-taiga` fern at (82,69,-500)).
 check "bush_block_postprocess_removes_unsupported_plants" \
-  src/template_structures.rs '        let updated = postprocess_bush_shape(reg, state, world, pos)
+  worldgen/src/template_structures.rs '        let updated = postprocess_bush_shape(reg, state, world, pos)
             .unwrap_or_else(|| update_from_neighbour_shapes(reg, state, air_st, world, pos));' \
   '        let updated = postprocess_bush_shape(reg, state, world, pos)
             .filter(|_| false)
@@ -3788,13 +3821,13 @@ check "bush_block_postprocess_removes_unsupported_plants" \
 
 # Feature.markAboveForPostProcessing (`ece.a`): DiskFeature & LakeFeature's two sites.
 check "disk_feature_marks_above_for_post_processing" \
-  src/feature.rs '                            ctx.set(x, y, z, st);
+  worldgen/src/feature.rs '                            ctx.set(x, y, z, st);
                             mark_above_for_post_processing(ctx, reg, x, y, z);' \
   '                            ctx.set(x, y, z, st);' \
   feature::mark_above_tests::disk_feature_marks_above_for_post_processing_stopping_on_air
 
 check "lake_feature_cave_air_marks_above_for_post_processing" \
-  src/feature.rs '                                if y >= 4 {
+  worldgen/src/feature.rs '                                if y >= 4 {
                                     mark_above_for_post_processing(ctx, reg, bp.0, bp.1, bp.2);
                                 }' \
   '                                if false && y >= 4 {
@@ -3803,7 +3836,7 @@ check "lake_feature_cave_air_marks_above_for_post_processing" \
   feature::mark_above_tests::lake_feature_marks_above_at_cave_air_and_barrier_sites
 
 check "lake_feature_barrier_marks_above_for_post_processing" \
-  src/feature.rs '                                    ctx.set(bp.0, bp.1, bp.2, barrier_st);
+  worldgen/src/feature.rs '                                    ctx.set(bp.0, bp.1, bp.2, barrier_st);
                                     mark_above_for_post_processing(ctx, reg, bp.0, bp.1, bp.2);' \
   '                                    ctx.set(bp.0, bp.1, bp.2, barrier_st);' \
   feature::mark_above_tests::lake_feature_marks_above_at_cave_air_and_barrier_sites
@@ -3860,7 +3893,7 @@ check "chest_contract_3d_ender_chest_counts_anchor_openers" \
 # the End answer with the Overworld's window (-64/384, sky light) instead of their own
 # (0/256, no sky light), so the dimension test has to notice.
 check "p2_3_s1_with_gen_dim_selects_the_dimension_it_was_asked_for" \
-  src/worldgen.rs '    gen_lock_dim(dimension).as_mut().map(f)' \
+  worldgen/src/worldgen.rs '    gen_lock_dim(dimension).as_mut().map(f)' \
   '    gen_lock_dim(DimId::Overworld).as_mut().map(f)' \
   worldgen::wg_tests::p2_3_s1_three_dimensions_answer_independently
 
@@ -3868,7 +3901,7 @@ check "p2_3_s1_with_gen_dim_selects_the_dimension_it_was_asked_for" \
 # the Overworld's slot, the Nether's generator is unreachable by name while the Overworld holds
 # Nether terrain, which is the same silent substitution one layer down.
 check "p2_3_s1_init_dim_installs_the_dimension_it_names" \
-  src/worldgen.rs '    install(dimension, seed, res, false)' \
+  worldgen/src/worldgen.rs '    install(dimension, seed, res, false)' \
   '    install(DimId::Overworld, seed, res, false)' \
   worldgen::wg_tests::p2_3_s1_three_dimensions_answer_independently
 

@@ -201,7 +201,7 @@ def build_repo(root: Path) -> None:
     w("src/main.rs", MAIN_RS + "\n#[cfg(test)]\nmod ghost_tests;\n")
     w("src/entity_registry.rs", ENTITY_RS)
     w("src/effects.rs", EFFECTS_RS)
-    w("src/block_registry.rs", BLOCK_REG_RS)
+    w("worldgen/src/block_registry.rs", BLOCK_REG_RS)
     w("src/ghost_tests.rs", GHOST_TEST_RS)
     w(
         "assets/blocks_1211.json",

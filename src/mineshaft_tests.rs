@@ -2,7 +2,12 @@
 use super::mineshaft_test_support::field;
 use super::*;
 use crate::block_registry::{breg, HeightmapKind};
-use crate::worldgen::DimId;
+use crate::generation_context::FC;
+use crate::generation_math::Xor;
+use crate::json::{jparse, J};
+use crate::mineshaft_layout::{self, Variant};
+use crate::worldgen::{DimId, Gen};
+use std::collections::{HashMap, HashSet};
 
 #[cfg(megu_vanilla_data)]
 fn fixture() -> J {

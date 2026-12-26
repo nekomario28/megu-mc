@@ -28,7 +28,7 @@ production Rust modules (``WORLDGEN_FILES``, comments and ``#[cfg(test)]`` items
    documented site is an ``ALLOW`` entry that names the bytecode, so a new gate in the same
    function is still reported.
    Vanilla owner: ``RandomSource.nextFloat``/``nextDouble``. Megu owner: the feature
-   placement gate in ``src/feature.rs`` and the decorator RNG gate in ``src/tree.rs``.
+   placement gate in ``worldgen/src/feature.rs`` and the decorator RNG gate in ``worldgen/src/tree.rs``.
 2. ``lazy_surface_mats_in_section_gate`` — ``surface_mats(`` / ``build_surface_mats(``
    called from a section-skip or height-bound query (``max_extension_top``,
    ``section_*``, ``height_*``). ``ChunkCols::surface_mats`` is a lazy memo whose build
@@ -36,7 +36,7 @@ production Rust modules (``WORLDGEN_FILES``, comments and ``#[cfg(test)]`` items
    the fill order that depends on those fields is decided. The rule is structural: the
    owning function name decides, so a new gate is covered the day it is written.
    Vanilla owner: the frozen ``buildSurface`` pass. Megu owner: ``ChunkCols::surface_mats``
-   and its section-bound callers in ``src/worldgen.rs``.
+   and its section-bound callers in ``worldgen/src/worldgen.rs``.
 3. ``between_closed_axis_order`` — a nested ``for x { ... for z {`` pair, i.e. z iterating
    fastest, where vanilla's ``BlockPos.betweenClosed`` (``jd$4.computeNext``) decodes
    ``x = minX + i % sizeX`` and therefore advances x fastest, then y, then z. Two shapes
@@ -47,7 +47,7 @@ production Rust modules (``WORLDGEN_FILES``, comments and ``#[cfg(test)]`` items
    is left alone; a verified bytecode nest that really is z-fastest is allow-listed with
    its citation instead of being silently accepted.
    Vanilla owner: ``BlockPos.betweenClosed`` / ``betweenClosedStream``. Megu owner: the
-   footprint walks in ``src/feature.rs`` and the box fills in the structure modules.
+   footprint walks in ``worldgen/src/feature.rs`` and the box fills in the structure modules.
 4. ``silent_zero_block_fallback`` — ``.unwrap_or(0)`` / ``.unwrap_or_default()`` closing a
    ``state_of(`` / ``block_id_of(`` / ``checked_state(`` lookup. Block state id 0 is air,
    so a missing vanilla block becomes air with no log and no failure: the feature then
@@ -65,7 +65,7 @@ production Rust modules (``WORLDGEN_FILES``, comments and ``#[cfg(test)]`` items
    ``row.get("y").map(J::num).unwrap_or(0.0)`` — is excluded because vanilla's own
    ``GsonHelper.getAsInt`` is ``intValue()``, i.e. the same truncation.
    Vanilla owner: ``Mth.floor``/``Mth.ceil``. Megu owner: the coordinate and noise maths in
-   ``src/generation_math.rs`` and the feature geometry in ``src/feature.rs``.
+   ``worldgen/src/generation_math.rs`` and the feature geometry in ``worldgen/src/feature.rs``.
 
 All rules run on masked source: comments and every ``#[cfg(test)]``-attributed item are
 blanked with offsets and newlines preserved, so a call site that only exists under test or
@@ -98,25 +98,25 @@ BASELINE = Path('audit/worldgen_parity_defect_baseline.json')
 # The worldgen production modules. A missing entry is an error rather than a shrink: a
 # renamed module must not silently drop out of the census.
 WORLDGEN_FILES = (
-    'src/worldgen.rs',
-    'src/feature.rs',
-    'src/tree.rs',
-    'src/generation_providers.rs',
-    'src/generation_math.rs',
-    'src/generation_context.rs',
-    'src/generation_leaf_queue.rs',
-    'src/structure_pipeline.rs',
-    'src/structure_template.rs',
-    'src/structure_placement.rs',
-    'src/structure_transform.rs',
-    'src/jigsaw_structures.rs',
-    'src/fortress_monument.rs',
-    'src/stronghold_structures.rs',
-    'src/mineshaft.rs',
-    'src/mineshaft_layout.rs',
-    'src/mineshaft_piece.rs',
-    'src/single_piece_structures.rs',
-    'src/template_structures.rs',
+    'worldgen/src/worldgen.rs',
+    'worldgen/src/feature.rs',
+    'worldgen/src/tree.rs',
+    'worldgen/src/generation_providers.rs',
+    'worldgen/src/generation_math.rs',
+    'worldgen/src/generation_context.rs',
+    'worldgen/src/generation_leaf_queue.rs',
+    'worldgen/src/structure_pipeline.rs',
+    'worldgen/src/structure_template.rs',
+    'worldgen/src/structure_placement.rs',
+    'worldgen/src/structure_transform.rs',
+    'worldgen/src/jigsaw_structures.rs',
+    'worldgen/src/fortress_monument.rs',
+    'worldgen/src/stronghold_structures.rs',
+    'worldgen/src/mineshaft.rs',
+    'worldgen/src/mineshaft_layout.rs',
+    'worldgen/src/mineshaft_piece.rs',
+    'worldgen/src/single_piece_structures.rs',
+    'worldgen/src/template_structures.rs',
     'src/anvil_io.rs',
 )
 
@@ -520,86 +520,86 @@ def rule_worldgen_float_non_vanilla_trunc(source):
 # in the same function is still reported. An entry that matches nothing is stale, so the
 # list cannot rot into a blanket exemption.
 ALLOW = (
-    (RULE_CHANCE, 'src/feature.rs', 'ore_air_discard_ok', r'r\.next_f32\(\) >= discard',
+    (RULE_CHANCE, 'worldgen/src/feature.rs', 'ore_air_discard_ok', r'r\.next_f32\(\) >= discard',
      '`OreFeature.shouldSkipAirCheck` (`ecz.a(ayw,float)` @16-31) skips the neighbour scan on '
      '`nextFloat() >= chance`: `fcmpl` compares the already-pushed float against the chance, '
      'so the `<` branch is the no-skip arm. `tests/data/ore_air_1211.tsv` is a direct pinned-class oracle'),
-    (RULE_CHANCE, 'src/tree.rs', 'Deco::run', r'rng\.next_f32\(\) >= \*prob \{',
+    (RULE_CHANCE, 'worldgen/src/tree.rs', 'Deco::run', r'rng\.next_f32\(\) >= \*prob \{',
      'the branch polarity, not the probability, is inverted: `if gate { return }` draws '
      'the identical float and then runs vanilla `nextFloat() < prob` body for the '
      'complement, which is `Decorator`\'s accept path'),
-    (RULE_CHANCE, 'src/tree.rs', 'gen_tree', r'rng\.next_f32\(\) >= \*prob \{',
+    (RULE_CHANCE, 'worldgen/src/tree.rs', 'gen_tree', r'rng\.next_f32\(\) >= \*prob \{',
      'the single-roll decorator gate is negated into `continue` so a rejected roll skips '
      '`decorator_list` allocation; the draw and the accepted rolls are vanilla\'s'),
-    (RULE_CHANCE, 'src/mineshaft_piece.rs', "Writer<'_, '_>::cobweb",
+    (RULE_CHANCE, 'worldgen/src/mineshaft_piece.rs', "Writer<'_, '_>::cobweb",
      r'random\.next_f32\(\) >= chance \{',
      '`MineshaftPieces.Corridor.cobweb` places on `nextFloat() < chance`; the port '
      'terminates on the complement and places in the same cells'),
-    (RULE_CHANCE, 'src/template_structures.rs', 'mossify_stone',
+    (RULE_CHANCE, 'worldgen/src/template_structures.rs', 'mossify_stone',
      r'rng\.next_f32\(\) >= 0\.5 \{',
      '`BlockAgeProcessor.mossifyStone` returns empty on the half that fails its '
      '`nextFloat() < 0.5F` staircase gate; the early return is the same half'),
-    (RULE_CHANCE, 'src/template_structures.rs', 'mossify_stairs',
+    (RULE_CHANCE, 'worldgen/src/template_structures.rs', 'mossify_stairs',
      r'rng\.next_f32\(\) >= 0\.5 \{',
      '`BlockAgeProcessor.mossifyStairs` shares the staircase gate with `mossifyStone`, '
      'negated into the same early return'),
-    (RULE_CHANCE, 'src/template_structures.rs', 'maybe_leaves',
+    (RULE_CHANCE, 'worldgen/src/template_structures.rs', 'maybe_leaves',
      r'rng\.next_f32\(\) >= 0\.5 \{',
      '`RuinedPortalPiece.maybeAddLeaves` bails on the half that fails its '
      '`nextFloat() < 0.5F` gate; the leaves land on the same half'),
-    (RULE_CHANCE, 'src/template_structures.rs', 'Piece::portal_base',
+    (RULE_CHANCE, 'worldgen/src/template_structures.rs', 'Piece::portal_base',
      r'rng\.next_f64\(\) >= f64::from\(WEIGHTS',
      '`RuinedPortalStructure` weights are cumulative and vanilla rejects the complement of '
      '`nextDouble() < weight`; the `continue` skips the same cells'),
-    (RULE_AXIS, 'src/feature.rs', 'gen_basalt_pillar', r'for dx in -3i32\.\.=3',
+    (RULE_AXIS, 'worldgen/src/feature.rs', 'gen_basalt_pillar', r'for dx in -3i32\.\.=3',
      'BasaltPillarFeature (`ebj.a`) is an explicit `for dx { for dz {` over -3..=3 in the '
      'bytecode, so z fastest is the vanilla nesting here and not a `betweenClosed` walk'),
-    (RULE_AXIS, 'src/feature.rs', 'DripSpike::build', r'for dx in -self\.radius\.\.=self\.radius',
+    (RULE_AXIS, 'worldgen/src/feature.rs', 'DripSpike::build', r'for dx in -self\.radius\.\.=self\.radius',
      'LargeDripstoneFeature.LargeDripstone.placeBlocks (`ecq$a.a`) is an explicit '
      '`for (dx = -r..=r) { for (dz = -r..=r) {` nest in 1.21.1 bytecode, not `betweenClosed`'),
-    (RULE_AXIS, 'src/feature.rs', 'coral_mushroom', r'for lx in 0\.\.=xb',
+    (RULE_AXIS, 'worldgen/src/feature.rs', 'coral_mushroom', r'for lx in 0\.\.=xb',
      'CoralMushroomFeature.placeFeature (`ebt.a`) is an explicit `for (x) { for (y) { for (z)` '
      'nest in 1.21.1 bytecode, not `betweenClosed`'),
-    (RULE_AXIS, 'src/feature.rs', 'huge_fungus_stem', r'for dx in -r\.\.=r',
+    (RULE_AXIS, 'worldgen/src/feature.rs', 'huge_fungus_stem', r'for dx in -r\.\.=r',
      'HugeFungusFeature.placeStem (`ech.a`) is an explicit `for (x) { for (z) {` nest in '
      '1.21.1 bytecode, not `betweenClosed`'),
-    (RULE_AXIS, 'src/feature.rs', 'gen_ice_spike', r'for dx in -bottom_r\.\.=bottom_r',
+    (RULE_AXIS, 'worldgen/src/feature.rs', 'gen_ice_spike', r'for dx in -bottom_r\.\.=bottom_r',
      'IceSpikeFeature.place (`ecn.a`) bottom drill is an explicit `for (dx) { for (dz) {` '
      'nest in 1.21.1 bytecode, not `betweenClosed`'),
-    (RULE_AXIS, 'src/feature.rs', 'gen_cf', r'for dx in -xr\.\.=xr',
+    (RULE_AXIS, 'worldgen/src/feature.rs', 'gen_cf', r'for dx in -xr\.\.=xr',
      'VegetationPatchFeature.placeGroundPatch (`edu.a`) is an explicit `for (dx) { for (dz) {` '
      'nest in 1.21.1 bytecode, not `betweenClosed`'),
-    (RULE_AXIS, 'src/feature.rs', 'gen_cf', r'for x in 0\.\.16usize',
+    (RULE_AXIS, 'worldgen/src/feature.rs', 'gen_cf', r'for x in 0\.\.16usize',
      'LakeFeature.place (`eco.a`) barrier pass is an explicit `for (x = 0..16) { for (z = 0..16) {` '
      'nest in 1.21.1 bytecode, not `betweenClosed`'),
-    (RULE_AXIS, 'src/feature.rs', 'gen_cf', r'for dx in min_x\.\.=max_x',
+    (RULE_AXIS, 'worldgen/src/feature.rs', 'gen_cf', r'for dx in min_x\.\.=max_x',
      'MonsterRoomFeature.place (`ecv.a`) is an explicit `for (dx) { for (dy) { for (dz) {` '
      'nest in 1.21.1 bytecode, not `betweenClosed`'),
-    (RULE_AXIS, 'src/feature.rs', 'compute_carve_chunk', r'for ox in tx - 8\.\.=tx \+ 8',
+    (RULE_AXIS, 'worldgen/src/feature.rs', 'compute_carve_chunk', r'for ox in tx - 8\.\.=tx \+ 8',
      'ChunkGenerator.applyCarvers (`dui.a`) scans neighbor chunks in explicit `for (ox) { for (oz) {` '
      'order in 1.21.1 bytecode, not `betweenClosed`'),
-    (RULE_AXIS, 'src/template_structures.rs', 'Piece::portal_base', r'for dx in center\.0 - n\.\.=center\.0 \+ n',
+    (RULE_AXIS, 'worldgen/src/template_structures.rs', 'Piece::portal_base', r'for dx in center\.0 - n\.\.=center\.0 \+ n',
      'RuinedPortalPiece.placeNetherrackBase (`emv.b`) uses an explicit `for (dx) { for (dz) {` '
      'nest in 1.21.1 bytecode, not `betweenClosed` (verified against M2 native ruined_portal captures)'),
-    (RULE_AXIS, 'src/fortress_monument.rs', 'monument_simple_top', r'for x in 1\.\.=6',
+    (RULE_AXIS, 'worldgen/src/fortress_monument.rs', 'monument_simple_top', r'for x in 1\.\.=6',
      'OceanMonumentPieces.OceanMonumentSimpleTopRoom.postProcess (`emd$p.a`) uses an explicit '
      '`for (x = 1..=6) { for (z = 1..=6) {` nest in 1.21.1 bytecode, not `betweenClosed`'),
-    (RULE_AXIS, 'src/single_piece_structures.rs', 'DesertPyramidPiece::post_process_with_heightmap', r'for lx in roof_x0\.\.=roof_x1',
+    (RULE_AXIS, 'worldgen/src/single_piece_structures.rs', 'DesertPyramidPiece::post_process_with_heightmap', r'for lx in roof_x0\.\.=roof_x1',
      'DesertPyramidPiece.placeCollapsedRoof (`ekz.a`) uses an explicit `for (x) { for (z) {` '
      'nest in 1.21.1 bytecode, not `betweenClosed`'),
-    (RULE_AXIS, 'src/tree.rs', 'TrunkPl::generate', r'for ox in -1\.\.=2',
+    (RULE_AXIS, 'worldgen/src/tree.rs', 'TrunkPl::generate', r'for ox in -1\.\.=2',
      'DarkOakTrunkPlacer.placeTrunk (`ehg.a`) uses an explicit `for (ox = -1..=2) { for (oz = -1..=2) {` '
      'nest in 1.21.1 bytecode, not `betweenClosed` (verified against M2 native dark_oak captures)'),
-    (RULE_AXIS, 'src/tree.rs', 'poplar_rhombus', r'for x in -r\.\.=\(r \+ i\)',
+    (RULE_AXIS, 'worldgen/src/tree.rs', 'poplar_rhombus', r'for x in -r\.\.=\(r \+ i\)',
      'FoliagePlacer.placeLeavesRow (`egk.a` / `DarkOakFoliagePlacer`) uses an explicit '
      '`for (x = -r..=r+i) { for (z = -r..=r+i) {` nest in 1.21.1 bytecode, not `betweenClosed`'),
-    (RULE_TRUNC, 'src/generation_math.rs', 'mth_cos', r'sin_table\(\)\[',
+    (RULE_TRUNC, 'worldgen/src/generation_math.rs', 'mth_cos', r'sin_table\(\)\[',
      'vanilla `Mth.cos` is `COS[(int)(value * 10430.378F + 16384.0F) & 65535]`: the int '
      'cast *is* the table-index narrowing, so no floor is possible or wanted'),
-    (RULE_TRUNC, 'src/generation_math.rs', 'mth_sin', r'sin_table\(\)\[',
+    (RULE_TRUNC, 'worldgen/src/generation_math.rs', 'mth_sin', r'sin_table\(\)\[',
      'vanilla `Mth.sin` is `SIN[(int)(value * 10430.378F) & 65535]`: the int cast *is* the '
      'table-index narrowing, so no floor is possible or wanted'),
-    (RULE_TRUNC, 'src/tree.rs', 'mega_jungle_spiral_offsets', r'\(1\.5f32 \+ mth_(?:cos|sin)\(',
+    (RULE_TRUNC, 'worldgen/src/tree.rs', 'mega_jungle_spiral_offsets', r'\(1\.5f32 \+ mth_(?:cos|sin)\(',
      'vanilla `MegaJungleTrunkPlacer.placeTrunk` (`ehk.a` @75-103) computes `(int)(1.5F + '
      'Mth.cos/sin(angle) * step)` with Java `f2i` truncation toward zero, not `Mth.floor`'),
 )

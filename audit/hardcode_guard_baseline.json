@@ -4,7 +4,7 @@
   },
   "namespace_traps": {},
   "vanilla_registry_tables": {
-    "src/block_registry.rs": 1,
+    "worldgen/src/block_registry.rs": 1,
     "src/main.rs": 1
   },
   "vanilla_tables": {},

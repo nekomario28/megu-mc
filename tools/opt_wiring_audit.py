@@ -59,8 +59,8 @@ LIVE_SESSION_RS = "client-gpu/src/live_session.rs"
 SUBWORLD_RENDER_RS = "client-gpu/src/subworld_render.rs"
 MESH_RS = "client-port/src/mesh.rs"
 SIMD_VOXEL_RS = "core/src/simd_voxel.rs"
-WORLDGEN_RS = "src/worldgen.rs"
-GENERATION_MATH_RS = "src/generation_math.rs"
+WORLDGEN_RS = "worldgen/src/worldgen.rs"
+GENERATION_MATH_RS = "worldgen/src/generation_math.rs"
 PLAY_PROTOCOL_RS = "src/play_protocol.rs"
 MAIN_RS = "src/main.rs"
 CONNECTION_LIMITS_RS = "src/connection_limits.rs"
@@ -548,11 +548,11 @@ CHECKS = [
      "file": SIMD_VOXEL_RS,
      "requirements": [{"kind": "simd_guards"}]},
     {"id": "opt-simd-guard-worldgen",
-     "summary": "src/worldgen.rs target_feature kernels all guarded",
+     "summary": "worldgen/src/worldgen.rs target_feature kernels all guarded",
      "file": WORLDGEN_RS,
      "requirements": [{"kind": "simd_guards"}]},
     {"id": "opt-simd-guard-generation-math",
-     "summary": "src/generation_math.rs target_feature kernels all guarded",
+     "summary": "worldgen/src/generation_math.rs target_feature kernels all guarded",
      "file": GENERATION_MATH_RS,
      "requirements": [{"kind": "simd_guards"}]},
     # -- Server hot paths ------------------------------------------------

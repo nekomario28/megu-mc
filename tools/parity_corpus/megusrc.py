@@ -8,7 +8,8 @@ parsed from the file that owns the fact:
   recipe serializers     `src/play_protocol.rs`, `src/datapack.rs`, `src/commands_core.rs`
   loot registry          `src/chest_loot.rs` (`condition_holds`, `apply_one_function`, `expand_entry`)
   objective criteria     `src/world_mechanisms.rs` (`ScoreboardCriteria::parse`, `STAT_CRITERIA_PREFIXES`)
-  scoreboard document    `src/anvil_io.rs` (`ANVIL_SCOREBOARD_SLOTS` and the NBT accessor keys)
+  scoreboard document    `state-store/src/anvil_codecs/nbt.rs` (`ANVIL_SCOREBOARD_SLOTS`) and
+                         `state-store/src/anvil_codecs/scoreboard.rs` (NBT accessor keys)
   DataVersion            `core/src/version.rs` (`META_V1_21_1.data_version`)
   biome visuals          `client-app/src/visual_facts.rs` (`parse_biome_visuals`)
 
@@ -214,7 +215,8 @@ def nbt_keys(relative, signatures, root=None):
     for pattern in (
         r'\b(?:anvil_[a-z0-9_]+|get)\(\s*[^,()]{1,40}?,\s*"([A-Za-z_][A-Za-z0-9_.]*)"\s*\)',
         r'\.get\(\s*"([A-Za-z_][A-Za-z0-9_.]*)"\s*\)',
-        r'\(\s*"([A-Za-z_]\w*)"\s*,\s*(?:anvil_|AnvilNbt::)',
+        r'\(\s*"([A-Za-z_]\w*)"\s*,\s*(?:anvil_|AnvilNbt::|CodecNbt::|codec_nbt_)',
+        r'\(\s*"([A-Za-z_]\w*)"\s*,',
     ):
         keys.update(re.findall(pattern, text))
     if not keys:
@@ -275,17 +277,18 @@ def criteria_prefixes(root=None):
 
 def display_slots(root=None):
     """`ANVIL_SCOREBOARD_SLOTS` and its declared count."""
+    path = "state-store/src/anvil_codecs/nbt.rs"
     return (
-        const_string_array("src/anvil_io.rs", "ANVIL_SCOREBOARD_SLOTS", root),
-        const_int("src/anvil_io.rs", "ANVIL_SCOREBOARD_SLOT_COUNT", root),
+        const_string_array(path, "ANVIL_SCOREBOARD_SLOTS", root),
+        const_int(path, "ANVIL_SCOREBOARD_SLOT_COUNT", root),
     )
 
 
 def scoreboard_keys(root=None):
     """The NBT keys Megu's `scoreboard.dat` codec reads and writes."""
     return nbt_keys(
-        "src/anvil_io.rs",
-        ("fn read_scoreboard_dat_bytes(", "fn write_scoreboard_dat_bytes("),
+        "state-store/src/anvil_codecs/scoreboard.rs",
+        ("fn anvil_scoreboard_doc_from_nbt_core(", "fn anvil_scoreboard_nbt_from_doc_core("),
         root,
     )
 
@@ -310,7 +313,7 @@ def light_section_contract(root=None):
     `getMinLightSection()`. A changed constant has to fail this, not pass it.
     """
     return {
-        member: " ".join(block_body("src/worldgen.rs", f"fn {member}(self)", root).split())
+        member: " ".join(block_body("worldgen/src/worldgen.rs", f"fn {member}(self)", root).split())
         for member in ("sections", "light_sections", "light_min_y")
     }
 

@@ -9,6 +9,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tools"))
 from tools.security_invariants_audit import FILES, PLAY, SESSION
 
 AUDIT = ROOT / "tools/security_invariants_audit.py"
@@ -26,7 +27,7 @@ MUTATIONS = {
     "constant-time RCON comparison": [("src/connection_limits.rs", "std::hint::black_box(diff) == 0", "a == b")],
     "bounded play frame before allocation": [("src/ingress_guard.rs", "2 * 1024 * 1024 - 1", "64 * 1024 * 1024")],
     "exact bounded decompression": [("src/connection_limits.rs", "self.inflate.total_out() != length as u64", "false")],
-    "NBT container depth cap": [("src/nbt.rs", "if depth >= 512", "if depth >= 999999")],
+    "NBT container depth cap": [("worldgen/src/nbt.rs", "if depth >= 512", "if depth >= 999999")],
     "server push rejects JARs": [("mod-adapter-core/src/mod_sync.rs", 'if !has_suffix_ci(&entry.file_name, ".mmod")', "if false")],
     "integrated loopback ephemeral port": [("client-app/src/integrated.rs", "Ipv4Addr::LOCALHOST", "Ipv4Addr::UNSPECIFIED")],
     "canonical protocol 767 frame cap": [
@@ -85,6 +86,32 @@ def invoke(root):
 
 
 class SecurityInvariantsTest(unittest.TestCase):
+    def copy_fixture(self, root):
+        """Copy the audited files plus every play-module include sibling.
+
+        Real content (not symlinks) keeps `repo_anchor` rooted at the temp
+        tree, and the flat `play_protocol_*` includes resolve there.
+        """
+        from rust_module_files import expand_rust_module
+        names = set(FILES)
+        for member in expand_rust_module(ROOT / PLAY, root=ROOT):
+            names.add(member.relative_to(ROOT).as_posix())
+        for name in names:
+            target = root / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text((ROOT / name).read_text(encoding="utf-8"),
+                              encoding="utf-8")
+
+    def find_anchor_file(self, root, name, before):
+        """Return the file holding `before`, expanding a hub to its siblings."""
+        if before in (root / name).read_text(encoding="utf-8"):
+            return root / name
+        from rust_module_files import expand_rust_module
+        for member in expand_rust_module(root / name, root=root):
+            if before in member.read_text(encoding="utf-8"):
+                return member
+        return None
+
     def test_live_tree(self):
         result, report = invoke(ROOT)
         self.assertEqual(result.returncode, 0, report)
@@ -93,26 +120,24 @@ class SecurityInvariantsTest(unittest.TestCase):
     def test_every_guard_fails_closed_when_weakened(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            for name in FILES:
-                target = root / name
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.symlink_to(ROOT / name)
+            self.copy_fixture(root)
             for guard, mutations in MUTATIONS.items():
                 for name, before, after in mutations:
                     with self.subTest(guard=guard, file=name, anchor=before):
-                        target = root / name
-                        text = (ROOT / name).read_text()
-                        self.assertIn(before, text)
-                        target.unlink()
+                        target = self.find_anchor_file(root, name, before)
+                        self.assertIsNotNone(target, f"{name}: anchor {before!r} not found")
+                        original = target.read_text(encoding="utf-8")
+                        self.assertIn(before, original)
                         try:
-                            target.write_text(text.replace(before, after, 4 if name == "src/nbt.rs" else 1))
+                            target.write_text(original.replace(
+                                before, after, 4 if name == "worldgen/src/nbt.rs" else 1),
+                                encoding="utf-8")
                             result, report = invoke(root)
                             self.assertEqual(result.returncode, 1, report)
                             self.assertIn({"name": guard, "pass": False}, report["checks"])
                             self.assertFalse(report["errors"])
                         finally:
-                            target.unlink()
-                            target.symlink_to(ROOT / name)
+                            target.write_text(original, encoding="utf-8")
             (root / "src/ingress_guard.rs").unlink()
             result, report = invoke(root)
             self.assertEqual(result.returncode, 1, report)
@@ -121,21 +146,20 @@ class SecurityInvariantsTest(unittest.TestCase):
     def test_production_forbidden_calls_fail_but_test_code_is_exempt(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            for name in FILES:
-                target = root / name
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.symlink_to(ROOT / name)
+            self.copy_fixture(root)
             target = root / "src/ingress_guard.rs"
-            original = target.read_text()
-            target.unlink()
+            original = target.read_text(encoding="utf-8")
             for forbidden in ("SystemTime::now()", "x.lock().unwrap()"):
                 with self.subTest(forbidden=forbidden):
-                    target.write_text(f"fn injected() {{ let _ = {forbidden}; }}\n" + original)
+                    target.write_text(f"fn injected() {{ let _ = {forbidden}; }}\n" + original,
+                                      encoding="utf-8")
                     result, report = invoke(root)
                     self.assertEqual(result.returncode, 1, report)
-                    target.write_text(original + f"\n#[cfg(test)]\nmod audit_test_only {{\n fn example() {{ let _ = {forbidden}; }}\n}}\n")
+                    target.write_text(original + f"\n#[cfg(test)]\nmod audit_test_only {{\n fn example() {{ let _ = {forbidden}; }}\n}}\n",
+                                      encoding="utf-8")
                     result, report = invoke(root)
                     self.assertEqual(result.returncode, 0, report)
+            target.write_text(original, encoding="utf-8")
 
 
 if __name__ == "__main__":

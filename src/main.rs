@@ -26,36 +26,34 @@ mod log_filter;
 mod light_pack_tests;
 use cached_lookup::CachedLookup;
 use chunk_ack::ChunkFeedback;
-mod block_registry;
-mod feature;
-mod generation_context;
-mod generation_leaf_queue;
-mod generation_math;
-mod generation_providers;
+pub(crate) use megu_worldgen::block_registry;
+pub(crate) use megu_worldgen::feature;
+pub(crate) use megu_worldgen::generation_context;
+pub(crate) use megu_worldgen::generation_math;
 mod ingress_guard;
-mod json;
-mod pack_source;
-use pack_source::{
+pub(crate) use megu_worldgen::json;
+pub(crate) use megu_worldgen::pack_source;
+use megu_worldgen::pack_source::{
     datapack_order, datapack_sources, disabled_datapacks, parse_and_check_pack_mcmeta,
     zip_datapack_entries, zip_datapack_file_entries, PackFormatVerdict, PackResourceRules,
     PackVersion, DATAPACK_DIRECTORY, DATAPACK_TARGET_PACK_FORMAT,
     DATAPACK_TARGET_PACK_FORMAT_TUPLE, ZIP_MAX_BYTES,
 };
 #[cfg(test)]
-use pack_source::{zip_u32, PackLocationPattern, PackMcmeta, MC_RE_MAX_REP, ZIP_MAX_ENTRY_BYTES};
-mod registry_cell;
+use megu_worldgen::pack_source::{
+    zip_u32, PackLocationPattern, PackMcmeta, MC_RE_MAX_REP, ZIP_MAX_ENTRY_BYTES,
+};
 mod stream_gen;
 mod tick_stats;
 mod tick_workers;
-mod trace_env;
-mod tree;
+pub(crate) use megu_worldgen::trace_env;
 // Zero-JVM Tier-2 mods: the production host ABI, the boot-time `.class` →
 // `.wasm` pass and the plugin supervisor on the tick/event seams. Compiled only
 // with `mod-suite`, so a default build links nothing from it.
 #[cfg(feature = "mod-suite")]
 mod wasm_host_bridge;
-mod world_rng;
-mod worldgen;
+pub(crate) use megu_worldgen::world_rng;
+pub(crate) use megu_worldgen::worldgen;
 // The award, the tick and the touch are live in `xp_orb_tick`/`xp_award_dim` and
 // in `drop_tick`'s pickup pass, and the movement half is live in
 // `xp_orb_motion_pass` below, which drives `XpOrbPool::motion_tick` over the live
@@ -988,7 +986,7 @@ const fn backoff_ticks(fails: u64) -> u64 {
 /// Crop growth is a per-tick chance, not an interval, so the denominator scales
 /// WITH ticks per second: the chance per real second stays 1/30 at any cadence.
 /// This is the opposite direction from server_ticks, which divides.
-#[cfg(test)]
+#[cfg(any(test, feature = "mod-suite"))]
 const CROP_GROWTH_DENOMINATOR: u64 = 30 * TICKS_PER_SECOND as u64;
 // Recurring schedules and one-shot lives that were tick literals. Naming the
 // vanilla game-tick value lets the cutover derive the server-tick form from the
@@ -40921,7 +40919,7 @@ pub fn test_region_warm_remove(c: &(i32, i32)) {
 
 // Hold across setup, tick execution and restoration of shared world fixtures.
 #[cfg(test)]
-static WORLD_TEST_LOCK: Mutex<()> = Mutex::new(());
+use megu_worldgen::WORLD_TEST_LOCK;
 
 /// The world lock, taken with any poison cleared. A test that fails while holding it would
 /// otherwise poison the mutex, and every later test would fail on its own unwrap - one real failure
@@ -40986,14 +40984,22 @@ mod flowing_fluid;
 #[cfg(test)]
 mod furnace_cache_tests;
 mod generated_content;
-mod generation_payload;
+pub(crate) use megu_worldgen::generation_payload;
 #[cfg(test)]
 mod merge_tests;
 mod minecart;
-mod mineshaft;
-mod mineshaft_layout;
-mod mineshaft_piece;
-mod nbt;
+pub(crate) mod mineshaft {
+    pub use megu_worldgen::mineshaft::*;
+    #[cfg(all(test, megu_vanilla_data))]
+    mod tests {
+        include!("mineshaft_tests.rs");
+    }
+}
+#[cfg(test)]
+pub(crate) use megu_worldgen::mineshaft_layout;
+#[cfg(test)]
+pub(crate) use megu_worldgen::mineshaft_piece;
+pub(crate) use megu_worldgen::nbt;
 #[cfg(test)]
 mod play_wire_roundtrip_tests;
 #[cfg(all(test, megu_vanilla_data))]
@@ -41004,9 +41010,15 @@ mod primitives_tests;
 mod registry_tests;
 mod scheduled_ticks;
 mod spawner;
-mod structure_placement;
-mod structure_template;
-mod structure_transform;
+pub(crate) use megu_worldgen::structure_placement;
+pub(crate) mod structure_template {
+    pub use megu_worldgen::structure_template::*;
+    #[cfg(all(test, megu_vanilla_data))]
+    mod tests {
+        include!("structure_template_world_tests.rs");
+    }
+}
+pub(crate) use megu_worldgen::structure_transform;
 #[cfg(test)]
 mod test_support;
 mod tick_persistence;
@@ -41015,7 +41027,6 @@ mod tick_queue;
 mod tick_tests;
 #[cfg(test)]
 mod villager_type_facts_tests;
-mod voxel_faces;
 
 /// The live movement half: `tick_environment_xp_orbs` must move a hot orb through
 /// the real block view and leave a cold one where it is, and `XpOrbTerrain` must

@@ -1069,7 +1069,16 @@ fn chat_span_hit_test_resolves_the_painted_run() {
     ui.hud.chat_input.screen_lines = vec![line];
 
     let (w, h) = (640, 360);
-    let y = HotbarLayout::new(w, h).y0() - 12;
+    let stack = crate::layout::hud_core::HudStackGeom::new(
+        &ui,
+        w,
+        h,
+        HotbarLayout::new(w, h),
+        true,
+        "",
+    );
+    let y = stack.chat_rows[0].y;
+    assert!(y + stack.chat_pitch <= stack.vtop_l, "chat row must sit above the vitals band");
     assert_eq!(
         chat_span_at(&ui, w, h, CHAT_TEXT_X, y),
         Some(ChatSpanHit {
@@ -1120,7 +1129,15 @@ fn chat_spans_paint_their_style_and_hover_tooltip() {
     ui.hud.chat_input.screen_lines = vec![line];
 
     let (w, h) = (640, 360);
-    let row_y = HotbarLayout::new(w, h).y0() - 12;
+    let stack = crate::layout::hud_core::HudStackGeom::new(
+        &ui,
+        w,
+        h,
+        HotbarLayout::new(w, h),
+        true,
+        "",
+    );
+    let row_y = stack.chat_rows[0].y;
     ui.hud.chat_input.pointer = Some([CHAT_TEXT_X + 2, row_y]);
     let (draw, _) = layout_screen(&ui, w as u32, h as u32);
 

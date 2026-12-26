@@ -66,19 +66,19 @@ CUBE_SCAN_FILES = (
     'client-gpu/src/window.rs',
 )
 SERVER_FILES = (
-    'src/feature.rs',
-    'src/jigsaw_structures.rs',
+    'worldgen/src/feature.rs',
+    'worldgen/src/jigsaw_structures.rs',
     'src/main.rs',
     'src/play_protocol.rs',
-    'src/worldgen.rs',
+    'worldgen/src/worldgen.rs',
 )
 # main.rs legitimately paces the master tick with a short sleep; the worldgen
 # and protocol modules have no blocking work at all and must stay that way.
 SLEEP_ZERO_FILES = (
-    'src/feature.rs',
-    'src/jigsaw_structures.rs',
+    'worldgen/src/feature.rs',
+    'worldgen/src/jigsaw_structures.rs',
     'src/play_protocol.rs',
-    'src/worldgen.rs',
+    'worldgen/src/worldgen.rs',
 )
 
 # Per-frame / per-draw entry points. The render/compose/draw/encode prefixes
@@ -175,7 +175,7 @@ WIRED = (
     ('SpatialGrid', rb'\b\w*SpatialGrid\b',
      ('src/main.rs', 'src/play_protocol.rs'), 'any'),
     ('DfProg', rb'\bDfProg\b',
-     ('src/worldgen.rs',), 'any'),
+     ('worldgen/src/worldgen.rs',), 'any'),
     ('AutoRecipeMemoizer', rb'\bAutoRecipeMemoizer\b',
      ('src/live_mod_bridge.rs',), 'any'),
     ('AdaptivePollBackoff', rb'\bAdaptivePollBackoff\b',
@@ -192,10 +192,10 @@ WIRED = (
      ('src/play_protocol.rs',), 'any'),
     # Coordinate-keyed hash maps/sets in the worldgen hot loops.
     ('CoordHasher', rb'\bCoord(?:Hasher|Map|Set|Build)\b',
-     ('src/worldgen.rs',), 'any'),
+     ('worldgen/src/worldgen.rs',), 'any'),
     # Per-rotation jigsaw template cache inside structure placement.
     ('rotated_jigsaws', rb'\brotated_jigsaws\b',
-     ('src/jigsaw_structures.rs',), 'any'),
+     ('worldgen/src/jigsaw_structures.rs',), 'any'),
 )
 
 DECL_HEAD = re.compile(
@@ -489,10 +489,15 @@ def _line(arr, offset):
 # ---------------------------------------------------------------------------
 
 
+def is_window_source(path):
+    """True for `window.rs` and its `window/**/*.rs` module members."""
+    return path == WINDOW_FILE or path.startswith(WINDOW_FILE[:-3] + '/')
+
+
 def frame_ranges(arr, fns, path):
     """Scan named frame entry points and the window's local helper call graph."""
     roots = [fn for fn in fns if FRAME_FN.match(fn[0])]
-    if path != WINDOW_FILE:
+    if not is_window_source(path):
         return [(start, end) for _, start, end in roots]
     by_name = {}
     for fn in fns:

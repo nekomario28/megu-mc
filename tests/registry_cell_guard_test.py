@@ -31,8 +31,12 @@ fn breg() -> Option<&'static u8> { BREG.get_or_init(|| None) }
 
 class RegistryCellGuardTests(unittest.TestCase):
     def make_root(self, root):
-        src = root / 'src'
+        (root / 'src').mkdir(parents=True)
+        crate = root / 'worldgen'
+        src = crate / 'src'
         src.mkdir(parents=True)
+        (crate / 'Cargo.toml').write_text(
+            '[package]\nname = "worldgen"\n', encoding='utf-8')
         (src / 'registry_cell.rs').write_text(CELL_SOURCE, encoding='utf-8')
         (src / 'block_registry.rs').write_text(CONSUMER_SOURCE, encoding='utf-8')
         return src
@@ -104,8 +108,13 @@ class RegistryCellGuardTests(unittest.TestCase):
 
     def test_missing_cell_module_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
-            src = Path(tmp) / 'src'
+            root = Path(tmp)
+            (root / 'src').mkdir(parents=True)
+            crate = root / 'worldgen'
+            src = crate / 'src'
             src.mkdir(parents=True)
+            (crate / 'Cargo.toml').write_text(
+                '[package]\nname = "worldgen"\n', encoding='utf-8')
             (src / 'block_registry.rs').write_text(CONSUMER_SOURCE, encoding='utf-8')
             result = run(GUARD, '--root', tmp)
             self.assertEqual(result.returncode, 1, result.stdout + result.stderr)

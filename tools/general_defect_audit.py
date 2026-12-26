@@ -20,6 +20,10 @@ import subprocess
 import sys
 import tokenize
 
+_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 RUST_SCOPES = (
@@ -33,6 +37,7 @@ RUST_SCOPES = (
     "server-files/src",
     "state-store/src",
     "create-adapter/src",
+    "worldgen/src",
     "src",
 )
 WORKSPACE_LIBRS = (
@@ -45,6 +50,7 @@ WORKSPACE_LIBRS = (
     "server-files/src/lib.rs",
     "state-store/src/lib.rs",
     "create-adapter/src/lib.rs",
+    "worldgen/src/lib.rs",
 )
 EXCLUDED_PARTS = {".git", "target", "node_modules", "evidence"}
 
@@ -95,13 +101,13 @@ UNSAFE_BASELINE_COUNTS = {'client-app/src/audio_out.rs': 25,
  'core/src/sys_metrics.rs': 2,
  'core/src/task_pool.rs': 4,
  'proto/src/friend_relay.rs': 1,
- 'src/generation_math.rs': 6,
+ 'worldgen/src/generation_math.rs': 6,
  'src/java_compat.rs': 7,
  'src/main.rs': 1,
  'src/natural_spawner.rs': 1,
  'src/operator_ux.rs': 2,
- 'src/registry_cell.rs': 1,
- 'src/worldgen.rs': 23}
+ 'worldgen/src/registry_cell.rs': 1,
+ 'worldgen/src/worldgen.rs': 23}
 UNSAFE_UNDOCUMENTED_BASELINE_COUNTS = {
     'client-app/src/audio_out.rs': 2,
     'client-app/src/hardware_profile.rs': 2,
@@ -112,12 +118,12 @@ UNSAFE_UNDOCUMENTED_BASELINE_COUNTS = {
     'client-port/src/tests.rs': 22,
     'core/src/simd_voxel.rs': 15,
     'proto/src/friend_relay.rs': 1,
-    'src/generation_math.rs': 3,
+    'worldgen/src/generation_math.rs': 3,
     'src/java_compat.rs': 7,
     'src/main.rs': 1,
     'src/natural_spawner.rs': 1,
     'src/operator_ux.rs': 2,
-    'src/worldgen.rs': 10,
+    'worldgen/src/worldgen.rs': 10,
 }
 UNSAFE_EXPLICIT_ALLOWLIST = {
     "server-files/src/landlock_sandbox.rs",
@@ -169,9 +175,9 @@ UNBOUNDED_GLOBAL_BASELINE_COUNTS = {'src/anticheat.rs:P:OnceLock<Mutex<HashMap<i
  'src/datapack.rs:C:OnceLock<Mutex<HashMap<i32, i32>>>': 1,
  'src/effects.rs:STATES:OnceLock<Mutex<HashMap<i32, EffectTickState>>>': 1,
  "src/entity_registry.rs:INDEX:std::sync::OnceLock<std::collections::HashMap<&'static str, usize>>": 1,
- 'src/feature.rs:FEAT_PROF:std::sync::OnceLock<std::sync::Mutex<HashMap<String, (u128, u64)>>>': 1,
- 'src/jigsaw_structures.rs:LIVE_JIGSAW_TEMPLATES:std::cell::RefCell<HashMap<String, std::sync::Arc<Template>>>': 1,
- 'src/jigsaw_structures.rs:ROTATED_JIGSAWS:std::cell::RefCell< HashMap<(usize, u8), (std::sync::Weak<Template>, Vec<std::sync::Arc<BlockInfo>>)>, >': 1,
+ 'worldgen/src/feature.rs:FEAT_PROF:std::sync::OnceLock<std::sync::Mutex<HashMap<String, (u128, u64)>>>': 1,
+ 'worldgen/src/jigsaw_structures.rs:LIVE_JIGSAW_TEMPLATES:std::cell::RefCell<HashMap<String, std::sync::Arc<Template>>>': 1,
+ 'worldgen/src/jigsaw_structures.rs:ROTATED_JIGSAWS:std::cell::RefCell< HashMap<(usize, u8), (std::sync::Weak<Template>, Vec<std::sync::Arc<BlockInfo>>)>, >': 1,
  'src/main.rs:ACTORS:OnceLock<Mutex<HashMap<String, Arc<Actor>>>>': 1,
  'src/main.rs:AGES:OnceLock<Mutex<HashMap<i32, i32>>>': 1,
  'src/main.rs:AI:OnceLock<Mutex<HashMap<i32, W1LiveMobAi>>>': 1,
@@ -247,7 +253,7 @@ UNBOUNDED_GLOBAL_BASELINE_COUNTS = {'src/anticheat.rs:P:OnceLock<Mutex<HashMap<i
  'src/save_v2.rs:LIVE_CHUNK_TICKETS:Registry<DimChunkKey, u64>': 1,
  'src/save_v2.rs:PLAYERS:Registry<[u8; 16], PlayerSave>': 1,
  'src/save_v2.rs:POS_STORE:Registry<String, DimPosRot>': 1,
- 'src/structure_pipeline.rs:STARTS_ROUNDS:std::sync::OnceLock<std::sync::Mutex<HashMap<u64, std::sync::Arc<RoundCache>>>>': 1,
+ 'worldgen/src/structure_pipeline.rs:STARTS_ROUNDS:std::sync::OnceLock<std::sync::Mutex<HashMap<u64, std::sync::Arc<RoundCache>>>>': 1,
  'src/teams_and_commands.rs:CARTS:OnceLock<Mutex<HashMap<i32, CommandMinecartRecord>>>': 1,
  'src/teams_and_commands.rs:STORE:Registry<DimBlockPos, ExecTag>': 1,
  'src/teams_and_commands.rs:STORE:Registry<String, ExecTag>': 1,
@@ -263,7 +269,7 @@ UNBOUNDED_GLOBAL_BASELINE_COUNTS = {'src/anticheat.rs:P:OnceLock<Mutex<HashMap<i
  'src/world_mechanisms.rs:CACHE:OnceLock<Mutex<HashMap<DimId, BeTickPositions>>>': 1,
  'src/world_mechanisms.rs:COUNTS:OnceLock<Mutex<HashMap<DimId, Arc<BeDimCounts>>>>': 1,
  'src/world_mechanisms.rs:SPONGE_SEEN:std::cell::RefCell<HashSet<BlockPos>>': 1,
- 'src/worldgen.rs:TERRAIN_SHARES:std::sync::OnceLock<Mutex<HashMap<u64, std::sync::Arc<TerrainShare>>>>': 1}
+ 'worldgen/src/worldgen.rs:TERRAIN_SHARES:std::sync::OnceLock<Mutex<HashMap<u64, std::sync::Arc<TerrainShare>>>>': 1}
 UNWIRED_MODULE_BASELINE = {
     'core/dye_and_items',
     'core/geom',
@@ -398,7 +404,7 @@ PANIC_PATH_BASELINE = {
     'src/aeronautics_and_dim_bridge.rs': 93,
     'src/anticheat.rs': 1,
     'src/anvil_io.rs': 164,
-    'src/block_registry.rs': 4,
+    'worldgen/src/block_registry.rs': 4,
     'command/src/brigadier.rs': 20,
     'src/chunk_ack.rs': 1,
     'src/combat_and_health.rs': 55,
@@ -406,25 +412,25 @@ PANIC_PATH_BASELINE = {
     'src/commands_execute.rs': 5,
     'src/connection_limits.rs': 2,
     'src/datapack.rs': 21,
-    'src/end_city_mansion.rs': 45,
+    'worldgen/src/end_city_mansion.rs': 45,
     'src/entity_collision.rs': 16,
     'src/entity_fluid.rs': 25,
     'src/entity_push.rs': 14,
     'src/entity_registry.rs': 1,
-    'src/feature.rs': 47,
-    'src/fortress_monument.rs': 40,
+    'worldgen/src/feature.rs': 47,
+    'worldgen/src/fortress_monument.rs': 40,
     'src/generated_content.rs': 7,
-    'src/generation_context.rs': 2,
-    'src/generation_leaf_queue.rs': 4,
-    'src/generation_math.rs': 19,
-    'src/jigsaw_structures.rs': 6,
+    'worldgen/src/generation_context.rs': 2,
+    'worldgen/src/generation_leaf_queue.rs': 4,
+    'worldgen/src/generation_math.rs': 19,
+    'worldgen/src/jigsaw_structures.rs': 6,
     'src/live_mod_bridge.rs': 221,
     'src/lod_protocol.rs': 7,
     'src/main.rs': 252,
     'src/menus_and_items.rs': 49,
-    'src/mineshaft.rs': 17,
-    'src/mineshaft_layout.rs': 13,
-    'src/mineshaft_piece.rs': 2,
+    'worldgen/src/mineshaft.rs': 17,
+    'worldgen/src/mineshaft_layout.rs': 13,
+    'worldgen/src/mineshaft_piece.rs': 2,
     'src/mob_behaviors.rs': 1,
     'src/mod_offload_bridge.rs': 64,
     'src/natural_spawner.rs': 6,
@@ -442,21 +448,21 @@ PANIC_PATH_BASELINE = {
     'src/save_v2.rs': 17,
     'src/scheduled_ticks.rs': 38,
     'src/server_reliability.rs': 1,
-    'src/single_piece_structures.rs': 33,
+    'worldgen/src/single_piece_structures.rs': 33,
     'src/spawner.rs': 1,
-    'src/stronghold_structures.rs': 27,
-    'src/structure_pipeline.rs': 79,
-    'src/structure_placement.rs': 12,
-    'src/structure_template.rs': 198,
-    'src/structure_transform.rs': 22,
+    'worldgen/src/stronghold_structures.rs': 27,
+    'worldgen/src/structure_pipeline.rs': 79,
+    'worldgen/src/structure_placement.rs': 12,
+    'worldgen/src/structure_template.rs': 198,
+    'worldgen/src/structure_transform.rs': 22,
     'src/teams_and_commands.rs': 63,
-    'src/template_structures.rs': 116,
+    'worldgen/src/template_structures.rs': 116,
     'src/tick_persistence.rs': 2,
-    'src/tree.rs': 27,
+    'worldgen/src/tree.rs': 27,
     'src/villager_raid.rs': 8,
-    'src/voxel_faces.rs': 9,
+    'worldgen/src/voxel_faces.rs': 9,
     'src/world_mechanisms.rs': 17,
-    'src/worldgen.rs': 370,
+    'worldgen/src/worldgen.rs': 370,
     'state-store/src/audit_log.rs': 2,
     'state-store/src/bin/world_migrate.rs': 1,
     'state-store/src/chunk_packet_cache.rs': 2,
@@ -709,20 +715,24 @@ def matching_paren(text, opening):
 
 
 def cfg_test_only_expr(expr):
-    """Whether a cfg expression requires `test` in every build of the item.
+    """Whether a cfg expression requires test support in every build of the item.
 
     `cfg(all(test, feature = "..."))` is test-only even when the feature is
     enabled. `cfg(any(test, feature = "..."))` is not: a production feature
-    build includes the item, so its panic paths remain production paths.
+    build includes the item, so its panic paths remain production paths. The
+    worldgen crate's `test-support` feature is declared dev-only (enabled only
+    by the root crate's dev-dependencies), so it is treated like `test` here.
     """
     expr = " ".join(expr.strip().split())
     if expr == "test":
         return True
-    if not expr.startswith("all"):
+    feature = re.fullmatch(r'feature\s*=\s*"([^"]+)"', expr)
+    if feature is not None:
+        return feature.group(1) == "test-support"
+    match = re.match(r"^(all|any)\s*\(", expr)
+    if match is None:
         return False
-    open_at = expr.find("(")
-    if open_at < 0:
-        return False
+    open_at = expr.find("(", match.start())
     close_at = matching_paren(expr, open_at)
     if close_at != len(expr):
         return False
@@ -739,7 +749,9 @@ def cfg_test_only_expr(expr):
             args.append(inner[start:pos].strip())
             start = pos + 1
     args.append(inner[start:].strip())
-    return any(arg == "test" for arg in args)
+    if match.group(1) == "all":
+        return any(cfg_test_only_expr(arg) for arg in args)
+    return all(cfg_test_only_expr(arg) for arg in args)
 
 
 def cfg_test_spans(text):
@@ -757,7 +769,7 @@ def cfg_test_spans(text):
         if open_paren < 0 or attr_end is None:
             search_from = match.end()
             continue
-        expr = code[open_paren + 1:attr_end - 1]
+        expr = text[open_paren + 1:attr_end - 1]
         if not cfg_test_only_expr(expr):
             search_from = attr_end
             continue
@@ -990,7 +1002,7 @@ def git_static_rows(root):
         return None
     pattern = r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?static\s+(?:mut\s+)?[A-Za-z_][A-Za-z0-9_]*\s*:"
     completed = subprocess.run(
-        ["git", "-C", str(root), "grep", "-P", "-n", "-e", pattern, "--", "src/*.rs"],
+        ["git", "-C", str(root), "grep", "-P", "-n", "-e", pattern, "--", "src/*.rs", "worldgen/src/*.rs"],
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -1334,7 +1346,7 @@ def guard_decompression_cap(root, files):
 def guard_remove_zero_and_codecs(root, files):
     """7. Vec::remove(0) and duplicate codec implementation ratchets."""
     findings = []
-    remove_candidates = git_grep_files(root, ".remove(0)", ("src/*.rs",), fixed=True)
+    remove_candidates = git_grep_files(root, ".remove(0)", ("src/*.rs", "worldgen/src/*.rs"), fixed=True)
     codec_candidates = git_grep_files(
         root,
         r"sha256|Sha256|SHA256|crc32|CRC32|0xedb88320|0xEDB88320|lz4|Lz4|LZ4",
@@ -1353,7 +1365,7 @@ def guard_remove_zero_and_codecs(root, files):
         rel = rel_path(root, path)
         if path.suffix != ".rs":
             continue
-        in_root_src = rel.startswith("src/")
+        in_root_src = rel.startswith("src/") or rel.startswith("worldgen/src/")
         in_codec_scope = any(rel == scope or rel.startswith(scope + "/") for scope in RUST_SCOPES)
         if not in_root_src and not in_codec_scope:
             continue
@@ -1445,9 +1457,17 @@ def guard_hot_render_loop_allocations(root, files):
 
 
 def bounded_global_context(text, line):
-    lines = cached_lines(rust_code_only(text))
+    code = rust_code_only(text)
+    lines = cached_lines(code)
     context = "\n".join(lines[max(0, line - 24):min(len(lines), line + 32)])
-    return re.search(r"\b[A-Z0-9]+(?:_[A-Z0-9]+)*_MAX(?:_[A-Z0-9]+)*\b|\bMAX_[A-Z0-9_]+\b|\.retain\s*\(|\bevict[A-Za-z0-9_]*\s*\(", context) is not None
+    if re.search(r"\b[A-Z0-9]+(?:_[A-Z0-9]+)*_MAX(?:_[A-Z0-9]+)*\b|\bMAX_[A-Z0-9_]+\b|\.retain\s*\(|\bevict[A-Za-z0-9_]*\s*\(", context) is not None:
+        return True
+    # A cap constant may live farther from the static but still bound it in
+    # the same module through a `.len()` ceiling check against that constant.
+    cap = r"(?:[A-Z0-9]+(?:_[A-Z0-9]+)*_MAX(?:_[A-Z0-9]+)*|MAX_[A-Z0-9_]+)"
+    return re.search(
+        r"\.len\s*\(\s*\)\s*(?:>=|<=|>|<)\s*" + cap + r"\b", code
+    ) is not None
 
 
 def static_hash_globals(text, static_lines=None):
@@ -1500,7 +1520,7 @@ def guard_unbounded_global_registries(root, files):
     static_rows = git_static_rows(root)
     for path in files:
         rel = rel_path(root, path)
-        if path.suffix != ".rs" or not rel.startswith("src/"):
+        if path.suffix != ".rs" or not (rel.startswith("src/") or rel.startswith("worldgen/src/")):
             continue
         text = read_text(path)
         if text is None or ("HashMap" not in text and "HashSet" not in text and "Registry<" not in text):

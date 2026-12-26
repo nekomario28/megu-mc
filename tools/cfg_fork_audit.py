@@ -26,6 +26,9 @@ ROOT = Path(__file__).resolve().parents[1]
 BASELINE = Path('audit/cfg_fork_baseline.json')
 EXCLUDED_PARTS = {'tests', 'benches', 'examples', 'evidence'}
 TEST_PREDICATE = re.compile(r'(?<![\w"])test(?![\w"])')
+# `test-support` is a dev-only crate feature (enabled by root dev-dependencies)
+# exposing process-global test hooks without shipping them in production builds.
+TEST_SUPPORT_PREDICATE = re.compile(r'\bfeature\s*=\s*"test-support"')
 NOT_PREDICATE = re.compile(r'^\s*not\s*\(')
 VISIBILITY = re.compile(r'\s*(?:pub(?:\s*\([^)]*\))?\s+)?')
 MOD_ITEM = re.compile(r'(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+\w+')
@@ -100,6 +103,19 @@ def followed_by_mod(text, i):
     return MOD_ITEM.match(text, i) is not None
 
 
+def followed_by_use(text, i):
+    """True when only attributes/visibility sit between i and a `use` item.
+
+    The fork rule enumerates fields, variants, arms, const/static and fn items;
+    `use` imports only wire test helpers into scope and do not fork behaviour.
+    """
+    i = skip_attributes(text, i)
+    match = VISIBILITY.match(text, i)
+    if match:
+        i = match.end()
+    return re.match(r'use\b', text[i:]) is not None
+
+
 def cfg_inner(text, i):
     """If a #[cfg( at i, return (inner, end_index_after_]); else None."""
     m = re.match(r'#\s*\[\s*cfg\s*\(', text[i:])
@@ -129,12 +145,14 @@ def cfg_bang_inner(text, i):
     return text[open_paren + 1:close - 1], close
 
 
-def iter_cfg_forks(masked):
+def iter_cfg_forks(masked, original=None):
     """Yield (offset, inner, kind) for every test-forking cfg in masked source.
 
     kind is 'cfg_attr' for #[cfg(...)] attributes and 'cfg_bang' for cfg!(...).
     Attributes that merely declare a test module (`mod` item, possibly behind
     other attributes like #[path]) are exempt; negated test cfgs are not.
+    `original` supplies literal contents (masked away in `masked`) so the
+    dev-only `test-support` feature gate can be recognized.
     """
     i = 0
     n = len(masked)
@@ -143,15 +161,20 @@ def iter_cfg_forks(masked):
             found = cfg_inner(masked, i) if masked[i] == '#' else None
             if found is None and masked.startswith('cfg', i):
                 bang = cfg_bang_inner(masked, i)
-                if bang and TEST_PREDICATE.search(bang[0]):
-                    yield i, bang[0], 'cfg_bang'
-                    i = bang[1]
-                    continue
+                if bang:
+                    raw = original[i:bang[1]] if original is not None else bang[0]
+                    if (TEST_PREDICATE.search(bang[0])
+                            and not TEST_SUPPORT_PREDICATE.search(raw)):
+                        yield i, bang[0], 'cfg_bang'
+                        i = bang[1]
+                        continue
             elif found is not None:
                 inner, end = found
-                if TEST_PREDICATE.search(inner):
+                raw = original[i:end] if original is not None else inner
+                if TEST_PREDICATE.search(inner) and not TEST_SUPPORT_PREDICATE.search(raw):
                     negative = NOT_PREDICATE.match(inner) is not None
-                    if negative or not followed_by_mod(masked, end):
+                    if (negative or not followed_by_mod(masked, end)) and not (
+                            not negative and followed_by_use(masked, end)):
                         yield i, inner, 'cfg_attr'
                 i = end
                 continue
@@ -159,7 +182,7 @@ def iter_cfg_forks(masked):
 
 
 def iter_findings(masked, original):
-    for offset, inner, kind in iter_cfg_forks(masked):
+    for offset, inner, kind in iter_cfg_forks(masked, original):
         line = original.count('\n', 0, offset) + 1
         rule = ('cfg_test_negation_in_production' if NOT_PREDICATE.match(inner)
                 else 'cfg_test_fork_in_production') if kind == 'cfg_attr' \

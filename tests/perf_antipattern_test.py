@@ -17,6 +17,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 GUARD = ROOT / 'tools/perf_antipattern_audit.py'
+if str(ROOT / 'tools') not in sys.path:
+    sys.path.insert(0, str(ROOT / 'tools'))
 
 
 def run(*args):
@@ -77,13 +79,13 @@ class PerfAntipatternTests(unittest.TestCase):
              'frame_gpu_create'),
             ('src/main.rs', 'fn audit_probe(v: &mut Vec<i32>) { v.remove(0); }',
              'vec_remove_zero'),
-            ('src/worldgen.rs',
+            ('worldgen/src/worldgen.rs',
              'fn audit_probe() { std::thread::sleep(std::time::Duration::from_millis(1)); }',
              'server_thread_sleep'),
-            ('src/feature.rs',
+            ('worldgen/src/feature.rs',
              'fn audit_probe() { for _ in 0..4 { let _ = std::time::SystemTime::now(); } }',
              'hot_loop_systemtime'),
-            ('src/worldgen.rs',
+            ('worldgen/src/worldgen.rs',
              'fn audit_probe(&self) { for _ in 0..4 { let _ = self.blocks.clone(); } }',
              'hot_loop_map_clone'),
             ('client-gpu/src/live_session.rs',
@@ -108,22 +110,30 @@ class PerfAntipatternTests(unittest.TestCase):
                     path.write_text(original, encoding='utf-8')
 
     def test_window_frame_audits_helpers_with_no_render_prefix(self):
-        name = 'client-gpu/src/window.rs'
+        from rust_module_files import expand_rust_module
+        module = 'client-gpu/src/window.rs'
         cases = (
             ('fn advance_frame(&mut self, dt: f32) -> (f32, f32) {',
              'std::fs::write("x", b"y");', 'frame_blocking'),
             ('fn poll_live_frame(&mut self, dt: f32, gameplay_modal_open: bool) -> Vec<Vec<u8>> {',
              'let _ = device.create_texture(&descriptor);', 'frame_gpu_create'),
-            ('fn stage_live_particles(',
+            ('fn stage_live_scene_assets(',
              'let _ = device.create_buffer(&descriptor);', 'frame_gpu_create'),
         )
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             self.copy_audit_inputs(root)
-            path = root / name
-            original = path.read_text(encoding='utf-8')
+            self.copy_window_module(root)
+            members = [(p.relative_to(root).as_posix(), p)
+                       for p in expand_rust_module(root / module, root=root,
+                                                   include_tests=False)]
             for anchor, snippet, rule in cases:
                 with self.subTest(helper=anchor):
+                    matches = [(rel, path) for rel, path in members
+                               if anchor in path.read_text(encoding='utf-8')]
+                    self.assertEqual(len(matches), 1, matches)
+                    name, path = matches[0]
+                    original = path.read_text(encoding='utf-8')
                     self.assertEqual(original.count(anchor), 1)
                     start = original.index(anchor)
                     body = original.index('{', start) + 1
@@ -134,14 +144,22 @@ class PerfAntipatternTests(unittest.TestCase):
                     findings = json.loads(result.stdout)['findings']
                     self.assertEqual([(f['file'], f['rule'], f['line']) for f in findings],
                                      [(name, rule, original.count('\n', 0, body) + 2)])
+                    path.write_text(original, encoding='utf-8')
 
     def test_window_does_not_treat_unreachable_helpers_as_hot(self):
+        from rust_module_files import expand_rust_module
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             self.copy_audit_inputs(root)
-            path = root / 'client-gpu/src/window.rs'
-            original = path.read_text(encoding='utf-8')
+            self.copy_window_module(root)
             body = 'fn render_frame(&mut self) {'
+            matches = [p for p in expand_rust_module(root / 'client-gpu/src/window.rs',
+                                                     root=root,
+                                                     include_tests=False)
+                       if body in p.read_text(encoding='utf-8')]
+            self.assertEqual(len(matches), 1, matches)
+            path = matches[0]
+            original = path.read_text(encoding='utf-8')
             self.assertEqual(original.count(body), 1)
             path.write_text(
                 'fn audit_cold_probe() { std::fs::write("x", b"y"); }\n'
@@ -170,7 +188,7 @@ class PerfAntipatternTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             self.copy_audit_inputs(root)
-            for name in ('src/worldgen.rs', 'client-gpu/src/window.rs'):
+            for name in ('worldgen/src/worldgen.rs', 'client-gpu/src/window.rs'):
                 with self.subTest(file=name):
                     path = root / name
                     original = path.read_text(encoding='utf-8')
@@ -225,23 +243,26 @@ class PerfAntipatternTests(unittest.TestCase):
             ('client-gpu/src/window.rs', 'recommend_tuning'),
             ('src/play_protocol.rs', 'async_chunk_delivery'),
             ('src/play_protocol.rs', 'ChunkPacketCache'),
-            ('src/worldgen.rs', 'CoordHasher'),
-            ('src/jigsaw_structures.rs', 'rotated_jigsaws'),
+            ('worldgen/src/worldgen.rs', 'CoordHasher'),
+            ('worldgen/src/jigsaw_structures.rs', 'rotated_jigsaws'),
         )
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             self.copy_audit_inputs(root)
+            from rust_module_files import expand_rust_module
             for name, label in cases:
                 with self.subTest(file=name, label=label):
-                    path = root / name
-                    original = path.read_text(encoding='utf-8')
-                    path.write_text('fn audit_probe() {}\n', encoding='utf-8')
+                    members = expand_rust_module(root / name, root=root) or [root / name]
+                    originals = {path: path.read_text(encoding='utf-8') for path in members}
+                    for path in members:
+                        path.write_text('fn audit_probe() {}\n', encoding='utf-8')
                     result = run('--root', root)
+                    for path, text in originals.items():
+                        path.write_text(text, encoding='utf-8')
                     self.assertEqual(result.returncode, 1,
                                      f'{label} not caught: {result.stdout + result.stderr}')
                     self.assertIn('unwired_optimizer', result.stdout)
                     self.assertIn(label, result.stdout)
-                    path.write_text(original, encoding='utf-8')
 
     def test_decl_head_and_import_do_not_count_as_use(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -265,7 +286,7 @@ class PerfAntipatternTests(unittest.TestCase):
             report = json.loads(result.stdout)
             self.assertTrue(report['ok'])
             self.assertFalse(report['findings'])
-            self.assertEqual(report['files_scanned'], 52)
+            self.assertGreaterEqual(report['files_scanned'], 52)
             self.assertIn('vec_remove_zero', report['counts'])
             # A ceiling above the current count is a stale-baseline tip only —
             # pass normally, fail under --fail-on-stale.
@@ -307,10 +328,19 @@ class PerfAntipatternTests(unittest.TestCase):
         self.assertIn('python3 tests/perf_antipattern_test.py', workflow)
 
     @staticmethod
+    def copy_window_module(root):
+        from rust_module_files import expand_rust_module
+        for member in expand_rust_module(ROOT / 'client-gpu/src/window.rs', root=ROOT):
+            rel = member.relative_to(ROOT).as_posix()
+            dest = root / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(member, dest)
+
+    @staticmethod
     def copy_audit_inputs(root):
         sys.path.insert(0, str(ROOT / 'tools'))
         from perf_antipattern_audit import BASELINE, RULES, WIRED
-        names = {BASELINE}
+        names = {BASELINE.as_posix() if isinstance(BASELINE, Path) else BASELINE}
         for _, files, _ in RULES:
             names.update(files)
         for _, _, candidates, _ in WIRED:
@@ -320,10 +350,20 @@ class PerfAntipatternTests(unittest.TestCase):
                                  for p in ROOT.glob(pattern) if p.is_file())
                 else:
                     names.add(pattern)
-        for name in names:
+        (root / 'Cargo.toml').write_text('[workspace]\n', encoding='utf-8')
+        from rust_module_files import expand_rust_module
+        expanded = set(names)
+        for name in sorted(names):
+            if name.endswith('.rs') and (ROOT / name).is_file():
+                for member in expand_rust_module(ROOT / name, root=ROOT):
+                    expanded.add(member.relative_to(ROOT).as_posix())
+        for name in sorted(expanded):
+            source = ROOT / name
+            if not source.is_file():
+                continue
             dest = root / name
             dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(ROOT / name, dest)
+            shutil.copyfile(source, dest)
 
 
 if __name__ == '__main__':

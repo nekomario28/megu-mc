@@ -27,6 +27,7 @@ DAMAGE_TYPE_TAGS = "data/minecraft/tags/damage_type/"
 DAMAGE_TYPE_DATA = "data/minecraft/damage_type/"
 TEAMS_COMMANDS = "src/teams_and_commands.rs"
 DATAPACK = "src/datapack.rs"
+DATAPACK_PARSERS = "server-files/src/datapack_parsers.rs"
 WORLD_MECHANISMS = "src/world_mechanisms.rs"
 LANDING = "src/landing.rs"
 SOUND_ASSETS = "client-app/src/sound_assets.rs"
@@ -36,7 +37,7 @@ WINDOW = "client-gpu/src/window.rs"
 VANILLA_JAR_RS = "client-gpu/src/vanilla_jar.rs"
 ENTITY_RIG = "client-port/src/entity_rig.rs"
 BER_INSTANCING = "client-port/src/ber_instancing.rs"
-FEATURE = "src/feature.rs"
+FEATURE = "worldgen/src/feature.rs"
 PLAY_PROTOCOL = "src/play_protocol.rs"
 WORKSTATIONS = "src/workstations_and_mounts.rs"
 CHEST_LOOT = "src/chest_loot.rs"
@@ -501,7 +502,7 @@ class RuntimeDiffCorpus(Corpus):
                 f"{len(data_ids)} entries valid; scalings={sorted(s for s in scalings if s)}"))
 
         try:
-            usable = megusrc.block_body(DATAPACK, "fn dyn_damage_type_usable(", root)
+            usable = megusrc.block_body(DATAPACK_PARSERS, "fn dyn_damage_type_usable(", root)
             loader = megusrc.block_body(TEAMS_COMMANDS, "fn load_damage_type_facts(", root)
             dyn = megusrc.block_body(DATAPACK, "fn dyn_damage_type(", root)
             teams_text = megusrc.source(TEAMS_COMMANDS, root)
@@ -564,7 +565,7 @@ class RuntimeDiffCorpus(Corpus):
                 checks.append(bad("damage-type-tag-bypasses-shield", str(error)))
             try:
                 order = megusrc.const_string_array(
-                    DATAPACK, "DAMAGE_TYPE_TAG_ORDER", root)
+                    DATAPACK_PARSERS, "DAMAGE_TYPE_TAG_ORDER", root)
                 missing = [t for t in order if t not in resolved]
                 checks.append(
                     bad("damage-type-tag-order",

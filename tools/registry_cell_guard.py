@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Confine the leaked-generation registry cell to src/registry_cell.rs.
+"""Confine the leaked-generation registry cell to worldgen/src/registry_cell.rs.
 
 `breg()` and the modded item table publish one immutable, intentionally
 leaked generation through a raw pointer. The unsafe dereference and the
@@ -8,11 +8,11 @@ leaked generation through a raw pointer. The unsafe dereference and the
 module; this guard fails when the publication primitives spread:
 
 * `AtomicPtr` — atomic publication of a raw address — is allowed only in
-  `src/registry_cell.rs`.
+  `worldgen/src/registry_cell.rs`.
 * `into_raw` — the leak primitive — is allowed only in
-  `src/registry_cell.rs` and the two FFI boundaries that hand boxed
+  `worldgen/src/registry_cell.rs` and the two FFI boundaries that hand boxed
   ownership to C callers.
-* `src/block_registry.rs` must keep naming `registry_cell::`, so the dense
+* `worldgen/src/block_registry.rs` must keep naming `registry_cell::`, so the dense
   registries cannot silently bypass the cell.
 
 `Box::leak`-based variants are not matched here: they still owe the general
@@ -34,8 +34,8 @@ import hardcode_guard_audit as hg
 
 ROOT = Path(__file__).resolve().parents[1]
 
-CELL = 'src/registry_cell.rs'
-CONSUMER = 'src/block_registry.rs'
+CELL = 'worldgen/src/registry_cell.rs'
+CONSUMER = 'worldgen/src/block_registry.rs'
 CONSUMER_NEEDLE = 'registry_cell::'
 
 # `Box::into_raw` is also how CString/FFI boundaries hand ownership to C;
@@ -78,19 +78,19 @@ def audit(root):
             line = code.count('\n', 0, INTO_RAW_RE.search(code).start()) + 1
             findings.append(
                 f'{rel}:{line}: into_raw outside the registry cell — leaked-generation '
-                'publication belongs in src/registry_cell.rs (FFI boundaries must be '
+                'publication belongs in worldgen/src/registry_cell.rs (FFI boundaries must be '
                 'named in INTO_RAW_ALLOWED)')
         if ATOMIC_PTR_RE.search(code) and rel not in ATOMIC_PTR_ALLOWED:
             line = code.count('\n', 0, ATOMIC_PTR_RE.search(code).start()) + 1
             findings.append(
-                f'{rel}:{line}: AtomicPtr outside src/registry_cell.rs — atomic '
+                f'{rel}:{line}: AtomicPtr outside worldgen/src/registry_cell.rs — atomic '
                 'publication of a raw address is the registry-cell pattern')
         if rel == CONSUMER:
             consumer_seen = True
             if CONSUMER_NEEDLE not in code:
                 findings.append(
                     f'{CONSUMER}: no {CONSUMER_NEEDLE} reference — the dense '
-                    'registries must consume src/registry_cell.rs')
+                    'registries must consume worldgen/src/registry_cell.rs')
     if not cell_seen:
         findings.append(f'{CELL}: missing — the leaked-generation cell module is gone')
     if not consumer_seen:

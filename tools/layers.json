@@ -23,6 +23,10 @@
       "package": "megu-proto",
       "tier": "engine"
     },
+    "worldgen": {
+      "package": "megu-worldgen",
+      "tier": "platform"
+    },
     "client-kernel": {
       "package": "megu-kernel",
       "tier": "engine"
@@ -93,6 +97,11 @@
       "from": ".",
       "to": "create-adapter",
       "reason": "Feature-gated composition root. The root manifest reaches the extras tier only through `create-offload`/`mod-suite`, so no default build links it; the root binary is the product's top-of-stack wiring point, not engine code. A non-optional edge here must not be added, and removing the feature gate makes this entry stale, which the guard reports."
+    },
+    {
+      "from": "worldgen",
+      "to": "create-adapter",
+      "reason": "Feature-gated `mod-suite` optional dependency for modded block/item registry slots; default builds have zero dependency on `create-adapter`."
     }
   ],
   "megu_only_symbols": [

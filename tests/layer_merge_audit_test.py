@@ -160,13 +160,13 @@ class LayerMergeAudit(unittest.TestCase):
     def test_a_declared_known_defect_is_a_warning_not_a_finding(self):
         # The live tree has no declared defect left, so this test plants its own:
         # a lowest-wins site plus the `KNOWN_LOWEST_WINS` entry that documents it.
-        self.write("src/block_registry.rs", LOW_TO_HIGH.replace(
+        self.write("worldgen/src/block_registry.rs", LOW_TO_HIGH.replace(
             "fn build", "fn dp_tag_files").replace(
             "blockstates.insert(normalize_asset_id(id), def);",
             "blockstates.entry(normalize_asset_id(id)).or_insert(def);"))
-        audit_module.SITES[("src/block_registry.rs", "dp_tag_files")] = (
+        audit_module.SITES[("worldgen/src/block_registry.rs", "dp_tag_files")] = (
             "low-to-high", "first-wins", "high", "planted known defect")
-        audit_module.KNOWN_LOWEST_WINS[("src/block_registry.rs", "dp_tag_files")] = (
+        audit_module.KNOWN_LOWEST_WINS[("worldgen/src/block_registry.rs", "dp_tag_files")] = (
             "planted known defect; the fixture is the fix this entry waits for")
         rules, _ = self.rules()
         self.assertNotIn("layer_merge_lowest_wins", rules)

@@ -314,8 +314,8 @@ fn tick_live_trial_spawner(s: &TrialSpawner) -> u32 { 0 }
 
 def _gate3_files(roller):
     return {
-        "src/single_piece_structures.rs": _STRUCTURES,
-        "src/structure_template.rs":
+        "worldgen/src/single_piece_structures.rs": _STRUCTURES,
+        "worldgen/src/structure_template.rs":
             'fn f() { loot_table: "minecraft:chests/simple_dungeon".to_owned() }',
         "src/generated_content.rs":
             'fn g() { let t = "minecraft:chests/abandoned_mineshaft"; }',
@@ -340,7 +340,7 @@ class Gate3StructureLootTest(unittest.TestCase):
 
     def test_flags_missing_structure_tables(self):
         files = _gate3_files(_ROLLER_FIXED)
-        files["src/single_piece_structures.rs"] = "fn none() {}"
+        files["worldgen/src/single_piece_structures.rs"] = "fn none() {}"
         g = gate(files, "gate3_structure_loot")
         self.assertEqual(g["status"], "FAIL")
         self.assertIn("desert_pyramid", "\n".join(g["findings"]))

@@ -16,16 +16,16 @@ def read(path):
 
 
 def findings():
-    feature = read("src/feature.rs")
+    feature = read("worldgen/src/feature.rs")
     main = read("src/main.rs")
     save = read("src/save_v2.rs")
-    single = read("src/single_piece_structures.rs")
-    template = read("src/structure_template.rs")
-    ocean = read("src/template_structures.rs")
+    single = read("worldgen/src/single_piece_structures.rs")
+    template = read("worldgen/src/structure_template.rs")
+    ocean = read("worldgen/src/template_structures.rs")
     problems = []
 
-    for path, source in (("src/feature.rs", feature), ("src/single_piece_structures.rs", single),
-                         ("src/template_structures.rs", ocean), ("src/structure_template.rs", template)):
+    for path, source in (("worldgen/src/feature.rs", feature), ("worldgen/src/single_piece_structures.rs", single),
+                         ("worldgen/src/template_structures.rs", ocean), ("worldgen/src/structure_template.rs", template)):
         for match in re.finditer(r"(?:let|const)\s+_\w*(?:loot_seed|mob)\w*\s*=", source):
             problems.append(f"{path}:{source.count(chr(10), 0, match.start()) + 1}: discarded loot/spawner draw")
     if "let loot_seed = rng.next_i64();" not in feature or "Some(loot_seed)" not in feature:
