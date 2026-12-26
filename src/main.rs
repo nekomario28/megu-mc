@@ -25237,7 +25237,7 @@ fn placement_target(reg: &BReg, item_name: &str, mut ctx: PlacementCtx) -> Optio
         || candle_stack
         || pickle_stack
         || petals_stack
-        || (!snow_full && reg.is_replaceable(clicked))
+        || (!snow_full && block_replaceable_by_item_name(reg, clicked, item_name))
     {
         ctx.target = ctx.clicked;
     } else {
@@ -25250,7 +25250,7 @@ fn placement_target(reg: &BReg, item_name: &str, mut ctx: PlacementCtx) -> Optio
         && !candle_stack
         && !pickle_stack
         && !petals_stack
-        && !reg.is_replaceable(ctx.target_old)
+        && !block_replaceable_by_item_name(reg, ctx.target_old, item_name)
     {
         return Some(ctx); // occupied target: attempt, no write
     }
@@ -25979,8 +25979,7 @@ fn placement_intersects_entity(
             continue;
         }
         let (px, py, pz, ..) = *client.pos.lock().unwrap_or_else(|e| e.into_inner());
-        // 1.21.1 Player dimensions: 0.6 wide, 1.8 tall.
-        let box_ = EntityAabb::from_dimensions(px, py, pz, 0.6, 1.8);
+        let box_ = player_obstruction_box(client, dim, px, py, pz);
         if shapes.iter().any(|shape| shape.intersects(box_)) {
             return true;
         }
@@ -26224,7 +26223,7 @@ fn try_live_block_placement(
     if let (Some(stack), Some(first)) = (placed_stack.as_ref(), writes.first_mut()) {
         first.1 = item_block_state_override(stack, first.1);
     }
-    if !reg.is_replaceable(ctx.target_old)
+    if !block_replaceable_by_item(reg, ctx.target_old, item)
         && !snow_can_stack_onto(reg, ctx.target_old, item_name, ctx.face)
         && !turtle_egg_can_stack_onto(reg, ctx.target_old, item_name)
         && !candle_can_stack_onto(reg, ctx.target_old, item_name)
@@ -38039,6 +38038,7 @@ fn game_tick(mut step: impl FnMut(&'static str, fn())) {
         run("villager_raid", villager_raid_tick);
         run("generated_content", materialize_pending_generation);
         run("interest", interest_tick);
+        run("delayed_block_destroy", tick_delayed_block_destroys);
         // Vanilla `MinecraftServer.tickChildren` "send chunks": every player's
         // `PlayerChunkSender.sendNextChunks` runs once per tick, right after the
         // interest sweep has refreshed the entity pairing snapshot.

@@ -1333,16 +1333,7 @@ fn play_c2s_window_click_mode2(me: &Arc<Client>, slot: i16, btn: u8) -> PlayPack
         return PlayPacketControl::Handled;
     }
 
-    // Window 0 slots that accept either hand without a placement restriction.
-    if ((9..=44).contains(&slot) || slot == OFFHAND_MENU_SLOT) && slot != hand_slot {
-        let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
-        swap_inventory_slots(&mut inv, slot, hand_slot);
-        let clicked = inv.get(&slot).cloned().unwrap_or_default();
-        let hand = inv.get(&hand_slot).cloned().unwrap_or_default();
-        drop(inv);
-        resync_slot(me, 0, slot, &clicked);
-        resync_slot(me, 0, hand_slot, &hand);
-    }
+    window0_swap_click(me, slot, hand_slot);
     PlayPacketControl::Handled
 }
 
@@ -1687,16 +1678,16 @@ fn play_c2s_window_click_mode6(
             } else if let Some(fp) = furnace_pos {
                 let mut fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
                 let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(f) = fs.get_mut(&fp) {
-                    let out_before = f.output.1;
-                    pickup_all_pass_stack(&mut f.input, cur, cap, full_pass);
-                    pickup_all_pass_stack(&mut f.fuel, cur, cap, full_pass);
-                    pickup_all_pass_stack(&mut f.output, cur, cap, full_pass);
-                    // `FurnaceResultSlot.onTake` fires per `safeTake`: the
-                    // stored xp pops once the output actually gave items.
-                    if f.output.1 < out_before {
-                        let (px, py, pz, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
-                        furnace_xp_pop(f, px, py, pz);
+                if forward {
+                    if let Some(f) = fs.get_mut(&fp) {
+                        let out_before = f.output.1;
+                        pickup_all_pass_stack(&mut f.input, cur, cap, full_pass);
+                        pickup_all_pass_stack(&mut f.fuel, cur, cap, full_pass);
+                        pickup_all_pass_stack(&mut f.output, cur, cap, full_pass);
+                        if f.output.1 < out_before {
+                            let (px, py, pz, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                            furnace_xp_pop(f, px, py, pz);
+                        }
                     }
                 }
                 let keys: Vec<i16> = if forward {
@@ -1705,32 +1696,42 @@ fn play_c2s_window_click_mode6(
                     (9..=44).rev().collect()
                 };
                 pickup_all_pass_map(&mut inv, &keys, cur, cap, full_pass);
+                if !forward {
+                    if let Some(f) = fs.get_mut(&fp) {
+                        let out_before = f.output.1;
+                        pickup_all_pass_stack(&mut f.output, cur, cap, full_pass);
+                        pickup_all_pass_stack(&mut f.fuel, cur, cap, full_pass);
+                        pickup_all_pass_stack(&mut f.input, cur, cap, full_pass);
+                        if f.output.1 < out_before {
+                            let (px, py, pz, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                            furnace_xp_pop(f, px, py, pz);
+                        }
+                    }
+                }
             } else if table_open {
                 let mut grid9 = me.craft9.lock().unwrap_or_else(|e| e.into_inner());
                 let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
-                let keys: Vec<i16> = if forward {
-                    (1..=9).collect()
-                } else {
-                    (1..=9).rev().collect()
-                };
-                pickup_all_pass_map(&mut grid9, &keys, cur, cap, full_pass);
+                if forward {
+                    let keys: Vec<i16> = (1..=9).collect();
+                    pickup_all_pass_map(&mut grid9, &keys, cur, cap, full_pass);
+                }
                 let keys: Vec<i16> = if forward {
                     (9..=44).collect()
                 } else {
                     (9..=44).rev().collect()
                 };
                 pickup_all_pass_map(&mut inv, &keys, cur, cap, full_pass);
+                if !forward {
+                    let keys: Vec<i16> = (1..=9).rev().collect();
+                    pickup_all_pass_map(&mut grid9, &keys, cur, cap, full_pass);
+                }
             } else {
                 let mut grid = me.craft.lock().unwrap_or_else(|e| e.into_inner());
                 let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
-                let craft_keys: Vec<i16> = if forward {
-                    (1..=4).collect()
-                } else {
-                    (1..=4).rev().collect()
-                };
-                pickup_all_pass_map(&mut grid, &craft_keys, cur, cap, full_pass);
-                // Vanilla order: craft grid, armor, main inventory, hotbar,
-                // offhand — `doClick` walks the whole slot list.
+                if forward {
+                    let craft_keys: Vec<i16> = (1..=4).collect();
+                    pickup_all_pass_map(&mut grid, &craft_keys, cur, cap, full_pass);
+                }
                 let inv_keys: Vec<i16> = if forward {
                     [5, 6, 7, 8]
                         .into_iter()
@@ -1752,6 +1753,10 @@ fn play_c2s_window_click_mode6(
                     })
                     .collect();
                 pickup_all_pass_map(&mut inv, &allowed, cur, cap, full_pass);
+                if !forward {
+                    let craft_keys: Vec<i16> = (1..=4).rev().collect();
+                    pickup_all_pass_map(&mut grid, &craft_keys, cur, cap, full_pass);
+                }
             }
         }
     };
@@ -2232,77 +2237,8 @@ fn play_c2s_window_click_mode14(
             for remainder in overflow {
                 drop_live_stack_dim(dim, (px, py + 1.3, pz), remainder);
             }
-        } else if (9..=35).contains(&slot) {
-            // shift from main inv: armor equips, else -> hotbar
-            if let Some(st) = inv.get(&slot).cloned() {
-                let asl = armor_slot_for(st.0);
-                if asl >= 0 && !inv.contains_key(&asl) {
-                    inv.remove(&slot);
-                    resync_slot(me, 0, asl, &st);
-                    inv.insert(asl, st);
-                } else {
-                    inv.remove(&slot);
-                    // `InventoryMenu.quickMoveStack` main -> hotbar is
-                    // `moveItemStackTo(36, 45, false)`, retried by `doClick`.
-                    let rem = move_to_slots_retry(&mut inv, player_hotbar_menu_slots(), st);
-                    if rem.1 > 0 {
-                        inv.insert(slot, rem);
-                    }
-                }
-            }
-        } else if hotbar_slot_from_menu(slot).is_some() {
-            // `InventoryMenu.quickMoveStack` tries the equipment slot before
-            // the hotbar -> main swap.
-            if let Some(st) = inv.get(&slot).cloned() {
-                let asl = armor_slot_for(st.0);
-                if asl >= 0 && !inv.contains_key(&asl) {
-                    inv.remove(&slot);
-                    resync_slot(me, 0, asl, &st);
-                    inv.insert(asl, st);
-                } else {
-                    inv.remove(&slot);
-                    // hotbar -> main is `moveItemStackTo(9, 36, false)`.
-                    let rem = move_to_slots_retry(&mut inv, 9..=35, st);
-                    if rem.1 > 0 {
-                        inv.insert(slot, rem);
-                    }
-                }
-            }
-        } else if slot == 45 {
-            // offhand shift-click: same equipment-slot probe, then
-            // `moveItemStackTo(9, 45, false)` over the whole player range.
-            if let Some(st) = inv.get(&slot).cloned() {
-                let asl = armor_slot_for(st.0);
-                if asl >= 0 && !inv.contains_key(&asl) {
-                    inv.remove(&slot);
-                    resync_slot(me, 0, asl, &st);
-                    inv.insert(asl, st);
-                } else {
-                    inv.remove(&slot);
-                    let rem = move_to_slots_retry(&mut inv, 9..=44, st);
-                    if rem.1 > 0 {
-                        inv.insert(slot, rem);
-                    }
-                }
-            }
-        } else if (5..=8).contains(&slot) {
-            // unequip into inventory: `moveItemStackTo(9, 45, false)`.
-            if let Some(st) = inv.get(&slot).cloned() {
-                inv.remove(&slot);
-                let rem = move_to_slots_retry(&mut inv, 9..=44, st);
-                if rem.1 > 0 {
-                    inv.insert(slot, rem);
-                }
-            }
-        } else if (1..=4).contains(&slot) {
-            if let Some(st) = grid.get(&slot).cloned() {
-                grid.remove(&slot);
-                // craft grid -> player is `moveItemStackTo(9, 45, false)`.
-                let rem = move_to_slots_retry(&mut inv, 9..=44, st);
-                if rem.1 > 0 {
-                    grid.insert(slot, rem);
-                }
-            }
+        } else {
+            window0_quick_move_slot(&mut inv, &mut grid, slot);
         }
         *me.armor_pts.lock().unwrap_or_else(|e| e.into_inner()) = armor_pts_of(&inv);
         drop(grid);
@@ -2343,7 +2279,7 @@ fn play_c2s_window_click_mode14(
         }
         // armor/offhand moves need armor slot echo too
         if (5..=8).contains(&slot) || slot == 45 || mode == 1 {
-            for asl in 5..=8i16 {
+            for asl in [5i16, 6, 7, 8, 45] {
                 let st2 = me
                     .inv
                     .lock()
@@ -3361,5 +3297,61 @@ mod ac_hotbar_inventory_tests {
             me.drag.lock().unwrap_or_else(|e| e.into_inner()).1,
             vec![36]
         );
+    }
+}
+
+/// Bed use at night: vanilla `startSleepInBed` — mark the player sleeping
+/// (respawn was already set by the caller) and broadcast the pose change so
+/// observers see the lying-down animation. Actual time travel happens in
+/// `sleep_tick` after 100 slept ticks.
+fn enter_bed(me: &Client, x: i32, y: i32, z: i32) {
+    let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+    let had_bed = is_bed_state(block_at_dim(dim, x, y, z));
+    if had_bed {
+        set_bed_occupied(dim, (x, y, z), true);
+    }
+    *me.sleeping.lock().unwrap_or_else(|e| e.into_inner()) = Some(Sleeping {
+        bed: (x, y, z),
+        ticks: 0,
+        last_hurt: *me.last_hurt.lock().unwrap_or_else(|e| e.into_inner()),
+        had_bed,
+    });
+    broadcast_sleep_pose(me, true, (x, y, z));
+}
+type BedBlockPos = (i32, i32, i32);
+fn bed_head_and_foot(
+    x: i32,
+    y: i32,
+    z: i32,
+    part: &str,
+    facing: &str,
+) -> Option<(BedBlockPos, BedBlockPos)> {
+    let (dx, dz) = match facing {
+        "north" => (0, -1),
+        "south" => (0, 1),
+        "east" => (1, 0),
+        "west" => (-1, 0),
+        _ => return None,
+    };
+    let clicked = (x, y, z);
+    let other = match part {
+        "head" => (x - dx, y, z - dz),
+        "foot" => (x + dx, y, z + dz),
+        _ => return None,
+    };
+    Some(if part == "head" {
+        (clicked, other)
+    } else {
+        (other, clicked)
+    })
+}
+/// `Direction`'s horizontal step: north/south/east/west as `(dx, dz)`.
+fn horizontal_step(name: &str) -> Option<(i32, i32)> {
+    match name {
+        "north" => Some((0, -1)),
+        "south" => Some((0, 1)),
+        "east" => Some((1, 0)),
+        "west" => Some((-1, 0)),
+        _ => None,
     }
 }

@@ -645,6 +645,7 @@ fn play_c2s_world_interaction_inner(
             if status == 1 {
                 // aborted dig: `Level.destroyBlockProgress(-1)` clears the
                 // cracks on every viewer the stage broadcasts reached.
+                mining_progress_clear(me.eid);
                 if let Some(dig) = me.dig.lock().unwrap_or_else(|e| e.into_inner()).take() {
                     broadcast_block_destroy(
                         &client_snapshot(),
@@ -657,6 +658,9 @@ fn play_c2s_world_interaction_inner(
             }
             let mut instant_possible = true;
             if status == 0 || status == 2 {
+                if status == 0 {
+                    mining_progress_clear(me.eid);
+                }
                 // Vanilla `ServerPlayerGameMode.handleBlockBreakAction`:
                 // `player.canInteractWithBlock(pos, 1.0)` (AABB nearest point).
                 let (px, py, pz, _, _, on_ground) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
@@ -710,15 +714,10 @@ fn play_c2s_world_interaction_inner(
                     // and breaker: `destroy_progress_per_tick` decides
                     // insta-mine directly in `f32`, never via a
                     // seconds round-trip.
-                    let can = if let (Some(tool), Some(reg)) =
-                        (tool_component_for(&held), block_registry::breg())
-                    {
-                        tool_component_correct(&tool, old, reg)
-                    } else {
-                        can_harvest(old as i64, held.0)
-                    };
+                    let can = block_registry::breg()
+                        .is_none_or(|reg| block_has_correct_tool_for_drops(reg, old, &held));
                     (
-                        dig_seconds(old as i64, &held).map(|seconds| {
+                        dig_seconds_for_can_harvest(old as i64, &held, can).map(|seconds| {
                             seconds * base_speed / modified_speed.max(f32::MIN_POSITIVE)
                         }),
                         instant_mining_break(
@@ -740,6 +739,7 @@ fn play_c2s_world_interaction_inner(
                 // vanilla dig timing: survival needs the destroy duration for
                 // the block+tool; finish packets arriving early are rejected.
                 let mut break_now = false;
+                let mut delayed_scheduled = false;
                 // Adventure `mayDestroy`: only a held stack whose
                 // can_break predicates match the block may dig it.
                 let may_destroy = game_mode != 2
@@ -779,49 +779,73 @@ fn play_c2s_world_interaction_inner(
                     let creative_may_attack = !gm_creative
                         || item_to_name(held.0)
                             .is_none_or(item_can_attack_block_in_creative);
-                    if creative_may_attack && ((gm_creative && status == 0) || instant) {
+                    let current_tick = TICK_IDX.load(Ordering::Relaxed);
+                    if creative_may_attack && status == 0 && (gm_creative || instant) {
                         break_now = true;
                     } else if let Some(t) = req {
                         if status == 0 {
+                            let per_tick = destroy_progress_per_tick_for_seconds(t);
                             *me.dig.lock().unwrap_or_else(|e| e.into_inner()) = Some(PendingDig {
                                 pos: (dim, x, y, z),
                                 state: old,
-                                start_tick: TICK_IDX.load(Ordering::Relaxed),
+                                start_tick: current_tick,
                                 seconds: t,
                                 last_stage: -1,
                             });
+                            mining_progress_start(
+                                me.eid,
+                                (dim, x, y, z),
+                                current_tick,
+                                old,
+                                per_tick,
+                            );
                             dig_started = true;
                         } else {
-                            // Vanilla 1.21.1 `ServerPlayerGameMode.handleBlockBreakAction`:
-                            // a survival `STOP_DESTROY_BLOCK` destroys the block. The
-                            // client owns dig progress (`MultiPlayerGameMode.continueDestroyBlock`
-                            // sends FINISH exactly when its local `destroyProgress`
-                            // reaches 1.0), so re-timing the dig against a server-side
-                            // duration only ever rejects legitimate completions — the
-                            // gate that left blocks unbroken. Reach, game mode,
-                            // permission, claim, adventure and hardness (`req` is `None`
-                            // for hardness < 0) were already decided above. The pending
-                            // record fed the crack broadcast, so clear it and the
-                            // viewers' crack stage with the break.
-                            // Take the record out first, so the broadcast runs
-                            // without the client's dig lock held.
-                            let finished_dig =
-                                me.dig.lock().unwrap_or_else(|e| e.into_inner()).take();
-                            if let Some(dig) = finished_dig {
-                                broadcast_block_destroy(
-                                    &client_snapshot(),
-                                    dig.pos.0,
-                                    (dig.pos.1, dig.pos.2, dig.pos.3),
-                                    me.eid,
-                                    -1,
-                                );
+                            // `ServerPlayerGameMode.handleBlockBreakAction`:
+                            // `STOP_DESTROY_BLOCK` only applies to the recorded
+                            // `destroyPos`, finishes immediately at >= 0.7, and
+                            // otherwise schedules the delayed tick break.
+                            let progress = mining_progress_get(me.eid).filter(|state| {
+                                state.is_destroying_block
+                                    && state.destroy_pos == Some((dim, x, y, z))
+                            });
+                            if let Some(state) = progress {
+                                let per_tick = destroy_progress_per_tick_for_seconds(t);
+                                let elapsed = current_tick
+                                    .saturating_sub(state.destroy_progress_start)
+                                    + 1;
+                                if per_tick * elapsed as f32 >= 0.7 {
+                                    mining_progress_clear(me.eid);
+                                    let finished_dig =
+                                        me.dig.lock().unwrap_or_else(|e| e.into_inner()).take();
+                                    if let Some(dig) = finished_dig {
+                                        broadcast_block_destroy(
+                                            &client_snapshot(),
+                                            dig.pos.0,
+                                            (dig.pos.1, dig.pos.2, dig.pos.3),
+                                            me.eid,
+                                            -1,
+                                        );
+                                    }
+                                    break_now = true;
+                                } else {
+                                    if !state.has_delayed_destroy {
+                                        mining_progress_schedule_delayed(
+                                            me.eid,
+                                            (dim, x, y, z),
+                                            state.destroy_progress_start,
+                                            per_tick,
+                                        );
+                                    }
+                                    delayed_scheduled = true;
+                                }
                             }
-                            break_now = true;
                         }
                     }
                 }
                 if break_now {
                     *me.dig.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    mining_progress_clear(me.eid);
                 }
                 // Universal block-break seam: the loader-agnostic hook family
                 // answers `Pass`/`Cancel` here, before the world write. An
@@ -850,7 +874,7 @@ fn play_c2s_world_interaction_inner(
                 // `ServerPlayerGameMode.handleBlockBreakAction`).
                 if break_cancelled {
                     ac_resync_block(&me, dim, (x, y, z));
-                } else if !break_now && !dig_started && old != 0 {
+                } else if !break_now && !dig_started && !delayed_scheduled && old != 0 {
                     note_block_update_dim(dim, x, y, z, old);
                 }
                 if break_now {
@@ -2098,4 +2122,353 @@ fn play_c2s_world_interaction_inner(
         _ => PlayPacketControl::Handled,
     }
 }
+// ---------- Vanilla 1.21.1 block breaking / placement ownership ----------
 
+/// `ServerPlayerGameMode` destroy state: the active `destroyPos` /
+/// `destroyProgressStart` pair and the delayed destroy scheduled when a
+/// `STOP_DESTROY_BLOCK` arrives before 0.7 progress.
+#[derive(Clone, Copy, Debug, Default)]
+struct MiningProgressState {
+    destroy_pos: Option<DimBlockPos>,
+    destroy_progress_start: u64,
+    is_destroying_block: bool,
+    has_delayed_destroy: bool,
+    delayed_destroy_pos: Option<DimBlockPos>,
+    delayed_tick_start: u64,
+    progress_per_tick: f32,
+    state: u32,
+}
+
+/// Bound on the eid-keyed mining table; the tick sweep also retains only live
+/// clients, so rows follow online players rather than connection churn.
+const MINING_STATES_MAX: usize = 1024;
+static MINING_STATES: OnceLock<Mutex<HashMap<i32, MiningProgressState>>> = OnceLock::new();
+
+fn mining_states() -> &'static Mutex<HashMap<i32, MiningProgressState>> {
+    MINING_STATES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+fn mining_progress_clear(eid: i32) {
+    mining_states().lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);
+}
+fn mining_progress_get(eid: i32) -> Option<MiningProgressState> {
+    mining_states().lock().unwrap_or_else(|e| e.into_inner()).get(&eid).copied()
+}
+fn mining_progress_start(eid: i32, pos: DimBlockPos, tick: u64, state: u32, per_tick: f32) {
+    let mut states = mining_states().lock().unwrap_or_else(|e| e.into_inner());
+    if states.len() >= MINING_STATES_MAX && !states.contains_key(&eid) {
+        if let Some(stale) = states.keys().next().copied() { states.remove(&stale); }
+    }
+    states.insert(eid, MiningProgressState {
+        destroy_pos: Some(pos),
+        destroy_progress_start: tick,
+        is_destroying_block: true,
+        has_delayed_destroy: false,
+        delayed_destroy_pos: None,
+        delayed_tick_start: 0,
+        progress_per_tick: per_tick,
+        state,
+    });
+}
+fn mining_progress_schedule_delayed(eid: i32, pos: DimBlockPos, tick: u64, per_tick: f32) {
+    if let Some(st) = mining_states().lock().unwrap_or_else(|e| e.into_inner()).get_mut(&eid) {
+        if !st.has_delayed_destroy {
+            st.is_destroying_block = false;
+            st.has_delayed_destroy = true;
+            st.delayed_destroy_pos = Some(pos);
+            st.delayed_tick_start = tick;
+            st.progress_per_tick = per_tick;
+        }
+    }
+}
+/// One tick's `getDestroyProgress`: `1 / (seconds * 20)`, at least 1.0 for an
+/// instant (zero-second) block.
+fn destroy_progress_per_tick_for_seconds(seconds: f32) -> f32 {
+    if seconds <= 0.0 { 1.0 } else { 1.0 / (seconds * 20.0) }
+}
+/// `requiresCorrectToolForDrops` from the registry's `harvestTools` row: a
+/// negative sentinel item is never in any row, so `can_harvest` false means the
+/// block requires a correct tool (empty row = any item harvests it).
+fn block_requires_correct_tool_for_drops(reg: &crate::block_registry::BReg, state: u32) -> bool {
+    !reg.can_harvest(state, i64::MIN)
+}
+/// `Player.hasCorrectToolForDrops`: true whenever the state does not require
+/// the correct tool; only then do the held tool component / harvest set decide.
+fn block_has_correct_tool_for_drops(
+    reg: &crate::block_registry::BReg,
+    state: u32,
+    held: &Stack,
+) -> bool {
+    if !block_requires_correct_tool_for_drops(reg, state) { return true; }
+    if let Some(tool) = tool_component_for(held) {
+        tool_component_correct(&tool, state, reg)
+    } else {
+        reg.can_harvest(state, held.0)
+    }
+}
+fn dig_seconds_for_can_harvest(block: i64, held: &Stack, can: bool) -> Option<f32> {
+    let h = block_hardness(block);
+    if h < 0.0 { return None; }
+    if h == 0.0 { return Some(0.0); }
+    let speed = tool_dig_speed(held, block);
+    Some(h * if can { 1.5 } else { 5.0 } / speed)
+}
+fn clear_dig_record_and_cracks(me: &Arc<Client>) {
+    if let Some(dig) = me.dig.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        broadcast_block_destroy(&client_snapshot(), dig.pos.0,
+            (dig.pos.1, dig.pos.2, dig.pos.3), me.eid, -1);
+    }
+}
+fn finish_delayed_block_break(me: &Arc<Client>, dim: DimId, (x, y, z): (i32, i32, i32), old: u32) {
+    let held = {
+        let held_slot = *me.held.lock().unwrap_or_else(|e| e.into_inner());
+        let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+        inv.get(&held_player_menu_slot(held_slot)).cloned().unwrap_or((0, 0, Vec::new()))
+    };
+    if live_mod_dispatch_block_break_pre(dim, x, y, z, old, held.0, me.eid) == LIVE_HOOK_CANCEL {
+        ac_resync_block(me, dim, (x, y, z));
+        return;
+    }
+    finish_block_break(me, dim, x, y, z, old);
+    record_live_block_audit(dim, (x, y, z), &me.name, old,
+        block_at_dim(dim, x, y, z), TICK_IDX.load(Ordering::Relaxed));
+    live_mod_dispatch_block_break_post(dim, x, y, z, old, me.eid);
+}
+/// Per-tick `ServerPlayerGameMode.tick` delayed-destroy sweep: completes a
+/// delayed break once its progress reaches 1.0, and reaps disconnected,
+/// dimension-changed, spectator, air, unbreakable, changed or out-of-reach digs.
+fn tick_delayed_block_destroys() {
+    let cls = client_snapshot();
+    tick_delayed_block_destroys_in(&cls);
+}
+fn tick_delayed_block_destroys_in(cls: &[Arc<Client>]) {
+    {
+        let live: HashSet<i32> = cls.iter().map(|c| c.eid).collect();
+        let mut states = mining_states().lock().unwrap_or_else(|e| e.into_inner());
+        states.retain(|eid, _| live.contains(eid));
+        while states.len() > MINING_STATES_MAX {
+            let Some(stale) = states.keys().next().copied() else { break; };
+            states.remove(&stale);
+        }
+    }
+    let now = TICK_IDX.load(Ordering::Relaxed);
+    for c in cls {
+        let Some(st) = mining_progress_get(c.eid) else { continue; };
+        let dim = *c.dim.lock().unwrap_or_else(|e| e.into_inner());
+        if c.is_spectator() {
+            mining_progress_clear(c.eid);
+            clear_dig_record_and_cracks(c);
+            continue;
+        }
+        if st.has_delayed_destroy {
+            let Some((pdim, x, y, z)) = st.delayed_destroy_pos else {
+                mining_progress_clear(c.eid); continue;
+            };
+            let current = block_at_dim(pdim, x, y, z);
+            let invalid = pdim != dim
+                || block_registry::breg().is_none_or(|r| r.is_air(current) || r.hardness_of(current) < 0.0)
+                || current != st.state
+                || !can_interact_with_block(c, (x, y, z), 1.0);
+            if invalid {
+                mining_progress_clear(c.eid);
+                clear_dig_record_and_cracks(c);
+                continue;
+            }
+            let elapsed = (now.saturating_sub(st.delayed_tick_start) + 1) as f32;
+            if st.progress_per_tick * elapsed >= 1.0 {
+                mining_progress_clear(c.eid);
+                clear_dig_record_and_cracks(c);
+                finish_delayed_block_break(c, pdim, (x, y, z), current);
+            }
+        } else if st.is_destroying_block {
+            let Some((pdim, x, y, z)) = st.destroy_pos else {
+                mining_progress_clear(c.eid); continue;
+            };
+            let current = block_at_dim(pdim, x, y, z);
+            let stale = pdim != dim
+                || block_registry::breg().is_some_and(|r| r.is_air(current))
+                || c.dig.lock().unwrap_or_else(|e| e.into_inner()).is_none();
+            if stale {
+                mining_progress_clear(c.eid);
+                clear_dig_record_and_cracks(c);
+            }
+        }
+    }
+}
+/// `Level.isUnobstructed` player bounds through the canonical pose resolver:
+/// sleeping 0.2x0.2, crouching 0.6x1.5, swimming/elytra/riptide 0.6x0.6,
+/// standing 0.6x1.8, with the headroom cascade consulting real block shapes.
+fn player_obstruction_box(client: &Client, dim: DimId, px: f64, py: f64, pz: f64) -> EntityAabb {
+    if client.sleeping.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        let dims = megu_core::pose_ray::PlayerPoseKind::Sleeping.dimensions();
+        return EntityAabb::from_dimensions(px, py, pz, dims.width, dims.height);
+    }
+    let sneaking = *client.sneaking.lock().unwrap_or_else(|e| e.into_inner());
+    let fall_flying = *client.fall_fly.lock().unwrap_or_else(|e| e.into_inner());
+    let sprinting = *client.sprinting.lock().unwrap_or_else(|e| e.into_inner());
+    let swimming = sprinting && aabb_in_water_dim(dim, player_bounding_box(px, py, pz, false, false));
+    let riptide = riptide_spin().lock().unwrap_or_else(|e| e.into_inner()).get(&client.eid)
+        .is_some_and(|until| *until > TICK_IDX.load(Ordering::Relaxed));
+    let pose = megu_core::pose_ray::movement_pose_for_state(
+        megu_core::pose_ray::PoseInput {
+            crouching: sneaking,
+            swimming: swimming || riptide,
+            fall_flying,
+            abilities_flying: client_abilities_flying_bit(client.eid),
+        },
+        |candidate| player_pose_fits(dim, px, py, pz, f64::from(candidate.dimensions().height)),
+    );
+    let dims = pose.dimensions();
+    EntityAabb::from_dimensions(px, py, pz, dims.width, dims.height)
+}
+/// Whether `item_name` is the item `Block.asItem()` returns for `state`'s
+/// block, including `placement_block_name` aliases (`redstone`, wall variants).
+fn block_item_name_matches_state(reg: &crate::block_registry::BReg, state: u32, item_name: &str) -> bool {
+    let block_name = reg.name_of(state);
+    let bare = block_name.strip_prefix("minecraft:").unwrap_or(block_name);
+    item_name == bare
+        || (0u8..=5).any(|face| placement_block_name(item_name, face).is_some_and(|placed| placed == bare))
+}
+/// `BlockBehaviour.canBeReplaced(state, ctx)` for a resolved held item name.
+fn block_replaceable_by_item_name(reg: &crate::block_registry::BReg, state: u32, item_name: &str) -> bool {
+    reg.is_replaceable(state) && !block_item_name_matches_state(reg, state, item_name)
+}
+/// Item-id form; an empty stack (id 0) always permits a replaceable cell.
+fn block_replaceable_by_item(reg: &crate::block_registry::BReg, state: u32, held_item: i64) -> bool {
+    reg.is_replaceable(state)
+        && (held_item == 0
+            || item_to_name(held_item).is_none_or(|name| !block_item_name_matches_state(reg, state, name)))
+}
+
+#[cfg(all(test, megu_vanilla_data))]
+mod block_break_place_parity_tests {
+    use super::*;
+
+    #[test]
+    fn survival_stop_requires_progress_and_completes_delayed_destroy() {
+        crate::test_support::require_vanilla_data();
+        let _guard = crate::world_guard();
+        let Some(reg) = breg() else { return };
+        let eid = 9_871_001;
+        mining_progress_clear(eid);
+        let (me, _peer) = crate::effect_tests::client_pair_with_eid(eid);
+        let me = Arc::new(me);
+        let dim = DimId::Overworld;
+        let pos = (0, 70, 1);
+        let old = block_at_dim(dim, pos.0, pos.1, pos.2);
+        let saved_tick = TICK_IDX.load(Ordering::Relaxed);
+        let old_drops = std::mem::take(&mut *drops().lock().unwrap_or_else(|e| e.into_inner()));
+        let dirt = reg.state_of("minecraft:dirt", None);
+        set_block_dim(dim, pos.0, pos.1, pos.2, dirt);
+        // STOP without START must not break.
+        crate::mod_lifecycle_wire_tests::dig(&me, 0, 2, pos, 1);
+        assert_eq!(block_at_dim(dim, pos.0, pos.1, pos.2), dirt, "unmatched STOP");
+        // dirt bare hand = 0.75s = 15 ticks; elapsed 11 crosses 0.7 and breaks now.
+        TICK_IDX.store(saved_tick, Ordering::Relaxed);
+        crate::mod_lifecycle_wire_tests::dig(&me, 0, 0, pos, 2);
+        TICK_IDX.store(saved_tick + 10, Ordering::Relaxed);
+        crate::mod_lifecycle_wire_tests::dig(&me, 0, 2, pos, 3);
+        assert_eq!(block_at_dim(dim, pos.0, pos.1, pos.2), 0, "STOP >= 0.7 breaks");
+        // Same-tick START + STOP is early (< 0.7) and schedules delayed destroy.
+        TICK_IDX.store(saved_tick, Ordering::Relaxed);
+        set_block_dim(dim, pos.0, pos.1, pos.2, dirt);
+        crate::mod_lifecycle_wire_tests::dig(&me, 0, 0, pos, 4);
+        crate::mod_lifecycle_wire_tests::dig(&me, 0, 2, pos, 5);
+        assert_eq!(block_at_dim(dim, pos.0, pos.1, pos.2), dirt, "early STOP defers");
+        let st = mining_progress_get(eid).expect("delayed state");
+        assert!(st.has_delayed_destroy && !st.is_destroying_block);
+        TICK_IDX.store(saved_tick + 13, Ordering::Relaxed);
+        tick_delayed_block_destroys_in(std::slice::from_ref(&me));
+        assert_eq!(block_at_dim(dim, pos.0, pos.1, pos.2), dirt, "elapsed 14 < 15");
+        TICK_IDX.store(saved_tick + 14, Ordering::Relaxed);
+        tick_delayed_block_destroys_in(std::slice::from_ref(&me));
+        assert_eq!(block_at_dim(dim, pos.0, pos.1, pos.2), 0, "elapsed 15 breaks");
+        mining_progress_clear(eid);
+        *drops().lock().unwrap_or_else(|e| e.into_inner()) = old_drops;
+        TICK_IDX.store(saved_tick, Ordering::Relaxed);
+        set_block_dim(dim, pos.0, pos.1, pos.2, old);
+    }
+
+    #[test]
+    fn correct_tool_gate_ignores_required_tool_when_block_needs_none() {
+        crate::test_support::require_vanilla_data();
+        let _guard = crate::world_guard();
+        let Some(reg) = breg() else { return };
+        let dirt = reg.state_of("minecraft:dirt", None);
+        let stone = reg.state_of("minecraft:stone", None);
+        let dirt_id = i64::from(reg.block_id_of(dirt).unwrap());
+        let mut payload = Vec::new();
+        write_varint(&mut payload, 1);
+        write_varint(&mut payload, 2);
+        write_varint(&mut payload, dirt_id);
+        payload.push(1);
+        payload.extend_from_slice(&4.0f32.to_be_bytes());
+        payload.push(1);
+        payload.push(0);
+        payload.extend_from_slice(&1.0f32.to_be_bytes());
+        write_varint(&mut payload, 1);
+        let held = (name_to_item("stick").unwrap(), 1, vec![(COMP_TOOL, payload)]);
+        assert!(!block_requires_correct_tool_for_drops(reg, dirt));
+        assert!(block_requires_correct_tool_for_drops(reg, stone));
+        assert!(block_has_correct_tool_for_drops(reg, dirt, &held), "dirt requires no tool");
+        let fast = dig_seconds_for_can_harvest(dirt as i64, &held, true).unwrap();
+        let slow = dig_seconds_for_can_harvest(dirt as i64, &held, false).unwrap();
+        assert!(slow > fast * 3.0);
+        assert_eq!(fast, block_hardness(dirt as i64) * 1.5 / tool_dig_speed(&held, dirt as i64));
+    }
+
+    #[test]
+    fn unobstructed_player_box_uses_live_pose_dimensions() {
+        crate::test_support::require_vanilla_data();
+        let _guard = crate::world_guard();
+        let Some(reg) = breg() else { return };
+        let eid = 9_871_003;
+        let (me, _peer) = crate::effect_tests::client_pair_with_eid(eid);
+        let dim = DimId::Overworld;
+        let (x, y, z) = (0.5, 200.0, 0.5);
+        *me.pos.lock().unwrap_or_else(|e| e.into_inner()) = (x, y, z, 0.0, 0.0, true);
+        let height = |b: EntityAabb| b.max_y - b.min_y;
+        let width = |b: EntityAabb| b.max_x - b.min_x;
+        let standing = player_obstruction_box(&me, dim, x, y, z);
+        assert!((height(standing) - 1.8).abs() < 1e-6 && (width(standing) - 0.6).abs() < 1e-6);
+        *me.sneaking.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        assert!((height(player_obstruction_box(&me, dim, x, y, z)) - 1.5).abs() < 1e-6);
+        *me.sneaking.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        *me.fall_fly.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        assert!((height(player_obstruction_box(&me, dim, x, y, z)) - 0.6).abs() < 1e-6);
+        *me.fall_fly.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        *me.sleeping.lock().unwrap_or_else(|e| e.into_inner()) = Some(Sleeping {
+            bed: (0, 200, 0),
+            ticks: 0,
+            last_hurt: 0.0,
+            had_bed: true,
+        });
+        let sleep = player_obstruction_box(&me, dim, x, y, z);
+        assert!((height(sleep) - 0.2).abs() < 1e-6 && (width(sleep) - 0.2).abs() < 1e-6);
+        *me.sleeping.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let top_slab = reg.with_prop(reg.state_of("minecraft:oak_slab", None), "type", "top");
+        let old_slab = block_at_dim(dim, 0, 201, 0);
+        set_block_dim(dim, 0, 201, 0, top_slab);
+        assert!((height(player_obstruction_box(&me, dim, x, y, z)) - 1.5).abs() < 1e-6);
+        set_block_dim(dim, 0, 201, 0, old_slab);
+    }
+
+    #[test]
+    fn replaceable_block_excludes_same_item_placement() {
+        crate::test_support::require_vanilla_data();
+        let _guard = crate::world_guard();
+        let Some(reg) = breg() else { return };
+        let grass_state = reg.state_of("minecraft:short_grass", None);
+        assert!(reg.is_replaceable(grass_state));
+        assert!(!block_replaceable_by_item_name(reg, grass_state, "short_grass"));
+        assert!(block_replaceable_by_item_name(reg, grass_state, "stone"));
+        let grass_item = name_to_item("short_grass").unwrap();
+        let stone_item = name_to_item("stone").unwrap();
+        assert!(!block_replaceable_by_item(reg, grass_state, grass_item));
+        assert!(block_replaceable_by_item(reg, grass_state, stone_item));
+        assert!(block_replaceable_by_item(reg, grass_state, 0));
+        let wire = reg.state_of("minecraft:redstone_wire", None);
+        assert!(block_item_name_matches_state(reg, wire, "redstone"));
+        assert!(!block_item_name_matches_state(reg, wire, "stone"));
+        assert!(block_replaceable_by_item(reg, reg.state_of("minecraft:air", None), stone_item));
+    }
+}

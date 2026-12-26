@@ -778,11 +778,7 @@ fn dig_seconds(block: i64, held: &Stack) -> Option<f32> {
         return Some(0.0);
     }
     let speed = tool_dig_speed(held, block);
-    let can = if let (Some(tool), Some(reg)) = (tool_component_for(held), breg()) {
-        tool_component_correct(&tool, block as u32, reg)
-    } else {
-        can_harvest(block, held.0)
-    };
+    let can = player_has_correct_tool_for_drops(block, held);
     Some(h * if can { 1.5 } else { 5.0 } / speed)
 }
 
@@ -19225,17 +19221,22 @@ fn quick_move_chest(
 // drag-paint one slot: place `per` items of the cursor stack into the
 // resolved window slot (merging if compatible), then resync
 fn paint_stack_into_slot(slot: &mut Stack, cur: &mut Stack, per: u8) -> bool {
-    if !(slot.1 == 0 || (slot.0 == cur.0 && slot.2 == cur.2))
-        || i64::from(slot.1) + i64::from(per) > item_stack_max(cur.0, &cur.2)
-    {
+    if !(slot.1 == 0 || (slot.0 == cur.0 && slot.2 == cur.2)) {
         return false;
     }
-    if slot.1 == 0 {
-        *slot = (cur.0, per, cur.2.clone());
-    } else {
-        slot.1 += per;
+    let cap = VANILLA_SLOT_MAX.min(stack_max_of(cur));
+    let have = i64::from(slot.1);
+    let add = i64::from(per).min(cap - have);
+    if add <= 0 {
+        return false;
     }
-    cur.1 -= per;
+    let add = add as u8;
+    if slot.1 == 0 {
+        *slot = (cur.0, add, cur.2.clone());
+    } else {
+        slot.1 += add;
+    }
+    cur.1 -= add;
     true
 }
 
@@ -19300,8 +19301,9 @@ fn paint_slot(me: &Client, wsl: i16, per: u8, cur: &mut Stack) {
             }
         }
     } else {
-        // inventory window: paintable slots are 9-44 (inv keys) + craft 1-4
-        if (9..=44).contains(&wsl) {
+        // inventory window: storage/offhand (inv keys) + matching armor + craft 1-4
+        if (9..=44).contains(&wsl) || wsl == 45
+            || ((5..=8).contains(&wsl) && armor_slot_for(cur.0) == wsl) {
             let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
             let st = inv.entry(wsl).or_insert((0, 0, Vec::new()));
             if paint_stack_into_slot(st, cur, per) {
@@ -19315,9 +19317,6 @@ fn paint_slot(me: &Client, wsl: i16, per: u8, cur: &mut Stack) {
             }
         }
     }
-}
-fn dr_btn_right(btn: i32) -> bool {
-    btn >= 4
 }
 fn send_chest_slot(me: &Client, wslot: i16, st: &Stack) {
     let norm = if st.1 > 0 {
@@ -21132,6 +21131,7 @@ struct LiveMenuSession {
     /// per-slot `0x15` (`ClientboundContainerSetSlotPacket`) deltas on
     /// `broadcastChanges` (rename, menu button click, brewing/crafter ticks).
     sent_container: Vec<Stack>,
+    quickcraft: QuickCraftState,
 }
 
 struct LiveMenuConnection {
@@ -21515,6 +21515,7 @@ fn open_live_menu(c: &Client, anchor: Option<DimBlockPos>, menu: LiveMenu) {
         anchor,
         menu,
         sent_container: Vec::new(),
+        quickcraft: QuickCraftState::default(),
     });
     refresh_live_enchanting(&connection, session);
     let (kind, title) = session.menu.screen();
@@ -22418,7 +22419,9 @@ fn live_enchant_button(c: &Client, window: i32, button: i32) {
         return;
     }
     let mut enchanted = false;
+    let mut enchanting_anchor = None;
     if let LiveMenu::Enchanting(menu) = &mut session.menu {
+        enchanting_anchor = session.anchor;
         let creative = *c.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1;
         let mut seed = connection.enchantment_seed.lock().unwrap_or_else(|e| e.into_inner());
         let mut rng = generation_math::Lcg::new(i64::from(*seed) as u64);
@@ -22441,6 +22444,9 @@ fn live_enchant_button(c: &Client, window: i32, button: i32) {
         // `Stats.ENCHANT_ITEM` counter and the `enchanted_item` trigger.
         stat_increment_custom(c, "minecraft:enchant_item", 1);
         adv_event(&c.name, "enchanted_item", None);
+        if let Some((dim, x, y, z)) = enchanting_anchor {
+            emit_enchant_table_use(dim, x, y, z);
+        }
     }
 }
 
@@ -22597,8 +22603,7 @@ impl ClickType {
     /// The button guards `doClick` puts on each click type: the primary and
     /// secondary arms accept 0 or 1, `SWAP` reads the button as a hotbar index
     /// or as the offhand slot (40), and `CLONE` ignores it. `QUICK_CRAFT`
-    /// buttons are drag headers owned by the drag path, so they never reach a
-    /// slot click here.
+    /// accepts the three drag-type headers: 0..2/4..6/8..10.
     fn button_allowed(self, button: i8) -> bool {
         match self {
             Self::Pickup | Self::QuickMove => matches!(button, 0 | 1),
@@ -22608,7 +22613,7 @@ impl ClickType {
             Self::Throw | Self::PickupAll => true,
             Self::Swap => (0..9).contains(&button) || button == 40,
             Self::Clone => true,
-            Self::QuickCraft => false,
+            Self::QuickCraft => matches!(button, 0..=2 | 4..=6 | 8..=10),
         }
     }
 }
@@ -22900,10 +22905,9 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
     let mut cursor = c.cursor.lock().unwrap_or_else(|e| e.into_inner());
     let mut offer_changed = false;
     let mut wear_anvil = false;
+    let mut anvil_used = false;
     let mut brewing_changed = false;
     let mut crafter_changed = false;
-    let mut grind_xp = 0i64;
-    let mut carto_state = None;
     let mut container_changed = false;
     let mut horse_armor_sync: Option<(i32, Stack)> = None;
     // `ResultSlot.checkTakeAchievements` bookkeeping: every result slot a click
@@ -22914,157 +22918,47 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
     let mut container_takes: Vec<Stack> = Vec::new();
     let mut brewed_take = false;
 
-    // `SWAP`, `CLONE`, `THROW` and `PICKUP_ALL` never reach the region chain
-    // below: that chain is `PICKUP`/`QUICK_MOVE`'s take-and-place path, whose
-    // menu-specific plumbing (result slots, brewing stands, crafters) these
-    // one-slot click types must not disturb. The arms cover the player inventory
-    // and the menus whose slots `input_slots` exposes, so a result slot or a
-    // store-backed slot stays on the existing pickup/quick-move rules.
-    if matches!(click, ClickType::Swap | ClickType::Clone | ClickType::Throw) {
+    if click == ClickType::QuickCraft {
+        let stonecut_before = match &session.menu { LiveMenu::Stonecutter(menu) => Some(menu.input.0), _ => None };
+        let fx = live_quick_craft(c, session, &mut inventory, &mut cursor, slot, button, slots, output_slot);
+        if let (LiveMenu::Stonecutter(menu), Some(before)) = (&mut session.menu, stonecut_before) {
+            if menu.input.0 != before { menu.selected_recipe = None; }
+        }
+        offer_changed |= fx.offer;
+        wear_anvil |= fx.wear_anvil;
+        anvil_used |= fx.anvil_used;
+        crafted_takes.extend(fx.crafted);
+        brewing_changed |= fx.brewing;
+        crafter_changed |= fx.crafter;
+        container_changed |= fx.container;
+        if fx.horse.is_some() { horse_armor_sync = fx.horse; }
+    } else if matches!(click, ClickType::Swap | ClickType::Clone | ClickType::Throw) {
         let creative = *c.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1;
         let selected = *c.held.lock().unwrap_or_else(|e| e.into_inner());
         let mut drop_item = |stack: Stack| throw_from_player(c, stack);
-        // `limit` only matters for `SWAP`: `CLONE` sizes the copy from the item
-        // itself and `THROW` only reads the button.
-        if (slots..slots + 36).contains(&slot) {
-            let inv_slot = slot - slots + 9;
-            let mut target = inventory.get(&inv_slot).cloned().unwrap_or_default();
-            let source = inventory
-                .get(&swap_source_slot(button).unwrap_or(-1))
-                .cloned()
-                .unwrap_or_default();
-            let limit = stack_max_of(&source) as u8;
-            let changed = live_slot_click(
-                &mut target,
-                &mut cursor,
-                &mut inventory,
-                click,
-                button,
-                limit,
-                creative,
-                selected,
-                &mut drop_item,
-            );
-            // A `SWAP` whose button names the clicked slot is vanilla's no-op,
-            // and it is the one arm that also stores into the map entry the
-            // clone came from, so a write-back would undo it.
-            let self_swap = click == ClickType::Swap && swap_source_slot(button) == Some(inv_slot);
-            if changed && !self_swap {
-                if target.1 == 0 {
-                    inventory.remove(&inv_slot);
-                } else {
-                    inventory.insert(inv_slot, target);
-                }
-            }
-        } else if (0..slots).contains(&slot) {
-            let source = inventory
-                .get(&swap_source_slot(button).unwrap_or(-1))
-                .cloned()
-                .unwrap_or_default();
-            if let LiveMenu::Container(menu) = session.menu {
-                // `SWAP`/`CLONE`/`THROW` on a container slot: mutate atomically
-                // under a single `chests()` lock so concurrent viewers cannot
-                // clone items, deferring any world-item throw until after unlock.
-                let Some((dim, x, y, z)) = session.anchor else { return };
-                let limit = stack_max_of(&source) as u8;
-                let mut thrown: Vec<Stack> = Vec::new();
-                let Some(updated) = container_menu_with_slots_mut(dim, (x, y, z), menu, |stacks| {
-                    let Some(target) = stacks.get_mut(slot as usize) else {
-                        return false;
-                    };
-                    let mut defer_drop = |stack: Stack| thrown.push(stack);
-                    live_slot_click(
-                        target,
-                        &mut cursor,
-                        &mut inventory,
-                        click,
-                        button,
-                        limit,
-                        creative,
-                        selected,
-                        &mut defer_drop,
-                    );
-                    true
-                }) else {
-                    return;
-                };
-                for stack in thrown {
-                    drop_item(stack);
-                }
-                if !updated {
-                    return;
-                }
-                container_changed = true;
-            } else {
-                let index = slot as usize;
-                let limit = live_input_limit(&session.menu, index, &source);
-                let mut inputs = session.menu.input_slots();
-                if let Some(target) = inputs.get_mut(index) {
-                    live_slot_click(
-                        target,
-                        &mut cursor,
-                        &mut inventory,
-                        click,
-                        button,
-                        limit,
-                        creative,
-                        selected,
-                        &mut drop_item,
-                    );
-                }
-            }
-        }
-    } else if click == ClickType::PickupAll && !matches!(session.menu, LiveMenu::Merchant(..)) {
-        // Vanilla only gathers when the clicked slot is empty or unpickable;
-        // every slot reachable here is pickable, so an occupied click is a no-op.
-        // `MerchantMenu.canTakeItemForPickAll` returns false, so a trade window
-        // never gathers at all, and a result slot is outside `input_slots` here —
-        // it would only be reachable through `Slot.onTake`, which this path does
-        // not run.
-        if (slots..slots + 36).contains(&slot) {
-            let inv_slot = slot - slots + 9;
-            if inventory.get(&inv_slot).is_none_or(|st| st.1 == 0) {
-                let mut inputs = session.menu.input_slots();
-                pickup_all_into_cursor(&mut inputs, &mut inventory, &mut cursor, button);
-            }
-        } else if (0..slots).contains(&slot) {
-            if let LiveMenu::Container(menu) = session.menu {
-                let Some((dim, x, y, z)) = session.anchor else { return };
-                let Some(gathered) = container_menu_with_slots_mut(dim, (x, y, z), menu, |stacks| {
-                    if stacks.get(slot as usize).is_none_or(|st| st.1 == 0) {
-                        let mut targets: Vec<&mut Stack> = stacks.iter_mut().collect();
-                        pickup_all_into_cursor(&mut targets, &mut inventory, &mut cursor, button);
-                        true
-                    } else {
-                        false
-                    }
-                }) else {
-                    return;
-                };
-                if gathered {
-                    container_changed = true;
-                }
-            } else {
-                let index = slot as usize;
-                let clicked_empty = session
-                    .menu
-                    .input_slots()
-                    .get(index)
-                    .is_none_or(|st| st.1 == 0);
-                if clicked_empty {
-                    let mut inputs = session.menu.input_slots();
-                    pickup_all_into_cursor(&mut inputs, &mut inventory, &mut cursor, button);
-                }
-            }
-        }
+        let fx = live_swap_clone_throw(c, session, slots, output_slot, &mut inventory, &mut cursor, slot, click, button, creative, selected, &mut drop_item);
+        offer_changed |= fx.offer;
+        wear_anvil |= fx.wear_anvil;
+        anvil_used |= fx.anvil_used;
+        crafted_takes.extend(fx.crafted);
+        brewing_changed |= fx.brewing;
+        crafter_changed |= fx.crafter;
+        container_changed |= fx.container;
+        if fx.horse.is_some() { horse_armor_sync = fx.horse; }
+    } else if click == ClickType::PickupAll {
+        let fx = live_pickup_all_live(c, session, slots, output_slot, &mut inventory, &mut cursor, slot, button);
+        offer_changed |= fx.offer;
+        wear_anvil |= fx.wear_anvil;
+        anvil_used |= fx.anvil_used;
+        crafted_takes.extend(fx.crafted);
+        brewing_changed |= fx.brewing;
+        crafter_changed |= fx.crafter;
+        container_changed |= fx.container;
+        if fx.horse.is_some() { horse_armor_sync = fx.horse; }
     } else if pick_or_move && slot == output_slot && slot >= 0 {
         let mut quick_move_inventory = None;
         let mut receive = |result: &Stack| {
             if click == ClickType::QuickMove {
-                // Vanilla's result-slot arm is `moveItemStackTo(stack, 3, 39,
-                // true)`: a reversed scan of the thirty-six player slots, hotbar
-                // first and offhand excluded. The trial clone only replaces the
-                // inventory once the menu's own take of the result succeeds.
                 let mut trial = inventory.clone();
                 let mut remainder = result.clone();
                 if move_item_stack_to(&mut trial, &mut remainder, LIVE_PLAYER_SLOTS, true) {
@@ -23078,174 +22972,18 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
                     && cursor.2 == result.2
                     && i64::from(cursor.1) + i64::from(result.1) <= stack_max_of(result))
         };
-        let result = match &mut session.menu {
-            LiveMenu::Anvil(menu) => {
-                let name = anvil_hover_name(&menu.left);
-                let creative = *c.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1;
-                let mut output = None;
-                let _ = send_player_xp(c, |xp| {
-                    if let Some(result) = menu.take_result(&name, xp, creative, receive, || {
-                        // Use 24 random bits so the sample fits in f32's [0, 1).
-                        Some((world_rng::next_u64() >> 40) as f32 / 16_777_216.0)
-                    }) {
-                        wear_anvil = result.damage_anvil;
-                        crafted_takes.push(result.output.clone());
-                        output = Some(result.output);
-                    }
-                    Ok(())
-                });
-                output
-            }
-            LiveMenu::Smithing(menu) => {
-                let taken = live_smithing_take(menu, receive);
-                crafted_takes.extend(taken.clone());
-                taken
-            }
-            LiveMenu::Stonecutter(menu) => {
-                if click == ClickType::QuickMove {
-                    // Vanilla `AbstractContainerMenu.doClick` QUICK_MOVE loop:
-                    // keep crafting while input remains and the player
-                    // inventory can accept the full recipe output.
-                    let mut trial = inventory.clone();
-                    let mut crafted = None;
-                    while menu.input.1 > 0 {
-                        let result = live_stonecutter_result(menu);
-                        if result.1 == 0 {
-                            break;
-                        }
-                        let mut next_trial = trial.clone();
-                        let mut remainder = result.clone();
-                        if !move_item_stack_to(&mut next_trial, &mut remainder, LIVE_PLAYER_SLOTS, true)
-                            || remainder.1 != 0
-                        {
-                            break;
-                        }
-                        let Some(taken) = live_stonecutter_take(menu) else {
-                            break;
-                        };
-                        trial = next_trial;
-                        // Every iteration is one `onTake`, so each taken stack
-                        // owes its own counter and unlock.
-                        crafted_takes.push(taken.clone());
-                        crafted = Some(taken);
-                    }
-                    if crafted.is_some() {
-                        quick_move_inventory = Some(trial);
-                    }
-                    crafted
-                } else {
-                    let result = live_stonecutter_result(menu);
-                    if result.1 != 0 && receive(&result) {
-                        let taken = live_stonecutter_take(menu);
-                        crafted_takes.extend(taken.clone());
-                        taken
-                    } else {
-                        None
-                    }
-                }
-            }
-            LiveMenu::Grindstone(menu) => menu.compute().and_then(|(result, _)| {
-                if !receive(&result) {
-                    return None;
-                }
-                // Deterministic [0, 1) roll of vanilla getExperienceAmount's
-                // nextInt(j) draw.
-                let roll = (world_rng::next_u64() >> 11) as f64 / 9007199254740992.0;
-                menu.take_result(roll).map(|(output, xp)| {
-                    grind_xp = xp;
-                    crafted_takes.push(output.clone());
-                    output
-                })
-            }),
-            LiveMenu::Loom(menu) => {
-                let result = live_loom_result(menu);
-                if result.1 != 0 && receive(&result) {
-                    menu.take_result().map(|(mut output, layers)| {
-                        comp_set(
-                            &mut output.2,
-                            COMP_BANNER_PATTERNS,
-                            live_banner_patterns_data(&layers),
-                        );
-                        crafted_takes.push(output.clone());
-                        output
-                    })
-                } else {
-                    None
-                }
-            }
-            LiveMenu::Cartography(menu) => {
-                menu.map_state = live_map_state_existing(&menu.map);
-                menu.preview().and_then(|(result, _)| {
-                    if !receive(&result) {
-                        return None;
-                    }
-                    let new_map_id = if item_to_name(menu.addition.0) == Some("paper") {
-                        live_next_map_id()
-                    } else {
-                        -1
-                    };
-                    menu.take_result(new_map_id).map(|(output, state)| {
-                        carto_state = Some(state);
-                        crafted_takes.push(output.clone());
-                        output
-                    })
-                })
-            }
-            LiveMenu::Merchant(id, menu) => {
-                let mut traders = live_wandering_traders().lock().unwrap_or_else(|e| e.into_inner());
-                let items = MerchantItems(&merchant_item_comps);
-                let result = if let Some(trader) = traders.get_mut(id) {
-                    menu.active_offer(&trader.offers, &items).and_then(|index| {
-                        let offer = &mut trader.offers[index];
-                        if trader.customer != Some(c.uuid) || !receive(&offer.result) {
-                            return None;
-                        }
-                        offer.take(&mut menu.payments, &items).ok()?;
-                        Some(offer.result.clone())
-                    })
-                } else {
-                    drop(traders);
-                    let mut villagers = live_villagers().lock().unwrap_or_else(|e| e.into_inner());
-                    villagers.get_mut(id).and_then(|villager| {
-                        let index = menu.active_offer(&villager.offers, &items)?;
-                        receive(&villager.offers[index].result).then_some(())?;
-                        villager.trade(c.uuid, menu, &items).map(|trade| trade.result)
-                    })
-                };
-                offer_changed = result.is_some();
-                result
-            }
-            _ => None,
-        };
-        if let Some(mut result) = result {
-            if let Some(updated) = quick_move_inventory {
-                *inventory = updated;
-            } else {
-                result.1 += cursor.1;
-                *cursor = result;
-            }
-            // Vanilla `GrindstoneMenu` spawns an experience orb at the
-            // grindstone center (`ExperienceOrb.award`); a cartography
-            // zoom/clone/lock registers the map state under the id the result
-            // stack now carries.
-            if grind_xp > 0 {
-                let (dim, x, y, z) = if let Some((dim, bx, by, bz)) = session.anchor {
-                    (
-                        dim,
-                        f64::from(bx) + 0.5,
-                        f64::from(by) + 0.5,
-                        f64::from(bz) + 0.5,
-                    )
-                } else {
-                    let (dim, px, py, pz, ..) = client_dim_pos(c);
-                    (dim, px, py, pz)
-                };
-                xp_spawn_dim(dim, x, y, z, grind_xp.min(i64::from(i16::MAX)) as i16);
-            }
-            if let Some(state) = carto_state {
-                live_map_states().lock().unwrap_or_else(|e| e.into_inner()).insert(state.map_id, state);
-            }
+        let take = live_take_result_raw(c, session, &inventory, click == ClickType::QuickMove, &mut receive);
+        offer_changed |= take.offer;
+        wear_anvil |= take.wear_anvil;
+        anvil_used |= take.anvil_used;
+        crafted_takes.extend(take.crafted.iter().cloned());
+        if let Some(updated) = take.inventory.or(quick_move_inventory) {
+            *inventory = updated;
+        } else if let Some(mut result) = take.output {
+            result.1 += cursor.1;
+            *cursor = result;
         }
+        apply_live_result_world(c, session, take.grind_xp, take.carto_state.as_ref());
     } else if (0..slots).contains(&slot) {
         if let LiveMenu::Brewing = session.menu {
             let Some(anchor) = session.anchor else {
@@ -23422,6 +23160,8 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
         if click == ClickType::Pickup {
             click_slot(&mut inventory, &mut cursor, inv_slot, button);
         } else if let Some(mut source) = inventory.remove(&inv_slot) {
+            let source_before = source.clone();
+            let try_inputs = live_quick_move_try_inputs(&session.menu);
             if let LiveMenu::Brewing = session.menu {
                 let Some(anchor) = session.anchor else {
                     return;
@@ -23495,7 +23235,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
                     consume_menu_stack(&mut source, 1);
                     horse_armor_sync = Some((entity_id, equipped));
                 }
-            } else if !matches!(session.menu, LiveMenu::Merchant(..)) {
+            } else if try_inputs && !matches!(session.menu, LiveMenu::Merchant(..)) {
                 // Lapis belongs in the second slot, even when the first is empty.
                 let first = usize::from(
                     matches!(session.menu, LiveMenu::Enchanting(_))
@@ -23517,7 +23257,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
             // to the main inventory (`3, 30`). The menu-input push above runs
             // first, so the existing slot rules keep priority and only what is
             // still left reaches the sibling half.
-            if source.1 != 0 {
+            if source.1 != 0 && live_quick_move_fallback(&session.menu, &source_before, try_inputs) {
                 let range = if LIVE_HOTBAR_SLOTS.contains(&inv_slot) {
                     LIVE_MAIN_SLOTS
                 } else {
@@ -23549,7 +23289,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
 
     drop(cursor);
     drop(inventory);
-    if (0..2).contains(&slot) || click == ClickType::QuickMove {
+    if (0..2).contains(&slot) || matches!(click, ClickType::QuickMove | ClickType::QuickCraft) {
         refresh_live_enchanting(&connection, session);
     }
     sync_live_menu(c, session, offer_changed);
@@ -23580,9 +23320,9 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
     if let Some((eid, stack)) = horse_armor_sync {
         broadcast_seen(eid, move |_| (0x5b, wolf_body_armor_packet(eid, &stack)));
     }
-    if wear_anvil {
+    if anvil_used {
         if let Some((dim, x, y, z)) = anchor {
-            wear_live_anvil(dim, x, y, z);
+            emit_live_anvil_take_event(dim, x, y, z, wear_anvil);
         }
     }
     if brewing_changed {
@@ -23628,14 +23368,14 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
     }
 }
 
-fn wear_live_anvil(dim: DimId, x: i32, y: i32, z: i32) {
-    let Some(reg) = breg() else { return };
+fn wear_live_anvil(dim: DimId, x: i32, y: i32, z: i32) -> bool {
+    let Some(reg) = breg() else { return false };
     let state = block_at_dim(dim, x, y, z);
     let next = match reg.name_of(state) {
         "minecraft:anvil" => "minecraft:chipped_anvil",
         "minecraft:chipped_anvil" => "minecraft:damaged_anvil",
         "minecraft:damaged_anvil" => "minecraft:air",
-        _ => return,
+        _ => return false,
     };
     let mut updated = reg.state_of(next, None);
     if let Some(facing) = reg.get_prop(state, "facing") {
@@ -23643,7 +23383,9 @@ fn wear_live_anvil(dim: DimId, x: i32, y: i32, z: i32) {
     }
     if set_block_if_dim(dim, x, y, z, updated, Some(state)) {
         note_block_update_dim(dim, x, y, z, updated);
+        return next == "minecraft:air";
     }
+    false
 }
 
 fn live_menu_valid(c: &Client, session: &LiveMenuSession) -> bool {
@@ -36190,6 +35932,7 @@ mod jukebox_song_table_and_potion_anvil_wiring_tests {
                 rename: rename.map(str::to_owned),
             }),
             sent_container: Vec::new(),
+            quickcraft: QuickCraftState::default(),
         }
     }
 
@@ -36669,6 +36412,7 @@ mod jukebox_song_table_and_potion_anvil_wiring_tests {
             anchor: None,
             menu: LiveMenu::Enchanting(menu),
             sent_container: Vec::new(),
+            quickcraft: QuickCraftState::default(),
         };
         sync_live_menu(&client, &mut session, false);
         // Drain the initial full-state 0x13 + 0x14 snapshot (last enchanting prop is 9).
@@ -39447,10 +39191,15 @@ mod a3_click_type_parity_tests {
         assert!(ClickType::Swap.button_allowed(40));
         assert!(!ClickType::Swap.button_allowed(9));
         assert!(!ClickType::Swap.button_allowed(39));
-        // `CLONE` never reads the button; drag headers never reach a slot click.
+        // `CLONE` never reads the button; QUICK_CRAFT takes the nine headers.
         assert!(ClickType::Clone.button_allowed(0));
         assert!(ClickType::Clone.button_allowed(5));
-        assert!(!ClickType::QuickCraft.button_allowed(0));
+        for button in [0, 1, 2, 4, 5, 6, 8, 9, 10] {
+            assert!(ClickType::QuickCraft.button_allowed(button));
+        }
+        for button in [3, 7, 11, -1] {
+            assert!(!ClickType::QuickCraft.button_allowed(button));
+        }
     }
 
     #[test]
@@ -42507,5 +42256,249 @@ mod w12_enchant_beacon_parity_tests {
             .remove(&chest_key);
         set_block_dim(dim, cx, cy, cz, 0);
         set_block_dim(dim, cx + 1, cy, cz, 0);
+    }
+}
+
+/// Entity metadata for `Entity.DATA_POSE` (index 6, `Pose`) plus
+/// `LivingEntity.DATA_SLEEPING_POS_ID` (index 14, `OptionalBlockPos`). Vanilla
+/// broadcasts the full entity data on pose changes; for parity of the sleep
+/// animation these two entries suffice.
+///
+/// The bed row is `OptionalBlockPos`: the presence flag, then the packed
+/// position. A `SnifferState` VarInt there reads every following byte of the
+/// body at the wrong offset and the 1.21.1 client throws.
+fn sleep_meta_pkt(eid: i32, sleeping: bool, bed: (i32, i32, i32)) -> Vec<u8> {
+    encode_set_entity_data_checked(
+        eid,
+        &[
+            MetaEntry::new(
+                META_INDEX_POSE,
+                MetaValue::Pose(if sleeping { POSE_SLEEPING } else { POSE_STANDING }),
+            ),
+            MetaEntry::new(
+                META_INDEX_SLEEPING_POS,
+                MetaValue::OptionalBlockPos(sleeping.then_some(bed)),
+            ),
+        ],
+    )
+}
+fn broadcast_sleep_pose(me: &Client, sleeping: bool, bed: (i32, i32, i32)) {
+    let pkt = sleep_meta_pkt(me.eid, sleeping, bed);
+    broadcast_seen_packet(me.eid, 0x58, &pkt);
+    // A player normally does not track their own entity in `seen`, but the
+    // vanilla client still needs its own pose/optional-bed metadata to show
+    // the sleeping pose and the Leave Bed button.
+    if let Ok(mut sock) = me.sock.lock() {
+        let _ = send_packet(&mut sock, 0x58, pkt);
+    }
+}
+/// Toggle the `occupied` block-state property on both halves of a bed and
+/// broadcast the block update to dimension trackers.
+fn set_bed_occupied(dim: DimId, bed: (i32, i32, i32), occupied: bool) {
+    let Some(reg) = block_registry::breg() else {
+        return;
+    };
+    let state = block_at_dim(dim, bed.0, bed.1, bed.2);
+    if !is_bed_state(state) {
+        return;
+    }
+    let val = if occupied { "true" } else { "false" };
+    if let (Some(part), Some(facing)) = (
+        reg.get_prop(state, "part"),
+        reg.get_prop(state, "facing"),
+    ) {
+        if let Some((head, foot)) = bed_head_and_foot(bed.0, bed.1, bed.2, &part, &facing) {
+            for (bx, by, bz) in [head, foot] {
+                let st = block_at_dim(dim, bx, by, bz);
+                if is_bed_state(st) {
+                    let nst = reg.with_prop(st, "occupied", val);
+                    if nst != st {
+                        set_block_dim(dim, bx, by, bz, nst);
+                        note_block_update_dim(dim, bx, by, bz, nst);
+                    }
+                }
+            }
+            return;
+        }
+    }
+    let nst = reg.with_prop(state, "occupied", val);
+    if nst != state {
+        set_block_dim(dim, bed.0, bed.1, bed.2, nst);
+        note_block_update_dim(dim, bed.0, bed.1, bed.2, nst);
+    }
+}
+/// Protocol 767 S2C `0x03` Animate (`LEAVE_BED` = 2): notify observers and the
+/// waking player to leave the bed pose.
+fn broadcast_leave_bed_animate(me: &Client) {
+    let mut pkt = Vec::with_capacity(6);
+    write_varint(&mut pkt, i64::from(me.eid));
+    pkt.push(2u8); // LEAVE_BED
+    broadcast_seen_packet(me.eid, 0x03, &pkt);
+    if let Ok(mut sock) = me.sock.lock() {
+        let _ = send_packet(&mut sock, 0x03, pkt);
+    }
+}
+/// Wake the player if they are in a bed: clear the state, unmark bed occupancy,
+/// restore the pose, and broadcast `0x03` Animate (`LEAVE_BED`). Returns true
+/// when the player was sleeping.
+fn wake_if_sleeping(me: &Client) -> bool {
+    if let Some(state) = me.sleeping.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+        set_bed_occupied(dim, state.bed, false);
+        broadcast_sleep_pose(me, false, state.bed);
+        broadcast_leave_bed_animate(me);
+        true
+    } else {
+        false
+    }
+}
+/// Vanilla `ServerLevel.wakeUpAllPlayers` + `advanceWeatherCycle` on the night
+/// skip: jump to the next morning, clear rain/thunder and wake every sleeper.
+fn skip_night() {
+    if !megu_core::world_cycle::VanillaSleepState::can_sleep_through_nights(
+        gr_players_sleeping_percentage(),
+    ) {
+        return;
+    }
+    let daylight_cycle = gamerule_live_value("doDaylightCycle") != 0;
+    let weather_cycle = gamerule_live_value("doWeatherCycle") != 0;
+    // `ServerLevel`'s sleep skip is the next multiple of a full day, truncated
+    // the way Java's `nextDay - nextDay % 24000L` truncates — gated by
+    // `doDaylightCycle`.
+    let current = WORLD_TIME.load(Ordering::Relaxed);
+    let morning = if daylight_cycle {
+        let target = megu_core::world_cycle::VanillaSleepState::sleep_skip_target_time(
+            i64::try_from(current).unwrap_or(i64::MAX),
+        );
+        let next = u64::try_from(target).unwrap_or(current);
+        WORLD_TIME.store(next, Ordering::Relaxed);
+        next
+    } else {
+        current
+    };
+    // `RAINING`/`THUNDERING` count the remaining ticks of weather — cleared
+    // only when `doWeatherCycle` is enabled.
+    if weather_cycle {
+        RAINING.store(0, Ordering::Relaxed);
+        THUNDERING.store(0, Ordering::Relaxed);
+    }
+    let all_clients = client_snapshot();
+    let world_age = TICK_IDX.load(Ordering::Relaxed) as i64;
+    let mut tm = Vec::with_capacity(16);
+    tm.extend_from_slice(&world_age.to_be_bytes());
+    tm.extend_from_slice(&(morning as i64).to_be_bytes());
+    let mut end_rain = vec![2u8]; // END_RAINING
+    end_rain.extend_from_slice(&0f32.to_be_bytes());
+    let mut rain_level = vec![7u8]; // RAIN_LEVEL_CHANGE(0.0)
+    rain_level.extend_from_slice(&0f32.to_be_bytes());
+    let mut thunder_level = vec![8u8]; // THUNDER_LEVEL_CHANGE(0.0)
+    thunder_level.extend_from_slice(&0f32.to_be_bytes());
+    for c in &all_clients {
+        let is_overworld = *c.dim.lock().unwrap_or_else(|e| e.into_inner()) == DimId::Overworld;
+        if is_overworld {
+            if let Ok(mut w) = c.sock.lock() {
+                if daylight_cycle {
+                    let _ = send_packet(&mut w, 0x64, tm.clone());
+                }
+                if weather_cycle {
+                    let _ = send_packet(&mut w, 0x22, end_rain.clone());
+                    let _ = send_packet(&mut w, 0x22, rain_level.clone());
+                    let _ = send_packet(&mut w, 0x22, thunder_level.clone());
+                }
+            }
+        }
+        if wake_if_sleeping(c) {
+            let line = system_chat(&format!("{} slept through the night", c.name));
+            broadcast_packet(-1, 0x6c, &line);
+        }
+    }
+}
+/// The Overworld player counts `SleepStatus` reads: how many are lying down
+/// with their 100-tick timer elapsed, and how many the dimension holds. Sleeping
+/// outside the Overworld is not counted — vanilla's `SleepStatus` is per level,
+/// and the nether/end bed rules refuse a bed there in the first place.
+fn sleep_status_counts(
+    players: impl IntoIterator<Item = (DimId, bool, Option<u32>)>,
+) -> (u32, u32) {
+    players
+        .into_iter()
+        .filter(|(dim, spectator, _)| *dim == DimId::Overworld && !spectator)
+        .fold((0u32, 0u32), |(sleeping, active), (_, _, ticks)| {
+            (
+                sleeping + u32::from(ticks.is_some_and(|ticks| ticks >= 100)),
+                active + 1,
+            )
+        })
+}
+/// `SleepStatus.areEnoughSleeping` + `ServerLevel.canSleepThroughNights` for the
+/// counts [`sleep_status_counts`] returns: `playersSleepingPercentage` in
+/// `0..=100` needs `max(1, ceil(all * pct / 100))` sleepers, and anything above
+/// `100` can never be met, however many players are in bed.
+fn sleep_skip_allowed(sleeping: u32, all: u32, percentage: i32) -> bool {
+    use megu_core::world_cycle::VanillaSleepState;
+    VanillaSleepState::can_sleep_through_nights(percentage)
+        && VanillaSleepState::enough_players_sleeping(all, sleeping, percentage)
+}
+/// `ServerPlayer.startSleepInBed`'s night gate: `!Level.isDay()`, from the live
+/// day clock and the storm flags. The audited windows — `12542..=23459` clear,
+/// `12010..=23991` raining, any hour while thundering — come from the shared
+/// world-cycle rules rather than a literal here, so a bed refuses daylight at
+/// exactly the sky-darkening threshold the client renders.
+fn sleep_window_open() -> bool {
+    megu_core::world_cycle::VanillaSleepState::is_sleep_time(
+        i64::try_from(WORLD_TIME.load(Ordering::Relaxed)).unwrap_or(i64::MAX),
+        RAINING.load(Ordering::Relaxed) > 0,
+        THUNDERING.load(Ordering::Relaxed) > 0,
+    )
+}
+/// One server tick of sleep bookkeeping: wake on fresh damage, age every
+/// sleeper, then run vanilla's `SleepStatus.areEnoughSleeping` gate once at
+/// least one player has slept for 100 ticks.
+fn sleep_tick() {
+    let clients = client_snapshot();
+    let mut any_ready = false;
+    for c in &clients {
+        let dim = *c.dim.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sl = c.sleeping.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(mut state) = *sl else {
+            continue;
+        };
+        let last_hurt = *c.last_hurt.lock().unwrap_or_else(|e| e.into_inner());
+        let bed = state.bed;
+        let bed_broken = state.had_bed && !is_bed_state(block_at_dim(dim, bed.0, bed.1, bed.2));
+        if last_hurt > state.last_hurt || bed_broken {
+            *sl = None;
+            drop(sl);
+            if !bed_broken {
+                set_bed_occupied(dim, bed, false);
+            }
+            broadcast_sleep_pose(c, false, bed);
+            broadcast_leave_bed_animate(c);
+            continue;
+        }
+        state.ticks = state.ticks.saturating_add(1);
+        if state.ticks >= 100 {
+            any_ready = true;
+        }
+        *sl = Some(state);
+    }
+    if !any_ready {
+        return;
+    }
+    // Vanilla counts everyone in the Overworld (awake or asleep) in the
+    // denominator; `playersSleepingPercentage` > 100 can never be met.
+    let (sleeping, all) = sleep_status_counts(clients.iter().map(|c| {
+        let dim = *c.dim.lock().unwrap_or_else(|e| e.into_inner());
+        let spectator = c.is_spectator();
+        let ticks = c.sleeping.lock().unwrap_or_else(|e| e.into_inner()).map(|s| s.ticks);
+        (dim, spectator, ticks)
+    }));
+    if all == 0 {
+        return;
+    }
+    // `0` means a single sleeper can skip the night once they are done lying
+    // down; `> 100` disables sleep-skipping entirely.
+    if sleep_skip_allowed(sleeping, all, gr_players_sleeping_percentage()) {
+        skip_night();
     }
 }

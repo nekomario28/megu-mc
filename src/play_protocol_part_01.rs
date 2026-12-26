@@ -1222,6 +1222,7 @@ fn open_horse_screen_for_entity(me: &Client, vehicle: i32) {
                 is_llama,
             },
             sent_container: vec![saddle.clone(), armor.clone()],
+            quickcraft: QuickCraftState::default(),
         });
     }
     let (_, payload) = encode_play_horse_screen_open(window_id, slots, vehicle);
