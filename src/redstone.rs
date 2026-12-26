@@ -2229,8 +2229,8 @@ fn rs_piston_apply(
             match rs_piston_resolve(world, pos, facing, false) {
                 Some(plan) => (plan, RsPistonRetract::Pull),
                 // `moveBlocks`' own resolve failed: vanilla ignores the
-                // `false` result — the base still contracts but no cell
-                // is written, least of all the head.
+                // `false` result — the base still contracts and only the
+                // prelude head clear writes a cell.
                 None => (RsPistonPlan::default(), RsPistonRetract::Ignored),
             }
         }
@@ -2362,8 +2362,8 @@ trait RedstoneUpdates: RedstoneWorld {
     /// `to_move` cells shift one step in the push direction as real
     /// `moving_piston` flight entities, and the piston head cell transitions.
     /// `retract` is the sticky arm's outcome — `Pull` moves `plan`'s cells,
-    /// `RemoveHead` runs vanilla `removeBlock(head)`, `Ignored` writes no
-    /// cell at all (a failed `moveBlocks(false)` resolve). `drop_pulled` is
+    /// `RemoveHead` runs vanilla `removeBlock(head)`, `Ignored` keeps the
+    /// plan untouched but still clears the prelude head. `drop_pulled` is
     /// the one-tick-pulse case where the pushed block stays where it landed
     /// (block-event action 2 on the wire). `now` is the game tick the move
     /// applies at — hosts stamp `moving_piston` flight markers with it.
@@ -2717,9 +2717,9 @@ mod redstone_sim_test_support {
             now: u64,
         ) -> bool {
             let push_dir = if extending { facing } else { facing.opposite() };
-            // `Ignored` is a failed `moveBlocks(false)` resolve: vanilla
-            // discards the result, so no cell — not even `to_destroy` —
-            // is touched. Every other arm vacates the head cell.
+            // The head cell always vacates first (`moveBlocks(false)` prelude),
+            // even on a failed resolve; to_destroy/to_move stay plan-owned.
+            self.write_block(pos.relative(facing), RsBlock::Air);
             if retract != RsPistonRetract::Ignored {
                 // Read the pre-move world first so a contiguous line cannot
                 // clobber itself: every target is collected before any
@@ -2735,11 +2735,6 @@ mod redstone_sim_test_support {
                 } else {
                     Vec::new()
                 };
-                // The head cell vacates either way: extension leaves
-                // `moving_piston` there, retraction removes it. The sim has
-                // no head state, so the cell reads as air — a real host
-                // writes `piston_head` here.
-                self.write_block(pos.relative(facing), RsBlock::Air);
                 for &cell in &plan.to_destroy {
                     self.write_block(cell, RsBlock::Air);
                 }

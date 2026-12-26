@@ -5514,25 +5514,6 @@ fn mob_melee_hurt_gate(mob: &Mob, amount: f32) -> Option<f32> {
 /// jar (blaze `cjm`, enderman `cjt`, snow golem `cgc`, strider `ckq`).
 const WATER_SENSITIVE_ETYPES: [i64; 4] = [8, 33, 96, 103];
 
-/// The column's sky height for the rain check. A column the generator has
-/// already built is read without waiting (`peek_cols_dim` never blocks); an
-/// unbuilt or contended one reports `None`, and the caller defers the rain
-/// half of the tick rather than stalling the tick thread on worldgen.
-fn live_sky_height(dim: DimId, bx: i32, bz: i32) -> Option<i32> {
-    if dim != DimId::Overworld {
-        return None;
-    }
-    if !worldgen::enabled() {
-        return Some(height_at_dim(dim, bx, bz));
-    }
-    match worldgen::peek_cols_dim(dim, bx >> 4, bz >> 4) {
-        worldgen::PeekCols::Ready(cols) => {
-            Some(cols.surface((bx & 15) as usize, (bz & 15) as usize))
-        }
-        _ => None,
-    }
-}
-
 /// `LivingEntity.tick`'s water-sensitivity tail, verified against the pinned
 /// 1.21.1 jar (class `bul`, method `m_`): once per tick, off the client and
 /// while `isSensitiveToWater() && isInWaterRainOrBubble()`, the entity takes
@@ -5549,7 +5530,6 @@ fn living_water_sensitivity_tick() {
     let Some(reg) = breg() else {
         return;
     };
-    let raining = RAINING.load(Ordering::Relaxed) != 0;
     // Take the positions under the mob lock and nothing else: the hazard reads
     // below touch block storage and generator state, which must not nest
     // inside it.
@@ -5566,8 +5546,8 @@ fn living_water_sensitivity_tick() {
     for (eid, etype, dim, x, y, z) in wet {
         let (bx, by, bz) = (x.floor() as i32, y.floor() as i32, z.floor() as i32);
         let in_water = reg.has_water(block_at_dim(dim, bx, by, bz));
-        let in_rain =
-            raining && live_sky_height(dim, bx, bz).is_some_and(|sky| by + 1 >= sky);
+        let height = entity_spec_by_id(etype).map_or(1.8, |spec| f64::from(spec.height));
+        let in_rain = live_entity_in_rain(dim, reg, x, y, z, height);
         let amount = ai_enderman_water_hazard_damage(in_water, in_rain);
         if amount <= 0.0 {
             continue;
@@ -6253,75 +6233,7 @@ fn arrow_strike_mob(a: &Arrow, m: &Mob, mob_dead: &mut Vec<(i32, i64, f64, f64, 
         );
     }
     if a.kind == 0 && !a.ret_comps.is_empty() && dh > 0.0 {
-        // `Arrow.doPostHurtEffects`: apply tipped-arrow `potion_contents`
-        // effects (full scale for instantaneous heal/harm, 1/8 duration for
-        // timed effects).
-        let synth_potion = (name_to_item("potion").unwrap_or(0), 1, a.ret_comps.clone());
-        if let Some(contents) = live_potion_contents(&synth_potion) {
-            let mut all_effects: Vec<CustomPotionEffect> = Vec::new();
-            if let Some(pkind) = contents.kind {
-                all_effects.extend_from_slice(potion_effect_specs(pkind));
-            }
-            all_effects.extend(contents.custom_effects.iter().cloned());
-            let facts = potion_facts();
-            for effect in &all_effects {
-                let Some(row) = usize::try_from(effect.effect)
-                    .ok()
-                    .and_then(|id| facts.mob_effects.get(id))
-                else {
-                    continue;
-                };
-                if row.is_instantenous {
-                    let is_harm = match row.name {
-                        "instant_damage" => true,
-                        "instant_health" => false,
-                        _ => continue,
-                    };
-                    let delta = effects::instant_effect_health_delta(
-                        is_harm,
-                        effect.amplifier,
-                        enchantment_targets_undead(m.etype),
-                        1.0,
-                    )
-                    .round();
-                    if delta > 0.0 {
-                        let max_hp = entity_spec_by_id(m.etype)
-                            .map(|spec| spec.max_health)
-                            .unwrap_or(20.0);
-                        let next_hp = {
-                            let mut hp = lk(&m.hp);
-                            *hp = (*hp + delta).min(max_hp);
-                            *hp
-                        };
-                        broadcast_mob_meta(m.eid, 9, MetaValue::Float(next_hp));
-                    } else if delta < 0.0 {
-                        let next_hp = {
-                            let mut hp = lk(&m.hp);
-                            *hp = (*hp + delta).max(0.0);
-                            *hp
-                        };
-                        broadcast_mob_meta(m.eid, 9, MetaValue::Float(next_hp));
-                        if next_hp <= 0.0 && !mob_dead.iter().any(|(id, ..)| *id == m.eid) {
-                            mob_dead.push((m.eid, m.etype, mx, my, mz));
-                        }
-                    }
-                } else {
-                    let dur_gt = (effect.duration / 8).max(1) as u64;
-                    if let Some(eff_id) = live_effect_id(row.name) {
-                        let mut ce = mob_effects()
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        let list = ce.entry(m.eid).or_default();
-                        list.retain(|e| e.id != eff_id);
-                        list.push(Eff {
-                            id: eff_id,
-                            amp: effect.amplifier,
-                            left: server_ticks(dur_gt) as i32,
-                        });
-                    }
-                }
-            }
-        }
+        apply_arrow_potion_effects_to_mob(a, m, mx, my, mz, dh, mob_dead);
     }
     if a.punch > 0 && (a.kind == 0 || a.kind == 2) {
         apply_arrow_punch(m, a.dx, a.dz, a.punch);
@@ -6395,6 +6307,11 @@ fn arrow_land_tridents(
 /// `Err(vel)` is `AbstractArrow.a(Lewz;)`'s deflect branch — the projectile
 /// survives with `vel` as its new delta movement.
 fn arrow_apply_hit(hit: ArrowHit) -> Result<(), [f64; 3]> {
+    let proj_comps: Comps = lk(arrows())
+        .iter()
+        .find(|a| a.eid == hit.arrow)
+        .map(|a| a.ret_comps.clone())
+        .unwrap_or_default();
     let ArrowHit {
         dim,
         victim: veid,
@@ -6443,6 +6360,11 @@ fn arrow_apply_hit(hit: ArrowHit) -> Result<(), [f64; 3]> {
     let Some(admg) = live_mod_entity_damage_pre(admg) else {
         return failed();
     };
+    let damage_type = if proj_kind == 1 { "trident" } else { "arrow" };
+    let admg = arrow_player_difficulty_damage(owner_eid, damage_type, admg, &cls);
+    if admg <= 0.0 {
+        return failed();
+    }
     // `isBlocking` (five active ticks) ANDs the evaluator's answer so a
     // lowered or still-raising shield blocks nothing.
     // Piercing arrows (`AbstractArrow.getPierceLevel() > 0`) bypass shields.
@@ -6473,13 +6395,13 @@ fn arrow_apply_hit(hit: ArrowHit) -> Result<(), [f64; 3]> {
         // false, so the projectile takes the deflect branch.
         return failed();
     };
-    let damage_type = if proj_kind == 1 { "trident" } else { "arrow" };
     let source = if owner_eid >= 0 {
         DamageSource::new(damage_type).with_cause(owner_eid)
     } else {
         DamageSource::new(damage_type)
     };
     let hh = player_hurt_apply(c, ad, &source, (ad > 0.0).then_some(ad));
+    apply_arrow_potion_effects_to_player(c, &proj_comps);
     let vname = c.name.clone();
     // Legacy skeleton shots carry a negative owner sentinel.
     let attacker = if owner_eid >= 0 {

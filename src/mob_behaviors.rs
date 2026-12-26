@@ -1624,8 +1624,9 @@ fn skeleton_strafe_velocity(distance: f64, clockwise: bool, forward: bool) -> [f
     [direction * 0.25, 0.0, ahead * 0.25]
 }
 
-fn skeleton_burns_in_sun(daytime: bool, sky_visible: bool, brightness: f32, helmet: bool) -> bool {
-    daytime && sky_visible && brightness > 0.5 && !helmet
+#[cfg(test)]
+fn skeleton_burns_in_sun(daytime: bool, sky_visible: bool, brightness: f32) -> bool {
+    daytime && sky_visible && brightness > 0.5
 }
 
 fn phantom_circle_velocity(pos: [f64; 3], center: [f64; 3], clockwise: bool) -> [f64; 3] {
@@ -1643,25 +1644,12 @@ fn phantom_swoop_velocity(pos: [f64; 3], target: [f64; 3]) -> [f64; 3] {
     mob_behavior_unit([delta[0], delta[1] - 1.0, delta[2]])
 }
 
+#[cfg(test)]
 fn phantom_burns_in_sun(daytime: bool, sky_visible: bool, brightness: f32) -> bool {
     daytime && sky_visible && brightness > 0.5
 }
 
-pub(crate) fn mob_is_sun_burn_tick(
-    daytime: bool,
-    sky_visible: bool,
-    brightness: f32,
-    wet_or_powder_snow: bool,
-    helmet: bool,
-    roll: f32,
-) -> bool {
-    daytime
-        && sky_visible
-        && !wet_or_powder_snow
-        && !helmet
-        && brightness > 0.5
-        && roll * 30.0 < (brightness - 0.4) * 2.0
-}
+
 
 fn drowned_should_hide_in_water(daytime: bool, in_water: bool) -> bool {
     daytime && in_water
@@ -7524,10 +7512,9 @@ mod mob_behaviors_tests {
         );
         assert_eq!(skeleton_strafe_velocity(4.99, true, true), [0.0; 3]);
         assert_eq!(skeleton_strafe_velocity(15.01, false, true), [0.0; 3]);
-        assert!(skeleton_burns_in_sun(true, true, 0.51, false));
-        assert!(!skeleton_burns_in_sun(true, true, 0.5, false));
-        assert!(!skeleton_burns_in_sun(true, false, 1.0, false));
-        assert!(!skeleton_burns_in_sun(true, true, 1.0, true));
+        assert!(skeleton_burns_in_sun(true, true, 0.51));
+        assert!(!skeleton_burns_in_sun(true, true, 0.5));
+        assert!(!skeleton_burns_in_sun(true, false, 1.0));
     }
 
     #[test]

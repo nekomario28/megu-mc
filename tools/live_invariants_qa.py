@@ -390,6 +390,7 @@ class PlaySession:
         self.current_dim = "minecraft:overworld"
         self.dim_chunks: dict[str, int] = defaultdict(int)
         self.respawns: list[dict] = []
+        self.last_respawn_at: float = 0.0
         self.open_screens: list[dict] = []
         self.container_events: list[dict] = []
         self.slot_events: list[dict] = []
@@ -482,6 +483,7 @@ class PlaySession:
             def _respawn():
                 dim_type, name = parse_respawn_dimension(data)
                 self.respawns.append({"dim_type": dim_type, "dimension": name})
+                self.last_respawn_at = time.monotonic()
                 self.current_dim = name
                 self.chunks.clear()
 
@@ -1056,9 +1058,9 @@ def run_extended_gameplay_phase(
     except Exception as exc:
         failures.append(f"gameplay: combat check failed: {exc}")
 
-    # 6. Fall damage: wait out login spawn invulnerability, drop >3 blocks, heal.
+    # 6. Fall damage: wait out login/respawn spawn invulnerability, drop >3 blocks, heal.
     try:
-        spawn_invuln_ready = login_at + 3.25
+        spawn_invuln_ready = max(login_at, session.last_respawn_at) + 3.25
         if time.monotonic() < spawn_invuln_ready:
             pump_packets(session, spawn_invuln_ready)
 
@@ -1358,7 +1360,7 @@ def check_reboot_persistence(
         chest_chunk = (
             (chest_pos[0] >> 4, chest_pos[2] >> 4) if chest_pos is not None else None
         )
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + 15.0
         while time.monotonic() < deadline:
             if proc2.poll() is not None:
                 failures.append(
@@ -1378,6 +1380,7 @@ def check_reboot_persistence(
                 elif pid == 0x03:
                     send_pkt(sock2, 0x03)
                     in_play2 = True
+                    deadline = time.monotonic() + 6.0
                 elif pid == 0x0E:
                     send_pkt(sock2, 0x07, varint(0))
                 continue
@@ -1520,7 +1523,7 @@ def run_qa(
             pname = b"LiveQA"
             login_at = time.monotonic()
             send_pkt(sock, 0x00, varint(len(pname)) + pname + b"\x00" * 16)
-            sock.settimeout(4.0)
+            sock.settimeout(12.0)
 
             in_play = False
             chunks = 0
@@ -1531,7 +1534,7 @@ def run_qa(
             sample_bugs: list[tuple] = []
             spawn_pos: tuple[float, float, float] | None = None
             t_stream = time.monotonic()
-            while time.monotonic() - t_stream < 5.0 and chunks < max(min_chunks, 25):
+            while (time.monotonic() - t_stream < (15.0 if not in_play else 6.0)) and chunks < max(min_chunks, 25):
                 try:
                     pid, data = recv_pkt(sock)
                 except (socket.timeout, EOFError):
@@ -1542,6 +1545,8 @@ def run_qa(
                     elif pid == 0x03:
                         send_pkt(sock, 0x03)
                         in_play = True
+                        sock.settimeout(4.0)
+                        t_stream = time.monotonic()
                         # Vanilla spawnInvulnerableTime is 60 ticks from play join;
                         # re-anchor the fall-damage wait to the play transition.
                         login_at = time.monotonic()

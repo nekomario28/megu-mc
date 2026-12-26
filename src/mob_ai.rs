@@ -1411,6 +1411,11 @@ pub(crate) struct GoalContext<'a> {
     pub nearest_player: Option<AiEntityPerception>,
     pub mate: Option<AiEntityPerception>,
     pub world: Option<&'a dyn PathWorld>,
+    /// `Entity.getLightLevelDependentMagicValue()` at the eye cell for goals
+    /// whose vanilla predicate reads it (SpiderAttackGoal); 0 elsewhere.
+    pub magic_light: f32,
+    /// `Entity.isVehicle()`: a rider cannot start a spider attack goal.
+    pub in_vehicle: bool,
 }
 
 impl Default for GoalContext<'_> {
@@ -1430,6 +1435,8 @@ impl Default for GoalContext<'_> {
             nearest_player: None,
             mate: None,
             world: None,
+            magic_light: 0.0,
+            in_vehicle: false,
         }
     }
 }
@@ -1980,8 +1987,10 @@ impl Goal for MeleeAttackGoal {
     fn tick(&mut self, ctx: &GoalContext<'_>) -> Option<GoalOutput> {
         self.attack_cooldown = self.attack_cooldown.saturating_sub(1);
         let target = ctx.target?;
-        let reach_sq = f64::from((ctx.width * 2.0).powi(2) + target.width);
-        let in_reach = entity_distance_sq(ctx.position, target.position) <= reach_sq;
+        let in_reach = melee_attack_reaches(
+            ctx.position, ctx.width, ctx.height, target.position, target.width,
+            perception_target_height(&target),
+        );
         // Vanilla `MeleeAttackGoal.canPerformAttack` (`caw.b(btn)`): requires
         // cooldown ready, reach, and `mob.getSensing().hasLineOfSight(target)`.
         let can_attack = in_reach && target.line_of_sight;
@@ -2208,23 +2217,18 @@ impl Goal for LeapAtTargetGoal {
     }
 }
 
-/// Vanilla `Spider.SpiderAttackGoal` (1.21.1): a `MeleeAttackGoal` that also
-/// drops aggression in bright ambient light — spiders are daylight-neutral
-/// unless already provoked (`recently_hurt` covers vanilla's `lastHurtByMob`
-/// path since this engine has no attack attribution). Open-sky daylight
-/// approximates vanilla's `brightness >= 0.5` (sky light >= 12).
+/// Vanilla `Spider.SpiderAttackGoal` (1.21.1): `canUse` is the inherited
+/// melee check and `!isVehicle()`, so a spider may start in daylight;
+/// `canContinueToUse` drops the target on a 1% roll while the real eye-cell
+/// magic light is `>= 0.5`.
 #[derive(Debug)]
 pub(crate) struct SpiderAttackGoal {
     inner: MeleeAttackGoal,
-    daytime: RuleProbe,
 }
 
 impl SpiderAttackGoal {
     pub fn new(priority: i32) -> Self {
-        Self {
-            inner: MeleeAttackGoal::new(priority),
-            daytime: RuleProbe(overworld_is_day),
-        }
+        Self { inner: MeleeAttackGoal::new(priority) }
     }
 }
 
@@ -2235,8 +2239,16 @@ impl Goal for SpiderAttackGoal {
         self.inner.requires_update_every_tick()
     }
     fn can_use(&mut self, ctx: &GoalContext<'_>) -> bool {
-        self.inner.can_use(ctx)
-            && !(mob_in_open_daylight(ctx, self.daytime) && !ctx.recently_hurt)
+        self.inner.can_use(ctx) && !ctx.in_vehicle
+    }
+    fn can_continue_to_use(&mut self, ctx: &GoalContext<'_>) -> bool {
+        let roll = if ctx.magic_light >= 0.5 {
+            world_rng::next_below(100)
+        } else {
+            1
+        };
+        let super_continues = self.inner.can_continue_to_use(ctx);
+        spider_attack_continue(ctx.magic_light, roll, super_continues)
     }
     fn tick(&mut self, ctx: &GoalContext<'_>) -> Option<GoalOutput> {
         self.inner.tick(ctx)
@@ -4204,10 +4216,10 @@ impl MobGoalPlan {
         let mut goals = base.to_vec();
         // Equipment and griefing gates vanilla evaluates while registering.
         if zombie {
-            goals[ZOMBIE_VILLAGE_GOAL].1 = MoveThroughVillage {
-                can_break_doors: settings.zombie_can_break_doors,
-            };
-            if settings.zombie_can_break_doors {
+            let can_break_doors =
+                settings.zombie_can_break_doors && zombie_supports_break_door_goal(etype);
+            goals[ZOMBIE_VILLAGE_GOAL].1 = MoveThroughVillage { can_break_doors };
+            if can_break_doors {
                 goals.insert(0, (1, BreakDoor));
             }
         } else if settings.skeleton_has_bow
@@ -4490,7 +4502,7 @@ pub(crate) fn build_goal_selector_for_etype(etype: i64) -> GoalSelector {
     // vanilla's equipment/difficulty gates.
     let settings = MobGoalSettings {
         skeleton_has_bow: true,
-        zombie_can_break_doors: true,
+        zombie_can_break_doors: zombie_supports_break_door_goal(etype),
     };
     if let Some(plan) = MobGoalPlan::for_entity(etype, settings) {
         let mut selector = plan.build_selector(seed);
@@ -4556,6 +4568,7 @@ pub(crate) struct MobAiProfile {
     pub movement_speed: f64,
     pub eye_height: f64,
     requested_target: Option<(i32, i32, i32)>,
+    last_door_break: Option<((i32, i32, i32), u8)>,
 }
 
 impl MobAiProfile {
@@ -4573,6 +4586,7 @@ impl MobAiProfile {
             movement_speed,
             eye_height: spec.map_or(1.53, |spec| f64::from(spec.eye_height)),
             requested_target: None,
+            last_door_break: None,
         }
     }
 
@@ -4713,6 +4727,10 @@ pub(crate) fn tick_mob_ai_step(
         profile.selector.tick_running_goals(ctx, true)
     };
     goal.merge_missing(targets);
+    let changed_door_break = goal
+        .door_break_progress
+        .filter(|progress| profile.last_door_break != Some(*progress));
+    profile.last_door_break = goal.door_break_progress.filter(|_| goal.destroy_block.is_none());
     let cramming_damage = step_cramming_damage(ctx);
     // O(1) idle tick: no goal owns a channel this tick, so the route is dropped
     // and only the cramming evaluation reaches the caller.
@@ -4740,7 +4758,7 @@ pub(crate) fn tick_mob_ai_step(
         swell: goal.swell,
         breed_target: goal.breed_target,
         destroy_block: goal.destroy_block,
-        door_break_progress: goal.door_break_progress,
+        door_break_progress: changed_door_break,
         arms_raised: goal.arms_raised,
         restrict_sun: goal.restrict_sun,
         open_door: goal.open_door,
@@ -6966,30 +6984,6 @@ mod mob_ai_tests {
     }
 
     #[test]
-    fn spider_attack_goal_stays_passive_in_open_daylight() {
-        let world = GridWorld::default();
-        let mut goal = SpiderAttackGoal::new(4);
-        goal.daytime = RuleProbe(|| true);
-        let sunlit = GoalContext {
-            position: (0.5, 1.0, 0.5),
-            target: Some(target(5, 1.5, 1.0, 0.5)),
-            world: Some(&world),
-            ..GoalContext::default()
-        };
-        // Daylight under open sky: the unprovoked spider does not attack.
-        assert!(!goal.can_use(&sunlit));
-        // Provoked spiders still fight back.
-        let hurt = GoalContext {
-            recently_hurt: true,
-            ..sunlit
-        };
-        assert!(goal.can_use(&hurt));
-        // Night falls: the same spider attacks.
-        goal.daytime = RuleProbe(|| false);
-        assert!(goal.can_use(&sunlit));
-    }
-
-    #[test]
     fn zombie_attack_goal_raises_arms_while_engaged() {
         let mut goal = ZombieAttackGoal::new(2);
         let close = GoalContext {
@@ -8171,3 +8165,4 @@ mod mob_ai_tests {
         );
     }
 }
+include!("mob_vanilla_parity.rs");

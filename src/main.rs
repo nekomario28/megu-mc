@@ -5804,6 +5804,7 @@ fn spawn_live_mob_canonical(spec: CanonicalMobSpawn<'_>) -> Option<Arc<Mob>> {
             .entry(mob.eid)
             .or_default();
         summon_apply_mob_nbt(&mob, tag);
+        record_spawn_can_break_doors(&mob, tag);
     }
     if spec.broadcast {
         broadcast_live_mob_spawn_to_dim(&mob);
@@ -6806,6 +6807,7 @@ impl Goal for LivePastureRest {
 fn new_live_mob_profile(mob: &Mob) -> MobAiProfile {
     let etype = mob.etype;
     let mut profile = MobAiProfile::new(etype);
+    roll_live_mob_break_door_goal(&mut profile, mob);
     // `Mob.serverAiStep` phases the goal schedule on `tickCount + getId()`, so
     // neighbouring mobs re-plan on alternating ticks instead of in lockstep.
     profile.entity_id = i64::from(mob.eid);
@@ -7837,11 +7839,17 @@ fn live_mob_move(
     }
 }
 
-fn live_skeleton_shoot(mob: &Mob, pos: [f64; 3], target: (f64, f64, f64)) {
+fn live_skeleton_shoot(
+    mob: &Mob,
+    pos: [f64; 3],
+    target: (f64, f64, f64),
+    action: Option<RangedProjectileAction>,
+) {
     // Pillagers own their crossbow charge/cooldown cadence in `PillagerAi::tick`;
     // skeletons use vanilla's `RangedBowAttackGoal` cadence: 20 GT charge + 20 GT
     // cooldown on Hard (2s), or 20 GT charge + 40 GT cooldown on Easy/Normal (3s).
-    if !etype_is(mob.etype, "pillager") {
+    let has_skeleton_action = matches!(action, Some(RangedProjectileAction::Arrow { .. }));
+    if !etype_is(mob.etype, "pillager") && !has_skeleton_action {
         let cadence = if DIFFICULTY.load(Ordering::Relaxed) >= 3 {
             Duration::from_secs(2)
         } else {
@@ -7853,49 +7861,11 @@ fn live_skeleton_shoot(mob: &Mob, pos: [f64; 3], target: (f64, f64, f64)) {
         }
         *last_hit = Instant::now();
     }
-    let [x, y, z] = [pos[0], pos[1] + 1.6, pos[2]];
-    // `AbstractSkeleton.performRangedAttack` (`cjl.a(btn,F)`): the aim adds
-    // `horizontalDist * 0.2` to the Y delta, then `shoot(…, 1.6F,
-    // 14 - difficulty.getId() * 4)` — the same triangular spread every
-    // `Projectile.shoot` caller uses.
-    let vx = target.0 - x;
-    let vz = target.2 - z;
-    let horiz = (vx * vx + vz * vz).sqrt();
-    let aim = [vx, target.1 + 1.2 - y + horiz * 0.2, vz];
-    let inaccuracy = (14 - i32::from(DIFFICULTY.load(Ordering::Relaxed)) * 4) as f64;
-    let [dx, dy, dz] = projectile_launch_velocity(aim, 1.6, inaccuracy);
-    let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
-    set_entity_dim(eid, mob.dim);
+    let arrow = skeleton_arrow_launch(mob, pos, target, action);
     arrows()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push(Arrow {
-            eid,
-            owner: mob.eid,
-            x,
-            y,
-            z,
-            dx,
-            dy,
-            dz,
-            ttl: server_ticks(MOB_ARROW_TTL_GT) as i32,
-            dmg: diff_mob_dmg(3.0),
-            // Mob arrows keep the baked difficulty-scaled damage; vanilla's
-            // `setBaseDamage` difficulty factor is not separable here.
-            dmg_base: 0.0,
-            fire: 0,
-            punch: 0,
-            kind: 0,
-            loy: 0,
-            ret_item: 0,
-            ret_comps: Vec::new(),
-            pierce: 0,
-            last_hit: -1,
-            stuck: false,
-            crit: false,
-            shake: 0,
-            pickup: 0,
-        });
+        .push(arrow);
 }
 
 fn live_mob_metadata(eid: i32, index: u8, kind: u8, value: u8) -> Vec<u8> {
@@ -10656,7 +10626,7 @@ fn w1_hostile_mob_tick(tick: W1HostileTick<'_, '_>) -> bool {
             drop(states);
             if let Some(PillagerAction::Shoot { .. }) = action {
                 if let Some(player) = target {
-                    live_skeleton_shoot(m, pos, player.pos);
+                    live_skeleton_shoot(m, pos, player.pos, None);
                 }
             }
             if let Some(([dx, dz], yaw, pitch)) = combat_move {
@@ -11954,13 +11924,7 @@ pub(crate) fn with_entity_key<R>(eid: i32, f: impl FnOnce(&str) -> R) -> R {
 struct MobTickFacts {
     no_ai: bool,
     invulnerable: bool,
-    has_helmet: bool,
     wears_leather: bool,
-    /// `generic.attack_damage` has a row in `attrs()` for this mob. The value
-    /// itself folds command modifiers and live effects, so it is resolved at
-    /// the attack site — and only when this flag is set, which keeps the
-    /// common no-row mob lock-free.
-    attack_damage_row: bool,
     /// The mob's persisted `TicksFrozen`, in server ticks and capped like the
     /// live counter. Only seeds that counter on its first miss.
     ticks_frozen: u32,
@@ -12007,11 +11971,7 @@ impl std::ops::Drop for MobTickFactsBuf {
 ///   `hp <= 0` gate right after the facts are copied out returns first.
 /// - `convert_live_mob` also retires those rows for the *converted* mob, which
 ///   is still live, but `apply_live_mob_effects` answers `ConvertEntity` with
-///   `continue` before `is_no_ai`/`attack_damage_row` are consulted again, and
-///   `has_helmet`/`wears_leather` are read before the effect step runs at all.
-/// - `attrs` rows are never retired inside a tick (only spawn, `/attribute`,
-///   NBT and chunk save/unload touch them), so the attack-damage presence test
-///   is pass-stable.
+///   `continue` before `is_no_ai`/`wears_leather` are consulted again.
 ///
 /// Nothing else in the loop equips, un-NPCs or re-attributes a live mob, let
 /// alone another mob's. Entries are keyed by snapshot index, so the by-eid
@@ -12057,7 +12017,6 @@ fn fill_mob_tick_facts(mobs_snap: &[Arc<Mob>], out: &mut [MobTickFacts]) {
             let Some(eq) = equipment.get(&mob.eid) else {
                 continue;
             };
-            facts.has_helmet = eq.get(EquipmentSlot::Head).1 > 0;
             // Powder snow freeze damage for mobs; the vanilla
             // `freeze_immune_entity_types` tag (polar bear, snow golem, stray,
             // wither) and any worn leather armor (`#minecraft:freeze_immune_wearables`)
@@ -12087,17 +12046,6 @@ fn fill_mob_tick_facts(mobs_snap: &[Arc<Mob>], out: &mut [MobTickFacts]) {
         }
     }
     drop(equipment);
-    let attr_rows = attrs().lock().unwrap_or_else(|e| e.into_inner());
-    if !attr_rows.is_empty() {
-        for (facts, mob) in out.iter_mut().zip(mobs_snap) {
-            facts.attack_damage_row = with_entity_key(mob.eid, |key| {
-                attr_rows
-                    .get(key)
-                    .and_then(|map| map.get("generic.attack_damage"))
-                    .is_some()
-            });
-        }
-    }
 }
 
 /// Phase 2 of `mob_tick` for one dimension: `pushEntities` and the untouched
@@ -12203,7 +12151,6 @@ fn commit_live_mob_dimension(
         // suppresses `serverAiStep` goals, NOT `aiStep` daylight sun-burning;
         // only `Invulnerable`, helmet, shade, water/rain, or fire resistance do.
         let skip_sun_burn = is_invulnerable;
-        let has_helmet = mf.has_helmet;
         let mut mp = m.pos.lock().unwrap_or_else(|e| e.into_inner());
         if *m.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0 {
             let (mx, my, mz, ..) = *mp;
@@ -12478,63 +12425,45 @@ fn commit_live_mob_dimension(
             }
         }
         {
-            // `Monster.isSunBurnTick`: daylight with the sky visible and its
-            // brightness above 0.5 — water and rain take the light to 0 here.
-            // Skeletons and phantoms share the family predicates; zombies use
-            // the same rule written inline (they have no dedicated helper).
-            let sky_light = if in_water || raining { 0.0 } else { 1.0 };
-            let can_sun_burn_species = etype_is(m.etype, "skeleton")
-                || etype_is(m.etype, "stray")
-                || etype_is(m.etype, "bogged")
-                || etype_is(m.etype, "phantom")
-                || etype_is(m.etype, "zombie")
-                || etype_is(m.etype, "drowned")
-                || etype_is(m.etype, "zombie_villager");
-            let sky_visible = if !skip_sun_burn && day && !has_helmet && sky_light > 0.5 && can_sun_burn_species {
-                mob_env.sky_visible_or(false, by, || {
-                    if !dim.has_skylight() {
-                        return false;
-                    }
-                    let top = dim.min_y() + dim.height();
-                    ((by + 1).max(dim.min_y())..top)
-                        .all(|yy| reg.opacity_of(block_at_cached_dim(dim, bx, yy, bz)) == 0)
-                })
-            } else {
-                false
-            };
+            // `Mob.isSunBurnTick`: live eye-cell magic brightness > 0.5, the
+            // live sky-visible check, and the water/rain/powder-snow veto. A
+            // non-empty HEAD stack wears instead of igniting.
+            let (mx, my, mz) = (mp.0, mp.1, mp.2);
+            let eye_cell = [
+                mx.floor() as i32,
+                (my + f64::from(spec.eye_height)).floor() as i32,
+                mz.floor() as i32,
+            ];
             let in_powder_snow = reg.name_of(feet_state) == "minecraft:powder_snow";
-            let wet_or_powder = in_water || raining || in_powder_snow;
-            let eligible = if skip_sun_burn || wet_or_powder {
-                false
-            } else if etype_is(m.etype, "skeleton")
-                || etype_is(m.etype, "stray")
-                || etype_is(m.etype, "bogged")
-            {
-                skeleton_burns_in_sun(day, sky_visible, sky_light, has_helmet)
-            } else if etype_is(m.etype, "phantom") {
-                phantom_burns_in_sun(day, sky_visible, sky_light)
+            let was_powder = mob_ticks_frozen
+                .get(&m.eid)
+                .copied()
+                .unwrap_or(mf.ticks_frozen)
+                > 0;
+            let in_rain = live_entity_in_rain(dim, reg, mx, my, mz, f64::from(spec.height));
+            let in_bubble = reg.name_of(feet_state) == "minecraft:bubble_column";
+            let wet_or_powder =
+                in_water || in_rain || in_powder_snow || was_powder || in_bubble;
+            let can_sun_burn_species = etype_any(
+                m.etype,
+                &[
+                    "skeleton", "stray", "bogged", "phantom", "zombie", "drowned",
+                    "zombie_villager",
+                ],
+            );
+            let (sky_visible, magic) = if !skip_sun_burn && day && can_sun_burn_species {
+                live_sky_and_magic_at(dim, eye_cell[0], eye_cell[1], eye_cell[2])
             } else {
-                (etype_is(m.etype, "zombie")
-                    || etype_is(m.etype, "drowned")
-                    || etype_is(m.etype, "zombie_villager"))
-                    && !has_helmet
-                    && day
-                    && sky_visible
-                    && sky_light > 0.5
+                (false, 0.0)
             };
-            let mut sun_burn = if eligible {
+            let mut sun_burn = false;
+            if magic > 0.5 {
                 let roll = (world_rng::next_u64() >> 40) as f32 / (1u32 << 24) as f32;
-                mob_is_sun_burn_tick(
-                    day,
-                    sky_visible,
-                    sky_light,
-                    wet_or_powder,
-                    has_helmet && !etype_is(m.etype, "phantom"),
-                    roll,
-                )
-            } else {
-                false
-            };
+                sun_burn = sun_burn_roll_passes(day, sky_visible, magic, wet_or_powder, roll);
+            }
+            if sun_burn && !etype_is(m.etype, "phantom") && damage_sun_burning_helmet(m.eid) {
+                sun_burn = false;
+            }
             // SERVER-DIRECTIONAL-SHADOW-GAMEPLAY: while the opt-in lane is on,
             // vanilla's "sky visible" verdict is not enough — the sun ray the
             // client renders must actually reach the mob's head cell. A zombie
@@ -12757,9 +12686,14 @@ fn commit_live_mob_dimension(
                     hp,
                     max_hp: spec.max_health,
                     in_water,
-                    in_rain: raining
-                        && by + 1
-                            >= mob_env.sky_height_or(plans.epoch_fresh(), || height_at_dim(dim, bx, bz)),
+                    in_rain: live_entity_in_rain(
+                        dim,
+                        reg,
+                        pos[0],
+                        pos[1],
+                        pos[2],
+                        f64::from(spec.height),
+                    ),
                     on_fire: matches!(reg.name_of(feet_state), "minecraft:fire" | "minecraft:soul_fire"),
                     nearest_target: target.zip(perception).map(|(target, seen)| {
                         MobTargetSnapshot {
@@ -12947,6 +12881,8 @@ fn commit_live_mob_dimension(
             nearest_player: look.map(LiveMobPlayer::perceive),
             mate: mate.map(|(_, p)| p),
             world: Some(&world),
+            magic_light: goal_magic_light(m.etype, dim, position),
+            in_vehicle: vehicle_of(m.eid).is_some(),
         };
         // Populate mob-vs-mob perception from the per-dimension spatial grid
         // so inter-mob goals (IronGolem/SnowGolem/Wolf/Fox targeting, Creeper
@@ -13004,6 +12940,7 @@ fn commit_live_mob_dimension(
                 profile.navigation.next_waypoint(&world).map(|p| p.1),
             )
         });
+        consume_live_mob_ai_outputs(m.eid, dim, &result);
         if let Some(RangedProjectileAction::Snowball { velocity, .. }) = result.ranged_attack {
             let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
             let (x, y, z) = (pos[0], pos[1] + 1.6, pos[2]);
@@ -13031,12 +12968,7 @@ fn commit_live_mob_dimension(
             // Water must not clear an already-active fuse. `Creeper.ignite()`
             // (flint and steel) makes the fuse grow regardless of target —
             // vanilla's `isIgnited` bypasses the SwellGoal entirely.
-            let swell = result.swell.unwrap_or(false)
-                || is_creeper_ignited(m.eid)
-                || (in_water
-                    && nearest.is_some_and(|p| {
-                        (p.pos.0 - pos[0]).powi(2) + (p.pos.2 - pos[2]).powi(2) < 9.0
-                    }));
+            let swell = result.swell.unwrap_or(false) || is_creeper_ignited(m.eid);
             // `Creeper.DATA_SWELL_DIR`: 1 while the swell goal has a valid
             // target (or the creeper is lit), -1 otherwise.
             sync_creeper_swell(m.eid, swell);
@@ -13087,19 +13019,15 @@ fn commit_live_mob_dimension(
         );
         if let Some(player) = target.filter(|p| result.attack_target == Some(p.client.eid)) {
             if etype_any(m.etype, &["skeleton", "stray", "bogged"]) {
-                live_skeleton_shoot(m, pos, player.pos);
+                live_skeleton_shoot(m, pos, player.pos, result.ranged_attack);
             } else if result.ranged_attack.is_none()
                 && !etype_any(m.etype, &["skeleton", "stray", "bogged"])
                 && !w1_hostile_ai_owns(m.etype)
                 && perception.is_some_and(|p| p.line_of_sight)
             {
-                let dmg = if mf.attack_damage_row {
-                    with_entity_key(m.eid, |key| {
-                        attr_effective_of(key, "generic.attack_damage") as f32
-                    })
-                } else {
-                    3.0
-                };
+                let dmg = with_entity_key(m.eid, |key| {
+                    attr_effective_of(key, "generic.attack_damage") as f32
+                });
                 live_mob_melee(m, player.client, pos, dmg, 0.35);
             }
         } else if let Some(victim_eid) = result.attack_target {
@@ -13107,21 +13035,9 @@ fn commit_live_mob_dimension(
                 other.dim == dim && *other.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0
             });
             if let Some(victim) = victim {
-                let dmg = if mf.attack_damage_row {
-                    with_entity_key(m.eid, |key| {
-                        attr_effective_of(key, "generic.attack_damage") as f32
-                    })
-                } else if etype_is(m.etype, "warden") {
-                    warden_melee_damage(2)
-                } else if etype_is(m.etype, "iron_golem") {
-                    15.0
-                } else if etype_is(m.etype, "wolf") {
-                    4.0
-                } else if etype_is(m.etype, "fox") {
-                    2.0
-                } else {
-                    3.0
-                };
+                let dmg = with_entity_key(m.eid, |key| {
+                    attr_effective_of(key, "generic.attack_damage") as f32
+                });
                 if etype_is(m.etype, "iron_golem") {
                     // Vanilla IronGolem.doHurtTarget: broadcast entity event 4
                     // (arm swing) and fling target upward.

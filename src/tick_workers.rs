@@ -357,8 +357,6 @@ pub(crate) struct MobEnv {
     pub cell_solid: bool,
     /// `height_at_dim(dim, bx, bz)`.
     pub sky_height: i32,
-    /// `block_at_cached_dim(dim, bx, by+2, bz)`.
-    pub sky_air2: u32,
     /// `block_at_dim(dim, bx, by-1, bz)` for the sheep graze check.
     pub below_block: u32,
 }
@@ -390,26 +388,6 @@ impl MobEnv {
     ) -> bool {
         if fresh && self.probe_pos == pos {
             self.cell_solid
-        } else {
-            compute()
-        }
-    }
-
-    /// `by + 1 >= height_at_dim(dim, bx, bz) && block_at_cached_dim(dim, bx,
-    /// by + 2, bz) == 0`, probed or recomputed — same epoch rule as
-    /// `submerged_or`.
-    pub(crate) fn sky_visible_or(&self, fresh: bool, by: i32, compute: impl FnOnce() -> bool) -> bool {
-        if fresh {
-            by + 1 >= self.sky_height && self.sky_air2 == 0
-        } else {
-            compute()
-        }
-    }
-
-    /// `height_at_dim(dim, bx, bz)` for the rain check — same epoch rule.
-    pub(crate) fn sky_height_or(&self, fresh: bool, compute: impl FnOnce() -> i32) -> i32 {
-        if fresh {
-            self.sky_height
         } else {
             compute()
         }
@@ -560,7 +538,6 @@ pub(crate) fn env_probe(dim: DimId, _reg: &BReg, etype: i64, pos: (f64, f64, f64
         submerged: mob_drowning_submerged_dim(dim, etype, pos.0, pos.1, pos.2),
         cell_solid: mob_cell_solid_dim(dim, pos.0, pos.1 + eye_h, pos.2),
         sky_height: height_at_dim(dim, bx, bz),
-        sky_air2: block_at_cached_dim(dim, bx, by + 2, bz),
         below_block: block_at_dim(dim, bx, by - 1, bz),
     }
 }
@@ -699,19 +676,15 @@ fn compute_targeting(
                 .map(|(i, _)| i),
             Some("minecraft:enderman") => {
                 let enderman_eye = [pos[0], pos[1] + f64::from(eye_height), pos[2]];
-                let mut stared = false;
+                let mut nearest: Option<(usize, f64)> = None;
                 for (i, p) in players.iter().enumerate() {
-                    if p.dim != dim || !p.attackable {
+                    if !hostile || p.dim != dim || !p.attackable {
                         continue;
                     }
                     let pos5 = *p.client.pos.lock().unwrap_or_else(|e| e.into_inner());
                     let (px, py, pz, pyaw, ppitch, ..) = pos5;
                     if entity_distance_sq(position, (px, py, pz)) > 64.0f64.powi(2) {
-                        stare.push(StareRead {
-                            player: i,
-                            pos5,
-                            helmet: None,
-                        });
+                        stare.push(StareRead { player: i, pos5, helmet: None });
                         continue;
                     }
                     let yaw = f64::from(pyaw).to_radians();
@@ -731,27 +704,16 @@ fn compute_targeting(
                         .and_then(|stack| item_to_name(stack.0).map(str::to_owned))
                         .unwrap_or_default();
                     let block_hit = live_mob_block_hit(dim, reg, player_eye, enderman_eye);
-                    stared = enderman_stared_at(
-                        player_eye,
-                        player_look,
-                        enderman_eye,
-                        &head,
-                        block_hit.is_none(),
+                    let stared = enderman_stared_at(
+                        player_eye, player_look, enderman_eye, &head, block_hit.is_none(),
                     );
-                    stare.push(StareRead {
-                        player: i,
-                        pos5,
-                        helmet: Some(head),
-                    });
-                    if stared {
-                        break;
+                    let dist = distance(p);
+                    if stared && nearest.is_none_or(|(_, best)| dist < best) {
+                        nearest = Some((i, dist));
                     }
+                    stare.push(StareRead { player: i, pos5, helmet: Some(head) });
                 }
-                if stared {
-                    target
-                } else {
-                    None
-                }
+                nearest.map(|(i, _)| i)
             }
             _ => target,
         }
@@ -1595,7 +1557,6 @@ mod tests {
             submerged: true,
             cell_solid: true,
             sky_height: 64,
-            sky_air2: 0,
             below_block: 0,
         }
     }
@@ -1689,9 +1650,6 @@ mod tests {
             false
         });
         assert!(recomputed);
-        assert!(env.sky_visible_or(true, 63, || panic!("must reuse")));
-        // Stale epoch: the probed `true` must not stand in — compute decides.
-        assert!(!env.sky_visible_or(false, 63, || false));
     }
 
     #[test]
@@ -1997,7 +1955,6 @@ mod tests {
             && a.env.submerged == b.env.submerged
             && a.env.cell_solid == b.env.cell_solid
             && a.env.sky_height == b.env.sky_height
-            && a.env.sky_air2 == b.env.sky_air2
             && a.env.below_block == b.env.below_block
             && match (&a.pet, &b.pet) {
                 (Some(x), Some(y)) => {
