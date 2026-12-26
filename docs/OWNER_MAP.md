@@ -93,7 +93,7 @@ integration binary). On a memory-tight host serialize every build:
 | Menus, items, data components | `src/menus_and_items.rs` | `COMP_MAX_DAMAGE` (+`COMP_*` component ids), `ChestSyncState` | `AbstractContainerMenu`, `DataComponents` | `$SRV container_tests` |
 | Commands (Brigadier parity) | `src/commands_core.rs` | `parse_item_comps`, `parse_block_predicates_comp`, tag/forceload state | `Commands`, `CommandDispatcher` | `$SRV command_tests` |
 | Worldgen: dimensions, features, templates | `worldgen/src/worldgen.rs`, `worldgen/src/feature.rs`, `worldgen/src/template_structures.rs`, `worldgen/src/block_registry.rs` | `DimensionRegistry`, `WorldgenParseReport`, `FeatTables`, `fluid_at` | `WorldGenSettings`, `Feature`, `StructureTemplate` | `$WG worldgen::` |
-| Redstone | `src/redstone.rs`, `src/redstone_world.rs` | `RedStoneWireBlock`, `RS_NEIGHBOR_UPDATE_ORDER`, `RsTripwireHookState`, `RsSculkSensorState` | `RedStoneWireBlock`, `DiodeBlock`, `TripWireBlock` | `$SRV redstone` |
+| Redstone | `redstone/src/{types,analog,engine,world_model,adapter}.rs`, `src/redstone_host.rs` | `RedStoneWireBlock`, `RS_NEIGHBOR_UPDATE_ORDER`, `RsTripwireHookState`, `RsSculkSensorState` | `RedStoneWireBlock`, `DiodeBlock`, `TripWireBlock` | `$SRV redstone` |
 | Combat, projectiles, fluids, mobs | `src/combat_and_health.rs`, `src/world_mechanisms.rs`, `src/mob_behaviors.rs` | `Arrow`, `Bobber`, `OpenWaterType`, block-entity tick lists, `WOLF_TAMING_ITEMS` | `Arrow`, `AbstractArrow`, `Mob` | `$SRV combat` |
 | Save format / Anvil region IO | `src/save_v2.rs`, `src/anvil_io.rs` | `ANVIL_LEVEL_VERSION`, `ANVIL_SECTOR`, `ANVIL_LZ4_BLOCK_SIZE`, level/player persistence | `LevelStorageSource`, `RegionFile` | `$SRV persistence_tests` |
 

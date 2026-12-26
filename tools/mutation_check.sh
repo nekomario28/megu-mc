@@ -51,7 +51,7 @@ case "${MUTATION_STABILITY:-0}" in
 # The manifest also resolves path crates (`create-offload` optionals plus the
 # default `megu-server-files` dependency), so their manifests travel with the
 # copy or cargo cannot read the dependency graph at all.
-INPUTS=(Cargo.toml Cargo.lock rust-toolchain.toml src worldgen tests tools assets datapacks evidence \
+INPUTS=(Cargo.toml Cargo.lock rust-toolchain.toml src worldgen redstone tests tools assets datapacks evidence \
     core command proto mod-adapter-core create-adapter mod-offload state-store server-files \
     wasm-mod-runtime client-kernel client-port client-ui client-app client-gpu sdk)
 RUNTIME_INPUTS=(config_packets.bin)

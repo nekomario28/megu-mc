@@ -236,11 +236,19 @@
     ],
     [
       "main",
+      "note_block"
+    ],
+    [
+      "main",
       "pack_source"
     ],
     [
       "main",
       "registry_cell"
+    ],
+    [
+      "main",
+      "sound_facts"
     ],
     [
       "main",

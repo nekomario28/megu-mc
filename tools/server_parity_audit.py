@@ -194,9 +194,9 @@ def collect_prod_rust_files(repo: Path) -> list[tuple[str, str]]:
     generation module into its own crate keeps it under the same invariants.
     """
     source_dirs = [repo / "src"]
-    worldgen = repo / "worldgen" / "src"
-    if worldgen.is_dir():
-        source_dirs.append(worldgen)
+    for crate_src in (repo / "worldgen" / "src", repo / "redstone" / "src"):
+        if crate_src.is_dir():
+            source_dirs.append(crate_src)
     files: list[tuple[str, str]] = []
     for src_dir in source_dirs:
         if not src_dir.is_dir():

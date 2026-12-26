@@ -45,7 +45,7 @@
     },
     {
       "vanilla": "BasaltColumnsFeature.placeColumn",
-      "owner": "src/feature.rs",
+      "owner": "worldgen/src/feature.rs",
       "symbol": "bc_place_column"
     },
     {
@@ -56,7 +56,7 @@
     },
     {
       "vanilla": "BlockStateBase.isCollisionShapeFullBlock",
-      "owner": "src/block_registry.rs",
+      "owner": "worldgen/src/block_registry.rs",
       "symbol": "is_collision_shape_full_block"
     },
     {
@@ -66,12 +66,12 @@
     },
     {
       "vanilla": "DripstoneClusterFeature.replaceBlocksWithDripstoneBlocks",
-      "owner": "src/feature.rs",
+      "owner": "worldgen/src/feature.rs",
       "symbol": "drip_replace_blocks_with_dripstone_blocks"
     },
     {
       "vanilla": "DripstoneUtils.growPointedDripstone",
-      "owner": "src/feature.rs",
+      "owner": "worldgen/src/feature.rs",
       "symbol": "drip_grow_pointed_dripstone"
     },
     {
@@ -113,7 +113,7 @@
     },
     {
       "vanilla": "Level.updateNeighbourForOutputSignal",
-      "owner": "src/redstone.rs",
+      "owner": "src/redstone_host.rs",
       "symbol": "update_neighbour_for_output_signal"
     },
     {
@@ -133,7 +133,7 @@
     },
     {
       "vanilla": "MansionGrid.setupThirdFloor",
-      "owner": "src/end_city_mansion.rs",
+      "owner": "worldgen/src/end_city_mansion.rs",
       "symbol": "setup_third_floor"
     },
     {
@@ -175,7 +175,7 @@
     },
     {
       "vanilla": "RecipeManager",
-      "owner": "src/play_protocol.rs",
+      "owner": "src/play_protocol_part_14.rs",
       "symbol": "update_recipes_entries",
       "note": "The loaded ResourceLocation to recipe map, with later datapack files winning per id."
     },
@@ -196,22 +196,22 @@
     },
     {
       "vanilla": "StrongholdPieces.generatePieceFromSmallDoor",
-      "owner": "src/stronghold_structures.rs",
+      "owner": "worldgen/src/stronghold_structures.rs",
       "symbol": "generate_piece_from_small_door"
     },
     {
       "vanilla": "StructurePiece.fillColumnDown",
-      "owner": "src/fortress_monument.rs",
+      "owner": "worldgen/src/fortress_monument.rs",
       "symbol": "fill_column_down"
     },
     {
       "vanilla": "SurfaceSystem.frozenOceanExtension",
-      "owner": "src/worldgen.rs",
+      "owner": "worldgen/src/worldgen.rs",
       "symbol": "frozen_ocean_extension"
     },
     {
       "vanilla": "TemplateStructurePiece.handleDataMarker",
-      "owner": "src/end_city_mansion.rs",
+      "owner": "worldgen/src/end_city_mansion.rs",
       "symbol": "handle_data_marker"
     },
     {

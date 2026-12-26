@@ -74,7 +74,7 @@ include!("entity_push.rs");
 include!("entity_registry.rs");
 include!("mob_ai.rs");
 include!("natural_spawner.rs");
-include!("redstone.rs");
+include!("redstone_host.rs");
 include!("villager_raid.rs");
 include!("player_mechanisms.rs");
 include!("mob_behaviors.rs");
@@ -956,16 +956,10 @@ pub(crate) fn world_surface_dim(dim: DimId, x: i32, z: i32) -> i32 {
     };
     heights[(((z & 15) as usize) << 4) | ((x & 15) as usize)] as i32
 }
-// One owner for simulation cadence. Every per-tick increment, wire
-// conversion and wall-clock boundary composes from these values, so a coherent
-// cadence change is one edit instead of scattered multipliers.
-// The world clock must still advance 20 game ticks per real second, so the
-// per-tick advance is derived, not written as a literal 5.
-const TICK_MS: u64 = 50;
-const TICKS_PER_SECOND: u32 = 1000 / TICK_MS as u32;
+// Simulation cadence constants live in `megu_redstone::types` and are
+// re-exported through the redstone host shim.
 /// Four seconds in server ticks, derived so it stays four seconds.
 pub(crate) const MAX_DELAY_TICKS: usize = (4 * TICKS_PER_SECOND) as usize;
-const GAME_TICKS_PER_TICK: u32 = 20 / TICKS_PER_SECOND;
 /// Vanilla states every timing quantity in game ticks. Dividing by the ticks
 /// per server tick converts one to the other, so a duration or interval keeps
 /// the same real time at any cadence. Anything below one server tick collapses
@@ -22438,6 +22432,7 @@ impl LiveRedstoneWorld<'_> {
     }
 }
 
+
 impl RedstoneBlockWorld for LiveRedstoneWorld<'_> {
     fn state_at(&self, pos @ RsPos(x, y, z): RsPos) -> u32 {
         if let Some(&state) = self.writes.get(&pos) {
@@ -22744,6 +22739,22 @@ impl RedstoneBlockWorld for LiveRedstoneWorld<'_> {
         self.piston_bes.push((pos, be));
     }
 
+    /// The live `moving_piston` block entity still in flight at `pos`.
+    fn moving_piston_at(&self, pos: RsPos, now: u64) -> Option<RsMovingPiston> {
+        live_piston_marks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .moving_at(self.dim_id(), pos, now)
+    }
+
+    /// Remove and return the flight entity for `triggerEvent`'s `finalTick`.
+    fn take_moving_piston(&mut self, pos: RsPos) -> Option<RsMovingPistonBe> {
+        live_piston_marks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take(self.dim_id(), pos)
+    }
+
     fn piston_destroy(&mut self, pos: RsPos, state: u32) {
         self.piston_drops.push((pos, state));
     }
@@ -22764,55 +22775,8 @@ impl RedstoneBlockWorld for LiveRedstoneWorld<'_> {
     }
 }
 
-/// Whether a block state participates in redstone.
-///
-/// The fact comes from `assets/block_behaviour_facts_1211.json`: vanilla's own
-/// `BlockStateBase.isSignalSource()` answer plus membership of the jar's redstone device
-/// classes (door, trapdoor, fence gate, piston, rail, bulb, hopper, dispenser/dropper,
-/// crafter, note block, TNT, lamp, bell, tripwire, structure and command blocks, big
-/// dripleaf), extracted by `tools/block_behaviour_facts.py`. A container a comparator can
-/// read but nothing else reacts to (`chest`, `barrel`, `furnace`, ...) is not a device, so
-/// its placement does not wake a redstone pass.
-///
-/// A block outside the vanilla artifact — a modded id — answers `false`, and so does every
-/// block when the artifact did not load; both mean "no redstone fact", which the gate must
-/// not read as "wake a pass".
-fn redstone_component(reg: &BReg, state: u32) -> bool {
-    block_behaviour_facts().is_some_and(|facts| facts.is_redstone_component(reg.name_of(state)))
-}
 
-fn nearby_redstone(reg: &BReg, dim: DimId, RsPos(x, y, z): RsPos) -> bool {
-    // Live devices are usually in the edit overlay; check that small
-    // neighborhood first and fall back to `block_at_dim` when the overlay
-    // chunk is missing (e.g., worldgen-placed temple/city/chamber redstone).
-    for dx in -2..=2 {
-        for dz in -2..=2 {
-            let (nx, nz) = (x + dx, z + dz);
-            let key = (dim, nx >> 4, nz >> 4);
-            let overlay_hit = {
-                let edits = world().read(&key);
-                edits.get(&key).map(|chunk| {
-                    (-2..=2).any(|dy| {
-                        chunk
-                            .get(&local_idx(nx, y + dy, nz))
-                            .is_some_and(|&state| redstone_component(reg, state))
-                    })
-                })
-            };
-            match overlay_hit {
-                Some(true) => return true,
-                Some(false) => {}
-                None => {
-                    if (-2..=2).any(|dy| redstone_component(reg, block_at_dim(dim, nx, y + dy, nz)))
-                    {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
-}
+
 
 thread_local! {
     // Block writes can cascade through the legacy neighbor handlers. Queue those

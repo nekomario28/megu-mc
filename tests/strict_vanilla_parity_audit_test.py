@@ -596,7 +596,7 @@ fn stage() {
 fn damage_shield(me: &Arc<Client>, blocked: f32) {}
 fn evaluate_trident_special(ctx: &Ctx) -> u32 { 0 }
 """,
-    "src/redstone.rs": """
+    "redstone/src/engine.rs": """
 fn eval_blocks() { piston(); hopper(); comparator(); }
 """,
 }
@@ -606,7 +606,7 @@ class Gate8SurvivalTest(unittest.TestCase):
     def test_flags_missing_mechanism(self):
         buggy = dict(_SURVIVAL)
         buggy["src/villager_raid.rs"] = "fn live_raid_step() {}"
-        buggy["src/redstone.rs"] = "fn eval_blocks() { piston(); hopper(); }"
+        buggy["redstone/src/engine.rs"] = "fn eval_blocks() { piston(); hopper(); }"
         g = gate(buggy, "gate8_survival")
         self.assertEqual(g["status"], "FAIL")
         text = "\n".join(g["findings"])

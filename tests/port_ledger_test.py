@@ -34,7 +34,7 @@ BRIEF_OWNERS = {
     "PlayerModel.createMesh": "client-port/src/entity_rig.rs",
     "ScoreboardSaveData.save": "src/anvil_io.rs",
     "BlockLootSubProvider": "src/chest_loot.rs",
-    "RecipeManager": "src/play_protocol.rs",
+    "RecipeManager": "src/play_protocol_part_14.rs",
 }
 
 
@@ -95,7 +95,7 @@ class PortLedgerTests(unittest.TestCase):
 
     def test_duplicate_owner_fails(self):
         def mutate(entries):
-            entries.append({"vanilla": "FarmBlock.randomTick", "owner": "src/redstone.rs",
+            entries.append({"vanilla": "FarmBlock.randomTick", "owner": "src/redstone_host.rs",
                             "symbol": "update_neighbour_for_output_signal"})
         exit_code, output = self.verify(self.mutated(mutate))
         self.assertEqual(exit_code, 1, output)
@@ -104,7 +104,7 @@ class PortLedgerTests(unittest.TestCase):
 
     def test_duplicate_owner_is_seen_through_case_and_underscores(self):
         def mutate(entries):
-            entries.append({"vanilla": "farm_block.random_tick", "owner": "src/redstone.rs",
+            entries.append({"vanilla": "farm_block.random_tick", "owner": "src/redstone_host.rs",
                             "symbol": "update_neighbour_for_output_signal"})
         exit_code, output = self.verify(self.mutated(mutate))
         self.assertEqual(exit_code, 1, output)

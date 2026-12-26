@@ -176,7 +176,7 @@ fn timestamp() {
 
     def test_catches_hardcoded_block_list_regression(self):
         files = clean_fixture_files()
-        files["src/redstone.rs"] = """
+        files["redstone/src/engine.rs"] = """
 fn is_wooden_door(name: &str) -> bool {
     matches!(
         name,

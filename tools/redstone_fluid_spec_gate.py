@@ -94,12 +94,26 @@ DEFAULT_MAPPINGS = Path(os.environ.get(
     "MEGU_VANILLA_MAPPINGS",
     str(Path.home() / ".cache/megu-work/mc121/server.txt")))
 
-REDSTONE = "src/redstone.rs"
+REDSTONE = (
+    "redstone/src/types.rs",
+    "redstone/src/analog.rs",
+    "redstone/src/engine.rs",
+    "redstone/src/world_model.rs",
+    "redstone/src/adapter.rs",
+    "redstone/src/lib.rs",
+    "redstone/src/tests/core_tests.rs",
+    "redstone/src/tests/components_tests.rs",
+    "redstone/src/tests/piston_tests.rs",
+    "redstone/src/tests/p4b_parity_tests.rs",
+    "redstone/src/tests/p6c_redstone_parity_tests.rs",
+    "redstone/src/tests/adapter_tests.rs",
+    "redstone/src/tests/mod.rs",
+)
 FLUID = "src/flowing_fluid.rs"
 MAIN = "src/main.rs"
 MECHANISMS = "src/world_mechanisms.rs"
 PROTOCOL = "src/play_protocol.rs"
-WORLDGEN = "src/worldgen.rs"
+WORLDGEN = "worldgen/src/worldgen.rs"
 
 
 class GateError(Exception):
@@ -193,9 +207,9 @@ INVARIANTS = (
         anchors=(Anchor(PISTON_RESOLVER, "field", "MAX_PUSH_DEPTH"),),
         expected=(12,),
         checks=(check(
-            (REDSTONE,),
+            REDSTONE,
             (
-                marker("push cap constant", r"^const RS_PISTON_MAX_PUSH: usize = (\d+);$", 12),
+                marker("push cap constant", r"^(?:pub )?const RS_PISTON_MAX_PUSH: usize = (\d+);$", 12),
                 marker("cap enforced while walking the line",
                        r"self\.to_move\.len\(\) >= RS_PISTON_MAX_PUSH"),
             ),
@@ -212,7 +226,7 @@ INVARIANTS = (
         anchors=(Anchor(PISTON_RESOLVER, "non_stick", "canStickToEachOther"),),
         expected=(("honey_block", "slime_block"),),
         checks=(check(
-            (REDSTONE,),
+            REDSTONE,
             (
                 marker("slime/honey clash pair",
                        r"\(RsSticky::Slime, RsSticky::Honey\)\s*\|\s*"
@@ -234,7 +248,7 @@ INVARIANTS = (
         expected=(("crying_obsidian", "obsidian", "piston", "reinforced_deepslate",
                    "respawn_anchor", "sticky_piston"),),
         checks=(check(
-            (REDSTONE,),
+            REDSTONE,
             (
                 marker("hard-coded immovable set",
                        r'"obsidian" \| "crying_obsidian" \| "respawn_anchor" '
@@ -258,7 +272,7 @@ INVARIANTS = (
                  Anchor(PISTON_BASE, "field", "TRIGGER_DROP")),
         expected=(1, 2),
         checks=(check(
-            (REDSTONE,),
+            REDSTONE,
             (
                 marker("pull event id", r"const EVENT_PULL: u8 = (\d+);", 1),
                 marker("drop event id", r"const EVENT_DROP: u8 = (\d+);", 2),
@@ -280,7 +294,7 @@ INVARIANTS = (
         anchors=(Anchor(BLOCK_PROPERTIES, "property", "power"),),
         expected=((0, 15),),
         checks=(check(
-            (REDSTONE,),
+            REDSTONE,
             (
                 marker("source signal clamped to 15",
                        r"Self::Source \{ weak, strong \} => weak\.max\(strong\)\.min\(15\),"),
@@ -298,7 +312,7 @@ INVARIANTS = (
         anchors=(Anchor(REPEATER, "multiplier", "getDelay"),),
         expected=(2,),
         checks=(check(
-            (REDSTONE,),
+            REDSTONE,
             (
                 marker("delay is two ticks per step",
                        r"(\d) \* u64::from\(self\.delay\.clamp\(1, 4\)\)", 2),
@@ -314,7 +328,7 @@ INVARIANTS = (
         anchors=(Anchor(COMPARATOR, "int_return", "getDelay"),),
         expected=(2,),
         checks=(check(
-            (REDSTONE,),
+            REDSTONE,
             (
                 marker("comparator delay", r"const DELAY_TICKS: u64 = (\d+);", 2),
                 marker("compare mode", r"RsComparatorMode::Compare if rear >= side => rear,"),
@@ -333,7 +347,7 @@ INVARIANTS = (
         anchors=(Anchor(OBSERVER, "schedule", ""),),
         expected=(2,),
         checks=(check(
-            (REDSTONE,),
+            REDSTONE,
             (
                 marker("observer pulse width",
                        r"const RS_OBSERVER_PULSE_TICKS: u64 = (\d+);", 2),
@@ -352,7 +366,7 @@ INVARIANTS = (
                  Anchor(TORCH, "field", "TOGGLE_DELAY")),
         expected=(60, 8, 160, 2),
         checks=(check(
-            (REDSTONE,),
+            REDSTONE,
             (
                 marker("burnout window", r"const BURNOUT_WINDOW: u64 = (\d+);", 60),
                 marker("burnout threshold", r"const BURNOUT_THRESHOLD: usize = (\d+);", 8),

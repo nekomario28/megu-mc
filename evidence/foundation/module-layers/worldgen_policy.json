@@ -26,13 +26,15 @@
       "block_registry"
     ],
     [
-      "pack_source"
+      "pack_source",
+      "sound_facts"
     ],
     [
       "json",
       "generation_math",
       "generation_leaf_queue",
       "nbt",
+      "note_block",
       "structure_transform",
       "structure_placement",
       "mineshaft_layout",
@@ -235,6 +237,14 @@
     [
       "structure_template",
       "block_registry"
+    ],
+    [
+      "sound_facts",
+      "json"
+    ],
+    [
+      "sound_facts",
+      "structure_transform"
     ],
     [
       "structure_template",

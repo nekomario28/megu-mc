@@ -27,6 +27,10 @@
       "package": "megu-worldgen",
       "tier": "platform"
     },
+    "redstone": {
+      "package": "megu-redstone",
+      "tier": "platform"
+    },
     "client-kernel": {
       "package": "megu-kernel",
       "tier": "engine"

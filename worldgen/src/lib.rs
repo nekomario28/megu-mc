@@ -17,8 +17,10 @@ pub mod mineshaft;
 pub mod mineshaft_layout;
 pub mod mineshaft_piece;
 pub mod nbt;
+pub mod note_block;
 pub mod pack_source;
 pub mod registry_cell;
+pub mod sound_facts;
 pub mod structure_placement;
 pub mod structure_template;
 pub mod structure_transform;
@@ -33,10 +35,14 @@ mod test_support;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use test_support::{world_guard, WORLD_TEST_LOCK};
+#[cfg(all(any(test, feature = "test-support"), megu_vanilla_data))]
+pub use test_support::require_vanilla_data;
 
 pub type BlockPos = (i32, i32, i32);
 
 pub use json::jparse;
+pub use note_block::NoteBlockInstrument;
+pub use sound_facts::game_event_vibration_frequency;
 
 /// The twelve non-corner cells of a 5x5 end-portal ring anchored at `(ox, oz)`,
 /// each facing inward toward the ring center. Shared between the live portal
@@ -70,8 +76,8 @@ pub(crate) fn name_to_state(name: &str) -> Option<u32> {
     block_registry::breg().and_then(|reg| reg.checked_state(name, &[]))
 }
 
-#[cfg(test)]
-pub(crate) fn block_behaviour_facts_test_ready() -> bool {
+#[cfg(any(test, feature = "test-support"))]
+pub fn block_behaviour_facts_test_ready() -> bool {
     if block_registry::block_behaviour_facts().is_some() {
         return true;
     }

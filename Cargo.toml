@@ -6,6 +6,7 @@ members = [
     "command",
     "proto",
     "worldgen",
+    "redstone",
     "state-store",
     "server-files",
     "mod-offload",
@@ -110,6 +111,9 @@ opt-level = 2
 [profile.dev-iter.package.megu-worldgen]
 opt-level = 2
 
+[profile.dev-iter.package.megu-redstone]
+opt-level = 2
+
 [features]
 # Opt-in CI-only Java fixtures; tests hard-fail without native files.
 native-oracle = []
@@ -146,6 +150,7 @@ megu-core = { path = "core" }
 megu-command = { path = "command" }
 megu-proto = { path = "proto" }
 megu-worldgen = { path = "worldgen" }
+megu-redstone = { path = "redstone" }
 megu-server-files = { path = "server-files" }
 megu-state-store = { path = "state-store" }
 mod-offload = { path = "mod-offload", optional = true }

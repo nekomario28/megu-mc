@@ -1,0 +1,12 @@
+[package]
+name = "megu-redstone"
+version = "0.1.0"
+edition = "2021"
+license = "LGPL-3.0-or-later"
+publish = false
+
+[dependencies]
+megu-worldgen = { path = "../worldgen" }
+
+[dev-dependencies]
+megu-worldgen = { path = "../worldgen", features = ["test-support"] }

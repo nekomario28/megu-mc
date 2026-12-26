@@ -42,9 +42,14 @@ import redstone_fluid_spec_gate as gate  # noqa: E402
 JAR = gate.DEFAULT_JAR
 MAPPINGS = gate.DEFAULT_MAPPINGS
 
-REDSTONE = "src/redstone.rs"
+REDSTONE_ANALOG = "redstone/src/analog.rs"
+REDSTONE_TYPES = "redstone/src/types.rs"
+REDSTONE_ENGINE = "redstone/src/engine.rs"
+REDSTONE_P4B = "redstone/src/tests/p4b_parity_tests.rs"
 FLUID = "src/flowing_fluid.rs"
 PROTOCOL = "src/play_protocol.rs"
+PORTAL_SHAPE_PART = "src/play_protocol_part_11.rs"
+PORTAL_TEST_PART = "src/play_protocol_tests_part_18.rs"
 
 
 def run(argv):
@@ -124,8 +129,13 @@ class AuditRegressions(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
         (self.root / "src").mkdir()
-        for name in audited_files():
-            shutil.copyfile(ROOT / name, self.root / name)
+        (self.root / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
+        extras = {p.relative_to(ROOT).as_posix()
+                  for p in (ROOT / "src").glob("play_protocol*.rs")}
+        for name in sorted(set(audited_files()) | extras | {PORTAL_SHAPE_PART, PORTAL_TEST_PART}):
+            target = self.root / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / name, target)
 
     def tearDown(self):
         self._tmp.cleanup()
@@ -148,29 +158,29 @@ class AuditRegressions(unittest.TestCase):
         self.assertEqual(status, 0, out + err)
 
     def test_a_drifted_push_cap_fails(self):
-        self.rewrite(REDSTONE, "const RS_PISTON_MAX_PUSH: usize = 12;",
-                     "const RS_PISTON_MAX_PUSH: usize = 13;")
+        self.rewrite(REDSTONE_ANALOG, "pub const RS_PISTON_MAX_PUSH: usize = 12;",
+                     "pub const RS_PISTON_MAX_PUSH: usize = 13;")
         self.assert_fails_on("piston.max_push_depth")
 
     def test_a_drifted_repeater_multiplier_fails(self):
-        self.rewrite(REDSTONE, "2 * u64::from(self.delay.clamp(1, 4))",
+        self.rewrite(REDSTONE_TYPES, "2 * u64::from(self.delay.clamp(1, 4))",
                      "3 * u64::from(self.delay.clamp(1, 4))")
         self.assert_fails_on("redstone.repeater_delay")
 
     def test_a_deleted_slime_honey_clash_fails(self):
         self.rewrite(
-            REDSTONE,
+            REDSTONE_ANALOG,
             "        (RsSticky::Slime, RsSticky::Honey) | (RsSticky::Honey, RsSticky::Slime)\n",
             "")
         self.assert_fails_on("piston.slime_honey_non_stick")
 
     def test_a_drifted_burnout_threshold_fails(self):
-        self.rewrite(REDSTONE, "const BURNOUT_THRESHOLD: usize = 8;",
-                     "const BURNOUT_THRESHOLD: usize = 9;")
+        self.rewrite(REDSTONE_ENGINE, "pub const BURNOUT_THRESHOLD: usize = 8;",
+                     "pub const BURNOUT_THRESHOLD: usize = 9;")
         self.assert_fails_on("redstone.torch_burnout")
 
     def test_a_deleted_regression_test_fails(self):
-        self.rewrite(REDSTONE, "fn p4b_parity_observer_two_tick_pulse() {",
+        self.rewrite(REDSTONE_P4B, "fn p4b_parity_observer_two_tick_pulse() {",
                      "fn p4b_parity_observer_pulse_renamed() {")
         self.assert_fails_on("redstone.observer_pulse")
 
@@ -179,17 +189,17 @@ class AuditRegressions(unittest.TestCase):
         self.assert_fails_on("fluid.water_physics")
 
     def test_a_drifted_portal_width_bound_fails(self):
-        self.rewrite(PROTOCOL, "if hi - lo - 1 < 2 || hi - lo - 1 > 21 {",
+        self.rewrite(PORTAL_SHAPE_PART, "if hi - lo - 1 < 2 || hi - lo - 1 > 21 {",
                      "if hi - lo - 1 < 1 || hi - lo - 1 > 21 {")
         self.assert_fails_on("portal.shape_bounds")
 
     def test_a_drifted_portal_search_cap_fails(self):
-        self.rewrite(PROTOCOL, "const SAFE_TRAVEL_MAX_ENTITY_XY: f32 = 4.0;",
+        self.rewrite(PORTAL_SHAPE_PART, "const SAFE_TRAVEL_MAX_ENTITY_XY: f32 = 4.0;",
                      "const SAFE_TRAVEL_MAX_ENTITY_XY: f32 = 5.0;")
         self.assert_fails_on("portal.collision_free_landing")
 
     def test_a_deleted_collision_free_landing_test_fails(self):
-        self.rewrite(PROTOCOL, "fn portal_collision_free_search_nudges_an_obstructed_landing() {",
+        self.rewrite(PORTAL_TEST_PART, "fn portal_collision_free_search_nudges_an_obstructed_landing() {",
                      "fn portal_collision_free_search_renamed() {")
         self.assert_fails_on("portal.collision_free_landing")
 

@@ -174,8 +174,13 @@ pub fn zip_datapack_entries(bytes: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
 /// priority base pack), then the rest by name. Shared by both `worldgen` and
 /// `block_registry` so neither depends on the other to enumerate packs.
 pub fn pack_dirs() -> Vec<std::path::PathBuf> {
-    let base = std::path::Path::new(DATAPACK_DIRECTORY);
-    let mut dirs: Vec<std::path::PathBuf> = std::fs::read_dir(base)
+    let cwd = std::path::PathBuf::from(DATAPACK_DIRECTORY);
+    let base = if cwd.is_dir() {
+        cwd
+    } else {
+        std::path::Path::new(env!("MEGU_REPO_ROOT")).join(DATAPACK_DIRECTORY)
+    };
+    let mut dirs: Vec<std::path::PathBuf> = std::fs::read_dir(&base)
         .map(|rd| rd.flatten().map(|e| e.path()).collect())
         .unwrap_or_default();
     dirs.sort_by_key(|p| {

@@ -38,6 +38,7 @@ RUST_SCOPES = (
     "state-store/src",
     "create-adapter/src",
     "worldgen/src",
+    "redstone/src",
     "src",
 )
 WORKSPACE_LIBRS = (
@@ -51,6 +52,7 @@ WORKSPACE_LIBRS = (
     "state-store/src/lib.rs",
     "create-adapter/src/lib.rs",
     "worldgen/src/lib.rs",
+    "redstone/src/lib.rs",
 )
 EXCLUDED_PARTS = {".git", "target", "node_modules", "evidence"}
 
@@ -443,8 +445,8 @@ PANIC_PATH_BASELINE = {
     'src/play_protocol_part_15.rs': 1,
     'src/play_protocol_session.rs': 2,
     'src/player_mechanisms.rs': 4,
-    'src/redstone.rs': 1,
-    'src/redstone_world.rs': 1,
+    'redstone/src/adapter.rs': 1,
+    'redstone/src/engine.rs': 1,
     'src/save_v2.rs': 17,
     'src/scheduled_ticks.rs': 38,
     'src/server_reliability.rs': 1,

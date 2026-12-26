@@ -890,6 +890,7 @@ dependencies = [
  "megu-command",
  "megu-core",
  "megu-proto",
+ "megu-redstone",
  "megu-server-files",
  "megu-state-store",
  "megu-wasm-mod-runtime",
@@ -978,6 +979,13 @@ name = "megu-proto"
 version = "0.1.0"
 dependencies = [
  "megu-core",
+]
+
+[[package]]
+name = "megu-redstone"
+version = "0.1.0"
+dependencies = [
+ "megu-worldgen",
 ]
 
 [[package]]
