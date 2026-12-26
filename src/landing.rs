@@ -779,7 +779,7 @@ fn velocity_axis_i16(value: f64) -> i16 {
     (value.clamp(-3.9, 3.9) * 8000.0).round() as i16
 }
 
-fn send_player_velocity(me: &Client, vx: f64, vy: f64, vz: f64) {
+pub(crate) fn send_player_velocity(me: &Client, vx: f64, vy: f64, vz: f64) {
     let pkt = velocity_pkt(
         me.eid,
         velocity_axis_i16(vx),
@@ -925,7 +925,6 @@ pub fn frogspawn_breaks_on_entity(block_name: &str, entity_id: &str) -> bool {
     block_name == "minecraft:frogspawn"
         && matches!(entity_id, "minecraft:falling_block" | "falling_block")
 }
-
 /// Vanilla 1.21.1 `BlockBehaviour.entityInside` dispatcher for non-player
 /// entities (`WaterlilyBlock`, `ButtonBlock`, `CropBlock`/`PitcherCropBlock`,
 /// `FrogspawnBlock`, and `BigDripleafBlock`). Uses block tags from `BReg` for
@@ -948,6 +947,9 @@ pub fn dispatch_entity_inside_block(
         return false;
     }
     let name = reg.name_of(st);
+    if name == "minecraft:bubble_column" {
+        return bubble_column_entity_inside_block(reg, dim, bx, by, bz);
+    }
     if name == "minecraft:lily_pad" && waterlily_breaks_on_entity(entity_id) {
         let air = reg.state_of("minecraft:air", None);
         if set_block_if_dim(dim, bx, by, bz, air, Some(st)) {
@@ -1046,7 +1048,7 @@ fn dispatch_entity_inside(me: &Client, step: &MoveStep, feet: u32) -> bool {
             *air = (*air + 4).min(max_air);
             drop(air);
             send_player_velocity(me, dx, next_vy, dz);
-            reset_fall = true;
+            reset_fall = !above_is_air;
         }
         "minecraft:cobweb" => {
             if !invulnerable {
@@ -1353,7 +1355,7 @@ pub(crate) fn player_fall_distance(c: &Client) -> f64 {
         .filter(|s| s.tracked && (s.fall_from - peak).abs() <= 1e-9)
         .map_or(0.0, |s| s.distance)
 }
-fn save_player_fall_state(eid: i32, distance: f64, fall_from: f64) {
+pub(crate) fn save_player_fall_state(eid: i32, distance: f64, fall_from: f64) {
     let mut states = player_fall_states().lock().unwrap_or_else(|e| e.into_inner());
     if states.len() >= MAX_PLAYER_FALL_STATES && !states.contains_key(&eid) {
         if let Some(stale) = states.keys().next().copied() { states.remove(&stale); }
@@ -2451,9 +2453,12 @@ mod tests {
         // BubbleColumnBlock.entityInside refills player air supply.
         let bubble = reg.with_prop(reg.state_of("minecraft:bubble_column", None), "drag", "false");
         *client.air.lock().unwrap_or_else(|e| e.into_inner()) = 100;
-        let reset = dispatch_entity_inside(&client, &step, bubble);
-        assert!(reset, "bubble column must reset fall distance");
+        let above_pos = (pos.0, pos.1 + 2, pos.2);
+        let orig_above = block_at_dim(DimId::Overworld, above_pos.0, above_pos.1, above_pos.2);
+        set_block_dim(DimId::Overworld, above_pos.0, above_pos.1, above_pos.2, reg.state_of("minecraft:stone", None));
+        assert!(dispatch_entity_inside(&client, &step, bubble));
         assert_eq!(*client.air.lock().unwrap_or_else(|e| e.into_inner()), 104);
+        set_block_dim(DimId::Overworld, above_pos.0, above_pos.1, above_pos.2, orig_above);
 
         // BigDripleafBlock.entityInside tilts `none` -> `unstable`.
         let feet_pos = (pos.0, pos.1 + 1, pos.2);

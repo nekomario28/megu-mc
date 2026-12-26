@@ -159,8 +159,6 @@ ALLOW_OVERWORLD = (
      'Overworld level)'),
     ('src/main.rs', 'snow_accumulate_tick', r'RAINING|dim != DimId::Overworld',
      'vanilla snow accumulation is Overworld precipitation'),
-    ('src/main.rs', 'fire_random_tick', r'dim == DimId::Overworld',
-     'rain extinguishing fire is vanilla Overworld precipitation'),
     ('src/main.rs', 'crop_random_tick', r'directional_shadow_light_enabled',
      'opt-in SERVER-DIRECTIONAL-SHADOW gameplay lane, gated on its own setting'),
     ('src/natural_spawner.rs', 'live_overworld_passive_spawn_tick', r'.',

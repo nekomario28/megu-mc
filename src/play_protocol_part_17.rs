@@ -1589,72 +1589,11 @@ fn play_c2s_world_interaction_inner(
             // Fluid and mob buckets (`BucketItem` and `MobBucketItem`) return
             // `InteractionResult.PASS` from `useOn` (`0x38`) and resolve through
             // `BucketItem.use` (`0x39` -> `try_use_bucket_air`) with POV raycasting.
-            // Bed interaction resolves the pair before occupancy or respawn state.
-            if default_block_use && block_registry::breg().is_some_and(|registry| {
-                let name = registry.name_of(clicked);
-                registry.in_tag(clicked, "minecraft:beds") || name.ends_with("_bed")
-            }) {
-                let state = block_at_dim(dim, x, y, z);
-                let pair = block_registry::breg().and_then(|registry| {
-                    bed_head_and_foot(
-                        x, y, z,
-                        &registry.get_prop(state, "part")?,
-                        &registry.get_prop(state, "facing")?,
-                    )
-                });
-                let Some((head, foot)) = pair else {
-                    let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
-                    return PlayPacketControl::Skip;
-                };
-                let bed_works = crate::worldgen::dim_bed_works(dim);
-                if !bed_works {
-                    explode_nonworking_bed(dim, head, foot, x, y, z);
-                } else {
-                    let occupied = client_snapshot().iter().any(|c| {
-                        c.eid != me.eid && c.sleeping.lock().unwrap_or_else(|e| e.into_inner())
-                            .is_some_and(|s| s.bed == head)
-                    });
-                    let angle = me.pos.lock().unwrap_or_else(|e| e.into_inner()).3;
-                    let position = (head.0 as f64 + 0.5, head.1 as f64 + 1.0, head.2 as f64 + 0.5);
-                    *me.spawn_pt.lock().unwrap_or_else(|e| e.into_inner()) = Some((position.0, position.1, position.2, angle));
-                    *me.spawn_dim.lock().unwrap_or_else(|e| e.into_inner()) = dim;
-                    let inventory = me.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    let mut snapshot = PlayerSave::capture(&me, client_dim_pos(&me), &inventory);
-                    snapshot.respawn = Some(SpawnTarget { kind: SpawnTargetKind::Bed, dim, position, angle, forced: false });
-                    saved_players().lock().unwrap_or_else(|e| e.into_inner()).insert(me.uuid, snapshot);
-                    let mut spawn = Vec::new();
-                    write_pos(&mut spawn, head.0, head.1, head.2);
-                    spawn.extend_from_slice(&angle.to_be_bytes());
-                    let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x56, spawn);
-                    let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x6c, system_chat("Respawn point set"));
-                    let sleep_ok = sleep_window_open();
-                    let creative = *me.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1;
-                    let monsters_nearby = !creative && {
-                        let (bx, by, bz) = (f64::from(head.0) + 0.5, f64::from(head.1), f64::from(head.2) + 0.5);
-                        mobs().lock().unwrap_or_else(|e| e.into_inner()).iter().any(|m| {
-                            if m.dim != dim
-                                || *m.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0
-                                || entity_category_1211(m.etype) != EntityMobCategory::Monster
-                            {
-                                return false;
-                            }
-                            let (mx, my, mz, ..) = *m.pos.lock().unwrap_or_else(|e| e.into_inner());
-                            (mx - bx).abs() <= 8.0 && (my - by).abs() <= 5.0 && (mz - bz).abs() <= 8.0
-                        })
-                    };
-                    if sleep_ok && !occupied && !monsters_nearby {
-                        enter_bed(&me, head.0, head.1, head.2);
-                    } else {
-                        let key = if occupied {
-                            "block.minecraft.bed.occupied"
-                        } else if !sleep_ok {
-                            "block.minecraft.bed.no_sleep"
-                        } else {
-                            "block.minecraft.bed.not_safe"
-                        };
-                        let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x4c, translate_component_nbt(key));
-                    }
-                }
+            // `BedBlock.useWithoutItem`: head normalization, non-working blast
+            // at the head, and the head blockstate's `occupied` gate live in
+            // `use_bed` (`survival_block_parity.rs`).
+            if default_block_use && is_bed_state(clicked) {
+                use_bed(&me, dim, (x, y, z));
                 let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
                 return PlayPacketControl::Skip;
             }
@@ -1715,14 +1654,18 @@ fn play_c2s_world_interaction_inner(
                 let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
                 inv.get(&held_player_menu_slot(held_slot)).cloned()
             };
-            // `BoneMealItem.useOn`: growth runs before generic placement,
-            // and exactly one item is consumed only when the target can
-            // actually grow. Mature crops pass the interaction through.
+            // `BoneMealItem.useOn`: growCrop first, then a sturdy face's adjacent
+            // water source; event 1505 fires at whichever cell grew.
             if let Some((item, _, _)) = held {
-                if item_to_name(item) == Some("bone_meal") && try_bonemeal_growth(dim, x, y, z) {
-                    consume_one_held_item(&me, held_slot);
-                    let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
-                    return PlayPacketControl::Skip;
+                if item_to_name(item) == Some("bone_meal") {
+                    if let Some((ex, ey, ez)) =
+                        bonemeal_use_on(dim, x, y, z, face.clamp(0, 5) as usize)
+                    {
+                        sync_local_world_event(dim, ex, ey, ez, 1505, 15, -1);
+                        consume_one_held_item(&me, held_slot);
+                        let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
+                        return PlayPacketControl::Skip;
+                    }
                 }
             }
             // `AxeItem`/`HoeItem`/`ShovelItem`/`HoneycombItem.useOn`: strip,
@@ -1734,7 +1677,7 @@ fn play_c2s_world_interaction_inner(
                     return PlayPacketControl::Skip;
                 }
                 // Farmland crop seeds (`#minecraft:crops`) on any farmland
-                // moisture state -> place age-0 crop + register + consume seed.
+                // moisture state -> place age-0 crop + consume seed.
                 if let Some((reg, item_name)) =
                     crate::block_registry::breg().zip(item_to_name(item))
                 {
@@ -1751,10 +1694,6 @@ fn play_c2s_world_interaction_inner(
                                 );
                                 return PlayPacketControl::Skip;
                             }
-                            crops()
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .insert((dim, tx, ty, tz), 0);
                             consume_one_held_item(&me, held_slot);
                             let _ = send_packet(
                                 &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),

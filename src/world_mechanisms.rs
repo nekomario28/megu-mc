@@ -1,5 +1,4 @@
 // R7 GP-7 evaluators. Included by main.rs alongside BlockPos and the wire helpers.
-
 /// Resolve a fluid reaction to the block-registry state used by the world writer.
 fn fluid_solidification_state(reaction: flowing_fluid::Solidification) -> Option<u32> {
     let name = match reaction {
@@ -10,13 +9,11 @@ fn fluid_solidification_state(reaction: flowing_fluid::Solidification) -> Option
     };
     crate::block_registry::breg().map(|registry| registry.state_of(name, None))
 }
-
 /// Empty-collision hosts that water replaces instead of waterlogging. Rails and other
 /// SimpleWaterloggedBlocks retain their host and therefore stay out of this set.
 fn fluid_washes_away(reg: &crate::block_registry::BReg, state: u32) -> bool {
     !reg.is_air(state) && !reg.is_liquid(state) && crate::structure_template::holds_fluid(reg, state)
 }
-
 /// One live mob as the tick's block-entity passes see it. The conduit's hunt
 /// scan needs three things a bare `(etype, pos)` cannot answer: the entity id
 /// to damage *that* mob, whether it is still alive (`Entity.isAlive`), and
@@ -28,7 +25,6 @@ struct LiveMobSnapshot {
     alive: bool,
     in_water_or_rain: bool,
 }
-
 /// Per-tick scratch for [`tick_world_block_entities`]: the mob snapshot and
 /// the crafter re-poll list are rebuilt every tick but never escape the
 /// pass, so they ride one bounded thread-local instead of two fresh `Vec`s
@@ -46,7 +42,6 @@ thread_local! {
     static BE_TICK_SCRATCH: std::cell::RefCell<BeTickScratch> =
         std::cell::RefCell::new(BeTickScratch::default());
 }
-
 /// Per-dimension dispatch observability for [`tick_world_block_entities`].
 /// Counts live behind their own map (not inside the position entry) so a
 /// cache rebuild cannot reset them, and per-dim so concurrent ticks of
@@ -61,12 +56,10 @@ struct BeDimCounts {
     rebuilds: AtomicU64,
     hits: AtomicU64,
 }
-
 fn be_dim_counts() -> &'static Mutex<HashMap<DimId, Arc<BeDimCounts>>> {
     static COUNTS: OnceLock<Mutex<HashMap<DimId, Arc<BeDimCounts>>>> = OnceLock::new();
     COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
-
 fn be_counts_for(dim: DimId) -> Arc<BeDimCounts> {
     be_dim_counts()
         .lock()
@@ -75,7 +68,6 @@ fn be_counts_for(dim: DimId) -> Arc<BeDimCounts> {
         .or_insert_with(|| Arc::new(BeDimCounts::default()))
         .clone()
 }
-
 /// One dimension's cached sorted position list. `fingerprint` covers every
 /// `(pos, kind)` pair of the ticking-capable entities in the dimension, so a
 /// match proves the sorted list is still exact.
@@ -87,12 +79,10 @@ struct BeTickPositions {
     /// churn cannot invalidate the list.
     positions: Arc<Vec<(i32, i32, i32)>>,
 }
-
 fn be_tick_positions() -> &'static Mutex<HashMap<DimId, BeTickPositions>> {
     static CACHE: OnceLock<Mutex<HashMap<DimId, BeTickPositions>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
-
 /// The tick loop's machine arms, as a discriminant for the position
 /// fingerprint. `0` marks the families that fall through to `_`.
 fn be_tick_kind(entity: &VanillaBlockEntity) -> u8 {
@@ -108,7 +98,6 @@ fn be_tick_kind(entity: &VanillaBlockEntity) -> u8 {
         _ => 0,
     }
 }
-
 /// splitmix64-style lane mixer for the position fingerprint — order-free
 /// (per-key lanes are summed), deterministic, and far cheaper than a
 /// cryptographic hash over what is only a cache key, not a security check.
@@ -123,7 +112,6 @@ fn be_fp_mix(a: u64, b: u64) -> (u64, u64) {
         finish(b ^ 0xC2B2_AE3D_27D4_EB4F),
     )
 }
-
 /// Order-independent 128-bit fingerprint of the dimension's ticking
 /// `(pos, kind)` set. The registry is a plain `Mutex<HashMap>` that
 /// `save_v2`'s footer restore rewrites directly, so no mutation hook exists
@@ -193,7 +181,6 @@ fn be_dim_tick_state(
     }
     ((u128::from(hi) << 64) | u128::from(lo), needs_mobs)
 }
-
 fn spawner_has_player(
     spawner: &MobSpawnerBlockEntity,
     (x, y, z): BlockPos,
@@ -382,7 +369,6 @@ impl WorldBorderUpdate {
         (id, out)
     }
 }
-
 fn write_border_duration(out: &mut Vec<u8>, ms: i64) {
     if ms < 0 {
         // write_varint uses five bytes for i32-range negatives. VarLong retains all 64 bits.
@@ -392,13 +378,11 @@ fn write_border_duration(out: &mut Vec<u8>, ms: i64) {
         write_varint(out, ms);
     }
 }
-
 fn write_doubles(out: &mut Vec<u8>, values: [f64; 2]) {
     for value in values {
         out.extend_from_slice(&value.to_be_bytes());
     }
 }
-
 #[derive(Debug, PartialEq, Eq)]
 struct WorldBorderFeedback {
     key: &'static str,
@@ -3159,6 +3143,7 @@ fn crop_growth_speed_with_diagonal(
     speed
 }
 
+#[cfg(test)]
 fn eval_crop_random_tick(input: CropTickInput) -> Option<u8> {
     eval_crop_random_tick_with_diagonal(input, false)
 }
@@ -6489,6 +6474,7 @@ mod stage12_live_wiring_tests {
     }
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FireTickInput {
     age: u8,
@@ -6504,6 +6490,7 @@ struct FireTickInput {
     burnout_roll: u8,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FireTickResult {
     extinguished: bool,
@@ -6512,6 +6499,7 @@ struct FireTickResult {
     burned_out: bool,
 }
 
+#[cfg(test)]
 fn eval_fire_tick(input: FireTickInput) -> FireTickResult {
     let mut result = FireTickResult {
         extinguished: false,
@@ -12003,6 +11991,10 @@ mod p1a_random_tick_and_gamerule_tests {
                 }
             }
         }
+        let old_fire_ticks = std::mem::replace(
+            &mut *block_ticks().lock().unwrap_or_else(|e| e.into_inner()),
+            scheduled_ticks::ScheduledTicks::new(),
+        );
         cells.set(12, 150, 0, reg.state_of("minecraft:fire", None));
         RAINING.store(60, Ordering::Relaxed);
         // Vanilla rain extinction is a probability roll, not a deterministic
@@ -12010,23 +12002,24 @@ mod p1a_random_tick_and_gamerule_tests {
         // consumes RNG first. The bounded run still fails if the production
         // rain wire disappears.
         assert!(
-            tick_until(reg, 12, 150, 0, 64, || block_at(12, 150, 0) == 0),
+            fire_tick_until(reg, 12, 150, 0, 64, || block_at(12, 150, 0) == 0),
             "rain on a sky-exposed fire must extinguish it"
         );
         RAINING.store(0, Ordering::Relaxed);
 
         cells.set(13, 150, 0, reg.state_of("minecraft:fire", None));
         assert!(
-            tick_until(reg, 13, 150, 0, 200, || block_at(13, 150, 0) == 0),
+            fire_tick_until(reg, 13, 150, 0, 200, || block_at(13, 150, 0) == 0),
             "a fire with no flammable neighbours must burn out"
         );
 
         let fire = reg.state_of("minecraft:fire", None);
+        cells.set(14, 149, 0, reg.state_of("minecraft:netherrack", None));
         cells.set(14, 150, 0, fire);
         cells.set(14, 150, 1, reg.state_of("minecraft:oak_planks", None));
         GR_DO_FIRE_TICK.store(0, Ordering::Relaxed);
         for _ in 0..64 {
-            on_random_tick(reg, 14, 150, 0);
+            fire_tick_until(reg, 14, 150, 0, 1, || false);
         }
         assert_eq!(
             block_at(14, 150, 0),
@@ -12041,9 +12034,10 @@ mod p1a_random_tick_and_gamerule_tests {
         GR_DO_FIRE_TICK.store(1, Ordering::Relaxed);
         // ...and re-enabled, the same fixture must ignite the planks.
         assert!(
-            tick_until(reg, 14, 150, 0, 4000, || block_at(14, 150, 1) == fire),
-            "doFireTick=true must let fire spread to a flammable neighbour"
+            fire_tick_until(reg, 14, 150, 0, 4000, || reg.name_of(block_at(14, 150, 1)) != "minecraft:oak_planks"),
+            "doFireTick=true must let fire consume a flammable neighbour"
         );
+        *block_ticks().lock().unwrap_or_else(|e| e.into_inner()) = old_fire_ticks;
 
         // --- leaves: a distance-7 non-persistent leaf decays; a persistent one
         // does not.
@@ -12194,9 +12188,14 @@ mod p1a_random_tick_and_gamerule_tests {
         }
         cells.set(4, 150, 0, fire);
         cells.set(4, 150, 1, reg.state_of("minecraft:oak_planks", None));
+        let old_fire_ticks = std::mem::replace(
+            &mut *block_ticks().lock().unwrap_or_else(|e| e.into_inner()),
+            scheduled_ticks::ScheduledTicks::new(),
+        );
         for _ in 0..40 {
-            on_random_tick(reg, 4, 150, 0);
+            fire_tick_until(reg, 4, 150, 0, 1, || false);
         }
+        *block_ticks().lock().unwrap_or_else(|e| e.into_inner()) = old_fire_ticks;
         assert_eq!(block_at(4, 150, 0), fire, "doFireTick=false froze the fire");
         assert_eq!(name(4, 150, 1), "minecraft:oak_planks");
 
@@ -17149,3 +17148,4 @@ mod w24_world_mechanisms_tests {
         set_block_dim(dim, sx + 1, sy - 1, sz, air);
     }
 }
+include!("fluid_fire_parity.rs");

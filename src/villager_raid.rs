@@ -1151,6 +1151,7 @@ struct TradeExecutionOutcome {
     villager_xp: i32,
     level_before: VillagerLevel,
     level_after: VillagerLevel,
+    xp_orb: i32,
 }
 
 fn merchant_stack_empty(stack: &Stack) -> bool {
@@ -1523,6 +1524,7 @@ struct Villager {
 
 impl Villager {
     fn new(id: VillageUuid, profession: VillagerProfession) -> Self {
+        villager_merchant_forget(id);
         Self {
             id,
             profession,
@@ -1795,7 +1797,9 @@ impl Villager {
         position: BlockPos,
         world_time: u64,
     ) -> (VillagerActivity, Option<BlockPos>) {
-        self.tick_brain(pois, position, world_time, world_time, false, false)
+        let result = self.tick_brain(pois, position, world_time, world_time, false, false);
+        self.tick_merchant_update();
+        result
     }
 
     fn tick_brain(
@@ -1897,7 +1901,7 @@ impl Villager {
     }
 
     fn level(&self) -> VillagerLevel {
-        VillagerLevel::from_xp(self.villager_xp)
+        villager_merchant_level(self)
     }
 
     fn start_trading(
@@ -1976,17 +1980,14 @@ impl Villager {
         if expected.is_some_and(|expected| expected != offer) {
             return Err(TradeRejection::StaleOffer);
         }
+        let xp_reward = offer.xp_reward;
         let [consumed_a, consumed_b] = offer.take(payments, items)?;
         let result = offer.result.clone();
-        self.villager_xp = self.villager_xp.wrapping_add(offer.xp_reward);
+        // `Villager.rewardTradeXp` only queues the 40-tick career update; the
+        // level and its offers advance later in `customServerAiStep`.
+        let xp_orb = self.reward_trade_xp(xp_reward);
         self.gossip.add(player, GossipType::Trading, 2);
         let level_after = self.level();
-        if level_after != level_before {
-            for unlock in (level_before as u8 + 1)..=(level_after as u8) {
-                let Some(level) = [None, Some(VillagerLevel::Novice), Some(VillagerLevel::Apprentice), Some(VillagerLevel::Journeyman), Some(VillagerLevel::Expert), Some(VillagerLevel::Master)][usize::from(unlock)] else { continue };
-                unlock_villager_trade_level(self, level);
-            }
-        }
         Ok({
             // `Villager.performTrade` awards `Stats.TRADED_WITH_VILLAGER` and
             // fires `CriteriaTriggers.VILLAGER_TRADE` for the trading player;
@@ -2005,6 +2006,7 @@ impl Villager {
                 villager_xp: self.villager_xp,
                 level_before,
                 level_after,
+                xp_orb,
             }
         })
     }
@@ -2448,17 +2450,7 @@ impl Raid {
         if omen_level == 0 || regular_waves == 0 {
             return None;
         }
-        let (mut sum, mut count) = ([0_i64; 3], 0_i64);
-        for ((x, y, z), _) in pois.claimed_near(position) {
-            sum[0] += i64::from(x);
-            sum[1] += i64::from(y);
-            sum[2] += i64::from(z);
-            count += 1;
-        }
-        if count == 0 {
-            return None;
-        }
-        let [x, y, z] = sum.map(|axis| axis.div_euclid(count) as i32);
+        let (x, y, z) = pois.village_raid_center(position);
         *omen = None;
         Some(Self {
             center: (x, y, z),
@@ -2541,112 +2533,16 @@ impl Raid {
         }
     }
 
-    // Call once per game tick. The caller counts surviving villagers in this village
-    // and spawns or rewards entities in response to the returned event.
-    //
-    // `entity_ticking` is `ServerLevel.isPositionEntityTicking(center)`: vanilla
-    // `Raid.tick` gates the whole ONGOING body on `active`, which it recomputes
-    // from `Level.hasChunkAt(center)` each tick. A raid whose village nobody is
-    // near therefore holds still — no `ticksActive`, no village question, no
-    // wave — instead of failing because its villagers and POIs are not loaded.
+    // Unit tests keep the 3-argument entry point (Normal difficulty); the
+    // live raid ticker passes the world difficulty explicitly.
+    #[cfg(test)]
     fn tick(
         &mut self,
         pois: &PoiRegistry,
-        living_villagers: usize,
+        _living_villagers: usize,
         entity_ticking: bool,
     ) -> Option<RaidEvent> {
-        match self.state {
-            RaidState::Stopped => return None,
-            // `Raid.tick`'s celebration branch runs outside the `active` gate:
-            // a finished raid celebrates and stops on its own clock.
-            RaidState::Victory | RaidState::Loss | RaidState::Celebrating => {
-                self.state = RaidState::Celebrating;
-                self.countdown -= 1;
-                if self.countdown == 0 {
-                    self.stop();
-                }
-                return None;
-            }
-            RaidState::InProgress => {}
-        }
-        if !entity_ticking {
-            return None;
-        }
-
-        // `Raid.tick` re-anchors the raid on a neighbouring village section
-        // before it judges the village: breaking the beds a raid started from
-        // relocates the fight, it does not end it.
-        if !pois.is_village(self.center) {
-            self.move_center_to_nearby_village_section(pois);
-        }
-        if !pois.is_village(self.center) {
-            // Vanilla only declares LOSS for a raid that already spawned a
-            // wave; one that never started is stopped without an event.
-            if self.waves_spawned == 0 {
-                self.stop();
-                return None;
-            }
-            self.state = RaidState::Loss;
-            self.countdown = RAID_CELEBRATION_TICKS;
-            self.remaining.clear();
-            self.roster.clear();
-            return Some(RaidEvent::Loss);
-        }
-
-        self.ticks_elapsed = self.ticks_elapsed.saturating_add(1);
-
-        if living_villagers == 0 || self.ticks_elapsed >= RAID_TIMEOUT_TICKS {
-            self.state = RaidState::Loss;
-            self.countdown = RAID_CELEBRATION_TICKS;
-            self.remaining.clear();
-            self.roster.clear();
-            return Some(RaidEvent::Loss);
-        }
-        if !self.remaining.is_empty() {
-            return None;
-        }
-        if self.waves_spawned == self.total_waves {
-            self.state = RaidState::Victory;
-            self.countdown = RAID_CELEBRATION_TICKS;
-            return Some(RaidEvent::Victory {
-                participants: self.participants.iter().copied().collect(),
-                effect: HeroOfTheVillage {
-                    level: self.omen_level,
-                    duration_ticks: 48_000,
-                },
-            });
-        }
-
-        self.countdown -= 1;
-        if self.countdown > 0 {
-            return None;
-        }
-        self.waves_spawned += 1;
-        self.countdown = RAID_WAVE_COUNTDOWN;
-        let row = usize::from(self.waves_spawned.min(self.regular_waves) - 1);
-        let counts = RAID_BASE_WAVES[row];
-        let captain = RaiderType::ALL
-            .into_iter()
-            .take(3)
-            .find(|kind| counts[*kind as usize] > 0)
-            .map(|kind| {
-                let slot = RaiderType::ALL
-                    .into_iter()
-                    .take_while(|candidate| *candidate != kind)
-                    .map(|candidate| usize::from(counts[candidate as usize]))
-                    .sum();
-                RaidRaiderId {
-                    wave: self.waves_spawned,
-                    slot,
-                }
-            });
-        let wave = RaidWave {
-            number: self.waves_spawned,
-            counts,
-            captain,
-        };
-        self.remaining.extend(wave.raiders().map(|(id, _)| id));
-        Some(RaidEvent::SpawnWave(wave))
+        self.tick_with_difficulty(pois, entity_ticking, RaidDifficulty::Normal)
     }
 }
 
@@ -6525,6 +6421,7 @@ fn live_villager_locations() -> Vec<VillagerLocation> {
 
 /// Reconcile POI claims before advancing villager schedules and restocks.
 fn live_villager_tick(tick: u64) {
+    live_drain_pending_trade_orbs();
     let live = live_villager_locations();
     let mut villagers = village_lock(live_villagers());
     if live.is_empty() && villagers.is_empty() {
@@ -6557,6 +6454,7 @@ fn live_villager_tick(tick: u64) {
     family.retain(|eid, _| live_eids.contains(eid));
     let mut farmer_jobs = Vec::new();
     let mut brain_moves: Vec<(i32, DimId, BlockPos, VillagerActivity)> = Vec::new();
+    let mut regen_villagers: Vec<i32> = Vec::new();
     // `Villager.DATA_VILLAGER_DATA` dirty edges: profession/level mutations
     // (POI claims, trades, cures) sync after the `live_villagers` lock drops.
     let mut meta_dirty: Vec<(i32, i32, i32, DimId, BlockPos)> = Vec::new();
@@ -6604,6 +6502,9 @@ fn live_villager_tick(tick: u64) {
         let (activity, brain_target) = with_village_pois(dim, |pois| {
             villager.tick_brain(pois, position, world_time, day_time, baby, panicking)
         });
+        if villager.tick_merchant_update() {
+            regen_villagers.push(eid);
+        }
         if let Some(target_pos) = brain_target {
             if target_pos != position {
                 brain_moves.push((eid, dim, target_pos, activity));
@@ -6639,6 +6540,9 @@ fn live_villager_tick(tick: u64) {
     // visiting the villager registry.
     drop(family);
     drop(villagers);
+    for eid in regen_villagers {
+        live_apply_villager_regeneration(eid);
+    }
     if !brain_moves.is_empty() {
         live_villager_step_brain_targets(&brain_moves);
     }
@@ -7419,13 +7323,22 @@ fn raid_omen_expire_tick(client: &Client, amplifier: i32) {
     let omen_level = u8::try_from(amplifier + 1)
         .unwrap_or(u8::MAX)
         .clamp(1, MAX_RAID_OMEN_LEVEL);
-    // `getOrCreateRaid` + `absorbRaidOmen`: a live raid at the village absorbs
-    // the omen level instead of a second raid stacking on the same center.
+    // `Raids.createOrExtendRaid` computes the averaged village center before
+    // `getOrCreateRaid` -> `ServerLevel.getRaidAt(center)` (strict 96-block
+    // `getNearbyRaid` search), so an existing active raid at that village
+    // absorbs the omen level instead of a second raid stacking on it.
+    let raid_center = live_raid_village_center(origin_dim, origin_pos);
     let extended = {
         let mut raids = village_lock(saved_raids());
-        let found = raids.iter_mut().find(|(raid_dim, raid)| {
-            *raid_dim == origin_dim && villager_within(origin_pos, raid.center, RAID_TRACKING_RADIUS)
-        });
+        let tracking_sq = raid_tracking_dist_sqr();
+        let found = raids
+            .iter_mut()
+            .filter(|(raid_dim, raid)| {
+                *raid_dim == origin_dim
+                    && raid.state == RaidState::InProgress
+                    && raid_block_dist_sqr(raid.center, raid_center) < tracking_sq
+            })
+            .min_by_key(|(_, raid)| raid_block_dist_sqr(raid.center, raid_center));
         match found {
             Some((_, raid)) => {
                 // `!raid.isStarted() || raid.getRaidOmenLevel() < max`.
@@ -7950,19 +7863,6 @@ fn live_raid_nearest_player(
     best
 }
 
-fn living_villagers_near(dim: DimId, center: BlockPos) -> usize {
-    let villager_etype = name_to_etype("villager");
-    village_lock(mobs())
-        .iter()
-        .filter(|mob| {
-            mob.dim == dim
-                && Some(mob.etype) == villager_etype
-                && village_mob_alive(mob)
-                && villager_within(village_mob_block_pos(mob), center, 64)
-        })
-        .count()
-}
-
 /// Vanilla `Axolotl.a(cmx)` (`applySupportingEffects`): refresh the player's
 /// Regeneration to `min(2400, 100 + amplifier)` ticks and clear Mining
 /// Fatigue. Raid mob defeats are the player-attributed kills this lane can
@@ -8216,10 +8116,11 @@ fn live_raid_step() {
                 };
                 total.max(1)
             });
-            let living = living_villagers_near(*dim, raid.center);
             let entity_ticking = !paused(*dim, raid.center);
             let before = raid.center;
-            let event = with_village_pois(*dim, |pois| raid.tick(pois, living, entity_ticking));
+            let event = with_village_pois(*dim, |pois| {
+                raid.tick_with_difficulty(pois, entity_ticking, raid_difficulty())
+            });
             if raid.center != before {
                 moved.push((*dim, before, raid.center));
             }
@@ -9851,6 +9752,8 @@ mod villager_raid_tests {
     const BOOK: i64 = 925;
     const EMERALD: i64 = 806;
     const ENDER_PEARL: i64 = 993;
+    static NEXT_VILLAGER_ID: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(1);
 
     #[test]
     fn vanilla_mobs2_golem_construction_requires_iron_t_or_two_snow_blocks() {
@@ -10326,7 +10229,9 @@ mod villager_raid_tests {
         pois.register(BED, PoiKind::Bed);
         pois.register(JOB_SITE, PoiKind::JobSite(VillagerProfession::Librarian));
         pois.register(BELL, PoiKind::Bell);
-        let mut villager = Villager::new([3; 16], VillagerProfession::None);
+        let mut id = [3; 16];
+        id[..8].copy_from_slice(&NEXT_VILLAGER_ID.fetch_add(1, Ordering::Relaxed).to_be_bytes());
+        let mut villager = Villager::new(id, VillagerProfession::None);
         for pos in [BED, JOB_SITE, BELL] {
             assert!(villager.claim_poi(&mut pois, pos));
         }
@@ -10593,6 +10498,20 @@ mod villager_raid_tests {
             );
             assert_eq!(menu.payments, [stack(WHEAT, 1), stack(BOOK, 1)]);
             assert_eq!(villager.villager_xp, xp);
+            // `Villager.rewardTradeXp` queues the level-up for 40 ticks and
+            // `customServerAiStep` advances one level only after the trade
+            // window closes; the old immediate multi-level unlock was not vanilla.
+            let pending = villager_merchant_state(&villager)
+                .is_some_and(|state| state.update_merchant_timer > 0);
+            if pending {
+                assert_ne!(villager.level(), level);
+                villager.stop_trading();
+                for _ in 0..39 {
+                    assert!(!villager.tick_merchant_update());
+                }
+                assert!(villager.tick_merchant_update());
+                assert!(villager.start_trading(&pois, PLAYER, None));
+            }
             assert_eq!(villager.level(), level);
         }
         assert_eq!(villager.gossip.reputation(PLAYER), 10);
@@ -10940,7 +10859,10 @@ mod villager_raid_tests {
         assert_eq!(inputs, [stack(WHEAT, 3), stack(BOOK, 1)]);
         assert_eq!(result.villager_xp, 10);
         assert_eq!(result.level_before, VillagerLevel::Novice);
-        assert_eq!(result.level_after, VillagerLevel::Apprentice);
+        // Vanilla 1.21.1 `rewardTradeXp` only queues the 40-tick career update;
+        // the level must remain Novice until `customServerAiStep` fires.
+        assert_eq!(result.level_after, VillagerLevel::Novice);
+        assert!((8..=11).contains(&result.xp_orb), "orb {}", result.xp_orb);
         assert_eq!(villager.offers[0].uses, 1);
         assert_eq!(villager.gossip.reputation(PLAYER), 127);
 
@@ -11682,6 +11604,11 @@ mod villager_raid_tests {
             bad_omen_level: 2,
             countdown: 0,
         });
+        // No occupied village POI in range: `Raids.createOrExtendRaid` falls
+        // back to the trigger position instead of refusing to create the raid.
+        let fallback = Raid::try_start(&pois, pos, PLAYER, &mut omen, RaidDifficulty::Hard).unwrap();
+        assert_eq!(fallback.center, pos);
+        assert_eq!(omen, None);
         for (spot, kind) in [
             (west, PoiKind::Bed),
             (east, PoiKind::Bell),
@@ -11689,21 +11616,26 @@ mod villager_raid_tests {
         ] {
             pois.register(spot, kind);
         }
-        assert!(Raid::try_start(&pois, pos, PLAYER, &mut omen, RaidDifficulty::Hard).is_none());
-        assert_eq!(
-            omen,
-            Some(RaidOmen {
-                bad_omen_level: 2,
-                countdown: 0
-            })
-        );
+        // Registered but unoccupied POIs are not `Occupancy.IS_OCCUPIED`.
+        let mut omen = Some(RaidOmen {
+            bad_omen_level: 2,
+            countdown: 0,
+        });
+        let unoccupied =
+            Raid::try_start(&pois, pos, PLAYER, &mut omen, RaidDifficulty::Hard).unwrap();
+        assert_eq!(unoccupied.center, pos);
+        assert_eq!(omen, None);
         for spot in [west, east, far] {
             assert!(villager.claim_poi(&mut pois, spot));
         }
+        let mut omen = Some(RaidOmen {
+            bad_omen_level: 2,
+            countdown: 0,
+        });
         assert!(Raid::try_start(&pois, pos, PLAYER, &mut None, RaidDifficulty::Hard).is_none());
         assert!(Raid::try_start(&pois, pos, PLAYER, &mut omen, RaidDifficulty::Peaceful).is_none());
         let raid = Raid::try_start(&pois, pos, PLAYER, &mut omen, RaidDifficulty::Hard).unwrap();
-        assert_eq!(raid.center, (-8, 65, -1));
+        assert_eq!(raid.center, (10, 64, -1));
         assert_eq!(raid.state, RaidState::InProgress);
         assert_eq!(omen, None);
     }
@@ -11799,17 +11731,13 @@ mod villager_raid_tests {
     }
 
     #[test]
-    fn a_raid_loses_when_the_last_villager_or_claimed_bed_is_lost() {
+    fn a_raid_loses_when_the_claimed_bed_is_lost_not_when_villagers_are_absent() {
         let (mut pois, _) = village();
+        // Vanilla 1.21.1 never counts living villagers to end a raid: zero
+        // villagers with intact village POIs keeps the raid running.
         let mut no_villagers = start_raid(&pois, RaidDifficulty::Easy, 1);
-        for _ in 0..3 {
-            let wave = next_wave(&mut no_villagers, &pois);
-            for (id, _) in wave.raiders() {
-                assert!(no_villagers.record_defeat(id, None));
-            }
-        }
-        assert_eq!(no_villagers.tick(&pois, 0, true), Some(RaidEvent::Loss));
-        assert_eq!(no_villagers.state, RaidState::Loss);
+        assert_eq!(no_villagers.tick(&pois, 0, true), None);
+        assert_eq!(no_villagers.state, RaidState::InProgress);
 
         let mut no_beds = start_raid(&pois, RaidDifficulty::Easy, 1);
         let wave = next_wave(&mut no_beds, &pois);
@@ -11823,12 +11751,13 @@ mod villager_raid_tests {
     }
 
     #[test]
-    fn a_raid_loses_after_the_vanilla_timeout() {
+    fn a_raid_stops_silently_after_the_vanilla_timeout() {
         let (pois, _) = village();
         let mut raid = start_raid(&pois, RaidDifficulty::Easy, 1);
         raid.ticks_elapsed = RAID_TIMEOUT_TICKS - 1;
-        assert_eq!(raid.tick(&pois, 1, true), Some(RaidEvent::Loss));
-        assert_eq!(raid.state, RaidState::Loss);
+        // `Raid.java:275-279` calls `stop()` at 48000 ticks without a Loss.
+        assert_eq!(raid.tick(&pois, 1, true), None);
+        assert_eq!(raid.state, RaidState::Stopped);
     }
 
     /// `Raid.tick` returns before `ticksActive` and before it judges the
@@ -15941,3 +15870,5 @@ mod villager_raid_interact_dispatch_tests {
     }
 
 }
+
+include!("villager_raid_parity.rs");

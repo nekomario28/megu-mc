@@ -281,7 +281,9 @@ fn dispatch_player_shrieker_vibration(me: &Client, at: (f64, f64, f64)) {
     }
 }
 
-/// Vanilla-style crop bone meal: age-bearing crops gain 2..4 growth stages
+/// Vanilla-style crop bone meal: age-bearing crops use their species' own
+/// growth increment (2..=5 for `CropBlock`/`StemBlock`, `/3` for beetroots,
+/// +1 for torchflower/cocoa/sweet berries, and the double-half pitcher crop)
 /// and saplings advance their `stage` property. Returns false when the target
 /// is not growable or is already mature, so the caller does not consume the
 /// bone meal for a no-op click.
@@ -357,34 +359,10 @@ fn try_bonemeal_growth(dim: DimId, x: i32, y: i32, z: i32) -> bool {
         return grew;
     }
     if let Some(age) = reg.get_prop(state, "age").and_then(|value| value.parse::<u8>().ok()) {
-        let bare = name.strip_prefix("minecraft:").unwrap_or(name);
-        if !(reg.in_tag(state, "minecraft:crops")
-            || matches!(bare, "pitcher_crop" | "sweet_berry_bush" | "cocoa"))
-        {
-            return false;
+        if let Some(handled) = bonemeal_grow_aged_block(reg, dim, x, y, z, state, name, age) {
+            return handled;
         }
-        let Some(max_age) = reg.prop_max_u8(state, "age") else {
-            return false;
-        };
-        if age >= max_age {
-            return false;
-        }
-        let bump = if matches!(bare, "cocoa" | "sweet_berry_bush") {
-            1
-        } else {
-            2 + u8::from((x.wrapping_mul(7) ^ z.wrapping_mul(13) ^ y) & 1 != 0)
-        };
-        let new_age = (age + bump).min(max_age);
-        if new_age == age {
-            return false;
-        }
-        let new_state = reg.with_prop(state, "age", &new_age.to_string());
-        if !set_block_if_dim(dim, x, y, z, new_state, Some(state)) {
-            return false;
-        }
-        crops().lock().unwrap_or_else(|e| e.into_inner()).insert((dim, x, y, z), new_age);
-        note_block_update_dim(dim, x, y, z, new_state);
-        return true;
+        return false;
     }
     if name.ends_with("_sapling") && sapling_tree_blocks(name).is_some() {
         let stage = reg.get_prop(state, "stage").and_then(|value| value.parse::<u8>().ok()).unwrap_or(0);
@@ -1855,4 +1833,6 @@ fn player_facing_name(me: &Client) -> &'static str {
     ["south", "west", "north", "east"]
         [(yaw.rem_euclid(360.0) * 4.0 / 360.0 + 0.5).floor() as usize & 3]
 }
+
+include!("survival_block_parity.rs");
 

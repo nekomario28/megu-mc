@@ -988,6 +988,7 @@ const fn backoff_ticks(fails: u64) -> u64 {
 /// Crop growth is a per-tick chance, not an interval, so the denominator scales
 /// WITH ticks per second: the chance per real second stays 1/30 at any cadence.
 /// This is the opposite direction from server_ticks, which divides.
+#[cfg(test)]
 const CROP_GROWTH_DENOMINATOR: u64 = 30 * TICKS_PER_SECOND as u64;
 // Recurring schedules and one-shot lives that were tick literals. Naming the
 // vanilla game-tick value lets the cutover derive the server-tick form from the
@@ -1729,7 +1730,7 @@ fn environment_time_tick() {
     tick_environment_weather(t, __prof, &mut __t);
     tick_environment_players(&env_clients, t, __prof, &mut __t);
     tick_environment_player_followups(&env_clients, __prof, &mut __t);
-    tick_environment_crops_and_autosave(&region, &env_clients, t, __prof, &mut __t);
+    tick_environment_crops_and_autosave(&env_clients, t, __prof, &mut __t);
     tick_environment_spawns(t);
     tick_environment_bobbers(&region, &env_clients);
     tick_environment_pearls(&region, &env_clients);
@@ -2613,6 +2614,9 @@ fn tick_environment_players(
             refresh_equip_attrs(c);
             sync_equip_attribute_rows(c);
             frost_walker_freeze(c);
+            if let Some(reg) = breg() {
+                bubble_column_player_tick(c, &reg);
+            }
             // Vanilla `ServerPlayer.doTick` decrements `spawnInvulnerableTime`
             // every tick regardless of game mode (Creative/Spectator included).
             let invul = c.spawn_invulnerable.load(Ordering::Relaxed);
@@ -3109,14 +3113,11 @@ fn tick_environment_player_followups(
 }
 
 fn tick_environment_crops_and_autosave(
-    region: &Region,
     env_clients: &[Arc<Client>],
     t: u64,
     __prof: bool,
     __t: &mut Option<std::time::Instant>,
 ) {
-    // Crop writes acquire SAVE_LOCK; grow_crops releases CROPS before any block write.
-    grow_crops(t, |x, z| region.is_warm(x, z));
     let autosave = server_ticks(AUTOSAVE_GT);
     if AUTOSAVE_ENABLED.load(Ordering::Relaxed) && t % autosave == autosave - 1 {
         // §5.2① liveness floor: persisted state whose write paths live in
@@ -4969,6 +4970,7 @@ pub(crate) fn chunkgen_spawn_committed(dim: DimId, cx: i32, cz: i32) {
 }
 
 // ~1/30 chance per real second, with the per-tick denominator scaled to TPS.
+#[cfg(test)]
 fn grow_crops(t: u64, is_warm: impl Fn(i32, i32) -> bool) {
     let transitions = {
         let mut cg = crops().lock().unwrap_or_else(|e| e.into_inner());
@@ -4985,12 +4987,20 @@ fn grow_crops(t: u64, is_warm: impl Fn(i32, i32) -> bool) {
                     as u64;
             if hash.is_multiple_of(CROP_GROWTH_DENOMINATOR) && age < 7 {
                 cg.insert(pos, age + 1);
-                transitions.push((dim, x, y, z, 4278 + age as u32 + 1));
+                transitions.push((dim, x, y, z, age + 1));
             }
         }
         transitions
     };
-    for (dim, x, y, z, state) in transitions {
+    for (dim, x, y, z, next_age) in transitions {
+        let current = block_at_dim(dim, x, y, z);
+        let state = breg().map_or(4278 + next_age as u32, |reg| {
+            if reg.name_of(current) == "minecraft:wheat" {
+                4278 + next_age as u32
+            } else {
+                reg.with_prop(current, "age", &next_age.to_string())
+            }
+        });
         set_block_dim(dim, x, y, z, state);
         note_block_update_dim(dim, x, y, z, state);
     }
@@ -5199,7 +5209,7 @@ fn fluid_cell_state(reg: &crate::block_registry::BReg, name: &str, level: u32) -
 /// `minecraft:water` at any level — `LiquidBlock`'s water states and the
 /// falling sheet alike.
 fn is_water_cell(reg: &crate::block_registry::BReg, st: u32) -> bool {
-    fluid_cell_level(reg, st, "minecraft:water").is_some()
+    fluid_state_is_water(reg, st)
 }
 
 // vanilla fluid contact: lava into water solidifies — source-level lava
@@ -5211,10 +5221,11 @@ fn solidify_on_contact(lx: i32, ly: i32, lz: i32, lava_lvl: u32) -> bool {
     solidify_on_contact_dim(DimId::Overworld, lx, ly, lz, lava_lvl)
 }
 
+fn lava_sched_result_ow(x: i32, y: i32, z: i32, did_work: bool, rising: bool) {
+    lava_sched_result(DimId::Overworld, x, y, z, did_work, rising);
+}
+
 fn note_fluid_contact_dim(dim: DimId, x: i32, y: i32, z: i32) {
-    let Some(reg) = breg() else {
-        return;
-    };
     for (dx, dy, dz) in [
         (0, 0, 0),
         (1, 0, 0),
@@ -5224,11 +5235,12 @@ fn note_fluid_contact_dim(dim: DimId, x: i32, y: i32, z: i32) {
         (0, 0, 1),
         (0, 0, -1),
     ] {
-        let (lx, ly, lz) = (x.wrapping_add(dx), y.wrapping_add(dy), z.wrapping_add(dz));
-        let st = block_at_dim(dim, lx, ly, lz);
-        if let Some(lvl) = fluid_cell_level(reg, st, "minecraft:lava") {
-            solidify_on_contact_dim(dim, lx, ly, lz, lvl);
-        }
+        let _ = liquid_should_spread_and_apply(
+            dim,
+            x.wrapping_add(dx),
+            y.wrapping_add(dy),
+            z.wrapping_add(dz),
+        );
     }
 }
 
@@ -5256,7 +5268,7 @@ fn lava_tick() {
             continue;
         }
         let st = block_at(x, y, z);
-        let Some(lvl) = fluid_cell_level(reg, st, "minecraft:lava") else {
+        let Some(mut lvl) = fluid_cell_level(reg, st, "minecraft:lava") else {
             lavas()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -5267,6 +5279,35 @@ fn lava_tick() {
             sched_result(x, y, z, true);
             continue;
         }
+        let mut self_rising = false;
+        if lvl > 0 {
+            match lava_recompute_flowing_level(reg, false, x, y, z, block_at) {
+                None => {
+                    set_block(x, y, z, 0);
+                    note_block_update(x, y, z, 0);
+                    lavas()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&(x, y, z));
+                    continue;
+                }
+                Some(next_lvl) if next_lvl != lvl => {
+                    let weakening = (lvl >= 8 && next_lvl > 0) || (lvl < 8 && next_lvl > lvl);
+                    self_rising = lava_height_rises(lvl, next_lvl);
+                    if let Some(nst) = fluid_cell_state(reg, "minecraft:lava", next_lvl) {
+                        set_block(x, y, z, nst);
+                        note_block_update(x, y, z, nst);
+                    }
+                    if weakening {
+                        lava_sched_result_ow(x, y, z, true, self_rising);
+                        requeue_lava(x, y, z);
+                        continue;
+                    }
+                    lvl = next_lvl;
+                }
+                Some(_) => {}
+            }
+        }
         let below = block_at(x, y - 1, z);
         if fluid_cell_level(reg, below, "minecraft:water").is_some() {
             // Vanilla `LavaFluid.spreadTo(Direction.DOWN)`: lava flowing down
@@ -5276,7 +5317,7 @@ fn lava_tick() {
                 set_block(x, y - 1, z, stone);
                 note_block_update(x, y - 1, z, stone);
             }
-            sched_result(x, y, z, true);
+            lava_sched_result_ow(x, y, z, true, self_rising);
             requeue_lava(x, y, z);
             continue;
         }
@@ -5289,22 +5330,21 @@ fn lava_tick() {
                     note_block_update(x, y - 1, z, falling);
                 }
             }
-            sched_result(x, y, z, true);
+            lava_sched_result_ow(x, y, z, true, self_rising);
             requeue_lava(x, y, z);
             continue;
         }
         if lvl > 0 && fluid_cell_level(reg, below, "minecraft:lava").is_some() {
-            sched_result(x, y, z, false);
+            lava_sched_result_ow(x, y, z, self_rising, self_rising);
             requeue_lava(x, y, z);
             continue;
         }
         let drop_off = u32::from(flowing_fluid::lava_drop_off(false));
-        let next_lvl = lvl + drop_off;
-        if next_lvl > 7 || (8..=15).contains(&lvl) {
-            sched_result(x, y, z, false);
+        let Some(next_lvl) = fluid_side_spread_level(lvl, drop_off) else {
+            lava_sched_result_ow(x, y, z, self_rising, self_rising);
             requeue_lava(x, y, z);
             continue;
-        }
+        };
         let dir_mask = fluid_spread_dir_mask(
             reg,
             "minecraft:lava",
@@ -5330,7 +5370,7 @@ fn lava_tick() {
                 spread = true;
             }
         }
-        sched_result(x, y, z, spread);
+        lava_sched_result_ow(x, y, z, spread || self_rising, self_rising);
         requeue_lava(x, y, z);
     }
 }
@@ -5344,36 +5384,16 @@ fn water_recompute_flowing_level(
     z: i32,
     read_block: impl Fn(i32, i32, i32) -> u32,
 ) -> Option<u32> {
-    let mut max_amount = 0u32;
-    let mut sources = 0u8;
-    for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-        let nst = read_block(x + dx, y, z + dz);
-        if let Some(nlvl) = fluid_cell_level(reg, nst, "minecraft:water") {
-            let amount = if nlvl == 0 || nlvl >= 8 { 8 } else { 8 - nlvl };
-            max_amount = max_amount.max(amount);
-            if nlvl == 0 {
-                sources += 1;
-            }
-        } else if waterlogged_source(nst) {
-            max_amount = 8;
-            sources += 1;
-        }
-    }
-    if source_conversion_enabled(flowing_fluid::Kind::Water) && sources >= 2 {
-        let below = read_block(x, y - 1, z);
-        if reg.is_solid(below)
-            || fluid_cell_level(reg, below, "minecraft:water") == Some(0)
-            || waterlogged_source(below)
-        {
-            return Some(0);
-        }
-    }
-    let above = read_block(x, y + 1, z);
-    if fluid_cell_level(reg, above, "minecraft:water").is_some() || waterlogged_source(above) {
-        return Some(8);
-    }
-    let amount = max_amount.saturating_sub(1);
-    (amount > 0).then_some(8 - amount)
+    recompute_fluid_flowing_level(
+        reg,
+        flowing_fluid::Kind::Water,
+        1,
+        source_conversion_enabled(flowing_fluid::Kind::Water),
+        x,
+        y,
+        z,
+        read_block,
+    )
 }
 
 /// Vanilla 1.21.1 `FlowingFluid.getSlopeDistance` / `getSpread` direction mask:
@@ -5599,11 +5619,11 @@ fn water_tick() {
             requeue_water(x, y, z);
             continue;
         }
-        if lvl >= 7 {
+        let Some(next_lvl) = fluid_side_spread_level(lvl, 1) else {
             sched_result(x, y, z, false);
             requeue_water(x, y, z);
             continue;
-        }
+        };
         let dir_mask = fluid_spread_dir_mask(reg, "minecraft:water", x, y, z, 4, &block_at);
         let mut spread = false;
         for (idx, (dx, dz)) in [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().enumerate() {
@@ -5622,7 +5642,7 @@ fn water_tick() {
             }
             if water_intoable(cst) {
                 wash_away(x + dx, y, z + dz);
-                if let Some(nst) = fluid_cell_state(reg, "minecraft:water", lvl + 1) {
+                if let Some(nst) = fluid_cell_state(reg, "minecraft:water", next_lvl) {
                     set_block(x + dx, y, z + dz, nst);
                     note_block_update(x + dx, y, z + dz, nst);
                 }
@@ -11286,6 +11306,7 @@ fn mob_tick() {
                     spec.name,
                 );
             }
+            tick_mob_bubble_column(mob.as_ref(), reg);
         }
         // `dispatch_entity_inside_block` can kill a mob (magma, cactus, sweet
         // berry, a fire tick), and the fire/persistence pass must not see one
@@ -19621,7 +19642,6 @@ fn on_random_tick_dim(reg: &crate::block_registry::BReg, dim: DimId, x: i32, y: 
         "minecraft:nether_wart" | "minecraft:sweet_berry_bush" | "minecraft:cocoa" => {
             crop_random_tick(reg, dim, x, y, z, st)
         }
-        "minecraft:fire" | "minecraft:soul_fire" => fire_random_tick(reg, dim, x, y, z, st),
         "minecraft:ice" => ice_random_tick(reg, dim, x, y, z),
         "minecraft:water" => water_random_tick(reg, dim, x, y, z, st),
         "minecraft:snow" => snow_random_tick(reg, dim, x, y, z, st),
@@ -19708,7 +19728,7 @@ fn nether_portal_random_tick_with_roll(
     z: i32,
     roll: u32,
 ) -> Option<i32> {
-    if dim != DimId::Overworld || !gr_do_mob_spawning() {
+    if !dimension_is_natural(dim) || !gr_do_mob_spawning() {
         return None;
     }
     let difficulty = DIFFICULTY.load(Ordering::Relaxed);
@@ -19803,7 +19823,7 @@ fn sugar_cane_random_tick(
 /// Reads the world around a crop into `CropTickInput` and writes the evaluated
 /// `age` back. Moisture and the 3x3 farmland context come from the cells the
 /// crop actually neighbours; the same-crop diagonal rule samples the four
-/// orthogonal neighbours.
+/// diagonal neighbours.
 fn crop_random_tick(
     reg: &crate::block_registry::BReg,
     dim: DimId,
@@ -19839,6 +19859,7 @@ fn crop_random_tick(
         }
     }
     let same_crop = |dx: i32, dz: i32| reg.name_of(block_at_dim(dim, x + dx, y, z + dz)) == name;
+    let diagonal_same_crop = crop_has_same_diagonal(&same_crop);
     let input = CropTickInput {
         kind,
         age,
@@ -19849,7 +19870,7 @@ fn crop_random_tick(
         same_crop_east_west: same_crop(-1, 0) || same_crop(1, 0),
         random_value: world_rng::next_u64() as u32,
     };
-    if let Some(new_age) = eval_crop_random_tick(input) {
+    if let Some(new_age) = eval_crop_random_tick_with_diagonal(input, diagonal_same_crop) {
         // SERVER-DIRECTIONAL-SHADOW-GAMEPLAY: while the opt-in lane is on, a
         // cell sitting in a real wall or cliff shadow rolls a sub-1.0
         // multiplier on every successful vanilla growth — shade slows crops
@@ -19899,195 +19920,6 @@ fn fire_flammable(reg: &crate::block_registry::BReg, st: u32) -> bool {
         return facts.fire_odds(name).is_some();
     }
     false
-}
-
-/// `FireBlock.tick` reduced to its observable outcomes: rain and the
-/// `doFireTick` gamerule gate the whole pass; the evaluator owns the age,
-/// burnout and spread probabilities.
-fn fire_random_tick(
-    reg: &crate::block_registry::BReg,
-    dim: DimId,
-    x: i32,
-    y: i32,
-    z: i32,
-    st: u32,
-) {
-    if GR_DO_FIRE_TICK.load(Ordering::Relaxed) == 0 {
-        return;
-    }
-    let soul_fire = reg.name_of(st) == "minecraft:soul_fire";
-    let dirs = [
-        (1, 0, 0),
-        (-1, 0, 0),
-        (0, 1, 0),
-        (0, -1, 0),
-        (0, 0, 1),
-        (0, 0, -1),
-    ];
-    let mut flammable_neighbors = [false; 6];
-    let mut spread_rolls = [0u8; 6];
-    for i in 0..6 {
-        let (dx, dy, dz) = dirs[i];
-        flammable_neighbors[i] = fire_flammable(reg, block_at_dim(dim, x + dx, y + dy, z + dz));
-        spread_rolls[i] = world_rng::next_below(16) as u8;
-    }
-    let age: u8 = reg
-        .get_prop(st, "age")
-        .and_then(|a| a.parse().ok())
-        .unwrap_or(0);
-    let result = eval_fire_tick(FireTickInput {
-        age,
-        rain_exposed: RAINING.load(Ordering::Relaxed) != 0
-            && dim == DimId::Overworld
-            && random_tick_sky_exposed(dim, x, y, z),
-        soul_fire,
-        flammable_neighbors,
-        spread_rolls,
-        age_roll: world_rng::next_below(256) as u8,
-        burnout_roll: world_rng::next_below(256) as u8,
-    });
-    if result.extinguished || result.burned_out {
-        set_block_dim(dim, x, y, z, 0);
-        note_block_update_dim(dim, x, y, z, 0);
-        return;
-    }
-    if let Some(new_age) = result.age {
-        if new_age != age {
-            set_block_dim(dim, x, y, z, reg.with_prop(st, "age", &new_age.to_string()));
-            note_block_update_dim(dim, x, y, z, st);
-        }
-    }
-    for (&spread, &(dx, dy, dz)) in result.spread.iter().zip(dirs.iter()) {
-        if !spread {
-            continue;
-        }
-        let (nx, ny, nz) = (x + dx, y + dy, z + dz);
-        if fire_flammable(reg, block_at_dim(dim, nx, ny, nz)) {
-            let fire = reg.state_of("minecraft:fire", None);
-            set_block_dim(dim, nx, ny, nz, fire);
-            note_block_update_dim(dim, nx, ny, nz, fire);
-            // vanilla: spread fire landing inside a complete obsidian frame
-            // lights the portal, same as a flint & steel click.
-            try_ignite_nether_portal(reg, dim, nx, ny, nz);
-        }
-    }
-}
-
-/// Vanilla `FireBlock.tick` scheduled every `30 + nextInt(10)` game ticks:
-/// always re-arms the timer so toggling `doFireTick` from `false` to `true`
-/// wakes existing fire, and when `doFireTick` is enabled runs `fire_random_tick`,
-/// `checkBurnOut` on the 6 cardinal faces, and volume air-spread.
-fn fire_scheduled_tick(
-    reg: &crate::block_registry::BReg,
-    dim: DimId,
-    x: i32,
-    y: i32,
-    z: i32,
-    st: u32,
-) {
-    let delay = u64::from(30 + world_rng::next_below(10));
-    if GR_DO_FIRE_TICK.load(Ordering::Relaxed) == 0 {
-        schedule_block_tick_gt(dim, x, y, z, st, delay);
-        return;
-    }
-    fire_random_tick(reg, dim, x, y, z, st);
-    let cur = block_at_dim(dim, x, y, z);
-    if reg.name_of(cur) != "minecraft:fire" {
-        return;
-    }
-    let burn_odds = |nst: u32| -> u32 {
-        if !fire_flammable(reg, nst) {
-            return 0;
-        }
-        if reg.in_tag(nst, "minecraft:wool")
-            || reg.in_tag(nst, "minecraft:wool_carpets")
-            || reg.in_tag(nst, "minecraft:leaves")
-        {
-            60
-        } else {
-            20
-        }
-    };
-    let ignite_odds = |nst: u32| -> u32 {
-        if !fire_flammable(reg, nst) {
-            return 0;
-        }
-        if reg.in_tag(nst, "minecraft:wool")
-            || reg.in_tag(nst, "minecraft:wool_carpets")
-            || reg.in_tag(nst, "minecraft:leaves")
-        {
-            30
-        } else {
-            5
-        }
-    };
-    let dirs = [
-        (1, 0, 0, 300u32),
-        (-1, 0, 0, 300u32),
-        (0, 1, 0, 250u32),
-        (0, -1, 0, 250u32),
-        (0, 0, 1, 300u32),
-        (0, 0, -1, 300u32),
-    ];
-    let fire_base = reg.state_of("minecraft:fire", None);
-    for (dx, dy, dz, bound) in dirs {
-        let (nx, ny, nz) = (x + dx, y + dy, z + dz);
-        let odds = burn_odds(block_at_dim(dim, nx, ny, nz));
-        if odds > 0 && world_rng::next_below(bound) < odds {
-            let replacement = if world_rng::next_below(2) == 0 {
-                fire_base
-            } else {
-                0
-            };
-            set_block_dim(dim, nx, ny, nz, replacement);
-            note_block_update_dim(dim, nx, ny, nz, replacement);
-            if replacement == fire_base {
-                try_ignite_nether_portal(reg, dim, nx, ny, nz);
-            }
-        }
-    }
-    let age = reg
-        .get_prop(cur, "age")
-        .and_then(|a| a.parse::<u32>().ok())
-        .unwrap_or(0);
-    let diff = u32::from(DIFFICULTY.load(Ordering::Relaxed));
-    for dx in -1..=1 {
-        for dz in -1..=1 {
-            for dy in -1..=4 {
-                if dx == 0 && dy == 0 && dz == 0 {
-                    continue;
-                }
-                let (nx, ny, nz) = (x + dx, y + dy, z + dz);
-                if !reg.is_air(block_at_dim(dim, nx, ny, nz)) {
-                    continue;
-                }
-                let mut max_ignite = 0u32;
-                for (ox, oy, oz, _) in dirs {
-                    max_ignite = max_ignite.max(ignite_odds(block_at_dim(
-                        dim,
-                        nx + ox,
-                        ny + oy,
-                        nz + oz,
-                    )));
-                }
-                if max_ignite == 0 {
-                    continue;
-                }
-                let limit = if dy > 1 {
-                    100 + (dy as u32 - 1) * 100
-                } else {
-                    100
-                };
-                let chance = (max_ignite + 40 + diff * 7) / (age + 30);
-                if chance > 0 && world_rng::next_below(limit) < chance {
-                    set_block_dim(dim, nx, ny, nz, fire_base);
-                    note_block_update_dim(dim, nx, ny, nz, fire_base);
-                    try_ignite_nether_portal(reg, dim, nx, ny, nz);
-                }
-            }
-        }
-    }
-    schedule_block_tick_gt(dim, x, y, z, cur, delay);
 }
 
 /// `LeavesBlock.randomTick`: a leaf with `persistent=false` and `distance=7`
@@ -22266,49 +22098,7 @@ fn wash_away_dim(dim: DimId, x: i32, y: i32, z: i32) {
 /// lava touching water on UP/horizontal turns to obsidian (source) or cobblestone
 /// (flowing); lava over `soul_soil` adjacent to `blue_ice` turns to `basalt`.
 fn solidify_on_contact_dim(dim: DimId, lx: i32, ly: i32, lz: i32, lava_lvl: u32) -> bool {
-    let Some(reg) = breg() else {
-        return false;
-    };
-    let mut hit_water = false;
-    let mut hit_blue_ice = false;
-    for (dx, dy, dz) in [
-        (1, 0, 0),
-        (-1, 0, 0),
-        (0, 1, 0),
-        (0, 0, 1),
-        (0, 0, -1),
-    ] {
-        let nb = block_at_dim(dim, lx + dx, ly + dy, lz + dz);
-        if is_water_cell(reg, nb) {
-            hit_water = true;
-            break;
-        }
-        if reg.name_of(nb) == "minecraft:blue_ice" {
-            hit_blue_ice = true;
-        }
-    }
-    if hit_water {
-        let name = if lava_lvl == 0 {
-            "minecraft:obsidian"
-        } else {
-            "minecraft:cobblestone"
-        };
-        let Some(st) = block_state_named(reg, name) else {
-            return false;
-        };
-        set_block_dim(dim, lx, ly, lz, st);
-        note_block_update_dim(dim, lx, ly, lz, st);
-        return true;
-    }
-    if hit_blue_ice && reg.name_of(block_at_dim(dim, lx, ly - 1, lz)) == "minecraft:soul_soil" {
-        let Some(st) = block_state_named(reg, "minecraft:basalt") else {
-            return false;
-        };
-        set_block_dim(dim, lx, ly, lz, st);
-        note_block_update_dim(dim, lx, ly, lz, st);
-        return true;
-    }
-    false
+    solidify_liquid_target_dim(dim, lx, ly, lz, lava_lvl)
 }
 
 fn dim_water_tick(dim: DimId) {
@@ -22397,11 +22187,11 @@ fn dim_water_tick(dim: DimId) {
             requeue_fluid_dim(dim_water_queues(), dim, (x, y, z), 1);
             continue;
         }
-        if lvl >= 7 {
+        let Some(next_lvl) = fluid_side_spread_level(lvl, 1) else {
             sched_result_dim(dim, x, y, z, false);
             requeue_fluid_dim(dim_water_queues(), dim, (x, y, z), 1);
             continue;
-        }
+        };
         let read_dim = |bx, by, bz| block_at_dim(dim, bx, by, bz);
         let dir_mask = fluid_spread_dir_mask(reg, "minecraft:water", x, y, z, 4, &read_dim);
         let mut spread = false;
@@ -22421,7 +22211,7 @@ fn dim_water_tick(dim: DimId) {
             }
             if water_intoable(cst) {
                 wash_away_dim(dim, x + dx, y, z + dz);
-                if let Some(nst) = fluid_cell_state(reg, "minecraft:water", lvl + 1) {
+                if let Some(nst) = fluid_cell_state(reg, "minecraft:water", next_lvl) {
                     set_block_dim(dim, x + dx, y, z + dz, nst);
                     note_block_update_dim(dim, x + dx, y, z + dz, nst);
                 }
@@ -22451,7 +22241,7 @@ fn dim_lava_tick(dim: DimId) {
             continue;
         }
         let st = block_at_dim(dim, x, y, z);
-        let Some(lvl) = fluid_cell_level(reg, st, "minecraft:lava") else {
+        let Some(mut lvl) = fluid_cell_level(reg, st, "minecraft:lava") else {
             dim_lavas()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -22462,6 +22252,38 @@ fn dim_lava_tick(dim: DimId) {
             sched_result_dim(dim, x, y, z, true);
             continue;
         }
+        let mut self_rising = false;
+        let drop_off = u32::from(flowing_fluid::lava_drop_off(ultra_warm));
+        if lvl > 0 {
+            match lava_recompute_flowing_level(reg, ultra_warm, x, y, z, |bx, by, bz| {
+                block_at_dim(dim, bx, by, bz)
+            }) {
+                None => {
+                    set_block_dim(dim, x, y, z, 0);
+                    note_block_update_dim(dim, x, y, z, 0);
+                    dim_lavas()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&(dim, x, y, z));
+                    continue;
+                }
+                Some(next_lvl) if next_lvl != lvl => {
+                    let weakening = (lvl >= 8 && next_lvl > 0) || (lvl < 8 && next_lvl > lvl);
+                    self_rising = lava_height_rises(lvl, next_lvl);
+                    if let Some(nst) = fluid_cell_state(reg, "minecraft:lava", next_lvl) {
+                        set_block_dim(dim, x, y, z, nst);
+                        note_block_update_dim(dim, x, y, z, nst);
+                    }
+                    if weakening {
+                        lava_sched_result(dim, x, y, z, true, self_rising);
+                        requeue_fluid_dim(dim_lava_queues(), dim, (x, y, z), lava_delay);
+                        continue;
+                    }
+                    lvl = next_lvl;
+                }
+                Some(_) => {}
+            }
+        }
         let below = block_at_dim(dim, x, y - 1, z);
         if fluid_cell_level(reg, below, "minecraft:water").is_some() {
             // Vanilla `LavaFluid.spreadTo(Direction.DOWN)`: lava flowing down
@@ -22471,7 +22293,7 @@ fn dim_lava_tick(dim: DimId) {
                 set_block_dim(dim, x, y - 1, z, stone);
                 note_block_update_dim(dim, x, y - 1, z, stone);
             }
-            sched_result_dim(dim, x, y, z, true);
+            lava_sched_result(dim, x, y, z, true, self_rising);
             requeue_fluid_dim(dim_lava_queues(), dim, (x, y, z), lava_delay);
             continue;
         }
@@ -22483,22 +22305,20 @@ fn dim_lava_tick(dim: DimId) {
                     note_block_update_dim(dim, x, y - 1, z, falling);
                 }
             }
-            sched_result_dim(dim, x, y, z, true);
+            lava_sched_result(dim, x, y, z, true, self_rising);
             requeue_fluid_dim(dim_lava_queues(), dim, (x, y, z), lava_delay);
             continue;
         }
         if lvl > 0 && fluid_cell_level(reg, below, "minecraft:lava").is_some() {
-            sched_result_dim(dim, x, y, z, false);
+            lava_sched_result(dim, x, y, z, self_rising, self_rising);
             requeue_fluid_dim(dim_lava_queues(), dim, (x, y, z), lava_delay);
             continue;
         }
-        let drop_off = u32::from(flowing_fluid::lava_drop_off(ultra_warm));
-        let next_lvl = lvl + drop_off;
-        if next_lvl > 7 || (8..=15).contains(&lvl) {
-            sched_result_dim(dim, x, y, z, false);
+        let Some(next_lvl) = fluid_side_spread_level(lvl, drop_off) else {
+            lava_sched_result(dim, x, y, z, self_rising, self_rising);
             requeue_fluid_dim(dim_lava_queues(), dim, (x, y, z), lava_delay);
             continue;
-        }
+        };
         let read_dim = |bx, by, bz| block_at_dim(dim, bx, by, bz);
         let dir_mask = fluid_spread_dir_mask(
             reg,
@@ -22525,7 +22345,7 @@ fn dim_lava_tick(dim: DimId) {
                 spread = true;
             }
         }
-        sched_result_dim(dim, x, y, z, spread);
+        lava_sched_result(dim, x, y, z, spread || self_rising, self_rising);
         requeue_fluid_dim(dim_lava_queues(), dim, (x, y, z), lava_delay);
     }
 }
@@ -24838,8 +24658,7 @@ fn use_redstone_component(c: &Client, (dim, x, y, z): DimBlockPos, state: u32) -
                 .unwrap_or_else(|e| e.into_inner())
                 .get(&held_slot)
                 .and_then(|stack| item_to_name(stack.0).map(str::to_owned));
-            // `dimensionType.respawnAnchorWorks` — only the Nether family.
-            let anchors_work = matches!(dim, DimId::Nether);
+            let anchors_work = worldgen::dim_respawn_anchor_works(dim);
             match respawn_anchor_use(charges, held_name.as_deref(), anchors_work) {
                 AnchorOutcome::Pass => return false,
                 AnchorOutcome::Charged { charges: next } => {
@@ -24892,17 +24711,7 @@ fn use_redstone_component(c: &Client, (dim, x, y, z): DimBlockPos, state: u32) -
                 }
                 AnchorOutcome::Explode { power } => {
                     if !c.is_spectator() {
-                        let air = reg.state_of("minecraft:air", None);
-                        if set_block_if_dim(dim, x, y, z, air, Some(state)) {
-                            note_block_update_dim(dim, x, y, z, air);
-                        }
-                        explode_at_dim(
-                            dim,
-                            x as f64 + 0.5,
-                            y as f64 + 0.5,
-                            z as f64 + 0.5,
-                            f64::from(power),
-                        );
+                        respawn_anchor_explode(dim, x, y, z, power);
                     }
                     return true;
                 }
@@ -26801,23 +26610,7 @@ fn apply_placed_fluid_hooks(dim: DimId, wx: i32, wy: i32, wz: i32, st: u32) {
         }
     }
     if placed_name == "minecraft:lava" {
-        // `LiquidBlock.shouldSpreadLiquid` basalt arm: lava above `soul_soil`
-        // touching `blue_ice` on any horizontal or top face solidifies to `basalt`.
-        if reg.name_of(block_at_dim(dim, wx, wy - 1, wz)) == "minecraft:soul_soil" {
-            let touches_blue_ice = [(1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (0, 1, 0)]
-                .into_iter()
-                .any(|(dx, dy, dz)| {
-                    reg.name_of(block_at_dim(dim, wx + dx, wy + dy, wz + dz))
-                        == "minecraft:blue_ice"
-                });
-            if touches_blue_ice {
-                let basalt = reg.state_of("minecraft:basalt", None);
-                if reg.name_of(basalt) == "minecraft:basalt" {
-                    set_block_dim(dim, wx, wy, wz, basalt);
-                    note_block_update_dim(dim, wx, wy, wz, basalt);
-                }
-            }
-        }
+        let _ = liquid_should_spread_and_apply(dim, wx, wy, wz);
     }
     if reg.has_water(st) {
         // Water placed/flowing next to or above existing `*_concrete_powder`
@@ -27948,7 +27741,8 @@ fn block_updated_inner_dim(dim: DimId, x: i32, y: i32, z: i32) {
         // ticks out whenever a fire block is placed or updated.
         let here_st = block_at_dim(dim, x, y, z);
         if reg.name_of(here_st) == "minecraft:fire" {
-            schedule_block_tick_gt(dim, x, y, z, here_st, u64::from(30 + world_rng::next_below(10)));
+            let fire_block = reg.state_of("minecraft:fire", None);
+            schedule_block_tick_gt(dim, x, y, z, fire_block, u64::from(30 + world_rng::next_below(10)));
         } else if reg.name_of(here_st) == "minecraft:composter"
             && reg.get_prop(here_st, "level").as_deref() == Some("7")
         {

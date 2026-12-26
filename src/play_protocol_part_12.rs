@@ -124,23 +124,38 @@ fn clear_detached_nether_portal(dim: DimId, x: i32, y: i32, z: i32) {
     }
 }
 
-/// Vanilla non-working-bed use: remove both halves first, then explode at the
-/// clicked bed centre with power 5, `ExplosionInteraction.BLOCK` and the fire
-/// flag set — `BedBlock.explodeBed` passes `true` for fire, and the blast owner
-/// runs the `Explosion.finalizeExplosion` fire tail from the cells it cleared.
+/// Vanilla non-working-bed use (`BedBlock.useWithoutItem`): remove the
+/// resolved head (`removeBlock(pos, false)`), remove the opposite half only
+/// when it is still the same bed block, then explode at the **head** centre
+/// with power 5, `ExplosionInteraction.BLOCK`, fire enabled, and the
+/// `bad_respawn_point` damage source. The trailing coordinates keep the
+/// existing call shape; the blast centre is always the normalized head.
 fn explode_nonworking_bed(
     dim: DimId,
     head: (i32, i32, i32),
     foot: (i32, i32, i32),
-    x: i32,
-    y: i32,
-    z: i32,
+    _x: i32,
+    _y: i32,
+    _z: i32,
 ) {
-    for (bx, by, bz) in [head, foot] {
-        set_block_dim(dim, bx, by, bz, 0);
-        note_block_update_dim(dim, bx, by, bz, 0);
+    let head_name = block_registry::breg().map(|reg| {
+        reg.name_of(block_at_dim(dim, head.0, head.1, head.2)).to_string()
+    });
+    set_block_dim(dim, head.0, head.1, head.2, 0);
+    note_block_update_dim(dim, head.0, head.1, head.2, 0);
+    if let Some(head_name) = head_name {
+        if block_registry::breg().is_some_and(|reg| {
+            reg.name_of(block_at_dim(dim, foot.0, foot.1, foot.2)) == head_name.as_str()
+        }) {
+            set_block_dim(dim, foot.0, foot.1, foot.2, 0);
+            note_block_update_dim(dim, foot.0, foot.1, foot.2, 0);
+        }
     }
-    let (ex, ey, ez) = (x as f64 + 0.5, y as f64 + 0.5, z as f64 + 0.5);
+    let (ex, ey, ez) = (
+        head.0 as f64 + 0.5,
+        head.1 as f64 + 0.5,
+        head.2 as f64 + 0.5,
+    );
     explode_level(
         &ExplosionSpec::new(
             dim,
@@ -152,8 +167,8 @@ fn explode_nonworking_bed(
         .with_fire(true),
     );
     // `BedBlock.explodeBed` -> the blast's own `gameEvent(GameEvent.EXPLODE,
-    // pos)` at the clicked bed centre.
-    emit_game_event(dim, "explode", x, y, z);
+    // pos)` at the normalized head centre.
+    emit_game_event(dim, "explode", head.0, head.1, head.2);
 }
 
 /// The End spawn platform: vanilla's obsidian 5x5 at (100, 48, 0) with three air layers
