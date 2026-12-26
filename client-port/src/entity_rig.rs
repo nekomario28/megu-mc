@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-
 //! Deterministic articulated entity meshes for Minecraft Java 1.21.1 (protocol 767).
 //! Geometry uses entity-local block units, with feet at y = 0 and the origin
 //! centered horizontally. The 130 registered dimensions are collision sizes,
@@ -9,17 +8,17 @@
 //! in `assets/vanilla_world_facts_1211.json` through [`EntityRigFacts`], and
 //! `FALLBACK_ENTITY_SIZES` is the reported clean-room fallback for a checkout
 //! that has no generated artifact.
-
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
-
 use megu_core::json::{parse_json_with_limits, JsonLimits, JsonValue};
-
 use crate::vanilla_plus_3d::{
     vanilla_box_face_uvs, BoxUv, ExtrudedMesh, ExtrudedQuad, MAX_UPGRADE_QUADS,
 };
-
+use crate::entity_rig_vanilla::{
+    ageable_baby_point, apply_humanoid_swim_pose, baby_limb_swing, creeper_swell_scale,
+    rotlerp_rad, AgeableBabyParams,
+};
 /// Broad families of reusable procedural rigs. The first eight cover the
 /// canonical Vanilla registry; [`EntityRigArchetype::GenericProxy`] is the
 /// never-invisible fallback [`classify_entity_rig_named`] assigns to modded
@@ -39,7 +38,6 @@ pub enum EntityRigArchetype {
     /// `0..=129` classification path.
     GenericProxy,
 }
-
 /// Relative head, torso, and limb sizing for procedural archetype templates.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RigProportions {
@@ -47,7 +45,6 @@ pub struct RigProportions {
     pub torso: f32,
     pub limbs: f32,
 }
-
 impl EntityRigArchetype {
     pub const fn proportions(self) -> RigProportions {
         match self {
@@ -91,7 +88,6 @@ impl EntityRigArchetype {
         }
     }
 }
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EntityRigSpec {
     pub entity_type_id: u16,
@@ -103,7 +99,6 @@ pub struct EntityRigSpec {
     pub is_player: bool,
     pub translucent_shell: bool,
 }
-
 /// Canonical protocol-767 `EntityType` id order, loaded lazily from
 /// `assets/vanilla_world_facts_1211.json`'s `entity_types` array (whose rows
 /// are emitted in protocol-767 registry order). Returns an empty slice when no
@@ -135,7 +130,6 @@ fn canonical_entity_type_order() -> &'static [String] {
         Vec::new()
     })
 }
-
 /// Pinned 1.21.1 `EntityType.Builder.sized(width, height)` collision sizes, in
 /// protocol-767 entity-type id order — the clean-room fallback, not the authority.
 ///
@@ -283,11 +277,9 @@ const FALLBACK_ENTITY_SIZES: [(f32, f32); 130] = [
     (0.6, 1.8),       // 128
     (0.25, 0.25),     // 129
 ];
-
 // ---------------------------------------------------------------------------
 // `assets/vanilla_world_facts_1211.json` — the pinned `entity_types` facts
 // ---------------------------------------------------------------------------
-
 /// The world-facts artifact `tools/vanilla_world_facts.py` generates from the pinned
 /// 1.21.1 client jar.
 ///
@@ -298,7 +290,6 @@ const FALLBACK_ENTITY_SIZES: [(f32, f32); 130] = [
 /// the same section for the protocol-side facts; this crate sits below it, so it
 /// carries its own reader instead of depending on that one.
 pub const WORLD_FACTS_ARTIFACT: &str = "vanilla_world_facts_1211.json";
-
 /// [`WORLD_FACTS_ARTIFACT`] inside a host's asset directory.
 const WORLD_FACTS_RELATIVE: &str = "assets/vanilla_world_facts_1211.json";
 /// The generator the artifact records in `generated_by`.
@@ -313,7 +304,6 @@ const WORLD_FACTS_JAR_SHA1: &str = "30c73b1c5da787909b2f73340419fdf13b9def88";
 /// `client-gpu`'s world-facts reader accepts as well.
 const WORLD_FACTS_EXTRACTOR_VERSION: (u64, u64) = (1, 4);
 const WORLD_FACTS_MAX_BYTES: usize = 16 * 1024 * 1024;
-
 /// One `entity_types` row: the `EntityType.Builder` values that define one
 /// registration. Field-for-field the row `megu_client::visual_facts` parses, so
 /// the two readers cannot disagree about the document.
@@ -339,7 +329,6 @@ pub struct EntityTypeFacts {
     /// projectile, vehicle or display row may claim one.
     pub max_health: Option<f32>,
 }
-
 /// The `entity_types` rows of `assets/vanilla_world_facts_1211.json`, addressed
 /// by protocol-767 entity-type id.
 ///
@@ -355,7 +344,6 @@ pub struct EntityRigFacts {
     rows: Vec<Option<EntityTypeFacts>>,
     source: PathBuf,
 }
-
 impl EntityRigFacts {
     /// Read and validate the artifact at `path`.
     pub fn load(path: &Path) -> Result<Self, String> {
@@ -369,7 +357,6 @@ impl EntityRigFacts {
         let text = std::str::from_utf8(&bytes).map_err(|e| error(e.to_string()))?;
         Self::parse(text, path)
     }
-
     /// Read and validate one artifact document from `text`.
     pub fn parse(text: &str, source: &Path) -> Result<Self, String> {
         let fail = |detail: String| format!("{}: {detail}", source.display());
@@ -449,7 +436,6 @@ impl EntityRigFacts {
             source: source.to_path_buf(),
         })
     }
-
     /// The row for one protocol-767 entity-type id.
     pub fn entity(&self, entity_type_id: u16) -> Option<&EntityTypeFacts> {
         self.rows.get(usize::from(entity_type_id))?.as_ref()
@@ -1255,7 +1241,7 @@ impl EntityRigPose {
         Self {
             base: self.base.sanitized(),
             open_amount: finite_or_zero(self.open_amount).clamp(0.0, 1.0),
-            swell_amount: finite_or_zero(self.swell_amount).clamp(0.0, 1.0),
+            swell_amount: finite_or_zero(self.swell_amount).clamp(0.0, 2.0),
             main_hand_offset: sanitize_vec(self.main_hand_offset),
             main_hand_rotation_deg: sanitize_vec(self.main_hand_rotation_deg),
             offhand_offset: sanitize_vec(self.offhand_offset),
@@ -3322,6 +3308,13 @@ pub struct HumanoidAnim {
     pub crouching: bool,
     /// `EntityModel.riding`.
     pub riding: bool,
+    /// `HumanoidModel.swimAmount` (`prepareMobModel` from
+    /// `LivingEntity.getSwimAmount(partial)`).
+    pub swim_amount: f32,
+    /// `LivingEntity.isVisuallySwimming()`.
+    pub visually_swimming: bool,
+    /// `LivingEntity.isUsingItem()`.
+    pub using_item: bool,
 }
 
 /// Vanilla `HumanoidModel.setupAnim` followed by `setupAttackAnimation`.
@@ -3373,6 +3366,15 @@ pub fn humanoid_setup_anim(anim: HumanoidAnim) -> HumanoidModelPose {
         pose.left_arm.offset[1] += 5.2 - 2.0;
         pose.right_arm.offset[1] += 5.2 - 2.0;
     }
+    apply_humanoid_swim_pose(
+        &mut pose,
+        anim.limb_swing,
+        anim.swim_amount,
+        anim.visually_swimming,
+        anim.using_item,
+        anim.right_handed,
+        anim.attack_time,
+    );
     pose
 }
 
@@ -3597,6 +3599,9 @@ fn humanoid_part_transform(part: EntityRigPart, pose: EntityRigPose) -> PartTran
         right_handed: !pose.main_hand_left,
         crouching: base.sneaking,
         riding: base.riding,
+        swim_amount: base.swim_amount,
+        visually_swimming: base.swimming || base.elytra_flying,
+        using_item: pose.using_item,
     });
     let Some(ported) = model.part(part) else {
         // Wings, tails and cores have no `HumanoidModel` part.
@@ -3609,23 +3614,22 @@ fn humanoid_part_transform(part: EntityRigPart, pose: EntityRigPose) -> PartTran
     // fold the glide into `swimAmount`, which the rig approximates with one
     // arm pitch. Same for the sit/sleep limb folding, which Vanilla keeps in
     // per-family models (`FelineModel`, `QuadrupedModel`, ...).
-    let glide = if base.elytra_flying {
-        -1.15
-    } else if base.swimming {
-        -0.75
-    } else {
-        0.0
-    };
+    let glide = if base.elytra_flying { -1.15 } else { 0.0 };
     match part {
-        Head => rotation = head_transform(base, pose),
-        Torso => {
-            rotation[0] += sitting * 0.12
-                + sleeping * 1.25
-                + if base.swimming || base.elytra_flying {
-                    0.25
+        Head => {
+            rotation = head_transform(base, pose);
+            if base.swim_amount > 0.0 && !pose.sleeping {
+                let current = base.head_pitch_deg.to_radians();
+                let target = if base.swimming || base.elytra_flying {
+                    -std::f32::consts::FRAC_PI_4
                 } else {
-                    0.0
+                    current
                 };
+                rotation[0] = -rotlerp_rad(base.swim_amount, current, target);
+            }
+        }
+        Torso => {
+            rotation[0] += sitting * 0.12 + sleeping * 1.25;
         }
         LeftArm => {
             rotation[0] += glide + sleeping * 0.7;
@@ -3667,21 +3671,6 @@ fn rotate_yzx(point: [f32; 3], angles: [f32; 3]) -> [f32; 3] {
     let x2 = x1 * cz - y1 * sz;
     let y2 = x1 * sz + y1 * cz;
     [x2, y2 * cx - z1 * sx, y2 * sx + z1 * cx]
-}
-
-fn baby_scale(part: EntityRigPart, point: [f32; 3], height: f32, baby: bool) -> [f32; 3] {
-    if !baby {
-        return point;
-    }
-    if part == EntityRigPart::Head {
-        // Vanilla babies use half-scale bodies with effectively full-size
-        // heads (the familiar 2:1 head-to-body ratio). Keep the head geometry
-        // unscaled, but lower it so its neck joint lands on the half-scale body.
-        let joint_y = height * 0.70;
-        [point[0], joint_y * 0.5 + (point[1] - joint_y), point[2]]
-    } else {
-        [point[0] * 0.5, point[1] * 0.5, point[2] * 0.5]
-    }
 }
 
 fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
@@ -3762,7 +3751,12 @@ fn emit_transformed_quads(
             } else {
                 p
             };
-            *dest = baby_scale(shape.part, pitched, spec.height, pose.base.baby);
+            *dest = ageable_baby_point(
+                shape.part == EntityRigPart::Head,
+                pitched,
+                pose.base.baby,
+                AgeableBabyParams::default(),
+            );
         }
         if let Some(normal) = outward_normal(&positions) {
             if positions.iter().flatten().all(|v| v.is_finite()) {
@@ -5649,14 +5643,11 @@ fn add_vanilla_enderman(mesh: &mut ExtrudedMesh, spec: EntityRigSpec, pose: Enti
 fn add_vanilla_creeper(mesh: &mut ExtrudedMesh, spec: EntityRigSpec, pose: EntityRigPose) {
     use EntityRigPart::*;
     use RigUvSlot as Slot;
-    // A primed creeper swells by 28 % before the blast.
-    let swell = 1.0 + pose.swell_amount * 0.28;
-    let px = |v: [f32; 3]| v.map(|value| value * swell);
-    add_px(mesh, spec, pose, Head, Slot::Head, px([-4.0, 18.0, -4.0]), px([8.0, 8.0, 8.0]),
-        px([0.0, 18.0, 0.0]), [0.0; 3]);
-    // The creeper head is fused directly atop the torso: no visible neck.
-    add_px(mesh, spec, pose, Torso, Slot::Torso, px([-4.0, 6.0, -2.0]), px([8.0, 12.0, 4.0]),
-        px([0.0, 6.0, 0.0]), [0.0; 3]);
+    let mut model = ExtrudedMesh::new();
+    add_px(&mut model, spec, pose, Head, Slot::Head, [-4.0, 18.0, -4.0], [8.0, 8.0, 8.0],
+        [0.0, 18.0, 0.0], [0.0; 3]);
+    add_px(&mut model, spec, pose, Torso, Slot::Torso, [-4.0, 6.0, -2.0], [8.0, 12.0, 4.0],
+        [0.0, 6.0, 0.0], [0.0; 3]);
     for (x, z) in [
         (-2.0_f32, -3.0_f32),
         (2.0, -3.0),
@@ -5668,9 +5659,16 @@ fn add_vanilla_creeper(mesh: &mut ExtrudedMesh, spec: EntityRigSpec, pose: Entit
         } else {
             (RightLeg, Slot::RightLeg)
         };
-        add_px(mesh, spec, pose, part, slot, px([x - 2.0, 0.0, z - 2.0]), px([4.0, 6.0, 4.0]),
-            px([x, 6.0, z]), [0.0; 3]);
+        add_px(&mut model, spec, pose, part, slot, [x - 2.0, 0.0, z - 2.0], [4.0, 6.0, 4.0],
+            [x, 6.0, z], [0.0; 3]);
     }
+    let scale = creeper_swell_scale(pose.swell_amount);
+    model.affine(
+        [[scale[0], 0.0, 0.0], [0.0, scale[1], 0.0], [0.0, 0.0, scale[2]]],
+        [0.0; 3],
+        [0.0; 3],
+    );
+    mesh.append(&model);
 }
 
 /// Armor stand (id 3): stone base plate, central post, and a posed wooden
@@ -7690,7 +7688,8 @@ fn build_entity_rig_mesh_inner(
     mouth_item_rgb: Option<[u8; 3]>,
 ) -> ExtrudedMesh {
     use EntityRigArchetype::*;
-    let pose = pose.sanitized();
+    let mut pose = pose.sanitized();
+    pose.base.limb_swing = baby_limb_swing(pose.base.limb_swing, pose.base.baby);
     let mut mesh = ExtrudedMesh::new();
     let w = finite_or_zero(spec.width).clamp(0.125, 32.0);
     let h = finite_or_zero(spec.height).clamp(0.125, 32.0);
@@ -7727,7 +7726,8 @@ pub fn build_entity_from_cem_boxes(
     boxes: &[CemBox],
 ) -> ExtrudedMesh {
     let mut mesh = ExtrudedMesh::new();
-    let pose = EntityRigPose::from(pose).sanitized();
+    let mut pose = EntityRigPose::from(pose).sanitized();
+    pose.base.limb_swing = baby_limb_swing(pose.base.limb_swing, pose.base.baby);
     let safe_height = finite_or_zero(spec.height).clamp(0.125, 32.0);
     let safe_spec = EntityRigSpec {
         height: safe_height,

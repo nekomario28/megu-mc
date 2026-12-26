@@ -259,16 +259,14 @@ impl LiveSession {
                 continue;
             }
             // `LivingEntityRenderer.getShadowRadius` = field * getScale();
-            // `is_baby` is the session's `getScale() == 0.5` fact.
-            let scale = if self
+            // `getScale` reads the synced `generic.scale` attribute
+            // (`LivingEntity.eb` -> `sanitizeScale`), never a hardcoded
+            // baby constant.
+            let scale = self
                 .world
-                .entity_visual_state(eid)
-                .is_some_and(|visual| visual.is_baby)
-            {
-                0.5
-            } else {
-                1.0
-            };
+                .entity_attribute(eid, "minecraft:generic.scale")
+                .map(|value| value as f32)
+                .unwrap_or(1.0);
             let Some(scan) = entity_shadow_scan(pos, camera, base_radius * scale, 1.0) else {
                 continue;
             };
@@ -429,21 +427,39 @@ impl LiveSession {
                 .zip(camera)
                 .map(|(a, b)| (a - b).powi(2))
                 .sum::<f64>();
-            // `dcmpg` also rejects a non-comparable (`NaN`) distance, so the
-            // comparison stays in its negated `<=` form.
-            let within_name_tag_range =
-                distance_sq <= crate::renderer::VANILLA_NAME_TAG_DISTANCE_SQR;
-            if !within_name_tag_range {
+            let meta = self.entity_metadata.get(eid);
+            // `LivingEntityRenderer.shouldShowName`: discrete (sneaking,
+            // shared flag 1) uses 32 blocks, everything else 64; the check is
+            // the strict `< limit*limit` bytecode predicate.
+            let discrete = meta
+                .and_then(|meta| meta.flags)
+                .is_some_and(|flags| flags & 0x02 != 0);
+            let limit = if discrete { 32.0_f64 } else { 64.0_f64 };
+            if !(distance_sq < limit * limit) {
                 continue;
             }
-            let meta = self.entity_metadata.get(eid);
             let invisible = meta
                 .and_then(|meta| meta.flags)
                 .is_some_and(|flags| flags & 0x20 != 0);
-            // `Entity.isInvisibleTo(Player)`: a spectator sees straight through
-            // invisibility, so the plate only disappears for a non-spectator.
             if invisible && !spectator_viewer {
-                continue;
+                let player_name = self
+                    .player_info
+                    .get(&entity.uuid)
+                    .and_then(|entry| entry.name.as_deref());
+                let uuid;
+                let member = match player_name {
+                    Some(name) => name,
+                    None => {
+                        uuid = scoreboard_uuid(entity.uuid);
+                        &uuid
+                    }
+                };
+                if !self
+                    .world
+                    .team_allows_seeing_invisible_member(member, viewer)
+                {
+                    continue;
+                }
             }
             let has_custom_name = meta
                 .and_then(|meta| meta.custom_name.as_deref())

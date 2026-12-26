@@ -260,15 +260,15 @@ pub struct LightTextureParams {
     pub gamma: f32,
     /// Night Vision scale (`0.0..=1.0`, conduit power folds in here too).
     pub night_vision_factor: f32,
-    /// Vanilla's `f6` in `updateLightTexture`: the Darkness effect blend
-    /// folded with the `darknessEffectScale` accessibility slider. Drives
-    /// both the shade subtracted from every texel and the not-gamma lerp
-    /// weight. `0.0` = no Darkness effect.
+    /// Vanilla's `f6 = getDarknessGamma(partial) * darknessEffectScale`.
+    /// Drives the shade and the not-gamma lerp weight; `0.0` = no effect.
     pub darkness_factor: f32,
-    /// Vanilla's `calculateDarknessScale` cosine gate — `max(0,
-    /// cos((tickCount - partialTicks) * π * 0.025))`. The Darkness effect
-    /// flashes on an 80-tick period; without this lane the shade would be a
-    /// constant dim instead of a pulse.
+    /// `Options.darknessEffectScale` (`0.0..=1.0`, default `1.0`). Vanilla
+    /// applies it to `f6` and *again* to `calculateDarknessScale`, so `f7`
+    /// carries it squared.
+    pub darkness_effect_scale: f32,
+    /// `calculateDarknessScale` cosine gate — `max(0,
+    /// cos((tickCount - partialTicks) * π * 0.025))`.
     pub darkness_pulse: f32,
     /// `GameRenderer.getDarkenWorldAmount` (`0.0..=1.0`): the boss-fight
     /// world darkening.
@@ -291,6 +291,7 @@ impl Default for LightTextureParams {
             gamma: 0.5,
             night_vision_factor: 0.0,
             darkness_factor: 0.0,
+            darkness_effect_scale: 1.0,
             darkness_pulse: 0.0,
             darken_world: 0.0,
             ambient_light: OVERWORLD_AMBIENT_LIGHT,
@@ -333,14 +334,13 @@ impl LightTextureParams {
         (flicker + 1.5).max(0.0)
     }
 
-    /// `calculateDarknessScale` — the flat amount subtracted from every
-    /// channel under the Darkness effect: `0.45 * f6 * pulse`. Vanilla
-    /// carries no gamma factor here, and the `0.45` rides the per-tick
-    /// cosine in [`darkness_pulse`] so the screen flashes instead of just
-    /// dimming.
+    /// `calculateDarknessScale * darknessEffectScale` — the amount subtracted
+    /// from every channel: `0.45 * f6 * scale * pulse`, with `f6` already
+    /// carrying the first scale and the `0.45` riding [`darkness_pulse`].
     pub fn darkness_shade(&self) -> f32 {
         let pulse = level(self.darkness_pulse);
-        (0.45 * self.darkness_amount() * pulse).max(0.0)
+        let scale = level(self.darkness_effect_scale);
+        (0.45 * self.darkness_amount() * scale * pulse).max(0.0)
     }
 }
 
@@ -939,6 +939,22 @@ mod tests {
         let mut high_gamma = darkness;
         high_gamma.gamma = 1.0;
         approx(high_gamma.darkness_shade(), 0.45);
+    }
+
+    #[test]
+    fn darkness_scale_applies_to_f6_and_again_to_f7() {
+        let mut params = LightTextureParams {
+            darkness_factor: 0.5,
+            darkness_pulse: 1.0,
+            ..LightTextureParams::default()
+        };
+        approx(params.darkness_shade(), 0.45 * 0.5);
+        params.darkness_effect_scale = 0.5;
+        // `f6 = g * scale` is already in darkness_factor; `f7` multiplies the
+        // calculateDarknessScale result by the same scale again.
+        approx(params.darkness_shade(), 0.45 * 0.5 * 0.5);
+        params.darkness_pulse = 0.0;
+        approx(params.darkness_shade(), 0.0);
     }
 
     #[test]

@@ -127,6 +127,10 @@ pub(in crate::window) struct LiveEntityRenderCache {
     pub(in crate::window) dynamic_ber_meshes:
         std::collections::HashMap<[i32; 3], (VanillaBerExtendedState, u64, ExtrudedMesh)>,
     pub(in crate::window) ber_animation_easing: std::collections::HashMap<[i32; 3], f32>,
+    /// Per-block-entity Vanilla client animation state (chest/shulker open
+    /// progress, enchanting-table book tick).
+    pub(in crate::window) ber_vanilla_animations:
+        std::collections::HashMap<[i32; 3], super::ber::BerVanillaAnimationEntry>,
     /// Canonical template per [`VanillaBerExtendedKind`] — the default states
     /// are per-kind constants, so every placed block entity of a family
     /// shares one mesh.
@@ -241,6 +245,7 @@ impl Default for LiveEntityRenderCache {
             entity_interpolation: CoordMap::default(),
             dynamic_ber_meshes: std::collections::HashMap::new(),
             ber_animation_easing: std::collections::HashMap::new(),
+            ber_vanilla_animations: std::collections::HashMap::new(),
             ber_meshes: std::array::from_fn(|_| None),
             contact_shadow_quads: Vec::new(),
             vanilla_shadow_quads: Vec::new(),
@@ -286,6 +291,11 @@ pub(in crate::window) struct EntityInterpolation {
     pub(in crate::window) hurt_ticks: f32,
     pub(in crate::window) limb_swing: f32,
     pub(in crate::window) limb_swing_amount: f32,
+    /// Integer `LivingEntity.hurtTime`/`deathTime` overlay clock.
+    pub(in crate::window) overlay_ticks: megu_client_mesh::entity_rig_vanilla::EntityOverlayTicks,
+    /// Client-simulated creeper `swell`/`oldSwell` pair.
+    pub(in crate::window) creeper: megu_client_mesh::entity_rig_vanilla::CreeperSwellState,
+    pub(in crate::window) creeper_initialized: bool,
 }
 
 /// Remote-entity pose smoothing rate in `1/s`. The previous implementation
@@ -355,6 +365,9 @@ pub(in crate::window) fn interpolate_entity(
         hurt_ticks: tracked.map_or(0.0, |entity| f32::from(entity.hurt_ticks)),
         limb_swing: sample.limb_swing,
         limb_swing_amount: target_limb_swing_amount,
+        overlay_ticks: sample.overlay_ticks,
+        creeper: sample.creeper,
+        creeper_initialized: sample.creeper_initialized,
     };
     if !sample.initialized {
         *sample = target;
@@ -1212,12 +1225,22 @@ pub(in crate::window) const ENTITY_WHITE_OVERLAY_NONE: f32 = 0.0;
 /// `color.rgb = mix(overlayColor.rgb, color.rgb, overlayColor.a)`, which is what
 /// makes a dark mob flash red. Unhurt entities get
 /// [`OVERLAY_NO_OVERLAY`], the `mix` identity.
+#[cfg(test)]
 pub(in crate::window) fn live_entity_overlay(hurt_ticks: f32, white_overlay_progress: f32) -> [f32; 4] {
     // The interpolated sample decays toward zero after the last hurt packet, so
     // the same `> 0.5` release threshold `pose.base.hurt_flash` uses decides
     // when the overlay goes away; vanilla has no intensity ramp inside the
     // window.
     entity_overlay(u8::from(hurt_ticks > 0.5), white_overlay_progress)
+}
+
+/// Integer-clock `OverlayTexture` colour: `v` comes from `hurtTime > 0 ||
+/// deathTime > 0`, `u` from the creeper white flash.
+pub(in crate::window) fn live_entity_overlay_ticks(
+    ticks: megu_client_mesh::entity_rig_vanilla::EntityOverlayTicks,
+    white_overlay_progress: f32,
+) -> [f32; 4] {
+    entity_overlay(u8::from(ticks.hurt_overlay()), white_overlay_progress)
 }
 
 /// The albedo tint the opaque entity/BER lane can express for `overlay`.
@@ -1325,7 +1348,36 @@ pub(in crate::window) fn stage_live_entity(
         sample.limb_swing = limb_swing;
         sample.limb_swing_amount = limb_swing_amount;
     }
+    let partial = live.tick_partial();
+    let entity_visual = live.world.entity_visual_state(eid);
+    let is_dying_early = entity_visual
+        .as_ref()
+        .and_then(|v| v.health)
+        .is_some_and(|hp| hp <= 0.0);
+    let creeper_dir = entity_visual
+        .as_ref()
+        .and_then(|v| v.creeper_state)
+        .unwrap_or(-1);
+    let is_creeper = spec.name == "minecraft:creeper";
+    if let Some(interp) = cache.entity_interpolation.get_mut(&eid) {
+        interp.overlay_ticks.set_hurt(tracked.map_or(0, |t| t.hurt_ticks));
+        if is_dying_early {
+            interp.overlay_ticks.tick_death();
+        } else {
+            interp.overlay_ticks.death_time = 0;
+        }
+        if !interp.creeper_initialized {
+            interp.creeper_initialized = true;
+            interp.creeper = megu_client_mesh::entity_rig_vanilla::CreeperSwellState::default();
+        }
+        interp.creeper.tick(creeper_dir);
+        sample.overlay_ticks = interp.overlay_ticks;
+        sample.creeper = interp.creeper;
+    }
     let mut pose = entity_rig_pose_with_skins(live, eid, tracked, player_skins);
+    if is_creeper {
+        pose.swell_amount = sample.creeper.swelling(partial);
+    }
     // `CapeLayer` (`gnv`): the cloak trails the body. Visibility rides the
     // resolved skin's cape texture; the rig itself suppresses the cape under
     // `elytra_equipped`, matching Vanilla's elytra-over-cape rule.
@@ -1362,7 +1414,7 @@ pub(in crate::window) fn stage_live_entity(
     // jumps a full turn whenever the body yaw crosses the 0/360 seam.
     pose.base.head_yaw_deg = Mth::wrap_degrees_f32(sample.head_yaw - sample.body_yaw);
     pose.base.head_pitch_deg = sample.pitch;
-    pose.base.hurt_flash = sample.hurt_ticks > 0.5;
+    pose.base.hurt_flash = sample.overlay_ticks.hurt_overlay();
     pose.base.limb_swing = sample.limb_swing;
     pose.base.limb_swing_amount = sample.limb_swing_amount;
     // Vanilla `Entity.tickCount + partialTick`: the client-side age clock every
@@ -1394,7 +1446,7 @@ pub(in crate::window) fn stage_live_entity(
         .get(&eid)
         .and_then(|meta| meta.item_stack.as_ref());
     let item_pose = (spec.entity_type_id == ITEM_ENTITY_TYPE_ID)
-        .then(|| dropped_item_pose(age_ticks, 0.0, dropped_item_bob_off(eid)));
+        .then(|| dropped_item_pose(age_ticks, partial, dropped_item_bob_off(eid)));
     // `Item.getFoil()`: the enchantment-glint bit the stack already decodes.
     // The item model itself must not be recoloured for it — vanilla draws the
     // *same* model again through `RenderType.entityGlint` — so the fact rides
@@ -1560,10 +1612,12 @@ pub(in crate::window) fn stage_live_entity(
     }
     // `EntityRenderer.getOverlayCoords` — Vanilla `hurtTime > 0 || deathTime > 0`
     // both select the red overlay row.
-    let overlay = live_entity_overlay(
-        if is_dying { 1.0 } else { sample.hurt_ticks },
-        ENTITY_WHITE_OVERLAY_NONE,
-    );
+    let white_overlay = if is_creeper {
+        sample.creeper.white_overlay(partial)
+    } else {
+        ENTITY_WHITE_OVERLAY_NONE
+    };
+    let overlay = live_entity_overlay_ticks(sample.overlay_ticks, white_overlay);
     // The opaque entity/BER lane can only express the overlay as an albedo
     // multiply (see [`overlay_tint_projection`]: debt owned by `renderer.rs`).
     let tint = overlay_tint_projection(overlay);

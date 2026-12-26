@@ -442,6 +442,90 @@ fn climate_fallback_tint(kind: BiomeTintKind, temperature: f32, downfall: f32) -
     (rgb[0] << 16) | (rgb[1] << 8) | rgb[2]
 }
 
+const SWAMP_GRASS_MARKER: u32 = 1 << 24;
+const SWAMP_NOISE_SCALE: f64 = 0.0225;
+const SWAMP_NOISE_THRESHOLD: f64 = -0.1;
+const SIMPLEX_GRADIENT: [[i32; 3]; 16] = [
+    [1, 1, 0], [-1, 1, 0], [1, -1, 0], [-1, -1, 0],
+    [1, 0, 1], [-1, 0, 1], [1, 0, -1], [-1, 0, -1],
+    [0, 1, 1], [0, -1, 1], [0, 1, -1], [0, -1, -1],
+    [1, 1, 0], [0, -1, 1], [-1, 1, 0], [0, -1, -1],
+];
+
+struct BiomeInfoNoise { p: [u8; 256] }
+
+impl BiomeInfoNoise {
+    fn new() -> Self {
+        let mut rng = megu_core::random::LegacyRandom::new(2345);
+        let _ = rng.next_double() * 256.0;
+        let _ = rng.next_double() * 256.0;
+        let _ = rng.next_double() * 256.0;
+        let mut p = [0u8; 256];
+        for (i, slot) in p.iter_mut().enumerate() {
+            *slot = i as u8;
+        }
+        for i in 0..256 {
+            let j = rng.next_int_bounded((256 - i) as i32) as usize;
+            p.swap(i, i + j);
+        }
+        Self { p }
+    }
+
+    #[inline]
+    fn p(&self, index: i32) -> i32 {
+        i32::from(self.p[(index & 255) as usize])
+    }
+
+    #[inline]
+    fn corner(gi: i32, x: f64, y: f64) -> f64 {
+        let t = 0.5 - x * x - y * y;
+        if t < 0.0 {
+            return 0.0;
+        }
+        let t = t * t;
+        let g = SIMPLEX_GRADIENT[(gi % 12) as usize];
+        t * t * (f64::from(g[0]) * x + f64::from(g[1]) * y)
+    }
+
+    fn value(&self, x: f64, y: f64) -> f64 {
+        let f2 = 0.5 * (3.0_f64.sqrt() - 1.0);
+        let g2 = (3.0 - 3.0_f64.sqrt()) / 6.0;
+        let s = (x + y) * f2;
+        let i = (x + s).floor() as i32;
+        let j = (y + s).floor() as i32;
+        let t = f64::from(i + j) * g2;
+        let x0i = f64::from(i) - t;
+        let y0i = f64::from(j) - t;
+        let x0 = x - x0i;
+        let y0 = y - y0i;
+        let (i1, j1) = if x0 > y0 { (1, 0) } else { (0, 1) };
+        let x1 = x0 - f64::from(i1) + g2;
+        let y1 = y0 - f64::from(j1) + g2;
+        let x2 = x0 - 1.0 + 2.0 * g2;
+        let y2 = y0 - 1.0 + 2.0 * g2;
+        let ii = i & 255;
+        let jj = j & 255;
+        let gi0 = self.p(ii + self.p(jj)) % 12;
+        let gi1 = self.p(ii + i1 + self.p(jj + j1)) % 12;
+        let gi2 = self.p(ii + 1 + self.p(jj + 1)) % 12;
+        70.0 * (Self::corner(gi0, x0, y0)
+            + Self::corner(gi1, x1, y1)
+            + Self::corner(gi2, x2, y2))
+    }
+}
+
+fn swamp_grass_color(x: i32, z: i32) -> u32 {
+    static NOISE: OnceLock<BiomeInfoNoise> = OnceLock::new();
+    let noise = NOISE.get_or_init(BiomeInfoNoise::new);
+    if noise.value(f64::from(x) * SWAMP_NOISE_SCALE, f64::from(z) * SWAMP_NOISE_SCALE)
+        < SWAMP_NOISE_THRESHOLD
+    {
+        0x004c_763c
+    } else {
+        0x006a_7039
+    }
+}
+
 /// Vanilla `options.biomeBlendRadius()` range (`0..=7`, 1×1 through 15×15
 /// block box) and default (`2`, 5×5). Two quart cells of context per XZ side
 /// (`-2..=5`) cover the full vanilla range without out-of-bounds sampling.
@@ -536,11 +620,15 @@ impl BiomeTintResolver {
         self.water_colors.insert(biome_id, color & 0x00ff_ffff);
     }
 
-    /// Vanilla `BiomeColors` resolver result for one biome: the water colour
-    /// is a flat `effects.water_color` lookup, grass and foliage are the
-    /// `effects.*_color` override or the temperature/downfall colormap cell,
-    /// and grass then runs through `effects.grass_color_modifier`.
-    pub fn resolve(&self, biome_id: u32, kind: BiomeTintKind, fallback: u32) -> u32 {
+    /// Vanilla `BiomeColors` resolver result for one biome at `(x, z)`.
+    pub fn resolve_at(
+        &self,
+        biome_id: u32,
+        kind: BiomeTintKind,
+        fallback: u32,
+        x: i32,
+        z: i32,
+    ) -> u32 {
         if kind == BiomeTintKind::Water {
             return self
                 .water_colors
@@ -562,16 +650,25 @@ impl BiomeTintResolver {
         if kind != BiomeTintKind::Grass {
             return base;
         }
-        // Vanilla applies the modifier to the resolved colour, so an
-        // `effects.grass_color` override is modified exactly like a colormap
-        // colour.
         match self.grass_modifiers.get(&biome_id) {
             Some(BiomeGrassColorModifier::DarkForest) => {
                 ((base & 0x00fe_fefe).wrapping_add(0x0028_340a) >> 1) & 0x00ff_ffff
             }
-            Some(BiomeGrassColorModifier::Swamp) => 0x006a_7039,
+            Some(BiomeGrassColorModifier::Swamp) => swamp_grass_color(x, z),
             None => base,
         }
+    }
+
+    /// Compatibility entry point for callers without a block position.
+    pub fn resolve(&self, biome_id: u32, kind: BiomeTintKind, fallback: u32) -> u32 {
+        self.resolve_at(biome_id, kind, fallback, 0, 0)
+    }
+
+    fn has_positional_grass_modifier(&self, biome_id: u32) -> bool {
+        matches!(
+            self.grass_modifiers.get(&biome_id),
+            Some(BiomeGrassColorModifier::Swamp)
+        )
     }
 
     fn color_override(&self, biome_id: u32, kind: BiomeTintKind) -> Option<u32> {
@@ -612,6 +709,8 @@ const RING_QUART_Y: usize = 4;
 #[derive(Clone, Debug)]
 pub struct BiomeTintRing {
     radius: i32,
+    origin_x: i32,
+    origin_z: i32,
     cells: Box<[[[u32; 3]; RING_CELLS]; RING_QUART_Y]>,
     row_uniform: [Option<[u32; 3]>; RING_QUART_Y],
     uniform: Option<[u32; 3]>,
@@ -622,11 +721,14 @@ impl BiomeTintRing {
     /// no neighbour context and for unit tests.
     pub fn uniform(resolver: &BiomeTintResolver, biome_id: u32) -> Self {
         let color = Self::resolve_cell(resolver, biome_id);
+        let positional = resolver.has_positional_grass_modifier(biome_id);
         Self {
             radius: resolver.blend_radius().clamp(0, MAX_BIOME_BLEND_RADIUS),
+            origin_x: 0,
+            origin_z: 0,
             cells: Box::new([[color; RING_CELLS]; RING_QUART_Y]),
-            row_uniform: [Some(color); RING_QUART_Y],
-            uniform: Some(color),
+            row_uniform: if positional { [None; RING_QUART_Y] } else { [Some(color); RING_QUART_Y] },
+            uniform: if positional { None } else { Some(color) },
         }
     }
 
@@ -638,7 +740,7 @@ impl BiomeTintRing {
         if section.biomes[1..].iter().all(|&b| b == first) {
             return Self::uniform(resolver, first);
         }
-        Self::build(resolver, |quart_y, qx, qz| {
+        Self::build(resolver, 0, 0, |quart_y, qx, qz| {
             let lx = usize::try_from(qx.clamp(0, 3)).ok()?;
             let lz = usize::try_from(qz.clamp(0, 3)).ok()?;
             section.biomes.get(quart_y * 16 + lz * 4 + lx).copied()
@@ -647,9 +749,11 @@ impl BiomeTintRing {
 
     fn build(
         resolver: &BiomeTintResolver,
+        origin_x: i32,
+        origin_z: i32,
         biome_of: impl Fn(usize, i32, i32) -> Option<u32>,
     ) -> Self {
-        let mut ring = Self::new(resolver.blend_radius());
+        let mut ring = Self::new(resolver.blend_radius(), origin_x, origin_z);
         let mut resolved_inline: [(u32, [u32; 3]); 16] = [(0, [0; 3]); 16];
         let mut inline_len = 0usize;
         let mut resolved_spill: Vec<(u32, [u32; 3])> = Vec::new();
@@ -685,14 +789,16 @@ impl BiomeTintRing {
                 }
             }
             let first = row[0];
-            ring.row_uniform[quart_y] = row[1..].iter().all(|c| *c == first).then_some(first);
+            let positional = first[0] & SWAMP_GRASS_MARKER != 0;
+            ring.row_uniform[quart_y] = (row.iter().all(|c| *c == first) && !positional)
+                .then_some(first);
         }
         ring.uniform = ring.row_uniform[0]
             .filter(|&first| ring.row_uniform[1..].iter().all(|&r| r == Some(first)));
         ring
     }
 
-    fn new(radius: i32) -> Self {
+    fn new(radius: i32, origin_x: i32, origin_z: i32) -> Self {
         let default_color = [
             biome_tint_default(BiomeTintKind::Grass),
             biome_tint_default(BiomeTintKind::Foliage),
@@ -700,6 +806,8 @@ impl BiomeTintRing {
         ];
         Self {
             radius: radius.clamp(0, MAX_BIOME_BLEND_RADIUS),
+            origin_x,
+            origin_z,
             cells: Box::new([[default_color; RING_CELLS]; RING_QUART_Y]),
             row_uniform: [Some(default_color); RING_QUART_Y],
             uniform: Some(default_color),
@@ -707,12 +815,16 @@ impl BiomeTintRing {
     }
 
     fn resolve_cell(resolver: &BiomeTintResolver, biome_id: u32) -> [u32; 3] {
-        [
+        let mut colors = [
             BiomeTintKind::Grass,
             BiomeTintKind::Foliage,
             BiomeTintKind::Water,
         ]
-        .map(|kind| resolver.resolve(biome_id, kind, biome_tint_default(kind)))
+        .map(|kind| resolver.resolve(biome_id, kind, biome_tint_default(kind)));
+        if resolver.has_positional_grass_modifier(biome_id) {
+            colors[0] |= SWAMP_GRASS_MARKER;
+        }
+        colors
     }
 
     /// True when every cell resolves to the same colour, i.e. the tint does
@@ -737,18 +849,25 @@ impl BiomeTintRing {
         if self.radius == 0 {
             let qx = (lx >> 2) + RING_PAD;
             let qz = (lz >> 2) + RING_PAD;
-            return row[qz * RING_SIDE + qx][channel];
+            let color = row[qz * RING_SIDE + qx][channel];
+            if channel == 0 && color & SWAMP_GRASS_MARKER != 0 {
+                return swamp_grass_color(self.origin_x + lx as i32, self.origin_z + lz as i32);
+            }
+            return color;
         }
         let pad = RING_PAD as i32;
         let (mut red, mut green, mut blue) = (0u32, 0u32, 0u32);
         for dz in -self.radius..=self.radius {
             for dx in -self.radius..=self.radius {
-                // `(lx + dx) >> 2` is the vanilla `QuartPos.fromBlock` of the
-                // sample relative to this section: -2..-1 or 4..=5 reach into
-                // the context ring, 0..=3 are the section itself.
                 let qx = ((lx as i32 + dx) >> 2) + pad;
                 let qz = ((lz as i32 + dz) >> 2) + pad;
-                let color = row[(qz * RING_SIDE as i32 + qx) as usize][channel];
+                let mut color = row[(qz * RING_SIDE as i32 + qx) as usize][channel];
+                if channel == 0 && color & SWAMP_GRASS_MARKER != 0 {
+                    color = swamp_grass_color(
+                        self.origin_x + lx as i32 + dx,
+                        self.origin_z + lz as i32 + dz,
+                    );
+                }
                 red += (color >> 16) & 0xff;
                 green += (color >> 8) & 0xff;
                 blue += color & 0xff;
@@ -1758,23 +1877,6 @@ pub fn block_state_base_name(name: &str) -> &str {
 }
 
 /// Vanilla `ItemBlockRenderTypes.getChunkRenderType` answers
-/// `RenderType.cutoutMipped()` for two reasons, and both are the pinned
-/// artifact's: a block `TYPE_BY_BLOCK` lists under `cutout_mipped` (`grass_block`,
-/// `iron_bars`, `glass_pane`, `hopper`, `chain`, `mangrove_roots`,
-/// `tripwire_hook`), or a `LeavesBlock` subclass while fancy graphics is on.
-/// Every other cutout block falls through to `RenderType.cutout()` (or to
-/// `solid`). The two passes differ in exactly one place, the fragment alpha
-/// test: `rendertype_cutout.fsh` discards `alpha < 0.1` while
-/// `rendertype_cutout_mipped.fsh` discards `alpha < 0.5`, so a mip-diluted texel
-/// between the two thresholds is erased by vanilla and kept by the plain cutout
-/// rule.
-///
-/// Membership is data, not a name shape: `azalea_leaves`, `cherry_leaves` and
-/// `mangrove_leaves` are `LeavesBlock` subclasses too, and `blocks_1211.json`
-/// cannot tell them from a plant, so the family comes from the jar's class
-/// hierarchy through [`crate::visual_facts::VisualFacts::is_leaves_block`].
-/// Without the artifact the answer is `false` for every block — the reported
-/// no-fact path, not a `*_leaves` guess.
 pub fn is_cutout_mipped_block(name: &str) -> bool {
     let path = block_state_base_name(name);
     visual_facts::active()
@@ -1791,20 +1893,6 @@ fn canonical_state_name(block_name: &str) -> String {
 }
 
 /// Expand the one-name-per-state table loaded from `block_states_1211.json`
-/// into canonical, property-complete vanilla state strings using the sibling
-/// `blocks_1211.json` manifest.
-///
-/// `blocks_1211.json` lists each block's properties in registry Cartesian
-/// order. State zero of a block starts at its first property values; the last
-/// property is the fastest-varying digit (`offset % num_values`), matching the
-/// pinned wire/oracle decoders. Property keys in the emitted string are sorted
-/// lexicographically, exactly like vanilla's canonical `BlockState#toString`
-/// form.
-///
-/// The input asset is depth/size bounded and expansion is capped by the target
-/// state table length, so malformed manifests cannot cause unbounded work.
-/// Returns the number of state names rewritten. Blocks without properties or
-/// outside the target table leave their existing names unchanged.
 pub fn enrich_state_names_from_blocks_json(
     state_names: &mut [String],
     blocks_json: &[u8],
@@ -2337,15 +2425,6 @@ impl StoredSection {
     }
 
     /// The meshing snapshot in [`CompressedSection`] form. A single-state
-    /// palette skips the dense block array entirely, so uniform stone,
-    /// deepslate, water and air sections enter `MeshCache` with zero
-    /// block-storage heap bytes while staying bit-identical to
-    /// [`to_mesh_section`](Self::to_mesh_section) plus the
-    /// `CompressedSection::from` collapse.
-    ///
-    /// The collapse needs a position-independent tint, so it also requires a
-    /// [`BiomeTintRing`] whose every cell resolves to the same colour — a
-    /// section on a biome border keeps its dense per-cell tints instead.
     fn to_compressed_mesh_section(
         &self,
         blocks: &BlockTable,
@@ -5054,19 +5133,6 @@ impl WorldState {
     }
 
     /// `ClientPacketListener.handleRespawn` for the world side. Vanilla
-    /// compares the packet's dimension key with the current level's
-    /// (`flag = packet.dimension() != level.dimension()`) and only rebuilds
-    /// the level — a new `ClientLevel` plus `levelRenderer.allChanged()` —
-    /// when it differs. A same-dimension respawn (death → respawn in the
-    /// same world) therefore keeps every loaded column, the light engine and
-    /// the section meshes, and resets only the local player's own state.
-    /// Callers that decoded the packet's `data_kept` byte use
-    /// [`Self::respawn_with_data_kept`]; this compatibility entry keeps the
-    /// pre-`data_kept` callers on the keep-all path the server already sends
-    /// for dimension moves.
-    /// Resolve a Protocol 767 `minecraft:attribute` registry id by canonical
-    /// (`"minecraft:player.block_interaction_range"`) or bare
-    /// (`"player.block_interaction_range"`) name.
     pub fn vanilla_attribute_id(attr_id: &str) -> Option<i32> {
         let name = attr_id.strip_prefix("minecraft:").unwrap_or(attr_id);
         match name {
@@ -5983,16 +6049,6 @@ impl WorldState {
     }
 
     /// Distance governor: unload every column whose Chebyshev distance from
-    /// `(center_cx, center_cz)` exceeds `view_distance_chunks + 2` — the
-    /// same two-chunk hysteresis margin vanilla keeps past the render
-    /// border so chunks do not thrash while the player hovers near an
-    /// edge. Eviction is RAM-only: the column, its section meshes,
-    /// visibility/render-region artifacts and tracked block entities are
-    /// dropped via [`WorldState::unload_chunk`] with zero disk writes, and
-    /// `chunks_unloaded` accounts for each one. Live entities stay tracked
-    /// — like vanilla, their lifecycle is server-driven (`remove_entities`),
-    /// not chunk-driven. Returns how many columns were evicted; intended
-    /// to run on a slow cadence (about once a second), not per frame.
     pub fn evict_far_chunks(
         &mut self,
         center_cx: i32,
@@ -6122,11 +6178,12 @@ impl WorldState {
                 && grid
                     .iter()
                     .all(|g| g.is_none_or(|b| b.iter().all(|&x| x == b0)))
+                && !self.blocks.biome_tint_resolver().has_positional_grass_modifier(b0)
             {
                 return BiomeTintRing::uniform(self.blocks.biome_tint_resolver(), b0);
             }
         }
-        BiomeTintRing::build(self.blocks.biome_tint_resolver(), |quart_y, qx, qz| {
+        BiomeTintRing::build(self.blocks.biome_tint_resolver(), coord.0 * 16, coord.2 * 16, |quart_y, qx, qz| {
             let dx = qx >> 2;
             let dz = qz >> 2;
             let slot = ((dz + 1) * 3 + (dx + 1)) as usize;
@@ -6400,24 +6457,6 @@ impl WorldState {
     }
 
     /// Lazy-cave-meshing wanted set (Megu Settings → Video → Lazy Cave
-    /// Meshing): the renderable sections the renderer's own portal BFS —
-    /// [`bfs_visible_sections`] over these same block-data graphs — can
-    /// reach from `camera_position`, plus the full 3×3×3 one-ring
-    /// prefetch around them. The flood is deliberately frustum-free,
-    /// exactly like `GpuRenderer::cull_live_sections`, so the wanted set
-    /// stays a superset of everything the per-frame cull could draw:
-    /// reachable-but-unmeshed geometry can never be needed by the draw
-    /// list, and the ring covers the BFS's one-section protrusion scan
-    /// plus diagonal peeks. Sections outside the set stay in
-    /// `MeshCache::dirty` — block edits there wait for reachability
-    /// instead of being discarded, and becoming wanted needs no re-dirty.
-    ///
-    /// Non-renderable (uniform-air) nodes still propagate sight but emit
-    /// no geometry, so they are not admitted themselves; the camera seed
-    /// always is, mirroring the renderer's unconditional seed.
-    ///
-    /// `None` means the world carries no visibility graphs at all — the
-    /// Lazy-cave-meshing wanted sections; `None` when visibility graphs are absent or camera is outside them.
     pub fn mesh_wanted_sections(
         &self,
         camera_position: [f32; 3],
@@ -6596,15 +6635,6 @@ impl WorldState {
     }
 
     /// Post-upload zero-duplication release: once `coord`'s vertex data is
-    /// registered for VRAM upload, drops both CPU copies of its opaque
-    /// geometry — the `Vec<PackedVertex>` and the `MeshCache`'s opaque
-    /// `Vec<Quad>`, which keeps only translucent/water quads for
-    /// camera-driven re-sorts plus a [`ReleasedMeshMeta`].
-    /// [`section_mesh_revisions`](Self::section_mesh_revision) stays intact
-    /// so unchanged frames keep matching the VRAM-resident copy instead of
-    /// re-uploading. A later block edit re-dirties the section and the next
-    /// rebuild re-populates `packed_meshes` under a strictly higher
-    /// revision. Returns the total CPU bytes freed.
     pub fn release_uploaded_section_cpu_copies(&mut self, coord: SectionCoord) -> usize {
         // Capture the translucent-quad -> grouped-index map only on the
         // first release, while the full mesh is still resident:
@@ -8007,16 +8037,6 @@ impl WorldState {
     }
 
     /// Re-mesh each XZ neighbour whose blended border strip was built while
-    /// this section was absent: it clamped to its own edge cells then, and the
-    /// real biomes only now exist. Compared per quart cell, so a neighbour
-    /// with matching biomes costs 64 integer compares and no rebuild.
-    ///
-    /// Diagonal neighbours also read this section's corner cells; a corner-only
-    /// difference is left to the next rebuild, where it can move at most 2/25
-    /// of one cell's blend weight. Unloading is the other direction and is not
-    /// handled: `unload_chunk` leaves the remaining neighbours' strips blended
-    /// against biomes that just left, which only shows at the far edge of the
-    /// render distance.
     fn remesh_stale_borders(&mut self, coord: SectionCoord) {
         fn x_edge(biomes: &[u32; 64], quart_x: usize) -> [u32; 16] {
             let mut out = [0; 16];
@@ -8303,16 +8323,6 @@ impl WorldState {
     }
 
     /// `PrimedTnt.tick()`'s client-side half for every tracked TNT entity.
-    ///
-    /// The fuse is tracked data the entity decrements itself
-    /// (`setFuse(getFuse() - 1)`), so the renderer reading index 8 and this
-    /// tick share one value instead of two clocks. While the fuse stays
-    /// positive the client spawns exactly one zero-velocity
-    /// `ParticleTypes.SMOKE` per tick at `(x, y + 0.5, z)`.
-    ///
-    /// Returns this tick's fuse-smoke anchors for the session's particle
-    /// store: the entity owns the tick, the level owns the spawn — the same
-    /// split vanilla makes by calling `level.addParticle` from the entity.
     fn tick_primed_tnt(&mut self) -> Vec<[f32; 3]> {
         let mut smoke = Vec::new();
         for (&eid, entity) in &self.entities {
@@ -11149,18 +11159,6 @@ mod survival_wiring_tests {
     }
 
     /// `entity_visual_state` must surface the vanilla variant/collar/tame
-    /// slots the appearance query consumes. Slot indices verified against the
-    /// pinned 1.21.1 jar: wolf `cgh` (FLAGS=17 via `bul`, COLLAR=20,
-    /// VARIANT=22 holder codec whose wire varint is registry id + 1), cat
-    /// `cfh` (VARIANT=19 `CatVariant`, COLLAR=22), parrot `cfu` (VARIANT=19),
-    /// fox `cfo`/rabbit `cfy`/axolotl `cgq` (VARIANT=17), frog `cgy`
-    /// (VARIANT=17 `FrogVariant`), horse `chk` (`DATA_ID_TYPE_VARIANT`=18
-    /// packed coat|marking — `chk` extends `chi` directly, `chh` is
-    /// Donkey/Mule only), boat `cov` (TYPE=11), sheep `cga` (WOOL=17),
-    /// villager `cmk` (VILLAGER_DATA=18 behind `cmf`'s 17), shulker `ckj`
-    /// (PEEK=17 behind ATTACH_FACE=16), wither `ciu` (ID_INV=19 behind the
-    /// three head-target ids at 16..=18). Entity-type ids are the
-    /// protocol-767 `minecraft:entity_type` registry ids.
     #[test]
     fn entity_visual_state_decodes_variant_collar_tame_and_horse_metadata() {
         use crate::protocol::DecodedEntityMetadataValue as Meta;

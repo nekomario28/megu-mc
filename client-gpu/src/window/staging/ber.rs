@@ -3,6 +3,18 @@
 
 use super::*;
 use super::super::*;
+use megu_client_mesh::ber_vanilla_parity::{
+    banner_sway_rad, sign_text_render_rgb, BannerPatternSet, BerOpenAnimation,
+    EnchantingBookState,
+};
+
+/// Per-position Vanilla client animation state the wire does not carry.
+#[derive(Clone, Copy, Debug, Default)]
+pub(in crate::window) struct BerVanillaAnimationEntry {
+    pub(in crate::window) chest: Option<BerOpenAnimation>,
+    pub(in crate::window) shulker: Option<BerOpenAnimation>,
+    pub(in crate::window) enchanting: Option<EnchantingBookState>,
+}
 
 /// Stable dispatch slots mirroring the [`VANILLA_EXTENDED_BER_KINDS`]
 /// catalogue — one static template mesh per renderer family.
@@ -118,15 +130,6 @@ pub(in crate::window) fn vanilla_ber_base_color_f32(kind: VanillaBerExtendedKind
         f32::from(g) / 255.0,
         f32::from(b) / 255.0,
     ]
-}
-
-pub(in crate::window) fn ease_ber_animation(cache: &mut LiveEntityRenderCache, pos: [i32; 3], target: f32) -> f32 {
-    let current = cache.ber_animation_easing.entry(pos).or_insert(target);
-    *current += (target - *current) * 0.35;
-    if (*current - target).abs() < 0.001 {
-        *current = target;
-    }
-    *current
 }
 
 /// Vanilla `Direction.getId()` → block-facing order. Piston move packets and
@@ -260,11 +263,13 @@ pub(in crate::window) fn live_animated_ber_state(
     );
     let (facing, chest_half) = ber_state_facing_and_chest_half(live, pos);
     let mut chest_double = false;
+    let mut partner_pos = None;
     if chest_half == ChestHalf::Right {
         if let Some([dx, dy, dz]) = chest_connected_offset(facing, ChestHalf::Right) {
             let partner = [pos[0] + dx, pos[1] + dy, pos[2] + dz];
             if ber_state_facing_and_chest_half(live, partner) == (facing, ChestHalf::Left) {
                 chest_double = true;
+                partner_pos = Some(partner);
                 // Vanilla `ChestBlock.opennessCombiner`: max openness across both halves.
                 if let (
                     megu_client::world::BlockEntityVisualState::Chest { open_count, .. },
@@ -282,9 +287,160 @@ pub(in crate::window) fn live_animated_ber_state(
         sign_hanging: !wall_sign
             && tracked_be_id_tail(be).is_some_and(|id| id.contains("hanging_sign")),
     };
-    animated_ber_state_oriented(visual, pos, phase, &inputs, facing, chest_double, &mut |pos, target| {
-        ease_ber_animation(cache, pos, target)
-    })
+    let chest_open = matches!(
+        &visual,
+        megu_client::world::BlockEntityVisualState::Chest { open_count, .. } if *open_count > 0
+    );
+    let shulker_open = matches!(
+        &visual,
+        megu_client::world::BlockEntityVisualState::ShulkerBox { open_count, .. } if *open_count > 0
+    );
+    let mut state = animated_ber_state_oriented(
+        visual,
+        pos,
+        phase,
+        &inputs,
+        facing,
+        chest_double,
+        &mut |_pos, target| target,
+    )?;
+    let partial = live.tick_partial();
+    match state {
+        VanillaBerExtendedState::Chest { double, facing, chest, .. } => {
+            let own = {
+                let entry = cache.ber_vanilla_animations.entry(pos).or_default();
+                let anim = entry.chest.get_or_insert_with(BerOpenAnimation::default);
+                anim.tick(chest_open);
+                anim.sample(partial)
+            };
+            let mut lid_open = own;
+            if double {
+                if let Some(partner) = partner_pos {
+                    let p_open = live
+                        .world
+                        .block_entity_visual_state(partner)
+                        .is_some_and(|v| {
+                            matches!(v, megu_client::world::BlockEntityVisualState::Chest { open_count, .. } if open_count > 0)
+                        });
+                    let partner_sample = {
+                        let entry = cache.ber_vanilla_animations.entry(partner).or_default();
+                        let anim = entry.chest.get_or_insert_with(BerOpenAnimation::default);
+                        anim.tick(p_open);
+                        anim.sample(partial)
+                    };
+                    lid_open = lid_open.max(partner_sample);
+                }
+            }
+            state = VanillaBerExtendedState::Chest { lid_open, double, facing, chest };
+        }
+        VanillaBerExtendedState::ShulkerBox { facing, dye, .. } => {
+            let open_progress = {
+                let entry = cache.ber_vanilla_animations.entry(pos).or_default();
+                let anim = entry.shulker.get_or_insert_with(BerOpenAnimation::default);
+                anim.tick(shulker_open);
+                anim.sample(partial)
+            };
+            state = VanillaBerExtendedState::ShulkerBox { open_progress, facing, dye };
+        }
+        VanillaBerExtendedState::EnchantingTable { .. } => {
+            let delta = enchanting_player_delta(live, pos);
+            let frame = {
+                let entry = cache.ber_vanilla_animations.entry(pos).or_default();
+                let anim = entry
+                    .enchanting
+                    .get_or_insert_with(|| EnchantingBookState::seeded(pos));
+                anim.tick(delta);
+                anim.frame_sample(partial)
+            };
+            state = VanillaBerExtendedState::EnchantingTableBook {
+                facing_yaw: 0.0,
+                book_yaw_rad: frame.book_yaw_rad,
+                time_ticks: frame.time_ticks,
+                page_open: frame.open,
+                flip_page1: frame.flip_page1,
+                flip_page2: frame.flip_page2,
+                bob_y: frame.bob_y,
+            };
+        }
+        VanillaBerExtendedState::Banner { wall, facing_yaw, dye, .. }
+        | VanillaBerExtendedState::BannerPatterns { wall, facing_yaw, dye, .. } => {
+            let sway_rad = banner_sway_rad(pos, live.world.world_age, partial);
+            let patterns = match snapshot {
+                Some(megu_client::world::BlockEntityVisualSnapshot::Banner { patterns, .. }) => {
+                    BannerPatternSet::from_slice(patterns)
+                }
+                _ => BannerPatternSet::default(),
+            };
+            state = if patterns.is_empty() {
+                VanillaBerExtendedState::Banner { wall, sway_rad, facing_yaw, dye }
+            } else {
+                VanillaBerExtendedState::BannerPatterns {
+                    wall,
+                    sway_rad,
+                    facing_yaw,
+                    dye,
+                    patterns,
+                }
+            };
+        }
+        VanillaBerExtendedState::SignText {
+            wall,
+            glowing,
+            facing_yaw,
+            dye,
+            front_lines,
+            back_lines,
+            ..
+        } if inputs.sign_hanging => {
+            let attached = sign_state_attached(live, pos);
+            state = VanillaBerExtendedState::HangingSign {
+                wall,
+                attached,
+                glowing,
+                facing_yaw,
+                dye,
+                front_lines,
+                back_lines,
+            };
+        }
+        _ => {}
+    }
+    Some(state)
+}
+
+fn enchanting_player_delta(live: &LiveSession, pos: [i32; 3]) -> Option<[f64; 2]> {
+    let center = [
+        f64::from(pos[0]) + 0.5,
+        f64::from(pos[1]) + 0.5,
+        f64::from(pos[2]) + 0.5,
+    ];
+    let mut best: Option<(f64, [f64; 2])> = None;
+    for (_eid, spec, feet, _tracked) in live.entity_render_entries() {
+        if spec.name != "minecraft:player" {
+            continue;
+        }
+        let dx = feet[0] - center[0];
+        let dy = feet[1] - center[1];
+        let dz = feet[2] - center[2];
+        let dist_sq = dx * dx + dy * dy + dz * dz;
+        if dist_sq > 9.0 {
+            continue;
+        }
+        if best.is_none_or(|(current, _)| dist_sq < current) {
+            best = Some((dist_sq, [dx, dz]));
+        }
+    }
+    best.map(|(_, delta)| delta)
+}
+
+fn sign_state_attached(live: &LiveSession, pos: [i32; 3]) -> bool {
+    let Some(state_id) = live.world.get_block_state(pos[0], pos[1], pos[2]) else {
+        return false;
+    };
+    let Some(name) = live.world.blocks.state_name(state_id) else {
+        return false;
+    };
+    name.split(',').any(|part| part.contains("attached=true"))
 }
 
 #[cfg(test)]
@@ -634,6 +790,58 @@ pub(in crate::window) fn sign_text_content_hash(front: &[String; 4], back: &[Str
     hash
 }
 
+/// `DyeColor.getTextColor()` (`0xRRGGBB`) from the generated graphics
+/// artifact's `dyes.entries[].text` field. The artifact's `text` is `null` for
+/// `blue` (`sipush 255` = `#0000FF`) and `black` (`iconst_0`) because the
+/// extractor only captured `ldc` constants; those two bytecode literals are
+/// supplied here until `tools/vanilla_graphics_facts.py` reads `sipush` /
+/// `iconst` into the artifact.
+pub(in crate::window) fn ber_dye_text_rgb(color: u8) -> Option<u32> {
+    static TABLE: std::sync::OnceLock<Vec<Option<u32>>> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let mut values = vec![None; 16];
+        let Some(facts) = visual_facts::active() else {
+            return values;
+        };
+        let Ok(text) = std::fs::read_to_string(&facts.source().path) else {
+            return values;
+        };
+        let Ok(doc) = megu_core::json::parse_json(&text) else {
+            return values;
+        };
+        let Some(entries) = doc
+            .get("dyes")
+            .and_then(|section| section.get("entries"))
+            .and_then(|v| v.as_array())
+        else {
+            return values;
+        };
+        for entry in entries {
+            let Some(id) = entry.get("id").and_then(|v| v.as_i64()) else {
+                continue;
+            };
+            let Ok(slot) = usize::try_from(id) else {
+                continue;
+            };
+            if slot >= values.len() {
+                continue;
+            }
+            let text = entry.get("text").and_then(|v| v.as_str());
+            let rgb = if let Some(hex) = text {
+                u32::from_str_radix(hex.trim_start_matches('#'), 16).ok()
+            } else {
+                match entry.get("name").and_then(|v| v.as_str()) {
+                    Some("blue") => Some(0x0000ff),
+                    _ => Some(0x000000),
+                }
+            };
+            values[slot] = rgb;
+        }
+        values
+    });
+    *table.get(usize::from(color.min(15))).unwrap_or(&None)
+}
+
 /// `DyeColor.getTextureDiffuseColors()` from active `visual_facts`, in `0..=1`
 /// RGB form. Returns `None` when the facts artifact is unavailable.
 pub(in crate::window) fn ber_dye_rgb(color: u8) -> Option<[f32; 3]> {
@@ -727,11 +935,19 @@ pub(in crate::window) fn vanilla_ber_material_slots(
             BerMaterialRole::OminousEmissive => (base_rect, Some([0.24, 0.88, 0.95])),
             BerMaterialRole::SignText(dye) => (
                 appearance.and_then(|atlas| atlas.texture_uv("font/ascii.png")),
-                ber_dye_rgb(dye as u8).or(Some([0.12, 0.12, 0.12])),
+                Some(sign_text_render_rgb(
+                    dye,
+                    ber_dye_text_rgb(dye as u8),
+                    false,
+                )),
             ),
             BerMaterialRole::SignTextGlow(dye) => (
                 appearance.and_then(|atlas| atlas.texture_uv("font/ascii.png")),
-                ber_dye_rgb(dye as u8).or(Some([0.95, 0.95, 0.95])),
+                Some(sign_text_render_rgb(
+                    dye,
+                    ber_dye_text_rgb(dye as u8),
+                    true,
+                )),
             ),
             BerMaterialRole::ConduitEye { active } => {
                 let eye_key = if active {

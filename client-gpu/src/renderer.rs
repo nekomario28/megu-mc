@@ -3370,6 +3370,7 @@ impl GpuRenderer {
         encoder: &mut wgpu::CommandEncoder,
         target: &ComposedWorldTarget<'_>,
     ) {
+        uniforms::set_live_clock_seconds(self.world_env_time_secs);
         let ComposedWorldTarget {
             view,
             size: (width, height),
@@ -3392,14 +3393,18 @@ impl GpuRenderer {
             // world data yet (title/panorama frames, first frame after device
             // loss), and every such frame is counted.
             if self.precipitation_columns.is_ready() {
+                let fancy = self.uses_fancy_graphics();
+                self.precipitation_columns.set_fast_graphics(!fancy);
                 let columns = &self.precipitation_columns;
                 let params = self.light_texture.params();
-                self.celestial_weather_pass.encode_with_columns(
+                let radius = crate::world_env_pass::precipitation_column_radius(fancy);
+                self.celestial_weather_pass.encode_with_columns_mode(
                     encoder,
                     view,
                     depth_view,
                     &env_frame,
-                    crate::world_env_pass::PRECIPITATION_COLUMN_RADIUS_FANCY,
+                    radius,
+                    fancy,
                     |x, z| columns.column(x, z, &params),
                 );
             } else {
@@ -3593,6 +3598,7 @@ impl GpuRenderer {
             self.ensure_scaled_target(world_w, world_h);
         }
         let aspect = world_w as f32 / world_h as f32;
+        uniforms::set_live_clock_seconds(self.world_env_time_secs);
         // Stage the look vector for `resolve_frame_sky`'s `&self` read —
         // this path bypasses `set_camera`, so it sets it directly.
         self.frame_camera_forward = camera.forward_vector();

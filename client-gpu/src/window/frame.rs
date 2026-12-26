@@ -66,6 +66,9 @@ impl GpuApp {
         cache
             .ber_animation_easing
             .retain(|pos, _| live.world.block_entities.contains_key(pos));
+        cache
+            .ber_vanilla_animations
+            .retain(|pos, _| live.world.block_entities.contains_key(pos));
         // Pass 1 mutates the caches (new/pose-changed meshes only); pass
         // 2 then borrows them immutably to assemble the draw list — the
         // renderer consumes `&ExtrudedMesh` refs so no mesh is cloned.
@@ -1413,7 +1416,11 @@ impl GpuApp {
                         let is_block = viewmodel_held_is_block(&name);
                         let age = sample.first_seen.map_or(0.0, |t| t.elapsed().as_secs_f32() * 20.0);
                         let bob_off = dropped_item_bob_off(eid);
-                        let ipose = megu_client_mesh::entity_rig::dropped_item_pose(age, 0.0, bob_off);
+                        let ipose = megu_client_mesh::entity_rig::dropped_item_pose(
+                            age,
+                            live.tick_partial(),
+                            bob_off,
+                        );
                         let layers = megu_client_mesh::entity_rig::dropped_item_layer_count(stack.count);
                         let seed = megu_client_mesh::entity_rig::dropped_item_seed(stack.item_id);
                         let mut emitted = false;

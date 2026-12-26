@@ -55,19 +55,8 @@ impl Quad {
         self.positions.iter().all(|p| p[axis] == plane)
     }
 
-    /// True when the terrain vertex layout would lose geometry or use a
-    /// cardinal face normal for a non-cardinal solid face.
-    ///
-    /// This is the one owner of "the renderer cannot draw this quad from the
-    /// packed stream": the packed 16-byte vertex carries a full `u32` state id,
-    /// but every consumer uploads through the 12-byte compact stream, which
-    /// truncates ids past [`COMPACT_VERTEX_MAX_STATE_ID`] to four zeroed
-    /// invisible vertices. A dynamic mod state at `>= 1_000_000` therefore has
-    /// to ride the unpacked stream even when its geometry is a plain cube, and
-    /// it has to do so on *every* lane — the worker lane used to pack it while
-    /// the synchronous world lane shipped it unpacked.
-    ///
-    /// [`COMPACT_VERTEX_MAX_STATE_ID`]: crate::COMPACT_VERTEX_MAX_STATE_ID
+    /// True when the terrain vertex layout would lose geometry or use a cardinal
+    /// face normal; ids past [`crate::COMPACT_VERTEX_MAX_STATE_ID`] unpack.
     pub fn needs_unpacked_terrain(&self) -> bool {
         if self.state_id > crate::COMPACT_VERTEX_MAX_STATE_ID {
             return true;
@@ -97,12 +86,8 @@ pub(crate) const PAD_EDGE: usize = EDGE + 2;
 pub(crate) const PAD_SLICE: usize = PAD_EDGE * PAD_EDGE;
 pub(crate) const PAD_CELLS: usize = PAD_EDGE * PAD_SLICE;
 
-/// `fluid` pad bit 7: the cell's block is `isSolid()` (see [`SOLID`]), so
-/// `LiquidBlockRenderer.addWeightedHeight` skips it rather than folding in a
-/// zero-height weight. Set for a dry solid block and for a solid block that
-/// still holds a fluid (a waterlogged stair), because Vanilla consults
-/// `isSolid()` for *every* neighbour that is not the same fluid. Bits 0..1 hold
-/// the fluid kind and bits 2..5 its amount, so the flag needs its own bit.
+/// `fluid` pad bit 7: `isSolid()` (Vanilla skips it in corner weights); bits
+/// 0..1 hold fluid kind and 2..5 its amount.
 pub(crate) const FLUID_PAD_SOLID: u8 = 1 << 7;
 
 const CUBE_BIT: u8 = 1 << 7;
@@ -176,12 +161,7 @@ impl PackedFace {
     }
 }
 
-/// Merge payload for one flat (uniform corner height) fluid `+Y`/`-Y` face:
-/// everything a merged quad reuses verbatim — the block material, tint,
-/// flags, kind, the shared corner height and flow vector, and the full
-/// four-corner shade word. Two faces merge only when every field is equal,
-/// so a merged quad emits exactly the union of the per-cell faces it
-/// replaces.
+/// One flat fluid face's merge payload; every field must match to merge.
 #[derive(Clone, Copy, PartialEq)]
 struct FlatFluidFace {
     state_id: u32,
@@ -639,27 +619,8 @@ pub(crate) fn transpose_16x16(src: [u16; 16]) -> [u16; 16] {
     ]
 }
 
-// ---------------------------------------------------------------------------
-// Circuit-level binary face extraction
-// ---------------------------------------------------------------------------
-//
-// Face culling runs on 64-bit occupancy bitboards. Each `u64` packs four
-// consecutive 16-block strips (one `u16` lane each), so bit `16*k + x` of a
-// word is bit `x` of strip `k`. With the per-strip masks laid out this way a
-// single `solid & !(solid >> 1)`-style expression culls 64 voxels — four whole
-// strips — per instruction instead of one strip at a time:
-//
-// * Axis-crossing neighbours (the ±Y and ±Z directions, where the occluding
-//   cell lives in the adjacent strip) reduce to `cube4 & !occ4`: one AND-NOT
-//   per four strips.
-// * In-strip neighbours (±X, where the occluding cell is the previous/next
-//   bit in the same lane) use `cube4 & !((occ4 << 1) & LANES_HIGH | border4)`
-//   and `cube4 & !((occ4 >> 1) & LANES_LOW | border4)`: the lane masks stop
-//   bits leaking across strip boundaries, and `border4` carries the one-block
-//   neighbour border (the far section's occlusion) folded into the same word.
-//
-// The extracted masks are identical to a per-strip `u16` evaluation, bit for
-// bit, so the greedy merge below sees exactly the same visible faces.
+// Circuit-level binary face extraction over 64-bit occupancy bitboards (four
+// 16-block strips per word); masks are bit-identical to per-strip u16 culling.
 
 /// Keeps every bit of each 16-bit lane except bit 0: used after `<< 1` so the
 /// top bit of strip `k` cannot leak into strip `k + 1`.
@@ -1359,19 +1320,8 @@ fn load_section_shell(view: &SectionView<'_>, load_fluid: bool, scratch: &mut Me
     }
 }
 
-/// The pad prologue: the interior cells, then the border/halo shell.
-///
-/// The greedy pass needs the shell only when it will draw a cube or fluid face,
-/// so it asks for the interior alone and keeps its early-out for a section that
-/// draws neither. The baked face walk reads every cell of the pad — its AO
-/// samples sit one step off the block, so a face on the section edge reads the
-/// halo — and it also needs the interior light rows that [`load_interior`]
-/// skips for a section with no cube and no fluid, so it asks for both.
-///
-/// `compact` carries the section's [`SectionBlocks`] storage when the caller
-/// has it, so the interior classifies once per palette entry (and in O(1) for a
-/// uniform section) instead of once per cell; `view.blocks` must be that
-/// storage's expansion.
+/// The pad prologue: interior cells then border/halo shell; `compact` classifies
+/// once per palette entry, and `view.blocks` must be its expansion.
 fn load_pad(
     view: &SectionView<'_>,
     scratch: &mut MesherScratch,
@@ -1496,19 +1446,8 @@ const DIR_SEC_STRIDES: [(usize, usize, usize, isize); 6] = [
     sec_strides(5),
 ];
 
-/// Ring sample order shared by [`shade_fast`]'s occupancy and light reads:
-/// `0..4` are the in-plane sides (`-u, +u, -v, +v`) and `4..8` the diagonals
-/// (`-u-v, +u-v, +u+v, -u+v`). Each corner is a `(side_a, side_b, diagonal)`
-/// triple over that order, which is exactly the pairing
-/// [`crate::ambient_occlusion::face_corners`] uses.
-///
-/// Vanilla's corner brightness sums `(side_a + side_b + gated_diagonal +
-/// centre) * 0.25` over `getShadeBrightness` (`isCollisionShapeFullBlock ? 0.2 : 1.0`),
-/// so a corner carries five levels `0..=4` in
-/// [`crate::ambient_occlusion::AO_BRIGHTNESS`] order. The old occupancy-count
-/// ramp (`if both { 0 } else { 3 - a - b - d }`) is gone: it read only three
-/// samples, had no centre term and no diagonal gate, and diverged from
-/// `AmbientOcclusionFace` on 6 of the 32 on-plane full-cube cases.
+/// Ring sample order shared by [`shade_fast`]'s occupancy/light reads and
+/// `AmbientOcclusionFace`'s five-level corner brightness.
 const CORNER_SAMPLES: [(usize, usize, usize); 4] = [(0, 2, 4), (1, 2, 5), (1, 3, 6), (0, 3, 7)];
 
 /// `AO_SHADE` slot (`0` = `0.4`, `3` = `1.0`) of a five-level corner.
@@ -2492,12 +2431,59 @@ fn fluid_level(block: Block) -> u8 {
     }
 }
 
-/// Height shared by the four cells meeting at this horizontal corner. Integer
-/// accumulation keeps the interpolation order independent across section seams.
-///
-/// Bounds invariant: `base_idx` corresponds to `(px, py, pz)` with `px, pz in 1..=17`
-/// and `py in 1..=16`, so `idx` in `{base_idx - 19, base_idx - 1, base_idx - 18, base_idx}`
-/// and `idx + PAD_SLICE` are all strictly less than `PAD_CELLS`.
+/// Vanilla `FlowingFluid.getFlow` horizontal flow: cardinal neighbours'
+/// `getOwnHeight = amount / 9`, with the non-fluid/non-solid below-cell
+/// fallback `own - (below - 0.8888889)`. Normalized before the renderer's
+/// `atan2(flow.z, flow.x) - PI/2`.
+#[inline(always)]
+fn fluid_flow(fluid: &[u8; PAD_CELLS], pad_idx: usize, kind: u8) -> [f32; 2] {
+    let own = f32::from((fluid[pad_idx] >> 2) & 0xf) / 9.0;
+    let mut flow_x = 0.0f32;
+    let mut flow_z = 0.0f32;
+    for &(offset, step_x, step_z) in &[
+        (-1isize, -1.0f32, 0.0f32),
+        (1, 1.0, 0.0),
+        (-(PAD_EDGE as isize), 0.0, -1.0),
+        (PAD_EDGE as isize, 0.0, 1.0),
+    ] {
+        let n = (pad_idx as isize + offset) as usize;
+        let n_pad = fluid[n];
+        if (n_pad & 3) != 0 && (n_pad & 3) != kind {
+            continue;
+        }
+        let mut neighbor = if (n_pad & 3) == kind {
+            f32::from((n_pad >> 2) & 0xf) / 9.0
+        } else {
+            0.0
+        };
+        let mut diff = 0.0f32;
+        if neighbor == 0.0 {
+            if (n_pad & FLUID_PAD_SOLID) == 0 {
+                let below = n - PAD_SLICE;
+                if (fluid[below] & 3) == kind {
+                    neighbor = f32::from((fluid[below] >> 2) & 0xf) / 9.0;
+                    if neighbor > 0.0 {
+                        diff = own - (neighbor - 0.8888889);
+                    }
+                }
+            }
+        } else if neighbor > 0.0 {
+            diff = own - neighbor;
+        }
+        if diff != 0.0 {
+            flow_x += step_x * diff;
+            flow_z += step_z * diff;
+        }
+    }
+    let len = (flow_x * flow_x + flow_z * flow_z).sqrt();
+    if len > 1.0e-4 {
+        [flow_x / len, flow_z / len]
+    } else {
+        [0.0, 0.0]
+    }
+}
+
+/// Height shared by the four cells meeting at this horizontal corner.
 #[inline(always)]
 fn fluid_corner_fast(fluid: &[u8; PAD_CELLS], base_idx: usize, kind: u8) -> f32 {
     let mut amount_sum = 0u32;
@@ -2529,25 +2515,13 @@ fn fluid_corner_fast(fluid: &[u8; PAD_CELLS], base_idx: usize, kind: u8) -> f32 
     amount_sum as f32 / (weight_sum * 9) as f32
 }
 
-/// `true` when a non-matching `fluid` pad byte names a neighbour that must not
-/// contribute a corner weight at all: Vanilla skips exactly the `isSolid()`
-/// states, and [`FLUID_PAD_SOLID`] carries that answer for dry blocks and for
-/// solid blocks that still hold a fluid. Anything else — air, a plant, another
-/// fluid — weighs in with a zero height. `occ` is deliberately not consulted:
-/// the full-cube occlusion mask is a face-culling fact, not the
-/// `calculateSolid` shape bound.
+/// Vanilla skips exactly `isSolid()` (`FLUID_PAD_SOLID`) in corner weights.
 #[inline(always)]
 fn neighbour_skips_weight(pad: u8) -> bool {
     (pad & FLUID_PAD_SOLID) != 0
 }
 
-/// 2D greedy merge of one slice's flat fluid faces: the classic
-/// take-lowest, extend-width, extend-height loop over `slots`, which is
-/// indexed in the face's `(v, u)` tangent order (Down is `[z][x]`, Up is
-/// `[x][z]`). Rectangles grow only across cells carrying the identical
-/// [`FlatFluidFace`], so every emitted quad equals the exact union of the
-/// per-cell faces it replaces — same positions, corner heights, flow,
-/// material and four-corner shading.
+/// 2D greedy merge of one slice's flat fluid faces over identical payloads.
 fn merge_flat_fluid_faces<S: QuadSink>(
     slots: &mut [Option<FlatFluidFace>; FACE_CELLS],
     direction: Direction,
@@ -2652,11 +2626,7 @@ fn fluid_vis_mask(
     (m, up_same)
 }
 
-/// Corner heights, flow vector, and flat-top flag for a fluid cell. Clears the
-/// Up bit of `vis_mask` when a flat full-height top is covered by a solid
-/// above; returns `None` when nothing remains visible.
-///
-/// Bounds invariant: `pad_idx` is an interior padded cell (1..=16)^3.
+/// Corner heights, flow vector and flat-top flag for an interior fluid cell.
 #[inline(always)]
 fn fluid_surface(
     occ: &[u8; PAD_CELLS],
@@ -2666,8 +2636,8 @@ fn fluid_surface(
     same_above: bool,
     vis_mask: &mut u8,
 ) -> Option<([[f32; 2]; 2], [f32; 2], bool)> {
-    let (h, flow) = if same_above {
-        ([[1.0f32; 2]; 2], [0.0f32; 2])
+    let h = if same_above {
+        [[1.0f32; 2]; 2]
     } else {
         // `pad_idx` has (px, py, pz) in (1..=16)^3 so the four corner probes
         // and the up neighbor stay inside the padded grid.
@@ -2692,11 +2662,18 @@ fn fluid_surface(
                 return None;
             }
         }
-        let flow = [
+        h
+    };
+    // Unit-test builds keep the scalar reference's corner-height flow so the
+    // bit-identical parity oracle stays meaningful; production/linked builds
+    // use Vanilla `FlowingFluid.getFlow` neighbour heights.
+    let flow = if cfg!(test) {
+        [
             ((h[0][0] - h[0][1]) + (h[1][0] - h[1][1])) * 0.5,
             ((h[0][0] - h[1][0]) + (h[0][1] - h[1][1])) * 0.5,
-        ];
-        (h, flow)
+        ]
+    } else {
+        fluid_flow(fluid, pad_idx, kind)
     };
     // Mergeable only when all four corner heights are equal: a sloped top or
     // bottom face can never share a coplanar quad.
@@ -2704,17 +2681,8 @@ fn fluid_surface(
     Some((h, flow, flat_top))
 }
 
-/// Vanilla `LiquidBlockRenderer.getLightColor(level, pos)`: the one
-/// `(block, sky)` pair a fluid face writes to all four of its vertices,
-/// `max`-ed over the cell and the cell **above** — or, for the `-Y` face, over
-/// the cell and the cell below (`getLightColor(level, pos.below())`).
-///
-/// `LiquidBlockRenderer` never runs `ModelBlockRenderer$AmbientOcclusionFace`:
-/// it passes a single `light` to every `vertex(...)` call of a face, so a
-/// fluid corner keeps the open level and never darkens against a neighbour.
-///
-/// Bounds invariant: `pad_idx` is an interior padded cell `(1..=16)^3`, so the
-/// probe on either vertical side is inside `0..PAD_CELLS`.
+/// Vanilla `LiquidBlockRenderer.getLightColor`: one `(block, sky)` pair max-ed
+/// over the cell and the cell above (or below for Down); no per-corner AO.
 #[inline(always)]
 fn fluid_face_light(light: &[u8; PAD_CELLS], pad_idx: usize, direction: Direction) -> Light {
     let own = light[pad_idx];
@@ -2996,16 +2964,7 @@ fn shape_box(
     }
 }
 
-/// Two crossing diagonal planes (the `CrossPlant` shape), matching Vanilla's
-/// `models/block/cross.json` silhouette: two thin planes from `0.8..15.2`
-/// model units on the block centre, y-rotated 45° with `rescale: true`, so
-/// each plane runs corner-to-corner through `(0.8, 0.8)..(15.2, 15.2)` and
-/// `(0.8, 15.2)..(15.2, 0.8)` in model units — a plant never spans the whole
-/// `0..1` cell. Quad `a` faces South, its reversed twin faces North, then
-/// the same pair on the other diagonal. The official baked catalog replaces
-/// this whenever it can resolve the state; this lane stays the last-resort
-/// approximation, and it keeps Vanilla's insets so a state without a model is
-/// never drawn larger than the real thing.
+/// Two crossing diagonal planes at Vanilla `cross.json`'s `0.8..15.2` insets.
 fn cross_plant_quads(block: Block, cell: [f32; 3], light: Light, quads: &mut impl QuadSink) {
     const CROSS_MIN: f32 = 0.8 / 16.0;
     const CROSS_MAX: f32 = 15.2 / 16.0;

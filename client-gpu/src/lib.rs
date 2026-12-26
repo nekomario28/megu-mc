@@ -58,6 +58,7 @@ pub mod vanilla_official_extras;
 pub mod vanilla_world_assets;
 pub mod viewmodel_pass;
 pub mod window;
+mod world_env_clouds;
 pub mod world_env_pass;
 pub mod world_facts;
 

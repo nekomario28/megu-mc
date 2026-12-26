@@ -46,43 +46,32 @@ const TEXTURE_SUNRISE: f32 = 7.0;
 const TEXTURE_VOID_PLANE: f32 = 8.0;
 
 const END_FACE_COUNT: usize = 6;
-const CLOUD_QUAD_COUNT: usize = 1;
-/// World altitude of the Overworld cloud deck's bottom face.
-///
-/// Vanilla owner: `DimensionSpecialEffects$OverworldEffects.getCloudHeight()`
-/// (`192.0F`) plus `renderClouds`'s `0.33F` render offset, i.e. the slab
-/// `192.33 .. 196.33`. It is a *dimension* fact, never a camera fact: vanilla
-/// translates the deck by `getCloudHeight() - camY` inside a camera-relative
-/// pose, which is this same absolute world altitude in Megu's world-space pass.
-/// Megu owner: [`vanilla_cloud_deck_plane`], the one place the deck's altitude
-/// is decided.
+const CLOUD_QUAD_COUNT: usize = crate::world_env_clouds::CLOUD_QUAD_CAPACITY;
+/// Overworld cloud deck bottom: `getCloudHeight()` `192.0` + `renderClouds` `0.33`.
 pub(crate) const VANILLA_CLOUD_HEIGHT: f32 = 192.33;
 const CLOUD_EXTENT: f32 = 512.0;
-/// Vanilla `LevelRenderer.renderSnowAndRain` half-window in chunks when
-/// `Minecraft.useFancyGraphics()` is on: `l = 10` → `21 × 21` columns.
-///
-/// Bytecode (`gex.a(Lgey;FDDD)V`, pinned 1.21.1 client jar, offsets 71-82).
+/// Fancy `renderSnowAndRain` half-window `l = 10` (`gex.a(Lgey;FDDD)V` 71-82).
 pub const PRECIPITATION_COLUMN_RADIUS_FANCY: i32 = 10;
 /// Vanilla column half-window with Fast graphics: `l = 5` → `11 × 11` columns.
 pub const PRECIPITATION_COLUMN_RADIUS_FAST: i32 = 5;
+/// Vanilla `renderSnowAndRain` column radius `l` for the graphics mode.
+pub fn precipitation_column_radius(fancy: bool) -> i32 {
+    if fancy {
+        PRECIPITATION_COLUMN_RADIUS_FANCY
+    } else {
+        PRECIPITATION_COLUMN_RADIUS_FAST
+    }
+}
 /// Edge length of the largest Vanilla column window (`2 * l + 1`).
 const PRECIPITATION_COLUMN_WINDOW_EDGE: i32 = 2 * PRECIPITATION_COLUMN_RADIUS_FANCY + 1;
 /// One quad slot per column of the largest Vanilla window (`21 × 21 = 441`).
-/// Vanilla emits at most one quad per column, and only for `Rain`/`Snow`
-/// columns that are not fully occluded.
 pub const PRECIPITATION_COLUMN_QUAD_CAPACITY: usize =
     (PRECIPITATION_COLUMN_WINDOW_EDGE * PRECIPITATION_COLUMN_WINDOW_EDGE) as usize;
 
 /// Vanilla's game clock runs 20 ticks per second.
 const VANILLA_TICKS_PER_SECOND: f32 = 20.0;
-// The constants below are the *formula* constants of
-// `LevelRenderer.renderSnowAndRain`, read from the pinned 1.21.1 bytecode (each
-// one cites its `gex.a` offset). They are algorithm, not content: no block, item,
-// biome or asset list is encoded here, and the per-column facts they operate on
-// arrive as data through [`PrecipitationColumn`]. Extractor debt: lane A5 owns
-// `tools/vanilla_graphics_facts.py` → `assets/vanilla_graphics_facts_1211.json`,
-// which must start emitting this `renderSnowAndRain` window/streak block so these
-// literals can be loaded with provenance instead of restated.
+// Formula constants of `LevelRenderer.renderSnowAndRain` (each cites its `gex.a`
+// bytecode offset); per-column facts arrive as data through [`PrecipitationColumn`].
 /// Vanilla rain streak base length: `3.0f + random.nextFloat()`
 /// (`gex.a` offset 475-486).
 const VANILLA_RAIN_STREAK_BASE: f32 = 3.0;
@@ -127,16 +116,7 @@ const TOTAL_QUAD_COUNT: usize = END_FACE_COUNT
 const TOTAL_VERTEX_COUNT: usize = TOTAL_QUAD_COUNT * 4;
 const TOTAL_INDEX_COUNT: usize = TOTAL_QUAD_COUNT * 6;
 
-/// Radius of vanilla's celestial plane: `LevelRenderer.renderSky` builds both
-/// quads at frame `y = ±100.0f` (`gex.a(Matrix4f,Matrix4f,float,Camera,boolean,
-/// Runnable)`, javap offsets 640/663/686/709).
-///
-/// The four `renderSky`/`buildClouds` literals below are the *geometry* of the
-/// vanilla sky, so they are algorithm-shaped, but they are still jar facts.
-/// Extractor debt: `tools/vanilla_graphics_facts.py` must emit a `sky` section
-/// (celestial radius, both quad half extents, the four cloud face shades) into
-/// `assets/vanilla_graphics_facts_1211.json` so these load with provenance
-/// instead of being restated; lane GFX-F owns that extractor.
+/// Celestial plane radius: `renderSky` builds both quads at frame `y = ±100`.
 pub const VANILLA_CELESTIAL_RADIUS: f32 = 100.0;
 /// Sun quad half extent: `ldc_w 30.0f` (`renderSky` offset 600), corners
 /// `(±30, +100, ±30)`.
@@ -144,17 +124,10 @@ pub const VANILLA_SUN_QUAD_HALF_SIZE: f32 = 30.0;
 /// Moon quad half extent: `ldc_w 20.0f` (offset 733), corners
 /// `(±20, -100, ±20)`.
 pub const VANILLA_MOON_QUAD_HALF_SIZE: f32 = 20.0;
-/// `buildClouds`' face shade for the slab's `+Y` face (offsets 585-596 use the
-/// `getCloudColor` result verbatim).
+/// `buildClouds` face shades: top 1.0, ±X 0.9, ±Z 0.8, bottom 0.7.
 pub const VANILLA_CLOUD_SHADE_TOP: f32 = 1.0;
-/// `buildClouds`' face shade for both `±X` faces (`f19..f21 = colour * 0.9f`,
-/// offsets 69-91).
 pub const VANILLA_CLOUD_SHADE_X: f32 = 0.9;
-/// `buildClouds`' face shade for both `±Z` faces (`f25..f27 = colour * 0.8f`,
-/// offsets 117-139).
 pub const VANILLA_CLOUD_SHADE_Z: f32 = 0.8;
-/// `buildClouds`' face shade for the slab's `-Y` face (`f22..f24 =
-/// colour * 0.7f`, offsets 93-115).
 pub const VANILLA_CLOUD_SHADE_BOTTOM: f32 = 0.7;
 /// Vanilla `end_sky.png` tiles 16 times across each cube face.
 pub const END_SKY_TILES: f32 = 16.0;
@@ -1672,46 +1645,49 @@ pub fn vanilla_cloud_deck_plane(
     ])
 }
 
+#[cfg(test)]
 fn write_cloud_deck(
     vertices: &mut [WeatherVertex; TOTAL_VERTEX_COUNT],
     quad_cursor: &mut usize,
     frame: &CelestialWeatherFrame,
 ) {
+    write_cloud_deck_mode(vertices, quad_cursor, frame, false);
+}
+
+fn write_cloud_deck_mode(
+    vertices: &mut [WeatherVertex; TOTAL_VERTEX_COUNT],
+    quad_cursor: &mut usize,
+    frame: &CelestialWeatherFrame,
+    fancy: bool,
+) {
     let alpha = clean_alpha(frame.cloud_alpha);
     if alpha <= 0.0
+        || !frame.cloud_height.is_finite()
         || frame.dimension_kind == DIMENSION_KIND_END
         || frame.dimension_kind == DIMENSION_KIND_NETHER
     {
         return;
     }
-    let Some(corners) = vanilla_cloud_deck_plane(frame.camera.position, frame.cloud_height) else {
-        return;
-    };
-    // Each of the 256 source texels covers a 12-block Vanilla cloud cell.
-    let uv_scale = 1.0 / 3072.0;
-    let drift = finite_or_zero(frame.time_secs) * (0.6 / 3072.0);
-    // `renderClouds` multiplies the deck by `ClientLevel.getCloudColor`
-    // (offsets 173-182) and `buildClouds` bakes a per-face shade into every
-    // vertex. This quad is vanilla's slab *bottom* plane — `getCloudHeight()`
-    // plus the `+0.33f` render offset — so it carries the bottom row of that
-    // table; the top/±X/±Z rows belong to the 4-block slab (audit P2-1).
-    let tint = scale3(
-        vanilla_cloud_color(
-            frame.world_time_ticks,
-            frame.rain_level,
-            frame.thunder_level,
-        ),
-        VANILLA_CLOUD_SHADE_BOTTOM,
-    );
-    let uvs = corners.map(|corner| [corner[0] * uv_scale + drift, corner[2] * uv_scale]);
-    write_quad_tinted(
-        vertices,
-        quad_cursor,
-        corners,
-        uvs,
-        TEXTURE_CLOUDS,
-        alpha * CLOUD_RENDER_ALPHA,
-        tint,
+    let color = vanilla_cloud_color(frame.world_time_ticks, frame.rain_level, frame.thunder_level);
+    crate::world_env_clouds::write_cloud_slab(
+        frame.camera.position,
+        frame.cloud_height,
+        frame.time_secs,
+        fancy,
+        |quad| {
+            if *quad_cursor >= TOTAL_QUAD_COUNT {
+                return;
+            }
+            write_quad_tinted(
+                vertices,
+                quad_cursor,
+                quad.corners,
+                quad.uvs,
+                TEXTURE_CLOUDS,
+                alpha * CLOUD_RENDER_ALPHA,
+                scale3(color, quad.shade),
+            );
+        },
     );
 }
 
@@ -2153,6 +2129,7 @@ fn write_celestial_billboards(
         return;
     }
     let camera = frame.camera;
+    let rain_fade = (1.0 - finite_or_zero(frame.rain_level)).clamp(0.0, 1.0);
     let radius = sky_distance(&camera);
     let sun_direction = normalize_or(
         compute_sun_direction(frame.world_time_ticks),
@@ -2174,7 +2151,7 @@ fn write_celestial_billboards(
             celestial_quad_corners(sun_center, right, up, sun_half),
             [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
             TEXTURE_SUN,
-            1.0,
+            rain_fade,
         );
     }
 
@@ -2195,7 +2172,7 @@ fn write_celestial_billboards(
                 [moon_uv[2], moon_uv[3]],
             ],
             TEXTURE_MOON,
-            1.0,
+            rain_fade,
         );
     }
 }
@@ -2520,6 +2497,22 @@ impl TexturedCelestialWeatherPass {
     where
         F: Fn(i32, i32) -> PrecipitationColumn,
     {
+        self.encode_with_columns_mode(encoder, color_view, depth_view, frame, radius, true, columns)
+    }
+
+    pub fn encode_with_columns_mode<F>(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        color_view: &wgpu::TextureView,
+        depth_view: &wgpu::TextureView,
+        frame: &CelestialWeatherFrame,
+        radius: i32,
+        fancy_clouds: bool,
+        columns: F,
+    ) -> CelestialWeatherDrawStats
+    where
+        F: Fn(i32, i32) -> PrecipitationColumn,
+    {
         let mut vertices = [ZERO_VERTEX; TOTAL_VERTEX_COUNT];
         let mut alpha_quads = 0usize;
         let camera_position = clean_vec3(frame.camera.position, [0.0; 3]);
@@ -2553,7 +2546,7 @@ impl TexturedCelestialWeatherPass {
                 frame.rain_level,
             );
         }
-        write_cloud_deck(&mut vertices, &mut alpha_quads, frame);
+        write_cloud_deck_mode(&mut vertices, &mut alpha_quads, frame, fancy_clouds);
         let precipitation =
             write_precipitation_columns(&mut vertices, &mut alpha_quads, frame, radius, columns);
 

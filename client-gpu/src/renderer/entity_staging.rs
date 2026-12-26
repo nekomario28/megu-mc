@@ -321,6 +321,9 @@ impl GpuRenderer {
     /// glint texture matrix: the entity/armor overlay lane and both
     /// first-person viewmodel lanes.
     pub fn set_glint_options(&mut self, speed: f32, strength: f32) {
+        let fast = !self.uses_fancy_graphics();
+        self.precipitation_columns.set_fast_graphics(fast);
+        super::uniforms::set_live_clock_seconds(self.world_env_time_secs);
         self.entity_overlay_pass.set_glint_options(speed, strength);
         self.viewmodel_pass.set_glint_options(speed, strength);
         if let Some(offhand) = self.offhand_viewmodel_pass.as_mut() {
@@ -658,10 +661,12 @@ impl GpuRenderer {
 /// `floor(camX) ± l` loop address the same columns.
 #[derive(Default)]
 pub(super) struct PrecipitationColumnCache {
-    /// `(floor(camX), floor(camZ), section revision)` the window was built for.
-    pub(super) key: Option<(i32, i32, u64)>,
-    /// Vanilla's window radius `l` ([`crate::world_env_pass::PRECIPITATION_COLUMN_RADIUS_FANCY`]).
+    /// `(floor(camX), floor(camY), floor(camZ), radius, section revision)`.
+    pub(super) key: Option<(i32, i32, i32, i32, u64)>,
+    /// Vanilla's window radius `l` (`10` Fancy, `5` Fast).
     pub(super) radius: i32,
+    /// `Options.graphicsMode == Fast`; selected radius rebuilds the window.
+    pub(super) fast_graphics: bool,
     /// `(2 * radius + 1)²` slots in vanilla's Z-outer/X-inner order, holding
     /// [`LiveSession::precipitation_column`]'s facts with the light nibbles
     /// raw so the tint is resolved against the light map current at encode
@@ -685,23 +690,27 @@ pub(super) struct PrecipitationColumnCache {
 impl PrecipitationColumnCache {
     /// Rebuild the window when the camera's integer column or the session's
     /// section revision moved. Returns whether it rebuilt.
+    pub(super) fn set_fast_graphics(&mut self, fast: bool) {
+        self.fast_graphics = fast;
+    }
+
     pub(super) fn refresh(
         &mut self,
         live: &crate::live_session::LiveSession,
         camera: [f32; 3],
         revision: u64,
     ) -> bool {
-        let radius = crate::world_env_pass::PRECIPITATION_COLUMN_RADIUS_FANCY;
+        let radius = crate::world_env_pass::precipitation_column_radius(!self.fast_graphics);
         let finite = |value: f32| if value.is_finite() { value } else { 0.0 };
         let (cam_x, cam_y, cam_z) = (
             finite(camera[0]).floor() as i32,
             finite(camera[1]).floor() as i32,
             finite(camera[2]).floor() as i32,
         );
-        if self.key == Some((cam_x, cam_z, revision)) && self.radius == radius {
+        if self.key == Some((cam_x, cam_y, cam_z, radius, revision)) {
             return false;
         }
-        self.key = Some((cam_x, cam_z, revision));
+        self.key = Some((cam_x, cam_y, cam_z, radius, revision));
         self.radius = radius;
         self.biome_facts_missing = !live.biome_precipitation_facts_available();
         self.missing = 0;
@@ -741,7 +750,7 @@ impl PrecipitationColumnCache {
             kind: crate::world_env_pass::ColumnPrecipitation::None,
             light_rgb: [1.0; 3],
         };
-        let Some((cam_x, cam_z, _)) = self.key else {
+        let Some((cam_x, _cam_y, cam_z, _radius, _)) = self.key else {
             return none;
         };
         let width = 2 * self.radius + 1;

@@ -2,6 +2,27 @@
 //! Frame/section uniform packing and sky-grading tier selection.
 
 use super::*;
+use std::cell::Cell;
+
+thread_local! {
+    static LIVE_CLOCK_PARTIAL: Cell<f32> = const { Cell::new(0.0) };
+}
+
+/// Stage the frame clock's fractional tick for `calculateDarknessScale`'s
+/// `(tickCount - partial) * PI * 0.025` cosine gate.
+pub(in crate::renderer) fn set_live_clock_seconds(time_secs: f32) {
+    let ticks = if time_secs.is_finite() {
+        time_secs.max(0.0) * 20.0
+    } else {
+        0.0
+    };
+    let partial = (ticks - ticks.floor()).clamp(0.0, 1.0);
+    LIVE_CLOCK_PARTIAL.with(|cell| cell.set(partial));
+}
+
+fn live_clock_partial() -> f32 {
+    LIVE_CLOCK_PARTIAL.with(|cell| cell.get())
+}
 
 /// `frame` uniform for both terrain WGSL modules. Mirrors `FrameUniforms`
 /// in shaders.rs: WGSL rounds the struct to 16 B alignment, so the
@@ -198,6 +219,7 @@ impl Default for LightTextureEnv {
 impl LightTextureEnv {
     /// `LightTexture.updateLightTexture`'s parameter block for this state.
     pub(in crate::renderer) fn params(self) -> crate::lightmap::LightTextureParams {
+        let darkness_scale = 1.0_f32;
         crate::lightmap::LightTextureParams {
             // `getSkyDarken` folds both weather levels; `getSkyFlashTime() > 0`
             // then replaces the whole sky term with `1.0`.
@@ -210,10 +232,12 @@ impl LightTextureEnv {
             block_flicker: self.block_flicker,
             gamma: crate::lightmap::LightTextureParams::gamma_from_percent(self.gamma_percent),
             night_vision_factor: self.night_vision,
-            darkness_factor: self.darkness,
-            // The renderer's clock is a whole-tick counter, so the gate is
-            // sampled without a partial-tick offset.
-            darkness_pulse: crate::lightmap::darkness_pulse(self.block_flicker_tick, 0.0),
+            darkness_factor: self.darkness * darkness_scale,
+            darkness_effect_scale: darkness_scale,
+            darkness_pulse: crate::lightmap::darkness_pulse(
+                self.block_flicker_tick,
+                live_clock_partial(),
+            ),
             darken_world: self.darken_world,
             ambient_light: crate::lightmap::dimension_ambient_light(self.dimension_kind),
             // The End's `forceBrightLightmap` gates the bright light map;

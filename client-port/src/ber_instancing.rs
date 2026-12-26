@@ -38,6 +38,14 @@
 //! growth, which [`BlockEntityInstanceBatcher::growth_events`] proves.
 #![forbid(unsafe_code)]
 
+use crate::ber_vanilla_parity::{
+    book_page_fold, breaking_item_quad_size, breaking_item_sub_cell,
+    breaking_item_velocity, chest_lid_angle_rad, particle_blocked_y_speed_up,
+    shulker_lid_y_blocks, shulker_lid_yaw_rad, sign_text_grid_y_px, sign_text_origin,
+    sign_text_scale, BannerPatternSet,
+};
+use crate::vanilla_plus_3d::beacon_beam_glow_tint;
+
 /// Interior-item draw distance (blocks) for the default LOD policy.
 pub const DEFAULT_NEAR_INTERIOR_DIST: f32 = 24.0;
 /// Whole-entity dynamic draw distance (blocks) for the default policy.
@@ -108,7 +116,6 @@ pub struct BerShellModel {
     /// RGBA tint.
     pub tint_rgba: u32,
 }
-
 /// One animated item inside a block entity's interior (the thing a
 /// windowed chute shows sliding through). Items are emitted relative to
 /// the entity origin and instance under their own `(model, atlas)` key.
@@ -129,7 +136,6 @@ pub struct BerInteriorItem {
     /// RGBA tint.
     pub tint_rgba: u32,
 }
-
 /// One block entity submitted for culling and instancing this frame.
 /// `pos`/`extents` describe the world AABB used for the frustum,
 /// occlusion, and distance tests.
@@ -163,7 +169,6 @@ pub struct BerEntityInput<'a> {
     /// inside the near-interior distance tier.
     pub interior_items: &'a [BerInteriorItem],
 }
-
 impl BerEntityInput<'_> {
     /// Layer 1 test: `true` when this entity can emit any dynamic draw
     /// — either its shell animates or it carries live interior
@@ -173,7 +178,6 @@ impl BerEntityInput<'_> {
         self.motion_state != BerMotionState::Static
             || (self.has_dynamic_interior && !self.interior_items.is_empty())
     }
-
     /// Whether `pos` is finite and `extents` is finite and non-negative.
     /// Inputs failing this fail closed: they are dropped before any
     /// draw is emitted.
@@ -181,7 +185,6 @@ impl BerEntityInput<'_> {
         self.pos.iter().all(|v| v.is_finite())
             && self.extents.iter().all(|v| v.is_finite() && *v >= 0.0)
     }
-
     /// AABB center used for the distance-tier tests.
     fn center(&self) -> [f32; 3] {
         [
@@ -190,7 +193,6 @@ impl BerEntityInput<'_> {
             self.pos[2] + self.extents[2] * 0.5,
         ]
     }
-
     /// Squared distance from the AABB center to `camera`. Non-finite
     /// input yields `f32::INFINITY`, i.e. maximum distance — a bad
     /// camera fails closed by shedding every draw.
@@ -203,7 +205,6 @@ impl BerEntityInput<'_> {
         d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
     }
 }
-
 /// Per-frame camera state for the cull layers: eye position and the
 /// frustum planes in `dot(n, p) + d >= 0` inside-half-space form.
 #[derive(Clone, Copy, Debug)]
@@ -214,7 +215,6 @@ pub struct BerFrameView<'a> {
     /// plane is culled. An empty slice disables frustum culling.
     pub frustum_planes: &'a [[f32; 4]],
 }
-
 /// Distance-tiered LOD policy: base interior/dynamic distances plus the
 /// adaptive `lod_scale` an external frame-time governor eases between
 /// [`LOD_SCALE_MIN`] and [`LOD_SCALE_MAX`]. All setters scrub
@@ -227,13 +227,11 @@ pub struct BerLodPolicy {
     max_dynamic_dist: f32,
     lod_scale: f32,
 }
-
 impl Default for BerLodPolicy {
     fn default() -> Self {
         Self::new()
     }
 }
-
 impl BerLodPolicy {
     /// Full-quality policy: [`DEFAULT_NEAR_INTERIOR_DIST`] /
     /// [`DEFAULT_MAX_DYNAMIC_DIST`] at scale 1.0.
@@ -244,7 +242,6 @@ impl BerLodPolicy {
             lod_scale: LOD_SCALE_MAX,
         }
     }
-
     /// Integrated-GPU preset (Intel HD/UHD class): tighter interior and
     /// dynamic distances so a factory wall costs a fraction of the
     /// default tier budget.
@@ -255,7 +252,6 @@ impl BerLodPolicy {
             lod_scale: LOD_SCALE_MAX,
         }
     }
-
     /// Policy with explicit base distances; non-finite or negative
     /// values scrub to `0.0` (fail closed).
     pub fn with_distances(near_interior_dist: f32, max_dynamic_dist: f32) -> Self {
@@ -265,22 +261,18 @@ impl BerLodPolicy {
             lod_scale: LOD_SCALE_MAX,
         }
     }
-
     /// Base interior-item draw distance (before `lod_scale`).
     pub fn near_interior_dist(&self) -> f32 {
         self.near_interior_dist
     }
-
     /// Base whole-entity dynamic draw distance (before `lod_scale`).
     pub fn max_dynamic_dist(&self) -> f32 {
         self.max_dynamic_dist
     }
-
     /// Current adaptive scale in `0.25..=1.0`.
     pub fn lod_scale(&self) -> f32 {
         self.lod_scale
     }
-
     /// Set the adaptive scale. Values clamp into
     /// [`LOD_SCALE_MIN`]..=[`LOD_SCALE_MAX`]; `NaN` fails closed to the
     /// tightest scale, `+inf` clamps to [`LOD_SCALE_MAX`].
@@ -291,18 +283,15 @@ impl BerLodPolicy {
             scale.clamp(LOD_SCALE_MIN, LOD_SCALE_MAX)
         };
     }
-
     /// Effective interior-item draw distance this frame.
     pub fn effective_near_interior_dist(&self) -> f32 {
         self.near_interior_dist * self.lod_scale
     }
-
     /// Effective whole-entity dynamic draw distance this frame.
     pub fn effective_max_dynamic_dist(&self) -> f32 {
         self.max_dynamic_dist * self.lod_scale
     }
 }
-
 /// One instanced draw call: every instance of `(model_id, atlas_id)`
 /// lives contiguously in [`BerFrameBatches::instances`] at
 /// `first_instance .. first_instance + instance_count`.
@@ -317,7 +306,6 @@ pub struct BerInstanceBatch {
     /// Instances in the run.
     pub instance_count: u32,
 }
-
 /// Reusable per-frame output: the packed instance stream and one batch
 /// descriptor per unique `(model, atlas)` pair — one instanced draw
 /// call each. Pass the same `BerFrameBatches` to every
@@ -332,7 +320,6 @@ pub struct BerFrameBatches {
     /// ascending key order.
     pub batches: Vec<BerInstanceBatch>,
 }
-
 /// Exact per-frame cull accounting. `total_inputs` entities split into
 /// the cull buckets plus the survivors; `culled_interior_opaque` and
 /// the interior part of `culled_distance_lod` describe partial culls of
@@ -362,7 +349,6 @@ pub struct BerCullStats {
     /// `(model_id, atlas_id)` pair.
     pub instanced_draw_calls: u32,
 }
-
 /// Fail-closed distance scrub: finite non-negative passes through,
 /// anything else becomes `0.0` (draw nothing beyond the origin).
 fn scrub_distance(v: f32) -> f32 {
@@ -372,7 +358,6 @@ fn scrub_distance(v: f32) -> f32 {
         0.0
     }
 }
-
 /// Fail-closed float scrub for per-instance payloads: non-finite
 /// becomes `0.0`.
 fn scrub_finite(v: f32) -> f32 {
@@ -382,7 +367,6 @@ fn scrub_finite(v: f32) -> f32 {
         0.0
     }
 }
-
 /// Fail-closed scale scrub: non-finite or negative becomes `0.0`.
 fn scrub_scale(v: f32) -> f32 {
     if v.is_finite() && v >= 0.0 {
@@ -391,7 +375,6 @@ fn scrub_scale(v: f32) -> f32 {
         0.0
     }
 }
-
 /// Positive-vertex frustum test for an arbitrary `[min, max]` AABB
 /// against `dot(n, p) + d >= 0` inside-half-space planes. A `NaN`
 /// corner makes every test fail — outside — so malformed geometry
@@ -407,7 +390,6 @@ fn aabb_in_frustum(min: [f32; 3], max: [f32; 3], planes: &[[f32; 4]]) -> bool {
         nx * p[0] + ny * p[1] + nz * p[2] + d >= 0.0
     })
 }
-
 /// Sort key for one emitted instance: batch grouping by
 /// `(model, atlas)`, then stable `entity_id`/`seq` order so two builds
 /// over identical input are byte-identical.
@@ -418,13 +400,11 @@ struct BerEmitKey {
     entity_id: u64,
     seq: u32,
 }
-
 #[derive(Clone, Copy, Debug)]
 struct BerEmit {
     key: BerEmitKey,
     data: BerInstanceData,
 }
-
 /// Push to `buf`, counting a growth event when the buffer has to
 /// reallocate. Steady state keeps capacity, so the counter stays flat.
 fn push_counted<T>(buf: &mut Vec<T>, item: T, growth_events: &mut u64) {
@@ -433,7 +413,6 @@ fn push_counted<T>(buf: &mut Vec<T>, item: T, growth_events: &mut u64) {
     }
     buf.push(item);
 }
-
 /// Per-frame generic block-entity batcher. Holds the [`BerLodPolicy`]
 /// plus reusable scratch so [`build_batches_into`](Self::build_batches_into)
 /// performs zero heap growth after warmup — verified through
@@ -447,7 +426,6 @@ pub struct BlockEntityInstanceBatcher {
     /// Reusable emission scratch: surviving instances + sort keys.
     emit_scratch: Vec<BerEmit>,
 }
-
 impl BlockEntityInstanceBatcher {
     pub fn new(policy: BerLodPolicy) -> Self {
         Self {
@@ -455,29 +433,24 @@ impl BlockEntityInstanceBatcher {
             ..Self::default()
         }
     }
-
     /// The active LOD policy.
     pub fn policy(&self) -> BerLodPolicy {
         self.policy
     }
-
     /// Replace the LOD policy.
     pub fn set_policy(&mut self, policy: BerLodPolicy) {
         self.policy = policy;
     }
-
     /// Ease the adaptive scale (frame-P95 governor hook); see
     /// [`BerLodPolicy::set_lod_scale`].
     pub fn set_lod_scale(&mut self, scale: f32) {
         self.policy.set_lod_scale(scale);
     }
-
     /// Buffer reallocations observed since construction — flat after
     /// warmup, so a rising value is the zero-realloc regression signal.
     pub fn growth_events(&self) -> u64 {
         self.growth_events
     }
-
     /// Cull `inputs` through the four layers and pack the survivors
     /// into `out`'s instanced batches. Deterministic: instances sort by
     /// `(model_id, atlas_id, entity_id, seq)`, so identical input yields
@@ -498,7 +471,6 @@ impl BlockEntityInstanceBatcher {
             let d = policy.effective_near_interior_dist();
             d * d
         };
-
         let mut stats = BerCullStats {
             total_inputs: inputs.len() as u32,
             ..BerCullStats::default()
@@ -506,7 +478,6 @@ impl BlockEntityInstanceBatcher {
         let growth = &mut self.growth_events;
         let scratch = &mut self.emit_scratch;
         scratch.clear();
-
         for input in inputs {
             // Layer 1 — static-idle promotion.
             if !input.is_dynamically_active() {
@@ -533,7 +504,6 @@ impl BlockEntityInstanceBatcher {
                 stats.culled_distance_lod += 1;
                 continue;
             }
-
             let mut seq = 0u32;
             if input.motion_state != BerMotionState::Static {
                 let shell = &input.shell;
@@ -562,7 +532,6 @@ impl BlockEntityInstanceBatcher {
                 );
                 seq += 1;
             }
-
             if input.has_dynamic_interior && !input.interior_items.is_empty() {
                 if !input.interior_visible {
                     stats.culled_interior_opaque += 1;
@@ -601,9 +570,7 @@ impl BlockEntityInstanceBatcher {
                 }
             }
         }
-
         scratch.sort_unstable_by_key(|emit| emit.key);
-
         out.instances.clear();
         out.batches.clear();
         let mut run_start = 0usize;
@@ -632,18 +599,15 @@ impl BlockEntityInstanceBatcher {
             );
             run_start = run_end;
         }
-
         stats.visible_instances = out.instances.len() as u32;
         stats.instanced_draw_calls = out.batches.len() as u32;
         stats
     }
 }
-
 #[cfg(test)]
 mod layout_tests {
     use super::*;
     use std::mem::{offset_of, size_of};
-
     #[test]
     fn instance_record_is_40_bytes_gpu_aligned() {
         assert_eq!(size_of::<BerInstanceData>(), 40);
@@ -654,11 +618,9 @@ mod layout_tests {
         assert_eq!(offset_of!(BerInstanceData, tint_rgba), 36);
     }
 }
-
 // ---------------------------------------------------------------------------
 // Vanilla block-entity geometry
 // ---------------------------------------------------------------------------
-
 use crate::firework_particles::{
     FireworkCue, FireworkExplosion, FireworkFacts, FireworkFlashSpawn, FireworkRng,
     FireworkRuntime, FireworkSparkSpawn, VanillaFireworkFlash, VanillaFireworkSpark,
@@ -669,7 +631,6 @@ use crate::vanilla_plus_3d::{cuboid_face_uvs, ExtrudedMesh, ExtrudedQuad, MAX_UP
 use crate::Direction;
 use std::collections::VecDeque;
 use std::sync::Arc;
-
 /// Vanilla block-entity renderer families supported by [`build_ber_mesh`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VanillaBerKind {
@@ -686,7 +647,6 @@ pub enum VanillaBerKind {
     DecoratedPot,
     ShulkerBox,
 }
-
 /// Direction in block coordinates, where Y points upward and south is +Z.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum VanillaBerFacing {
@@ -698,7 +658,6 @@ pub enum VanillaBerFacing {
     Up,
     Down,
 }
-
 impl VanillaBerFacing {
     /// `Direction.get2DDataValue()` (`ji.e`): `SOUTH 0, WEST 1, NORTH 2,
     /// EAST 3`, and `-1` for the vertical axes (`DOWN`/`UP` carry `-1`).
@@ -711,7 +670,6 @@ impl VanillaBerFacing {
             Self::Up | Self::Down => -1,
         }
     }
-
     /// `Direction.from2DDataValue(int)` (`ji.b`): a positive-modulo index into
     /// the horizontal order `SOUTH, WEST, NORTH, EAST`.
     pub fn from_two_d_data_value(value: i32) -> Self {
@@ -722,14 +680,12 @@ impl VanillaBerFacing {
             _ => Self::East,
         }
     }
-
     /// `Direction.toYRot()` (`ji.p`): `(data2d & 3) * 90` degrees. The
     /// vertical axes keep their `-1` 2D value, so they wrap to `270`, exactly
     /// as the bitmask in the bytecode does.
     pub fn to_y_rot(self) -> f32 {
         ((self.two_d_data_value() & 3) * 90) as f32
     }
-
     /// `Direction.getClockWise()` (`ji.h`): a quarter turn towards the next
     /// horizontal direction. Vanilla throws for `UP`/`DOWN`, which have no
     /// clockwise neighbour; they stay put here instead of failing a render.
@@ -742,14 +698,12 @@ impl VanillaBerFacing {
             Self::Up | Self::Down => self,
         }
     }
-
     /// Block-local yaw in radians for a model authored facing south, i.e.
     /// `-toYRot()`. Every Vanilla horizontal BER pose uses this sign.
     pub fn yaw_rad(self) -> f32 {
         -self.to_y_rot().to_radians()
     }
 }
-
 /// Per-family geometry state. Yaw and sway are radians unless named `*_deg`.
 /// All generated vertices remain in one block's `0..=1` local volume.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -808,7 +762,6 @@ pub enum VanillaBerState {
         facing: VanillaBerFacing,
     },
 }
-
 impl VanillaBerState {
     pub fn kind(self) -> VanillaBerKind {
         match self {
@@ -827,7 +780,6 @@ impl VanillaBerState {
         }
     }
 }
-
 fn ber_unit(value: f32) -> f32 {
     if value.is_nan() {
         0.0
@@ -835,7 +787,6 @@ fn ber_unit(value: f32) -> f32 {
         value.clamp(0.0, 1.0)
     }
 }
-
 fn ber_angle(angle: f32, limit: f32) -> f32 {
     if angle.is_finite() {
         angle.clamp(-limit, limit)
@@ -843,7 +794,6 @@ fn ber_angle(angle: f32, limit: f32) -> f32 {
         0.0
     }
 }
-
 fn ber_yaw(angle: f32) -> f32 {
     if angle.is_finite() {
         angle.rem_euclid(std::f32::consts::TAU)
@@ -851,7 +801,6 @@ fn ber_yaw(angle: f32) -> f32 {
         0.0
     }
 }
-
 /// Emit one CCW face, dropping non-finite and degenerate geometry. BERs may
 /// extend outside the unit cube while animating, as vanilla models do.
 fn ber_face(mesh: &mut ExtrudedMesh, points: [[f32; 3]; 4], uv: [[f32; 2]; 4], tint_index: i32) {
@@ -884,7 +833,6 @@ fn ber_face(mesh: &mut ExtrudedMesh, points: [[f32; 3]; 4], uv: [[f32; 2]; 4], t
         tint_index,
     });
 }
-
 /// Six outward-facing axis-aligned faces. Coordinates are local block units.
 fn ber_box(mesh: &mut ExtrudedMesh, from: [f32; 3], to: [f32; 3], tint: i32) {
     let [x, y, z] = from;
@@ -923,7 +871,6 @@ fn ber_box(mesh: &mut ExtrudedMesh, from: [f32; 3], to: [f32; 3], tint: i32) {
         ber_face(mesh, points, uvs[direction as usize], tint);
     }
 }
-
 /// Right-handed rotations preserve both the face winding and the normals.
 fn ber_rotate_y(mesh: &mut ExtrudedMesh, angle: f32) {
     let (s, c) = angle.sin_cos();
@@ -933,12 +880,10 @@ fn ber_rotate_y(mesh: &mut ExtrudedMesh, angle: f32) {
         [0.5, 0.0, 0.5],
     );
 }
-
 fn ber_rotate_x(mesh: &mut ExtrudedMesh, angle: f32, pivot: [f32; 3]) {
     let (s, c) = angle.sin_cos();
     mesh.affine([[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]], pivot, pivot);
 }
-
 /// Turn south-facing geometry into the requested facing. Up/down are useful
 /// for item frames and shulker boxes attached to ceilings or floors.
 fn ber_orient(mesh: &mut ExtrudedMesh, facing: VanillaBerFacing) {
@@ -951,7 +896,6 @@ fn ber_orient(mesh: &mut ExtrudedMesh, facing: VanillaBerFacing) {
         VanillaBerFacing::Down => ber_rotate_x(mesh, std::f32::consts::FRAC_PI_2, [0.5; 3]),
     }
 }
-
 /// A shulker lid opens along local +Y, unlike the south-facing BERs.
 fn ber_orient_shulker(mesh: &mut ExtrudedMesh, facing: VanillaBerFacing) {
     match facing {
@@ -963,7 +907,6 @@ fn ber_orient_shulker(mesh: &mut ExtrudedMesh, facing: VanillaBerFacing) {
         }
     }
 }
-
 /// Construct bounded, outward-CCW Vanilla 1.21.1 BER family geometry.
 /// Material/texture selection is carried by `tint_index`; the beacon beam
 /// stores its 24-bit RGB in that field. A beam taller than one block is
@@ -974,7 +917,6 @@ fn build_legacy_ber_mesh(kind: VanillaBerKind, state: VanillaBerState) -> Extrud
     if state.kind() != kind {
         return mesh;
     }
-
     match state {
         VanillaBerState::Chest {
             lid_open,
@@ -1207,7 +1149,6 @@ fn build_legacy_ber_mesh(kind: VanillaBerKind, state: VanillaBerState) -> Extrud
             ber_orient_shulker(&mut mesh, facing);
         }
     }
-
     // Floating-point rotations can produce tiny excursions at exact 90°.
     // Clamp these round-off errors and update the normal from the CCW winding.
     for quad in &mut mesh.quads {
@@ -1219,12 +1160,9 @@ fn build_legacy_ber_mesh(kind: VanillaBerKind, state: VanillaBerState) -> Extrud
     }
     mesh
 }
-
-
 // ---------------------------------------------------------------------------
 // Complete Vanilla 1.21.1 BER catalogue (extension-compatible API)
 // ---------------------------------------------------------------------------
-
 /// Extended Vanilla 1.21.1 BER renderer families. The original 12-family
 /// [`VanillaBerKind`] remains unchanged for mesh/upload ABI compatibility;
 /// this catalogue adds the renderer types that cannot be represented there
@@ -1256,7 +1194,6 @@ pub enum VanillaBerExtendedKind {
     /// `TheEndGatewayRenderer` — the deep-space cube and its beam column.
     EndGateway,
 }
-
 pub const VANILLA_EXTENDED_BER_KINDS: [VanillaBerExtendedKind; 22] = [
     VanillaBerExtendedKind::Chest,
     VanillaBerExtendedKind::ShulkerBox,
@@ -1281,7 +1218,6 @@ pub const VANILLA_EXTENDED_BER_KINDS: [VanillaBerExtendedKind; 22] = [
     VanillaBerExtendedKind::EndPortal,
     VanillaBerExtendedKind::EndGateway,
 ];
-
 /// Every quad a BER catalogue emits names the material it is drawn with in
 /// [`ExtrudedQuad::tint_index`], because Vanilla selects a material per
 /// *part* rather than per mesh (`ChestRenderer` one material per chest type,
@@ -1300,14 +1236,12 @@ pub const VANILLA_EXTENDED_BER_KINDS: [VanillaBerExtendedKind; 22] = [
 /// the families that use one (bed, banner, shulker), and none of those emit a
 /// family id in that range.
 pub const BER_PACKED_RGB_FLAG: i32 = 0x0100_0000;
-
 /// Material id of the end-portal star surface.
 pub const BER_MAT_END_PORTAL: i32 = 210;
 /// Material id of the end-gateway deep-space cube.
 pub const BER_MAT_END_GATEWAY_CUBE: i32 = 211;
 /// Material id of the end-gateway beam column.
 pub const BER_MAT_END_GATEWAY_BEAM: i32 = 212;
-
 /// Logical per-part material role for a BER quad's `tint_index` slot.
 ///
 /// The renderer resolves each role to its sheet and/or tint in the active
@@ -1359,7 +1293,6 @@ pub enum BerMaterialRole {
     /// End gateway teleport beam (`entity/end_gateway_beam.png`).
     EndGatewayBeam,
 }
-
 /// One per-quad material slot emitted by [`build_extended_ber_mesh`] or
 /// [`build_sign_ber_mesh_with_glyphs`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1367,13 +1300,11 @@ pub struct BerMaterialSlotSpec {
     pub material: u16,
     pub role: BerMaterialRole,
 }
-
 impl BerMaterialSlotSpec {
     pub const fn new(material: u16, role: BerMaterialRole) -> Self {
         Self { material, role }
     }
 }
-
 /// Return the per-quad material slot specifications for `kind` and `state`.
 ///
 /// Covers 21/22 Vanilla 1.21.1 extended BER families (`Beacon` intentionally
@@ -1431,16 +1362,27 @@ pub fn ber_material_slot_specs(
                 S::new(glow, R::SignTextGlow(dye)),
             ]
         }
-        VanillaBerExtendedState::Banner { dye, .. } => {
+        VanillaBerExtendedState::Banner { dye, .. }
+        | VanillaBerExtendedState::BannerPatterns { dye, .. } => {
             let flag = u16::try_from(dye.tint_index()).unwrap_or(100);
-            vec![S::new(33, R::Frame), S::new(flag, R::DyedPrimary(dye))]
+            let mut slots = vec![S::new(33, R::Frame), S::new(flag, R::DyedPrimary(dye))];
+            if let VanillaBerExtendedState::BannerPatterns { patterns, .. } = state {
+                for layer in patterns.layers() {
+                    let material = u16::try_from(layer.dye.tint_index()).unwrap_or(100);
+                    if !slots.iter().any(|slot: &S| slot.material == material) {
+                        slots.push(S::new(material, R::DyedPrimary(layer.dye)));
+                    }
+                }
+            }
+            slots
         }
         VanillaBerExtendedState::Bell { .. } => vec![
             S::new(34, R::Frame),
             S::new(35, R::Primary),
             S::new(36, R::Accent),
         ],
-        VanillaBerExtendedState::EnchantingTable { .. } => {
+        VanillaBerExtendedState::EnchantingTable { .. }
+        | VanillaBerExtendedState::EnchantingTableBook { .. } => {
             vec![S::new(42, R::Primary), S::new(43, R::Accent)]
         }
         VanillaBerExtendedState::Beacon { .. } | VanillaBerExtendedState::BeaconSections { .. } => {
@@ -1554,19 +1496,16 @@ pub fn ber_material_slot_specs(
         ],
     }
 }
-
 /// Pack `0..=1` rgb into the [`BER_PACKED_RGB_FLAG`] lane so a per-quad
 /// colour survives a material resolving pass unchanged.
 pub fn ber_packed_rgb(rgb: [f32; 3]) -> i32 {
     let [r, g, b] = rgb.map(|v| (ber_unit(v) * 255.0).round() as i32);
     BER_PACKED_RGB_FLAG | (r << 16) | (g << 8) | b
 }
-
 /// `BeaconRenderer.MAX_RENDER_Y` (`ggv.b: sipush 1024`): the height the
 /// renderer substitutes for the last beam section, so the top of the column is
 /// the world ceiling rather than the section's own stained-glass level.
 pub const MAX_RENDER_Y: i32 = 1024;
-
 /// Upper bound on [`BeamSection`]s. `BeaconBlockEntity` rebuilds its
 /// `beamSections` list in a `bipush 10` scan (`dqc.updateBeamSections`), which
 /// caps the number of stained-glass layers that can contribute a section.
@@ -1576,7 +1515,6 @@ pub const MAX_BEACON_BEAM_SECTIONS: usize = 10;
 pub const BEACON_BEAM_RADIUS: f32 = 0.2;
 /// Cross-section half-width of the outer glow (`glowRadius`, `0.25F`).
 pub const BEACON_GLOW_RADIUS: f32 = 0.25;
-
 /// One `BeaconRenderer.BeamSection` (`dqc$a`): a coloured slice of the column.
 /// `height` is in blocks and may be negative, which Vanilla uses to flip the
 /// beam's texture scroll direction.
@@ -1585,13 +1523,11 @@ pub struct BeamSection {
     pub height: i32,
     pub rgb: [f32; 3],
 }
-
 impl BeamSection {
     pub fn new(height: i32, rgb: [f32; 3]) -> Self {
         Self { height, rgb }
     }
 }
-
 /// Vanilla beam rotation for a running clock: `renderBeaconBeam` drives
 /// `Axis.YP.rotationDegrees(f * 2.25F - 45.0F)` with `f` the wrapped tick
 /// counter, so the column turns 2.25 degrees per tick from a `-45` offset.
@@ -1600,7 +1536,6 @@ pub fn beacon_beam_yaw(game_time: i64, partial_tick: f32) -> f32 {
     let f = (game_time.rem_euclid(40)) as f32 + partial_tick;
     (f * 2.25 - 45.0).to_radians()
 }
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BerChestKind {
     #[default]
@@ -1608,7 +1543,6 @@ pub enum BerChestKind {
     Trapped,
     Ender,
 }
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BerDyeColor {
     White,
@@ -1629,7 +1563,6 @@ pub enum BerDyeColor {
     Red,
     Black,
 }
-
 impl BerDyeColor {
     pub const ALL: [Self; 16] = [
         Self::White, Self::Orange, Self::Magenta, Self::LightBlue,
@@ -1641,7 +1574,6 @@ impl BerDyeColor {
         100 + self as i32
     }
 }
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BerBellMount {
     #[default]
@@ -1649,7 +1581,6 @@ pub enum BerBellMount {
     Wall,
     Ceiling,
 }
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BerSkullKind {
     Player,
@@ -1661,7 +1592,6 @@ pub enum BerSkullKind {
     Piglin,
     EnderDragon,
 }
-
 /// Full-fidelity state for the extended BER catalogue. Angles are radians
 /// except chest `lid_open`, which is the vanilla zero-to-one hinge progress
 /// rendered over the full 0..90 degree range.
@@ -1699,8 +1629,14 @@ pub enum VanillaBerExtendedState {
         back_lines: u8,
     },
     Banner { wall: bool, sway_rad: f32, facing_yaw: f32, dye: BerDyeColor },
+    /// `BannerRenderer.renderPatterns`: the base flag plus the parsed pattern
+    /// layering list in application order, carried inline so the enum stays
+    /// `Copy` for existing callers.
+    BannerPatterns { wall: bool, sway_rad: f32, facing_yaw: f32, dye: BerDyeColor, patterns: BannerPatternSet },
     Bell { mount: BerBellMount, facing: VanillaBerFacing, swing_rad: f32 },
     EnchantingTable { facing_yaw: f32, book_yaw_rad: f32, page_open: f32 },
+    /// Live `EnchantingTableBlockEntity.bookAnimationTick` frame sample.
+    EnchantingTableBook { facing_yaw: f32, book_yaw_rad: f32, time_ticks: f32, page_open: f32, flip_page1: f32, flip_page2: f32, bob_y: f32 },
     /// The single-section beacon beam. `beam_height` is the section the block
     /// entity reports, but `render` substitutes [`MAX_RENDER_Y`] for the last
     /// section, so a lone section always reaches `MAX_RENDER_Y`: the field only
@@ -1756,9 +1692,8 @@ pub enum VanillaBerExtendedState {
     /// while the gateway is teleporting.
     EndGateway { spin_rad: f32, active: bool },
 }
-
 impl VanillaBerExtendedState {
-    pub fn kind(self) -> VanillaBerExtendedKind {
+    pub fn kind(&self) -> VanillaBerExtendedKind {
         match self {
             Self::Chest { .. } => VanillaBerExtendedKind::Chest,
             Self::ShulkerBox { .. } => VanillaBerExtendedKind::ShulkerBox,
@@ -1766,9 +1701,9 @@ impl VanillaBerExtendedState {
             Self::Sign { .. } | Self::SignText { .. } | Self::HangingSign { .. } => {
                 VanillaBerExtendedKind::Sign
             }
-            Self::Banner { .. } => VanillaBerExtendedKind::Banner,
+            Self::Banner { .. } | Self::BannerPatterns { .. } => VanillaBerExtendedKind::Banner,
             Self::Bell { .. } => VanillaBerExtendedKind::Bell,
-            Self::EnchantingTable { .. } => VanillaBerExtendedKind::EnchantingTable,
+            Self::EnchantingTable { .. } | Self::EnchantingTableBook { .. } => VanillaBerExtendedKind::EnchantingTable,
             Self::Beacon { .. } => VanillaBerExtendedKind::Beacon,
             Self::BeaconSections { .. } => VanillaBerExtendedKind::Beacon,
             Self::Conduit { .. } => VanillaBerExtendedKind::Conduit,
@@ -1789,7 +1724,6 @@ impl VanillaBerExtendedState {
         }
     }
 }
-
 impl From<VanillaBerKind> for VanillaBerExtendedKind {
     fn from(kind: VanillaBerKind) -> Self {
         match kind {
@@ -1808,7 +1742,6 @@ impl From<VanillaBerKind> for VanillaBerExtendedKind {
         }
     }
 }
-
 impl From<VanillaBerState> for VanillaBerExtendedState {
     fn from(state: VanillaBerState) -> Self {
         match state {
@@ -1827,7 +1760,6 @@ impl From<VanillaBerState> for VanillaBerExtendedState {
         }
     }
 }
-
 /// Vanilla sign text-board metrics from `SignRenderer.renderSignText`
 /// (`ghn` for standing/wall signs, `ghj` for hanging signs).
 ///
@@ -1849,7 +1781,6 @@ pub struct SignTextMetrics {
     /// Text-plane offset `exc(0, -0.32, 0.073)` in the posed board frame.
     pub plane_offset: [f32; 3],
 }
-
 /// [`SignTextMetrics`] for the standing/wall (`hanging == false`) or hanging
 /// (`hanging == true`) sign text board.
 pub fn sign_text_metrics(hanging: bool) -> SignTextMetrics {
@@ -1871,7 +1802,6 @@ pub fn sign_text_metrics(hanging: bool) -> SignTextMetrics {
         }
     }
 }
-
 /// `PistonMovingBlockEntity.b/c/d(F)` (`dsy`): the moving head's offset from
 /// the block-entity origin along `facing`, in block units.
 ///
@@ -1901,7 +1831,6 @@ pub fn moving_piston_offset_blocks(
     };
     step.map(|v| v * travel)
 }
-
 /// Type-erased input accepted by the compatibility-preserving generic
 /// [`build_ber_mesh`]. Legacy pairs continue through the legacy mesh builder;
 /// extended pairs use the full 1.21.1 catalogue; overlay pairs reach the
@@ -1912,14 +1841,12 @@ pub enum VanillaBerKindInput {
     Extended(VanillaBerExtendedKind),
     Overlay(VanillaBerOverlayKind),
 }
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum VanillaBerStateInput {
     Legacy(VanillaBerState),
     Extended(VanillaBerExtendedState),
     Overlay(VanillaBerOverlayState),
 }
-
 pub trait IntoVanillaBerKindInput {
     fn into_ber_kind_input(self) -> VanillaBerKindInput;
 }
@@ -1944,7 +1871,6 @@ impl IntoVanillaBerStateInput for VanillaBerExtendedState {
 impl IntoVanillaBerStateInput for VanillaBerOverlayState {
     fn into_ber_state_input(self) -> VanillaBerStateInput { VanillaBerStateInput::Overlay(self) }
 }
-
 /// Backwards-compatible BER mesh constructor. Existing calls using
 /// [`VanillaBerKind`]/[`VanillaBerState`] compile and keep bit-identical
 /// legacy geometry; new calls may pass [`VanillaBerExtendedKind`] and
@@ -1963,12 +1889,10 @@ where
         _ => ExtrudedMesh::new(),
     }
 }
-
 fn ber_rotate_z(mesh: &mut ExtrudedMesh, angle: f32, pivot: [f32; 3]) {
     let (s, c) = angle.sin_cos();
     mesh.affine([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], pivot, pivot);
 }
-
 /// `PoseStack.mulPose(Axis.YP.rotationDegrees(a))` around the block-local
 /// origin, which is where Vanilla's yaw sits before the block translate.
 fn ber_rotate_y_origin(mesh: &mut ExtrudedMesh, angle: f32) {
@@ -1979,7 +1903,6 @@ fn ber_rotate_y_origin(mesh: &mut ExtrudedMesh, angle: f32) {
         [0.0; 3],
     );
 }
-
 /// `PoseStack.scale(x, y, z)` around the block-local origin. A negative factor
 /// pair keeps the determinant positive, so winding and normals survive.
 fn ber_scale(mesh: &mut ExtrudedMesh, scale: [f32; 3]) {
@@ -1993,21 +1916,18 @@ fn ber_scale(mesh: &mut ExtrudedMesh, scale: [f32; 3]) {
         [0.0; 3],
     );
 }
-
 fn ber_part_y(mesh: &mut ExtrudedMesh, from: [f32; 3], to: [f32; 3], tint: i32, yaw: f32) {
     let mut part = ExtrudedMesh::new();
     ber_box(&mut part, from, to, tint);
     ber_rotate_y(&mut part, yaw);
     mesh.append(&part);
 }
-
 fn ber_part_x(mesh: &mut ExtrudedMesh, from: [f32; 3], to: [f32; 3], tint: i32, angle: f32, pivot: [f32; 3]) {
     let mut part = ExtrudedMesh::new();
     ber_box(&mut part, from, to, tint);
     ber_rotate_x(&mut part, angle, pivot);
     mesh.append(&part);
 }
-
 /// One of `renderBeaconBeam`'s corner-to-corner planes: the quad spans
 /// `from`..`to` in the beam's own cross-section (relative to the column axis),
 /// between `y0` and `y1`, with the column yaw baked into the corners.
@@ -2037,7 +1957,6 @@ fn ber_beam_plane(
         tint,
     );
 }
-
 /// `BeaconRenderer.renderBeaconBeam` (`ggv.a(fbi,gez,akr,FFJIIIFF)V`) for one
 /// section: the four inner planes at `beamRadius` plus the four glow planes at
 /// `glowRadius`, both spanning `y_offset`..`y_offset + height`. Vanilla draws
@@ -2067,7 +1986,7 @@ fn ber_beacon_beam_section(
     };
     let bottom = -1.0 + f2;
     let tint = ber_packed_rgb(rgb);
-
+    let glow_tint = beacon_beam_glow_tint(rgb);
     let r = BEACON_BEAM_RADIUS;
     let inner_top = height as f32 * (0.5 / r) + bottom;
     let uv_inner = [[1.0, inner_top], [1.0, bottom], [0.0, bottom], [0.0, inner_top]];
@@ -2079,7 +1998,6 @@ fn ber_beacon_beam_section(
     ] {
         ber_beam_plane(mesh, from, to, y0, y1, tint, uv_inner, (sin, cos));
     }
-
     let g = BEACON_GLOW_RADIUS;
     let glow_top = height as f32 + bottom;
     let uv_glow = [[1.0, glow_top], [1.0, bottom], [0.0, bottom], [0.0, glow_top]];
@@ -2089,10 +2007,9 @@ fn ber_beacon_beam_section(
         ([g, -g], [-g, g]),
         ([g, g], [-g, -g]),
     ] {
-        ber_beam_plane(mesh, from, to, y0, y1, tint, uv_glow, (sin, cos));
+        ber_beam_plane(mesh, from, to, y0, y1, glow_tint, uv_glow, (sin, cos));
     }
 }
-
 /// `BeaconRenderer.render` (`ggv.a(dqc,FLfbi;Lgez;II)V`): walk the block
 /// entity's `beamSections`, substituting [`MAX_RENDER_Y`] for the last
 /// section's height and advancing the y offset by each section's own height —
@@ -2115,7 +2032,6 @@ pub fn build_beacon_beam_sections(sections: &[BeamSection], beam_yaw: f32) -> Ex
     }
     mesh
 }
-
 /// `CampfireRenderer.render` (`ghe.a(dqn,FLfbi;Lgez;II)V`) item loop: each
 /// cooked slot is the item model scaled by `0.375` and laid into the block by
 /// `translate(0.5, 0.44921875, 0.5)`, `Ry(-(facing + slot).toYRot())`,
@@ -2138,8 +2054,93 @@ fn ber_campfire_items(mesh: &mut ExtrudedMesh, facing: VanillaBerFacing, item_co
         mesh.append(&item);
     }
 }
-
-
+fn ber_banner_mesh(
+    mesh: &mut ExtrudedMesh,
+    wall: bool,
+    sway_rad: f32,
+    facing_yaw: f32,
+    dye: BerDyeColor,
+    patterns: BannerPatternSet,
+) {
+    let mut banner = ExtrudedMesh::new();
+    if !wall {
+        ber_box(&mut banner, [-1.0, -30.0, -1.0], [1.0, 12.0, 1.0], 33);
+    }
+    ber_box(&mut banner, [-10.0, -32.0, -1.0], [10.0, -30.0, 1.0], 33);
+    let mut flag = ExtrudedMesh::new();
+    ber_box(&mut flag, [-10.0, 0.0, -2.0], [10.0, 40.0, -1.0], dye.tint_index());
+    for (index, layer) in patterns.layers().iter().enumerate() {
+        let depth = index as f32 * 0.01 + 0.005;
+        let tint = layer.dye.tint_index();
+        let uv = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let front_z = -2.0 - depth;
+        let back_z = -1.0 + depth;
+        ber_face(
+            &mut flag,
+            [[-10.0, 0.0, front_z], [10.0, 0.0, front_z], [10.0, 40.0, front_z], [-10.0, 40.0, front_z]],
+            uv,
+            tint,
+        );
+        ber_face(
+            &mut flag,
+            [[10.0, 0.0, back_z], [-10.0, 0.0, back_z], [-10.0, 40.0, back_z], [10.0, 40.0, back_z]],
+            uv,
+            tint,
+        );
+    }
+    let sway = if sway_rad.is_finite() { sway_rad } else { 0.0 };
+    ber_rotate_x(&mut flag, sway, [0.0; 3]);
+    flag.translate([0.0, -32.0, 0.0]);
+    banner.append(&flag);
+    ber_scale(&mut banner, [1.0 / 24.0, -1.0 / 24.0, -1.0 / 24.0]);
+    if wall {
+        banner.translate([0.0, -0.3125, -0.4375]);
+    }
+    ber_rotate_y_origin(&mut banner, ber_yaw(facing_yaw));
+    if wall {
+        banner.translate([0.5, -1.0 / 6.0, 0.5]);
+    } else {
+        banner.translate([0.5, 0.5, 0.5]);
+    }
+    mesh.append(&banner);
+}
+#[allow(clippy::too_many_arguments)]
+fn ber_enchanting_book(
+    mesh: &mut ExtrudedMesh,
+    facing_yaw: f32,
+    book_yaw_rad: f32,
+    time_ticks: f32,
+    page_open: f32,
+    flip_page1: f32,
+    flip_page2: f32,
+    bob_y: f32,
+) {
+    let open = ber_unit(page_open);
+    let fold = book_page_fold(time_ticks, open);
+    let page_x = fold.sin();
+    let f1 = ber_unit(flip_page1);
+    let f2 = ber_unit(flip_page2);
+    let mut book = ExtrudedMesh::new();
+    let mut part = |box_min: [f32; 3], box_max: [f32; 3], pivot: [f32; 3], y_rot: f32, tint: i32| {
+        let mut mesh_part = ExtrudedMesh::new();
+        ber_box(&mut mesh_part, box_min, box_max, tint);
+        ber_rotate_y_origin(&mut mesh_part, y_rot);
+        mesh_part.translate(pivot);
+        book.append(&mesh_part);
+    };
+    part([-6.0, -5.0, -0.005], [6.0, 10.0, 0.005], [0.0, 0.0, -1.0], std::f32::consts::PI + fold, 42);
+    part([0.0, -5.0, -0.005], [6.0, 10.0, 0.005], [0.0, 0.0, 1.0], -fold, 42);
+    part([0.0, -4.0, -0.99], [5.0, 4.0, 0.01], [page_x, 0.0, 0.0], fold, 43);
+    part([0.0, -4.0, -0.01], [5.0, 4.0, 0.99], [page_x, 0.0, 0.0], -fold, 43);
+    part([0.0, -4.0, 0.0], [5.0, 4.0, 0.005], [page_x, 0.0, 0.0], fold - 2.0 * fold * f1, 43);
+    part([0.0, -4.0, 0.0], [5.0, 4.0, 0.005], [page_x, 0.0, 0.0], fold - 2.0 * fold * f2, 43);
+    ber_scale(&mut book, [1.0 / 16.0; 3]);
+    ber_rotate_z(&mut book, 80.0_f32.to_radians(), [0.0; 3]);
+    ber_rotate_y_origin(&mut book, if book_yaw_rad.is_finite() { -book_yaw_rad } else { 0.0 });
+    book.translate([0.5, 0.75 + bob_y, 0.5]);
+    mesh.append(&book);
+    ber_rotate_y(mesh, ber_yaw(facing_yaw));
+}
 /// Build one full Vanilla 1.21.1 BER mesh in bounded, outward-CCW,
 /// block-local coordinates; animated parts may extend outside the unit cube
 /// exactly as vanilla BER models do. Tint indices encode logical materials: dye colors
@@ -2159,7 +2160,7 @@ pub fn build_extended_ber_mesh(kind: VanillaBerExtendedKind, state: VanillaBerEx
             ber_box(&mut mesh, [inset, 0.05, 0.09], [right, 0.58, 0.91], material);
             let mut lid = ExtrudedMesh::new();
             ber_box(&mut lid, [inset, 0.58, 0.18], [right, 0.69, 0.78], material);
-            ber_rotate_x(&mut lid, -ber_unit(lid_open) * std::f32::consts::FRAC_PI_2, [center, 0.58, 0.18]);
+            ber_rotate_x(&mut lid, chest_lid_angle_rad(lid_open), [center, 0.58, 0.18]);
             mesh.append(&lid);
             let latch = match chest { BerChestKind::Trapped => 13, BerChestKind::Ender => 14, BerChestKind::Normal => 1 };
             ber_box(&mut mesh, [center - 0.04, 0.39, 0.91], [center + 0.04, 0.57, 0.96], latch);
@@ -2172,10 +2173,10 @@ pub fn build_extended_ber_mesh(kind: VanillaBerExtendedKind, state: VanillaBerEx
             ber_box(&mut mesh, [0.12, 0.08, 0.12], [0.88, 0.54, 0.88], tint);
             ber_box(&mut mesh, [0.18, 0.54, 0.18], [0.82, 0.58, 0.82], tint + 32);
             let mut lid = ExtrudedMesh::new();
-            let lift = open * 0.14;
-            ber_box(&mut lid, [0.10, 0.54 + lift, 0.10], [0.90, 0.76 + lift, 0.90], tint);
-            ber_box(&mut lid, [0.46, 0.76 + lift, 0.18], [0.54, 0.80 + lift, 0.34], tint + 48);
-            ber_rotate_y(&mut lid, open * 3.0 * std::f32::consts::FRAC_PI_2);
+            let lid_y = 1.5 - shulker_lid_y_blocks(open);
+            ber_box(&mut lid, [0.10, 0.54 + lid_y, 0.10], [0.90, 0.76 + lid_y, 0.90], tint);
+            ber_box(&mut lid, [0.46, 0.76 + lid_y, 0.18], [0.54, 0.80 + lid_y, 0.34], tint + 48);
+            ber_rotate_y(&mut lid, shulker_lid_yaw_rad(open));
             mesh.append(&lid);
             ber_orient_shulker(&mut mesh, facing);
         }
@@ -2213,8 +2214,8 @@ pub fn build_extended_ber_mesh(kind: VanillaBerExtendedKind, state: VanillaBerEx
                 ber_hanging_sign_geometry(&mut mesh, wall, false, glowing);
             } else {
                 ber_sign_body(&mut mesh, wall, false);
-                let text = if glowing { 31 } else { 30 };
-                ber_box(&mut mesh, [0.22, 0.42, 0.455], [0.78, 0.72, 0.545], text);
+                let board = if glowing { 31 } else { 30 };
+                ber_sign_board(&mut mesh, wall, board);
             }
             ber_rotate_y(&mut mesh, ber_yaw(facing_yaw));
         }
@@ -2223,10 +2224,10 @@ pub fn build_extended_ber_mesh(kind: VanillaBerExtendedKind, state: VanillaBerEx
                 ber_hanging_sign_geometry(&mut mesh, wall, false, glowing);
             } else {
                 ber_sign_body(&mut mesh, wall, false);
-                let text = if glowing { 31 } else { 30 };
-                ber_box(&mut mesh, [0.22, 0.42, 0.455], [0.78, 0.72, 0.545], text);
+                let board = if glowing { 31 } else { 30 };
+                ber_sign_board(&mut mesh, wall, board);
             }
-            ber_sign_text_boards(&mut mesh, hanging, dye, front_lines, back_lines, glowing);
+            ber_sign_text_boards(&mut mesh, hanging, wall, dye, front_lines, back_lines, glowing);
             ber_rotate_y(&mut mesh, ber_yaw(facing_yaw));
         }
         VanillaBerExtendedState::HangingSign {
@@ -2239,43 +2240,14 @@ pub fn build_extended_ber_mesh(kind: VanillaBerExtendedKind, state: VanillaBerEx
             back_lines,
         } => {
             ber_hanging_sign_geometry(&mut mesh, wall, attached, glowing);
-            ber_sign_text_boards(&mut mesh, true, dye, front_lines, back_lines, glowing);
+            ber_sign_text_boards(&mut mesh, true, wall, dye, front_lines, back_lines, glowing);
             ber_rotate_y(&mut mesh, ber_yaw(facing_yaw));
         }
         VanillaBerExtendedState::Banner { wall, sway_rad, facing_yaw, dye } => {
-            // `BannerRenderer.render` (`ggu.a(dpw,FLfbi;Lgez;II)V`) poses the
-            // `flag`/`pole`/`bar` body layer (`ggu.a()`:
-            // `flag -10,0,-2 .. 10,40,-1`, `pole -1,-30,-1 .. 1,12,1`,
-            // `bar -10,-32,-1 .. 10,-30,1`) with
-            //   standing: translate(0.5, 0.5, 0.5)
-            //             `-ROTATION * 22.5` yaw, pole visible
-            //   wall:     translate(0.5, -0.16666667, 0.5)
-            //             `-FACING.toYRot()` yaw,
-            //             translate(0.0, -0.3125, -0.4375), pole hidden
-            // and then `scale(0.6666667, -0.6666667, -0.6666667)`. The flag
-            // part is offset to `y = -32` each frame and rides `xRot` for the
-            // sway, so its box spans model `y -32..8`.
-            let mut banner = ExtrudedMesh::new();
-            if !wall {
-                ber_box(&mut banner, [-1.0, -30.0, -1.0], [1.0, 12.0, 1.0], 33);
-            }
-            ber_box(&mut banner, [-10.0, -32.0, -1.0], [10.0, -30.0, 1.0], 33);
-            let mut flag = ExtrudedMesh::new();
-            ber_box(&mut flag, [-10.0, 0.0, -2.0], [10.0, 40.0, -1.0], dye.tint_index());
-            ber_rotate_x(&mut flag, ber_angle(sway_rad, 0.18), [0.0; 3]);
-            flag.translate([0.0, -32.0, 0.0]);
-            banner.append(&flag);
-            ber_scale(&mut banner, [1.0 / 24.0, -1.0 / 24.0, -1.0 / 24.0]);
-            if wall {
-                banner.translate([0.0, -0.3125, -0.4375]);
-            }
-            ber_rotate_y_origin(&mut banner, ber_yaw(facing_yaw));
-            if wall {
-                banner.translate([0.5, -1.0 / 6.0, 0.5]);
-            } else {
-                banner.translate([0.5, 0.5, 0.5]);
-            }
-            mesh.append(&banner);
+            ber_banner_mesh(&mut mesh, wall, sway_rad, facing_yaw, dye, BannerPatternSet::default());
+        }
+        VanillaBerExtendedState::BannerPatterns { wall, sway_rad, facing_yaw, dye, patterns } => {
+            ber_banner_mesh(&mut mesh, wall, sway_rad, facing_yaw, dye, patterns);
         }
         VanillaBerExtendedState::Bell { mount, facing, swing_rad } => {
             match mount {
@@ -2297,20 +2269,10 @@ pub fn build_extended_ber_mesh(kind: VanillaBerExtendedKind, state: VanillaBerEx
             ber_orient(&mut mesh, facing);
         }
         VanillaBerExtendedState::EnchantingTable { facing_yaw, book_yaw_rad, page_open } => {
-            // `models/block/enchanting_table.json` owns the table: one
-            // `0..16 x 0..12 x 0..16` cube, baked for every state by
-            // `vanilla_block_models`. `EnchantTableRenderer.render` adds the
-            // book and nothing else, so drawing the base, column and top here
-            // would be a second copy inside the jar model's own volume.
-            let mut book = ExtrudedMesh::new();
-            let open = ber_unit(page_open);
-            ber_box(&mut book, [0.28, 0.76, 0.38], [0.49, 0.80, 0.66], 42);
-            ber_box(&mut book, [0.51, 0.76, 0.38], [0.72, 0.80, 0.66], 42);
-            ber_part_x(&mut book, [0.30, 0.80, 0.40], [0.48, 0.825, 0.64], 43, -0.35 * open, [0.49, 0.80, 0.52]);
-            ber_part_x(&mut book, [0.52, 0.80, 0.40], [0.70, 0.825, 0.64], 43, 0.35 * open, [0.51, 0.80, 0.52]);
-            ber_rotate_y(&mut book, ber_yaw(book_yaw_rad));
-            mesh.append(&book);
-            ber_rotate_y(&mut mesh, ber_yaw(facing_yaw));
+            ber_enchanting_book(&mut mesh, facing_yaw, book_yaw_rad, 0.0, page_open, 0.0, 0.0, 0.01);
+        }
+        VanillaBerExtendedState::EnchantingTableBook { facing_yaw, book_yaw_rad, time_ticks, page_open, flip_page1, flip_page2, bob_y } => {
+            ber_enchanting_book(&mut mesh, facing_yaw, book_yaw_rad, time_ticks, page_open, flip_page1, flip_page2, bob_y);
         }
         VanillaBerExtendedState::Beacon { beam_height, active, rgb, beam_yaw } => {
             // `models/block/beacon.json` owns the obsidian base, the glass
@@ -2558,15 +2520,12 @@ pub fn build_extended_ber_mesh(kind: VanillaBerExtendedKind, state: VanillaBerEx
             }
         }
     }
-
     mesh
 }
-
 fn ber_part_z_chain(mesh: &mut ExtrudedMesh, x: f32, y0: f32, y1: f32) {
     ber_box(mesh, [x - 0.012, y0, 0.47], [x + 0.012, (y0 + y1) * 0.5, 0.53], 32);
     ber_box(mesh, [x + 0.025 - 0.012, (y0 + y1) * 0.5, 0.47], [x + 0.025 + 0.012, y1, 0.53], 32);
 }
-
 /// Dedicated `HangingSignRenderer` (`ghj`) geometry: the `14×10×2` model-pixel
 /// wooden board (`x = 1/16..15/16`, `y = 0..10/16`, `z = 7/16..9/16`) plus
 /// either the wall crossbar plank (`16×2×4` at `y = 14/16..1`) with two short
@@ -2590,7 +2549,6 @@ fn ber_hanging_sign_geometry(mesh: &mut ExtrudedMesh, wall: bool, attached: bool
         ber_part_z_chain(&mut left_chain, 0.1875, 0.625, 1.08);
         ber_rotate_z(&mut left_chain, -0.68, [0.1875, 0.625, 0.5]);
         mesh.append(&left_chain);
-
         let mut right_chain = ExtrudedMesh::new();
         ber_part_z_chain(&mut right_chain, 0.8125, 0.625, 1.08);
         ber_rotate_z(&mut right_chain, 0.68, [0.8125, 0.625, 0.5]);
@@ -2603,96 +2561,73 @@ fn ber_hanging_sign_geometry(mesh: &mut ExtrudedMesh, wall: bool, attached: bool
         }
     }
 }
-
-/// The wooden sign body shared by standing and wall [`VanillaBerExtendedState::Sign`]
-/// and [`VanillaBerExtendedState::SignText`]: post/base for standing signs and
-/// wall bracket for wall signs.
 fn ber_sign_body(mesh: &mut ExtrudedMesh, wall: bool, hanging: bool) {
     if hanging {
         for x in [0.1875_f32, 0.8125_f32] {
             ber_part_z_chain(mesh, x, 0.625, 1.0);
         }
     } else if wall {
-        ber_box(mesh, [0.44, 0.49, 0.34], [0.56, 0.58, 0.455], 32);
     } else {
-        ber_box(mesh, [0.47, 0.05, 0.47], [0.53, 0.42, 0.53], 32);
+        ber_box(mesh, [0.47, 0.05, 0.47], [0.53, 0.583, 0.53], 32);
         ber_box(mesh, [0.38, 0.03, 0.38], [0.62, 0.07, 0.62], 32);
     }
 }
-
-/// Board face geometry parameters `(front_z, back_z, y_center, max_board_width)`
-/// for standing/wall signs (`hanging == false`) vs dedicated hanging signs
-/// (`hanging == true`).
-fn sign_text_plane_bounds(hanging: bool) -> (f32, f32, f32, f32) {
-    if hanging {
-        (0.5645, 0.4355, 0.3125, 0.84)
+fn ber_sign_board(mesh: &mut ExtrudedMesh, wall: bool, tint: i32) {
+    let offset = if wall {
+        crate::ber_vanilla_parity::WALL_SIGN_OFFSET
     } else {
-        (0.547, 0.453, 0.57, 0.56)
-    }
+        [0.0; 3]
+    };
+    let min = [
+        crate::ber_vanilla_parity::SIGN_BOARD_MIN[0] + offset[0],
+        crate::ber_vanilla_parity::SIGN_BOARD_MIN[1] + offset[1],
+        crate::ber_vanilla_parity::SIGN_BOARD_MIN[2] + offset[2],
+    ];
+    let max = [
+        crate::ber_vanilla_parity::SIGN_BOARD_MAX[0] + offset[0],
+        crate::ber_vanilla_parity::SIGN_BOARD_MAX[1] + offset[1],
+        crate::ber_vanilla_parity::SIGN_BOARD_MAX[2] + offset[2],
+    ];
+    ber_box(mesh, min, max, tint);
 }
-
-/// Front and back text carrier quads for [`VanillaBerExtendedState::SignText`]
-/// and [`VanillaBerExtendedState::HangingSign`].
-///
-/// `SignRenderer.renderSignText` (`ghn`/`ghj`) draws each side's lines on a
-/// plane just proud of the board face: the pose chain is
-/// `translate(0.5, 0.75*b(), 0.5)` → `YP(-facing)` → per-side `a(pose, front,
-/// offset)` (`exc(0, -0.32, 0.073)` then `scale(0.015625*c, -0.015625*c,
-/// 0.015625*c)`). The rig's board is already authored in the 0..1 block frame
-/// facing +z, so the carrier is emitted directly on the board faces: front at
-/// `z = 0.547` (`0.5645` for hanging), back at `z = 0.453` (`0.4355` for
-/// hanging), each spanning the vanilla width budget clamped to the board and
-/// `lines * lineHeight` of vertical room centred on the board. `glowing`
-/// selects the fullbright dye lane (`213 + dye`, clear of the `BER_MAT_END_*`
-/// 210-212 block); plain text uses `dye.tint_index()`.
 fn ber_sign_text_boards(
     mesh: &mut ExtrudedMesh,
     hanging: bool,
+    wall: bool,
     dye: BerDyeColor,
     front_lines: u8,
     back_lines: u8,
     glowing: bool,
 ) {
     let metrics = sign_text_metrics(hanging);
-    let tint = if glowing {
-        213 + dye as i32
-    } else {
-        dye.tint_index()
-    };
-    let (front_z, back_z, y_center, max_board_width) = sign_text_plane_bounds(hanging);
-    let width = (metrics.max_width_px * metrics.px_to_block).min(max_board_width);
+    let tint = if glowing { 213 + dye as i32 } else { dye.tint_index() };
+    let scale = sign_text_scale(hanging);
+    let max_width_px = metrics.max_width_px.min(if hanging { 60.0 } else { 90.0 });
+    let width = max_width_px * scale;
+    let line_height = if hanging { 9.0 } else { 10.0 };
     let uv = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
-    for (lines, z, front) in [
-        (front_lines.min(4), front_z, true),
-        (back_lines.min(4), back_z, false),
-    ] {
+    for (lines, back) in [(front_lines.min(4), false), (back_lines.min(4), true)] {
         if lines == 0 {
             continue;
         }
-        let height = f32::from(lines) * metrics.line_height_px * metrics.px_to_block;
-        let y0 = y_center - height * 0.5;
-        let y1 = y_center + height * 0.5;
-        let x0 = 0.5 - width * 0.5;
-        let x1 = 0.5 + width * 0.5;
-        let points = if front {
-            [[x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z]]
+        let origin = sign_text_origin(hanging, wall, back);
+        let top = origin[1] - sign_text_grid_y_px(0, hanging) * scale;
+        let bottom = origin[1]
+            - (sign_text_grid_y_px(usize::from(lines - 1), hanging) + line_height) * scale;
+        let x0 = origin[0] - width * 0.5;
+        let x1 = origin[0] + width * 0.5;
+        let z = origin[2];
+        let points = if back {
+            [[x1, bottom, z], [x1, top, z], [x0, top, z], [x0, bottom, z]]
         } else {
-            [[x0, y0, z], [x0, y1, z], [x1, y1, z], [x1, y0, z]]
+            [[x0, bottom, z], [x1, bottom, z], [x1, top, z], [x0, top, z]]
         };
         ber_face(mesh, points, uv, tint);
     }
 }
-
-/// Vanilla 16×16 bitmap font atlas UV quad (`minecraft:font/ascii.png`) for a
-/// single character. Non-Latin-1 codepoints map to the '?' fallback glyph
-/// (`0x3F`) so callers always receive valid `0.0..=1.0` atlas coordinates.
 pub fn sign_font_glyph_uv(ch: char) -> [[f32; 2]; 4] {
     let code = u32::from(ch);
-    let idx = if (0x20..=0xFF).contains(&code) {
-        code
-    } else {
-        u32::from(b'?')
-    };
+    let idx = if (0x20..=0xFF).contains(&code) { code } else { u32::from(b'?') };
     let col = (idx % 16) as f32;
     let row = (idx / 16) as f32;
     let step = 1.0 / 16.0;
@@ -2702,9 +2637,6 @@ pub fn sign_font_glyph_uv(ch: char) -> [[f32; 2]; 4] {
     let v1 = (row + 1.0) * step;
     [[u0, v1], [u1, v1], [u1, v0], [u0, v0]]
 }
-
-/// Proportional advance width in font pixels matching Vanilla's default bitmap
-/// font (`ascii.png`), including the 1 px inter-glyph gap.
 pub fn sign_glyph_advance_px(ch: char) -> f32 {
     match ch {
         ' ' => 4.0,
@@ -2716,16 +2648,6 @@ pub fn sign_glyph_advance_px(ch: char) -> f32 {
         _ => 6.0,
     }
 }
-
-/// Emit per-character textured glyph quads for sign text lines on the front
-/// (`+z`) and back (`-z`) planes of a regular or hanging sign, ready for
-/// `minecraft:font/ascii.png` atlas binding.
-///
-/// Replaces solid blank text strips with character-spaced glyph quads:
-/// whitespace advances the pen without emitting a quad, each line is
-/// horizontally centered within [`SignTextMetrics::max_width_px`] and clipped
-/// to the vanilla width budget, and glowing text rides the fullbright dye lane
-/// (`213 + dye`). Returns the number of glyph quads emitted.
 pub fn ber_sign_text_glyph_quads(
     mesh: &mut ExtrudedMesh,
     hanging: bool,
@@ -2734,25 +2656,29 @@ pub fn ber_sign_text_glyph_quads(
     back_lines: &[&str],
     glowing: bool,
 ) -> usize {
+    ber_sign_text_glyph_quads_with_wall(mesh, hanging, false, dye, front_lines, back_lines, glowing)
+}
+#[allow(clippy::too_many_arguments)]
+fn ber_sign_text_glyph_quads_with_wall(
+    mesh: &mut ExtrudedMesh,
+    hanging: bool,
+    wall: bool,
+    dye: BerDyeColor,
+    front_lines: &[&str],
+    back_lines: &[&str],
+    glowing: bool,
+) -> usize {
     let metrics = sign_text_metrics(hanging);
-    let tint = if glowing {
-        213 + dye as i32
-    } else {
-        dye.tint_index()
-    };
-    let (front_z, back_z, y_center, max_board_width) = sign_text_plane_bounds(hanging);
-    let max_width_px = metrics.max_width_px.min(max_board_width / metrics.px_to_block);
-    let glyph_height = 8.0 * metrics.px_to_block;
-    let line_step = metrics.line_height_px * metrics.px_to_block;
+    let tint = if glowing { 213 + dye as i32 } else { dye.tint_index() };
+    let scale = sign_text_scale(hanging);
+    let max_width_px = metrics.max_width_px.min(if hanging { 60.0 } else { 90.0 });
+    let glyph_height = 8.0 * scale;
     let mut emitted = 0_usize;
-
-    for (lines, z, front) in [(front_lines, front_z, true), (back_lines, back_z, false)] {
-        let clamped_len = lines.len().min(4);
-        if clamped_len == 0 {
+    for (lines, back) in [(front_lines, false), (back_lines, true)] {
+        if lines.is_empty() {
             continue;
         }
-        let block_height = clamped_len as f32 * line_step;
-        let top_y = y_center + block_height * 0.5;
+        let origin = sign_text_origin(hanging, wall, back);
         for (row_idx, line) in lines.iter().take(4).enumerate() {
             if line.trim().is_empty() {
                 continue;
@@ -2770,27 +2696,22 @@ pub fn ber_sign_text_glyph_quads(
             if visible_chars == 0 || line_width_px <= 0.0 {
                 continue;
             }
-            let y1 = top_y - row_idx as f32 * line_step;
-            let y0 = y1 - glyph_height;
+            let top = origin[1] - sign_text_grid_y_px(row_idx, hanging) * scale;
+            let bottom = top - glyph_height;
             let mut pen_px = -line_width_px * 0.5;
             for ch in line.chars().take(visible_chars) {
                 let adv = sign_glyph_advance_px(ch);
                 if !ch.is_whitespace() {
                     let glyph_w_px = (adv - 1.0).max(1.0);
                     let uvs = sign_font_glyph_uv(ch);
-                    let (points, quad_uvs) = if front {
-                        let x0 = 0.5 + pen_px * metrics.px_to_block;
-                        let x1 = 0.5 + (pen_px + glyph_w_px) * metrics.px_to_block;
-                        ([[x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z]], uvs)
+                    let (points, quad_uvs) = if !back {
+                        let x0 = origin[0] + pen_px * scale;
+                        let x1 = origin[0] + (pen_px + glyph_w_px) * scale;
+                        ([[x0, bottom, origin[2]], [x1, bottom, origin[2]], [x1, top, origin[2]], [x0, top, origin[2]]], uvs)
                     } else {
-                        // Back face reads left-to-right when viewed from `-z`,
-                        // so pen advances toward `-x`.
-                        let x1 = 0.5 - pen_px * metrics.px_to_block;
-                        let x0 = 0.5 - (pen_px + glyph_w_px) * metrics.px_to_block;
-                        (
-                            [[x1, y0, z], [x0, y0, z], [x0, y1, z], [x1, y1, z]],
-                            uvs,
-                        )
+                        let x1 = origin[0] - pen_px * scale;
+                        let x0 = origin[0] - (pen_px + glyph_w_px) * scale;
+                        ([[x1, bottom, origin[2]], [x0, bottom, origin[2]], [x0, top, origin[2]], [x1, top, origin[2]]], uvs)
                     };
                     ber_face(mesh, points, quad_uvs, tint);
                     emitted += 1;
@@ -2801,10 +2722,6 @@ pub fn ber_sign_text_glyph_quads(
     }
     emitted
 }
-
-/// Build a standing, wall, or hanging sign BER mesh with per-character glyph
-/// quads emitted by [`ber_sign_text_glyph_quads`] in place of solid text
-/// carrier strips, then rotated by `facing_yaw`.
 #[allow(clippy::too_many_arguments)]
 pub fn build_sign_ber_mesh_with_glyphs(
     wall: bool,
@@ -2822,14 +2739,14 @@ pub fn build_sign_ber_mesh_with_glyphs(
     } else {
         ber_sign_body(&mut mesh, wall, false);
         let board = if glowing { 31 } else { 30 };
-        ber_box(&mut mesh, [0.22, 0.42, 0.455], [0.78, 0.72, 0.545], board);
+        ber_sign_board(&mut mesh, wall, board);
     }
-    let _ = ber_sign_text_glyph_quads(&mut mesh, hanging, dye, front_lines, back_lines, glowing);
+    let _ = ber_sign_text_glyph_quads_with_wall(
+        &mut mesh, hanging, wall, dye, front_lines, back_lines, glowing,
+    );
     ber_rotate_y(&mut mesh, ber_yaw(facing_yaw));
     mesh
 }
-
-
 /// Classify a Java-edition block/entity registry id into the extended BER
 /// catalogue. Accepts optional `minecraft:` prefixes and recognizes all color
 /// and wood variants by their stable vanilla suffixes.
@@ -2883,7 +2800,6 @@ pub fn classify_vanilla_ber_extended(registry_id: &str) -> Option<VanillaBerExte
         _ => return None,
     })
 }
-
 /// Neutral default state for each extended kind. World/blockstate decoders
 /// overwrite animation fields; this helper is primarily useful for tests,
 /// debug views and registry validation.
@@ -2914,11 +2830,9 @@ pub fn default_extended_ber_state(kind: VanillaBerExtendedKind) -> VanillaBerExt
         VanillaBerExtendedKind::EndGateway => S::EndGateway { spin_rad: 0.0, active: false },
     }
 }
-
 // ---------------------------------------------------------------------------
 // Vanilla 1.21.1 BER families that draw no block model
 // ---------------------------------------------------------------------------
-
 /// The two 1.21.1 `BlockEntityRenderer`s whose output is neither a block model
 /// nor a slot in the 22-family [`VanillaBerExtendedKind`] catalogue:
 ///
@@ -2937,20 +2851,17 @@ pub enum VanillaBerOverlayKind {
     StructureBlock,
     Spawner,
 }
-
 /// Every overlay renderer in a fixed order, for template caches.
 pub const VANILLA_BER_OVERLAY_KINDS: [VanillaBerOverlayKind; 2] = [
     VanillaBerOverlayKind::StructureBlock,
     VanillaBerOverlayKind::Spawner,
 ];
-
 /// Material id of the structure bounding-box wireframe. Continues the family
 /// lane above [`BER_MAT_END_GATEWAY_BEAM`] and past the `213 + dye` glowing
 /// sign-text lane.
 pub const BER_MAT_STRUCTURE_OUTLINE: i32 = 230;
 /// Material id of the spawner's rotating mini-mob silhouette.
 pub const BER_MAT_SPAWNER_MOB: i32 = 231;
-
 /// Half-thickness of one wireframe edge bar, in blocks.
 ///
 /// `ghq` submits its 12 edges to `RenderLayer.getLines()`, which a rasteriser
@@ -2958,18 +2869,15 @@ pub const BER_MAT_SPAWNER_MOB: i32 = 231;
 /// needs a finite one; a full width of `1/16` block (one model texel) keeps
 /// the bar sub-pixel thin at vanilla viewing distances.
 pub const BER_STRUCTURE_EDGE_HALF_WIDTH: f32 = 0.03125;
-
 /// `MobSpawnerBlockEntityRenderer`'s `0.53125F` preview scale: the largest
 /// preview dimension always occupies `17/32` of a block.
 pub const SPAWNER_PREVIEW_SCALE: f32 = 0.53125;
-
 /// `ghp`'s `Axis.YP.rotationDegrees(f * 10.0F)` multiplier: one unit of the
 /// stored `rotation`/`lastRotation` fields becomes ten degrees of preview yaw.
 /// `MobSpawnerLogic` advances the field by `1000 / (spawnDelay + 200)` units
 /// per tick, so a spawner on its default 200-tick delay turns 25 degrees of
 /// preview yaw per tick.
 pub const SPAWNER_YAW_DEGREES_PER_ROTATION: f64 = 10.0;
-
 /// Vanilla `StructureMode` (`dum`, `net/minecraft/class_2776`), declared in
 /// `SAVE, LOAD, CORNER, DATA` order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2980,7 +2888,6 @@ pub enum BerStructureMode {
     Corner,
     Data,
 }
-
 /// Vanilla `Mirror` (`dkv`, `net/minecraft/class_2415`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BerStructureMirror {
@@ -2989,7 +2896,6 @@ pub enum BerStructureMirror {
     LeftRight,
     FrontBack,
 }
-
 /// Vanilla `Rotation` (`dmm`, `net/minecraft/class_2470`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BerStructureRotation {
@@ -2999,7 +2905,6 @@ pub enum BerStructureRotation {
     Clockwise180,
     Counterclockwise90,
 }
-
 /// Per-family state for [`VanillaBerOverlayKind`]. Field names mirror the
 /// vanilla block-entity getters the renderer reads, so a wire/session decoder
 /// fills them from NBT or the `SET_STRUCTURE_BLOCK` payload unchanged.
@@ -3034,7 +2939,6 @@ pub enum VanillaBerOverlayState {
         active: bool,
     },
 }
-
 impl VanillaBerOverlayState {
     pub fn kind(self) -> VanillaBerOverlayKind {
         match self {
@@ -3042,7 +2946,6 @@ impl VanillaBerOverlayState {
             Self::Spawner { .. } => VanillaBerOverlayKind::Spawner,
         }
     }
-
     /// Spawner preview for a running world clock.
     ///
     /// `time_seconds` maps to the vanilla tick counter at 20 ticks per second,
@@ -3074,7 +2977,6 @@ impl VanillaBerOverlayState {
         }
     }
 }
-
 /// Neutral per-family state, primarily for template caches and tests.
 pub fn default_overlay_ber_state(kind: VanillaBerOverlayKind) -> VanillaBerOverlayState {
     match kind {
@@ -3096,7 +2998,6 @@ pub fn default_overlay_ber_state(kind: VanillaBerOverlayKind) -> VanillaBerOverl
         },
     }
 }
-
 /// Classify a Java-edition block-entity registry id into the overlay lane.
 /// `minecraft:trial_spawner` stays with [`VanillaBerExtendedKind::TrialSpawner`]:
 /// it has its own renderer state and already owns a catalogue slot.
@@ -3107,13 +3008,11 @@ pub fn classify_vanilla_ber_overlay(registry_id: &str) -> Option<VanillaBerOverl
         _ => None,
     }
 }
-
 /// `MobSpawnerLogic.clientTick` (`dby.a(Ldcw;Ljd;)V`) rotation step in
 /// degrees per client tick: `1000.0F / (spawnDelay + 200.0F)`.
 pub fn spawner_spin_step_degrees(spawn_delay: i32) -> f64 {
     1000.0 / (f64::from(spawn_delay.max(0)) + 200.0)
 }
-
 /// `(lastRotation, rotation)` for a client tick counter, both wrapped to
 /// `0..360` exactly as `MobSpawnerLogic` stores them.
 pub fn spawner_rotation_pair(ticks: i64, spawn_delay: i32) -> (f64, f64) {
@@ -3123,7 +3022,6 @@ pub fn spawner_rotation_pair(ticks: i64, spawn_delay: i32) -> (f64, f64) {
     let last_rotation = ((tick - 1.0).max(0.0) * step).rem_euclid(360.0);
     (last_rotation, rotation)
 }
-
 /// `ghp`'s preview yaw in radians:
 /// `Axis.YP.rotationDegrees((float)Mth.lerp(partialTick, lastRotation, rotation) * 10.0F)`.
 pub fn spawner_preview_yaw_rad(last_rotation: f64, rotation: f64, partial_tick: f32) -> f32 {
@@ -3138,7 +3036,6 @@ pub fn spawner_preview_yaw_rad(last_rotation: f64, rotation: f64, partial_tick: 
     }
     ber_yaw(((blended * SPAWNER_YAW_DEGREES_PER_ROTATION) as f32).to_radians())
 }
-
 /// `StructureBlockRenderer.render`'s bounding box in block-local coordinates.
 ///
 /// Ports both switches of `ghq.a(drx,FLfbi;Lgez;II)V`. The `(dx, dz)` pair is
@@ -3205,7 +3102,6 @@ pub fn ber_structure_block_box(
     ];
     Some((min, max))
 }
-
 /// One thin box centred on an edge, the quad-mesh form of a vanilla line.
 fn ber_edge_bar(mesh: &mut ExtrudedMesh, from: [f32; 3], to: [f32; 3], tint: i32) {
     let half = BER_STRUCTURE_EDGE_HALF_WIDTH;
@@ -3213,7 +3109,6 @@ fn ber_edge_bar(mesh: &mut ExtrudedMesh, from: [f32; 3], to: [f32; 3], tint: i32
     let high = [0usize, 1, 2].map(|axis| from[axis].max(to[axis]) + half);
     ber_box(mesh, low, high, tint);
 }
-
 /// The 12 edges of the box `min..max` as thin bars: 4 bottom, 4 top, 4
 /// vertical, emitted in a fixed order so the mesh is deterministic.
 fn ber_edge_bars(mesh: &mut ExtrudedMesh, min: [f32; 3], max: [f32; 3], tint: i32) {
@@ -3229,7 +3124,6 @@ fn ber_edge_bars(mesh: &mut ExtrudedMesh, min: [f32; 3], max: [f32; 3], tint: i3
         ber_edge_bar(mesh, [cx, y0, cz], [cx, y1, cz], tint);
     }
 }
-
 /// `MobSpawnerBlockEntityRenderer.render`'s pose chain, with a three-part
 /// silhouette standing in for the resolved entity's model:
 ///
@@ -3295,7 +3189,6 @@ fn ber_spawner_preview(
     mesh.translate([0.5, 0.0, 0.5]);
     mesh
 }
-
 /// Mesh for one overlay family. A mismatched `(kind, state)` pair returns an
 /// empty mesh, matching the other catalogue builders.
 pub fn build_overlay_ber_mesh(
@@ -3344,7 +3237,6 @@ pub fn build_overlay_ber_mesh(
     }
     mesh
 }
-
 /// Per-quad material slots for one overlay mesh — the counterpart of
 /// [`ber_material_slot_specs`] for [`VanillaBerOverlayKind`].
 ///
@@ -3379,11 +3271,9 @@ pub fn ber_overlay_material_slot_specs(
         }
     }
 }
-
 // ---------------------------------------------------------------------------
 // Bounded, deterministic Vanilla particle simulation
 // ---------------------------------------------------------------------------
-
 /// Maximum number of live Vanilla particles, including in a single burst.
 ///
 /// Vanilla bounds each `ParticleEngine` render layer with
@@ -3401,7 +3291,6 @@ pub const MAX_VANILLA_PARTICLES: usize = 16_384;
 pub const PROTOCOL767_PARTICLE_COUNT: usize = 109;
 /// Highest protocol-767 particle registry id (`trial_omen`).
 pub const PROTOCOL767_MAX_PARTICLE_ID: u8 = 108;
-
 /// Vanilla particle motion family. This is a semantic rendering hint used by
 /// the deterministic integrator; `Linear` remains the exact exponential drag
 /// model the original bounded particle pool used.
@@ -3422,7 +3311,6 @@ pub enum VanillaParticleMotion {
     /// Emitter anchor with a subtle deterministic pulse.
     Emitter,
 }
-
 /// Size-over-life family for one vanilla particle sprite.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VanillaParticleSizeCurve {
@@ -3436,7 +3324,6 @@ pub enum VanillaParticleSizeCurve {
     /// Bright large flash collapsing rapidly.
     Flash,
 }
-
 impl VanillaParticleSizeCurve {
     /// Multiplier at normalized age `t` (`0..=1`). The lower bound keeps a
     /// final-frame billboard non-degenerate while retaining vanilla fade-out.
@@ -3457,7 +3344,6 @@ impl VanillaParticleSizeCurve {
         }
     }
 }
-
 /// Payload layout required by a protocol particle type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VanillaParticlePayloadKind {
@@ -3480,7 +3366,6 @@ pub enum VanillaParticlePayloadKind {
     /// `shriek`: one VarInt delay in ticks.
     Shriek,
 }
-
 /// Static visual/physical description of one protocol-767 particle type.
 /// Values are block units and seconds (lifetimes are additionally exposed in
 /// vanilla ticks). `sprite_atlas_hint` is intentionally a stable logical
@@ -3503,7 +3388,6 @@ pub struct VanillaParticleSpec {
     /// Upward-positive vertical acceleration in blocks/s².
     pub gravity_per_sec2: f64,
 }
-
 impl VanillaParticleSpec {
     fn base(kind: VanillaParticleKind) -> Self {
         Self {
@@ -3522,7 +3406,6 @@ impl VanillaParticleSpec {
             gravity_per_sec2: -8.0,
         }
     }
-
     /// Authentic 1.21.1 visual family, lifetime range, color tendency,
     /// fullbright flag, payload shape and physics class for `kind`.
     pub fn for_kind(kind: VanillaParticleKind) -> Self {
@@ -4048,7 +3931,6 @@ impl VanillaParticleSpec {
         s
     }
 }
-
 /// Particle sprite/shader families. Canonical variants are in exact
 /// protocol-767 registry order. The seven trailing legacy variants preserve
 /// the original public API and canonicalize onto the protocol entries.
@@ -4172,7 +4054,6 @@ pub enum VanillaParticleKind {
     LightningFlash,
     PotionSwirl,
 }
-
 /// Exact protocol-767 particle kinds indexed by registry id.
 pub const PROTOCOL767_PARTICLE_KINDS: [VanillaParticleKind; PROTOCOL767_PARTICLE_COUNT] = [
     VanillaParticleKind::AngryVillager,
@@ -4285,7 +4166,6 @@ pub const PROTOCOL767_PARTICLE_KINDS: [VanillaParticleKind; PROTOCOL767_PARTICLE
     VanillaParticleKind::RaidOmen,
     VanillaParticleKind::TrialOmen,
 ];
-
 impl VanillaParticleKind {
     /// Canonical protocol variant for this kind. Legacy logical families map
     /// to their closest exact vanilla particle entry.
@@ -4300,12 +4180,10 @@ impl VanillaParticleKind {
             _ => self,
         }
     }
-
     /// Resolve one protocol-767 registry id (`0..=108`).
     pub fn from_protocol_id(protocol_id: u8) -> Option<Self> {
         PROTOCOL767_PARTICLE_KINDS.get(usize::from(protocol_id)).copied()
     }
-
     /// Resolve a vanilla registry name. Two common 1.21 documentation aliases
     /// (`trial_spawner_detection*`) are accepted in addition to the exact wire
     /// names (`trial_spawner_detected_player*`).
@@ -4428,7 +4306,6 @@ impl VanillaParticleKind {
             _ => return None,
         })
     }
-
     /// Exact unnamespaced vanilla registry name of the canonical kind.
     pub fn registry_name(self) -> &'static str {
         match self.canonical() {
@@ -4553,7 +4430,6 @@ impl VanillaParticleKind {
             | Self::PotionSwirl => self.canonical().registry_name(),
         }
     }
-
     /// Protocol-767 registry id. Legacy logical kinds report the id of their
     /// canonical vanilla equivalent.
     pub fn protocol_id(self) -> u8 {
@@ -4563,24 +4439,20 @@ impl VanillaParticleKind {
             .position(|kind| *kind == canonical)
             .expect("every canonical particle kind is in the protocol table") as u8
     }
-
     /// Static visual and physical specification for this particle.
     pub fn spec(self) -> VanillaParticleSpec {
         VanillaParticleSpec::for_kind(self)
     }
-
     /// Linear drag in inverse seconds and upward-positive gravity in blocks/s².
     fn physics(self) -> (f64, f64) {
         let spec = self.spec();
         (spec.drag_per_sec, spec.gravity_per_sec2)
     }
-
     /// Billboard half-size in blocks at age zero, prior to lifetime scaling.
     fn radius(self) -> f32 {
         self.spec().base_radius
     }
 }
-
 /// Optional typed payload carried by data-driven vanilla particles.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum VanillaParticlePayload {
@@ -4594,7 +4466,6 @@ pub enum VanillaParticlePayload {
     SculkCharge { roll: f32 },
     Shriek { delay_ticks: u32 },
 }
-
 impl VanillaParticlePayload {
     fn kind(self) -> VanillaParticlePayloadKind {
         match self {
@@ -4609,7 +4480,6 @@ impl VanillaParticlePayload {
             Self::Shriek { .. } => VanillaParticlePayloadKind::Shriek,
         }
     }
-
     fn validate(self) -> bool {
         match self {
             Self::None | Self::BlockState(_) | Self::ItemStack(_) => true,
@@ -4631,7 +4501,6 @@ impl VanillaParticlePayload {
         }
     }
 }
-
 fn default_particle_payload(
     kind: VanillaParticleKind,
     color: [f32; 4],
@@ -4662,7 +4531,6 @@ fn default_particle_payload(
         VanillaParticlePayloadKind::Shriek => VanillaParticlePayload::Shriek { delay_ticks: 0 },
     }
 }
-
 /// `Particle.tick`'s 20 Hz recurrence state, ported from the pinned 1.21.1
 /// client jar (`gcn.a()V` / `gcn.a(DDD)V`). Vanilla advances these fields in a
 /// fixed operation order — gravity, collision-clipped move, the blocked-Y
@@ -4689,7 +4557,6 @@ pub struct VanillaParticleTicks {
     /// 20 Hz ticks [`VanillaParticleWorld::step`] has already run.
     pub integrated: u32,
 }
-
 impl VanillaParticleTicks {
     /// Vanilla `Particle.setPos` AABB: `p`/`q` are the `0.2F × 0.2F`
     /// `setSize` values the base constructor passes, with the *bottom* on `y`.
@@ -4697,7 +4564,6 @@ impl VanillaParticleTicks {
         let (x, y, z) = (self.pos[0], self.pos[1], self.pos[2]);
         [x - 0.1, y, z - 0.1, x + 0.1, y + 0.2, z + 0.1]
     }
-
     /// Run `count` whole `Particle.tick()` steps. `blocks` is the
     /// `CollisionGetter.getBlockCollisions` stand-in: given
     /// `[min_x, min_y, min_z, max_x, max_y, max_z]` it returns the block boxes
@@ -4707,15 +4573,21 @@ impl VanillaParticleTicks {
     where
         F: FnMut([f64; 6]) -> Vec<[f64; 6]>,
     {
+        self.run_ticks_with_speed_up(count, blocks, false)
+    }
+    /// [`Self::run_ticks`] with `Particle.speedUpWhenYMotionIsBlocked`.
+    pub fn run_ticks_with_speed_up<F>(&mut self, count: u32, blocks: &mut F, speed_up: bool) -> bool
+    where
+        F: FnMut([f64; 6]) -> Vec<[f64; 6]>,
+    {
         for _ in 0..count {
-            if !terrain_tick(self, blocks) {
+            if !particle_tick(self, blocks, speed_up) {
                 return false;
             }
         }
         true
     }
 }
-
 /// Vanilla `TerrainParticle` state: the block-sprite sub-cell it picks at
 /// spawn, the `SingleQuadParticle.quadSize` it halves, and the recurrence that
 /// replaces the shared closed-form integrator for block debris.
@@ -4734,8 +4606,9 @@ pub struct VanillaTerrainParticle {
     pub quad_size: f32,
     /// `Particle.tick` recurrence state.
     pub ticks: VanillaParticleTicks,
+    /// `Particle.speedUpWhenYMotionIsBlocked`.
+    pub speed_up_when_y_blocked: bool,
 }
-
 impl VanillaTerrainParticle {
     /// `TerrainParticle.getU0()..getV1()`: the `/4.0F` sub-cell of the block
     /// sprite as a `[u_min, v_min, u_max, v_max]` rect. Vanilla's `getU0` is
@@ -4756,7 +4629,31 @@ impl VanillaTerrainParticle {
         ])
     }
 }
-
+/// Vanilla `BreakingItemParticle` state: item-sprite sub-cell, halved
+/// `quadSize`, and the shared `Particle.tick` recurrence.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VanillaItemParticle {
+    pub sprite: Option<[f32; 4]>,
+    pub sub_cell: [f32; 2],
+    pub quad_size: f32,
+    pub ticks: VanillaParticleTicks,
+    pub speed_up_when_y_blocked: bool,
+}
+impl VanillaItemParticle {
+    pub fn uv_rect(&self) -> Option<[f32; 4]> {
+        let [u0, v0, u1, v1] = self.sprite?;
+        let fu0 = self.sub_cell[0] / 4.0;
+        let fu1 = (self.sub_cell[0] + 1.0) / 4.0;
+        let fv0 = self.sub_cell[1] / 4.0;
+        let fv1 = (self.sub_cell[1] + 1.0) / 4.0;
+        Some([
+            u0 + (u1 - u0) * fu0,
+            v0 + (v1 - v0) * fv0,
+            u0 + (u1 - u0) * fu1,
+            v0 + (v1 - v0) * fv1,
+        ])
+    }
+}
 /// One live particle's state, exposed for direct GPU staging and inspection.
 /// Original values are retained in f64 so integration never accumulates
 /// position/velocity error across different frame partitions.
@@ -4771,6 +4668,8 @@ pub struct VanillaParticle {
     pub payload: VanillaParticlePayload,
     /// Block debris state, present for vanilla `TerrainParticle`s.
     pub terrain: Option<VanillaTerrainParticle>,
+    /// Item debris state, present for vanilla `BreakingItemParticle`s.
+    pub item: Option<VanillaItemParticle>,
     /// Firework family state — `FireworkParticles.SparkParticle` or
     /// `OverlayParticle`. Those classes move and size themselves on whole 20 Hz
     /// ticks with per-particle state the shared spec cannot carry, so they skip
@@ -4786,7 +4685,6 @@ pub struct VanillaParticle {
     /// How many of the kind's 20 Hz ticks have already spawned children.
     emitted_ticks: u16,
 }
-
 /// Per-spawn values vanilla derives from the spawn call itself rather than
 /// from a particle payload.
 #[derive(Clone, Copy, Debug)]
@@ -4798,7 +4696,6 @@ struct VanillaParticleSpawn {
     /// Child-spawn stream for the emitter kinds.
     stream_seed: Option<u64>,
 }
-
 impl VanillaParticleSpawn {
     fn tinted(color: [f32; 4]) -> Self {
         Self {
@@ -4808,7 +4705,6 @@ impl VanillaParticleSpawn {
         }
     }
 }
-
 /// A camera-aligned CCW quad, ready for GPU vertex expansion or upload.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VanillaParticleQuad {
@@ -4817,7 +4713,6 @@ pub struct VanillaParticleQuad {
     pub uv: [[f32; 2]; 4],
     pub color: [f32; 4],
 }
-
 impl VanillaParticleQuad {
     /// `ParticleRenderType.TERRAIN_SHEET` — vanilla draws `block` debris from
     /// the *blocks* atlas (the sprite is the block's own `particle` texture),
@@ -4827,7 +4722,6 @@ impl VanillaParticleQuad {
         self.kind.canonical() == VanillaParticleKind::Block
     }
 }
-
 impl VanillaParticle {
     fn start_delay_secs(&self) -> f64 {
         match self.payload {
@@ -4835,7 +4729,6 @@ impl VanillaParticle {
             _ => 0.0,
         }
     }
-
     /// In-plane rotation for the CPU and instanced billboard paths.
     pub fn billboard_roll_rad(&self) -> f32 {
         match self.payload {
@@ -4843,7 +4736,6 @@ impl VanillaParticle {
             _ => 0.0,
         }
     }
-
     /// Lifetime progress used by animated sprites, tint and scale.
     pub fn normalized_age(&self) -> f32 {
         if self.max_age_secs > 0.0 {
@@ -4852,7 +4744,6 @@ impl VanillaParticle {
             1.0
         }
     }
-
     /// Age-scaled billboard half-size in blocks — the identical factor
     /// [`VanillaParticleWorld::billboard_quads`] multiplies the camera axes by.
     /// GPU-instanced paths pack this per particle instead of four expanded
@@ -4890,18 +4781,19 @@ impl VanillaParticle {
         if let Some(terrain) = self.terrain {
             return terrain.quad_size;
         }
+        if let Some(item) = self.item {
+            return item.quad_size;
+        }
         self.kind.radius()
             * self.size_scale
             * self.kind.spec().size_curve.scale(self.normalized_age())
     }
-
     /// Fraction of the current 20 Hz tick already elapsed — vanilla's
     /// `partialTick` argument to `getQuadSize`/`render`.
     fn intra_tick_ticks(&self) -> f32 {
         let ticks = self.elapsed * 20.0;
         (ticks - ticks.floor()) as f32
     }
-
     /// Color at the current age, including `dust_color_transition`'s vanilla
     /// source-to-target interpolation.
     ///
@@ -4960,12 +4852,10 @@ impl VanillaParticle {
         }
     }
 }
-
 /// Decode one gamma-authored `0..=1` particle colour triple into linear light.
 fn particle_color_linear(rgb: [f32; 3]) -> [f32; 3] {
     rgb.map(crate::color::srgb_to_linear)
 }
-
 /// One decoded `level_particles` body — the packet fields
 /// [`VanillaParticleWorld::spawn_level_particle`] spawns from.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -4987,7 +4877,6 @@ pub struct VanillaLevelParticleBurst {
     /// Decoded particle-specific payload.
     pub payload: VanillaParticlePayload,
 }
-
 /// FIFO particle pool. Identical calls produce identical meshes and states.
 /// The oldest live particle is evicted when a spawn exceeds the fixed cap.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -4997,7 +4886,6 @@ pub struct VanillaParticleWorld {
     /// not registry particles, so they are not in the FIFO.
     firework: FireworkRuntime,
 }
-
 impl VanillaParticleWorld {
     pub fn new() -> Self {
         Self {
@@ -5005,33 +4893,27 @@ impl VanillaParticleWorld {
             firework: FireworkRuntime::default(),
         }
     }
-
     /// Install the generated `FireworkExplosion$Shape` facts. Until this runs,
     /// [`Self::spawn_firework_starter`] refuses every explosion — the
     /// documented no-fact path.
     pub fn set_firework_facts(&mut self, facts: FireworkFacts) {
         self.firework.set_facts(Arc::new(facts));
     }
-
     pub fn firework_facts(&self) -> Option<&FireworkFacts> {
         self.firework.facts()
     }
-
     pub fn firework(&self) -> &FireworkRuntime {
         &self.firework
     }
-
     /// Live `FireworkParticles.Starter` count.
     pub fn firework_starters(&self) -> usize {
         self.firework.starter_count()
     }
-
     /// Take this frame's firework sound cues (`FIREWORK_ROCKET_BLAST` and
     /// friends). The session owns audio; the store only queues.
     pub fn drain_firework_cues(&mut self) -> Vec<FireworkCue> {
         self.firework.drain_cues()
     }
-
     /// `ClientLevel.createFireworks` with a non-empty explosion list: queue one
     /// `FireworkParticles.Starter` at `pos` with the rocket's velocity.
     ///
@@ -5047,13 +4929,11 @@ impl VanillaParticleWorld {
     ) -> bool {
         self.firework.spawn_starter(pos, vel, explosions, seed)
     }
-
     /// `FireworkRocketEntity.tick`'s client `addParticle(FIREWORK, ...)`: the
     /// next whole 20 Hz tick spawns one trail spark at `pos`.
     pub fn queue_firework_rocket_trail(&mut self, pos: [f64; 3], vel: [f64; 3], seed: u64) {
         self.firework.queue_rocket_trail(pos, vel, seed);
     }
-
     /// Spawn one `FireworkParticles.SparkParticle` from a spawn record the
     /// starter or a trailed spark produced.
     pub fn spawn_firework_spark(&mut self, spawn: FireworkSparkSpawn) -> bool {
@@ -5107,6 +4987,7 @@ impl VanillaParticleWorld {
             max_age_secs: lifetime as f32 / 20.0,
             payload: VanillaParticlePayload::None,
             terrain: None,
+            item: None,
             firework: Some(firework),
             origin: spawn.pos,
             initial_velocity: spawn.vel,
@@ -5118,7 +4999,6 @@ impl VanillaParticleWorld {
         });
         true
     }
-
     /// Spawn one `FireworkParticles.OverlayParticle` (`flash`) at the centre of
     /// an explosion that just fired.
     pub fn spawn_firework_flash(&mut self, spawn: FireworkFlashSpawn) -> bool {
@@ -5159,6 +5039,7 @@ impl VanillaParticleWorld {
             max_age_secs: f32::from(FLASH_LIFETIME_TICKS) / 20.0,
             payload: VanillaParticlePayload::None,
             terrain: None,
+            item: None,
             firework: Some(firework),
             origin: spawn.pos,
             initial_velocity: [0.0; 3],
@@ -5170,24 +5051,19 @@ impl VanillaParticleWorld {
         });
         true
     }
-
     pub fn len(&self) -> usize {
         self.particles.len()
     }
-
     pub fn is_empty(&self) -> bool {
         self.particles.is_empty()
     }
-
     pub fn clear(&mut self) {
         self.particles.clear();
         self.firework.clear();
     }
-
     pub fn particles(&self) -> &VecDeque<VanillaParticle> {
         &self.particles
     }
-
     /// Add a particle. Invalid positions, velocities and lifetimes are rejected.
     /// Colors are clamped to [0,1], with non-finite channels replaced by zero.
     /// Returns whether the spawn was accepted.
@@ -5201,7 +5077,6 @@ impl VanillaParticleWorld {
     ) -> bool {
         self.spawn_with_payload(kind, pos, vel, color, max_age_secs, VanillaParticlePayload::None)
     }
-
     /// Add a particle with an explicit protocol payload. A `None` payload for
     /// a data-driven type is replaced by the type's safe default so the legacy
     /// spawn API remains source-compatible.
@@ -5223,7 +5098,6 @@ impl VanillaParticleWorld {
             VanillaParticleSpawn::tinted(color),
         )
     }
-
     /// [`Self::spawn_with_payload`] carrying the per-spawn constructor
     /// arguments vanilla derives outside the payload.
     fn spawn_sized(
@@ -5290,6 +5164,7 @@ impl VanillaParticleWorld {
             max_age_secs,
             payload,
             terrain: None,
+            item: None,
             firework: None,
             origin: pos.map(f64::from),
             initial_velocity: vel.map(f64::from),
@@ -5301,7 +5176,6 @@ impl VanillaParticleWorld {
         });
         true
     }
-
     /// Spawn a protocol particle with its authentic vanilla lifetime sampled
     /// deterministically from `seed` inside the kind's 1.21.1 lifetime range.
     pub fn spawn_protocol(
@@ -5314,7 +5188,6 @@ impl VanillaParticleWorld {
     ) -> bool {
         self.spawn_protocol_sprite(protocol_id, pos, vel, seed, payload, None)
     }
-
     /// [`Self::spawn_protocol`] carrying the block sprite a `block` particle
     /// samples. Every `block` spawn is a vanilla `TerrainParticle` — the class
     /// owns the constructor chain, so it takes the dedicated path here.
@@ -5341,6 +5214,15 @@ impl VanillaParticleWorld {
                     seed,
                 );
             }
+        }
+        if kind.canonical() == VanillaParticleKind::Item {
+            return self.spawn_breaking_item_particle(
+                pos.map(f64::from),
+                vel.map(f64::from),
+                payload,
+                block_sprite,
+                seed,
+            );
         }
         // `ParticleTypes.FIREWORK` is `SparkParticle` and `ParticleTypes.FLASH`
         // is `OverlayParticle`. Both own per-particle state the shared spec
@@ -5424,7 +5306,6 @@ impl VanillaParticleWorld {
         }
         self.spawn_sized(kind, pos, vel, lifetime, payload, spawn)
     }
-
     /// Spawn one `level_particles` packet with vanilla's exact distribution
     /// (`ClientPacketListener.handleParticleEvent`).
     ///
@@ -5449,7 +5330,6 @@ impl VanillaParticleWorld {
     pub fn spawn_level_particle(&mut self, burst: VanillaLevelParticleBurst) -> usize {
         self.spawn_level_particle_with_sprite(burst, None)
     }
-
     /// [`Self::spawn_level_particle`] with the block sprite the `block` family
     /// samples. Vanilla's `TerrainParticle` reads its UVs from the block's own
     /// `particle` atlas sprite, not from the particle sheet, so the packet
@@ -5515,7 +5395,6 @@ impl VanillaParticleWorld {
         }
         spawned
     }
-
     /// `ParticleEngine.destroy(BlockPos, BlockState)` — the `0.25`-block
     /// lattice of `TerrainParticle`s a broken block spawns
     /// (`gcp.a(Ljd;Ldtc;)V`, lambda `gcp.a(Ljd;Ldtc;DDDDDD)V` in the pinned
@@ -5589,7 +5468,100 @@ impl VanillaParticleWorld {
         }
         spawned
     }
-
+    /// One `BreakingItemParticle`: `Particle(level,x,y,z,0,0,0)` jitter
+    /// multiplied by `0.1` plus the spawn arguments, `gravity = 1.0`,
+    /// `quadSize /= 2.0`, and the `/4.0F` item-sprite sub-cell.
+    pub fn spawn_breaking_item_particle(
+        &mut self,
+        pos: [f64; 3],
+        spawn_args: [f64; 3],
+        payload: VanillaParticlePayload,
+        sprite: Option<[f32; 4]>,
+        seed: u64,
+    ) -> bool {
+        if !pos.iter().chain(spawn_args.iter()).all(|value| value.is_finite()) {
+            return false;
+        }
+        let payload = match payload {
+            VanillaParticlePayload::ItemStack(id) => VanillaParticlePayload::ItemStack(id),
+            VanillaParticlePayload::None => VanillaParticlePayload::ItemStack(0),
+            _ => return false,
+        };
+        let mut stream = particle_mix(seed);
+        let lifetime = particle_default_lifetime_ticks(particle_unit(&mut stream) as f32);
+        let mut jittered = [0.0f64; 3];
+        for axis in 0..3 {
+            jittered[axis] = (particle_unit(&mut stream) * 2.0 - 1.0) * 0.4;
+        }
+        let speed =
+            (jittered[0] * jittered[0] + jittered[1] * jittered[1] + jittered[2] * jittered[2])
+                .sqrt();
+        let scale = (particle_unit(&mut stream) + particle_unit(&mut stream) + 1.0) * 0.15 * 0.4;
+        let base = if speed > 0.0 {
+            [
+                jittered[0] / speed * scale,
+                jittered[1] / speed * scale + 0.1,
+                jittered[2] / speed * scale,
+            ]
+        } else {
+            [0.0, 0.1, 0.0]
+        };
+        let velocity = breaking_item_velocity(base, spawn_args);
+        let quad_size = breaking_item_quad_size(particle_unit(&mut stream) as f32);
+        let sub_cell = breaking_item_sub_cell(
+            particle_unit(&mut stream) as f32,
+            particle_unit(&mut stream) as f32,
+        );
+        let pos32 = pos.map(|value| value as f32);
+        if !pos32.iter().all(|value| value.is_finite())
+            || !velocity.iter().all(|value| value.is_finite())
+        {
+            return false;
+        }
+        let motion_seed = pos32[0].to_bits() as u64
+            ^ ((pos32[1].to_bits() as u64) << 21)
+            ^ ((pos32[2].to_bits() as u64) << 42)
+            ^ u64::from(VanillaParticleKind::Item.protocol_id());
+        if self.particles.len() == MAX_VANILLA_PARTICLES {
+            self.particles.pop_front();
+        }
+        self.particles.push_back(VanillaParticle {
+            kind: VanillaParticleKind::Item,
+            pos: pos32,
+            vel: velocity.map(|value| value as f32),
+            color: [1.0, 1.0, 1.0, 1.0],
+            age_secs: 0.0,
+            max_age_secs: lifetime as f32 / 20.0,
+            payload,
+            terrain: None,
+            item: Some(VanillaItemParticle {
+                sprite,
+                sub_cell,
+                quad_size,
+                ticks: VanillaParticleTicks {
+                    pos,
+                    vel: velocity,
+                    gravity: 1.0,
+                    friction: 0.98,
+                    on_ground: false,
+                    stopped_by_collision: false,
+                    age: 0,
+                    lifetime,
+                    integrated: 0,
+                },
+                speed_up_when_y_blocked: false,
+            }),
+            firework: None,
+            origin: pos,
+            initial_velocity: velocity,
+            elapsed: 0.0,
+            size_scale: 1.0,
+            motion_phase: particle_hash01(motion_seed) * std::f32::consts::TAU,
+            emit_state: particle_mix(motion_seed),
+            emitted_ticks: 0,
+        });
+        true
+    }
     /// One vanilla `TerrainParticle` with the class chain's constructor values
     /// and the `Particle.tick` recurrence instead of the shared closed-form
     /// integrator.
@@ -5674,6 +5646,7 @@ impl VanillaParticleWorld {
             age_secs: 0.0,
             max_age_secs: lifetime as f32 / 20.0,
             payload: VanillaParticlePayload::BlockState(state),
+            item: None,
             terrain: Some(VanillaTerrainParticle {
                 sprite,
                 sub_cell,
@@ -5689,6 +5662,7 @@ impl VanillaParticleWorld {
                     lifetime,
                     integrated: 0,
                 },
+                speed_up_when_y_blocked: false,
             }),
             firework: None,
             origin: pos,
@@ -5701,7 +5675,6 @@ impl VanillaParticleWorld {
         });
         true
     }
-
     /// Advance analytically under `dv/dt = -drag*v + gravity`, using the
     /// exact exponential for drag. Invalid, negative or zero dt is a no-op.
     /// Swirl/flutter/shockwave overlays are likewise closed-form functions of
@@ -5716,7 +5689,6 @@ impl VanillaParticleWorld {
     pub fn step(&mut self, dt_secs: f32) {
         self.step_inner(dt_secs, |_: [f64; 6]| Vec::new());
     }
-
     /// [`Self::step`] with the world's block-collision boxes: `blocks` is
     /// queried with a `[min_x, min_y, min_z, max_x, max_y, max_z]` sweep and
     /// returns the block boxes inside it, the way vanilla
@@ -5730,7 +5702,6 @@ impl VanillaParticleWorld {
     ) {
         self.step_inner(dt_secs, blocks);
     }
-
     fn step_inner<F>(&mut self, dt_secs: f32, mut blocks: F)
     where
         F: FnMut([f64; 6]) -> Vec<[f64; 6]>,
@@ -5774,6 +5745,26 @@ impl VanillaParticleWorld {
                         age_secs,
                         *elapsed,
                         terrain,
+                        &mut blocks,
+                    );
+                }
+            }
+            if particle.item.is_some() {
+                let VanillaParticle {
+                    pos,
+                    vel,
+                    age_secs,
+                    elapsed,
+                    item,
+                    ..
+                } = particle;
+                if let Some(item) = item.as_mut() {
+                    return advance_item_particle(
+                        pos,
+                        vel,
+                        age_secs,
+                        *elapsed,
+                        item,
                         &mut blocks,
                     );
                 }
@@ -5853,7 +5844,6 @@ impl VanillaParticleWorld {
             self.spawn_firework_spark(spawn);
         }
     }
-
     /// Orthonormalized billboard basis `(right, up)` — the exact axes
     /// [`Self::billboard_quads`] expands corners with. GPU-instanced
     /// particle paths scale these per particle instead of materializing
@@ -5885,7 +5875,6 @@ impl VanillaParticleWorld {
         });
         (right, up)
     }
-
     /// Build screen-facing quads in oldest-to-newest spawn order. Degenerate
     /// camera axes use world-space fallbacks; non-finite quads are omitted.
     pub fn billboard_quads(
@@ -5895,7 +5884,6 @@ impl VanillaParticleWorld {
     ) -> Vec<VanillaParticleQuad> {
         self.billboard_quads_with_uvs(camera_right, camera_up, |_, _| [0.0, 0.0, 1.0, 1.0])
     }
-
     /// Expand quads with each particle's age-selected atlas rectangle in
     /// `[u_min, v_min, u_max, v_max]` order.
     pub fn billboard_quads_with_uvs(
@@ -5908,7 +5896,6 @@ impl VanillaParticleWorld {
         self.append_billboard_quads_with_uvs(camera_right, camera_up, uv_rect, &mut quads);
         quads
     }
-
     /// Append textured billboards to a caller's reusable staging buffer.
     pub fn append_billboard_quads_with_uvs(
         &self,
@@ -5940,6 +5927,7 @@ impl VanillaParticleWorld {
                 let [u0, v0, u1, v1] = particle
                     .terrain
                     .and_then(|terrain| terrain.uv_rect())
+                    .or_else(|| particle.item.and_then(|item| item.uv_rect()))
                     .unwrap_or_else(|| {
                         uv_rect(
                             particle.kind.protocol_id().into(),
@@ -5956,7 +5944,6 @@ impl VanillaParticleWorld {
         }
     }
 }
-
 /// `HugeExplosionSeedParticle.tick()`: six `explosion` children per 20 Hz
 /// tick, every axis offset by `(rand - rand) * 4.0`, and the `age / lifetime`
 /// ratio handed over as the child's `xd` spawn argument. The last six spawn on
@@ -5996,19 +5983,16 @@ fn append_emitter_children(
         particle.emitted_ticks += 1;
     }
 }
-
 /// `Particle.MAXIMUM_COLLISION_VELOCITY_SQUARED` (`Mth.square(100.0)`, the
 /// `static {}` of `gcn` in the pinned jar): a move faster than 100 blocks per
 /// tick skips collision entirely instead of tunnelling through a loaded chunk.
 const MAXIMUM_COLLISION_VELOCITY_SQUARED: f64 = 10_000.0;
-
 /// Vanilla `Particle.<init>`'s lifetime draw:
 /// `(int)(4.0F / (random.nextFloat() * 0.9F + 0.1F))`, i.e. `4..=40` ticks.
 fn particle_default_lifetime_ticks(draw: f32) -> u32 {
     let lifetime = (4.0 / (draw.clamp(0.0, 1.0) * 0.9 + 0.1)) as i64;
     lifetime.clamp(1, 40) as u32
 }
-
 /// Advance one firework-family particle on whole 20 Hz ticks and mirror the
 /// recurrence onto the particle's public fields.
 ///
@@ -6045,13 +6029,10 @@ where
         Some(VanillaFireworkState::Flash { flash, mut ticks }) => {
             let want = due.saturating_sub(ticks.integrated);
             for _ in 0..want {
-                // `Particle.tick()`: the age test runs before the increment, so
-                // the overlay renders at ages `0..lifetime` and is removed by
-                // the tick that would push `age` to `lifetime + 1`.
+                ticks.age += 1;
                 if ticks.age >= ticks.lifetime {
                     return false;
                 }
-                ticks.age += 1;
                 ticks.integrated += 1;
             }
             particle.age_secs = ticks.age as f32 / 20.0;
@@ -6065,7 +6046,6 @@ where
         .chain(particle.vel.iter())
         .all(|value| value.is_finite())
 }
-
 /// `gbx$c.tick()V:38-155` — the trail child record.
 fn trail_child_spawn(spark: &VanillaFireworkSpark, ticks: &VanillaParticleTicks) -> FireworkSparkSpawn {
     let mut rng = FireworkRng::new(spark.rng_seed ^ (u64::from(ticks.age) << 32));
@@ -6089,7 +6069,6 @@ fn trail_child_spawn(spark: &VanillaFireworkSpark, ticks: &VanillaParticleTicks)
         initial_age_ticks: lifetime_ticks / 2,
     }
 }
-
 /// Run one `Particle.tick()` per 20 Hz tick `dt_secs` has not covered yet for
 /// a `TerrainParticle`, then mirror the recurrence state onto the particle's
 /// public fields. Returns `false` when the lifetime is spent, which drops the
@@ -6107,7 +6086,10 @@ where
 {
     let due = ((elapsed * 20.0).floor().max(0.0) as u32)
         .saturating_sub(terrain.ticks.integrated);
-    if !terrain.ticks.run_ticks(due, blocks) {
+    if !terrain
+        .ticks
+        .run_ticks_with_speed_up(due, blocks, terrain.speed_up_when_y_blocked)
+    {
         return false;
     }
     *pos = terrain.ticks.pos.map(|value| value as f32);
@@ -6117,19 +6099,47 @@ where
         .chain(vel.iter())
         .all(|value| value.is_finite())
 }
-
-/// `Particle.tick()` (`gcn.a()V`) in its bytecode order: age test, gravity,
-/// the collision-clipped move, friction, then the on-ground `0.7` on X/Z.
-fn terrain_tick<F>(ticks: &mut VanillaParticleTicks, blocks: &mut F) -> bool
+fn advance_item_particle<F>(
+    pos: &mut [f32; 3],
+    vel: &mut [f32; 3],
+    age_secs: &mut f32,
+    elapsed: f64,
+    item: &mut VanillaItemParticle,
+    blocks: &mut F,
+) -> bool
 where
     F: FnMut([f64; 6]) -> Vec<[f64; 6]>,
 {
+    let due = ((elapsed * 20.0).floor().max(0.0) as u32)
+        .saturating_sub(item.ticks.integrated);
+    if !item
+        .ticks
+        .run_ticks_with_speed_up(due, blocks, item.speed_up_when_y_blocked)
+    {
+        return false;
+    }
+    *pos = item.ticks.pos.map(|value| value as f32);
+    *vel = item.ticks.vel.map(|value| value as f32);
+    *age_secs = item.ticks.age as f32 / 20.0;
+    pos.iter()
+        .chain(vel.iter())
+        .all(|value| value.is_finite())
+}
+/// `Particle.tick()` (`gcn.a()V`) in its bytecode order: increment `age`,
+/// remove when `age >= lifetime`, gravity, the collision-clipped move, the
+/// blocked-Y speed-up, friction, then the on-ground `0.7` on X/Z.
+fn particle_tick<F>(ticks: &mut VanillaParticleTicks, blocks: &mut F, speed_up: bool) -> bool
+where
+    F: FnMut([f64; 6]) -> Vec<[f64; 6]>,
+{
+    ticks.age += 1;
     if ticks.age >= ticks.lifetime {
         return false;
     }
-    ticks.age += 1;
     ticks.vel[1] -= 0.04 * f64::from(ticks.gravity);
+    let y_before = ticks.pos[1];
     terrain_move(ticks, blocks);
+    particle_blocked_y_speed_up(&mut ticks.vel, y_before, ticks.pos[1], speed_up);
     let friction = f64::from(ticks.friction);
     for velocity in ticks.vel.iter_mut() {
         *velocity *= friction;
@@ -6141,7 +6151,12 @@ where
     ticks.integrated += 1;
     true
 }
-
+fn terrain_tick<F>(ticks: &mut VanillaParticleTicks, blocks: &mut F) -> bool
+where
+    F: FnMut([f64; 6]) -> Vec<[f64; 6]>,
+{
+    particle_tick(ticks, blocks, false)
+}
 /// `Particle.move(xd, yd, zd)` (`gcn.a(DDD)V`): clip against the block shapes
 /// the sweep touches, latch `onGround`/`stoppedByCollision`, and zero the
 /// horizontal velocity of any axis the clip shortened.
@@ -6188,7 +6203,6 @@ where
         ticks.vel[2] = 0.0;
     }
 }
-
 /// `Entity.collideWithShapes(movement, box, shapes)`: Y first, then the
 /// smaller of |X|/|Z|, then the other one — the order that decides which face
 /// a diagonal move slides along.
@@ -6222,7 +6236,6 @@ fn collide_with_shapes(movement: [f64; 3], bounds: [f64; 6], shapes: &[[f64; 6]]
     }
     [dx, dy, dz]
 }
-
 /// `Shapes.collide(axis, box, shapes, movement)`.
 fn shapes_collide(axis: usize, bounds: [f64; 6], shapes: &[[f64; 6]], movement: f64) -> f64 {
     let mut movement = movement;
@@ -6234,7 +6247,6 @@ fn shapes_collide(axis: usize, bounds: [f64; 6], shapes: &[[f64; 6]], movement: 
     }
     movement
 }
-
 /// `VoxelShape.collide(axis, collisionBox, desiredOffset)` for one box: a
 /// box that does not overlap on the two cross axes clips nothing, and an
 /// overlapping one shortens the move to its face.
@@ -6265,7 +6277,6 @@ fn clip_axis(axis: usize, block: [f64; 6], bounds: [f64; 6], movement: f64) -> f
     }
     movement
 }
-
 fn moved_bounds(bounds: [f64; 6], delta: [f64; 3]) -> [f64; 6] {
     [
         bounds[0] + delta[0],
@@ -6276,7 +6287,6 @@ fn moved_bounds(bounds: [f64; 6], delta: [f64; 3]) -> [f64; 6] {
         bounds[5] + delta[2],
     ]
 }
-
 fn apply_vanilla_motion_overlay(particle: &mut VanillaParticle, t: f32) {
     let spec = particle.kind.spec();
     let phase = particle.motion_phase;
@@ -6323,29 +6333,24 @@ fn apply_vanilla_motion_overlay(particle: &mut VanillaParticle, t: f32) {
         }
     }
 }
-
 fn particle_hash01(mut x: u64) -> f32 {
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     x ^= x >> 31;
     ((x >> 40) as f32) / 16_777_215.0
 }
-
 /// One uniform `0.0..=1.0` draw from `seed` — the deterministic stand-in for
 /// vanilla's shared client `RandomSource.nextFloat()` used by every
 /// packet-driven spawn site. Each logical draw needs its own seed.
 pub fn vanilla_particle_unit(seed: u64) -> f32 {
     particle_hash01(seed)
 }
-
 fn particle_dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
-
 /// SplitMix64 increment, used to derive one independent stream per
 /// packet particle.
 const PARTICLE_GOLDEN: u64 = 0x9e37_79b9_7f4a_7c15;
-
 fn particle_mix(mut state: u64) -> u64 {
     state = state.wrapping_add(PARTICLE_GOLDEN);
     let mut z = state;
@@ -6353,13 +6358,11 @@ fn particle_mix(mut state: u64) -> u64 {
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     z ^ (z >> 31)
 }
-
 /// One uniform draw in `(0, 1]` on a 53-bit mantissa.
 fn particle_unit(state: &mut u64) -> f64 {
     *state = particle_mix(*state);
     ((*state >> 11) as f64 + 0.5) / 9_007_199_254_740_992.0
 }
-
 /// Standard-normal draw `channel` of the stream `seed` — vanilla's
 /// `RandomSource.nextGaussian`, Box–Muller over two SplitMix64 words.
 /// Independent per channel and deterministic per `(seed, channel)`.
@@ -6368,7 +6371,6 @@ fn vanilla_particle_gaussian(seed: u64, channel: u32) -> f32 {
     let radius = (-2.0 * particle_unit(&mut state).ln()).sqrt();
     (radius * (std::f64::consts::TAU * particle_unit(&mut state)).cos()) as f32
 }
-
 fn particle_normalize(v: [f32; 3]) -> Option<[f32; 3]> {
     if !v.iter().all(|c| c.is_finite()) {
         return None;
@@ -6379,11 +6381,9 @@ fn particle_normalize(v: [f32; 3]) -> Option<[f32; 3]> {
     }
     Some(v.map(|c| c / length))
 }
-
 #[cfg(test)]
 mod hanging_sign_tests {
     use super::*;
-
     fn mesh_y_bounds(mesh: &ExtrudedMesh) -> (f32, f32) {
         let mut lo = f32::INFINITY;
         let mut hi = f32::NEG_INFINITY;
@@ -6395,7 +6395,6 @@ mod hanging_sign_tests {
         }
         (lo, hi)
     }
-
     #[test]
     fn hanging_sign_variants_emit_dedicated_board_chains_and_wall_plank() {
         let ceiling_parallel = build_extended_ber_mesh(
