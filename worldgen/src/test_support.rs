@@ -62,6 +62,7 @@ pub fn require_vanilla_data() {
     }
 }
 
+#[cfg(all(test, megu_vanilla_data))]
 fn harness_name() -> String {
     std::thread::current()
         .name()
@@ -69,6 +70,7 @@ fn harness_name() -> String {
         .to_string()
 }
 
+#[cfg(all(test, megu_vanilla_data))]
 fn receipt_path(name: &str) -> std::path::PathBuf {
     let tag: String = name
         .chars()
@@ -77,6 +79,7 @@ fn receipt_path(name: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("megu-wg-receipt-{}-{tag}", std::process::id()))
 }
 
+#[cfg(all(test, megu_vanilla_data))]
 fn is_isolated_child() -> bool {
     let name = harness_name();
     if std::env::var("MEGU_TEST_CHILD").as_deref() != Ok(name.as_str()) {
@@ -88,6 +91,7 @@ fn is_isolated_child() -> bool {
     true
 }
 
+#[cfg(all(test, megu_vanilla_data))]
 pub fn isolated_world_test() -> bool {
     ensure_repo_root_cwd();
     if is_isolated_child() {

@@ -32612,46 +32612,9 @@ fn pre_edit_light_chunk(
     });
     for sy in (min_y..max_y).step_by(16) {
         if let Some(section) = stored_section(dim, cx, cz, sy) {
-            match &section.states {
-                SectionPalette::Single(st) => {
-                    // Vanilla-uniform section: one `light_properties` call, no
-                    // 4096-cell scan at all.
-                    input.push_uniform(cached(reg, props, *st));
-                }
-                SectionPalette::Indirect {
-                    bits,
-                    entries,
-                    words,
-                } => {
-                    // Map the palette once. When every entry agrees the section
-                    // is uniform whatever the indices say, so the cells are
-                    // never unpacked; otherwise the indices expand straight into
-                    // a dense plane.
-                    let mut pal_lb = [LightBlock::new(0, 0); 256];
-                    for (slot, &st) in pal_lb.iter_mut().zip(entries.iter()) {
-                        *slot = cached(reg, props, st);
-                    }
-                    let first = pal_lb[0];
-                    if pal_lb.iter().take(entries.len()).all(|&lb| lb == first) {
-                        input.push_uniform(first);
-                    } else {
-                        let mut indices = [0u16; SECTION_CELLS];
-                        megu_core::bits::unpack_to_u16(words, *bits, SECTION_CELLS, &mut indices);
-                        let mut cells = Box::new([first; SECTION_CELLS]);
-                        for (cell, &idx) in cells.iter_mut().zip(indices.iter()) {
-                            *cell = pal_lb[idx as usize];
-                        }
-                        input.push_dense(cells);
-                    }
-                }
-                SectionPalette::Direct { .. } => {
-                    // No local palette: decode the 15-bit cells into the stack
-                    // rows, then let `push_states` resolve each run of equal
-                    // states through the cache.
-                    let mut rows = [0u32; SECTION_CELLS];
-                    section.unpack_into(&mut rows);
-                    input.push_states(&rows, |state| cached(reg, props, state));
-                }
+            match section.map_cells(|st| cached(reg, props, st)) {
+                MappedSection::Uniform(lb) => input.push_uniform(lb),
+                MappedSection::Dense(cells) => input.push_dense(cells),
             }
         } else if let Some(heights) = &flat_heights {
             let mut rows = [0u32; SECTION_CELLS];

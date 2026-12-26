@@ -842,51 +842,6 @@ fn anvil_heightmaps(dim: DimId, sections: &[AnvilSection]) -> Option<AnvilNbt> {
     .map(anvil_from_core_nbt)
 }
 
-/// Encode a decoded chunk to the 1.21.1 root compound: `DataVersion`,
-/// `xPos`/`zPos`/`yPos`, `Status`, `sections`, `block_entities`, `Heightmaps` —
-/// plus every preserved root entry this chunk's source record carried
-/// (`structures`, `neoforge:attachments`, `ForgeData`, `fabric:attachments`,
-/// `entities`, `block_ticks`, ...). Preserved entries never overwrite a key
-/// the codec emits itself, and the heightmaps this pass computes replace the
-/// source chunk's preserved ones.
-fn anvil_chunk_to_nbt(dim: DimId, chunk: &AnvilChunk, y_pos: i32) -> AnvilNbt {
-    let sections: Vec<AnvilNbt> = chunk.sections.iter().map(anvil_section_to_nbt).collect();
-    let mut root = anvil_obj(&[
-        ("DataVersion", AnvilNbt::Int(chunk.data_version)),
-        ("xPos", AnvilNbt::Int(chunk.cx)),
-        ("zPos", AnvilNbt::Int(chunk.cz)),
-        ("yPos", AnvilNbt::Int(y_pos)),
-        (
-            "Status",
-            anvil_s(if chunk.status.is_empty() {
-                "minecraft:full"
-            } else {
-                &chunk.status
-            }),
-        ),
-        ("sections", anvil_list(sections)),
-        ("block_entities", anvil_list(chunk.block_entities.clone())),
-    ]);
-    if let AnvilNbt::Compound(fields) = &mut root {
-        let preserved = anvil_lock(anvil_chunk_preserved())
-            .get(&(dim, chunk.cx, chunk.cz))
-            .cloned();
-        if let Some(extras) = preserved {
-            for (key, value) in extras {
-                fields.entry(key).or_insert(value);
-            }
-        }
-        // Over the preserved copy, deliberately: the source chunk's arrays
-        // describe its blocks, and the sections above are the ones being written
-        // now. Keeping the stale pair is what let a save report the pre-edit
-        // skyline to vanilla's own light, weather and spawn checks.
-        if let Some(heightmaps) = anvil_heightmaps(dim, &chunk.sections) {
-            anvil_put(fields, "Heightmaps", heightmaps);
-        }
-    }
-    root
-}
-
 /// A decoded chunk's blocks as `world()` overlay cells for `dim`. Cells outside
 /// the dimension's y window (a corrupt or foreign section list) are skipped.
 fn anvil_chunk_edits(chunk: &AnvilChunk, dim: DimId) -> HashMap<u32, u32> {
@@ -1295,9 +1250,11 @@ fn anvil_level_dat_from_state(level_name: &str, data_version: i32) -> AnvilLevel
         dimensions,
         preserved,
     };
-    AnvilLevelDat::from_core(
+    let mut level = AnvilLevelDat::from_core(
         megu_state_store::anvil_codecs::level::anvil_level_data_from_state(&input),
-    )
+    );
+    anvil_attach_level_parity(&mut level);
+    level
 }
 
 fn anvil_level_times(level: &AnvilLevelDat) -> (u64, u64) {
@@ -1387,6 +1344,7 @@ fn anvil_apply_level_dat(level: &AnvilLevelDat) {
     if !rules.is_empty() {
         anvil_apply_gamerules(&rules);
     }
+    anvil_apply_level_parity(level);
 }
 
 // ---------- world import / export ----------
@@ -1504,6 +1462,7 @@ fn anvil_import_region_dir(
             match anvil_chunk_from_nbt(&record.nbt, slot) {
                 Ok(chunk) => {
                     anvil_remember_chunk(dim, &chunk, &record.nbt);
+                    anvil_restore_chunk_scheduled_ticks(dim, chunk.cx, chunk.cz, &record.nbt);
                     *report
                         .data_version_counts
                         .entry(chunk.data_version)
@@ -1791,11 +1750,12 @@ fn anvil_write_saved_data(
     out_root: &std::path::Path,
     options: &AnvilExportOptions,
 ) -> Result<usize, String> {
-    megu_state_store::anvil_codecs::saved_data::anvil_write_saved_data_core(
+    let written = megu_state_store::anvil_codecs::saved_data::anvil_write_saved_data_core(
         out_root,
         options.target_data_version,
         options.saved_data_limits,
-    )
+    )?;
+    Ok(written + anvil_write_raids_dat(out_root, options.target_data_version)?)
 }
 
 // ---------- `data/scoreboard.dat` (`ScoreboardSaveData`) ----------
@@ -2557,6 +2517,7 @@ fn apply_anvil_import(report: &AnvilImportReport) {
             saved.insert(dimension.clone(), lane.clone());
         }
     }
+    anvil_ingest_imported_raids();
     // Entity regions: the verbatim compound per UUID, so the export pass can write
     // `entities/*.mca` back instead of dropping every mob the world carried. The
     // raw tag is what keeps mob-specific and modded keys the `EntityPersistRecord`
@@ -2565,6 +2526,9 @@ fn apply_anvil_import(report: &AnvilImportReport) {
         let mut entities = anvil_lock(anvil_entities());
         entities.clear();
         for (dim, record, tag) in &report.entities {
+            if anvil_restore_live_entity(*dim, tag) {
+                continue;
+            }
             if entities.len() >= ANVIL_MAX_ENTITY_RECORDS {
                 break;
             }
@@ -3013,56 +2977,6 @@ fn anvil_live_entity_tag(mob: &Mob) -> Option<AnvilNbt> {
         ("Fire", AnvilNbt::Short(short(fire))),
         ("Air", AnvilNbt::Short(short(air))),
     ]))
-}
-
-/// Every entity compound a save has to write: the imported records gameplay has
-/// not retired, plus the live mobs, which win on a shared UUID because the runtime
-/// owns that entity now. Each store is copied out under its own guard, released
-/// before the next is taken, so no two global locks are ever held at the same time.
-fn anvil_export_entities() -> Vec<(DimId, AnvilNbt)> {
-    let live = mobs().lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let imported: std::collections::BTreeMap<(DimId, [u8; 16]), AnvilNbt> =
-        anvil_lock(anvil_entities())
-            .iter()
-            .map(|(&(dim, uuid), tag)| ((dim, uuid), tag.clone()))
-            .collect();
-    // Every live mob whose UUID the import recorded was spawned from that record,
-    // so the ledger learns it here even when no spawn path reported it.
-    {
-        let mut spawns = anvil_lock(anvil_entity_spawns());
-        for mob in &live {
-            if imported.contains_key(&(mob.dim, mob.uuid))
-                && spawns.len() < ANVIL_MAX_ENTITY_SPAWNS
-            {
-                spawns.insert((mob.dim, mob.uuid));
-            }
-        }
-    }
-    let tombstones = anvil_lock(anvil_entity_tombstones()).clone();
-    let spawns = anvil_lock(anvil_entity_spawns()).clone();
-    let alive: HashSet<(DimId, [u8; 16])> = live.iter().map(|mob| (mob.dim, mob.uuid)).collect();
-    // A record is written unless gameplay retired its entity: either a death was
-    // reported for it, or it was spawned into `mobs()` and is gone from there now.
-    // A record that was never spawned has no liveness evidence either way — an
-    // unloaded passive mob, or an entity type this build does not simulate — and is
-    // preserved, which is what keeps an import -> export cycle from emptying the
-    // world's passive population.
-    let mut by_id: std::collections::BTreeMap<(DimId, [u8; 16]), AnvilNbt> = imported
-        .into_iter()
-        .filter(|((dim, uuid), _)| {
-            !tombstones.contains(uuid)
-                && !(spawns.contains(&(*dim, *uuid)) && !alive.contains(&(*dim, *uuid)))
-        })
-        .collect();
-    for mob in live {
-        if let Some(tag) = anvil_live_entity_tag(mob.as_ref()) {
-            by_id.insert((mob.dim, mob.uuid), tag);
-        }
-    }
-    by_id
-        .into_iter()
-        .map(|((dim, _), tag)| (dim, tag))
-        .collect()
 }
 
 /// Write the `entities/` tree for a world directory: one `r.<rx>.<rz>.mca` per
@@ -4446,6 +4360,11 @@ fn playerdata_from_nbt(tag: &AnvilNbt) -> Result<PlayerSave, String> {
         .map(playerdata_slots_from_vanilla)
         .unwrap_or_default();
     let ender_chest = playerdata_items(tag, "EnderItems")?.unwrap_or_default();
+    if let Some(AnvilNbt::IntArray(values)) = tag.get("UUID") {
+        if let Some(uuid) = uuid_from_int_array(values) {
+            anvil_apply_playerdata_nbt_extensions(&uuid, tag);
+        }
+    }
     Ok(PlayerSave {
         position: (dim, pos[0], pos[1], pos[2], rotation[0], rotation[1]),
         inventory,
@@ -4657,6 +4576,7 @@ fn playerdata_nbt_root(uuid: &[u8; 16], save: &PlayerSave) -> AnvilNbt {
                 map.entry(key).or_insert(value);
             }
         }
+        anvil_attach_playerdata_extensions(uuid, map);
     }
     root
 }
@@ -4805,6 +4725,7 @@ fn playerdata_read_generation(path: &std::path::Path) -> Result<AnvilPlayerdataR
 /// exactly the state a crash between the two renames leaves behind, and unlike
 /// `level.dat_old` this file is the only copy of that player.
 fn load_all_playerdata_dat(world_dir: &std::path::Path) -> Result<usize, String> {
+    anvil_lock(recipe_books()).clear();
     let candidates = megu_state_store::anvil_codecs::misc::playerdata_candidates(world_dir)?;
     let mut loaded = 0;
     for (uuid, live_path, backup_path) in candidates {
@@ -4841,6 +4762,7 @@ fn load_all_playerdata_dat(world_dir: &std::path::Path) -> Result<usize, String>
         if recorded.is_some_and(|recorded| recorded != uuid) {
             eprintln!("[spine] {name}: NBT UUID does not match file name; keeping the file name");
         }
+        anvil_apply_playerdata_extensions(&uuid, &extras);
         {
             let mut preserved = anvil_lock(anvil_playerdata_preserved());
             if extras.is_empty() {
@@ -4894,6 +4816,7 @@ fn live_anvil_load_dir(dir: &std::path::Path) -> Result<AnvilLoadSummary, String
     };
     apply_anvil_import(&report);
     summary.players_loaded = load_all_playerdata_dat(dir)?;
+    anvil_load_player_aux_json(dir)?;
     Ok(summary)
 }
 
@@ -4905,6 +4828,8 @@ fn live_anvil_load_dir(dir: &std::path::Path) -> Result<AnvilLoadSummary, String
 /// block-entity snapshot an incremental flush writes, so a materialized chest,
 /// furnace or brewing stand reaches disk here instead of living only in memory.
 fn live_anvil_save_dir(dir: &std::path::Path) -> Result<AnvilSaveSummary, String> {
+    let trace_started = std::time::Instant::now();
+    anvil_drain_generation_effects();
     let mut summary = AnvilSaveSummary::default();
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let level_name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("world");
@@ -4955,10 +4880,20 @@ fn live_anvil_save_dir(dir: &std::path::Path) -> Result<AnvilSaveSummary, String
     // anything: an objective added or removed since the import has to reach disk,
     // and the generic lane above is told to leave the document alone.
     anvil_write_scoreboard_dat(dir)?;
+    anvil_write_player_aux_json(dir, ANVIL_DATA_VERSION)?;
     // A merged full save persists everything the incremental queue tracked:
     // the queued entries are durable now, so the queue starts the next tick
     // empty rather than re-checking what was just written.
     anvil_lock(anvil_incremental_saves()).drain_pending();
+    if anvil_save_trace_enabled() {
+        eprintln!(
+            "[anvil] saved dir={} regions={} players={} ms={}",
+            dir.display(),
+            summary.region_files,
+            summary.players_written,
+            trace_started.elapsed().as_millis()
+        );
+    }
     Ok(summary)
 }
 
@@ -11937,3 +11872,4 @@ mod anvil_window_drain_tests {
         assert_eq!(rel_boundary, rel_single);
     }
 }
+include!("anvil_parity_gaps.rs");

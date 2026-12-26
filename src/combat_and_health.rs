@@ -10299,15 +10299,15 @@ fn attrs() -> &'static Mutex<HashMap<String, HashMap<String, f64>>> {
     static R: OnceLock<Mutex<HashMap<String, HashMap<String, f64>>>> = OnceLock::new();
     R.get_or_init(|| Mutex::new(HashMap::new()))
 }
-/// One vanilla attribute registry row: `(defaultValue, minValue, maxValue)`
-/// exactly as the shared `megu_core::attributes::ATTRIBUTE_SPECS` rows carry them.
+/// Vanilla registry row as the `megu_core::attributes` table carries it.
+#[cfg(all(test, megu_vanilla_data))]
 #[derive(Clone, Copy)]
 struct VanillaAttrSpec {
     default: f64,
     min: f64,
     max: f64,
 }
-
+#[cfg(all(test, megu_vanilla_data))]
 fn vanilla_attr_spec(name: &str) -> Option<VanillaAttrSpec> {
     megu_core::attributes::attribute_spec_by_id(name).map(|spec| VanillaAttrSpec {
         default: spec.default_value,
@@ -10621,8 +10621,8 @@ fn attr_instance_default(key: &str, name: &str) -> f64 {
                 }
             }
         }
-        if let Some(spec) = vanilla_attr_spec(name) {
-            return spec.default;
+        if let Some(spec) = megu_core::attributes::attribute_spec_by_id(name) {
+            return spec.default_value;
         }
     }
     attr_default(name)

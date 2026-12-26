@@ -1434,6 +1434,7 @@ static WORLD_BLOCK_ENTITY_REGISTRY: std::sync::OnceLock<WorldBlockEntityRegistry
     std::sync::OnceLock::new();
 
 fn world_block_entity_registry() -> &'static WorldBlockEntityRegistry {
+    let _ = unified_block_entities();
     WORLD_BLOCK_ENTITY_REGISTRY.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
@@ -2015,3 +2016,5 @@ mod p5e_parity_block_entity_tests {
         assert!(BeehiveState::from_nbt(&bad).is_none());
     }
 }
+
+include!("block_entity_store.rs");

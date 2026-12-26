@@ -4,20 +4,22 @@
 
 use std::collections::{BTreeMap, BTreeSet, BTreeSet as RsBTreeSet, VecDeque};
 
+#[cfg(all(test, megu_vanilla_data))]
+use crate::analog::rs_neighbor_signal;
 use crate::analog::{
-    rs_comparator_signal, rs_neighbor_signal, rs_push_block_of, rs_push_block_of_state,
-    rs_tripwire_line, rs_tripwire_result, rs_wire_inputs, RsAnalogSource, RsMovingPiston,
-    RsMovingPistonBe, RsPistonPlan, RsPistonRetract, RsPushBlock, RsTripwireCell,
-    RsTripwireResult, RsTripwireWireResult,
+    rs_comparator_signal, rs_push_block_of, rs_push_block_of_state, rs_tripwire_line,
+    rs_tripwire_result, rs_wire_inputs, RsAnalogSource, RsMovingPiston, RsMovingPistonBe,
+    RsPistonPlan, RsPistonRetract, RsPushBlock, RsTripwireCell, RsTripwireResult,
+    RsTripwireWireResult,
 };
 use crate::block_registry::{block_behaviour_facts, BReg, Support};
 use crate::engine::{
     rs_notify_block_update, rs_run_tick, rs_settle_wires, rs_update_device, RedstoneUpdates,
     RsTickPriority, RsTorchHistory,
 };
-use crate::types::{
-    ComparatorBlock, RedStoneWireBlock, RedstoneWorld, RsBlock, RsDir, RsPos, RsSculkVibration,
-};
+#[cfg(all(test, megu_vanilla_data))]
+use crate::types::RedStoneWireBlock;
+use crate::types::{ComparatorBlock, RedstoneWorld, RsBlock, RsDir, RsPos, RsSculkVibration};
 use crate::world_model::{
     moving_piston_landing, moving_piston_state, piston_base_state, piston_head_state,
     rs_block_from_state, rs_tripwire_cell_from_state, state_from_rs_block,

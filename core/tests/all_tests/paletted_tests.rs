@@ -8,7 +8,7 @@
 //! VarInt word count, big-endian non-straddling words), never from the
 //! implementation's own helpers.
 
-use megu_core::paletted::{is_air_state, PalettedSection, SectionLightClass};
+use megu_core::paletted::{is_air_state, MappedSection, PalettedSection, SectionLightClass};
 
 const CELLS: usize = 4096;
 
@@ -324,4 +324,95 @@ fn approx_bytes_grows_with_the_representation() {
     );
     assert!(indirect.approx_bytes() > single.approx_bytes());
     assert!(direct.approx_bytes() > indirect.approx_bytes());
+}
+
+#[test]
+fn map_cells_maps_single_without_opening_any_cells() {
+    let section = PalettedSection::single(5, false, false);
+    let mut calls = 0;
+    let mapped = section.map_cells(|state| {
+        calls += 1;
+        state + 1
+    });
+    assert_eq!(mapped, MappedSection::Uniform(6));
+    assert_eq!(calls, 1);
+}
+
+#[test]
+fn map_cells_indirect_collapses_when_every_palette_entry_agrees() {
+    // Build an Indirect section whose palette holds a stale entry but whose
+    // 4096 cells are all uniform: map_cells must answer Uniform without
+    // unpacking the indices.
+    let mut section = PalettedSection::single(5, false, false);
+    section.set(0, 7, &never, &never);
+    section.set(0, 5, &never, &never);
+    assert_eq!(section.palette_bits(), 4);
+    assert_eq!(section.uniform_state(), None);
+    let mut calls = 0;
+    let mapped = section.map_cells(|state| {
+        calls += 1;
+        if state == 7 {
+            5
+        } else {
+            state
+        }
+    });
+    assert_eq!(mapped, MappedSection::Uniform(5));
+    assert_eq!(calls, 2, "only palette entries are mapped, not 4096 cells");
+}
+
+#[test]
+fn map_cells_indirect_expands_mixed_cells_into_a_dense_plane() {
+    let cells: [u32; CELLS] = std::array::from_fn(|i| if i % 2 == 0 { 5 } else { 7 });
+    let section = pack(&cells);
+    assert_eq!(section.palette_bits(), 4);
+    let mut calls = 0;
+    let mapped = section.map_cells(|state| {
+        calls += 1;
+        state == 7
+    });
+    assert_eq!(calls, 2);
+    let MappedSection::Dense(mapped_cells) = mapped else {
+        panic!("a mixed indirect section must stay dense");
+    };
+    for (i, &mapped) in mapped_cells.iter().enumerate() {
+        assert_eq!(mapped, i % 2 == 1, "cell {i}");
+    }
+}
+
+#[test]
+fn map_cells_direct_expands_mixed_cells_and_collapses_uniform_results() {
+    let cells = mixed(257);
+    let section = pack(&cells);
+    assert_eq!(section.palette_bits(), 15);
+
+    let mapped = section.map_cells(|state| state % 2 == 0);
+    let MappedSection::Dense(mapped_cells) = mapped else {
+        panic!("a mixed direct section must stay dense");
+    };
+    for (i, &mapped) in mapped_cells.iter().enumerate() {
+        assert_eq!(mapped, cells[i] % 2 == 0, "cell {i}");
+    }
+
+    // Every cell in `mixed(257)` is `((i * 7) % 257) * 3`, a multiple of 3, so
+    // a mapping that collapses them must return the compact uniform form.
+    let collapsed = section.map_cells(|state| state % 3);
+    assert_eq!(collapsed, MappedSection::Uniform(0));
+}
+
+#[test]
+fn block_states_wire_len_matches_written_bytes_for_each_palette_form() {
+    let sections = [
+        PalettedSection::single(12_958, false, false),
+        pack(&mixed(17)),
+        pack(&mixed(257)),
+    ];
+    for section in &sections {
+        let mut wire = Vec::new();
+        section.write_block_states_wire(&mut wire);
+        assert_eq!(section.block_states_wire_len(), wire.len());
+    }
+    assert_eq!(sections[0].block_states_wire_len(), 4);
+    assert_eq!(sections[1].palette_bits(), 5);
+    assert_eq!(sections[2].palette_bits(), 15);
 }

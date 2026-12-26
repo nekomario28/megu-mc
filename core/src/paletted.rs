@@ -15,8 +15,8 @@
 //! * The representation and every accessor: [`PalettedSection::pack`],
 //!   [`PalettedSection::single`], `get`, `set`, `non_air`, `has_hidden`,
 //!   `light_class`, `is_uniform`, `uniform_state`, `is_clean_wire`,
-//!   `any_palette_entry`, `unpack_into`, `copy_y_slice`, `palette_bits` and
-//!   `approx_bytes`.
+//!   `any_palette_entry`, `unpack_into`, `copy_y_slice`, `palette_bits`,
+//!   `approx_bytes`, `map_cells` and `block_states_wire_len`.
 //! * The block-state container encoder
 //!   [`PalettedSection::write_block_states_wire`]: the exact bytes protocol 767
 //!   carries for a section after its non-air count.
@@ -33,9 +33,10 @@
 //!   `core/tests/paletted_tests.rs`; the checked wire decoder keeps its
 //!   malformed-input tests in `client-kernel/tests/kernel.rs`.
 //!
-//! At this revision the server's `src/paletted.rs` still carries its own copy of
-//! the moved code; that lane migrates onto this module, at which point
-//! `write_wire` and the bench move here as well and the server copy disappears.
+//! The server's `src/paletted.rs` now re-exports [`PalettedSection`],
+//! [`SectionLightClass`], [`MappedSection`] and [`is_air_state`] from this
+//! module; its remaining server-side pieces are the `write_wire` extension
+//! trait (which appends the 64-cell biome palette) and `run_paletted_bench`.
 //!
 //! # Caller-supplied facts
 //!
@@ -83,6 +84,14 @@ pub enum SectionLightClass {
     Empty,
     Opaque,
     Mixed,
+}
+
+/// Result of mapping every cell of a [`PalettedSection`] through a function,
+/// keeping the compact uniform/dense distinction for the caller.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MappedSection<T> {
+    Uniform(T),
+    Dense(Box<[T; 4096]>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -604,6 +613,66 @@ impl PalettedSection {
         }
     }
 
+    /// Map every cell's block state through `map` while preserving the
+    /// section's compact shape.
+    ///
+    /// `Single` maps its one state; `Indirect` maps each palette entry once and
+    /// does not unpack when every entry collapses to the same value; `Direct`
+    /// unpacks the 15-bit cells and maps each run of equal states once. A
+    /// result where every cell agrees comes back as `Uniform`, otherwise the
+    /// dense mapped cells come back in `Dense`.
+    pub fn map_cells<T: Copy + PartialEq>(
+        &self,
+        mut map: impl FnMut(u32) -> T,
+    ) -> MappedSection<T> {
+        match &self.states {
+            SectionPalette::Single(st) => MappedSection::Uniform(map(*st)),
+            SectionPalette::Indirect {
+                bits,
+                entries,
+                words,
+            } => {
+                let first = map(entries[0]);
+                let mut pal = [first; 256];
+                for i in 1..entries.len() {
+                    pal[i] = map(entries[i]);
+                }
+                if pal[..entries.len()].iter().all(|&v| v == first) {
+                    return MappedSection::Uniform(first);
+                }
+                let mut indices = [0u16; 4096];
+                crate::bits::unpack_to_u16(words, *bits, 4096, &mut indices);
+                let mut cells = Box::new([first; 4096]);
+                for (cell, &idx) in cells.iter_mut().zip(indices.iter()) {
+                    *cell = pal[idx as usize];
+                }
+                MappedSection::Dense(cells)
+            }
+            SectionPalette::Direct { .. } => {
+                let mut rows = [0u32; 4096];
+                self.unpack_into(&mut rows);
+                let first = map(rows[0]);
+                let mut cells = Box::new([first; 4096]);
+                let mut all_same = true;
+                let mut prev_state = rows[0];
+                let mut prev_value = first;
+                for (cell, &st) in cells.iter_mut().zip(rows.iter()).skip(1) {
+                    if st != prev_state {
+                        prev_state = st;
+                        prev_value = map(st);
+                    }
+                    all_same &= prev_value == first;
+                    *cell = prev_value;
+                }
+                if all_same {
+                    MappedSection::Uniform(first)
+                } else {
+                    MappedSection::Dense(cells)
+                }
+            }
+        }
+    }
+
     /// Copy `ly_count` contiguous y-rows (`[ly0, ly0 + ly_count)`) into `dst`, whose
     /// length must be at least `ly_count * 256`. This is the `install_band_rows` shape:
     /// it copies only the rows a band overlaps, and a uniform section is a single
@@ -695,7 +764,7 @@ impl PalettedSection {
 
     /// Exact byte count `write_block_states_wire` appends. Used only to size a
     /// single `reserve` — capacity sizing, never output bytes.
-    fn block_states_wire_len(&self) -> usize {
+    pub fn block_states_wire_len(&self) -> usize {
         match &self.states {
             SectionPalette::Single(st) => 1 + varint_len_u64(*st as u64) + 1,
             SectionPalette::Indirect { entries, words, .. } => {

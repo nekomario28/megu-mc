@@ -5445,8 +5445,7 @@ mod d2_d3_pack_layer_tests {
 // (`feature`, `structure_template`) reach them through `crate::block_registry`.
 pub(crate) use crate::block_registry::{
     behaviour_fact_key, behaviour_number, behaviour_text, block_behaviour_facts, leak_str,
-    versioned_facts_path, BlockBehaviourFact, ItemBehaviourFact, PlacementFacing, StewEffect,
-    WalkPathLand,
+    versioned_facts_path, ItemBehaviourFact, PlacementFacing, StewEffect, WalkPathLand,
 };
 
 /// Test hook: `true` when the pinned artifact loaded, `false` (with one line naming the
