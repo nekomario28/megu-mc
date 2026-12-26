@@ -52,7 +52,35 @@ impl GpuRenderer {
             } else {
                 self.light_night_vision
             },
+            water_vision: self.fog_modifiers.0,
+            closer_water_fog: self.fog_modifiers.1,
+            is_spectator: self.fog_modifiers.2,
+            fire_resistance: self.fog_modifiers.3,
+            darkness_active: self.fog_modifiers.4,
+            boss_world_fog: self.fog_modifiers.5,
         })
+    }
+
+    /// Live `FogRenderer` medium modifiers: underwater vision clarity (`0..=1`),
+    /// `#minecraft:has_closer_water_fog` swamp biome flag, spectator bypass,
+    /// lava Fire Resistance lift, active Darkness effect, and boss world fog.
+    pub fn set_fog_modifiers(
+        &mut self,
+        water_vision: f32,
+        closer_water_fog: bool,
+        is_spectator: bool,
+        fire_resistance: bool,
+        darkness_active: bool,
+        boss_world_fog: bool,
+    ) {
+        self.fog_modifiers = (
+            if water_vision.is_finite() { water_vision.clamp(0.0, 1.0) } else { 1.0 },
+            closer_water_fog,
+            is_spectator,
+            fire_resistance,
+            darkness_active,
+            boss_world_fog,
+        );
     }
 
     /// `ClientLevelData.isFlat` — flat worlds lift the void darkening's

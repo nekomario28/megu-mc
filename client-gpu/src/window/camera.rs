@@ -241,6 +241,17 @@ pub struct HurtTilt {
     pub pitch_deg: f32,
 }
 
+/// Vanilla `GameRenderer.bobHurt` death-time Z roll:
+/// `Axis.ZP.rotationDegrees(40.0 - 8000.0 / (d + 200.0))` with `d =
+/// min(deathTime, 20.0)`, converted to the camera's view-axis radians.
+pub(in crate::window) fn vanilla_death_roll_rad(death_ticks: f32) -> f32 {
+    if !death_ticks.is_finite() || death_ticks <= 0.0 {
+        return 0.0;
+    }
+    let d = death_ticks.min(DEATH_FOV_MAX_TICKS);
+    (40.0 - 8000.0 / (d + 200.0)).to_radians()
+}
+
 /// Vanilla `GameRenderer.bobHurt` for the local player: the hurt pose is
 /// `Y(-hurtYaw) · Z(-tilt) · Y(hurtYaw)` with `tilt = sin(f⁴ · π) · 14°`
 /// over the 10-tick hurt animation and `f = hurtTime / hurtDuration`.
@@ -289,6 +300,7 @@ impl RightClickDelay {
     }
 
     /// Releasing the button clears the gate so the next press fires at once.
+    #[cfg(test)]
     pub(in crate::window) fn on_release(&mut self) {
         self.remaining_ticks = 0;
     }
@@ -623,8 +635,10 @@ impl CameraController {
                 self.fov_inputs.submerged,
                 self.fov_inputs.fov_effect_scale,
             );
+        // `death_ticks` is the continuous `deathTime + partialTick` clock, so
+        // adding `partial` again would double-count the partial tick.
         let death_divisor = if self.fov_inputs.death_ticks > 0.0 {
-            vanilla_death_fov_divisor(self.fov_inputs.death_ticks + partial)
+            vanilla_death_fov_divisor(self.fov_inputs.death_ticks)
         } else {
             1.0
         };
@@ -1117,7 +1131,8 @@ impl GpuApp {
         let aspect = self.active.as_ref().map_or(16.0 / 9.0, |active| {
             active.size.width.max(1) as f32 / active.size.height.max(1) as f32
         });
-        inputs.submerged = fov_row_submerged(live.camera_fluid_kind(&self.camera, aspect));
+        let view_camera = self.session_view_camera();
+        inputs.submerged = fov_row_submerged(live.camera_fluid_kind(&view_camera, aspect));
         if live.is_dead() {
             // A dead player holds no item and cannot fly, so every
             // `getFieldOfViewModifier` row is neutral; the death zoom above
@@ -1149,23 +1164,31 @@ impl GpuApp {
         let Some(live) = self.live.as_ref() else {
             return HurtTilt::default();
         };
-        let Some(hurt) = live.local_hurt_animation() else {
-            return HurtTilt::default();
+        let death_roll = if live.is_dead() {
+            vanilla_death_roll_rad(self.death_ticks())
+        } else {
+            0.0
         };
-        compute_hurt_tilt(
-            hurt.progress(),
-            // `hurt_animation` carries the vanilla (server) yaw while the
-            // window camera runs the protocol-767 pose yaw.
-            (self.camera.yaw_deg - 180.0).rem_euclid(360.0),
-            hurt.yaw_deg,
-            // `Options.damageTiltStrength`: vanilla's accessibility slider
-            // scales `GameRenderer.bobHurt`'s 14° peak, and `0.0` is the
-            // vanilla "no screen tilt" setting.
-            vanilla_unit_option(
-                self.ui.settings.vanilla.damage_tilt_strength,
-                DEFAULT_DAMAGE_TILT_STRENGTH,
-            ),
-        )
+        let hurt = live.local_hurt_animation().map_or(HurtTilt::default(), |hurt| {
+            compute_hurt_tilt(
+                hurt.progress(),
+                // `hurt_animation` carries the vanilla (server) yaw while the
+                // window camera runs the protocol-767 pose yaw.
+                (self.camera.yaw_deg - 180.0).rem_euclid(360.0),
+                hurt.yaw_deg,
+                // `Options.damageTiltStrength`: vanilla's accessibility slider
+                // scales `GameRenderer.bobHurt`'s 14° peak, and `0.0` is the
+                // vanilla "no screen tilt" setting.
+                vanilla_unit_option(
+                    self.ui.settings.vanilla.damage_tilt_strength,
+                    DEFAULT_DAMAGE_TILT_STRENGTH,
+                ),
+            )
+        });
+        HurtTilt {
+            roll_rad: hurt.roll_rad + death_roll,
+            pitch_deg: hurt.pitch_deg,
+        }
     }
 }
 

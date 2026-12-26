@@ -200,6 +200,18 @@ pub struct VanillaAtmosphereInput {
     /// gated on `!hasEffect(DARKNESS)` by the caller. `0.0` (the default)
     /// leaves the fog colour exactly where `setupColor` left it.
     pub night_vision_scale: f32,
+    /// `LocalPlayer.getWaterVision()` for underwater fog range/colour.
+    pub water_vision: f32,
+    /// `BiomeTags.HAS_CLOSER_WATER_FOG` at the camera (`swamp` and kin).
+    pub closer_water_fog: bool,
+    /// `Player.isSpectator()` — widens lava/powder-snow fog.
+    pub is_spectator: bool,
+    /// `Player.hasEffect(FIRE_RESISTANCE)` — lava fog end `5.0`.
+    pub fire_resistance: bool,
+    /// `Player.hasEffect(DARKNESS)` — suppresses the Night Vision fog lift.
+    pub darkness_active: bool,
+    /// Boss-bar fog/darken-sky flag — promotes ordinary air to thick fog.
+    pub boss_world_fog: bool,
 }
 
 impl Default for VanillaAtmosphereInput {
@@ -225,6 +237,12 @@ impl Default for VanillaAtmosphereInput {
             biome_water_fog_rgb: megu_kernel::VANILLA_PLAINS_WATER_FOG_RGB,
             camera_forward: [0.0; 3],
             night_vision_scale: 0.0,
+            water_vision: 1.0,
+            closer_water_fog: false,
+            is_spectator: false,
+            fire_resistance: false,
+            darkness_active: false,
+            boss_world_fog: false,
         }
     }
 }
@@ -286,15 +304,8 @@ pub struct VanillaSkyState {
 }
 
 /// Vanilla `FogRenderer.setupFog` distances for a dimension and fog override.
-///
-/// The distances themselves live in
-/// [`megu_kernel::entity_interp::vanilla_fog_distances`]; this maps the
-/// renderer's dimension/override vocabulary onto that model so the sky
-/// resolver and the kernel cannot disagree. `water_vision` is `1.0` here
-/// because the biome-derived vision scale is a live-player input.
-/// `darkness_blend_factor` is
-/// `MobEffectInstance.getBlendFactor(entity, partialTick)` — `ger$b`'s lerp
-/// delta for the `15.0`-block darkness end.
+/// `darkness_blend_factor` is `MobEffectInstance.getBlendFactor(entity,
+/// partialTick)` — `ger$b`'s lerp delta for the `15.0`-block darkness end.
 pub fn vanilla_fog_distances(
     dimension: VanillaDimension,
     fog_override: VanillaFogOverride,
@@ -303,7 +314,7 @@ pub fn vanilla_fog_distances(
 ) -> (f32, f32) {
     use megu_kernel::entity_interp::vanilla_fog_distances as distances;
 
-    let kind = vanilla_fog_kind(dimension, fog_override, darkness_blend_factor);
+    let kind = default_fog_kind(dimension, fog_override, darkness_blend_factor);
     distances(kind, render_distance_blocks)
 }
 
@@ -318,7 +329,7 @@ pub fn vanilla_fog_params(
 ) -> (f32, f32, megu_kernel::entity_interp::VanillaFogShape) {
     use megu_kernel::entity_interp::vanilla_fog_params as params;
 
-    let kind = vanilla_fog_kind(dimension, fog_override, darkness_blend_factor);
+    let kind = default_fog_kind(dimension, fog_override, darkness_blend_factor);
     params(kind, render_distance_blocks)
 }
 
@@ -332,36 +343,52 @@ pub fn vanilla_sky_fog_params(
 ) -> (f32, f32, megu_kernel::entity_interp::VanillaFogShape) {
     use megu_kernel::entity_interp::vanilla_sky_fog_params as params;
 
-    let kind = vanilla_fog_kind(dimension, fog_override, darkness_blend_factor);
+    let kind = default_fog_kind(dimension, fog_override, darkness_blend_factor);
     params(kind, render_distance_blocks)
 }
 
-/// The `VanillaFogKind` `FogRenderer.setupFog` resolves for this
-/// dimension/override pair — shared by the terrain range and the
-/// `FOG_SKY` range so the two modes can never disagree about the medium.
-/// `water_vision` is `1.0` because the biome-derived vision scale is a
-/// live-player input.
-fn vanilla_fog_kind(
+/// Default medium inputs for the standalone public fog helpers; live callers
+/// resolve through [`fog_kind_for_input`] with the player's real facts.
+fn default_fog_kind(
     dimension: VanillaDimension,
     fog_override: VanillaFogOverride,
     darkness_blend_factor: f32,
 ) -> megu_kernel::entity_interp::VanillaFogKind {
+    vanilla_fog_kind(
+        dimension, fog_override, darkness_blend_factor, 1.0, false, false, false, false,
+    )
+}
+
+/// The `VanillaFogKind` `FogRenderer.setupFog` resolves for this
+/// dimension/override pair — shared by terrain and `FOG_SKY` so the two
+/// modes can never disagree about the medium.
+fn vanilla_fog_kind(
+    dimension: VanillaDimension,
+    fog_override: VanillaFogOverride,
+    darkness_blend_factor: f32,
+    water_vision: f32,
+    closer_water_fog: bool,
+    is_spectator: bool,
+    fire_resistance: bool,
+    boss_world_fog: bool,
+) -> megu_kernel::entity_interp::VanillaFogKind {
     use megu_kernel::entity_interp::VanillaFogKind;
 
-    // The Nether's closed roof keeps the thick fog; the End and the
-    // Overworld both use the ordinary terrain range.
-    let thick_fog = matches!(dimension, VanillaDimension::Nether);
+    // The Nether's closed roof keeps the thick fog, as does a boss-bar fog.
+    let thick_fog = matches!(dimension, VanillaDimension::Nether) || boss_world_fog;
     match fog_override {
         VanillaFogOverride::None => VanillaFogKind::Air { thick_fog },
         VanillaFogOverride::Underwater { .. } => VanillaFogKind::Water {
-            water_vision: 1.0,
-            closer_water_fog: false,
+            water_vision,
+            closer_water_fog,
         },
         VanillaFogOverride::Lava => VanillaFogKind::Lava {
-            spectator: false,
-            fire_resistance: false,
+            spectator: is_spectator,
+            fire_resistance,
         },
-        VanillaFogOverride::PowderSnow => VanillaFogKind::PowderSnow { spectator: false },
+        VanillaFogOverride::PowderSnow => VanillaFogKind::PowderSnow {
+            spectator: is_spectator,
+        },
         // `ger$a` lerps the fog end toward `5.0` on `min(1, duration/20)`;
         // `u32::MAX` (`INFINITE_DURATION`) saturates at `1.0`.
         VanillaFogOverride::Blindness { ticks_remaining } => VanillaFogKind::Blindness {
@@ -372,6 +399,19 @@ fn vanilla_fog_kind(
             factor: clean(darkness_blend_factor, 1.0).clamp(0.0, 1.0),
         },
     }
+}
+
+fn fog_kind_for_input(input: &VanillaAtmosphereInput) -> megu_kernel::entity_interp::VanillaFogKind {
+    vanilla_fog_kind(
+        input.dimension,
+        input.fog_override,
+        input.darkness_blend_factor,
+        input.water_vision,
+        input.closer_water_fog,
+        input.is_spectator,
+        input.fire_resistance,
+        input.boss_world_fog,
+    )
 }
 
 /// Rain or snow plane type for the deterministic camera-centered sheet.
@@ -590,10 +630,13 @@ pub fn resolve_vanilla_sky(input: VanillaAtmosphereInput) -> VanillaSkyState {
         min_build_y: input.min_build_y,
         clear_color_scale: input.clear_color_scale,
         darken_world: input.darken_world,
-        // Night vision lifts the fog toward white in `setupColor`; the
-        // caller supplies `GameRenderer.getNightVisionScale` already gated
-        // on `!hasEffect(DARKNESS)`, and `0.0` leaves the colour untouched.
-        vision_scale: clean(input.night_vision_scale, 0.0),
+        // `setupColor` uses the water-vision scale underwater and the Night
+        // Vision scale otherwise, floored to 0 while Darkness is active.
+        vision_scale: match input.fog_override {
+            VanillaFogOverride::Underwater { .. } => clean(input.water_vision, 1.0),
+            _ if input.darkness_active => 0.0,
+            _ => clean(input.night_vision_scale, 0.0),
+        },
         // `setupColor` replaces the void factor with the resolved
         // `MobEffectFogFunction`'s `getFactor`: `ger$e`'s default eases
         // `1 - duration / 20` over the effect's last second
@@ -622,18 +665,11 @@ pub fn resolve_vanilla_sky(input: VanillaAtmosphereInput) -> VanillaSkyState {
         ) => VanillaSkyKind::None,
         (VanillaDimension::Overworld, _) => VanillaSkyKind::Normal,
     };
-    let (fog_start, fog_end, fog_shape) = vanilla_fog_params(
-        input.dimension,
-        input.fog_override,
-        input.darkness_blend_factor,
-        input.render_distance_blocks,
-    );
-    let (sky_fog_start, sky_fog_end, sky_fog_shape) = vanilla_sky_fog_params(
-        input.dimension,
-        input.fog_override,
-        input.darkness_blend_factor,
-        input.render_distance_blocks,
-    );
+    let kind = fog_kind_for_input(&input);
+    let (fog_start, fog_end, fog_shape) =
+        megu_kernel::entity_interp::vanilla_fog_params(kind, input.render_distance_blocks);
+    let (sky_fog_start, sky_fog_end, sky_fog_shape) =
+        megu_kernel::entity_interp::vanilla_sky_fog_params(kind, input.render_distance_blocks);
     VanillaSkyState {
         atmosphere, moon_phase: vanilla_moon_phase(input.day), rain_strength: rain,
         snow_strength: snow, lightning_flash: flash, sunrise_glow: horizon, night_strength: night,
@@ -660,20 +696,10 @@ fn sstep(edge0: f32, edge1: f32, x: f32) -> f32 {
 }
 
 /// `DimensionSpecialEffects.getSunriseColor(float timeOfDay, float partial)`
-/// (`geo.a(FF)[F`, verified against the pinned 1.21.1 bytecode).
-///
-/// `g = Mth.cos(timeOfDay * TAU) - 0.0f` (offsets 3..12) is the sun's
-/// elevation cosine windowed to `[-0.4, 0.4]` around dawn/dusk; inside it the
-/// ramp returns `(i * 0.3 + 0.7, i² * 0.7 + 0.2, i² * 0 + 0.2, alpha²)` with
-/// `i = (g - (-0.0)) / 0.4 * 0.5 + 0.5` (offsets 34..48) and
-/// `alpha = 1 - (1 - sin(i * PI)) * 0.99` (offsets 50..65), squared at 67..72.
-/// `EndEffects` (`geo$a`) overrides the method to return `null`; the Nether
-/// (`geo$b`) does not, so it inherits this ramp.
-///
-/// The cosine is **not** negated: the window is symmetric, so a mirrored `g`
-/// still passes the membership test, but the ramp index flips to `1 - i` and
-/// paints the dawn/dusk RGB of the opposite shoulder (tick 0 went from
-/// `(0.931, 0.614, 0.2)` to `(0.769, 0.237, 0.2)`).
+/// (`geo.a(FF)[F`, verified against the pinned 1.21.1 bytecode): the cosine
+/// window `[-0.4, 0.4]` and ramp `(i * 0.3 + 0.7, i² * 0.7 + 0.2, 0.2, alpha²)`
+/// with `i = g / 0.4 * 0.5 + 0.5`. The End overrides it to `null`; the Nether
+/// inherits this ramp. The cosine is not negated (the mirrored index flips).
 fn vanilla_sunrise_color(
     dimension: VanillaDimension,
     time_of_day: f32,
@@ -1014,26 +1040,11 @@ impl AtmosphereParams {
     }
 
     /// The sky-light gate: the copy this tuple hands a shaded surface that only
-    /// sees `sky_light` (a vanilla `0..=15` nibble).
-    ///
-    /// The shadow module already owns the physical fact
-    /// ([`megu_client_mesh::builtin_shadow_wgsl::compute_direct_light_gate`] is
-    /// the light map's `l / (4 - 3l)` ramp and
-    /// [`megu_client_mesh::builtin_shadow_wgsl::compute_sky_light_factor`] is its
-    /// `l^1.8` ambient twin), but the rich atmosphere channel carried no such
-    /// gate — a sealed cave at noon therefore still received full
-    /// `sun_intensity` and full sky ambient from this tuple and lit its own
-    /// underside. Delegating here means the atmosphere cannot disagree with the
-    /// shader about how much sky a cell sees:
-    ///
-    /// * `sky_light <= 0` (sealed cave, solid overhang) kills `sun_intensity`
-    ///   and `ambient_rgb` to exactly zero,
-    /// * `sky_light == 15` (open sky) reproduces the sanitized input,
-    /// * values in between follow the vanilla ramp, so a roofed cell leaks
-    ///   exactly what a vanilla light-map texel leaks.
-    ///
-    /// Sky and fog colour are deliberately untouched: a cave mouth still sees
-    /// the same sky the open ground does.
+    /// sees `sky_light` (a vanilla `0..=15` nibble). Delegates to the shadow
+    /// module's own `compute_direct_light_gate` / `compute_sky_light_factor`
+    /// ramps so the atmosphere cannot disagree with the shader. `sky_light <= 0`
+    /// kills `sun_intensity`/`ambient_rgb`; `15` reproduces the sanitized input.
+    /// Sky and fog colour are deliberately untouched.
     pub fn apply_sky_light(&self, sky_light: f32) -> Self {
         use megu_client_mesh::builtin_shadow_wgsl::{
             compute_direct_light_gate, compute_sky_light_factor,
@@ -1415,28 +1426,11 @@ impl ChunkFadeTracker {
 /// Global alpha a cloud entry should carry into the translucent lit pass.
 pub const CLOUD_RENDER_ALPHA: f32 = 0.8;
 
-/// Vanilla `ClientLevel.getCloudColor(float)`: the colour every cloud vertex is
-/// multiplied by, before `LevelRenderer.buildClouds` applies its own per-face
-/// shade.
-///
-/// Bytecode (`fzf.h(F)`, pinned 1.21.1 client jar, offsets 0-285), where
-/// `f3 = clamp(cos(timeOfDay · τ) · 2 + 0.5, 0, 1)` is
-/// [`megu_kernel::vanilla_day_brightness`]:
-///
-/// 1. `r = g = b = 1`.
-/// 2. rain (`getRainLevel`): `l = luma(rgb) · 0.6`, `k = 1 - rain · 0.95`,
-///    `rgb = rgb · k + l · (1 - k)`.
-/// 3. `r *= f3 · 0.9 + 0.1`, `g *= f3 · 0.9 + 0.1`, `b *= f3 · 0.85 + 0.15`.
-/// 4. thunder (`getThunderLevel`): `l = luma(rgb) · 0.2`, `k = 1 - thunder · 0.95`,
-///    `rgb = rgb · k + l · (1 - k)`.
-///
-/// `world_time_ticks` is the level clock; the angle is
-/// `DimensionType.timeOfDay` ([`megu_kernel::vanilla_time_of_day`]), not the
-/// linear tick phase — the two differ by up to 12.4° of solar elevation, which
-/// is what left the deck full-bright through dawn while vanilla had already
-/// dimmed it. Extractor debt: these are the formula's own constants, so they
-/// belong in `assets/vanilla_graphics_facts_1211.json`'s `getCloudColor` block
-/// once `tools/vanilla_graphics_facts.py` emits the `fzf` sky section.
+/// Vanilla `ClientLevel.getCloudColor(float)` (`fzf.h(F)`): rain and thunder
+/// grey the base colour, then `vanilla_day_brightness` scales r/g by `0.9` and
+/// b by `0.85` plus their `0.1`/`0.15` floors. The angle is
+/// `DimensionType.timeOfDay`, not the linear tick phase. Extractor debt: these
+/// formula constants belong in `vanilla_graphics_facts_1211.json`.
 pub fn vanilla_cloud_color(world_time_ticks: u64, rain_level: f32, thunder_level: f32) -> [f32; 3] {
     let time_of_day = megu_kernel::vanilla_time_of_day(world_time_ticks as i64);
     let brightness = megu_kernel::vanilla_day_brightness(time_of_day);

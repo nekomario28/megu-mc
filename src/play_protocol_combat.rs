@@ -1396,22 +1396,9 @@ struct MeleeAttackCalc {
     sweep_ratio: f32,
 }
 
-/// Vanilla `Player.attack` (`cmx`) sound selection. Every event rides the
-/// attacker's own PLAYERS source at the attacker position, volume/pitch
-/// (1, 1), broadcast to everyone inside the 16-block floor:
-/// - a fully blocked hit plays only `entity.player.attack.nodamage` and
-///   returns before any damage sound (`avp.ud` early path);
-/// - `entity.player.attack.knockback` additionally plays when the attack is
-///   sprinting and fully charged (`cmx.cc()` = isSprinting && charge > 0.9);
-/// - a sweeping attack (`kind == 0` sword + `sweeping_attack_gate`, vanilla's
-///   flag11) plays `entity.player.attack.sweep` instead of the weak/strong
-///   pick;
-/// - a critical hit plays `entity.player.attack.crit`;
-/// - otherwise `entity.player.attack.strong` when the charge passed 0.9,
-///   `entity.player.attack.weak` below it.
-///
-/// Vanilla skips every attack sound when the hit carried no damage at all
-/// (`f2 <= 0 && f5 <= 0` -> `goto` past the sound block).
+/// Vanilla `Player.attack` (`cmx`) sound selection (PLAYERS source, 16-block
+/// floor): blocked -> nodamage; sprinting+charged -> knockback; sword sweep ->
+/// sweep; else crit / strong (>0.9 charge) / weak. Silent on zero damage.
 fn play_melee_attack_sound(
     me: &Arc<Client>,
     charge: f32,
@@ -1437,7 +1424,10 @@ fn play_melee_attack_sound(
     if sprinting && charge > 0.9 {
         play("entity.player.attack.knockback");
     }
-    if kind == 0 && sweeping_attack_gate(charge, on_ground, sprinting, critical) {
+    let (move_delta, move_speed) = player_sweep_motion(me);
+    if kind == 0
+        && sweeping_attack_gate_moved(charge, on_ground, sprinting, critical, move_delta, move_speed)
+    {
         play("entity.player.attack.sweep");
     } else if critical {
         play("entity.player.attack.crit");
@@ -1467,6 +1457,27 @@ fn melee_effect_attack_bonus(me: &Client) -> f32 {
     strength + weakness
 }
 
+fn player_sweep_motion(me: &Client) -> (f64, f64) {
+    let (px, _, pz, ..) = *lk(&me.pos); let (lx, _, lz) = *lk(&me.lastp);
+    (((px - lx).powi(2) + (pz - lz).powi(2)).sqrt(), attr_of(&format!("p:{}", me.name), "generic.movement_speed"))
+}
+fn sweep_knockback_packet(eid: i32, attacker: [f64; 3], target: [f64; 3], resist: f64) -> Option<Vec<u8>> {
+    let (mut kx, mut kz) = (target[0] - attacker[0], target[2] - attacker[2]);
+    let kl = (kx * kx + kz * kz).sqrt().max(0.01);
+    let scale = (1.0 - resist.clamp(0.0, 1.0)).max(0.0);
+    if scale <= 0.0 { return None; }
+    kx /= kl; kz /= kl;
+    Some(velocity_pkt(eid, (kx * 3200.0 * scale) as i16, (2800.0 * scale) as i16, (kz * 3200.0 * scale) as i16))
+}
+fn sweep_allied_player_mob(me: &Client, m: &Mob) -> bool {
+    p3b_team_of(&me.name).is_some_and(|team| p3b_team_of(&uuid_text(&m.uuid)).as_deref() == Some(team.as_str()))
+}
+fn sweep_marker_mob(m: &Mob) -> bool {
+    etype_is(m.etype, "armor_stand") && with_entity_key(m.eid, |key| {
+        data_entity_extras().lock().unwrap_or_else(|e| e.into_inner())
+            .get(key).and_then(|t| t.get("Marker")).and_then(data_nbt_f64).is_some_and(|v| v != 0.0)
+    })
+}
 fn player_melee_critical(me: &Client, charge: f32) -> bool {
     let (px, py, pz, _, _, grounded) = *lk(&me.pos);
     let dim = *lk(&me.dim);
@@ -1485,9 +1496,8 @@ fn player_melee_critical(me: &Client, charge: f32) -> bool {
         .any(|state| r.in_tag(state, "minecraft:climbable"))
     });
     let blind = lk(&me.effs).iter().any(|effect| effect.id == 14);
-    let fall_from = *lk(&me.fall_from);
     let on_ground = grounded || ac_server_supported(dim, (px, py, pz));
-    let falling = fall_from - py > 0.0625;
+    let falling = landing::player_fall_distance(me) > 0.0;
     melee_critical_allowed(
         charge,
         on_ground,
@@ -1544,37 +1554,31 @@ struct MeleeSweepEnv<'a> {
     on_ground: bool,
     sprinting: bool,
     target_box: PlayerAabb,
+    horizontal_delta: f64,
+    movement_speed: f64,
 }
 
-/// Vanilla `Player.attack`'s sweep damage: `1.0F + (float)getAttributeValue(
-/// Attributes.SWEEPING_DAMAGE_RATIO) * scaledBase`, where `scaledBase` is the
-/// charge-scaled base plus the mace smash bonus (`cmx.e` offsets 617..633).
-/// The enchantment damage bonus is **not** part of it and the charge is not
-/// applied a second time; the ratio comes from the resolved attribute stack, so
-/// `sweeping_edge.json`'s `add_value` fraction, an `/attribute` base and any
-/// other modifier all reach it. `sweeping_attack` answers only eligibility and
-/// the inflated search box.
-fn melee_sweep_damage(env: &MeleeSweepEnv<'_>, candidate_box: PlayerAabb) -> Option<f32> {
+/// Vanilla `Player.attack` sweep hit:
+/// `(1 + sweep_ratio * scaled_base + sharpness + typed_bonus) * charge`.
+fn melee_sweep_damage(
+    env: &MeleeSweepEnv<'_>, candidate_box: PlayerAabb, typed_bonus: f32,
+) -> Option<f32> {
     let calc = env.calc;
-    if !sweeping_attack_gate(calc.charge, env.on_ground, env.sprinting, calc.critical) {
+    if !sweeping_attack_gate_moved(
+        calc.charge, env.on_ground, env.sprinting, calc.critical,
+        env.horizontal_delta, env.movement_speed,
+    ) {
         return None;
     }
     let scaled_base = calc.base * (0.2 + 0.8 * calc.charge * calc.charge) + calc.smash_bonus;
     let probe = sweeping_attack(
-        calc.charge,
-        env.on_ground,
-        env.sprinting,
-        calc.critical,
-        env.attacker_pos,
-        env.target_box,
-        candidate_box,
-        scaled_base,
+        calc.charge, env.on_ground, env.sprinting, calc.critical,
+        env.attacker_pos, env.target_box, candidate_box, scaled_base,
         enchant_level(&env.held.2, 36) as i32,
     );
-    if !probe.eligible {
-        return None;
-    }
-    Some(1.0 + calc.sweep_ratio * scaled_base)
+    if !probe.eligible { return None; }
+    let sharp = vanilla_sharpness_damage(enchant_level(&env.held.2, 32));
+    Some((1.0 + calc.sweep_ratio * scaled_base + sharp + typed_bonus) * calc.charge)
 }
 
 fn mob_is_invulnerable(eid: i32) -> bool {
@@ -1603,15 +1607,21 @@ fn sweep_mobs_for_melee(
         .iter()
         .filter(|other| other.eid != primary_eid && other.dim == dim)
     {
+        if sweep_allied_player_mob(me, other) || sweep_marker_mob(other) { continue; }
         let (ox, oy, oz, ..) = *other.pos.lock().unwrap_or_else(|e| e.into_inner());
         let (ow, oh) = entity_dimensions_1211(other.etype);
         let candidate = PlayerAabb {
             min: [ox - f64::from(ow) / 2.0, oy, oz - f64::from(ow) / 2.0],
             max: [ox + f64::from(ow) / 2.0, oy + f64::from(oh), oz + f64::from(ow) / 2.0],
         };
-        let Some(raw) = melee_sweep_damage(env, candidate) else {
-            continue;
-        };
+        let typed = typed_damage_bonus(&env.held.2, other.etype);
+        let Some(raw) = melee_sweep_damage(env, candidate, typed) else { continue; };
+        if let Some(kb) = sweep_knockback_packet(
+            other.eid, env.attacker_pos, [ox, oy, oz],
+            attr_of(&format!("e:{}", other.eid), "generic.knockback_resistance"),
+        ) {
+            broadcast_seen_packet(other.eid, 0x5a, &kb);
+        }
         if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 && mob_is_invulnerable(other.eid) {
             continue;
         }
@@ -1649,19 +1659,26 @@ fn sweep_players_for_melee(
     if !effective_pvp_enabled(dim.dimension_id()) {
         return;
     }
+    let attacker_team = p3b_team_of(&me.name);
     for other in client_snapshot() {
         if other.eid == me.eid
             || other.eid == primary_eid
             || *lk(&other.dim) != dim
             || !matches!(*lk(&other.gm), 0 | 2)
             || *lk(&other.hp) <= 0.0
+            || (attacker_team.is_some() && attacker_team == p3b_team_of(&other.name))
         {
             continue;
         }
         let (ox, oy, oz, ..) = *lk(&other.pos);
-        let Some(raw) = melee_sweep_damage(env, player_combat_box(ox, oy, oz)) else {
+        let Some(raw) = melee_sweep_damage(env, player_combat_box(ox, oy, oz), 0.0) else {
             continue;
         };
+        if let Some(kb) = sweep_knockback_packet(
+            other.eid, env.attacker_pos, [ox, oy, oz], knockback_resist_of(&other),
+        ) {
+            if let Ok(mut w) = other.sock.lock() { let _ = send_packet(&mut w, 0x5a, kb); }
+        }
         let shield = player_melee_shield_block(me, &other, env.calc, raw);
         if shield.blocked {
             damage_shield_attempts(&other, shield.durability_attempts);
@@ -1697,7 +1714,7 @@ fn player_melee_shield_block(
     };
     // Vanilla's shield branch is `amount > 0.0F && isDamageSourceBlocked(...)`,
     // so a zero-damage swing neither wears nor disables the shield.
-    if damage <= 0.0 || !*lk(&victim.blocking) {
+    if damage <= 0.0 || !client_is_blocking(victim) {
         return miss;
     }
     let (ax, ay, az, ..) = *lk(&me.pos);
@@ -1879,11 +1896,6 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                         return PlayPacketControl::Skip;
                     };
                     if !vb {
-                        // vanilla `CombatTracker.recordDamage`:
-                        // opens or refreshes the victim's combat
-                        // window (`0x3b` on the first hit). `actuallyHurt`
-                        // returns before recording it when the blocked
-                        // amount is zero.
                         combat_note_damage(v);
                     }
                     *me.walk_acc.lock().unwrap_or_else(|e| e.into_inner()) += 0.1;
@@ -1926,23 +1938,16 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                             queue_mace_smash(me, &held, calc.mace_fall, v.eid, [x, y, z]);
                         }
                     }
-                    // A sword attack that lands on a player uses the same
-                    // vanilla sweep as a mob target: nearby mobs and players
-                    // inside the inflated victim box take the post-charge hit.
-                    // Vanilla `Player.attack` only sweeps when `target.hurt`
-                    // returns true — a shield-blocked hit (`vb == true`)
-                    // returns false and skips the sweep.
+                    // Swords sweep nearby mobs/players after an unblocked hit.
                     if !vb && calc.kind == 0 {
                         let (px, py, pz, _, _, grounded) = *lk(&me.pos);
                         let (vx, vy, vz, ..) = *lk(&v.pos);
-                        let sprinting = *lk(&me.sprinting);
+                        let (move_delta, move_speed) = player_sweep_motion(me);
                         let env = MeleeSweepEnv {
-                            calc: &calc,
-                            held: &held,
-                            attacker_pos: [px, py, pz],
-                            on_ground: grounded,
-                            sprinting,
+                            calc: &calc, held: &held, attacker_pos: [px, py, pz],
+                            on_ground: grounded, sprinting: *lk(&me.sprinting),
                             target_box: player_combat_box(vx, vy, vz),
+                            horizontal_delta: move_delta, movement_speed: move_speed,
                         };
                         let mob_snapshot: Vec<Arc<Mob>> = lk(mobs()).iter().cloned().collect();
                         sweep_mobs_for_melee(
@@ -1997,24 +2002,15 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                             let _ = send_packet(&mut w, 0x24, hurt_pkt);
                         }
                     }
-                    // vanilla `LivingEntity.knockback(0.4, dx, dz)` (`btn.p`
-                    // offsets 0..18) scales by `(1 - knockback_resistance)`,
-                    // and `Player.attack` (`cmx.e` offsets 510..616) adds
-                    // Knockback enchant + sprint knockback when `!vb` and
-                    // clears the attacker's sprint.
                     let kb_resist = knockback_resist_of(v);
-                    let sprint_hit = !vb && *lk(&me.sprinting);
-                    if sprint_hit {
-                        *lk(&me.sprinting) = false;
-                    }
-                    let extra_kb = if vb {
-                        0.0
-                    } else {
-                        let extra_lvl = enchant_level(&held.2, 17).max(0) as f64
-                            + if sprint_hit { 1.0 } else { 0.0 };
-                        0.5 * extra_lvl
+                    let sprint_hit = !vb && *lk(&me.sprinting) && calc.charge > 0.9;
+                    let attack_kb = attr_of(&format!("p:{}", me.name), "generic.attack_knockback") as f64;
+                    let total_f17 = if vb { 0.0 } else {
+                        attack_kb + enchant_level(&held.2, 17).max(0) as f64
+                            + if sprint_hit { 1.0 } else { 0.0 }
                     };
-                    let kb = vanilla_knockback_with_resist(&vp, &pp, extra_kb, kb_resist);
+                    if total_f17 > 0.0 { *lk(&me.sprinting) = false; }
+                    let kb = vanilla_knockback_with_resist(&vp, &pp, 0.5 * total_f17, kb_resist);
                     if kb != (0, 0, 0) {
                         let vel = velocity_pkt(v.eid, kb.0, kb.1, kb.2);
                         if let Ok(mut w) = v.sock.lock() {
@@ -2272,14 +2268,11 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                             mz + f64::from(width) / 2.0,
                         ],
                     };
-                    let sprinting = *me.sprinting.lock().unwrap_or_else(|e| e.into_inner());
+                    let (move_delta, move_speed) = player_sweep_motion(me);
                     let env = MeleeSweepEnv {
-                        calc: &calc,
-                        held: &held,
-                        attacker_pos: [px, py, pz],
-                        on_ground: grounded,
-                        sprinting,
-                        target_box,
+                        calc: &calc, held: &held, attacker_pos: [px, py, pz],
+                        on_ground: grounded, sprinting: *me.sprinting.lock().unwrap_or_else(|e| e.into_inner()),
+                        target_box, horizontal_delta: move_delta, movement_speed: move_speed,
                     };
                     sweep_mobs_for_melee(me, &env, dim, m.eid, &ms[..], &mut dead, &mut swept);
                     sweep_players_for_melee(me, &env, dim, m.eid);
@@ -2365,9 +2358,12 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                 let kl = (kx * kx + kz * kz).sqrt().max(0.01);
                 kx /= kl;
                 kz /= kl;
-                // vanilla: sprint attacks add knockback and reset the sprint
-                let sprint_hit = *me.sprinting.lock().unwrap_or_else(|e| e.into_inner());
-                if sprint_hit {
+                let sprint_hit = *me.sprinting.lock().unwrap_or_else(|e| e.into_inner())
+                    && calc.charge > 0.9;
+                let kb_level = enchant_level(&held.2, 17) as f64;
+                let total_f17 = attr_of(&format!("p:{}", me.name), "generic.attack_knockback") as f64
+                    + kb_level + if sprint_hit { 1.0 } else { 0.0 };
+                if total_f17 > 0.0 {
                     *me.sprinting.lock().unwrap_or_else(|e| e.into_inner()) = false;
                 }
                 // Respect `generic.knockback_resistance` and sweep horizontal
@@ -2376,8 +2372,7 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                     .clamp(0.0, 1.0);
                 let kb_scale = (1.0 - kb_res).max(0.0);
                 if kb_scale > 0.0 {
-                    let kb_level = enchant_level(&held.2, 17) as f64;
-                    let kb_extra = 0.5 * kb_level + if sprint_hit { 0.5 } else { 0.0 };
+                    let kb_extra = 0.5 * total_f17;
                     let kb_horiz = (0.4 + kb_extra) * 8000.0 * kb_scale;
                     let kb_vert = (2800.0 + if kb_extra > 0.0 { 800.0 } else { 0.0 }) * kb_scale;
                     let vp = velocity_pkt(
@@ -3072,6 +3067,7 @@ mod melee_dimension_tests {
         let bystander = Arc::new(bystander);
 
         *lk(&attacker.pos) = (0.0, 64.0, -1.0, 0.0, 0.0, true);
+        *lk(&attacker.lastp) = (0.0, 64.0, -1.0);
         *lk(&attacker.sprinting) = false;
         *lk(&attacker.last_melee) = Instant::now() - Duration::from_secs(10);
         lk(attack_tickers()).remove(&attacker.eid);
@@ -3079,6 +3075,9 @@ mod melee_dimension_tests {
         // Victim faces attacker (-Z -> yaw 180 deg) with a raised shield in offhand.
         *lk(&victim.pos) = (0.0, 64.0, 0.0, 180.0, 0.0, true);
         *lk(&victim.blocking) = true;
+        TICK_IDX.store(100, Ordering::Relaxed);
+        note_item_use_start(&victim);
+        TICK_IDX.store(105, Ordering::Relaxed);
         *lk(&bystander.pos) = (0.5, 64.0, 0.0, 0.0, 0.0, true);
 
         let mut sword_comps = Vec::new();

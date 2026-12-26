@@ -137,6 +137,7 @@ impl SurfaceKind {
         match self {
             Self::PowderSnow => Some([0.9, 1.5, 0.9]),
             Self::SweetBerryBush => Some([0.8, 0.75, 0.8]),
+            Self::Cobweb => Some([0.25, 0.05, 0.25]),
             _ => None,
         }
     }
@@ -191,6 +192,12 @@ pub struct PlayerPhysicsState {
     pub gravity: f64,
     /// `Attributes.JUMP_STRENGTH` (`0.42` vanilla default).
     pub jump_strength: f64,
+    /// `LivingEntity.getJumpBoostPower()`: `0.1 * (amplifier + 1)` for an
+    /// active Jump Boost, else `0.0`.
+    pub jump_boost_power: f64,
+    /// `LocalPlayer.waterVisionTime` (`0..=600`). `LocalPlayer.getWaterVision`
+    /// maps it to the underwater fog range multiplier.
+    pub water_vision_time: i32,
     /// `Attributes.STEP_HEIGHT` (`0.6` vanilla default).
     pub step_height: f64,
     /// `Attributes.SNEAKING_SPEED` (`0.3` vanilla default, raised by Swift Sneak up to `1.0`).
@@ -228,6 +235,8 @@ impl Default for PlayerPhysicsState {
             movement_speed: f64::from(BASE_MOVEMENT_SPEED),
             gravity: GRAVITY,
             jump_strength: JUMP_VELOCITY,
+            jump_boost_power: 0.0,
+            water_vision_time: 0,
             step_height: f64::from(STEP_HEIGHT),
             sneaking_speed: SNEAKING_SPEED,
             minor_horizontal_collision: false,
@@ -732,7 +741,8 @@ pub fn step_player_physics(
         if deep_water || deep_lava {
             state.vel[1] += 0.04;
         } else if state.on_ground && state.jump_cooldown == 0 && !state.is_creative_flying {
-            state.vel[1] = state.effective_jump_strength() * surface.jump_factor();
+            state.vel[1] =
+                state.effective_jump_strength() * surface.jump_factor() + state.jump_boost_power;
             if input.sprint {
                 let (sin, cos) = yaw_sin_cos(yaw);
                 state.vel[0] -= sin * 0.2;
@@ -773,13 +783,7 @@ pub fn step_player_physics(
     // `makeStuckInBlock` is consumed by the next `Entity.move`: the displacement is
     // scaled per axis and the stored velocity is dropped to zero.
     let stuck = surface.stuck_multiplier();
-
-    if surface == SurfaceKind::Cobweb {
-        state.vel[0] *= 0.25;
-        state.vel[1] *= 0.05;
-        state.vel[2] *= 0.25;
-        state.fall_distance = 0.0;
-    } else if stuck.is_some() {
+    if stuck.is_some() {
         state.fall_distance = 0.0;
     } else if surface == SurfaceKind::Honey && state.vel[1] < -0.05 {
         state.vel[1] = -0.05;
@@ -823,7 +827,19 @@ pub fn step_player_physics(
         base_gravity
     };
     let mut delta = state.vel;
-    let (horizontal_drag, vertical_drag, vertical_post) = if state.is_creative_flying {
+    if state.is_creative_flying {
+        // `LocalPlayer.aiStep` adds the ascent/descent impulse to the velocity
+        // the tick starts with; `Player.travel` keeps 0.6 of the pre-move y.
+        let impulse = f64::from(state.flying_speed * FLY_VERTICAL_IMPULSE_SCALE);
+        delta[1] += match (input.jump, input.sneak) {
+            (true, false) => impulse,
+            (false, true) => -impulse,
+            _ => 0.0,
+        };
+    }
+    let in_fluid = state.in_water || state.in_lava;
+    let (horizontal_drag, vertical_drag, vertical_post) =
+        if state.is_creative_flying && !in_fluid {
         // `Player.getFlyingSpeed` is `Abilities.getFlyingSpeed` in the air,
         // doubled while sprinting. `getFrictionInfluencedSpeed` keeps the walking
         // acceleration while the flying player still touches the ground, where
@@ -849,15 +865,6 @@ pub fn step_player_physics(
         let horizontal = relative_input(strafe, forward, amount, yaw);
         delta[0] += horizontal[0];
         delta[2] += horizontal[2];
-        // `LocalPlayer.aiStep` adds the ascent/descent impulse to the velocity the
-        // tick starts with rather than replacing it, so a held jump accumulates
-        // towards `3 * flyingSpeed / (1 - 0.6)` instead of a flat impulse.
-        let impulse = f64::from(state.flying_speed * FLY_VERTICAL_IMPULSE_SCALE);
-        delta[1] += match (input.jump, input.sneak) {
-            (true, false) => impulse,
-            (false, true) => -impulse,
-            _ => 0.0,
-        };
         (
             horizontal_drag,
             FLY_VERTICAL_RETENTION,
@@ -885,7 +892,7 @@ pub fn step_player_physics(
         let look_len_3d = (look_x * look_x + look_y * look_y + look_z * look_z).sqrt();
         let horizontal_velocity = state.vel[0].hypot(state.vel[2]);
         let lift = f64::from(pitch_radians).cos().powi(2) * (look_len_3d / 0.4).min(1.0);
-        delta[1] += base_gravity * (-1.0 + lift * 0.75);
+        delta[1] += gravity * (-1.0 + lift * 0.75);
         if delta[1] < 0.0 && look_horiz_len > 0.0 {
             let d = delta[1] * -0.1 * lift;
             delta[0] += look_x * d / look_horiz_len;
@@ -909,7 +916,7 @@ pub fn step_player_physics(
         delta[1] *= f64::from(0.98f32);
         delta[2] *= f64::from(0.99f32);
         (1.0, 1.0, VerticalPost::AlreadyDragged)
-    } else if state.in_water || state.in_lava {
+    } else if in_fluid {
         let (amount, drag, vertical_drag, vertical_post) = if state.in_water {
             let (drag, amount) = water_movement(&state, input.sprint);
             (amount, drag, WATER_VERTICAL_DRAG, VerticalPost::Fluid)
@@ -927,7 +934,17 @@ pub fn step_player_physics(
         let horizontal = relative_input(strafe, forward, amount, yaw);
         delta[0] += horizontal[0];
         delta[2] += horizontal[2];
-        (f64::from(drag), vertical_drag, vertical_post)
+        if state.is_creative_flying {
+            // `Player.travel`'s flight override: super.travel moves the player,
+            // then the pre-move y is retained at 0.6 and fall distance resets.
+            (
+                f64::from(drag),
+                FLY_VERTICAL_RETENTION,
+                VerticalPost::FlyRetains,
+            )
+        } else {
+            (f64::from(drag), vertical_drag, vertical_post)
+        }
     } else {
         // `LivingEntity.travel` separates two frictions that used to be conflated:
         // the raw block friction `f` feeds the acceleration, while `f * 0.91` is the
@@ -1022,9 +1039,11 @@ pub fn step_player_physics(
     if stuck.is_some() {
         delta = [0.0; 3];
     }
-    // A climbable block wins over the collided delta: vanilla assigns 0.2 rather
-    // than keeping a larger impulse, then the ground drag below scales it.
-    if climbing && (col.horizontal_collision || col.vertical_collision) {
+    // `handleRelativeFrictionAndCalculateMovement`: a climbable sets 0.2 when
+    // pushing horizontally or jumping, never on mere vertical contact.
+    if climbing
+        && (col.horizontal_collision || (!state.in_water && !state.in_lava && input.jump))
+    {
         delta[1] = CLIMBABLE_VELOCITY;
     }
     state.vel[0] = if col.delta[0] != delta[0] {
@@ -1075,8 +1094,8 @@ pub fn step_player_physics(
     if state.on_ground
         || state.in_water
         || state.in_lava
+        || state.is_creative_flying
         || climbing
-        || surface == SurfaceKind::Cobweb
         || stuck.is_some()
     {
         state.fall_distance = 0.0;

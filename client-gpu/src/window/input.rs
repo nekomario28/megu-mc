@@ -863,7 +863,6 @@ impl GpuApp {
                 self.use_repeat_accum = 0.0;
                 self.start_use_item();
             } else {
-                self.right_click_delay.on_release();
                 self.use_repeat_accum = 0.0;
                 if let Some(live) = &mut self.live {
                     live.release_item_use();
@@ -884,6 +883,9 @@ impl GpuApp {
     /// may start a dig the server will allow through the held item's
     /// `CanDestroy` predicate).
     fn start_attack(&mut self, warn_percent: u8, prevent_tool_break: bool) {
+        if self.miss_time > 0 {
+            return;
+        }
         let Some(live) = &mut self.live else { return };
         if !live.can_attack() {
             return;
@@ -914,10 +916,13 @@ impl GpuApp {
                     }
                 }
                 live.begin_mining(hit.block_pos, hit.face as i8);
-                live.trigger_arm_swing();
-                self.viewmodel_swing_hand = LiveSession::MAIN_HAND;
             }
-            None => {}
+            None => {
+                if live.game_mode != crate::live_session::GAME_MODE_CREATIVE {
+                    self.miss_time = 10;
+                    live.reset_attack_strength_ticker();
+                }
+            }
         }
         live.swing(0);
         self.viewmodel_swing_hand = LiveSession::MAIN_HAND;
@@ -1117,26 +1122,24 @@ impl GpuApp {
     /// `rightClickDelay` gate has run out, `startUseItem` runs again — four
     /// game ticks after the press edge and every four ticks after that.
     pub(in crate::window) fn advance_held_use_repeat(&mut self, dt: f32, gameplay_active: bool) {
-        if !gameplay_active || !self.right_mouse_held {
-            self.use_repeat_accum = 0.0;
-            self.right_click_delay.on_release();
-            return;
-        }
-        if self
-            .live
-            .as_ref()
-            .is_some_and(LiveSession::is_using_continuous_item)
-        {
-            self.use_repeat_accum = 0.0;
-            return;
-        }
         self.use_repeat_accum += dt.clamp(0.0, 0.25);
         let mut repeat = false;
         let mut steps = 0;
         while self.use_repeat_accum >= GAME_TICK_SECS && steps < RIGHT_CLICK_DELAY_TICKS {
             self.use_repeat_accum -= GAME_TICK_SECS;
             steps += 1;
-            if self.right_click_delay.tick() {
+            // Both counters advance on the 20 Hz clock every tick — even while
+            // a continuous use item is active — like `Minecraft.tick`.
+            self.miss_time = self.miss_time.saturating_sub(1);
+            let ready = self.right_click_delay.tick();
+            if ready
+                && gameplay_active
+                && self.right_mouse_held
+                && !self
+                    .live
+                    .as_ref()
+                    .is_some_and(LiveSession::is_using_continuous_item)
+            {
                 self.right_click_delay.on_start_use();
                 repeat = true;
             }

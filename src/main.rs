@@ -4310,8 +4310,8 @@ fn live_spawn_chunks(players: &[[f64; 3]]) -> HashSet<(i32, i32)> {
     chunks
 }
 
-/// The nearest-player distance gate vanilla applies to every category, plus a
-/// world-border membership check like the nightly pass'.
+/// The nearest-player and shared-spawn 24-block gates vanilla applies to every
+/// category, plus a world-border membership check like the nightly pass'.
 fn live_spawn_position_ok(
     players: &[[f64; 3]],
     spawn_chunks: &HashSet<(i32, i32)>,
@@ -4331,6 +4331,13 @@ fn live_spawn_position_ok(
         })
         .fold(f64::INFINITY, f64::min);
     if nearest_squared <= SPAWN_MIN_PLAYER_DIST_SQ {
+        return false;
+    }
+    let (sx, sy, sz, _) = *WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+    let spawn_dx = sx.floor() + 0.5 - (f64::from(x) + 0.5);
+    let spawn_dy = sy.floor() + 0.5 - f64::from(y);
+    let spawn_dz = sz.floor() + 0.5 - (f64::from(z) + 0.5);
+    if spawn_dx * spawn_dx + spawn_dy * spawn_dy + spawn_dz * spawn_dz < SPAWN_MIN_PLAYER_DIST_SQ {
         return false;
     }
     let (min_x, min_z, max_x, max_z) = world_border()

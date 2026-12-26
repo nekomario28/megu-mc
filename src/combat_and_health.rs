@@ -2915,7 +2915,7 @@ fn wind_charge_strike_entity(
             continue;
         };
         let eval = evaluate_shield_block(&shield_hit_ctx(c, at, raw));
-        if eval.blocked && *lk(&c.blocking) {
+        if eval.blocked && client_is_blocking(c) {
             damage_shield_attempts(c, eval.durability_attempts);
             play_world_sound(
                 dim,
@@ -3080,9 +3080,8 @@ fn wind_charge_projectile_step() {
 
 /// The attack a shield may block: blocker's cooldown, the damage-source gate,
 /// the two horizontal direction vectors, the attacker disable data and the raw
-/// damage (for the durability calc). Vanilla `isDamageSourceBlocked` has no
-/// raise-time term — a shield that is `isBlocking()` blocks the tick it goes
-/// up — so the raise clock is deliberately absent.
+/// damage (for the durability calc). `isBlocking()` itself requires 5 ticks of
+/// active block use, so `shield_hit_ctx` folds `client_is_blocking` in.
 #[derive(Clone, Copy, Debug)]
 struct ShieldAttackCtx {
     /// A previous 100-tick disable is still running.
@@ -3153,6 +3152,18 @@ fn client_holds_shield(c: &Client) -> bool {
         .any(|slot| inv.get(&slot).is_some_and(|st| st.0 == shield_id && st.1 > 0))
 }
 
+const SHIELD_RAISE_DELAY_GT: u64 = 5;
+fn client_is_blocking(c: &Client) -> bool {
+    if !*lk(&c.blocking) {
+        return false;
+    }
+    let start = item_use_start_ticks()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&c.eid)
+        .copied();
+    start.is_some_and(|t| TICK_IDX.load(Ordering::Relaxed).saturating_sub(t) >= server_ticks(SHIELD_RAISE_DELAY_GT))
+}
 /// Builds the pure attack context for a hit on `c` from `attacker`: the
 /// wall-clock cooldown flag and the two horizontally-normalized direction
 /// vectors vanilla compares.
@@ -3179,7 +3190,7 @@ fn shield_hit_ctx(c: &Client, attacker: [f64; 3], damage: f32) -> ShieldAttackCt
     };
     ShieldAttackCtx {
         cooldown_active: lk(&c.shield_cd).elapsed() <= SHIELD_DISABLE_DUR,
-        unblockable: !client_holds_shield(c),
+        unblockable: !client_holds_shield(c) || !client_is_blocking(c),
         look,
         to_attacker,
         attacker_can_disable: false,
@@ -3232,9 +3243,14 @@ fn mob_main_hand_is_axe(mob: &Mob) -> bool {
     vanilla_tool_kind(mob_main_hand_stack(mob).0) == TOOL_KIND_AXE
 }
 
-/// `LivingEntity.blockUsingShield`'s disable arm applied to the live fields.
+/// `Player.disableShield`: arm the 100-tick cooldown, stop using the item and
+/// broadcast Entity Event 30 (shield break sound/animation) to trackers.
 fn apply_shield_disable(c: &Client) {
     *lk(&c.blocking) = false;
+    c.eat_start.lock().unwrap_or_else(|e| e.into_inner()).take();
+    c.bow_draw.lock().unwrap_or_else(|e| e.into_inner()).take();
+    item_use_start_ticks().lock().unwrap_or_else(|e| e.into_inner()).remove(&c.eid);
+    let _ = stop_active_item_use(c);
     *lk(&c.shield_cd) = Instant::now();
     if let Some(shield_id) = name_to_item("shield") {
         let mut cp = Vec::new();
@@ -3242,6 +3258,9 @@ fn apply_shield_disable(c: &Client) {
         write_varint(&mut cp, 100);
         let _ = send_packet(&mut lk(&c.sock), 0x17, cp);
     }
+    let event = entity_event_pkt(c.eid, 30);
+    let _ = send_packet(&mut lk(&c.sock), 0x1f, event.clone());
+    broadcast_seen(c.eid, |_| (0x1f, event.clone()));
 }
 
 // ---------- totem of undying ----------
@@ -6424,13 +6443,13 @@ fn arrow_apply_hit(hit: ArrowHit) -> Result<(), [f64; 3]> {
     let Some(admg) = live_mod_entity_damage_pre(admg) else {
         return failed();
     };
-    // `isDamageSourceBlocked` itself has no raise-time term, so the `blocking`
-    // flag ANDs the evaluator's answer: a lowered shield blocks nothing.
+    // `isBlocking` (five active ticks) ANDs the evaluator's answer so a
+    // lowered or still-raising shield blocks nothing.
     // Piercing arrows (`AbstractArrow.getPierceLevel() > 0`) bypass shields.
     let mut shield_ctx = shield_hit_ctx(c, [ax, 0.0, az], admg);
     shield_ctx.unblockable = proj_pierce > 0;
     let eval = evaluate_shield_block(&shield_ctx);
-    let blocked_ar = eval.blocked && *lk(&c.blocking);
+    let blocked_ar = eval.blocked && client_is_blocking(c);
     // Vanilla `LivingEntity.hurt` spends the shield before the invulnerability
     // differential and returns `false` (no damage, no hurt anim/sound), so
     // `AbstractArrow.onHitEntity` takes the deflection branch (`failed()`).
@@ -8084,7 +8103,7 @@ fn explosion_hurt_entities(
                     // raised shield facing the blast centre blocks the damage
                     // and wears durability while the blast knockback still runs.
                     let eval = evaluate_shield_block(&shield_hit_ctx(&cl, spec.pos, raw));
-                    if eval.blocked && *lk(&cl.blocking) {
+                    if eval.blocked && client_is_blocking(&cl) {
                         damage_shield_attempts(&cl, eval.durability_attempts);
                         play_world_sound(
                             dim,
@@ -8815,18 +8834,24 @@ fn damage_source_totem_kind(c: &Client, source: &DamageSource<'_>) -> TotemDamag
     TotemDamageKind::Ordinary
 }
 
-/// `LivingEntity.hurt`'s cooldown for sources that do not carry
-/// `bypasses_invulnerability`; bypassing sources still report a fresh hurt
-/// window so the Damage Event and hurt animation fire.
+/// `LivingEntity.hurt`'s cooldown window: only `#minecraft:bypasses_cooldown`
+/// skips the 20→10 tick differential; void / `generic_kill` do not.
 fn damage_after_invulnerability_typed(
     c: &Client,
     amount: f32,
-    bypasses_invulnerability: bool,
+    bypasses_cooldown: bool,
 ) -> Option<(f32, bool)> {
-    if bypasses_invulnerability {
+    if bypasses_cooldown {
+        *lk(&c.last_hurt) = amount;
+        *lk(&c.invulnerable) = server_ticks(20) as i32;
         return Some((amount, true));
     }
     damage_after_invulnerability(c, amount)
+}
+fn damage_type_bypasses_cooldown(damage_type: &str) -> bool {
+    let ty = dt_legacy_id(damage_type.trim_start_matches("minecraft:"));
+    vanilla_datapack_loaded()
+        && datapack_tag_contains("damage_type", "minecraft:bypasses_cooldown", &dp_norm_id(ty))
 }
 
 /// `LivingEntity.actuallyHurt` for a typed source, the single mitigation chain
@@ -8999,11 +9024,10 @@ fn live_mob_damage_player_typed(
         return false;
     };
     if !flags.bypasses_shield {
-        // Vanilla `isDamageSourceBlocked`: `isBlocking()`, the 180° attacker
-        // arc and the running disable cooldown gate the block before durability
-        // (there is no raise-time term).
+        // Vanilla `isDamageSourceBlocked`: `isBlocking()` (five active ticks),
+        // the 180° attacker arc and the disable cooldown gate the block.
         let eval = evaluate_shield_block(&shield_hit_ctx(player, origin, damage));
-        if eval.blocked && *lk(&player.blocking) {
+        if eval.blocked && client_is_blocking(player) {
             damage_shield_attempts(player, eval.durability_attempts);
             let (px, py, pz, ..) = *lk(&player.pos);
             let pdim = *lk(&player.dim);
@@ -9026,7 +9050,7 @@ fn live_mob_damage_player_typed(
     let Some((accepted, _)) = damage_after_invulnerability_typed(
         player,
         damage,
-        flags.bypasses_invulnerability,
+        damage_type_bypasses_cooldown(source.damage_type),
     ) else {
         return false;
     };
@@ -9081,7 +9105,7 @@ fn live_mob_melee(mob: &Mob, player: &Arc<Client>, pos: [f64; 3], amount: f32, u
         let mut ctx = shield_hit_ctx(player, pos, scaled_damage);
         ctx.attacker_can_disable = true;
         let eval = evaluate_shield_block(&ctx);
-        if eval.blocked && *lk(&player.blocking) {
+        if eval.blocked && client_is_blocking(player) {
             damage_shield_attempts(player, eval.durability_attempts);
             let (px, py, pz, ..) = *lk(&player.pos);
             let pdim = *lk(&player.dim);
@@ -9548,11 +9572,10 @@ fn tick_player_food(c: &Client, hp: &mut f32, max_hp: f32, exhaustion: f32, t: u
                 // lock. `starve` is not `bypasses_invulnerability`, so the
                 // hurt window still applies.
                 let source = DamageSource::new("starve");
-                let flags = damage_source_flags(&source);
                 if let Some((accepted, _)) = damage_after_invulnerability_typed(
                     c,
                     1.0,
-                    flags.bypasses_invulnerability,
+                    damage_type_bypasses_cooldown(source.damage_type),
                 ) {
                     player_hurt_apply_locked(c, hp, accepted, &source, Some(1.0), &mut data);
                 }
@@ -10305,16 +10328,15 @@ pub(crate) fn apply_signed_health_delta(c: &Client, delta: f32) {
 
 /// The typed `LivingEntity.hurt` pipeline shared by environmental and
 /// non-environmental sources (instant potions, typed `/damage`-style hits):
-/// the invulnerability window unless the source bypasses it, then
+/// the invulnerability window (only `bypasses_cooldown` skips it), then
 /// `player_hurt_apply` — armor/enchantment mitigation, absorption, the hp
 /// write, the source-gated totem check, hurt + health packets and the Damage
 /// Event. Returns the post-totem hp, or `None` when the invulnerability
 /// window rejected the hit. Callers must not hold the `hp` lock.
 pub(crate) fn live_typed_damage(c: &Client, raw: f32, damage_type: &str) -> Option<f32> {
     let source = DamageSource::new(damage_type);
-    let flags = damage_source_flags(&source);
     let (accepted, _) =
-        damage_after_invulnerability_typed(c, raw, flags.bypasses_invulnerability)?;
+        damage_after_invulnerability_typed(c, raw, damage_type_bypasses_cooldown(damage_type))?;
     Some(player_hurt_apply(c, accepted, &source, Some(raw)))
 }
 
@@ -11173,11 +11195,8 @@ mod p1_combat_tests {
         assert_eq!(explosion_knockback_resist_of(&client), 1.0);
     }
 
-    /// Vanilla `LivingEntity.isDamageSourceBlocked` (`btn.f` offsets 0..126) is
-    /// `BYPASSES_SHIELD`, `isBlocking()`, and the frontal view-vector dot — no
-    /// `getTicksUsingItem` term anywhere. A shield therefore blocks on the very
-    /// tick it is raised; the removed `SHIELD_WARMUP_GT = 5` gate rejected every
-    /// hit inside the first five game ticks, which is what this pins against.
+    /// `LivingEntity.isBlocking` needs 5 active use ticks; the frontal block
+    /// gate then uses that answer.
     #[test]
     fn p1_combat_pvp_shield_blocks_on_the_raising_tick() {
         let _guard = crate::world_guard();
@@ -11191,42 +11210,26 @@ mod p1_combat_tests {
         *lk(&victim.blocking) = true;
         let victim = Arc::new(victim);
         let mut calc = MeleeAttackCalc {
-            kind: 3,
-            charge: 1.0,
-            critical: false,
-            base: 9.0,
-            enchant_bonus: 0.0,
-            mace_fall: 0.0,
-            smash_bonus: 0.0,
-            sweep_ratio: 0.0,
+            kind: 3, charge: 1.0, critical: false, base: 9.0,
+            enchant_bonus: 0.0, mace_fall: 0.0, smash_bonus: 0.0, sweep_ratio: 0.0,
         };
         TICK_IDX.store(100, Ordering::Relaxed);
-        // Yaw 0 faces +Z. A +Z attacker is inside the open frontal hemisphere;
-        // the same hit from -Z is not a block at all. The shield went up this
-        // very tick, so no raise history exists.
+        note_item_use_start(&victim);
         *lk(&attacker.pos) = (0.0, 64.0, 1.0, 0.0, 0.0, true);
+        assert!(!player_melee_shield_block(&attacker, &victim, &calc, 9.0).blocked);
+        TICK_IDX.store(105, Ordering::Relaxed);
         let frontal = player_melee_shield_block(&attacker, &victim, &calc, 9.0);
-        assert!(frontal.blocked, "an active shield blocks on the raising tick");
-        // The shield is worn off the raw hit — `hurtCurrentlyUsedShield`'s
-        // `1 + floor(amount)` — before any invulnerability differential.
+        assert!(frontal.blocked, "an active shield blocks after five ticks");
         assert_eq!(frontal.durability_attempts, 10);
-        // Tool kind 3 is the main-hand axe, which disables unconditionally.
         assert_eq!(frontal.disable_ticks, Some(100));
         calc.kind = 0;
-        assert_eq!(
-            player_melee_shield_block(&attacker, &victim, &calc, 9.0).disable_ticks,
-            None
-        );
+        assert_eq!(player_melee_shield_block(&attacker, &victim, &calc, 9.0).disable_ticks, None);
         *lk(&attacker.pos) = (0.0, 64.0, -1.0, 0.0, 0.0, true);
         assert!(!player_melee_shield_block(&attacker, &victim, &calc, 9.0).blocked);
     }
 
-    /// Vanilla `Player.attack` (`cmx.e` offsets 617..633) lands the sweep hit for
-    /// `1.0F + (float)getAttributeValue(Attributes.SWEEPING_DAMAGE_RATIO) * f2`,
-    /// where `f2` is the charge-scaled base (+ the mace smash bonus) taken
-    /// *before* the enchantment bonus: no Sharpness/Smite/Bane term and no
-    /// second charge multiply. The old `(base + sharp + typed) * charge` paid
-    /// 6.40 here against vanilla's 5.74, so both assertions below fail on it.
+    /// Vanilla `Player.attack` sweep damage:
+    /// `(1.0 + sweep_ratio * scaled_base + sharpness + typed_bonus) * charge`.
     #[test]
     #[cfg(megu_vanilla_data)]
     fn p1_combat_sweep_damage_is_one_plus_ratio_times_the_charge_scaled_base() {
@@ -11259,32 +11262,22 @@ mod p1_combat_tests {
         let target = player_combat_box(0.0, 64.0, 0.0);
         let candidate = player_combat_box(0.8, 64.0, 0.0);
         let env = MeleeSweepEnv {
-            calc: &calc,
-            held: &held,
-            attacker_pos: [0.0, 64.0, 0.0],
-            on_ground: true,
-            sprinting: false,
-            target_box: target,
+            calc: &calc, held: &held, attacker_pos: [0.0, 64.0, 0.0],
+            on_ground: true, sprinting: false, target_box: target,
+            horizontal_delta: 0.0, movement_speed: 0.1,
         };
-        let got = melee_sweep_damage(&env, candidate).unwrap();
+        let got = melee_sweep_damage(&env, candidate, 0.0).unwrap();
         let scaled_base = 7.0 * (0.2 + 0.8 * 0.95 * 0.95);
-        let want = 1.0 + 0.75 * scaled_base;
+        let sharp = vanilla_sharpness_damage(enchant_level(&held.2, 32));
+        let want = (1.0 + 0.75 * scaled_base + sharp) * 0.95;
         assert!((got - want as f32).abs() < 1e-4, "{got} vs {want}");
-        // The enchantment damage bonus scales the primary hit only: the same
-        // sweep with Sharpness V instead of Sharpness I is bit-identical.
-        let sharper = MeleeAttackCalc {
-            enchant_bonus: calc.enchant_bonus + 2.0,
-            ..calc
+        let sharper = MeleeAttackCalc { enchant_bonus: calc.enchant_bonus + 2.0, ..calc };
+        let env2 = MeleeSweepEnv {
+            calc: &sharper, held: &held, attacker_pos: [0.0, 64.0, 0.0],
+            on_ground: true, sprinting: false, target_box: target,
+            horizontal_delta: 0.0, movement_speed: 0.1,
         };
-        let env = MeleeSweepEnv {
-            calc: &sharper,
-            held: &held,
-            attacker_pos: [0.0, 64.0, 0.0],
-            on_ground: true,
-            sprinting: false,
-            target_box: target,
-        };
-        assert_eq!(melee_sweep_damage(&env, candidate), Some(got));
+        assert_eq!(melee_sweep_damage(&env2, candidate, 0.0), Some(got));
     }
 
     #[test]
@@ -12242,15 +12235,21 @@ mod p1_combat_tests {
 }
 
 /// Combat oracles the parity tests drive: a post-hit rider, a registry predicate,
-/// the Fire Aspect ignition and the sweep movement cap are asserted from tests
-/// only — the live paths inline their own arithmetic — so they are collected in
-/// one `cfg(test)` module instead of forking each item's production build.
 /// The vanilla gate around `sweepingAttack`: any sword (Sweeping Edge not
-/// required), `attackStrengthScale > 0.9`, no crit, not sprinting, on ground.
-/// The horizontal-speed cap (`walkDist - walkDistO < getSpeed()`) is checked
-/// separately by `sweeping_movement_ok` since it needs live movement data.
+/// required), `attackStrengthScale > 0.9`, no crit, not sprinting, on ground,
+/// and `walkDist - walkDistO < getSpeed()` (`sweeping_attack_gate_moved`).
 fn sweeping_attack_gate(charge: f32, on_ground: bool, sprinting: bool, critical: bool) -> bool {
     charge > 0.9 && on_ground && !sprinting && !critical
+}
+fn sweeping_movement_ok(horizontal_delta: f64, movement_speed: f64) -> bool {
+    horizontal_delta < movement_speed
+}
+fn sweeping_attack_gate_moved(
+    charge: f32, on_ground: bool, sprinting: bool, critical: bool,
+    horizontal_delta: f64, movement_speed: f64,
+) -> bool {
+    sweeping_attack_gate(charge, on_ground, sprinting, critical)
+        && sweeping_movement_ok(horizontal_delta, movement_speed)
 }
 
 #[cfg(test)]
@@ -12283,13 +12282,6 @@ mod combat_oracle_support {
 
     /// Vanilla `Player.attack`'s sweep knockback strength (`knockback(0.4F, ...)`).
     pub(super) const SWEEP_KNOCKBACK: f64 = 0.4;
-
-    /// Vanilla `Player.attack`: a sweep is refused while the attacker is moving
-    /// faster than their own movement speed (e.g. sprint-jumping through the hit).
-    pub(super) fn sweeping_movement_ok(horizontal_speed: f64, speed_cap: f64) -> bool {
-        horizontal_speed < speed_cap
-    }
-
 }
 
 /// The vanilla-data combat oracles: the wind-charge burst fixture, the Riptide
@@ -13468,12 +13460,12 @@ mod vanilla_combat2_tests {
             .push(c.clone());
         TICK_IDX.store(100, Ordering::Relaxed);
         combat2_state_tick();
-        // A raised shield is blocked from its first tick: the state tick keeps no
-        // raise clock, because `isDamageSourceBlocked` has no raise-time term.
         *lk(&c.blocking) = true;
-        // Without a shield item in mainhand or offhand, blocking is rejected.
+        note_item_use_start(&c);
         assert!(!evaluate_shield_block(&shield_hit_ctx(&c, [0.0, 0.0, 5.0], 5.0)).blocked);
         lk(&c.inv).insert(45, (name_to_item("shield").unwrap(), 1, Vec::new()));
+        assert!(!evaluate_shield_block(&shield_hit_ctx(&c, [0.0, 0.0, 5.0], 5.0)).blocked);
+        TICK_IDX.store(105, Ordering::Relaxed);
         let ctx = shield_hit_ctx(&c, [0.0, 0.0, 5.0], 5.0);
         assert!(!ctx.cooldown_active);
         assert!(evaluate_shield_block(&ctx).blocked);
@@ -17250,6 +17242,19 @@ mod player_mechanics_parity_tests {
         assert_eq!(hp_of(&client), 20.0);
     }
 
+    #[test]
+    fn void_and_generic_kill_respect_hurt_cooldown() {
+        let _guard = crate::world_guard();
+        let (client, _receiver) = client_pair();
+        *lk(&client.invulnerable) = 20;
+        *lk(&client.last_hurt) = 4.0;
+        assert!(!damage_type_bypasses_cooldown("out_of_world"));
+        assert!(!damage_type_bypasses_cooldown("generic_kill"));
+        assert!(damage_after_invulnerability_typed(&client, 4.0, false).is_none());
+        assert!(damage_after_invulnerability_typed(&client, 3.0, false).is_none());
+        assert_eq!(damage_after_invulnerability_typed(&client, 10.0, false), Some((6.0, false)));
+    }
+
     /// A lethal magic hit reaches `checkTotemDeathProtection` like any other
     /// `Ordinary` source: the totem pops, hp resets to 1 and Absorption II
     /// lands — the raw `hp -=` the potion path used to do skipped all of it.
@@ -17958,6 +17963,9 @@ mod w41_gameplay_p2_combat_tests {
         *lk(&cl.held) = 0;
         lk(&cl.inv).insert(36, (shield_id, 1, Vec::new()));
         *lk(&cl.blocking) = true;
+        let saved_tick = TICK_IDX.swap(100, Ordering::Relaxed);
+        note_item_use_start(&cl);
+        TICK_IDX.store(105, Ordering::Relaxed);
         let cl = Arc::new(cl);
         lk(clients()).push(cl.clone());
 
@@ -17969,13 +17977,11 @@ mod w41_gameplay_p2_combat_tests {
         let hp_shielded = *lk(&cl.hp);
 
         lk(clients()).retain(|c| c.eid != eid);
+        TICK_IDX.store(saved_tick, Ordering::Relaxed);
         for ((x, y, z), st) in saved {
             set_block(x, y, z, st);
         }
-        assert_eq!(
-            hp_shielded, 20.0,
-            "raised shield facing TNT must block explosion damage"
-        );
+        assert_eq!(hp_shielded, 20.0, "raised shield facing TNT must block explosion damage");
     }
 
     #[test]

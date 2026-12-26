@@ -18311,6 +18311,7 @@ fn slot_read_mob_effect_instance(b: &[u8], p: &mut usize) -> Option<i64> {
 fn slot_read_food_component(b: &[u8], p: &mut usize, depth: usize) -> Option<FoodComponent> {
     let nutrition = slot_read_varint(b, p)?;
     let saturation = comp_read_f32(b, p)?;
+    let saturation = if saturation.is_finite() && saturation >= 0.0 { saturation * nutrition as f32 * 2.0 } else { saturation };
     let can_always_eat = slot_read_bool(b, p)?;
     let eat_seconds = comp_read_f32(b, p)?;
     // Absent `using_converts_to` is the empty stack, the same spelling the item
@@ -26693,6 +26694,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             drop(inv);
             if !eat_release {
                 *me.blocking.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                note_item_use_start(me);
                 start_active_item_use(me, use_hand);
                 ac_v2_note_use_item(me);
             } else {
@@ -26860,13 +26862,11 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             });
             let mut f = me.food.lock().unwrap_or_else(|e| e.into_inner());
             let mut st = me.sat.lock().unwrap_or_else(|e| e.into_inner());
-            // The component's `saturation` is the vanilla saturation modifier:
-            // gain = modifier * nutrition * 2.
             (*f, *st) = FoodData::values_after_eating(
                 *f,
                 *st,
                 fc.nutrition as i32,
-                fc.saturation * fc.nutrition as f32 * 2.0,
+                fc.saturation,
             );
             drop(st);
             drop(f);
@@ -30980,18 +30980,11 @@ fn stack_food(st: &Stack) -> Option<FoodComponent> {
     let (nutrition, saturation, can_always_eat) = if ominous {
         (0, 0.0, true)
     } else if stew {
-        // 7.2 gain over 6 nutrition is a 0.6 saturation modifier.
-        (6, 0.6, false)
+        (6, 7.2, false)
+    } else if nutrition > 0 {
+        (nutrition, sat_value(st.0), always_edible(st.0))
     } else {
-        (
-            nutrition,
-            if nutrition > 0 {
-                sat_value(st.0) / (2 * nutrition) as f32
-            } else {
-                0.0
-            },
-            always_edible(st.0),
-        )
+        (nutrition, 0.0, always_edible(st.0))
     };
     let bottle_drink = matches!(
         item_to_name(st.0),
@@ -33831,7 +33824,7 @@ mod v1211_comp_tests {
         let st = (carrot, 1, vec![(COMP_FOOD, data)]);
         let fc = stack_food(&st).unwrap();
         assert_eq!(fc.nutrition, 20);
-        assert!((fc.saturation - 0.9).abs() < 1e-6);
+        assert!((fc.saturation - 36.0).abs() < 1e-4);
         assert!(fc.can_always_eat);
         assert_eq!(fc.effects, vec![(1, 1.0), (5, 0.5)]);
         // Effects surface through the eat path in folded (prob%, id, amp, ticks).

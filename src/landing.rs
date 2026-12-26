@@ -370,18 +370,14 @@ fn fall_on_for_block(name: &str, suppressing_bounce: bool, dripstone_tip_up: boo
             damage_multiplier: 2.0,
             source: FallSource::Stalagmite,
         },
-        // `SlimeBlock.fallOn`: a sneak-suppressed bounce delegates to the
-        // default `Block.fallOn`, otherwise the landing deals no damage.
+        // `SlimeBlock.fallOn`: sneaking delegates to damage, else no damage.
         "minecraft:slime_block" => FallOn {
             distance_scale: 1.0,
             distance_offset: 0.0,
             damage_multiplier: if suppressing_bounce { 1.0 } else { 0.0 },
             source: FallSource::Fall,
         },
-        // `BedBlock.fallOn` halves the distance it hands to `Block.fallOn`, so
-        // the full 3.0 safe distance still comes off the halved value. This is
-        // not a 0.5 multiplier on the damage: a 5-block fall onto a bed is
-        // ceil(2.5 - 3.0) = 0, while (5 - 3) * 0.5 would round up to 1.
+        // `BedBlock.fallOn` halves the distance before the safe distance comes off.
         _ if is_bed_block(name) => FallOn {
             distance_scale: 0.5,
             distance_offset: 0.0,
@@ -392,18 +388,8 @@ fn fall_on_for_block(name: &str, suppressing_bounce: bool, dripstone_tip_up: boo
     }
 }
 
-/// The vanilla fall-on kernel, shared by every landing a block can reshape (the
-/// player path today, a mob path later): the override scales and offsets the
-/// fall distance *first*, the safe distance comes off that result, and
-/// `calculateFallDamage` then multiplies and rounds up. The order is the
-/// contract — scaling after the subtraction would turn a 5-block drop onto a bed
-/// into a hurt even though the bed's halved distance is free.
-///
-/// Vanilla 1.21.1 `LivingEntity.calculateFallDamage`: `Mth.ceil((double)
-/// ((fallDistance - safeFallDistance) * damageMultiplier) *
-/// fallDamageMultiplier)`, with the second product in `f64`. The
-/// `FALL_DAMAGE_IMMUNE` tag check that precedes it is the caller's gate: an
-/// immune entity never reaches this kernel.
+/// Vanilla fall-on kernel: override reshape first, safe distance, `Mth.ceil`
+/// damage multiplier; `FALL_DAMAGE_IMMUNE` is the caller's gate.
 pub fn fall_impact(distance: f32, fall_on: FallOn, attributes: FallAttributes) -> FallImpact {
     let distance = distance * fall_on.distance_scale + fall_on.distance_offset;
     let excess = distance - attributes.safe_fall_distance;
@@ -420,14 +406,7 @@ pub fn fall_impact(distance: f32, fall_on: FallOn, attributes: FallAttributes) -
     }
 }
 
-/// One attribute total for `key`, read through the shared attribute provider.
-///
-/// `attr_of` resolves the stored base together with the equipment modifiers and
-/// the mod clamp, but its answer for an entity with no stored row is the
-/// provider's seed default — `0.0` for everything outside the three attributes
-/// this server writes at join. A vanilla attribute instance starts from the
-/// registry default instead, so an absent row keeps the vanilla value declared
-/// here.
+/// Attribute total for `key`; an absent row keeps the vanilla default.
 fn attribute_total(key: &str, name: &str, vanilla_default: f32) -> f32 {
     // The table guard has to be released first: `attr_of` takes the same lock.
     let stored = {
@@ -441,9 +420,7 @@ fn attribute_total(key: &str, name: &str, vanilla_default: f32) -> f32 {
     }
 }
 
-/// The fall attributes vanilla `calculateFallDamage` reads for one entity key
-/// (`p:<name>` for a player, `e:<eid>` for a mob). `jump_boost_bonus` is passed
-/// in rather than read here so the caller owns the effects lock.
+/// Fall attributes for `p:<name>` / `e:<eid>`; caller owns the effects lock.
 pub fn fall_attributes(key: &str, jump_boost_bonus: f32) -> FallAttributes {
     FallAttributes {
         safe_fall_distance: attribute_total(
@@ -502,13 +479,9 @@ pub fn fall_on_at_state(state: u32, suppressing_bounce: bool) -> FallOn {
     fall_on_for_block(name, suppressing_bounce, dripstone_tip_up)
 }
 
-/// Blocks whose collision resets vanilla fall distance while the entity is
-/// inside them (`makeStuckInBlock`), plus liquids and climbable blocks whose
-/// `travel`/`onClimbable` paths reset it every tick.
-///
-/// DEBT (AGENTS.md exception): the vanilla owners are per-class overrides —
-/// `CobwebBlock`/`SweetBerryBushBlock`/`PowderSnowBlock.entityInside`,
-/// `LiquidBlock`, and the datapack `#minecraft:climbable` tag.
+/// Blocks/liquids/climbables resetting fall distance. DEBT (AGENTS.md
+/// exception): per-class overrides (`entityInside`/`LiquidBlock`) and the
+/// datapack `#minecraft:climbable` tag lack an extracted table.
 fn resets_fall_distance(name: &str) -> bool {
     if matches!(
         name,
@@ -735,8 +708,7 @@ pub fn wither_rose_effect_ticks(block_name: &str, invulnerable: bool) -> Option<
     (block_name == "minecraft:wither_rose" && !invulnerable).then_some(40)
 }
 
-/// Vanilla 1.21.1 `SlimeBlock.stepOn`: when `|vy| < 0.1` and the entity is not
-/// stepping carefully (sneaking), horizontal motion scales by `0.4 + |vy| * 0.2`.
+/// `SlimeBlock.stepOn`: `|vy| < 0.1` outside sneaking scales by `0.4 + |vy| * 0.2`.
 pub fn slime_step_on_speed_scale(abs_vy: f64, stepping_carefully: bool) -> Option<f64> {
     if !abs_vy.is_finite() || abs_vy >= 0.1 || stepping_carefully {
         return None;
@@ -744,18 +716,21 @@ pub fn slime_step_on_speed_scale(abs_vy: f64, stepping_carefully: bool) -> Optio
     Some(0.4 + abs_vy * 0.2)
 }
 
-/// Vanilla 1.21.1 `SlimeBlock.updateEntityAfterFallOn`: bouncing reverses the
-/// downward impact speed (`sqrt(2 * g * fall_distance)` with `g = 0.08` b/t^2),
-/// suppressed when sneaking or on trivial drops.
-pub fn slime_bounce_velocity(fall_distance: f64, suppressing_bounce: bool) -> Option<f64> {
-    if suppressing_bounce || !fall_distance.is_finite() || fall_distance <= 0.5 {
-        return None;
-    }
-    Some((2.0 * 0.08 * fall_distance).sqrt().min(3.5))
+/// `SlimeBlock.updateEntityAfterFallOn`/`bounceUp`: a non-sneaking landing
+/// reflects `-dy`; sneaking (`Block.updateEntityAfterFallOn`) zeroes y.
+pub fn slime_bounce_velocity(landing_dy: f64, suppressing_bounce: bool) -> Option<f64> {
+    if suppressing_bounce { return Some(0.0); }
+    if !landing_dy.is_finite() || landing_dy >= 0.0 { return None; }
+    Some(-landing_dy)
+}
+/// `BedBlock.bounceUp`: `-dy * 0.66` for a LivingEntity; sneaking zeroes y.
+pub fn bed_bounce_velocity(landing_dy: f64, suppressing_bounce: bool) -> Option<f64> {
+    if suppressing_bounce { return Some(0.0); }
+    if !landing_dy.is_finite() || landing_dy >= 0.0 { return None; }
+    Some(-landing_dy * 0.66)
 }
 
-/// Vanilla 1.21.1 `MagmaBlock.stepOn`: `1.0` `hot_floor` damage unless sneaking,
-/// wearing Frost Walker, or fire-immune.
+/// `MagmaBlock.stepOn`: `1.0` `hot_floor` damage unless sneaking/Frost Walker/immune.
 pub fn magma_step_on_damage(
     sneaking: bool,
     has_frost_walker: bool,
@@ -768,8 +743,7 @@ pub fn magma_step_on_damage(
     }
 }
 
-/// Vanilla 1.21.1 `BlockBehaviour.Properties.speedFactor` for slow-walking
-/// surfaces (`soul_sand` and `honey_block` both use `0.4`).
+/// `BlockBehaviour.Properties.speedFactor` (`soul_sand`/`honey_block` = 0.4).
 pub fn block_speed_factor(block_name: &str) -> f32 {
     match block_name {
         "minecraft:soul_sand" | "minecraft:honey_block" => 0.4,
@@ -777,9 +751,7 @@ pub fn block_speed_factor(block_name: &str) -> f32 {
     }
 }
 
-/// Vanilla 1.21.1 `TurtleEggBlock.destroyEgg`: `1 / chance` roll (`100` for
-/// `stepOn`, `3` for `fallOn`) when not stepping carefully and destruction is
-/// permitted.
+/// `TurtleEggBlock.destroyEgg`: `1 / chance` when not sneaking and allowed.
 pub fn turtle_egg_destroy_roll(
     chance: u32,
     roll: u32,
@@ -1362,10 +1334,35 @@ fn dispatch_step_on(me: &Client, step: &MoveStep, pos: (i32, i32, i32), state: u
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct PlayerFallState {
+    distance: f64,
+    fall_from: f64,
+    tracked: bool,
+}
+const MAX_PLAYER_FALL_STATES: usize = 4096;
+static PLAYER_FALL_STATES: OnceLock<Mutex<HashMap<i32, PlayerFallState>>> = OnceLock::new();
+fn player_fall_states() -> &'static Mutex<HashMap<i32, PlayerFallState>> {
+    PLAYER_FALL_STATES.get_or_init(Mutex::default)
+}
+/// Real accumulated `Entity.fallDistance` (the sum of `-dy` on airborne ticks).
+pub(crate) fn player_fall_distance(c: &Client) -> f64 {
+    let peak = *c.fall_from.lock().unwrap_or_else(|e| e.into_inner());
+    player_fall_states().lock().unwrap_or_else(|e| e.into_inner())
+        .get(&c.eid)
+        .filter(|s| s.tracked && (s.fall_from - peak).abs() <= 1e-9)
+        .map_or(0.0, |s| s.distance)
+}
+fn save_player_fall_state(eid: i32, distance: f64, fall_from: f64) {
+    let mut states = player_fall_states().lock().unwrap_or_else(|e| e.into_inner());
+    if states.len() >= MAX_PLAYER_FALL_STATES && !states.contains_key(&eid) {
+        if let Some(stale) = states.keys().next().copied() { states.remove(&stale); }
+    }
+    states.insert(eid, PlayerFallState { distance, fall_from, tracked: true });
+}
+
 pub fn player_move(me: &Arc<Client>, previous_y: f64, previous_ground: bool) {
-    // A spectator's move never lands on anything, so no trample, no fall
-    // damage and no fall bookkeeping runs for them — the client still reports
-    // `on_ground`, but vanilla never acts on it.
+    // A spectator's move never lands on anything (no trample/fall bookkeeping).
     let game_mode = *me.gm.lock().unwrap_or_else(|e| e.into_inner());
     if !landing_reaches_the_world(game_mode) {
         return;
@@ -1379,9 +1376,7 @@ pub fn player_move(me: &Arc<Client>, previous_y: f64, previous_ground: bool) {
     let sneaking = *me.sneaking.lock().unwrap_or_else(|e| e.into_inner());
     let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
     let water = name_to_state("water").unwrap_or(u32::MAX);
-    // Block containing a point in the player's current dimension. Uses the
-    // non-generating loaded-chunk lookup so moving over frontier chunks never
-    // blocks the network worker on `gen_lock_dim`.
+    // Non-generating loaded-chunk lookup for a point in the player's dimension.
     let block_containing = |px: f64, py: f64, pz: f64| {
         block_at_loaded_dim(dim, px.floor() as i32, py.floor() as i32, pz.floor() as i32)
             .unwrap_or(0)
@@ -1398,24 +1393,33 @@ pub fn player_move(me: &Arc<Client>, previous_y: f64, previous_ground: bool) {
     let inside_resets_fall = dispatch_entity_inside(me, &step, feet);
     let gliding = *me.fall_fly.lock().unwrap_or_else(|e| e.into_inner());
     let mut peak = me.fall_from.lock().unwrap_or_else(|e| e.into_inner());
+    let mut fall_distance = {
+        let mut states = player_fall_states().lock().unwrap_or_else(|e| e.into_inner());
+        let state = states.entry(me.eid).or_default();
+        if state.tracked && (state.fall_from - *peak).abs() > 1e-9 {
+            state.distance = 0.0;
+        }
+        state.tracked = true;
+        state.fall_from = *peak;
+        state.distance
+    };
     if !ground && y > *peak {
         *peak = y;
     }
     if !ground {
-        // Vanilla resets the fall distance every tick while the entity is in a
-        // liquid, stuck in a speed-multiplying block, or on a climbable. The two
-        // positions the existing liquid probes already sample cover the rest of
-        // that set (cobweb/powder snow/sweet berries and the vine family).
         let head = block_containing(x, y + 1.0, z);
-        let resets = gliding
-            || inside_resets_fall
+        let resets = inside_resets_fall
             || feet == water
             || head == water
             || block_resets_fall_distance(feet)
             || block_resets_fall_distance(head);
         if resets {
             *peak = y;
+            fall_distance = 0.0;
+        } else if y < previous_y {
+            fall_distance += previous_y - y;
         }
+        save_player_fall_state(me.eid, fall_distance, *peak);
     }
     if ground {
         let step_pos = (x.floor() as i32, (y - 0.2).floor() as i32, z.floor() as i32);
@@ -1429,15 +1433,13 @@ pub fn player_move(me: &Arc<Client>, previous_y: f64, previous_ground: bool) {
     }
     if previous_ground {
         *peak = y;
+        save_player_fall_state(me.eid, 0.0, y);
         return;
     }
-    // Vanilla `Entity.checkFallDamage` (`bsr.a(DZLdtc;Ljd;)V`) accumulates
-    // `-dy` into `fallDistance` only when `!onGround`. On the `onGround == true`
-    // landing tick, `dy` for the landing step is not added before `fallOn` runs
-    // and `resetFallDistance()` clears it.
-    let distance = (*peak - previous_y).max(0.0);
+    let distance = fall_distance.max(0.0);
     *peak = y;
     drop(peak);
+    save_player_fall_state(me.eid, 0.0, y);
     let position = (x.floor() as i32, (y - 0.2).floor() as i32, z.floor() as i32);
     let state = block_at_dim(dim, position.0, position.1, position.2);
     let wet = block_containing(x, y - 0.5, z) == water || block_containing(x, y, z) == water;
@@ -1478,20 +1480,17 @@ pub fn player_move(me: &Arc<Client>, previous_y: f64, previous_ground: bool) {
             let _ = destroy_turtle_egg(dim, position, state);
         }
     }
-    // `SlimeBlock.updateEntityAfterFallOn`: bounce upward unless sneaking.
-    if breg().is_some_and(|reg| reg.name_of(state) == "minecraft:slime_block") {
-        if let Some(bounce_vy) = slime_bounce_velocity(distance, sneaking) {
-            send_player_velocity(me, dx, bounce_vy, dz);
-            play_world_sound(
-                dim,
-                "block.slime_block.fall",
-                SOUND_SOURCE_BLOCKS,
-                x,
-                y,
-                z,
-                1.0,
-                1.0,
-            );
+    // `SlimeBlock`/`BedBlock`.updateEntityAfterFallOn: reflect `-dy` (bed *0.66).
+    let block_name = breg().map(|reg| reg.name_of(state));
+    let bounce = if block_name == Some("minecraft:slime_block") {
+        slime_bounce_velocity(y - previous_y, sneaking)
+    } else if block_name.is_some_and(is_bed_block) {
+        bed_bounce_velocity(y - previous_y, sneaking)
+    } else { None };
+    if let Some(bounce_vy) = bounce {
+        send_player_velocity(me, dx, bounce_vy, dz);
+        if block_name == Some("minecraft:slime_block") {
+            play_world_sound(dim, "block.slime_block.fall", SOUND_SOURCE_BLOCKS, x, y, z, 1.0, 1.0);
         }
     }
     // Cancellation changes farmland conversion only; the existing damage path still runs.
@@ -1518,14 +1517,8 @@ pub fn player_move(me: &Arc<Client>, previous_y: f64, previous_ground: bool) {
             return;
         }
         // `LivingEntity.hurt` -> `getFallSound(damage)` + `playBlockFallSound`:
-        // both fire only when the computed damage is positive, both travel
-        // through `Entity.playSound` — the entity's own sound source at the
-        // entity position — and the block thud uses the `SoundType` of the
-        // block under the feet (`BlockPos.containing(x, y - 0.2, z)`, which is
-        // the same `position`/`state` this function already sampled). Players
-        // override the fall-sound pair to `entity.player.*`; `damage > 4`
-        // (the integer-truncated damage, like vanilla's `if_icmple`) picks the
-        // big variant.
+        // positive damage only, entity source/position, players override to
+        // `entity.player.*`; `damage > 4` picks the big variant.
         let fall_sound = if breg().is_some_and(|reg| reg.name_of(state) == "minecraft:powder_snow")
         {
             powder_snow_fall_sound(impact.damage)
@@ -2386,9 +2379,11 @@ mod tests {
         assert!((slow - 0.41).abs() < 1e-12);
         assert_eq!(slime_step_on_speed_scale(0.05, true), None);
         assert_eq!(slime_step_on_speed_scale(0.15, false), None);
-        assert!(slime_bounce_velocity(4.0, false).is_some_and(|v| (v - 0.8).abs() < 1e-12));
-        assert_eq!(slime_bounce_velocity(4.0, true), None);
+        assert_eq!(slime_bounce_velocity(-4.0, false), Some(4.0));
+        assert_eq!(slime_bounce_velocity(-4.0, true), Some(0.0));
         assert_eq!(slime_bounce_velocity(0.4, false), None);
+        assert!(bed_bounce_velocity(-4.0, false).is_some_and(|v| (v - 2.64).abs() < 1e-12));
+        assert_eq!(bed_bounce_velocity(-4.0, true), Some(0.0));
 
         // MagmaBlock.stepOn: sneaking, Frost Walker, and fire immunity protect.
         assert_eq!(magma_step_on_damage(false, false, false), Some(1.0));

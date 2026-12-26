@@ -180,6 +180,7 @@ impl GpuApp {
             mouse_pos: (0, 0),
             left_mouse_held: false,
             right_mouse_held: false,
+            miss_time: 0,
             right_click_delay: RightClickDelay::default(),
             use_repeat_accum: 0.0,
             use_hold_secs: 0.0,

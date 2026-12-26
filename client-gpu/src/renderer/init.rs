@@ -1027,6 +1027,7 @@ impl GpuRenderer {
             world_env_sky_flash_ticks: 0,
             world_env_camera_fluid: crate::atmosphere::CameraFluid::None,
             world_env_snowy: false,
+            fog_modifiers: (1.0, false, false, false, false, false),
             world_env_moon_phase: 0,
             world_env_sun_dir: [0.0; 3],
             world_env_time_secs: 0.0,

@@ -1562,6 +1562,7 @@ pub struct GpuRenderer {
     /// the `FogType` the fog colour and range producers resolve.
     world_env_camera_fluid: crate::atmosphere::CameraFluid,
     world_env_snowy: bool,
+    fog_modifiers: (f32, bool, bool, bool, bool, bool),
     world_env_moon_phase: u8,
     world_env_sun_dir: [f32; 3],
     world_env_time_secs: f32,

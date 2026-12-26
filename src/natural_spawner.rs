@@ -319,11 +319,11 @@ pub(crate) fn is_right_distance_to_player(dist_sq: f64) -> bool {
     dist_sq.is_finite() && dist_sq > SPAWN_MIN_PLAYER_DIST_SQ
 }
 
-/// `NaturalSpawner.isValidSpawnPostitionForType` is the upper bound: a type
-/// that may not spawn far from a player is rejected past its category's
-/// `getDespawnDistance()` — 128 for every category except `WaterAmbient`, 64.
+/// `isValidSpawnPostitionForType`'s upper bound: non-`Creature` types stop at
+/// their `getDespawnDistance()`; `Creature` has `canSpawnFarFromPlayer` and skips it.
 pub(crate) fn within_spawn_distance(dist_sq: f64, category: MobCategory) -> bool {
-    dist_sq.is_finite() && dist_sq <= category.despawn_distance() * category.despawn_distance()
+    let cap = category.despawn_distance();
+    dist_sq.is_finite() && (category == MobCategory::Creature || dist_sq <= cap * cap)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1301,16 +1301,12 @@ struct SpawnPack {
 }
 
 impl SpawnPack {
-    /// `Mth.floor(random.nextFloat() * 4.0F)`: the attempt bound starts at
-    /// 0..=3 attempts and `spawnCategoryForPosition` replaces it with the
-    /// selected spawner's pack size, so the first roll alone decides whether a
-    /// group walks at all.
+    /// `Mth.ceil(random.nextFloat() * 4.0F)`: 1..=4 attempts, replaced by pack size.
     fn new(origin: NaturalSpawnPos, roll: f32) -> Self {
         Self {
             pos: origin,
-            // Vanilla `NaturalSpawner` rolls `Mth.floor(rand * 4.0F)` pack
-            // attempts, so a quarter of packs probe nothing at all.
-            attempts: (roll * 4.0).floor() as i32,
+            // Vanilla `Mth.ceil(rand * 4.0F)`; only an exact zero walks none.
+            attempts: ((roll * 4.0).ceil() as i32).clamp(0, 4),
             tried: 0,
         }
     }
@@ -2105,6 +2101,9 @@ fn spawn_nightly_hostile_scratch_bounded(
             continue;
         };
         let origin = NaturalSpawnPos { x: ox, y: oy, z: oz };
+        if reg.is_some_and(|r| r.is_redstone_conductor(block_at_dim(dim, ox, oy, oz))) {
+            continue;
+        }
         let mut chunk_spawned = 0u32;
         'packs: for _ in 0..3 {
             let mut pack = SpawnPack::new(origin, rng.next_f32());
@@ -2412,6 +2411,9 @@ fn spawn_natural_category_scratch_bounded(
             continue;
         }
         let origin = NaturalSpawnPos { x: ox, y: oy, z: oz };
+        if reg.is_redstone_conductor(block_at_dim(dim, ox, oy, oz)) {
+            continue;
+        }
         let mut chunk_spawned = 0u32;
         'packs: for _ in 0..3 {
             let mut pack = SpawnPack::new(origin, rng.next_f32());
@@ -3183,11 +3185,8 @@ mod natural_spawner_tests {
     use super::spawn_world_test_support::{NaturalSpawnCandidate, SpawnWorld};
     use super::*;
 
-/// `spawnCategoryForChunk` for one chunk: the category gate is read once, then up to
-/// three groups walk their `nextInt(6)-nextInt(6)` jitter on the same Y slice, each
-/// rolling its own `Mth.floor(nextFloat() * 4)` attempt bound and replacing it with the
-/// chosen spawner's pack size. `spawnCategoryForPosition` never re-reads the counters, so
-/// an admitted pack carries the category count past the cap.
+/// `spawnCategoryForChunk` reads the cap once, then up to three groups jitter on
+/// the same Y slice with `Mth.ceil(nextFloat() * 4)` attempts replaced by pack size.
 fn try_spawn_mob_group(
     world: &mut impl SpawnWorld,
     state: &mut NaturalSpawnState,
@@ -3560,6 +3559,7 @@ fn try_spawn_mob_group(
         assert!(is_right_distance_to_player(129.0 * 129.0));
         assert!(within_spawn_distance(128.0 * 128.0, MobCategory::Monster));
         assert!(!within_spawn_distance(129.0 * 129.0, MobCategory::Monster));
+        assert!(within_spawn_distance(1.0e9, MobCategory::Creature));
         assert_eq!(MobCategory::WaterAmbient.despawn_distance(), 64.0);
         assert!(within_spawn_distance(
             64.0 * 64.0,
@@ -4070,19 +4070,20 @@ fn try_spawn_mob_group(
         );
     }
 
-    /// The group's own roll is `Mth.floor(random.nextFloat() * 4.0F)`, so a
-    /// roll below 0.25 walks no positions at all and the top bucket is 3.
+    /// `Mth.ceil(random.nextFloat() * 4.0F)` buckets: 0 only on exact zero, else 1..=4.
     #[test]
-    fn pack_attempt_bound_is_the_floor_of_the_group_roll() {
+    fn pack_attempt_bound_is_the_ceil_of_the_group_roll() {
         for (roll, attempts) in [
             (0.0f32, 0),
-            (0.2499, 0),
+            (0.0001, 1),
+            (0.2499, 1),
             (0.25, 1),
-            (0.4999, 1),
+            (0.2501, 2),
             (0.5, 2),
-            (0.7499, 2),
+            (0.5001, 3),
             (0.75, 3),
-            (0.9999, 3),
+            (0.7501, 4),
+            (0.9999, 4),
         ] {
             assert_eq!(
                 SpawnPack::new(pos(0, 64, 0), roll).attempts,
@@ -4091,9 +4092,7 @@ fn try_spawn_mob_group(
             );
         }
 
-        // A group admitted below a quarter consumes no jitter draws and yields
-        // no position, which is what stops a `ceil` bound from adding a pack.
-        let mut pack = SpawnPack::new(pos(0, 64, 0), 0.2499);
+        let mut pack = SpawnPack::new(pos(0, 64, 0), 0.0);
         let mut draws = 0;
         while pack
             .next_pos(|_| {
@@ -6276,6 +6275,7 @@ mod natural_spawner_alpha5_tests {
         assert!(is_right_distance_to_player(128.0 * 128.0 + 0.01));
         assert!(within_spawn_distance(128.0 * 128.0, MobCategory::Monster));
         assert!(!within_spawn_distance(128.0 * 128.0 + 0.01, MobCategory::Monster));
+        assert!(within_spawn_distance(1.0e9, MobCategory::Creature));
         assert!(!is_right_distance_to_player(f64::NAN));
         assert!(!within_spawn_distance(f64::NAN, MobCategory::Monster));
 

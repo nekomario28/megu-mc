@@ -753,14 +753,21 @@ impl GpuApp {
     /// rendered camera share one eye origin and look vector.
     pub(in crate::window) fn tick_live_interactions(&mut self, dt: f32, gameplay_modal_open: bool) {
         let gameplay_active = self.ui.screen == Screen::InGameHud && !gameplay_modal_open;
+        if !gameplay_active {
+            self.miss_time = 10_000;
+        } else if !self.left_mouse_held {
+            self.miss_time = 0;
+        }
         if let Some(live) = &mut self.live {
             if gameplay_active {
                 if self.left_mouse_held {
-                    let target = match live.crosshair_pick() {
-                        Some(CrosshairPick::Block(hit)) => Some((hit.block_pos, hit.face as i8)),
-                        _ => None,
-                    };
-                    live.tick_mining(dt, target);
+                    if self.miss_time == 0 && !live.is_using_item() {
+                        let target = match live.crosshair_pick() {
+                            Some(CrosshairPick::Block(hit)) => Some((hit.block_pos, hit.face as i8)),
+                            _ => None,
+                        };
+                        live.tick_mining(dt, target);
+                    }
                 } else {
                     live.cancel_mining();
                 }
@@ -1126,6 +1133,7 @@ impl GpuApp {
 
     fn sync_live_scene(&mut self, rain_level: f32, elapsed_secs: f32) {
         let (glint_speed, glint_strength) = self.glint_uniforms();
+        let view_camera = self.session_view_camera();
         let Some(live) = &mut self.live else {
             // No session: never leave a stale first-person hand or LOD mesh on screen.
             if let Some(active) = self.active.as_mut() {
@@ -1163,7 +1171,7 @@ impl GpuApp {
         // third-person view that dips under water or into lava fogs like
         // vanilla instead of following the player's eye (audit CAM-9).
         let aspect = active.size.width.max(1) as f32 / active.size.height.max(1) as f32;
-        let camera_fluid = live.camera_fluid_kind(&self.camera, aspect);
+        let camera_fluid = live.camera_fluid_kind(&view_camera, aspect);
         active.renderer.set_world_env_frame(
             dimension_kind,
             rain_level,
@@ -1189,12 +1197,34 @@ impl GpuApp {
         active
             .renderer
             .set_fog_mob_effects(blindness_ticks, darkness_ticks, darkness_blend);
+        let closer_water_fog =
+            biome_id_at_position(&live.world, view_camera.position.map(f64::from)).is_some_and(
+                |bid| {
+                    live.world.registry_has_tag(
+                        "minecraft:worldgen/biome",
+                        "minecraft:has_closer_water_fog",
+                        bid as i32,
+                    )
+                },
+            );
+        let boss_world_fog = live
+            .boss_bars
+            .values()
+            .any(|b| b.action != 1 && (b.flags & 0x02) != 0);
+        active.renderer.set_fog_modifiers(
+            live.water_vision(),
+            closer_water_fog,
+            live.is_spectator(),
+            live.has_fire_resistance(),
+            live.has_darkness_effect(),
+            boss_world_fog,
+        );
         // `ClientLevel.getSkyColor`/`FogRenderer.setupColor` read the biome
         // `SpecialEffects` at the camera: `biome_visuals` in
         // `assets/vanilla_world_facts_1211.json` carries the sky, fog and
         // water-fog colours the biome palette id at the camera selects.
         if let Some((sky, fog, water_fog)) =
-            live_biome_atmosphere(live, camera_position.map(f64::from))
+            live_biome_atmosphere(live, view_camera.position.map(f64::from))
         {
             active
                 .renderer
@@ -1240,12 +1270,14 @@ impl GpuApp {
         // arm stays at rest. The offhand snapshot is built from the
         // un-gated values, then the main hand is masked below.
         let offhand_name = live.hud.offhand.clone();
-        let offhand_vm = offhand_first_person_viewmodel(
+        let mut offhand_vm = offhand_first_person_viewmodel(
             &vm,
             offhand_name.clone(),
             self.viewmodel_swing_hand,
             self.viewmodel_item_use_hand,
         );
+        let offhand_partial = live.tick_partial();
+        offhand_vm.equip_progress = live.offhand_equip_progress(offhand_partial);
         let mut vm = vm;
         if !self.ui.settings.vanilla.view_bobbing {
             // `ItemInHandRenderer.tick` computes both bob axes only while

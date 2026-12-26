@@ -367,17 +367,16 @@ pub(in crate::window) fn vanilla_glint_uniforms(vanilla: &megu_ui::vanilla_optio
 }
 
 /// Movement-speed attribute ratio behind the FOV pipeline: vanilla `speed`
-/// adds `+20%` and `slowness` `-15%` per level as total multipliers, so the
-/// ratio is `1 + 0.2·speedLevel - 0.15·slownessLevel` relative to the
-/// ability's walking speed. Reads the HUD's effect mirror, i.e. the same
-/// visible-effect set the rest of the interface reflects.
+/// and `slowness` each apply a total multiplier per level, so Speed multiplies
+/// the ratio by `1 + 0.2·level` and Slowness by `1 - 0.15·level` rather than
+/// adding into one sum. Reads the HUD's effect mirror.
 pub(in crate::window) fn status_effect_speed_ratio(effects: &[megu_ui::state::LiveStatusEffect]) -> f32 {
     let mut ratio = 1.0f32;
     for effect in effects {
         let level = f32::from(effect.amplifier) + 1.0;
         match effect.effect_id {
-            1 => ratio += 0.2 * level,
-            2 => ratio -= 0.15 * level,
+            1 => ratio *= 1.0 + 0.2 * level,
+            2 => ratio *= 1.0 - 0.15 * level,
             _ => {}
         }
     }

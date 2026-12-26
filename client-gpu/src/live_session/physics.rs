@@ -29,6 +29,10 @@ const ATTACK_SPEED_ATTRIBUTE: &str = "minecraft:generic.attack_speed";
 /// registry default (attacks per second) when no synced instance arrived.
 const BARE_HAND_ATTACK_SPEED: f32 = 4.0;
 
+/// `MobEffects.<clinit>` fallbacks when the graphics-facts artifact is absent.
+const JUMP_BOOST_EFFECT_ID: i32 = 7;
+const FIRE_RESISTANCE_EFFECT_ID: i32 = 11;
+
 /// `Player.attackStrengthTicker`'s ceiling: `LivingEntity.tick` stops counting
 /// at 100 (`if (this.attackStrengthTicker < 100) ++`).
 const ATTACK_STRENGTH_MAX_TICKER: f32 = 100.0;
@@ -62,7 +66,7 @@ pub(in crate::live_session) struct MiningState {
     pub(in crate::live_session) state_id: Option<u32>,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub(in crate::live_session) struct ItemUseState {
     pub(in crate::live_session) active: bool,
     pub(in crate::live_session) on_block: bool,
@@ -72,6 +76,50 @@ pub(in crate::live_session) struct ItemUseState {
     /// `InteractionHand` this use was started on, so `is_scoping` can read the
     /// stack the player is actually using.
     pub(in crate::live_session) hand: i32,
+    /// `ItemInHandRenderer`'s equip heights and their previous-tick copies.
+    pub(in crate::live_session) main_hand_height: f32,
+    pub(in crate::live_session) off_hand_height: f32,
+    pub(in crate::live_session) o_main_hand_height: f32,
+    pub(in crate::live_session) o_off_hand_height: f32,
+    main_hand_token: u64,
+    off_hand_token: u64,
+}
+
+impl Default for ItemUseState {
+    fn default() -> Self {
+        Self {
+            active: false,
+            on_block: false,
+            elapsed: 0.0,
+            place_timer: 0.0,
+            kind: FirstPersonUseKind::None,
+            hand: 0,
+            main_hand_height: 1.0,
+            off_hand_height: 1.0,
+            o_main_hand_height: 1.0,
+            o_off_hand_height: 1.0,
+            main_hand_token: hand_item_token(0, None),
+            off_hand_token: hand_item_token(9, None),
+        }
+    }
+}
+
+/// Stable identity token for the hand stack: a hotbar slot or item change
+/// resets `ItemInHandRenderer.mainHandItem`/`offHandItem` to a new stack.
+fn hand_item_token(slot: i32, name: Option<&str>) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut mix = |byte: u8| {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    };
+    for byte in (slot as u32).to_le_bytes() {
+        mix(byte);
+    }
+    match name {
+        Some(name) => name.bytes().for_each(&mut mix),
+        None => mix(0xff),
+    }
+    hash
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -309,19 +357,8 @@ pub(in crate::live_session) fn use_kind_from_anim(
     }
 }
 
-/// The item class a *name* can still name, for a stack neither the `item_use`
-/// artifact nor its own component patch describes.
-///
-/// The pose itself is data: `item_use.entries[*].use_anim` carries every shipped
-/// item class, and `Item.getUseAnimation`'s `EAT` branch is the stack's
-/// `minecraft:food` component (see [`item_stack_food_component`]), so this list
-/// deliberately answers neither. What is left is the class-family suffix an
-/// artifact-less session has no other source for: a bow, crossbow, shield or
-/// trident is its exact id here, exactly as the vanilla classes that override
-/// `getUseAnimation` are, and the drink ids are the subclasses that do the same.
-///
-/// The hand-written vanilla food list this used to carry was the last
-/// `vanilla_registry_tables` entry in the crate; the component replaced it.
+/// Name fallback for artifact-less stacks: vanilla subclass families only;
+/// food stays a component fact.
 pub(in crate::live_session) fn use_kind_from_name(name: &str) -> FirstPersonUseKind {
     if name.contains("potion")
         || name.contains("milk")
@@ -342,18 +379,8 @@ pub(in crate::live_session) fn use_kind_from_name(name: &str) -> FirstPersonUseK
     }
 }
 
-/// `ItemStack.has(DataComponents.FOOD)` from a decoded 767 component patch, or
-/// `None` when the patch says nothing and the item prototype decides.
-///
-/// Vanilla's predicate is `patch adds it || prototype has it`, vetoed by a
-/// removal in the patch. The prototype half belongs to the item, so it is the
-/// `item_use` artifact's `EAT` row for a vanilla item and a mod's own component
-/// defaults for anything else; only the patch half is a per-stack wire fact.
-///
-/// This is the structural route vanilla uses in `Item.getUseAnimation`'s base
-/// implementation (`has(FOOD) ? EAT : NONE`), so it answers for a modded food
-/// item and for `/give minecraft:stick[minecraft:food={…}]` without naming
-/// either — no item names, no food list.
+/// `ItemStack.has(FOOD)` from a decoded 767 patch: added/removed overrides,
+/// `None` lets the artifact prototype row decide.
 pub(in crate::live_session) fn item_stack_food_component(
     stack: &ItemStackComponents,
 ) -> Option<bool> {
@@ -365,6 +392,15 @@ pub(in crate::live_session) fn item_stack_food_component(
         .iter()
         .any(|patch| patch.type_id == COMP_FOOD)
         .then_some(true)
+}
+
+fn interp_equip_height(before: f32, after: f32, partial: f32) -> f32 {
+    let p = if partial.is_finite() {
+        partial.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (before + (after - before) * p).clamp(0.0, 1.0)
 }
 
 impl LiveSession {
@@ -454,14 +490,8 @@ impl LiveSession {
         // Minecraft physics uses positive values for left.
         let minecraft_strafe = -strafe;
         const STEP: f32 = PHYSICS_TICK_SECS;
-        // `Player.getFlyingSpeed()` is `Abilities.getFlyingSpeed` (0.05,
-        // doubled while sprinting), and the kernel's creative-fly branch adds
-        // exactly that as the horizontal acceleration while dragging by 0.91; it
-        // also owns the vertical `flyingSpeed * 3.0` impulse (`LocalPlayer.aiStep`
-        // adds it before travel) and the 0.6 pre-tick retention, so a held jump
-        // climbs 0.15, 0.24, ... and settles at 0.375 blocks/tick (0.225 carried).
-        // The input therefore crosses unchanged and the ability speed is the one
-        // thing this lane has to hand the kernel.
+        // `Player.getFlyingSpeed` acceleration, vertical impulse and retention
+        // are all kernel-owned; only the synced ability speed crosses here.
         let dt = dt_secs.min(4.0 * STEP);
         let base = self.pose?;
         self.physics_accumulator = (self.physics_accumulator + dt).min(4.0 * STEP);
@@ -545,19 +575,12 @@ impl LiveSession {
                     }
                 }
                 self.was_on_ground = self.physics_state.on_ground;
-                let target_eye_height = if creative_flying {
-                    // `Player.updatePlayerPose` skips CROUCHING while
-                    // `abilities.flying`, so shift is a pure descent input and
-                    // the eye keeps the standing height.
-                    1.62
-                } else if self.physics_state.swimming || self.physics_state.elytra_flying {
-                    0.4
-                } else if sneak {
-                    1.27
+                // Vanilla `Camera.tick()` chases the resolved pose's eye height.
+                let target_eye_height = if self.is_sleeping() {
+                    PlayerPoseKind::Sleeping.dimensions().eye_height
                 } else {
-                    1.62
+                    self.physics_state.pose.dimensions().eye_height
                 };
-                // Vanilla `Camera.tick()`: `eyeHeight += (target - eyeHeight) * 0.5F`.
                 self.eye_height += (target_eye_height - self.eye_height) * 0.5;
                 let movement = PlayerMovement {
                     pose,
@@ -613,42 +636,19 @@ impl LiveSession {
         })
     }
 
-    /// Fraction of the current 20 Hz tick already simulated — vanilla's
-    /// `partialTick`, read from the one accumulator that owns the clock
-    /// ([`Self::physics_accumulator`]).
-    ///
-    /// Every interpolated fact the window derives — the pose, the pose eye
-    /// height, the walk-bob phase, the camera's FOV lerp — evaluates at this
-    /// value, so no consumer can invent a clock of its own and drift from the
-    /// simulation.
+    /// Fraction of the current 20 Hz tick already simulated (vanilla
+    /// `partialTick`).
     pub fn tick_phase(&self) -> f32 {
         (self.physics_accumulator / PHYSICS_TICK_SECS).clamp(0.0, 1.0)
     }
 
-    /// `ItemInHandRenderer`'s walk-bob pair, in blocks of view space.
-    ///
-    /// Vanilla applies `GameRenderer.bobView`'s `translate(sway, bounce)` to
-    /// the pose stack `renderHandsWithItems` inherits, so the hand's pair *is*
-    /// that translate — the same phase and the same `strideDistance`
-    /// amplitude the camera reads. The retired pair was a private
-    /// second-order sine (`sin(phase · 7) · 0.035, cos(phase · 14) · 0.025`)
-    /// running at 3.7× the walk frequency with amplitudes that ignored the
-    /// stride, which is why the held item swung while the camera barely moved.
+    /// `ItemInHandRenderer`'s bob pair: `GameRenderer.bobView`'s translate.
     fn hand_bob_at(&self, bob_phase: f32, stride_distance: f32) -> (f32, f32) {
         let offsets = bob_view_offsets(bob_phase, stride_distance);
         (offsets.sway_x, offsets.bounce_y)
     }
 
-    /// This frame's walk-bob facts at one partial tick.
-    ///
-    /// `GameRenderer.bobView` reads `Entity.walkDist` as a *forward
-    /// extrapolation* off the current tick
-    /// (`walkDist + (walkDist - walkDistO) · partial`) while
-    /// `LivingEntity.bob` — the `strideDistance` amplitude — is the plain lerp
-    /// vanilla's `LivingEntity.aiStep` interpolates. The hand lane keeps its
-    /// own latch of that same phase (`walk_bob_phase`, written beside
-    /// `walk_distance` every tick), so the two consumers cannot end up a tick
-    /// apart.
+    /// Interpolated walk-bob facts at one partial tick.
     fn view_bob_at(&self, alpha: f32) -> ViewBob {
         let alpha = if alpha.is_finite() {
             alpha.clamp(0.0, 1.0)
@@ -666,30 +666,13 @@ impl LiveSession {
         }
     }
 
-    /// This frame's walk-bob facts — the hand pair `ItemInHandRenderer`
-    /// inherits and the `GameRenderer.bobView` camera offsets — interpolated
-    /// across the 20 Hz tick exactly once, from the same partial tick
-    /// [`Self::interpolated_physics_output`] uses.
-    ///
-    /// The window gates both consumers on `Options.bobView`
-    /// (`settings.vanilla.view_bobbing`); this accessor never applies the
-    /// option itself, so the camera and the hand cannot disagree about it.
+    /// This frame's interpolated walk-bob facts for the camera and hand.
     pub fn view_bob(&self) -> ViewBob {
         self.view_bob_at(self.tick_phase())
     }
 
-    /// `Entity.rideTick` + `Entity.positionRider` for the local player: the
-    /// mount is the only writer of a passenger's absolute position, so this is
-    /// the whole per-tick movement a seated player gets.
-    ///
-    /// `rideTick` zeroes the passenger's delta movement before the tick, which
-    /// is why a carried player accumulates neither velocity nor fall distance
-    /// no matter how long the mount falls; `positionRider` then places the
-    /// passenger at the mount's own riding position minus the passenger's
-    /// vehicle attachment point. The attachment offset is the server's
-    /// (`VehicleKind::seat_offset`); the client only holds one when a
-    /// player-position packet named it, and otherwise anchors on the mount's
-    /// own transform rather than inventing a table.
+    /// `Entity.rideTick` + `positionRider`: the mount owns the seat position
+    /// and a carried player keeps zero velocity and fall distance.
     pub(in crate::live_session) fn step_ridden_passenger(
         &mut self,
         yaw: f32,
@@ -756,29 +739,9 @@ impl LiveSession {
         self.prev_stride_distance = self.stride_distance;
     }
 
-    /// One tick of the two facts `GameRenderer.bobView` interpolates:
-    /// `Entity.walkDist` (`+= 0.6 × horizontal distance`) and
-    /// `LivingEntity.bob` (`+= (min(0.1, speed) - bob) × 0.4`).
-    ///
-    /// `LivingEntity.aiStep` gates the bob's target speed:
-    /// `f = (onGround && !isDeadOrDying && !isSwimming) ? min(0.1, speed) : 0`,
-    /// so a jumping, swimming or creative-flying tick chases `0` and the
-    /// camera bob decays out smoothly instead of swinging through the arc.
-    /// The two flying states are listed explicitly because a flyer hugging the
-    /// ground still reads `onGround` — the pose, not the contact, is what
-    /// vanilla un-bobs. `walkDist` itself is the entity's distance
-    /// accumulator: it feeds the limb swing, keeps advancing whatever the
-    /// state, and therefore stays ungated.
-    ///
-    /// `speed` is `Entity.getDeltaMovement().horizontalDistance()` — the tick's
-    /// resolved velocity, which is what `aiStep` hands the chase — not the
-    /// displacement this tick happened to cover. Vanilla's `Entity.move`
-    /// collapses the delta onto the collision result, so the two agree on the
-    /// normal walking path; a kernel that reports no horizontal delta for a
-    /// tick whose distance still advanced (a fixture driving the accumulators
-    /// directly, or a passenger whose own delta `Entity.rideTick` zeroed) has
-    /// the travelled distance stand in rather than banking a phantom
-    /// slow-down.
+    /// One tick of `Entity.walkDist` (`+= 0.6 * distance`) and
+    /// `Player.aiStep`'s `bob` (`onGround && !swimming ? min(0.1, horizontal
+    /// velocity) : 0`, chased at 0.4).
     pub(in crate::live_session) fn advance_walk_bob_facts(&mut self, horizontal_distance: f32) {
         if !horizontal_distance.is_finite() || horizontal_distance < 0.0 {
             return;
@@ -796,18 +759,17 @@ impl LiveSession {
         // cannot drift apart between ticks.
         self.walk_distance = self.walk_dist * WALK_DIST_SCALE;
         self.walk_bob_phase = self.walk_distance;
-        let striding = self.physics_state.on_ground
-            && !self.physics_state.swimming
-            && !self.physics_state.is_creative_flying
-            && !self.physics_state.elytra_flying;
+        let striding = self.physics_state.on_ground && !self.physics_state.swimming;
         let velocity = {
             let vel = self.physics_state.vel;
             (vel[0] * vel[0] + vel[2] * vel[2]).sqrt() as f32
         };
         let speed = if velocity > 0.0 {
             velocity
-        } else {
+        } else if self.stride_distance == 0.0 {
             horizontal_distance
+        } else {
+            0.0
         };
         let target = if striding {
             speed.min(STRIDE_TARGET_MAX)
@@ -834,14 +796,7 @@ impl LiveSession {
         Some(&mut self.entity_motion.entry(eid).or_default().walk)
     }
 
-    /// One 20 Hz `LivingEntity.aiStep` head-turn step for the local player.
-    ///
-    /// Vanilla derives the body-rotation target from the tick's *position*
-    /// delta (`d0 = getX() - xo`, `d1 = getZ() - zo`) and flips it by 180° when
-    /// the heading sits in the `95..265` degree dead zone behind the head, so
-    /// `dx`/`dz` are `pose.feet - previous.feet` and not the velocity.
-    /// `yBodyRotO` is snapshotted here, once per tick, which is what the cape
-    /// and the third-person body interpolate across.
+    /// One 20 Hz head-turn step from the tick's position delta, not velocity.
     pub(in crate::live_session) fn tick_local_body_rotation(
         &mut self,
         head_yaw: f32,
@@ -900,17 +855,8 @@ impl LiveSession {
         self.prev_eye_height + (self.eye_height - self.prev_eye_height) * alpha
     }
 
-    /// Snap the frame interpolation onto `pose` — the `0x40` player-position
-    /// sync (`ClientPacketListener.handleMovePlayer` → `Entity.absMoveTo`),
-    /// which rewrites the previous tick's position and rotation so the next
-    /// frame draws the authoritative pose exactly instead of sweeping toward
-    /// it from where the server last saw the player.
-    ///
-    /// Only the pose pair moves, plus the render-only cloak anchor. Vanilla
-    /// leaves `walkDist`, `strideDistance` and the pose eye height untouched on
-    /// a position packet, so a server correction must not wipe the walk-bob
-    /// facts the way [`Self::reset_physics_interpolation`] does for a fresh
-    /// `LocalPlayer` or a dimension change.
+    /// `0x40` `handleMovePlayer` snap: rewrite both pose copies and the cloak
+    /// anchor without touching walk-bob or eye-height state.
     pub(in crate::live_session) fn snap_pose_interpolation(
         &mut self,
         feet: [f64; 3],
@@ -931,6 +877,7 @@ impl LiveSession {
 
     pub(in crate::live_session) fn reset_physics_interpolation(&mut self) {
         self.physics_accumulator = 0.0;
+        self.physics_state.water_vision_time = 0;
         self.eye_height = 1.62;
         self.walk_bob_phase = 0.0;
         self.walk_dist = 0.0;
@@ -1094,8 +1041,15 @@ impl LiveSession {
         });
     }
 
-    /// `swing` — arm-swing animation for `hand`.
+    /// `swing` — `LivingEntity.swing` animation plus the swing packet for `hand`.
     pub fn swing(&mut self, hand: i32) {
+        if !self.swinging
+            || self.swing_time >= i32::from(megu_client::world::ARM_SWING_TICKS) / 2
+            || self.swing_time < 0
+        {
+            self.swing_time = -1;
+            self.swinging = true;
+        }
         let _ = self.send_cmd(WorkerCommand::Swing { hand });
     }
 
@@ -1406,6 +1360,7 @@ impl LiveSession {
             place_timer: 0.0,
             kind,
             hand,
+            ..self.item_use
         };
         if on_block {
             self.trigger_arm_swing_for(hand);
@@ -1488,23 +1443,8 @@ impl LiveSession {
         (self.attack_cooldown + phase / self.attack_strength_delay_ticks()).clamp(0.0, 1.0)
     }
 
-    /// `Player.getAttributeValue(Attributes.ATTACK_SPEED)` — the attacks per
-    /// second a full charge is scaled by.
-    ///
-    /// Vanilla resolves it from the player's own attribute instance: the
-    /// `Player.createAttributes` base plus every modifier the server applied,
-    /// including the held item's `minecraft:attribute_modifiers` delta (a
-    /// diamond sword's `-2.4` gives the vanilla `1.6`). The server owns that
-    /// instance and publishes it as `ClientboundUpdateAttributesPacket`, which
-    /// [`WorldState`] keeps per entity, so this reads the synced row instead
-    /// of restating per-item speeds on the client — the item rows live in
-    /// `assets/item_facts_1211.json` (`item_attack_speed`) on the server side
-    /// and have no client mirror.
-    ///
-    /// A session the server never sent a row for (offline fixtures, a
-    /// non-player entity id) answers the bare-handed registry default, and
-    /// says so once, so a missing data path is visible instead of a silently
-    /// mispaced charge.
+    /// Synced `Attributes.ATTACK_SPEED` for the local player; a missing row
+    /// answers the bare-handed default once with a visible log.
     fn synced_attack_speed(&self) -> f32 {
         match self.world.local_player_attribute(ATTACK_SPEED_ATTRIBUTE) {
             Some(speed) if speed.is_finite() && speed > 0.0 => speed as f32,
@@ -1515,19 +1455,8 @@ impl LiveSession {
         }
     }
 
-    /// One 20 Hz tick of `Player.attackStrengthTicker`: the counter that fills
-    /// the attack indicator and gates a full-strength hit.
-    ///
-    /// Vanilla keeps an integer ticker and answers
-    /// `(ticker + partialTick) / delay`; `attack_cooldown` mirrors that as the
-    /// already-quantized fraction. The integer is recovered from the fraction
-    /// before every step, so a charge is a whole number of ticks and cannot
-    /// drift the way an incrementally added `f32` step would — which is what
-    /// left the retired bar creeping between ticks and stuck below full.
-    ///
-    /// Only a real attack resets it (see
-    /// [`Self::reset_attack_strength_ticker`]); `LivingEntity.swing` — the arm
-    /// animation every click and every block use starts — never touches it.
+    /// One 20 Hz tick of `Player.attackStrengthTicker`; only a real attack
+    /// resets it, never `LivingEntity.swing`.
     pub(in crate::live_session) fn advance_attack_strength(&mut self, ticks: u32) {
         if ticks == 0 {
             return;
@@ -1557,25 +1486,9 @@ impl LiveSession {
     }
 
     /// Arm-swing for the hand that actually acted; both the animation clock
-    /// and the `swing` packet must carry the same hand.
+    /// and the `swing` packet carry the same hand (`swing` never resets the
+    /// attack-strength ticker, which only `Player.attack` does).
     pub fn trigger_arm_swing_for(&mut self, hand: i32) {
-        // `LivingEntity.swing` (`a(bqq,boolean)`): a new swing only starts
-        // once the in-flight one passes half its duration —
-        // `swingTime >= duration / 2` — or while `swingTime < 0`, the
-        // one-tick window between `swing()` and the first
-        // `updateSwingTime`. A mid-swing click keeps the running clock
-        // instead of restarting the pose.
-        if !self.swinging
-            || self.swing_time >= i32::from(megu_client::world::ARM_SWING_TICKS) / 2
-            || self.swing_time < 0
-        {
-            self.swing_time = -1;
-            self.swinging = true;
-        }
-        // `LivingEntity.swing` starts the *animation* and nothing else: the
-        // attack-strength ticker is reset by an actual attack
-        // (`Player.attack`), never by the arm animation, so a click that only
-        // swings must not restart the charge.
         self.swing(hand);
     }
 
@@ -1592,16 +1505,8 @@ impl LiveSession {
         (self.item_use.elapsed * Self::USE_TICKS_PER_SECOND).max(0.0)
     }
 
-    /// `ItemStack.getUseDuration` of the stack being used, in ticks, or `0.0`
-    /// when it is unresolved.
-    ///
-    /// Vanilla answers this from item code: the `minecraft:food` component's
-    /// `eat_seconds * 20` for a plain consumable and a per-class override for
-    /// every consumable and chargeable tool, so honey bottle is 40 where an
-    /// apple is 32 and dried kelp is 16. The generator derives that table from
-    /// the pinned client jar and [`visual_facts`] is its only reader; with no
-    /// facts installed the duration stays unresolved and the `EAT`/`DRINK`
-    /// branch draws no pose instead of a guessed constant (audit HP-4).
+    /// `ItemStack.getUseDuration` in ticks from the item-use artifact; `0.0`
+    /// when unresolved.
     pub(in crate::live_session) fn item_use_duration_ticks(&self) -> f32 {
         if !self.item_use.active {
             return 0.0;
@@ -1629,15 +1534,8 @@ impl LiveSession {
         self.item_use_facts
     }
 
-    /// Take the per-item use facts from the process-wide install.
-    ///
-    /// [`visual_facts`] parses the artifact once per process and every consumer
-    /// shares that value, so a session — or a reconnect — costs a reference
-    /// copy, not a second parse. When this session is the first consumer to run,
-    /// the install searches the game directory's `assets/` before the checkout
-    /// and the executable's ancestors, which is the discovery the session used
-    /// to do for itself. A missing or invalid artifact is reported on stderr and
-    /// leaves the facts unresolved; it never fails the session.
+    /// Adopt the process-wide per-item use facts; missing data is logged and
+    /// leaves the facts unresolved.
     pub fn adopt_installed_item_use_facts(&mut self) {
         self.item_use_facts = visual_facts::active().map(visual_facts::VisualFacts::item_use);
         match (self.item_use_facts, visual_facts::active_source()) {
@@ -1679,27 +1577,8 @@ impl LiveSession {
         );
     }
 
-    /// `Item.getUseAnimation` for the stack `hand` holds, as the hand pose it
-    /// drives.
-    ///
-    /// Vanilla answers this from the stack alone and in two layers: a subclass
-    /// override (`PotionItem` → `DRINK`, `CrossbowItem` → `CROSSBOW`,
-    /// `ShieldItem` → `BLOCK`, …) wins, and `Item`'s own implementation returns
-    /// `EAT` exactly when `stack.has(DataComponents.FOOD)` holds. Both facts
-    /// have an owner here:
-    ///
-    /// * the subclass override, and each vanilla prototype's `FOOD` presence,
-    ///   are the pinned artifact's `item_use.entries[*].use_anim` rows, so an
-    ///   `EAT` row means the prototype carries the component;
-    /// * a stack whose protocol-767 patch adds or removes `minecraft:food`
-    ///   overrides its prototype, so the patch decides where it speaks — that is
-    ///   the modded food item and the `/give …[minecraft:food={…}]` case, with
-    ///   no name matching in the path.
-    ///
-    /// A stack neither the artifact nor the patch describes keeps only the item
-    /// class a name can still name ([`use_kind_from_name`]); food is not among
-    /// them, because `EAT` is a component fact and guessing it from a name was
-    /// the second copy this path no longer keeps.
+    /// `Item.getUseAnimation` for `hand`: item-class artifact row or
+    /// protocol-767 `minecraft:food` patch override, else [`use_kind_from_name`].
     pub(in crate::live_session) fn first_person_use_kind(&self, hand: i32) -> FirstPersonUseKind {
         let name = self.item_in_hand(hand).unwrap_or_default();
         let anim = self
@@ -1769,10 +1648,94 @@ impl LiveSession {
             scoping: self.is_scoping(),
             walk_bob_x: walk_bob.0,
             walk_bob_y: walk_bob.1,
-            equip_progress: 1.0,
+            equip_progress: self.main_hand_equip_progress(self.tick_partial()),
             main_hand_left: self.client_information_options.main_hand == 0,
             skin_parts: self.client_information_options.skin_parts,
         }
+    }
+
+    fn main_hand_equip_progress(&self, partial: f32) -> f32 {
+        interp_equip_height(
+            self.item_use.o_main_hand_height,
+            self.item_use.main_hand_height,
+            partial,
+        )
+    }
+
+    /// Vanilla `ItemInHandRenderer.offHandHeight` interpolated by `partial`.
+    pub fn offhand_equip_progress(&self, partial: f32) -> f32 {
+        interp_equip_height(
+            self.item_use.o_off_hand_height,
+            self.item_use.off_hand_height,
+            partial,
+        )
+    }
+
+    /// Vanilla `ItemInHandRenderer.itemUsed(hand)`: lower the used hand to 0.
+    pub fn reset_used_hand_height(&mut self, offhand: bool) {
+        if offhand {
+            self.item_use.off_hand_height = 0.0;
+        } else {
+            self.item_use.main_hand_height = 0.0;
+        }
+    }
+
+    fn eye_submerged(&self) -> bool {
+        if self.physics_state.eye_in_water {
+            return true;
+        }
+        self.pose.is_some_and(|pose| {
+            self.world
+                .fluid_cell_at(
+                    pose.feet[0] as i32,
+                    (pose.feet[1] + f64::from(self.eye_height)) as i32,
+                    pose.feet[2] as i32,
+                )
+                .kind
+                == Some(megu_kernel::FluidKind::Water)
+        })
+    }
+
+    /// `LocalPlayer.getWaterVision()`: `0.0` unless the eye is in water, then
+    /// the `waterVisionTime` ramp.
+    pub fn water_vision(&self) -> f32 {
+        let time = self.physics_state.water_vision_time;
+        if !self.eye_submerged() {
+            return 0.0;
+        }
+        if time >= 600 {
+            return 1.0;
+        }
+        let t = time as f32;
+        let a = (t / 100.0).clamp(0.0, 1.0);
+        let b = if time < 100 {
+            0.0
+        } else {
+            ((t - 100.0) / 500.0).clamp(0.0, 1.0)
+        };
+        a * 0.6 + b * 0.39999998
+    }
+
+    fn local_effect_amplifier(&self, name: &str, fallback: i32) -> Option<i32> {
+        let id = visual_facts::active()
+            .and_then(|facts| facts.effect_ordinal(name))
+            .unwrap_or(fallback);
+        self.player_entity_id
+            .and_then(|eid| self.mob_effects.get(&eid))
+            .and_then(|effects| effects.get(&id))
+            .map(|effect| effect.amplifier)
+    }
+
+    /// Active `minecraft:fire_resistance` on the local player.
+    pub fn has_fire_resistance(&self) -> bool {
+        self.local_effect_amplifier("fire_resistance", FIRE_RESISTANCE_EFFECT_ID)
+            .is_some()
+    }
+
+    /// Active `minecraft:darkness` on the local player.
+    pub fn has_darkness_effect(&self) -> bool {
+        self.local_effect_amplifier("darkness", DARKNESS_EFFECT_ID)
+            .is_some()
     }
 
     /// `set_carried_item` — tell the server which hotbar slot (0..=8) is
@@ -1795,22 +1758,8 @@ impl LiveSession {
         let _ = self.send_lossy(WorkerCommand::PaddleBoat { left, right });
     }
 
-    /// Vanilla `Minecraft.pickBlock` for one already-resolved item.
-    ///
-    /// The three arms are `Minecraft.pickBlock`'s:
-    ///
-    /// * the stack is in the hotbar (`36..=44`) — just select that slot
-    ///   (`Inventory.selected`, `set_carried_item`), no packet;
-    /// * the stack is in the main inventory (`9..=35`) — survival asks the
-    ///   server to swap it in (`pick_item`, `0x20`), while creative performs the
-    ///   swap itself with two `set_creative_mode_slot` packets: the stack into
-    ///   the selected hotbar slot, then the source slot emptied;
-    /// * the player does not own the item — creative creates it in an empty
-    ///   hotbar slot, or overwrites the selected slot when all nine are full
-    ///   (`handleCreativeModeItemAdd`). Survival does nothing, exactly like
-    ///   vanilla.
-    ///
-    /// Returns `true` when the pick reached the wire or moved the selection.
+    /// Vanilla `Minecraft.pickBlock`: hotbar select, main-inventory swap, or
+    /// creative create/overwrite; returns whether it reached the wire or moved.
     pub fn pick_item(&mut self, item_id: i32) -> bool {
         if item_id <= 0 {
             return false;
@@ -1926,14 +1875,8 @@ impl LiveSession {
         self.sleeping = sleeping;
     }
 
-    /// `Entity.getEyeHeight` for the local player. `WorldState` has no
-    /// tracked row for it — the render mirror is session-side — so
-    /// `entity_eye_height` cannot answer and pose-blind readers fell back
-    /// to the standing `1.62` while sneaking, swimming or crawling. The
-    /// per-tick `eye_height` already resolves `Player.updatePlayerPose`
-    /// (creative flight suppresses crouch; swimming/elytra collapse to
-    /// `0.4`, sneak to `1.27`); vanilla's cascade puts `SLEEPING` ahead
-    /// of every movement pose, so it wins here as well.
+    /// `Entity.getEyeHeight` for the local player: sleeping pose first, else
+    /// the pose-smoothed `eye_height`.
     pub fn local_eye_height(&self) -> f32 {
         if self.is_sleeping() {
             PlayerPoseKind::Sleeping.dimensions().eye_height
@@ -1942,15 +1885,8 @@ impl LiveSession {
         }
     }
 
-    /// `START_FLYING_WITH_ELYTRA` — the vanilla mid-air jump press, gated by
-    /// `LocalPlayer.aiStep`'s `!abilities.flying && !isPassenger() &&
-    /// !onClimbable()` and `Player.tryToStartFallFlying`'s `!onGround &&
-    /// !isFallFlying && !isInWater && !hasEffect(LEVITATION)`, plus the
-    /// elytra in the chest armor slot (window-0 container slot 6).
-    /// `tryToStartFallFlying` sets the local shared flag before the packet
-    /// leaves, so the deployment is predicted here and
-    /// [`Self::predict_movement`] consumes the request on the next 20 Hz step
-    /// instead of waiting for the server's entity data.
+    /// `START_FLYING_WITH_ELYTRA`: vanilla air/climbable/water/levitation/
+    /// elytra gates, predicted locally before the packet returns.
     pub fn try_start_elytra(&mut self) {
         if !matches!(self.status, SessionStatus::Playing) || self.death.is_dead() {
             return;
@@ -2023,14 +1959,7 @@ impl LiveSession {
         true
     }
 
-    /// Vanilla `LivingEntity.aiStep`'s body-rotation target (`btn` offsets
-    /// 174-306) followed by `tickHeadTurn` (`btn.f`): steer `yBodyRot` at the
-    /// movement heading, flip it 180° when the heading sits in the `95..265`
-    /// degree dead zone behind the head, then clamp the head's offset.
-    ///
-    /// `dx`/`dz` are the tick's position delta (`d0 = getX() - xo`,
-    /// `d1 = getZ() - zo`), not the velocity — vanilla measures how far the
-    /// entity actually walked, so a blocked tick leaves the torso alone.
+    /// `LivingEntity.aiStep` body-rotation target and `tickHeadTurn`.
     pub(in crate::live_session) fn tick_local_body_yaw(
         prev_body_yaw: Option<f32>,
         head_yaw: f32,
@@ -2115,6 +2044,47 @@ impl LiveSession {
                 self.swing_time = 0;
             }
             self.attack_anim = self.swing_time as f32 / DURATION as f32;
+            self.tick_item_in_hand();
+            let submerged = self.eye_submerged();
+            let t = self.physics_state.water_vision_time;
+            self.physics_state.water_vision_time = if submerged {
+                (t + if self.is_spectator() { 10 } else { 1 }).clamp(0, 600)
+            } else if t > 0 {
+                (t - 10).clamp(0, 600)
+            } else {
+                0
+            };
+        }
+    }
+
+    /// `ItemInHandRenderer.tick()`'s main/off-hand equip heights.
+    fn tick_item_in_hand(&mut self) {
+        let main_token = hand_item_token(
+            self.hud.selected_slot.min(8) as i32,
+            self.item_in_hand(Self::MAIN_HAND),
+        );
+        let off_token = hand_item_token(9, self.item_in_hand(Self::OFF_HAND));
+        let o = self.attack_strength_scale(1.0);
+        let main_target = if self.item_use.main_hand_token == main_token {
+            o * o * o
+        } else {
+            0.0
+        };
+        let off_target = if self.item_use.off_hand_token == off_token {
+            1.0
+        } else {
+            0.0
+        };
+        let item_use = &mut self.item_use;
+        item_use.o_main_hand_height = item_use.main_hand_height;
+        item_use.main_hand_height += (main_target - item_use.main_hand_height).clamp(-0.4, 0.4);
+        item_use.o_off_hand_height = item_use.off_hand_height;
+        item_use.off_hand_height += (off_target - item_use.off_hand_height).clamp(-0.4, 0.4);
+        if item_use.main_hand_height < 0.1 {
+            item_use.main_hand_token = main_token;
+        }
+        if item_use.off_hand_height < 0.1 {
+            item_use.off_hand_token = off_token;
         }
     }
 
@@ -2170,18 +2140,9 @@ impl LiveSession {
         self.player_command(if sprinting { 3 } else { 4 });
     }
 
-    /// Vanilla `LocalPlayer.aiStep`'s sprint decision, run once per 20 Hz
-    /// physics step before `travel`. A running sprint ends on the
-    /// `shouldStopRunSprinting` gates (no forward impulse, a *non-minor*
-    /// horizontal collision, surface swimming, sneak, a ridden vehicle); a
-    /// fresh sprint starts on the held sprint key or on a second forward press
-    /// inside the `sprintTriggerTime` double-tap window.
-    ///
-    /// `sprint_key` is the resolved sprint binding state (`Options.keySprint`
-    /// down, after `toggleSprint` latching); `forward`/`strafe`/`sneak` are
-    /// this step's impulses. The stop gates read the *previous* step's
-    /// collision, ground and fluid flags — vanilla decides in `aiStep`
-    /// before that tick's `Entity.move` rewrites them.
+    /// Vanilla `LocalPlayer.aiStep`'s sprint decision, run before `travel`.
+    /// Stop gates read the previous step's flags; start requires the vanilla
+    /// ground/underwater + impulse + non-sneak/non-elytra gates.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::live_session) fn update_sprinting(
         &mut self,
@@ -2201,16 +2162,16 @@ impl LiveSession {
         let forward_down = forward > 0.0;
         let forward_edge = forward_down && !self.forward_held;
         self.forward_held = forward_down;
-
         let underwater = self.physics_state.eye_in_water || self.physics_state.swimming;
-        // `isInWater() && !isUnderWater()`: on the surface you cannot
-        // run-sprint; submerged you sprint-swim instead.
         let surface_water = self.physics_state.in_water && !underwater;
         let creative_flying = self.physics_state.is_creative_flying;
-        // On foot a sprint needs the forward impulse (`hasForwardImpulse`);
-        // creative flight's `getFlyingSpeed` sprint is directional-agnostic,
-        // so any move vector sustains it (vanilla doubles `flyingSpeed`
-        // while `isSprinting`, whatever the heading).
+        let impulse_ok = if underwater {
+            forward > 0.0
+        } else if creative_flying {
+            forward != 0.0 || strafe != 0.0
+        } else {
+            forward >= 0.8
+        };
         let moving = if creative_flying {
             forward != 0.0 || strafe != 0.0
         } else {
@@ -2220,29 +2181,17 @@ impl LiveSession {
             .player_entity_id
             .and_then(|id| self.mob_effects.get(&id))
             .is_some_and(|effects| effects.contains_key(&BLINDNESS_EFFECT_ID));
-        // `canStartSprinting` (`geb.J`): enough food, no blindness, no
-        // sprint-forbidding item use, no surface swim, no vehicle. There is
-        // **no** ground or underwater requirement — vanilla starts a sprint in
-        // mid-air off the sprint key or a double-tapped forward, and the old
-        // `on_ground || underwater` gate here was an invented restriction.
         let can_start = (self.hud.hunger as i32 > MIN_SPRINT_FOOD
             || self.player_abilities.may_fly())
             && !blind
             && !self.item_use.active
             && !surface_water
-            && self.riding_vehicle.is_none();
-
-        // Sneak, an item that forbids sprint and walking backwards all clear
-        // the double-tap window outright (vanilla `aiStep`).
+            && self.riding_vehicle.is_none()
+            && !self.physics_state.elytra_flying;
         if sneak || self.item_use.active || forward < 0.0 {
             self.sprint_trigger_time = 0;
         }
-
-        // `shouldStopRunSprinting`: the running sprint ends on any of these.
-        // The collision gate is `horizontalCollision && !minorHorizontalCollision`
-        // (`geb` offsets 580-618): a sweep the player merely brushed — grass,
-        // a leaf block, a corner — reports `minorHorizontalCollision`, and
-        // stopping there made sprint flicker off at the tick cadence.
+        let was_sprinting = self.sprinting;
         if self.sprinting
             && (!moving
                 || (self.last_collided_horizontal
@@ -2253,25 +2202,24 @@ impl LiveSession {
         {
             self.set_sprinting(false);
         }
-        if self.sprinting || !can_start || !moving {
+        if was_sprinting || !can_start || !moving {
             return;
         }
-        if sprint_key {
-            // `Options.keySprint.isDown()` while moving starts sprint — the
-            // key path carries no ground requirement, so it also flies.
+        let start_gate = (self.physics_state.on_ground || underwater)
+            && !sneak
+            && !self.physics_state.elytra_flying
+            && impulse_ok;
+        if start_gate && (self.sprint_trigger_time > 0 || sprint_key) {
             self.set_sprinting(true);
-        } else if forward_edge {
-            // Double-tap forward: the first press arms `sprintTriggerTime`,
-            // the second press inside the window consumes it into a sprint.
-            // On foot only — vanilla gates this path on ground/underwater.
-            if creative_flying {
-                return;
-            }
-            if self.sprint_trigger_time > 0 {
-                self.set_sprinting(true);
-            } else {
-                self.sprint_trigger_time = SPRINT_WINDOW_TICKS;
-            }
+        } else if start_gate && forward_edge && !creative_flying {
+            self.sprint_trigger_time = SPRINT_WINDOW_TICKS;
+        } else if sprint_key
+            && creative_flying
+            && !sneak
+            && !self.physics_state.elytra_flying
+            && impulse_ok
+        {
+            self.set_sprinting(true);
         }
     }
 
@@ -2307,21 +2255,8 @@ impl LiveSession {
             max: std::array::from_fn(|axis| bounds.max[axis] + margin[axis]),
         };
         let shapes = if self.no_physics() {
-            // `Entity.move`'s first branch (`bsr.a(bts,exc)` offset 1 reads
-            // `Entity.noPhysics`): a no-physics entity adds the movement vector
-            // straight to its position and never calls `collide`, so no block
-            // AABB can clip it. The kernel's `step_player_physics` takes the
-            // collision set as an argument, so the faithful encoding of "no
-            // collide call" is an empty set — the travel/fluid/pose arithmetic
-            // stays exactly the kernel's.
-            //
-            // `noPhysics` is true for a spectator: `LocalPlayer` sets it from
-            // `Player.isSpectator()`, i.e. `gameMode == GameType.SPECTATOR`.
-            //
-            // Debt: `PlayerPhysicsState` (`client-kernel/src/player_physics.rs`)
-            // has no `no_physics` field yet (lane PSA-P1 owns that transport).
-            // Once it lands this branch becomes `state.no_physics = ...` and the
-            // empty set is derived by the kernel, not by this caller.
+            // `Entity.move`'s noPhysics branch skips `collide`; a spectator
+            // gets the empty collision set (debt: kernel `no_physics` field).
             Vec::new()
         } else {
             self.world.collect_collision_aabbs(sweep)
@@ -2378,6 +2313,20 @@ impl LiveSession {
             .local_player_attribute("minecraft:generic.step_height")
             .filter(|v| v.is_finite() && *v >= 0.0)
             .map_or(0.6, |v| v.clamp(0.0, 10.0));
+        // 1.21.1's canonical attribute id is `minecraft:player.sneaking_speed`.
+        self.physics_state.sneaking_speed = self
+            .world
+            .local_player_attribute("minecraft:player.sneaking_speed")
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map_or(0.3, |v| (v as f32).clamp(0.0, 1.0));
+        self.physics_state.jump_boost_power = self
+            .local_effect_amplifier("jump_boost", JUMP_BOOST_EFFECT_ID)
+            .map_or(0.0, |amplifier| 0.1 * f64::from(amplifier.max(0) + 1));
+        let (forward, strafe) = if self.is_using_item() && self.riding_vehicle.is_none() {
+            (forward * 0.2, strafe * 0.2)
+        } else {
+            (forward, strafe)
+        };
         // `LocalPlayer.aiStep` decides sprint before `travel`; `sprint` here
         // is the resolved sprint-key state, and `self.sprinting` — the
         // gated `isSprinting()` — is what the kernel's speed modifier reads.

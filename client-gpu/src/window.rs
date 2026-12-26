@@ -303,6 +303,9 @@ pub struct GpuApp {
     mouse_pos: (i32, i32),
     left_mouse_held: bool,
     right_mouse_held: bool,
+    /// Vanilla `Minecraft.missTime` — left-click attack lockout after an air
+    /// miss (10 ticks) or while a screen is open (`10_000`).
+    miss_time: u32,
     /// Vanilla `Minecraft.rightClickDelay` — the 4-tick gate that spaces
     /// repeated uses while the right button stays held.
     right_click_delay: RightClickDelay,
