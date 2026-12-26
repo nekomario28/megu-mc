@@ -122,6 +122,7 @@ pub mod migrate;
 pub mod namespace_guard;
 pub mod pregen;
 pub mod region_tick;
+pub mod save_v2_codecs;
 pub mod saved_data;
 pub mod sharded;
 pub mod snapshot;

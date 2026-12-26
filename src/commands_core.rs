@@ -1,842 +1,321 @@
-// parse the [k=v,...] suffix of a /give item argument; supported subset:
-// enchantments={a:lvl,...}, damage, max_damage, unbreakable, custom_name,
-// lore, max_stack_size, repair_cost. Unknown/unsupported keys are ignored
-// (bounded: no silent half-support claims).
-fn parse_block_predicates_comp(raw: &str) -> Option<Vec<u8>> {
-    let mut reader = brigadier::StringReader::new(raw);
-    let tag = execute_read_snbt(&mut reader, 0)?;
-    if reader.can_read() {
-        return None;
+use megu_command::item_predicate::{
+    ComponentList as ItemPredComponentList, ComponentType as ItemPredComponentType,
+    ItemComponentEnv as ItemPredComponentEnv,
+};
+use megu_core::nbt::NbtString as ItemPredCoreNbtString;
+use megu_core::nbt::Tag as ItemPredCoreTag;
+
+fn item_pred_to_core(tag: &ExecTag) -> ItemPredCoreTag {
+    match tag {
+        ExecTag::End => ItemPredCoreTag::End,
+        ExecTag::Byte(v) => ItemPredCoreTag::Byte(*v),
+        ExecTag::Short(v) => ItemPredCoreTag::Short(*v),
+        ExecTag::Int(v) => ItemPredCoreTag::Int(*v),
+        ExecTag::Long(v) => ItemPredCoreTag::Long(*v),
+        ExecTag::Float(v) => ItemPredCoreTag::Float(*v),
+        ExecTag::Double(v) => ItemPredCoreTag::Double(*v),
+        ExecTag::ByteArray(v) => ItemPredCoreTag::ByteArray(v.clone()),
+        ExecTag::String(s) => ItemPredCoreTag::String(ItemPredCoreNbtString(s.0.clone())),
+        ExecTag::List(kind, items) => ItemPredCoreTag::List(
+            *kind,
+            items.iter().map(item_pred_to_core).collect(),
+        ),
+        ExecTag::Compound(fields) => ItemPredCoreTag::Compound(
+            fields
+                .iter()
+                .map(|(k, v)| (ItemPredCoreNbtString(k.0.clone()), item_pred_to_core(v)))
+                .collect(),
+        ),
+        ExecTag::IntArray(v) => ItemPredCoreTag::IntArray(v.clone()),
+        ExecTag::LongArray(v) => ItemPredCoreTag::LongArray(v.clone()),
     }
-    let mut show_in_tooltip = true;
-    let preds: Vec<&ExecTag> = match &tag {
-        ExecTag::Compound(_) => {
-            if matches!(
-                tag.get("show_in_tooltip"),
-                Some(ExecTag::Byte(0)) | Some(ExecTag::Int(0))
-            ) {
-                show_in_tooltip = false;
-            }
-            if let Some(ExecTag::List(_, items)) = tag.get("predicates") {
-                items.iter().collect()
-            } else {
-                vec![&tag]
-            }
-        }
-        ExecTag::List(_, items) => items.iter().collect(),
-        _ => return None,
-    };
-    let reg = breg()?;
-    let mut out = Vec::new();
-    write_varint(&mut out, preds.len() as i64);
-    for pred in preds {
-        let mut block_names: Vec<String> = Vec::new();
-        let mut block_tag: Option<String> = None;
-        if let Some(blocks) = pred.get("blocks") {
-            match blocks {
-                ExecTag::String(s) => {
-                    if let Ok(name) = s.to_utf8() {
-                        if let Some(t) = name.strip_prefix('#') {
-                            block_tag = Some(if t.contains(':') {
-                                t.to_owned()
-                            } else {
-                                format!("minecraft:{t}")
-                            });
-                        } else {
-                            block_names.push(name);
-                        }
-                    }
-                }
-                ExecTag::List(_, items) => {
-                    for it in items {
-                        if let ExecTag::String(s) = it {
-                            if let Ok(name) = s.to_utf8() {
-                                block_names.push(name);
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        if let Some(tag_name) = block_tag {
-            out.push(1);
-            write_varint(&mut out, -1);
-            write_varint(&mut out, tag_name.len() as i64);
-            out.extend_from_slice(tag_name.as_bytes());
-        } else if !block_names.is_empty() {
-            let mut ids = Vec::new();
-            for name in &block_names {
-                let norm = if name.contains(':') {
-                    name.clone()
-                } else {
-                    format!("minecraft:{name}")
-                };
-                let st = reg.state_of(&norm, None);
-                if st != 0 || norm == "minecraft:air" {
-                    if let Some(bid) = reg.block_id_of(st) {
-                        ids.push(i64::from(bid));
-                    }
-                }
-            }
-            if ids.is_empty() {
-                out.push(0);
-            } else {
-                out.push(1);
-                write_varint(&mut out, ids.len() as i64);
-                for id in ids {
-                    write_varint(&mut out, id);
-                }
-            }
-        } else {
-            out.push(0);
-        }
-        out.push(0); // no state properties
-        out.push(0); // no nbt matcher
+}
+
+fn item_pred_from_core(tag: &ItemPredCoreTag) -> ExecTag {
+    match tag {
+        ItemPredCoreTag::End => ExecTag::End,
+        ItemPredCoreTag::Byte(v) => ExecTag::Byte(*v),
+        ItemPredCoreTag::Short(v) => ExecTag::Short(*v),
+        ItemPredCoreTag::Int(v) => ExecTag::Int(*v),
+        ItemPredCoreTag::Long(v) => ExecTag::Long(*v),
+        ItemPredCoreTag::Float(v) => ExecTag::Float(*v),
+        ItemPredCoreTag::Double(v) => ExecTag::Double(*v),
+        ItemPredCoreTag::ByteArray(v) => ExecTag::ByteArray(v.clone()),
+        ItemPredCoreTag::String(s) => ExecTag::String(NbtString(s.0.clone())),
+        ItemPredCoreTag::List(kind, items) => ExecTag::List(
+            *kind,
+            items.iter().map(item_pred_from_core).collect(),
+        ),
+        ItemPredCoreTag::Compound(fields) => ExecTag::Compound(
+            fields
+                .iter()
+                .map(|(k, v)| (NbtString(k.0.clone()), item_pred_from_core(v)))
+                .collect(),
+        ),
+        ItemPredCoreTag::IntArray(v) => ExecTag::IntArray(v.clone()),
+        ItemPredCoreTag::LongArray(v) => ExecTag::LongArray(v.clone()),
     }
-    out.push(u8::from(show_in_tooltip));
-    Some(out)
+}
+
+struct ItemPredicateRootEnv;
+
+impl ItemPredComponentEnv for ItemPredicateRootEnv {
+    type PotionEffect = CustomPotionEffect;
+
+    fn parse_snbt(&self, raw: &str) -> Option<ItemPredCoreTag> {
+        let mut reader = brigadier::StringReader::new(raw);
+        let tag = execute_read_snbt(&mut reader, 0)?;
+        if reader.can_read() {
+            return None;
+        }
+        Some(item_pred_to_core(&tag))
+    }
+
+    fn render_snbt(&self, tag: &ItemPredCoreTag) -> String {
+        execute_tag_snbt(&item_pred_from_core(tag))
+    }
+
+    fn write_network_nbt(&self, tag: &ItemPredCoreTag) -> Option<Vec<u8>> {
+        crate::nbt::write_network_nbt(&item_pred_from_core(tag)).ok()
+    }
+
+    fn has_block_registry(&self) -> bool {
+        breg().is_some()
+    }
+
+    fn block_state_of(&self, name: &str) -> u32 {
+        breg().map(|reg| reg.state_of(name, None)).unwrap_or(0)
+    }
+
+    fn block_id_of(&self, state: u32) -> Option<i32> {
+        breg().and_then(|reg| reg.block_id_of(state))
+    }
+
+    fn component_type(&self, kind: ItemPredComponentType) -> i64 {
+        use megu_command::item_predicate::ComponentType::*;
+        match kind {
+            AttributeModifiers => COMP_ATTRIBUTE_MODIFIERS,
+            BaseColor => COMP_BASE_COLOR,
+            Bees => COMP_BEES,
+            BlockEntityData => COMP_BLOCK_ENTITY_DATA,
+            BlockState => COMP_BLOCK_STATE,
+            BucketEntityData => COMP_BUCKET_ENTITY_DATA,
+            BundleContents => COMP_BUNDLE_CONTENTS,
+            ChargedProjectiles => COMP_CHARGED_PROJECTILES,
+            Container => COMP_CONTAINER,
+            ContainerLoot => COMP_CONTAINER_LOOT,
+            CustomData => COMP_CUSTOM_DATA,
+            CustomModelData => COMP_CUSTOM_MODEL_DATA,
+            CustomName => COMP_CUSTOM_NAME,
+            Damage => COMP_DAMAGE,
+            DebugStickState => COMP_DEBUG_STICK_STATE,
+            DyedColor => COMP_DYED_COLOR,
+            Enchantments => COMP_ENCHANTMENTS,
+            EnchantmentGlintOverride => COMP_ENCHANTMENT_GLINT_OVERRIDE,
+            EntityData => COMP_ENTITY_DATA,
+            FireworkExplosion => COMP_FIREWORK_EXPLOSION,
+            Fireworks => COMP_FIREWORKS,
+            FireResistant => COMP_FIRE_RESISTANT,
+            Food => COMP_FOOD,
+            HideAdditionalTooltip => COMP_HIDE_ADDITIONAL_TOOLTIP,
+            HideTooltip => COMP_HIDE_TOOLTIP,
+            Instrument => COMP_INSTRUMENT,
+            ItemName => COMP_ITEM_NAME,
+            JukeboxPlayable => COMP_JUKEBOX_PLAYABLE,
+            LodestoneTracker => COMP_LODESTONE_TRACKER,
+            Lore => COMP_LORE,
+            MapColor => COMP_MAP_COLOR,
+            MapId => COMP_MAP_ID,
+            MaxDamage => COMP_MAX_DAMAGE,
+            NoteBlockSound => COMP_NOTE_BLOCK_SOUND,
+            OminousBottleAmplifier => COMP_OMINOUS_BOTTLE_AMPLIFIER,
+            PotionContents => COMP_POTION_CONTENTS,
+            Profile => COMP_PROFILE,
+            Rarity => COMP_RARITY,
+            Recipes => COMP_RECIPES,
+            StoredEnchantments => COMP_STORED_ENCHANTMENTS,
+            SuspiciousStewEffects => COMP_SUSPICIOUS_STEW_EFFECTS,
+            Tool => COMP_TOOL,
+            Trim => COMP_TRIM,
+            Unbreakable => COMP_UNBREAKABLE,
+            WritableBookContent => COMP_WRITABLE_BOOK_CONTENT,
+            WrittenBookContent => COMP_WRITTEN_BOOK_CONTENT,
+        }
+    }
+
+    fn comp_set(&self, comps: &mut ItemPredComponentList, ty: i64, data: Vec<u8>) {
+        comp_set(comps, ty, data);
+    }
+
+    fn comp_set_varint(&self, comps: &mut ItemPredComponentList, ty: i64, v: i64) {
+        comp_set_varint(comps, ty, v);
+    }
+
+    fn comp_set_passthrough(
+        &self,
+        comps: &mut ItemPredComponentList,
+        key: &str,
+        value: &ItemPredCoreTag,
+    ) {
+        comp_set_passthrough(comps, key, item_pred_from_core(value));
+    }
+
+    fn comp_write_string(&self, out: &mut Vec<u8>, text: &str) {
+        comp_write_string(out, text);
+    }
+
+    fn enchant_id(&self, name: &str) -> Option<i64> {
+        enchant_id(name)
+    }
+
+    fn enchantments_get(&self, comps: &ItemPredComponentList) -> Vec<(i64, i64)> {
+        enchantments_get(comps)
+    }
+
+    fn wm_stored_enchantments_get(&self, comps: &ItemPredComponentList) -> Vec<(i64, i64)> {
+        wm_stored_enchantments_get(comps)
+    }
+
+    fn enchantments_data(&self, list: &[(i64, i64)], show_tip: bool) -> Vec<u8> {
+        enchantments_data(list, show_tip)
+    }
+
+    fn name_to_item(&self, name: &str) -> Option<i64> {
+        name_to_item(name)
+    }
+
+    fn item_stack_max(&self, item: i64, comps: &ItemPredComponentList) -> i64 {
+        item_stack_max(item, comps)
+    }
+
+    fn item_max_stack_size(&self, name: &str) -> Option<i32> {
+        crate::item_max_stack_size(name)
+    }
+
+    fn nbt_string(&self, text: &str) -> Vec<u8> {
+        nbt_string(text)
+    }
+
+    fn json_text(&self, s: &str) -> String {
+        json_text(s)
+    }
+
+    fn encode_rarity_name(&self, name: &str) -> Option<i64> {
+        encode_rarity_name(name)
+    }
+
+    fn encode_base_color_name(&self, name: &str) -> Option<i64> {
+        encode_base_color_name(name)
+    }
+
+    fn encode_attribute_modifiers_nbt(&self, tag: &ItemPredCoreTag) -> Option<Vec<u8>> {
+        encode_attribute_modifiers_nbt(&item_pred_from_core(tag))
+    }
+
+    fn encode_bundle_contents_nbt(
+        &self,
+        tag: &ItemPredCoreTag,
+        depth: usize,
+    ) -> Option<Vec<u8>> {
+        encode_bundle_contents_nbt(&item_pred_from_core(tag), depth)
+    }
+
+    fn encode_container_nbt(&self, tag: &ItemPredCoreTag, depth: usize) -> Option<Vec<u8>> {
+        encode_container_nbt(&item_pred_from_core(tag), depth)
+    }
+
+    fn encode_dyed_color_nbt(&self, tag: &ItemPredCoreTag) -> Option<Vec<u8>> {
+        encode_dyed_color_nbt(&item_pred_from_core(tag))
+    }
+
+    fn jukebox_playable_data(&self, tag: &ItemPredCoreTag) -> Option<Vec<u8>> {
+        jukebox_playable_data(&item_pred_from_core(tag))
+    }
+
+    fn encode_instrument_nbt(&self, tag: &ItemPredCoreTag) -> Option<Vec<u8>> {
+        encode_instrument_nbt(&item_pred_from_core(tag))
+    }
+
+    fn encode_bees_nbt(&self, tag: &ItemPredCoreTag) -> Option<Vec<u8>> {
+        encode_bees_nbt(&item_pred_from_core(tag))
+    }
+
+    fn encode_trim_nbt(&self, tag: &ItemPredCoreTag) -> Option<Vec<u8>> {
+        encode_trim_nbt(&item_pred_from_core(tag))
+    }
+
+    fn encode_recipes_nbt(&self, tag: &ItemPredCoreTag) -> Option<Vec<u8>> {
+        encode_recipes_nbt(&item_pred_from_core(tag))
+    }
+
+    fn encode_firework_explosion_nbt(&self, tag: &ItemPredCoreTag) -> Option<Vec<u8>> {
+        encode_firework_explosion_nbt(&item_pred_from_core(tag))
+    }
+
+    fn encode_fireworks_nbt(&self, tag: &ItemPredCoreTag) -> Option<Vec<u8>> {
+        encode_fireworks_nbt(&item_pred_from_core(tag))
+    }
+
+    fn encode_suspicious_stew_effects_nbt(&self, tag: &ItemPredCoreTag) -> Option<Vec<u8>> {
+        encode_suspicious_stew_effects_nbt(&item_pred_from_core(tag))
+    }
+
+    fn encode_food_nbt(&self, tag: &ItemPredCoreTag, depth: usize) -> Option<Vec<u8>> {
+        encode_food_nbt(&item_pred_from_core(tag), depth)
+    }
+
+    fn encode_block_state_nbt(&self, tag: &ItemPredCoreTag) -> Option<Vec<u8>> {
+        encode_block_state_nbt(&item_pred_from_core(tag))
+    }
+
+    fn encode_container_loot_nbt(&self, tag: &ItemPredCoreTag) -> Option<Vec<u8>> {
+        encode_container_loot_nbt(&item_pred_from_core(tag))
+    }
+
+    fn encode_profile_nbt(&self, tag: &ItemPredCoreTag) -> Option<Vec<u8>> {
+        encode_profile_nbt(&item_pred_from_core(tag))
+    }
+
+    fn book_content_data(&self, ty: i64, tag: &ItemPredCoreTag) -> Option<Vec<u8>> {
+        book_content_data(ty, &item_pred_from_core(tag))
+    }
+
+    fn encode_lodestone_tracker_nbt(&self, tag: &ItemPredCoreTag) -> Option<Vec<u8>> {
+        encode_lodestone_tracker_nbt(&item_pred_from_core(tag))
+    }
+
+    fn encode_tool_component_nbt(&self, tag: &ItemPredCoreTag) -> Option<Vec<u8>> {
+        encode_tool_component_nbt(&item_pred_from_core(tag))
+    }
+
+    fn parse_snbt_custom_potion_effect(
+        &self,
+        tag: &ItemPredCoreTag,
+        depth: usize,
+        require_id: bool,
+    ) -> Option<CustomPotionEffect> {
+        parse_snbt_custom_potion_effect(&item_pred_from_core(tag), depth, require_id)
+    }
+
+    fn encode_potion_contents_payload(
+        &self,
+        potion: Option<i64>,
+        custom_color: Option<i32>,
+        effects: &[CustomPotionEffect],
+    ) -> Vec<u8> {
+        encode_potion_contents_payload(potion, custom_color, effects)
+    }
+
+    fn potion_id(&self, name: &str) -> Option<i64> {
+        LIVE_POTIONS
+            .iter()
+            .position(|&(cand, _)| cand == name)
+            .map(|id| id as i64)
+    }
 }
 
 fn parse_item_comps(arg: &str) -> Comps {
-    let Some(lb) = arg.find('[') else {
-        return Vec::new();
-    };
-    let Some(rb) = arg.rfind(']') else {
-        return Vec::new();
-    };
-    if rb <= lb {
-        return Vec::new();
-    }
-    let mut out: Comps = Vec::new();
-    // split on top-level commas only — {}, [], '' nesting must not break
-    let body = &arg[lb + 1..rb];
-    let mut kvs: Vec<String> = Vec::new();
-    {
-        let mut depth = 0i32;
-        let mut q = '\0';
-        let mut cur = String::new();
-        for ch in body.chars() {
-            if q != '\0' {
-                cur.push(ch);
-                if ch == q {
-                    q = '\0';
-                }
-                continue;
-            }
-            match ch {
-                '\'' | '"' => {
-                    q = ch;
-                    cur.push(ch)
-                }
-                '{' | '[' | '(' => {
-                    depth += 1;
-                    cur.push(ch)
-                }
-                '}' | ']' | ')' => {
-                    depth -= 1;
-                    cur.push(ch)
-                }
-                ',' if depth == 0 => {
-                    kvs.push(std::mem::take(&mut cur));
-                }
-                _ => cur.push(ch),
-            }
-        }
-        if !cur.is_empty() {
-            kvs.push(cur);
-        }
-    }
-    for kv in &kvs {
-        let kv = kv.trim();
-        let (k, v) = match kv.split_once('=') {
-            Some(t) => t,
-            None => (kv, ""),
-        };
-        let kn = k.trim().trim_start_matches("minecraft:");
-        match kn {
-            "enchantments" | "stored_enchantments" => {
-                // Vanilla 1.21.1 `ItemEnchantments.CODEC` accepts both the full
-                // compound `{levels:{"minecraft:sharpness":3},show_in_tooltip:true}`
-                // and the shorthand map `{"minecraft:sharpness":3}`.
-                let comp_ty = if kn == "stored_enchantments" {
-                    COMP_STORED_ENCHANTMENTS
-                } else {
-                    COMP_ENCHANTMENTS
-                };
-                let mut list: Vec<(i64, i64)> = if comp_ty == COMP_STORED_ENCHANTMENTS {
-                    wm_stored_enchantments_get(&out)
-                } else {
-                    enchantments_get(&out)
-                };
-                let mut show_tip = true;
-                let raw = v.trim();
-                let mut parsed_snbt = false;
-                if raw.starts_with('{') {
-                    let mut reader = brigadier::StringReader::new(raw);
-                    if let Some(ref tag @ ExecTag::Compound(ref root)) =
-                        execute_read_snbt(&mut reader, 0)
-                    {
-                        if !reader.can_read() {
-                            parsed_snbt = true;
-                            if matches!(
-                                tag.get("show_in_tooltip"),
-                                Some(ExecTag::Byte(0)) | Some(ExecTag::Int(0))
-                            ) {
-                                show_tip = false;
-                            }
-                            let entries = match tag.get("levels") {
-                                Some(ExecTag::Compound(levels)) => levels,
-                                _ => root,
-                            };
-                            for (name, val) in entries {
-                                let key = String::from_utf16_lossy(&name.0);
-                                let lvl = match val {
-                                    ExecTag::Int(n) => Some(i64::from(*n)),
-                                    ExecTag::Byte(n) => Some(i64::from(*n)),
-                                    ExecTag::Short(n) => Some(i64::from(*n)),
-                                    ExecTag::Long(n) => Some(*n),
-                                    _ => None,
-                                };
-                                if let (Some(id), Some(l)) = (enchant_id(&key), lvl) {
-                                    list.retain(|(x, _)| *x != id);
-                                    list.push((id, l.max(1)));
-                                }
-                            }
-                        }
-                    }
-                }
-                if !parsed_snbt {
-                    let inner = raw.trim_start_matches('{').trim_end_matches('}');
-                    for e in inner.split(',') {
-                        if let Some((en, lv)) = e.rsplit_once(':') {
-                            let en = en.trim().trim_matches('"').trim_matches('\'');
-                            if let (Some(id), Ok(l)) = (enchant_id(en), lv.trim().parse::<i64>()) {
-                                list.retain(|(x, _)| *x != id);
-                                list.push((id, l.max(1)));
-                            }
-                        }
-                    }
-                }
-                comp_set(&mut out, comp_ty, enchantments_data(&list, show_tip));
-            }
-            "damage" => {
-                if let Ok(n) = v.parse() {
-                    comp_set_varint(&mut out, COMP_DAMAGE, n)
-                }
-            }
-            "max_damage" => {
-                if let Ok(n) = v.parse() {
-                    comp_set_varint(&mut out, COMP_MAX_DAMAGE, n)
-                }
-            }
-            "max_stack_size" => {
-                if let Ok(n) = v.parse::<i64>() {
-                    let item_name = arg[..lb].trim();
-                    let empty = Comps::new();
-                    let default_max = name_to_item(item_name)
-                        .map(|id| item_stack_max(id, &empty))
-                        .or_else(|| crate::item_max_stack_size(item_name).map(i64::from))
-                        .unwrap_or(64);
-                    if n != default_max {
-                        comp_set_varint(&mut out, 1, n);
-                    }
-                }
-            }
-            "repair_cost" => {
-                if let Ok(n) = v.parse() {
-                    comp_set_varint(&mut out, 16, n)
-                }
-            }
-            "unbreakable" => comp_set(&mut out, COMP_UNBREAKABLE, vec![1u8]),
-            "can_break" | "can_place_on" => {
-                let comp_ty = if kn == "can_break" { 11i64 } else { 10i64 };
-                if let Some(bytes) = parse_block_predicates_comp(v.trim()) {
-                    comp_set(&mut out, comp_ty, bytes);
-                }
-                let raw_key = k.trim();
-                let raw_val = v.trim();
-                if kv.contains('=') && !raw_key.is_empty() && !raw_val.is_empty() {
-                    let mut reader = brigadier::StringReader::new(raw_val);
-                    if let Some(tag) = execute_read_snbt(&mut reader, 0) {
-                        if !reader.can_read() {
-                            let canonical = canonicalize_passthrough_component(raw_key, tag);
-                            comp_set_passthrough(&mut out, raw_key, canonical);
-                        }
-                    }
-                }
-            }
-            "custom_name" => {
-                let t = v.trim().trim_matches('\'').trim_matches('"');
-                comp_set(&mut out, COMP_CUSTOM_NAME, nbt_string(t));
-            }
-            "item_name" => {
-                let raw = v.trim();
-                let json = if raw.starts_with('\'') && raw.ends_with('\'') && raw.len() >= 2 {
-                    raw[1..raw.len() - 1].to_string()
-                } else if (raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2)
-                    || raw.starts_with('{')
-                    || raw.starts_with('[')
-                {
-                    raw.to_string()
-                } else {
-                    json_text(raw)
-                };
-                comp_set(&mut out, COMP_ITEM_NAME, nbt_string(&json));
-            }
-            "map_id" => {
-                if let Ok(n) = v.trim().parse::<i64>() {
-                    comp_set_varint(&mut out, COMP_MAP_ID, n);
-                }
-            }
-            "hide_tooltip" => {
-                comp_set(&mut out, COMP_HIDE_TOOLTIP, Vec::new());
-            }
-            "hide_additional_tooltip" => {
-                comp_set(&mut out, COMP_HIDE_ADDITIONAL_TOOLTIP, Vec::new());
-            }
-            "fire_resistant" => {
-                comp_set(&mut out, COMP_FIRE_RESISTANT, Vec::new());
-            }
-            "custom_model_data" => {
-                if let Ok(n) = v.trim().parse::<i64>() {
-                    comp_set_varint(&mut out, COMP_CUSTOM_MODEL_DATA, n);
-                }
-            }
-            "map_color" => {
-                if let Ok(n) = v.trim().parse::<i32>() {
-                    comp_set(&mut out, COMP_MAP_COLOR, n.to_be_bytes().to_vec());
-                }
-            }
-            "rarity" => {
-                let name = v.trim().trim_matches(['\'', '"']);
-                if let Some(id) = encode_rarity_name(name) {
-                    comp_set_varint(&mut out, COMP_RARITY, id);
-                }
-            }
-            "base_color" => {
-                let name = v.trim().trim_matches(['\'', '"']);
-                if let Some(id) = encode_base_color_name(name) {
-                    comp_set_varint(&mut out, COMP_BASE_COLOR, id);
-                }
-            }
-            "note_block_sound" => {
-                let sound = v.trim().trim_matches(['\'', '"']);
-                if !sound.is_empty() {
-                    let mut data = Vec::new();
-                    comp_write_string(&mut data, sound);
-                    comp_set(&mut out, COMP_NOTE_BLOCK_SOUND, data);
-                }
-            }
-            "attribute_modifiers" => {
-                let raw = v.trim();
-                let mut reader = brigadier::StringReader::new(raw);
-                if let Some(tag) = execute_read_snbt(&mut reader, 0) {
-                    if !reader.can_read() {
-                        if let Some(data) = encode_attribute_modifiers_nbt(&tag) {
-                            comp_set(&mut out, COMP_ATTRIBUTE_MODIFIERS, data);
-                        }
-                    }
-                }
-            }
-            "bundle_contents" | "charged_projectiles" => {
-                let raw = v.trim();
-                let mut reader = brigadier::StringReader::new(raw);
-                if let Some(tag) = execute_read_snbt(&mut reader, 0) {
-                    if !reader.can_read() {
-                        if let Some(data) = encode_bundle_contents_nbt(&tag, 0) {
-                            let comp_id = if kn == "charged_projectiles" {
-                                COMP_CHARGED_PROJECTILES
-                            } else {
-                                COMP_BUNDLE_CONTENTS
-                            };
-                            comp_set(&mut out, comp_id, data);
-                        }
-                    }
-                }
-            }
-            "container" => {
-                let raw = v.trim();
-                let mut reader = brigadier::StringReader::new(raw);
-                if let Some(tag) = execute_read_snbt(&mut reader, 0) {
-                    if !reader.can_read() {
-                        if let Some(data) = encode_container_nbt(&tag, 0) {
-                            comp_set(&mut out, COMP_CONTAINER, data);
-                        }
-                    }
-                }
-            }
-            "dyed_color" => {
-                let raw = v.trim();
-                let mut reader = brigadier::StringReader::new(raw);
-                if let Some(tag) = execute_read_snbt(&mut reader, 0) {
-                    if !reader.can_read() {
-                        if let Some(data) = encode_dyed_color_nbt(&tag) {
-                            comp_set(&mut out, COMP_DYED_COLOR, data);
-                        }
-                    }
-                }
-            }
-            "jukebox_playable" => {
-                let raw = v.trim();
-                let mut reader = brigadier::StringReader::new(raw);
-                if let Some(tag @ ExecTag::Compound(_)) = execute_read_snbt(&mut reader, 0) {
-                    if !reader.can_read() {
-                        if let Some(data) = jukebox_playable_data(&tag) {
-                            comp_set(&mut out, COMP_JUKEBOX_PLAYABLE, data);
-                        }
-                    }
-                }
-            }
-            "instrument" => {
-                let raw = v.trim();
-                let mut reader = brigadier::StringReader::new(raw);
-                if let Some(tag) = execute_read_snbt(&mut reader, 0) {
-                    if !reader.can_read() {
-                        if let Some(data) = encode_instrument_nbt(&tag) {
-                            comp_set(&mut out, COMP_INSTRUMENT, data);
-                        }
-                    }
-                }
-            }
-            "bees" => {
-                let raw = v.trim();
-                let mut reader = brigadier::StringReader::new(raw);
-                if let Some(tag) = execute_read_snbt(&mut reader, 0) {
-                    if !reader.can_read() {
-                        if let Some(data) = encode_bees_nbt(&tag) {
-                            comp_set(&mut out, COMP_BEES, data);
-                        }
-                    }
-                }
-            }
-            "trim" => {
-                let raw = v.trim();
-                let mut reader = brigadier::StringReader::new(raw);
-                if let Some(tag @ ExecTag::Compound(_)) = execute_read_snbt(&mut reader, 0) {
-                    if !reader.can_read() {
-                        if let Some(data) = encode_trim_nbt(&tag) {
-                            comp_set(&mut out, COMP_TRIM, data);
-                        }
-                    }
-                }
-            }
-            "recipes" => {
-                let raw = v.trim();
-                let mut reader = brigadier::StringReader::new(raw);
-                if let Some(tag) = execute_read_snbt(&mut reader, 0) {
-                    if !reader.can_read() {
-                        if let Some(data) = encode_recipes_nbt(&tag) {
-                            comp_set(&mut out, COMP_RECIPES, data);
-                        }
-                    }
-                }
-            }
-            "debug_stick_state" => {
-                let raw = v.trim();
-                let mut reader = brigadier::StringReader::new(raw);
-                if let Some(tag @ ExecTag::Compound(_)) = execute_read_snbt(&mut reader, 0) {
-                    if !reader.can_read() {
-                        if let Ok(bytes) = crate::nbt::write_network_nbt(&tag) {
-                            comp_set(&mut out, COMP_DEBUG_STICK_STATE, bytes);
-                        }
-                    }
-                }
-            }
-            "custom_data" => {
-                let raw = v.trim();
-                let mut reader = brigadier::StringReader::new(raw);
-                if let Some(tag) = execute_read_snbt(&mut reader, 0) {
-                    if !reader.can_read() {
-                        let compound = match tag {
-                            c @ ExecTag::Compound(_) => Some(c),
-                            ExecTag::String(s) => s.to_utf8().ok().and_then(|txt| {
-                                let mut inner = brigadier::StringReader::new(&txt);
-                                match execute_read_snbt(&mut inner, 0) {
-                                    Some(c @ ExecTag::Compound(_)) if !inner.can_read() => Some(c),
-                                    _ => None,
-                                }
-                            }),
-                            _ => None,
-                        };
-                        if let Some(c) = compound {
-                            if let Ok(bytes) = crate::nbt::write_network_nbt(&c) {
-                                comp_set(&mut out, COMP_CUSTOM_DATA, bytes);
-                            }
-                        }
-                    }
-                }
-            }
-            "firework_explosion" => {
-                let raw = v.trim();
-                let mut reader = brigadier::StringReader::new(raw);
-                if let Some(tag @ ExecTag::Compound(_)) = execute_read_snbt(&mut reader, 0) {
-                    if !reader.can_read() {
-                        if let Some(data) = encode_firework_explosion_nbt(&tag) {
-                            comp_set(&mut out, COMP_FIREWORK_EXPLOSION, data);
-                        }
-                    }
-                }
-            }
-            "fireworks" => {
-                let raw = v.trim();
-                let mut reader = brigadier::StringReader::new(raw);
-                if let Some(tag @ ExecTag::Compound(_)) = execute_read_snbt(&mut reader, 0) {
-                    if !reader.can_read() {
-                        if let Some(data) = encode_fireworks_nbt(&tag) {
-                            comp_set(&mut out, COMP_FIREWORKS, data);
-                        }
-                    }
-                }
-            }
-            "suspicious_stew_effects" => {
-                let raw = v.trim();
-                let mut reader = brigadier::StringReader::new(raw);
-                if let Some(tag) = execute_read_snbt(&mut reader, 0) {
-                    if !reader.can_read() {
-                        if let Some(data) = encode_suspicious_stew_effects_nbt(&tag) {
-                            comp_set(&mut out, COMP_SUSPICIOUS_STEW_EFFECTS, data);
-                        }
-                    }
-                }
-            }
-            "food" => {
-                let raw = v.trim();
-                let mut reader = brigadier::StringReader::new(raw);
-                if let Some(tag @ ExecTag::Compound(_)) = execute_read_snbt(&mut reader, 0) {
-                    if !reader.can_read() {
-                        if let Some(data) = encode_food_nbt(&tag, 0) {
-                            comp_set(&mut out, COMP_FOOD, data);
-                        }
-                    }
-                }
-            }
-            "block_state" => {
-                let raw = v.trim();
-                let mut reader = brigadier::StringReader::new(raw);
-                if let Some(tag @ ExecTag::Compound(_)) = execute_read_snbt(&mut reader, 0) {
-                    if !reader.can_read() {
-                        if let Some(data) = encode_block_state_nbt(&tag) {
-                            comp_set(&mut out, COMP_BLOCK_STATE, data);
-                        }
-                    }
-                }
-            }
-            "ominous_bottle_amplifier" => {
-                if let Ok(n) = v.trim().parse::<i64>() {
-                    if (0..=4).contains(&n) {
-                        comp_set_varint(&mut out, COMP_OMINOUS_BOTTLE_AMPLIFIER, n);
-                    }
-                }
-            }
-            "intangible_projectile" => {
-                comp_set(&mut out, 19, vec![0x0a, 0x00]);
-            }
-            "enchantment_glint_override" => {
-                let flag = match v.trim() {
-                    "true" | "1" | "1b" | "1B" => Some(true),
-                    "false" | "0" | "0b" | "0B" => Some(false),
-                    _ => None,
-                };
-                if let Some(flag) = flag {
-                    comp_set(&mut out, COMP_ENCHANTMENT_GLINT_OVERRIDE, vec![u8::from(flag)]);
-                }
-            }
-            "block_entity_data" => {
-                let raw = v.trim();
-                let mut reader = brigadier::StringReader::new(raw);
-                if let Some(tag @ ExecTag::Compound(_)) = execute_read_snbt(&mut reader, 0) {
-                    if !reader.can_read() {
-                        if let Ok(bytes) = crate::nbt::write_network_nbt(&tag) {
-                            comp_set(&mut out, COMP_BLOCK_ENTITY_DATA, bytes);
-                        }
-                    }
-                }
-            }
-            "entity_data" => {
-                let raw = v.trim();
-                let mut reader = brigadier::StringReader::new(raw);
-                if let Some(tag @ ExecTag::Compound(_)) = execute_read_snbt(&mut reader, 0) {
-                    if !reader.can_read() {
-                        if let Ok(bytes) = crate::nbt::write_network_nbt(&tag) {
-                            comp_set(&mut out, COMP_ENTITY_DATA, bytes);
-                        }
-                    }
-                }
-            }
-            "bucket_entity_data" => {
-                let raw = v.trim();
-                let mut reader = brigadier::StringReader::new(raw);
-                if let Some(tag @ ExecTag::Compound(_)) = execute_read_snbt(&mut reader, 0) {
-                    if !reader.can_read() {
-                        if let Ok(bytes) = crate::nbt::write_network_nbt(&tag) {
-                            comp_set(&mut out, COMP_BUCKET_ENTITY_DATA, bytes);
-                        }
-                    }
-                }
-            }
-            "container_loot" => {
-                let raw = v.trim();
-                let mut reader = brigadier::StringReader::new(raw);
-                if let Some(tag @ ExecTag::Compound(_)) = execute_read_snbt(&mut reader, 0) {
-                    if !reader.can_read() {
-                        if let Some(data) = encode_container_loot_nbt(&tag) {
-                            comp_set(&mut out, COMP_CONTAINER_LOOT, data);
-                        }
-                    }
-                }
-            }
-            "profile" => {
-                let raw = v.trim();
-                let mut reader = brigadier::StringReader::new(raw);
-                if let Some(tag) = execute_read_snbt(&mut reader, 0) {
-                    if !reader.can_read() {
-                        if let Some(data) = encode_profile_nbt(&tag) {
-                            comp_set(&mut out, COMP_PROFILE, data);
-                        }
-                    }
-                }
-            }
-            "writable_book_content" => {
-                let raw = v.trim();
-                let mut reader = brigadier::StringReader::new(raw);
-                if let Some(tag @ ExecTag::Compound(_)) = execute_read_snbt(&mut reader, 0) {
-                    if !reader.can_read() {
-                        if let Some(data) = book_content_data(COMP_WRITABLE_BOOK_CONTENT, &tag) {
-                            comp_set(&mut out, COMP_WRITABLE_BOOK_CONTENT, data);
-                        }
-                    }
-                }
-            }
-            "written_book_content" => {
-                let raw = v.trim();
-                let mut reader = brigadier::StringReader::new(raw);
-                if let Some(tag @ ExecTag::Compound(_)) = execute_read_snbt(&mut reader, 0) {
-                    if !reader.can_read() {
-                        if let Some(data) = book_content_data(COMP_WRITTEN_BOOK_CONTENT, &tag) {
-                            comp_set(&mut out, COMP_WRITTEN_BOOK_CONTENT, data);
-                        }
-                    }
-                }
-            }
-            "lodestone_tracker" => {
-                let raw = v.trim();
-                let mut reader = brigadier::StringReader::new(raw);
-                if let Some(tag @ ExecTag::Compound(_)) = execute_read_snbt(&mut reader, 0) {
-                    if !reader.can_read() {
-                        if let Some(data) = encode_lodestone_tracker_nbt(&tag) {
-                            comp_set(&mut out, COMP_LODESTONE_TRACKER, data);
-                        }
-                    }
-                }
-            }
-            "tool" => {
-                let raw = v.trim();
-                let mut reader = brigadier::StringReader::new(raw);
-                if let Some(tag @ ExecTag::Compound(_)) = execute_read_snbt(&mut reader, 0) {
-                    if !reader.can_read() {
-                        if let Some(data) = encode_tool_component_nbt(&tag) {
-                            comp_set(&mut out, COMP_TOOL, data);
-                        }
-                    }
-                }
-            }
-            "potion_contents" => {
-                let raw = v.trim();
-                let (potion_name, custom_color, custom_effects): (
-                    Option<String>,
-                    Option<i32>,
-                    Vec<CustomPotionEffect>,
-                ) = if raw.starts_with('{') {
-                    let mut reader = brigadier::StringReader::new(raw);
-                    match execute_read_snbt(&mut reader, 0) {
-                        Some(tag @ ExecTag::Compound(_)) if !reader.can_read() => {
-                            let p = match tag.get("potion") {
-                                Some(ExecTag::String(s)) => s.to_utf8().ok(),
-                                _ => None,
-                            };
-                            let c = tag
-                                .get("custom_color")
-                                .and_then(nbt_int_val)
-                                .and_then(|n| i32::try_from(n).ok());
-                            let effects = tag
-                                .get("custom_effects")
-                                .and_then(ExecTag::list)
-                                .map(|list| {
-                                    list.iter()
-                                        .filter_map(|e| parse_snbt_custom_potion_effect(e, 0, true))
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            (p, c, effects)
-                        }
-                        _ => (None, None, Vec::new()),
-                    }
-                } else {
-                    (
-                        Some(raw.trim_matches(['\'', '"']).to_string()),
-                        None,
-                        Vec::new(),
-                    )
-                };
-                let potion_id = potion_name.as_deref().and_then(|p| {
-                    let name = p.strip_prefix("minecraft:").unwrap_or(p);
-                    LIVE_POTIONS.iter().position(|&(cand, _)| cand == name)
-                });
-                if potion_id.is_some() || custom_color.is_some() || !custom_effects.is_empty() {
-                    let data = encode_potion_contents_payload(
-                        potion_id.map(|id| id as i64),
-                        custom_color,
-                        &custom_effects,
-                    );
-                    comp_set(&mut out, COMP_POTION_CONTENTS, data);
-                }
-            }
-            "lore" => {
-                // ['a','b',...] — list of anonymous-NBT string elements
-                let inner = v.trim().trim_start_matches('[').trim_end_matches(']');
-                let mut d = Vec::new();
-                let parts: Vec<String> = inner
-                    .split(',')
-                    .map(|x| x.trim().trim_matches('\'').trim_matches('"').to_string())
-                    .filter(|x| !x.is_empty())
-                    .collect();
-                write_varint(&mut d, parts.len() as i64);
-                for t in parts {
-                    d.extend_from_slice(&nbt_string(&t));
-                }
-                comp_set(&mut out, COMP_LORE, d);
-            }
-            _ => {
-                let raw_key = k.trim();
-                let raw_val = v.trim();
-                if kv.contains('=')
-                    && !raw_key.is_empty()
-                    && !raw_key.starts_with('!')
-                    && !raw_val.is_empty()
-                {
-                    let mut reader = brigadier::StringReader::new(raw_val);
-                    if let Some(tag) = execute_read_snbt(&mut reader, 0) {
-                        if !reader.can_read() {
-                            let canonical = canonicalize_passthrough_component(raw_key, tag);
-                            comp_set_passthrough(&mut out, raw_key, canonical);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-
-fn compact_snbt_for_nbt_predicate(tag: &ExecTag) -> String {
-    match tag {
-        ExecTag::Compound(fields) => {
-            let mut entries: Vec<String> = Vec::with_capacity(fields.len());
-            for (k, v) in fields {
-                let key = k.to_utf8().unwrap_or_default();
-                let rendered_key = if !key.is_empty()
-                    && key
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+'))
-                {
-                    key
-                } else {
-                    execute_tag_snbt(&ExecTag::String(k.clone()))
-                };
-                entries.push(format!("{rendered_key}:{}", compact_snbt_for_nbt_predicate(v)));
-            }
-            format!("{{{}}}", entries.join(","))
-        }
-        ExecTag::List(_, items) => format!(
-            "[{}]",
-            items
-                .iter()
-                .map(compact_snbt_for_nbt_predicate)
-                .collect::<Vec<_>>()
-                .join(",")
-        ),
-        _ => execute_tag_snbt(tag),
-    }
-}
-
-fn canonicalize_passthrough_component(raw_key: &str, mut tag: ExecTag) -> ExecTag {
-    let key = raw_key.strip_prefix("minecraft:").unwrap_or(raw_key);
-    match key {
-        "can_place_on" | "can_break" => {
-            if let ExecTag::Compound(fields) = &mut tag {
-                if let Some(ExecTag::List(_, preds)) =
-                    fields.get_mut(&NbtString::text("predicates"))
-                {
-                    for pred in preds.iter_mut() {
-                        if let ExecTag::Compound(pfields) = pred {
-                            if let Some(ExecTag::List(_, blocks)) =
-                                pfields.get(&NbtString::text("blocks"))
-                            {
-                                if blocks.len() == 1 {
-                                    let single = blocks[0].clone();
-                                    pfields.insert(NbtString::text("blocks"), single);
-                                }
-                            }
-                            if let Some(nbt_val @ ExecTag::Compound(_)) =
-                                pfields.get(&NbtString::text("nbt"))
-                            {
-                                let compact = compact_snbt_for_nbt_predicate(nbt_val);
-                                pfields.insert(
-                                    NbtString::text("nbt"),
-                                    ExecTag::String(NbtString::text(&compact)),
-                                );
-                            }
-                        }
-                    }
-                }
-                if matches!(
-                    fields.get(&NbtString::text("show_in_tooltip")),
-                    Some(ExecTag::Byte(1))
-                ) {
-                    fields.remove(&NbtString::text("show_in_tooltip"));
-                }
-            }
-        }
-        "pot_decorations" => {
-            if let ExecTag::List(elem_ty, items) = &mut tag {
-                if !items.is_empty() && items.len() < 4 {
-                    *elem_ty = 8;
-                    while items.len() < 4 {
-                        items.push(ExecTag::String(NbtString::text("minecraft:brick")));
-                    }
-                }
-            }
-        }
-        "map_decorations" => {
-            if let ExecTag::Compound(entries) = &mut tag {
-                for entry in entries.values_mut() {
-                    if let ExecTag::Compound(efields) = entry {
-                        for coord_key in ["x", "z"] {
-                            if let Some(val) =
-                                efields.get(&NbtString::text(coord_key)).and_then(data_nbt_f64)
-                            {
-                                efields.insert(
-                                    NbtString::text(coord_key),
-                                    ExecTag::Double(val.to_bits()),
-                                );
-                            }
-                        }
-                        if let Some(rot) =
-                            efields.get(&NbtString::text("rotation")).and_then(data_nbt_f64)
-                        {
-                            efields.insert(
-                                NbtString::text("rotation"),
-                                ExecTag::Float((rot as f32).to_bits()),
-                            );
-                        }
-                    }
-                }
-            }
-        }
-        _ => {}
-    }
-    tag
+    megu_command::item_predicate::parse_item_comps(arg, &ItemPredicateRootEnv)
 }
 
 // /schedule: pending (function, due server-tick) — vanilla keeps
