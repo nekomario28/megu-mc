@@ -5124,6 +5124,7 @@ fn snapshot_chunk_block_entities(dim: DimId, cx: i32, cz: i32) -> Vec<AnvilNbt> 
         }
     }
     snapshot_live_entity_records(dim, cx, cz, &mut by_pos);
+    snapshot_unified_block_entities(dim, cx, cz, &mut by_pos);
     // Positions whose contents already materialized: a `LootTable` must not be
     // written next to live `Items`, or a reload would roll the table over the
     // real contents.
@@ -5164,6 +5165,26 @@ fn snapshot_live_entity_records(
         if let Some((_, tag)) = live_block_entity_snapshot(key) {
             snapshot_put_live_record(by_pos, (x, y, z), tag);
         }
+    }
+}
+
+/// Merge typed block entities stored in `unified_block_entities()` for one
+/// chunk into the position map. `CommandBlock` is handled by
+/// `snapshot_command_block_records` to keep its legacy plain-text `LastOutput`
+/// wire intact.
+fn snapshot_unified_block_entities(
+    dim: DimId,
+    cx: i32,
+    cz: i32,
+    by_pos: &mut std::collections::BTreeMap<(i32, i32, i32), AnvilNbt>,
+) {
+    let records: Vec<((i32, i32, i32), AnvilNbt)> = anvil_lock(unified_block_entities())
+        .iter_in_chunk(dim, cx, cz)
+        .filter(|(_, entity)| !matches!(entity, BlockEntity::CommandBlock(_)))
+        .map(|((_, x, y, z), entity)| ((x, y, z), entity.to_anvil_nbt(x, y, z)))
+        .collect();
+    for (pos, tag) in records {
+        snapshot_put_live_record(by_pos, pos, tag);
     }
 }
 
@@ -5539,6 +5560,11 @@ fn flush_single_chunk_to_anvil_dir_outcome(
             }
             if id == "minecraft:command_block" {
                 apply_chunk_command_block(key, entity);
+            }
+            if matches!(id.as_str(), "minecraft:bell" | "minecraft:sculk_catalyst") {
+                if let Some(be) = BlockEntity::from_anvil_nbt(entity) {
+                    anvil_lock(unified_block_entities()).insert(key, be);
+                }
             }
             let _ = restore_live_block_entity(key, entity);
             // A `LootTable` next to materialized `Items` was already rolled: the

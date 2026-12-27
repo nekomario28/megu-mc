@@ -58,6 +58,7 @@ struct EvictedChunkArchive {
     brewing: Vec<(DimBlockPos, LiveBrewingStand)>,
     signs: Vec<(SignKey, SignLines)>,
     live_entities: Vec<(DimBlockPos, (i32, LiveBlockEntity))>,
+    unified_entities: Vec<(DimBlockPos, BlockEntity)>,
     anvil_records: Vec<(DimBlockPos, AnvilNbt)>,
     crops: Vec<(DimBlockPos, u8)>,
     pending_loot: Vec<(DimBlockPos, PendingBlockLoot)>,
@@ -75,6 +76,7 @@ impl EvictedChunkArchive {
             && self.brewing.is_empty()
             && self.signs.is_empty()
             && self.live_entities.is_empty()
+            && self.unified_entities.is_empty()
             && self.anvil_records.is_empty()
             && self.crops.is_empty()
             && self.pending_loot.is_empty()
@@ -91,6 +93,7 @@ impl EvictedChunkArchive {
             + self.brewing.len()
             + self.signs.len()
             + self.live_entities.len()
+            + self.unified_entities.len()
             + self.anvil_records.len()
             + self.pending_loot.len()
     }
@@ -220,6 +223,10 @@ fn live_chunk_has_records(dim: DimId, cx: i32, cz: i32) -> bool {
             .entries
             .keys()
             .any(block_in_chunk)
+        || unified_block_entities()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .has_in_chunk(dim, cx, cz)
         || anvil_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -277,6 +284,12 @@ fn live_resident_chunks() -> HashSet<DimChunkKey> {
             .entries
             .keys()
             .map(block_chunk),
+    );
+    out.extend(
+        unified_block_entities()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .chunk_keys(),
     );
     out.extend(
         crops()
@@ -412,6 +425,10 @@ fn park_evicted_chunk(dim: DimId, cx: i32, cz: i32) -> EvictedChunkArchive {
         }
         store.chunk_versions.remove(&(dim, cx, cz));
     }
+    archive.unified_entities = unified_block_entities()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove_chunk(dim, cx, cz);
     {
         let mut store = anvil_block_entities()
             .lock()
@@ -756,6 +773,14 @@ fn rehydrate_evicted_chunk(dim: DimId, cx: i32, cz: i32) -> bool {
                 .unwrap_or_else(|e| e.into_inner());
             for (pos, entry) in archive.live_entities {
                 store.insert_entry(pos, entry);
+            }
+        }
+        if !archive.unified_entities.is_empty() {
+            let mut store = unified_block_entities()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (pos, entity) in archive.unified_entities {
+                store.insert(pos, entity);
             }
         }
         for (pos, tag) in archive.anvil_records {

@@ -12890,11 +12890,13 @@ mod vanilla_combat2_tests {
                 "{name} should trigger"
             );
             if *name == "bell" {
-                let shaking = bell_block_entities()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&(d, x, y, z))
-                    .is_some_and(|b| b.shaking);
+                let shaking = matches!(
+                    unified_block_entities()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get((d, x, y, z)),
+                    Some(BlockEntity::Bell(b)) if b.shaking
+                );
                 assert!(shaking, "bell should have rung (shaking=true)");
             } else {
                 assert_ne!(

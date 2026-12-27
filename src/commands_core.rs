@@ -8080,11 +8080,7 @@ fn setblock_attach_nbt(dim: DimId, x: i32, y: i32, z: i32, tag: ExecTag) {
         return;
     }
     if block_name.as_deref().is_some_and(command_block_name) {
-        let mut rec = live_command_blocks()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&(dim, x, y, z))
-            .cloned()
+        let mut rec = get_command_block_cloned((dim, x, y, z))
             .unwrap_or_else(|| CommandBlockRecord::new(dim, (x, y, z)));
         if let Some(ExecTag::String(cmd)) = fields.get(&NbtString::text("Command")) {
             if let Ok(text) = cmd.to_utf8() {

@@ -357,6 +357,10 @@ fn clear_live_world_state_for_load() {
         .unwrap_or_else(|e| e.into_inner())
         .entries
         .clear();
+    unified_block_entities()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     anvil_block_entities()
         .lock()
         .unwrap_or_else(|e| e.into_inner())

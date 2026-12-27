@@ -7696,26 +7696,9 @@ fn wbe_reconcile_at(
     }
     drop(store);
     let block_name = reg.name_of(st);
-    {
-        let mut bells = bell_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if block_name == "minecraft:bell" {
-            bells.entry(key).or_default();
-        } else {
-            bells.remove(&key);
-        }
-    }
-    {
-        let mut catalysts = sculk_catalyst_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if block_name == "minecraft:sculk_catalyst" {
-            catalysts.entry(key).or_default();
-        } else {
-            catalysts.remove(&key);
-        }
-    }
+    let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+    store.reconcile_bell(key, block_name == "minecraft:bell");
+    store.reconcile_sculk_catalyst(key, block_name == "minecraft:sculk_catalyst");
 }
 
 /// Immediate registry maintenance on block identity change (`setblock`,
@@ -7775,51 +7758,38 @@ pub(crate) fn wbe_reconcile_change(
             park_destroyed_block_entity(key, old_block, hive.to_nbt());
         }
     }
-    if old_name == "minecraft:bell" || new_name == "minecraft:bell" {
-        let mut bells = bell_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if new_name == "minecraft:bell" {
-            bells.entry(key).or_default();
-        } else {
-            bells.remove(&key);
+    let touches_bell = old_name == "minecraft:bell" || new_name == "minecraft:bell";
+    let touches_catalyst = old_name == "minecraft:sculk_catalyst" || new_name == "minecraft:sculk_catalyst";
+    if touches_bell || touches_catalyst {
+        let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        if touches_bell {
+            store.reconcile_bell(key, new_name == "minecraft:bell");
         }
-    }
-    if old_name == "minecraft:sculk_catalyst" || new_name == "minecraft:sculk_catalyst" {
-        let mut catalysts = sculk_catalyst_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if new_name == "minecraft:sculk_catalyst" {
-            catalysts.entry(key).or_default();
-        } else {
-            catalysts.remove(&key);
+        if touches_catalyst {
+            store.reconcile_sculk_catalyst(key, new_name == "minecraft:sculk_catalyst");
         }
     }
 }
 
-/// Dimensions holding active sidecar block entities (`sculk_catalyst`, `bell`)
+/// Dimensions holding active unified block entities (`sculk_catalyst`, `bell`)
 /// so `world_block_entity_tick` ticks them even when the primary W-BE registry
 /// is empty.
 pub(crate) fn extra_wbe_active_dims() -> Vec<DimId> {
     let mut dims = Vec::new();
-    {
-        let catalysts = sculk_catalyst_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        for (&(dim, ..), catalyst) in catalysts.iter() {
-            if catalyst.bloom_ticks > 0 || !catalyst.cursors.is_empty() {
+    let store = unified_block_entities()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for (&(dim, ..), entity) in store.iter() {
+        match entity {
+            BlockEntity::SculkCatalyst(catalyst)
+                if catalyst.bloom_ticks > 0 || !catalyst.cursors.is_empty() =>
+            {
                 dims.push(dim);
             }
-        }
-    }
-    {
-        let bells = bell_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        for (&(dim, ..), bell) in bells.iter() {
-            if bell.shaking || bell.resonating {
+            BlockEntity::Bell(bell) if bell.shaking || bell.resonating => {
                 dims.push(dim);
             }
+            _ => {}
         }
     }
     dims
@@ -8361,13 +8331,6 @@ impl BellBlockEntity {
     }
 }
 
-type BellEntityMap = HashMap<(DimId, i32, i32, i32), BellBlockEntity>;
-
-fn bell_block_entities() -> &'static Mutex<BellEntityMap> {
-    static BELLS: OnceLock<Mutex<BellEntityMap>> = OnceLock::new();
-    BELLS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
 fn is_raider_mob(etype: i64) -> bool {
     if mod_entity_in_tag(etype, "minecraft:raiders") {
         return true;
@@ -8381,21 +8344,25 @@ fn is_raider_mob(etype: i64) -> bool {
 }
 
 fn bell_ring_dim(dim: DimId, pos: BlockPos) {
-    let mut bells = bell_block_entities()
+    unified_block_entities()
         .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let entry = bells.entry((dim, pos.0, pos.1, pos.2)).or_default();
-    entry.shaking = true;
-    entry.ticks = 0;
+        .unwrap_or_else(|e| e.into_inner())
+        .with_bell_mut((dim, pos.0, pos.1, pos.2), |entry| {
+            entry.shaking = true;
+            entry.ticks = 0;
+        });
 }
 
 fn tick_bell_block_entities(dim: DimId, live_mobs: &[LiveMobSnapshot]) {
     let mut highlight_centers: Vec<(i32, i32, i32)> = Vec::new();
     {
-        let mut bells = bell_block_entities()
+        let mut store = unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        for (&(bdim, x, y, z), bell) in bells.iter_mut() {
+        for (&(bdim, x, y, z), entity) in store.iter_mut() {
+            let BlockEntity::Bell(bell) = entity else {
+                continue;
+            };
             if bdim != dim || (!bell.shaking && !bell.resonating) {
                 continue;
             }
@@ -8523,13 +8490,6 @@ impl SculkCatalystBlockEntity {
     }
 }
 
-type SculkCatalystMap = HashMap<(DimId, i32, i32, i32), SculkCatalystBlockEntity>;
-
-fn sculk_catalyst_block_entities() -> &'static Mutex<SculkCatalystMap> {
-    static CATALYSTS: OnceLock<Mutex<SculkCatalystMap>> = OnceLock::new();
-    CATALYSTS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
 /// Vanilla 1.21.1 `SculkCatalystBlockEntity.CatalystListener`: when a mob with
 /// positive XP dies within 8 blocks of a `minecraft:sculk_catalyst`, the
 /// nearest catalyst blooms for 10 ticks (`bloom=true`) and queues a charge
@@ -8546,11 +8506,11 @@ pub(crate) fn notify_sculk_catalyst_mob_death(dim: DimId, pos: [f64; 3], xp: i16
     let mut best: Option<(BlockPos, f64)> = None;
     let mut stale: Vec<(DimId, i32, i32, i32)> = Vec::new();
     {
-        let catalysts = sculk_catalyst_block_entities()
+        let store = unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        for &(cdim, cx, cy, cz) in catalysts.keys() {
-            if cdim != dim {
+        for (&(cdim, cx, cy, cz), entity) in store.iter() {
+            if !matches!(entity, BlockEntity::SculkCatalyst(_)) || cdim != dim {
                 continue;
             }
             let dx = (f64::from(cx) + 0.5) - pos[0];
@@ -8570,11 +8530,9 @@ pub(crate) fn notify_sculk_catalyst_mob_death(dim: DimId, pos: [f64; 3], xp: i16
         }
     }
     if !stale.is_empty() {
-        let mut catalysts = sculk_catalyst_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
         for key in stale {
-            catalysts.remove(&key);
+            store.reconcile_sculk_catalyst(key, false);
         }
     }
     let Some((cat_pos, _)) = best else {
@@ -8585,20 +8543,15 @@ pub(crate) fn notify_sculk_catalyst_mob_death(dim: DimId, pos: [f64; 3], xp: i16
         pos[1].floor() as i32,
         pos[2].floor() as i32,
     );
-    {
-        let mut catalysts = sculk_catalyst_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let entry = catalysts.entry((dim, cat_pos.0, cat_pos.1, cat_pos.2)).or_default();
-        entry.bloom_ticks = 10;
-        if entry.cursors.len() < SculkCatalystBlockEntity::MAX_CURSORS {
-            entry.cursors.push(SculkChargeCursor {
-                pos: death_block,
-                charge: xp as u32,
-                update_delay: 0,
-            });
-        }
-    }
+    unified_block_entities()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .with_sculk_catalyst_mut((dim, cat_pos.0, cat_pos.1, cat_pos.2), |entry| {
+            entry.bloom_ticks = 10;
+            if entry.cursors.len() < SculkCatalystBlockEntity::MAX_CURSORS {
+                entry.cursors.push(SculkChargeCursor { pos: death_block, charge: xp as u32, update_delay: 0 });
+            }
+        });
     let cur = block_at_dim(dim, cat_pos.0, cat_pos.1, cat_pos.2);
     if reg.name_of(cur) == "minecraft:sculk_catalyst" {
         let next = reg.with_prop(cur, "bloom", "true");
@@ -8616,10 +8569,13 @@ fn tick_sculk_catalyst_block_entities(
     let mut bloom_updates: Vec<(BlockPos, bool)> = Vec::new();
     let mut spread_origins: Vec<BlockPos> = Vec::new();
     {
-        let mut catalysts = sculk_catalyst_block_entities()
+        let mut store = unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        for (&(cdim, x, y, z), catalyst) in catalysts.iter_mut() {
+        for (&(cdim, x, y, z), entity) in store.iter_mut() {
+            let BlockEntity::SculkCatalyst(catalyst) = entity else {
+                continue;
+            };
             if cdim != dim || (catalyst.bloom_ticks == 0 && catalyst.cursors.is_empty()) {
                 continue;
             }
@@ -16919,19 +16875,19 @@ mod w24_world_mechanisms_tests {
         set_block_dim(dim, x, y, z, cat);
         set_block_dim(dim, x, y - 1, z, reg.state_of("minecraft:stone", None));
         {
-            let mut catalysts = sculk_catalyst_block_entities()
+            let mut store = unified_block_entities()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            catalysts.insert(
+            store.insert(
                 (dim, x, y, z),
-                SculkCatalystBlockEntity {
+                BlockEntity::SculkCatalyst(SculkCatalystBlockEntity {
                     bloom_ticks: 2,
                     cursors: vec![SculkChargeCursor {
                         pos: (x, y, z),
                         charge: 1,
                         update_delay: 0,
                     }],
-                },
+                }),
             );
         }
         tick_sculk_catalyst_block_entities(Some(reg), dim);
@@ -16945,10 +16901,10 @@ mod w24_world_mechanisms_tests {
             reg.get_prop(block_at_dim(dim, x, y, z), "bloom").as_deref(),
             Some("false")
         );
-        sculk_catalyst_block_entities()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&(dim, x, y, z));
+            .remove((dim, x, y, z));
     }
 
     #[test]

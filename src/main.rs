@@ -50293,10 +50293,10 @@ mod wave49_phase7_parity_tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&raider_eid);
-        bell_block_entities()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&(dim, bell_pos.0, bell_pos.1, bell_pos.2));
+            .remove((dim, bell_pos.0, bell_pos.1, bell_pos.2));
 
         // 4) `NetherPortalBlock.randomTick` spawns a zombified piglin only in
         //    Overworld when roll < difficulty on a sturdy floor.

@@ -2843,12 +2843,7 @@ fn execute_block_data_live(dim: DimId, (x, y, z): BlockPos) -> Option<ExecTag> {
         return Some(execute_sign_block_data(dim, (x, y, z), state));
     }
     if let Some(full_name) = block_full_name.as_deref().filter(|n| command_block_name(n)) {
-        let rec = live_command_blocks()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&(dim, x, y, z))
-            .cloned()
-            .unwrap_or_else(|| {
+        let rec = get_command_block_cloned((dim, x, y, z)).unwrap_or_else(|| {
                 let mut r = CommandBlockRecord::new(dim, (x, y, z));
                 if full_name == "minecraft:chain_command_block" {
                     r.automatic = true;

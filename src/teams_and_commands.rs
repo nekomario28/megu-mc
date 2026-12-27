@@ -5718,11 +5718,7 @@ fn data_sync_live_block_entity(dim: DimId, (x, y, z): BlockPos, root: &ExecTag) 
         return;
     }
     if command_block_name(reg.name_of(state)) {
-        let mut rec = live_command_blocks()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&key)
-            .cloned()
+        let mut rec = get_command_block_cloned(key)
             .unwrap_or_else(|| CommandBlockRecord::new(dim, (x, y, z)));
         if let Some(ExecTag::String(cmd)) = fields.get(&NbtString::text("Command")) {
             if let Ok(text) = cmd.to_utf8() {
@@ -9483,14 +9479,8 @@ struct CommandMinecartRecord {
     powered_ticks: u32,
 }
 
-/// Every live command block, keyed `(dim, x, y, z)`.
-type CommandBlockMap = HashMap<(DimId, i32, i32, i32), CommandBlockRecord>;
-
-/// Live command-block and command-minecart state. Each field keeps its own
-/// `Mutex`, so lock granularity is unchanged from the standalone statics.
+/// Live command-minecart state (command blocks live in `unified_block_entities()`).
 struct CommandBlockStores {
-    /// Every live command block, keyed `(dim, x, y, z)`.
-    blocks: OnceLock<Mutex<CommandBlockMap>>,
     /// Every live command minecart, keyed entity id.
     carts: OnceLock<Mutex<HashMap<i32, CommandMinecartRecord>>>,
 }
@@ -9498,13 +9488,12 @@ struct CommandBlockStores {
 fn command_block_stores() -> &'static CommandBlockStores {
     static STORES: OnceLock<CommandBlockStores> = OnceLock::new();
     STORES.get_or_init(|| CommandBlockStores {
-        blocks: OnceLock::new(),
         carts: OnceLock::new(),
     })
 }
 
-fn live_command_blocks() -> &'static Mutex<CommandBlockMap> {
-    command_block_stores().blocks.get_or_init(|| Mutex::new(HashMap::new()))
+fn get_command_block_cloned(key: DimBlockPos) -> Option<CommandBlockRecord> {
+    unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).command_block(key).cloned()
 }
 
 fn command_minecarts() -> &'static Mutex<HashMap<i32, CommandMinecartRecord>> {
@@ -9626,10 +9615,12 @@ fn command_block_execute_trigger(
     budget: &mut u32,
     now: i64,
 ) {
-    let block_total = live_command_blocks()
+    let block_total = unified_block_entities()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .len();
+        .iter()
+        .filter(|(_, entity)| matches!(entity, BlockEntity::CommandBlock(_)))
+        .count();
     let mut cursor = trigger;
     let mut consecutive_skips = 0usize;
     let mut first = true;
@@ -9638,26 +9629,13 @@ fn command_block_execute_trigger(
             break;
         }
         let step = {
-            let mut map = live_command_blocks()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let Some(anchor) = map.get(&cursor) else {
-                break;
-            };
+            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let Some(anchor) = store.command_block(cursor) else { break };
             let facing = anchor.facing;
             let (fdx, fdy, fdz) = facing.delta();
-            // `markConditionMet`: the cell `pos.relative(FACING.getOpposite())`
-            // behind the block must be a command block whose entity reports
-            // `successCount > 0`; a non-conditional block always passes. The
-            // record map is the command-block entity store — records exist
-            // exactly for placed command-block cells and are dropped when the
-            // block stops being one, so presence here is vanilla's
-            // `instanceof CommandBlock` + `instanceof CommandBlockEntity` pair.
             let behind = (cursor.0, cursor.1 - fdx, cursor.2 - fdy, cursor.3 - fdz);
-            let behind_ok = map.get(&behind).is_some_and(|rec| rec.success_count > 0);
-            let Some(rec) = map.get_mut(&cursor) else {
-                break;
-            };
+            let behind_ok = store.command_block(behind).is_some_and(|rec| rec.success_count > 0);
+            let Some(rec) = store.command_block_mut(cursor) else { break };
             if !first {
                 if rec.mode != CommandBlockMode::Sequence {
                     break;
@@ -9740,10 +9718,10 @@ fn command_block_execute_trigger(
             &step.0,
         );
         {
-            let mut map = live_command_blocks()
+            let mut store = unified_block_entities()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some(rec) = map.get_mut(&cursor) {
+            if let Some(BlockEntity::CommandBlock(rec)) = store.get_mut(cursor) {
                 rec.success_count = success;
                 rec.last_output = if step.1 { reply } else { String::new() };
                 // `updateLastExecution ? gameTime : -1` — clearing the flag
@@ -9771,11 +9749,11 @@ fn command_block_tick() {
     // on every neighbor change; the pass polls the live signal once per tick
     // per block so the latch below sees vanilla's `powered` transitions.
     if let Some(reg) = breg() {
-        let positions: Vec<(DimId, i32, i32, i32)> = live_command_blocks()
+        let positions: Vec<(DimId, i32, i32, i32)> = unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .keys()
-            .copied()
+            .iter()
+            .filter_map(|(&key, entity)| matches!(entity, BlockEntity::CommandBlock(_)).then_some(key))
             .collect();
         for (dim, x, y, z) in positions {
             // A record without a placed command-block cell keeps its scripted
@@ -9792,11 +9770,15 @@ fn command_block_tick() {
         }
     }
     let triggers: Vec<(DimId, i32, i32, i32)> = {
-        let mut map = live_command_blocks()
+        let mut store = unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        map.iter_mut()
-            .filter_map(|(key, rec)| {
+        store
+            .iter_mut()
+            .filter_map(|(key, entity)| {
+                let BlockEntity::CommandBlock(rec) = entity else {
+                    return None;
+                };
                 // `neighborChanged`'s schedule condition, sampled at tick
                 // granularity: the signal is up, the latch was down, and the
                 // block is neither automatic nor a chain block — both of
@@ -9828,43 +9810,29 @@ fn command_block_tick() {
 /// The comparator read-out vanilla exposes from a command block's
 /// `successCount` (clamped to the 0..15 signal range).
 fn command_block_comparator_signal(dim: DimId, pos: (i32, i32, i32)) -> u8 {
-    live_command_blocks()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&(dim, pos.0, pos.1, pos.2))
+    unified_block_entities().lock().unwrap_or_else(|e| e.into_inner())
+        .command_block((dim, pos.0, pos.1, pos.2))
         .map_or(0, |rec| rec.success_count.clamp(0, 15) as u8)
 }
 
 /// Insert or update a live command block record (world layer's place/edit
 /// path) — replaces the whole record except `dim`/`pos` which key it.
 fn upsert_command_block(rec: CommandBlockRecord) {
-    live_command_blocks()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert((rec.dim, rec.pos.0, rec.pos.1, rec.pos.2), rec);
+    let key = (rec.dim, rec.pos.0, rec.pos.1, rec.pos.2);
+    unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).insert(key, BlockEntity::CommandBlock(rec));
 }
 
 /// Latch the `hasNeighborSignal` read into the record's `powered`; the tick's
 /// trigger scan diffs it against `prev_powered` for vanilla's rising edge.
 fn set_command_block_powered(dim: DimId, pos: (i32, i32, i32), powered: bool) {
-    if let Some(rec) = live_command_blocks()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_mut(&(dim, pos.0, pos.1, pos.2))
-    {
+    if let Some(rec) = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).command_block_mut((dim, pos.0, pos.1, pos.2)) {
         rec.powered = powered;
     }
 }
 
 /// Drop the record when the world block is broken.
-fn remove_command_block(
-    dim: DimId,
-    pos: (i32, i32, i32),
-) -> Option<CommandBlockRecord> {
-    live_command_blocks()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&(dim, pos.0, pos.1, pos.2))
+fn remove_command_block(dim: DimId, pos: (i32, i32, i32)) -> Option<CommandBlockRecord> {
+    unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).remove_command_block((dim, pos.0, pos.1, pos.2))
 }
 
 /// The `CommandBlockEntity` NBT fields a save round-trips. Mode, facing, and
@@ -9885,12 +9853,15 @@ pub(crate) struct CommandBlockSave {
 
 /// Every live command block as `(key, save fields)`, sorted for a stable wire.
 pub(crate) fn command_block_save_records() -> Vec<((DimId, i32, i32, i32), CommandBlockSave)> {
-    let mut records: Vec<_> = live_command_blocks()
+    let mut records: Vec<_> = unified_block_entities()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
-        .map(|(&key, rec)| {
-            (
+        .filter_map(|(&key, entity)| {
+            let BlockEntity::CommandBlock(rec) = entity else {
+                return None;
+            };
+            Some((
                 key,
                 CommandBlockSave {
                     command: rec.command.clone(),
@@ -9901,7 +9872,7 @@ pub(crate) fn command_block_save_records() -> Vec<((DimId, i32, i32, i32), Comma
                     condition_met: rec.condition_met,
                     update_last_execution: rec.update_last_execution,
                 },
-            )
+            ))
         })
         .collect();
     records.sort_by_key(|(key, _)| {
@@ -10219,17 +10190,16 @@ fn apply_set_command_block(
     pkt: SetCommandBlockUpdate,
 ) -> Result<(), String> {
     command_block_edit_permitted(caller_op_level, caller_gamemode, enable_cmd_block)?;
-    let mut map = live_command_blocks()
+    unified_block_entities()
         .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let rec = map
-        .entry((dim, pkt.pos.0, pkt.pos.1, pkt.pos.2))
-        .or_insert_with(|| CommandBlockRecord::new(dim, pkt.pos));
-    rec.mode = pkt.mode;
-    rec.command = pkt.command;
-    rec.track_output = pkt.track_output;
-    rec.conditional = pkt.conditional;
-    rec.automatic = pkt.automatic;
+        .unwrap_or_else(|e| e.into_inner())
+        .with_command_block_mut((dim, pkt.pos.0, pkt.pos.1, pkt.pos.2), |rec| {
+            rec.mode = pkt.mode;
+            rec.command = pkt.command;
+            rec.track_output = pkt.track_output;
+            rec.conditional = pkt.conditional;
+            rec.automatic = pkt.automatic;
+        });
     Ok(())
 }
 
@@ -14108,10 +14078,10 @@ mod vanilla_cmdblk_tests {
     use super::*;
 
     fn clear_cmd_state() {
-        live_command_blocks()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clear();
+            .retain(|_, entity| !matches!(entity, BlockEntity::CommandBlock(_)));
         command_minecarts()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -14135,11 +14105,7 @@ mod vanilla_cmdblk_tests {
     }
 
     fn block_rec(dim: DimId, pos: (i32, i32, i32)) -> CommandBlockRecord {
-        live_command_blocks()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            [ &(dim, pos.0, pos.1, pos.2)]
-        .clone()
+        get_command_block_cloned((dim, pos.0, pos.1, pos.2)).expect("command block present")
     }
 
     fn world_time() -> u64 {
@@ -14241,10 +14207,7 @@ mod vanilla_cmdblk_tests {
         // Same chain, succeeding predecessor: the conditional block runs.
         set_command_block_powered(dim, (0, 64, 30), false);
         command_block_tick();
-        {
-            let mut map = live_command_blocks().lock().unwrap_or_else(|e| e.into_inner());
-            map.get_mut(&(dim, chain1.0, chain1.1, chain1.2)).unwrap().command = "time add 2".to_owned();
-        }
+        unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).command_block_mut((dim, chain1.0, chain1.1, chain1.2)).expect("command block present").command = "time add 2".to_owned();
         set_command_block_powered(dim, (0, 64, 30), true);
         command_block_tick();
         assert_eq!(world_time(), t0 + 1 + 1 + 2 + 3);
@@ -14336,12 +14299,13 @@ mod vanilla_cmdblk_tests {
         // ...but a level-2 command still runs — the source is level 2, not 0.
         let pos = (120, 64, 50);
         put_block(dim, pos, CommandBlockMode::Auto, CommandBlockFacing::Up, "time add 5", (false, true, false));
-        live_command_blocks()
+        if let Some(BlockEntity::CommandBlock(rec)) = unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get_mut(&(dim, pos.0, pos.1, pos.2))
-            .unwrap()
-            .track_output = true;
+            .get_mut((dim, pos.0, pos.1, pos.2))
+        {
+            rec.track_output = true;
+        }
         let t0 = world_time();
         command_block_tick();
         assert_eq!(world_time(), t0 + 5);
@@ -14462,10 +14426,7 @@ mod vanilla_cmdblk_tests {
         put_block(dim, pos, CommandBlockMode::Auto, CommandBlockFacing::Up, "time add 1", (false, true, false));
         command_block_tick();
         assert_eq!(command_block_comparator_signal(dim, pos), 1);
-        {
-            let mut map = live_command_blocks().lock().unwrap_or_else(|e| e.into_inner());
-            map.get_mut(&(dim, pos.0, pos.1, pos.2)).unwrap().success_count = 40;
-        }
+        unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).command_block_mut((dim, pos.0, pos.1, pos.2)).expect("command block present").success_count = 40;
         assert_eq!(command_block_comparator_signal(dim, pos), 15, "clamped to 15");
     }
 
@@ -14824,10 +14785,10 @@ mod parity_51_gr_tests {
     #[test]
     fn parity_51_gr_command_block_output_gates_admin_broadcast() {
         let _world = world_guard();
-        live_command_blocks()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clear();
+            .retain(|_, entity| !matches!(entity, BlockEntity::CommandBlock(_)));
         let dim = DimId::Overworld;
         let pos = (40, 64, 60);
         p51_put_block(
@@ -14836,12 +14797,13 @@ mod parity_51_gr_tests {
             CommandBlockMode::Auto,
             CommandBlockFacing::Up,
             "time add 1", (false, true, false));
-        live_command_blocks()
+        if let Some(BlockEntity::CommandBlock(rec)) = unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get_mut(&(dim, pos.0, pos.1, pos.2))
-            .unwrap()
-            .track_output = true;
+            .get_mut((dim, pos.0, pos.1, pos.2))
+        {
+            rec.track_output = true;
+        }
         ops_registry()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -14857,10 +14819,8 @@ mod parity_51_gr_tests {
             .unwrap_or_else(|e| e.into_inner())
             .insert("commandBlockOutput", 0);
         command_block_tick();
-        let rec = live_command_blocks()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())[&(dim, pos.0, pos.1, pos.2)]
-        .clone();
+        let rec = get_command_block_cloned((dim, pos.0, pos.1, pos.2))
+            .expect("command block present");
         assert!(
             rec.last_output.contains("Set the time"),
             "last_output is still recorded when commandBlockOutput is off"
@@ -15005,10 +14965,10 @@ mod parity_51_gr_tests {
     #[test]
     fn parity_51_gr_max_command_chain_length_caps_mcfunction_and_blocks() {
         let _world = world_guard();
-        live_command_blocks()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clear();
+            .retain(|_, entity| !matches!(entity, BlockEntity::CommandBlock(_)));
         let mut functions = HashMap::new();
         functions.insert(
             "p51:long".to_owned(),
@@ -15085,10 +15045,10 @@ mod parity_51_gr_tests {
             t2 + 3,
             "trigger + exactly two chained executions under cap 2"
         );
-        live_command_blocks()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clear();
+            .retain(|_, entity| !matches!(entity, BlockEntity::CommandBlock(_)));
         command_gamerules()
             .lock()
             .unwrap_or_else(|e| e.into_inner())

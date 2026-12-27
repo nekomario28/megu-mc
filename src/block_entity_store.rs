@@ -1281,6 +1281,46 @@ impl BlockEntityStore {
         Some(removed)
     }
 
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&DimBlockPos, &BlockEntity)> {
+        self.entries.iter()
+    }
+
+    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = (&DimBlockPos, &mut BlockEntity)> {
+        if !self.entries.is_empty() {
+            self.version = self.version.wrapping_add(1);
+        }
+        self.entries.iter_mut()
+    }
+
+    pub(crate) fn chunk_keys(&self) -> impl Iterator<Item = DimChunkKey> + '_ {
+        self.chunk_index.keys().copied()
+    }
+
+    pub(crate) fn has_in_chunk(&self, dim: DimId, cx: i32, cz: i32) -> bool {
+        self.chunk_index
+            .get(&(dim, cx, cz))
+            .is_some_and(|positions| !positions.is_empty())
+    }
+
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&DimBlockPos, &mut BlockEntity) -> bool) {
+        let before = self.entries.len();
+        let mut removed = Vec::new();
+        self.entries.retain(|pos, entity| {
+            if keep(pos, entity) {
+                true
+            } else {
+                removed.push(*pos);
+                false
+            }
+        });
+        if self.entries.len() != before {
+            for pos in removed {
+                self.index_drop(pos);
+            }
+            self.version = self.version.wrapping_add(1);
+        }
+    }
+
     pub(crate) fn iter_in_chunk(
         &self,
         dim: DimId,
@@ -1320,6 +1360,81 @@ impl BlockEntityStore {
             self.entries.clear();
             self.chunk_index.clear();
             self.version = self.version.wrapping_add(1);
+        }
+    }
+
+    pub(crate) fn reconcile_bell(&mut self, pos: DimBlockPos, present: bool) {
+        if present {
+            if !matches!(self.entries.get(&pos), Some(BlockEntity::Bell(_))) {
+                self.insert(pos, BlockEntity::Bell(BellBlockEntity::default()));
+            }
+        } else if matches!(self.entries.get(&pos), Some(BlockEntity::Bell(_))) {
+            self.remove(pos);
+        }
+    }
+
+    pub(crate) fn with_bell_mut(&mut self, pos: DimBlockPos, f: impl FnOnce(&mut BellBlockEntity)) {
+        self.reconcile_bell(pos, true);
+        if let Some(BlockEntity::Bell(bell)) = self.entries.get_mut(&pos) {
+            f(bell);
+        }
+    }
+
+    pub(crate) fn reconcile_sculk_catalyst(&mut self, pos: DimBlockPos, present: bool) {
+        if present {
+            if !matches!(self.entries.get(&pos), Some(BlockEntity::SculkCatalyst(_))) {
+                self.insert(pos, BlockEntity::SculkCatalyst(SculkCatalystBlockEntity::default()));
+            }
+        } else if matches!(self.entries.get(&pos), Some(BlockEntity::SculkCatalyst(_))) {
+            self.remove(pos);
+        }
+    }
+
+    pub(crate) fn with_sculk_catalyst_mut(
+        &mut self,
+        pos: DimBlockPos,
+        f: impl FnOnce(&mut SculkCatalystBlockEntity),
+    ) {
+        self.reconcile_sculk_catalyst(pos, true);
+        if let Some(BlockEntity::SculkCatalyst(catalyst)) = self.entries.get_mut(&pos) {
+            f(catalyst);
+        }
+    }
+
+    pub(crate) fn command_block(&self, pos: DimBlockPos) -> Option<&CommandBlockRecord> {
+        match self.entries.get(&pos) {
+            Some(BlockEntity::CommandBlock(rec)) => Some(rec),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn command_block_mut(&mut self, pos: DimBlockPos) -> Option<&mut CommandBlockRecord> {
+        match self.entries.get_mut(&pos) {
+            Some(BlockEntity::CommandBlock(rec)) => Some(rec),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn with_command_block_mut(
+        &mut self,
+        pos: DimBlockPos,
+        f: impl FnOnce(&mut CommandBlockRecord),
+    ) {
+        if !matches!(self.entries.get(&pos), Some(BlockEntity::CommandBlock(_))) {
+            self.insert(pos, BlockEntity::CommandBlock(CommandBlockRecord::new(pos.0, (pos.1, pos.2, pos.3))));
+        }
+        if let Some(BlockEntity::CommandBlock(rec)) = self.entries.get_mut(&pos) {
+            f(rec);
+        }
+    }
+
+    pub(crate) fn remove_command_block(&mut self, pos: DimBlockPos) -> Option<CommandBlockRecord> {
+        if !matches!(self.entries.get(&pos), Some(BlockEntity::CommandBlock(_))) {
+            return None;
+        }
+        match self.remove(pos) {
+            Some(BlockEntity::CommandBlock(rec)) => Some(rec),
+            _ => None,
         }
     }
 
@@ -1447,6 +1562,11 @@ fn block_entity_store_production_surface(store: &mut BlockEntityStore, pos: DimB
     let _ = store.get_mut(pos);
     let _ = store.insert(pos, BlockEntity::Beacon(BeaconBlockEntity::default()));
     let _ = store.remove(pos);
+    let _ = store.iter().count();
+    let _ = store.iter_mut().count();
+    let _ = store.chunk_keys().count();
+    let _ = store.has_in_chunk(pos.0, 0, 0);
+    store.retain(|_, _| true);
     let _ = store.iter_in_chunk(pos.0, 0, 0).count();
     let _ = store.remove_chunk(pos.0, 0, 0);
     let _ = store.retire_at(pos).map(|retired| {
