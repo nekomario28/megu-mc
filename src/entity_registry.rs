@@ -607,6 +607,7 @@ pub(crate) struct EntityPersistRecord {
 // IEEE CRC32 (poly 0xEDB88320) over the whole ENT2 frame before the trailer,
 // via the canonical `megu_core::hash::crc32_ieee` (init/final `!0`, identical
 // to the fold this replaces).
+#[cfg(test)]
 fn persist_crc32(bytes: &[u8]) -> u32 {
     megu_core::hash::crc32_ieee(bytes)
 }
@@ -853,92 +854,6 @@ impl EntityPersistRecord {
         writer.out
     }
 
-    /// Fail-closed inverse of `encode_binary`: wrong magic, a CRC mismatch,
-    /// truncation, an oversized collection count, a reserved flag bit or any
-    /// trailing payload byte rejects the whole record.
-    #[cfg(test)]
-    pub(crate) fn decode_binary(input: &[u8]) -> Result<EntityPersistRecord, &'static str> {
-        let (frame, trailer) = input
-            .split_at_checked(input.len().saturating_sub(4))
-            .ok_or("truncated ENT2 record")?;
-        if !frame.starts_with(b"ENT2") {
-            return Err("bad ENT2 magic");
-        }
-        if u32::from_be_bytes(trailer.try_into().unwrap()) != persist_crc32(frame) {
-            return Err("ENT2 CRC32 mismatch");
-        }
-        let mut reader = PersistReader { input: &frame[4..] };
-        let record = EntityPersistRecord {
-            uuid: reader.uuid()?,
-            entity_type: reader.string()?,
-            dimension: reader.string()?,
-            pos: [reader.f64()?, reader.f64()?, reader.f64()?],
-            motion: [reader.f64()?, reader.f64()?, reader.f64()?],
-            rotation: [reader.f32()?, reader.f32()?],
-            health: reader.f32()?,
-            absorption: reader.f32()?,
-            fire_ticks: reader.i16()?,
-            air_ticks: reader.i16()?,
-            ..EntityPersistRecord::zeroed_for_decode()
-        };
-        let flags = reader.u16()?;
-        if flags >> 9 != 0 {
-            return Err("ENT2 reserved flag bits set");
-        }
-        let record = EntityPersistRecord {
-            on_ground: flags & 1 != 0,
-            invulnerable: flags & 2 != 0,
-            no_ai: flags & 4 != 0,
-            silent: flags & 8 != 0,
-            no_gravity: flags & 16 != 0,
-            persistence_required: flags & 32 != 0,
-            custom_name_visible: flags & 64 != 0,
-            is_baby: flags & 128 != 0,
-            sitting: flags & 256 != 0,
-            custom_name: reader.opt_string()?,
-            age_ticks: reader.i32()?,
-            owner_uuid: if reader.present()? {
-                Some(reader.uuid()?)
-            } else {
-                None
-            },
-            armor_items: reader.items()?,
-            hand_items: reader.items()?,
-            active_effects: {
-                let count = reader.count(7)?;
-                let mut effects = Vec::with_capacity(usize::from(count));
-                for _ in 0..count {
-                    effects.push((reader.string()?, reader.i32()?, reader.u8()?));
-                }
-                effects
-            },
-            scoreboard_tags: {
-                let count = reader.count(2)?;
-                let mut tags = Vec::with_capacity(usize::from(count));
-                for _ in 0..count {
-                    tags.push(reader.string()?);
-                }
-                tags
-            },
-            passenger_uuids: {
-                let count = reader.count(16)?;
-                let mut uuids = Vec::with_capacity(usize::from(count));
-                for _ in 0..count {
-                    uuids.push(reader.uuid()?);
-                }
-                uuids
-            },
-            variant: reader.opt_string()?,
-            ..record
-        };
-        if !persist_valid_resource_id(&record.entity_type) {
-            return Err("ENT2 entity_type is not a namespaced id");
-        }
-        if !reader.input.is_empty() {
-            return Err("trailing bytes in ENT2 record");
-        }
-        Ok(record)
-    }
 
     fn zeroed_for_decode() -> EntityPersistRecord {
         EntityPersistRecord {
@@ -983,6 +898,7 @@ fn persist_nbt_get<'a>(tag: &'a nbt::Tag, key: &str) -> Result<&'a nbt::Tag, &'s
 fn persist_nbt_i32(tag: &nbt::Tag, key: &str) -> Result<i32, &'static str> {
     match persist_nbt_get(tag, key)? {
         nbt::Tag::Int(value) => Ok(*value),
+        nbt::Tag::Short(value) => Ok(i32::from(*value)),
         _ => Err("entity NBT key has the wrong type"),
     }
 }
@@ -997,6 +913,7 @@ fn persist_nbt_i16(tag: &nbt::Tag, key: &str) -> Result<i16, &'static str> {
 fn persist_nbt_f32(tag: &nbt::Tag, key: &str) -> Result<f32, &'static str> {
     match persist_nbt_get(tag, key)? {
         nbt::Tag::Float(bits) => Ok(f32::from_bits(*bits)),
+        nbt::Tag::Short(value) => Ok(f32::from(*value)),
         _ => Err("entity NBT key has the wrong type"),
     }
 }
@@ -1905,6 +1822,94 @@ mod entity_registry_tests {
 #[cfg(test)]
 mod p6a_persist_tests {
     use super::*;
+
+    impl EntityPersistRecord {
+        /// Fail-closed inverse of `encode_binary`: wrong magic, a CRC mismatch,
+        /// truncation, an oversized collection count, a reserved flag bit or any
+        /// trailing payload byte rejects the whole record.
+        pub(crate) fn decode_binary(input: &[u8]) -> Result<EntityPersistRecord, &'static str> {
+            let (frame, trailer) = input
+                .split_at_checked(input.len().saturating_sub(4))
+                .ok_or("truncated ENT2 record")?;
+            if !frame.starts_with(b"ENT2") {
+                return Err("bad ENT2 magic");
+            }
+            if u32::from_be_bytes(trailer.try_into().unwrap()) != persist_crc32(frame) {
+                return Err("ENT2 CRC32 mismatch");
+            }
+            let mut reader = PersistReader { input: &frame[4..] };
+            let record = EntityPersistRecord {
+                uuid: reader.uuid()?,
+                entity_type: reader.string()?,
+                dimension: reader.string()?,
+                pos: [reader.f64()?, reader.f64()?, reader.f64()?],
+                motion: [reader.f64()?, reader.f64()?, reader.f64()?],
+                rotation: [reader.f32()?, reader.f32()?],
+                health: reader.f32()?,
+                absorption: reader.f32()?,
+                fire_ticks: reader.i16()?,
+                air_ticks: reader.i16()?,
+                ..EntityPersistRecord::zeroed_for_decode()
+            };
+            let flags = reader.u16()?;
+            if flags >> 9 != 0 {
+                return Err("ENT2 reserved flag bits set");
+            }
+            let record = EntityPersistRecord {
+                on_ground: flags & 1 != 0,
+                invulnerable: flags & 2 != 0,
+                no_ai: flags & 4 != 0,
+                silent: flags & 8 != 0,
+                no_gravity: flags & 16 != 0,
+                persistence_required: flags & 32 != 0,
+                custom_name_visible: flags & 64 != 0,
+                is_baby: flags & 128 != 0,
+                sitting: flags & 256 != 0,
+                custom_name: reader.opt_string()?,
+                age_ticks: reader.i32()?,
+                owner_uuid: if reader.present()? {
+                    Some(reader.uuid()?)
+                } else {
+                    None
+                },
+                armor_items: reader.items()?,
+                hand_items: reader.items()?,
+                active_effects: {
+                    let count = reader.count(7)?;
+                    let mut effects = Vec::with_capacity(usize::from(count));
+                    for _ in 0..count {
+                        effects.push((reader.string()?, reader.i32()?, reader.u8()?));
+                    }
+                    effects
+                },
+                scoreboard_tags: {
+                    let count = reader.count(2)?;
+                    let mut tags = Vec::with_capacity(usize::from(count));
+                    for _ in 0..count {
+                        tags.push(reader.string()?);
+                    }
+                    tags
+                },
+                passenger_uuids: {
+                    let count = reader.count(16)?;
+                    let mut uuids = Vec::with_capacity(usize::from(count));
+                    for _ in 0..count {
+                        uuids.push(reader.uuid()?);
+                    }
+                    uuids
+                },
+                variant: reader.opt_string()?,
+                ..record
+            };
+            if !persist_valid_resource_id(&record.entity_type) {
+                return Err("ENT2 entity_type is not a namespaced id");
+            }
+            if !reader.input.is_empty() {
+                return Err("trailing bytes in ENT2 record");
+            }
+            Ok(record)
+        }
+    }
 
     /// A fully populated tamed wolf: owner, collar (via variant), sitting,
     /// custom name, armor, hand items, effects, scoreboard tags, passengers.

@@ -98,8 +98,9 @@ FOCUSED_RUST = {
     "src/natural_spawner.rs": ("spawner_tests",),
     "src/tick_queue.rs": ("tick_tests",),
     "src/scheduled_ticks.rs": ("tick_tests",),
-    "src/save_v2.rs": ("persistence_tests",),
-    "src/tick_persistence.rs": ("persistence_tests",),
+    "src/save_service.rs": ("persistence_tests",),
+    "src/player_save_state.rs": ("persistence_tests",),
+    "src/chunk_residency.rs": ("persistence_tests",),
     "src/entity_registry.rs": ("registry_tests",),
 }
 

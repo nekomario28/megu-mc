@@ -12421,12 +12421,11 @@ mod p1a_random_tick_and_gamerule_tests {
             gamerule_atomic_store(name, *value);
             command_gamerules().lock().unwrap_or_else(|e| e.into_inner()).insert(name, *value);
         }
-        let mut saved = Vec::new();
-        save_world_into(&mut saved);
-        for (name, _) in &changed {
-            gamerule_atomic_store(name, 12345);
-        }
-        load_world_from(&saved).expect("a save written by save_world_into must load");
+        let dir = std::env::temp_dir().join(format!("megu-gamerule-anvil-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(&dir).unwrap();
+        save_world_in(&dir).expect("save_world_in");
+        for (name, _) in &changed { gamerule_atomic_store(name, 12345); }
+        load_world_in(&dir).expect("load_world_in"); let _ = std::fs::remove_dir_all(&dir);
         for (name, value) in &changed {
             assert_eq!(
                 gamerule_atomic_value(name),

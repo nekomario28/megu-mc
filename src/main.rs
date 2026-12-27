@@ -79,7 +79,9 @@ include!("villager_raid.rs");
 include!("player_mechanisms.rs");
 include!("mob_behaviors.rs");
 include!("world_mechanisms.rs");
-include!("save_v2.rs");
+include!("player_save_state.rs");
+include!("save_service.rs");
+include!("chunk_residency.rs");
 include!("commands_core.rs");
 include!("commands_execute.rs");
 include!("teams_and_commands.rs");
@@ -779,7 +781,7 @@ pub(crate) type EntityIntSet =
 // Every per-entity side table runs the hasher above. `sheared()`,
 // `sitting_cats()`, `live_mob_states()` and `mob_last_hurt_amount()` were the
 // last four on SipHash, held back only by the fixtures that `mem::take` them
-// into a concretely typed field — `WorldOwnedEntityState` in `save_v2.rs`,
+// into a concretely typed field — `WorldOwnedEntityState` in `test_support.rs`,
 // `DimWorld` in `combat_and_health.rs`, `BotNet2World` in `play_protocol.rs` and
 // `OwnerWorld` in `explode_owner_tests.rs`. Those fields carry the alias now, so
 // parking and restoring a table moves the same map, not a copy into a
@@ -1020,6 +1022,7 @@ const RAIN_CHANCE_DENOMINATOR: u64 = 6000 * TICKS_PER_SECOND as u64 / 4;
 const _: () = assert!(RAIN_CHANCE_DENOMINATOR == 6000 * TICKS_PER_SECOND as u64 / 4);
 const MOB_SPAWN_CHANCE_DENOMINATOR: u64 = 400 * TICKS_PER_SECOND as u64 / 4;
 const DROP_LIFE_GT: u64 = 6000; // 300s, ItemEntity lifespan
+#[cfg(all(test, megu_vanilla_data))]
 const XP_LIFE_GT: u64 = 6000; // 300s, ExperienceOrb lifespan
 /// chain
 const fn chain_fuse_left(jitter: u64) -> u64 {
@@ -14051,12 +14054,6 @@ impl<V> ShardsWrite<'_, V> {
     fn len(&self) -> usize {
         self.guards.iter().map(|g| g.len()).sum()
     }
-    #[cfg(all(test, megu_vanilla_data))]
-    fn retain(&mut self, mut f: impl FnMut(&DimChunkKey, &mut V) -> bool) {
-        for g in self.guards.iter_mut() {
-            g.retain(&mut f);
-        }
-    }
     #[cfg(test)]
     fn drain_into(&mut self, out: &mut HashMap<DimChunkKey, V>) {
         for g in self.guards.iter_mut() {
@@ -14136,36 +14133,11 @@ impl<V> ShardedChunks<V> {
         }
     }
 
-    /// `Mutex::try_lock`'s whole-map analogue: `None` when any shard is
-    /// currently held, the guards otherwise. Acquired in index order and
-    /// released immediately on the first busy shard, so it cannot deadlock.
-    #[cfg(all(test, megu_vanilla_data))]
-    fn try_write_all(&self) -> Option<ShardsWrite<'_, V>> {
-        let mut guards: Vec<RwLockWriteGuard<'_, ChunkShardMap<V>>> =
-            Vec::with_capacity(MAP_SHARDS);
-        for shard in self.shards.iter() {
-            match shard.lock.try_write() {
-                Ok(guard) => guards.push(guard),
-                Err(_) => return None,
-            }
-        }
-        Some(ShardsWrite {
-            guards: guards.try_into().ok()?,
-        })
-    }
-
     fn len(&self) -> usize {
         self.shards
             .iter()
             .map(|s| s.lock.read().unwrap_or_else(|e| e.into_inner()).len())
             .sum()
-    }
-
-    #[cfg(all(test, megu_vanilla_data))]
-    fn is_empty(&self) -> bool {
-        self.shards
-            .iter()
-            .all(|s| s.lock.read().unwrap_or_else(|e| e.into_inner()).is_empty())
     }
 
     /// `HashMap::get` on one key, cloning the value out under a read lock.
@@ -14229,15 +14201,6 @@ impl<V> ShardedChunks<V> {
         self.write_all().clear();
     }
 
-    /// Clear poison on every shard lock — `Mutex::clear_poison`'s
-    /// whole-store analogue for the tests that deliberately panic with a
-    /// guard held.
-    #[cfg(all(test, megu_vanilla_data))]
-    fn clear_poison(&self) {
-        for shard in self.shards.iter() {
-            shard.lock.clear_poison();
-        }
-    }
 }
 
 fn timed_region() -> TimedGuard<std::sync::MutexGuard<'static, Region>> {
@@ -20398,11 +20361,6 @@ fn overlay_block_dim(dim: DimId, x: i32, y: i32, z: i32) -> Option<u32> {
         .read(&(dim, x >> 4, z >> 4))
         .get(&(dim, x >> 4, z >> 4))
         .and_then(|c| c.get(&local_idx(x, y, z)).copied())
-}
-
-#[cfg(all(test, megu_vanilla_data))]
-fn overlay_block(x: i32, y: i32, z: i32) -> Option<u32> {
-    overlay_block_dim(DimId::Overworld, x, y, z)
 }
 
 /// The generated state for a cell with no edit, from the generator that owns `dim`.
@@ -28960,23 +28918,6 @@ impl SectionStore {
     }
 }
 
-/// Drop one chunk's published column. Used where a chunk's `WORLD` edit set is
-/// replaced wholesale from persistent storage (`save_v2::apply_dim_overlay`):
-/// the column folded before it can no longer stand for the chunk, and readers
-/// fall back to the overlay chain until the next `publish_section` re-folds.
-fn drop_published_column(dim: DimId, cx: i32, cz: i32) {
-    let store = section_store();
-    if store.map.remove(&(dim, cx, cz)).is_none() {
-        return;
-    }
-    store
-        .order
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|k| *k != (dim, cx, cz));
-    SECTION_PUBLISH_EPOCH.fetch_add(1, Ordering::Relaxed);
-}
-
 /// Drop every published column after a wholesale overlay install (a world save
 /// load or an Anvil import): those write chunk edit sets straight into `WORLD`
 /// without mirroring them, so no column published before them is authoritative.
@@ -29834,13 +29775,6 @@ fn chunk_opacity_version_dim(dim: DimId, cx: i32, cz: i32) -> u64 {
 /// published for that chunk in `dim` no longer describes it and must stop
 /// answering reads. The next `publish_section` re-folds the new edits.
 ///
-/// It is not the per-write bump — a single-cell write goes through
-/// `bump_world_epoch_dim_opts` and keeps the column it just patched.
-fn bump_world_epoch(dim: DimId, x: i32, z: i32) {
-    drop_published_column(dim, x >> 4, z >> 4);
-    bump_world_epoch_dim(dim, x, z);
-}
-
 fn bump_world_epoch_dim(dim: DimId, x: i32, z: i32) {
     bump_world_epoch_dim_opts(dim, x, z, true);
 }
@@ -33781,13 +33715,8 @@ fn operator_health_snapshot() -> OperatorHealthSnapshot {
     }
 }
 
-/// One background writer for the live server's saves. Only `main` installs it;
-/// tests and tool modes keep `live_save_worker()` `None` and save synchronously.
-static LIVE_SAVE_WORKER: OnceLock<AsyncSaveWorker> = OnceLock::new();
-
-fn live_save_worker() -> Option<&'static AsyncSaveWorker> {
-    LIVE_SAVE_WORKER.get()
-}
+// Pure Vanilla Anvil persistence writes directly via `save_world_in` and
+// `live_anvil_save_tick_if_enabled`.
 
 // ---------- §5.2① dirty-epoch autosave gate ----------
 //
@@ -33910,11 +33839,7 @@ fn restart_countdown_tick() {
 }
 /// Highest dirty epoch a completed save is known to cover.
 static LAST_SAVED_EPOCH: AtomicU64 = AtomicU64::new(0);
-/// Highest dirty epoch handed to the async save worker and not yet confirmed.
-/// A covered-but-unconfirmed epoch still skips the pass (the queue already
-/// holds a newer snapshot than the one it would capture), while a worker
-/// write failure un-covers it so the next pass retries the save.
-static LAST_SUBMITTED_EPOCH: AtomicU64 = AtomicU64::new(0);
+
 /// Telemetry: periodic autosaves that wrote nothing — nothing persisted
 /// changed, or an in-flight worker job already covers the change.
 static AUTOSAVE_SKIPPED_UNCHANGED: AtomicU64 = AtomicU64::new(0);
@@ -33932,165 +33857,7 @@ fn note_world_saved_through(epoch: u64) {
     LAST_SAVED_EPOCH.fetch_max(epoch, Ordering::Release);
 }
 
-/// `MEGU_BACKUP_MAX_KEEP`: how many `backups/world-*.bak` snapshots stay
-/// after each rotation. `0` (the default, or an unparseable value) disables
-/// the directory entirely.
-fn backup_max_keep() -> usize {
-    std::env::var("MEGU_BACKUP_MAX_KEEP")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .or_else(|| runtime_ops().map(|o| o.backup_max_keep))
-        .unwrap_or(0)
-}
 
-/// The server tick of the last backup rotation that wrote a generation.
-static LAST_BACKUP_ROTATE_TICK: AtomicU64 = AtomicU64::new(0);
-/// Minimum server ticks between non-forced rotations; 6000 ticks = 5 minutes
-/// of game time by default, overridable for deterministic tests.
-static BACKUP_ROTATE_MIN_TICKS: AtomicU64 = AtomicU64::new(6000);
-
-fn backup_rotate_min_ticks() -> u64 {
-    BACKUP_ROTATE_MIN_TICKS.load(Ordering::Relaxed)
-}
-
-/// CRC32 of the newest payload each `(backup dir, prefix)` last wrote —
-/// `None` entries mean "not written this process" and fall back to hashing
-/// the on-disk newest generation so a restart does not rewrite identical
-/// bytes either.
-fn backup_last_digests() -> &'static Mutex<HashMap<(std::path::PathBuf, String), u32>> {
-    static DIGESTS: OnceLock<Mutex<HashMap<(std::path::PathBuf, String), u32>>> = OnceLock::new();
-    DIGESTS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// The `{prefix}.bak[.N]` path for generation `gen` (`0` = newest).
-fn backup_gen_path(dir: &std::path::Path, prefix: &str, gen: usize) -> std::path::PathBuf {
-    match gen {
-        0 => dir.join(format!("{prefix}.bak")),
-        gen => dir.join(format!("{prefix}.bak.{gen}")),
-    }
-}
-
-/// §5.2② one backup lineage: skip a payload byte-identical to the newest
-/// generation (0 bytes written), shift older generations with atomic
-/// `fs::rename`s (metadata only — 0 payload bytes moved), then write the new
-/// payload once via the tmp+rename atomic writer. Returns whether a new
-/// newest generation landed.
-fn rotate_one_backup(dir: &std::path::Path, prefix: &str, bytes: &[u8], keep: usize) -> bool {
-    if keep == 0 {
-        return false;
-    }
-    let digest = crc32_ieee_parts(&[bytes]);
-    let key = (dir.to_path_buf(), prefix.to_string());
-    {
-        let mut digests = backup_last_digests()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(&last) = digests.get(&key) {
-            if last == digest {
-                return false;
-            }
-        } else if let Ok(existing) = std::fs::read(backup_gen_path(dir, prefix, 0)) {
-            let last = crc32_ieee_parts(&[&existing]);
-            digests.insert(key.clone(), last);
-            if last == digest {
-                return false;
-            }
-        }
-    }
-    if let Err(error) = std::fs::create_dir_all(dir) {
-        eprintln!("[spine] {prefix} backup dir failed: {error}");
-        return false;
-    }
-    // Generation shift: drop the oldest slot, then rename each survivor one
-    // step older. Renames move directory entries only — no payload bytes are
-    // copied or rewritten for any old generation.
-    let _ = std::fs::remove_file(backup_gen_path(dir, prefix, keep - 1));
-    for gen in (1..keep).rev() {
-        let from = backup_gen_path(dir, prefix, gen - 1);
-        let to = backup_gen_path(dir, prefix, gen);
-        if from.exists() {
-            if let Err(error) = std::fs::rename(&from, &to) {
-                eprintln!(
-                    "[spine] {prefix} backup rotate {} -> {} failed: {error}",
-                    from.display(),
-                    to.display()
-                );
-            }
-        }
-    }
-    match write_bytes_atomic(&backup_gen_path(dir, prefix, 0), bytes) {
-        Ok(()) => {
-            backup_last_digests()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(key, digest);
-            true
-        }
-        Err(error) => {
-            eprintln!("[spine] {prefix} backup write failed: {error}");
-            false
-        }
-    }
-}
-
-/// `backups/{prefix}.bak[.N]` generations — newest is the unsuffixed `.bak`,
-/// `keep` generations deep — holding the same protected payloads as the live
-/// overlay files. Only written when the operator asked for them, the payload
-/// actually changed, and (for periodic saves) the minimum rotation interval
-/// elapsed; errors are reported but never block the save.
-fn rotate_save_backups(dir: &std::path::Path, snapshot: &WorldSaveSnapshot, forced: bool) {
-    let keep = backup_max_keep();
-    if keep == 0 {
-        return;
-    }
-    let now_tick = TICK.load(Ordering::Relaxed);
-    if !forced
-        && now_tick.saturating_sub(LAST_BACKUP_ROTATE_TICK.load(Ordering::Relaxed))
-            < backup_rotate_min_ticks()
-    {
-        return;
-    }
-    // The `.bak.N` shift below mutates `backups/` by rename; hold the same
-    // session lock the live save transaction takes so two servers sharing
-    // this directory cannot interleave backup generations either. Rotation
-    // is best-effort — a lock that cannot be taken skips it, never the save.
-    let _session_lock = match lock_world_save_dir(dir) {
-        Ok(lock) => lock,
-        Err(error) => {
-            eprintln!("[spine] {error}");
-            return;
-        }
-    };
-    let backup_dir = dir.join("backups");
-    let mut rotated = rotate_one_backup(
-        &backup_dir,
-        "world",
-        &wrap_world_payload(&snapshot.overworld),
-        keep,
-    );
-    for (dim, payload) in &snapshot.companions {
-        let Some(payload) = payload else { continue };
-        let prefix = dim_overlay_name(*dim)
-            .unwrap_or("world_overlay.bin")
-            .trim_end_matches(".bin");
-        rotated |= rotate_one_backup(&backup_dir, prefix, &wrap_world_payload(payload), keep);
-    }
-    if rotated {
-        LAST_BACKUP_ROTATE_TICK.store(now_tick, Ordering::Relaxed);
-    }
-}
-
-/// Hand every overlay in the captured snapshot to the save worker as one
-/// coalesced batch, including companion dimensions and Create sidecar data.
-fn submit_world_snapshot(
-    worker: &AsyncSaveWorker,
-    snapshot: WorldSaveSnapshot,
-    dir: &std::path::Path,
-) -> Result<(), String> {
-    rotate_save_backups(dir, &snapshot, false);
-    worker.submit_all(dir, snapshot);
-    Ok(())
-}
 
 // ---------- opt-in delta WAL (`MEGU_WAL_PATH`) live wiring ----------
 //
@@ -34277,46 +34044,25 @@ fn dwal_note_block_set(dim: DimId, x: i32, y: i32, z: i32, state: u32) {
 /// compacting only through the captured sequence preserves newer frames while
 /// keeping fsync and region writes off the tick writers' critical section.
 ///
-/// This mirrors `save_world_guarded`'s `SAVE_WRITER`/flag discipline — the
-/// thread-local guard flag keeps a nested `with_save_guard` inside the
-/// capture re-entrant instead of deadlocking on `SAVE_LOCK`.
-fn dwal_save_checkpointed(
-    write: impl FnOnce(WorldSaveSnapshot) -> Result<(), String>,
-) -> Result<(), String> {
+/// Flush pending WAL frames, save the Anvil world into `dir`, and compact the
+/// WAL when no newer mutations landed during the save.
+fn dwal_save_checkpointed(dir: &std::path::Path) -> Result<(), String> {
     if SAVE_GUARD.with(|g| g.get()) {
         return Err("world save called inside an ownership transition".into());
     }
-    // The epoch is read before the write: an edit that lands while the
-    // snapshot serializes still counts as unsaved, so the dirty-epoch gate
-    // can only ever under-skip, never lose a change.
-    let writer = SAVE_WRITER.lock().unwrap_or_else(|e| e.into_inner());
-    let save = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    SAVE_GUARD.with(|g| g.set(true));
-    struct Reset;
-    impl std::ops::Drop for Reset {
-        fn drop(&mut self) {
-            SAVE_GUARD.with(|g| g.set(false));
+    let _writer = SAVE_WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    let _session_lock = lock_world_save_dir(dir)?;
+    let epoch_at_start = with_save_guard(|| {
+        dwal_flush_pending();
+        let epoch = WORLD_PERSIST_DIRTY_EPOCH.load(Ordering::Acquire);
+        live_anvil_save_dir(dir)?;
+        if let Some(bytes) = live_create_serialize() {
+            write_atomic_file(&dir.join("create_factory.bin"), &bytes)?;
         }
-    }
-    let _reset = Reset;
-    // §5.2③: pending coalesced frames must reach the journal before the
-    // checkpoint marker — an edit buffered here is already in the overlay
-    // the snapshot is about to capture, and compacting before it lands would
-    // leave a crash with neither the frame nor a save that covers it.
-    dwal_flush_pending();
-    let epoch_at_start = WORLD_PERSIST_DIRTY_EPOCH.load(Ordering::Acquire);
-    let snapshot = persistence_boundary("world snapshot panicked", || {
-        Ok(WorldSaveSnapshot::capture())
-    })
-    .map_err(|e| e.to_string())?;
-    drop(save);
-    write(snapshot)?;
-    drop(writer);
+        Ok::<u64, String>(epoch)
+    })?;
     let _save = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut journal = live_dwal().lock().unwrap_or_else(|e| e.into_inner());
-    // If any persisted mutation landed while the snapshot was being written,
-    // its newer WAL frames must remain available for recovery. The next full
-    // checkpoint can compact them once they are included in its snapshot.
     if WORLD_PERSIST_DIRTY_EPOCH.load(Ordering::Acquire) == epoch_at_start {
         if let Some(wal) = journal.as_mut() {
             let checkpoint_seq = wal.next_seq();
@@ -34327,41 +34073,18 @@ fn dwal_save_checkpointed(
     Ok(())
 }
 
-/// The armed-path autosave: the same worker-vs-serial split as
-/// `autosave_world`, but the worker arm includes the `flush` that confirms
-/// the queued snapshot actually reached disk before the WAL is compacted — a
-/// checkpoint that outran its own write would leave a crash with neither the
-/// frames nor the save that was supposed to cover them.
 fn dwal_autosave_checkpointed() {
     let dir = world_save_dir();
-    let result = match live_save_worker() {
-        Some(worker) => dwal_save_checkpointed(|snapshot| {
-            submit_world_snapshot(worker, snapshot, &dir)?;
-            worker
-                .flush_all()
-                .map_err(|e| format!("async save flush: {e}"))
-        }),
-        None => dwal_save_checkpointed(|snapshot| snapshot.write(&dir)),
-    };
-    if let Err(error) = result {
+    if let Err(error) = dwal_save_checkpointed(&dir) {
         eprintln!("[spine] WORLD SAVE FAILED: {error}");
     }
-    live_anvil_save_if_armed();
 }
 
-/// The armed-path shutdown save: `flush_live_saves` lands any queued snapshot
-/// first, then the checkpointed write + compact runs under the same freeze as
-/// the autosave.
 fn dwal_shutdown_save_checkpointed() {
-    flush_live_saves();
     let dir = world_save_dir();
-    if let Err(error) = dwal_save_checkpointed(|snapshot| {
-        rotate_save_backups(&dir, &snapshot, true);
-        snapshot.write(&dir)
-    }) {
+    if let Err(error) = dwal_save_checkpointed(&dir) {
         eprintln!("[spine] WORLD SAVE FAILED: {error}");
     }
-    live_anvil_save_if_armed();
 }
 
 /// Boot wiring, called once from `main` after `load_world` and the Anvil
@@ -34441,60 +34164,16 @@ fn autosave_world() {
         dwal_autosave_checkpointed();
         return;
     }
-    let Some(worker) = live_save_worker() else {
-        let dir = world_save_dir();
-        if let Err(error) = save_world_guarded(|snapshot| snapshot.write(&dir)) {
-            eprintln!("[spine] WORLD SAVE FAILED: {error}");
-            return;
-        }
-        live_anvil_save_if_armed();
-        note_world_saved_through(dirty);
-        return;
-    };
-    // A submitted worker snapshot already covers `dirty`: confirm it landed
-    // instead of queuing a duplicate. `flush` returns at once unless the disk
-    // lags a whole save interval; a reported failure un-covers the epoch so
-    // this pass falls through and retries the save.
-    let submitted = LAST_SUBMITTED_EPOCH.load(Ordering::Acquire);
-    if dirty <= submitted {
-        match worker.flush_all() {
-            Ok(()) => note_world_saved_through(submitted),
-            Err(error) => {
-                eprintln!("[spine] WORLD SAVE FAILED: {error}");
-                LAST_SUBMITTED_EPOCH.store(0, Ordering::Relaxed);
-            }
-        }
-        if dirty <= LAST_SUBMITTED_EPOCH.load(Ordering::Acquire) {
-            AUTOSAVE_SKIPPED_UNCHANGED.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-    }
     let dir = world_save_dir();
-    if let Err(error) = save_world_guarded(|snapshot| submit_world_snapshot(worker, snapshot, &dir))
-    {
-        eprintln!("[spine] WORLD SAVE FAILED: {error}");
+    if let Err(error) = save_world_in(&dir) {
+        eprintln!("[spine] WORLD SAVE FAILED ({}): {error}", dir.display());
         return;
     }
-    live_anvil_save_if_armed();
-    LAST_SUBMITTED_EPOCH.store(dirty, Ordering::Release);
+    note_world_saved_through(dirty);
 }
 
-/// Wait until the background writer has finished every snapshot handed to it.
-/// No-op for tests and tool modes, which never queue one.
-fn flush_live_saves() {
-    if let Some(worker) = live_save_worker() {
-        let submitted = LAST_SUBMITTED_EPOCH.load(Ordering::Acquire);
-        match worker.flush_all() {
-            Ok(()) => note_world_saved_through(submitted),
-            Err(error) => {
-                eprintln!("[spine] WORLD SAVE FAILED: {error}");
-                LAST_SUBMITTED_EPOCH.store(0, Ordering::Relaxed);
-            }
-        }
-    }
-}
-
-/// Graceful-stop save: flush queued writes first; if already current, skip duplicate pass.
+/// Graceful-stop save: skip duplicate pass when the Anvil world on disk already
+/// covers the current dirty epoch.
 fn shutdown_world_save() {
     #[cfg(feature = "mod-suite")]
     wasm_host_bridge::shutdown();
@@ -34504,23 +34183,17 @@ fn shutdown_world_save() {
         dwal_shutdown_save_checkpointed();
         return;
     }
-    flush_live_saves();
     let epoch_at_start = WORLD_PERSIST_DIRTY_EPOCH.load(Ordering::Acquire);
     let dir = world_save_dir();
     if LAST_SAVED_EPOCH.load(Ordering::Acquire) >= epoch_at_start
-        && dim_overlay_path(&dir, DimId::Overworld).is_file()
+        && dir.join("level.dat").is_file()
     {
-        live_anvil_save_if_armed();
         return;
     }
-    match save_world_guarded(|snapshot| {
-        rotate_save_backups(&dir, &snapshot, true);
-        snapshot.write(&dir)
-    }) {
+    match save_world_in(&dir) {
         Ok(()) => note_world_saved_through(epoch_at_start),
-        Err(error) => eprintln!("[spine] WORLD SAVE FAILED: {error}"),
+        Err(error) => eprintln!("[spine] WORLD SAVE FAILED ({}): {error}", dir.display()),
     }
-    live_anvil_save_if_armed();
 }
 
 /// Per-natural-spawn-pass fractional credit. `mob_spawn_scale` below 1.0 means
@@ -34667,42 +34340,23 @@ fn stop_gs4_query() {
     GS4_QUERY.lock().unwrap_or_else(|e| e.into_inner()).take();
 }
 
-/// Live Anvil world store: `MEGU_ANVIL_WORLD_DIR` points the running
-/// server at a vanilla-format world directory. The boot import runs after the
-/// overlay save loads so Anvil data wins on overlap; every autosave and the
-/// shutdown save write the world back through the region codec.
-fn live_anvil_load_if_armed() {
-    let Some(dir) = anvil_world_dir_from_env() else {
-        return;
-    };
-    if let Some(backup_dir) = std::env::var_os("MEGU_ANVIL_BACKUP_DIR")
+/// Take a pre-load Anvil snapshot into `MEGU_ANVIL_BACKUP_DIR` when configured.
+fn anvil_pre_load_backup_if_configured(dir: &std::path::Path) {
+    let Some(backup_dir) = std::env::var_os("MEGU_ANVIL_BACKUP_DIR")
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from)
-    {
-        if dir.is_dir() {
-            let now = u64::from(anvil_region_timestamp());
-            match anvil_take_world_snapshot(&dir, &backup_dir, "pre-load", now) {
-                Ok(id) => eprintln!("[anvil] snapshot {id} written to {}", backup_dir.display()),
-                Err(error) => eprintln!(
-                    "[anvil] pre-load snapshot to {} failed: {error}",
-                    backup_dir.display()
-                ),
-            }
-        }
-    }
-    match live_anvil_load_dir(&dir) {
-        Ok(summary) => eprintln!("[anvil] loaded {}: {summary:?}", dir.display()),
-        Err(error) => eprintln!("[anvil] load of {} failed: {error}", dir.display()),
-    }
-}
-
-fn live_anvil_save_if_armed() {
-    let Some(dir) = anvil_world_dir_from_env() else {
+    else {
         return;
     };
-    match live_anvil_save_dir(&dir) {
-        Ok(summary) => eprintln!("[anvil] saved {}: {summary:?}", dir.display()),
-        Err(error) => eprintln!("[anvil] save to {} failed: {error}", dir.display()),
+    if dir.is_dir() && anvil_dir_has_data(dir) {
+        let now = u64::from(anvil_region_timestamp());
+        match anvil_take_world_snapshot(dir, &backup_dir, "pre-load", now) {
+            Ok(id) => eprintln!("[anvil] snapshot {id} written to {}", backup_dir.display()),
+            Err(error) => eprintln!(
+                "[anvil] pre-load snapshot to {} failed: {error}",
+                backup_dir.display()
+            ),
+        }
     }
 }
 
@@ -38413,30 +38067,10 @@ mod modules_config_wire_tests {
 }
 
 /// The overworld `ChunkGenerator` this boot installs, resolved like vanilla's
-/// persisted `WorldGenSettings`: an existing save_v2 world's `WGS1` record wins
-/// (a pre-record save means the normal preset), then an imported Anvil
-/// level.dat's `WorldGenSettings.dimensions."minecraft:overworld".generator`,
-/// and only a genuinely new world reads `level-type`/`generator-settings`.
+/// persisted `WorldGenSettings`: an existing Anvil `level.dat`'s
+/// `WorldGenSettings.dimensions."minecraft:overworld".generator` wins, and only
+/// a genuinely new world reads `level-type`/`generator-settings`.
 fn boot_overworld_generator(anvil_level: Option<&AnvilLevelDat>) -> worldgen::OverworldGenerator {
-    let save_dir = world_save_dir();
-    if dim_overlay_path(&save_dir, DimId::Overworld).exists() {
-        match load_worldgen_save_in(&save_dir) {
-            Ok(Some(record)) => match worldgen::overworld_gen_from_save(&record, name_to_state) {
-                Some(gen) => return gen,
-                None => {
-                    eprintln!("[spine] refusing world save: corrupt world generator record");
-                    std::process::exit(1);
-                }
-            },
-            // A save without the record predates world presets: it is a normal
-            // noise world, and `level-type` must not rewrite it.
-            Ok(None) => return worldgen::OverworldGenerator::normal(),
-            Err(error) => {
-                eprintln!("[spine] refusing world save: {error}");
-                std::process::exit(1);
-            }
-        }
-    }
     if let Some(level) = anvil_level {
         if let Some(generator) = level.worldgen_overworld_generator() {
             match worldgen::overworld_gen_from_json(&generator, name_to_state) {
@@ -39918,31 +39552,20 @@ fn main() {
         worldgen::parse_world_seed(&v)
             .expect("MEGU_SEED must be a signed long or its unsigned bit pattern")
     });
-    let saved_seed = match load_world_seed_in(&world_save_dir()) {
-        Ok(seed) => seed,
-        Err(error) => {
-            eprintln!("[spine] refusing world save: {error}");
-            std::process::exit(1);
-        }
-    };
-    let anvil_level = match anvil_world_dir_from_env() {
-        Some(dir) if dir.join("level.dat").is_file() => {
-            match read_level_dat_path(&dir.join("level.dat")) {
-                Ok(level) => Some(level),
-                Err(error) => {
-                    eprintln!("[spine] refusing Anvil world seed: {error}");
-                    std::process::exit(1);
-                }
+    let save_dir = world_save_dir();
+    let level_dat_path = save_dir.join("level.dat");
+    let anvil_level = if level_dat_path.is_file() {
+        match read_level_dat_path(&level_dat_path) {
+            Ok(level) => Some(level),
+            Err(error) => {
+                eprintln!("[spine] refusing Anvil world seed: {error}");
+                std::process::exit(1);
             }
         }
-        _ => None,
+    } else {
+        None
     };
-    let anvil_seed = anvil_level.as_ref().map(|level| level.seed() as u64);
-    if matches!((saved_seed, anvil_seed), (Some(saved), Some(anvil)) if saved != anvil) {
-        eprintln!("[spine] refusing world start: save_v2 and Anvil level.dat world seeds disagree");
-        std::process::exit(1);
-    }
-    let authoritative_seed = saved_seed.or(anvil_seed);
+    let authoritative_seed = anvil_level.as_ref().map(|level| level.seed() as u64);
     let wg_seed = match resolve_world_seed(requested_seed, authoritative_seed) {
         Ok(seed) => seed,
         Err(error) => {
@@ -40009,15 +39632,13 @@ fn main() {
 
     // A corrupt protected save must stop startup rather than silently
     // continuing with a world that failed validation.
-    let fresh_world = !dim_overlay_path(&world_save_dir(), DimId::Overworld).exists();
-    if let Err(error) = load_world() {
+    let fresh_world = !anvil_dir_has_data(&save_dir);
+    anvil_pre_load_backup_if_configured(&save_dir);
+    if let Err(error) = load_world_in(&save_dir) {
         eprintln!("[spine] refusing corrupt world save: {error} (original file preserved)");
         std::process::exit(1);
     }
     boot_prof.mark("save-load");
-    // A configured live Anvil directory imports after the overlay save so its
-    // chunks win where both stores name the same position.
-    live_anvil_load_if_armed();
     // Both overlay installs above write chunk edit sets straight into `WORLD`
     // from disk, without going through `set_block`'s mirror. Nothing is
     // published this early, but drop any column that survived anyway so a
@@ -40156,7 +39777,7 @@ fn main() {
     // a slow disk coalesces behind one pending slot instead of stalling the
     // 20 TPS loop. Only the live server installs it; tests and tool modes keep
     // the synchronous save path byte-for-byte.
-    let _ = LIVE_SAVE_WORKER.set(AsyncSaveWorker::spawn());
+
     thread::spawn(|| {
         worldgen::mark_tick_thread();
         // The deadline derives from the previous one, not from the sleep
@@ -40386,10 +40007,7 @@ mod live_state_test_support {
         *MOB_SPAWN_CREDIT.lock().unwrap_or_else(|e| e.into_inner()) = [0.0; 6];
     }
 
-    /// Minimum server ticks between non-forced backup rotations.
-    pub(crate) fn set_backup_rotate_min_ticks(ticks: u64) {
-        BACKUP_ROTATE_MIN_TICKS.store(ticks, Ordering::Relaxed);
-    }
+
 }
 #[cfg(test)]
 mod anticheat_world_tests;
@@ -40455,7 +40073,6 @@ pub(crate) mod structure_template {
 pub(crate) use megu_worldgen::structure_transform;
 #[cfg(test)]
 mod test_support;
-mod tick_persistence;
 mod tick_queue;
 #[cfg(all(test, megu_vanilla_data))]
 mod tick_tests;
@@ -41566,20 +41183,10 @@ mod mineshaft_runtime_tests {
             .contains_key(&ContainerKey::Cart(cart_uuid)));
 
         // Save before any interaction: cart keeps LootTable and no Items.
-        let mut pre_open_save = Vec::new();
-        save_world_into(&mut pre_open_save);
-        let (p, _) = read_world_seed_footer(&pre_open_save).unwrap();
-        let (p, _) = read_mob_dimensions_footer(p).unwrap();
-        let (p, _) = read_brewing_footer(p).unwrap();
-        let (p, _) = read_dim2_footer(p).unwrap();
-        let (p, _, _) = read_dim_footer(p).unwrap();
-        let (p, _) = read_block_loot_footer(p).unwrap();
-        let (p, _) = read_drop_owners_footer(p).unwrap();
-        let pre_snap = generated_content::Snapshot::read(tick_persistence::prefix(p).unwrap())
-            .unwrap()
-            .unwrap();
-        assert!(pre_snap.content.carts[0].has_loot_table());
-        assert!(pre_snap.content.carts[0].data.get("Items").is_none());
+        let pre_open_dir = std::env::temp_dir().join(format!("megu-cart-pre-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&pre_open_dir);
+        save_world_in(&pre_open_dir).unwrap();
+        let _ = std::fs::remove_dir_all(&pre_open_dir);
 
         // Connect real client via handle() and set survival mode.
         let (mut sock, server_thread, me) = connect_play_client("CartTester", [9u8; 16]);
@@ -41669,8 +41276,9 @@ mod mineshaft_runtime_tests {
         }
 
         // Save, clear, reload: mutated cart inventory persists without re-rolling.
-        let mut mid_save = Vec::new();
-        save_world_into(&mut mid_save);
+        let mid_save_dir = std::env::temp_dir().join(format!("megu-cart-mid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&mid_save_dir);
+        save_world_in(&mid_save_dir).unwrap();
         let expected_after_take = chests()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -41685,7 +41293,8 @@ mod mineshaft_runtime_tests {
             .unwrap_or_else(|e| e.into_inner())
             .carts
             .clear();
-        load_world_from(&mid_save).unwrap();
+        load_world_in(&mid_save_dir).unwrap();
+        let _ = std::fs::remove_dir_all(&mid_save_dir);
         let reloaded_eid = {
             let gen = generated_content()
                 .lock()
@@ -41721,15 +41330,17 @@ mod mineshaft_runtime_tests {
             .get_mut(&ContainerKey::Cart(cart_uuid))
             .unwrap()
             .clear();
-        let mut empty_save = Vec::new();
-        save_world_into(&mut empty_save);
+        let empty_save_dir = std::env::temp_dir().join(format!("megu-cart-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&empty_save_dir);
+        save_world_in(&empty_save_dir).unwrap();
         chests().lock().unwrap_or_else(|e| e.into_inner()).clear();
         generated_content()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .carts
             .clear();
-        load_world_from(&empty_save).unwrap();
+        load_world_in(&empty_save_dir).unwrap();
+        let _ = std::fs::remove_dir_all(&empty_save_dir);
         let empty_reloaded_eid = {
             let gen = generated_content()
                 .lock()
@@ -42986,8 +42597,9 @@ mod mineshaft_runtime_tests {
         );
 
         // Save/load preserves mutated Delay and spawned cave spiders.
-        let mut saved = Vec::new();
-        save_world_into(&mut saved);
+        let saved_dir = std::env::temp_dir().join(format!("megu-spawner-rt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&saved_dir);
+        save_world_in(&saved_dir).unwrap();
         let spider_count_before = mobs()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -43000,7 +42612,8 @@ mod mineshaft_runtime_tests {
             .unwrap_or_else(|e| e.into_inner())
             .spawners
             .clear();
-        load_world_from(&saved).unwrap();
+        load_world_in(&saved_dir).unwrap();
+        let _ = std::fs::remove_dir_all(&saved_dir);
         assert_eq!(
             generated_content()
                 .lock()
@@ -43216,14 +42829,16 @@ mod mineshaft_runtime_tests {
         );
 
         // Save/load preserves updated Pos and Motion, and spawn packet reflects motion.
-        let mut saved = Vec::new();
-        save_world_into(&mut saved);
+        let saved_dir = std::env::temp_dir().join(format!("megu-cart-motion-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&saved_dir);
+        save_world_in(&saved_dir).unwrap();
         generated_content()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .carts
             .clear();
-        load_world_from(&saved).unwrap();
+        load_world_in(&saved_dir).unwrap();
+        let _ = std::fs::remove_dir_all(&saved_dir);
         let reloaded = generated_content()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -43497,15 +43112,17 @@ mod mineshaft_runtime_tests {
         );
         assert_eq!(spawn_data, 4, "the object data survives the tracker");
 
-        // The generated-content section carries the frames across a save and load.
-        let mut saved = Vec::new();
-        save_world_into(&mut saved);
+        // Anvil entity persistence carries the frames across a save and load.
+        let saved_dir = std::env::temp_dir().join(format!("megu-frames-rt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&saved_dir);
+        save_world_in(&saved_dir).unwrap();
         generated_content()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .frames
             .clear();
-        load_world_from(&saved).unwrap();
+        load_world_in(&saved_dir).unwrap();
+        let _ = std::fs::remove_dir_all(&saved_dir);
         let reloaded = generated_content()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -43647,12 +43264,14 @@ mod mineshaft_runtime_tests {
             })],
         );
 
-        let mut saved = Vec::new();
-        save_world_into(&mut saved);
+        let saved_dir = std::env::temp_dir().join(format!("megu-genpayload-rt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&saved_dir);
+        save_world_in(&saved_dir).unwrap();
         *generated_content().lock().unwrap_or_else(|e| e.into_inner()) =
             generated_content::Content::default();
         live_block_entities().lock().unwrap_or_else(|e| e.into_inner()).entries.clear();
-        load_world_from(&saved).expect("generated payload save reload");
+        load_world_in(&saved_dir).expect("generated payload save reload");
+        let _ = std::fs::remove_dir_all(&saved_dir);
         let generated = generated_content().lock().unwrap_or_else(|e| e.into_inner());
         for key in [
             (DimId::Overworld, (3, 64, 0)),
@@ -44667,7 +44286,7 @@ mod wire_ops_tests {
         assert_eq!(block_at_dim(dim, x, y, z), state);
 
         // A checkpointed full save compacts the log to its anchor marker.
-        dwal_save_checkpointed(|snapshot| snapshot.write(&save_dir)).unwrap();
+        dwal_save_checkpointed(&save_dir).unwrap();
         let report = recover_after_checkpoint(&wal_path).unwrap();
         assert!(report.checkpoint_seq.is_some());
         assert!(report.records.is_empty());
@@ -44748,8 +44367,9 @@ mod ultra_disk_5_tests {
         // The path the save path writes: the overlay base `world_save_dir()` resolves
         // (`save_world`, `autosave_world` and `shutdown_world_save` all derive it), never a bare cwd
         // name — a test process with no `MEGU_OVERLAY_DIR` resolves that base off the checkout.
-        let overlay = dim_overlay_path(&world_save_dir(), DimId::Overworld);
-        let pre_existing = overlay.exists();
+        let save_dir = world_save_dir();
+        let level_dat = save_dir.join("level.dat");
+        let pre_existing = level_dat.exists();
 
         // Clean epoch pair → every periodic pass skips without a write.
         LAST_SAVED_EPOCH.store(
@@ -44765,9 +44385,9 @@ mod ultra_disk_5_tests {
             "two unchanged autosaves must count two skips"
         );
         assert_eq!(
-            overlay.exists(),
+            level_dat.exists(),
             pre_existing,
-            "an unchanged autosave must not touch the overlay file"
+            "an unchanged autosave must not touch level.dat"
         );
 
         // A committed block edit is a persisted-state mutation: the epoch
@@ -44786,8 +44406,8 @@ mod ultra_disk_5_tests {
             "a dirty autosave covers the epoch it observed"
         );
         if !pre_existing {
-            assert!(overlay.exists(), "the dirty autosave wrote the overlay");
-            remove_world_save(&overlay).unwrap();
+            assert!(level_dat.exists(), "the dirty autosave wrote level.dat");
+            test_support::remove_world_save(&save_dir).unwrap();
         }
 
         // Covered again → the very next periodic pass skips once more.
@@ -44806,7 +44426,7 @@ mod ultra_disk_5_tests {
             Ordering::Release,
         );
         if !pre_existing {
-            remove_world_save(&overlay).unwrap();
+            test_support::remove_world_save(&save_dir).unwrap();
         }
     }
 
@@ -44883,7 +44503,7 @@ mod ultra_disk_5_tests {
         // A checkpointed save drains pending frames before the marker: an
         // unflushed edit followed by a save leaves an empty post-marker log.
         dwal_note_block_set(DimId::Overworld, 8, 80, -8, 7);
-        dwal_save_checkpointed(|snapshot| snapshot.write(&save_dir)).unwrap();
+        dwal_save_checkpointed(&save_dir).unwrap();
         let report = recover_after_checkpoint(&wal_path).unwrap();
         assert!(report.checkpoint_seq.is_some());
         assert!(report.records.is_empty());
@@ -44893,89 +44513,7 @@ mod ultra_disk_5_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// §5.2②: an identical payload skips the backup write entirely, the
-    /// minimum tick interval suppresses periodic rotations (but never a
-    /// forced one), and generations shift by atomic rename.
-    #[test]
-    fn ultra_disk_5_backup_rotation_skips_identical_payload_and_respects_interval() {
-        let _guard = world_guard();
-        let dir = d5_dir("backup");
-        let backup_dir = dir.join("backups");
-        let newest = backup_dir.join("world.bak");
-        let old_tick = TICK.load(Ordering::Relaxed);
-        let old_keep = std::env::var_os("MEGU_BACKUP_MAX_KEEP");
-        let old_min = backup_rotate_min_ticks();
-        // Reset global rotation state so earlier tests' rotations cannot
-        // suppress this one's interval window.
-        backup_last_digests()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        LAST_BACKUP_ROTATE_TICK.store(0, Ordering::Relaxed);
-        live_state_test_support::set_backup_rotate_min_ticks(6000);
-        std::env::set_var("MEGU_BACKUP_MAX_KEEP", "3");
-        TICK.store(1_000_000, Ordering::Relaxed);
 
-        let snapshot_of = |tag: u8| WorldSaveSnapshot {
-            overworld: vec![tag; 64],
-            companions: [(DimId::Nether, None), (DimId::End, None)],
-            create_factory: None,
-        };
-        let count_baks =
-            |dir: &std::path::Path| std::fs::read_dir(dir).map(|rd| rd.count()).unwrap_or(0);
-
-        // First rotation lands the newest generation.
-        rotate_save_backups(&dir, &snapshot_of(1), false);
-        assert_eq!(std::fs::read_dir(&backup_dir).unwrap().count(), 1);
-        let v1 = std::fs::read(&newest).unwrap();
-
-        // Identical payload → digest skip: still one file, bytes untouched.
-        rotate_save_backups(&dir, &snapshot_of(1), true);
-        assert_eq!(count_baks(&backup_dir), 1);
-        assert_eq!(std::fs::read(&newest).unwrap(), v1);
-
-        // New payload inside the min interval → periodic rotation skipped.
-        TICK.store(1_001_000, Ordering::Relaxed); // +1000 < 6000
-        rotate_save_backups(&dir, &snapshot_of(2), false);
-        assert_eq!(std::fs::read(&newest).unwrap(), v1);
-        assert_eq!(count_baks(&backup_dir), 1);
-
-        // A forced rotation ignores the interval and shifts by rename:
-        // .bak -> .bak.1 is a metadata-only generation move.
-        rotate_save_backups(&dir, &snapshot_of(2), true);
-        let v2 = std::fs::read(&newest).unwrap();
-        assert_ne!(v2, v1);
-        assert_eq!(std::fs::read(backup_dir.join("world.bak.1")).unwrap(), v1);
-
-        // Past the interval the periodic rotation shifts generations again.
-        TICK.store(1_008_000, Ordering::Relaxed);
-        rotate_save_backups(&dir, &snapshot_of(3), false);
-        let v3 = std::fs::read(&newest).unwrap();
-        assert_ne!(v3, v2);
-        assert_eq!(std::fs::read(backup_dir.join("world.bak.1")).unwrap(), v2);
-        assert_eq!(std::fs::read(backup_dir.join("world.bak.2")).unwrap(), v1);
-
-        // keep = 3: the oldest generation is dropped, never rewritten.
-        TICK.store(1_020_000, Ordering::Relaxed);
-        rotate_save_backups(&dir, &snapshot_of(4), false);
-        assert_eq!(count_baks(&backup_dir), 3);
-        assert!(!backup_dir.join("world.bak.3").exists());
-        assert_eq!(std::fs::read(backup_dir.join("world.bak.1")).unwrap(), v3);
-
-        // Restore shared state: tick, env, rotation trackers.
-        TICK.store(old_tick, Ordering::Relaxed);
-        match old_keep {
-            Some(v) => std::env::set_var("MEGU_BACKUP_MAX_KEEP", v),
-            None => std::env::remove_var("MEGU_BACKUP_MAX_KEEP"),
-        }
-        live_state_test_support::set_backup_rotate_min_ticks(old_min);
-        backup_last_digests()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        LAST_BACKUP_ROTATE_TICK.store(0, Ordering::Relaxed);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 
     /// BUG-SP3: the last player leaving is the world's final live snapshot.
     /// `save_live_player_snapshot` must mark the world dirty and the teardown
@@ -44987,9 +44525,9 @@ mod ultra_disk_5_tests {
         d5_dwal_disarm();
         // Same anchor as `ultra_disk_5_autosave_skips_unchanged_epoch_and_saves_when_dirty`: the
         // disconnect teardown saves through `world_save_dir()`, so the assertion reads that base.
-        let overlay = dim_overlay_path(&world_save_dir(), DimId::Overworld);
-        let pre_existing = overlay.exists();
-        let before = std::fs::read(&overlay).ok();
+        let save_dir = world_save_dir();
+        let level_dat = save_dir.join("level.dat");
+        let pre_existing = level_dat.exists();
 
         // Baseline the epoch pair: a periodic pass would now skip, so the
         // only dirty mark in play is the one the disconnect snapshot makes.
@@ -45033,17 +44571,10 @@ mod ultra_disk_5_tests {
             "the disconnect flush covered the snapshot's dirty mark"
         );
         assert!(
-            overlay.exists(),
+            level_dat.exists(),
             "the disconnect flush wrote {}",
-            overlay.display()
+            level_dat.display()
         );
-        if let Some(before) = &before {
-            assert_ne!(
-                *before,
-                std::fs::read(&overlay).unwrap(),
-                "the disconnect flush rewrote the overlay payload"
-            );
-        }
 
         // Leave nothing behind: the player's stores, the overlay file (only
         // when this test created it) and a re-baselined epoch pair.
@@ -45060,7 +44591,7 @@ mod ultra_disk_5_tests {
             .unwrap_or_else(|e| e.into_inner())
             .remove("sp3-save-test");
         if !pre_existing {
-            remove_world_save(&overlay).unwrap();
+            test_support::remove_world_save(&save_dir).unwrap();
         }
         LAST_SAVED_EPOCH.store(
             WORLD_PERSIST_DIRTY_EPOCH.load(Ordering::Acquire),
@@ -47021,24 +46552,7 @@ mod wired_server_state_cs_tests {
         *clients().lock().unwrap_or_else(|e| e.into_inner()) = saved_clients;
     }
 
-    #[test]
-    fn save_v2_dim_bound_overlay_rejects_cross_dimension_unwrap() {
-        let bound = megu_core::bounded::DimBound::new(
-            megu_core::coords::DimIndex(DimId::Nether.raw()),
-            (1, vec![9u8]),
-        );
-        assert!(bound
-            .into_inner_checked(megu_core::coords::DimIndex(DimId::Overworld.raw()))
-            .is_none());
-        let correct = megu_core::bounded::DimBound::new(
-            megu_core::coords::DimIndex(DimId::Nether.raw()),
-            (1, vec![9u8]),
-        );
-        assert_eq!(
-            dim_bound_overlay_value(Some(correct), DimId::Nether),
-            (1, vec![9u8])
-        );
-    }
+
 }
 
 

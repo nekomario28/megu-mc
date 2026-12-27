@@ -129,10 +129,13 @@ fn primitives_nbt_lore_append_preserves_java_string_bytes() {
             "{}",
             row.get("id").unwrap().str()
         );
-        // Persistence must keep the same opaque component payload.
-        let mut saved = Vec::new();
-        write_comps(&mut saved, &stack.2);
-        assert_eq!(read_comps(&saved, &mut 0), stack.2);
+        // Mod-suite capability bus must keep the same opaque component payload.
+        #[cfg(feature = "mod-suite")]
+        {
+            let mut saved = Vec::new();
+            write_comps(&mut saved, &stack.2);
+            assert_eq!(read_comps(&saved, &mut 0), stack.2);
+        }
         checked += 1;
     }
     assert_eq!(checked, 9);

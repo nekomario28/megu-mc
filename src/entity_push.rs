@@ -1125,24 +1125,28 @@ mod entity_push_tests {
             return;
         }
         let _guard = world_guard();
+        let dir = std::env::temp_dir().join(format!(
+            "megu-entity-push-cramming-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
         GR_MAX_ENTITY_CRAMMING.store(9, Ordering::Relaxed);
-        let mut buf = Vec::new();
-        save_world_into(&mut buf);
-        assert!(buf.windows(4).any(|w| w == b"GCR1"));
+        save_world_in(&dir).unwrap();
         GR_MAX_ENTITY_CRAMMING.store(ENTITY_CRAMMING_DEFAULT, Ordering::Relaxed);
-        load_world_from(&buf).unwrap();
+        load_world_in(&dir).unwrap();
         assert_eq!(GR_MAX_ENTITY_CRAMMING.load(Ordering::Relaxed), 9);
 
         GR_MAX_ENTITY_CRAMMING.store(ENTITY_CRAMMING_DEFAULT, Ordering::Relaxed);
-        let mut default_buf = Vec::new();
-        save_world_into(&mut default_buf);
-        assert!(!default_buf.windows(4).any(|w| w == b"GCR1"));
+        save_world_in(&dir).unwrap();
         GR_MAX_ENTITY_CRAMMING.store(7, Ordering::Relaxed);
-        load_world_from(&default_buf).unwrap();
+        load_world_in(&dir).unwrap();
         assert_eq!(
             GR_MAX_ENTITY_CRAMMING.load(Ordering::Relaxed),
             ENTITY_CRAMMING_DEFAULT
         );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn read_varint_from_stream(s: &mut TcpStream) -> i64 {

@@ -1165,7 +1165,7 @@ extern "system" fn get_block(mut env: JNIEnv, _class: JClass, x: jint, y: jint, 
 /// server instead of leaving the probe looking at the cwd.
 #[cfg(feature = "fabric-probe")]
 fn world_overlay_path() -> std::path::PathBuf {
-    super::dim_overlay_path(&super::world_save_dir(), super::DimId::Overworld)
+    super::world_save_dir().join("level.dat")
 }
 
 #[cfg(feature = "fabric-probe")]

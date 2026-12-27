@@ -987,8 +987,9 @@ impl PlayerStats {
     }
 }
 
-/// Save v2 snapshot codec: a VarInt entry count, then `(category, stat_id,
+/// Snapshot codec: a VarInt entry count, then `(category, stat_id,
 /// value)` VarInt triples in the map's deterministic order.
+#[cfg(test)]
 fn encode_stats(stats: &PlayerStats) -> Vec<u8> {
     let mut out = Vec::new();
     write_varint(&mut out, stats.counts.len() as i64);
@@ -1000,6 +1001,7 @@ fn encode_stats(stats: &PlayerStats) -> Vec<u8> {
     out
 }
 
+#[cfg(test)]
 fn decode_stats(b: &mut &[u8]) -> Option<PlayerStats> {
     let n = read_protocol_i32(b)?;
     if !(0..=1_000_000).contains(&n) {
@@ -1036,17 +1038,6 @@ fn handle_client_stats_request(stats: &PlayerStats) -> Vec<u8> {
     encode_award_stats(stats)
 }
 
-/// C2S 0x09 ClientCommand: a lone action VarInt (0 = perform respawn,
-/// 1 = request stats).
-#[cfg(test)]
-fn decode_client_command_action(b: &mut &[u8]) -> Option<i32> {
-    let action = read_protocol_i32(b)?;
-    if !b.is_empty() {
-        return None;
-    }
-    Some(action)
-}
-
 // ---------------------------------------------------------------------------
 // S2C 0x6d ClientboundTabListPacket: header + footer text components
 // ---------------------------------------------------------------------------
@@ -1057,17 +1048,6 @@ fn encode_tab_list(header_text: &str, footer_text: &str) -> Vec<u8> {
     let mut out = chat_nbt(header_text);
     out.extend_from_slice(&chat_nbt(footer_text));
     out
-}
-
-/// Decodes into the two anonymous-NBT `Tag`s; trailing bytes are rejected.
-#[cfg(test)]
-fn decode_tab_list(b: &mut &[u8]) -> Option<(nbt::Tag, nbt::Tag)> {
-    let header = nbt::read_network_nbt(b).ok()?;
-    let footer = nbt::read_network_nbt(b).ok()?;
-    if !b.is_empty() {
-        return None;
-    }
-    Some((header, footer))
 }
 
 // ---------------------------------------------------------------------------
@@ -1436,6 +1416,23 @@ fn crafted_take_triggers(c: &Client) {
 #[cfg(test)]
 mod recipes_and_stats_tests {
     use super::*;
+
+    fn decode_client_command_action(b: &mut &[u8]) -> Option<i32> {
+        let action = read_protocol_i32(b)?;
+        if !b.is_empty() {
+            return None;
+        }
+        Some(action)
+    }
+
+    fn decode_tab_list(b: &mut &[u8]) -> Option<(nbt::Tag, nbt::Tag)> {
+        let header = nbt::read_network_nbt(b).ok()?;
+        let footer = nbt::read_network_nbt(b).ok()?;
+        if !b.is_empty() {
+            return None;
+        }
+        Some((header, footer))
+    }
 
     fn book_settings(open: [bool; 4], filter: [bool; 4]) -> RecipeBookSettings {
         let mut s = RecipeBookSettings::default();

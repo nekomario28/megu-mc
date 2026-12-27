@@ -831,31 +831,10 @@ pub(crate) fn online_auth_provider() -> Option<Arc<dyn OnlineAuth>> {
 // bounded no matter how slow the disk gets. Every write is temp-file + sync +
 // rename so a crash can leave the old or the new file, never a torn one.
 
-/// One unit of save work: the target path and the already-serialized bytes.
-pub(crate) struct SaveJob {
-    pub(crate) path: std::path::PathBuf,
-    pub(crate) bytes: std::sync::Arc<[u8]>,
-    pub(crate) seq: u64,
-}
-
-struct SaveWorkerState {
-    /// At most one job waits: a newer snapshot supersedes the pending one.
-    pending: Option<SaveJob>,
-    /// Set on drop; the worker drains the pending job before exiting.
-    closing: bool,
-    /// Test hook: hold the worker off the slot so coalescing is deterministic.
-    paused: bool,
-    /// Sequence number of the most recently finished write.
-    last_done: u64,
-    /// Total writes finished, counting coalesced-away jobs as dropped.
-    writes: u64,
-    /// First unreported write failure, returned by the next `flush`.
-    last_error: Option<String>,
-}
-
 /// Temp + rename write with an fsync before the rename, same discipline as
 /// `ops_json_write_atomic`, plus the parent-directory fsync that makes the
 /// renamed entry itself durable on POSIX.
+#[cfg(test)]
 fn write_bytes_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let temp = path.with_extension(format!(
@@ -887,7 +866,7 @@ fn write_bytes_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<(
 /// disk, so a directory that cannot be opened (a parent without read
 /// permission, a filesystem with no directory fsync) must not turn a completed
 /// save into a reported failure.
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 fn sync_parent_dir(path: &std::path::Path) {
     let Some(parent) = path.parent() else {
         return;
@@ -902,174 +881,8 @@ fn sync_parent_dir(path: &std::path::Path) {
 
 /// Windows has no unprivileged directory fsync and the rename is already the
 /// durable publish there, so this is a no-op.
-#[cfg(not(unix))]
+#[cfg(all(test, not(unix)))]
 fn sync_parent_dir(_path: &std::path::Path) {}
-
-/// Background snapshot writer. `submit` never blocks the tick loop; `flush`
-/// waits for everything submitted so far; `Drop` finishes the pending job and
-/// joins the thread, so shutdown paths keep the final save.
-pub(crate) struct AsyncSaveWorker {
-    state: std::sync::Arc<(Mutex<SaveWorkerState>, std::sync::Condvar)>,
-    next_seq: AtomicU64,
-    thread: Option<thread::JoinHandle<()>>,
-}
-
-impl AsyncSaveWorker {
-    pub(crate) fn spawn() -> Self {
-        let state = std::sync::Arc::new((
-            Mutex::new(SaveWorkerState {
-                pending: None,
-                closing: false,
-                paused: false,
-                last_done: 0,
-                writes: 0,
-                last_error: None,
-            }),
-            std::sync::Condvar::new(),
-        ));
-        let worker_state = std::sync::Arc::clone(&state);
-        let thread = thread::Builder::new()
-            .name("megu-save".into())
-            .spawn(move || Self::run(&worker_state))
-            .expect("spawn save worker");
-        AsyncSaveWorker {
-            state,
-            next_seq: AtomicU64::new(1),
-            thread: Some(thread),
-        }
-    }
-
-    fn run(state: &std::sync::Arc<(Mutex<SaveWorkerState>, std::sync::Condvar)>) {
-        let (lock, cv) = &**state;
-        loop {
-            let job = {
-                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                loop {
-                    if !g.paused || g.closing {
-                        if let Some(job) = g.pending.take() {
-                            break job;
-                        }
-                    }
-                    if g.closing {
-                        return;
-                    }
-                    g = cv.wait(g).unwrap_or_else(std::sync::PoisonError::into_inner);
-                }
-            };
-            let result = write_bytes_atomic(&job.path, &job.bytes);
-            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-            g.writes += 1;
-            g.last_done = job.seq;
-            if let Err(error) = result {
-                if g.last_error.is_none() {
-                    g.last_error = Some(format!("{}: {error}", job.path.display()));
-                }
-                eprintln!("async save to {} failed: {error}", job.path.display());
-            }
-            cv.notify_all();
-        }
-    }
-
-    /// Queue a snapshot, replacing any still-pending one. Returns the job's
-    /// sequence number for `flush`.
-    #[cfg(test)]
-    pub(crate) fn submit(&self, path: impl Into<std::path::PathBuf>, bytes: std::sync::Arc<[u8]>) -> u64 {
-        let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
-        let (lock, cv) = &*self.state;
-        lock.lock().unwrap_or_else(|e| e.into_inner()).pending = Some(SaveJob {
-            path: path.into(),
-            bytes,
-            seq,
-        });
-        cv.notify_one();
-        seq
-    }
-
-    /// Sequence number a `flush` must reach to cover everything submitted so far.
-    pub(crate) fn submitted_seq(&self) -> u64 {
-        self.next_seq.load(Ordering::SeqCst) - 1
-    }
-
-    /// Wait until every job submitted before this call is written or superseded.
-    /// Returns the worker's first unreported write error, if any.
-    pub(crate) fn flush(&self) -> std::io::Result<()> {
-        let target = self.submitted_seq();
-        let (lock, cv) = &*self.state;
-        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while g.last_done < target {
-            g = cv.wait(g).unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
-        match g.last_error.take() {
-            Some(message) => Err(std::io::Error::other(message)),
-            None => Ok(()),
-        }
-    }
-
-    /// Completed writes, for tests and operator telemetry.
-    #[cfg(test)]
-    pub(crate) fn writes_completed(&self) -> u64 {
-        self.state.0.lock().unwrap_or_else(|e| e.into_inner()).writes
-    }
-
-    /// Pause/resume draining. Used by tests to force coalescing deterministically;
-    /// shutdown still drains a pending job regardless.
-    #[cfg(test)]
-    pub(crate) fn set_paused(&self, paused: bool) {
-        let (lock, cv) = &*self.state;
-        lock.lock().unwrap_or_else(|e| e.into_inner()).paused = paused;
-        cv.notify_all();
-    }
-}
-
-impl std::ops::Drop for AsyncSaveWorker {
-    fn drop(&mut self) {
-        let (lock, cv) = &*self.state;
-        lock.lock().unwrap_or_else(|e| e.into_inner()).closing = true;
-        cv.notify_all();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
-/// Write `bytes` as the newest `{prefix}-{seq:08}.bak` under `dir`, then prune
-/// all but the `max_keep` newest backups of that prefix. `seq` is one past the
-/// highest sequence already in the directory, so names stay monotonic across
-/// restarts without touching a wall clock. Returns the path written.
-#[cfg(test)]
-pub(crate) fn rotate_world_backups(
-    dir: &std::path::Path,
-    name_prefix: &str,
-    bytes: &[u8],
-    max_keep: usize,
-) -> std::io::Result<std::path::PathBuf> {
-    std::fs::create_dir_all(dir)?;
-    let marker = format!("{name_prefix}-");
-    let mut existing: Vec<(u64, std::path::PathBuf)> = Vec::new();
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        let Some(rest) = name.strip_prefix(&marker) else {
-            continue;
-        };
-        let Some(seq_text) = rest.strip_suffix(".bak") else {
-            continue;
-        };
-        if let Ok(seq) = seq_text.parse::<u64>() {
-            existing.push((seq, entry.path()));
-        }
-    }
-    let seq = existing.iter().map(|(seq, _)| *seq).max().unwrap_or(0) + 1;
-    let path = dir.join(format!("{marker}{seq:08}.bak"));
-    write_bytes_atomic(&path, bytes)?;
-    existing.push((seq, path.clone()));
-    existing.sort_by_key(|entry| std::cmp::Reverse(entry.0));
-    for (_, old) in existing.into_iter().skip(max_keep) {
-        let _ = std::fs::remove_file(old);
-    }
-    Ok(path)
-}
 
 // ================= crash-minimizing delta WAL (DWAL) =================
 //
@@ -2583,79 +2396,6 @@ mod server_reliability_tests {
         // A handler that returns normally runs no cleanup and yields its value.
         let ok = run_isolated_connection("fine", || 7u8, || panic!("cleanup on success"));
         assert_eq!(ok, Some(7));
-    }
-
-    /// The worker coalesces queued snapshots while the disk is busy, writes the
-    /// latest atomically, drains on drop, and backup rotation prunes to `max_keep`.
-    #[test]
-    fn async_save_worker_coalesces_writes_and_rotates_backups_cleanly() {
-        // Touches process-global server state; serialized on the world guard.
-
-        let _guard = crate::world_guard();
-
-        static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "megu-reliability-{}-{}",
-            std::process::id(),
-            TEMP_SEQ.fetch_add(1, Ordering::SeqCst)
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let worker = AsyncSaveWorker::spawn();
-        worker.set_paused(true);
-        let a: std::sync::Arc<[u8]> = b"snapshot-a".as_slice().into();
-        let b: std::sync::Arc<[u8]> = b"snapshot-b".as_slice().into();
-        let c: std::sync::Arc<[u8]> = b"snapshot-c".as_slice().into();
-        worker.submit(dir.join("w1.dat"), a.clone());
-        worker.submit(dir.join("w2.dat"), b.clone()); // displaces w1
-        worker.submit(dir.join("w3.dat"), c.clone()); // displaces w2
-        worker.set_paused(false);
-        worker.flush().unwrap();
-        // Only the newest pending snapshot hit the disk.
-        assert_eq!(worker.writes_completed(), 1);
-        assert!(!dir.join("w1.dat").exists());
-        assert!(!dir.join("w2.dat").exists());
-        assert_eq!(std::fs::read(dir.join("w3.dat")).unwrap(), b"snapshot-c");
-        // No stray temp files survive an atomic write.
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
-
-        // Sequential submissions each land.
-        worker.submit(dir.join("w4.dat"), a.clone());
-        worker.flush().unwrap();
-        assert_eq!(std::fs::read(dir.join("w4.dat")).unwrap(), b"snapshot-a");
-
-        // Drop writes the still-pending final save before joining.
-        worker.submit(dir.join("w5.dat"), b.clone());
-        drop(worker);
-        assert_eq!(std::fs::read(dir.join("w5.dat")).unwrap(), b"snapshot-b");
-
-        // Rotation: five backups, keep three -> newest three survive, monotonic names.
-        let backup_dir = dir.join("backups");
-        let mut paths = Vec::new();
-        for i in 0..5u8 {
-            paths.push(
-                rotate_world_backups(&backup_dir, "world", &[i, i, i], 3).unwrap(),
-            );
-        }
-        let mut names: Vec<String> = std::fs::read_dir(&backup_dir)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        names.sort();
-        assert_eq!(
-            names,
-            vec![
-                "world-00000003.bak".to_string(),
-                "world-00000004.bak".to_string(),
-                "world-00000005.bak".to_string()
-            ]
-        );
-        assert_eq!(std::fs::read(&paths[4]).unwrap(), vec![4, 4, 4]);
-        assert!(!paths[0].exists());
-        assert!(!paths[1].exists());
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `hasJoined` parsing through the injected transport: profile fields,

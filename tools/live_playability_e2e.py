@@ -9,7 +9,7 @@ player uses, and fails closed on the failure modes the unit tests missed:
 * repository test datapacks (``testpack``/``modtest``/``rectest``/
   ``spinetest``/``tagtest``) leaking into a player world
 * the audio subprocess (``pw-cat``/``aplay``) dying mid-stream
-* ``world_overlay.bin`` never written on disconnect / corrupt on reload
+* Vanilla Anvil ``level.dat`` / ``region/r.0.0.mca`` never written on disconnect / corrupt on reload
 * pre-join chunk stalls (``MEGU_CHUNK_PROFILE=1`` ``band lookups=0`` shape)
 * ``unsupported fluid shape`` runtime errors (``minecraft:glow_lichen``)
 * ``MEGU_MODS_DIR`` not forwarded to the integrated server
@@ -29,9 +29,9 @@ Checks
       ``exited while streaming``, no ``panicked at``, no ``No such file or
       directory``, no ``Too many levels of symbolic links``, no save or
       corruption failures.
-  C4  Persistence & restart round-trip — ``world_overlay.bin`` exists and
-      is non-empty after the session ends, and a second launch of the same
-      world reloads cleanly.
+  C4  Persistence & restart round-trip — ``level.dat`` and
+      ``region/r.0.0.mca`` exist and are non-empty after the session ends,
+      and a second launch of the same world reloads cleanly.
   C5  Synthetic mod JAR end-to-end — ``<gameDir>/mods/e2e_test_mod.jar`` is
       discovered by the live mod scan (``[live-mods]`` report) instead of
       being silently ignored.
@@ -524,7 +524,7 @@ def wait_for_integrated_servers(pids, timeout):
     The client guard is supposed to SIGTERM and reap its server, but the gate
     must not make the next launch depend on that client-side contract holding
     in every shipped binary. Two servers sharing one world write the same
-    ``world_overlay.bin.tmp`` name; when their atomic renames interleave the
+    Anvil ``level.dat`` / region files; when their atomic renames interleave the
     loser sees ENOENT and the restart leg reports a spurious persistence
     failure. Track direct children while the client runs, then do not return
     until those servers have exited (or this bounded cleanup timeout expires).
@@ -570,12 +570,13 @@ def run_session(*, label, mode, client_bin, server_bin_arg, run_cwd, game_dir,
                 exit_timeout, save_timeout, env_extra=None):
     """Drive one real `megu-client --headless --quickPlaySingleplayer`
     session: integrated server spawn, join-marker timing, stderr capture,
-    graceful exit, then the world_overlay.bin wait."""
+    graceful exit, then the Vanilla Anvil level.dat + region/r.0.0.mca wait."""
     result = SessionResult(label=label, mode=mode)
     game_dir = Path(game_dir)
     world_dir = game_dir / "saves" / world
     result.world_dir = str(world_dir)
-    overlay = world_dir / "world_overlay.bin"
+    level_dat = world_dir / "level.dat"
+    region_mca = world_dir / "region" / "r.0.0.mca"
     cmd = [
         str(client_bin),
         "--username", username,
@@ -691,15 +692,16 @@ def run_session(*, label, mode, client_bin, server_bin_arg, run_cwd, game_dir,
             except json.JSONDecodeError:
                 continue
             break
-    # The integrated client SIGTERMs its server on exit; the overlay lands
-    # during the server's shutdown save, which can lag client exit slightly.
+    # The integrated client SIGTERMs its server on exit; the Vanilla Anvil
+    # save lands during shutdown, which can lag client exit slightly.
     save_deadline = time.monotonic() + save_timeout
     while time.monotonic() < save_deadline:
         try:
-            size = overlay.stat().st_size
-            if size > 0:
+            level_size = level_dat.stat().st_size
+            region_size = region_mca.stat().st_size
+            if level_size > 0 and region_size > 0:
                 result.overlay_exists = True
-                result.overlay_bytes = size
+                result.overlay_bytes = level_size + region_size
                 break
         except OSError:
             pass
@@ -708,8 +710,10 @@ def run_session(*, label, mode, client_bin, server_bin_arg, run_cwd, game_dir,
         result.overlay_waited = True
     if not result.overlay_exists:
         try:
-            result.overlay_exists = overlay.stat().st_size > 0
-            result.overlay_bytes = overlay.stat().st_size
+            level_size = level_dat.stat().st_size
+            region_size = region_mca.stat().st_size
+            result.overlay_exists = level_size > 0 and region_size > 0
+            result.overlay_bytes = level_size + region_size
         except OSError:
             pass
     try:
@@ -843,14 +847,14 @@ def check_stderr_gate(session):
 
 
 def check_persistence(first, restart):
-    """C4 — world_overlay.bin written on disconnect + clean reload."""
+    """C4 — Vanilla Anvil level.dat + region/r.0.0.mca written on disconnect + clean reload."""
     check = CheckResult(cid="C4", title="Persistence & restart round-trip")
-    check.metrics["overlay_bytes_first"] = first.overlay_bytes
+    check.metrics["anvil_bytes_first"] = first.overlay_bytes
     if not first.overlay_exists:
-        check.fail(f"{first.world_dir}/world_overlay.bin missing or empty "
+        check.fail(f"{first.world_dir}/level.dat or region/r.0.0.mca missing or empty "
                    "after disconnect")
     else:
-        check.note(f"world_overlay.bin written ({first.overlay_bytes} bytes)")
+        check.note(f"Anvil level.dat + region/r.0.0.mca written ({first.overlay_bytes} bytes)")
     if restart.spawn_error:
         return check.fail(f"restart spawn failed: {restart.spawn_error}")
     if not restart.join_seen:
@@ -863,9 +867,9 @@ def check_persistence(first, restart):
         check.fail(f"restart stderr '{needle}': {line.strip()}")
     if restart.exit_code != 0:
         check.fail(f"restart client exit {restart.exit_code}")
-    check.metrics["overlay_bytes_restart"] = restart.overlay_bytes
+    check.metrics["anvil_bytes_restart"] = restart.overlay_bytes
     if not restart.overlay_exists:
-        check.fail("world_overlay.bin missing after restart session")
+        check.fail("Anvil level.dat or region/r.0.0.mca missing after restart session")
     return check
 
 
@@ -930,10 +934,16 @@ def check_create_live(first, restart, create_jar, gpu_probe=None):
             check.fail(f"{label} integrated session timed out")
         for _, needle, line in find_forbidden(lines):
             check.fail(f"{label} stderr '{needle}': {line.strip()}")
-        overlay = Path(session.world_dir) / "world_overlay.bin"
-        check.metrics[f"world_overlay_bytes_{label}"] = session.overlay_bytes
-        if not session.overlay_exists or session.overlay_bytes <= 0 or not overlay.is_file():
-            check.fail(f"{label} world_overlay.bin missing or empty after disconnect")
+        level_dat = Path(session.world_dir) / "level.dat"
+        region_mca = Path(session.world_dir) / "region" / "r.0.0.mca"
+        check.metrics[f"anvil_bytes_{label}"] = session.overlay_bytes
+        if (
+            not session.overlay_exists
+            or session.overlay_bytes <= 0
+            or not level_dat.is_file()
+            or not region_mca.is_file()
+        ):
+            check.fail(f"{label} Anvil level.dat or region/r.0.0.mca missing or empty after disconnect")
         check.metrics[f"create_factory_bytes_{label}"] = session.create_factory_bytes
         if not session.create_factory_valid:
             check.fail(f"{label} Create runtime sidecar missing or invalid; Create was not observably armed")
@@ -1180,7 +1190,7 @@ def parse_args(argv=None):
     parser.add_argument("--exit-timeout", type=float, default=120.0,
                         help="cap for the session after join (default 120 s)")
     parser.add_argument("--save-timeout", type=float, default=20.0,
-                        help="cap waiting for world_overlay.bin (default 20 s)")
+                        help="cap waiting for Vanilla Anvil level.dat + region/r.0.0.mca (default 20 s)")
     parser.add_argument("--run-cwd", default=None,
                         help="cwd for client launches; relative --server-bin "
                              "resolves from here (default: repo root)")

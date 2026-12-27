@@ -99,7 +99,6 @@
     "src/play_protocol_session.rs": 3446,
     "src/player_mechanisms.rs": 7642,
     "src/registry_tests.rs": 4164,
-    "src/save_v2.rs": 13471,
     "src/server_config.rs": 2857,
     "src/server_reliability.rs": 3264,
     "src/teams_and_commands.rs": 17041,

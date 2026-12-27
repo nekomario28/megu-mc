@@ -185,22 +185,20 @@ enum GhastAttack {
 
 struct GhastBehavior {
     entity: i32,
-    altitude: f64,
     attack_tick: i8,
 }
 
 impl GhastBehavior {
-    fn new(entity: i32, altitude: f64) -> Self {
+    fn new(entity: i32) -> Self {
         Self {
             entity,
-            altitude,
             attack_tick: 0,
         }
     }
 
     #[cfg(test)]
-    fn hover_velocity(&self, y: f64, vertical_velocity: f64) -> f64 {
-        vertical_velocity * 0.8 + ((self.altitude - y) * 0.05).clamp(-0.1, 0.1)
+    fn hover_velocity(target_altitude: f64, y: f64, vertical_velocity: f64) -> f64 {
+        vertical_velocity * 0.8 + ((target_altitude - y) * 0.05).clamp(-0.1, 0.1)
     }
 
     #[cfg(test)]
@@ -2623,7 +2621,7 @@ impl MobBehaviorState {
             "armadillo" => Self::Armadillo(ArmadilloBehavior::default()),
             "blaze" => Self::Blaze(BlazeBehavior::new()),
             // The effect consumer supplies projectile ownership from the ticking entity.
-            "ghast" => Self::Ghast(GhastBehavior::new(0, 0.0)),
+            "ghast" => Self::Ghast(GhastBehavior::new(0)),
             "piglin" => Self::Piglin(PiglinBehavior::default()),
             "hoglin" => Self::Hoglin(HoglinBehavior::default()),
             "enderman" => Self::Enderman,
@@ -6729,10 +6727,10 @@ mod mob_behaviors_tests {
 
     #[test]
     fn ghast_hovers_warns_and_fires_a_deflectable_fireball() {
-        let mut ghast = GhastBehavior::new(10, 80.0);
-        assert!(ghast.hover_velocity(79.0, 0.0) > 0.0);
-        assert!(ghast.hover_velocity(81.0, 0.0) < 0.0);
-        assert_eq!(ghast.hover_velocity(80.0, 0.0), 0.0);
+        let mut ghast = GhastBehavior::new(10);
+        assert!(GhastBehavior::hover_velocity(80.0, 79.0, 0.0) > 0.0);
+        assert!(GhastBehavior::hover_velocity(80.0, 81.0, 0.0) < 0.0);
+        assert_eq!(GhastBehavior::hover_velocity(80.0, 80.0, 0.0), 0.0);
         let target = Some([0.0, 3.0, 4.0]);
         for tick in 1..20 {
             assert_eq!(
@@ -9678,7 +9676,7 @@ mod p6a_parity_tests {
         assert!(ghast_acquires_target(100.0));
         assert!(!ghast_acquires_target(100.5));
         // 20 ticks of charge -> fireball, then a 60-tick cycle to the next.
-        let mut ghast = GhastBehavior::new(4, 80.0);
+        let mut ghast = GhastBehavior::new(4);
         let delta = Some([10.0, 0.0, 0.0]);
         let mut warnings = 0;
         for _ in 0..10 {

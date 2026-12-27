@@ -223,6 +223,153 @@ impl NextChunks {
 mod tests {
     use super::*;
 
+    impl ScheduledTicks {
+        /// Save lists follow the heap's iteration order. Native unpack discards
+        /// the old sub-orders and inflates the saved delays at the load game time.
+        pub(crate) fn unpack_saved(self, now: i64) -> Self {
+            let mut chunks: Vec<_> = self.chunks.into_iter().collect();
+            chunks.sort_unstable_by_key(|(chunk, _)| *chunk);
+            let mut loaded = Self::new();
+            for (_, chunk) in chunks {
+                let start = -(chunk.heap.len() as i64);
+                for (index, mut tick) in chunk.heap.into_iter().enumerate() {
+                    let delay = tick.due.wrapping_sub(now) as i32;
+                    tick.due = now.wrapping_add(i64::from(delay));
+                    tick.sub_order = start + index as i64;
+                    loaded.schedule(tick);
+                }
+            }
+            loaded
+        }
+
+        // Keep the native heap and fastutil table layout: reconstructing only the
+        // set of entries can change the order of equal-priority chunk ticks.
+        pub(crate) fn encode(&self, out: &mut Vec<u8>) {
+            let mut chunks: Vec<_> = self
+                .chunks
+                .iter()
+                .filter(|(_, c)| !c.heap.is_empty())
+                .collect();
+            chunks.sort_by_key(|(p, _)| **p);
+            out.extend_from_slice(&(chunks.len() as u32).to_be_bytes());
+            for (&(x, z), chunk) in chunks {
+                out.extend_from_slice(&x.to_be_bytes());
+                out.extend_from_slice(&z.to_be_bytes());
+                out.extend_from_slice(&(chunk.heap.len() as u32).to_be_bytes());
+                for t in &chunk.heap {
+                    for n in [t.pos.0, t.pos.1, t.pos.2] {
+                        out.extend_from_slice(&n.to_be_bytes());
+                    }
+                    out.extend_from_slice(&t.block.to_be_bytes());
+                    out.extend_from_slice(&t.due.to_be_bytes());
+                    out.push(t.priority as u8);
+                    out.extend_from_slice(&t.sub_order.to_be_bytes());
+                }
+            }
+            out.extend_from_slice(&(self.next.slots.len() as u32).to_be_bytes());
+            for slot in &self.next.slots {
+                out.push(u8::from(slot.is_some()));
+                if let Some((key, due)) = slot {
+                    out.extend_from_slice(&key.to_be_bytes());
+                    out.extend_from_slice(&due.to_be_bytes());
+                }
+            }
+            out.push(u8::from(self.next.zero.is_some()));
+            if let Some(due) = self.next.zero {
+                out.extend_from_slice(&due.to_be_bytes());
+            }
+        }
+
+        pub(crate) fn decode(input: &mut &[u8]) -> Result<Self, &'static str> {
+            fn take<const N: usize>(input: &mut &[u8]) -> Result<[u8; N], &'static str> {
+                let (value, rest) = input.split_at_checked(N).ok_or("truncated tick state")?;
+                *input = rest;
+                value.try_into().map_err(|_| "invalid tick field")
+            }
+            let mut result = Self::new();
+            let count = u32::from_be_bytes(take(input)?) as usize;
+            if count > input.len() / 12 {
+                return Err("invalid tick chunk count");
+            }
+            for _ in 0..count {
+                let x = i32::from_be_bytes(take(input)?);
+                let z = i32::from_be_bytes(take(input)?);
+                let n = u32::from_be_bytes(take(input)?) as usize;
+                if n == 0 || n > input.len() / 33 {
+                    return Err("invalid tick count");
+                }
+                let mut heap = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let t = ScheduledTick {
+                        pos: (
+                            i32::from_be_bytes(take(input)?),
+                            i32::from_be_bytes(take(input)?),
+                            i32::from_be_bytes(take(input)?),
+                        ),
+                        block: u32::from_be_bytes(take(input)?),
+                        due: i64::from_be_bytes(take(input)?),
+                        priority: i8::from_be_bytes(take(input)?),
+                        sub_order: i64::from_be_bytes(take(input)?),
+                    };
+                    if (t.pos.0 >> 4, t.pos.2 >> 4) != (x, z)
+                        || !result.waiting.insert((t.pos, t.block))
+                    {
+                        return Err("invalid or duplicate tick");
+                    }
+                    heap.push(t);
+                }
+                if heap
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                    .any(|(i, t)| full_order(t, &heap[(i - 1) / 2]) == Ordering::Less)
+                    || result.chunks.insert((x, z), ChunkTicks { heap }).is_some()
+                {
+                    return Err("invalid tick heap");
+                }
+            }
+            let size = u32::from_be_bytes(take(input)?) as usize;
+            if size < 32 || !size.is_power_of_two() || size > input.len() {
+                return Err("invalid tick table size");
+            }
+            let mut slots = Vec::with_capacity(size);
+            for _ in 0..size {
+                slots.push(match take::<1>(input)?[0] {
+                    0 => None,
+                    1 => Some((
+                        u64::from_be_bytes(take(input)?),
+                        i64::from_be_bytes(take(input)?),
+                    )),
+                    _ => return Err("invalid tick slot"),
+                });
+            }
+            let zero = match take::<1>(input)?[0] {
+                0 => None,
+                1 => Some(i64::from_be_bytes(take(input)?)),
+                _ => return Err("invalid zero tick slot"),
+            };
+            let len = slots.iter().flatten().count() + usize::from(zero.is_some());
+            if len != result.chunks.len() || len > size * 3 / 4 {
+                return Err("invalid tick table entries");
+            }
+            result.next = NextChunks { slots, zero, len };
+            for (&chunk, ticks) in &result.chunks {
+                let key = chunk_key(chunk);
+                let due = if key == 0 {
+                    result.next.zero
+                } else {
+                    result.next.slots[result.next.slot(key)]
+                        .filter(|v| v.0 == key)
+                        .map(|v| v.1)
+                };
+                if due != ticks.heap.first().map(|t| t.due) {
+                    return Err("tick table does not match heap");
+                }
+            }
+            Ok(result)
+        }
+    }
+
     #[test]
     fn native_collection_order_and_deduplication() {
         let mut cases = 0;
@@ -1548,150 +1695,6 @@ impl ScheduledTicks {
         }
     }
 
-    /// Save lists follow the heap's iteration order. Native unpack discards
-    /// the old sub-orders and inflates the saved delays at the load game time.
-    pub(crate) fn unpack_saved(self, now: i64) -> Self {
-        let mut chunks: Vec<_> = self.chunks.into_iter().collect();
-        chunks.sort_unstable_by_key(|(chunk, _)| *chunk);
-        let mut loaded = Self::new();
-        for (_, chunk) in chunks {
-            let start = -(chunk.heap.len() as i64);
-            for (index, mut tick) in chunk.heap.into_iter().enumerate() {
-                let delay = tick.due.wrapping_sub(now) as i32;
-                tick.due = now.wrapping_add(i64::from(delay));
-                tick.sub_order = start + index as i64;
-                loaded.schedule(tick);
-            }
-        }
-        loaded
-    }
-
-    // Keep the native heap and fastutil table layout: reconstructing only the
-    // set of entries can change the order of equal-priority chunk ticks.
-    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
-        let mut chunks: Vec<_> = self
-            .chunks
-            .iter()
-            .filter(|(_, c)| !c.heap.is_empty())
-            .collect();
-        chunks.sort_by_key(|(p, _)| **p);
-        out.extend_from_slice(&(chunks.len() as u32).to_be_bytes());
-        for (&(x, z), chunk) in chunks {
-            out.extend_from_slice(&x.to_be_bytes());
-            out.extend_from_slice(&z.to_be_bytes());
-            out.extend_from_slice(&(chunk.heap.len() as u32).to_be_bytes());
-            for t in &chunk.heap {
-                for n in [t.pos.0, t.pos.1, t.pos.2] {
-                    out.extend_from_slice(&n.to_be_bytes());
-                }
-                out.extend_from_slice(&t.block.to_be_bytes());
-                out.extend_from_slice(&t.due.to_be_bytes());
-                out.push(t.priority as u8);
-                out.extend_from_slice(&t.sub_order.to_be_bytes());
-            }
-        }
-        out.extend_from_slice(&(self.next.slots.len() as u32).to_be_bytes());
-        for slot in &self.next.slots {
-            out.push(u8::from(slot.is_some()));
-            if let Some((key, due)) = slot {
-                out.extend_from_slice(&key.to_be_bytes());
-                out.extend_from_slice(&due.to_be_bytes());
-            }
-        }
-        out.push(u8::from(self.next.zero.is_some()));
-        if let Some(due) = self.next.zero {
-            out.extend_from_slice(&due.to_be_bytes());
-        }
-    }
-
-    pub(crate) fn decode(input: &mut &[u8]) -> Result<Self, &'static str> {
-        fn take<const N: usize>(input: &mut &[u8]) -> Result<[u8; N], &'static str> {
-            let (value, rest) = input.split_at_checked(N).ok_or("truncated tick state")?;
-            *input = rest;
-            value.try_into().map_err(|_| "invalid tick field")
-        }
-        let mut result = Self::new();
-        let count = u32::from_be_bytes(take(input)?) as usize;
-        if count > input.len() / 12 {
-            return Err("invalid tick chunk count");
-        }
-        for _ in 0..count {
-            let x = i32::from_be_bytes(take(input)?);
-            let z = i32::from_be_bytes(take(input)?);
-            let n = u32::from_be_bytes(take(input)?) as usize;
-            if n == 0 || n > input.len() / 33 {
-                return Err("invalid tick count");
-            }
-            let mut heap = Vec::with_capacity(n);
-            for _ in 0..n {
-                let t = ScheduledTick {
-                    pos: (
-                        i32::from_be_bytes(take(input)?),
-                        i32::from_be_bytes(take(input)?),
-                        i32::from_be_bytes(take(input)?),
-                    ),
-                    block: u32::from_be_bytes(take(input)?),
-                    due: i64::from_be_bytes(take(input)?),
-                    priority: i8::from_be_bytes(take(input)?),
-                    sub_order: i64::from_be_bytes(take(input)?),
-                };
-                if (t.pos.0 >> 4, t.pos.2 >> 4) != (x, z)
-                    || !result.waiting.insert((t.pos, t.block))
-                {
-                    return Err("invalid or duplicate tick");
-                }
-                heap.push(t);
-            }
-            if heap
-                .iter()
-                .enumerate()
-                .skip(1)
-                .any(|(i, t)| full_order(t, &heap[(i - 1) / 2]) == Ordering::Less)
-                || result.chunks.insert((x, z), ChunkTicks { heap }).is_some()
-            {
-                return Err("invalid tick heap");
-            }
-        }
-        let size = u32::from_be_bytes(take(input)?) as usize;
-        if size < 32 || !size.is_power_of_two() || size > input.len() {
-            return Err("invalid tick table size");
-        }
-        let mut slots = Vec::with_capacity(size);
-        for _ in 0..size {
-            slots.push(match take::<1>(input)?[0] {
-                0 => None,
-                1 => Some((
-                    u64::from_be_bytes(take(input)?),
-                    i64::from_be_bytes(take(input)?),
-                )),
-                _ => return Err("invalid tick slot"),
-            });
-        }
-        let zero = match take::<1>(input)?[0] {
-            0 => None,
-            1 => Some(i64::from_be_bytes(take(input)?)),
-            _ => return Err("invalid zero tick slot"),
-        };
-        let len = slots.iter().flatten().count() + usize::from(zero.is_some());
-        if len != result.chunks.len() || len > size * 3 / 4 {
-            return Err("invalid tick table entries");
-        }
-        result.next = NextChunks { slots, zero, len };
-        for (&chunk, ticks) in &result.chunks {
-            let key = chunk_key(chunk);
-            let due = if key == 0 {
-                result.next.zero
-            } else {
-                result.next.slots[result.next.slot(key)]
-                    .filter(|v| v.0 == key)
-                    .map(|v| v.1)
-            };
-            if due != ticks.heap.first().map(|t| t.due) {
-                return Err("tick table does not match heap");
-            }
-        }
-        Ok(result)
-    }
 
     pub(crate) fn schedule(&mut self, tick: ScheduledTick) -> bool {
         if !self.waiting.insert((tick.pos, tick.block)) {

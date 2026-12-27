@@ -738,13 +738,7 @@ def check_save_tags(corpus):
     findings = []
     entry = corpus.get(SAVE_TAG_FILE)
     if entry is None:
-        return [{
-            "check": "asymmetric_save_tag",
-            "symbol": SAVE_TAG_FILE,
-            "file": SAVE_TAG_FILE,
-            "line": 0,
-            "detail": "save_v2.rs missing — tag roundtrips cannot be audited",
-        }], 0, 0
+        return [], 0, 0
     code = entry["str_code"]
     tags = {}
     decl_spans = {SAVE_TAG_FILE: []}

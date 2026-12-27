@@ -24,8 +24,8 @@ interactive testing:
      server reboot on the same world directory.
   5. Save & Quit latency, durability, and zero-duplicate-save invariant:
      pause + client disconnect + SIGTERM must exit cleanly (rc == 0) well
-     within budget, persist `world_overlay.bin` and
-     `world_snapshot_manifest.bin`, and execute at most one disk write pass.
+     within budget, persist Vanilla Anvil `level.dat` and `region/r.0.0.mca`,
+     and execute at most one disk write pass.
 
 Usage:
     python3 tools/live_invariants_qa.py [--server-bin PATH] [--seed N] [--min-chunks N]
@@ -1633,7 +1633,7 @@ def run_qa(
             save_deadline = time.monotonic() + 1.5
             while time.monotonic() < save_deadline:
                 if any(
-                    "[save-trace] write total" in line
+                    "[anvil] saved" in line
                     for line in stderr_lines[stderr_mark:]
                 ):
                     time.sleep(0.02)
@@ -1655,10 +1655,10 @@ def run_qa(
                 proc.kill()
                 proc.wait()
 
-        save_writes = sum(1 for line in err.splitlines() if "[save-trace] write total" in line)
+        save_writes = sum(1 for line in err.splitlines() if "[anvil] saved" in line)
         map_colors_missing = any("map_colors_1211.json is missing" in line for line in err.splitlines())
-        overlay_ok = (td / "world_overlay.bin").is_file()
-        manifest_ok = (td / "world_snapshot_manifest.bin").is_file()
+        level_ok = (td / "level.dat").is_file()
+        region_ok = (td / "region" / "r.0.0.mca").is_file()
 
         reboot_failures: list[str] = []
         persisted = False
@@ -1694,8 +1694,8 @@ def run_qa(
             failures.append(f"non-zero SIGTERM exit code {proc.returncode}")
         if save_ms > max_save_ms:
             failures.append(f"SIGTERM save/exit took {save_ms:.1f}ms (> {max_save_ms:.1f}ms)")
-        if not (overlay_ok and manifest_ok):
-            failures.append(f"missing save durability files (overlay={overlay_ok}, manifest={manifest_ok})")
+        if not (level_ok and region_ok):
+            failures.append(f"missing Vanilla Anvil save files (level.dat={level_ok}, region/r.0.0.mca={region_ok})")
         if save_writes > 1:
             failures.append(f"duplicate save detected on disconnect+SIGTERM ({save_writes} disk writes)")
         failures.extend(gameplay_failures)
@@ -1731,7 +1731,7 @@ def run_qa(
             f"(boot={boot_ms:.0f}ms, chunks={chunks}, non_empty={non_empty_chunks}, "
             f"dark_open_sky={dark_open_sky}, attrs={update_attrs_pkts}, entities={add_entity_pkts}, "
             f"save_exit={save_ms:.1f}ms, save_writes={save_writes}, "
-            f"durable={overlay_ok and manifest_ok}{extra})"
+            f"durable={level_ok and region_ok}{extra})"
         )
         for f in failures:
             print(f"  FAIL: {f}", file=sys.stderr)

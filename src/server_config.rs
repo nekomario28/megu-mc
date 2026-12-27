@@ -868,7 +868,6 @@ const SERVER_CONFIG_KEYS: &[(&str, &str)] = &[
     ("allowlist", "MEGU_ALLOWLIST"),
     ("idle_timeout_secs", "MEGU_IDLE_TIMEOUT_SECS"),
     ("login_timeout_secs", "MEGU_LOGIN_TIMEOUT_SECS"),
-    ("backup_interval_secs", "MEGU_BACKUP_INTERVAL_SECS"),
     ("max_conn_per_ip", "MEGU_MAX_CONN_PER_IP"),
     ("resource_pack_url", "MEGU_RESOURCE_PACK_URL"),
     ("resource_pack_required", "MEGU_RESOURCE_PACK_REQUIRED"),
@@ -884,7 +883,6 @@ const SERVER_CONFIG_KEYS: &[(&str, &str)] = &[
     ("velocity_forwarding", "MEGU_VELOCITY_FORWARDING"),
     ("velocity_forwarding_secret", "MEGU_VELOCITY_SECRET"),
     ("autosave_interval_secs", "MEGU_AUTOSAVE_SECS"),
-    ("backup_max_keep", "MEGU_BACKUP_MAX_KEEP"),
     ("lan_broadcast", "MEGU_LAN_BROADCAST"),
     ("auto_load_balance", "MEGU_AUTO_LOAD_BALANCE"),
     ("target_version", "MEGU_TARGET_VERSION"),
@@ -1400,7 +1398,6 @@ pub(crate) const RUNTIME_OPS_TARGET_VERSIONS: &[&str] = &["1.21.1", "26.3"];
 const AUTOSAVE_SECS_DEFAULT: u64 = 300;
 const AUTOSAVE_SECS_MIN: u64 = 10;
 const AUTOSAVE_SECS_MAX: u64 = 86_400;
-const BACKUP_MAX_KEEP_DEFAULT: usize = 5;
 
 /// The ops-facing switches for authentication, persistence, LAN/UX smoothing
 /// and version-pack selection. Every field is optional; the defaults keep a
@@ -1426,8 +1423,6 @@ pub(crate) struct RuntimeOpsConfig {
     /// (`MEGU_AUTOSAVE_SECS`), clamped to
     /// `AUTOSAVE_SECS_MIN..=AUTOSAVE_SECS_MAX`.
     pub(crate) autosave_interval_secs: u64,
-    /// Generations `rotate_world_backups` keeps (`MEGU_BACKUP_MAX_KEEP`).
-    pub(crate) backup_max_keep: usize,
     /// Vanilla-style LAN broadcast announcements (`MEGU_LAN_BROADCAST`) so
     /// the server appears in the client multiplayer list.
     pub(crate) lan_broadcast: bool,
@@ -1453,7 +1448,6 @@ impl Default for RuntimeOpsConfig {
             velocity_forwarding: false,
             velocity_forwarding_secret: None,
             autosave_interval_secs: AUTOSAVE_SECS_DEFAULT,
-            backup_max_keep: BACKUP_MAX_KEEP_DEFAULT,
             lan_broadcast: false,
             auto_load_balance: true,
             target_version: RUNTIME_OPS_DEFAULT_MC_VERSION.to_owned(),
@@ -1473,7 +1467,6 @@ impl std::fmt::Debug for RuntimeOpsConfig {
                 &self.redacted_secret(),
             )
             .field("autosave_interval_secs", &self.autosave_interval_secs)
-            .field("backup_max_keep", &self.backup_max_keep)
             .field("lan_broadcast", &self.lan_broadcast)
             .field("auto_load_balance", &self.auto_load_balance)
             .field("target_version", &self.target_version)
@@ -1612,7 +1605,7 @@ impl RuntimeOpsConfig {
     /// `[server]` from the parsed file, then the environment on top:
     /// `MEGU_ONLINE_MODE`, `MEGU_VELOCITY_FORWARDING`,
     /// `MEGU_VELOCITY_SECRET`, `MEGU_AUTOSAVE_SECS`,
-    /// `MEGU_BACKUP_MAX_KEEP`, `MEGU_LAN_BROADCAST`,
+    /// `MEGU_LAN_BROADCAST`,
     /// `MEGU_AUTO_LOAD_BALANCE`, `MEGU_TARGET_VERSION` (and the legacy
     /// `MEGU_MC_VERSION`), `MEGU_VERSION_DIR`.
     pub(crate) fn from_doc(
@@ -1635,13 +1628,6 @@ impl RuntimeOpsConfig {
                     ));
                 }
                 clamped
-            },
-            backup_max_keep: {
-                let raw = ops_u64(&mut notes, "backup_max_keep", get("backup_max_keep"), env("MEGU_BACKUP_MAX_KEEP"), BACKUP_MAX_KEEP_DEFAULT as u64);
-                usize::try_from(raw).unwrap_or_else(|_| {
-                    notes.push(format!("backup_max_keep {raw} does not fit; using {BACKUP_MAX_KEEP_DEFAULT}"));
-                    BACKUP_MAX_KEEP_DEFAULT
-                })
             },
             lan_broadcast: ops_bool(&mut notes, "lan_broadcast", get("lan_broadcast"), env("MEGU_LAN_BROADCAST"), false),
             auto_load_balance: ops_bool(&mut notes, "auto_load_balance", get("auto_load_balance"), env("MEGU_AUTO_LOAD_BALANCE"), true),
@@ -1679,12 +1665,11 @@ impl RuntimeOpsConfig {
     /// secret stays `[REDACTED]` so a pasted startup log cannot leak it.
     pub(crate) fn summary(&self) -> String {
         format!(
-            "ops: online_mode={} velocity_forwarding={} (secret {}) autosave={}s backups={} lan={} load_balance={} target_version={} pack_dir={}",
+            "ops: online_mode={} velocity_forwarding={} (secret {}) autosave={}s lan={} load_balance={} target_version={} pack_dir={}",
             self.online_mode,
             self.velocity_forwarding,
             if self.velocity_forwarding_secret.is_some() { "[REDACTED]" } else { "unset" },
             self.autosave_interval_secs,
-            self.backup_max_keep,
             self.lan_broadcast,
             self.auto_load_balance,
             self.target_version,
@@ -2204,7 +2189,6 @@ mod server_config_tests {
         assert!(!c.velocity_forwarding);
         assert_eq!(c.velocity_forwarding_secret(), None);
         assert_eq!(c.autosave_interval_secs, 300);
-        assert_eq!(c.backup_max_keep, 5);
         assert!(!c.lan_broadcast);
         assert!(c.auto_load_balance);
         assert_eq!(c.target_version, "1.21.1");
@@ -2219,7 +2203,6 @@ mod server_config_tests {
              velocity_forwarding = true\n\
              velocity_forwarding_secret = \"file-secret\"\n\
              autosave_interval_secs = 60\n\
-             backup_max_keep = 3\n\
              lan_broadcast = true\n\
              auto_load_balance = false\n\
              target_version = \"26.3\"\n\
@@ -2230,7 +2213,6 @@ mod server_config_tests {
         let env = |name: &str| match name {
             "MEGU_ONLINE_MODE" => Some("0".to_owned()),
             "MEGU_AUTOSAVE_SECS" => Some("45".to_owned()),
-            "MEGU_BACKUP_MAX_KEEP" => Some("8".to_owned()),
             "MEGU_TARGET_VERSION" => Some("1.21.1".to_owned()),
             _ => None,
         };
@@ -2238,7 +2220,6 @@ mod server_config_tests {
         // The environment wins over the file on every knob it sets.
         assert!(!c.online_mode);
         assert_eq!(c.autosave_interval_secs, 45);
-        assert_eq!(c.backup_max_keep, 8);
         assert_eq!(c.target_version, "1.21.1");
         // Everything else comes from the file.
         assert!(c.velocity_forwarding);
@@ -2297,7 +2278,7 @@ mod server_config_tests {
     #[test]
     fn runtime_ops_clamps_autosave_and_notes_bad_values() {
         let (doc, _) = server_config_parse(
-            "[server]\nautosave_interval_secs = 2\nbackup_max_keep = \"many\"\nonline_mode = 7\n",
+            "[server]\nautosave_interval_secs = 2\nonline_mode = 7\n",
         );
         let env = |name: &str| match name {
             "MEGU_AUTOSAVE_SECS" => Some("notanum".to_owned()),
@@ -2307,12 +2288,10 @@ mod server_config_tests {
         // The unparsable env value falls back to the file's 2, which is then
         // clamped into the safe band.
         assert_eq!(c.autosave_interval_secs, AUTOSAVE_SECS_MIN);
-        assert_eq!(c.backup_max_keep, BACKUP_MAX_KEEP_DEFAULT);
         assert!(!c.online_mode);
-        assert_eq!(c.notes.len(), 4, "{:?}", c.notes);
+        assert_eq!(c.notes.len(), 3, "{:?}", c.notes);
         assert!(c.notes.iter().any(|n| n.contains("unrecognized value `notanum`")));
         assert!(c.notes.iter().any(|n| n.contains("clamped")));
-        assert!(c.notes.iter().any(|n| n.contains("backup_max_keep")));
         assert!(c.notes.iter().any(|n| n.contains("online_mode")));
     }
 

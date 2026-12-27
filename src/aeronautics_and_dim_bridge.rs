@@ -3244,20 +3244,6 @@ fn aeronautics_bridge_load_bytes(bytes: &[u8]) -> bool {
         .unwrap_or(false)
 }
 
-/// Whether the aeronautics + dimension-mod bridges hold state Save v2 must
-/// persist: a live airship, or at least one discovered (non-builtin) dimension
-/// environment. Both empty means zero `AER1` bytes — vanilla saves untouched.
-fn aeronautics_bridge_has_state() -> bool {
-    let ships = aeronautics_bridge()
-        .lock()
-        .map(|b| !b.airships.is_empty())
-        .unwrap_or(false);
-    ships
-        || dimension_mod_bridge()
-            .lock()
-            .map(|b| !b.registered_dims.is_empty())
-            .unwrap_or(false)
-}
 
 /// Inner body of the `AER1` trailer: the `MSAE` fleet blob plus the
 /// environment profiles of every discovered dimension. Dimension/type/portal

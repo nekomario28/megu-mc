@@ -1,8 +1,13 @@
 //! Typed NBT for generated non-block content and its save section. Runtime IDs
 //! are assigned by the entity owner; UUID, loot and mutable NBT survive restart.
-use crate::nbt::{self, NbtString, Tag};
-use std::collections::{BTreeMap, HashSet};
+#[cfg(test)]
+use crate::nbt;
+use crate::nbt::{NbtString, Tag};
+use std::collections::BTreeMap;
+#[cfg(test)]
+use std::collections::HashSet;
 type Pos = (i32, i32, i32);
+#[cfg(test)]
 pub(crate) type SpiderFlag = (i32, i32, usize);
 fn compound(values: impl IntoIterator<Item = (&'static str, Tag)>) -> Tag {
     Tag::Compound(
@@ -217,17 +222,6 @@ pub(crate) struct Frame {
     pub data: Tag,
 }
 impl Frame {
-    #[cfg(all(test, megu_vanilla_data))]
-    pub fn new(
-        eid: i32,
-        uuid: [u8; 16],
-        p: Pos,
-        glow: bool,
-        facing: u8,
-        item: Option<(&str, u8)>,
-    ) -> Self {
-        Self::new_in_dim(eid, uuid, p, glow, facing, item, crate::worldgen::DimId::Overworld)
-    }
     pub fn new_in_dim(
         eid: i32,
         uuid: [u8; 16],
@@ -287,19 +281,6 @@ impl Frame {
             .and_then(|name| crate::worldgen::DimId::parse_dimension_id(&name))
             .unwrap_or(crate::worldgen::DimId::Overworld)
     }
-    pub fn uuid(&self) -> Result<[u8; 16], &'static str> {
-        let Some(Tag::IntArray(v)) = self.data.get("UUID") else {
-            return Err("frame UUID missing");
-        };
-        if v.len() != 4 {
-            return Err("invalid frame UUID");
-        }
-        let mut bytes = [0u8; 16];
-        for (i, v) in v.iter().enumerate() {
-            bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_be_bytes());
-        }
-        Ok(bytes)
-    }
     pub fn pos(&self) -> Result<[f64; 3], &'static str> {
         let Some(Tag::List(6, values)) = self.data.get("Pos") else {
             return Err("frame position missing");
@@ -351,23 +332,55 @@ pub(crate) struct Content {
     pub carts: Vec<Cart>,
     pub frames: Vec<Frame>,
 }
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct Snapshot {
-    pub content: Content,
-    pub sources: HashSet<(i32, i32)>,
-    pub spider_flags: HashSet<SpiderFlag>,
-}
-fn position(tag: &Tag) -> Result<Pos, &'static str> {
-    Ok((
-        tag.get("x").and_then(Tag::int).ok_or("spawner x missing")?,
-        tag.get("y").and_then(Tag::int).ok_or("spawner y missing")?,
-        tag.get("z").and_then(Tag::int).ok_or("spawner z missing")?,
-    ))
-}
 fn is_id(tag: &Tag, expected: &str) -> bool {
     tag.get("id").and_then(Tag::string) == Some(&NbtString::text(expected))
 }
-impl Snapshot {
+
+#[cfg(test)]
+mod snapshot_support {
+    use super::*;
+
+    impl Frame {
+        #[cfg(megu_vanilla_data)]
+        pub fn new(
+            eid: i32,
+            uuid: [u8; 16],
+            p: Pos,
+            glow: bool,
+            facing: u8,
+            item: Option<(&str, u8)>,
+        ) -> Self {
+            Self::new_in_dim(eid, uuid, p, glow, facing, item, crate::worldgen::DimId::Overworld)
+        }
+        pub fn uuid(&self) -> Result<[u8; 16], &'static str> {
+            let Some(Tag::IntArray(v)) = self.data.get("UUID") else {
+                return Err("frame UUID missing");
+            };
+            if v.len() != 4 {
+                return Err("invalid frame UUID");
+            }
+            let mut bytes = [0u8; 16];
+            for (i, v) in v.iter().enumerate() {
+                bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_be_bytes());
+            }
+            Ok(bytes)
+        }
+    }
+
+    #[derive(Clone, Debug, Default, PartialEq)]
+    pub(crate) struct Snapshot {
+        pub content: Content,
+        pub sources: HashSet<(i32, i32)>,
+        pub spider_flags: HashSet<SpiderFlag>,
+    }
+    fn position(tag: &Tag) -> Result<Pos, &'static str> {
+        Ok((
+            tag.get("x").and_then(Tag::int).ok_or("spawner x missing")?,
+            tag.get("y").and_then(Tag::int).ok_or("spawner y missing")?,
+            tag.get("z").and_then(Tag::int).ok_or("spawner z missing")?,
+        ))
+    }
+    impl Snapshot {
     pub fn append(&self, out: &mut Vec<u8>) {
         let mut sources: Vec<_> = self
             .sources
@@ -522,10 +535,12 @@ impl Snapshot {
         }
         Ok(Some(out))
     }
+    }
 }
 
 #[cfg(all(test, megu_vanilla_data))]
 mod tests {
+    use super::snapshot_support::Snapshot;
     use super::*;
     #[test]
     fn native_spawner_and_cart_loot_nbt_are_typed_and_lossless() {
@@ -601,6 +616,7 @@ mod tests {
 /// the clean-room lane too.
 #[cfg(test)]
 mod cart_dimension_tests {
+    use super::snapshot_support::Snapshot;
     use super::*;
 
     #[test]

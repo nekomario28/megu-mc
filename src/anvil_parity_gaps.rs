@@ -1299,7 +1299,6 @@ fn anvil_decode_raids_data(dim: DimId, data: &AnvilNbt) -> Vec<(DimId, Raid)> {
         }
         raids.push((dim, Raid {
             center,
-            origin: center,
             state,
             regular_waves,
             total_waves,
@@ -2229,7 +2228,6 @@ mod anvil_parity_gaps_tests {
         let old_owned = anvil_lock(anvil_raids_owned()).clone(); let old_extras = anvil_lock(anvil_raids_extras()).clone();
         let raid = Raid {
             center: (10, 64, -5),
-            origin: (1, 2, 3),
             state: RaidState::InProgress,
             regular_waves: 5,
             total_waves: 6,

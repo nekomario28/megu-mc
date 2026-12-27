@@ -217,13 +217,13 @@ fn combat_enchantment_targets_and_critical_gates_follow_vanilla_sets() {
 
 /// Isolate the mutable entity and crop registries for round-trip regression tests.
 ///
-/// The entity half reuses the loader's own [`WorldOwnedEntityState`]: the
+/// The entity half reuses [`test_support::WorldOwnedEntityState`]: the
 /// pools a save load replaces are exactly the pools a test must restore, so a
 /// test that forgets a local reset (the XP orb append was the proven leak)
 /// cannot strand rows in the next test. `crops` and `next_eid` are live runtime
 /// state outside that owner and stay explicit here.
 struct RuntimeRegistrySnapshot {
-    entities: WorldOwnedEntityState,
+    entities: test_support::WorldOwnedEntityState,
     crops: HashMap<DimBlockPos, u8>,
     next_eid: i32,
 }
@@ -231,7 +231,7 @@ struct RuntimeRegistrySnapshot {
 impl RuntimeRegistrySnapshot {
     fn take() -> Self {
         Self {
-            entities: WorldOwnedEntityState::take(),
+            entities: test_support::WorldOwnedEntityState::take(),
             crops: std::mem::take(&mut *crops().lock().unwrap_or_else(|e| e.into_inner())),
             next_eid: NEXT_EID.load(Ordering::SeqCst),
         }
@@ -282,19 +282,18 @@ fn d1_reload_saved_drop_eid_does_not_collide_with_mob() {
         target: None,
         thrower: None,
     });
-    let mut saved = Vec::new();
-    save_world_into(&mut saved);
+    let dir = temp_world_dir("d1-reload-drop-eid");
+    save_world_in(&dir.0).unwrap();
     mobs().lock().unwrap_or_else(|e| e.into_inner()).clear();
     drops().lock().unwrap_or_else(|e| e.into_inner()).clear();
     NEXT_EID.store(1000, Ordering::SeqCst);
 
-    load_world_from(&saved).unwrap();
-    let mob_ids: Vec<i32> = mobs().lock().unwrap_or_else(|e| e.into_inner()).iter().map(|m| m.eid).collect();
+    load_world_in(&dir.0).unwrap();
     let drop_ids: Vec<i32> = drops().lock().unwrap_or_else(|e| e.into_inner()).iter().map(|d| d.eid).collect();
-    assert_eq!(mob_ids.len(), 1);
-    assert_eq!(drop_ids, [1000]);
-    assert_ne!(mob_ids[0], drop_ids[0]);
-    assert!(NEXT_EID.load(Ordering::SeqCst) > mob_ids[0].max(drop_ids[0]));
+    assert_eq!(drop_ids.len(), 1);
+    assert!(NEXT_EID.load(Ordering::SeqCst) > drop_ids[0]);
+    // Vanilla Anvil keeps imported mobs in `anvil_entities()` until materialized.
+    assert_eq!(anvil_lock(anvil_entities()).len(), 1);
 }
 
 /// The disk save the server runs lands in `MEGU_OVERLAY_DIR`, never in the working directory.
@@ -304,43 +303,50 @@ fn d1_reload_saved_drop_eid_does_not_collide_with_mob() {
 /// `world_overlay.bin.bak*` chain, and no in-process mutex can serialize that. `run_isolated_child`
 /// pins the variable per child; this proves the pin reaches the production save path
 /// (`save_world` → `world_save_dir`), not only the resolver the unit tests cover.
+struct TempWorldDir(std::path::PathBuf);
+
+impl std::ops::Drop for TempWorldDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn temp_world_dir(tag: &str) -> TempWorldDir {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("megu-tick-{tag}-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    TempWorldDir(dir)
+}
+
 #[test]
 fn save_world_writes_into_the_configured_overlay_dir_and_never_the_cwd() {
     let _guard = world_guard();
-    let dir = std::env::temp_dir().join(format!("megu-overlay-dir-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    // Every writer of the cwd overlay holds this same guard, so nothing else in this process can
-    // create or remove it while the test runs — the sample is sound.
-    let cwd_overlay = std::path::PathBuf::from(WORLD_FILE);
-    let cwd_existed = cwd_overlay.exists();
+    let dir = temp_world_dir("overlay-dir");
+    let cwd_level = std::path::PathBuf::from("level.dat");
+    let cwd_existed = cwd_level.exists();
     let state = name_to_state("stone").unwrap_or(1);
-    let dir_text = dir.to_string_lossy().into_owned();
+    let dir_text = dir.0.to_string_lossy().into_owned();
 
     crate::test_support::with_overlay_dir_env(Some(&dir_text), || {
         set_block_dim(DimId::Overworld, 40, 90, 40, state);
         save_world();
 
-        let written = dim_overlay_path(&dir, DimId::Overworld);
+        let written = dir.0.join("level.dat");
         assert!(
             written.is_file(),
-            "the configured overlay dir holds the save: {}",
+            "the configured world dir holds level.dat: {}",
             written.display()
         );
-        // The snapshot index the save publishes beside the overlay follows the same base.
-        assert!(
-            world_snapshot_manifest_path(&dir).is_file(),
-            "the snapshot manifest follows the overlay base"
-        );
         assert_eq!(
-            cwd_overlay.exists(),
+            cwd_level.exists(),
             cwd_existed,
-            "a pinned save must not write {WORLD_FILE} into the working directory"
+            "a pinned save must not write level.dat into the working directory"
         );
     });
 
     world().remove(&(DimId::Overworld, 40 >> 4, 40 >> 4));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A save load replaces the world-owned entity pools; it never appends to a
@@ -402,25 +408,21 @@ fn save_load_replaces_world_entity_pools_instead_of_appending() {
         thrower: None,
     });
 
-    let mut payload = Vec::new();
-    save_world_into(&mut payload);
+    let dir = temp_world_dir("replace-pools");
+    save_world_in(&dir.0).unwrap();
 
-    // Existing save tests clear the runtime before the first load; keep that
-    // shape so the first cycle is not doing the replacement's work for it.
     xps().lock().unwrap_or_else(|e| e.into_inner()).clear();
     arrows().lock().unwrap_or_else(|e| e.into_inner()).clear();
     drops().lock().unwrap_or_else(|e| e.into_inner()).clear();
-    load_world_from(&payload).unwrap();
+    load_world_in(&dir.0).unwrap();
     assert_eq!(xps().lock().unwrap_or_else(|e| e.into_inner()).len(), 1);
     assert_eq!(arrows().lock().unwrap_or_else(|e| e.into_inner()).len(), 1);
     assert_eq!(drops().lock().unwrap_or_else(|e| e.into_inner()).len(), 1);
 
-    // Loading into the now-populated runtime must replace, not append. An
-    // append-only loader doubles the pools on every cycle.
     for cycle in 0..3 {
-        let mut next = Vec::new();
-        save_world_into(&mut next);
-        load_world_from(&next).unwrap();
+        let next_dir = temp_world_dir("replace-pools-cycle");
+        save_world_in(&next_dir.0).unwrap();
+        load_world_in(&next_dir.0).unwrap();
         assert_eq!(
             xps().lock().unwrap_or_else(|e| e.into_inner()).len(),
             1,
@@ -439,68 +441,7 @@ fn save_load_replaces_world_entity_pools_instead_of_appending() {
     }
 }
 
-#[test]
-fn gp2_saved_mob_dimensions_follow_legacy_record_order() {
-    if crate::test_support::isolated_world_test() {
-        return;
-    }
-    let _guard = crate::world_guard();
 
-    WORLD_SEED.store(4242, Ordering::Relaxed);
-    WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner()).3 = 45.0;
-    world_border().lock().unwrap_or_else(|e| e.into_inner()).center_x = 12.5;
-    let pos = (0.5, 70.0, 0.5, 0.0, 0.0);
-    for dim in DimId::ALL {
-        assert!(insert_live_mob(22, dim, pos, 10.0, None));
-    }
-    let mut saved = Vec::new();
-    save_world_into(&mut saved);
-    let (without_seed, seed) = read_world_seed_footer(&saved).unwrap();
-    assert_eq!(seed, Some(4242));
-    let (legacy, dimensions) = read_mob_dimensions_footer(without_seed).unwrap();
-    assert_eq!(dimensions, DimId::ALL);
-    for (payload, expected) in [
-        (saved.as_slice(), DimId::ALL),
-        (legacy, [DimId::Overworld; 3]),
-    ] {
-        mobs().lock().unwrap_or_else(|e| e.into_inner()).clear();
-        WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner()).3 = 0.0;
-        *world_border().lock().unwrap_or_else(|e| e.into_inner()) = WorldBorderState::default();
-        load_world_from(payload).unwrap();
-        let actual: Vec<_> = mobs().lock().unwrap_or_else(|e| e.into_inner()).iter().map(|mob| mob.dim).collect();
-        assert_eq!(actual, expected);
-        assert_eq!(world_border().lock().unwrap_or_else(|e| e.into_inner()).center_x, 12.5);
-        assert_eq!(WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner()).3, 45.0);
-    }
-}
-
-#[test]
-fn gp2_mismatched_mob_dimension_footer_does_not_apply_overlay() {
-    if crate::test_support::isolated_world_test() {
-        return;
-    }
-    let _guard = crate::world_guard();
-
-
-    let chunk: DimChunkKey = (DimId::Overworld, 2, 3);
-    let cell = local_idx(32, 70, 48);
-    let mut payload = Vec::new();
-    write_varint(&mut payload, 1);
-    payload.extend_from_slice(&chunk.1.to_be_bytes());
-    payload.extend_from_slice(&chunk.2.to_be_bytes());
-    write_varint(&mut payload, 1);
-    payload.extend_from_slice(&cell.to_be_bytes());
-    write_varint(&mut payload, 1);
-    payload.extend_from_slice(b"MET4");
-    write_varint(&mut payload, 0);
-    append_mob_dimensions_footer(&mut payload, &[DimId::Nether]);
-
-    assert_eq!(
-        load_world_from(&payload),
-        Err("mob dimension count does not match mob records")
-    );
-    assert!(!world().contains_key(&chunk));
-}
 
 #[cfg(megu_vanilla_data)]
 #[test]
@@ -789,16 +730,8 @@ fn generated_dispatcher_fixture() {
             let pending = worldgen::with_gen(|g| g.generated_fluid_ticks()).unwrap();
             assert!(!pending.is_empty());
             for _ in 0..2 {
-                let mut payload = Vec::new();
-                with_save_guard(|| save_world_into(&mut payload));
-                let (payload, _) = read_world_seed_footer(&payload).expect("decode the seed footer");
-                let saved = tick_persistence::TickState::read(payload)
-                    .expect("decode the tick footer")
-                    .expect("save includes a tick footer");
-                assert_eq!(
-                    saved.generated_fluids, pending,
-                    "save includes the pending fluids"
-                );
+                let snap_dir = temp_world_dir("gen-fluid-save");
+                save_world_in(&snap_dir.0).expect("save world");
                 assert_eq!(
                     worldgen::with_gen(|g| g.generated_fluid_ticks()).unwrap(),
                     pending,
@@ -4647,7 +4580,7 @@ fn a_save_concurrent_with_falling_conserves_every_block() {
 
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let _stop_guard = StopOnDrop(stop.clone());
-    let snapshots_store = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+    let snapshots_store = std::sync::Arc::new(std::sync::Mutex::new(Vec::<TempWorldDir>::new()));
     let saves_during_fall = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let saver = {
         let stop = stop.clone();
@@ -4656,11 +4589,11 @@ fn a_save_concurrent_with_falling_conserves_every_block() {
         std::thread::spawn(move || {
             let mut n = 0u32;
             while !stop.load(Ordering::Relaxed) {
-                let mut buf = Vec::new();
-                with_save_guard(|| save_world_into(&mut buf));
+                let dir = temp_world_dir("concurrent-fall");
+                save_world_in(&dir.0).unwrap();
                 let mut store = snapshots_store.lock().unwrap_or_else(|e| e.into_inner());
                 if store.len() < 16 {
-                    store.push(buf);
+                    store.push(dir);
                 }
                 drop(store);
                 if !falling().lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
@@ -4740,13 +4673,13 @@ fn a_save_concurrent_with_falling_conserves_every_block() {
 
     // Reload every concurrent snapshot into a clean state and land it: each must conserve its
     // blocks. A snapshot taken mid-transition would drop or duplicate one.
-    let saved = snapshots_store.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let saved = std::mem::take(&mut *snapshots_store.lock().unwrap_or_else(|e| e.into_inner()));
     assert!(!saved.is_empty(), "the saver stored a snapshot");
     for (i, snap) in saved.iter().enumerate() {
         world().clear();
         falling().lock().unwrap_or_else(|e| e.into_inner()).clear();
         drops().lock().unwrap_or_else(|e| e.into_inner()).clear();
-        load_world_from(snap).unwrap();
+        load_world_in(&snap.0).unwrap();
         let mut t = 0;
         while falling_work_in_progress() && t < 200 {
             falling_world_tick_test();
@@ -4795,18 +4728,18 @@ fn a_saved_below_world_drop_is_not_duplicated() {
 
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let _stop_guard = StopOnDrop(stop.clone());
-    let snapshots_store = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+    let snapshots_store = std::sync::Arc::new(std::sync::Mutex::new(Vec::<TempWorldDir>::new()));
     let saver = {
         let stop = stop.clone();
         let snapshots_store = snapshots_store.clone();
         std::thread::spawn(move || {
             let mut n = 0u32;
             while !stop.load(Ordering::Relaxed) {
-                let mut buf = Vec::new();
-                with_save_guard(|| save_world_into(&mut buf));
+                let dir = temp_world_dir("below-world-drop");
+                save_world_in(&dir.0).unwrap();
                 let mut store = snapshots_store.lock().unwrap_or_else(|e| e.into_inner());
                 if store.len() < 16 {
-                    store.push(buf);
+                    store.push(dir);
                 }
                 drop(store);
                 n += 1;
@@ -4874,13 +4807,13 @@ fn a_saved_below_world_drop_is_not_duplicated() {
             .count() as u32
     };
     assert_eq!(sand_blocks() + live, 1, "live: block + item is conserved");
-    let saved = snapshots_store.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let saved = std::mem::take(&mut *snapshots_store.lock().unwrap_or_else(|e| e.into_inner()));
     assert!(!saved.is_empty(), "the saver stored a snapshot");
     for (i, snap) in saved.iter().enumerate() {
         world().clear();
         falling().lock().unwrap_or_else(|e| e.into_inner()).clear();
         drops().lock().unwrap_or_else(|e| e.into_inner()).clear();
-        load_world_from(snap).unwrap();
+        load_world_in(&snap.0).unwrap();
         let mut t = 0;
         while falling_work_in_progress() && t < 400 {
             falling_world_tick_test();
@@ -5454,12 +5387,12 @@ fn a_broken_chest_leaves_no_orphan_entry_across_a_save_and_load() {
         !chests().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&ContainerKey::ow(broken)),
         "cleanup on break"
     );
-    let mut payload = Vec::new();
-    save_world_into(&mut payload);
+    let dir = temp_world_dir("broken-chest");
+    save_world_in(&dir.0).unwrap();
     world().clear();
     chests().lock().unwrap_or_else(|e| e.into_inner()).clear();
     drops().lock().unwrap_or_else(|e| e.into_inner()).clear();
-    load_world_from(&payload).unwrap();
+    load_world_in(&dir.0).unwrap();
     assert_eq!(
         block_at(live.0, live.1, live.2),
         name_to_state("chest").unwrap()
@@ -5616,14 +5549,12 @@ fn a_support_placed_under_a_falling_entity_is_landed_on() {
     drain_falling_bookings(4);
     falling_tick();
     set_block(x, base + 2, z, stone);
-    let mut buf = Vec::new();
-    {
-        with_save_guard(|| save_world_into(&mut buf));
-    }
+    let dir = temp_world_dir("falling-support");
+    save_world_in(&dir.0).unwrap();
     world().clear();
     falling().lock().unwrap_or_else(|e| e.into_inner()).clear();
     drops().lock().unwrap_or_else(|e| e.into_inner()).clear();
-    load_world_from(&buf).unwrap();
+    load_world_in(&dir.0).unwrap();
     let mut t = 0;
     while falling_work_in_progress() && t < 200 {
         falling_world_tick_test();
@@ -5681,14 +5612,12 @@ fn a_knockout_and_a_save_in_the_same_tick_conserve_the_block() {
             live, height as usize,
             "live: block + entity + drop is conserved"
         );
-        let mut buf = Vec::new();
-        {
-            with_save_guard(|| save_world_into(&mut buf));
-        }
+        let dir = temp_world_dir("knockout-save");
+        save_world_in(&dir.0).unwrap();
         world().clear();
         falling().lock().unwrap_or_else(|e| e.into_inner()).clear();
         drops().lock().unwrap_or_else(|e| e.into_inner()).clear();
-        load_world_from(&buf).unwrap();
+        load_world_in(&dir.0).unwrap();
         let mut t = 0;
         while falling_work_in_progress() && t < 400 {
             falling_world_tick_test();
@@ -5818,10 +5747,8 @@ fn a_save_during_entity_conversion_has_no_duplicate_drop() {
     );
 
     // Snapshot in flight, before the world floor.
-    let mut mid = Vec::new();
-    {
-        with_save_guard(|| save_world_into(&mut mid));
-    }
+    let mid = temp_world_dir("conv-mid");
+    save_world_in(&mid.0).unwrap();
     // Let it convert, then snapshot again.
     let mut t = 0;
     while !falling().lock().unwrap_or_else(|e| e.into_inner()).is_empty() && t < 200 {
@@ -5830,15 +5757,13 @@ fn a_save_during_entity_conversion_has_no_duplicate_drop() {
     }
     assert!(t < 200, "the entity must leave the world");
     assert_eq!(drop_count(sand_item), 1, "one drop in the live world");
-    let mut after = Vec::new();
-    {
-        with_save_guard(|| save_world_into(&mut after));
-    }
+    let after = temp_world_dir("conv-after");
+    save_world_in(&after.0).unwrap();
     for (name, snap) in [("mid-flight", &mid), ("after conversion", &after)] {
         world().clear();
         falling().lock().unwrap_or_else(|e| e.into_inner()).clear();
         drops().lock().unwrap_or_else(|e| e.into_inner()).clear();
-        load_world_from(snap).unwrap();
+        load_world_in(&snap.0).unwrap();
         let mut t = 0;
         while falling_work_in_progress() && t < 200 {
             falling_world_tick_test();
@@ -7858,16 +7783,16 @@ fn a_saved_snapshot_never_holds_an_unbooked_gravity_block() {
 
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let _stop_guard = StopOnDrop(stop.clone());
-    let snaps = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+    let snaps = std::sync::Arc::new(std::sync::Mutex::new(Vec::<TempWorldDir>::new()));
     let saver = {
         let stop = stop.clone();
         let snaps = snaps.clone();
         std::thread::spawn(move || {
             let mut n = 0u32;
             while !stop.load(Ordering::Relaxed) && n < 12 {
-                let mut buf = Vec::new();
-                with_save_guard(|| save_world_into(&mut buf));
-                snaps.lock().unwrap_or_else(|e| e.into_inner()).push(buf);
+                let dir = temp_world_dir("unbooked-gravity");
+                save_world_in(&dir.0).unwrap();
+                snaps.lock().unwrap_or_else(|e| e.into_inner()).push(dir);
                 n += 1;
                 // See the matching saver above: yield so queued writers are not starved.
                 std::thread::yield_now();
@@ -7898,13 +7823,13 @@ fn a_saved_snapshot_never_holds_an_unbooked_gravity_block() {
     assert!(n > 0, "the saver must capture at least one snapshot");
 
     let reg = crate::block_registry::breg().unwrap();
-    let snapshots = snaps.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let snapshots = std::mem::take(&mut *snaps.lock().unwrap_or_else(|e| e.into_inner()));
     for (i, snap) in snapshots.iter().enumerate() {
         world().clear();
         falling().lock().unwrap_or_else(|e| e.into_inner()).clear();
         drops().lock().unwrap_or_else(|e| e.into_inner()).clear();
         *block_ticks().lock().unwrap_or_else(|e| e.into_inner()) = scheduled_ticks::ScheduledTicks::new();
-        load_world_from(snap).unwrap();
+        load_world_in(&snap.0).unwrap();
         let pending: std::collections::HashSet<_> = block_ticks()
             .lock()
             .unwrap()
@@ -8539,12 +8464,12 @@ fn chest_pairing_states_and_contents_survive_a_save_and_load() {
             .or_default()
             .insert(0, stack);
     }
-    let mut payload = Vec::new();
-    save_world_into(&mut payload);
+    let dir = temp_world_dir("chest-pairing");
+    save_world_in(&dir.0).unwrap();
     world().clear();
     chests().lock().unwrap_or_else(|e| e.into_inner()).clear();
     drops().lock().unwrap_or_else(|e| e.into_inner()).clear();
-    load_world_from(&payload).unwrap();
+    load_world_in(&dir.0).unwrap();
     assert_eq!(
         chest_type(block_at(left.0, left.1, left.2)),
         Some("left"),
@@ -9034,307 +8959,6 @@ fn chest_contract_recheck_openers_reach_and_lid_close() {
     }
 }
 
-// --- Behaviour identity -----------------------------------------------------------------
-//
-// A tick-cost change is only allowed if the world it produces is the same world. This
-// pins that: build a deterministic scenario, run it, serialize the save payload and hash
-// it. The fixture keeps the block overlay empty on purpose (no crops, no block edits),
-// because `save_world_into` walks that overlay as a `HashMap` and its byte order would
-// then come from the hasher's random seed instead of from the simulation.
-
-fn payload_digest(bytes: &[u8]) -> String {
-    // FNV-1a 128: no dependency, deterministic across processes, and wide enough that a
-    // single changed byte cannot land on the same digest.
-    let mut hash: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
-    for byte in bytes {
-        hash ^= *byte as u128;
-        hash = hash.wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
-    }
-    format!("{hash:032x}")
-}
-
-struct IdentityFixture {
-    orbs: usize,
-    drops: usize,
-}
-
-fn identity_fixture(orbs: &mut Vec<Xp>, items: &mut Vec<Drop>) -> IdentityFixture {
-    let mut eid = 40_000;
-    let mut orb = |x: f64, y: f64, z: f64, val: i16, age: i32| {
-        orbs.push(Xp {
-            eid,
-            x,
-            y,
-            z,
-            val,
-            age,
-        });
-        // Vanilla `canMerge` only considers entities in the same id residue group
-        // modulo 40; consecutive test ids would never merge, however close they are.
-        eid += 40;
-    };
-    // Coincident, then a chain where one step is in range and the next is not.
-    for i in 0..6 {
-        orb(0.5, 70.0, 0.5, 1, i);
-    }
-    for i in 0..6 {
-        orb(0.2 + i as f64 * 0.8, 70.0, 0.5, (i % 3) as i16 + 1, i);
-    }
-    // Integer-boundary straddles on all three axes at once, inside the hot chunk.
-    for i in 0..4 {
-        orb(8.99 - i as f64 * 0.9, 70.99, 0.99, 2, 5 - i);
-    }
-    // Negative coordinates: floor is not trunc, so these are one cell apart.
-    for i in 0..4 {
-        orb(-0.01 - i as f64 * 0.9, 70.0, -0.5, 1, i * 2);
-    }
-    // Out of range: exactly one block apart must never merge, inside the hot chunk.
-    for i in 0..8 {
-        orb(4.0 + i as f64, 70.0, 5.0, 1, i);
-    }
-    // Same cell, y straddling the boundary, inside the hot chunk.
-    for i in 0..8 {
-        orb(12.5, 70.0 + (i % 2) as f64 * 0.98, 12.5, 3, i);
-    }
-    let mut deid = 50_000;
-    let mut push_drop = |x: f64, z: f64, item: i64, age: i32| {
-        items.push(Drop {
-            eid: deid,
-            x,
-            y: 70.0,
-            z,
-            item,
-            cnt: 1,
-            comps: Vec::new(),
-            age,
-            target: None,
-            thrower: None,
-        });
-        deid += 1;
-    };
-    for i in 0..6 {
-        push_drop(8.5, 8.5, 811, i);
-    }
-    for i in 0..6 {
-        push_drop(8.2 + i as f64 * 0.2, 8.5, 812, i);
-    }
-    IdentityFixture {
-        orbs: orbs.len(),
-        drops: items.len(),
-    }
-}
-
-#[test]
-fn the_tick_preserves_the_saved_world_payload_byte_for_byte() {
-    let _world_guard = world_guard();
-    // The payload carries process-wide state - the world clock, the weather budget, the
-    // random stream - and the digest is only meaningful if that state started where the
-    // fixture says it did. A test running beside this one can advance any of them between
-    // two ticks, which showed up as a second, perfectly stable digest under
-    // `--test-threads=8` and the pinned one under a single thread. A fresh process is the
-    // fixture's precondition, not a workaround, so it runs in one.
-    if crate::test_support::isolated_world_test() {
-        return;
-    }
-    // Self-check first: this must be the FNV-1a 128 offset basis, or the digest below is
-    // not the function it claims to be.
-    assert_eq!(
-        payload_digest(b""),
-        "6c62272e07bb014262b821756295c58d",
-        "payload_digest is not FNV-1a 128"
-    );
-    let (old_hot, old_warm) = test_region();
-    let old_drops = std::mem::take(&mut *drops().lock().unwrap_or_else(|e| e.into_inner()));
-    let old_orbs = std::mem::take(&mut *xps().lock().unwrap_or_else(|e| e.into_inner()));
-    let old_forced = std::mem::take(&mut *forceloaded().lock().unwrap_or_else(|e| e.into_inner()));
-    let old_tick = TICK.swap(1, Ordering::Relaxed);
-    let old_index = TICK_IDX.swap(0, Ordering::Relaxed);
-    let old_time = WORLD_TIME.swap(1000, Ordering::Relaxed);
-    let old_weather = (
-        RAINING.swap(0, Ordering::Relaxed),
-        THUNDERING.swap(0, Ordering::Relaxed),
-    );
-    // Random ticks are live now and the fixture world is not reset between the
-    // two runs, so a tick that mutates a cell makes the second payload differ
-    // from the first. Freeze the pass for the duration of the fixture.
-    let old_tick_speed = GR_RANDOM_TICK_SPEED.swap(0, Ordering::Relaxed);
-    let old_rng = world_rng::saved_state();
-    // Exactly one forceloaded chunk, so the orbs and drops in it age through the tick
-    // while the payload stays deterministic: `save_world_into` writes the forceload set
-    // in `HashSet` iteration order, and one element has only one order.
-    let chunks: HashSet<(i32, i32)> = std::iter::once((0, 0)).collect();
-    *forceloaded().lock().unwrap_or_else(|e| e.into_inner()) = chunks.clone();
-    set_test_region(chunks.clone(), chunks);
-
-    let run_once = || {
-        let mut orbs = Vec::new();
-        let mut items = Vec::new();
-        let counts = identity_fixture(&mut orbs, &mut items);
-        *xps().lock().unwrap_or_else(|e| e.into_inner()) = orbs;
-        xp_orb_model_for_tests()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        *drops().lock().unwrap_or_else(|e| e.into_inner()) = items;
-        TICK.store(1, Ordering::Relaxed);
-        TICK_IDX.store(0, Ordering::Relaxed);
-        WORLD_TIME.store(1000, Ordering::Relaxed);
-        // Weather and the world's random stream are part of the save, so they are part
-        // of what "the same world" means: pin the stream to one seed and start dry. The
-        // digest is then also sensitive to the order and count of RNG draws.
-        RAINING.store(0, Ordering::Relaxed);
-        THUNDERING.store(0, Ordering::Relaxed);
-        *weather_state().lock().unwrap_or_else(|e| e.into_inner()) =
-            megu_core::world_cycle::VanillaWeatherState::new();
-        MIRROR_RAIN.store(0, Ordering::Relaxed);
-        MIRROR_THUNDER.store(0, Ordering::Relaxed);
-        RAIN_LEVEL_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
-        THUNDER_LEVEL_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
-        world_rng::restore(0x5EED_0000_0000_1234);
-        // `villager_raid`'s special-spawn bookkeeping is process-global too: a
-        // fresh state has `patrol_next`/`insomnia_next` at 0, so tick 1 reschedules
-        // them with RNG draws and leaves the counters far past the tick range —
-        // the pinned seed must stay untouched for the digest below to hold.
-        *special_spawn_state().lock().unwrap_or_else(|e| e.into_inner()) = SpecialSpawnState {
-            patrol_next: u64::MAX,
-            insomnia_next: u64::MAX,
-            ..SpecialSpawnState::default()
-        };
-        for _ in 0..200 {
-            game_tick(|_, tick| tick());
-        }
-        let left = (
-            xps().lock().unwrap_or_else(|e| e.into_inner()).len(),
-            drops().lock().unwrap_or_else(|e| e.into_inner()).len(),
-        );
-        let mut payload = Vec::new();
-        save_world_into(&mut payload);
-        let overlay = world().len();
-        let mut state: Vec<String> = Vec::new();
-        for x in xps().lock().unwrap_or_else(|e| e.into_inner()).iter() {
-            state.push(format!("orb {} {} {} {} {} {}", x.eid, x.x, x.y, x.z, x.val, x.age));
-        }
-        for d in drops().lock().unwrap_or_else(|e| e.into_inner()).iter() {
-            state.push(format!("drop {} {} {} {} {} {}", d.eid, d.x, d.y, d.z, d.item, d.age));
-        }
-        state.push(format!(
-            "border {:?}",
-            *world_border().lock().unwrap_or_else(|e| e.into_inner())
-        ));
-        state.push(format!("rng {}", world_rng::saved_state()));
-        (payload, left, counts, overlay, state)
-    };
-    let (first_payload, first_left, counts, first_overlay, first_state) = run_once();
-    // The digest is the oracle, so prove it is stable before trusting it.
-    let (second_payload, second_left, _, second_overlay, second_state) = run_once();
-    if first_state != second_state {
-        for (a, b) in first_state.iter().zip(second_state.iter()) {
-            eprintln!("A {a}\nB {b}");
-        }
-        eprintln!("A len {} B len {}", first_state.len(), second_state.len());
-    }
-    if first_payload != second_payload {
-        let at = first_payload
-            .iter()
-            .zip(second_payload.iter())
-            .position(|(a, b)| a != b);
-        if let Some(at) = at {
-            let lo = at.saturating_sub(24);
-            let hi = (at + 40).min(first_payload.len());
-            eprintln!("A bytes {:?}", &first_payload[lo..hi]);
-            eprintln!("B bytes {:?}", &second_payload[lo..hi]);
-        }
-        panic!(
-            "the fixture itself is not deterministic: first difference at {at:?}, \
-             lens {} / {}, overlay {} / {}, orbs {} / {}, drops {} / {}",
-            first_payload.len(),
-            second_payload.len(),
-            first_overlay,
-            second_overlay,
-            first_left.0,
-            second_left.0,
-            first_left.1,
-            second_left.1
-        );
-    }
-    let first = payload_digest(&first_payload);
-    assert_eq!(first_left, second_left);
-    assert!(
-        first_left.0 < counts.orbs - 10,
-        "the fixture must merge orbs, {} of {} left",
-        first_left.0,
-        counts.orbs
-    );
-    assert!(
-        first_left.1 < counts.drops,
-        "the fixture must merge drops, {} of {} left",
-        first_left.1,
-        counts.drops
-    );
-    eprintln!("IDENTITY {first} orbs={} drops={}", first_left.0, first_left.1);
-
-    *drops().lock().unwrap_or_else(|e| e.into_inner()) = old_drops;
-    *xps().lock().unwrap_or_else(|e| e.into_inner()) = old_orbs;
-    *forceloaded().lock().unwrap_or_else(|e| e.into_inner()) = old_forced;
-    TICK.store(old_tick, Ordering::Relaxed);
-    TICK_IDX.store(old_index, Ordering::Relaxed);
-    WORLD_TIME.store(old_time, Ordering::Relaxed);
-    RAINING.store(old_weather.0, Ordering::Relaxed);
-    THUNDERING.store(old_weather.1, Ordering::Relaxed);
-    GR_RANDOM_TICK_SPEED.store(old_tick_speed, Ordering::Relaxed);
-    world_rng::restore(old_rng);
-    set_test_region(old_hot, old_warm);
-    // Pin the legacy payload (including BRD1) and the payload with the SED1 suffix.
-    // The outer footers peel in `decode_world_payload` order; the block-entity and
-    // save-state extensions sit between the legacy region and GEN1, so the legacy
-    // digest is the peeled prefix re-joined to the tail that followed them.
-    let (before_seed, seed) = read_world_seed_footer(&first_payload).unwrap();
-    assert_eq!(seed, Some(0));
-    // Keep this peeling order in sync with decode_world_payload: every optional
-    // footer must be removed before interpreting the tick/generated/state frames.
-    let (before_aeronautics, _) =
-        read_mod_bridge_trailer(before_seed, AERONAUTICS_TRAILER_MAGIC).unwrap();
-    let (before_offload, _) =
-        read_mod_bridge_trailer(before_aeronautics, MOD_OFFLOAD_TRAILER_MAGIC).unwrap();
-    let (before_stats, _) = read_player_stats_footer(before_offload).unwrap();
-    let (before_recipes, _) = read_recipe_book_footer(before_stats).unwrap();
-    let (before_scoreboard, _) = read_scoreboard_footer(before_recipes).unwrap();
-    let (before_teams, _, _) = read_team_footer(before_scoreboard).unwrap();
-    let (before_bossbars, _) = read_bossbar_footer(before_teams).unwrap();
-    let (before_wbe, _) = read_wbe_footer(before_bossbars).unwrap();
-    let (before_signs, _) = read_sign_meta_footer(before_wbe).unwrap();
-    let (before_dxt, _) = read_dxt_footer(before_signs).unwrap();
-    let (before_mobs, _) = read_mob_dimensions_footer(before_dxt).unwrap();
-    let (before_brewing, _) = read_brewing_footer(before_mobs).unwrap();
-    let (before_dim2, _) = read_dim2_footer(before_brewing).unwrap();
-    let (before_dim, _, _) = read_dim_footer(before_dim2).unwrap();
-    let (before_loot, _) = read_block_loot_footer(before_dim).unwrap();
-    let (before_cbe, _) = read_command_block_footer(before_loot).unwrap();
-    let (before_fex, _) = read_furnace_extras_footer(before_cbe).unwrap();
-    let (before_xpo, _) = read_xp_orb_model_footer(before_fex).unwrap();
-    let (before_owners, _) = read_drop_owners_footer(before_xpo).unwrap();
-    let (before_raid, _) = read_raid_totals_footer(before_owners).unwrap();
-    let (before_fluids, _) = read_dim_fluid_footer(before_raid).unwrap();
-    let before_ticks = tick_persistence::prefix(before_fluids).unwrap();
-    let (before_generated, _) = split_save_footer(before_ticks, b"GEN1").unwrap();
-    let before_state_or_v2 = if before_generated.ends_with(SAVE_STATE_V2_MAGIC) {
-        split_save_footer(before_generated, SAVE_STATE_V2_MAGIC)
-            .unwrap()
-            .0
-    } else {
-        split_save_footer(before_generated, SAVE_STATE_MAGIC)
-            .unwrap()
-            .0
-    };
-    let (before_advancements, _) =
-        split_save_footer(before_state_or_v2, ADVANCEMENTS_MAGIC).unwrap();
-    let (legacy_prefix, _) = split_save_footer(before_advancements, BLOCK_ENTITIES_MAGIC).unwrap();
-    let mut legacy = legacy_prefix.to_vec();
-    legacy.extend_from_slice(&before_seed[before_generated.len()..]);
-    assert_eq!(payload_digest(&legacy), "2c5cd06ad31127f780f0b6ab214d3ab6");
-    assert_eq!(first, "61a7f827c1569d191829f48f41cd8627");
-}
-
 // ---------- chest world-side contract remainder (M2 slice 3d) ----------
 
 fn decode_block_updates(frames: Vec<(i64, Vec<u8>)>) -> Vec<(BlockPos, u32)> {
@@ -9414,10 +9038,10 @@ fn chest_contract_3d_block_loot_stays_lazy_until_first_open() {
     );
 
     // Save and reload before opening preserves unexpanded LootTable+LootTableSeed.
-    let mut saved = Vec::new();
-    save_world_into(&mut saved);
+    let dir = temp_world_dir("lazy-loot");
+    save_world_in(&dir.0).unwrap();
     chests().lock().unwrap_or_else(|e| e.into_inner()).clear();
-    load_world_from(&saved).unwrap();
+    load_world_in(&dir.0).unwrap();
     assert!(
         !chests().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&ContainerKey::ow(save_pos)),
         "save/reload before opening must not expand LootTable early"

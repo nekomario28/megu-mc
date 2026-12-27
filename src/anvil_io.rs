@@ -2459,53 +2459,8 @@ fn apply_anvil_import(report: &AnvilImportReport) {
                 .extend(chunk.edits.iter().map(|(&k, &v)| (k, v)));
         }
     }
-    {
-        let mut entities = anvil_lock(anvil_block_entities());
-        let mut sign_map = anvil_lock(signs());
-        for chunk in &report.chunks {
-            for entity in &chunk.block_entities {
-                let (Some(x), Some(y), Some(z)) = (
-                    anvil_i32(entity, "x"),
-                    anvil_i32(entity, "y"),
-                    anvil_i32(entity, "z"),
-                ) else {
-                    continue;
-                };
-                entities.insert((chunk.dim, x, y, z), entity.clone());
-                if anvil_str(entity, "id")
-                    .is_some_and(|id| id.ends_with(":sign") || id.ends_with(":hanging_sign"))
-                {
-                    let front = anvil_sign_lines(entity.get("front_text"));
-                    if front.iter().any(|l| !l.is_empty()) {
-                        sign_map.insert((chunk.dim, x, y, z, 1), front);
-                    }
-                    let back = anvil_sign_lines(entity.get("back_text"));
-                    if back.iter().any(|l| !l.is_empty()) {
-                        sign_map.insert((chunk.dim, x, y, z, 0), back);
-                    }
-                }
-            }
-        }
-    }
-    // Signs are the one block entity the export pass rebuilds instead of copying, so
-    // their unmodeled keys are captured here — outside the store locks — and merged
-    // back when the chunk is written.
     for chunk in &report.chunks {
-        for entity in &chunk.block_entities {
-            if !anvil_str(entity, "id")
-                .is_some_and(|id| id.ends_with(":sign") || id.ends_with(":hanging_sign"))
-            {
-                continue;
-            }
-            let (Some(x), Some(y), Some(z)) = (
-                anvil_i32(entity, "x"),
-                anvil_i32(entity, "y"),
-                anvil_i32(entity, "z"),
-            ) else {
-                continue;
-            };
-            anvil_remember_block_entity_extras((chunk.dim, x, y, z), entity);
-        }
+        apply_chunk_block_entities(chunk.dim, &chunk.block_entities);
     }
     // `data/*.dat`: one lane per dimension, holding the strictly-validated envelopes
     // plus whatever the strict reader refused (kept verbatim, so the export pass
@@ -5523,9 +5478,7 @@ fn flush_single_chunk_to_anvil_dir_outcome(
     Ok(outcome)
 }
 
-#[cfg(test)]
-mod anvil_chunk_reload_testsupport {
-    use super::*;
+// ---------- block-entity re-hydration for Anvil world loads ----------
 
     /// A live brewing stand rebuilt from its vanilla `Items`/`BrewTime`/`Fuel`
     /// record: the menu keeps the raw stacks and the stand state is re-derived
@@ -5729,46 +5682,7 @@ mod anvil_chunk_reload_testsupport {
         );
     }
 
-    /// Re-hydrate one chunk from `dir`'s vanilla region file: the stored sections
-    /// become the live overlay (generated terrain included, which is what a flush
-    /// wrote) and the block entities return to the stores that own them via
-    /// `apply_chunk_block_entities`. `Ok(false)` when the region file or the chunk
-    /// record does not exist — a chunk that was never flushed is a miss, not an
-    /// error.
-    pub(super) fn reload_single_chunk_from_anvil_dir(
-        dir: &std::path::Path,
-        dim: DimId,
-        cx: i32,
-        cz: i32,
-    ) -> Result<bool, String> {
-        let Some(rel) = anvil_dim_region_dir(dim) else {
-            return Err(format!("dimension {dim:?} has no anvil region directory"));
-        };
-        let region_path =
-            dir.join(rel)
-                .join(format!("r.{}.{}.mca", cx.div_euclid(32), cz.div_euclid(32)));
-        if !region_path.is_file() {
-            return Ok(false);
-        }
-        let region = read_region_file(&region_path)?;
-        let Some(record) = region.chunks.get(&(cx, cz)) else {
-            return Ok(false);
-        };
-        let chunk = anvil_chunk_from_nbt(&record.nbt, (cx, cz))?;
-        anvil_remember_chunk(dim, &chunk, &record.nbt);
-        let edits = anvil_chunk_edits(&chunk, dim);
-        let mut w = world().write(&(dim, cx, cz));
-        if edits.is_empty() {
-            w.remove(&(dim, cx, cz));
-        } else {
-            w.insert((dim, cx, cz), edits);
-        }
-        drop(w);
-        apply_chunk_block_entities(dim, &chunk.block_entities);
-        Ok(true)
-    }
 
-}
 
 #[cfg(test)]
 mod anvil_io_transaction_tests {
@@ -10410,12 +10324,13 @@ mod a1_p0_level_dat_world_settings_tests {
         let report = import_anvil_world(&source).expect("import reads level.dat");
         apply_anvil_import(&report);
 
-        let mut payload = Vec::new();
-        save_world_into(&mut payload);
+        let native_dir = tmp_dir("native-roundtrip");
+        save_world_in(&native_dir).expect("native save writes");
         // A restart starts from the new-world defaults; only the record can
         // bring the imported settings back.
         fixture.store(false, false, true);
-        load_world_from(&payload).expect("native save loads");
+        load_world_in(&native_dir).expect("native save loads");
+        let _ = std::fs::remove_dir_all(&native_dir);
         assert!(HARDCORE.load(Ordering::Relaxed));
         assert_eq!(DIFFICULTY_LOCKED.load(Ordering::Relaxed), 1);
         assert!(!ALLOW_COMMANDS.load(Ordering::Relaxed));

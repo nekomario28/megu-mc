@@ -104,6 +104,7 @@ impl MainHand {
 /// Vanilla `ClientInformation` (`aqh`), field for field and in the packet's
 /// order: `language, viewDistance, chatVisibility, chatColors,
 /// modelCustomisation, mainHand, textFilteringEnabled, allowsListing`.
+#[allow(dead_code)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ClientInformation {
     /// `options.language` — `en_us`, `ja_jp`, ...
@@ -272,29 +273,9 @@ mod client_information_support {
 /// `ClientInformation.language`. Vanilla keeps it for locale-dependent server
 /// output; Megu has no server-side message catalogue yet, so the accessor is
 /// the seam that lane will read rather than a second copy of the field.
-///
-/// The silencer stays here rather than becoming a `#[cfg(test)]` gate: the
-/// accessor is what reads `ClientInformation.locale`, so gating it would leave
-/// the decoded field unread in a plain build and trade one warning for another.
-#[allow(dead_code)]
-pub(crate) fn player_locale(me: &Client) -> String {
-    player_client_information(me).locale
-}
-
 /// `ServerPlayer.getChatVisibility()` (`E()`).
 pub(crate) fn player_chat_visibility(me: &Client) -> ChatVisibility {
     player_client_information(me).chat_visibility
-}
-
-/// `ServerPlayer.canChatInColor()` (`D()`). The relay that strips section-sign
-/// styling on the way out owns the consumer (`src/play_protocol.rs`
-/// `live_chat_relay`, another lane's file); this accessor is the read side.
-///
-/// Like [`player_locale`], the silencer cannot become a `#[cfg(test)]` gate
-/// without leaving `ClientInformation.chat_colors` unread in a plain build.
-#[allow(dead_code)]
-pub(crate) fn player_chat_colors(me: &Client) -> bool {
-    player_client_information(me).chat_colors
 }
 
 /// Which clientbound chat lane a message belongs to.
@@ -839,6 +820,14 @@ mod set_clientinfo_1_tests {
         // A body shorter than the record.
         let full = information_body("en_us", 8, 0, true, 0x7f, 1, false, true);
         assert!(decode_client_information(&full[..full.len() - 1]).is_none());
+    }
+
+    fn player_locale(me: &Client) -> String {
+        player_client_information(me).locale
+    }
+
+    fn player_chat_colors(me: &Client) -> bool {
+        player_client_information(me).chat_colors
     }
 
     #[test]

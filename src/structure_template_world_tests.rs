@@ -203,10 +203,16 @@ let _guard = crate::world_guard();
         "the live store holds what the template staged"
     );
     // Save and reload: the contents must come back, not just the block.
-    let mut buffer = Vec::new();
-    crate::save_world_into(&mut buffer);
+    let dir = std::env::temp_dir().join(format!(
+        "megu-structure-template-anvil-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    crate::save_world_in(&dir).unwrap();
     crate::chests().lock().unwrap_or_else(|e| e.into_inner()).clear();
-    crate::load_world_from(&buffer).unwrap();
+    crate::load_world_in(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(
         crate::chests().lock().unwrap_or_else(|e| e.into_inner()).get(&crate::ContainerKey::ow((2, 70, 2))).cloned(),
         Some([(0i16, (redstone, 3u8, Vec::new()))].into_iter().collect()),

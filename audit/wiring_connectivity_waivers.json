@@ -3,33 +3,6 @@
   "comment": "Currently-known unwired subsystems tolerated by tools/wiring_connectivity_audit.py. Every entry is a real 'implemented but never wired into live runtime' gap found at baseline; the audit FAILS on any NEW unwired tick/bridge/channel/save-tag/entrypoint. A landing wire makes its entry stale (warn by default, hard-fail under --fail-on-stale) — prune, never add silently. fn/bridge entries match on check+symbol+file; channel entries match on check+symbol (sites are documentation).",
   "waivers": [
     {
-      "check": "asymmetric_save_tag",
-      "symbol": "FAL1",
-      "file": "src/save_v2.rs",
-      "line": 5072,
-      "reason": "Legacy falling-block section tag decoded for backward compatibility; superseded by FAL2 writes — intentionally read-only.",
-      "lane": "SAVE-LEGACY",
-      "date": "2026-11-24"
-    },
-    {
-      "check": "asymmetric_save_tag",
-      "symbol": "MET2",
-      "file": "src/save_v2.rs",
-      "line": 4244,
-      "reason": "Legacy metadata section tag accepted on read for old saves; only MET4 is written — intentionally decode-only.",
-      "lane": "SAVE-LEGACY",
-      "date": "2026-11-24"
-    },
-    {
-      "check": "asymmetric_save_tag",
-      "symbol": "MET3",
-      "file": "src/save_v2.rs",
-      "line": 4244,
-      "reason": "Legacy metadata section tag accepted on read for old saves; only MET4 is written — intentionally decode-only.",
-      "lane": "SAVE-LEGACY",
-      "date": "2026-11-24"
-    },
-    {
       "check": "dead_server_config_field",
       "symbol": "ServerProperties.bool",
       "file": "server-files/src/properties.rs",
@@ -82,24 +55,6 @@
       "reason": "TOML persistence twin of UiSettings.qol.show_support_links; retained for settings-file backward compatibility after the title-screen link row was removed (pinned by title_link_row_removed_about_keeps_all_links).",
       "lane": "CLIENT-UI-QOL",
       "date": "2026-12-06"
-    },
-    {
-      "check": "asymmetric_save_tag",
-      "symbol": "SVP1",
-      "file": "src/save_v2.rs",
-      "line": 949,
-      "reason": "Legacy v1 state footer retained read-only for backward-compatible loading of older saves; new writes emit SVP2.",
-      "lane": "ALPHA5-SAVE-COMPAT",
-      "date": "2026-11-26"
-    },
-    {
-      "check": "asymmetric_save_tag",
-      "symbol": "SVX1",
-      "file": "src/save_v2.rs",
-      "line": 950,
-      "reason": "Legacy v1 entity/rules footer retained read-only for backward-compatible loading of older saves; new writes emit SVX2/SVX3.",
-      "lane": "ALPHA5-SAVE-COMPAT",
-      "date": "2026-11-26"
     }
   ]
 }

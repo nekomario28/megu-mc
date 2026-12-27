@@ -7159,9 +7159,6 @@ fn furnace_xp_used() -> &'static LockedMap<DimBlockPos, Vec<(u64, u32, f32)>> {
 /// One furnace `RecipesUsed` entry: `(recipe key, times smelted, xp per item)`.
 type FurnaceLedgerEntry = (u64, u32, f32);
 
-/// `(pos, cook_total, xp, ledger)` — the furnace state the binary record omits.
-type FurnaceExtras = (DimBlockPos, i32, f32, Vec<FurnaceLedgerEntry>);
-
 /// The smelt ledger one furnace position banks — `(recipe key, times smelted,
 /// xp per item)` — for persistence paths that carry it beside the furnace.
 pub(crate) fn furnace_xp_ledger(pos: DimBlockPos) -> Vec<FurnaceLedgerEntry> {
@@ -7171,22 +7168,6 @@ pub(crate) fn furnace_xp_ledger(pos: DimBlockPos) -> Vec<FurnaceLedgerEntry> {
         .get(&pos)
         .cloned()
         .unwrap_or_default()
-}
-
-/// Furnace state the binary furnace record does not carry, as
-/// `(pos, cook_total, xp, ledger)` for every furnace holding any of it.
-/// Vanilla persists `CookTimeTotal`, `Xp`, and `RecipesUsed` on the block
-/// entity; the ledger is Megu's `recipesUsedAndXp` equivalent.
-pub(crate) fn furnace_extras_snapshot() -> Vec<FurnaceExtras> {
-    let fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
-    let used = furnace_xp_used().lock().unwrap_or_else(|e| e.into_inner());
-    fs.iter()
-        .filter_map(|(&pos, f)| {
-            let ledger = used.get(&pos).cloned().unwrap_or_default();
-            (f.cook_total != 0 || f.xp > 0.0 || !ledger.is_empty())
-                .then_some((pos, f.cook_total, f.xp, ledger))
-        })
-        .collect()
 }
 
 /// Install saved furnace extras over the record a restore already placed;

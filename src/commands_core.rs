@@ -4228,10 +4228,6 @@ fn spawn_yaw(token: Option<&str>, source: Option<&Arc<Client>>) -> Option<f32> {
 }
 
 // ---------- scoreboard ----------
-fn scoreboard_criterion_name(criterion: &ScoreboardCriteria) -> &str {
-    criterion.name()
-}
-
 fn scoreboard() -> &'static Mutex<ScoreboardEngine> {
     static SCORES: OnceLock<Mutex<ScoreboardEngine>> = OnceLock::new();
     SCORES.get_or_init(|| Mutex::new(ScoreboardEngine::default()))

@@ -18,7 +18,7 @@ def read(path):
 def findings():
     feature = read("worldgen/src/feature.rs")
     main = read("src/main.rs")
-    save = read("src/save_v2.rs")
+    save = read("src/save_service.rs")
     single = read("worldgen/src/single_piece_structures.rs")
     template = read("worldgen/src/structure_template.rs")
     ocean = read("worldgen/src/template_structures.rs")
@@ -41,9 +41,9 @@ def findings():
         problems.append("pending generation drain does not cover all registered vanilla dimensions")
     if re.search(r"with_gen\s*\(\s*\|g\|\s*g\.take_staged_payloads", main + save):
         problems.append("an Overworld-only staged-payload drain remains")
-    save_flush = save[save.find("fn save_world_into_impl"):save.find("let mut content =", save.find("fn save_world_into_impl"))]
-    if "for dim in DimId::ALL" not in save_flush or "materialize_generation_payloads_for_dim(dim, pending)" not in save_flush:
-        problems.append("save-time staged payload flush does not preserve all three dimensions")
+    save_flush = save[save.find("fn save_world_in"):save.find("fn save_world(", save.find("fn save_world_in"))]
+    if "materialize_pending_generation()" not in save_flush:
+        problems.append("save_world_in does not flush staged generation payloads across all dimensions")
     materializer = main[main.find("fn materialize_generation_payloads_for_dim"):main.find("fn roll_cart_loot")]
     if "DimId::Overworld" in materializer:
         problems.append("dimension-aware materializer still hardcodes Overworld")

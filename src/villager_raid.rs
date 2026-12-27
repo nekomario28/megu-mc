@@ -2417,7 +2417,6 @@ enum RaidEvent {
 
 struct Raid {
     center: BlockPos,
-    origin: BlockPos,
     state: RaidState,
     regular_waves: u8,
     total_waves: u8,
@@ -2454,7 +2453,6 @@ impl Raid {
         *omen = None;
         Some(Self {
             center: (x, y, z),
-            origin: position,
             state: RaidState::InProgress,
             regular_waves,
             total_waves: regular_waves + u8::from(omen_level > 1),

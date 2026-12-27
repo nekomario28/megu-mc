@@ -13,7 +13,6 @@
 //! | `MEGU_ALLOWLIST` | unset (off) | comma/space separated player names and/or UUIDs permitted to log in |
 //! | `MEGU_RCON_MAX_FAILURES` | 5 | failed RCON passwords from one IP before a lockout |
 //! | `MEGU_RCON_LOCKOUT_SECS` | 30 | first lockout length; doubles per further failure, capped at 15 min |
-//! | `MEGU_BACKUP_INTERVAL_SECS` | 600 | minimum age before an older world backup generation is rotated |
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
@@ -1499,10 +1498,6 @@ pub(crate) fn idle_timeout() -> Duration {
 /// Set the play-state idle timeout. Zero disables idle disconnection.
 pub(crate) fn set_idle_timeout(timeout: Duration) {
     idle_timeout_secs().store(timeout.as_secs(), Ordering::Relaxed);
-}
-
-pub(crate) fn backup_interval() -> Duration {
-    Duration::from_secs(env_parse("MEGU_BACKUP_INTERVAL_SECS").unwrap_or(600))
 }
 
 // ------------------------------------------------------------ per-IP limiting

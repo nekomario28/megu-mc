@@ -115,7 +115,6 @@ const CHILD_ENV_SCRUB: &[&str] = &[
     "MEGU_ANTI_XRAY",
     "MEGU_ANVIL_WORLD_DIR",
     "MEGU_AUTO_UNLOAD_TICKS",
-    "MEGU_BACKUP_MAX_KEEP",
     "MEGU_CONFIG",
     "MEGU_DATAPACK_CACHE_DIR",
     "MEGU_ENABLE_COMMAND_BLOCK",
@@ -286,14 +285,14 @@ pub(crate) struct WorldStateSnapshot {
     /// Held for the snapshot's whole lifetime and released last: every store below is
     /// process-global, so the parking and the restore must not interleave with another test.
     _guard: std::sync::MutexGuard<'static, ()>,
-    /// The world before the test, captured after the parking below so the payload records the
-    /// parked (empty) half instead of duplicating it. Replayed on `drop`.
-    baseline: Vec<u8>,
+    /// The world before the test, captured into a temporary Anvil directory after parking.
+    /// Replayed and removed on `drop`.
+    baseline_dir: std::path::PathBuf,
     world: std::collections::HashMap<crate::DimChunkKey, std::collections::HashMap<u32, u32>>,
-    /// The loader's own parked entity pools ([`crate::WorldOwnedEntityState`]): falling blocks,
+    /// The loader's own parked entity pools ([`WorldOwnedEntityState`]): falling blocks,
     /// drops, XP orbs, arrows, bobbers, pearls, primed TNT, mobs and the entity-keyed side tables.
     /// This is the loader's owner of exactly these stores, so a fixture cannot forget a pool.
-    entities: crate::WorldOwnedEntityState,
+    entities: WorldOwnedEntityState,
     clients: Vec<std::sync::Arc<crate::Client>>,
     region: crate::RegionSets,
     forced: std::collections::HashSet<(i32, i32)>,
@@ -333,7 +332,7 @@ impl WorldStateSnapshot {
         // until the whole snapshot is built, parking every store at once. Each store is
         // drained into a local, whose guard is released at the end of that statement.
         let world = crate::world().take_all();
-        let entities = crate::WorldOwnedEntityState::take();
+        let entities = WorldOwnedEntityState::take();
         let clients =
             std::mem::take(&mut *crate::clients().lock().unwrap_or_else(|e| e.into_inner()));
         let region = {
@@ -380,7 +379,7 @@ impl WorldStateSnapshot {
         let next_eid = crate::NEXT_EID.load(Ordering::SeqCst);
         let world_time = crate::WORLD_TIME.swap(0, Ordering::Relaxed);
         let rng = crate::world_rng::saved_state();
-        let mut snapshot = WorldStateSnapshot {
+        let snapshot = WorldStateSnapshot {
             world,
             entities,
             clients,
@@ -400,10 +399,20 @@ impl WorldStateSnapshot {
             next_eid,
             world_time,
             rng,
-            baseline: Vec::new(),
+            baseline_dir: {
+                static SNAPSHOT_SEQ: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                std::env::temp_dir().join(format!(
+                    "megu-world-snapshot-{}-{}",
+                    std::process::id(),
+                    SNAPSHOT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                ))
+            },
             _guard: guard,
         };
-        crate::save_world_into(&mut snapshot.baseline);
+        if let Err(error) = crate::save_world_in(&snapshot.baseline_dir) {
+            eprintln!("[test-isolation] world baseline capture failed: {error}");
+        }
         snapshot
     }
 }
@@ -422,9 +431,10 @@ impl std::ops::Drop for WorldStateSnapshot {
         // entities, world config, gamerules, spawn, saved players) to the state the test
         // found. A failure is reported rather than swallowed — the payload came from this
         // same process, so a decode error is a real defect, not a fixture artifact.
-        if let Err(error) = crate::load_world_from(&self.baseline) {
+        if let Err(error) = crate::load_world_in(&self.baseline_dir) {
             eprintln!("[test-isolation] world baseline restore failed: {error}");
         }
+        let _ = std::fs::remove_dir_all(&self.baseline_dir);
         // Then the asymmetric half the payload can only approximate: overlay entries merge
         // instead of replacing, the tick/leaf/fluid queues and the generation effects are
         // owned per dimension (the capture records the Overworld only), the RNG stream only
@@ -479,5 +489,149 @@ impl std::ops::Drop for WorldStateSnapshot {
                 crate::worldgen::GenerationEffectsIsolationSnapshot::empty(),
             ));
         }
+    }
+}
+
+/// Remove all Vanilla Anvil world artifacts (and sidecars) from `dir`.
+pub(crate) fn remove_world_save(dir: &std::path::Path) -> Result<(), String> {
+    let files = [
+        "level.dat",
+        "level.dat_old",
+        "level.dat_new",
+        "session.lock",
+        crate::WORLD_SESSION_LOCK_FILE,
+        "create_factory.bin",
+    ];
+    for name in files {
+        let target = dir.join(name);
+        match std::fs::remove_file(&target) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("cannot remove {}: {error}", target.display())),
+        }
+    }
+    let subdirs = [
+        "region",
+        "entities",
+        "poi",
+        "playerdata",
+        "stats",
+        "advancements",
+        "data",
+        "DIM-1",
+        "DIM1",
+        "dimensions",
+    ];
+    for name in subdirs {
+        let target = dir.join(name);
+        match std::fs::remove_dir_all(&target) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("cannot remove {}: {error}", target.display())),
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+pub(crate) struct WorldOwnedEntityState {
+    falling: Vec<crate::Fall>,
+    drops: Vec<crate::Drop>,
+    xps: Vec<crate::Xp>,
+    arrows: Vec<crate::Arrow>,
+    bobbers: Vec<crate::Bobber>,
+    pearls: Vec<crate::Pearl>,
+    primed: Vec<crate::Primed>,
+    mobs: Vec<std::sync::Arc<crate::Mob>>,
+    drop_dims: std::collections::HashMap<i32, crate::DimId>,
+    entity_dims: std::collections::HashMap<i32, crate::DimId>,
+    sheared: crate::EntityIntSet,
+    tags: std::collections::HashMap<String, std::collections::HashSet<String>>,
+    attributes: std::collections::HashMap<String, std::collections::HashMap<String, f64>>,
+    mob_states: crate::EntityIntMap<crate::LiveMobState>,
+    sitting_cats: crate::EntityIntSet,
+    villagers: std::collections::HashMap<i32, crate::Villager>,
+    saved_raids: Vec<(crate::DimId, crate::Raid)>,
+    live_raid_mobs: std::collections::HashMap<i32, (crate::DimId, crate::BlockPos, crate::RaidRaiderId)>,
+    live_raid_captains: std::collections::HashMap<i32, (crate::DimId, crate::BlockPos)>,
+    live_raid_wave_totals: std::collections::HashMap<(crate::DimId, crate::BlockPos), i32>,
+}
+
+impl WorldOwnedEntityState {
+    pub(crate) fn take() -> Self {
+        let falling = std::mem::take(&mut *crate::falling().lock().unwrap_or_else(|e| e.into_inner()));
+        let drops = std::mem::take(&mut *crate::drops().lock().unwrap_or_else(|e| e.into_inner()));
+        let xps = std::mem::take(&mut *crate::xps().lock().unwrap_or_else(|e| e.into_inner()));
+        let arrows = std::mem::take(&mut *crate::arrows().lock().unwrap_or_else(|e| e.into_inner()));
+        let bobbers = std::mem::take(&mut *crate::bobbers().lock().unwrap_or_else(|e| e.into_inner()));
+        let pearls = std::mem::take(&mut *crate::pearls().lock().unwrap_or_else(|e| e.into_inner()));
+        let primed = std::mem::take(&mut *crate::primed().lock().unwrap_or_else(|e| e.into_inner()));
+        let mobs = std::mem::take(&mut *crate::mobs().lock().unwrap_or_else(|e| e.into_inner()));
+        let drop_dims = std::mem::take(&mut *crate::drop_dims().lock().unwrap_or_else(|e| e.into_inner()));
+        let entity_dims =
+            std::mem::take(&mut *crate::entity_dims().write().unwrap_or_else(|e| e.into_inner()));
+        let sheared = std::mem::take(&mut *crate::sheared().lock().unwrap_or_else(|e| e.into_inner()));
+        let tags = std::mem::take(&mut *crate::tags().lock().unwrap_or_else(|e| e.into_inner()));
+        let attributes = std::mem::take(&mut *crate::attrs().lock().unwrap_or_else(|e| e.into_inner()));
+        let mob_states =
+            std::mem::take(&mut *crate::live_mob_states().lock().unwrap_or_else(|e| e.into_inner()));
+        let sitting_cats =
+            std::mem::take(&mut *crate::sitting_cats().lock().unwrap_or_else(|e| e.into_inner()));
+        let villagers =
+            std::mem::take(&mut *crate::live_villagers().lock().unwrap_or_else(|e| e.into_inner()));
+        let saved_raids =
+            std::mem::take(&mut *crate::saved_raids().lock().unwrap_or_else(|e| e.into_inner()));
+        let live_raid_mobs =
+            std::mem::take(&mut *crate::live_raid_mobs().lock().unwrap_or_else(|e| e.into_inner()));
+        let live_raid_captains =
+            std::mem::take(&mut *crate::live_raid_captains().lock().unwrap_or_else(|e| e.into_inner()));
+        let live_raid_wave_totals =
+            std::mem::take(&mut *crate::live_raid_wave_totals().lock().unwrap_or_else(|e| e.into_inner()));
+        Self {
+            falling,
+            drops,
+            xps,
+            arrows,
+            bobbers,
+            pearls,
+            primed,
+            mobs,
+            drop_dims,
+            entity_dims,
+            sheared,
+            tags,
+            attributes,
+            mob_states,
+            sitting_cats,
+            villagers,
+            saved_raids,
+            live_raid_mobs,
+            live_raid_captains,
+            live_raid_wave_totals,
+        }
+    }
+
+    pub(crate) fn restore(self) {
+        *crate::falling().lock().unwrap_or_else(|e| e.into_inner()) = self.falling;
+        *crate::drops().lock().unwrap_or_else(|e| e.into_inner()) = self.drops;
+        *crate::xps().lock().unwrap_or_else(|e| e.into_inner()) = self.xps;
+        *crate::arrows().lock().unwrap_or_else(|e| e.into_inner()) = self.arrows;
+        *crate::bobbers().lock().unwrap_or_else(|e| e.into_inner()) = self.bobbers;
+        *crate::pearls().lock().unwrap_or_else(|e| e.into_inner()) = self.pearls;
+        *crate::primed().lock().unwrap_or_else(|e| e.into_inner()) = self.primed;
+        *crate::mobs().lock().unwrap_or_else(|e| e.into_inner()) = self.mobs;
+        *crate::drop_dims().lock().unwrap_or_else(|e| e.into_inner()) = self.drop_dims;
+        *crate::entity_dims().write().unwrap_or_else(|e| e.into_inner()) = self.entity_dims;
+        *crate::sheared().lock().unwrap_or_else(|e| e.into_inner()) = self.sheared;
+        *crate::tags().lock().unwrap_or_else(|e| e.into_inner()) = self.tags;
+        *crate::attrs().lock().unwrap_or_else(|e| e.into_inner()) = self.attributes;
+        *crate::live_mob_states().lock().unwrap_or_else(|e| e.into_inner()) = self.mob_states;
+        *crate::sitting_cats().lock().unwrap_or_else(|e| e.into_inner()) = self.sitting_cats;
+        *crate::live_villagers().lock().unwrap_or_else(|e| e.into_inner()) = self.villagers;
+        *crate::saved_raids().lock().unwrap_or_else(|e| e.into_inner()) = self.saved_raids;
+        *crate::live_raid_mobs().lock().unwrap_or_else(|e| e.into_inner()) = self.live_raid_mobs;
+        *crate::live_raid_captains().lock().unwrap_or_else(|e| e.into_inner()) = self.live_raid_captains;
+        *crate::live_raid_wave_totals().lock().unwrap_or_else(|e| e.into_inner()) =
+            self.live_raid_wave_totals;
     }
 }

@@ -12,7 +12,6 @@
       "effects",
       "minecart",
       "spawner",
-      "tick_persistence",
       "stream_gen",
       "tick_workers",
       "wasm_host_bridge",
@@ -276,10 +275,6 @@
     ],
     [
       "main",
-      "tick_persistence"
-    ],
-    [
-      "main",
       "tick_queue"
     ],
     [
@@ -341,10 +336,6 @@
     [
       "stream_gen",
       "worldgen"
-    ],
-    [
-      "tick_persistence",
-      "scheduled_ticks"
     ],
     [
       "tick_workers",

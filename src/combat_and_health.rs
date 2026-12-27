@@ -340,11 +340,6 @@ fn xp_orb_model() -> &'static Mutex<HashMap<i32, xp_orbs::XpOrb>> {
     XP_ORB_MODEL.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-#[cfg(all(test, megu_vanilla_data))]
-pub(crate) fn xp_orb_model_for_tests() -> &'static Mutex<HashMap<i32, xp_orbs::XpOrb>> {
-    xp_orb_model()
-}
-
 /// The largest point total one row can carry: `Xp.val` is an `i16`.
 const XP_ROW_MAX_POINTS: i32 = i16::MAX as i32;
 
@@ -411,46 +406,6 @@ fn xp_project_orb(
         if left > 0 {
             part.id = NEXT_EID.fetch_add(1, Ordering::SeqCst);
         }
-    }
-}
-
-/// The model fields the 34-byte save row cannot carry: `(eid, value, count,
-/// health)`. Only an orb that is more than one unit — or that took damage —
-/// needs a record, so a world with no merges writes the same bytes it always
-/// did.
-type XpOrbModelRecord = (i32, i32, i32, i32);
-
-/// The `XPO1` footer's records for the model table, in eid order. Only an orb
-/// the row store still holds is written: a merged-away entity's entry can
-/// outlive it until the next tick rebuilds the table.
-fn xp_orb_model_records(rows: &[Xp]) -> Vec<XpOrbModelRecord> {
-    let model = lk(xp_orb_model());
-    let mut out: Vec<XpOrbModelRecord> = model
-        .values()
-        .filter(|orb| orb.count != 1 || orb.health != xp_orbs::SPAWN_HEALTH)
-        .filter(|orb| rows.iter().any(|row| row.eid == orb.id))
-        .map(|orb| (orb.id, orb.value, orb.count, orb.health))
-        .collect();
-    out.sort_unstable();
-    out
-}
-
-/// Install the `XPO1` footer's records through `readAdditionalSaveData`'s own
-/// conversion, with the position and age the row record already carried. A save
-/// without the footer leaves every orb one unit of its value.
-fn xp_orb_model_restore(records: &[XpOrbModelRecord], rows: &[Xp]) {
-    if records.is_empty() {
-        return;
-    }
-    let mut model = lk(xp_orb_model());
-    for &(eid, value, count, health) in records {
-        let Some(row) = rows.iter().find(|row| row.eid == eid) else {
-            continue;
-        };
-        model.insert(
-            eid,
-            xp_orbs::XpOrb::from_saved(eid, [row.x, row.y, row.z], value, count, row.age, health),
-        );
     }
 }
 

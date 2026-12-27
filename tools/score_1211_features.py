@@ -582,8 +582,9 @@ class Evidence:
         dp = find_file(self.files, "src/datapack.rs")
         wg = find_file(self.files, "worldgen/src/worldgen.rs")
         main = find_file(self.files, "src/main.rs")
-        sv = find_file(self.files, "src/save_v2.rs")
         an = find_file(self.files, "src/anvil_io.rs")
+        ag = find_file(self.files, "src/anvil_parity_gaps.rs")
+        ss = find_file(self.files, "src/save_service.rs")
 
         # items
         self.item_names: set[str] = set()
@@ -652,7 +653,7 @@ class Evidence:
         # gamerules: defaults table + atomic-backed live names
         self.gamerule_defaults: set[str] = set()
         self.gamerule_live: set[str] = set()
-        for rf in (cc, main, sv, an):
+        for rf in (cc, main, an, ag, ss):
             if rf is None:
                 continue
             sec = section_text(rf, "COMMAND_GAMERULE_DEFAULTS:")
@@ -1239,7 +1240,7 @@ def score_gr(row, ev):
     if name in ev.gamerule_defaults:
         e.append("gamerule_default_only")
         return PARTIAL, e
-    probe = ev.blob("commands_core", "main", "save_v2", "anvil_io")
+    probe = ev.blob("commands_core", "main", "anvil_io", "anvil_parity_gaps", "save_service")
     if f'"{name}"' in probe:
         e.append("code_ref")
         return PARTIAL, e

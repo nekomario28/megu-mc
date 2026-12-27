@@ -973,24 +973,6 @@ pub fn line_height() -> u32 {
     crate::glyph_cache::snapshot().line_height()
 }
 
-/// `true` when a provider chain has published advances — i.e. the host loaded
-/// Vanilla's `font/*.json` chain, so "no entry for this codepoint" means
-/// Vanilla's `MissingGlyph` rather than "no font data at all".
-///
-/// This gates the `MissingGlyph` branch inside
-/// [`crate::glyph_cache::ResolvedGlyphTable`]: an empty table is what a host
-/// without local assets installs ([`TextMetrics::vanilla`]), and there Vanilla
-/// has no opinion to reproduce, so the clean-room width classes keep owning the
-/// pen.
-#[allow(dead_code)]
-fn text_metrics_resolved() -> bool {
-    TEXT_METRICS
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|metrics| !metrics.is_empty())
-}
-
 /// Seed for `§k` obfuscation, advanced by the host once per frame.
 ///
 /// Vanilla owns one `RandomSource` per `FontSet` (`fld` static init offsets
