@@ -349,7 +349,7 @@ fn broadcast_live_mob_spawn_to_dim(mob: &Arc<Mob>) {
         }
         let view = client.view.get();
         let in_range = {
-            let chunks = client.chunks.lock_unpoison();
+            let chunks = client.chunks_guard();
             !chunks.is_empty()
                 && chunks.contains(&chunk)
                 && entity_in_tracking_range((px, pz), (mx, mz), range, view)
@@ -560,32 +560,28 @@ fn half_openers_dim(dim: DimId, audience: &[Arc<Client>], pos: BlockPos) -> u32 
             if c.is_spectator() {
                 return false;
             }
-            let open = match c.open_chest.lock() {
-                Ok(g) => *g,
-                Err(_) => return false,
+            let Ok(menus) = c.menus.lock() else {
+                return false;
             };
-            let Some((a, b)) = open else {
+            let Some((a, b)) = menus.open_chest else {
                 return false;
             };
             if a == key || b == Some(key) {
                 return true;
             }
             if matches!(a, ContainerKey::EnderChest(_)) && b.is_none() {
+                let anchor = menus
+                    .chest_sync
+                    .as_ref()
+                    .filter(|st| st.window == (a, b))
+                    .and_then(|st| st.anchor);
+                drop(menus);
                 // An ender window only opens the block in the client's own
                 // dimension: same coordinates elsewhere are a different chest.
                 if *c.dim.lock_unpoison() != dim {
                     return false;
                 }
-                return c
-                    .chest_sync
-                    .lock()
-                    .ok()
-                    .and_then(|s| {
-                        s.as_ref()
-                            .filter(|st| st.window == (a, b))
-                            .and_then(|st| st.anchor)
-                    })
-                    == Some(pos);
+                return anchor == Some(pos);
             }
             false
         })
@@ -666,9 +662,7 @@ fn broadcast_block_update_dim(audience: &[Arc<Client>], dim: DimId, pos: BlockPo
             if *c.dim.lock_unpoison() != dim {
                 return false;
             }
-            if c.chunks
-                .lock_unpoison()
-                .contains(&chunk)
+            if c.chunks_state.lock_unpoison().chunks.contains(&chunk)
             {
                 return true;
             }

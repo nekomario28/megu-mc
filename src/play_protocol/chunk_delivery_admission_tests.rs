@@ -10,10 +10,14 @@ fn send_pass(client: &Arc<Client>, dim: DimId, window: ChunkWindow) {
     let view = client.view.get();
     let mut seen = client.seen.lock_unpoison();
     let mut ack = client.chunk_ack.lock_unpoison();
-    let mut sent = client.chunks.lock_unpoison();
-    let mut gen = client.gen_sources.lock_unpoison();
+    let mut cs = client.chunks_state.lock_unpoison();
+    let ClientChunks {
+        chunks: sent,
+        gen_sources: gen,
+        ..
+    } = &mut *cs;
     let mut unsent = megu_core::coords::CoordSet::default();
-    for c in window.unsent(&sent) {
+    for c in window.unsent(sent) {
         unsent.insert(c);
     }
     let ready = megu_core::coords::CoordMap::default();
@@ -23,8 +27,8 @@ fn send_pass(client: &Arc<Client>, dim: DimId, window: ChunkWindow) {
         &mut csock,
         &mut seen,
         &mut ack,
-        &mut sent,
-        &mut gen,
+        sent,
+        gen,
         dim,
         window,
         false,
@@ -42,7 +46,7 @@ fn send_pass(client: &Arc<Client>, dim: DimId, window: ChunkWindow) {
 /// cache instead of the delivery pool.
 fn build_frame(client: &Arc<Client>, dim: DimId, (cx, cz): (i32, i32)) {
     let compression = with_sock(&client.sock, |s| socket_compression(s));
-    let mut gen = client.gen_sources.lock_unpoison();
+    let mut gen = client.gen_sources_guard();
     let _ = cached_chunk_frame(compression, &mut gen, dim, cx, cz, false);
 }
 
@@ -61,9 +65,7 @@ fn pending(client: &Client) -> Vec<(i32, i32)> {
 
 fn held(client: &Client) -> HashSet<(i32, i32)> {
     client
-        .chunks
-        .lock_unpoison()
-        .clone()
+        .chunks_state.lock_unpoison().chunks.clone()
 }
 
 fn chunk_stall_counts() -> (u64, u64) {
@@ -109,7 +111,7 @@ fn window_chunks_beyond_the_login_ring_enter_pending_and_stream() {
 
     // Pass one: every frame cache cold, `gen` empty — the state that used
     // to starve the window. Every owed column is admitted anyway.
-    *client.gen_sources.lock_unpoison() = GenSources::new();
+    client.chunks_state.lock_unpoison().gen_sources = GenSources::new();
     TICK_IDX.fetch_add(1, Ordering::Relaxed);
     send_pass(&client, dim, window);
     assert!(
@@ -161,7 +163,7 @@ fn stalled_window_chunk_is_reported_and_forced_after_the_bounded_wait() {
     };
     let window = ChunkWindow::at(0.0, 0.0, 0);
 
-    *client.gen_sources.lock_unpoison() = GenSources::new();
+    client.chunks_state.lock_unpoison().gen_sources = GenSources::new();
     TICK_IDX.fetch_add(1, Ordering::Relaxed);
     send_pass(&client, dim, window);
     let (reported, forced) = chunk_stall_counts();

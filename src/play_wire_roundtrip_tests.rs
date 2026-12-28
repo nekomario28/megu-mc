@@ -435,7 +435,7 @@ fn c2s_chunk_batch_received_acks_through_feedback() {
     // columns at the seeded 9/tick desire resolve as a single batch.
     {
         let mut ack = me.chunk_ack.lock_unpoison();
-        let mut sent = me.chunks.lock_unpoison();
+        let mut sent = me.chunks_guard();
         for cx in -1..=1 {
             for cz in -1..=1 {
                 ack.mark_pending((cx, cz));
@@ -657,16 +657,14 @@ fn c2s_container_close_clears_open_window() {
     let _guard = crate::world_guard();
     let (me, _peer) = crate::effect_tests::client_pair();
     let me = Arc::new(me);
-    *me.open_chest.lock_unpoison() =
+    me.menus.lock_unpoison().open_chest =
         Some((ContainerKey::ow((5, 64, 5)), None));
     let (_, body) = cwire::encode_container_close(1);
     let mut st = rt_state();
     let mut cx = st.context(&me);
     let _ = play_c2s_close_window(&mut cx, &body);
     assert!(
-        me.open_chest
-            .lock_unpoison()
-            .is_none(),
+        me.menus.lock_unpoison().open_chest.is_none(),
         "close packet cleared the open chest"
     );
 }
@@ -677,7 +675,7 @@ fn c2s_container_click_moves_stack_through_menu() {
     let (me, _peer) = crate::effect_tests::client_pair();
     let me = Arc::new(me);
     let fp: DimBlockPos = (DimId::Overworld, 11, 70, 11);
-    *me.open_furnace.lock_unpoison() = Some(fp);
+    me.menus.lock_unpoison().open_furnace = Some(fp);
     let item = name_to_item("cooked_beef").expect("cooked_beef item id");
     unified_block_entities()
         .lock_unpoison()

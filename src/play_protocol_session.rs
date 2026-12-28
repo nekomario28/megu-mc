@@ -1673,12 +1673,7 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
         sock: Mutex::new(writer),
         inv: Mutex::new(saved_inv.unwrap_or_default()),
         cursor: Mutex::new((0, 0, Vec::new())),
-        drag: Mutex::new((-1, Vec::new())),
-        open_chest: Mutex::new(None),
-        chest_sync: Mutex::new(None),
-        open_furnace: Mutex::new(None),
-        craft: Mutex::new(HashMap::new()),
-        craft9: Mutex::new(HashMap::new()),
+        menus: Mutex::new(ClientMenus { drag: (-1, Vec::new()), open_chest: None, chest_sync: None, open_furnace: None, craft: HashMap::new(), craft9: HashMap::new(), use_on_resend: None }),
         open_table: std::sync::atomic::AtomicBool::new(false),
         actions: Mutex::new(ClientActions { bow_draw: None, dig: None, eat_start: None, last_melee: Instant::now() - Duration::from_secs(10), shield_cd: Instant::now() - Duration::from_secs(10), pearl_cd: Instant::now() - Duration::from_secs(10), portal_at: None, sleeping: None }),
         blocking: std::sync::atomic::AtomicBool::new(false),
@@ -1689,9 +1684,8 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
         spawn_invulnerable: AtomicI32::new(server_ticks(60) as i32),
         absorb: Mutex::new(saved_player.as_ref().map_or(0.0, |save| save.absorption)),
         seen: Mutex::new(EntityIntSet::default()),
-        chunks: Mutex::new(sent),
+        chunks_state: Mutex::new(ClientChunks { chunks: sent, gen_sources: gen, chunk_warm: HashMap::new() }),
         chunk_ack: Mutex::new(chunk_ack),
-        gen_sources: Mutex::new(gen),
         xp: Mutex::new(saved_player.as_ref().map_or(0, |save| save.xp_total)),
         gm: std::sync::atomic::AtomicU8::new(initial_gm),
         fall_from: Mutex::new(sy),
@@ -1727,8 +1721,6 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
         underground_revealed: AtomicBool::new(!initial_occluded),
         inv_state_id: join_inv_state,
         generic_kill_pending: AtomicBool::new(false),
-        use_on_resend: Mutex::new(None),
-        chunk_warm: Mutex::new(HashMap::new()),
     });
     // Published to the panic cleanup in `handle` before the client list sees
     // the player, so a panic anywhere below still unregisters this eid.
@@ -1743,7 +1735,7 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
     let full_window = ChunkWindow::at(sx, sz, view);
     let retry_chunks = {
         let ack = me.chunk_ack.lock_unpoison();
-        let chunks = me.chunks.lock_unpoison();
+        let chunks = me.chunks_guard();
         ack.has_pending() || full_window.unsent(&chunks).next().is_some()
     };
     if !me.enter_play_wire(compression, chunk_delivery) {

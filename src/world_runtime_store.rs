@@ -74,17 +74,17 @@ impl_atomic_val!(
     std::sync::atomic::AtomicI64 => i64,
 );
 
-/// Safe field-projected mutable guard into a unified `OnceLock<Mutex<S>>` store.
-pub(crate) struct StoreGuard<S: 'static, T: 'static> {
-    guard: std::sync::MutexGuard<'static, S>,
+/// Safe field-projected mutable guard into any locked struct or unified store.
+pub(crate) struct StoreGuard<'a, S: 'a, T: 'a> {
+    guard: std::sync::MutexGuard<'a, S>,
     get: fn(&S) -> &T,
     get_mut: fn(&mut S) -> &mut T,
 }
 
-impl<S: 'static, T: 'static> StoreGuard<S, T> {
+impl<'a, S: 'a, T: 'a> StoreGuard<'a, S, T> {
     #[inline]
     pub(crate) fn new(
-        guard: std::sync::MutexGuard<'static, S>,
+        guard: std::sync::MutexGuard<'a, S>,
         get: fn(&S) -> &T,
         get_mut: fn(&mut S) -> &mut T,
     ) -> Self {
@@ -96,7 +96,7 @@ impl<S: 'static, T: 'static> StoreGuard<S, T> {
     }
 }
 
-impl<S: 'static, T: 'static> std::ops::Deref for StoreGuard<S, T> {
+impl<S, T> std::ops::Deref for StoreGuard<'_, S, T> {
     type Target = T;
 
     #[inline]
@@ -105,7 +105,7 @@ impl<S: 'static, T: 'static> std::ops::Deref for StoreGuard<S, T> {
     }
 }
 
-impl<S: 'static, T: 'static> std::ops::DerefMut for StoreGuard<S, T> {
+impl<S, T> std::ops::DerefMut for StoreGuard<'_, S, T> {
     #[inline]
     fn deref_mut(&mut self) -> &mut T {
         (self.get_mut)(&mut self.guard)
@@ -116,7 +116,7 @@ macro_rules! store_accessors {
     ($store_ty:ty, $lock_fn:ident; $( $vis:vis fn $fn_name:ident -> $field:ident : $ty:ty ; )*) => {
         $(
             #[inline]
-            $vis fn $fn_name() -> StoreGuard<$store_ty, $ty> {
+            $vis fn $fn_name() -> StoreGuard<'static, $store_ty, $ty> {
                 StoreGuard::new($lock_fn(), |s| &s.$field, |s| &mut s.$field)
             }
         )*

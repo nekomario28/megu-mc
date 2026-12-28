@@ -40,7 +40,7 @@ fn the_broadcast_helpers_still_select_the_same_clients() {
     // Both peers have seen entity 77; only `peer` is streaming chunk (4,5).
     peer.seen.lock_unpoison().insert(77);
     far.seen.lock_unpoison().insert(77);
-    peer.chunks.lock_unpoison().insert((4, 5));
+    peer.chunks_state.lock_unpoison().chunks.insert((4, 5));
     // The audience is handed to the helpers explicitly, so no other test can
     // write into these sockets: the "nobody else may receive it" assertions used
     // to depend on every concurrent broadcast holding the world guard, which the

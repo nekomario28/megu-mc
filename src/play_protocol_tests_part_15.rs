@@ -172,12 +172,7 @@ mod p8a_parity_protocol_tests {
             sock: Mutex::new(stream),
             inv: Mutex::new(HashMap::new()),
             cursor: Mutex::new((0, 0, Vec::new())),
-            drag: Mutex::new((0, Vec::new())),
-            open_chest: Mutex::new(None),
-            chest_sync: Mutex::new(None),
-            open_furnace: Mutex::new(None),
-            craft: Mutex::new(HashMap::new()),
-            craft9: Mutex::new(HashMap::new()),
+            menus: Mutex::new(ClientMenus { drag: (0, Vec::new()), open_chest: None, chest_sync: None, open_furnace: None, craft: HashMap::new(), craft9: HashMap::new(), use_on_resend: None }),
             open_table: std::sync::atomic::AtomicBool::new(false),
             actions: Mutex::new(ClientActions { bow_draw: None, dig: None, eat_start: None, last_melee: Instant::now() - Duration::from_secs(10), shield_cd: Instant::now() - Duration::from_secs(10), pearl_cd: Instant::now() - Duration::from_secs(10), portal_at: None, sleeping: None }),
             blocking: std::sync::atomic::AtomicBool::new(false),
@@ -190,9 +185,8 @@ mod p8a_parity_protocol_tests {
             xp: Mutex::new(0),
             skin: Mutex::new(None),
             seen: Mutex::new(EntityIntSet::default()),
-            chunks: Mutex::new(HashSet::from([(-1, -1), (-1, 0), (0, -1), (0, 0)])),
+            chunks_state: Mutex::new(ClientChunks { chunks: HashSet::from([(-1, -1), (-1, 0), (0, -1), (0, 0)]), gen_sources: GenSources::default(), chunk_warm: HashMap::new() }),
             chunk_ack: Mutex::new(ChunkFeedback::new(1)),
-            gen_sources: Mutex::new(GenSources::default()),
             gm: std::sync::atomic::AtomicU8::new(0),
             fall_from: Mutex::new(65.0),
             hunger: Mutex::new(ClientHunger { food: 20, sat: 5.0, walk_acc: 0.0 }),
@@ -209,8 +203,6 @@ mod p8a_parity_protocol_tests {
             underground_revealed: AtomicBool::new(false),
             inv_state_id: AtomicI32::new(0),
             generic_kill_pending: AtomicBool::new(false),
-            use_on_resend: Mutex::new(None),
-            chunk_warm: Mutex::new(HashMap::new()),
         });
         (me, peer)
     }
@@ -267,7 +259,7 @@ mod p8a_parity_protocol_tests {
         let _guard = world_guard();
         let (x, y, z) = (2_500_009, 201, 2_500_011);
         let (client, _peer) = p8a_loopback_client("P8aOpener", -770001);
-        *client.open_chest.lock_unpoison() =
+        client.menus.lock_unpoison().open_chest =
             Some((ContainerKey::Block((DimId::Nether, x, y, z)), None));
         let audience = vec![Arc::clone(&client)];
         assert_eq!(half_openers_dim(DimId::Nether, &audience, (x, y, z)), 1);
@@ -810,12 +802,7 @@ mod parity_58_c2s_tests {
             sock: Mutex::new(stream),
             inv: Mutex::new(HashMap::new()),
             cursor: Mutex::new((0, 0, Vec::new())),
-            drag: Mutex::new((0, Vec::new())),
-            open_chest: Mutex::new(None),
-            chest_sync: Mutex::new(None),
-            open_furnace: Mutex::new(None),
-            craft: Mutex::new(HashMap::new()),
-            craft9: Mutex::new(HashMap::new()),
+            menus: Mutex::new(ClientMenus { drag: (0, Vec::new()), open_chest: None, chest_sync: None, open_furnace: None, craft: HashMap::new(), craft9: HashMap::new(), use_on_resend: None }),
             open_table: std::sync::atomic::AtomicBool::new(false),
             actions: Mutex::new(ClientActions { bow_draw: None, dig: None, eat_start: None, last_melee: Instant::now() - Duration::from_secs(10), shield_cd: Instant::now() - Duration::from_secs(10), pearl_cd: Instant::now() - Duration::from_secs(10), portal_at: None, sleeping: None }),
             blocking: std::sync::atomic::AtomicBool::new(false),
@@ -828,9 +815,8 @@ mod parity_58_c2s_tests {
             xp: Mutex::new(0),
             skin: Mutex::new(None),
             seen: Mutex::new(EntityIntSet::default()),
-            chunks: Mutex::new(HashSet::from([(0, 0)])),
+            chunks_state: Mutex::new(ClientChunks { chunks: HashSet::from([(0, 0)]), gen_sources: GenSources::default(), chunk_warm: HashMap::new() }),
             chunk_ack: Mutex::new(ChunkFeedback::new(1)),
-            gen_sources: Mutex::new(GenSources::default()),
             gm: std::sync::atomic::AtomicU8::new(0),
             fall_from: Mutex::new(65.0),
             hunger: Mutex::new(ClientHunger { food: 20, sat: 5.0, walk_acc: 0.0 }),
@@ -847,8 +833,6 @@ mod parity_58_c2s_tests {
             underground_revealed: AtomicBool::new(false),
             inv_state_id: AtomicI32::new(0),
             generic_kill_pending: AtomicBool::new(false),
-            use_on_resend: Mutex::new(None),
-            chunk_warm: Mutex::new(HashMap::new()),
         });
         (me, peer)
     }

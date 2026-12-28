@@ -1041,8 +1041,8 @@ fn underground_occlusion_reveals_on_descent_and_hysteresis() {
     // A client on the surface: the lane evaluates occluded, nothing is resent.
     let (client, mut receiver) = crate::effect_tests::client_pair();
     *client.pos.lock_unpoison() = (8.0, 70.0, 8.0, 0.0, 0.0, true);
-    client.chunks.lock_unpoison().insert((0, 0));
-    client.chunks.lock_unpoison().insert((3, 0));
+    client.chunks_state.lock_unpoison().chunks.insert((0, 0));
+    client.chunks_state.lock_unpoison().chunks.insert((3, 0));
     assert!(update_underground_lane(&client));
     assert!(!client.underground_revealed.load(Ordering::Relaxed));
     assert!(

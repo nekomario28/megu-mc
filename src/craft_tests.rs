@@ -330,7 +330,7 @@ fn furnace_output_number_key_preserves_occupied_hotbar() {
     let (me, _peer) = crate::effect_tests::client_pair();
     let me = Arc::new(me);
     let pos = ow_block((1000, 70, 1000));
-    *me.open_furnace.lock_unpoison() = Some(pos);
+    me.menus.lock_unpoison().open_furnace = Some(pos);
     let held = (name_to_item("stone").unwrap(), 4, Vec::new());
     let ingot = (name_to_item("iron_ingot").unwrap(), 1, Vec::new());
     me.inv.lock_unpoison().insert(36, held.clone());
@@ -364,11 +364,11 @@ fn crafting_table_clicks_address_table_grid_and_player_slots() {
     assert_eq!(me.inv.lock_unpoison().get(&44), Some(&dirt));
     assert_eq!(me.inv.lock_unpoison().get(&45), Some(&stone));
     play_c2s_crafting_table_click(&me, 8, 40, 2);
-    assert_eq!(me.craft9.lock_unpoison().get(&8), Some(&stone));
-    assert!(me.craft.lock_unpoison().is_empty());
+    assert_eq!(me.menus.lock_unpoison().craft9.get(&8), Some(&stone));
+    assert!(me.menus.lock_unpoison().craft.is_empty());
 
     play_c2s_crafting_table_click(&me, 8, 0, 1);
-    assert!(me.craft9.lock_unpoison().is_empty());
+    assert!(me.menus.lock_unpoison().craft9.is_empty());
     let before = drops().lock_unpoison().len();
     play_c2s_crafting_table_click(&me, 10, 0, 4);
     assert_eq!(me.inv.lock_unpoison().get(&9).map(|s| s.1), Some(1));
@@ -379,7 +379,7 @@ fn crafting_table_clicks_address_table_grid_and_player_slots() {
 
     let mut carried = stone.clone();
     paint_slot(&me, 9, 1, &mut carried);
-    assert_eq!(me.craft9.lock_unpoison().get(&9).map(|s| s.1), Some(1));
+    assert_eq!(me.menus.lock_unpoison().craft9.get(&9).map(|s| s.1), Some(1));
     assert_eq!(me.inv.lock_unpoison().get(&9).map(|s| s.1), Some(1));
 }
 
@@ -574,7 +574,7 @@ mod container_click_wire_tests {
         let (me, _peer) = crate::effect_tests::client_pair();
         let me = Arc::new(me);
         let fp: DimBlockPos = (DimId::Overworld, 11, 70, 11);
-        *me.open_furnace.lock_unpoison() = Some(fp);
+        me.menus.lock_unpoison().open_furnace = Some(fp);
         let cooked = name_to_item("cooked_beef").unwrap();
         unified_block_entities().lock_unpoison().insert_furnace(
             fp,
@@ -614,7 +614,7 @@ mod container_click_wire_tests {
         let (me, _peer) = crate::effect_tests::client_pair();
         let me = Arc::new(me);
         let fp: DimBlockPos = (DimId::Overworld, 12, 70, 12);
-        *me.open_furnace.lock_unpoison() = Some(fp);
+        me.menus.lock_unpoison().open_furnace = Some(fp);
         let dirt = name_to_item("dirt").unwrap();
         let bucket = name_to_item("bucket").unwrap();
         let lava_bucket = name_to_item("lava_bucket").unwrap();
@@ -696,9 +696,7 @@ mod container_click_wire_tests {
         let planks = name_to_item("oak_planks").unwrap();
         // Two logs in the 2x2 grid: each take consumes one and crafts four
         // planks.
-        me.craft
-            .lock_unpoison()
-            .insert(1, (log, 2, Vec::new()));
+        me.menus.lock_unpoison().craft.insert(1, (log, 2, Vec::new()));
 
         // ResultSlot (`mayPlace` false): right-click with an empty cursor
         // takes `(count+1)/2` = 2 of the 4-plank result and still consumes
@@ -706,9 +704,7 @@ mod container_click_wire_tests {
         window_click(&me, 0, 0, 1, 0);
         assert_eq!(cursor(&me), (planks, 2, Vec::new()));
         assert_eq!(
-            me.craft
-                .lock_unpoison()
-                .get(&1),
+            me.menus.lock_unpoison().craft.get(&1),
             Some(&(log, 1, Vec::new())),
             "one take consumes exactly one log"
         );
@@ -718,9 +714,7 @@ mod container_click_wire_tests {
         window_click(&me, 0, 0, 1, 0);
         assert_eq!(cursor(&me), (planks, 6, Vec::new()));
         assert!(
-            me.craft
-                .lock_unpoison()
-                .is_empty()
+            me.menus.lock_unpoison().craft.is_empty()
         );
     }
 
@@ -732,7 +726,7 @@ mod container_click_wire_tests {
         let planks = name_to_item("oak_planks").unwrap();
         let table = name_to_item("crafting_table").unwrap();
         {
-            let mut grid = me.craft.lock_unpoison();
+            let mut grid = me.craft_guard();
             for slot in 1..=4 {
                 grid.insert(slot, (planks, 1, Vec::new()));
             }
@@ -744,9 +738,7 @@ mod container_click_wire_tests {
         assert_eq!(inv_stack(&me, 44), Some((table, 1, Vec::new())));
         assert_eq!(inv_stack(&me, 9), None);
         assert!(
-            me.craft
-                .lock_unpoison()
-                .is_empty()
+            me.menus.lock_unpoison().craft.is_empty()
         );
     }
 
@@ -766,9 +758,7 @@ mod container_click_wire_tests {
         // plain stack lands in craft grid slot 1.
         window_click(&me, 3, 10, 0, 1);
         assert_eq!(
-            me.craft9
-                .lock_unpoison()
-                .get(&1),
+            me.menus.lock_unpoison().craft9.get(&1),
             Some(&(stone, 5, Vec::new()))
         );
         assert_eq!(inv_stack(&me, 9), None);

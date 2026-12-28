@@ -802,8 +802,6 @@ fn client_eye_y(me: &Client, dim: DimId, px: f64, py: f64, pz: f64) -> f64 {
         dim, px, py, pz, sneaking, fall_fly, swimming,
     ))
 }
-/// A queued `use_on` resend: `(dim, x, y, z, tick)` of the clicked cell.
-type UseOnResend = Mutex<Option<(DimId, i32, i32, i32, i64)>>;
 struct Client {
     eid: i32,
     uuid: [u8; 16],
@@ -814,12 +812,7 @@ struct Client {
     sock: Mutex<TcpStream>,
     inv: Mutex<HashMap<i16, Stack>>,
     cursor: Mutex<Stack>,
-    drag: Mutex<(i32, Vec<i16>)>, // (button, painted window slots) for click-mode 5
-    open_chest: Mutex<Option<(ContainerKey, Option<ContainerKey>)>>, // (key, double-chest partner)
-    chest_sync: Mutex<Option<ChestSyncState>>,
-    open_furnace: Mutex<Option<DimBlockPos>>,
-    craft: Mutex<HashMap<i16, Stack>>,
-    craft9: Mutex<HashMap<i16, Stack>>,
+    menus: Mutex<ClientMenus>,
     open_table: std::sync::atomic::AtomicBool,
     actions: Mutex<ClientActions>,
     blocking: std::sync::atomic::AtomicBool,
@@ -832,9 +825,8 @@ struct Client {
     xp: Mutex<i64>,
     skin: Mutex<Option<(String, String)>>, // textures (value, signature) resolved from Mojang
     seen: Mutex<EntityIntSet>,             // entity ids currently spawned for this client
-    chunks: Mutex<HashSet<(i32, i32)>>,    // chunks the client currently holds
     chunk_ack: Mutex<ChunkFeedback>,       // chunk batch pacing: the client's requested rate
-    gen_sources: Mutex<GenSources>, // generated light emitters per held chunk, for the light pass
+    chunks_state: Mutex<ClientChunks>,     // held chunks, gen light sources, and warm-pass tickets
     gm: std::sync::atomic::AtomicU8, // 0=survival 1=creative 3=spectator
     fall_from: Mutex<f64>,
     hunger: Mutex<ClientHunger>,
@@ -869,15 +861,6 @@ struct Client {
     // resync bumps it so a stale client echo on 0x0e can be detected.
     inv_state_id: AtomicI32,
     generic_kill_pending: AtomicBool,
-    // `handleUseItemOn` resends `ClientboundBlockUpdatePacket` for the clicked
-    // cell and `clicked + face` at the end of every use_on; the next queued
-    // flush emits them so they carry post-write states like vanilla's tail.
-    use_on_resend: UseOnResend,
-    // Warm-pass state for the chunk sender: per-column frame-build tickets
-    // still in flight and the tick of the last lookup, so a tick never
-    // recomputes a revision for a build already queued (vanilla's ChunkMap
-    // keeps the same "already scheduled" knowledge in its chunk futures).
-    chunk_warm: Mutex<HashMap<(i32, i32), ChunkWarmEntry>>,
 }
 /// One column's warm-pass record: the delivery-pool ticket while a frame
 /// build is queued, and the tick the last cache probe ran. `ticket: None`
@@ -1481,9 +1464,10 @@ fn menu_state_ids() -> &'static Mutex<HashMap<(i32, u8), i32>> {
     IDS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 fn active_cursor_menu_wid(me: &Client) -> u8 {
-    if me.open_chest.lock_unpoison().is_some() {
+    let menus = me.menus.lock_unpoison();
+    if menus.open_chest.is_some() {
         1
-    } else if me.open_furnace.lock_unpoison().is_some() {
+    } else if menus.open_furnace.is_some() {
         2
     } else if me.open_table.get() {
         3
@@ -1513,7 +1497,7 @@ fn menu_state_next(me: &Client, wid: u8) -> i32 {
     match target {
         0 | 0xfe => inv_state_next(me),
         1 => {
-            let mut sync = me.chest_sync.lock_unpoison();
+            let mut sync = me.chest_sync_guard();
             if let Some(s) = sync.as_mut() {
                 s.state_id = (s.state_id + 1) & 0x7fff;
                 s.state_id
@@ -1540,9 +1524,7 @@ fn container_state_stale(me: &Client, wid: u8, click_state_id: i32) -> bool {
     let expected = match wid {
         0 => me.inv_state_id.load(Ordering::Relaxed),
         1 => me
-            .chest_sync
-            .lock_unpoison()
-            .as_ref()
+            .menus.lock_unpoison().chest_sync.as_ref()
             .map_or(0, |sync| sync.state_id),
         2 | 3 => menu_state_ids()
             .lock_unpoison()
@@ -1588,12 +1570,12 @@ fn resend_container_content(me: &Client, wid: u8) {
             }
         }
         1 => {
-            let Some(window) = *me.open_chest.lock_unpoison() else {
+            let Some(window) = me.menus.lock_unpoison().open_chest else {
                 return;
             };
             let slots = chest_window_slots(window);
             let state_id = {
-                let mut sync = me.chest_sync.lock_unpoison();
+                let mut sync = me.chest_sync_guard();
                 let sync = sync.get_or_insert_with(|| ChestSyncState {
                     window,
                     anchor: None,
@@ -1614,7 +1596,7 @@ fn resend_container_content(me: &Client, wid: u8) {
             }
         }
         2 => {
-            let Some((dim, x, y, z)) = *me.open_furnace.lock_unpoison() else {
+            let Some((dim, x, y, z)) = me.menus.lock_unpoison().open_furnace else {
                 return;
             };
             write_varint(&mut q, i64::from(menu_state_next(me, 2)));
@@ -1627,7 +1609,7 @@ fn resend_container_content(me: &Client, wid: u8) {
             }
         }
         3 => {
-            let craft9 = me.craft9.lock_unpoison().clone();
+            let craft9 = me.menus.lock_unpoison().craft9.clone();
             write_varint(&mut q, i64::from(menu_state_next(me, 3)));
             write_varint(&mut q, 46);
             let result = craft3_result(&craft9).unwrap_or_default();
@@ -1675,13 +1657,17 @@ fn live_valid_quickcraft_type(kind: i32, creative: bool) -> bool {
 }
 fn legacy_slot_may_place(me: &Client, wsl: i16, stack: &Stack) -> bool {
     if wsl < 0 { return false; }
-    if let Some(open) = *me.open_chest.lock_unpoison() {
+    let (open_chest, has_furnace) = {
+        let menus = me.menus.lock_unpoison();
+        (menus.open_chest, menus.open_furnace.is_some())
+    };
+    if let Some(open) = open_chest {
         let rows = chest_window_slot_count(open);
         if wsl >= rows + 36 { return false; }
         return !(wsl < rows && open_shulker_window_rows(open).is_some_and(|s| wsl < s)
             && !shulker_menu_slot_accepts(stack.0));
     }
-    if me.open_furnace.lock_unpoison().is_some() { return (3..39).contains(&wsl); }
+    if has_furnace { return (3..39).contains(&wsl); }
     if me.open_table.get() { return (1..=45).contains(&wsl); }
     (9..=45).contains(&wsl) || (1..=4).contains(&wsl)
         || ((5..=8).contains(&wsl) && armor_slot_for(stack.0) == wsl)
@@ -1689,24 +1675,42 @@ fn legacy_slot_may_place(me: &Client, wsl: i16, stack: &Stack) -> bool {
 fn drag_paint_click(me: &Client, slot: i16, button: i32) {
     let (header, kind) = (quickcraft_header(button), quickcraft_type(button));
     let carried = me.cursor.lock_unpoison().clone();
-    let mut dr = me.drag.lock_unpoison();
     match header {
-        0 => { dr.1.clear(); dr.0 = if carried.1 == 0 || kind > 1 { -1 } else { button }; }
+        0 => {
+            let mut dr = me.drag_guard();
+            dr.1.clear();
+            dr.0 = if carried.1 == 0 || kind > 1 { -1 } else { button };
+        }
         1 => {
-            let active = dr.0 >= 0 && quickcraft_header(dr.0) == 0 && quickcraft_type(dr.0) == kind;
-            if active && !dr.1.contains(&slot) && carried.1 > 0
-                && (kind == 2 || i32::from(carried.1) > dr.1.len() as i32)
-                && legacy_slot_may_place(me, slot, &carried)
-            {
+            let can_add = {
+                let dr = me.drag_guard();
+                dr.0 >= 0
+                    && quickcraft_header(dr.0) == 0
+                    && quickcraft_type(dr.0) == kind
+                    && !dr.1.contains(&slot)
+                    && carried.1 > 0
+                    && (kind == 2 || i32::from(carried.1) > dr.1.len() as i32)
+            };
+            if can_add && legacy_slot_may_place(me, slot, &carried) {
                 let existing = open_window_slot_stack(me, slot);
-                if existing.is_some() && can_item_quick_replace(existing.as_ref(), &carried, true) { dr.1.push(slot); }
+                if existing.is_some() && can_item_quick_replace(existing.as_ref(), &carried, true) {
+                    let mut dr = me.drag_guard();
+                    if !dr.1.contains(&slot) {
+                        dr.1.push(slot);
+                    }
+                }
             }
         }
         2 => {
-            let active = dr.0 >= 0 && quickcraft_header(dr.0) == 0 && quickcraft_type(dr.0) == kind;
-            let painted = std::mem::take(&mut dr.1);
-            dr.0 = -1;
-            drop(dr);
+            let (active, painted) = {
+                let mut dr = me.drag_guard();
+                let active = dr.0 >= 0
+                    && quickcraft_header(dr.0) == 0
+                    && quickcraft_type(dr.0) == kind;
+                let painted = std::mem::take(&mut dr.1);
+                dr.0 = -1;
+                (active, painted)
+            };
             if !active || carried.1 == 0 || painted.is_empty() { return; }
             let mut cur = me.cursor.lock_unpoison();
             if cur.1 == 0 { return; }
@@ -2233,7 +2237,7 @@ fn window0_swap_click(me: &Arc<Client>, slot: i16, hand_slot: i16) -> bool {
     let creative = me.gm.get() == 1;
     let selected = me.held.get();
     let mut inv = me.inv.lock_unpoison();
-    let mut grid = me.craft.lock_unpoison();
+    let mut grid = me.craft_guard();
     let (result_slot, armor_slot, grid_slot) = (slot == 0, (5..=8).contains(&slot), (1..=4).contains(&slot));
     let mut target = if result_slot { craft_result(&grid).unwrap_or_default() }
         else if grid_slot { grid.get(&slot).cloned().unwrap_or_default() }
@@ -2288,7 +2292,7 @@ fn window0_swap_click(me: &Arc<Client>, slot: i16, hand_slot: i16) -> bool {
     drop(inv);
     if changed {
         if result_slot || grid_slot {
-            let grid = me.craft.lock_unpoison().clone();
+            let grid = me.menus.lock_unpoison().craft.clone();
             resync_slot(me, 0, 0, &craft_result(&grid).unwrap_or_default());
             for index in 1..=4i16 { resync_slot(me, 0, index, &grid.get(&index).cloned().unwrap_or_default()); }
         } else {
@@ -2441,7 +2445,7 @@ mod lane_3_fix_6_tests {
         assert_eq!(me.inv.lock_unpoison().get(&5).map(|s| s.0), Some(item("diamond_helmet")));
         {
             let mut inv = me.inv.lock_unpoison();
-            let mut grid = me.craft.lock_unpoison();
+            let mut grid = me.craft_guard();
             window0_quick_move_slot(&mut inv, &mut grid, 9);
         }
         {
@@ -2449,10 +2453,10 @@ mod lane_3_fix_6_tests {
             assert_eq!(inv.get(&45).map(|s| s.0), Some(item("shield")));
             assert!(!inv.contains_key(&9));
         }
-        me.craft.lock_unpoison().insert(1, stack("oak_log", 1));
+        me.menus.lock_unpoison().craft.insert(1, stack("oak_log", 1));
         assert!(window0_swap_click(&me, 0, 36));
         assert_eq!(me.inv.lock_unpoison().get(&36).map(|s| s.0), Some(item("oak_planks")));
-        assert!(me.craft.lock_unpoison().is_empty());
+        assert!(me.menus.lock_unpoison().craft.is_empty());
     }
     #[test]
     fn anvil_wear_reports_only_the_break_to_air() {

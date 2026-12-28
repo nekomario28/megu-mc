@@ -128,7 +128,7 @@ fn reference_tick() {
     }
     let cs: Vec<Arc<Client>> = { clients().lock_unpoison().iter().cloned().collect() };
     for c in cs {
-        let fp = *c.open_furnace.lock_unpoison();
+        let fp = c.menus.lock_unpoison().open_furnace;
         if let Some((DimId::Overworld, x, y, z)) = fp {
             let fp = (x, y, z);
             if dirty_pos.contains(&fp) {

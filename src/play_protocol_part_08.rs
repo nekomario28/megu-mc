@@ -1036,7 +1036,7 @@ fn should_occlude_underground(
 fn resend_loaded_chunks(me: &Client, occluded: bool) {
     let (dim, px, _py, pz, ..) = client_dim_pos(me);
     let (pcx, pcz) = (spatial_chunk_coord(px), spatial_chunk_coord(pz));
-    let mut ordered: Vec<(i32, i32)> = me.chunks.lock_unpoison().iter().copied().collect();
+    let mut ordered: Vec<(i32, i32)> = me.chunks_state.lock_unpoison().chunks.iter().copied().collect();
     ordered.sort_by_key(|&(cx, cz)| {
         let (dx, dz) = (cx - pcx, cz - pcz);
         dx * dx + dz * dz
@@ -1050,7 +1050,7 @@ fn resend_loaded_chunks(me: &Client, occluded: bool) {
             return;
         }
         let frame = {
-            let mut gen = me.gen_sources.lock_unpoison();
+            let mut gen = me.gen_sources_guard();
             cached_chunk_frame(compression, &mut gen, dim, cx, cz, occluded)
         };
         let mut sock = me.sock.lock_unpoison();
@@ -1262,8 +1262,12 @@ fn chunk_send_for_client(client: &Client, announce_center: bool) -> bool {
     if *client.dim.lock_unpoison() != dim {
         return true;
     }
-    let mut chunks = client.chunks.lock_unpoison();
-    let mut gen = client.gen_sources.lock_unpoison();
+    let mut cs = client.chunks_state.lock_unpoison();
+    let ClientChunks {
+        chunks,
+        gen_sources: gen,
+        ..
+    } = &mut *cs;
     let __t1 = __t.elapsed();
     // `client.sock` is deliberately NOT held here: sends lock it per wire
     // operation so a delivery wait on `SAVE_LOCK`/worldgen never parks the
@@ -1274,8 +1278,8 @@ fn chunk_send_for_client(client: &Client, announce_center: bool) -> bool {
         &mut csock,
         &mut seen,
         &mut ack,
-        &mut chunks,
-        &mut gen,
+        chunks,
+        gen,
         dim,
         window,
         occluded,
@@ -1324,7 +1328,7 @@ fn warm_chunk_frames(
     let tick = TICK_IDX.load(Ordering::Relaxed);
     // Released before `gen`/`chunk_warm` are taken: the send pass holds
     // `chunks → gen`, so nesting them the other way could deadlock.
-    let sent = client.chunks.lock_unpoison();
+    let sent = client.chunks_guard();
     in_window.clear();
     let mut warm = megu_core::coords::CoordSet::<(i32, i32)>::default();
     // Modest forward lead (in chunks, capped at 2) only during rapid motion;
@@ -1383,11 +1387,15 @@ fn warm_chunk_frames(
         }
     }
     drop(sent);
-    let mut warm_state = client.chunk_warm.lock_unpoison();
+    let mut cs = client.chunks_state.lock_unpoison();
+    let ClientChunks {
+        chunk_warm: warm_state,
+        gen_sources: gen,
+        ..
+    } = &mut *cs;
     // Drop leftovers from a previous dimension so a `0x47` Respawn can never
     // leak old-dimension section counts.
     warm_state.retain(|_, e| e.dim == dim);
-    let mut gen = client.gen_sources.lock_unpoison();
     let compression = with_sock(&client.sock, |s| socket_compression(s));
     // Harvest resolved builds first: `Uncached` carries the chunk's own emitters
     // — the same insert the send loop performs — while `Cached` also carries the
@@ -1405,7 +1413,7 @@ fn warm_chunk_frames(
     for (c, outcome) in resolved {
         warm_state.remove(&c);
         if let Some(outcome) = outcome {
-            harvest_warm_outcome(&mut warm_state, &mut gen, dim, c, &outcome, tick);
+            harvest_warm_outcome(warm_state, gen, dim, c, &outcome, tick);
             let ready_frame = match outcome.as_ref() {
                 FrameOutcome::Cached { frame, .. } => Some(Arc::clone(frame)),
                 FrameOutcome::Uncached { packet, .. } => Some(
@@ -1459,14 +1467,14 @@ fn warm_chunk_frames(
     if !seed_targets.is_empty() {
         chunk_packet_cache()
             .lock_unpoison()
-            .seed_emitters(current_gen_seq(), dim, occluded, &seed_targets, &mut gen);
+            .seed_emitters(current_gen_seq(), dim, occluded, &seed_targets, gen);
     }
     // For unoccluded worldgen, also seed `gen` from emitters harvested on the
     // `stream_gen` workers, so 3x3 neighbour light settles without throwaway
     // preliminary frames or outer-halo wire packets.
     let stream_emitters_mode = worldgen::enabled() && !occluded && allow_generate;
     if stream_emitters_mode {
-        crate::seed_published_emitters(dim, &warm_ordered, &mut gen);
+        crate::seed_published_emitters(dim, &warm_ordered, gen);
         for (&c, e) in warm_state.iter_mut() {
             if gen.contains_key(&c) || e.gen_ticket.as_ref().is_some_and(|t| t.peek().is_some()) {
                 e.gen_ticket = None;
@@ -1526,7 +1534,7 @@ fn warm_chunk_frames(
                 if gen.contains_key(&(cx, cz)) {
                     continue;
                 }
-                if ensure_gen_in_flight(&mut warm_state, &mut gen_in_flight, cx, cz) {
+                if ensure_gen_in_flight(warm_state, &mut gen_in_flight, cx, cz) {
                     continue;
                 }
             } else if !chunk_light_settled(dim, cx, cz, &gen, allow_generate) {
@@ -1537,7 +1545,7 @@ fn warm_chunk_frames(
                         if gen.contains_key(&(nx, nz)) {
                             continue;
                         }
-                        if ensure_gen_in_flight(&mut warm_state, &mut gen_in_flight, nx, nz) {
+                        if ensure_gen_in_flight(warm_state, &mut gen_in_flight, nx, nz) {
                             waiting_on_gen = true;
                         }
                     }
@@ -1558,9 +1566,9 @@ fn warm_chunk_frames(
         if !warm_probe_due(warm_state.get(&(cx, cz)), tick) {
             continue;
         }
-        match chunk_frame_lookup(compression, &mut gen, dim, cx, cz, occluded) {
+        match chunk_frame_lookup(compression, gen, dim, cx, cz, occluded) {
             ChunkFrameLookup::Hit(frame) => {
-                rearm_warm_recheck(&mut warm_state, dim, (cx, cz), tick);
+                rearm_warm_recheck(warm_state, dim, (cx, cz), tick);
                 if let Some(entry) = warm_state.get_mut(&(cx, cz)) {
                     entry.ready = Some(frame);
                 }

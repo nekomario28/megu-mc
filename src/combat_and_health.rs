@@ -435,7 +435,7 @@ fn broadcast_xp_orb_spawns_to_dim(dim: DimId, orbs: &[(i32, f64, f64, f64, i16)]
         let view = client.view.get();
         let mut to_send: Vec<(i32, f64, f64, f64, i16)> = Vec::new();
         {
-            let chunks = client.chunks.lock_unpoison();
+            let chunks = client.chunks_guard();
             if chunks.is_empty() {
                 continue;
             }

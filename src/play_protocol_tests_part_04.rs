@@ -217,9 +217,9 @@ mod chunk_warm_eviction_tests {
         }
 
         let (client, _peer) = crate::effect_tests::client_pair();
-        *client.gen_sources.lock_unpoison() = seed_gen;
+        client.chunks_state.lock_unpoison().gen_sources = seed_gen;
         {
-            let mut sent = client.chunks.lock_unpoison();
+            let mut sent = client.chunks_guard();
             for &(cx, cz) in &columns {
                 if (cx, cz) != target {
                     sent.insert((cx, cz));
@@ -242,7 +242,7 @@ mod chunk_warm_eviction_tests {
             &mut megu_core::coords::CoordSet::default(),
         );
         {
-            let warm = client.chunk_warm.lock_unpoison();
+            let warm = client.chunk_warm_guard();
             let entry = warm
                 .get(&target)
                 .expect("a verified hit still owes re-validation");
@@ -250,9 +250,7 @@ mod chunk_warm_eviction_tests {
         }
         assert!(
             client
-                .gen_sources
-                .lock_unpoison()
-                .contains_key(&target),
+                .chunks_state.lock_unpoison().gen_sources.contains_key(&target),
             "the hit keeps the emitters the eviction will outlive"
         );
 
@@ -287,7 +285,7 @@ mod chunk_warm_eviction_tests {
         // frame — `select_batch`'s Hit-only resolve would Miss forever
         // without the re-arm.
         {
-            let mut gen = client.gen_sources.lock_unpoison();
+            let mut gen = client.gen_sources_guard();
             assert!(gen.contains_key(&target), "the column stays gen-covered");
             assert!(
                 matches!(
@@ -313,7 +311,7 @@ mod chunk_warm_eviction_tests {
             &mut megu_core::coords::CoordSet::default(),
         );
         let ticket = {
-            let warm = client.chunk_warm.lock_unpoison();
+            let warm = client.chunk_warm_guard();
             warm.get(&target)
                 .and_then(|e| e.ticket.clone())
                 .expect("an evicted frame re-arms a build on the retry cadence")
@@ -340,7 +338,7 @@ mod chunk_warm_eviction_tests {
             &mut megu_core::coords::CoordSet::default(),
         );
         {
-            let mut gen = client.gen_sources.lock_unpoison();
+            let mut gen = client.gen_sources_guard();
             assert!(
                 matches!(
                     chunk_frame_lookup(None, &mut gen, dim, target.0, target.1, false),
@@ -350,7 +348,7 @@ mod chunk_warm_eviction_tests {
             );
         }
         {
-            let warm = client.chunk_warm.lock_unpoison();
+            let warm = client.chunk_warm_guard();
             let entry = warm
                 .get(&target)
                 .expect("the re-verified column keeps its recheck");

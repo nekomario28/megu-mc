@@ -1434,7 +1434,7 @@ fn natural_spawn_light_sources_into(
     out.clear();
     for client in clients {
         // Chunk streaming takes these locks in this order.
-        let sources = client.gen_sources.lock_unpoison();
+        let sources = client.gen_sources_guard();
         if *client.dim.lock_unpoison() != dim {
             continue;
         }
@@ -5921,7 +5921,7 @@ fn spawn_nether_natural_dim_scratch(tick: u64, dim: DimId, scratch: &mut SpawnTi
     chunks.clear();
     loaded.clear();
     for client in &clients {
-        let held = client.chunks.lock_unpoison();
+        let held = client.chunks_guard();
         if *client.dim.lock_unpoison() == dim {
             loaded.extend(held.iter().copied());
         }

@@ -14361,7 +14361,7 @@ fn break_generated_cart(target_eid: i32, drop_loot: bool) -> bool {
         let key = ContainerKey::Cart(uuid);
         for c in client_snapshot() {
             let close = {
-                let mut open = c.open_chest.lock_unpoison();
+                let mut open = c.open_chest_guard();
                 if open.is_some_and(|(a, b)| a == key || b == Some(key)) {
                     *open = None;
                     true
@@ -14370,7 +14370,7 @@ fn break_generated_cart(target_eid: i32, drop_loot: bool) -> bool {
                 }
             };
             if close {
-                *c.chest_sync.lock_unpoison() = None;
+                c.menus.lock_unpoison().chest_sync = None;
                 if let Ok(mut w) = c.sock.lock() {
                     let _ = send_packet(&mut w, 0x12, vec![1u8]);
                 }
@@ -15062,7 +15062,7 @@ impl SpawnerRuntimeWorld<'_> {
                 if *c.dim.lock_unpoison() != dim {
                     continue;
                 }
-                let g = c.gen_sources.lock_unpoison();
+                let g = c.gen_sources_guard();
                 for (&k, v) in g.iter() {
                     merged.entry(k).or_insert_with(|| v.clone());
                 }
@@ -19428,9 +19428,7 @@ fn apply_queued_block_updates() {
     // use_on; they precede the dirty-cell batch like vanilla's tail sends.
     for c in client_snapshot() {
         if let Some((dim, rx, ry, rz, rface)) = c
-            .use_on_resend
-            .lock_unpoison()
-            .take()
+            .menus.lock_unpoison().use_on_resend.take()
         {
             let (fx, fy, fz) = FACE_OFF[(rface.clamp(0, 5)) as usize];
             for (px, py, pz) in [(rx, ry, rz), (rx + fx, ry + fy, rz + fz)] {
@@ -31388,9 +31386,7 @@ fn light_pass_once() {
         let dim = *client.dim.lock_unpoison();
         held.entry(dim).or_default().extend(
             client
-                .chunks
-                .lock_unpoison()
-                .iter()
+                .chunks_state.lock_unpoison().chunks.iter()
                 .copied(),
         );
     }
@@ -39870,9 +39866,7 @@ mod mineshaft_runtime_tests {
         send_packet(&mut sock, 0x0f, vec![1u8]).unwrap();
         let wait_close = Instant::now() + Duration::from_secs(2);
         while me
-            .open_chest
-            .lock_unpoison()
-            .is_some()
+            .menus.lock_unpoison().open_chest.is_some()
         {
             assert!(
                 Instant::now() < wait_close,
@@ -39993,9 +39987,7 @@ mod mineshaft_runtime_tests {
             .lock_unpoison()
             .contains_key(&EntityContainerKey::Cart(cart_uuid)));
         assert!(me
-            .open_chest
-            .lock_unpoison()
-            .is_none());
+            .menus.lock_unpoison().open_chest.is_none());
         let dropped: Vec<(i64, u8)> = drops()
             .lock_unpoison()
             .iter()
@@ -40490,9 +40482,7 @@ mod mineshaft_runtime_tests {
                 "blocked container at {pos:?} must not open or emit blockEvent"
             );
             assert!(alice
-                .open_chest
-                .lock_unpoison()
-                .is_none());
+                .menus.lock_unpoison().open_chest.is_none());
         }
 
         // 2. Barrel and minecart chest under stone still open normally.
@@ -40503,15 +40493,11 @@ mod mineshaft_runtime_tests {
             "barrel under stone must still open"
         );
         assert!(alice
-            .open_chest
-            .lock_unpoison()
-            .is_some());
+            .menus.lock_unpoison().open_chest.is_some());
         send_packet(&mut sock_a, 0x0f, vec![1u8]).unwrap();
         let wait_close = Instant::now() + Duration::from_secs(2);
         while alice
-            .open_chest
-            .lock_unpoison()
-            .is_some()
+            .menus.lock_unpoison().open_chest.is_some()
         {
             assert!(Instant::now() < wait_close);
             std::thread::sleep(Duration::from_millis(5));
@@ -40530,9 +40516,7 @@ mod mineshaft_runtime_tests {
         game_tick(|_, tick| tick());
         assert_eq!(wait_packet(&mut sock_a, 0x12), vec![1u8]);
         assert!(alice
-            .open_chest
-            .lock_unpoison()
-            .is_none());
+            .menus.lock_unpoison().open_chest.is_none());
 
         // 3. Alice & Bob open the unblocked double chest -> Alice clicks -> Bob gets 0x15 on tick.
         *alice.pos.lock_unpoison() = (4.5, 70.0, 1.5, 0.0, 0.0, true);
@@ -40586,9 +40570,7 @@ mod mineshaft_runtime_tests {
         game_tick(|_, tick| tick());
         assert_eq!(wait_packet(&mut sock_a, 0x12), vec![1u8]);
         assert!(alice
-            .open_chest
-            .lock_unpoison()
-            .is_none());
+            .menus.lock_unpoison().open_chest.is_none());
 
         let mut dropped_counts = Vec::new();
         for _ in 0..2 {
@@ -40721,9 +40703,7 @@ mod mineshaft_runtime_tests {
         send_packet(&mut sock_a, 0x0f, vec![1u8]).unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
         while alice
-            .open_chest
-            .lock_unpoison()
-            .is_some()
+            .menus.lock_unpoison().open_chest.is_some()
         {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
@@ -40775,9 +40755,7 @@ mod mineshaft_runtime_tests {
         set_block(ender_pos.0, ender_pos.1, ender_pos.2, 0);
         assert_eq!(wait_packet(&mut sock_a, 0x12), vec![1u8]);
         assert!(alice
-            .open_chest
-            .lock_unpoison()
-            .is_none());
+            .menus.lock_unpoison().open_chest.is_none());
         assert_eq!(
             entity_containers()
                 .lock_unpoison()
@@ -41317,9 +41295,7 @@ mod mineshaft_runtime_tests {
         let (client, mut receiver) = effect_tests::client_pair();
         *client.pos.lock_unpoison() = (2.0, 70.0, 0.5, 0.0, 0.0, true);
         client
-            .chunks
-            .lock_unpoison()
-            .insert((0, 0));
+            .chunks_state.lock_unpoison().chunks.insert((0, 0));
         let client = Arc::new(client);
         clients()
             .lock_unpoison()
@@ -41594,9 +41570,7 @@ mod mineshaft_runtime_tests {
         let (client, mut receiver) = effect_tests::client_pair();
         *client.pos.lock_unpoison() = (4.5, 70.0, 4.5, 0.0, 0.0, true);
         client
-            .chunks
-            .lock_unpoison()
-            .insert((0, 0));
+            .chunks_state.lock_unpoison().chunks.insert((0, 0));
         let client = Arc::new(client);
         clients()
             .lock_unpoison()

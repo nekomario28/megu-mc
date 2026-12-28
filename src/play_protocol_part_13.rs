@@ -492,8 +492,10 @@ fn drop_player_items_on_death(player: &Client) {
     if cursor.1 > 0 {
         spill.push(cursor);
     }
-    for grid in [&player.craft, &player.craft9] {
-        spill.extend(std::mem::take(&mut *grid.lock_unpoison()).into_values());
+    {
+        let mut menus = player.menus.lock_unpoison();
+        spill.extend(std::mem::take(&mut menus.craft).into_values());
+        spill.extend(std::mem::take(&mut menus.craft9).into_values());
     }
     for (item, cnt, comps) in spill
         .into_iter()

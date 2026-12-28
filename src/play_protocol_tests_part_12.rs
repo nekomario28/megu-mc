@@ -517,7 +517,7 @@ mod connection_limits_wire_tests {
         let entities = [arrow];
         play_wire_test_support::sync_entity_interest(&client, &entities);
         assert!(!client.seen.lock_unpoison().contains(&eid));
-        client.chunks.lock_unpoison().insert((1, 0));
+        client.chunks_state.lock_unpoison().chunks.insert((1, 0));
         play_wire_test_support::sync_entity_interest(&client, &entities);
         assert_eq!(
             read_packet(&mut peer, deadline()),
@@ -555,7 +555,7 @@ mod connection_limits_wire_tests {
         assert!(!entity_in_tracking_range((0.0, 0.0), (64.0, 64.0), 4, 8));
         assert!(!entity_in_tracking_range((0.0, 0.0), (64.01, 0.0), 4, 8));
         assert!(!entity_in_tracking_range((0.0, 0.0), (33.0, 0.0), 4, 2));
-        client.chunks.lock_unpoison().clear();
+        client.chunks_state.lock_unpoison().chunks.clear();
         play_wire_test_support::sync_entity_interest(&client, &entities);
         assert_eq!(
             read_packet(&mut peer, deadline()),

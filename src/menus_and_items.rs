@@ -1260,7 +1260,7 @@ fn broadcast_drop_spawn_to_dim(dim: DimId, drop: &Drop) {
         }
         let view = client.view.get();
         let in_range = {
-            let chunks = client.chunks.lock_unpoison();
+            let chunks = client.chunks_guard();
             !chunks.is_empty()
                 && chunks.contains(&chunk)
                 && entity_in_tracking_range((px, pz), (drop.x, drop.z), range, view)
@@ -2038,7 +2038,7 @@ fn furnace_tick() {
         wake_comparator_output_signal(pos.0, (pos.1, pos.2, pos.3));
     }
     for c in client_snapshot() {
-        let fp = *c.open_furnace.lock_unpoison();
+        let fp = c.menus.lock_unpoison().open_furnace;
         let Some(pos @ (dim, x, y, z)) = fp else {
             continue;
         };
@@ -2954,7 +2954,7 @@ fn hopper_sched_result(dim: DimId, pos: BlockPos, did_work: bool) {
 fn hopper_furnace_sync(pos: DimBlockPos) {
     let slots = furnace_slot_snapshot_dim(pos.0, (pos.1, pos.2, pos.3));
     for client in client_snapshot() {
-        if *client.open_furnace.lock_unpoison() == Some(pos) {
+        if client.menus.lock_unpoison().open_furnace == Some(pos) {
             let inv = client.inv.lock_unpoison().clone();
             furnace_push_items_snap(&client, &inv, &slots);
         }
@@ -10131,7 +10131,7 @@ fn broadcast_block_update(audience: &[Arc<Client>], pos: BlockPos, state: u32) {
     fanout_in(
         audience,
         |c| {
-            if c.chunks.lock_unpoison().contains(&chunk) {
+            if c.chunks_state.lock_unpoison().chunks.contains(&chunk) {
                 return true;
             }
             let at = *c.pos.lock_unpoison();
@@ -10235,9 +10235,7 @@ fn window_live_for(
     }
     if matches!(open, (ContainerKey::EnderChest(_), None)) {
         let anchor = c
-            .chest_sync
-            .lock_unpoison()
-            .as_ref()
+            .menus.lock_unpoison().chest_sync.as_ref()
             .filter(|s| s.window == open)
             .and_then(|s| s.anchor);
         let client_dim = *c.dim.lock_unpoison();
@@ -10259,7 +10257,7 @@ fn invalidate_container_windows(
     let mut closed = 0;
     for c in audience {
         let had = {
-            let mut open = c.open_chest.lock_unpoison();
+            let mut open = c.open_chest_guard();
             if open.is_some_and(|(a, b)| a == key || b == Some(key)) {
                 *open = None;
                 true
@@ -10268,7 +10266,7 @@ fn invalidate_container_windows(
             }
         };
         if had {
-            *c.chest_sync.lock_unpoison() = None;
+            c.menus.lock_unpoison().chest_sync = None;
         }
         if had {
             if let Ok(mut w) = c.sock.lock() {
@@ -10291,7 +10289,7 @@ fn invalidate_container_windows_dim(
     let mut closed = 0;
     for c in audience {
         let had = {
-            let mut open = c.open_chest.lock_unpoison();
+            let mut open = c.open_chest_guard();
             if open.is_some_and(|(a, b)| a == key || b == Some(key)) {
                 *open = None;
                 true
@@ -10300,7 +10298,7 @@ fn invalidate_container_windows_dim(
             }
         };
         if had {
-            *c.chest_sync.lock_unpoison() = None;
+            c.menus.lock_unpoison().chest_sync = None;
         }
         if had {
             if let Ok(mut w) = c.sock.lock() {
@@ -10328,14 +10326,13 @@ fn invalidate_ender_chest_windows_dim(
             continue;
         }
         let had = {
-            let mut open = c.open_chest.lock_unpoison();
-            let mut sync = c.chest_sync.lock_unpoison();
-            let matches_anchor = open.is_some_and(|(a, b)| {
+            let mut menus = c.menus.lock_unpoison();
+            let matches_anchor = menus.open_chest.is_some_and(|(a, b)| {
                 matches!(a, ContainerKey::EnderChest(_)) && b.is_none()
-            }) && sync.as_ref().and_then(|s| s.anchor) == Some(pos);
+            }) && menus.chest_sync.as_ref().and_then(|s| s.anchor) == Some(pos);
             if matches_anchor {
-                *open = None;
-                *sync = None;
+                menus.open_chest = None;
+                menus.chest_sync = None;
                 true
             } else {
                 false
@@ -10901,11 +10898,9 @@ fn chest_window_halves(open: (ContainerKey, Option<ContainerKey>)) -> Vec<BlockP
 type OpenWindowAnchor = ((ContainerKey, Option<ContainerKey>), Option<BlockPos>);
 
 fn client_open_window_and_anchor(c: &Client) -> Option<OpenWindowAnchor> {
-    let open = (*c.open_chest.lock_unpoison())?;
+    let open = (c.menus.lock_unpoison().open_chest)?;
     let anchor = c
-        .chest_sync
-        .lock_unpoison()
-        .as_ref()
+        .menus.lock_unpoison().chest_sync.as_ref()
         .filter(|s| s.window == open)
         .and_then(|s| s.anchor);
     Some((open, anchor))
@@ -11122,15 +11117,13 @@ fn chest_viewer_tick_on(audience: &[Arc<Client>]) {
     }
     let mut updates = CHEST_SYNC_SCRATCH.with(scratch_take);
     for c in audience {
-        let open = *c.open_chest.lock_unpoison();
+        let open = c.menus.lock_unpoison().open_chest;
         let Some(win) = open else {
-            *c.chest_sync.lock_unpoison() = None;
+            c.menus.lock_unpoison().chest_sync = None;
             continue;
         };
         let anchor = c
-            .chest_sync
-            .lock_unpoison()
-            .as_ref()
+            .menus.lock_unpoison().chest_sync.as_ref()
             .filter(|s| s.window == win)
             .and_then(|s| s.anchor);
         if !chest_still_valid(c, win, anchor) {
@@ -11139,8 +11132,8 @@ fn chest_viewer_tick_on(audience: &[Arc<Client>]) {
             let client_dim = *c.dim.lock_unpoison();
             let halves = client_window_halves_dim(win, anchor, client_dim);
             let before = chest_opener_snapshot_dim(audience, &halves);
-            *c.open_chest.lock_unpoison() = None;
-            *c.chest_sync.lock_unpoison() = None;
+            c.menus.lock_unpoison().open_chest = None;
+            c.menus.lock_unpoison().chest_sync = None;
             if let Ok(mut w) = c.sock.lock() {
                 let _ = send_packet(&mut w, 0x12, vec![1u8]);
             }
@@ -11155,7 +11148,7 @@ fn chest_viewer_tick_on(audience: &[Arc<Client>]) {
         updates.clear();
         {
             let all = ContainerWindowLock::lock(win.0);
-            let mut sync_guard = c.chest_sync.lock_unpoison();
+            let mut sync_guard = c.chest_sync_guard();
             let sync = sync_guard.get_or_insert_with(|| ChestSyncState {
                 window: win,
                 anchor,
@@ -18257,8 +18250,8 @@ fn open_chest_for_client(
         stat_increment_container_open(me, block);
     }
     let initial = chest_window_slots(window);
-    *me.open_chest.lock_unpoison() = Some(window);
-    *me.chest_sync.lock_unpoison() = Some(ChestSyncState {
+    me.menus.lock_unpoison().open_chest = Some(window);
+    me.menus.lock_unpoison().chest_sync = Some(ChestSyncState {
         window,
         anchor,
         state_id: 0,
@@ -18267,7 +18260,7 @@ fn open_chest_for_client(
     // Vanilla's `sendInitial` runs `incrementStateId()` on the fresh menu: the
     // open snapshot carries 1 and every later delta continues from there.
     let open_state_id = {
-        let mut sync_guard = me.chest_sync.lock_unpoison();
+        let mut sync_guard = me.chest_sync_guard();
         let Some(sync) = sync_guard.as_mut() else {
             return;
         };
@@ -18783,8 +18776,8 @@ fn paint_slot(me: &Client, wsl: i16, per: u8, cur: &mut Stack) {
     if per == 0 || cur.1 < per {
         return;
     }
-    let chest_pos = *me.open_chest.lock_unpoison();
-    let furnace_pos = *me.open_furnace.lock_unpoison();
+    let chest_pos = me.menus.lock_unpoison().open_chest;
+    let furnace_pos = me.menus.lock_unpoison().open_furnace;
     if let Some((cp, cp2)) = chest_pos {
         if !window_live_for(me, (cp, cp2)) {
             invalidate_client_chest_window(&client_snapshot(), me, (cp, cp2));
@@ -18833,7 +18826,7 @@ fn paint_slot(me: &Client, wsl: i16, per: u8, cur: &mut Stack) {
                 resync_slot(me, 3, wsl, stack);
             }
         } else if (1..=9).contains(&wsl) {
-            let mut grid = me.craft9.lock_unpoison();
+            let mut grid = me.craft9_guard();
             let stack = grid.entry(wsl).or_default();
             if paint_stack_into_slot(stack, cur, per) {
                 resync_slot(me, 3, wsl, stack);
@@ -18849,7 +18842,7 @@ fn paint_slot(me: &Client, wsl: i16, per: u8, cur: &mut Stack) {
                 resync_slot(me, 0, wsl, st);
             }
         } else if (1..=4).contains(&wsl) {
-            let mut grid = me.craft.lock_unpoison();
+            let mut grid = me.craft_guard();
             let st = grid.entry(wsl).or_insert((0, 0, Vec::new()));
             if paint_stack_into_slot(st, cur, per) {
                 resync_slot(me, 0, wsl, st);
@@ -18864,7 +18857,7 @@ fn send_chest_slot(me: &Client, wslot: i16, st: &Stack) {
         (0, 0, Vec::new())
     };
     let (state_id, anchor) = {
-        let mut sync_guard = me.chest_sync.lock_unpoison();
+        let mut sync_guard = me.chest_sync_guard();
         if let Some(sync) = sync_guard.as_mut() {
             sync.state_id = (sync.state_id + 1) & 0x7fff;
             if wslot >= 0 {
@@ -18888,7 +18881,7 @@ fn send_chest_slot(me: &Client, wslot: i16, st: &Stack) {
     // mode and drag paint funnels through here): vanilla `setChanged` on the
     // container wakes its output-signal neighbours. No guard is held here.
     if wslot >= 0 {
-        let window = *me.open_chest.lock_unpoison();
+        let window = me.menus.lock_unpoison().open_chest;
         if let Some((first, second)) = window {
             let chest_rows = if second.is_some() { 54 } else { 27 };
             if (0..chest_rows).contains(&wslot) {
@@ -18913,7 +18906,7 @@ fn send_chest_slot(me: &Client, wslot: i16, st: &Stack) {
 fn resync_slot(me: &Client, wid: u8, wslot: i16, st: &Stack) {
     if wid == 1 {
         send_chest_slot(me, wslot, st);
-        if let Some((first, second)) = *me.open_chest.lock_unpoison() {
+        if let Some((first, second)) = me.menus.lock_unpoison().open_chest {
             let chest_rows = if second.is_some() { 54 } else { 27 };
             if (0..chest_rows).contains(&wslot) {
                 let key = if wslot < 27 { first } else { second.unwrap_or(first) };
@@ -20840,7 +20833,7 @@ fn open_live_block_menu_for_hit(
                 return;
             }
             close_live_menu(c, false, true);
-            *c.open_furnace.lock_unpoison() = Some(key);
+            c.menus.lock_unpoison().open_furnace = Some(key);
             let inv = c.inv.lock_unpoison().clone();
             let slots = furnace_slot_snapshot_dim(dim, (x, y, z));
             open_furnace_window_kind(c, &inv, &slots, kind);
@@ -20939,13 +20932,13 @@ fn open_live_menu(c: &Client, anchor: Option<DimBlockPos>, menu: LiveMenu) {
         let client_dim = *c.dim.lock_unpoison();
         let halves = client_window_halves_dim(window, old_anchor, client_dim);
         let before = chest_opener_snapshot_dim(&audience, &halves);
-        *c.open_chest.lock_unpoison() = None;
-        *c.chest_sync.lock_unpoison() = None;
+        c.menus.lock_unpoison().open_chest = None;
+        c.menus.lock_unpoison().chest_sync = None;
         sync_chest_openers_dim(&audience, &before);
     }
-    *c.open_furnace.lock_unpoison() = None;
+    c.menus.lock_unpoison().open_furnace = None;
     if c.open_table.swap_val(false) {
-        let grid = std::mem::take(&mut *c.craft9.lock_unpoison());
+        let grid = std::mem::take(&mut c.menus.lock_unpoison().craft9);
         return_live_inputs(c, grid.into_values());
     }
 
@@ -33899,7 +33892,7 @@ mod s5_multidim_tests {
         );
         let c = Arc::new(client);
         let win = (ContainerKey::ow(pos), None);
-        *c.open_chest.lock_unpoison() = Some(win);
+        c.menus.lock_unpoison().open_chest = Some(win);
         {
             let mut all = unified_block_entities().lock_unpoison();
             all.insert_container_items(
@@ -33913,7 +33906,7 @@ mod s5_multidim_tests {
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].0, 0x15);
         {
-            let sync = c.chest_sync.lock_unpoison();
+            let sync = c.chest_sync_guard();
             let sync = sync.as_ref().unwrap();
             assert_eq!(sync.last_slots[0], (803, 3, Vec::new()));
             assert_eq!(sync.last_slots.len(), 27);
@@ -33944,7 +33937,7 @@ mod s5_multidim_tests {
         // Idle again.
         chest_viewer_tick_on(std::slice::from_ref(&c));
         assert!(read_frames(&mut rx).is_empty());
-        *c.open_chest.lock_unpoison() = None;
+        c.menus.lock_unpoison().open_chest = None;
         let mut all = unified_block_entities().lock_unpoison();
         all.remove_container_items(ow_block(pos));
     }
@@ -36770,7 +36763,7 @@ mod vanilla_1211_parity_tests {
         let pos = ow_block((0, 70, 0));
         test_region_warm_insert((0, 0));
         let (client, mut rx) = client_pair();
-        *client.open_furnace.lock_unpoison() = Some(pos);
+        client.menus.lock_unpoison().open_furnace = Some(pos);
         clients()
             .lock_unpoison()
             .push(Arc::new(client));
@@ -38154,8 +38147,8 @@ mod container_window_tests {
         let window = (ContainerKey::Block((dim, x, y, z)), None);
         open_chest_for_client(&c, window, None, &HashMap::new(), "Shulker Box");
         let (menu_type, total) = opened_window(&read_frames(&mut rx));
-        *c.open_chest.lock_unpoison() = None;
-        *c.chest_sync.lock_unpoison() = None;
+        c.menus.lock_unpoison().open_chest = None;
+        c.menus.lock_unpoison().chest_sync = None;
         place_block_dim(dim, x, y, z, previous);
         assert_eq!(menu_type, MENU_TYPE_SHULKER_BOX, "MenuType.shulker_box");
         assert_eq!(total, 27 + 36, "twenty-seven container slots");

@@ -140,13 +140,8 @@ pub(super) fn client_pair_with_eid(eid: i32) -> (Client, TcpStream) {
         sock: Mutex::new(sender),
         inv: Mutex::new(HashMap::new()),
         cursor: Mutex::new((0, 0, Vec::new())),
-        drag: Mutex::new((-1, Vec::new())),
-        open_chest: Mutex::new(None),
-        chest_sync: Mutex::new(None),
+        menus: Mutex::new(ClientMenus { drag: (-1, Vec::new()), open_chest: None, chest_sync: None, open_furnace: None, craft: HashMap::new(), craft9: HashMap::new(), use_on_resend: None }),
         chunk_ack: Mutex::new(ChunkFeedback::new(1)),
-        open_furnace: Mutex::new(None),
-        craft: Mutex::new(HashMap::new()),
-        craft9: Mutex::new(HashMap::new()),
         open_table: std::sync::atomic::AtomicBool::new(false),
         actions: Mutex::new(ClientActions { bow_draw: None, dig: None, eat_start: None, last_melee: past, shield_cd: past, pearl_cd: past, portal_at: None, sleeping: None }),
         blocking: std::sync::atomic::AtomicBool::new(false),
@@ -159,8 +154,7 @@ pub(super) fn client_pair_with_eid(eid: i32) -> (Client, TcpStream) {
         xp: Mutex::new(0),
         skin: Mutex::new(None),
         seen: Mutex::new(EntityIntSet::default()),
-        chunks: Mutex::new(HashSet::new()),
-        gen_sources: Mutex::new(HashMap::new()),
+        chunks_state: Mutex::new(ClientChunks { chunks: HashSet::new(), gen_sources: HashMap::new(), chunk_warm: HashMap::new() }),
         gm: std::sync::atomic::AtomicU8::new(0),
         fall_from: Mutex::new(70.0),
         hunger: Mutex::new(ClientHunger { food: 20, sat: 5.0, walk_acc: 0.0 }),
@@ -177,8 +171,6 @@ pub(super) fn client_pair_with_eid(eid: i32) -> (Client, TcpStream) {
         underground_revealed: AtomicBool::new(false),
         inv_state_id: AtomicI32::new(0),
         generic_kill_pending: AtomicBool::new(false),
-        use_on_resend: Mutex::new(None),
-        chunk_warm: Mutex::new(HashMap::new()),
     };
     (client, receiver)
 }

@@ -8296,7 +8296,7 @@ fn two_viewers_move_the_opener_count_and_broadcast_it() {
 
     let before = chest_opener_snapshot(&audience, &halves);
     assert_eq!(before, vec![(right, 0), (left, 0)]);
-    *first.open_chest.lock_unpoison() = Some(window);
+    first.menus.lock_unpoison().open_chest = Some(window);
     sync_chest_openers(&audience, &before);
     let expected = vec![
         (right, 1u8, 1u8, chest_id),
@@ -8311,7 +8311,7 @@ fn two_viewers_move_the_opener_count_and_broadcast_it() {
 
     let before = chest_opener_snapshot(&audience, &halves);
     assert_eq!(before, vec![(right, 1), (left, 1)]);
-    *second.open_chest.lock_unpoison() = Some(window);
+    second.menus.lock_unpoison().open_chest = Some(window);
     sync_chest_openers(&audience, &before);
     let expected = vec![
         (right, 1u8, 2u8, chest_id),
@@ -8322,7 +8322,7 @@ fn two_viewers_move_the_opener_count_and_broadcast_it() {
 
     let before = chest_opener_snapshot(&audience, &halves);
     assert_eq!(before, vec![(right, 2), (left, 2)]);
-    *second.open_chest.lock_unpoison() = None;
+    second.menus.lock_unpoison().open_chest = None;
     sync_chest_openers(&audience, &before);
     let expected = vec![
         (right, 1u8, 1u8, chest_id),
@@ -8331,7 +8331,7 @@ fn two_viewers_move_the_opener_count_and_broadcast_it() {
     assert_eq!(block_events(frames_on(&mut r_first)), expected);
 
     let before = chest_opener_snapshot(&audience, &halves);
-    *first.open_chest.lock_unpoison() = None;
+    first.menus.lock_unpoison().open_chest = None;
     sync_chest_openers(&audience, &before);
     let expected = vec![
         (right, 1u8, 0u8, chest_id),
@@ -8357,7 +8357,7 @@ fn a_removed_container_closes_the_window_built_on_it() {
     let pos: BlockPos = (66, y, 60);
     set_block(pos.0, pos.1, pos.2, chest_state("chest"));
     let (viewer, mut receiver) = chest_viewer(1, pos);
-    *viewer.open_chest.lock_unpoison() = Some((ContainerKey::ow(pos), None));
+    viewer.menus.lock_unpoison().open_chest = Some((ContainerKey::ow(pos), None));
     let closed = invalidate_container_windows(
         std::slice::from_ref(&viewer),
         ContainerKey::ow(pos),
@@ -8365,7 +8365,7 @@ fn a_removed_container_closes_the_window_built_on_it() {
     );
     assert_eq!(closed, 1, "one window was closed");
     assert!(
-        viewer.open_chest.lock_unpoison().is_none(),
+        viewer.menus.lock_unpoison().open_chest.is_none(),
         "a stale window must not survive the block"
     );
     let frames = frames_on(&mut receiver);
@@ -8860,7 +8860,7 @@ fn chest_contract_recheck_openers_reach_and_lid_close() {
 
     chest_viewer_tick_on(&audience);
     assert!(
-        v1.open_chest.lock_unpoison().is_some(),
+        v1.menus.lock_unpoison().open_chest.is_some(),
         "inside 8.5 block reach stays open"
     );
     assert!(frames_on(&mut r1).is_empty());
@@ -8871,15 +8871,15 @@ fn chest_contract_recheck_openers_reach_and_lid_close() {
     *v1.pos.lock_unpoison() = (89.5, f64::from(y), 69.49, 0.0, 0.0, true);
     chest_viewer_tick_on(&audience);
     assert!(
-        v1.open_chest.lock_unpoison().is_some(),
+        v1.menus.lock_unpoison().open_chest.is_some(),
         "creative range 5.0 + 4.0 = 9.0 keeps chest open at 8.513"
     );
 
     // Switch back to survival at 8.513 -> closes window (`0x12`), drops both halves to 0 (`0x08`).
     v1.gm.set(0);
     chest_viewer_tick_on(&audience);
-    assert!(v1.open_chest.lock_unpoison().is_none());
-    assert!(v1.chest_sync.lock_unpoison().is_none());
+    assert!(v1.menus.lock_unpoison().open_chest.is_none());
+    assert!(v1.menus.lock_unpoison().chest_sync.is_none());
     let v1_frames = frames_on(&mut r1);
     assert!(
         v1_frames.iter().any(|(pid, body)| *pid == 0x12 && *body == vec![1u8]),
@@ -8898,7 +8898,7 @@ fn chest_contract_recheck_openers_reach_and_lid_close() {
     let _ = frames_on(&mut r1);
     chest_viewer_tick_on(&audience);
     assert!(
-        v1.open_chest.lock_unpoison().is_none(),
+        v1.menus.lock_unpoison().open_chest.is_none(),
         "double chest must close when farthest half is beyond reach"
     );
     let _ = frames_on(&mut r1);
@@ -8911,13 +8911,13 @@ fn chest_contract_recheck_openers_reach_and_lid_close() {
     let _ = frames_on(&mut r1);
     chest_viewer_tick_on(&audience);
     assert!(
-        v1.open_chest.lock_unpoison().is_some(),
+        v1.menus.lock_unpoison().open_chest.is_some(),
         "crouching eye height (y + 1.27 -> dy = 8.16 < 8.5) stays open"
     );
     v1.sneaking.set(false);
     chest_viewer_tick_on(&audience);
     assert!(
-        v1.open_chest.lock_unpoison().is_none(),
+        v1.menus.lock_unpoison().open_chest.is_none(),
         "standing up lifts eye to dy = 8.51 > 8.5 and closes"
     );
 
@@ -8935,10 +8935,10 @@ fn chest_contract_recheck_openers_reach_and_lid_close() {
     open_chest_for_client(&v1, (ek, None), Some(ender_pos), &HashMap::new(), "Ender Chest");
     let _ = frames_on(&mut r1);
     chest_viewer_tick_on(&audience);
-    assert!(v1.open_chest.lock_unpoison().is_some());
+    assert!(v1.menus.lock_unpoison().open_chest.is_some());
     *v1.pos.lock_unpoison() = (100.0, f64::from(y), 60.5, 0.0, 0.0, true);
     chest_viewer_tick_on(&audience);
-    assert!(v1.open_chest.lock_unpoison().is_none());
+    assert!(v1.menus.lock_unpoison().open_chest.is_none());
     assert!(frames_on(&mut r1)
         .iter()
         .any(|(pid, body)| *pid == 0x12 && *body == vec![1u8]));
@@ -9218,16 +9218,16 @@ fn chest_contract_3d_barrel_toggles_open_property_without_block_event() {
 
     // 2 -> 1: remains open=true, no extra 0x09 or 0x08.
     let before = chest_opener_snapshot(&audience, &[barrel_pos]);
-    *v2.open_chest.lock_unpoison() = None;
-    *v2.chest_sync.lock_unpoison() = None;
+    v2.menus.lock_unpoison().open_chest = None;
+    v2.menus.lock_unpoison().chest_sync = None;
     sync_chest_openers(&audience, &before);
     assert_eq!(block_at(barrel_pos.0, barrel_pos.1, barrel_pos.2), open_north);
     assert!(frames_on(&mut r_obs).is_empty(), "2 -> 1 must stay open without packets");
 
     // 1 -> 0: open returns to false preserving facing=north, 0x09 broadcast, NO 0x08.
     let before = chest_opener_snapshot(&audience, &[barrel_pos]);
-    *v1.open_chest.lock_unpoison() = None;
-    *v1.chest_sync.lock_unpoison() = None;
+    v1.menus.lock_unpoison().open_chest = None;
+    v1.menus.lock_unpoison().chest_sync = None;
     sync_chest_openers(&audience, &before);
     assert_eq!(block_at(barrel_pos.0, barrel_pos.1, barrel_pos.2), closed_north);
     let obs_frames = frames_on(&mut r_obs);
@@ -9440,10 +9440,10 @@ fn chest_contract_3d_ender_chest_emits_block_event_and_invalidates_on_break() {
     // Put audience in global clients() so set_block invalidates windows on ender_a.
     *clients().lock_unpoison() = audience.to_vec();
     set_block(ender_a.0, ender_a.1, ender_a.2, 0);
-    assert!(v1.open_chest.lock_unpoison().is_none(), "breaking ender_a closes v1");
-    assert!(v2.open_chest.lock_unpoison().is_none(), "breaking ender_a closes v2");
+    assert!(v1.menus.lock_unpoison().open_chest.is_none(), "breaking ender_a closes v1");
+    assert!(v2.menus.lock_unpoison().open_chest.is_none(), "breaking ender_a closes v2");
     assert!(
-        other.open_chest.lock_unpoison().is_some(),
+        other.menus.lock_unpoison().open_chest.is_some(),
         "breaking ender_a must NOT close viewer anchored on ender_b"
     );
     assert!(
@@ -10799,17 +10799,17 @@ fn p2_3_s4_switch_client_dimension_emits_respawn_clears_chunks_and_syncs_positio
     *client.dim.lock_unpoison() = DimId::Overworld;
     *client.pos.lock_unpoison() = (7.5, 70.0, 9.5, 10.0, 20.0, true);
     client.seen.lock_unpoison().insert(4242);
-    client.chunks.lock_unpoison().insert((0, 0));
-    client.gen_sources.lock_unpoison().insert((0, 0), Vec::new());
+    client.chunks_state.lock_unpoison().chunks.insert((0, 0));
+    client.chunks_state.lock_unpoison().gen_sources.insert((0, 0), Vec::new());
     let client = Arc::new(client);
     // A far-away chunk proves the whole window was dropped, not just the centre.
-    client.chunks.lock_unpoison().insert((90, 90));
+    client.chunks_state.lock_unpoison().chunks.insert((90, 90));
 
     switch_client_dimension(&client, DimId::Nether, (100.5, 32.0, 200.5, 30.0, 40.0), 0);
 
     assert_eq!(*client.dim.lock_unpoison(), DimId::Nether);
     assert!(client.seen.lock_unpoison().is_empty());
-    assert!(!client.chunks.lock_unpoison().contains(&(90, 90)));
+    assert!(!client.chunks_state.lock_unpoison().chunks.contains(&(90, 90)));
     let p = *client.pos.lock_unpoison();
     assert_eq!((p.0, p.1, p.2, p.3, p.4), (100.5, 32.0, 200.5, 30.0, 40.0));
 
@@ -10881,8 +10881,8 @@ fn p2_3_s4_broadcast_chunk_dim_filters_other_dimensions() {
     let (ow, mut ow_rx) = client_pair();
     let (ne, mut ne_rx) = client_pair();
     *ne.dim.lock_unpoison() = DimId::Nether;
-    ow.chunks.lock_unpoison().insert((0, 0));
-    ne.chunks.lock_unpoison().insert((0, 0));
+    ow.chunks_state.lock_unpoison().chunks.insert((0, 0));
+    ne.chunks_state.lock_unpoison().chunks.insert((0, 0));
     let (ow, ne) = (Arc::new(ow), Arc::new(ne));
     let saved = std::mem::take(&mut *clients().lock_unpoison());
     clients().lock_unpoison().extend([ow.clone(), ne.clone()]);

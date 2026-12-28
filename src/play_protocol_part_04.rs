@@ -144,7 +144,7 @@ fn sync_entity_interest_indexed_inner(
         }
         return;
     }
-    let chunks = client.chunks.lock_unpoison();
+    let chunks = client.chunks_guard();
     if chunks.is_empty() {
         if seen.is_empty() {
             return;
@@ -308,7 +308,7 @@ fn broadcast_chunk_dim_in<F: Fn(&Client) -> (i64, Vec<u8>)>(
         }
         // Stream and unload take the chunk lock before the socket. Keep the
         // audience check in that order so a delta cannot follow an unload.
-        let chunks = client.chunks.lock_unpoison();
+        let chunks = client.chunks_guard();
         if !chunks.contains(&(cx, cz)) {
             continue;
         }
@@ -331,7 +331,7 @@ fn broadcast_chunk_dim_packet(dim: DimId, cx: i32, cz: i32, id: i64, packet: &[u
         if *client.dim.lock_unpoison() != dim {
             continue;
         }
-        let chunks = client.chunks.lock_unpoison();
+        let chunks = client.chunks_guard();
         if !chunks.contains(&(cx, cz)) {
             continue;
         }

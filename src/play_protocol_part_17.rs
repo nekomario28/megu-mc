@@ -943,7 +943,7 @@ fn play_c2s_world_interaction_inner(
             // `handleUseItemOn` resends the clicked and face-adjacent cell
             // states after the interaction; the next flush emits them so
             // they carry the post-write states like vanilla's tail sends.
-            *me.use_on_resend.lock_unpoison() =
+            me.menus.lock_unpoison().use_on_resend =
                 Some((dim, x, y, z, face));
             let clicked = block_at_dim(dim, x, y, z);
             if me.is_spectator() {
@@ -1552,7 +1552,7 @@ fn play_c2s_world_interaction_inner(
                     return PlayPacketControl::Skip;
                 }
                 close_live_menu(&me, false, true);
-                *me.open_furnace.lock_unpoison() = Some((dim, x, y, z));
+                me.menus.lock_unpoison().open_furnace = Some((dim, x, y, z));
                 let inv = me.inv.lock_unpoison().clone();
                 let slots = furnace_slot_snapshot_dim(dim, (x, y, z));
                 open_furnace_window(&me, &inv, &slots);

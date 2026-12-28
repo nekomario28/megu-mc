@@ -365,10 +365,11 @@ fn place_live_recipe(me: &Arc<Client>, place: &PlaceRecipe) {
     let mut placed = false;
     {
         let mut inv = me.inv.lock_unpoison();
-        let mut grid = if grid_is_3x3 {
-            me.craft9.lock_unpoison()
+        let mut menus = me.menus.lock_unpoison();
+        let grid = if grid_is_3x3 {
+            &mut menus.craft9
         } else {
-            me.craft.lock_unpoison()
+            &mut menus.craft
         };
         for _ in 0..repeats {
             // Commit-or-nothing one repeat: try the whole pattern on copies so
@@ -416,10 +417,13 @@ fn place_live_recipe(me: &Arc<Client>, place: &PlaceRecipe) {
     // Mirror the click handler's post-change echoes: the recipe result, the
     // grid slots and the inventory slots the ingredients came from.
     let (grid, inv) = (
-        if grid_is_3x3 {
-            me.craft9.lock_unpoison().clone()
-        } else {
-            me.craft.lock_unpoison().clone()
+        {
+            let menus = me.menus.lock_unpoison();
+            if grid_is_3x3 {
+                menus.craft9.clone()
+            } else {
+                menus.craft.clone()
+            }
         },
         me.inv.lock_unpoison().clone(),
     );

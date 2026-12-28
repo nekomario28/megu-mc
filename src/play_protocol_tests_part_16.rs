@@ -1098,9 +1098,7 @@ mod interest_sync_tests {
         let client = Arc::new(client);
         client.enter_play_wire(None, Default::default());
         client
-            .chunks
-            .lock_unpoison()
-            .insert((1, 0));
+            .chunks_state.lock_unpoison().chunks.insert((1, 0));
         (client, peer)
     }
 
@@ -1284,13 +1282,9 @@ mod interest_sync_tests {
         *client.pos.lock_unpoison() =
             (15.9, 70.0, 15.9, 0.0, 0.0, true);
         client
-            .chunks
-            .lock_unpoison()
-            .clear();
+            .chunks_state.lock_unpoison().chunks.clear();
         client
-            .chunks
-            .lock_unpoison()
-            .insert((2, 1));
+            .chunks_state.lock_unpoison().chunks.insert((2, 1));
         let entities = [typed_entity(DimId::Overworld, 77, 32.1, 16.1)];
         play_wire_test_support::sync_entity_interest(&client, &entities);
         assert_eq!(

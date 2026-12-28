@@ -46,6 +46,91 @@ pub(crate) struct ClientActions {
     pub(crate) sleeping: Option<Sleeping>,
 }
 
+/// Per-player chunk residency, generated light-emitter tracking, and warm-pass
+/// tickets behind one lock (locked after `seen -> chunk_ack -> dim`).
+#[derive(Default)]
+pub(crate) struct ClientChunks {
+    pub(crate) chunks: HashSet<(i32, i32)>,
+    pub(crate) gen_sources: GenSources,
+    pub(crate) chunk_warm: HashMap<(i32, i32), ChunkWarmEntry>,
+}
+
+impl ClientChunks {
+    pub(crate) fn clear(&mut self) {
+        self.chunks.clear();
+        self.gen_sources.clear();
+        self.chunk_warm.clear();
+    }
+}
+
+/// Per-player open container/menu, crafting grid, drag-paint, and use-on resend
+/// state collapsed from 7 separate mutexes into one coherent sub-struct.
+#[derive(Default)]
+pub(crate) struct ClientMenus {
+    pub(crate) drag: (i32, Vec<i16>),
+    pub(crate) open_chest: Option<(ContainerKey, Option<ContainerKey>)>,
+    pub(crate) chest_sync: Option<ChestSyncState>,
+    pub(crate) open_furnace: Option<DimBlockPos>,
+    pub(crate) craft: HashMap<i16, Stack>,
+    pub(crate) craft9: HashMap<i16, Stack>,
+    pub(crate) use_on_resend: Option<(DimId, i32, i32, i32, i64)>,
+}
+
+impl Client {
+    #[inline]
+    pub(crate) fn chunks_guard(&self) -> StoreGuard<'_, ClientChunks, HashSet<(i32, i32)>> {
+        StoreGuard::new(self.chunks_state.lock_unpoison(), |s| &s.chunks, |s| &mut s.chunks)
+    }
+    #[inline]
+    pub(crate) fn gen_sources_guard(&self) -> StoreGuard<'_, ClientChunks, GenSources> {
+        StoreGuard::new(
+            self.chunks_state.lock_unpoison(),
+            |s| &s.gen_sources,
+            |s| &mut s.gen_sources,
+        )
+    }
+    #[inline]
+    pub(crate) fn open_chest_guard(
+        &self,
+    ) -> StoreGuard<'_, ClientMenus, Option<(ContainerKey, Option<ContainerKey>)>> {
+        StoreGuard::new(self.menus.lock_unpoison(), |s| &s.open_chest, |s| &mut s.open_chest)
+    }
+    #[inline]
+    pub(crate) fn chest_sync_guard(&self) -> StoreGuard<'_, ClientMenus, Option<ChestSyncState>> {
+        StoreGuard::new(self.menus.lock_unpoison(), |s| &s.chest_sync, |s| &mut s.chest_sync)
+    }
+    #[inline]
+    pub(crate) fn craft_guard(&self) -> StoreGuard<'_, ClientMenus, HashMap<i16, Stack>> {
+        StoreGuard::new(self.menus.lock_unpoison(), |s| &s.craft, |s| &mut s.craft)
+    }
+    #[inline]
+    pub(crate) fn craft9_guard(&self) -> StoreGuard<'_, ClientMenus, HashMap<i16, Stack>> {
+        StoreGuard::new(self.menus.lock_unpoison(), |s| &s.craft9, |s| &mut s.craft9)
+    }
+    #[inline]
+    pub(crate) fn drag_guard(&self) -> StoreGuard<'_, ClientMenus, (i32, Vec<i16>)> {
+        StoreGuard::new(self.menus.lock_unpoison(), |s| &s.drag, |s| &mut s.drag)
+    }
+}
+
+#[cfg(test)]
+mod client_chunks_test_ext {
+    use super::*;
+
+    impl Client {
+        #[inline]
+        pub(crate) fn chunk_warm_guard(
+            &self,
+        ) -> StoreGuard<'_, ClientChunks, HashMap<(i32, i32), ChunkWarmEntry>> {
+            StoreGuard::new(
+                self.chunks_state.lock_unpoison(),
+                |s| &s.chunk_warm,
+                |s| &mut s.chunk_warm,
+            )
+        }
+    }
+}
+
 /// Single authoritative store for all 37 per-player session side tables.
 #[derive(Default)]
 pub(crate) struct PlayerSessionStore {

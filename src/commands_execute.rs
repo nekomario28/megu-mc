@@ -1234,7 +1234,7 @@ fn execute_chunk_loaded(dim: DimId, x: i32, z: i32) -> bool {
         }
         || worldgen::with_gen_dim(dim, |g| g.pop_done.contains(&chunk)).unwrap_or(false)
         || client_snapshot().iter().any(|client| {
-            *client.dim.lock_unpoison() == dim && client.chunks.lock_unpoison().contains(&chunk)
+            *client.dim.lock_unpoison() == dim && client.chunks_state.lock_unpoison().chunks.contains(&chunk)
         })
 }
 

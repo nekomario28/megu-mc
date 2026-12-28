@@ -27,9 +27,7 @@ fn disconnect_cleanup_with_login(
     // drop it explicitly so a lingering `Client` Arc in a reader's snapshot
     // cannot retain the bounding-box of chunk keys past disconnect.
     me_cleanup
-        .chunks
-        .lock_unpoison()
-        .clear();
+        .chunks_state.lock_unpoison().chunks.clear();
     {
         eprintln!("[spine] {} left (from {})", me_cleanup.name, peer);
         {
@@ -63,8 +61,12 @@ fn disconnect_cleanup_with_login(
             if cur.1 > 0 {
                 back.push(cur);
             }
-            for g in [&me_cleanup.craft, &me_cleanup.craft9] {
-                for (_, st) in std::mem::take(&mut *g.lock_unpoison()) {
+            {
+                let mut menus = me_cleanup.menus.lock_unpoison();
+                for (_, st) in std::mem::take(&mut menus.craft)
+                    .into_iter()
+                    .chain(std::mem::take(&mut menus.craft9))
+                {
                     if st.1 > 0 {
                         back.push(st);
                     }
@@ -118,7 +120,7 @@ fn disconnect_cleanup_with_login(
                     );
                 }
             }
-            *me_cleanup.drag.lock_unpoison() = (-1, Vec::new());
+            me_cleanup.menus.lock_unpoison().drag = (-1, Vec::new());
             let inventory_snapshot = inv.clone();
             drop(inv);
             inv_store()
@@ -151,8 +153,8 @@ fn disconnect_cleanup_with_login(
             let cdim = *me_cleanup.dim.lock_unpoison();
             let halves = client_window_halves_dim(open, anchor, cdim);
             let before = chest_opener_snapshot_dim(&before_audience, &halves);
-            *me_cleanup.open_chest.lock_unpoison() = None;
-            *me_cleanup.chest_sync.lock_unpoison() = None;
+            me_cleanup.menus.lock_unpoison().open_chest = None;
+            me_cleanup.menus.lock_unpoison().chest_sync = None;
             sync_chest_openers_dim(&audience, &before);
         }
         #[cfg(feature = "neoforge-events")]

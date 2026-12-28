@@ -3146,7 +3146,7 @@ mod melee_dimension_tests {
                 using_secondary_action: false,
             },
         );
-        assert!(me.open_chest.lock_unpoison().is_none());
+        assert!(me.menus.lock_unpoison().open_chest.is_none());
 
         play_c2s_use_entity_action(
             &me,
@@ -3158,7 +3158,7 @@ mod melee_dimension_tests {
                 using_secondary_action: false,
             },
         );
-        assert!(me.open_chest.lock_unpoison().is_none());
+        assert!(me.menus.lock_unpoison().open_chest.is_none());
 
         // Valid entity-relative offset far from world origin is accepted.
         play_c2s_use_entity_action(
@@ -3171,7 +3171,7 @@ mod melee_dimension_tests {
                 using_secondary_action: false,
             },
         );
-        assert!(me.open_chest.lock_unpoison().is_some());
+        assert!(me.menus.lock_unpoison().open_chest.is_some());
 
         generated_content().lock_unpoison().carts.retain(|c| c.eid != cart_eid);
     }
@@ -3190,7 +3190,7 @@ mod melee_dimension_tests {
 
         play_c2s_use_entity_interact(&me, cart_eid, held_player_menu_slot(0));
         let key = ContainerKey::Cart(cart_uuid);
-        assert_eq!(*me.open_chest.lock_unpoison(), Some((key, None)));
+        assert_eq!(me.menus.lock_unpoison().open_chest, Some((key, None)));
         assert!(container_exists(key));
         assert!(chest_still_valid(&me, (key, None), None));
 

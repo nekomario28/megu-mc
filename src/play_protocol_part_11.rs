@@ -45,7 +45,7 @@ fn switch_client_dimension_with_data_kept(
     player_dismount(me, false);
     wake_if_sleeping(me);
     close_live_menu(me, true, true);
-    let had_furnace = me.open_furnace.lock_unpoison().take().is_some();
+    let had_furnace = me.menus.lock_unpoison().open_furnace.take().is_some();
     if had_furnace {
         let _ = send_packet(&mut me.sock.lock_unpoison(), 0x12, vec![2]);
     }
@@ -63,9 +63,7 @@ fn switch_client_dimension_with_data_kept(
     }
     // A vanilla 1.21.1 client constructs a fresh `ClientLevel` on every `0x47`
     // Respawn even within the same dimension, so always clear cached chunks.
-    me.chunks.lock_unpoison().clear();
-    me.gen_sources.lock_unpoison().clear();
-    me.chunk_warm.lock_unpoison().clear();
+    me.chunks_state.lock_unpoison().clear();
     let teleport_id = {
         let mut teleport = me.teleport.lock_unpoison();
         let id = teleport.begin();

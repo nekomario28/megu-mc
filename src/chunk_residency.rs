@@ -144,9 +144,7 @@ fn live_client_view_chunks() -> HashSet<DimChunkKey> {
         .flat_map(|client| {
             let dim = *client.dim.lock_unpoison();
             client
-                .chunks
-                .lock_unpoison()
-                .iter()
+                .chunks_state.lock_unpoison().chunks.iter()
                 .map(|&(cx, cz)| (dim, cx, cz))
                 .collect::<Vec<_>>()
         })

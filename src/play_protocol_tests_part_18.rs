@@ -1324,9 +1324,7 @@ mod gamemaster_editor_packet_tests {
             true,
         );
         client
-            .chunks
-            .lock_unpoison()
-            .insert((cell.0 >> 4, cell.2 >> 4));
+            .chunks_state.lock_unpoison().chunks.insert((cell.0 >> 4, cell.2 >> 4));
         if operator {
             ops_registry()
                 .lock_unpoison()
