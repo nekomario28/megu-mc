@@ -365,6 +365,10 @@ fn clear_live_world_state_for_load() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
+    anvil_lock(anvil_entities()).clear();
+    anvil_lock(anvil_entity_chunks()).clear();
+    anvil_lock(anvil_entity_tombstones()).clear();
+    anvil_lock(anvil_entity_spawns()).clear();
     pending_block_loot()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -424,11 +428,120 @@ fn load_world_in(dir: &std::path::Path) -> std::io::Result<()> {
             clear_live_world_state_for_load();
         }
         live_anvil_load_dir(dir).map_err(std::io::Error::other)?;
+        materialize_imported_mobs_for_load();
         live_create_load_sidecar(dir).map_err(std::io::Error::other)?;
         rebuild_derived_indexes();
         invalidate_published_columns("world load");
         Ok(())
     })
+}
+
+/// Collect every chunk that holds any live or imported block entity so
+/// `live_anvil_save_dir` persists block entities even when the chunk has no
+/// block-state edits in `world()`.
+fn collect_block_entity_chunks() -> Vec<DimChunkKey> {
+    let mut out = Vec::new();
+    for &(dim, x, _, z) in anvil_lock(anvil_block_entities()).keys() {
+        out.push((dim, x >> 4, z >> 4));
+    }
+    for &(dim, (x, _, z)) in anvil_lock(generated_content()).spawners.keys() {
+        out.push((dim, x >> 4, z >> 4));
+    }
+    for &(dim, x, _, z, _) in anvil_lock(signs()).keys() {
+        out.push((dim, x >> 4, z >> 4));
+    }
+    out.extend(anvil_lock(unified_block_entities()).chunk_keys());
+    for &(dim, x, _, z) in anvil_lock(live_block_entities()).entries.keys() {
+        out.push((dim, x >> 4, z >> 4));
+    }
+    for key in anvil_lock(chests()).keys() {
+        if let ContainerKey::Block((dim, x, _, z)) = *key {
+            out.push((dim, x >> 4, z >> 4));
+        }
+    }
+    for &(dim, x, _, z) in anvil_lock(furnaces()).keys() {
+        out.push((dim, x >> 4, z >> 4));
+    }
+    for &(dim, x, _, z) in anvil_lock(live_brewing_stands()).keys() {
+        out.push((dim, x >> 4, z >> 4));
+    }
+    for &(dim, x, _, z) in anvil_lock(pending_block_loot()).keys() {
+        out.push((dim, x >> 4, z >> 4));
+    }
+    out
+}
+
+/// Materialize imported mob records from `anvil_entities()` into live `mobs()`
+/// on full world load while keeping the verbatim tags in `anvil_entities()` and
+/// recording them in `anvil_entity_spawns()` so death retires them cleanly.
+fn materialize_imported_mobs_for_load() {
+    let imported: Vec<((DimId, [u8; 16]), AnvilNbt)> = anvil_lock(anvil_entities())
+        .iter()
+        .map(|(&k, v)| (k, v.clone()))
+        .collect();
+    let mut spawned_keys = Vec::new();
+    let mut restored_mobs = Vec::new();
+    let last_action = Instant::now() - Duration::from_secs(10);
+    for ((dim, uuid), tag) in imported {
+        let Some(id) = anvil_str(&tag, "id") else {
+            continue;
+        };
+        let Some(spec) = entity_spec_by_name(&id) else {
+            continue;
+        };
+        let Some([x, y, z]) = anvil_entity_vec3(&tag, "Pos") else {
+            continue;
+        };
+        let motion = anvil_entity_vec3(&tag, "Motion").unwrap_or([0.0; 3]);
+        let (yaw, pitch) = match tag.get("Rotation").and_then(AnvilNbt::list) {
+            Some(rot) if rot.len() == 2 => (
+                playerdata_f64(&rot[0]).unwrap_or(0.0) as f32,
+                playerdata_f64(&rot[1]).unwrap_or(0.0) as f32,
+            ),
+            _ => (0.0, 0.0),
+        };
+        let hp = anvil_f32(&tag, "Health").unwrap_or(10.0).max(0.0);
+        let fire = anvil_num(&tag, "Fire", 0) as i32;
+        let air = anvil_num(&tag, "Air", server_ticks(AIR_SUPPLY_GT) as i64) as i32;
+        let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
+        let state = LiveMobState::new(spec.id);
+        if state.behavior.is_some() {
+            live_mob_states()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(eid, state);
+        }
+        restored_mobs.push(Arc::new(Mob {
+            dim,
+            eid,
+            uuid,
+            etype: spec.id,
+            pos: Mutex::new((x, y, z, yaw, pitch)),
+            hp: Mutex::new(hp),
+            last_hit: Mutex::new(last_action),
+            hurt_at: Mutex::new(last_action),
+            last_hurt_tick: Mutex::new(None),
+            vel: Mutex::new(motion),
+            fuse: Mutex::new(0),
+            fire_ticks: Mutex::new(fire),
+            love: Mutex::new(0),
+            air: Mutex::new(air),
+        }));
+        spawned_keys.push((dim, uuid));
+    }
+    if !restored_mobs.is_empty() {
+        mobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(restored_mobs);
+        let mut spawns = anvil_lock(anvil_entity_spawns());
+        for key in spawned_keys {
+            if spawns.len() >= ANVIL_MAX_ENTITY_SPAWNS {
+                break;
+            }
+            spawns.insert(key);
+        }
+    }
 }
 
 /// Load the Vanilla 1.21.1 Anvil world from [`world_save_dir`].

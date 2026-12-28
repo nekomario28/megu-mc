@@ -1747,6 +1747,66 @@ fn anvil_live_nonmob_entities() -> Vec<(DimId, [u8; 16], AnvilNbt)> {
     for entry in fall_snapshot {
         out.push(anvil_fall_entity_tag(&entry, entity_dim_of(entry.eid)));
     }
+    let (carts_snapshot, frames_snapshot) = {
+        let gen = generated_content().lock().unwrap_or_else(|error| error.into_inner());
+        (gen.carts.clone(), gen.frames.clone())
+    };
+    for cart in carts_snapshot {
+        let dim = cart.dim();
+        let pos = cart.pos().unwrap_or([0.0; 3]);
+        let uuid = cart
+            .uuid()
+            .unwrap_or_else(|_| anvil_live_entity_uuid("minecraft:chest_minecart", dim, cart.eid, pos[0], pos[1], pos[2]));
+        if let AnvilNbt::Compound(mut fields) = cart.data.clone() {
+            fields.remove(&crate::nbt::NbtString::text("MeguDimension"));
+            fields.entry(crate::nbt::NbtString::text("Motion")).or_insert_with(|| {
+                anvil_list(vec![
+                    AnvilNbt::Double(0.0f64.to_bits()),
+                    AnvilNbt::Double(0.0f64.to_bits()),
+                    AnvilNbt::Double(0.0f64.to_bits()),
+                ])
+            });
+            fields.entry(crate::nbt::NbtString::text("Rotation")).or_insert_with(|| {
+                anvil_list(vec![
+                    AnvilNbt::Float(0.0f32.to_bits()),
+                    AnvilNbt::Float(0.0f32.to_bits()),
+                ])
+            });
+            if !cart.has_loot_table() {
+                let slots = chests()
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .get(&ContainerKey::Cart(uuid))
+                    .cloned()
+                    .unwrap_or_default();
+                fields.insert(crate::nbt::NbtString::text("Items"), stacks_to_items_nbt(&slots));
+            }
+            out.push((dim, uuid, AnvilNbt::Compound(fields)));
+        }
+    }
+    for frame in frames_snapshot {
+        let dim = frame.dim();
+        let pos = frame.pos().unwrap_or([0.0; 3]);
+        let uuid = anvil_entity_nbt_uuid(&frame.data, "UUID")
+            .unwrap_or_else(|| anvil_live_entity_uuid("minecraft:item_frame", dim, frame.eid, pos[0], pos[1], pos[2]));
+        if let AnvilNbt::Compound(mut fields) = frame.data.clone() {
+            fields.remove(&crate::nbt::NbtString::text("MeguDimension"));
+            fields.entry(crate::nbt::NbtString::text("Motion")).or_insert_with(|| {
+                anvil_list(vec![
+                    AnvilNbt::Double(0.0f64.to_bits()),
+                    AnvilNbt::Double(0.0f64.to_bits()),
+                    AnvilNbt::Double(0.0f64.to_bits()),
+                ])
+            });
+            fields.entry(crate::nbt::NbtString::text("Rotation")).or_insert_with(|| {
+                anvil_list(vec![
+                    AnvilNbt::Float(0.0f32.to_bits()),
+                    AnvilNbt::Float(0.0f32.to_bits()),
+                ])
+            });
+            out.push((dim, uuid, AnvilNbt::Compound(fields)));
+        }
+    }
     out
 }
 fn anvil_export_entities() -> Vec<(DimId, AnvilNbt)> {
@@ -1799,6 +1859,57 @@ fn anvil_entity_nbt_uuid(tag: &AnvilNbt, key: &str) -> Option<[u8; 16]> {
 }
 fn anvil_restore_live_entity(dim: DimId, tag: &AnvilNbt) -> bool {
     let Some(id) = anvil_str(tag, "id") else { return false };
+    if id == "minecraft:chest_minecart" {
+        let Some(uuid) = anvil_entity_nbt_uuid(tag, "UUID") else {
+            return false;
+        };
+        let AnvilNbt::Compound(mut fields) = tag.clone() else {
+            return false;
+        };
+        if !fields.contains_key(&crate::nbt::NbtString::text("LootTable")) {
+            let slots = fields
+                .remove(&crate::nbt::NbtString::text("Items"))
+                .and_then(|items| items_nbt_to_stacks(&items).ok())
+                .unwrap_or_default();
+            chests()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .insert(ContainerKey::Cart(uuid), slots);
+        }
+        fields.insert(
+            crate::nbt::NbtString::text("MeguDimension"),
+            anvil_s(dim.dimension_id()),
+        );
+        let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
+        generated_content()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .carts
+            .push(generated_content::Cart {
+                eid,
+                data: AnvilNbt::Compound(fields),
+            });
+        return true;
+    }
+    if matches!(id.as_str(), "minecraft:item_frame" | "minecraft:glow_item_frame") {
+        let AnvilNbt::Compound(mut fields) = tag.clone() else {
+            return false;
+        };
+        fields.insert(
+            crate::nbt::NbtString::text("MeguDimension"),
+            anvil_s(dim.dimension_id()),
+        );
+        let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
+        generated_content()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .frames
+            .push(generated_content::Frame {
+                eid,
+                data: AnvilNbt::Compound(fields),
+            });
+        return true;
+    }
     if !matches!(
         id.as_str(),
         "minecraft:item"

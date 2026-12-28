@@ -555,6 +555,10 @@ pub(crate) struct WorldOwnedEntityState {
     live_raid_mobs: std::collections::HashMap<i32, (crate::DimId, crate::BlockPos, crate::RaidRaiderId)>,
     live_raid_captains: std::collections::HashMap<i32, (crate::DimId, crate::BlockPos)>,
     live_raid_wave_totals: std::collections::HashMap<(crate::DimId, crate::BlockPos), i32>,
+    anvil_entities: std::collections::HashMap<crate::AnvilEntityKey, crate::AnvilNbt>,
+    anvil_entity_chunks: std::collections::HashSet<(crate::DimId, i32, i32)>,
+    anvil_entity_tombstones: std::collections::HashSet<[u8; 16]>,
+    anvil_entity_spawns: std::collections::HashSet<crate::AnvilEntityKey>,
 }
 
 impl WorldOwnedEntityState {
@@ -587,6 +591,14 @@ impl WorldOwnedEntityState {
             std::mem::take(&mut *crate::live_raid_captains().lock().unwrap_or_else(|e| e.into_inner()));
         let live_raid_wave_totals =
             std::mem::take(&mut *crate::live_raid_wave_totals().lock().unwrap_or_else(|e| e.into_inner()));
+        let anvil_entities =
+            std::mem::take(&mut *crate::anvil_entities().lock().unwrap_or_else(|e| e.into_inner()));
+        let anvil_entity_chunks =
+            std::mem::take(&mut *crate::anvil_entity_chunks().lock().unwrap_or_else(|e| e.into_inner()));
+        let anvil_entity_tombstones =
+            std::mem::take(&mut *crate::anvil_entity_tombstones().lock().unwrap_or_else(|e| e.into_inner()));
+        let anvil_entity_spawns =
+            std::mem::take(&mut *crate::anvil_entity_spawns().lock().unwrap_or_else(|e| e.into_inner()));
         Self {
             falling,
             drops,
@@ -608,6 +620,10 @@ impl WorldOwnedEntityState {
             live_raid_mobs,
             live_raid_captains,
             live_raid_wave_totals,
+            anvil_entities,
+            anvil_entity_chunks,
+            anvil_entity_tombstones,
+            anvil_entity_spawns,
         }
     }
 
@@ -633,5 +649,12 @@ impl WorldOwnedEntityState {
         *crate::live_raid_captains().lock().unwrap_or_else(|e| e.into_inner()) = self.live_raid_captains;
         *crate::live_raid_wave_totals().lock().unwrap_or_else(|e| e.into_inner()) =
             self.live_raid_wave_totals;
+        *crate::anvil_entities().lock().unwrap_or_else(|e| e.into_inner()) = self.anvil_entities;
+        *crate::anvil_entity_chunks().lock().unwrap_or_else(|e| e.into_inner()) =
+            self.anvil_entity_chunks;
+        *crate::anvil_entity_tombstones().lock().unwrap_or_else(|e| e.into_inner()) =
+            self.anvil_entity_tombstones;
+        *crate::anvil_entity_spawns().lock().unwrap_or_else(|e| e.into_inner()) =
+            self.anvil_entity_spawns;
     }
 }

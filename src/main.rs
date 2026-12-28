@@ -28753,9 +28753,7 @@ impl BandStore {
         }
     }
 
-    /// Drop every cached band: the test-only cold start
-    /// `clear_chunk_caches_for_tests` asks for.
-    #[cfg(all(test, megu_vanilla_data))]
+    /// Drop every cached band on bulk overlay load or cold test reset.
     fn clear(&self) {
         self.map.clear();
         self.order.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -28849,14 +28847,17 @@ fn section_store() -> &'static SectionStore {
 }
 
 impl SectionStore {
-    /// Drop every published column: the test-only cold start
-    /// `clear_chunk_caches_for_tests` asks for. `generation` is left alone —
-    /// it names the generator the store was filled under, not a cache line.
-    #[cfg(all(test, megu_vanilla_data))]
-    fn clear(&self) {
-        self.map.clear();
-        self.order.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    /// Drop every published column and bump the publish epoch. `generation` is
+    /// left alone — it names the generator the store was filled under, not a
+    /// cache line.
+    fn clear(&self) -> usize {
+        let dropped = self.map.len();
+        if dropped > 0 {
+            self.map.clear();
+            self.order.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         SECTION_PUBLISH_EPOCH.fetch_add(1, Ordering::Relaxed);
+        dropped
     }
 
     /// Make sure `key` has a column under the current generator, clearing the
@@ -28922,21 +28923,50 @@ impl SectionStore {
 /// load or an Anvil import): those write chunk edit sets straight into `WORLD`
 /// without mirroring them, so no column published before them is authoritative.
 /// Reported unconditionally when it actually frees columns — a silent store
-/// reset would hide a load path that forgot to run through `set_block`.
-fn invalidate_published_columns(reason: &str) {
-    let store = section_store();
-    let dropped = store.map.len();
-    if dropped == 0 {
-        return;
+/// Clear every chunk-scoped derived cache (sections, bands, sky floors,
+/// live/gen light caches & engines, packet cache, biome cache, chunk versions)
+/// so a bulk overlay load/import or cold test reset never serves stale reads.
+fn clear_derived_chunk_caches() -> usize {
+    if let Some(all) = MAP_CHUNK_CACHE.get() {
+        for slot in all.shards.iter() {
+            let mut shard = slot.lock.lock().unwrap_or_else(|e| e.into_inner());
+            shard.map.clear();
+            shard.order.clear();
+        }
     }
-    store.map.clear();
-    store
-        .order
+    op_bands().clear();
+    let dropped = section_store().clear();
+    {
+        let mut cache = sky_floors_cache().lock().unwrap_or_else(|e| e.into_inner());
+        cache.map.clear();
+        cache.order.clear();
+    }
+    *live_light_cache().lock().unwrap_or_else(|e| e.into_inner()) = LiveLightCache::default();
+    *gen_light_cache().lock().unwrap_or_else(|e| e.into_inner()) = GenLightCache::default();
+    live_light_engines().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    pending_light_edits().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    chunk_versions().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    chunk_opacity_versions()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
-    SECTION_PUBLISH_EPOCH.fetch_add(1, Ordering::Relaxed);
-    eprintln!("[spine] dropped {dropped} published section column(s) after an overlay install ({reason})");
+    CHUNK_VERSION_SEQ.fetch_add(1, Ordering::Relaxed);
+    if let Some(biomes) = BIOME_COLUMN_CACHE.get() {
+        let mut guard = biomes.lock().unwrap_or_else(|e| e.into_inner());
+        guard.map.clear();
+        guard.order.clear();
+    }
+    dropped
+}
+
+/// reset would hide a load path that forgot to run through `set_block`.
+fn invalidate_published_columns(reason: &str) {
+    let dropped = clear_derived_chunk_caches();
+    if dropped > 0 {
+        eprintln!(
+            "[spine] dropped {dropped} published section column(s) after an overlay install ({reason})"
+        );
+    }
 }
 
 /// The current-generation test every store reader shares: contents published
@@ -31167,26 +31197,7 @@ fn heightmaps_nbt_dim(tops: &[i32; 256], ws_tops: &[i32; 256], min_y: i32) -> Ve
 /// Drop every chunk-scoped cache so tests start cold.
 #[cfg(all(test, megu_vanilla_data))]
 fn clear_chunk_caches_for_tests() {
-    // Every shard independently: the metadata cache is one `Mutex` per lock
-    // domain, so a cold start has to drain all of them.
-    if let Some(all) = MAP_CHUNK_CACHE.get() {
-        for slot in all.shards.iter() {
-            let mut shard = slot.lock.lock().unwrap_or_else(|e| e.into_inner());
-            shard.map.clear();
-            shard.order.clear();
-        }
-    }
-    op_bands().clear();
-    section_store().clear();
-    {
-        let mut cache = sky_floors_cache().lock().unwrap_or_else(|e| e.into_inner());
-        cache.map.clear();
-        cache.order.clear();
-    }
-    *live_light_cache().lock().unwrap_or_else(|e| e.into_inner()) = LiveLightCache::default();
-    *gen_light_cache().lock().unwrap_or_else(|e| e.into_inner()) = GenLightCache::default();
-    live_light_engines().lock().unwrap_or_else(|e| e.into_inner()).clear();
-    pending_light_edits().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    let _ = clear_derived_chunk_caches();
 }
 
 #[cfg(all(test, megu_vanilla_data))]
@@ -43112,11 +43123,16 @@ mod mineshaft_runtime_tests {
             .clear();
         load_world_in(&saved_dir).unwrap();
         let _ = std::fs::remove_dir_all(&saved_dir);
-        let reloaded = generated_content()
+        let mut reloaded = generated_content()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .frames
             .clone();
+        reloaded.sort_by(|a, b| {
+            a.pos()
+                .unwrap()[0]
+                .total_cmp(&b.pos().unwrap()[0])
+        });
         assert_eq!(reloaded.len(), 2);
         assert_eq!(reloaded[0].pos().unwrap(), [4.5, 70.5, 4.5]);
         assert_eq!(reloaded[0].facing().unwrap(), 4);

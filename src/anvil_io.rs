@@ -2653,11 +2653,13 @@ fn anvil_register_dimension_for_import(key: &str, level: Option<&AnvilLevelDat>)
     None
 }
 
-/// One chunk's sections as generated terrain plus its overlay edits. With no
-/// generator installed (tests, `MEGU_WG=old`, custom dims) the base is air;
-/// the overlay still lands on top. A section an import decoded takes its biome
-/// cells back from `anvil_section_biomes`; only a section the source world never
-/// carried falls through to the generator answer.
+/// One chunk's sections as generated terrain plus its overlay edits, using the
+/// same base-terrain source as `dim_base_state` (worldgen when enabled, else
+/// the Overworld procedural `column_state` or custom-dim flat/void state) so
+/// cells elided from `world()` because they matched the base never turn to air
+/// across save/reload. A section an import decoded keeps its biome cells from
+/// `anvil_section_biomes`; only a section the source world never carried falls
+/// through to the generator answer.
 fn anvil_export_sections(
     dim: DimId,
     cx: i32,
@@ -2687,11 +2689,39 @@ fn anvil_export_sections(
         .get(&(dim, cx, cz))
         .cloned()
         .unwrap_or_default();
+    let fallback_heights: Option<[i32; 256]> = (dim == DimId::Overworld && !worldgen::enabled())
+        .then(|| {
+            let mut heights = [0i32; 256];
+            for lz in 0..16i32 {
+                for lx in 0..16i32 {
+                    heights[((lz << 4) | lx) as usize] = height_at(cx * 16 + lx, cz * 16 + lz);
+                }
+            }
+            heights
+        });
     let base = (0..worldgen::height_dim(dim) / 16)
         .map(|sec| {
             let sy = min_y + sec * 16;
             let base = worldgen::terrain_section_dim(dim, cx, sy, cz, crate::feature::populate)
-                .map(|base| base.into_box());
+                .map(|base| base.into_box())
+                .or_else(|| {
+                    fallback_heights.as_ref().map(|heights| {
+                        let mut cells = Box::new([0u32; 4096]);
+                        for ly in 0..16i32 {
+                            let y = sy + ly;
+                            for lz in 0..16i32 {
+                                let z = cz * 16 + lz;
+                                for lx in 0..16i32 {
+                                    let x = cx * 16 + lx;
+                                    let h = heights[((lz << 4) | lx) as usize];
+                                    cells[((ly << 8) | (lz << 4) | lx) as usize] =
+                                        column_state(x, y, z, h);
+                                }
+                            }
+                        }
+                        cells
+                    })
+                });
             (sy, base)
         })
         .collect();
@@ -4857,17 +4887,17 @@ fn live_anvil_save_dir(dir: &std::path::Path) -> Result<AnvilSaveSummary, String
 fn anvil_overlay_regions(
     snapshot: &HashMap<DimChunkKey, HashMap<u32, u32>>,
 ) -> std::collections::BTreeMap<(DimId, i32, i32), Vec<(i32, i32)>> {
-    let mut by_region: std::collections::BTreeMap<(DimId, i32, i32), Vec<(i32, i32)>> =
+    let mut by_region: std::collections::BTreeMap<(DimId, i32, i32), std::collections::BTreeSet<(i32, i32)>> =
         std::collections::BTreeMap::new();
-    for &(dim, cx, cz) in snapshot.keys() {
+    for (dim, cx, cz) in snapshot.keys().copied().chain(collect_block_entity_chunks()) {
         if anvil_dim_region_dir(dim).is_some() {
             by_region
                 .entry((dim, cx.div_euclid(32), cz.div_euclid(32)))
                 .or_default()
-                .push((cx, cz));
+                .insert((cx, cz));
         }
     }
-    by_region
+    by_region.into_iter().map(|(k, v)| (k, v.into_iter().collect())).collect()
 }
 
 /// The chunk record one live overlay flush encodes: generated base sections
@@ -5569,6 +5599,13 @@ fn flush_single_chunk_to_anvil_dir_outcome(
             }
             if id == "minecraft:command_block" {
                 apply_chunk_command_block(key, entity);
+            }
+            if id == "minecraft:mob_spawner" {
+                generated_content()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .spawners
+                    .insert((dim, (x, y, z)), entity.clone());
             }
             if matches!(
                 id.as_str(),
