@@ -20,7 +20,7 @@ use super::*;
         clients: Vec<Arc<Client>>,
         mobs: Vec<Arc<Mob>>,
         hurt_amounts: EntityIntMap<f32>,
-        extras: HashMap<String, ExecTag>,
+        extras: EntityKeyMap<ExecTag>,
         rng: u64,
         tile_drops: u8,
         difficulty: u8,

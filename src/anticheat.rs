@@ -745,7 +745,7 @@ fn ac_soul_speed_effective(enchant_lvl: i64, on_soul_block: bool) -> i64 {
 
 fn ac_capture(me: &Client, (x, y, z): (f64, f64, f64)) -> AcMoverState {
     let mut s = AcMoverState::vanilla();
-    if let Some(map) = attrs().lock_unpoison().get(&format!("p:{}", me.name)) {
+    if let Some(map) = attrs().lock_unpoison().get_player(&me.name) {
         for (name, value) in map {
             let v = *value;
             if !v.is_finite() {

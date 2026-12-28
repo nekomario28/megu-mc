@@ -3582,8 +3582,7 @@ pub(crate) fn interact_world_block_entity(
                 let mut extras = data_entity_extras()
                     .lock_unpoison();
                 let entry = extras
-                    .entry(format!("e:{}", spawned.eid))
-                    .or_insert_with(|| ExecTag::Compound(Default::default()));
+                    .entry_entity_or_insert_with(spawned.eid, || ExecTag::Compound(Default::default()));
                 if let ExecTag::Compound(fields) = entry {
                     fields.insert(NbtString::text("AngerTime"), ExecTag::Int(anger));
                 }
@@ -4037,13 +4036,11 @@ fn live_bee_has_nectar(eid: i32) -> bool {
     if in_exec {
         return true;
     }
-    with_entity_key(eid, |key| {
-        data_entity_extras()
-            .lock_unpoison()
-            .get(key)
-            .and_then(|tag| tag.get("HasNectar"))
-            .is_some_and(tag_truthy)
-    })
+    data_entity_extras()
+        .lock_unpoison()
+        .get_entity(eid)
+        .and_then(|tag| tag.get("HasNectar"))
+        .is_some_and(tag_truthy)
 }
 
 fn admit_live_bee_into_hive(dim: DimId, pos: BlockPos, eid: i32, force_enter: bool) -> bool {

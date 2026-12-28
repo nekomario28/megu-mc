@@ -327,17 +327,17 @@ fn sched_fns() -> &'static Mutex<Vec<(String, u64)>> {
 // entity tags for /tag + selector tag=: keyed "p:<playername>" for
 // players (persisted by name) and "e:<eid>" for mobs (persisted by
 // mob ordinal, same scheme as sheared — eids are re-issued on load).
-fn tags() -> &'static Mutex<HashMap<String, HashSet<String>>> {
-    static T: OnceLock<Mutex<HashMap<String, HashSet<String>>>> = OnceLock::new();
-    T.get_or_init(|| Mutex::new(HashMap::new()))
+fn tags() -> &'static Mutex<EntityKeyMap<HashSet<String>>> {
+    static T: OnceLock<Mutex<EntityKeyMap<HashSet<String>>>> = OnceLock::new();
+    T.get_or_init(|| Mutex::new(EntityKeyMap::default()))
 }
-fn tag_orders() -> &'static Mutex<HashMap<String, Vec<String>>> {
-    static T: OnceLock<Mutex<HashMap<String, Vec<String>>>> = OnceLock::new();
-    T.get_or_init(|| Mutex::new(HashMap::new()))
+fn tag_orders() -> &'static Mutex<EntityKeyMap<Vec<String>>> {
+    static T: OnceLock<Mutex<EntityKeyMap<Vec<String>>>> = OnceLock::new();
+    T.get_or_init(|| Mutex::new(EntityKeyMap::default()))
 }
 fn record_tag_order_add(key: &str, tag: &str) {
     let mut orders = tag_orders().lock_unpoison();
-    let list = orders.entry(key.to_owned()).or_default();
+    let list = orders.entry_or_default(key);
     if !list.iter().any(|t| t == tag) {
         list.push(tag.to_owned());
     }

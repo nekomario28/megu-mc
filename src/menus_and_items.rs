@@ -5519,15 +5519,12 @@ fn dispense_saddle(dim: DimId, front: BlockPos) -> bool {
                 | "minecraft:zombie_horse"
         ) {
             let is_camel = spec_name == "minecraft:camel";
-            let extra_tamed = {
-                let key = format!("e:{}", mob.eid);
-                data_entity_extras()
-                    .lock_unpoison()
-                    .get(&key)
-                    .and_then(|tag| tag.get("Tame"))
-                    .and_then(data_nbt_f64)
-                    .is_some_and(|v| v != 0.0)
-            };
+            let extra_tamed = data_entity_extras()
+                .lock_unpoison()
+                .get_entity(mob.eid)
+                .and_then(|tag| tag.get("Tame"))
+                .and_then(data_nbt_f64)
+                .is_some_and(|v| v != 0.0);
             let equine_tamed = live_native_utility_states()
                 .get(&mob.eid)
                 .is_some_and(|st| matches!(st, NativeUtilityState::Equine(eq) if eq.tamed));
@@ -5594,15 +5591,12 @@ fn dispense_front_adult_mobs(dim: DimId, front: BlockPos) -> Vec<Arc<Mob>> {
 }
 
 fn equine_mob_is_tamed(eid: i32) -> bool {
-    let extra_tamed = {
-        let key = format!("e:{eid}");
-        data_entity_extras()
-            .lock_unpoison()
-            .get(&key)
-            .and_then(|tag| tag.get("Tame"))
-            .and_then(data_nbt_f64)
-            .is_some_and(|v| v != 0.0)
-    };
+    let extra_tamed = data_entity_extras()
+        .lock_unpoison()
+        .get_entity(eid)
+        .and_then(|tag| tag.get("Tame"))
+        .and_then(data_nbt_f64)
+        .is_some_and(|v| v != 0.0);
     let equine_tamed = live_native_utility_states()
         .get(&eid)
         .is_some_and(|st| matches!(st, NativeUtilityState::Equine(eq) if eq.tamed));

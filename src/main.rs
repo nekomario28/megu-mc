@@ -2295,12 +2295,10 @@ fn thunder_hit_convert(mob: &Mob, conversion: ThunderHitConversion) -> bool {
     } else {
         None
     };
-    let extras = with_entity_key(old_eid, |key| {
-        data_entity_extras()
-            .lock_unpoison()
-            .get(key)
-            .cloned()
-    });
+    let extras = data_entity_extras()
+        .lock_unpoison()
+        .get_entity(old_eid)
+        .cloned();
     let persistent = rules.persistence_required
         && mob_persistence_flags()
             .get(&old_eid)
@@ -2379,11 +2377,7 @@ fn thunder_hit_convert(mob: &Mob, conversion: ThunderHitConversion) -> bool {
         .remove(&old_eid);
     mob_persistence_flags()
         .remove(&old_eid);
-    with_entity_key(old_eid, |key| {
-        data_entity_extras()
-            .lock_unpoison()
-            .remove(key);
-    });
+    data_entity_extras().lock_unpoison().remove_entity(old_eid);
     true
 }
 
@@ -5371,8 +5365,7 @@ fn spawn_live_mob_canonical(spec: CanonicalMobSpawn<'_>) -> Option<Arc<Mob>> {
     }) {
         attrs()
             .lock_unpoison()
-            .entry(format!("e:{}", mob.eid))
-            .or_default()
+            .entry_entity_or_default(mob.eid)
             .insert("generic.max_health".to_string(), f64::from(edge * edge));
     }
     // `Turtle.finalizeSpawn` anchors `homePos` at the spawn site — the later
@@ -5509,14 +5502,10 @@ fn retire_mob_side_tables(eid: i32, _etype: i64, keep_death_context: bool) {
     entity_dims()
         .write_unpoison()
         .remove(&eid);
-    with_entity_key(eid, |key| {
-        data_entity_extras()
-            .lock_unpoison()
-            .remove(key);
-        tags()
-            .lock_unpoison()
-            .remove(key);
-    });
+    data_entity_extras().lock_unpoison().remove_entity(eid);
+    tags().lock_unpoison().remove_entity(eid);
+    tag_orders().lock_unpoison().remove_entity(eid);
+    attrs().lock_unpoison().remove_mob_all(eid);
 }
 
 fn remove_live_mob(eid: i32) -> Option<(Arc<Mob>, Option<LiveMobState>)> {
@@ -7056,31 +7045,27 @@ mod jump_behaviour_tests {
 }
 
 fn mob_has_no_gravity(eid: i32) -> bool {
-    with_entity_key(eid, |key| {
-        data_entity_extras()
-            .lock_unpoison()
-            .get(key)
-            .and_then(|t| t.get("NoGravity"))
-            .is_some_and(|t| match t {
-                ExecTag::Byte(b) => *b != 0,
-                ExecTag::Int(i) => *i != 0,
-                _ => false,
-            })
-    })
+    data_entity_extras()
+        .lock_unpoison()
+        .get_entity(eid)
+        .and_then(|t| t.get("NoGravity"))
+        .is_some_and(|t| match t {
+            ExecTag::Byte(b) => *b != 0,
+            ExecTag::Int(i) => *i != 0,
+            _ => false,
+        })
 }
 
 fn mob_has_no_ai(eid: i32) -> bool {
-    with_entity_key(eid, |key| {
-        data_entity_extras()
-            .lock_unpoison()
-            .get(key)
-            .and_then(|t| t.get("NoAI"))
-            .is_some_and(|t| match t {
-                ExecTag::Byte(b) => *b != 0,
-                ExecTag::Int(i) => *i != 0,
-                _ => false,
-            })
-    })
+    data_entity_extras()
+        .lock_unpoison()
+        .get_entity(eid)
+        .and_then(|t| t.get("NoAI"))
+        .is_some_and(|t| match t {
+            ExecTag::Byte(b) => *b != 0,
+            ExecTag::Int(i) => *i != 0,
+            _ => false,
+        })
 }
 
 /// `Slime.getSize()` for a live slime or magma cube, read from its behaviour
@@ -9241,14 +9226,12 @@ fn saddle_mob_interact(client: &Client, target: i32, slot: i16) -> bool {
         let Some(kind) = equine_kind_of(mob.etype).filter(|k| k.can_carry_chest()) else {
             return false;
         };
-        let extra_tamed = with_entity_key(target, |key| {
-            data_entity_extras()
-                .lock_unpoison()
-                .get(key)
-                .and_then(|tag| tag.get("Tame"))
-                .and_then(data_nbt_f64)
-                .is_some_and(|v| v != 0.0)
-        });
+        let extra_tamed = data_entity_extras()
+            .lock_unpoison()
+            .get_entity(target)
+            .and_then(|tag| tag.get("Tame"))
+            .and_then(data_nbt_f64)
+            .is_some_and(|v| v != 0.0);
         let equipped = {
             let mut states = live_native_utility_states();
             let state = states.entry(target).or_insert_with(|| {
@@ -9320,14 +9303,12 @@ fn saddle_mob_interact(client: &Client, target: i32, slot: i16) -> bool {
         return false;
     }
     let is_camel = spec_name == "minecraft:camel";
-    let extra_tamed = with_entity_key(target, |key| {
-        data_entity_extras()
-            .lock_unpoison()
-            .get(key)
-            .and_then(|tag| tag.get("Tame"))
-            .and_then(data_nbt_f64)
-            .is_some_and(|v| v != 0.0)
-    });
+    let extra_tamed = data_entity_extras()
+        .lock_unpoison()
+        .get_entity(target)
+        .and_then(|tag| tag.get("Tame"))
+        .and_then(data_nbt_f64)
+        .is_some_and(|v| v != 0.0);
     let equine_tamed = live_native_utility_states()
         .get(&target)
         .is_some_and(|state| matches!(state, NativeUtilityState::Equine(eq) if eq.tamed));
@@ -11304,28 +11285,26 @@ fn fill_mob_tick_facts(mobs_snap: &[Arc<Mob>], out: &mut [MobTickFacts]) {
     if !extras.is_empty() {
         let cap = server_ticks(140) as u32;
         for (facts, mob) in out.iter_mut().zip(mobs_snap) {
-            with_entity_key(mob.eid, |key| {
-                let Some(tag) = extras.get(key) else {
-                    return;
-                };
-                facts.no_ai = tag
-                    .get("NoAI")
-                    .and_then(data_nbt_f64)
-                    .is_some_and(|v| v != 0.0);
-                facts.invulnerable = tag
-                    .get("Invulnerable")
-                    .and_then(data_nbt_f64)
-                    .is_some_and(|v| v != 0.0);
-                facts.ticks_frozen = tag
-                    .get("TicksFrozen")
-                    .and_then(|t| match t {
-                        ExecTag::Int(i) if *i > 0 => Some(server_ticks(*i as u64) as u32),
-                        ExecTag::Short(i) if *i > 0 => Some(server_ticks(*i as u64) as u32),
-                        _ => None,
-                    })
-                    .unwrap_or(0)
-                    .min(cap);
-            });
+            let Some(tag) = extras.get_entity(mob.eid) else {
+                continue;
+            };
+            facts.no_ai = tag
+                .get("NoAI")
+                .and_then(data_nbt_f64)
+                .is_some_and(|v| v != 0.0);
+            facts.invulnerable = tag
+                .get("Invulnerable")
+                .and_then(data_nbt_f64)
+                .is_some_and(|v| v != 0.0);
+            facts.ticks_frozen = tag
+                .get("TicksFrozen")
+                .and_then(|t| match t {
+                    ExecTag::Int(i) if *i > 0 => Some(server_ticks(*i as u64) as u32),
+                    ExecTag::Short(i) if *i > 0 => Some(server_ticks(*i as u64) as u32),
+                    _ => None,
+                })
+                .unwrap_or(0)
+                .min(cap);
         }
     }
     drop(extras);
@@ -24931,15 +24910,13 @@ fn falling_land_state(reg: &BReg, place_state: u32, current: u32) -> u32 {
 /// `FallingBlockEntity`'s `HurtEntities` flag: the `/data` byte vanilla reads
 /// from the entity's saved NBT before an anvil impact lands.
 fn falling_block_hurts_entities(eid: i32) -> bool {
-    with_entity_key(eid, |key| {
-        matches!(
-            data_entity_extras()
-                .lock_unpoison()
-                .get(key)
-                .and_then(|root| root.get("HurtEntities")),
-            Some(ExecTag::Byte(v)) if *v != 0
-        )
-    })
+    matches!(
+        data_entity_extras()
+            .lock_unpoison()
+            .get_entity(eid)
+            .and_then(|root| root.get("HurtEntities")),
+        Some(ExecTag::Byte(v)) if *v != 0
+    )
 }
 
 fn falling_tick() {
@@ -24988,7 +24965,7 @@ fn falling_tick() {
                 let extras = data_entity_extras()
                     .lock_unpoison();
                 with_prefixed_entity_key('o', f.eid, |key| extras.get(key))
-                    .or_else(|| with_entity_key(f.eid, |key| extras.get(key)))
+                    .or_else(|| extras.get_entity(f.eid))
                     .and_then(|t| t.get("NoGravity"))
                     .and_then(data_nbt_f64)
                     .is_some_and(|v| v != 0.0)
@@ -40227,8 +40204,7 @@ mod mineshaft_runtime_tests {
         if boosted {
             attrs()
                 .lock_unpoison()
-                .entry(format!("p:{name}"))
-                .or_default()
+                .entry_or_default(&format!("p:{name}"))
                 .insert("generic.movement_speed".into(), 0.4);
             me.effs.lock_unpoison().push(Eff {
                 id: 0,

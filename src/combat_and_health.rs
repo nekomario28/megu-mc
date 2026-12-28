@@ -1318,7 +1318,7 @@ fn refresh_equip_attrs(c: &Client) {
 /// `1.0 / (4.0 + delta)` — which is preserved on top of any `/attribute`-set base.
 fn melee_attack_speed(me: &Client, item: i64) -> f64 {
     let base = attrs().lock_unpoison()
-        .get(&format!("p:{}", me.name))
+        .get_player(&me.name)
         .and_then(|m| m.get("generic.attack_speed"))
         .copied()
         .unwrap_or(BASE_ATTACK_SPEED);
@@ -2557,50 +2557,34 @@ fn fireworks_step() {
         let mut extras = data_entity_extras()
             .lock_unpoison();
         for (eid, dim, x, y, z) in summoned_rockets {
-            let (cur_life, lifetime) = with_entity_key(eid, |key| {
-                (
-                    extras
-                        .get(key)
-                        .and_then(|t| t.get("Life"))
-                        .and_then(data_nbt_f64)
-                        .map_or(0i32, |v| v as i32),
-                    extras
-                        .get(key)
-                        .and_then(|t| t.get("LifeTime"))
-                        .and_then(data_nbt_f64)
-                        .map_or(0i32, |v| v as i32),
-                )
-            });
+            let extra = extras.get_entity(eid);
+            let cur_life = extra
+                .and_then(|t| t.get("Life"))
+                .and_then(data_nbt_f64)
+                .map_or(0i32, |v| v as i32);
+            let lifetime = extra
+                .and_then(|t| t.get("LifeTime"))
+                .and_then(data_nbt_f64)
+                .map_or(0i32, |v| v as i32);
             // Vanilla `FireworkRocketEntity.tick` checks `life > lifetime` BEFORE
             // incrementing `life`, so a freshly summoned rocket (`Life: 0, LifeTime: 0`)
             // survives its first tick and explodes on the second.
             if cur_life > lifetime {
-                with_entity_key(eid, |key| extras.remove(key));
+                extras.remove_entity(eid);
                 summoned_expired.push((eid, dim, x, y, z));
             } else {
                 let next_life = cur_life.saturating_add(1);
-                // The record exists from the summon onward, so the steady state
-                // updates it in place instead of paying an owned key for `entry`.
-                let in_place = with_entity_key(eid, |key| match extras.get_mut(key) {
-                    Some(ExecTag::Compound(fields)) => {
-                        fields
-                            .insert(crate::nbt::NbtString::text("Life"), ExecTag::Int(next_life));
-                        true
-                    }
-                    Some(_) => true,
-                    None => false,
-                });
-                if !in_place {
-                    let mut fields = std::collections::BTreeMap::new();
+                if let ExecTag::Compound(fields) = extras.entry_entity_or_insert_with(eid, || {
+                    ExecTag::Compound(std::collections::BTreeMap::new())
+                }) {
                     fields.insert(crate::nbt::NbtString::text("Life"), ExecTag::Int(next_life));
-                    extras.insert(format!("e:{eid}"), ExecTag::Compound(fields));
                 }
             }
         }
     }
     for (eid, dim, x, y, z) in summoned_expired {
         let _ = remove_live_mob(eid);
-        with_entity_key(eid, |key| tags().lock_unpoison().remove(key));
+        tags().lock_unpoison().remove_entity(eid);
         firework_explode(dim, x, y, z, 0, -1);
         broadcast_seen_destroy(eid);
     }
@@ -3868,18 +3852,16 @@ fn kill_mob_with_credit(
     let is_baby = live_mob_ages()
         .get(&deid)
         .is_some_and(|&age| age < 0)
-        || with_entity_key(deid, |key| {
-            data_entity_extras()
-                .lock_unpoison()
-                .get(key)
-                .is_some_and(|tag| {
-                    tag.get("Age").and_then(data_nbt_f64).is_some_and(|a| a < 0.0)
-                        || tag
-                            .get("IsBaby")
-                            .and_then(data_nbt_f64)
-                            .is_some_and(|b| b != 0.0)
-                })
-        });
+        || data_entity_extras()
+            .lock_unpoison()
+            .get_entity(deid)
+            .is_some_and(|tag| {
+                tag.get("Age").and_then(data_nbt_f64).is_some_and(|a| a < 0.0)
+                    || tag
+                        .get("IsBaby")
+                        .and_then(data_nbt_f64)
+                        .is_some_and(|b| b != 0.0)
+            });
     let was_saddled = saddled_mobs()
         .remove(&deid);
     let mut facts = mob_loot_facts(deid, false);
@@ -5961,15 +5943,13 @@ fn arrow_strike_mob(a: &Arrow, m: &Mob, mob_dead: &mut Vec<(i32, i64, f64, f64, 
                 _ => None,
             })
             .unwrap_or_else(|| {
-                with_entity_key(m.eid, |key| {
-                    data_entity_extras()
-                        .lock_unpoison()
-                        .get(key)
-                        .and_then(|tag| tag.get("Peek"))
-                        .and_then(data_nbt_f64)
-                        .unwrap_or(0.0)
-                        <= 0.0
-                })
+                data_entity_extras()
+                    .lock_unpoison()
+                    .get_entity(m.eid)
+                    .and_then(|tag| tag.get("Peek"))
+                    .and_then(data_nbt_f64)
+                    .unwrap_or(0.0)
+                    <= 0.0
             });
         if closed {
             return ArrowStrike::Failed;
@@ -8285,35 +8265,25 @@ fn explode_tnt_minecart(dim: DimId, pos: [f64; 3], power: f64) {
 /// same key. `Creeper.thunderHit` writes it through [`creeper_set_powered`]
 /// on a lightning strike; `/data` can also set it directly.
 fn creeper_powered(eid: i32) -> bool {
-    with_entity_key(eid, |key| {
-        matches!(
-            data_entity_extras()
-                .lock_unpoison()
-                .get(key)
-                .and_then(|root| root.get("powered")),
-            Some(ExecTag::Byte(v)) if *v != 0
-        )
-    })
+    matches!(
+        data_entity_extras()
+            .lock_unpoison()
+            .get_entity(eid)
+            .and_then(|root| root.get("powered")),
+        Some(ExecTag::Byte(v)) if *v != 0
+    )
 }
 
 /// `Creeper.thunderHit`'s `setPowered(true)`: write the same `powered` byte
 /// `Creeper.readAdditionalSaveData`/`b(ub)` reads into the entity's `/data`
 /// extras, so `creeper_powered` (explosion power, spawn meta) sees it.
 fn creeper_set_powered(eid: i32) {
-    let key = format!("e:{eid}");
-    let mut extras = data_entity_extras()
-        .lock_unpoison();
-    let mut root = extras
-        .get(&key)
-        .cloned()
-        .unwrap_or_else(|| ExecTag::Compound(Default::default()));
-    if let ExecTag::Compound(fields) = &mut root {
-        fields.insert(
-            crate::nbt::NbtString::text("powered"),
-            ExecTag::Byte(1),
-        );
+    let mut extras = data_entity_extras().lock_unpoison();
+    if let ExecTag::Compound(fields) =
+        extras.entry_entity_or_insert_with(eid, || ExecTag::Compound(Default::default()))
+    {
+        fields.insert(crate::nbt::NbtString::text("powered"), ExecTag::Byte(1));
     }
-    extras.insert(key, root);
 }
 
 /// `Creeper.explodeCreeper`'s radius arithmetic in the pinned jar:
@@ -9764,14 +9734,12 @@ pub(crate) fn apply_mob_damage(
     // Vanilla `Entity.isInvulnerableTo`: `Invulnerable:1b` blocks all damage
     // except `#minecraft:bypasses_invulnerability` (e.g. `out_of_world`, `generic_kill`).
     if !damage_source_flags(source).bypasses_invulnerability {
-        let invuln = with_entity_key(mob.eid, |key| {
-            data_entity_extras()
-                .lock_unpoison()
-                .get(key)
-                .and_then(|tag| tag.get("Invulnerable"))
-                .and_then(data_nbt_f64)
-                .is_some_and(|v| v != 0.0)
-        });
+        let invuln = data_entity_extras()
+            .lock_unpoison()
+            .get_entity(mob.eid)
+            .and_then(|tag| tag.get("Invulnerable"))
+            .and_then(data_nbt_f64)
+            .is_some_and(|v| v != 0.0);
         if invuln {
             return None;
         }
@@ -10132,9 +10100,9 @@ pub(crate) fn live_env_damage(c: &Client, raw: f32, damage_type: &str) -> Option
 }
 
 // entity attributes: p:<player-name> persistent | e:<eid> transient
-fn attrs() -> &'static Mutex<HashMap<String, HashMap<String, f64>>> {
-    static R: OnceLock<Mutex<HashMap<String, HashMap<String, f64>>>> = OnceLock::new();
-    R.get_or_init(|| Mutex::new(HashMap::new()))
+fn attrs() -> &'static Mutex<EntityKeyMap<HashMap<String, f64>>> {
+    static R: OnceLock<Mutex<EntityKeyMap<HashMap<String, f64>>>> = OnceLock::new();
+    R.get_or_init(|| Mutex::new(EntityKeyMap::default()))
 }
 /// Vanilla registry row as the `megu_core::attributes` table carries it.
 #[cfg(all(test, megu_vanilla_data))]
@@ -10642,7 +10610,7 @@ fn sync_equip_attribute_rows(c: &Client) {
 }
 
 fn send_attrs(c: &Arc<Client>) {
-    let mut m = attrs().lock_unpoison().get(&format!("p:{}", c.name)).cloned().unwrap_or_default();
+    let mut m = attrs().lock_unpoison().get_player(&c.name).cloned().unwrap_or_default();
     for (k, v) in [("generic.attack_speed", BASE_ATTACK_SPEED), ("generic.movement_speed", 0.1), ("generic.max_health", 20.0), ("generic.armor", 0.0)] {
         m.entry(k.to_string()).or_insert(v);
     }
@@ -16641,8 +16609,7 @@ mod mod_extension_registry_tests {
         assert_eq!(attr_of(key, "mymod:spell_power"), 4.0);
         for (stored, expected) in [(250.0, 10.0), (-3.0, 0.0), (7.5, 7.5)] {
             attrs().lock_unpoison()
-                .entry(key.to_owned())
-                .or_default()
+                .entry_or_default(key)
                 .insert("mymod:spell_power".into(), stored);
             assert_eq!(attr_of(key, "mymod:spell_power"), expected, "stored {stored}");
         }
@@ -17254,8 +17221,7 @@ mod player_mechanics_parity_tests {
         assert_eq!(mod_attribute_clamp("not-an-attribute", 42.0), 42.0);
         // The clamp rides `attr_of`, the read `/attribute get` reports through.
         attrs().lock_unpoison()
-            .entry("p:attr-clamp-test".to_owned())
-            .or_default()
+            .entry_or_default("p:attr-clamp-test")
             .insert("generic.max_health".to_owned(), 9999.0);
         assert_eq!(attr_of("p:attr-clamp-test", "generic.max_health"), 1024.0);
         attrs().lock_unpoison().remove("p:attr-clamp-test");

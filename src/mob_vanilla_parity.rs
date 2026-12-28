@@ -308,14 +308,12 @@ pub(crate) fn zombie_break_door_roll(draw: f64, special_multiplier: f32) -> bool
 }
 
 fn can_break_doors_override(eid: i32) -> Option<bool> {
-    with_entity_key(eid, |key| {
-        data_entity_extras()
-            .lock_unpoison()
-            .get(key)
-            .and_then(|tag| tag.get("CanBreakDoors"))
-            .and_then(data_nbt_f64)
-            .map(|value| value != 0.0)
-    })
+    data_entity_extras()
+        .lock_unpoison()
+        .get_entity(eid)
+        .and_then(|tag| tag.get("CanBreakDoors"))
+        .and_then(data_nbt_f64)
+        .map(|value| value != 0.0)
 }
 
 /// `/summon`/NBT supplies `CanBreakDoors` explicitly and skips
@@ -328,19 +326,15 @@ pub(crate) fn record_spawn_can_break_doors(mob: &Mob, tag: &ExecTag) {
         .get("CanBreakDoors")
         .and_then(data_nbt_f64)
         .is_some_and(|value| value != 0.0);
-    with_entity_key(mob.eid, |key| {
-        let mut extras = data_entity_extras()
-            .lock_unpoison();
-        let entry = extras
-            .entry(key.to_owned())
-            .or_insert_with(|| ExecTag::Compound(Default::default()));
-        if let ExecTag::Compound(fields) = entry {
-            fields.insert(
-                crate::nbt::NbtString::text("CanBreakDoors"),
-                ExecTag::Byte(i8::from(enabled)),
-            );
-        }
-    });
+    let mut extras = data_entity_extras().lock_unpoison();
+    let entry = extras
+        .entry_entity_or_insert_with(mob.eid, || ExecTag::Compound(Default::default()));
+    if let ExecTag::Compound(fields) = entry {
+        fields.insert(
+            crate::nbt::NbtString::text("CanBreakDoors"),
+            ExecTag::Byte(i8::from(enabled)),
+        );
+    }
 }
 
 /// Apply the spawn-time `canBreakDoors` roll to a live zombie profile: the

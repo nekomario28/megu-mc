@@ -319,7 +319,9 @@ fn clear_live_world_state_for_load() {
     entity_sides().clear_all();
     player_sessions().clear_all();
     tags().lock_unpoison().clear();
+    tag_orders().lock_unpoison().clear();
     attrs().lock_unpoison().clear();
+    data_entity_extras().lock_unpoison().clear();
     live_villagers().lock_unpoison().clear();
     saved_raids().lock_unpoison().clear();
     live_raid_mobs().lock_unpoison().clear();

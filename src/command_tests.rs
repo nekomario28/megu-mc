@@ -132,7 +132,7 @@ fn entity_selectors_include_live_non_players_and_select_nearest_or_random() {
     let nearest_item = resolve_selector("@n[type=item]", None);
     let random_item = resolve_selector("@r[type=item]", None);
     let filtered = resolve_selector(r#"@e[type=item,nbt={Item:{id:"minecraft:stone"}},distance=..2,sort=nearest,limit=1]"#, None);
-    tags().lock_unpoison().entry("d:4246".into()).or_default().insert("marked".into());
+    tags().lock_unpoison().entry_or_default("d:4246").insert("marked".into());
     let tagged = resolve_selector("@e[type=item,tag=marked,sort=furthest,limit=1]", None);
     tags().lock_unpoison().remove("d:4246");
 
@@ -230,7 +230,7 @@ fn tag_list_reports_every_matched_target() {
         for st in tm.values_mut() {
             st.remove("repo_test_tag");
         }
-        tm.retain(|_, st| !st.is_empty());
+        tm.retain_values(|st| !st.is_empty());
     }
 
     // The whole test binary shares one client registry, so the aggregate
@@ -1004,8 +1004,7 @@ fn spreadplayers_places_players_and_mobs_deterministically() {
     // earlier tests in this process.
     tags()
         .lock_unpoison()
-        .entry(format!("e:{mob_eid}"))
-        .or_default()
+        .entry_entity_or_default(mob_eid)
         .insert("spread_fixture".into());
 
     let ctx = command_context(None);

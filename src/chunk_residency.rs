@@ -327,14 +327,8 @@ fn drain_chunk_entities(dim: DimId, cx: i32, cz: i32) -> (usize, Vec<ParkedMob>,
             .remove(&eid);
         let tags = tags()
             .lock_unpoison()
-            .remove(&format!("e:{eid}"));
-        let (attrs_map, selector_attrs) = {
-            let mut attrs = attrs().lock_unpoison();
-            (
-                attrs.remove(&format!("e:{eid}")),
-                attrs.remove(&format!("e:m:{eid}")),
-            )
-        };
+            .remove_entity(eid);
+        let (attrs_map, selector_attrs) = attrs().lock_unpoison().remove_mob_all(eid);
         parked.push(ParkedMob {
             mob,
             sides,
@@ -562,15 +556,15 @@ fn rehydrate_evicted_chunk(dim: DimId, cx: i32, cz: i32) -> bool {
             if let Some(tag_set) = parked.tags {
                 tags()
                     .lock_unpoison()
-                    .insert(format!("e:{eid}"), tag_set);
+                    .insert_entity(eid, tag_set);
             }
             {
                 let mut attrs = attrs().lock_unpoison();
                 if let Some(values) = parked.attrs {
-                    attrs.insert(format!("e:{eid}"), values);
+                    attrs.insert_entity(eid, values);
                 }
                 if let Some(values) = parked.selector_attrs {
-                    attrs.insert(format!("e:m:{eid}"), values);
+                    attrs.insert_mob_attr(eid, values);
                 }
             }
             mobs()

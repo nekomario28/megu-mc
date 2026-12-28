@@ -3201,7 +3201,7 @@ struct DataStores {
     /// (`CustomName`, `NoAI`, `ArmorItems`, `HandItems`, arbitrary merged
     /// keys). Keyed by the same `tag_key` the `/tag` store uses
     /// (`p:name`, `e:eid`, ...).
-    entity_extras: Registry<String, ExecTag>,
+    entity_extras: OnceLock<Mutex<EntityKeyMap<ExecTag>>>,
 }
 
 fn data_stores() -> &'static DataStores {
@@ -3216,7 +3216,7 @@ fn data_block_overrides() -> &'static LockedMap<DimBlockPos, ExecTag> {
     data_stores().block_overrides.get_or_init(Mutex::default)
 }
 
-fn data_entity_extras() -> &'static LockedMap<String, ExecTag> {
+fn data_entity_extras() -> &'static Mutex<EntityKeyMap<ExecTag>> {
     data_stores().entity_extras.get_or_init(Mutex::default)
 }
 
@@ -4538,8 +4538,7 @@ fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) 
     let extra = |entity: &ExecuteEntity, name: &str, value: &ExecTag| {
         let mut extras = data_entity_extras().lock_unpoison();
         let entry = extras
-            .entry(entity.tag_key())
-            .or_insert_with(|| ExecTag::Compound(Default::default()));
+            .entry_or_insert_with(&entity.tag_key(), || ExecTag::Compound(Default::default()));
         if let ExecTag::Compound(fields) = entry {
             fields.insert(NbtString::text(name), value.clone());
         }
@@ -8692,7 +8691,7 @@ fn run_tag_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
                 }
                 match sub {
                     "add" => {
-                        tm.entry(key.clone()).or_default().insert(tg.to_string());
+                        tm.entry_or_default(&key).insert(tg.to_string());
                     }
                     _ => {
                         if let Some(st) = tm.get_mut(&key) {
@@ -9135,8 +9134,7 @@ fn run_attribute_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
             }
             attrs()
                 .lock_unpoison()
-                .entry(key.clone())
-                .or_default()
+                .entry_or_default(&key)
                 .insert(attr.clone(), value);
             if attr == "generic.max_health" {
                 let eff_max = (attr_effective_of(&key, &attr) as f32).max(1.0);
@@ -10812,10 +10810,8 @@ mod p3_parity_tests {
 
     fn p3_tag_entity(eid: i32, tag: &str) {
         tags()
-            .lock()
-            .unwrap()
-            .entry(format!("e:{eid}"))
-            .or_default()
+            .lock_unpoison()
+            .entry_entity_or_default(eid)
             .insert(tag.into());
     }
 
@@ -12133,7 +12129,7 @@ mod p6d_parity_tests {
         assert!(insert_live_mob(zombie_etype, DimId::Overworld, (2.5, 64.0, -2.5, 0.0, 0.0), 20.0, None));
         let mob = mobs().lock_unpoison().last().unwrap().clone();
         let mob_key = format!("e:{}", mob.eid);
-        tags().lock_unpoison().entry(mob_key.clone()).or_default().insert("p6d_mob".into());
+        tags().lock_unpoison().entry_or_default(&mob_key).insert("p6d_mob".into());
         assert_eq!(
             p6d_run(&ctx, "/data merge entity @e[tag=p6d_mob,limit=1] {Health:5.0f,Tags:[\"p6d_mob\",\"marker\"],NoAI:1b}"),
             "Modified data"

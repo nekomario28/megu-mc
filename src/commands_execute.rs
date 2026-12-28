@@ -3641,8 +3641,7 @@ fn execute_write_extra_entity_path(
         drop(store);
         let mut extras = data_entity_extras().lock_unpoison();
         let entry = extras
-            .entry(format!("e:{eid}"))
-            .or_insert_with(|| ExecTag::Compound(Default::default()));
+            .entry_entity_or_insert_with(eid, || ExecTag::Compound(Default::default()));
         if let ExecTag::Compound(ext_fields) = entry {
             for (k, v) in fields {
                 ext_fields.insert(k, v);
@@ -4222,7 +4221,7 @@ fn execute_run(
                 .filter(|entity| {
                     let key = entity.tag_key();
                     if *action == "add" {
-                        tags.entry(key).or_default().insert((*tag).into())
+                        tags.entry_or_default(&key).insert((*tag).into())
                     } else {
                         tags.get_mut(&key).is_some_and(|entry| entry.remove(*tag))
                     }
@@ -5691,8 +5690,7 @@ mod execute_predicate_owner_tests {
         };
         tags()
             .lock_unpoison()
-            .entry(entity.tag_key())
-            .or_default()
+            .entry_or_default(&entity.tag_key())
             .insert("w26_tag".to_owned());
 
         let snap = execute_entity_data(&entity);

@@ -447,11 +447,10 @@ fn summoned_frame_interact(me: &Arc<Client>, target: i32, hand_slot: i16) -> boo
         .get(&hand_slot)
         .cloned();
     let held_empty = held.as_ref().is_none_or(|s| s.0 <= 0 || s.1 == 0);
-    let key = format!("e:{target}");
     let (has_item, cur_rot) = {
         let extras = data_entity_extras()
             .lock_unpoison();
-        let root = extras.get(&key);
+        let root = extras.get_entity(target);
         let has_item = root
             .and_then(|t| t.get("Item"))
             .is_some_and(|t| matches!(t, ExecTag::Compound(m) if !m.is_empty()));
@@ -468,18 +467,15 @@ fn summoned_frame_interact(me: &Arc<Client>, target: i32, hand_slot: i16) -> boo
     if has_item {
         let rot = (cur_rot + 1).rem_euclid(8);
         {
-            let mut extras = data_entity_extras()
-                .lock_unpoison();
-            let mut root = extras
-                .remove(&key)
-                .unwrap_or_else(|| ExecTag::Compound(std::collections::BTreeMap::new()));
-            if let ExecTag::Compound(fields) = &mut root {
+            let mut extras = data_entity_extras().lock_unpoison();
+            if let ExecTag::Compound(fields) = extras.entry_entity_or_insert_with(target, || {
+                ExecTag::Compound(std::collections::BTreeMap::new())
+            }) {
                 fields.insert(
                     crate::nbt::NbtString::text("ItemRotation"),
                     ExecTag::Byte(rot as i8),
                 );
             }
-            extras.insert(key, root);
         }
         broadcast_frame_rotation(target, rot);
         wake_comparator_output_signal(dim, (px.floor() as i32, py.floor() as i32, pz.floor() as i32));
@@ -508,19 +504,16 @@ fn summoned_frame_interact(me: &Arc<Client>, target: i32, hand_slot: i16) -> boo
         return true;
     };
     {
-        let mut extras = data_entity_extras()
-            .lock_unpoison();
-        let mut root = extras
-            .remove(&key)
-            .unwrap_or_else(|| ExecTag::Compound(std::collections::BTreeMap::new()));
-        if let ExecTag::Compound(fields) = &mut root {
+        let mut extras = data_entity_extras().lock_unpoison();
+        if let ExecTag::Compound(fields) = extras.entry_entity_or_insert_with(target, || {
+            ExecTag::Compound(std::collections::BTreeMap::new())
+        }) {
             fields.insert(crate::nbt::NbtString::text("Item"), item_nbt);
             fields.insert(
                 crate::nbt::NbtString::text("ItemRotation"),
                 ExecTag::Byte(0),
             );
         }
-        extras.insert(key, root);
     }
     consume_one_item(me, hand_slot);
     broadcast_frame_item(target, Some(&stored));
@@ -1440,10 +1433,13 @@ fn sweep_allied_player_mob(me: &Client, m: &Mob) -> bool {
     p3b_team_of(&me.name).is_some_and(|team| p3b_team_of(&uuid_text(&m.uuid)).as_deref() == Some(team.as_str()))
 }
 fn sweep_marker_mob(m: &Mob) -> bool {
-    etype_is(m.etype, "armor_stand") && with_entity_key(m.eid, |key| {
-        data_entity_extras().lock_unpoison()
-            .get(key).and_then(|t| t.get("Marker")).and_then(data_nbt_f64).is_some_and(|v| v != 0.0)
-    })
+    etype_is(m.etype, "armor_stand")
+        && data_entity_extras()
+            .lock_unpoison()
+            .get_entity(m.eid)
+            .and_then(|t| t.get("Marker"))
+            .and_then(data_nbt_f64)
+            .is_some_and(|v| v != 0.0)
 }
 fn player_melee_critical(me: &Client, charge: f32) -> bool {
     let (px, py, pz, _, _, grounded) = *me.pos.lock_unpoison();

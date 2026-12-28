@@ -139,7 +139,7 @@ fn pet_collar_or_parrot_interact(client: &Client, target: i32, slot: i16) -> boo
                 .remove(&target)
                 .or_else(|| {
                     let mut ex = data_entity_extras().lock_unpoison();
-                    let Some(ExecTag::Compound(fields)) = ex.get_mut(&format!("e:{target}")) else {
+                    let Some(ExecTag::Compound(fields)) = ex.get_entity_mut(target) else {
                         return None;
                     };
                     let tag = fields.remove(&NbtString::text("body_armor_item"))?;
@@ -437,8 +437,7 @@ fn leash_name_tag_interact(client: &Client, target: i32, slot: i16) -> bool {
         mark_mob_named_persistent(target);
         if let ExecTag::Compound(fields) = data_entity_extras()
             .lock_unpoison()
-            .entry(format!("e:{target}"))
-            .or_insert_with(|| ExecTag::Compound(std::collections::BTreeMap::new()))
+            .entry_entity_or_insert_with(target, || ExecTag::Compound(std::collections::BTreeMap::new()))
         {
             fields.insert(NbtString::text("PersistenceRequired"), ExecTag::Byte(1));
         }
