@@ -77,6 +77,7 @@ include!("entity_spatial.rs");
 include!("entity_push.rs");
 include!("entity_registry.rs");
 include!("entity_side_store.rs");
+include!("player_session_store.rs");
 include!("mob_ai.rs");
 include!("natural_spawner.rs");
 include!("redstone_host.rs");
@@ -2526,8 +2527,6 @@ fn tick_environment_weather(_t: u64, __prof: bool, __t: &mut Option<std::time::I
 /// client is told the `on_fire` metadata bit is down.
 fn spectator_environment_reset(c: &Client) {
     let was_burning = player_fire_ticks()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .remove(&c.eid)
         .is_some_and(|ticks| ticks > 0);
     if was_burning {
@@ -2630,7 +2629,7 @@ fn tick_environment_players(
                 // the chestplate survives at one durability.
                 let glide_tick = {
                     let mut ticks =
-                        elytra_glide_ticks().lock().unwrap_or_else(|e| e.into_inner());
+                        elytra_glide_ticks();
                     if glide {
                         let n = ticks.entry(c.eid).or_insert(0);
                         *n += 1;
@@ -2808,7 +2807,7 @@ fn tick_environment_players(
                         || block_name_is(feet_st, "minecraft:bubble_column");
                     let (fire_dmg_tick, was_burning, is_burning) = {
                         let mut timers =
-                            player_fire_ticks().lock().unwrap_or_else(|e| e.into_inner());
+                            player_fire_ticks();
                         let was_burning = timers.get(&c.eid).is_some_and(|&left| left > 0);
                         let fire_dmg_tick = if in_water_cell {
                             timers.remove(&c.eid);
@@ -2993,8 +2992,6 @@ fn tick_environment_players(
                 drop(h);
                 if health <= 0.0 {
                     let was_on_fire = player_fire_ticks()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
                         .remove(&c.eid)
                         .is_some_and(|t| t > 0);
                     if was_on_fire {
@@ -8638,10 +8635,6 @@ fn w1_evoker_fangs() -> &'static Mutex<Vec<(i32, i32)>> {
 
 const MAX_PLAYER_FIRE_TICKS: usize = 4096;
 
-fn player_fire_ticks() -> &'static Mutex<EntityIntMap<i32>> {
-    static FIRE: OnceLock<Mutex<EntityIntMap<i32>>> = OnceLock::new();
-    FIRE.get_or_init(Mutex::default)
-}
 
 fn note_player_fire_ticks(timers: &mut EntityIntMap<i32>, eid: i32, burn: i32) {
     if !timers.contains_key(&eid) && timers.len() >= MAX_PLAYER_FIRE_TICKS {
@@ -8823,17 +8816,6 @@ fn sync_live_entity_bossbars(mobs_snap: &[Arc<Mob>], players: &[LiveMobPlayer<'_
 }
 
 // ---------- W1 / P2: powder-snow freeze ramp + explosion drop decay ----------
-
-/// Per-player powder-snow contact time in server ticks (`Entity#getTicksFrozen`
-/// is not instanced on `Client` yet, so the live ramp is tracked here).
-
-/// Vanilla `LivingEntity.bB`: per-entity count of consecutive fall-flying
-/// ticks (`Client` carries no such field yet). The counter resets the tick
-/// the glide ends, exactly like `updateFallFlying` zeroing it.
-fn elytra_glide_ticks() -> &'static Mutex<EntityIntMap<u32>> {
-    static GLIDE: OnceLock<Mutex<EntityIntMap<u32>>> = OnceLock::new();
-    GLIDE.get_or_init(Mutex::default)
-}
 
 thread_local! {
     /// `(kind, power)` while a live explosion pass destroys blocks: the
@@ -18178,18 +18160,12 @@ struct ElytraMotionSample {
     fall_flying: bool,
 }
 
-fn elytra_motion_samples() -> &'static Mutex<HashMap<i32, ElytraMotionSample>> {
-    static SAMPLES: OnceLock<Mutex<HashMap<i32, ElytraMotionSample>>> = OnceLock::new();
-    SAMPLES.get_or_init(Mutex::default)
-}
 
 fn elytra_wall_collision_tick(client: &Arc<Client>, dim: DimId, x: f64, y: f64, z: f64) {
     let fall_flying = *client.fall_fly.lock().unwrap_or_else(|e| e.into_inner());
     let gm = *client.gm.lock().unwrap_or_else(|e| e.into_inner());
     let alive = *client.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0;
-    let mut samples = elytra_motion_samples()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut samples = elytra_motion_samples();
     let previous = samples.get(&client.eid).copied();
     let current_speed = previous
         .filter(|sample| sample.dim == dim)
@@ -25046,13 +25022,9 @@ fn falling() -> &'static Mutex<Vec<Fall>> {
 }
 const MAX_FALL_START_Y: usize = 16_384;
 
-fn fall_start_y() -> &'static Mutex<HashMap<i32, f64>> {
-    static START_Y: OnceLock<Mutex<HashMap<i32, f64>>> = OnceLock::new();
-    START_Y.get_or_init(Mutex::default)
-}
 
 fn note_fall_start_y(eid: i32, y: f64) {
-    let mut map = fall_start_y().lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = fall_start_y();
     if !map.contains_key(&eid) && map.len() >= MAX_FALL_START_Y {
         if let Some(&evict_key) = map.keys().next() {
             map.remove(&evict_key);
@@ -25699,8 +25671,6 @@ fn falling_tick() {
                 }
                 clear_entity_dim(f.eid);
                 fall_start_y()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
                     .remove(&f.eid);
                 despawn.push(f.eid);
                 continue;
@@ -25717,8 +25687,6 @@ fn falling_tick() {
         end_falling_tick(&processed, keep);
         for (fa, dim, bx, top, bz) in landings {
             let start_y = fall_start_y()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .remove(&fa.eid)
                 .unwrap_or(fa.y);
             let mut place_state = fa.state;
@@ -50092,8 +50060,6 @@ mod creative_environment_state_tests {
 
     fn fire_ticks(eid: i32) -> i32 {
         player_fire_ticks()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .get(&eid)
             .copied()
             .unwrap_or(0)
@@ -50145,8 +50111,6 @@ mod creative_environment_state_tests {
             "the water cell deals no damage either"
         );
         player_fire_ticks()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&creative.eid);
     }
 
@@ -50170,8 +50134,6 @@ mod creative_environment_state_tests {
         // A mode change into Spectator has to clear what the previous mode
         // accumulated, or the client keeps the fire flag forever.
         player_fire_ticks()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(spectator.eid, 120);
         w1_frozen_ticks()
             .insert(spectator.eid, 60);
@@ -50214,8 +50176,6 @@ mod creative_environment_state_tests {
             "the survival arm must still take lava damage in the same cell"
         );
         player_fire_ticks()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&survival.eid);
         w1_frozen_ticks()
             .remove(&survival.eid);

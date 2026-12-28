@@ -128,44 +128,24 @@ mod security_hardening_tests {
         // Seed the per-EID tables the guard is responsible for draining.
         mark_authenticated(eid);
         death_drop_marks()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(eid);
         spectator_cameras()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(eid, 4711);
         combat_sessions()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(eid, (Instant::now(), Instant::now()));
         chat_ack_offsets()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(eid, 7);
         debug_sample_subscribers()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(eid, 3);
         last_client_pongs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(eid, 5);
         client_abilities_flying()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(eid, true);
         reconfigure_acked()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(eid);
         reconfigure_pending()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(eid);
         beacon_menu_anchors()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(eid, (DimId::Overworld, 1, 64, -2));
         assert!(
             lod_v1_rate_take(eid, Instant::now()),
@@ -191,62 +171,42 @@ mod security_hardening_tests {
         assert!(!authenticated_player(eid), "auth state cleared");
         assert!(
             !death_drop_marks()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .contains(&eid)
         );
         assert!(
             !spectator_cameras()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .contains_key(&eid)
         );
         assert!(
             !combat_sessions()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .contains_key(&eid)
         );
         assert!(
             !chat_ack_offsets()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .contains_key(&eid)
         );
         assert!(
             !debug_sample_subscribers()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .contains_key(&eid)
         );
         assert!(
             !last_client_pongs()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .contains_key(&eid)
         );
         assert!(
             !client_abilities_flying()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .contains_key(&eid)
         );
         assert!(
             !reconfigure_acked()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .contains(&eid)
         );
         assert!(
             !reconfigure_pending()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .contains(&eid)
         );
         assert!(
             !beacon_menu_anchors()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .contains_key(&eid)
         );
         assert!(

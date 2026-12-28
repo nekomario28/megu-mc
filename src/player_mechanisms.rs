@@ -1724,17 +1724,9 @@ fn frost_walker_freeze(c: &Client) -> usize {
 
 /// Owner eid -> the Luck of the Sea-adjusted catch weights for the bobber
 /// currently in the water (`gameplay/fishing` pays treasure/junk/fish).
-static FISHING_LUCK: OnceLock<Mutex<HashMap<i32, FishingLootWeights>>> = OnceLock::new();
-fn fishing_luck() -> &'static Mutex<HashMap<i32, FishingLootWeights>> {
-    FISHING_LUCK.get_or_init(|| Mutex::new(HashMap::new()))
-}
 
 /// Bobber eids whose Lure wait reduction already landed on `Bobber.age`;
 /// entries are pruned the moment the bobber leaves the store.
-static FISHING_LURE_APPLIED: OnceLock<Mutex<HashSet<i32>>> = OnceLock::new();
-fn fishing_lure_applied() -> &'static Mutex<HashSet<i32>> {
-    FISHING_LURE_APPLIED.get_or_init(|| Mutex::new(HashSet::new()))
-}
 
 /// The vanilla `gameplay/fishing` base weights: 5% treasure, 10% junk, fish
 /// the remainder.
@@ -1763,14 +1755,12 @@ fn apply_fishing_enchants(c: &Client) {
     };
     let mut fb = bobbers().lock().unwrap_or_else(|e| e.into_inner());
     if !fb.iter().any(|b| b.owner == c.eid) {
-        fishing_luck().lock().unwrap_or_else(|e| e.into_inner()).remove(&c.eid);
+        fishing_luck().remove(&c.eid);
         fishing_lure_applied()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .retain(|eid| fb.iter().any(|b| b.eid == *eid));
         return;
     }
-    fishing_luck().lock().unwrap_or_else(|e| e.into_inner()).insert(
+    fishing_luck().insert(
         c.eid,
         luck_of_the_sea_weights(luck as i32, FISHING_BASE_WEIGHTS),
     );
@@ -1784,7 +1774,7 @@ fn apply_fishing_enchants(c: &Client) {
     // tick count — reducing from a fixed 75-tick wait floors every level at the
     // same 20 ticks.
     let settle = server_ticks(BOBBER_BITE_GT) as i32;
-    let mut applied = fishing_lure_applied().lock().unwrap_or_else(|e| e.into_inner());
+    let mut applied = fishing_lure_applied();
     for b in fb.iter_mut() {
         if b.owner != c.eid || applied.contains(&b.eid) {
             continue;
@@ -2521,8 +2511,6 @@ mod player_mechanisms_combat_mining_durability_tests {
             .unwrap_or_else(|e| e.into_inner())
             .retain(|b| b.eid != 99905);
         fishing_lure_applied()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&99905);
         bobbers().lock().unwrap_or_else(|e| e.into_inner()).push(Bobber {
             eid: 99905,
@@ -2563,8 +2551,6 @@ mod player_mechanisms_combat_mining_durability_tests {
         );
         assert_eq!(
             fishing_luck()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .get(&4242)
                 .copied(),
             Some(FishingLootWeights {
@@ -2584,13 +2570,9 @@ mod player_mechanisms_combat_mining_durability_tests {
             .retain(|b| b.eid != 99905);
         apply_fishing_enchants(&client);
         assert!(fishing_luck()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .get(&4242)
             .is_none());
         assert!(!fishing_lure_applied()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .contains(&99905));
     }
 

@@ -927,11 +927,7 @@ pub(crate) fn tick_mob_bubble_column(mob: &Mob, reg: &BReg) {
     }
 }
 
-static PLAYER_BUBBLE_VY: OnceLock<Mutex<EntityIntMap<f64>>> = OnceLock::new();
 
-fn player_bubble_vy() -> &'static Mutex<EntityIntMap<f64>> {
-    PLAYER_BUBBLE_VY.get_or_init(|| Mutex::new(EntityIntMap::default()))
-}
 
 /// `BubbleColumnBlock.entityInside` for a player, run every server tick from the
 /// player environment pass so a stationary player inside a bubble column still
@@ -941,8 +937,6 @@ pub(crate) fn bubble_column_player_tick(c: &Client, reg: &BReg) {
     let game_mode = *c.gm.lock().unwrap_or_else(|e| e.into_inner());
     if game_mode == 3 {
         player_bubble_vy()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&eid);
         return;
     }
@@ -954,21 +948,15 @@ pub(crate) fn bubble_column_player_tick(c: &Client, reg: &BReg) {
     let (bx, by, bz) = (x.floor() as i32, y.floor() as i32, z.floor() as i32);
     let Some((drag_down, above_is_air)) = bubble_column_rule(reg, dim, bx, by, bz) else {
         player_bubble_vy()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&eid);
         return;
     };
     let current = player_bubble_vy()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .get(&eid)
         .copied()
         .unwrap_or(0.0);
     let step = bubble_column_step(current, drag_down, above_is_air);
     player_bubble_vy()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .insert(eid, step.next_vy);
     let (lx, _, lz) = *c.lastp.lock().unwrap_or_else(|e| e.into_inner());
     crate::landing::send_player_velocity(c, x - lx, step.next_vy, z - lz);

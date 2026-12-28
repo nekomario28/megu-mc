@@ -443,7 +443,7 @@ pub(crate) fn mob_vocalize_tick(mob: &Arc<Mob>) {
         return;
     }
     let mut ambient_fire = false;
-    let mut step_fire: Option<(&'static str, f32, f32)> = None;
+    let mut step_crossed = false;
     {
         let mut states = mob_sound_state();
         let st = states.entry(mob.eid).or_insert_with(|| MobSoundState {
@@ -465,7 +465,7 @@ pub(crate) fn mob_vocalize_tick(mob: &Arc<Mob>) {
         // `Entity.move`: `aa += dist * 0.6` over all three axes; the sound
         // fires when `aa` *exceeds* `aI` (the next integer boundary) while on
         // ground, out of water.
-        if let Some(section) = step {
+        if step.is_some() {
             let dx = x - st.last_x;
             let dy = y - st.last_y;
             let dz = z - st.last_z;
@@ -481,11 +481,18 @@ pub(crate) fn mob_vocalize_tick(mob: &Arc<Mob>) {
                     mob_in_water_dim(mob.dim, mob.etype, x, y, z),
                 )
             }) {
-                let ctx = SoundCtx::new(mob, x, y, z);
-                step_fire = pick_step(section, &ctx);
+                step_crossed = true;
             }
         }
     }
+    let step_fire = if step_crossed {
+        step.and_then(|section| {
+            let ctx = SoundCtx::new(mob, x, y, z);
+            pick_step(section, &ctx)
+        })
+    } else {
+        None
+    };
     if ambient_fire {
         emit_entity_sound(mob, "ambient");
     }

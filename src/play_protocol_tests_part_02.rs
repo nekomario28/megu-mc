@@ -56,15 +56,11 @@ mod config_client_information_tests {
 
         link.seed_play_client_information(947_001);
         let stored = client_information_table()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .get(&947_001)
             .cloned();
         assert_eq!(stored.as_ref(), Some(&record));
-        forget_client_information(947_001);
+        player_sessions().disconnect(947_001);
         assert!(client_information_table()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .get(&947_001)
             .is_none());
 
@@ -79,8 +75,6 @@ mod config_client_information_tests {
         // A link that never announced seeds nothing.
         ConfigLink::new(8).seed_play_client_information(947_002);
         assert!(client_information_table()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .get(&947_002)
             .is_none());
     }

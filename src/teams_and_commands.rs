@@ -2711,7 +2711,7 @@ fn spectate_command(ctx: &CmdCtx, args: &[&str]) -> String {
     if target_sel.is_some() && camera == viewer.eid {
         return "Cannot spectate yourself".into();
     }
-    spectator_cameras().lock().unwrap_or_else(|e| e.into_inner()).insert(viewer.eid, camera);
+    spectator_cameras().insert(viewer.eid, camera);
     let mut body = Vec::new();
     write_varint(&mut body, i64::from(camera));
     let _ = send_packet(
@@ -11013,7 +11013,7 @@ mod p3_parity_tests {
         let mut body = Vec::new();
         write_varint(&mut body, i64::from(target.eid));
         assert_eq!(payload, body, "camera payload is the target's VarInt eid");
-        assert_eq!(spectator_cameras().lock().unwrap_or_else(|e| e.into_inner()).get(&viewer.eid), Some(&target.eid));
+        assert_eq!(spectator_cameras().get(&viewer.eid), Some(&target.eid));
 
         // Bare `/spectate` on the viewer resets the camera to their own eid.
         assert_eq!(
@@ -11025,7 +11025,7 @@ mod p3_parity_tests {
         let mut body = Vec::new();
         write_varint(&mut body, i64::from(viewer.eid));
         assert_eq!(payload, body);
-        assert_eq!(spectator_cameras().lock().unwrap_or_else(|e| e.into_inner()).get(&viewer.eid), Some(&viewer.eid));
+        assert_eq!(spectator_cameras().get(&viewer.eid), Some(&viewer.eid));
 
         // non-player `<player>` arg and console default viewer are refused
         assert_eq!(
@@ -11035,7 +11035,7 @@ mod p3_parity_tests {
         assert_eq!(p3_run(&ctx, "/spectate"), "Only players may use this command");
 
         *viewer.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
-        spectator_cameras().lock().unwrap_or_else(|e| e.into_inner()).remove(&viewer.eid);
+        spectator_cameras().remove(&viewer.eid);
         clients().lock().unwrap_or_else(|e| e.into_inner()).retain(|c| c.eid != viewer.eid && c.eid != target.eid);
     }
 
@@ -16451,8 +16451,6 @@ mod gcmd2a_teams_tests {
         assert_eq!(payload, expected);
         assert_eq!(
             spectator_cameras()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .get(&viewer.eid),
             Some(&target.eid)
         );
@@ -16462,8 +16460,6 @@ mod gcmd2a_teams_tests {
         assert!(reply.contains("gcmd2a_spec"), "{reply}");
         assert_eq!(
             spectator_cameras()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .get(&viewer.eid),
             Some(&viewer.eid),
             "setCamera(this) repoints the camera at the player"
@@ -16478,8 +16474,6 @@ mod gcmd2a_teams_tests {
 
         *viewer.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
         spectator_cameras()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&viewer.eid);
         clients()
             .lock()

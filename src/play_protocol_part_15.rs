@@ -160,17 +160,13 @@ fn live_end_dragon_fight_tick() {
 /// on release and swept on disconnect, so this is only a panic/leak backstop.
 const MAX_ITEM_USE_STARTS: usize = 4096;
 
-fn item_use_start_ticks() -> &'static Mutex<HashMap<i32, u64>> {
-    static STARTS: OnceLock<Mutex<HashMap<i32, u64>>> = OnceLock::new();
-    STARTS.get_or_init(Mutex::default)
-}
 
 /// Mark the authoritative server tick at which a use-item packet started.
 /// Food, drinks, bows and crossbows measure their use duration by this tick
 /// count rather than wall time, so lag or a changed tick cadence cannot make
 /// a 32-tick use complete early.
 fn note_item_use_start(me: &Client) {
-    let mut starts = item_use_start_ticks().lock().unwrap_or_else(|e| e.into_inner());
+    let mut starts = item_use_start_ticks();
     if starts.len() >= MAX_ITEM_USE_STARTS && !starts.contains_key(&me.eid) {
         if let Some(stale) = starts.keys().next().copied() {
             starts.remove(&stale);
@@ -181,8 +177,6 @@ fn note_item_use_start(me: &Client) {
 
 fn take_item_use_ticks(me: &Client) -> Option<u64> {
     let start = item_use_start_ticks()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .remove(&me.eid)?;
     Some(TICK_IDX.load(Ordering::Relaxed).saturating_sub(start))
 }
@@ -1201,8 +1195,6 @@ fn forget_live_client(eid: i32) {
 fn forget_per_eid_state(eid: i32) {
     execute_clear_last_attacker(eid);
     authenticated_players()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .remove(&eid);
     lod_v1_forget(eid);
     // The connection's `megu:*` capability set and its seamless-portal
@@ -1210,42 +1202,36 @@ fn forget_per_eid_state(eid: i32) {
     // either.
     client_megu_channels_forget(eid);
     portal_proximity_forget(eid);
-    elytra_glide_ticks().lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);
+    elytra_glide_ticks().remove(&eid);
     player_mechanism_sessions().lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);
-    item_use_start_ticks().lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);
-    death_drop_marks().lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);
+    item_use_start_ticks().remove(&eid);
+    death_drop_marks().remove(&eid);
     water_touch_states().remove(&eid);
-    beacon_menu_anchors().lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);
+    beacon_menu_anchors().remove(&eid);
     // PARITY-58-C2S: per-connection packet state dies with the connection.
-    chat_ack_offsets().lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);
+    chat_ack_offsets().remove(&eid);
     client_cookies().lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);
     pending_cookie_requests()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .remove(&eid);
     player_last_xp_levels()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .remove(&eid);
     // Map colour/decoration drain state dies with the connection.
     map_holders()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .retain(|holder, _| holder.0 != eid);
-    debug_sample_subscribers().lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);
-    last_client_pongs().lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);
-    client_abilities_flying().lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);
+    debug_sample_subscribers().remove(&eid);
+    last_client_pongs().remove(&eid);
+    client_abilities_flying().remove(&eid);
     seen_advancement_state().lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);
-    combat_sessions().lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);
-    reconfigure_acked().lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);
+    combat_sessions().remove(&eid);
+    reconfigure_acked().remove(&eid);
     reconfigure_pending()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .remove(&eid);
     // A disconnecting player drops both sides of `ServerPlayer.camera`: the
     // entry naming their own view and any spectator still watching them.
     {
-        let mut cams = spectator_cameras().lock().unwrap_or_else(|e| e.into_inner());
+        let mut cams = spectator_cameras();
         cams.remove(&eid);
         cams.retain(|_, target| *target != eid);
     }

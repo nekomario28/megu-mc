@@ -1471,7 +1471,7 @@ fn play_content_revision_sync() {
         return;
     }
     if config_registry_overlays_present() {
-        let mut pending = reconfigure_pending().lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = reconfigure_pending();
         for c in clients().lock().unwrap_or_else(|e| e.into_inner()).iter() {
             pending.insert(c.eid);
         }
@@ -1485,10 +1485,6 @@ fn play_content_revision_sync() {
 /// `start_configuration` exchange: marked by `play_content_revision_sync` when
 /// a content revision carries registry content, consumed at the head of the
 /// per-connection play loop.
-fn reconfigure_pending() -> &'static Mutex<HashSet<i32>> {
-    static PENDING: OnceLock<Mutex<HashSet<i32>>> = OnceLock::new();
-    PENDING.get_or_init(Mutex::default)
-}
 
 /// Whether the enabled datapacks contribute any synced-registry entries — the
 /// content only the configuration phase can deliver to a client.

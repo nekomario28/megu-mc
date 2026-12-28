@@ -337,6 +337,7 @@ fn clear_live_world_state_for_load() {
     drop_dims().lock().unwrap_or_else(|e| e.into_inner()).clear();
     entity_dims().write().unwrap_or_else(|e| e.into_inner()).clear();
     entity_sides().clear_all();
+    player_sessions().clear_all();
     tags().lock().unwrap_or_else(|e| e.into_inner()).clear();
     attrs().lock().unwrap_or_else(|e| e.into_inner()).clear();
     live_mob_states().lock().unwrap_or_else(|e| e.into_inner()).clear();

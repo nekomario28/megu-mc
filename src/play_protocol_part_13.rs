@@ -398,10 +398,6 @@ fn log_refusal(ip: &str, why: &str) {
 
 // The owning connection checks for deaths even when no play packets arrive.
 // PvP invokes this on the victim as well, so drops happen at the death site.
-fn death_drop_marks() -> &'static Mutex<HashSet<i32>> {
-    static MARKS: OnceLock<Mutex<HashSet<i32>>> = OnceLock::new();
-    MARKS.get_or_init(|| Mutex::new(HashSet::new()))
-}
 
 /// `Entity.bn`'s water-touch flag (`aj`) plus the previous tick's position —
 /// the delta is the server's `getDeltaMovement` equivalent and must track
@@ -421,7 +417,7 @@ fn drop_player_items_on_death(player: &Client) {
     if *player.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0 {
         return;
     }
-    if !death_drop_marks().lock().unwrap_or_else(|e| e.into_inner()).insert(player.eid) {
+    if !death_drop_marks().insert(player.eid) {
         return;
     }
     // vanilla LivingEntity.die → broadcastEntityEvent(entity, (byte) 3): the

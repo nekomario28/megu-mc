@@ -227,9 +227,6 @@ const PORTAL_PROXIMITY_SCAN_RADIUS: i32 = 8;
 /// Upper bound on tracked players (`unbounded-global-registry`): the map is
 /// swept on disconnect, and this is the backstop.
 const PORTAL_PROXIMITY_MAX: usize = 4096;
-/// Every capable player's proximity session, keyed by entity id. Bounded by
-/// [`PORTAL_PROXIMITY_MAX`] and swept on disconnect.
-static PORTAL_PROXIMITY: OnceLock<Mutex<HashMap<i32, PortalProximitySession>>> = OnceLock::new();
 /// Gate ids this path mints start here. The aeronautics pair registrar mints
 /// full-width hashes on the same channel, so the top bit reserves a disjoint
 /// range for proximity gates and a `RemoveGate` can never address the other
@@ -269,16 +266,11 @@ struct PortalProximityTarget {
 
 static PORTAL_PROXIMITY_NEXT_GATE: AtomicU64 = AtomicU64::new(PORTAL_PROXIMITY_GATE_BASE);
 
-fn portal_proximity() -> &'static Mutex<HashMap<i32, PortalProximitySession>> {
-    PORTAL_PROXIMITY.get_or_init(|| Mutex::new(HashMap::new()))
-}
 
 /// Drop a disconnected connection's proximity session and any approach it had
 /// armed (`forget_per_eid_state` calls this).
 fn portal_proximity_forget(eid: i32) {
     portal_proximity()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .remove(&eid);
 }
 
@@ -483,7 +475,7 @@ fn portal_proximity_advance(
     let target =
         frame.and_then(|frame| portal_proximity_target(dim, frame, yaw, pitch));
     let action = {
-        let mut map = portal_proximity().lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = portal_proximity();
         if !map.contains_key(&client.eid) && map.len() >= PORTAL_PROXIMITY_MAX {
             return false;
         }
@@ -517,8 +509,6 @@ fn portal_proximity_advance(
                 return false;
             }
             portal_proximity()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .entry(client.eid)
                 .and_modify(|session| session.gate_id = Some(gate_id));
             send_seamless_portal_packet(client, &SeamlessPortalPacket::RegisterGate(spec));
@@ -531,8 +521,6 @@ fn portal_proximity_advance(
                 &SeamlessPortalPacket::PrefetchCancel { transfer_id },
             );
             let gate_id = portal_proximity()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .get_mut(&client.eid)
                 .and_then(|session| session.gate_id.take());
             if let Some(gate_id) = gate_id {
@@ -563,8 +551,6 @@ fn seamless_portal_proximity_tick() {
             continue;
         }
         let due = portal_proximity()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .get(&client.eid)
             .is_none_or(|session| {
                 now.saturating_sub(session.last_scan_tick) >= PORTAL_PROXIMITY_SCAN_TICKS

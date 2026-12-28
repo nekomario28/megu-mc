@@ -688,7 +688,7 @@
             cells.set(DimId::End, 50, 60, 30, 12514);
             *me.pos.lock().unwrap_or_else(|e| e.into_inner()) = (50.5, 60.0, 30.5, 0.0, 0.0, true);
             let now = 10_000u64;
-            gateway_warps().lock().unwrap_or_else(|e| e.into_inner()).remove(&me.eid);
+            gateway_warps().remove(&me.eid);
             assert!(end_gateway_entry_check(&me, now), "standing inside warps");
             let p = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
             let r = (p.0 * p.0 + p.2 * p.2).sqrt();
@@ -743,8 +743,8 @@
             }
             *me.pos.lock().unwrap_or_else(|e| e.into_inner()) = (40.5, 60.7, 40.5, 0.0, 0.0, true);
             let now = 20_000u64;
-            gateway_warps().lock().unwrap_or_else(|e| e.into_inner()).remove(&boat_eid);
-            gateway_warps().lock().unwrap_or_else(|e| e.into_inner()).remove(&me.eid);
+            gateway_warps().remove(&boat_eid);
+            gateway_warps().remove(&me.eid);
             assert!(end_gateway_entry_check(&me, now), "the ridden boat warps");
             let bp = *boat.pos.lock().unwrap_or_else(|e| e.into_inner());
             let br = (bp.0 * bp.0 + bp.2 * bp.2).sqrt();
@@ -757,7 +757,7 @@
             // Clean up the mount so other tests see an empty graph.
             live_mount_forget(me.eid);
             mobs().lock().unwrap_or_else(|e| e.into_inner()).retain(|m| m.eid != boat_eid);
-            gateway_warps().lock().unwrap_or_else(|e| e.into_inner()).remove(&boat_eid);
+            gateway_warps().remove(&boat_eid);
         }
 
         /// A normal pearl landing rolls the 5% endermite chance, gated by
@@ -1011,8 +1011,6 @@
                 }
             }
             chorus_cd()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .remove(&me.eid);
             air_use_item(&me, 0, 0, None, true);
             let p = *me.pos.lock().unwrap_or_else(|e| e.into_inner());

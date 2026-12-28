@@ -1897,9 +1897,7 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                         let fa = enchant_level(&held.2, 10);
                         if fa > 0 {
                             let became_on_fire = {
-                                let mut timers = player_fire_ticks()
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner());
+                                let mut timers = player_fire_ticks();
                                 let was_off = timers.get(&v.eid).copied().unwrap_or(0) <= 0;
                                 note_player_fire_ticks(
                                     &mut timers,
@@ -3041,7 +3039,7 @@ mod melee_dimension_tests {
         *lk(&attacker.lastp) = (0.0, 64.0, -1.0);
         *lk(&attacker.sprinting) = false;
         *lk(&attacker.last_melee) = Instant::now() - Duration::from_secs(10);
-        lk(attack_tickers()).remove(&attacker.eid);
+        attack_tickers().remove(&attacker.eid);
 
         // Victim faces attacker (-Z -> yaw 180 deg) with a raised shield in offhand.
         *lk(&victim.pos) = (0.0, 64.0, 0.0, 180.0, 0.0, true);
@@ -3065,7 +3063,7 @@ mod melee_dimension_tests {
             45,
             (name_to_item("shield").unwrap(), 1, Vec::new()),
         );
-        lk(player_fire_ticks()).remove(&victim.eid);
+        player_fire_ticks().remove(&victim.eid);
         lk(clients()).push(Arc::clone(&victim));
         lk(clients()).push(Arc::clone(&bystander));
 
@@ -3073,7 +3071,7 @@ mod melee_dimension_tests {
         play_c2s_use_entity_attack(&attacker, victim.eid, 0);
         assert_eq!(*lk(&victim.hp), 20.0, "shield block must negate damage");
         assert_eq!(
-            lk(player_fire_ticks()).get(&victim.eid).copied().unwrap_or(0),
+            player_fire_ticks().get(&victim.eid).copied().unwrap_or(0),
             0,
             "shield-blocked PvP hit must not ignite victim"
         );
@@ -3087,11 +3085,11 @@ mod melee_dimension_tests {
         *lk(&victim.blocking) = false;
         *lk(&victim.invulnerable) = 0;
         *lk(&attacker.last_melee) = Instant::now() - Duration::from_secs(10);
-        lk(attack_tickers()).remove(&attacker.eid);
+        attack_tickers().remove(&attacker.eid);
         play_c2s_use_entity_attack(&attacker, victim.eid, 0);
         assert!(*lk(&victim.hp) < 20.0, "unblocked hit must damage victim");
         assert_eq!(
-            lk(player_fire_ticks()).get(&victim.eid).copied().unwrap_or(0),
+            player_fire_ticks().get(&victim.eid).copied().unwrap_or(0),
             fire_aspect_duration_ticks(1),
             "unblocked PvP Fire Aspect I must ignite victim"
         );
@@ -3102,20 +3100,20 @@ mod melee_dimension_tests {
 
         // 3) Monotonic burn: a Fire Aspect I hit must not shorten an existing longer burn.
         let longer_burn = fire_aspect_duration_ticks(2);
-        lk(player_fire_ticks()).insert(victim.eid, longer_burn);
+        player_fire_ticks().insert(victim.eid, longer_burn);
         *lk(&victim.hp) = 20.0;
         *lk(&victim.invulnerable) = 0;
         *lk(&attacker.last_melee) = Instant::now() - Duration::from_secs(10);
-        lk(attack_tickers()).remove(&attacker.eid);
+        attack_tickers().remove(&attacker.eid);
         play_c2s_use_entity_attack(&attacker, victim.eid, 0);
         assert_eq!(
-            lk(player_fire_ticks()).get(&victim.eid).copied().unwrap_or(0),
+            player_fire_ticks().get(&victim.eid).copied().unwrap_or(0),
             longer_burn,
             "Fire Aspect must never shorten a longer existing burn"
         );
 
-        lk(player_fire_ticks()).remove(&victim.eid);
-        lk(attack_tickers()).remove(&attacker.eid);
+        player_fire_ticks().remove(&victim.eid);
+        attack_tickers().remove(&attacker.eid);
         lk(clients()).retain(|c| c.eid != victim.eid && c.eid != bystander.eid);
     }
 

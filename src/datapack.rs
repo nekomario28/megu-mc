@@ -1737,10 +1737,6 @@ fn effective_biome_name(dim: DimId, qx: i32, qy: i32, qz: i32) -> Option<String>
 /// `ServerPlayer.camera`: the entity each spectator client renders through.
 /// `/spectate <target>` writes the target's eid; `/spectate` alone resets the
 /// entry to the viewer's own eid.
-fn spectator_cameras() -> &'static Mutex<HashMap<i32, i32>> {
-    static C: OnceLock<Mutex<HashMap<i32, i32>>> = OnceLock::new();
-    C.get_or_init(|| Mutex::new(HashMap::new()))
-}
 
 /// A `/place` request the command layer accepted: validated id, dimension and
 /// anchor position. Templates are stamped into the live world before being

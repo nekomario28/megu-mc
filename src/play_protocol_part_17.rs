@@ -56,8 +56,6 @@ fn play_c2s_world_interaction_inner(
                     // (e.g. dried_kelp = 16, honey_bottle = 40), defaulting to 32 ticks
                     // for drinks/milk; an earlier release cancels consumption cleanly.
                     let eat_hand = use_item_hand_store()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
                         .get(&me.eid)
                         .copied()
                         .unwrap_or(0);
@@ -442,7 +440,7 @@ fn play_c2s_world_interaction_inner(
                                     let _ = send_packet(&mut w, 0x5a, pkt.clone());
                                 }
                                 broadcast_seen_ex_packet(me.eid, me.eid, 0x5a, &pkt);
-                                riptide_spin().lock().unwrap_or_else(|e| e.into_inner()).insert(
+                                riptide_spin().insert(
                                     me.eid,
                                     TICK_IDX.load(Ordering::Relaxed)
                                         + server_ticks(u64::from(launch.spin_ticks)),
@@ -1435,8 +1433,6 @@ fn play_c2s_world_interaction_inner(
                 // Recording the menu anchor must not swallow the click:
                 // the dispatcher below still opens `LiveMenu::Beacon`.
                 beacon_menu_anchors()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
                     .insert(me.eid, (dim, x, y, z));
             }
             let packet_hit = match face {
@@ -2081,19 +2077,15 @@ struct MiningProgressState {
 /// Bound on the eid-keyed mining table; the tick sweep also retains only live
 /// clients, so rows follow online players rather than connection churn.
 const MINING_STATES_MAX: usize = 1024;
-static MINING_STATES: OnceLock<Mutex<HashMap<i32, MiningProgressState>>> = OnceLock::new();
 
-fn mining_states() -> &'static Mutex<HashMap<i32, MiningProgressState>> {
-    MINING_STATES.get_or_init(|| Mutex::new(HashMap::new()))
-}
 fn mining_progress_clear(eid: i32) {
-    mining_states().lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);
+    mining_states().remove(&eid);
 }
 fn mining_progress_get(eid: i32) -> Option<MiningProgressState> {
-    mining_states().lock().unwrap_or_else(|e| e.into_inner()).get(&eid).copied()
+    mining_states().get(&eid).copied()
 }
 fn mining_progress_start(eid: i32, pos: DimBlockPos, tick: u64, state: u32, per_tick: f32) {
-    let mut states = mining_states().lock().unwrap_or_else(|e| e.into_inner());
+    let mut states = mining_states();
     if states.len() >= MINING_STATES_MAX && !states.contains_key(&eid) {
         if let Some(stale) = states.keys().next().copied() { states.remove(&stale); }
     }
@@ -2109,7 +2101,7 @@ fn mining_progress_start(eid: i32, pos: DimBlockPos, tick: u64, state: u32, per_
     });
 }
 fn mining_progress_schedule_delayed(eid: i32, pos: DimBlockPos, tick: u64, per_tick: f32) {
-    if let Some(st) = mining_states().lock().unwrap_or_else(|e| e.into_inner()).get_mut(&eid) {
+    if let Some(st) = mining_states().get_mut(&eid) {
         if !st.has_delayed_destroy {
             st.is_destroying_block = false;
             st.has_delayed_destroy = true;
@@ -2182,7 +2174,7 @@ fn tick_delayed_block_destroys() {
 fn tick_delayed_block_destroys_in(cls: &[Arc<Client>]) {
     {
         let live: HashSet<i32> = cls.iter().map(|c| c.eid).collect();
-        let mut states = mining_states().lock().unwrap_or_else(|e| e.into_inner());
+        let mut states = mining_states();
         states.retain(|eid, _| live.contains(eid));
         while states.len() > MINING_STATES_MAX {
             let Some(stale) = states.keys().next().copied() else { break; };
@@ -2245,7 +2237,7 @@ fn player_obstruction_box(client: &Client, dim: DimId, px: f64, py: f64, pz: f64
     let fall_flying = *client.fall_fly.lock().unwrap_or_else(|e| e.into_inner());
     let sprinting = *client.sprinting.lock().unwrap_or_else(|e| e.into_inner());
     let swimming = sprinting && aabb_in_water_dim(dim, player_bounding_box(px, py, pz, false, false));
-    let riptide = riptide_spin().lock().unwrap_or_else(|e| e.into_inner()).get(&client.eid)
+    let riptide = riptide_spin().get(&client.eid)
         .is_some_and(|until| *until > TICK_IDX.load(Ordering::Relaxed));
     let pose = megu_core::pose_ray::movement_pose_for_state(
         megu_core::pose_ray::PoseInput {

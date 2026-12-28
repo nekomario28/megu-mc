@@ -12565,6 +12565,18 @@ mod m54_entity_proto_perf_tests {
         }
     }
 
+    struct ParkedPlayerSessions(PlayerSessionStore);
+    impl ParkedPlayerSessions {
+        fn take() -> Self {
+            Self(std::mem::take(&mut *player_sessions()))
+        }
+    }
+    impl std::ops::Drop for ParkedPlayerSessions {
+        fn drop(&mut self) {
+            *player_sessions() = std::mem::take(&mut self.0);
+        }
+    }
+
     /// The four tables M53-B left on the default hasher, plus every eid store in
     /// `entity_synched_data.rs` and `mob_behaviors.rs`, answer the full id space.
     #[test]
@@ -12572,12 +12584,11 @@ mod m54_entity_proto_perf_tests {
         let _guard = world_guard();
 
         let _sides = ParkedEntitySides::take();
+        let _sessions = ParkedPlayerSessions::take();
         let _states = ParkedMap::take(live_mob_states());
         let _breed = ParkedMap::take(live_animal_breed_states());
         let _drown = ParkedMap::take(live_zombie_drown_states());
         let _stray = ParkedMap::take(live_skeleton_stray_states());
-        let _combat = ParkedMap::take(combat_sessions());
-        let _floating = ParkedMap::take(floating_ticks());
 
         roundtrip_set_mut(&mut sheared());
         roundtrip_set_mut(&mut sitting_cats());
@@ -12608,8 +12619,8 @@ mod m54_entity_proto_perf_tests {
         roundtrip_map(live_skeleton_stray_states(), |eid| eid as u32);
 
         let now = std::time::Instant::now();
-        roundtrip_map(combat_sessions(), |_| (now, now));
-        roundtrip_map(floating_ticks(), |_| (0u32, 0.0f64));
+        roundtrip_map_mut(&mut combat_sessions(), |_| (now, now));
+        roundtrip_map_mut(&mut floating_ticks(), |_| (0u32, 0.0f64));
         roundtrip_map_mut(&mut water_touch_states(), |_| (false, 0.0f64, 0.0f64, 0.0f64));
     }
 

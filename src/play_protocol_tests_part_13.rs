@@ -252,8 +252,6 @@ mod w3_tests {
         }
         assert_eq!(
             floating_ticks()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .get(&me.eid)
                 .map(|entry| entry.0),
             Some(79),
@@ -278,8 +276,6 @@ mod w3_tests {
         flight_kick_tick(&cls2);
         assert_eq!(
             floating_ticks()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .get(&me2.eid)
                 .map(|entry| entry.0),
             Some(0),
@@ -293,16 +289,12 @@ mod w3_tests {
         }
         assert!(
             floating_ticks()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .get(&me2.eid)
                 .is_none(),
             "allow-flight on must not even count"
         );
         apply_runtime_server_config(None, None, None, None, None, None);
         floating_ticks()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .clear();
     }
 
@@ -838,8 +830,6 @@ mod w3_tests {
         let _guard = world_guard();
         let (mut cli, server, me) = w3_connect("W3Reconfig", [0x58u8; 16]);
         reconfigure_pending()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(me.eid);
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
@@ -1190,14 +1180,14 @@ mod fix_tame_rejoin_tests {
 
         let (cli, server, me, _center) = fx_connect("SpecCam", [0x66u8; 16]);
         {
-            let mut cams = spectator_cameras().lock().unwrap_or_else(|e| e.into_inner());
+            let mut cams = spectator_cameras();
             cams.insert(me.eid, 31337);
             cams.insert(42424, me.eid);
         }
         drop(cli);
         let _ = server.join();
         {
-            let cams = spectator_cameras().lock().unwrap_or_else(|e| e.into_inner());
+            let cams = spectator_cameras();
             assert!(
                 !cams.contains_key(&me.eid),
                 "a leaver's own camera entry must drop on disconnect"
@@ -1208,8 +1198,6 @@ mod fix_tame_rejoin_tests {
             );
         }
         spectator_cameras()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&42424);
     }
 

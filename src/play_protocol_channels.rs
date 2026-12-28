@@ -89,8 +89,6 @@ fn play_c2s_configuration_acknowledged(
     // harmless on a server that does not currently reconfigure.
     if b.is_empty() {
         reconfigure_acked()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(me.eid);
     }
     PlayPacketControl::Handled
@@ -135,8 +133,6 @@ fn play_c2s_pong(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacketControl 
     // lands on the per-connection ledger.
     if let Some(id) = decode_pong(b) {
         last_client_pongs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(me.eid, id);
     }
     PlayPacketControl::Handled

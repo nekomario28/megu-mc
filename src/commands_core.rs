@@ -13332,8 +13332,6 @@ fn drop_shoulder_entities(client: &Client) {
 /// glued to the spectated entity.
 fn leave_spectator_lifecycle(client: &Client) {
     spectator_cameras()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .insert(client.eid, client.eid);
     let mut body = Vec::new();
     write_varint(&mut body, i64::from(client.eid));
@@ -22057,16 +22055,12 @@ mod gcmd2a_tests {
         // The client had been rendering through a mob: `ServerPlayer.camera`
         // names it, and nothing used to clear that on a gamemode change.
         spectator_cameras()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(client.eid, 31337);
 
         apply_player_gamemode(&client, 0);
 
         assert_eq!(
             spectator_cameras()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .get(&client.eid),
             Some(&client.eid),
             "setCamera(this) must repoint the camera stand-in at the player"
@@ -22087,8 +22081,6 @@ mod gcmd2a_tests {
             "the gamemode packet still goes out"
         );
         spectator_cameras()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&client.eid);
     }
 

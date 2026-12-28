@@ -954,8 +954,6 @@ mod parity_58_c2s_tests {
     impl std::ops::Drop for SubGuard {
         fn drop(&mut self) {
             debug_sample_subscribers()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .remove(&self.0);
         }
     }
@@ -968,7 +966,7 @@ mod parity_58_c2s_tests {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .retain(|p| p.eid != 99001 && p.eid != 99002);
-            death_drop_marks().lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+            death_drop_marks().remove(&self.0);
         }
     }
 
@@ -1224,8 +1222,6 @@ mod parity_58_c2s_tests {
         c2s_apply_player_abilities(&me, 0x02);
         assert_eq!(
             client_abilities_flying()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .get(&me.eid)
                 .copied(),
             Some(false),
@@ -1241,8 +1237,6 @@ mod parity_58_c2s_tests {
         c2s_apply_player_abilities(&me2, 0x02);
         assert_eq!(
             client_abilities_flying()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .get(&me2.eid)
                 .copied(),
             Some(true)
@@ -1358,8 +1352,6 @@ mod parity_58_c2s_tests {
         let _cl = P58Clients(vec![me.eid]);
         let eid = me.eid;
         debug_sample_subscribers()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(eid, 0);
         let _sub = SubGuard(eid);
         push_debug_tick_sample(250);

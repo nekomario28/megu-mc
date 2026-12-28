@@ -1096,20 +1096,12 @@ fn clients() -> &'static Mutex<Vec<Arc<Client>>> {
 /// check or Velocity forwarding). Login stamps the mark; every disconnect path
 /// clears it. An unmarked client is an offline-mode claim: permission lookups
 /// on it must never let a stored UUID be overruled by a name collision.
-fn authenticated_players() -> &'static Mutex<HashSet<i32>> {
-    static AUTHENTICATED: OnceLock<Mutex<HashSet<i32>>> = OnceLock::new();
-    AUTHENTICATED.get_or_init(|| Mutex::new(HashSet::new()))
-}
 fn mark_authenticated(eid: i32) {
     authenticated_players()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .insert(eid);
 }
 fn authenticated_player(eid: i32) -> bool {
     authenticated_players()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .contains(&eid)
 }
 enum AngleRounding {

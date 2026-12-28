@@ -135,8 +135,6 @@ mod alpha4_fishing_loot_tests {
         let potion = name_to_item("potion").expect("potion");
         let eid = 7_704_219;
         fishing_luck()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(
                 eid,
                 FishingLootWeights {
@@ -147,8 +145,6 @@ mod alpha4_fishing_loot_tests {
             );
         let lucky: Vec<Vec<Stack>> = (0..32).map(|_| fishing_catch(&rod, eid, true)).collect();
         fishing_luck()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&eid);
         let mut saw_cod_unlucky = false;
         for _ in 0..64 {
@@ -6309,10 +6305,6 @@ fn live_dispense_dim(dim: DimId, dx: i32, dy: i32, dz: i32) -> bool {
 // those rules run against and the tick that feeds them. The counter cannot join
 // `Client`, which fixtures in other lanes build with struct literals, so it lives
 // here keyed by entity id the way `ENTITY_DIMS` and `XP_ORB_MODEL` do.
-static TAKE_XP_DELAYS: OnceLock<Mutex<HashMap<i32, xp_orbs::PickupCooldown>>> = OnceLock::new();
-fn take_xp_delays() -> &'static Mutex<HashMap<i32, xp_orbs::PickupCooldown>> {
-    TAKE_XP_DELAYS.get_or_init(|| Mutex::new(HashMap::new()))
-}
 
 /// `Player#tick`'s `if (takeXpDelay > 0) --takeXpDelay` for every online client,
 /// answering the players `ExperienceOrb.playerTouch`'s `takeXpDelay == 0` test
@@ -6320,9 +6312,7 @@ fn take_xp_delays() -> &'static Mutex<HashMap<i32, xp_orbs::PickupCooldown>> {
 /// cannot grow one entry per connection ever accepted.
 fn xp_take_delay_tick(cls: &[Arc<Client>]) -> HashSet<i32> {
     let live: HashSet<i32> = cls.iter().map(|c| c.eid).collect();
-    let mut delays = take_xp_delays()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut delays = take_xp_delays();
     delays.retain(|eid, _| live.contains(eid));
     let mut ready = HashSet::with_capacity(live.len());
     for &eid in &live {
@@ -6450,8 +6440,6 @@ fn xp_orb_spend_unit(eid: i32, player_eid: i32) -> bool {
         }
     };
     take_xp_delays()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .entry(player_eid)
         .or_default()
         .arm();
@@ -7227,8 +7215,6 @@ pub(crate) fn fishing_category_weights(luck: i32, open_water: bool) -> (i32, i32
 /// and mob producers do — a single pipeline, and no second draw for the catch.
 fn fishing_catch(rod: &Stack, owner_eid: i32, open_water: bool) -> Vec<Stack> {
     let luck = fishing_luck()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .get(&owner_eid)
         .map(|weights| (weights.treasure - FISHING_BASE_WEIGHTS.treasure) / 2)
         .unwrap_or_else(|| enchant_level(&rod.2, 20) as i32);
@@ -23985,13 +23971,9 @@ fn give_stack_or_drop(me: &Arc<Client>, stack: Stack) {
 
 const MAX_USE_ITEM_HAND_ENTRIES: usize = 4096;
 
-fn use_item_hand_store() -> &'static Mutex<HashMap<i32, i64>> {
-    static HANDS: OnceLock<Mutex<HashMap<i32, i64>>> = OnceLock::new();
-    HANDS.get_or_init(Mutex::default)
-}
 
 fn start_active_item_use(me: &Client, hand: i64) {
-    let mut hands = use_item_hand_store().lock().unwrap_or_else(|e| e.into_inner());
+    let mut hands = use_item_hand_store();
     if hands.len() >= MAX_USE_ITEM_HAND_ENTRIES && !hands.contains_key(&me.eid) {
         hands.clear();
     }
@@ -24002,8 +23984,6 @@ fn start_active_item_use(me: &Client, hand: i64) {
 
 fn stop_active_item_use(me: &Client) -> Option<i64> {
     let prev = use_item_hand_store()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .remove(&me.eid);
     if prev.is_some() {
         broadcast_living_use_item_flags(me, false, false);
@@ -24019,8 +23999,6 @@ fn tick_player_item_use(me: &Arc<Client>) {
         return;
     }
     let Some(start) = item_use_start_ticks()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .get(&me.eid)
         .copied()
     else {
@@ -24029,8 +24007,6 @@ fn tick_player_item_use(me: &Arc<Client>) {
     };
     let held_slot = *me.held.lock().unwrap_or_else(|e| e.into_inner());
     let eat_hand = use_item_hand_store()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .get(&me.eid)
         .copied()
         .unwrap_or(0);
@@ -24884,10 +24860,6 @@ fn json_smelts() -> &'static Mutex<Vec<SmeltRecipe>> {
 /// `ItemCooldowns` entry for `chorus_fruit`: vanilla arms a 20-tick (1 s)
 /// cooldown on every eat — `ChorusFruitItem.finishUsingItem` ends with
 /// `player.getItemCooldowns().addCooldown` — so a use inside it fails.
-static CHORUS_CD: Registry<i32, Instant> = OnceLock::new();
-fn chorus_cd() -> &'static Mutex<HashMap<i32, Instant>> {
-    CHORUS_CD.get_or_init(|| Mutex::new(HashMap::new()))
-}
 /// Entries die with the 1 s cooldown; the cap only binds pathological
 /// reconnect storms that never let the expiry sweep run.
 const MAX_CHORUS_CD_ENTRIES: usize = 4096;
@@ -24895,8 +24867,6 @@ const MAX_CHORUS_CD_ENTRIES: usize = 4096;
 /// Whether `eid`'s chorus cooldown is still running server-side.
 fn chorus_on_cooldown(eid: i32) -> bool {
     chorus_cd()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .get(&eid)
         .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
 }
@@ -24905,7 +24875,7 @@ fn chorus_on_cooldown(eid: i32) -> bool {
 /// for 20 game ticks — the same wire shape the ender-pearl cooldown uses.
 fn chorus_cooldown_start(me: &Client, item: i64) {
     {
-        let mut cds = chorus_cd().lock().unwrap_or_else(|e| e.into_inner());
+        let mut cds = chorus_cd();
         // An entry is dead weight once the cooldown elapses; sweeping here
         // keeps the map bounded by concurrent cooldowns, not lifetime eats.
         cds.retain(|_, t| t.elapsed() < Duration::from_secs(1));
@@ -32421,10 +32391,6 @@ struct ElytraFireworkBoost {
 
 const MAX_ELYTRA_FIREWORK_BOOSTS: usize = 4096;
 
-fn elytra_firework_boosts() -> &'static Mutex<HashMap<i32, ElytraFireworkBoost>> {
-    static BOOSTS: OnceLock<Mutex<HashMap<i32, ElytraFireworkBoost>>> = OnceLock::new();
-    BOOSTS.get_or_init(Mutex::default)
-}
 
 fn elytra_firework_boost_step(velocity: [f64; 3], look: [f64; 3]) -> [f64; 3] {
     std::array::from_fn(|axis| {
@@ -32445,10 +32411,9 @@ fn firework_lifetime_game_ticks(flight: i64, first_roll: u64, second_roll: u64) 
 fn tick_elytra_firework_boosts(players: &[Arc<Client>]) {
     let mut finished = Vec::new();
     let mut updates = Vec::new();
+    let mut sends: Vec<(Arc<Client>, i32, [f64; 3], Vec<u8>)> = Vec::new();
     {
-        let mut boosts = elytra_firework_boosts()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut boosts = elytra_firework_boosts();
         for (rocket, boost) in boosts.iter_mut() {
             let Some(player) = players.iter().find(|player| player.eid == boost.owner) else {
                 finished.push(*rocket);
@@ -32464,14 +32429,9 @@ fn tick_elytra_firework_boosts(players: &[Arc<Client>]) {
             boost.left -= 1;
             let (x, y, z, yaw, pitch, ..) = *player.pos.lock().unwrap_or_else(|e| e.into_inner());
             boost.velocity = elytra_firework_boost_step(boost.velocity, player_look_vector(yaw, pitch));
-            ac_expect_motion(boost.owner, boost.velocity);
             let wire = boost.velocity.map(|axis| (axis.clamp(-3.9, 3.9) * 8000.0) as i16);
             let packet = velocity_pkt(boost.owner, wire[0], wire[1], wire[2]);
-            let _ = send_packet(
-                &mut player.sock.lock().unwrap_or_else(|e| e.into_inner()),
-                0x5a,
-                packet,
-            );
+            sends.push((Arc::clone(player), boost.owner, boost.velocity, packet));
             updates.push((*rocket, [x, y + 0.8, z]));
             if boost.left == 0 {
                 finished.push(*rocket);
@@ -32480,6 +32440,14 @@ fn tick_elytra_firework_boosts(players: &[Arc<Client>]) {
         for rocket in &finished {
             boosts.remove(rocket);
         }
+    }
+    for (player, owner, velocity, packet) in sends {
+        ac_expect_motion(owner, velocity);
+        let _ = send_packet(
+            &mut player.sock.lock().unwrap_or_else(|e| e.into_inner()),
+            0x5a,
+            packet,
+        );
     }
     if updates.is_empty() {
         return;
@@ -32574,9 +32542,7 @@ fn firework_rocket_use(me: &Arc<Client>, selected: i16) {
         -1,
     );
     if *me.fall_fly.lock().unwrap_or_else(|e| e.into_inner()) {
-        let mut boosts = elytra_firework_boosts()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut boosts = elytra_firework_boosts();
         boosts.retain(|_, boost| boost.left > 0);
         if boosts.len() < MAX_ELYTRA_FIREWORK_BOOSTS || boosts.contains_key(&eid) {
             boosts.insert(
@@ -33580,7 +33546,7 @@ mod mega_scale_xp_tests {
                     &mut *xp_pending().lock().unwrap_or_else(|e| e.into_inner()),
                 ),
                 take_delays: std::mem::take(
-                    &mut *take_xp_delays().lock().unwrap_or_else(|e| e.into_inner()),
+                    &mut *take_xp_delays(),
                 ),
                 sessions: std::mem::take(
                     &mut *player_mechanism_sessions()
@@ -33603,7 +33569,7 @@ mod mega_scale_xp_tests {
                 std::mem::take(&mut self.xp_model);
             *xp_pending().lock().unwrap_or_else(|e| e.into_inner()) =
                 std::mem::take(&mut self.xp_pending);
-            *take_xp_delays().lock().unwrap_or_else(|e| e.into_inner()) =
+            *take_xp_delays() =
                 std::mem::take(&mut self.take_delays);
             *player_mechanism_sessions()
                 .lock()
@@ -35381,19 +35347,13 @@ mod surv2_trials_furnaces_potions_tests {
         firework_rocket_use(&client, 45);
         assert!(!client.inv.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&45));
         assert!(elytra_firework_boosts()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .values()
             .any(|boost| boost.owner == client.eid));
         tick_elytra_firework_boosts(std::slice::from_ref(&client));
         assert!(elytra_firework_boosts()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .values()
             .any(|boost| boost.owner == client.eid && boost.velocity.iter().any(|axis| axis.abs() > 0.0)));
         elytra_firework_boosts()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .retain(|_, boost| boost.owner != client.eid);
         fireworks()
             .lock()

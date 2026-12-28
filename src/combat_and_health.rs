@@ -1393,10 +1393,6 @@ struct AttackTicker {
     item: i64,
     wall: Option<Instant>,
 }
-static ATTACK_TICKERS: OnceLock<Mutex<HashMap<i32, AttackTicker>>> = OnceLock::new();
-fn attack_tickers() -> &'static Mutex<HashMap<i32, AttackTicker>> {
-    ATTACK_TICKERS.get_or_init(|| Mutex::new(HashMap::new()))
-}
 
 fn main_hand_item_id(c: &Client) -> (i16, i64) {
     let held_slot = *lk(&c.held);
@@ -1415,7 +1411,7 @@ fn main_hand_item_id(c: &Client) -> (i16, i64) {
 fn sync_main_hand_attack_ticker(c: &Client) {
     let now_tick = TICK_IDX.load(Ordering::Relaxed);
     let (held_slot, item) = main_hand_item_id(c);
-    let mut map = lk(attack_tickers());
+    let mut map = attack_tickers();
     match map.get_mut(&c.eid) {
         Some(st) => {
             if st.item != item {
@@ -1464,7 +1460,7 @@ fn melee_charge(me: &Arc<Client>, item: i64) -> f32 {
     let mut lm = lk(&me.last_melee);
     let wall_ticks =
         u64::try_from(lm.elapsed().as_millis() / u128::from(TICK_MS)).unwrap_or(u64::MAX);
-    let mut map = lk(attack_tickers());
+    let mut map = attack_tickers();
     let elapsed = match map.get(&me.eid) {
         // Ticker is live and the wall stamp is untouched: game ticks only.
         Some(st) if st.wall == Some(*lm) => {
@@ -2054,10 +2050,6 @@ struct MaceSmash {
     level: i64,
     fall: f32,
 }
-static MACE_SMASHES: OnceLock<Mutex<HashMap<i32, MaceSmash>>> = OnceLock::new();
-fn mace_smashes() -> &'static Mutex<HashMap<i32, MaceSmash>> {
-    MACE_SMASHES.get_or_init(|| Mutex::new(HashMap::new()))
-}
 
 /// Vanilla `WindBurstEnchantment` (id 41): the wielder is flung `0.3 +
 /// 0.9 * level` blocks upward — I=1.2, II=2.1, III=3.0.
@@ -2136,7 +2128,7 @@ fn queue_mace_smash(me: &Client, held: &Stack, fall: f32, target: i32, center: [
         level: enchant_level(&held.2, 41),
         fall,
     };
-    lk(mace_smashes()).insert(me.eid, smash);
+    mace_smashes().insert(me.eid, smash);
 }
 
 /// Vanilla `MaceItem.getKnockbackPower`: `(3.5 - distance) * 0.7 * heavy *
@@ -2399,10 +2391,6 @@ const SHIELD_DISABLE_GT: u32 = 100;
 const SHIELD_DISABLE_DUR: Duration = Duration::from_secs(5);
 
 /// eid -> the server tick the Riptide spin attack ends (`startAutoSpinAttack`).
-static RIPTIDE_SPIN: OnceLock<Mutex<HashMap<i32, u64>>> = OnceLock::new();
-fn riptide_spin() -> &'static Mutex<HashMap<i32, u64>> {
-    RIPTIDE_SPIN.get_or_init(|| Mutex::new(HashMap::new()))
-}
 /// kind==1 (trident) projectile eids already seen on a tick (Riptide resolves
 /// on first observation).
 static TRIDENT_SEEN: OnceLock<Mutex<HashSet<i32>>> = OnceLock::new();
@@ -2423,11 +2411,11 @@ fn combat2_state_tick() {
     for c in &cls {
         live.insert(c.eid);
     }
-    lk(riptide_spin())
+    riptide_spin()
         .retain(|eid, _| live.contains(eid));
     {
         // Deliver the knockback and Wind Burst from accepted hits.
-        let mut smashes = lk(mace_smashes());
+        let mut smashes = mace_smashes();
         let mut drained = Vec::new();
         for c in &cls {
             if let Some(smash) = smashes.remove(&c.eid) {
@@ -2477,7 +2465,7 @@ fn combat2_state_tick() {
 fn spin_attack_step() {
     let now = TICK_IDX.load(Ordering::Relaxed);
     let expired: Vec<i32> = {
-        let mut spins = lk(riptide_spin());
+        let mut spins = riptide_spin();
         let expired: Vec<i32> = spins
             .iter()
             .filter(|(_, until)| **until <= now)
@@ -2497,7 +2485,7 @@ fn spin_attack_step() {
         }
     }
     let armed: Vec<Arc<Client>> = {
-        let spins = lk(riptide_spin());
+        let spins = riptide_spin();
         client_snapshot()
             .into_iter()
             .filter(|c| spins.contains_key(&c.eid))
@@ -2565,7 +2553,7 @@ fn spin_attack_step() {
             break;
         }
         if hit {
-            lk(riptide_spin()).remove(&spinner.eid);
+            riptide_spin().remove(&spinner.eid);
             broadcast_spin_flags(&spinner, false);
         }
     }
@@ -3121,8 +3109,6 @@ fn client_is_blocking(c: &Client) -> bool {
         return false;
     }
     let start = item_use_start_ticks()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .get(&c.eid)
         .copied();
     start.is_some_and(|t| TICK_IDX.load(Ordering::Relaxed).saturating_sub(t) >= server_ticks(SHIELD_RAISE_DELAY_GT))
@@ -3210,7 +3196,7 @@ fn apply_shield_disable(c: &Client) {
     *lk(&c.blocking) = false;
     c.eat_start.lock().unwrap_or_else(|e| e.into_inner()).take();
     c.bow_draw.lock().unwrap_or_else(|e| e.into_inner()).take();
-    item_use_start_ticks().lock().unwrap_or_else(|e| e.into_inner()).remove(&c.eid);
+    item_use_start_ticks().remove(&c.eid);
     let _ = stop_active_item_use(c);
     *lk(&c.shield_cd) = Instant::now();
     if let Some(shield_id) = name_to_item("shield") {
@@ -5700,7 +5686,7 @@ fn arrow_trident_gate(
                         let _ = send_packet(&mut w, 0x5a, pkt.clone());
                     }
                     broadcast_seen_ex(oc.eid, oc.eid, |_c| (0x5a, pkt.clone()));
-                    lk(riptide_spin()).insert(
+                    riptide_spin().insert(
                         oc.eid,
                         TICK_IDX.load(Ordering::Relaxed) + server_ticks(u64::from(launch.spin_ticks)),
                     );
@@ -5847,8 +5833,6 @@ fn arrow_stuck_step(a: &mut Arrow, eid: i32, adim: DimId, dead: &mut Vec<i32>) {
 /// abilities is on foot, which is the packet's own default.
 fn client_abilities_flying_bit(eid: i32) -> bool {
     client_abilities_flying()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .get(&eid)
         .copied()
         .unwrap_or(false)
@@ -9469,7 +9453,7 @@ fn reset_player_food(c: &Client) {
     if let Some(session) = sessions.get_mut(&c.eid) {
         session.food_timer = 0;
     }
-    lk(attack_tickers()).remove(&c.eid);
+    attack_tickers().remove(&c.eid);
     lk(equip_attrs()).remove(&c.name);
     lk(synced_equip_attrs()).remove(&c.eid);
     set_effect_max_health_bonus(&c.name, 0.0);
@@ -10833,11 +10817,11 @@ mod p1_combat_tests {
     impl std::ops::Drop for CombatGuard {
         fn drop(&mut self) {
             TICK_IDX.store(self.time, Ordering::Relaxed);
-            lk(attack_tickers()).remove(&4242);
+            attack_tickers().remove(&4242);
             lk(equip_attrs()).remove("totem-test");
             lk(synced_equip_attrs()).remove(&4242);
             lk(mobs()).retain(|m| m.eid != 4242);
-            lk(mace_smashes()).remove(&4242);
+            mace_smashes().remove(&4242);
             lk(clients())
                 .retain(|c| c.eid != 4242);
         }
@@ -11685,20 +11669,20 @@ mod p1_combat_tests {
 
         let mace = name_to_item("mace").unwrap();
         melee_charge(&client, mace);
-        assert!(lk(mace_smashes()).is_empty());
+        assert!(mace_smashes().is_empty());
         assert_eq!(*lk(&client.fall_from), 70.0);
         let held = enchanted_stack("mace", &[(41, 1)]);
         let fall = mace_attack_fall(&client, mace);
         queue_mace_smash(&client, &held, fall, 100, [0.0, 66.0, 0.0]);
         assert_eq!(mace_attack_fall(&client, mace), 0.0);
         assert!(
-            lk(mace_smashes())
+            mace_smashes()
                 .contains_key(&4242),
             "a qualifying mace smash queues the wind burst launch"
         );
         combat2_state_tick();
         assert!(
-            lk(mace_smashes()).is_empty(),
+            mace_smashes().is_empty(),
             "the combat tick drains the queued smash"
         );
         // Fall distance resets to the burst Y so the combo only counts the
@@ -11782,7 +11766,7 @@ mod p1_combat_tests {
         assert_eq!(*lk(&plain.fall_from), 60.0);
         combat2_state_tick();
         assert_eq!(*lk(&plain.fall_from), 60.0);
-        assert!(lk(mace_smashes()).is_empty());
+        assert!(mace_smashes().is_empty());
     }
 
     #[test]
@@ -12119,7 +12103,7 @@ mod combat_vanilla_oracle_support {
     /// The spin-attack window a Riptide launch armed for `eid`, in game ticks.
     pub(super) fn spin_attack_ticks_left(eid: i32) -> u64 {
         let now = TICK_IDX.load(Ordering::Relaxed);
-        lk(riptide_spin())
+        riptide_spin()
             .get(&eid)
             .map_or(0, |until| {
                 until.saturating_sub(now) * u64::from(GAME_TICKS_PER_TICK)
@@ -12663,7 +12647,7 @@ mod vanilla_combat2_tests {
                 .retain(|a| a.eid != 99901);
             lk(drops())
                 .retain(|d| d.item != 9999);
-            lk(riptide_spin()).remove(&4242);
+            riptide_spin().remove(&4242);
             lk(trident_returning())
                 .remove(&99901);
             lk(trident_seen())
@@ -13666,7 +13650,7 @@ mod vanilla_combat2_tests {
         let _guard = crate::world_guard();
         let _g = LaneGuard::new();
         TICK_IDX.store(1000, Ordering::Relaxed);
-        lk(riptide_spin())
+        riptide_spin()
             .insert(4242, 1000 + server_ticks(20));
         assert_eq!(spin_attack_ticks_left(4242), 20);
         TICK_IDX.store(1019, Ordering::Relaxed);
@@ -16518,7 +16502,7 @@ mod fix_p0_trident_tests {
         // without Zombie's 2 natural armor points reducing it to 7.872.
         let mob = Arc::new(spin_mob(910_031, name_to_etype("skeleton").unwrap()));
         lk(mobs()).push(mob.clone());
-        lk(riptide_spin()).insert(me.eid, TICK_IDX.load(Ordering::Relaxed) + server_ticks(20));
+        riptide_spin().insert(me.eid, TICK_IDX.load(Ordering::Relaxed) + server_ticks(20));
         spin_attack_step();
         let hp = *lk(&mob.hp);
         assert!(
@@ -16526,7 +16510,7 @@ mod fix_p0_trident_tests {
             "the spin pays autoSpinAttackDmg 8.0 (hp {hp})"
         );
         assert!(
-            !lk(riptide_spin()).contains_key(&me.eid),
+            !riptide_spin().contains_key(&me.eid),
             "the spin ends on the first hit"
         );
         // Nothing left to hit: a second pass cannot re-damage.
@@ -17575,9 +17559,7 @@ mod gp_fix4_item_facts_tests {
         let _guard = crate::world_guard();
         let eid = 990_101;
         let set_flying = |flying: bool| {
-            let mut flags = client_abilities_flying()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut flags = client_abilities_flying();
             if flying {
                 flags.insert(eid, true);
             } else {

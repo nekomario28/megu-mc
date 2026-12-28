@@ -1010,10 +1010,6 @@ impl PlayerAc {
     }
 }
 
-fn ac_players() -> &'static Mutex<HashMap<i32, PlayerAc>> {
-    static P: OnceLock<Mutex<HashMap<i32, PlayerAc>>> = OnceLock::new();
-    P.get_or_init(|| Mutex::new(HashMap::new()))
-}
 
 /// Bound on the lag-compensation rewind registry: unknown eids never grow
 /// it past this, and `ac_forget` drops departed entries.
@@ -1046,7 +1042,7 @@ fn ac_now_ms() -> u64 {
 }
 
 fn ac_with_player<R>(me: &Client, f: impl FnOnce(&mut PlayerAc) -> R) -> R {
-    let mut map = ac_players().lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = ac_players();
     let entry = map.entry(me.eid).or_insert_with(|| PlayerAc::new(&me.name));
     f(entry)
 }
@@ -1099,11 +1095,10 @@ fn ac_checked_preset(me: &Client) -> AcPreset {
 
 /// The connection is gone.
 fn ac_forget(eid: i32) {
-    if let Some(map) = ac_players().lock().ok().as_mut() {
-        map.remove(&eid);
-    }
-    if let Some(map) = ac_rtts().lock().ok().as_mut() {
-        map.remove(&eid);
+    {
+        let mut sessions = player_sessions();
+        sessions.ac_players.remove(&eid);
+        sessions.ac_rtts.remove(&eid);
     }
     if let Some(map) = ac_rewinds().lock().ok().as_mut() {
         map.remove(&eid);
@@ -1116,9 +1111,7 @@ fn ac_forget(eid: i32) {
 /// `send_packet` for every `SetEntityMotion`, so knockback, launches and anything a mod
 /// does through the server are allowed for without the caller knowing about anti-cheat.
 fn ac_note_server_velocity(eid: i32, v: [f64; 3]) {
-    let Ok(mut map) = ac_players().lock() else {
-        return;
-    };
+    let mut map = ac_players();
     let Some(p) = map.get_mut(&eid) else { return };
     let h = v[0].hypot(v[2]);
     // Air drag 0.91/tick: a horizontal push travels at most v / (1 - 0.91) = 11.1 v.
@@ -1164,8 +1157,6 @@ fn ac_note_tx_grant(eid: i32, wire_id: i64, kind: megu_core::anticheat_v2::TxKin
         return;
     }
     if let Some(p) = ac_players()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .get_mut(&eid)
     {
         p.v2.tx.note_grant(wire_id as u64, kind, ac_now_ms());
@@ -1185,9 +1176,7 @@ fn ac_note_carried_motion(eid: i32, delta: [f64; 3]) {
     if !delta.iter().all(|v| v.is_finite()) {
         return;
     }
-    let Ok(mut map) = ac_players().lock() else {
-        return;
-    };
+    let mut map = ac_players();
     let Some(p) = map.get_mut(&eid) else { return };
     let now = Instant::now();
     let h = delta[0].hypot(delta[2]) + 0.25;
@@ -1203,7 +1192,7 @@ fn ac_note_carried_motion(eid: i32, delta: [f64; 3]) {
 
 /// The server placed the player somewhere: refill credit from the new position.
 fn ac_expect_teleport(eid: i32) {
-    if let Some(p) = ac_players().lock().unwrap_or_else(|e| e.into_inner()).get_mut(&eid) {
+    if let Some(p) = ac_players().get_mut(&eid) {
         p.moves.fresh = true;
         // v2: mark a teleport transaction pending — its high-bit id can
         // never collide with a real wire id, and any later client echo
@@ -1218,7 +1207,7 @@ fn ac_expect_teleport(eid: i32) {
 /// Public hook: skip movement checks for `for_time` (custom abilities, cutscenes).
 #[cfg(feature = "create-offload")]
 fn ac_grant_grace(eid: i32, for_time: Duration) {
-    if let Some(p) = ac_players().lock().unwrap_or_else(|e| e.into_inner()).get_mut(&eid) {
+    if let Some(p) = ac_players().get_mut(&eid) {
         p.moves.grace_until = Some(Instant::now() + for_time);
     }
 }
@@ -1376,14 +1365,10 @@ pub(crate) fn ac_effective_speed_allowance(
 
 /// Server-measured round-trip per player, keyed by entity id. Populated by
 /// `ac_note_player_rtt_ms` (keepalive wiring); absent means quiet, not zero-lat.
-fn ac_rtts() -> &'static Mutex<HashMap<i32, u32>> {
-    static R: OnceLock<Mutex<HashMap<i32, u32>>> = OnceLock::new();
-    R.get_or_init(|| Mutex::new(HashMap::new()))
-}
 
 /// Record a player's measured round-trip (ms) for lag compensation.
 fn ac_note_player_rtt_ms(eid: i32, rtt_ms: u32) {
-    ac_rtts().lock().unwrap_or_else(|e| e.into_inner()).insert(eid, rtt_ms);
+    ac_rtts().insert(eid, rtt_ms);
 }
 
 /// Maximum extra `burst_ticks` granted for client-reported KeepAlive RTT.
@@ -1402,8 +1387,6 @@ fn ac_rtt_burst_ticks(player_rtt_ms: u32) -> f64 {
 
 fn ac_player_rtt_ms(eid: i32) -> u32 {
     ac_rtts()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .get(&eid)
         .copied()
         .unwrap_or(0)
@@ -1461,7 +1444,7 @@ fn ac_flag(me: &Client, check: AcCheckId, amount: f64, detail: &str) -> bool {
 }
 
 fn ac_violation_level(eid: i32, check: AcCheckId) -> f64 {
-    let map = ac_players().lock().unwrap_or_else(|e| e.into_inner());
+    let map = ac_players();
     let Some(p) = map.get(&eid) else { return 0.0 };
     let decay = ac_policy(check, ac_preset_for(&p.name))
         .map(|p| p.decay_per_sec)
@@ -1472,8 +1455,6 @@ fn ac_violation_level(eid: i32, check: AcCheckId) -> f64 {
 #[cfg(all(test, any(megu_vanilla_data, feature = "create-offload")))]
 fn ac_flag_count(eid: i32, check: AcCheckId) -> u64 {
     ac_players()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .get(&eid)
         .map(|p| p.flags[check.index()])
         .unwrap_or(0)
@@ -3082,21 +3063,21 @@ mod anticheat_unit_tests {
 
         let eid = 900_777;
         {
-            let mut map = ac_players().lock().unwrap_or_else(|e| e.into_inner());
+            let mut map = ac_players();
             map.insert(eid, PlayerAc::new("Rider"));
         }
         let p = MovementCheck::policy(AcPreset::Standard).unwrap();
         let a = AcAllowance::from_state(&AcMoverState::vanilla());
         let t0 = Instant::now();
         {
-            let mut map = ac_players().lock().unwrap_or_else(|e| e.into_inner());
+            let mut map = ac_players();
             map.get_mut(&eid).unwrap().moves.evaluate(t0, &a, &p, [0.0; 3]);
         }
         // Contraption carries rider by (3.0, 1.5, 0.0) in one tick: allowed cleanly!
         ac_note_carried_motion(eid, [3.0, 1.5, 0.0]);
         let t1 = t0 + Duration::from_millis(50);
         let (carry_res, still_carried, tp_res) = {
-            let mut map = ac_players().lock().unwrap_or_else(|e| e.into_inner());
+            let mut map = ac_players();
             let st = &mut map.get_mut(&eid).unwrap().moves;
             let carry_res = st.evaluate(t1, &a, &p, [3.0, 1.5, 0.0]);
             let still_carried = st.carried_until.is_some_and(|u| t1 < u);

@@ -1915,8 +1915,6 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
     }
     if let Some(pong) = link.last_pong {
         last_client_pongs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(me.eid, pong);
     }
     // Seed the full Configuration `ClientInformation` (0x00) into the Play
@@ -2136,8 +2134,6 @@ fn run_play_session(session: PlaySession) {
         // the configuration phase mid-play (`0x69`), the same lane vanilla's
         // `startConfiguration` re-entry takes.
         if reconfigure_pending()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&me.eid)
         {
             eprintln!(
@@ -2436,8 +2432,6 @@ mod set_clientinfo_1_session_tests {
         })
         .expect("a listing-off body decodes");
         client_information_table()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(me.eid, hidden);
 
         // Vanilla substitutes `ANONYMOUS_PLAYER_PROFILE`: the nil UUID and the
@@ -2446,7 +2440,7 @@ mod set_clientinfo_1_session_tests {
             status_sample_entry(&me),
             ("Anonymous Player".to_owned(), [0u8; 16])
         );
-        forget_client_information(me.eid);
+        player_sessions().disconnect(me.eid);
         assert_eq!(status_sample_entry(&me), (me.name.clone(), me.uuid));
     }
 }

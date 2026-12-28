@@ -1500,27 +1500,16 @@ fn end_gateway_exit_pos(gateway: (i32, i32, i32)) -> (f64, f64, f64) {
     }
 }
 
-/// Per-entity gateway cooldown: the server tick of each entity's last gateway
-/// warp. 40 game ticks between warps keeps an exit that lands inside another
-/// gateway from ping-ponging the entity every tick.
-static GATEWAY_WARP: OnceLock<Mutex<HashMap<i32, u64>>> = OnceLock::new();
-fn gateway_warps() -> &'static Mutex<HashMap<i32, u64>> {
-    GATEWAY_WARP.get_or_init(|| Mutex::new(HashMap::new()))
-}
 const GATEWAY_COOLDOWN_GT: u64 = 40;
 
 fn gateway_ready(eid: i32, now: u64) -> bool {
     gateway_warps()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .get(&eid)
         .is_none_or(|&last| now.saturating_sub(last) >= server_ticks(GATEWAY_COOLDOWN_GT))
 }
 
 fn gateway_mark(eid: i32, now: u64) {
     gateway_warps()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .insert(eid, now);
 }
 

@@ -64,8 +64,6 @@ impl ConfigLink {
             return;
         };
         client_information_table()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(eid, record);
     }
 }
@@ -524,15 +522,11 @@ fn play_reconfigure_exchange(
         }
     }
     reconfigure_acked()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .insert(me.eid);
     // The chat chain does not survive a phase re-entry: `reset_chat` inside
     // the exchange tells the client, and the acknowledged-offset window goes
     // with it — a fresh `chat_session_update` arrives after the rejoin.
     chat_ack_offsets()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .remove(&me.eid);
     let cfg = load_config_packets();
     let mut link = ConfigLink::new(*view);
@@ -558,8 +552,6 @@ fn play_reconfigure_exchange(
     }
     if let Some(pong) = link.last_pong {
         last_client_pongs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(me.eid, pong);
     }
     // Rejoin `returnToWorld`-style: rebuild the tab list both ways (the

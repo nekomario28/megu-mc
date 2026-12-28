@@ -193,24 +193,7 @@ fn decode_client_information(body: &[u8]) -> Option<ClientInformation> {
 /// answers [`ClientInformation::unannounced`] until its next announce.
 const MAX_CLIENT_INFORMATION_ENTRIES: usize = 4096;
 
-/// Per-connection `ClientInformation`, keyed by entity id: `ServerPlayer`
-/// carries it as a field, and a `Client` literal is not this lane's to extend.
-fn client_information_table() -> &'static Mutex<HashMap<i32, ClientInformation>> {
-    static TABLE: OnceLock<Mutex<HashMap<i32, ClientInformation>>> = OnceLock::new();
-    TABLE.get_or_init(Mutex::default)
-}
-
-/// Drop a connection's announced information. Called by
-/// [`ClientInformationLease`]'s `Drop`, which the play session holds, so a
-/// clean exit and a panic unwind take the same path.
-pub(crate) fn forget_client_information(eid: i32) {
-    client_information_table()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&eid);
-}
-
-/// Removes a play session's `ClientInformation` entry when the session ends.
+/// Removes a play session's session-store rows when the session ends.
 /// The play loop owns one for its whole lifetime, next to the disconnect and
 /// cipher guards, so a connection can never leave a stale announcement behind.
 pub(crate) struct ClientInformationLease {
@@ -225,7 +208,7 @@ impl ClientInformationLease {
 
 impl std::ops::Drop for ClientInformationLease {
     fn drop(&mut self) {
-        forget_client_information(self.eid);
+        player_sessions().disconnect(self.eid);
     }
 }
 
@@ -233,8 +216,6 @@ impl std::ops::Drop for ClientInformationLease {
 /// defaults while it has not announced yet.
 pub(crate) fn player_client_information(me: &Client) -> ClientInformation {
     client_information_table()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .get(&me.eid)
         .cloned()
         .unwrap_or_else(ClientInformation::unannounced)
@@ -385,9 +366,7 @@ fn play_c2s_client_information(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> Play
     // synched-data fields follow it whenever they moved — the same pair of
     // stores `ServerPlayer.updateOptions` performs.
     let previous = {
-        let mut table = client_information_table()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut table = client_information_table();
         if table.len() >= MAX_CLIENT_INFORMATION_ENTRIES && !table.contains_key(&me.eid) {
             // Bounded: an eid past the ceiling evicts an arbitrary connection,
             // which re-announces on its next `0x09`.
@@ -497,8 +476,6 @@ fn play_c2s_client_command(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPack
         // unmounted wherever the death happened.
         player_dismount(&me, false);
         death_drop_marks()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&me.eid);
         close_live_menu(&me, true, true);
         // `PlayerList.respawn(player, false, KILLED)`: the stored target resolves
@@ -565,8 +542,6 @@ fn play_c2s_client_command(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPack
         // air supply, absorption, and food before the dimension switch so stale
         // pre-death effects are not re-sent across 0x47 Respawn.
         player_fire_ticks()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&me.eid);
         w1_frozen_ticks()
             .remove(&me.eid);
@@ -625,7 +600,7 @@ fn play_c2s_chat_ack(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacketCont
     // last-seen counter — saturating so a hostile offset cannot
     // wrap it backwards.
     if let Some(offset) = decode_chat_ack(b) {
-        let mut offsets = chat_ack_offsets().lock().unwrap_or_else(|e| e.into_inner());
+        let mut offsets = chat_ack_offsets();
         let entry = offsets.entry(me.eid).or_insert(0);
         *entry = entry.saturating_add(offset);
     }
@@ -649,8 +624,6 @@ fn play_c2s_debug_sample_subscription(
     if let Some(sample_type) = decode_debug_sample_subscription(b) {
         if client_permission_level(&me) >= 2 {
             debug_sample_subscribers()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .insert(me.eid, sample_type);
         }
     }
@@ -887,8 +860,6 @@ mod set_clientinfo_1_tests {
             ))
             .expect("decodes");
             client_information_table()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .insert(me.eid, info);
         };
 
@@ -923,7 +894,7 @@ mod set_clientinfo_1_tests {
             &me,
             ChatDelivery::SystemMessage { overlay: true }
         ));
-        forget_client_information(me.eid);
+        player_sessions().disconnect(me.eid);
     }
 
     #[test]
@@ -988,6 +959,6 @@ mod set_clientinfo_1_tests {
                 META_TERMINATOR,
             ][..]
         );
-        forget_client_information(me.eid);
+        player_sessions().disconnect(me.eid);
     }
 }

@@ -625,7 +625,7 @@ fn player_abilities_payload(gm: u8, was_flying: bool) -> Vec<u8> {
 }
 
 fn sync_player_flying(eid: i32, gm: u8, requested: Option<bool>) -> Vec<u8> {
-    let mut states = client_abilities_flying().lock().unwrap_or_else(|e| e.into_inner());
+    let mut states = client_abilities_flying();
     let flying = states.entry(eid).or_default();
     let packet = player_abilities_payload(gm, requested.unwrap_or(*flying));
     *flying = packet[0] & 0x02 != 0;
@@ -774,8 +774,6 @@ fn broadcast_reduced_debug_info(enabled: bool) {
 /// (0x1b) — a VarInt length and that many i64 samples, nanoseconds.
 fn push_debug_tick_sample(tick_us: u32) {
     let subs: HashSet<i32> = debug_sample_subscribers()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .keys()
         .copied()
         .collect();
@@ -969,10 +967,6 @@ fn beacon_effect_from_wire(id: i64) -> Option<BeaconEffect> {
 /// The beacon block a player last used without sneaking, keyed by entity id —
 /// the slot a real beacon menu would own. Eids are never reused, so entries
 /// are simply dropped with the client's own teardown.
-fn beacon_menu_anchors() -> &'static Mutex<HashMap<i32, DimBlockPos>> {
-    static ANCHORS: OnceLock<Mutex<HashMap<i32, DimBlockPos>>> = OnceLock::new();
-    ANCHORS.get_or_init(|| Mutex::new(HashMap::new()))
-}
 
 /// The beacon a `set_beacon_effect` refers to. The anchor recorded when the
 /// beacon was used wins (a real client sends this packet while its beacon menu
@@ -984,7 +978,7 @@ fn live_beacon_anchor(me: &Client, dim: DimId) -> Option<DimBlockPos> {
         live_block_entity_id(reg.name_of(block_at_dim(dim, x, y, z)))
             == Some("minecraft:beacon")
     };
-    if let Some(&(adim, x, y, z)) = beacon_menu_anchors().lock().unwrap_or_else(|e| e.into_inner()).get(&me.eid) {
+    if let Some(&(adim, x, y, z)) = beacon_menu_anchors().get(&me.eid) {
         if adim == dim && is_beacon(x, y, z) {
             return Some((adim, x, y, z));
         }

@@ -531,8 +531,6 @@ mod mod_lifecycle_wire_tests {
         hold(&me, 0, "snowball", Vec::new());
         let started = |eid: i32| {
             item_use_start_ticks()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .contains_key(&eid)
         };
         assert!(register_mod_item_use_hook(
@@ -550,8 +548,6 @@ mod mod_lifecycle_wire_tests {
         // An unrelated item keeps the vanilla path.
         // An unrelated item keeps the vanilla path.
         item_use_start_ticks()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&me.eid);
         hold(&me, 0, "apple", Vec::new());
         use_item(&me, 0, 0, 2);
@@ -559,15 +555,11 @@ mod mod_lifecycle_wire_tests {
         // Clearing the registry returns the vanilla use for the registered item.
         clear_mod_block_lifecycle_hooks();
         item_use_start_ticks()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&me.eid);
         hold(&me, 0, "snowball", Vec::new());
         use_item(&me, 0, 0, 3);
         assert!(started(me.eid), "vanilla use is back");
         item_use_start_ticks()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&me.eid);
     }
 }

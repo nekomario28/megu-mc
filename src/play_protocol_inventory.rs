@@ -6,8 +6,6 @@ fn cancel_active_item_use(me: &Client) {
     me.eat_start.lock().unwrap_or_else(|e| e.into_inner()).take();
     me.bow_draw.lock().unwrap_or_else(|e| e.into_inner()).take();
     item_use_start_ticks()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .remove(&me.eid);
     let _ = stop_active_item_use(me);
 }
@@ -378,8 +376,6 @@ fn play_c2s_close_window(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacket
     *me.open_furnace.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *me.open_table.lock().unwrap_or_else(|e| e.into_inner()) = false;
     beacon_menu_anchors()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .remove(&me.eid);
     {
         // vanilla containerMenu.removed: the carried stack is
@@ -3097,12 +3093,8 @@ mod ac_hotbar_inventory_tests {
         assert!(me.eat_start.lock().unwrap_or_else(|e| e.into_inner()).is_none());
         assert!(me.bow_draw.lock().unwrap_or_else(|e| e.into_inner()).is_none());
         assert!(!item_use_start_ticks()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .contains_key(&me.eid));
         assert!(!use_item_hand_store()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .contains_key(&me.eid));
     }
 

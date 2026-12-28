@@ -2383,7 +2383,7 @@ mod anvil_parity_gaps_tests {
         let old_falling = std::mem::take(&mut *falling().lock().unwrap_or_else(|e| e.into_inner()));
         let old_dims = entity_dims().read().unwrap_or_else(|e| e.into_inner()).clone(); let old_anvil_entities = anvil_lock(anvil_entities()).clone();
         let old_tombstones = anvil_lock(anvil_entity_tombstones()).clone(); let old_spawns = anvil_lock(anvil_entity_spawns()).clone();
-        let old_fall_starts = fall_start_y().lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let old_fall_starts = fall_start_y().clone();
         let old_orb_models = xp_orb_model().lock().unwrap_or_else(|e| e.into_inner()).clone(); anvil_lock(anvil_entities()).clear();
         anvil_lock(anvil_entity_tombstones()).clear(); anvil_lock(anvil_entity_spawns()).clear();
         let (stone, arrow_item, sand) = (
@@ -2449,7 +2449,7 @@ mod anvil_parity_gaps_tests {
         *pearls().lock().unwrap_or_else(|e| e.into_inner()) = old_pearls; *falling().lock().unwrap_or_else(|e| e.into_inner()) = old_falling;
         *entity_dims().write().unwrap_or_else(|e| e.into_inner()) = old_dims; *anvil_lock(anvil_entities()) = old_anvil_entities;
         *anvil_lock(anvil_entity_tombstones()) = old_tombstones; *anvil_lock(anvil_entity_spawns()) = old_spawns;
-        *fall_start_y().lock().unwrap_or_else(|e| e.into_inner()) = old_fall_starts;
+        *fall_start_y() = old_fall_starts;
         *xp_orb_model().lock().unwrap_or_else(|e| e.into_inner()) = old_orb_models;
     }
 }

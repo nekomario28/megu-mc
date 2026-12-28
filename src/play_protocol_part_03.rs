@@ -1177,16 +1177,12 @@ fn dig_progress_tick(cls: &[Arc<Client>]) {
 /// Per-player `CombatTracker` mirrors — `(first damage, last damage)` keyed by
 /// player eid. Vanilla opens the combat window on the first accepted hit and
 /// closes it 100 ticks (5 seconds) after the most recent one.
-fn combat_sessions() -> &'static Mutex<EntityIntMap<(Instant, Instant)>> {
-    static COMBAT: OnceLock<Mutex<EntityIntMap<(Instant, Instant)>>> = OnceLock::new();
-    COMBAT.get_or_init(Mutex::default)
-}
 
 /// `CombatTracker.recordDamage`: the first hit opens the victim's combat
 /// window (`player_combat_enter` to the victim); every accepted hit refreshes
 /// the five-second end timer.
 fn combat_note_damage(victim: &Client) {
-    let mut sessions = combat_sessions().lock().unwrap_or_else(|e| e.into_inner());
+    let mut sessions = combat_sessions();
     let now = Instant::now();
     match sessions.get_mut(&victim.eid) {
         Some((_, last)) => *last = now,
@@ -1206,10 +1202,6 @@ fn combat_note_damage(victim: &Client) {
 /// airborne, non-falling ticks per player eid, plus the last sampled `y` so
 /// the per-tick `dy` is the same measurement Vanilla takes per move packet.
 /// Entries are swept with the client list so a disconnect frees its row.
-fn floating_ticks() -> &'static Mutex<EntityIntMap<(u32, f64)>> {
-    static FLOATING: OnceLock<Mutex<EntityIntMap<(u32, f64)>>> = OnceLock::new();
-    FLOATING.get_or_init(Mutex::default)
-}
 
 /// `allow-flight` (`MEGU_ALLOW_FLIGHT`, Vanilla `allow-flight`): `false`
 /// kicks a survival/adventure player who reports airborne for 80 straight
@@ -1219,7 +1211,7 @@ fn floating_ticks() -> &'static Mutex<EntityIntMap<(u32, f64)>> {
 /// `dY >= -0.03125 && noBlocksAround`: a non-air block in the half-block
 /// band under the feet, or real downward speed, both reset the count.
 fn flight_kick_tick(cls: &[Arc<Client>]) {
-    let mut floating = floating_ticks().lock().unwrap_or_else(|e| e.into_inner());
+    let mut floating = floating_ticks();
     floating.retain(|eid, _| cls.iter().any(|c| c.eid == *eid));
     if live_allow_flight() {
         floating.clear();
@@ -1267,7 +1259,7 @@ fn combat_tick(cls: &[Arc<Client>]) {
     for c in cls {
         let alive = *c.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0;
         let ended = {
-            let mut sessions = combat_sessions().lock().unwrap_or_else(|e| e.into_inner());
+            let mut sessions = combat_sessions();
             match sessions.get(&c.eid) {
                 Some(&(started, last)) if alive && last.elapsed() >= Duration::from_secs(5) => {
                     sessions.remove(&c.eid);

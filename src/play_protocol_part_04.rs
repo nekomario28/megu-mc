@@ -64,8 +64,6 @@ fn player_broadcast_to_player(viewer: &Client, target: &Client) -> bool {
         // must not hide them from the spectators watching.
         return !(target.is_spectator()
             && spectator_cameras()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .get(&target.eid)
                 .is_some_and(|camera| *camera != target.eid));
     }

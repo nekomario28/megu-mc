@@ -1272,10 +1272,6 @@ impl<'a> C2sReader<'a> {
 /// `ServerboundChatAckPacket` bookkeeping: the offset count the client has
 /// acknowledged on top of its last-seen window. A monotone counter, never a
 /// trusted index into a buffer, so a hostile offset cannot rewind it.
-fn chat_ack_offsets() -> &'static Mutex<HashMap<i32, i64>> {
-    static OFFSETS: OnceLock<Mutex<HashMap<i32, i64>>> = OnceLock::new();
-    OFFSETS.get_or_init(|| Mutex::new(HashMap::new()))
-}
 
 /// `ServerboundCookieResponsePacket` payloads per connection, keyed by cookie
 /// identifier. `ClientboundStoreCookiePacket` state lives here until the
@@ -1294,18 +1290,12 @@ fn client_cookies() -> &'static Mutex<ClientCookies> {
 /// Pending `cookie_request` keys issued by the server per connection (`eid`).
 /// Unsolicited `cookie_response` (`0x11`) packets are dropped without allocating
 /// into `client_cookies()`.
-fn pending_cookie_requests() -> &'static Mutex<HashMap<i32, HashSet<String>>> {
-    static PENDING: OnceLock<Mutex<HashMap<i32, HashSet<String>>>> = OnceLock::new();
-    PENDING.get_or_init(|| Mutex::new(HashMap::new()))
-}
 
 fn note_pending_cookie_request(eid: i32, key: &str) {
     if key.is_empty() || key.len() > COOKIE_KEY_MAX {
         return;
     }
-    let mut map = pending_cookie_requests()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut map = pending_cookie_requests();
     let set = map.entry(eid).or_default();
     if set.len() < COOKIE_MAX_PER_PLAYER {
         set.insert(key.to_owned());
@@ -1313,9 +1303,7 @@ fn note_pending_cookie_request(eid: i32, key: &str) {
 }
 
 fn take_pending_cookie_request(eid: i32, key: &str) -> bool {
-    let mut map = pending_cookie_requests()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut map = pending_cookie_requests();
     let Some(set) = map.get_mut(&eid) else {
         return false;
     };
@@ -1328,15 +1316,9 @@ fn take_pending_cookie_request(eid: i32, key: &str) -> bool {
 
 /// Last observed XP level per player `eid` for emitting vanilla
 /// `entity.player.levelup` every 5 levels.
-fn player_last_xp_levels() -> &'static Mutex<HashMap<i32, i32>> {
-    static LEVELS: OnceLock<Mutex<HashMap<i32, i32>>> = OnceLock::new();
-    LEVELS.get_or_init(|| Mutex::new(HashMap::new()))
-}
 
 fn maybe_play_player_levelup_sound(me: &Client, old_level: i32, new_level: i32) {
     player_last_xp_levels()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .insert(me.eid, new_level);
     if new_level > old_level && new_level > 0 && (old_level / 5) < (new_level / 5) {
         let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
@@ -1361,9 +1343,7 @@ fn player_levelup_sound_tick(cls: &[Arc<Client>]) {
         .unwrap_or_else(|e| e.into_inner());
     let mut leveled = Vec::new();
     {
-        let mut last = player_last_xp_levels()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut last = player_last_xp_levels();
         for c in cls {
             let Some(session) = sessions.get(&c.eid) else {
                 continue;
@@ -1398,24 +1378,12 @@ fn player_levelup_sound_tick(cls: &[Arc<Client>]) {
 /// `ServerboundDebugSampleSubscriptionPacket` subscribers: entity id -> sample
 /// type (`0 = TICK_TIME`, the only `DebugSubscription` vanilla 1.21.1 defines).
 /// OP>=2 gated at packet intake.
-fn debug_sample_subscribers() -> &'static Mutex<HashMap<i32, i64>> {
-    static SUBS: OnceLock<Mutex<HashMap<i32, i64>>> = OnceLock::new();
-    SUBS.get_or_init(|| Mutex::new(HashMap::new()))
-}
 
 /// `ServerboundPongPacket` ids — the latest `ClientboundPingPacket` round-trip
 /// each connection answered, kept for the latency ledger.
-fn last_client_pongs() -> &'static Mutex<HashMap<i32, i32>> {
-    static PONGS: OnceLock<Mutex<HashMap<i32, i32>>> = OnceLock::new();
-    PONGS.get_or_init(|| Mutex::new(HashMap::new()))
-}
 
 /// The flying bit `ServerboundPlayerAbilitiesPacket` last set on a connection
 /// that holds `mayfly`. Survival requests are refused before they reach it.
-fn client_abilities_flying() -> &'static Mutex<HashMap<i32, bool>> {
-    static FLYING: OnceLock<Mutex<HashMap<i32, bool>>> = OnceLock::new();
-    FLYING.get_or_init(|| Mutex::new(HashMap::new()))
-}
 
 /// `ServerboundSeenAdvancementsPacket` state: `(action, opened tab)` where
 /// action `0 = OpenedTab` carries the tab identifier, `1 = ClosedScreen` none.
@@ -1428,10 +1396,6 @@ fn seen_advancement_state() -> &'static Mutex<SeenAdvancementState> {
 
 /// `ServerboundConfigurationAcknowledgedPacket` arrivals — the client finished
 /// the optional mid-play reconfigure exchange.
-fn reconfigure_acked() -> &'static Mutex<HashSet<i32>> {
-    static ACKED: OnceLock<Mutex<HashSet<i32>>> = OnceLock::new();
-    ACKED.get_or_init(|| Mutex::new(HashSet::new()))
-}
 
 /// `JigsawBlockEntity.JointType` ordinals and their wire spelling. The enum is
 /// `ROLLABLE("rollable") = 0`, `ALIGNED("aligned") = 1` in the pinned 1.21.1

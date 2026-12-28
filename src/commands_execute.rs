@@ -131,8 +131,6 @@ fn execute_loot_context(
     match entity {
         ExecuteEntity::Player(player) => {
             ctx.this_on_fire = player_fire_ticks()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .get(&player.eid)
                 .copied()
                 .unwrap_or(0)
@@ -3047,8 +3045,6 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
                 ),
             );
             let fire_gt = player_fire_ticks()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .get(&player.eid)
                 .copied()
                 .unwrap_or(0)

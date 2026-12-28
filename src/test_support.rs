@@ -556,6 +556,7 @@ pub(crate) struct WorldOwnedEntityState {
     drop_dims: std::collections::HashMap<i32, crate::DimId>,
     entity_dims: std::collections::HashMap<i32, crate::DimId>,
     entity_sides: crate::EntitySideStore,
+    player_sessions: crate::PlayerSessionStore,
     tags: std::collections::HashMap<String, std::collections::HashSet<String>>,
     attributes: std::collections::HashMap<String, std::collections::HashMap<String, f64>>,
     mob_states: crate::EntityIntMap<crate::LiveMobState>,
@@ -584,6 +585,7 @@ impl WorldOwnedEntityState {
         let entity_dims =
             std::mem::take(&mut *crate::entity_dims().write().unwrap_or_else(|e| e.into_inner()));
         let entity_sides = std::mem::take(&mut *crate::entity_sides());
+        let player_sessions = std::mem::take(&mut *crate::player_sessions());
         let tags = std::mem::take(&mut *crate::tags().lock().unwrap_or_else(|e| e.into_inner()));
         let attributes = std::mem::take(&mut *crate::attrs().lock().unwrap_or_else(|e| e.into_inner()));
         let mob_states =
@@ -618,6 +620,7 @@ impl WorldOwnedEntityState {
             drop_dims,
             entity_dims,
             entity_sides,
+            player_sessions,
             tags,
             attributes,
             mob_states,
@@ -645,6 +648,7 @@ impl WorldOwnedEntityState {
         *crate::drop_dims().lock().unwrap_or_else(|e| e.into_inner()) = self.drop_dims;
         *crate::entity_dims().write().unwrap_or_else(|e| e.into_inner()) = self.entity_dims;
         *crate::entity_sides() = self.entity_sides;
+        *crate::player_sessions() = self.player_sessions;
         *crate::tags().lock().unwrap_or_else(|e| e.into_inner()) = self.tags;
         *crate::attrs().lock().unwrap_or_else(|e| e.into_inner()) = self.attributes;
         *crate::live_mob_states().lock().unwrap_or_else(|e| e.into_inner()) = self.mob_states;

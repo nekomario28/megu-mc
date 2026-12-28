@@ -1104,9 +1104,7 @@ fn dispatch_entity_inside(me: &Client, step: &MoveStep, feet: u32) -> bool {
         "minecraft:lava_cauldron" => {
             if !invulnerable && !fire_immune && fire_damage_enabled && y - f64::from(by) < 0.9375 {
                 let burn = server_ticks(300) as i32;
-                let mut timers = player_fire_ticks()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                let mut timers = player_fire_ticks();
                 let cur = timers.entry(me.eid).or_insert(0);
                 *cur = (*cur).max(burn);
                 drop(timers);
@@ -1117,9 +1115,7 @@ fn dispatch_entity_inside(me: &Client, step: &MoveStep, feet: u32) -> bool {
             if y - f64::from(by) < 0.9375 =>
         {
             let extinguished = {
-                let mut timers = player_fire_ticks()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                let mut timers = player_fire_ticks();
                 timers.remove(&me.eid).is_some_and(|ticks| ticks > 0)
             };
             if extinguished {
