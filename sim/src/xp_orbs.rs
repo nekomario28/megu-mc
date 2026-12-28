@@ -20,114 +20,114 @@
 // loading, the block sweep, add/destroy/position packets) and the save format.
 
 /// `ExperienceOrb.LIFETIME`: the age that discards the orb.
-pub(crate) const LIFETIME: i32 = 6000;
+pub const LIFETIME: i32 = 6000;
 
 /// `ExperienceOrb.ENTITY_SCAN_PERIOD`: `scanForEntities` runs on
 /// `tickCount % 20 == 1`, because `Entity#baseTick` counts the tick before the
 /// orb body reads it.
-pub(crate) const ENTITY_SCAN_PERIOD: i32 = 20;
+pub const ENTITY_SCAN_PERIOD: i32 = 20;
 
 /// `ExperienceOrb.MAX_FOLLOW_DIST`, in blocks: the `distanceToSqr > 64` refresh
 /// threshold and the `getNearestPlayer` radius.
-pub(crate) const MAX_FOLLOW_DIST: i32 = 8;
+pub const MAX_FOLLOW_DIST: i32 = 8;
 
 /// `ExperienceOrb.ORB_GROUPS_PER_AREA`: an orb only merges with ids in its own
 /// residue group, which spreads a farm over 40 orbs instead of one.
-pub(crate) const ORB_GROUPS_PER_AREA: i32 = 40;
+pub const ORB_GROUPS_PER_AREA: i32 = 40;
 
 /// `ExperienceOrb.ORB_MERGE_DISTANCE`: the inflate on the merge query box.
-pub(crate) const ORB_MERGE_DISTANCE: f64 = 0.5;
+pub const ORB_MERGE_DISTANCE: f64 = 0.5;
 
 /// `ExperienceOrb.getGravity()` (`btc.aZ`): the `0.03d` that
 /// `Entity.applyGravity` subtracts from `deltaMovement.y` while the orb is not
 /// in water.
-pub(crate) const ORB_GRAVITY: f64 = 0.03;
+pub const ORB_GRAVITY: f64 = 0.03;
 
 /// The vertical drag `ExperienceOrb.tick` always keeps: `multiply(0.98, 0.98,
 /// 0.98)` loads the `0.98d` constant, so y is dragged whether the orb is on the
 /// ground or in the air.
-pub(crate) const ORB_DRAG_Y: f64 = 0.98;
+pub const ORB_DRAG_Y: f64 = 0.98;
 
 /// `ExperienceOrb.tick`'s `float f = 0.98f` before the ground arm replaces it
 /// with `getFriction() * 0.98f`: the horizontal drag of an airborne orb.
-pub(crate) const ORB_AIR_DRAG: f64 = 0.98;
+pub const ORB_AIR_DRAG: f64 = 0.98;
 
 /// `ExperienceOrb.tick`'s ground bounce `multiply(1.0, -0.9, 1.0)`, applied
 /// after the drag on every tick the move reports `onGround`.
-pub(crate) const ORB_GROUND_BOUNCE_Y: f64 = -0.9;
+pub const ORB_GROUND_BOUNCE_Y: f64 = -0.9;
 
 /// The water arm (`btc.v`): `deltaMovement.multiply(0.99, 1.0, 0.99)` with
 /// `y = min(y + 5.0E-4, 0.06)`, in the doubles the JVM loads from those `float`
 /// constants.
-pub(crate) const ORB_WATER_DRAG: f64 = 0.990_000_009_536_743_2;
-pub(crate) const ORB_WATER_LIFT: f64 = 0.000_500_000_023_748_725_7;
-pub(crate) const ORB_WATER_LIFT_MAX: f64 = 0.059_999_998_658_895_49;
+pub const ORB_WATER_DRAG: f64 = 0.990_000_009_536_743_2;
+pub const ORB_WATER_LIFT: f64 = 0.000_500_000_023_748_725_7;
+pub const ORB_WATER_LIFT_MAX: f64 = 0.059_999_998_658_895_49;
 
 /// The lava motion arm: `setDeltaMovement(x + j, 0.2, z + j)` with
 /// `j = (random.nextFloat() - random.nextFloat()) * 0.2f`, the `0.2` widened
 /// from `0.2f`.
-pub(crate) const ORB_LAVA_LIFT: f64 = 0.200_000_002_980_232_24;
-pub(crate) const ORB_LAVA_JITTER: f32 = 0.2;
+pub const ORB_LAVA_LIFT: f64 = 0.200_000_002_980_232_24;
+pub const ORB_LAVA_JITTER: f32 = 0.2;
 
 /// `Entity.lavaHurt`: `hurt(this.damageSources().lava(), 4.0F)`, run every tick
 /// `Entity.baseTick` sees `isInLava()`. An orb is not `fireImmune`, and
 /// `ExperienceOrb.hurt` has no attackability gate, so lava takes it from five
 /// health to zero on the second tick.
-pub(crate) const ORB_LAVA_DAMAGE: f32 = 4.0;
+pub const ORB_LAVA_DAMAGE: f32 = 4.0;
 
 /// `Entity.getOnPos(0.999999f)`'s `(double)0.999999f` offset: the friction arm
 /// reads the block one cell below the orb's feet, or the feet's own cell when the
 /// orb sits within ~1e-6 of a cell boundary.
-pub(crate) const ORB_ON_POS_OFFSET: f64 = 0.999_998_986_721_038_8;
+pub const ORB_ON_POS_OFFSET: f64 = 0.999_998_986_721_038_8;
 
 /// `Vec3.normalize()`'s zero guard: a vector shorter than `1.0E-4` normalizes
 /// to `Vec3.ZERO` instead of dividing by zero.
-pub(crate) const VEC3_NORMALIZE_EPSILON: f64 = 1.0e-4;
+pub const VEC3_NORMALIZE_EPSILON: f64 = 1.0e-4;
 
 /// `BlockBehaviour.Properties`' own friction default (`0.6f`), the answer for
 /// every block that does not override it. [`OrbTerrain::block_friction`] answers
 /// the extracted per-block value when the caller has one, and this is the
 /// documented fallback when it does not — never a guess at a slippery block's
 /// value.
-pub(crate) const ORB_DEFAULT_BLOCK_FRICTION: f64 =
+pub const ORB_DEFAULT_BLOCK_FRICTION: f64 =
     megu_core::vanilla_physics::VANILLA_GROUND_FRICTION_DEFAULT as f64;
 
 /// The orb hitbox, entity-registry protocol id 38 (0.5 by 0.5).
-pub(crate) const ORB_WIDTH: f64 = 0.5;
-pub(crate) const ORB_HEIGHT: f64 = 0.5;
+pub const ORB_WIDTH: f64 = 0.5;
+pub const ORB_HEIGHT: f64 = 0.5;
 
 /// `ExperienceOrb(EntityType, Level)`: the health every orb starts with.
 /// `ExperienceOrb#isAttackable` is false, so nothing damages an orb in normal
 /// play and this is carried for the save round trip.
-pub(crate) const SPAWN_HEALTH: i32 = 5;
+pub const SPAWN_HEALTH: i32 = 5;
 
 /// `ExperienceOrb.playerTouch` sets `player.takeXpDelay = 2` as it takes, and
 /// `Player#tick` burns one per player tick before `Player#aiStep` runs the touch
 /// scan, so a take on tick T is followed by the next take on T+2: one orb every
 /// two ticks.
-pub(crate) const PICKUP_COOLDOWN_TICKS: i32 = 2;
+pub const PICKUP_COOLDOWN_TICKS: i32 = 2;
 
 /// The pinned pickup reach, squared: 1.6 blocks around the player's feet.
 /// `Player#aiStep` asks its level for the entities inside
 /// `getBoundingBox().inflate(1.0, 0.5, 1.0)` and hands each one to
 /// `playerTouch`; a 1.6-block sphere is the approximation every touch lane here
 /// has used, and this constant names it rather than claiming that box.
-pub(crate) const PICKUP_RADIUS_SQ: f64 = 2.56;
+pub const PICKUP_RADIUS_SQ: f64 = 2.56;
 
 /// `EnchantmentHelper.modifyDurabilityToRepairFromXp`: Mending's
 /// `minecraft:multiply` factor of 2.0, read back as an `int`. Two durability per
 /// point of the take.
-pub(crate) const MENDING_DURABILITY_PER_XP: i32 = 2;
+pub const MENDING_DURABILITY_PER_XP: i32 = 2;
 
 /// The standing `Player#getBbHeight`; callers pass the pose-corrected height.
-pub(crate) const PLAYER_HEIGHT: f64 = 1.8;
+pub const PLAYER_HEIGHT: f64 = 1.8;
 
 /// The player identity the protocol layer already carries (`Client::uuid`).
-pub(crate) type PlayerId = [u8; 16];
+pub type PlayerId = [u8; 16];
 
 /// `ExperienceOrb.getExperienceValue`: the award ladder. Every total is paid out
 /// as a sequence of these values, largest first.
-pub(crate) fn experience_value(amount: i32) -> i32 {
+pub fn experience_value(amount: i32) -> i32 {
     const LADDER: [i32; 10] = [2477, 1237, 617, 307, 149, 73, 37, 17, 7, 3];
     LADDER.iter().copied().find(|&v| amount >= v).unwrap_or(1)
 }
@@ -135,7 +135,7 @@ pub(crate) fn experience_value(amount: i32) -> i32 {
 /// `Util.getRandom(List, RandomSource)`: one index into `len` entries, drawn from
 /// `roll`. An empty list has no element to name, so it answers 0 the way the
 /// caller's `is_empty` guard expects.
-pub(crate) fn pick_index(len: usize, roll: u64) -> usize {
+pub fn pick_index(len: usize, roll: u64) -> usize {
     if len <= 1 {
         return 0;
     }
@@ -152,7 +152,7 @@ pub(crate) fn pick_index(len: usize, roll: u64) -> usize {
 /// called again on every step because vanilla re-rolls its
 /// `getRandomItemWith` per recursion instead of once per take. Returns the points
 /// left for `Player#giveExperiencePoints`.
-pub(crate) fn mending_repair(
+pub fn mending_repair(
     mut amount: i32,
     damage: &mut [i32],
     mut pick: impl FnMut(usize) -> usize,
@@ -239,46 +239,46 @@ impl Aabb {
 /// One `minecraft:experience_orb`. `value` is what one unit pays and what the
 /// add-entity packet carries; `count` is how many units merged into the entity.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct XpOrb {
+pub struct XpOrb {
     /// `Entity#getId`. Merge grouping and award re-use both key on this, so it is
     /// model state rather than an opaque handle.
-    pub(crate) id: i32,
-    pub(crate) x: f64,
-    pub(crate) y: f64,
-    pub(crate) z: f64,
+    pub id: i32,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
     /// `ExperienceOrb.value`.
-    pub(crate) value: i32,
+    pub value: i32,
     /// `ExperienceOrb.count`: how many units of `value` this orb holds.
-    pub(crate) count: i32,
+    pub count: i32,
     /// `ExperienceOrb.age`: orb ticks lived, restarted when an award joins it.
-    pub(crate) age: i32,
+    pub age: i32,
     /// `Entity.deltaMovement`, in blocks per tick. Vanilla persists `Motion` in
     /// the entity's save tag; this server's row record and `XPO1` footer do not
     /// carry it, so a restored orb starts at rest the way it starts without a
     /// followed player.
-    pub(crate) vx: f64,
-    pub(crate) vy: f64,
-    pub(crate) vz: f64,
+    pub vx: f64,
+    pub vy: f64,
+    pub vz: f64,
     /// `Entity.onGround`: set by the move the movement half applies and read by
     /// its friction and bounce arms. Not persisted (vanilla does not save it).
-    pub(crate) on_ground: bool,
+    pub on_ground: bool,
     /// `ExperienceOrb.health`, `SPAWN_HEALTH` at spawn.
-    pub(crate) health: i32,
+    pub health: i32,
     /// `Entity.tickCount`, the clock `scanForEntities` runs on. Vanilla does not
     /// persist it, so a restored orb starts at zero.
-    pub(crate) tick_count: i32,
+    pub tick_count: i32,
     /// `ExperienceOrb.followingPlayer`.
-    pub(crate) following: Option<PlayerId>,
+    pub following: Option<PlayerId>,
     /// The player whose death produced this orb. Vanilla keeps no such field; it
     /// is carried so the death-drop lane can attribute orbs, and nothing in the
     /// merge or pickup rules consults it. Never persisted.
-    pub(crate) owner: Option<PlayerId>,
+    pub owner: Option<PlayerId>,
 }
 
 impl XpOrb {
     /// The `ExperienceOrb(Level, x, y, z, value)` constructor: one unit, five
     /// health, age zero, nothing followed.
-    pub(crate) fn new(id: i32, pos: [f64; 3], value: i32) -> Self {
+    pub fn new(id: i32, pos: [f64; 3], value: i32) -> Self {
         Self {
             id,
             x: pos[0],
@@ -302,7 +302,7 @@ impl XpOrb {
     /// (the pinned NBT writes `Health`, `Age` and `Value` as shorts and `Count` as
     /// an int); `followingPlayer` and `tickCount` do not, because vanilla restarts
     /// both.
-    pub(crate) fn from_saved(
+    pub fn from_saved(
         id: i32,
         pos: [f64; 3],
         value: i32,
@@ -321,7 +321,7 @@ impl XpOrb {
     /// The points this orb pays out in total. The add-entity packet carries
     /// `value`, not this: a merged orb still reports its original value and pays
     /// it once per unit.
-    pub(crate) fn points(&self) -> i32 {
+    pub fn points(&self) -> i32 {
         self.value.saturating_mul(self.count)
     }
 
@@ -331,7 +331,7 @@ impl XpOrb {
     ///
     /// The reach is `ORB_WIDTH + ORB_MERGE_DISTANCE` (one block per axis): both
     /// hitboxes are half a block wide and the query box is inflated by 0.5.
-    pub(crate) fn can_merge_with(&self, other: &Self) -> bool {
+    pub fn can_merge_with(&self, other: &Self) -> bool {
         other.id != self.id
             && other.value == self.value
             && other
@@ -349,7 +349,7 @@ impl XpOrb {
     /// discarded at zero. Returns whether the caller must remove it. The
     /// invulnerability and client-side short circuits need a damage source, which
     /// the caller owns.
-    pub(crate) fn hurt(&mut self, amount: f32) -> bool {
+    pub fn hurt(&mut self, amount: f32) -> bool {
         self.health = (self.health as f32 - amount) as i32;
         self.health <= 0
     }
@@ -363,7 +363,7 @@ impl XpOrb {
     /// The pin's `exc.d()` is `Vec3.normalize`, applied to the delta before the
     /// scale, so the impulse is a unit vector's worth of push: scaling the raw
     /// delta instead would make the pull grow with distance squared.
-    pub(crate) fn follow_impulse(&self, player: &OrbPlayer) -> Option<[f64; 3]> {
+    pub fn follow_impulse(&self, player: &OrbPlayer) -> Option<[f64; 3]> {
         let delta = [
             player.x - self.x,
             player.y + player.height / 2.0 - self.y,
@@ -408,19 +408,19 @@ impl XpOrb {
 /// never borrows the server's player table. The caller decides which players
 /// share the orb's dimension.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct OrbPlayer {
-    pub(crate) id: PlayerId,
-    pub(crate) x: f64,
-    pub(crate) y: f64,
-    pub(crate) z: f64,
+pub struct OrbPlayer {
+    pub id: PlayerId,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
     /// `Player#getBbHeight` for the current pose.
-    pub(crate) height: f64,
-    pub(crate) spectator: bool,
-    pub(crate) removed: bool,
+    pub height: f64,
+    pub spectator: bool,
+    pub removed: bool,
 }
 
 /// The two world services `ExperienceOrb.award` needs.
-pub(crate) trait OrbWorld {
+pub trait OrbWorld {
     /// A fresh entity id, as `ServerLevel#addFreshEntity` assigns.
     fn next_entity_id(&mut self) -> i32;
     /// `RandomSource#nextInt(bound)`: a value in `0..bound`.
@@ -433,49 +433,49 @@ pub(crate) trait OrbWorld {
 /// `Entity.baseTick`'s damage arm tests `Entity.isInLava()`, which is the fluid
 /// height over the bounding box and can be true above the lava block itself.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct OrbFluid {
+pub struct OrbFluid {
     /// `Entity.isInWater()`: the water arm replaces gravity.
-    pub(crate) water: bool,
+    pub water: bool,
     /// `Entity.isInLava()`: `Entity.baseTick` applies `lavaHurt`.
-    pub(crate) in_lava: bool,
+    pub in_lava: bool,
     /// `Level.getFluidState(blockPosition()).is(FluidTags.LAVA)`: the lava
     /// motion arm replaces the horizontal drag and the vertical speed.
-    pub(crate) lava_cell: bool,
+    pub lava_cell: bool,
 }
 
 /// What one `Entity.move(MoverType.SELF, delta)` did: the position the orb came
 /// to rest at, the delta the collision actually applied (vanilla writes that back
 /// into `deltaMovement`), and the `onGround` flag the move set.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct OrbMove {
-    pub(crate) pos: [f64; 3],
-    pub(crate) applied: [f64; 3],
-    pub(crate) on_ground: bool,
+pub struct OrbMove {
+    pub pos: [f64; 3],
+    pub applied: [f64; 3],
+    pub on_ground: bool,
 }
 
 /// One orb the movement half moved, for the caller's position packet.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct OrbMoved {
-    pub(crate) id: i32,
-    pub(crate) pos: [f64; 3],
+pub struct OrbMoved {
+    pub id: i32,
+    pub pos: [f64; 3],
     /// The `onGround` flag `ClientboundTeleportEntityPacket` carries.
-    pub(crate) on_ground: bool,
+    pub on_ground: bool,
 }
 
 /// What one movement half did: which orbs moved and which the lava arm discarded.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct OrbMotion {
+pub struct OrbMotion {
     /// Moved orbs in pool order. A resting orb emits nothing, which is what
     /// `ServerEntity.sendChanges` does with an unchanged position.
-    pub(crate) moved: Vec<OrbMoved>,
+    pub moved: Vec<OrbMoved>,
     /// Discarded orbs in pool order: the caller destroys these entities.
-    pub(crate) gone: Vec<i32>,
+    pub gone: Vec<i32>,
 }
 
 /// The level services `ExperienceOrb.tick`'s movement half reads. Implemented
 /// by the server's live block view and by the fixtures here; the orb model never
 /// reads a block itself.
-pub(crate) trait OrbTerrain {
+pub trait OrbTerrain {
     /// `Entity.isInWater()` / `isInLava()` / the `blockPosition()` lava test.
     fn fluid(&mut self, pos: [f64; 3]) -> OrbFluid;
     /// `!Level.noCollision(getBoundingBox())` at `pos`.
@@ -507,17 +507,17 @@ pub(crate) trait OrbTerrain {
 /// `Player.takeXpDelay`: the per-player gate `playerTouch` honours. Vanilla keeps
 /// one per player and burns it down in `Player#tick`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct PickupCooldown {
+pub struct PickupCooldown {
     take_xp_delay: i32,
 }
 
 impl PickupCooldown {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self::default()
     }
 
     /// `Player#tick`: `if (takeXpDelay > 0) --takeXpDelay`.
-    pub(crate) fn tick(&mut self) {
+    pub fn tick(&mut self) {
         if self.take_xp_delay > 0 {
             self.take_xp_delay -= 1;
         }
@@ -526,12 +526,12 @@ impl PickupCooldown {
     /// `ExperienceOrb.playerTouch`'s `player.takeXpDelay = 2`, the arming half of
     /// the gate. `pick_up` arms the counter it is handed; a caller that judged the
     /// gate itself before granting arms the player's counter through this.
-    pub(crate) fn arm(&mut self) {
+    pub fn arm(&mut self) {
         self.take_xp_delay = PICKUP_COOLDOWN_TICKS;
     }
 
     /// `ExperienceOrb.playerTouch`'s `player.takeXpDelay == 0`.
-    pub(crate) fn ready(&self) -> bool {
+    pub fn ready(&self) -> bool {
         self.take_xp_delay == 0
     }
 }
@@ -540,35 +540,35 @@ impl PickupCooldown {
 /// `Player#repairPlayerItems` and `giveExperiencePoints`, and whether the orb
 /// entity is now gone.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct OrbPickup {
-    pub(crate) orb_id: i32,
-    pub(crate) points: i32,
-    pub(crate) orb_gone: bool,
+pub struct OrbPickup {
+    pub orb_id: i32,
+    pub points: i32,
+    pub orb_gone: bool,
 }
 
 /// The orbs of one dimension, in entity tick order.
 #[derive(Default)]
-pub(crate) struct XpOrbPool {
+pub struct XpOrbPool {
     orbs: Vec<XpOrb>,
 }
 
 impl XpOrbPool {
     /// A pool restored from saved orbs (`save_v2`), in save order.
-    pub(crate) fn from_orbs(orbs: Vec<XpOrb>) -> Self {
+    pub fn from_orbs(orbs: Vec<XpOrb>) -> Self {
         Self { orbs }
     }
 
-    pub(crate) fn orbs(&self) -> &[XpOrb] {
+    pub fn orbs(&self) -> &[XpOrb] {
         &self.orbs
     }
 
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.orbs.len()
     }
 
     /// No orb to tick. The movement half answers this before it walks the pool,
     /// because an empty pool has no `Entity.move` to make.
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.orbs.is_empty()
     }
 
@@ -576,7 +576,7 @@ impl XpOrbPool {
     /// either join a same-value orb of the drawn id group or add a new entity.
     /// Returns the ids it created, in order. `owner` records the death the drop
     /// came from and is never consulted by the rules.
-    pub(crate) fn award(
+    pub fn award(
         &mut self,
         pos: [f64; 3],
         mut amount: i32,
@@ -604,7 +604,7 @@ impl XpOrbPool {
     /// `LIFETIME`. Returns the ids to destroy, in pool order. Vanilla does not
     /// tick entities in unloaded chunks, so an orb outside `loaded` keeps its age
     /// and its entity clock.
-    pub(crate) fn tick(
+    pub fn tick(
         &mut self,
         players: &[OrbPlayer],
         loaded: impl Fn(&XpOrb) -> bool,
@@ -648,7 +648,7 @@ impl XpOrbPool {
     /// the scan that fills `following`, so one tick of vanilla work happens per
     /// tick: scan, then impulse, then move. Nothing here changes `count`, `value`,
     /// `age` or `health` except through `ExperienceOrb.hurt`.
-    pub(crate) fn motion_tick(
+    pub fn motion_tick(
         &mut self,
         players: &[OrbPlayer],
         loaded: impl Fn(&XpOrb) -> bool,
@@ -768,7 +768,7 @@ impl XpOrbPool {
     /// actually touched the orb; vanilla reaches this from the collision pass,
     /// which is not this file's. Mending repair happens on the returned points in
     /// the caller, before `giveExperiencePoints`.
-    pub(crate) fn pick_up(
+    pub fn pick_up(
         &mut self,
         orb_id: i32,
         cooldown: &mut PickupCooldown,
@@ -865,7 +865,7 @@ fn follow_limit_sq() -> f64 {
 /// `Entity.getOnPos(0.999999f)`: the cell whose block friction the ground arm
 /// reads, at a post-move position. `Mth.floor` is `f64::floor`, so feet within
 /// ~1e-6 of a cell boundary keep the orb's own cell instead of the one below it.
-pub(crate) fn friction_cell(pos: [f64; 3]) -> [i32; 3] {
+pub fn friction_cell(pos: [f64; 3]) -> [i32; 3] {
     [
         pos[0].floor() as i32,
         (pos[1] - ORB_ON_POS_OFFSET).floor() as i32,

@@ -1,0 +1,17 @@
+[package]
+name = "megu-sim"
+version = "0.1.0"
+edition = "2021"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "Pure Vanilla 1.21.1 world and entity simulation engines for megu (fluids, scheduled ticks, XP orbs, minecarts, world overlay, generated content)"
+
+[features]
+test-support = []
+
+[dependencies]
+megu-core = { path = "../core" }
+megu-worldgen = { path = "../worldgen" }
+
+[dev-dependencies]
+megu-worldgen = { path = "../worldgen", features = ["test-support"] }

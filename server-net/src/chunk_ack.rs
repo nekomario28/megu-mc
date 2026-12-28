@@ -39,10 +39,10 @@ use std::time::{Duration, Instant};
 
 /// How long chunk delivery may make no progress while batches are
 /// unacknowledged before the client is treated as gone.
-pub(crate) const ACK_TIMEOUT: Duration = Duration::from_secs(15);
+pub const ACK_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Vanilla `PlayerChunkSender.START_CHUNKS_PER_TICK`.
-pub(crate) const START_CHUNKS_PER_TICK: f32 = 9.0;
+pub const START_CHUNKS_PER_TICK: f32 = 9.0;
 
 /// The rate a local (loopback) connection's own ramp starts from. Vanilla seeds
 /// `desiredChunksPerTick` at [`START_CHUNKS_PER_TICK`] and only the client's
@@ -50,7 +50,7 @@ pub(crate) const START_CHUNKS_PER_TICK: f32 = 9.0;
 /// tick for its whole first window — 110 ticks at view 16 — while every frame is
 /// already built on the delivery pool. A local peer is this process's own player
 /// and pays no network latency, so its rate ramps from here instead.
-pub(crate) const INITIAL_CHUNKS_PER_TICK: f32 = START_CHUNKS_PER_TICK;
+pub const INITIAL_CHUNKS_PER_TICK: f32 = START_CHUNKS_PER_TICK;
 
 /// Growth applied to a local connection's ramp each time the peer drains every
 /// outstanding batch — proof it keeps up with the whole in-flight window.
@@ -66,7 +66,7 @@ const MAX_CHUNKS_PER_TICK: f32 = 64.0;
 const MAX_UNACKNOWLEDGED_BATCHES: i32 = 10;
 
 #[derive(Debug)]
-pub(crate) struct ChunkFeedback {
+pub struct ChunkFeedback {
     /// `desiredChunksPerTick` (`h`): the client's requested pace, seeded at 9.
     desired: f32,
     /// `batchQuota` (`i`): fractional chunks banked toward the next batch.
@@ -109,7 +109,7 @@ impl ChunkFeedback {
     /// `window_batch` is accepted for call-site compatibility; vanilla seeds
     /// `desiredChunksPerTick` at 9.0 regardless of the view window — the
     /// client's first Chunk Batch Received sets the real pace.
-    pub(crate) fn new(_window_batch: usize) -> Self {
+    pub fn new(_window_batch: usize) -> Self {
         Self {
             desired: START_CHUNKS_PER_TICK,
             batch_quota: 0.0,
@@ -130,13 +130,13 @@ impl ChunkFeedback {
     /// own player, so it banks quota at its own ramp instead of the client's
     /// seeded pace; `max_unacked` (vanilla's `maxUnacknowledgedBatches = 10`)
     /// stays the only backpressure.
-    pub(crate) fn set_local(&mut self, local: bool) {
+    pub fn set_local(&mut self, local: bool) {
         self.local = Some(local);
     }
 
     /// Whether locality was latched yet — the send pass samples the peer address
     /// on the first pass and re-samples after a respawn rebuilds this state.
-    pub(crate) fn local_known(&self) -> bool {
+    pub fn local_known(&self) -> bool {
         self.local.is_some()
     }
 
@@ -153,38 +153,38 @@ impl ChunkFeedback {
     /// Vanilla `PlayerChunkSender` takes no view-size input: `pendingChunks`
     /// is bounded by the tracked set itself, so a window change only needs
     /// the pending reconcile the delivery pass already performs.
-    pub(crate) fn set_window(&mut self, _window_batch: usize) {}
+    pub fn set_window(&mut self, _window_batch: usize) {}
 
-    pub(crate) fn has_pending(&self) -> bool {
+    pub fn has_pending(&self) -> bool {
         !self.pending.is_empty()
     }
 
-    pub(crate) fn pending_contains(&self, chunk: (i32, i32)) -> bool {
+    pub fn pending_contains(&self, chunk: (i32, i32)) -> bool {
         self.pending.contains(&chunk)
     }
 
     /// `markChunkPendingToSend`: the chunk's data is final, queue it.
-    pub(crate) fn mark_pending(&mut self, chunk: (i32, i32)) {
+    pub fn mark_pending(&mut self, chunk: (i32, i32)) {
         self.pending.insert(chunk);
     }
 
     /// Drop pending entries that left the window or were delivered outside
     /// the sender (dimension switches, forced resends).
-    pub(crate) fn retain_pending(&mut self, keep: impl Fn((i32, i32)) -> bool) {
+    pub fn retain_pending(&mut self, keep: impl Fn((i32, i32)) -> bool) {
         self.pending.retain(|&c| keep(c));
     }
 
     /// A chunk went out under the settled-light gate.
-    pub(crate) fn mark_gated_sent(&mut self, chunk: (i32, i32)) {
+    pub fn mark_gated_sent(&mut self, chunk: (i32, i32)) {
         self.gated_sent.insert(chunk);
     }
 
-    pub(crate) fn gated_sent_contains(&self, chunk: (i32, i32)) -> bool {
+    pub fn gated_sent_contains(&self, chunk: (i32, i32)) -> bool {
         self.gated_sent.contains(&chunk)
     }
 
     /// Keep the gated-sent set inside the live window alongside `sent`.
-    pub(crate) fn retain_gated_sent(&mut self, keep: impl Fn((i32, i32)) -> bool) {
+    pub fn retain_gated_sent(&mut self, keep: impl Fn((i32, i32)) -> bool) {
         self.gated_sent.retain(|&c| keep(c));
     }
 
@@ -198,7 +198,7 @@ impl ChunkFeedback {
     /// result means no batch went out this tick: either the unacknowledged
     /// cap is reached, the quota has not reached one whole chunk, or nothing
     /// pending resolved.
-    pub(crate) fn select_batch<T>(
+    pub fn select_batch<T>(
         &mut self,
         center: (i32, i32),
         tick: u64,
@@ -256,11 +256,11 @@ impl ChunkFeedback {
     /// when `unacked` was already `<= 0` (clamping `unacked` at `0` so
     /// unsolicited `0x08` spam cannot build negative credit, arm `max_unacked`
     /// early, or defeat `ACK_TIMEOUT`).
-    pub(crate) fn acknowledge(&mut self, body: &[u8]) -> Result<bool, &'static str> {
-        if body.len() != 4 {
-            return Err("invalid chunk batch acknowledgement size");
-        }
-        let rate = f32::from_be_bytes(body.try_into().unwrap());
+    pub fn acknowledge(&mut self, body: &[u8]) -> Result<bool, &'static str> {
+        let bytes: [u8; 4] = body
+            .try_into()
+            .map_err(|_| "invalid chunk batch acknowledgement size")?;
+        let rate = f32::from_be_bytes(bytes);
         self.desired = if rate.is_nan() {
             MIN_CHUNKS_PER_TICK
         } else {
@@ -289,20 +289,20 @@ impl ChunkFeedback {
     /// The batch's Chunk Batch Finished went out; the send-side counters were
     /// already committed in `select_batch`, this only refreshes the
     /// progress clock the timeout watches.
-    pub(crate) fn sent_batch(&mut self, now: Instant, _chunks: usize) {
+    pub fn sent_batch(&mut self, now: Instant, _chunks: usize) {
         self.last_progress = now;
     }
 
     /// No send or acknowledgement progress for `ACK_TIMEOUT` while batches
     /// are outstanding.
-    pub(crate) fn timed_out(&self, now: Instant) -> bool {
+    pub fn timed_out(&self, now: Instant) -> bool {
         self.unacked > 0 && now.saturating_duration_since(self.last_progress) > ACK_TIMEOUT
     }
 }
 
 /// The gate and in-flight readings the fixtures assert on. Both restate state
 /// `select_batch` already decides, so they only exist for a test build.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 mod chunk_feedback_test_support {
     use super::*;
 
@@ -311,12 +311,12 @@ mod chunk_feedback_test_support {
         /// batch slot is in flight. Vanilla's `unacknowledgedBatches <
         /// maxUnacknowledgedBatches` check; `select_batch` takes that decision
         /// itself, so this spelling exists for the fixtures that assert the gate.
-        pub(crate) fn awaiting(&self) -> bool {
+        pub fn awaiting(&self) -> bool {
             self.unacked >= self.max_unacked
         }
 
         /// Batches sent whose Finished the client has not answered.
-        pub(crate) fn in_flight(&self) -> bool {
+        pub fn in_flight(&self) -> bool {
             self.unacked > 0
         }
     }

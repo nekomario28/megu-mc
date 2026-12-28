@@ -10,19 +10,12 @@
       "java_compat",
       "landing",
       "effects",
-      "minecart",
       "spawner",
       "stream_gen",
       "tick_workers",
-      "wasm_host_bridge",
-      "world_overlay",
-      "xp_orbs"
+      "wasm_host_bridge"
     ],
     [
-      "cached_lookup",
-      "tick_queue",
-      "flowing_fluid",
-      "scheduled_ticks",
       "landing_types"
     ],
     [
@@ -33,28 +26,19 @@
     ],
     [],
     [],
-    [
-      "generated_content"
-    ],
+    [],
     [],
     [],
     [
-      "async_chunk_delivery",
-      "chunk_ack",
       "connection_limits",
-      "ingress_guard",
-      "tick_stats",
       "chunkprof",
       "lockprof",
-      "log_filter",
       "loopprof",
-      "net_reactor",
       "tickprof"
     ]
   ],
   "explicit_generation_modules": [
-    "mineshaft",
-    "generated_content"
+    "mineshaft"
   ],
   "forbidden": [],
   "allowed_edges": [
@@ -77,14 +61,6 @@
     [
       "effects",
       "tickprof"
-    ],
-    [
-      "generated_content",
-      "nbt"
-    ],
-    [
-      "generated_content",
-      "worldgen"
     ],
     [
       "java_compat",
@@ -112,10 +88,6 @@
     ],
     [
       "main",
-      "async_chunk_delivery"
-    ],
-    [
-      "main",
       "block_overlay"
     ],
     [
@@ -124,15 +96,7 @@
     ],
     [
       "main",
-      "cached_lookup"
-    ],
-    [
-      "main",
       "chest_loot"
-    ],
-    [
-      "main",
-      "chunk_ack"
     ],
     [
       "main",
@@ -149,14 +113,6 @@
     [
       "main",
       "feature"
-    ],
-    [
-      "main",
-      "flowing_fluid"
-    ],
-    [
-      "main",
-      "generated_content"
     ],
     [
       "main",
@@ -180,10 +136,6 @@
     ],
     [
       "main",
-      "ingress_guard"
-    ],
-    [
-      "main",
       "java_compat"
     ],
     [
@@ -204,15 +156,7 @@
     ],
     [
       "main",
-      "log_filter"
-    ],
-    [
-      "main",
       "loopprof"
-    ],
-    [
-      "main",
-      "minecart"
     ],
     [
       "main",
@@ -232,10 +176,6 @@
     ],
     [
       "main",
-      "net_reactor"
-    ],
-    [
-      "main",
       "note_block"
     ],
     [
@@ -249,10 +189,6 @@
     [
       "main",
       "sound_facts"
-    ],
-    [
-      "main",
-      "scheduled_ticks"
     ],
     [
       "main",
@@ -273,14 +209,6 @@
     [
       "main",
       "structure_transform"
-    ],
-    [
-      "main",
-      "tick_queue"
-    ],
-    [
-      "main",
-      "tick_stats"
     ],
     [
       "main",
@@ -308,23 +236,11 @@
     ],
     [
       "main",
-      "world_overlay"
-    ],
-    [
-      "main",
       "world_rng"
     ],
     [
       "main",
       "worldgen"
-    ],
-    [
-      "main",
-      "xp_orbs"
-    ],
-    [
-      "scheduled_ticks",
-      "generation_math"
     ],
     [
       "spawner",
@@ -352,10 +268,6 @@
     ],
     [
       "wasm_host_bridge",
-      "worldgen"
-    ],
-    [
-      "world_overlay",
       "worldgen"
     ]
   ],

@@ -7,6 +7,8 @@ members = [
     "proto",
     "worldgen",
     "redstone",
+    "sim",
+    "server-net",
     "state-store",
     "server-files",
     "mod-offload",
@@ -114,6 +116,12 @@ opt-level = 2
 [profile.dev-iter.package.megu-redstone]
 opt-level = 2
 
+[profile.dev-iter.package.megu-sim]
+opt-level = 2
+
+[profile.dev-iter.package.megu-server-net]
+opt-level = 2
+
 [features]
 # Opt-in CI-only Java fixtures; tests hard-fail without native files.
 native-oracle = []
@@ -151,6 +159,8 @@ megu-command = { path = "command" }
 megu-proto = { path = "proto" }
 megu-worldgen = { path = "worldgen" }
 megu-redstone = { path = "redstone" }
+megu-sim = { path = "sim" }
+megu-server-net = { path = "server-net" }
 megu-server-files = { path = "server-files" }
 megu-state-store = { path = "state-store" }
 mod-offload = { path = "mod-offload", optional = true }
@@ -175,3 +185,5 @@ signal-hook = "0.4.4"
 # codecs. `client-app` does not depend on `megu`, so the edge stays acyclic.
 megu-client = { path = "client-app" }
 megu-worldgen = { path = "worldgen", features = ["test-support"] }
+megu-sim = { path = "sim", features = ["test-support"] }
+megu-server-net = { path = "server-net", features = ["test-support"] }

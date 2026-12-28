@@ -18,7 +18,7 @@ fn native_live_entity_ticks_match_empty_pending_loot_and_off_rail_cases(){
     let mut states=[State{pos:[0.5,200.5,0.5],velocity:[0.,0.,0.2],on_ground:false,in_water:false};3];
     states[2].pos=[4.5,202.5,0.5];states[2].velocity=[0.2,0.,0.];
     let mut rows=[0;3];
-    for line in include_str!("../tests/data/mineshaft_motion_1211.tsv").lines().skip(1){
+    for line in include_str!("../../tests/data/mineshaft_motion_1211.tsv").lines().skip(1){
         let fields:Vec<_>=line.split_whitespace().collect();
         assert_eq!(fields.len(),8);
         let case:usize=fields[0].parse().unwrap();let tick:usize=fields[1].parse().unwrap();

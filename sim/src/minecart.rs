@@ -2,16 +2,16 @@
 //! with their existing owners; this module only advances a supplied state.
 type Pos = (i32, i32, i32);
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct State {
+pub struct State {
     pub pos: [f64; 3],
     pub velocity: [f64; 3],
     pub on_ground: bool,
     pub in_water: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Shape { NorthSouth, EastWest, AscendingEast, AscendingWest, AscendingNorth, AscendingSouth, SouthEast, SouthWest, NorthWest, NorthEast }
+pub enum Shape { NorthSouth, EastWest, AscendingEast, AscendingWest, AscendingNorth, AscendingSouth, SouthEast, SouthWest, NorthWest, NorthEast }
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Rail { pub shape: Shape, pub powered: Option<bool> }
+pub struct Rail { pub shape: Shape, pub powered: Option<bool> }
 impl Shape {
     fn exits(self) -> [[i32;3];2] {
         use Shape::*;
@@ -24,7 +24,7 @@ impl Shape {
         }
     }
 }
-pub(crate) trait World {
+pub trait World {
     fn rail(&mut self, at: Pos) -> Option<Rail>;
     /// Collision-clipped displacement and the resulting on-ground flag.
     fn move_cart(&mut self, pos: [f64;3], delta: [f64;3]) -> ([f64;3], bool);
@@ -69,7 +69,7 @@ impl State {
         self.on_ground=ground;
     }
     /// `cou.applyNaturalSlowdown` uses a *float* comparator-derived coefficient.
-    pub(crate) fn tick(&mut self,w:&mut impl World,loot_pending:bool,signal:i32) {
+    pub fn tick(&mut self,w:&mut impl World,loot_pending:bool,signal:i32) {
         self.velocity[1]-=if self.in_water {0.005} else {0.04};
         let max=if self.in_water {0.2} else {0.4};
         let Some(((x,y,z),rail))=rail_at(w,self.pos) else {

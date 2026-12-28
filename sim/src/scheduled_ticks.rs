@@ -8,7 +8,7 @@ type Pos = (i32, i32, i32);
 type ChunkPos = (i32, i32);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ScheduledTick {
+pub struct ScheduledTick {
     pub pos: Pos,
     pub block: u32,
     pub due: i64,
@@ -60,13 +60,6 @@ fn bound_collect_scratch(v: &mut Vec<ChunkPos>) {
     if v.capacity() > keep {
         v.shrink_to(keep);
     }
-}
-
-/// Retained capacity of the shared `collect` container heap — test-only proof
-/// that the scratch buffer is reused (and bounded) across drains.
-#[cfg(all(test, megu_vanilla_data))]
-fn collect_scratch_capacity() -> usize {
-    COLLECT_CONTAINERS.with(|cell| cell.borrow().capacity())
 }
 
 // Java PriorityQueue's treatment of equal elements is observable when two
@@ -219,14 +212,14 @@ impl NextChunks {
     }
 }
 
-#[cfg(all(test, megu_vanilla_data))]
-mod tests {
+#[cfg(any(all(test, megu_vanilla_data), feature = "test-support"))]
+mod test_support_ext {
     use super::*;
 
     impl ScheduledTicks {
         /// Save lists follow the heap's iteration order. Native unpack discards
         /// the old sub-orders and inflates the saved delays at the load game time.
-        pub(crate) fn unpack_saved(self, now: i64) -> Self {
+        pub fn unpack_saved(self, now: i64) -> Self {
             let mut chunks: Vec<_> = self.chunks.into_iter().collect();
             chunks.sort_unstable_by_key(|(chunk, _)| *chunk);
             let mut loaded = Self::new();
@@ -244,7 +237,7 @@ mod tests {
 
         // Keep the native heap and fastutil table layout: reconstructing only the
         // set of entries can change the order of equal-priority chunk ticks.
-        pub(crate) fn encode(&self, out: &mut Vec<u8>) {
+        pub fn encode(&self, out: &mut Vec<u8>) {
             let mut chunks: Vec<_> = self
                 .chunks
                 .iter()
@@ -280,7 +273,7 @@ mod tests {
             }
         }
 
-        pub(crate) fn decode(input: &mut &[u8]) -> Result<Self, &'static str> {
+        pub fn decode(input: &mut &[u8]) -> Result<Self, &'static str> {
             fn take<const N: usize>(input: &mut &[u8]) -> Result<[u8; N], &'static str> {
                 let (value, rest) = input.split_at_checked(N).ok_or("truncated tick state")?;
                 *input = rest;
@@ -369,11 +362,20 @@ mod tests {
             Ok(result)
         }
     }
+}
+
+#[cfg(all(test, megu_vanilla_data))]
+mod tests {
+    use super::*;
+
+    fn collect_scratch_capacity() -> usize {
+        COLLECT_CONTAINERS.with(|cell| cell.borrow().capacity())
+    }
 
     #[test]
     fn native_collection_order_and_deduplication() {
         let mut cases = 0;
-        for row in include_str!("../tests/data/scheduled_tick_1211.tsv").lines() {
+        for row in include_str!("../../tests/data/scheduled_tick_1211.tsv").lines() {
             let f: Vec<_> = row.split('\t').collect();
             assert_eq!(f.len(), 6);
             let cold: HashSet<_> = f[2]
@@ -1451,7 +1453,7 @@ mod tests {
 }
 
 #[cfg(all(test, megu_vanilla_data))]
-pub(crate) mod delivery_fixture {
+pub mod delivery_fixture {
     use super::*;
 
     fn ticks(text: &str) -> impl Iterator<Item = ScheduledTick> + '_ {
@@ -1491,11 +1493,11 @@ pub(crate) mod delivery_fixture {
         }
     }
 
-    pub(crate) fn replay(
+    pub fn replay(
         with_reload: bool,
         mut reload: impl FnMut(i64, &mut ScheduledTicks, &mut ScheduledTicks),
     ) -> usize {
-        let fixture = include_str!("../tests/data/scheduled_tick_delivery_1211.tsv");
+        let fixture = include_str!("../../tests/data/scheduled_tick_delivery_1211.tsv");
         let mut cases = 0;
         for scenario in fixture.strip_prefix("case\t").unwrap().split("\ncase\t") {
             let (name, operations) = scenario.split_once('\n').unwrap();
@@ -1569,7 +1571,7 @@ struct ChunkTicks {
 }
 
 #[derive(Clone)]
-pub(crate) struct ScheduledTicks {
+pub struct ScheduledTicks {
     chunks: HashMap<ChunkPos, ChunkTicks>,
     waiting: HashSet<(Pos, u32)>,
     next: NextChunks,
@@ -1650,7 +1652,7 @@ fn peek_within(
 }
 
 impl ScheduledTicks {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             chunks: HashMap::new(),
             waiting: HashSet::new(),
@@ -1660,8 +1662,8 @@ impl ScheduledTicks {
 
     /// Test-only inspection of queued identities; the production scheduler
     /// exposes collections only when their eligible game tick is due.
-    #[cfg(all(test, megu_vanilla_data))]
-    pub(crate) fn has_pending_matching(
+    #[cfg(any(all(test, megu_vanilla_data), feature = "test-support"))]
+    pub fn has_pending_matching(
         &self,
         pred: impl Fn(&ScheduledTick) -> bool,
     ) -> bool {
@@ -1671,7 +1673,7 @@ impl ScheduledTicks {
     /// Generator queues represent zero-delay, normal-priority proto ticks.
     /// Native unpack starts each chunk at minus its own pending-list length;
     /// ordinary runtime schedules retain their separate nonnegative counter.
-    pub(crate) fn unpack_generated(&mut self, mut pending: Vec<(Pos, u32)>, now: i64) {
+    pub fn unpack_generated(&mut self, mut pending: Vec<(Pos, u32)>, now: i64) {
         // ProtoChunkTicks deduplicates before LevelChunkTicks uses the list
         // length to assign sub-orders.
         let mut seen = HashSet::new();
@@ -1696,7 +1698,7 @@ impl ScheduledTicks {
     }
 
 
-    pub(crate) fn schedule(&mut self, tick: ScheduledTick) -> bool {
+    pub fn schedule(&mut self, tick: ScheduledTick) -> bool {
         if !self.waiting.insert((tick.pos, tick.block)) {
             return false;
         }
@@ -1716,7 +1718,7 @@ impl ScheduledTicks {
     /// O(1) idle-tick check: `true` iff at least one chunk has a scheduled tick
     /// whose deadline is `<= now`. Lets `scheduled_block_tick_prelude` avoid
     /// cloning the entire queue when nothing is due.
-    pub(crate) fn has_any_due(&self, now: i64) -> bool {
+    pub fn has_any_due(&self, now: i64) -> bool {
         if self.next.len == 0 {
             return false;
         }
@@ -1742,7 +1744,7 @@ impl ScheduledTicks {
     /// itself) rather than re-derived, and each visited chunk's own pop order
     /// is its head sorted by `full_order` — the order a heap of that shape
     /// drains in.
-    pub(crate) fn peek_due<F>(&self, now: i64, limit: usize, mut eligible: F) -> Vec<ScheduledTick>
+    pub fn peek_due<F>(&self, now: i64, limit: usize, mut eligible: F) -> Vec<ScheduledTick>
     where
         F: FnMut((i32, i32)) -> bool,
     {
@@ -1843,7 +1845,7 @@ impl ScheduledTicks {
 
     /// Collects before running callbacks; newly scheduled ticks cannot join the
     /// current collection. Ineligible chunks keep their original deadlines.
-    pub(crate) fn collect(
+    pub fn collect(
         &mut self,
         now: i64,
         limit: usize,

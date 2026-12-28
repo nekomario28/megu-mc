@@ -10,9 +10,9 @@
 ///
 /// A larger cache makes a key that omits a mutable dependency stay wrong for longer,
 /// so every caller's key must carry its revisions.
-pub(crate) const CAPACITY: usize = 8;
+pub const CAPACITY: usize = 8;
 
-pub(crate) struct CachedLookup<K, V> {
+pub struct CachedLookup<K, V> {
     entries: Vec<(K, V)>,
 }
 
@@ -24,7 +24,7 @@ impl<K, V> Default for CachedLookup<K, V> {
 }
 
 impl<K: Eq, V: Copy> CachedLookup<K, V> {
-    pub(crate) fn get_or_compute(&mut self, key: K, compute: impl FnOnce() -> V) -> V {
+    pub fn get_or_compute(&mut self, key: K, compute: impl FnOnce() -> V) -> V {
         if let Some((_, value)) = self.entries.iter().find(|(k, _)| *k == key) {
             return *value;
         }

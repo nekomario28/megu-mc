@@ -38,7 +38,7 @@
 //! public listener.
 
 /// Vanilla's limit: a three-byte VarInt length prefix, so at most 2^21 - 1 bytes.
-pub(crate) const MAX_PLAY_FRAME: usize = 2 * 1024 * 1024 - 1;
+pub const MAX_PLAY_FRAME: usize = 2 * 1024 * 1024 - 1;
 
 /// Vanilla's world border limit; a position outside it is not reachable and is
 /// not accepted as a movement update.
@@ -46,10 +46,10 @@ const WORLD_BOUND: f64 = 30_000_000.0;
 
 /// Java 1.21.1 serverbound movement packets: 0x1a `move_player_pos` (x, y, z,
 /// flags) and 0x1b `move_player_pos_rot` (x, y, z, yaw, pitch, flags).
-pub(crate) const MOVE_POS: i64 = 0x1a;
-pub(crate) const MOVE_POS_ROT: i64 = 0x1b;
+pub const MOVE_POS: i64 = 0x1a;
+pub const MOVE_POS_ROT: i64 = 0x1b;
 
-pub(crate) fn valid_movement_frame(packet_id: i64, body: &[u8]) -> bool {
+pub fn valid_movement_frame(packet_id: i64, body: &[u8]) -> bool {
     if packet_id != MOVE_POS && packet_id != MOVE_POS_ROT {
         return true;
     }
@@ -88,19 +88,19 @@ pub(crate) fn valid_movement_frame(packet_id: i64, body: &[u8]) -> bool {
 /// Per-server-tick ceiling on processed movement packets (`0x1a`/`0x1b`) per
 /// connection. Generous enough for normal client catch-up bursts while stopping
 /// a single client from amplifying anti-cheat scans and tracker fanout.
-pub(crate) const MAX_MOVES_PER_TICK: u8 = 10;
+pub const MAX_MOVES_PER_TICK: u8 = 10;
 
-pub(crate) struct MovementFloodGuard {
+pub struct MovementFloodGuard {
     tick: u64,
     count: u8,
 }
 
 impl MovementFloodGuard {
-    pub(crate) const fn new() -> Self {
+    pub const fn new() -> Self {
         Self { tick: u64::MAX, count: 0 }
     }
 
-    pub(crate) fn allow_tick(&mut self, server_tick: u64) -> bool {
+    pub fn allow_tick(&mut self, server_tick: u64) -> bool {
         if self.tick != server_tick {
             self.tick = server_tick;
             self.count = 1;
@@ -114,7 +114,7 @@ impl MovementFloodGuard {
     }
 }
 
-pub(crate) fn movement_pose_changed(
+pub fn movement_pose_changed(
     before: (f64, f64, f64, f32, f32, bool),
     after: (f64, f64, f64, f32, f32, bool),
 ) -> bool {

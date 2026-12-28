@@ -45,7 +45,7 @@ struct TicketInner<R> {
 
 /// One in-flight build, shared by every requester that asked for the same key
 /// before it finished.
-pub(crate) struct Ticket<R>(Arc<TicketInner<R>>);
+pub struct Ticket<R>(Arc<TicketInner<R>>);
 
 impl<R> Clone for Ticket<R> {
     fn clone(&self) -> Self {
@@ -61,29 +61,13 @@ impl<R> Drop for Ticket<R> {
 }
 
 impl<R> Ticket<R> {
-    /// Block until the job resolves. `Some` is the built outcome shared by
-    /// every waiter on the ticket; `None` is a failed build — the caller runs
-    /// the same inline path it would have without a ticket. The connection
-    /// thread never blocks unboundedly ([`Self::wait_timeout`]); this form is
-    /// the fixture the resolution semantics are pinned with.
-    #[cfg(test)]
-    pub(crate) fn wait(&self) -> Option<Arc<R>> {
-        let mut outcome = self.0.outcome.lock_unpoison();
-        loop {
-            if let Some(done) = &*outcome {
-                return done.clone().ok();
-            }
-            outcome = self.0.ready.wait(outcome).unwrap_or_else(|e| e.into_inner());
-        }
-    }
-
     /// One bounded slice of the blocking wait: `Some(inner)` mirrors `wait`'s
     /// result once the job resolves, `None` when `dur` elapsed with it still
     /// running. The connection thread uses this to re-check its socket
     /// between slices — a peer that closed mid-batch must not stay parked
     /// behind a slow build (vanilla `channelInactive` removes the session
     /// immediately).
-    pub(crate) fn wait_timeout(&self, dur: std::time::Duration) -> Option<Option<Arc<R>>> {
+    pub fn wait_timeout(&self, dur: std::time::Duration) -> Option<Option<Arc<R>>> {
         let mut outcome = self.0.outcome.lock_unpoison();
         loop {
             if let Some(done) = &*outcome {
@@ -105,22 +89,33 @@ impl<R> Ticket<R> {
     /// result once the job resolves, `None` while it is still running. The
     /// chunk warm pass polls enqueued builds this way so a send never parks
     /// on a worker.
-    pub(crate) fn poll(&self) -> Option<Option<Arc<R>>> {
+    pub fn poll(&self) -> Option<Option<Arc<R>>> {
         self.0
             .outcome
             .lock_unpoison()
             .clone()
             .map(|done| done.ok())
     }
+}
 
-    /// The resolved outcome without blocking, for tests and counters.
-    /// `None` while the job is still running.
-    #[cfg(test)]
-    fn peek(&self) -> Option<Result<Arc<R>, ()>> {
-        self.0
-            .outcome
-            .lock_unpoison()
-            .clone()
+#[cfg(test)]
+mod ticket_test_ext {
+    use super::*;
+
+    impl<R> Ticket<R> {
+        pub fn wait(&self) -> Option<Arc<R>> {
+            let mut outcome = self.0.outcome.lock_unpoison();
+            loop {
+                if let Some(done) = &*outcome {
+                    return done.clone().ok();
+                }
+                outcome = self.0.ready.wait(outcome).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+
+        pub(super) fn peek(&self) -> Option<Result<Arc<R>, ()>> {
+            self.0.outcome.lock_unpoison().clone()
+        }
     }
 }
 
@@ -210,7 +205,7 @@ impl<K: Eq + Hash, J, R> Shared<K, J, R> {
 /// The bounded deduplicating build pool itself. Construct once globally; tests
 /// build their own with a stub `run` so the mechanics are checked without a
 /// real world.
-pub(crate) struct Pool<
+pub struct Pool<
     K: Eq + Hash + Copy + Send + 'static,
     J: Send + 'static,
     R: Send + Sync + 'static,
@@ -225,7 +220,7 @@ pub(crate) struct Pool<
 impl<K: Eq + Hash + Copy + Send + 'static, J: Send + 'static, R: Send + Sync + 'static>
     Pool<K, J, R>
 {
-    pub(crate) fn new(workers: usize, cap: usize, run: fn(J) -> Option<R>) -> Self {
+    pub fn new(workers: usize, cap: usize, run: fn(J) -> Option<R>) -> Self {
         Pool {
             shared: Arc::new(Shared {
                 state: Mutex::new(PoolState {
@@ -271,7 +266,7 @@ impl<K: Eq + Hash + Copy + Send + 'static, J: Send + 'static, R: Send + Sync + '
     /// Enqueue `job` for `key`, or return the live ticket a racing requester
     /// already holds. `None` when the in-flight map is full — the caller falls
     /// back to building inline exactly as before.
-    pub(crate) fn request(&self, key: K, job: J) -> Option<Ticket<R>> {
+    pub fn request(&self, key: K, job: J) -> Option<Ticket<R>> {
         if self.shared.stop.load(Ordering::Relaxed) || !self.ensure_spawned() {
             return None;
         }
@@ -307,7 +302,7 @@ impl<K: Eq + Hash + Copy + Send + 'static, J: Send + 'static, R: Send + Sync + '
     /// releases `J` immediately — including any nested `stream_gen::Ticket` —
     /// so downstream worldgen workers can cancel the column without waiting
     /// for a delivery worker to pop the queue.
-    pub(crate) fn prune_cancelled(&self) -> usize {
+    pub fn prune_cancelled(&self) -> usize {
         let mut dropped = Vec::new();
         {
             let mut st = self.shared.lock();
@@ -334,7 +329,7 @@ impl<K: Eq + Hash + Copy + Send + 'static, J: Send + 'static, R: Send + Sync + '
     /// Stop accepting work, resolve every queued job as failed so waiters take
     /// their inline path, and join the workers. Running jobs finish first —
     /// their outcome still publishes, only the queue behind them is drained.
-    pub(crate) fn shutdown(&self) {
+    pub fn shutdown(&self) {
         self.shared.stop.store(true, Ordering::Relaxed);
         {
             let mut st = self.shared.lock();
@@ -379,12 +374,12 @@ impl<K: Eq + Hash + Copy + Send + 'static, J: Send + 'static, R: Send + Sync + '
 /// Outstanding-job cap. A window's `next_batch` is ack-paced far below this;
 /// the cap exists for pathological request floods where declining is safer
 /// than queuing unbounded frame builds (~tens of KiB of state per job).
-pub(crate) const ASYNC_FRAME_CAP: usize = 2048;
+pub const ASYNC_FRAME_CAP: usize = 2048;
 
 /// Whether the asynchronous delivery lane is live. `MEGU_ASYNC_CHUNK_DELIVERY=0`
 /// restores the fully synchronous send loop for deterministic tests; async is
 /// the live-runtime default. Read per call so a test can flip the switch.
-pub(crate) fn enabled() -> bool {
+pub fn enabled() -> bool {
     std::env::var("MEGU_ASYNC_CHUNK_DELIVERY")
         .map(|v| v != "0")
         .unwrap_or(true)
@@ -395,7 +390,7 @@ pub(crate) fn enabled() -> bool {
 /// comparison stays serial); otherwise half the host's parallelism, clamped to
 /// a small range — frame builds are mostly lock-held work, so fanning out past
 /// a few workers buys contention, not throughput.
-pub(crate) fn worker_count() -> usize {
+pub fn worker_count() -> usize {
     for var in ["MEGU_ASYNC_CHUNK_JOBS", "MEGU_GEN_JOBS"] {
         if let Some(v) = std::env::var(var)
             .ok()
@@ -411,21 +406,21 @@ pub(crate) fn worker_count() -> usize {
 }
 
 /// Jobs the pool accepted.
-pub(crate) static ASYNC_FRAMES_REQUESTED: AtomicU64 = AtomicU64::new(0);
+pub static ASYNC_FRAMES_REQUESTED: AtomicU64 = AtomicU64::new(0);
 /// Worker builds that ran to completion (success or failure).
-pub(crate) static ASYNC_FRAMES_COMPLETED: AtomicU64 = AtomicU64::new(0);
+pub static ASYNC_FRAMES_COMPLETED: AtomicU64 = AtomicU64::new(0);
 /// Requests that joined an in-flight job instead of building twice — the
 /// cross-player dedup this pool exists for.
-pub(crate) static ASYNC_FRAMES_DEDUPED: AtomicU64 = AtomicU64::new(0);
+pub static ASYNC_FRAMES_DEDUPED: AtomicU64 = AtomicU64::new(0);
 /// Requests declined because the in-flight map was full.
-pub(crate) static ASYNC_FRAMES_FULL: AtomicU64 = AtomicU64::new(0);
+pub static ASYNC_FRAMES_FULL: AtomicU64 = AtomicU64::new(0);
 /// Queued jobs skipped before running because every waiter dropped its ticket.
-pub(crate) static ASYNC_FRAMES_CANCELLED: AtomicU64 = AtomicU64::new(0);
+pub static ASYNC_FRAMES_CANCELLED: AtomicU64 = AtomicU64::new(0);
 
 /// The profiling line, under `MEGU_ASYNC_CHUNK_PROF=1`, throttled to one per
 /// 64 completed builds so a join burst logs its own drain rate — the proof the
 /// async lane carried the build rather than the inline fallback.
-pub(crate) fn prof_note() {
+pub fn prof_note() {
     static ON: OnceLock<bool> = OnceLock::new();
     let on = *ON.get_or_init(|| std::env::var_os("MEGU_ASYNC_CHUNK_PROF").is_some());
     if !on {

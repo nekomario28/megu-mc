@@ -28,16 +28,16 @@ use std::hash::Hash;
 //   cheaply and intentionally do NOT reproduce vanilla tie-breaking.
 //   Neither is a substitute for the other.
 #[allow(unused_imports)]
-pub(crate) use megu_core::world_view::{VanillaScheduledTick, VanillaScheduledTickQueue};
+pub use megu_core::world_view::{VanillaScheduledTick, VanillaScheduledTickQueue};
 
 /// Four seconds, in ticks. Derived from the cadence rather than written as a
 /// literal so it stays four seconds if the cadence changes.
-pub(crate) const MAX_DELAY: usize = super::MAX_DELAY_TICKS;
+pub const MAX_DELAY: usize = super::MAX_DELAY_TICKS;
 
 /// A deadline queue for machines that should sleep until an event or scheduled
 /// update makes them due. The map is authoritative; superseded heap entries are
 /// lazy tombstones and are discarded when they reach the front or during compaction.
-pub(crate) struct DueMachineQueue<K: Eq + Hash + Ord + Copy> {
+pub struct DueMachineQueue<K: Eq + Hash + Ord + Copy> {
     deadlines: HashMap<K, u64>,
     due: BinaryHeap<Reverse<(u64, K)>>,
 }
@@ -51,7 +51,7 @@ impl<K: Eq + Hash + Ord + Copy> Default for DueMachineQueue<K> {
 impl<K: Eq + Hash + Ord + Copy> DueMachineQueue<K> {
     const COMPACTION_SLACK: usize = 64;
 
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             deadlines: HashMap::new(),
             due: BinaryHeap::new(),
@@ -59,7 +59,7 @@ impl<K: Eq + Hash + Ord + Copy> DueMachineQueue<K> {
     }
 
     /// Schedule a machine once, retaining the earliest requested deadline.
-    pub(crate) fn schedule_due(&mut self, key: K, due_tick: u64) {
+    pub fn schedule_due(&mut self, key: K, due_tick: u64) {
         if let Some(&current) = self.deadlines.get(&key) {
             if current <= due_tick {
                 return;
@@ -72,13 +72,13 @@ impl<K: Eq + Hash + Ord + Copy> DueMachineQueue<K> {
     }
 
     /// Make a machine due immediately after a mutation or other wake event.
-    pub(crate) fn wake(&mut self, key: K, now_tick: u64) {
+    pub fn wake(&mut self, key: K, now_tick: u64) {
         self.schedule_due(key, now_tick);
     }
 
     /// Cancel a machine's pending update. Heap removal is lazy and amortized;
     /// stale entries are bounded by periodic compaction.
-    pub(crate) fn remove(&mut self, key: K) {
+    pub fn remove(&mut self, key: K) {
         self.deadlines.remove(&key);
         if self.deadlines.is_empty() {
             // The compaction threshold bounds the number of tombstones here.
@@ -89,7 +89,7 @@ impl<K: Eq + Hash + Ord + Copy> DueMachineQueue<K> {
     }
 
     /// Append all due keys in `(due_tick, key)` order.
-    pub(crate) fn drain_due_into(&mut self, now_tick: u64, out: &mut Vec<K>) {
+    pub fn drain_due_into(&mut self, now_tick: u64, out: &mut Vec<K>) {
         if self
             .due
             .peek()
@@ -116,23 +116,23 @@ impl<K: Eq + Hash + Ord + Copy> DueMachineQueue<K> {
         }
     }
 
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.deadlines.clear();
         self.due.clear();
     }
 
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn len(&self) -> usize {
         self.deadlines.len()
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_empty(&self) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn is_empty(&self) -> bool {
         self.deadlines.is_empty()
     }
 
-    #[cfg(test)]
-    pub(crate) fn next_due_tick(&self) -> Option<u64> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn next_due_tick(&self) -> Option<u64> {
         match self.due.peek() {
             Some(Reverse((tick, key))) if self.deadlines.get(key).copied() == Some(*tick) => {
                 Some(*tick)
@@ -163,7 +163,7 @@ impl<K: Eq + Hash + Ord + Copy> DueMachineQueue<K> {
 /// `schedule` deduplicates: a cell already waiting keeps its earlier deadline, so
 /// repeated neighbour updates cannot push it further out. `requeue` is for the
 /// deliberate case where a cell that just ran wants to back off, and moves it.
-pub(crate) struct TickQueue {
+pub struct TickQueue {
     buckets: Vec<Vec<(i32, i32, i32)>>,
     /// Where a waiting cell sits, so it can be moved or removed without a scan.
     waiting: CoordMap<(i32, i32, i32), usize>,
@@ -171,7 +171,7 @@ pub(crate) struct TickQueue {
 }
 
 impl TickQueue {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             buckets: (0..MAX_DELAY).map(|_| Vec::new()).collect(),
             waiting: CoordMap::default(),
@@ -179,13 +179,13 @@ impl TickQueue {
         }
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.waiting.is_empty()
     }
     /// Test-only: nothing in the tick path needs the count, only whether the queue
     /// has anything to do.
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn len(&self) -> usize {
         self.waiting.len()
     }
 
@@ -200,7 +200,7 @@ impl TickQueue {
     }
 
     /// Queue `pos` if it is not already waiting. Returns whether it was added.
-    pub(crate) fn schedule(&mut self, pos: (i32, i32, i32), delay: usize) -> bool {
+    pub fn schedule(&mut self, pos: (i32, i32, i32), delay: usize) -> bool {
         if self.waiting.contains_key(&pos) {
             return false;
         }
@@ -212,7 +212,7 @@ impl TickQueue {
 
     /// Move `pos` to a new deadline, inserting it if it is not waiting. A cell
     /// that just did work and wants to back off uses this instead of `schedule`.
-    pub(crate) fn requeue(&mut self, pos: (i32, i32, i32), delay: usize) {
+    pub fn requeue(&mut self, pos: (i32, i32, i32), delay: usize) {
         if let Some(previous) = self.waiting.remove(&pos) {
             if let Some(i) = self.buckets[previous].iter().position(|&p| p == pos) {
                 self.buckets[previous].swap_remove(i);
@@ -228,7 +228,7 @@ impl TickQueue {
     /// must make a backed-off cell due promptly. It deliberately does not insert,
     /// because invalidation runs for every block change and would otherwise fill
     /// the queue with cells that are not registered with this system at all.
-    pub(crate) fn promote(&mut self, pos: (i32, i32, i32)) -> bool {
+    pub fn promote(&mut self, pos: (i32, i32, i32)) -> bool {
         if !self.waiting.contains_key(&pos) {
             return false;
         }
@@ -241,7 +241,7 @@ impl TickQueue {
     /// Used when a water/lava cell is removed (e.g. scooped with a bucket) so a
     /// stale backed-off deadline cannot suppress fresh scheduling when fluid
     /// flows back into the cell.
-    pub(crate) fn cancel(&mut self, pos: (i32, i32, i32)) {
+    pub fn cancel(&mut self, pos: (i32, i32, i32)) {
         if let Some(previous) = self.waiting.remove(&pos) {
             if let Some(i) = self.buckets[previous].iter().position(|&p| p == pos) {
                 self.buckets[previous].swap_remove(i);
@@ -251,7 +251,7 @@ impl TickQueue {
 
     /// Take the cells due this tick and advance. Cost is proportional to the
     /// number of due cells, and an empty bucket costs one swap of an empty Vec.
-    pub(crate) fn due(&mut self) -> Vec<(i32, i32, i32)> {
+    pub fn due(&mut self) -> Vec<(i32, i32, i32)> {
         let out = std::mem::take(&mut self.buckets[self.cursor]);
         for pos in &out {
             self.waiting.remove(pos);

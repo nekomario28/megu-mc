@@ -1,0 +1,13 @@
+[package]
+name = "megu-server-net"
+version = "0.1.0"
+edition = "2021"
+license = "LGPL-3.0-or-later"
+publish = false
+description = "Server networking, reactor, chunk pacing, admission guard, and structured log filtering for megu"
+
+[features]
+test-support = []
+
+[dependencies]
+megu-core = { path = "../core" }

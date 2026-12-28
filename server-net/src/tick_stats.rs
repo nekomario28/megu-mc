@@ -14,17 +14,17 @@ use std::time::{Duration, Instant};
 
 /// Ticks per report. 100 ticks is five seconds at 20 TPS: long enough that the
 /// line itself is not a per-tick cost, short enough to see a burst.
-pub(crate) const SAMPLE_TICKS: u32 = 100;
+pub const SAMPLE_TICKS: u32 = 100;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct TickReport {
-    pub(crate) observed_tps: f64,
-    pub(crate) mean_work_ms: f64,
-    pub(crate) max_work_ms: f64,
-    pub(crate) overruns: u32,
+pub struct TickReport {
+    pub observed_tps: f64,
+    pub mean_work_ms: f64,
+    pub max_work_ms: f64,
+    pub overruns: u32,
 }
 
-pub(crate) struct TickStats {
+pub struct TickStats {
     budget: Duration,
     window_start: Instant,
     count: u32,
@@ -34,7 +34,7 @@ pub(crate) struct TickStats {
 }
 
 impl TickStats {
-    pub(crate) fn new(now: Instant, budget: Duration) -> Self {
+    pub fn new(now: Instant, budget: Duration) -> Self {
         Self {
             budget,
             window_start: now,
@@ -46,7 +46,7 @@ impl TickStats {
     }
 
     /// Record one tick's work. Returns a report every `SAMPLE_TICKS` ticks.
-    pub(crate) fn record(&mut self, now: Instant, work: Duration) -> Option<TickReport> {
+    pub fn record(&mut self, now: Instant, work: Duration) -> Option<TickReport> {
         self.count += 1;
         self.work_total = self.work_total.saturating_add(work);
         self.work_max = self.work_max.max(work);

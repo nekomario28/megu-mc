@@ -31,6 +31,14 @@
       "package": "megu-redstone",
       "tier": "platform"
     },
+    "sim": {
+      "package": "megu-sim",
+      "tier": "platform"
+    },
+    "server-net": {
+      "package": "megu-server-net",
+      "tier": "platform"
+    },
     "client-kernel": {
       "package": "megu-kernel",
       "tier": "engine"

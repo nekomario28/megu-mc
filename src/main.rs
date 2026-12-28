@@ -12,17 +12,19 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Mutex, OnceLock, RwLock, RwLockReadGuard};
 use std::thread;
 use std::time::{Duration, Instant};
-mod async_chunk_delivery;
-mod cached_lookup;
-mod chunk_ack;
+pub(crate) use megu_server_net::async_chunk_delivery;
+pub(crate) use megu_sim::cached_lookup;
+pub(crate) use megu_server_net::chunk_ack;
 mod connection_limits;
 mod effects;
-mod net_reactor;
+pub(crate) use megu_server_net::net_reactor;
 #[cfg(feature = "java-compat")]
 mod java_compat;
 mod landing;
 mod landing_types;
-mod log_filter;
+pub(crate) use megu_server_net::log_filter;
+#[allow(unused_imports)]
+pub(crate) use megu_server_net::{megu_debug, megu_error, megu_info, megu_warn};
 #[cfg(all(test, megu_vanilla_data))]
 mod light_pack_tests;
 use cached_lookup::CachedLookup;
@@ -31,7 +33,7 @@ pub(crate) use megu_worldgen::block_registry;
 pub(crate) use megu_worldgen::feature;
 pub(crate) use megu_worldgen::generation_context;
 pub(crate) use megu_worldgen::generation_math;
-mod ingress_guard;
+pub(crate) use megu_server_net::ingress_guard;
 pub(crate) use megu_worldgen::json;
 pub(crate) use megu_worldgen::pack_source;
 use megu_worldgen::pack_source::{
@@ -45,9 +47,9 @@ use megu_worldgen::pack_source::{
     zip_u32, PackLocationPattern, PackMcmeta, MC_RE_MAX_REP, ZIP_MAX_ENTRY_BYTES,
 };
 mod stream_gen;
-mod tick_stats;
+pub(crate) use megu_server_net::tick_stats;
 mod tick_workers;
-mod world_overlay;
+pub(crate) use megu_sim::world_overlay;
 use world_overlay::{
     ChunkShardMap, DimChunkKey, MAP_SHARDS, ShardedChunks, chunk_shard_of, world,
 };
@@ -63,7 +65,7 @@ pub(crate) use megu_worldgen::worldgen;
 // in `drop_tick`'s pickup pass, and the movement half is live in
 // `xp_orb_motion_pass` below, which drives `XpOrbPool::motion_tick` over the live
 // block view every tick.
-mod xp_orbs;
+pub(crate) use megu_sim::xp_orbs;
 use megu_server_files::server_tui::*;
 include!("paletted.rs");
 include!("server_config.rs");
@@ -122,11 +124,15 @@ include!("live_mod_bridge.rs");
 // Which mod runtime owns a boot (`MEGU_MOD_RUNTIME`): spliced into the
 // composition root, which is the only place the two runtime arms are chosen.
 include!("mod_runtime_select.rs");
-// SERVER-DIRECTIONAL-SHADOW-GAMEPLAY: the pure solver shares one file with
-// `megu_server_files::directional_shadow`; splicing it in keeps it out of the
-// module-layer graph (a `mod` would be a new node) while the probe sites
-// below call its items unqualified like every other include.
-include!("../server-files/src/directional_shadow.rs");
+// SERVER-DIRECTIONAL-SHADOW-GAMEPLAY: reuse the canonical pure solver from
+// `megu_server_files::directional_shadow` directly instead of double-compiling
+// it via `include!()`.
+use megu_server_files::directional_shadow::{
+    effective_gameplay_light, sample_directional_shadow, shadow_allows_undead_burn,
+    shadow_crop_growth_multiplier, DirectionalShadowConfig, DynamicGameplayLight,
+};
+#[cfg(test)]
+use megu_server_files::directional_shadow::ShadowSample;
 #[cfg(test)]
 mod perf_opt_tests { use super::*; include!("perf_opt_tests.rs"); }
 
@@ -952,8 +958,6 @@ pub(crate) fn world_surface_dim(dim: DimId, x: i32, z: i32) -> i32 {
 }
 // Simulation cadence constants live in `megu_redstone::types` and are
 // re-exported through the redstone host shim.
-/// Four seconds in server ticks, derived so it stays four seconds.
-pub(crate) const MAX_DELAY_TICKS: usize = (4 * TICKS_PER_SECOND) as usize;
 /// Vanilla states every timing quantity in game ticks. Dividing by the ticks
 /// per server tick converts one to the other, so a duration or interval keeps
 /// the same real time at any cadence. Anything below one server tick collapses
@@ -38575,14 +38579,14 @@ mod explode_owner_tests;
 mod entity_encoding_tests;
 #[cfg(test)]
 mod fanout_tests;
-mod flowing_fluid;
+pub(crate) use megu_sim::flowing_fluid;
 #[cfg(test)]
 mod furnace_cache_tests;
-mod generated_content;
+pub(crate) use megu_sim::generated_content;
 pub(crate) use megu_worldgen::generation_payload;
 #[cfg(test)]
 mod merge_tests;
-mod minecart;
+pub(crate) use megu_sim::minecart;
 pub(crate) mod mineshaft {
     pub use megu_worldgen::mineshaft::*;
     #[cfg(all(test, megu_vanilla_data))]
@@ -38604,7 +38608,7 @@ mod persistence_tests;
 mod primitives_tests;
 #[cfg(all(test, megu_vanilla_data))]
 mod registry_tests;
-mod scheduled_ticks;
+pub(crate) use megu_sim::scheduled_ticks;
 mod spawner;
 pub(crate) use megu_worldgen::structure_placement;
 pub(crate) mod structure_template {
@@ -38618,7 +38622,7 @@ pub(crate) mod structure_template {
 pub(crate) use megu_worldgen::structure_transform;
 #[cfg(test)]
 mod test_support;
-mod tick_queue;
+pub(crate) use megu_sim::tick_queue;
 #[cfg(all(test, megu_vanilla_data))]
 mod tick_tests;
 #[cfg(test)]

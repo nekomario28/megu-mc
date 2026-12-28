@@ -1,14 +1,8 @@
 //! Typed NBT for generated non-block content and its save section. Runtime IDs
 //! are assigned by the entity owner; UUID, loot and mutable NBT survive restart.
-#[cfg(test)]
-use crate::nbt;
 use crate::nbt::{NbtString, Tag};
 use std::collections::BTreeMap;
-#[cfg(test)]
-use std::collections::HashSet;
 type Pos = (i32, i32, i32);
-#[cfg(test)]
-pub(crate) type SpiderFlag = (i32, i32, usize);
 fn compound(values: impl IntoIterator<Item = (&'static str, Tag)>) -> Tag {
     Tag::Compound(
         values
@@ -20,7 +14,7 @@ fn compound(values: impl IntoIterator<Item = (&'static str, Tag)>) -> Tag {
 fn string(s: &str) -> Tag {
     Tag::String(NbtString::text(s))
 }
-pub(crate) fn spawner_nbt_for(p: Pos, entity_id: &str) -> Tag {
+pub fn spawner_nbt_for(p: Pos, entity_id: &str) -> Tag {
     let entity_id = if entity_id.contains(':') {
         entity_id.to_owned()
     } else {
@@ -48,10 +42,10 @@ pub(crate) fn spawner_nbt_for(p: Pos, entity_id: &str) -> Tag {
         ),
     ])
 }
-pub(crate) fn spawner_nbt(p: Pos) -> Tag {
+pub fn spawner_nbt(p: Pos) -> Tag {
     spawner_nbt_for(p, "minecraft:cave_spider")
 }
-pub(crate) fn cart_loot_nbt(seed: i64) -> Tag {
+pub fn cart_loot_nbt(seed: i64) -> Tag {
     let mut values = vec![("LootTable", string("minecraft:chests/abandoned_mineshaft"))];
     // ContainerEntity writes a seed only when nonzero.
     if seed != 0 {
@@ -60,18 +54,19 @@ pub(crate) fn cart_loot_nbt(seed: i64) -> Tag {
     compound(values)
 }
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Cart {
+pub struct Cart {
     pub eid: i32,
     pub data: Tag,
 }
 impl Cart {
-    #[cfg(all(test, megu_vanilla_data))]
+    #[cfg(any(all(test, megu_vanilla_data), feature = "test-support"))]
     pub fn new(eid: i32, uuid: [u8; 16], p: Pos, seed: i64) -> Self {
         Self::new_in_dim(eid, uuid, p, seed, crate::worldgen::DimId::Overworld)
     }
     pub fn new_in_dim(eid: i32, uuid: [u8; 16], p: Pos, seed: i64, dim: crate::worldgen::DimId) -> Self {
-        let Tag::Compound(mut data) = cart_loot_nbt(seed) else {
-            unreachable!()
+        let mut data = match cart_loot_nbt(seed) {
+            Tag::Compound(fields) => fields,
+            _ => Default::default(),
         };
         for (k, v) in [
             ("id", string("minecraft:chest_minecart")),
@@ -111,7 +106,7 @@ impl Cart {
     /// portal crossing rewrites the field in place: the save section, the
     /// spawn/interest pass and `cart_tick` all read the answer back from here,
     /// and no side index has to be kept in step with it.
-    pub(crate) fn set_dim(&mut self, dim: crate::worldgen::DimId) {
+    pub fn set_dim(&mut self, dim: crate::worldgen::DimId) {
         if let Tag::Compound(fields) = &mut self.data {
             fields.insert(NbtString::text("MeguDimension"), string(dim.dimension_id()));
         }
@@ -217,7 +212,7 @@ impl Cart {
 /// The entity's own position is derived: a hanging entity hangs *in* the block its
 /// `Pos` names, so the block center is stored and the facing decides which face.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Frame {
+pub struct Frame {
     pub eid: i32,
     pub data: Tag,
 }
@@ -327,7 +322,7 @@ impl Frame {
     }
 }
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct Content {
+pub struct Content {
     pub spawners: BTreeMap<(crate::worldgen::DimId, Pos), Tag>,
     pub carts: Vec<Cart>,
     pub frames: Vec<Frame>,
@@ -336,8 +331,8 @@ fn is_id(tag: &Tag, expected: &str) -> bool {
     tag.get("id").and_then(Tag::string) == Some(&NbtString::text(expected))
 }
 
-#[cfg(test)]
-mod snapshot_support {
+#[cfg(any(test, feature = "test-support"))]
+mod frame_test_ext {
     use super::*;
 
     impl Frame {
@@ -366,9 +361,18 @@ mod snapshot_support {
             Ok(bytes)
         }
     }
+}
+
+#[cfg(test)]
+mod snapshot_support {
+    use super::*;
+    use crate::nbt;
+    use std::collections::HashSet;
+
+    pub type SpiderFlag = (i32, i32, usize);
 
     #[derive(Clone, Debug, Default, PartialEq)]
-    pub(crate) struct Snapshot {
+    pub struct Snapshot {
         pub content: Content,
         pub sources: HashSet<(i32, i32)>,
         pub spider_flags: HashSet<SpiderFlag>,
@@ -542,13 +546,14 @@ mod snapshot_support {
 mod tests {
     use super::snapshot_support::Snapshot;
     use super::*;
+    use crate::nbt;
     #[test]
     fn native_spawner_and_cart_loot_nbt_are_typed_and_lossless() {
         let (_, expected) =
-            nbt::read_named(include_bytes!("../tests/data/mineshaft_spawner_1211.nbt")).unwrap();
+            nbt::read_named(include_bytes!("../../tests/data/mineshaft_spawner_1211.nbt")).unwrap();
         assert_eq!(spawner_nbt((7, 24, -19)), expected);
         let (_, expected) = nbt::read_named(include_bytes!(
-            "../tests/data/mineshaft_chest_minecart_1211.nbt"
+            "../../tests/data/mineshaft_chest_minecart_1211.nbt"
         ))
         .unwrap();
         assert_eq!(cart_loot_nbt(-9223372036854775807), expected);
