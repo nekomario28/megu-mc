@@ -1775,8 +1775,6 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
     // needs registering here.
     {
         player_mechanism_sessions()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(
                 me.eid,
                 PlayerMechanismSession {

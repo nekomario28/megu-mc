@@ -1503,11 +1503,11 @@ mod block_entity_helpers {
             let store = std::mem::take(&mut *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()));
             let time = TICK_IDX.swap(0, Ordering::Relaxed);
             let players = std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner()));
-            let sessions = std::mem::take(&mut *player_mechanism_sessions().lock().unwrap_or_else(|e| e.into_inner()));
+            let sessions = std::mem::take(&mut *player_mechanism_sessions());
             let drops = std::mem::take(&mut *drops().lock().unwrap_or_else(|e| e.into_inner()));
             let rng = world_rng::saved_state();
             let cells = Vec::new();
-            let map_states = std::mem::take(&mut *live_map_states().lock().unwrap_or_else(|e| e.into_inner()));
+            let map_states = std::mem::take(&mut *live_map_states());
             Self {
                 store,
                 time,
@@ -1546,9 +1546,9 @@ mod block_entity_helpers {
             TICK_IDX.store(self.time, Ordering::Relaxed);
             *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.store);
             *clients().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.players);
-            *player_mechanism_sessions().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.sessions);
+            *player_mechanism_sessions() = std::mem::take(&mut self.sessions);
             *drops().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.drops);
-            *live_map_states().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.map_states);
+            *live_map_states() = std::mem::take(&mut self.map_states);
         }
     }
 
@@ -1571,7 +1571,7 @@ mod block_entity_helpers {
 
     fn attach_live_menu(c: &Client) {
         c.enter_play_wire(None, Default::default());
-        player_mechanism_sessions().lock().unwrap_or_else(|e| e.into_inner()).insert(
+        player_mechanism_sessions().insert(
             c.eid,
             PlayerMechanismSession {
                 xp_bar: (0, 0.0),
@@ -2145,7 +2145,7 @@ mod block_entity_helpers {
                     .map(|row| (row.eid, row.val))
                     .collect()
             };
-            let model = lk(xp_orb_model());
+            let model = xp_orb_model();
             matching
                 .into_iter()
                 .map(|(eid, val)| {
@@ -2321,7 +2321,7 @@ mod block_entity_helpers {
         // ---- cartography table ----
         let carto = (dim, x + 1, y, z);
         world.place(carto, "cartography_table");
-        live_map_states().lock().unwrap_or_else(|e| e.into_inner()).insert(
+        live_map_states().insert(
             7,
             MapState {
                 ..MapState::fresh(7, DimId::Overworld, 0, 0)
@@ -2352,7 +2352,7 @@ mod block_entity_helpers {
         let zoomed_id = comp_varint(&zoomed.2, WM_COMP_MAP_ID).unwrap();
         assert_ne!(zoomed_id, 7);
         assert_eq!(
-            live_map_states().lock().unwrap_or_else(|e| e.into_inner()).get(&zoomed_id).cloned(),
+            live_map_states().get(&zoomed_id).cloned(),
             Some(MapState {
                 scale: 1,
                 ..MapState::fresh(zoomed_id, DimId::Overworld, 0, 0)
@@ -2384,7 +2384,7 @@ mod block_entity_helpers {
         assert_eq!((locked.0, locked.1), (filled, 1));
         assert_eq!(comp_varint(&locked.2, WM_COMP_MAP_ID), Some(7));
         assert_eq!(
-            live_map_states().lock().unwrap_or_else(|e| e.into_inner()).get(&7).cloned(),
+            live_map_states().get(&7).cloned(),
             Some(MapState {
                 locked: true,
                 ..MapState::fresh(7, DimId::Overworld, 0, 0)

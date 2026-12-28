@@ -3578,8 +3578,6 @@ pub(crate) fn interact_world_block_entity(
             if let Some(spawned) = live_spawn_named(dim, &bee.entity_id, spawn_pos) {
                 let anger = 400 + world_rng::next_below(400) as i32;
                 execute_entity_extra_nbt()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
                     .entry(spawned.eid)
                     .or_default()
                     .insert(NbtString::text("AngerTime"), ExecTag::Int(anger));
@@ -4037,8 +4035,6 @@ fn live_bee_has_nectar(eid: i32) -> bool {
         _ => false,
     };
     let in_exec = execute_entity_extra_nbt()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .get(&eid)
         .and_then(|fields| fields.get(&NbtString::text("HasNectar")))
         .is_some_and(tag_truthy);
@@ -6870,8 +6866,6 @@ pub(crate) fn wbe_reconcile_change(
     }
     if let Some(slots) = removed_brewing_slots {
         brewing_sleep()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&key);
         for stack in slots {
             drop_live_stack_dim(

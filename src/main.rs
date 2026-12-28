@@ -76,6 +76,7 @@ include!("entity_fluid.rs");
 include!("entity_spatial.rs");
 include!("entity_push.rs");
 include!("entity_registry.rs");
+include!("world_runtime_store.rs");
 include!("entity_side_store.rs");
 include!("player_session_store.rs");
 include!("mob_ai.rs");
@@ -1085,10 +1086,6 @@ fn os_fill_random(buf: &mut [u8]) -> bool {
 static TICK: AtomicU64 = AtomicU64::new(0);
 static SPAWN_ATTEMPT: AtomicU64 = AtomicU64::new(0);
 static WORLD_TIME: AtomicU64 = AtomicU64::new(1000); // morning
-static BOLTS: OnceLock<Mutex<Vec<(i32, i32)>>> = OnceLock::new(); // (eid, ticks-left) transient lightning visuals
-fn bolts() -> &'static Mutex<Vec<(i32, i32)>> {
-    BOLTS.get_or_init(|| Mutex::new(Vec::new()))
-}
 static RAINING: AtomicU64 = AtomicU64::new(0); // ticks of rain remaining
 static THUNDERING: AtomicU64 = AtomicU64::new(0); // ticks of thunder (subset of rain)
 /// The Vanilla 1.21.1 weather cycle (`ServerLevel.advanceWeatherCycle`) as the
@@ -1471,10 +1468,6 @@ fn emit_plate_transition_sound(
 
 type ActiveTripwireSet = HashSet<(DimId, i32, i32, i32)>;
 
-fn active_tripwires() -> &'static Mutex<ActiveTripwireSet> {
-    static ACTIVE: OnceLock<Mutex<ActiveTripwireSet>> = OnceLock::new();
-    ACTIVE.get_or_init(|| Mutex::new(HashSet::new()))
-}
 
 /// Pressure plates and tripwire contact scan: gathers players (excluding
 /// spectators), mobs, and dropped items per cell, updates both boolean and
@@ -1540,9 +1533,7 @@ fn pressure_plate_tick() {
     }
     let reg = breg();
     let mut tripwire_wakes: Vec<(DimId, RsPos)> = Vec::new();
-    let mut tw_active = active_tripwires()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut tw_active = active_tripwires();
     for (&(dim, x, y, z), &occ) in spots.iter() {
         // A pressure plate or tripwire the server can power was placed by a player,
         // so it is in the overlay. Reading the overlay only keeps this loop off
@@ -1696,7 +1687,7 @@ fn environment_time_tick() {
                 .unwrap_or_else(|e| e.into_inner())
                 .furnace_count()
         };
-        let crops_len = { crops().lock().unwrap_or_else(|e| e.into_inner()).len() };
+        let crops_len = { crops().len() };
         let world_len = world().len();
         let inv_len = { inv_store().lock().unwrap_or_else(|e| e.into_inner()).len() };
         let clients_len = { clients().lock().unwrap_or_else(|e| e.into_inner()).len() };
@@ -1813,10 +1804,6 @@ fn weather_command_apply(mode: &str, duration: i32) {
 /// Lightning-rod positions, registered on the block write paths so
 /// `findLightningTargetAround` (a rod within 128 blocks takes the bolt) does not
 /// have to scan a 257³ box per strike.
-static LIGHTNING_RODS: OnceLock<Mutex<HashSet<DimBlockPos>>> = OnceLock::new();
-fn lightning_rods() -> &'static Mutex<HashSet<DimBlockPos>> {
-    LIGHTNING_RODS.get_or_init(|| Mutex::new(HashSet::new()))
-}
 
 /// Track one block write's lightning-rod identity change.
 fn note_lightning_rod_dim(dim: DimId, x: i32, y: i32, z: i32, old: u32, new: u32) {
@@ -1826,7 +1813,7 @@ fn note_lightning_rod_dim(dim: DimId, x: i32, y: i32, z: i32, old: u32, new: u32
     if was == is {
         return;
     }
-    let mut rods = lightning_rods().lock().unwrap_or_else(|e| e.into_inner());
+    let mut rods = lightning_rods();
     if is {
         rods.insert((dim, x, y, z));
     } else {
@@ -1840,7 +1827,7 @@ fn note_lightning_rod_dim(dim: DimId, x: i32, y: i32, z: i32, old: u32, new: u32
 /// block itself is one below it.
 fn find_lightning_rod(dim: DimId, x: i32, y: i32, z: i32) -> Option<(i32, i32, i32)> {
     let r = i64::from(megu_core::world_cycle::LIGHTNING_ROD_SEARCH_RADIUS);
-    let rods = lightning_rods().lock().unwrap_or_else(|e| e.into_inner());
+    let rods = lightning_rods();
     rods.iter()
         .filter(|&&(d, rx, ry, rz)| {
             d == dim
@@ -1967,8 +1954,6 @@ fn schedule_composter_ready(dim: DimId, x: i32, y: i32, z: i32, block: u32) {
 fn apply_lightning_bolt_strike(dim: DimId, x: f64, y: f64, z: f64) {
     let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
     bolts()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .push((eid, server_ticks(BOLT_LIFE_GT) as i32));
     broadcast(-1, |_c| (0x01, spawn_typed_pkt(eid, 64, x, y, z)));
     let ts = sound_pkt_named_src(
@@ -2086,8 +2071,6 @@ fn natural_lightning_strike(dim: DimId, x: i32, z: i32) {
     let (bx, by, bz) = rod.unwrap_or((x, y, z));
     let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
     bolts()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .push((eid, server_ticks(BOLT_LIFE_GT) as i32));
     broadcast(-1, |_c| {
         (0x01, spawn_typed_pkt(eid, 64, bx as f64 + 0.5, by as f64, bz as f64 + 0.5))
@@ -2505,7 +2488,7 @@ fn tick_environment_weather(_t: u64, __prof: bool, __t: &mut Option<std::time::I
     }
     // transient lightning bolts: despawn after ~0.5s
     {
-        let mut bs = bolts().lock().unwrap_or_else(|e| e.into_inner());
+        let mut bs = bolts();
         let mut i = 0;
         while i < bs.len() {
             bs[i].1 -= 1;
@@ -3083,7 +3066,7 @@ fn tick_environment_crops_and_autosave(
         let has_drops = !drops().lock().unwrap_or_else(|e| e.into_inner()).is_empty();
         let has_arrows = !arrows().lock().unwrap_or_else(|e| e.into_inner()).is_empty();
         let has_falling = !falling().lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-        let has_crops = !crops().lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        let has_crops = !crops().is_empty();
         if !env_clients.is_empty()
             || has_mobs
             || has_drops
@@ -3485,7 +3468,7 @@ fn shatter_decorated_pot_on_projectile_hit(dim: DimId, (x, y, z): BlockPos) -> b
 fn tick_environment_snowballs(region: &Region, env_clients: &[Arc<Client>]) {
     let mut pot_hits: Vec<(DimId, BlockPos)> = Vec::new();
     {
-        let mut sl2 = lk(snowballs());
+        let mut sl2 = snowballs();
         static FLIGHTS: OnceLock<Mutex<ProjectileFlights>> = OnceLock::new();
         let mut flights = ProjectileFlights::begin(&FLIGHTS);
         if sl2.is_empty() {
@@ -3746,7 +3729,7 @@ fn xp_orb_motion_pass(region: &Region) {
         if rows.is_empty() {
             return;
         }
-        let mut model = xp_orb_model().lock().unwrap_or_else(|e| e.into_inner());
+        let mut model = xp_orb_model();
         // One pool per dimension in row order: a pool sees one level's players and
         // one level's blocks, the way `ExperienceOrb.tick` does. The row index is
         // built once, so writing a moved orb back is a lookup rather than a scan
@@ -4695,10 +4678,6 @@ fn spawn_end_natural(tick: u64) {
 /// Chunks whose first-visit creature herd already ran, per dimension. Vanilla
 /// attaches the pass to chunk creation; the live server marks each chunk the
 /// pass has seen, so a re-entered chunk never spawns a second herd.
-fn spawned_creature_chunks() -> &'static Mutex<HashSet<DimChunkKey>> {
-    static DONE: OnceLock<Mutex<HashSet<DimChunkKey>>> = OnceLock::new();
-    DONE.get_or_init(|| Mutex::new(HashSet::new()))
-}
 
 /// The live `ChunkGenerationWorld` adapter for
 /// `spawn_mobs_for_chunk_generation`: surface placement against generated or
@@ -4826,8 +4805,6 @@ impl spawner::ChunkGenerationWorld for LiveChunkGenWorld {
 /// vanilla hangs `spawnOriginalMobs` on; returns whether the pass ran.
 fn live_chunkgen_visit(dim: DimId, cx: i32, cz: i32) -> bool {
     if !spawned_creature_chunks()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .insert((dim, cx, cz))
     {
         return false;
@@ -7492,10 +7469,6 @@ impl LiveMobProjectile {
     }
 }
 
-fn live_mob_projectiles() -> &'static Mutex<Vec<LiveMobProjectile>> {
-    static PROJECTILES: OnceLock<Mutex<Vec<LiveMobProjectile>>> = OnceLock::new();
-    PROJECTILES.get_or_init(Mutex::default)
-}
 
 fn live_mob_projectile_packets(projectile: LiveMobProjectile) -> Vec<(i64, Vec<u8>)> {
     let [x, y, z] = projectile.pos;
@@ -7746,19 +7719,13 @@ struct LiveDragonBreath {
     left: u16,
 }
 
-fn live_dragon_clouds() -> &'static Mutex<Vec<LiveDragonBreath>> {
-    static CLOUDS: OnceLock<Mutex<Vec<LiveDragonBreath>>> = OnceLock::new();
-    CLOUDS.get_or_init(Mutex::default)
-}
 
 fn live_dragon_breath(dim: DimId, pos: [f64; 3]) {
     // The impact also feeds the mod forge/breath surface: a registered
     // fire-breath cone evaluated at `pos` heats every forge in range.
     // No-op when no forge/breath profiles are armed (vanilla path intact).
     live_dragon_breath_mods(dim, pos);
-    let mut clouds = live_dragon_clouds()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut clouds = live_dragon_clouds();
     if clouds.len() < MOB_CAP {
         clouds.push(LiveDragonBreath {
             eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
@@ -7770,9 +7737,7 @@ fn live_dragon_breath(dim: DimId, pos: [f64; 3]) {
 }
 
 fn tick_live_mob_projectiles(reg: &crate::block_registry::BReg, players: &[LiveMobPlayer<'_>]) {
-    let mut projectiles = live_mob_projectiles()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut projectiles = std::mem::take(&mut *live_mob_projectiles());
     projectiles.retain_mut(|projectile| {
         let LiveMobProjectile { eid, dim, pos, .. } = *projectile;
         let family = match projectile.kind {
@@ -7883,10 +7848,12 @@ fn tick_live_mob_projectiles(reg: &crate::block_registry::BReg, players: &[LiveM
         broadcast_seen_destroy(eid);
         false
     });
-    drop(projectiles);
+    if !projectiles.is_empty() {
+        let mut live = live_mob_projectiles();
+        projectiles.append(&mut *live);
+        *live = projectiles;
+    }
     live_dragon_clouds()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .retain_mut(|cloud| {
             cloud.left -= 1;
             if cloud.left == 0 {
@@ -8333,9 +8300,7 @@ fn apply_live_mob_effects(
                     MobProjectileKind::SmallFireball => Some(1018),
                     _ => None,
                 };
-                let mut projectiles = live_mob_projectiles()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                let mut projectiles = live_mob_projectiles();
                 let launched = projectiles.len() < MOB_CAP;
                 if launched {
                     projectiles.push(LiveMobProjectile {
@@ -8624,10 +8589,6 @@ fn w1_live_mob_ai_for(etype: i64) -> W1LiveMobAi {
 
 /// Evoker fangs the live dispatch spawned: `(eid, ticks_left)`. Vanilla
 /// EvokerFangs lives ~22 ticks; the damage lands on the cast tick.
-fn w1_evoker_fangs() -> &'static Mutex<Vec<(i32, i32)>> {
-    static FANGS: OnceLock<Mutex<Vec<(i32, i32)>>> = OnceLock::new();
-    FANGS.get_or_init(Mutex::default)
-}
 
 /// Wool colors the live wololo wrote: mob eid -> dye index. Sheep colors are
 /// not instanced at spawn yet, so an unrecorded sheep still counts as a blue
@@ -8658,8 +8619,6 @@ fn block_name_is(state: u32, name: &str) -> bool {
 fn w1_evoker_fangs_tick() {
     let mut dead = Vec::new();
     w1_evoker_fangs()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .retain_mut(|(eid, left)| {
             *left -= 1;
             if *left <= 0 {
@@ -8678,10 +8637,6 @@ struct LiveEntityBossbar {
     viewers: HashSet<i32>,
 }
 
-fn live_entity_bossbars() -> &'static Mutex<EntityIntMap<LiveEntityBossbar>> {
-    static BARS: OnceLock<Mutex<EntityIntMap<LiveEntityBossbar>>> = OnceLock::new();
-    BARS.get_or_init(Mutex::default)
-}
 
 /// Vanilla `EndDragonFight` (`dxb`: PINK, PROGRESS, music + world fog) and
 /// `WitherBoss` (`ciu`: PURPLE, PROGRESS, darken screen) bossbar metadata.
@@ -8697,8 +8652,6 @@ fn entity_bossbar_spec(etype: i64) -> Option<(&'static str, u8, u8, u8, f64)> {
 
 fn retire_entity_bossbar(eid: i32) {
     let removed = live_entity_bossbars()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .remove(&eid);
     let Some(bar) = removed else {
         return;
@@ -8755,9 +8708,7 @@ fn sync_live_entity_bossbars(mobs_snap: &[Arc<Mob>], players: &[LiveMobPlayer<'_
 
     let mut sends: Vec<(i32, Vec<u8>)> = Vec::new();
     {
-        let mut bars = live_entity_bossbars()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut bars = live_entity_bossbars();
         // Remove bosses no longer alive.
         bars.retain(|eid, bar| {
             if active_bosses.contains_key(eid) {
@@ -9220,10 +9171,6 @@ struct W1VehiclePhys {
 /// Detector-rail cells a live minecart currently occupies: the `powered`
 /// property is written while a cart sits on the rail and cleared when the
 /// last cart leaves, so the cell emits 15 for exactly the occupied window.
-fn w1_detector_rails() -> &'static Mutex<HashSet<DimBlockPos>> {
-    static RAILS: OnceLock<Mutex<HashSet<DimBlockPos>>> = OnceLock::new();
-    RAILS.get_or_init(Mutex::default)
-}
 
 /// Write `powered` on a detector rail through the normal block-edit path so
 /// the change fans out to the live redstone pass like any other edit.
@@ -9534,9 +9481,7 @@ fn w1_vehicle_tick() {
     }
     if snap.is_empty() {
         let vacated: Vec<_> = {
-            let mut rails = w1_detector_rails()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut rails = w1_detector_rails();
             rails.drain().collect()
         };
         for key in vacated {
@@ -9949,20 +9894,26 @@ fn w1_vehicle_tick() {
         }
     }
     // Detector rails emit 15 exactly while a live cart stands on them.
-    let mut rails = w1_detector_rails()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    for key in &occupied_rails {
-        if rails.insert(*key) {
-            w1_detector_power(key.0, key.1, key.2, key.3, true);
+    let (newly_occupied, vacated) = {
+        let mut rails = w1_detector_rails();
+        let mut newly_occupied = Vec::new();
+        for key in &occupied_rails {
+            if rails.insert(*key) {
+                newly_occupied.push(*key);
+            }
         }
+        let vacated: Vec<_> = rails.difference(&occupied_rails).copied().collect();
+        for key in &vacated {
+            rails.remove(key);
+        }
+        (newly_occupied, vacated)
+    };
+    for key in newly_occupied {
+        w1_detector_power(key.0, key.1, key.2, key.3, true);
     }
-    let vacated: Vec<_> = rails.difference(&occupied_rails).copied().collect();
     for key in vacated {
-        rails.remove(&key);
         w1_detector_power(key.0, key.1, key.2, key.3, false);
     }
-    drop(rails);
     w1_tick_tnt_minecarts(&tnt_carts);
 }
 
@@ -10195,8 +10146,6 @@ fn w1_hostile_mob_tick(tick: W1HostileTick<'_, '_>) -> bool {
                             )
                         });
                         w1_evoker_fangs()
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
                             .push((eid, 22));
                     }
                     for player in players.iter().filter(|p| p.dim == dim) {
@@ -12416,8 +12365,6 @@ fn commit_live_mob_dimension(
                 age: 0,
             };
             live_mob_projectiles()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .push(projectile);
             if let Some((_, packet)) = live_mob_projectile_packets(projectile).first() {
                 broadcast_entity_spawn_to_dim(dim, eid, packet);
@@ -13689,10 +13636,6 @@ fn overworld_edits<S: std::hash::BuildHasher>(
     cz: i32,
 ) -> Option<&HashMap<u32, u32>> {
     w.get(&(DimId::Overworld, cx, cz))
-}
-static CROPS: Registry<DimBlockPos, u8> = OnceLock::new();
-fn crops() -> &'static LockedMap<DimBlockPos, u8> {
-    CROPS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 /// Chest-minecart spawn packet; the tracker owns visibility, not mob AI.
 fn spawn_generated_cart(cart: &generated_content::Cart) -> Vec<u8> {
@@ -20171,20 +20114,12 @@ fn retire_block_entity_dim(dim: DimId, x: i32, y: i32, z: i32, old: u32, new: u3
     // Retire per-block-position auxiliary state tables on block identity change
     // so broken/overwritten/pushed blocks never leave ghost state behind.
     live_incubations()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .remove(&(dim, pos));
     sculk_sensor_frequencies()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .remove(&dbp);
     w1_detector_rails()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .remove(&dbp);
     hopper_marks()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .remove(&(dim, pos));
     // The halves this container was part of, read from the state it still had
     // as a block: the pair lives in the block state, so the *old* state is the
@@ -20337,8 +20272,6 @@ fn retire_block_entity_dim(dim: DimId, x: i32, y: i32, z: i32, old: u32, new: u3
     }
     if !(4278..=4285).contains(&new) {
         crops()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&dbp);
     }
 }
@@ -20801,7 +20734,7 @@ fn register_overworld_scheduled(x: i32, y: i32, z: i32, st: u32, native_fluid_co
     // cell", so the scheduler asks it instead of repeating a state range: a
     // regenerated table then cannot leave a scheduled liquid with no ticker.
     let fluid = fluid_from_block(st);
-    let mut wtr = waters().lock().unwrap_or_else(|e| e.into_inner());
+    let mut wtr = waters();
     if fluid.is_some_and(|f| f.kind == flowing_fluid::Kind::Water) {
         if wtr.len() < DIM_SCHEDULED_CAP || wtr.contains(&(x, y, z)) {
             wtr.insert((x, y, z));
@@ -20820,7 +20753,7 @@ fn register_overworld_scheduled(x: i32, y: i32, z: i32, st: u32, native_fluid_co
             .cancel((x, y, z));
     }
     drop(wtr);
-    let mut lv = lavas().lock().unwrap_or_else(|e| e.into_inner());
+    let mut lv = lavas();
     if fluid.is_some_and(|f| f.kind == flowing_fluid::Kind::Lava) {
         if lv.len() < DIM_SCHEDULED_CAP || lv.contains(&(x, y, z)) {
             lv.insert((x, y, z));
@@ -20857,14 +20790,6 @@ fn register_overworld_scheduled(x: i32, y: i32, z: i32, st: u32, native_fluid_co
 // ---------------------------------------------------------------------------
 
 fn dim_hoppers() -> &'static Mutex<HashSet<DimBlockPos>> {
-    static SET: OnceLock<Mutex<HashSet<DimBlockPos>>> = OnceLock::new();
-    SET.get_or_init(|| Mutex::new(HashSet::new()))
-}
-fn dim_waters() -> &'static Mutex<HashSet<DimBlockPos>> {
-    static SET: OnceLock<Mutex<HashSet<DimBlockPos>>> = OnceLock::new();
-    SET.get_or_init(|| Mutex::new(HashSet::new()))
-}
-fn dim_lavas() -> &'static Mutex<HashSet<DimBlockPos>> {
     static SET: OnceLock<Mutex<HashSet<DimBlockPos>>> = OnceLock::new();
     SET.get_or_init(|| Mutex::new(HashSet::new()))
 }
@@ -21013,7 +20938,7 @@ fn register_dim_scheduled(
         // Same single answer as the Overworld scheduler: the fluid identity
         // comes from `fluid_from_block`, not from a repeated state range.
         let fluid = fluid_from_block(st);
-        let mut wtr = dim_waters().lock().unwrap_or_else(|e| e.into_inner());
+        let mut wtr = dim_waters();
         if fluid.is_some_and(|f| f.kind == flowing_fluid::Kind::Water) {
             if wtr.len() < DIM_SCHEDULED_CAP || wtr.contains(&(dim, x, y, z)) {
                 wtr.insert((dim, x, y, z));
@@ -21033,7 +20958,7 @@ fn register_dim_scheduled(
     }
     {
         let fluid = fluid_from_block(st);
-        let mut lv = dim_lavas().lock().unwrap_or_else(|e| e.into_inner());
+        let mut lv = dim_lavas();
         if fluid.is_some_and(|f| f.kind == flowing_fluid::Kind::Lava) {
             if lv.len() < DIM_SCHEDULED_CAP || lv.contains(&(dim, x, y, z)) {
                 lv.insert((dim, x, y, z));
@@ -21142,26 +21067,18 @@ fn unregister_fluid_cell(
         flowing_fluid::Kind::Water => {
             if dim == DimId::Overworld {
                 waters()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
                     .remove(&(x, y, z));
             } else {
                 dim_waters()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
                     .remove(&(dim, x, y, z));
             }
         }
         flowing_fluid::Kind::Lava => {
             if dim == DimId::Overworld {
                 lavas()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
                     .remove(&(x, y, z));
             } else {
                 dim_lavas()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
                     .remove(&(dim, x, y, z));
             }
         }
@@ -22296,10 +22213,6 @@ fn sculk_vibration_wool_occluded(
 /// nesting under `live_redstone()`.
 const MAX_SCULK_SENSOR_FREQUENCIES: usize = 4096;
 
-fn sculk_sensor_frequencies() -> &'static Mutex<HashMap<DimBlockPos, u8>> {
-    static FREQS: OnceLock<Mutex<HashMap<DimBlockPos, u8>>> = OnceLock::new();
-    FREQS.get_or_init(Mutex::default)
-}
 
 /// Dispatch a game-event vibration (e.g. `block_place`, frequency 13) to every
 /// inactive `sculk_sensor` (within 8 blocks) and `calibrated_sculk_sensor`
@@ -22385,9 +22298,7 @@ fn dispatch_sculk_sensor_vibration(dim: DimId, origin: (f64, f64, f64), event: &
         let after = block_at_dim(dim, sx, sy, sz);
         if after != before {
             if reg.get_prop(after, "sculk_sensor_phase").as_deref() == Some("active") {
-                let mut freqs = sculk_sensor_frequencies()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                let mut freqs = sculk_sensor_frequencies();
                 if freqs.len() >= MAX_SCULK_SENSOR_FREQUENCIES
                     && !freqs.contains_key(&(dim, sx, sy, sz))
                 {
@@ -24964,14 +24875,6 @@ fn fire_dispenser_dim(dim: DimId, dx: i32, dy: i32, dz: i32, st: u32) {
     live_dispense_dim(dim, dx, dy, dz);
 }
 
-static WATERS: OnceLock<Mutex<std::collections::HashSet<(i32, i32, i32)>>> = OnceLock::new();
-fn waters() -> &'static Mutex<std::collections::HashSet<(i32, i32, i32)>> {
-    WATERS.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
-}
-static LAVAS: OnceLock<Mutex<std::collections::HashSet<(i32, i32, i32)>>> = OnceLock::new();
-fn lavas() -> &'static Mutex<std::collections::HashSet<(i32, i32, i32)>> {
-    LAVAS.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
-}
 
 thread_local! { static UPD_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) } }
 thread_local! { static UPD_DEFER: std::cell::RefCell<Vec<(DimId, i32, i32, i32)>> = const { std::cell::RefCell::new(Vec::new()) } }
@@ -26699,7 +26602,7 @@ fn gc_backoff() {
     // The census is taken one index at a time: the retain below runs under the
     // backoff guard, and an index guard held with it would be a fourth store.
     let wtr = {
-        let index = waters().lock().unwrap_or_else(|e| e.into_inner());
+        let index = waters();
         index.iter().copied().collect::<std::collections::HashSet<_>>()
     };
     let hh = {
@@ -27473,8 +27376,6 @@ fn block_light_sections_dim(dim: DimId, cx: i32, cz: i32, gen: &GenSources) -> V
     // It is still taken first and released before the world lock, so the lock order holds.
     let lava: Vec<(i32, i32, i32)> = if dim == DimId::Overworld {
         lavas()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .copied()
             .collect()
@@ -35765,9 +35666,7 @@ mod mod_menu_open_wire_tests {
     fn a_declared_mod_menu_reaches_the_player_as_one_custom_payload() {
         let _guard = world_guard();
         let saved_sessions = std::mem::take(
-            &mut *player_mechanism_sessions()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()),
+            &mut *player_mechanism_sessions(),
         );
         declared_mod_menus()
             .lock()
@@ -35776,9 +35675,7 @@ mod mod_menu_open_wire_tests {
 
         let (client, mut receiver) = effect_tests::client_pair_with_eid(8_123_459);
         {
-            let mut sessions = player_mechanism_sessions()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut sessions = player_mechanism_sessions();
             let _ = sessions.insert(
                 client.eid,
                 PlayerMechanismSession {
@@ -35814,9 +35711,7 @@ mod mod_menu_open_wire_tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        *player_mechanism_sessions()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = saved_sessions;
+        *player_mechanism_sessions() = saved_sessions;
     }
 }
 
@@ -39456,7 +39351,7 @@ mod xp_orb_motion_tests {
         let _guard = world_guard();
         let old_xps = std::mem::take(&mut *xps().lock().unwrap_or_else(|e| e.into_inner()));
         let old_model =
-            std::mem::take(&mut *xp_orb_model().lock().unwrap_or_else(|e| e.into_inner()));
+            std::mem::take(&mut *xp_orb_model());
         let (old_hot, old_warm) = test_region();
         // The first orb's chunk is hot; the second one is a chunk away and cold.
         set_test_region(HashSet::from([(0, 0)]), HashSet::new());
@@ -39481,7 +39376,7 @@ mod xp_orb_motion_tests {
             .map(|row| (row.eid, row.y))
             .collect();
         *xps().lock().unwrap_or_else(|e| e.into_inner()) = old_xps;
-        *xp_orb_model().lock().unwrap_or_else(|e| e.into_inner()) = old_model;
+        *xp_orb_model() = old_model;
         set_test_region(old_hot, old_warm);
         let hot = ys.iter().find(|(eid, _)| *eid == 91_001).map(|(_, y)| *y);
         let cold = ys.iter().find(|(eid, _)| *eid == 91_002).map(|(_, y)| *y);
@@ -45085,13 +44980,13 @@ mod mega_w2_tests {
         let dim = DimId::Overworld;
         let dbp: DimBlockPos = (dim, 19_880, 90, 19_880);
         let pos = (19_880, 90, 19_880);
-        sculk_sensor_frequencies().lock().unwrap_or_else(|e| e.into_inner()).insert(dbp, 7);
-        w1_detector_rails().lock().unwrap_or_else(|e| e.into_inner()).insert(dbp);
+        sculk_sensor_frequencies().insert(dbp, 7);
+        w1_detector_rails().insert(dbp);
         let stone = name_to_state("stone").expect("stone state");
         let air = name_to_state("air").expect("air state");
         retire_block_entity_dim(dim, pos.0, pos.1, pos.2, stone, air);
-        assert!(!sculk_sensor_frequencies().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&dbp));
-        assert!(!w1_detector_rails().lock().unwrap_or_else(|e| e.into_inner()).contains(&dbp));
+        assert!(!sculk_sensor_frequencies().contains_key(&dbp));
+        assert!(!w1_detector_rails().contains(&dbp));
     }
 
     #[test]
@@ -48524,8 +48419,6 @@ mod w10_root_parity_main_tests {
         };
         let heard = || {
             sculk_sensor_frequencies()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .get(&(dim, bx, by, bz))
                 .copied()
         };
@@ -48618,7 +48511,7 @@ mod wave49_phase7_parity_tests {
         set_block_dim(dim, bx + 1, by, bz - 1, air);
         *clients().lock().unwrap_or_else(|e| e.into_inner()) = old_clients;
         *live_redstone().lock().unwrap_or_else(|e| e.into_inner()) = old_rs;
-        active_tripwires().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        active_tripwires().clear();
 
         assert_eq!(hw_att.as_deref(), Some("true"), "west hook must attach");
         assert_eq!(he_att.as_deref(), Some("true"), "east hook must attach");

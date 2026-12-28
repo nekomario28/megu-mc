@@ -2465,7 +2465,7 @@ fn run_effect_command_parity(args: &[&str], me: Option<&Arc<Client>>) -> String 
                         effect_set_particles_hidden(*eid, effect, hide);
                         if Some(effect) == name_to_effect("minecraft:absorption") {
                             let grant = 4.0 * (amp.saturating_add(1) as f32);
-                            let mut abs = lk(mob_absorption_amounts());
+                            let mut abs = mob_absorption_amounts();
                             let entry = abs.entry(*eid).or_insert(0.0);
                             if grant > *entry {
                                 *entry = grant;
@@ -2586,7 +2586,7 @@ fn run_effect_command_parity(args: &[&str], me: Option<&Arc<Client>>) -> String 
                 }
                 for id in gone {
                     if Some(id) == name_to_effect("minecraft:absorption") {
-                        lk(mob_absorption_amounts()).remove(eid);
+                        mob_absorption_amounts().remove(eid);
                     }
                     if Some(id) == name_to_effect("minecraft:health_boost") {
                         let mob_opt = mobs()
@@ -3861,7 +3861,7 @@ fn run_experience_command(args: &[&str], source: Option<&Arc<Client>>) -> String
         let [player] = targets.as_slice() else {
             return "Expected one player".into();
         };
-        let sessions = player_mechanism_sessions().lock().unwrap_or_else(|e| e.into_inner());
+        let sessions = player_mechanism_sessions();
         let Some(session) = sessions.get(&player.eid) else {
             return "Player experience is unavailable".into();
         };
@@ -3915,8 +3915,6 @@ fn run_experience_command(args: &[&str], source: Option<&Arc<Client>>) -> String
     let mut first_target_name = String::new();
     for c in targets {
         let old_level = player_mechanism_sessions()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .get(&c.eid)
             .map_or(0, |s| s.xp_bar.0);
         let result = send_player_xp(&c, |xp| {
@@ -3945,8 +3943,6 @@ fn run_experience_command(args: &[&str], source: Option<&Arc<Client>>) -> String
             changed += 1;
             if *action == "add" {
                 let new_level = player_mechanism_sessions()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
                     .get(&c.eid)
                     .map_or(old_level, |s| s.xp_bar.0);
                 maybe_play_player_levelup_sound(&c, old_level, new_level);
@@ -14211,12 +14207,12 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     broadcast_seen_destroy(eid);
                     killed += 1;
                 } else if let Some(eid) = t.strip_prefix("f:").and_then(|e| e.parse::<i32>().ok()) {
-                    fireworks().lock().unwrap_or_else(|e| e.into_inner()).retain(|x| x.eid != eid);
+                    fireworks().retain(|x| x.eid != eid);
                     broadcast_seen_destroy(eid);
                     clear_entity_dim(eid);
                     killed += 1;
                 } else if let Some(eid) = t.strip_prefix("s:").and_then(|e| e.parse::<i32>().ok()) {
-                    snowballs().lock().unwrap_or_else(|e| e.into_inner()).retain(|x| x.eid != eid);
+                    snowballs().retain(|x| x.eid != eid);
                     broadcast_seen_destroy(eid);
                     clear_entity_dim(eid);
                     killed += 1;
@@ -14225,17 +14221,17 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     broadcast_seen_destroy(eid);
                     killed += 1;
                 } else if let Some(eid) = t.strip_prefix("c:").and_then(|e| e.parse::<i32>().ok()) {
-                    live_potion_clouds().lock().unwrap_or_else(|e| e.into_inner()).retain(|x| x.eid != eid);
+                    live_potion_clouds().retain(|x| x.eid != eid);
                     broadcast_seen_destroy(eid);
                     clear_entity_dim(eid);
                     killed += 1;
                 } else if let Some(eid) = t.strip_prefix("o:").and_then(|e| e.parse::<i32>().ok()) {
-                    live_potion_projectiles().lock().unwrap_or_else(|e| e.into_inner()).retain(|x| x.eid != eid);
+                    live_potion_projectiles().retain(|x| x.eid != eid);
                     broadcast_seen_destroy(eid);
                     clear_entity_dim(eid);
                     killed += 1;
                 } else if let Some(eid) = t.strip_prefix("l:").and_then(|e| e.parse::<i32>().ok()) {
-                    live_mob_projectiles().lock().unwrap_or_else(|e| e.into_inner()).retain(|x| x.eid != eid);
+                    live_mob_projectiles().retain(|x| x.eid != eid);
                     broadcast_seen_destroy(eid);
                     clear_entity_dim(eid);
                     killed += 1;
@@ -14806,7 +14802,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     val: total_val,
                     age,
                 });
-                xp_orb_model().lock().unwrap_or_else(|e| e.into_inner()).insert(
+                xp_orb_model().insert(
                     eid,
                     xp_orbs::XpOrb::from_saved(
                         eid,
@@ -14952,8 +14948,6 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     age: 0,
                 };
                 live_potion_projectiles()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
                     .push(projectile);
                 set_entity_dim(eid, dim);
                 broadcast_simple_entity_spawn(dim, eid, "potion", [x, y, z], vel, 0);
@@ -15030,8 +15024,6 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     age: 0,
                 };
                 live_mob_projectiles()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
                     .push(projectile);
                 for (pid, packet) in live_mob_projectile_packets(projectile) {
                     if pid == 0x01 {
@@ -15889,8 +15881,6 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                             unified_block_entities().lock().unwrap_or_else(|e| e.into_inner())
                                 .with_brewing_stand_mut((dim, bx, by, bz), |e| e.menu.slots[dst_slot as usize] = val);
                             brewing_sleep()
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
                                 .remove(&(dim, bx, by, bz));
                             update_brewing_bottles((dim, bx, by, bz));
                         } else if breg().is_some_and(|reg| {
@@ -15995,8 +15985,6 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                             unified_block_entities().lock().unwrap_or_else(|e| e.into_inner())
                                 .with_brewing_stand_mut((dim, bx, by, bz), |e| e.menu.slots[slot as usize] = val);
                             brewing_sleep()
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
                                 .remove(&(dim, bx, by, bz));
                             update_brewing_bottles((dim, bx, by, bz));
                             wake_comparator_output_signal(dim, (bx, by, bz));
@@ -16747,7 +16735,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
 fn remove_non_mob_entity_by_eid(eid: i32) -> bool {
     let mut hit = false;
     {
-        let mut fw = fireworks().lock().unwrap_or_else(|e| e.into_inner());
+        let mut fw = fireworks();
         let before = fw.len();
         fw.retain(|x| x.eid != eid);
         hit |= fw.len() != before;
@@ -16796,7 +16784,7 @@ fn remove_non_mob_entity_by_eid(eid: i32) -> bool {
 
 fn sweep_remaining_non_mob_entities() -> i32 {
     let gone: Vec<i32> = {
-        let mut fw = fireworks().lock().unwrap_or_else(|e| e.into_inner());
+        let mut fw = fireworks();
         let ids: Vec<i32> = fw.iter().map(|x| x.eid).collect();
         fw.clear();
         ids
@@ -19967,8 +19955,6 @@ mod issue225_parity_tests {
             .unwrap_or_else(|e| e.into_inner())
             .push(client.clone());
         player_mechanism_sessions()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(
                 client.eid,
                 PlayerMechanismSession {
@@ -20003,8 +19989,6 @@ mod issue225_parity_tests {
         assert_eq!(xp_needed_for_next_level(30), 112);
 
         player_mechanism_sessions()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&client.eid);
         c225_remove_client(&client);
     }

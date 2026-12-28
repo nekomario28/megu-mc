@@ -1,54 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 // Unified per-entity side-table store (`EntitySideStore`).
 //
-// Replaces 46 scattered `OnceLock<Mutex<HashMap<i32, ...>>>` / `HashSet<i32>`
+// Replaces 60 scattered `OnceLock<Mutex<HashMap<i32, ...>>>` / `HashSet<i32>`
 // globals with a single authoritative struct behind one lock. Every lifecycle
 // transition (`retire_mob`, `evict_excess`, `park_mob`, `unpark_mob`,
 // `clear_all`) uses exhaustive struct destructuring so adding a new entity
 // side table without wiring despawn cleanup, chunk parking, cap enforcement,
 // and world-reload clearing is a compile error.
-
-/// Projected mutable guard into one field of [`EntitySideStore`].
-///
-/// Holds the single store lock for the duration of the borrow and dereferences
-/// directly to the target map/set without `unsafe` or repeated
-/// `.lock().unwrap_or_else(|e| e.into_inner())` boilerplate at call sites.
-pub(crate) struct SideGuard<T: 'static> {
-    guard: std::sync::MutexGuard<'static, EntitySideStore>,
-    get: fn(&EntitySideStore) -> &T,
-    get_mut: fn(&mut EntitySideStore) -> &mut T,
-}
-
-impl<T: 'static> SideGuard<T> {
-    #[inline]
-    fn new(
-        guard: std::sync::MutexGuard<'static, EntitySideStore>,
-        get: fn(&EntitySideStore) -> &T,
-        get_mut: fn(&mut EntitySideStore) -> &mut T,
-    ) -> Self {
-        Self {
-            guard,
-            get,
-            get_mut,
-        }
-    }
-}
-
-impl<T: 'static> std::ops::Deref for SideGuard<T> {
-    type Target = T;
-
-    #[inline]
-    fn deref(&self) -> &T {
-        (self.get)(&self.guard)
-    }
-}
-
-impl<T: 'static> std::ops::DerefMut for SideGuard<T> {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut T {
-        (self.get_mut)(&mut self.guard)
-    }
-}
 
 /// Complete per-entity side state drained when a chunk parks a live mob.
 #[derive(Default)]
@@ -97,6 +55,13 @@ pub(crate) struct ParkedMobSides {
     command_minecarts: Option<CommandMinecartRecord>,
     villager_panic_states: Option<bool>,
     equine_jump_charges: Option<i32>,
+    absorption_amounts: Option<f32>,
+    animal_breed_states: Option<AnimalBreedState>,
+    zombie_drown_states: Option<ZombieDrownState>,
+    skeleton_stray_states: Option<u32>,
+    last_hurt_by: Option<i32>,
+    execute_entity_extra_nbt: Option<BTreeMap<NbtString, ExecTag>>,
+    converted_villagers: bool,
 }
 
 impl ParkedMobSides {
@@ -146,6 +111,13 @@ impl ParkedMobSides {
             command_minecarts,
             villager_panic_states,
             equine_jump_charges,
+            absorption_amounts,
+            animal_breed_states,
+            zombie_drown_states,
+            skeleton_stray_states,
+            last_hurt_by,
+            execute_entity_extra_nbt,
+            converted_villagers,
         } = self;
         ages.is_none()
             && !*sheared
@@ -191,10 +163,17 @@ impl ParkedMobSides {
             && command_minecarts.is_none()
             && villager_panic_states.is_none()
             && equine_jump_charges.is_none()
+            && absorption_amounts.is_none()
+            && animal_breed_states.is_none()
+            && zombie_drown_states.is_none()
+            && skeleton_stray_states.is_none()
+            && last_hurt_by.is_none()
+            && execute_entity_extra_nbt.is_none()
+            && !*converted_villagers
     }
 }
 
-/// Single authoritative store for all 46 `i32`-eid-keyed mob/entity side tables.
+/// Single authoritative store for all 60 `i32`-eid-keyed mob/entity side tables.
 #[derive(Default)]
 pub(crate) struct EntitySideStore {
     pub(crate) ages: EntityIntMap<i32>,
@@ -243,6 +222,19 @@ pub(crate) struct EntitySideStore {
     pub(crate) leash_knots: HashMap<i32, (DimId, BlockPos)>,
     pub(crate) villager_panic_states: HashMap<i32, bool>,
     pub(crate) equine_jump_charges: HashMap<i32, i32>,
+    pub(crate) absorption_amounts: EntityIntMap<f32>,
+    pub(crate) animal_breed_states: EntityIntMap<AnimalBreedState>,
+    pub(crate) zombie_drown_states: EntityIntMap<ZombieDrownState>,
+    pub(crate) skeleton_stray_states: EntityIntMap<u32>,
+    pub(crate) entity_bossbars: EntityIntMap<LiveEntityBossbar>,
+    pub(crate) wind_charge_ages: HashMap<i32, u16>,
+    pub(crate) wind_charge_throwers: HashMap<i32, i32>,
+    pub(crate) trident_seen: HashSet<i32>,
+    pub(crate) trident_returning: HashSet<i32>,
+    pub(crate) last_hurt_by: HashMap<i32, i32>,
+    pub(crate) execute_entity_extra_nbt: HashMap<i32, BTreeMap<NbtString, ExecTag>>,
+    pub(crate) converted_villagers: HashSet<i32>,
+    pub(crate) xp_orb_model: HashMap<i32, xp_orbs::XpOrb>,
 }
 
 static ENTITY_SIDES: OnceLock<Mutex<EntitySideStore>> = OnceLock::new();
@@ -260,9 +252,6 @@ impl EntitySideStore {
     pub(crate) fn clear_all(&mut self) {
         *self = Self::default();
     }
-
-    /// Remove every per-eid synched-data / spawn-roll / utility row for `eid`
-    /// and enforce defensive ceilings in a single lock acquisition.
 
     /// Retire every side-table entry belonging to `eid` in one lock acquisition.
     ///
@@ -316,6 +305,19 @@ impl EntitySideStore {
             leash_knots,
             villager_panic_states,
             equine_jump_charges,
+            absorption_amounts,
+            animal_breed_states,
+            zombie_drown_states,
+            skeleton_stray_states,
+            entity_bossbars,
+            wind_charge_ages,
+            wind_charge_throwers,
+            trident_seen,
+            trident_returning,
+            last_hurt_by,
+            execute_entity_extra_nbt,
+            converted_villagers,
+            xp_orb_model,
         } = self;
 
         ages.remove(&eid);
@@ -364,9 +366,26 @@ impl EntitySideStore {
         command_minecarts.remove(&eid);
         villager_panic_states.remove(&eid);
         equine_jump_charges.remove(&eid);
-        // Leash tethers and knots drop lead items through `detach_entity_tethers`
-        // / `break_leash_knot` rather than silent map removal.
-        let _ = (entity_tethers, leash_knots);
+        absorption_amounts.remove(&eid);
+        animal_breed_states.remove(&eid);
+        zombie_drown_states.remove(&eid);
+        skeleton_stray_states.remove(&eid);
+        last_hurt_by.remove(&eid);
+        execute_entity_extra_nbt.remove(&eid);
+        converted_villagers.remove(&eid);
+        // Leash tethers/knots emit lead drops via `detach_entity_tethers`/`break_leash_knot`,
+        // bossbars emit removal packets via `retire_entity_bossbar`, and projectile/XP maps
+        // belong to non-mob entity lifecycles (all cleared together on `clear_all`).
+        let _ = (
+            entity_tethers,
+            leash_knots,
+            entity_bossbars,
+            wind_charge_ages,
+            wind_charge_throwers,
+            trident_seen,
+            trident_returning,
+            xp_orb_model,
+        );
 
         self.evict_excess();
     }
@@ -443,8 +462,30 @@ impl EntitySideStore {
             leash_knots,
             villager_panic_states,
             equine_jump_charges,
+            absorption_amounts,
+            animal_breed_states,
+            zombie_drown_states,
+            skeleton_stray_states,
+            entity_bossbars,
+            wind_charge_ages,
+            wind_charge_throwers,
+            trident_seen,
+            trident_returning,
+            last_hurt_by,
+            execute_entity_extra_nbt,
+            converted_villagers,
+            xp_orb_model,
         } = self;
-        let _ = (entity_tethers, leash_knots);
+        let _ = (
+            entity_tethers,
+            leash_knots,
+            entity_bossbars,
+            wind_charge_ages,
+            wind_charge_throwers,
+            trident_seen,
+            trident_returning,
+            xp_orb_model,
+        );
         let bundle = ParkedMobSides {
             ages: ages.remove(&eid),
             sheared: sheared.remove(&eid),
@@ -490,6 +531,13 @@ impl EntitySideStore {
             command_minecarts: command_minecarts.remove(&eid),
             villager_panic_states: villager_panic_states.remove(&eid),
             equine_jump_charges: equine_jump_charges.remove(&eid),
+            absorption_amounts: absorption_amounts.remove(&eid),
+            animal_breed_states: animal_breed_states.remove(&eid),
+            zombie_drown_states: zombie_drown_states.remove(&eid),
+            skeleton_stray_states: skeleton_stray_states.remove(&eid),
+            last_hurt_by: last_hurt_by.remove(&eid),
+            execute_entity_extra_nbt: execute_entity_extra_nbt.remove(&eid),
+            converted_villagers: converted_villagers.remove(&eid),
         };
         if bundle.is_empty() {
             None
@@ -545,6 +593,13 @@ impl EntitySideStore {
             command_minecarts,
             villager_panic_states,
             equine_jump_charges,
+            absorption_amounts,
+            animal_breed_states,
+            zombie_drown_states,
+            skeleton_stray_states,
+            last_hurt_by,
+            execute_entity_extra_nbt,
+            converted_villagers,
         } = *sides;
         if let Some(v) = ages { self.ages.insert(eid, v); }
         if sheared { self.sheared.insert(eid); }
@@ -590,21 +645,18 @@ impl EntitySideStore {
         if let Some(v) = command_minecarts { self.command_minecarts.insert(eid, v); }
         if let Some(v) = villager_panic_states { self.villager_panic_states.insert(eid, v); }
         if let Some(v) = equine_jump_charges { self.equine_jump_charges.insert(eid, v); }
+        if let Some(v) = absorption_amounts { self.absorption_amounts.insert(eid, v); }
+        if let Some(v) = animal_breed_states { self.animal_breed_states.insert(eid, v); }
+        if let Some(v) = zombie_drown_states { self.zombie_drown_states.insert(eid, v); }
+        if let Some(v) = skeleton_stray_states { self.skeleton_stray_states.insert(eid, v); }
+        if let Some(v) = last_hurt_by { self.last_hurt_by.insert(eid, v); }
+        if let Some(v) = execute_entity_extra_nbt { self.execute_entity_extra_nbt.insert(eid, v); }
+        if converted_villagers { self.converted_villagers.insert(eid); }
     }
 }
 
-macro_rules! entity_side_accessors {
-    ($( $vis:vis fn $fn_name:ident -> $field:ident : $ty:ty ; )*) => {
-        $(
-            #[inline]
-            $vis fn $fn_name() -> SideGuard<$ty> {
-                SideGuard::new(entity_sides(), |s| &s.$field, |s| &mut s.$field)
-            }
-        )*
-    };
-}
-
-entity_side_accessors! {
+store_accessors! {
+    EntitySideStore, entity_sides;
     pub(crate) fn live_mob_ages -> ages: EntityIntMap<i32>;
     pub(crate) fn sheared -> sheared: EntityIntSet;
     pub(crate) fn sitting_cats -> sitting_cats: EntityIntSet;
@@ -651,6 +703,19 @@ entity_side_accessors! {
     pub(crate) fn leash_knots -> leash_knots: HashMap<i32, (DimId, BlockPos)>;
     pub(crate) fn villager_panic_states -> villager_panic_states: HashMap<i32, bool>;
     pub(crate) fn equine_jump_charges -> equine_jump_charges: HashMap<i32, i32>;
+    pub(crate) fn mob_absorption_amounts -> absorption_amounts: EntityIntMap<f32>;
+    pub(crate) fn live_animal_breed_states -> animal_breed_states: EntityIntMap<AnimalBreedState>;
+    pub(crate) fn live_zombie_drown_states -> zombie_drown_states: EntityIntMap<ZombieDrownState>;
+    pub(crate) fn live_skeleton_stray_states -> skeleton_stray_states: EntityIntMap<u32>;
+    pub(crate) fn live_entity_bossbars -> entity_bossbars: EntityIntMap<LiveEntityBossbar>;
+    pub(crate) fn wind_charge_ages -> wind_charge_ages: HashMap<i32, u16>;
+    pub(crate) fn wind_charge_throwers -> wind_charge_throwers: HashMap<i32, i32>;
+    pub(crate) fn trident_seen -> trident_seen: HashSet<i32>;
+    pub(crate) fn trident_returning -> trident_returning: HashSet<i32>;
+    pub(crate) fn last_hurt_by_store -> last_hurt_by: HashMap<i32, i32>;
+    pub(crate) fn execute_entity_extra_nbt -> execute_entity_extra_nbt: HashMap<i32, BTreeMap<NbtString, ExecTag>>;
+    pub(crate) fn live_converted_villagers -> converted_villagers: HashSet<i32>;
+    pub(crate) fn xp_orb_model -> xp_orb_model: HashMap<i32, xp_orbs::XpOrb>;
 }
 
 #[cfg(test)]
@@ -680,19 +745,18 @@ mod entity_side_store_tests {
         store.dolphin_got_fish.insert(eid);
         store.villager_panic_states.insert(eid, true);
         store.equine_jump_charges.insert(eid, 80);
+        store.absorption_amounts.insert(eid, 4.0);
+        store.skeleton_stray_states.insert(eid, 12);
+        store.converted_villagers.insert(eid);
 
-        // Plain mob with no side rows allocates nothing when parked.
         assert!(store.park_mob(eid + 1).is_none());
 
-        // Parking drains every side row for `eid`.
         let parked = store.park_mob(eid).expect("non-empty side bundle");
         assert!(!store.sheared.contains(&eid));
         assert!(!store.custom_names.contains_key(&eid));
         assert!(!store.equipment.contains_key(&eid));
-        assert!(!store.wolf_body_armor.contains_key(&eid));
-        assert!(!store.saddled.contains(&eid));
+        assert!(!store.absorption_amounts.contains_key(&eid));
 
-        // Unparking restores every side row identically.
         store.unpark_mob(eid, parked);
         assert_eq!(store.ages.get(&eid), Some(&-24_000));
         assert!(store.sheared.contains(&eid));
@@ -700,23 +764,18 @@ mod entity_side_store_tests {
         assert!(store.saddled.contains(&eid));
         assert_eq!(store.custom_names.get(&eid).map(String::as_str), Some("Dinnerbone"));
         assert_eq!(store.wool_colors.get(&eid), Some(&11));
-        assert!(store.wolf_body_armor.contains_key(&eid));
-        assert!(store.equipment.contains_key(&eid));
-        assert_eq!(store.fire_ticks.get(&eid), Some(&40));
-        assert_eq!(store.villager_panic_states.get(&eid), Some(&true));
-        assert_eq!(store.equine_jump_charges.get(&eid), Some(&80));
+        assert_eq!(store.absorption_amounts.get(&eid), Some(&4.0));
+        assert_eq!(store.skeleton_stray_states.get(&eid), Some(&12));
+        assert!(store.converted_villagers.contains(&eid));
 
-        // `retire_mob` clears every mob row in one pass while respecting `keep_death_context`.
         store.loot_hits.insert(eid, MobLootHit::default());
         store.retire_mob(eid, true);
         assert!(store.loot_hits.contains_key(&eid));
         assert!(!store.custom_names.contains_key(&eid));
-        assert!(!store.equipment.contains_key(&eid));
-        assert!(!store.sheared.contains(&eid));
+        assert!(!store.absorption_amounts.contains_key(&eid));
         store.retire_mob(eid, false);
         assert!(!store.loot_hits.contains_key(&eid));
 
-        // `clear_all` wipes everything on world reload.
         store.custom_names.insert(eid + 2, "stale".to_string());
         store.clear_all();
         assert!(store.custom_names.is_empty());

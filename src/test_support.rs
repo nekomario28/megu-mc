@@ -310,7 +310,7 @@ pub(crate) struct WorldStateSnapshot {
     generated_leaves: Vec<crate::worldgen::GeneratedTick>,
     generation_effects: crate::worldgen::GenerationEffectsIsolationSnapshot,
     gen_seq: u64,
-    crops: std::collections::HashMap<crate::DimBlockPos, u8>,
+    world_runtime: crate::WorldRuntimeStore,
     next_eid: i32,
     world_time: u64,
     rng: u64,
@@ -381,7 +381,7 @@ impl WorldStateSnapshot {
         let generated_leaves = crate::worldgen::take_generated_leaf_ticks();
         let generation_effects = crate::worldgen::take_generation_effects_for_isolation();
         let gen_seq = crate::worldgen::generation_seq();
-        let crops = std::mem::take(&mut *crate::crops().lock().unwrap_or_else(|e| e.into_inner()));
+        let world_runtime = std::mem::take(&mut *crate::world_runtime());
         let next_eid = crate::NEXT_EID.load(Ordering::SeqCst);
         let world_time = crate::WORLD_TIME.swap(0, Ordering::Relaxed);
         let rng = crate::world_rng::saved_state();
@@ -402,7 +402,7 @@ impl WorldStateSnapshot {
             generated_leaves,
             generation_effects,
             gen_seq,
-            crops,
+            world_runtime,
             next_eid,
             world_time,
             rng,
@@ -481,7 +481,7 @@ impl std::ops::Drop for WorldStateSnapshot {
         *crate::generated_content()
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.generated_content);
-        *crate::crops().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.crops);
+        *crate::world_runtime() = std::mem::take(&mut self.world_runtime);
         crate::NEXT_EID.store(self.next_eid, Ordering::SeqCst);
         crate::WORLD_TIME.store(self.world_time, Ordering::Relaxed);
         crate::world_rng::restore(self.rng);

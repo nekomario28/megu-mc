@@ -29,15 +29,9 @@ fn cmd_anchor() -> u8 {
 /// Side-table recording `victim_eid -> last_attacker_eid` for
 /// `LivingEntity#getLastHurtByMob` (`execute on attacker`).
 const MAX_LAST_HURT_BY: usize = 4096;
-static LAST_HURT_BY: OnceLock<Mutex<HashMap<i32, i32>>> = OnceLock::new();
-fn last_hurt_by_store() -> &'static Mutex<HashMap<i32, i32>> {
-    LAST_HURT_BY.get_or_init(|| Mutex::new(HashMap::new()))
-}
 
 fn execute_last_attacker(victim_eid: i32) -> Option<i32> {
     last_hurt_by_store()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .get(&victim_eid)
         .copied()
 }
@@ -46,9 +40,7 @@ pub(crate) fn execute_note_last_attacker(victim_eid: i32, attacker_eid: i32) {
     if victim_eid == attacker_eid || attacker_eid < 0 {
         return;
     }
-    let mut map = last_hurt_by_store()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut map = last_hurt_by_store();
     if map.len() >= MAX_LAST_HURT_BY && !map.contains_key(&victim_eid) {
         map.clear();
     }
@@ -57,8 +49,6 @@ pub(crate) fn execute_note_last_attacker(victim_eid: i32, attacker_eid: i32) {
 
 pub(crate) fn execute_clear_last_attacker(victim_eid: i32) {
     last_hurt_by_store()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .remove(&victim_eid);
 }
 
@@ -144,8 +134,6 @@ fn execute_loot_context(
                 *mob.fire_ticks.lock().unwrap_or_else(|e| e.into_inner()) > 0;
             ctx.this_is_baby = is_baby(mob.eid);
             if let Some(ExecTag::String(name)) = execute_entity_extra_nbt()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .get(&mob.eid)
                 .and_then(|m| m.get(&NbtString::text("CustomName")))
             {
@@ -385,9 +373,7 @@ impl ExecuteEntity {
                 }
             };
             let bytes = {
-                let extra = execute_entity_extra_nbt()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                let extra = execute_entity_extra_nbt();
                 extra
                     .get(&eid)
                     .and_then(|fields| fields.get(&NbtString::text("Owner")))
@@ -563,8 +549,6 @@ fn execute_entities() -> Vec<ExecuteEntity> {
         })
         .collect();
     let sb_raw: Vec<_> = snowballs()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .iter()
         .map(|s| {
             (
@@ -580,8 +564,6 @@ fn execute_entities() -> Vec<ExecuteEntity> {
         })
         .collect();
     let fw_raw: Vec<_> = fireworks()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .iter()
         .map(|f| (f.eid, [f.x, f.y, f.z], f.owner))
         .collect();
@@ -630,8 +612,6 @@ fn execute_entities() -> Vec<ExecuteEntity> {
     );
     entities.extend(
         live_potion_clouds()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .map(|c| ExecuteEntity::Other {
                 id: c.eid,
@@ -643,8 +623,6 @@ fn execute_entities() -> Vec<ExecuteEntity> {
     );
     entities.extend(
         live_potion_projectiles()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .map(|p| ExecuteEntity::Other {
                 id: p.eid,
@@ -656,8 +634,6 @@ fn execute_entities() -> Vec<ExecuteEntity> {
     );
     entities.extend(
         live_mob_projectiles()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .map(|projectile| ExecuteEntity::Other {
                 id: projectile.eid,
@@ -949,8 +925,6 @@ impl ExecuteSource {
                             entity_names[index].as_str(),
                             Some(
                                 player_mechanism_sessions()
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
                                     .get(&player.eid)
                                     .map_or(0, |session| session.xp_bar.0),
                             ),
@@ -2968,12 +2942,7 @@ fn execute_sign_block_data(dim: DimId, (x, y, z): BlockPos, state: u32) -> ExecT
 /// `execute_entity_data` so selector `nbt={...}` and `/data get` observe them.
 const MAX_EXECUTE_ENTITY_EXTRA_NBT: usize = 8192;
 
-static EXECUTE_ENTITY_EXTRA_NBT: OnceLock<Mutex<HashMap<i32, BTreeMap<NbtString, ExecTag>>>> =
-    OnceLock::new();
 
-fn execute_entity_extra_nbt() -> &'static Mutex<HashMap<i32, BTreeMap<NbtString, ExecTag>>> {
-    EXECUTE_ENTITY_EXTRA_NBT.get_or_init(|| Mutex::new(HashMap::new()))
-}
 
 fn execute_slot_item_nbt(stack: Option<&Stack>) -> ExecTag {
     stack
@@ -3434,8 +3403,6 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
         }
     }
     if let Some(extra) = execute_entity_extra_nbt()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .get(&entity.id())
         .cloned()
     {
@@ -3682,9 +3649,7 @@ fn execute_write_extra_entity_path(
     if matches!(root_name.as_str(), "id" | "UUID") {
         return Err(unsupported());
     }
-    let mut store = execute_entity_extra_nbt()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut store = execute_entity_extra_nbt();
     let mut compound = ExecTag::Compound(store.get(&eid).cloned().unwrap_or_default());
     if !path.set(&mut compound, value) {
         return Err(unsupported());
@@ -5788,8 +5753,6 @@ mod execute_predicate_owner_tests {
 
         // Cleanup test state.
         execute_entity_extra_nbt()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&eid);
         tags()
             .lock()

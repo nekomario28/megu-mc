@@ -35,16 +35,6 @@ fn anvil_server_delay_from_game_ticks(delay_game: i64) -> i64 {
         0
     }
 }
-static ANVIL_BLOCK_TICKS_AUTHORITATIVE: OnceLock<Mutex<HashSet<DimChunkKey>>> =
-    OnceLock::new();
-static ANVIL_FLUID_TICKS_AUTHORITATIVE: OnceLock<Mutex<HashSet<DimChunkKey>>> =
-    OnceLock::new();
-fn anvil_block_ticks_authoritative() -> &'static Mutex<HashSet<DimChunkKey>> {
-    ANVIL_BLOCK_TICKS_AUTHORITATIVE.get_or_init(Mutex::default)
-}
-fn anvil_fluid_ticks_authoritative() -> &'static Mutex<HashSet<DimChunkKey>> {
-    ANVIL_FLUID_TICKS_AUTHORITATIVE.get_or_init(Mutex::default)
-}
 fn anvil_live_block_ticks_for_chunk(dim: DimId, cx: i32, cz: i32) -> Vec<AnvilNbt> {
     if dim != DimId::Overworld {
         return Vec::new();
@@ -124,7 +114,7 @@ fn anvil_apply_chunk_ticks(
     let has_block = fields.contains_key(&block_key);
     let has_fluid = fields.contains_key(&fluid_key);
     let live_block = anvil_live_block_ticks_for_chunk(dim, cx, cz);
-    let auth_block = anvil_lock(anvil_block_ticks_authoritative()).contains(&(dim, cx, cz));
+    let auth_block = anvil_block_ticks_authoritative().contains(&(dim, cx, cz));
     if dim == DimId::Overworld {
         if !live_block.is_empty() || auth_block || !has_block {
             anvil_put(fields, "block_ticks", anvil_list(live_block));
@@ -133,7 +123,7 @@ fn anvil_apply_chunk_ticks(
         anvil_put(fields, "block_ticks", anvil_list(Vec::new()));
     }
     let live_fluid = anvil_live_fluid_ticks_for_chunk(dim, cx, cz);
-    let auth_fluid = anvil_lock(anvil_fluid_ticks_authoritative()).contains(&(dim, cx, cz));
+    let auth_fluid = anvil_fluid_ticks_authoritative().contains(&(dim, cx, cz));
     if !live_fluid.is_empty() || auth_fluid || !has_fluid {
         anvil_put(fields, "fluid_ticks", anvil_list(live_fluid));
     }
@@ -174,7 +164,7 @@ fn anvil_restore_chunk_scheduled_ticks(dim: DimId, cx: i32, cz: i32, root: &Anvi
             }
         }
         if restored > 0 {
-            anvil_lock(anvil_block_ticks_authoritative()).insert((dim, cx, cz));
+            anvil_block_ticks_authoritative().insert((dim, cx, cz));
         }
     }
     let mut fluid_entries = Vec::new();
@@ -218,7 +208,7 @@ fn anvil_restore_chunk_scheduled_ticks(dim: DimId, cx: i32, cz: i32, root: &Anvi
                 });
             }
         });
-        anvil_lock(anvil_fluid_ticks_authoritative()).insert((dim, cx, cz));
+        anvil_fluid_ticks_authoritative().insert((dim, cx, cz));
     }
 }
 fn anvil_chunk_to_nbt(dim: DimId, chunk: &AnvilChunk, y_pos: i32) -> AnvilNbt {
@@ -1961,7 +1951,7 @@ fn anvil_restore_live_entity(dim: DimId, tag: &AnvilNbt) -> bool {
                 val: total,
                 age,
             });
-            xp_orb_model().lock().unwrap_or_else(|error| error.into_inner()).insert(
+            xp_orb_model().insert(
                 eid,
                 xp_orbs::XpOrb::from_saved(
                     eid,
@@ -2156,11 +2146,11 @@ mod anvil_parity_gaps_tests {
         let leaves = name_to_state("minecraft:oak_leaves").expect("oak_leaves"); let old_blocks = std::mem::replace(
             &mut *block_ticks().lock().unwrap_or_else(|e| e.into_inner()),
             scheduled_ticks::ScheduledTicks::new(),
-        ); let old_auth = anvil_lock(anvil_block_ticks_authoritative()).clone();
-        let old_fluid_auth = anvil_lock(anvil_fluid_ticks_authoritative()).clone(); let old_owner = GENERATED_FLUID_OWNER.get().map(|slot| {
+        ); let old_auth = anvil_block_ticks_authoritative().clone();
+        let old_fluid_auth = anvil_fluid_ticks_authoritative().clone(); let old_owner = GENERATED_FLUID_OWNER.get().map(|slot| {
             let owner = slot.lock().unwrap_or_else(|e| e.into_inner()); (owner.next_order, owner.queue.clone(), owner.owned.clone())
-        }); anvil_lock(anvil_block_ticks_authoritative()).clear();
-        anvil_lock(anvil_fluid_ticks_authoritative()).clear(); let (cx, cz) = (2, -1);
+        }); anvil_block_ticks_authoritative().clear();
+        anvil_fluid_ticks_authoritative().clear(); let (cx, cz) = (2, -1);
         let pos = (cx * 16 + 3, 64, cz * 16 + 5); let now = TICK_IDX.load(Ordering::Relaxed) as i64;
         block_ticks().lock().unwrap_or_else(|e| e.into_inner()).schedule(
             scheduled_ticks::ScheduledTick { pos, block: leaves, due: now + 7, priority: 0, sub_order: 0 },
@@ -2187,8 +2177,8 @@ mod anvil_parity_gaps_tests {
         assert_eq!((restored[0].pos, restored[0].block, restored[0].due), (pos, leaves, now + 7)); let restored_fluid = with_fluid_owner(DimId::Overworld, |owner| {
             owner.queue.peek_due(i64::MAX, usize::MAX, |c| c == (cx, cz))
         }); assert_eq!(restored_fluid.len(), 1);
-        *block_ticks().lock().unwrap_or_else(|e| e.into_inner()) = old_blocks; *anvil_lock(anvil_block_ticks_authoritative()) = old_auth;
-        *anvil_lock(anvil_fluid_ticks_authoritative()) = old_fluid_auth; with_fluid_owner(DimId::Overworld, |owner| match &old_owner {
+        *block_ticks().lock().unwrap_or_else(|e| e.into_inner()) = old_blocks; *anvil_block_ticks_authoritative() = old_auth;
+        *anvil_fluid_ticks_authoritative() = old_fluid_auth; with_fluid_owner(DimId::Overworld, |owner| match &old_owner {
             Some((next, queue, owned)) => {
                 owner.next_order = *next; owner.queue = queue.clone();
                 owner.owned = owned.clone();
@@ -2384,7 +2374,7 @@ mod anvil_parity_gaps_tests {
         let old_dims = entity_dims().read().unwrap_or_else(|e| e.into_inner()).clone(); let old_anvil_entities = anvil_lock(anvil_entities()).clone();
         let old_tombstones = anvil_lock(anvil_entity_tombstones()).clone(); let old_spawns = anvil_lock(anvil_entity_spawns()).clone();
         let old_fall_starts = fall_start_y().clone();
-        let old_orb_models = xp_orb_model().lock().unwrap_or_else(|e| e.into_inner()).clone(); anvil_lock(anvil_entities()).clear();
+        let old_orb_models = xp_orb_model().clone(); anvil_lock(anvil_entities()).clear();
         anvil_lock(anvil_entity_tombstones()).clear(); anvil_lock(anvil_entity_spawns()).clear();
         let (stone, arrow_item, sand) = (
             name_to_item("minecraft:stone").expect("stone"),
@@ -2450,6 +2440,6 @@ mod anvil_parity_gaps_tests {
         *entity_dims().write().unwrap_or_else(|e| e.into_inner()) = old_dims; *anvil_lock(anvil_entities()) = old_anvil_entities;
         *anvil_lock(anvil_entity_tombstones()) = old_tombstones; *anvil_lock(anvil_entity_spawns()) = old_spawns;
         *fall_start_y() = old_fall_starts;
-        *xp_orb_model().lock().unwrap_or_else(|e| e.into_inner()) = old_orb_models;
+        *xp_orb_model() = old_orb_models;
     }
 }

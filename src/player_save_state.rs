@@ -246,7 +246,7 @@ impl PlayerSave {
     fn capture(client: &Client, position: DimPosRot, inventory: &HashMap<i16, Stack>) -> Self {
         let (xp_total, (xp_level, xp_progress)) = {
             let total = client.xp.lock().unwrap_or_else(|e| e.into_inner());
-            let sessions = player_mechanism_sessions().lock().unwrap_or_else(|e| e.into_inner());
+            let sessions = player_mechanism_sessions();
             (
                 *total,
                 sessions.get(&client.eid).map_or((0, 0.0), |s| s.xp_bar),

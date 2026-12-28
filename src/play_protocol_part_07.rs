@@ -1338,12 +1338,14 @@ fn maybe_play_player_levelup_sound(me: &Client, old_level: i32, new_level: i32) 
 }
 
 fn player_levelup_sound_tick(cls: &[Arc<Client>]) {
-    let sessions = player_mechanism_sessions()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     let mut leveled = Vec::new();
     {
-        let mut last = player_last_xp_levels();
+        let mut store = player_sessions();
+        let PlayerSessionStore {
+            player_mechanism_sessions: sessions,
+            player_last_xp_levels: last,
+            ..
+        } = &mut *store;
         for c in cls {
             let Some(session) = sessions.get(&c.eid) else {
                 continue;
@@ -1357,7 +1359,6 @@ fn player_levelup_sound_tick(cls: &[Arc<Client>]) {
             }
         }
     }
-    drop(sessions);
     for (c, new_level) in leveled {
         let dim = *c.dim.lock().unwrap_or_else(|e| e.into_inner());
         let (px, py, pz, ..) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());

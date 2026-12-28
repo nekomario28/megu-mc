@@ -667,8 +667,6 @@ fn map_tick_map(
     };
     if rescan {
         live_map_states()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(map_id, state.clone());
     }
     if rect.is_none() && !decorations {

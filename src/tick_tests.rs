@@ -232,7 +232,7 @@ impl RuntimeRegistrySnapshot {
     fn take() -> Self {
         Self {
             entities: test_support::WorldOwnedEntityState::take(),
-            crops: std::mem::take(&mut *crops().lock().unwrap_or_else(|e| e.into_inner())),
+            crops: std::mem::take(&mut *crops()),
             next_eid: NEXT_EID.load(Ordering::SeqCst),
         }
     }
@@ -241,7 +241,7 @@ impl RuntimeRegistrySnapshot {
 impl std::ops::Drop for RuntimeRegistrySnapshot {
     fn drop(&mut self) {
         std::mem::take(&mut self.entities).restore();
-        *crops().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.crops);
+        *crops() = std::mem::take(&mut self.crops);
         NEXT_EID.store(self.next_eid, Ordering::SeqCst);
     }
 }
@@ -3259,7 +3259,7 @@ fn profile_game_tick() {
         forceloaded().lock().unwrap_or_else(|e| e.into_inner()).clear();
         drops().lock().unwrap_or_else(|e| e.into_inner()).clear();
         xps().lock().unwrap_or_else(|e| e.into_inner()).clear();
-        crops().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        crops().clear();
         mobs().lock().unwrap_or_else(|e| e.into_inner()).clear();
         json_smelts().lock().unwrap_or_else(|e| e.into_inner()).clear();
         if scenario == "active_furnaces_pack" {
@@ -3337,8 +3337,6 @@ fn profile_game_tick() {
                     age: (i % 400),
                 });
                 crops()
-                    .lock()
-                    .unwrap()
                     .insert(ow_block((x as i32, y as i32, z as i32)), (i % 7) as u8);
                 mobs().lock().unwrap_or_else(|e| e.into_inner()).push(Arc::new(Mob {
                     dim: DimId::Overworld,
@@ -3565,7 +3563,7 @@ fn the_production_arrow_loop_decays_horizontal_velocity() {
 #[test]
 fn water_spread_trace_is_stable_across_the_scheduler_migration() {
     let _world_guard = world_guard();
-    let old_waters = std::mem::take(&mut *waters().lock().unwrap_or_else(|e| e.into_inner()));
+    let old_waters = std::mem::take(&mut *waters());
     let old_water_queue = std::mem::replace(
         &mut *water_queue().lock().unwrap_or_else(|e| e.into_inner()),
         tick_queue::TickQueue::new(),
@@ -3635,7 +3633,7 @@ fn water_spread_trace_is_stable_across_the_scheduler_migration() {
     for (y, st) in original {
         set_block(0, y, 0, st);
     }
-    *waters().lock().unwrap_or_else(|e| e.into_inner()) = old_waters;
+    *waters() = old_waters;
     *water_queue().lock().unwrap_or_else(|e| e.into_inner()) = old_water_queue;
     *backoff().lock().unwrap_or_else(|e| e.into_inner()) = old_backoff;
     *forceloaded().lock().unwrap_or_else(|e| e.into_inner()) = old_forced;
@@ -3748,7 +3746,7 @@ fn hopper_transfer_trace_is_stable_across_the_scheduler_migration() {
 #[test]
 fn lava_spread_trace_is_stable_across_the_scheduler_migration() {
     let _world_guard = world_guard();
-    let old_lavas = std::mem::take(&mut *lavas().lock().unwrap_or_else(|e| e.into_inner()));
+    let old_lavas = std::mem::take(&mut *lavas());
     let old_lava_queue = std::mem::replace(
         &mut *lava_queue().lock().unwrap_or_else(|e| e.into_inner()),
         tick_queue::TickQueue::new(),
@@ -3799,7 +3797,7 @@ fn lava_spread_trace_is_stable_across_the_scheduler_migration() {
             set_block(dx, y, dz, st);
         }
     }
-    *lavas().lock().unwrap_or_else(|e| e.into_inner()) = old_lavas;
+    *lavas() = old_lavas;
     *lava_queue().lock().unwrap_or_else(|e| e.into_inner()) = old_lava_queue;
     *backoff().lock().unwrap_or_else(|e| e.into_inner()) = old_backoff;
     *generated_fluid_owner().lock().unwrap_or_else(|e| e.into_inner()) = old_fluid_owner;
@@ -3935,7 +3933,7 @@ fn a_backoff_past_the_queue_cap_waits_for_its_real_deadline() {
     // minutes-long full-suite stall. The snapshot restores that state even
     // when an assertion fails.
     let _snapshot = WorldSnapshot::take();
-    let old_waters = std::mem::take(&mut *waters().lock().unwrap_or_else(|e| e.into_inner()));
+    let old_waters = std::mem::take(&mut *waters());
     let old_queue = std::mem::replace(
         &mut *water_queue().lock().unwrap_or_else(|e| e.into_inner()),
         tick_queue::TickQueue::new(),
@@ -3993,7 +3991,7 @@ fn a_backoff_past_the_queue_cap_waits_for_its_real_deadline() {
     for (x, y, z, st) in original {
         set_block(x, y, z, st);
     }
-    *waters().lock().unwrap_or_else(|e| e.into_inner()) = old_waters;
+    *waters() = old_waters;
     *water_queue().lock().unwrap_or_else(|e| e.into_inner()) = old_queue;
     *backoff().lock().unwrap_or_else(|e| e.into_inner()) = old_backoff;
     *forceloaded().lock().unwrap_or_else(|e| e.into_inner()) = old_forced;
@@ -11347,12 +11345,8 @@ fn tick_parallel_mob_tick_matches_serial_observably() {
         w1_live_mob_ai()
             .clear();
         live_mob_projectiles()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .clear();
         w1_evoker_fangs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .clear();
         mob_custom_names()
             .clear();
@@ -12586,9 +12580,6 @@ mod m54_entity_proto_perf_tests {
         let _sides = ParkedEntitySides::take();
         let _sessions = ParkedPlayerSessions::take();
         let _states = ParkedMap::take(live_mob_states());
-        let _breed = ParkedMap::take(live_animal_breed_states());
-        let _drown = ParkedMap::take(live_zombie_drown_states());
-        let _stray = ParkedMap::take(live_skeleton_stray_states());
 
         roundtrip_set_mut(&mut sheared());
         roundtrip_set_mut(&mut sitting_cats());
@@ -12609,14 +12600,14 @@ mod m54_entity_proto_perf_tests {
         roundtrip_map_mut(&mut guardian_meta_sent(), |eid| (eid < 0, eid));
         roundtrip_map_mut(&mut creeper_swell_sent(), |eid| eid);
 
-        roundtrip_map(live_animal_breed_states(), |_| AnimalBreedState::default());
+        roundtrip_map_mut(&mut live_animal_breed_states(), |_| AnimalBreedState::default());
         roundtrip_set_mut(&mut live_frog_pregnancies());
         roundtrip_map_mut(&mut live_turtle_nests(), |_| TurtleEggState::default());
-        roundtrip_map(live_zombie_drown_states(), |_| ZombieDrownState {
+        roundtrip_map_mut(&mut live_zombie_drown_states(), |_| ZombieDrownState {
             submerged: 0,
             converting: 0,
         });
-        roundtrip_map(live_skeleton_stray_states(), |eid| eid as u32);
+        roundtrip_map_mut(&mut live_skeleton_stray_states(), |eid| eid as u32);
 
         let now = std::time::Instant::now();
         roundtrip_map_mut(&mut combat_sessions(), |_| (now, now));

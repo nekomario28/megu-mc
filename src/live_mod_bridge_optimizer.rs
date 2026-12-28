@@ -1200,7 +1200,7 @@ fn live_catchup_furnaces(cx: i32, cz: i32, delta: u64) {
 /// Settle missed random-growth chances deterministically per position.
 #[cfg(feature = "mod-suite")]
 fn live_catchup_crops(cx: i32, cz: i32, delta: u64) {
-    let mut map = crops().lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = crops();
     let mut grown_cells = Vec::new();
     for (pos, age) in map.iter_mut() {
         let (_, x, y, z) = *pos;

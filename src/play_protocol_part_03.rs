@@ -854,7 +854,7 @@ fn interest_tick() {
             },
         );
     }
-    for &projectile in live_mob_projectiles().lock().unwrap_or_else(|e| e.into_inner()).iter() {
+    for &projectile in live_mob_projectiles().iter() {
         let [x, _y, z] = projectile.pos;
         queue(
             projectile.dim,
@@ -865,7 +865,7 @@ fn interest_tick() {
             SpawnDescriptor::Projectile(projectile),
         );
     }
-    for cloud in live_dragon_clouds().lock().unwrap_or_else(|e| e.into_inner()).iter() {
+    for cloud in live_dragon_clouds().iter() {
         let (eid, [x, y, z]) = (cloud.eid, cloud.pos);
         queue(
             cloud.dim,
@@ -970,7 +970,7 @@ fn interest_tick() {
             },
         );
     }
-    for sb in snowballs().lock().unwrap_or_else(|e| e.into_inner()).iter() {
+    for sb in snowballs().iter() {
         let (eid, x, y, z) = (sb.eid, sb.x, sb.y, sb.z);
         let etype = match sb.kind {
             ThrownKind::Snowball => 97,
@@ -1047,7 +1047,7 @@ fn interest_tick() {
         let xs = xps().lock().unwrap_or_else(|e| e.into_inner());
         // The wire value is `ExperienceOrb.value`, which the row only carries
         // while the orb is one unit; the model table has the rest.
-        let model = xp_orb_model().lock().unwrap_or_else(|e| e.into_inner());
+        let model = xp_orb_model();
         for o in xs.iter() {
             let (eid, x, y, z) = (o.eid, o.x, o.y, o.z);
             let value = model

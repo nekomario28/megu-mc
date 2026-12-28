@@ -3435,8 +3435,6 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
             put("HandItems", data_hand_items(&inv, held));
             drop(inv);
             let (xp_level, xp_p) = player_mechanism_sessions()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .get(&player.eid)
                 .map(|s| s.xp_bar)
                 .unwrap_or((0, 0.0));
@@ -3530,7 +3528,7 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
             );
             if is_living {
                 let live_absorb = match entity {
-                    ExecuteEntity::Mob(mob) => lk(mob_absorption_amounts()).get(&mob.eid).copied(),
+                    ExecuteEntity::Mob(mob) => mob_absorption_amounts().get(&mob.eid).copied(),
                     _ => None,
                 };
                 put(
@@ -4368,8 +4366,6 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
             }
             if entity.kind() == "minecraft:experience_orb" {
                 let val = xp_orb_model()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
                     .get(id)
                     .map_or(0, |o| o.value.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16);
                 put("Value", ExecTag::Short(val));
@@ -13761,9 +13757,7 @@ mod policy_cmd_tests {
                     &mut *drops().lock().unwrap_or_else(|e| e.into_inner()),
                 ),
                 hints: std::mem::replace(
-                    &mut *death_slot_hints()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()),
+                    &mut *death_slot_hints(),
                     DeathSlotHintTable {
                         map: HashMap::new(),
                         order: std::collections::VecDeque::new(),
@@ -13780,9 +13774,7 @@ mod policy_cmd_tests {
                 std::mem::take(&mut self.clients);
             *drops().lock().unwrap_or_else(|e| e.into_inner()) =
                 std::mem::take(&mut self.drops);
-            *death_slot_hints()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) =
+            *death_slot_hints() =
                 std::mem::replace(
                     &mut self.hints,
                     DeathSlotHintTable {

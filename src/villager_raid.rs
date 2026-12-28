@@ -4964,16 +4964,12 @@ fn live_raid_mobs() -> &'static LockedMap<i32, (DimId, BlockPos, RaidRaiderId)> 
 /// be recorded at the funnel instead of inferred from absence.
 type PendingRaidDeath = (i32, DimId, [f64; 3]);
 
-fn live_raid_pending_deaths() -> &'static Mutex<Vec<PendingRaidDeath>> {
-    static PENDING: OnceLock<Mutex<Vec<PendingRaidDeath>>> = OnceLock::new();
-    PENDING.get_or_init(|| Mutex::new(Vec::new()))
-}
 
 fn live_raid_note_death(eid: i32, dim: DimId, pos: [f64; 3]) {
     if !village_lock(live_raid_mobs()).contains_key(&eid) {
         return;
     }
-    let mut pending = village_lock(live_raid_pending_deaths());
+    let mut pending = live_raid_pending_deaths();
     if pending.len() >= 4096 {
         pending.clear();
     }
@@ -6142,8 +6138,6 @@ struct VillagerStores {
     /// Pre-cure zombie villager profession/xp/offers preserved for the
     /// conversion back.
     zombie_data: Registry<i32, ZombieVillagerData>,
-    /// Entity ids of villagers that converted to zombies this session.
-    converted: OnceLock<Mutex<HashSet<i32>>>,
     /// Ground-picked breeding food inventory (up to 8 slots) per live villager.
     inventories: Registry<i32, Vec<Stack>>,
 }
@@ -6155,7 +6149,6 @@ fn villager_stores() -> &'static VillagerStores {
         cures: OnceLock::new(),
         traders: OnceLock::new(),
         zombie_data: OnceLock::new(),
-        converted: OnceLock::new(),
         inventories: OnceLock::new(),
     })
 }
@@ -6181,9 +6174,6 @@ fn live_zombie_villager_data() -> &'static LockedMap<i32, ZombieVillagerData> {
     villager_stores().zombie_data.get_or_init(Mutex::default)
 }
 
-fn live_converted_villagers() -> &'static Mutex<HashSet<i32>> {
-    villager_stores().converted.get_or_init(|| Mutex::new(HashSet::new()))
-}
 
 fn live_raid_captains() -> &'static LockedMap<i32, (DimId, BlockPos)> {
     raid_stores().captains.get_or_init(Mutex::default)
@@ -6283,7 +6273,7 @@ fn convert_dead_villagers(
     for &(eid, dim, position, last_hurt_tick) in dead {
         let recently_hurt = last_hurt_tick.is_some_and(|tick| now.saturating_sub(tick) <= 60);
         if !recently_hurt
-            || !village_lock(live_converted_villagers()).insert(eid)
+            || !live_converted_villagers().insert(eid)
             || !zombies.iter().any(|&(zdim, zpos)| zdim == dim && villager_within(zpos, position, 2))
         {
             continue;
@@ -6330,7 +6320,7 @@ fn live_villager_locations() -> Vec<VillagerLocation> {
             dead.push((mob.eid, mob.dim, position, hurt_tick));
         }
     }
-    if dead.is_empty() && village_lock(live_converted_villagers()).is_empty() {
+    if dead.is_empty() && live_converted_villagers().is_empty() {
         return live;
     }
 
@@ -6344,7 +6334,7 @@ fn live_villager_locations() -> Vec<VillagerLocation> {
     let observed_eids: HashSet<_> = mobs.iter().map(|mob| mob.eid).collect();
     drop(mobs);
     convert_dead_villagers(&dead, &zombies);
-    let mut converted = village_lock(live_converted_villagers());
+    let mut converted = live_converted_villagers();
     converted.retain(|eid| observed_eids.contains(eid));
     if converted.len() > MAX_LIVE_VILLAGER_REGISTRY_ENTRIES {
         converted.clear();
@@ -7937,7 +7927,7 @@ fn live_raid_step() {
         let tracked = village_lock(live_raid_mobs());
         let mob_list = village_lock(mobs());
         let pending: Vec<(i32, DimId, [f64; 3])> =
-            std::mem::take(&mut *village_lock(live_raid_pending_deaths()));
+            std::mem::take(&mut *live_raid_pending_deaths());
         for (eid, dim, pos) in &pending {
             if let Some(&(_, center, raider)) = tracked.get(eid) {
                 let killer =
@@ -8171,7 +8161,7 @@ fn live_raid_step() {
                         villager_within((x.floor() as i32, y.floor() as i32, z.floor() as i32), center, 64)
                             .then_some((x, y, z))
                     }).collect();
-                let mut live_fireworks = fireworks().lock().unwrap_or_else(|e| e.into_inner());
+                let mut live_fireworks = fireworks();
                 for (x, y, z) in positions {
                     live_fireworks.push(Firework {
                         eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
@@ -12029,7 +12019,7 @@ mod villager_raid_tests {
                 panic_states: std::mem::take(&mut *villager_panic_states()),
                 pois: std::mem::take(&mut *live_pois().lock().unwrap_or_else(|e| e.into_inner())),
                 omen_origins: std::mem::take(&mut *live_raid_omen_origins().lock().unwrap_or_else(|e| e.into_inner())),
-                pending_deaths: std::mem::take(&mut *live_raid_pending_deaths().lock().unwrap_or_else(|e| e.into_inner())),
+                pending_deaths: std::mem::take(&mut *live_raid_pending_deaths()),
                 raiders: std::mem::take(&mut *live_raid_mobs().lock().unwrap_or_else(|e| e.into_inner())),
                 totals: std::mem::take(&mut *live_raid_wave_totals().lock().unwrap_or_else(|e| e.into_inner())),
                 cells: Vec::new(),
@@ -12057,7 +12047,7 @@ mod villager_raid_tests {
             *villager_panic_states() = std::mem::take(&mut self.panic_states);
             *live_pois().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.pois);
             *live_raid_omen_origins().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.omen_origins);
-            *live_raid_pending_deaths().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.pending_deaths);
+            *live_raid_pending_deaths() = std::mem::take(&mut self.pending_deaths);
             *live_raid_mobs().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.raiders);
             *live_raid_wave_totals().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.totals);
         }

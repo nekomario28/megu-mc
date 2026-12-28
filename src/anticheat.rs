@@ -1015,17 +1015,10 @@ impl PlayerAc {
 /// it past this, and `ac_forget` drops departed entries.
 const MAX_AC_REWIND_ENTRIES: usize = 512;
 
-fn ac_rewinds(
-) -> &'static Mutex<HashMap<i32, megu_core::anticheat_v2::HitboxRewindBuffer<128>>> {
-    static R: OnceLock<
-        Mutex<HashMap<i32, megu_core::anticheat_v2::HitboxRewindBuffer<128>>>,
-    > = OnceLock::new();
-    R.get_or_init(|| Mutex::new(HashMap::new()))
-}
 
 /// Record one entity AABB snapshot for lag-compensated reach validation.
 fn ac_record_hitbox(eid: i32, tick: u64, aabb: megu_core::bvh::Aabb3) {
-    let mut map = ac_rewinds().lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = ac_rewinds();
     if !map.contains_key(&eid) && map.len() >= MAX_AC_REWIND_ENTRIES {
         return;
     }
@@ -1095,14 +1088,10 @@ fn ac_checked_preset(me: &Client) -> AcPreset {
 
 /// The connection is gone.
 fn ac_forget(eid: i32) {
-    {
-        let mut sessions = player_sessions();
-        sessions.ac_players.remove(&eid);
-        sessions.ac_rtts.remove(&eid);
-    }
-    if let Some(map) = ac_rewinds().lock().ok().as_mut() {
-        map.remove(&eid);
-    }
+    let mut sessions = player_sessions();
+    sessions.ac_players.remove(&eid);
+    sessions.ac_rtts.remove(&eid);
+    sessions.ac_rewinds.remove(&eid);
 }
 
 // ---------- hooks for server-side motion (mods, knockback, explosions, teleports) ----------
@@ -1583,7 +1572,7 @@ fn ac_check_attack(me: &Client, dim: DimId, target: [f64; 3], target_eid: i32) -
     let ac_max_reach = ac_entity_interaction_reach(me);
     let tick = TICK_IDX.load(Ordering::Relaxed);
     let rewind_miss = {
-        let map = ac_rewinds().lock().unwrap_or_else(|e| e.into_inner());
+        let map = ac_rewinds();
         map.get(&target_eid).is_some_and(|buf| {
             // One sample cannot rewind; two or more give a real verdict.
             buf.len() >= 2

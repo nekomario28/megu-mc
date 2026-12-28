@@ -290,8 +290,6 @@ fn a_broken_fire_block_vibes_block_destroy_beside_the_extinguish_event() {
     finish_block_break(&me, dim, bx, by, bz, fire);
     let destroyed = block_at_dim(dim, bx, by, bz);
     let frequency = sculk_sensor_frequencies()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .get(&(dim, bx + 1, by, bz))
         .copied();
     set_block_dim(dim, bx + 1, by, bz, air);

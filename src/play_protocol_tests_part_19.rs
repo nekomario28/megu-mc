@@ -591,14 +591,10 @@ mod w50_p8_parity_tests {
             .unwrap_or_else(|e| e.into_inner())
             .retain(|c| c.eid != client.eid);
         let spawned = fireworks()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .find(|fw| fw.owner == client.eid)
             .map(|fw| (fw.x, fw.y, fw.z));
         fireworks()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .retain(|fw| fw.owner != client.eid);
         let remaining = client
             .inv

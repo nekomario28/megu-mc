@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+// Shared `StoreGuard<S, T>` projection and unified `WorldRuntimeStore`.
+//
+// `StoreGuard<S, T>` provides safe, zero-`unsafe` field-projected `Deref`/`DerefMut`
+// access into any unified `OnceLock<Mutex<S>>` store (`WorldRuntimeStore`,
+// `EntitySideStore`, `PlayerSessionStore`), eliminating both per-store guard
+// duplication and thousands of `.lock().unwrap_or_else(|e| e.into_inner())` chains.
+//
+// `WorldRuntimeStore` owns 27 world-scoped transient entity lists and
+// coordinate-indexed tick registries behind a single resettable root so world
+// reload (`clear_all`) and test isolation (`WorldStateSnapshot`) can never leak
+// stale world state across sessions.
+
+/// Safe field-projected mutable guard into a unified `OnceLock<Mutex<S>>` store.
+pub(crate) struct StoreGuard<S: 'static, T: 'static> {
+    guard: std::sync::MutexGuard<'static, S>,
+    get: fn(&S) -> &T,
+    get_mut: fn(&mut S) -> &mut T,
+}
+
+impl<S: 'static, T: 'static> StoreGuard<S, T> {
+    #[inline]
+    pub(crate) fn new(
+        guard: std::sync::MutexGuard<'static, S>,
+        get: fn(&S) -> &T,
+        get_mut: fn(&mut S) -> &mut T,
+    ) -> Self {
+        Self {
+            guard,
+            get,
+            get_mut,
+        }
+    }
+}
+
+impl<S: 'static, T: 'static> std::ops::Deref for StoreGuard<S, T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &T {
+        (self.get)(&self.guard)
+    }
+}
+
+impl<S: 'static, T: 'static> std::ops::DerefMut for StoreGuard<S, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        (self.get_mut)(&mut self.guard)
+    }
+}
+
+macro_rules! store_accessors {
+    ($store_ty:ty, $lock_fn:ident; $( $vis:vis fn $fn_name:ident -> $field:ident : $ty:ty ; )*) => {
+        $(
+            #[inline]
+            $vis fn $fn_name() -> StoreGuard<$store_ty, $ty> {
+                StoreGuard::new($lock_fn(), |s| &s.$field, |s| &mut s.$field)
+            }
+        )*
+    };
+}
+
+/// Single authoritative owner of 27 world-scoped transient entity lists and
+/// coordinate-indexed tick registries.
+#[derive(Default)]
+pub(crate) struct WorldRuntimeStore {
+    pub(crate) lightning_rods: HashSet<DimBlockPos>,
+    pub(crate) detector_rails: HashSet<DimBlockPos>,
+    pub(crate) sculk_sensor_frequencies: HashMap<DimBlockPos, u8>,
+    pub(crate) brewing_sleep: HashMap<DimBlockPos, u128>,
+    pub(crate) hopper_marks: HashMap<(DimId, BlockPos), HopperMark>,
+    pub(crate) live_incubations: HashMap<(DimId, BlockPos), IncubationState>,
+    pub(crate) active_tripwires: ActiveTripwireSet,
+    pub(crate) spawned_creature_chunks: HashSet<DimChunkKey>,
+    pub(crate) crops: HashMap<DimBlockPos, u8>,
+    pub(crate) bolts: Vec<(i32, i32)>,
+    pub(crate) evoker_fangs: Vec<(i32, i32)>,
+    pub(crate) fireworks: Vec<Firework>,
+    pub(crate) snowballs: Vec<Snowball>,
+    pub(crate) mob_projectiles: Vec<LiveMobProjectile>,
+    pub(crate) dragon_clouds: Vec<LiveDragonBreath>,
+    pub(crate) potion_projectiles: Vec<LivePotionProjectile>,
+    pub(crate) potion_clouds: Vec<LivePotionCloud>,
+    pub(crate) raid_pending_deaths: Vec<PendingRaidDeath>,
+    pub(crate) anvil_block_ticks_authoritative: HashSet<DimChunkKey>,
+    pub(crate) anvil_fluid_ticks_authoritative: HashSet<DimChunkKey>,
+    pub(crate) destroyed_block_entity_payloads: DestroyedBlockEntityPayloads,
+    pub(crate) death_slot_hints: DeathSlotHintTable,
+    pub(crate) live_map_states: HashMap<i64, MapState>,
+    pub(crate) waters: std::collections::HashSet<(i32, i32, i32)>,
+    pub(crate) dim_waters: HashSet<DimBlockPos>,
+    pub(crate) lavas: std::collections::HashSet<(i32, i32, i32)>,
+    pub(crate) dim_lavas: HashSet<DimBlockPos>,
+}
+
+static WORLD_RUNTIME: OnceLock<Mutex<WorldRuntimeStore>> = OnceLock::new();
+
+#[inline]
+pub(crate) fn world_runtime() -> std::sync::MutexGuard<'static, WorldRuntimeStore> {
+    WORLD_RUNTIME
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+impl WorldRuntimeStore {
+    /// Reset every world-scoped transient entity list and tick registry on
+    /// world load/reload.
+    pub(crate) fn clear_all(&mut self) {
+        *self = Self::default();
+    }
+}
+
+store_accessors! {
+    WorldRuntimeStore, world_runtime;
+    pub(crate) fn lightning_rods -> lightning_rods: HashSet<DimBlockPos>;
+    pub(crate) fn w1_detector_rails -> detector_rails: HashSet<DimBlockPos>;
+    pub(crate) fn sculk_sensor_frequencies -> sculk_sensor_frequencies: HashMap<DimBlockPos, u8>;
+    pub(crate) fn brewing_sleep -> brewing_sleep: HashMap<DimBlockPos, u128>;
+    pub(crate) fn hopper_marks -> hopper_marks: HashMap<(DimId, BlockPos), HopperMark>;
+    pub(crate) fn live_incubations -> live_incubations: HashMap<(DimId, BlockPos), IncubationState>;
+    pub(crate) fn active_tripwires -> active_tripwires: ActiveTripwireSet;
+    pub(crate) fn spawned_creature_chunks -> spawned_creature_chunks: HashSet<DimChunkKey>;
+    pub(crate) fn crops -> crops: HashMap<DimBlockPos, u8>;
+    pub(crate) fn bolts -> bolts: Vec<(i32, i32)>;
+    pub(crate) fn w1_evoker_fangs -> evoker_fangs: Vec<(i32, i32)>;
+    pub(crate) fn fireworks -> fireworks: Vec<Firework>;
+    pub(crate) fn snowballs -> snowballs: Vec<Snowball>;
+    pub(crate) fn live_mob_projectiles -> mob_projectiles: Vec<LiveMobProjectile>;
+    pub(crate) fn live_dragon_clouds -> dragon_clouds: Vec<LiveDragonBreath>;
+    pub(crate) fn live_potion_projectiles -> potion_projectiles: Vec<LivePotionProjectile>;
+    pub(crate) fn live_potion_clouds -> potion_clouds: Vec<LivePotionCloud>;
+    pub(crate) fn live_raid_pending_deaths -> raid_pending_deaths: Vec<PendingRaidDeath>;
+    pub(crate) fn anvil_block_ticks_authoritative -> anvil_block_ticks_authoritative: HashSet<DimChunkKey>;
+    pub(crate) fn anvil_fluid_ticks_authoritative -> anvil_fluid_ticks_authoritative: HashSet<DimChunkKey>;
+    pub(crate) fn destroyed_block_entity_payloads -> destroyed_block_entity_payloads: DestroyedBlockEntityPayloads;
+    pub(crate) fn death_slot_hints -> death_slot_hints: DeathSlotHintTable;
+    pub(crate) fn live_map_states -> live_map_states: HashMap<i64, MapState>;
+    pub(crate) fn waters -> waters: std::collections::HashSet<(i32, i32, i32)>;
+    pub(crate) fn dim_waters -> dim_waters: HashSet<DimBlockPos>;
+    pub(crate) fn lavas -> lavas: std::collections::HashSet<(i32, i32, i32)>;
+    pub(crate) fn dim_lavas -> dim_lavas: HashSet<DimBlockPos>;
+}
+
+#[cfg(test)]
+mod world_runtime_store_tests {
+    use super::*;
+
+    #[test]
+    fn clear_all_resets_world_transient_and_coord_registries() {
+        let mut store = WorldRuntimeStore::default();
+        let pos = (DimId::Overworld, 10, 64, -5);
+        store.lightning_rods.insert(pos);
+        store.detector_rails.insert(pos);
+        store.sculk_sensor_frequencies.insert(pos, 7);
+        store.brewing_sleep.insert(pos, 42);
+        store.spawned_creature_chunks.insert((DimId::Overworld, 1, 2));
+        store.crops.insert(pos, 3);
+        store.bolts.push((1, 4));
+        store.evoker_fangs.push((2, 5));
+        store.anvil_block_ticks_authoritative.insert((DimId::Overworld, 0, 0));
+        store.anvil_fluid_ticks_authoritative.insert((DimId::Nether, 0, 0));
+        store.waters.insert((10, 64, -5));
+        store.dim_waters.insert(pos);
+        store.lavas.insert((10, 64, -5));
+        store.dim_lavas.insert(pos);
+
+        store.clear_all();
+        assert!(store.lightning_rods.is_empty());
+        assert!(store.detector_rails.is_empty());
+        assert!(store.sculk_sensor_frequencies.is_empty());
+        assert!(store.brewing_sleep.is_empty());
+        assert!(store.spawned_creature_chunks.is_empty());
+        assert!(store.crops.is_empty());
+        assert!(store.bolts.is_empty());
+        assert!(store.evoker_fangs.is_empty());
+        assert!(store.anvil_block_ticks_authoritative.is_empty());
+        assert!(store.anvil_fluid_ticks_authoritative.is_empty());
+        assert!(store.waters.is_empty());
+        assert!(store.dim_waters.is_empty());
+        assert!(store.lavas.is_empty());
+        assert!(store.dim_lavas.is_empty());
+    }
+}

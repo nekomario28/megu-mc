@@ -5700,11 +5700,6 @@ fn tick_incubation(
 // every in-world egg.
 
 /// Per-block incubation progress, keyed like the block-entity registry.
-fn live_incubations() -> &'static Mutex<HashMap<(DimId, BlockPos), IncubationState>> {
-    static INCUBATIONS: OnceLock<Mutex<HashMap<(DimId, BlockPos), IncubationState>>> =
-        OnceLock::new();
-    INCUBATIONS.get_or_init(|| Mutex::new(HashMap::new()))
-}
 
 /// The substrate observation an egg block sits on: sand-family below maps to
 /// `SandNight`, moss to `MossBlock`; anything else is a plain custom tag that
@@ -5740,7 +5735,7 @@ fn egg_random_tick(
     let day_time = WORLD_TIME.load(Ordering::Relaxed) % 24_000;
     let is_night = day_time >= 13_000;
     let outcome = {
-        let mut store = live_incubations().lock().unwrap_or_else(|e| e.into_inner());
+        let mut store = live_incubations();
         let state = store
             .entry((dim, (x, y, z)))
             .or_insert_with(|| IncubationState::new(spec, None));
@@ -5788,8 +5783,6 @@ fn egg_random_tick(
 /// (broken, replaced, or pushed). Called by the block-entity reconcile pass.
 fn egg_incubation_remove(dim: DimId, pos: BlockPos) {
     live_incubations()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .remove(&(dim, pos));
 }
 
@@ -5799,10 +5792,6 @@ const ANIMAL_BREED_COOLDOWN_TICKS: i32 = 6_000;
 /// pairing the live AI allows.
 const ANIMAL_BREED_BABY_RADIUS_SQ: f64 = 6.0 * 6.0;
 
-fn live_animal_breed_states() -> &'static Mutex<EntityIntMap<AnimalBreedState>> {
-    static STATES: OnceLock<Mutex<EntityIntMap<AnimalBreedState>>> = OnceLock::new();
-    STATES.get_or_init(Mutex::default)
-}
 
 #[derive(Default)]
 struct AnimalBreedState {
@@ -5822,9 +5811,7 @@ struct AnimalBreedState {
 pub(crate) fn live_animal_breed_cooldown_tick() {
     let mobs_guard = mobs().lock().unwrap_or_else(|e| e.into_inner());
     let alive: HashSet<i32> = mobs_guard.iter().map(|mob| mob.eid).collect();
-    let mut states = live_animal_breed_states()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut states = live_animal_breed_states();
     states.retain(|eid, _| alive.contains(eid));
     // On the very first pass every mob looks newborn; breed detection only
     // makes sense once the tracker has seen a previous tick.
@@ -5880,9 +5867,7 @@ pub(crate) fn live_animal_breed_cooldown_tick() {
 /// pass `null`; `TurtleBreedGoal.breed` creates nothing) and the horse×donkey
 /// pair, whose `EntityType.MULE` newborn never matches either parent's etype.
 fn note_bred_parent_cooldown(mob: &Mob, mate: &Mob) {
-    let mut states = live_animal_breed_states()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut states = live_animal_breed_states();
     for eid in [mob.eid, mate.eid] {
         states.entry(eid).or_default().cooldown = ANIMAL_BREED_COOLDOWN_TICKS;
     }
@@ -6113,20 +6098,10 @@ struct ZombieDrownState {
 
 const MAX_MOB_CONVERSION_STATES: usize = 8192;
 
-fn live_zombie_drown_states() -> &'static Mutex<EntityIntMap<ZombieDrownState>> {
-    static STATES: OnceLock<Mutex<EntityIntMap<ZombieDrownState>>> = OnceLock::new();
-    STATES.get_or_init(|| Mutex::new(EntityIntMap::with_capacity_and_hasher(64, Default::default())))
-}
 
-fn live_skeleton_stray_states() -> &'static Mutex<EntityIntMap<u32>> {
-    static STATES: OnceLock<Mutex<EntityIntMap<u32>>> = OnceLock::new();
-    STATES.get_or_init(|| Mutex::new(EntityIntMap::with_capacity_and_hasher(64, Default::default())))
-}
 
 pub(crate) fn set_zombie_drown_conversion_ticks(eid: i32, ticks: u32) {
-    let mut states = live_zombie_drown_states()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut states = live_zombie_drown_states();
     if states.len() >= MAX_MOB_CONVERSION_STATES && !states.contains_key(&eid) {
         states.retain(|_, s| s.converting > 0 || s.submerged > 0);
     }
@@ -6138,9 +6113,7 @@ pub(crate) fn set_zombie_drown_conversion_ticks(eid: i32, ticks: u32) {
 }
 
 pub(crate) fn set_skeleton_stray_conversion_ticks(eid: i32, ticks: u32) {
-    let mut states = live_skeleton_stray_states()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut states = live_skeleton_stray_states();
     if states.len() >= MAX_MOB_CONVERSION_STATES && !states.contains_key(&eid) {
         states.retain(|_, rem| *rem > 0);
     }
@@ -6156,13 +6129,13 @@ pub(crate) fn live_zombie_drown_tick() {
     {
         let mobs_guard = mobs().lock().unwrap_or_else(|e| e.into_inner());
         let alive: HashSet<i32> = mobs_guard.iter().map(|mob| mob.eid).collect();
-        let mut states = live_zombie_drown_states()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut sides = entity_sides();
+        let EntitySideStore {
+            zombie_drown_states: states,
+            skeleton_stray_states: stray_states,
+            ..
+        } = &mut *sides;
         states.retain(|eid, _| alive.contains(eid));
-        let mut stray_states = live_skeleton_stray_states()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         stray_states.retain(|eid, _| alive.contains(eid));
         for mob in mobs_guard.iter() {
             if mob_has_no_ai(mob.eid) {

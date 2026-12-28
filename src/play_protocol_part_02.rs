@@ -1991,7 +1991,7 @@ fn apply_live_result_world(c: &Client, session: &LiveMenuSession, grind_xp: i64,
         xp_spawn_dim(dim, x, y, z, grind_xp.min(i64::from(i16::MAX)) as i16);
     }
     if let Some(state) = carto_state {
-        live_map_states().lock().unwrap_or_else(|e| e.into_inner()).insert(state.map_id, state.clone());
+        live_map_states().insert(state.map_id, state.clone());
     }
 }
 fn take_live_result_into_effects(

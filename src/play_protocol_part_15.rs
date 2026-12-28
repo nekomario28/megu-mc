@@ -1144,7 +1144,7 @@ fn player_give_or_drop_dim(me: &Client, mut stack: Stack) {
 /// this ownership-safe bridge snapshots the current value for connected
 /// players without changing that sibling-owned file.
 fn persist_live_enchantment_seeds() {
-    let sessions = player_mechanism_sessions().lock().unwrap_or_else(|e| e.into_inner());
+    let sessions = player_mechanism_sessions();
     for client in client_snapshot() {
         let Some(session) = sessions.get(&client.eid) else { continue };
         let seed = *session.menus.enchantment_seed.lock().unwrap_or_else(|e| e.into_inner());
@@ -1203,7 +1203,7 @@ fn forget_per_eid_state(eid: i32) {
     client_megu_channels_forget(eid);
     portal_proximity_forget(eid);
     elytra_glide_ticks().remove(&eid);
-    player_mechanism_sessions().lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);
+    player_mechanism_sessions().remove(&eid);
     item_use_start_ticks().remove(&eid);
     death_drop_marks().remove(&eid);
     water_touch_states().remove(&eid);

@@ -1235,7 +1235,7 @@ mod fluid_fire_parity_world_tests {
         crate::test_support::require_vanilla_data();
         let _guard = crate::world_guard();
         let reg = breg().expect("registry");
-        let old_waters = std::mem::take(&mut *waters().lock().unwrap_or_else(|e| e.into_inner()));
+        let old_waters = std::mem::take(&mut *waters());
         let old_queue = std::mem::replace(
             &mut *water_queue().lock().unwrap_or_else(|e| e.into_inner()),
             tick_queue::TickQueue::new(),
@@ -1289,7 +1289,7 @@ mod fluid_fire_parity_world_tests {
                 set_block(x + dx, y + 1, z + dz, 0);
             }
         }
-        *waters().lock().unwrap_or_else(|e| e.into_inner()) = old_waters;
+        *waters() = old_waters;
         *water_queue().lock().unwrap_or_else(|e| e.into_inner()) = old_queue;
         *backoff().lock().unwrap_or_else(|e| e.into_inner()) = old_backoff;
         *forceloaded().lock().unwrap_or_else(|e| e.into_inner()) = old_forced;
@@ -1305,7 +1305,7 @@ mod fluid_fire_parity_world_tests {
         crate::test_support::require_vanilla_data();
         let _guard = crate::world_guard();
         let reg = breg().expect("registry");
-        let old_lavas = std::mem::take(&mut *lavas().lock().unwrap_or_else(|e| e.into_inner()));
+        let old_lavas = std::mem::take(&mut *lavas());
         let old_queue = std::mem::replace(
             &mut *lava_queue().lock().unwrap_or_else(|e| e.into_inner()),
             tick_queue::TickQueue::new(),
@@ -1378,7 +1378,7 @@ mod fluid_fire_parity_world_tests {
                 set_block(x + dx, y, z + dz, 0);
             }
         }
-        *lavas().lock().unwrap_or_else(|e| e.into_inner()) = old_lavas;
+        *lavas() = old_lavas;
         *lava_queue().lock().unwrap_or_else(|e| e.into_inner()) = old_queue;
         *backoff().lock().unwrap_or_else(|e| e.into_inner()) = old_backoff;
         *forceloaded().lock().unwrap_or_else(|e| e.into_inner()) = old_forced;

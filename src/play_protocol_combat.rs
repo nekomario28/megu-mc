@@ -1738,9 +1738,7 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
     // no damage; it reflects the projectile along the player's
     // look vector and transfers ownership to that player.
     let reflected_fireball = {
-        let mut projectiles = live_mob_projectiles()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut projectiles = live_mob_projectiles();
         projectiles.iter_mut().find_map(|projectile| {
             if projectile.eid != target || projectile.kind != MobProjectileKind::GhastFireball {
                 return None;

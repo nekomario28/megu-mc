@@ -231,14 +231,6 @@ pub(crate) struct Firework {
     pub(crate) ttl: i32,
     pub(crate) explosions: i64,
 }
-static FIREWORKS: OnceLock<Mutex<Vec<Firework>>> = OnceLock::new();
-pub(crate) fn fireworks() -> &'static Mutex<Vec<Firework>> {
-    FIREWORKS.get_or_init(|| Mutex::new(Vec::new()))
-}
-static SNOWBALLS: OnceLock<Mutex<Vec<Snowball>>> = OnceLock::new();
-fn snowballs() -> &'static Mutex<Vec<Snowball>> {
-    SNOWBALLS.get_or_init(|| Mutex::new(Vec::new()))
-}
 
 /// Poison-tolerant guards: a panic while a store is held must never take the
 /// tick down. These are the file's only lock spellings.
@@ -335,10 +327,6 @@ pub(crate) fn clear_entity_dim(eid: i32) {
 // treat it as the award total. The add-entity packet reads the unit Value from
 // the model instead, because a merged orb reports its own value once per unit
 // and not the total.
-static XP_ORB_MODEL: OnceLock<Mutex<HashMap<i32, xp_orbs::XpOrb>>> = OnceLock::new();
-fn xp_orb_model() -> &'static Mutex<HashMap<i32, xp_orbs::XpOrb>> {
-    XP_ORB_MODEL.get_or_init(|| Mutex::new(HashMap::new()))
-}
 
 /// The largest point total one row can carry: `Xp.val` is an `i16`.
 const XP_ROW_MAX_POINTS: i32 = i16::MAX as i32;
@@ -508,7 +496,7 @@ fn xp_award_dim(
     }
     let (first_created, spawned) = {
         let mut rows = lk(xps());
-        let mut model = lk(xp_orb_model());
+        let mut model = xp_orb_model();
         let mut index: HashMap<i32, usize> = HashMap::new();
         let mut candidates: Vec<xp_orbs::XpOrb> = Vec::new();
         if !rows.is_empty() {
@@ -580,16 +568,6 @@ fn xp_spawn(x: f64, y: f64, z: f64, val: i16) -> i32 {
 /// its call in `drop_tick` (`menus_and_items.rs`) go together.
 fn xp_merge_pending() {}
 
-/// The retired seam's marker set. Nothing inserts into it any more — the award
-/// joins in place instead — but the MEGA-SCALE fixture in `menus_and_items.rs`
-/// saves and restores it, so it goes with that fixture.
-#[cfg(test)]
-static XP_PENDING: OnceLock<Mutex<HashSet<i32>>> = OnceLock::new();
-#[cfg(test)]
-fn xp_pending() -> &'static Mutex<HashSet<i32>> {
-    XP_PENDING.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
 /// The live clients as the orb rules see them, tagged with their dimension: a
 /// pool holds one dimension's orbs, so a player only follows or refreshes an orb
 /// they share a level with.
@@ -624,7 +602,7 @@ fn xp_orb_players() -> Vec<(DimId, xp_orbs::OrbPlayer)> {
 fn xp_orb_tick(loaded: impl Fn(&xp_orbs::XpOrb) -> bool) -> Vec<i32> {
     let players = xp_orb_players();
     let mut rows = lk(xps());
-    let mut model = lk(xp_orb_model());
+    let mut model = xp_orb_model();
     let index: HashMap<i32, usize> = rows
         .iter()
         .enumerate()
@@ -2393,15 +2371,7 @@ const SHIELD_DISABLE_DUR: Duration = Duration::from_secs(5);
 /// eid -> the server tick the Riptide spin attack ends (`startAutoSpinAttack`).
 /// kind==1 (trident) projectile eids already seen on a tick (Riptide resolves
 /// on first observation).
-static TRIDENT_SEEN: OnceLock<Mutex<HashSet<i32>>> = OnceLock::new();
-fn trident_seen() -> &'static Mutex<HashSet<i32>> {
-    TRIDENT_SEEN.get_or_init(|| Mutex::new(HashSet::new()))
-}
 /// kind==1 projectile eids currently in Loyalty return flight.
-static TRIDENT_RETURNING: OnceLock<Mutex<HashSet<i32>>> = OnceLock::new();
-fn trident_returning() -> &'static Mutex<HashSet<i32>> {
-    TRIDENT_RETURNING.get_or_init(|| Mutex::new(HashSet::new()))
-}
 
 /// Per-tick state maintenance for this lane: prunes the eid-keyed lane maps
 /// against the live client set.
@@ -2568,7 +2538,7 @@ fn spin_attack_step() {
 fn fireworks_step() {
     let mut expired = Vec::new();
     {
-        let mut fws = lk(fireworks());
+        let mut fws = fireworks();
         for f in fws.iter_mut() {
             f.ttl -= 1;
             f.x += f.dx;
@@ -2758,20 +2728,12 @@ fn firework_explode(dim: DimId, x: f64, y: f64, z: f64, explosions: i64, owner: 
 }
 
 /// Per-mob age for `wind_charge`/`breeze_wind_charge` projectile entities.
-fn wind_charge_ages() -> &'static Mutex<HashMap<i32, u16>> {
-    static AGES: OnceLock<Mutex<HashMap<i32, u16>>> = OnceLock::new();
-    AGES.get_or_init(|| Mutex::new(HashMap::new()))
-}
 
 /// Optional thrower entity id for thrown `wind_charge` projectiles so they do
 /// not collide with their own thrower on spawn and can credit fall-reset/damage.
-fn wind_charge_throwers() -> &'static Mutex<HashMap<i32, i32>> {
-    static THROWERS: OnceLock<Mutex<HashMap<i32, i32>>> = OnceLock::new();
-    THROWERS.get_or_init(|| Mutex::new(HashMap::new()))
-}
 
 fn retain_wind_charge_throwers(seen: &HashSet<i32>) {
-    lk(wind_charge_throwers()).retain(|eid, _| seen.contains(eid));
+    wind_charge_throwers().retain(|eid, _| seen.contains(eid));
 }
 
 /// `AbstractWindCharge.onHitEntity`: the first living entity one charge meets
@@ -2953,7 +2915,7 @@ fn wind_charge_projectile_step() {
         vel,
     } in charges
     {
-        let thrower_eid = lk(wind_charge_throwers()).get(&eid).copied().unwrap_or(-1);
+        let thrower_eid = wind_charge_throwers().get(&eid).copied().unwrap_or(-1);
         let mut hit_entity = wind_charge_strike_entity(dim, eid, at, thrower_eid);
         let mut hit_solid = !hit_entity
             && reg.is_solid(block_at_dim(
@@ -2991,7 +2953,7 @@ fn wind_charge_projectile_step() {
             }
         }
         let expired = {
-            let mut ages = lk(wind_charge_ages());
+            let mut ages = wind_charge_ages();
             let age = ages.entry(eid).or_insert(0);
             *age = age.saturating_add(1);
             let expired = *age >= 200;
@@ -3022,7 +2984,7 @@ fn wind_charge_projectile_step() {
             seen.insert(eid);
         }
     }
-    lk(wind_charge_ages()).retain(|eid, _| seen.contains(eid));
+    wind_charge_ages().retain(|eid, _| seen.contains(eid));
     retain_wind_charge_throwers(&seen);
     for (dim, kind, impact, thrower_eid) in bursts {
         wind_charge_burst(dim, kind, impact, thrower_eid);
@@ -4991,10 +4953,6 @@ fn projectile_segment_hits(
 /// only `hurt_at`) is adopted into the tick window on the next tick.
 const MOB_HURT_WINDOW_GT: u64 = 10;
 
-static MOB_ABSORPTION_AMOUNTS: OnceLock<Mutex<EntityIntMap<f32>>> = OnceLock::new();
-fn mob_absorption_amounts() -> &'static Mutex<EntityIntMap<f32>> {
-    MOB_ABSORPTION_AMOUNTS.get_or_init(Mutex::default)
-}
 /// Hard ceiling on `MOB_LAST_HURT_AMOUNT` rows. Both side tables mirror live
 /// mobs, which `MOB_CAP` already bounds, and the per-tick retain drops ids the
 /// mob list no longer holds — so this is the defensive backstop for a burst of
@@ -5195,7 +5153,7 @@ fn tick_mob_effects_step() {
     for (eid, eff_id) in expired {
         broadcast_seen(eid, move |_c| (0x43, remove_effect_pkt(eid, eff_id)));
         if Some(eff_id) == absorption_id {
-            lk(mob_absorption_amounts()).remove(&eid);
+            mob_absorption_amounts().remove(&eid);
         }
         if Some(eff_id) == glowing_id {
             if let Some(mob) = mob_snap.get(&eid) {
@@ -5984,7 +5942,7 @@ fn arrow_channeling_effect(m: &Mob, mx: f64, my: f64, mz: f64) {
     // inventing a killer.
     record_mob_loot_damage_source(m.eid, &DamageSource::new("lightning_bolt"));
     let be = NEXT_EID.fetch_add(1, Ordering::SeqCst);
-    lk(bolts()).push((be, server_ticks(BOLT_LIFE_GT) as i32));
+    bolts().push((be, server_ticks(BOLT_LIFE_GT) as i32));
     broadcast(-1, |_c| (0x01, spawn_typed_pkt(be, 64, mx, my, mz)));
     let ts = sound_pkt_named_src(
         "entity.lightning_bolt.thunder",
@@ -6381,8 +6339,8 @@ fn arrow_tick() {
     };
     // Loyalty bookkeeping works on a copy; the delta is applied after the
     // sweep so a concurrent insert is never clobbered by this tick's view.
-    let mut returning: HashSet<i32> = lk(trident_returning()).clone();
-    let mut seen_tridents: HashSet<i32> = lk(trident_seen()).clone();
+    let mut returning: HashSet<i32> = trident_returning().clone();
+    let mut seen_tridents: HashSet<i32> = trident_seen().clone();
     let returning_before = returning.clone();
     let seen_before = seen_tridents.clone();
     for (idx, a) in ar.iter_mut().enumerate() {
@@ -6691,16 +6649,16 @@ fn arrow_tick() {
     // Apply the loyalty delta: inserts and removals only, so neither store
     // loses an entry another path added while the sweep was running.
     for eid in returning.difference(&returning_before) {
-        lk(trident_returning()).insert(*eid);
+        trident_returning().insert(*eid);
     }
     for eid in returning_before.difference(&returning) {
-        lk(trident_returning()).remove(eid);
+        trident_returning().remove(eid);
     }
     for eid in seen_tridents.difference(&seen_before) {
-        lk(trident_seen()).insert(*eid);
+        trident_seen().insert(*eid);
     }
     for eid in seen_before.difference(&seen_tridents) {
-        lk(trident_seen()).remove(eid);
+        trident_seen().remove(eid);
     }
     for eid in &dead {
         broadcast_seen_destroy(*eid);
@@ -9206,10 +9164,6 @@ struct PlayerMechanismSession {
     menus: Arc<LiveMenuConnection>,
 }
 
-fn player_mechanism_sessions() -> &'static LockedMap<i32, PlayerMechanismSession> {
-    static SESSIONS: Registry<i32, PlayerMechanismSession> = OnceLock::new();
-    SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
-}
 
 /// `LivingEntity.onClimbable` (`btn.p_`, offsets 0–69) for a player: not a
 /// spectator, the feet block in `#minecraft:climbable`, or the trapdoor arm —
@@ -9376,7 +9330,7 @@ fn tick_player_food(c: &Client, hp: &mut f32, max_hp: f32, exhaustion: f32, t: u
         _ => HungerDifficulty::Normal,
     };
     let natural_regeneration = GR_NATURAL_REGEN.load(Ordering::Relaxed) != 0;
-    let mut sessions = lk(player_mechanism_sessions());
+    let mut sessions = player_mechanism_sessions();
     let Some(session) = sessions.get_mut(&c.eid) else {
         return false;
     };
@@ -9449,11 +9403,13 @@ fn reset_player_food(c: &Client) {
     *lk(&c.sprinting) = false;
     *lk(&c.sneaking) = false;
     *lk(&c.fall_fly) = false;
-    let mut sessions = lk(player_mechanism_sessions());
-    if let Some(session) = sessions.get_mut(&c.eid) {
-        session.food_timer = 0;
+    {
+        let mut store = player_sessions();
+        if let Some(session) = store.player_mechanism_sessions.get_mut(&c.eid) {
+            session.food_timer = 0;
+        }
+        store.attack_tickers.remove(&c.eid);
     }
-    attack_tickers().remove(&c.eid);
     lk(equip_attrs()).remove(&c.name);
     lk(synced_equip_attrs()).remove(&c.eid);
     set_effect_max_health_bonus(&c.name, 0.0);
@@ -9498,7 +9454,7 @@ fn xp_level_progress_from_total(total: i64) -> (i32, f32) {
 fn take_dropped_experience(c: &Client) -> i64 {
     let mut total = lk(&c.xp);
     let previous_total = std::mem::take(&mut *total);
-    let mut sessions = lk(player_mechanism_sessions());
+    let mut sessions = player_mechanism_sessions();
     let Some(session) = sessions.get_mut(&c.eid) else {
         let (level, progress) = xp_level_progress_from_total(previous_total);
         return dropped_experience_points(level, progress);
@@ -9513,7 +9469,7 @@ fn send_player_xp(
 ) -> Result<(), ExperienceSetError> {
     // Serialize changes and their packets for this player, including concurrent orb pickups.
     let mut total = lk(&c.xp);
-    let mut sessions = lk(player_mechanism_sessions());
+    let mut sessions = player_mechanism_sessions();
     let Some(session) = sessions.get_mut(&c.eid) else {
         return Ok(());
     };
@@ -9873,7 +9829,7 @@ pub(crate) fn apply_mob_damage(
     };
     // Vanilla `LivingEntity.actuallyHurt`: drain absorption pool before touching HP.
     let hp_damage = {
-        let mut abs_map = lk(mob_absorption_amounts());
+        let mut abs_map = mob_absorption_amounts();
         if let Some(abs) = abs_map.get_mut(&mob.eid) {
             if *abs > 0.0 {
                 let absorbed = damage.min(*abs);
@@ -9896,7 +9852,7 @@ pub(crate) fn apply_mob_damage(
         }
         *h = (*h - hp_damage).max(0.0);
         if *h <= 0.0 {
-            lk(mob_absorption_amounts()).remove(&mob.eid);
+            mob_absorption_amounts().remove(&mob.eid);
         }
         *h
     };
@@ -10749,12 +10705,12 @@ mod xp_death_drop_tests {
         struct SessionCleanup(i32);
         impl std::ops::Drop for SessionCleanup {
             fn drop(&mut self) {
-                lk(player_mechanism_sessions())
+                player_mechanism_sessions()
                     .remove(&self.0);
             }
         }
         let _cleanup = SessionCleanup(eid);
-        lk(player_mechanism_sessions())
+        player_mechanism_sessions()
             .insert(
                 eid,
                 PlayerMechanismSession {
@@ -10777,7 +10733,7 @@ mod xp_death_drop_tests {
             (30, 0.75),
         ] {
             {
-                let mut sessions = lk(player_mechanism_sessions());
+                let mut sessions = player_mechanism_sessions();
                 sessions.get_mut(&eid).unwrap().xp_bar = (level, progress);
             }
             *lk(&client.xp) = 500;
@@ -10787,7 +10743,7 @@ mod xp_death_drop_tests {
             assert_eq!(dropped_experience_points(level, progress), expected);
             assert_eq!(*lk(&client.xp), 0);
             assert_eq!(
-                lk(player_mechanism_sessions())
+                player_mechanism_sessions()
                     .get(&eid)
                     .unwrap()
                     .xp_bar,
@@ -11947,7 +11903,7 @@ mod p1_combat_tests {
     fn wave2_dragon_and_wither_live_bossbars_emit_add_update_and_remove() {
         let _guard = crate::world_guard();
         let _g = CombatGuard::new();
-        live_entity_bossbars().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        live_entity_bossbars().clear();
         let (client, mut rx) = client_pair();
         let client = Arc::new(client);
         *lk(&client.pos) = (0.0, 80.0, 0.0, 0.0, 0.0, true);
@@ -12648,9 +12604,9 @@ mod vanilla_combat2_tests {
             lk(drops())
                 .retain(|d| d.item != 9999);
             riptide_spin().remove(&4242);
-            lk(trident_returning())
+            trident_returning()
                 .remove(&99901);
-            lk(trident_seen())
+            trident_seen()
                 .remove(&99901);
         }
     }
@@ -13607,7 +13563,7 @@ mod vanilla_combat2_tests {
             shake: 0,
             pickup: 1,
         });
-        lk(trident_returning())
+        trident_returning()
             .insert(99901);
         let before = {
             let ar = lk(arrows());
@@ -13757,7 +13713,7 @@ mod vanilla_combat2_tests {
             last_hit: -1,
             stuck: false,
         });
-        lk(trident_returning()).insert(99901);
+        trident_returning().insert(99901);
         let before = {
             let ar = lk(arrows());
             let a = ar.iter().find(|a| a.eid == 99901).unwrap();
@@ -14339,7 +14295,7 @@ mod dim_entity_tests {
             let live_mob_states = std::mem::take(&mut *live_mob_states().lock().unwrap_or_else(|e| e.into_inner()));
             let arrows = std::mem::take(&mut *arrows().lock().unwrap_or_else(|e| e.into_inner()));
             let primed = std::mem::take(&mut *primed().lock().unwrap_or_else(|e| e.into_inner()));
-            let fireworks = std::mem::take(&mut *fireworks().lock().unwrap_or_else(|e| e.into_inner()));
+            let fireworks = std::mem::take(&mut *fireworks());
             let drops = std::mem::take(&mut *drops().lock().unwrap_or_else(|e| e.into_inner()));
             let drop_pending = std::mem::take(&mut *drop_pending().lock().unwrap_or_else(|e| e.into_inner()));
             let xps = std::mem::take(&mut *xps().lock().unwrap_or_else(|e| e.into_inner()));
@@ -14394,7 +14350,7 @@ mod dim_entity_tests {
                 std::mem::take(&mut self.live_mob_states);
             *lk(arrows()) = std::mem::take(&mut self.arrows);
             *lk(primed()) = std::mem::take(&mut self.primed);
-            *lk(fireworks()) =
+            *fireworks() =
                 std::mem::take(&mut self.fireworks);
             *lk(drops()) = std::mem::take(&mut self.drops);
             *lk(drop_pending()) =
@@ -15204,8 +15160,8 @@ mod dim_entity_tests {
         arrow_tick();
         assert_eq!(*lk(&mob.hp), 15.);
         assert_eq!(*lk(&player.hp), hp);
-        assert!(lk(trident_returning()).remove(&890_003));
-        lk(trident_seen()).remove(&890_003);
+        assert!(trident_returning().remove(&890_003));
+        trident_seen().remove(&890_003);
     }
 
     #[test]
@@ -15279,7 +15235,7 @@ mod dim_entity_tests {
         assert!(nether_hp < 20.0, "the burst must hit same-dimension mobs");
         drop(ml);
         // The tick path resolves the dim off the side table and retires it.
-        lk(fireworks())
+        fireworks()
             .push(Firework {
                 eid: 88_042,
                 owner: 7,
@@ -15294,7 +15250,7 @@ mod dim_entity_tests {
             });
         set_entity_dim(88_042, DimId::from_raw(3));
         fireworks_step();
-        assert!(lk(fireworks()).is_empty());
+        assert!(fireworks().is_empty());
         assert_eq!(entity_dim_of(88_042), DimId::Overworld);
     }
 
@@ -15501,7 +15457,7 @@ mod dim_entity_pure_tests {
             Self {
                 xps: std::mem::take(&mut *lk(xps())),
                 model: std::mem::take(
-                    &mut *lk(xp_orb_model()),
+                    &mut *xp_orb_model(),
                 ),
                 entity_dims: std::mem::take(
                     &mut *wr(entity_dims()),
@@ -15513,7 +15469,7 @@ mod dim_entity_pure_tests {
     impl std::ops::Drop for OrbStores {
         fn drop(&mut self) {
             *lk(xps()) = std::mem::take(&mut self.xps);
-            *lk(xp_orb_model()) =
+            *xp_orb_model() =
                 std::mem::take(&mut self.model);
             *wr(entity_dims()) =
                 std::mem::take(&mut self.entity_dims);
@@ -15566,7 +15522,7 @@ mod dim_entity_pure_tests {
         assert_eq!(values, vec![3, 7, 17, 73]);
         // The award total is conserved and every unit is one entity.
         assert_eq!(lk(xps()).iter().map(|x| i64::from(x.val)).sum::<i64>(), 100);
-        assert!(lk(xp_orb_model())
+        assert!(xp_orb_model()
             .values()
             .all(|orb| orb.count == 1));
     }
@@ -15593,15 +15549,13 @@ mod dim_entity_pure_tests {
             Xp { eid: 41, x: 4.0, y: 60.0, z: 4.0, val: 10, age: 0 },
         ];
         xp_orb_model()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .clear();
         set_entity_dim(41, DimId::Overworld);
         assert_eq!(xp_orb_tick(|_| true), vec![41]);
         assert_eq!(lk(xps()).len(), 1);
         // Two units of ten points: the row keeps the total, the model the count.
         assert_eq!(lk(xps())[0].val, 20);
-        assert_eq!(lk(xp_orb_model()).get(&1).map(|orb| orb.count), Some(2));
+        assert_eq!(xp_orb_model().get(&1).map(|orb| orb.count), Some(2));
     }
 }
 
@@ -16200,8 +16154,8 @@ mod fix_p0_trident_tests {
         let eid = 910_010;
         let a = trident_arrow(eid, 910_011, DimId::Nether, 8.0, 2, Vec::new());
         lk(arrows()).push(a);
-        lk(trident_returning()).insert(eid);
-        lk(trident_seen()).insert(eid);
+        trident_returning().insert(eid);
+        trident_seen().insert(eid);
         lk(region()).hot.insert((1, 0));
         arrow_tick();
         lk(region()).hot.remove(&(1, 0));

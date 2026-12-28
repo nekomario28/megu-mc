@@ -1,56 +1,19 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 // Unified per-player session side-table store (`PlayerSessionStore`).
 //
-// Replaces 35 scattered per-player `OnceLock<Mutex<HashMap<i32, ...>>>` /
+// Replaces 37 scattered per-player `OnceLock<Mutex<HashMap<i32, ...>>>` /
 // `HashSet<i32>` globals with one authoritative store behind a single lock.
 // `disconnect(eid)` uses exhaustive struct destructuring (`let Self { .. } = self;`)
 // and runs automatically from `ClientInformationLease`'s `Drop`, making it a
 // compile error to add a per-player session table without cleaning it on
 // disconnect, panic unwind, or world reload.
 
-/// Projected mutable guard into one field of [`PlayerSessionStore`].
-pub(crate) struct SessionGuard<T: 'static> {
-    guard: std::sync::MutexGuard<'static, PlayerSessionStore>,
-    get: fn(&PlayerSessionStore) -> &T,
-    get_mut: fn(&mut PlayerSessionStore) -> &mut T,
-}
-
-impl<T: 'static> SessionGuard<T> {
-    #[inline]
-    fn new(
-        guard: std::sync::MutexGuard<'static, PlayerSessionStore>,
-        get: fn(&PlayerSessionStore) -> &T,
-        get_mut: fn(&mut PlayerSessionStore) -> &mut T,
-    ) -> Self {
-        Self {
-            guard,
-            get,
-            get_mut,
-        }
-    }
-}
-
-impl<T: 'static> std::ops::Deref for SessionGuard<T> {
-    type Target = T;
-
-    #[inline]
-    fn deref(&self) -> &T {
-        (self.get)(&self.guard)
-    }
-}
-
-impl<T: 'static> std::ops::DerefMut for SessionGuard<T> {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut T {
-        (self.get_mut)(&mut self.guard)
-    }
-}
-
-/// Single authoritative store for all 35 per-player session side tables.
+/// Single authoritative store for all 37 per-player session side tables.
 #[derive(Default)]
 pub(crate) struct PlayerSessionStore {
     pub(crate) ac_players: HashMap<i32, PlayerAc>,
     pub(crate) ac_rtts: HashMap<i32, u32>,
+    pub(crate) ac_rewinds: HashMap<i32, megu_core::anticheat_v2::HitboxRewindBuffer<128>>,
     pub(crate) attack_tickers: HashMap<i32, AttackTicker>,
     pub(crate) authenticated_players: HashSet<i32>,
     pub(crate) beacon_menu_anchors: HashMap<i32, DimBlockPos>,
@@ -77,6 +40,7 @@ pub(crate) struct PlayerSessionStore {
     pub(crate) player_bubble_vy: EntityIntMap<f64>,
     pub(crate) player_fire_ticks: EntityIntMap<i32>,
     pub(crate) player_last_xp_levels: HashMap<i32, i32>,
+    pub(crate) player_mechanism_sessions: HashMap<i32, PlayerMechanismSession>,
     pub(crate) portal_proximity: HashMap<i32, PortalProximitySession>,
     pub(crate) reconfigure_acked: HashSet<i32>,
     pub(crate) reconfigure_pending: HashSet<i32>,
@@ -109,6 +73,7 @@ impl PlayerSessionStore {
         let Self {
             ac_players,
             ac_rtts,
+            ac_rewinds,
             attack_tickers,
             authenticated_players,
             beacon_menu_anchors,
@@ -135,6 +100,7 @@ impl PlayerSessionStore {
             player_bubble_vy,
             player_fire_ticks,
             player_last_xp_levels,
+            player_mechanism_sessions,
             portal_proximity,
             reconfigure_acked,
             reconfigure_pending,
@@ -146,6 +112,7 @@ impl PlayerSessionStore {
 
         ac_players.remove(&eid);
         ac_rtts.remove(&eid);
+        ac_rewinds.remove(&eid);
         attack_tickers.remove(&eid);
         authenticated_players.remove(&eid);
         beacon_menu_anchors.remove(&eid);
@@ -172,6 +139,7 @@ impl PlayerSessionStore {
         player_bubble_vy.remove(&eid);
         player_fire_ticks.remove(&eid);
         player_last_xp_levels.remove(&eid);
+        player_mechanism_sessions.remove(&eid);
         portal_proximity.remove(&eid);
         reconfigure_acked.remove(&eid);
         reconfigure_pending.remove(&eid);
@@ -182,20 +150,11 @@ impl PlayerSessionStore {
     }
 }
 
-macro_rules! player_session_accessors {
-    ($( $vis:vis fn $fn_name:ident -> $field:ident : $ty:ty ; )*) => {
-        $(
-            #[inline]
-            $vis fn $fn_name() -> SessionGuard<$ty> {
-                SessionGuard::new(player_sessions(), |s| &s.$field, |s| &mut s.$field)
-            }
-        )*
-    };
-}
-
-player_session_accessors! {
+store_accessors! {
+    PlayerSessionStore, player_sessions;
     pub(crate) fn ac_players -> ac_players: HashMap<i32, PlayerAc>;
     pub(crate) fn ac_rtts -> ac_rtts: HashMap<i32, u32>;
+    pub(crate) fn ac_rewinds -> ac_rewinds: HashMap<i32, megu_core::anticheat_v2::HitboxRewindBuffer<128>>;
     pub(crate) fn attack_tickers -> attack_tickers: HashMap<i32, AttackTicker>;
     pub(crate) fn authenticated_players -> authenticated_players: HashSet<i32>;
     pub(crate) fn beacon_menu_anchors -> beacon_menu_anchors: HashMap<i32, DimBlockPos>;
@@ -222,6 +181,7 @@ player_session_accessors! {
     pub(crate) fn player_bubble_vy -> player_bubble_vy: EntityIntMap<f64>;
     pub(crate) fn player_fire_ticks -> player_fire_ticks: EntityIntMap<i32>;
     pub(crate) fn player_last_xp_levels -> player_last_xp_levels: HashMap<i32, i32>;
+    pub(crate) fn player_mechanism_sessions -> player_mechanism_sessions: HashMap<i32, PlayerMechanismSession>;
     pub(crate) fn portal_proximity -> portal_proximity: HashMap<i32, PortalProximitySession>;
     pub(crate) fn reconfigure_acked -> reconfigure_acked: HashSet<i32>;
     pub(crate) fn reconfigure_pending -> reconfigure_pending: HashSet<i32>;
@@ -240,6 +200,7 @@ mod player_session_store_tests {
         let mut store = PlayerSessionStore::default();
         let eid = 808_001;
         store.ac_rtts.insert(eid, 42);
+        store.ac_rewinds.insert(eid, Default::default());
         store.authenticated_players.insert(eid);
         store.beacon_menu_anchors.insert(eid, (DimId::Overworld, 1, 64, 2));
         store.chat_ack_offsets.insert(eid, 5);
@@ -257,22 +218,35 @@ mod player_session_store_tests {
         store.player_bubble_vy.insert(eid, 0.3);
         store.player_fire_ticks.insert(eid, 40);
         store.player_last_xp_levels.insert(eid, 9);
+        store.player_mechanism_sessions.insert(
+            eid,
+            PlayerMechanismSession {
+                xp_bar: (0, 0.0),
+                food_timer: 0,
+                menus: Arc::new(LiveMenuConnection {
+                    active: Mutex::new(None),
+                    next_id: std::sync::atomic::AtomicU8::new(1),
+                    enchantment_seed: Mutex::new(0),
+                }),
+            },
+        );
         store.reconfigure_acked.insert(eid);
         store.reconfigure_pending.insert(eid);
         store.riptide_spin.insert(eid, 15);
         store.spectator_cameras.insert(eid, 99);
         store.use_item_hand_store.insert(eid, 1);
 
-        // Keep an unrelated player untouched.
         store.player_fire_ticks.insert(eid + 1, 10);
 
         store.disconnect(eid);
         assert!(!store.ac_rtts.contains_key(&eid));
+        assert!(!store.ac_rewinds.contains_key(&eid));
         assert!(!store.authenticated_players.contains(&eid));
         assert!(!store.beacon_menu_anchors.contains_key(&eid));
         assert!(!store.client_information.contains_key(&eid));
         assert!(!store.elytra_glide_ticks.contains_key(&eid));
         assert!(!store.player_fire_ticks.contains_key(&eid));
+        assert!(!store.player_mechanism_sessions.contains_key(&eid));
         assert!(!store.spectator_cameras.contains_key(&eid));
         assert_eq!(store.player_fire_ticks.get(&(eid + 1)), Some(&10));
 

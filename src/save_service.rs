@@ -263,7 +263,7 @@ fn rebuild_derived_indexes() {
         }
     }
     let water_len = {
-        let mut wtr = waters().lock().unwrap_or_else(|e| e.into_inner());
+        let mut wtr = waters();
         for pos in waters_new {
             wtr.insert(pos);
         }
@@ -276,7 +276,7 @@ fn rebuild_derived_indexes() {
         }
     }
     {
-        let mut lavas = lavas().lock().unwrap_or_else(|e| e.into_inner());
+        let mut lavas = lavas();
         for pos in lavas_new {
             lavas.insert(pos);
         }
@@ -301,7 +301,7 @@ fn rebuild_derived_indexes() {
         }
     }
     let crop_len = {
-        let mut cg = crops().lock().unwrap_or_else(|e| e.into_inner());
+        let mut cg = crops();
         for (key, age) in crops_new {
             cg.insert(key, age);
         }
@@ -359,7 +359,7 @@ fn clear_live_world_state_for_load() {
     anvil_lock(anvil_entity_chunks()).clear();
     anvil_lock(anvil_entity_tombstones()).clear();
     anvil_lock(anvil_entity_spawns()).clear();
-    crops().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    world_runtime().clear_all();
     *generated_content().lock().unwrap_or_else(|e| e.into_inner()) =
         generated_content::Content::default();
     saved_players()

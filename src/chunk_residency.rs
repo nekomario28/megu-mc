@@ -210,8 +210,6 @@ fn live_resident_chunks() -> HashSet<DimChunkKey> {
     );
     out.extend(
         crops()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .keys()
             .map(block_chunk),
     );
@@ -280,7 +278,7 @@ fn park_evicted_chunk(dim: DimId, cx: i32, cz: i32) -> EvictedChunkArchive {
         }
     }
     {
-        let mut store = crops().lock().unwrap_or_else(|e| e.into_inner());
+        let mut store = crops();
         let keys: Vec<DimBlockPos> = store
             .keys()
             .copied()
@@ -579,8 +577,6 @@ fn rehydrate_evicted_chunk(dim: DimId, cx: i32, cz: i32) -> bool {
         }
         for (pos, age) in archive.crops {
             crops()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .insert(pos, age);
         }
         for parked in archive.mobs {
