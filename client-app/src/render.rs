@@ -70,21 +70,13 @@ thread_local! {
     // `draws` pool through `MultidrawScratch::begin`, so keeping one scratch per
     // thread lets a steady-state frame assemble its commands without rebuilding
     // those buffers from empty.
-    static MULTIDRAW_SCRATCH: RefCell<MultidrawScratch> =
-        RefCell::new(MultidrawScratch::new());
-    // Per-thread drawn-slab identities for the frame in flight, sorted and
-    // deduplicated once by `take_drawn_slabs`'s caller. The buffer outlives the
-    // frame, so its capacity is reused instead of re-allocating a `HashSet` for
-    // every frame.
+    static MULTIDRAW_SCRATCH: RefCell<MultidrawScratch> = RefCell::new(MultidrawScratch::new());
     static DRAWN_SLABS: RefCell<Vec<DrawnSlab>> = const { RefCell::new(Vec::new()) };
+    static TRANSLUCENT_SECTIONS: RefCell<Vec<(f64, SectionCoord, u8)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// One drawn section's uploaded slab: `(region origin, vertex offset, index
-/// offset)`, the identity a multi-draw submission is counted against.
 type DrawnSlab = ([i32; 3], u32, u32);
 
-/// Run `f` on the per-thread multi-draw scratch, falling back to a fresh scratch
-/// when the thread-local is already borrowed (a nested render on this thread).
 fn with_multidraw_scratch<R>(f: impl FnOnce(&mut MultidrawScratch) -> R) -> R {
     MULTIDRAW_SCRATCH.with(|cell| match cell.try_borrow_mut() {
         Ok(mut scratch) => f(&mut scratch),
@@ -92,26 +84,13 @@ fn with_multidraw_scratch<R>(f: impl FnOnce(&mut MultidrawScratch) -> R) -> R {
     })
 }
 
-/// Take this thread's drawn-slab list for one frame, or an empty list when the
-/// thread-local is already borrowed or torn down. [`recycle_drawn_slabs`]
-/// returns the buffer so its capacity survives into the next frame.
-fn take_drawn_slabs() -> Vec<DrawnSlab> {
-    DRAWN_SLABS
-        .try_with(|cell| match cell.try_borrow_mut() {
-            Ok(mut slabs) => std::mem::take(&mut *slabs),
-            Err(_) => Vec::new(),
-        })
-        .unwrap_or_default()
+fn take_tl_vec<T: 'static>(key: &'static std::thread::LocalKey<RefCell<Vec<T>>>) -> Vec<T> {
+    key.try_with(|c| c.try_borrow_mut().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default()).unwrap_or_default()
 }
 
-/// Return a finished frame's drawn-slab list to the thread-local, cleared.
-fn recycle_drawn_slabs(mut slabs: Vec<DrawnSlab>) {
-    slabs.clear();
-    let _ = DRAWN_SLABS.try_with(|cell| {
-        if let Ok(mut slot) = cell.try_borrow_mut() {
-            *slot = slabs;
-        }
-    });
+fn recycle_tl_vec<T: 'static>(key: &'static std::thread::LocalKey<RefCell<Vec<T>>>, mut v: Vec<T>) {
+    v.clear();
+    let _ = key.try_with(|c| { if let Ok(mut slot) = c.try_borrow_mut() { *slot = v; } });
 }
 
 pub const MIN_MONITOR_REFRESH_HZ: u32 = 24;
@@ -1683,14 +1662,8 @@ fn render_frame_impl(
             eye32,
         ))
     });
-    // Translucent draw list: (squared camera distance, coord, bucket draw mask).
-    let mut translucent_sections: Vec<(f64, SectionCoord, u8)> = Vec::new();
-    // Multi-draw accounting: flat list of drawn-section slab identities
-    // `(region_origin, vertex_offset, index_offset)` so MultiDraw submissions
-    // are only counted when they contain at least one drawn section's draw
-    // without allocating a nested set per visible region. The per-thread list is
-    // sorted and deduplicated once, after the draw loop.
-    let mut drawn_slabs: Vec<DrawnSlab> = take_drawn_slabs();
+    let mut translucent_sections = take_tl_vec(&TRANSLUCENT_SECTIONS);
+    let mut drawn_slabs = take_tl_vec(&DRAWN_SLABS);
 
     // Hi-Z depth prepass: rasterize opaque geometry depth-only, build the
     // max-depth pyramid, then re-run the shading pass with every section's
@@ -1833,7 +1806,7 @@ fn render_frame_impl(
 
     // Translucent pass: far sections first, `sort_translucent` order within.
     translucent_sections.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-    for (_, coord, draw_mask) in translucent_sections {
+    for &(_, coord, draw_mask) in &translucent_sections {
         let Some(packed) = world.packed_mesh(coord) else {
             continue;
         };
@@ -1915,7 +1888,8 @@ fn render_frame_impl(
             })
             .count() as u64
     });
-    recycle_drawn_slabs(drawn_slabs);
+    recycle_tl_vec(&TRANSLUCENT_SECTIONS, translucent_sections);
+    recycle_tl_vec(&DRAWN_SLABS, drawn_slabs);
 
     raster.stats.render_ms = started.elapsed().as_secs_f64() * 1000.0;
     Ok(RenderedFrame {

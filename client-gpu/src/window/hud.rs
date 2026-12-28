@@ -953,10 +953,16 @@ impl GpuApp {
             CloudMode::Fast => t_parts.push_str(" fast-clouds"),
             CloudMode::Fancy => t_parts.push_str(" fancy-clouds"),
         }
-        t_parts.push_str(&format!(" B: {}", vanilla_opts.biome_blend_radius));
-        let cpu_cores = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1);
+        let _ = std::fmt::Write::write_fmt(
+            &mut t_parts,
+            format_args!(" B: {}", vanilla_opts.biome_blend_radius),
+        );
+        static CPU_CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let cpu_cores = *CPU_CORES.get_or_init(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+        });
         let cpu_info = match host.cpu_percent {
             Some(pct) if pct.is_finite() => format!("{cpu_cores}x CPU ({pct:.0}%)"),
             _ => format!("{cpu_cores}x CPU"),

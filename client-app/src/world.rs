@@ -2480,7 +2480,7 @@ impl StoredSection {
     ) -> Option<CompressedSection> {
         let mut states = [0u32; SECTION_CELLS];
         self.palette.unpack_into(&mut states);
-        let mut lookup: HashMap<u32, u16> = HashMap::with_capacity(16);
+        let mut lookup: megu_core::hash::FastHashMap<u32, u16> = Default::default();
         let mut palette: Vec<Block> = Vec::with_capacity(16);
         let mut indices = [0u16; SECTION_CELLS];
         for (cell, &state) in states.iter().enumerate() {
@@ -2598,7 +2598,7 @@ struct EntityAnimation {
 #[derive(Default)]
 pub struct WorldAnimationHost {
     models: HashMap<String, RegisteredAnimationModel>,
-    entities: HashMap<i32, EntityAnimation>,
+    entities: megu_core::hash::FastHashMap<i32, EntityAnimation>,
 }
 
 /// Alternative name for the world's model and entity animation registry.
@@ -4616,11 +4616,11 @@ pub struct WorldState {
     /// camera-driven re-sort of a released section re-derive a valid
     /// `translucent_order` over the VRAM-resident mesh without the deleted
     /// full CPU copy.
-    released_translucent_slots: CoordMap<SectionCoord, HashMap<TranslucentSlotKey, u32>>,
+    released_translucent_slots: CoordMap<SectionCoord, megu_core::hash::FastHashMap<TranslucentSlotKey, u32>>,
     quad_counts: CoordMap<SectionCoord, usize>,
     /// Per-section 6x6 face-to-face visibility graph (including uniform-air
     /// sections) plus the renderable flag fed to `GraphCuller`.
-    visibility: HashMap<SectionCoord, SectionVisibility>,
+    visibility: CoordMap<SectionCoord, SectionVisibility>,
     /// Bumped on every `visibility` insert/remove — the lazy-cave-meshing
     /// wanted-set recompute trigger, so a block edit that opens a sealed
     /// cave re-admits its sections without polling the whole map.
@@ -5051,7 +5051,7 @@ impl WorldState {
             translucent_orders: CoordMap::default(),
             released_translucent_slots: CoordMap::default(),
             quad_counts: CoordMap::default(),
-            visibility: HashMap::new(),
+            visibility: CoordMap::default(),
             visibility_revision: 0,
             direction_buckets: CoordMap::default(),
             render_regions: RenderRegions::default(),
@@ -6654,7 +6654,7 @@ impl WorldState {
             if let Some(quads) = self.mesh_cache.mesh(coord) {
                 if quads.iter().any(quad_is_translucent) {
                     let (grouped, _) = DirectionBuckets::group(quads);
-                    let slots: HashMap<TranslucentSlotKey, u32> = grouped
+                    let slots: megu_core::hash::FastHashMap<TranslucentSlotKey, u32> = grouped
                         .iter()
                         .enumerate()
                         .filter(|(_, quad)| quad_is_translucent(quad))

@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 
-use megu_core::bloom::VoxelBitset4096;
+use megu_core::bloom::VoxelBitset4096; use megu_core::coords::{CoordMap, CoordSet};
 use megu_core::diff_engine::SubtileDiffMask;
 use megu_core::mesh_elision::{
     compute_section_fingerprint, BlockRenderTraits, ContentHashMeshCache, RemeshDecision,
@@ -1035,10 +1035,10 @@ pub struct MeshCache {
     /// `Arc` storage lets [`snapshot_section_input`](Self::snapshot_section_input)
     /// hand out lock-free [`SectionMeshInput`] jobs with zero voxel copies;
     /// [`set_cell`](Self::set_cell) copy-on-writes through `Arc::make_mut`.
-    sections: HashMap<SectionCoord, Arc<CompressedSection>>,
+    sections: CoordMap<SectionCoord, Arc<CompressedSection>>,
     /// Shared mesh payloads: identical section content across the world
     /// reuses one `Arc<MeshPayload>` via `content_meshes`.
-    meshes: HashMap<SectionCoord, Arc<MeshPayload>>,
+    meshes: CoordMap<SectionCoord, Arc<MeshPayload>>,
     /// Bounded LRU content-hash cache keyed on
     /// [`compute_section_fingerprint`] of the exact mesher preimage
     /// (blocks + light + neighbor halo, plus catalog epoch/origin/tag on
@@ -1050,20 +1050,20 @@ pub struct MeshCache {
     /// [`SectionOcclusionMask::classify_section_mutation`]: kept in sync
     /// with `sections` on every write path so buried strict-occluder
     /// swaps can be elided in O(1).
-    occlusion: HashMap<SectionCoord, SectionOcclusionMask>,
+    occlusion: CoordMap<SectionCoord, SectionOcclusionMask>,
     /// Per-section lazy radix sorter for translucent re-sorts, keyed on
     /// `mesh_revisions` so rebuilt geometry always re-sorts once.
-    sort_caches: HashMap<SectionCoord, TranslucentSortCache>,
+    sort_caches: CoordMap<SectionCoord, TranslucentSortCache>,
     /// Render descriptors measured from the built quads
     /// ([`quads_render_meta`]) on every `meshes` write: protrusion span and
     /// non-axis-geometry flag for the renderer's portal-BFS and draw-bucket
     /// planners. `vis_bits` stays EMPTY — portal connectivity is the
     /// world's `SectionVisibility` graph's job.
-    render_metas: HashMap<SectionCoord, SectionRenderMetadata>,
+    render_metas: CoordMap<SectionCoord, SectionRenderMetadata>,
     /// Monotonic mesh-content revision per section; bumped on every
     /// `meshes` write so a [`TranslucentSortCache`] proves its cached
     /// order still describes the stored quads.
-    mesh_revisions: HashMap<SectionCoord, u64>,
+    mesh_revisions: CoordMap<SectionCoord, u64>,
     next_mesh_revision: u64,
     dirty: BTreeSet<SectionCoord>,
     /// Lazy-cave-meshing admission set (Megu Settings → Video → Lazy Cave
@@ -1077,15 +1077,15 @@ pub struct MeshCache {
     /// degrading to a whole-section remesh. Invariant: an entry exists for
     /// every coordinate in `dirty`; [`SubtileDiffMask::ALL`] marks paths
     /// whose dirty extent is the whole section.
-    subtile_masks: HashMap<SectionCoord, SubtileDiffMask>,
+    subtile_masks: CoordMap<SectionCoord, SubtileDiffMask>,
     /// FIFO queue of coordinates whose mesh was rebuilt or re-sorted and not
     /// yet collected through `take_dirty_mesh_coords`. `rebuilt_pending`
     /// deduplicates so each coordinate appears at most once.
     rebuilt: VecDeque<SectionCoord>,
-    rebuilt_pending: HashSet<SectionCoord>,
+    rebuilt_pending: CoordSet<SectionCoord>,
     /// Metadata of sections whose opaque CPU quads were released after
     /// upload; cleared when the section is rebuilt, replaced or removed.
-    released_meta: HashMap<SectionCoord, ReleasedMeshMeta>,
+    released_meta: CoordMap<SectionCoord, ReleasedMeshMeta>,
     missing: MissingNeighbor,
     /// Camera position of the last committed translucent sort.
     sort_origin: Option<[f32; 3]>,
@@ -1108,20 +1108,20 @@ pub struct MeshCache {
 impl Default for MeshCache {
     fn default() -> Self {
         Self {
-            sections: HashMap::new(),
-            meshes: HashMap::new(),
+            sections: CoordMap::default(),
+            meshes: CoordMap::default(),
             content_meshes: ContentHashMeshCache::new(CONTENT_MESH_CAPACITY),
-            occlusion: HashMap::new(),
-            sort_caches: HashMap::new(),
-            render_metas: HashMap::new(),
-            mesh_revisions: HashMap::new(),
+            occlusion: CoordMap::default(),
+            sort_caches: CoordMap::default(),
+            render_metas: CoordMap::default(),
+            mesh_revisions: CoordMap::default(),
             next_mesh_revision: 0,
             dirty: BTreeSet::new(),
             wanted: None,
-            subtile_masks: HashMap::new(),
+            subtile_masks: CoordMap::default(),
             rebuilt: VecDeque::new(),
-            rebuilt_pending: HashSet::new(),
-            released_meta: HashMap::new(),
+            rebuilt_pending: CoordSet::default(),
+            released_meta: CoordMap::default(),
             missing: MissingNeighbor::default(),
             sort_origin: None,
             resort_threshold: DEFAULT_RESORT_THRESHOLD,
@@ -2115,7 +2115,7 @@ impl MeshCache {
     }
 
     fn build_sections_with_baked_models(
-        sections: &HashMap<SectionCoord, Arc<CompressedSection>>,
+        sections: &CoordMap<SectionCoord, Arc<CompressedSection>>,
         missing: MissingNeighbor,
         coord: SectionCoord,
         cache: &mut BakedBlockStateCache,
@@ -2158,7 +2158,7 @@ impl MeshCache {
     }
 
     fn build_sections(
-        sections: &HashMap<SectionCoord, Arc<CompressedSection>>,
+        sections: &CoordMap<SectionCoord, Arc<CompressedSection>>,
         missing: MissingNeighbor,
         coord: SectionCoord,
     ) -> Vec<Quad> {
