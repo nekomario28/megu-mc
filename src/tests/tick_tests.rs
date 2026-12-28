@@ -1730,7 +1730,7 @@ fn pickup_tick_tries_the_next_player_but_never_inserts_a_stale_stack() {
 fn pickup_tick_refuses_a_drop_inside_its_pickup_delay() {
     let _guard = world_guard();
     let _snapshot = WorldSnapshot::take();
-    set_test_region(HashSet::from([(0, 0)]), HashSet::new());
+    set_test_region(HashSet::from([(0, 0)]), HashSet::new()); set_block(0, 69, 0, name_to_state("stone").unwrap());
     let (client, mut receiver) = client_pair();
     let stone = name_to_item("stone").unwrap();
     let eid = client.eid;
@@ -1913,7 +1913,7 @@ fn pickup_tick_collects_at_the_delay_and_reports_the_original_count() {
 fn pickup_tick_delay_boundary_keeps_the_partial_insert_and_leftover() {
     let _guard = world_guard();
     let _snapshot = WorldSnapshot::take();
-    set_test_region(HashSet::from([(0, 0)]), HashSet::new());
+    set_test_region(HashSet::from([(0, 0)]), HashSet::new()); set_block(0, 69, 0, name_to_state("stone").unwrap());
     let (client, mut receiver) = client_pair();
     let stone = name_to_item("stone").unwrap();
     let dirt = name_to_item("dirt").unwrap();
@@ -2045,7 +2045,7 @@ fn pickup_tick_delay_keeps_the_next_player_eligible() {
 fn pickup_tick_excludes_spectator_and_dead_players() {
     let _guard = world_guard();
     let _snapshot = WorldSnapshot::take();
-    set_test_region(HashSet::from([(0, 0)]), HashSet::new());
+    set_test_region(HashSet::from([(0, 0)]), HashSet::new()); set_block(0, 69, 0, name_to_state("stone").unwrap());
     let (spectator, mut spectator_rx) = client_pair();
     spectator.gm.set(3);
     spectator.seen.lock_unpoison().insert(9201);

@@ -194,13 +194,13 @@ fn live_panda_eat_snack(me: &Client, mob: &Mob, held_it: i64, hand_slot: i16) {
     // `spawnAtLocation`ed first unless the player is sneaking.
     let sneaking = me.sneaking.get();
     let (old, equip_packet) = {
-        let mut equipment = mob_equipment();
-        let eq = equipment.entry(mob.eid).or_insert_with(|| {
-            default_mob_equipment("panda", DIFFICULTY.load(Ordering::Relaxed), 0)
-        });
+        let mut sides = entity_sides();
+        let EntitySideStore { equipment, wolf_body_armor, .. } = &mut *sides;
+        let eq = equipment.entry(mob.eid)
+            .or_insert_with(|| default_mob_equipment("panda", DIFFICULTY.load(Ordering::Relaxed), 0));
         let old = eq.get(EquipmentSlot::MainHand).clone();
         eq.set(EquipmentSlot::MainHand, (held_it, 1, Vec::new()));
-        (old, encode_set_equipment(mob.eid, eq))
+        (old, encode_set_equipment_with_body(mob.eid, eq, wolf_body_armor.get(&mob.eid).filter(|st| st.1 > 0)))
     };
     broadcast_seen(mob.eid, move |_| (0x5b, equip_packet.clone()));
     if old.1 > 0 && !sneaking {

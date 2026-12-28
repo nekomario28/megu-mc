@@ -149,6 +149,7 @@ fn walk_attack_swim_sneak_elytra_and_hurt_are_deterministic() {
         },
         EntityPose {
             swimming: true,
+            swim_amount: 1.0,
             ..base
         },
         EntityPose {

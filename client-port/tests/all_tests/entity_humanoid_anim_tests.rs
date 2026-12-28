@@ -622,23 +622,29 @@ fn player_second_layer_boxes_match_vanilla_dims_uvs_and_inflate() {
         let uvs = quads_with_cube_uv(&layered, model_size, tex_off, [64, 64], false);
         assert_eq!(uvs.len(), 6, "{name}: exactly one overlay cube");
     }
-    // Vanilla inflates: hat +0.5 px (0.03125 blocks per side), the rest
-    // +0.25 px (0.015625). The overlay span must exceed its base part span
-    // by exactly twice the inflate on every axis the cube shares.
+    // Vanilla inflates (`PlayerRenderer.scale = 0.9375f`): hat +0.5 px, the
+    // rest +0.25 px in player model pixels (`0.9375 / 16.0` blocks/px). The
+    // overlay span must exceed its base part span by exactly twice the inflate
+    // on every axis the cube shares.
+    let player_px = 0.9375 / 16.0;
     let hat_span = x_span(&cube_quad_positions(
         &layered, [8.0, 8.0, 8.0], [32, 0], [64, 64], false,
     ));
     let head_span = x_span(&cube_quad_positions(
         &layered, [8.0, 8.0, 8.0], [0, 0], [64, 64], false,
     ));
-    close(hat_span - head_span, 2.0 * 0.5 / 16.0, "hat inflate +0.5px");
+    close(hat_span - head_span, 2.0 * 0.5 * player_px, "hat inflate +0.5px");
     let jacket_span = x_span(&cube_quad_positions(
         &layered, [8.0, 12.0, 4.0], [16, 32], [64, 64], false,
     ));
     let torso_span = x_span(&cube_quad_positions(
         &layered, [8.0, 12.0, 4.0], [16, 16], [64, 64], false,
     ));
-    close(jacket_span - torso_span, 2.0 * 0.25 / 16.0, "jacket inflate +0.25px");
+    close(
+        jacket_span - torso_span,
+        2.0 * 0.25 * player_px,
+        "jacket inflate +0.25px",
+    );
     // Slim sleeves follow the slim arm width (`fwp` slim arm = 3 px).
     let slim_layered = build_entity_rig_mesh(
         spec,
@@ -900,7 +906,10 @@ fn fall_flying_and_swimming_body_pitch_matches_player_renderer() {
         ),
         "fall_fly_ticks is player-only"
     );
-    assert_eq!(
+    // `HumanoidModel.setupAnim` (`fud.a:105,192`) applies `swimAmount` to every
+    // humanoid rig (including zombies), whereas `PlayerRenderer.setupRotations`
+    // body pitch (`fall_fly_ticks`) is player-only.
+    assert_ne!(
         build_entity_rig_mesh(
             zombie,
             EntityPose {
@@ -919,7 +928,7 @@ fn fall_flying_and_swimming_body_pitch_matches_player_renderer() {
                 ..EntityPose::default()
             },
         ),
-        "swim_amount is player-only"
+        "HumanoidModel.setupAnim applies swim_amount to all bipeds"
     );
 }
 

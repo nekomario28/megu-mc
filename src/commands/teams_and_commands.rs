@@ -6012,20 +6012,14 @@ fn advancement_query_scope(tracker: &AdvancementTracker, scope: &[&str]) -> Resu
 
 /// Live-tracker completion: criteria-complete for registered definitions, the
 /// persisted earned set for datapack-only ids.
-fn advancement_query_done(tracker: &AdvancementTracker, player: &str, id: &str) -> bool {
+fn advancement_query_done(tracker: &AdvancementTracker, done: &HashMap<String, HashSet<String>>, player: &str, id: &str) -> bool {
     match tracker.definition(id) {
         Some(definition) => tracker.criteria_complete(player, definition),
-        None => adv_done()
-            .get(player)
-            .is_some_and(|earned| earned.contains(id)),
+        None => done.get(player).is_some_and(|earned| earned.contains(id)),
     }
 }
 
-fn run_advancement_query(
-    tracker: &AdvancementTracker,
-    targets: &[Arc<Client>],
-    scope: &[&str],
-) -> String {
+fn run_advancement_query(tracker: &AdvancementTracker, done: &HashMap<String, HashSet<String>>, targets: &[Arc<Client>], scope: &[&str]) -> String {
     let ids = match advancement_query_scope(tracker, scope) {
         Ok(ids) => ids,
         Err(error) => return error,
@@ -6035,7 +6029,7 @@ fn run_advancement_query(
         .map(|player| {
             if let ["only", id] = scope {
                 let id = ids.first().map(String::as_str).unwrap_or(id);
-                if advancement_query_done(tracker, &player.name, id) {
+                if advancement_query_done(tracker, done, &player.name, id) {
                     return format!("{} has completed advancement {}", player.name, id);
                 }
                 if let Some(definition) = tracker.definition(id) {
@@ -6065,7 +6059,7 @@ fn run_advancement_query(
             }
             let granted = ids
                 .iter()
-                .filter(|id| advancement_query_done(tracker, &player.name, id))
+                .filter(|id| advancement_query_done(tracker, done, &player.name, id))
                 .count();
             format!(
                 "{} has completed {} of {} advancements",

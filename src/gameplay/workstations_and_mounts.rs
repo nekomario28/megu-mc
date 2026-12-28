@@ -919,23 +919,11 @@ fn wm_stack_decode(b: &[u8]) -> Option<(Stack, usize)> {
         .then_some(((item, cnt as u8, comps), p))
 }
 
-// `ClientboundSetEquipmentPacket` body: VarInt entity id, then one or more
-// (slot byte, ItemStack) entries; bit 0x80 marks every entry except the last.
-fn encode_set_equipment(eid: i32, eq: &EntityEquipment) -> Vec<u8> {
-    // The wolf body slot is authoritative in the `WOLF_BODY_ARMOR` side table:
-    // merge the live stack so fresh trackers see the armor a wolf is actually
-    // wearing, replacing any stale row the shared table happens to carry. The
-    // body entry always sorts last (slot 6), so it simply closes the packet.
-    let body_armor = live_wolf_body_armor(eid);
-    let entries: Vec<(u8, &Stack)> = eq
-        .slots
-        .iter()
-        .enumerate()
-        .filter(|(i, st)| {
-            st.1 > 0 && (*i != EquipmentSlot::Body as usize || body_armor.is_none())
-        })
-        .map(|(i, st)| (i as u8, st))
-        .collect();
+// `ClientboundSetEquipmentPacket` body: lock-free core + wolf-body-armor wrapper.
+fn encode_set_equipment_with_body(eid: i32, eq: &EntityEquipment, body_armor: Option<&Stack>) -> Vec<u8> {
+    let entries: Vec<(u8, &Stack)> = eq.slots.iter().enumerate()
+        .filter(|(i, st)| st.1 > 0 && (*i != EquipmentSlot::Body as usize || body_armor.is_none()))
+        .map(|(i, st)| (i as u8, st)).collect();
     let mut p = Vec::new();
     write_varint(&mut p, i64::from(eid));
     let entry_count = entries.len() + usize::from(body_armor.is_some());
@@ -945,9 +933,12 @@ fn encode_set_equipment(eid: i32, eq: &EntityEquipment) -> Vec<u8> {
     }
     if let Some(armor) = body_armor {
         p.push(EquipmentSlot::Body as u8);
-        p.extend_from_slice(&slot_wire(&armor));
+        p.extend_from_slice(&slot_wire(armor));
     }
     p
+}
+fn encode_set_equipment(eid: i32, eq: &EntityEquipment) -> Vec<u8> {
+    encode_set_equipment_with_body(eid, eq, live_wolf_body_armor(eid).as_ref())
 }
 
 #[cfg(test)]

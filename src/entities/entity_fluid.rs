@@ -1739,6 +1739,10 @@ mod entity_fluid_tests {
         set_block(4, 61, 0, bubble);
         assert!(player_eye_in_water(4.5, 60.0, 0.5, false, false));
         assert!(!player_drowning_submerged(DimId::Overworld, 4.5, 60.0, 0.5, false, false));
+        // Clear the waterlogged bubble column above before placing lava, so
+        // vanilla `LiquidBlock.shouldSpreadLiquid` does not solidify the lava
+        // into cobblestone on place.
+        set_block(4, 61, 0, 0);
         set_block(4, 60, 0, 102); // flowing lava level 6
         assert!(player_in_lava(DimId::Overworld, 4.5, 60.0, 0.5, false, false));
 
@@ -1938,8 +1942,10 @@ mod entity_fluid_tests {
             creeper_water.clone(),
         ]);
 
+        creeper_ignited().insert(creeper_water.eid);
         refresh_hot();
         mob_tick();
+        creeper_ignited().remove(&creeper_water.eid);
 
         WORLD_TIME.store(old_world_time, Ordering::Relaxed);
         TICK.store(old_tick, Ordering::Relaxed);

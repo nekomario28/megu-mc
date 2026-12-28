@@ -645,6 +645,7 @@ fn chunk_gen_and_natural_spawning_cover_passive_aquatic_and_end() {
         crate::set_block_dim(dim, x, y, z, state);
     };
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert!(crate::worldgen::init(0, crate::name_to_state), "overworld");
         // First-visit creature herds: one pass per dimension+chunk.
         assert!(crate::live_chunkgen_visit(DimId::Overworld, 41, -17));
         assert!(

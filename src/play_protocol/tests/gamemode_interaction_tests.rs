@@ -200,9 +200,17 @@ fn survival_start_then_stop_breaks_the_block() {
     let started = me.actions.lock_unpoison().dig.is_some();
     let after_start = block_at(x, y, z);
 
-    // STOP_DESTROY_BLOCK on the very next packet, long before any
-    // tick-derived estimate would have elapsed.
+    // STOP_DESTROY_BLOCK on the same tick (progress = 8.0 / 1.5 / 30.0 * 1 < 0.7)
+    // follows Vanilla `ServerPlayerGameMode.handleBlockBreakAction`: it schedules
+    // a delayed destroy (clearing `is_destroying_block`) instead of breaking immediately.
     crate::mod_lifecycle_wire_tests::dig(&me, 0, 2, (x, y, z), 2);
+    let after_early_stop = block_at(x, y, z);
+
+    // A fresh START followed by enough elapsed ticks to reach the 0.7 threshold
+    // (4 ticks * 8.0 / 1.5 / 30.0 = 0.711 >= 0.7) breaks immediately on STOP.
+    crate::mod_lifecycle_wire_tests::dig(&me, 0, 0, (x, y, z), 3);
+    TICK_IDX.fetch_add(3, Ordering::Relaxed);
+    crate::mod_lifecycle_wire_tests::dig(&me, 0, 2, (x, y, z), 4);
     let after_stop = block_at(x, y, z);
     let pending = me.actions.lock_unpoison().dig.is_some();
 
@@ -214,9 +222,13 @@ fn survival_start_then_stop_breaks_the_block() {
         after_start, stone,
         "START_DESTROY_BLOCK alone never breaks the block"
     );
+    assert_eq!(
+        after_early_stop, stone,
+        "same-tick STOP below 0.7 progress schedules delayed destroy instead of instant break"
+    );
     assert_ne!(
         after_stop, stone,
-        "the client's STOP_DESTROY_BLOCK destroys the block"
+        "STOP_DESTROY_BLOCK once elapsed progress >= 0.7 destroys the block"
     );
     assert!(!pending, "the break clears the pending dig record");
 }

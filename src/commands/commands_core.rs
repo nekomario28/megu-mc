@@ -5426,7 +5426,7 @@ fn run_advancement_command(args: &[&str], source: Option<&Arc<Client>>) -> Strin
     }
     let mut adv_state = lock_advancement_progress();
     if *action == "query" {
-        return run_advancement_query(&adv_state.tracker, &targets, scope);
+        return run_advancement_query(&adv_state.tracker, &adv_state.done, &targets, scope);
     }
     let now = advancement_time_ms();
     let mut replies = Vec::new();

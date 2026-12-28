@@ -443,12 +443,18 @@ fn try_fill_water_bottle(me: &Arc<Client>, dim: DimId, pos: BlockPos, held_slot:
 /// take) and the 0x5b SetEquipment broadcast rebuilds the hand client-side.
 fn sync_mob_main_hand(target: i32, spec_name: &str, stack: Stack) {
     let packet = {
-        let mut equipment = mob_equipment();
+        let mut sides = entity_sides();
+        let EntitySideStore {
+            equipment,
+            wolf_body_armor,
+            ..
+        } = &mut *sides;
         let eq = equipment.entry(target).or_insert_with(|| {
             default_mob_equipment(spec_name, DIFFICULTY.load(Ordering::Relaxed), 0)
         });
         eq.set(EquipmentSlot::MainHand, stack);
-        encode_set_equipment(target, eq)
+        let body_armor = wolf_body_armor.get(&target).filter(|st| st.1 > 0);
+        encode_set_equipment_with_body(target, eq, body_armor)
     };
     broadcast_seen_packet(target, 0x5b, &packet);
 }

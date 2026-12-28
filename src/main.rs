@@ -2395,16 +2395,13 @@ fn thunder_hit_convert(mob: &Mob, conversion: ThunderHitConversion) -> bool {
                 .map(|spec| spec.name)
                 .unwrap_or("");
             let packet = {
-                let mut equipment = mob_equipment();
+                let mut sides = entity_sides();
+                let EntitySideStore { equipment, wolf_body_armor, .. } = &mut *sides;
                 let eq = equipment.entry(new_eid).or_insert_with(|| {
-                    default_mob_equipment(
-                        spec_name,
-                        DIFFICULTY.load(Ordering::Relaxed),
-                        world_rng::next_u64(),
-                    )
+                    default_mob_equipment(spec_name, DIFFICULTY.load(Ordering::Relaxed), world_rng::next_u64())
                 });
                 eq.set(EquipmentSlot::MainHand, (item, 1, Vec::new()));
-                encode_set_equipment(new_eid, eq)
+                encode_set_equipment_with_body(new_eid, eq, wolf_body_armor.get(&new_eid).filter(|st| st.1 > 0))
             };
             broadcast_seen(new_eid, move |_c| (0x5b, packet.clone()));
         }
@@ -5980,10 +5977,9 @@ fn live_mob_interact(client: &Client, target: i32, slot: i16) -> bool {
     let mut tame_status = None;
     let mut pet_hp = None;
     let consumed = {
-        let mut states = live_mob_states();
-        let state = states
-            .entry(target)
-            .or_insert_with(|| LiveMobState::new(mob.etype));
+        let mut sides = entity_sides();
+        let EntitySideStore { live_mob_states: states, ages, .. } = &mut *sides;
+        let state = states.entry(target).or_insert_with(|| LiveMobState::new(mob.etype));
         match &mut state.behavior {
             Some(MobBehaviorState::Piglin(piglin)) => piglin.offer(client.eid, item),
             Some(MobBehaviorState::Wolf(pet) | MobBehaviorState::Cat(pet)) => {
@@ -6020,10 +6016,7 @@ fn live_mob_interact(client: &Client, target: i32, slot: i16) -> bool {
                                 pet_hp = Some(next_hp);
                                 true
                             } else {
-                                let age = live_mob_ages()
-                                    .get(&mob.eid)
-                                    .copied()
-                                    .unwrap_or(0);
+                                let age = ages.get(&mob.eid).copied().unwrap_or(0);
                                 let love = mob.love.get();
                                 let can_feed = age < 0 || (age == 0 && love == 0);
                                 if !can_feed {

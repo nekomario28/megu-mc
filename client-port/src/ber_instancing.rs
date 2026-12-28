@@ -2612,7 +2612,7 @@ fn ber_sign_text_boards(
         let x1 = origin[0] + width * 0.5;
         let z = origin[2];
         let points = if back {
-            [[x1, bottom, z], [x1, top, z], [x0, top, z], [x0, bottom, z]]
+            [[x1, bottom, z], [x0, bottom, z], [x0, top, z], [x1, top, z]]
         } else {
             [[x0, bottom, z], [x1, bottom, z], [x1, top, z], [x0, top, z]]
         };
@@ -6119,17 +6119,16 @@ where
         .chain(vel.iter())
         .all(|value| value.is_finite())
 }
-/// `Particle.tick()` (`gcn.a()V`) in its bytecode order: increment `age`,
-/// remove when `age >= lifetime`, gravity, the collision-clipped move, the
-/// blocked-Y speed-up, friction, then the on-ground `0.7` on X/Z.
+/// `Particle.tick()` (`gcn.a()V`): remove when `age >= lifetime` (post-inc
+/// `age++ >= lifetime`), gravity, clipped move, Y-blocked speedup, friction.
 fn particle_tick<F>(ticks: &mut VanillaParticleTicks, blocks: &mut F, speed_up: bool) -> bool
 where
     F: FnMut([f64; 6]) -> Vec<[f64; 6]>,
 {
-    ticks.age += 1;
     if ticks.age >= ticks.lifetime {
         return false;
     }
+    ticks.age += 1;
     ticks.vel[1] -= 0.04 * f64::from(ticks.gravity);
     let y_before = ticks.pos[1];
     terrain_move(ticks, blocks);

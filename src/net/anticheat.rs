@@ -1567,6 +1567,7 @@ fn ac_check_attack(me: &Client, dim: DimId, target: [f64; 3], target_eid: i32) -
     // intact instead of tripping a hardcoded 3.6 cap.
     let ac_max_reach = ac_entity_interaction_reach(me);
     let tick = TICK_IDX.load(Ordering::Relaxed);
+    let rtt_tol = (ac_player_rtt_ms(me.eid) as f32 / 1000.0 * 3.0).clamp(0.05, 0.5);
     let rewind_miss = {
         let map = ac_rewinds();
         map.get(&target_eid).is_some_and(|buf| {
@@ -1582,8 +1583,7 @@ fn ac_check_attack(me: &Client, dim: DimId, target: [f64; 3], target_eid: i32) -
                         ],
                         ac_max_reach,
                         tick,
-                        (ac_player_rtt_ms(me.eid) as f32 / 1000.0 * 3.0)
-                            .clamp(0.05, 0.5),
+                        rtt_tol,
                     )
                     .is_none()
         })

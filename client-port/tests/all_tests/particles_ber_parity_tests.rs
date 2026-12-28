@@ -332,7 +332,7 @@ fn shulker_lid_moves_along_facing_and_has_separate_face_uvs() {
                 .sum::<f32>()
                 / 24.0
         };
-        assert!(((lid_center(&open) - lid_center(&closed)) * sign - 0.14).abs() < 1e-5);
+        assert!(((lid_center(&open) - lid_center(&closed)) * sign - 0.5).abs() < 1e-5);
         for (i, face) in open.quads[..6].iter().enumerate() {
             assert_eq!(face.tint_index, BerDyeColor::Cyan.tint_index());
             assert!(face.uv.iter().flatten().all(|v| (0.0..=1.0).contains(v)));
@@ -661,6 +661,7 @@ fn extended_ber_classifier_covers_vanilla_registry_families() {
 #[test]
 fn ber_draws_only_what_the_block_model_does_not() {
     use megu_client_mesh::ber_instancing::{ber_packed_rgb, BER_PACKED_RGB_FLAG};
+    use megu_client_mesh::vanilla_plus_3d::beacon_beam_glow_tint;
 
     let tints = |kind: VanillaBerExtendedKind, state: VanillaBerExtendedState| -> Vec<i32> {
         let mut ids: Vec<i32> = build_extended_ber_mesh(kind, state)
@@ -723,10 +724,14 @@ fn ber_draws_only_what_the_block_model_does_not() {
         !beam.is_empty() && beam.iter().all(|id| id & BER_PACKED_RGB_FLAG != 0),
         "an active beacon emits only the packed-colour beam, got {beam:?}"
     );
+    let mut expected_beam = vec![
+        ber_packed_rgb([1.0, 0.0, 0.0]),
+        beacon_beam_glow_tint([1.0, 0.0, 0.0]),
+    ];
+    expected_beam.sort_unstable();
     assert_eq!(
-        beam,
-        vec![ber_packed_rgb([1.0, 0.0, 0.0])],
-        "the beam's material is the block entity's own colour word"
+        beam, expected_beam,
+        "the beam emits inner opaque and outer translucent glow colour words"
     );
     assert!(
         tints(
@@ -932,10 +937,14 @@ fn beacon_beam_sections_stack_coloured_segments_to_the_render_cap() {
         },
     );
     assert_eq!(single.quads.len(), 8, "one inner + one glow segment");
-    assert!(single
-        .quads
+    let inner_tint = ber_packed_rgb([1.0, 1.0, 1.0]);
+    let glow_tint = megu_client_mesh::vanilla_plus_3d::beacon_beam_glow_tint([1.0, 1.0, 1.0]);
+    assert!(single.quads[..4]
         .iter()
-        .all(|quad| quad.tint_index == ber_packed_rgb([1.0, 1.0, 1.0])));
+        .all(|quad| quad.tint_index == inner_tint));
+    assert!(single.quads[4..]
+        .iter()
+        .all(|quad| quad.tint_index == glow_tint));
     let [lo, hi] = mesh_extents(&single);
     assert_close(lo[1], 0.0, 1.0e-4, "the beam starts at the block's own y");
     assert_close(
@@ -1634,20 +1643,21 @@ fn sign_text_boards_emit_front_and_back_carriers_with_dye_and_glow() {
     assert_eq!(carriers.len(), 2, "front+back text carriers expected");
 
     let metrics = sign_text_metrics(false);
-    let width = (metrics.max_width_px * metrics.px_to_block).min(0.56);
+    let width = metrics.max_width_px * metrics.px_to_block;
     let front_height = 4.0 * metrics.line_height_px * metrics.px_to_block;
     let back_height = 2.0 * metrics.line_height_px * metrics.px_to_block;
+    let text_z = megu_client_mesh::ber_vanilla_parity::SIGN_TEXT_OFFSET[2];
     for quad in &carriers {
         let z = quad.positions[0][2];
         let ys: Vec<f32> = quad.positions.iter().map(|p| p[1]).collect();
         let height = ys.iter().cloned().fold(f32::NEG_INFINITY, f32::max)
             - ys.iter().cloned().fold(f32::INFINITY, f32::min);
-        if (z - 0.547).abs() < 1e-4 {
+        if (z - (0.5 + text_z)).abs() < 1e-4 {
             // Front carrier faces +z on the board's front face.
             assert!(quad.normal[2] > 0.9, "front carrier normal {:?}", quad.normal);
             assert!((height - front_height).abs() < 1e-4, "front height {height}");
         } else {
-            assert!((z - 0.453).abs() < 1e-4, "back carrier z {z}");
+            assert!((z - (0.5 - text_z)).abs() < 1e-4, "back carrier z {z}");
             assert!(quad.normal[2] < -0.9, "back carrier normal {:?}", quad.normal);
             assert!((height - back_height).abs() < 1e-4, "back height {height}");
         }
