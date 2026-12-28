@@ -18,7 +18,7 @@ def read(path):
 def findings():
     feature = read("worldgen/src/feature.rs")
     main = read("src/main.rs")
-    save = read("src/save_service.rs")
+    save = read("src/persistence/save_service.rs")
     single = read("worldgen/src/single_piece_structures.rs")
     template = read("worldgen/src/structure_template.rs")
     ocean = read("worldgen/src/template_structures.rs")

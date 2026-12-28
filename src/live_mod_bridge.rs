@@ -79,29 +79,17 @@
 // file-scoped audit masks them exactly as it did when they lived here.
 // ---------------------------------------------------------------------------
 
-include!("live_mod_bridge_suite_core.rs");
-include!("live_mod_bridge_loot.rs");
-include!("live_mod_bridge_jar_adapt.rs");
-include!("live_mod_bridge_runtime.rs");
-include!("live_mod_bridge_caps.rs");
-include!("live_mod_bridge_cap_registry.rs");
-include!("live_mod_bridge_gui.rs");
-include!("live_mod_bridge_block_use.rs");
-include!("live_mod_bridge_payloads.rs");
-include!("live_mod_bridge_season.rs");
-include!("live_mod_bridge_magic.rs");
-include!("live_mod_bridge_tick.rs");
-include!("live_mod_bridge_create_catalog.rs");
-include!("live_mod_bridge_create_rt.rs");
-include!("live_mod_bridge_optimizer.rs");
-include!("live_mod_bridge_stubs.rs");
-include!("live_mod_bridge_hooks_entity.rs");
-include!("live_mod_bridge_hooks_lifecycle.rs");
-include!("live_mod_bridge_respawn.rs");
-include!("live_mod_bridge_tests_a.rs");
-include!("live_mod_bridge_tests_hooks.rs");
-include!("live_mod_bridge_tests_respawn.rs");
-include!("live_mod_bridge_tests_wire_a.rs");
-include!("live_mod_bridge_tests_wire_b.rs");
-include!("live_mod_bridge_tests_create_a.rs");
-include!("live_mod_bridge_tests_create_b.rs");
+include!("live_mod_bridge/suite_runtime.rs");
+include!("live_mod_bridge/jar_adapt.rs");
+include!("live_mod_bridge/caps_and_gui.rs");
+include!("live_mod_bridge/world_surfaces.rs");
+include!("live_mod_bridge/tick_and_stubs.rs");
+include!("live_mod_bridge/create_catalog.rs");
+include!("live_mod_bridge/create_rt.rs");
+include!("live_mod_bridge/optimizer.rs");
+include!("live_mod_bridge/lifecycle_hooks.rs");
+include!("live_mod_bridge/tests_core.rs");
+include!("live_mod_bridge/tests_wire_a.rs");
+include!("live_mod_bridge/tests_wire_b.rs");
+include!("live_mod_bridge/tests_create_a.rs");
+include!("live_mod_bridge/tests_create_b.rs");

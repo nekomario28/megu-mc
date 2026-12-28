@@ -318,7 +318,7 @@ pub(crate) fn tick(tag:&mut Tag,origin:Pos,world:&mut impl World,random:&mut Lcg
 }
 
 #[cfg(all(test, megu_vanilla_data))]
-#[path = "spawner_tests.rs"]
+#[path = "tests/spawner_tests.rs"]
 mod tests;
 
 #[cfg(test)]

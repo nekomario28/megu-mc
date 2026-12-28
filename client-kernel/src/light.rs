@@ -5,7 +5,7 @@ use crate::Error;
 // accessors for the facts it keeps private.
 #[allow(dead_code, clippy::all)]
 pub(crate) mod owner {
-    include!("../../src/lighting.rs");
+    include!("../../src/world/lighting.rs");
 
     use super::LightFact;
     use crate::Error;

@@ -3,7 +3,7 @@
 // while keeping one flat root-crate scope (zero new root `mod` nodes for
 // `rust_module_graph.py` and flat `src/*.rs` for `debt_ratchet.sh`).
 
-include!("play_protocol_part_01.rs");
+include!("play_protocol/part_01.rs");
 
 fn read_packet(s: &mut TcpStream, deadline: Instant) -> Option<(i64, Vec<u8>)> {
     // Test fixtures use this helper for the play phase as well as login and
@@ -20,62 +20,44 @@ fn read_packet(s: &mut TcpStream, deadline: Instant) -> Option<(i64, Vec<u8>)> {
     read_login_frame_cap(s, deadline, None, max_frame, false)
 }
 
-include!("play_protocol_part_02.rs");
-include!("play_protocol_part_03.rs");
-include!("play_protocol_part_04.rs");
-include!("play_protocol_tests_part_01.rs");
-include!("play_protocol_part_05.rs");
-include!("play_protocol_tests_part_02.rs");
-include!("play_protocol_part_06.rs");
-include!("play_protocol_tests_part_03.rs");
-include!("play_protocol_part_07.rs");
-include!("play_protocol_part_08.rs");
-include!("play_protocol_tests_part_04.rs");
-include!("play_protocol_part_09.rs");
-include!("play_protocol_tests_part_05.rs");
-include!("play_protocol_part_10.rs");
-include!("play_protocol_tests_part_06.rs");
-include!("play_protocol_part_11.rs");
-include!("play_protocol_part_12.rs");
-include!("play_protocol_part_13.rs");
-include!("play_protocol_part_14.rs");
-include!("play_protocol_tests_part_07.rs");
-include!("play_protocol_part_15.rs");
-include!("play_protocol_part_16.rs");
-include!("play_protocol_tests_part_08.rs");
-include!("play_protocol_part_17.rs");
-include!("play_protocol_tests_part_09.rs");
+include!("play_protocol/part_02.rs");
+include!("play_protocol/part_03.rs");
+include!("play_protocol/part_04_05.rs");
+include!("play_protocol/tests/part_01_06.rs");
+include!("play_protocol/part_06.rs");
+include!("play_protocol/part_07.rs");
+include!("play_protocol/part_08_10.rs");
+include!("play_protocol/part_11.rs");
+include!("play_protocol/part_12.rs");
+include!("play_protocol/part_13.rs");
+include!("play_protocol/part_14_15.rs");
+include!("play_protocol/tests/part_07_09.rs");
+include!("play_protocol/part_16.rs");
+include!("play_protocol/part_17.rs");
+include!("play_protocol/movement.rs");
 
-include!("play_protocol_movement.rs");
+include!("play_protocol/world.rs");
 
-include!("play_protocol_world.rs");
+include!("play_protocol/inventory.rs");
 
-include!("play_protocol_inventory.rs");
+include!("play_protocol/combat.rs");
 
-include!("play_protocol_combat.rs");
+include!("play_protocol/chat_client.rs");
 
-include!("play_protocol_chat_client.rs");
+include!("play_protocol/channels.rs");
 
-include!("play_protocol_channels.rs");
+include!("play_protocol/session.rs");
 
-include!("play_protocol_session.rs");
-
-include!("play_protocol_part_18.rs");
-include!("play_protocol_tests_part_10.rs");
-include!("play_protocol_part_19.rs");
-include!("play_protocol_tests_part_11.rs");
-include!("play_protocol_part_20.rs");
-include!("play_protocol_tests_part_12.rs");
-include!("play_protocol_tests_part_13.rs");
-include!("play_protocol_tests_part_14.rs");
-
+include!("play_protocol/part_18_20.rs");
+include!("play_protocol/tests/part_10_12.rs");
+include!("play_protocol/tests/part_13_14.rs");
 #[cfg(all(test, megu_vanilla_data))]
 mod p5c_live_tests {
-    include!("play_protocol_p5c_a_tests.rs");
-    include!("play_protocol_p5c_b_tests.rs");
+    include!("play_protocol/tests/p5c_a.rs");
+    include!("play_protocol/tests/p5c_b.rs");
 }
-include!("play_protocol_tests_part_15.rs");
-include!("play_protocol_tests_part_16.rs");
-include!("play_protocol_tests_part_17.rs");
-include!("play_protocol_tests_part_18.rs");
-include!("play_protocol_tests_part_19.rs");
+include!("play_protocol/tests/part_15.rs");
+include!("play_protocol/tests/part_16.rs");
+include!("play_protocol/tests/part_17.rs");
+include!("play_protocol/tests/part_18.rs");
+include!("play_protocol/tests/part_19.rs");

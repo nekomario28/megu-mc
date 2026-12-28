@@ -4010,7 +4010,7 @@ pub(crate) mod loot_test_support {
 }
 
 #[cfg(test)]
-#[path = "chest_loot_tests.rs"]
+#[path = "tests/chest_loot_tests.rs"]
 mod tests;
 
 #[cfg(test)]

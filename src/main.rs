@@ -66,8 +66,6 @@ mod landing_types;
 pub(crate) use megu_server_net::log_filter;
 #[allow(unused_imports)]
 pub(crate) use megu_server_net::{megu_debug, megu_error, megu_info, megu_warn};
-#[cfg(all(test, megu_vanilla_data))]
-mod light_pack_tests;
 use cached_lookup::CachedLookup;
 use chunk_ack::ChunkFeedback;
 pub(crate) use megu_worldgen::block_registry;
@@ -108,64 +106,64 @@ pub(crate) use megu_worldgen::worldgen;
 // block view every tick.
 pub(crate) use megu_sim::xp_orbs;
 use megu_server_files::server_tui::*;
-include!("paletted.rs");
-include!("server_config.rs");
-include!("server_ops.rs");
-include!("server_reliability.rs");
-include!("operator_ux.rs");
-include!("anticheat.rs");
-include!("lighting.rs");
-include!("entity_collision.rs");
-include!("entity_fluid.rs");
-include!("entity_spatial.rs");
-include!("entity_push.rs");
-include!("entity_registry.rs");
-include!("world_runtime_store.rs");
-include!("server_stores_root.rs");
-include!("world_domain_stores.rs");
-include!("command_world_store.rs");
-include!("entity_side_store.rs");
-include!("player_session_store.rs");
-include!("mob_ai.rs");
-include!("natural_spawner.rs");
-include!("redstone_host.rs");
-include!("villager_raid.rs");
-include!("player_mechanisms.rs");
-include!("mob_behaviors.rs");
-include!("world_mechanisms.rs");
-include!("player_save_state.rs");
-include!("save_service.rs");
-include!("chunk_residency.rs");
-include!("commands_core.rs");
-include!("commands_execute.rs");
-include!("teams_and_commands.rs");
-include!("menus_and_items.rs");
-include!("workstations_and_mounts.rs");
-include!("map_data.rs");
+include!("world/paletted.rs");
+include!("net/server_config.rs");
+include!("net/server_ops.rs");
+include!("net/server_reliability.rs");
+include!("commands/operator_ux.rs");
+include!("net/anticheat.rs");
+include!("world/lighting.rs");
+include!("entities/entity_collision.rs");
+include!("entities/entity_fluid.rs");
+include!("entities/entity_spatial.rs");
+include!("entities/entity_push.rs");
+include!("entities/entity_registry.rs");
+include!("stores/world_runtime_store.rs");
+include!("stores/server_stores_root.rs");
+include!("stores/world_domain_stores.rs");
+include!("stores/command_world_store.rs");
+include!("stores/entity_side_store.rs");
+include!("stores/player_session_store.rs");
+include!("entities/mob_ai.rs");
+include!("entities/natural_spawner.rs");
+include!("world/redstone_host.rs");
+include!("entities/villager_raid.rs");
+include!("gameplay/player_mechanisms.rs");
+include!("entities/mob_behaviors.rs");
+include!("world/world_mechanisms.rs");
+include!("persistence/player_save_state.rs");
+include!("persistence/save_service.rs");
+include!("persistence/chunk_residency.rs");
+include!("commands/commands_core.rs");
+include!("commands/commands_execute.rs");
+include!("commands/teams_and_commands.rs");
+include!("gameplay/menus_and_items.rs");
+include!("gameplay/workstations_and_mounts.rs");
+include!("world/map_data.rs");
 // Wave 6A-4 P1-2: the sharded `0x27` `map_chunk` metadata cache and the
 // validation inputs it is keyed by. Spliced rather than `mod`-declared so the
 // composition root gains no module node for it.
-include!("chunk_cache_shard.rs");
-include!("combat_and_health.rs");
+include!("world/chunk_cache_shard.rs");
+include!("entities/combat_and_health.rs");
 include!("play_protocol.rs");
-include!("entity_synched_data.rs");
-include!("entity_sounds.rs");
-include!("lod_protocol.rs");
+include!("entities/entity_synched_data.rs");
+include!("entities/entity_sounds.rs");
+include!("net/lod_protocol.rs");
 // Opt-in `megu:voice_v1` (`VCR1`) proximity voice: spliced in like the other
 // composition-root files, so a `mod` does not add a node to the module-layer
 // graph for a feature that is off unless `MEGU_VOICE_PORT` arms it.
-include!("voice_bridge.rs");
-include!("anvil_io.rs");
-include!("recipes_and_stats.rs");
-include!("startup_bench.rs");
+include!("net/voice_bridge.rs");
+include!("persistence/anvil_io.rs");
+include!("gameplay/recipes_and_stats.rs");
+include!("net/startup_bench.rs");
 #[cfg(feature = "create-offload")]
-include!("mod_offload_bridge.rs");
+include!("live_mod_bridge/mod_offload_bridge.rs");
 #[cfg(feature = "create-offload")]
-include!("aeronautics_and_dim_bridge.rs");
+include!("live_mod_bridge/aeronautics_and_dim_bridge.rs");
 include!("live_mod_bridge.rs");
 // Which mod runtime owns a boot (`MEGU_MOD_RUNTIME`): spliced into the
 // composition root, which is the only place the two runtime arms are chosen.
-include!("mod_runtime_select.rs");
+include!("live_mod_bridge/mod_runtime_select.rs");
 // SERVER-DIRECTIONAL-SHADOW-GAMEPLAY: reuse the canonical pure solver from
 // `megu_server_files::directional_shadow` directly instead of double-compiling
 // it via `include!()`.
@@ -176,7 +174,7 @@ use megu_server_files::directional_shadow::{
 #[cfg(test)]
 use megu_server_files::directional_shadow::ShadowSample;
 #[cfg(test)]
-mod perf_opt_tests { use super::*; include!("perf_opt_tests.rs"); }
+mod perf_opt_tests { use super::*; include!("tests/perf_opt_tests.rs"); }
 
 // `megu-modules.toml`: the seven official opt-in server modules, every switch
 // defaulting to `false` (`megu_server_files::modules_config` owns the parser).
@@ -38033,43 +38031,19 @@ mod live_state_test_support {
 
 
 }
-#[cfg(test)]
-mod anticheat_world_tests;
 use megu_command::brigadier;
-#[cfg(test)]
-mod brigadier_tests;
 use megu_command::brigadier_wire;
-#[cfg(test)]
-mod brigadier_wire_tests;
 mod chest_loot;
-#[cfg(test)]
-mod command_tests;
-#[cfg(all(test, megu_vanilla_data))]
-mod container_tests;
-#[cfg(test)]
-mod craft_tests;
-#[cfg(test)]
-mod effect_tests;
-#[cfg(all(test, megu_vanilla_data))]
-mod explode_owner_tests;
-#[cfg(all(test, megu_vanilla_data))]
-mod entity_encoding_tests;
-#[cfg(test)]
-mod fanout_tests;
 pub(crate) use megu_sim::flowing_fluid;
-#[cfg(test)]
-mod furnace_cache_tests;
 pub(crate) use megu_sim::generated_content;
 pub(crate) use megu_worldgen::generation_payload;
-#[cfg(test)]
-mod merge_tests;
 pub(crate) use megu_sim::minecart;
 pub(crate) mod mineshaft {
     pub use megu_worldgen::mineshaft::*;
     #[cfg(all(test, megu_vanilla_data))]
     mod tests {
         use megu_core::MutexExt;
-        include!("mineshaft_tests.rs");
+        include!("tests/mineshaft_tests.rs");
     }
 }
 #[cfg(test)]
@@ -38077,14 +38051,6 @@ pub(crate) use megu_worldgen::mineshaft_layout;
 #[cfg(test)]
 pub(crate) use megu_worldgen::mineshaft_piece;
 pub(crate) use megu_worldgen::nbt;
-#[cfg(test)]
-mod play_wire_roundtrip_tests;
-#[cfg(all(test, megu_vanilla_data))]
-mod persistence_tests;
-#[cfg(all(test, megu_vanilla_data))]
-mod primitives_tests;
-#[cfg(all(test, megu_vanilla_data))]
-mod registry_tests;
 pub(crate) use megu_sim::scheduled_ticks;
 mod spawner;
 pub(crate) use megu_worldgen::structure_placement;
@@ -38093,17 +38059,12 @@ pub(crate) mod structure_template {
     #[cfg(all(test, megu_vanilla_data))]
     mod tests {
         use megu_core::MutexExt;
-        include!("structure_template_world_tests.rs");
+        include!("tests/structure_template_world_tests.rs");
     }
 }
 pub(crate) use megu_worldgen::structure_transform;
-#[cfg(test)]
-mod test_support;
 pub(crate) use megu_sim::tick_queue;
-#[cfg(all(test, megu_vanilla_data))]
-mod tick_tests;
-#[cfg(test)]
-mod villager_type_facts_tests;
+include!("tests/mod_decls.rs");
 
 /// The live movement half: `tick_environment_xp_orbs` must move a hot orb through
 /// the real block view and leave a cold one where it is, and `XpOrbTerrain` must

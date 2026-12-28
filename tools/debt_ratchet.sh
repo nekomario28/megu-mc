@@ -33,12 +33,17 @@ blind=0
 # output rather than an error the count came back zero for every entry and the BLIND guard failed the
 # job. That guard was written for exactly this and it earned its place on its first CI run - the
 # alternative was a ratchet that reported "nothing left to fix" on every push.
-count() { grep -ohE "$1" src/*.rs 2>/dev/null | wc -l | tr -d ' '; }
+count() {
+  find src -name '*.rs' -print0 2>/dev/null \
+    | xargs -0 -r grep -ohE "$1" 2>/dev/null | wc -l | tr -d ' '
+}
 
 # Exclude Rust line comments from the poison-lock count. Unlike the generic
 # counter, this one only measures method-call spellings in non-comment lines.
 count_noncomment() {
-  grep -hEv '^[[:space:]]*//' src/*.rs 2>/dev/null | grep -oE "$1" | wc -l | tr -d ' '
+  find src -name '*.rs' -print0 2>/dev/null \
+    | xargs -0 -r grep -hEv '^[[:space:]]*//' 2>/dev/null \
+    | grep -oE "$1" | wc -l | tr -d ' '
 }
 
 # count_ws_nc <grep -E pattern> [find args...]
@@ -161,12 +166,12 @@ ratchet_ws_nc "lock/rwlock unwraps (no new poison cascades)" \
 count_prod_unwraps() {
   local files=()
   local f
-  for f in src/*.rs; do
+  while IFS= read -r -d '' f; do
     case "$f" in
-      *test*) continue ;;
+      *test*|*/tests/*) continue ;;
     esac
     files+=("$f")
-  done
+  done < <(find src -name '*.rs' -print0 | sort -z)
   if [ "${#files[@]}" -eq 0 ]; then
     echo 0
     return

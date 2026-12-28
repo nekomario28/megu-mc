@@ -436,7 +436,7 @@ def audit(root, baseline, trap_baseline=None, table_baseline=None,
     # `live_mod_bridge_*.rs` `include!` siblings (or into a `foo/` module tree)
     # keeps them exempt instead of failing the spread ratchet on the mod ids
     # they translate.
-    exempt_mod_id_hubs = ('src/live_mod_bridge.rs', 'src/mod_offload_bridge.rs')
+    exempt_mod_id_hubs = ('src/live_mod_bridge.rs', 'src/live_mod_bridge/mod_offload_bridge.rs')
     findings = []
     counts = {}
     trap_counts = {}
