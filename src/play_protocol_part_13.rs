@@ -440,8 +440,8 @@ fn drop_player_items_on_death(player: &Client) {
     // `entity.player.death` at volume/pitch (1, 1) through their own PLAYERS
     // source. It fires before the keepInventory gate below because vanilla's
     // `die` plays the sound whether or not the inventory scatters.
-    let (ddx, ddy, ddz, ..) = *player.pos.lock_unpoison();
-    let ddim = *player.dim.lock_unpoison();
+    let (ddx, ddy, ddz, ..) = *player.pos_guard();
+    let ddim = *player.dim_guard();
     play_world_sound(
         ddim,
         "entity.player.death",
@@ -476,11 +476,11 @@ fn drop_player_items_on_death(player: &Client) {
         return;
     }
     close_live_menu(player, true, true);
-    let (dx, dy, dz, ..) = *player.pos.lock_unpoison();
+    let (dx, dy, dz, ..) = *player.pos_guard();
     // The inventory scatters where the player died, so the drop's dimension is
     // the death dimension: tagging it Overworld is how a Nether death used to
     // leave its gear standing at the same coordinates in the Overworld.
-    let death_dim = *player.dim.lock_unpoison();
+    let death_dim = *player.dim_guard();
     let mut spill: Vec<Stack> = {
         let mut inventory = player.inv.lock_unpoison();
         let items = inventory.values().cloned().collect();
@@ -1084,7 +1084,7 @@ fn try_mount_vehicle(me: &Arc<Client>, target: i32, hand_slot: i16) -> bool {
         let mut live = mounts().lock_unpoison();
         live.registry.register_vehicle(target, kind, at);
         let rider = {
-            let p = *me.pos.lock_unpoison();
+            let p = *me.pos_guard();
             [p.0, p.1, p.2]
         };
         live.registry.register_rider(me.eid, rider);
@@ -1109,7 +1109,7 @@ fn try_mount_vehicle(me: &Arc<Client>, target: i32, hand_slot: i16) -> bool {
     // the carry is credited so anti-cheat does not flag the seat move.
     let off = kind.seat_offset(seat);
     {
-        let mut p = me.pos.lock_unpoison();
+        let mut p = me.pos_guard();
         *p = (at[0] + off[0], at[1] + off[1], at[2] + off[2], p.3, p.4, p.5);
     }
     ac_note_carried_motion(me.eid, [off[0], off[1], off[2]]);
@@ -1181,7 +1181,7 @@ fn step_live_vehicle(me: &Arc<Client>, pkt: &MoveVehiclePacket) {
     let Some(kind) = vehicle_kind_of(mob.etype) else {
         return;
     };
-    let dim = *me.dim.lock_unpoison();
+    let dim = *me.dim_guard();
     let from = {
         let p = *mob.pos.lock_unpoison();
         [p.0, p.1, p.2]
@@ -1243,7 +1243,7 @@ fn step_live_vehicle(me: &Arc<Client>, pkt: &MoveVehiclePacket) {
         .position(|&e| e == me.eid);
     if let Some(seat) = seat {
         let off = kind.seat_offset(seat);
-        let mut p = me.pos.lock_unpoison();
+        let mut p = me.pos_guard();
         let (yaw, pitch, ground) = (p.3, p.4, p.5);
         *p = (
             step.pos[0] + off[0],
@@ -1298,16 +1298,16 @@ fn player_dismount(me: &Arc<Client>, reposition: bool) {
     };
     let Some(at) = at else { return };
     if reposition {
-        let dim = *me.dim.lock_unpoison();
+        let dim = *me.dim_guard();
         let safe = safe_dismount_pos(dim, at, base.unwrap_or(at));
         let (yaw, pitch) = {
-            let p = me.pos.lock_unpoison();
+            let p = me.pos_guard();
             (p.3, p.4)
         };
         let mut sock = me.sock.lock_unpoison();
         teleport_in_dimension(me, &mut sock, (safe[0], safe[1], safe[2], yaw, pitch));
     } else {
-        let mut p = me.pos.lock_unpoison();
+        let mut p = me.pos_guard();
         let (yaw, pitch, ground) = (p.3, p.4, p.5);
         *p = (at[0], at[1], at[2], yaw, pitch, ground);
     }
@@ -1351,10 +1351,10 @@ fn live_mount_forget(eid: i32) {
                 .cloned()
         };
         if let Some(client) = client {
-            let dim = *client.dim.lock_unpoison();
+            let dim = *client.dim_guard();
             let safe = safe_dismount_pos(dim, at, vehicle_base.unwrap_or(at));
             let (yaw, pitch) = {
-                let p = client.pos.lock_unpoison();
+                let p = client.pos_guard();
                 (p.3, p.4)
             };
             let mut sock = client.sock.lock_unpoison();
@@ -1663,7 +1663,7 @@ const MAX_PLAYER_MOVE_SAMPLES: usize = 4096;
 /// from the client's own reported flag (`player_move_samples`), not from the
 /// vertical delta, so a jump and a landing are real transitions.
 fn player_movement_statistics(c: &Client, dim: DimId) {
-    let (x, y, z, _, _, on_ground) = *c.pos.lock_unpoison();
+    let (x, y, z, _, _, on_ground) = *c.pos_guard();
     let (px, py, pz, was_on_ground) = {
         let mut samples = player_move_samples()
             .lock_unpoison();

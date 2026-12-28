@@ -507,8 +507,8 @@ fn player_client_shared_state(
     sprint: bool,
     glide: bool,
 ) -> (u8, i32, Option<(i32, i32, i32)>) {
-    let (px, py, pz, ..) = *player.pos.lock_unpoison();
-    let dim = *player.dim.lock_unpoison();
+    let (px, py, pz, ..) = *player.pos_guard();
+    let dim = *player.dim_guard();
     let swimming =
         sprint && aabb_in_water_dim(dim, player_bounding_box(px, py, pz, false, false));
     let (invisible, glowing) = {

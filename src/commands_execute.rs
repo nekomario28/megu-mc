@@ -17,7 +17,7 @@ thread_local! {
 fn cmd_dim(ctx: &CmdCtx) -> DimId {
     EXEC_DIM
         .with(|d| d.get())
-        .or_else(|| ctx.me.as_ref().map(|c| *c.dim.lock_unpoison()))
+        .or_else(|| ctx.me.as_ref().map(|c| *c.dim_guard()))
         .unwrap_or(DimId::Overworld)
 }
 fn cmd_anchor() -> u8 {
@@ -267,7 +267,7 @@ impl ExecuteEntity {
 
     fn dimension(&self) -> DimId {
         match self {
-            Self::Player(player) => *player.dim.lock_unpoison(),
+            Self::Player(player) => *player.dim_guard(),
             Self::Mob(mob) => mob.dim,
             Self::Other { dimension, .. } => *dimension,
         }
@@ -276,7 +276,7 @@ impl ExecuteEntity {
     fn location(&self) -> ([f64; 3], [f64; 2]) {
         let (x, y, z, yaw, pitch) = match self {
             Self::Player(player) => {
-                let (x, y, z, yaw, pitch, _) = *player.pos.lock_unpoison();
+                let (x, y, z, yaw, pitch, _) = *player.pos_guard();
                 (x, y, z, yaw, pitch)
             }
             Self::Mob(mob) => *mob.pos.lock_unpoison(),
@@ -1232,7 +1232,7 @@ fn execute_chunk_loaded(dim: DimId, x: i32, z: i32) -> bool {
         }
         || worldgen::with_gen_dim(dim, |g| g.pop_done.contains(&chunk)).unwrap_or(false)
         || client_snapshot().iter().any(|client| {
-            *client.dim.lock_unpoison() == dim && client.chunks_state.lock_unpoison().chunks.contains(&chunk)
+            *client.dim_guard() == dim && client.chunks_state.lock_unpoison().chunks.contains(&chunk)
         })
 }
 
@@ -2985,7 +2985,7 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
                 NbtString::text("AbsorptionAmount"),
                 ExecTag::Float((*player.absorb.lock_unpoison()).to_bits()),
             );
-            let on_ground = player.pos.lock_unpoison().5;
+            let on_ground = player.pos_guard().5;
             fields.insert(
                 NbtString::text("OnGround"),
                 ExecTag::Byte(i8::from(on_ground)),

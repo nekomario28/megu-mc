@@ -949,8 +949,8 @@ fn playerdata_export_writes_the_live_online_state_over_the_stale_snapshot() {
     // an iron sword in the hotbar.
     let (mut live, _peer) = effect_tests::client_pair_with_eid(9501);
     live.uuid = uuid;
-    *live.pos.lock_unpoison() = (100.5, 70.0, -200.5, 90.0, -5.0, true);
-    *live.dim.lock_unpoison() = DimId::Nether;
+    *live.pos_guard() = (100.5, 70.0, -200.5, 90.0, -5.0, true);
+    *live.dim_guard() = DimId::Nether;
     *live.hp.lock_unpoison() = 17.0;
     live.hunger.lock_unpoison().food = 11;
     *live.absorb.lock_unpoison() = 6.0;

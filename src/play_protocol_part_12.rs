@@ -315,11 +315,11 @@ fn enter_portal(
     pitch: f32,
     view: i32,
 ) {
-    let dim = *me.dim.lock_unpoison();
+    let dim = *me.dim_guard();
     // Measured entry velocity (per-tick displacement into the portal cell):
     // feeds both the gravity-flip landing clamp and the MSP1 commit.
-    let (px, py, pz, _, _, _) = *me.pos.lock_unpoison();
-    let (lx, ly, lz) = *me.lastp.lock_unpoison();
+    let (px, py, pz, _, _, _) = *me.pos_guard();
+    let (lx, ly, lz) = *me.lastp_guard();
     let entry_vel = [px - lx, py - ly, pz - lz];
     let (target_dim, landing) = if is_end_portal_state(st) {
         if dim != DimId::End {
@@ -503,8 +503,8 @@ fn nether_portal_transition_ticks(gm: u8) -> u32 {
 
 /// Called after a movement frame. Returns whether a dimension transition happened.
 fn tick_portal(me: &Arc<Client>, view: i32) -> bool {
-    let dim = *me.dim.lock_unpoison();
-    let (px, py, pz, yaw, pitch, _) = *me.pos.lock_unpoison();
+    let dim = *me.dim_guard();
+    let (px, py, pz, yaw, pitch, _) = *me.pos_guard();
     let (bx, by, bz) = (px.floor() as i32, py.floor() as i32, pz.floor() as i32);
     let st = block_at_dim(dim, bx, by, bz);
     // Standing in the block the dimension's link names — `nether_portal` for the vanilla
@@ -1214,7 +1214,7 @@ fn lodestone_compass_tick(cls: &[Arc<Client>]) {
         return;
     };
     for c in cls {
-        let dim = *c.dim.lock_unpoison();
+        let dim = *c.dim_guard();
         let bound: Vec<(i16, LodestoneTracker)> = {
             let inv = c.inv.lock_unpoison();
             inv.iter()
@@ -1286,7 +1286,7 @@ fn eyes() -> &'static Mutex<Vec<EnderEye>> {
 const EYE_TTL_GT: u64 = 80;
 
 fn spawn_eye_of_ender(me: &Arc<Client>, tx: f64, tz: f64) -> i32 {
-    let (x, y, z, _, _, _) = *me.pos.lock_unpoison();
+    let (x, y, z, _, _, _) = *me.pos_guard();
     let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
     set_entity_dim(eid, DimId::Overworld);
     eyes().lock_unpoison().push(EnderEye {
@@ -1319,10 +1319,10 @@ fn try_use_ender_eye(me: &Arc<Client>, held_slot: i16, seq: i64) -> bool {
         return false;
     }
     let _ = send_packet(&mut me.sock.lock_unpoison(), 0x05, ack(seq));
-    if *me.dim.lock_unpoison() != DimId::Overworld {
+    if *me.dim_guard() != DimId::Overworld {
         return true;
     }
-    let (px, _, pz, ..) = *me.pos.lock_unpoison();
+    let (px, _, pz, ..) = *me.pos_guard();
     let target = match locate_structure_spiral(
         DimId::Overworld,
         "#minecraft:eye_of_ender_located",
@@ -1503,7 +1503,7 @@ fn gateway_mark(eid: i32, now: u64) {
 fn end_gateway_warp(me: &Arc<Client>, gateway: (i32, i32, i32)) -> (f64, f64, f64) {
     let (ex, ey, ez) = end_gateway_exit_pos(gateway);
     let (yaw, pitch) = {
-        let p = me.pos.lock_unpoison();
+        let p = me.pos_guard();
         (p.3, p.4)
     };
     let vehicle = vehicle_of(me.eid);
@@ -1545,7 +1545,7 @@ fn end_gateway_warp(me: &Arc<Client>, gateway: (i32, i32, i32)) -> (f64, f64, f6
         let mut w = me.sock.lock_unpoison();
         teleport_in_dimension(me, &mut w, (tx, ty, tz, yaw, pitch));
     }
-    *me.fall_from.lock_unpoison() = ty;
+    *me.fall_from_guard() = ty;
     (ex, ey, ez)
 }
 
@@ -1555,7 +1555,7 @@ fn end_gateway_warp(me: &Arc<Client>, gateway: (i32, i32, i32)) -> (f64, f64, f6
 /// per `GATEWAY_COOLDOWN_GT`, keyed on the entity that entered. Returns whether
 /// a warp happened.
 fn end_gateway_entry_check(me: &Arc<Client>, now: u64) -> bool {
-    if me.is_spectator() || *me.dim.lock_unpoison() != DimId::End {
+    if me.is_spectator() || *me.dim_guard() != DimId::End {
         return false;
     }
     if let Some(vehicle) = vehicle_of(me.eid) {
@@ -1580,7 +1580,7 @@ fn end_gateway_entry_check(me: &Arc<Client>, now: u64) -> bool {
         }
         return false;
     }
-    let (px, py, pz, ..) = *me.pos.lock_unpoison();
+    let (px, py, pz, ..) = *me.pos_guard();
     let (bx, bz) = (px.floor() as i32, pz.floor() as i32);
     for by in [py.floor() as i32, (py + 1.0).floor() as i32] {
         if is_end_gateway_state(block_at_dim(DimId::End, bx, by, bz))
@@ -1968,7 +1968,7 @@ fn use_sign_item(
     if gm == 3 {
         return false;
     }
-    let pos = *me.pos.lock_unpoison();
+    let pos = *me.pos_guard();
     // Waxed: `useWithoutItem` plays WAXED_SIGN_INTERACT_FAIL and succeeds;
     // no dye, no editor.
     if sign_meta_at(dim, x, y, z).is_waxed {
@@ -2111,7 +2111,7 @@ fn teleport_in_dimension(
     let id = teleport.begin();
     ac_expect_teleport(c.eid);
     ac_note_tx_grant(c.eid, i64::from(id), megu_core::anticheat_v2::TxKind::Teleport);
-    *c.pos.lock_unpoison() = (x, y, z, yaw, pitch, true);
+    *c.pos_guard() = (x, y, z, yaw, pitch, true);
     send_prepared_teleport(sock, &mut teleport, (x, y, z, yaw, pitch), id);
 }
 

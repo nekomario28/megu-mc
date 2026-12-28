@@ -479,7 +479,7 @@ impl MobTargeting {
         }
         for r in &self.stare {
             let client = &players[r.player].client;
-            let live5 = *client.pos.lock_unpoison();
+            let live5 = *client.pos_guard();
             if live5 != r.pos5 {
                 return false;
             }
@@ -680,7 +680,7 @@ fn compute_targeting(
                     if !hostile || p.dim != dim || !p.attackable {
                         continue;
                     }
-                    let pos5 = *p.client.pos.lock_unpoison();
+                    let pos5 = *p.client.pos_guard();
                     let (px, py, pz, pyaw, ppitch, ..) = pos5;
                     if entity_distance_sq(position, (px, py, pz)) > 64.0f64.powi(2) {
                         stare.push(StareRead { player: i, pos5, helmet: None });
@@ -2057,7 +2057,7 @@ mod tests {
             spectators: vec![(0, client.is_spectator())],
             stare: vec![StareRead {
                 player: 0,
-                pos5: *client.pos.lock_unpoison(),
+                pos5: *client.pos_guard(),
                 helmet: None,
             }],
             gold_armor: Vec::new(),
@@ -2069,12 +2069,12 @@ mod tests {
         client.gm.set(0);
         assert!(t.inputs_live(&players));
         // A moved player (stare pose read) invalidates too.
-        let mut pos = *client.pos.lock_unpoison();
+        let mut pos = *client.pos_guard();
         pos.0 += 8.0;
-        *client.pos.lock_unpoison() = pos;
+        *client.pos_guard() = pos;
         assert!(!t.inputs_live(&players));
         pos.0 -= 8.0;
-        *client.pos.lock_unpoison() = pos;
+        *client.pos_guard() = pos;
         assert!(t.inputs_live(&players));
         // A helmet-slot change invalidates only when it was recorded.
         t.stare[0].helmet = Some(String::new());

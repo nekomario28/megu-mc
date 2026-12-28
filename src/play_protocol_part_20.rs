@@ -575,7 +575,7 @@ fn half_openers_dim(dim: DimId, audience: &[Arc<Client>], pos: BlockPos) -> u32 
                 drop(menus);
                 // An ender window only opens the block in the client's own
                 // dimension: same coordinates elsewhere are a different chest.
-                if *c.dim.lock_unpoison() != dim {
+                if *c.dim_guard() != dim {
                     return false;
                 }
                 return anchor == Some(pos);
@@ -632,10 +632,10 @@ fn broadcast_block_event_dim_block(
     fanout_in(
         audience,
         |c| {
-            if *c.dim.lock_unpoison() != dim {
+            if *c.dim_guard() != dim {
                 return false;
             }
-            let at = *c.pos.lock_unpoison();
+            let at = *c.pos_guard();
             let (dx, dy, dz) = (
                 at.0 - f64::from(pos.0),
                 at.1 - f64::from(pos.1),
@@ -656,14 +656,14 @@ fn broadcast_block_update_dim(audience: &[Arc<Client>], dim: DimId, pos: BlockPo
     fanout_in(
         audience,
         |c| {
-            if *c.dim.lock_unpoison() != dim {
+            if *c.dim_guard() != dim {
                 return false;
             }
             if c.chunks_state.lock_unpoison().chunks.contains(&chunk)
             {
                 return true;
             }
-            let at = *c.pos.lock_unpoison();
+            let at = *c.pos_guard();
             let (dx, dy, dz) = (
                 at.0 - f64::from(pos.0),
                 at.1 - f64::from(pos.1),

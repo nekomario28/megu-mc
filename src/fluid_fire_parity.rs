@@ -941,8 +941,8 @@ pub(crate) fn bubble_column_player_tick(c: &Client, reg: &BReg) {
     if *c.hp.lock_unpoison() <= 0.0 {
         return;
     }
-    let dim = *c.dim.lock_unpoison();
-    let (x, y, z, ..) = *c.pos.lock_unpoison();
+    let dim = *c.dim_guard();
+    let (x, y, z, ..) = *c.pos_guard();
     let (bx, by, bz) = (x.floor() as i32, y.floor() as i32, z.floor() as i32);
     let Some((drag_down, above_is_air)) = bubble_column_rule(reg, dim, bx, by, bz) else {
         player_bubble_vy()
@@ -956,12 +956,12 @@ pub(crate) fn bubble_column_player_tick(c: &Client, reg: &BReg) {
     let step = bubble_column_step(current, drag_down, above_is_air);
     player_bubble_vy()
         .insert(eid, step.next_vy);
-    let (lx, _, lz) = *c.lastp.lock_unpoison();
+    let (lx, _, lz) = *c.lastp_guard();
     crate::landing::send_player_velocity(c, x - lx, step.next_vy, z - lz);
     let max_air = server_ticks(AIR_SUPPLY_GT) as i32;
     c.air.update_val(|a| (a + 4).min(max_air));
     if step.reset_fall_distance {
-        *c.fall_from.lock_unpoison() = y;
+        *c.fall_from_guard() = y;
         crate::landing::save_player_fall_state(eid, 0.0, y);
     }
 }
@@ -1569,8 +1569,8 @@ mod fluid_fire_parity_world_tests {
         cells.set(dim, x, y + 1, z, 0);
         let (client, _peer) = crate::effect_tests::client_pair();
         let client = Arc::new(client);
-        *client.dim.lock_unpoison() = dim;
-        *client.pos.lock_unpoison() =
+        *client.dim_guard() = dim;
+        *client.pos_guard() =
             (f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5, 0.0, 0.0, false);
         *client.hp.lock_unpoison() = 20.0;
         client.air.set(100);
@@ -1580,10 +1580,10 @@ mod fluid_fire_parity_world_tests {
         assert_eq!(client.air.get(), 108);
         // Above-air bubble column never resets fall distance; with a ceiling
         // block above (inside column) it does.
-        *client.fall_from.lock_unpoison() = 160.0;
+        *client.fall_from_guard() = 160.0;
         cells.set(dim, x, y + 1, z, reg.state_of("minecraft:stone", None));
         bubble_column_player_tick(&client, reg);
-        assert_eq!(*client.fall_from.lock_unpoison(), f64::from(y));
+        assert_eq!(*client.fall_from_guard(), f64::from(y));
         // Drag-down caps at -0.3 inside and -0.9 above air.
         cells.set(dim, x, y, z, down);
         cells.set(dim, x, y + 1, z, 0);

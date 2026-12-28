@@ -181,17 +181,17 @@ mod audit1_finish_tests {
 
         let (client, _peer) = crate::effect_tests::client_pair();
         let me = Arc::new(client);
-        *me.pos.lock_unpoison() =
+        *me.pos_guard() =
             (sx as f64 + 0.5, sy as f64, sz as f64 + 0.5, 0.0, 0.0, true);
-        *me.lastp.lock_unpoison() =
+        *me.lastp_guard() =
             (sx as f64 + 0.5, sy as f64, sz as f64 + 0.5);
         enter_portal(&me, 5864, sx, sy, sz, 0.0, 0.0, 1);
 
         assert_eq!(
-            *me.dim.lock_unpoison(),
+            *me.dim_guard(),
             DimId::Nether
         );
-        let (x, y, z, ..) = *me.pos.lock_unpoison();
+        let (x, y, z, ..) = *me.pos_guard();
         assert!(
             (x - (ex as f64 + 0.5)).abs() < 1.0e-9
                 && (y - ey as f64).abs() < 1.0e-9
@@ -1145,7 +1145,7 @@ mod entity_metadata_parity_tests {
             f64::from(GLIDE_CELL.2) + 0.5,
         );
         {
-            let mut pos = client.pos.lock_unpoison();
+            let mut pos = client.pos_guard();
             pos.0 = x;
             pos.1 = y;
             pos.2 = z;
@@ -1311,8 +1311,8 @@ mod block_use_parity_tests {
         let (mut op_client, _op_peer) = effect_tests::client_pair_with_eid(970_301);
         op_client.name = "w1c-light-op".into();
         op_client.gm.set(0);
-        *op_client.dim.lock_unpoison() = dim;
-        *op_client.pos.lock_unpoison() = (
+        *op_client.dim_guard() = dim;
+        *op_client.pos_guard() = (
             f64::from(pos.0) + 0.5,
             f64::from(pos.1),
             f64::from(pos.2) + 0.5,

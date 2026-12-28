@@ -84,7 +84,7 @@ fn entity_selectors_include_live_non_players_and_select_nearest_or_random() {
     player.eid = 4244;
     player.name = "selector-test".into();
     player.gm.set(1);
-    *player.pos.lock_unpoison() = (0.5, 16.0, 0.5, 0.0, 0.0, false);
+    *player.pos_guard() = (0.5, 16.0, 0.5, 0.0, 0.0, false);
     let player_eid = player.eid;
     clients().lock_unpoison().push(Arc::new(player));
     drops().lock_unpoison().push(Drop {
@@ -918,7 +918,7 @@ fn packet_client(eid: i32, name: &str, x: f64, y: f64, z: f64) -> (Arc<Client>, 
     let (mut client, receiver) = crate::effect_tests::client_pair();
     client.eid = eid;
     client.name = name.into();
-    *client.pos.lock_unpoison() = (x, y, z, 0.0, 0.0, true);
+    *client.pos_guard() = (x, y, z, 0.0, 0.0, true);
     receiver
         .set_read_timeout(Some(std::time::Duration::from_millis(300)))
         .unwrap();
@@ -1010,8 +1010,8 @@ fn spreadplayers_places_players_and_mobs_deterministically() {
     let run = |msg| run_command_ctx(&ctx, msg, &mut None);
     let state = world_rng::saved_state();
     let first = run("/spreadplayers 0 0 5 20 false spread-a spread-b @e[tag=spread_fixture]");
-    let pa = *a.pos.lock_unpoison();
-    let pb = *b.pos.lock_unpoison();
+    let pa = *a.pos_guard();
+    let pb = *b.pos_guard();
     let mob_pos = {
         let mobs = mobs().lock_unpoison();
         let m = mobs.iter().find(|m| m.eid == mob_eid).unwrap();
@@ -1019,8 +1019,8 @@ fn spreadplayers_places_players_and_mobs_deterministically() {
         *p
     };
     // Replay from the same RNG state: vanilla spread is deterministic.
-    *a.pos.lock_unpoison() = (0.5, 16.0, 0.5, 0.0, 0.0, true);
-    *b.pos.lock_unpoison() = (1.5, 16.0, 0.5, 0.0, 0.0, true);
+    *a.pos_guard() = (0.5, 16.0, 0.5, 0.0, 0.0, true);
+    *b.pos_guard() = (1.5, 16.0, 0.5, 0.0, 0.0, true);
     {
         let mobs = mobs().lock_unpoison();
         let m = mobs.iter().find(|m| m.eid == mob_eid).unwrap();
@@ -1028,8 +1028,8 @@ fn spreadplayers_places_players_and_mobs_deterministically() {
     }
     world_rng::restore(state);
     let second = run("/spreadplayers 0 0 5 20 false spread-a spread-b @e[tag=spread_fixture]");
-    let pa2 = *a.pos.lock_unpoison();
-    let pb2 = *b.pos.lock_unpoison();
+    let pa2 = *a.pos_guard();
+    let pb2 = *b.pos_guard();
     let mob_pos2 = {
         let mobs = mobs().lock_unpoison();
         let m = mobs.iter().find(|m| m.eid == mob_eid).unwrap();
@@ -1062,7 +1062,7 @@ fn spreadplayers_places_players_and_mobs_deterministically() {
     let (c, _rc) = packet_client(8313, "spread-under", 0.5, 16.0, 0.5);
     clients().lock_unpoison().push(c.clone());
     let under = run("/spreadplayers 0 0 1 10 under 100 false spread-under");
-    let pc = *c.pos.lock_unpoison();
+    let pc = *c.pos_guard();
     clients().lock_unpoison().retain(|cl| cl.eid != c.eid);
     assert!(under.starts_with("Spread"), "{under}");
     assert!(pc.1 <= 100.0 && pc.1 >= -64.0, "y {}", pc.1);
@@ -1126,7 +1126,7 @@ fn particle_validates_ids_and_encodes_viewer_scoped_packets() {
 
     // `normal` mode uses the 32-block radius: move b to 40 blocks and give it
     // force explicitly through a second viewer selector.
-    *b.pos.lock_unpoison() = (40.5, 16.0, 0.5, 0.0, 0.0, true);
+    *b.pos_guard() = (40.5, 16.0, 0.5, 0.0, 0.0, true);
     let ranged = run("/particle flame 0.5 16 0.5 0 0 0 0 1 normal particle-b");
     assert_eq!(ranged, "No players in range");
     let forced = run("/particle flame 0.5 16 0.5 0 0 0 0 1 force particle-b");
@@ -1228,7 +1228,7 @@ fn playsound_validates_arguments_and_encodes_sound_packets() {
 
     // minVolume: a target outside 16*volume hears the sound re-centred two
     // blocks from itself toward the source, at minVolume.
-    *a.pos.lock_unpoison() = (200.0, 16.0, 0.5, 0.0, 0.0, true);
+    *a.pos_guard() = (200.0, 16.0, 0.5, 0.0, 0.0, true);
     let distant = run("/playsound entity.player.levelup @a 0 16 0 1.0 1.0 0.5");
     assert_eq!(distant, "Played sound to 1 player(s)");
     let (_id, payload) = read_frame(&mut ra).expect("minVolume packet");
@@ -1838,8 +1838,8 @@ fn multidim_destroy_and_container_drops_preserve_dimension_identity() {
         .lock_unpoison()
         .set(&me.name, 4, false);
     let me = Arc::new(me);
-    *me.dim.lock_unpoison() = DimId::Nether;
-    *me.pos.lock_unpoison() = (316.5, 70.0, 310.5, 0.0, 0.0, true);
+    *me.dim_guard() = DimId::Nether;
+    *me.pos_guard() = (316.5, 70.0, 310.5, 0.0, 0.0, true);
 
     // 1. `/fill ... destroy` and `/setblock ... destroy` in the Nether must emit
     //    their block drops in `DimId::Nether` (neither voided nor sent to Overworld).

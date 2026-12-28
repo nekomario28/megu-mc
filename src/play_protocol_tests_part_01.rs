@@ -33,7 +33,7 @@ mod play_wire_test_support {
     ) {
         if let Some(dim) = audience
             .first()
-            .map(|client| *client.dim.lock_unpoison())
+            .map(|client| *client.dim_guard())
         {
             broadcast_chunk_dim_in(dim, audience, cx, cz, mk);
         }

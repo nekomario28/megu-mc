@@ -240,7 +240,7 @@ mod w3_tests {
         let _guard = world_guard();
         let (client, mut peer) = effect_tests::client_pair();
         let me = Arc::new(client);
-        *me.pos.lock_unpoison() =
+        *me.pos_guard() =
             (0.5, 300.0, 0.5, 0.0, 0.0, false);
         me.air.set(server_ticks(AIR_SUPPLY_GT) as i32);
         let cls = vec![me.clone()];
@@ -263,12 +263,12 @@ mod w3_tests {
         let (mut client2, _peer2) = effect_tests::client_pair();
         client2.eid = me.eid + 1;
         let me2 = Arc::new(client2);
-        *me2.pos.lock_unpoison() =
+        *me2.pos_guard() =
             (0.5, 300.0, 0.5, 0.0, 0.0, false);
         me2.air.set(server_ticks(AIR_SUPPLY_GT) as i32);
         let cls2 = vec![me2.clone()];
         flight_kick_tick(&cls2);
-        *me2.pos.lock_unpoison() =
+        *me2.pos_guard() =
             (0.5, 299.0, 0.5, 0.0, 0.0, false);
         flight_kick_tick(&cls2);
         assert_eq!(
@@ -381,10 +381,10 @@ mod w3_tests {
         let hp0 = *vic.hp.lock_unpoison();
         // Victim stands one block east of the attacker, who faces east.
         {
-            let (px, py, pz, ..) = *atk.pos.lock_unpoison();
-            *vic.pos.lock_unpoison() =
+            let (px, py, pz, ..) = *atk.pos_guard();
+            *vic.pos_guard() =
                 (px + 1.0, py, pz, 0.0, 0.0, true);
-            let mut ap = atk.pos.lock_unpoison();
+            let mut ap = atk.pos_guard();
             ap.3 = -90.0;
         }
         let mut attack = Vec::new();
@@ -578,7 +578,7 @@ mod w3_tests {
     fn w3_vehicle_move_0x1e_and_dismount_0x26_and_stats_0x09_live() {
         let _guard = world_guard();
         let (mut cli, server, me) = w3_connect("W3Rider", [0x77u8; 16]);
-        let (px, py, pz, ..) = *me.pos.lock_unpoison();
+        let (px, py, pz, ..) = *me.pos_guard();
         let boat_eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
         let boat = Arc::new(Mob {
             dim: DimId::Overworld,
@@ -627,7 +627,7 @@ mod w3_tests {
             assert!(Instant::now() < deadline, "boat never moved");
             std::thread::sleep(Duration::from_millis(2));
         }
-        let seat = *me.pos.lock_unpoison();
+        let seat = *me.pos_guard();
         assert!(
             (seat.0 - (px + 1.05)).abs() < 1.0e-6,
             "rider must be re-seated onto the moved vehicle, got {seat:?}"
@@ -778,7 +778,7 @@ mod w3_tests {
     fn bughunt_net_look_packet_0x1c_rejects_non_finite_angles() {
         let _guard = world_guard();
         let (mut cli, server, me) = w3_connect("BugHuntLook", [0x66u8; 16]);
-        *me.pos.lock_unpoison() = (0.5, 71.0, 0.5, 10.0, 20.0, true);
+        *me.pos_guard() = (0.5, 71.0, 0.5, 10.0, 20.0, true);
         let look = |yaw: f32, pitch: f32| {
             let mut b = Vec::new();
             b.extend_from_slice(&yaw.to_be_bytes());
@@ -795,14 +795,14 @@ mod w3_tests {
         ] {
             send_packet(&mut cli, 0x1c, look(yaw, pitch)).unwrap();
             std::thread::sleep(Duration::from_millis(80));
-            let p = *me.pos.lock_unpoison();
+            let p = *me.pos_guard();
             assert_eq!((p.3, p.4), (10.0, 20.0), "non-finite look {yaw}/{pitch} applied");
         }
         // A finite look still lands, proving the packet path executed.
         send_packet(&mut cli, 0x1c, look(90.0, -15.0)).unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            let p = *me.pos.lock_unpoison();
+            let p = *me.pos_guard();
             if p.3 == 90.0 && p.4 == -15.0 {
                 break;
             }

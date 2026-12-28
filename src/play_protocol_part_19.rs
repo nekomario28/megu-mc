@@ -100,8 +100,8 @@ fn disconnect_cleanup_with_login(
                 }
             }
             if !to_drop.is_empty() {
-                let dim = *me_cleanup.dim.lock_unpoison();
-                let (px, py, pz, ..) = *me_cleanup.pos.lock_unpoison();
+                let dim = *me_cleanup.dim_guard();
+                let (px, py, pz, ..) = *me_cleanup.pos_guard();
                 for st in to_drop {
                     spawn_drop_in_dim(
                         Drop {
@@ -150,7 +150,7 @@ fn disconnect_cleanup_with_login(
             let audience = client_snapshot();
             let mut before_audience = audience.clone();
             before_audience.push(Arc::clone(me_cleanup));
-            let cdim = *me_cleanup.dim.lock_unpoison();
+            let cdim = *me_cleanup.dim_guard();
             let halves = client_window_halves_dim(open, anchor, cdim);
             let before = chest_opener_snapshot_dim(&before_audience, &halves);
             me_cleanup.menus.lock_unpoison().open_chest = None;
@@ -502,7 +502,7 @@ fn utility_mob_interact(me: &Arc<Client>, target: i32, slot: i16) -> bool {
         }
         return true;
     }
-    let dim = *me.dim.lock_unpoison();
+    let dim = *me.dim_guard();
     let Some(outcome) = villager_raid_interact_mob(dim, target, kind, held_name, me.eid) else {
         return false;
     };

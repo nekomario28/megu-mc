@@ -3919,7 +3919,7 @@ fn handle_claims_c2s(client: &Client, payload: &[u8]) {
             return;
         }
     };
-    let dim = *client.dim.lock_unpoison();
+    let dim = *client.dim_guard();
     match action {
         megu_proto::claims_wire::ClaimsClientAction::RequestSync => {}
         megu_proto::claims_wire::ClaimsClientAction::ClaimChunk { cx, cz } => {

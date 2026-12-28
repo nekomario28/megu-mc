@@ -1114,10 +1114,10 @@ fn broadcast_block_destroy(cls: &[Arc<Client>], dim: DimId, pos: (i32, i32, i32)
     let (x, y, z) = pos;
     let mut shared = None;
     for c in cls {
-        if c.eid == breaker || *c.dim.lock_unpoison() != dim {
+        if c.eid == breaker || *c.dim_guard() != dim {
             continue;
         }
-        let (px, py, pz, ..) = *c.pos.lock_unpoison();
+        let (px, py, pz, ..) = *c.pos_guard();
         let (dx, dy, dz) = (px - x as f64 - 0.5, py - y as f64 - 0.5, pz - z as f64 - 0.5);
         if dx * dx + dy * dy + dz * dz <= 32.0 * 32.0 {
             if let Ok(mut w) = c.sock.lock() {
@@ -1144,7 +1144,7 @@ fn dig_progress_tick(cls: &[Arc<Client>]) {
             continue;
         };
         let (dim, x, y, z) = dig.pos;
-        if c.is_spectator() || *c.dim.lock_unpoison() != dim {
+        if c.is_spectator() || *c.dim_guard() != dim {
             c.actions.lock_unpoison().dig = None;
             broadcast_block_destroy(cls, dim, (x, y, z), c.eid, -1);
             continue;
@@ -1227,12 +1227,12 @@ fn flight_kick_tick(cls: &[Arc<Client>]) {
             floating.remove(&c.eid);
             continue;
         }
-        let (x, y, z, _, _, grounded) = *c.pos.lock_unpoison();
+        let (x, y, z, _, _, grounded) = *c.pos_guard();
         let entry = floating.entry(c.eid).or_insert((0, y));
         let dy = y - entry.1;
         entry.1 = y;
         let supported = crate::block_registry::breg().is_some_and(|reg| {
-            let dim = *c.dim.lock_unpoison();
+            let dim = *c.dim_guard();
             let (bx, bz) = (x.floor() as i32, z.floor() as i32);
             [y - 0.1, y - 0.55]
                 .iter()
@@ -1879,10 +1879,10 @@ fn finish_block_break_one(me: &Arc<Client>, dim: DimId, x: i32, y: i32, z: i32, 
         {
             if damage_held(me) {
                 let (pxx, pyy, pzz, ..) = {
-                    let p = me.pos.lock_unpoison();
+                    let p = me.pos_guard();
                     *p
                 };
-                let sound_dim = *me.dim.lock_unpoison();
+                let sound_dim = *me.dim_guard();
                 play_world_sound(
                     sound_dim,
                     "entity.item.break",

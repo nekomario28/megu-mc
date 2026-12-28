@@ -2193,13 +2193,13 @@ fn pickup_tick_enforces_target_uuid_over_closer_non_target() {
 
     let (mut closer, _rx1) = client_pair();
     closer.uuid = uuid_non_target;
-    *closer.pos.lock_unpoison() = (0.0, 70.0, 0.0, 0.0, 0.0, true);
+    *closer.pos_guard() = (0.0, 70.0, 0.0, 0.0, 0.0, true);
     let closer = Arc::new(closer);
 
     let (mut owner, _rx2) = client_pair();
     owner.eid += 1;
     owner.uuid = uuid_owner;
-    *owner.pos.lock_unpoison() = (1.2, 70.0, 0.0, 0.0, 0.0, true);
+    *owner.pos_guard() = (1.2, 70.0, 0.0, 0.0, 0.0, true);
     let owner = Arc::new(owner);
 
     *clients().lock_unpoison() = vec![closer.clone(), owner.clone()];
@@ -6256,8 +6256,8 @@ fn gp2_nightly_hostiles_spawn_packs_and_stop_at_the_cap() {
     // many monsters: the gate runs before any origin is rolled, so the claim does not depend
     // on where a vanilla origin lands.
     let (client, _peer) = client_pair();
-    *client.dim.lock_unpoison() = DimId::Overworld;
-    *client.pos.lock_unpoison() = (0.5, 100.0, 0.5, 0.0, 0.0, true);
+    *client.dim_guard() = DimId::Overworld;
+    *client.pos_guard() = (0.5, 100.0, 0.5, 0.0, 0.0, true);
     *clients().lock_unpoison() = vec![Arc::new(client)];
     let driver_tick = server_ticks(SPAWN_CYCLE_GT) / 2;
     let cap = MobCategory::Monster.global_cap(289) as usize;
@@ -6409,9 +6409,9 @@ fn gp2_nightly_hostiles_respect_player_distance_and_dimension() {
 
     let player = |dim: DimId, spectator: bool, pos: (f64, f64, f64)| {
         let (client, peer) = client_pair();
-        *client.dim.lock_unpoison() = dim;
+        *client.dim_guard() = dim;
         client.gm.set(if spectator { 3 } else { 0 });
-        *client.pos.lock_unpoison() = (pos.0, pos.1, pos.2, 0.0, 0.0, true);
+        *client.pos_guard() = (pos.0, pos.1, pos.2, 0.0, 0.0, true);
         (Arc::new(client), peer)
     };
     let origin = (0.5, 100.0, 0.5);
@@ -6616,9 +6616,9 @@ fn gp2_nightly_monster_cap_uses_the_union_of_eligible_player_chunks() {
     // must insert nothing, so a wrong union shows up as an insertion or as a chunk count.
     let player = |dim: DimId, spectator: bool, pos: (f64, f64, f64)| {
         let (client, peer) = client_pair();
-        *client.dim.lock_unpoison() = dim;
+        *client.dim_guard() = dim;
         client.gm.set(if spectator { 3 } else { 0 });
-        *client.pos.lock_unpoison() = (pos.0, pos.1, pos.2, 0.0, 0.0, true);
+        *client.pos_guard() = (pos.0, pos.1, pos.2, 0.0, 0.0, true);
         (Arc::new(client), peer)
     };
     let origin = (0.5, 100.0, 0.5);
@@ -8029,7 +8029,7 @@ fn block_events(frames: Vec<(i64, Vec<u8>)>) -> Vec<(BlockPos, u8, u8, i64)> {
 fn chest_viewer(eid: i32, at: BlockPos) -> (Arc<Client>, TcpStream) {
     let (mut client, receiver) = client_pair();
     client.eid = eid;
-    *client.pos.lock_unpoison() = (
+    *client.pos_guard() = (
         f64::from(at.0) + 0.5,
         f64::from(at.1),
         f64::from(at.2) + 0.5,
@@ -8847,7 +8847,7 @@ fn chest_contract_recheck_openers_reach_and_lid_close() {
 
     // Check exact `Player.canInteractWithBlock(pos, 4.0)` boundary:
     // For survival (`4.5 + 4.0 = 8.5`), eye at z = 69.40 gives dz = 8.40, dy = 0.62 -> dist = 8.423 < 8.5.
-    *v1.pos.lock_unpoison() = (89.5, f64::from(y), 69.40, 0.0, 0.0, true);
+    *v1.pos_guard() = (89.5, f64::from(y), 69.40, 0.0, 0.0, true);
     let before = chest_opener_snapshot(&audience, &[right, left]);
     open_chest_for_client(&v1, win, None, &HashMap::new(), "Chest");
     sync_chest_openers(&audience, &before);
@@ -8867,7 +8867,7 @@ fn chest_contract_recheck_openers_reach_and_lid_close() {
 
     // Move to z = 69.49: dist = sqrt(0.62^2 + 8.49^2) = 8.513 (> 8.5 survival, < 9.0 creative).
     v1.gm.set(1);
-    *v1.pos.lock_unpoison() = (89.5, f64::from(y), 69.49, 0.0, 0.0, true);
+    *v1.pos_guard() = (89.5, f64::from(y), 69.49, 0.0, 0.0, true);
     chest_viewer_tick_on(&audience);
     assert!(
         v1.menus.lock_unpoison().open_chest.is_some(),
@@ -8892,7 +8892,7 @@ fn chest_contract_recheck_openers_reach_and_lid_close() {
 
     // Double chest: within 8.5 of `right` (x = 97.5 -> dx = 7.5) but > 8.5 from `left` (dx = 8.5)
     // must still fail `CompoundContainer.stillValid` and close.
-    *v1.pos.lock_unpoison() = (97.5, f64::from(y), 60.5, 0.0, 0.0, true);
+    *v1.pos_guard() = (97.5, f64::from(y), 60.5, 0.0, 0.0, true);
     open_chest_for_client(&v1, win, None, &HashMap::new(), "Chest");
     let _ = frames_on(&mut r1);
     chest_viewer_tick_on(&audience);
@@ -8904,7 +8904,7 @@ fn chest_contract_recheck_openers_reach_and_lid_close() {
     let _ = frames_on(&mut r_obs);
 
     // Crouching eye height (1.27 vs 1.62) affects vertical reach cleanly.
-    *v1.pos.lock_unpoison() = (89.5, f64::from(y) + 7.89, 60.5, 0.0, 0.0, true);
+    *v1.pos_guard() = (89.5, f64::from(y) + 7.89, 60.5, 0.0, 0.0, true);
     v1.sneaking.set(true);
     open_chest_for_client(&v1, win, None, &HashMap::new(), "Chest");
     let _ = frames_on(&mut r1);
@@ -8930,12 +8930,12 @@ fn chest_contract_recheck_openers_reach_and_lid_close() {
         breg().expect("block registry").state_of("minecraft:ender_chest", None),
     );
     let ek = ender_container_key(&v1.uuid);
-    *v1.pos.lock_unpoison() = (88.5, f64::from(y), 60.5, 0.0, 0.0, true);
+    *v1.pos_guard() = (88.5, f64::from(y), 60.5, 0.0, 0.0, true);
     open_chest_for_client(&v1, (ek, None), Some(ender_pos), &HashMap::new(), "Ender Chest");
     let _ = frames_on(&mut r1);
     chest_viewer_tick_on(&audience);
     assert!(v1.menus.lock_unpoison().open_chest.is_some());
-    *v1.pos.lock_unpoison() = (100.0, f64::from(y), 60.5, 0.0, 0.0, true);
+    *v1.pos_guard() = (100.0, f64::from(y), 60.5, 0.0, 0.0, true);
     chest_viewer_tick_on(&audience);
     assert!(v1.menus.lock_unpoison().open_chest.is_none());
     assert!(frames_on(&mut r1)
@@ -10795,8 +10795,8 @@ fn p2_3_s4_switch_client_dimension_emits_respawn_clears_chunks_and_syncs_positio
     );
 
     let (client, mut receiver) = client_pair();
-    *client.dim.lock_unpoison() = DimId::Overworld;
-    *client.pos.lock_unpoison() = (7.5, 70.0, 9.5, 10.0, 20.0, true);
+    *client.dim_guard() = DimId::Overworld;
+    *client.pos_guard() = (7.5, 70.0, 9.5, 10.0, 20.0, true);
     client.seen.lock_unpoison().insert(4242);
     client.chunks_state.lock_unpoison().chunks.insert((0, 0));
     client.chunks_state.lock_unpoison().gen_sources.insert((0, 0), Vec::new());
@@ -10806,10 +10806,10 @@ fn p2_3_s4_switch_client_dimension_emits_respawn_clears_chunks_and_syncs_positio
 
     switch_client_dimension(&client, DimId::Nether, (100.5, 32.0, 200.5, 30.0, 40.0), 0);
 
-    assert_eq!(*client.dim.lock_unpoison(), DimId::Nether);
+    assert_eq!(*client.dim_guard(), DimId::Nether);
     assert!(client.seen.lock_unpoison().is_empty());
     assert!(!client.chunks_state.lock_unpoison().chunks.contains(&(90, 90)));
-    let p = *client.pos.lock_unpoison();
+    let p = *client.pos_guard();
     assert_eq!((p.0, p.1, p.2, p.3, p.4), (100.5, 32.0, 200.5, 30.0, 40.0));
 
     let mut packets = Vec::new();
@@ -10863,12 +10863,12 @@ fn p2_3_s4_portal_scaling_clamps_y_and_the_arrival_guard_blocks_bounce() {
 #[test]
 fn p2_3_s4_logout_persists_the_clients_live_dimension() {
     let (client, _rx) = client_pair();
-    *client.pos.lock_unpoison() = (12.5, 64.0, 48.5, 90.0, -10.0, true);
-    *client.dim.lock_unpoison() = DimId::End;
+    *client.pos_guard() = (12.5, 64.0, 48.5, 90.0, -10.0, true);
+    *client.dim_guard() = DimId::End;
     let (dim, x, y, z, yaw, pitch) = client_dim_pos(&client);
     assert_eq!(dim, DimId::End, "the saved dimension is the live one");
     assert_eq!((x, y, z, yaw, pitch), (12.5, 64.0, 48.5, 90.0, -10.0));
-    *client.dim.lock_unpoison() = DimId::Nether;
+    *client.dim_guard() = DimId::Nether;
     assert_eq!(client_dim_pos(&client).0, DimId::Nether);
 }
 
@@ -10879,7 +10879,7 @@ fn p2_3_s4_broadcast_chunk_dim_filters_other_dimensions() {
     // edited dimension may receive the block delta.
     let (ow, mut ow_rx) = client_pair();
     let (ne, mut ne_rx) = client_pair();
-    *ne.dim.lock_unpoison() = DimId::Nether;
+    *ne.dim_guard() = DimId::Nether;
     ow.chunks_state.lock_unpoison().chunks.insert((0, 0));
     ne.chunks_state.lock_unpoison().chunks.insert((0, 0));
     let (ow, ne) = (Arc::new(ow), Arc::new(ne));
@@ -11345,7 +11345,7 @@ fn tick_parallel_mob_tick_matches_serial_observably() {
 
         let (dummy, _rx) = client_pair();
         // Facing +x, toward the enderman: yaw -90 makes the look vector +x.
-        *dummy.pos.lock_unpoison() =
+        *dummy.pos_guard() =
             (8.5, 64.0, 8.5, -90.0, 0.0, true);
         dummy
             .inv
@@ -11653,8 +11653,8 @@ fn quiescent_chunk_tick_gates_random_ticks_by_player_distance_and_forceload() {
     // A survival player at the (0,0) centre pulls that chunk in for the
     // Overworld; (12,0) stays out of range and other dimensions stay empty.
     let (client, _receiver) = client_pair();
-    *client.pos.lock_unpoison() = (8.5, 64.0, 8.5, 0.0, 0.0, true);
-    *client.dim.lock_unpoison() = DimId::Overworld;
+    *client.pos_guard() = (8.5, 64.0, 8.5, 0.0, 0.0, true);
+    *client.dim_guard() = DimId::Overworld;
     client.gm.set(0);
     let client = Arc::new(client);
     clients().lock_unpoison().push(client.clone());

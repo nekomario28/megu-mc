@@ -1318,8 +1318,8 @@ fn maybe_play_player_levelup_sound(me: &Client, old_level: i32, new_level: i32) 
     player_last_xp_levels()
         .insert(me.eid, new_level);
     if new_level > old_level && new_level > 0 && (old_level / 5) < (new_level / 5) {
-        let dim = *me.dim.lock_unpoison();
-        let (px, py, pz, ..) = *me.pos.lock_unpoison();
+        let dim = *me.dim_guard();
+        let (px, py, pz, ..) = *me.pos_guard();
         let volume = (new_level.min(30) as f32 / 30.0) * 0.75;
         play_world_sound(
             dim,
@@ -1357,8 +1357,8 @@ fn player_levelup_sound_tick(cls: &[Arc<Client>]) {
         }
     }
     for (c, new_level) in leveled {
-        let dim = *c.dim.lock_unpoison();
-        let (px, py, pz, ..) = *c.pos.lock_unpoison();
+        let dim = *c.dim_guard();
+        let (px, py, pz, ..) = *c.pos_guard();
         let volume = (new_level.min(30) as f32 / 30.0) * 0.75;
         play_world_sound(
             dim,

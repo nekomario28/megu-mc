@@ -1200,7 +1200,7 @@ fn dispatch_entity_inside(me: &Client, step: &MoveStep, feet: u32) -> bool {
                     .cloned();
                 if let Some(client_arc) = client_arc {
                     let (_, _, _, yaw, pitch, _) =
-                        *me.pos.lock_unpoison();
+                        *me.pos_guard();
                     enter_portal(
                         &client_arc,
                         feet,
@@ -1343,7 +1343,7 @@ fn player_fall_states() -> &'static Mutex<HashMap<i32, PlayerFallState>> {
 }
 /// Real accumulated `Entity.fallDistance` (the sum of `-dy` on airborne ticks).
 pub(crate) fn player_fall_distance(c: &Client) -> f64 {
-    let peak = *c.fall_from.lock_unpoison();
+    let peak = *c.fall_from_guard();
     player_fall_states().lock_unpoison()
         .get(&c.eid)
         .filter(|s| s.tracked && (s.fall_from - peak).abs() <= 1e-9)
@@ -1363,14 +1363,14 @@ pub fn player_move(me: &Arc<Client>, previous_y: f64, previous_ground: bool) {
     if !landing_reaches_the_world(game_mode) {
         return;
     }
-    let (x, y, z, _, _, ground) = *me.pos.lock_unpoison();
+    let (x, y, z, _, _, ground) = *me.pos_guard();
     if !x.is_finite() || !y.is_finite() || !z.is_finite() {
         return;
     }
-    let (lx, ly, lz) = *me.lastp.lock_unpoison();
+    let (lx, ly, lz) = *me.lastp_guard();
     let (dx, dy, dz) = (x - lx, y - ly, z - lz);
     let sneaking = me.sneaking.get();
-    let dim = *me.dim.lock_unpoison();
+    let dim = *me.dim_guard();
     let water = name_to_state("water").unwrap_or(u32::MAX);
     // Non-generating loaded-chunk lookup for a point in the player's dimension.
     let block_containing = |px: f64, py: f64, pz: f64| {
@@ -1388,7 +1388,7 @@ pub fn player_move(me: &Arc<Client>, previous_y: f64, previous_ground: bool) {
     let feet = block_containing(x, y, z);
     let inside_resets_fall = dispatch_entity_inside(me, &step, feet);
     let gliding = me.fall_fly.get();
-    let mut peak = me.fall_from.lock_unpoison();
+    let mut peak = me.fall_from_guard();
     let mut fall_distance = {
         let mut states = player_fall_states().lock_unpoison();
         let state = states.entry(me.eid).or_default();
@@ -1422,7 +1422,7 @@ pub fn player_move(me: &Arc<Client>, previous_y: f64, previous_ground: bool) {
         let step_state = block_at_loaded_dim(dim, step_pos.0, step_pos.1, step_pos.2).unwrap_or(0);
         drop(peak);
         dispatch_step_on(me, &step, step_pos, step_state);
-        peak = me.fall_from.lock_unpoison();
+        peak = me.fall_from_guard();
     }
     if !ground {
         return;
@@ -1598,11 +1598,11 @@ mod tests {
         let client = Arc::new(client);
         let land = |mode: u8| {
             client.gm.set(mode);
-            *client.pos.lock_unpoison() =
+            *client.pos_guard() =
                 (0.5, 70.0, 0.5, 0.0, 0.0, true);
-            *client.fall_from.lock_unpoison() = 70.5;
+            *client.fall_from_guard() = 70.5;
             player_move(&client, 70.0, false);
-            *client.fall_from.lock_unpoison()
+            *client.fall_from_guard()
         };
         assert_eq!(
             land(3),
@@ -1626,7 +1626,7 @@ mod tests {
         let _guard = crate::world_guard();
         let (client, _peer) = crate::effect_tests::client_pair();
         let client = Arc::new(client);
-        let dim = *client.dim.lock_unpoison();
+        let dim = *client.dim_guard();
         let saved_floor = block_at_dim(dim, 0, 69, 0);
         let saved_gr = GR_FALL_DAMAGE.swap(1, Ordering::Relaxed);
         let stone = name_to_state("stone").unwrap_or(1);
@@ -1635,21 +1635,21 @@ mod tests {
         client.gm.set(0);
         *client.hp.lock_unpoison() = 20.0;
         client.hurt.lock_unpoison().invulnerable = 0;
-        *client.fall_from.lock_unpoison() = 80.0;
-        *client.pos.lock_unpoison() = (0.5, 80.0, 0.5, 0.0, 0.0, false);
+        *client.fall_from_guard() = 80.0;
+        *client.pos_guard() = (0.5, 80.0, 0.5, 0.0, 0.0, false);
 
         let mut prev_y = 80.0;
         for next_y in [80.0, 78.0, 76.0, 74.0, 72.0] {
-            *client.pos.lock_unpoison() =
+            *client.pos_guard() =
                 (0.5, next_y, 0.5, 0.0, 0.0, false);
             player_move(&client, prev_y, false);
             prev_y = next_y;
         }
-        *client.pos.lock_unpoison() = (0.5, 70.0, 0.5, 0.0, 0.0, true);
+        *client.pos_guard() = (0.5, 70.0, 0.5, 0.0, 0.0, true);
         player_move(&client, prev_y, false);
 
         let hp = *client.hp.lock_unpoison();
-        let peak = *client.fall_from.lock_unpoison();
+        let peak = *client.fall_from_guard();
         place_block_dim(dim, 0, 69, 0, saved_floor);
         GR_FALL_DAMAGE.store(saved_gr, Ordering::Relaxed);
 

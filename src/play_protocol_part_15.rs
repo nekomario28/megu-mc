@@ -222,7 +222,7 @@ fn can_glide(me: &Client) -> bool {
         return false;
     }
     let (px, py, pz, on_ground) = {
-        let p = me.pos.lock_unpoison();
+        let p = me.pos_guard();
         (p.0, p.1, p.2, p.5)
     };
     if on_ground {
@@ -230,7 +230,7 @@ fn can_glide(me: &Client) -> bool {
     }
     // `isInWater` is the entity's bounding box, not its eyes: a player standing
     // in a shallow pool with their head clear cannot glide off the surface.
-    let dim = *me.dim.lock_unpoison();
+    let dim = *me.dim_guard();
     if aabb_in_water_dim(dim, player_bounding_box(px, py, pz, false, false)) {
         return false;
     }
@@ -250,7 +250,7 @@ fn can_start_fall_flying(me: &Client) -> bool {
 /// vanilla pickup box. Sneak movement is passed through and rejected by the
 /// shrieker owner, keeping the silence rule in one authoritative place.
 fn dispatch_player_shrieker_vibration(me: &Client, at: (f64, f64, f64)) {
-    if *me.dim.lock_unpoison() != DimId::Overworld {
+    if *me.dim_guard() != DimId::Overworld {
         return;
     }
     let (bx, by, bz) = (at.0.floor() as i32, at.1.floor() as i32, at.2.floor() as i32);
@@ -988,7 +988,7 @@ fn try_place_decoration(
     };
     let placed = match kind {
         DecorationItem::ArmorStand => {
-            let rotation = me.pos.lock_unpoison().3;
+            let rotation = me.pos_guard().3;
             place_armor_stand(reg, dim, clicked, face, rotation)
         }
         DecorationItem::ItemFrame | DecorationItem::GlowItemFrame => {
@@ -1118,7 +1118,7 @@ fn with_inventory_resync<R>(me: &Client, f: impl FnOnce() -> R) -> R {
 /// Vanilla `Inventory.add` followed by the dimension-correct overflow drop at
 /// the player's feet. Returns the inventory snapshot after the attempt.
 fn player_give_or_drop_dim(me: &Client, mut stack: Stack) {
-    let dim = *me.dim.lock_unpoison();
+    let dim = *me.dim_guard();
     let selected = me.held.get();
     let creative = me.gm.get() == 1;
     let before = me.inv.lock_unpoison().clone();
@@ -1129,7 +1129,7 @@ fn player_give_or_drop_dim(me: &Client, mut stack: Stack) {
     let after = me.inv.lock_unpoison().clone();
     sync_inventory_changes(me, &before, &after);
     if stack.1 > 0 {
-        let (x, y, z, ..) = *me.pos.lock_unpoison();
+        let (x, y, z, ..) = *me.pos_guard();
         drop_live_stack_dim(dim, (x, y + 1.3, z), stack);
     }
 }
@@ -1457,7 +1457,7 @@ fn play_c2s_use_item_for_hand_inner(
         // `play_c2s_use_item`). An unmodded server pays one relaxed gate load
         // and dispatches nothing; `Consume` and `Cancel` both mean the client
         // gets the sequence acked without a vanilla use.
-        let dim = *cx.me.dim.lock_unpoison();
+        let dim = *cx.me.dim_guard();
         let slot = if hand == 1 { OFFHAND_MENU_SLOT } else { held_player_menu_slot(*cx.held_slot) };
         let held_item = cx
             .me
@@ -1802,8 +1802,7 @@ fn use_random(dim: DimId, x: i32, y: i32, z: i32, salt: u64) -> u64 {
 /// `floor(yaw * 4 / 360 + 0.5) & 3` onto south/west/north/east.
 fn player_facing_name(me: &Client) -> &'static str {
     let yaw = me
-        .pos
-        .lock_unpoison()
+        .pos_guard()
         .3;
     ["south", "west", "north", "east"]
         [(yaw.rem_euclid(360.0) * 4.0 / 360.0 + 0.5).floor() as usize & 3]

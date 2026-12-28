@@ -57,7 +57,7 @@ fn awaiting_teleport_gate(me: &Arc<Client>) -> bool {
     // Vanilla re-sends `awaitingPositionFromClient` with the player's *current*
     // rotations.
     let (yaw, pitch) = {
-        let p = me.pos.lock_unpoison();
+        let p = me.pos_guard();
         (p.3, p.4)
     };
     let id = teleport.begin();
@@ -94,7 +94,7 @@ fn play_c2s_player_movement(
         }
         // Anti-cheat runs before any lock is taken: it reads attributes, effects
         // and blocks around the player, and may pull the player back.
-        let before = *me.pos.lock_unpoison();
+        let before = *me.pos_guard();
         // Vanilla `handleMovePlayer` returns a passenger's frame after moving
         // nothing but the look: the seat owns the position
         // (`Entity.positionRider`), so the packet's coordinates are discarded
@@ -136,7 +136,7 @@ fn play_c2s_player_movement(
         if !teleport.movement_allowed() {
             return PlayPacketControl::Skip;
         }
-        let mut p = me.pos.lock_unpoison();
+        let mut p = me.pos_guard();
         let (mut yaw, mut pitch, gnd) = (p.3, p.4, checked_gnd);
         if pid == 0x1b && b.len() >= 33 {
             let (Some(yaw_b), Some(pitch_b)) = (
@@ -226,9 +226,9 @@ fn play_c2s_player_rotation(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPac
         if !teleport.movement_allowed() {
             return PlayPacketControl::Skip;
         }
-        let before = *me.pos.lock_unpoison();
+        let before = *me.pos_guard();
         let gnd = ac_effective_ground(&me, (before.0, before.1, before.2), b[8] != 0);
-        let mut p = me.pos.lock_unpoison();
+        let mut p = me.pos_guard();
         let prev_gnd = p.5;
         p.3 = yaw;
         p.4 = pitch;
@@ -311,11 +311,11 @@ fn play_c2s_player_flying(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacke
             return PlayPacketControl::Skip;
         }
         let at = {
-            let p = me.pos.lock_unpoison();
+            let p = me.pos_guard();
             (p.0, p.1, p.2)
         };
         let gnd = ac_effective_ground(&me, at, b[0] != 0);
-        let mut p = me.pos.lock_unpoison();
+        let mut p = me.pos_guard();
         let prev_gnd = p.5;
         p.5 = gnd;
         drop(p);

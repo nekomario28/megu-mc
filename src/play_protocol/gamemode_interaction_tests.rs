@@ -355,7 +355,7 @@ fn block_break_emits_the_2001_level_event_with_the_state_id() {
     let (x, y, z) = (2, 70, 4);
     // Stand next to the cell so the 64-block `sync_local_world_event` ring
     // reaches this client.
-    *me.pos.lock_unpoison() =
+    *me.pos_guard() =
         (x as f64 + 1.5, y as f64, z as f64 + 0.5, 0.0, 0.0, true);
     let stone = name_to_state("stone").unwrap();
     set_block(x, y, z, stone);
@@ -418,7 +418,7 @@ fn local_level_events_never_set_the_global_flag() {
     let me = Arc::new(me);
     let (x, y, z) = (2, 70, 4);
     // Close enough for the 64-block ring in both branches.
-    *me.pos.lock_unpoison() =
+    *me.pos_guard() =
         (x as f64 + 1.5, y as f64, z as f64 + 0.5, 0.0, 0.0, true);
     let _registered = ClientRegistration::add(&me);
     let previous_rule = command_gamerules()

@@ -1040,7 +1040,7 @@ fn underground_occlusion_reveals_on_descent_and_hysteresis() {
 
     // A client on the surface: the lane evaluates occluded, nothing is resent.
     let (client, mut receiver) = crate::effect_tests::client_pair();
-    *client.pos.lock_unpoison() = (8.0, 70.0, 8.0, 0.0, 0.0, true);
+    *client.pos_guard() = (8.0, 70.0, 8.0, 0.0, 0.0, true);
     client.chunks_state.lock_unpoison().chunks.insert((0, 0));
     client.chunks_state.lock_unpoison().chunks.insert((3, 0));
     assert!(update_underground_lane(&client));
@@ -1052,7 +1052,7 @@ fn underground_occlusion_reveals_on_descent_and_hysteresis() {
 
     // Descend below Y=48 inside the same column: the lane flips to revealed and
     // every held chunk is re-sent real, nearest first.
-    client.pos.lock_unpoison().1 = 30.0;
+    client.pos_guard().1 = 30.0;
     assert!(!update_underground_lane(&client));
     assert!(client.underground_revealed.load(Ordering::Relaxed));
     let mut gen: GenSources = HashMap::new();
@@ -1073,11 +1073,11 @@ fn underground_occlusion_reveals_on_descent_and_hysteresis() {
 
     // Inside the hysteresis band the lane does not flap: back up to Y=55 stays
     // revealed, and only the clear-surface threshold re-occludes.
-    client.pos.lock_unpoison().1 = 55.0;
+    client.pos_guard().1 = 55.0;
     assert!(!update_underground_lane(&client));
     assert!(client.underground_revealed.load(Ordering::Relaxed));
     let surface = height_at_dim(DimId::Overworld, 8, 8);
-    client.pos.lock_unpoison().1 = ((surface + 4).max(61)) as f64;
+    client.pos_guard().1 = ((surface + 4).max(61)) as f64;
     assert!(update_underground_lane(&client));
     assert!(!client.underground_revealed.load(Ordering::Relaxed));
     let f1 = recv_wire_frame(&mut receiver).expect("re-occluded first frame");

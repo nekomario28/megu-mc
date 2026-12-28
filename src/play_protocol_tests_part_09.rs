@@ -40,7 +40,7 @@ mod lodestone_compass_wire_tests {
         let _guard = world_guard();
         let (me, _peer) = crate::effect_tests::client_pair();
         let me = Arc::new(me);
-        *me.pos.lock_unpoison() =
+        *me.pos_guard() =
             (1.5, 70.0, 1.5, 0.0, 0.0, true);
         let pos = (1, 70, 1);
         let lodestone = name_to_state("lodestone").expect("lodestone state");
@@ -561,7 +561,7 @@ mod decoration_placement_tests {
         set_block_dim(DimId::Overworld, floor.0, floor.1, floor.2, name_to_state("stone").unwrap());
         hold(&me, 0, "armor_stand");
         // A 90-degree look yaw snaps to -90: `floor((wrap(90 - 180) + 22.5) / 45) * 45`.
-        *me.pos.lock_unpoison() = (0.5, 70.0, 0.5, 90.0, 0.0, true);
+        *me.pos_guard() = (0.5, 70.0, 0.5, 90.0, 0.0, true);
         let mut slot = 0;
         use_on(&me, &mut slot, floor, 1);
         assert_eq!(held_count(&me, 0), Some(1), "survival spends one stand");
@@ -592,7 +592,7 @@ mod decoration_placement_tests {
         let mut world = DecoWorld::new(&[(1, 71, 1), (1, 72, 1)]);
         set_block_dim(DimId::Overworld, floor.0, floor.1, floor.2, name_to_state("stone").unwrap());
         hold(&me, 0, "armor_stand");
-        *me.pos.lock_unpoison() = (0.5, 70.0, 0.5, 0.0, 0.0, true);
+        *me.pos_guard() = (0.5, 70.0, 0.5, 0.0, 0.0, true);
 
         // A block in the stand's upper cell blocks the 0.5 x 1.975 box.
         set_block_dim(DimId::Overworld, 1, 72, 1, name_to_state("stone").unwrap());
@@ -629,7 +629,7 @@ mod decoration_placement_tests {
         let wall = (1, 70, 1);
         let mut world = DecoWorld::new(&[(1, 70, 0), (1, 71, 1)]);
         set_block_dim(DimId::Overworld, wall.0, wall.1, wall.2, name_to_state("stone").unwrap());
-        *me.pos.lock_unpoison() = (0.5, 70.0, 0.5, 0.0, 0.0, true);
+        *me.pos_guard() = (0.5, 70.0, 0.5, 0.0, 0.0, true);
 
         hold(&me, 0, "item_frame");
         let mut slot = 0;
@@ -709,7 +709,7 @@ mod decoration_placement_tests {
         for x in 1..=2 {
             set_block_dim(DimId::Overworld, x, 70, 2, name_to_state("stone").unwrap());
         }
-        *me.pos.lock_unpoison() = (0.5, 70.0, 0.5, 0.0, 0.0, true);
+        *me.pos_guard() = (0.5, 70.0, 0.5, 0.0, 0.0, true);
         hold(&me, 0, "painting");
         let mut slot = 0;
         use_on(&me, &mut slot, (1, 70, 2), 2);
@@ -825,7 +825,7 @@ mod decoration_placement_tests {
         let mut world = DecoWorld::new(&[(1, 71, 1), (1, 72, 1)]);
         set_block_dim(DimId::Overworld, floor.0, floor.1, floor.2, name_to_state("stone").unwrap());
         hold(&me, 0, "armor_stand");
-        *me.pos.lock_unpoison() = (0.5, 70.0, 0.5, 0.0, 0.0, true);
+        *me.pos_guard() = (0.5, 70.0, 0.5, 0.0, 0.0, true);
         me.sneaking.set(true);
         let mut slot = 0;
         use_on(&me, &mut slot, floor, 1);

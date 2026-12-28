@@ -381,10 +381,10 @@ fn play_world_sound_except(
         if exclude_eid == Some(c.eid) {
             continue;
         }
-        if *c.dim.lock_unpoison() != dim {
+        if *c.dim_guard() != dim {
             continue;
         }
-        let (px, py, pz, ..) = *c.pos.lock_unpoison();
+        let (px, py, pz, ..) = *c.pos_guard();
         if !connection_limits::within_broadcast_range(px, py, pz, x, y, z, radius) {
             continue;
         }

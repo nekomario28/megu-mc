@@ -1493,8 +1493,8 @@ fn pressure_plate_tick() {
             if c.is_spectator() {
                 continue;
             }
-            let dim = *c.dim.lock_unpoison();
-            let p = c.pos.lock_unpoison();
+            let dim = *c.dim_guard();
+            let p = c.pos_guard();
             let entry = spots
                 .entry((dim, p.0.floor() as i32, p.1.floor() as i32, p.2.floor() as i32))
                 .or_default();
@@ -2129,10 +2129,10 @@ fn natural_lightning_strike(dim: DimId, x: i32, z: i32) {
         }
     }
     for c in client_snapshot() {
-        if *c.dim.lock_unpoison() != dim {
+        if *c.dim_guard() != dim {
             continue;
         }
-        let (px, py, pz, ..) = *c.pos.lock_unpoison();
+        let (px, py, pz, ..) = *c.pos_guard();
         if (px - (bx as f64 + 0.5)).abs() > 3.0
             || (py - by as f64).abs() > 3.0
             || (pz - (bz as f64 + 0.5)).abs() > 3.0
@@ -2554,7 +2554,7 @@ fn tick_environment_players(
             // nothing else.
             let is_creative = gm == 1;
             let (px, py, pz, ..) = {
-                let p = c.pos.lock_unpoison();
+                let p = c.pos_guard();
                 *p
             };
             // elytra fall-flying: vanilla `LivingEntity.updateFallFlying`
@@ -2572,7 +2572,7 @@ fn tick_environment_players(
             // stay on the survival path exactly as they were, `is_creative`
             // included.
             if !is_creative {
-                let ff = *c.fall_from.lock_unpoison();
+                let ff = *c.fall_from_guard();
                 let was_gliding = c.fall_fly.get();
                 let glide = elytra_glide_gate(
                     can_glide(c),
@@ -2635,7 +2635,7 @@ fn tick_environment_players(
             // `Player.isInvulnerableTo` handles Creative/Spectator.
             elytra_wall_collision_tick(
                 c,
-                *c.dim.lock_unpoison(),
+                *c.dim_guard(),
                 px,
                 py,
                 pz,
@@ -2650,7 +2650,7 @@ fn tick_environment_players(
             // feeds `causeFoodExhaustion`, which returns early for an invulnerable
             // (creative) player, so a creative player's food never moves — and
             // `FoodData.starve` can therefore never reach them either.
-            let horiz_moved = { let (lx, _, lz) = *c.lastp.lock_unpoison(); (px - lx).abs() >= 0.003 || (pz - lz).abs() >= 0.003 };
+            let horiz_moved = { let (lx, _, lz) = *c.lastp_guard(); (px - lx).abs() >= 0.003 || (pz - lz).abs() >= 0.003 };
             let (mut h, mut dirty) = if is_creative {
                 (c.hp.lock_unpoison(), false)
             } else {
@@ -2666,7 +2666,7 @@ fn tick_environment_players(
                 (h, dirty)
             };
             let mut lethal_damage_type: Option<&str> = None;
-            let player_dim = *c.dim.lock_unpoison();
+            let player_dim = *c.dim_guard();
             // `ServerPlayer.tick` -> `awardStat(Stats.PLAY_TIME)` once per tick,
             // then the movement statistics and movement vibrations. Both run in
             // every game mode, exactly as vanilla's `Player.tick` does.
@@ -3339,7 +3339,7 @@ fn tick_environment_pearls(region: &Region, env_clients: &[Arc<Client>]) {
             clear_entity_dim(eid);
             if let Some(c) = env_clients
                 .iter()
-                .find(|c| c.eid == owner && *c.dim.lock_unpoison() == pdim)
+                .find(|c| c.eid == owner && *c.dim_guard() == pdim)
             {
                 if let Some(ProjectileContact::Block {
                     cell: [x, y, z], ..
@@ -3354,10 +3354,10 @@ fn tick_environment_pearls(region: &Region, env_clients: &[Arc<Client>]) {
                 // The endermite appears where the player was standing when the
                 // pearl landed — vanilla rolls it before the teleport happens.
                 let (pre_x, pre_y, pre_z) = {
-                    let p = c.pos.lock_unpoison();
+                    let p = c.pos_guard();
                     (p.0, p.1, p.2)
                 };
-                let (_, _, _, yaw, pitch, _) = *c.pos.lock_unpoison();
+                let (_, _, _, yaw, pitch, _) = *c.pos_guard();
                 if let Ok(mut w) = c.sock.lock() {
                     teleport_in_dimension(c, &mut w, (tx, ty, tz, yaw, pitch));
                 }
@@ -4135,7 +4135,7 @@ fn dynamic_gameplay_lights(
 ) -> Vec<DynamicGameplayLight> {
     let mut lights = Vec::new();
     for client in clients {
-        if *client.dim.lock_unpoison() != dim {
+        if *client.dim_guard() != dim {
             continue;
         }
         let slot = 36 + client.held.get();
@@ -4146,7 +4146,7 @@ fn dynamic_gameplay_lights(
             .and_then(|stack| item_to_state(stack.0))
             .map_or(0, |st| reg.luminance_of(st));
         if level > 0 {
-            let (x, y, z, ..) = *client.pos.lock_unpoison();
+            let (x, y, z, ..) = *client.pos_guard();
             lights.push(DynamicGameplayLight {
                 pos: [x as f32, (y + 1.0) as f32, z as f32],
                 light_level: level,
@@ -4179,11 +4179,11 @@ fn live_spawn_anchors(clients: &[Arc<Client>], dim: DimId) -> Vec<[f64; 3]> {
     clients
         .iter()
         .filter_map(|client| {
-            if client.is_spectator() || *client.dim.lock_unpoison() != dim
+            if client.is_spectator() || *client.dim_guard() != dim
             {
                 return None;
             }
-            let (x, y, z, ..) = *client.pos.lock_unpoison();
+            let (x, y, z, ..) = *client.pos_guard();
             Some([x, y, z])
         })
         .collect()
@@ -5616,8 +5616,8 @@ fn vanilla_lead_tether(target_eid: i32, anchor: TetherAnchor) -> EntityTether {
 fn entity_pos_dim(eid: i32) -> Option<(DimId, f64, f64, f64)> {
     let clients = clients().lock_unpoison();
     if let Some(c) = clients.iter().find(|c| c.eid == eid) {
-        let p = *c.pos.lock_unpoison();
-        let dim = *c.dim.lock_unpoison();
+        let p = *c.pos_guard();
+        let dim = *c.dim_guard();
         return Some((dim, p.0, p.1, p.2));
     }
     drop(clients);
@@ -6084,7 +6084,7 @@ struct LiveMobPlayer<'a> {
 
 impl<'a> LiveMobPlayer<'a> {
     fn new(client: &'a Arc<Client>) -> Self {
-        let (x, y, z, ..) = *client.pos.lock_unpoison();
+        let (x, y, z, ..) = *client.pos_guard();
         let slot = 36 + client.held.get();
         let held_item = client
             .inv
@@ -6095,7 +6095,7 @@ impl<'a> LiveMobPlayer<'a> {
         Self {
             client,
             pos: (x, y, z),
-            dim: *client.dim.lock_unpoison(),
+            dim: *client.dim_guard(),
             held_item,
             attackable: matches!(gm, 0 | 2)
                 && *client.hp.lock_unpoison() > 0.0,
@@ -9146,7 +9146,7 @@ fn furnace_minecart_interact(client: &Client, target: i32, slot: i16) -> bool {
         return false;
     }
     let (cx, _, cz, ..) = *mob.pos.lock_unpoison();
-    let (px, _, pz, ..) = *client.pos.lock_unpoison();
+    let (px, _, pz, ..) = *client.pos_guard();
     let fueled = {
         let mut carts = furnace_minecarts();
         if carts.len() >= MAX_TRACKED_MINECARTS && !carts.contains_key(&target) {
@@ -9441,7 +9441,7 @@ fn w1_vehicle_tick() {
                     down: input.is_some_and(|i| i.forward < 0.0),
                 };
                 let (yaw2, rot, vel) = if let Some(driver) = &driver {
-                    let steer = f64::from(driver.pos.lock_unpoison().3);
+                    let steer = f64::from(driver.pos_guard().3);
                     wm_boat_control_tick(boat_input, steer, state.delta_rot, state.vel)
                 } else {
                     // An empty boat just damps its hull rotation (cov.J runs
@@ -9596,7 +9596,7 @@ fn w1_vehicle_tick() {
                 // Rideable mobs only take physics while a driver sits on them;
                 // unridden ones keep their own AI.
                 let Some(driver) = &driver else { continue };
-                let driver_yaw = f64::from(driver.pos.lock_unpoison().3);
+                let driver_yaw = f64::from(driver.pos_guard().3);
                 new_yaw = driver_yaw as f32;
                 let input = input.unwrap_or(PlayerInputPacket {
                     sideways: 0.0,
@@ -9699,7 +9699,7 @@ fn w1_vehicle_tick() {
         for (seat, &passenger) in passengers.iter().enumerate() {
             let off = kind.seat_offset(seat);
             if let Some(client) = client_list.iter().find(|c| c.eid == passenger).cloned() {
-                let mut p = client.pos.lock_unpoison();
+                let mut p = client.pos_guard();
                 let delta = [
                     new_pos[0] + off[0] - p.0,
                     new_pos[1] + off[1] - p.1,
@@ -13828,7 +13828,7 @@ fn end_dragon_fight_tick() {
                         .lock_unpoison()
                         .iter()
                         .any(|client| {
-                            *client.dim.lock_unpoison() == DimId::End
+                            *client.dim_guard() == DimId::End
                         })
             };
             if !end_live {
@@ -15026,7 +15026,7 @@ impl SpawnerRuntimeWorld<'_> {
         let gen = self.gen_sources.get_or_insert_with(|| {
             let mut merged: GenSources = HashMap::new();
             for c in self.clients_snap {
-                if *c.dim.lock_unpoison() != dim {
+                if *c.dim_guard() != dim {
                     continue;
                 }
                 let g = c.gen_sources_guard();
@@ -15298,8 +15298,8 @@ fn spawner_tick() {
     // guard is per dimension: an Overworld player never activates a Nether spawner.
     let mut players_by_dim: HashMap<DimId, Vec<SpawnerPlayer>> = HashMap::new();
     for c in clients_snap.iter().filter(|c| !c.is_spectator()) {
-        let dim = *c.dim.lock_unpoison();
-        let p = *c.pos.lock_unpoison();
+        let dim = *c.dim_guard();
+        let p = *c.pos_guard();
         let gm = c.gm.get();
         players_by_dim.entry(dim).or_default().push(SpawnerPlayer {
             pos: [p.0, p.1, p.2],
@@ -16252,7 +16252,7 @@ fn refresh_hot() {
     );
     forced.sort_unstable();
     for c in clients().lock_unpoison().iter() {
-        let p = *c.pos.lock_unpoison();
+        let p = *c.pos_guard();
         centers.push((
             (p.0.floor() as i32).div_euclid(16),
             (p.2.floor() as i32).div_euclid(16),
@@ -18291,7 +18291,7 @@ fn fox_mouth_set_equipment_packet(eid: i32, held: &Stack) -> Vec<u8> {
 
 fn broadcast_entity_spawn_to_dim(dim: DimId, eid: i32, packet: &[u8]) {
     for client in client_snapshot() {
-        if *client.dim.lock_unpoison() != dim {
+        if *client.dim_guard() != dim {
             continue;
         }
         client
@@ -21278,10 +21278,10 @@ impl RedstoneBlockWorld for LiveRedstoneWorld<'_> {
         };
         {
             for c in clients().lock_unpoison().iter() {
-                if c.is_spectator() || *c.dim.lock_unpoison() != self.dim {
+                if c.is_spectator() || *c.dim_guard() != self.dim {
                     continue;
                 }
-                let p = c.pos.lock_unpoison();
+                let p = c.pos_guard();
                 if overlaps(p.0 - 0.3, p.1, p.2 - 0.3, p.0 + 0.3, p.1 + 1.8, p.2 + 0.3) {
                     return true;
                 }
@@ -22518,10 +22518,10 @@ fn moving_piston_push_entities(dim: DimId, pos: RsPos, be: &RsMovingPistonBe, de
     // this keeps the server-side AABB honest between position packets; the
     // vanilla client predicts the same push locally.
     for client in client_snapshot() {
-        if *client.dim.lock_unpoison() != dim {
+        if *client.dim_guard() != dim {
             continue;
         }
-        let mut p = client.pos.lock_unpoison();
+        let mut p = client.pos_guard();
         // Vanilla `EntityDimensions` for the player: 0.6 x 1.8.
         let aabb = EntityAabb::from_dimensions(p.0, p.1, p.2, 0.6, 1.8);
         let Some(push) = push_one(aabb, p.5) else {
@@ -22697,7 +22697,7 @@ fn use_redstone_component(c: &Client, (dim, x, y, z): DimBlockPos, state: u32) -
                     }
                     if let Some(filled_stack) = overflow {
                         let (px, py, pz, ..) =
-                            *c.pos.lock_unpoison();
+                            *c.pos_guard();
                         drop_live_stack_dim(dim, (px, py + 1.3, pz), filled_stack);
                     }
                 }
@@ -22792,7 +22792,7 @@ fn use_redstone_component(c: &Client, (dim, x, y, z): DimBlockPos, state: u32) -
                     }
                     if let Some(filled_stack) = overflow {
                         let (px, py, pz, ..) =
-                            *c.pos.lock_unpoison();
+                            *c.pos_guard();
                         drop_live_stack_dim(dim, (px, py + 1.3, pz), filled_stack);
                     }
                 }
@@ -22837,7 +22837,7 @@ fn use_redstone_component(c: &Client, (dim, x, y, z): DimBlockPos, state: u32) -
                 }
                 AnchorOutcome::RespawnSet => {
                     if !c.is_spectator() {
-                        let angle = c.pos.lock_unpoison().3;
+                        let angle = c.pos_guard().3;
                         let position = (x as f64 + 0.5, y as f64 + 0.5, z as f64 + 0.5);
                         c.respawn.lock_unpoison().pt =
                             Some((position.0, position.1, position.2, angle));
@@ -23853,11 +23853,11 @@ fn placement_intersects_entity(
     }
     for client in clients().lock_unpoison().iter() {
         if client.is_spectator()
-            || *client.dim.lock_unpoison() != dim
+            || *client.dim_guard() != dim
         {
             continue;
         }
-        let (px, py, pz, ..) = *client.pos.lock_unpoison();
+        let (px, py, pz, ..) = *client.pos_guard();
         let box_ = player_obstruction_box(client, dim, px, py, pz);
         if shapes.iter().any(|shape| shape.intersects(box_)) {
             return true;
@@ -23992,7 +23992,7 @@ fn try_live_block_placement(
     if reg.name_of(st0) != full {
         return false;
     }
-    let (_, _, _, yaw, pitch, _) = *c.pos.lock_unpoison();
+    let (_, _, _, yaw, pitch, _) = *c.pos_guard();
     let sneaking = c.sneaking.get();
     let ctx = PlacementCtx {
         dim,
@@ -25152,14 +25152,14 @@ fn falling_tick() {
         let (y0, y1) = (top as f64, (top + 1) as f64);
         let (z0, z1) = (bz as f64, (bz + 1) as f64);
         for c in client_snapshot() {
-            if *c.dim.lock_unpoison() != dim {
+            if *c.dim_guard() != dim {
                 continue;
             }
             let gm = c.gm.get();
             if gm == 1 || gm == 3 {
                 continue;
             }
-            let (px, py, pz, ..) = *c.pos.lock_unpoison();
+            let (px, py, pz, ..) = *c.pos_guard();
             if px + 0.3 > x0 && px - 0.3 < x1 && py + 1.8 > y0 && py < y1 && pz + 0.3 > z0 && pz - 0.3 < z1 {
                 if let Some(health) = live_env_damage(&c, dmg, dmg_type) {
                     if health <= 0.0 {
@@ -31342,7 +31342,7 @@ fn light_pass_once() {
     let mut held: HashMap<DimId, HashSet<Chunk>> = HashMap::new();
     for client in &audience {
         // Do not hold the dimension lock while waiting on a chunk stream.
-        let dim = *client.dim.lock_unpoison();
+        let dim = *client.dim_guard();
         held.entry(dim).or_default().extend(
             client
                 .chunks_state.lock_unpoison().chunks.iter()
@@ -33072,14 +33072,14 @@ fn world_block_entity_tick() {
             let players: Vec<Arc<Client>> = clients
                 .iter()
                 .filter(|c| {
-                    !c.is_spectator() && *c.dim.lock_unpoison() == dim
+                    !c.is_spectator() && *c.dim_guard() == dim
                 })
                 .cloned()
                 .collect();
             let positions: Vec<[f64; 3]> = players
                 .iter()
                 .map(|c| {
-                    let p = *c.pos.lock_unpoison();
+                    let p = *c.pos_guard();
                     [p.0, p.1, p.2]
                 })
                 .collect();
@@ -33439,7 +33439,7 @@ fn claims_sync_tick() {
         };
         fanout_packet_in(
             &audience,
-            |c| *c.dim.lock_unpoison() == dim,
+            |c| *c.dim_guard() == dim,
             0x19,
             &frame.body,
             &mut shared,
@@ -33505,9 +33505,9 @@ mod claims_sync_wire_tests {
         reset_claim_store();
 
         let (here, mut here_rx) = effect_tests::client_pair_with_eid(8_123_457);
-        *here.dim.lock_unpoison() = DimId::Overworld;
+        *here.dim_guard() = DimId::Overworld;
         let (elsewhere, mut elsewhere_rx) = effect_tests::client_pair_with_eid(8_123_458);
-        *elsewhere.dim.lock_unpoison() = DimId::Nether;
+        *elsewhere.dim_guard() = DimId::Nether;
         clients()
             .lock_unpoison()
             .extend([Arc::new(here), Arc::new(elsewhere)]);
@@ -33656,8 +33656,8 @@ mod claims_sync_wire_tests {
         owner.uuid = [0x21; 16];
         owner.name = "claims-owner".to_owned();
         let owner_name = owner.name.clone();
-        *owner.dim.lock_unpoison() = DimId::Overworld;
-        *owner.pos.lock_unpoison() = (0.5, 70.0, 0.5, 0.0, 0.0, true);
+        *owner.dim_guard() = DimId::Overworld;
+        *owner.pos_guard() = (0.5, 70.0, 0.5, 0.0, 0.0, true);
         let owner = Arc::new(owner);
         clients()
             .lock_unpoison()
@@ -33871,7 +33871,7 @@ mod claims_sync_wire_tests {
         let (mut joiner, mut rx) = effect_tests::client_pair_with_eid(8_123_472);
         joiner.uuid = [0x22; 16];
         joiner.name = "claims-joiner".to_owned();
-        *joiner.dim.lock_unpoison() = DimId::Overworld;
+        *joiner.dim_guard() = DimId::Overworld;
         let joiner = Arc::new(joiner);
 
         // A claim another player staked before this one joined.
@@ -35092,7 +35092,7 @@ fn aeronautics_sync_tick() {
         let body = subworld_sync_custom_payload(&payload);
         for client in client_snapshot()
             .iter()
-            .filter(|client| *client.dim.lock_unpoison() == dim)
+            .filter(|client| *client.dim_guard() == dim)
         {
             if let Ok(mut socket) = client.sock.lock() {
                 let _ = send_packet(&mut socket, 0x19, body.clone());
@@ -35118,7 +35118,7 @@ fn broadcast_seen_net_budget<F: Fn(&Client) -> (i64, Vec<u8>)>(
         if !seen.contains(&eid) {
             continue;
         }
-        let p = *client.pos.lock_unpoison();
+        let p = *client.pos_guard();
         let yaw = (p.3 as f64).to_radians();
         let pitch = (p.4 as f64).to_radians();
         let fwd = [
@@ -39219,8 +39219,8 @@ mod sky_tower_parity_tests {
         *mob.vel.lock_unpoison() = [0.2, 0.0, 0.0];
         mobs().lock_unpoison().push(mob.clone());
         let (client, _receiver) = effect_tests::client_pair_with_eid(122_111);
-        *client.dim.lock_unpoison() = DimId::Nether;
-        *client.pos.lock_unpoison() =
+        *client.dim_guard() = DimId::Nether;
+        *client.pos_guard() =
             (x as f64 + 3.5, y as f64 + 1.0, z as f64 + 0.5, 0.0, 0.0, true);
         let client = Arc::new(client);
         let players = vec![LiveMobPlayer::new(&client)];
@@ -40072,7 +40072,7 @@ mod mineshaft_runtime_tests {
             // a successful place consumes one, so the stack needs two.
             inv.insert(37, (name_to_item("dirt").unwrap(), 2, Vec::new()));
         }
-        *me.pos.lock_unpoison() = (0.5, 71.0, 0.5, 0.0, 0.0, true);
+        *me.pos_guard() = (0.5, 71.0, 0.5, 0.0, 0.0, true);
         // Infinite blocks: a one-item stack placed twice.
         ac_place(&mut sock, (1, 70, 0), 1, 1);
         assert_eq!(
@@ -40097,7 +40097,7 @@ mod mineshaft_runtime_tests {
         // A one-packet teleport.
         ac_move(&mut sock, (0.5, 71.0, 0.5), true);
         ac_move(&mut sock, (9000.5, 71.0, -9000.5), true);
-        let teleport_accepted = me.pos.lock_unpoison().0 > 100.0;
+        let teleport_accepted = me.pos_guard().0 > 100.0;
         if teleport_accepted {
             ac_move(&mut sock, (0.5, 71.0, 0.5), true);
         } else {
@@ -40111,8 +40111,8 @@ mod mineshaft_runtime_tests {
         // damage reaches the player immediately.
         me.spawn_invulnerable.store(0, Ordering::Relaxed);
         *me.hp.lock_unpoison() = 20.0;
-        *me.pos.lock_unpoison() = (0.5, 100.0, 0.5, 0.0, 0.0, true);
-        *me.fall_from.lock_unpoison() = 100.0;
+        *me.pos_guard() = (0.5, 100.0, 0.5, 0.0, 0.0, true);
+        *me.fall_from_guard() = 100.0;
         let mut y = 100.0;
         while y > 71.0 {
             y = (y - 3.0f64).max(71.0);
@@ -40187,7 +40187,7 @@ mod mineshaft_runtime_tests {
                 left: 1_000_000,
             });
         }
-        *me.pos.lock_unpoison() = (0.5, 71.0, 0.5, 0.0, 0.0, true);
+        *me.pos_guard() = (0.5, 71.0, 0.5, 0.0, 0.0, true);
         for i in 0..80 {
             let x = if i % 2 == 0 { 2.5 } else { 0.5 };
             ac_move(&mut sock, (x, 71.0, 0.5), true);
@@ -40234,12 +40234,12 @@ mod mineshaft_runtime_tests {
             .insert((0, 0));
         refresh_hot();
         ac_floor();
-        let x_of = |me: &Arc<Client>| me.pos.lock_unpoison().0;
+        let x_of = |me: &Arc<Client>| me.pos_guard().0;
 
         ac_test_set_player_preset("AcBuilder", AcPreset::Standard);
         let (mut sock, server_thread, me) = connect_play_client("AcBuilder", [0x45u8; 16]);
         me.gm.set(1);
-        *me.pos.lock_unpoison() = (0.5, 71.0, 0.5, 0.0, 0.0, true);
+        *me.pos_guard() = (0.5, 71.0, 0.5, 0.0, 0.0, true);
         me.inv
             .lock_unpoison()
             .insert(36, (name_to_item("dirt").unwrap(), 1, Vec::new()));
@@ -40283,7 +40283,7 @@ mod mineshaft_runtime_tests {
         std::env::set_var("MEGU_ALLOW_PLAYER_ADMIN_COMMANDS", "1");
         let (mut sock, server_thread, me) = connect_play_client("AcOperator", [0x46u8; 16]);
         me.gm.set(0);
-        *me.pos.lock_unpoison() = (0.5, 71.0, 0.5, 0.0, 0.0, true);
+        *me.pos_guard() = (0.5, 71.0, 0.5, 0.0, 0.0, true);
         ac_move(&mut sock, (9000.5, 71.0, 0.5), true);
         let op_x = x_of(&me);
         let reason = ac_exemption(&me);
@@ -40412,13 +40412,13 @@ mod mineshaft_runtime_tests {
             };
 
         // 1. Blocked single, blocked double (via left or right), and blocked ender chest refuse open.
-        *alice.pos.lock_unpoison() = (2.5, 70.0, 1.5, 0.0, 0.0, true);
+        *alice.pos_guard() = (2.5, 70.0, 1.5, 0.0, 0.0, true);
         for (idx, pos) in [blocked_single, blocked_left, blocked_right, blocked_ender]
             .into_iter()
             .enumerate()
         {
             if pos == blocked_ender {
-                *alice.pos.lock_unpoison() =
+                *alice.pos_guard() =
                     (2.5, 70.0, 5.5, 0.0, 0.0, true);
             }
             let pkts = use_until_ack(&mut sock_a, pos, 100 + idx as i64);
@@ -40433,7 +40433,7 @@ mod mineshaft_runtime_tests {
         }
 
         // 2. Barrel and minecart chest under stone still open normally.
-        *alice.pos.lock_unpoison() = (2.5, 70.0, 8.5, 0.0, 0.0, true);
+        *alice.pos_guard() = (2.5, 70.0, 8.5, 0.0, 0.0, true);
         let barrel_pkts = use_until_ack(&mut sock_a, barrel, 200);
         assert!(
             barrel_pkts.iter().any(|(pid, _)| *pid == 0x33),
@@ -40450,7 +40450,7 @@ mod mineshaft_runtime_tests {
             std::thread::sleep(Duration::from_millis(5));
         }
 
-        *alice.pos.lock_unpoison() = (0.5, 70.0, 2.5, 0.0, 0.0, true);
+        *alice.pos_guard() = (0.5, 70.0, 2.5, 0.0, 0.0, true);
         let mut cart_open = Vec::new();
         write_varint(&mut cart_open, cart_eid as i64);
         write_varint(&mut cart_open, 0);
@@ -40459,15 +40459,15 @@ mod mineshaft_runtime_tests {
         send_packet(&mut sock_a, 0x16, cart_open).unwrap();
         let _ = wait_packet(&mut sock_a, 0x33);
         let _ = wait_packet(&mut sock_a, 0x13);
-        *alice.pos.lock_unpoison() = (0.5, 70.0, 10.5, 0.0, 0.0, true);
+        *alice.pos_guard() = (0.5, 70.0, 10.5, 0.0, 0.0, true);
         game_tick(|_, tick| tick());
         assert_eq!(wait_packet(&mut sock_a, 0x12), vec![1u8]);
         assert!(alice
             .menus.lock_unpoison().open_chest.is_none());
 
         // 3. Alice & Bob open the unblocked double chest -> Alice clicks -> Bob gets 0x15 on tick.
-        *alice.pos.lock_unpoison() = (4.5, 70.0, 1.5, 0.0, 0.0, true);
-        *bob.pos.lock_unpoison() = (4.5, 70.0, 1.5, 0.0, 0.0, true);
+        *alice.pos_guard() = (4.5, 70.0, 1.5, 0.0, 0.0, true);
+        *bob.pos_guard() = (4.5, 70.0, 1.5, 0.0, 0.0, true);
         let open_a = use_until_ack(&mut sock_a, open_left, 301);
         assert!(open_a.iter().any(|(pid, _)| *pid == 0x33));
         let open_b = use_until_ack(&mut sock_b, open_right, 302);
@@ -40513,7 +40513,7 @@ mod mineshaft_runtime_tests {
         assert_eq!(slot_read_wire(sl), Some((30, (diamond, 1, Vec::new()))));
 
         // 4. Alice walks out of reach -> game_tick closes her window (0x12) and drops 0x08 to 1.
-        *alice.pos.lock_unpoison() = (15.0, 70.0, 0.5, 0.0, 0.0, true);
+        *alice.pos_guard() = (15.0, 70.0, 0.5, 0.0, 0.0, true);
         game_tick(|_, tick| tick());
         assert_eq!(wait_packet(&mut sock_a, 0x12), vec![1u8]);
         assert!(alice
@@ -40619,7 +40619,7 @@ mod mineshaft_runtime_tests {
 
         // 1. Spectator cannot open or trigger lazy LootTable materialization; survival unpacks once.
         alice.gm.set(3);
-        *alice.pos.lock_unpoison() = (2.5, 70.0, 1.5, 0.0, 0.0, true);
+        *alice.pos_guard() = (2.5, 70.0, 1.5, 0.0, 0.0, true);
         let spec_pkts = use_until_ack(&mut sock_a, loot_chest, 1);
         assert!(
             !spec_pkts.iter().any(|(pid, _)| matches!(*pid, 0x33 | 0x13)),
@@ -40656,8 +40656,8 @@ mod mineshaft_runtime_tests {
         }
 
         // 2. Barrel 0x38 open/close toggles open=true/false via 0x09 on Bob, never 0x08.
-        *alice.pos.lock_unpoison() = (2.5, 70.0, 4.5, 0.0, 0.0, true);
-        *bob.pos.lock_unpoison() = (2.5, 70.0, 4.5, 0.0, 0.0, true);
+        *alice.pos_guard() = (2.5, 70.0, 4.5, 0.0, 0.0, true);
+        *bob.pos_guard() = (2.5, 70.0, 4.5, 0.0, 0.0, true);
         let _ = use_until_ack(&mut sock_a, barrel_pos, 3);
         let mut bob_open_upd = Vec::new();
         for _ in 0..8 {
@@ -40690,7 +40690,7 @@ mod mineshaft_runtime_tests {
             .entry(EntityContainerKey::EnderChest(alice.uuid))
             .or_default()
             .insert(0, (emerald, 2, Vec::new()));
-        *alice.pos.lock_unpoison() = (2.5, 70.0, 7.5, 0.0, 0.0, true);
+        *alice.pos_guard() = (2.5, 70.0, 7.5, 0.0, 0.0, true);
         let _ = use_until_ack(&mut sock_a, ender_pos, 4);
         let ev = wait_packet(&mut sock_b, 0x08);
         assert_eq!(play_wire_test_support::read_pos(&ev[..8]), ender_pos);
@@ -40712,7 +40712,7 @@ mod mineshaft_runtime_tests {
         );
 
         // 4. MinecartChest 0x16 opens 0x33+0x13 without emitting any 0x08 lid event.
-        *alice.pos.lock_unpoison() = (0.5, 70.0, 2.5, 0.0, 0.0, true);
+        *alice.pos_guard() = (0.5, 70.0, 2.5, 0.0, 0.0, true);
         let mut cart_open = Vec::new();
         write_varint(&mut cart_open, cart_eid as i64);
         write_varint(&mut cart_open, 0);
@@ -40869,7 +40869,7 @@ mod mineshaft_runtime_tests {
         );
 
         let (client, _receiver) = effect_tests::client_pair();
-        *client.pos.lock_unpoison() =
+        *client.pos_guard() =
             (player_x, 64.0, player_z, 0.0, 0.0, true);
         client.gm.set(0);
         clients()
@@ -40962,7 +40962,7 @@ mod mineshaft_runtime_tests {
             .insert((DimId::Overworld, (0, -20, 0)), sp_nbt);
 
         let (client, mut receiver) = effect_tests::client_pair();
-        *client.pos.lock_unpoison() = (6.5, -20.0, 0.5, 0.0, 0.0, true);
+        *client.pos_guard() = (6.5, -20.0, 0.5, 0.0, 0.0, true);
         client.gm.set(0);
         let client = Arc::new(client);
         clients()
@@ -41236,7 +41236,7 @@ mod mineshaft_runtime_tests {
         };
 
         let (client, mut receiver) = effect_tests::client_pair();
-        *client.pos.lock_unpoison() = (2.0, 70.0, 0.5, 0.0, 0.0, true);
+        *client.pos_guard() = (2.0, 70.0, 0.5, 0.0, 0.0, true);
         client
             .chunks_state.lock_unpoison().chunks.insert((0, 0));
         let client = Arc::new(client);
@@ -41510,7 +41510,7 @@ mod mineshaft_runtime_tests {
 
         // A client in range is spawned the frame and sent its stack.
         let (client, mut receiver) = effect_tests::client_pair();
-        *client.pos.lock_unpoison() = (4.5, 70.0, 4.5, 0.0, 0.0, true);
+        *client.pos_guard() = (4.5, 70.0, 4.5, 0.0, 0.0, true);
         client
             .chunks_state.lock_unpoison().chunks.insert((0, 0));
         let client = Arc::new(client);
@@ -41761,7 +41761,7 @@ mod mineshaft_runtime_tests {
         refresh_hot();
 
         let (client, _receiver) = effect_tests::client_pair();
-        *client.pos.lock_unpoison() = (0.5, 64.0, 0.5, 0.0, 0.0, true);
+        *client.pos_guard() = (0.5, 64.0, 0.5, 0.0, 0.0, true);
         client.gm.set(0);
         clients()
             .lock_unpoison()
@@ -42078,7 +42078,7 @@ mod mineshaft_runtime_tests {
         // Eight blocks from the fixed position: `Silverfish.checkSilverfishSpawnRules`
         // needs no player within five, and every rule needs one within
         // `RequiredPlayerRange`.
-        *client.pos.lock_unpoison() = (10.5, 40.0, 2.5, 0.0, 0.0, true);
+        *client.pos_guard() = (10.5, 40.0, 2.5, 0.0, 0.0, true);
         client.gm.set(0);
         clients()
             .lock_unpoison()
@@ -42177,9 +42177,9 @@ mod mineshaft_runtime_tests {
         refresh_hot();
 
         let (client, _receiver) = effect_tests::client_pair();
-        *client.pos.lock_unpoison() = (0.5, 40.0, 0.5, 0.0, 0.0, true);
+        *client.pos_guard() = (0.5, 40.0, 0.5, 0.0, 0.0, true);
         client.gm.set(0);
-        *client.dim.lock_unpoison() = DimId::Nether;
+        *client.dim_guard() = DimId::Nether;
         clients()
             .lock_unpoison()
             .push(Arc::new(client));
@@ -42229,7 +42229,7 @@ mod mineshaft_runtime_tests {
         refresh_hot();
 
         let (client, _receiver) = effect_tests::client_pair();
-        *client.pos.lock_unpoison() = (0.5, 40.0, 0.5, 0.0, 0.0, true);
+        *client.pos_guard() = (0.5, 40.0, 0.5, 0.0, 0.0, true);
         client.gm.set(0);
         clients()
             .lock_unpoison()
@@ -43238,7 +43238,7 @@ mod w3_live_wire_tests {
         let _ = register_world_block_entity(dim, pos, BlockEntity::Beacon(beacon));
         let (mut client, _receiver) = crate::effect_tests::client_pair();
         client.eid = 0x7A33;
-        *client.pos.lock_unpoison() = (
+        *client.pos_guard() = (
             f64::from(pos.0) + 1.5,
             f64::from(pos.1) + 2.0,
             f64::from(pos.2) + 1.5,
@@ -43408,7 +43408,7 @@ mod vanilla_leash_tests {
     fn vl_client(eid: i32, pos: (f64, f64, f64)) -> (Arc<Client>, TcpStream) {
         let (mut client, peer) = effect_tests::client_pair();
         client.eid = eid;
-        client.pos = Mutex::new((pos.0, pos.1, pos.2, 0.0, 0.0, true));
+        *client.pos_guard() = (pos.0, pos.1, pos.2, 0.0, 0.0, true);
         let client = Arc::new(client);
         clients()
             .lock_unpoison()
@@ -46395,8 +46395,8 @@ mod main_rs_ops_tests {
         let place = |eid: i32, game_mode: u8| -> Arc<Client> {
             let (client, _sock) = crate::effect_tests::client_pair_with_eid(eid);
             client.gm.set(game_mode);
-            *client.dim.lock_unpoison() = DimId::Overworld;
-            *client.pos.lock_unpoison() =
+            *client.dim_guard() = DimId::Overworld;
+            *client.pos_guard() =
                 (f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5, 0.0, 0.0, true);
             let client = Arc::new(client);
             clients()
@@ -46522,8 +46522,8 @@ mod entity_ticking_window_tests {
     /// attempts to reach it.
     fn player(eid: i32, dim: DimId, pos: (f64, f64, f64)) -> (Arc<Client>, TcpStream) {
         let (client, peer) = crate::effect_tests::client_pair_with_eid(eid);
-        *client.dim.lock_unpoison() = dim;
-        *client.pos.lock_unpoison() =
+        *client.dim_guard() = dim;
+        *client.pos_guard() =
             (pos.0, pos.1, pos.2, 0.0, 0.0, true);
         (Arc::new(client), peer)
     }
@@ -47352,9 +47352,9 @@ mod w10_root_parity_main_tests {
             .remove(key);
 
         let (c, _rx) = effect_tests::client_pair();
-        *c.dim.lock_unpoison() = dim;
+        *c.dim_guard() = dim;
         // Look direction deliberately misses the block so only packet_hit resolves the slot.
-        *c.pos.lock_unpoison() =
+        *c.pos_guard() =
             (f64::from(bx) + 0.5, f64::from(by), f64::from(bz) + 1.5, 180.0, 10.0, true);
         c.inv
             .lock_unpoison()
@@ -47476,7 +47476,7 @@ mod w10_root_parity_main_tests {
             .lock_unpoison()
             .remove(&me.eid);
         let stand_at = |x: f64| {
-            *me.pos.lock_unpoison() =
+            *me.pos_guard() =
                 (f64::from(bx) + x, f64::from(by) + 1.0, f64::from(bz) + 0.5, 0.0, 0.0, true);
         };
         let heard = || {
@@ -47554,9 +47554,9 @@ mod wave49_phase7_parity_tests {
 
         // Place a survival player inside the tripwire cell and run pressure_plate_tick.
         let (c, _rx) = effect_tests::client_pair();
-        *c.dim.lock_unpoison() = dim;
+        *c.dim_guard() = dim;
         c.gm.set(0);
-        *c.pos.lock_unpoison() =
+        *c.pos_guard() =
             (f64::from(bx + 2) + 0.5, f64::from(by), f64::from(bz) + 0.5, 0.0, 0.0, true);
         clients().lock_unpoison().push(Arc::new(c));
         pressure_plate_tick();
@@ -47666,7 +47666,7 @@ mod wave49_phase7_parity_tests {
 
         let disc_item = name_to_item("music_disc_cat").expect("music_disc_cat item");
         let (c, _rx) = effect_tests::client_pair();
-        *c.dim.lock_unpoison() = dim;
+        *c.dim_guard() = dim;
         c.gm.set(0);
         c.inv.lock_unpoison().insert(36, (disc_item, 1, Vec::new()));
 
@@ -47715,7 +47715,7 @@ mod wave49_phase7_parity_tests {
         let honeycomb = name_to_item("honeycomb").expect("honeycomb item");
         let (c, _rx) = effect_tests::client_pair();
         let c = Arc::new(c);
-        *c.dim.lock_unpoison() = dim;
+        *c.dim_guard() = dim;
         c.gm.set(0);
         c.inv.lock_unpoison().insert(36, (honeycomb, 4, Vec::new()));
 
@@ -47819,9 +47819,9 @@ mod wave49_phase7_parity_tests {
         let diamond = name_to_item("diamond").expect("diamond item");
         let (c, _rx) = effect_tests::client_pair();
         let c = Arc::new(c);
-        *c.dim.lock_unpoison() = dim;
+        *c.dim_guard() = dim;
         c.gm.set(0);
-        *c.pos.lock_unpoison() =
+        *c.pos_guard() =
             (f64::from(bx) + 0.5, f64::from(by), f64::from(bz + 2) + 0.5, 180.0, 0.0, true);
         c.inv.lock_unpoison().insert(36, (diamond, 1, Vec::new()));
 
@@ -47938,7 +47938,7 @@ mod wave49_phase7_parity_tests {
 
         let (c, _rx) = effect_tests::client_pair();
         let c = Arc::new(c);
-        *c.dim.lock_unpoison() = dim;
+        *c.dim_guard() = dim;
         c.gm.set(0);
         c.inv.lock_unpoison().insert(36, (snow_item, 4, Vec::new()));
 
@@ -47974,7 +47974,7 @@ mod wave49_phase7_parity_tests {
 
         let (c, _rx) = effect_tests::client_pair();
         let c = Arc::new(c);
-        *c.dim.lock_unpoison() = dim;
+        *c.dim_guard() = dim;
         c.gm.set(0);
         c.inv.lock_unpoison().insert(36, (cane_item, 4, Vec::new()));
 
@@ -48020,7 +48020,7 @@ mod wave49_phase7_parity_tests {
         let shears = name_to_item("shears").expect("shears");
         let (c, _rx) = effect_tests::client_pair();
         let c = Arc::new(c);
-        *c.dim.lock_unpoison() = dim;
+        *c.dim_guard() = dim;
         c.gm.set(0);
         c.inv.lock_unpoison().insert(36, (bottle, 1, Vec::new()));
 
@@ -48935,8 +48935,8 @@ mod creative_environment_state_tests {
     ) -> (Arc<Client>, std::net::TcpStream) {
         let (client, peer) = crate::effect_tests::client_pair_with_eid(eid);
         client.gm.set(game_mode);
-        *client.dim.lock_unpoison() = DimId::Overworld;
-        *client.pos.lock_unpoison() = (
+        *client.dim_guard() = DimId::Overworld;
+        *client.pos_guard() = (
             f64::from(pos.0) + 0.5,
             f64::from(pos.1),
             f64::from(pos.2) + 0.5,
@@ -49338,8 +49338,8 @@ mod block_state_placement_tests {
         let stack = light_stack(level);
         let (client, _peer) = crate::effect_tests::client_pair_with_eid(970_401);
         client.gm.set(0);
-        *client.dim.lock_unpoison() = dim;
-        *client.pos.lock_unpoison() = (
+        *client.dim_guard() = dim;
+        *client.pos_guard() = (
             f64::from(x) + 0.5,
             f64::from(y) + 1.0,
             f64::from(z) + 0.5,

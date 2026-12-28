@@ -573,11 +573,8 @@ fn play_reconfigure_exchange(
             cls.push(me.clone());
         }
     }
-    let (dim, pos) = (
-        *me.dim.lock_unpoison(),
-        *me.pos.lock_unpoison(),
-    );
-    switch_client_dimension(me, dim, (pos.0, pos.1, pos.2, pos.3, pos.4), *view);
+    let t = *me.transform.lock_unpoison();
+    switch_client_dimension(me, t.dim, (t.pos.0, t.pos.1, t.pos.2, t.pos.3, t.pos.4), *view);
     true
 }
 

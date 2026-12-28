@@ -568,7 +568,7 @@ mod w50_p8_parity_tests {
         let (client, mut receiver) = crate::effect_tests::client_pair_with_eid(50_083);
         let client = Arc::new(client);
         client.gm.set(0);
-        *client.pos.lock_unpoison() = (10.5, 65.0, 12.5, 180.0, 0.0, true);
+        *client.pos_guard() = (10.5, 65.0, 12.5, 180.0, 0.0, true);
         client
             .inv
             .lock_unpoison()

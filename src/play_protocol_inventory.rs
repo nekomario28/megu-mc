@@ -163,8 +163,8 @@ fn play_c2s_set_creative_slot(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayP
         ac_sanitize_creative_item(&mut st, client_permission_level(&me));
         if negative {
             if st.1 > 0 && creative_drop_throttle_allows(me.eid) {
-                let dim = *me.dim.lock_unpoison();
-                let (px, py, pz, ..) = *me.pos.lock_unpoison();
+                let dim = *me.dim_guard();
+                let (px, py, pz, ..) = *me.pos_guard();
                 drop_live_stack_dim(dim, (px, py + 1.3, pz), st);
             }
             return PlayPacketControl::Handled;
@@ -266,7 +266,7 @@ fn play_c2s_set_beacon_effect(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayP
     };
     let primary = primary.and_then(beacon_effect_from_wire);
     let secondary = secondary.and_then(beacon_effect_from_wire);
-    let dim = *me.dim.lock_unpoison();
+    let dim = *me.dim_guard();
     if let Some((bdim, bx, by, bz)) = live_beacon_anchor(&me, dim) {
         let (applied, resync_held) = with_save_guard(|| {
             if let Some(confirmed) =
@@ -359,7 +359,7 @@ fn play_c2s_close_window(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacket
     let chest_window = client_open_window_and_anchor(&me);
     if let Some((open, anchor)) = chest_window {
         let audience = client_snapshot();
-        let cdim = *me.dim.lock_unpoison();
+        let cdim = *me.dim_guard();
         let halves = client_window_halves_dim(open, anchor, cdim);
         let before = chest_opener_snapshot_dim(&audience, &halves);
         me.menus.lock_unpoison().open_chest = None;
@@ -377,8 +377,8 @@ fn play_c2s_close_window(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacket
         // thrown into the world, crafting grid goes back to inv
         let cur = std::mem::take(&mut *me.cursor.lock_unpoison());
         if cur.1 > 0 {
-            let dim = *me.dim.lock_unpoison();
-            let (px, py, pz, ..) = *me.pos.lock_unpoison();
+            let dim = *me.dim_guard();
+            let (px, py, pz, ..) = *me.pos_guard();
             spawn_drop_in_dim(
                 Drop {
                     eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
@@ -429,7 +429,7 @@ fn open_shulker_window_rows(open: (ContainerKey, Option<ContainerKey>)) -> Optio
 /// (`Player.canInteractWithBlock(pos, 4.0)`): same dimension, block is still a
 /// furnace/blast_furnace/smoker in the block registry, and within reach.
 fn furnace_still_valid(c: &Client, fp: DimBlockPos) -> bool {
-    if *c.dim.lock_unpoison() != fp.0 {
+    if *c.dim_guard() != fp.0 {
         return false;
     }
     let block_ok = breg().is_some_and(|reg| {
@@ -506,9 +506,9 @@ fn play_c2s_window_click_mode0(
                 } else {
                     cur.1 -= n;
                 }
-                let dim = *me.dim.lock_unpoison();
+                let dim = *me.dim_guard();
                 let (px, py, pz, ..) = {
-                    let p = me.pos.lock_unpoison();
+                    let p = me.pos_guard();
                     *p
                 };
                 let d = Drop {
@@ -606,9 +606,9 @@ fn play_c2s_window_click_mode0(
                 } else {
                     cur.1 -= n;
                 }
-                let dim = *me.dim.lock_unpoison();
+                let dim = *me.dim_guard();
                 let (px, py, pz, ..) = {
-                    let p = me.pos.lock_unpoison();
+                    let p = me.pos_guard();
                     *p
                 };
                 let d = Drop {
@@ -663,7 +663,7 @@ fn play_c2s_window_click_mode0(
                     // `FurnaceResultSlot.onTake` awards the stored xp once per
                     // take, however many items left the slot.
                     let (px, py, pz, ..) = {
-                        let p = me.pos.lock_unpoison();
+                        let p = me.pos_guard();
                         *p
                     };
                     furnace_xp_pop(fp.0, f, xp_used, px, py, pz);
@@ -845,9 +845,9 @@ fn play_c2s_window_click_mode0(
                 } else {
                     cur.1 -= n;
                 }
-                let dim = *me.dim.lock_unpoison();
+                let dim = *me.dim_guard();
                 let (px, py, pz, ..) = {
-                    let p = me.pos.lock_unpoison();
+                    let p = me.pos_guard();
                     *p
                 };
                 let d = Drop {
@@ -894,8 +894,8 @@ fn play_c2s_window_click_mode0(
                 if take > 0 {
                     let overflow = consume_crafting_grid(&mut grid, 1..=9);
                     let selected = me.held.get();
-                    let dim = *me.dim.lock_unpoison();
-                    let (px, py, pz, ..) = *me.pos.lock_unpoison();
+                    let dim = *me.dim_guard();
+                    let (px, py, pz, ..) = *me.pos_guard();
                     for mut remainder in overflow {
                         pickup_into_inventory(&mut inv, selected, false, &mut remainder);
                         if remainder.1 > 0 {
@@ -989,9 +989,9 @@ fn play_c2s_window_click_mode0(
             } else {
                 me.cursor.lock_unpoison().1 -= n;
             }
-            let dim = *me.dim.lock_unpoison();
+            let dim = *me.dim_guard();
             let (px, py, pz, ..) = {
-                let p = me.pos.lock_unpoison();
+                let p = me.pos_guard();
                 *p
             };
             let d = Drop {
@@ -1293,7 +1293,7 @@ fn play_c2s_window_click_mode2(me: &Arc<Client>, slot: i16, btn: u8) -> PlayPack
                 let clicked = target.clone();
                 furnace.dirty = true;
                 if slot == 2 && inv.contains_key(&hand_slot) {
-                    let (x, y, z, ..) = *me.pos.lock_unpoison();
+                    let (x, y, z, ..) = *me.pos_guard();
                     furnace_xp_pop(fp.0, furnace, xp_used, x, y, z);
                     if let Some(st) = inv.get(&hand_slot) {
                         furnace_swap_taken = Some((st.0, st.1));
@@ -1686,7 +1686,7 @@ fn play_c2s_window_click_mode6(
                         pickup_all_pass_stack(&mut f.fuel, cur, cap, full_pass);
                         pickup_all_pass_stack(&mut f.output, cur, cap, full_pass);
                         if f.output.1 < out_before {
-                            let (px, py, pz, ..) = *me.pos.lock_unpoison();
+                            let (px, py, pz, ..) = *me.pos_guard();
                             furnace_xp_pop(fp.0, f, xp_used, px, py, pz);
                         }
                     }
@@ -1705,7 +1705,7 @@ fn play_c2s_window_click_mode6(
                         pickup_all_pass_stack(&mut f.fuel, cur, cap, full_pass);
                         pickup_all_pass_stack(&mut f.input, cur, cap, full_pass);
                         if f.output.1 < out_before {
-                            let (px, py, pz, ..) = *me.pos.lock_unpoison();
+                            let (px, py, pz, ..) = *me.pos_guard();
                             furnace_xp_pop(fp.0, f, xp_used, px, py, pz);
                         }
                     }
@@ -1811,9 +1811,9 @@ fn play_c2s_window_click_mode14(
         }
     }
     let furnace_pos = me.menus.lock_unpoison().open_furnace;
-    let dim = *me.dim.lock_unpoison();
+    let dim = *me.dim_guard();
     let (px, py, pz, ..) = {
-        let p = me.pos.lock_unpoison();
+        let p = me.pos_guard();
         *p
     };
     macro_rules! throw {
@@ -1978,7 +1978,7 @@ fn play_c2s_window_click_mode14(
                             f.dirty = true;
                             if slot == 2 {
                                 let (px, py, pz, ..) = {
-                                    let p = me.pos.lock_unpoison();
+                                    let p = me.pos_guard();
                                     *p
                                 };
                                 furnace_xp_pop(fp.0, f, xp_used, px, py, pz);
@@ -2008,7 +2008,7 @@ fn play_c2s_window_click_mode14(
                         }
                         if moved {
                             let (px, py, pz, ..) = {
-                                let p = me.pos.lock_unpoison();
+                                let p = me.pos_guard();
                                 *p
                             };
                             furnace_xp_pop(fp.0, f, xp_used, px, py, pz);
@@ -2150,7 +2150,7 @@ fn play_c2s_window_click_mode14(
                 if let Some(result) = craft_result(&grid) {
                     let n = if btn == 0 { 1.min(result.1) } else { result.1 };
                     crafted_takes_2x2.push((result.0, n));
-                    let (px, py, pz, ..) = *me.pos.lock_unpoison();
+                    let (px, py, pz, ..) = *me.pos_guard();
                     drop_live_stack_dim(dim, (px, py + 1.3, pz), (result.0, n, result.2.clone()));
                     let selected = me.held.get();
                     for mut remainder in consume_crafting_grid(&mut grid, 1..=4) {
@@ -2187,7 +2187,7 @@ fn play_c2s_window_click_mode14(
                 selected,
             );
             crafted_takes_2x2.extend(takes);
-            let (px, py, pz, ..) = *me.pos.lock_unpoison();
+            let (px, py, pz, ..) = *me.pos_guard();
             for remainder in overflow {
                 drop_live_stack_dim(dim, (px, py + 1.3, pz), remainder);
             }
@@ -2316,8 +2316,8 @@ fn play_c2s_window_click(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacket
                         }
                     });
                     if consumed {
-                        let dim = *me.dim.lock_unpoison();
-                        let (px, py, pz, ..) = *me.pos.lock_unpoison();
+                        let dim = *me.dim_guard();
+                        let (px, py, pz, ..) = *me.pos_guard();
                         play_world_sound(
                             dim,
                             "block.anvil.use",
@@ -3205,7 +3205,7 @@ mod ac_hotbar_inventory_tests {
 /// observers see the lying-down animation. Actual time travel happens in
 /// `sleep_tick` after 100 slept ticks.
 fn enter_bed(me: &Client, x: i32, y: i32, z: i32) {
-    let dim = *me.dim.lock_unpoison();
+    let dim = *me.dim_guard();
     let had_bed = is_bed_state(block_at_dim(dim, x, y, z));
     if had_bed {
         set_bed_occupied(dim, (x, y, z), true);

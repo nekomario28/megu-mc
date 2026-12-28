@@ -806,7 +806,7 @@ struct Client {
     eid: i32,
     uuid: [u8; 16],
     name: String,
-    pos: Mutex<(f64, f64, f64, f32, f32, bool)>,
+    transform: Mutex<ClientTransform>,
     teleport: Mutex<connection_limits::TeleportSync>,
     hp: Mutex<f32>,
     sock: Mutex<TcpStream>,
@@ -828,18 +828,10 @@ struct Client {
     chunk_ack: Mutex<ChunkFeedback>,       // chunk batch pacing: the client's requested rate
     chunks_state: Mutex<ClientChunks>,     // held chunks, gen light sources, and warm-pass tickets
     gm: std::sync::atomic::AtomicU8, // 0=survival 1=creative 3=spectator
-    fall_from: Mutex<f64>,
     hunger: Mutex<ClientHunger>,
     air: std::sync::atomic::AtomicI32,
     armor_pts: std::sync::atomic::AtomicI32,
-    lastp: Mutex<(f64, f64, f64)>,
     respawn: Mutex<ClientRespawn>,
-    // P2-3-S4: a player lives in one dimension at a time. Every dimension-scoped
-    // audience filter (chunks, block deltas, entity visibility) reads this, and a
-    // 0x47 Respawn flips it together with the chunk window. The saved spawn point
-    // carries its own dimension so death respawn returns the player to the right
-    // world even when they died in another one.
-    dim: Mutex<DimId>,
     // The client's effective view distance, mirrored from the connection so commands and
     // portals can rebuild a window of the same size without a stream reference.
     view: std::sync::atomic::AtomicI32,
@@ -1036,7 +1028,7 @@ impl Client {
         self.gm.get() == 3
     }
     fn touch_aabb(&self) -> EntityAabb {
-        let (px, py, pz, ..) = *self.pos.lock_unpoison();
+        let (px, py, pz, ..) = *self.pos_guard();
         let sneaking = self.sneaking.get();
         let fall_fly = self.fall_fly.get();
         player_touch_aabb(px, py, pz, sneaking, fall_fly)
@@ -1336,7 +1328,7 @@ fn player_info_remove_pkt(uuids: &[[u8; 16]]) -> Vec<u8> {
     p
 }
 fn spawn_player(c: &Client) -> Vec<u8> {
-    let (x, y, z, yaw, pitch, _g) = *c.pos.lock_unpoison();
+    let (x, y, z, yaw, pitch, _g) = *c.pos_guard();
     let mut p = Vec::new();
     write_varint(&mut p, c.eid as i64);
     p.extend_from_slice(&c.uuid);
@@ -2304,8 +2296,8 @@ fn window0_swap_click(me: &Arc<Client>, slot: i16, hand_slot: i16) -> bool {
         for asl in 5..=8i16 { resync_slot(me, 0, asl, &inv.get(&asl).cloned().unwrap_or_default()); }
     }
     if !drops.is_empty() {
-        let dim = *me.dim.lock_unpoison();
-        let (px, py, pz, ..) = *me.pos.lock_unpoison();
+        let dim = *me.dim_guard();
+        let (px, py, pz, ..) = *me.pos_guard();
         for stack in drops { drop_live_stack_dim(dim, (px, py + 1.3, pz), stack); }
     }
     if let Some((item, count)) = crafted {

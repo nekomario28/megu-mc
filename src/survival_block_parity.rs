@@ -540,7 +540,7 @@ fn use_bed(me: &Arc<Client>, dim: DimId, clicked: (i32, i32, i32)) {
                 c.eid != me.eid
                     && c.actions.lock_unpoison().sleeping.is_some_and(|s| s.bed == head)
             });
-            let angle = me.pos.lock_unpoison().3;
+            let angle = me.pos_guard().3;
             let position = (
                 f64::from(head.0) + 0.5,
                 f64::from(head.1) + 1.0,
@@ -906,8 +906,8 @@ mod survival_block_parity_tests {
         set_block_dim(nether, head.0, head.1, head.2, bed_state(reg, "head", "south"));
         set_block_dim(nether, foot.0, foot.1, foot.2, bed_state(reg, "foot", "south"));
         let (client, mut peer) = crate::effect_tests::client_pair();
-        *client.dim.lock_unpoison() = nether;
-        *client.pos.lock_unpoison() = (
+        *client.dim_guard() = nether;
+        *client.pos_guard() = (
             f64::from(head.0) + 20.5,
             f64::from(head.1),
             f64::from(head.2) + 0.5,

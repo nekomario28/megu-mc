@@ -937,9 +937,9 @@ mod mob_despawn_tests {
         spectator.seen.lock_unpoison().insert(40);
         let spectator = Arc::new(spectator);
         let (nether_player, _) = client_pair();
-        *nether_player.dim.lock_unpoison() = DimId::Nether;
+        *nether_player.dim_guard() = DimId::Nether;
         let (survival, _) = client_pair();
-        *survival.pos.lock_unpoison() = (0.0, 199.0, 0.0, 0.0, 0.0, true);
+        *survival.pos_guard() = (0.0, 199.0, 0.0, 0.0, 0.0, true);
         let survival = Arc::new(survival);
 
         let natural = zombie(40, (0.0, 70.0, 0.0));
@@ -987,7 +987,7 @@ mod mob_despawn_tests {
         crate::WORLD_TIME.store(18000, Ordering::Relaxed);
         crate::set_test_region([(0, 0)].into(), Default::default());
         let (player, _) = client_pair();
-        player.pos.lock_unpoison().0 = 64.0;
+        player.pos_guard().0 = 64.0;
         crate::clients().lock_unpoison().push(Arc::new(player));
         tick_natural_hostile_despawn();
         push_natural_hostile(&mut mobs().lock_unpoison(), zombie(40, (0.0, 70.0, 0.0)));
@@ -1009,7 +1009,7 @@ mod mob_despawn_tests {
         // own dimension key — the despawn distance applies there exactly like
         // it does in the three vanilla dimensions.
         let (player, _) = client_pair();
-        *player.dim.lock_unpoison() = DimId::from_raw(3);
+        *player.dim_guard() = DimId::from_raw(3);
         let players = despawn_players(&[Arc::new(player)]);
         assert_eq!(players.get(&DimId::from_raw(3)).map(Vec::len), Some(1));
         assert!(!players.contains_key(&DimId::Overworld));
@@ -1053,7 +1053,7 @@ mod mob_despawn_tests {
         DIFFICULTY.store(1, Ordering::Relaxed);
         tick_natural_hostile_despawn();
         let (player, _sock) = client_pair();
-        *player.dim.lock_unpoison() = DimId::from_raw(3);
+        *player.dim_guard() = DimId::from_raw(3);
         crate::clients()
             .lock_unpoison()
             .push(Arc::new(player));
@@ -1686,7 +1686,7 @@ mod mob_despawn_tests {
 
     fn place_despawn_player_at(pos: (f64, f64, f64)) {
         let (player, _) = client_pair();
-        *player.pos.lock_unpoison() =
+        *player.pos_guard() =
             (pos.0, pos.1, pos.2, 0.0, 0.0, true);
         // Every fixture client shares eid 4242, so this also drops a
         // neighbour test's leaked player instead of letting it anchor the

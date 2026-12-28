@@ -80,7 +80,7 @@ mod security_hardening_tests {
         let (mut raw_client, _peer) = effect_tests::client_pair();
         raw_client.eid = 97_002;
         let client = Arc::new(raw_client);
-        *client.dim.lock_unpoison() = DimId::Nether;
+        *client.dim_guard() = DimId::Nether;
         let stone = 1;
         for slot in 9..=44 {
             client.inv.lock_unpoison().insert(slot, (stone, 64, Vec::new()));
@@ -1279,7 +1279,7 @@ mod interest_sync_tests {
         // sits in chunk (2,1): two cells over and one over, yet only ~16
         // blocks away — well inside the 32-block view. The integer chunk-gap
         // rejection must not drop it.
-        *client.pos.lock_unpoison() =
+        *client.pos_guard() =
             (15.9, 70.0, 15.9, 0.0, 0.0, true);
         client
             .chunks_state.lock_unpoison().chunks.clear();
@@ -1305,7 +1305,7 @@ mod interest_sync_tests {
             Some((0x01, spawn_typed_pkt(77, 4, 16.0, 70.0, 0.0)))
         );
 
-        *client.dim.lock_unpoison() = DimId::Nether;
+        *client.dim_guard() = DimId::Nether;
         play_wire_test_support::sync_entity_interest(&client, &overworld);
         assert_eq!(
             read_packet(&mut peer, deadline()),
@@ -1433,7 +1433,7 @@ mod aeronautics_portal_transfer_tests {
 
         assert_eq!(aeronautics_portal_transfer_tick(), 1);
         assert_eq!(
-            *me.dim.lock_unpoison(),
+            *me.dim_guard(),
             DimId::Nether
         );
         let pos = *me.pos.lock_unpoison();
@@ -1471,12 +1471,12 @@ mod aeronautics_portal_transfer_tests {
             .lock_unpoison()
             .pending_passenger_transfers
             .clear();
-        let before_dim = *me.dim.lock_unpoison();
+        let before_dim = *me.dim_guard();
         let before_pos = *me.pos.lock_unpoison();
         assert_eq!(aeronautics_portal_transfer_tick(), 0);
         assert_eq!(aeronautics_portal_straddle_tick(), 0);
         assert_eq!(
-            *me.dim.lock_unpoison(),
+            *me.dim_guard(),
             before_dim
         );
         assert_eq!(

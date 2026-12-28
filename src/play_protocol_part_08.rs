@@ -450,7 +450,7 @@ fn entity_tag_nbt(entity_id: i32) -> Option<Tag> {
     for c in client_snapshot().iter() {
         if c.eid == entity_id {
             let (x, y, z, yaw, pitch, _) =
-                *c.pos.lock_unpoison();
+                *c.pos_guard();
             return Some(entity_tag_compound("minecraft:player", [x, y, z], [yaw, pitch]));
         }
     }
@@ -659,8 +659,8 @@ fn c2s_spectate_teleport(me: &Arc<Client>, uuid: &[u8; 16]) {
         drop(players);
         found.map(|c| {
             let (x, y, z, yaw, pitch, _) =
-                *c.pos.lock_unpoison();
-            (*c.dim.lock_unpoison(), x, y, z, yaw, pitch)
+                *c.pos_guard();
+            (*c.dim_guard(), x, y, z, yaw, pitch)
         })
     }
     .or_else(|| {
@@ -674,7 +674,7 @@ fn c2s_spectate_teleport(me: &Arc<Client>, uuid: &[u8; 16]) {
     let Some((dim, x, y, z, yaw, pitch)) = target else {
         return;
     };
-    if dim != *me.dim.lock_unpoison() {
+    if dim != *me.dim_guard() {
         let view = me.view.get();
         switch_client_dimension(me, dim, (x, y, z, yaw, pitch), view);
         return;
@@ -980,7 +980,7 @@ fn live_beacon_anchor(me: &Client, dim: DimId) -> Option<DimBlockPos> {
             return Some((adim, x, y, z));
         }
     }
-    let (px, py, pz, ..) = *me.pos.lock_unpoison();
+    let (px, py, pz, ..) = *me.pos_guard();
     unified_block_entities()
         .lock_unpoison()
         .iter()
@@ -1046,7 +1046,7 @@ fn resend_loaded_chunks(me: &Client, occluded: bool) {
     // the connection's own pump/sends interleave between chunks instead of
     // waiting behind the whole resend.
     for (cx, cz) in ordered {
-        if *me.dim.lock_unpoison() != dim {
+        if *me.dim_guard() != dim {
             return;
         }
         let frame = {
@@ -1054,7 +1054,7 @@ fn resend_loaded_chunks(me: &Client, occluded: bool) {
             cached_chunk_frame(compression, &mut gen, dim, cx, cz, occluded)
         };
         let mut sock = me.sock.lock_unpoison();
-        if *me.dim.lock_unpoison() != dim {
+        if *me.dim_guard() != dim {
             return;
         }
         if write_shared_frame_arc(&mut sock, frame).is_err() {
@@ -1233,7 +1233,7 @@ fn chunk_send_for_client(client: &Client, announce_center: bool) -> bool {
     // and holding `chunks`/`gen` across that acquisition would invert the
     // `dim → chunks` order other readers use.
     let (dim, x, _, z, ..) = client_dim_pos(client);
-    let (lx, _, lz) = *client.lastp.lock_unpoison();
+    let (lx, _, lz) = *client.lastp_guard();
     let view = client.view.get();
     let window = ChunkWindow::at(x, z, view);
     let player = (x, z);
@@ -1259,7 +1259,7 @@ fn chunk_send_for_client(client: &Client, announce_center: bool) -> bool {
     // before acquiring `chunks`/`gen`): if a dimension switch (`0x47` Respawn) completed
     // while `warm_chunk_frames` ran unlocked, abort this pass so old-dimension chunks
     // (with the previous dimension's section count) are never written after `0x47`.
-    if *client.dim.lock_unpoison() != dim {
+    if *client.dim_guard() != dim {
         return true;
     }
     let mut cs = client.chunks_state.lock_unpoison();

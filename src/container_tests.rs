@@ -1688,7 +1688,7 @@ mod block_entity_helpers {
         let (client, _receiver) = effect_tests::client_pair();
         let reg = breg().unwrap();
         let (dim, x, y, z) = (DimId::Overworld, 92_000, 312, 92_000);
-        *client.pos.lock_unpoison() = (
+        *client.pos_guard() = (
             x as f64 + 0.5,
             y as f64 - 0.7,
             z as f64 - 1.0,
@@ -1784,7 +1784,7 @@ mod block_entity_helpers {
         clients().lock_unpoison().push(client.clone());
         let reg = breg().unwrap();
         let (dim, x, y, z) = (DimId::Overworld, 93_000, 318, 93_000);
-        *client.pos.lock_unpoison() = (
+        *client.pos_guard() = (
             x as f64 + 0.5,
             y as f64 - 0.7,
             z as f64 - 1.0,
@@ -1989,7 +1989,7 @@ mod block_entity_helpers {
         let mut world = LiveWorld::new();
         let (client, _receiver) = effect_tests::client_pair();
         let (dim, x, y, z) = (DimId::Overworld, 94_000, 322, 94_000);
-        *client.pos.lock_unpoison() = (
+        *client.pos_guard() = (
             x as f64 + 0.5,
             y as f64 - 0.7,
             z as f64 - 1.0,
@@ -2023,7 +2023,7 @@ mod block_entity_helpers {
         let mut world = LiveWorld::new();
         let (client, _receiver) = effect_tests::client_pair();
         let (dim, x, y, z) = (DimId::Overworld, 94_000, 320, 94_000);
-        *client.pos.lock_unpoison() = (
+        *client.pos_guard() = (
             x as f64 + 0.5,
             y as f64 + 0.5,
             z as f64 - 1.5,
@@ -2095,7 +2095,7 @@ mod block_entity_helpers {
         let mut world = LiveWorld::new();
         let (client, _receiver) = effect_tests::client_pair();
         let (dim, x, y, z) = (DimId::Overworld, 95_000, 320, 95_000);
-        *client.pos.lock_unpoison() = (
+        *client.pos_guard() = (
             x as f64 + 0.5,
             y as f64 + 0.5,
             z as f64 - 1.5,
@@ -2214,7 +2214,7 @@ mod block_entity_helpers {
         let mut world = LiveWorld::new();
         let (client, _receiver) = effect_tests::client_pair();
         let (dim, x, y, z) = (DimId::Overworld, 96_000, 320, 96_000);
-        *client.pos.lock_unpoison() = (
+        *client.pos_guard() = (
             x as f64 + 0.5,
             y as f64 + 0.5,
             z as f64 - 1.5,

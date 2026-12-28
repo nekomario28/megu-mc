@@ -46,6 +46,17 @@ pub(crate) struct ClientActions {
     pub(crate) sleeping: Option<Sleeping>,
 }
 
+/// Authoritative per-player spatial transform (`dim`, `pos`, `fall_from`, `lastp`)
+/// behind one lock (locked after `seen -> chunk_ack`, before `chunks_state`).
+/// Eliminates cross-dimension coordinate tearing and `dim <-> pos` lock-order inversions.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ClientTransform {
+    pub(crate) dim: DimId,
+    pub(crate) pos: (f64, f64, f64, f32, f32, bool),
+    pub(crate) fall_from: f64,
+    pub(crate) lastp: (f64, f64, f64),
+}
+
 /// Per-player chunk residency, generated light-emitter tracking, and warm-pass
 /// tickets behind one lock (locked after `seen -> chunk_ack -> dim`).
 #[derive(Default)]
@@ -77,6 +88,28 @@ pub(crate) struct ClientMenus {
 }
 
 impl Client {
+    #[inline]
+    pub(crate) fn dim_guard(&self) -> StoreGuard<'_, ClientTransform, DimId> {
+        StoreGuard::new(self.transform.lock_unpoison(), |s| &s.dim, |s| &mut s.dim)
+    }
+    #[inline]
+    pub(crate) fn pos_guard(
+        &self,
+    ) -> StoreGuard<'_, ClientTransform, (f64, f64, f64, f32, f32, bool)> {
+        StoreGuard::new(self.transform.lock_unpoison(), |s| &s.pos, |s| &mut s.pos)
+    }
+    #[inline]
+    pub(crate) fn fall_from_guard(&self) -> StoreGuard<'_, ClientTransform, f64> {
+        StoreGuard::new(
+            self.transform.lock_unpoison(),
+            |s| &s.fall_from,
+            |s| &mut s.fall_from,
+        )
+    }
+    #[inline]
+    pub(crate) fn lastp_guard(&self) -> StoreGuard<'_, ClientTransform, (f64, f64, f64)> {
+        StoreGuard::new(self.transform.lock_unpoison(), |s| &s.lastp, |s| &mut s.lastp)
+    }
     #[inline]
     pub(crate) fn chunks_guard(&self) -> StoreGuard<'_, ClientChunks, HashSet<(i32, i32)>> {
         StoreGuard::new(self.chunks_state.lock_unpoison(), |s| &s.chunks, |s| &mut s.chunks)

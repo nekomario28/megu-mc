@@ -134,7 +134,7 @@ pub(super) fn client_pair_with_eid(eid: i32) -> (Client, TcpStream) {
         } else {
             format!("totem-test-{eid}")
         },
-        pos: Mutex::new((0.0, 70.0, 0.0, 0.0, 0.0, true)),
+        transform: Mutex::new(ClientTransform { dim: DimId::Overworld, pos: (0.0, 70.0, 0.0, 0.0, 0.0, true), fall_from: 70.0, lastp: (0.0, 70.0, 0.0) }),
         teleport: Mutex::new(Default::default()),
         hp: Mutex::new(20.0),
         sock: Mutex::new(sender),
@@ -156,13 +156,10 @@ pub(super) fn client_pair_with_eid(eid: i32) -> (Client, TcpStream) {
         seen: Mutex::new(EntityIntSet::default()),
         chunks_state: Mutex::new(ClientChunks { chunks: HashSet::new(), gen_sources: HashMap::new(), chunk_warm: HashMap::new() }),
         gm: std::sync::atomic::AtomicU8::new(0),
-        fall_from: Mutex::new(70.0),
         hunger: Mutex::new(ClientHunger { food: 20, sat: 5.0, walk_acc: 0.0 }),
         air: std::sync::atomic::AtomicI32::new(60),
         armor_pts: std::sync::atomic::AtomicI32::new(0),
-        lastp: Mutex::new((0.0, 70.0, 0.0)),
         respawn: Mutex::new(ClientRespawn { dim: DimId::Overworld, pt: None }),
-        dim: Mutex::new(DimId::Overworld),
         view: std::sync::atomic::AtomicI32::new(2),
         in_portal: std::sync::atomic::AtomicBool::new(false),
         held: std::sync::atomic::AtomicI16::new(0),

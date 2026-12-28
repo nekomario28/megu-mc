@@ -69,16 +69,15 @@ fn switch_client_dimension_with_data_kept(
         let id = teleport.begin();
         ac_expect_teleport(me.eid);
         ac_note_tx_grant(me.eid, i64::from(id), megu_core::anticheat_v2::TxKind::Teleport);
-        // Spawn eligibility reads this pair in the same lock order.
-        let mut dim = me.dim.lock_unpoison();
-        let mut p = me.pos.lock_unpoison();
-        *dim = new_dim;
-        *p = (target.0, target.1, target.2, target.3, target.4, true);
+        // Dimension, coordinates, and fall anchor update atomically under one lock.
+        let mut t = me.transform.lock_unpoison();
+        t.dim = new_dim;
+        t.pos = (target.0, target.1, target.2, target.3, target.4, true);
+        t.fall_from = target.1;
         id
     };
     drop(seen);
     me.in_portal.set(false);
-    *me.fall_from.lock_unpoison() = target.1;
     *ack = ChunkFeedback::new(VANILLA_SEED_CHUNKS_PER_TICK);
     connection_limits::set_chunk_feedback_window(&mut ack, window_batch(view));
     let gm = me.gm.get();
@@ -557,8 +556,8 @@ fn seamless_portal_proximity_tick() {
         }
         // Position and dimension are read before the session map is touched, so
         // the per-client locks always precede the map in the lock order.
-        let dim = *client.dim.lock_unpoison();
-        let (px, py, pz, yaw, pitch, _) = *client.pos.lock_unpoison();
+        let dim = *client.dim_guard();
+        let (px, py, pz, yaw, pitch, _) = *client.pos_guard();
         let frame = portal_proximity_nearest_frame(
             dim,
             (px.floor() as i32, py.floor() as i32, pz.floor() as i32),
@@ -836,7 +835,7 @@ fn register_aeronautics_portal_gate_pair(
     let forward_spec = aeronautics_portal_gate_spec(&link, false);
     let reverse_spec = aeronautics_portal_gate_spec(&link, true);
     for client in client_snapshot() {
-        let cdim = (*client.dim.lock_unpoison()).raw() as i32;
+        let cdim = (*client.dim_guard()).raw() as i32;
         if link.source_dim != cdim && link.target_dim != cdim {
             continue;
         }
@@ -945,7 +944,7 @@ fn aeronautics_portal_sync_for_client(me: &Client) {
         return;
     };
     send_aeronautics_portal_link_table(me);
-    let dim = (*me.dim.lock_unpoison()).raw() as i32;
+    let dim = (*me.dim_guard()).raw() as i32;
     for gate in table.gates() {
         if gate.source_dim != dim && gate.target_dim != dim {
             continue;
@@ -992,7 +991,7 @@ fn aeronautics_portal_straddle_tick() -> usize {
         let payload = encode_aeronautics_portal_straddle(&straddle);
         let body = subworld_sync_custom_payload(&payload);
         for client in &clients {
-            let dim = (*client.dim.lock_unpoison()).raw() as i32;
+            let dim = (*client.dim_guard()).raw() as i32;
             if straddle.primary_clip.dim != dim && straddle.mirror_dim != dim {
                 continue;
             }
@@ -1054,14 +1053,14 @@ fn aeronautics_portal_transfer_tick() -> usize {
             continue;
         };
         let target_dim = DimId::from_raw(target_raw);
-        let current_dim = *me.dim.lock_unpoison();
+        let current_dim = *me.dim_guard();
         if current_dim.raw() as i32 != from_dim {
             // The crossing is stale: a respawn, command teleport or an earlier
             // transfer already moved the rider out of the aperture's source side.
             continue;
         }
         let (px, py, pz, _, _, _) = *me.pos.lock_unpoison();
-        let (lx, ly, lz) = *me.lastp.lock_unpoison();
+        let (lx, ly, lz) = *me.lastp_guard();
         let entry_vel = [px - lx, py - ly, pz - lz];
         let eye_height = client_eye_y(&me, current_dim, px, py, pz) - py;
         let (yaw, pitch) = aeronautics_portal_yaw_pitch(transfer.target_forward);

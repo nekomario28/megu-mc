@@ -314,7 +314,7 @@ fn creeper_flint_ignite_interact(me: &Arc<Client>, target: i32, slot: i16) -> bo
         .find(|m| m.eid == target)
         .map(|m| *m.pos.lock_unpoison())
         .unwrap_or((0.0, 0.0, 0.0, 0.0, 0.0));
-    let sound_dim = *me.dim.lock_unpoison();
+    let sound_dim = *me.dim_guard();
     play_world_sound(
         sound_dim,
         "entity.creeper.primed",
@@ -747,7 +747,7 @@ fn try_feed_equine(me: &Arc<Client>, target: i32, hand_slot: i16) -> bool {
     if me.is_spectator() {
         return false;
     }
-    let dim = *me.dim.lock_unpoison();
+    let dim = *me.dim_guard();
     let Some(mob) = ({
         let ms = mobs().lock_unpoison();
         ms.iter().find(|m| m.eid == target && m.dim == dim).cloned()
@@ -863,7 +863,7 @@ fn play_c2s_use_entity_interact(
     if live_mod_match_entity_interact_rule(me, target, hand_slot) {
         return PlayPacketControl::Skip;
     }
-    let dim = *me.dim.lock_unpoison();
+    let dim = *me.dim_guard();
     let sneaking = me.sneaking.get();
     let cart_target: Option<([u8; 16], &'static str)> = generated_content()
         .lock_unpoison()
@@ -889,7 +889,7 @@ fn play_c2s_use_entity_interact(
             let (audience, before) =
                 if let Some((prev, prev_anchor)) = client_open_window_and_anchor(me) {
                     let aud = client_snapshot();
-                    let cdim = *me.dim.lock_unpoison();
+                    let cdim = *me.dim_guard();
                     let halves = client_window_halves_dim(prev, prev_anchor, cdim);
                     let snap = chest_opener_snapshot_dim(&aud, &halves);
                     (aud, snap)
@@ -914,7 +914,7 @@ fn play_c2s_use_entity_interact(
     // every mob leashed to this player re-anchors onto the knot.
     let knot = leash_knots().get(&target).copied();
     if let Some((kdim, kpos)) = knot {
-        if kdim == *me.dim.lock_unpoison() {
+        if kdim == *me.dim_guard() {
             hitch_player_tethers(me.eid, kdim, kpos);
         }
         return PlayPacketControl::Skip;
@@ -1146,7 +1146,7 @@ fn play_c2s_use_entity_interact(
                 && !live_ocelot_trusting(target)
             {
                 let (mx, my, mz) = mob_xyz(mob);
-                let p = *me.pos.lock_unpoison();
+                let p = *me.pos_guard();
                 let (dx, dy, dz) = (p.0 - mx, p.1 - my, p.2 - mz);
                 if dx * dx + dy * dy + dz * dz < 9.0 {
                     consume_one_item(me, hand_slot);
@@ -1370,8 +1370,8 @@ fn play_melee_attack_sound(
     if !dealt {
         return;
     }
-    let (px, py, pz, ..) = *me.pos.lock_unpoison();
-    let dim = *me.dim.lock_unpoison();
+    let (px, py, pz, ..) = *me.pos_guard();
+    let dim = *me.dim_guard();
     let sprinting = me.sprinting.get();
     let play = |name: &'static str| {
         play_world_sound(dim, name, SOUND_SOURCE_PLAYERS, px, py, pz, 1.0, 1.0);
@@ -1417,7 +1417,7 @@ fn melee_effect_attack_bonus(me: &Client) -> f32 {
 }
 
 fn player_sweep_motion(me: &Client) -> (f64, f64) {
-    let (px, _, pz, ..) = *me.pos.lock_unpoison(); let (lx, _, lz) = *me.lastp.lock_unpoison();
+    let (px, _, pz, ..) = *me.pos_guard(); let (lx, _, lz) = *me.lastp_guard();
     (((px - lx).powi(2) + (pz - lz).powi(2)).sqrt(), attr_of(&format!("p:{}", me.name), "generic.movement_speed"))
 }
 fn sweep_knockback_packet(eid: i32, attacker: [f64; 3], target: [f64; 3], resist: f64) -> Option<Vec<u8>> {
@@ -1440,8 +1440,8 @@ fn sweep_marker_mob(m: &Mob) -> bool {
             .is_some_and(|v| v != 0.0)
 }
 fn player_melee_critical(me: &Client, charge: f32) -> bool {
-    let (px, py, pz, _, _, grounded) = *me.pos.lock_unpoison();
-    let dim = *me.dim.lock_unpoison();
+    let (px, py, pz, _, _, grounded) = *me.pos_guard();
+    let dim = *me.dim_guard();
     let (bx, by, bz) = (px.floor() as i32, py.floor() as i32, pz.floor() as i32);
     let reg = crate::block_registry::breg();
     let in_water = reg.is_some_and(|r| {
@@ -1622,14 +1622,14 @@ fn sweep_players_for_melee(
     for other in client_snapshot() {
         if other.eid == me.eid
             || other.eid == primary_eid
-            || *other.dim.lock_unpoison() != dim
+            || *other.dim_guard() != dim
             || !matches!(other.gm.get(), 0 | 2)
             || *other.hp.lock_unpoison() <= 0.0
             || (attacker_team.is_some() && attacker_team == p3b_team_of(&other.name))
         {
             continue;
         }
-        let (ox, oy, oz, ..) = *other.pos.lock_unpoison();
+        let (ox, oy, oz, ..) = *other.pos_guard();
         let Some(raw) = melee_sweep_damage(env, player_combat_box(ox, oy, oz), 0.0) else {
             continue;
         };
@@ -1644,7 +1644,7 @@ fn sweep_players_for_melee(
             if shield.disable_ticks.is_some() {
                 apply_shield_disable(&other);
             }
-            let odim = *other.dim.lock_unpoison();
+            let odim = *other.dim_guard();
             play_world_sound(odim, "item.shield.block", SOUND_SOURCE_PLAYERS, ox, oy, oz, 1.0, 0.9);
             continue;
         }
@@ -1676,7 +1676,7 @@ fn player_melee_shield_block(
     if damage <= 0.0 || !client_is_blocking(victim) {
         return miss;
     }
-    let (ax, ay, az, ..) = *me.pos.lock_unpoison();
+    let (ax, ay, az, ..) = *me.pos_guard();
     let mut ctx = shield_hit_ctx(victim, [ax, ay, az], damage);
     // `LivingEntity.canDisableShield` is `getWeaponItem().getItem() instanceof
     // AxeItem`: a main-hand axe always disables, so no roll is drawn here.
@@ -1699,7 +1699,7 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
     if live_mod_dispatch_entity_attack_pre(target) == LIVE_ENTITY_ATTACK_CANCEL {
         return PlayPacketControl::Skip;
     }
-    let attacker_dim = *me.dim.lock_unpoison();
+    let attacker_dim = *me.dim_guard();
     // attack
     // `LeashFenceKnotEntity.hurt`: the knot breaks and every
     // tether it anchored detaches with its lead.
@@ -1724,7 +1724,7 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
             let speed = mob_behavior_dot(projectile.velocity, projectile.velocity)
                 .sqrt()
                 .max(0.5);
-            let (_, _, _, yaw, pitch, _) = *me.pos.lock_unpoison();
+            let (_, _, _, yaw, pitch, _) = *me.pos_guard();
             let yr = f64::from(yaw).to_radians();
             let pr = f64::from(pitch).to_radians();
             projectile.velocity = [
@@ -1780,7 +1780,7 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                     .cloned()
             };
             if let Some(v) = vic.as_ref() {
-                let victim_dim = *v.dim.lock_unpoison();
+                let victim_dim = *v.dim_guard();
                 if attacker_dim != victim_dim || *v.hp.lock_unpoison() <= 0.0 {
                     return PlayPacketControl::Skip;
                 }
@@ -1826,8 +1826,8 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                     let shield = player_melee_shield_block(me, v, &calc, raw);
                     if shield.blocked {
                         damage_shield_attempts(v, shield.durability_attempts);
-                        let vdim = *v.dim.lock_unpoison();
-                        let (vx, vy, vz, ..) = *v.pos.lock_unpoison();
+                        let vdim = *v.dim_guard();
+                        let (vx, vy, vz, ..) = *v.pos_guard();
                         play_world_sound(
                             vdim,
                             "item.shield.block",
@@ -1885,14 +1885,14 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                             }
                         }
                         if dmg > 0.0 {
-                            let (x, y, z, ..) = *v.pos.lock_unpoison();
+                            let (x, y, z, ..) = *v.pos_guard();
                             queue_mace_smash(me, &held, calc.mace_fall, v.eid, [x, y, z]);
                         }
                     }
                     // Swords sweep nearby mobs/players after an unblocked hit.
                     if !vb && calc.kind == 0 {
-                        let (px, py, pz, _, _, grounded) = *me.pos.lock_unpoison();
-                        let (vx, vy, vz, ..) = *v.pos.lock_unpoison();
+                        let (px, py, pz, _, _, grounded) = *me.pos_guard();
+                        let (vx, vy, vz, ..) = *v.pos_guard();
                         let (move_delta, move_speed) = player_sweep_motion(me);
                         let env = MeleeSweepEnv {
                             calc: &calc, held: &held, attacker_pos: [px, py, pz],
@@ -1914,10 +1914,10 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                     }
                     if damage_held(me) {
                         let (pxx, pyy, pzz, ..) = {
-                            let p = me.pos.lock_unpoison();
+                            let p = me.pos_guard();
                             *p
                         };
-                        let sound_dim = *me.dim.lock_unpoison();
+                        let sound_dim = *me.dim_guard();
                         play_world_sound(
                             sound_dim,
                             "entity.item.break",
@@ -1932,11 +1932,11 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                     held_slot_resync(me);
                     let (pp, vp) = (
                         {
-                            let p = me.pos.lock_unpoison();
+                            let p = me.pos_guard();
                             *p
                         },
                         {
-                            let p = v.pos.lock_unpoison();
+                            let p = v.pos_guard();
                             *p
                         },
                     );
@@ -1970,7 +1970,7 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                     }
                     // `cmx` attack sounds ride the attacker at (1, 1); the
                     // shield-blocked hit is vanilla's nodamage early path.
-                    let (_, _, _, _, _, attack_grounded) = *me.pos.lock_unpoison();
+                    let (_, _, _, _, _, attack_grounded) = *me.pos_guard();
                     play_melee_attack_sound(
                         me,
                         calc.charge,
@@ -2045,7 +2045,7 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
             .cloned()
             .collect();
         if let Some(m) = ms.iter().find(|m| m.eid == target) {
-            if m.dim != *me.dim.lock_unpoison() {
+            if m.dim != *me.dim_guard() {
                 return PlayPacketControl::Skip;
             }
             if me.gm.get() != 1 && mob_is_invulnerable(m.eid) {
@@ -2066,8 +2066,8 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                 let calc = melee_attack_calc(me, &held, Some(m.etype));
                 let kind = calc.kind;
                 let (px, py, pz, _, _, grounded) =
-                    *me.pos.lock_unpoison();
-                let dim = *me.dim.lock_unpoison();
+                    *me.pos_guard();
+                let dim = *me.dim_guard();
                 // Registered multi-part layouts (mod
                 // colossals): the melee ray is tested
                 // against the part AABBs and the struck
@@ -2237,10 +2237,10 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                 }
                 if damage_held(me) {
                     let (pxx, pyy, pzz, ..) = {
-                        let p = me.pos.lock_unpoison();
+                        let p = me.pos_guard();
                         *p
                     };
-                    let sound_dim = *me.dim.lock_unpoison();
+                    let sound_dim = *me.dim_guard();
                     play_world_sound(
                         sound_dim,
                         "entity.item.break",
@@ -2289,7 +2289,7 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                 // knockback away from attacker
                 let (pp, mp) = (
                     {
-                        let p = me.pos.lock_unpoison();
+                        let p = me.pos_guard();
                         *p
                     },
                     {
@@ -2576,7 +2576,7 @@ fn play_c2s_use_entity_action(
     // attribute-aware `player.entity_interaction_range` (3.0 survival / 5.0 creative)
     // + 1.0 server latency tolerance measured against the target's AABB.
     {
-        let (px, py, pz, ..) = *me.pos.lock_unpoison();
+        let (px, py, pz, ..) = *me.pos_guard();
         let vt: Option<Arc<Client>> = {
             clients()
                 .lock_unpoison()
@@ -2584,14 +2584,14 @@ fn play_c2s_use_entity_action(
                 .find(|c| c.eid == target)
                 .cloned()
         };
-        let dim = *me.dim.lock_unpoison();
-        if vt.as_ref().is_some_and(|v| *v.dim.lock_unpoison() != dim) {
+        let dim = *me.dim_guard();
+        if vt.as_ref().is_some_and(|v| *v.dim_guard() != dim) {
             return PlayPacketControl::Skip;
         }
         // `(tx, ty, tz, half_w, height)` in world coordinates.
         let tp = vt
             .map(|v| {
-                let p = *v.pos.lock_unpoison();
+                let p = *v.pos_guard();
                 let height = client_hitbox_height(&v, dim, p.0, p.1, p.2);
                 (p.0, p.1, p.2, 0.3_f64, height)
             })
@@ -2733,7 +2733,7 @@ fn armor_stand_interact(
     hand_slot: i16,
     hit_offset: Option<[f32; 3]>,
 ) -> bool {
-    let dim = *me.dim.lock_unpoison();
+    let dim = *me.dim_guard();
     let is_stand = mobs()
         .lock_unpoison()
         .iter()
@@ -2848,12 +2848,12 @@ mod melee_dimension_tests {
         victim.eid = 899_011;
         let attacker = Arc::new(attacker);
         let victim = Arc::new(victim);
-        *attacker.dim.lock_unpoison() = DimId::Nether;
+        *attacker.dim_guard() = DimId::Nether;
         clients().lock_unpoison().push(Arc::clone(&victim));
         let hp = *victim.hp.lock_unpoison();
         play_c2s_use_entity_attack(&attacker, victim.eid, 0);
         let cross_dim = (*victim.hp.lock_unpoison(), victim.hurt.lock_unpoison().invulnerable);
-        *attacker.dim.lock_unpoison() = DimId::Overworld;
+        *attacker.dim_guard() = DimId::Overworld;
         play_c2s_use_entity_attack(&attacker, victim.eid, 0);
         clients().lock_unpoison().retain(|c| c.eid != victim.eid);
         assert_eq!(cross_dim, (hp, 0));
@@ -2995,19 +2995,19 @@ mod melee_dimension_tests {
         let victim = Arc::new(victim);
         let bystander = Arc::new(bystander);
 
-        *attacker.pos.lock_unpoison() = (0.0, 64.0, -1.0, 0.0, 0.0, true);
-        *attacker.lastp.lock_unpoison() = (0.0, 64.0, -1.0);
+        *attacker.pos_guard() = (0.0, 64.0, -1.0, 0.0, 0.0, true);
+        *attacker.lastp_guard() = (0.0, 64.0, -1.0);
         attacker.sprinting.set(false);
         attacker.actions.lock_unpoison().last_melee = Instant::now() - Duration::from_secs(10);
         attack_tickers().remove(&attacker.eid);
 
         // Victim faces attacker (-Z -> yaw 180 deg) with a raised shield in offhand.
-        *victim.pos.lock_unpoison() = (0.0, 64.0, 0.0, 180.0, 0.0, true);
+        *victim.pos_guard() = (0.0, 64.0, 0.0, 180.0, 0.0, true);
         victim.blocking.set(true);
         TICK_IDX.store(100, Ordering::Relaxed);
         note_item_use_start(&victim);
         TICK_IDX.store(105, Ordering::Relaxed);
-        *bystander.pos.lock_unpoison() = (0.5, 64.0, 0.0, 0.0, 0.0, true);
+        *bystander.pos_guard() = (0.5, 64.0, 0.0, 0.0, 0.0, true);
 
         let mut sword_comps = Vec::new();
         comp_set(
@@ -3082,7 +3082,7 @@ mod melee_dimension_tests {
         let _guard = world_guard();
         let (attacker, _a) = crate::effect_tests::client_pair();
         let attacker = Arc::new(attacker);
-        *attacker.dim.lock_unpoison() = DimId::Nether;
+        *attacker.dim_guard() = DimId::Nether;
 
         let knot_eid = 899_031;
         leash_knots().insert(knot_eid, (DimId::Overworld, (0, 70, 0)));
@@ -3108,8 +3108,8 @@ mod melee_dimension_tests {
         let _guard = world_guard();
         let (attacker, _a) = crate::effect_tests::client_pair();
         // Spoofed grounded=false with tiny micro-hop fall distance <= 0.0625.
-        *attacker.pos.lock_unpoison() = (0.0, 70.0, 0.0, 0.0, 0.0, false);
-        *attacker.fall_from.lock_unpoison() = 70.05;
+        *attacker.pos_guard() = (0.0, 70.0, 0.0, 0.0, 0.0, false);
+        *attacker.fall_from_guard() = 70.05;
         assert!(!player_melee_critical(&attacker, 1.0));
     }
 
@@ -3118,7 +3118,7 @@ mod melee_dimension_tests {
         let _guard = world_guard();
         let (me, _rx) = crate::effect_tests::client_pair();
         let me = Arc::new(me);
-        *me.pos.lock_unpoison() = (1000.0, 64.0, -500.0, 0.0, 0.0, true);
+        *me.pos_guard() = (1000.0, 64.0, -500.0, 0.0, 0.0, true);
         let cart_eid = 899_033;
         generated_content().lock_unpoison().carts.push(generated_content::Cart::new_in_dim(
             cart_eid,
@@ -3174,7 +3174,7 @@ mod melee_dimension_tests {
         let _guard = world_guard();
         let (me, _rx) = crate::effect_tests::client_pair();
         let me = Arc::new(me);
-        *me.pos.lock_unpoison() = (1010.0, 64.0, -500.0, 0.0, 0.0, true);
+        *me.pos_guard() = (1010.0, 64.0, -500.0, 0.0, 0.0, true);
         let etype = name_to_etype("chest_minecart").expect("chest_minecart etype");
         let cart = new_live_mob(etype, DimId::Overworld, (1010.5, 64.1, -500.5, 0.0, 0.0), 6.0, None);
         let cart_eid = cart.eid;
@@ -4113,7 +4113,7 @@ mod animal_interaction_tests {
         mobs()
             .lock_unpoison()
             .push(near.clone());
-        *me.pos.lock_unpoison() = (1.0, 65.0, 0.5, 0.0, 0.0, true);
+        *me.pos_guard() = (1.0, 65.0, 0.5, 0.0, 0.0, true);
         let control = play_c2s_use_entity_interact(&me, near.eid, slot);
         assert!(matches!(control, PlayPacketControl::Skip));
         assert!(
@@ -4375,7 +4375,7 @@ mod animal_interaction_tests {
         let slot = held_player_menu_slot(0);
         let me = held_client(955_020, slot, ps_bucket, 1);
         me.gm.set(0);
-        *me.pos.lock_unpoison() = (955.5, 64.0, 955.5, 0.0, 0.0, true);
+        *me.pos_guard() = (955.5, 64.0, 955.5, 0.0, 0.0, true);
         let stone = reg.state_of("minecraft:stone", None);
         let air = reg.state_of("minecraft:air", None);
         set_block_dim(DimId::Overworld, 955, 63, 953, stone);

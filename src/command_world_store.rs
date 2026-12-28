@@ -16,6 +16,7 @@ pub(crate) struct CommandWorldStore {
     rules: Mutex<CommandRulesState>,
     scoreboard: Mutex<ScoreboardEngine>,
     scoreboard_meta: Mutex<ScoreboardMetaState>,
+    bossbars: Mutex<HashMap<String, Bossbar>>,
     entity_data: Mutex<EntityCommandDataState>,
     advancements: Mutex<AdvancementProgressState>,
 }
@@ -61,7 +62,6 @@ pub(crate) struct ScoreboardMetaState {
     pub(crate) entry_number_formats: HashMap<(String, String), ObjectiveNumberFormat>,
     pub(crate) teams: TeamRegistry,
     pub(crate) team_death_message_visibilities: HashMap<String, String>,
-    pub(crate) bossbars: HashMap<String, Bossbar>,
 }
 
 #[derive(Default)]
@@ -91,6 +91,7 @@ impl Default for CommandWorldStore {
             rules: Mutex::new(CommandRulesState::default()),
             scoreboard: Mutex::new(ScoreboardEngine::default()),
             scoreboard_meta: Mutex::new(ScoreboardMetaState::default()),
+            bossbars: Mutex::new(HashMap::new()),
             entity_data: Mutex::new(EntityCommandDataState::default()),
             advancements: Mutex::new(AdvancementProgressState::default()),
         }
@@ -104,6 +105,7 @@ impl CommandWorldStore {
         *self.rules.lock_unpoison() = CommandRulesState::default();
         *self.scoreboard.lock_unpoison() = ScoreboardEngine::default();
         *self.scoreboard_meta.lock_unpoison() = ScoreboardMetaState::default();
+        self.bossbars.lock_unpoison().clear();
         *self.entity_data.lock_unpoison() = EntityCommandDataState::default();
         *self.advancements.lock_unpoison() = AdvancementProgressState::default();
     }
@@ -127,6 +129,11 @@ pub(crate) fn scoreboard() -> std::sync::MutexGuard<'static, ScoreboardEngine> {
 #[inline]
 fn lock_scoreboard_meta() -> std::sync::MutexGuard<'static, ScoreboardMetaState> {
     command_world().scoreboard_meta.lock_unpoison()
+}
+
+#[inline]
+pub(crate) fn bossbars() -> std::sync::MutexGuard<'static, HashMap<String, Bossbar>> {
+    command_world().bossbars.lock_unpoison()
 }
 
 #[inline]
@@ -156,7 +163,6 @@ store_accessors! {
     pub(crate) fn scoreboard_entry_number_formats -> entry_number_formats: HashMap<(String, String), ObjectiveNumberFormat>;
     pub(crate) fn teams -> teams: TeamRegistry;
     pub(crate) fn team_death_message_visibilities -> team_death_message_visibilities: HashMap<String, String>;
-    pub(crate) fn bossbars -> bossbars: HashMap<String, Bossbar>;
 }
 
 store_accessors! {

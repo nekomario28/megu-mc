@@ -1670,11 +1670,11 @@ fn frost_walker_freeze(c: &Client) -> usize {
     if radius <= 0 {
         return 0;
     }
-    let (x, y, z, _, _, grounded) = *c.pos.lock_unpoison();
+    let (x, y, z, _, _, grounded) = *c.pos_guard();
     if !grounded {
         return 0;
     }
-    let dim = *c.dim.lock_unpoison();
+    let dim = *c.dim_guard();
     let Some(reg) = crate::block_registry::breg() else {
         return 0;
     };
@@ -3600,7 +3600,7 @@ fn apply_advancement_rewards(client: &Arc<Client>, rewards: &AdvancementRewards)
         }
     }
     if !rewards.loot.is_empty() {
-        let (x, y, z, ..) = *client.pos.lock_unpoison();
+        let (x, y, z, ..) = *client.pos_guard();
         // `AdvancementRewards.grant`: each `loot` entry is a whole loot table
         // rolled under `LootContextParamSets.ADVANCEMENT_REWARD` with
         // `THIS_ENTITY` the awarding player and `ORIGIN` their position, then
@@ -3620,7 +3620,7 @@ fn apply_advancement_rewards(client: &Arc<Client>, rewards: &AdvancementRewards)
                 crate::chest_loot::note_unmounted_loot_table("advancement reward", table);
                 continue;
             };
-            let dim = *client.dim.lock_unpoison();
+            let dim = *client.dim_guard();
             for (item, cnt, comps) in items
                 .iter()
                 .filter_map(|item| loot_item_to_stack_logged(item, None))
@@ -6355,7 +6355,7 @@ mod p8b2_parity_enchantment_and_stats_tests {
         let flowing = reg.with_prop(water, "level", "1");
         set_block_dim(dim, -2, 69, 2, flowing);
         {
-            let mut p = client.pos.lock_unpoison();
+            let mut p = client.pos_guard();
             *p = (0.0, 70.0, 0.0, 0.0, 0.0, true);
         }
         client
@@ -6375,11 +6375,11 @@ mod p8b2_parity_enchantment_and_stats_tests {
         );
         let _ = frosted;
         // Airborne the freeze refuses; without boots it refuses too.
-        client.pos.lock_unpoison().5 = false;
+        client.pos_guard().5 = false;
         set_block_dim(dim, 0, 69, 0, water);
         assert_eq!(frost_walker_freeze(&client), 0);
         assert_eq!(reg.name_of(block_at_dim(dim, 0, 69, 0)), "minecraft:water");
-        client.pos.lock_unpoison().5 = true;
+        client.pos_guard().5 = true;
         client
             .inv
             .lock_unpoison()

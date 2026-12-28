@@ -565,10 +565,10 @@ fn xp_orb_players() -> Vec<(DimId, xp_orbs::OrbPlayer)> {
         .iter()
         .map(|client| {
             let (x, y, z) = {
-                let pos = client.pos.lock_unpoison();
+                let pos = client.pos_guard();
                 (pos.0, pos.1, pos.2)
             };
-            let dim = *client.dim.lock_unpoison();
+            let dim = *client.dim_guard();
             (
                 dim,
                 xp_orbs::OrbPlayer {
@@ -1809,7 +1809,7 @@ fn wind_charge_profile(kind: WindChargeKind) -> WindChargeProfile {
 /// when falling below the Y level where the wind burst hit").
 fn wind_charge_reset_fall(c: &Client, burst_y: f64) {
     if burst_y.is_finite() {
-        *c.fall_from.lock_unpoison() = burst_y;
+        *c.fall_from_guard() = burst_y;
     }
 }
 
@@ -2060,11 +2060,11 @@ fn mace_attack_fall(me: &Client, item: i64) -> f32 {
     if item_to_name(item) != Some("mace") {
         return 0.0;
     }
-    let (_, y, _, _, _, grounded) = *me.pos.lock_unpoison();
+    let (_, y, _, _, _, grounded) = *me.pos_guard();
     if grounded || me.fall_fly.get() {
         return 0.0;
     }
-    (*me.fall_from.lock_unpoison() - y) as f32
+    (*me.fall_from_guard() - y) as f32
 }
 
 /// Called after the victim accepts damage. Reset the fall immediately so a
@@ -2073,10 +2073,10 @@ fn queue_mace_smash(me: &Client, held: &Stack, fall: f32, target: i32, center: [
     if fall <= 1.5 {
         return;
     }
-    let (x, y, z, ..) = *me.pos.lock_unpoison();
+    let (x, y, z, ..) = *me.pos_guard();
     wind_charge_reset_fall(me, y);
     let smash = MaceSmash {
-        dim: *me.dim.lock_unpoison(),
+        dim: *me.dim_guard(),
         target,
         center,
         origin: [x, y, z],
@@ -2225,7 +2225,7 @@ fn wind_burst_apply(c: &Arc<Client>, smash: MaceSmash) {
     for player in client_snapshot() {
         if player.eid == c.eid
             || player.eid == smash.target
-            || *player.dim.lock_unpoison() != smash.dim
+            || *player.dim_guard() != smash.dim
             || player.is_spectator()
             || *player.hp.lock_unpoison() <= 0.0
             || (attacker_team.is_some()
@@ -2233,7 +2233,7 @@ fn wind_burst_apply(c: &Arc<Client>, smash: MaceSmash) {
         {
             continue;
         }
-        let (x, y, z, ..) = *player.pos.lock_unpoison();
+        let (x, y, z, ..) = *player.pos_guard();
         let Some(impulse) = mace_smash_impulse(
             smash.center,
             [x, y, z],
@@ -2302,13 +2302,13 @@ fn wind_burst_apply(c: &Arc<Client>, smash: MaceSmash) {
             mob_apply_knockback_impulse(&m, impulse);
         }
         for player in client_snapshot() {
-            if *player.dim.lock_unpoison() != smash.dim
+            if *player.dim_guard() != smash.dim
                 || player.is_spectator()
                 || *player.hp.lock_unpoison() <= 0.0
             {
                 continue;
             }
-            let (px, py, pz, ..) = *player.pos.lock_unpoison();
+            let (px, py, pz, ..) = *player.pos_guard();
             let eye = client_eye_y(&player, smash.dim, px, py, pz);
             let Some(impulse) = wind_burst_explosion_impulse(
                 smash.origin,
@@ -2372,7 +2372,7 @@ fn combat2_state_tick() {
         smashes.retain(|eid, _| live.contains(eid));
         drop(smashes);
         for (c, smash) in drained {
-            if *c.dim.lock_unpoison() == smash.dim {
+            if *c.dim_guard() == smash.dim {
                 wind_burst_apply(&c, smash);
             }
         }
@@ -2444,9 +2444,9 @@ fn spin_attack_step() {
     let live_mobs = mobs().lock_unpoison().clone();
     let mut mob_dead: Vec<(i32, i64, f64, f64, f64)> = Vec::new();
     for spinner in armed {
-        let dim = *spinner.dim.lock_unpoison();
-        let (px, py, pz, ..) = *spinner.pos.lock_unpoison();
-        let (lx, ly, lz) = *spinner.lastp.lock_unpoison();
+        let dim = *spinner.dim_guard();
+        let (px, py, pz, ..) = *spinner.pos_guard();
+        let (lx, ly, lz) = *spinner.lastp_guard();
         let (half_w, height) = if spinner.sneaking.get() {
             (0.3, 1.5)
         } else {
@@ -2626,14 +2626,14 @@ fn firework_explode(dim: DimId, x: f64, y: f64, z: f64, explosions: i64, owner: 
     let owner_is_player = owner >= 0 && cls.iter().any(|p| p.eid == owner);
     let pvp_allowed = !owner_is_player || effective_pvp_enabled(dim.dimension_id());
     for cl in &cls {
-        if *cl.dim.lock_unpoison() != dim {
+        if *cl.dim_guard() != dim {
             continue;
         }
         let direct_owner = cl.eid == owner;
         if !direct_owner && !pvp_allowed {
             continue;
         }
-        let (px, py, pz, ..) = *cl.pos.lock_unpoison();
+        let (px, py, pz, ..) = *cl.pos_guard();
         let dd = ((px - x).powi(2) + (py - y).powi(2) + (pz - z).powi(2)).sqrt();
         // Vanilla hurts the shooter for the unscaled star damage first, then
         // excludes that entity from the nearby-entity sweep.
@@ -2764,10 +2764,10 @@ fn wind_charge_strike_entity(
         return false;
     }
     for c in &cls {
-        if *c.dim.lock_unpoison() != dim || matches!(c.gm.get(), 1 | 3) || c.eid == thrower_eid {
+        if *c.dim_guard() != dim || matches!(c.gm.get(), 1 | 3) || c.eid == thrower_eid {
             continue;
         }
-        let (px, py, pz, ..) = *c.pos.lock_unpoison();
+        let (px, py, pz, ..) = *c.pos_guard();
         let eye = f64::from(player_eye_height_for_state(
             c.sneaking.get(),
             c.fall_fly.get(),
@@ -3038,7 +3038,7 @@ fn client_is_blocking(c: &Client) -> bool {
 /// vectors vanilla compares.
 fn shield_hit_ctx(c: &Client, attacker: [f64; 3], damage: f32) -> ShieldAttackCtx {
     let (px, _, pz, yaw, _, _) = {
-        let p = c.pos.lock_unpoison();
+        let p = c.pos_guard();
         *p
     };
     let yr = (yaw as f64).to_radians();
@@ -3175,7 +3175,7 @@ fn try_trigger_totem_of_undying(c: &Client, hp_after_damage: f32, kind: TotemDam
             let _ = send_packet(&mut c.sock.lock_unpoison(), 0x1f, st_pkt.clone());
             broadcast_seen(c.eid, |_c| (0x1f, st_pkt.clone()));
             let (px, py, pz, ..) = {
-                let p = c.pos.lock_unpoison();
+                let p = c.pos_guard();
                 *p
             };
             let snd = sound_pkt_named_src("item.totem.use", SOUND_SOURCE_PLAYERS, px, py, pz);
@@ -3487,10 +3487,10 @@ fn can_see_sky(dim: DimId, x: i32, y: i32, z: i32) -> bool {
 /// raining at a position with open sky.
 fn trident_thrower_wet(c: &Client) -> bool {
     let (x, y, z, ..) = {
-        let p = c.pos.lock_unpoison();
+        let p = c.pos_guard();
         *p
     };
-    let dim = *c.dim.lock_unpoison();
+    let dim = *c.dim_guard();
     let sneaking = c.sneaking.get();
     let fall_fly = c.fall_fly.get();
     if aabb_in_water_with(player_bounding_box(x, y, z, sneaking, fall_fly), &|bx, by, bz| {
@@ -3530,9 +3530,9 @@ fn trident_restore(c: &Arc<Client>, item: i64, comps: &Comps) {
             return;
         }
     }
-    let dim = *c.dim.lock_unpoison();
+    let dim = *c.dim_guard();
     let (x, y, z, ..) = {
-        let p = c.pos.lock_unpoison();
+        let p = c.pos_guard();
         *p
     };
     spawn_drop_in_dim(
@@ -3589,7 +3589,7 @@ fn damage_armor(me: &Client, raw_dmg: f32) {
     }
     if broke {
         let (x, y, z, ..) = {
-            let p = me.pos.lock_unpoison();
+            let p = me.pos_guard();
             *p
         };
         let snd = sound_pkt_named_src("entity.item.break", SOUND_SOURCE_PLAYERS, x, y + 1.0, z);
@@ -4698,8 +4698,8 @@ fn void_damage_floor(dim: DimId) -> f64 {
 fn totem_check(c: &Client) {
     let hp = *c.hp.lock_unpoison();
     let kind = {
-        let p = c.pos.lock_unpoison();
-        let below = p.1 < void_damage_floor(*c.dim.lock_unpoison());
+        let t = *c.transform.lock_unpoison();
+        let below = t.pos.1 < void_damage_floor(t.dim);
         if c.generic_kill_pending.load(Ordering::SeqCst) {
             TotemDamageKind::Kill
         } else if below {
@@ -5509,15 +5509,20 @@ fn arrow_trident_gate(
     if returning.contains(&eid) {
         let owner_pos = clients().lock_unpoison()
             .iter()
-            .find(|c| c.eid == a.owner && *c.dim.lock_unpoison() == entity_dim_of(eid))
-            .map(|c| {
-                let p = c.pos.lock_unpoison();
+            .find_map(|c| {
+                if c.eid != a.owner {
+                    return None;
+                }
+                let t = *c.transform.lock_unpoison();
+                if t.dim != entity_dim_of(eid) {
+                    return None;
+                }
                 let eye = f64::from(player_eye_height_for_state(
                     c.sneaking.get(),
                     c.fall_fly.get(),
                     client_abilities_flying_bit(c.eid),
                 ));
-                (p.0, p.1 + eye, p.2)
+                Some((t.pos.0, t.pos.1 + eye, t.pos.2))
             });
         // `ThrownTrident.isAcceptibleReturnOwner`, false path: the trident is
         // spawned as an item entity where it hangs, in its own dimension
@@ -5565,10 +5570,10 @@ fn arrow_trident_gate(
         if (1..=3).contains(&riptide) {
             let owner = clients().lock_unpoison()
                 .iter()
-                .find(|c| c.eid == a.owner && *c.dim.lock_unpoison() == entity_dim_of(eid))
+                .find(|c| c.eid == a.owner && *c.dim_guard() == entity_dim_of(eid))
                 .cloned();
             if let Some(oc) = owner {
-                let (x, y, z, yaw, pitch, on_ground) = *oc.pos.lock_unpoison();
+                let (x, y, z, yaw, pitch, on_ground) = *oc.pos_guard();
                 let (yr, pr) = ((yaw as f64).to_radians(), (pitch as f64).to_radians());
                 let eval = evaluate_trident_special(&TridentSpecialCtx {
                     riptide,
@@ -5599,7 +5604,7 @@ fn arrow_trident_gate(
                     );
                     broadcast_spin_flags(&oc, true);
                     if launch.ground_boost > 0.0 {
-                        let mut p = oc.pos.lock_unpoison();
+                        let mut p = oc.pos_guard();
                         p.1 += launch.ground_boost;
                     }
                     // The release sound is the enchantment's `trident_sound`
@@ -5677,13 +5682,13 @@ fn arrow_stuck_step(a: &mut Arrow, eid: i32, adim: DimId, dead: &mut Vec<i32>) {
     let grab = {
         clients().lock_unpoison()
             .iter()
-            .filter(|c| *c.dim.lock_unpoison() == adim && *c.hp.lock_unpoison() > 0.0)
+            .filter(|c| *c.dim_guard() == adim && *c.hp.lock_unpoison() > 0.0)
             .find(|c| {
                 let gm = c.gm.get();
                 if gm == 3 || (creative_only && gm != 1) {
                     return false;
                 }
-                let p = c.pos.lock_unpoison();
+                let p = c.pos_guard();
                 let (dx, dy, dz) = (p.0 - ax, (p.1 + 0.9) - ay, p.2 - az);
                 dx * dx + dy * dy + dz * dz < 1.3
             })
@@ -5769,8 +5774,8 @@ fn projectile_targets(players: &[Arc<Client>]) -> Vec<(DimId, i32, ProjectileBou
         if c.gm.get() == 3 || *c.hp.lock_unpoison() <= 0.0 {
             continue;
         }
-        let dim = *c.dim.lock_unpoison();
-        let (x, y, z, ..) = *c.pos.lock_unpoison();
+        let dim = *c.dim_guard();
+        let (x, y, z, ..) = *c.pos_guard();
         let sneaking = c.sneaking.get();
         let flying = c.fall_fly.get();
         let swimming =
@@ -6104,10 +6109,12 @@ fn arrow_land_tridents(
         let (tx, ty, tz) = if loy > 0 {
             clients().lock_unpoison()
                 .iter()
-                .find(|c| c.eid == ow && *c.dim.lock_unpoison() == dim)
-                .map(|c| {
-                    let p = c.pos.lock_unpoison();
-                    (p.0, p.1, p.2)
+                .find_map(|c| {
+                    if c.eid != ow {
+                        return None;
+                    }
+                    let t = *c.transform.lock_unpoison();
+                    (t.dim == dim).then_some((t.pos.0, t.pos.1, t.pos.2))
                 })
                 .unwrap_or((lx, ly, lz))
         } else {
@@ -6155,13 +6162,13 @@ fn arrow_apply_hit(hit: ArrowHit) -> Result<(), [f64; 3]> {
         ..
     } = hit;
     let cls: Vec<Arc<Client>> = client_snapshot();
-    let Some(c) = cls.iter().find(|c| c.eid == veid && *c.dim.lock_unpoison() == dim) else {
+    let Some(c) = cls.iter().find(|c| c.eid == veid && *c.dim_guard() == dim) else {
         return Ok(());
     };
     // `ProjectileDeflection` (`cnq.b`): the victim's look direction at
     // 0.2× — arrows only; `ThrownTrident.a(Lewz;)` has no deflect branch.
     let deflect_vel = || {
-        let (_, _, _, yaw, pitch, _) = *c.pos.lock_unpoison();
+        let (_, _, _, yaw, pitch, _) = *c.pos_guard();
         let look = entity_look_vector(yaw, pitch);
         [look[0] * 0.2, look[1] * 0.2, look[2] * 0.2]
     };
@@ -6207,7 +6214,7 @@ fn arrow_apply_hit(hit: ArrowHit) -> Result<(), [f64; 3]> {
     // `AbstractArrow.onHitEntity` takes the deflection branch (`failed()`).
     if blocked_ar {
         damage_shield_attempts(c, eval.durability_attempts);
-        let (vx, vy, vz, ..) = *c.pos.lock_unpoison();
+        let (vx, vy, vz, ..) = *c.pos_guard();
         play_world_sound(
             dim,
             "item.shield.block",
@@ -7818,7 +7825,7 @@ fn explosion_hurt_entities(
     let double_radius = power * 2.0;
     let mut impulses: HashMap<i32, [f64; 3]> = HashMap::new();
     for cl in client_snapshot() {
-        if *cl.dim.lock_unpoison() != dim {
+        if *cl.dim_guard() != dim {
             continue;
         }
         let gm = cl.gm.get();
@@ -7829,7 +7836,7 @@ fn explosion_hurt_entities(
             continue;
         }
         let pos = {
-            let p = cl.pos.lock_unpoison();
+            let p = cl.pos_guard();
             *p
         };
         let (px, py, pz, ..) = pos;
@@ -8060,7 +8067,7 @@ fn dragon_combat_part_for_attacker(mob: &Mob, cause_eid: Option<i32>) -> DragonC
         .iter()
         .find(|c| c.eid == attacker_eid)
         .map(|c| {
-            let (px, py, pz, ..) = *c.pos.lock_unpoison();
+            let (px, py, pz, ..) = *c.pos_guard();
             [px, py, pz]
         })
         .or_else(|| {
@@ -8652,10 +8659,10 @@ fn damage_event_packet(victim_eid: i32, source: &DamageSource<'_>) -> Option<Vec
 /// Send the Damage Event to the victim and every same-dimension client already
 /// tracking the victim entity (vanilla's `broadcast` to entity trackers).
 fn broadcast_damage_event(victim: &Client, source: &DamageSource<'_>) {
-    let dim = *victim.dim.lock_unpoison();
+    let dim = *victim.dim_guard();
     let victim_eid = victim.eid;
     for viewer in client_snapshot() {
-        if *viewer.dim.lock_unpoison() != dim {
+        if *viewer.dim_guard() != dim {
             continue;
         }
         if viewer.eid != victim_eid && !viewer.seen.lock_unpoison().contains(&victim_eid) {
@@ -8706,8 +8713,8 @@ fn sonic_boom_velocity(
         })
         .unwrap_or(0.0);
     let source = [origin[0], origin[1] + head_y, origin[2]];
-    let (px, py, pz, ..) = *player.pos.lock_unpoison();
-    let dim = *player.dim.lock_unpoison();
+    let (px, py, pz, ..) = *player.pos_guard();
+    let dim = *player.dim_guard();
     let target = [px, client_eye_y(player, dim, px, py, pz), pz];
     let dir = [
         target[0] - source[0],
@@ -8750,7 +8757,7 @@ fn live_mob_damage_player_typed(
     };
     // The dimension the hit happened in is the victim's own, read before the
     // dispatch so the fleet never sees a lock held across guest code.
-    let victim_dim = *player.dim.lock_unpoison();
+    let victim_dim = *player.dim_guard();
     let Some(damage) =
         live_mod_dispatch_living_damage_pre(victim_dim, player.eid, source.damage_type, damage)
     else {
@@ -8762,8 +8769,8 @@ fn live_mob_damage_player_typed(
         let eval = evaluate_shield_block(&shield_hit_ctx(player, origin, damage));
         if eval.blocked && client_is_blocking(player) {
             damage_shield_attempts(player, eval.durability_attempts);
-            let (px, py, pz, ..) = *player.pos.lock_unpoison();
-            let pdim = *player.dim.lock_unpoison();
+            let (px, py, pz, ..) = *player.pos_guard();
+            let pdim = *player.dim_guard();
             play_world_sound(
                 pdim,
                 "item.shield.block",
@@ -8800,7 +8807,7 @@ fn live_mob_damage_player_typed(
         sonic_boom_velocity(player, origin, source.cause, kb_res)
     } else {
         knockback_y.map(|up| {
-            let (x, _, z, ..) = *player.pos.lock_unpoison();
+            let (x, _, z, ..) = *player.pos_guard();
             let [dx, _, dz] = mob_behavior_unit([x - origin[0], 0.0, z - origin[2]]);
             velocity_pkt(
                 player.eid,
@@ -8840,8 +8847,8 @@ fn live_mob_melee(mob: &Mob, player: &Arc<Client>, pos: [f64; 3], amount: f32, u
         let eval = evaluate_shield_block(&ctx);
         if eval.blocked && client_is_blocking(player) {
             damage_shield_attempts(player, eval.durability_attempts);
-            let (px, py, pz, ..) = *player.pos.lock_unpoison();
-            let pdim = *player.dim.lock_unpoison();
+            let (px, py, pz, ..) = *player.pos_guard();
+            let pdim = *player.dim_guard();
             play_world_sound(
                 pdim,
                 "item.shield.block",
@@ -9105,7 +9112,7 @@ fn player_on_climbable_dim(c: &Client, x: f64, y: f64, z: f64) -> bool {
     if c.gm.get() == 3 {
         return false;
     }
-    let dim = *c.dim.lock_unpoison();
+    let dim = *c.dim_guard();
     let (bx, by, bz) = (x.floor() as i32, y.floor() as i32, z.floor() as i32);
     let Some(reg) = crate::block_registry::breg() else {
         return false;
@@ -9138,8 +9145,8 @@ fn player_on_climbable_dim(c: &Client, x: f64, y: f64, z: f64) -> bool {
 /// `Entity.playSound`. Spectators force the touch flag false like vanilla's
 /// vehicle gate; a dead player keeps tracking state but stays silent.
 fn player_water_splash_tick(c: &Client) {
-    let (x, y, z, ..) = *c.pos.lock_unpoison();
-    let dim = *c.dim.lock_unpoison();
+    let (x, y, z, ..) = *c.pos_guard();
+    let dim = *c.dim_guard();
     let wet = c.gm.get() != 3
         && aabb_in_water_dim(
             dim,
@@ -9206,7 +9213,7 @@ fn player_movement_exhaustion(c: &Client, (x, y, z): (f64, f64, f64)) -> f32 {
     // melee path holds around the same call.
     sync_equip_attribute_rows(c);
     sync_main_hand_attack_ticker(c);
-    let (lx, ly, lz) = std::mem::replace(&mut *c.lastp.lock_unpoison(), (x, y, z));
+    let (lx, ly, lz) = std::mem::replace(&mut *c.lastp_guard(), (x, y, z));
     let (dx, dy, dz) = (x - lx, y - ly, z - lz);
     // Vanilla per-tick enchant consumers that ride the movement hook:
     // Frost Walker's `onEntityMoved` freeze around grounded feet and the
@@ -9219,7 +9226,7 @@ fn player_movement_exhaustion(c: &Client, (x, y, z): (f64, f64, f64)) -> f32 {
         .map_or(0.0, |effect| 0.005 * (effect.amp as f32 + 1.0));
     let mut movement = 0.0f32;
     if (dx != 0.0 || dy != 0.0 || dz != 0.0) && vehicle_of(c.eid).is_none() {
-        let dim = *c.dim.lock_unpoison();
+        let dim = *c.dim_guard();
         let sneaking = c.sneaking.get();
         let fall_fly = c.fall_fly.get();
         let aabb = player_bounding_box(x, y, z, sneaking, fall_fly);
@@ -9245,7 +9252,7 @@ fn player_movement_exhaustion(c: &Client, (x, y, z): (f64, f64, f64)) -> f32 {
                 movement = 0.01 * cm2 as f32 * 0.01;
             }
         } else if !player_on_climbable_dim(c, x, y, z) {
-            let on_ground = c.pos.lock_unpoison().5;
+            let on_ground = c.pos_guard().5;
             if on_ground && cm2 > 0 && c.sprinting.get() {
                 movement = 0.1 * cm2 as f32 * 0.01;
             }
@@ -10076,8 +10083,8 @@ pub(crate) fn live_env_damage(c: &Client, raw: f32, damage_type: &str) -> Option
     // is the shared lower bound of the three vanilla dimensions, so the exact
     // floor is applied here.
     if damage_type == "out_of_world" {
-        let (_, y, ..) = *c.pos.lock_unpoison();
-        if y >= void_damage_floor(*c.dim.lock_unpoison()) {
+        let (_, y, ..) = *c.pos_guard();
+        if y >= void_damage_floor(*c.dim_guard()) {
             return None;
         }
     }
@@ -10820,7 +10827,7 @@ mod p1_combat_tests {
         attacker.eid = 4241;
         let (mut victim, _rxv) = client_pair();
         victim.eid = 4242;
-        *victim.pos.lock_unpoison() = (0.0, 64.0, 0.0, 0.0, 0.0, true);
+        *victim.pos_guard() = (0.0, 64.0, 0.0, 0.0, 0.0, true);
         victim.inv.lock_unpoison().insert(45, (name_to_item("shield").unwrap(), 1, Vec::new()));
         victim.blocking.set(true);
         let victim = Arc::new(victim);
@@ -10830,7 +10837,7 @@ mod p1_combat_tests {
         };
         TICK_IDX.store(100, Ordering::Relaxed);
         note_item_use_start(&victim);
-        *attacker.pos.lock_unpoison() = (0.0, 64.0, 1.0, 0.0, 0.0, true);
+        *attacker.pos_guard() = (0.0, 64.0, 1.0, 0.0, 0.0, true);
         assert!(!player_melee_shield_block(&attacker, &victim, &calc, 9.0).blocked);
         TICK_IDX.store(105, Ordering::Relaxed);
         let frontal = player_melee_shield_block(&attacker, &victim, &calc, 9.0);
@@ -10839,7 +10846,7 @@ mod p1_combat_tests {
         assert_eq!(frontal.disable_ticks, Some(100));
         calc.kind = 0;
         assert_eq!(player_melee_shield_block(&attacker, &victim, &calc, 9.0).disable_ticks, None);
-        *attacker.pos.lock_unpoison() = (0.0, 64.0, -1.0, 0.0, 0.0, true);
+        *attacker.pos_guard() = (0.0, 64.0, -1.0, 0.0, 0.0, true);
         assert!(!player_melee_shield_block(&attacker, &victim, &calc, 9.0).blocked);
     }
 
@@ -11484,9 +11491,9 @@ mod p1_combat_tests {
         let _g = CombatGuard::new();
         let (client, _rx) = client_pair();
         let mace = enchanted_stack("mace", &[(6, 2)]);
-        *client.pos.lock_unpoison() =
+        *client.pos_guard() =
             (0.0, 63.5, 0.0, 0.0, 0.0, false);
-        *client.fall_from.lock_unpoison() = 70.0;
+        *client.fall_from_guard() = 70.0;
         client.inv.lock_unpoison().insert(36, mace.clone());
         refresh_equip_attrs(&client);
         assert_eq!(attr_of(&format!("p:{}", client.name), "generic.attack_damage"), 1.0);
@@ -11495,9 +11502,9 @@ mod p1_combat_tests {
         );
         assert_eq!(bonus(mace.0), 25.5);
         assert_eq!(bonus(name_to_item("diamond_sword").unwrap()), 0.0);
-        client.pos.lock_unpoison().5 = true;
+        client.pos_guard().5 = true;
         assert_eq!(bonus(mace.0), 0.0);
-        *client.pos.lock_unpoison() =
+        *client.pos_guard() =
             (0.0, 69.0, 0.0, 0.0, 0.0, false);
         assert_eq!(bonus(mace.0), 0.0);
     }
@@ -11509,10 +11516,10 @@ mod p1_combat_tests {
         let (client, mut rx) = client_pair();
         // Airborne 4 blocks into a fall, Wind Burst I mace in hand.
         {
-            let mut p = client.pos.lock_unpoison();
+            let mut p = client.pos_guard();
             *p = (0.0, 66.0, 0.0, 0.0, 0.0, false);
         }
-        *client.fall_from.lock_unpoison() = 70.0;
+        *client.fall_from_guard() = 70.0;
         client.inv.lock_unpoison()
             .insert(36, enchanted_stack("mace", &[(41, 1)]));
         let client = Arc::new(client);
@@ -11525,7 +11532,7 @@ mod p1_combat_tests {
         let mace = name_to_item("mace").unwrap();
         melee_charge(&client, mace);
         assert!(mace_smashes().is_empty());
-        assert_eq!(*client.fall_from.lock_unpoison(), 70.0);
+        assert_eq!(*client.fall_from_guard(), 70.0);
         let held = enchanted_stack("mace", &[(41, 1)]);
         let fall = mace_attack_fall(&client, mace);
         queue_mace_smash(&client, &held, fall, 100, [0.0, 66.0, 0.0]);
@@ -11543,7 +11550,7 @@ mod p1_combat_tests {
         // Fall distance resets to the burst Y so the combo only counts the
         // drop below it.
         assert_eq!(
-            *client.fall_from.lock_unpoison(),
+            *client.fall_from_guard(),
             66.0
         );
         // The wielder gets the level I upward launch (1.2 blocks → vy 9600).
@@ -11563,12 +11570,12 @@ mod p1_combat_tests {
         let (client, _rx) = client_pair();
         let mace = name_to_item("mace").unwrap();
         assert_eq!(mace_attack_fall(&client, mace), 0.0);
-        client.pos.lock_unpoison().5 = false;
+        client.pos_guard().5 = false;
         client.fall_fly.set(true);
-        *client.fall_from.lock_unpoison() = 80.0;
+        *client.fall_from_guard() = 80.0;
         assert_eq!(mace_attack_fall(&client, mace), 0.0);
         client.fall_fly.set(false);
-        client.pos.lock_unpoison().1 = 79.0;
+        client.pos_guard().1 = 79.0;
         assert_eq!(mace_smash_damage_bonus(mace_attack_fall(&client, mace), 3), 0.0);
         // Levels I–III bounce 1.2 / 2.1 / 3.0 blocks.
         assert!((wind_burst_bounce_velocity(1) - 1.2).abs() < 1e-9);
@@ -11612,15 +11619,15 @@ mod p1_combat_tests {
         clients().lock_unpoison()
             .push(plain.clone());
         {
-            let mut pos = plain.pos.lock_unpoison();
+            let mut pos = plain.pos_guard();
             *pos = (0.0, 60.0, 0.0, 0.0, 0.0, false);
         }
-        *plain.fall_from.lock_unpoison() = 70.0;
+        *plain.fall_from_guard() = 70.0;
         let held = enchanted_stack("mace", &[]);
         queue_mace_smash(&plain, &held, mace_attack_fall(&plain, held.0), 100, [1.0, 60.0, 0.0]);
-        assert_eq!(*plain.fall_from.lock_unpoison(), 60.0);
+        assert_eq!(*plain.fall_from_guard(), 60.0);
         combat2_state_tick();
-        assert_eq!(*plain.fall_from.lock_unpoison(), 60.0);
+        assert_eq!(*plain.fall_from_guard(), 60.0);
         assert!(mace_smashes().is_empty());
     }
 
@@ -11750,7 +11757,7 @@ mod p1_combat_tests {
         let (client, mut rx) = client_pair();
         let client = Arc::new(client);
         client.gm.set(0);
-        *client.pos.lock_unpoison() = (10.0, 80.0, 10.0, 0.0, 0.0, true);
+        *client.pos_guard() = (10.0, 80.0, 10.0, 0.0, 0.0, true);
         *client.hp.lock_unpoison() = 20.0;
         let warden_id = entity_spec_by_name("warden").expect("warden").id;
         let warden = test_mob_etype(9220, warden_id);
@@ -11805,7 +11812,7 @@ mod p1_combat_tests {
         live_entity_bossbars().clear();
         let (client, mut rx) = client_pair();
         let client = Arc::new(client);
-        *client.pos.lock_unpoison() = (0.0, 80.0, 0.0, 0.0, 0.0, true);
+        *client.pos_guard() = (0.0, 80.0, 0.0, 0.0, 0.0, true);
         let wither_id = entity_spec_by_name("wither").expect("wither").id;
         let wither = test_mob_etype(9230, wither_id);
         *wither.pos.lock_unpoison() = (10.0, 80.0, 0.0, 0.0, 0.0);
@@ -12662,12 +12669,12 @@ mod vanilla_combat2_tests {
         let _guard = crate::world_guard();
         let _g = LaneGuard::new();
         let (c, _r) = client_pair();
-        *c.fall_from.lock_unpoison() = 120.0;
+        *c.fall_from_guard() = 120.0;
         wind_charge_reset_fall(&c, 64.5);
-        assert_eq!(*c.fall_from.lock_unpoison(), 64.5);
+        assert_eq!(*c.fall_from_guard(), 64.5);
         // Non-finite burst heights never corrupt the fall baseline.
         wind_charge_reset_fall(&c, f64::NAN);
-        assert_eq!(*c.fall_from.lock_unpoison(), 64.5);
+        assert_eq!(*c.fall_from_guard(), 64.5);
     }
 
     #[test]
@@ -12781,9 +12788,9 @@ mod vanilla_combat2_tests {
         let _guard = crate::world_guard();
         let _g = LaneGuard::new();
         let (c, mut r) = client_pair();
-        *c.fall_from.lock_unpoison() = 200.0;
+        *c.fall_from_guard() = 200.0;
         {
-            let mut p = c.pos.lock_unpoison();
+            let mut p = c.pos_guard();
             p.0 = 0.0;
             p.1 = 70.0;
             p.2 = 1.5; // 1.5 blocks north of the burst
@@ -12794,7 +12801,7 @@ mod vanilla_combat2_tests {
         wind_charge_burst(DimId::Overworld, WindChargeKind::Player, [0.0, 70.0, 0.0], 4242);
         // Thrower fall baseline snapped to the burst Y.
         assert_eq!(
-            *c.fall_from.lock_unpoison(),
+            *c.fall_from_guard(),
             70.0
         );
         // The launch rides in this viewer's `ClientboundExplodePacket` as an
@@ -13198,7 +13205,7 @@ mod vanilla_combat2_tests {
             .insert(45, (totem, 1, Vec::new()));
         // Below the overworld floor: fellOutOfWorld bypasses protection.
         {
-            let mut p = c.pos.lock_unpoison();
+            let mut p = c.pos_guard();
             p.1 = f64::from(DimId::Overworld.min_y()) - 65.0;
         }
         *c.hp.lock_unpoison() = 0.0;
@@ -13210,7 +13217,7 @@ mod vanilla_combat2_tests {
         );
         // Back inside the world the same lethal check pops the totem.
         {
-            let mut p = c.pos.lock_unpoison();
+            let mut p = c.pos_guard();
             p.1 = 70.0;
         }
         totem_check(&c);
@@ -13417,7 +13424,7 @@ mod vanilla_combat2_tests {
         let _g = LaneGuard::new();
         let (c, _r) = client_pair();
         {
-            let mut p = c.pos.lock_unpoison();
+            let mut p = c.pos_guard();
             p.0 = 16.0;
             p.1 = 70.0;
             p.2 = 10.0;
@@ -13575,7 +13582,7 @@ mod vanilla_combat2_tests {
         // `arrow_tick`'s live `trident_returning` pass.
         let (owner, _r2) = client_pair();
         {
-            let mut p = owner.pos.lock_unpoison();
+            let mut p = owner.pos_guard();
             p.0 = 16.0;
             p.1 = 70.0;
             p.2 = 10.0;
@@ -13728,7 +13735,7 @@ mod vanilla_combat2_tests {
         let _g = LaneGuard::new();
         let (c, _r) = client_pair();
         {
-            let mut p = c.pos.lock_unpoison();
+            let mut p = c.pos_guard();
             p.0 = 16.0;
             p.1 = 70.0;
             p.2 = 10.0;
@@ -13762,7 +13769,7 @@ mod vanilla_combat2_tests {
         // contexts): the same contact never picks up.
         let (c2, _r2) = client_pair();
         {
-            let mut p = c2.pos.lock_unpoison();
+            let mut p = c2.pos_guard();
             p.0 = 30.0;
             p.1 = 70.0;
             p.2 = 10.0;
@@ -13785,7 +13792,7 @@ mod vanilla_combat2_tests {
         // survival refuses, creative lifts.
         let (c3, _r3) = client_pair();
         {
-            let mut p = c3.pos.lock_unpoison();
+            let mut p = c3.pos_guard();
             p.0 = 40.0;
             p.1 = 70.0;
             p.2 = 10.0;
@@ -15033,7 +15040,7 @@ mod dim_entity_tests {
         mobs().lock_unpoison().push(mob.clone());
         let (player, _rx) = client_pair();
         let player = Arc::new(player);
-        *player.pos.lock_unpoison() = (4., 200., 0.5, 0., 0., true);
+        *player.pos_guard() = (4., 200., 0.5, 0., 0., true);
         clients().lock_unpoison().push(player.clone());
         arrows().lock_unpoison().push(arrow_at(890_002, 0.5, 200.5, 0.5, 8.));
         arrow_tick();
@@ -15041,7 +15048,7 @@ mod dim_entity_tests {
         let hp = *player.hp.lock_unpoison();
         assert!(hp < 20.);
         player.hurt.lock_unpoison().invulnerable = 0;
-        *player.pos.lock_unpoison() = (7.5, 200., 0.5, 0., 0., true);
+        *player.pos_guard() = (7.5, 200., 0.5, 0., 0., true);
         let mut trident = arrow_at(890_003, 0.5, 200.5, 0.5, 8.);
         trident.kind = 1;
         trident.loy = 1;
@@ -15153,12 +15160,12 @@ mod dim_entity_tests {
         // Overworld: only the Nether client takes blast damage.
         let (mut nether_client, _rx1) = client_pair();
         nether_client.eid = 4242;
-        *nether_client.dim.lock_unpoison() = DimId::Nether;
-        *nether_client.pos.lock_unpoison() =
+        *nether_client.dim_guard() = DimId::Nether;
+        *nether_client.pos_guard() =
             (9.0, 100.0, 8.5, 0.0, 0.0, true);
         let (mut ow_client, _rx2) = client_pair();
         ow_client.eid = 4343;
-        *ow_client.pos.lock_unpoison() =
+        *ow_client.pos_guard() =
             (9.0, 100.0, 8.5, 0.0, 0.0, true);
         let nether_client = Arc::new(nether_client);
         let ow_client = Arc::new(ow_client);
@@ -15222,10 +15229,10 @@ mod explosion_parity_tests {
         set_test_region(HashSet::from([(0, 0)]), HashSet::new());
         let survival = crate::effect_tests::client_pair_with_eid(990_311).0;
         survival.gm.set(0);
-        *survival.pos.lock_unpoison() = (1.0, 100.0, 0.5, 0.0, 0.0, true);
+        *survival.pos_guard() = (1.0, 100.0, 0.5, 0.0, 0.0, true);
         let spectator = crate::effect_tests::client_pair_with_eid(990_312).0;
         spectator.gm.set(3);
-        *spectator.pos.lock_unpoison() = (1.0, 100.0, 0.5, 0.0, 0.0, true);
+        *spectator.pos_guard() = (1.0, 100.0, 0.5, 0.0, 0.0, true);
         let survival = Arc::new(survival);
         let spectator = Arc::new(spectator);
         clients().lock_unpoison().extend([survival.clone(), spectator.clone()]);
@@ -15477,7 +15484,7 @@ mod audit1_mace_tests {
         let (mut bystander, mut bystander_rx) = client_pair();
         bystander.eid = 4244;
         bystander.uuid = [44; 16];
-        *bystander.pos.lock_unpoison() = (1.0, 66.0, 0.0, 0.0, 0.0, false);
+        *bystander.pos_guard() = (1.0, 66.0, 0.0, 0.0, 0.0, false);
         let attacker = Arc::new(attacker);
         let bystander = Arc::new(bystander);
         clients().lock_unpoison().extend([attacker.clone(), bystander.clone()]);
@@ -16252,10 +16259,10 @@ mod fix_p0_trident_tests {
         client.eid = 910_020;
         let client = Arc::new(client);
         let set_y = |y: f64| {
-            let mut p = client.pos.lock_unpoison();
+            let mut p = client.pos_guard();
             p.1 = y;
         };
-        *client.dim.lock_unpoison() = DimId::Overworld;
+        *client.dim_guard() = DimId::Overworld;
         set_y(-100.0);
         assert!(
             live_env_damage(&client, 4.0, "out_of_world").is_none(),
@@ -16263,7 +16270,7 @@ mod fix_p0_trident_tests {
         );
         set_y(-129.0);
         assert!(live_env_damage(&client, 4.0, "out_of_world").is_some());
-        *client.dim.lock_unpoison() = DimId::Nether;
+        *client.dim_guard() = DimId::Nether;
         set_y(-63.0);
         client.hurt.lock_unpoison().invulnerable = 0;
         assert!(
@@ -16274,7 +16281,7 @@ mod fix_p0_trident_tests {
         client.hurt.lock_unpoison().invulnerable = 0;
         assert!(live_env_damage(&client, 4.0, "out_of_world").is_some());
         // A non-void source is untouched by the floor.
-        *client.dim.lock_unpoison() = DimId::Overworld;
+        *client.dim_guard() = DimId::Overworld;
         set_y(64.0);
         client.hurt.lock_unpoison().invulnerable = 0;
         assert!(live_env_damage(&client, 1.0, "freeze").is_some());
@@ -16326,7 +16333,7 @@ mod fix_p0_trident_tests {
         let (mut me, _sock) = client_pair();
         me.eid = 910_030;
         {
-            let mut p = me.pos.lock_unpoison();
+            let mut p = me.pos_guard();
             p.0 = 0.5;
             p.1 = 64.0;
             p.2 = 0.5;
@@ -16335,7 +16342,7 @@ mod fix_p0_trident_tests {
             p.5 = false;
         }
         let me = Arc::new(me);
-        *me.lastp.lock_unpoison() = (0.5, 64.0, 0.5);
+        *me.lastp_guard() = (0.5, 64.0, 0.5);
         clients().lock_unpoison().push(me.clone());
         // Use skeleton (0 natural armor) so the test measures raw 8.0 spin damage
         // without Zombie's 2 natural armor points reducing it to 7.872.
@@ -16953,7 +16960,7 @@ mod player_mechanics_parity_tests {
         let _guard = crate::world_guard();
         let (client, _receiver) = client_pair();
         let client = Arc::new(client);
-        *client.lastp.lock_unpoison() = (0.0, 200.0, 0.0);
+        *client.lastp_guard() = (0.0, 200.0, 0.0);
         *client.effs.lock_unpoison() = Vec::new();
         // 0.2 blocks of horizontal travel → cm2 = round(0.2 * 100) = 20.
         client.sneaking.set(true);
@@ -16969,7 +16976,7 @@ mod player_mechanics_parity_tests {
             0.0,
             "walking charges no exhaustion"
         );
-        *client.lastp.lock_unpoison() = (0.4, 200.0, 0.0);
+        *client.lastp_guard() = (0.4, 200.0, 0.0);
         client.sprinting.set(true);
         let sprint = player_movement_exhaustion(&client, (0.6, 200.0, 0.0));
         assert!(
@@ -16977,9 +16984,9 @@ mod player_mechanics_parity_tests {
             "sprint ground arm: 0.1 * 20 * 0.01 = {sprint}"
         );
         // Not on the ground: the sprint arm needs `onGround`.
-        *client.lastp.lock_unpoison() = (0.6, 200.0, 0.0);
+        *client.lastp_guard() = (0.6, 200.0, 0.0);
         {
-            let mut p = client.pos.lock_unpoison();
+            let mut p = client.pos_guard();
             p.5 = false;
         }
         assert_eq!(
@@ -16988,11 +16995,11 @@ mod player_mechanics_parity_tests {
             "airborne sprinting charges nothing"
         );
         {
-            let mut p = client.pos.lock_unpoison();
+            let mut p = client.pos_guard();
             p.5 = true;
         }
         client.sprinting.set(false);
-        *client.lastp.lock_unpoison() = (0.8, 200.0, 0.0);
+        *client.lastp_guard() = (0.8, 200.0, 0.0);
         assert_eq!(
             player_movement_exhaustion(&client, (0.8, 200.0, 0.0)),
             0.0,
@@ -17018,8 +17025,8 @@ mod player_mechanics_parity_tests {
         // answers instead of the 3-D swim arm.
         lane_blocks.push((0, 64, 0, crate::block_at_dim(DimId::Overworld, 0, 64, 0)));
         crate::set_block_dim(DimId::Overworld, 0, 64, 0, water);
-        *client.pos.lock_unpoison() = (0.5, 64.0, 0.5, 0.0, 0.0, true);
-        *client.lastp.lock_unpoison() = (0.5, 64.0, 0.5);
+        *client.pos_guard() = (0.5, 64.0, 0.5, 0.0, 0.0, true);
+        *client.lastp_guard() = (0.5, 64.0, 0.5);
         *client.effs.lock_unpoison() = Vec::new();
         client.sprinting.set(false);
         client.sneaking.set(false);
@@ -17029,7 +17036,7 @@ mod player_mechanics_parity_tests {
             "isInWater arm: 0.01 * 20 * 0.01 = {swim}"
         );
         // Sprinting while in the water flips `isSwimming`: same 3-D arm.
-        *client.lastp.lock_unpoison() = (0.7, 64.0, 0.5);
+        *client.lastp_guard() = (0.7, 64.0, 0.5);
         client.sprinting.set(true);
         let sprint_swim = player_movement_exhaustion(&client, (0.9, 64.0, 0.5));
         assert!(
@@ -17056,7 +17063,7 @@ mod player_mechanics_parity_tests {
         let water = reg.state_of("minecraft:water", None);
         let (client, mut receiver) = crate::effect_tests::client_pair_with_eid(997_001);
         let client = Arc::new(client);
-        *client.pos.lock_unpoison() = (8.5, 64.0, 8.5, 0.0, 0.0, true);
+        *client.pos_guard() = (8.5, 64.0, 8.5, 0.0, 0.0, true);
         *client.effs.lock_unpoison() = Vec::new();
         client.gm.set(0);
         client.sneaking.set(false);
@@ -17095,7 +17102,7 @@ mod player_mechanics_parity_tests {
             (name, source, px, py, pz, volume, pitch)
         };
         let at = |client: &Arc<Client>, x: f64, y: f64, z: f64| {
-            *client.pos.lock_unpoison() = (x, y, z, 0.0, 0.0, true);
+            *client.pos_guard() = (x, y, z, 0.0, 0.0, true);
             player_water_splash_tick(client);
         };
 
@@ -17403,7 +17410,7 @@ mod gp_fix4_item_facts_tests {
         set_flying(false);
         let (client, _rx) = crate::effect_tests::client_pair_with_eid(eid);
         // Well above the world, so no collision shape can force the pose cascade.
-        *client.pos.lock_unpoison() = (0.0, 200.0, 0.0, 0.0, 0.0, true);
+        *client.pos_guard() = (0.0, 200.0, 0.0, 0.0, 0.0, true);
         client.sneaking.set(true);
         let client = Arc::new(client);
         let height = |targets: &[(DimId, i32, ProjectileBounds)]| {
@@ -17540,7 +17547,7 @@ mod w41_gameplay_p2_combat_tests {
         }
         let eid = 941_001;
         let (cl, _rx) = crate::effect_tests::client_pair_with_eid(eid);
-        *cl.pos.lock_unpoison() = (
+        *cl.pos_guard() = (
             f64::from(bx) + 0.5,
             f64::from(by),
             f64::from(bz) + 2.5,

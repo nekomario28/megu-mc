@@ -6374,7 +6374,7 @@ fn drop_tick() {
             .iter()
             .map(|c| {
                 let alive = *c.hp.lock_unpoison() > 0.0;
-                let pdim = *c.dim.lock_unpoison();
+                let pdim = *c.dim_guard();
                 (c.is_spectator(), alive, pdim, c.touch_aabb())
             })
             .collect();
@@ -6425,8 +6425,8 @@ fn drop_tick() {
         if !orbs.is_empty() {
             for c in &cls {
                 let (pdim, alive, spectator, [px, py, pz]) = {
-                    let p = *c.pos.lock_unpoison();
-                    let dim = *c.dim.lock_unpoison();
+                    let p = *c.pos_guard();
+                    let dim = *c.dim_guard();
                     let alive = *c.hp.lock_unpoison() > 0.0;
                     (dim, alive, c.is_spectator(), [p.0, p.1, p.2])
                 };
@@ -10126,7 +10126,7 @@ fn broadcast_block_update(audience: &[Arc<Client>], pos: BlockPos, state: u32) {
             if c.chunks_state.lock_unpoison().chunks.contains(&chunk) {
                 return true;
             }
-            let at = *c.pos.lock_unpoison();
+            let at = *c.pos_guard();
             let (dx, dy, dz) = (
                 at.0 - f64::from(pos.0),
                 at.1 - f64::from(pos.1),
@@ -10182,7 +10182,7 @@ fn broadcast_block_event(audience: &[Arc<Client>], pos: BlockPos, action: u8, pa
     fanout_in(
         audience,
         |c| {
-            let at = *c.pos.lock_unpoison();
+            let at = *c.pos_guard();
             let (dx, dy, dz) = (
                 at.0 - f64::from(pos.0),
                 at.1 - f64::from(pos.1),
@@ -10230,7 +10230,7 @@ fn window_live_for(
             .menus.lock_unpoison().chest_sync.as_ref()
             .filter(|s| s.window == open)
             .and_then(|s| s.anchor);
-        let client_dim = *c.dim.lock_unpoison();
+        let client_dim = *c.dim_guard();
         return anchor
             .is_some_and(|pos| ender_chest_named(block_at_dim(client_dim, pos.0, pos.1, pos.2)));
     }
@@ -10314,7 +10314,7 @@ fn invalidate_ender_chest_windows_dim(
 ) -> usize {
     let mut closed = 0;
     for c in audience {
-        if *c.dim.lock_unpoison() != dim {
+        if *c.dim_guard() != dim {
             continue;
         }
         let had = {
@@ -10346,7 +10346,7 @@ fn invalidate_client_chest_window(
 ) {
     if matches!(open, (ContainerKey::EnderChest(_), None)) {
         if let Some((_, Some(pos))) = client_open_window_and_anchor(me) {
-            let dim = *me.dim.lock_unpoison();
+            let dim = *me.dim_guard();
             invalidate_ender_chest_windows_dim(audience, dim, pos);
             return;
         }
@@ -10954,7 +10954,7 @@ fn chest_window_blocked(window: (ContainerKey, Option<ContainerKey>)) -> bool {
     false
 }
 fn client_eye_pos(c: &Client) -> (f64, f64, f64) {
-    let (px, py, pz, ..) = *c.pos.lock_unpoison();
+    let (px, py, pz, ..) = *c.pos_guard();
     // 1.21.1 `Player` pose eye heights (`cmx.<clinit>`): standing 1.62f, crouching 1.27f.
     let eye_h = if c.sneaking.get() {
         1.27
@@ -10991,8 +10991,8 @@ fn can_interact_with_block(c: &Client, pos: BlockPos, extra: f64) -> bool {
         }
     };
     let d = (base + extra).max(0.0);
-    let (px, py, pz, ..) = *c.pos.lock_unpoison();
-    let dim = *c.dim.lock_unpoison();
+    let (px, py, pz, ..) = *c.pos_guard();
+    let dim = *c.dim_guard();
     let eye = (px, client_eye_y(c, dim, px, py, pz), pz);
     let min = [f64::from(pos.0), f64::from(pos.1), f64::from(pos.2)];
     let max = [
@@ -11015,7 +11015,7 @@ fn chest_still_valid(
     }
     match open {
         (ContainerKey::EnderChest(_), _) => {
-            let client_dim = *c.dim.lock_unpoison();
+            let client_dim = *c.dim_guard();
             anchor.is_some_and(|pos| {
                 ender_chest_named(block_at_dim(client_dim, pos.0, pos.1, pos.2))
                     && can_interact_with_block(c, pos, 4.0)
@@ -11033,7 +11033,7 @@ fn chest_still_valid(
             }
         }
         (ContainerKey::Cart(uuid), _) => {
-            let client_dim = *c.dim.lock_unpoison();
+            let client_dim = *c.dim_guard();
             let cart_pos = generated_content()
                 .lock_unpoison()
                 .carts
@@ -11121,7 +11121,7 @@ fn chest_viewer_tick_on(audience: &[Arc<Client>]) {
         if !chest_still_valid(c, win, anchor) {
             // Anchor halves live in the clicking client's dimension; block
             // halves carry their own dim in the key.
-            let client_dim = *c.dim.lock_unpoison();
+            let client_dim = *c.dim_guard();
             let halves = client_window_halves_dim(win, anchor, client_dim);
             let before = chest_opener_snapshot_dim(audience, &halves);
             c.menus.lock_unpoison().open_chest = None;
@@ -16507,7 +16507,7 @@ fn live_vault_state(reg: &BReg, state: u32, vault: &Vault) -> u32 {
 fn live_entity_hit(c: &Client, (x, y, z): BlockPos) -> Option<(RsDir, [f64; 3])> {
     let (eye_x, eye_y, eye_z) = client_eye_pos(c);
     let eye = [eye_x - x as f64, eye_y - y as f64, eye_z - z as f64];
-    let (_, _, _, yaw, pitch, _) = *c.pos.lock_unpoison();
+    let (_, _, _, yaw, pitch, _) = *c.pos_guard();
     let (yaw_sin, yaw_cos) = f64::from(yaw).to_radians().sin_cos();
     let (pitch_sin, pitch_cos) = f64::from(pitch).to_radians().sin_cos();
     let ray = [-yaw_sin * pitch_cos, -pitch_sin, yaw_cos * pitch_cos];
@@ -16824,10 +16824,10 @@ fn beacon_effect_box_contains(
 fn live_beacon_pulse((dim, x, y, z): DimBlockPos, pulse: BeaconPulse, players: &[Arc<Client>]) {
     let range = f64::from(pulse.range);
     for player in players {
-        if *player.dim.lock_unpoison() != dim || player.is_spectator() {
+        if *player.dim_guard() != dim || player.is_spectator() {
             continue;
         }
-        let (px, py, pz, ..) = *player.pos.lock_unpoison();
+        let (px, py, pz, ..) = *player.pos_guard();
         if !beacon_effect_box_contains((x, y, z), range, dim.height(), (px, py, pz)) {
             continue;
         }
@@ -16867,13 +16867,13 @@ fn nearby_block_entity_players(
     players
         .iter()
         .filter_map(|player| {
-            if *player.dim.lock_unpoison() != dim
+            if *player.dim_guard() != dim
                 || player.is_spectator()
                 || *player.hp.lock_unpoison() <= 0.0
             {
                 return None;
             }
-            let (px, py, pz, ..) = *player.pos.lock_unpoison();
+            let (px, py, pz, ..) = *player.pos_guard();
             let distance = (px - x as f64 - 0.5).powi(2)
                 + (py - y as f64 - 0.5).powi(2)
                 + (pz - z as f64 - 0.5).powi(2);
@@ -16998,10 +16998,10 @@ fn tick_live_trial_spawner(
         let reach = f64::from(spawner.required_player_range);
         let mut ominous_visitor = false;
         for client in players.iter().filter(|client| {
-            *client.dim.lock_unpoison() == dim
+            *client.dim_guard() == dim
                 && client.gm.get() == 0
         }) {
-            let (px, py, pz, ..) = *client.pos.lock_unpoison();
+            let (px, py, pz, ..) = *client.pos_guard();
             let outside = [px - center[0], py - center[1], pz - center[2]]
                 .iter()
                 .map(|axis| axis.abs() - 0.5)
@@ -18881,7 +18881,7 @@ fn send_chest_slot(me: &Client, wslot: i16, st: &Stack) {
                 match key {
                     ContainerKey::EnderChest(_) => {
                         if let Some((ax, ay, az)) = anchor {
-                            let client_dim = *me.dim.lock_unpoison();
+                            let client_dim = *me.dim_guard();
                             wake_comparator_output_signal(client_dim, (ax, ay, az));
                         }
                     }
@@ -20921,7 +20921,7 @@ fn open_live_menu(c: &Client, anchor: Option<DimBlockPos>, menu: LiveMenu) {
     close_live_menu(c, false, false);
     if let Some((window, old_anchor)) = client_open_window_and_anchor(c) {
         let audience = client_snapshot();
-        let client_dim = *c.dim.lock_unpoison();
+        let client_dim = *c.dim_guard();
         let halves = client_window_halves_dim(window, old_anchor, client_dim);
         let before = chest_opener_snapshot_dim(&audience, &halves);
         c.menus.lock_unpoison().open_chest = None;
@@ -21693,14 +21693,14 @@ fn throw_from_player(c: &Client, stack: Stack) {
     if stack.1 == 0 {
         return;
     }
-    let (x, y, z, ..) = *c.pos.lock_unpoison();
-    let dim = *c.dim.lock_unpoison();
+    let (x, y, z, ..) = *c.pos_guard();
+    let dim = *c.dim_guard();
     throw_live_stack(dim, c.uuid, (x, y, z), stack);
 }
 
 fn return_live_inputs(c: &Client, stacks: impl IntoIterator<Item = Stack>) {
-    let (x, y, z, ..) = *c.pos.lock_unpoison();
-    let dim = *c.dim.lock_unpoison();
+    let (x, y, z, ..) = *c.pos_guard();
+    let dim = *c.dim_guard();
     let selected = c.held.get();
     let mut inventory = c.inv.lock_unpoison();
     for mut stack in stacks {
@@ -22790,7 +22790,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
         }
     }
     if offer_changed {
-        let (x, y, z, ..) = *c.pos.lock_unpoison();
+        let (x, y, z, ..) = *c.pos_guard();
         xp_spawn(x, y + 1.0, z, (3 + world_rng::next_u64() % 4) as i16);
     }
 }
@@ -22816,8 +22816,8 @@ fn wear_live_anvil(dim: DimId, x: i32, y: i32, z: i32) -> bool {
 }
 
 fn live_menu_valid(c: &Client, session: &LiveMenuSession) -> bool {
-    let dim = *c.dim.lock_unpoison();
-    let (px, py, pz, ..) = *c.pos.lock_unpoison();
+    let dim = *c.dim_guard();
+    let (px, py, pz, ..) = *c.pos_guard();
     let close_to =
         |x: f64, y: f64, z: f64| (px - x).powi(2) + (py - y).powi(2) + (pz - z).powi(2) <= 64.0;
     if let LiveMenu::Merchant(eid, _) | LiveMenu::Horse { entity_id: eid, .. } = session.menu {
@@ -23761,8 +23761,8 @@ fn give_stack_or_drop(me: &Arc<Client>, stack: Stack) {
     if stack.1 == 0 {
         return;
     }
-    let dim = *me.dim.lock_unpoison();
-    let (x, y, z, ..) = *me.pos.lock_unpoison();
+    let dim = *me.dim_guard();
+    let (x, y, z, ..) = *me.pos_guard();
     if me.gm.get() == 1 {
         return;
     }
@@ -23905,10 +23905,10 @@ fn broadcast_simple_entity_spawn(
     let radius = (f64::from(spec.client_tracking_range) * 16.0).max(64.0);
     let mut shared = None;
     for client in client_snapshot() {
-        if *client.dim.lock_unpoison() != dim {
+        if *client.dim_guard() != dim {
             continue;
         }
-        let (px, py, pz, ..) = *client.pos.lock_unpoison();
+        let (px, py, pz, ..) = *client.pos_guard();
         if !connection_limits::within_broadcast_range(px, py, pz, x, y, z, radius) {
             continue;
         }
@@ -23929,7 +23929,7 @@ fn spawn_brewed_potion_projectile(
     slot: i16,
     item: i64,
 ) {
-    let (x, y, z, yaw, pitch, ..) = *me.pos.lock_unpoison();
+    let (x, y, z, yaw, pitch, ..) = *me.pos_guard();
     let yr = f64::from(yaw).to_radians();
     // Vanilla `SplashPotionItem.use` / `LingeringPotionItem.use`:
     // `shootFromRotation(player, xRot, yRot, -20.0F, 0.5F, 1.0F)` — pitch - 20 deg.
@@ -23940,7 +23940,7 @@ fn spawn_brewed_potion_projectile(
         -pr.sin() * speed,
         yr.cos() * pr.cos() * speed,
     ];
-    let dim = *me.dim.lock_unpoison();
+    let dim = *me.dim_guard();
     let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
     let projectile = LivePotionProjectile {
         eid,
@@ -24107,9 +24107,9 @@ fn potion_effect_area_apply(
     }
     let pvp_enabled = effective_pvp_enabled(dim.dimension_id());
     for player in players.iter().filter(|player| {
-        *player.dim.lock_unpoison() == dim && !player.is_spectator()
+        *player.dim_guard() == dim && !player.is_spectator()
     }) {
-        let (x, y, z, ..) = *player.pos.lock_unpoison();
+        let (x, y, z, ..) = *player.pos_guard();
         let center_y = y + 0.9;
         let distance = ((x - pos[0]).powi(2) + (center_y - pos[1]).powi(2) + (z - pos[2]).powi(2)).sqrt();
         let direct = distance <= 0.75;
@@ -24247,16 +24247,16 @@ fn tick_live_potion_projectiles(players: &[Arc<Client>]) {
             projectile.z += projectile.dz;
             let pos = [projectile.x, projectile.y, projectile.z];
             let player_hit = players.iter().any(|player| {
-                player.eid != projectile.owner
-                    && *player.dim.lock_unpoison() == projectile.dim
-                    && !player.is_spectator()
-                    && {
-                        let (x, y, z, ..) = *player.pos.lock_unpoison();
-                        (x - pos[0]).abs() < 0.6
-                            && (z - pos[2]).abs() < 0.6
-                            && pos[1] > y - 0.2
-                            && pos[1] < y + 2.0
-                    }
+                if player.eid == projectile.owner || player.is_spectator() {
+                    return false;
+                }
+                let t = *player.transform.lock_unpoison();
+                let (x, y, z, ..) = t.pos;
+                t.dim == projectile.dim
+                    && (x - pos[0]).abs() < 0.6
+                    && (z - pos[2]).abs() < 0.6
+                    && pos[1] > y - 0.2
+                    && pos[1] < y + 2.0
             });
             let mob_hit = mob_boxes.iter().any(|&(mdim, mx, my, mz, half_w, h)| {
                 mdim == projectile.dim
@@ -25008,8 +25008,8 @@ fn try_use_bucket_air(me: &Arc<Client>, use_slot: i16, used_item: i64) -> bool {
             .cloned()
             .unwrap_or((used_item, 1, Vec::new()))
     };
-    let dim = *me.dim.lock_unpoison();
-    let (px, py, pz, yaw, pitch, _) = *me.pos.lock_unpoison();
+    let dim = *me.dim_guard();
+    let (px, py, pz, yaw, pitch, _) = *me.pos_guard();
     let eye_y = client_eye_y(me, dim, px, py, pz);
     let creative = me.gm.get() == 1;
     let reach = if creative { 5.0 } else { 4.5 };
@@ -25202,7 +25202,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                     if catch.is_empty() {
                         return;
                     }
-                    let dim = *me.dim.lock_unpoison();
+                    let dim = *me.dim_guard();
                     let selected = held_player_menu_slot(held_slot);
                     let creative = me.gm.get() == 1;
                     for (fish, fcnt, fcomps) in catch {
@@ -25216,7 +25216,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                         sync_inventory_changes(me, &before, &after);
                         if stack.1 > 0 {
                             let (px, py, pz, ..) =
-                                *me.pos.lock_unpoison();
+                                *me.pos_guard();
                             drop_spawn_in_dim(
                                 dim,
                                 DropSpawn {
@@ -25244,7 +25244,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                     }
                 }
             } else {
-                let (x, y, z, yaw, pitch, _g) = *me.pos.lock_unpoison();
+                let (x, y, z, yaw, pitch, _g) = *me.pos_guard();
                 let yr = (yaw as f64).to_radians();
                 let pr = (pitch as f64).to_radians();
                 let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
@@ -25283,7 +25283,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                 }
             }
             drop(inv);
-            let (x, y, z, yaw, pitch, _g) = *me.pos.lock_unpoison();
+            let (x, y, z, yaw, pitch, _g) = *me.pos_guard();
             let yr = (yaw as f64).to_radians();
             let pr = (pitch as f64).to_radians();
             let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
@@ -25307,8 +25307,8 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
         if matches!(item_to_name(used_item), Some("snowball" | "egg")) {
             // snowball/egg: throw (egg may hatch a chicken)
             drop(inv);
-            let dim = *me.dim.lock_unpoison();
-            let (x, y, z, yaw, pitch, _g) = *me.pos.lock_unpoison();
+            let dim = *me.dim_guard();
+            let (x, y, z, yaw, pitch, _g) = *me.pos_guard();
             let yr = (yaw as f64).to_radians();
             let pr = (pitch as f64).to_radians();
             let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
@@ -25340,8 +25340,8 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             // `shootFromRotation` it along the look vector (speed 1.5,
             // inaccuracy 1.0), then `entity.wind_charge.throw`.
             drop(inv);
-            let dim = *me.dim.lock_unpoison();
-            let (x, y, z, yaw, pitch, _g) = *me.pos.lock_unpoison();
+            let dim = *me.dim_guard();
+            let (x, y, z, yaw, pitch, _g) = *me.pos_guard();
             if let Some(etype) = name_to_etype("wind_charge") {
                 let yr = (yaw as f64).to_radians();
                 let pr = (pitch as f64).to_radians();
@@ -25406,8 +25406,8 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                     .unwrap_or_default()
             };
             if !dropped.is_empty() {
-                let dim = *me.dim.lock_unpoison();
-                let (x, y, z, ..) = *me.pos.lock_unpoison();
+                let dim = *me.dim_guard();
+                let (x, y, z, ..) = *me.pos_guard();
                 for item_stack in dropped {
                     if item_stack.0 != 0 && item_stack.1 > 0 {
                         drop_spawn_in_dim(
@@ -25445,8 +25445,8 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             // `filled_map` centered at the player's position, and play
             // `ui.cartography_table.take_result`.
             drop(inv);
-            let dim = *me.dim.lock_unpoison();
-            let (x, y, z, ..) = *me.pos.lock_unpoison();
+            let dim = *me.dim_guard();
+            let (x, y, z, ..) = *me.pos_guard();
             if let Some(filled) = create_filled_map_stack(dim, x.floor() as i32, z.floor() as i32) {
                 consume_exact_hand_stack(me, use_slot, used_item);
                 give_stack_or_drop(me, filled);
@@ -25470,8 +25470,8 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             // offset -20, speed 0.7), and shatter into XP orbs (`3 + nextInt(5)
             // + nextInt(5)`) on impact.
             drop(inv);
-            let dim = *me.dim.lock_unpoison();
-            let (x, y, z, yaw, pitch, _g) = *me.pos.lock_unpoison();
+            let dim = *me.dim_guard();
+            let (x, y, z, yaw, pitch, _g) = *me.pos_guard();
             let yr = (yaw as f64).to_radians();
             let pr = ((pitch - 20.0) as f64).to_radians();
             let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
@@ -25515,7 +25515,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                 };
                 if let Some(mob) = mount {
                     if vehicle_kind_of(mob.etype) == Some(required_kind) {
-                        let (_, _, _, yaw, ..) = *me.pos.lock_unpoison();
+                        let (_, _, _, yaw, ..) = *me.pos_guard();
                         let yr = f64::from(yaw).to_radians();
                         {
                             let mut vel = mob.vel.lock_unpoison();
@@ -25551,8 +25551,8 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             // bottle whenever the player targets water in the air.
             drop(inv);
             if let Some(reg) = breg() {
-                let dim = *me.dim.lock_unpoison();
-                let (x, y, z, yaw, pitch, _) = *me.pos.lock_unpoison();
+                let dim = *me.dim_guard();
+                let (x, y, z, yaw, pitch, _) = *me.pos_guard();
                 let eye_y = client_eye_y(me, dim, x, y, z);
                 let creative = me.gm.get() == 1;
                 let reach = if creative { 5.0 } else { 4.5 };
@@ -25600,8 +25600,8 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             // `lily_pad` / `frogspawn` one block above the hit water source.
             drop(inv);
             if let Some(reg) = breg() {
-                let dim = *me.dim.lock_unpoison();
-                let (x, y, z, yaw, pitch, _) = *me.pos.lock_unpoison();
+                let dim = *me.dim_guard();
+                let (x, y, z, yaw, pitch, _) = *me.pos_guard();
                 let eye_y = client_eye_y(me, dim, x, y, z);
                 let creative = me.gm.get() == 1;
                 let reach = if creative { 5.0 } else { 4.5 };
@@ -25655,8 +25655,8 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             // reach 5.0) over water or solid blocks to spawn any boat/chest_boat/raft.
             drop(inv);
             if let Some(reg) = breg() {
-                let dim = *me.dim.lock_unpoison();
-                let (x, y, z, yaw, pitch, _) = *me.pos.lock_unpoison();
+                let dim = *me.dim_guard();
+                let (x, y, z, yaw, pitch, _) = *me.pos_guard();
                 let eye_y = client_eye_y(me, dim, x, y, z);
                 if let Some(ray_hit) = fluid_pov_raycast(
                     reg,
@@ -25686,8 +25686,8 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             // bit 0) and play zoom sound to other viewers only (Vanilla plays
             // spyglass audio client-side for the using player).
             drop(inv);
-            let dim = *me.dim.lock_unpoison();
-            let (x, y, z, ..) = *me.pos.lock_unpoison();
+            let dim = *me.dim_guard();
+            let (x, y, z, ..) = *me.pos_guard();
             if !eat_release {
                 start_active_item_use(me, use_hand);
                 ac_v2_note_use_item(me);
@@ -25983,8 +25983,8 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                 // `finishUsingItem` dismounts a rider before its first roll.
                 player_dismount(me, false);
                 let (px, py, pz, yaw, pitch, _) =
-                    *me.pos.lock_unpoison();
-                let dim = *me.dim.lock_unpoison();
+                    *me.pos_guard();
+                let dim = *me.dim_guard();
                 let mut landing = None;
                 for _ in 0..16 {
                     let roll = (
@@ -26004,7 +26004,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                     }
                     // `randomTeleport` zeroes the fall distance: the meter
                     // re-bases at the landing so the hop arrives clean.
-                    *me.fall_from.lock_unpoison() = ny;
+                    *me.fall_from_guard() = ny;
                     // `entity.chorus_fruit.teleport` rides the entity for the
                     // trackers watching it.
                     broadcast_entity_sound(me.eid, "minecraft:entity.chorus_fruit.teleport", 7);
@@ -26020,8 +26020,8 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             // 0.5 and `getSoundPitch()` = `1 + (rand - 0.5) * 0.1` through the
             // player's PLAYERS source. `Player.completeUsingItem` then plays
             // `entity.player.burp` at (1, 1) on the same position.
-            let (ex, ey, ez, ..) = *me.pos.lock_unpoison();
-            let edim = *me.dim.lock_unpoison();
+            let (ex, ey, ez, ..) = *me.pos_guard();
+            let edim = *me.dim_guard();
             let drink = comp_get(&eaten.2, COMP_POTION_CONTENTS).is_some()
                 || matches!(item_to_name(it), Some("milk_bucket" | "honey_bottle"));
             let eat_sound = if drink {
@@ -26483,7 +26483,7 @@ mod p5a_beacon_tests {
         }
         let (mut c, mut rx) = client_pair();
         c.eid = 5252;
-        *c.pos.lock_unpoison() = (
+        *c.pos_guard() = (
             f64::from(x) + 0.5,
             f64::from(y) + 1.0,
             f64::from(z) + 0.5,
@@ -26583,7 +26583,7 @@ mod p5a_beacon_tests {
         let state = world.place(key, "beacon");
         let (mut c, mut rx) = client_pair();
         c.eid = 5253;
-        *c.pos.lock_unpoison() = (
+        *c.pos_guard() = (
             f64::from(x) + 0.5,
             f64::from(y) + 1.0,
             f64::from(z) + 0.5,
@@ -26664,7 +26664,7 @@ mod p5a_beacon_tests {
         }
         let (mut c, mut rx) = client_pair();
         c.eid = 5260;
-        *c.pos.lock_unpoison() = (
+        *c.pos_guard() = (
             f64::from(x) + 0.5,
             f64::from(y) + 1.0,
             f64::from(z) + 0.5,
@@ -26742,7 +26742,7 @@ mod p5a_beacon_tests {
         let state = world.place(key, "stonecutter");
         let (mut c, _rx) = client_pair();
         c.eid = 5261;
-        *c.pos.lock_unpoison() = (
+        *c.pos_guard() = (
             f64::from(x) + 0.5,
             f64::from(y) + 1.0,
             f64::from(z) + 0.5,
@@ -26794,7 +26794,7 @@ mod p5a_beacon_tests {
         );
         let (mut c, _rx) = client_pair();
         c.eid = 5262;
-        *c.pos.lock_unpoison() = (
+        *c.pos_guard() = (
             f64::from(x) + 0.5,
             f64::from(y) + 1.0,
             f64::from(z) + 0.5,
@@ -31663,7 +31663,7 @@ fn spawn_vehicle_placement(
     item: i64,
 ) -> bool {
     let Some(etype) = name_to_etype(entity) else { return false };
-    let yaw = c.pos.lock_unpoison().3;
+    let yaw = c.pos_guard().3;
     if spawn_live_mob_canonical(CanonicalMobSpawn {
         etype,
         dim,
@@ -31894,7 +31894,7 @@ fn cauldron_item_interact(
                 pickup_into_inventory(&mut inv, selected, false, &mut extra);
                 drop(inv);
                 if extra.1 > 0 {
-                    let (px, py, pz, ..) = *c.pos.lock_unpoison();
+                    let (px, py, pz, ..) = *c.pos_guard();
                     drop_live_stack_dim(key.0, (px, py + 1.3, pz), extra);
                 }
             }
@@ -31933,8 +31933,8 @@ fn crossbow_fire_loaded(me: &Arc<Client>, held_slot: i16) {
         }
     }
     inventory_slot_resync(me, selected);
-    let dim = *me.dim.lock_unpoison();
-    let (x, y, z, yaw, pitch, _g) = *me.pos.lock_unpoison();
+    let dim = *me.dim_guard();
+    let (x, y, z, yaw, pitch, _g) = *me.pos_guard();
     let yr = (yaw as f64).to_radians();
     let pr = (pitch as f64).to_radians();
     let multi = enchant_level(&held.2, 23) > 0;
@@ -32044,7 +32044,7 @@ fn crossbow_fire_loaded(me: &Arc<Client>, held_slot: i16) {
     if damage_inv_slot(me, selected) {
         let snd = sound_pkt_named_src("entity.item.break", SOUND_SOURCE_PLAYERS, x, y + 1.0, z);
         broadcast_near(
-            *me.dim.lock_unpoison(),
+            *me.dim_guard(),
             x,
             y + 1.0,
             z,
@@ -32087,10 +32087,10 @@ fn goat_horn_use(me: &Arc<Client>, held_slot: i16) {
         write_varint(&mut cp, 140);
         let _ = send_packet(&mut me.sock.lock_unpoison(), 0x17, cp);
     }
-    let (x, y, z, ..) = *me.pos.lock_unpoison();
+    let (x, y, z, ..) = *me.pos_guard();
     let snd = sound_pkt_named_src(&sound, SOUND_SOURCE_PLAYERS, x, y + 1.0, z);
     broadcast_near(
-        *me.dim.lock_unpoison(),
+        *me.dim_guard(),
         x,
         y + 1.0,
         z,
@@ -32173,13 +32173,13 @@ fn tick_elytra_firework_boosts(players: &[Arc<Client>]) {
             };
             if boost.left == 0
                 || !player.fall_fly.get()
-                || *player.dim.lock_unpoison() != boost.dim
+                || *player.dim_guard() != boost.dim
             {
                 finished.push(*rocket);
                 continue;
             }
             boost.left -= 1;
-            let (x, y, z, yaw, pitch, ..) = *player.pos.lock_unpoison();
+            let (x, y, z, yaw, pitch, ..) = *player.pos_guard();
             boost.velocity = elytra_firework_boost_step(boost.velocity, player_look_vector(yaw, pitch));
             let wire = boost.velocity.map(|axis| (axis.clamp(-3.9, 3.9) * 8000.0) as i16);
             let packet = velocity_pkt(boost.owner, wire[0], wire[1], wire[2]);
@@ -32235,10 +32235,10 @@ fn firework_rocket_use(me: &Arc<Client>, selected: i16) {
     let (flight, explosions) = comp_get(&held.2, COMP_FIREWORKS)
         .and_then(decode_fireworks)
         .unwrap_or((3, 0));
-    let (x, y, z, yaw, pitch, _g) = *me.pos.lock_unpoison();
+    let (x, y, z, yaw, pitch, _g) = *me.pos_guard();
     let yr = (yaw as f64).to_radians();
     let pr = (pitch as f64).to_radians();
-    let dim = *me.dim.lock_unpoison();
+    let dim = *me.dim_guard();
     let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
     let ttl = server_ticks(firework_lifetime_game_ticks(
         flight.max(1),
@@ -33358,7 +33358,7 @@ mod mega_scale_xp_tests {
         // A live client on the cluster collects the merged batch next tick.
         let (mut client, _rx) = client_pair();
         client.eid = 777_001;
-        *client.pos.lock_unpoison() = (at.0, at.1, at.2, 0.0, 0.0, true);
+        *client.pos_guard() = (at.0, at.1, at.2, 0.0, 0.0, true);
         let client = Arc::new(client);
         player_mechanism_sessions()
             .insert(
@@ -33416,11 +33416,11 @@ mod mega_scale_xp_tests {
     ) -> Arc<Client> {
         let (mut client, _rx) = client_pair();
         client.eid = eid;
-        *client.pos.lock_unpoison() =
+        *client.pos_guard() =
             (pos.0, pos.1, pos.2, 0.0, 0.0, true);
         client.gm.set(gm);
         *client.hp.lock_unpoison() = hp;
-        *client.dim.lock_unpoison() = dim;
+        *client.dim_guard() = dim;
         let client = Arc::new(client);
         player_mechanism_sessions()
             .insert(
@@ -33874,7 +33874,7 @@ mod s5_multidim_tests {
         let mut cells = OverlayCells::new();
         cells.set(DimId::Overworld, pos.0, pos.1, pos.2, 2954); // chest fallback range
         let (client, mut rx) = crate::effect_tests::client_pair();
-        *client.pos.lock_unpoison() = (
+        *client.pos_guard() = (
             pos.0 as f64 + 0.5,
             pos.1 as f64 + 1.0,
             pos.2 as f64 + 0.5,
@@ -34640,8 +34640,8 @@ mod audit1_s3_tests {
         let _guard = world_guard();
         let (client, _rx) = client_pair();
         let (x, y, z) = (8_900_101.5, 70.0, -8_900_101.5);
-        *client.pos.lock_unpoison() = (x, y, z, 0.0, 0.0, false);
-        *client.dim.lock_unpoison() = DimId::Nether;
+        *client.pos_guard() = (x, y, z, 0.0, 0.0, false);
+        *client.dim_guard() = DimId::Nether;
         {
             let mut inv = client.inv.lock_unpoison();
             for slot in 9..=44 {
@@ -38063,7 +38063,7 @@ mod container_window_tests {
     fn placed(state: u32, key: DimBlockPos, player: &Client) {
         let (dim, x, y, z) = key;
         place_block_dim(dim, x, y, z, state);
-        *player.pos.lock_unpoison() = (
+        *player.pos_guard() = (
             f64::from(x) + 0.5,
             f64::from(y) + 1.0,
             f64::from(z) + 0.5,
@@ -39052,10 +39052,10 @@ mod vp2_potion_and_entity_item_tests {
         let thrower = Arc::new(thrower);
         let target = Arc::new(target);
         let pos = [10.0, 64.0, 10.0];
-        *thrower.dim.lock_unpoison() = DimId::Overworld;
-        *target.dim.lock_unpoison() = DimId::Overworld;
-        *thrower.pos.lock_unpoison() = (pos[0], pos[1], pos[2], 0.0, 0.0, true);
-        *target.pos.lock_unpoison() = (pos[0], pos[1], pos[2], 0.0, 0.0, true);
+        *thrower.dim_guard() = DimId::Overworld;
+        *target.dim_guard() = DimId::Overworld;
+        *thrower.pos_guard() = (pos[0], pos[1], pos[2], 0.0, 0.0, true);
+        *target.pos_guard() = (pos[0], pos[1], pos[2], 0.0, 0.0, true);
         *thrower.hp.lock_unpoison() = 20.0;
         *target.hp.lock_unpoison() = 20.0;
 
@@ -41047,7 +41047,7 @@ mod w12_enchant_beacon_parity_tests {
         let _guard = world_guard();
         let (me, _rx) = crate::effect_tests::client_pair();
         let me = Arc::new(me);
-        *me.pos.lock_unpoison() = (1020.0, 64.0, -500.0, 0.0, 88.0, true);
+        *me.pos_guard() = (1020.0, 64.0, -500.0, 0.0, 88.0, true);
         let bottle_item = name_to_item("experience_bottle").expect("experience_bottle item");
         me.inv.lock_unpoison().insert(36, (bottle_item, 2, Vec::new()));
         let before_len = snowballs().len();
@@ -41097,7 +41097,7 @@ mod w12_enchant_beacon_parity_tests {
         let (client, _rx) = client_pair();
         let client = Arc::new(client);
         let dim = DimId::Overworld;
-        *client.dim.lock_unpoison() = dim;
+        *client.dim_guard() = dim;
         client.gm.set(0);
 
         let ax = 12_340;
@@ -41119,7 +41119,7 @@ mod w12_enchant_beacon_parity_tests {
         let lava_bucket = name_to_item("lava_bucket").expect("lava_bucket");
 
         // 1. Place water via C2S_USE_ITEM (air_use_item)
-        *client.pos.lock_unpoison() =
+        *client.pos_guard() =
             (f64::from(ax) + 4.5, f64::from(ay), f64::from(az) + 5.5, 180.0, 39.0, true);
         client
             .inv
@@ -41141,7 +41141,7 @@ mod w12_enchant_beacon_parity_tests {
         );
 
         // 2. Pick up water source via C2S_USE_ITEM (ClipContext.Fluid.SOURCE_ONLY)
-        *client.pos.lock_unpoison() =
+        *client.pos_guard() =
             (f64::from(ax) + 4.5, f64::from(ay), f64::from(az) + 5.5, 180.0, 29.25, true);
         air_use_item(&client, 0, 2, Some(0), false);
         assert_eq!(block_at_dim(dim, ax + 4, ay, az + 3), 0);
@@ -41174,7 +41174,7 @@ mod w12_enchant_beacon_parity_tests {
 
         // 4. Place and pick up lava source via C2S_USE_ITEM
         set_block_dim(dim, ax + 4, ay, az + 3, 0);
-        *client.pos.lock_unpoison() =
+        *client.pos_guard() =
             (f64::from(ax) + 4.5, f64::from(ay), f64::from(az) + 5.5, 180.0, 39.0, true);
         client
             .inv
@@ -41190,7 +41190,7 @@ mod w12_enchant_beacon_parity_tests {
                 .map(|s| s.0),
             Some(bucket)
         );
-        *client.pos.lock_unpoison() =
+        *client.pos_guard() =
             (f64::from(ax) + 4.5, f64::from(ay), f64::from(az) + 5.5, 180.0, 29.25, true);
         air_use_item(&client, 0, 5, Some(0), false);
         assert_eq!(block_at_dim(dim, ax + 4, ay, az + 3), 0);
@@ -41211,7 +41211,7 @@ mod w12_enchant_beacon_parity_tests {
         let (client, _rx) = client_pair();
         let client = Arc::new(client);
         let dim = DimId::Overworld;
-        *client.dim.lock_unpoison() = dim;
+        *client.dim_guard() = dim;
         client.gm.set(0);
 
         let campfire_lit = reg.with_prop(
@@ -41247,7 +41247,7 @@ mod w12_enchant_beacon_parity_tests {
         let slot0 = held_player_menu_slot(0);
         let water_bucket = name_to_item("water_bucket").expect("water_bucket");
         let bucket = name_to_item("bucket").expect("bucket");
-        *client.pos.lock_unpoison() =
+        *client.pos_guard() =
             (f64::from(ax) + 2.5, f64::from(ay), f64::from(az) + 3.0, 180.0, 35.0, true);
         client
             .inv
@@ -41408,7 +41408,7 @@ fn broadcast_leave_bed_animate(me: &Client) {
 /// when the player was sleeping.
 fn wake_if_sleeping(me: &Client) -> bool {
     if let Some(state) = me.actions.lock_unpoison().sleeping.take() {
-        let dim = *me.dim.lock_unpoison();
+        let dim = *me.dim_guard();
         set_bed_occupied(dim, state.bed, false);
         broadcast_sleep_pose(me, false, state.bed);
         broadcast_leave_bed_animate(me);
@@ -41459,7 +41459,7 @@ fn skip_night() {
     let mut thunder_level = vec![8u8]; // THUNDER_LEVEL_CHANGE(0.0)
     thunder_level.extend_from_slice(&0f32.to_be_bytes());
     for c in &all_clients {
-        let is_overworld = *c.dim.lock_unpoison() == DimId::Overworld;
+        let is_overworld = *c.dim_guard() == DimId::Overworld;
         if is_overworld {
             if let Ok(mut w) = c.sock.lock() {
                 if daylight_cycle {
@@ -41523,7 +41523,7 @@ fn sleep_tick() {
     let clients = client_snapshot();
     let mut any_ready = false;
     for c in &clients {
-        let dim = *c.dim.lock_unpoison();
+        let dim = *c.dim_guard();
         let mut actions = c.actions.lock_unpoison();
         let Some(mut state) = actions.sleeping else {
             continue;
@@ -41553,7 +41553,7 @@ fn sleep_tick() {
     // Vanilla counts everyone in the Overworld (awake or asleep) in the
     // denominator; `playersSleepingPercentage` > 100 can never be met.
     let (sleeping, all) = sleep_status_counts(clients.iter().map(|c| {
-        let dim = *c.dim.lock_unpoison();
+        let dim = *c.dim_guard();
         let spectator = c.is_spectator();
         let ticks = c.actions.lock_unpoison().sleeping.map(|s| s.ticks);
         (dim, spectator, ticks)

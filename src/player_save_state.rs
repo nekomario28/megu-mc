@@ -23,9 +23,8 @@ static POS_STORE: Registry<String, DimPosRot> = OnceLock::new();
 
 /// The position record a client leaves behind: its live dimension plus coordinates/look.
 fn client_dim_pos(c: &Client) -> DimPosRot {
-    let dim = c.dim.lock_unpoison();
-    let p = *c.pos.lock_unpoison();
-    (*dim, p.0, p.1, p.2, p.3, p.4)
+    let t = *c.transform.lock_unpoison();
+    (t.dim, t.pos.0, t.pos.1, t.pos.2, t.pos.3, t.pos.4)
 }
 
 fn pos_store() -> &'static LockedMap<String, DimPosRot> {

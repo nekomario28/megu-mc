@@ -32,8 +32,8 @@ fn play_c2s_update_sign(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacketC
             *l = ac_sanitize_sign_line(&String::from_utf8_lossy(&sl[..m]), perm).line;
             sl = &sl[m..];
         }
-        let dim = *me.dim.lock_unpoison();
-        let pos = *me.pos.lock_unpoison();
+        let dim = *me.dim_guard();
+        let pos = *me.pos_guard();
         // ServerPlayer's sign edit path checks mayInteract and the
         // eight-block squared distance before changing the block entity.
         if !sign_edit_in_range((pos.0, pos.1, pos.2), sx, sy, sz)
@@ -68,7 +68,7 @@ fn play_c2s_block_entity_tag_query(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> 
     // block's live NBT answers on `tag_query` (S2C 0x6e).
     if let Some((tx_id, pos)) = decode_block_entity_tag_query(b) {
         if client_permission_level(&me) >= 2 {
-            let dim = *me.dim.lock_unpoison();
+            let dim = *me.dim_guard();
             let nbt = live_block_entity_snapshot((dim, pos.0, pos.1, pos.2)).map(|(_, tag)| tag);
             let _ = send_packet(
                 &mut me.sock.lock_unpoison(),
@@ -109,7 +109,7 @@ fn play_c2s_jigsaw_generate(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPac
     // jigsaw_generate: OP>=2 + creative (`ServerGamePacketListenerImpl.handleJigsawGenerate`).
     if let Some((pos, levels, keep_jigsaws)) = decode_jigsaw_generate(b) {
         if sender_gamemaster_permitted(&me) {
-            let dim = *me.dim.lock_unpoison();
+            let dim = *me.dim_guard();
             let _ = apply_jigsaw_generate(dim, pos, levels, keep_jigsaws);
         }
     }
@@ -122,7 +122,7 @@ fn play_c2s_set_command_block(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayP
     // OP>=2, creative and `enable-command-block` are all enforced
     // inside `apply_set_command_block`.
     if let Some(update) = decode_set_command_block_c2s(b) {
-        let dim = *me.dim.lock_unpoison();
+        let dim = *me.dim_guard();
         let _ = apply_set_command_block(
             client_permission_level(&me),
             me.gm.get(),
@@ -139,7 +139,7 @@ fn play_c2s_set_command_minecart(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> Pl
     // set_command_minecart: identical gate under
     // `apply_set_command_minecart`.
     if let Some(update) = decode_set_command_minecart_c2s(b) {
-        let dim = *me.dim.lock_unpoison();
+        let dim = *me.dim_guard();
         let _ = apply_set_command_minecart(
             client_permission_level(&me),
             me.gm.get(),
@@ -158,7 +158,7 @@ fn play_c2s_set_jigsaw_block(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPa
     // lands; the apply writes the fields and notifies the chunk.
     if let Some((pos, update)) = decode_set_jigsaw_block(b) {
         if sender_gamemaster_permitted(&me) {
-            let dim = *me.dim.lock_unpoison();
+            let dim = *me.dim_guard();
             apply_set_jigsaw_block(dim, pos, update);
         }
     }
@@ -171,7 +171,7 @@ fn play_c2s_set_structure_block(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> Pla
     // recorded-edit contract as the jigsaw arm.
     if let Some((pos, update)) = decode_set_structure_block(b) {
         if sender_gamemaster_permitted(&me) {
-            let dim = *me.dim.lock_unpoison();
+            let dim = *me.dim_guard();
             apply_set_structure_block(dim, pos, update);
         }
     }

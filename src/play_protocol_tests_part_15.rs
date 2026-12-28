@@ -166,7 +166,7 @@ mod p8a_parity_protocol_tests {
             eid,
             uuid: [0x8au8; 16],
             name: name.to_string(),
-            pos: Mutex::new((0.5, 65.0, 0.5, 0.0, 0.0, true)),
+            transform: Mutex::new(ClientTransform { dim: DimId::Nether, pos: (0.5, 65.0, 0.5, 0.0, 0.0, true), fall_from: 65.0, lastp: (0.5, 65.0, 0.5) }),
             teleport: Mutex::new(Default::default()),
             hp: Mutex::new(20.0),
             sock: Mutex::new(stream),
@@ -188,13 +188,10 @@ mod p8a_parity_protocol_tests {
             chunks_state: Mutex::new(ClientChunks { chunks: HashSet::from([(-1, -1), (-1, 0), (0, -1), (0, 0)]), gen_sources: GenSources::default(), chunk_warm: HashMap::new() }),
             chunk_ack: Mutex::new(ChunkFeedback::new(1)),
             gm: std::sync::atomic::AtomicU8::new(0),
-            fall_from: Mutex::new(65.0),
             hunger: Mutex::new(ClientHunger { food: 20, sat: 5.0, walk_acc: 0.0 }),
             air: std::sync::atomic::AtomicI32::new(server_ticks(AIR_SUPPLY_GT) as i32),
             armor_pts: std::sync::atomic::AtomicI32::new(0),
-            lastp: Mutex::new((0.5, 65.0, 0.5)),
             respawn: Mutex::new(ClientRespawn { dim: DimId::Overworld, pt: None }),
-            dim: Mutex::new(DimId::Nether),
             view: std::sync::atomic::AtomicI32::new(2),
             in_portal: std::sync::atomic::AtomicBool::new(false),
             held: std::sync::atomic::AtomicI16::new(0),
@@ -655,7 +652,7 @@ mod bot_net2_tests {
 
         let (mut owner_c, _rx) = crate::effect_tests::client_pair();
         owner_c.uuid = [7u8; 16];
-        *owner_c.pos.lock_unpoison() =
+        *owner_c.pos_guard() =
             (0.5, 64.0, 0.5, 0.0, 0.0, true);
         *clients().lock_unpoison() = vec![Arc::new(owner_c)];
 
@@ -693,7 +690,7 @@ mod bot_net2_tests {
 
         let (mut owner_c, _rx) = crate::effect_tests::client_pair();
         owner_c.uuid = [9u8; 16];
-        *owner_c.pos.lock_unpoison() =
+        *owner_c.pos_guard() =
             (0.5, 64.0, 0.5, 0.0, 0.0, true);
         *clients().lock_unpoison() = vec![Arc::new(owner_c)];
 
@@ -794,7 +791,7 @@ mod parity_58_c2s_tests {
             eid,
             uuid: [0x58u8; 16],
             name: name.to_string(),
-            pos: Mutex::new((0.5, 65.0, 0.5, 0.0, 0.0, true)),
+            transform: Mutex::new(ClientTransform { dim: DimId::Overworld, pos: (0.5, 65.0, 0.5, 0.0, 0.0, true), fall_from: 65.0, lastp: (0.5, 65.0, 0.5) }),
             teleport: Mutex::new(Default::default()),
             hp: Mutex::new(20.0),
             sock: Mutex::new(stream),
@@ -816,13 +813,10 @@ mod parity_58_c2s_tests {
             chunks_state: Mutex::new(ClientChunks { chunks: HashSet::from([(0, 0)]), gen_sources: GenSources::default(), chunk_warm: HashMap::new() }),
             chunk_ack: Mutex::new(ChunkFeedback::new(1)),
             gm: std::sync::atomic::AtomicU8::new(0),
-            fall_from: Mutex::new(65.0),
             hunger: Mutex::new(ClientHunger { food: 20, sat: 5.0, walk_acc: 0.0 }),
             air: std::sync::atomic::AtomicI32::new(server_ticks(AIR_SUPPLY_GT) as i32),
             armor_pts: std::sync::atomic::AtomicI32::new(0),
-            lastp: Mutex::new((0.5, 65.0, 0.5)),
             respawn: Mutex::new(ClientRespawn { dim: DimId::Overworld, pt: None }),
-            dim: Mutex::new(DimId::Overworld),
             view: std::sync::atomic::AtomicI32::new(2),
             in_portal: std::sync::atomic::AtomicBool::new(false),
             held: std::sync::atomic::AtomicI16::new(0),
@@ -1266,7 +1260,7 @@ mod parity_58_c2s_tests {
     fn parity_58_c2s_spectate_teleport_writes_teleport() {
         let _guard = world_guard();
         let (target, _tpeer) = p58_client("P58Target", 58006);
-        *target.pos.lock_unpoison() = (10.5, 70.0, -4.5, 90.0, 10.0, true);
+        *target.pos_guard() = (10.5, 70.0, -4.5, 90.0, 10.0, true);
         clients().lock_unpoison().push(target.clone());
         let (me, mut peer) = p58_client("P58Spec", 58007);
         me.gm.set(3);
@@ -1276,7 +1270,7 @@ mod parity_58_c2s_tests {
         c2s_spectate_teleport(&me, &target.uuid);
         let (id, _body) = p58_frame(&mut peer).expect("teleport packet");
         assert_eq!(id, 0x40, "same-dimension spectate teleports");
-        let pos = *me.pos.lock_unpoison();
+        let pos = *me.pos_guard();
         assert_eq!((pos.0, pos.1, pos.2), (10.5, 70.0, -4.5));
 
         // An unknown uuid is a quiet no-op — no packet, position untouched.
@@ -1420,7 +1414,7 @@ mod parity_58_c2s_tests {
         let _keep = P58Guard::take(&["globalSoundEvents"]);
         let (near, mut near_peer) = p58_client("P58Near", 58011);
         let (far, mut far_peer) = p58_client("P58Far", 58012);
-        *far.pos.lock_unpoison() = (5000.5, 65.0, 5000.5, 0.0, 0.0, true);
+        *far.pos_guard() = (5000.5, 65.0, 5000.5, 0.0, 0.0, true);
         clients().lock_unpoison().push(near.clone());
         clients().lock_unpoison().push(far.clone());
         let _cl = P58Clients(vec![near.eid, far.eid]);

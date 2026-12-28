@@ -303,7 +303,7 @@ fn broadcast_chunk_dim_in<F: Fn(&Client) -> (i64, Vec<u8>)>(
     for client in audience {
         // Cheap dimension reject before the chunk/socket locks; the post-lock
         // check below still guards a mid-broadcast dimension switch.
-        if *client.dim.lock_unpoison() != dim {
+        if *client.dim_guard() != dim {
             continue;
         }
         // Stream and unload take the chunk lock before the socket. Keep the
@@ -315,7 +315,7 @@ fn broadcast_chunk_dim_in<F: Fn(&Client) -> (i64, Vec<u8>)>(
         let Ok(mut socket) = client.sock.lock() else {
             continue;
         };
-        if *client.dim.lock_unpoison() != dim {
+        if *client.dim_guard() != dim {
             continue;
         }
         let (id, packet) = mk(client);
@@ -328,7 +328,7 @@ fn broadcast_chunk_dim_packet(dim: DimId, cx: i32, cz: i32, id: i64, packet: &[u
     let audience = client_snapshot();
     let mut shared = None;
     for client in audience {
-        if *client.dim.lock_unpoison() != dim {
+        if *client.dim_guard() != dim {
             continue;
         }
         let chunks = client.chunks_guard();
@@ -338,7 +338,7 @@ fn broadcast_chunk_dim_packet(dim: DimId, cx: i32, cz: i32, id: i64, packet: &[u
         let Ok(mut socket) = client.sock.lock() else {
             continue;
         };
-        if *client.dim.lock_unpoison() != dim {
+        if *client.dim_guard() != dim {
             continue;
         }
         if send_broadcast_frame(&mut socket, &mut shared, id, packet).is_err() {
@@ -406,14 +406,14 @@ fn broadcast_near_in<F: Fn(&Client) -> (i64, Vec<u8>)>(
 ) {
     let mut shared = None;
     for client in audience.iter().filter(|c| c.eid != me_eid) {
-        if *client.dim.lock_unpoison() != dim {
+        if *client.dim_guard() != dim {
             continue;
         }
         let (id, packet) = mk(client);
         let Some(radius) = connection_limits::broadcast_radius(id, &packet) else {
             continue;
         };
-        let (px, py, pz, ..) = *client.pos.lock_unpoison();
+        let (px, py, pz, ..) = *client.pos_guard();
         if !connection_limits::within_broadcast_range(px, py, pz, x, y, z, radius) {
             continue;
         }
@@ -438,10 +438,10 @@ fn broadcast_near_packet(
     };
     let mut shared = None;
     for client in audience.iter().filter(|c| c.eid != me_eid) {
-        if *client.dim.lock_unpoison() != dim {
+        if *client.dim_guard() != dim {
             continue;
         }
-        let (px, py, pz, ..) = *client.pos.lock_unpoison();
+        let (px, py, pz, ..) = *client.pos_guard();
         if !connection_limits::within_broadcast_range(px, py, pz, x, y, z, radius) {
             continue;
         }

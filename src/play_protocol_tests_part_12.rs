@@ -889,14 +889,14 @@ mod connection_limits_wire_tests {
         let mk = |eid: i32, x: f64, z: f64| {
             let (mut c, r) = effect_tests::client_pair();
             c.eid = eid;
-            *c.pos.lock_unpoison() = (x, 70.0, z, 0.0, 0.0, true);
+            *c.pos_guard() = (x, 70.0, z, 0.0, 0.0, true);
             r.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
             (Arc::new(c), r)
         };
         let (near, mut r_near) = mk(11, 10.0, 0.0);
         let (mid, mut r_mid) = mk(12, 30.0, 0.0);
         let (other_dim, mut r_dim) = mk(13, 0.0, 0.0);
-        *other_dim.dim.lock_unpoison() = DimId::Nether;
+        *other_dim.dim_guard() = DimId::Nether;
         let (edge, mut r_edge) = mk(14, 16.0, 0.0);
         let (far, mut r_far) = mk(15, 40.0, 0.0);
         let audience = [near, mid, other_dim, edge, far];

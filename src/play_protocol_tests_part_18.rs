@@ -892,7 +892,7 @@ mod vp2_item_use_entity_component_tests {
     /// the use path writes.
     fn fixture(eid: i32) -> (Arc<Client>, TcpStream) {
         let (client, peer) = crate::effect_tests::client_pair_with_eid(eid);
-        *client.pos.lock_unpoison() = (
+        *client.pos_guard() = (
             CELL.0 as f64 + 0.5,
             CELL.1 as f64,
             CELL.2 as f64 + 0.5,
@@ -1176,7 +1176,7 @@ mod vp2_item_use_entity_component_tests {
         let floor_below = block_at(CELL.0, CELL.1 - 1, CELL.2);
         let stone = name_to_state("stone").expect("stone block state");
         set_block(CELL.0, CELL.1 - 1, CELL.2, stone);
-        me.pos.lock_unpoison().4 = 90.0;
+        me.pos_guard().4 = 90.0;
         let before: HashSet<i32> = mobs()
             .lock_unpoison()
             .iter()
@@ -1314,8 +1314,8 @@ mod gamemaster_editor_packet_tests {
         client.name = name.to_string();
         client.uuid = [0x60u8; 16];
         client.gm.set(gamemode);
-        *client.dim.lock_unpoison() = DimId::Overworld;
-        *client.pos.lock_unpoison() = (
+        *client.dim_guard() = DimId::Overworld;
+        *client.pos_guard() = (
             f64::from(cell.0) + 0.5,
             f64::from(cell.1),
             f64::from(cell.2) + 0.5,

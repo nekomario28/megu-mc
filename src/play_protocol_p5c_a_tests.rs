@@ -125,7 +125,7 @@
             eid,
             uuid,
             name: name.to_string(),
-            pos: Mutex::new((0.5, 65.0, 0.5, 0.0, 0.0, true)),
+            transform: Mutex::new(ClientTransform { dim: DimId::Overworld, pos: (0.5, 65.0, 0.5, 0.0, 0.0, true), fall_from: 65.0, lastp: (0.5, 65.0, 0.5) }),
             teleport: Mutex::new(Default::default()),
             hp: Mutex::new(20.0),
             sock: Mutex::new(stream),
@@ -147,13 +147,10 @@
             chunks_state: Mutex::new(ClientChunks { chunks: HashSet::from([(-1, -1), (-1, 0), (0, -1), (0, 0)]), gen_sources: GenSources::default(), chunk_warm: HashMap::new() }),
             chunk_ack: Mutex::new(ChunkFeedback::new(1)),
             gm: std::sync::atomic::AtomicU8::new(0),
-            fall_from: Mutex::new(65.0),
             hunger: Mutex::new(ClientHunger { food: 20, sat: 5.0, walk_acc: 0.0 }),
             air: std::sync::atomic::AtomicI32::new(server_ticks(AIR_SUPPLY_GT) as i32),
             armor_pts: std::sync::atomic::AtomicI32::new(0),
-            lastp: Mutex::new((0.5, 65.0, 0.5)),
             respawn: Mutex::new(ClientRespawn { dim: DimId::Overworld, pt: None }),
-            dim: Mutex::new(DimId::Overworld),
             view: std::sync::atomic::AtomicI32::new(2),
             in_portal: std::sync::atomic::AtomicBool::new(false),
             held: std::sync::atomic::AtomicI16::new(0),
@@ -503,7 +500,7 @@
             sync.publish(at, i64::try_from(saved_tick).unwrap_or(i64::MAX));
             id
         };
-        *me.pos.lock_unpoison() = (at.0, at.1, at.2, 30.0, -5.0, true);
+        *me.pos_guard() = (at.0, at.1, at.2, 30.0, -5.0, true);
         let body = move_pos_rot(at.0, at.1, at.2, 30.0, -5.0, true);
 
         // Inside the window the frame is dropped and nothing goes out.
@@ -594,7 +591,7 @@
                 .register_vehicle(boat, VehicleKind::Boat, [seat.0, 80.0, seat.2]);
             live.registry.mount(boat, me.eid).expect("one free seat");
         }
-        *me.pos.lock_unpoison() = (seat.0, seat.1, seat.2, 0.0, 0.0, true);
+        *me.pos_guard() = (seat.0, seat.1, seat.2, 0.0, 0.0, true);
         let claim = (seat.0 + 3.0, seat.1, seat.2 - 2.0);
         let body = move_pos_rot(claim.0, claim.1, claim.2, 90.0, 12.0, false);
         assert!(matches!(
@@ -611,7 +608,7 @@
             "a passenger must never be corrected for following its seat"
         );
         assert_eq!(
-            *me.pos.lock_unpoison(),
+            *me.pos_guard(),
             (seat.0, seat.1, seat.2, 90.0, 12.0, true),
             "the seat owns the position; the packet owns the look"
         );
@@ -1287,7 +1284,7 @@
             .lock_unpoison()
             .push(me.clone());
         // South of the sign -> the front side for rotation=0.
-        *me.pos.lock_unpoison() =
+        *me.pos_guard() =
             (12.5, 71.0, 14.5, 0.0, 0.0, true);
         let held_slot = 2;
         let inv_slot = 38;
@@ -1401,7 +1398,7 @@
         clients()
             .lock_unpoison()
             .push(me.clone());
-        *me.pos.lock_unpoison() =
+        *me.pos_guard() =
             (12.5, 71.0, 15.5, 0.0, 0.0, true);
         let red = name_to_item("red_dye").unwrap();
         me.inv
@@ -1666,7 +1663,7 @@
             });
         sign_meta_update(DimId::Overworld, sx, sy, sz, |meta| *meta = SignBlockMeta::default());
         let (me, mut peer) = loopback_client("sign_gm_check", 920_101);
-        *me.pos.lock_unpoison() = (18.5, 72.0, 20.5, 0.0, 0.0, true);
+        *me.pos_guard() = (18.5, 72.0, 20.5, 0.0, 0.0, true);
 
         // Set each applicator up to change the sign if the mode guard is removed.
         let red = name_to_item("red_dye").expect("red dye");

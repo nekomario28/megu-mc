@@ -3791,7 +3791,7 @@ fn live_equine_utility_step(mob: &Arc<Mob>, kind: EquineKind, at: [f64; 3], tick
                     .find(|client| client.eid == rider)
                     .cloned()
                 {
-                    let mut pos = client.pos.lock_unpoison();
+                    let mut pos = client.pos_guard();
                     pos.0 = dx;
                     pos.1 = dy;
                     pos.2 = dz;
@@ -3956,7 +3956,7 @@ fn live_parrot_utility_step(mob: &Arc<Mob>, at: [f64; 3], tick: u64) {
         .find(|client| {
             client.uuid == owner
                 && !client.is_spectator()
-                && *client.dim.lock_unpoison() == mob.dim
+                && *client.dim_guard() == mob.dim
         })
         .cloned()
     else {
@@ -3969,7 +3969,7 @@ fn live_parrot_utility_step(mob: &Arc<Mob>, at: [f64; 3], tick: u64) {
     let in_powder_snow = reg.name_of(feet) == "minecraft:powder_snow";
     if on_shoulder {
         let hazards = ShoulderDropConditions {
-            fall_distance: (*client.fall_from.lock_unpoison() - py)
+            fall_distance: (*client.fall_from_guard() - py)
                 .max(0.0) as f32,
             in_water,
             player_flying: client.fall_fly.get(),
@@ -4022,7 +4022,7 @@ fn live_parrot_utility_step(mob: &Arc<Mob>, at: [f64; 3], tick: u64) {
                 + (py - at[1]).powi(2)
                 + (pz - at[2]).powi(2)
                 <= 2.25,
-            player_on_ground: client.pos.lock_unpoison().5,
+            player_on_ground: client.pos_guard().5,
             player_mounted: mounts()
                 .lock_unpoison()
                 .registry
@@ -9331,14 +9331,14 @@ pub(crate) fn apply_sculk_shrieker_darkness(dim: DimId, shrieker_pos: BlockPos) 
     );
     let snap = clients().lock_unpoison().clone();
     for c in snap {
-        if *c.dim.lock_unpoison() != dim {
+        if *c.dim_guard() != dim {
             continue;
         }
         let gm = c.gm.get();
         if gm == 1 || gm == 3 {
             continue;
         }
-        let (px, py, pz, ..) = *c.pos.lock_unpoison();
+        let (px, py, pz, ..) = *c.pos_guard();
         let d2 = (px - sx).powi(2) + (py - sy).powi(2) + (pz - sz).powi(2);
         if d2 <= 40.0 * 40.0 {
             {
@@ -9414,14 +9414,15 @@ fn live_special_spawn_tick(clients: &[Arc<Client>]) {
     let overworld_players: Vec<(VillageUuid, (f64, f64, f64), bool)> = clients
         .iter()
         .filter(|client| !client.is_spectator())
-        .filter(|client| *client.dim.lock_unpoison() == DimId::Overworld)
-        .map(|client| {
-            let (x, y, z, ..) = *client.pos.lock_unpoison();
-            (
-                client.uuid,
-                (x, y, z),
-                client.actions.lock_unpoison().sleeping.is_some(),
-            )
+        .filter_map(|client| {
+            let t = *client.transform.lock_unpoison();
+            (t.dim == DimId::Overworld).then(|| {
+                (
+                    client.uuid,
+                    (t.pos.0, t.pos.1, t.pos.2),
+                    client.actions.lock_unpoison().sleeping.is_some(),
+                )
+            })
         })
         .collect();
 
@@ -12422,7 +12423,7 @@ mod villager_raid_tests {
         mobs().lock_unpoison().push(Arc::clone(&villager_mob));
         // The omen carrier stands inside the village with Bad Omen.
         let (client, _receiver) = effect_tests::client_pair();
-        *client.pos.lock_unpoison() = (
+        *client.pos_guard() = (
             village.0 as f64 + 0.5,
             village.1 as f64,
             village.2 as f64 + 0.5,
@@ -12591,7 +12592,7 @@ mod villager_raid_tests {
         live_raid_wave_totals().lock_unpoison().insert((DimId::Overworld, center), 5);
         // A player beside the raid is the death's killer candidate.
         let (client, _receiver) = effect_tests::client_pair();
-        *client.pos.lock_unpoison() = (
+        *client.pos_guard() = (
             center.0 as f64 + 0.5,
             center.1 as f64,
             center.2 as f64 + 0.5,
@@ -12704,7 +12705,7 @@ mod villager_raid_tests {
 
         // The player walks four hundred blocks out: the village stops ticking.
         let (client, _receiver) = effect_tests::client_pair();
-        *client.pos.lock_unpoison() = (
+        *client.pos_guard() = (
             center.0 as f64 + 400.0,
             center.1 as f64,
             center.2 as f64 + 0.5,
@@ -12740,7 +12741,7 @@ mod villager_raid_tests {
         );
 
         // Returning to the village resumes the raid and re-adds exactly one bar.
-        *client.pos.lock_unpoison() = (
+        *client.pos_guard() = (
             center.0 as f64 + 0.5,
             center.1 as f64,
             center.2 as f64 + 0.5,
@@ -13367,7 +13368,7 @@ mod p2_parity_village_tests {
         let _restore = Restore(old_clients, old_mobs, old_time, old_tick, old_spawn);
 
         let (client, _receiver) = effect_tests::client_pair();
-        *client.pos.lock_unpoison() = (0.5, 150.0, 0.5, 0.0, 0.0, true);
+        *client.pos_guard() = (0.5, 150.0, 0.5, 0.0, 0.0, true);
         let uuid = client.uuid;
         let client = Arc::new(client);
         clients().lock_unpoison().push(Arc::clone(&client));
@@ -13449,7 +13450,7 @@ mod p2_parity_village_tests {
         let _restore = Restore(old_clients, old_mobs, old_time, old_tick, old_rng, old_spawn);
 
         let (client, _receiver) = effect_tests::client_pair();
-        *client.pos.lock_unpoison() = (0.5, 70.0, 0.5, 0.0, 0.0, true);
+        *client.pos_guard() = (0.5, 70.0, 0.5, 0.0, 0.0, true);
         let client = Arc::new(client);
         clients().lock_unpoison().push(Arc::clone(&client));
         let roster = [Arc::clone(&client)];
@@ -14227,7 +14228,7 @@ mod p2_parity_village_tests {
         let _no_pois = NoPois(std::mem::take(&mut *live_pois().lock_unpoison()));
 
         let (client, _receiver) = effect_tests::client_pair();
-        *client.pos.lock_unpoison() = (0.5, 70.0, 0.5, 0.0, 0.0, true);
+        *client.pos_guard() = (0.5, 70.0, 0.5, 0.0, 0.0, true);
         let client = Arc::new(client);
         let roster = [Arc::clone(&client)];
 

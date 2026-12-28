@@ -34,7 +34,7 @@ fn play_c2s_world_interaction_inner(
             };
             if me.is_spectator() {
                 if matches!(status, 0..=2) {
-                    let dim = *me.dim.lock_unpoison();
+                    let dim = *me.dim_guard();
                     ac_resync_block(&me, dim, (x, y, z));
                 }
                 let _ = send_packet(&mut me.sock.lock_unpoison(), 0x05, ack(seq));
@@ -45,8 +45,8 @@ fn play_c2s_world_interaction_inner(
                 // `LivingEntity.completeUsingItem` -> `gameEvent
                 // (GameEvent.ITEM_INTERACT_FINISH, pos, player)`.
                 {
-                    let (ix, iy, iz, ..) = *me.pos.lock_unpoison();
-                    let use_dim = *me.dim.lock_unpoison();
+                    let (ix, iy, iz, ..) = *me.pos_guard();
+                    let use_dim = *me.dim_guard();
                     emit_game_event_at(use_dim, "item_interact_finish", [ix, iy, iz]);
                 }
                 me.blocking.set(false);
@@ -86,8 +86,8 @@ fn play_c2s_world_interaction_inner(
                             };
                             (ev, item)
                         };
-                        let (ix, iy, iz, ..) = *me.pos.lock_unpoison();
-                        let use_dim = *me.dim.lock_unpoison();
+                        let (ix, iy, iz, ..) = *me.pos_guard();
+                        let use_dim = *me.dim_guard();
                         emit_game_event_at(use_dim, event, [ix, iy, iz]);
                         air_use_item(&me, held_slot, seq, None, true);
                         if eaten_item > 0 {
@@ -257,7 +257,7 @@ fn play_c2s_world_interaction_inner(
                                 }
                             }
                         }
-                        let (x, y, z, yaw, pitch, _g) = *me.pos.lock_unpoison();
+                        let (x, y, z, yaw, pitch, _g) = *me.pos_guard();
                         let yr = (yaw as f64).to_radians();
                         let pr = (pitch as f64).to_radians();
                         // bow enchants: power scales arrow dmg, flame ignites, punch knocks
@@ -275,7 +275,7 @@ fn play_c2s_world_interaction_inner(
                         } else {
                             0
                         };
-                        let projectile_dim = *me.dim.lock_unpoison();
+                        let projectile_dim = *me.dim_guard();
                         // `BowItem.releaseUsing`/`performShooting`: velocity
                         // is power*3.0 (bow) or 3.15 (crossbow), inaccuracy
                         // 1.0 through `Projectile.shoot`'s triangular spread,
@@ -388,7 +388,7 @@ fn play_c2s_world_interaction_inner(
                         emit_game_event_at(projectile_dim, "projectile_shoot", [x, y + 1.0, z]);
                         // vanilla: firing a bow/crossbow wears it
                         if damage_inv_slot(&me, held_player_menu_slot(held_slot)) {
-                            let sound_dim = *me.dim.lock_unpoison();
+                            let sound_dim = *me.dim_guard();
                             play_world_sound(
                                 sound_dim,
                                 "entity.item.break",
@@ -415,7 +415,7 @@ fn play_c2s_world_interaction_inner(
                         let riptide = enchant_level(&held_st.2, 31);
                         if (1..=3).contains(&riptide) {
                             let (x, y, z, yaw, pitch, on_ground) =
-                                *me.pos.lock_unpoison();
+                                *me.pos_guard();
                             let (yr, pr) = ((yaw as f64).to_radians(), (pitch as f64).to_radians());
                             let eval = evaluate_trident_special(&TridentSpecialCtx {
                                 riptide,
@@ -443,7 +443,7 @@ fn play_c2s_world_interaction_inner(
                                 );
                                 broadcast_spin_flags(&me, true);
                                 if launch.ground_boost > 0.0 {
-                                    let mut p = me.pos.lock_unpoison();
+                                    let mut p = me.pos_guard();
                                     p.1 += launch.ground_boost;
                                 }
                                 let snd = sound_pkt_named_ex(
@@ -477,10 +477,10 @@ fn play_c2s_world_interaction_inner(
                                     }
                                 }
                             }
-                            let (x, y, z, yaw, pitch, _g) = *me.pos.lock_unpoison();
+                            let (x, y, z, yaw, pitch, _g) = *me.pos_guard();
                             let yr = (yaw as f64).to_radians();
                             let pr = (pitch as f64).to_radians();
-                            let projectile_dim = *me.dim.lock_unpoison();
+                            let projectile_dim = *me.dim_guard();
                             let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
                             // `TridentItem.releaseUsing`: `shootFromRotation(…,
                             // 2.5, 1.0)`; creative holders get
@@ -562,8 +562,8 @@ fn play_c2s_world_interaction_inner(
                     };
                     if let Some((item, cnt, comps)) = it {
                         let (px, py, pz, yaw, pitch, _) =
-                            *me.pos.lock_unpoison();
-                        let dim = *me.dim.lock_unpoison();
+                            *me.pos_guard();
+                        let dim = *me.dim_guard();
                         let yr = f64::from(yaw).to_radians();
                         let pr = f64::from(pitch).to_radians();
                         let mut dx = -yr.sin() * pr.cos() * 0.3;
@@ -657,10 +657,10 @@ fn play_c2s_world_interaction_inner(
                 }
                 // Vanilla `ServerPlayerGameMode.handleBlockBreakAction`:
                 // `player.canInteractWithBlock(pos, 1.0)` (AABB nearest point).
-                let (px, py, pz, _, _, on_ground) = *me.pos.lock_unpoison();
+                let (px, py, pz, _, _, on_ground) = *me.pos_guard();
                 let game_mode = me.gm.get();
                 let gm_creative = game_mode == 1;
-                let dim = *me.dim.lock_unpoison();
+                let dim = *me.dim_guard();
                 let eye_y = client_eye_y(&me, dim, px, py, pz);
                 let in_range = can_interact_with_block(&me, (x, y, z), 1.0);
                 let old = block_at_dim(dim, x, y, z);
@@ -925,7 +925,7 @@ fn play_c2s_world_interaction_inner(
             // Vanilla `ServerGamePacketListenerImpl.handleUseItemOn`:
             // `player.canInteractWithBlock(pos, 1.0)` (AABB nearest point).
             {
-                let dim = *me.dim.lock_unpoison();
+                let dim = *me.dim_guard();
                 if !can_interact_with_block(&me, (x, y, z), 1.0) {
                     // Rejected place: the client predicted the placement;
                     // resync the clicked cell before the ack so it never
@@ -934,12 +934,12 @@ fn play_c2s_world_interaction_inner(
                     let _ = send_packet(&mut me.sock.lock_unpoison(), 0x05, ack(seq));
                     return PlayPacketControl::Skip;
                 }
-                let yaw = me.pos.lock_unpoison().3;
+                let yaw = me.pos_guard().3;
                 ac_v2_note_use_on(&me, face, seq, yaw);
             }
             let (dx, dy, dz) = FACE_OFF[(face.clamp(0, 5)) as usize];
             let (tx, ty, tz) = (x + dx, y + dy, z + dz);
-            let dim = *me.dim.lock_unpoison();
+            let dim = *me.dim_guard();
             // `handleUseItemOn` resends the clicked and face-adjacent cell
             // states after the interaction; the next flush emits them so
             // they carry the post-write states like vanilla's tail sends.
@@ -1297,7 +1297,7 @@ fn play_c2s_world_interaction_inner(
                             }
                         }
                         AnchorOutcome::RespawnSet => {
-                            let angle = me.pos.lock_unpoison().3;
+                            let angle = me.pos_guard().3;
                             let position = (x as f64 + 0.5, y as f64 + 1.0, z as f64 + 0.5);
                             me.respawn.lock_unpoison().pt = Some((position.0, position.1, position.2, angle));
                             me.respawn.lock_unpoison().dim = dim;
@@ -1474,7 +1474,7 @@ fn play_c2s_world_interaction_inner(
                 let can_edit = default_block_use && matches!(gm, 0 | 1)
                     && can_player_modify_block(dim, x, z, &me.name, client_permission_level(&me));
                 if can_edit {
-                    let (px, _, pz, ..) = *me.pos.lock_unpoison();
+                    let (px, _, pz, ..) = *me.pos_guard();
                     let front = sign_facing_front(x, z, clicked, px, pz);
                     send_sign_editor(&me, (x, y, z), front);
                 }
@@ -1699,7 +1699,7 @@ fn play_c2s_world_interaction_inner(
                         return PlayPacketControl::Skip;
                     }
                     let yaw = {
-                        let p = me.pos.lock_unpoison();
+                        let p = me.pos_guard();
                         p.3
                     } as f64;
                     let rot = (((180.0 + yaw) * 16.0 / 360.0 + 0.5) as i64 & 15) as u32;
@@ -1911,7 +1911,7 @@ fn play_c2s_world_interaction_inner(
                 };
                 if item_to_name(item) == Some("scaffolding") {
                     if let Some(reg) = crate::block_registry::breg() {
-                        let yaw = me.pos.lock_unpoison().3;
+                        let yaw = me.pos_guard().3;
                         let sneaking = me.sneaking.get();
                         let face_u = face.clamp(0, 5) as usize;
                         let target_pos = if reg.name_of(clicked) == "minecraft:scaffolding" {
@@ -2010,7 +2010,7 @@ fn play_c2s_world_interaction_inner(
                     // `waterlogged` from the fluid it replaces.
                     let st = match chest_kind(st) {
                         Some(name) => {
-                            let yaw = me.pos.lock_unpoison().3;
+                            let yaw = me.pos_guard().3;
                             let sneaking = me.sneaking.get();
                             chest_placement_state_dim(
                                 dim,
@@ -2173,7 +2173,7 @@ fn tick_delayed_block_destroys_in(cls: &[Arc<Client>]) {
     let now = TICK_IDX.load(Ordering::Relaxed);
     for c in cls {
         let Some(st) = mining_progress_get(c.eid) else { continue; };
-        let dim = *c.dim.lock_unpoison();
+        let dim = *c.dim_guard();
         if c.is_spectator() {
             mining_progress_clear(c.eid);
             clear_dig_record_and_cracks(c);
@@ -2345,7 +2345,7 @@ mod block_break_place_parity_tests {
         let (me, _peer) = crate::effect_tests::client_pair_with_eid(eid);
         let dim = DimId::Overworld;
         let (x, y, z) = (0.5, 200.0, 0.5);
-        *me.pos.lock_unpoison() = (x, y, z, 0.0, 0.0, true);
+        *me.pos_guard() = (x, y, z, 0.0, 0.0, true);
         let height = |b: EntityAabb| b.max_y - b.min_y;
         let width = |b: EntityAabb| b.max_x - b.min_x;
         let standing = player_obstruction_box(&me, dim, x, y, z);

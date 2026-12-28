@@ -17,14 +17,14 @@
         _rules.set("playersNetherPortalDefaultDelay", 5);
         assert!(!tick_portal(&me, 2));
         assert_eq!(
-            *me.dim.lock_unpoison(),
+            *me.dim_guard(),
             DimId::Overworld
         );
         // Polling again inside the same server tick must not advance the wait;
         // only an authoritative game-tick edge may do so.
         assert!(!tick_portal(&me, 2));
         assert_eq!(
-            *me.dim.lock_unpoison(),
+            *me.dim_guard(),
             DimId::Overworld
         );
         for _ in 0..3 {
@@ -37,27 +37,27 @@
             "the fifth game tick completes the configured delay"
         );
         assert_eq!(
-            *me.dim.lock_unpoison(),
+            *me.dim_guard(),
             DimId::Nether
         );
 
         // A zero delay enters on the same call.
-        *me.dim.lock_unpoison() = DimId::Overworld;
+        *me.dim_guard() = DimId::Overworld;
         me.in_portal.set(false);
-        *me.pos.lock_unpoison() = (0.5, 65.0, 0.5, 0.0, 0.0, true);
+        *me.pos_guard() = (0.5, 65.0, 0.5, 0.0, 0.0, true);
         _rules.set("playersNetherPortalDefaultDelay", 0);
         assert!(tick_portal(&me, 2));
-        assert_eq!(*me.dim.lock_unpoison(), DimId::Nether);
+        assert_eq!(*me.dim_guard(), DimId::Nether);
 
         // The creative rule is a separate key: a creative player still waits
         // when only the default delay is zero.
-        *me.dim.lock_unpoison() = DimId::Overworld;
+        *me.dim_guard() = DimId::Overworld;
         me.in_portal.set(false);
-        *me.pos.lock_unpoison() = (0.5, 65.0, 0.5, 0.0, 0.0, true);
+        *me.pos_guard() = (0.5, 65.0, 0.5, 0.0, 0.0, true);
         me.gm.set(1);
         _rules.set("playersNetherPortalCreativeDelay", 5);
         assert!(!tick_portal(&me, 2));
-        assert_eq!(*me.dim.lock_unpoison(), DimId::Overworld);
+        assert_eq!(*me.dim_guard(), DimId::Overworld);
         me.gm.set(0);
         me.in_portal.set(false);
     }
@@ -114,7 +114,7 @@
         ]);
         let reg = crate::block_registry::breg().unwrap();
         let (me, _peer) = loopback_client("w1endportal", 0x7403);
-        *me.dim.lock_unpoison() = DimId::End;
+        *me.dim_guard() = DimId::End;
         _rules.set("playersNetherPortalDefaultDelay", 0);
         // An operator-placed nether_portal in the End has no destination: the
         // trip must be a no-op, not the old `.expect` panic per tick.
@@ -123,7 +123,7 @@
         tick_portal(&me, 2);
         set_block_dim(DimId::End, 0, 65, 0, prev);
         assert_eq!(
-            *me.dim.lock_unpoison(),
+            *me.dim_guard(),
             DimId::End,
             "a Nether portal in the End must not switch dimensions"
         );
@@ -515,7 +515,7 @@
             crate::test_support::require_vanilla_data();
             let _guard = world_guard();
             let (me, _peer) = loopback_client("vanillaend2", 0x7a02);
-            *me.pos.lock_unpoison() = (10.5, 70.0, 20.5, 0.0, 0.0, true);
+            *me.pos_guard() = (10.5, 70.0, 20.5, 0.0, 0.0, true);
             let eid = spawn_eye_of_ender(&me, 1000.0, -1000.0);
             let (x0, z0, ttl0) = {
                 let ey = eyes().lock_unpoison();
@@ -598,7 +598,7 @@
             me.inv.lock_unpoison().insert(36, (993, 3, Vec::new()));
             assert!(!try_use_ender_eye(&me, 0, 9), "a pearl stack is not an eye use");
             me.inv.lock_unpoison().insert(36, (1006, 3, Vec::new()));
-            *me.dim.lock_unpoison() = DimId::Nether;
+            *me.dim_guard() = DimId::Nether;
             let eyes0 = eyes().lock_unpoison().len();
             assert!(try_use_ender_eye(&me, 0, 9), "the eye use is still handled");
             assert_eq!(eyes().lock_unpoison().len(), eyes0, "no eye spawns in the Nether");
@@ -607,7 +607,7 @@
                 Some(3),
                 "a dim-gated use keeps its item"
             );
-            *me.dim.lock_unpoison() = DimId::Overworld;
+            *me.dim_guard() = DimId::Overworld;
         }
 
         /// A main-island gateway exit lands ~1024 blocks out along the same ray;
@@ -618,8 +618,8 @@
             crate::test_support::require_vanilla_data();
             let _guard = world_guard();
             let (me, _peer) = loopback_client("vanillaend4", 0x7a04);
-            *me.dim.lock_unpoison() = DimId::End;
-            *me.fall_from.lock_unpoison() = 200.0;
+            *me.dim_guard() = DimId::End;
+            *me.fall_from_guard() = 200.0;
             let mut cells = DimCells::new();
             cells.set(DimId::End, 100, 60, 50, 12514);
             let (ex, ey, ez) = end_gateway_exit_pos((100, 60, 50));
@@ -646,13 +646,13 @@
             );
             assert_eq!(ey, 66.0, "the arrival stands on the pad");
             // The warp moves the player there with a clean fall meter.
-            let before = *me.pos.lock_unpoison();
-            *me.pos.lock_unpoison() = (100.5, 61.0, 50.5, before.3, before.4, before.5);
+            let before = *me.pos_guard();
+            *me.pos_guard() = (100.5, 61.0, 50.5, before.3, before.4, before.5);
             end_gateway_warp(&me, (100, 60, 50));
-            let p = *me.pos.lock_unpoison();
+            let p = *me.pos_guard();
             assert!((p.0 - ex).abs() < 1.0 && (p.2 - ez).abs() < 1.0);
             assert_eq!(
-                *me.fall_from.lock_unpoison(),
+                *me.fall_from_guard(),
                 p.1,
                 "fall_from resets at the exit: zero fall damage"
             );
@@ -682,14 +682,14 @@
             crate::test_support::require_vanilla_data();
             let _guard = world_guard();
             let (me, _peer) = loopback_client("vanillaend5", 0x7a05);
-            *me.dim.lock_unpoison() = DimId::End;
+            *me.dim_guard() = DimId::End;
             let mut cells = DimCells::new();
             cells.set(DimId::End, 50, 60, 30, 12514);
-            *me.pos.lock_unpoison() = (50.5, 60.0, 30.5, 0.0, 0.0, true);
+            *me.pos_guard() = (50.5, 60.0, 30.5, 0.0, 0.0, true);
             let now = 10_000u64;
             gateway_warps().remove(&me.eid);
             assert!(end_gateway_entry_check(&me, now), "standing inside warps");
-            let p = *me.pos.lock_unpoison();
+            let p = *me.pos_guard();
             let r = (p.0 * p.0 + p.2 * p.2).sqrt();
             assert!(r > 512.0, "the warp reached an outer island (r={r})");
             // Inside the cooldown the entry check refuses a second warp even
@@ -712,7 +712,7 @@
             crate::test_support::require_vanilla_data();
             let _guard = world_guard();
             let (me, _peer) = loopback_client("vanillaend6", 0x7a06);
-            *me.dim.lock_unpoison() = DimId::End;
+            *me.dim_guard() = DimId::End;
             let mut cells = DimCells::new();
             cells.set(DimId::End, 40, 60, 40, 12514);
             let boat_eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
@@ -738,7 +738,7 @@
                     .register_rider(me.eid, [40.5, 60.7, 40.5]);
                 live.registry.mount(boat_eid, me.eid).unwrap();
             }
-            *me.pos.lock_unpoison() = (40.5, 60.7, 40.5, 0.0, 0.0, true);
+            *me.pos_guard() = (40.5, 60.7, 40.5, 0.0, 0.0, true);
             let now = 20_000u64;
             gateway_warps().remove(&boat_eid);
             gateway_warps().remove(&me.eid);
@@ -746,7 +746,7 @@
             let bp = *boat.pos.lock_unpoison();
             let br = (bp.0 * bp.0 + bp.2 * bp.2).sqrt();
             assert!(br > 512.0, "the boat lands on an outer island (r={br})");
-            let pp = *me.pos.lock_unpoison();
+            let pp = *me.pos_guard();
             assert!(
                 (pp.0 - bp.0).abs() < 2.0 && (pp.2 - bp.2).abs() < 2.0,
                 "the rider lands re-seated on the boat"
@@ -849,10 +849,10 @@
             ]);
             _rules.set("playersNetherPortalDefaultDelay", 80);
             let (me, _peer) = loopback_client("vanillaendportin", 0x7a10);
-            *me.dim.lock_unpoison() = DimId::Nether;
-            *me.pos.lock_unpoison() =
+            *me.dim_guard() = DimId::Nether;
+            *me.pos_guard() =
                 (0.5, 65.0, 0.5, 0.0, 0.0, true);
-            *me.lastp.lock_unpoison() = (0.5, 65.0, 0.5);
+            *me.lastp_guard() = (0.5, 65.0, 0.5);
             let mut cells = DimCells::new();
             cells.set(DimId::Nether, 0, 65, 0, end_portal_state());
             // Register the platform region for restore: materialise_end_spawn
@@ -866,15 +866,15 @@
                 }
             }
             assert!(tick_portal(&me, 2), "a live end portal in the Nether warps");
-            assert_eq!(*me.dim.lock_unpoison(), DimId::End);
-            let p = *me.pos.lock_unpoison();
+            assert_eq!(*me.dim_guard(), DimId::End);
+            let p = *me.pos_guard();
             assert_eq!(
                 (p.0, p.1, p.2),
                 (100.5, 49.0, 0.5),
                 "platform arrival, got {p:?}"
             );
             assert_eq!(
-                *me.fall_from.lock_unpoison(),
+                *me.fall_from_guard(),
                 49.0,
                 "fall_from re-bases at the platform"
             );
@@ -898,29 +898,29 @@
             ]);
             _rules.set("playersNetherPortalDefaultDelay", 0);
             let (me, mut peer) = loopback_client("vanillaendportout", 0x7a11);
-            *me.dim.lock_unpoison() = DimId::End;
-            *me.pos.lock_unpoison() =
+            *me.dim_guard() = DimId::End;
+            *me.pos_guard() =
                 (5.5, 61.0, 5.5, 0.0, 0.0, true);
-            *me.lastp.lock_unpoison() = (5.5, 61.0, 5.5);
+            *me.lastp_guard() = (5.5, 61.0, 5.5);
             me.respawn.lock_unpoison().dim = DimId::Overworld;
             me.respawn.lock_unpoison().pt =
                 Some((10.5, 66.0, -20.5, 0.0));
-            *me.fall_from.lock_unpoison() = 300.0;
+            *me.fall_from_guard() = 300.0;
             let mut cells = DimCells::new();
             cells.set(DimId::End, 5, 61, 5, end_portal_state());
             assert!(tick_portal(&me, 2), "the exit portal warps");
             assert_eq!(
-                *me.dim.lock_unpoison(),
+                *me.dim_guard(),
                 DimId::Overworld
             );
-            let p = *me.pos.lock_unpoison();
+            let p = *me.pos_guard();
             assert_eq!(
                 (p.0, p.1, p.2),
                 (10.5, 66.0, -20.5),
                 "respawn arrival, got {p:?}"
             );
             assert_eq!(
-                *me.fall_from.lock_unpoison(),
+                *me.fall_from_guard(),
                 66.0,
                 "fall_from re-bases at the respawn y"
             );
@@ -931,10 +931,10 @@
             );
 
             // A second exit carries param 0.0 — no credits again.
-            *me.dim.lock_unpoison() = DimId::End;
-            *me.pos.lock_unpoison() =
+            *me.dim_guard() = DimId::End;
+            *me.pos_guard() =
                 (5.5, 61.0, 5.5, 0.0, 0.0, true);
-            *me.lastp.lock_unpoison() = (5.5, 61.0, 5.5);
+            *me.lastp_guard() = (5.5, 61.0, 5.5);
             me.in_portal.set(false);
             assert!(tick_portal(&me, 2), "the second exit warps");
             assert_eq!(
@@ -990,10 +990,10 @@
             me.inv
                 .lock_unpoison()
                 .insert(36, (fruit, 1, Vec::new()));
-            *me.dim.lock_unpoison() = DimId::End;
-            *me.pos.lock_unpoison() =
+            *me.dim_guard() = DimId::End;
+            *me.pos_guard() =
                 (100.5, 62.0, 0.5, 0.0, 0.0, true);
-            *me.fall_from.lock_unpoison() = 140.0;
+            *me.fall_from_guard() = 140.0;
             // A 17x17 end_stone island at y=60 under the player: every +-8
             // roll lands on it with feet at y=61.
             let mut cells = DimCells::new();
@@ -1009,15 +1009,15 @@
             chorus_cd()
                 .remove(&me.eid);
             air_use_item(&me, 0, 0, None, true);
-            let p = *me.pos.lock_unpoison();
+            let p = *me.pos_guard();
             assert_eq!(p.1, 61.0, "the roll stands on the island, got {p:?}");
             assert!(
                 (p.0 - 100.5).abs() <= 8.5 && (p.2 - 0.5).abs() <= 8.5,
                 "the hop stays inside +-8 blocks, got {p:?}"
             );
-            assert_eq!(*me.dim.lock_unpoison(), DimId::End);
+            assert_eq!(*me.dim_guard(), DimId::End);
             assert_eq!(
-                *me.fall_from.lock_unpoison(),
+                *me.fall_from_guard(),
                 61.0,
                 "fall_from re-bases at the landing"
             );
@@ -1034,9 +1034,9 @@
             me.inv
                 .lock_unpoison()
                 .insert(36, (fruit, 1, Vec::new()));
-            let before = *me.pos.lock_unpoison();
+            let before = *me.pos_guard();
             air_use_item(&me, 0, 0, None, true);
-            let after = *me.pos.lock_unpoison();
+            let after = *me.pos_guard();
             assert_eq!(
                 (before.0, before.1, before.2),
                 (after.0, after.1, after.2),
@@ -1520,10 +1520,10 @@
             saved_players()
                 .lock_unpoison()
                 .insert(me.uuid, snapshot);
-            *me.dim.lock_unpoison() = DimId::End;
-            *me.pos.lock_unpoison() =
+            *me.dim_guard() = DimId::End;
+            *me.pos_guard() =
                 (5.5, 61.0, 5.5, 0.0, 0.0, true);
-            *me.lastp.lock_unpoison() = (5.5, 61.0, 5.5);
+            *me.lastp_guard() = (5.5, 61.0, 5.5);
             me.respawn.lock_unpoison().dim = DimId::Nether;
             me.respawn.lock_unpoison().pt =
                 Some((f64::from(x) + 0.5, f64::from(y), f64::from(z) - 0.5, 0.0));

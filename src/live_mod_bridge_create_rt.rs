@@ -1363,7 +1363,7 @@ fn live_create_tick() {
     let generation = TICK_IDX.load(Ordering::Relaxed);
     let frames = create_adapter::neoforge_wire::encode_kinetic_batches(&tags, generation);
     for client in client_snapshot() {
-        let dim = (*client.dim.lock_unpoison()).raw() as i32;
+        let dim = (*client.dim_guard()).raw() as i32;
         let mut socket = client.sock.lock_unpoison();
         live_create_send_kinetic_frames(&mut socket, &frames, Some(dim));
     }
@@ -1397,7 +1397,7 @@ fn live_create_sync_on_join(s: &mut TcpStream) {
                 .peer_addr()
                 .ok()?;
             (addr == peer)
-                .then(|| (*client.dim.lock_unpoison()).raw() as i32)
+                .then(|| (*client.dim_guard()).raw() as i32)
         })
     });
     live_create_send_kinetic_frames(s, &frames, client_dim);

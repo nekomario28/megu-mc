@@ -2545,7 +2545,7 @@ fn ride_mount(target: &ExecuteEntity, vehicle: &ExecuteEntity) -> String {
     let off = kind.seat_offset(seat);
     match target {
         ExecuteEntity::Player(player) => {
-            let mut p = player.pos.lock_unpoison();
+            let mut p = player.pos_guard();
             *p = (
                 vpos[0] + off[0],
                 vpos[1] + off[1],
@@ -4496,7 +4496,7 @@ fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) 
             if let Some([x, y, z]) = data_nbt_vec3(value) {
                 match entity {
                     ExecuteEntity::Player(player) => {
-                        let mut pos = player.pos.lock_unpoison();
+                        let mut pos = player.pos_guard();
                         (pos.0, pos.1, pos.2) = (x, y, z);
                     }
                     ExecuteEntity::Mob(mob) => {
@@ -4518,7 +4518,7 @@ fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) 
                 if let [yaw, pitch, ..] = angles.as_slice() {
                     match entity {
                         ExecuteEntity::Player(player) => {
-                            let mut pos = player.pos.lock_unpoison();
+                            let mut pos = player.pos_guard();
                             (pos.3, pos.4) = (*yaw, *pitch);
                         }
                         ExecuteEntity::Mob(mob) => {
@@ -10689,7 +10689,7 @@ mod p3_parity_tests {
         let (mut client, receiver) = crate::effect_tests::client_pair();
         client.eid = eid;
         client.name = name.into();
-        *client.pos.lock_unpoison() = (x, y, z, 0.0, 0.0, true);
+        *client.pos_guard() = (x, y, z, 0.0, 0.0, true);
         receiver
             .set_read_timeout(Some(std::time::Duration::from_millis(300)))
             .unwrap();
@@ -11292,7 +11292,7 @@ mod p5d_parity_tests {
         assert_eq!(player.respawn.lock_unpoison().pt, Some((5.0, 65.0, 15.0, -90.0)));
         // executor spawnpoint without pos uses the live position and yaw 0.
         ops_registry().lock_unpoison().set("p5d_spawn", 4, false);
-        *player.pos.lock_unpoison() = (7.5, 64.0, -3.5, 0.0, 0.0, true);
+        *player.pos_guard() = (7.5, 64.0, -3.5, 0.0, 0.0, true);
         let player_ctx = p5d_ctx(Some(player.clone()));
         assert_eq!(
             p5d_run(&player_ctx, "/spawnpoint"),
@@ -11589,7 +11589,7 @@ mod p5d_parity_tests {
             "{reply}"
         );
         {
-            let (pa, pb) = (*a.pos.lock_unpoison(), *b.pos.lock_unpoison());
+            let (pa, pb) = (*a.pos_guard(), *b.pos_guard());
             assert_eq!((pa.0, pa.1, pa.2), (pb.0, pb.1, pb.2), "teammates share a pile");
             assert_eq!(pa.1, 241.0, "feet y sits on the floor");
         }
@@ -11649,7 +11649,7 @@ mod p6d_parity_tests {
         let (mut client, receiver) = crate::effect_tests::client_pair();
         client.eid = eid;
         client.name = name.into();
-        *client.pos.lock_unpoison() = (x, y, z, 0.0, 0.0, true);
+        *client.pos_guard() = (x, y, z, 0.0, 0.0, true);
         receiver
             .set_read_timeout(Some(std::time::Duration::from_millis(300)))
             .unwrap();
@@ -12237,7 +12237,7 @@ mod p8c_parity_tests {
         let (mut client, receiver) = crate::effect_tests::client_pair();
         client.eid = eid;
         client.name = name.into();
-        *client.pos.lock_unpoison() = (x, y, z, 0.0, 0.0, true);
+        *client.pos_guard() = (x, y, z, 0.0, 0.0, true);
         receiver
             .set_read_timeout(Some(std::time::Duration::from_millis(300)))
             .unwrap();
@@ -15233,7 +15233,7 @@ mod damage_type_tests {
         let (mut client, receiver) = crate::effect_tests::client_pair();
         client.eid = eid;
         client.name = name.into();
-        *client.pos.lock_unpoison() =
+        *client.pos_guard() =
             (0.5, 16.0, 0.5, 0.0, 0.0, true);
         receiver
             .set_read_timeout(Some(std::time::Duration::from_millis(300)))

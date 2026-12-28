@@ -527,7 +527,7 @@ fn lod_v1_request(client: &Client, payload: &[u8]) {
     }
     let cx = i32::from_le_bytes(payload[5..9].try_into().expect("request cx"));
     let cz = i32::from_le_bytes(payload[9..13].try_into().expect("request cz"));
-    let (px, _, pz, ..) = *client.pos.lock_unpoison();
+    let (px, _, pz, ..) = *client.pos_guard();
     let near = (i64::from(cx) - i64::from(px.floor() as i32 >> 4))
         .abs()
         .max((i64::from(cz) - i64::from(pz.floor() as i32 >> 4)).abs());
@@ -540,7 +540,7 @@ fn lod_v1_request(client: &Client, payload: &[u8]) {
     if !lod_v1_rate_take(client.eid, now) {
         return;
     }
-    let dim = *client.dim.lock_unpoison();
+    let dim = *client.dim_guard();
     let key = (dim, cx, cz, resolution);
     let epoch = chunk_version_dim(dim, cx, cz);
     let frame = match lod_v1_cached(key, epoch) {

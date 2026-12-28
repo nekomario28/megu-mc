@@ -1054,8 +1054,8 @@ pub(super) fn apply_effect_death_at(
 }
 
 fn apply_effect_death(c: &Client, summary: &EffectRuntimeSummary) {
-    let (x, y, z, ..) = *c.pos.lock_unpoison();
-    let dim = *c.dim.lock_unpoison();
+    let (x, y, z, ..) = *c.pos_guard();
+    let dim = *c.dim_guard();
     apply_effect_death_at(c.eid, dim, [x, y, z], summary);
 }
 
@@ -1064,8 +1064,8 @@ fn spawn_infested_silverfish(c: &Client, count: u8) {
     if count == 0 {
         return;
     }
-    let (x, y, z, ..) = *c.pos.lock_unpoison();
-    let dim = *c.dim.lock_unpoison();
+    let (x, y, z, ..) = *c.pos_guard();
+    let dim = *c.dim_guard();
     let seed = effect_fx_seed(c.eid);
     for i in 0..count {
         let jx = ((seed >> (u64::from(i) * 11)) % 40) as f64 / 40.0 - 0.5;
@@ -1135,8 +1135,8 @@ fn apply_effect_runtime(c: &Client, summary: &EffectRuntimeSummary) {
     // carry: tracking the live height keeps `fall_from` at the point a landing
     // after expiry is measured from.
     if summary.negates_fall_damage || summary.levitation_velocity != 0.0 {
-        let (_, y, ..) = *c.pos.lock_unpoison();
-        *c.fall_from.lock_unpoison() = y;
+        let (_, y, ..) = *c.pos_guard();
+        *c.fall_from_guard() = y;
     }
     if hurt_edge {
         let count = infested_on_hurt_silverfish_count(
@@ -1486,7 +1486,7 @@ pub(super) fn tick_effects(c: &Client) {
                         let _ = send_packet(&mut c.sock.lock_unpoison(), 0x1f, st_pkt.clone());
                         broadcast_seen(c.eid, |_c| (0x1f, st_pkt.clone()));
                         let (px, py, pz, ..) = {
-                            let p = c.pos.lock_unpoison();
+                            let p = c.pos_guard();
                             *p
                         };
                         let snd =
@@ -2124,7 +2124,7 @@ let (client, _receiver) = crate::effect_tests::client_pair();
         effect_runtime_states()
             .lock_unpoison()
             .clear();
-        *client.pos.lock_unpoison() =
+        *client.pos_guard() =
             (47_000.5, 200.0, 47_000.5, 0.0, 0.0, false);
         // First tick alive latches `dead=false`; the second observes the edge.
         client
@@ -2199,33 +2199,33 @@ let (client, _receiver) = crate::effect_tests::client_pair();
         effect_runtime_states()
             .lock_unpoison()
             .clear();
-        *client.pos.lock_unpoison() =
+        *client.pos_guard() =
             (0.0, 64.0, 0.0, 0.0, 0.0, false);
-        *client.fall_from.lock_unpoison() = 120.0;
+        *client.fall_from_guard() = 120.0;
         client
             .effs
             .lock_unpoison()
             .push(Eff { id: 27, amp: 0, left: 600 });
         tick_effects(&client);
         assert_eq!(
-            *client.fall_from.lock_unpoison(),
+            *client.fall_from_guard(),
             64.0,
             "slow falling keeps fall distance at the live height"
         );
         *client.effs.lock_unpoison() =
             vec![Eff { id: 24, amp: 0, left: 600 }];
-        *client.fall_from.lock_unpoison() = 120.0;
+        *client.fall_from_guard() = 120.0;
         tick_effects(&client);
         assert_eq!(
-            *client.fall_from.lock_unpoison(),
+            *client.fall_from_guard(),
             64.0,
             "levitation re-arms the fall base while rising"
         );
         *client.effs.lock_unpoison() = vec![Eff { id: 1, amp: 0, left: 600 }];
-        *client.fall_from.lock_unpoison() = 120.0;
+        *client.fall_from_guard() = 120.0;
         tick_effects(&client);
         assert_eq!(
-            *client.fall_from.lock_unpoison(),
+            *client.fall_from_guard(),
             120.0,
             "unrelated effects leave fall_from alone"
         );
@@ -2236,7 +2236,7 @@ let (client, _receiver) = crate::effect_tests::client_pair();
                 // Mutates shared entity registries; the guard keeps concurrent tests out.
         let _guard = crate::world_guard();
 let (client, _receiver) = crate::effect_tests::client_pair();
-        *client.pos.lock_unpoison() =
+        *client.pos_guard() =
             (48_000.5, 210.0, 48_000.5, 0.0, 0.0, false);
         let before: HashSet<i32> = mobs()
             .lock_unpoison()

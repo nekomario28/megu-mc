@@ -322,7 +322,7 @@ fn c2s_movement_position_handlers_update_player_pos() {
     let mut cx = st.context(&me);
     let control = play_c2s_player_movement(&mut cx, 0x1A, &body);
     assert!(matches!(control, PlayPacketControl::Handled));
-    let pos = *me.pos.lock_unpoison();
+    let pos = *me.pos_guard();
     assert_eq!(pos.0, 1.5);
     assert_eq!(pos.1, 64.0);
     assert_eq!(pos.2, -2.5);
@@ -333,7 +333,7 @@ fn c2s_movement_position_handlers_update_player_pos() {
     let mut cx = st.context(&me);
     let control = play_c2s_player_movement(&mut cx, 0x1B, &body);
     assert!(matches!(control, PlayPacketControl::Handled));
-    let pos = *me.pos.lock_unpoison();
+    let pos = *me.pos_guard();
     assert_eq!((pos.0, pos.1, pos.2), (2.5, 65.0, -1.5));
     assert_eq!((pos.3, pos.4), (90.0, -45.0));
     assert!(!pos.5);
@@ -343,7 +343,7 @@ fn c2s_movement_position_handlers_update_player_pos() {
     let mut cx = st.context(&me);
     let control = play_c2s_player_rotation(&mut cx, &body);
     assert!(matches!(control, PlayPacketControl::Handled));
-    let pos = *me.pos.lock_unpoison();
+    let pos = *me.pos_guard();
     assert_eq!((pos.3, pos.4, pos.5), (10.0, 20.0, true));
 
     let (_, body) = cwire::encode_move_player_status_only(false);
@@ -351,7 +351,7 @@ fn c2s_movement_position_handlers_update_player_pos() {
     let mut cx = st.context(&me);
     let control = play_c2s_player_flying(&mut cx, &body);
     assert!(matches!(control, PlayPacketControl::Handled));
-    let pos = *me.pos.lock_unpoison();
+    let pos = *me.pos_guard();
     assert!(!pos.5);
 }
 

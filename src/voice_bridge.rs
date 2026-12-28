@@ -330,8 +330,8 @@ fn voice_bridge_tick() {
     let players: Vec<VoicePlayerPose> = client_snapshot()
         .iter()
         .map(|client| {
-            let dim = *client.dim.lock_unpoison();
-            let pos = *client.pos.lock_unpoison();
+            let dim = *client.dim_guard();
+            let pos = *client.pos_guard();
             (client.uuid, dim, (pos.0, pos.1, pos.2))
         })
         .collect();

@@ -25,7 +25,7 @@ fn execute_pipeline_forks_and_carries_each_entity_position_and_rotation() {
         let (mut player, peer) = crate::effect_tests::client_pair();
         player.name = name.into();
         player.eid += index as i32;
-        *player.pos.lock_unpoison() = (x, 80.0, 30.5, yaw, 0.0, true);
+        *player.pos_guard() = (x, 80.0, 30.5, yaw, 0.0, true);
         crate::clients()
             .lock_unpoison()
             .push(std::sync::Arc::new(player));

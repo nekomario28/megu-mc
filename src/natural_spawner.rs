@@ -1435,7 +1435,7 @@ fn natural_spawn_light_sources_into(
     for client in clients {
         // Chunk streaming takes these locks in this order.
         let sources = client.gen_sources_guard();
-        if *client.dim.lock_unpoison() != dim {
+        if *client.dim_guard() != dim {
             continue;
         }
         for dx in -1..=1 {
@@ -2023,12 +2023,11 @@ fn spawn_nightly_hostile_scratch_bounded(
         if client.is_spectator() {
             return None;
         }
-        let client_dim = client.dim.lock_unpoison();
-        if *client_dim != dim {
+        let t = *client.transform.lock_unpoison();
+        if t.dim != dim {
             return None;
         }
-        let (x, y, z, ..) = *client.pos.lock_unpoison();
-        Some((x, y, z))
+        Some((t.pos.0, t.pos.1, t.pos.2))
     }));
     if players.is_empty() {
         return;
@@ -2262,10 +2261,10 @@ fn spawn_natural_category_scratch_bounded(
     let player_rows: Vec<(u64, [f64; 3])> = clients
         .iter()
         .filter_map(|client| {
-            if client.is_spectator() || *client.dim.lock_unpoison() != dim {
+            if client.is_spectator() || *client.dim_guard() != dim {
                 return None;
             }
-            let (x, y, z, ..) = *client.pos.lock_unpoison();
+            let (x, y, z, ..) = *client.pos_guard();
             Some((client.eid as u64, [x, y, z]))
         })
         .collect();
@@ -5922,7 +5921,7 @@ fn spawn_nether_natural_dim_scratch(tick: u64, dim: DimId, scratch: &mut SpawnTi
     loaded.clear();
     for client in &clients {
         let held = client.chunks_guard();
-        if *client.dim.lock_unpoison() == dim {
+        if *client.dim_guard() == dim {
             loaded.extend(held.iter().copied());
         }
     }

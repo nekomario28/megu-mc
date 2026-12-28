@@ -4062,7 +4062,7 @@ fn log_admin_command(player: &str, input: &str) {
 // evaluator share one parser (`SelectorSpec::parse`) and one candidate scan.
 fn resolve_selector(sel: &str, ctx: Option<&Arc<Client>>) -> Vec<String> {
     let (x, y, z) = ctx.map(|c| {
-        let p = *c.pos.lock_unpoison();
+        let p = *c.pos_guard();
         (p.0, p.1, p.2)
     }).unwrap_or((0.5, 16.0, 0.5));
     resolve_selector_in(&CmdCtx { me: ctx.cloned(), x, y, z }, sel)
@@ -4123,7 +4123,7 @@ fn spawn_yaw(token: Option<&str>, source: Option<&Arc<Client>>) -> Option<f32> {
         return Some(0.0);
     };
     let angle = if let Some(relative) = token.strip_prefix('~') {
-        let yaw = source.map_or(0.0, |player| player.pos.lock_unpoison().3);
+        let yaw = source.map_or(0.0, |player| player.pos_guard().3);
         yaw + if relative.is_empty() {
             0.0
         } else {
@@ -4828,7 +4828,7 @@ fn scoreboard_holders(holder: &str, source: Option<&Arc<Client>>) -> Vec<String>
     }
     if holder.starts_with('@') {
         let (x, y, z) = source.map_or((0.0, 0.0, 0.0), |c| {
-            let p = c.pos.lock_unpoison();
+            let p = c.pos_guard();
             (p.0, p.1, p.2)
         });
         let ctx = CmdCtx {
@@ -6412,8 +6412,8 @@ impl AdvPlayerFacts {
         else {
             return Self::default();
         };
-        let dim = *client.dim.lock_unpoison();
-        let (x, y, z, ..) = *client.pos.lock_unpoison();
+        let dim = *client.dim_guard();
+        let (x, y, z, ..) = *client.pos_guard();
         let mut items: HashMap<i64, i32> = HashMap::new();
         for stack in client
             .inv
@@ -8052,7 +8052,7 @@ fn clear_scheduled_functions(scheduled: &mut Vec<(String, u64)>, function: Optio
 fn run_command(me: Option<&Arc<Client>>, msg: &str, s: &mut Option<&Client>) {
     let ctx = match me {
         Some(c) => {
-            let p = *c.pos.lock_unpoison();
+            let p = *c.pos_guard();
             CmdCtx {
                 me: Some(c.clone()),
                 x: p.0,
@@ -10517,7 +10517,7 @@ fn spreadplayers_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) 
         for eid in resolve_selector(token, me) {
             if let Ok(pid) = eid.parse::<i32>() {
                 if let Some(c) = cls.iter().find(|c| c.eid == pid) {
-                    if *c.dim.lock_unpoison() == dim {
+                    if *c.dim_guard() == dim {
                         targets.push(SpreadTarget::Player(c.clone()));
                     }
                 }
@@ -10656,11 +10656,11 @@ fn spreadplayers_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) 
         for &mi in &pile.members {
             match &targets[mi] {
                 SpreadTarget::Player(c) => {
-                    if *c.dim.lock_unpoison() != dim {
+                    if *c.dim_guard() != dim {
                         continue;
                     }
                     let (yaw, pitch) = {
-                        let p = c.pos.lock_unpoison();
+                        let p = c.pos_guard();
                         (p.3, p.4)
                     };
                     teleport_in_dimension(c, &mut c.sock.lock_unpoison(), (px, y, pz, yaw, pitch));
@@ -10976,10 +10976,10 @@ fn particle_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> St
     let range2 = range * range;
     let cls = client_snapshot();
     let in_range = |c: &Arc<Client>| {
-        if *c.dim.lock_unpoison() != dim {
+        if *c.dim_guard() != dim {
             return false;
         }
-        let p = *c.pos.lock_unpoison();
+        let p = *c.pos_guard();
         let ddx = p.0 - px;
         let ddy = p.1 - py;
         let ddz = p.2 - pz;
@@ -11146,7 +11146,7 @@ fn playsound_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> S
     let audible = 16.0 * volume;
     let mut sent = 0usize;
     for c in &targets {
-        let p = *c.pos.lock_unpoison();
+        let p = *c.pos_guard();
         let (dx, dy, dz) = (p.0 - px, p.1 - py, p.2 - pz);
         let dist = (dx * dx + dy * dy + dz * dz).sqrt();
         let (sx, sy, sz, vol) = if volume > 0.0 && dist <= audible {
@@ -11202,7 +11202,7 @@ impl TpMover {
     fn position(&self) -> (f64, f64, f64, f32, f32) {
         match self {
             Self::Player(client) => {
-                let p = client.pos.lock_unpoison();
+                let p = client.pos_guard();
                 (p.0, p.1, p.2, p.3, p.4)
             }
             Self::Mob(mob) => *mob.pos.lock_unpoison(),
@@ -11216,7 +11216,7 @@ impl TpMover {
     fn teleport(&self, dim: DimId, x: f64, y: f64, z: f64, yaw: f32, pitch: f32) -> bool {
         match self {
             Self::Player(client) => {
-                if *client.dim.lock_unpoison() != dim {
+                if *client.dim_guard() != dim {
                     // A cross-dimension /tp is a real respawn, not a coordinate
                     // patch: the client needs 0x47 and a whole new window.
                     let view = client.view.get();
@@ -12487,7 +12487,7 @@ fn run_aero_command(ctx: &CmdCtx, args: &[&str]) -> String {
                 let dim = ctx
                     .me
                     .as_ref()
-                    .map(|client| *client.dim.lock_unpoison())
+                    .map(|client| *client.dim_guard())
                     .unwrap_or(DimId::Overworld);
                 match live_place_nbt_schematic(dim.raw(), (x, y, z), &bytes) {
                     Ok(report) => format!(
@@ -12548,7 +12548,7 @@ fn run_aero_command(ctx: &CmdCtx, args: &[&str]) -> String {
             let dim = ctx
                 .me
                 .as_ref()
-                .map(|client| *client.dim.lock_unpoison())
+                .map(|client| *client.dim_guard())
                 .unwrap_or(DimId::Overworld);
             #[cfg(feature = "mod-suite")]
             {
@@ -12581,7 +12581,7 @@ fn run_aero_command(ctx: &CmdCtx, args: &[&str]) -> String {
             let dim = ctx
                 .me
                 .as_ref()
-                .map(|client| *client.dim.lock_unpoison())
+                .map(|client| *client.dim_guard())
                 .unwrap_or(DimId::Overworld);
             let mut blocks = Vec::new();
             for bx in (x - radius)..=(x + radius) {
@@ -13427,7 +13427,7 @@ fn run_world_command(ctx: &CmdCtx, args: &[&str]) -> String {
             let id: Option<String> = match args.get(1) {
                 Some(name) => Some(name.to_string()),
                 None => ctx.me.as_ref().and_then(|client| {
-                    let dim = *client.dim.lock_unpoison();
+                    let dim = *client.dim_guard();
                     let managed = managed_worlds().lock_unpoison();
                     let found = managed
                         .iter()
@@ -13767,7 +13767,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                             coord(xyz[2], ctx.z).floor(),
                         )
                     } else {
-                        let p = c.pos.lock_unpoison();
+                        let p = c.pos_guard();
                         (p.0.floor(), p.1.floor(), p.2.floor())
                     };
                     c.respawn.lock_unpoison().pt = Some((x, y, z, yaw));
@@ -13844,7 +13844,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
             *WORLD_SPAWN.lock_unpoison() = spawn;
             fanout_in(
                 &client_snapshot(),
-                |player| *player.dim.lock_unpoison() == DimId::Overworld,
+                |player| *player.dim_guard() == DimId::Overworld,
                 |_| (0x56, spawn_position_packet(spawn)),
             );
             command_feedback_translate(
@@ -14868,7 +14868,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     let cnt = args.iter().rev().find_map(|a| a.parse::<u32>().ok()).unwrap_or(1);
                     gave_names.push(c.name.clone());
                     let max_stack = item_stack_max(item, &comps).clamp(1, i64::from(u8::MAX)) as u8;
-                    let dim = *c.dim.lock_unpoison();
+                    let dim = *c.dim_guard();
                     let selected = held_player_menu_slot(c.held.get());
                     let before = c.inv.lock_unpoison().clone();
                     let mut remaining = cnt;
@@ -14888,7 +14888,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     let after = c.inv.lock_unpoison().clone();
                     sync_inventory_changes(c, &before, &after);
                     if !overflow.is_empty() {
-                        let (px, py, pz, ..) = *c.pos.lock_unpoison();
+                        let (px, py, pz, ..) = *c.pos_guard();
                         for st in overflow {
                             drop_spawn_in_dim(
                                 dim,
@@ -16735,7 +16735,7 @@ fn run_damage_command_v26(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>)
         let cls = client_snapshot();
         for t in &targets {
             if let Some(c) = cls.iter().find(|c| c.eid.to_string() == *t) {
-                let (px, _, pz, ..) = *c.pos.lock_unpoison();
+                let (px, _, pz, ..) = *c.pos_guard();
                 let dx = px - origin_x;
                 let dz = pz - origin_z;
                 let dist = (dx * dx + dz * dz).sqrt().max(1e-4);
@@ -17652,7 +17652,7 @@ mod p5f_parity_tests {
         let (mut client, receiver) = crate::effect_tests::client_pair();
         client.eid = eid;
         client.name = name.into();
-        *client.pos.lock_unpoison() = (x, y, z, 0.0, 0.0, true);
+        *client.pos_guard() = (x, y, z, 0.0, 0.0, true);
         (Arc::new(client), receiver)
     }
 
@@ -17962,28 +17962,28 @@ mod p5f_parity_tests {
         // coords + explicit rotation — vanilla `Vec3Argument` centers integer
         // X/Z tokens on the block (+0.5); Y keeps its exact value.
         assert_eq!(p5f_run(&ctx, "/tp p5f-a 10 64 -20 90 -45"), "Teleported 1 target(s)");
-        let p = *a.pos.lock_unpoison();
+        let p = *a.pos_guard();
         assert_eq!((p.0, p.1, p.2), (10.5, 64.0, -19.5));
         assert_eq!((p.3, p.4), (90.0, -45.0));
         // no rotation keeps the current one
         assert_eq!(p5f_run(&ctx, "/tp p5f-a 1 65 2"), "Teleported 1 target(s)");
-        let p = *a.pos.lock_unpoison();
+        let p = *a.pos_guard();
         assert_eq!((p.0, p.1, p.2), (1.5, 65.0, 2.5));
         assert_eq!((p.3, p.4), (90.0, -45.0));
         // relative rotation ~ wraps like vanilla
         assert_eq!(p5f_run(&ctx, "/tp p5f-a 1 65 2 ~90 ~"), "Teleported 1 target(s)");
-        let p = *a.pos.lock_unpoison();
+        let p = *a.pos_guard();
         assert_eq!((p.3, p.4), (-180.0, -45.0));
 
         // facing a point: aimed from the subject's feet at the new position
         assert_eq!(p5f_run(&ctx, "/tp p5f-a 0 64 0 facing 0 64 10"), "Teleported 1 target(s)");
-        let p = *a.pos.lock_unpoison();
+        let p = *a.pos_guard();
         assert_eq!((p.3, p.4), (0.0, 0.0));
         assert_eq!(p5f_run(&ctx, "/tp p5f-a 0 64 0 facing 10 64 0"), "Teleported 1 target(s)");
-        let p = *a.pos.lock_unpoison();
+        let p = *a.pos_guard();
         assert_eq!((p.3, p.4), (-90.0, 0.0));
         assert_eq!(p5f_run(&ctx, "/tp p5f-a 0 64 0 facing 0 60 0"), "Teleported 1 target(s)");
-        let p = *a.pos.lock_unpoison();
+        let p = *a.pos_guard();
         assert_eq!((p.3, p.4), (0.0, 90.0));
 
         // facing entity feet vs eyes: the eyes anchor adds the eye height.
@@ -17992,25 +17992,25 @@ mod p5f_parity_tests {
         let (expect_yaw, expect_pitch) =
             tp_look_angles([0.5, 64.0, 0.5], [bx, by, bz]);
         assert_eq!(p5f_run(&ctx, "/tp p5f-a 0 64 0 facing entity p5f-b feet"), "Teleported 1 target(s)");
-        let p = *a.pos.lock_unpoison();
+        let p = *a.pos_guard();
         assert_eq!((p.3, p.4), (expect_yaw, expect_pitch));
         let (expect_yaw, expect_pitch) =
             tp_look_angles([0.5, 64.0, 0.5], [bx, by + 1.62, bz]);
         assert_eq!(p5f_run(&ctx, "/tp p5f-a 0 64 0 facing entity p5f-b eyes"), "Teleported 1 target(s)");
-        let p = *a.pos.lock_unpoison();
+        let p = *a.pos_guard();
         assert_eq!((p.3, p.4), (expect_yaw, expect_pitch));
 
         // entity destination adopts the destination's position AND rotation
-        *b.pos.lock_unpoison() = (5.0, 65.0, 7.0, 45.0, -30.0, true);
+        *b.pos_guard() = (5.0, 65.0, 7.0, 45.0, -30.0, true);
         assert_eq!(p5f_run(&ctx, "/tp p5f-a p5f-b"), "Teleported 1 target(s)");
-        let p = *a.pos.lock_unpoison();
+        let p = *a.pos_guard();
         assert_eq!((p.0, p.1, p.2, p.3, p.4), (5.0, 65.0, 7.0, 45.0, -30.0));
         // selector subjects and selector destination
         assert_eq!(
             p5f_run(&ctx, "/tp @a[name=p5f-a] @a[name=p5f-b]"),
             "Teleported 1 target(s)"
         );
-        let p = *a.pos.lock_unpoison();
+        let p = *a.pos_guard();
         assert_eq!((p.0, p.1, p.2), (5.0, 65.0, 7.0));
 
         // mobs move and broadcast the entity-teleport packet path
@@ -19908,7 +19908,7 @@ mod issue225_parity_tests {
         let _guard = crate::world_guard();
         let ctx = c225_ctx(None);
         let (viewer, mut rx) = c225_client(7211, "c225-pv");
-        *viewer.pos.lock_unpoison() = (40.5, 16.0, 0.5, 0.0, 0.0, true);
+        *viewer.pos_guard() = (40.5, 16.0, 0.5, 0.0, 0.0, true);
         clients()
             .lock_unpoison()
             .push(viewer.clone());
@@ -19937,7 +19937,7 @@ mod issue225_parity_tests {
         let _guard = crate::world_guard();
         let ctx = c225_ctx(None);
         let (client, mut rx) = c225_client(7212, "c225-snd");
-        *client.pos.lock_unpoison() = (0.5, 16.0, 0.5, 0.0, 0.0, true);
+        *client.pos_guard() = (0.5, 16.0, 0.5, 0.0, 0.0, true);
         clients()
             .lock_unpoison()
             .push(client.clone());
@@ -19977,7 +19977,7 @@ mod issue225_parity_tests {
         let _guard = crate::world_guard();
         let ctx = c225_ctx(None);
         let (client, mut rx) = c225_client(7213, "c225-nc2");
-        *client.pos.lock_unpoison() = (0.5, 16.0, 0.5, 0.0, 0.0, true);
+        *client.pos_guard() = (0.5, 16.0, 0.5, 0.0, 0.0, true);
         clients()
             .lock_unpoison()
             .push(client.clone());
@@ -20407,7 +20407,7 @@ mod admin_wire_tests {
         // Vanilla `GameType.CREATIVE.getId()`.
         assert_eq!(me.gm.get(), 1);
         assert_eq!(
-            *me.dim.lock_unpoison(),
+            *me.dim_guard(),
             DimId::parse_dimension_id("megu:aw_gm_world").expect("registered")
         );
 
@@ -20894,14 +20894,14 @@ mod audit1_advancement_tests {
                 .find(|client| client.name == pname)
                 .cloned();
             let Some(client) = client else { return };
-            *client.dim.lock_unpoison() = DimId::Nether;
+            *client.dim_guard() = DimId::Nether;
             adv_event(pname, "changed_dimension", None);
             assert!(granted(nether, pname), "to: the_nether grants nether/root");
             assert!(
                 !granted(end, pname),
                 "the end root requires `to: the_end`, not any dimension change"
             );
-            *client.dim.lock_unpoison() = DimId::End;
+            *client.dim_guard() = DimId::End;
             adv_event(pname, "changed_dimension", None);
             assert!(granted(end, pname), "to: the_end grants end/root");
             cleanup(nether, pname);

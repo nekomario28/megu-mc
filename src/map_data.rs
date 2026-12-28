@@ -592,10 +592,10 @@ pub(crate) fn map_inventory_tick(c: &Client) {
         )
     };
     let (px, _, pz, ..) = {
-        let p = c.pos.lock_unpoison();
+        let p = c.pos_guard();
         *p
     };
-    let dim = *c.dim.lock_unpoison();
+    let dim = *c.dim_guard();
     if map_stack_id(&main).is_some() {
         map_tick_map(c, reg, facts, &main, true, dim, (px, pz));
     }

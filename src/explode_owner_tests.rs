@@ -389,11 +389,11 @@ use super::*;
         let origin = [f64::from(at.0) + 0.5, f64::from(at.1) + 0.5, f64::from(at.2) + 0.5];
         let (mut client, mut peer) = crate::effect_tests::client_pair();
         client.eid = 980_001;
-        *client.pos.lock_unpoison() = (origin[0] + 5.0, origin[1], origin[2], 0.0, 0.0, true);
-        *client.dim.lock_unpoison() = dim;
+        *client.pos_guard() = (origin[0] + 5.0, origin[1], origin[2], 0.0, 0.0, true);
+        *client.dim_guard() = dim;
         let client = Arc::new(client);
         clients().lock_unpoison().push(Arc::clone(&client));
-        let (px, py, pz, ..) = *client.pos.lock_unpoison();
+        let (px, py, pz, ..) = *client.pos_guard();
         let eye_y = client_eye_y(&client, dim, px, py, pz);
         let expected = explosion_knockback_impulse(
             [px - origin[0], eye_y - origin[1], pz - origin[2]],

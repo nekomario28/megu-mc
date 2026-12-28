@@ -790,7 +790,7 @@ fn ac_capture(me: &Client, (x, y, z): (f64, f64, f64)) -> AcMoverState {
     };
     s.gliding = me.fall_fly.get();
     s.game_mode = me.gm.get();
-    let dim = *me.dim.lock_unpoison();
+    let dim = *me.dim_guard();
     let (bx, bz) = (x.floor() as i32, z.floor() as i32);
     let mut in_water = false;
     let mut on_soul_block = false;
@@ -1204,10 +1204,9 @@ fn ac_grant_grace(eid: i32, for_time: Duration) {
 fn ac_note_explosion(dim: DimId, pos: [f64; 3], power: f64) {
     let targets: Vec<(i32, (f64, f64, f64))> = client_snapshot()
         .iter()
-        .filter(|c| *c.dim.lock_unpoison() == dim)
-        .map(|c| {
-            let (x, y, z, ..) = *c.pos.lock_unpoison();
-            (c.eid, (x, y, z))
+        .filter_map(|c| {
+            let t = *c.transform.lock_unpoison();
+            (t.dim == dim).then_some((c.eid, (t.pos.0, t.pos.1, t.pos.2)))
         })
         .collect();
     ac_note_explosion_for(pos, power, &targets);
@@ -1534,7 +1533,7 @@ fn ac_check_attack(me: &Client, dim: DimId, target: [f64; 3], target_eid: i32) -
     if clicks > 25 {
         ac_flag(me, AcCheckId::Attack, 1.0, "more than 25 attacks per second");
     }
-    let (x, y, z, yaw, pitch, _) = *me.pos.lock_unpoison();
+    let (x, y, z, yaw, pitch, _) = *me.pos_guard();
     // Canonical pose-aware eye: a crawling or sneaking attacker aims from
     // 0.40/1.27, not a hardcoded standing 1.62.
     let eye = [x, client_eye_y(me, dim, x, y, z), z];
@@ -2268,7 +2267,7 @@ fn ac_effective_ground(me: &Client, pos: (f64, f64, f64), claimed: bool) -> bool
     if ac_policy(AcCheckId::NoFall, ac_checked_preset(me)).is_none() {
         return claimed;
     }
-    let dim = *me.dim.lock_unpoison();
+    let dim = *me.dim_guard();
     if claimed {
         ac_server_supported(dim, pos)
     } else {
@@ -2291,7 +2290,7 @@ fn ac_check_move(
         };
     }
     let now = Instant::now();
-    let dim = *me.dim.lock_unpoison();
+    let dim = *me.dim_guard();
     let on_subworld = ac_on_aeronautics_subworld(me.eid);
     if let Some(p) = movement {
         let allow_flight = live_allow_flight();
@@ -2495,7 +2494,7 @@ fn ac_setback(me: &Client, to: (f64, f64, f64, f32, f32, bool)) {
     let mut teleport = me.teleport.lock_unpoison();
     let id = teleport.begin();
     ac_note_tx_grant(me.eid, i64::from(id), megu_core::anticheat_v2::TxKind::Teleport);
-    *me.pos.lock_unpoison() = to;
+    *me.pos_guard() = to;
     send_prepared_teleport(&mut sock, &mut teleport, (to.0, to.1, to.2, to.3, to.4), id);
 }
 

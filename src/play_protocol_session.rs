@@ -1668,7 +1668,7 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
         eid: player_eid,
         uuid: player_uuid,
         name: name.clone(),
-        pos: Mutex::new((sx, sy, sz, syaw, spitch, true)),
+        transform: Mutex::new(ClientTransform { dim: saved_dim, pos: (sx, sy, sz, syaw, spitch, true), fall_from: sy, lastp: (sx, sy, sz) }),
         teleport: Mutex::new(teleport),
         hp: Mutex::new(saved_player.as_ref().map_or(20.0, |save| save.health)),
         sock: Mutex::new(writer),
@@ -1689,11 +1689,9 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
         chunk_ack: Mutex::new(chunk_ack),
         xp: Mutex::new(saved_player.as_ref().map_or(0, |save| save.xp_total)),
         gm: std::sync::atomic::AtomicU8::new(initial_gm),
-        fall_from: Mutex::new(sy),
         hunger: Mutex::new(ClientHunger { food: saved_player.as_ref().map_or(20, |save| save.food), sat: saved_player.as_ref().map_or(5.0, |save| save.saturation), walk_acc: saved_player.as_ref().map_or(0.0, |save| save.exhaustion) }),
         air: std::sync::atomic::AtomicI32::new(server_ticks(AIR_SUPPLY_GT) as i32),
         armor_pts: std::sync::atomic::AtomicI32::new(0),
-        lastp: Mutex::new((sx, sy, sz)),
         respawn: Mutex::new(ClientRespawn { dim: saved_player
                 .as_ref()
                 .and_then(|save| save.respawn.map(|point| point.dim))
@@ -1707,7 +1705,6 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
                 )
             })
         }) }),
-        dim: Mutex::new(saved_dim),
         view: std::sync::atomic::AtomicI32::new(view),
         in_portal: std::sync::atomic::AtomicBool::new(false),
         skin: Mutex::new(login_skin.clone()),

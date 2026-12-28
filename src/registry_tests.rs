@@ -3883,8 +3883,8 @@ fn dynamic_dim_broadcast_near_isolates_custom_dimensions() {
     let mk_client = |eid: i32, dim: DimId| {
         let (mut c, r) = effect_tests::client_pair();
         c.eid = eid;
-        *c.dim.lock_unpoison() = dim;
-        *c.pos.lock_unpoison() = (0.0, 70.0, 0.0, 0.0, 0.0, true);
+        *c.dim_guard() = dim;
+        *c.pos_guard() = (0.0, 70.0, 0.0, 0.0, 0.0, true);
         r.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
         (Arc::new(c), r)
     };
