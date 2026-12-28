@@ -48,9 +48,8 @@ struct Arrow {
     // `AbstractArrow.Pickup`: 0 DISALLOWED, 1 ALLOWED, 2 CREATIVE_ONLY.
     pickup: u8,
 }
-static ARROWS: OnceLock<Mutex<Vec<Arrow>>> = OnceLock::new();
 fn arrows() -> &'static Mutex<Vec<Arrow>> {
-    ARROWS.get_or_init(|| Mutex::new(Vec::new()))
+    &world_entities().arrows
 }
 // left: server ticks of fuse remaining. Vanilla holds the fuse in game ticks
 // (80 for ordinary TNT), so a loaded world cannot shift it under tick lag.
@@ -62,9 +61,8 @@ struct Primed {
     z: f64,
     left: i32,
 }
-static PRIMED: OnceLock<Mutex<Vec<Primed>>> = OnceLock::new();
 fn primed() -> &'static Mutex<Vec<Primed>> {
-    PRIMED.get_or_init(|| Mutex::new(Vec::new()))
+    &world_entities().primed
 }
 
 pub struct Bobber {
@@ -88,9 +86,8 @@ pub struct Bobber {
     /// bobber cell was not water, capped at `MAX_OUT_OF_WATER_TIME`.
     pub(crate) out_of_water_time: u8,
 }
-static BOBBERS: OnceLock<Mutex<Vec<Bobber>>> = OnceLock::new();
 fn bobbers() -> &'static Mutex<Vec<Bobber>> {
-    BOBBERS.get_or_init(|| Mutex::new(Vec::new()))
+    &world_entities().bobbers
 }
 
 /// Vanilla `FishingHook`'s `outOfWaterTime` ceiling (`cnl.l()` literals 10):
@@ -194,9 +191,8 @@ struct Pearl {
     dz: f64,
     ttl: i32,
 }
-static PEARLS: OnceLock<Mutex<Vec<Pearl>>> = OnceLock::new();
 fn pearls() -> &'static Mutex<Vec<Pearl>> {
-    PEARLS.get_or_init(|| Mutex::new(Vec::new()))
+    &world_entities().pearls
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ThrownKind {
@@ -264,9 +260,8 @@ impl megu_core::zero_change_sim::SimXp for Xp {
         self.val = val;
     }
 }
-static XPS: OnceLock<Mutex<Vec<Xp>>> = OnceLock::new();
 fn xps() -> &'static Mutex<Vec<Xp>> {
-    XPS.get_or_init(|| Mutex::new(Vec::new()))
+    &world_entities().xps
 }
 
 // ---------- entity dimension side table ----------
@@ -276,9 +271,8 @@ fn xps() -> &'static Mutex<Vec<Xp>> {
 // answers `DimId::Overworld` for an eid nobody registered — the dimension those
 // callers always assumed. `clear_entity_dim` retires the entry when the entity
 // despawns so the map cannot grow one row per entity ever spawned.
-static ENTITY_DIMS: OnceLock<RwLock<EntityIntMap<DimId>>> = OnceLock::new();
 fn entity_dims() -> &'static RwLock<EntityIntMap<DimId>> {
-    ENTITY_DIMS.get_or_init(RwLock::default)
+    &world_entities().entity_dims
 }
 
 /// The dimension `eid` was registered under, `DimId::Overworld` when none was.

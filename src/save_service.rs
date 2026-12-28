@@ -306,37 +306,17 @@ fn clear_live_world_state_for_load() {
     world().clear_for_world_load(|| {
         let _ = clear_derived_chunk_caches();
     });
-    falling().lock_unpoison().clear();
-    drops().lock_unpoison().clear();
-    xps().lock_unpoison().clear();
-    arrows().lock_unpoison().clear();
-    bobbers().lock_unpoison().clear();
-    pearls().lock_unpoison().clear();
-    primed().lock_unpoison().clear();
-    mobs().lock_unpoison().clear();
-    drop_dims().lock_unpoison().clear();
-    drop_pending().lock_unpoison().clear();
-    drop_cells().lock_unpoison().invalidate();
-    entity_dims().write_unpoison().clear();
+    world_entities().clear_all();
     entity_sides().clear_all();
     player_sessions().clear_all();
     command_world().clear_all();
-    live_villagers().lock_unpoison().clear();
-    saved_raids().lock_unpoison().clear();
-    live_raid_mobs().lock_unpoison().clear();
-    live_raid_captains().lock_unpoison().clear();
-    live_raid_wave_totals().lock_unpoison().clear();
+    villager_stores().clear_all();
+    raid_stores().clear_all();
     entity_containers().lock_unpoison().clear();
     unified_block_entities()
         .lock_unpoison()
         .clear();
-    anvil_block_entities()
-        .lock_unpoison()
-        .clear();
-    anvil_entities().lock_unpoison().clear();
-    anvil_entity_chunks().lock_unpoison().clear();
-    anvil_entity_tombstones().lock_unpoison().clear();
-    anvil_entity_spawns().lock_unpoison().clear();
+    anvil_imports().clear_all();
     world_runtime().clear_all();
     *generated_content().lock_unpoison() =
         generated_content::Content::default();

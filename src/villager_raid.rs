@@ -4881,32 +4881,48 @@ const LIVE_POI_RESCAN_GT: u64 = 400;
 
 /// Live raid tracking, one field per concern. Each field keeps its own
 /// `Mutex`, so lock granularity is unchanged from the standalone statics.
+#[derive(Default)]
 struct RaidStores {
+    /// Active raids persisted with the world (`data/raids*.dat`).
+    saved_raids: Mutex<Vec<(DimId, Raid)>>,
     /// The village position where each active Raid Omen was triggered.
     /// Vanilla keeps that original trigger as the raid candidate even if the
     /// player walks away before the countdown expires.
-    omen_origins: Registry<VillageUuid, (DimId, BlockPos)>,
+    omen_origins: LockedMap<VillageUuid, (DimId, BlockPos)>,
     /// Live raider entity id -> (dimension, raid center, wave slot). A raider
     /// death is translated into `Raid::record_defeat` through this map.
-    raiders: Registry<i32, (DimId, BlockPos, RaidRaiderId)>,
+    raiders: LockedMap<i32, (DimId, BlockPos, RaidRaiderId)>,
     /// Raider count of the wave currently in flight per (dimension, raid
     /// center), so the bossbar can show the wave draining.
-    wave_totals: Registry<(DimId, BlockPos), i32>,
+    wave_totals: LockedMap<(DimId, BlockPos), i32>,
     /// Patrol/raid captain entity ids and the raid center they belong to.
-    captains: Registry<i32, (DimId, BlockPos)>,
+    captains: LockedMap<i32, (DimId, BlockPos)>,
     /// Raiders carrying the post-wave glow, keyed by entity id -> expiry tick.
-    glowing: Registry<i32, u64>,
+    glowing: LockedMap<i32, u64>,
+}
+
+impl RaidStores {
+    fn clear_all(&self) {
+        let Self {
+            saved_raids,
+            omen_origins,
+            raiders,
+            wave_totals,
+            captains,
+            glowing,
+        } = self;
+        saved_raids.lock_unpoison().clear();
+        omen_origins.lock_unpoison().clear();
+        raiders.lock_unpoison().clear();
+        wave_totals.lock_unpoison().clear();
+        captains.lock_unpoison().clear();
+        glowing.lock_unpoison().clear();
+    }
 }
 
 fn raid_stores() -> &'static RaidStores {
     static STORES: OnceLock<RaidStores> = OnceLock::new();
-    STORES.get_or_init(|| RaidStores {
-        omen_origins: OnceLock::new(),
-        raiders: OnceLock::new(),
-        wave_totals: OnceLock::new(),
-        captains: OnceLock::new(),
-        glowing: OnceLock::new(),
-    })
+    STORES.get_or_init(RaidStores::default)
 }
 
 /// Raid-omen origins share the player-count scale of the omen map. The cap is
@@ -4914,11 +4930,11 @@ fn raid_stores() -> &'static RaidStores {
 const MAX_RAID_OMEN_ORIGINS: usize = 4096;
 
 fn live_raid_omen_origins() -> &'static LockedMap<VillageUuid, (DimId, BlockPos)> {
-    raid_stores().omen_origins.get_or_init(Mutex::default)
+    &raid_stores().omen_origins
 }
 
 fn live_raid_mobs() -> &'static LockedMap<i32, (DimId, BlockPos, RaidRaiderId)> {
-    raid_stores().raiders.get_or_init(Mutex::default)
+    &raid_stores().raiders
 }
 
 /// Death notices the kill lanes file through `live_raid_note_death`: a
@@ -4940,7 +4956,7 @@ fn live_raid_note_death(eid: i32, dim: DimId, pos: [f64; 3]) {
 }
 
 fn live_raid_wave_totals() -> &'static LockedMap<(DimId, BlockPos), i32> {
-    raid_stores().wave_totals.get_or_init(Mutex::default)
+    &raid_stores().wave_totals
 }
 
 /// Reconcile one dimension's POI registry against the loaded box around
@@ -6091,55 +6107,69 @@ const MAX_LIVE_VILLAGER_REGISTRY_ENTRIES: usize = 4_096;
 
 /// Live villager lifecycle state, one field per concern. Each field keeps its
 /// own `Mutex`, so lock granularity is unchanged from the standalone statics.
+#[derive(Default)]
 struct VillagerStores {
+    /// Core villager profession/trades/xp records per live entity id.
+    live_villagers: LockedMap<i32, Villager>,
     /// Breeding/love state per live villager entity id.
-    family_states: Registry<i32, VillagerFamilyState>,
+    family_states: LockedMap<i32, VillagerFamilyState>,
     /// In-progress zombie-villager cures per entity id.
-    cures: Registry<i32, ZombieVillagerCure>,
+    cures: LockedMap<i32, ZombieVillagerCure>,
     /// Live wandering traders per entity id.
-    traders: Registry<i32, LiveWanderingTrader>,
+    traders: LockedMap<i32, LiveWanderingTrader>,
     /// Pre-cure zombie villager profession/xp/offers preserved for the
     /// conversion back.
-    zombie_data: Registry<i32, ZombieVillagerData>,
+    zombie_data: LockedMap<i32, ZombieVillagerData>,
     /// Ground-picked breeding food inventory (up to 8 slots) per live villager.
-    inventories: Registry<i32, Vec<Stack>>,
+    inventories: LockedMap<i32, Vec<Stack>>,
+}
+
+impl VillagerStores {
+    fn clear_all(&self) {
+        let Self {
+            live_villagers,
+            family_states,
+            cures,
+            traders,
+            zombie_data,
+            inventories,
+        } = self;
+        live_villagers.lock_unpoison().clear();
+        family_states.lock_unpoison().clear();
+        cures.lock_unpoison().clear();
+        traders.lock_unpoison().clear();
+        zombie_data.lock_unpoison().clear();
+        inventories.lock_unpoison().clear();
+    }
 }
 
 fn villager_stores() -> &'static VillagerStores {
     static STORES: OnceLock<VillagerStores> = OnceLock::new();
-    STORES.get_or_init(|| VillagerStores {
-        family_states: OnceLock::new(),
-        cures: OnceLock::new(),
-        traders: OnceLock::new(),
-        zombie_data: OnceLock::new(),
-        inventories: OnceLock::new(),
-    })
+    STORES.get_or_init(VillagerStores::default)
 }
 
 fn live_villager_inventories() -> &'static LockedMap<i32, Vec<Stack>> {
-    villager_stores().inventories.get_or_init(Mutex::default)
+    &villager_stores().inventories
 }
 
 fn live_villager_family_states() -> &'static LockedMap<i32, VillagerFamilyState> {
-    villager_stores().family_states.get_or_init(Mutex::default)
+    &villager_stores().family_states
 }
 
 fn live_zombie_villager_cures() -> &'static LockedMap<i32, ZombieVillagerCure> {
-    villager_stores().cures.get_or_init(Mutex::default)
+    &villager_stores().cures
 }
 
-
 fn live_wandering_traders() -> &'static LockedMap<i32, LiveWanderingTrader> {
-    villager_stores().traders.get_or_init(Mutex::default)
+    &villager_stores().traders
 }
 
 fn live_zombie_villager_data() -> &'static LockedMap<i32, ZombieVillagerData> {
-    villager_stores().zombie_data.get_or_init(Mutex::default)
+    &villager_stores().zombie_data
 }
 
-
 fn live_raid_captains() -> &'static LockedMap<i32, (DimId, BlockPos)> {
-    raid_stores().captains.get_or_init(Mutex::default)
+    &raid_stores().captains
 }
 
 /// Emergency bound for entity-keyed lane registries. Normal lifecycle code
@@ -6154,7 +6184,7 @@ fn evict_live_villager_registry_overflow<V>(map: &mut HashMap<i32, V>) {
 }
 
 fn live_raid_glowing() -> &'static LockedMap<i32, u64> {
-    raid_stores().glowing.get_or_init(Mutex::default)
+    &raid_stores().glowing
 }
 
 

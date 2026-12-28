@@ -79,10 +79,6 @@ fn anvil_from_core_nbt(tag: megu_core::nbt::Tag) -> AnvilNbt {
 // entity registries (`ANVIL_ENTITIES`, `ANVIL_ENTITY_SPAWNS`) are keyed by it —
 // a UUID alone would fold a Nether passenger into its Overworld twin.
 type AnvilEntityKey = (DimId, [u8; 16]);
-// The spawn ledger's storage shape: one locked set of spawned record identities.
-// Not a `Registry` because entity identity is a set membership question, not a
-// lookup to a stored value.
-type AnvilSpawnLedger = OnceLock<Mutex<HashSet<AnvilEntityKey>>>;
 
 // The `version` field vanilla writes for this release, the DataVersion integer,
 // and one sector's size in bytes.
@@ -2294,9 +2290,8 @@ fn import_anvil_world_with_limits(
 
 /// Block entities an import read but no live registry owns. Export re-emits
 /// them at their recorded positions, so an import -> export cycle keeps them.
-static ANVIL_BLOCK_ENTITIES: Registry<DimBlockPos, AnvilNbt> = OnceLock::new();
 fn anvil_block_entities() -> &'static LockedMap<DimBlockPos, AnvilNbt> {
-    ANVIL_BLOCK_ENTITIES.get_or_init(|| Mutex::new(HashMap::new()))
+    &anvil_imports().block_entities
 }
 
 /// Root entries `anvil_export_block_entities` writes when it rebuilds a sign record.
@@ -2794,9 +2789,8 @@ fn anvil_export_block_entities(dim: DimId, cx: i32, cz: i32) -> Vec<AnvilNbt> {
 // re-encodes. Live mobs are projected at export time onto the same shape.
 
 /// Imported entity compounds, keyed by `(dimension, uuid)`.
-static ANVIL_ENTITIES: Registry<AnvilEntityKey, AnvilNbt> = OnceLock::new();
 fn anvil_entities() -> &'static LockedMap<AnvilEntityKey, AnvilNbt> {
-    ANVIL_ENTITIES.get_or_init(|| Mutex::new(HashMap::new()))
+    &anvil_imports().entities
 }
 /// Bound on retained entity records: a real world carries one per entity and the
 /// cap only trims repeated hostile imports from growing the map without limit.
@@ -2806,9 +2800,8 @@ const ANVIL_MAX_ENTITY_RECORDS: usize = 65_536;
 /// the mirror of vanilla's `EntityStorage.emptyChunks`. It is what lets a save
 /// distinguish "this chunk holds no entity any more, clear its slot" from "this
 /// directory holds a chunk no pass of ours ever read, copy it through".
-static ANVIL_ENTITY_CHUNKS: OnceLock<Mutex<HashSet<(DimId, i32, i32)>>> = OnceLock::new();
 fn anvil_entity_chunks() -> &'static Mutex<HashSet<(DimId, i32, i32)>> {
-    ANVIL_ENTITY_CHUNKS.get_or_init(|| Mutex::new(HashSet::new()))
+    &anvil_imports().entity_chunks
 }
 /// Bound on remembered entity chunks, for the same reason as the record cap.
 const ANVIL_MAX_ENTITY_CHUNKS: usize = 1 << 16;
@@ -2826,9 +2819,8 @@ const ANVIL_MAX_ENTITY_CHUNKS: usize = 1 << 16;
 /// dimension (`Entity.createEntityUUID`), so one set covers every record. A live
 /// mob always wins — `anvil_export_entities` merges `mobs()` after the imported
 /// records, so a UUID that is both tombstoned and alive still reaches disk.
-static ANVIL_ENTITY_TOMBSTONES: OnceLock<Mutex<HashSet<[u8; 16]>>> = OnceLock::new();
 fn anvil_entity_tombstones() -> &'static Mutex<HashSet<[u8; 16]>> {
-    ANVIL_ENTITY_TOMBSTONES.get_or_init(|| Mutex::new(HashSet::new()))
+    &anvil_imports().entity_tombstones
 }
 
 /// `ANVIL_ENTITIES` records materialised into live `mobs()`, keyed by dimension
@@ -2840,9 +2832,8 @@ fn anvil_entity_tombstones() -> &'static Mutex<HashSet<[u8; 16]>> {
 /// UUID in this ledger was spawned, so its absence *is* a death — that is what lets
 /// an export drop a mob that despawned or burned without any kill path calling
 /// `anvil_record_entity_death`.
-static ANVIL_ENTITY_SPAWNS: AnvilSpawnLedger = OnceLock::new();
 fn anvil_entity_spawns() -> &'static Mutex<HashSet<AnvilEntityKey>> {
-    ANVIL_ENTITY_SPAWNS.get_or_init(|| Mutex::new(HashSet::new()))
+    &anvil_imports().entity_spawns
 }
 /// Bound on retained spawn records, for the same reason as the record cap.
 const ANVIL_MAX_ENTITY_SPAWNS: usize = 65_536;

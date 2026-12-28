@@ -313,8 +313,7 @@ impl PlayerSave {
 }
 
 fn saved_raids() -> &'static Mutex<Vec<(DimId, Raid)>> {
-    static RAIDS: OnceLock<Mutex<Vec<(DimId, Raid)>>> = OnceLock::new();
-    RAIDS.get_or_init(Mutex::default)
+    &raid_stores().saved_raids
 }
 
 fn gamerule_value(name: &str, rules: &HashMap<&'static str, i32>) -> i32 {

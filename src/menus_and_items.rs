@@ -1080,9 +1080,8 @@ impl Drop {
         self
     }
 }
-static DROPS: OnceLock<Mutex<Vec<Drop>>> = OnceLock::new();
 fn drops() -> &'static Mutex<Vec<Drop>> {
-    DROPS.get_or_init(|| Mutex::new(Vec::new()))
+    &world_entities().drops
 }
 
 /// Item entities are dimensionless in storage — `Drop` predates dimensions
@@ -1091,9 +1090,8 @@ fn drops() -> &'static Mutex<Vec<Drop>> {
 /// keyed by eid. Unregistered eids answer `DimId::Overworld` through
 /// `drop_dim_in`, matching the world every pre-dim spawn meant. `drop_tick`
 /// prunes ids as they despawn.
-static DROP_DIMS: OnceLock<Mutex<EntityIntMap<DimId>>> = OnceLock::new();
 fn drop_dims() -> &'static Mutex<EntityIntMap<DimId>> {
-    DROP_DIMS.get_or_init(Mutex::default)
+    &world_entities().drop_dims
 }
 /// Record a spawn's dimension. Overworld stays implicit so the index holds
 /// only the exceptions and stays empty on an Overworld-only world.
@@ -1211,9 +1209,8 @@ type DropPickupSnapshot = (i32, DimId, f64, f64, Option<[u8; 16]>, EntityAabb);
 // `drop_spawn` are marked so a spawn burst (a mega-blast's coalesced stacks,
 // a farm's loot stream) collapses inside the tick it lands in, ahead of the
 // per-tick `merge_drops` pass.
-static DROP_PENDING: OnceLock<Mutex<EntityIntSet>> = OnceLock::new();
 fn drop_pending() -> &'static Mutex<EntityIntSet> {
-    DROP_PENDING.get_or_init(Mutex::default)
+    &world_entities().drop_pending
 }
 static DROPS_MERGE_DIRTY: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(true);
@@ -2123,6 +2120,18 @@ struct DropCells {
     built_tick: u64,
     map: HashMap<(i32, i32, i32), Vec<DropCellSnap>>,
 }
+impl Default for DropCells {
+    fn default() -> Self {
+        Self {
+            len: usize::MAX,
+            mark: 0,
+            first_eid: 0,
+            last_eid: 0,
+            built_tick: u64::MAX,
+            map: HashMap::new(),
+        }
+    }
+}
 impl DropCells {
     fn invalidate(&mut self) {
         self.len = usize::MAX;
@@ -2130,18 +2139,8 @@ impl DropCells {
         self.map.clear();
     }
 }
-static DROP_CELLS: OnceLock<Mutex<DropCells>> = OnceLock::new();
 fn drop_cells() -> &'static Mutex<DropCells> {
-    DROP_CELLS.get_or_init(|| {
-        Mutex::new(DropCells {
-            len: usize::MAX,
-            mark: 0,
-            first_eid: 0,
-            last_eid: 0,
-            built_tick: u64::MAX,
-            map: HashMap::new(),
-        })
-    })
+    &world_entities().drop_cells
 }
 /// FNV-1a over the component list: order matters (`Comps` equality is a Vec
 /// compare), so this folds sequentially rather than summing.
@@ -20600,8 +20599,7 @@ fn live_menu_id(c: &Client) -> Option<u8> {
 }
 
 fn live_villagers() -> &'static LockedMap<i32, Villager> {
-    static VILLAGERS: Registry<i32, Villager> = OnceLock::new();
-    VILLAGERS.get_or_init(|| Mutex::new(HashMap::new()))
+    &villager_stores().live_villagers
 }
 
 fn farmer_merchant_offers() -> Vec<MerchantOffer> {

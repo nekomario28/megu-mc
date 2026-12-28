@@ -78,6 +78,7 @@ include!("entity_spatial.rs");
 include!("entity_push.rs");
 include!("entity_registry.rs");
 include!("world_runtime_store.rs");
+include!("world_domain_stores.rs");
 include!("command_world_store.rs");
 include!("entity_side_store.rs");
 include!("player_session_store.rs");
@@ -713,9 +714,8 @@ struct Mob {
     /// non-fluid branch's friction does the same thing in vanilla.
     vel: Mutex<[f64; 3]>,
 }
-static MOBS: OnceLock<Mutex<MobStore>> = OnceLock::new();
 fn mobs() -> &'static Mutex<MobStore> {
-    MOBS.get_or_init(|| Mutex::new(MobStore::default()))
+    &world_entities().mobs
 }
 
 /// Hasher for the per-entity side tables, which are all keyed by the 4-byte
@@ -838,10 +838,8 @@ impl WorldSurfaceCache {
     }
 }
 
-static WORLD_SURFACE_CACHE: OnceLock<Mutex<WorldSurfaceCache>> = OnceLock::new();
-
 fn world_surface_cache() -> &'static Mutex<WorldSurfaceCache> {
-    WORLD_SURFACE_CACHE.get_or_init(|| Mutex::new(WorldSurfaceCache::default()))
+    &derived_chunk_caches().world_surface
 }
 
 #[inline]
@@ -16138,8 +16136,7 @@ struct ScheduledChunkCache {
 }
 
 fn scheduled_tick_chunk_cache() -> &'static Mutex<Option<ScheduledChunkCache>> {
-    static CACHE: OnceLock<Mutex<Option<ScheduledChunkCache>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(None))
+    &derived_chunk_caches().scheduled_tick_chunks
 }
 
 fn scheduled_tick_chunks_cached() -> (Arc<CoordSet<(i32, i32)>>, usize) {
@@ -24351,9 +24348,8 @@ struct Fall {
     state: u32,
     time: i32,
 }
-static FALLING: OnceLock<Mutex<Vec<Fall>>> = OnceLock::new();
 fn falling() -> &'static Mutex<Vec<Fall>> {
-    FALLING.get_or_init(|| Mutex::new(Vec::new()))
+    &world_entities().falling
 }
 const MAX_FALL_START_Y: usize = 16_384;
 
@@ -27604,25 +27600,8 @@ fn clear_derived_chunk_caches() -> usize {
     }
     op_bands().clear();
     let dropped = section_store().clear();
-    {
-        let mut cache = sky_floors_cache().lock_unpoison();
-        cache.map.clear();
-        cache.order.clear();
-    }
-    *live_light_cache().lock_unpoison() = LiveLightCache::default();
-    *gen_light_cache().lock_unpoison() = GenLightCache::default();
-    live_light_engines().lock_unpoison().clear();
-    pending_light_edits().lock_unpoison().clear();
-    chunk_versions().lock_unpoison().clear();
-    chunk_opacity_versions()
-        .lock_unpoison()
-        .clear();
+    derived_chunk_caches().clear_all();
     CHUNK_VERSION_SEQ.fetch_add(1, Ordering::Relaxed);
-    if let Some(biomes) = BIOME_COLUMN_CACHE.get() {
-        let mut guard = biomes.lock_unpoison();
-        guard.map.clear();
-        guard.order.clear();
-    }
     dropped
 }
 
@@ -28377,6 +28356,7 @@ impl From<(DimId, i32, i32)> for SkyFloorsKey {
     }
 }
 
+#[derive(Default)]
 struct SkyFloorsCache {
     map: HashMap<SkyFloorsKey, (u64, [i32; 256])>,
     order: std::collections::VecDeque<SkyFloorsKey>,
@@ -28419,15 +28399,8 @@ impl SkyFloorsCache {
     }
 }
 
-static SKY_FLOORS: OnceLock<Mutex<SkyFloorsCache>> = OnceLock::new();
-
 fn sky_floors_cache() -> &'static Mutex<SkyFloorsCache> {
-    SKY_FLOORS.get_or_init(|| {
-        Mutex::new(SkyFloorsCache {
-            map: HashMap::new(),
-            order: std::collections::VecDeque::new(),
-        })
-    })
+    &derived_chunk_caches().sky_floors
 }
 
 /// A per-chunk write version. Cached per-chunk data (the state band, the sky floors) is
@@ -28437,16 +28410,14 @@ fn sky_floors_cache() -> &'static Mutex<SkyFloorsCache> {
 /// every tick, so one write anywhere would invalidate every cached band and the next
 /// light pass would rebuild the whole 3x3 (14 ms each). A write only changes its own
 /// chunk's cells, and each cache entry describes one chunk, so the version is per chunk.
-static CHUNK_VERSIONS: OnceLock<LockedMap<DimChunkKey, u64>> = OnceLock::new();
-static CHUNK_OPACITY_VERSIONS: OnceLock<LockedMap<DimChunkKey, u64>> = OnceLock::new();
 static CHUNK_VERSION_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn chunk_versions() -> &'static LockedMap<DimChunkKey, u64> {
-    CHUNK_VERSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+    &derived_chunk_caches().chunk_versions
 }
 
 fn chunk_opacity_versions() -> &'static LockedMap<DimChunkKey, u64> {
-    CHUNK_OPACITY_VERSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+    &derived_chunk_caches().chunk_opacity_versions
 }
 
 fn chunk_version_dim(dim: DimId, cx: i32, cz: i32) -> u64 {
@@ -28506,8 +28477,6 @@ struct BiomeColumnCache {
     generation: u64,
 }
 
-static BIOME_COLUMN_CACHE: OnceLock<Mutex<BiomeColumnCache>> = OnceLock::new();
-
 fn cached_chunk_biomes(
     dim: DimId,
     cx: i32,
@@ -28516,7 +28485,7 @@ fn cached_chunk_biomes(
     min_y: i32,
 ) -> std::sync::Arc<Vec<[i64; 64]>> {
     let seq = current_gen_seq();
-    let cache = BIOME_COLUMN_CACHE.get_or_init(|| Mutex::new(BiomeColumnCache::default()));
+    let cache = &derived_chunk_caches().biome_columns;
     {
         let mut guard = cache.lock_unpoison();
         if guard.generation != seq {
@@ -30797,8 +30766,7 @@ fn encode_light_update_multi<'a>(
 type PendingLightEdits = HashMap<DimId, HashMap<Position, (LightBlock, LightBlock)>>;
 
 fn pending_light_edits() -> &'static Mutex<PendingLightEdits> {
-    static EDITS: OnceLock<Mutex<PendingLightEdits>> = OnceLock::new();
-    EDITS.get_or_init(Mutex::default)
+    &derived_chunk_caches().pending_light_edits
 }
 
 fn light_properties(reg: &BReg, state: u32) -> LightBlock {
@@ -30892,8 +30860,7 @@ fn live_light_cache_cap() -> usize {
 }
 
 fn live_light_cache() -> &'static Mutex<LiveLightCache> {
-    static LIGHT: OnceLock<Mutex<LiveLightCache>> = OnceLock::new();
-    LIGHT.get_or_init(Mutex::default)
+    &derived_chunk_caches().live_light
 }
 
 fn settled_live_light(dim: DimId, cx: i32, cz: i32) -> Option<Arc<SettledLiveLight>> {
@@ -30993,8 +30960,7 @@ fn gen_light_cache_cap() -> usize {
 }
 
 fn gen_light_cache() -> &'static Mutex<GenLightCache> {
-    static LIGHT: OnceLock<Mutex<GenLightCache>> = OnceLock::new();
-    LIGHT.get_or_init(Mutex::default)
+    &derived_chunk_caches().gen_light
 }
 
 /// Whether the generated block layer the light passes read — the `feat_c` /
@@ -31269,8 +31235,7 @@ struct LiveLightEngine {
 const LIVE_LIGHT_ENGINE_CAP: usize = 192;
 
 fn live_light_engines() -> &'static Mutex<HashMap<DimId, LiveLightEngine>> {
-    static ENGINES: OnceLock<Mutex<HashMap<DimId, LiveLightEngine>>> = OnceLock::new();
-    ENGINES.get_or_init(|| Mutex::new(HashMap::new()))
+    &derived_chunk_caches().live_light_engines
 }
 
 /// Kick the dedicated light worker. The pass itself runs off the tick
