@@ -136,7 +136,7 @@ fn entity_selectors_include_live_non_players_and_select_nearest_or_random() {
     let tagged = resolve_selector("@e[type=item,tag=marked,sort=furthest,limit=1]", None);
     tags().remove("d:4246");
 
-    clients().lock_unpoison().retain(|c| c.eid != player_eid);
+    clients().lock_unpoison().remove_by_eid(player_eid);
     drops().lock_unpoison().retain(|d| d.eid != 4245 && d.eid != 4246);
     remove_live_mob(mob_eid);
 
@@ -266,27 +266,9 @@ fn command_context(me: Option<Arc<Client>>) -> CmdCtx {
 
 // These fixtures change process-wide command content and the working directory,
 // so run each in a fresh test process.
-struct CommandDirectory {
-    path: std::path::PathBuf,
-    previous: std::path::PathBuf,
-}
-
-impl CommandDirectory {
-    fn enter() -> Self {
-        let path = std::env::temp_dir().join(format!("spine-command-{}", std::process::id()));
-        std::fs::create_dir(&path).unwrap();
-        let previous = std::env::current_dir().unwrap();
-        let _ = crate::block_registry::breg();
-        std::env::set_current_dir(&path).unwrap();
-        Self { path, previous }
-    }
-}
-
-impl std::ops::Drop for CommandDirectory {
-    fn drop(&mut self) {
-        std::env::set_current_dir(&self.previous).unwrap();
-        std::fs::remove_dir_all(&self.path).unwrap();
-    }
+fn enter_command_dir() -> crate::test_support::TempCwdDir {
+    let _ = crate::block_registry::breg();
+    crate::test_support::TempCwdDir::enter("command")
 }
 
 fn zip_fixture(files: &[(&str, &[u8], bool)]) -> Vec<u8> {
@@ -410,7 +392,7 @@ fn operators_persist_and_gate_player_commands() {
     }
     let _guard = crate::world_guard();
 
-    let _directory = CommandDirectory::enter();
+    let _directory = enter_command_dir();
     std::env::remove_var("MEGU_ALLOW_PLAYER_ADMIN_COMMANDS");
     let (mut client, _socket) = crate::effect_tests::client_pair();
     client.name = "Fixture_Op".into();
@@ -462,7 +444,7 @@ fn datapack_reload_replaces_caches_and_replays_the_load_hook() {
     }
     let _guard = crate::world_guard();
 
-    let _directory = CommandDirectory::enter();
+    let _directory = enter_command_dir();
     let root = std::path::Path::new(DATAPACK_DIRECTORY);
     std::fs::create_dir_all(root.join("folder/data/test/item_modifiers")).unwrap();
     std::fs::write(
@@ -982,7 +964,7 @@ fn spreadplayers_rejects_bad_arguments_and_empty_targets() {
     clients().lock_unpoison().push(a.clone());
     assert!(run("/spreadplayers 0 0 1 10 under -64 false spread-floor")
         .starts_with("Could not spread"));
-    clients().lock_unpoison().retain(|c| c.eid != a.eid);
+    clients().lock_unpoison().remove_by_eid(a.eid);
 }
 
 #[test]
@@ -1063,7 +1045,7 @@ fn spreadplayers_places_players_and_mobs_deterministically() {
     clients().lock_unpoison().push(c.clone());
     let under = run("/spreadplayers 0 0 1 10 under 100 false spread-under");
     let pc = *c.pos_guard();
-    clients().lock_unpoison().retain(|cl| cl.eid != c.eid);
+    clients().lock_unpoison().remove_by_eid(c.eid);
     assert!(under.starts_with("Spread"), "{under}");
     assert!(pc.1 <= 100.0 && pc.1 >= -64.0, "y {}", pc.1);
 }
@@ -1148,8 +1130,7 @@ fn playsound_validates_arguments_and_encodes_sound_packets() {
     impl std::ops::Drop for Cleanup {
         fn drop(&mut self) {
             clients()
-                .lock_unpoison()
-                .retain(|c| c.eid != 8331);
+                .lock_unpoison().remove_by_eid(8331);
             std::env::remove_var("MEGU_ALLOW_PLAYER_ADMIN_COMMANDS");
         }
     }
@@ -1241,7 +1222,7 @@ fn playsound_validates_arguments_and_encodes_sound_packets() {
     assert_eq!(be_f32(&payload, base + 12), 0.5, "minVolume");
     assert_eq!(be_f32(&payload, base + 16), 1.0);
 
-    clients().lock_unpoison().retain(|c| c.eid != 8331);
+    clients().lock_unpoison().remove_by_eid(8331);
     std::env::remove_var("MEGU_ALLOW_PLAYER_ADMIN_COMMANDS");
 }
 
@@ -1250,7 +1231,7 @@ fn datapack_raw_loot_tables_keep_json_and_follow_reload() {
     if crate::test_support::isolated_world_test() {
         return;
     }
-    let _directory = CommandDirectory::enter();
+    let _directory = enter_command_dir();
     let root = std::path::Path::new(DATAPACK_DIRECTORY);
     // Folder packs are recognised by their data/ tree; "folder" sorts before
     // "test.zip", so the zip is the later (winning) source for shared ids.
@@ -1331,7 +1312,7 @@ fn live_commands_dispatch_ban_whitelist_team_tick_locate_random_and_recipe() {
         return;
     }
     let _world = world_guard();
-    let _directory = CommandDirectory::enter();
+    let _directory = enter_command_dir();
     let console = command_context(None);
     let run = |msg: &str| run_command_ctx(&console, msg, &mut None);
 
@@ -1413,7 +1394,7 @@ fn live_permission_levels_gate_commands_and_function_return_stops_execution() {
         return;
     }
     let _world = world_guard();
-    let _directory = CommandDirectory::enter();
+    let _directory = enter_command_dir();
     std::env::remove_var("MEGU_ALLOW_PLAYER_ADMIN_COMMANDS");
 
     let fixture = |name: &str, eid: i32| {
@@ -1533,7 +1514,7 @@ fn execute_non_player_sources_keep_dispatcher_permission_level() {
         return;
     }
     let _world = world_guard();
-    let _directory = CommandDirectory::enter();
+    let _directory = enter_command_dir();
     std::env::remove_var("MEGU_ALLOW_PLAYER_ADMIN_COMMANDS");
 
     let fixture = |name: &str, eid: i32| {
@@ -1693,7 +1674,7 @@ fn w5_console_status_reports_health_and_players_cannot_see_status() {
         .lock_unpoison()
         .entries
         .retain(|e| e.name != "w5_status_probe");
-    clients().lock_unpoison().retain(|c| c.eid != 8461);
+    clients().lock_unpoison().remove_by_eid(8461);
     reset_live_load_balancer();
 }
 

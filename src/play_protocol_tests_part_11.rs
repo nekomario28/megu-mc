@@ -93,8 +93,7 @@ mod bogged_shear_interact_tests {
         );
 
         mobs()
-            .lock_unpoison()
-            .retain(|m| m.eid != eid);
+            .lock_unpoison().remove_by_eid(eid);
         entity_sides().retire_mob(eid, false);
         drops()
             .lock_unpoison()
@@ -126,8 +125,7 @@ mod bogged_shear_interact_tests {
         assert!(!is_bogged_sheared(eid), "no shear without shears");
 
         mobs()
-            .lock_unpoison()
-            .retain(|m| m.eid != eid);
+            .lock_unpoison().remove_by_eid(eid);
         entity_sides().retire_mob(eid, false);
     }
 }

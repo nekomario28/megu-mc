@@ -1255,7 +1255,7 @@ mod gamemaster_editor_packet_tests {
     /// The process globals these tests replace, put back on drop so a failure
     /// cannot leak an operator or an edited block entity into the next test.
     struct EditorWorld {
-        clients: Vec<Arc<Client>>,
+        clients: ClientStore,
         ops: OpsRegistry,
         block_entities: BlockEntityStore,
     }

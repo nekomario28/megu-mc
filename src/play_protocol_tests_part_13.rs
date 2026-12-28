@@ -475,8 +475,7 @@ mod w3_tests {
         );
 
         mobs()
-            .lock_unpoison()
-            .retain(|m| m.eid != cow.eid);
+            .lock_unpoison().remove_by_eid(cow.eid);
         apply_runtime_server_config(None, None, None, None, None, None);
     }
 
@@ -659,7 +658,7 @@ mod w3_tests {
         let stats = decode_award_stats(&mut rest).expect("valid award stats");
         assert_eq!(stats.get(StatCategory::Mined, 1), 7);
 
-        mobs().lock_unpoison().retain(|m| m.eid != boat_eid);
+        mobs().lock_unpoison().remove_by_eid(boat_eid);
         drop(cli);
         let _ = server.join();
     }
@@ -858,9 +857,7 @@ mod w3_tests {
         }
         assert!(
             clients()
-                .lock_unpoison()
-                .iter()
-                .any(|c| c.eid == me.eid),
+                .lock_unpoison().contains_eid(me.eid),
             "rejoined client is back on the online list"
         );
         drop(cli);
@@ -1282,8 +1279,7 @@ let (mut owner, _os) = effect_tests::client_pair();
         );
 
         mobs()
-            .lock_unpoison()
-            .retain(|m| m.eid != wolf.eid);
+            .lock_unpoison().remove_by_eid(wolf.eid);
         live_mob_states()
             .remove(&wolf.eid);
     }
@@ -1401,8 +1397,7 @@ let (mut owner, _os) = effect_tests::client_pair();
     /// Drop every per-entity record these tests create for `eid`.
     fn fx_forget_mob(eid: i32) {
         mobs()
-            .lock_unpoison()
-            .retain(|m| m.eid != eid);
+            .lock_unpoison().remove_by_eid(eid);
         live_mob_states()
             .remove(&eid);
         mob_effects()

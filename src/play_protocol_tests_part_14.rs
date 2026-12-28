@@ -272,7 +272,7 @@ mod w4_tests {
         let pong = w4_read_until(&mut cli, 0x01, deadline).expect("pong");
         assert_eq!(pong, 0xfeed_beefi64.to_be_bytes().to_vec());
 
-        clients().lock_unpoison().retain(|c| c.eid != viewer.eid);
+        clients().lock_unpoison().remove_by_eid(viewer.eid);
         drop(cli);
         let _ = server.join();
         let _ = std::fs::remove_file(icon);

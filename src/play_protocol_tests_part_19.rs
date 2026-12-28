@@ -580,8 +580,7 @@ mod w50_p8_parity_tests {
         firework_rocket_use_on(&client, DimId::Overworld, (10, 64, 10), 1, (0.5, 1.0, 0.5), 36);
 
         clients()
-            .lock_unpoison()
-            .retain(|c| c.eid != client.eid);
+            .lock_unpoison().remove_by_eid(client.eid);
         let spawned = fireworks()
             .iter()
             .find(|fw| fw.owner == client.eid)

@@ -4983,8 +4983,7 @@ mod execute_store_tests {
         scoreboard()
             .remove_objective("typed");
         clients()
-            .lock_unpoison()
-            .retain(|c| c.eid != 7161);
+            .lock_unpoison().remove_by_eid(7161);
         drop(receiver);
     }
 }
@@ -5193,8 +5192,7 @@ mod execute_on_relation_tests {
         forget_test_mob(wolf.eid);
         forget_test_mob(boat.eid);
         clients()
-            .lock_unpoison()
-            .retain(|c| c.eid != 9611);
+            .lock_unpoison().remove_by_eid(9611);
         drop(receiver);
     }
 }

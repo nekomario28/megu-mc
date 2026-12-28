@@ -3547,32 +3547,7 @@ const _: fn() -> Vec<(&'static str, usize)> = datapack_worldgen_summary;
 #[cfg(all(test, megu_vanilla_data))]
 mod p3_datapack_tests {
     use super::*;
-    use std::path::{Path, PathBuf};
-
-    /// `CommandDirectory` lives inside `mod command_tests`; these fixtures
-    /// need the same fresh-datapacks cwd so `datapacks/` is synthetic.
-    struct P3Directory {
-        path: PathBuf,
-        previous: PathBuf,
-    }
-
-    impl P3Directory {
-        fn enter() -> Self {
-            let path = std::env::temp_dir()
-                .join(format!("spine-p3-datapack-{}", std::process::id()));
-            std::fs::create_dir(&path).unwrap();
-            let previous = std::env::current_dir().unwrap();
-            std::env::set_current_dir(&path).unwrap();
-            Self { path, previous }
-        }
-    }
-
-    impl std::ops::Drop for P3Directory {
-        fn drop(&mut self) {
-            std::env::set_current_dir(&self.previous).unwrap();
-            std::fs::remove_dir_all(&self.path).unwrap();
-        }
-    }
+    use std::path::Path;
 
     fn write_file(path: &Path, body: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -3584,7 +3559,7 @@ mod p3_datapack_tests {
         if crate::test_support::isolated_world_test() {
             return;
         }
-        let _dir = P3Directory::enter();
+        let _dir = crate::test_support::TempCwdDir::enter("p3-datapack");
         let root = Path::new("datapacks");
         // All nine 1.21.1 tag registries, under pack "a-first" (loads first).
         for category in [
@@ -3706,7 +3681,7 @@ mod p3_datapack_tests {
         if crate::test_support::isolated_world_test() {
             return;
         }
-        let _dir = P3Directory::enter();
+        let _dir = crate::test_support::TempCwdDir::enter("p3-datapack");
         let recipes = Path::new("datapacks/a-first/data/test/recipes");
         write_file(
             &recipes.join("cut.json"),
@@ -3856,32 +3831,7 @@ mod p3_datapack_tests {
 #[cfg(test)]
 mod p5g_datapack_tests {
     use super::*;
-    use std::path::{Path, PathBuf};
-
-    /// Same fresh-cwd fixture as `P3Directory`, kept module-local so the two
-    /// suites cannot collide on a directory name.
-    struct P5gDirectory {
-        path: PathBuf,
-        previous: PathBuf,
-    }
-
-    impl P5gDirectory {
-        fn enter() -> Self {
-            let path = std::env::temp_dir()
-                .join(format!("spine-p5g-datapack-{}", std::process::id()));
-            std::fs::create_dir(&path).unwrap();
-            let previous = std::env::current_dir().unwrap();
-            std::env::set_current_dir(&path).unwrap();
-            Self { path, previous }
-        }
-    }
-
-    impl std::ops::Drop for P5gDirectory {
-        fn drop(&mut self) {
-            std::env::set_current_dir(&self.previous).unwrap();
-            std::fs::remove_dir_all(&self.path).unwrap();
-        }
-    }
+    use std::path::Path;
 
     fn write_file(path: &Path, body: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -4407,7 +4357,7 @@ mod p5g_datapack_tests {
         if crate::test_support::isolated_world_test() {
             return;
         }
-        let _dir = P5gDirectory::enter();
+        let _dir = crate::test_support::TempCwdDir::enter("p5g-datapack");
         let root = Path::new("datapacks");
         write_file(
             &root.join("a/pack.mcmeta"),
@@ -4502,7 +4452,7 @@ mod p5g_datapack_tests {
         if crate::test_support::isolated_world_test() {
             return;
         }
-        let _dir = P5gDirectory::enter();
+        let _dir = crate::test_support::TempCwdDir::enter("p5g-datapack");
         let root = Path::new("datapacks");
         let a = root.join("a/data/test");
         write_file(&root.join("a/pack.mcmeta"), r#"{"pack":{"pack_format":48}}"#);
@@ -4664,7 +4614,7 @@ mod p5g_datapack_tests {
     /// `reload_datapacks` over a synthetic pack, then drop it and re-publish so
     /// the globals other tests read are back to the pack-free state.
     fn with_pack<T>(pack: &[(String, String)], run: impl FnOnce() -> T) -> T {
-        let _dir = P5gDirectory::enter();
+        let _dir = crate::test_support::TempCwdDir::enter("p5g-datapack");
         let root = Path::new("datapacks");
         for (path, body) in pack {
             write_file(&root.join(path), body);
@@ -4894,34 +4844,7 @@ mod mod_recipe_type_tests {
 #[cfg(test)]
 mod w7_datapack_overlay_tests {
     use super::*;
-    use std::path::{Path, PathBuf};
-
-    /// Same fresh-cwd fixture shape as `P5gDirectory`; the unique prefix keeps
-    /// this suite's `datapacks/` tree from colliding with the others.
-    struct W7Directory {
-        path: PathBuf,
-        previous: PathBuf,
-    }
-
-    impl W7Directory {
-        fn enter(name: &str) -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "spine-w7-datapack-{name}-{}",
-                std::process::id()
-            ));
-            std::fs::create_dir(&path).unwrap();
-            let previous = std::env::current_dir().unwrap();
-            std::env::set_current_dir(&path).unwrap();
-            Self { path, previous }
-        }
-    }
-
-    impl std::ops::Drop for W7Directory {
-        fn drop(&mut self) {
-            std::env::set_current_dir(&self.previous).unwrap();
-            let _ = std::fs::remove_dir_all(&self.path);
-        }
-    }
+    use std::path::Path;
 
     fn write_pack_file(root: &Path, rel: &str, body: &str) {
         let file = root.join("datapacks").join(rel);
@@ -4951,7 +4874,7 @@ mod w7_datapack_overlay_tests {
         if crate::test_support::isolated_world_test() {
             return;
         }
-        let _dir = W7Directory::enter("custom-biomes");
+        let _dir = crate::test_support::TempCwdDir::enter("w7-datapack-custom-biomes");
         write_pack_file(
             std::path::Path::new("."),
             "custompack/data/custompack/worldgen/biome/lavender_valley.json",
@@ -5004,7 +4927,7 @@ mod w7_datapack_overlay_tests {
         if crate::test_support::isolated_world_test() {
             return;
         }
-        let _dir = W7Directory::enter("overlay-priority");
+        let _dir = crate::test_support::TempCwdDir::enter("w7-datapack-overlay-priority");
         // Two packs define the same vanilla density_function id; the
         // alphabetically-later pack must win, exactly like every other
         // `worldgen/*` merge (`vanilla`/JAR stays the implicit bottom layer).
@@ -5059,33 +4982,7 @@ mod w7_datapack_overlay_tests {
 #[cfg(test)]
 mod d2_d3_pack_layer_tests {
     use super::*;
-    use std::path::{Path, PathBuf};
-
-    struct PackDirectory {
-        path: PathBuf,
-        previous: PathBuf,
-    }
-
-    impl PackDirectory {
-        fn enter(name: &str) -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "spine-d2-datapack-{name}-{}",
-                std::process::id()
-            ));
-            let _ = std::fs::remove_dir_all(&path);
-            std::fs::create_dir(&path).unwrap();
-            let previous = std::env::current_dir().unwrap();
-            std::env::set_current_dir(&path).unwrap();
-            Self { path, previous }
-        }
-    }
-
-    impl std::ops::Drop for PackDirectory {
-        fn drop(&mut self) {
-            std::env::set_current_dir(&self.previous).unwrap();
-            let _ = std::fs::remove_dir_all(&self.path);
-        }
-    }
+    use std::path::Path;
 
     fn write_pack(rel: &str, body: &str) {
         let file = Path::new(".").join("datapacks").join(rel);
@@ -5181,7 +5078,7 @@ mod d2_d3_pack_layer_tests {
         if crate::test_support::isolated_world_test() {
             return;
         }
-        let _dir = PackDirectory::enter("wg-overlay");
+        let _dir = crate::test_support::TempCwdDir::enter("d2-datapack-wg-overlay");
         write_pack(
             "ovl/pack.mcmeta",
             &pack_mcmeta(
@@ -5240,7 +5137,7 @@ mod d2_d3_pack_layer_tests {
         if crate::test_support::isolated_world_test() {
             return;
         }
-        let _dir = PackDirectory::enter("wg-filter");
+        let _dir = crate::test_support::TempCwdDir::enter("d2-datapack-wg-filter");
         // `zz_hide` sorts above `aa_show`, so it would answer without its filter.
         write_pack(
             "zz_hide/pack.mcmeta",
@@ -5361,7 +5258,7 @@ mod d2_d3_pack_layer_tests {
         if crate::test_support::isolated_world_test() {
             return;
         }
-        let _dir = PackDirectory::enter("dyn-registries");
+        let _dir = crate::test_support::TempCwdDir::enter("d2-datapack-dyn-registries");
         write_pack("aa_low/pack.mcmeta", &pack_mcmeta(""));
         write_pack("aa_low/data/test/trim_material/gold.json", TRIM_GOLD);
         write_pack(

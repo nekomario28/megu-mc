@@ -10814,7 +10814,7 @@ mod p3_parity_tests {
         // teardown
         mounts().lock_unpoison().registry.dismount(player.eid);
         mounts().lock_unpoison().registry.dismount(a);
-        clients().lock_unpoison().retain(|c| c.eid != player.eid);
+        clients().lock_unpoison().remove_by_eid(player.eid);
         mobs().lock_unpoison().retain(|m| m.eid != mob_eid && m.eid != a && m.eid != b);
         tags().remove(&format!("e:{mob_eid}"));
         tags().remove(&format!("e:{a}"));
@@ -11299,7 +11299,7 @@ mod p5d_parity_tests {
             .entries
             .retain(|e| e.name != "p5d_spawn");
 
-        clients().lock_unpoison().retain(|c| c.eid != 60002);
+        clients().lock_unpoison().remove_by_eid(60002);
         *WORLD_SPAWN.lock_unpoison() = previous;
     }
 
@@ -11622,7 +11622,7 @@ mod p5d_parity_tests {
             .lock()
             .unwrap()
             .retain(|p| !matches!(p.eid, 60021..=60023));
-        mobs().lock_unpoison().retain(|m| m.eid != mob.eid);
+        mobs().lock_unpoison().remove_by_eid(mob.eid);
         for x in -11..=11 {
             for z in -11..=11 {
                 place_block_dim(dim, x, 240, z, 0);
@@ -12073,10 +12073,10 @@ mod p6d_parity_tests {
         );
         let mob_pos = *mob.pos.lock_unpoison();
         assert_eq!((mob_pos.3, mob_pos.4), (90.0, 45.0));
-        mobs().lock_unpoison().retain(|m| m.eid != mob.eid);
+        mobs().lock_unpoison().remove_by_eid(mob.eid);
         tags().remove(&mob_key);
         data_entity_extras().remove(&mob_key);
-        clients().lock_unpoison().retain(|c| c.eid != 97_200);
+        clients().lock_unpoison().remove_by_eid(97_200);
         tags().remove("p:p6d_data");
         data_entity_extras().remove("p:p6d_data");
     }
@@ -12152,8 +12152,7 @@ mod p6d_parity_tests {
         impl std::ops::Drop for AdvCleanup {
             fn drop(&mut self) {
                 clients()
-                    .lock_unpoison()
-                    .retain(|c| c.eid != 97_300);
+                    .lock_unpoison().remove_by_eid(97_300);
                 let mut adv_state = lock_advancement_progress();
                 adv_state.tracker.progress.remove("p6d_adv");
                 adv_state.tracker.sent_progress.remove("p6d_adv");
@@ -12211,7 +12210,7 @@ mod p6d_parity_tests {
             only.contains("obtain_armor"),
             "{only}"
         );
-        clients().lock_unpoison().retain(|c| c.eid != 97_300);
+        clients().lock_unpoison().remove_by_eid(97_300);
         let mut adv_state = lock_advancement_progress();
         adv_state.tracker.progress.remove("p6d_adv");
         adv_state.tracker.sent_progress.remove("p6d_adv");
@@ -12774,8 +12773,7 @@ mod p8c_parity_tests {
         }
         player.effs.lock_unpoison().clear();
         clients()
-            .lock_unpoison()
-            .retain(|c| c.eid != 98_100);
+            .lock_unpoison().remove_by_eid(98_100);
     }
 
     // #225 /damage — type validation and the at/by/from source clauses.
@@ -12851,8 +12849,7 @@ mod p8c_parity_tests {
             "usage: /damage <target> <amount> [<damageType>] [at <pos>|by <entity> [from <cause>]]"
         );
         clients()
-            .lock_unpoison()
-            .retain(|c| c.eid != 98_200);
+            .lock_unpoison().remove_by_eid(98_200);
         p8c_deop("p8c_dmg");
     }
 
@@ -12974,8 +12971,7 @@ mod p8c_parity_tests {
         attrs()
             .remove("p:p8c_attr");
         clients()
-            .lock_unpoison()
-            .retain(|c| c.eid != 98_300);
+            .lock_unpoison().remove_by_eid(98_300);
     }
 
     // #225 /tag verbs + /clear maxCount=0 — the already-live semantics stay
@@ -13014,8 +13010,7 @@ mod p8c_parity_tests {
             Some(5)
         );
         clients()
-            .lock_unpoison()
-            .retain(|c| c.eid != 98_400);
+            .lock_unpoison().remove_by_eid(98_400);
         tags().remove("p:p8c_tag");
     }
 }
@@ -13551,7 +13546,7 @@ mod policy_cmd_tests {
     /// lane's own `DeathDropWorld` guard is private to its test module, so
     /// this mirrors it for the policy lane.
     struct GapPolicyDeathWorld {
-        clients: Vec<Arc<Client>>,
+        clients: ClientStore,
         drops: Vec<Drop>,
         hints: DeathSlotHintTable,
         region: RegionSets,
@@ -14426,7 +14421,7 @@ mod parity_51_gr_tests {
     /// park the whole pair so fanout assertions measure this fixture rather
     /// than the size of the suite that ran before it.
     struct P51Entities {
-        _clients: crate::test_support::MutexLease<Vec<Arc<Client>>>,
+        _clients: crate::test_support::MutexLease<ClientStore>,
         _mobs: crate::test_support::MutexLease<MobStore>,
     }
 
@@ -15243,8 +15238,7 @@ mod damage_type_tests {
 
     fn dt_remove(eid: i32) {
         clients()
-            .lock_unpoison()
-            .retain(|c| c.eid != eid);
+            .lock_unpoison().remove_by_eid(eid);
     }
 
     #[test]

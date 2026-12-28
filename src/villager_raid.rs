@@ -9329,7 +9329,7 @@ pub(crate) fn apply_sculk_shrieker_darkness(dim: DimId, shrieker_pos: BlockPos) 
         f64::from(shrieker_pos.1) + 0.5,
         f64::from(shrieker_pos.2) + 0.5,
     );
-    let snap = clients().lock_unpoison().clone();
+    let snap = clients().lock_unpoison().to_vec();
     for c in snap {
         if *c.dim_guard() != dim {
             continue;
@@ -11944,7 +11944,7 @@ mod villager_raid_tests {
     /// Swap-and-restore guard for the process-wide raid/villager globals so
     /// neighbouring tests see their own state back afterwards.
     struct LiveRaidFixture {
-        clients: Vec<Arc<Client>>,
+        clients: ClientStore,
         mob_list: MobStore,
         raids: Vec<(DimId, Raid)>,
         villagers: HashMap<i32, Villager>,
@@ -12839,8 +12839,7 @@ mod villager_raid_tests {
         );
         villager.stop_trading();
         clients()
-            .lock_unpoison()
-            .retain(|client| client.eid != 4321);
+            .lock_unpoison().remove_by_eid(4321);
         adv_done()
             .remove(&pname);
         adv_prog()
@@ -13349,7 +13348,7 @@ mod p2_parity_village_tests {
             std::mem::take(&mut *state)
         };
         struct Restore(
-            Vec<Arc<Client>>,
+            ClientStore,
             MobStore,
             u64,
             u64,
@@ -13429,7 +13428,7 @@ mod p2_parity_village_tests {
             std::mem::take(&mut *state)
         };
         struct Restore(
-            Vec<Arc<Client>>,
+            ClientStore,
             MobStore,
             u64,
             u64,
@@ -14196,7 +14195,7 @@ mod p2_parity_village_tests {
             let mut state = special_spawn_state().lock_unpoison();
             std::mem::take(&mut *state)
         };
-        struct Restore(Vec<Arc<Client>>, MobStore, u64, u8, u64, SpecialSpawnState);
+        struct Restore(ClientStore, MobStore, u64, u8, u64, SpecialSpawnState);
         impl std::ops::Drop for Restore {
             fn drop(&mut self) {
                 *clients().lock_unpoison() = std::mem::take(&mut self.0);

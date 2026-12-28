@@ -1770,9 +1770,7 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
             // (self-deadlock: broadcast re-locks clients()).
             let vic: Option<Arc<Client>> = {
                 clients()
-                    .lock_unpoison()
-                    .iter()
-                    .find(|c| c.eid == target)
+                    .lock_unpoison().get(target)
                     .cloned()
             };
             if let Some(v) = vic.as_ref() {
@@ -1988,9 +1986,7 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
             if hh <= 0.0 {
                 let victim = {
                     clients()
-                        .lock_unpoison()
-                        .iter()
-                        .find(|c| c.eid == veid)
+                        .lock_unpoison().get(veid)
                         .cloned()
                 };
                 if let Some(victim) = &victim {
@@ -2575,9 +2571,7 @@ fn play_c2s_use_entity_action(
         let (px, py, pz, ..) = *me.pos_guard();
         let vt: Option<Arc<Client>> = {
             clients()
-                .lock_unpoison()
-                .iter()
-                .find(|c| c.eid == target)
+                .lock_unpoison().get(target)
                 .cloned()
         };
         let dim = *me.dim_guard();
@@ -2851,7 +2845,7 @@ mod melee_dimension_tests {
         let cross_dim = (*victim.hp.lock_unpoison(), victim.hurt.lock_unpoison().invulnerable);
         *attacker.dim_guard() = DimId::Overworld;
         play_c2s_use_entity_attack(&attacker, victim.eid, 0);
-        clients().lock_unpoison().retain(|c| c.eid != victim.eid);
+        clients().lock_unpoison().remove_by_eid(victim.eid);
         assert_eq!(cross_dim, (hp, 0));
         assert!(*victim.hp.lock_unpoison() < hp);
     }
@@ -2931,7 +2925,7 @@ mod melee_dimension_tests {
         assert_eq!(*victim.hp.lock_unpoison(), 0.0);
         assert_eq!(victim.hurt.lock_unpoison().invulnerable, 0);
 
-        clients().lock_unpoison().retain(|c| c.eid != victim.eid);
+        clients().lock_unpoison().remove_by_eid(victim.eid);
     }
 
     /// Vanilla `Player.attack(Entity)` touches no item-use state: a swing leaves
@@ -2972,7 +2966,7 @@ mod melee_dimension_tests {
             "the bow keeps the tick it started on"
         );
 
-        clients().lock_unpoison().retain(|c| c.eid != victim.eid);
+        clients().lock_unpoison().remove_by_eid(victim.eid);
     }
 
     #[test]
@@ -3185,7 +3179,7 @@ mod melee_dimension_tests {
 
         close_live_menu(&me, false, true);
         entity_containers().lock_unpoison().remove(&EntityContainerKey::Cart(cart_uuid));
-        mobs().lock_unpoison().retain(|m| m.eid != cart_eid);
+        mobs().lock_unpoison().remove_by_eid(cart_eid);
     }
 }
 
@@ -3316,8 +3310,7 @@ mod animal_interaction_tests {
         assert!(matches!(again, PlayPacketControl::Handled));
         assert!(new_drops_of_item(&before_again, red_wool).is_empty());
         mobs()
-            .lock_unpoison()
-            .retain(|m| m.eid != sheep.eid);
+            .lock_unpoison().remove_by_eid(sheep.eid);
         sheared()
             .remove(&sheep.eid);
         w1_wool_colors()
@@ -3372,8 +3365,7 @@ mod animal_interaction_tests {
         );
 
         mobs()
-            .lock_unpoison()
-            .retain(|m| m.eid != sheep.eid);
+            .lock_unpoison().remove_by_eid(sheep.eid);
         sheared()
             .remove(&sheep.eid);
         drops()
@@ -3403,8 +3395,7 @@ mod animal_interaction_tests {
                 .cloned()
                 .unwrap_or((0, 0, Vec::new()));
             mobs()
-                .lock_unpoison()
-                .retain(|m| m.eid != mob.eid);
+                .lock_unpoison().remove_by_eid(mob.eid);
             assert!(matches!(control, PlayPacketControl::Skip), "{name}");
             assert_eq!(hand.0, milk, "{name} answers a milk bucket");
             assert_eq!(hand.1, 1, "{name} leaves one milk bucket");
@@ -3421,8 +3412,7 @@ mod animal_interaction_tests {
             .cloned()
             .unwrap_or((0, 0, Vec::new()));
         mobs()
-            .lock_unpoison()
-            .retain(|m| m.eid != pig.eid);
+            .lock_unpoison().remove_by_eid(pig.eid);
         // `try_mount_vehicle` may handle a rideable pig before the milking
         // branch, so the invariant is that the empty bucket stays an empty
         // bucket and is never converted to milk.
@@ -3453,8 +3443,7 @@ mod animal_interaction_tests {
             .cloned()
             .unwrap_or((0, 0, Vec::new()));
         mobs()
-            .lock_unpoison()
-            .retain(|m| m.eid != mooshroom.eid);
+            .lock_unpoison().remove_by_eid(mooshroom.eid);
         assert!(matches!(control, PlayPacketControl::Skip));
         assert_eq!(hand.0, stew, "a bowl becomes mushroom stew");
         assert_eq!(hand.1, 1);
@@ -3564,8 +3553,7 @@ mod animal_interaction_tests {
             wool.len()
         );
         mobs()
-            .lock_unpoison()
-            .retain(|m| m.eid != sheep.eid);
+            .lock_unpoison().remove_by_eid(sheep.eid);
         sheared()
             .remove(&sheep.eid);
         w1_wool_colors()
@@ -3712,8 +3700,7 @@ mod animal_interaction_tests {
             "and never falls through to the vanilla wool"
         );
         mobs()
-            .lock_unpoison()
-            .retain(|m| m.eid != sheep.eid);
+            .lock_unpoison().remove_by_eid(sheep.eid);
         sheared()
             .remove(&sheep.eid);
         drops()
@@ -3818,8 +3805,7 @@ mod animal_interaction_tests {
         );
         assert_eq!(mod_entity_interact_hook_fires("mymod:no_shearing"), 1);
         mobs()
-            .lock_unpoison()
-            .retain(|m| m.eid != sheep.eid);
+            .lock_unpoison().remove_by_eid(sheep.eid);
     }
 
     #[test]
@@ -3867,8 +3853,7 @@ mod animal_interaction_tests {
         play_c2s_use_entity_attack(&me, cow.eid, 0);
         assert!(*cow.hp.lock_unpoison() < hp, "the unguarded hit lands");
         mobs()
-            .lock_unpoison()
-            .retain(|m| m.eid != cow.eid);
+            .lock_unpoison().remove_by_eid(cow.eid);
     }
 
     /// `Animal.setInLove` writes 600 game ticks of love. The live feed path wrote
@@ -3909,8 +3894,7 @@ mod animal_interaction_tests {
         assert_eq!(cow.love.get(), ANIMAL_LOVE_TICKS);
         assert_eq!(me.inv.lock_unpoison().get(&slot).map(|hand| hand.1), Some(1));
         mobs()
-            .lock_unpoison()
-            .retain(|m| m.eid != cow.eid);
+            .lock_unpoison().remove_by_eid(cow.eid);
         restore_tag(item_tags(), "minecraft:cow_food", previous_food);
     }
 
@@ -3966,8 +3950,7 @@ mod animal_interaction_tests {
         live_mob_ages()
             .remove(&calf.eid);
         mobs()
-            .lock_unpoison()
-            .retain(|m| m.eid != calf.eid);
+            .lock_unpoison().remove_by_eid(calf.eid);
         restore_tag(item_tags(), "minecraft:cow_food", previous_food);
     }
 
@@ -4039,8 +4022,7 @@ mod animal_interaction_tests {
         );
         update_mob_persistence_flags(hoglin.eid, |flags| flags.persistence_required = false);
         mobs()
-            .lock_unpoison()
-            .retain(|m| m.eid != hoglin.eid);
+            .lock_unpoison().remove_by_eid(hoglin.eid);
         restore_tag(item_tags(), "minecraft:hoglin_food", previous);
     }
 
@@ -4068,8 +4050,7 @@ mod animal_interaction_tests {
         assert_eq!(strider.love.get(), ANIMAL_LOVE_TICKS);
         assert_eq!(me.inv.lock_unpoison().get(&slot).map(|hand| hand.1), Some(1));
         mobs()
-            .lock_unpoison()
-            .retain(|m| m.eid != strider.eid);
+            .lock_unpoison().remove_by_eid(strider.eid);
         restore_tag(item_tags(), "minecraft:strider_food", previous);
     }
 
@@ -4101,8 +4082,7 @@ mod animal_interaction_tests {
         assert!(!live_ocelot_trusting(ocelot.eid), "no trust roll past 9.0");
         assert_eq!(ocelot.love.get(), ANIMAL_LOVE_TICKS);
         mobs()
-            .lock_unpoison()
-            .retain(|m| m.eid != ocelot.eid);
+            .lock_unpoison().remove_by_eid(ocelot.eid);
         // Inside three blocks the ocelot arm consumes the stack for the trust
         // roll instead — it never enters love on that path.
         let near = test_mob(935_023, name_to_etype("ocelot").unwrap(), DimId::Overworld);
@@ -4121,8 +4101,7 @@ mod animal_interaction_tests {
             .remove(&near.eid);
         update_mob_persistence_flags(near.eid, |flags| flags.persistence_required = false);
         mobs()
-            .lock_unpoison()
-            .retain(|m| m.eid != near.eid);
+            .lock_unpoison().remove_by_eid(near.eid);
         restore_tag(item_tags(), "minecraft:ocelot_food", previous);
     }
 
@@ -4153,8 +4132,7 @@ mod animal_interaction_tests {
         dolphin_got_fish_eids()
             .remove(&dolphin.eid);
         mobs()
-            .lock_unpoison()
-            .retain(|m| m.eid != dolphin.eid);
+            .lock_unpoison().remove_by_eid(dolphin.eid);
         restore_tag(item_tags(), "minecraft:fishes", previous);
     }
 
@@ -4247,8 +4225,7 @@ mod animal_interaction_tests {
         live_native_utility_states()
             .remove(&panda.eid);
         mobs()
-            .lock_unpoison()
-            .retain(|m| m.eid != panda.eid);
+            .lock_unpoison().remove_by_eid(panda.eid);
         restore_tag(item_tags(), "minecraft:panda_food", previous);
     }
 
@@ -4293,8 +4270,7 @@ mod animal_interaction_tests {
         live_native_utility_states()
             .remove(&horse.eid);
         mobs()
-            .lock_unpoison()
-            .retain(|m| m.eid != horse.eid);
+            .lock_unpoison().remove_by_eid(horse.eid);
     }
 
     #[test]
@@ -4336,11 +4312,9 @@ mod animal_interaction_tests {
 
         entity_sides().retire_mob(creeper.eid, false);
         mobs()
-            .lock_unpoison()
-            .retain(|m| m.eid != creeper.eid);
+            .lock_unpoison().remove_by_eid(creeper.eid);
         clients()
-            .lock_unpoison()
-            .retain(|c| c.eid != me.eid);
+            .lock_unpoison().remove_by_eid(me.eid);
     }
 
     #[test]

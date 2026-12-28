@@ -967,8 +967,7 @@ fn playerdata_export_writes_the_live_online_state_over_the_stale_snapshot() {
 
     let written = write_all_playerdata_dat(&dir).expect("playerdata export").0;
     clients()
-        .lock_unpoison()
-        .retain(|c| c.eid != 9501);
+        .lock_unpoison().remove_by_eid(9501);
     assert!(written >= 1, "the online player was written: {written}");
 
     let bytes = std::fs::read(dir.join("playerdata").join(playerdata_file_name(&uuid)))

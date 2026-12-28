@@ -820,7 +820,7 @@ struct WorldSnapshot {
     world: HashMap<DimChunkKey, HashMap<u32, u32>>,
     falling: Vec<Fall>,
     drops: Vec<Drop>,
-    clients: Vec<Arc<Client>>,
+    clients: ClientStore,
     forced: HashSet<(i32, i32)>,
     region: crate::RegionSets,
     scheduled_blocks: scheduled_ticks::ScheduledTicks,
@@ -1684,7 +1684,7 @@ fn pickup_tick_tries_the_next_player_but_never_inserts_a_stale_stack() {
     second.eid += 1;
     let first = Arc::new(first);
     let second = Arc::new(second);
-    *clients().lock_unpoison() = vec![first.clone(), second.clone()];
+    *clients().lock_unpoison() = vec![first.clone(), second.clone()].into();
     let stone = name_to_item("stone").unwrap();
     // With two eligible players, the live drop is consumed only once.
     for (full, creative) in [(false, false), (true, false), (true, true)] {
@@ -1749,7 +1749,7 @@ fn pickup_tick_refuses_a_drop_inside_its_pickup_delay() {
     // than the client being outside the broadcast audience.
     client.seen.lock_unpoison().insert(9120);
     let client = Arc::new(client);
-    *clients().lock_unpoison() = vec![client.clone()];
+    *clients().lock_unpoison() = vec![client.clone()].into();
     let delay = server_ticks(PICKUP_DELAY_GT) as i32;
     assert!(
         delay > 1,
@@ -1855,7 +1855,7 @@ fn pickup_tick_collects_at_the_delay_and_reports_the_original_count() {
     // must change, and the entity is still consumed whole.
     client.inv.lock_unpoison().insert(45, (stone, 60, vec![]));
     let client = Arc::new(client);
-    *clients().lock_unpoison() = vec![client.clone()];
+    *clients().lock_unpoison() = vec![client.clone()].into();
     drops().lock_unpoison().push(Drop {
         eid: 9130,
         x: 0.0,
@@ -1932,7 +1932,7 @@ fn pickup_tick_delay_boundary_keeps_the_partial_insert_and_leftover() {
     *client.inv.lock_unpoison() = (9..=44).map(|key| (key, (dirt, 64, vec![]))).collect();
     client.inv.lock_unpoison().insert(45, (stone, 60, vec![]));
     let client = Arc::new(client);
-    *clients().lock_unpoison() = vec![client.clone()];
+    *clients().lock_unpoison() = vec![client.clone()].into();
     let delay = server_ticks(PICKUP_DELAY_GT) as i32;
     drops().lock_unpoison().push(Drop {
         eid: 9140,
@@ -2007,7 +2007,7 @@ fn pickup_tick_delay_keeps_the_next_player_eligible() {
     second.eid += 1;
     let first = Arc::new(first);
     let second = Arc::new(second);
-    *clients().lock_unpoison() = vec![first.clone(), second.clone()];
+    *clients().lock_unpoison() = vec![first.clone(), second.clone()].into();
     let stone = name_to_item("stone").unwrap();
     let dirt = name_to_item("dirt").unwrap();
     *first.inv.lock_unpoison() = (9..=44).map(|key| (key, (dirt, 64, vec![]))).collect();
@@ -2068,7 +2068,7 @@ fn pickup_tick_excludes_spectator_and_dead_players() {
     dead.seen.lock_unpoison().insert(9201);
     let dead = Arc::new(dead);
 
-    *clients().lock_unpoison() = vec![spectator.clone(), dead.clone()];
+    *clients().lock_unpoison() = vec![spectator.clone(), dead.clone()].into();
     let stone = name_to_item("stone").unwrap();
     drops().lock_unpoison().push(Drop {
         eid: 9201,
@@ -2128,7 +2128,7 @@ fn pickup_tick_matches_1_21_1_player_touch_aabb_boundaries() {
     set_test_region(HashSet::from([(0, 0)]), HashSet::new());
     let (client, _rx) = client_pair();
     let client = Arc::new(client);
-    *clients().lock_unpoison() = vec![client.clone()];
+    *clients().lock_unpoison() = vec![client.clone()].into();
     let stone = name_to_item("stone").unwrap();
     let ready = server_ticks(PICKUP_DELAY_GT) as i32;
 
@@ -2202,7 +2202,7 @@ fn pickup_tick_enforces_target_uuid_over_closer_non_target() {
     *owner.pos_guard() = (1.2, 70.0, 0.0, 0.0, 0.0, true);
     let owner = Arc::new(owner);
 
-    *clients().lock_unpoison() = vec![closer.clone(), owner.clone()];
+    *clients().lock_unpoison() = vec![closer.clone(), owner.clone()].into();
     let stone = name_to_item("stone").unwrap();
     let ready = server_ticks(PICKUP_DELAY_GT) as i32;
 
@@ -2264,7 +2264,7 @@ fn pickup_tick_enforces_target_uuid_over_closer_non_target() {
         inv: Mutex::new(SlotMap::default()),
     });
     actors().lock_unpoison().insert("bot".into(), actor.clone());
-    *clients().lock_unpoison() = vec![closer.clone()];
+    *clients().lock_unpoison() = vec![closer.clone()].into();
     drops().lock_unpoison().push(Drop {
         eid: 9232,
         x: 0.0,
@@ -6258,7 +6258,7 @@ fn gp2_nightly_hostiles_spawn_packs_and_stop_at_the_cap() {
     let (client, _peer) = client_pair();
     *client.dim_guard() = DimId::Overworld;
     *client.pos_guard() = (0.5, 100.0, 0.5, 0.0, 0.0, true);
-    *clients().lock_unpoison() = vec![Arc::new(client)];
+    *clients().lock_unpoison() = vec![Arc::new(client)].into();
     let driver_tick = server_ticks(SPAWN_CYCLE_GT) / 2;
     let cap = MobCategory::Monster.global_cap(289) as usize;
     *mobs().lock_unpoison() = (0..cap)
@@ -8715,7 +8715,7 @@ fn chest_contract_blocked_single_double_cat_and_unblocked_barrel() {
     );
     assert!(!chest_window_blocked(win));
     sitting_cats().remove(&cat_eid);
-    mobs().lock_unpoison().retain(|m| m.eid != cat_eid);
+    mobs().lock_unpoison().remove_by_eid(cat_eid);
 
     for cell in [single, left, right] {
         set_block(cell.0, cell.1, cell.2, 0);
@@ -9437,7 +9437,7 @@ fn chest_contract_3d_ender_chest_emits_block_event_and_invalidates_on_break() {
     let _ = frames_on(&mut r_spec);
 
     // Put audience in global clients() so set_block invalidates windows on ender_a.
-    *clients().lock_unpoison() = audience.to_vec();
+    *clients().lock_unpoison() = audience.to_vec().into();
     set_block(ender_a.0, ender_a.1, ender_a.2, 0);
     assert!(v1.menus.lock_unpoison().open_chest.is_none(), "breaking ender_a closes v1");
     assert!(v2.menus.lock_unpoison().open_chest.is_none(), "breaking ender_a closes v2");
@@ -9500,7 +9500,7 @@ struct Travel4dWorld {
     world: HashMap<DimChunkKey, HashMap<u32, u32>>,
     mobs: MobStore,
     region: Region,
-    clients: Vec<Arc<Client>>,
+    clients: ClientStore,
     tick: u64,
     world_time: u64,
     ultra_warm: bool,
@@ -9960,7 +9960,7 @@ fn travel_contract_4d_mob_tick_water_and_lava_sink_without_fall_damage() {
 
     // Only the client's position matters here: it makes the chunk hot and keeps `cls` non-empty.
     let (dummy, _rx) = client_pair();
-    *clients().lock_unpoison() = vec![Arc::new(dummy)];
+    *clients().lock_unpoison() = vec![Arc::new(dummy)].into();
 
     let spider = test_mob(9501, 100, (2.5, 64.0, 2.5), 16.0);
     let blaze = test_mob(9502, 8, (6.5, 59.5, 6.5), 20.0);
@@ -11352,7 +11352,7 @@ fn tick_parallel_mob_tick_matches_serial_observably() {
             .lock_unpoison()
             .insert(36, (name_to_item("wheat").unwrap(), 1, Vec::new()));
         let client = Arc::new(dummy);
-        *clients().lock_unpoison() = vec![client.clone()];
+        *clients().lock_unpoison() = vec![client.clone()].into();
 
         let fixture: Vec<Arc<Mob>> = vec![
             test_mob(9_101, 22, (6.5, 64.0, 6.5), 10.0), // cow, tempted by wheat

@@ -1483,7 +1483,7 @@ mod block_entity_helpers {
     struct LiveWorld {
         store: BlockEntityStore,
         time: u64,
-        players: Vec<Arc<Client>>,
+        players: ClientStore,
         sessions: HashMap<i32, PlayerMechanismSession>,
         drops: Vec<Drop>,
         rng: u64,

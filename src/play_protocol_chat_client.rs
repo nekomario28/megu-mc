@@ -750,8 +750,7 @@ mod set_clientinfo_1_tests {
     impl std::ops::Drop for ViewerCleanup {
         fn drop(&mut self) {
             clients()
-                .lock_unpoison()
-                .retain(|c| c.eid != self.0);
+                .lock_unpoison().remove_by_eid(self.0);
         }
     }
 

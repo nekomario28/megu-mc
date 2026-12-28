@@ -183,8 +183,7 @@ mod decoration_placement_tests {
     impl std::ops::Drop for Registered {
         fn drop(&mut self) {
             clients()
-                .lock_unpoison()
-                .retain(|client| client.eid != self.0);
+                .lock_unpoison().remove_by_eid(self.0);
         }
     }
 

@@ -916,7 +916,7 @@ mod survival_block_parity_tests {
         let me = Arc::new(client);
         let old_clients = std::mem::replace(
             &mut *clients().lock_unpoison(),
-            vec![Arc::clone(&me)],
+            vec![Arc::clone(&me)].into(),
         );
         use_bed(&me, nether, foot);
         let frames = drain_frames(&mut peer);

@@ -733,56 +733,87 @@ store_accessors! {
     pub(crate) fn live_mob_states -> live_mob_states: EntityIntMap<LiveMobState>;
 }
 
-/// Cache-dense live mob list paired with an O(1) FxHash `eid -> slot` index.
+/// Entity rows indexed by a stable `i32` entity id inside [`IndexedStore`].
+pub(crate) trait HasEid {
+    fn eid(&self) -> i32;
+}
+
+impl HasEid for Arc<Mob> {
+    #[inline]
+    fn eid(&self) -> i32 {
+        self.eid
+    }
+}
+
+impl HasEid for Arc<Client> {
+    #[inline]
+    fn eid(&self) -> i32 {
+        self.eid
+    }
+}
+
+/// Cache-dense entity list paired with an O(1) FxHash `eid -> slot` index.
 ///
-/// `Deref<Target = [Arc<Mob>]>` preserves zero-overhead slice iteration while
-/// turning per-tick / combat / command `find(|m| m.eid == eid)` linear scans
-/// and `remove_live_mob` into O(1) operations.
-#[derive(Default, Clone)]
-pub(crate) struct MobStore {
-    list: Vec<Arc<Mob>>,
+/// `Deref<Target = [T]>` preserves zero-overhead slice iteration while turning
+/// per-tick / combat / command `find(|e| e.eid == eid)` linear scans and
+/// single-entity removals into O(1) operations.
+#[derive(Clone)]
+pub(crate) struct IndexedStore<T: HasEid> {
+    list: Vec<T>,
     by_eid: EntityIntMap<usize>,
 }
 
-impl std::ops::Deref for MobStore {
-    type Target = [Arc<Mob>];
+impl<T: HasEid> Default for IndexedStore<T> {
+    fn default() -> Self {
+        Self {
+            list: Vec::new(),
+            by_eid: EntityIntMap::default(),
+        }
+    }
+}
+
+pub(crate) type MobStore = IndexedStore<Arc<Mob>>;
+pub(crate) type ClientStore = IndexedStore<Arc<Client>>;
+
+impl<T: HasEid> std::ops::Deref for IndexedStore<T> {
+    type Target = [T];
 
     #[inline]
-    fn deref(&self) -> &[Arc<Mob>] {
+    fn deref(&self) -> &[T] {
         &self.list
     }
 }
 
-impl From<Vec<Arc<Mob>>> for MobStore {
-    fn from(list: Vec<Arc<Mob>>) -> Self {
+impl<T: HasEid> From<Vec<T>> for IndexedStore<T> {
+    fn from(list: Vec<T>) -> Self {
         let mut by_eid = EntityIntMap::with_capacity_and_hasher(list.len(), Default::default());
-        for (i, mob) in list.iter().enumerate() {
-            by_eid.insert(mob.eid, i);
+        for (i, item) in list.iter().enumerate() {
+            by_eid.insert(item.eid(), i);
         }
         Self { list, by_eid }
     }
 }
 
-impl FromIterator<Arc<Mob>> for MobStore {
-    fn from_iter<I: IntoIterator<Item = Arc<Mob>>>(iter: I) -> Self {
+impl<T: HasEid> FromIterator<T> for IndexedStore<T> {
+    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
         let mut store = Self::default();
         store.extend(iter);
         store
     }
 }
 
-impl IntoIterator for MobStore {
-    type Item = Arc<Mob>;
-    type IntoIter = std::vec::IntoIter<Arc<Mob>>;
+impl<T: HasEid> IntoIterator for IndexedStore<T> {
+    type Item = T;
+    type IntoIter = std::vec::IntoIter<T>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.list.into_iter()
     }
 }
 
-impl MobStore {
+impl<T: HasEid> IndexedStore<T> {
     #[inline]
-    pub(crate) fn get(&self, eid: i32) -> Option<&Arc<Mob>> {
+    pub(crate) fn get(&self, eid: i32) -> Option<&T> {
         let &idx = self.by_eid.get(&eid)?;
         self.list.get(idx)
     }
@@ -793,62 +824,62 @@ impl MobStore {
     }
 
     #[inline]
-    pub(crate) fn push(&mut self, mob: Arc<Mob>) {
+    pub(crate) fn push(&mut self, item: T) {
         let idx = self.list.len();
-        self.by_eid.insert(mob.eid, idx);
-        self.list.push(mob);
+        self.by_eid.insert(item.eid(), idx);
+        self.list.push(item);
     }
 
-    pub(crate) fn extend<I: IntoIterator<Item = Arc<Mob>>>(&mut self, iter: I) {
-        for mob in iter {
-            self.push(mob);
+    pub(crate) fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
+        for item in iter {
+            self.push(item);
         }
     }
 
     /// O(1) removal by entity id using swap-remove, keeping `by_eid` coherent.
-    pub(crate) fn remove_by_eid(&mut self, eid: i32) -> Option<Arc<Mob>> {
+    pub(crate) fn remove_by_eid(&mut self, eid: i32) -> Option<T> {
         let idx = self.by_eid.remove(&eid)?;
         if idx >= self.list.len() {
             return None;
         }
         let removed = self.list.swap_remove(idx);
         if let Some(moved) = self.list.get(idx) {
-            self.by_eid.insert(moved.eid, idx);
+            self.by_eid.insert(moved.eid(), idx);
         }
         Some(removed)
     }
 
     /// Order-preserving indexed removal (used by chunk eviction drain loops).
-    pub(crate) fn remove(&mut self, idx: usize) -> Arc<Mob> {
+    pub(crate) fn remove(&mut self, idx: usize) -> T {
         let removed = self.list.remove(idx);
-        self.by_eid.remove(&removed.eid);
-        for (i, mob) in self.list.iter().enumerate().skip(idx) {
-            self.by_eid.insert(mob.eid, i);
+        self.by_eid.remove(&removed.eid());
+        for (i, item) in self.list.iter().enumerate().skip(idx) {
+            self.by_eid.insert(item.eid(), i);
         }
         removed
     }
 
-    /// O(1) in-place slot replacement for `Mob.convertTo`.
-    pub(crate) fn replace_by_eid(&mut self, old_eid: i32, fresh: Arc<Mob>) -> bool {
+    /// O(1) in-place slot replacement (e.g. `Mob.convertTo`).
+    pub(crate) fn replace_by_eid(&mut self, old_eid: i32, fresh: T) -> bool {
         let Some(idx) = self.by_eid.remove(&old_eid) else {
             return false;
         };
         let Some(slot) = self.list.get_mut(idx) else {
             return false;
         };
-        let new_eid = fresh.eid;
+        let new_eid = fresh.eid();
         *slot = fresh;
         self.by_eid.insert(new_eid, idx);
         true
     }
 
-    pub(crate) fn retain(&mut self, f: impl FnMut(&Arc<Mob>) -> bool) {
+    pub(crate) fn retain(&mut self, f: impl FnMut(&T) -> bool) {
         let before = self.list.len();
         self.list.retain(f);
         if self.list.len() != before {
             self.by_eid.clear();
-            for (i, mob) in self.list.iter().enumerate() {
-                self.by_eid.insert(mob.eid, i);
+            for (i, item) in self.list.iter().enumerate() {
+                self.by_eid.insert(item.eid(), i);
             }
         }
     }
@@ -870,16 +901,16 @@ impl MobStore {
 mod mob_store_test_ext {
     use super::*;
 
-    impl MobStore {
+    impl<T: HasEid> IndexedStore<T> {
         #[inline]
-        pub(crate) fn as_slice(&self) -> &[Arc<Mob>] {
+        pub(crate) fn as_slice(&self) -> &[T] {
             &self.list
         }
 
         pub(crate) fn truncate(&mut self, len: usize) {
             if len < self.list.len() {
-                for mob in &self.list[len..] {
-                    self.by_eid.remove(&mob.eid);
+                for item in &self.list[len..] {
+                    self.by_eid.remove(&item.eid());
                 }
                 self.list.truncate(len);
             }

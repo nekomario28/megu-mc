@@ -2674,7 +2674,6 @@ let mob = new_live_mob(
             .lock_unpoison()
             .remove(&me.eid);
         clients()
-            .lock_unpoison()
-            .retain(|client| client.eid != 4317);
+            .lock_unpoison().remove_by_eid(4317);
     }
 }

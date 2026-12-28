@@ -1043,11 +1043,11 @@ impl std::ops::Drop for Client {
         unregister_socket_wire(socket_key(socket));
     }
 }
-static CLIENTS: OnceLock<Mutex<Vec<Arc<Client>>>> = OnceLock::new();
+static CLIENTS: OnceLock<Mutex<ClientStore>> = OnceLock::new();
 const PLAYER_ENTITY_TYPE: i64 = 128; // minecraft:player in 1.21.1
 static NEXT_EID: AtomicI32 = AtomicI32::new(1000);
-fn clients() -> &'static Mutex<Vec<Arc<Client>>> {
-    CLIENTS.get_or_init(|| Mutex::new(Vec::new()))
+fn clients() -> &'static Mutex<ClientStore> {
+    CLIENTS.get_or_init(|| Mutex::new(ClientStore::default()))
 }
 /// The entity ids whose login identity the server verified (online-mode session
 /// check or Velocity forwarding). Login stamps the mark; every disconnect path
@@ -1364,7 +1364,7 @@ fn head_rot(eid: i32, yaw: f32) -> Vec<u8> {
 /// before the rule was written down, so the rule is a function rather than a
 /// comment that the next caller has to find.
 fn client_snapshot() -> Vec<Arc<Client>> {
-    clients().lock_unpoison().iter().cloned().collect()
+    clients().lock_unpoison().to_vec()
 }
 /// Send one packet to every client the predicate accepts. The snapshot is taken
 /// before any send, so the lock order above is structural rather than remembered.

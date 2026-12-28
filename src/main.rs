@@ -9852,8 +9852,7 @@ fn w1_tick_tnt_minecarts(carts: &[(i32, DimId, [f64; 3])]) {
     }
     for (eid, dim, pos) in detonate {
         mobs()
-            .lock_unpoison()
-            .retain(|m| m.eid != eid);
+            .lock_unpoison().remove_by_eid(eid);
         w1_vehicle_phys()
             .remove(&eid);
         let mut remove_pkt = Vec::new();
@@ -31887,8 +31886,7 @@ fn broadcast_admin_feedback(source: &str, message: &str) {
         return;
     }
     let connected: Vec<Arc<Client>> = clients()
-        .lock_unpoison()
-        .clone();
+        .lock_unpoison().to_vec();
     if connected.is_empty() {
         return;
     }
@@ -38768,7 +38766,7 @@ mod sky_tower_parity_tests {
         drops: Vec<Drop>,
         drop_dims: EntityIntMap<DimId>,
         mobs: MobStore,
-        clients: Vec<Arc<Client>>,
+        clients: ClientStore,
         arrows: Vec<Arrow>,
         entity_dims: EntityIntMap<DimId>,
         generated: generated_content::Content,
@@ -39419,7 +39417,7 @@ mod mineshaft_runtime_tests {
         entity_containers: HashMap<EntityContainerKey, SlotMap>,
         drops: Vec<Drop>,
         mobs: MobStore,
-        clients: Vec<Arc<Client>>,
+        clients: ClientStore,
         forced: HashSet<(i32, i32)>,
         generated: generated_content::Content,
         region: RegionSets,
@@ -43418,8 +43416,7 @@ mod vanilla_leash_tests {
         fn drop(&mut self) {
             for &eid in &self.eids {
                 mobs()
-                    .lock_unpoison()
-                    .retain(|m| m.eid != eid);
+                    .lock_unpoison().remove_by_eid(eid);
                 live_mob_states()
                     .remove(&eid);
                 mob_custom_names()
@@ -44081,7 +44078,7 @@ mod mega_w2_tests {
         retire_mob_side_tables(pig.eid, pig.etype, false);
         assert!(!creeper_ignited().contains(&pig.eid));
         assert!(!mob_effects().contains_key(&pig.eid));
-        mobs().lock_unpoison().retain(|m| m.eid != pig.eid);
+        mobs().lock_unpoison().remove_by_eid(pig.eid);
 
         // 4. `retire_block_entity_dim` clears auxiliary per-block-pos tables on identity change.
         let dim = DimId::Overworld;
@@ -44151,7 +44148,7 @@ mod mega_w2_tests {
             "Poison must stop at 1.0 HP (got {hp_after_poison})"
         );
         retire_mob_side_tables(pig.eid, pig.etype, false);
-        mobs().lock_unpoison().retain(|m| m.eid != pig.eid);
+        mobs().lock_unpoison().remove_by_eid(pig.eid);
 
         // 2. Multi-dim chest pairing: breaking one half of a Nether double chest
         //    repairs the surviving half back to `type=single` via `commit_block_cell_hooks_dim`.
@@ -44232,8 +44229,7 @@ mod mega_w2_tests {
         );
         retire_mob_side_tables(z_eid, mob.etype, false);
         mobs()
-            .lock_unpoison()
-            .retain(|m| m.eid != z_eid);
+            .lock_unpoison().remove_by_eid(z_eid);
     }
 
     #[test]
@@ -46408,8 +46404,7 @@ mod main_rs_ops_tests {
         // The same cell with an ordinary player must press it, or the assertion
         // above would pass for a scan that never saw the plate.
         clients()
-            .lock_unpoison()
-            .retain(|c| c.eid != spectator.eid);
+            .lock_unpoison().remove_by_eid(spectator.eid);
         let survival = place(948_102, 0);
         pressure_plate_tick();
         let after_player = overlay_block_dim(DimId::Overworld, x, y, z);
@@ -46420,8 +46415,7 @@ mod main_rs_ops_tests {
         );
         // Clean up: the client fixture, the contact set and the fixture cell.
         clients()
-            .lock_unpoison()
-            .retain(|c| c.eid != survival.eid);
+            .lock_unpoison().remove_by_eid(survival.eid);
         powered_plates()
             .lock_unpoison()
             .clear();
@@ -46456,7 +46450,7 @@ mod entity_ticking_window_tests {
     /// fire registry only for the ids it touched, since it is keyed by entity id
     /// and no other fixture owns these.
     struct WindowFixture {
-        clients: Vec<Arc<Client>>,
+        clients: ClientStore,
         mobs: MobStore,
         forced: HashSet<(i32, i32)>,
         tick: u64,
@@ -46641,7 +46635,7 @@ mod entity_ticking_window_tests {
             mob.fire_ticks.set(40);
         }
         let (me, _peer) = player(9_604, DimId::Overworld, (0.5, 64.0, 0.5));
-        *clients().lock_unpoison() = vec![me];
+        *clients().lock_unpoison() = vec![me].into();
         *mobs().lock_unpoison() =
             vec![near.clone(), distant.clone(), elsewhere.clone()].into();
         refresh_hot();
@@ -48133,8 +48127,7 @@ mod wave49_phase7_parity_tests {
             .map(|s| s.1)
             .unwrap_or(0);
         mobs()
-            .lock_unpoison()
-            .retain(|m| m.eid != stand_eid);
+            .lock_unpoison().remove_by_eid(stand_eid);
 
         assert!(handled);
         assert_eq!(equipped, Some((helmet, 1)));
@@ -48246,8 +48239,7 @@ mod wave49_phase7_parity_tests {
 
         // Cleanup
         mobs()
-            .lock_unpoison()
-            .retain(|m| m.eid != cart_eid);
+            .lock_unpoison().remove_by_eid(cart_eid);
         tnt_minecart_fuses()
             .remove(&cart_eid);
         for dx in 0..=9 {

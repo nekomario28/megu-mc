@@ -1345,9 +1345,7 @@ fn live_mount_forget(eid: i32) {
     for (passenger, at) in freed {
         let client = {
             clients()
-                .lock_unpoison()
-                .iter()
-                .find(|c| c.eid == passenger)
+                .lock_unpoison().get(passenger)
                 .cloned()
         };
         if let Some(client) = client {

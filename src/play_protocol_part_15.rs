@@ -1179,7 +1179,7 @@ fn handle(s: TcpStream) {
 /// disconnect path does. Each step is idempotent, so running it after the
 /// `Drop` guard's own teardown (or after a partial teardown) is safe.
 fn forget_live_client(eid: i32) {
-    clients().lock_unpoison().retain(|c| c.eid != eid);
+    clients().lock_unpoison().remove_by_eid(eid);
     live_mount_forget(eid);
     forget_per_eid_state(eid);
 }

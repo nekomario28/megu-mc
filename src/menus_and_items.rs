@@ -26204,7 +26204,7 @@ mod p5a_beacon_tests {
         store: BlockEntityStore,
         cells: Vec<(DimBlockPos, u32)>,
         sessions: HashMap<i32, PlayerMechanismSession>,
-        players: Vec<Arc<Client>>,
+        players: ClientStore,
     }
 
     #[cfg(all(test, megu_vanilla_data))]
@@ -27748,7 +27748,7 @@ mod qol_death_restore_tests {
     }
     /// Save/restore for the shared fixtures the live `drop_tick` reads.
     struct DeathDropWorld {
-        clients: Vec<Arc<Client>>,
+        clients: ClientStore,
         drops: Vec<Drop>,
         hints: DeathSlotHintTable,
         region: RegionSets,
@@ -33257,7 +33257,7 @@ mod mega_scale_xp_tests {
     /// touches. Restored on `Drop`, so a failed assertion still leaves the
     /// next test a clean world.
     struct MegaXpWorld {
-        clients: Vec<Arc<Client>>,
+        clients: ClientStore,
         drops: Vec<Drop>,
         drop_pending: EntityIntSet,
         xps: Vec<Xp>,
@@ -36000,21 +36000,15 @@ mod vanilla_1211_parity_tests {
     }
 
     struct FurnaceXpWorld {
-        clients: Vec<Arc<Client>>,
-        xps: Vec<Xp>,
+        _clients: crate::test_support::MutexLease<ClientStore>,
+        _xps: crate::test_support::MutexLease<Vec<Xp>>,
     }
     impl FurnaceXpWorld {
         fn take() -> Self {
             Self {
-                clients: std::mem::take(&mut *clients().lock_unpoison()),
-                xps: std::mem::take(&mut *xps().lock_unpoison()),
+                _clients: crate::test_support::MutexLease::take(clients()),
+                _xps: crate::test_support::MutexLease::take(xps()),
             }
-        }
-    }
-    impl std::ops::Drop for FurnaceXpWorld {
-        fn drop(&mut self) {
-            *clients().lock_unpoison() = std::mem::take(&mut self.clients);
-            *xps().lock_unpoison() = std::mem::take(&mut self.xps);
         }
     }
 

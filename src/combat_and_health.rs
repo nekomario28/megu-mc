@@ -4085,7 +4085,7 @@ fn loot_participant(eid: i32) -> (Option<String>, bool) {
     if eid <= 0 {
         return (None, false);
     }
-    if clients().lock_unpoison().iter().any(|client| client.eid == eid) {
+    if clients().lock_unpoison().contains_eid(eid) {
         return (name_to_etype("player").and_then(loot_entity_type), true);
     }
     let mob = mobs().lock_unpoison().get(eid).cloned();
@@ -4116,9 +4116,7 @@ fn loot_attacker_equipment(
     if attacker <= 0 {
         return (None, enchantments);
     }
-    let client = clients().lock_unpoison()
-        .iter()
-        .find(|client| client.eid == attacker)
+    let client = clients().lock_unpoison().get(attacker)
         .cloned();
     if let Some(client) = client {
         let selected = client.held.get();
@@ -4169,9 +4167,7 @@ fn loot_attacker_luck(attacker: i32) -> f32 {
     }
     // The `clients()` guard must be released before the per-client effect lock:
     // other lanes take them in the opposite nesting order.
-    let client = clients().lock_unpoison()
-        .iter()
-        .find(|client| client.eid == attacker)
+    let client = clients().lock_unpoison().get(attacker)
         .cloned();
     let Some(client) = client else { return 0.0 };
     // `Eff.id` is the zero-based internal form; the effect-attribute helpers
@@ -6030,9 +6026,7 @@ fn arrow_strike_mob(a: &Arrow, m: &Mob, mob_dead: &mut Vec<(i32, i64, f64, f64, 
     }
     if dh <= 0.0 {
         mob_dead.push((m.eid, m.etype, mx, my, mz));
-        let on = clients().lock_unpoison()
-            .iter()
-            .find(|c| c.eid == a.owner)
+        let on = clients().lock_unpoison().get(a.owner)
             .map(|c| c.name.clone());
         if let Some(on) = on {
             adv_event(&on, "player_killed_entity", Some(m.etype));
@@ -9903,9 +9897,7 @@ fn note_mob_hurt_advancement_facts(mob: &Mob, dealt: f32, source: &DamageSource<
     let Some(attacker) = source.cause.or(source.direct) else {
         return;
     };
-    let Some(me) = clients().lock_unpoison()
-        .iter()
-        .find(|client| client.eid == attacker)
+    let Some(me) = clients().lock_unpoison().get(attacker)
         .cloned()
     else {
         return;
@@ -10655,25 +10647,23 @@ mod p1_combat_tests {
     /// Restores the shared tick clock and clears the per-player combat maps the
     /// fixture eid/name can collide on across tests.
     struct CombatGuard {
-        time: u64,
+        _time: crate::test_support::AtomicU64Lease,
     }
     impl CombatGuard {
         fn new() -> Self {
             Self {
-                time: TICK_IDX.swap(0, Ordering::Relaxed),
+                _time: crate::test_support::AtomicU64Lease::swap(&TICK_IDX, 0),
             }
         }
     }
     impl std::ops::Drop for CombatGuard {
         fn drop(&mut self) {
-            TICK_IDX.store(self.time, Ordering::Relaxed);
             attack_tickers().remove(&4242);
             equip_attrs().remove("totem-test");
             synced_equip_attrs().remove(&4242);
-            mobs().lock_unpoison().retain(|m| m.eid != 4242);
+            mobs().lock_unpoison().remove_by_eid(4242);
             mace_smashes().remove(&4242);
-            clients().lock_unpoison()
-                .retain(|c| c.eid != 4242);
+            clients().lock_unpoison().remove_by_eid(4242);
         }
     }
 
@@ -11547,7 +11537,7 @@ mod p1_combat_tests {
         // The radial pulse knocked the nearby mob away from the burst.
         let mp = *mob.pos.lock_unpoison();
         assert!(mp.0 > 0.4, "mace smash pulse pushes mobs away, got {}", mp.0);
-        mobs().lock_unpoison().retain(|m| m.eid != 4243);
+        mobs().lock_unpoison().remove_by_eid(4243);
     }
 
     #[test]
@@ -11981,18 +11971,17 @@ mod p5a_parity_tests {
     /// Restores the fire map and tick clock around a test so eids and tick
     /// counts cannot collide between cases.
     struct FireGuard {
-        time: u64,
+        _time: crate::test_support::AtomicU64Lease,
     }
     impl FireGuard {
         fn new() -> Self {
             Self {
-                time: TICK_IDX.swap(0, Ordering::Relaxed),
+                _time: crate::test_support::AtomicU64Lease::swap(&TICK_IDX, 0),
             }
         }
     }
     impl std::ops::Drop for FireGuard {
         fn drop(&mut self) {
-            TICK_IDX.store(self.time, Ordering::Relaxed);
             mob_fire_ticks().clear();
         }
     }
@@ -12487,8 +12476,7 @@ mod vanilla_combat2_tests {
             for (dim, x, y, z, st) in self.blocks.drain(..) {
                 set_block_dim(dim, x, y, z, st);
             }
-            clients().lock_unpoison()
-                .retain(|c| c.eid != 4242);
+            clients().lock_unpoison().remove_by_eid(4242);
             arrows().lock_unpoison()
                 .retain(|a| a.eid != 99901);
             drops().lock_unpoison()
@@ -13528,8 +13516,7 @@ mod vanilla_combat2_tests {
         combat2_state_tick();
         assert_eq!(*charge.hp.lock_unpoison(), 0.0,
             "solid contact bursts the charge through wind_charge_burst");
-        mobs().lock_unpoison()
-            .retain(|m| m.eid != charge.eid);
+        mobs().lock_unpoison().remove_by_eid(charge.eid);
 
         // Cauldron extinguish: a burning mob standing in a water cauldron is
         // quenched and the level drops — `mob_hurt_window_tick` runs this
@@ -13555,7 +13542,7 @@ mod vanilla_combat2_tests {
             Some("1"),
             "extinguishing drops one cauldron level",
         );
-        mobs().lock_unpoison().retain(|m| m.eid != mob.eid);
+        mobs().lock_unpoison().remove_by_eid(mob.eid);
 
         // Totem: the live damage path's totem check keeps the holder alive.
         let (client, _rx) = client_pair();
@@ -13820,7 +13807,7 @@ mod mega_scale_t1t3_tests {
         drop_pending: EntityIntSet,
         xps: Vec<Xp>,
         queue: std::collections::VecDeque<MegaBlastJob>,
-        clients: Vec<Arc<Client>>,
+        clients: ClientStore,
         forced: HashSet<(i32, i32)>,
         region: RegionSets,
         rng: u64,
@@ -14159,7 +14146,7 @@ mod dim_entity_tests {
         xps: Vec<Xp>,
         entity_dims: EntityIntMap<DimId>,
         queue: std::collections::VecDeque<MegaBlastJob>,
-        clients: Vec<Arc<Client>>,
+        clients: ClientStore,
         forced: HashSet<(i32, i32)>,
         region: RegionSets,
         rng: u64,
@@ -14544,8 +14531,7 @@ mod dim_entity_tests {
             );
         });
         clients()
-            .lock_unpoison()
-            .retain(|registered| registered.eid != client.eid);
+            .lock_unpoison().remove_by_eid(client.eid);
     }
 
     #[test]
@@ -14858,8 +14844,7 @@ mod dim_entity_tests {
             );
         }
         clients()
-            .lock_unpoison()
-            .retain(|registered| registered.eid != 991_001);
+            .lock_unpoison().remove_by_eid(991_001);
     }
 
     /// `/kill`, `/damage`, `/execute kill`, conduit and instant-damage magic all
@@ -15329,32 +15314,24 @@ mod dim_entity_pure_tests {
     /// Save/restore the orb rows, the model table and the eid->DimId table so
     /// each test starts from empty stores even after a failed assertion.
     struct OrbStores {
-        xps: Vec<Xp>,
+        _xps: crate::test_support::MutexLease<Vec<Xp>>,
         model: HashMap<i32, xp_orbs::XpOrb>,
-        entity_dims: EntityIntMap<DimId>,
+        _entity_dims: crate::test_support::RwLockLease<EntityIntMap<DimId>>,
     }
 
     impl OrbStores {
         fn take() -> Self {
             Self {
-                xps: std::mem::take(&mut *xps().lock_unpoison()),
-                model: std::mem::take(
-                    &mut *xp_orb_model(),
-                ),
-                entity_dims: std::mem::take(
-                    &mut *entity_dims().write_unpoison(),
-                ),
+                _xps: crate::test_support::MutexLease::take(xps()),
+                model: std::mem::take(&mut *xp_orb_model()),
+                _entity_dims: crate::test_support::RwLockLease::take(entity_dims()),
             }
         }
     }
 
     impl std::ops::Drop for OrbStores {
         fn drop(&mut self) {
-            *xps().lock_unpoison() = std::mem::take(&mut self.xps);
-            *xp_orb_model() =
-                std::mem::take(&mut self.model);
-            *entity_dims().write_unpoison() =
-                std::mem::take(&mut self.entity_dims);
+            *xp_orb_model() = std::mem::take(&mut self.model);
         }
     }
 
@@ -17142,7 +17119,7 @@ mod player_mechanics_parity_tests {
         assert!((0.6..=1.4).contains(&pitch));
 
         crate::set_block_dim(DimId::Overworld, 8, 64, 8, prior);
-        clients().lock_unpoison().retain(|c| c.eid != 997_001);
+        clients().lock_unpoison().remove_by_eid(997_001);
         water_touch_states()
             .remove(&997_001);
     }
@@ -17559,7 +17536,7 @@ mod w41_gameplay_p2_combat_tests {
         );
         let hp_shielded = *cl.hp.lock_unpoison();
 
-        clients().lock_unpoison().retain(|c| c.eid != eid);
+        clients().lock_unpoison().remove_by_eid(eid);
         TICK_IDX.store(saved_tick, Ordering::Relaxed);
         for ((x, y, z), st) in saved {
             set_block(x, y, z, st);
@@ -17619,7 +17596,7 @@ mod w41_gameplay_p2_combat_tests {
         };
         let mut dead = Vec::new();
         let strike = arrow_strike_mob(&arrow, &mob, &mut dead);
-        clients().lock_unpoison().retain(|c| c.eid != viewer_eid);
+        clients().lock_unpoison().remove_by_eid(viewer_eid);
 
         assert_eq!(strike, ArrowStrike::Hit);
         let mut saw_motion = false;
@@ -17734,8 +17711,7 @@ mod combat_advancement_trigger_tests {
             "a popped totem fires used_totem with the totem stack"
         );
         clients()
-            .lock_unpoison()
-            .retain(|client| client.eid != 4330);
+            .lock_unpoison().remove_by_eid(4330);
         adv_done()
             .remove(&pname);
         adv_prog()
@@ -17781,10 +17757,9 @@ mod combat_advancement_trigger_tests {
             .get(&me.uuid)
             .map(|stats| stats.get(StatCategory::KilledBy, zombie as i32));
         assert_eq!(killed_by, Some(1), "the killer's registry type counts the kill");
-        mobs().lock_unpoison().retain(|mob| mob.eid != 7001);
+        mobs().lock_unpoison().remove_by_eid(7001);
         clients()
-            .lock_unpoison()
-            .retain(|client| client.eid != 4331);
+            .lock_unpoison().remove_by_eid(4331);
         player_stats()
             .lock_unpoison()
             .remove(&me.uuid);

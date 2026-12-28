@@ -515,7 +515,7 @@ mod bot_net2_tests {
 
     #[cfg(megu_vanilla_data)]
     struct BotNet2World {
-        clients: Vec<Arc<Client>>,
+        clients: ClientStore,
         mobs: MobStore,
         states: EntityIntMap<LiveMobState>,
         world: HashMap<DimChunkKey, HashMap<u32, u32>>,
@@ -654,7 +654,7 @@ mod bot_net2_tests {
         owner_c.uuid = [7u8; 16];
         *owner_c.pos_guard() =
             (0.5, 64.0, 0.5, 0.0, 0.0, true);
-        *clients().lock_unpoison() = vec![Arc::new(owner_c)];
+        *clients().lock_unpoison() = vec![Arc::new(owner_c)].into();
 
         let wolf = tamed_wolf((13.5, 64.0, 0.5), [7u8; 16], false);
         refresh_hot();
@@ -692,7 +692,7 @@ mod bot_net2_tests {
         owner_c.uuid = [9u8; 16];
         *owner_c.pos_guard() =
             (0.5, 64.0, 0.5, 0.0, 0.0, true);
-        *clients().lock_unpoison() = vec![Arc::new(owner_c)];
+        *clients().lock_unpoison() = vec![Arc::new(owner_c)].into();
 
         let wolf = tamed_wolf((-13.5, 64.0, 0.5), [9u8; 16], true);
         refresh_hot();

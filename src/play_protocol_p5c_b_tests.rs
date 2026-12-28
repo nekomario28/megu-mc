@@ -753,7 +753,7 @@
             );
             // Clean up the mount so other tests see an empty graph.
             live_mount_forget(me.eid);
-            mobs().lock_unpoison().retain(|m| m.eid != boat_eid);
+            mobs().lock_unpoison().remove_by_eid(boat_eid);
             gateway_warps().remove(&boat_eid);
         }
 
@@ -777,7 +777,7 @@
                 "the endermite lands at the player's pre-teleport position"
             );
             assert_eq!(last.dim, DimId::Overworld);
-            mobs().lock_unpoison().retain(|m| m.eid != last.eid);
+            mobs().lock_unpoison().remove_by_eid(last.eid);
             assert!(
                 !pearl_landed_endermite(DimId::Overworld, 5.5, 65.0, 5.5, 7),
                 "a non-multiple-of-20 roll spawns nothing"

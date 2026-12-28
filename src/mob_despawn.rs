@@ -1067,8 +1067,7 @@ mod mob_despawn_tests {
             "a monster 1000 blocks from the only same-dimension player must discard"
         );
         crate::clients()
-            .lock_unpoison()
-            .retain(|c| c.eid != 4242);
+            .lock_unpoison().remove_by_eid(4242);
     }
 
     #[test]
@@ -1680,8 +1679,7 @@ mod mob_despawn_tests {
             .lock_unpoison()
             .retain(|mob| !(90_000..100_000).contains(&mob.eid));
         crate::clients()
-            .lock_unpoison()
-            .retain(|client| client.eid != 4242);
+            .lock_unpoison().remove_by_eid(4242);
     }
 
     fn place_despawn_player_at(pos: (f64, f64, f64)) {
@@ -1789,8 +1787,7 @@ mod mob_despawn_tests {
 
         DIFFICULTY.store(0, Ordering::Relaxed);
         crate::clients()
-            .lock_unpoison()
-            .retain(|client| client.eid != 4242);
+            .lock_unpoison().remove_by_eid(4242);
         {
             let mut live = mobs().lock_unpoison();
             register_live_mob_for_despawn(&mut live, zombie(90_031, (0.0, 70.0, 0.0)));

@@ -293,7 +293,7 @@ pub(crate) struct WorldStateSnapshot {
     /// drops, XP orbs, arrows, bobbers, pearls, primed TNT, mobs and the entity-keyed side tables.
     /// This is the loader's owner of exactly these stores, so a fixture cannot forget a pool.
     entities: WorldOwnedEntityState,
-    clients: Vec<std::sync::Arc<crate::Client>>,
+    clients: crate::ClientStore,
     region: crate::RegionSets,
     forced: std::collections::HashSet<(i32, i32)>,
     scheduled_blocks: crate::scheduled_ticks::ScheduledTicks,
@@ -549,6 +549,70 @@ impl<T: Default + 'static> MutexLease<T> {
 impl<T: Default + 'static> std::ops::Drop for MutexLease<T> {
     fn drop(&mut self) {
         *self.lock.lock_unpoison() = std::mem::take(&mut self.saved);
+    }
+}
+
+/// Generic RAII swap-and-restore lease for any global `RwLock<T>`.
+pub(crate) struct RwLockLease<T: Default + 'static> {
+    lock: &'static std::sync::RwLock<T>,
+    saved: T,
+}
+
+impl<T: Default + 'static> RwLockLease<T> {
+    pub(crate) fn take(lock: &'static std::sync::RwLock<T>) -> Self {
+        let saved = std::mem::take(&mut *lock.write_unpoison());
+        Self { lock, saved }
+    }
+}
+
+impl<T: Default + 'static> std::ops::Drop for RwLockLease<T> {
+    fn drop(&mut self) {
+        *self.lock.write_unpoison() = std::mem::take(&mut self.saved);
+    }
+}
+
+/// Generic RAII swap-and-restore lease for any global `AtomicU64`.
+pub(crate) struct AtomicU64Lease {
+    atom: &'static std::sync::atomic::AtomicU64,
+    saved: u64,
+}
+
+impl AtomicU64Lease {
+    pub(crate) fn swap(atom: &'static std::sync::atomic::AtomicU64, value: u64) -> Self {
+        let saved = atom.swap(value, std::sync::atomic::Ordering::Relaxed);
+        Self { atom, saved }
+    }
+}
+
+impl std::ops::Drop for AtomicU64Lease {
+    fn drop(&mut self) {
+        self.atom.store(self.saved, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// RAII temporary working directory for isolated datapack / command tests.
+/// Creates a fresh temp directory, switches cwd into it, and restores cwd +
+/// cleans up the directory on `Drop`.
+pub(crate) struct TempCwdDir {
+    path: std::path::PathBuf,
+    previous: std::path::PathBuf,
+}
+
+impl TempCwdDir {
+    pub(crate) fn enter(tag: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("spine-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir(&path).expect("create temp cwd dir");
+        let previous = std::env::current_dir().expect("read current dir");
+        std::env::set_current_dir(&path).expect("enter temp cwd dir");
+        Self { path, previous }
+    }
+}
+
+impl std::ops::Drop for TempCwdDir {
+    fn drop(&mut self) {
+        let _ = std::env::set_current_dir(&self.previous);
+        let _ = std::fs::remove_dir_all(&self.path);
     }
 }
 

@@ -1194,9 +1194,7 @@ fn dispatch_entity_inside(me: &Client, step: &MoveStep, feet: u32) -> bool {
             let already_in = me.in_portal.get();
             if !already_in {
                 let client_arc = clients()
-                    .lock_unpoison()
-                    .iter()
-                    .find(|c| c.eid == me.eid)
+                    .lock_unpoison().get(me.eid)
                     .cloned();
                 if let Some(client_arc) = client_arc {
                     let (_, _, _, yaw, pitch, _) =

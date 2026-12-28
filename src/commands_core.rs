@@ -5990,8 +5990,7 @@ mod w26_scoreboard_bossbar_tests {
 
         let _ = run_scoreboard_command(&["objectives", "remove", obj], None);
         clients()
-            .lock_unpoison()
-            .retain(|c| c.eid != client.eid);
+            .lock_unpoison().remove_by_eid(client.eid);
     }
 
     #[test]
@@ -18266,8 +18265,8 @@ mod p5f_parity_tests {
             c.inv.lock_unpoison().get(&held).map(|s| (s.0, s.1)),
             Some((emerald, 1))
         );
-        clients().lock_unpoison().retain(|cl| cl.eid != c.eid);
-        mobs().lock_unpoison().retain(|m| m.eid != peid);
+        clients().lock_unpoison().remove_by_eid(c.eid);
+        mobs().lock_unpoison().remove_by_eid(peid);
         undo_emerald();
         undo_fixed();
 
@@ -19079,8 +19078,7 @@ mod issue225_parity_tests {
 
     fn c225_remove_client(client: &Client) {
         clients()
-            .lock_unpoison()
-            .retain(|c| c.eid != client.eid);
+            .lock_unpoison().remove_by_eid(client.eid);
     }
 
     // #225.1 — `hotbar.N` maps to the window-0 hotbar band 36..44 and
@@ -19454,8 +19452,7 @@ mod issue225_parity_tests {
         assert_eq!(read_varint(&mut body), Some(1));
 
         mobs()
-            .lock_unpoison()
-            .retain(|m| m.eid != mob.eid);
+            .lock_unpoison().remove_by_eid(mob.eid);
         mob_effects()
             .remove(&mob.eid);
         c225_remove_client(&client);
@@ -19544,8 +19541,7 @@ mod issue225_parity_tests {
 
         for mob in [golem, zombie] {
             mobs()
-                .lock_unpoison()
-                .retain(|m| m.eid != mob.eid);
+                .lock_unpoison().remove_by_eid(mob.eid);
             clear_entity_dim(mob.eid);
             mob_last_hurt_amount().remove(&mob.eid);
         }
@@ -20757,7 +20753,7 @@ mod audit1_advancement_tests {
             None,
             Some(&conditions),
         ));
-        clients().lock_unpoison().retain(|client| client.eid != 4242);
+        clients().lock_unpoison().remove_by_eid(4242);
     }
 
     /// The vanilla advancement a criterion belongs to, read from the data pack
@@ -20820,8 +20816,7 @@ mod audit1_advancement_tests {
             .push(Arc::new(client));
         body(&pname);
         clients()
-            .lock_unpoison()
-            .retain(|client| client.eid != eid);
+            .lock_unpoison().remove_by_eid(eid);
     }
 
     #[test]
@@ -21371,8 +21366,7 @@ mod vanilla_command_feedback_tests {
 
     fn drop_feedback_client(eid: i32, name: &str) {
         clients()
-            .lock_unpoison()
-            .retain(|client| client.eid != eid);
+            .lock_unpoison().remove_by_eid(eid);
         ops_registry()
             .lock_unpoison()
             .entries
@@ -21926,8 +21920,7 @@ mod gcmd2a_tests {
         );
 
         clients()
-            .lock_unpoison()
-            .retain(|candidate| candidate.eid != client.eid);
+            .lock_unpoison().remove_by_eid(client.eid);
     }
 
     /// `scoreboard objectives modify <obj> displayautoupdate|numberformat`.
@@ -22451,8 +22444,7 @@ mod gcmd2c_tests {
         run_command_ctx(&ctx, "/scoreboard objectives remove gcmd2c_nf", &mut None);
         run_command_ctx(&ctx, "/scoreboard objectives remove gcmd2c_nf2", &mut None);
         clients()
-            .lock_unpoison()
-            .retain(|candidate| candidate.eid != client.eid);
+            .lock_unpoison().remove_by_eid(client.eid);
     }
 }
 

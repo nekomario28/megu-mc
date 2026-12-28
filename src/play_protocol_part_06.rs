@@ -503,8 +503,7 @@ fn play_reconfigure_exchange(
         return false;
     }
     clients()
-        .lock_unpoison()
-        .retain(|c| c.eid != me.eid);
+        .lock_unpoison().remove_by_eid(me.eid);
     s.set_read_timeout(Some(Duration::from_millis(250))).ok();
     let t0 = Instant::now();
     loop {

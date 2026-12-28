@@ -314,8 +314,7 @@ version="3.0.0"
         live_mod_tick();
         let frame = lmb_read_frame(&mut peer, &mut Vec::new());
         clients()
-            .lock_unpoison()
-            .retain(|player| player.eid != client.eid);
+            .lock_unpoison().remove_by_eid(client.eid);
         reset_magic();
 
         assert!(no_initial_frame, "vanilla tick emitted a packet");
@@ -576,8 +575,7 @@ version="3.0.0"
         assert!(!live_mod_emit_season_sync(977_300, 0, 0.8));
         assert!(lmb_silent(&mut season_peer));
         clients()
-            .lock_unpoison()
-            .retain(|c| c.eid != 977_300);
+            .lock_unpoison().remove_by_eid(977_300);
 
         // ---- right-click harvest: seed deducted from the loot, crop replanted ----
         assert_eq!(

@@ -171,8 +171,7 @@
     impl std::ops::Drop for LiveCleanup {
         fn drop(&mut self) {
             clients()
-                .lock_unpoison()
-                .retain(|c| c.eid != self.eid);
+                .lock_unpoison().remove_by_eid(self.eid);
             DIFFICULTY.store(self.difficulty, Ordering::Relaxed);
         }
     }

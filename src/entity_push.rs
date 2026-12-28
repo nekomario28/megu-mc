@@ -388,7 +388,7 @@ mod entity_push_tests {
         mobs: MobStore,
         drops: Vec<Drop>,
         region: Region,
-        clients: Vec<Arc<Client>>,
+        clients: ClientStore,
         cramming: i32,
         tick: u64,
         rng: u64,

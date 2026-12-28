@@ -356,7 +356,7 @@ fn live_mod_tick() {
             overlay_entries,
         );
     }
-    let players = clients().lock_unpoison().clone();
+    let players = clients().lock_unpoison().to_vec();
     let connected: HashSet<[u8; 16]> = players.iter().map(|client| client.uuid).collect();
     {
         let connected_sessions: HashSet<(i32, [u8; 16])> = players

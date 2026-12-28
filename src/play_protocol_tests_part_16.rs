@@ -161,9 +161,7 @@ mod security_hardening_tests {
 
         assert!(
             !clients()
-                .lock_unpoison()
-                .iter()
-                .any(|c| c.eid == eid),
+                .lock_unpoison().contains_eid(eid),
             "panic teardown removed the client — no ghost client remains"
         );
         assert!(!authenticated_player(eid), "auth state cleared");
@@ -270,9 +268,7 @@ mod security_hardening_tests {
 
         assert!(
             !clients()
-                .lock_unpoison()
-                .iter()
-                .any(|client| client.eid == me.eid),
+                .lock_unpoison().contains_eid(me.eid),
             "EOF cleanup unregisters the client before reconnect"
         );
         assert!(
@@ -400,8 +396,7 @@ mod security_hardening_tests {
             "old session receives the translatable duplicate-login disconnect"
         );
         clients()
-            .lock_unpoison()
-            .retain(|c| c.eid != me.eid);
+            .lock_unpoison().remove_by_eid(me.eid);
     }
 
     /// H1 (a): a repeat REQ1 for the same `(dim, chunk, resolution)` serves the
@@ -1369,8 +1364,7 @@ mod aeronautics_portal_transfer_tests {
     impl std::ops::Drop for PortalTransferCleanup {
         fn drop(&mut self) {
             clients()
-                .lock_unpoison()
-                .retain(|client| client.eid != self.eid);
+                .lock_unpoison().remove_by_eid(self.eid);
             aeronautics_bridge_remove_portal_gate(self.gate_id);
             aeronautics_portal_endpoint_gates()
                 .lock_unpoison()
@@ -1484,8 +1478,7 @@ mod aeronautics_portal_transfer_tests {
             before_pos
         );
         clients()
-            .lock_unpoison()
-            .retain(|client| client.eid != eid);
+            .lock_unpoison().remove_by_eid(eid);
     }
 }
 
@@ -1564,8 +1557,7 @@ mod admin_wire_play_tests {
         assert!(!utility_mob_interact(&me, mob.eid, 36));
 
         mobs()
-            .lock_unpoison()
-            .retain(|m| m.eid != mob.eid);
+            .lock_unpoison().remove_by_eid(mob.eid);
         live_mob_states()
             .remove(&mob.eid);
     }
