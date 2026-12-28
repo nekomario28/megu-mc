@@ -45,8 +45,7 @@ use super::*;
             let hurt_amounts =
                 std::mem::take(&mut *mob_last_hurt_amount());
             let extras = std::mem::take(
-                &mut *data_entity_extras()
-                    .lock_unpoison(),
+                &mut *data_entity_extras(),
             );
             let rng = world_rng::saved_state();
             Self {
@@ -76,8 +75,7 @@ use super::*;
             *clients().lock_unpoison() = std::mem::take(&mut self.clients);
             *mobs().lock_unpoison() = std::mem::take(&mut self.mobs);
             *mob_last_hurt_amount() = std::mem::take(&mut self.hurt_amounts);
-            *data_entity_extras()
-                .lock_unpoison() = std::mem::take(&mut self.extras);
+            *data_entity_extras() = std::mem::take(&mut self.extras);
             world_rng::restore(self.rng);
             GR_DO_TILE_DROPS.store(self.tile_drops, Ordering::Relaxed);
             DIFFICULTY.store(self.difficulty, Ordering::Relaxed);
@@ -243,7 +241,6 @@ use super::*;
         let mut reader = brigadier::StringReader::new("{powered:1b}");
         let tag = execute_read_snbt(&mut reader, 0).expect("the powered byte parses");
         data_entity_extras()
-            .lock_unpoison()
             .insert("e:960001".to_owned(), tag);
         assert!(creeper_powered(960_001));
 

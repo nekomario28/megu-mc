@@ -201,7 +201,6 @@ fn nether_portal_target(dim: DimId, bx: i32, by: i32, bz: i32) -> Option<(DimId,
     let policy = portal_search_policy(dim, ndim);
     let (nx, nz) = (bx as f64 * policy.scale_xz, bz as f64 * policy.scale_xz);
     let (min_x, min_z, max_x, max_z) = world_border()
-        .lock_unpoison()
         .bounds(border_now_ms());
     let (nx, nz) = (nx.clamp(min_x, max_x), nz.clamp(min_z, max_z));
     let ny = (by as f64).clamp(

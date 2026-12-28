@@ -114,7 +114,6 @@ fn evicted_regions() -> &'static LockedMap<(DimId, i32, i32), EvictedRegionArchi
 fn live_spawn_ticket_chunks() -> HashSet<DimChunkKey> {
     let (sx, _, sz, _) = *WORLD_SPAWN.lock_unpoison();
     let radius = command_gamerules()
-        .lock_unpoison()
         .get("spawnChunkRadius")
         .copied()
         .unwrap_or(2)
@@ -158,7 +157,6 @@ fn live_client_view_chunks() -> HashSet<DimChunkKey> {
 fn live_chunk_is_ticketed(dim: DimId, cx: i32, cz: i32) -> bool {
     live_spawn_ticket_chunks().contains(&(dim, cx, cz))
         || forceloaded()
-            .lock_unpoison()
             .contains(&(cx, cz))
         || live_client_view_chunks().contains(&(dim, cx, cz))
 }
@@ -326,9 +324,8 @@ fn drain_chunk_entities(dim: DimId, cx: i32, cz: i32) -> (usize, Vec<ParkedMob>,
             .lock_unpoison()
             .remove(&eid);
         let tags = tags()
-            .lock_unpoison()
             .remove_entity(eid);
-        let (attrs_map, selector_attrs) = attrs().lock_unpoison().remove_mob_all(eid);
+        let (attrs_map, selector_attrs) = attrs().remove_mob_all(eid);
         parked.push(ParkedMob {
             mob,
             sides,
@@ -451,7 +448,7 @@ fn sweep_unticketed_regions(
     // The forceload set is dimension-agnostic server state — a ticket at
     // `(cx, cz)` covers that chunk in every registered dimension.
     {
-        let forced = forceloaded().lock_unpoison();
+        let forced = forceloaded();
         for dim in DimId::all_registered() {
             for &(cx, cz) in forceloaded_chunks.iter().chain(forced.iter()) {
                 covered.insert((dim, cx, cz));
@@ -555,11 +552,10 @@ fn rehydrate_evicted_chunk(dim: DimId, cx: i32, cz: i32) -> bool {
             }
             if let Some(tag_set) = parked.tags {
                 tags()
-                    .lock_unpoison()
                     .insert_entity(eid, tag_set);
             }
             {
-                let mut attrs = attrs().lock_unpoison();
+                let mut attrs = attrs();
                 if let Some(values) = parked.attrs {
                     attrs.insert_entity(eid, values);
                 }

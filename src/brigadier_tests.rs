@@ -70,7 +70,7 @@ fn execute_pipeline_forks_and_carries_each_entity_position_and_rotation() {
         "executed 2 command(s)"
     );
     assert_eq!(
-        crate::scoreboard().lock_unpoison().get("Last", "exec"),
+        crate::scoreboard().get("Last", "exec"),
         Some(7)
     );
 
@@ -127,7 +127,7 @@ fn execute_pipeline_runs_in_selected_dimension_and_evaluates_world_conditions() 
         .flatten()
         .expect("overworld biome at (32, 90, 32)");
     let biome_short = biome_here.strip_prefix("minecraft:").unwrap_or(&biome_here);
-    crate::forceloaded().lock_unpoison().insert((2, 2));
+    crate::forceloaded().insert((2, 2));
     assert_eq!(
         execute_console(&format!(
             "/execute positioned 32.5 90 32.5 if loaded ~ ~ ~ if biome ~ ~ ~ {biome_short} run setblock ~ ~ ~ stone"
@@ -192,7 +192,7 @@ fn execute_pipeline_runs_nested_commands_and_stores_result_and_success_separatel
         "Unknown command: missing_command"
     );
     assert_eq!(
-        crate::scoreboard().lock_unpoison().get("unknown", "exec"),
+        crate::scoreboard().get("unknown", "exec"),
         Some(0)
     );
     assert_eq!(
@@ -200,7 +200,7 @@ fn execute_pipeline_runs_nested_commands_and_stores_result_and_success_separatel
         "Test failed"
     );
     assert_eq!(
-        crate::scoreboard().lock_unpoison().get("untouched", "exec"),
+        crate::scoreboard().get("untouched", "exec"),
         None
     );
     assert_eq!(

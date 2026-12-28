@@ -1627,7 +1627,6 @@ fn push_nondefault(out: &mut Vec<MetaEntry>, index: u8, value: MetaValue, is_def
 /// entity's NBT extras (`Entity.DATA_CUSTOM_NAME_VISIBLE` defaults to `false`).
 fn mob_custom_name_visible(eid: i32) -> bool {
     data_entity_extras()
-        .lock_unpoison()
         .get(&format!("e:{eid}"))
         .and_then(|tag| tag.get("CustomNameVisible"))
         .and_then(data_nbt_f64)
@@ -1683,7 +1682,6 @@ fn mob_metadata_entries(mob: &Mob) -> Vec<MetaEntry> {
     // `Mob.DATA_MOB_FLAGS_ID` (15, byte): bit 0 = NoAI, bit 1 = LeftHanded.
     if short != "armor_stand" {
         let no_ai = data_entity_extras()
-            .lock_unpoison()
             .get(&format!("e:{}", mob.eid))
             .and_then(|tag| tag.get("NoAI"))
             .and_then(data_nbt_f64)
@@ -2053,7 +2051,6 @@ fn sheep_wool_color(eid: i32) -> u8 {
     explicit
         .or_else(|| {
             data_entity_extras()
-                .lock_unpoison()
                 .get(&format!("e:{eid}"))
                 .and_then(|tag| tag.get("Color"))
                 .and_then(|v| match v {

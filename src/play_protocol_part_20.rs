@@ -138,7 +138,7 @@ fn pet_collar_or_parrot_interact(client: &Client, target: i32, slot: i16) -> boo
             let removed = wolf_body_armor()
                 .remove(&target)
                 .or_else(|| {
-                    let mut ex = data_entity_extras().lock_unpoison();
+                    let mut ex = data_entity_extras();
                     let Some(ExecTag::Compound(fields)) = ex.get_entity_mut(target) else {
                         return None;
                     };
@@ -151,7 +151,6 @@ fn pet_collar_or_parrot_interact(client: &Client, target: i32, slot: i16) -> boo
                     Some((id, 1, Vec::new()))
                 });
             if let Some(ExecTag::Compound(fields)) = data_entity_extras()
-                .lock_unpoison()
                 .get_mut(&format!("e:{target}"))
             {
                 fields.remove(&NbtString::text("body_armor_item"));
@@ -436,7 +435,6 @@ fn leash_name_tag_interact(client: &Client, target: i32, slot: i16) -> bool {
             .insert(target, name.clone());
         mark_mob_named_persistent(target);
         if let ExecTag::Compound(fields) = data_entity_extras()
-            .lock_unpoison()
             .entry_entity_or_insert_with(target, || ExecTag::Compound(std::collections::BTreeMap::new()))
         {
             fields.insert(NbtString::text("PersistenceRequired"), ExecTag::Byte(1));

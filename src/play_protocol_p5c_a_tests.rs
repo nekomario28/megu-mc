@@ -92,7 +92,7 @@
     struct Rules(Vec<(&'static str, i32)>);
     impl Rules {
         fn take(names: &[&'static str]) -> Self {
-            let rules = command_gamerules().lock_unpoison();
+            let rules = command_gamerules();
             let taken = names
                 .iter()
                 .map(|name| (*name, rules.get(name).copied().unwrap_or(-1)))
@@ -100,12 +100,12 @@
             Rules(taken)
         }
         fn set(&self, name: &'static str, value: i32) {
-            command_gamerules().lock_unpoison().insert(name, value);
+            command_gamerules().insert(name, value);
         }
     }
     impl std::ops::Drop for Rules {
         fn drop(&mut self) {
-            let mut rules = command_gamerules().lock_unpoison();
+            let mut rules = command_gamerules();
             for (name, value) in self.0.drain(..) {
                 rules.insert(name, value);
             }

@@ -509,10 +509,10 @@ fn anvil_killed_imported_mob_is_not_resurrected_by_the_next_entity_export() {
 #[test]
 fn anvil_scoreboard_dat_round_trips_objectives_scores_slots_and_teams() {
     let _world = crate::world_guard();
-    let saved_board = std::mem::take(&mut *scoreboard().lock_unpoison());
-    let saved_teams = std::mem::take(&mut *teams().lock_unpoison());
-    let saved_visibilities = team_death_message_visibilities().lock_unpoison().clone();
-    team_death_message_visibilities().lock_unpoison().clear();
+    let saved_board = std::mem::take(&mut *scoreboard());
+    let saved_teams = std::mem::take(&mut *teams());
+    let saved_visibilities = team_death_message_visibilities().clone();
+    team_death_message_visibilities().clear();
     let dir = anvil_persist_dir("scoreboard");
     let path = anvil_scoreboard_dat_path(&dir).expect("scoreboard.dat path");
     std::fs::create_dir_all(path.parent().expect("data directory")).unwrap();
@@ -561,7 +561,7 @@ fn anvil_scoreboard_dat_round_trips_objectives_scores_slots_and_teams() {
     }
     team_registry.join("red", "alice").unwrap();
     team_registry.join("red", "bob").unwrap();
-    team_death_message_visibilities().lock_unpoison().insert("red".to_owned(), "never".to_owned());
+    team_death_message_visibilities().insert("red".to_owned(), "never".to_owned());
 
     write_scoreboard_dat(&path, &board, &team_registry).expect("scoreboard.dat write");
     assert!(path.is_file(), "the write lands under <world>/data/");
@@ -734,7 +734,7 @@ fn anvil_scoreboard_dat_round_trips_objectives_scores_slots_and_teams() {
     // the fixture it came from.
     anvil_apply_scoreboard_dat(&snapshot);
     {
-        let live = scoreboard().lock_unpoison();
+        let live = scoreboard();
         assert_eq!(live.objectives.len(), 2);
         assert_eq!(live.get("alice", "obj"), Some(7));
         assert_eq!(live.get("alice", "gate"), Some(2));
@@ -758,7 +758,7 @@ fn anvil_scoreboard_dat_round_trips_objectives_scores_slots_and_teams() {
         );
     }
     {
-        let registry = teams().lock_unpoison();
+        let registry = teams();
         let team = registry.get("red").expect("the red team is restored");
         assert_eq!(team.display_name, "Red Team");
         assert_eq!(team.color, team_color_id("red").unwrap());
@@ -780,9 +780,9 @@ fn anvil_scoreboard_dat_round_trips_objectives_scores_slots_and_teams() {
         "the side map the packet lane reads keeps the team's visibility"
     );
 
-    *scoreboard().lock_unpoison() = saved_board;
-    *teams().lock_unpoison() = saved_teams;
-    *team_death_message_visibilities().lock_unpoison() = saved_visibilities;
+    *scoreboard() = saved_board;
+    *teams() = saved_teams;
+    *team_death_message_visibilities() = saved_visibilities;
     let _ = std::fs::remove_dir_all(&dir);
 }
 

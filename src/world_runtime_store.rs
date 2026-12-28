@@ -112,6 +112,12 @@ impl<S, T> std::ops::DerefMut for StoreGuard<'_, S, T> {
     }
 }
 
+impl<S, T: std::fmt::Debug> std::fmt::Debug for StoreGuard<'_, S, T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        (**self).fmt(f)
+    }
+}
+
 macro_rules! store_accessors {
     ($store_ty:ty, $lock_fn:ident; $( $vis:vis fn $fn_name:ident -> $field:ident : $ty:ty ; )*) => {
         $(
@@ -303,15 +309,6 @@ impl<V> EntityKeyMap<V> {
             && self.players.is_empty()
             && self.other.is_empty()
     }
-
-    #[inline]
-    pub(crate) fn clear(&mut self) {
-        self.entities.clear();
-        self.mob_attrs.clear();
-        self.drops.clear();
-        self.players.clear();
-        self.other.clear();
-    }
 }
 
 #[cfg(test)]
@@ -319,6 +316,13 @@ mod entity_key_map_test_ext {
     use super::*;
 
     impl<V> EntityKeyMap<V> {
+        pub(crate) fn clear(&mut self) {
+            self.entities.clear();
+            self.mob_attrs.clear();
+            self.drops.clear();
+            self.players.clear();
+            self.other.clear();
+        }
         pub(crate) fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
             self.entities
                 .values_mut()

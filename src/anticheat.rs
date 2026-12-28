@@ -745,7 +745,7 @@ fn ac_soul_speed_effective(enchant_lvl: i64, on_soul_block: bool) -> i64 {
 
 fn ac_capture(me: &Client, (x, y, z): (f64, f64, f64)) -> AcMoverState {
     let mut s = AcMoverState::vanilla();
-    if let Some(map) = attrs().lock_unpoison().get_player(&me.name) {
+    if let Some(map) = attrs().get_player(&me.name) {
         for (name, value) in map {
             let v = *value;
             if !v.is_finite() {
@@ -2296,7 +2296,6 @@ fn ac_check_move(
     if let Some(p) = movement {
         let allow_flight = live_allow_flight();
         let bounds = world_border()
-            .lock_unpoison()
             .bounds(border_now_ms());
         if ac_world_border_violation(from, to, bounds)
             && ac_flag(me, AcCheckId::Movement, 2.0, "moved outside world border")

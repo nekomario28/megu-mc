@@ -1239,14 +1239,6 @@ fn fold_equip_modifier(folded: &mut Vec<AttributeModifier>, amount: f64, operati
 
 type EquippedAttributes = HashMap<String, EquipAttributeLayer>;
 
-/// Per-player cache of each player's live equipment attribute layer. `attr_of`
-/// is reached from paths that already hold the health lock (main.rs player
-/// tick), so it must not take the inventory lock; the cache is refreshed on the
-/// exhaustion hook (per tick per client) and on every melee charge instead.
-static EQUIP_ATTRS: OnceLock<Mutex<EquippedAttributes>> = OnceLock::new();
-fn equip_attrs() -> &'static Mutex<EquippedAttributes> {
-    EQUIP_ATTRS.get_or_init(|| Mutex::new(HashMap::new()))
-}
 fn refresh_equip_attrs(c: &Client) {
     let equipped = equipped_pairs(c);
     let pairs: Vec<(ItemAttrSlotGroup, &Stack)> =
@@ -1307,7 +1299,7 @@ fn refresh_equip_attrs(c: &Client) {
         }
     }
     layer.folded.retain(|_, modifiers| !modifiers.is_empty());
-    equip_attrs().lock_unpoison().insert(c.name.clone(), layer);
+    equip_attrs().insert(c.name.clone(), layer);
 }
 
 /// Vanilla `Player.currentItemAttackStrengthDelay` source: the effective
@@ -1317,7 +1309,7 @@ fn refresh_equip_attrs(c: &Client) {
 /// registered weapon row) supplies the delta — `attack_cooldown` answers
 /// `1.0 / (4.0 + delta)` — which is preserved on top of any `/attribute`-set base.
 fn melee_attack_speed(me: &Client, item: i64) -> f64 {
-    let base = attrs().lock_unpoison()
+    let base = attrs()
         .get_player(&me.name)
         .and_then(|m| m.get("generic.attack_speed"))
         .copied()
@@ -2554,8 +2546,7 @@ fn fireworks_step() {
         .collect();
     let mut summoned_expired = Vec::new();
     if !summoned_rockets.is_empty() {
-        let mut extras = data_entity_extras()
-            .lock_unpoison();
+        let mut extras = data_entity_extras();
         for (eid, dim, x, y, z) in summoned_rockets {
             let extra = extras.get_entity(eid);
             let cur_life = extra
@@ -2584,7 +2575,7 @@ fn fireworks_step() {
     }
     for (eid, dim, x, y, z) in summoned_expired {
         let _ = remove_live_mob(eid);
-        tags().lock_unpoison().remove_entity(eid);
+        tags().remove_entity(eid);
         firework_explode(dim, x, y, z, 0, -1);
         broadcast_seen_destroy(eid);
     }
@@ -3853,7 +3844,6 @@ fn kill_mob_with_credit(
         .get(&deid)
         .is_some_and(|&age| age < 0)
         || data_entity_extras()
-            .lock_unpoison()
             .get_entity(deid)
             .is_some_and(|tag| {
                 tag.get("Age").and_then(data_nbt_f64).is_some_and(|a| a < 0.0)
@@ -5160,12 +5150,11 @@ fn mob_natural_armor(etype: i64) -> f64 {
 /// `attribute_modifiers` codec players use.
 fn mob_armor_values(mob: &Mob) -> (f64, f64) {
     let (base_armor, base_toughness) = with_entity_key(mob.eid, |key| {
-        let has_base_armor = attrs().lock_unpoison()
+        let has_base_armor = attrs()
             .get(key)
             .is_some_and(|m| m.contains_key("generic.armor"));
         let has_armor_attr = has_base_armor
             || attr_modifiers()
-                .lock_unpoison()
                 .get(key)
                 .is_some_and(|m| m.contains_key("generic.armor"));
         let base_armor = if has_armor_attr {
@@ -5173,12 +5162,11 @@ fn mob_armor_values(mob: &Mob) -> (f64, f64) {
         } else {
             mob_natural_armor(mob.etype)
         };
-        let has_base_tough = attrs().lock_unpoison()
+        let has_base_tough = attrs()
             .get(key)
             .is_some_and(|m| m.contains_key("generic.armor_toughness"));
         let has_tough_attr = has_base_tough
             || attr_modifiers()
-                .lock_unpoison()
                 .get(key)
                 .is_some_and(|m| m.contains_key("generic.armor_toughness"));
         let base_toughness = if has_tough_attr {
@@ -5944,7 +5932,6 @@ fn arrow_strike_mob(a: &Arrow, m: &Mob, mob_dead: &mut Vec<(i32, i64, f64, f64, 
             })
             .unwrap_or_else(|| {
                 data_entity_extras()
-                    .lock_unpoison()
                     .get_entity(m.eid)
                     .and_then(|tag| tag.get("Peek"))
                     .and_then(data_nbt_f64)
@@ -8267,7 +8254,6 @@ fn explode_tnt_minecart(dim: DimId, pos: [f64; 3], power: f64) {
 fn creeper_powered(eid: i32) -> bool {
     matches!(
         data_entity_extras()
-            .lock_unpoison()
             .get_entity(eid)
             .and_then(|root| root.get("powered")),
         Some(ExecTag::Byte(v)) if *v != 0
@@ -8278,7 +8264,7 @@ fn creeper_powered(eid: i32) -> bool {
 /// `Creeper.readAdditionalSaveData`/`b(ub)` reads into the entity's `/data`
 /// extras, so `creeper_powered` (explosion power, spawn meta) sees it.
 fn creeper_set_powered(eid: i32) {
-    let mut extras = data_entity_extras().lock_unpoison();
+    let mut extras = data_entity_extras();
     if let ExecTag::Compound(fields) =
         extras.entry_entity_or_insert_with(eid, || ExecTag::Compound(Default::default()))
     {
@@ -9352,8 +9338,8 @@ fn reset_player_food(c: &Client) {
         }
         store.attack_tickers.remove(&c.eid);
     }
-    equip_attrs().lock_unpoison().remove(&c.name);
-    synced_equip_attrs().lock_unpoison().remove(&c.eid);
+    equip_attrs().remove(&c.name);
+    synced_equip_attrs().remove(&c.eid);
     set_effect_max_health_bonus(&c.name, 0.0);
     let data = FoodData::default();
     c.hunger.lock_unpoison().food = data.food_level;
@@ -9735,7 +9721,6 @@ pub(crate) fn apply_mob_damage(
     // except `#minecraft:bypasses_invulnerability` (e.g. `out_of_world`, `generic_kill`).
     if !damage_source_flags(source).bypasses_invulnerability {
         let invuln = data_entity_extras()
-            .lock_unpoison()
             .get_entity(mob.eid)
             .and_then(|tag| tag.get("Invulnerable"))
             .and_then(data_nbt_f64)
@@ -10099,11 +10084,6 @@ pub(crate) fn live_env_damage(c: &Client, raw: f32, damage_type: &str) -> Option
     live_typed_damage(c, raw, damage_type)
 }
 
-// entity attributes: p:<player-name> persistent | e:<eid> transient
-fn attrs() -> &'static Mutex<EntityKeyMap<HashMap<String, f64>>> {
-    static R: OnceLock<Mutex<EntityKeyMap<HashMap<String, f64>>>> = OnceLock::new();
-    R.get_or_init(|| Mutex::new(EntityKeyMap::default()))
-}
 /// Vanilla registry row as the `megu_core::attributes` table carries it.
 #[cfg(all(test, megu_vanilla_data))]
 #[derive(Clone, Copy)]
@@ -10439,7 +10419,7 @@ fn attr_key_name(id: i64) -> Option<&'static str> {
 /// instance default (`attr_instance_default`). Equipment modifiers are never
 /// part of it.
 fn attr_base_value(key: &str, name: &str) -> f64 {
-    attrs().lock_unpoison()
+    attrs()
         .get(key)
         .and_then(|m| m.get(name))
         .copied()
@@ -10451,7 +10431,7 @@ fn attr_of(key: &str, name: &str) -> f64 {
     // base. The equipment side is cached (computed without taking locks here:
     // some callers hold the health lock, which orders after inventory).
     let resolved = if let (Some(id), Some(pname)) = (attr_key_id(name), key.strip_prefix("p:")) {
-        match equip_attrs().lock_unpoison()
+        match equip_attrs()
             .get(pname)
             .and_then(|layer| layer.folded.get(&(id as i32)))
         {
@@ -10465,19 +10445,10 @@ fn attr_of(key: &str, name: &str) -> f64 {
     mod_attribute_clamp(name, resolved)
 }
 /// The live `generic.max_health` bonus `MobEffects.HEALTH_BOOST` contributes
-/// (`+4.0` per effect level, `ADD_VALUE`), republished every effect tick by
-/// `effects::tick_effects` so `max_hp_of` sees it everywhere attributes,
-/// food healing and respawn reads do.
-fn effect_max_health_bonuses() -> &'static Mutex<HashMap<String, f32>> {
-    static BONUSES: OnceLock<Mutex<HashMap<String, f32>>> = OnceLock::new();
-    BONUSES.get_or_init(Mutex::default)
-}
-
 /// Stores the live Health Boost bonus and returns the previous total, so the
 /// effect tick only pays the health-lock clamp pass when the bonus shrank.
 pub(crate) fn set_effect_max_health_bonus(pname: &str, bonus: f32) -> f32 {
-    let mut bonuses = effect_max_health_bonuses()
-        .lock_unpoison();
+    let mut bonuses = effect_max_health_bonuses();
     let previous = bonuses.get(pname).copied().unwrap_or(0.0);
     if bonus > 0.0 {
         bonuses.insert(pname.to_owned(), bonus);
@@ -10490,7 +10461,6 @@ pub(crate) fn set_effect_max_health_bonus(pname: &str, bonus: f32) -> f32 {
 fn max_hp_of(pname: &str) -> f32 {
     attr_of(&format!("p:{}", pname), "generic.max_health") as f32
         + effect_max_health_bonuses()
-            .lock_unpoison()
             .get(pname)
             .copied()
             .unwrap_or(0.0)
@@ -10551,10 +10521,6 @@ fn attrs_pkt(eid: i32, m: &HashMap<String, f64>) -> Vec<u8> {
 /// fresh session starts with no published state, so a re-login always receives
 /// its rows even when the previous session's gear was identical.
 type SyncedEquipAttrs = HashMap<i32, Vec<(i32, Vec<EquipAttributeModifier>)>>;
-static SYNCED_EQUIP_ATTRS: OnceLock<Mutex<SyncedEquipAttrs>> = OnceLock::new();
-fn synced_equip_attrs() -> &'static Mutex<SyncedEquipAttrs> {
-    SYNCED_EQUIP_ATTRS.get_or_init(|| Mutex::new(HashMap::new()))
-}
 
 /// Publish the enchantment half of the equipment attribute layer to the client
 /// through the same `0x75` `ClientboundUpdateAttributesPacket` the join burst
@@ -10570,7 +10536,7 @@ fn synced_equip_attrs() -> &'static Mutex<SyncedEquipAttrs> {
 /// The two caches are read one after the other, never nested: `attr_of` reads
 /// `attrs()` before `equip_attrs()`, and this keeps that order.
 fn sync_equip_attribute_rows(c: &Client) {
-    let mut current: Vec<(i32, Vec<EquipAttributeModifier>)> = equip_attrs().lock_unpoison()
+    let mut current: Vec<(i32, Vec<EquipAttributeModifier>)> = equip_attrs()
         .get(&c.name)
         .map(|l| l.enchantment.iter().map(|(id, m)| (*id, m.clone())).collect())
         .unwrap_or_default();
@@ -10586,7 +10552,7 @@ fn sync_equip_attribute_rows(c: &Client) {
     }
     current.sort_by_key(|(id, _)| *id);
     let previous = {
-        let mut published = synced_equip_attrs().lock_unpoison();
+        let mut published = synced_equip_attrs();
         let prev = published.get(&c.eid).cloned().unwrap_or_default();
         if prev == current { return; }
         published.insert(c.eid, current.clone());
@@ -10610,7 +10576,7 @@ fn sync_equip_attribute_rows(c: &Client) {
 }
 
 fn send_attrs(c: &Arc<Client>) {
-    let mut m = attrs().lock_unpoison().get_player(&c.name).cloned().unwrap_or_default();
+    let mut m = attrs().get_player(&c.name).cloned().unwrap_or_default();
     for (k, v) in [("generic.attack_speed", BASE_ATTACK_SPEED), ("generic.movement_speed", 0.1), ("generic.max_health", 20.0), ("generic.armor", 0.0)] {
         m.entry(k.to_string()).or_insert(v);
     }
@@ -10709,8 +10675,8 @@ mod p1_combat_tests {
         fn drop(&mut self) {
             TICK_IDX.store(self.time, Ordering::Relaxed);
             attack_tickers().remove(&4242);
-            equip_attrs().lock_unpoison().remove("totem-test");
-            synced_equip_attrs().lock_unpoison().remove(&4242);
+            equip_attrs().remove("totem-test");
+            synced_equip_attrs().remove(&4242);
             mobs().lock_unpoison().retain(|m| m.eid != 4242);
             mace_smashes().remove(&4242);
             clients().lock_unpoison()
@@ -11453,7 +11419,7 @@ mod p1_combat_tests {
         let key = format!("p:{}", client.name);
         let swift_sneak = enchant_id("swift_sneak").expect("swift_sneak");
         // A previous test's publish state must not decide this one's first diff.
-        synced_equip_attrs().lock_unpoison().remove(&client.eid);
+        synced_equip_attrs().remove(&client.eid);
         refresh_equip_attrs(&client);
         sync_equip_attribute_rows(&client);
         assert_eq!(attr_of(&key, "player.sneaking_speed"), 0.3);
@@ -13881,7 +13847,7 @@ mod mega_scale_t1t3_tests {
             let xps = std::mem::take(&mut *xps().lock_unpoison());
             let queue = std::mem::take(&mut *mega_blast_queue().lock_unpoison());
             let clients = std::mem::take(&mut *clients().lock_unpoison());
-            let forced = std::mem::take(&mut *forceloaded().lock_unpoison());
+            let forced = std::mem::take(&mut *forceloaded());
             let region = test_region();
             let rng = world_rng::saved_state();
             let scheduled = std::mem::replace(
@@ -13916,7 +13882,7 @@ mod mega_scale_t1t3_tests {
             *mega_blast_queue().lock_unpoison() =
                 std::mem::take(&mut self.queue);
             *clients().lock_unpoison() = std::mem::take(&mut self.clients);
-            *forceloaded().lock_unpoison() =
+            *forceloaded() =
                 std::mem::take(&mut self.forced);
             set_test_region(self.region.0.clone(), self.region.1.clone());
             world_rng::restore(self.rng);
@@ -14232,7 +14198,7 @@ mod dim_entity_tests {
             let entity_dims = std::mem::take(&mut *entity_dims().write_unpoison());
             let queue = std::mem::take(&mut *mega_blast_queue().lock_unpoison());
             let clients = std::mem::take(&mut *clients().lock_unpoison());
-            let forced = std::mem::take(&mut *forceloaded().lock_unpoison());
+            let forced = std::mem::take(&mut *forceloaded());
             let region = test_region();
             let rng = world_rng::saved_state();
             let scheduled = std::mem::replace(
@@ -14291,7 +14257,7 @@ mod dim_entity_tests {
             *mega_blast_queue().lock_unpoison() =
                 std::mem::take(&mut self.queue);
             *clients().lock_unpoison() = std::mem::take(&mut self.clients);
-            *forceloaded().lock_unpoison() =
+            *forceloaded() =
                 std::mem::take(&mut self.forced);
             set_test_region(self.region.0.clone(), self.region.1.clone());
             world_rng::restore(self.rng);
@@ -16605,10 +16571,10 @@ mod mod_extension_registry_tests {
         // The declared range is what an instance reads: unset reads the default, a value
         // past either bound clamps to it, exactly as a vanilla `AttributeInstance` does.
         let key = "p:mod-attribute-fixture";
-        attrs().lock_unpoison().remove(key);
+        attrs().remove(key);
         assert_eq!(attr_of(key, "mymod:spell_power"), 4.0);
         for (stored, expected) in [(250.0, 10.0), (-3.0, 0.0), (7.5, 7.5)] {
-            attrs().lock_unpoison()
+            attrs()
                 .entry_or_default(key)
                 .insert("mymod:spell_power".into(), stored);
             assert_eq!(attr_of(key, "mymod:spell_power"), expected, "stored {stored}");
@@ -16657,7 +16623,7 @@ mod mod_extension_registry_tests {
         assert_eq!(attr_key_id("mymod:spell_power"), None);
         assert_eq!(attr_key_name(id), None);
         assert_eq!(attr_default("mymod:spell_power"), 0.0);
-        attrs().lock_unpoison().remove(key);
+        attrs().remove(key);
     }
 
     #[test]
@@ -17220,11 +17186,11 @@ mod player_mechanics_parity_tests {
         assert_eq!(mod_attribute_clamp("generic.gravity", 5.0), 1.0);
         assert_eq!(mod_attribute_clamp("not-an-attribute", 42.0), 42.0);
         // The clamp rides `attr_of`, the read `/attribute get` reports through.
-        attrs().lock_unpoison()
+        attrs()
             .entry_or_default("p:attr-clamp-test")
             .insert("generic.max_health".to_owned(), 9999.0);
         assert_eq!(attr_of("p:attr-clamp-test", "generic.max_health"), 1024.0);
-        attrs().lock_unpoison().remove("p:attr-clamp-test");
+        attrs().remove("p:attr-clamp-test");
     }
 }
 
@@ -17741,7 +17707,6 @@ mod combat_advancement_trigger_tests {
 
     fn granted(id: &str, pname: &str) -> bool {
         adv_done()
-            .lock_unpoison()
             .get(pname)
             .is_some_and(|done| done.contains(id))
     }
@@ -17758,10 +17723,8 @@ mod combat_advancement_trigger_tests {
         let me = Arc::new(client);
         let pname = me.name.clone();
         adv_done()
-            .lock_unpoison()
             .remove(&pname);
         adv_prog()
-            .lock_unpoison()
             .remove(&pname);
         clients()
             .lock_unpoison()
@@ -17781,10 +17744,8 @@ mod combat_advancement_trigger_tests {
             .lock_unpoison()
             .retain(|client| client.eid != 4330);
         adv_done()
-            .lock_unpoison()
             .remove(&pname);
         adv_prog()
-            .lock_unpoison()
             .remove(&pname);
         uninstall_vanilla_advancement(id);
     }
@@ -17804,10 +17765,8 @@ mod combat_advancement_trigger_tests {
         let me = Arc::new(client);
         let pname = me.name.clone();
         adv_done()
-            .lock_unpoison()
             .remove(&pname);
         adv_prog()
-            .lock_unpoison()
             .remove(&pname);
         clients()
             .lock_unpoison()
@@ -17837,10 +17796,8 @@ mod combat_advancement_trigger_tests {
             .lock_unpoison()
             .remove(&me.uuid);
         adv_done()
-            .lock_unpoison()
             .remove(&pname);
         adv_prog()
-            .lock_unpoison()
             .remove(&pname);
         uninstall_vanilla_advancement(id);
     }

@@ -411,7 +411,7 @@ pub fn fall_impact(distance: f32, fall_on: FallOn, attributes: FallAttributes) -
 fn attribute_total(key: &str, name: &str, vanilla_default: f32) -> f32 {
     // The table guard has to be released first: `attr_of` takes the same lock.
     let stored = {
-        let table = attrs().lock_unpoison();
+        let table = attrs();
         table.get(key).and_then(|row| row.get(name)).is_some()
     };
     if stored {
@@ -1957,7 +1957,7 @@ mod tests {
         // Mutates the shared per-name attribute table; serialized on the world guard.
         let _guard = crate::world_guard();
         let key = "e:990311";
-        attrs().lock_unpoison().remove(key);
+        attrs().remove(key);
         assert_eq!(
             fall_attributes(key, 0.0),
             FallAttributes {
@@ -1965,7 +1965,7 @@ mod tests {
                 damage_multiplier: VANILLA_FALL_DAMAGE_MULTIPLIER,
             }
         );
-        attrs().lock_unpoison().insert(
+        attrs().insert(
             key.to_owned(),
             std::collections::HashMap::from([
                 ("generic.safe_fall_distance".to_owned(), 5.0),
@@ -1993,7 +1993,7 @@ mod tests {
             2.0
         );
         // An explicit zero row wins over the vanilla default.
-        attrs().lock_unpoison().insert(
+        attrs().insert(
             key.to_owned(),
             std::collections::HashMap::from([("generic.fall_damage_multiplier".to_owned(), 0.0)]),
         );
@@ -2002,7 +2002,7 @@ mod tests {
             fall_attributes(key, 0.0).safe_fall_distance,
             VANILLA_SAFE_FALL_DISTANCE
         );
-        attrs().lock_unpoison().remove(key);
+        attrs().remove(key);
     }
 
     #[cfg(megu_vanilla_data)]

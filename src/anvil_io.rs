@@ -925,7 +925,7 @@ fn write_level_dat_path(path: &std::path::Path, level: &AnvilLevelDat) -> Result
 /// Live `GameRules` compound from `command_gamerules()` + the eight atomic rules
 /// `gamerule_value` treats as authoritative.
 fn anvil_gamerules_nbt() -> AnvilNbt {
-    let rules = command_gamerules().lock_unpoison();
+    let rules = command_gamerules();
     let entries: Vec<(String, i32, bool)> = COMMAND_GAMERULE_DEFAULTS
         .iter()
         .map(|&(name, is_bool, _)| {
@@ -944,7 +944,7 @@ fn anvil_gamerules_nbt() -> AnvilNbt {
 /// Apply a parsed `GameRules` compound: known rules update both the command
 /// registry and the eight live atomics; unknown names are ignored.
 fn anvil_apply_gamerules(rules: &std::collections::BTreeMap<String, String>) {
-    let mut map = command_gamerules().lock_unpoison();
+    let mut map = command_gamerules();
     for &(name, is_bool, _) in COMMAND_GAMERULE_DEFAULTS {
         let Some(text) = rules.get(name) else {
             continue;
@@ -1194,7 +1194,7 @@ fn anvil_level_dat_from_state(level_name: &str, data_version: i32) -> AnvilLevel
     };
     let now_ms = border_now_ms();
     let border = {
-        let store = world_border().lock_unpoison();
+        let store = world_border();
         *store
     };
     let raining = RAINING.load(Ordering::Relaxed);
@@ -1312,7 +1312,7 @@ fn anvil_apply_level_dat(level: &AnvilLevelDat) {
     MIRROR_THUNDER.store(THUNDERING.load(Ordering::Relaxed), Ordering::Relaxed);
     let (cx, cz, size, warn_blocks, warn_time, damage, safe) = level.border();
     {
-        let mut border = world_border().lock_unpoison();
+        let mut border = world_border();
         border.center_x = cx;
         border.center_z = cz;
         border.old_size = size.clamp(1.0, WORLD_BORDER_MAX_SIZE);
@@ -2002,7 +2002,7 @@ fn scoreboard_dat_from_state(
     teams: &TeamRegistry,
 ) -> ScoreboardDatSnapshot {
     let mut snapshot = scoreboard_dat_objectives(board);
-    let visibilities = team_death_message_visibilities().lock_unpoison().clone();
+    let visibilities = team_death_message_visibilities().clone();
     snapshot.teams = scoreboard_dat_teams(teams, &visibilities);
     snapshot
 }
@@ -2046,7 +2046,7 @@ fn write_scoreboard_dat(
 /// Each global is taken in its own scope; no two are ever held together.
 fn anvil_apply_scoreboard_dat(snapshot: &ScoreboardDatSnapshot) {
     {
-        let mut board = scoreboard().lock_unpoison();
+        let mut board = scoreboard();
         *board = ScoreboardEngine::default();
         for objective in &snapshot.objectives {
             board
@@ -2075,7 +2075,7 @@ fn anvil_apply_scoreboard_dat(snapshot: &ScoreboardDatSnapshot) {
         }
     }
     {
-        let mut registry = teams().lock_unpoison();
+        let mut registry = teams();
         *registry = TeamRegistry::default();
         for (team, _) in &snapshot.teams {
             registry.teams.insert(team.name.clone(), team.clone());
@@ -2085,7 +2085,7 @@ fn anvil_apply_scoreboard_dat(snapshot: &ScoreboardDatSnapshot) {
         }
     }
     {
-        let mut visibilities = team_death_message_visibilities().lock_unpoison();
+        let mut visibilities = team_death_message_visibilities();
         visibilities.clear();
         for (team, visibility) in &snapshot.teams {
             visibilities.insert(team.name.clone(), visibility.clone());
@@ -2104,12 +2104,12 @@ fn anvil_write_scoreboard_dat(world_root: &std::path::Path) -> Result<bool, Stri
     let owned =
         anvil_saved_data_has_document(DimId::Overworld.dimension_id(), ANVIL_SCOREBOARD_DAT_NAME);
     let mut snapshot = {
-        let board = scoreboard().lock_unpoison();
+        let board = scoreboard();
         scoreboard_dat_objectives(&board)
     };
-    let visibilities = team_death_message_visibilities().lock_unpoison().clone();
+    let visibilities = team_death_message_visibilities().clone();
     snapshot.teams = {
-        let registry = teams().lock_unpoison();
+        let registry = teams();
         scoreboard_dat_teams(&registry, &visibilities)
     };
     let has_state = !snapshot.objectives.is_empty()
@@ -6023,11 +6023,11 @@ let mut rules = Vec::new();
                 *store
             };
             let border = {
-                let store = world_border().lock_unpoison();
+                let store = world_border();
                 *store
             };
             let rules = {
-                let store = command_gamerules().lock_unpoison();
+                let store = command_gamerules();
                 store.clone()
             };
             let entities = {
@@ -6072,12 +6072,12 @@ let mut rules = Vec::new();
             RAINING.store(self.raining, Ordering::Relaxed);
             THUNDERING.store(self.thundering, Ordering::Relaxed);
             DEFAULT_GAME_MODE.store(self.game_mode, Ordering::Relaxed);
-            *world_border().lock_unpoison() = self.border;
+            *world_border() = self.border;
             let restored = std::mem::take(&mut self.rules);
             for (&name, &val) in &restored {
                 gamerule_atomic_store(name, val);
             }
-            *command_gamerules().lock_unpoison() = restored;
+            *command_gamerules() = restored;
             GR_KEEP_INVENTORY.store(self.rule_keep, Ordering::Relaxed);
             GR_DAYLIGHT_CYCLE.store(self.rule_day, Ordering::Relaxed);
             GR_WEATHER_CYCLE.store(self.rule_weather, Ordering::Relaxed);
@@ -6144,14 +6144,14 @@ let mut rules = Vec::new();
         RAINING.store(5_000, Ordering::Relaxed);
         THUNDERING.store(300, Ordering::Relaxed);
         {
-            let mut rules = command_gamerules().lock_unpoison();
+            let mut rules = command_gamerules();
             rules.insert("keepInventory", 1);
             rules.insert("randomTickSpeed", 9);
         }
         GR_KEEP_INVENTORY.store(1, Ordering::Relaxed);
         gamerule_atomic_store("randomTickSpeed", 9);
         {
-            let mut border = world_border().lock_unpoison();
+            let mut border = world_border();
             border.center_x = 100.5;
             border.center_z = -20.25;
             border.old_size = 8_000.0;
@@ -6268,13 +6268,13 @@ let mut rules = Vec::new();
         assert_eq!(RAINING.load(Ordering::Relaxed), 5_000);
         assert_eq!(THUNDERING.load(Ordering::Relaxed), 300);
         {
-            let rules = command_gamerules().lock_unpoison();
+            let rules = command_gamerules();
             assert_eq!(rules["keepInventory"], 1);
             assert_eq!(rules["randomTickSpeed"], 9);
         }
         assert_eq!(GR_KEEP_INVENTORY.load(Ordering::Relaxed), 1);
         {
-            let b = *world_border().lock_unpoison();
+            let b = *world_border();
             assert_eq!(
                 (b.center_x, b.center_z, b.new_size),
                 (100.5, -20.25, 8_000.0)
@@ -9932,7 +9932,7 @@ mod a1_p0_level_dat_world_settings_tests {
                 allow_commands: ALLOW_COMMANDS.load(Ordering::Relaxed),
                 raining: RAINING.load(Ordering::Relaxed),
                 thundering: THUNDERING.load(Ordering::Relaxed),
-                border: *world_border().lock_unpoison(),
+                border: *world_border(),
                 preserved: anvil_level_preserved().lock_unpoison().clone(),
                 _world: world,
             }
@@ -9959,7 +9959,7 @@ mod a1_p0_level_dat_world_settings_tests {
             ALLOW_COMMANDS.store(self.allow_commands, Ordering::Relaxed);
             RAINING.store(self.raining, Ordering::Relaxed);
             THUNDERING.store(self.thundering, Ordering::Relaxed);
-            *world_border().lock_unpoison() = self.border;
+            *world_border() = self.border;
             *anvil_level_preserved().lock_unpoison() = std::mem::take(&mut self.preserved);
         }
     }
@@ -10257,7 +10257,7 @@ mod anvil_persistence_followup_tests {
     }
 
     fn live_border_snapshot() -> WorldBorderState {
-        *world_border().lock_unpoison()
+        *world_border()
     }
 
     fn level_preserved_snapshot() -> std::collections::BTreeMap<crate::nbt::NbtString, AnvilNbt> {
@@ -10303,7 +10303,7 @@ mod anvil_persistence_followup_tests {
             MIRROR_RAIN.store(self.mirror_rain, Ordering::Relaxed);
             MIRROR_THUNDER.store(self.mirror_thunder, Ordering::Relaxed);
             *weather_state().lock_unpoison() = self.weather;
-            *world_border().lock_unpoison() = self.border;
+            *world_border() = self.border;
             *anvil_level_preserved().lock_unpoison() = std::mem::take(&mut self.preserved);
         }
     }
@@ -10355,7 +10355,7 @@ mod anvil_persistence_followup_tests {
             ("BorderSizeLerpTime", AnvilNbt::Long(200)),
         ]);
         anvil_apply_level_dat(&anvil_level_dat_root(stored));
-        let border = *world_border().lock_unpoison();
+        let border = *world_border();
         assert_eq!(border.old_size, 100.0);
         assert_eq!(border.new_size, 50.0);
         assert_eq!(border.lerp_duration_ms, 200 * anvil_ms_per_tick());

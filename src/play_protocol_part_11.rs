@@ -9,7 +9,7 @@
 /// reports a zero remaining time instead of a stale countdown.
 fn send_initialize_border(me: &Arc<Client>) {
     let now = border_now_ms();
-    let mut state = *world_border().lock_unpoison();
+    let mut state = *world_border();
     state.finish_lerp(now);
     let (id, body) = encode_initialize_border_packet(&state, now);
     let _ = send_packet(
@@ -1569,7 +1569,6 @@ fn find_existing_portal(
 ) -> Option<(NetherPortalFrame, (i32, i32, i32))> {
     let radius = policy.horizontal_radius;
     let (border_min_x, border_min_z, border_max_x, border_max_z) = world_border()
-        .lock_unpoison()
         .bounds(border_now_ms());
     let min_x = nx.saturating_sub(radius).max(border_min_x.ceil() as i32);
     let max_x = nx.saturating_add(radius).min(border_max_x.floor() as i32);

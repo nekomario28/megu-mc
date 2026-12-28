@@ -448,8 +448,7 @@ fn summoned_frame_interact(me: &Arc<Client>, target: i32, hand_slot: i16) -> boo
         .cloned();
     let held_empty = held.as_ref().is_none_or(|s| s.0 <= 0 || s.1 == 0);
     let (has_item, cur_rot) = {
-        let extras = data_entity_extras()
-            .lock_unpoison();
+        let extras = data_entity_extras();
         let root = extras.get_entity(target);
         let has_item = root
             .and_then(|t| t.get("Item"))
@@ -467,7 +466,7 @@ fn summoned_frame_interact(me: &Arc<Client>, target: i32, hand_slot: i16) -> boo
     if has_item {
         let rot = (cur_rot + 1).rem_euclid(8);
         {
-            let mut extras = data_entity_extras().lock_unpoison();
+            let mut extras = data_entity_extras();
             if let ExecTag::Compound(fields) = extras.entry_entity_or_insert_with(target, || {
                 ExecTag::Compound(std::collections::BTreeMap::new())
             }) {
@@ -504,7 +503,7 @@ fn summoned_frame_interact(me: &Arc<Client>, target: i32, hand_slot: i16) -> boo
         return true;
     };
     {
-        let mut extras = data_entity_extras().lock_unpoison();
+        let mut extras = data_entity_extras();
         if let ExecTag::Compound(fields) = extras.entry_entity_or_insert_with(target, || {
             ExecTag::Compound(std::collections::BTreeMap::new())
         }) {
@@ -1435,7 +1434,6 @@ fn sweep_allied_player_mob(me: &Client, m: &Mob) -> bool {
 fn sweep_marker_mob(m: &Mob) -> bool {
     etype_is(m.etype, "armor_stand")
         && data_entity_extras()
-            .lock_unpoison()
             .get_entity(m.eid)
             .and_then(|t| t.get("Marker"))
             .and_then(data_nbt_f64)
@@ -1546,7 +1544,6 @@ fn melee_sweep_damage(
 
 fn mob_is_invulnerable(eid: i32) -> bool {
     data_entity_extras()
-        .lock_unpoison()
         .get(&format!("e:{eid}"))
         .and_then(|t| t.get("Invulnerable"))
         .is_some_and(|t| match t {

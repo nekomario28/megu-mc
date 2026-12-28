@@ -808,8 +808,8 @@ fn adv_event_returns_with_a_loaded_advancement_set() {
         "adv_event did not return: the event index build deadlocks on the advancement map"
     );
     advancements().lock_unpoison().remove("test:ping");
-    adv_prog().lock_unpoison().remove("GuardTester");
-    adv_done().lock_unpoison().remove("GuardTester");
+    adv_prog().remove("GuardTester");
+    adv_done().remove("GuardTester");
 }
 
 /// Captures the globals a world test mutates and restores them when dropped, so a failing assertion
@@ -839,7 +839,7 @@ impl WorldSnapshot {
         let falling = std::mem::take(&mut *falling().lock_unpoison());
         let drops = std::mem::take(&mut *drops().lock_unpoison());
         let clients = std::mem::take(&mut *clients().lock_unpoison());
-        let forced = std::mem::take(&mut *forceloaded().lock_unpoison());
+        let forced = std::mem::take(&mut *forceloaded());
         let region = {
             let region = test_region();
             set_test_region(HashSet::new(), HashSet::new());
@@ -888,7 +888,7 @@ impl std::ops::Drop for WorldSnapshot {
         *falling().lock_unpoison() = std::mem::take(&mut self.falling);
         *drops().lock_unpoison() = std::mem::take(&mut self.drops);
         *clients().lock_unpoison() = std::mem::take(&mut self.clients);
-        *forceloaded().lock_unpoison() = std::mem::take(&mut self.forced);
+        *forceloaded() = std::mem::take(&mut self.forced);
         set_test_region(self.region.0.clone(), self.region.1.clone());
         *block_ticks().lock_unpoison() = std::mem::replace(
             &mut self.scheduled_blocks,
@@ -2327,13 +2327,13 @@ fn game_tick_progresses_warm_furnace_and_keeps_cold_furnace_unchanged() {
             })
             .collect()
     };
-    let old_forced = std::mem::take(&mut *forceloaded().lock_unpoison());
+    let old_forced = std::mem::take(&mut *forceloaded());
     let (old_hot, old_warm) = test_region();
     let old_tick = TICK.swap(1, Ordering::Relaxed);
     let old_index = TICK_IDX.swap(0, Ordering::Relaxed);
     let old_time = WORLD_TIME.swap(1000, Ordering::Relaxed);
     let old_daylight = GR_DAYLIGHT_CYCLE.swap(1, Ordering::Relaxed);
-    forceloaded().lock_unpoison().insert((0, 0));
+    forceloaded().insert((0, 0));
     let warm_pos = (0, 70, 0);
     let cold_pos = (1600, 70, 1600);
     {
@@ -2369,7 +2369,7 @@ fn game_tick_progresses_warm_furnace_and_keeps_cold_furnace_unchanged() {
         }
     }
     rebuild_furnace_due_queue();
-    *forceloaded().lock_unpoison() = old_forced;
+    *forceloaded() = old_forced;
     set_test_region(old_hot, old_warm);
     TICK.store(old_tick, Ordering::Relaxed);
     TICK_IDX.store(old_index, Ordering::Relaxed);
@@ -2386,7 +2386,7 @@ fn region_membership_matches_hot_plus_skirt_across_input_changes() {
     // extra region voter, so park the registry and restore it at the end.
     let old_clients = std::mem::take(&mut *clients().lock_unpoison());
     let old_actors = std::mem::take(&mut *actors().lock_unpoison());
-    let old_forced = std::mem::take(&mut *forceloaded().lock_unpoison());
+    let old_forced = std::mem::take(&mut *forceloaded());
     let (old_hot, old_warm) = test_region();
     let mut observations = Vec::new();
     refresh_hot();
@@ -2424,10 +2424,10 @@ fn region_membership_matches_hot_plus_skirt_across_input_changes() {
     .enumerate()
     {
         *actors().lock_unpoison()["moving"].pos.lock_unpoison() = (x, 70.0, z);
-        forceloaded().lock_unpoison().clear();
+        forceloaded().clear();
         let mut expected_hot = HashSet::new();
         if i % 2 == 0 {
-            forceloaded().lock_unpoison().insert((200, -200));
+            forceloaded().insert((200, -200));
             expected_hot.insert((200, -200));
         }
         for (px, pz) in [(cx, cz), (0, 0)] {
@@ -2486,7 +2486,7 @@ fn region_membership_matches_hot_plus_skirt_across_input_changes() {
         expected_warm,
     ));
     actors().lock_unpoison().clear();
-    forceloaded().lock_unpoison().insert((-12, 9));
+    forceloaded().insert((-12, 9));
     refresh_hot();
     let expected_hot = HashSet::from([(-12, 9)]);
     let mut expected_warm = HashSet::new();
@@ -2501,7 +2501,7 @@ fn region_membership_matches_hot_plus_skirt_across_input_changes() {
         expected_hot,
         expected_warm,
     ));
-    forceloaded().lock_unpoison().clear();
+    forceloaded().clear();
     refresh_hot();
     observations.push((
         test_region().0,
@@ -2511,7 +2511,7 @@ fn region_membership_matches_hot_plus_skirt_across_input_changes() {
     ));
     *clients().lock_unpoison() = old_clients;
     *actors().lock_unpoison() = old_actors;
-    *forceloaded().lock_unpoison() = old_forced;
+    *forceloaded() = old_forced;
     set_test_region(old_hot, old_warm);
     for (actual_hot, actual_warm, expected_hot, expected_warm) in observations {
         assert_eq!(actual_hot, expected_hot);
@@ -2524,7 +2524,7 @@ fn refresh_hot_skips_rebuild_while_inputs_are_unchanged() {
     let _world_guard = world_guard();
     let old_clients = std::mem::take(&mut *clients().lock_unpoison());
     let old_actors = std::mem::take(&mut *actors().lock_unpoison());
-    let old_forced = std::mem::take(&mut *forceloaded().lock_unpoison());
+    let old_forced = std::mem::take(&mut *forceloaded());
     let (old_hot, old_warm) = test_region();
     // `set_test_region` invalidates the stored signature, so the first refresh
     // after it must rebuild — that is the baseline the skip is measured from.
@@ -2581,14 +2581,14 @@ fn refresh_hot_skips_rebuild_while_inputs_are_unchanged() {
         "crossing a chunk boundary rebuilds immediately"
     );
 
-    forceloaded().lock_unpoison().insert((9, -9));
+    forceloaded().insert((9, -9));
     refresh_hot();
     assert_eq!(
         HOT_REBUILDS.load(Ordering::Relaxed),
         4,
         "a new forceloaded chunk rebuilds immediately"
     );
-    forceloaded().lock_unpoison().remove(&(9, -9));
+    forceloaded().remove(&(9, -9));
     refresh_hot();
     assert_eq!(
         HOT_REBUILDS.load(Ordering::Relaxed),
@@ -2598,7 +2598,7 @@ fn refresh_hot_skips_rebuild_while_inputs_are_unchanged() {
 
     *clients().lock_unpoison() = old_clients;
     *actors().lock_unpoison() = old_actors;
-    *forceloaded().lock_unpoison() = old_forced;
+    *forceloaded() = old_forced;
     set_test_region(old_hot, old_warm);
 }
 
@@ -2733,14 +2733,14 @@ fn cadence_owner_keeps_world_clock_at_vanilla_rate() {
     let old_tick = TICK.swap(1, Ordering::Relaxed);
     let old_index = TICK_IDX.swap(0, Ordering::Relaxed);
     let old_actors = std::mem::take(&mut *actors().lock_unpoison());
-    let old_forced = std::mem::take(&mut *forceloaded().lock_unpoison());
+    let old_forced = std::mem::take(&mut *forceloaded());
     let (old_hot, old_warm) = test_region();
     let advanced = {
         game_tick(|_, tick| tick());
         WORLD_TIME.load(Ordering::Relaxed) - 1000
     };
     *actors().lock_unpoison() = old_actors;
-    *forceloaded().lock_unpoison() = old_forced;
+    *forceloaded() = old_forced;
     set_test_region(old_hot, old_warm);
     TICK.store(old_tick, Ordering::Relaxed);
     TICK_IDX.store(old_index, Ordering::Relaxed);
@@ -2758,7 +2758,7 @@ fn wall_clock_boundaries_are_gated_on_elapsed_time_not_tick_count() {
     let old_time = WORLD_TIME.swap(1000, Ordering::Relaxed);
     let old_index = TICK_IDX.swap(0, Ordering::Relaxed);
     let old_actors = std::mem::take(&mut *actors().lock_unpoison());
-    let old_forced = std::mem::take(&mut *forceloaded().lock_unpoison());
+    let old_forced = std::mem::take(&mut *forceloaded());
     let (old_hot, old_warm) = test_region();
     let old_anchors: Vec<_> = [&TIME_NOTIFY_AT, &SIZE_LOG_AT]
         .iter()
@@ -2798,7 +2798,7 @@ fn wall_clock_boundaries_are_gated_on_elapsed_time_not_tick_count() {
     WORLD_TIME.store(old_time, Ordering::Relaxed);
     TICK_IDX.store(old_index, Ordering::Relaxed);
     *actors().lock_unpoison() = old_actors;
-    *forceloaded().lock_unpoison() = old_forced;
+    *forceloaded() = old_forced;
     set_test_region(old_hot, old_warm);
     for (cell, anchor) in [&TIME_NOTIFY_AT, &SIZE_LOG_AT].iter().zip(old_anchors) {
         *wall_anchor(cell).lock_unpoison() = anchor;
@@ -2894,7 +2894,7 @@ fn tnt_fuse_counts_down_in_server_ticks_and_pauses_when_cold() {
     let _world_guard = world_guard();
     let _snapshot = WorldSnapshot::take();
     let old_primed = std::mem::take(&mut *primed().lock_unpoison());
-    let old_forced = std::mem::take(&mut *forceloaded().lock_unpoison());
+    let old_forced = std::mem::take(&mut *forceloaded());
     let old_tick = TICK.swap(1, Ordering::Relaxed);
     let old_index = TICK_IDX.swap(0, Ordering::Relaxed);
     let (old_hot, old_warm) = test_region();
@@ -2908,7 +2908,7 @@ fn tnt_fuse_counts_down_in_server_ticks_and_pauses_when_cold() {
     assert_eq!(chain_fuse_left(1023), server_ticks(30));
     assert_eq!(chain_fuse_left(0) * TICK_MS, 500);
     assert_eq!(chain_fuse_left(1023) * TICK_MS, 1500);
-    forceloaded().lock_unpoison().insert((0, 0));
+    forceloaded().insert((0, 0));
     primed().lock_unpoison().push(Primed {
         eid: 9001,
         x: 0.5,
@@ -2948,7 +2948,7 @@ fn tnt_fuse_counts_down_in_server_ticks_and_pauses_when_cold() {
         chain_range.push(server_ticks(10 + jitter.min(20)) as i32);
     }
     *primed().lock_unpoison() = old_primed;
-    *forceloaded().lock_unpoison() = old_forced;
+    *forceloaded() = old_forced;
     TICK.store(old_tick, Ordering::Relaxed);
     TICK_IDX.store(old_index, Ordering::Relaxed);
     set_test_region(old_hot, old_warm);
@@ -2968,7 +2968,7 @@ fn entity_life_and_pickup_delay_count_server_ticks_and_freeze_when_cold() {
     let _snapshot = WorldSnapshot::take();
     let old_drops = std::mem::take(&mut *drops().lock_unpoison());
     let old_xps = std::mem::take(&mut *xps().lock_unpoison());
-    let old_forced = std::mem::take(&mut *forceloaded().lock_unpoison());
+    let old_forced = std::mem::take(&mut *forceloaded());
     let old_tick = TICK.swap(1, Ordering::Relaxed);
     let old_index = TICK_IDX.swap(0, Ordering::Relaxed);
     let (old_hot, old_warm) = test_region();
@@ -2982,7 +2982,7 @@ fn entity_life_and_pickup_delay_count_server_ticks_and_freeze_when_cold() {
     assert_eq!(XP_LIFE_GT, 6000);
     assert_eq!(server_ticks(PICKUP_DELAY_GT) * TICK_MS, 500);
     assert_eq!(server_ticks(DROP_LIFE_GT) * TICK_MS, 300_000);
-    forceloaded().lock_unpoison().insert((0, 0));
+    forceloaded().insert((0, 0));
     drops().lock_unpoison().push(Drop {
         eid: 9101,
         x: 0.5,
@@ -3081,7 +3081,7 @@ fn entity_life_and_pickup_delay_count_server_ticks_and_freeze_when_cold() {
     }
     *drops().lock_unpoison() = old_drops;
     *xps().lock_unpoison() = old_xps;
-    *forceloaded().lock_unpoison() = old_forced;
+    *forceloaded() = old_forced;
     TICK.store(old_tick, Ordering::Relaxed);
     TICK_IDX.store(old_index, Ordering::Relaxed);
     set_test_region(old_hot, old_warm);
@@ -3111,14 +3111,14 @@ fn air_supply_is_derived_everywhere_a_creature_is_constructed() {
     assert_eq!(AIR_SUPPLY_GT, 300);
     assert_eq!(server_ticks(AIR_SUPPLY_GT) * TICK_MS, 15_000);
     let old_mobs = std::mem::take(&mut *mobs().lock_unpoison());
-    let old_forced = std::mem::take(&mut *forceloaded().lock_unpoison());
+    let old_forced = std::mem::take(&mut *forceloaded());
     let old_tick = TICK.swap(1, Ordering::Relaxed);
     let old_index = TICK_IDX.swap(0, Ordering::Relaxed);
     let (old_hot, old_warm) = test_region();
     let expected = server_ticks(AIR_SUPPLY_GT) as i32;
     // Every construction path shares one helper, so exercising the spawn path
     // covers the sites that build creatures directly.
-    forceloaded().lock_unpoison().insert((0, 0));
+    forceloaded().insert((0, 0));
     game_tick(|_, tick| tick());
     let mut seen: Vec<i32> = mobs()
         .lock()
@@ -3127,7 +3127,7 @@ fn air_supply_is_derived_everywhere_a_creature_is_constructed() {
         .map(|m| m.air.get())
         .collect();
     *mobs().lock_unpoison() = old_mobs;
-    *forceloaded().lock_unpoison() = old_forced;
+    *forceloaded() = old_forced;
     TICK.store(old_tick, Ordering::Relaxed);
     TICK_IDX.store(old_index, Ordering::Relaxed);
     set_test_region(old_hot, old_warm);
@@ -3254,7 +3254,7 @@ fn profile_game_tick() {
         unified_block_entities()
             .lock_unpoison()
             .retain(|_, e| !matches!(e, BlockEntity::Furnace(_)));
-        forceloaded().lock_unpoison().clear();
+        forceloaded().clear();
         drops().lock_unpoison().clear();
         xps().lock_unpoison().clear();
         crops().clear();
@@ -3450,11 +3450,11 @@ fn profile_game_tick() {
 fn the_production_arrow_loop_decays_horizontal_velocity() {
     let _world_guard = world_guard();
     let old_arrows = std::mem::take(&mut *arrows().lock_unpoison());
-    let old_forced = std::mem::take(&mut *forceloaded().lock_unpoison());
+    let old_forced = std::mem::take(&mut *forceloaded());
     let old_tick = TICK.swap(1, Ordering::Relaxed);
     let old_index = TICK_IDX.swap(0, Ordering::Relaxed);
     let (old_hot, old_warm) = test_region();
-    forceloaded().lock_unpoison().insert((0, 0));
+    forceloaded().insert((0, 0));
     arrows().lock_unpoison().push(Arrow {
         eid: 8001,
         owner: 1,
@@ -3512,7 +3512,7 @@ fn the_production_arrow_loop_decays_horizontal_velocity() {
     arrow_tick();
     let removed_after_two_ticks = arrows().lock_unpoison().iter().all(|a| a.eid != 8001);
     *arrows().lock_unpoison() = old_arrows;
-    *forceloaded().lock_unpoison() = old_forced;
+    *forceloaded() = old_forced;
     TICK.store(old_tick, Ordering::Relaxed);
     TICK_IDX.store(old_index, Ordering::Relaxed);
     set_test_region(old_hot, old_warm);
@@ -3561,7 +3561,7 @@ fn water_spread_trace_is_stable_across_the_scheduler_migration() {
     let old_waters = std::mem::take(&mut *waters());
     let old_water_queue = water_queues().take_dim(DimId::Overworld);
     let old_backoff = std::mem::take(&mut *backoff().lock_unpoison());
-    let old_forced = std::mem::take(&mut *forceloaded().lock_unpoison());
+    let old_forced = std::mem::take(&mut *forceloaded());
     let old_block_ticks = std::mem::replace(
         &mut *block_ticks().lock_unpoison(),
         scheduled_ticks::ScheduledTicks::new(),
@@ -3573,7 +3573,7 @@ fn water_spread_trace_is_stable_across_the_scheduler_migration() {
     let old_tick = TICK.swap(1, Ordering::Relaxed);
     let old_index = TICK_IDX.swap(0, Ordering::Relaxed);
     let (old_hot, old_warm) = test_region();
-    forceloaded().lock_unpoison().insert((0, 0));
+    forceloaded().insert((0, 0));
     refresh_hot();
     // One source block at the surface of a flat warm area.
     // In the air above the surface: this exercises the falling column, which
@@ -3628,7 +3628,7 @@ fn water_spread_trace_is_stable_across_the_scheduler_migration() {
     *waters() = old_waters;
     water_queues().restore_dim(DimId::Overworld, old_water_queue);
     *backoff().lock_unpoison() = old_backoff;
-    *forceloaded().lock_unpoison() = old_forced;
+    *forceloaded() = old_forced;
     *block_ticks().lock_unpoison() = old_block_ticks;
     *generated_fluid_owner().lock_unpoison() = old_fluid_owner;
     TICK.store(old_tick, Ordering::Relaxed);
@@ -3675,11 +3675,11 @@ fn hopper_transfer_trace_is_stable_across_the_scheduler_migration() {
     let _world_guard = world_guard();
     let old_hoppers = std::mem::take(&mut *hoppers());
     let old_unified = std::mem::take(&mut *unified_block_entities().lock_unpoison());
-    let old_forced = std::mem::take(&mut *forceloaded().lock_unpoison());
+    let old_forced = std::mem::take(&mut *forceloaded());
     let old_tick = TICK.swap(1, Ordering::Relaxed);
     let old_index = TICK_IDX.swap(0, Ordering::Relaxed);
     let (old_hot, old_warm) = test_region();
-    forceloaded().lock_unpoison().insert((0, 0));
+    forceloaded().insert((0, 0));
     refresh_hot();
     let hy = 120;
     let hopper_st = 9225u32; // facing down
@@ -3713,7 +3713,7 @@ fn hopper_transfer_trace_is_stable_across_the_scheduler_migration() {
     set_block(0, hy - 1, 0, 0);
     *hoppers() = old_hoppers;
     *unified_block_entities().lock_unpoison() = old_unified;
-    *forceloaded().lock_unpoison() = old_forced;
+    *forceloaded() = old_forced;
     TICK.store(old_tick, Ordering::Relaxed);
     TICK_IDX.store(old_index, Ordering::Relaxed);
     set_test_region(old_hot, old_warm);
@@ -3744,11 +3744,11 @@ fn lava_spread_trace_is_stable_across_the_scheduler_migration() {
         &mut *generated_fluid_owner().lock_unpoison(),
         GeneratedFluidOwner::new(),
     );
-    let old_forced = std::mem::take(&mut *forceloaded().lock_unpoison());
+    let old_forced = std::mem::take(&mut *forceloaded());
     let old_tick = TICK.swap(1, Ordering::Relaxed);
     let old_index = TICK_IDX.swap(0, Ordering::Relaxed);
     let (old_hot, old_warm) = test_region();
-    forceloaded().lock_unpoison().insert((0, 0));
+    forceloaded().insert((0, 0));
     refresh_hot();
     // High enough that the test never reaches terrain whatever worldgen state
     // another test leaves behind. Snapshot the full 7x7 horizontal spread footprint
@@ -3789,7 +3789,7 @@ fn lava_spread_trace_is_stable_across_the_scheduler_migration() {
     lava_queues().restore_dim(DimId::Overworld, old_lava_queue);
     *backoff().lock_unpoison() = old_backoff;
     *generated_fluid_owner().lock_unpoison() = old_fluid_owner;
-    *forceloaded().lock_unpoison() = old_forced;
+    *forceloaded() = old_forced;
     TICK.store(old_tick, Ordering::Relaxed);
     TICK_IDX.store(old_index, Ordering::Relaxed);
     set_test_region(old_hot, old_warm);
@@ -3915,11 +3915,11 @@ fn a_backoff_past_the_queue_cap_waits_for_its_real_deadline() {
     let old_waters = std::mem::take(&mut *waters());
     let old_queue = water_queues().take_dim(DimId::Overworld);
     let old_backoff = std::mem::take(&mut *backoff().lock_unpoison());
-    let old_forced = std::mem::take(&mut *forceloaded().lock_unpoison());
+    let old_forced = std::mem::take(&mut *forceloaded());
     let old_tick = TICK.swap(1, Ordering::Relaxed);
     let old_index = TICK_IDX.swap(0, Ordering::Relaxed);
     let (old_hot, old_warm) = test_region();
-    forceloaded().lock_unpoison().insert((0, 0));
+    forceloaded().insert((0, 0));
     refresh_hot();
 
     assert!(
@@ -3970,7 +3970,7 @@ fn a_backoff_past_the_queue_cap_waits_for_its_real_deadline() {
     *waters() = old_waters;
     water_queues().restore_dim(DimId::Overworld, old_queue);
     *backoff().lock_unpoison() = old_backoff;
-    *forceloaded().lock_unpoison() = old_forced;
+    *forceloaded() = old_forced;
     TICK.store(old_tick, Ordering::Relaxed);
     TICK_IDX.store(old_index, Ordering::Relaxed);
     set_test_region(old_hot, old_warm);
@@ -4016,7 +4016,7 @@ fn a_backoff_past_the_queue_cap_waits_for_its_real_deadline() {
 fn sixteen_random_ticks_raise_sugar_cane_one_block() {
     let _world_guard = world_guard();
     crate::test_support::require_vanilla_data();
-    let old_forced = std::mem::take(&mut *forceloaded().lock_unpoison());
+    let old_forced = std::mem::take(&mut *forceloaded());
     let (old_hot, old_warm) = test_region();
     let top = 150;
     let cane = name_to_state("sugar_cane").expect("sugar_cane must exist");
@@ -4084,7 +4084,7 @@ fn sixteen_random_ticks_raise_sugar_cane_one_block() {
         set_block(0, y, 0, st);
     }
     set_block(1, top - 1, 0, orig_water);
-    *forceloaded().lock_unpoison() = old_forced;
+    *forceloaded() = old_forced;
     set_test_region(old_hot, old_warm);
 }
 
@@ -4097,8 +4097,8 @@ fn sixteen_random_ticks_raise_sugar_cane_one_block() {
 fn measure_the_light_cost_per_chunk() {
     let _g = world_guard();
     crate::test_support::require_vanilla_data();
-    let old_forced = std::mem::take(&mut *forceloaded().lock_unpoison());
-    forceloaded().lock_unpoison().insert((0, 0));
+    let old_forced = std::mem::take(&mut *forceloaded());
+    forceloaded().insert((0, 0));
     refresh_hot();
 
     let time_it = |f: &mut dyn FnMut()| {
@@ -4136,7 +4136,7 @@ fn measure_the_light_cost_per_chunk() {
     });
     set_block(tx, ty, tz, old);
 
-    *forceloaded().lock_unpoison() = old_forced;
+    *forceloaded() = old_forced;
 
     // Split the sky cost: the surface lookup and the walk down through block_at are the two
     // candidates, and which one dominates decides what to fix.
@@ -4374,7 +4374,7 @@ fn sand_falls_under_vanilla_gravity_until_it_lands() {
     crate::test_support::require_vanilla_data();
     let _snap = WorldSnapshot::take();
     let old_falling = std::mem::take(&mut *falling().lock_unpoison());
-    let old_forced = std::mem::take(&mut *forceloaded().lock_unpoison());
+    let old_forced = std::mem::take(&mut *forceloaded());
     let (oh, ow) = test_region();
     let mut warm = ow.clone();
     warm.extend([(0, 0), (1, 0), (2, 0), (3, 0), (4, 0)]);
@@ -4463,7 +4463,7 @@ fn sand_falls_under_vanilla_gravity_until_it_lands() {
         set_block(3, y, 3, st);
     }
     *falling().lock_unpoison() = old_falling;
-    *forceloaded().lock_unpoison() = old_forced;
+    *forceloaded() = old_forced;
     set_test_region(oh, ow);
 }
 
@@ -4477,7 +4477,7 @@ fn a_fast_falling_block_lands_on_a_thin_platform_it_crosses() {
     crate::test_support::require_vanilla_data();
     let _snap = WorldSnapshot::take();
     let old_falling = std::mem::take(&mut *falling().lock_unpoison());
-    let old_forced = std::mem::take(&mut *forceloaded().lock_unpoison());
+    let old_forced = std::mem::take(&mut *forceloaded());
     let (oh, ow) = test_region();
     let mut warm = ow.clone();
     warm.extend([(0, 0), (1, 0), (2, 0), (3, 0), (4, 0)]);
@@ -4521,7 +4521,7 @@ fn a_fast_falling_block_lands_on_a_thin_platform_it_crosses() {
         set_block(3, y, 3, st);
     }
     *falling().lock_unpoison() = old_falling;
-    *forceloaded().lock_unpoison() = old_forced;
+    *forceloaded() = old_forced;
     set_test_region(oh, ow);
 }
 
@@ -4931,7 +4931,7 @@ fn two_stacked_sand_blocks_fall_without_deadlocking() {
     crate::test_support::require_vanilla_data();
     let _snap = WorldSnapshot::take();
     let old_falling = std::mem::take(&mut *falling().lock_unpoison());
-    let old_forced = std::mem::take(&mut *forceloaded().lock_unpoison());
+    let old_forced = std::mem::take(&mut *forceloaded());
     let (oh, ow) = test_region();
     let mut warm = ow.clone();
     warm.extend([(0, 0), (1, 0), (2, 0), (3, 0), (4, 0)]);
@@ -4998,7 +4998,7 @@ fn two_stacked_sand_blocks_fall_without_deadlocking() {
         set_block(5, y, 5, st);
     }
     *falling().lock_unpoison() = old_falling;
-    *forceloaded().lock_unpoison() = old_forced;
+    *forceloaded() = old_forced;
     set_test_region(oh, ow);
 }
 
@@ -5012,7 +5012,7 @@ fn a_new_block_in_a_passing_entity_cell_still_falls() {
     crate::test_support::require_vanilla_data();
     let _snap = WorldSnapshot::take();
     let old_falling = std::mem::take(&mut *falling().lock_unpoison());
-    let old_forced = std::mem::take(&mut *forceloaded().lock_unpoison());
+    let old_forced = std::mem::take(&mut *forceloaded());
     let (oh, ow) = test_region();
     let mut warm = ow.clone();
     warm.extend([(0, 0), (1, 0), (2, 0), (3, 0), (4, 0)]);
@@ -5073,7 +5073,7 @@ fn a_new_block_in_a_passing_entity_cell_still_falls() {
     }
 
     *falling().lock_unpoison() = old_falling;
-    *forceloaded().lock_unpoison() = old_forced;
+    *forceloaded() = old_forced;
     set_test_region(oh, ow);
 }
 
@@ -5086,7 +5086,7 @@ fn a_falling_block_passes_through_a_replaceable_block() {
     crate::test_support::require_vanilla_data();
     let _snap = WorldSnapshot::take();
     let old_falling = std::mem::take(&mut *falling().lock_unpoison());
-    let old_forced = std::mem::take(&mut *forceloaded().lock_unpoison());
+    let old_forced = std::mem::take(&mut *forceloaded());
     let (oh, ow) = test_region();
     let mut warm = ow.clone();
     warm.extend([(0, 0), (1, 0), (2, 0), (3, 0), (4, 0)]);
@@ -5136,7 +5136,7 @@ fn a_falling_block_passes_through_a_replaceable_block() {
     }
 
     *falling().lock_unpoison() = old_falling;
-    *forceloaded().lock_unpoison() = old_forced;
+    *forceloaded() = old_forced;
     set_test_region(oh, ow);
 }
 
@@ -5149,7 +5149,7 @@ fn a_long_unsupported_column_converts_in_one_pass() {
     crate::test_support::require_vanilla_data();
     let _snap = WorldSnapshot::take();
     let old_falling = std::mem::take(&mut *falling().lock_unpoison());
-    let old_forced = std::mem::take(&mut *forceloaded().lock_unpoison());
+    let old_forced = std::mem::take(&mut *forceloaded());
     let (oh, ow) = test_region();
     let mut warm = ow.clone();
     warm.extend([(0, 0), (1, 0), (2, 0), (3, 0), (4, 0)]);
@@ -5187,7 +5187,7 @@ fn a_long_unsupported_column_converts_in_one_pass() {
     }
 
     *falling().lock_unpoison() = old_falling;
-    *forceloaded().lock_unpoison() = old_forced;
+    *forceloaded() = old_forced;
     set_test_region(oh, ow);
 }
 
@@ -5201,7 +5201,7 @@ fn placing_unsupported_sand_queues_air_not_a_ghost() {
     crate::test_support::require_vanilla_data();
     let _snap = WorldSnapshot::take();
     let old_falling = std::mem::take(&mut *falling().lock_unpoison());
-    let old_forced = std::mem::take(&mut *forceloaded().lock_unpoison());
+    let old_forced = std::mem::take(&mut *forceloaded());
     let old_world = world().snapshot();
     pending_blocks().lock_unpoison().clear();
     let (oh, ow) = test_region();
@@ -5234,7 +5234,7 @@ fn placing_unsupported_sand_queues_air_not_a_ghost() {
     }
     world().restore_all(old_world);
     *falling().lock_unpoison() = old_falling;
-    *forceloaded().lock_unpoison() = old_forced;
+    *forceloaded() = old_forced;
     set_test_region(oh, ow);
 }
 
@@ -5250,7 +5250,7 @@ fn every_falling_block_becomes_an_entity_and_lands() {
     crate::test_support::require_vanilla_data();
     let _snap = WorldSnapshot::take();
     let old_falling = std::mem::take(&mut *falling().lock_unpoison());
-    let old_forced = std::mem::take(&mut *forceloaded().lock_unpoison());
+    let old_forced = std::mem::take(&mut *forceloaded());
     let (oh, ow) = test_region();
     let mut warm = ow.clone();
     warm.extend([(0, 0), (1, 0), (2, 0), (3, 0), (4, 0)]);
@@ -5317,7 +5317,7 @@ fn every_falling_block_becomes_an_entity_and_lands() {
         }
     }
     *falling().lock_unpoison() = old_falling;
-    *forceloaded().lock_unpoison() = old_forced;
+    *forceloaded() = old_forced;
     set_test_region(oh, ow);
 }
 
@@ -5331,7 +5331,7 @@ fn a_falling_block_waits_in_a_cold_chunk() {
     crate::test_support::require_vanilla_data();
     let _snap = WorldSnapshot::take();
     let old_falling = std::mem::take(&mut *falling().lock_unpoison());
-    let old_forced = std::mem::take(&mut *forceloaded().lock_unpoison());
+    let old_forced = std::mem::take(&mut *forceloaded());
     let (oh, ow) = test_region();
     set_test_region(HashSet::new(), HashSet::new());
     let base = 150;
@@ -5367,7 +5367,7 @@ fn a_falling_block_waits_in_a_cold_chunk() {
 
     set_test_region(oh, ow);
     *falling().lock_unpoison() = old_falling;
-    *forceloaded().lock_unpoison() = old_forced;
+    *forceloaded() = old_forced;
 }
 
 /// A live container is the positive control: a no-op reader must fail this round trip.
@@ -5886,12 +5886,12 @@ fn arrow_sweep_outcome(target_x: f64, velocity: f64) -> (Option<f32>, Option<f64
     let old_arrows = std::mem::take(&mut *arrows().lock_unpoison());
     let old_mobs = std::mem::take(&mut *mobs().lock_unpoison());
     let old_clients = std::mem::take(&mut *clients().lock_unpoison());
-    let old_forced = std::mem::take(&mut *forceloaded().lock_unpoison());
+    let old_forced = std::mem::take(&mut *forceloaded());
     let old_diff = DIFFICULTY.swap(2, Ordering::Relaxed);
     let old_tick = TICK.swap(1, Ordering::Relaxed);
     let old_index = TICK_IDX.swap(0, Ordering::Relaxed);
     let (old_hot, old_warm) = test_region();
-    forceloaded().lock_unpoison().insert((0, 0));
+    forceloaded().insert((0, 0));
     // The point-blank case uses ordinary falling-arrow speed. The between-sample
     // discriminator deliberately uses higher velocity, without claiming native physics.
     arrows().lock_unpoison().push(Arrow {
@@ -5950,7 +5950,7 @@ fn arrow_sweep_outcome(target_x: f64, velocity: f64) -> (Option<f32>, Option<f64
     *arrows().lock_unpoison() = old_arrows;
     *mobs().lock_unpoison() = old_mobs;
     *clients().lock_unpoison() = old_clients;
-    *forceloaded().lock_unpoison() = old_forced;
+    *forceloaded() = old_forced;
     DIFFICULTY.store(old_diff, Ordering::Relaxed);
     TICK.store(old_tick, Ordering::Relaxed);
     TICK_IDX.store(old_index, Ordering::Relaxed);
@@ -6032,7 +6032,6 @@ fn nightly_driver_invariant_failures(
     spawn_chunks: &HashSet<(i32, i32)>,
 ) -> Vec<String> {
     let (min_x, min_z, max_x, max_z) = world_border()
-        .lock_unpoison()
         .bounds(border_now_ms());
     let (sx, sy, sz, _) = *WORLD_SPAWN.lock_unpoison();
     let mut failures = Vec::new();
@@ -11642,7 +11641,6 @@ fn quiescent_chunk_tick_gates_random_ticks_by_player_distance_and_forceload() {
     // Hot chunks (0,0) and (12,0); (10,0) is forceloaded only.
     set_test_region(HashSet::from([(0, 0), (12, 0)]), HashSet::new());
     forceloaded()
-        .lock_unpoison()
         .insert((10, 0));
 
     // No players: only the forceloaded chunk publishes, in every dimension.

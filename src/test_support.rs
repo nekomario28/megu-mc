@@ -342,8 +342,7 @@ impl WorldStateSnapshot {
             region
         };
         let forced = std::mem::take(
-            &mut *crate::forceloaded()
-                .lock_unpoison(),
+            &mut *crate::forceloaded(),
         );
         let scheduled_blocks = std::mem::replace(
             &mut *crate::block_ticks()
@@ -446,8 +445,7 @@ impl std::ops::Drop for WorldStateSnapshot {
         *crate::clients().lock_unpoison() =
             std::mem::take(&mut self.clients);
         crate::set_test_region(self.region.0.clone(), self.region.1.clone());
-        *crate::forceloaded()
-            .lock_unpoison() = std::mem::take(&mut self.forced);
+        *crate::forceloaded() = std::mem::take(&mut self.forced);
         *crate::block_ticks()
             .lock_unpoison() = std::mem::replace(
             &mut self.scheduled_blocks,
@@ -575,8 +573,8 @@ impl WorldOwnedEntityState {
             std::mem::take(&mut *crate::entity_dims().write_unpoison());
         let entity_sides = std::mem::take(&mut *crate::entity_sides());
         let player_sessions = std::mem::take(&mut *crate::player_sessions());
-        let tags = std::mem::take(&mut *crate::tags().lock_unpoison());
-        let attributes = std::mem::take(&mut *crate::attrs().lock_unpoison());
+        let tags = std::mem::take(&mut *crate::tags());
+        let attributes = std::mem::take(&mut *crate::attrs());
         let villagers =
             std::mem::take(&mut *crate::live_villagers().lock_unpoison());
         let saved_raids =
@@ -635,8 +633,8 @@ impl WorldOwnedEntityState {
         *crate::entity_dims().write_unpoison() = self.entity_dims;
         *crate::entity_sides() = self.entity_sides;
         *crate::player_sessions() = self.player_sessions;
-        *crate::tags().lock_unpoison() = self.tags;
-        *crate::attrs().lock_unpoison() = self.attributes;
+        *crate::tags() = self.tags;
+        *crate::attrs() = self.attributes;
         *crate::live_villagers().lock_unpoison() = self.villagers;
         *crate::saved_raids().lock_unpoison() = self.saved_raids;
         *crate::live_raid_mobs().lock_unpoison() = self.live_raid_mobs;

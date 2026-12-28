@@ -4740,7 +4740,7 @@ fn live_utility_mob_tick(tick: u64) {
         } else if Some(mob.etype) == allay_type {
             // Vanilla `Allay.tick`: once ticked with `duplicationCooldown <= 0`,
             // `DATA_CAN_DUPLICATE` becomes true (`CanDuplicate: 1b`).
-            let mut extras = data_entity_extras().lock_unpoison();
+            let mut extras = data_entity_extras();
             let cd = extras
                 .get_entity(mob.eid)
                 .and_then(|t| t.get("DuplicationCooldown"))
@@ -7285,7 +7285,7 @@ fn live_wither_bossbar_tick() {
             ));
         }
     }
-    let mut bars = bossbars().lock_unpoison();
+    let mut bars = bossbars();
     let prefix = "megu:wither-";
     let live_ids: HashSet<String> =
         live.iter().map(|(eid, ..)| format!("{prefix}{eid}")).collect();
@@ -7391,7 +7391,7 @@ fn live_ender_dragon_bossbar_tick() {
             })
             .next()
     });
-    let mut bars = bossbars().lock_unpoison();
+    let mut bars = bossbars();
     let Some(progress) = live_progress else {
         if let Some(bar) = bars.remove(DRAGON_BAR_ID) {
             let pkt = bossbar_pkt(DRAGON_BAR_ID, 1, Some(&bar));
@@ -7502,7 +7502,7 @@ fn live_raid_bossbar_write(
     let id = live_raid_bar_id(dim, center);
     let audience = live_raid_audience(clients, dim, center);
     if action == 1 {
-        let bar = bossbars().lock_unpoison().remove(&id);
+        let bar = bossbars().remove(&id);
         let pkt = bossbar_pkt(&id, 1, bar.as_ref());
         for client in audience {
             if let Ok(mut sock) = client.sock.lock() {
@@ -7516,7 +7516,7 @@ fn live_raid_bossbar_write(
         .copied()
         .unwrap_or(1)
         .max(1);
-    let mut bars = bossbars().lock_unpoison();
+    let mut bars = bossbars();
     let bar = bars.entry(id.clone()).or_insert_with(|| Bossbar {
         name: "Raid".into(),
         color: 1,
@@ -8937,7 +8937,6 @@ impl CatSpawnerWorld for LiveCatSpawnerWorld<'_> {
         // empty blocks at feet/head. `isValidSpawn` is the solid-face rule
         // already owned by the natural spawner's placement machinery.
         let (min_x, min_z, max_x, max_z) = world_border()
-            .lock_unpoison()
             .bounds(border_now_ms());
         if !(min_x..max_x).contains(&f64::from(pos.0))
             || !(min_z..max_z).contains(&f64::from(pos.2))
@@ -12643,7 +12642,7 @@ mod villager_raid_tests {
     fn live_raid_pauses_away_from_the_village_and_resyncs_one_bar_on_return() {
         let _guard = crate::world_guard();
         let _fixture = LiveRaidFixture::new();
-        let bars_before: Vec<String> = bossbars().lock_unpoison().keys().cloned().collect();
+        let bars_before: Vec<String> = bossbars().keys().cloned().collect();
         let (pois, _) = village();
         let mut raid = start_raid(&pois, RaidDifficulty::Easy, 1);
         let center = raid.center;
@@ -12736,7 +12735,7 @@ mod villager_raid_tests {
             Some(&1)
         );
         assert!(
-            !bossbars().lock_unpoison().contains_key(&bar_id),
+            !bossbars().contains_key(&bar_id),
             "a paused raid leaves no bar behind"
         );
 
@@ -12756,7 +12755,7 @@ mod villager_raid_tests {
             assert_eq!(raid.ticks_elapsed, elapsed + 1);
             assert_eq!(raid.remaining.len(), 1);
         }
-        let bars = bossbars().lock_unpoison();
+        let bars = bossbars();
         assert!(bars.contains_key(&bar_id), "the returned player gets the bar");
         assert_eq!(
             bars.keys().filter(|id| **id == bar_id).count(),
@@ -12765,7 +12764,7 @@ mod villager_raid_tests {
         );
         drop(bars);
         {
-            let mut bars = bossbars().lock_unpoison();
+            let mut bars = bossbars();
             bars.retain(|id, _| bars_before.contains(id));
         }
     }
@@ -12819,10 +12818,8 @@ mod villager_raid_tests {
         let me = Arc::new(client);
         let pname = me.name.clone();
         adv_done()
-            .lock_unpoison()
             .remove(&pname);
         adv_prog()
-            .lock_unpoison()
             .remove(&pname);
         clients()
             .lock_unpoison()
@@ -12835,7 +12832,6 @@ mod villager_raid_tests {
         assert!(villager.trade(PLAYER, &mut menu, &items()).is_some());
         assert!(
             adv_done()
-                .lock_unpoison()
                 .get(&pname)
                 .is_some_and(|done| done.contains(id)),
             "a completed trade grants the trade advancement"
@@ -12845,10 +12841,8 @@ mod villager_raid_tests {
             .lock_unpoison()
             .retain(|client| client.eid != 4321);
         adv_done()
-            .lock_unpoison()
             .remove(&pname);
         adv_prog()
-            .lock_unpoison()
             .remove(&pname);
         uninstall_vanilla_advancement(id);
     }
@@ -13245,7 +13239,7 @@ mod p2_parity_village_tests {
     struct StoredRules(Vec<(&'static str, i32)>);
     impl StoredRules {
         fn take(names: &[&'static str]) -> Self {
-            let map = command_gamerules().lock_unpoison();
+            let map = command_gamerules();
             StoredRules(
                 names
                     .iter()
@@ -13254,12 +13248,12 @@ mod p2_parity_village_tests {
             )
         }
         fn set(&self, name: &'static str, value: i32) {
-            command_gamerules().lock_unpoison().insert(name, value);
+            command_gamerules().insert(name, value);
         }
     }
     impl std::ops::Drop for StoredRules {
         fn drop(&mut self) {
-            let mut map = command_gamerules().lock_unpoison();
+            let mut map = command_gamerules();
             for (name, value) in self.0.drain(..) {
                 map.insert(name, value);
             }
@@ -13385,7 +13379,7 @@ mod p2_parity_village_tests {
         }
 
         // doInsomnia=false: the sweep runs but no phantom spawns.
-        command_gamerules().lock_unpoison().insert("doInsomnia", 0);
+        command_gamerules().insert("doInsomnia", 0);
         live_special_spawn_tick(&[Arc::clone(&client)]);
         assert!(
             mobs().lock_unpoison().iter().all(|mob| mob.etype != phantom),
@@ -13394,7 +13388,7 @@ mod p2_parity_village_tests {
 
         // doInsomnia=true: the same state spawns phantoms for the sleepless.
         // The first sweep rescheduled `insomnia_next`, so force it due again.
-        command_gamerules().lock_unpoison().insert("doInsomnia", 1);
+        command_gamerules().insert("doInsomnia", 1);
         special_spawn_state().lock_unpoison().insomnia_next = 500_000;
         live_special_spawn_tick(&[Arc::clone(&client)]);
         assert!(

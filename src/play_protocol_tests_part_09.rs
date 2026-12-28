@@ -74,7 +74,6 @@ mod lodestone_compass_wire_tests {
         // The compass keeps its binding while the lodestone stands (the chunk
         // has to be ticketed for the tick pass to treat it as loaded).
         forceloaded()
-            .lock_unpoison()
             .insert((pos.0 >> 4, pos.2 >> 4));
         lodestone_compass_tick(std::slice::from_ref(&me));
         assert_eq!(tracker_of(&me, slot).unwrap().target, Some(target));
@@ -88,7 +87,6 @@ mod lodestone_compass_wire_tests {
         assert!(cleared.tracked);
 
         forceloaded()
-            .lock_unpoison()
             .remove(&(pos.0 >> 4, pos.2 >> 4));
         set_block(pos.0, pos.1, pos.2, previous);
         me.inv.lock_unpoison().remove(&slot);

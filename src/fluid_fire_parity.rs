@@ -1234,7 +1234,7 @@ mod fluid_fire_parity_world_tests {
         let old_queue = water_queues().take_dim(DimId::Overworld);
         let old_backoff = std::mem::take(&mut *backoff().lock_unpoison());
         let old_forced =
-            std::mem::take(&mut *forceloaded().lock_unpoison());
+            std::mem::take(&mut *forceloaded());
         let old_owner = std::mem::replace(
             &mut *generated_fluid_owner().lock_unpoison(),
             GeneratedFluidOwner::new(),
@@ -1244,7 +1244,6 @@ mod fluid_fire_parity_world_tests {
         let (old_hot, old_warm) = test_region();
         let (x, y, z) = (5200, 150, 5200);
         forceloaded()
-            .lock_unpoison()
             .insert((x >> 4, z >> 4));
         refresh_hot();
         let stone = reg.state_of("minecraft:stone", None);
@@ -1283,7 +1282,7 @@ mod fluid_fire_parity_world_tests {
         *waters() = old_waters;
         water_queues().restore_dim(DimId::Overworld, old_queue);
         *backoff().lock_unpoison() = old_backoff;
-        *forceloaded().lock_unpoison() = old_forced;
+        *forceloaded() = old_forced;
         *generated_fluid_owner().lock_unpoison() = old_owner;
         WATERLOGGED_DEFER.with(|v| v.borrow_mut().clear());
         TICK.store(old_tick, Ordering::Relaxed);
@@ -1300,7 +1299,7 @@ mod fluid_fire_parity_world_tests {
         let old_queue = lava_queues().take_dim(DimId::Overworld);
         let old_backoff = std::mem::take(&mut *backoff().lock_unpoison());
         let old_forced =
-            std::mem::take(&mut *forceloaded().lock_unpoison());
+            std::mem::take(&mut *forceloaded());
         let old_owner = std::mem::replace(
             &mut *generated_fluid_owner().lock_unpoison(),
             GeneratedFluidOwner::new(),
@@ -1310,7 +1309,6 @@ mod fluid_fire_parity_world_tests {
         let (old_hot, old_warm) = test_region();
         let (x, y, z) = (5240, 150, 5240);
         forceloaded()
-            .lock_unpoison()
             .insert((x >> 4, z >> 4));
         refresh_hot();
         let stone = reg.state_of("minecraft:stone", None);
@@ -1368,7 +1366,7 @@ mod fluid_fire_parity_world_tests {
         *lavas() = old_lavas;
         lava_queues().restore_dim(DimId::Overworld, old_queue);
         *backoff().lock_unpoison() = old_backoff;
-        *forceloaded().lock_unpoison() = old_forced;
+        *forceloaded() = old_forced;
         *generated_fluid_owner().lock_unpoison() = old_owner;
         WATERLOGGED_DEFER.with(|v| v.borrow_mut().clear());
         TICK.store(old_tick, Ordering::Relaxed);
@@ -1646,7 +1644,7 @@ mod fluid_fire_parity_world_tests {
         };
         let old_drops = std::mem::take(&mut *drops().lock_unpoison());
         let old_forced =
-            std::mem::take(&mut *forceloaded().lock_unpoison());
+            std::mem::take(&mut *forceloaded());
         let old_dim = {
             let mut dims = drop_dims().lock_unpoison();
             let old = dims.clone();
@@ -1654,7 +1652,6 @@ mod fluid_fire_parity_world_tests {
             old
         };
         forceloaded()
-            .lock_unpoison()
             .insert((x >> 4, z >> 4));
         refresh_hot();
         let start_y = drop.y;
@@ -1667,7 +1664,7 @@ mod fluid_fire_parity_world_tests {
             .map(|d| d.y);
         *drops().lock_unpoison() = old_drops;
         *drop_dims().lock_unpoison() = old_dim;
-        *forceloaded().lock_unpoison() = old_forced;
+        *forceloaded() = old_forced;
         assert!(
             moved_y.is_some_and(|moved| (moved - start_y).abs() > 1e-6),
             "an item drop inside a bubble column must move on the server tick"

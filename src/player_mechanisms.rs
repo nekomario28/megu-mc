@@ -2426,7 +2426,7 @@ mod player_mechanisms_combat_mining_durability_tests {
         let key = format!("p:{}", client.name);
         // Start from an empty equipment layer, whatever a previous test left.
         refresh_equip_attrs(&client);
-        synced_equip_attrs().lock_unpoison().remove(&client.eid);
+        synced_equip_attrs().remove(&client.eid);
         assert_eq!(
             attr_of(&key, "player.sneaking_speed"),
             0.3,
@@ -3827,7 +3827,7 @@ pub(crate) fn resolve_safe_world_spawn_pos(
     if worldgen::dimension_facts(dim).has_skylight && default_game_mode() != 2 {
         let mut radius = spawn_radius_blocks();
         let border = {
-            let state = *world_border().lock_unpoison();
+            let state = *world_border();
             state
                 .distance_to_border(f64::from(sx), f64::from(sz), border_now_ms())
                 .floor() as i32
@@ -5427,7 +5427,7 @@ mod p2_parity_player_tests {
     struct StoredRules(Vec<(&'static str, i32)>);
     impl StoredRules {
         fn take(names: &[&'static str]) -> Self {
-            let map = command_gamerules().lock_unpoison();
+            let map = command_gamerules();
             StoredRules(
                 names
                     .iter()
@@ -5436,12 +5436,12 @@ mod p2_parity_player_tests {
             )
         }
         fn set(&self, name: &'static str, value: i32) {
-            command_gamerules().lock_unpoison().insert(name, value);
+            command_gamerules().insert(name, value);
         }
     }
     impl std::ops::Drop for StoredRules {
         fn drop(&mut self) {
-            let mut map = command_gamerules().lock_unpoison();
+            let mut map = command_gamerules();
             for (name, value) in self.0.drain(..) {
                 map.insert(name, value);
             }

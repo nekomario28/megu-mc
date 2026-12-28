@@ -575,18 +575,15 @@ fn anvil_parse_advancement_time(value: &str) -> Option<i64> {
 fn anvil_advancement_doc_for_player(player: &str) -> megu_core::json::JsonValue {
     use megu_core::json::JsonValue;
     let done: HashSet<String> = adv_done()
-        .lock_unpoison()
         .get(player)
         .cloned()
         .unwrap_or_default();
     let datapack = adv_prog()
-        .lock_unpoison()
         .get(player)
         .cloned()
         .unwrap_or_default();
     let (core_progress, core_requirements, completed_core) = {
-        let tracker = player_advancements()
-            .lock_unpoison();
+        let tracker = player_advancements();
         let progress = tracker.progress.get(player).cloned().unwrap_or_default();
         let mut converted: std::collections::BTreeMap<
             String,
@@ -684,8 +681,7 @@ fn anvil_apply_advancement_doc(
     let mut done_ids: HashSet<String> = HashSet::new();
     let mut completed_core = Vec::new();
     {
-        let mut tracker = player_advancements()
-            .lock_unpoison();
+        let mut tracker = player_advancements();
         for (id, done, mut criteria) in parsed {
             if let Some(definition) = tracker.definition(&id) {
                 if done {
@@ -715,16 +711,14 @@ fn anvil_apply_advancement_doc(
         }
     }
     if !datapack_rows.is_empty() {
-        let mut progress = adv_prog()
-            .lock_unpoison();
+        let mut progress = adv_prog();
         let row = progress.entry(player.to_owned()).or_default();
         for (id, criteria) in datapack_rows {
             row.entry(id).or_default().extend(criteria);
         }
     }
     done_ids.extend(completed_core);
-    let mut done = adv_done()
-        .lock_unpoison();
+    let mut done = adv_done();
     if done_ids.is_empty() { done.remove(player); } else { done.insert(player.to_owned(), done_ids); }
     Ok(())
 }
@@ -791,15 +785,14 @@ fn anvil_write_player_aux_json(
         }
     }
     let mut names_set: std::collections::BTreeSet<String> = Default::default();
-    names_set.extend(adv_done().lock_unpoison().keys().cloned());
+    names_set.extend(adv_done().keys().cloned());
     names_set.extend(
         player_advancements()
-            .lock_unpoison()
             .progress
             .keys()
             .cloned(),
     );
-    names_set.extend(adv_prog().lock_unpoison().keys().cloned());
+    names_set.extend(adv_prog().keys().cloned());
     let mut by_name: HashMap<String, [u8; 16]> = HashMap::new();
     for (uuid, name) in &names {
         by_name.entry(name.clone()).or_insert(*uuid);
@@ -820,9 +813,9 @@ fn anvil_write_player_aux_json(
 }
 fn anvil_load_player_aux_json(world_root: &std::path::Path) -> Result<(), String> {
     player_stats().lock_unpoison().clear();
-    adv_prog().lock_unpoison().clear();
-    adv_done().lock_unpoison().clear();
-    *player_advancements().lock_unpoison() =
+    adv_prog().clear();
+    adv_done().clear();
+    *player_advancements() =
         AdvancementTracker::default();
     anvil_pending_advancements().lock_unpoison().clear();
     let names = anvil_player_name_map();
@@ -1081,7 +1074,7 @@ fn anvil_bossbar_name_json(name: &str) -> String {
     }
 }
 fn anvil_custom_boss_events_nbt() -> AnvilNbt {
-    let bars = bossbars().lock_unpoison();
+    let bars = bossbars();
     let mut fields = std::collections::BTreeMap::new();
     for (id, bar) in bars.iter() {
         let mut uuids: Vec<&[u8; 16]> = bar.players.iter().collect();
@@ -1159,7 +1152,7 @@ fn anvil_decode_custom_boss_events(data: &AnvilNbt) {
             },
         );
     }
-    *bossbars().lock_unpoison() = decoded;
+    *bossbars() = decoded;
 }
 fn anvil_attach_level_parity(level: &mut AnvilLevelDat) {
     level.set("DragonFight", anvil_to_core_nbt(&anvil_dragon_fight_nbt()));
@@ -2194,11 +2187,11 @@ mod anvil_parity_gaps_tests {
     }
     #[test]
     fn vanilla_stats_and_advancement_json_round_trip() {
-        let _guard = world_guard(); let old_done = std::mem::take(&mut *adv_done().lock_unpoison());
+        let _guard = world_guard(); let old_done = std::mem::take(&mut *adv_done());
         let old_core = std::mem::replace(
-            &mut *player_advancements().lock_unpoison(),
+            &mut *player_advancements(),
             AdvancementTracker::default(),
-        ); let old_dp = std::mem::take(&mut *adv_prog().lock_unpoison());
+        ); let old_dp = std::mem::take(&mut *adv_prog());
         let old_stats = std::mem::take(&mut *player_stats().lock_unpoison()); let old_names = anvil_player_names().lock_unpoison().clone();
         let dir = tmp_anvil_dir("aux-json"); let uuid = [0x6bu8; 16];
         anvil_remember_player_name(uuid, "AdvTester"); let stone_id = rbs_protocol_table()
@@ -2207,7 +2200,7 @@ mod anvil_parity_gaps_tests {
         let mut stats = PlayerStats::new(); stats.increment(StatCategory::Mined, stone_id, 5);
         stats.increment(StatCategory::Custom, custom_id, 7); player_stats().lock_unpoison().insert(uuid, stats);
         let mut core_id = None; {
-            let mut tracker = player_advancements().lock_unpoison();
+            let mut tracker = player_advancements();
             if let Some(def) = tracker.definitions.first() {
                 if let Some(criterion) = def.requirements.iter().flat_map(|g| g.iter().copied()).next() {
                     let id = def.id.to_owned(); tracker.grant_criterion("AdvTester", &id, criterion, 1_700_000_000_000);
@@ -2216,13 +2209,13 @@ mod anvil_parity_gaps_tests {
             }
         }
         {
-            let mut done = adv_done().lock_unpoison(); let row = done.entry("AdvTester".to_owned()).or_default();
+            let mut done = adv_done(); let row = done.entry("AdvTester".to_owned()).or_default();
             row.insert("test:dp".to_owned());
             if let Some((id, _)) = &core_id {
                 row.insert(id.clone());
             }
         }
-        adv_prog().lock_unpoison().insert(
+        adv_prog().insert(
             "AdvTester".to_owned(),
             HashMap::from([("test:dp".to_owned(), HashSet::from(["crit".to_owned()]))]),
         ); assert!(anvil_write_player_aux_json(&dir, ANVIL_DATA_VERSION).unwrap() >= 2);
@@ -2232,36 +2225,35 @@ mod anvil_parity_gaps_tests {
         ] {
             assert!(path.is_file(), "missing {}", path.display());
         }
-        player_stats().lock_unpoison().clear(); adv_prog().lock_unpoison().clear();
-        adv_done().lock_unpoison().clear(); *player_advancements().lock_unpoison() = AdvancementTracker::default();
+        player_stats().lock_unpoison().clear(); adv_prog().clear();
+        adv_done().clear(); *player_advancements() = AdvancementTracker::default();
         anvil_load_player_aux_json(&dir).unwrap(); let loaded = player_stats()
             .lock_unpoison()
             .get(&uuid)
             .cloned()
             .expect("stats"); assert_eq!(loaded.counts.get(&(StatCategory::Mined, stone_id)), Some(&5));
         assert!(adv_prog()
-            .lock_unpoison()
             .get("AdvTester")
             .is_some_and(|rows| rows["test:dp"].contains("crit")));
         {
-            let done = adv_done().lock_unpoison();
+            let done = adv_done();
             assert!(done["AdvTester"].contains("test:dp"));
             if let Some((id, _)) = &core_id {
                 assert!(done["AdvTester"].contains(id));
             }
         }
         if let Some((id, criterion)) = core_id {
-            let tracker = player_advancements().lock_unpoison();
+            let tracker = player_advancements();
             assert_eq!(tracker.progress["AdvTester"][id.as_str()][criterion.as_str()], 1_700_000_000_000);
         }
-        *adv_done().lock_unpoison() = old_done; *player_advancements().lock_unpoison() = old_core;
-        *adv_prog().lock_unpoison() = old_dp; *player_stats().lock_unpoison() = old_stats;
+        *adv_done() = old_done; *player_advancements() = old_core;
+        *adv_prog() = old_dp; *player_stats().lock_unpoison() = old_stats;
         *anvil_player_names().lock_unpoison() = old_names; let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
     fn level_dat_dragon_fight_and_custom_boss_events_round_trip() {
         let _guard = world_guard(); let old_fight = end_dragon_fight_save();
-        let old_extras = anvil_dragon_fight_extras().lock_unpoison().clone(); let old_bars = std::mem::take(&mut *bossbars().lock_unpoison());
+        let old_extras = anvil_dragon_fight_extras().lock_unpoison().clone(); let old_bars = std::mem::take(&mut *bossbars());
         let (dragon, portal, player_uuid) = ([0x22u8; 16], (0, 77, 0), [0x11u8; 16]); set_end_dragon_fight_save(Some(EndDragonFightSave {
             dragon_killed: true,
             previously_killed: true,
@@ -2272,7 +2264,7 @@ mod anvil_parity_gaps_tests {
             needs_state_scanning: Some(false),
             is_respawning: false,
             gateways: Some(vec![1, 4, 9]),
-        }); bossbars().lock_unpoison().insert(
+        }); bossbars().insert(
             "minecraft:parity_bar".to_owned(),
             Bossbar {
                 name: "Parity Bar".to_owned(),
@@ -2296,14 +2288,14 @@ mod anvil_parity_gaps_tests {
         let bar = events.get("minecraft:parity_bar").expect("bar"); assert_eq!(anvil_str(bar, "Color"), anvil_boss_bar_color_name(2));
         assert_eq!(anvil_str(bar, "Overlay"), anvil_boss_bar_overlay_name(1)); assert_eq!(anvil_i32(bar, "Value"), Some(25));
         assert_eq!(anvil_component_text(&anvil_str(bar, "Name").unwrap()), "Parity Bar"); set_end_dragon_fight_save(None);
-        *anvil_dragon_fight_extras().lock_unpoison() = None; bossbars().lock_unpoison().clear();
+        *anvil_dragon_fight_extras().lock_unpoison() = None; bossbars().clear();
         anvil_apply_level_parity(&level); let restored = end_dragon_fight_save().expect("fight restored");
         assert!(restored.dragon_killed && restored.previously_killed); assert_eq!((restored.dragon_uuid, restored.exit_portal_origin), (Some(dragon), Some(portal)));
-        let bars = bossbars().lock_unpoison(); let bar = bars.get("minecraft:parity_bar").expect("bar restored");
+        let bars = bossbars(); let bar = bars.get("minecraft:parity_bar").expect("bar restored");
         assert_eq!((bar.name.as_str(), bar.color, bar.style), ("Parity Bar", 2, 1)); assert_eq!((bar.value, bar.max, bar.visible), (25, 100, true));
         assert!(bar.players.contains(&player_uuid)); drop(bars);
         set_end_dragon_fight_save(old_fight); *anvil_dragon_fight_extras().lock_unpoison() = old_extras;
-        *bossbars().lock_unpoison() = old_bars;
+        *bossbars() = old_bars;
     }
     #[test]
     fn raids_saved_data_nbt_round_trips() {

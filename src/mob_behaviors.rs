@@ -8972,7 +8972,7 @@ mod p2_parity_mob_tests {
     struct StoredRules(Vec<(&'static str, i32)>);
     impl StoredRules {
         fn take(names: &[&'static str]) -> Self {
-            let map = command_gamerules().lock_unpoison();
+            let map = command_gamerules();
             StoredRules(
                 names
                     .iter()
@@ -8981,12 +8981,12 @@ mod p2_parity_mob_tests {
             )
         }
         fn set(&self, name: &'static str, value: i32) {
-            command_gamerules().lock_unpoison().insert(name, value);
+            command_gamerules().insert(name, value);
         }
     }
     impl std::ops::Drop for StoredRules {
         fn drop(&mut self) {
-            let mut map = command_gamerules().lock_unpoison();
+            let mut map = command_gamerules();
             for (name, value) in self.0.drain(..) {
                 map.insert(name, value);
             }

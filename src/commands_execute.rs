@@ -217,7 +217,7 @@ fn execute_location_block(
 /// a score in. An objective it holds none in is absent from the map, which the
 /// evaluator reads as `Scoreboard.getPlayerScoreInfo` answering `null`.
 fn execute_scores_of(holder: &str) -> std::collections::BTreeMap<String, i32> {
-    let board = scoreboard().lock_unpoison();
+    let board = scoreboard();
     let mut out = std::collections::BTreeMap::new();
     for (objective, scores) in &board.scores {
         if let Some(score) = scores.get(holder) {
@@ -380,8 +380,7 @@ impl ExecuteEntity {
                     .and_then(owner_from)
             }
             .or_else(|| {
-                let extras = data_entity_extras()
-                    .lock_unpoison();
+                let extras = data_entity_extras();
                 extras
                     .get(&self.tag_key())
                     .or_else(|| extras.get(&format!("e:{eid}")))
@@ -758,7 +757,7 @@ impl ExecuteSource {
             entities.push(entity.clone());
         }
 
-        let tag_snapshot = tags().lock_unpoison().clone();
+        let tag_snapshot = tags().clone();
         let entity_tags: Vec<Vec<&str>> = entities
             .iter()
             .map(|entity| {
@@ -819,7 +818,7 @@ impl ExecuteSource {
             .flatten()
             .collect();
         let score_snapshot: Vec<HashMap<&str, i32>> = {
-            let board = scoreboard().lock_unpoison();
+            let board = scoreboard();
             entities
                 .iter()
                 .map(|entity| {
@@ -937,8 +936,7 @@ impl ExecuteSource {
                 let health = entity.health();
                 let advancements = match entity {
                     ExecuteEntity::Player(player) if !advancement_filters.is_empty() => {
-                        let tracker = player_advancements()
-                            .lock_unpoison();
+                        let tracker = player_advancements();
                         let player_rows = tracker.progress.get(&player.name);
                         let mut map = HashMap::with_capacity(advancement_filters.len());
                         for &req_id in &advancement_filters {
@@ -1025,7 +1023,7 @@ impl ExecuteSource {
                 .collect());
         }
         if target == "*" {
-            let board = scoreboard().lock_unpoison();
+            let board = scoreboard();
             let mut holders: Vec<_> = board
                 .scores
                 .get(objective)
@@ -1217,7 +1215,7 @@ fn execute_chunk_loaded(dim: DimId, x: i32, z: i32) -> bool {
     // Everything below is keyed by the queried dimension, so a Nether or End chunk
     // reports loaded on the same evidence an Overworld chunk does.
     region_guard().is_warm(x, z)
-        || forceloaded().lock_unpoison().contains(&chunk)
+        || forceloaded().contains(&chunk)
         || world()
             .read(&(dim, chunk.0, chunk.1))
             .get(&(dim, chunk.0, chunk.1))
@@ -1506,7 +1504,7 @@ fn execute_condition(
             } else {
                 None
             };
-            let board = scoreboard().lock_unpoison();
+            let board = scoreboard();
             let get = |holder: Option<String>, objective: &str| board.get(&holder?, objective);
             let value = get(holder, objective);
             let matched = match test {
@@ -2645,7 +2643,6 @@ fn vanilla_block_entity_defaults() -> &'static HashMap<String, BTreeMap<NbtStrin
 
 fn execute_block_data(dim: DimId, pos @ (x, y, z): BlockPos) -> Option<ExecTag> {
     let ov = data_block_overrides()
-        .lock_unpoison()
         .get(&(dim, x, y, z))
         .cloned();
     let live = execute_block_data_live(dim, pos);
@@ -3449,13 +3446,12 @@ impl BoundExecuteStore {
                     return Err("No score holders found".into());
                 }
                 scoreboard()
-                    .lock_unpoison()
                     .require_writable(objective)
                     .map_err(scoreboard_command_error)?;
                 BoundExecuteTarget::Score(holders, objective.clone())
             }
             ExecuteStoreTarget::Bossbar { id, field } => {
-                if !bossbars().lock_unpoison().contains_key(id) {
+                if !bossbars().contains_key(id) {
                     return Err(format!("Unknown bossbar '{id}'"));
                 }
                 BoundExecuteTarget::Bossbar(id.clone(), *field)
@@ -3523,7 +3519,7 @@ impl BoundExecuteStore {
         };
         match &self.target {
             BoundExecuteTarget::Score(holders, objective) => {
-                let mut board = scoreboard().lock_unpoison();
+                let mut board = scoreboard();
                 let available = board
                     .scores
                     .get(objective)
@@ -3545,7 +3541,7 @@ impl BoundExecuteStore {
                 }
             }
             BoundExecuteTarget::Bossbar(id, field) => {
-                let mut bars = bossbars().lock_unpoison();
+                let mut bars = bossbars();
                 let bar = bars
                     .get_mut(id)
                     .ok_or_else(|| format!("Unknown bossbar '{id}'"))?;
@@ -3639,7 +3635,7 @@ fn execute_write_extra_entity_path(
         }
         store.insert(eid, fields.clone());
         drop(store);
-        let mut extras = data_entity_extras().lock_unpoison();
+        let mut extras = data_entity_extras();
         let entry = extras
             .entry_entity_or_insert_with(eid, || ExecTag::Compound(Default::default()));
         if let ExecTag::Compound(ext_fields) = entry {
@@ -3869,7 +3865,6 @@ fn execute_write_block_data(
         if let Some(mut data) = execute_block_data(dim, (x, y, z)) {
             if path.set(&mut data, value) {
                 data_block_overrides()
-                    .lock_unpoison()
                     .insert((dim, x, y, z), data.clone());
                 data_sync_live_block_entity(dim, (x, y, z), &data);
                 return Ok(());
@@ -4202,7 +4197,7 @@ fn execute_run(
             if entities.is_empty() {
                 return Err("No entity was found".into());
             }
-            let tags = tags().lock_unpoison();
+            let tags = tags();
             let mut unique: std::collections::HashSet<&str> = std::collections::HashSet::new();
             for entity in &entities {
                 if let Some(set) = tags.get(&entity.tag_key()) {
@@ -4215,7 +4210,7 @@ fn execute_run(
         }
         ("tag", [target, action @ ("add" | "remove"), tag]) => {
             let entities = source.select(target)?;
-            let mut tags = tags().lock_unpoison();
+            let mut tags = tags();
             let count = entities
                 .iter()
                 .filter(|entity| {
@@ -4441,7 +4436,7 @@ fn execute_run_scoreboard(
     if holders.is_empty() || sources.is_empty() {
         return Err("No score holders found".into());
     }
-    let mut board = scoreboard().lock_unpoison();
+    let mut board = scoreboard();
     let mut result = 0i32;
     let mut replies = Vec::new();
     let mut resolved = args.to_vec();
@@ -4918,7 +4913,6 @@ mod execute_store_tests {
 
     fn stored_score(holder: &str, objective: &str) -> Option<i32> {
         scoreboard()
-            .lock_unpoison()
             .get(holder, objective)
     }
 
@@ -4961,7 +4955,6 @@ mod execute_store_tests {
         );
         assert_eq!(stored_score("holder", "typed"), Some(0));
         scoreboard()
-            .lock_unpoison()
             .remove_objective("typed");
     }
 
@@ -4988,7 +4981,6 @@ mod execute_store_tests {
         );
         assert_eq!(stored_score("holder", "typed"), Some(5));
         scoreboard()
-            .lock_unpoison()
             .remove_objective("typed");
         clients()
             .lock_unpoison()
@@ -5309,7 +5301,6 @@ mod execute_function_frame_tests {
             )],
         );
         let previous = command_gamerules()
-            .lock_unpoison()
             .insert("maxCommandChainLength", 32);
         let mut ran = 0usize;
         let result = execute_function_run("a9f:loop", None, &mut |_| {
@@ -5319,12 +5310,10 @@ mod execute_function_frame_tests {
         match previous {
             Some(value) => {
                 command_gamerules()
-                    .lock_unpoison()
                     .insert("maxCommandChainLength", value);
             }
             None => {
                 command_gamerules()
-                    .lock_unpoison()
                     .remove("maxCommandChainLength");
             }
         }
@@ -5358,10 +5347,8 @@ mod execute_function_frame_tests {
             &mut None,
         );
         let score = scoreboard()
-            .lock_unpoison()
             .get("holder", "a9f");
         scoreboard()
-            .lock_unpoison()
             .remove_objective("a9f");
         drop_pack("a9f-run");
         assert_eq!(failed, "Function a9f:greet could not be instantiated");
@@ -5689,7 +5676,6 @@ mod execute_predicate_owner_tests {
             dimension: DimId::Overworld,
         };
         tags()
-            .lock_unpoison()
             .entry_or_default(&entity.tag_key())
             .insert("w26_tag".to_owned());
 
@@ -5705,7 +5691,6 @@ mod execute_predicate_owner_tests {
         execute_entity_extra_nbt()
             .remove(&eid);
         tags()
-            .lock_unpoison()
             .remove(&entity.tag_key());
     }
 

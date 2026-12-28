@@ -3579,8 +3579,7 @@ pub(crate) fn interact_world_block_entity(
                     .entry(spawned.eid)
                     .or_default()
                     .insert(NbtString::text("AngerTime"), ExecTag::Int(anger));
-                let mut extras = data_entity_extras()
-                    .lock_unpoison();
+                let mut extras = data_entity_extras();
                 let entry = extras
                     .entry_entity_or_insert_with(spawned.eid, || ExecTag::Compound(Default::default()));
                 if let ExecTag::Compound(fields) = entry {
@@ -4037,7 +4036,6 @@ fn live_bee_has_nectar(eid: i32) -> bool {
         return true;
     }
     data_entity_extras()
-        .lock_unpoison()
         .get_entity(eid)
         .and_then(|tag| tag.get("HasNectar"))
         .is_some_and(tag_truthy)
@@ -5805,7 +5803,7 @@ fn eval_grass_spread(input: GrassSpreadInput) -> GrassSpreadResult {
 // no dedicated atomic — the same state the command reports and mutates.
 fn gamerule_live_value(name: &str) -> i32 {
     gamerule_atomic_value(name)
-        .or_else(|| command_gamerules().lock_unpoison().get(name).copied())
+        .or_else(|| command_gamerules().get(name).copied())
         .unwrap_or(0)
 }
 
@@ -11172,8 +11170,8 @@ mod p1a_random_tick_and_gamerule_tests {
         let farmland = moist_farmland(reg);
         cells.set(0, 149, 0, farmland);
         cells.set(0, 150, 0, reg.state_of("minecraft:wheat", None));
-        let old_forced = std::mem::take(&mut *forceloaded().lock_unpoison());
-        forceloaded().lock_unpoison().insert((0, 0));
+        let old_forced = std::mem::take(&mut *forceloaded());
+        forceloaded().insert((0, 0));
         quiescent_chunk_tick();
         for _ in 0..3 {
             random_tick_pass();
@@ -11196,7 +11194,7 @@ mod p1a_random_tick_and_gamerule_tests {
                 break;
             }
         }
-        *forceloaded().lock_unpoison() = old_forced;
+        *forceloaded() = old_forced;
         assert!(grew, "a non-zero randomTickSpeed must reach the wheat");
 
         // doFireTick false: production on_random_tick leaves fire alone.
@@ -11440,7 +11438,7 @@ mod p1a_random_tick_and_gamerule_tests {
         ];
         for (name, value) in &changed {
             gamerule_atomic_store(name, *value);
-            command_gamerules().lock_unpoison().insert(name, *value);
+            command_gamerules().insert(name, *value);
         }
         let dir = std::env::temp_dir().join(format!("megu-gamerule-anvil-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(&dir).unwrap();
@@ -11512,7 +11510,7 @@ mod p2_parity_world_tests {
     struct StoredRules(Vec<(&'static str, i32)>);
     impl StoredRules {
         fn take(names: &[&'static str]) -> Self {
-            let map = command_gamerules().lock_unpoison();
+            let map = command_gamerules();
             StoredRules(
                 names
                     .iter()
@@ -11521,12 +11519,12 @@ mod p2_parity_world_tests {
             )
         }
         fn set(&self, name: &'static str, value: i32) {
-            command_gamerules().lock_unpoison().insert(name, value);
+            command_gamerules().insert(name, value);
         }
     }
     impl std::ops::Drop for StoredRules {
         fn drop(&mut self) {
-            let mut map = command_gamerules().lock_unpoison();
+            let mut map = command_gamerules();
             for (name, value) in self.0.drain(..) {
                 map.insert(name, value);
             }
@@ -14918,7 +14916,6 @@ fn quiescent_chunk_tick() {
         HashSet::new()
     } else {
         forceloaded()
-            .lock_unpoison()
             .iter()
             .copied()
             .collect()

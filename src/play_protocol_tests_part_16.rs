@@ -1575,7 +1575,7 @@ mod admin_wire_play_tests {
     #[test]
     fn spawn_radius_scatter_obeys_the_live_gamerule() {
         let _guard = world_guard();
-        let mut rules = command_gamerules().lock_unpoison();
+        let mut rules = command_gamerules();
         let previous = rules.insert("spawnRadius", 6);
         drop(rules);
 
@@ -1586,7 +1586,7 @@ mod admin_wire_play_tests {
             assert!(dx.abs() <= 6 && dz.abs() <= 6, "offset {dx} {dz}");
         }
 
-        let mut rules = command_gamerules().lock_unpoison();
+        let mut rules = command_gamerules();
         match previous {
             Some(v) => rules.insert("spawnRadius", v),
             None => rules.remove("spawnRadius"),

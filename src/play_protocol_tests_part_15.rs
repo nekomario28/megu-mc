@@ -548,8 +548,7 @@ mod bot_net2_tests {
                     &mut *region().lock_unpoison(),
                 ),
                 forced: std::mem::take(
-                    &mut *forceloaded()
-                        .lock_unpoison(),
+                    &mut *forceloaded(),
                 ),
                 spawn: *WORLD_SPAWN.lock_unpoison(),
                 tick_idx: TICK_IDX.load(Ordering::Relaxed),
@@ -578,8 +577,7 @@ mod bot_net2_tests {
             world().restore_all(std::mem::take(&mut self.world));
             *region().lock_unpoison() =
                 std::mem::take(&mut self.region);
-            *forceloaded()
-                .lock_unpoison() = std::mem::take(&mut self.forced);
+            *forceloaded() = std::mem::take(&mut self.forced);
             *WORLD_SPAWN.lock_unpoison() = self.spawn;
             TICK_IDX.store(self.tick_idx, Ordering::Relaxed);
             *live_chunk_tickets()
@@ -852,7 +850,7 @@ mod parity_58_c2s_tests {
     struct P58Guard(Vec<(&'static str, i32)>, u8, u8);
     impl P58Guard {
         fn take(names: &[&'static str]) -> Self {
-            let rules = command_gamerules().lock_unpoison();
+            let rules = command_gamerules();
             let taken = names
                 .iter()
                 .map(|n| (*n, rules.get(n).copied().unwrap_or(-1)))
@@ -866,7 +864,7 @@ mod parity_58_c2s_tests {
     }
     impl std::ops::Drop for P58Guard {
         fn drop(&mut self) {
-            let mut rules = command_gamerules().lock_unpoison();
+            let mut rules = command_gamerules();
             for (n, v) in self.0.drain(..) {
                 rules.insert(n, v);
             }
@@ -1319,13 +1317,11 @@ mod parity_58_c2s_tests {
         let _cl = P58Clients(vec![me.eid]);
 
         command_gamerules()
-            .lock_unpoison()
             .insert("reducedDebugInfo", 0);
         gamerule_watch_tick(); // re-baselines the watcher
         assert!(p58_frame(&mut peer).is_none(), "no event while unchanged");
 
         command_gamerules()
-            .lock_unpoison()
             .insert("reducedDebugInfo", 1);
         gamerule_watch_tick();
         let (id, body) = p58_frame(&mut peer).expect("status 22");
@@ -1333,7 +1329,6 @@ mod parity_58_c2s_tests {
         assert_eq!(body.last().copied(), Some(22u8));
 
         command_gamerules()
-            .lock_unpoison()
             .insert("reducedDebugInfo", 0);
         gamerule_watch_tick();
         let (id2, body2) = p58_frame(&mut peer).expect("status 23");
@@ -1375,7 +1370,6 @@ mod parity_58_c2s_tests {
         let _pearl_cleanup = PearlCleanup(me.eid);
 
         command_gamerules()
-            .lock_unpoison()
             .insert("enderPearlsVanishOnDeath", 1);
         drop_player_items_on_death(&me);
         {
@@ -1410,11 +1404,9 @@ mod parity_58_c2s_tests {
             ("spectatorsGenerateChunks", 0, 1),
         ] {
             command_gamerules()
-                .lock_unpoison()
                 .insert(name, on);
             assert_eq!(gamerule_live_value(name), on, "{name} on");
             command_gamerules()
-                .lock_unpoison()
                 .insert(name, off);
             assert_eq!(gamerule_live_value(name), off, "{name} off");
         }
@@ -1434,14 +1426,12 @@ mod parity_58_c2s_tests {
         let _cl = P58Clients(vec![near.eid, far.eid]);
 
         command_gamerules()
-            .lock_unpoison()
             .insert("globalSoundEvents", 0);
         end_portal_spawn_sound(DimId::Overworld, 0.5, 65.0, 0.5);
         assert!(p58_frame(&mut near_peer).is_some(), "near listener hears it");
         assert!(p58_frame(&mut far_peer).is_none(), "far player out of radius");
 
         command_gamerules()
-            .lock_unpoison()
             .insert("globalSoundEvents", 1);
         end_portal_spawn_sound(DimId::Overworld, 0.5, 65.0, 0.5);
         assert!(p58_frame(&mut near_peer).is_some());

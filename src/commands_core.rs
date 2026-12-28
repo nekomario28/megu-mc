@@ -318,32 +318,15 @@ fn parse_item_comps(arg: &str) -> Comps {
     megu_command::item_predicate::parse_item_comps(arg, &ItemPredicateRootEnv)
 }
 
-// /schedule: pending (function, due server-tick) — vanilla keeps
-// scheduled functions in world data; persisted in the meta tail.
-fn sched_fns() -> &'static Mutex<Vec<(String, u64)>> {
-    static S: OnceLock<Mutex<Vec<(String, u64)>>> = OnceLock::new();
-    S.get_or_init(|| Mutex::new(Vec::new()))
-}
-// entity tags for /tag + selector tag=: keyed "p:<playername>" for
-// players (persisted by name) and "e:<eid>" for mobs (persisted by
-// mob ordinal, same scheme as sheared — eids are re-issued on load).
-fn tags() -> &'static Mutex<EntityKeyMap<HashSet<String>>> {
-    static T: OnceLock<Mutex<EntityKeyMap<HashSet<String>>>> = OnceLock::new();
-    T.get_or_init(|| Mutex::new(EntityKeyMap::default()))
-}
-fn tag_orders() -> &'static Mutex<EntityKeyMap<Vec<String>>> {
-    static T: OnceLock<Mutex<EntityKeyMap<Vec<String>>>> = OnceLock::new();
-    T.get_or_init(|| Mutex::new(EntityKeyMap::default()))
-}
 fn record_tag_order_add(key: &str, tag: &str) {
-    let mut orders = tag_orders().lock_unpoison();
+    let mut orders = tag_orders();
     let list = orders.entry_or_default(key);
     if !list.iter().any(|t| t == tag) {
         list.push(tag.to_owned());
     }
 }
 fn record_tag_order_remove(key: &str, tag: &str) {
-    let mut orders = tag_orders().lock_unpoison();
+    let mut orders = tag_orders();
     if let Some(list) = orders.get_mut(key) {
         list.retain(|t| t != tag);
         if list.is_empty() {
@@ -352,7 +335,7 @@ fn record_tag_order_remove(key: &str, tag: &str) {
     }
 }
 fn record_tag_order_set(key: &str, new_list: Vec<String>) {
-    let mut orders = tag_orders().lock_unpoison();
+    let mut orders = tag_orders();
     if new_list.is_empty() {
         orders.remove(key);
     } else {
@@ -361,14 +344,13 @@ fn record_tag_order_set(key: &str, new_list: Vec<String>) {
 }
 fn ordered_entity_tags(key: &str) -> Vec<String> {
     let set = tags()
-        .lock_unpoison()
         .get(key)
         .cloned()
         .unwrap_or_default();
     if set.is_empty() {
         return Vec::new();
     }
-    let orders = tag_orders().lock_unpoison();
+    let orders = tag_orders();
     let mut out = Vec::with_capacity(set.len());
     if let Some(list) = orders.get(key) {
         for t in list {
@@ -381,11 +363,6 @@ fn ordered_entity_tags(key: &str) -> Vec<String> {
     rem.sort();
     out.extend(rem);
     out
-}
-
-static FORCELOADED: OnceLock<Mutex<HashSet<(i32, i32)>>> = OnceLock::new();
-fn forceloaded() -> &'static Mutex<HashSet<(i32, i32)>> {
-    FORCELOADED.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
 // ---------- block argument parsing ----------
@@ -3804,7 +3781,6 @@ fn run_attribute_command_parity(args: &[&str], me: Option<&Arc<Client>>) -> Stri
 /// consults before a peaceful-difficulty despawn.
 fn mob_is_persistent(eid: i32) -> bool {
     data_entity_extras()
-        .lock_unpoison()
         .get(&format!("e:{eid}"))
         .and_then(|tag| tag.get("PersistenceRequired"))
         .and_then(data_nbt_f64)
@@ -4015,27 +3991,11 @@ const COMMAND_GAMERULE_DEFAULTS: &[(&str, bool, i32)] = &[
     ("waterSourceConversion", true, 1),
 ];
 
-fn command_gamerules() -> &'static Mutex<HashMap<&'static str, i32>> {
-    static RULES: OnceLock<Mutex<HashMap<&'static str, i32>>> = OnceLock::new();
-    // Defaults come from the shared `megu_core::gamerules` registry, so the
-    // stored-only rules and the vanilla table cannot drift apart.
-    RULES.get_or_init(|| Mutex::new(megu_core::gamerules::GameruleId::ALL.iter()
-        .map(|&id| {
-            let default = match id.default_value() {
-                megu_core::gamerules::GameruleValue::Bool(b) => i32::from(b),
-                megu_core::gamerules::GameruleValue::Int(v) => v,
-            };
-            (id.name(), default)
-        })
-        .collect()))
-}
-
 /// `maxCommandChainLength` — the hard bound on chained command-block
 /// executions per trigger (vanilla default 65536). Negative settings clamp
 /// to zero, which still lets the triggering block run but stops every chain.
 fn gr_max_command_chain_length() -> u32 {
     command_gamerules()
-        .lock_unpoison()
         .get("maxCommandChainLength")
         .copied()
         .unwrap_or(65536)
@@ -4048,7 +4008,6 @@ fn gr_max_command_chain_length() -> u32 {
 /// settings clamp to zero, refusing every branch like an empty queue.
 fn gr_max_command_fork_count() -> u32 {
     command_gamerules()
-        .lock_unpoison()
         .get("maxCommandForkCount")
         .copied()
         .unwrap_or(65536)
@@ -4060,7 +4019,6 @@ fn gr_max_command_fork_count() -> u32 {
 /// `last_output`/`track_output` bookkeeping is unaffected by the rule.
 fn gr_command_block_output() -> bool {
     command_gamerules()
-        .lock_unpoison()
         .get("commandBlockOutput")
         .copied()
         .unwrap_or(1)
@@ -4071,7 +4029,6 @@ fn gr_command_block_output() -> bool {
 /// the server console (vanilla default true).
 fn gr_log_admin_commands() -> bool {
     command_gamerules()
-        .lock_unpoison()
         .get("logAdminCommands")
         .copied()
         .unwrap_or(1)
@@ -4189,23 +4146,13 @@ fn spawn_yaw(token: Option<&str>, source: Option<&Arc<Client>>) -> Option<f32> {
 }
 
 // ---------- scoreboard ----------
-fn scoreboard() -> &'static Mutex<ScoreboardEngine> {
-    static SCORES: OnceLock<Mutex<ScoreboardEngine>> = OnceLock::new();
-    SCORES.get_or_init(|| Mutex::new(ScoreboardEngine::default()))
-}
-
-fn world_border() -> &'static Mutex<WorldBorderState> {
-    static BORDER: OnceLock<Mutex<WorldBorderState>> = OnceLock::new();
-    BORDER.get_or_init(|| Mutex::new(WorldBorderState::default()))
-}
-
 fn border_now_ms() -> u64 {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
     EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
 fn run_world_border_command(ctx: &CmdCtx, args: &[&str]) -> String {
-    let mut border = world_border().lock_unpoison();
+    let mut border = world_border();
     let now_ms = border_now_ms();
     let old_size = border.current_size(now_ms);
     let result = WorldBorderCommand::parse(args, ctx.x, ctx.z)
@@ -4437,8 +4384,7 @@ fn number_format_payload(json: &str) -> Option<Vec<u8>> {
 
 /// The `0x5e` form of the objective's stored number format, if it has one.
 fn objective_number_format_wire(name: &str) -> Option<ObjectiveNumberFormatWire> {
-    let formats = scoreboard_objective_number_formats()
-        .lock_unpoison();
+    let formats = scoreboard_objective_number_formats();
     match formats.get(name)? {
         ObjectiveNumberFormat::Default => None,
         ObjectiveNumberFormat::Blank => Some(ObjectiveNumberFormatWire::Blank),
@@ -4458,45 +4404,12 @@ fn objective_number_format_wire(name: &str) -> Option<ObjectiveNumberFormatWire>
 /// and the command reports why instead of the override going missing silently.
 const MAX_SCOREBOARD_OBJECTIVE_OVERRIDES: usize = 4096;
 
-/// `Objective.displayAutoUpdate`: a command-writable `Objective` field the
-/// scoreboard engine record (`ScoreboardObjective` in `world_mechanisms.rs`)
-/// does not model. Keyed by objective name, dropped with the objective.
-fn scoreboard_objective_auto_update() -> &'static Mutex<HashMap<String, bool>> {
-    static AUTO_UPDATE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
-    AUTO_UPDATE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// `Objective.numberFormat`, same ownership split as [`scoreboard_objective_auto_update`].
-fn scoreboard_objective_number_formats(
-) -> &'static Mutex<HashMap<String, ObjectiveNumberFormat>> {
-    static FORMATS: OnceLock<Mutex<HashMap<String, ObjectiveNumberFormat>>> = OnceLock::new();
-    FORMATS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
 const MAX_SCOREBOARD_ENTRY_OVERRIDES: usize = 65_536;
 
 type ScoreboardEntryDisplayMap = HashMap<(String, String), Vec<u8>>;
 
-/// Vanilla 1.21.1 per-score `display` component overrides written by
-/// `/scoreboard players display name <targets> <obj> [<json>]`, stored as
-/// anonymous NBT bytes ready for `ClientboundSetScorePacket`.
-fn scoreboard_entry_display_names() -> &'static Mutex<ScoreboardEntryDisplayMap> {
-    static NAMES: OnceLock<Mutex<ScoreboardEntryDisplayMap>> = OnceLock::new();
-    NAMES.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// Vanilla 1.21.1 per-score `numberFormat` overrides written by
-/// `/scoreboard players display numberformat <targets> <obj> [blank|styled|fixed]`.
-fn scoreboard_entry_number_formats(
-) -> &'static Mutex<HashMap<(String, String), ObjectiveNumberFormat>> {
-    static FORMATS: OnceLock<Mutex<HashMap<(String, String), ObjectiveNumberFormat>>> =
-        OnceLock::new();
-    FORMATS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
 fn score_entry_display_wire(objective: &str, owner: &str) -> Option<Vec<u8>> {
     scoreboard_entry_display_names()
-        .lock_unpoison()
         .get(&(objective.to_owned(), owner.to_owned()))
         .cloned()
 }
@@ -4505,8 +4418,7 @@ fn score_entry_number_format_wire(
     objective: &str,
     owner: &str,
 ) -> Option<ObjectiveNumberFormatWire> {
-    let formats = scoreboard_entry_number_formats()
-        .lock_unpoison();
+    let formats = scoreboard_entry_number_formats();
     match formats.get(&(objective.to_owned(), owner.to_owned()))? {
         ObjectiveNumberFormat::Default => None,
         ObjectiveNumberFormat::Blank => Some(ObjectiveNumberFormatWire::Blank),
@@ -4629,8 +4541,7 @@ fn apply_scoreboard_command(board: &mut ScoreboardEngine, args: &[&str]) -> Resu
             if !board.objectives.contains_key(*name) {
                 return Err(format!("Unknown objective: {name}"));
             }
-            let mut overrides = scoreboard_objective_auto_update()
-                .lock_unpoison();
+            let mut overrides = scoreboard_objective_auto_update();
             if overrides.len() >= MAX_SCOREBOARD_OBJECTIVE_OVERRIDES
                 && !overrides.contains_key(*name)
             {
@@ -4657,8 +4568,7 @@ fn apply_scoreboard_command(board: &mut ScoreboardEngine, args: &[&str]) -> Resu
                     return Err(format!("Invalid number format payload '{text}'"));
                 }
             }
-            let mut formats = scoreboard_objective_number_formats()
-                .lock_unpoison();
+            let mut formats = scoreboard_objective_number_formats();
             if matches!(format, ObjectiveNumberFormat::Default) {
                 formats.remove(*name);
             } else if formats.len() >= MAX_SCOREBOARD_OBJECTIVE_OVERRIDES
@@ -4681,7 +4591,6 @@ fn apply_scoreboard_command(board: &mut ScoreboardEngine, args: &[&str]) -> Resu
             let key = ((*objective).to_owned(), (*owner).to_owned());
             if rest.is_empty() {
                 scoreboard_entry_display_names()
-                    .lock_unpoison()
                     .remove(&key);
                 broadcast_score(board, owner, objective);
                 format!("Cleared display name for {owner} in {objective}")
@@ -4690,8 +4599,7 @@ fn apply_scoreboard_command(board: &mut ScoreboardEngine, args: &[&str]) -> Resu
                 let Some(nbt) = number_format_payload(&text) else {
                     return Err(format!("Invalid JSON text component '{text}'"));
                 };
-                let mut names = scoreboard_entry_display_names()
-                    .lock_unpoison();
+                let mut names = scoreboard_entry_display_names();
                 if names.len() >= MAX_SCOREBOARD_ENTRY_OVERRIDES && !names.contains_key(&key) {
                     return Err(format!(
                         "Score display overrides are capped at {MAX_SCOREBOARD_ENTRY_OVERRIDES}"
@@ -4716,8 +4624,7 @@ fn apply_scoreboard_command(board: &mut ScoreboardEngine, args: &[&str]) -> Resu
                 }
             }
             let key = ((*objective).to_owned(), (*owner).to_owned());
-            let mut formats = scoreboard_entry_number_formats()
-                .lock_unpoison();
+            let mut formats = scoreboard_entry_number_formats();
             let cleared = matches!(format, ObjectiveNumberFormat::Default);
             if cleared {
                 formats.remove(&key);
@@ -4780,34 +4687,26 @@ fn apply_scoreboard_command(board: &mut ScoreboardEngine, args: &[&str]) -> Resu
     // command-layer facts follow it out.
     if let ["objectives", "remove", name] = args {
         scoreboard_objective_auto_update()
-            .lock_unpoison()
             .remove(*name);
         scoreboard_objective_number_formats()
-            .lock_unpoison()
             .remove(*name);
         scoreboard_entry_display_names()
-            .lock_unpoison()
             .retain(|(obj, _), _| obj != name);
         scoreboard_entry_number_formats()
-            .lock_unpoison()
             .retain(|(obj, _), _| obj != name);
     }
     match args {
         ["players", "reset", owner] => {
             scoreboard_entry_display_names()
-                .lock_unpoison()
                 .retain(|(_, holder), _| holder != owner);
             scoreboard_entry_number_formats()
-                .lock_unpoison()
                 .retain(|(_, holder), _| holder != owner);
         }
         ["players", "reset", owner, objective] => {
             let key = ((*objective).to_owned(), (*owner).to_owned());
             scoreboard_entry_display_names()
-                .lock_unpoison()
                 .remove(&key);
             scoreboard_entry_number_formats()
-                .lock_unpoison()
                 .remove(&key);
         }
         _ => {}
@@ -4914,7 +4813,7 @@ fn apply_scoreboard_command(board: &mut ScoreboardEngine, args: &[&str]) -> Resu
 
 fn scoreboard_holders(holder: &str, source: Option<&Arc<Client>>) -> Vec<String> {
     if holder == "*" {
-        let board = scoreboard().lock_unpoison();
+        let board = scoreboard();
         let mut names: Vec<String> = board
             .scores
             .values()
@@ -4957,7 +4856,7 @@ fn run_scoreboard_command(args: &[&str], source: Option<&Arc<Client>>) -> String
         }
         let mut args = args.to_vec();
         let mut replies = Vec::new();
-        let mut board = scoreboard().lock_unpoison();
+        let mut board = scoreboard();
         for holder in &holders {
             args[3] = holder;
             replies.push(apply_scoreboard_command(&mut board, &args).unwrap_or_else(|err| err));
@@ -4966,7 +4865,7 @@ fn run_scoreboard_command(args: &[&str], source: Option<&Arc<Client>>) -> String
     }
     let ["players", _, holder, ..] = args else {
         let res = apply_scoreboard_command(
-            &mut scoreboard().lock_unpoison(),
+            &mut scoreboard(),
             args,
         );
         if res.is_ok() {
@@ -4999,7 +4898,7 @@ fn run_scoreboard_command(args: &[&str], source: Option<&Arc<Client>>) -> String
     }
     let mut replies = Vec::new();
     let mut ok_count = 0usize;
-    let mut board = scoreboard().lock_unpoison();
+    let mut board = scoreboard();
     for holder in &holders {
         args[2] = holder;
         for from in &sources {
@@ -5170,7 +5069,7 @@ fn run_trigger_command(args: &[&str], source: Option<&Arc<Client>>) -> String {
         }
         _ => return "Usage: /trigger <objective> [add|set <amount>]".into(),
     };
-    let mut board = scoreboard().lock_unpoison();
+    let mut board = scoreboard();
     let delta = if set {
         amount.wrapping_sub(board.get(&player.name, objective).unwrap_or(0))
     } else {
@@ -5495,16 +5394,6 @@ fn drop_orphaned_advancement_extras(
 ) {
     extras.retain(|id, _| advancements.contains_key(id));
 }
-// player -> granted adv ids (persisted); player -> adv -> completed criteria
-fn adv_done() -> &'static Mutex<HashMap<String, HashSet<String>>> {
-    static R: OnceLock<Mutex<HashMap<String, HashSet<String>>>> = OnceLock::new();
-    R.get_or_init(|| Mutex::new(HashMap::new()))
-}
-fn player_advancements() -> &'static Mutex<AdvancementTracker> {
-    static TRACKER: OnceLock<Mutex<AdvancementTracker>> = OnceLock::new();
-    TRACKER.get_or_init(|| Mutex::new(AdvancementTracker::default()))
-}
-
 fn advancement_time_ms() -> i64 {
     // This is the protocol's earned-at timestamp, independent of simulation time.
     std::time::UNIX_EPOCH
@@ -5523,18 +5412,19 @@ fn send_advancement_delta(tracker: &mut AdvancementTracker, c: &Client, reset: b
     }
 }
 
-fn restore_player_advancements(tracker: &mut AdvancementTracker, name: &str) {
-    if let Some(earned) = adv_done().lock_unpoison().get(name) {
+fn restore_player_advancements(state: &mut AdvancementProgressState, name: &str) {
+    if let Some(earned) = state.done.get(name) {
         let now = advancement_time_ms();
         for id in earned {
             // A legacy save records only completed IDs. Preserve precise criteria
             // and timestamps when this tracker already has progress for the ID.
-            if !tracker
+            if !state
+                .tracker
                 .progress
                 .get(name)
                 .is_some_and(|rows| rows.contains_key(id.as_str()))
             {
-                tracker.grant_only(name, id, now);
+                state.tracker.grant_only(name, id, now);
             }
         }
     }
@@ -5548,9 +5438,9 @@ fn run_advancement_command(args: &[&str], source: Option<&Arc<Client>>) -> Strin
     if targets.is_empty() {
         return "No player found".into();
     }
-    let mut tracker = player_advancements().lock_unpoison();
+    let mut adv_state = lock_advancement_progress();
     if *action == "query" {
-        return run_advancement_query(&tracker, &targets, scope);
+        return run_advancement_query(&adv_state.tracker, &targets, scope);
     }
     let now = advancement_time_ms();
     let mut replies = Vec::new();
@@ -5559,13 +5449,13 @@ fn run_advancement_command(args: &[&str], source: Option<&Arc<Client>>) -> Strin
     let mut resolved = args.to_vec();
     for c in targets.iter() {
         resolved[1] = &c.name;
-        let reply = execute_advancement_command(&mut tracker, &resolved, now);
+        let reply = execute_advancement_command(&mut adv_state.tracker, &resolved, now);
         let ok_for_target = reply.is_ok();
         let datapack_ids = match scope {
             ["everything"] => advancements()
                 .lock_unpoison()
                 .keys()
-                .filter(|id| tracker.definition(id).is_none())
+                .filter(|id| adv_state.tracker.definition(id).is_none())
                 .cloned()
                 .collect(),
             ["only", id] => {
@@ -5574,7 +5464,7 @@ fn run_advancement_command(args: &[&str], source: Option<&Arc<Client>>) -> Strin
                 } else {
                     format!("minecraft:{id}")
                 };
-                if tracker.definition(&id).is_none()
+                if adv_state.tracker.definition(&id).is_none()
                     && advancements().lock_unpoison().contains_key(&id)
                 {
                     vec![id]
@@ -5585,7 +5475,7 @@ fn run_advancement_command(args: &[&str], source: Option<&Arc<Client>>) -> Strin
             _ => Vec::new(),
         };
         {
-            let mut done = adv_done().lock_unpoison();
+            let AdvancementProgressState { tracker, done, .. } = &mut *adv_state;
             let earned = done.entry(c.name.clone()).or_default();
             let before_len = earned.len();
             if reply.is_ok() {
@@ -5619,7 +5509,7 @@ fn run_advancement_command(args: &[&str], source: Option<&Arc<Client>>) -> Strin
             let after_len = earned.len();
             total_changed += after_len.abs_diff(before_len);
         }
-        send_advancement_delta(&mut tracker, c, false);
+        send_advancement_delta(&mut adv_state.tracker, c, false);
         if ok_for_target || !datapack_ids.is_empty() {
             succeeded += 1;
         }
@@ -5694,10 +5584,6 @@ impl Bossbar {
         self.visible && self.players.contains(&player.uuid)
     }
 }
-fn bossbars() -> &'static Mutex<HashMap<String, Bossbar>> {
-    static R: OnceLock<Mutex<HashMap<String, Bossbar>>> = OnceLock::new();
-    R.get_or_init(|| Mutex::new(HashMap::new()))
-}
 fn bossbar_uuid(id: &str) -> [u8; 16] {
     // stable uuid: double FNV-ish hash of the id string
     let mut ha = megu_core::hash::Fnv1a64::new();
@@ -5769,7 +5655,7 @@ fn entity_bossbar_pkt(
 }
 fn run_bossbar_command(args: &[&str], source: Option<&Arc<Client>>) -> String {
     const USAGE: &str = "usage: /bossbar add|remove|set|list|get";
-    let mut bars = bossbars().lock_unpoison();
+    let mut bars = bossbars();
     if args == ["list"] {
         let mut ids: Vec<_> = bars.keys().cloned().collect();
         ids.sort();
@@ -6185,10 +6071,6 @@ mod w26_scoreboard_bossbar_tests {
     }
 }
 
-fn adv_prog() -> &'static Mutex<Advancements> {
-    static R: OnceLock<Mutex<Advancements>> = OnceLock::new();
-    R.get_or_init(|| Mutex::new(HashMap::new()))
-}
 // event -> mark matching criteria, grant when ALL criteria done, announce
 /// Event name → the (advancement id, criterion name) pairs that can fire on it.
 ///
@@ -6316,7 +6198,6 @@ fn tick_adv_settled(pname: &str) -> bool {
     // The full path's all-granted early-out, checked with the same lock held —
     // it returns without touching `adv_prog`.
     let all_done = adv_done()
-        .lock_unpoison()
         .get(pname)
         .map(|g| g.len() >= advs.len() && advs.keys().all(|id| g.contains(id)))
         .unwrap_or(false);
@@ -6324,11 +6205,9 @@ fn tick_adv_settled(pname: &str) -> bool {
         return true;
     }
     drop(advs);
-    // Lock order matches the full path (`adv_prog` before `adv_done`).
-    let mut prog = adv_prog().lock_unpoison();
-    let done = adv_done().lock_unpoison();
-    let earned = done.get(pname);
-    let progress = prog.get(pname);
+    let mut adv_state = lock_advancement_progress();
+    let earned = adv_state.done.get(pname);
+    let progress = adv_state.prog.get(pname);
     let extras = advancement_extras().lock_unpoison();
     let settled = index
         .candidates
@@ -6350,7 +6229,7 @@ fn tick_adv_settled(pname: &str) -> bool {
     if settled {
         // The full path's only unconditional side effect past the candidate
         // check is the per-player progress row; keep it identical.
-        prog.entry(pname.to_string()).or_default();
+        adv_state.prog.entry(pname.to_string()).or_default();
     }
     settled
 }
@@ -6364,10 +6243,8 @@ mod perf_adv_tick_tests {
             .lock_unpoison()
             .remove(id);
         adv_prog()
-            .lock_unpoison()
             .remove(pname);
         adv_done()
-            .lock_unpoison()
             .remove(pname);
     }
 
@@ -6390,20 +6267,19 @@ mod perf_adv_tick_tests {
         assert!(!tick_adv_settled(pname));
         adv_event(pname, "tick", None);
         assert!(
-            adv_done().lock_unpoison()[pname].contains(id)
+            adv_done()[pname].contains(id)
         );
         assert!(tick_adv_settled(pname));
         // The command path clears the grant but keeps `adv_prog`: replaying
         // marks nothing new yet still grants — the verdict must say unsettled.
         adv_done()
-            .lock_unpoison()
             .get_mut(pname)
             .unwrap()
             .remove(id);
         assert!(!tick_adv_settled(pname));
         adv_event(pname, "tick", None);
         assert!(
-            adv_done().lock_unpoison()[pname].contains(id)
+            adv_done()[pname].contains(id)
         );
         assert!(tick_adv_settled(pname));
         cleanup(pname, id);
@@ -6432,19 +6308,17 @@ mod perf_adv_tick_tests {
         );
         adv_event(pname, "tick", None);
         {
-            let prog = adv_prog().lock_unpoison();
+            let prog = adv_prog();
             assert!(prog[pname][id].contains("seen"));
             assert!(!prog[pname][id].contains("placed"));
         }
         assert!(
             !adv_done()
-                .lock_unpoison()
                 .get(pname)
                 .is_some_and(|done| done.contains(id))
         );
         assert!(tick_adv_settled(pname));
         adv_prog()
-            .lock_unpoison()
             .get_mut(pname)
             .unwrap()
             .get_mut(id)
@@ -6453,7 +6327,7 @@ mod perf_adv_tick_tests {
         assert!(!tick_adv_settled(pname));
         adv_event(pname, "tick", None);
         assert!(
-            adv_done().lock_unpoison()[pname].contains(id)
+            adv_done()[pname].contains(id)
         );
         assert!(tick_adv_settled(pname));
         cleanup(pname, id);
@@ -7114,7 +6988,6 @@ fn adv_event_with(pname: &str, event: &str, etype: Option<i64>, item: Option<i64
             return;
         };
         if adv_done()
-            .lock_unpoison()
             .get(pname)
             .map(|g| g.len() >= advs.len() && advs.keys().all(|id| g.contains(id)))
             .unwrap_or(false)
@@ -7124,12 +6997,12 @@ fn adv_event_with(pname: &str, event: &str, etype: Option<i64>, item: Option<i64
             }
             return;
         }
-        let mut prog = adv_prog().lock_unpoison();
+        let mut adv_state = lock_advancement_progress();
+        let AdvancementProgressState { prog, done, .. } = &mut *adv_state;
         let pp = prog.entry(pname.to_string()).or_default();
         // Only the advancements that can fire on this event: their criteria are the
         // only ones this call can complete. The completion test still walks *all* of an
         // advancement's criteria, so a partially satisfied one is judged as before.
-        let done = adv_done().lock_unpoison();
         let granted = done.get(pname);
         // (advancement id -> the criteria this event satisfied), so an advancement
         // reached by several criteria is only walked once.
@@ -7152,7 +7025,6 @@ fn adv_event_with(pname: &str, event: &str, etype: Option<i64>, item: Option<i64
                 touched.insert(id.as_str(), ());
             }
         }
-        drop(done);
         for id in touched.keys() {
             let Some(a) = advs.get(*id) else { continue };
             let p = pp.entry((*id).to_string()).or_default();
@@ -7167,18 +7039,18 @@ fn adv_event_with(pname: &str, event: &str, etype: Option<i64>, item: Option<i64
     }
     for id in grants {
         {
-            let mut tracker = player_advancements().lock_unpoison();
-            let inserted = adv_done()
-                .lock_unpoison()
+            let mut adv_state = lock_advancement_progress();
+            let inserted = adv_state
+                .done
                 .entry(pname.to_string())
                 .or_default()
                 .insert(id.clone());
             if !inserted {
                 continue;
             }
-            if tracker.grant_only(pname, &id, advancement_time_ms()) > 0 {
+            if adv_state.tracker.grant_only(pname, &id, advancement_time_ms()) > 0 {
                 for c in client_snapshot().iter().filter(|c| c.name == pname) {
-                    send_advancement_delta(&mut tracker, c, false);
+                    send_advancement_delta(&mut adv_state.tracker, c, false);
                 }
             }
         }
@@ -7365,7 +7237,6 @@ fn run_block_modification(ctx: &CmdCtx, cmd: &str, args: &[&str]) -> Result<Stri
                     );
                     let src_key = (dim, src_pos.0, src_pos.1, src_pos.2);
                     let ov = data_block_overrides()
-                        .lock_unpoison()
                         .get(&src_key)
                         .cloned();
                     let live = execute_block_data(dim, src_pos);
@@ -7465,7 +7336,6 @@ fn run_block_modification(ctx: &CmdCtx, cmd: &str, args: &[&str]) -> Result<Stri
         }
         for (dest_pos, tag) in cloned_block_entities {
             data_block_overrides()
-                .lock_unpoison()
                 .insert((dim, dest_pos.0, dest_pos.1, dest_pos.2), tag.clone());
             data_sync_block_items(dim, dest_pos, &tag);
             data_sync_live_block_entity(dim, dest_pos, &tag);
@@ -7480,7 +7350,6 @@ fn run_block_modification(ctx: &CmdCtx, cmd: &str, args: &[&str]) -> Result<Stri
                     fields.insert(NbtString::text("z"), ExecTag::Int(z));
                 }
                 data_block_overrides()
-                    .lock_unpoison()
                     .insert((dim, x, y, z), cell_tag.clone());
                 data_sync_block_items(dim, (x, y, z), &cell_tag);
                 data_sync_live_block_entity(dim, (x, y, z), &cell_tag);
@@ -7883,7 +7752,6 @@ fn setblock_attach_nbt(dim: DimId, x: i32, y: i32, z: i32, tag: ExecTag) {
             .collect();
         if !extras.is_empty() {
             data_block_overrides()
-                .lock_unpoison()
                 .insert(key, ExecTag::Compound(extras));
         }
         return;
@@ -7911,7 +7779,6 @@ fn setblock_attach_nbt(dim: DimId, x: i32, y: i32, z: i32, tag: ExecTag) {
             .collect();
         if !extras.is_empty() {
             data_block_overrides()
-                .lock_unpoison()
                 .insert(key, ExecTag::Compound(extras));
         }
         return;
@@ -8036,7 +7903,6 @@ fn setblock_attach_nbt(dim: DimId, x: i32, y: i32, z: i32, tag: ExecTag) {
         }
         if !extras.is_empty() {
             data_block_overrides()
-                .lock_unpoison()
                 .insert(key, ExecTag::Compound(extras));
         }
         return;
@@ -8057,7 +7923,6 @@ fn setblock_attach_nbt(dim: DimId, x: i32, y: i32, z: i32, tag: ExecTag) {
             .is_some_and(|full| vanilla_block_entity_defaults().contains_key(full))
     {
         data_block_overrides()
-            .lock_unpoison()
             .insert(key, ExecTag::Compound(fields));
     }
 }
@@ -14468,7 +14333,6 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                 TICK.load(Ordering::Relaxed),
             );
             data_block_overrides()
-                .lock_unpoison()
                 .remove(&(dim, x, y, z));
             if let Some(tag) = nbt {
                 setblock_attach_nbt(dim, x, y, z, tag);
@@ -16224,7 +16088,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
             // forceload add|remove <x1> <z1> [x2 z2] | query — keeps chunks ticking with no players online
             match args.first().copied().unwrap_or("") {
                 "remove" if args.get(1) == Some(&"all") => {
-                    let mut forced = forceloaded().lock_unpoison();
+                    let mut forced = forceloaded();
                     let removed = forced.len();
                     forced.clear();
                     let dim_id = cmd_dim(ctx).dimension_id();
@@ -16241,7 +16105,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     let (x2, z2) = if args.len() >= 5 { (coord(args[3], ctx.x) as i32, coord(args[4], ctx.z) as i32) } else { (x1, z1) };
                     let (cx1, cx2) = (x1.div_euclid(16).min(x2.div_euclid(16)), x1.div_euclid(16).max(x2.div_euclid(16)));
                     let (cz1, cz2) = (z1.div_euclid(16).min(z2.div_euclid(16)), z1.div_euclid(16).max(z2.div_euclid(16)));
-                    let mut f = forceloaded().lock_unpoison();
+                    let mut f = forceloaded();
                     let mut n = 0;
                     for cx in cx1..=cx2 { for cz in cz1..=cz2 {
                         if add { n += f.insert((cx, cz)) as usize } else { n += f.remove(&(cx, cz)) as usize }
@@ -16291,7 +16155,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     let chunk = (x.div_euclid(16), z.div_euclid(16));
                     let dim_id = cmd_dim(ctx).dimension_id();
                     let pos_text = format!("[{}, {}]", chunk.0, chunk.1);
-                    if forceloaded().lock_unpoison().contains(&chunk) {
+                    if forceloaded().contains(&chunk) {
                         record_command_result(1);
                         command_feedback_translate(
                             "commands.forceload.query.success",
@@ -16313,7 +16177,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     }
                 }
                 "query" => {
-                    let loaded = forceloaded().lock_unpoison().len();
+                    let loaded = forceloaded().len();
                     record_command_result(loaded as i32);
                     format!("{} forceloaded chunk(s)", loaded)
                 }
@@ -16327,7 +16191,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
             // `GameRules.getRule` lookup, and `kind`/`default_value` drive the
             // value parsing and formatting below.
             let Some(name) = args.first() else {
-                let rules = command_gamerules().lock_unpoison();
+                let rules = command_gamerules();
                 return megu_core::gamerules::GameruleId::ALL.iter().map(|&id| {
                     let value = gamerule_atomic_value(id.name())
                         .unwrap_or_else(|| rules.get(id.name()).copied()
@@ -16344,7 +16208,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
             };
             let canonical = id.name();
             if args.len() > 2 { return format!("usage: /gamerule {canonical} [value]"); }
-            let mut rules = command_gamerules().lock_unpoison();
+            let mut rules = command_gamerules();
             let value = if let Some(raw) = args.get(1) {
                 let value = match id.kind() {
                     megu_core::gamerules::GameruleKind::Bool => {
@@ -16411,11 +16275,11 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
             // schedule function <fn> <time>[t|s|d] — t=game ticks(20/s), s=seconds
             if args.first().copied() == Some("clear") {
                 if args.len() == 1 {
-                    let mut scheduled = sched_fns().lock_unpoison();
+                    let mut scheduled = sched_fns();
                     let removed = clear_scheduled_functions(&mut scheduled, None);
                     format!("Removed {} scheduled function(s)", removed)
                 } else if args.len() == 2 {
-                    let mut scheduled = sched_fns().lock_unpoison();
+                    let mut scheduled = sched_fns();
                     let removed = clear_scheduled_functions(&mut scheduled, Some(args[1]));
                     if removed == 0 {
                         return format!("Nothing changed. No scheduled function '{}' found", args[1]);
@@ -16437,7 +16301,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     "replace" => true,
                     _ => return "usage: /schedule function <fn> <time>[t|s|d] [append|replace]".into(),
                 };
-                let mut scheduled = sched_fns().lock_unpoison();
+                let mut scheduled = sched_fns();
                 schedule_function(&mut scheduled, f, t2 + off.max(1), !replace);
                 format!("Scheduled function '{}' in {} ticks", f, { off.max(1) })
             } else { "usage: /schedule clear [<function>] | function <fn> <time>[t|s|d] [append|replace]".into() }
@@ -16949,8 +16813,7 @@ fn resolve_nbt_node_value(ctx: &CmdCtx, obj: &J, path: &str) -> String {
                 coord(parts[1], ctx.y) as i32,
                 coord(parts[2], ctx.z) as i32,
             );
-            let guard = data_block_overrides()
-                .lock_unpoison();
+            let guard = data_block_overrides();
             return guard
                 .get(&(cmd_dim(ctx), pos.0, pos.1, pos.2))
                 .map(read_path)
@@ -16965,8 +16828,7 @@ fn resolve_nbt_node_value(ctx: &CmdCtx, obj: &J, path: &str) -> String {
             } else {
                 format!("e:{first}")
             };
-            let guard = data_entity_extras()
-                .lock_unpoison();
+            let guard = data_entity_extras();
             return guard.get(&key).map(read_path).unwrap_or_default();
         }
     }
@@ -17026,7 +16888,6 @@ fn render_resolved_json_node(ctx: &CmdCtx, node: &J, me: Option<&Arc<Client>>) -
                     raw_name
                 };
                 let val = scoreboard()
-                    .lock_unpoison()
                     .get(holder, objective)
                     .map(|v| v.to_string())
                     .unwrap_or_default();
@@ -18596,7 +18457,7 @@ mod p5f_parity_tests {
     fn p5f_parity_forceload_query_execute_store_result() {
         let _world = world_guard();
         let ctx = p5f_ctx(None);
-        let previous = std::mem::take(&mut *forceloaded().lock_unpoison());
+        let previous = std::mem::take(&mut *forceloaded());
         assert_eq!(
             p5f_run(&ctx, "/scoreboard objectives add p5f dummy"),
             "Added objective p5f"
@@ -18606,14 +18467,14 @@ mod p5f_parity_tests {
             p5f_run(&ctx, "/execute store result score holder p5f run forceload query 7 9"),
             "Chunk [0, 0] in minecraft:overworld is not marked for force loading"
         );
-        assert_eq!(scoreboard().lock_unpoison().get("holder", "p5f"), Some(0));
+        assert_eq!(scoreboard().get("holder", "p5f"), Some(0));
         // force-loaded -> 1
         assert!(p5f_run(&ctx, "/forceload add 7 9").contains("force"));
         assert_eq!(
             p5f_run(&ctx, "/execute store result score holder p5f run forceload query 7 9"),
             "Stored 1 in p5f for holder"
         );
-        assert_eq!(scoreboard().lock_unpoison().get("holder", "p5f"), Some(1));
+        assert_eq!(scoreboard().get("holder", "p5f"), Some(1));
         // The typed result the query reports is what the store records, without
         // any re-reading of the reply text.
         assert_eq!(
@@ -18630,8 +18491,8 @@ mod p5f_parity_tests {
             CommandOutcome::ok(2, "2 forceloaded chunk(s)")
         );
         p5f_run(&ctx, "/forceload remove all");
-        scoreboard().lock_unpoison().remove_objective("p5f");
-        *forceloaded().lock_unpoison() = previous;
+        scoreboard().remove_objective("p5f");
+        *forceloaded() = previous;
     }
 }
 
@@ -19119,7 +18980,6 @@ mod w_brig_tests {
         );
         assert_eq!(
             scoreboard()
-                .lock_unpoison()
                 .get("holder", "wbrigo"),
             Some(7)
         );
@@ -19127,7 +18987,6 @@ mod w_brig_tests {
         assert_eq!(mod_command_last_result(), 7);
 
         scoreboard()
-            .lock_unpoison()
             .remove_objective("wbrigo");
         assert!(unregister_mod_command("wbrigstore"));
     }
@@ -19410,7 +19269,6 @@ mod issue225_parity_tests {
             Some("Bessie".to_owned())
         );
         let extras = data_entity_extras()
-            .lock_unpoison()
             .get(&format!("e:{}", cow.eid))
             .cloned()
             .expect("summon extras");
@@ -19451,7 +19309,6 @@ mod issue225_parity_tests {
             .retain(|m| !spawned.contains(&m.eid));
         for eid in &spawned {
             data_entity_extras()
-                .lock_unpoison()
                 .remove(&format!("e:{eid}"));
             mob_custom_names()
                 .remove(eid);
@@ -19765,10 +19622,8 @@ mod issue225_parity_tests {
         );
 
         attr_modifiers()
-            .lock_unpoison()
             .remove(&key);
         attrs()
-            .lock_unpoison()
             .remove(&key);
         c225_remove_client(&client);
     }
@@ -20250,7 +20105,6 @@ mod issue225_parity_tests {
             .lock_unpoison()
             .retain(|m| m.eid != persistent && m.eid != wither);
         data_entity_extras()
-            .lock_unpoison()
             .remove(&format!("e:{persistent}"));
     }
 }
@@ -20792,8 +20646,8 @@ mod audit1_advancement_tests {
     fn cleanup(id: &str, pname: &str) {
         advancements().lock_unpoison().remove(id);
         advancement_extras().lock_unpoison().remove(id);
-        adv_prog().lock_unpoison().remove(pname);
-        adv_done().lock_unpoison().remove(pname);
+        adv_prog().remove(pname);
+        adv_done().remove(pname);
     }
 
     fn read_one(key: &str, body: &str) -> (Advancement, AdvancementExtras) {
@@ -20849,7 +20703,7 @@ mod audit1_advancement_tests {
         );
         adv_event(pname, "tick", None);
         assert!(
-            adv_done().lock_unpoison()[pname].contains(id),
+            adv_done()[pname].contains(id),
             "one completed alternative satisfies the OR requirement group"
         );
         cleanup(id, pname);
@@ -20874,12 +20728,11 @@ mod audit1_advancement_tests {
         adv_event(pname, "tick", None);
         assert!(
             !adv_done()
-                .lock_unpoison()
                 .get(pname)
                 .is_some_and(|done| done.contains(id))
         );
         adv_event(pname, "inventory_changed", None);
-        assert!(adv_done().lock_unpoison()[pname].contains(id));
+        assert!(adv_done()[pname].contains(id));
         cleanup(id, pname);
     }
 
@@ -20946,13 +20799,11 @@ mod audit1_advancement_tests {
     /// definition, so a test can watch the same criterion fire twice.
     fn reset_progress(id: &str, pname: &str) {
         if let Some(rows) = adv_prog()
-            .lock_unpoison()
             .get_mut(pname)
         {
             rows.remove(id);
         }
         if let Some(done) = adv_done()
-            .lock_unpoison()
             .get_mut(pname)
         {
             done.remove(id);
@@ -20961,14 +20812,12 @@ mod audit1_advancement_tests {
 
     fn granted(id: &str, pname: &str) -> bool {
         adv_done()
-            .lock_unpoison()
             .get(pname)
             .is_some_and(|done| done.contains(id))
     }
 
     fn marked(id: &str, pname: &str, criterion: &str) -> bool {
         adv_prog()
-            .lock_unpoison()
             .get(pname)
             .and_then(|rows| rows.get(id))
             .is_some_and(|criteria| criteria.contains(criterion))
@@ -21405,7 +21254,7 @@ mod stage12_lane1_gamerule_tests {
             assert_eq!(default, expected, "default mismatch for {name}");
         }
         // And the stored-only map starts from the registry defaults.
-        let rules = command_gamerules().lock_unpoison();
+        let rules = command_gamerules();
         for &id in GameruleId::ALL {
             let expected = match id.default_value() {
                 GameruleValue::Bool(b) => i32::from(b),
@@ -22113,7 +21962,6 @@ mod gcmd2a_tests {
         );
         assert_eq!(
             scoreboard_objective_auto_update()
-                .lock_unpoison()
                 .get("gcmd2a_obj"),
             Some(&false)
         );
@@ -22124,7 +21972,6 @@ mod gcmd2a_tests {
         );
         assert_eq!(
             scoreboard_objective_auto_update()
-                .lock_unpoison()
                 .get("gcmd2a_obj"),
             Some(&true)
         );
@@ -22157,7 +22004,6 @@ mod gcmd2a_tests {
             );
             assert_eq!(
                 scoreboard_objective_number_formats()
-                    .lock_unpoison()
                     .get("gcmd2a_obj"),
                 Some(&want)
             );
@@ -22182,10 +22028,8 @@ mod gcmd2a_tests {
         // `removeObjective` takes the command-layer facts with it.
         run_command_ctx(&ctx, "/scoreboard objectives remove gcmd2a_obj", &mut None);
         assert!(!scoreboard_objective_auto_update()
-            .lock_unpoison()
             .contains_key("gcmd2a_obj"));
         assert!(!scoreboard_objective_number_formats()
-            .lock_unpoison()
             .contains_key("gcmd2a_obj"));
     }
 
@@ -22230,7 +22074,6 @@ mod gcmd2a_tests {
         assert_eq!(reply, "ran 1 commands");
         assert!(
             scoreboard()
-                .lock_unpoison()
                 .objectives
                 .contains_key("gcmd2a_macro_obj"),
             "the macro substituted $(name) from the storage compound"
@@ -22255,7 +22098,6 @@ mod gcmd2a_tests {
             .lock_unpoison()
             .remove("a9src:vars");
         scoreboard()
-            .lock_unpoison()
             .objectives
             .remove("gcmd2a_macro_obj");
     }
@@ -22596,7 +22438,7 @@ mod gcmd2c_tests {
             &mut None,
         );
         let create = {
-            let board = scoreboard().lock_unpoison();
+            let board = scoreboard();
             scoreboard_start_tracking_packets(&board, "gcmd2c_nf2")
         };
         let mut fixed_new = vec![1u8, 2];
@@ -22850,7 +22692,7 @@ mod w26_player_commands_tests {
             z: 0.0,
         };
         {
-            let mut board = scoreboard().lock_unpoison();
+            let mut board = scoreboard();
             let _ = apply_scoreboard_command(&mut board, &["objectives", "add", "w26_pts", "dummy"]);
             let _ = apply_scoreboard_command(&mut board, &["players", "set", "Alex", "w26_pts", "42"]);
         }
@@ -22880,7 +22722,6 @@ mod w26_player_commands_tests {
         assert_eq!(resolve_dynamic_text_component(&ctx, static_json, None), static_json);
 
         scoreboard()
-            .lock_unpoison()
             .remove_objective("w26_pts");
         execute_storage()
             .lock_unpoison()

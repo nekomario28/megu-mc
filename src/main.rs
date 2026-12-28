@@ -78,6 +78,7 @@ include!("entity_spatial.rs");
 include!("entity_push.rs");
 include!("entity_registry.rs");
 include!("world_runtime_store.rs");
+include!("command_world_store.rs");
 include!("entity_side_store.rs");
 include!("player_session_store.rs");
 include!("mob_ai.rs");
@@ -1653,7 +1654,6 @@ fn environment_time_tick() {
     __t = __prof.then(std::time::Instant::now);
     let t = TICK.fetch_add(1, Ordering::Relaxed);
     world_border()
-        .lock_unpoison()
         .finish_lerp(border_now_ms());
     {
         if let Some(t) = __t {
@@ -2180,8 +2180,7 @@ fn thunder_hit_apply(mob: &Mob, dim: DimId, bolt_eid: i32) {
                     "red"
                 };
                 {
-                    let mut extras = data_entity_extras()
-                        .lock_unpoison();
+                    let mut extras = data_entity_extras();
                     let key = format!("e:{}", mob.eid);
                     let mut root = extras
                         .remove(&key)
@@ -2265,7 +2264,6 @@ fn thunder_hit_copy_extras(source: Option<&ExecTag>, new_eid: i32) {
         return;
     }
     data_entity_extras()
-        .lock_unpoison()
         .insert(format!("e:{new_eid}"), root);
 }
 
@@ -2296,7 +2294,6 @@ fn thunder_hit_convert(mob: &Mob, conversion: ThunderHitConversion) -> bool {
         None
     };
     let extras = data_entity_extras()
-        .lock_unpoison()
         .get_entity(old_eid)
         .cloned();
     let persistent = rules.persistence_required
@@ -2377,7 +2374,7 @@ fn thunder_hit_convert(mob: &Mob, conversion: ThunderHitConversion) -> bool {
         .remove(&old_eid);
     mob_persistence_flags()
         .remove(&old_eid);
-    data_entity_extras().lock_unpoison().remove_entity(old_eid);
+    data_entity_extras().remove_entity(old_eid);
     true
 }
 
@@ -2928,7 +2925,6 @@ fn tick_environment_players(
                     // take `max(1, floor((dist - safe_zone) * damage_per_block))`
                     // `outside_border` damage gated by hurt invulnerability.
                     let wb_dmg = world_border()
-                        .lock_unpoison()
                         .border_damage_for_pos(px, pz, border_now_ms());
                     if wb_dmg > 0.0 {
                         drop(h);
@@ -3790,7 +3786,7 @@ fn tick_environment_functions(
     }
     // /schedule due functions
     let due: Vec<String> = {
-        let mut sf = sched_fns().lock_unpoison();
+        let mut sf = sched_fns();
         let d: Vec<String> = sf
             .iter()
             .filter(|(_, dt)| *dt <= t)
@@ -4240,7 +4236,6 @@ fn live_spawn_position_ok(
         return false;
     }
     let (min_x, min_z, max_x, max_z) = world_border()
-        .lock_unpoison()
         .bounds(border_now_ms());
     (min_x..max_x).contains(&f64::from(x)) && (min_z..max_z).contains(&f64::from(z))
 }
@@ -5364,7 +5359,6 @@ fn spawn_live_mob_canonical(spec: CanonicalMobSpawn<'_>) -> Option<Arc<Mob>> {
         }
     }) {
         attrs()
-            .lock_unpoison()
             .entry_entity_or_default(mob.eid)
             .insert("generic.max_health".to_string(), f64::from(edge * edge));
     }
@@ -5502,10 +5496,10 @@ fn retire_mob_side_tables(eid: i32, _etype: i64, keep_death_context: bool) {
     entity_dims()
         .write_unpoison()
         .remove(&eid);
-    data_entity_extras().lock_unpoison().remove_entity(eid);
-    tags().lock_unpoison().remove_entity(eid);
-    tag_orders().lock_unpoison().remove_entity(eid);
-    attrs().lock_unpoison().remove_mob_all(eid);
+    data_entity_extras().remove_entity(eid);
+    tags().remove_entity(eid);
+    tag_orders().remove_entity(eid);
+    attrs().remove_mob_all(eid);
 }
 
 fn remove_live_mob(eid: i32) -> Option<(Arc<Mob>, Option<LiveMobState>)> {
@@ -7046,7 +7040,6 @@ mod jump_behaviour_tests {
 
 fn mob_has_no_gravity(eid: i32) -> bool {
     data_entity_extras()
-        .lock_unpoison()
         .get_entity(eid)
         .and_then(|t| t.get("NoGravity"))
         .is_some_and(|t| match t {
@@ -7058,7 +7051,6 @@ fn mob_has_no_gravity(eid: i32) -> bool {
 
 fn mob_has_no_ai(eid: i32) -> bool {
     data_entity_extras()
-        .lock_unpoison()
         .get_entity(eid)
         .and_then(|t| t.get("NoAI"))
         .is_some_and(|t| match t {
@@ -9227,7 +9219,6 @@ fn saddle_mob_interact(client: &Client, target: i32, slot: i16) -> bool {
             return false;
         };
         let extra_tamed = data_entity_extras()
-            .lock_unpoison()
             .get_entity(target)
             .and_then(|tag| tag.get("Tame"))
             .and_then(data_nbt_f64)
@@ -9304,7 +9295,6 @@ fn saddle_mob_interact(client: &Client, target: i32, slot: i16) -> bool {
     }
     let is_camel = spec_name == "minecraft:camel";
     let extra_tamed = data_entity_extras()
-        .lock_unpoison()
         .get_entity(target)
         .and_then(|tag| tag.get("Tame"))
         .and_then(data_nbt_f64)
@@ -10417,7 +10407,6 @@ impl EntityTickingWindow {
                 })
                 .collect(),
             forced: forceloaded()
-                .lock_unpoison()
                 .iter()
                 .copied()
                 .collect(),
@@ -11280,8 +11269,7 @@ fn fill_mob_tick_facts(mobs_snap: &[Arc<Mob>], out: &mut [MobTickFacts]) {
     if mobs_snap.is_empty() {
         return;
     }
-    let extras = data_entity_extras()
-        .lock_unpoison();
+    let extras = data_entity_extras();
     if !extras.is_empty() {
         let cap = server_ticks(140) as u32;
         for (facts, mob) in out.iter_mut().zip(mobs_snap) {
@@ -16154,7 +16142,6 @@ fn scheduled_tick_chunks_cached() -> (Arc<CoordSet<(i32, i32)>>, usize) {
     let generation = current_gen_seq();
     let worldgen_ready = worldgen::enabled();
     let mut forced: Vec<(i32, i32)> = forceloaded()
-        .lock_unpoison()
         .iter()
         .copied()
         .collect();
@@ -16260,7 +16247,6 @@ fn refresh_hot() {
     // locks, so hot must never block on pos underneath itself.
     forced.extend(
         forceloaded()
-            .lock_unpoison()
             .iter()
             .copied(),
     );
@@ -17758,7 +17744,6 @@ fn ticked_chunks() -> Vec<(i32, i32)> {
         r.hot.iter().copied().collect()
     };
     let mut forced: Vec<(i32, i32)> = forceloaded()
-        .lock_unpoison()
         .iter()
         .copied()
         .collect();
@@ -21234,8 +21219,7 @@ impl RedstoneBlockWorld for LiveRedstoneWorld<'_> {
                 .collect()
         };
         if !frame_eids.is_empty() {
-            let extras = data_entity_extras()
-                .lock_unpoison();
+            let extras = data_entity_extras();
             for eid in frame_eids {
                 let root = extras.get(&format!("e:{eid}"));
                 let frame_face = root
@@ -24912,7 +24896,6 @@ fn falling_land_state(reg: &BReg, place_state: u32, current: u32) -> u32 {
 fn falling_block_hurts_entities(eid: i32) -> bool {
     matches!(
         data_entity_extras()
-            .lock_unpoison()
             .get_entity(eid)
             .and_then(|root| root.get("HurtEntities")),
         Some(ExecTag::Byte(v)) if *v != 0
@@ -24962,8 +24945,7 @@ fn falling_tick() {
             }
             f.time += 1;
             let no_gravity = {
-                let extras = data_entity_extras()
-                    .lock_unpoison();
+                let extras = data_entity_extras();
                 with_prefixed_entity_key('o', f.eid, |key| extras.get(key))
                     .or_else(|| extras.get_entity(f.eid))
                     .and_then(|t| t.get("NoGravity"))
@@ -33199,7 +33181,6 @@ fn forceloaded_dim() -> DimId {
 fn forceloaded_dim_chunks() -> Vec<DimChunkKey> {
     let dim = forceloaded_dim();
     forceloaded()
-        .lock_unpoison()
         .iter()
         .map(|&(cx, cz)| (dim, cx, cz))
         .collect()
@@ -33252,7 +33233,6 @@ fn auto_unload_tick() {
     }
     let active = live_client_view_chunks();
     let forced = forceloaded()
-        .lock_unpoison()
         .clone();
     // Restore any chunk that was previously parked in `evicted_regions` when a
     // client's view window or `/forceload` re-enters it.
@@ -35184,7 +35164,6 @@ fn can_short_circuit_idle_tick(online_players: usize) -> bool {
         return false;
     }
     if !forceloaded()
-        .lock_unpoison()
         .is_empty()
     {
         return false;
@@ -37669,7 +37648,6 @@ fn main() {
                     for x in ox..ox + n {
                         for z in oz..oz + n {
                             forceloaded()
-                                .lock_unpoison()
                                 .insert((x, z));
                         }
                     }
@@ -39470,7 +39448,7 @@ mod mineshaft_runtime_tests {
             let mobs = std::mem::take(&mut *mobs().lock_unpoison());
             let clients = std::mem::take(&mut *clients().lock_unpoison());
             let forced = std::mem::take(
-                &mut *forceloaded().lock_unpoison(),
+                &mut *forceloaded(),
             );
             let generated = std::mem::take(
                 &mut *generated_content()
@@ -39526,7 +39504,7 @@ mod mineshaft_runtime_tests {
             *mobs().lock_unpoison() = std::mem::take(&mut self.mobs);
             *clients().lock_unpoison() =
                 std::mem::take(&mut self.clients);
-            *forceloaded().lock_unpoison() =
+            *forceloaded() =
                 std::mem::take(&mut self.forced);
             *generated_content()
                 .lock_unpoison() = std::mem::take(&mut self.generated);
@@ -39743,7 +39721,6 @@ mod mineshaft_runtime_tests {
         let _snap = RuntimeSnapshot::take();
         *WORLD_SPAWN.lock_unpoison() = (0.5, 70.0, 1.5, 180.0);
         forceloaded()
-            .lock_unpoison()
             .insert((0, 0));
         refresh_hot();
 
@@ -40166,7 +40143,6 @@ mod mineshaft_runtime_tests {
         let _snap = RuntimeSnapshot::take();
         *WORLD_SPAWN.lock_unpoison() = (0.5, 71.0, 0.5, 0.0);
         forceloaded()
-            .lock_unpoison()
             .insert((0, 0));
         refresh_hot();
         let off = ac_exploit_run("AcOff", [0x41u8; 16], AcPreset::Off);
@@ -40203,7 +40179,6 @@ mod mineshaft_runtime_tests {
         me.gm.set(0);
         if boosted {
             attrs()
-                .lock_unpoison()
                 .entry_or_default(&format!("p:{name}"))
                 .insert("generic.movement_speed".into(), 0.4);
             me.effs.lock_unpoison().push(Eff {
@@ -40220,7 +40195,6 @@ mod mineshaft_runtime_tests {
         let flags = ac_flag_count(me.eid, AcCheckId::Movement);
         let vl = ac_violation_level(me.eid, AcCheckId::Movement);
         attrs()
-            .lock_unpoison()
             .remove(&format!("p:{name}"));
         let _ = sock.shutdown(Shutdown::Both);
         drop(sock);
@@ -40238,7 +40212,6 @@ mod mineshaft_runtime_tests {
         let _snap = RuntimeSnapshot::take();
         *WORLD_SPAWN.lock_unpoison() = (0.5, 71.0, 0.5, 0.0);
         forceloaded()
-            .lock_unpoison()
             .insert((0, 0));
         refresh_hot();
         let boosted = ac_speed_run("AcBoosted", [0x43u8; 16], true);
@@ -40258,7 +40231,6 @@ mod mineshaft_runtime_tests {
         let _snap = RuntimeSnapshot::take();
         *WORLD_SPAWN.lock_unpoison() = (0.5, 71.0, 0.5, 0.0);
         forceloaded()
-            .lock_unpoison()
             .insert((0, 0));
         refresh_hot();
         ac_floor();
@@ -40334,7 +40306,6 @@ mod mineshaft_runtime_tests {
         let _snap = RuntimeSnapshot::take();
         *WORLD_SPAWN.lock_unpoison() = (0.5, 70.0, 0.5, 0.0);
         forceloaded()
-            .lock_unpoison()
             .insert((0, 0));
         refresh_hot();
 
@@ -40575,7 +40546,6 @@ mod mineshaft_runtime_tests {
         let _snap = RuntimeSnapshot::take();
         *WORLD_SPAWN.lock_unpoison() = (0.5, 70.0, 0.5, 0.0);
         forceloaded()
-            .lock_unpoison()
             .insert((0, 0));
         refresh_hot();
 
@@ -40909,7 +40879,6 @@ mod mineshaft_runtime_tests {
             for dx in -2..=2 {
                 for dz in -2..=2 {
                     forceloaded()
-                        .lock_unpoison()
                         .insert(((x + dx) >> 4, (z + dz) >> 4));
                 }
             }
@@ -40964,7 +40933,6 @@ mod mineshaft_runtime_tests {
         DIFFICULTY.store(2, Ordering::Relaxed);
         WORLD_TIME.store(6000, Ordering::Relaxed);
         forceloaded()
-            .lock_unpoison()
             .insert((0, 0));
         refresh_hot();
 
@@ -41227,7 +41195,6 @@ mod mineshaft_runtime_tests {
         let _guard = world_guard();
         let _snap = RuntimeSnapshot::take();
         forceloaded()
-            .lock_unpoison()
             .insert((0, 0));
         refresh_hot();
 
@@ -41446,7 +41413,6 @@ mod mineshaft_runtime_tests {
         let _guard = world_guard();
         let _snap = RuntimeSnapshot::take();
         forceloaded()
-            .lock_unpoison()
             .insert((0, 0));
         refresh_hot();
 
@@ -41791,7 +41757,6 @@ mod mineshaft_runtime_tests {
         let _guard = world_guard();
         let _snap = RuntimeSnapshot::take();
         forceloaded()
-            .lock_unpoison()
             .insert((0, 0));
         refresh_hot();
 
@@ -42101,7 +42066,6 @@ mod mineshaft_runtime_tests {
         DIFFICULTY.store(2, Ordering::Relaxed);
         WORLD_TIME.store(6000, Ordering::Relaxed);
         forceloaded()
-            .lock_unpoison()
             .insert((0, 0));
         refresh_hot();
 
@@ -42209,7 +42173,6 @@ mod mineshaft_runtime_tests {
         DIFFICULTY.store(2, Ordering::Relaxed);
         WORLD_TIME.store(6000, Ordering::Relaxed);
         forceloaded()
-            .lock_unpoison()
             .insert((0, 0));
         refresh_hot();
 
@@ -42262,7 +42225,6 @@ mod mineshaft_runtime_tests {
         let _snap = RuntimeSnapshot::take();
         DIFFICULTY.store(2, Ordering::Relaxed);
         forceloaded()
-            .lock_unpoison()
             .insert((0, 0));
         refresh_hot();
 
@@ -42454,7 +42416,7 @@ mod mineshaft_runtime_tests {
             (villager.eid, stand.eid)
         };
 
-        let extras = data_entity_extras().lock_unpoison();
+        let extras = data_entity_extras();
         let villager = extras
             .get(&format!("e:{villager_eid}"))
             .expect("the villager's compound reached its `/data` record");
@@ -43797,7 +43759,6 @@ mod vanilla_leash_tests {
         assert_eq!(&sl[6 + name_len..], &[0xff]);
         // When CustomNameVisible: 1b is explicitly set, slot 3 is emitted.
         data_entity_extras()
-            .lock_unpoison()
             .insert(
                 format!("e:{}", mob.eid),
                 ExecTag::Compound(std::collections::BTreeMap::from([(
@@ -43810,7 +43771,6 @@ mod vanilla_leash_tests {
         assert!(read_varint(&mut vsl).is_some());
         assert_eq!(&vsl[6 + name_len..], &[3, 8, 1, 0xff]);
         data_entity_extras()
-            .lock_unpoison()
             .remove(&format!("e:{}", mob.eid));
         assert!(client
             .inv
@@ -43958,10 +43918,8 @@ mod mega_w2_tests {
         let seed_side_tables = |eid: i32| {
             let tag_key = format!("e:{eid}");
             data_entity_extras()
-                .lock_unpoison()
                 .insert(tag_key.clone(), ExecTag::Compound(BTreeMap::new()));
             tags()
-                .lock_unpoison()
                 .insert(tag_key, HashSet::from(["w95".to_string()]));
             w1_wool_colors()
                 .insert(eid, 14);
@@ -43981,13 +43939,11 @@ mod mega_w2_tests {
             let tag_key = format!("e:{eid}");
             assert!(
                 !data_entity_extras()
-                    .lock_unpoison()
                     .contains_key(&tag_key),
                 "{ctx}: data_entity_extras leaked"
             );
             assert!(
                 !tags()
-                    .lock_unpoison()
                     .contains_key(&tag_key),
                 "{ctx}: tags leaked"
             );
@@ -44874,7 +44830,6 @@ mod wired_server_state_cs_tests {
         let saved_clients =
             std::mem::take(&mut *clients().lock_unpoison());
         forceloaded()
-            .lock_unpoison()
             .insert((0, 0));
         refresh_hot();
         quiescent_chunk_tick();
@@ -44884,7 +44839,6 @@ mod wired_server_state_cs_tests {
         assert!(chunks.iter().any(|&(dim, _, _)| dim == DimId::Overworld));
 
         forceloaded()
-            .lock_unpoison()
             .remove(&(0, 0));
         refresh_hot();
         quiescent_chunk_tick();
@@ -46536,7 +46490,7 @@ mod entity_ticking_window_tests {
                 std::mem::take(&mut *clients().lock_unpoison());
             let saved_mobs = std::mem::take(&mut *mobs().lock_unpoison());
             let saved_forced =
-                std::mem::take(&mut *forceloaded().lock_unpoison());
+                std::mem::take(&mut *forceloaded());
             Self {
                 clients: saved_clients,
                 mobs: saved_mobs,
@@ -46553,7 +46507,7 @@ mod entity_ticking_window_tests {
             *clients().lock_unpoison() =
                 std::mem::take(&mut self.clients);
             *mobs().lock_unpoison() = std::mem::take(&mut self.mobs);
-            *forceloaded().lock_unpoison() =
+            *forceloaded() =
                 std::mem::take(&mut self.forced);
             TICK.store(self.tick, Ordering::Relaxed);
             RAINING.store(self.raining, Ordering::Relaxed);
@@ -46663,7 +46617,6 @@ mod entity_ticking_window_tests {
         );
 
         forceloaded()
-            .lock_unpoison()
             .insert((far_chunk, 0));
         let forced = EntityTickingWindow::new(&players);
         assert!(
@@ -46792,7 +46745,6 @@ mod entity_ticking_window_tests {
         );
 
         forceloaded()
-            .lock_unpoison()
             .insert((far_chunk, 0));
         run_fire_and_persistence(&EntityTickingWindow::new(&players));
         assert_eq!(
@@ -46852,7 +46804,6 @@ mod thunder_hit_live_tests {
         live_mob_ages()
             .remove(&eid);
         data_entity_extras()
-            .lock_unpoison()
             .remove(&format!("e:{eid}"));
         mob_loot_hits().remove(&eid);
         entity_sides().retire_mob(eid, false);
@@ -46884,7 +46835,6 @@ mod thunder_hit_live_tests {
             );
         }
         data_entity_extras()
-            .lock_unpoison()
             .insert(format!("e:{old_eid}"), root);
 
         let before = mob_eids();
@@ -46916,7 +46866,6 @@ mod thunder_hit_live_tests {
             "PersistenceRequired copies to the newborn"
         );
         let extras = data_entity_extras()
-            .lock_unpoison()
             .get(&format!("e:{}", converted.eid))
             .cloned();
         assert!(
@@ -47296,14 +47245,13 @@ mod w10_root_parity_main_tests {
         let _guard = world_guard();
         let Some(reg) = breg() else { return };
         let old_forced =
-            std::mem::take(&mut *forceloaded().lock_unpoison());
+            std::mem::take(&mut *forceloaded());
         let old_tick = TICK.swap(1, Ordering::Relaxed);
         let old_index = TICK_IDX.swap(100, Ordering::Relaxed);
         let (old_hot, old_warm) = test_region();
 
         let (bx, by, bz) = (32, 140, 32);
         forceloaded()
-            .lock_unpoison()
             .insert((bx >> 4, bz >> 4));
         refresh_hot();
 
@@ -47323,7 +47271,7 @@ mod w10_root_parity_main_tests {
         let at_due = block_at(bx, by, bz);
 
         set_block(bx, by, bz, prev);
-        *forceloaded().lock_unpoison() = old_forced;
+        *forceloaded() = old_forced;
         TICK.store(old_tick, Ordering::Relaxed);
         TICK_IDX.store(old_index, Ordering::Relaxed);
         set_test_region(old_hot, old_warm);

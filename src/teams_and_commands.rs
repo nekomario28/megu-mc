@@ -200,25 +200,8 @@ impl TeamRegistry {
     }
 }
 
-fn teams() -> &'static Mutex<TeamRegistry> {
-    static TEAMS: OnceLock<Mutex<TeamRegistry>> = OnceLock::new();
-    TEAMS.get_or_init(|| Mutex::new(TeamRegistry::default()))
-}
-
-/// `PlayerTeam.deathMessageVisibility` keyed by team name.
-///
-/// The setting lives beside the team record rather than inside it because
-/// `Team` is also built by the team save/load decoder (`save_v2.rs`), and the
-/// packet's parameter block does not carry it either. An absent entry reads as
-/// `always`, Vanilla's default.
-fn team_death_message_visibilities() -> &'static Mutex<HashMap<String, String>> {
-    static V: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
-    V.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
 fn team_death_message_visibility(team: &str) -> String {
     team_death_message_visibilities()
-        .lock_unpoison()
         .get(team)
         .cloned()
         .unwrap_or_else(|| "always".to_owned())
@@ -228,7 +211,6 @@ fn team_death_message_visibility(team: &str) -> String {
 /// belongs to. Selector lanes read this when wiring `candidate.team`.
 fn p3b_team_of(member: &str) -> Option<String> {
     teams()
-        .lock_unpoison()
         .team_of(member)
         .map(str::to_owned)
 }
@@ -457,7 +439,7 @@ fn encode_join_scoreboard_and_teams_packets(
 ) -> Vec<WorldMechanismsPacket> {
     let mut out = Vec::new();
     {
-        let reg = teams().lock_unpoison();
+        let reg = teams();
         for team in reg.list() {
             let entities: Vec<String> = team.members.iter().cloned().collect();
             out.push((
@@ -479,7 +461,7 @@ fn encode_join_scoreboard_and_teams_packets(
         }
     }
     {
-        let bars = bossbars().lock_unpoison();
+        let bars = bossbars();
         let mut ids: Vec<&String> = bars.keys().collect();
         ids.sort();
         for id in ids {
@@ -1791,11 +1773,6 @@ fn exec_random_command(
     }
 }
 
-fn random_sequences() -> &'static Mutex<RandomSequenceStore> {
-    static SEQS: OnceLock<Mutex<RandomSequenceStore>> = OnceLock::new();
-    SEQS.get_or_init(|| Mutex::new(RandomSequenceStore::default()))
-}
-
 /// The world seed a `/random` sequence is mixed against, or 0 when no
 /// generator is loaded yet — deterministic either way, and never wall-clock.
 fn p3b_world_seed() -> u64 {
@@ -1912,7 +1889,6 @@ fn team_command(ctx: &CmdCtx, args: &[&str]) -> String {
     let Some(sub) = args.first().copied() else {
         return "usage: /team list [<team>] | add <team> [<displayName>] | remove <team> | empty <team> | join <team> [<members>] | leave <members> | modify <team> <option> <value>".to_owned();
     };
-    let registry = teams();
     match sub {
         "add" => {
             let [_, name] = args[..2.min(args.len())] else {
@@ -1926,7 +1902,7 @@ fn team_command(ctx: &CmdCtx, args: &[&str]) -> String {
             } else {
                 None
             };
-            let mut reg = registry.lock_unpoison();
+            let mut reg = teams();
             if let Err(e) = reg.add(name, display.as_deref()) {
                 return e;
             }
@@ -1952,12 +1928,17 @@ fn team_command(ctx: &CmdCtx, args: &[&str]) -> String {
             let [_, name] = args[..2.min(args.len())] else {
                 return "usage: /team remove <team>".to_owned();
             };
-            match registry.lock_unpoison().remove(name) {
-                Ok(_) => {
+            let removed = {
+                let mut meta = lock_scoreboard_meta();
+                let res = meta.teams.remove(name);
+                if res.is_ok() {
                     // The setting dies with the team, like every other option.
-                    team_death_message_visibilities()
-                        .lock_unpoison()
-                        .remove(name);
+                    meta.team_death_message_visibilities.remove(name);
+                }
+                res
+            };
+            match removed {
+                Ok(_) => {
                     p3b_broadcast_team_packet(set_player_team_packet(
                         name,
                         TEAM_MODE_REMOVE_TEAM,
@@ -1977,7 +1958,7 @@ fn team_command(ctx: &CmdCtx, args: &[&str]) -> String {
             let [_, name] = args[..2.min(args.len())] else {
                 return "usage: /team empty <team>".to_owned();
             };
-            match registry.lock_unpoison().empty(name) {
+            match teams().empty(name) {
                 Ok(members) => {
                     record_command_result(members.len() as i32);
                     p3b_broadcast_team_packet(set_player_team_packet(
@@ -2013,7 +1994,7 @@ fn team_command(ctx: &CmdCtx, args: &[&str]) -> String {
             let mut joined = Vec::new();
             let mut errors = Vec::new();
             {
-                let mut reg = registry.lock_unpoison();
+                let mut reg = teams();
                 for member in &member_tokens {
                     match reg.join(name, member) {
                         Ok(_) => joined.push(member.clone()),
@@ -2069,7 +2050,7 @@ fn team_command(ctx: &CmdCtx, args: &[&str]) -> String {
             let mut left: Vec<(String, String)> = Vec::new(); // (member, team)
             let mut errors = Vec::new();
             {
-                let mut reg = registry.lock_unpoison();
+                let mut reg = teams();
                 for member in &members {
                     match reg.leave(member) {
                         Ok(team) => left.push((member.clone(), team)),
@@ -2121,7 +2102,7 @@ fn team_command(ctx: &CmdCtx, args: &[&str]) -> String {
             }
         }
         "list" => {
-            let reg = registry.lock_unpoison();
+            let reg = teams();
             match args.get(1) {
                 None => {
                     let names: Vec<&str> = reg.list().iter().map(|t| t.name.as_str()).collect();
@@ -2155,7 +2136,12 @@ fn team_command(ctx: &CmdCtx, args: &[&str]) -> String {
             };
             let value = args[3..].join(" ");
             let result = {
-                let mut reg = registry.lock_unpoison();
+                let mut meta = lock_scoreboard_meta();
+                let ScoreboardMetaState {
+                    teams: reg,
+                    team_death_message_visibilities: vis,
+                    ..
+                } = &mut *meta;
                 let Some(team) = reg.get_mut(name) else {
                     return format!("No team with name '{name}'");
                 };
@@ -2220,8 +2206,6 @@ fn team_command(ctx: &CmdCtx, args: &[&str]) -> String {
                     }
                     "deathMessageVisibility" => {
                         if TEAM_DEATH_MESSAGE_VISIBILITIES.contains(&value.as_str()) {
-                            let mut vis = team_death_message_visibilities()
-                                .lock_unpoison();
                             let current = vis.get(name).map(|s| s.as_str()).unwrap_or("always");
                             if current == value {
                                 Err("Nothing changed. The death message visibility is already set to that value".into())
@@ -2260,9 +2244,7 @@ fn team_command(ctx: &CmdCtx, args: &[&str]) -> String {
             };
             match result {
                 Ok(reply) => {
-                    let reg = registry.lock_unpoison();
-                    let team = reg.get(name).cloned();
-                    drop(reg);
+                    let team = teams().get(name).cloned();
                     if let Some(team) = team {
                         p3b_broadcast_team_packet(set_player_team_packet(
                             name,
@@ -2293,7 +2275,6 @@ fn teammsg_command(ctx: &CmdCtx, args: &[&str]) -> String {
         .unwrap_or_else(|| "Server".to_owned());
     let message = args.join(" ");
     let deliveries = match teams()
-        .lock_unpoison()
         .teammsg(&sender, &message)
     {
         Ok(d) => d,
@@ -2469,7 +2450,7 @@ fn random_command(ctx: &CmdCtx, args: &[&str]) -> String {
         .map(|c| c.name.clone())
         .unwrap_or_else(|| "Server".to_owned());
     let reply = exec_random_command(
-        &mut random_sequences().lock_unpoison(),
+        &mut random_sequences(),
         p3b_world_seed(),
         args,
         &roller,
@@ -3188,38 +3169,6 @@ enum DataTarget {
     Storage(String),
 }
 
-/// `/data` overlay stores, one field per target kind. Each field keeps its
-/// own `Mutex`, so lock granularity is unchanged from the standalone statics.
-struct DataStores {
-    /// `/data merge|modify` writes land here when the live container store
-    /// cannot express the resulting NBT — the overlay is seeded from the live
-    /// block-entity data on the first write and stays authoritative for
-    /// `/data` reads. `Items` is still synced back to `chests()`/`furnaces()`
-    /// after every write.
-    block_overrides: Registry<DimBlockPos, ExecTag>,
-    /// Extra per-entity NBT fields the live entity model does not carry
-    /// (`CustomName`, `NoAI`, `ArmorItems`, `HandItems`, arbitrary merged
-    /// keys). Keyed by the same `tag_key` the `/tag` store uses
-    /// (`p:name`, `e:eid`, ...).
-    entity_extras: OnceLock<Mutex<EntityKeyMap<ExecTag>>>,
-}
-
-fn data_stores() -> &'static DataStores {
-    static STORES: OnceLock<DataStores> = OnceLock::new();
-    STORES.get_or_init(|| DataStores {
-        block_overrides: OnceLock::new(),
-        entity_extras: OnceLock::new(),
-    })
-}
-
-fn data_block_overrides() -> &'static LockedMap<DimBlockPos, ExecTag> {
-    data_stores().block_overrides.get_or_init(Mutex::default)
-}
-
-fn data_entity_extras() -> &'static Mutex<EntityKeyMap<ExecTag>> {
-    data_stores().entity_extras.get_or_init(Mutex::default)
-}
-
 fn data_parse_target<'a>(
     source: &ExecuteSource,
     args: &'a [&'a str],
@@ -3338,7 +3287,6 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
         fields.insert(NbtString::text(name), value);
     };
     let extras_owned = data_entity_extras()
-        .lock_unpoison()
         .get(&entity.tag_key())
         .cloned();
     let extras = extras_owned.as_ref();
@@ -4484,7 +4432,6 @@ fn data_read_root(source: &ExecuteSource, target: &DataTarget) -> Result<(String
         DataTarget::Block(dim, pos @ (x, y, z)) => {
             let key = (*dim, *x, *y, *z);
             let ov = data_block_overrides()
-                .lock_unpoison()
                 .get(&key)
                 .cloned();
             let live = execute_block_data(*dim, *pos);
@@ -4536,7 +4483,7 @@ fn data_read_root(source: &ExecuteSource, target: &DataTarget) -> Result<(String
 /// model keeps it, file it under `data_entity_extras` otherwise.
 fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) {
     let extra = |entity: &ExecuteEntity, name: &str, value: &ExecTag| {
-        let mut extras = data_entity_extras().lock_unpoison();
+        let mut extras = data_entity_extras();
         let entry = extras
             .entry_or_insert_with(&entity.tag_key(), || ExecTag::Compound(Default::default()));
         if let ExecTag::Compound(fields) = entry {
@@ -4625,7 +4572,6 @@ fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) 
                         let hp = if etype_is(mob.etype, "magma_cube") || etype_is(mob.etype, "slime")
                         {
                             let max_hp = data_entity_extras()
-                                .lock_unpoison()
                                 .get(&entity.tag_key())
                                 .and_then(|t| t.get("Size"))
                                 .and_then(data_nbt_f64)
@@ -4635,7 +4581,6 @@ fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) 
                                 })
                                 .or_else(|| {
                                     attrs()
-                                        .lock_unpoison()
                                         .get(&entity.tag_key())
                                         .and_then(|m| m.get("generic.max_health"))
                                         .map(|&v| v as f32)
@@ -4712,7 +4657,7 @@ fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) 
                 }
                 let key = entity.tag_key();
                 {
-                    let mut store = tags().lock_unpoison();
+                    let mut store = tags();
                     if set.is_empty() {
                         store.remove(&key);
                     } else {
@@ -5097,7 +5042,6 @@ fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) 
 fn data_remove_entity_field(entity: &ExecuteEntity, name: &str) {
     let drop_extra = |entity: &ExecuteEntity, name: &str| {
         if let Some(ExecTag::Compound(fields)) = data_entity_extras()
-            .lock_unpoison()
             .get_mut(&entity.tag_key())
         {
             fields.remove(&NbtString::text(name));
@@ -5129,7 +5073,7 @@ fn data_remove_entity_field(entity: &ExecuteEntity, name: &str) {
         }
         "Tags" => {
             let key = entity.tag_key();
-            tags().lock_unpoison().remove(&key);
+            tags().remove(&key);
             record_tag_order_set(&key, Vec::new());
         }
         "Inventory" => {
@@ -5720,7 +5664,6 @@ fn data_write_root(
     match target {
         DataTarget::Block(dim, pos @ (x, y, z)) => {
             data_block_overrides()
-                .lock_unpoison()
                 .insert((*dim, *x, *y, *z), root.clone());
             data_sync_block_items(*dim, *pos, root);
             data_sync_live_block_entity(*dim, *pos, root);
@@ -6075,7 +6018,6 @@ fn advancement_query_done(tracker: &AdvancementTracker, player: &str, id: &str) 
     match tracker.definition(id) {
         Some(definition) => tracker.criteria_complete(player, definition),
         None => adv_done()
-            .lock_unpoison()
             .get(player)
             .is_some_and(|earned| earned.contains(id)),
     }
@@ -7359,14 +7301,8 @@ fn entity_effect_pkt_flags(
 /// [<hideParticles>]` and `/effect clear [<targets>] [<effect>]`. `infinite`
 /// stores a never-expiring `left` (the tick loop only ends an effect when it
 /// counts to zero) and reports Vanilla's wire duration of `-1`.
-fn effect_hidden_particles() -> &'static Mutex<HashSet<(i32, i32)>> {
-    static HIDDEN: OnceLock<Mutex<HashSet<(i32, i32)>>> = OnceLock::new();
-    HIDDEN.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
 fn effect_set_particles_hidden(eid: i32, eff_id: i32, hide: bool) {
-    let mut set = effect_hidden_particles()
-        .lock_unpoison();
+    let mut set = effect_hidden_particles();
     if hide {
         set.insert((eid, eff_id));
     } else {
@@ -7376,13 +7312,11 @@ fn effect_set_particles_hidden(eid: i32, eff_id: i32, hide: bool) {
 
 fn effect_particles_hidden(eid: i32, eff_id: i32) -> bool {
     effect_hidden_particles()
-        .lock_unpoison()
         .contains(&(eid, eff_id))
 }
 
 fn effect_clear_particles_hidden(eid: i32, want: Option<i32>) {
-    let mut set = effect_hidden_particles()
-        .lock_unpoison();
+    let mut set = effect_hidden_particles();
     match want {
         Some(id) => {
             set.remove(&(eid, id));
@@ -8353,7 +8287,7 @@ fn damage_effects_sound(effects: Option<&str>) -> &'static str {
 /// line. An untied victim has no team, so every viewer sees the message.
 fn death_message_visible_to(victim: &str, viewer: &str) -> bool {
     let (team, same_team) = {
-        let registry = teams().lock_unpoison();
+        let registry = teams();
         let Some(team) = registry.team_of(victim) else {
             return true;
         };
@@ -8610,7 +8544,6 @@ fn run_damage_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> 
                 let alive = *m.hp.lock_unpoison() > 0.0;
                 let invuln = !flags.bypasses_invulnerability
                     && data_entity_extras()
-                        .lock_unpoison()
                         .get(&format!("e:{}", m.eid))
                         .and_then(|tag| tag.get("Invulnerable"))
                         .and_then(data_nbt_f64)
@@ -8665,7 +8598,7 @@ fn run_tag_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
             .map(|c| vec![c.eid.to_string()])
             .unwrap_or_default()
     };
-    let tm = tags().lock_unpoison();
+    let tm = tags();
     match sub {
         "add" | "remove" if !tg.is_empty() => {
             let mut tm = tm;
@@ -8827,11 +8760,6 @@ enum AttrModOp {
 /// attribute name, then the modifier id.
 type AttributeModifiers = HashMap<String, HashMap<String, BTreeMap<String, (f64, AttrModOp)>>>;
 
-fn attr_modifiers() -> &'static Mutex<AttributeModifiers> {
-    static STORE: OnceLock<Mutex<AttributeModifiers>> = OnceLock::new();
-    STORE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
 /// A modifier id is a Vanilla `ResourceLocation`: lowercase namespace + path
 /// of `[a-z0-9_.-/]` (path may also contain `/`).
 fn modifier_id_valid(id: &str) -> bool {
@@ -8862,7 +8790,6 @@ fn attr_effective_of(key: &str, name: &str) -> f64 {
     let base = attr_of(key, name);
     let (mut add, mut mb, mut mt) = (0.0, 0.0, 1.0);
     if let Some(mods) = attr_modifiers()
-        .lock_unpoison()
         .get(key)
         .and_then(|m| m.get(name))
     {
@@ -9133,7 +9060,6 @@ fn run_attribute_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
                 return format!("Invalid value '{raw}'");
             }
             attrs()
-                .lock_unpoison()
                 .entry_or_default(&key)
                 .insert(attr.clone(), value);
             if attr == "generic.max_health" {
@@ -9175,7 +9101,7 @@ fn run_attribute_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
                 "multiply_base" => AttrModOp::MultiplyBase,
                 _ => return USAGE.into(),
             };
-            let mut store = attr_modifiers().lock_unpoison();
+            let mut store = attr_modifiers();
             let mods = store
                 .entry(key.clone())
                 .or_default()
@@ -9200,7 +9126,7 @@ fn run_attribute_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
             format!("Added modifier {id} to attribute {aname} for entity {who}")
         }
         ["modifier", "remove", id] => {
-            let mut store = attr_modifiers().lock_unpoison();
+            let mut store = attr_modifiers();
             let mods = store
                 .entry(key.clone())
                 .or_default()
@@ -9229,7 +9155,7 @@ fn run_attribute_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
                 Ok(s) => s,
                 Err(e) => return e,
             };
-            let store = attr_modifiers().lock_unpoison();
+            let store = attr_modifiers();
             match store
                 .get(&key)
                 .and_then(|m| m.get(&attr))
@@ -10431,7 +10357,7 @@ mod teams_and_commands_tests {
         }
         let _world = world_guard();
         {
-            let mut reg = teams().lock_unpoison();
+            let mut reg = teams();
             *reg = TeamRegistry::default();
             reg.add("red", Some("Red Team")).unwrap();
             reg.join("red", "Alice").unwrap();
@@ -10479,9 +10405,8 @@ mod teams_and_commands_tests {
         // No boss bar exists, so no 0x0a add packet.
         assert!(!packets.iter().any(|(id, _)| *id == 0x0a));
 
-        teams().lock_unpoison().teams.clear();
+        teams().teams.clear();
         teams()
-            .lock_unpoison()
             .member_team
             .clear();
     }
@@ -10810,7 +10735,6 @@ mod p3_parity_tests {
 
     fn p3_tag_entity(eid: i32, tag: &str) {
         tags()
-            .lock_unpoison()
             .entry_entity_or_default(eid)
             .insert(tag.into());
     }
@@ -10898,9 +10822,9 @@ mod p3_parity_tests {
         mounts().lock_unpoison().registry.dismount(a);
         clients().lock_unpoison().retain(|c| c.eid != player.eid);
         mobs().lock_unpoison().retain(|m| m.eid != mob_eid && m.eid != a && m.eid != b);
-        tags().lock_unpoison().remove(&format!("e:{mob_eid}"));
-        tags().lock_unpoison().remove(&format!("e:{a}"));
-        tags().lock_unpoison().remove(&format!("e:{b}"));
+        tags().remove(&format!("e:{mob_eid}"));
+        tags().remove(&format!("e:{a}"));
+        tags().remove(&format!("e:{b}"));
     }
 
     #[test]
@@ -11189,7 +11113,7 @@ mod p5d_parity_tests {
     fn p5d_parity_schedule_function_times_and_clear() {
         let _world = world_guard();
         let ctx = p5d_ctx(None);
-        let saved = std::mem::take(&mut *sched_fns().lock_unpoison());
+        let saved = std::mem::take(&mut *sched_fns());
         let now = TICK.load(Ordering::Relaxed);
 
         assert_eq!(
@@ -11206,7 +11130,7 @@ mod p5d_parity_tests {
             "Scheduled function 'p5d:alpha' in 5 ticks"
         );
         {
-            let scheduled = sched_fns().lock_unpoison();
+            let scheduled = sched_fns();
             let alpha: Vec<u64> = scheduled
                 .iter()
                 .filter(|(name, _)| name == "p5d:alpha")
@@ -11225,7 +11149,7 @@ mod p5d_parity_tests {
             "Scheduled function 'p5d:alpha' in 3 ticks"
         );
         {
-            let scheduled = sched_fns().lock_unpoison();
+            let scheduled = sched_fns();
             let alpha: Vec<u64> = scheduled
                 .iter()
                 .filter(|(name, _)| name == "p5d:alpha")
@@ -11240,7 +11164,7 @@ mod p5d_parity_tests {
             "Nothing changed. No scheduled function 'p5d:alpha' found"
         );
         assert_eq!(p5d_run(&ctx, "/schedule clear"), "Removed 1 scheduled function(s)");
-        assert!(sched_fns().lock_unpoison().is_empty());
+        assert!(sched_fns().is_empty());
         // malformed time and unknown mode are rejected like vanilla parse errors.
         assert_eq!(
             p5d_run(&ctx, "/schedule function p5d:x nope"),
@@ -11250,7 +11174,7 @@ mod p5d_parity_tests {
             p5d_run(&ctx, "/schedule function p5d:x 1t sideways"),
             "usage: /schedule function <fn> <time>[t|s|d] [append|replace]"
         );
-        *sched_fns().lock_unpoison() = saved;
+        *sched_fns() = saved;
     }
 
     // #163 — /help lists the caller-visible commands, /help <command> prints
@@ -11317,12 +11241,12 @@ mod p5d_parity_tests {
     #[test]
     fn p5d_parity_forceload_query_chunk_and_remove_all() {
         let _world = world_guard();
-        let previous = std::mem::take(&mut *forceloaded().lock_unpoison());
+        let previous = std::mem::take(&mut *forceloaded());
         let ctx = p5d_ctx(None);
 
         let added = p5d_run(&ctx, "/forceload add 32 48");
         assert!(added.contains("1 chunks"), "{added}");
-        assert!(forceloaded().lock_unpoison().contains(&(2, 3)));
+        assert!(forceloaded().contains(&(2, 3)));
         // every block inside the chunk reports forced; the neighbour does not.
         assert_eq!(p5d_run(&ctx, "/forceload query 32 48"), "Chunk [2, 3] in minecraft:overworld is marked for force loading");
         assert_eq!(p5d_run(&ctx, "/forceload query 47 63"), "Chunk [2, 3] in minecraft:overworld is marked for force loading");
@@ -11330,10 +11254,10 @@ mod p5d_parity_tests {
         assert_eq!(p5d_run(&ctx, "/forceload query -1 -1"), "Chunk [-1, -1] in minecraft:overworld is not marked for force loading");
         let removed = p5d_run(&ctx, "/forceload remove all");
         assert_eq!(removed, "Removed 1 forceloaded chunk(s)");
-        assert!(forceloaded().lock_unpoison().is_empty());
+        assert!(forceloaded().is_empty());
         assert_eq!(p5d_run(&ctx, "/forceload query"), "0 forceloaded chunk(s)");
 
-        *forceloaded().lock_unpoison() = previous;
+        *forceloaded() = previous;
     }
 
     // #172 — /setworldspawn and /spawnpoint take the optional yaw and persist
@@ -11433,7 +11357,7 @@ mod p5d_parity_tests {
     #[test]
     fn p5d_parity_bossbar_players_and_exact_get_results() {
         let _world = world_guard();
-        let saved = std::mem::take(&mut *bossbars().lock_unpoison());
+        let saved = std::mem::take(&mut *bossbars());
         let (a, _ra) = p5d_client(60011, 0x61, "p5d_a");
         let (b, _rb) = p5d_client(60012, 0x62, "p5d_b");
         clients().lock_unpoison().push(a.clone());
@@ -11496,7 +11420,7 @@ mod p5d_parity_tests {
         );
 
         clients().lock_unpoison().retain(|c| c.eid != 60011 && c.eid != 60012);
-        *bossbars().lock_unpoison() = saved;
+        *bossbars() = saved;
     }
 
     // #224 — objectives modify displayname/rendertype, players list forms, and
@@ -11648,7 +11572,7 @@ mod p5d_parity_tests {
 
         // team members share one pile; unteamed players keep their own.
         {
-            let mut registry = teams().lock_unpoison();
+            let mut registry = teams();
             registry.add("p5d_team", None).unwrap();
             registry.join("p5d_team", "p5d_alpha").unwrap();
             registry.join("p5d_team", "p5d_beta").unwrap();
@@ -11687,7 +11611,7 @@ mod p5d_parity_tests {
         let mob = mobs().lock_unpoison().last().unwrap().clone();
         let mob_key = uuid_text(&mob.uuid);
         {
-            let mut registry = teams().lock_unpoison();
+            let mut registry = teams();
             registry.join("p5d_team", &mob_key).unwrap();
         }
         assert_eq!(
@@ -11697,7 +11621,7 @@ mod p5d_parity_tests {
 
         // teardown: team, clients, mob and the floor.
         {
-            let mut registry = teams().lock_unpoison();
+            let mut registry = teams();
             let _ = registry.remove("p5d_team");
         }
         clients()
@@ -12129,13 +12053,13 @@ mod p6d_parity_tests {
         assert!(insert_live_mob(zombie_etype, DimId::Overworld, (2.5, 64.0, -2.5, 0.0, 0.0), 20.0, None));
         let mob = mobs().lock_unpoison().last().unwrap().clone();
         let mob_key = format!("e:{}", mob.eid);
-        tags().lock_unpoison().entry_or_default(&mob_key).insert("p6d_mob".into());
+        tags().entry_or_default(&mob_key).insert("p6d_mob".into());
         assert_eq!(
             p6d_run(&ctx, "/data merge entity @e[tag=p6d_mob,limit=1] {Health:5.0f,Tags:[\"p6d_mob\",\"marker\"],NoAI:1b}"),
             "Modified data"
         );
         assert_eq!(*mob.hp.lock_unpoison(), 5.0);
-        assert!(tags().lock_unpoison().get(&mob_key).is_some_and(|set| set.contains("marker")));
+        assert!(tags().get(&mob_key).is_some_and(|set| set.contains("marker")));
         let no_ai = p6d_run(&ctx, "/data get entity @e[tag=p6d_mob,limit=1] NoAI");
         assert!(no_ai.ends_with(" has the following entity data: 1b"), "{no_ai}");
         assert_eq!(
@@ -12156,11 +12080,11 @@ mod p6d_parity_tests {
         let mob_pos = *mob.pos.lock_unpoison();
         assert_eq!((mob_pos.3, mob_pos.4), (90.0, 45.0));
         mobs().lock_unpoison().retain(|m| m.eid != mob.eid);
-        tags().lock_unpoison().remove(&mob_key);
-        data_entity_extras().lock_unpoison().remove(&mob_key);
+        tags().remove(&mob_key);
+        data_entity_extras().remove(&mob_key);
         clients().lock_unpoison().retain(|c| c.eid != 97_200);
-        tags().lock_unpoison().remove("p:p6d_data");
-        data_entity_extras().lock_unpoison().remove("p:p6d_data");
+        tags().remove("p:p6d_data");
+        data_entity_extras().remove("p:p6d_data");
     }
 
     #[test]
@@ -12218,12 +12142,8 @@ mod p6d_parity_tests {
         );
         unified_block_entities().lock_unpoison().remove_container_items(key);
         data_block_overrides()
-            .lock()
-            .unwrap()
             .remove(&(DimId::Overworld, 40, 90, 40));
         data_block_overrides()
-            .lock()
-            .unwrap()
             .remove(&(DimId::Overworld, 60, 90, 60));
     }
 
@@ -12240,10 +12160,10 @@ mod p6d_parity_tests {
                 clients()
                     .lock_unpoison()
                     .retain(|c| c.eid != 97_300);
-                let mut tracker = player_advancements().lock_unpoison();
-                tracker.progress.remove("p6d_adv");
-                tracker.sent_progress.remove("p6d_adv");
-                adv_done().lock_unpoison().remove("p6d_adv");
+                let mut adv_state = lock_advancement_progress();
+                adv_state.tracker.progress.remove("p6d_adv");
+                adv_state.tracker.sent_progress.remove("p6d_adv");
+                adv_state.done.remove("p6d_adv");
             }
         }
         let _cleanup = AdvCleanup;
@@ -12251,7 +12171,7 @@ mod p6d_parity_tests {
         // Vanilla 1.21.1 mounts 122 gameplay advancements plus 1280 recipe
         // advancements (1402 total) when the vanilla datapack is present.
         let total = advancement_query_scope(
-            &player_advancements().lock_unpoison(),
+            &player_advancements(),
             &["everything"],
         )
         .unwrap()
@@ -12298,10 +12218,10 @@ mod p6d_parity_tests {
             "{only}"
         );
         clients().lock_unpoison().retain(|c| c.eid != 97_300);
-        let mut tracker = player_advancements().lock_unpoison();
-        tracker.progress.remove("p6d_adv");
-        tracker.sent_progress.remove("p6d_adv");
-        adv_done().lock_unpoison().remove("p6d_adv");
+        let mut adv_state = lock_advancement_progress();
+        adv_state.tracker.progress.remove("p6d_adv");
+        adv_state.tracker.sent_progress.remove("p6d_adv");
+        adv_state.done.remove("p6d_adv");
     }
 }
 
@@ -13056,10 +12976,8 @@ mod p8c_parity_tests {
             "Expected a single entity"
         );
         attr_modifiers()
-            .lock_unpoison()
             .remove("p:p8c_attr");
         attrs()
-            .lock_unpoison()
             .remove("p:p8c_attr");
         clients()
             .lock_unpoison()
@@ -13104,7 +13022,7 @@ mod p8c_parity_tests {
         clients()
             .lock_unpoison()
             .retain(|c| c.eid != 98_400);
-        tags().lock_unpoison().remove("p:p8c_tag");
+        tags().remove("p:p8c_tag");
     }
 }
 
@@ -14022,7 +13940,7 @@ mod vanilla_cmdblk_tests {
         put_block(dim, (1, 64, 40), CommandBlockMode::Sequence, CommandBlockFacing::East, "time add 1", (false, true, false));
         put_block(dim, (2, 64, 40), CommandBlockMode::Sequence, CommandBlockFacing::West, "time add 1", (false, true, false));
         {
-            let mut rules = command_gamerules().lock_unpoison();
+            let mut rules = command_gamerules();
             rules.insert("maxCommandChainLength", 65536);
         }
         let t0 = world_time();
@@ -14044,13 +13962,13 @@ mod vanilla_cmdblk_tests {
             put_block(dim, (x, 64, 40), CommandBlockMode::Sequence, CommandBlockFacing::East, "time add 1", (false, true, false));
         }
         {
-            let mut rules = command_gamerules().lock_unpoison();
+            let mut rules = command_gamerules();
             rules.insert("maxCommandChainLength", 5);
         }
         let t0 = world_time();
         command_block_tick();
         {
-            let mut rules = command_gamerules().lock_unpoison();
+            let mut rules = command_gamerules();
             rules.insert("maxCommandChainLength", 65536);
         }
         // Trigger (1) + exactly 5 chained executions — the tail of the line is
@@ -14594,7 +14512,6 @@ mod parity_51_gr_tests {
             .lock_unpoison()
             .extend([op_client.clone(), user_client.clone()]);
         command_gamerules()
-            .lock_unpoison()
             .insert("commandBlockOutput", 0);
         command_block_tick();
         let rec = get_command_block_cloned((dim, pos.0, pos.1, pos.2))
@@ -14608,7 +14525,6 @@ mod parity_51_gr_tests {
             "no operator broadcast when commandBlockOutput is off"
         );
         command_gamerules()
-            .lock_unpoison()
             .insert("commandBlockOutput", 1);
         command_block_tick();
         let frame = p51_frame(&mut op_recv)
@@ -14644,7 +14560,6 @@ mod parity_51_gr_tests {
         let (admin, _a) = p51_client(95_110, "p51_gr_admin");
         let ctx = p51_ctx(Some(admin));
         command_gamerules()
-            .lock_unpoison()
             .insert("logAdminCommands", 0);
         run_command_ctx(&ctx, "/time add 1", &mut None);
         assert!(
@@ -14654,7 +14569,6 @@ mod parity_51_gr_tests {
             "admin echo suppressed when logAdminCommands is off"
         );
         command_gamerules()
-            .lock_unpoison()
             .insert("logAdminCommands", 1);
         run_command_ctx(&ctx, "/time add 2", &mut None);
         assert_eq!(
@@ -14700,7 +14614,6 @@ mod parity_51_gr_tests {
             .extend(players.iter().cloned());
         let console = p51_ctx(None);
         command_gamerules()
-            .lock_unpoison()
             .insert("maxCommandForkCount", 4);
         let reply =
             run_command_ctx(&console, "/execute as @e as @e run say boom", &mut None);
@@ -14709,7 +14622,6 @@ mod parity_51_gr_tests {
             "nine-fork fanout is cut at the configured ceiling"
         );
         command_gamerules()
-            .lock_unpoison()
             .insert("maxCommandForkCount", 65536);
         let reply =
             run_command_ctx(&console, "/execute as @e as @e run say boom", &mut None);
@@ -14755,7 +14667,6 @@ mod parity_51_gr_tests {
         let console = p51_ctx(None);
         let world_time = || WORLD_TIME.load(Ordering::Relaxed);
         command_gamerules()
-            .lock_unpoison()
             .insert("maxCommandChainLength", 3);
         let t0 = world_time();
         let reply = run_command_ctx(&console, "/function p51:long", &mut None);
@@ -14768,7 +14679,6 @@ mod parity_51_gr_tests {
         // A nested `function` call shares the chain queue — no fresh budget:
         // outer line (1) + first inner line (1) = the whole cap.
         command_gamerules()
-            .lock_unpoison()
             .insert("maxCommandChainLength", 2);
         let t1 = world_time();
         run_command_ctx(&console, "/function p51:outer", &mut None);
@@ -14808,7 +14718,6 @@ mod parity_51_gr_tests {
             .lock_unpoison()
             .retain(|_, entity| !matches!(entity, BlockEntity::CommandBlock(_)));
         command_gamerules()
-            .lock_unpoison()
             .insert("maxCommandChainLength", 65536);
         packs()
             .lock_unpoison()
@@ -16032,7 +15941,7 @@ mod damage_type_tests {
             "Invalid death message visibility 'sometimes'"
         );
         {
-            let mut registry = teams().lock_unpoison();
+            let mut registry = teams();
             registry.join("dmv_alpha", "dmv_victim").unwrap();
             registry.join("dmv_alpha", "dmv_ally").unwrap();
             registry.join("dmv_beta", "dmv_other").unwrap();

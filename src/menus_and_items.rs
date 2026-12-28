@@ -5520,7 +5520,6 @@ fn dispense_saddle(dim: DimId, front: BlockPos) -> bool {
         ) {
             let is_camel = spec_name == "minecraft:camel";
             let extra_tamed = data_entity_extras()
-                .lock_unpoison()
                 .get_entity(mob.eid)
                 .and_then(|tag| tag.get("Tame"))
                 .and_then(data_nbt_f64)
@@ -5592,7 +5591,6 @@ fn dispense_front_adult_mobs(dim: DimId, front: BlockPos) -> Vec<Arc<Mob>> {
 
 fn equine_mob_is_tamed(eid: i32) -> bool {
     let extra_tamed = data_entity_extras()
-        .lock_unpoison()
         .get_entity(eid)
         .and_then(|tag| tag.get("Tame"))
         .and_then(data_nbt_f64)
@@ -26884,7 +26882,7 @@ mod p6c_hopper_parity_tests {
                 &mut *unified_block_entities().lock_unpoison(),
             ),
             drops: std::mem::take(&mut *drops().lock_unpoison()),
-            forced: std::mem::take(&mut *forceloaded().lock_unpoison()),
+            forced: std::mem::take(&mut *forceloaded()),
             backoff: std::mem::take(&mut *backoff().lock_unpoison()),
             marks,
             sleep: std::mem::take(&mut *hopper_sleep().lock_unpoison()),
@@ -26908,7 +26906,7 @@ mod p6c_hopper_parity_tests {
         }
         *unified_block_entities().lock_unpoison() = saved.unified;
         *drops().lock_unpoison() = saved.drops;
-        *forceloaded().lock_unpoison() = saved.forced;
+        *forceloaded() = saved.forced;
         *backoff().lock_unpoison() = saved.backoff;
         *hopper_sleep().lock_unpoison() = saved.sleep;
         TICK.store(saved.tick, Ordering::Relaxed);
@@ -28243,7 +28241,7 @@ mod bot_hopper_tests {
                 &mut *unified_block_entities().lock_unpoison(),
             ),
             drops: std::mem::take(&mut *drops().lock_unpoison()),
-            forced: std::mem::take(&mut *forceloaded().lock_unpoison()),
+            forced: std::mem::take(&mut *forceloaded()),
             backoff: std::mem::take(&mut *backoff().lock_unpoison()),
             marks,
             sleep: std::mem::take(&mut *hopper_sleep().lock_unpoison()),
@@ -28276,7 +28274,7 @@ mod bot_hopper_tests {
         *hoppers() = saved.hoppers;
         *unified_block_entities().lock_unpoison() = saved.unified;
         *drops().lock_unpoison() = saved.drops;
-        *forceloaded().lock_unpoison() = saved.forced;
+        *forceloaded() = saved.forced;
         *backoff().lock_unpoison() = saved.backoff;
         *hopper_marks() = saved.marks;
         *hopper_sleep().lock_unpoison() = saved.sleep;

@@ -422,21 +422,18 @@ fn local_level_events_never_set_the_global_flag() {
         (x as f64 + 1.5, y as f64, z as f64 + 0.5, 0.0, 0.0, true);
     let _registered = ClientRegistration::add(&me);
     let previous_rule = command_gamerules()
-        .lock_unpoison()
         .insert("globalSoundEvents", 1);
     sync_world_event(DimId::Overworld, x, y, z, 1023, 0);
     sync_local_world_event(DimId::Overworld, x, y, z, 2001, 7, -1);
     // The rule off: both events ride the local ring.
     command_gamerules()
-        .lock_unpoison()
         .insert("globalSoundEvents", 0);
     sync_world_event(DimId::Overworld, x, y, z, 1023, 0);
     sync_local_world_event(DimId::Overworld, x, y, z, 2001, 7, -1);
     // Restore the rule before any assertion can unwind: a failing test must
     // not leave the gamerule switched for the tests that follow it.
     {
-        let mut rules = command_gamerules()
-            .lock_unpoison();
+        let mut rules = command_gamerules();
         let _ = match previous_rule {
             Some(value) => rules.insert("globalSoundEvents", value),
             None => rules.remove("globalSoundEvents"),

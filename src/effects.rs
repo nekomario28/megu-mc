@@ -2325,7 +2325,7 @@ let mob = new_live_mob(
 // A dedicated entity id: the Absorption start edge is recorded per
         // client, so this test must not share one with another test.
         let (client, _receiver) = crate::effect_tests::client_pair_with_eid(5105);
-        equip_attrs().lock_unpoison().remove(&client.name);
+        equip_attrs().remove(&client.name);
         set_effect_max_health_bonus(&client.name, 0.0);
         *client.absorb.lock_unpoison() = 0.0;
         let base = max_hp_of(&client.name);
@@ -2604,20 +2604,17 @@ let mob = new_live_mob(
         }
         let marked = || {
             crate::adv_prog()
-                .lock_unpoison()
                 .get(&pname)
                 .and_then(|rows| rows.get(id))
                 .is_some_and(|criteria| criteria.contains("effect"))
         };
         let clear = || {
             if let Some(rows) = crate::adv_prog()
-                .lock_unpoison()
                 .get_mut(&pname)
             {
                 rows.remove(id);
             }
             if let Some(done) = crate::adv_done()
-                .lock_unpoison()
                 .get_mut(&pname)
             {
                 done.remove(id);

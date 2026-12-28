@@ -309,7 +309,6 @@ pub(crate) fn zombie_break_door_roll(draw: f64, special_multiplier: f32) -> bool
 
 fn can_break_doors_override(eid: i32) -> Option<bool> {
     data_entity_extras()
-        .lock_unpoison()
         .get_entity(eid)
         .and_then(|tag| tag.get("CanBreakDoors"))
         .and_then(data_nbt_f64)
@@ -326,7 +325,7 @@ pub(crate) fn record_spawn_can_break_doors(mob: &Mob, tag: &ExecTag) {
         .get("CanBreakDoors")
         .and_then(data_nbt_f64)
         .is_some_and(|value| value != 0.0);
-    let mut extras = data_entity_extras().lock_unpoison();
+    let mut extras = data_entity_extras();
     let entry = extras
         .entry_entity_or_insert_with(mob.eid, || ExecTag::Compound(Default::default()));
     if let ExecTag::Compound(fields) = entry {

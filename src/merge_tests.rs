@@ -6,11 +6,11 @@ use super::*;
 fn merge_outcome(items: Vec<Drop>) -> Vec<(i32, i64, u8)> {
     let _world_guard = world_guard();
     let old_drops = std::mem::take(&mut *drops().lock_unpoison());
-    let old_forced = std::mem::take(&mut *forceloaded().lock_unpoison());
+    let old_forced = std::mem::take(&mut *forceloaded());
     let old_tick = TICK.swap(1, Ordering::Relaxed);
     let old_index = TICK_IDX.swap(0, Ordering::Relaxed);
     let (old_hot, old_warm) = test_region();
-    forceloaded().lock_unpoison().insert((0, 0));
+    forceloaded().insert((0, 0));
     *drops().lock_unpoison() = items;
     DROPS_MERGE_DIRTY.store(true, Ordering::Release);
     // One tick isolates the merge. More ticks would advance ages and merge again,
@@ -23,7 +23,7 @@ fn merge_outcome(items: Vec<Drop>) -> Vec<(i32, i64, u8)> {
         .collect();
     *drops().lock_unpoison() = old_drops;
     DROPS_MERGE_DIRTY.store(true, Ordering::Release);
-    *forceloaded().lock_unpoison() = old_forced;
+    *forceloaded() = old_forced;
     TICK.store(old_tick, Ordering::Relaxed);
     TICK_IDX.store(old_index, Ordering::Relaxed);
     set_test_region(old_hot, old_warm);

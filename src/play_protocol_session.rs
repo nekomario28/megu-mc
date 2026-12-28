@@ -1292,7 +1292,7 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
         }
     }
     {
-        let board = scoreboard().lock_unpoison();
+        let board = scoreboard();
         for (pkt_id, pkt_body) in encode_join_scoreboard_and_teams_packets(&player_uuid, &board) {
             let _ = send_packet(&mut s, pkt_id, pkt_body);
         }
@@ -1344,7 +1344,7 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
     // initialize-border packet leads, then set_time, spawn position and the
     // weather game events — in that order.
     {
-        let border = world_border().lock_unpoison();
+        let border = world_border();
         let now = border_now_ms();
         let mut snapshot = *border;
         snapshot.finish_lerp(now);
@@ -1487,10 +1487,11 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
     // advancements `AdvancementVisibilityEvaluator` marks visible (plus any
     // `minecraft:tick` join unlocks) are added.
     {
-        let mut tracker = player_advancements()
-            .lock_unpoison();
-        restore_player_advancements(&mut tracker, &name);
-        let (id, body) = tracker.join_advancement_packet_live(&name, advancement_time_ms());
+        let mut adv_state = lock_advancement_progress();
+        restore_player_advancements(&mut adv_state, &name);
+        let (id, body) = adv_state
+            .tracker
+            .join_advancement_packet_live(&name, advancement_time_ms());
         let _ = send_packet(&mut s, id, body);
     }
     let mut hp = Vec::new();
@@ -1827,7 +1828,7 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
         }
         // Match bossbar command lock order so a joining member receives one Add.
         let bar_packets: Vec<Vec<u8>> = {
-            let bars = bossbars().lock_unpoison();
+            let bars = bossbars();
             bars.iter()
                 .filter(|(_, bar)| bar.shown_to(&me))
                 .map(|(id, bar)| bossbar_pkt(id, 0, Some(bar)))

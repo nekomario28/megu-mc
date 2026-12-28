@@ -585,8 +585,7 @@ fn live_check_progression_barrier(
 /// into before checking the barrier engine.
 #[cfg(feature = "mod-suite")]
 fn live_player_advancement_set(player: &str) -> BTreeSet<String> {
-    let tracker = player_advancements()
-        .lock_unpoison();
+    let tracker = player_advancements();
     tracker
         .definitions
         .iter()

@@ -62,12 +62,12 @@ fn help_reports_specific_usage_and_alias_is_read_only() {
 #[test]
 fn forceload_can_query_negative_chunk_and_remove_all() {
     let _world = world_guard();
-    let previous = std::mem::take(&mut *forceloaded().lock_unpoison());
+    let previous = std::mem::take(&mut *forceloaded());
     let ctx = command_context(None);
     let added = run_command_ctx(&ctx, "/forceload add -1 -1", &mut None);
     let queried = run_command_ctx(&ctx, "/forceload query -1 -1", &mut None);
     let removed = run_command_ctx(&ctx, "/forceload remove all", &mut None);
-    *forceloaded().lock_unpoison() = previous;
+    *forceloaded() = previous;
     assert!(added.contains("1 chunks"), "{added}");
     assert!(queried.contains("Chunk [-1, -1]") && queried.contains("force loading"), "{queried}");
     assert!(removed.contains("Removed 1"), "{removed}");
@@ -121,20 +121,20 @@ fn entity_selectors_include_live_non_players_and_select_nearest_or_random() {
     let mob_eid = mobs().lock_unpoison().last().unwrap().eid;
 
     {
-        let mut board = scoreboard().lock_unpoison();
+        let mut board = scoreboard();
         apply_scoreboard_command(&mut board, &["objectives", "add", "selector_test", "dummy"]).unwrap();
         board.set("selector-test", "selector_test", 7).unwrap();
     }
     let player_filter = resolve_selector("@a[name=selector-test,gamemode=creative,level=0,scores={selector_test=7}]", None);
-    scoreboard().lock_unpoison().remove_objective("selector_test");
+    scoreboard().remove_objective("selector_test");
     let all_entities = resolve_selector("@e", None);
     let all_players = resolve_selector("@a", None);
     let nearest_item = resolve_selector("@n[type=item]", None);
     let random_item = resolve_selector("@r[type=item]", None);
     let filtered = resolve_selector(r#"@e[type=item,nbt={Item:{id:"minecraft:stone"}},distance=..2,sort=nearest,limit=1]"#, None);
-    tags().lock_unpoison().entry_or_default("d:4246").insert("marked".into());
+    tags().entry_or_default("d:4246").insert("marked".into());
     let tagged = resolve_selector("@e[type=item,tag=marked,sort=furthest,limit=1]", None);
-    tags().lock_unpoison().remove("d:4246");
+    tags().remove("d:4246");
 
     clients().lock_unpoison().retain(|c| c.eid != player_eid);
     drops().lock_unpoison().retain(|d| d.eid != 4245 && d.eid != 4246);
@@ -226,7 +226,7 @@ fn tag_list_reports_every_matched_target() {
         .lock_unpoison()
         .retain(|c| c.eid != ea && c.eid != eb);
     {
-        let mut tm = tags().lock_unpoison();
+        let mut tm = tags();
         for st in tm.values_mut() {
             st.remove("repo_test_tag");
         }
@@ -549,7 +549,7 @@ fn datapack_reload_replaces_caches_and_replays_the_load_hook() {
     };
     enabled(true);
     adv_event("FirstPlayer", "tick", None);
-    assert!(adv_done().lock_unpoison()["FirstPlayer"].contains("test:first"));
+    assert!(adv_done()["FirstPlayer"].contains("test:first"));
 
     assert_eq!(run("/datapack disable absent"), "Unknown datapack 'absent'");
     assert_eq!(content_revision(), revision + 1);
@@ -558,7 +558,7 @@ fn datapack_reload_replaces_caches_and_replays_the_load_hook() {
     assert_eq!(run("/reload"), "Reloading! (1 pack(s))");
     enabled(false);
     adv_event("SecondPlayer", "tick", None);
-    assert!(!adv_done().lock_unpoison().contains_key("SecondPlayer"));
+    assert!(!adv_done().contains_key("SecondPlayer"));
     WORLD_TIME.store(90, Ordering::Relaxed);
 
     assert!(run("/datapack enable test.zip").starts_with("Enabled datapack"));
@@ -566,7 +566,7 @@ fn datapack_reload_replaces_caches_and_replays_the_load_hook() {
     enabled(true);
     assert_eq!(WORLD_TIME.load(Ordering::Relaxed), 73);
     adv_event("SecondPlayer", "tick", None);
-    assert!(adv_done().lock_unpoison()["SecondPlayer"].contains("test:first"));
+    assert!(adv_done()["SecondPlayer"].contains("test:first"));
 }
 
 #[test]
@@ -1003,7 +1003,6 @@ fn spreadplayers_places_players_and_mobs_deterministically() {
     // Tag the fixture mob so the selector cannot pick up mobs left behind by
     // earlier tests in this process.
     tags()
-        .lock_unpoison()
         .entry_entity_or_default(mob_eid)
         .insert("spread_fixture".into());
 
@@ -1040,7 +1039,7 @@ fn spreadplayers_places_players_and_mobs_deterministically() {
 
     clients().lock_unpoison().retain(|c| c.eid != 8311 && c.eid != 8312);
     remove_live_mob(mob_eid);
-    tags().lock_unpoison().remove(&format!("e:{mob_eid}"));
+    tags().remove(&format!("e:{mob_eid}"));
 
     assert!(first.starts_with("Spread 3 entities"), "{first}");
     assert_eq!(first, second);
@@ -1396,7 +1395,7 @@ fn live_commands_dispatch_ban_whitelist_team_tick_locate_random_and_recipe() {
 
     // Restore every shared registry the test mutated.
     run("/tick unfreeze");
-    teams().lock_unpoison().remove("wl_team").ok();
+    teams().remove("wl_team").ok();
     whitelist_registry().lock_unpoison().enabled = false;
     recipe_ids().lock_unpoison().remove("fixture:stone");
     recipe_books().lock_unpoison().clear();

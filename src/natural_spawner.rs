@@ -2062,7 +2062,7 @@ fn spawn_nightly_hostile_scratch_bounded(
             .wrapping_add(tick.wrapping_mul(0x9E37_79B9_7F4A_7C15)),
     );
     let (min_x, min_z, max_x, max_z) =
-        world_border().lock_unpoison().bounds(border_now_ms());
+        world_border().bounds(border_now_ms());
     let (sx, sy, sz, _) = *WORLD_SPAWN.lock_unpoison();
     let spawn_point_sq = |x: f64, y: f64, z: f64| {
         (sx.floor() + 0.5 - x).powi(2)
@@ -2360,7 +2360,7 @@ fn spawn_natural_category_scratch_bounded(
             .wrapping_add(u64::from(category.index() as u32) << 32),
     );
     let (min_x, min_z, max_x, max_z) =
-        world_border().lock_unpoison().bounds(border_now_ms());
+        world_border().bounds(border_now_ms());
     let (sx, sy, sz, _) = *WORLD_SPAWN.lock_unpoison();
     let spawn_point_sq = |x: f64, y: f64, z: f64| {
         (sx.floor() + 0.5 - x).powi(2)
@@ -6013,7 +6013,7 @@ fn spawn_nether_natural_dim_scratch(tick: u64, dim: DimId, scratch: &mut SpawnTi
     });
     static RULES: OnceLock<NetherSpawnRules> = OnceLock::new();
     let rules = RULES.get_or_init(NetherSpawnRules::vanilla);
-    let (min_x, min_z, max_x, max_z) = world_border().lock_unpoison().bounds(border_now_ms());
+    let (min_x, min_z, max_x, max_z) = world_border().bounds(border_now_ms());
     // DerivedLevelData uses the same shared spawn position in the Nether. The
     // guard is scoped to this read so the spawn attempt below never holds the
     // spawn point while it locks the mob registry.
