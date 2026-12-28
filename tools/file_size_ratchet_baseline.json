@@ -72,7 +72,7 @@
     "server-files/src/server_tui.rs": 4419,
     "src/aeronautics_and_dim_bridge.rs": 5154,
     "src/anticheat.rs": 3628,
-    "src/anvil_io.rs": 11533,
+    "src/anvil_io.rs": 11412,
     "src/chest_loot.rs": 4929,
     "src/chest_loot_tests.rs": 2780,
     "src/combat_and_health.rs": 17758,

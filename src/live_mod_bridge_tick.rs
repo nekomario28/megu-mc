@@ -142,8 +142,10 @@ fn live_mod_appleskin_sync(client: &Client) {
         if !suite.active {
             return;
         }
-        let exhaustion = client.hunger.lock_unpoison().walk_acc as f32;
-        let saturation = client.hunger.lock_unpoison().sat;
+        let (exhaustion, saturation) = {
+            let v = client.vitals.lock_unpoison();
+            (v.hunger.walk_acc as f32, v.hunger.sat)
+        };
         let tracker = suite
             .appleskin
             .entry(client.eid)

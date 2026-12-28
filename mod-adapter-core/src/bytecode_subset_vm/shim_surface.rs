@@ -687,220 +687,6 @@ pub(super) fn loader_surface_search_paths() -> Vec<std::path::PathBuf> {
 }
 
 /// Minimal JSON reader for the surface files.
-///
-/// The crate has no `serde` dependency (path-local only), and the surface
-/// schema is a two-level object of string arrays, so a bounded recursive
-/// descent parser is the smallest exact reader. Errors are strings because a
-/// malformed surface is an operator error, not a VM failure.
-pub(super) mod shim_json {
-    use std::collections::BTreeMap;
-
-    /// One JSON value.
-    #[derive(Clone, Debug, PartialEq)]
-    pub enum Json {
-        /// `null`.
-        Null,
-        /// `true` / `false`.
-        Bool(bool),
-        /// A number (only object keys and string arrays matter here).
-        Number(f64),
-        /// A string, with escapes already resolved.
-        String(String),
-        /// An array.
-        Array(Vec<Json>),
-        /// An object, key-sorted so parsing is deterministic.
-        Object(BTreeMap<String, Json>),
-    }
-
-    impl Json {
-        /// The value as an object.
-        pub fn as_object(&self) -> Option<&BTreeMap<String, Json>> {
-            match self {
-                Self::Object(map) => Some(map),
-                _ => None,
-            }
-        }
-
-        /// The value as an array.
-        pub fn as_array(&self) -> Option<&[Json]> {
-            match self {
-                Self::Array(items) => Some(items),
-                _ => None,
-            }
-        }
-
-        /// The value as a string.
-        pub fn as_str(&self) -> Option<&str> {
-            match self {
-                Self::String(text) => Some(text),
-                _ => None,
-            }
-        }
-    }
-
-    /// Parse one complete JSON document.
-    pub fn parse(text: &str) -> Result<Json, String> {
-        let bytes = text.as_bytes();
-        let mut pos = 0usize;
-        let value = parse_value(bytes, &mut pos)?;
-        skip_ws(bytes, &mut pos);
-        if pos != bytes.len() {
-            return Err(format!("trailing bytes at {pos}"));
-        }
-        Ok(value)
-    }
-
-    fn skip_ws(bytes: &[u8], pos: &mut usize) {
-        while *pos < bytes.len() && matches!(bytes[*pos], b' ' | b'\t' | b'\n' | b'\r') {
-            *pos += 1;
-        }
-    }
-
-    fn parse_value(bytes: &[u8], pos: &mut usize) -> Result<Json, String> {
-        skip_ws(bytes, pos);
-        let Some(byte) = bytes.get(*pos).copied() else {
-            return Err("unexpected end of input".to_string());
-        };
-        match byte {
-            b'{' => parse_object(bytes, pos),
-            b'[' => parse_array(bytes, pos),
-            b'"' => Ok(Json::String(parse_string(bytes, pos)?)),
-            b't' => {
-                expect_literal(bytes, pos, "true")?;
-                Ok(Json::Bool(true))
-            }
-            b'f' => {
-                expect_literal(bytes, pos, "false")?;
-                Ok(Json::Bool(false))
-            }
-            b'n' => {
-                expect_literal(bytes, pos, "null")?;
-                Ok(Json::Null)
-            }
-            b'-' | b'0'..=b'9' => parse_number(bytes, pos),
-            other => Err(format!("unexpected byte 0x{other:02x} at {pos}")),
-        }
-    }
-
-    fn expect_literal(bytes: &[u8], pos: &mut usize, literal: &str) -> Result<(), String> {
-        if bytes[*pos..].starts_with(literal.as_bytes()) {
-            *pos += literal.len();
-            Ok(())
-        } else {
-            Err(format!("expected {literal} at {pos}"))
-        }
-    }
-
-    fn parse_object(bytes: &[u8], pos: &mut usize) -> Result<Json, String> {
-        *pos += 1; // '{'
-        let mut map = BTreeMap::new();
-        skip_ws(bytes, pos);
-        if bytes.get(*pos) == Some(&b'}') {
-            *pos += 1;
-            return Ok(Json::Object(map));
-        }
-        loop {
-            skip_ws(bytes, pos);
-            let key = parse_string(bytes, pos)?;
-            skip_ws(bytes, pos);
-            if bytes.get(*pos) != Some(&b':') {
-                return Err(format!("expected ':' at {pos}"));
-            }
-            *pos += 1;
-            let value = parse_value(bytes, pos)?;
-            map.insert(key, value);
-            skip_ws(bytes, pos);
-            match bytes.get(*pos) {
-                Some(b',') => {
-                    *pos += 1;
-                }
-                Some(b'}') => {
-                    *pos += 1;
-                    return Ok(Json::Object(map));
-                }
-                _ => return Err(format!("expected ',' or '}}' at {pos}")),
-            }
-        }
-    }
-
-    fn parse_array(bytes: &[u8], pos: &mut usize) -> Result<Json, String> {
-        *pos += 1; // '['
-        let mut items = Vec::new();
-        skip_ws(bytes, pos);
-        if bytes.get(*pos) == Some(&b']') {
-            *pos += 1;
-            return Ok(Json::Array(items));
-        }
-        loop {
-            items.push(parse_value(bytes, pos)?);
-            skip_ws(bytes, pos);
-            match bytes.get(*pos) {
-                Some(b',') => {
-                    *pos += 1;
-                }
-                Some(b']') => {
-                    *pos += 1;
-                    return Ok(Json::Array(items));
-                }
-                _ => return Err(format!("expected ',' or ']' at {pos}")),
-            }
-        }
-    }
-
-    fn parse_string(bytes: &[u8], pos: &mut usize) -> Result<String, String> {
-        if bytes.get(*pos) != Some(&b'"') {
-            return Err(format!("expected string at {pos}"));
-        }
-        *pos += 1;
-        let mut out = String::new();
-        loop {
-            let byte = *bytes.get(*pos).ok_or("unterminated string")?;
-            *pos += 1;
-            match byte {
-                b'"' => return Ok(out),
-                b'\\' => {
-                    let escape = *bytes.get(*pos).ok_or("unterminated escape")?;
-                    *pos += 1;
-                    match escape {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{8}'),
-                        b'f' => out.push('\u{c}'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' => {
-                            let hex = bytes
-                                .get(*pos..*pos + 4)
-                                .ok_or("truncated \\u escape")?;
-                            let text = std::str::from_utf8(hex).map_err(|e| e.to_string())?;
-                            let code = u32::from_str_radix(text, 16).map_err(|e| e.to_string())?;
-                            *pos += 4;
-                            out.push(char::from_u32(code).unwrap_or('\u{fffd}'));
-                        }
-                        other => return Err(format!("unknown escape \\{}", other as char)),
-                    }
-                }
-                other => out.push(other as char),
-            }
-        }
-    }
-
-    fn parse_number(bytes: &[u8], pos: &mut usize) -> Result<Json, String> {
-        let start = *pos;
-        while *pos < bytes.len()
-            && matches!(bytes[*pos], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
-        {
-            *pos += 1;
-        }
-        let text = std::str::from_utf8(&bytes[start..*pos]).map_err(|e| e.to_string())?;
-        text.parse::<f64>()
-            .map(Json::Number)
-            .map_err(|e| format!("bad number {text}: {e}"))
-    }
-}
-
 /// Optional local generated surface overlays produced from the user's own
 /// Vanilla 1.21.1 JAR + Mojang mappings (`tools/gen_shim_surface.py`).
 /// Missing optional overlays are silently skipped (no-data CI has no vanilla
@@ -956,19 +742,20 @@ pub(super) fn optional_overlay_search_paths() -> Vec<std::path::PathBuf> {
 
 /// Parse one surface document into `surface`.
 pub(super) fn absorb_surface_json(surface: &mut ShimSurface, text: &str) -> Result<(), String> {
-    let root = shim_json::parse(text)?;
-    let Some(root) = root.as_object() else {
+    use megu_core::json::{JsonValue, parse_json};
+    let root = parse_json(text).map_err(|e| e.to_string())?;
+    if root.as_object().is_none() {
         return Err("surface root is not an object".to_string());
-    };
+    }
     // `classes` is the NeoForge shape; the Fabric probe additionally splits
     // the same facts into `runtime.named` / `runtime.intermediary`.
-    let mut pools: Vec<&shim_json::Json> = Vec::new();
-    if let Some(classes) = root.get("classes") {
+    let mut pools: Vec<&JsonValue> = Vec::new();
+    if let Some(classes) = root.get_last("classes") {
         pools.push(classes);
     }
-    if let Some(runtime) = root.get("runtime") {
+    if let Some(runtime) = root.get_last("runtime") {
         if let Some(runtime) = runtime.as_object() {
-            for pool in runtime.values() {
+            for (_, pool) in runtime {
                 pools.push(pool);
             }
         }
@@ -978,10 +765,10 @@ pub(super) fn absorb_surface_json(surface: &mut ShimSurface, text: &str) -> Resu
             return Err("surface class map is not an object".to_string());
         };
         for (class, spec) in pool {
-            let Some(spec) = spec.as_object() else {
+            if spec.as_object().is_none() {
                 return Err(format!("class {class} is not an object"));
-            };
-            let backing = match spec.get("backing") {
+            }
+            let backing = match spec.get_last("backing") {
                 Some(val) => {
                     let Some(raw) = val.as_str() else {
                         return Err(format!("class {class} backing is not a string"));
@@ -990,8 +777,8 @@ pub(super) fn absorb_surface_json(surface: &mut ShimSurface, text: &str) -> Resu
                 }
                 None => ShimBacking::BackedCore,
             };
-            let super_class = match spec.get("super") {
-                Some(shim_json::Json::Null) | None => None,
+            let super_class = match spec.get_last("super") {
+                Some(JsonValue::Null) | None => None,
                 Some(val) => {
                     let Some(raw) = val.as_str() else {
                         return Err(format!("class {class} super is not a string"));
@@ -1004,7 +791,7 @@ pub(super) fn absorb_surface_json(surface: &mut ShimSurface, text: &str) -> Resu
                 }
             };
             let mut interfaces = Vec::new();
-            if let Some(items) = spec.get("interfaces") {
+            if let Some(items) = spec.get_last("interfaces") {
                 let Some(items) = items.as_array() else {
                     return Err(format!("class {class} interfaces is not an array"));
                 };
@@ -1043,7 +830,7 @@ pub(super) fn absorb_surface_json(surface: &mut ShimSurface, text: &str) -> Resu
                 continue;
             }
             for key in ["methods", "fields", "at_fields"] {
-                let Some(items) = spec.get(key) else {
+                let Some(items) = spec.get_last(key) else {
                     continue;
                 };
                 let Some(items) = items.as_array() else {

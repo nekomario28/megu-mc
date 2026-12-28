@@ -2096,8 +2096,7 @@ fn live_mine_cut_all_plan(
     };
     let held = {
         let held_slot = me.held.get();
-        me.inv
-            .lock_unpoison()
+        me.inv_guard()
             .get(&held_player_menu_slot(held_slot))
             .cloned()
             .unwrap_or((0, 0, Vec::new()))

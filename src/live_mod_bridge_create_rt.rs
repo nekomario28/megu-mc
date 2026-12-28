@@ -933,7 +933,7 @@ fn live_create_block_place(
     if matches!(c.gm.get(), 2 | 3) {
         return true;
     }
-    let yaw = c.pos.lock_unpoison().3;
+    let yaw = c.transform.lock_unpoison().pos.3;
     let look = placement_look(yaw);
     let Some(st) = live_create_with(|rt| {
         let registry = rt.factory.registry();
@@ -1003,8 +1003,7 @@ fn live_create_wrench_use(
         return false;
     }
     let item = me
-        .inv
-        .lock_unpoison()
+        .inv_guard()
         .get(&(36 + held_slot))
         .map(|s| s.0)
         .unwrap_or(0);
@@ -1073,8 +1072,7 @@ fn live_create_interact_block(
         return false;
     }
     let held_item = me
-        .inv
-        .lock_unpoison()
+        .inv_guard()
         .get(&(36 + held_slot))
         .map(|s| s.0)
         .unwrap_or(0);
@@ -1110,7 +1108,7 @@ fn live_create_interact_block(
                 .ok()?
                 .map(i64::from)?
         };
-        let mut inv = me.inv.lock_unpoison();
+        let mut inv = me.inv_guard();
         let selected = me.held.get();
         let creative = me.gm.get() == 1;
         let before = inv.clone();

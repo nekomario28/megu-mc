@@ -611,26 +611,26 @@ fn live_mob(entity_handle: i32) -> Option<std::sync::Arc<crate::Mob>> {
 /// Current health of a live mob or player, `None` when the id names neither.
 fn live_entity_health(entity_handle: i32) -> Option<f32> {
     if let Some(mob) = live_mob(entity_handle) {
-        return Some(*crate::lk(&mob.hp));
+        return Some(*mob.hp.lock_unpoison());
     }
     crate::client_snapshot()
         .into_iter()
         .find(|client| client.eid == entity_handle)
-        .map(|client| *crate::lk(&client.hp))
+        .map(|client| client.vitals.lock_unpoison().hp)
 }
 
 /// Write a live entity's health. `false` when the id names neither a mob nor a
 /// player.
 fn set_live_entity_health(entity_handle: i32, health: f32) -> bool {
     if let Some(mob) = live_mob(entity_handle) {
-        *crate::lk(&mob.hp) = health;
+        *mob.hp.lock_unpoison() = health;
         return true;
     }
     if let Some(client) = crate::client_snapshot()
         .into_iter()
         .find(|client| client.eid == entity_handle)
     {
-        *crate::lk(&client.hp) = health;
+        client.vitals.lock_unpoison().hp = health;
         return true;
     }
     false
@@ -658,7 +658,7 @@ fn hurt_live_entity(entity_handle: i32, amount: f32) -> HitOutcome {
     if !amount.is_finite() || amount <= 0.0 {
         return HitOutcome::Refused;
     }
-    if *crate::lk(&mob.hp) <= 0.0 {
+    if *mob.hp.lock_unpoison() <= 0.0 {
         return HitOutcome::Refused;
     }
     let Some(accepted) = crate::mob_melee_hurt_gate(&mob, amount) else {
@@ -666,7 +666,7 @@ fn hurt_live_entity(entity_handle: i32, amount: f32) -> HitOutcome {
     };
     let damage = crate::mob_melee_mitigate(&mob, accepted, 0);
     let health = {
-        let mut hp = crate::lk(&mob.hp);
+        let mut hp = mob.hp.lock_unpoison();
         *hp -= damage;
         *hp
     };
@@ -678,8 +678,8 @@ fn hurt_live_entity(entity_handle: i32, amount: f32) -> HitOutcome {
     if health > 0.0 {
         return HitOutcome::Applied;
     }
-    let (x, y, z, ..) = *crate::lk(&mob.pos);
-    let burning = *crate::lk(&mob.fire_ticks) > 0;
+    let (x, y, z, ..) = *mob.pos.lock_unpoison();
+    let burning = mob.fire_ticks.load(std::sync::atomic::Ordering::Relaxed) > 0;
     crate::mob_env_die(eid, mob.etype, x, y, z, burning);
     HitOutcome::Applied
 }
@@ -1267,14 +1267,14 @@ impl WideSubsetVmHost for LiveVmHostBridge<'_> {
                     .resolve_entity_eid(handle)
                     .ok_or_else(|| VmError::HostError("no live entity for pos".into()))?;
                 let coords = if let Some(mob) = live_mob(eid) {
-                    let (x, y, z, ..) = *crate::lk(&mob.pos);
+                    let (x, y, z, ..) = *mob.pos.lock_unpoison();
                     Some((x, y, z))
                 } else {
                     crate::client_snapshot()
                         .into_iter()
                         .find(|c| c.eid == eid)
                         .map(|c| {
-                            let (x, y, z, ..) = *crate::lk(&c.pos);
+                            let (x, y, z, ..) = c.transform.lock_unpoison().pos;
                             (x, y, z)
                         })
                 };

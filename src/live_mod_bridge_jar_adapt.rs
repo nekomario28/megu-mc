@@ -1,214 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
 #[cfg(feature = "mod-suite")]
-fn live_zip_field<const N: usize>(jar: &[u8], offset: usize) -> Option<[u8; N]> {
-    jar.get(offset..offset.checked_add(N)?)?.try_into().ok()
-}
-
-#[cfg(feature = "mod-suite")]
-fn live_zip_directory(jar: &[u8]) -> Result<(usize, usize, usize), &'static str> {
-    let u16_at = |p| live_zip_field(jar, p).map(u16::from_le_bytes);
-    let u32_at = |p| live_zip_field(jar, p).map(u32::from_le_bytes);
-    if jar.len() < 22 {
-        return Err("truncated zip footer");
-    }
-    let eocd = (jar.len().saturating_sub(65_557)..=jar.len() - 22)
-        .rev()
-        .find(|&p| {
-            u32_at(p) == Some(0x0605_4b50)
-                && u16_at(p + 20).is_some_and(|len| p + 22 + usize::from(len) == jar.len())
-        })
-        .ok_or("missing zip central directory")?;
-    if u16_at(eocd + 4) != Some(0) || u16_at(eocd + 6) != Some(0) {
-        return Err("multi-disk zip unsupported");
-    }
-    let count = usize::from(u16_at(eocd + 10).ok_or("zip entry count")?);
-    if count != usize::from(u16_at(eocd + 8).ok_or("zip disk entry count")?) || count > 65_000 {
-        return Err("zip entry count mismatch");
-    }
-    let directory = usize::try_from(u32_at(eocd + 16).ok_or("zip directory offset")?)
-        .map_err(|_| "zip offset overflow")?;
-    let directory_len = usize::try_from(u32_at(eocd + 12).ok_or("zip directory size")?)
-        .map_err(|_| "zip length overflow")?;
-    if directory
-        .checked_add(directory_len)
-        .is_none_or(|end| end > eocd)
-    {
-        return Err("zip directory truncated");
-    }
-    Ok((directory, directory + directory_len, count))
-}
-
-#[cfg(feature = "mod-suite")]
-struct LiveZipMember<'a> {
-    name: &'a [u8],
-    flags: u16,
-    method: u16,
-    crc: u32,
-    compressed: usize,
-    expanded: usize,
-    local: usize,
-}
-
-#[cfg(feature = "mod-suite")]
-#[derive(Clone, Copy)]
-enum LiveZipKind {
-    Loot,
-    Class,
-}
-
-#[cfg(feature = "mod-suite")]
-impl LiveZipKind {
-    fn error(self, loot: &'static str, class: &'static str) -> &'static str {
-        match self {
-            Self::Loot => loot,
-            Self::Class => class,
-        }
-    }
-}
-
-#[cfg(feature = "mod-suite")]
-impl<'a> LiveZipMember<'a> {
-    fn read(
-        jar: &'a [u8],
-        cursor: &mut usize,
-        end: usize,
-        kind: LiveZipKind,
-    ) -> Result<Self, &'static str> {
-        let u16_at = |p| live_zip_field(jar, p).map(u16::from_le_bytes);
-        let u32_at = |p| live_zip_field(jar, p).map(u32::from_le_bytes);
-        let p = *cursor;
-        if u32_at(p) != Some(0x0201_4b50) {
-            return Err("invalid zip central member");
-        }
-        let flags = u16_at(p + 8).ok_or("zip flags")?;
-        let method = u16_at(p + 10).ok_or("zip method")?;
-        let crc = match kind {
-            LiveZipKind::Class => u32_at(p + 16).ok_or("zip crc")?,
-            LiveZipKind::Loot => 0,
-        };
-        let compressed = usize::try_from(u32_at(p + 20).ok_or("zip compressed size")?)
-            .map_err(|_| "zip compressed length overflow")?;
-        let expanded = usize::try_from(u32_at(p + 24).ok_or("zip expanded size")?)
-            .map_err(|_| "zip expanded length overflow")?;
-        let name_len = usize::from(u16_at(p + 28).ok_or("zip name size")?);
-        let extra_len = usize::from(u16_at(p + 30).ok_or("zip extra size")?);
-        let comment_len = usize::from(u16_at(p + 32).ok_or("zip comment size")?);
-        let local = usize::try_from(u32_at(p + 42).ok_or("zip local offset")?)
-            .map_err(|_| "zip local offset overflow")?;
-        let name_start = p.checked_add(46).ok_or("zip header overflow")?;
-        let name_end = name_start
-            .checked_add(name_len)
-            .ok_or("zip name overflow")?;
-        let name = jar.get(name_start..name_end).ok_or("zip name truncated")?;
-        *cursor = name_end
-            .checked_add(extra_len)
-            .and_then(|p| p.checked_add(comment_len))
-            .ok_or("zip member overflow")?;
-        if *cursor > end {
-            return Err("zip central member truncated");
-        }
-        Ok(Self {
-            name,
-            flags,
-            method,
-            crc,
-            compressed,
-            expanded,
-            local,
-        })
-    }
-
-    fn check_bounds(
-        &self,
-        count: usize,
-        max_members: usize,
-        max_member_bytes: usize,
-        kind: LiveZipKind,
-    ) -> Result<(), &'static str> {
-        if count >= max_members || self.expanded > max_member_bytes {
-            return Err(kind.error(
-                "loot member count or size bound exceeded",
-                "class count or size bound exceeded",
-            ));
-        }
-        if self.flags & 1 != 0 || (self.method != 0 && self.method != 8) {
-            return Err(kind.error(
-                "encrypted or unsupported compressed loot member",
-                "encrypted or unsupported compressed class",
-            ));
-        }
-        Ok(())
-    }
-
-    fn decode(
-        &self,
-        jar: &[u8],
-        name: &str,
-        max_member_bytes: usize,
-        kind: LiveZipKind,
-    ) -> Result<Vec<u8>, &'static str> {
-        use std::io::Read;
-
-        if name.starts_with('/') || name.split('/').any(|segment| segment == "..") {
-            return Err(kind.error("unsafe loot member name", "unsafe class member name"));
-        }
-        let local = self.local;
-        if live_zip_field(jar, local).map(u32::from_le_bytes) != Some(0x0403_4b50) {
-            return Err(kind.error("invalid local loot header", "invalid local class header"));
-        }
-        let u16_at = |p| live_zip_field(jar, p).map(u16::from_le_bytes);
-        let start = local
-            .checked_add(30)
-            .and_then(|p| p.checked_add(usize::from(u16_at(local + 26)?)))
-            .and_then(|p| p.checked_add(usize::from(u16_at(local + 28)?)))
-            .ok_or(kind.error(
-                "loot payload offset overflow",
-                "class payload offset overflow",
-            ))?;
-        let end = start
-            .checked_add(self.compressed)
-            .ok_or(kind.error("loot payload overflow", "class payload overflow"))?;
-        let payload = jar
-            .get(start..end)
-            .ok_or(kind.error("loot payload truncated", "class payload truncated"))?;
-        if self.method == 0 {
-            return Ok(payload.to_vec());
-        }
-        let mut out = Vec::new();
-        flate2::read::DeflateDecoder::new(payload)
-            .take((max_member_bytes + 1) as u64)
-            .read_to_end(&mut out)
-            .map_err(|_| {
-                kind.error(
-                    "invalid loot deflate stream",
-                    "invalid class deflate stream",
-                )
-            })?;
-        Ok(out)
-    }
-
-    fn account_decoded(
-        &self,
-        len: usize,
-        total: &mut usize,
-        max_total: usize,
-        kind: LiveZipKind,
-    ) -> Result<(), &'static str> {
-        *total = total
-            .checked_add(len)
-            .ok_or(kind.error("loot total size overflow", "class total size overflow"))?;
-        if len != self.expanded || *total > max_total {
-            return Err(kind.error(
-                "loot expanded size mismatch or total bound exceeded",
-                "class expanded size mismatch or total bound exceeded",
-            ));
-        }
-        Ok(())
-    }
-}
-
-#[cfg(feature = "mod-suite")]
 fn live_mod_zip_members(
     jar: &[u8],
     include: &dyn Fn(&str) -> bool,
@@ -216,25 +8,27 @@ fn live_mod_zip_members(
     max_member_bytes: usize,
     max_total_bytes: usize,
 ) -> Result<Vec<LootDataEntry>, &'static str> {
-    let (mut cursor, end, count) = live_zip_directory(jar)?;
-    let mut decoded_total = 0;
+    let index = megu_core::zip_archive::ZipSliceIndex::open_filtered(jar, |name| include(name))
+        .map_err(|_| "invalid zip archive")?;
+    let mut decoded_total = 0usize;
     let mut entries = Vec::new();
-    let kind = LiveZipKind::Loot;
-    for _ in 0..count {
-        let member = LiveZipMember::read(jar, &mut cursor, end, kind)?;
-        let Ok(name) = std::str::from_utf8(member.name) else {
-            continue;
-        };
-        if !include(name) {
+    for meta in index.entries() {
+        if meta.archive_id != 0 {
             continue;
         }
-        member.check_bounds(entries.len(), max_members, max_member_bytes, kind)?;
-        let decoded = member.decode(jar, name, max_member_bytes, kind)?;
-        member.account_decoded(decoded.len(), &mut decoded_total, max_total_bytes, kind)?;
-        entries.push(LootDataEntry::new(name.to_string(), decoded));
-    }
-    if cursor != end {
-        return Err("zip directory size mismatch");
+        if entries.len() >= max_members || meta.uncompressed_size > max_member_bytes as u64 {
+            return Err("loot member count or size bound exceeded");
+        }
+        let decoded = index
+            .read_entry(&meta.name, max_member_bytes)
+            .map_err(|_| "invalid loot zip member")?;
+        decoded_total = decoded_total
+            .checked_add(decoded.len())
+            .ok_or("loot total size overflow")?;
+        if decoded.len() as u64 != meta.uncompressed_size || decoded_total > max_total_bytes {
+            return Err("loot expanded size mismatch or total bound exceeded");
+        }
+        entries.push(LootDataEntry::new(meta.name.clone(), decoded));
     }
     Ok(entries)
 }

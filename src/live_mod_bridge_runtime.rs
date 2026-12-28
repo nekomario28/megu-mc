@@ -10,31 +10,32 @@ fn live_mod_class_members(jar: &[u8]) -> Result<Vec<(String, Vec<u8>)>, &'static
     const MAX_CLASS_BYTES: usize = 2 * 1024 * 1024;
     const MAX_TOTAL_CLASS_BYTES: usize = 64 * 1024 * 1024;
 
-    let (mut cursor, end, count) = live_zip_directory(jar)?;
-    let mut decoded_total = 0;
+    let index = megu_core::zip_archive::ZipSliceIndex::open_filtered(jar, |name| {
+        name.ends_with(".class")
+    })
+    .map_err(|_| "invalid zip archive")?;
+    let mut decoded_total = 0usize;
     let mut classes = Vec::new();
-    let kind = LiveZipKind::Class;
-    for _ in 0..count {
-        let member = LiveZipMember::read(jar, &mut cursor, end, kind)?;
-        if !member.name.ends_with(b".class") {
+    for meta in index.entries() {
+        if meta.archive_id != 0 {
             continue;
         }
-        member.check_bounds(classes.len(), MAX_CLASSES, MAX_CLASS_BYTES, kind)?;
-        let name = std::str::from_utf8(member.name).map_err(|_| "non-UTF8 class name")?;
-        let decoded = member.decode(jar, name, MAX_CLASS_BYTES, kind)?;
-        member.account_decoded(
-            decoded.len(),
-            &mut decoded_total,
-            MAX_TOTAL_CLASS_BYTES,
-            kind,
-        )?;
-        if megu_core::hash::crc32_ieee(&decoded) != member.crc {
+        if classes.len() >= MAX_CLASSES || meta.uncompressed_size > MAX_CLASS_BYTES as u64 {
+            return Err("class count or size bound exceeded");
+        }
+        let decoded = index
+            .read_entry(&meta.name, MAX_CLASS_BYTES)
+            .map_err(|_| "invalid class zip member")?;
+        decoded_total = decoded_total
+            .checked_add(decoded.len())
+            .ok_or("class total size overflow")?;
+        if decoded.len() as u64 != meta.uncompressed_size || decoded_total > MAX_TOTAL_CLASS_BYTES {
+            return Err("class expanded size mismatch or total bound exceeded");
+        }
+        if megu_core::hash::crc32_ieee(&decoded) != meta.crc32 {
             return Err("class crc mismatch");
         }
-        classes.push((name.to_string(), decoded));
-    }
-    if cursor != end {
-        return Err("zip directory size mismatch");
+        classes.push((meta.name.clone(), decoded));
     }
     Ok(classes)
 }

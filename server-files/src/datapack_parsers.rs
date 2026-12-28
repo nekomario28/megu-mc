@@ -12,94 +12,43 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 
-// ---------------------------------------------------------------------------
-// Bounded JSON reader — the same document shape and `megu_core` limits the
-// root crate's shared `crate::json` lowers into (`J`), kept local to this
-// standalone crate so the parsers below need no root globals.
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone)]
-enum J {
-    Null,
-    Num(f64),
-    Str(String),
-    Arr(Vec<J>),
-    Obj(Vec<(String, J)>),
-}
-
-impl J {
-    fn num(&self) -> f64 {
-        match self {
-            J::Num(n) => *n,
-            _ => 0.0,
-        }
-    }
-
-    fn str(&self) -> &str {
-        match self {
-            J::Str(s) => s,
-            _ => "",
-        }
-    }
-
-    fn get(&self, k: &str) -> Option<&J> {
-        match self {
-            J::Obj(m) => m.iter().find(|(kk, _)| kk == k).map(|(_, v)| v),
-            _ => None,
-        }
-    }
-}
+use megu_core::json::{JsonLimits, JsonValue};
 
 const MAX_JSON_DEPTH: usize = 128;
 
-const JSON_LIMITS: megu_core::json::JsonLimits = megu_core::json::JsonLimits {
+const JSON_LIMITS: JsonLimits = JsonLimits {
     max_depth: MAX_JSON_DEPTH,
     max_nodes: usize::MAX,
     max_bytes: usize::MAX,
 };
 
-fn lower_json(value: megu_core::json::JsonValue) -> J {
-    use megu_core::json::JsonValue as Core;
-    match value {
-        Core::Null => J::Null,
-        Core::Bool(b) => J::Num(if b { 1.0 } else { 0.0 }),
-        Core::Number(n) => J::Num(n),
-        Core::String(s) => J::Str(s),
-        Core::Array(items) => J::Arr(items.into_iter().map(lower_json).collect()),
-        Core::Object(pairs) => J::Obj(
-            pairs
-                .into_iter()
-                .map(|(k, v)| (k, lower_json(v)))
-                .collect(),
-        ),
-    }
-}
-
-fn jparse(b: &[u8]) -> Option<J> {
+fn jparse(b: &[u8]) -> Option<JsonValue> {
     let text = std::str::from_utf8(b).ok()?;
-    megu_core::json::parse_json_with_limits(text, JSON_LIMITS, false)
-        .ok()
-        .map(lower_json)
+    megu_core::json::parse_json_with_limits(text, JSON_LIMITS, false).ok()
 }
 
 /// `key` as a string, or `default` when absent/non-string.
-fn dpj_str_or(j: &J, key: &str, default: &str) -> String {
+fn dpj_str_or(j: &JsonValue, key: &str, default: &str) -> String {
     j.get(key)
-        .map_or_else(|| default.to_owned(), |v| v.str().to_owned())
+        .map_or_else(|| default.to_owned(), |v| v.as_str().unwrap_or("").to_owned())
 }
 
 /// `key` as a string (`""` when absent/non-string).
-fn dpj_str(j: &J, key: &str) -> String {
+fn dpj_str(j: &JsonValue, key: &str) -> String {
     dpj_str_or(j, key, "")
 }
 
-/// Numeric `key` (`0.0` when absent/non-numeric, matching `J::num`).
-fn dpj_f64(j: &J, key: &str) -> f64 {
-    j.get(key).map_or(0.0, J::num)
+/// Numeric `key` (`0.0` when absent/non-numeric; booleans map to `1.0`/`0.0`).
+fn dpj_f64(j: &JsonValue, key: &str) -> f64 {
+    match j.get(key) {
+        Some(JsonValue::Number(n)) => *n,
+        Some(JsonValue::Bool(b)) => if *b { 1.0 } else { 0.0 },
+        _ => 0.0,
+    }
 }
 
 /// 32-bit integral `key`.
-fn dpj_i32(j: &J, key: &str) -> i32 {
+fn dpj_i32(j: &JsonValue, key: &str) -> i32 {
     dpj_f64(j, key) as i32
 }
 
@@ -691,18 +640,18 @@ pub struct DatapackCustomBiome {
 /// `0x07` RegistryData consumer or a biome-region overlay needs. Non-object
 /// bodies and malformed JSON fail closed (`None`).
 pub fn parse_datapack_custom_biome(body: &str) -> Option<DatapackCustomBiome> {
-    fn dpj_color(j: &J, key: &str) -> Option<u32> {
+    fn dpj_color(j: &JsonValue, key: &str) -> Option<u32> {
         match j.get(key) {
-            Some(J::Num(n)) if n.is_finite() && *n >= 0.0 && *n <= u32::MAX as f64 => {
+            Some(JsonValue::Number(n)) if n.is_finite() && *n >= 0.0 && *n <= u32::MAX as f64 => {
                 Some(*n as u32)
             }
-            Some(J::Str(s)) => u32::from_str_radix(s.trim_start_matches('#'), 16).ok(),
+            Some(JsonValue::String(s)) => u32::from_str_radix(s.trim_start_matches('#'), 16).ok(),
             _ => None,
         }
     }
 
     let j = jparse(body.as_bytes())?;
-    if !matches!(j, J::Obj(_)) {
+    if !matches!(j, JsonValue::Object(_)) {
         return None;
     }
     let effects = j.get("effects");
@@ -714,8 +663,9 @@ pub fn parse_datapack_custom_biome(body: &str) -> Option<DatapackCustomBiome> {
         precipitation: dpj_str(&j, "precipitation"),
         temperature_modifier: dpj_str(&j, "temperature_modifier"),
         has_precipitation: match j.get("has_precipitation") {
-            Some(J::Num(n)) => *n != 0.0,
-            Some(J::Str(s)) => s == "true",
+            Some(JsonValue::Bool(b)) => *b,
+            Some(JsonValue::Number(n)) => *n != 0.0,
+            Some(JsonValue::String(s)) => s == "true",
             _ => false,
         },
         sky_color: color("sky_color"),
@@ -838,95 +788,99 @@ impl WorldgenRegistryKind {
     }
 
     /// Fail-closed structural codec floor mirroring Vanilla 1.21.1 codecs.
-    fn validate_json(self, j: &J) -> bool {
+    fn validate_json(self, j: &JsonValue) -> bool {
         match self {
             Self::Biome => {
-                matches!(j, J::Obj(_))
+                matches!(j, JsonValue::Object(_))
                     && dpj_f64(j, "temperature").is_finite()
                     && dpj_f64(j, "downfall").is_finite()
-                    && matches!(j.get("effects"), Some(J::Obj(_)))
+                    && matches!(j.get("effects"), Some(JsonValue::Object(_)))
             }
             Self::Noise => {
-                matches!(j, J::Obj(_))
-                    && matches!(j.get("firstOctave"), Some(J::Num(n)) if n.is_finite())
+                matches!(j, JsonValue::Object(_))
+                    && matches!(j.get("firstOctave"), Some(JsonValue::Number(n)) if n.is_finite())
                     && matches!(
                         j.get("amplitudes"),
-                        Some(J::Arr(a)) if !a.is_empty() && a.iter().all(|v| matches!(v, J::Num(n) if n.is_finite()))
+                        Some(JsonValue::Array(a)) if !a.is_empty() && a.iter().all(|v| matches!(v, JsonValue::Number(n) if n.is_finite()))
                     )
             }
             Self::DensityFunction => match j {
-                J::Num(n) => n.is_finite(),
-                J::Str(s) => !s.is_empty(),
-                J::Obj(_) => !dpj_str(j, "type").is_empty(),
+                JsonValue::Number(n) => n.is_finite(),
+                JsonValue::String(s) => !s.is_empty(),
+                JsonValue::Object(_) => !dpj_str(j, "type").is_empty(),
                 _ => false,
             },
             Self::NoiseSettings => {
                 let noise_ok = j.get("noise").is_some_and(|n| {
-                    matches!(n, J::Obj(_))
+                    matches!(n, JsonValue::Object(_))
                         && dpj_i32(n, "height") > 0
                         && dpj_i32(n, "size_horizontal") > 0
                         && dpj_i32(n, "size_vertical") > 0
                 });
-                matches!(j, J::Obj(_))
+                matches!(j, JsonValue::Object(_))
                     && noise_ok
-                    && matches!(j.get("default_block"), Some(J::Obj(_)))
-                    && matches!(j.get("default_fluid"), Some(J::Obj(_)))
-                    && matches!(j.get("noise_router"), Some(J::Obj(_)))
+                    && matches!(j.get("default_block"), Some(JsonValue::Object(_)))
+                    && matches!(j.get("default_fluid"), Some(JsonValue::Object(_)))
+                    && matches!(j.get("noise_router"), Some(JsonValue::Object(_)))
             }
             Self::ConfiguredFeature | Self::ConfiguredCarver => {
-                matches!(j, J::Obj(_))
+                matches!(j, JsonValue::Object(_))
                     && !dpj_str(j, "type").is_empty()
-                    && matches!(j.get("config"), Some(J::Obj(_)))
+                    && matches!(j.get("config"), Some(JsonValue::Object(_)))
             }
             Self::PlacedFeature => {
                 let feature_ok = matches!(
                     j.get("feature"),
-                    Some(J::Str(s)) if !s.is_empty()
-                ) || matches!(j.get("feature"), Some(J::Obj(_)));
-                matches!(j, J::Obj(_)) && feature_ok && matches!(j.get("placement"), Some(J::Arr(_)))
+                    Some(JsonValue::String(s)) if !s.is_empty()
+                ) || matches!(j.get("feature"), Some(JsonValue::Object(_)));
+                matches!(j, JsonValue::Object(_))
+                    && feature_ok
+                    && matches!(j.get("placement"), Some(JsonValue::Array(_)))
             }
             Self::Structure => {
-                let biomes_ok = matches!(j.get("biomes"), Some(J::Str(s)) if !s.is_empty())
-                    || matches!(j.get("biomes"), Some(J::Arr(_)));
-                matches!(j, J::Obj(_))
+                let biomes_ok = matches!(j.get("biomes"), Some(JsonValue::String(s)) if !s.is_empty())
+                    || matches!(j.get("biomes"), Some(JsonValue::Array(_)));
+                matches!(j, JsonValue::Object(_))
                     && !dpj_str(j, "type").is_empty()
                     && biomes_ok
                     && !dpj_str(j, "step").is_empty()
             }
             Self::StructureSet => {
-                matches!(j, J::Obj(_))
-                    && matches!(j.get("structures"), Some(J::Arr(a)) if !a.is_empty())
-                    && matches!(j.get("placement"), Some(J::Obj(_)))
+                matches!(j, JsonValue::Object(_))
+                    && matches!(j.get("structures"), Some(JsonValue::Array(a)) if !a.is_empty())
+                    && matches!(j.get("placement"), Some(JsonValue::Object(_)))
             }
             Self::TemplatePool => {
-                matches!(j, J::Obj(_))
+                matches!(j, JsonValue::Object(_))
                     && !dpj_str(j, "fallback").is_empty()
-                    && matches!(j.get("elements"), Some(J::Arr(_)))
+                    && matches!(j.get("elements"), Some(JsonValue::Array(_)))
             }
             Self::ProcessorList => {
-                matches!(j, J::Arr(_))
-                    || (matches!(j, J::Obj(_)) && matches!(j.get("processors"), Some(J::Arr(_))))
+                matches!(j, JsonValue::Array(_))
+                    || (matches!(j, JsonValue::Object(_))
+                        && matches!(j.get("processors"), Some(JsonValue::Array(_))))
             }
             Self::WorldPreset => {
-                matches!(j, J::Obj(_)) && matches!(j.get("dimensions"), Some(J::Obj(_)))
+                matches!(j, JsonValue::Object(_))
+                    && matches!(j.get("dimensions"), Some(JsonValue::Object(_)))
             }
             Self::FlatLevelGeneratorPreset => {
-                matches!(j, J::Obj(_))
+                matches!(j, JsonValue::Object(_))
                     && !dpj_str(j, "display").is_empty()
-                    && matches!(j.get("settings"), Some(J::Obj(_)))
+                    && matches!(j.get("settings"), Some(JsonValue::Object(_)))
             }
             Self::MultiNoiseBiomeSourceParameterList => {
-                matches!(j, J::Obj(_)) && !dpj_str(j, "preset").is_empty()
+                matches!(j, JsonValue::Object(_)) && !dpj_str(j, "preset").is_empty()
             }
             Self::DimensionType => {
                 let min_y = dpj_i32(j, "min_y");
                 let height = dpj_i32(j, "height");
                 let logical_height = dpj_i32(j, "logical_height");
                 let scale = match j.get("coordinate_scale") {
-                    Some(J::Num(n)) => *n,
+                    Some(JsonValue::Number(n)) => *n,
                     _ => 1.0,
                 };
-                matches!(j, J::Obj(_))
+                matches!(j, JsonValue::Object(_))
                     && min_y % 16 == 0
                     && height > 0
                     && height % 16 == 0
@@ -936,12 +890,12 @@ impl WorldgenRegistryKind {
                     && scale > 0.0
             }
             Self::Dimension => {
-                let dim_type_ok = matches!(j.get("type"), Some(J::Str(s)) if !s.is_empty())
-                    || matches!(j.get("type"), Some(J::Obj(_)));
+                let dim_type_ok = matches!(j.get("type"), Some(JsonValue::String(s)) if !s.is_empty())
+                    || matches!(j.get("type"), Some(JsonValue::Object(_)));
                 let gen_ok = j
                     .get("generator")
-                    .is_some_and(|g| matches!(g, J::Obj(_)) && !dpj_str(g, "type").is_empty());
-                matches!(j, J::Obj(_)) && dim_type_ok && gen_ok
+                    .is_some_and(|g| matches!(g, JsonValue::Object(_)) && !dpj_str(g, "type").is_empty());
+                matches!(j, JsonValue::Object(_)) && dim_type_ok && gen_ok
             }
         }
     }

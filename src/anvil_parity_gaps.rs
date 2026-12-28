@@ -1149,11 +1149,11 @@ fn anvil_decode_custom_boss_events(data: &AnvilNbt) {
     *bossbars() = decoded;
 }
 fn anvil_attach_level_parity(level: &mut AnvilLevelDat) {
-    level.set("DragonFight", anvil_to_core_nbt(&anvil_dragon_fight_nbt()));
-    level.set("CustomBossEvents", anvil_to_core_nbt(&anvil_custom_boss_events_nbt()));
+    level.set("DragonFight", anvil_dragon_fight_nbt());
+    level.set("CustomBossEvents", anvil_custom_boss_events_nbt());
 }
 fn anvil_apply_level_parity(level: &AnvilLevelDat) {
-    let root = anvil_from_core_nbt(level.data().clone());
+    let root = level.data();
     if let Some(data) = root.get("DragonFight") {
         anvil_decode_dragon_fight(data);
     }

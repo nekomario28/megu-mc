@@ -74,6 +74,23 @@ impl JsonValue {
             _ => None,
         }
     }
+    /// Object member lookup with last-duplicate-key-wins semantics (matching
+    /// `BTreeMap::insert` folding without allocating a map).
+    pub fn get_last(&self, key: &str) -> Option<&JsonValue> {
+        match self {
+            JsonValue::Object(m) => m.iter().rfind(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+    /// True when every `JsonValue::Number` anywhere in this tree is finite.
+    pub fn all_numbers_finite(&self) -> bool {
+        match self {
+            JsonValue::Number(n) => n.is_finite(),
+            JsonValue::Array(items) => items.iter().all(Self::all_numbers_finite),
+            JsonValue::Object(pairs) => pairs.iter().all(|(_, v)| v.all_numbers_finite()),
+            JsonValue::Null | JsonValue::Bool(_) | JsonValue::String(_) => true,
+        }
+    }
     pub fn as_str(&self) -> Option<&str> {
         match self {
             JsonValue::String(s) => Some(s),
@@ -110,6 +127,13 @@ impl JsonValue {
     /// The object's `(key, value)` pairs in document order; non-objects are
     /// `None`.
     pub fn as_object(&self) -> Option<&[(String, JsonValue)]> {
+        match self {
+            JsonValue::Object(m) => Some(m),
+            _ => None,
+        }
+    }
+    /// Mutable access to the object's `(key, value)` pairs in document order.
+    pub fn as_object_mut(&mut self) -> Option<&mut Vec<(String, JsonValue)>> {
         match self {
             JsonValue::Object(m) => Some(m),
             _ => None,

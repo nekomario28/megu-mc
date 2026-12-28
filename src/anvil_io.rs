@@ -14,66 +14,9 @@
 // vanilla tag types): kept under a local name so the file reads self-contained.
 type AnvilNbt = crate::nbt::Tag;
 
-// Lane 2C: pure Anvil/NBT/region codecs live in `megu_state_store::anvil_codecs`.
+// Lane 2C: pure Anvil/NBT/region codecs live in `megu_state_store::anvil_codecs`,
+// sharing the exact same `megu_core::nbt::Tag` type as `crate::nbt::Tag`.
 pub(crate) use megu_state_store::anvil_codecs::*;
-
-/// Lower a server NBT tag into the state-store canonical `megu_core::nbt::Tag`.
-fn anvil_to_core_nbt(tag: &AnvilNbt) -> megu_core::nbt::Tag {
-    use crate::nbt::Tag as R;
-    use megu_core::nbt::{NbtString as CN, Tag as C};
-    fn cn(s: &crate::nbt::NbtString) -> CN {
-        CN(s.0.clone())
-    }
-    match tag {
-        R::End => C::End,
-        R::Byte(v) => C::Byte(*v),
-        R::Short(v) => C::Short(*v),
-        R::Int(v) => C::Int(*v),
-        R::Long(v) => C::Long(*v),
-        R::Float(v) => C::Float(*v),
-        R::Double(v) => C::Double(*v),
-        R::ByteArray(v) => C::ByteArray(v.clone()),
-        R::String(s) => C::String(cn(s)),
-        R::List(k, items) => C::List(*k, items.iter().map(anvil_to_core_nbt).collect()),
-        R::Compound(fields) => C::Compound(
-            fields
-                .iter()
-                .map(|(k, v)| (cn(k), anvil_to_core_nbt(v)))
-                .collect(),
-        ),
-        R::IntArray(v) => C::IntArray(v.clone()),
-        R::LongArray(v) => C::LongArray(v.clone()),
-    }
-}
-
-/// Raise a state-store canonical NBT tag back into the server NBT type.
-fn anvil_from_core_nbt(tag: megu_core::nbt::Tag) -> AnvilNbt {
-    use crate::nbt::Tag as R;
-    use megu_core::nbt::{NbtString as CN, Tag as C};
-    fn rn(s: &CN) -> crate::nbt::NbtString {
-        crate::nbt::NbtString(s.0.clone())
-    }
-    match tag {
-        C::End => R::End,
-        C::Byte(v) => R::Byte(v),
-        C::Short(v) => R::Short(v),
-        C::Int(v) => R::Int(v),
-        C::Long(v) => R::Long(v),
-        C::Float(v) => R::Float(v),
-        C::Double(v) => R::Double(v),
-        C::ByteArray(v) => R::ByteArray(v),
-        C::String(s) => R::String(rn(&s)),
-        C::List(k, items) => R::List(k, items.into_iter().map(anvil_from_core_nbt).collect()),
-        C::Compound(fields) => R::Compound(
-            fields
-                .into_iter()
-                .map(|(k, v)| (rn(&k), anvil_from_core_nbt(v)))
-                .collect(),
-        ),
-        C::IntArray(v) => R::IntArray(v),
-        C::LongArray(v) => R::LongArray(v),
-    }
-}
 
 // One entity record's identity: the dimension it lives in and its UUID. Both
 // entity registries (`ANVIL_ENTITIES`, `ANVIL_ENTITY_SPAWNS`) are keyed by it —
@@ -521,13 +464,11 @@ fn anvil_section_from_nbt(
     sec: &AnvilNbt,
     unknown: &mut usize,
 ) -> Result<Option<AnvilSection>, String> {
-    let core = anvil_to_core_nbt(sec);
     megu_state_store::anvil_codecs::chunk::codec_nbt_section_from_nbt(
-        &core,
-        &mut |entry: &megu_core::nbt::Tag| {
-            let root = anvil_from_core_nbt(entry.clone());
+        sec,
+        &mut |entry: &AnvilNbt| {
             let mut local_unknown = 0usize;
-            let state = anvil_state_id(&root, &mut local_unknown);
+            let state = anvil_state_id(entry, &mut local_unknown);
             if local_unknown > 0 {
                 None
             } else {
@@ -539,11 +480,7 @@ fn anvil_section_from_nbt(
 }
 
 fn anvil_section_to_nbt(sec: &AnvilSection) -> AnvilNbt {
-    anvil_from_core_nbt(
-        megu_state_store::anvil_codecs::chunk::codec_nbt_section_to_nbt(sec, &|st: u32| {
-            anvil_to_core_nbt(&anvil_state_entry(st))
-        }),
-    )
+    megu_state_store::anvil_codecs::chunk::codec_nbt_section_to_nbt(sec, &anvil_state_entry)
 }
 
 /// Decode one chunk record's root compound. `fallback` supplies the position
@@ -605,16 +542,7 @@ fn anvil_preserved_root_fields(
     emitted: &[&str],
     max: usize,
 ) -> std::collections::BTreeMap<crate::nbt::NbtString, AnvilNbt> {
-    let core = anvil_to_core_nbt(root);
-    megu_state_store::anvil_codecs::nbt::anvil_preserved_root_fields_core(&core, emitted, max)
-        .into_iter()
-        .map(|(k, v)| {
-            (
-                crate::nbt::NbtString(k.0),
-                anvil_from_core_nbt(v),
-            )
-        })
-        .collect()
+    megu_state_store::anvil_codecs::nbt::anvil_preserved_root_fields_core(root, emitted, max)
 }
 
 /// Unknown root-NBT entries of decoded chunks, keyed `(dim, cx, cz)`: what
@@ -756,14 +684,7 @@ fn anvil_remember_chunk(dim: DimId, chunk: &AnvilChunk, root: &AnvilNbt) {
     let mut tombstones: HashMap<i8, HashMap<u16, AnvilNbt>> = HashMap::new();
     for section in &chunk.sections {
         if !section.tombstones.is_empty() {
-            tombstones.insert(
-                section.y,
-                section
-                    .tombstones
-                    .iter()
-                    .map(|(cell, entry)| (*cell, anvil_from_core_nbt(entry.clone())))
-                    .collect(),
-            );
+            tombstones.insert(section.y, section.tombstones.clone());
         }
     }
     let mut map = anvil_block_tombstones().lock_unpoison();
@@ -827,7 +748,6 @@ fn anvil_heightmaps(dim: DimId, sections: &[AnvilSection]) -> Option<AnvilNbt> {
         sections,
         &mut counts,
     )
-    .map(anvil_from_core_nbt)
 }
 
 /// A decoded chunk's blocks as `world()` overlay cells for `dim`. Cells outside
@@ -867,8 +787,8 @@ impl AnvilLevelDatRootSeam for AnvilLevelDat {
     }
 
     fn worldgen_overworld_generator(&self) -> Option<crate::json::J> {
-        let data = anvil_from_core_nbt(self.data().clone());
-        let generator = data
+        let generator = self
+            .data()
             .get("WorldGenSettings")?
             .get("dimensions")?
             .get("minecraft:overworld")?
@@ -877,20 +797,20 @@ impl AnvilLevelDatRootSeam for AnvilLevelDat {
     }
 
     fn root_data(&self) -> AnvilNbt {
-        anvil_from_core_nbt(self.data().clone())
+        self.data().clone()
     }
 }
 
 #[cfg(test)]
 fn anvil_level_dat_root(data: AnvilNbt) -> AnvilLevelDat {
-    AnvilLevelDat::from_core(anvil_to_core_nbt(&data))
+    AnvilLevelDat::from_core(data)
 }
 
 fn read_level_dat(bytes: &[u8]) -> Result<AnvilLevelDat, String> {
     let (_, root) = crate::nbt::read_gzip(bytes, ANVIL_LEVEL_NBT_BUDGET)
         .map_err(|e| format!("invalid level.dat NBT: {e}"))?;
     match root.get("Data") {
-        Some(data @ AnvilNbt::Compound(_)) => Ok(AnvilLevelDat::from_core(anvil_to_core_nbt(data))),
+        Some(data @ AnvilNbt::Compound(_)) => Ok(AnvilLevelDat::from_core(data.clone())),
         _ => Err("level.dat has no Data compound".to_string()),
     }
 }
@@ -929,9 +849,7 @@ fn anvil_gamerules_nbt() -> AnvilNbt {
             )
         })
         .collect();
-    anvil_from_core_nbt(megu_state_store::anvil_codecs::level::anvil_gamerules_nbt_core(
-        &entries,
-    ))
+    megu_state_store::anvil_codecs::level::anvil_gamerules_nbt_core(&entries)
 }
 
 /// Apply a parsed `GameRules` compound: known rules update both the command
@@ -964,22 +882,20 @@ fn anvil_apply_gamerules(rules: &std::collections::BTreeMap<String, String>) {
 /// datapack; `generator` names the vanilla noise-settings/preset files the same
 /// way, so the written level.dat is loadable without any datapack in the world.
 fn anvil_level_dimensions() -> AnvilNbt {
-    let overworld_generator = anvil_overworld_generator_nbt().map(|tag| anvil_to_core_nbt(&tag));
+    let overworld_generator = anvil_overworld_generator_nbt();
     let custom = worldgen::custom_dimension_specs()
         .into_iter()
         .map(|spec| {
             (
                 spec.key.to_string(),
-                anvil_to_core_nbt(&anvil_dimension_type_nbt(&spec)),
-                anvil_to_core_nbt(&anvil_custom_dim_generator_nbt(&spec)),
+                anvil_dimension_type_nbt(&spec),
+                anvil_custom_dim_generator_nbt(&spec),
             )
         })
         .collect();
-    anvil_from_core_nbt(
-        megu_state_store::anvil_codecs::level::anvil_level_dimensions_core(
-            overworld_generator,
-            custom,
-        ),
+    megu_state_store::anvil_codecs::level::anvil_level_dimensions_core(
+        overworld_generator,
+        custom,
     )
 }
 
@@ -1195,20 +1111,9 @@ fn anvil_level_dat_from_state(level_name: &str, data_version: i32) -> AnvilLevel
     let seed = WORLD_SEED.load(Ordering::Relaxed) as i64;
     let day_time = WORLD_TIME.load(Ordering::Relaxed) as i64;
     let world_age = (ANVIL_WORLD_AGE.load(Ordering::Relaxed) as i64).max(day_time);
-    let gamerules = anvil_to_core_nbt(&anvil_gamerules_nbt());
-    let dimensions = anvil_to_core_nbt(&anvil_level_dimensions());
-    let preserved = {
-        let store = anvil_level_preserved().lock_unpoison();
-        store
-            .iter()
-            .map(|(key, value)| {
-                (
-                    megu_core::nbt::NbtString(key.0.clone()),
-                    anvil_to_core_nbt(value),
-                )
-            })
-            .collect()
-    };
+    let gamerules = anvil_gamerules_nbt();
+    let dimensions = anvil_level_dimensions();
+    let preserved = anvil_level_preserved().lock_unpoison().clone();
     let input = megu_state_store::anvil_codecs::level::LevelDatInput {
         level_name: level_name.to_string(),
         data_version,
@@ -1500,14 +1405,13 @@ fn anvil_import_entity_dir(
                 read_region_file_tolerant(file).map_err(|e| format!("{}: {e}", file.display()))?;
             let records = region
                 .chunks
-                .iter()
-                .map(|(&slot, record)| (slot, anvil_to_core_nbt(&record.nbt)))
+                .into_iter()
+                .map(|(slot, record)| (slot, record.nbt))
                 .collect();
             Ok((records, slot_errors))
         },
         |entity| {
-            let root = anvil_from_core_nbt(entity.clone());
-            let mut decoded = EntityPersistRecord::from_vanilla_nbt(&root)?;
+            let mut decoded = EntityPersistRecord::from_vanilla_nbt(entity)?;
             decoded.dimension = dim.dimension_id().to_owned();
             Ok(decoded)
         },
@@ -1519,13 +1423,9 @@ fn anvil_import_entity_dir(
             .into_iter()
             .map(|(cx, cz)| (dim, cx, cz)),
     );
-    report.entities.extend(summary.entities.into_iter().map(|entry| {
-        (
-            dim,
-            entry.decoded,
-            anvil_from_core_nbt(entry.raw),
-        )
-    }));
+    report
+        .entities
+        .extend(summary.entities.into_iter().map(|entry| (dim, entry.decoded, entry.raw)));
     Ok(())
 }
 
@@ -1554,18 +1454,17 @@ fn anvil_import_entity_dir(
 
 #[cfg(test)]
 fn anvil_poi_chunk_from_nbt(nbt: &AnvilNbt, errors: &mut Vec<String>) -> AnvilPoiChunk {
-    let core = anvil_to_core_nbt(nbt);
-    megu_state_store::anvil_codecs::poi::anvil_poi_chunk_from_nbt_core(&core, errors)
+    megu_state_store::anvil_codecs::poi::anvil_poi_chunk_from_nbt_core(nbt, errors)
 }
 
 #[cfg(test)]
 fn anvil_poi_chunk_nbt(chunk: &AnvilPoiChunk) -> AnvilNbt {
-    anvil_from_core_nbt(megu_state_store::anvil_codecs::poi::anvil_poi_chunk_nbt_core(chunk))
+    megu_state_store::anvil_codecs::poi::anvil_poi_chunk_nbt_core(chunk)
 }
 
 #[cfg(test)]
 fn anvil_poi_record_from_nbt(tag: &AnvilNbt) -> Result<AnvilPoiRecord, String> {
-    megu_state_store::anvil_codecs::poi::anvil_poi_record_from_nbt_core(&anvil_to_core_nbt(tag))
+    megu_state_store::anvil_codecs::poi::anvil_poi_record_from_nbt_core(tag)
 }
 
 /// `<dim>/poi` for one dimension: the region path with its trailing `region`
@@ -1601,8 +1500,8 @@ fn anvil_import_poi_dir(
             read_region_file_tolerant(file).map_err(|e| format!("{}: {e}", file.display()))?;
         let records = region
             .chunks
-            .iter()
-            .map(|(&slot, record)| (slot, anvil_to_core_nbt(&record.nbt)))
+            .into_iter()
+            .map(|(slot, record)| (slot, record.nbt))
             .collect();
         Ok((records, slot_errors))
     })?;
@@ -1665,7 +1564,7 @@ fn anvil_write_poi_regions(
                     existing,
                     decoded
                         .into_iter()
-                        .map(|(slot, record)| (slot, anvil_to_core_nbt(&record.nbt)))
+                        .map(|(slot, record)| (slot, record.nbt))
                         .collect(),
                 ))
             },
@@ -1681,7 +1580,7 @@ fn anvil_write_poi_regions(
                             AnvilChunkRecord {
                                 timestamp: ts,
                                 compression: 2,
-                                nbt: anvil_from_core_nbt(nbt.clone()),
+                                nbt: nbt.clone(),
                             },
                         )
                     })
@@ -1906,7 +1805,7 @@ fn read_scoreboard_dat_bytes(bytes: &[u8]) -> Result<ScoreboardDatSnapshot, Stri
     let (_, root) = crate::nbt::read_gzip(bytes, ANVIL_LEVEL_NBT_BUDGET)
         .map_err(|e| format!("invalid scoreboard.dat NBT: {e}"))?;
     let doc = megu_state_store::anvil_codecs::scoreboard::anvil_scoreboard_doc_from_nbt_core(
-        &anvil_to_core_nbt(&root),
+        &root,
     )?;
     Ok(scoreboard_snapshot_from_doc(doc))
 }
@@ -2003,9 +1902,7 @@ fn scoreboard_dat_from_state(
 /// `{DataVersion, data}` vanilla's `NbtIo`/`GZIPInputStream` pair reads.
 fn write_scoreboard_dat_bytes(snapshot: &ScoreboardDatSnapshot) -> Result<Vec<u8>, String> {
     let doc = scoreboard_doc_from_snapshot(snapshot);
-    let root = anvil_from_core_nbt(
-        megu_state_store::anvil_codecs::scoreboard::anvil_scoreboard_nbt_from_doc_core(&doc),
-    );
+    let root = megu_state_store::anvil_codecs::scoreboard::anvil_scoreboard_nbt_from_doc_core(&doc);
     let nbt = crate::nbt::write_named(&crate::nbt::NbtString(Vec::new()), &root)
         .map_err(|e| format!("cannot encode scoreboard.dat: {e}"))?;
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
@@ -2391,9 +2288,7 @@ fn anvil_merge_block_entity_extras(key: DimBlockPos, tag: AnvilNbt) -> AnvilNbt 
 /// each message a JSON string component. `filtered_messages` is omitted the way
 /// the game omits it for a sign that was never chat-filtered.
 fn anvil_sign_side(lines: &[String; 4], filled: bool, color: &str, glow: bool) -> AnvilNbt {
-    anvil_from_core_nbt(
-        megu_state_store::anvil_codecs::nbt::anvil_sign_side_core(lines, filled, color, glow),
-    )
+    megu_state_store::anvil_codecs::nbt::anvil_sign_side_core(lines, filled, color, glow)
 }
 
 /// The four raw text lines on one side of a stored sign entity, best-effort:
@@ -2534,7 +2429,7 @@ fn anvil_dim_region_dir(dim: DimId) -> Option<String> {
 
 
 fn anvil_nbt_to_json(tag: &AnvilNbt) -> String {
-    megu_state_store::anvil_codecs::nbt::anvil_nbt_to_json(&anvil_to_core_nbt(tag))
+    megu_state_store::anvil_codecs::nbt::anvil_nbt_to_json(tag)
 }
 
 /// Resolve or register the `DimId` a discovered `dimensions/<ns>/<path>`
@@ -2639,24 +2534,11 @@ fn anvil_export_sections(
     overlay: &HashMap<u32, u32>,
 ) -> Vec<AnvilSection> {
     let min_y = worldgen::min_y_dim(dim);
-    let tombstones: HashMap<i8, HashMap<u16, megu_core::nbt::Tag>> =
-        anvil_block_tombstones().lock_unpoison()
-            .get(&(dim, cx, cz))
-            .map(|sections| {
-                sections
-                    .iter()
-                    .map(|(sy, cells)| {
-                        (
-                            *sy,
-                            cells
-                                .iter()
-                                .map(|(cell, entry)| (*cell, anvil_to_core_nbt(entry)))
-                                .collect(),
-                        )
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+    let tombstones = anvil_block_tombstones()
+        .lock_unpoison()
+        .get(&(dim, cx, cz))
+        .cloned()
+        .unwrap_or_default();
     let source_biomes = anvil_section_biomes().lock_unpoison()
         .get(&(dim, cx, cz))
         .cloned()
@@ -2864,12 +2746,12 @@ const ANVIL_MAX_ENTITY_SPAWNS: usize = 65_536;
 /// instead of folding into the neighbour a truncating cast would pick.
 #[cfg(test)]
 fn anvil_entity_chunk(tag: &AnvilNbt) -> Option<(i32, i32)> {
-    megu_state_store::anvil_codecs::nbt::anvil_entity_chunk_core(&anvil_to_core_nbt(tag))
+    megu_state_store::anvil_codecs::nbt::anvil_entity_chunk_core(tag)
 }
 
 #[cfg(test)]
 fn anvil_entity_chunk_position(tag: &AnvilNbt) -> Option<(i32, i32)> {
-    megu_state_store::anvil_codecs::nbt::anvil_entity_chunk_position_core(&anvil_to_core_nbt(tag))
+    megu_state_store::anvil_codecs::nbt::anvil_entity_chunk_position_core(tag)
 }
 
 /// `<dim>/entities` for one dimension: the region path with its trailing `region`
@@ -2949,10 +2831,7 @@ fn anvil_write_entity_regions(
     out_dir: &std::path::Path,
     data_version: i32,
 ) -> Result<(usize, usize), String> {
-    let exported = anvil_export_entities()
-        .into_iter()
-        .map(|(dim, tag)| (dim, anvil_to_core_nbt(&tag)))
-        .collect();
+    let exported = anvil_export_entities();
     let known = anvil_entity_chunks().lock_unpoison().iter().copied().collect();
     let timestamp = anvil_region_timestamp();
     let (files, records, stored) =
@@ -2969,7 +2848,7 @@ fn anvil_write_entity_regions(
                     existing,
                     decoded
                         .into_iter()
-                        .map(|(slot, record)| (slot, anvil_to_core_nbt(&record.nbt)))
+                        .map(|(slot, record)| (slot, record.nbt))
                         .collect(),
                 ))
             },
@@ -2985,7 +2864,7 @@ fn anvil_write_entity_regions(
                             AnvilChunkRecord {
                                 timestamp: ts,
                                 compression: 2,
-                                nbt: anvil_from_core_nbt(nbt.clone()),
+                                nbt: nbt.clone(),
                             },
                         )
                     })
@@ -3825,7 +3704,7 @@ fn anvil_window_drain(
 }
 
 fn anvil_block_entity_pos(record: &AnvilNbt) -> Option<(i32, i32, i32)> {
-    megu_state_store::anvil_codecs::nbt::anvil_block_entity_pos_core(&anvil_to_core_nbt(record))
+    megu_state_store::anvil_codecs::nbt::anvil_block_entity_pos_core(record)
 }
 
 /// Land this window's authored block-entity records in one chunk's list.
@@ -4440,7 +4319,7 @@ fn playerdata_effects(tag: &AnvilNbt) -> Result<Vec<(i32, i32, i32)>, String> {
 /// `OptionalDynamic.asInt`, which coerces any numeric tag, so a file a mod
 /// rewrote with a `Short` still names its spawn block.
 fn anvil_spawn_coord(tag: &AnvilNbt, key: &str) -> Option<i32> {
-    megu_state_store::anvil_codecs::nbt::anvil_spawn_coord_core(&anvil_to_core_nbt(tag), key)
+    megu_state_store::anvil_codecs::nbt::anvil_spawn_coord_core(tag, key)
 }
 
 /// The respawn role the block under a `Spawn*` record holds, resolved the way
@@ -5951,7 +5830,7 @@ let mut rules = Vec::new();
                 ("GameRules", anvil_obj(&rules)),
             ]));
         // A field the reader does not model still survives, verbatim.
-        level.set("customField", anvil_to_core_nbt(&anvil_s("kept")));
+        level.set("customField", anvil_s("kept"));
 
         let bytes = write_level_dat(&level).unwrap();
         assert_eq!(&bytes[..2], &[0x1f, 0x8b], "level.dat must be gzip");
@@ -10695,8 +10574,8 @@ mod anvil_poi_region_tests {
         assert!(!errors.is_empty());
         let section = decoded.sections.get("4").expect("section kept");
         assert_eq!(
-            section.raw.as_ref().map(|raw| anvil_from_core_nbt(raw.clone())),
-            Some(torn.clone()),
+            section.raw.as_ref(),
+            Some(&torn),
             "kept verbatim"
         );
         assert!(section.records.is_empty());
