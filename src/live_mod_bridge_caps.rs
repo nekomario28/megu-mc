@@ -13,8 +13,7 @@
 #[cfg(feature = "mod-suite")]
 fn live_unified_tag_matches(domain: TagDomain, tag: &str, id: &str) -> bool {
     live_mod_suite()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .unified_tags
         .matches(domain, tag, id)
 }
@@ -50,7 +49,7 @@ fn live_cap_bus() -> &'static Mutex<BlockCapabilityBus> {
 
 #[cfg(feature = "mod-suite")]
 fn live_cap_bus_guard() -> std::sync::MutexGuard<'static, BlockCapabilityBus> {
-    live_cap_bus().lock().unwrap_or_else(|e| e.into_inner())
+    live_cap_bus().lock_unpoison()
 }
 
 /// Endpoint-registration bookkeeping kept beside the bus: which cells
@@ -162,8 +161,7 @@ impl<T: ItemTransferHandler + 'static> ItemTransferHandler for LiveSharedItemEnd
         simulate: bool,
     ) -> CapabilityItemStack {
         self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert_item(face, stack, simulate)
     }
 
@@ -175,13 +173,12 @@ impl<T: ItemTransferHandler + 'static> ItemTransferHandler for LiveSharedItemEnd
         simulate: bool,
     ) -> Option<CapabilityItemStack> {
         self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .extract_item(face, max_count, filter, simulate)
     }
 
     fn slots(&self) -> usize {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).slots()
+        self.inner.lock_unpoison().slots()
     }
 }
 
@@ -216,7 +213,7 @@ fn live_cap_insert_item(
     let pos = FactoryPos::new(dim.raw() as i32, x, y, z);
     if stack.raw_components.is_empty() {
         let is_duct = {
-            let state = live_cap_state().lock().unwrap_or_else(|e| e.into_inner());
+            let state = live_cap_state().lock_unpoison();
             state
                 .create_cells
                 .get(&pos)
@@ -304,7 +301,7 @@ fn live_cap_extract_item(
     }
     let pos = FactoryPos::new(dim.raw() as i32, x, y, z);
     let held_duct = {
-        let state = live_cap_state().lock().unwrap_or_else(|e| e.into_inner());
+        let state = live_cap_state().lock_unpoison();
         state.create_cells.get(&pos).is_some_and(|id| {
             matches!(
                 live_duct_kind(id),
@@ -502,8 +499,7 @@ fn live_cap_profile_endpoints(
     #[cfg(feature = "create-offload")]
     {
         let bridge = mod_offload_bridge()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         for profile in &bridge.profiles {
             let endpoints = profile.capability_endpoints_for(block_id);
             if !endpoints.is_empty() {
@@ -526,7 +522,7 @@ fn live_cap_register_profile_block(dim: DimId, x: i32, y: i32, z: i32, block_id:
     let Some(endpoints) = live_cap_profile_endpoints(block_id) else {
         return false;
     };
-    let mut state = live_cap_state().lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = live_cap_state().lock_unpoison();
     let mut bus = live_cap_bus_guard();
     endpoints.register_into(&mut bus, &coord);
     state.profile_cells.insert(coord);
@@ -548,7 +544,7 @@ fn live_cap_sync_profile_endpoint(dim: DimId, x: i32, y: i32, z: i32, st: u32) {
         .as_deref()
         .is_some_and(|id| live_cap_register_profile_block(dim, x, y, z, id));
     if !registered {
-        let mut state = live_cap_state().lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = live_cap_state().lock_unpoison();
         if state.profile_cells.remove(&coord) {
             live_cap_remove_endpoints(&mut live_cap_bus_guard(), &coord);
         }
@@ -560,7 +556,7 @@ fn live_cap_sync_profile_endpoint(dim: DimId, x: i32, y: i32, z: i32, st: u32) {
 /// wake a sleeping pot like a manual insert would.
 #[cfg(feature = "mod-suite")]
 fn live_cap_notify_pot_fed(coord: &BlockCoord) {
-    let mut suite = live_mod_suite().lock().unwrap_or_else(|e| e.into_inner());
+    let mut suite = live_mod_suite().lock_unpoison();
     if !suite.active {
         return;
     }
@@ -606,5 +602,5 @@ fn live_cap_bus_step() {
 #[cfg(feature = "mod-suite")]
 fn live_cap_reset() {
     *live_cap_bus_guard() = BlockCapabilityBus::new();
-    *live_cap_state().lock().unwrap_or_else(|e| e.into_inner()) = LiveCapState::default();
+    *live_cap_state().lock_unpoison() = LiveCapState::default();
 }

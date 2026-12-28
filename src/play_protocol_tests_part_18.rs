@@ -193,8 +193,7 @@ mod portal_entity_and_sleep_rule_tests {
             let cooldowns = NON_PLAYER_PORTAL_COOLDOWN
                 .get()
                 .expect("armed by the call above")
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             assert_eq!(
                 cooldowns.get(&eid),
                 Some(&PortalCooldown {
@@ -211,8 +210,7 @@ mod portal_entity_and_sleep_rule_tests {
         let cooldowns = NON_PLAYER_PORTAL_COOLDOWN
             .get()
             .expect("armed by the call above")
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         assert!(
             !cooldowns.contains_key(&eid),
             "a zeroed row outside a portal is dropped"
@@ -894,7 +892,7 @@ mod vp2_item_use_entity_component_tests {
     /// the use path writes.
     fn fixture(eid: i32) -> (Arc<Client>, TcpStream) {
         let (client, peer) = crate::effect_tests::client_pair_with_eid(eid);
-        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) = (
+        *client.pos.lock_unpoison() = (
             CELL.0 as f64 + 0.5,
             CELL.1 as f64,
             CELL.2 as f64 + 0.5,
@@ -907,8 +905,7 @@ mod vp2_item_use_entity_component_tests {
 
     fn held(me: &Arc<Client>, slot: i16) -> Stack {
         me.inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(&slot)
             .cloned()
             .unwrap_or((0, 0, Vec::new()))
@@ -916,8 +913,7 @@ mod vp2_item_use_entity_component_tests {
 
     fn inventory_stacks(me: &Arc<Client>) -> Vec<Stack> {
         me.inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .values()
             .cloned()
             .collect()
@@ -937,7 +933,7 @@ mod vp2_item_use_entity_component_tests {
         let previous = block_at(CELL.0, CELL.1, CELL.2);
         set_block(CELL.0, CELL.1, CELL.2, water);
 
-        me.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        me.inv.lock_unpoison().insert(
             slot,
             (
                 name_to_item("glass_bottle").expect("glass bottle"),
@@ -990,7 +986,7 @@ mod vp2_item_use_entity_component_tests {
         );
 
         set_block(CELL.0, CELL.1, CELL.2, previous);
-        me.inv.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        me.inv.lock_unpoison().clear();
     }
 
     /// With infinite materials the empty bottle stays in the hand and the
@@ -1000,15 +996,14 @@ mod vp2_item_use_entity_component_tests {
         crate::test_support::require_vanilla_data();
         let _guard = world_guard();
         let (me, _peer) = fixture(42_432);
-        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 1;
+        *me.gm.lock_unpoison() = 1;
         let slot = held_player_menu_slot(0);
         let water = name_to_state("water").expect("water block state");
         let previous = block_at(CELL.0, CELL.1, CELL.2);
         set_block(CELL.0, CELL.1, CELL.2, water);
         let bottle = name_to_item("glass_bottle").expect("glass bottle");
         me.inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(slot, (bottle, 1, Vec::new()));
 
         use_on(&me, 0, CELL, 1);
@@ -1021,7 +1016,7 @@ mod vp2_item_use_entity_component_tests {
         );
 
         set_block(CELL.0, CELL.1, CELL.2, previous);
-        me.inv.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        me.inv.lock_unpoison().clear();
     }
 
     /// `SpawnEggItem.useOn` + `EntityType.spawn(level, stack, ...)`: the egg's
@@ -1055,7 +1050,7 @@ mod vp2_item_use_entity_component_tests {
         let custom_name = nbt_string("Egg Name");
 
         let egg = name_to_item("cow_spawn_egg").expect("cow spawn egg");
-        me.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        me.inv.lock_unpoison().insert(
             slot,
             (
                 egg,
@@ -1067,8 +1062,7 @@ mod vp2_item_use_entity_component_tests {
             ),
         );
         let before: HashSet<i32> = mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .map(|mob| mob.eid)
             .collect();
@@ -1076,8 +1070,7 @@ mod vp2_item_use_entity_component_tests {
         use_on(&me, 0, CELL, 1);
 
         let spawned = mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .find(|mob| {
                 !before.contains(&mob.eid) && mob.etype == name_to_etype("minecraft:cow").unwrap()
@@ -1085,13 +1078,13 @@ mod vp2_item_use_entity_component_tests {
             .cloned()
             .expect("the egg spawned a cow");
         assert_eq!(held(&me, slot).1, 1, "one egg consumed");
-        let (x, y, z, ..) = *spawned.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let (x, y, z, ..) = *spawned.pos.lock_unpoison();
         assert_eq!(
             (x.floor() as i32, y.floor() as i32, z.floor() as i32),
             (CELL.0, CELL.1 + 1, CELL.2)
         );
         assert_eq!(
-            *spawned.hp.lock().unwrap_or_else(|e| e.into_inner()),
+            *spawned.hp.lock_unpoison(),
             7.0,
             "entity_data Health wins over the type default"
         );
@@ -1111,7 +1104,7 @@ mod vp2_item_use_entity_component_tests {
         );
 
         set_block(CELL.0, CELL.1, CELL.2, previous);
-        me.inv.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        me.inv.lock_unpoison().clear();
         remove_live_mob(spawned.eid);
     }
 
@@ -1148,7 +1141,7 @@ mod vp2_item_use_entity_component_tests {
             .insert(mob.eid, -12_000);
         set_mob_variant(&mob, |rolls| rolls.axolotl_variant = Some(2));
 
-        me.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        me.inv.lock_unpoison().insert(
             slot,
             (
                 name_to_item("water_bucket").expect("water bucket"),
@@ -1162,8 +1155,7 @@ mod vp2_item_use_entity_component_tests {
         );
         assert!(
             mobs()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .iter()
                 .all(|live| live.eid != mob.eid),
             "Bucketable.interactWithBucket discards the mob"
@@ -1184,10 +1176,9 @@ mod vp2_item_use_entity_component_tests {
         let floor_below = block_at(CELL.0, CELL.1 - 1, CELL.2);
         let stone = name_to_state("stone").expect("stone block state");
         set_block(CELL.0, CELL.1 - 1, CELL.2, stone);
-        me.pos.lock().unwrap_or_else(|e| e.into_inner()).4 = 90.0;
+        me.pos.lock_unpoison().4 = 90.0;
         let before: HashSet<i32> = mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .map(|live| live.eid)
             .collect();
@@ -1207,14 +1198,13 @@ mod vp2_item_use_entity_component_tests {
             "BucketItem.use returns the empty bucket"
         );
         let released = mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .find(|live| !before.contains(&live.eid) && live.etype == axolotl_type)
             .cloned()
             .expect("the bucket released an axolotl");
         assert_eq!(
-            *released.hp.lock().unwrap_or_else(|e| e.into_inner()),
+            *released.hp.lock_unpoison(),
             4.0,
             "Bucketable.loadDefaultDataFromBucketTag restores Health"
         );
@@ -1237,7 +1227,7 @@ mod vp2_item_use_entity_component_tests {
 
         set_block(CELL.0, CELL.1, CELL.2, previous);
         set_block(CELL.0, CELL.1 - 1, CELL.2, floor_below);
-        me.inv.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        me.inv.lock_unpoison().clear();
         { let mut s = entity_sides(); s.persistence_flags.remove(&(released.eid)); s.picked_up_items.remove(&(released.eid)); }
         remove_live_mob(released.eid);
     }
@@ -1272,11 +1262,11 @@ mod gamemaster_editor_packet_tests {
 
     impl EditorWorld {
         fn take() -> Self {
-            let ops = ops_registry().lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let ops = ops_registry().lock_unpoison().clone();
             let clients =
-                std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner()));
+                std::mem::take(&mut *clients().lock_unpoison());
             let block_entities = std::mem::take(
-                &mut *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()),
+                &mut *unified_block_entities().lock_unpoison(),
             );
             Self {
                 clients,
@@ -1288,10 +1278,10 @@ mod gamemaster_editor_packet_tests {
 
     impl std::ops::Drop for EditorWorld {
         fn drop(&mut self) {
-            *clients().lock().unwrap_or_else(|e| e.into_inner()) =
+            *clients().lock_unpoison() =
                 std::mem::take(&mut self.clients);
-            *ops_registry().lock().unwrap_or_else(|e| e.into_inner()) = self.ops.clone();
-            *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()) =
+            *ops_registry().lock_unpoison() = self.ops.clone();
+            *unified_block_entities().lock_unpoison() =
                 std::mem::take(&mut self.block_entities);
         }
     }
@@ -1323,9 +1313,9 @@ mod gamemaster_editor_packet_tests {
         client.eid = eid;
         client.name = name.to_string();
         client.uuid = [0x60u8; 16];
-        *client.gm.lock().unwrap_or_else(|e| e.into_inner()) = gamemode;
-        *client.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Overworld;
-        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) = (
+        *client.gm.lock_unpoison() = gamemode;
+        *client.dim.lock_unpoison() = DimId::Overworld;
+        *client.pos.lock_unpoison() = (
             f64::from(cell.0) + 0.5,
             f64::from(cell.1),
             f64::from(cell.2) + 0.5,
@@ -1335,19 +1325,16 @@ mod gamemaster_editor_packet_tests {
         );
         client
             .chunks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert((cell.0 >> 4, cell.2 >> 4));
         if operator {
             ops_registry()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .set(name, 4, false);
         }
         let me = Arc::new(client);
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(Arc::clone(&me));
         (me, peer)
     }
@@ -1893,8 +1880,7 @@ mod gamemaster_editor_packet_tests {
         set_block(JIGSAW_CELL.0, JIGSAW_CELL.1, JIGSAW_CELL.2, block_state("stone"));
         assert_eq!(apply_jigsaw_generate(DimId::Overworld, JIGSAW_CELL, 99, false), 0);
         let recorded = jigsaw_generate_requests()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(&(DimId::Overworld, JIGSAW_CELL.0, JIGSAW_CELL.1, JIGSAW_CELL.2))
             .copied();
         assert_eq!(recorded, Some((20, false)), "levels clamped to 0..=20");

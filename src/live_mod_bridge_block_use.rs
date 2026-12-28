@@ -53,12 +53,12 @@ fn live_mod_cooking_pot_use(
     held_item: &str,
 ) -> Option<(u32, Vec<u8>)> {
     let batch = {
-        let suite = live_mod_suite().lock().unwrap_or_else(|e| e.into_inner());
+        let suite = live_mod_suite().lock_unpoison();
         if !suite.active {
             return None;
         }
         let adapter = suite.cooking_pots.get(&(dim, x, y, z))?;
-        let guard = adapter.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = adapter.lock_unpoison();
         live_mod_gui_v1_cooking_pot_batch(guard.pot())
     };
     let accepted = live_cap_insert_item(dim, x, y, z, None, held_item, 1, &[], false);
@@ -86,8 +86,7 @@ pub fn live_mod_block_on_use(
 ) -> Option<LiveModUseOutcome> {
     let dim = DimId::from_raw(dim);
     if !live_mod_suite()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .active
     {
         return None;

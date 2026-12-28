@@ -47,6 +47,7 @@
 //! the same numbers per stage for the tick profiler, and
 //! `MEGU_TICKPAR_PROF=1` prints a summary line every 64 resolved batches.
 
+use megu_core::MutexExt;
 use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicI64, AtomicI8, AtomicU64, AtomicUsize, Ordering};
@@ -440,7 +441,7 @@ pub(crate) struct MobTargeting {
 /// tag (falling back to `PiglinBehavior::hostile_to` when datapack tags are
 /// not mounted).
 fn player_wearing_gold_armor(client: &Client) -> bool {
-    let inv = client.inv.lock().unwrap_or_else(|e| e.into_inner());
+    let inv = client.inv.lock_unpoison();
     let mut names: Vec<&str> = Vec::with_capacity(4);
     for slot in 5i16..=8 {
         let Some(stack) = inv.get(&slot) else {
@@ -477,15 +478,14 @@ impl MobTargeting {
         }
         for r in &self.stare {
             let client = &players[r.player].client;
-            let live5 = *client.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let live5 = *client.pos.lock_unpoison();
             if live5 != r.pos5 {
                 return false;
             }
             if let Some(recorded_head) = &r.helmet {
                 let live_head = client
                     .inv
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .get(&5)
                     .and_then(|stack| item_to_name(stack.0).map(str::to_owned))
                     .unwrap_or_default();
@@ -567,8 +567,7 @@ fn pet_probe(
     players: &[TargetPlayer],
 ) -> PetPlan {
     let state = live_mob_states()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&eid)
         .and_then(|state| match &state.behavior {
             Some(MobBehaviorState::Cat(pet) | MobBehaviorState::Wolf(pet)) => {
@@ -681,7 +680,7 @@ fn compute_targeting(
                     if !hostile || p.dim != dim || !p.attackable {
                         continue;
                     }
-                    let pos5 = *p.client.pos.lock().unwrap_or_else(|e| e.into_inner());
+                    let pos5 = *p.client.pos.lock_unpoison();
                     let (px, py, pz, pyaw, ppitch, ..) = pos5;
                     if entity_distance_sq(position, (px, py, pz)) > 64.0f64.powi(2) {
                         stare.push(StareRead { player: i, pos5, helmet: None });
@@ -698,8 +697,7 @@ fn compute_targeting(
                     let head = p
                         .client
                         .inv
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .lock_unpoison()
                         .get(&5)
                         .and_then(|stack| item_to_name(stack.0).map(str::to_owned))
                         .unwrap_or_default();
@@ -821,7 +819,7 @@ where
             return;
         }
         {
-            let mut results = self.results.lock().unwrap_or_else(|e| e.into_inner());
+            let mut results = self.results.lock_unpoison();
             for (idx, slot) in resolved {
                 results[idx] = Some(slot);
             }
@@ -836,7 +834,7 @@ where
     fn fail_range(&self, start: usize, end: usize) {
         let mut failed = false;
         {
-            let mut results = self.results.lock().unwrap_or_else(|e| e.into_inner());
+            let mut results = self.results.lock_unpoison();
             for idx in start..end {
                 if self.inputs[idx].is_some() && results[idx].is_none() {
                     results[idx] = Some(StageSlot::Failed);
@@ -913,7 +911,7 @@ where
         if i >= self.len || i >= shared.inputs.len() || shared.inputs[i].is_none() {
             return None;
         }
-        let mut results = shared.results.lock().unwrap_or_else(|e| e.into_inner());
+        let mut results = shared.results.lock_unpoison();
         loop {
             if let Some(slot) = results[i].take() {
                 return match slot {
@@ -1147,7 +1145,7 @@ impl Pool {
     /// takes its inline path instead of parking on a batch no worker drains.
     fn ensure_spawned(&self) -> bool {
         *self.spawned.get_or_init(|| {
-            let mut handles = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+            let mut handles = self.handles.lock_unpoison();
             let mut ok = true;
             for i in 0..self.workers {
                 let shared = Arc::clone(&self.shared);
@@ -1182,7 +1180,7 @@ impl Pool {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, PoolState> {
-        self.shared.state.lock().unwrap_or_else(|e| e.into_inner())
+        self.shared.state.lock_unpoison()
     }
 
     /// Set the stop flag, wake every worker and join them.
@@ -1207,7 +1205,7 @@ impl Pool {
         self.shared.work_cv.notify_all();
         let me = std::thread::current().id();
         let mut skipped_self = false;
-        let mut handles = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+        let mut handles = self.handles.lock_unpoison();
         for h in handles.drain(..) {
             // A job that drops the last owner runs inside its own worker: it
             // cannot join itself, and by the time this returns that loop has
@@ -1241,7 +1239,7 @@ impl PoolShared {
         let _live = LiveGuard(&self.live);
         loop {
             let work = {
-                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut state = self.state.lock_unpoison();
                 loop {
                     if let Some(w) = state.pending.pop_front() {
                         break w;
@@ -1454,8 +1452,8 @@ pub(crate) fn mob_plans(
     let mut inputs: Vec<Option<MobJobInput>> = Vec::with_capacity(mobs_snap.len());
     for (i, m) in mobs_snap.iter().enumerate() {
         let mut job = None;
-        if !dead[i] && hot[i] && *m.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0 {
-            let pos_guard = m.pos.lock().unwrap_or_else(|e| e.into_inner());
+        if !dead[i] && hot[i] && *m.hp.lock_unpoison() > 0.0 {
+            let pos_guard = m.pos.lock_unpoison();
             let pos = (pos_guard.0, pos_guard.1, pos_guard.2);
             let cell = [
                 pos.0.floor() as i32,
@@ -1471,7 +1469,7 @@ pub(crate) fn mob_plans(
                     job = Some(MobJobInput {
                         mob: m.clone(),
                         pos,
-                        hurt_at: *m.hurt_at.lock().unwrap_or_else(|e| e.into_inner()),
+                        hurt_at: *m.hurt_at.lock_unpoison(),
                         eye_height: spec.eye_height,
                     });
                 }
@@ -1517,16 +1515,16 @@ pub(crate) struct MobFields {
 /// fallback both call this, so the two paths cannot drift apart.
 pub(crate) fn mob_fields(mob: &Mob) -> MobFields {
     MobFields {
-        pos: *mob.pos.lock().unwrap_or_else(|e| e.into_inner()),
-        hp: *mob.hp.lock().unwrap_or_else(|e| e.into_inner()),
-        last_hit: *mob.last_hit.lock().unwrap_or_else(|e| e.into_inner()),
-        hurt_at: *mob.hurt_at.lock().unwrap_or_else(|e| e.into_inner()),
-        last_hurt_tick: *mob.last_hurt_tick.lock().unwrap_or_else(|e| e.into_inner()),
-        fuse: *mob.fuse.lock().unwrap_or_else(|e| e.into_inner()),
-        fire_ticks: *mob.fire_ticks.lock().unwrap_or_else(|e| e.into_inner()),
-        love: *mob.love.lock().unwrap_or_else(|e| e.into_inner()),
-        air: *mob.air.lock().unwrap_or_else(|e| e.into_inner()),
-        vel: *mob.vel.lock().unwrap_or_else(|e| e.into_inner()),
+        pos: *mob.pos.lock_unpoison(),
+        hp: *mob.hp.lock_unpoison(),
+        last_hit: *mob.last_hit.lock_unpoison(),
+        hurt_at: *mob.hurt_at.lock_unpoison(),
+        last_hurt_tick: *mob.last_hurt_tick.lock_unpoison(),
+        fuse: *mob.fuse.lock_unpoison(),
+        fire_ticks: *mob.fire_ticks.lock_unpoison(),
+        love: *mob.love.lock_unpoison(),
+        air: *mob.air.lock_unpoison(),
+        vel: *mob.vel.lock_unpoison(),
     }
 }
 
@@ -1674,7 +1672,7 @@ mod tests {
         std::thread::spawn(move || {
             for (idx, pos) in [(2usize, pos_c), (0, pos_a), (1, pos_b)] {
                 std::thread::sleep(Duration::from_millis(10));
-                writer.results.lock().unwrap_or_else(|e| e.into_inner())[idx] =
+                writer.results.lock_unpoison()[idx] =
                     Some(StageSlot::Done(Box::new(stub_plan(pos))));
                 writer.done_cv.notify_all();
             }
@@ -2059,32 +2057,31 @@ mod tests {
             spectators: vec![(0, client.is_spectator())],
             stare: vec![StareRead {
                 player: 0,
-                pos5: *client.pos.lock().unwrap_or_else(|e| e.into_inner()),
+                pos5: *client.pos.lock_unpoison(),
                 helmet: None,
             }],
             gold_armor: Vec::new(),
         };
         assert!(t.inputs_live(&players));
         // A spectator-flag flip invalidates the recorded reads.
-        *client.gm.lock().unwrap_or_else(|e| e.into_inner()) = 3;
+        *client.gm.lock_unpoison() = 3;
         assert!(!t.inputs_live(&players));
-        *client.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        *client.gm.lock_unpoison() = 0;
         assert!(t.inputs_live(&players));
         // A moved player (stare pose read) invalidates too.
-        let mut pos = *client.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pos = *client.pos.lock_unpoison();
         pos.0 += 8.0;
-        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) = pos;
+        *client.pos.lock_unpoison() = pos;
         assert!(!t.inputs_live(&players));
         pos.0 -= 8.0;
-        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) = pos;
+        *client.pos.lock_unpoison() = pos;
         assert!(t.inputs_live(&players));
         // A helmet-slot change invalidates only when it was recorded.
         t.stare[0].helmet = Some(String::new());
         assert!(t.inputs_live(&players));
         client
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(5, (crate::name_to_item("minecraft:carved_pumpkin").unwrap(), 1, Vec::new()));
         assert!(!t.inputs_live(&players));
     }
@@ -2321,7 +2318,7 @@ mod tests {
             for (k, mobs_k) in per_dim.iter().enumerate() {
                 let mut row = Vec::with_capacity(mobs_k.len());
                 for (i, mob) in mobs_k.iter().enumerate() {
-                    let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                    let (x, y, z, ..) = *mob.pos.lock_unpoison();
                     row.push(sets[k].take_valid(i, (x, y, z)));
                 }
                 committed.push(row);
@@ -2353,11 +2350,11 @@ mod tests {
     #[cfg(megu_vanilla_data)]
     fn plan_job(mob: &Arc<Mob>) -> Option<MobJobInput> {
         let spec = entity_spec_by_id(mob.etype)?;
-        let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let (x, y, z, ..) = *mob.pos.lock_unpoison();
         Some(MobJobInput {
             mob: mob.clone(),
             pos: (x, y, z),
-            hurt_at: *mob.hurt_at.lock().unwrap_or_else(|e| e.into_inner()),
+            hurt_at: *mob.hurt_at.lock_unpoison(),
             eye_height: spec.eye_height,
         })
     }

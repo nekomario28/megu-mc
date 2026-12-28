@@ -480,19 +480,19 @@ fn bed_use_preflight(dim: DimId, x: i32, y: i32, z: i32) -> BedUseDecision {
 /// `occupied=false` on the bed halves. Returns whether one was woken.
 fn bed_kick_villager_out_of_bed(dim: DimId, head: (i32, i32, i32)) -> bool {
     let candidates: Vec<Arc<Mob>> = {
-        let list = mobs().lock().unwrap_or_else(|e| e.into_inner());
+        let list = mobs().lock_unpoison();
         list.iter()
             .filter(|mob| {
                 mob.dim == dim
                     && etype_is(mob.etype, "villager")
-                    && *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0
+                    && *mob.hp.lock_unpoison() > 0.0
             })
             .cloned()
             .collect()
     };
     let mut kicked_eid = None;
     for mob in candidates {
-        let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let (mx, my, mz, ..) = *mob.pos.lock_unpoison();
         let inside = mx >= f64::from(head.0)
             && mx < f64::from(head.0 + 1)
             && my >= f64::from(head.1)
@@ -503,8 +503,7 @@ fn bed_kick_villager_out_of_bed(dim: DimId, head: (i32, i32, i32)) -> bool {
             continue;
         }
         let sleeping = live_villagers()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(&mob.eid)
             .is_some_and(|villager| villager.sleeping);
         if sleeping {
@@ -516,8 +515,7 @@ fn bed_kick_villager_out_of_bed(dim: DimId, head: (i32, i32, i32)) -> bool {
         return false;
     };
     if let Some(villager) = live_villagers()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get_mut(&eid)
     {
         villager.sleeping = false;
@@ -532,7 +530,7 @@ fn use_bed(me: &Arc<Client>, dim: DimId, clicked: (i32, i32, i32)) {
         BedUseDecision::Handled => {}
         BedUseDecision::Occupied => {
             let _ = send_packet(
-                &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                &mut me.sock.lock_unpoison(),
                 0x4c,
                 translate_component_nbt("block.minecraft.bed.occupied"),
             );
@@ -541,20 +539,19 @@ fn use_bed(me: &Arc<Client>, dim: DimId, clicked: (i32, i32, i32)) {
             let occupied = client_snapshot().iter().any(|c| {
                 c.eid != me.eid
                     && c.sleeping
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .lock_unpoison()
                         .is_some_and(|s| s.bed == head)
             });
-            let angle = me.pos.lock().unwrap_or_else(|e| e.into_inner()).3;
+            let angle = me.pos.lock_unpoison().3;
             let position = (
                 f64::from(head.0) + 0.5,
                 f64::from(head.1) + 1.0,
                 f64::from(head.2) + 0.5,
             );
-            *me.spawn_pt.lock().unwrap_or_else(|e| e.into_inner()) =
+            *me.spawn_pt.lock_unpoison() =
                 Some((position.0, position.1, position.2, angle));
-            *me.spawn_dim.lock().unwrap_or_else(|e| e.into_inner()) = dim;
-            let inventory = me.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            *me.spawn_dim.lock_unpoison() = dim;
+            let inventory = me.inv.lock_unpoison().clone();
             let mut snapshot = PlayerSave::capture(me, client_dim_pos(me), &inventory);
             snapshot.respawn = Some(SpawnTarget {
                 kind: SpawnTargetKind::Bed,
@@ -564,24 +561,23 @@ fn use_bed(me: &Arc<Client>, dim: DimId, clicked: (i32, i32, i32)) {
                 forced: false,
             });
             saved_players()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .insert(me.uuid, snapshot);
             let mut spawn = Vec::new();
             write_pos(&mut spawn, head.0, head.1, head.2);
             spawn.extend_from_slice(&angle.to_be_bytes());
             let _ = send_packet(
-                &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                &mut me.sock.lock_unpoison(),
                 0x56,
                 spawn,
             );
             let _ = send_packet(
-                &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                &mut me.sock.lock_unpoison(),
                 0x6c,
                 system_chat("Respawn point set"),
             );
             let sleep_ok = sleep_window_open();
-            let creative = *me.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1;
+            let creative = *me.gm.lock_unpoison() == 1;
             let monsters_nearby = !creative && {
                 let (bx, by, bz) = (
                     f64::from(head.0) + 0.5,
@@ -589,18 +585,17 @@ fn use_bed(me: &Arc<Client>, dim: DimId, clicked: (i32, i32, i32)) {
                     f64::from(head.2) + 0.5,
                 );
                 mobs()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .iter()
                     .any(|m| {
                         if m.dim != dim
-                            || *m.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0
+                            || *m.hp.lock_unpoison() <= 0.0
                             || entity_category_1211(m.etype) != EntityMobCategory::Monster
                         {
                             return false;
                         }
                         let (mx, my, mz, ..) =
-                            *m.pos.lock().unwrap_or_else(|e| e.into_inner());
+                            *m.pos.lock_unpoison();
                         (mx - bx).abs() <= 8.0
                             && (my - by).abs() <= 5.0
                             && (mz - bz).abs() <= 8.0
@@ -617,7 +612,7 @@ fn use_bed(me: &Arc<Client>, dim: DimId, clicked: (i32, i32, i32)) {
                     "block.minecraft.bed.not_safe"
                 };
                 let _ = send_packet(
-                    &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                    &mut me.sock.lock_unpoison(),
                     0x4c,
                     translate_component_nbt(key),
                 );
@@ -913,8 +908,8 @@ mod survival_block_parity_tests {
         set_block_dim(nether, head.0, head.1, head.2, bed_state(reg, "head", "south"));
         set_block_dim(nether, foot.0, foot.1, foot.2, bed_state(reg, "foot", "south"));
         let (client, mut peer) = crate::effect_tests::client_pair();
-        *client.dim.lock().unwrap_or_else(|e| e.into_inner()) = nether;
-        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) = (
+        *client.dim.lock_unpoison() = nether;
+        *client.pos.lock_unpoison() = (
             f64::from(head.0) + 20.5,
             f64::from(head.1),
             f64::from(head.2) + 0.5,
@@ -924,7 +919,7 @@ mod survival_block_parity_tests {
         );
         let me = Arc::new(client);
         let old_clients = std::mem::replace(
-            &mut *clients().lock().unwrap_or_else(|e| e.into_inner()),
+            &mut *clients().lock_unpoison(),
             vec![Arc::clone(&me)],
         );
         use_bed(&me, nether, foot);
@@ -949,7 +944,7 @@ mod survival_block_parity_tests {
         );
         assert_eq!(block_at_dim(nether, head.0, head.1, head.2), 0);
         assert_eq!(block_at_dim(nether, foot.0, foot.1, foot.2), 0);
-        *clients().lock().unwrap_or_else(|e| e.into_inner()) = old_clients;
+        *clients().lock_unpoison() = old_clients;
         world_rng::restore(old_rng);
 
         // Working dimension: occupied=true refuses and never overwrites spawn.
@@ -964,11 +959,11 @@ mod survival_block_parity_tests {
         let (client, _peer) = crate::effect_tests::client_pair();
         let me = Arc::new(client);
         let sentinel: (f64, f64, f64, f32) = (1.25, 2.5, 3.75, 12.0);
-        *me.spawn_pt.lock().unwrap_or_else(|e| e.into_inner()) = Some(sentinel);
-        *me.spawn_dim.lock().unwrap_or_else(|e| e.into_inner()) = ow;
+        *me.spawn_pt.lock_unpoison() = Some(sentinel);
+        *me.spawn_dim.lock_unpoison() = ow;
         use_bed(&me, ow, bfoot);
         assert_eq!(
-            *me.spawn_pt.lock().unwrap_or_else(|e| e.into_inner()),
+            *me.spawn_pt.lock_unpoison(),
             Some(sentinel),
             "occupied bed must not overwrite the respawn point"
         );
@@ -1005,23 +1000,21 @@ mod survival_block_parity_tests {
         villager.home = Some(vhead);
         villager.sleeping = true;
         live_villagers()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(spawned.eid, villager);
         let (client, _peer) = crate::effect_tests::client_pair();
         let me = Arc::new(client);
-        *me.spawn_pt.lock().unwrap_or_else(|e| e.into_inner()) = Some(sentinel);
-        *me.spawn_dim.lock().unwrap_or_else(|e| e.into_inner()) = ow;
+        *me.spawn_pt.lock_unpoison() = Some(sentinel);
+        *me.spawn_dim.lock_unpoison() = ow;
         use_bed(&me, ow, vfoot);
         assert_eq!(
-            *me.spawn_pt.lock().unwrap_or_else(|e| e.into_inner()),
+            *me.spawn_pt.lock_unpoison(),
             Some(sentinel),
             "kicking a villager must not set the player's respawn point"
         );
         assert!(
             !live_villagers()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&spawned.eid)
                 .is_some_and(|villager| villager.sleeping),
             "sleeping villager is woken"
@@ -1032,8 +1025,7 @@ mod survival_block_parity_tests {
             "kickVillagerOutOfBed clears occupied on the bed"
         );
         let _ = live_villagers()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&spawned.eid);
         let _ = remove_live_mob(spawned.eid);
         set_block_dim(ow, vhead.0, vhead.1, vhead.2, 0);

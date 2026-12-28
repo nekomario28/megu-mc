@@ -4,7 +4,7 @@
 // `StoreGuard<S, T>` provides safe, zero-`unsafe` field-projected `Deref`/`DerefMut`
 // access into any unified `OnceLock<Mutex<S>>` store (`WorldRuntimeStore`,
 // `EntitySideStore`, `PlayerSessionStore`), eliminating both per-store guard
-// duplication and thousands of `.lock().unwrap_or_else(|e| e.into_inner())` chains.
+// duplication and thousands of `.lock_unpoison()` chains.
 //
 // `WorldRuntimeStore` owns 27 world-scoped transient entity lists and
 // coordinate-indexed tick registries behind a single resettable root so world
@@ -99,8 +99,7 @@ static WORLD_RUNTIME: OnceLock<Mutex<WorldRuntimeStore>> = OnceLock::new();
 pub(crate) fn world_runtime() -> std::sync::MutexGuard<'static, WorldRuntimeStore> {
     WORLD_RUNTIME
         .get_or_init(Mutex::default)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
 }
 
 impl WorldRuntimeStore {

@@ -23,8 +23,8 @@ static POS_STORE: Registry<String, DimPosRot> = OnceLock::new();
 
 /// The position record a client leaves behind: its live dimension plus coordinates/look.
 fn client_dim_pos(c: &Client) -> DimPosRot {
-    let dim = c.dim.lock().unwrap_or_else(|e| e.into_inner());
-    let p = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let dim = c.dim.lock_unpoison();
+    let p = *c.pos.lock_unpoison();
     (*dim, p.0, p.1, p.2, p.3, p.4)
 }
 
@@ -161,7 +161,7 @@ fn player_extra_saves() -> &'static LockedMap<[u8; 16], PlayerExtraSave> {
 }
 
 fn mutate_player_extra_save(uuid: [u8; 16], mutate: impl FnOnce(&mut PlayerExtraSave)) {
-    let mut extras = player_extra_saves().lock().unwrap_or_else(|e| e.into_inner());
+    let mut extras = player_extra_saves().lock_unpoison();
     if !extras.contains_key(&uuid) && extras.len() >= MAX_SAVED_PLAYER_EXTRAS {
         if let Some(stale) = extras.keys().min().copied() {
             extras.remove(&stale);
@@ -172,8 +172,7 @@ fn mutate_player_extra_save(uuid: [u8; 16], mutate: impl FnOnce(&mut PlayerExtra
 
 fn saved_player_seen_credits(uuid: &[u8; 16]) -> bool {
     player_extra_saves()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(uuid)
         .is_some_and(|extra| extra.seen_credits)
 }
@@ -184,8 +183,7 @@ fn set_saved_player_seen_credits(uuid: [u8; 16], seen: bool) {
 
 fn saved_player_enchantment_seed(uuid: &[u8; 16]) -> Option<i32> {
     player_extra_saves()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(uuid)
         .and_then(|extra| extra.enchantment_seed)
 }
@@ -211,15 +209,13 @@ fn end_dragon_fight_slot() -> &'static Mutex<Option<EndDragonFightSave>> {
 
 fn end_dragon_fight_save() -> Option<EndDragonFightSave> {
     end_dragon_fight_slot()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .clone()
 }
 
 fn set_end_dragon_fight_save(save: Option<EndDragonFightSave>) {
     *end_dragon_fight_slot()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = save;
+        .lock_unpoison() = save;
 }
 
 fn saved_players() -> &'static LockedMap<[u8; 16], PlayerSave> {
@@ -228,7 +224,7 @@ fn saved_players() -> &'static LockedMap<[u8; 16], PlayerSave> {
 }
 
 fn saved_value<T: Copy>(value: &Mutex<T>) -> T {
-    *value.lock().unwrap_or_else(|e| e.into_inner())
+    *value.lock_unpoison()
 }
 
 fn saved_slots(slots: &HashMap<i16, Stack>, range: std::ops::Range<i16>) -> HashMap<i16, Stack> {
@@ -245,7 +241,7 @@ fn saved_slots(slots: &HashMap<i16, Stack>, range: std::ops::Range<i16>) -> Hash
 impl PlayerSave {
     fn capture(client: &Client, position: DimPosRot, inventory: &HashMap<i16, Stack>) -> Self {
         let (xp_total, (xp_level, xp_progress)) = {
-            let total = client.xp.lock().unwrap_or_else(|e| e.into_inner());
+            let total = client.xp.lock_unpoison();
             let sessions = player_mechanism_sessions();
             (
                 *total,
@@ -253,7 +249,7 @@ impl PlayerSave {
             )
         };
         let respawn = {
-            let dim = client.spawn_dim.lock().unwrap_or_else(|e| e.into_inner());
+            let dim = client.spawn_dim.lock_unpoison();
             saved_value(&client.spawn_pt).map(|(x, y, z, angle)| {
                 let live = SpawnTarget {
                     kind: SpawnTargetKind::Legacy,
@@ -263,8 +259,7 @@ impl PlayerSave {
                     forced: false,
                 };
                 saved_players()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .get(&client.uuid)
                     .and_then(|save| save.respawn)
                     .filter(|saved| {
@@ -286,15 +281,13 @@ impl PlayerSave {
             })
         };
         let ender_chest = entity_containers()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(&EntityContainerKey::EnderChest(client.uuid))
             .map(|slots| saved_slots(slots, 0..27))
             .unwrap_or_default();
         let effects = client
             .effs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .map(|effect| (effect.id, effect.amp, effect.left))
             .collect();

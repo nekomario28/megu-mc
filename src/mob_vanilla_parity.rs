@@ -310,8 +310,7 @@ pub(crate) fn zombie_break_door_roll(draw: f64, special_multiplier: f32) -> bool
 fn can_break_doors_override(eid: i32) -> Option<bool> {
     with_entity_key(eid, |key| {
         data_entity_extras()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(key)
             .and_then(|tag| tag.get("CanBreakDoors"))
             .and_then(data_nbt_f64)
@@ -331,8 +330,7 @@ pub(crate) fn record_spawn_can_break_doors(mob: &Mob, tag: &ExecTag) {
         .is_some_and(|value| value != 0.0);
     with_entity_key(mob.eid, |key| {
         let mut extras = data_entity_extras()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         let entry = extras
             .entry(key.to_owned())
             .or_insert_with(|| ExecTag::Compound(Default::default()));
@@ -541,14 +539,14 @@ fn apply_one_arrow_effect_to_mob(
         if delta > 0.0 {
             let max_hp = entity_spec_by_id(m.etype).map_or(20.0, |spec| spec.max_health);
             let next_hp = {
-                let mut hp = lk(&m.hp);
+                let mut hp = m.hp.lock_unpoison();
                 *hp = (*hp + delta).min(max_hp);
                 *hp
             };
             broadcast_mob_meta(m.eid, 9, MetaValue::Float(next_hp));
         } else if delta < 0.0 {
             let next_hp = {
-                let mut hp = lk(&m.hp);
+                let mut hp = m.hp.lock_unpoison();
                 *hp = (*hp + delta).max(0.0);
                 *hp
             };

@@ -118,8 +118,7 @@ fn chunk_send_pass_locked(
                     forced_chunks.insert(c);
                     CHUNK_STALL_FORCED.fetch_add(1, Ordering::Relaxed);
                     chunk_packet_cache()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .lock_unpoison()
                         .seed_emitters(current_gen_seq(), dim, occluded, &[c], gen);
                     Some(build_chunk_frame_inline(*plan, gen, compression))
                 }
@@ -140,8 +139,7 @@ fn chunk_send_pass_locked(
         // every tick, and pairing must not re-lock per chunk.
         let interest = INTEREST_SNAPSHOT
             .get_or_init(|| Mutex::new(None))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .clone();
         // Chunks delivered with settled light encode it, so their neighbours
         // already had the emitters recorded and the resend would repeat
@@ -419,8 +417,7 @@ fn dim_type_wire_id(dim: DimId) -> i32 {
         return dim_type_wire_ids()[0];
     };
     let found = dim_type_entry_ids()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(spec.type_key)
         .copied();
     found.unwrap_or_else(|| dim_type_wire_ids()[0])

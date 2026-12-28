@@ -92,7 +92,7 @@
     struct Rules(Vec<(&'static str, i32)>);
     impl Rules {
         fn take(names: &[&'static str]) -> Self {
-            let rules = command_gamerules().lock().unwrap_or_else(|e| e.into_inner());
+            let rules = command_gamerules().lock_unpoison();
             let taken = names
                 .iter()
                 .map(|name| (*name, rules.get(name).copied().unwrap_or(-1)))
@@ -100,12 +100,12 @@
             Rules(taken)
         }
         fn set(&self, name: &'static str, value: i32) {
-            command_gamerules().lock().unwrap_or_else(|e| e.into_inner()).insert(name, value);
+            command_gamerules().lock_unpoison().insert(name, value);
         }
     }
     impl std::ops::Drop for Rules {
         fn drop(&mut self) {
-            let mut rules = command_gamerules().lock().unwrap_or_else(|e| e.into_inner());
+            let mut rules = command_gamerules().lock_unpoison();
             for (name, value) in self.0.drain(..) {
                 rules.insert(name, value);
             }
@@ -193,8 +193,7 @@
     impl std::ops::Drop for LiveCleanup {
         fn drop(&mut self) {
             clients()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .retain(|c| c.eid != self.eid);
             DIFFICULTY.store(self.difficulty, Ordering::Relaxed);
         }
@@ -302,7 +301,7 @@
             name_to_item("iron_helmet").unwrap(),
         );
         {
-            let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inv = me.inv.lock_unpoison();
             inv.insert(36, (sword, 1, Vec::new())); // selected hotbar
             inv.insert(45, (shield, 1, Vec::new())); // offhand
             inv.insert(5, (helm, 1, Vec::new()));
@@ -392,7 +391,7 @@
         let mut keepalive_sent_at = None;
         // The session loop hands the handler the connection's own view
         // distance, so the test does the same.
-        let mut view = *me.view.lock().unwrap_or_else(|e| e.into_inner());
+        let mut view = *me.view.lock_unpoison();
         let mut held_slot = 0i16;
         let mut chat_throttle = connection_limits::ChatThrottle::new(now);
         let mut move_guard = ingress_guard::MovementFloodGuard::new();
@@ -487,8 +486,7 @@
         let (me, mut peer) = loopback_client("TeleportAck", 42410);
         assert!(
             me.teleport
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .movement_allowed(),
             "a fresh connection has no outstanding teleport"
         );
@@ -519,12 +517,12 @@
         let saved_tick = TICK.load(Ordering::Relaxed);
         let at = (8.5, 80.0, 8.5);
         let first = {
-            let mut sync = me.teleport.lock().unwrap_or_else(|e| e.into_inner());
+            let mut sync = me.teleport.lock_unpoison();
             let id = sync.begin();
             sync.publish(at, i64::try_from(saved_tick).unwrap_or(i64::MAX));
             id
         };
-        *me.pos.lock().unwrap_or_else(|e| e.into_inner()) = (at.0, at.1, at.2, 30.0, -5.0, true);
+        *me.pos.lock_unpoison() = (at.0, at.1, at.2, 30.0, -5.0, true);
         let body = move_pos_rot(at.0, at.1, at.2, 30.0, -5.0, true);
 
         // Inside the window the frame is dropped and nothing goes out.
@@ -539,8 +537,7 @@
         );
         assert!(
             !me.teleport
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .movement_allowed(),
             "a discarded frame never confirms the teleport"
         );
@@ -599,9 +596,9 @@
         // A one-chunk window whose whole 3x3 ring this client already holds, so
         // the frame's chunk pump finds nothing to stream and the assertion
         // measures the seat rule alone.
-        *me.view.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        *me.view.lock_unpoison() = 0;
         {
-            let mut sent = me.chunks.lock().unwrap_or_else(|e| e.into_inner());
+            let mut sent = me.chunks.lock_unpoison();
             for cx in -1..=1 {
                 for cz in -1..=1 {
                     sent.insert((cx, cz));
@@ -611,12 +608,12 @@
         let seat = (8.5, 80.35, 8.5);
         let boat = NEXT_EID.fetch_add(1, Ordering::SeqCst);
         {
-            let mut live = mounts().lock().unwrap_or_else(|e| e.into_inner());
+            let mut live = mounts().lock_unpoison();
             live.registry
                 .register_vehicle(boat, VehicleKind::Boat, [seat.0, 80.0, seat.2]);
             live.registry.mount(boat, me.eid).expect("one free seat");
         }
-        *me.pos.lock().unwrap_or_else(|e| e.into_inner()) = (seat.0, seat.1, seat.2, 0.0, 0.0, true);
+        *me.pos.lock_unpoison() = (seat.0, seat.1, seat.2, 0.0, 0.0, true);
         let claim = (seat.0 + 3.0, seat.1, seat.2 - 2.0);
         let body = move_pos_rot(claim.0, claim.1, claim.2, 90.0, 12.0, false);
         assert!(matches!(
@@ -633,7 +630,7 @@
             "a passenger must never be corrected for following its seat"
         );
         assert_eq!(
-            *me.pos.lock().unwrap_or_else(|e| e.into_inner()),
+            *me.pos.lock_unpoison(),
             (seat.0, seat.1, seat.2, 90.0, 12.0, true),
             "the seat owns the position; the packet owns the look"
         );
@@ -648,17 +645,16 @@
             eid: me.eid,
             difficulty: DIFFICULTY.load(Ordering::Relaxed),
         };
-        clients().lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
+        clients().lock_unpoison().push(me.clone());
 
         // #131: hasPermission(2) — a non-operator is refused before the
         // difficulty ever changes; a level-4 operator is let through.
         assert!(!player_is_admin(&me.name), "default players are not operators");
         OPERATORS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(me.name.to_ascii_lowercase());
         assert!(player_is_admin(&me.name));
-        OPERATORS.lock().unwrap_or_else(|e| e.into_inner()).remove(&me.name.to_ascii_lowercase());
+        OPERATORS.lock_unpoison().remove(&me.name.to_ascii_lowercase());
 
         set_difficulty(0);
         assert_eq!(DIFFICULTY.load(Ordering::Relaxed), 0);
@@ -676,13 +672,11 @@
         let coal = name_to_item("coal").unwrap();
         test_region_warm_insert((0, 0));
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|_, e| !matches!(e, BlockEntity::Furnace(_)));
         for dim in [DimId::Nether, DimId::End] {
             unified_block_entities()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .insert_furnace(
                     (dim, 0, 70, 0),
                     Furnace {
@@ -702,7 +696,7 @@
             wake_furnace_at(dim, 0, 70, 0);
         }
         furnace_tick();
-        let guard = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        let guard = unified_block_entities().lock_unpoison();
         for dim in [DimId::Nether, DimId::End] {
             let furnace = guard
                 .furnace((dim, 0, 70, 0))
@@ -711,12 +705,10 @@
         }
         drop(guard);
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|_, e| !matches!(e, BlockEntity::Furnace(_)));
         furnace_due_queue()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .clear();
         test_region_warm_remove(&(0, 0));
     }
@@ -1032,21 +1024,21 @@
         if reg.name_of(glow) != "minecraft:glowstone" {
             return;
         }
-        pending_light_edits().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        pending_light_edits().lock_unpoison().clear();
         let pos = Position { x: 5, y: 70, z: 5 };
         // Two edits to the same cell inside one tick collapse into a single
         // queued entry carrying the first old and the last new — the drain
         // then feeds ONE edit_batch per dimension.
         note_light_edit(DimId::Overworld, pos, glow, 0);
         note_light_edit(DimId::Overworld, pos, 0, glow);
-        let edits = pending_light_edits().lock().unwrap_or_else(|e| e.into_inner());
+        let edits = pending_light_edits().lock_unpoison();
         let per_dim = edits.get(&DimId::Overworld).expect("queued");
         assert_eq!(per_dim.len(), 1, "same-cell edits coalesce");
         let (old, new) = per_dim.get(&pos).copied().unwrap();
         drop(edits);
         assert_eq!(old, light_properties(reg, glow));
         assert_eq!(new, light_properties(reg, glow));
-        pending_light_edits().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        pending_light_edits().lock_unpoison().clear();
     }
 
     #[test]
@@ -1157,20 +1149,18 @@
             difficulty: DIFFICULTY.load(Ordering::Relaxed),
         };
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(me.clone());
         let dirt = name_to_item("dirt").unwrap();
         // items index 20 == menu slot 20 (main inventory); hotbar is empty.
         me.inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(20, (dirt, 7, Vec::new()));
         let mut held = 0i16;
         pick_item(&me, &mut held, 20);
         assert_eq!(held, 0, "empty hotbar keeps the held slot");
         {
-            let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+            let inv = me.inv.lock_unpoison();
             assert_eq!(inv.get(&36), Some(&(dirt, 7, Vec::new())));
             assert!(
                 inv.get(&20).is_none_or(|st| st.1 == 0),
@@ -1202,13 +1192,12 @@
             difficulty: DIFFICULTY.load(Ordering::Relaxed),
         };
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(me.clone());
         let dirt = name_to_item("dirt").unwrap();
         let stone = 1;
         {
-            let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inv = me.inv.lock_unpoison();
             for i in 0..9i16 {
                 inv.insert(held_player_menu_slot(i), (dirt, 1, Vec::new()));
             }
@@ -1218,7 +1207,7 @@
         pick_item(&me, &mut held, 15);
         assert_eq!(held, 2, "full plain hotbar falls back to held");
         {
-            let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+            let inv = me.inv.lock_unpoison();
             assert_eq!(inv.get(&38), Some(&(stone, 4, Vec::new())));
             assert_eq!(inv.get(&15), Some(&(dirt, 1, Vec::new())));
         }
@@ -1243,13 +1232,12 @@
             difficulty: DIFFICULTY.load(Ordering::Relaxed),
         };
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(me.clone());
         let mut held = 1i16;
         pick_item(&me, &mut held, 6);
         assert_eq!(held, 6);
-        assert_eq!(*me.held.lock().unwrap_or_else(|e| e.into_inner()), 6);
+        assert_eq!(*me.held.lock_unpoison(), 6);
         let mut fr = FrameReader::new(&mut peer);
         let (id, body) = fr.next().expect("carried item only");
         assert_eq!(id, 0x53);
@@ -1259,7 +1247,7 @@
             pick_item(&me, &mut held, bad);
         }
         assert_eq!(held, 6);
-        assert!(me.inv.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+        assert!(me.inv.lock_unpoison().is_empty());
         assert!(fr.next().is_none(), "no resync for bad slots");
     }
 
@@ -1305,8 +1293,7 @@
         let (sx, sy, sz) = (12, 70, 12);
         set_block_dim(DimId::Overworld, sx, sy, sz, sign);
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .with_sign_mut((DimId::Overworld, sx, sy, sz), false, |sign| {
                 sign.front_lines = ["hi".to_string(), String::new(), String::new(), String::new()];
             });
@@ -1316,19 +1303,17 @@
             difficulty: DIFFICULTY.load(Ordering::Relaxed),
         };
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(me.clone());
         // South of the sign -> the front side for rotation=0.
-        *me.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+        *me.pos.lock_unpoison() =
             (12.5, 71.0, 14.5, 0.0, 0.0, true);
         let held_slot = 2;
         let inv_slot = 38;
         let mut fr = FrameReader::new(&mut peer);
         let give = |item, count| {
             me.inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .insert(inv_slot, (item, count, Vec::new()));
         };
         let empty = (0, 0, Vec::new());
@@ -1338,7 +1323,7 @@
         assert!(use_sign_item(&me, DimId::Overworld, sx, sy, sz, held_slot, 1));
         let remaining = (red, 1, Vec::new());
         assert_eq!(
-            me.inv.lock().unwrap_or_else(|e| e.into_inner()).get(&inv_slot),
+            me.inv.lock_unpoison().get(&inv_slot),
             Some(&remaining)
         );
         assert_sign_slot(&mut fr, inv_slot, &remaining);
@@ -1388,7 +1373,7 @@
         give(1221, 1);
         assert!(use_sign_item(&me, DimId::Overworld, sx, sy, sz, held_slot, 5));
         assert_sign_slot(&mut fr, inv_slot, &empty);
-        assert!(!me.inv.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&inv_slot));
+        assert!(!me.inv.lock_unpoison().contains_key(&inv_slot));
         assert!(sign_meta_at(DimId::Overworld, sx, sy, sz).is_waxed);
         let (id, body) = fr.next().expect("0x07 after wax");
         assert_eq!(id, 0x07);
@@ -1410,8 +1395,7 @@
         // Cleanup: no sign state may leak into other tests.
         set_block_dim(DimId::Overworld, sx, sy, sz, 0);
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove_sign((DimId::Overworld, sx, sy, sz));
     }
 
@@ -1434,46 +1418,39 @@
             difficulty: DIFFICULTY.load(Ordering::Relaxed),
         };
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(me.clone());
-        *me.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+        *me.pos.lock_unpoison() =
             (12.5, 71.0, 15.5, 0.0, 0.0, true);
         let red = name_to_item("red_dye").unwrap();
         me.inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(36, (red, 1, Vec::new()));
         assert!(!use_sign_item(&me, DimId::Overworld, sx, sy, sz, 0, 1));
         // A non-applicator item also falls through.
         let dirt = name_to_item("dirt").unwrap();
         me.inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(36, (dirt, 1, Vec::new()));
         assert!(!use_sign_item(&me, DimId::Overworld, sx, sy, sz, 0, 2));
         // With text present, re-dyeing the same color is a no-op -> false.
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .with_sign_mut((DimId::Overworld, sx, sy, sz), false, |sign| {
                 sign.front_lines = ["hi".to_string(), String::new(), String::new(), String::new()];
             });
         let red = name_to_item("red_dye").unwrap();
         me.inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(36, (red, 1, Vec::new()));
         assert!(use_sign_item(&me, DimId::Overworld, sx, sy, sz, 0, 3));
         me.inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(36, (red, 1, Vec::new()));
         assert!(!use_sign_item(&me, DimId::Overworld, sx, sy, sz, 0, 4));
         set_block_dim(DimId::Overworld, sx, sy, sz, 0);
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove_sign((DimId::Overworld, sx, sy, sz));
     }
 
@@ -1529,7 +1506,7 @@
             for &(pos, state) in self.cells.iter().rev() {
                 set_block_dim(self.dim, pos.0, pos.1, pos.2, state);
             }
-            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let mut store = unified_block_entities().lock_unpoison();
             for pos in &self.signs {
                 store.remove_sign((self.dim, pos.0, pos.1, pos.2));
             }
@@ -1580,7 +1557,7 @@
         let item = name_to_item("oak_sign").expect("oak_sign item");
         let (me, _peer) = crate::effect_tests::client_pair();
         let me = Arc::new(me);
-        me.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        me.inv.lock_unpoison().insert(
             held_player_menu_slot(0),
             (item, 1, vec![(COMP_BLOCK_ENTITY_DATA, payload)]),
         );
@@ -1690,8 +1667,7 @@
             .iter()
             .all(|line| line.is_empty()));
         assert!(unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .sign((dim, pos.0, pos.1, pos.2))
             .is_none());
     }
@@ -1703,27 +1679,25 @@
         // Standing oak_sign rotation=0 state id is 4302 (inside 4302..=4589).
         set_block_dim(DimId::Overworld, sx, sy, sz, 4302);
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .with_sign_mut((DimId::Overworld, sx, sy, sz), false, |sign| {
                 sign.front_lines = ["hi".to_string(), String::new(), String::new(), String::new()];
             });
         sign_meta_update(DimId::Overworld, sx, sy, sz, |meta| *meta = SignBlockMeta::default());
         let (me, mut peer) = loopback_client("sign_gm_check", 920_101);
-        *me.pos.lock().unwrap_or_else(|e| e.into_inner()) = (18.5, 72.0, 20.5, 0.0, 0.0, true);
+        *me.pos.lock_unpoison() = (18.5, 72.0, 20.5, 0.0, 0.0, true);
 
         // Set each applicator up to change the sign if the mode guard is removed.
         let red = name_to_item("red_dye").expect("red dye");
         for gm in [2u8, 3u8] {
-            *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = gm;
+            *me.gm.lock_unpoison() = gm;
             for item in [red, 942, 941, 1221] {
                 let glowing = item == 941;
                 sign_meta_update(DimId::Overworld, sx, sy, sz, |meta| {
                     meta.front.has_glowing_text = glowing;
                 });
                 me.inv
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .insert(36, (item, 3, Vec::new()));
                 assert!(
                     !use_sign_item(&me, DimId::Overworld, sx, sy, sz, 0, 1),
@@ -1731,8 +1705,7 @@
                 );
                 assert_eq!(
                     me.inv
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .lock_unpoison()
                         .get(&36)
                         .map(|&(id, count, _)| (id, count)),
                     Some((item, 3))
@@ -1745,17 +1718,15 @@
         }
 
         // Creative (gm=1) applies honeycomb without consuming the stack.
-        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 1;
+        *me.gm.lock_unpoison() = 1;
         me.inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(36, (1221, 2, Vec::new()));
         assert!(use_sign_item(&me, DimId::Overworld, sx, sy, sz, 0, 2));
         assert!(sign_meta_at(DimId::Overworld, sx, sy, sz).is_waxed);
         assert_eq!(
             me.inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&36)
                 .map(|&(id, count, _)| (id, count)),
             Some((1221, 2))
@@ -1763,13 +1734,12 @@
         assert_eq!(FrameReader::new(&mut peer).next(), Some((0x05, ack(2))));
 
         // Spectator (gm=3) cannot even trigger the waxed-sign fail interaction.
-        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 3;
+        *me.gm.lock_unpoison() = 3;
         assert!(!use_sign_item(&me, DimId::Overworld, sx, sy, sz, 0, 3));
 
         set_block_dim(DimId::Overworld, sx, sy, sz, 0);
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove_sign((DimId::Overworld, sx, sy, sz));
     }
 
@@ -1847,8 +1817,8 @@
         let _guard = world_guard();
         let (sender, _sender_peer) = loopback_client("w1sender", 0x7101);
         let (recv, mut recv_peer) = loopback_client("w1recv", 0x7102);
-        clients().lock().unwrap_or_else(|e| e.into_inner()).push(sender.clone());
-        clients().lock().unwrap_or_else(|e| e.into_inner()).push(recv.clone());
+        clients().lock_unpoison().push(sender.clone());
+        clients().lock_unpoison().push(recv.clone());
         let _c1 = LiveCleanup {
             eid: sender.eid,
             difficulty: DIFFICULTY.load(Ordering::Relaxed),
@@ -1878,8 +1848,8 @@
         let _guard = world_guard();
         let (sender, _sender_peer) = loopback_client("slash_sender", 0x7191);
         let (receiver, mut receiver_peer) = loopback_client("slash_receiver", 0x7192);
-        clients().lock().unwrap_or_else(|e| e.into_inner()).push(sender.clone());
-        clients().lock().unwrap_or_else(|e| e.into_inner()).push(receiver.clone());
+        clients().lock_unpoison().push(sender.clone());
+        clients().lock_unpoison().push(receiver.clone());
         let _sender_cleanup = LiveCleanup {
             eid: sender.eid,
             difficulty: DIFFICULTY.load(Ordering::Relaxed),
@@ -1902,7 +1872,7 @@
         let _guard = world_guard();
         let reg = crate::block_registry::breg().unwrap();
         let (me, _peer) = loopback_client("w1rider", 0x7201);
-        clients().lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
+        clients().lock_unpoison().push(me.clone());
         let _clean = LiveCleanup {
             eid: me.eid,
             difficulty: DIFFICULTY.load(Ordering::Relaxed),
@@ -1929,7 +1899,7 @@
             6.0,
             None
         ));
-        let cart_eid = mobs().lock().unwrap_or_else(|e| e.into_inner()).last().unwrap().eid;
+        let cart_eid = mobs().lock_unpoison().last().unwrap().eid;
         w1_vehicle_phys()
             .insert(cart_eid, W1VehiclePhys {
                 vel: [0.1, 0.0, 0.0],
@@ -1945,10 +1915,10 @@
             6.0,
             None
         ));
-        let boat_eid = mobs().lock().unwrap_or_else(|e| e.into_inner()).last().unwrap().eid;
+        let boat_eid = mobs().lock_unpoison().last().unwrap().eid;
         assert!(try_mount_vehicle(&me, boat_eid, held_player_menu_slot(0)));
         {
-            let mut live = mounts().lock().unwrap_or_else(|e| e.into_inner());
+            let mut live = mounts().lock_unpoison();
             live.paddling.insert(
                 boat_eid,
                 PaddleBoatPacket {
@@ -1973,13 +1943,12 @@
             }
         });
         let cart = mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .find(|m| m.eid == cart_eid)
             .unwrap()
             .clone();
-        let cart_pos = *cart.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let cart_pos = *cart.pos.lock_unpoison();
         assert!(
             (cart_pos.0 - 2.5).abs() > 0.001,
             "minecart on a live powered rail must move (pos = {cart_pos:?})"
@@ -1989,13 +1958,12 @@
             "vehicle tick must register physics state for the cart"
         );
         let boat = mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .find(|m| m.eid == boat_eid)
             .unwrap()
             .clone();
-        let boat_pos = *boat.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let boat_pos = *boat.pos.lock_unpoison();
         assert!(
             (boat_pos.0 - 6.5).abs() > 0.001 || (boat_pos.2 - 8.5).abs() > 0.001,
             "paddled boat must move (pos = {boat_pos:?})"
@@ -2017,12 +1985,12 @@
         };
         DIFFICULTY.store(3, Ordering::Relaxed);
         let (me, _peer) = loopback_client("w1prey", 0x7301);
-        clients().lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
-        let arrows0 = arrows().lock().unwrap_or_else(|e| e.into_inner()).len();
+        clients().lock_unpoison().push(me.clone());
+        let arrows0 = arrows().lock_unpoison().len();
 
         // One member of every family `MobBehaviorState::for_etype` lacks:
         // pillager 80, phantom 76, evoker 35, guardian 50.
-        let before: HashSet<i32> = mobs().lock().unwrap_or_else(|e| e.into_inner()).iter().map(|m| m.eid).collect();
+        let before: HashSet<i32> = mobs().lock_unpoison().iter().map(|m| m.eid).collect();
         for (etype, pos) in [
             (80i64, (8.5, 65.0, 0.5, 0.0f32, 0.0f32)),
             (76, (4.5, 72.0, 0.5, 0.0, 0.0)),
@@ -2032,16 +2000,14 @@
             assert!(insert_live_mob(etype, DimId::Overworld, pos, 200.0, None));
         }
         let eids: Vec<i32> = mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .filter(|m| !before.contains(&m.eid))
             .map(|m| m.eid)
             .collect();
         assert_eq!(eids.len(), 4);
         let phantom_eid = mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .find(|m| m.etype == 76 && eids.contains(&m.eid))
             .unwrap()
@@ -2069,17 +2035,16 @@
         }
         drop(states);
         assert!(
-            arrows().lock().unwrap_or_else(|e| e.into_inner()).len() > arrows0,
+            arrows().lock_unpoison().len() > arrows0,
             "pillager must fire a live arrow from inside mob_tick"
         );
         let phantom = mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .find(|m| m.eid == phantom_eid)
             .unwrap()
             .clone();
-        let p = *phantom.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let p = *phantom.pos.lock_unpoison();
         assert!(
             (p.0 - 4.5).abs() > 0.001 || (p.1 - 72.0).abs() > 0.001 || (p.2 - 0.5).abs() > 0.001,
             "phantom behavior must own its live motion (pos = {p:?})"

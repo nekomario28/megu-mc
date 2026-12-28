@@ -792,7 +792,7 @@ fn pinned_tag_members(dir: &str, id: &str) -> Vec<String> {
     static CACHE: PinnedTagMemberCache = OnceLock::new();
     let cache = CACHE.get_or_init(Mutex::default);
     let key = (dir.to_owned(), id.to_owned());
-    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+    if let Some(hit) = cache.lock_unpoison().get(&key) {
         return hit.clone();
     }
     let body = worldgen::Gen::dp_resource(dir, id, "json").and_then(|bytes| jparse(&bytes));
@@ -815,8 +815,7 @@ fn pinned_tag_members(dir: &str, id: &str) -> Vec<String> {
         }
     }
     cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .insert(key, out.clone());
     out
 }
@@ -1435,8 +1434,8 @@ fn natural_spawn_light_sources_into(
     out.clear();
     for client in clients {
         // Chunk streaming takes these locks in this order.
-        let sources = client.gen_sources.lock().unwrap_or_else(|e| e.into_inner());
-        if *client.dim.lock().unwrap_or_else(|e| e.into_inner()) != dim {
+        let sources = client.gen_sources.lock_unpoison();
+        if *client.dim.lock_unpoison() != dim {
             continue;
         }
         for dx in -1..=1 {
@@ -1753,8 +1752,7 @@ fn nightly_spawn_obstructed(dim: DimId, bounds: EntityAabb) -> bool {
     }
     let cart_type = entity_spec_by_name("chest_minecart").expect("registered chest minecart");
     generated_content()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .carts
         .iter()
         .filter_map(|cart| cart.pos().ok())
@@ -1787,7 +1785,7 @@ fn try_nightly_monster_at(
     // Block edits and spawn insertion share the world-write guard.
     with_save_guard(|| {
         let NaturalSpawnPos { x, y, z } = pos;
-        if !has_room_for_nightly_monster(&mobs().lock().unwrap_or_else(|e| e.into_inner()), dim, cap) {
+        if !has_room_for_nightly_monster(&mobs().lock_unpoison(), dim, cap) {
             return NightlySpawnAttempt::AtCap;
         }
         let Some(reg) = crate::block_registry::breg() else {
@@ -1817,12 +1815,12 @@ fn try_nightly_monster_at(
         if nightly_spawn_obstructed(dim, bounds) {
             return NightlySpawnAttempt::Rejected;
         }
-        let mut current_mobs = mobs().lock().unwrap_or_else(|e| e.into_inner());
+        let mut current_mobs = mobs().lock_unpoison();
         if !has_room_for_nightly_monster(&current_mobs, dim, cap) {
             return NightlySpawnAttempt::AtCap;
         }
         if current_mobs.iter().filter(|mob| mob.dim == dim).any(|mob| {
-            let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let (x, y, z, ..) = *mob.pos.lock_unpoison();
             let (width, height) = entity_dimensions_1211(mob.etype);
             bounds.intersects(EntityAabb::from_dimensions(x, y, z, width, height))
         }) {
@@ -2025,11 +2023,11 @@ fn spawn_nightly_hostile_scratch_bounded(
         if client.is_spectator() {
             return None;
         }
-        let client_dim = client.dim.lock().unwrap_or_else(|e| e.into_inner());
+        let client_dim = client.dim.lock_unpoison();
         if *client_dim != dim {
             return None;
         }
-        let (x, y, z, ..) = *client.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let (x, y, z, ..) = *client.pos.lock_unpoison();
         Some((x, y, z))
     }));
     if players.is_empty() {
@@ -2049,7 +2047,7 @@ fn spawn_nightly_hostile_scratch_bounded(
         return;
     }
     let cap = MobCategory::Monster.global_cap(spawn_chunks.len() as u32) as usize;
-    if !has_room_for_nightly_monster(&mobs().lock().unwrap_or_else(|e| e.into_inner()), dim, cap) {
+    if !has_room_for_nightly_monster(&mobs().lock_unpoison(), dim, cap) {
         return;
     }
 
@@ -2064,8 +2062,8 @@ fn spawn_nightly_hostile_scratch_bounded(
             .wrapping_add(tick.wrapping_mul(0x9E37_79B9_7F4A_7C15)),
     );
     let (min_x, min_z, max_x, max_z) =
-        world_border().lock().unwrap_or_else(|e| e.into_inner()).bounds(border_now_ms());
-    let (sx, sy, sz, _) = *WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+        world_border().lock_unpoison().bounds(border_now_ms());
+    let (sx, sy, sz, _) = *WORLD_SPAWN.lock_unpoison();
     let spawn_point_sq = |x: f64, y: f64, z: f64| {
         (sx.floor() + 0.5 - x).powi(2)
             + (sy.floor() + 0.5 - y).powi(2)
@@ -2264,10 +2262,10 @@ fn spawn_natural_category_scratch_bounded(
     let player_rows: Vec<(u64, [f64; 3])> = clients
         .iter()
         .filter_map(|client| {
-            if client.is_spectator() || *client.dim.lock().unwrap_or_else(|e| e.into_inner()) != dim {
+            if client.is_spectator() || *client.dim.lock_unpoison() != dim {
                 return None;
             }
-            let (x, y, z, ..) = *client.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let (x, y, z, ..) = *client.pos.lock_unpoison();
             Some((client.eid as u64, [x, y, z]))
         })
         .collect();
@@ -2304,9 +2302,9 @@ fn spawn_natural_category_scratch_bounded(
     let mut caps = NaturalSpawnState::new(spawn_chunks.len() as u32, true);
     let mut census = Vec::new();
     {
-        let current = mobs().lock().unwrap_or_else(|e| e.into_inner());
+        let current = mobs().lock_unpoison();
         for mob in current.iter().filter(|mob| mob.dim == dim) {
-            if *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0
+            if *mob.hp.lock_unpoison() <= 0.0
                 || live_despawn_exempt(mob)
             {
                 continue;
@@ -2317,7 +2315,7 @@ fn spawn_natural_category_scratch_bounded(
             let Some(mob_category) = live_mob_category(mob.etype) else {
                 continue;
             };
-            let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let (x, y, z, ..) = *mob.pos.lock_unpoison();
             let pos = NaturalSpawnPos {
                 x: x.floor() as i32,
                 y: y.floor() as i32,
@@ -2362,8 +2360,8 @@ fn spawn_natural_category_scratch_bounded(
             .wrapping_add(u64::from(category.index() as u32) << 32),
     );
     let (min_x, min_z, max_x, max_z) =
-        world_border().lock().unwrap_or_else(|e| e.into_inner()).bounds(border_now_ms());
-    let (sx, sy, sz, _) = *WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+        world_border().lock_unpoison().bounds(border_now_ms());
+    let (sx, sy, sz, _) = *WORLD_SPAWN.lock_unpoison();
     let spawn_point_sq = |x: f64, y: f64, z: f64| {
         (sx.floor() + 0.5 - x).powi(2)
             + (sy.floor() + 0.5 - y).powi(2)
@@ -2923,8 +2921,7 @@ pub(crate) fn live_despawns_in_peaceful(mob: &Mob, policy: DespawnPolicy) -> boo
         // spawned yet) from inheriting the type-level answer.
         PeacefulDespawn::SizedSlime => {
             let size = live_mob_states()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&mob.eid)
                 .and_then(|state| match state.behavior.as_ref() {
                     Some(MobBehaviorState::Slime { behavior, .. }) => Some(behavior.size as i32),
@@ -3075,7 +3072,7 @@ pub(crate) fn live_all_mob_despawn_tick() {
     // before `mobs()`, and a despawn sweep must never invert that order.
     let raid_raiders = live_raid_raider_eids();
     {
-        let mobs_guard = mobs().lock().unwrap_or_else(|e| e.into_inner());
+        let mobs_guard = mobs().lock_unpoison();
         ALL_MOB_DESPAWN.with(|cell| {
             let mut states = cell.borrow_mut();
             let mut seen = HashSet::new();
@@ -3083,7 +3080,7 @@ pub(crate) fn live_all_mob_despawn_tick() {
                 if tracked.contains(&mob.eid) {
                     continue;
                 }
-                let hp = *mob.hp.lock().unwrap_or_else(|e| e.into_inner());
+                let hp = *mob.hp.lock_unpoison();
                 if hp <= 0.0 {
                     // Deaths and their drops belong to the combat path.
                     continue;
@@ -3093,7 +3090,7 @@ pub(crate) fn live_all_mob_despawn_tick() {
                     continue;
                 };
                 seen.insert(mob.eid);
-                let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let (x, y, z, ..) = *mob.pos.lock_unpoison();
                 let entry = states.entry(mob.eid).or_insert_with(|| AllMobDespawn {
                     no_action_time: 0,
                     rng: Lcg::new(
@@ -3105,18 +3102,15 @@ pub(crate) fn live_all_mob_despawn_tick() {
                     previous_hp: hp,
                     previous_hurt_at: *mob
                         .hurt_at
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()),
+                        .lock_unpoison(),
                     previous_hurt_tick: *mob
                         .last_hurt_tick
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()),
+                        .lock_unpoison(),
                 });
-                let hurt_at = *mob.hurt_at.lock().unwrap_or_else(|e| e.into_inner());
+                let hurt_at = *mob.hurt_at.lock_unpoison();
                 let hurt_tick = *mob
                     .last_hurt_tick
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                    .lock_unpoison();
                 // Any damage stamp resets the idle counter, like
                 // `NaturalHostile::observe_hurt` does for tracked monsters.
                 if hp < entry.previous_hp
@@ -5634,7 +5628,7 @@ fn try_spawn_mob_group(
     fn nether_spawn_dims_dispatches_over_registered_dimensions() {
         let _world = crate::world_guard();
         let _gen = worldgen::lock_gen_for_tests();
-        let _guard = SPAWN_DIM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = SPAWN_DIM_LOCK.lock_unpoison();
         worldgen::reset_dimension_registry();
         // Baseline: only the Nether.
         assert_eq!(nether_spawn_dims(), vec![DimId::Nether]);
@@ -5935,8 +5929,8 @@ fn spawn_nether_natural_dim_scratch(tick: u64, dim: DimId, scratch: &mut SpawnTi
     chunks.clear();
     loaded.clear();
     for client in &clients {
-        let held = client.chunks.lock().unwrap_or_else(|e| e.into_inner());
-        if *client.dim.lock().unwrap_or_else(|e| e.into_inner()) == dim {
+        let held = client.chunks.lock_unpoison();
+        if *client.dim.lock_unpoison() == dim {
             loaded.extend(held.iter().copied());
         }
     }
@@ -5954,7 +5948,7 @@ fn spawn_nether_natural_dim_scratch(tick: u64, dim: DimId, scratch: &mut SpawnTi
     caps.reset(chunks.len() as u32, true);
     census.clear();
     {
-        let current = mobs().lock().unwrap_or_else(|e| e.into_inner());
+        let current = mobs().lock_unpoison();
         if current.len() >= MOB_CAP {
             return;
         }
@@ -5967,12 +5961,12 @@ fn spawn_nether_natural_dim_scratch(tick: u64, dim: DimId, scratch: &mut SpawnTi
                 EntityMobCategory::Creature => MobCategory::Creature,
                 _ => continue,
             };
-            if *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0
+            if *mob.hp.lock_unpoison() <= 0.0
                 || live_despawn_exempt(mob)
             {
                 continue;
             }
-            let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let (x, y, z, ..) = *mob.pos.lock_unpoison();
             let pos = NaturalSpawnPos {
                 x: x.floor() as i32,
                 y: y.floor() as i32,
@@ -6027,12 +6021,12 @@ fn spawn_nether_natural_dim_scratch(tick: u64, dim: DimId, scratch: &mut SpawnTi
     });
     static RULES: OnceLock<NetherSpawnRules> = OnceLock::new();
     let rules = RULES.get_or_init(NetherSpawnRules::vanilla);
-    let (min_x, min_z, max_x, max_z) = world_border().lock().unwrap_or_else(|e| e.into_inner()).bounds(border_now_ms());
+    let (min_x, min_z, max_x, max_z) = world_border().lock_unpoison().bounds(border_now_ms());
     // DerivedLevelData uses the same shared spawn position in the Nether. The
     // guard is scoped to this read so the spawn attempt below never holds the
     // spawn point while it locks the mob registry.
     let (sx, sy, sz, _) = {
-        let store = WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+        let store = WORLD_SPAWN.lock_unpoison();
         *store
     };
     fortresses.clear();
@@ -6150,13 +6144,13 @@ fn spawn_nether_natural_dim_scratch(tick: u64, dim: DimId, scratch: &mut SpawnTi
                     {
                         return false;
                     }
-                    let mut current = mobs().lock().unwrap_or_else(|e| e.into_inner());
+                    let mut current = mobs().lock_unpoison();
                     if current.len() >= MOB_CAP
                         || current.iter().any(|other| {
                             if other.dim != dim {
                                 return false;
                             }
-                            let (x, y, z, ..) = *other.pos.lock().unwrap_or_else(|e| e.into_inner());
+                            let (x, y, z, ..) = *other.pos.lock_unpoison();
                             let (w, h) = entity_dimensions_1211(other.etype);
                             bounds.intersects(EntityAabb::from_dimensions(x, y, z, w, h))
                         })
@@ -6339,7 +6333,7 @@ mod natural_spawner_sky_surface_tests {
 
     impl SurfaceFixture {
         fn take() -> Self {
-            *world_surface_cache().lock().unwrap_or_else(|e| e.into_inner()) =
+            *world_surface_cache().lock_unpoison() =
                 WorldSurfaceCache::default();
             Self {
                 world: world().take_all(),
@@ -6350,7 +6344,7 @@ mod natural_spawner_sky_surface_tests {
     impl std::ops::Drop for SurfaceFixture {
         fn drop(&mut self) {
             world().restore_all(std::mem::take(&mut self.world));
-            *world_surface_cache().lock().unwrap_or_else(|e| e.into_inner()) =
+            *world_surface_cache().lock_unpoison() =
                 WorldSurfaceCache::default();
         }
     }

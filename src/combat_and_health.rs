@@ -232,17 +232,6 @@ pub(crate) struct Firework {
     pub(crate) explosions: i64,
 }
 
-/// Poison-tolerant guards: a panic while a store is held must never take the
-/// tick down. These are the file's only lock spellings.
-fn lk<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
-fn rd<T>(l: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
-    l.read().unwrap_or_else(|e| e.into_inner())
-}
-fn wr<T>(l: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
-    l.write().unwrap_or_else(|e| e.into_inner())
-}
 
 // ---------- xp orbs ----------
 // age: server ticks since spawn. Vanilla counts entity age in game ticks, so a
@@ -294,7 +283,7 @@ fn entity_dims() -> &'static RwLock<HashMap<i32, DimId>> {
 
 /// The dimension `eid` was registered under, `DimId::Overworld` when none was.
 pub(crate) fn entity_dim_of(eid: i32) -> DimId {
-    rd(entity_dims())
+    entity_dims().read_unpoison()
         .get(&eid)
         .copied()
         .unwrap_or(DimId::Overworld)
@@ -303,7 +292,7 @@ pub(crate) fn entity_dim_of(eid: i32) -> DimId {
 /// Record the dimension an entity lives in. `DimId::Overworld` removes the
 /// entry instead — it is already the default answer.
 pub(crate) fn set_entity_dim(eid: i32, dim: DimId) {
-    let mut dims = wr(entity_dims());
+    let mut dims = entity_dims().write_unpoison();
     if dim == DimId::Overworld {
         dims.remove(&eid);
     } else {
@@ -314,7 +303,7 @@ pub(crate) fn set_entity_dim(eid: i32, dim: DimId) {
 /// Forget an entity's dimension on despawn: eids are never reused, but the
 /// entry would otherwise sit in the table until process end.
 pub(crate) fn clear_entity_dim(eid: i32) {
-    wr(entity_dims())
+    entity_dims().write_unpoison()
         .remove(&eid);
 }
 
@@ -443,10 +432,10 @@ fn broadcast_xp_orb_spawns_to_dim(dim: DimId, orbs: &[(i32, f64, f64, f64, i16)]
         if cdim != dim {
             continue;
         }
-        let view = *client.view.lock().unwrap_or_else(|e| e.into_inner());
+        let view = *client.view.lock_unpoison();
         let mut to_send: Vec<(i32, f64, f64, f64, i16)> = Vec::new();
         {
-            let chunks = client.chunks.lock().unwrap_or_else(|e| e.into_inner());
+            let chunks = client.chunks.lock_unpoison();
             if chunks.is_empty() {
                 continue;
             }
@@ -464,7 +453,7 @@ fn broadcast_xp_orb_spawns_to_dim(dim: DimId, orbs: &[(i32, f64, f64, f64, i16)]
         }
         let mut newly_seen: Vec<(i32, f64, f64, f64, i16)> = Vec::new();
         {
-            let mut seen = client.seen.lock().unwrap_or_else(|e| e.into_inner());
+            let mut seen = client.seen.lock_unpoison();
             for orb in to_send {
                 if seen.insert(orb.0) {
                     newly_seen.push(orb);
@@ -495,7 +484,7 @@ fn xp_award_dim(
         return 0;
     }
     let (first_created, spawned) = {
-        let mut rows = lk(xps());
+        let mut rows = xps().lock_unpoison();
         let mut model = xp_orb_model();
         let mut index: HashMap<i32, usize> = HashMap::new();
         let mut candidates: Vec<xp_orbs::XpOrb> = Vec::new();
@@ -576,10 +565,10 @@ fn xp_orb_players() -> Vec<(DimId, xp_orbs::OrbPlayer)> {
         .iter()
         .map(|client| {
             let (x, y, z) = {
-                let pos = client.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let pos = client.pos.lock_unpoison();
                 (pos.0, pos.1, pos.2)
             };
-            let dim = *client.dim.lock().unwrap_or_else(|e| e.into_inner());
+            let dim = *client.dim.lock_unpoison();
             (
                 dim,
                 xp_orbs::OrbPlayer {
@@ -601,7 +590,7 @@ fn xp_orb_players() -> Vec<(DimId, xp_orbs::OrbPlayer)> {
 /// `LIFETIME` and the merge. Returns the entities to destroy, in merge order.
 fn xp_orb_tick(loaded: impl Fn(&xp_orbs::XpOrb) -> bool) -> Vec<i32> {
     let players = xp_orb_players();
-    let mut rows = lk(xps());
+    let mut rows = xps().lock_unpoison();
     let mut model = xp_orb_model();
     let index: HashMap<i32, usize> = rows
         .iter()
@@ -666,8 +655,7 @@ pub(crate) fn intern_extension_name(
 ) -> Option<&'static str> {
     let mut interned = cache
         .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     if let Some(existing) = interned.get(name) {
         return Some(*existing);
     }
@@ -795,8 +783,7 @@ pub(crate) fn register_mod_weapon_spec(
     // independent locks, and no caller ever holds both at once.
     let interned = intern_extension_name(&MOD_WEAPON_NAMES, MAX_INTERNED_WEAPON_NAMES, key)?;
     let mut rows = mod_weapon_specs()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     let at_cap = rows.len() >= MAX_MOD_WEAPON_SPECS;
     let spec = ModWeaponSpec {
         attack_damage: base_damage,
@@ -822,8 +809,7 @@ pub(crate) fn register_mod_weapon_spec(
 const _: fn() -> usize = clear_mod_weapon_specs;
 pub(crate) fn clear_mod_weapon_specs() -> usize {
     let mut rows = mod_weapon_specs()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     let removed = rows.len();
     rows.clear();
     if removed > 0 {
@@ -841,8 +827,7 @@ fn mod_weapon_spec(item_name: &str) -> Option<ModWeaponSpec> {
         return None;
     }
     mod_weapon_specs()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(mod_weapon_key(item_name))
         .copied()
 }
@@ -906,8 +891,7 @@ const MAX_NOTICE_KEYS: usize = 1024;
 fn note_once(seen: &OnceLock<Mutex<HashSet<String>>>, key: &str, max: usize) -> bool {
     let mut reported = seen
         .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     if reported.contains(key) || reported.len() >= max {
         return false;
     }
@@ -1189,8 +1173,8 @@ fn apply_item_attribute_modifiers(
 /// main hand, off hand, and the four armor slots. Stacks are cloned so no
 /// inventory lock is held while the modifiers are evaluated.
 fn equipped_pairs(c: &Client) -> Vec<(ItemAttrSlotGroup, Stack)> {
-    let inv = lk(&c.inv);
-    let held_slot = *lk(&c.held);
+    let inv = c.inv.lock_unpoison();
+    let held_slot = *c.held.lock_unpoison();
     let mut out = Vec::with_capacity(6);
     if let Some(st) = inv.get(&(36 + held_slot)) {
         out.push((ItemAttrSlotGroup::MainHand, st.clone()));
@@ -1323,7 +1307,7 @@ fn refresh_equip_attrs(c: &Client) {
         }
     }
     layer.folded.retain(|_, modifiers| !modifiers.is_empty());
-    lk(equip_attrs()).insert(c.name.clone(), layer);
+    equip_attrs().lock_unpoison().insert(c.name.clone(), layer);
 }
 
 /// Vanilla `Player.currentItemAttackStrengthDelay` source: the effective
@@ -1333,7 +1317,7 @@ fn refresh_equip_attrs(c: &Client) {
 /// registered weapon row) supplies the delta — `attack_cooldown` answers
 /// `1.0 / (4.0 + delta)` — which is preserved on top of any `/attribute`-set base.
 fn melee_attack_speed(me: &Client, item: i64) -> f64 {
-    let base = lk(attrs())
+    let base = attrs().lock_unpoison()
         .get(&format!("p:{}", me.name))
         .and_then(|m| m.get("generic.attack_speed"))
         .copied()
@@ -1373,8 +1357,8 @@ struct AttackTicker {
 }
 
 fn main_hand_item_id(c: &Client) -> (i16, i64) {
-    let held_slot = *lk(&c.held);
-    let item = lk(&c.inv)
+    let held_slot = *c.held.lock_unpoison();
+    let item = c.inv.lock_unpoison()
         .get(&(36 + held_slot))
         .filter(|st| st.1 > 0)
         .map_or(0, |st| st.0);
@@ -1423,7 +1407,7 @@ fn sync_main_hand_attack_ticker(c: &Client) {
 // TICK_IDX so `/tick freeze` and tick lag freeze the recharge instead of
 // drifting on wall-clock time.
 fn melee_charge(me: &Arc<Client>, item: i64) -> f32 {
-    let speed_eff = lk(&me.effs).iter().fold(1.0_f32, |speed, effect| {
+    let speed_eff = me.effs.lock_unpoison().iter().fold(1.0_f32, |speed, effect| {
         match effect.id {
             2 | 3 => speed * effects::effect_attribute_modifier(
                 effect.id + 1, effect.amp, effects::EffectAttribute::AttackSpeed,
@@ -1434,8 +1418,8 @@ fn melee_charge(me: &Arc<Client>, item: i64) -> f32 {
     let speed = melee_attack_speed(me, item) * f64::from(speed_eff.max(0.001));
     let attack_speed = speed.max(0.001);
     let now_tick = TICK_IDX.load(Ordering::Relaxed);
-    let held_slot = *lk(&me.held);
-    let mut lm = lk(&me.last_melee);
+    let held_slot = *me.held.lock_unpoison();
+    let mut lm = me.last_melee.lock_unpoison();
     let wall_ticks =
         u64::try_from(lm.elapsed().as_millis() / u128::from(TICK_MS)).unwrap_or(u64::MAX);
     let mut map = attack_tickers();
@@ -1739,8 +1723,8 @@ fn vanilla_shield_attempts(damage: f32) -> i64 {
 }
 fn damage_shield_attempts(me: &Arc<Client>, attempts: i64) {
     let sh = name_to_item("shield").unwrap_or(-9);
-    let slots = [45i16, 36 + *lk(&me.held)];
-    let mut inv = lk(&me.inv);
+    let slots = [45i16, 36 + *me.held.lock_unpoison()];
+    let mut inv = me.inv.lock_unpoison();
     for slot in slots {
         let Some(st) = inv.get_mut(&slot) else {
             continue;
@@ -1832,7 +1816,7 @@ fn wind_charge_profile(kind: WindChargeKind) -> WindChargeProfile {
 /// when falling below the Y level where the wind burst hit").
 fn wind_charge_reset_fall(c: &Client, burst_y: f64) {
     if burst_y.is_finite() {
-        *lk(&c.fall_from) = burst_y;
+        *c.fall_from.lock_unpoison() = burst_y;
     }
 }
 
@@ -2083,11 +2067,11 @@ fn mace_attack_fall(me: &Client, item: i64) -> f32 {
     if item_to_name(item) != Some("mace") {
         return 0.0;
     }
-    let (_, y, _, _, _, grounded) = *lk(&me.pos);
-    if grounded || *lk(&me.fall_fly) {
+    let (_, y, _, _, _, grounded) = *me.pos.lock_unpoison();
+    if grounded || *me.fall_fly.lock_unpoison() {
         return 0.0;
     }
-    (*lk(&me.fall_from) - y) as f32
+    (*me.fall_from.lock_unpoison() - y) as f32
 }
 
 /// Called after the victim accepts damage. Reset the fall immediately so a
@@ -2096,10 +2080,10 @@ fn queue_mace_smash(me: &Client, held: &Stack, fall: f32, target: i32, center: [
     if fall <= 1.5 {
         return;
     }
-    let (x, y, z, ..) = *lk(&me.pos);
+    let (x, y, z, ..) = *me.pos.lock_unpoison();
     wind_charge_reset_fall(me, y);
     let smash = MaceSmash {
-        dim: *lk(&me.dim),
+        dim: *me.dim.lock_unpoison(),
         target,
         center,
         origin: [x, y, z],
@@ -2168,9 +2152,9 @@ fn wind_burst_explosion_impulse(
 /// pose to tracking clients.
 fn mob_apply_knockback_impulse(m: &Arc<Mob>, impulse: [f64; 3]) {
     let (x, y, z, yaw, pitch) = {
-        let mut pos = lk(&m.pos);
+        let mut pos = m.pos.lock_unpoison();
         {
-            let mut vel = lk(&m.vel);
+            let mut vel = m.vel.lock_unpoison();
             vel[0] += impulse[0];
             vel[1] += impulse[1];
             vel[2] += impulse[2];
@@ -2195,7 +2179,7 @@ fn mob_apply_knockback_impulse(m: &Arc<Mob>, impulse: [f64; 3]) {
 }
 
 fn mace_smash_pet_exempt(mob: &Arc<Mob>, attacker_uuid: [u8; 16]) -> bool {
-    lk(live_mob_states())
+    live_mob_states().lock_unpoison()
         .get(&mob.eid)
         .and_then(|state| state.behavior.as_ref())
         .is_some_and(|behavior| match behavior {
@@ -2212,16 +2196,16 @@ fn wind_burst_apply(c: &Arc<Client>, smash: MaceSmash) {
     let attacker_uuid_str = uuid_text(&attacker_uuid);
     let attacker_is_op = client_permission_level(c) >= 4;
     let attacker_team = p3b_team_of(&c.name);
-    let nearby: Vec<_> = lk(mobs()).iter().cloned().collect();
+    let nearby: Vec<_> = mobs().lock_unpoison().iter().cloned().collect();
     for m in nearby {
         if m.dim != smash.dim
             || m.eid == smash.target
             || mace_smash_pet_exempt(&m, attacker_uuid)
-            || *lk(&m.hp) <= 0.0
+            || *m.hp.lock_unpoison() <= 0.0
         {
             continue;
         }
-        let (x, y, z, ..) = *lk(&m.pos);
+        let (x, y, z, ..) = *m.pos.lock_unpoison();
         if !attacker_is_op
             && !can_entity_be_pushed_or_lured(
                 smash.dim,
@@ -2248,15 +2232,15 @@ fn wind_burst_apply(c: &Arc<Client>, smash: MaceSmash) {
     for player in client_snapshot() {
         if player.eid == c.eid
             || player.eid == smash.target
-            || *lk(&player.dim) != smash.dim
+            || *player.dim.lock_unpoison() != smash.dim
             || player.is_spectator()
-            || *lk(&player.hp) <= 0.0
+            || *player.hp.lock_unpoison() <= 0.0
             || (attacker_team.is_some()
                 && attacker_team == p3b_team_of(&player.name))
         {
             continue;
         }
-        let (x, y, z, ..) = *lk(&player.pos);
+        let (x, y, z, ..) = *player.pos.lock_unpoison();
         let Some(impulse) = mace_smash_impulse(
             smash.center,
             [x, y, z],
@@ -2295,12 +2279,12 @@ fn wind_burst_apply(c: &Arc<Client>, smash: MaceSmash) {
         // 3.5 centered on the attacker, hitting every entity in range —
         // attacker and victim included — scaled by the per-level multiplier.
         let multiplier = wind_burst_bounce_velocity(smash.level);
-        let burst_mobs: Vec<_> = lk(mobs()).iter().cloned().collect();
+        let burst_mobs: Vec<_> = mobs().lock_unpoison().iter().cloned().collect();
         for m in burst_mobs {
-            if m.dim != smash.dim || *lk(&m.hp) <= 0.0 {
+            if m.dim != smash.dim || *m.hp.lock_unpoison() <= 0.0 {
                 continue;
             }
-            let (mx, my, mz, ..) = *lk(&m.pos);
+            let (mx, my, mz, ..) = *m.pos.lock_unpoison();
             if !attacker_is_op
                 && !can_entity_be_pushed_or_lured(
                     smash.dim,
@@ -2325,13 +2309,13 @@ fn wind_burst_apply(c: &Arc<Client>, smash: MaceSmash) {
             mob_apply_knockback_impulse(&m, impulse);
         }
         for player in client_snapshot() {
-            if *lk(&player.dim) != smash.dim
+            if *player.dim.lock_unpoison() != smash.dim
                 || player.is_spectator()
-                || *lk(&player.hp) <= 0.0
+                || *player.hp.lock_unpoison() <= 0.0
             {
                 continue;
             }
-            let (px, py, pz, ..) = *lk(&player.pos);
+            let (px, py, pz, ..) = *player.pos.lock_unpoison();
             let eye = client_eye_y(&player, smash.dim, px, py, pz);
             let Some(impulse) = wind_burst_explosion_impulse(
                 smash.origin,
@@ -2395,7 +2379,7 @@ fn combat2_state_tick() {
         smashes.retain(|eid, _| live.contains(eid));
         drop(smashes);
         for (c, smash) in drained {
-            if *lk(&c.dim) == smash.dim {
+            if *c.dim.lock_unpoison() == smash.dim {
                 wind_burst_apply(&c, smash);
             }
         }
@@ -2407,7 +2391,7 @@ fn combat2_state_tick() {
         let prune_last_hurt = !mob_last_hurt_amount().is_empty();
         let prune_effects = !mob_effects().is_empty();
         if prune_last_hurt || prune_effects {
-            let live_mobs: HashSet<i32> = lk(mobs()).iter().map(|mob| mob.eid).collect();
+            let live_mobs: HashSet<i32> = mobs().lock_unpoison().iter().map(|mob| mob.eid).collect();
             if prune_last_hurt {
                 let mut last_hurt = mob_last_hurt_amount();
                 last_hurt.retain(|eid, _| live_mobs.contains(eid));
@@ -2464,13 +2448,13 @@ fn spin_attack_step() {
     if armed.is_empty() {
         return;
     }
-    let live_mobs = mobs().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let live_mobs = mobs().lock_unpoison().clone();
     let mut mob_dead: Vec<(i32, i64, f64, f64, f64)> = Vec::new();
     for spinner in armed {
-        let dim = *lk(&spinner.dim);
-        let (px, py, pz, ..) = *lk(&spinner.pos);
-        let (lx, ly, lz) = *lk(&spinner.lastp);
-        let (half_w, height) = if *lk(&spinner.sneaking) {
+        let dim = *spinner.dim.lock_unpoison();
+        let (px, py, pz, ..) = *spinner.pos.lock_unpoison();
+        let (lx, ly, lz) = *spinner.lastp.lock_unpoison();
+        let (half_w, height) = if *spinner.sneaking.lock_unpoison() {
             (0.3, 1.5)
         } else {
             (0.3, 1.8)
@@ -2486,7 +2470,7 @@ fn spin_attack_step() {
             // `iter().filter()` hands out `&&Arc<Mob>`; one coercion keeps the
             // helpers below on their `&Mob`/`&Arc<Mob>` contracts.
             let m: &Arc<Mob> = m;
-            let (mx, my, mz, ..) = *lk(&m.pos);
+            let (mx, my, mz, ..) = *m.pos.lock_unpoison();
             let (mw, mh) = entity_dimensions_1211(m.etype);
             let half = f64::from(mw) / 2.0;
             let inside = swept_min[0] <= mx + half
@@ -2503,7 +2487,7 @@ fn spin_attack_step() {
             };
             let accepted = live_wolf_armor_absorb(m, "player_attack", accepted);
             let damage = mob_melee_mitigate(m, accepted, 0);
-            let mut health = lk(&m.hp);
+            let mut health = m.hp.lock_unpoison();
             if *health <= 0.0 {
                 continue;
             }
@@ -2559,20 +2543,18 @@ fn fireworks_step() {
     // Vanilla `FireworkRocketEntity.tick` for `/summon minecraft:firework_rocket`:
     // increments `Life` every tick and explodes + discards once `Life > LifeTime`.
     let summoned_rockets: Vec<(i32, DimId, f64, f64, f64)> = mobs()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .iter()
         .filter(|m| etype_is(m.etype, "firework_rocket"))
         .map(|m| {
-            let (x, y, z, ..) = *m.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let (x, y, z, ..) = *m.pos.lock_unpoison();
             (m.eid, m.dim, x, y, z)
         })
         .collect();
     let mut summoned_expired = Vec::new();
     if !summoned_rockets.is_empty() {
         let mut extras = data_entity_extras()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         for (eid, dim, x, y, z) in summoned_rockets {
             let (cur_life, lifetime) = with_entity_key(eid, |key| {
                 (
@@ -2617,7 +2599,7 @@ fn fireworks_step() {
     }
     for (eid, dim, x, y, z) in summoned_expired {
         let _ = remove_live_mob(eid);
-        with_entity_key(eid, |key| tags().lock().unwrap_or_else(|e| e.into_inner()).remove(key));
+        with_entity_key(eid, |key| tags().lock_unpoison().remove(key));
         firework_explode(dim, x, y, z, 0, -1);
         broadcast_seen_destroy(eid);
     }
@@ -2668,20 +2650,20 @@ fn firework_explode(dim: DimId, x: f64, y: f64, z: f64, explosions: i64, owner: 
     let owner_is_player = owner >= 0 && cls.iter().any(|p| p.eid == owner);
     let pvp_allowed = !owner_is_player || effective_pvp_enabled(dim.dimension_id());
     for cl in &cls {
-        if *lk(&cl.dim) != dim {
+        if *cl.dim.lock_unpoison() != dim {
             continue;
         }
         let direct_owner = cl.eid == owner;
         if !direct_owner && !pvp_allowed {
             continue;
         }
-        let (px, py, pz, ..) = *lk(&cl.pos);
+        let (px, py, pz, ..) = *cl.pos.lock_unpoison();
         let dd = ((px - x).powi(2) + (py - y).powi(2) + (pz - z).powi(2)).sqrt();
         // Vanilla hurts the shooter for the unscaled star damage first, then
         // excludes that entity from the nearby-entity sweep.
         if (direct_owner
             || (dd < 5.0 && firework_visible([px, py, pz], 1.8)))
-            && !matches!(*lk(&cl.gm), 1 | 3)
+            && !matches!(*cl.gm.lock_unpoison(), 1 | 3)
         {
             let raw = if direct_owner { base_power } else { scaled_damage(dd) };
             // Mod-suite `EntityDamagePre`: a cancelled/rewritten hit skips
@@ -2700,11 +2682,11 @@ fn firework_explode(dim: DimId, x: f64, y: f64, z: f64, explosions: i64, owner: 
             player_hurt_apply(cl, accepted, &source, Some(raw));
         }
     }
-    for mob in lk(mobs()).iter() {
+    for mob in mobs().lock_unpoison().iter() {
         if mob.dim != dim {
             continue;
         }
-        let (mx, my, mz, ..) = *lk(&mob.pos);
+        let (mx, my, mz, ..) = *mob.pos.lock_unpoison();
         let dd = ((mx - x).powi(2) + (my - y).powi(2) + (mz - z).powi(2)).sqrt();
         let (_, mob_height) = entity_dimensions_1211(mob.etype);
         let direct_owner = mob.eid == owner;
@@ -2719,7 +2701,7 @@ fn firework_explode(dim: DimId, x: f64, y: f64, z: f64, explosions: i64, owner: 
             };
             let accepted = live_wolf_armor_absorb(mob, "fireworks", accepted);
             let dmg = mob_mitigate_damage(mob, accepted, 2, 0);
-            let mut hp = lk(&mob.hp);
+            let mut hp = mob.hp.lock_unpoison();
             *hp = (*hp - dmg).max(0.0);
             drop(hp);
             execute_note_last_attacker(mob.eid, owner);
@@ -2751,11 +2733,11 @@ fn wind_charge_strike_entity(
     thrower_eid: i32,
 ) -> bool {
     let victim = {
-        let mobs = lk(mobs());
+        let mobs = mobs().lock_unpoison();
         mobs.iter()
-            .filter(|m| m.eid != self_eid && m.dim == dim && *lk(&m.hp) > 0.0)
+            .filter(|m| m.eid != self_eid && m.dim == dim && *m.hp.lock_unpoison() > 0.0)
             .find(|m| {
-                let (mx, my, mz, ..) = *lk(&m.pos);
+                let (mx, my, mz, ..) = *m.pos.lock_unpoison();
                 let (width, height) = entity_dimensions_1211(m.etype);
                 let half = f64::from(width) / 2.0;
                 mx - half <= at[0]
@@ -2773,9 +2755,9 @@ fn wind_charge_strike_entity(
                 if let Some(accepted) = mob_melee_hurt_gate(&m, raw) {
                     let accepted = live_wolf_armor_absorb(&m, "wind_charge", accepted);
                     let damage = mob_melee_mitigate(&m, accepted, 0);
-                    let (mx, my, mz, ..) = *lk(&m.pos);
+                    let (mx, my, mz, ..) = *m.pos.lock_unpoison();
                     let hp = {
-                        let mut h = lk(&m.hp);
+                        let mut h = m.hp.lock_unpoison();
                         *h -= damage;
                         *h
                     };
@@ -2793,7 +2775,7 @@ fn wind_charge_strike_entity(
                             DamageSource::new("wind_charge")
                         };
                         record_mob_loot_damage_source(m.eid, &source);
-                        mob_env_die(m.eid, m.etype, mx, my, mz, *lk(&m.fire_ticks) > 0);
+                        mob_env_die(m.eid, m.etype, mx, my, mz, *m.fire_ticks.lock_unpoison() > 0);
                     }
                 }
             }
@@ -2806,13 +2788,13 @@ fn wind_charge_strike_entity(
         return false;
     }
     for c in &cls {
-        if *lk(&c.dim) != dim || matches!(*lk(&c.gm), 1 | 3) || c.eid == thrower_eid {
+        if *c.dim.lock_unpoison() != dim || matches!(*c.gm.lock_unpoison(), 1 | 3) || c.eid == thrower_eid {
             continue;
         }
-        let (px, py, pz, ..) = *lk(&c.pos);
+        let (px, py, pz, ..) = *c.pos.lock_unpoison();
         let eye = f64::from(player_eye_height_for_state(
-            *lk(&c.sneaking),
-            *lk(&c.fall_fly),
+            *c.sneaking.lock_unpoison(),
+            *c.fall_fly.lock_unpoison(),
             client_abilities_flying_bit(c.eid),
         ));
         if !(px - 0.3 <= at[0]
@@ -2879,7 +2861,7 @@ fn wind_charge_projectile_step() {
         vel: [f64; 3],
     }
     let charges: Vec<WindChargeSnapshot> = {
-        let mobs = lk(mobs());
+        let mobs = mobs().lock_unpoison();
         mobs.iter()
             .filter_map(|mob| {
                 let kind = if Some(mob.etype) == player_charge {
@@ -2889,8 +2871,8 @@ fn wind_charge_projectile_step() {
                 } else {
                     return None;
                 };
-                let (x, y, z, yaw, pitch) = *lk(&mob.pos);
-                let vel = *lk(&mob.vel);
+                let (x, y, z, yaw, pitch) = *mob.pos.lock_unpoison();
+                let vel = *mob.vel.lock_unpoison();
                 Some(WindChargeSnapshot {
                     eid: mob.eid,
                     dim: mob.dim,
@@ -2964,21 +2946,21 @@ fn wind_charge_projectile_step() {
         };
         if hit_entity || hit_solid || expired {
             let charge = {
-                let mobs = lk(mobs());
+                let mobs = mobs().lock_unpoison();
                 mobs.iter().find(|m| m.eid == eid).cloned()
             };
             if let Some(charge) = charge {
-                *lk(&charge.hp) = 0.0;
+                *charge.hp.lock_unpoison() = 0.0;
             }
             bursts.push((dim, kind, cur, thrower_eid));
         } else {
             if cur != at {
                 let charge = {
-                    let mobs = lk(mobs());
+                    let mobs = mobs().lock_unpoison();
                     mobs.iter().find(|m| m.eid == eid).cloned()
                 };
                 if let Some(charge) = charge {
-                    *lk(&charge.pos) = (cur[0], cur[1], cur[2], yaw, pitch);
+                    *charge.pos.lock_unpoison() = (cur[0], cur[1], cur[2], yaw, pitch);
                 }
             }
             seen.insert(eid);
@@ -3058,8 +3040,8 @@ fn client_holds_shield(c: &Client) -> bool {
     let Some(shield_id) = name_to_item("shield") else {
         return false;
     };
-    let main_slot = 36 + (*lk(&c.held)).clamp(0, 8);
-    let inv = lk(&c.inv);
+    let main_slot = 36 + (*c.held.lock_unpoison()).clamp(0, 8);
+    let inv = c.inv.lock_unpoison();
     [45i16, main_slot]
         .into_iter()
         .any(|slot| inv.get(&slot).is_some_and(|st| st.0 == shield_id && st.1 > 0))
@@ -3067,7 +3049,7 @@ fn client_holds_shield(c: &Client) -> bool {
 
 const SHIELD_RAISE_DELAY_GT: u64 = 5;
 fn client_is_blocking(c: &Client) -> bool {
-    if !*lk(&c.blocking) {
+    if !*c.blocking.lock_unpoison() {
         return false;
     }
     let start = item_use_start_ticks()
@@ -3080,7 +3062,7 @@ fn client_is_blocking(c: &Client) -> bool {
 /// vectors vanilla compares.
 fn shield_hit_ctx(c: &Client, attacker: [f64; 3], damage: f32) -> ShieldAttackCtx {
     let (px, _, pz, yaw, _, _) = {
-        let p = lk(&c.pos);
+        let p = c.pos.lock_unpoison();
         *p
     };
     let yr = (yaw as f64).to_radians();
@@ -3100,7 +3082,7 @@ fn shield_hit_ctx(c: &Client, attacker: [f64; 3], damage: f32) -> ShieldAttackCt
         [0.0, 0.0]
     };
     ShieldAttackCtx {
-        cooldown_active: lk(&c.shield_cd).elapsed() <= SHIELD_DISABLE_DUR,
+        cooldown_active: c.shield_cd.lock_unpoison().elapsed() <= SHIELD_DISABLE_DUR,
         unblockable: !client_holds_shield(c) || !client_is_blocking(c),
         look,
         to_attacker,
@@ -3155,20 +3137,20 @@ fn mob_main_hand_is_axe(mob: &Mob) -> bool {
 /// `Player.disableShield`: arm the 100-tick cooldown, stop using the item and
 /// broadcast Entity Event 30 (shield break sound/animation) to trackers.
 fn apply_shield_disable(c: &Client) {
-    *lk(&c.blocking) = false;
-    c.eat_start.lock().unwrap_or_else(|e| e.into_inner()).take();
-    c.bow_draw.lock().unwrap_or_else(|e| e.into_inner()).take();
+    *c.blocking.lock_unpoison() = false;
+    c.eat_start.lock_unpoison().take();
+    c.bow_draw.lock_unpoison().take();
     item_use_start_ticks().remove(&c.eid);
     let _ = stop_active_item_use(c);
-    *lk(&c.shield_cd) = Instant::now();
+    *c.shield_cd.lock_unpoison() = Instant::now();
     if let Some(shield_id) = name_to_item("shield") {
         let mut cp = Vec::new();
         write_varint(&mut cp, shield_id);
         write_varint(&mut cp, 100);
-        let _ = send_packet(&mut lk(&c.sock), 0x17, cp);
+        let _ = send_packet(&mut c.sock.lock_unpoison(), 0x17, cp);
     }
     let event = entity_event_pkt(c.eid, 30);
-    let _ = send_packet(&mut lk(&c.sock), 0x1f, event.clone());
+    let _ = send_packet(&mut c.sock.lock_unpoison(), 0x1f, event.clone());
     broadcast_seen(c.eid, |_| (0x1f, event.clone()));
 }
 
@@ -3193,12 +3175,12 @@ enum TotemDamageKind {
 fn try_trigger_totem_of_undying(c: &Client, hp_after_damage: f32, kind: TotemDamageKind) -> bool {
     if kind != TotemDamageKind::Ordinary
         || hp_after_damage > 0.0
-        || *lk(&c.gm) == 1
+        || *c.gm.lock_unpoison() == 1
     {
         return false;
     }
-    let mut inv = lk(&c.inv);
-    let held_k = 36i16 + (*lk(&c.held));
+    let mut inv = c.inv.lock_unpoison();
+    let held_k = 36i16 + (*c.held.lock_unpoison());
     for k in [45i16, held_k] {
         if let Some(st) = inv.get(&k).cloned().filter(|s| s.0 == 1163) {
             if st.1 <= 1 {
@@ -3208,23 +3190,23 @@ fn try_trigger_totem_of_undying(c: &Client, hp_after_damage: f32, kind: TotemDam
             }
             let now = inv.get(&k).cloned().unwrap_or((0, 0, Vec::new()));
             drop(inv);
-            *lk(&c.hp) = 1.0;
+            *c.hp.lock_unpoison() = 1.0;
             resync_slot(c, 0, k, &now);
             // entity_status 35 = totem use; i32 entity id + i8 status
             let mut st_pkt = Vec::new();
             st_pkt.extend_from_slice(&c.eid.to_be_bytes());
             st_pkt.push(35);
-            let _ = send_packet(&mut lk(&c.sock), 0x1f, st_pkt.clone());
+            let _ = send_packet(&mut c.sock.lock_unpoison(), 0x1f, st_pkt.clone());
             broadcast_seen(c.eid, |_c| (0x1f, st_pkt.clone()));
             let (px, py, pz, ..) = {
-                let p = lk(&c.pos);
+                let p = c.pos.lock_unpoison();
                 *p
             };
             let snd = sound_pkt_named_src("item.totem.use", SOUND_SOURCE_PLAYERS, px, py, pz);
             broadcast_seen(c.eid, |_c| (0x68, snd.clone()));
             // Death protection replaces existing effects with the vanilla grant set.
-            grant_totem_effects(c, &mut lk(&c.effs));
-            let _ = send_packet(&mut lk(&c.sock), 0x5d, health_pkt_c(1.0, c));
+            grant_totem_effects(c, &mut c.effs.lock_unpoison());
+            let _ = send_packet(&mut c.sock.lock_unpoison(), 0x5d, health_pkt_c(1.0, c));
             // `CriteriaTriggers.USED_TOTEM.trigger(player, stack)` fires inside
             // `Inventory.removeItem` for the totem that was just spent, so the
             // item the criterion names is the consumed stack itself.
@@ -3529,12 +3511,12 @@ fn can_see_sky(dim: DimId, x: i32, y: i32, z: i32) -> bool {
 /// raining at a position with open sky.
 fn trident_thrower_wet(c: &Client) -> bool {
     let (x, y, z, ..) = {
-        let p = lk(&c.pos);
+        let p = c.pos.lock_unpoison();
         *p
     };
-    let dim = *lk(&c.dim);
-    let sneaking = *lk(&c.sneaking);
-    let fall_fly = *lk(&c.fall_fly);
+    let dim = *c.dim.lock_unpoison();
+    let sneaking = *c.sneaking.lock_unpoison();
+    let fall_fly = *c.fall_fly.lock_unpoison();
     if aabb_in_water_with(player_bounding_box(x, y, z, sneaking, fall_fly), &|bx, by, bz| {
         block_at_dim(dim, bx, by, bz)
     }) {
@@ -3561,9 +3543,9 @@ fn trident_restore(c: &Arc<Client>, item: i64, comps: &Comps) {
     if item <= 0 {
         return;
     }
-    let hs = 36 + *lk(&c.held);
+    let hs = 36 + *c.held.lock_unpoison();
     {
-        let mut inv = lk(&c.inv);
+        let mut inv = c.inv.lock_unpoison();
         if let std::collections::hash_map::Entry::Vacant(e) = inv.entry(hs) {
             e.insert((item, TRIDENT_STACK_LIMIT as u8, comps.clone()));
             let st = inv.get(&hs).cloned().unwrap_or((0, 0, Vec::new()));
@@ -3572,9 +3554,9 @@ fn trident_restore(c: &Arc<Client>, item: i64, comps: &Comps) {
             return;
         }
     }
-    let dim = *lk(&c.dim);
+    let dim = *c.dim.lock_unpoison();
     let (x, y, z, ..) = {
-        let p = lk(&c.pos);
+        let p = c.pos.lock_unpoison();
         *p
     };
     spawn_drop_in_dim(
@@ -3599,7 +3581,7 @@ fn damage_armor(me: &Client, raw_dmg: f32) {
     let per = (raw_dmg / 4.0).floor().max(1.0) as i64;
     let mut broke = false;
     {
-        let mut inv = lk(&me.inv);
+        let mut inv = me.inv.lock_unpoison();
         for slot in [5i16, 6, 7, 8] {
             let Some(st) = inv.get_mut(&slot) else {
                 continue;
@@ -3627,11 +3609,11 @@ fn damage_armor(me: &Client, raw_dmg: f32) {
                 comp_set_varint(&mut st.2, COMP_DAMAGE, dmg);
             }
         }
-        *lk(&me.armor_pts) = armor_pts_of(&inv);
+        *me.armor_pts.lock_unpoison() = armor_pts_of(&inv);
     }
     if broke {
         let (x, y, z, ..) = {
-            let p = lk(&me.pos);
+            let p = me.pos.lock_unpoison();
             *p
         };
         let snd = sound_pkt_named_src("entity.item.break", SOUND_SOURCE_PLAYERS, x, y + 1.0, z);
@@ -3639,7 +3621,7 @@ fn damage_armor(me: &Client, raw_dmg: f32) {
     }
     // resync the four armor slots (cheap: keeps client honest)
     for slot in [5i16, 6, 7, 8] {
-        let st = lk(&me.inv)
+        let st = me.inv.lock_unpoison()
             .get(&slot)
             .cloned()
             .unwrap_or((0, 0, Vec::new()));
@@ -3887,8 +3869,7 @@ fn kill_mob_with_credit(
         .is_some_and(|&age| age < 0)
         || with_entity_key(deid, |key| {
             data_entity_extras()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(key)
                 .is_some_and(|tag| {
                     tag.get("Age").and_then(data_nbt_f64).is_some_and(|a| a < 0.0)
@@ -3902,7 +3883,7 @@ fn kill_mob_with_credit(
         .remove(&deid);
     let mut facts = mob_loot_facts(deid, false);
     let Some((mob, state)) = remove_live_mob(deid) else { return };
-    facts.burning = *lk(&mob.fire_ticks) > 0;
+    facts.burning = *mob.fire_ticks.lock_unpoison() > 0;
     facts.size = mob_state_size(&state);
     // `EndCrystal.hurt`: an accepted hit detonates the crystal at power 6.0
     // (`Interaction.BLOCK`, no fire) before the entity is gone. Blast damage is
@@ -4005,7 +3986,7 @@ fn mob_loot_facts(deid: i32, burning: bool) -> MobLootFacts {
         sheared: is_sheared(deid),
         colour: sheep_wool_color(deid),
         size: None,
-        captain: lk(live_raid_captains()).contains_key(&deid),
+        captain: live_raid_captains().lock_unpoison().contains_key(&deid),
     }
 }
 
@@ -4131,10 +4112,10 @@ fn loot_participant(eid: i32) -> (Option<String>, bool) {
     if eid <= 0 {
         return (None, false);
     }
-    if lk(clients()).iter().any(|client| client.eid == eid) {
+    if clients().lock_unpoison().iter().any(|client| client.eid == eid) {
         return (name_to_etype("player").and_then(loot_entity_type), true);
     }
-    let mob = lk(mobs()).iter().find(|mob| mob.eid == eid).cloned();
+    let mob = mobs().lock_unpoison().iter().find(|mob| mob.eid == eid).cloned();
     (mob.and_then(|mob| loot_entity_type(mob.etype)), false)
 }
 
@@ -4162,14 +4143,14 @@ fn loot_attacker_equipment(
     if attacker <= 0 {
         return (None, enchantments);
     }
-    let client = lk(clients())
+    let client = clients().lock_unpoison()
         .iter()
         .find(|client| client.eid == attacker)
         .cloned();
     if let Some(client) = client {
-        let selected = *lk(&client.held);
+        let selected = *client.held.lock_unpoison();
         let mainhand = {
-            let inventory = lk(&client.inv);
+            let inventory = client.inv.lock_unpoison();
             let mainhand = inventory
                 .get(&held_player_menu_slot(selected))
                 .cloned()
@@ -4215,7 +4196,7 @@ fn loot_attacker_luck(attacker: i32) -> f32 {
     }
     // The `clients()` guard must be released before the per-client effect lock:
     // other lanes take them in the opposite nesting order.
-    let client = lk(clients())
+    let client = clients().lock_unpoison()
         .iter()
         .find(|client| client.eid == attacker)
         .cloned();
@@ -4223,7 +4204,7 @@ fn loot_attacker_luck(attacker: i32) -> f32 {
     // `Eff.id` is the zero-based internal form; the effect-attribute helpers
     // read the one-based registry ids `effects::effect_registry_id_of_internal`
     // maps it back to (the loaded `potion_facts` rows, or the pinned fallback).
-    let effects: Vec<(i32, i32)> = lk(&client.effs)
+    let effects: Vec<(i32, i32)> = client.effs.lock_unpoison()
         .iter()
         .filter_map(|effect| {
             crate::effects::effect_registry_id_of_internal(effect.id).map(|id| (id, effect.amp))
@@ -4614,7 +4595,7 @@ fn player_armored_points(c: &Client, raw: f32) -> f64 {
         })
         .copied()
         .collect();
-    let armor = f64::from(*lk(&c.armor_pts))
+    let armor = f64::from(*c.armor_pts.lock_unpoison())
         + apply_item_attribute_modifiers(0.0, &hand_pairs, ATTR_ARMOR);
     combat_armored_points(armor, armor_toughness_of(&pairs), raw)
 }
@@ -4714,7 +4695,7 @@ fn living_mitigate_damage(
 }
 
 fn enchant_epf(c: &Client, kind: u8) -> i64 {
-    let inv = lk(&c.inv);
+    let inv = c.inv.lock_unpoison();
     armor_comps_epf(
         [5i16, 6, 7, 8]
             .into_iter()
@@ -4742,10 +4723,10 @@ fn void_damage_floor(dim: DimId) -> f64 {
 }
 
 fn totem_check(c: &Client) {
-    let hp = *lk(&c.hp);
+    let hp = *c.hp.lock_unpoison();
     let kind = {
-        let p = lk(&c.pos);
-        let below = p.1 < void_damage_floor(*lk(&c.dim));
+        let p = c.pos.lock_unpoison();
+        let below = p.1 < void_damage_floor(*c.dim.lock_unpoison());
         if c.generic_kill_pending.load(Ordering::SeqCst) {
             TotemDamageKind::Kill
         } else if below {
@@ -4784,7 +4765,7 @@ fn grant_totem_effects(c: &Client, ef: &mut Vec<Eff>) {
         broadcast_seen(c.eid, |_| (0x43, packet.clone()));
     }
     totem_effects(ef);
-    *lk(&c.absorb) = 8.0;
+    *c.absorb.lock_unpoison() = 8.0;
     for e in ef.iter() {
         // The wire uses game ticks even while the simulation stores server ticks.
         let packet = entity_effect_pkt(c.eid, e.id, e.amp, e.left);
@@ -5081,7 +5062,7 @@ fn tick_mob_effects_step() {
         return;
     }
 
-    let mob_snap: HashMap<i32, Arc<Mob>> = lk(mobs())
+    let mob_snap: HashMap<i32, Arc<Mob>> = mobs().lock_unpoison()
         .iter()
         .map(|m| (m.eid, Arc::clone(m)))
         .collect();
@@ -5101,7 +5082,7 @@ fn tick_mob_effects_step() {
                     .map(|s| s.max_health)
                     .unwrap_or(20.0);
                 let next = {
-                    let mut h = lk(&mob.hp);
+                    let mut h = mob.hp.lock_unpoison();
                     if *h <= 0.0 || *h >= max_hp {
                         continue;
                     }
@@ -5116,7 +5097,7 @@ fn tick_mob_effects_step() {
                 {
                     continue;
                 }
-                let cur_hp = *lk(&mob.hp);
+                let cur_hp = *mob.hp.lock_unpoison();
                 if cur_hp <= 1.0 {
                     continue;
                 }
@@ -5157,7 +5138,7 @@ fn tick_mob_effects_step() {
         }
         if Some(eff_id) == glowing_id {
             if let Some(mob) = mob_snap.get(&eid) {
-                let fire_bit = u8::from(*lk(&mob.fire_ticks) > 0);
+                let fire_bit = u8::from(*mob.fire_ticks.lock_unpoison() > 0);
                 broadcast_mob_meta(eid, META_INDEX_SHARED_FLAGS, MetaValue::Byte(fire_bit));
             }
         }
@@ -5196,13 +5177,12 @@ fn mob_natural_armor(etype: i64) -> f64 {
 /// `attribute_modifiers` codec players use.
 fn mob_armor_values(mob: &Mob) -> (f64, f64) {
     let (base_armor, base_toughness) = with_entity_key(mob.eid, |key| {
-        let has_base_armor = lk(attrs())
+        let has_base_armor = attrs().lock_unpoison()
             .get(key)
             .is_some_and(|m| m.contains_key("generic.armor"));
         let has_armor_attr = has_base_armor
             || attr_modifiers()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(key)
                 .is_some_and(|m| m.contains_key("generic.armor"));
         let base_armor = if has_armor_attr {
@@ -5210,13 +5190,12 @@ fn mob_armor_values(mob: &Mob) -> (f64, f64) {
         } else {
             mob_natural_armor(mob.etype)
         };
-        let has_base_tough = lk(attrs())
+        let has_base_tough = attrs().lock_unpoison()
             .get(key)
             .is_some_and(|m| m.contains_key("generic.armor_toughness"));
         let has_tough_attr = has_base_tough
             || attr_modifiers()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(key)
                 .is_some_and(|m| m.contains_key("generic.armor_toughness"));
         let base_toughness = if has_tough_attr {
@@ -5375,7 +5354,7 @@ fn mob_melee_mitigate(mob: &Mob, raw: f32, breach_level: i64) -> f32 {
 /// window the full amount lands. Returns the differential amount to apply.
 fn mob_melee_hurt_gate(mob: &Mob, amount: f32) -> Option<f32> {
     let now_tick = TICK_IDX.load(Ordering::Relaxed);
-    let elapsed = lk(&mob.last_hurt_tick).map(|tick| now_tick.saturating_sub(tick));
+    let elapsed = mob.last_hurt_tick.lock_unpoison().map(|tick| now_tick.saturating_sub(tick));
     let (accepted, in_window) = match elapsed {
         Some(ticks) if ticks < MOB_HURT_WINDOW_GT => {
             let last = mob_last_hurt_amount()
@@ -5390,8 +5369,8 @@ fn mob_melee_hurt_gate(mob: &Mob, amount: f32) -> Option<f32> {
         _ => (amount, false),
     };
     if !in_window {
-        *lk(&mob.last_hurt_tick) = Some(now_tick);
-        *lk(&mob.hurt_at) = Instant::now();
+        *mob.last_hurt_tick.lock_unpoison() = Some(now_tick);
+        *mob.hurt_at.lock_unpoison() = Instant::now();
     }
     mob_last_hurt_amount().insert(mob.eid, amount);
     Some(accepted)
@@ -5423,11 +5402,11 @@ fn living_water_sensitivity_tick() {
     // below touch block storage and generator state, which must not nest
     // inside it.
     let wet: Vec<(i32, i64, DimId, f64, f64, f64)> = {
-        let mobs = lk(mobs());
+        let mobs = mobs().lock_unpoison();
         mobs.iter()
             .filter(|mob| WATER_SENSITIVE_ETYPES.contains(&mob.etype))
             .map(|mob| {
-                let (x, y, z, ..) = *lk(&mob.pos);
+                let (x, y, z, ..) = *mob.pos.lock_unpoison();
                 (mob.eid, mob.etype, mob.dim, x, y, z)
             })
             .collect()
@@ -5442,11 +5421,11 @@ fn living_water_sensitivity_tick() {
             continue;
         }
         let mob = {
-            let mobs = lk(mobs());
+            let mobs = mobs().lock_unpoison();
             mobs.iter().find(|m| m.eid == eid).cloned()
         };
         let Some(mob) = mob else { continue };
-        if *lk(&mob.hp) <= 0.0 {
+        if *mob.hp.lock_unpoison() <= 0.0 {
             continue;
         }
         let Some(accepted) = mob_melee_hurt_gate(&mob, amount) else {
@@ -5454,14 +5433,14 @@ fn living_water_sensitivity_tick() {
         };
         let damage = mob_melee_mitigate(&mob, accepted, 0);
         let hp = {
-            let mut h = lk(&mob.hp);
+            let mut h = mob.hp.lock_unpoison();
             *h -= damage;
             *h
         };
         broadcast_seen(eid, |_c| (0x24, hurt_anim(eid)));
         mob_hurt_sound_eid(eid);
         if hp <= 0.0 {
-            mob_env_die(eid, etype, x, y, z, *lk(&mob.fire_ticks) > 0);
+            mob_env_die(eid, etype, x, y, z, *mob.fire_ticks.lock_unpoison() > 0);
         }
     }
 }
@@ -5470,13 +5449,13 @@ fn mob_hurt_window_tick() {
     let now_tick = TICK_IDX.load(Ordering::Relaxed);
     let now = Instant::now();
     let reg = breg();
-    for mob in lk(mobs()).iter() {
+    for mob in mobs().lock_unpoison().iter() {
         // `LayeredCauldronBlock.entityInside`: a burning entity standing in a
         // water or powder-snow cauldron is extinguished; water drops a level
         // (level 1 empties) and powder snow becomes water at the same level.
-        if *lk(&mob.fire_ticks) > 0 {
+        if *mob.fire_ticks.lock_unpoison() > 0 {
             if let Some(reg) = reg {
-                let (mx, my, mz, ..) = *lk(&mob.pos);
+                let (mx, my, mz, ..) = *mob.pos.lock_unpoison();
                 let (bx, by, bz) = (mx.floor() as i32, my.floor() as i32, mz.floor() as i32);
                 let st = block_at_dim(mob.dim, bx, by, bz);
                 if let Some(state) = cauldron_state_of(reg, st) {
@@ -5486,13 +5465,13 @@ fn mob_hurt_window_tick() {
                             set_block_dim(mob.dim, bx, by, bz, next);
                             note_block_update_dim(mob.dim, bx, by, bz, next);
                         }
-                        *lk(&mob.fire_ticks) = 0;
+                        *mob.fire_ticks.lock_unpoison() = 0;
                     }
                 }
             }
         }
-        let mut hurt_tick = lk(&mob.last_hurt_tick);
-        let mut hurt_at = lk(&mob.hurt_at);
+        let mut hurt_tick = mob.last_hurt_tick.lock_unpoison();
+        let mut hurt_at = mob.hurt_at.lock_unpoison();
         match *hurt_tick {
             Some(t) if now_tick.saturating_sub(t) < MOB_HURT_WINDOW_GT => {
                 *hurt_at = now + Duration::from_secs(3600);
@@ -5516,7 +5495,7 @@ fn apply_arrow_punch(mob: &Mob, dx: f64, dz: f64, level: i32) {
     let speed = dx.hypot(dz).max(0.01);
     let distance = 0.6 * f64::from(level);
     let (x, y, z, yaw, pitch) = {
-        let mut pos = lk(&mob.pos);
+        let mut pos = mob.pos.lock_unpoison();
         pos.0 += dx / speed * distance;
         pos.2 += dz / speed * distance;
         *pos
@@ -5558,14 +5537,14 @@ fn arrow_trident_gate(
     // whoosh plays once on the first return tick. No dimension floor gates it,
     // so a trident below `min_y` still comes home.
     if returning.contains(&eid) {
-        let owner_pos = lk(clients())
+        let owner_pos = clients().lock_unpoison()
             .iter()
-            .find(|c| c.eid == a.owner && *lk(&c.dim) == entity_dim_of(eid))
+            .find(|c| c.eid == a.owner && *c.dim.lock_unpoison() == entity_dim_of(eid))
             .map(|c| {
-                let p = lk(&c.pos);
+                let p = c.pos.lock_unpoison();
                 let eye = f64::from(player_eye_height_for_state(
-                    *lk(&c.sneaking),
-                    *lk(&c.fall_fly),
+                    *c.sneaking.lock_unpoison(),
+                    *c.fall_fly.lock_unpoison(),
                     client_abilities_flying_bit(c.eid),
                 ));
                 (p.0, p.1 + eye, p.2)
@@ -5614,12 +5593,12 @@ fn arrow_trident_gate(
     if seen_tridents.insert(eid) {
         let riptide = enchant_level(&a.ret_comps, 31);
         if (1..=3).contains(&riptide) {
-            let owner = lk(clients())
+            let owner = clients().lock_unpoison()
                 .iter()
-                .find(|c| c.eid == a.owner && *lk(&c.dim) == entity_dim_of(eid))
+                .find(|c| c.eid == a.owner && *c.dim.lock_unpoison() == entity_dim_of(eid))
                 .cloned();
             if let Some(oc) = owner {
-                let (x, y, z, yaw, pitch, on_ground) = *lk(&oc.pos);
+                let (x, y, z, yaw, pitch, on_ground) = *oc.pos.lock_unpoison();
                 let (yr, pr) = ((yaw as f64).to_radians(), (pitch as f64).to_radians());
                 let eval = evaluate_trident_special(&TridentSpecialCtx {
                     riptide,
@@ -5650,7 +5629,7 @@ fn arrow_trident_gate(
                     );
                     broadcast_spin_flags(&oc, true);
                     if launch.ground_boost > 0.0 {
-                        let mut p = lk(&oc.pos);
+                        let mut p = oc.pos.lock_unpoison();
                         p.1 += launch.ground_boost;
                     }
                     // The release sound is the enchantment's `trident_sound`
@@ -5726,15 +5705,15 @@ fn arrow_stuck_step(a: &mut Arrow, eid: i32, adim: DimId, dead: &mut Vec<i32>) {
     // CREATIVE_ONLY for creative only.
     let (ax, ay, az) = (a.x, a.y, a.z);
     let grab = {
-        lk(clients())
+        clients().lock_unpoison()
             .iter()
-            .filter(|c| *lk(&c.dim) == adim && *lk(&c.hp) > 0.0)
+            .filter(|c| *c.dim.lock_unpoison() == adim && *c.hp.lock_unpoison() > 0.0)
             .find(|c| {
-                let gm = *lk(&c.gm);
+                let gm = *c.gm.lock_unpoison();
                 if gm == 3 || (creative_only && gm != 1) {
                     return false;
                 }
-                let p = lk(&c.pos);
+                let p = c.pos.lock_unpoison();
                 let (dx, dy, dz) = (p.0 - ax, (p.1 + 0.9) - ay, p.2 - az);
                 dx * dx + dy * dy + dz * dz < 1.3
             })
@@ -5752,7 +5731,7 @@ fn arrow_stuck_step(a: &mut Arrow, eid: i32, adim: DimId, dead: &mut Vec<i32>) {
         (802, 1, Vec::new())
     };
     let slot: i16 = {
-        let mut inv = lk(&c.inv);
+        let mut inv = c.inv.lock_unpoison();
         let merge = (9..=44i16).find(|sl| {
             inv.get(sl)
                 .map(|(i, n, cp)| *i == pickup_stack.0 && *cp == pickup_stack.2 && *n < 64)
@@ -5770,7 +5749,7 @@ fn arrow_stuck_step(a: &mut Arrow, eid: i32, adim: DimId, dead: &mut Vec<i32>) {
         inv.insert(slot, st);
         slot
     };
-    let st = lk(&c.inv)
+    let st = c.inv.lock_unpoison()
         .get(&slot)
         .cloned()
         .unwrap_or((pickup_stack.0, 1, Vec::new()));
@@ -5800,11 +5779,11 @@ fn client_abilities_flying_bit(eid: i32) -> bool {
 /// world or entity locks across damage callbacks.
 fn projectile_targets(players: &[Arc<Client>]) -> Vec<(DimId, i32, ProjectileBounds)> {
     let mut targets = Vec::new();
-    for m in lk(mobs()).iter() {
-        if *lk(&m.hp) <= 0.0 {
+    for m in mobs().lock_unpoison().iter() {
+        if *m.hp.lock_unpoison() <= 0.0 {
             continue;
         }
-        let (x, y, z, ..) = *lk(&m.pos);
+        let (x, y, z, ..) = *m.pos.lock_unpoison();
         let (width, height) = entity_dimensions_1211(m.etype);
         let r = f64::from(width) * 0.5;
         targets.push((
@@ -5817,15 +5796,15 @@ fn projectile_targets(players: &[Arc<Client>]) -> Vec<(DimId, i32, ProjectileBou
         // Vanilla `Entity.canBeHitByProjectile` excludes only spectators;
         // creative players still collide — `hurt` fails and the arrow
         // deflects instead of being skipped outright.
-        if *lk(&c.gm) == 3 || *lk(&c.hp) <= 0.0 {
+        if *c.gm.lock_unpoison() == 3 || *c.hp.lock_unpoison() <= 0.0 {
             continue;
         }
-        let dim = *lk(&c.dim);
-        let (x, y, z, ..) = *lk(&c.pos);
-        let sneaking = *lk(&c.sneaking);
-        let flying = *lk(&c.fall_fly);
+        let dim = *c.dim.lock_unpoison();
+        let (x, y, z, ..) = *c.pos.lock_unpoison();
+        let sneaking = *c.sneaking.lock_unpoison();
+        let flying = *c.fall_fly.lock_unpoison();
         let swimming =
-            *lk(&c.sprinting) && aabb_in_water_dim(dim, player_bounding_box(x, y, z, false, false));
+            *c.sprinting.lock_unpoison() && aabb_in_water_dim(dim, player_bounding_box(x, y, z, false, false));
         // `Player.updatePlayerPose`'s full input set: the shift key shrinks the box only
         // while `abilities.flying` is clear, so a creative/spectator player descending
         // with shift keeps the standing hitbox. The server's authority for that bit is
@@ -5853,7 +5832,7 @@ struct ProjectileFlights(HashMap<i32, (FlightContacts, bool)>);
 
 impl ProjectileFlights {
     fn begin(store: &OnceLock<Mutex<Self>>) -> std::sync::MutexGuard<'_, Self> {
-        let mut flights = lk(store.get_or_init(Default::default));
+        let mut flights = store.get_or_init(Default::default).lock_unpoison();
         flights.0.retain(|_, (_, present)| std::mem::take(present));
         flights
     }
@@ -5933,9 +5912,9 @@ fn arrow_channeling_hit(a: &Arrow, mx: f64, my: f64, mz: f64, adim: DimId) -> bo
 /// The lightning a channeling trident calls on a mob hit: 5 damage, a creeper
 /// fuse and the thunder/bolt packets.
 fn arrow_channeling_effect(m: &Mob, mx: f64, my: f64, mz: f64) {
-    *lk(&m.hp) -= 5.0;
+    *m.hp.lock_unpoison() -= 5.0;
     mob_hurt_sound(m);
-    *lk(&m.fuse) = server_ticks(CREEPER_FUSE_GT) as i32; // ignite ~5s
+    *m.fuse.lock_unpoison() = server_ticks(CREEPER_FUSE_GT) as i32; // ignite ~5s
     // A channeling trident summons a real `LightningBolt`, whose damage source
     // is `lightning_bolt` (`#minecraft:is_lightning`). The bolt names no
     // attacking entity, so the death roll sees the lightning tag without
@@ -5975,7 +5954,7 @@ fn arrow_strike_mob(a: &Arrow, m: &Mob, mob_dead: &mut Vec<(i32, i64, f64, f64, 
     // Vanilla `Shulker.hurt`: a closed shulker (`peek == 0`) rejects any
     // `AbstractArrow` projectile and takes the deflect branch (`hurt == false`).
     if etype_is(m.etype, "shulker") {
-        let closed = lk(live_mob_states())
+        let closed = live_mob_states().lock_unpoison()
             .get(&m.eid)
             .and_then(|st| match &st.behavior {
                 Some(MobBehaviorState::Shulker(shulker)) => Some(shulker.rejects_projectile()),
@@ -5984,8 +5963,7 @@ fn arrow_strike_mob(a: &Arrow, m: &Mob, mob_dead: &mut Vec<(i32, i64, f64, f64, 
             .unwrap_or_else(|| {
                 with_entity_key(m.eid, |key| {
                     data_entity_extras()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .lock_unpoison()
                         .get(key)
                         .and_then(|tag| tag.get("Peek"))
                         .and_then(data_nbt_f64)
@@ -5997,7 +5975,7 @@ fn arrow_strike_mob(a: &Arrow, m: &Mob, mob_dead: &mut Vec<(i32, i64, f64, f64, 
             return ArrowStrike::Failed;
         }
     }
-    let (mx, my, mz, ..) = *lk(&m.pos);
+    let (mx, my, mz, ..) = *m.pos.lock_unpoison();
     let kind = match a.kind {
         0 | 2 => BossHit::Arrow,
         1 => BossHit::Trident,
@@ -6019,10 +5997,10 @@ fn arrow_strike_mob(a: &Arrow, m: &Mob, mob_dead: &mut Vec<(i32, i64, f64, f64, 
     // the arrow or trident (neither is in `#minecraft:bypasses_wolf_armor`) and
     // the wolf keeps its health.
     let dmg = live_wolf_armor_absorb(m, if a.kind == 1 { "trident" } else { "arrow" }, dmg);
-    *lk(&m.hurt_at) = Instant::now();
-    *lk(&m.last_hurt_tick) = Some(TICK_IDX.load(Ordering::Relaxed));
+    *m.hurt_at.lock_unpoison() = Instant::now();
+    *m.last_hurt_tick.lock_unpoison() = Some(TICK_IDX.load(Ordering::Relaxed));
     let dh = {
-        let mut h = lk(&m.hp);
+        let mut h = m.hp.lock_unpoison();
         *h -= dmg;
         *h
     };
@@ -6064,7 +6042,7 @@ fn arrow_strike_mob(a: &Arrow, m: &Mob, mob_dead: &mut Vec<(i32, i64, f64, f64, 
             let vy = 0.35 * kb_scale;
             let vz = kz * 0.4 * kb_scale;
             {
-                let mut vel = lk(&m.vel);
+                let mut vel = m.vel.lock_unpoison();
                 vel[0] = vel[0] * 0.5 + vx;
                 vel[1] = (vel[1] * 0.5 + vy).min(0.4);
                 vel[2] = vel[2] * 0.5 + vz;
@@ -6080,7 +6058,7 @@ fn arrow_strike_mob(a: &Arrow, m: &Mob, mob_dead: &mut Vec<(i32, i64, f64, f64, 
     }
     if dh <= 0.0 {
         mob_dead.push((m.eid, m.etype, mx, my, mz));
-        let on = lk(clients())
+        let on = clients().lock_unpoison()
             .iter()
             .find(|c| c.eid == a.owner)
             .map(|c| c.name.clone());
@@ -6092,7 +6070,7 @@ fn arrow_strike_mob(a: &Arrow, m: &Mob, mob_dead: &mut Vec<(i32, i64, f64, f64, 
         return ArrowStrike::Enderman;
     }
     if a.fire > 0 && !mob_fire_immune(m.etype) {
-        *lk(&m.fire_ticks) = a.fire;
+        *m.fire_ticks.lock_unpoison() = a.fire;
         ignite_mob(m.eid, a.fire.max(0) as u32);
         broadcast_mob_meta(m.eid, META_INDEX_SHARED_FLAGS, MetaValue::Byte(0x01));
     }
@@ -6110,7 +6088,7 @@ fn arrow_strike_mob(a: &Arrow, m: &Mob, mob_dead: &mut Vec<(i32, i64, f64, f64, 
                 left: glow_ticks,
             });
         }
-        let fire_bit = u8::from(*lk(&m.fire_ticks) > 0);
+        let fire_bit = u8::from(*m.fire_ticks.lock_unpoison() > 0);
         broadcast_mob_meta(
             m.eid,
             META_INDEX_SHARED_FLAGS,
@@ -6157,11 +6135,11 @@ fn arrow_land_tridents(
     seen_tridents.retain(|eid| ar.iter().any(|a| a.eid == *eid));
     for (dim, ow, lx, ly, lz, loy, ri, rc) in landed {
         let (tx, ty, tz) = if loy > 0 {
-            lk(clients())
+            clients().lock_unpoison()
                 .iter()
-                .find(|c| c.eid == ow && *lk(&c.dim) == dim)
+                .find(|c| c.eid == ow && *c.dim.lock_unpoison() == dim)
                 .map(|c| {
-                    let p = lk(&c.pos);
+                    let p = c.pos.lock_unpoison();
                     (p.0, p.1, p.2)
                 })
                 .unwrap_or((lx, ly, lz))
@@ -6192,7 +6170,7 @@ fn arrow_land_tridents(
 /// `Err(vel)` is `AbstractArrow.a(Lewz;)`'s deflect branch — the projectile
 /// survives with `vel` as its new delta movement.
 fn arrow_apply_hit(hit: ArrowHit) -> Result<(), [f64; 3]> {
-    let proj_comps: Comps = lk(arrows())
+    let proj_comps: Comps = arrows().lock_unpoison()
         .iter()
         .find(|a| a.eid == hit.arrow)
         .map(|a| a.ret_comps.clone())
@@ -6210,13 +6188,13 @@ fn arrow_apply_hit(hit: ArrowHit) -> Result<(), [f64; 3]> {
         ..
     } = hit;
     let cls: Vec<Arc<Client>> = client_snapshot();
-    let Some(c) = cls.iter().find(|c| c.eid == veid && *lk(&c.dim) == dim) else {
+    let Some(c) = cls.iter().find(|c| c.eid == veid && *c.dim.lock_unpoison() == dim) else {
         return Ok(());
     };
     // `ProjectileDeflection` (`cnq.b`): the victim's look direction at
     // 0.2× — arrows only; `ThrownTrident.a(Lewz;)` has no deflect branch.
     let deflect_vel = || {
-        let (_, _, _, yaw, pitch, _) = *lk(&c.pos);
+        let (_, _, _, yaw, pitch, _) = *c.pos.lock_unpoison();
         let look = entity_look_vector(yaw, pitch);
         [look[0] * 0.2, look[1] * 0.2, look[2] * 0.2]
     };
@@ -6227,7 +6205,7 @@ fn arrow_apply_hit(hit: ArrowHit) -> Result<(), [f64; 3]> {
             Err(deflect_vel())
         }
     };
-    if *lk(&c.gm) == 1 {
+    if *c.gm.lock_unpoison() == 1 {
         return failed();
     }
     // Vanilla `ServerPlayer.canHarmPlayer`: when PvP is disabled for this
@@ -6262,7 +6240,7 @@ fn arrow_apply_hit(hit: ArrowHit) -> Result<(), [f64; 3]> {
     // `AbstractArrow.onHitEntity` takes the deflection branch (`failed()`).
     if blocked_ar {
         damage_shield_attempts(c, eval.durability_attempts);
-        let (vx, vy, vz, ..) = *lk(&c.pos);
+        let (vx, vy, vz, ..) = *c.pos.lock_unpoison();
         play_world_sound(
             dim,
             "item.shield.block",
@@ -6320,7 +6298,7 @@ fn arrow_tick() {
     // integrates a snapshot and applies it back under one short guard at the
     // end. No global store guard is held across worldgen probes, the client
     // registry, the mob store or the trident bookkeeping.
-    let mut ar = lk(arrows()).clone();
+    let mut ar = arrows().lock_unpoison().clone();
     static FLIGHTS: OnceLock<Mutex<ProjectileFlights>> = OnceLock::new();
     let mut flights = ProjectileFlights::begin(&FLIGHTS);
     if ar.is_empty() {
@@ -6412,7 +6390,7 @@ fn arrow_tick() {
                         set_block_dim(adim, cell[0], cell[1], cell[2], 0);
                         note_block_update_dim(adim, cell[0], cell[1], cell[2], 0);
                         let teid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
-                        primed().lock().unwrap_or_else(|e| e.into_inner()).push(Primed {
+                        primed().lock_unpoison().push(Primed {
                             eid: teid,
                             x: f64::from(cell[0]) + 0.5,
                             y: f64::from(cell[1]),
@@ -6471,7 +6449,7 @@ fn arrow_tick() {
                 break;
             };
             let speed = (vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2]).sqrt();
-            let mob = lk(mobs())
+            let mob = mobs().lock_unpoison()
                 .iter()
                 .find(|m| m.eid == id && m.dim == adim)
                 .cloned();
@@ -6545,7 +6523,7 @@ fn arrow_tick() {
                         // `hurt` failed: the deflect branch hands the
                         // projectile the victim's look direction at 0.2× —
                         // it survives and keeps flying.
-                        let (_, _, _, yaw, pitch) = *lk(&m.pos);
+                        let (_, _, _, yaw, pitch) = *m.pos.lock_unpoison();
                         let look = entity_look_vector(yaw, pitch);
                         [a.dx, a.dy, a.dz] = [look[0] * 0.2, look[1] * 0.2, look[2] * 0.2];
                         break;
@@ -6637,7 +6615,7 @@ fn arrow_tick() {
     // thread removed meanwhile stays removed and one it added keeps its own
     // state, and the rows this tick retired are dropped under the same guard.
     {
-        let mut store = lk(arrows());
+        let mut store = arrows().lock_unpoison();
         let index: HashMap<i32, usize> = store.iter().enumerate().map(|(i, s)| (s.eid, i)).collect();
         for a in ar.drain(..) {
             if let Some(&slot) = index.get(&a.eid) {
@@ -6833,7 +6811,7 @@ fn blast_compute(dim: DimId, origin: [f64; 3], power: f32, seed: u64) -> Option<
             },
         }
     };
-    lk(blast_engine())
+    blast_engine().lock_unpoison()
         .blast(&source, origin, power, seed)
         .ok()
         .map(BlastOut::Offload)
@@ -6847,7 +6825,7 @@ fn blast_engine() -> &'static Mutex<mod_offload::explosion_batch::ExplosionBatch
 
 #[cfg(not(feature = "mod-suite"))]
 fn blast_compute(dim: DimId, origin: [f64; 3], power: f32, seed: u64) -> Option<BlastOut> {
-    let mut engine = lk(blast_engine());
+    let mut engine = blast_engine().lock_unpoison();
     if !(power.is_finite() && power > 0.0) || !engine.prepare(dim, origin, power) {
         return if engine.prepared_empty() {
             Some(BlastOut::Local(Vec::new()))
@@ -7324,7 +7302,7 @@ fn apply_blast_slice(dim: DimId, base: [i32; 3], removals: &[BlastRemoval]) -> B
     for [tx, ty, tz] in primed_new {
         let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
         let jitter = ((tx.wrapping_mul(31) ^ tz.wrapping_mul(17) ^ ty) & 0x3ff) as u64;
-        lk(primed()).push(Primed {
+        primed().lock_unpoison().push(Primed {
             eid,
             x: tx as f64 + 0.5,
             y: ty as f64,
@@ -7525,7 +7503,7 @@ fn explosion_damage_value(power: f64, distance: f64, exposure: f32) -> f32 {
 /// this once after enqueueing so the first ring still lands immediately.
 fn mega_blast_tick_drain() {
     let (dim, center, power, block_interaction, drop_kind, removals) = {
-        let mut q = lk(mega_blast_queue());
+        let mut q = mega_blast_queue().lock_unpoison();
         let Some(job) = q.front_mut() else {
             return;
         };
@@ -7753,7 +7731,7 @@ fn commit_exploded_blocks(
         // first ring still lands immediately when the queue was empty.
         let job = MegaBlastJob::new(dim, origin, power as f32, out, block_interaction, drop_kind);
         {
-            let mut q = lk(mega_blast_queue());
+            let mut q = mega_blast_queue().lock_unpoison();
             if q.len() < MEGA_BLAST_QUEUE_CAP {
                 q.push_back(job);
             }
@@ -7873,10 +7851,10 @@ fn explosion_hurt_entities(
     let double_radius = power * 2.0;
     let mut impulses: HashMap<i32, [f64; 3]> = HashMap::new();
     for cl in client_snapshot() {
-        if *lk(&cl.dim) != dim {
+        if *cl.dim.lock_unpoison() != dim {
             continue;
         }
-        let gm = *lk(&cl.gm);
+        let gm = *cl.gm.lock_unpoison();
         // `Explosion.explode` leaves a spectator out of `hitPlayers` entirely,
         // so the blast neither hurts nor pushes one (`Player.isInvulnerableTo`
         // is the damage half of the same rule).
@@ -7884,7 +7862,7 @@ fn explosion_hurt_entities(
             continue;
         }
         let pos = {
-            let p = lk(&cl.pos);
+            let p = cl.pos.lock_unpoison();
             *p
         };
         let (px, py, pz, ..) = pos;
@@ -7962,9 +7940,9 @@ fn explosion_hurt_entities(
         }
     }
     // Snapshot first: the mob death paths take `mobs()` again.
-    let mobs_snapshot: Vec<Arc<Mob>> = lk(mobs()).iter().cloned().collect();
+    let mobs_snapshot: Vec<Arc<Mob>> = mobs().lock_unpoison().iter().cloned().collect();
     for mob in mobs_snapshot {
-        if mob.dim != dim || *lk(&mob.hp) <= 0.0 {
+        if mob.dim != dim || *mob.hp.lock_unpoison() <= 0.0 {
             continue;
         }
         let Some(entity) = entity_spec_by_id(mob.etype) else {
@@ -7979,7 +7957,7 @@ fn explosion_hurt_entities(
                 continue;
             }
         }
-        let (mx, my, mz, ..) = *lk(&mob.pos);
+        let (mx, my, mz, ..) = *mob.pos.lock_unpoison();
         let distance = ((mx - ex).powi(2) + (my - ey).powi(2) + (mz - ez).powi(2)).sqrt();
         let normalized = distance / double_radius;
         if normalized.is_nan() || normalized > 1.0 {
@@ -8015,7 +7993,7 @@ fn explosion_hurt_entities(
                 execute_note_last_attacker(mob.eid, attacker);
             }
             let hp = {
-                let mut h = lk(&mob.hp);
+                let mut h = mob.hp.lock_unpoison();
                 *h = (*h - damage).max(0.0);
                 *h
             };
@@ -8051,7 +8029,7 @@ fn explosion_hurt_entities(
             if entity.name != "minecraft:end_crystal" && damage_cause_is_player(&spec.damage) {
                 kill_mob(mob.eid, mob.etype, mx, my, mz);
             } else {
-                mob_env_die(mob.eid, mob.etype, mx, my, mz, *lk(&mob.fire_ticks) > 0);
+                mob_env_die(mob.eid, mob.etype, mx, my, mz, *mob.fire_ticks.lock_unpoison() > 0);
             }
             continue;
         }
@@ -8070,7 +8048,7 @@ fn explosion_hurt_entities(
     // explosion-immune items (`#minecraft:explosions` / `minecraft:nether_star`).
     if spec.damage_entities {
         let drop_candidates: Vec<(i32, [f64; 3], i64)> = {
-            let ds = lk(drops());
+            let ds = drops().lock_unpoison();
             ds.iter()
                 .filter(|d| entity_dim_of(d.eid) == dim)
                 .filter_map(|d| {
@@ -8094,7 +8072,7 @@ fn explosion_hurt_entities(
             }
         }
         if !destroyed_drops.is_empty() {
-            lk(drops()).retain(|d| !destroyed_drops.contains(&d.eid));
+            drops().lock_unpoison().retain(|d| !destroyed_drops.contains(&d.eid));
             for eid in destroyed_drops {
                 clear_entity_dim(eid);
                 broadcast_seen_destroy(eid);
@@ -8115,22 +8093,22 @@ fn dragon_combat_part_for_attacker(mob: &Mob, cause_eid: Option<i32>) -> DragonC
         .iter()
         .find(|c| c.eid == attacker_eid)
         .map(|c| {
-            let (px, py, pz, ..) = *lk(&c.pos);
+            let (px, py, pz, ..) = *c.pos.lock_unpoison();
             [px, py, pz]
         })
         .or_else(|| {
-            lk(mobs())
+            mobs().lock_unpoison()
                 .iter()
                 .find(|m| m.eid == attacker_eid)
                 .map(|m| {
-                    let (mx, my, mz, ..) = *lk(&m.pos);
+                    let (mx, my, mz, ..) = *m.pos.lock_unpoison();
                     [mx, my, mz]
                 })
         });
     let Some([ax, _, az]) = attacker_pos else {
         return DragonCombatPart::Head;
     };
-    let (mx, _, mz, yaw, _) = *lk(&mob.pos);
+    let (mx, _, mz, yaw, _) = *mob.pos.lock_unpoison();
     let dx = ax - mx;
     let dz = az - mz;
     let dist = dx.hypot(dz);
@@ -8310,8 +8288,7 @@ fn creeper_powered(eid: i32) -> bool {
     with_entity_key(eid, |key| {
         matches!(
             data_entity_extras()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(key)
                 .and_then(|root| root.get("powered")),
             Some(ExecTag::Byte(v)) if *v != 0
@@ -8325,8 +8302,7 @@ fn creeper_powered(eid: i32) -> bool {
 fn creeper_set_powered(eid: i32) {
     let key = format!("e:{eid}");
     let mut extras = data_entity_extras()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     let mut root = extras
         .get(&key)
         .cloned()
@@ -8377,7 +8353,7 @@ fn primed_tick() {
     mega_blast_tick_drain();
     let mut boom: Vec<Primed> = Vec::new();
     {
-        let mut pl = lk(primed());
+        let mut pl = primed().lock_unpoison();
         let region = region_guard();
         // Single stable partition: fuse counts down only while the chunk is
         // hot, survivors keep their order, and detonating entries are moved
@@ -8424,7 +8400,7 @@ fn live_mob_hit_allowed(mob: &Mob, source: i32, hit: BossHit, direct: MobLootDir
     } else if !etype_any(mob.etype, &["ender_dragon", "shulker", "warden", "wither"]) {
         true
     } else {
-        let mut states = lk(live_mob_states());
+        let mut states = live_mob_states().lock_unpoison();
         let state = states
             .entry(mob.eid)
             .or_insert_with(|| LiveMobState::new(mob.etype));
@@ -8552,7 +8528,7 @@ fn live_wolf_armor_absorb(mob: &Mob, damage_type: &str, amount: f32) -> f32 {
     let Some(stack) = worn else { return amount };
     let remaining = wolf_armor_remaining(&stack);
     let absorbs = {
-        let mut states = lk(live_mob_states());
+        let mut states = live_mob_states().lock_unpoison();
         let state = states
             .entry(mob.eid)
             .or_insert_with(|| LiveMobState::new(mob.etype));
@@ -8570,7 +8546,7 @@ fn live_wolf_armor_absorb(mob: &Mob, damage_type: &str, amount: f32) -> f32 {
         return amount;
     }
     let after = wolf_armor_after_hit(&stack, amount);
-    let (px, py, pz, ..) = *lk(&mob.pos);
+    let (px, py, pz, ..) = *mob.pos.lock_unpoison();
     {
         let mut worn = wolf_body_armor();
         if after.1 == 0 {
@@ -8643,8 +8619,8 @@ fn damage_after_invulnerability_typed(
     bypasses_cooldown: bool,
 ) -> Option<(f32, bool)> {
     if bypasses_cooldown {
-        *lk(&c.last_hurt) = amount;
-        *lk(&c.invulnerable) = server_ticks(20) as i32;
+        *c.last_hurt.lock_unpoison() = amount;
+        *c.invulnerable.lock_unpoison() = server_ticks(20) as i32;
         return Some((amount, true));
     }
     damage_after_invulnerability(c, amount)
@@ -8683,7 +8659,7 @@ fn damage_source_mitigated(c: &Client, raw: f32, source: &DamageSource<'_>) -> f
 }
 
 fn resistance_damage_factor(c: &Client) -> f64 {
-    effs_resistance_damage_factor(&lk(&c.effs))
+    effs_resistance_damage_factor(&c.effs.lock_unpoison())
 }
 
 fn explosion_knockback_resist_of(c: &Client) -> f64 {
@@ -8720,13 +8696,13 @@ fn damage_event_packet(victim_eid: i32, source: &DamageSource<'_>) -> Option<Vec
 /// Send the Damage Event to the victim and every same-dimension client already
 /// tracking the victim entity (vanilla's `broadcast` to entity trackers).
 fn broadcast_damage_event(victim: &Client, source: &DamageSource<'_>) {
-    let dim = *lk(&victim.dim);
+    let dim = *victim.dim.lock_unpoison();
     let victim_eid = victim.eid;
     for viewer in client_snapshot() {
-        if *lk(&viewer.dim) != dim {
+        if *viewer.dim.lock_unpoison() != dim {
             continue;
         }
-        if viewer.eid != victim_eid && !lk(&viewer.seen).contains(&victim_eid) {
+        if viewer.eid != victim_eid && !viewer.seen.lock_unpoison().contains(&victim_eid) {
             continue;
         }
         if let Some(body) = damage_event_packet(victim_eid, source) {
@@ -8767,15 +8743,15 @@ fn sonic_boom_velocity(
 ) -> Option<Vec<u8>> {
     let head_y = cause
         .and_then(|eid| {
-            lk(mobs())
+            mobs().lock_unpoison()
                 .iter()
                 .find(|mob| mob.eid == eid)
                 .map(|mob| f64::from(entity_eye_height_1211(mob.etype)))
         })
         .unwrap_or(0.0);
     let source = [origin[0], origin[1] + head_y, origin[2]];
-    let (px, py, pz, ..) = *lk(&player.pos);
-    let dim = *lk(&player.dim);
+    let (px, py, pz, ..) = *player.pos.lock_unpoison();
+    let dim = *player.dim.lock_unpoison();
     let target = [px, client_eye_y(player, dim, px, py, pz), pz];
     let dir = [
         target[0] - source[0],
@@ -8804,8 +8780,8 @@ fn live_mob_damage_player_typed(
     knockback_y: Option<f64>,
 ) -> bool {
     let flags = damage_source_flags(source);
-    if !(flags.bypasses_invulnerability || matches!(*lk(&player.gm), 0 | 2))
-        || *lk(&player.hp) <= 0.0
+    if !(flags.bypasses_invulnerability || matches!(*player.gm.lock_unpoison(), 0 | 2))
+        || *player.hp.lock_unpoison() <= 0.0
     {
         return false;
     }
@@ -8818,7 +8794,7 @@ fn live_mob_damage_player_typed(
     };
     // The dimension the hit happened in is the victim's own, read before the
     // dispatch so the fleet never sees a lock held across guest code.
-    let victim_dim = *lk(&player.dim);
+    let victim_dim = *player.dim.lock_unpoison();
     let Some(damage) =
         live_mod_dispatch_living_damage_pre(victim_dim, player.eid, source.damage_type, damage)
     else {
@@ -8830,8 +8806,8 @@ fn live_mob_damage_player_typed(
         let eval = evaluate_shield_block(&shield_hit_ctx(player, origin, damage));
         if eval.blocked && client_is_blocking(player) {
             damage_shield_attempts(player, eval.durability_attempts);
-            let (px, py, pz, ..) = *lk(&player.pos);
-            let pdim = *lk(&player.dim);
+            let (px, py, pz, ..) = *player.pos.lock_unpoison();
+            let pdim = *player.dim.lock_unpoison();
             play_world_sound(
                 pdim,
                 "item.shield.block",
@@ -8868,7 +8844,7 @@ fn live_mob_damage_player_typed(
         sonic_boom_velocity(player, origin, source.cause, kb_res)
     } else {
         knockback_y.map(|up| {
-            let (x, _, z, ..) = *lk(&player.pos);
+            let (x, _, z, ..) = *player.pos.lock_unpoison();
             let [dx, _, dz] = mob_behavior_unit([x - origin[0], 0.0, z - origin[2]]);
             velocity_pkt(
                 player.eid,
@@ -8908,8 +8884,8 @@ fn live_mob_melee(mob: &Mob, player: &Arc<Client>, pos: [f64; 3], amount: f32, u
         let eval = evaluate_shield_block(&ctx);
         if eval.blocked && client_is_blocking(player) {
             damage_shield_attempts(player, eval.durability_attempts);
-            let (px, py, pz, ..) = *lk(&player.pos);
-            let pdim = *lk(&player.dim);
+            let (px, py, pz, ..) = *player.pos.lock_unpoison();
+            let pdim = *player.dim.lock_unpoison();
             play_world_sound(
                 pdim,
                 "item.shield.block",
@@ -8949,7 +8925,7 @@ fn live_mob_melee(mob: &Mob, player: &Arc<Client>, pos: [f64; 3], amount: f32, u
         }
     }
     let thorns = {
-        let inv = lk(&player.inv);
+        let inv = player.inv.lock_unpoison();
         (5i16..=8)
             .filter_map(|slot| inv.get(&slot))
             .map(|stack| enchant_level(&stack.2, 38))
@@ -8966,7 +8942,7 @@ fn live_mob_melee(mob: &Mob, player: &Arc<Client>, pos: [f64; 3], amount: f32, u
             MobDeathMode::Kill(MobLootCredit::MemoryOnly),
         );
     }
-    if *lk(&player.hp) <= 0.0
+    if *player.hp.lock_unpoison() <= 0.0
         && GR_SHOW_DEATH_MESSAGES.load(Ordering::Relaxed) != 0
     {
         // Vanilla `DamageSources.mobAttack`: the attacker's display name is a
@@ -9044,11 +9020,11 @@ fn live_witch_effect_id(potion: WitchPotion) -> i32 {
 }
 
 fn live_mob_player_effect(client: &Client, id: i32, ticks: u16) {
-    if !matches!(*lk(&client.gm), 0 | 2) || *lk(&client.hp) <= 0.0 {
+    if !matches!(*client.gm.lock_unpoison(), 0 | 2) || *client.hp.lock_unpoison() <= 0.0 {
         return;
     }
     let ticks = server_ticks(u64::from(ticks)) as i32;
-    let mut effects = lk(&client.effs);
+    let mut effects = client.effs.lock_unpoison();
     if effects
         .iter()
         .any(|effect| effect.id == id && effect.left >= ticks)
@@ -9170,10 +9146,10 @@ struct PlayerMechanismSession {
 /// an open trapdoor at the feet with `Blocks.LADDER` (`dga.cO`) directly
 /// below whose `facing` equals the trapdoor's.
 fn player_on_climbable_dim(c: &Client, x: f64, y: f64, z: f64) -> bool {
-    if *lk(&c.gm) == 3 {
+    if *c.gm.lock_unpoison() == 3 {
         return false;
     }
-    let dim = *lk(&c.dim);
+    let dim = *c.dim.lock_unpoison();
     let (bx, by, bz) = (x.floor() as i32, y.floor() as i32, z.floor() as i32);
     let Some(reg) = crate::block_registry::breg() else {
         return false;
@@ -9206,14 +9182,14 @@ fn player_on_climbable_dim(c: &Client, x: f64, y: f64, z: f64) -> bool {
 /// `Entity.playSound`. Spectators force the touch flag false like vanilla's
 /// vehicle gate; a dead player keeps tracking state but stays silent.
 fn player_water_splash_tick(c: &Client) {
-    let (x, y, z, ..) = *lk(&c.pos);
-    let dim = *lk(&c.dim);
-    let wet = *lk(&c.gm) != 3
+    let (x, y, z, ..) = *c.pos.lock_unpoison();
+    let dim = *c.dim.lock_unpoison();
+    let wet = *c.gm.lock_unpoison() != 3
         && aabb_in_water_dim(
             dim,
-            player_bounding_box(x, y, z, *lk(&c.sneaking), *lk(&c.fall_fly)),
+            player_bounding_box(x, y, z, *c.sneaking.lock_unpoison(), *c.fall_fly.lock_unpoison()),
         );
-    let alive = *lk(&c.hp) > 0.0;
+    let alive = *c.hp.lock_unpoison() > 0.0;
     let (entered, dx, dy, dz) = {
         let mut touches = water_touch_states();
         match touches.get(&c.eid) {
@@ -9274,26 +9250,26 @@ fn player_movement_exhaustion(c: &Client, (x, y, z): (f64, f64, f64)) -> f32 {
     // melee path holds around the same call.
     sync_equip_attribute_rows(c);
     sync_main_hand_attack_ticker(c);
-    let (lx, ly, lz) = std::mem::replace(&mut *lk(&c.lastp), (x, y, z));
+    let (lx, ly, lz) = std::mem::replace(&mut *c.lastp.lock_unpoison(), (x, y, z));
     let (dx, dy, dz) = (x - lx, y - ly, z - lz);
     // Vanilla per-tick enchant consumers that ride the movement hook:
     // Frost Walker's `onEntityMoved` freeze around grounded feet and the
     // fishing rod's Lure / Luck of the Sea on the owner's live bobber.
     frost_walker_freeze(c);
     apply_fishing_enchants(c);
-    let hunger = lk(&c.effs)
+    let hunger = c.effs.lock_unpoison()
         .iter()
         .find(|effect| effect.id == HUNGER_EFFECT)
         .map_or(0.0, |effect| 0.005 * (effect.amp as f32 + 1.0));
     let mut movement = 0.0f32;
     if (dx != 0.0 || dy != 0.0 || dz != 0.0) && vehicle_of(c.eid).is_none() {
-        let dim = *lk(&c.dim);
-        let sneaking = *lk(&c.sneaking);
-        let fall_fly = *lk(&c.fall_fly);
+        let dim = *c.dim.lock_unpoison();
+        let sneaking = *c.sneaking.lock_unpoison();
+        let fall_fly = *c.fall_fly.lock_unpoison();
         let aabb = player_bounding_box(x, y, z, sneaking, fall_fly);
         // `Player.updateSwimming`: the swim flag is `isSprinting && isInWater`.
         let swimming =
-            *lk(&c.sprinting) && aabb_in_water_dim(dim, aabb);
+            *c.sprinting.lock_unpoison() && aabb_in_water_dim(dim, aabb);
         let cm3 = ((dx * dx + dy * dy + dz * dz).sqrt() * 100.0).round() as i32;
         let cm2 = ((dx * dx + dz * dz).sqrt() * 100.0).round() as i32;
         if swimming || eye_in_fluid_with(
@@ -9313,8 +9289,8 @@ fn player_movement_exhaustion(c: &Client, (x, y, z): (f64, f64, f64)) -> f32 {
                 movement = 0.01 * cm2 as f32 * 0.01;
             }
         } else if !player_on_climbable_dim(c, x, y, z) {
-            let on_ground = lk(&c.pos).5;
-            if on_ground && cm2 > 0 && *lk(&c.sprinting) {
+            let on_ground = c.pos.lock_unpoison().5;
+            if on_ground && cm2 > 0 && *c.sprinting.lock_unpoison() {
                 movement = 0.1 * cm2 as f32 * 0.01;
             }
         }
@@ -9335,9 +9311,9 @@ fn tick_player_food(c: &Client, hp: &mut f32, max_hp: f32, exhaustion: f32, t: u
         return false;
     };
     let (mut food, mut sat, mut acc) = (
-        lk(&c.food),
-        lk(&c.sat),
-        lk(&c.walk_acc),
+        c.food.lock_unpoison(),
+        c.sat.lock_unpoison(),
+        c.walk_acc.lock_unpoison(),
     );
     let before = (*hp, *food, *sat);
     let mut data = FoodData {
@@ -9386,7 +9362,7 @@ fn tick_player_food(c: &Client, hp: &mut f32, max_hp: f32, exhaustion: f32, t: u
 }
 
 fn reset_player_food(c: &Client) {
-    let effects = std::mem::take(&mut *lk(&c.effs));
+    let effects = std::mem::take(&mut *c.effs.lock_unpoison());
     for effect in effects {
         let packet = remove_effect_pkt(c.eid, effect.id);
         if let Ok(mut sock) = c.sock.lock() {
@@ -9394,15 +9370,15 @@ fn reset_player_food(c: &Client) {
         }
         broadcast_seen(c.eid, |_| (0x43, packet.clone()));
     }
-    *lk(&c.absorb) = 0.0;
-    *lk(&c.air) = server_ticks(AIR_SUPPLY_GT) as i32;
-    *lk(&c.invulnerable) = 0;
-    *lk(&c.last_hurt) = 0.0;
+    *c.absorb.lock_unpoison() = 0.0;
+    *c.air.lock_unpoison() = server_ticks(AIR_SUPPLY_GT) as i32;
+    *c.invulnerable.lock_unpoison() = 0;
+    *c.last_hurt.lock_unpoison() = 0.0;
     c.generic_kill_pending.store(false, Ordering::SeqCst);
-    *lk(&c.blocking) = false;
-    *lk(&c.sprinting) = false;
-    *lk(&c.sneaking) = false;
-    *lk(&c.fall_fly) = false;
+    *c.blocking.lock_unpoison() = false;
+    *c.sprinting.lock_unpoison() = false;
+    *c.sneaking.lock_unpoison() = false;
+    *c.fall_fly.lock_unpoison() = false;
     {
         let mut store = player_sessions();
         if let Some(session) = store.player_mechanism_sessions.get_mut(&c.eid) {
@@ -9410,13 +9386,13 @@ fn reset_player_food(c: &Client) {
         }
         store.attack_tickers.remove(&c.eid);
     }
-    lk(equip_attrs()).remove(&c.name);
-    lk(synced_equip_attrs()).remove(&c.eid);
+    equip_attrs().lock_unpoison().remove(&c.name);
+    synced_equip_attrs().lock_unpoison().remove(&c.eid);
     set_effect_max_health_bonus(&c.name, 0.0);
     let data = FoodData::default();
-    *lk(&c.food) = data.food_level;
-    *lk(&c.sat) = data.saturation;
-    *lk(&c.walk_acc) = 0.0;
+    *c.food.lock_unpoison() = data.food_level;
+    *c.sat.lock_unpoison() = data.saturation;
+    *c.walk_acc.lock_unpoison() = 0.0;
 }
 
 fn add_player_xp_points(xp: &mut PlayerXpState, points: i32) -> Result<(), ExperienceSetError> {
@@ -9452,7 +9428,7 @@ fn xp_level_progress_from_total(total: i64) -> (i32, f32) {
 }
 
 fn take_dropped_experience(c: &Client) -> i64 {
-    let mut total = lk(&c.xp);
+    let mut total = c.xp.lock_unpoison();
     let previous_total = std::mem::take(&mut *total);
     let mut sessions = player_mechanism_sessions();
     let Some(session) = sessions.get_mut(&c.eid) else {
@@ -9468,7 +9444,7 @@ fn send_player_xp(
     update: impl FnOnce(&mut PlayerXpState) -> Result<(), ExperienceSetError>,
 ) -> Result<(), ExperienceSetError> {
     // Serialize changes and their packets for this player, including concurrent orb pickups.
-    let mut total = lk(&c.xp);
+    let mut total = c.xp.lock_unpoison();
     let mut sessions = player_mechanism_sessions();
     let Some(session) = sessions.get_mut(&c.eid) else {
         return Ok(());
@@ -9492,7 +9468,7 @@ fn send_player_xp(
 }
 
 fn health_pkt_c(hp: f32, c: &Client) -> Vec<u8> {
-    health_pkt(hp, *lk(&c.food), *lk(&c.sat))
+    health_pkt(hp, *c.food.lock_unpoison(), *c.sat.lock_unpoison())
 }
 // Vanilla food side-effects: `FoodProperties.effects()` of the item's `minecraft:food`
 // component. `assets/item_facts_1211.json` carries each entry as an effect registry name,
@@ -9515,8 +9491,7 @@ fn food_effects(item: i64) -> &'static [FoodEffectRow] {
     const MAX_FOOD_EFFECT_ROWS: usize = 4096;
     let mut rows = ROWS
         .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     if let Some(cached) = rows.get(&item) {
         return cached;
     }
@@ -9605,8 +9580,8 @@ fn note_untraveled_food_effect_flags(effect_id: &str) {
 /// blocked hit reaches here with a zeroed amount and is rejected while
 /// `invulnerableTime > 10`.
 fn damage_after_invulnerability(c: &Client, amount: f32) -> Option<(f32, bool)> {
-    let mut invulnerable = lk(&c.invulnerable);
-    let mut last_hurt = lk(&c.last_hurt);
+    let mut invulnerable = c.invulnerable.lock_unpoison();
+    let mut last_hurt = c.last_hurt.lock_unpoison();
     if *invulnerable > 10 {
         if amount <= *last_hurt {
             return None;
@@ -9621,7 +9596,7 @@ fn damage_after_invulnerability(c: &Client, amount: f32) -> Option<(f32, bool)> 
 }
 
 fn hurt_absorb(c: &Client, dmg: f32) -> f32 {
-    let mut a = lk(&c.absorb);
+    let mut a = c.absorb.lock_unpoison();
     if *a <= 0.0 {
         return dmg;
     }
@@ -9795,8 +9770,7 @@ pub(crate) fn apply_mob_damage(
     if !damage_source_flags(source).bypasses_invulnerability {
         let invuln = with_entity_key(mob.eid, |key| {
             data_entity_extras()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(key)
                 .and_then(|tag| tag.get("Invulnerable"))
                 .and_then(data_nbt_f64)
@@ -9810,7 +9784,7 @@ pub(crate) fn apply_mob_damage(
         match armor_stand_damage_disposition(source) {
             ArmorStandDamage::Immune => return None,
             ArmorStandDamage::Ignite => {
-                let mut fire = lk(&mob.fire_ticks);
+                let mut fire = mob.fire_ticks.lock_unpoison();
                 if *fire <= 0 {
                     *fire = 100; // Vanilla ArmorStand.hurt: igniteForSeconds(5)
                     return None;
@@ -9818,12 +9792,12 @@ pub(crate) fn apply_mob_damage(
                 0.15
             }
             ArmorStandDamage::Damage => damage,
-            ArmorStandDamage::Kill => (*lk(&mob.hp)).max(damage),
+            ArmorStandDamage::Kill => (*mob.hp.lock_unpoison()).max(damage),
         }
     } else if etype_is(mob.etype, "end_crystal") {
         // Vanilla `EndCrystal.hurt`: any accepted non-zero damage immediately
         // destroys the crystal (and `kill_mob` detonates it at power 6.0).
-        (*lk(&mob.hp)).max(damage)
+        (*mob.hp.lock_unpoison()).max(damage)
     } else {
         damage
     };
@@ -9846,7 +9820,7 @@ pub(crate) fn apply_mob_damage(
         }
     };
     let next_hp = {
-        let mut h = lk(&mob.hp);
+        let mut h = mob.hp.lock_unpoison();
         if *h <= 0.0 {
             return None;
         }
@@ -9856,8 +9830,8 @@ pub(crate) fn apply_mob_damage(
         }
         *h
     };
-    *lk(&mob.hurt_at) = Instant::now();
-    *lk(&mob.last_hurt_tick) = Some(TICK_IDX.load(Ordering::Relaxed));
+    *mob.hurt_at.lock_unpoison() = Instant::now();
+    *mob.last_hurt_tick.lock_unpoison() = Some(TICK_IDX.load(Ordering::Relaxed));
     record_mob_loot_damage_source(mob.eid, source);
     if let Some(attacker) = source.cause.or(source.direct) {
         execute_note_last_attacker(mob.eid, attacker);
@@ -9880,7 +9854,7 @@ pub(crate) fn apply_mob_damage(
         if let Some(runtime) = crate::java_compat::NEOFORGE.get() {
             if let Ok(outcome) = runtime.event(crate::java_compat::S1Event::LivingDeath) {
                 if outcome.canceled {
-                    *lk(&mob.hp) = 1.0;
+                    *mob.hp.lock_unpoison() = 1.0;
                     let health_meta = mob_health_metadata(mob.eid, 1.0);
                     broadcast_seen_packet(mob.eid, 0x58, &health_meta);
                     return Some(1.0);
@@ -9889,12 +9863,12 @@ pub(crate) fn apply_mob_damage(
         }
         match death_mode {
             MobDeathMode::Kill(credit) => {
-                let (mx, my, mz, ..) = *lk(&mob.pos);
+                let (mx, my, mz, ..) = *mob.pos.lock_unpoison();
                 kill_mob_with_credit(mob.eid, mob.etype, mx, my, mz, credit);
             }
             MobDeathMode::Env { in_lava } => {
-                let (mx, my, mz, ..) = *lk(&mob.pos);
-                let burning = in_lava || *lk(&mob.fire_ticks) > 0;
+                let (mx, my, mz, ..) = *mob.pos.lock_unpoison();
+                let burning = in_lava || *mob.fire_ticks.lock_unpoison() > 0;
                 mob_env_die(mob.eid, mob.etype, mx, my, mz, burning);
             }
             MobDeathMode::Defer => {}
@@ -9931,7 +9905,7 @@ fn live_mob_etype(eid: i32) -> Option<i64> {
     if eid < 0 {
         return None;
     }
-    lk(mobs())
+    mobs().lock_unpoison()
         .iter()
         .find(|mob| mob.eid == eid)
         .map(|mob| mob.etype)
@@ -9975,7 +9949,7 @@ fn note_mob_hurt_advancement_facts(mob: &Mob, dealt: f32, source: &DamageSource<
     let Some(attacker) = source.cause.or(source.direct) else {
         return;
     };
-    let Some(me) = lk(clients())
+    let Some(me) = clients().lock_unpoison()
         .iter()
         .find(|client| client.eid == attacker)
         .cloned()
@@ -9996,7 +9970,7 @@ pub(crate) fn player_hurt_apply_mitigated(
 ) -> f32 {
     let flags = damage_source_flags(source);
     if player_spawn_invulnerable(c, flags) {
-        return *lk(&c.hp);
+        return *c.hp.lock_unpoison();
     }
     #[cfg(feature = "mod-suite")]
     let taken = if live_mod_gate_active(&LIVE_MOD_TICK_ACTIVE) {
@@ -10004,21 +9978,21 @@ pub(crate) fn player_hurt_apply_mitigated(
     } else {
         taken
     };
-    let mut h = lk(&c.hp);
+    let mut h = c.hp.lock_unpoison();
     // `ServerPlayer.die` is what awards `Stats.DEATHS`, so the death has to be
     // recognised as the crossing from a living player to a dead one.
     let was_alive = *h > 0.0;
     let (mut hh, exhaustion) = player_hurt_hp_write(c, &mut h, taken, source);
     if exhaustion > 0.0 {
         // `FoodData.addExhaustion` caps the accumulator at 40.
-        let mut acc = lk(&c.walk_acc);
+        let mut acc = c.walk_acc.lock_unpoison();
         *acc = (*acc + f64::from(exhaustion)).min(40.0);
     }
     if hh <= 0.0 {
         drop(h);
         let kind = damage_source_totem_kind(c, source);
         let _ = try_trigger_totem_of_undying(c, 0.0, kind);
-        h = lk(&c.hp);
+        h = c.hp.lock_unpoison();
         hh = *h;
     }
     drop(h);
@@ -10106,7 +10080,7 @@ pub(crate) fn apply_signed_health_delta(c: &Client, delta: f32) {
     if delta > 0.0 {
         let mh = max_hp_of(&c.name);
         let now = {
-            let mut hp = c.hp.lock().unwrap_or_else(|e| e.into_inner());
+            let mut hp = c.hp.lock_unpoison();
             if *hp <= 0.0 {
                 return;
             }
@@ -10114,7 +10088,7 @@ pub(crate) fn apply_signed_health_delta(c: &Client, delta: f32) {
             *hp
         };
         let _ = send_packet(
-            &mut c.sock.lock().unwrap_or_else(|e| e.into_inner()),
+            &mut c.sock.lock_unpoison(),
             0x5d,
             health_pkt_c(now, c),
         );
@@ -10149,8 +10123,8 @@ pub(crate) fn live_env_damage(c: &Client, raw: f32, damage_type: &str) -> Option
     // is the shared lower bound of the three vanilla dimensions, so the exact
     // floor is applied here.
     if damage_type == "out_of_world" {
-        let (_, y, ..) = *lk(&c.pos);
-        if y >= void_damage_floor(*lk(&c.dim)) {
+        let (_, y, ..) = *c.pos.lock_unpoison();
+        if y >= void_damage_floor(*c.dim.lock_unpoison()) {
             return None;
         }
     }
@@ -10261,8 +10235,7 @@ pub(crate) fn register_mod_attribute(
     let interned =
         intern_extension_name(&DYNAMIC_ATTRIBUTE_NAMES, MAX_INTERNED_ATTRIBUTE_NAMES, &key)?;
     let mut registry = dynamic_attributes()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     let spec = ModAttributeSpec {
         name: interned,
         default_value,
@@ -10289,8 +10262,7 @@ pub(crate) fn register_mod_attribute(
 const _: fn() -> usize = clear_mod_attributes;
 pub(crate) fn clear_mod_attributes() -> usize {
     let mut registry = dynamic_attributes()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     let removed = registry.specs.len();
     registry.specs.clear();
     registry.by_key.clear();
@@ -10308,8 +10280,7 @@ fn mod_attribute_slot(name: &str) -> Option<usize> {
         return None;
     }
     dynamic_attributes()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .by_key
         .get(name.trim())
         .copied()
@@ -10321,8 +10292,7 @@ fn mod_attribute_spec(name: &str) -> Option<ModAttributeSpec> {
         return None;
     }
     let registry = dynamic_attributes()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     let slot = *registry.by_key.get(name.trim())?;
     registry.specs.get(slot).copied()
 }
@@ -10334,8 +10304,7 @@ fn mod_attribute_spec_by_id(id: i64) -> Option<ModAttributeSpec> {
     }
     let slot = usize::try_from(id.checked_sub(ATTR_DYNAMIC_BASE)?).ok()?;
     dynamic_attributes()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .specs
         .get(slot)
         .copied()
@@ -10396,7 +10365,7 @@ fn attr_instance_default(key: &str, name: &str) -> f64 {
                 .or_else(|| key.strip_prefix("m:"))
                 .and_then(|s| s.parse::<i32>().ok())
             {
-                if let Some(max_hp) = lk(mobs())
+                if let Some(max_hp) = mobs().lock_unpoison()
                     .iter()
                     .find(|m| m.eid == eid)
                     .and_then(|m| entity_spec_by_id(m.etype))
@@ -10412,7 +10381,7 @@ fn attr_instance_default(key: &str, name: &str) -> f64 {
                 .or_else(|| key.strip_prefix("m:"))
                 .and_then(|s| s.parse::<i32>().ok())
             {
-                if let Some(armor) = lk(mobs())
+                if let Some(armor) = mobs().lock_unpoison()
                     .iter()
                     .find(|m| m.eid == eid)
                     .and_then(|m| entity_spec_by_id(m.etype))
@@ -10435,7 +10404,7 @@ fn attr_instance_default(key: &str, name: &str) -> f64 {
                 .or_else(|| key.strip_prefix("m:"))
                 .and_then(|s| s.parse::<i32>().ok())
             {
-                if let Some(kb_res) = lk(mobs())
+                if let Some(kb_res) = mobs().lock_unpoison()
                     .iter()
                     .find(|m| m.eid == eid)
                     .and_then(|m| entity_spec_by_id(m.etype))
@@ -10455,7 +10424,7 @@ fn attr_instance_default(key: &str, name: &str) -> f64 {
                 .or_else(|| key.strip_prefix("m:"))
                 .and_then(|s| s.parse::<i32>().ok())
             {
-                if let Some(atk) = lk(mobs())
+                if let Some(atk) = mobs().lock_unpoison()
                     .iter()
                     .find(|m| m.eid == eid)
                     .and_then(|m| entity_spec_by_id(m.etype))
@@ -10502,7 +10471,7 @@ fn attr_key_name(id: i64) -> Option<&'static str> {
 /// instance default (`attr_instance_default`). Equipment modifiers are never
 /// part of it.
 fn attr_base_value(key: &str, name: &str) -> f64 {
-    lk(attrs())
+    attrs().lock_unpoison()
         .get(key)
         .and_then(|m| m.get(name))
         .copied()
@@ -10514,7 +10483,7 @@ fn attr_of(key: &str, name: &str) -> f64 {
     // base. The equipment side is cached (computed without taking locks here:
     // some callers hold the health lock, which orders after inventory).
     let resolved = if let (Some(id), Some(pname)) = (attr_key_id(name), key.strip_prefix("p:")) {
-        match lk(equip_attrs())
+        match equip_attrs().lock_unpoison()
             .get(pname)
             .and_then(|layer| layer.folded.get(&(id as i32)))
         {
@@ -10540,8 +10509,7 @@ fn effect_max_health_bonuses() -> &'static Mutex<HashMap<String, f32>> {
 /// effect tick only pays the health-lock clamp pass when the bonus shrank.
 pub(crate) fn set_effect_max_health_bonus(pname: &str, bonus: f32) -> f32 {
     let mut bonuses = effect_max_health_bonuses()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     let previous = bonuses.get(pname).copied().unwrap_or(0.0);
     if bonus > 0.0 {
         bonuses.insert(pname.to_owned(), bonus);
@@ -10554,8 +10522,7 @@ pub(crate) fn set_effect_max_health_bonus(pname: &str, bonus: f32) -> f32 {
 fn max_hp_of(pname: &str) -> f32 {
     attr_of(&format!("p:{}", pname), "generic.max_health") as f32
         + effect_max_health_bonuses()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(pname)
             .copied()
             .unwrap_or(0.0)
@@ -10635,13 +10602,13 @@ fn synced_equip_attrs() -> &'static Mutex<SyncedEquipAttrs> {
 /// The two caches are read one after the other, never nested: `attr_of` reads
 /// `attrs()` before `equip_attrs()`, and this keeps that order.
 fn sync_equip_attribute_rows(c: &Client) {
-    let mut current: Vec<(i32, Vec<EquipAttributeModifier>)> = lk(equip_attrs())
+    let mut current: Vec<(i32, Vec<EquipAttributeModifier>)> = equip_attrs().lock_unpoison()
         .get(&c.name)
         .map(|l| l.enchantment.iter().map(|(id, m)| (*id, m.clone())).collect())
         .unwrap_or_default();
     if let Some(speed_id) = attr_key_id(ATTR_ATTACK_SPEED_NAME).map(|id| id as i32) {
-        let held_slot = *c.held.lock().unwrap_or_else(|e| e.into_inner());
-        let held_item = c.inv.lock().unwrap_or_else(|e| e.into_inner())
+        let held_slot = *c.held.lock_unpoison();
+        let held_item = c.inv.lock_unpoison()
             .get(&held_player_menu_slot(held_slot)).map(|v| v.0).unwrap_or(0);
         let delta = melee_attack_speed(c, held_item) - BASE_ATTACK_SPEED;
         if delta.abs() > 1e-6 {
@@ -10651,7 +10618,7 @@ fn sync_equip_attribute_rows(c: &Client) {
     }
     current.sort_by_key(|(id, _)| *id);
     let previous = {
-        let mut published = lk(synced_equip_attrs());
+        let mut published = synced_equip_attrs().lock_unpoison();
         let prev = published.get(&c.eid).cloned().unwrap_or_default();
         if prev == current { return; }
         published.insert(c.eid, current.clone());
@@ -10675,7 +10642,7 @@ fn sync_equip_attribute_rows(c: &Client) {
 }
 
 fn send_attrs(c: &Arc<Client>) {
-    let mut m = lk(attrs()).get(&format!("p:{}", c.name)).cloned().unwrap_or_default();
+    let mut m = attrs().lock_unpoison().get(&format!("p:{}", c.name)).cloned().unwrap_or_default();
     for (k, v) in [("generic.attack_speed", BASE_ATTACK_SPEED), ("generic.movement_speed", 0.1), ("generic.max_health", 20.0), ("generic.armor", 0.0)] {
         m.entry(k.to_string()).or_insert(v);
     }
@@ -10736,12 +10703,12 @@ mod xp_death_drop_tests {
                 let mut sessions = player_mechanism_sessions();
                 sessions.get_mut(&eid).unwrap().xp_bar = (level, progress);
             }
-            *lk(&client.xp) = 500;
+            *client.xp.lock_unpoison() = 500;
             let actual = take_dropped_experience(&client);
             let expected = (i64::from(level) * 7).min(100);
             assert_eq!(actual, expected, "level {level} progress {progress}");
             assert_eq!(dropped_experience_points(level, progress), expected);
-            assert_eq!(*lk(&client.xp), 0);
+            assert_eq!(*client.xp.lock_unpoison(), 0);
             assert_eq!(
                 player_mechanism_sessions()
                     .get(&eid)
@@ -10774,11 +10741,11 @@ mod p1_combat_tests {
         fn drop(&mut self) {
             TICK_IDX.store(self.time, Ordering::Relaxed);
             attack_tickers().remove(&4242);
-            lk(equip_attrs()).remove("totem-test");
-            lk(synced_equip_attrs()).remove(&4242);
-            lk(mobs()).retain(|m| m.eid != 4242);
+            equip_attrs().lock_unpoison().remove("totem-test");
+            synced_equip_attrs().lock_unpoison().remove(&4242);
+            mobs().lock_unpoison().retain(|m| m.eid != 4242);
             mace_smashes().remove(&4242);
-            lk(clients())
+            clients().lock_unpoison()
                 .retain(|c| c.eid != 4242);
         }
     }
@@ -10792,9 +10759,9 @@ mod p1_combat_tests {
         let _cleanup = CombatGuard::new();
         let (client, mut receiver) = client_pair();
         let mob = test_mob_etype(4243, name_to_etype("skeleton").unwrap());
-        *lk(&mob.pos) = (9.0, 65.0, 8.5, 90.0, 15.0);
-        lk(&client.seen).insert(mob.eid);
-        lk(clients()).push(Arc::new(client));
+        *mob.pos.lock_unpoison() = (9.0, 65.0, 8.5, 90.0, 15.0);
+        client.seen.lock_unpoison().insert(mob.eid);
+        clients().lock_unpoison().push(Arc::new(client));
 
         apply_arrow_punch(&mob, 2.0, 0.0, 2);
 
@@ -10882,7 +10849,7 @@ mod p1_combat_tests {
             (3, 4.0),
             (4, 0.0),
         ] {
-            *lk(&client.effs) = vec![Eff {
+            *client.effs.lock_unpoison() = vec![Eff {
                 id: 10,
                 amp,
                 left: 20,
@@ -10890,7 +10857,7 @@ mod p1_combat_tests {
             let got = damage_source_mitigated(&client, 20.0, &source);
             assert!((got - want).abs() < 1e-5, "amp {amp}: {got} vs {want}");
         }
-        lk(&client.effs).clear();
+        client.effs.lock_unpoison().clear();
     }
 
     #[test]
@@ -10905,9 +10872,9 @@ mod p1_combat_tests {
             Some(8)
         );
         assert_eq!(explosion_knockback_resist_of(&client), 0.0);
-        lk(&client.inv).insert(5, enchanted_stack("diamond_helmet", &[(3, 4)]));
+        client.inv.lock_unpoison().insert(5, enchanted_stack("diamond_helmet", &[(3, 4)]));
         assert!((explosion_knockback_resist_of(&client) - 0.6).abs() < 1e-9);
-        lk(&client.inv).insert(6, enchanted_stack("diamond_chestplate", &[(3, 4)]));
+        client.inv.lock_unpoison().insert(6, enchanted_stack("diamond_chestplate", &[(3, 4)]));
         assert_eq!(explosion_knockback_resist_of(&client), 1.0);
     }
 
@@ -10921,9 +10888,9 @@ mod p1_combat_tests {
         attacker.eid = 4241;
         let (mut victim, _rxv) = client_pair();
         victim.eid = 4242;
-        *lk(&victim.pos) = (0.0, 64.0, 0.0, 0.0, 0.0, true);
-        lk(&victim.inv).insert(45, (name_to_item("shield").unwrap(), 1, Vec::new()));
-        *lk(&victim.blocking) = true;
+        *victim.pos.lock_unpoison() = (0.0, 64.0, 0.0, 0.0, 0.0, true);
+        victim.inv.lock_unpoison().insert(45, (name_to_item("shield").unwrap(), 1, Vec::new()));
+        *victim.blocking.lock_unpoison() = true;
         let victim = Arc::new(victim);
         let mut calc = MeleeAttackCalc {
             kind: 3, charge: 1.0, critical: false, base: 9.0,
@@ -10931,7 +10898,7 @@ mod p1_combat_tests {
         };
         TICK_IDX.store(100, Ordering::Relaxed);
         note_item_use_start(&victim);
-        *lk(&attacker.pos) = (0.0, 64.0, 1.0, 0.0, 0.0, true);
+        *attacker.pos.lock_unpoison() = (0.0, 64.0, 1.0, 0.0, 0.0, true);
         assert!(!player_melee_shield_block(&attacker, &victim, &calc, 9.0).blocked);
         TICK_IDX.store(105, Ordering::Relaxed);
         let frontal = player_melee_shield_block(&attacker, &victim, &calc, 9.0);
@@ -10940,7 +10907,7 @@ mod p1_combat_tests {
         assert_eq!(frontal.disable_ticks, Some(100));
         calc.kind = 0;
         assert_eq!(player_melee_shield_block(&attacker, &victim, &calc, 9.0).disable_ticks, None);
-        *lk(&attacker.pos) = (0.0, 64.0, -1.0, 0.0, 0.0, true);
+        *attacker.pos.lock_unpoison() = (0.0, 64.0, -1.0, 0.0, 0.0, true);
         assert!(!player_melee_shield_block(&attacker, &victim, &calc, 9.0).blocked);
     }
 
@@ -10957,12 +10924,12 @@ mod p1_combat_tests {
         // Sweeping Edge III contributes `sweeping_edge.json`'s `add_value`
         // fraction 3/4 to `player.sweeping_damage_ratio`: the enchantment level
         // is not the input, the resolved attribute is.
-        lk(&client.inv)
+        client.inv.lock_unpoison()
             .insert(36, enchanted_stack("diamond_sword", &[(36, 3)]));
         refresh_equip_attrs(&client);
         let ratio = player_sweeping_damage_ratio(&client);
         assert!((ratio - 0.75).abs() < 1e-6, "datapack ratio: {ratio}");
-        lk(&client.inv).remove(&36);
+        client.inv.lock_unpoison().remove(&36);
 
         let calc = MeleeAttackCalc {
             kind: 0,
@@ -11034,7 +11001,7 @@ mod p1_combat_tests {
         let (client, _rx) = client_pair();
         let client = Arc::new(client);
         let sword = name_to_item("diamond_sword").unwrap();
-        lk(&client.inv).insert(36, (sword, 1, Vec::new()));
+        client.inv.lock_unpoison().insert(36, (sword, 1, Vec::new()));
         TICK_IDX.store(100, Ordering::Relaxed);
         // Never attacked: full charge (vanilla attackStrengthTicker starts ready).
         assert_eq!(melee_charge(&client, sword), 1.0);
@@ -11058,7 +11025,7 @@ mod p1_combat_tests {
         let (client, _rx) = client_pair();
         let client = Arc::new(client);
         let sword = name_to_item("diamond_sword").unwrap();
-        lk(&client.inv).insert(36, (sword, 1, Vec::new()));
+        client.inv.lock_unpoison().insert(36, (sword, 1, Vec::new()));
         TICK_IDX.store(100, Ordering::Relaxed);
         assert_eq!(melee_charge(&client, sword), 1.0);
         // Wall time passes but TICK_IDX stands still (as under /tick freeze):
@@ -11076,14 +11043,14 @@ mod p1_combat_tests {
         let (client, _rx) = client_pair();
         let client = Arc::new(client);
         let sword = name_to_item("diamond_sword").unwrap();
-        lk(&client.inv).insert(36, (sword, 1, Vec::new()));
-        lk(&client.inv).insert(37, (sword, 1, Vec::new()));
+        client.inv.lock_unpoison().insert(36, (sword, 1, Vec::new()));
+        client.inv.lock_unpoison().insert(37, (sword, 1, Vec::new()));
         TICK_IDX.store(100, Ordering::Relaxed);
         assert_eq!(melee_charge(&client, sword), 1.0);
         TICK_IDX.store(112, Ordering::Relaxed);
         // 12 ticks of charge (0.76) on the old item, then vanilla
         // resetAttackStrengthTicker on the switch: the new item starts at 0.
-        *lk(&client.held) = 1;
+        *client.held.lock_unpoison() = 1;
         let c = f64::from(melee_charge(&client, sword));
         assert!((c - 0.5 / 12.5).abs() < 1e-6, "{c}");
     }
@@ -11101,7 +11068,7 @@ mod p1_combat_tests {
         sync_main_hand_attack_ticker(&client);
         // `/give diamond_sword` into slot 0 without changing `held_slot` resets
         // the attack strength ticker on the next observation (`Player.tick()`).
-        lk(&client.inv).insert(36, (sword, 1, Vec::new()));
+        client.inv.lock_unpoison().insert(36, (sword, 1, Vec::new()));
         TICK_IDX.store(101, Ordering::Relaxed);
         sync_main_hand_attack_ticker(&client);
         // 5 ticks (0.25s) later: same item stays in hand, charge = (5 + 0.5) / 12.5 = 0.44.
@@ -11130,25 +11097,25 @@ mod p1_combat_tests {
         let _guard = crate::world_guard();
         let _g = CombatGuard::new();
         let mob = test_mob_etype(4242, name_to_etype("skeleton").unwrap());
-        lk(mobs()).push(mob.clone());
+        mobs().lock_unpoison().push(mob.clone());
         TICK_IDX.store(100, Ordering::Relaxed);
         // The melee gate writes only the wall stamp; the tick pass adopts it.
-        *lk(&mob.hurt_at) = Instant::now();
+        *mob.hurt_at.lock_unpoison() = Instant::now();
         mob_hurt_window_tick();
-        assert_eq!(*lk(&mob.last_hurt_tick), Some(100));
+        assert_eq!(*mob.last_hurt_tick.lock_unpoison(), Some(100));
         assert!(
-            lk(&mob.hurt_at).elapsed() < Duration::from_millis(500),
+            mob.hurt_at.lock_unpoison().elapsed() < Duration::from_millis(500),
             "window must be shut ten ticks"
         );
         // Frozen ticks: even after the wall window would have lapsed, the gate
         // stays shut.
         std::thread::sleep(Duration::from_millis(600));
-        assert!(lk(&mob.hurt_at).elapsed() < Duration::from_millis(500));
+        assert!(mob.hurt_at.lock_unpoison().elapsed() < Duration::from_millis(500));
         // Ten game ticks later the window ends and the wall stamp is backed out
         // to the hurt instant (elapsed >= the 500ms gate).
         TICK_IDX.store(110, Ordering::Relaxed);
         mob_hurt_window_tick();
-        assert!(lk(&mob.hurt_at).elapsed() >= Duration::from_millis(500));
+        assert!(mob.hurt_at.lock_unpoison().elapsed() >= Duration::from_millis(500));
     }
 
     #[test]
@@ -11156,7 +11123,7 @@ mod p1_combat_tests {
         let _guard = crate::world_guard();
         let _g = CombatGuard::new();
         let mob = test_mob_etype(4242, name_to_etype("skeleton").unwrap());
-        lk(mobs()).push(mob.clone());
+        mobs().lock_unpoison().push(mob.clone());
         TICK_IDX.store(100, Ordering::Relaxed);
         assert_eq!(mob_melee_hurt_gate(&mob, 7.0), Some(7.0));
         assert_eq!(mob_melee_hurt_gate(&mob, 5.0), None);
@@ -11164,7 +11131,7 @@ mod p1_combat_tests {
         // last_hurt_tick (vanilla LivingEntity.hurt preserves invulnerableTime).
         TICK_IDX.store(105, Ordering::Relaxed);
         assert_eq!(mob_melee_hurt_gate(&mob, 8.0), Some(1.0));
-        assert_eq!(*lk(&mob.last_hurt_tick), Some(100));
+        assert_eq!(*mob.last_hurt_tick.lock_unpoison(), Some(100));
         TICK_IDX.store(110, Ordering::Relaxed);
         assert_eq!(mob_melee_hurt_gate(&mob, 4.0), Some(4.0));
     }
@@ -11175,7 +11142,7 @@ mod p1_combat_tests {
         let _guard = crate::world_guard();
         let _g = CombatGuard::new();
         let mob = test_mob_etype(4242, name_to_etype("skeleton").unwrap());
-        lk(mobs()).push(mob.clone());
+        mobs().lock_unpoison().push(mob.clone());
         let mut equipment = EntityEquipment::default();
         equipment.set(
             EquipmentSlot::Chest,
@@ -11212,7 +11179,7 @@ mod p1_combat_tests {
         let _guard = crate::world_guard();
         let _g = CombatGuard::new();
         let mob = test_mob_etype(4243, name_to_etype("skeleton").unwrap());
-        lk(mobs()).push(mob.clone());
+        mobs().lock_unpoison().push(mob.clone());
         let mut equipment = EntityEquipment::default();
         // Blast Protection IV (id 3, level 4) -> EPF 8 (32% off) on explosions only.
         equipment.set(
@@ -11276,20 +11243,20 @@ mod p1_combat_tests {
         let _guard = crate::world_guard();
         let _g = CombatGuard::new();
         let mob = test_mob_etype(4242, name_to_etype("skeleton").unwrap());
-        lk(mobs()).push(mob.clone());
+        mobs().lock_unpoison().push(mob.clone());
         TICK_IDX.store(100, Ordering::Relaxed);
-        *lk(&mob.last_hurt_tick) = Some(100);
-        *lk(&mob.hurt_at) = Instant::now();
+        *mob.last_hurt_tick.lock_unpoison() = Some(100);
+        *mob.hurt_at.lock_unpoison() = Instant::now();
         mob_hurt_window_tick();
         TICK_IDX.store(109, Ordering::Relaxed);
         mob_hurt_window_tick();
         assert!(
-            lk(&mob.hurt_at).elapsed() < Duration::from_millis(500),
+            mob.hurt_at.lock_unpoison().elapsed() < Duration::from_millis(500),
             "still inside the 10-tick window at tick 109"
         );
         TICK_IDX.store(110, Ordering::Relaxed);
         mob_hurt_window_tick();
-        assert!(lk(&mob.hurt_at).elapsed() >= Duration::from_millis(500));
+        assert!(mob.hurt_at.lock_unpoison().elapsed() >= Duration::from_millis(500));
     }
 
     #[test]
@@ -11391,7 +11358,7 @@ mod p1_combat_tests {
         let client = Arc::new(client);
         let sword = name_to_item("diamond_sword").unwrap();
         // +3 attack damage and a slower attack speed (1.2 < 1.6 table speed).
-        lk(&client.inv).insert(
+        client.inv.lock_unpoison().insert(
             36,
             attr_stack(&[
                 attr_mod(ATTR_ATTACK_DAMAGE, 3.0, ItemAttrOp::AddValue, ItemAttrSlotGroup::MainHand),
@@ -11421,7 +11388,7 @@ mod p1_combat_tests {
         let (client, _rx) = client_pair();
         let client = Arc::new(client);
         assert_eq!(knockback_resist_of(&client), 0.0);
-        lk(&client.inv).insert(
+        client.inv.lock_unpoison().insert(
             45,
             attr_stack(&[attr_mod(
                 ATTR_KNOCKBACK_RESISTANCE,
@@ -11462,8 +11429,8 @@ mod p1_combat_tests {
             )]),
         );
         assert_eq!(armor_pts_of(&inv), 10);
-        *lk(&client.inv) = inv;
-        *lk(&client.armor_pts) = armor_pts_of(&lk(&client.inv));
+        *client.inv.lock_unpoison() = inv;
+        *client.armor_pts.lock_unpoison() = armor_pts_of(&client.inv.lock_unpoison());
         // The mitigation chain follows the floored points: 1 - 10/25, not
         // 1 - 11/25.
         assert!((armor_dmg_factor(&client, 0.0) - 0.6).abs() < 1e-9);
@@ -11476,7 +11443,7 @@ mod p1_combat_tests {
         let (client, _rx) = client_pair();
         let client = Arc::new(client);
         assert_eq!(max_hp_of(&client.name), 20.0);
-        lk(&client.inv).insert(
+        client.inv.lock_unpoison().insert(
             5,
             (
                 name_to_item("iron_helmet").unwrap(),
@@ -11520,12 +11487,12 @@ mod p1_combat_tests {
         let key = format!("p:{}", client.name);
         let swift_sneak = enchant_id("swift_sneak").expect("swift_sneak");
         // A previous test's publish state must not decide this one's first diff.
-        lk(synced_equip_attrs()).remove(&client.eid);
+        synced_equip_attrs().lock_unpoison().remove(&client.eid);
         refresh_equip_attrs(&client);
         sync_equip_attribute_rows(&client);
         assert_eq!(attr_of(&key, "player.sneaking_speed"), 0.3);
         // Level III is `0.3 + 3 * 0.15`.
-        lk(&client.inv).insert(7, enchanted_stack("iron_leggings", &[(swift_sneak, 3)]));
+        client.inv.lock_unpoison().insert(7, enchanted_stack("iron_leggings", &[(swift_sneak, 3)]));
         refresh_equip_attrs(&client);
         sync_equip_attribute_rows(&client);
         assert_eq!(attr_of(&key, "player.sneaking_speed"), 0.75);
@@ -11560,7 +11527,7 @@ mod p1_combat_tests {
         );
         // Unequipping restores the base value and clears the modifier on the
         // client (the packet replaces the instance's modifier set).
-        lk(&client.inv).remove(&7);
+        client.inv.lock_unpoison().remove(&7);
         refresh_equip_attrs(&client);
         sync_equip_attribute_rows(&client);
         assert_eq!(attr_of(&key, "player.sneaking_speed"), 0.3);
@@ -11585,10 +11552,10 @@ mod p1_combat_tests {
         let _g = CombatGuard::new();
         let (client, _rx) = client_pair();
         let mace = enchanted_stack("mace", &[(6, 2)]);
-        *lk(&client.pos) =
+        *client.pos.lock_unpoison() =
             (0.0, 63.5, 0.0, 0.0, 0.0, false);
-        *lk(&client.fall_from) = 70.0;
-        lk(&client.inv).insert(36, mace.clone());
+        *client.fall_from.lock_unpoison() = 70.0;
+        client.inv.lock_unpoison().insert(36, mace.clone());
         refresh_equip_attrs(&client);
         assert_eq!(attr_of(&format!("p:{}", client.name), "generic.attack_damage"), 1.0);
         let bonus = |item| mace_smash_damage_bonus(
@@ -11596,9 +11563,9 @@ mod p1_combat_tests {
         );
         assert_eq!(bonus(mace.0), 25.5);
         assert_eq!(bonus(name_to_item("diamond_sword").unwrap()), 0.0);
-        lk(&client.pos).5 = true;
+        client.pos.lock_unpoison().5 = true;
         assert_eq!(bonus(mace.0), 0.0);
-        *lk(&client.pos) =
+        *client.pos.lock_unpoison() =
             (0.0, 69.0, 0.0, 0.0, 0.0, false);
         assert_eq!(bonus(mace.0), 0.0);
     }
@@ -11610,23 +11577,23 @@ mod p1_combat_tests {
         let (client, mut rx) = client_pair();
         // Airborne 4 blocks into a fall, Wind Burst I mace in hand.
         {
-            let mut p = lk(&client.pos);
+            let mut p = client.pos.lock_unpoison();
             *p = (0.0, 66.0, 0.0, 0.0, 0.0, false);
         }
-        *lk(&client.fall_from) = 70.0;
-        lk(&client.inv)
+        *client.fall_from.lock_unpoison() = 70.0;
+        client.inv.lock_unpoison()
             .insert(36, enchanted_stack("mace", &[(41, 1)]));
         let client = Arc::new(client);
-        lk(clients())
+        clients().lock_unpoison()
             .push(client.clone());
         let mob = test_mob_etype(4243, name_to_etype("skeleton").unwrap());
-        *lk(&mob.pos) = (0.4, 66.4, 0.0, 0.0, 0.0);
-        lk(mobs()).push(mob.clone());
+        *mob.pos.lock_unpoison() = (0.4, 66.4, 0.0, 0.0, 0.0);
+        mobs().lock_unpoison().push(mob.clone());
 
         let mace = name_to_item("mace").unwrap();
         melee_charge(&client, mace);
         assert!(mace_smashes().is_empty());
-        assert_eq!(*lk(&client.fall_from), 70.0);
+        assert_eq!(*client.fall_from.lock_unpoison(), 70.0);
         let held = enchanted_stack("mace", &[(41, 1)]);
         let fall = mace_attack_fall(&client, mace);
         queue_mace_smash(&client, &held, fall, 100, [0.0, 66.0, 0.0]);
@@ -11644,7 +11611,7 @@ mod p1_combat_tests {
         // Fall distance resets to the burst Y so the combo only counts the
         // drop below it.
         assert_eq!(
-            *lk(&client.fall_from),
+            *client.fall_from.lock_unpoison(),
             66.0
         );
         // The wielder gets the level I upward launch (1.2 blocks → vy 9600).
@@ -11653,9 +11620,9 @@ mod p1_combat_tests {
         let packet = read_packet(&mut rx, Instant::now() + Duration::from_secs(1)).unwrap();
         assert_eq!(packet, (0x5a, velocity_pkt(client.eid, 0, (1.2 * 8000.0) as i16, 0)));
         // The radial pulse knocked the nearby mob away from the burst.
-        let mp = *lk(&mob.pos);
+        let mp = *mob.pos.lock_unpoison();
         assert!(mp.0 > 0.4, "mace smash pulse pushes mobs away, got {}", mp.0);
-        lk(mobs()).retain(|m| m.eid != 4243);
+        mobs().lock_unpoison().retain(|m| m.eid != 4243);
     }
 
     #[test]
@@ -11664,12 +11631,12 @@ mod p1_combat_tests {
         let (client, _rx) = client_pair();
         let mace = name_to_item("mace").unwrap();
         assert_eq!(mace_attack_fall(&client, mace), 0.0);
-        lk(&client.pos).5 = false;
-        *lk(&client.fall_fly) = true;
-        *lk(&client.fall_from) = 80.0;
+        client.pos.lock_unpoison().5 = false;
+        *client.fall_fly.lock_unpoison() = true;
+        *client.fall_from.lock_unpoison() = 80.0;
         assert_eq!(mace_attack_fall(&client, mace), 0.0);
-        *lk(&client.fall_fly) = false;
-        lk(&client.pos).1 = 79.0;
+        *client.fall_fly.lock_unpoison() = false;
+        client.pos.lock_unpoison().1 = 79.0;
         assert_eq!(mace_smash_damage_bonus(mace_attack_fall(&client, mace), 3), 0.0);
         // Levels I–III bounce 1.2 / 2.1 / 3.0 blocks.
         assert!((wind_burst_bounce_velocity(1) - 1.2).abs() < 1e-9);
@@ -11692,9 +11659,9 @@ mod p1_combat_tests {
         let _guard = crate::world_guard();
         let _g = CombatGuard::new();
         let (client, _rx) = client_pair();
-        lk(&client.inv)
+        client.inv.lock_unpoison()
             .insert(6, (name_to_item("diamond_chestplate").unwrap(), 1, Vec::new()));
-        *lk(&client.armor_pts) = 20;
+        *client.armor_pts.lock_unpoison() = 20;
         let normal = dmg_after(&client, 20.0, 0);
         assert!((normal - 10.4).abs() < 1e-5, "armor 20 leaves 48%: {normal}");
         // Breach subtracts from the 48% armor-effectiveness fraction: level I
@@ -11710,18 +11677,18 @@ mod p1_combat_tests {
         // fall distance; only the Wind Burst bounce is absent.
         let (plain, _plain_rx) = client_pair();
         let plain = Arc::new(plain);
-        lk(clients())
+        clients().lock_unpoison()
             .push(plain.clone());
         {
-            let mut pos = lk(&plain.pos);
+            let mut pos = plain.pos.lock_unpoison();
             *pos = (0.0, 60.0, 0.0, 0.0, 0.0, false);
         }
-        *lk(&plain.fall_from) = 70.0;
+        *plain.fall_from.lock_unpoison() = 70.0;
         let held = enchanted_stack("mace", &[]);
         queue_mace_smash(&plain, &held, mace_attack_fall(&plain, held.0), 100, [1.0, 60.0, 0.0]);
-        assert_eq!(*lk(&plain.fall_from), 60.0);
+        assert_eq!(*plain.fall_from.lock_unpoison(), 60.0);
         combat2_state_tick();
-        assert_eq!(*lk(&plain.fall_from), 60.0);
+        assert_eq!(*plain.fall_from.lock_unpoison(), 60.0);
         assert!(mace_smashes().is_empty());
     }
 
@@ -11744,12 +11711,12 @@ mod p1_combat_tests {
         let _guard = crate::world_guard();
         let _g = CombatGuard::new();
         let mob = test_mob_etype(9200, 116);
-        lk(mobs()).push(mob.clone());
-        let mut states = lk(live_mob_states());
+        mobs().lock_unpoison().push(mob.clone());
+        let mut states = live_mob_states().lock_unpoison();
         states.insert(9200, LiveMobState::new(116));
         drop(states);
         assert!(live_mob_hit_allowed(&mob, 33, BossHit::Other, MobLootDirect::Attacker));
-        let states = lk(live_mob_states());
+        let states = live_mob_states().lock_unpoison();
         let Some(LiveMobState {
             behavior: Some(MobBehaviorState::Warden(warden)),
             ..
@@ -11767,12 +11734,12 @@ mod p1_combat_tests {
         let dragon_id = entity_spec_by_name("ender_dragon").expect("ender_dragon").id;
         let dragon = test_mob_etype(9210, dragon_id);
         // Facing +Z (yaw = 0): attacker at z=+5 is in front of the head; attacker at z=-5 hits the body.
-        *lk(&dragon.pos) = (0.0, 80.0, 0.0, 0.0, 0.0);
+        *dragon.pos.lock_unpoison() = (0.0, 80.0, 0.0, 0.0, 0.0);
         let front_attacker = test_mob_etype(9211, entity_spec_by_name("zombie").unwrap().id);
-        *lk(&front_attacker.pos) = (0.0, 80.0, 5.0, 0.0, 0.0);
+        *front_attacker.pos.lock_unpoison() = (0.0, 80.0, 5.0, 0.0, 0.0);
         let rear_attacker = test_mob_etype(9212, entity_spec_by_name("zombie").unwrap().id);
-        *lk(&rear_attacker.pos) = (0.0, 80.0, -5.0, 0.0, 0.0);
-        lk(mobs()).extend([dragon.clone(), front_attacker.clone(), rear_attacker.clone()]);
+        *rear_attacker.pos.lock_unpoison() = (0.0, 80.0, -5.0, 0.0, 0.0);
+        mobs().lock_unpoison().extend([dragon.clone(), front_attacker.clone(), rear_attacker.clone()]);
 
         let head_hit = mob_damage_source_mitigated(
             &dragon,
@@ -11800,7 +11767,7 @@ mod p1_combat_tests {
         let star_eid = NEXT_EID.fetch_add(1, Ordering::Relaxed);
         let dirt_eid = NEXT_EID.fetch_add(1, Ordering::Relaxed);
         {
-            let mut ds = lk(drops());
+            let mut ds = drops().lock_unpoison();
             ds.push(Drop {
                 eid: star_eid,
                 x: pos[0] + 0.5,
@@ -11836,10 +11803,10 @@ mod p1_combat_tests {
             DamageSource::new("explosion"),
         );
         let _ = explosion_hurt_entities(&spec, 4.0);
-        let surviving: Vec<i32> = lk(drops()).iter().map(|d| d.eid).collect();
+        let surviving: Vec<i32> = drops().lock_unpoison().iter().map(|d| d.eid).collect();
         assert!(surviving.contains(&star_eid), "nether star drop must survive explosions");
         assert!(!surviving.contains(&dirt_eid), "ordinary dirt drop must be destroyed by explosion");
-        lk(drops()).retain(|d| d.eid != star_eid && d.eid != dirt_eid);
+        drops().lock_unpoison().retain(|d| d.eid != star_eid && d.eid != dirt_eid);
         clear_entity_dim(star_eid);
         clear_entity_dim(dirt_eid);
     }
@@ -11850,13 +11817,13 @@ mod p1_combat_tests {
         let _g = CombatGuard::new();
         let (client, mut rx) = client_pair();
         let client = Arc::new(client);
-        *lk(&client.gm) = 0;
-        *lk(&client.pos) = (10.0, 80.0, 10.0, 0.0, 0.0, true);
-        *lk(&client.hp) = 20.0;
+        *client.gm.lock_unpoison() = 0;
+        *client.pos.lock_unpoison() = (10.0, 80.0, 10.0, 0.0, 0.0, true);
+        *client.hp.lock_unpoison() = 20.0;
         let warden_id = entity_spec_by_name("warden").expect("warden").id;
         let warden = test_mob_etype(9220, warden_id);
-        *lk(&warden.pos) = (12.0, 80.0, 10.0, 0.0, 0.0);
-        lk(live_mob_states()).insert(warden.eid, LiveMobState::new(warden_id));
+        *warden.pos.lock_unpoison() = (12.0, 80.0, 10.0, 0.0, 0.0);
+        live_mob_states().lock_unpoison().insert(warden.eid, LiveMobState::new(warden_id));
 
         // 1. Warden darkness pulse at tick 120 grants darkness inside 20-block sphere.
         let prev_tick = TICK.swap(120, Ordering::Relaxed);
@@ -11879,7 +11846,7 @@ mod p1_combat_tests {
         let darkness_id = name_to_effect("darkness").expect("darkness effect");
         if crate::block_registry::breg().is_some() {
             assert!(
-                lk(&client.effs).iter().any(|e| e.id == darkness_id && e.left > 0),
+                client.effs.lock_unpoison().iter().any(|e| e.id == darkness_id && e.left > 0),
                 "warden darkness pulse at tick 120 must grant darkness to nearby survival player"
             );
         }
@@ -11888,11 +11855,11 @@ mod p1_combat_tests {
 
         // 2. Warden melee deals difficulty-scaled damage (Easy 16 HP) through live_mob_melee.
         let prev_diff = DIFFICULTY.swap(1, Ordering::Relaxed);
-        *lk(&client.hp) = 20.0;
-        *lk(&client.invulnerable) = 0;
+        *client.hp.lock_unpoison() = 20.0;
+        *client.invulnerable.lock_unpoison() = 0;
         live_mob_melee(&warden, &client, [12.0, 80.0, 10.0], 3.0, 0.35);
         DIFFICULTY.store(prev_diff, Ordering::Relaxed);
-        let hp_after = *lk(&client.hp);
+        let hp_after = *client.hp.lock_unpoison();
         assert!(
             (hp_after - 4.0).abs() < 1e-4,
             "warden Easy melee must deal 16.0 HP leaving 4.0 HP, got {hp_after}"
@@ -11906,16 +11873,16 @@ mod p1_combat_tests {
         live_entity_bossbars().clear();
         let (client, mut rx) = client_pair();
         let client = Arc::new(client);
-        *lk(&client.pos) = (0.0, 80.0, 0.0, 0.0, 0.0, true);
+        *client.pos.lock_unpoison() = (0.0, 80.0, 0.0, 0.0, 0.0, true);
         let wither_id = entity_spec_by_name("wither").expect("wither").id;
         let wither = test_mob_etype(9230, wither_id);
-        *lk(&wither.pos) = (10.0, 80.0, 0.0, 0.0, 0.0);
+        *wither.pos.lock_unpoison() = (10.0, 80.0, 0.0, 0.0, 0.0);
         // The bar's progress is `hp / Attributes.MAX_HEALTH`, so the two health
         // steps are derived from the registry row the sync itself divides by: a
         // literal 300 would saturate at 1.0 against the clean-room fallback row
         // (every entity 20 HP) and the UpdateHealth step would never fire.
         let max_hp = entity_max_health_1211(wither_id).max(1.0);
-        *lk(&wither.hp) = max_hp;
+        *wither.hp.lock_unpoison() = max_hp;
         let players = [LiveMobPlayer::new(&client)];
 
         // Spawn -> Action 0 (Add) with translate key `entity.minecraft.wither` and PURPLE (5).
@@ -11931,7 +11898,7 @@ mod p1_combat_tests {
         );
 
         // Damage -> Action 2 (UpdateHealth) with 0.5 progress.
-        *lk(&wither.hp) = max_hp * 0.5;
+        *wither.hp.lock_unpoison() = max_hp * 0.5;
         sync_live_entity_bossbars(std::slice::from_ref(&wither), &players);
         let (pid, body) = read_packet(&mut rx, Instant::now() + Duration::from_secs(1))
             .expect("wither bossbar UpdateHealth packet");
@@ -11941,7 +11908,7 @@ mod p1_combat_tests {
         assert!((progress - 0.5).abs() < 1e-4, "expected 0.5 progress, got {progress}");
 
         // Death -> Action 1 (Remove).
-        *lk(&wither.hp) = 0.0;
+        *wither.hp.lock_unpoison() = 0.0;
         sync_live_entity_bossbars(&[wither], &players);
         let (pid, body) = read_packet(&mut rx, Instant::now() + Duration::from_secs(1))
             .expect("wither bossbar Remove packet");
@@ -12131,7 +12098,7 @@ mod p5a_parity_tests {
         let _guard = crate::world_guard();
         let _g = FireGuard::new();
         let creeper = mob(4243, name_to_etype("creeper").unwrap());
-        *lk(&creeper.fuse) = 7;
+        *creeper.fuse.lock_unpoison() = 7;
         ignite_mob_fire_aspect(creeper.eid, 1);
         assert_eq!(
             mob_fire_ticks_of(creeper.eid),
@@ -12148,8 +12115,8 @@ mod p5a_parity_tests {
             server_ticks(160) as u32,
             "Fire Aspect II is 8s"
         );
-        assert_eq!(*lk(&creeper.fuse), 7, "fuse untouched");
-        assert_eq!(*lk(&creeper.fire_ticks), 0, "sunlight field untouched");
+        assert_eq!(*creeper.fuse.lock_unpoison(), 7, "fuse untouched");
+        assert_eq!(*creeper.fire_ticks.lock_unpoison(), 0, "sunlight field untouched");
         ignite_mob_fire_aspect(creeper.eid, 0);
         assert_eq!(
             mob_fire_ticks_of(creeper.eid),
@@ -12170,16 +12137,16 @@ mod p5a_parity_tests {
         let (c, _r) = crate::effect_tests::client_pair();
         let c = Arc::new(c);
         let sh = name_to_item("shield").unwrap();
-        lk(&c.inv).insert(45, (sh, 1, Vec::new()));
+        c.inv.lock_unpoison().insert(45, (sh, 1, Vec::new()));
         damage_shield_attempts(&c, 335);
         assert_eq!(
-            comp_varint(&lk(&c.inv).get(&45).unwrap().2, COMP_DAMAGE),
+            comp_varint(&c.inv.lock_unpoison().get(&45).unwrap().2, COMP_DAMAGE),
             Some(335),
             "Items.SHIELD (durability 336) survives 335 durability damage"
         );
         damage_shield_attempts(&c, 1);
         assert!(
-            !lk(&c.inv).contains_key(&45),
+            !c.inv.lock_unpoison().contains_key(&45),
             "Items.SHIELD breaks at 336 durability damage, not 337"
         );
     }
@@ -12597,11 +12564,11 @@ mod vanilla_combat2_tests {
             for (dim, x, y, z, st) in self.blocks.drain(..) {
                 set_block_dim(dim, x, y, z, st);
             }
-            lk(clients())
+            clients().lock_unpoison()
                 .retain(|c| c.eid != 4242);
-            lk(arrows())
+            arrows().lock_unpoison()
                 .retain(|a| a.eid != 99901);
-            lk(drops())
+            drops().lock_unpoison()
                 .retain(|d| d.item != 9999);
             riptide_spin().remove(&4242);
             trident_returning()
@@ -12765,12 +12732,12 @@ mod vanilla_combat2_tests {
         let _guard = crate::world_guard();
         let _g = LaneGuard::new();
         let (c, _r) = client_pair();
-        *lk(&c.fall_from) = 120.0;
+        *c.fall_from.lock_unpoison() = 120.0;
         wind_charge_reset_fall(&c, 64.5);
-        assert_eq!(*lk(&c.fall_from), 64.5);
+        assert_eq!(*c.fall_from.lock_unpoison(), 64.5);
         // Non-finite burst heights never corrupt the fall baseline.
         wind_charge_reset_fall(&c, f64::NAN);
-        assert_eq!(*lk(&c.fall_from), 64.5);
+        assert_eq!(*c.fall_from.lock_unpoison(), 64.5);
     }
 
     #[test]
@@ -12800,8 +12767,7 @@ mod vanilla_combat2_tests {
             if *name == "bell" {
                 let shaking = matches!(
                     unified_block_entities()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .lock_unpoison()
                         .get((d, x, y, z)),
                     Some(BlockEntity::Bell(b)) if b.shaking
                 );
@@ -12885,20 +12851,20 @@ mod vanilla_combat2_tests {
         let _guard = crate::world_guard();
         let _g = LaneGuard::new();
         let (c, mut r) = client_pair();
-        *lk(&c.fall_from) = 200.0;
+        *c.fall_from.lock_unpoison() = 200.0;
         {
-            let mut p = lk(&c.pos);
+            let mut p = c.pos.lock_unpoison();
             p.0 = 0.0;
             p.1 = 70.0;
             p.2 = 1.5; // 1.5 blocks north of the burst
         }
         let c = Arc::new(c);
-        lk(clients())
+        clients().lock_unpoison()
             .push(c.clone());
         wind_charge_burst(DimId::Overworld, WindChargeKind::Player, [0.0, 70.0, 0.0], 4242);
         // Thrower fall baseline snapped to the burst Y.
         assert_eq!(
-            *lk(&c.fall_from),
+            *c.fall_from.lock_unpoison(),
             70.0
         );
         // The launch rides in this viewer's `ClientboundExplodePacket` as an
@@ -13036,7 +13002,7 @@ mod vanilla_combat2_tests {
         let warden = p1_combat_tests::test_mob_etype(9103, name_to_etype("warden").unwrap());
         let unseated = p1_combat_tests::test_mob_etype(9104, name_to_etype("vindicator").unwrap());
         for mob in [&piglin, &vindicator, &warden, &unseated] {
-            lk(mobs()).push(Arc::clone(mob));
+            mobs().lock_unpoison().push(Arc::clone(mob));
         }
         // A piglin holding an axe disables the shield for the full 100 ticks.
         for axe in ["iron_axe", "golden_axe"] {
@@ -13102,11 +13068,11 @@ mod vanilla_combat2_tests {
         let sh = name_to_item("shield").unwrap();
         let mut comps = Vec::new();
         comp_set_varint(&mut comps, COMP_MAX_DAMAGE, 337);
-        lk(&c.inv)
+        c.inv.lock_unpoison()
             .insert(45, (sh, 1, comps));
         damage_shield_attempts(&c, 5);
         let dmg = comp_varint(
-            &lk(&c.inv).get(&45).unwrap().2,
+            &c.inv.lock_unpoison().get(&45).unwrap().2,
             COMP_DAMAGE,
         );
         assert_eq!(dmg, Some(5));
@@ -13124,12 +13090,12 @@ mod vanilla_combat2_tests {
         // No Unbreaking: every attempt lands — 10 attempts is exactly 10 damage.
         let mut comps = Vec::new();
         comp_set_varint(&mut comps, COMP_MAX_DAMAGE, 337);
-        lk(&c.inv)
+        c.inv.lock_unpoison()
             .insert(45, (sh, 1, comps));
         damage_shield_attempts(&c, 10);
         assert_eq!(
             comp_varint(
-                &lk(&c.inv).get(&45).unwrap().2,
+                &c.inv.lock_unpoison().get(&45).unwrap().2,
                 COMP_DAMAGE
             ),
             Some(10)
@@ -13143,11 +13109,11 @@ mod vanilla_combat2_tests {
             COMP_ENCHANTMENTS,
             enchantments_data(&[(39, 3)], true),
         );
-        lk(&c.inv)
+        c.inv.lock_unpoison()
             .insert(45, (sh, 1, comps));
         damage_shield_attempts(&c, 400);
         let dmg = comp_varint(
-            &lk(&c.inv).get(&45).unwrap().2,
+            &c.inv.lock_unpoison().get(&45).unwrap().2,
             COMP_DAMAGE,
         )
         .unwrap();
@@ -13156,12 +13122,12 @@ mod vanilla_combat2_tests {
         let mut comps = Vec::new();
         comp_set_varint(&mut comps, COMP_MAX_DAMAGE, 337);
         comp_set(&mut comps, COMP_UNBREAKABLE, vec![]);
-        lk(&c.inv)
+        c.inv.lock_unpoison()
             .insert(45, (sh, 1, comps));
         damage_shield_attempts(&c, 20);
         assert_eq!(
             comp_varint(
-                &lk(&c.inv).get(&45).unwrap().2,
+                &c.inv.lock_unpoison().get(&45).unwrap().2,
                 COMP_DAMAGE
             ),
             None
@@ -13174,14 +13140,14 @@ mod vanilla_combat2_tests {
         let _g = LaneGuard::new();
         let (c, _r) = client_pair();
         let c = Arc::new(c);
-        lk(clients())
+        clients().lock_unpoison()
             .push(c.clone());
         TICK_IDX.store(100, Ordering::Relaxed);
         combat2_state_tick();
-        *lk(&c.blocking) = true;
+        *c.blocking.lock_unpoison() = true;
         note_item_use_start(&c);
         assert!(!evaluate_shield_block(&shield_hit_ctx(&c, [0.0, 0.0, 5.0], 5.0)).blocked);
-        lk(&c.inv).insert(45, (name_to_item("shield").unwrap(), 1, Vec::new()));
+        c.inv.lock_unpoison().insert(45, (name_to_item("shield").unwrap(), 1, Vec::new()));
         assert!(!evaluate_shield_block(&shield_hit_ctx(&c, [0.0, 0.0, 5.0], 5.0)).blocked);
         TICK_IDX.store(105, Ordering::Relaxed);
         let ctx = shield_hit_ctx(&c, [0.0, 0.0, 5.0], 5.0);
@@ -13189,7 +13155,7 @@ mod vanilla_combat2_tests {
         assert!(evaluate_shield_block(&ctx).blocked);
         // apply_shield_disable drops the shield and arms the wall-clock cd.
         apply_shield_disable(&c);
-        assert!(!*lk(&c.blocking));
+        assert!(!*c.blocking.lock_unpoison());
         let ctx = shield_hit_ctx(&c, [5.0, 0.0, 0.0], 5.0);
         assert!(ctx.cooldown_active);
         assert!(!evaluate_shield_block(&ctx).blocked);
@@ -13203,23 +13169,23 @@ mod vanilla_combat2_tests {
         let _g = LaneGuard::new();
         let (c, mut r) = client_pair();
         let totem = name_to_item("totem_of_undying").unwrap();
-        lk(&c.inv)
+        c.inv.lock_unpoison()
             .insert(45, (totem, 2, Vec::new()));
-        lk(&c.effs).push(Eff {
+        c.effs.lock_unpoison().push(Eff {
             id: name_to_effect("poison").unwrap_or(19),
             amp: 2,
             left: 80,
         });
-        *lk(&c.hp) = 0.0;
+        *c.hp.lock_unpoison() = 0.0;
         assert!(try_trigger_totem_of_undying(&c, 0.0, TotemDamageKind::Ordinary));
         // Totem consumed (one of two), hp = 1.
         assert_eq!(
-            lk(&c.inv).get(&45),
+            c.inv.lock_unpoison().get(&45),
             Some(&(totem, 1, Vec::new()))
         );
-        assert_eq!(*lk(&c.hp), 1.0);
+        assert_eq!(*c.hp.lock_unpoison(), 1.0);
         // Negative effect cleared; exact vanilla grant.
-        let effs: Vec<(i32, i32, i32)> = lk(&c.effs)
+        let effs: Vec<(i32, i32, i32)> = c.effs.lock_unpoison()
             .iter()
             .map(|e| (e.id, e.amp, e.left))
             .collect();
@@ -13237,7 +13203,7 @@ mod vanilla_combat2_tests {
                 "missing effect id={id} amp={amp} left={left} in {effs:?}"
             );
         }
-        assert_eq!(*lk(&c.absorb), 8.0);
+        assert_eq!(*c.absorb.lock_unpoison(), 8.0);
         // Entity status 35 on the wire: i32 eid + i8 status.
         let dl = Instant::now() + Duration::from_secs(1);
         let mut saw = false;
@@ -13257,17 +13223,17 @@ mod vanilla_combat2_tests {
         let _g = LaneGuard::new();
         let (c, _r) = client_pair();
         let totem = name_to_item("totem_of_undying").unwrap();
-        *lk(&c.held) = 3;
-        lk(&c.inv)
+        *c.held.lock_unpoison() = 3;
+        c.inv.lock_unpoison()
             .insert(39, (totem, 1, Vec::new())); // main hand = 36 + held
-        *lk(&c.hp) = -4.0;
+        *c.hp.lock_unpoison() = -4.0;
         assert!(try_trigger_totem_of_undying(
             &c,
             -4.0,
             TotemDamageKind::Ordinary
         ));
-        assert!(!lk(&c.inv).contains_key(&39));
-        assert_eq!(*lk(&c.hp), 1.0);
+        assert!(!c.inv.lock_unpoison().contains_key(&39));
+        assert_eq!(*c.hp.lock_unpoison(), 1.0);
     }
 
     #[test]
@@ -13277,18 +13243,18 @@ mod vanilla_combat2_tests {
         for kind in [TotemDamageKind::Void, TotemDamageKind::Kill] {
             let (c, _r) = client_pair();
             let totem = name_to_item("totem_of_undying").unwrap();
-            lk(&c.inv)
+            c.inv.lock_unpoison()
                 .insert(45, (totem, 1, Vec::new()));
-            *lk(&c.hp) = 0.0;
+            *c.hp.lock_unpoison() = 0.0;
             assert!(
                 !try_trigger_totem_of_undying(&c, 0.0, kind),
                 "{kind:?} must bypass totem protection"
             );
             assert_eq!(
-                lk(&c.inv).get(&45),
+                c.inv.lock_unpoison().get(&45),
                 Some(&(totem, 1, Vec::new()))
             );
-            assert_eq!(*lk(&c.hp), 0.0);
+            assert_eq!(*c.hp.lock_unpoison(), 0.0);
         }
     }
 
@@ -13298,27 +13264,27 @@ mod vanilla_combat2_tests {
         let _g = LaneGuard::new();
         let (c, _r) = client_pair();
         let totem = name_to_item("totem_of_undying").unwrap();
-        lk(&c.inv)
+        c.inv.lock_unpoison()
             .insert(45, (totem, 1, Vec::new()));
         // Below the overworld floor: fellOutOfWorld bypasses protection.
         {
-            let mut p = lk(&c.pos);
+            let mut p = c.pos.lock_unpoison();
             p.1 = f64::from(DimId::Overworld.min_y()) - 65.0;
         }
-        *lk(&c.hp) = 0.0;
+        *c.hp.lock_unpoison() = 0.0;
         totem_check(&c);
-        assert_eq!(*lk(&c.hp), 0.0);
+        assert_eq!(*c.hp.lock_unpoison(), 0.0);
         assert_eq!(
-            lk(&c.inv).get(&45),
+            c.inv.lock_unpoison().get(&45),
             Some(&(totem, 1, Vec::new()))
         );
         // Back inside the world the same lethal check pops the totem.
         {
-            let mut p = lk(&c.pos);
+            let mut p = c.pos.lock_unpoison();
             p.1 = 70.0;
         }
         totem_check(&c);
-        assert_eq!(*lk(&c.hp), 1.0);
+        assert_eq!(*c.hp.lock_unpoison(), 1.0);
     }
 
     #[test]
@@ -13327,15 +13293,15 @@ mod vanilla_combat2_tests {
         let _g = LaneGuard::new();
         let (c, _r) = client_pair();
         let totem = name_to_item("totem_of_undying").unwrap();
-        lk(&c.inv)
+        c.inv.lock_unpoison()
             .insert(45, (totem, 1, Vec::new()));
         c.generic_kill_pending.store(true, Ordering::SeqCst);
-        *lk(&c.hp) = 0.0;
+        *c.hp.lock_unpoison() = 0.0;
         totem_check(&c);
         totem_check(&c);
-        assert_eq!(*lk(&c.hp), 0.0);
+        assert_eq!(*c.hp.lock_unpoison(), 0.0);
         assert_eq!(
-            lk(&c.inv).get(&45),
+            c.inv.lock_unpoison().get(&45),
             Some(&(totem, 1, Vec::new()))
         );
         assert!(c.generic_kill_pending.load(Ordering::SeqCst));
@@ -13349,16 +13315,16 @@ mod vanilla_combat2_tests {
         let _g = LaneGuard::new();
         let (c, _r) = client_pair();
         let totem = name_to_item("totem_of_undying").unwrap();
-        lk(&c.inv)
+        c.inv.lock_unpoison()
             .insert(45, (totem, 1, Vec::new()));
         // Survived hit: hp still positive -> no pop.
         assert!(!try_trigger_totem_of_undying(&c, 0.5, TotemDamageKind::Ordinary));
         assert_eq!(
-            lk(&c.inv).get(&45),
+            c.inv.lock_unpoison().get(&45),
             Some(&(totem, 1, Vec::new()))
         );
         // Lethal but no totem anywhere: still no pop.
-        lk(&c.inv).clear();
+        c.inv.lock_unpoison().clear();
         assert!(!try_trigger_totem_of_undying(&c, 0.0, TotemDamageKind::Ordinary));
     }
 
@@ -13521,15 +13487,15 @@ mod vanilla_combat2_tests {
         let _g = LaneGuard::new();
         let (c, _r) = client_pair();
         {
-            let mut p = lk(&c.pos);
+            let mut p = c.pos.lock_unpoison();
             p.0 = 16.0;
             p.1 = 70.0;
             p.2 = 10.0;
         }
         let c = Arc::new(c);
-        lk(clients())
+        clients().lock_unpoison()
             .push(c.clone());
-        lk(region())
+        region().lock_unpoison()
             .hot
             .insert((1, 0));
         let mut comps = Vec::new();
@@ -13538,7 +13504,7 @@ mod vanilla_combat2_tests {
             COMP_ENCHANTMENTS,
             enchantments_data(&[(19, 2)], true),
         );
-        lk(arrows()).push(Arrow {
+        arrows().lock_unpoison().push(Arrow {
             eid: 99901,
             owner: 4242,
             x: 22.0,
@@ -13566,13 +13532,13 @@ mod vanilla_combat2_tests {
         trident_returning()
             .insert(99901);
         let before = {
-            let ar = lk(arrows());
+            let ar = arrows().lock_unpoison();
             let a = ar.iter().find(|a| a.eid == 99901).unwrap();
             ((a.x - 16.0).powi(2) + (a.y - 70.9).powi(2)).sqrt()
         };
         arrow_tick();
         let after = {
-            let ar = lk(arrows());
+            let ar = arrows().lock_unpoison();
             let a = ar.iter().find(|a| a.eid == 99901).unwrap();
             ((a.x - 16.0).powi(2) + (a.y - 70.9).powi(2)).sqrt()
         };
@@ -13582,21 +13548,21 @@ mod vanilla_combat2_tests {
         );
         // Drop it on the owner's eye: next tick lands it as a pickup there.
         {
-            let mut ar = lk(arrows());
+            let mut ar = arrows().lock_unpoison();
             let a = ar.iter_mut().find(|a| a.eid == 99901).unwrap();
             a.x = 16.0;
             a.y = 70.9;
             a.z = 10.0;
         }
         arrow_tick();
-        assert!(lk(arrows())
+        assert!(arrows().lock_unpoison()
             .iter()
             .all(|a| a.eid != 99901));
-        let drop_at_owner = lk(drops())
+        let drop_at_owner = drops().lock_unpoison()
             .iter()
             .any(|d| d.item == 9999 && (d.x - 16.0).abs() < 1.0);
         assert!(drop_at_owner, "returned trident lands at the owner's feet");
-        lk(region())
+        region().lock_unpoison()
             .hot
             .remove(&(1, 0));
     }
@@ -13633,13 +13599,13 @@ mod vanilla_combat2_tests {
             1.0,
             None,
         );
-        lk(mobs()).push(charge.clone());
+        mobs().lock_unpoison().push(charge.clone());
         lane.set_block(DimId::Overworld, 33_000, 81, 33_000,
             reg.state_of("minecraft:stone", None));
         combat2_state_tick();
-        assert_eq!(*lk(&charge.hp), 0.0,
+        assert_eq!(*charge.hp.lock_unpoison(), 0.0,
             "solid contact bursts the charge through wind_charge_burst");
-        lk(mobs())
+        mobs().lock_unpoison()
             .retain(|m| m.eid != charge.eid);
 
         // Cauldron extinguish: a burning mob standing in a water cauldron is
@@ -13653,42 +13619,42 @@ mod vanilla_combat2_tests {
             20.0,
             None,
         );
-        lk(mobs()).push(mob.clone());
-        *lk(&mob.fire_ticks) = 80;
+        mobs().lock_unpoison().push(mob.clone());
+        *mob.fire_ticks.lock_unpoison() = 80;
         let cauldron = reg.with_prop(
             reg.state_of("minecraft:water_cauldron", None), "level", "2");
         lane.set_block(DimId::Overworld, 33_010, 81, 33_000, cauldron);
         mob_hurt_window_tick();
-        assert_eq!(*lk(&mob.fire_ticks), 0,
+        assert_eq!(*mob.fire_ticks.lock_unpoison(), 0,
             "water cauldron quenches a burning entity");
         assert_eq!(
             reg.get_prop(block_at_dim(DimId::Overworld, 33_010, 81, 33_000), "level").as_deref(),
             Some("1"),
             "extinguishing drops one cauldron level",
         );
-        lk(mobs()).retain(|m| m.eid != mob.eid);
+        mobs().lock_unpoison().retain(|m| m.eid != mob.eid);
 
         // Totem: the live damage path's totem check keeps the holder alive.
         let (client, _rx) = client_pair();
-        lk(&client.inv)
+        client.inv.lock_unpoison()
             .insert(45, (1163, 1, Vec::new()));
         assert!(try_trigger_totem_of_undying(&client, -1.0, TotemDamageKind::Ordinary));
-        assert_eq!(*lk(&client.hp), 1.0);
+        assert_eq!(*client.hp.lock_unpoison(), 1.0);
 
         // Trident: a returning loyalty trident closes on its owner through
         // `arrow_tick`'s live `trident_returning` pass.
         let (owner, _r2) = client_pair();
         {
-            let mut p = lk(&owner.pos);
+            let mut p = owner.pos.lock_unpoison();
             p.0 = 16.0;
             p.1 = 70.0;
             p.2 = 10.0;
         }
-        lk(clients()).push(Arc::new(owner));
-        lk(region()).hot.insert((1, 0));
+        clients().lock_unpoison().push(Arc::new(owner));
+        region().lock_unpoison().hot.insert((1, 0));
         let mut comps = Vec::new();
         comp_set(&mut comps, COMP_ENCHANTMENTS, enchantments_data(&[(19, 2)], true));
-        lk(arrows()).push(Arrow {
+        arrows().lock_unpoison().push(Arrow {
             eid: 99901,
             owner: 4242,
             x: 22.0,
@@ -13715,13 +13681,13 @@ mod vanilla_combat2_tests {
         });
         trident_returning().insert(99901);
         let before = {
-            let ar = lk(arrows());
+            let ar = arrows().lock_unpoison();
             let a = ar.iter().find(|a| a.eid == 99901).unwrap();
             ((a.x - 16.0).powi(2) + (a.y - 70.9).powi(2)).sqrt()
         };
         arrow_tick();
         let after = {
-            let ar = lk(arrows());
+            let ar = arrows().lock_unpoison();
             let a = ar.iter().find(|a| a.eid == 99901).unwrap();
             ((a.x - 16.0).powi(2) + (a.y - 70.9).powi(2)).sqrt()
         };
@@ -13832,15 +13798,15 @@ mod vanilla_combat2_tests {
         let _g = LaneGuard::new();
         let (c, _r) = client_pair();
         {
-            let mut p = lk(&c.pos);
+            let mut p = c.pos.lock_unpoison();
             p.0 = 16.0;
             p.1 = 70.0;
             p.2 = 10.0;
         }
-        *lk(&c.gm) = 0;
-        *lk(&c.hp) = 20.0;
+        *c.gm.lock_unpoison() = 0;
+        *c.hp.lock_unpoison() = 20.0;
         let c = Arc::new(c);
-        lk(clients()).push(c.clone());
+        clients().lock_unpoison().push(c.clone());
         let mut dead = Vec::new();
 
         // shakeTime gate: `b_(cmx)` refuses contact while shake > 0 — the
@@ -13853,28 +13819,28 @@ mod vanilla_combat2_tests {
         a.ttl = 100;
         arrow_stuck_step(&mut a, 5001, DimId::Overworld, &mut dead);
         assert_eq!(a.shake, 2);
-        assert!(dead.is_empty() && lk(&c.inv).is_empty());
+        assert!(dead.is_empty() && c.inv.lock_unpoison().is_empty());
 
         // ALLOWED pickup: contact within the bounding-box reach merges the
         // arrow item (802) into the first free inventory slot.
         a.shake = 0;
         arrow_stuck_step(&mut a, 5001, DimId::Overworld, &mut dead);
         assert!(dead.contains(&5001), "stuck arrow must be picked up");
-        assert!(lk(&c.inv).values().any(|(i, n, _)| *i == 802 && *n == 1));
+        assert!(c.inv.lock_unpoison().values().any(|(i, n, _)| *i == 802 && *n == 1));
 
         // DISALLOWED (`Pickup` 0, e.g. dispenser arrows in creative-only
         // contexts): the same contact never picks up.
         let (c2, _r2) = client_pair();
         {
-            let mut p = lk(&c2.pos);
+            let mut p = c2.pos.lock_unpoison();
             p.0 = 30.0;
             p.1 = 70.0;
             p.2 = 10.0;
         }
-        *lk(&c2.gm) = 0;
-        *lk(&c2.hp) = 20.0;
+        *c2.gm.lock_unpoison() = 0;
+        *c2.hp.lock_unpoison() = 20.0;
         let c2 = Arc::new(c2);
-        lk(clients()).push(c2.clone());
+        clients().lock_unpoison().push(c2.clone());
         let mut a2 = bare_arrow(5002);
         a2.x = 30.0;
         a2.y = 70.9;
@@ -13883,21 +13849,21 @@ mod vanilla_combat2_tests {
         a2.ttl = 100;
         let mut dead2 = Vec::new();
         arrow_stuck_step(&mut a2, 5002, DimId::Overworld, &mut dead2);
-        assert!(dead2.is_empty() && lk(&c2.inv).is_empty());
+        assert!(dead2.is_empty() && c2.inv.lock_unpoison().is_empty());
 
         // CREATIVE_ONLY (`intangible_projectile` ammo / creative trident):
         // survival refuses, creative lifts.
         let (c3, _r3) = client_pair();
         {
-            let mut p = lk(&c3.pos);
+            let mut p = c3.pos.lock_unpoison();
             p.0 = 40.0;
             p.1 = 70.0;
             p.2 = 10.0;
         }
-        *lk(&c3.gm) = 0;
-        *lk(&c3.hp) = 20.0;
+        *c3.gm.lock_unpoison() = 0;
+        *c3.hp.lock_unpoison() = 20.0;
         let c3 = Arc::new(c3);
-        lk(clients()).push(c3.clone());
+        clients().lock_unpoison().push(c3.clone());
         let mut a3 = bare_arrow(5003);
         a3.x = 40.0;
         a3.y = 70.9;
@@ -13906,8 +13872,8 @@ mod vanilla_combat2_tests {
         a3.ttl = 100;
         let mut dead3 = Vec::new();
         arrow_stuck_step(&mut a3, 5003, DimId::Overworld, &mut dead3);
-        assert!(dead3.is_empty() && lk(&c3.inv).is_empty());
-        *lk(&c3.gm) = 1;
+        assert!(dead3.is_empty() && c3.inv.lock_unpoison().is_empty());
+        *c3.gm.lock_unpoison() = 1;
         arrow_stuck_step(&mut a3, 5003, DimId::Overworld, &mut dead3);
         assert!(dead3.contains(&5003), "creative player lifts CREATIVE_ONLY");
     }
@@ -13945,17 +13911,17 @@ mod mega_scale_t1t3_tests {
             // store is locked, so the fixture never nests global locks.
             let tile_drops = GR_DO_TILE_DROPS.swap(1, Ordering::Relaxed);
             let world = world().take_all();
-            let primed = std::mem::take(&mut *primed().lock().unwrap_or_else(|e| e.into_inner()));
-            let drops = std::mem::take(&mut *drops().lock().unwrap_or_else(|e| e.into_inner()));
-            let drop_pending = std::mem::take(&mut *drop_pending().lock().unwrap_or_else(|e| e.into_inner()));
-            let xps = std::mem::take(&mut *xps().lock().unwrap_or_else(|e| e.into_inner()));
-            let queue = std::mem::take(&mut *mega_blast_queue().lock().unwrap_or_else(|e| e.into_inner()));
-            let clients = std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner()));
-            let forced = std::mem::take(&mut *forceloaded().lock().unwrap_or_else(|e| e.into_inner()));
+            let primed = std::mem::take(&mut *primed().lock_unpoison());
+            let drops = std::mem::take(&mut *drops().lock_unpoison());
+            let drop_pending = std::mem::take(&mut *drop_pending().lock_unpoison());
+            let xps = std::mem::take(&mut *xps().lock_unpoison());
+            let queue = std::mem::take(&mut *mega_blast_queue().lock_unpoison());
+            let clients = std::mem::take(&mut *clients().lock_unpoison());
+            let forced = std::mem::take(&mut *forceloaded().lock_unpoison());
             let region = test_region();
             let rng = world_rng::saved_state();
             let scheduled = std::mem::replace(
-                &mut *lk(block_ticks()),
+                &mut *block_ticks().lock_unpoison(),
                 scheduled_ticks::ScheduledTicks::new(),
             );
             Self {
@@ -13978,20 +13944,20 @@ mod mega_scale_t1t3_tests {
     impl std::ops::Drop for MegaWorld {
         fn drop(&mut self) {
             world().restore_all(std::mem::take(&mut self.world));
-            *lk(primed()) = std::mem::take(&mut self.primed);
-            *lk(drops()) = std::mem::take(&mut self.drops);
-            *lk(drop_pending()) =
+            *primed().lock_unpoison() = std::mem::take(&mut self.primed);
+            *drops().lock_unpoison() = std::mem::take(&mut self.drops);
+            *drop_pending().lock_unpoison() =
                 std::mem::take(&mut self.drop_pending);
-            *lk(xps()) = std::mem::take(&mut self.xps);
-            *lk(mega_blast_queue()) =
+            *xps().lock_unpoison() = std::mem::take(&mut self.xps);
+            *mega_blast_queue().lock_unpoison() =
                 std::mem::take(&mut self.queue);
-            *lk(clients()) = std::mem::take(&mut self.clients);
-            *lk(forceloaded()) =
+            *clients().lock_unpoison() = std::mem::take(&mut self.clients);
+            *forceloaded().lock_unpoison() =
                 std::mem::take(&mut self.forced);
             set_test_region(self.region.0.clone(), self.region.1.clone());
             world_rng::restore(self.rng);
             GR_DO_TILE_DROPS.store(self.tile_drops, Ordering::Relaxed);
-            *lk(block_ticks()) = std::mem::replace(
+            *block_ticks().lock_unpoison() = std::mem::replace(
                 &mut self.scheduled,
                 scheduled_ticks::ScheduledTicks::new(),
             );
@@ -14072,12 +14038,12 @@ mod mega_scale_t1t3_tests {
         let mut deltas = vec![before - prev];
         // The queue must still hold the continuation rings after the call.
         assert!(
-            !lk(mega_blast_queue())
+            !mega_blast_queue().lock_unpoison()
                 .is_empty(),
             "a >{MEGA_BLAST_MAX_PER_TICK}-cell blast must leave queued rings"
         );
         for _ in 0..128 {
-            if lk(mega_blast_queue())
+            if mega_blast_queue().lock_unpoison()
                 .is_empty()
             {
                 break;
@@ -14089,7 +14055,7 @@ mod mega_scale_t1t3_tests {
             prev = cur;
         }
         assert!(
-            lk(mega_blast_queue())
+            mega_blast_queue().lock_unpoison()
                 .is_empty(),
             "the ring queue must drain to completion across ticks"
         );
@@ -14108,7 +14074,7 @@ mod mega_scale_t1t3_tests {
         }
         // Every destroyed cell dropped exactly one item, coalesced into full
         // stacks: total conserved, every stack <= 64.
-        let dp = lk(drops());
+        let dp = drops().lock_unpoison();
         let blast_drops: Vec<&Drop> = dp.iter().filter(|d| d.item == drop_item).collect();
         assert!(!blast_drops.is_empty(), "the blast produced no drops");
         assert!(
@@ -14142,12 +14108,12 @@ mod mega_scale_t1t3_tests {
                 "{label} mutated cells"
             );
             assert!(
-                lk(mega_blast_queue())
+                mega_blast_queue().lock_unpoison()
                     .is_empty(),
                 "{label} queued a ring plan"
             );
             assert!(
-                lk(drops())
+                drops().lock_unpoison()
                     .is_empty(),
                 "{label} spawned drops"
             );
@@ -14203,7 +14169,7 @@ mod mega_scale_t1t3_tests {
         set_test_region(HashSet::from([chunk]), HashSet::from([chunk]));
         const N: i32 = 2000;
         {
-            let mut pl = lk(primed());
+            let mut pl = primed().lock_unpoison();
             for i in 0..N {
                 pl.push(Primed {
                     eid: 7_000_000 + i,
@@ -14216,7 +14182,7 @@ mod mega_scale_t1t3_tests {
         }
         for expected in [2, 1] {
             primed_tick();
-            let pl = lk(primed());
+            let pl = primed().lock_unpoison();
             assert_eq!(pl.len(), N as usize, "a fuse of {expected} must not detonate early");
             assert!(
                 pl.iter().all(|p| p.left == expected),
@@ -14224,7 +14190,7 @@ mod mega_scale_t1t3_tests {
             );
         }
         primed_tick();
-        let pl = lk(primed());
+        let pl = primed().lock_unpoison();
         // Only the chain-primed TNTs survive the wave; each destroyed TNT
         // block produced exactly one.
         let chained = tnt_cells
@@ -14291,22 +14257,22 @@ mod dim_entity_tests {
             let tile_drops = GR_DO_TILE_DROPS.swap(1, Ordering::Relaxed);
             let mob_loot = GR_MOB_LOOT.swap(1, Ordering::Relaxed);
             let world = world().take_all();
-            let mobs = std::mem::take(&mut *mobs().lock().unwrap_or_else(|e| e.into_inner()));
-            let live_mob_states = std::mem::take(&mut *live_mob_states().lock().unwrap_or_else(|e| e.into_inner()));
-            let arrows = std::mem::take(&mut *arrows().lock().unwrap_or_else(|e| e.into_inner()));
-            let primed = std::mem::take(&mut *primed().lock().unwrap_or_else(|e| e.into_inner()));
+            let mobs = std::mem::take(&mut *mobs().lock_unpoison());
+            let live_mob_states = std::mem::take(&mut *live_mob_states().lock_unpoison());
+            let arrows = std::mem::take(&mut *arrows().lock_unpoison());
+            let primed = std::mem::take(&mut *primed().lock_unpoison());
             let fireworks = std::mem::take(&mut *fireworks());
-            let drops = std::mem::take(&mut *drops().lock().unwrap_or_else(|e| e.into_inner()));
-            let drop_pending = std::mem::take(&mut *drop_pending().lock().unwrap_or_else(|e| e.into_inner()));
-            let xps = std::mem::take(&mut *xps().lock().unwrap_or_else(|e| e.into_inner()));
-            let entity_dims = std::mem::take(&mut *entity_dims().write().unwrap_or_else(|e| e.into_inner()));
-            let queue = std::mem::take(&mut *mega_blast_queue().lock().unwrap_or_else(|e| e.into_inner()));
-            let clients = std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner()));
-            let forced = std::mem::take(&mut *forceloaded().lock().unwrap_or_else(|e| e.into_inner()));
+            let drops = std::mem::take(&mut *drops().lock_unpoison());
+            let drop_pending = std::mem::take(&mut *drop_pending().lock_unpoison());
+            let xps = std::mem::take(&mut *xps().lock_unpoison());
+            let entity_dims = std::mem::take(&mut *entity_dims().write_unpoison());
+            let queue = std::mem::take(&mut *mega_blast_queue().lock_unpoison());
+            let clients = std::mem::take(&mut *clients().lock_unpoison());
+            let forced = std::mem::take(&mut *forceloaded().lock_unpoison());
             let region = test_region();
             let rng = world_rng::saved_state();
             let scheduled = std::mem::replace(
-                &mut *lk(block_ticks()),
+                &mut *block_ticks().lock_unpoison(),
                 scheduled_ticks::ScheduledTicks::new(),
             );
             let fire_ticks = std::mem::take(&mut *mob_fire_ticks());
@@ -14345,29 +14311,29 @@ mod dim_entity_tests {
     impl std::ops::Drop for DimWorld {
         fn drop(&mut self) {
             world().restore_all(std::mem::take(&mut self.world));
-            *lk(mobs()) = std::mem::take(&mut self.mobs);
-            *lk(live_mob_states()) =
+            *mobs().lock_unpoison() = std::mem::take(&mut self.mobs);
+            *live_mob_states().lock_unpoison() =
                 std::mem::take(&mut self.live_mob_states);
-            *lk(arrows()) = std::mem::take(&mut self.arrows);
-            *lk(primed()) = std::mem::take(&mut self.primed);
+            *arrows().lock_unpoison() = std::mem::take(&mut self.arrows);
+            *primed().lock_unpoison() = std::mem::take(&mut self.primed);
             *fireworks() =
                 std::mem::take(&mut self.fireworks);
-            *lk(drops()) = std::mem::take(&mut self.drops);
-            *lk(drop_pending()) =
+            *drops().lock_unpoison() = std::mem::take(&mut self.drops);
+            *drop_pending().lock_unpoison() =
                 std::mem::take(&mut self.drop_pending);
-            *lk(xps()) = std::mem::take(&mut self.xps);
-            *wr(entity_dims()) =
+            *xps().lock_unpoison() = std::mem::take(&mut self.xps);
+            *entity_dims().write_unpoison() =
                 std::mem::take(&mut self.entity_dims);
-            *lk(mega_blast_queue()) =
+            *mega_blast_queue().lock_unpoison() =
                 std::mem::take(&mut self.queue);
-            *lk(clients()) = std::mem::take(&mut self.clients);
-            *lk(forceloaded()) =
+            *clients().lock_unpoison() = std::mem::take(&mut self.clients);
+            *forceloaded().lock_unpoison() =
                 std::mem::take(&mut self.forced);
             set_test_region(self.region.0.clone(), self.region.1.clone());
             world_rng::restore(self.rng);
             GR_DO_TILE_DROPS.store(self.tile_drops, Ordering::Relaxed);
             GR_MOB_LOOT.store(self.mob_loot, Ordering::Relaxed);
-            *lk(block_ticks()) = std::mem::replace(
+            *block_ticks().lock_unpoison() = std::mem::replace(
                 &mut self.scheduled,
                 scheduled_ticks::ScheduledTicks::new(),
             );
@@ -14468,9 +14434,9 @@ mod dim_entity_tests {
         set_test_region(HashSet::from([(0, 0)]), HashSet::new());
         let etype = name_to_etype("zombie").unwrap();
         let mob = mob_in(88_001, (8.0, 40.0, 8.0), DimId::Nether, "zombie");
-        lk(mobs()).push(mob);
+        mobs().lock_unpoison().push(mob);
         kill_mob(88_001, etype, 8.0, 40.0, 8.0);
-        let xs = lk(xps());
+        let xs = xps().lock_unpoison();
         // `ExperienceOrb.award` pays 5 XP as the vanilla 3+1+1 threshold split,
         // not one orb.
         assert_eq!(xs.len(), 3, "5 XP pays out as three threshold orbs");
@@ -14495,7 +14461,7 @@ mod dim_entity_tests {
         let _w = DimWorld::take();
         set_test_region(HashSet::from([(0, 0)]), HashSet::new());
         let etype = name_to_etype("cow").unwrap();
-        lk(mobs()).push(mob_in(
+        mobs().lock_unpoison().push(mob_in(
             88_002,
             (8.0, 40.0, 8.0),
             DimId::from_raw(3),
@@ -14503,11 +14469,11 @@ mod dim_entity_tests {
         ));
         mob_env_die(88_002, etype, 8.0, 40.0, 8.0, false);
         // Environmental death: drops but no XP.
-        assert!(lk(xps()).is_empty());
+        assert!(xps().lock_unpoison().is_empty());
         // A cow's vanilla table always rolls 1..=3 beef (its leather pool and
         // the set_count draw can be smaller, the beef pool cannot be empty),
         // so this test stays deterministic across loot streams.
-        let dl = lk(drops());
+        let dl = drops().lock_unpoison();
         assert!(!dl.is_empty(), "mob loot still drops in a custom dimension");
         for d in dl.iter() {
             assert!(
@@ -14527,16 +14493,14 @@ mod dim_entity_tests {
     fn with_entity_loot_table<T>(table: &str, json: &str, f: impl FnOnce() -> T) -> T {
         let key = table.to_string();
         let previous = crate::raw_loot_tables()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(key.clone(), json.to_string());
         crate::CONTENT_REVISION.fetch_add(1, Ordering::Relaxed);
         let out = f();
         crate::CONTENT_REVISION.fetch_add(1, Ordering::Relaxed);
         {
             let mut tables = crate::raw_loot_tables()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             match previous {
                 Some(body) => tables.insert(key, body),
                 None => tables.remove(&key),
@@ -14612,9 +14576,9 @@ mod dim_entity_tests {
         client.eid = 930_806;
         let client = Arc::new(client);
         {
-            let mut inventory = lk(&client.inv);
+            let mut inventory = client.inv.lock_unpoison();
             inventory.insert(
-                held_player_menu_slot(*lk(&client.held)),
+                held_player_menu_slot(*client.held.lock_unpoison()),
                 crate::p1_combat_tests::enchanted_stack(
                     "diamond_sword",
                     &[(enchant_id("minecraft:looting").expect("looting id"), 3)],
@@ -14624,8 +14588,7 @@ mod dim_entity_tests {
         // The attacker facts resolve through the live client registry, exactly as
         // a real command source does.
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(client.clone());
         with_entity_loot_table("minecraft:entities/zombie", body, || {
             let from_player = mob_loot_from_command(
@@ -14660,8 +14623,7 @@ mod dim_entity_tests {
             );
         });
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|registered| registered.eid != client.eid);
     }
 
@@ -14673,13 +14635,13 @@ mod dim_entity_tests {
         let creeper = name_to_etype("creeper").expect("creeper");
         let body = r##"{"pools":[{"rolls":1.0,"entries":[{"type":"minecraft:item","name":"minecraft:gunpowder"}]},{"rolls":1.0,"conditions":[{"condition":"minecraft:entity_properties","entity":"attacker","predicate":{"type":"#minecraft:skeletons"}}],"entries":[{"type":"minecraft:tag","expand":true,"name":"minecraft:creeper_drop_music_discs"}]}]}"##;
         with_entity_loot_table("minecraft:entities/creeper", body, || {
-            lk(mobs()).push(mob_in(
+            mobs().lock_unpoison().push(mob_in(
                 920_001,
                 (8.0, 40.0, 8.0),
                 DimId::Overworld,
                 "skeleton",
             ));
-            lk(mobs()).push(mob_in(
+            mobs().lock_unpoison().push(mob_in(
                 920_002,
                 (8.0, 40.0, 8.0),
                 DimId::Overworld,
@@ -14718,13 +14680,13 @@ mod dim_entity_tests {
             return;
         }
         let creeper = name_to_etype("creeper").expect("creeper");
-        lk(mobs()).push(mob_in(
+        mobs().lock_unpoison().push(mob_in(
             920_101,
             (8.0, 40.0, 8.0),
             DimId::Overworld,
             "skeleton",
         ));
-        lk(mobs()).push(mob_in(
+        mobs().lock_unpoison().push(mob_in(
             920_102,
             (8.0, 40.0, 8.0),
             DimId::Overworld,
@@ -14880,8 +14842,8 @@ mod dim_entity_tests {
         let looting = enchant_id("looting").expect("looting");
         let sword = name_to_item("diamond_sword").expect("diamond_sword");
         let (client, _socket) = crate::effect_tests::client_pair_with_eid(990_001);
-        *lk(&client.held) = 0;
-        lk(&client.inv).insert(
+        *client.held.lock_unpoison() = 0;
+        client.inv.lock_unpoison().insert(
             36,
             (
                 sword,
@@ -14893,13 +14855,13 @@ mod dim_entity_tests {
             ),
         );
         let client = Arc::new(client);
-        lk(&client.effs).push(Eff {
+        client.effs.lock_unpoison().push(Eff {
             id: name_to_effect("luck").expect("luck"),
             amp: 1,
             left: 100,
         });
-        lk(clients()).push(client);
-        lk(mobs()).push(mob_in(
+        clients().lock_unpoison().push(client);
+        mobs().lock_unpoison().push(mob_in(
             990_002,
             (8.0, 40.0, 8.0),
             DimId::Overworld,
@@ -14939,8 +14901,8 @@ mod dim_entity_tests {
         let fire_aspect = enchant_id("fire_aspect").expect("fire_aspect");
         let sword = name_to_item("diamond_sword").expect("diamond_sword");
         let (client, _socket) = crate::effect_tests::client_pair_with_eid(991_001);
-        *lk(&client.held) = 0;
-        lk(&client.inv).insert(
+        *client.held.lock_unpoison() = 0;
+        client.inv.lock_unpoison().insert(
             held_player_menu_slot(0),
             (
                 sword,
@@ -14951,7 +14913,7 @@ mod dim_entity_tests {
                 )],
             ),
         );
-        lk(clients()).push(Arc::new(client));
+        clients().lock_unpoison().push(Arc::new(client));
         let roll = |direct: MobLootDirect, eid: i32, seed: u64| {
             world_rng::seed(seed);
             record_mob_loot_attacker(eid, 991_001, direct);
@@ -14975,8 +14937,7 @@ mod dim_entity_tests {
             );
         }
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|registered| registered.eid != 991_001);
     }
 
@@ -14997,7 +14958,7 @@ mod dim_entity_tests {
         ]}"#;
         with_entity_loot_table("minecraft:entities/zombie", body, || {
             let record_looting_hit = |eid: i32| {
-                lk(mobs()).push(mob_in(
+                mobs().lock_unpoison().push(mob_in(
                     eid,
                     (8.0, 40.0, 8.0),
                     DimId::Overworld,
@@ -15013,7 +14974,7 @@ mod dim_entity_tests {
             };
             record_looting_hit(931_001);
             kill_mob_memory_credit(931_001, zombie, 8.0, 40.0, 8.0);
-            let admin: Vec<i64> = lk(drops()).iter().map(|drop| drop.item).collect();
+            let admin: Vec<i64> = drops().lock_unpoison().iter().map(|drop| drop.item).collect();
             assert!(
                 admin.contains(&diamond),
                 "a recent player hit still earns killed_by_player loot: {admin:?}"
@@ -15022,10 +14983,10 @@ mod dim_entity_tests {
                 !admin.contains(&emerald),
                 "`genericKill` names no ATTACKING_ENTITY, so Looting must not fire: {admin:?}"
             );
-            lk(drops()).clear();
+            drops().lock_unpoison().clear();
             record_looting_hit(931_002);
             kill_mob(931_002, zombie, 8.0, 40.0, 8.0);
-            let combat: Vec<i64> = lk(drops()).iter().map(|drop| drop.item).collect();
+            let combat: Vec<i64> = drops().lock_unpoison().iter().map(|drop| drop.item).collect();
             assert!(
                 combat.contains(&emerald),
                 "the killing-hit lane keeps its Looting credit: {combat:?}"
@@ -15064,7 +15025,7 @@ mod dim_entity_tests {
         let nether_before = count_in_cube_dim(DimId::Nether, at, half, mushroom);
         explode_at_dim(DimId::Nether, at.0 as f64 + 0.5, at.1 as f64, at.2 as f64 + 0.5, 4.0);
         for _ in 0..64 {
-            if lk(mega_blast_queue())
+            if mega_blast_queue().lock_unpoison()
                 .is_empty()
             {
                 break;
@@ -15096,7 +15057,7 @@ mod dim_entity_tests {
         fill_cube_dim(DimId::Nether, at, half, mushroom);
         fill_cube_dim(DimId::Overworld, at, half, mushroom);
         set_test_region(HashSet::from([(0, 0)]), HashSet::new());
-        lk(primed()).push(Primed {
+        primed().lock_unpoison().push(Primed {
             eid: 88_010,
             x: 8.5,
             y: 60.5,
@@ -15107,7 +15068,7 @@ mod dim_entity_tests {
         let ow_before = count_in_cube_dim(DimId::Overworld, at, half, mushroom);
         let nether_before = count_in_cube_dim(DimId::Nether, at, half, mushroom);
         primed_tick();
-        assert!(lk(primed()).is_empty());
+        assert!(primed().lock_unpoison().is_empty());
         assert!(
             count_in_cube_dim(DimId::Nether, at, half, mushroom) < nether_before,
             "the fuse must detonate in the primed entity's own dimension"
@@ -15141,25 +15102,25 @@ mod dim_entity_tests {
             );
         }
         let mob = mob_in(890_001, (6., 200., 0.5), dim, "zombie");
-        lk(mobs()).push(mob.clone());
+        mobs().lock_unpoison().push(mob.clone());
         let (player, _rx) = client_pair();
         let player = Arc::new(player);
-        *lk(&player.pos) = (4., 200., 0.5, 0., 0., true);
-        lk(clients()).push(player.clone());
-        lk(arrows()).push(arrow_at(890_002, 0.5, 200.5, 0.5, 8.));
+        *player.pos.lock_unpoison() = (4., 200., 0.5, 0., 0., true);
+        clients().lock_unpoison().push(player.clone());
+        arrows().lock_unpoison().push(arrow_at(890_002, 0.5, 200.5, 0.5, 8.));
         arrow_tick();
-        assert_eq!(*lk(&mob.hp), 20.);
-        let hp = *lk(&player.hp);
+        assert_eq!(*mob.hp.lock_unpoison(), 20.);
+        let hp = *player.hp.lock_unpoison();
         assert!(hp < 20.);
-        *lk(&player.invulnerable) = 0;
-        *lk(&player.pos) = (7.5, 200., 0.5, 0., 0., true);
+        *player.invulnerable.lock_unpoison() = 0;
+        *player.pos.lock_unpoison() = (7.5, 200., 0.5, 0., 0., true);
         let mut trident = arrow_at(890_003, 0.5, 200.5, 0.5, 8.);
         trident.kind = 1;
         trident.loy = 1;
-        lk(arrows()).push(trident);
+        arrows().lock_unpoison().push(trident);
         arrow_tick();
-        assert_eq!(*lk(&mob.hp), 15.);
-        assert_eq!(*lk(&player.hp), hp);
+        assert_eq!(*mob.hp.lock_unpoison(), 15.);
+        assert_eq!(*player.hp.lock_unpoison(), hp);
         assert!(trident_returning().remove(&890_003));
         trident_seen().remove(&890_003);
     }
@@ -15179,13 +15140,13 @@ mod dim_entity_tests {
                 .or_default()
                 .insert(local_idx(8, 100, 8), stone);
         }
-        lk(arrows()).extend([
+        arrows().lock_unpoison().extend([
             arrow_at(88_020, 8.5, 100.5, 8.5, 0.0),
             arrow_at(88_021, 8.5, 100.5, 8.5, 0.0),
         ]);
         set_entity_dim(88_020, DimId::Nether);
         arrow_tick();
-        let ar = lk(arrows());
+        let ar = arrows().lock_unpoison();
         let nether_arrow = ar.iter().find(|a| a.eid == 88_020).unwrap();
         let ow_arrow = ar.iter().find(|a| a.eid == 88_021).unwrap();
         assert!(nether_arrow.stuck, "a Nether arrow sticks into a Nether block");
@@ -15207,14 +15168,14 @@ mod dim_entity_tests {
         // Nether mob stands in the same spot and takes the hit.
         let om = mob_in(88_030, (9.0, 100.0, 8.5), DimId::Overworld, "zombie");
         let nm = mob_in(88_031, (9.0, 100.0, 8.5), DimId::Nether, "zombie");
-        lk(mobs()).extend([om, nm]);
-        lk(arrows())
+        mobs().lock_unpoison().extend([om, nm]);
+        arrows().lock_unpoison()
             .push(arrow_at(88_022, 8.0, 100.0, 8.5, 2.0));
         set_entity_dim(88_022, DimId::Nether);
         arrow_tick();
-        let ml = lk(mobs());
-        let ow_hp = *lk(&ml.iter().find(|m| m.eid == 88_030).unwrap().hp);
-        let nether_hp = *lk(&ml.iter().find(|m| m.eid == 88_031).unwrap().hp);
+        let ml = mobs().lock_unpoison();
+        let ow_hp = *ml.iter().find(|m| m.eid == 88_030).unwrap().hp.lock_unpoison();
+        let nether_hp = *ml.iter().find(|m| m.eid == 88_031).unwrap().hp.lock_unpoison();
         assert_eq!(ow_hp, 20.0, "a Nether arrow passes through an Overworld mob");
         assert!(nether_hp < 20.0, "a Nether arrow damages a Nether mob");
     }
@@ -15226,11 +15187,11 @@ mod dim_entity_tests {
         let _w = DimWorld::take();
         let om = mob_in(88_040, (9.0, 100.0, 8.5), DimId::Overworld, "zombie");
         let nm = mob_in(88_041, (9.0, 100.0, 8.5), DimId::Nether, "zombie");
-        lk(mobs()).extend([om, nm]);
+        mobs().lock_unpoison().extend([om, nm]);
         firework_explode(DimId::Nether, 9.0, 100.5, 8.5, 2, -1);
-        let ml = lk(mobs());
-        let ow_hp = *lk(&ml.iter().find(|m| m.eid == 88_040).unwrap().hp);
-        let nether_hp = *lk(&ml.iter().find(|m| m.eid == 88_041).unwrap().hp);
+        let ml = mobs().lock_unpoison();
+        let ow_hp = *ml.iter().find(|m| m.eid == 88_040).unwrap().hp.lock_unpoison();
+        let nether_hp = *ml.iter().find(|m| m.eid == 88_041).unwrap().hp.lock_unpoison();
         assert_eq!(ow_hp, 20.0);
         assert!(nether_hp < 20.0, "the burst must hit same-dimension mobs");
         drop(ml);
@@ -15264,20 +15225,20 @@ mod dim_entity_tests {
         // Overworld: only the Nether client takes blast damage.
         let (mut nether_client, _rx1) = client_pair();
         nether_client.eid = 4242;
-        *lk(&nether_client.dim) = DimId::Nether;
-        *lk(&nether_client.pos) =
+        *nether_client.dim.lock_unpoison() = DimId::Nether;
+        *nether_client.pos.lock_unpoison() =
             (9.0, 100.0, 8.5, 0.0, 0.0, true);
         let (mut ow_client, _rx2) = client_pair();
         ow_client.eid = 4343;
-        *lk(&ow_client.pos) =
+        *ow_client.pos.lock_unpoison() =
             (9.0, 100.0, 8.5, 0.0, 0.0, true);
         let nether_client = Arc::new(nether_client);
         let ow_client = Arc::new(ow_client);
-        lk(clients())
+        clients().lock_unpoison()
             .extend([nether_client.clone(), ow_client.clone()]);
         explode_at_dim(DimId::Nether, 9.0, 100.5, 8.5, 4.0);
-        let nether_hp = *lk(&nether_client.hp);
-        let ow_hp = *lk(&ow_client.hp);
+        let nether_hp = *nether_client.hp.lock_unpoison();
+        let ow_hp = *ow_client.hp.lock_unpoison();
         assert!(nether_hp < 20.0, "a Nether blast hurts a Nether player");
         assert_eq!(ow_hp, 20.0, "a Nether blast cannot hurt an Overworld player");
     }
@@ -15332,14 +15293,14 @@ mod explosion_parity_tests {
         let _w = DimWorld::take();
         set_test_region(HashSet::from([(0, 0)]), HashSet::new());
         let survival = crate::effect_tests::client_pair_with_eid(990_311).0;
-        *lk(&survival.gm) = 0;
-        *lk(&survival.pos) = (1.0, 100.0, 0.5, 0.0, 0.0, true);
+        *survival.gm.lock_unpoison() = 0;
+        *survival.pos.lock_unpoison() = (1.0, 100.0, 0.5, 0.0, 0.0, true);
         let spectator = crate::effect_tests::client_pair_with_eid(990_312).0;
-        *lk(&spectator.gm) = 3;
-        *lk(&spectator.pos) = (1.0, 100.0, 0.5, 0.0, 0.0, true);
+        *spectator.gm.lock_unpoison() = 3;
+        *spectator.pos.lock_unpoison() = (1.0, 100.0, 0.5, 0.0, 0.0, true);
         let survival = Arc::new(survival);
         let spectator = Arc::new(spectator);
-        lk(clients()).extend([survival.clone(), spectator.clone()]);
+        clients().lock_unpoison().extend([survival.clone(), spectator.clone()]);
 
         let spec = ExplosionSpec::new(
             DimId::Overworld,
@@ -15362,16 +15323,16 @@ mod explosion_parity_tests {
             "a spectator is missing from hitPlayers, so its packet impulse is Vec3.ZERO"
         );
         assert!(
-            *lk(&survival.hp) < 20.0,
+            *survival.hp.lock_unpoison() < 20.0,
             "the blast hurts the survival player"
         );
         assert_eq!(
-            *lk(&spectator.hp),
+            *spectator.hp.lock_unpoison(),
             20.0,
             "the blast cannot hurt a spectator"
         );
         // Leave the shared client list as the rest of the suite expects it.
-        lk(clients()).retain(|client| ![990_311, 990_312].contains(&client.eid));
+        clients().lock_unpoison().retain(|client| ![990_311, 990_312].contains(&client.eid));
     }
 
     #[cfg(megu_vanilla_data)]
@@ -15455,12 +15416,12 @@ mod dim_entity_pure_tests {
     impl OrbStores {
         fn take() -> Self {
             Self {
-                xps: std::mem::take(&mut *lk(xps())),
+                xps: std::mem::take(&mut *xps().lock_unpoison()),
                 model: std::mem::take(
                     &mut *xp_orb_model(),
                 ),
                 entity_dims: std::mem::take(
-                    &mut *wr(entity_dims()),
+                    &mut *entity_dims().write_unpoison(),
                 ),
             }
         }
@@ -15468,10 +15429,10 @@ mod dim_entity_pure_tests {
 
     impl std::ops::Drop for OrbStores {
         fn drop(&mut self) {
-            *lk(xps()) = std::mem::take(&mut self.xps);
+            *xps().lock_unpoison() = std::mem::take(&mut self.xps);
             *xp_orb_model() =
                 std::mem::take(&mut self.model);
-            *wr(entity_dims()) =
+            *entity_dims().write_unpoison() =
                 std::mem::take(&mut self.entity_dims);
         }
     }
@@ -15490,7 +15451,7 @@ mod dim_entity_pure_tests {
         // Registering the Overworld stores no row — it is already the default.
         set_entity_dim(9_999_002, DimId::Nether);
         set_entity_dim(9_999_002, DimId::Overworld);
-        assert!(rd(entity_dims())
+        assert!(entity_dims().read_unpoison()
             .get(&9_999_002)
             .is_none());
     }
@@ -15506,7 +15467,7 @@ mod dim_entity_pure_tests {
         // The compatibility wrapper keeps landing orbs in the Overworld.
         let eid = xp_spawn(1.0, 60.0, 1.0, 7);
         assert_eq!(entity_dim_of(eid), DimId::Overworld);
-        assert!(rd(entity_dims())
+        assert!(entity_dims().read_unpoison()
             .get(&eid)
             .is_none());
     }
@@ -15517,11 +15478,11 @@ mod dim_entity_pure_tests {
         let _s = OrbStores::take();
         xp_award_dim(DimId::Overworld, 4.0, 60.0, 4.0, 100, None);
         // 100 pays out as 73 + 17 + 7 + 3, not as one entity of 100.
-        let mut values: Vec<i16> = lk(xps()).iter().map(|x| x.val).collect();
+        let mut values: Vec<i16> = xps().lock_unpoison().iter().map(|x| x.val).collect();
         values.sort_unstable();
         assert_eq!(values, vec![3, 7, 17, 73]);
         // The award total is conserved and every unit is one entity.
-        assert_eq!(lk(xps()).iter().map(|x| i64::from(x.val)).sum::<i64>(), 100);
+        assert_eq!(xps().lock_unpoison().iter().map(|x| i64::from(x.val)).sum::<i64>(), 100);
         assert!(xp_orb_model()
             .values()
             .all(|orb| orb.count == 1));
@@ -15531,7 +15492,7 @@ mod dim_entity_pure_tests {
     fn xp_model_tick_merges_only_within_one_dimension() {
         let _guard = world_guard();
         let _s = OrbStores::take();
-        *lk(xps()) = vec![
+        *xps().lock_unpoison() = vec![
             Xp { eid: 1, x: 4.0, y: 60.0, z: 4.0, val: 10, age: 0 },
             // Same value and the same id group (1 and 41 are one residue
             // class), one dimension apart from the first.
@@ -15542,9 +15503,9 @@ mod dim_entity_pure_tests {
             xp_orb_tick(|_| true).is_empty(),
             "coincident orbs in different dimensions must not merge"
         );
-        assert_eq!(lk(xps()).len(), 2);
+        assert_eq!(xps().lock_unpoison().len(), 2);
         // Same dimension: the first scan of the first tick takes the later orb.
-        *lk(xps()) = vec![
+        *xps().lock_unpoison() = vec![
             Xp { eid: 1, x: 4.0, y: 60.0, z: 4.0, val: 10, age: 0 },
             Xp { eid: 41, x: 4.0, y: 60.0, z: 4.0, val: 10, age: 0 },
         ];
@@ -15552,9 +15513,9 @@ mod dim_entity_pure_tests {
             .clear();
         set_entity_dim(41, DimId::Overworld);
         assert_eq!(xp_orb_tick(|_| true), vec![41]);
-        assert_eq!(lk(xps()).len(), 1);
+        assert_eq!(xps().lock_unpoison().len(), 1);
         // Two units of ten points: the row keeps the total, the model the count.
-        assert_eq!(lk(xps())[0].val, 20);
+        assert_eq!(xps().lock_unpoison()[0].val, 20);
         assert_eq!(xp_orb_model().get(&1).map(|orb| orb.count), Some(2));
     }
 }
@@ -15590,13 +15551,13 @@ mod audit1_mace_tests {
         let (mut bystander, mut bystander_rx) = client_pair();
         bystander.eid = 4244;
         bystander.uuid = [44; 16];
-        *lk(&bystander.pos) = (1.0, 66.0, 0.0, 0.0, 0.0, false);
+        *bystander.pos.lock_unpoison() = (1.0, 66.0, 0.0, 0.0, 0.0, false);
         let attacker = Arc::new(attacker);
         let bystander = Arc::new(bystander);
-        lk(clients()).extend([attacker.clone(), bystander.clone()]);
+        clients().lock_unpoison().extend([attacker.clone(), bystander.clone()]);
         let mob = audit_mob(4300, 124, 1.0);
         let armor_stand = audit_mob(4301, 3, -1.0);
-        lk(mobs()).extend([mob.clone(), armor_stand.clone()]);
+        mobs().lock_unpoison().extend([mob.clone(), armor_stand.clone()]);
 
         wind_burst_apply(&attacker, MaceSmash {
             dim: DimId::Overworld,
@@ -15607,16 +15568,16 @@ mod audit1_mace_tests {
             fall: 4.0,
         });
 
-        let vel = *lk(&mob.vel);
+        let vel = *mob.vel.lock_unpoison();
         assert!(vel[0] > 1.0, "mob deltaMovement records the radial impulse: {vel:?}");
         assert!(vel[1] > 0.7, "mob impulse adds the Wind Burst launch on top of the smash pulse: {vel:?}");
-        let pos = *lk(&mob.pos);
+        let pos = *mob.pos.lock_unpoison();
         assert!(pos.0 > 1.0, "mob movement uses the collision sweep instead of a raw teleport: {pos:?}");
         // Vanilla exempts only *marker* armor stands; ours are never markers,
         // so the smash pulse pushes them like any other living entity.
-        let stand_vel = *lk(&armor_stand.vel);
+        let stand_vel = *armor_stand.vel.lock_unpoison();
         assert!(stand_vel[0] < -1.0, "non-marker armor stand takes the smash impulse: {stand_vel:?}");
-        assert!(lk(&armor_stand.pos).0 < -1.0);
+        assert!(armor_stand.pos.lock_unpoison().0 < -1.0);
 
         let packet = read_packet(&mut bystander_rx, Instant::now() + Duration::from_secs(1))
             .expect("nearby player receives a velocity impulse packet");
@@ -15633,8 +15594,8 @@ mod audit1_mace_tests {
         assert_eq!(burst.0, 0x5a);
         assert_ne!(burst.1, packet.1);
 
-        lk(mobs()).retain(|mob| ![4300, 4301].contains(&mob.eid));
-        lk(clients()).retain(|client| ![4242, 4244].contains(&client.eid));
+        mobs().lock_unpoison().retain(|mob| ![4300, 4301].contains(&mob.eid));
+        clients().lock_unpoison().retain(|client| ![4242, 4244].contains(&client.eid));
     }
 
     #[test]
@@ -15684,7 +15645,7 @@ mod audit1_mace_tests {
             ),
             None
         );
-        assert_eq!(*lk(&stand.hp), 20.0);
+        assert_eq!(*stand.hp.lock_unpoison(), 20.0);
         // in_fire ignites for 5s without instant kill.
         assert_eq!(
             apply_mob_damage(
@@ -15696,7 +15657,7 @@ mod audit1_mace_tests {
             ),
             None
         );
-        assert_eq!(*lk(&stand.fire_ticks), 100);
+        assert_eq!(*stand.fire_ticks.lock_unpoison(), 100);
         // Arrow kills in one hit.
         assert_eq!(
             apply_mob_damage(
@@ -15849,7 +15810,7 @@ mod damage_source_tests {
         let _guard = crate::world_guard();
 
         let (client, _receiver) = client_pair();
-        *lk(&client.armor_pts) = 20;
+        *client.armor_pts.lock_unpoison() = 20;
         let client = Arc::new(client);
         assert_eq!(
             damage_source_mitigated(&client, 10.0, &DamageSource::new("drown")),
@@ -15867,15 +15828,15 @@ mod damage_source_tests {
     fn damage_source_magic_absorb_applies_resistance_then_epf_unless_bypassed() {
         let _guard = crate::world_guard();
         let (client, _receiver) = client_pair();
-        *lk(&client.armor_pts) = 20;
+        *client.armor_pts.lock_unpoison() = 20;
         let mut comps = Vec::new();
         comp_set(
             &mut comps,
             COMP_ENCHANTMENTS,
             enchantments_data(&[(27, 4)], true),
         );
-        lk(&client.inv).insert(6, (name_to_item("diamond_chestplate").unwrap(), 1, comps));
-        *lk(&client.effs) = vec![Eff {
+        client.inv.lock_unpoison().insert(6, (name_to_item("diamond_chestplate").unwrap(), 1, comps));
+        *client.effs.lock_unpoison() = vec![Eff {
             id: 10,
             amp: 2,
             left: 20,
@@ -15903,7 +15864,7 @@ mod damage_source_tests {
         // protection EPF still cuts the post-armor amount.
         let void = damage_source_mitigated(&client, 20.0, &DamageSource::new("out_of_world"));
         assert!((void - 20.0 * 0.84).abs() < 1e-4, "out_of_world got {void}");
-        lk(&client.effs).clear();
+        client.effs.lock_unpoison().clear();
     }
 
     #[test]
@@ -16153,17 +16114,17 @@ mod fix_p0_trident_tests {
         TICK_IDX.store(4_242, Ordering::Relaxed);
         let eid = 910_010;
         let a = trident_arrow(eid, 910_011, DimId::Nether, 8.0, 2, Vec::new());
-        lk(arrows()).push(a);
+        arrows().lock_unpoison().push(a);
         trident_returning().insert(eid);
         trident_seen().insert(eid);
-        lk(region()).hot.insert((1, 0));
+        region().lock_unpoison().hot.insert((1, 0));
         arrow_tick();
-        lk(region()).hot.remove(&(1, 0));
+        region().lock_unpoison().hot.remove(&(1, 0));
         assert!(
-            lk(arrows()).iter().all(|a| a.eid != eid),
+            arrows().lock_unpoison().iter().all(|a| a.eid != eid),
             "a trident with no live owner leaves the flight list"
         );
-        let landed = lk(drops())
+        let landed = drops().lock_unpoison()
             .iter()
             .find(|d| d.item == 9999)
             .map(|d| d.eid);
@@ -16176,7 +16137,7 @@ mod fix_p0_trident_tests {
             DimId::Nether,
             "the drop keeps the trident's dimension"
         );
-        lk(drops()).retain(|d| d.item != 9999);
+        drops().lock_unpoison().retain(|d| d.item != 9999);
         clear_entity_dim(eid);
     }
 
@@ -16367,10 +16328,10 @@ mod fix_p0_trident_tests {
         client.eid = 910_020;
         let client = Arc::new(client);
         let set_y = |y: f64| {
-            let mut p = lk(&client.pos);
+            let mut p = client.pos.lock_unpoison();
             p.1 = y;
         };
-        *lk(&client.dim) = DimId::Overworld;
+        *client.dim.lock_unpoison() = DimId::Overworld;
         set_y(-100.0);
         assert!(
             live_env_damage(&client, 4.0, "out_of_world").is_none(),
@@ -16378,20 +16339,20 @@ mod fix_p0_trident_tests {
         );
         set_y(-129.0);
         assert!(live_env_damage(&client, 4.0, "out_of_world").is_some());
-        *lk(&client.dim) = DimId::Nether;
+        *client.dim.lock_unpoison() = DimId::Nether;
         set_y(-63.0);
-        *lk(&client.invulnerable) = 0;
+        *client.invulnerable.lock_unpoison() = 0;
         assert!(
             live_env_damage(&client, 4.0, "out_of_world").is_none(),
             "the Nether floor is -64"
         );
         set_y(-65.0);
-        *lk(&client.invulnerable) = 0;
+        *client.invulnerable.lock_unpoison() = 0;
         assert!(live_env_damage(&client, 4.0, "out_of_world").is_some());
         // A non-void source is untouched by the floor.
-        *lk(&client.dim) = DimId::Overworld;
+        *client.dim.lock_unpoison() = DimId::Overworld;
         set_y(64.0);
-        *lk(&client.invulnerable) = 0;
+        *client.invulnerable.lock_unpoison() = 0;
         assert!(live_env_damage(&client, 1.0, "freeze").is_some());
     }
 
@@ -16441,7 +16402,7 @@ mod fix_p0_trident_tests {
         let (mut me, _sock) = client_pair();
         me.eid = 910_030;
         {
-            let mut p = lk(&me.pos);
+            let mut p = me.pos.lock_unpoison();
             p.0 = 0.5;
             p.1 = 64.0;
             p.2 = 0.5;
@@ -16450,15 +16411,15 @@ mod fix_p0_trident_tests {
             p.5 = false;
         }
         let me = Arc::new(me);
-        *lk(&me.lastp) = (0.5, 64.0, 0.5);
-        lk(clients()).push(me.clone());
+        *me.lastp.lock_unpoison() = (0.5, 64.0, 0.5);
+        clients().lock_unpoison().push(me.clone());
         // Use skeleton (0 natural armor) so the test measures raw 8.0 spin damage
         // without Zombie's 2 natural armor points reducing it to 7.872.
         let mob = Arc::new(spin_mob(910_031, name_to_etype("skeleton").unwrap()));
-        lk(mobs()).push(mob.clone());
+        mobs().lock_unpoison().push(mob.clone());
         riptide_spin().insert(me.eid, TICK_IDX.load(Ordering::Relaxed) + server_ticks(20));
         spin_attack_step();
-        let hp = *lk(&mob.hp);
+        let hp = *mob.hp.lock_unpoison();
         assert!(
             (hp - 12.0).abs() < 1e-3,
             "the spin pays autoSpinAttackDmg 8.0 (hp {hp})"
@@ -16469,9 +16430,9 @@ mod fix_p0_trident_tests {
         );
         // Nothing left to hit: a second pass cannot re-damage.
         spin_attack_step();
-        assert!((*lk(&mob.hp) - hp).abs() < 1e-6);
-        lk(mobs()).clear();
-        lk(clients()).clear();
+        assert!((*mob.hp.lock_unpoison() - hp).abs() < 1e-6);
+        mobs().lock_unpoison().clear();
+        clients().lock_unpoison().clear();
         mob_last_hurt_amount().remove(&910_031);
         mob_effects().remove(&910_031);
         clear_entity_dim(910_031);
@@ -16686,10 +16647,10 @@ mod mod_extension_registry_tests {
         // The declared range is what an instance reads: unset reads the default, a value
         // past either bound clamps to it, exactly as a vanilla `AttributeInstance` does.
         let key = "p:mod-attribute-fixture";
-        lk(attrs()).remove(key);
+        attrs().lock_unpoison().remove(key);
         assert_eq!(attr_of(key, "mymod:spell_power"), 4.0);
         for (stored, expected) in [(250.0, 10.0), (-3.0, 0.0), (7.5, 7.5)] {
-            lk(attrs())
+            attrs().lock_unpoison()
                 .entry(key.to_owned())
                 .or_default()
                 .insert("mymod:spell_power".into(), stored);
@@ -16739,7 +16700,7 @@ mod mod_extension_registry_tests {
         assert_eq!(attr_key_id("mymod:spell_power"), None);
         assert_eq!(attr_key_name(id), None);
         assert_eq!(attr_default("mymod:spell_power"), 0.0);
-        lk(attrs()).remove(key);
+        attrs().lock_unpoison().remove(key);
     }
 
     #[test]
@@ -16914,16 +16875,16 @@ mod player_mechanics_parity_tests {
     use crate::effect_tests::client_pair;
 
     fn hp_of(c: &Client) -> f32 {
-        *c.hp.lock().unwrap_or_else(|e| e.into_inner())
+        *c.hp.lock_unpoison()
     }
 
     fn absorb_of(c: &Client) -> f32 {
-        *c.absorb.lock().unwrap_or_else(|e| e.into_inner())
+        *c.absorb.lock_unpoison()
     }
 
     fn fresh_hurt_window(c: &Client) {
-        *c.invulnerable.lock().unwrap_or_else(|e| e.into_inner()) = 0;
-        *c.last_hurt.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
+        *c.invulnerable.lock_unpoison() = 0;
+        *c.last_hurt.lock_unpoison() = 0.0;
     }
 
     /// `magic`/`indirect_magic` are `#minecraft:bypasses_armor` but not
@@ -16936,15 +16897,15 @@ mod player_mechanics_parity_tests {
         load_datapacks();
         let (client, _receiver) = client_pair();
         let client = Arc::new(client);
-        *lk(&client.hp) = 20.0;
-        *lk(&client.absorb) = 10.0;
-        *lk(&client.armor_pts) = 20;
+        *client.hp.lock_unpoison() = 20.0;
+        *client.absorb.lock_unpoison() = 10.0;
+        *client.armor_pts.lock_unpoison() = 20;
         let out = live_typed_damage(&client, 4.0, "magic").expect("first hit applies");
         assert_eq!(out, 20.0, "absorption absorbs the whole hit");
         assert_eq!(absorb_of(&client), 6.0, "the pool drains before hp");
         assert_eq!(hp_of(&client), 20.0);
         assert_eq!(
-            *lk(&client.walk_acc),
+            *client.walk_acc.lock_unpoison(),
             0.0,
             "magic's DamageType.exhaustion is 0.0"
         );
@@ -16962,8 +16923,8 @@ mod player_mechanics_parity_tests {
     fn void_and_generic_kill_respect_hurt_cooldown() {
         let _guard = crate::world_guard();
         let (client, _receiver) = client_pair();
-        *lk(&client.invulnerable) = 20;
-        *lk(&client.last_hurt) = 4.0;
+        *client.invulnerable.lock_unpoison() = 20;
+        *client.last_hurt.lock_unpoison() = 4.0;
         assert!(!damage_type_bypasses_cooldown("out_of_world"));
         assert!(!damage_type_bypasses_cooldown("generic_kill"));
         assert!(damage_after_invulnerability_typed(&client, 4.0, false).is_none());
@@ -16980,14 +16941,14 @@ mod player_mechanics_parity_tests {
         let (client, _receiver) = client_pair();
         let client = Arc::new(client);
         let totem = name_to_item("totem_of_undying").expect("totem_of_undying");
-        lk(&client.inv).insert(45, (totem, 1, Vec::new()));
-        *lk(&client.hp) = 3.0;
+        client.inv.lock_unpoison().insert(45, (totem, 1, Vec::new()));
+        *client.hp.lock_unpoison() = 3.0;
         let out = live_typed_damage(&client, 10.0, "wither").expect("wither applies");
         assert_eq!(out, 1.0, "the totem keeps the player at 1 hp");
         assert_eq!(hp_of(&client), 1.0);
         assert_eq!(absorb_of(&client), 8.0, "totem grants Absorption I");
         assert!(
-            lk(&client.inv).get(&45).is_none_or(|s| s.1 == 0),
+            client.inv.lock_unpoison().get(&45).is_none_or(|s| s.1 == 0),
             "the totem is consumed"
         );
     }
@@ -17004,32 +16965,32 @@ mod player_mechanics_parity_tests {
         load_datapacks();
         let (client, _receiver) = client_pair();
         let client = Arc::new(client);
-        *lk(&client.hp) = 20.0;
-        *lk(&client.absorb) = 0.5;
-        *lk(&client.walk_acc) = 0.0;
+        *client.hp.lock_unpoison() = 20.0;
+        *client.absorb.lock_unpoison() = 0.5;
+        *client.walk_acc.lock_unpoison() = 0.0;
         // 1.0 mob_attack: 0.5 drains absorption, 0.5 hits hp → +0.1 exhaustion.
         live_typed_damage(&client, 1.0, "mob_attack").expect("mob_attack applies");
         assert!(
-            (*lk(&client.walk_acc) - 0.1).abs() < 1e-6,
+            (*client.walk_acc.lock_unpoison() - 0.1).abs() < 1e-6,
             "walk_acc = {}",
-            *lk(&client.walk_acc)
+            *client.walk_acc.lock_unpoison()
         );
         // Fully absorbed hit pays no exhaustion.
         fresh_hurt_window(&client);
-        *lk(&client.absorb) = 10.0;
+        *client.absorb.lock_unpoison() = 10.0;
         live_typed_damage(&client, 2.0, "mob_attack").expect("absorbed hit applies");
         assert!(
-            (*lk(&client.walk_acc) - 0.1).abs() < 1e-6,
+            (*client.walk_acc.lock_unpoison() - 0.1).abs() < 1e-6,
             "absorption-covered damage pays no exhaustion"
         );
         // Magic family and starve carry exhaustion 0.0 in the 1.21.1 registry.
         for ty in ["magic", "indirect_magic", "wither", "starve"] {
             fresh_hurt_window(&client);
-            *lk(&client.absorb) = 0.0;
-            *lk(&client.hp) = 20.0;
+            *client.absorb.lock_unpoison() = 0.0;
+            *client.hp.lock_unpoison() = 20.0;
             live_typed_damage(&client, 1.0, ty).expect("{ty} applies");
             assert!(
-                (*lk(&client.walk_acc) - 0.1).abs() < 1e-6,
+                (*client.walk_acc.lock_unpoison() - 0.1).abs() < 1e-6,
                 "{ty} must not add exhaustion"
             );
         }
@@ -17072,33 +17033,33 @@ mod player_mechanics_parity_tests {
         let _guard = crate::world_guard();
         let (client, _receiver) = client_pair();
         let client = Arc::new(client);
-        *lk(&client.lastp) = (0.0, 200.0, 0.0);
-        *lk(&client.effs) = Vec::new();
+        *client.lastp.lock_unpoison() = (0.0, 200.0, 0.0);
+        *client.effs.lock_unpoison() = Vec::new();
         // 0.2 blocks of horizontal travel → cm2 = round(0.2 * 100) = 20.
-        *lk(&client.sneaking) = true;
-        *lk(&client.sprinting) = false;
+        *client.sneaking.lock_unpoison() = true;
+        *client.sprinting.lock_unpoison() = false;
         assert_eq!(
             player_movement_exhaustion(&client, (0.2, 200.0, 0.0)),
             0.0,
             "sneaking charges no exhaustion"
         );
-        *lk(&client.sneaking) = false;
+        *client.sneaking.lock_unpoison() = false;
         assert_eq!(
             player_movement_exhaustion(&client, (0.4, 200.0, 0.0)),
             0.0,
             "walking charges no exhaustion"
         );
-        *lk(&client.lastp) = (0.4, 200.0, 0.0);
-        *lk(&client.sprinting) = true;
+        *client.lastp.lock_unpoison() = (0.4, 200.0, 0.0);
+        *client.sprinting.lock_unpoison() = true;
         let sprint = player_movement_exhaustion(&client, (0.6, 200.0, 0.0));
         assert!(
             (sprint - 0.02).abs() < 1e-6,
             "sprint ground arm: 0.1 * 20 * 0.01 = {sprint}"
         );
         // Not on the ground: the sprint arm needs `onGround`.
-        *lk(&client.lastp) = (0.6, 200.0, 0.0);
+        *client.lastp.lock_unpoison() = (0.6, 200.0, 0.0);
         {
-            let mut p = lk(&client.pos);
+            let mut p = client.pos.lock_unpoison();
             p.5 = false;
         }
         assert_eq!(
@@ -17107,11 +17068,11 @@ mod player_mechanics_parity_tests {
             "airborne sprinting charges nothing"
         );
         {
-            let mut p = lk(&client.pos);
+            let mut p = client.pos.lock_unpoison();
             p.5 = true;
         }
-        *lk(&client.sprinting) = false;
-        *lk(&client.lastp) = (0.8, 200.0, 0.0);
+        *client.sprinting.lock_unpoison() = false;
+        *client.lastp.lock_unpoison() = (0.8, 200.0, 0.0);
         assert_eq!(
             player_movement_exhaustion(&client, (0.8, 200.0, 0.0)),
             0.0,
@@ -17137,25 +17098,25 @@ mod player_mechanics_parity_tests {
         // answers instead of the 3-D swim arm.
         lane_blocks.push((0, 64, 0, crate::block_at_dim(DimId::Overworld, 0, 64, 0)));
         crate::set_block_dim(DimId::Overworld, 0, 64, 0, water);
-        *lk(&client.pos) = (0.5, 64.0, 0.5, 0.0, 0.0, true);
-        *lk(&client.lastp) = (0.5, 64.0, 0.5);
-        *lk(&client.effs) = Vec::new();
-        *lk(&client.sprinting) = false;
-        *lk(&client.sneaking) = false;
+        *client.pos.lock_unpoison() = (0.5, 64.0, 0.5, 0.0, 0.0, true);
+        *client.lastp.lock_unpoison() = (0.5, 64.0, 0.5);
+        *client.effs.lock_unpoison() = Vec::new();
+        *client.sprinting.lock_unpoison() = false;
+        *client.sneaking.lock_unpoison() = false;
         let swim = player_movement_exhaustion(&client, (0.7, 64.0, 0.5));
         assert!(
             (swim - 0.002).abs() < 1e-6,
             "isInWater arm: 0.01 * 20 * 0.01 = {swim}"
         );
         // Sprinting while in the water flips `isSwimming`: same 3-D arm.
-        *lk(&client.lastp) = (0.7, 64.0, 0.5);
-        *lk(&client.sprinting) = true;
+        *client.lastp.lock_unpoison() = (0.7, 64.0, 0.5);
+        *client.sprinting.lock_unpoison() = true;
         let sprint_swim = player_movement_exhaustion(&client, (0.9, 64.0, 0.5));
         assert!(
             (sprint_swim - 0.002).abs() < 1e-6,
             "isSwimming arm: 0.01 * 20 * 0.01 = {sprint_swim}"
         );
-        *lk(&client.sprinting) = false;
+        *client.sprinting.lock_unpoison() = false;
         for (x, y, z, st) in lane_blocks.drain(..) {
             crate::set_block_dim(DimId::Overworld, x, y, z, st);
         }
@@ -17175,13 +17136,13 @@ mod player_mechanics_parity_tests {
         let water = reg.state_of("minecraft:water", None);
         let (client, mut receiver) = crate::effect_tests::client_pair_with_eid(997_001);
         let client = Arc::new(client);
-        *lk(&client.pos) = (8.5, 64.0, 8.5, 0.0, 0.0, true);
-        *lk(&client.effs) = Vec::new();
-        *lk(&client.gm) = 0;
-        *lk(&client.sneaking) = false;
-        *lk(&client.fall_fly) = false;
-        *lk(&client.sprinting) = false;
-        lk(clients()).push(client.clone());
+        *client.pos.lock_unpoison() = (8.5, 64.0, 8.5, 0.0, 0.0, true);
+        *client.effs.lock_unpoison() = Vec::new();
+        *client.gm.lock_unpoison() = 0;
+        *client.sneaking.lock_unpoison() = false;
+        *client.fall_fly.lock_unpoison() = false;
+        *client.sprinting.lock_unpoison() = false;
+        clients().lock_unpoison().push(client.clone());
         let prior = crate::block_at_dim(DimId::Overworld, 8, 64, 8);
         crate::set_block_dim(DimId::Overworld, 8, 64, 8, water);
         // Drain every queued frame and keep only the sound packets: unrelated
@@ -17214,7 +17175,7 @@ mod player_mechanics_parity_tests {
             (name, source, px, py, pz, volume, pitch)
         };
         let at = |client: &Arc<Client>, x: f64, y: f64, z: f64| {
-            *lk(&client.pos) = (x, y, z, 0.0, 0.0, true);
+            *client.pos.lock_unpoison() = (x, y, z, 0.0, 0.0, true);
             player_water_splash_tick(client);
         };
 
@@ -17268,7 +17229,7 @@ mod player_mechanics_parity_tests {
         assert!((0.6..=1.4).contains(&pitch));
 
         crate::set_block_dim(DimId::Overworld, 8, 64, 8, prior);
-        lk(clients()).retain(|c| c.eid != 997_001);
+        clients().lock_unpoison().retain(|c| c.eid != 997_001);
         water_touch_states()
             .remove(&997_001);
     }
@@ -17305,12 +17266,12 @@ mod player_mechanics_parity_tests {
         assert_eq!(mod_attribute_clamp("generic.gravity", 5.0), 1.0);
         assert_eq!(mod_attribute_clamp("not-an-attribute", 42.0), 42.0);
         // The clamp rides `attr_of`, the read `/attribute get` reports through.
-        lk(attrs())
+        attrs().lock_unpoison()
             .entry("p:attr-clamp-test".to_owned())
             .or_default()
             .insert("generic.max_health".to_owned(), 9999.0);
         assert_eq!(attr_of("p:attr-clamp-test", "generic.max_health"), 1024.0);
-        lk(attrs()).remove("p:attr-clamp-test");
+        attrs().lock_unpoison().remove("p:attr-clamp-test");
     }
 }
 
@@ -17426,7 +17387,7 @@ mod gp_fix4_item_facts_tests {
         assert!((armor_toughness_of(&pairs) - 12.0).abs() < 1e-6);
         let (client, _rx) = crate::effect_tests::client_pair();
         {
-            let mut client_inv = lk(&client.inv);
+            let mut client_inv = client.inv.lock_unpoison();
             client_inv.insert(5, helm);
             client_inv.insert(6, chest);
             client_inv.insert(7, legs);
@@ -17523,8 +17484,8 @@ mod gp_fix4_item_facts_tests {
         set_flying(false);
         let (client, _rx) = crate::effect_tests::client_pair_with_eid(eid);
         // Well above the world, so no collision shape can force the pose cascade.
-        *lk(&client.pos) = (0.0, 200.0, 0.0, 0.0, 0.0, true);
-        *lk(&client.sneaking) = true;
+        *client.pos.lock_unpoison() = (0.0, 200.0, 0.0, 0.0, 0.0, true);
+        *client.sneaking.lock_unpoison() = true;
         let client = Arc::new(client);
         let height = |targets: &[(DimId, i32, ProjectileBounds)]| {
             targets
@@ -17606,8 +17567,7 @@ mod w41_gameplay_p2_combat_tests {
         set_block(bx, by, bz + 1, dirt);
         set_block(bx, by, bz - 1, obsidian);
         pending_blocks()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .clear();
 
         explode_tnt(
@@ -17626,8 +17586,7 @@ mod w41_gameplay_p2_combat_tests {
         );
         let cell_key = (((bx & 15) << 8) | (((bz + 1) & 15) << 4) | (by & 15)) as u16;
         let queued_dirt = pending_blocks()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(&section_key)
             .and_then(|m| m.get(&cell_key).copied());
 
@@ -17662,7 +17621,7 @@ mod w41_gameplay_p2_combat_tests {
         }
         let eid = 941_001;
         let (cl, _rx) = crate::effect_tests::client_pair_with_eid(eid);
-        *lk(&cl.pos) = (
+        *cl.pos.lock_unpoison() = (
             f64::from(bx) + 0.5,
             f64::from(by),
             f64::from(bz) + 2.5,
@@ -17670,25 +17629,25 @@ mod w41_gameplay_p2_combat_tests {
             0.0,
             true,
         );
-        *lk(&cl.gm) = 0;
-        *lk(&cl.hp) = 20.0;
-        *lk(&cl.held) = 0;
-        lk(&cl.inv).insert(36, (shield_id, 1, Vec::new()));
-        *lk(&cl.blocking) = true;
+        *cl.gm.lock_unpoison() = 0;
+        *cl.hp.lock_unpoison() = 20.0;
+        *cl.held.lock_unpoison() = 0;
+        cl.inv.lock_unpoison().insert(36, (shield_id, 1, Vec::new()));
+        *cl.blocking.lock_unpoison() = true;
         let saved_tick = TICK_IDX.swap(100, Ordering::Relaxed);
         note_item_use_start(&cl);
         TICK_IDX.store(105, Ordering::Relaxed);
         let cl = Arc::new(cl);
-        lk(clients()).push(cl.clone());
+        clients().lock_unpoison().push(cl.clone());
 
         explode_tnt(
             DimId::Overworld,
             [f64::from(bx) + 0.5, f64::from(by), f64::from(bz) + 0.5],
             4.0,
         );
-        let hp_shielded = *lk(&cl.hp);
+        let hp_shielded = *cl.hp.lock_unpoison();
 
-        lk(clients()).retain(|c| c.eid != eid);
+        clients().lock_unpoison().retain(|c| c.eid != eid);
         TICK_IDX.store(saved_tick, Ordering::Relaxed);
         for ((x, y, z), st) in saved {
             set_block(x, y, z, st);
@@ -17703,9 +17662,9 @@ mod w41_gameplay_p2_combat_tests {
         let mob_eid = 941_003;
         let cow_etype = name_to_etype("cow").unwrap_or(21);
         let (viewer, mut rx) = crate::effect_tests::client_pair_with_eid(viewer_eid);
-        lk(&viewer.seen).insert(mob_eid);
+        viewer.seen.lock_unpoison().insert(mob_eid);
         let viewer = Arc::new(viewer);
-        lk(clients()).push(viewer.clone());
+        clients().lock_unpoison().push(viewer.clone());
 
         let mob = Mob {
             dim: DimId::Overworld,
@@ -17750,7 +17709,7 @@ mod w41_gameplay_p2_combat_tests {
         };
         let mut dead = Vec::new();
         let strike = arrow_strike_mob(&arrow, &mob, &mut dead);
-        lk(clients()).retain(|c| c.eid != viewer_eid);
+        clients().lock_unpoison().retain(|c| c.eid != viewer_eid);
 
         assert_eq!(strike, ArrowStrike::Hit);
         let mut saw_motion = false;
@@ -17811,32 +17770,27 @@ mod combat_advancement_trigger_tests {
             return false;
         };
         advancements()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(id.to_string(), advancement);
         let extras = content.advancement_extras.remove(id).unwrap_or_default();
         advancement_extras()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(id.to_string(), extras);
         true
     }
 
     fn uninstall_vanilla_advancement(id: &str) {
         advancements()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(id);
         advancement_extras()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(id);
     }
 
     fn granted(id: &str, pname: &str) -> bool {
         adv_done()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(pname)
             .is_some_and(|done| done.contains(id))
     }
@@ -17853,19 +17807,16 @@ mod combat_advancement_trigger_tests {
         let me = Arc::new(client);
         let pname = me.name.clone();
         adv_done()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&pname);
         adv_prog()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&pname);
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(me.clone());
-        lk(&me.inv).insert(45, (name_to_item("totem_of_undying").unwrap_or(0), 1, Vec::new()));
-        *lk(&me.hp) = 0.0;
+        me.inv.lock_unpoison().insert(45, (name_to_item("totem_of_undying").unwrap_or(0), 1, Vec::new()));
+        *me.hp.lock_unpoison() = 0.0;
         assert!(try_trigger_totem_of_undying(
             &me,
             0.0,
@@ -17876,16 +17827,13 @@ mod combat_advancement_trigger_tests {
             "a popped totem fires used_totem with the totem stack"
         );
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|client| client.eid != 4330);
         adv_done()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&pname);
         adv_prog()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&pname);
         uninstall_vanilla_advancement(id);
     }
@@ -17905,23 +17853,19 @@ mod combat_advancement_trigger_tests {
         let me = Arc::new(client);
         let pname = me.name.clone();
         adv_done()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&pname);
         adv_prog()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&pname);
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(me.clone());
         let zombie = name_to_etype("zombie").expect("the entity registry names zombie");
         let killer = crate::p1_combat_tests::test_mob_etype(7001, zombie);
-        lk(mobs()).push(killer);
+        mobs().lock_unpoison().push(killer);
         player_stats()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&me.uuid);
         let source = DamageSource::new("mob").with_cause(7001);
         note_hurt_advancement_facts(&me, 20.0, 0.0, true, &source);
@@ -17930,27 +17874,22 @@ mod combat_advancement_trigger_tests {
             "dying to a mob fires entity_killed_player, which the adventure root accepts"
         );
         let killed_by = player_stats()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(&me.uuid)
             .map(|stats| stats.get(StatCategory::KilledBy, zombie as i32));
         assert_eq!(killed_by, Some(1), "the killer's registry type counts the kill");
-        lk(mobs()).retain(|mob| mob.eid != 7001);
+        mobs().lock_unpoison().retain(|mob| mob.eid != 7001);
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|client| client.eid != 4331);
         player_stats()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&me.uuid);
         adv_done()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&pname);
         adv_prog()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&pname);
         uninstall_vanilla_advancement(id);
     }

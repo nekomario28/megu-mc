@@ -7,14 +7,12 @@
 fn update_recipe_files() -> Vec<(String, String)> {
     let base = std::path::Path::new(DATAPACK_DIRECTORY);
     let disabled = disabled_datapacks()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .clone();
     let mut sources = datapack_sources(base);
     {
         let order = datapack_order()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         let rank: HashMap<&str, usize> = order
             .iter()
             .enumerate()
@@ -99,8 +97,7 @@ fn update_recipes_body() -> Vec<u8> {
     let revision = CONTENT_REVISION.load(Ordering::Acquire);
     let mut cache = CACHE
         .get_or_init(|| Mutex::new((u64::MAX, Vec::new())))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     if cache.0 != revision {
         cache.1 = encode_update_recipes_wire(&update_recipes_entries());
         cache.0 = revision;
@@ -280,8 +277,7 @@ fn placeable_recipe(id: &str) -> Option<PlaceableRecipe> {
     let revision = CONTENT_REVISION.load(Ordering::Acquire);
     let mut cache = CACHE
         .get_or_init(|| Mutex::new((u64::MAX, HashMap::new())))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     if cache.0 != revision {
         let mut recipes = HashMap::new();
         for (path, body) in update_recipe_files() {
@@ -339,7 +335,7 @@ fn place_recipe_pick_slot(
 fn place_live_recipe(me: &Arc<Client>, place: &PlaceRecipe) {
     let grid_is_3x3 = if place.window_id == 0 {
         false
-    } else if place.window_id == 3 && *me.open_table.lock().unwrap_or_else(|e| e.into_inner()) {
+    } else if place.window_id == 3 && *me.open_table.lock_unpoison() {
         true
     } else {
         return;
@@ -353,8 +349,7 @@ fn place_live_recipe(me: &Arc<Client>, place: &PlaceRecipe) {
     // ghost-placement when the gamerule is on — off means every recipe the
     // server knows may lay out, matching `ServerRecipeBook` semantics.
     let unlocked = recipe_books()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&me.uuid)
         .is_some_and(|book| book.is_unlocked(&place.recipe_id));
     if !eval_limited_crafting_allowed(do_limited_crafting_enabled(), unlocked) {
@@ -369,11 +364,11 @@ fn place_live_recipe(me: &Arc<Client>, place: &PlaceRecipe) {
     let repeats = if place.make_all { 64 } else { 1 };
     let mut placed = false;
     {
-        let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inv = me.inv.lock_unpoison();
         let mut grid = if grid_is_3x3 {
-            me.craft9.lock().unwrap_or_else(|e| e.into_inner())
+            me.craft9.lock_unpoison()
         } else {
-            me.craft.lock().unwrap_or_else(|e| e.into_inner())
+            me.craft.lock_unpoison()
         };
         for _ in 0..repeats {
             // Commit-or-nothing one repeat: try the whole pattern on copies so
@@ -422,11 +417,11 @@ fn place_live_recipe(me: &Arc<Client>, place: &PlaceRecipe) {
     // grid slots and the inventory slots the ingredients came from.
     let (grid, inv) = (
         if grid_is_3x3 {
-            me.craft9.lock().unwrap_or_else(|e| e.into_inner()).clone()
+            me.craft9.lock_unpoison().clone()
         } else {
-            me.craft.lock().unwrap_or_else(|e| e.into_inner()).clone()
+            me.craft.lock_unpoison().clone()
         },
-        me.inv.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+        me.inv.lock_unpoison().clone(),
     );
     let result = if grid_is_3x3 {
         craft3_result(&grid)
@@ -435,7 +430,7 @@ fn place_live_recipe(me: &Arc<Client>, place: &PlaceRecipe) {
     }
     .unwrap_or((0, 0, Vec::new()));
     let wid = place.window_id as u8;
-    let mut sock = me.sock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut sock = me.sock.lock_unpoison();
     // vanilla `ServerPlaceRecipe.recipeClicked`: once the recipe resolves the
     // server confirms it back to the requester as a ghost-recipe overlay on
     // the same window, then the container echoes below resync the slots.

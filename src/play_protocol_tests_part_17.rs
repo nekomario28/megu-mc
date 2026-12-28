@@ -105,7 +105,7 @@ mod audit1_finish_tests {
         let me = Arc::new(me);
         // Creative: the break clears the cell and fans out the update, with none of the
         // survival bookkeeping the drop/durability tests cover.
-        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 1;
+        *me.gm.lock_unpoison() = 1;
         let dim = DimId::Overworld;
         let mut restore = DimRestore::new();
         let (x, y, z) = (31_200, 70, 31_200);
@@ -133,7 +133,7 @@ mod audit1_finish_tests {
         let _guard = world_guard();
         let (me, _peer) = crate::effect_tests::client_pair();
         let me = Arc::new(me);
-        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 1;
+        *me.gm.lock_unpoison() = 1;
         let dim = DimId::Overworld;
         let mut restore = DimRestore::new();
         let (x, y, z) = (31_240, 70, 31_240);
@@ -181,17 +181,17 @@ mod audit1_finish_tests {
 
         let (client, _peer) = crate::effect_tests::client_pair();
         let me = Arc::new(client);
-        *me.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+        *me.pos.lock_unpoison() =
             (sx as f64 + 0.5, sy as f64, sz as f64 + 0.5, 0.0, 0.0, true);
-        *me.lastp.lock().unwrap_or_else(|e| e.into_inner()) =
+        *me.lastp.lock_unpoison() =
             (sx as f64 + 0.5, sy as f64, sz as f64 + 0.5);
         enter_portal(&me, 5864, sx, sy, sz, 0.0, 0.0, 1);
 
         assert_eq!(
-            *me.dim.lock().unwrap_or_else(|e| e.into_inner()),
+            *me.dim.lock_unpoison(),
             DimId::Nether
         );
-        let (x, y, z, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let (x, y, z, ..) = *me.pos.lock_unpoison();
         assert!(
             (x - (ex as f64 + 0.5)).abs() < 1.0e-9
                 && (y - ey as f64).abs() < 1.0e-9
@@ -602,8 +602,7 @@ mod claims_portals_blast_tests {
     fn claim_for(dim: DimId, bx: i32, bz: i32, owner: &str) -> (DimId, i32, i32) {
         let key = claim_chunk_key(dim, bx, bz);
         live_claims()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(
                 key,
                 LiveClaimRecord {
@@ -617,8 +616,7 @@ mod claims_portals_blast_tests {
 
     fn unclaim(key: (DimId, i32, i32)) {
         live_claims()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&key);
     }
 
@@ -1147,13 +1145,13 @@ mod entity_metadata_parity_tests {
             f64::from(GLIDE_CELL.2) + 0.5,
         );
         {
-            let mut pos = client.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pos = client.pos.lock_unpoison();
             pos.0 = x;
             pos.1 = y;
             pos.2 = z;
             pos.5 = false;
         }
-        client.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        client.inv.lock_unpoison().insert(
             6,
             (name_to_item("elytra").expect("elytra item"), 1, Vec::new()),
         );
@@ -1161,7 +1159,7 @@ mod entity_metadata_parity_tests {
     }
 
     fn set_elytra_damage(client: &Client, damage: i64) {
-        let mut inv = client.inv.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inv = client.inv.lock_unpoison();
         let chest = inv.get_mut(&6).expect("the fixture wears an Elytra");
         comp_set_varint(&mut chest.2, COMP_DAMAGE, damage);
     }
@@ -1189,8 +1187,7 @@ mod entity_metadata_parity_tests {
             .expect("levitation is in the effect registry");
         client
             .effs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(Eff {
                 id: levitation,
                 amp: 0,
@@ -1199,8 +1196,7 @@ mod entity_metadata_parity_tests {
         assert!(!can_start_fall_flying(&client), "levitation cannot glide");
         client
             .effs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .clear();
         assert!(
             can_start_fall_flying(&client),
@@ -1287,7 +1283,7 @@ mod block_use_parity_tests {
         let pos = (32_200, 250, 32_200);
 
         // Adventure (`gm == 2`): cannot build, so all three PASS.
-        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 2;
+        *me.gm.lock_unpoison() = 2;
         for name in ["minecraft:comparator", "minecraft:repeater", "minecraft:light"] {
             let state = reg.state_of(name, None);
             set_block_dim(dim, pos.0, pos.1, pos.2, state);
@@ -1299,7 +1295,7 @@ mod block_use_parity_tests {
         }
 
         // Survival (`gm == 0`): `light` PASSes; `comparator` and `repeater` cycle.
-        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        *me.gm.lock_unpoison() = 0;
         let light = reg.state_of("minecraft:light", None);
         set_block_dim(dim, pos.0, pos.1, pos.2, light);
         assert!(
@@ -1314,9 +1310,9 @@ mod block_use_parity_tests {
         // name keeps the shared fixture's own identity out of the op list.
         let (mut op_client, _op_peer) = effect_tests::client_pair_with_eid(970_301);
         op_client.name = "w1c-light-op".into();
-        *op_client.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
-        *op_client.dim.lock().unwrap_or_else(|e| e.into_inner()) = dim;
-        *op_client.pos.lock().unwrap_or_else(|e| e.into_inner()) = (
+        *op_client.gm.lock_unpoison() = 0;
+        *op_client.dim.lock_unpoison() = dim;
+        *op_client.pos.lock_unpoison() = (
             f64::from(pos.0) + 0.5,
             f64::from(pos.1),
             f64::from(pos.2) + 0.5,
@@ -1326,15 +1322,14 @@ mod block_use_parity_tests {
         );
         let op = Arc::new(op_client);
         ops_registry()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .set("w1c-light-op", 4, false);
         assert!(
             !try_use_block_family(&op, dim, pos, light, 0, 1),
             "an operator in survival must still PASS on minecraft:light"
         );
         assert_eq!(block_at_dim(dim, pos.0, pos.1, pos.2), light);
-        *op.gm.lock().unwrap_or_else(|e| e.into_inner()) = 1;
+        *op.gm.lock_unpoison() = 1;
         // The default light level is 15, so the first cycle wraps to 0.
         assert!(try_use_block_family(&op, dim, pos, light, 0, 1));
         let dimmed = block_at_dim(dim, pos.0, pos.1, pos.2);
@@ -1346,8 +1341,7 @@ mod block_use_parity_tests {
             "the level cycles (level + 1) % 16"
         );
         ops_registry()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove("w1c-light-op");
         set_block_dim(dim, pos.0, pos.1, pos.2, light);
 
@@ -1537,7 +1531,7 @@ mod block_use_parity_tests {
         let _guard = world_guard();
         let (client, _peer) = effect_tests::client_pair();
         let me = Arc::new(client);
-        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        *me.gm.lock_unpoison() = 0;
         let reg = breg().unwrap();
         let dim = DimId::Overworld;
         let pos = (32_000, 250, 32_000);
@@ -1545,11 +1539,11 @@ mod block_use_parity_tests {
         for bites in 0..CAKE_MAX_BITES {
             let state = cake_state_with_bites(reg, bites);
             set_block_dim(dim, pos.0, pos.1, pos.2, state);
-            *me.food.lock().unwrap_or_else(|e| e.into_inner()) = 19;
-            *me.sat.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
+            *me.food.lock_unpoison() = 19;
+            *me.sat.lock_unpoison() = 0.0;
             assert!(try_eat_cake(&me, dim, pos, state), "slice {bites} must be eaten");
-            assert_eq!(*me.food.lock().unwrap_or_else(|e| e.into_inner()), 20);
-            let sat = *me.sat.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(*me.food.lock_unpoison(), 20);
+            let sat = *me.sat.lock_unpoison();
             assert!((sat - CAKE_SLICE_SATURATION).abs() < 1e-6, "saturation {sat}");
             let advanced = (bites + 1).to_string();
             assert_eq!(
@@ -1561,14 +1555,14 @@ mod block_use_parity_tests {
         }
         let last = cake_state_with_bites(reg, CAKE_MAX_BITES);
         set_block_dim(dim, pos.0, pos.1, pos.2, last);
-        *me.food.lock().unwrap_or_else(|e| e.into_inner()) = 19;
+        *me.food.lock_unpoison() = 19;
         assert!(try_eat_cake(&me, dim, pos, last), "the last slice is eaten");
         assert_eq!(block_at_dim(dim, pos.0, pos.1, pos.2), 0, "cake leaves air");
         // A full hunger bar refuses the slice and reports the click as unhandled
         // so the caller can fall through, exactly like `InteractionResult.PASS`.
         let again = cake_state_with_bites(reg, 0);
         set_block_dim(dim, pos.0, pos.1, pos.2, again);
-        *me.food.lock().unwrap_or_else(|e| e.into_inner()) = 20;
+        *me.food.lock_unpoison() = 20;
         assert!(!try_eat_cake(&me, dim, pos, again), "full hunger cannot eat");
         assert_eq!(block_at_dim(dim, pos.0, pos.1, pos.2), again);
         set_block_dim(dim, pos.0, pos.1, pos.2, 0);
@@ -1581,23 +1575,23 @@ mod block_use_parity_tests {
         let _guard = world_guard();
         let (client, _peer) = effect_tests::client_pair();
         let me = Arc::new(client);
-        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        *me.gm.lock_unpoison() = 0;
         let reg = breg().unwrap();
         let dim = DimId::Overworld;
         let pos = (32_100, 250, 32_100);
         let state = reg.state_of("minecraft:red_candle_cake", None);
         assert_ne!(state, 0);
         set_block_dim(dim, pos.0, pos.1, pos.2, state);
-        *me.food.lock().unwrap_or_else(|e| e.into_inner()) = 18;
-        *me.sat.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
+        *me.food.lock_unpoison() = 18;
+        *me.sat.lock_unpoison() = 0.0;
         assert!(try_eat_cake(&me, dim, pos, state));
-        assert_eq!(*me.food.lock().unwrap_or_else(|e| e.into_inner()), 20);
+        assert_eq!(*me.food.lock_unpoison(), 20);
         let after = block_at_dim(dim, pos.0, pos.1, pos.2);
         assert_eq!(reg.name_of(after), "minecraft:cake");
         assert_eq!(reg.get_prop(after, "bites").as_deref(), Some("1"));
         let candle = name_to_item("red_candle").expect("red_candle item");
         let dropped = {
-            let mut ds = drops().lock().unwrap_or_else(|e| e.into_inner());
+            let mut ds = drops().lock_unpoison();
             let found = ds.iter().any(|d| {
                 d.item == candle
                     && d.cnt == 1
@@ -1720,11 +1714,10 @@ mod block_use_parity_tests {
         for (x, gm, want_count) in [(32_300, 0u8, 1u8), (32_304, 1u8, 2u8)] {
             let (client, _peer) = effect_tests::client_pair();
             let me = Arc::new(client);
-            *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = gm;
+            *me.gm.lock_unpoison() = gm;
             let dandelion = name_to_item("dandelion").unwrap();
             me.inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .insert(held_player_menu_slot(0), (dandelion, 2, Vec::new()));
             let empty = reg.state_of("minecraft:flower_pot", None);
             set_block_dim(dim, x, 250, 32_300, empty);
@@ -1732,8 +1725,7 @@ mod block_use_parity_tests {
             assert_eq!(reg.name_of(block_at_dim(dim, x, 250, 32_300)), "minecraft:potted_dandelion");
             let left = me
                 .inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&held_player_menu_slot(0))
                 .map_or(0, |stack| stack.1);
             assert_eq!(left, want_count, "gm {gm} keeps {want_count} dandelions");
@@ -1796,7 +1788,7 @@ let reg = breg().unwrap();
         let _guard = world_guard();
         let (client, _peer) = effect_tests::client_pair();
         let me = Arc::new(client);
-        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        *me.gm.lock_unpoison() = 0;
         let reg = breg().unwrap();
         let dim = DimId::Overworld;
         let pos = (32_500, 250, 32_500);
@@ -1806,8 +1798,7 @@ let reg = breg().unwrap();
         set_block_dim(dim, pos.0, pos.1, pos.2, sign);
         let honeycomb = name_to_item("honeycomb").expect("honeycomb item");
         me.inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(held_player_menu_slot(0), (honeycomb, 1, Vec::new()));
         assert!(
             use_sign_item(&me, dim, pos.0, pos.1, pos.2, 0, 1),
@@ -1816,8 +1807,7 @@ let reg = breg().unwrap();
         assert!(sign_meta_at(dim, pos.0, pos.1, pos.2).is_waxed);
         assert!(
             !me.inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .contains_key(&held_player_menu_slot(0)),
             "the only honeycomb is consumed"
         );

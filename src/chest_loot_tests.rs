@@ -1634,8 +1634,7 @@ fn datapack_override_shadows_the_builtin_table_body() {
     let key = "minecraft:chests/buried_treasure";
     let body = r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:diamond"}]}]}"#;
     let previous = crate::raw_loot_tables()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .insert(key.to_string(), body.to_string());
     assert_eq!(
         loot_table_body(key).as_deref(),
@@ -1648,14 +1647,12 @@ fn datapack_override_shadows_the_builtin_table_body() {
     match previous {
         Some(previous) => {
             crate::raw_loot_tables()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .insert(key.to_string(), previous);
         }
         None => {
             crate::raw_loot_tables()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .remove(key);
         }
     }
@@ -1937,16 +1934,14 @@ fn with_block_loot_table<T>(name: &str, json: &str, f: impl FnOnce() -> T) -> T 
     crate::CONTENT_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let key = format!("minecraft:blocks/{name}");
     let previous = crate::raw_loot_tables()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .insert(key.clone(), json.to_string());
     crate::CONTENT_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let out = f();
     crate::CONTENT_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     {
         let mut tables = crate::raw_loot_tables()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         match previous {
             Some(prev) => {
                 tables.insert(key, prev);

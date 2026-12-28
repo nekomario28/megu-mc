@@ -66,13 +66,12 @@ mod live_mod_bridge_magic_tests {
     use super::*;
 
     pub(super) fn reset_magic() {
-        *live_magic_state().lock().unwrap_or_else(|e| e.into_inner()) = LiveMagicState::default();
+        *live_magic_state().lock_unpoison() = LiveMagicState::default();
     }
 
     fn snapshot(uuid: [u8; 16]) -> lmb_magic::MagicSyncState {
         live_magic_state()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .players
             .get(&uuid)
             .expect("registered player")
@@ -124,7 +123,7 @@ mod live_mod_bridge_magic_tests {
         )
         .unwrap();
         {
-            let mut state = live_magic_state().lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = live_magic_state().lock_unpoison();
             state
                 .players
                 .get_mut(&uuid)
@@ -323,8 +322,7 @@ mod live_mod_bridge_magic_tests {
         assert_eq!(live_mod_magic_absorb_damage(uuid, 3.0), 0.0);
         assert_eq!(
             live_magic_state()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .players
                 .get(&uuid)
                 .unwrap()

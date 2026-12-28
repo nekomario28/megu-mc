@@ -77,8 +77,7 @@ mod w3_tests {
         let reg_deadline = Instant::now() + Duration::from_secs(2);
         let me = loop {
             if let Some(found) = clients()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .iter()
                 .find(|c| c.name == name)
                 .cloned()
@@ -241,9 +240,9 @@ mod w3_tests {
         let _guard = world_guard();
         let (client, mut peer) = effect_tests::client_pair();
         let me = Arc::new(client);
-        *me.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+        *me.pos.lock_unpoison() =
             (0.5, 300.0, 0.5, 0.0, 0.0, false);
-        *me.air.lock().unwrap_or_else(|e| e.into_inner()) =
+        *me.air.lock_unpoison() =
             server_ticks(AIR_SUPPLY_GT) as i32;
         let cls = vec![me.clone()];
         apply_runtime_server_config(None, None, None, None, Some(false), None);
@@ -265,13 +264,13 @@ mod w3_tests {
         let (mut client2, _peer2) = effect_tests::client_pair();
         client2.eid = me.eid + 1;
         let me2 = Arc::new(client2);
-        *me2.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+        *me2.pos.lock_unpoison() =
             (0.5, 300.0, 0.5, 0.0, 0.0, false);
-        *me2.air.lock().unwrap_or_else(|e| e.into_inner()) =
+        *me2.air.lock_unpoison() =
             server_ticks(AIR_SUPPLY_GT) as i32;
         let cls2 = vec![me2.clone()];
         flight_kick_tick(&cls2);
-        *me2.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+        *me2.pos.lock_unpoison() =
             (0.5, 299.0, 0.5, 0.0, 0.0, false);
         flight_kick_tick(&cls2);
         assert_eq!(
@@ -352,7 +351,7 @@ mod w3_tests {
             // `/whitelist on|off` semantics: the injected registry's `enabled`
             // is mirrored into the live switch `refresh` re-reads.
             set_whitelist_enforced(admission.whitelist.enabled);
-            *live_admission().lock().unwrap_or_else(|e| e.into_inner()) = Some(admission);
+            *live_admission().lock_unpoison() = Some(admission);
             let (mut cli, server) = w3_login_session(name, [0xabu8; 16]);
             let (pid, body) = read_packet(&mut cli, w3_deadline()).expect("disconnect packet");
             assert_eq!(pid, 0x00, "login must be refused with 0x00 for {name}");
@@ -368,7 +367,7 @@ mod w3_tests {
             drop(cli);
             let _ = server.join();
         }
-        *live_admission().lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *live_admission().lock_unpoison() = None;
         set_whitelist_enforced(false);
     }
 
@@ -381,13 +380,13 @@ mod w3_tests {
         let (mut atk_cli, atk_server, atk) = w3_connect("W3PvpAtk", [0x3au8; 16]);
         let (vic_cli, vic_server, vic) = w3_connect("W3PvpVic", [0x3bu8; 16]);
         vic.spawn_invulnerable.store(0, Ordering::Relaxed);
-        let hp0 = *vic.hp.lock().unwrap_or_else(|e| e.into_inner());
+        let hp0 = *vic.hp.lock_unpoison();
         // Victim stands one block east of the attacker, who faces east.
         {
-            let (px, py, pz, ..) = *atk.pos.lock().unwrap_or_else(|e| e.into_inner());
-            *vic.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+            let (px, py, pz, ..) = *atk.pos.lock_unpoison();
+            *vic.pos.lock_unpoison() =
                 (px + 1.0, py, pz, 0.0, 0.0, true);
-            let mut ap = atk.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let mut ap = atk.pos.lock_unpoison();
             ap.3 = -90.0;
         }
         let mut attack = Vec::new();
@@ -399,12 +398,12 @@ mod w3_tests {
         send_packet(&mut atk_cli, 0x16, attack.clone()).unwrap();
         std::thread::sleep(Duration::from_millis(400));
         assert_eq!(
-            *vic.last_hurt.lock().unwrap_or_else(|e| e.into_inner()),
+            *vic.last_hurt.lock_unpoison(),
             0.0,
             "pvp=false must cancel the hit before any damage is recorded"
         );
         assert_eq!(
-            *vic.invulnerable.lock().unwrap_or_else(|e| e.into_inner()),
+            *vic.invulnerable.lock_unpoison(),
             0,
             "a cancelled hit must not open the victim's hurt window"
         );
@@ -412,12 +411,12 @@ mod w3_tests {
         apply_runtime_server_config(None, None, None, Some(true), None, None);
         send_packet(&mut atk_cli, 0x16, attack).unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
-        while *vic.last_hurt.lock().unwrap_or_else(|e| e.into_inner()) == 0.0 {
+        while *vic.last_hurt.lock_unpoison() == 0.0 {
             assert!(Instant::now() < deadline, "pvp=true hit never landed");
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(
-            *vic.hp.lock().unwrap_or_else(|e| e.into_inner()) < hp0,
+            *vic.hp.lock_unpoison() < hp0,
             "pvp=true must let the melee reach the victim's health"
         );
         apply_runtime_server_config(None, None, None, None, None, None);
@@ -448,13 +447,12 @@ mod w3_tests {
             DimId::Overworld,
         );
         mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(cow.clone());
-        let cow_hp = *cow.hp.lock().unwrap_or_else(|e| e.into_inner());
+        let cow_hp = *cow.hp.lock_unpoison();
         play_c2s_use_entity_attack(&me, cow.eid, 0);
         assert!(
-            *cow.hp.lock().unwrap_or_else(|e| e.into_inner()) < cow_hp,
+            *cow.hp.lock_unpoison() < cow_hp,
             "player-vs-mob damage ignores the pvp switch"
         );
 
@@ -462,7 +460,7 @@ mod w3_tests {
         // never asks about pvp either.
         let (victim, _sock) = effect_tests::client_pair();
         let victim = Arc::new(victim);
-        let hp = *victim.hp.lock().unwrap_or_else(|e| e.into_inner());
+        let hp = *victim.hp.lock_unpoison();
         assert!(
             live_mob_damage_player_typed(
                 &victim,
@@ -474,13 +472,12 @@ mod w3_tests {
             "a mob hit on a player still lands while pvp is off"
         );
         assert!(
-            *victim.hp.lock().unwrap_or_else(|e| e.into_inner()) < hp,
+            *victim.hp.lock_unpoison() < hp,
             "mob-vs-player damage ignores the pvp switch"
         );
 
         mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|m| m.eid != cow.eid);
         apply_runtime_server_config(None, None, None, None, None, None);
     }
@@ -583,7 +580,7 @@ mod w3_tests {
     fn w3_vehicle_move_0x1e_and_dismount_0x26_and_stats_0x09_live() {
         let _guard = world_guard();
         let (mut cli, server, me) = w3_connect("W3Rider", [0x77u8; 16]);
-        let (px, py, pz, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let (px, py, pz, ..) = *me.pos.lock_unpoison();
         let boat_eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
         let boat = Arc::new(Mob {
             dim: DimId::Overworld,
@@ -601,8 +598,8 @@ mod w3_tests {
             air: Mutex::new(300),
             vel: Mutex::new([0.0; 3]),
         });
-        mobs().lock().unwrap_or_else(|e| e.into_inner()).push(boat.clone());
-        me.seen.lock().unwrap_or_else(|e| e.into_inner()).insert(boat_eid);
+        mobs().lock_unpoison().push(boat.clone());
+        me.seen.lock_unpoison().insert(boat_eid);
 
         // 0x16 interact -> mounted, 0x5f broadcast reaches the tracker.
         let mut interact = Vec::new();
@@ -630,11 +627,11 @@ mod w3_tests {
         mv.extend_from_slice(&0f32.to_be_bytes());
         send_packet(&mut cli, 0x1e, mv).unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
-        while boat.pos.lock().unwrap_or_else(|e| e.into_inner()).0 <= px + 1.0 + 1.0e-9 {
+        while boat.pos.lock_unpoison().0 <= px + 1.0 + 1.0e-9 {
             assert!(Instant::now() < deadline, "boat never moved");
             std::thread::sleep(Duration::from_millis(2));
         }
-        let seat = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let seat = *me.pos.lock_unpoison();
         assert!(
             (seat.0 - (px + 1.05)).abs() < 1.0e-6,
             "rider must be re-seated onto the moved vehicle, got {seat:?}"
@@ -666,7 +663,7 @@ mod w3_tests {
         let stats = decode_award_stats(&mut rest).expect("valid award stats");
         assert_eq!(stats.get(StatCategory::Mined, 1), 7);
 
-        mobs().lock().unwrap_or_else(|e| e.into_inner()).retain(|m| m.eid != boat_eid);
+        mobs().lock_unpoison().retain(|m| m.eid != boat_eid);
         drop(cli);
         let _ = server.join();
     }
@@ -785,7 +782,7 @@ mod w3_tests {
     fn bughunt_net_look_packet_0x1c_rejects_non_finite_angles() {
         let _guard = world_guard();
         let (mut cli, server, me) = w3_connect("BugHuntLook", [0x66u8; 16]);
-        *me.pos.lock().unwrap_or_else(|e| e.into_inner()) = (0.5, 71.0, 0.5, 10.0, 20.0, true);
+        *me.pos.lock_unpoison() = (0.5, 71.0, 0.5, 10.0, 20.0, true);
         let look = |yaw: f32, pitch: f32| {
             let mut b = Vec::new();
             b.extend_from_slice(&yaw.to_be_bytes());
@@ -802,14 +799,14 @@ mod w3_tests {
         ] {
             send_packet(&mut cli, 0x1c, look(yaw, pitch)).unwrap();
             std::thread::sleep(Duration::from_millis(80));
-            let p = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let p = *me.pos.lock_unpoison();
             assert_eq!((p.3, p.4), (10.0, 20.0), "non-finite look {yaw}/{pitch} applied");
         }
         // A finite look still lands, proving the packet path executed.
         send_packet(&mut cli, 0x1c, look(90.0, -15.0)).unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            let p = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let p = *me.pos.lock_unpoison();
             if p.3 == 90.0 && p.4 == -15.0 {
                 break;
             }
@@ -865,8 +862,7 @@ mod w3_tests {
         }
         assert!(
             clients()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .iter()
                 .any(|c| c.eid == me.eid),
             "rejoined client is back on the online list"
@@ -1015,8 +1011,7 @@ mod fix_tame_rejoin_tests {
         let reg_deadline = Instant::now() + Duration::from_secs(2);
         let me = loop {
             if let Some(found) = clients()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .iter()
                 .find(|c| c.name == name)
                 .cloned()
@@ -1042,8 +1037,7 @@ mod fix_tame_rejoin_tests {
     #[cfg(megu_vanilla_data)]
     fn fx_save(uuid: [u8; 16], position: DimPosRot) {
         saved_players()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(
                 uuid,
                 PlayerSave {
@@ -1084,16 +1078,15 @@ mod fix_tame_rejoin_tests {
             air: Mutex::new(300),
             vel: Mutex::new([0.0; 3]),
         });
-        mobs().lock().unwrap_or_else(|e| e.into_inner()).push(mob.clone());
+        mobs().lock_unpoison().push(mob.clone());
         live_mob_states()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(eid, LiveMobState::new(etype));
         mob
     }
 
     fn fx_pet(eid: i32) -> Option<(Option<[u8; 16]>, bool, f32, u8)> {
-        let states = live_mob_states().lock().unwrap_or_else(|e| e.into_inner());
+        let states = live_mob_states().lock_unpoison();
         match &states.get(&eid)?.behavior {
             Some(MobBehaviorState::Wolf(pet) | MobBehaviorState::Cat(pet)) => {
                 Some((pet.owner, pet.sitting, pet.hp, pet.collar_color))
@@ -1125,8 +1118,7 @@ mod fix_tame_rejoin_tests {
         drop(cli);
         let _ = server.join();
         saved_players()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&uuid);
     }
 
@@ -1212,22 +1204,19 @@ let (mut owner, _os) = effect_tests::client_pair();
         let wolf = fx_spawn_mob(122, (10.0, 70.0, 10.0));
         for c in [&owner, &stranger] {
             c.seen
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .insert(wolf.eid);
         }
         // A fed bone is eaten every try, tame or not (survival consumption).
         owner
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(36, (961, 8, Vec::new()));
         live_mob_interact(&owner, wolf.eid, 36);
         assert_eq!(
             owner
                 .inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&36)
                 .map(|stack| stack.1),
             Some(7),
@@ -1243,15 +1232,13 @@ let (mut owner, _os) = effect_tests::client_pair();
             }
             if owner
                 .inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&36)
                 .is_none()
             {
                 owner
                     .inv
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .insert(36, (961, 8, Vec::new()));
             }
             live_mob_interact(&owner, wolf.eid, 36);
@@ -1262,14 +1249,13 @@ let (mut owner, _os) = effect_tests::client_pair();
         assert_eq!(pet_owner, Some(owner.uuid));
         assert!(sitting, "a freshly tamed wolf sits");
         assert_eq!(hp, 40.0, "a tamed wolf's max health is 40");
-        assert_eq!(*wolf.hp.lock().unwrap_or_else(|e| e.into_inner()), 40.0);
+        assert_eq!(*wolf.hp.lock_unpoison(), 40.0);
         assert_eq!(collar, 14);
 
         // Strangers cannot sit or dye someone else's pet.
         stranger
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(36, (955, 1, Vec::new()));
         assert!(!pet_collar_or_parrot_interact(&stranger, wolf.eid, 36));
         assert!(!live_mob_interact(&stranger, wolf.eid, 36));
@@ -1279,8 +1265,7 @@ let (mut owner, _os) = effect_tests::client_pair();
         // Owner empty hand toggles sitting.
         owner
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&36);
         assert!(live_mob_interact(&owner, wolf.eid, 36));
         assert_eq!(fx_pet(wolf.eid).map(|p| p.1), Some(false));
@@ -1290,28 +1275,24 @@ let (mut owner, _os) = effect_tests::client_pair();
         // Owner dye colors the collar and consumes one dye in survival.
         owner
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(36, (955, 1, Vec::new()));
         assert!(pet_collar_or_parrot_interact(&owner, wolf.eid, 36));
         assert_eq!(fx_pet(wolf.eid).map(|p| p.3), Some(11));
         assert!(
             owner
                 .inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&36)
                 .is_none(),
             "the dye used on the collar is consumed"
         );
 
         mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|m| m.eid != wolf.eid);
         live_mob_states()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&wolf.eid);
     }
 
@@ -1326,21 +1307,18 @@ let (mut owner, _os) = effect_tests::client_pair();
         let parrot = fx_spawn_mob(75, (10.0, 70.0, 10.0));
         for c in [&owner, &stranger] {
             c.seen
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .insert(parrot.eid);
         }
         owner
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(36, (853, 8, Vec::new()));
         assert!(pet_collar_or_parrot_interact(&owner, parrot.eid, 36));
         assert_eq!(
             owner
                 .inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&36)
                 .map(|stack| stack.1),
             Some(7),
@@ -1348,8 +1326,7 @@ let (mut owner, _os) = effect_tests::client_pair();
         );
         let parrot_pet = |eid: i32| -> Option<(Option<[u8; 16]>, bool)> {
             live_mob_states()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&eid)
                 .and_then(|state| match &state.behavior {
                     Some(MobBehaviorState::Parrot(pet)) => Some((pet.owner, pet.sitting)),
@@ -1366,15 +1343,13 @@ let (mut owner, _os) = effect_tests::client_pair();
             }
             if owner
                 .inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&36)
                 .is_none()
             {
                 owner
                     .inv
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .insert(36, (853, 8, Vec::new()));
             }
             pet_collar_or_parrot_interact(&owner, parrot.eid, 36);
@@ -1435,12 +1410,10 @@ let (mut owner, _os) = effect_tests::client_pair();
     /// Drop every per-entity record these tests create for `eid`.
     fn fx_forget_mob(eid: i32) {
         mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|m| m.eid != eid);
         live_mob_states()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&eid);
         mob_effects()
             .remove(&eid);
@@ -1476,13 +1449,11 @@ let (mut owner, _os) = effect_tests::client_pair();
             let parrot = fx_spawn_mob(75, (10.0, 70.0, 10.0));
             owner
                 .seen
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .insert(parrot.eid);
             owner
                 .inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .insert(36, (item, 4, Vec::new()));
             assert!(
                 pet_collar_or_parrot_interact(&owner, parrot.eid, 36),
@@ -1491,8 +1462,7 @@ let (mut owner, _os) = effect_tests::client_pair();
             assert_eq!(
                 owner
                     .inv
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .get(&36)
                     .map(|stack| stack.1),
                 Some(3),
@@ -1513,20 +1483,17 @@ let (mut owner, _os) = effect_tests::client_pair();
         let parrot = fx_spawn_mob(75, (10.0, 70.0, 10.0));
         owner
             .seen
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(parrot.eid);
         let cookie = name_to_item("cookie").expect("cookie item id");
         owner
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(36, (cookie, 3, Vec::new()));
         assert!(pet_collar_or_parrot_interact(&owner, parrot.eid, 36));
         assert!(
             mobs()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .iter()
                 .all(|m| m.eid != parrot.eid),
             "a cookie kills the parrot"
@@ -1534,8 +1501,7 @@ let (mut owner, _os) = effect_tests::client_pair();
         assert_eq!(
             owner
                 .inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&36)
                 .map(|stack| stack.1),
             Some(2),
@@ -1562,14 +1528,13 @@ let (mut owner, _os) = effect_tests::client_pair();
         owner.uuid = [0x63u8; 16];
         let owner = Arc::new(owner);
         let wolf = fx_spawn_mob(122, (10.0, 70.0, 10.0));
-        *wolf.hp.lock().unwrap_or_else(|e| e.into_inner()) = 40.0;
+        *wolf.hp.lock_unpoison() = 40.0;
         owner
             .seen
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(wolf.eid);
         {
-            let mut states = live_mob_states().lock().unwrap_or_else(|e| e.into_inner());
+            let mut states = live_mob_states().lock_unpoison();
             let state = states
                 .entry(wolf.eid)
                 .or_insert_with(|| LiveMobState::new(122));
@@ -1580,8 +1545,7 @@ let (mut owner, _os) = effect_tests::client_pair();
         let armor = name_to_item("wolf_armor").expect("wolf_armor item id");
         owner
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(36, (armor, 1, Vec::new()));
         assert!(
             pet_collar_or_parrot_interact(&owner, wolf.eid, 36),
@@ -1590,8 +1554,7 @@ let (mut owner, _os) = effect_tests::client_pair();
         assert!(
             owner
                 .inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&36)
                 .is_none(),
             "the armor stack is consumed into the body slot"
@@ -1605,7 +1568,7 @@ let (mut owner, _os) = effect_tests::client_pair();
         // A live melee hit: the armor absorbs it and the wolf keeps its health.
         play_c2s_use_entity_attack(&owner, wolf.eid, 0);
         assert_eq!(
-            *wolf.hp.lock().unwrap_or_else(|e| e.into_inner()),
+            *wolf.hp.lock_unpoison(),
             40.0,
             "the body armor eats the melee hit"
         );
@@ -1635,7 +1598,7 @@ let (mut owner, _os) = effect_tests::client_pair();
 
         // One point short of breaking: the next landed hit spends the stack and
         // clears the body slot.
-        *wolf.last_hurt_tick.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *wolf.last_hurt_tick.lock_unpoison() = None;
         mob_last_hurt_amount()
             .remove(&wolf.eid);
         {
@@ -1655,7 +1618,7 @@ let (mut owner, _os) = effect_tests::client_pair();
             "the hit that breaks the armor empties the body slot"
         );
         assert_eq!(
-            *wolf.hp.lock().unwrap_or_else(|e| e.into_inner()),
+            *wolf.hp.lock_unpoison(),
             40.0,
             "the wolf still takes no health damage"
         );
@@ -1671,7 +1634,7 @@ let (mut owner, _os) = effect_tests::client_pair();
         let _guard = world_guard();
         let reg = crate::block_registry::breg().unwrap();
         let enderman = fx_spawn_mob(33, (10.0, 70.0, 10.0));
-        *enderman.hp.lock().unwrap_or_else(|e| e.into_inner()) = 40.0;
+        *enderman.hp.lock_unpoison() = 40.0;
         set_block_dim(
             DimId::Overworld,
             10,
@@ -1680,7 +1643,7 @@ let (mut owner, _os) = effect_tests::client_pair();
             reg.state_of("minecraft:water", None),
         );
         living_water_sensitivity_tick();
-        let wet = *enderman.hp.lock().unwrap_or_else(|e| e.into_inner());
+        let wet = *enderman.hp.lock_unpoison();
         assert!(
             (40.0 - wet - 1.0).abs() < 1e-6,
             "water deals the vanilla 1.0 drown tick (hp {wet})"
@@ -1688,16 +1651,16 @@ let (mut owner, _os) = effect_tests::client_pair();
         // The same hurt window refuses the repeated 1.0 tick.
         living_water_sensitivity_tick();
         assert_eq!(
-            *enderman.hp.lock().unwrap_or_else(|e| e.into_inner()),
+            *enderman.hp.lock_unpoison(),
             wet,
             "the ten-tick hurt window throttles the drown tick"
         );
         // Dry again: no hazard at all.
         set_block_dim(DimId::Overworld, 10, 70, 10, 0);
-        *enderman.last_hurt_tick.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *enderman.last_hurt_tick.lock_unpoison() = None;
         living_water_sensitivity_tick();
         assert_eq!(
-            *enderman.hp.lock().unwrap_or_else(|e| e.into_inner()),
+            *enderman.hp.lock_unpoison(),
             wet,
             "a dry enderman takes no water damage"
         );
@@ -1713,21 +1676,21 @@ let (mut owner, _os) = effect_tests::client_pair();
         crate::test_support::require_vanilla_data();
         let _guard = world_guard();
         let cow = fx_spawn_mob(22, (10.5, 70.0, 10.5));
-        *cow.hp.lock().unwrap_or_else(|e| e.into_inner()) = 10.0;
+        *cow.hp.lock_unpoison() = 10.0;
         // Inside the 2.4-block burst reach of a `WindCharge` (power 1.2 * 2).
         let wither = fx_spawn_mob(119, (11.5, 70.0, 11.5));
         let charge = fx_spawn_mob(117, (10.5, 70.5, 10.5));
         wind_charge_projectile_step();
         assert!(
-            *cow.hp.lock().unwrap_or_else(|e| e.into_inner()) < 10.0,
+            *cow.hp.lock_unpoison() < 10.0,
             "the charge pays its direct hit on the cow"
         );
         assert_eq!(
-            *charge.hp.lock().unwrap_or_else(|e| e.into_inner()),
+            *charge.hp.lock_unpoison(),
             0.0,
             "the charge bursts on the first entity it meets"
         );
-        let wither_pos = *wither.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let wither_pos = *wither.pos.lock_unpoison();
         assert_eq!(
             (wither_pos.0, wither_pos.1, wither_pos.2),
             (11.5, 70.0, 11.5),

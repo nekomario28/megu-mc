@@ -9,11 +9,11 @@
 /// reports a zero remaining time instead of a stale countdown.
 fn send_initialize_border(me: &Arc<Client>) {
     let now = border_now_ms();
-    let mut state = *world_border().lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = *world_border().lock_unpoison();
     state.finish_lerp(now);
     let (id, body) = encode_initialize_border_packet(&state, now);
     let _ = send_packet(
-        &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+        &mut me.sock.lock_unpoison(),
         id,
         body,
     );
@@ -45,58 +45,57 @@ fn switch_client_dimension_with_data_kept(
     player_dismount(me, false);
     wake_if_sleeping(me);
     close_live_menu(me, true, true);
-    let had_furnace = me.open_furnace.lock().unwrap_or_else(|e| e.into_inner()).take().is_some();
+    let had_furnace = me.open_furnace.lock_unpoison().take().is_some();
     if had_furnace {
-        let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x12, vec![2]);
+        let _ = send_packet(&mut me.sock.lock_unpoison(), 0x12, vec![2]);
     }
     // Retire everything the old world was tracking before the client drops its chunks.
-    let mut seen = me.seen.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seen = me.seen.lock_unpoison();
     // Serialize the transition with the connection thread's chunk pump.
-    let mut ack = me.chunk_ack.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ack = me.chunk_ack.lock_unpoison();
     if !seen.is_empty() {
         let removed: Vec<_> = seen.drain().collect();
         let _ = send_packet(
-            &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+            &mut me.sock.lock_unpoison(),
             0x42,
             remove_entities_payload(&removed),
         );
     }
     // A vanilla 1.21.1 client constructs a fresh `ClientLevel` on every `0x47`
     // Respawn even within the same dimension, so always clear cached chunks.
-    me.chunks.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    me.gen_sources.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    me.chunk_warm.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    me.chunks.lock_unpoison().clear();
+    me.gen_sources.lock_unpoison().clear();
+    me.chunk_warm.lock_unpoison().clear();
     let teleport_id = {
-        let mut teleport = me.teleport.lock().unwrap_or_else(|e| e.into_inner());
+        let mut teleport = me.teleport.lock_unpoison();
         let id = teleport.begin();
         ac_expect_teleport(me.eid);
         ac_note_tx_grant(me.eid, i64::from(id), megu_core::anticheat_v2::TxKind::Teleport);
         // Spawn eligibility reads this pair in the same lock order.
-        let mut dim = me.dim.lock().unwrap_or_else(|e| e.into_inner());
-        let mut p = me.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let mut dim = me.dim.lock_unpoison();
+        let mut p = me.pos.lock_unpoison();
         *dim = new_dim;
         *p = (target.0, target.1, target.2, target.3, target.4, true);
         id
     };
     drop(seen);
-    *me.in_portal.lock().unwrap_or_else(|e| e.into_inner()) = false;
-    *me.fall_from.lock().unwrap_or_else(|e| e.into_inner()) = target.1;
+    *me.in_portal.lock_unpoison() = false;
+    *me.fall_from.lock_unpoison() = target.1;
     *ack = ChunkFeedback::new(VANILLA_SEED_CHUNKS_PER_TICK);
     connection_limits::set_chunk_feedback_window(&mut ack, window_batch(view));
-    let gm = *me.gm.lock().unwrap_or_else(|e| e.into_inner());
+    let gm = *me.gm.lock_unpoison();
     let mut rp = spawn_info_dim(new_dim, gm);
     rp.push(data_kept);
     let abilities = sync_player_flying(me.eid, gm, None);
     let active_effs: Vec<(i32, i32, i32)> = me
         .effs
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .iter()
         .filter(|e| e.left > 0)
         .map(|e| (e.id, e.amp, e.left))
         .collect();
     {
-        let mut sock = me.sock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sock = me.sock.lock_unpoison();
         let _ = send_packet(&mut sock, 0x47, rp);
         let _ = send_packet(&mut sock, 0x38, abilities);
         let mut ge = vec![13u8]; // START_WAITING_CHUNKS
@@ -104,7 +103,7 @@ fn switch_client_dimension_with_data_kept(
         let _ = send_packet(&mut sock, 0x22, ge);
         // Publish the position before any destination chunks. A client can
         // confirm this teleport before moving in the newly streamed world.
-        let mut teleport = me.teleport.lock().unwrap_or_else(|e| e.into_inner());
+        let mut teleport = me.teleport.lock_unpoison();
         if teleport.preparing(teleport_id) {
             send_prepared_teleport(&mut sock, &mut teleport, target, teleport_id);
         }
@@ -178,7 +177,7 @@ fn send_seamless_portal_packet(me: &Client, packet: &SeamlessPortalPacket) {
     write_str(&mut body, SEAMLESS_PORTAL_CHANNEL);
     body.extend_from_slice(&encode_seamless_portal_packet(packet));
     let _ = send_packet(
-        &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+        &mut me.sock.lock_unpoison(),
         LIVE_MOD_S2C_CUSTOM_PAYLOAD_ID,
         body,
     );
@@ -560,8 +559,8 @@ fn seamless_portal_proximity_tick() {
         }
         // Position and dimension are read before the session map is touched, so
         // the per-client locks always precede the map in the lock order.
-        let dim = *client.dim.lock().unwrap_or_else(|e| e.into_inner());
-        let (px, py, pz, yaw, pitch, _) = *client.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let dim = *client.dim.lock_unpoison();
+        let (px, py, pz, yaw, pitch, _) = *client.pos.lock_unpoison();
         let frame = portal_proximity_nearest_frame(
             dim,
             (px.floor() as i32, py.floor() as i32, pz.floor() as i32),
@@ -777,7 +776,7 @@ fn aeronautics_portal_links_wire_bytes() -> Vec<u8> {
 fn send_aeronautics_portal_link_table(me: &Client) {
     let body = subworld_sync_custom_payload(&aeronautics_portal_links_wire_bytes());
     let _ = send_packet(
-        &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+        &mut me.sock.lock_unpoison(),
         LIVE_MOD_S2C_CUSTOM_PAYLOAD_ID,
         body,
     );
@@ -831,8 +830,7 @@ fn register_aeronautics_portal_gate_pair(
     }
     {
         let mut endpoints = aeronautics_portal_endpoint_gates()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         aeronautics_portal_remember_endpoint(&mut endpoints, source_dim, source_frame, gate_id);
         aeronautics_portal_remember_endpoint(&mut endpoints, target_dim, target_frame, gate_id);
     }
@@ -840,7 +838,7 @@ fn register_aeronautics_portal_gate_pair(
     let forward_spec = aeronautics_portal_gate_spec(&link, false);
     let reverse_spec = aeronautics_portal_gate_spec(&link, true);
     for client in client_snapshot() {
-        let cdim = (*client.dim.lock().unwrap_or_else(|e| e.into_inner())).raw() as i32;
+        let cdim = (*client.dim.lock_unpoison()).raw() as i32;
         if link.source_dim != cdim && link.target_dim != cdim {
             continue;
         }
@@ -866,8 +864,7 @@ fn register_aeronautics_portal_gate_pair(
 fn remove_aeronautics_portal_gates_at(dim: DimId, x: i32, y: i32, z: i32) {
     let ids: Vec<u64> = {
         let mut endpoints = aeronautics_portal_endpoint_gates()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         let mut ids = endpoints.remove(&(dim, x, y, z)).unwrap_or_default();
         ids.sort_unstable();
         ids.dedup();
@@ -950,7 +947,7 @@ fn aeronautics_portal_sync_for_client(me: &Client) {
         return;
     };
     send_aeronautics_portal_link_table(me);
-    let dim = (*me.dim.lock().unwrap_or_else(|e| e.into_inner())).raw() as i32;
+    let dim = (*me.dim.lock_unpoison()).raw() as i32;
     for gate in table.gates() {
         if gate.source_dim != dim && gate.target_dim != dim {
             continue;
@@ -971,7 +968,7 @@ fn aeronautics_portal_sync_for_client(me: &Client) {
         let payload = encode_aeronautics_portal_straddle(&straddle);
         let body = subworld_sync_custom_payload(&payload);
         let _ = send_packet(
-            &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+            &mut me.sock.lock_unpoison(),
             LIVE_MOD_S2C_CUSTOM_PAYLOAD_ID,
             body,
         );
@@ -997,12 +994,12 @@ fn aeronautics_portal_straddle_tick() -> usize {
         let payload = encode_aeronautics_portal_straddle(&straddle);
         let body = subworld_sync_custom_payload(&payload);
         for client in &clients {
-            let dim = (*client.dim.lock().unwrap_or_else(|e| e.into_inner())).raw() as i32;
+            let dim = (*client.dim.lock_unpoison()).raw() as i32;
             if straddle.primary_clip.dim != dim && straddle.mirror_dim != dim {
                 continue;
             }
             let _ = send_packet(
-                &mut client.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                &mut client.sock.lock_unpoison(),
                 LIVE_MOD_S2C_CUSTOM_PAYLOAD_ID,
                 body.clone(),
             );
@@ -1059,14 +1056,14 @@ fn aeronautics_portal_transfer_tick() -> usize {
             continue;
         };
         let target_dim = DimId::from_raw(target_raw);
-        let current_dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+        let current_dim = *me.dim.lock_unpoison();
         if current_dim.raw() as i32 != from_dim {
             // The crossing is stale: a respawn, command teleport or an earlier
             // transfer already moved the rider out of the aperture's source side.
             continue;
         }
-        let (px, py, pz, _, _, _) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
-        let (lx, ly, lz) = *me.lastp.lock().unwrap_or_else(|e| e.into_inner());
+        let (px, py, pz, _, _, _) = *me.pos.lock_unpoison();
+        let (lx, ly, lz) = *me.lastp.lock_unpoison();
         let entry_vel = [px - lx, py - ly, pz - lz];
         let eye_height = client_eye_y(&me, current_dim, px, py, pz) - py;
         let (yaw, pitch) = aeronautics_portal_yaw_pitch(transfer.target_forward);
@@ -1075,7 +1072,7 @@ fn aeronautics_portal_transfer_tick() -> usize {
             transfer.target_eye[1] - eye_height,
             transfer.target_eye[2],
         );
-        let view = *me.view.lock().unwrap_or_else(|e| e.into_inner());
+        let view = *me.view.lock_unpoison();
         switch_client_dimension(&me, target_dim, (landing.0, landing.1, landing.2, yaw, pitch), view);
         send_seamless_dim_commit(&me, target_dim, landing, entry_vel, yaw, pitch);
         committed += 1;
@@ -1479,7 +1476,7 @@ pub(crate) fn register_portal_link(rule: PortalLinkRule) -> bool {
     if !usable {
         return false;
     }
-    let mut links = portal_links().write().unwrap_or_else(|e| e.into_inner());
+    let mut links = portal_links().write_unpoison();
     if let Some(existing) = links.iter_mut().find(|link| link.from == rule.from) {
         *existing = rule;
         return true;
@@ -1501,8 +1498,7 @@ fn portal_links() -> &'static RwLock<Vec<PortalLinkRule>> {
 /// vanilla default otherwise.
 fn portal_link(from: DimId) -> Option<PortalLinkRule> {
     let registered = portal_links()
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
+        .read_unpoison()
         .iter()
         .find(|link| link.from == from)
         .copied();
@@ -1575,8 +1571,7 @@ fn find_existing_portal(
 ) -> Option<(NetherPortalFrame, (i32, i32, i32))> {
     let radius = policy.horizontal_radius;
     let (border_min_x, border_min_z, border_max_x, border_max_z) = world_border()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .bounds(border_now_ms());
     let min_x = nx.saturating_sub(radius).max(border_min_x.ceil() as i32);
     let max_x = nx.saturating_add(radius).min(border_max_x.floor() as i32);

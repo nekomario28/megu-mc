@@ -228,13 +228,13 @@ pub(crate) fn evaluate_mob_item_pickups(
         }
         if !mob_can_pick_up_dropped_item(mob.eid, mob.etype)
             || etype_is(mob.etype, "villager")
-            || *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0
+            || *mob.hp.lock_unpoison() <= 0.0
             || mob_picked_up_items()
                 .contains_key(&mob.eid)
         {
             continue;
         }
-        let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let (mx, my, mz, ..) = *mob.pos.lock_unpoison();
         let nearest = dropped_items
             .iter()
             .filter(|item| item.dim == mob.dim)
@@ -276,12 +276,12 @@ pub(crate) fn select_johnny_vindicator_target(
     max_range: f64,
 ) -> Option<i32> {
     if !vindicator_is_johnny(vindicator.eid, vindicator.etype)
-        || *vindicator.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0
+        || *vindicator.hp.lock_unpoison() <= 0.0
         || !(max_range.is_finite() && max_range > 0.0)
     {
         return None;
     }
-    let (vx, vy, vz, ..) = *vindicator.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let (vx, vy, vz, ..) = *vindicator.pos.lock_unpoison();
     let range_sq = max_range * max_range;
     candidates
         .iter()
@@ -290,10 +290,10 @@ pub(crate) fn select_johnny_vindicator_target(
                 && candidate.dim == vindicator.dim
                 && entity_spec_by_id(candidate.etype).map(|spec| spec.name)
                     != Some("minecraft:vindicator")
-                && *candidate.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0
+                && *candidate.hp.lock_unpoison() > 0.0
         })
         .filter_map(|candidate| {
-            let (cx, cy, cz, ..) = *candidate.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let (cx, cy, cz, ..) = *candidate.pos.lock_unpoison();
             let dist_sq = (cx - vx).powi(2) + (cy - vy).powi(2) + (cz - vz).powi(2);
             (dist_sq.is_finite() && dist_sq <= range_sq).then_some((dist_sq, candidate.eid))
         })
@@ -378,8 +378,7 @@ fn live_persistence_flags(mob: &Mob) -> MobPersistenceFlags {
         .copied()
         .unwrap_or_default();
     flags.tamed |= live_mob_states()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&mob.eid)
         .and_then(|state| match state.behavior.as_ref() {
             Some(MobBehaviorState::Wolf(pet) | MobBehaviorState::Cat(pet)) => pet.owner,
@@ -397,7 +396,7 @@ fn live_persistence_flags(mob: &Mob) -> MobPersistenceFlags {
         || mob_is_persistent(mob.eid);
     // Live mounting is authoritative. A passenger or a ridden mob cannot
     // despawn merely because nobody explicitly set the persistence bit.
-    let mounts = mounts().lock().unwrap_or_else(|e| e.into_inner());
+    let mounts = mounts().lock_unpoison();
     flags.riding_or_ridden |= mounts.registry.vehicle_of.contains_key(&mob.eid)
         || !mounts.registry.passengers_of(mob.eid).is_empty();
     // `Bucketable.requiresCustomPersistence` only answers `fromBucket()` for
@@ -414,8 +413,7 @@ fn live_persistence_flags(mob: &Mob) -> MobPersistenceFlags {
 /// mob list and a sweep must never invert that order.
 fn live_raid_raider_eids() -> HashSet<i32> {
     live_raid_mobs()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .keys()
         .copied()
         .collect()
@@ -499,8 +497,7 @@ fn warn_unmodelled_removal_override(mob: &Mob) {
     };
     let mut warned = WARNED
         .get_or_init(Mutex::default)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     if warned.len() >= MAX_UNMODELLED_OVERRIDE_WARNINGS {
         return;
     }
@@ -544,17 +541,17 @@ impl NaturalHostile {
             // Retained for the existing natural-spawner persistence contract.
             persistent_or_passenger: false,
             rng: Lcg::new(seed),
-            previous_hp: *mob.hp.lock().unwrap_or_else(|e| e.into_inner()),
-            previous_hurt_at: *mob.hurt_at.lock().unwrap_or_else(|e| e.into_inner()),
-            previous_hurt_tick: *mob.last_hurt_tick.lock().unwrap_or_else(|e| e.into_inner()),
+            previous_hp: *mob.hp.lock_unpoison(),
+            previous_hurt_at: *mob.hurt_at.lock_unpoison(),
+            previous_hurt_tick: *mob.last_hurt_tick.lock_unpoison(),
         }
     }
 }
 
 impl NaturalHostile {
     fn observe_hurt(&mut self, mob: &Mob, hp: f32) {
-        let hurt_at = *mob.hurt_at.lock().unwrap_or_else(|e| e.into_inner());
-        let hurt_tick = *mob.last_hurt_tick.lock().unwrap_or_else(|e| e.into_inner());
+        let hurt_at = *mob.hurt_at.lock_unpoison();
+        let hurt_tick = *mob.last_hurt_tick.lock_unpoison();
         // Melee and cramming have hurt stamps. Other live damage paths write HP directly.
         if hp < self.previous_hp
             || hurt_at != self.previous_hurt_at
@@ -650,13 +647,13 @@ fn tick_natural_hostile_despawn() {
             let Some(mob) = hostile.mob.upgrade() else {
                 return false;
             };
-            let hp = *mob.hp.lock().unwrap_or_else(|e| e.into_inner());
+            let hp = *mob.hp.lock_unpoison();
             if hp <= 0.0 {
                 return true; // Leave deaths and their drops to the existing combat/environment path.
             }
             hostile.observe_hurt(&mob, hp);
 
-            let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let (x, y, z, ..) = *mob.pos.lock_unpoison();
             // `players` is keyed by the mob's own dimension — datapack
             // dimensions track their players exactly like the vanilla three.
             let distance = players
@@ -754,9 +751,9 @@ fn discard_natural_hostiles(discarded: &HashMap<i32, Arc<Mob>>) {
     }
     let removed = with_save_guard(|| {
         let mut removed = Vec::new();
-        mobs().lock().unwrap_or_else(|e| e.into_inner()).retain(|mob| {
+        mobs().lock_unpoison().retain(|mob| {
             let discard = discarded.get(&mob.eid).is_some_and(|candidate| {
-                Arc::ptr_eq(mob, candidate) && *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0
+                Arc::ptr_eq(mob, candidate) && *mob.hp.lock_unpoison() > 0.0
             });
             if discard {
                 removed.push((mob.eid, mob.etype));
@@ -773,8 +770,7 @@ fn discard_natural_hostiles(discarded: &HashMap<i32, Arc<Mob>>) {
     }
     for (eid, etype) in removed {
         live_mob_states()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&eid);
         retire_mob_side_tables(eid, etype, false);
         broadcast_seen_destroy(eid);
@@ -905,8 +901,8 @@ mod mob_despawn_tests {
         let mob = zombie(10, (0.0, 70.0, 0.0));
         let mut hostile = NaturalHostile::new(&mob, ZERO_ROLL_SEED);
         hostile.no_action_time = 601;
-        *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) = 19.0;
-        hostile.observe_hurt(&mob, *mob.hp.lock().unwrap_or_else(|e| e.into_inner()));
+        *mob.hp.lock_unpoison() = 19.0;
+        hostile.observe_hurt(&mob, *mob.hp.lock_unpoison());
         assert_eq!(hostile.no_action_time, 0);
         assert!(!hostile.check_despawn(&mob, false, Some(64.0_f64.powi(2)), &HashSet::new()));
     }
@@ -939,38 +935,37 @@ mod mob_despawn_tests {
         tick_natural_hostile_despawn();
 
         let (spectator, mut receiver) = client_pair();
-        *spectator.gm.lock().unwrap_or_else(|e| e.into_inner()) = 3;
-        spectator.seen.lock().unwrap_or_else(|e| e.into_inner()).insert(40);
+        *spectator.gm.lock_unpoison() = 3;
+        spectator.seen.lock_unpoison().insert(40);
         let spectator = Arc::new(spectator);
         let (nether_player, _) = client_pair();
-        *nether_player.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Nether;
+        *nether_player.dim.lock_unpoison() = DimId::Nether;
         let (survival, _) = client_pair();
-        *survival.pos.lock().unwrap_or_else(|e| e.into_inner()) = (0.0, 199.0, 0.0, 0.0, 0.0, true);
+        *survival.pos.lock_unpoison() = (0.0, 199.0, 0.0, 0.0, 0.0, true);
         let survival = Arc::new(survival);
 
         let natural = zombie(40, (0.0, 70.0, 0.0));
         let other = zombie(41, (0.0, 70.0, 0.0));
         {
-            let mut mobs = mobs().lock().unwrap_or_else(|e| e.into_inner());
+            let mut mobs = mobs().lock_unpoison();
             push_natural_hostile(&mut mobs, natural);
             mobs.push(other);
             assert!(!has_room_for_nightly_monster(&mobs, DimId::Overworld, 2));
         }
         crate::clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .extend([spectator, Arc::new(nether_player)]);
         tick_natural_hostile_despawn();
         assert_eq!(
-            mobs().lock().unwrap_or_else(|e| e.into_inner()).len(),
+            mobs().lock_unpoison().len(),
             2,
             "no eligible Overworld player is present"
         );
 
-        crate::clients().lock().unwrap_or_else(|e| e.into_inner()).push(survival);
+        crate::clients().lock_unpoison().push(survival);
         tick_natural_hostile_despawn();
         {
-            let mobs = mobs().lock().unwrap_or_else(|e| e.into_inner());
+            let mobs = mobs().lock_unpoison();
             assert_eq!(mobs.iter().map(|mob| mob.eid).collect::<Vec<_>>(), [41]);
             assert!(has_room_for_nightly_monster(&mobs, DimId::Overworld, 2));
         }
@@ -994,20 +989,20 @@ mod mob_despawn_tests {
         crate::WORLD_TIME.store(18000, Ordering::Relaxed);
         crate::set_test_region([(0, 0)].into(), Default::default());
         let (player, _) = client_pair();
-        player.pos.lock().unwrap_or_else(|e| e.into_inner()).0 = 64.0;
-        crate::clients().lock().unwrap_or_else(|e| e.into_inner()).push(Arc::new(player));
+        player.pos.lock_unpoison().0 = 64.0;
+        crate::clients().lock_unpoison().push(Arc::new(player));
         tick_natural_hostile_despawn();
-        push_natural_hostile(&mut mobs().lock().unwrap_or_else(|e| e.into_inner()), zombie(40, (0.0, 70.0, 0.0)));
+        push_natural_hostile(&mut mobs().lock_unpoison(), zombie(40, (0.0, 70.0, 0.0)));
         NATURAL_HOSTILES.with(|hostiles| {
             hostiles.get().unwrap().borrow_mut()[0].rng = Lcg::new(ZERO_ROLL_SEED);
         });
 
         for _ in 0..601 {
             tick_natural_hostile_despawn();
-            assert_eq!(mobs().lock().unwrap_or_else(|e| e.into_inner()).len(), 1);
+            assert_eq!(mobs().lock_unpoison().len(), 1);
         }
         tick_natural_hostile_despawn();
-        assert!(mobs().lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+        assert!(mobs().lock_unpoison().is_empty());
     }
 
     #[test]
@@ -1016,7 +1011,7 @@ mod mob_despawn_tests {
         // own dimension key — the despawn distance applies there exactly like
         // it does in the three vanilla dimensions.
         let (player, _) = client_pair();
-        *player.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::from_raw(3);
+        *player.dim.lock_unpoison() = DimId::from_raw(3);
         let players = despawn_players(&[Arc::new(player)]);
         assert_eq!(players.get(&DimId::from_raw(3)).map(Vec::len), Some(1));
         assert!(!players.contains_key(&DimId::Overworld));
@@ -1035,17 +1030,16 @@ mod mob_despawn_tests {
         tick_natural_hostile_despawn();
         let (player, _) = client_pair();
         crate::clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(Arc::new(player));
         // A mob in a datapack dimension slot indexed past the same array.
         push_natural_hostile(
-            &mut mobs().lock().unwrap_or_else(|e| e.into_inner()),
+            &mut mobs().lock_unpoison(),
             zombie_in(40, (0.0, 70.0, 0.0), DimId::from_raw(3)),
         );
         tick_natural_hostile_despawn();
         // With no players tracked for its dimension the mob stays loaded.
-        assert_eq!(mobs().lock().unwrap_or_else(|e| e.into_inner()).len(), 1);
+        assert_eq!(mobs().lock_unpoison().len(), 1);
     }
 
     #[test]
@@ -1061,23 +1055,21 @@ mod mob_despawn_tests {
         DIFFICULTY.store(1, Ordering::Relaxed);
         tick_natural_hostile_despawn();
         let (player, _sock) = client_pair();
-        *player.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::from_raw(3);
+        *player.dim.lock_unpoison() = DimId::from_raw(3);
         crate::clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(Arc::new(player));
         push_natural_hostile(
-            &mut mobs().lock().unwrap_or_else(|e| e.into_inner()),
+            &mut mobs().lock_unpoison(),
             zombie_in(41, (1000.0, 70.0, 0.0), DimId::from_raw(3)),
         );
         tick_natural_hostile_despawn();
         assert!(
-            mobs().lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+            mobs().lock_unpoison().is_empty(),
             "a monster 1000 blocks from the only same-dimension player must discard"
         );
         crate::clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|c| c.eid != 4242);
     }
 
@@ -1090,9 +1082,9 @@ mod mob_despawn_tests {
 
         DIFFICULTY.store(0, Ordering::Relaxed);
         tick_natural_hostile_despawn();
-        push_natural_hostile(&mut mobs().lock().unwrap_or_else(|e| e.into_inner()), zombie(40, (0.0, 70.0, 0.0)));
+        push_natural_hostile(&mut mobs().lock_unpoison(), zombie(40, (0.0, 70.0, 0.0)));
         tick_natural_hostile_despawn();
-        assert!(mobs().lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+        assert!(mobs().lock_unpoison().is_empty());
     }
 
     #[test]
@@ -1384,9 +1376,9 @@ mod mob_despawn_tests {
             assert!(evaluate_mob_item_pickups(&mut mobs, &[item], radius).is_empty());
         }
         // A dead mob picks nothing up.
-        *mobs[0].hp.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
+        *mobs[0].hp.lock_unpoison() = 0.0;
         assert!(evaluate_mob_item_pickups(&mut mobs, &[item], 1.45).is_empty());
-        *mobs[0].hp.lock().unwrap_or_else(|e| e.into_inner()) = 20.0;
+        *mobs[0].hp.lock_unpoison() = 20.0;
 
         // Non-finite item coordinates never enter a claim.
         let nan_item = DroppedItemCandidate {
@@ -1425,7 +1417,7 @@ mod mob_despawn_tests {
             mob_at(78_023, (1.0, 70.0, 0.0), DimId::Overworld, "vindicator");
         let zombie_out = mob_at(78_024, (17.0, 70.0, 0.0), DimId::Overworld, "zombie");
         let sheep_dead = mob_at(78_025, (0.5, 70.0, 0.0), DimId::Overworld, "sheep");
-        *sheep_dead.hp.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
+        *sheep_dead.hp.lock_unpoison() = 0.0;
         let candidates = [sheep_far, cow_near, vindicator_other, zombie_out, sheep_dead];
         assert_eq!(
             select_johnny_vindicator_target(&johnny, &candidates, 16.0),
@@ -1446,12 +1438,12 @@ mod mob_despawn_tests {
             );
         }
         // A dead Johnny sweeps nothing.
-        *johnny.hp.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
+        *johnny.hp.lock_unpoison() = 0.0;
         assert_eq!(
             select_johnny_vindicator_target(&johnny, &candidates, 16.0),
             None
         );
-        *johnny.hp.lock().unwrap_or_else(|e| e.into_inner()) = 20.0;
+        *johnny.hp.lock_unpoison() = 20.0;
 
         // An unnamed vindicator never sweeps, and vanilla compares the name
         // exactly: lowercase "johnny" is not the egg.
@@ -1667,8 +1659,7 @@ mod mob_despawn_tests {
     fn push_passive_mob(name: &str, eid: i32, pos: (f64, f64, f64)) -> Arc<Mob> {
         let mob = mob_named(eid, pos, DimId::Overworld, name);
         mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(mob.clone());
         mob
     }
@@ -1677,8 +1668,7 @@ mod mob_despawn_tests {
     /// leftover mobs cannot mask an assertion.
     fn fixture_eids() -> Vec<i32> {
         let mut eids: Vec<i32> = mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .map(|mob| mob.eid)
             .filter(|eid| (90_000..100_000).contains(eid))
@@ -1689,23 +1679,21 @@ mod mob_despawn_tests {
 
     fn clear_despawn_fixtures() {
         mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|mob| !(90_000..100_000).contains(&mob.eid));
         crate::clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|client| client.eid != 4242);
     }
 
     fn place_despawn_player_at(pos: (f64, f64, f64)) {
         let (player, _) = client_pair();
-        *player.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+        *player.pos.lock_unpoison() =
             (pos.0, pos.1, pos.2, 0.0, 0.0, true);
         // Every fixture client shares eid 4242, so this also drops a
         // neighbour test's leaked player instead of letting it anchor the
         // distance checks.
-        let mut clients = crate::clients().lock().unwrap_or_else(|e| e.into_inner());
+        let mut clients = crate::clients().lock_unpoison();
         clients.retain(|client| client.eid != 4242);
         clients.push(Arc::new(player));
         crate::set_test_region([(0, 0)].into(), Default::default());
@@ -1803,11 +1791,10 @@ mod mob_despawn_tests {
 
         DIFFICULTY.store(0, Ordering::Relaxed);
         crate::clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|client| client.eid != 4242);
         {
-            let mut live = mobs().lock().unwrap_or_else(|e| e.into_inner());
+            let mut live = mobs().lock_unpoison();
             register_live_mob_for_despawn(&mut live, zombie(90_031, (0.0, 70.0, 0.0)));
             for (eid, name) in [
                 (90_032, "bat"),

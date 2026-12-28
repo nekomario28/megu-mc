@@ -9,6 +9,7 @@
 //! invalidation, chunk residency transitions, and full world-load resets at
 //! compile time.
 
+use megu_core::RwLockExt;
 use std::collections::HashMap;
 use std::sync::{OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -107,16 +108,14 @@ impl<V> ShardedChunks<V> {
     pub(crate) fn read(&self, key: &DimChunkKey) -> RwLockReadGuard<'_, ChunkShardMap<V>> {
         self.shards[chunk_shard_of(key)]
             .lock
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .read_unpoison()
     }
 
     /// Exclusive write guard for the shard that owns `key`.
     pub(crate) fn write(&self, key: &DimChunkKey) -> RwLockWriteGuard<'_, ChunkShardMap<V>> {
         self.shards[chunk_shard_of(key)]
             .lock
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
+            .write_unpoison()
     }
 
     /// Read-lock every shard, in index order, for a consistent whole-map view.
@@ -125,8 +124,7 @@ impl<V> ShardedChunks<V> {
             guards: std::array::from_fn(|i| {
                 self.shards[i]
                     .lock
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .read_unpoison()
             }),
         }
     }
@@ -137,8 +135,7 @@ impl<V> ShardedChunks<V> {
             guards: std::array::from_fn(|i| {
                 self.shards[i]
                     .lock
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .write_unpoison()
             }),
         }
     }
@@ -146,7 +143,7 @@ impl<V> ShardedChunks<V> {
     pub(crate) fn len(&self) -> usize {
         self.shards
             .iter()
-            .map(|s| s.lock.read().unwrap_or_else(|e| e.into_inner()).len())
+            .map(|s| s.lock.read_unpoison().len())
             .sum()
     }
 
@@ -170,7 +167,7 @@ impl<V> ShardedChunks<V> {
     pub(crate) fn keys(&self) -> Vec<DimChunkKey> {
         let mut out = Vec::new();
         for s in self.shards.iter() {
-            out.extend(s.lock.read().unwrap_or_else(|e| e.into_inner()).keys());
+            out.extend(s.lock.read_unpoison().keys());
         }
         out
     }

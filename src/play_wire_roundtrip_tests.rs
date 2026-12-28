@@ -5,6 +5,7 @@
 //! then asserts the semantic fields survive. No test-local wire re-encodes: a
 //! hand-built body would pin the test's own layout instead of the shipped one.
 
+use megu_core::MutexExt;
 use super::*;
 use crate::mod_lifecycle_wire_tests::ContextState;
 use megu_client::protocol::{self as cwire, PlayEvent, ProtocolClient};
@@ -321,7 +322,7 @@ fn c2s_movement_position_handlers_update_player_pos() {
     let mut cx = st.context(&me);
     let control = play_c2s_player_movement(&mut cx, 0x1A, &body);
     assert!(matches!(control, PlayPacketControl::Handled));
-    let pos = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let pos = *me.pos.lock_unpoison();
     assert_eq!(pos.0, 1.5);
     assert_eq!(pos.1, 64.0);
     assert_eq!(pos.2, -2.5);
@@ -332,7 +333,7 @@ fn c2s_movement_position_handlers_update_player_pos() {
     let mut cx = st.context(&me);
     let control = play_c2s_player_movement(&mut cx, 0x1B, &body);
     assert!(matches!(control, PlayPacketControl::Handled));
-    let pos = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let pos = *me.pos.lock_unpoison();
     assert_eq!((pos.0, pos.1, pos.2), (2.5, 65.0, -1.5));
     assert_eq!((pos.3, pos.4), (90.0, -45.0));
     assert!(!pos.5);
@@ -342,7 +343,7 @@ fn c2s_movement_position_handlers_update_player_pos() {
     let mut cx = st.context(&me);
     let control = play_c2s_player_rotation(&mut cx, &body);
     assert!(matches!(control, PlayPacketControl::Handled));
-    let pos = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let pos = *me.pos.lock_unpoison();
     assert_eq!((pos.3, pos.4, pos.5), (10.0, 20.0, true));
 
     let (_, body) = cwire::encode_move_player_status_only(false);
@@ -350,7 +351,7 @@ fn c2s_movement_position_handlers_update_player_pos() {
     let mut cx = st.context(&me);
     let control = play_c2s_player_flying(&mut cx, &body);
     assert!(matches!(control, PlayPacketControl::Handled));
-    let pos = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let pos = *me.pos.lock_unpoison();
     assert!(!pos.5);
 }
 
@@ -429,12 +430,12 @@ fn c2s_chunk_batch_received_acks_through_feedback() {
     // `pump_client_chunks` inside `play_c2s_chunk_batch_received` does not
     // immediately start a second batch from process-wide warm caches left by
     // earlier tests.
-    *me.view.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+    *me.view.lock_unpoison() = 0;
     // Put one batch in flight through the production select path: nine pending
     // columns at the seeded 9/tick desire resolve as a single batch.
     {
-        let mut ack = me.chunk_ack.lock().unwrap_or_else(|e| e.into_inner());
-        let mut sent = me.chunks.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ack = me.chunk_ack.lock_unpoison();
+        let mut sent = me.chunks.lock_unpoison();
         for cx in -1..=1 {
             for cz in -1..=1 {
                 ack.mark_pending((cx, cz));
@@ -453,7 +454,7 @@ fn c2s_chunk_batch_received_acks_through_feedback() {
     let mut cx = st.context(&me);
     let control = play_c2s_chunk_batch_received(&mut cx, &body);
     assert!(matches!(control, PlayPacketControl::Handled));
-    let ack = me.chunk_ack.lock().unwrap_or_else(|e| e.into_inner());
+    let ack = me.chunk_ack.lock_unpoison();
     assert!(!ack.in_flight(), "ack drained the in-flight batch");
     assert!(!ack.awaiting());
     drop(ack);
@@ -549,7 +550,7 @@ fn c2s_pick_item_selects_held_slot() {
     let control = play_c2s_pick_item(&mut cx, &body);
     assert!(matches!(control, PlayPacketControl::Handled));
     assert_eq!(held_slot, 3);
-    assert_eq!(*me.held.lock().unwrap_or_else(|e| e.into_inner()), 3);
+    assert_eq!(*me.held.lock_unpoison(), 3);
 
     // Out-of-range slots drop fail-closed without touching held state.
     let mut held_slot = 5i16;
@@ -578,12 +579,12 @@ fn c2s_teleport_confirm_accepted() {
     // InvalidMovement case. `publish` puts the transform on the wire, which is
     // the state a real client confirms against.
     let id = {
-        let mut tp = me.teleport.lock().unwrap_or_else(|e| e.into_inner());
+        let mut tp = me.teleport.lock_unpoison();
         let id = tp.begin();
         tp.publish((1.0, 64.0, 2.0), 0);
         id
     };
-    assert!(!me.teleport.lock().unwrap_or_else(|e| e.into_inner()).movement_allowed());
+    assert!(!me.teleport.lock_unpoison().movement_allowed());
     let (_, body) = cwire::encode_confirm_teleport(id);
     let mut st = rt_state();
     let mut cx = st.context(&me);
@@ -591,8 +592,7 @@ fn c2s_teleport_confirm_accepted() {
     assert!(matches!(control, PlayPacketControl::Handled));
     assert!(
         me.teleport
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .movement_allowed(),
         "accepted confirm re-arms movement"
     );
@@ -609,25 +609,25 @@ fn c2s_entity_action_sneak_sprint_flags() {
     let mut cx = st.context(&me);
     let control = play_c2s_entity_action(&mut cx, &body);
     assert!(matches!(control, PlayPacketControl::Handled));
-    assert!(*me.sneaking.lock().unwrap_or_else(|e| e.into_inner()));
+    assert!(*me.sneaking.lock_unpoison());
 
     let (_, body) = cwire::encode_player_command(9, 1, 7);
     let mut st = rt_state();
     let mut cx = st.context(&me);
     let _ = play_c2s_entity_action(&mut cx, &body);
-    assert!(!*me.sneaking.lock().unwrap_or_else(|e| e.into_inner()));
+    assert!(!*me.sneaking.lock_unpoison());
 
     let (_, body) = cwire::encode_player_command(9, 3, 7);
     let mut st = rt_state();
     let mut cx = st.context(&me);
     let _ = play_c2s_entity_action(&mut cx, &body);
-    assert!(*me.sprinting.lock().unwrap_or_else(|e| e.into_inner()));
+    assert!(*me.sprinting.lock_unpoison());
 
     let (_, body) = cwire::encode_player_command(9, 4, 7);
     let mut st = rt_state();
     let mut cx = st.context(&me);
     let _ = play_c2s_entity_action(&mut cx, &body);
-    assert!(!*me.sprinting.lock().unwrap_or_else(|e| e.into_inner()));
+    assert!(!*me.sprinting.lock_unpoison());
 }
 
 #[test]
@@ -657,7 +657,7 @@ fn c2s_container_close_clears_open_window() {
     let _guard = crate::world_guard();
     let (me, _peer) = crate::effect_tests::client_pair();
     let me = Arc::new(me);
-    *me.open_chest.lock().unwrap_or_else(|e| e.into_inner()) =
+    *me.open_chest.lock_unpoison() =
         Some((ContainerKey::ow((5, 64, 5)), None));
     let (_, body) = cwire::encode_container_close(1);
     let mut st = rt_state();
@@ -665,8 +665,7 @@ fn c2s_container_close_clears_open_window() {
     let _ = play_c2s_close_window(&mut cx, &body);
     assert!(
         me.open_chest
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .is_none(),
         "close packet cleared the open chest"
     );
@@ -678,11 +677,10 @@ fn c2s_container_click_moves_stack_through_menu() {
     let (me, _peer) = crate::effect_tests::client_pair();
     let me = Arc::new(me);
     let fp: DimBlockPos = (DimId::Overworld, 11, 70, 11);
-    *me.open_furnace.lock().unwrap_or_else(|e| e.into_inner()) = Some(fp);
+    *me.open_furnace.lock_unpoison() = Some(fp);
     let item = name_to_item("cooked_beef").expect("cooked_beef item id");
     unified_block_entities()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .insert_furnace(
             fp,
             Furnace {
@@ -697,11 +695,11 @@ fn c2s_container_click_moves_stack_through_menu() {
     let mut cx = st.context(&me);
     let _ = play_c2s_window_click(&mut cx, &body);
 
-    let cursor = me.cursor.lock().unwrap_or_else(|e| e.into_inner());
+    let cursor = me.cursor.lock_unpoison();
     assert_eq!(cursor.0, item, "cursor picked up the input stack");
     assert_eq!(cursor.1, 3);
     drop(cursor);
-    let furnaces = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+    let furnaces = unified_block_entities().lock_unpoison();
     let furnace = furnaces.furnace(fp).expect("furnace still present");
     assert_eq!(furnace.input.1, 0, "input slot drained onto cursor");
 }

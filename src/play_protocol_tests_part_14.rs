@@ -32,7 +32,7 @@ mod w4_tests {
                     None => std::env::remove_var(name),
                 }
             }
-            *live_admission().lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *live_admission().lock_unpoison() = None;
             set_online_auth_provider(None);
         }
     }
@@ -195,8 +195,7 @@ mod w4_tests {
         }
         fn decrypt_login_field(&self, ciphertext: &[u8]) -> Option<Vec<u8>> {
             self.decrypt_calls
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .push(ciphertext.to_vec());
             Some(ciphertext.to_vec())
         }
@@ -209,8 +208,8 @@ mod w4_tests {
             server_hash: &str,
             client_ip: Option<&str>,
         ) -> Result<MojangJoinedProfile, String> {
-            *self.seen_hash.lock().unwrap_or_else(|e| e.into_inner()) = Some(server_hash.to_string());
-            *self.seen_ip.lock().unwrap_or_else(|e| e.into_inner()) = client_ip.map(str::to_string);
+            *self.seen_hash.lock_unpoison() = Some(server_hash.to_string());
+            *self.seen_ip.lock_unpoison() = client_ip.map(str::to_string);
             Ok(self.profile.clone())
         }
     }
@@ -240,7 +239,7 @@ mod w4_tests {
         viewer.name = "W4StatusViewer".to_string();
         viewer.uuid = [0xabu8; 16];
         let viewer = Arc::new(viewer);
-        clients().lock().unwrap_or_else(|e| e.into_inner()).push(viewer.clone());
+        clients().lock_unpoison().push(viewer.clone());
 
         let (mut cli, server) = w4_client();
         let deadline = w4_deadline();
@@ -273,7 +272,7 @@ mod w4_tests {
         let pong = w4_read_until(&mut cli, 0x01, deadline).expect("pong");
         assert_eq!(pong, 0xfeed_beefi64.to_be_bytes().to_vec());
 
-        clients().lock().unwrap_or_else(|e| e.into_inner()).retain(|c| c.eid != viewer.eid);
+        clients().lock_unpoison().retain(|c| c.eid != viewer.eid);
         drop(cli);
         let _ = server.join();
         let _ = std::fs::remove_file(icon);
@@ -319,7 +318,7 @@ mod w4_tests {
         let _ = server.join();
 
         // The IP ban runs on the *forwarded* address, not the loopback peer.
-        *live_admission().lock().unwrap_or_else(|e| e.into_inner()) = Some(LiveAdmission {
+        *live_admission().lock_unpoison() = Some(LiveAdmission {
             dir: std::path::PathBuf::from("__megu_test_no_such_dir__"),
             ops: OpsRegistry::default(),
             bans: BanRegistry {
@@ -360,7 +359,7 @@ mod w4_tests {
         );
         drop(cli);
         let _ = server.join();
-        *live_admission().lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *live_admission().lock_unpoison() = None;
 
         // A tampered payload fails closed with a Login Disconnect, then the
         // connection is gone entirely.
@@ -475,15 +474,15 @@ mod w4_tests {
 
         // The session check saw the vanilla server hash and the real peer IP.
         assert_eq!(
-            *auth.seen_hash.lock().unwrap_or_else(|e| e.into_inner()),
+            *auth.seen_hash.lock_unpoison(),
             Some(mc_server_hash("", &secret, &key_der)),
             "hasJoined must be asked for the sha1 of id || secret || key"
         );
         assert_eq!(
-            auth.seen_ip.lock().unwrap_or_else(|e| e.into_inner()).as_deref(),
+            auth.seen_ip.lock_unpoison().as_deref(),
             Some("127.0.0.1")
         );
-        assert_eq!(auth.decrypt_calls.lock().unwrap_or_else(|e| e.into_inner()).len(), 2);
+        assert_eq!(auth.decrypt_calls.lock_unpoison().len(), 2);
         drop(cli);
         let _ = server.join();
 
@@ -507,10 +506,10 @@ mod w4_tests {
         // A registered, mounted client that a panicking handler would orphan.
         let (client, _peer) = effect_tests::client_pair();
         let me = Arc::new(client);
-        clients().lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
+        clients().lock_unpoison().push(me.clone());
         let vehicle = NEXT_EID.fetch_add(1, Ordering::SeqCst);
         {
-            let mut live = mounts().lock().unwrap_or_else(|e| e.into_inner());
+            let mut live = mounts().lock_unpoison();
             live.registry
                 .register_vehicle(vehicle, VehicleKind::Boat, [0.0, 64.0, 0.0]);
             live.registry.register_rider(me.eid, [0.0, 64.0, 0.0]);
@@ -530,7 +529,7 @@ mod w4_tests {
             before + 1
         );
         assert!(
-            clients().lock().unwrap_or_else(|e| e.into_inner()).iter().all(|c| c.eid != me.eid),
+            clients().lock_unpoison().iter().all(|c| c.eid != me.eid),
             "the panicked client must be unregistered"
         );
         assert_eq!(vehicle_of(me.eid), None, "the ghost rider must dismount");

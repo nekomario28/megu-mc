@@ -150,7 +150,7 @@ impl LiveCreateRuntime {
         // Rebuilt runtime: drop every bus endpoint the previous graph
         // owned; each `sync_cell` below re-registers the restored cells.
         let stale: Vec<FactoryPos> = {
-            let mut state = live_cap_state().lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = live_cap_state().lock_unpoison();
             std::mem::take(&mut state.create_cells)
                 .into_keys()
                 .collect()
@@ -334,7 +334,7 @@ impl LiveCreateRuntime {
             .filter(|eps| !eps.is_empty());
         let coord = live_cap_coord_of(pos);
         // Lock order is global: cap_state -> bus.
-        let mut state = live_cap_state().lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = live_cap_state().lock_unpoison();
         // A Create endpoint always wins the cell over a stale profile
         // registration — the profile row can go, the bus handlers below
         // get replaced in place.
@@ -367,7 +367,7 @@ impl LiveCreateRuntime {
     /// can re-arm cooking-pot deadlines outside the bus lock.
     fn cap_bus_step(&mut self) -> Vec<BlockCoord> {
         let cells: Vec<(FactoryPos, u32)> = {
-            let state = live_cap_state().lock().unwrap_or_else(|e| e.into_inner());
+            let state = live_cap_state().lock_unpoison();
             state
                 .create_cells
                 .keys()
@@ -930,10 +930,10 @@ fn live_create_block_place(
     if !reg.is_replaceable(target_old) {
         return true;
     }
-    if matches!(*c.gm.lock().unwrap_or_else(|e| e.into_inner()), 2 | 3) {
+    if matches!(*c.gm.lock_unpoison(), 2 | 3) {
         return true;
     }
-    let yaw = c.pos.lock().unwrap_or_else(|e| e.into_inner()).3;
+    let yaw = c.pos.lock_unpoison().3;
     let look = placement_look(yaw);
     let Some(st) = live_create_with(|rt| {
         let registry = rt.factory.registry();
@@ -1004,8 +1004,7 @@ fn live_create_wrench_use(
     }
     let item = me
         .inv
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&(36 + held_slot))
         .map(|s| s.0)
         .unwrap_or(0);
@@ -1070,20 +1069,19 @@ fn live_create_interact_block(
     clicked: u32,
     held_slot: i16,
 ) -> bool {
-    if !live_create_enabled() || *me.gm.lock().unwrap_or_else(|e| e.into_inner()) == 3 {
+    if !live_create_enabled() || *me.gm.lock_unpoison() == 3 {
         return false;
     }
     let held_item = me
         .inv
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&(36 + held_slot))
         .map(|s| s.0)
         .unwrap_or(0);
     if live_create_item_name(held_item) == Some("create:wrench") {
         return false;
     }
-    let sneaking = *me.sneaking.lock().unwrap_or_else(|e| e.into_inner());
+    let sneaking = *me.sneaking.lock_unpoison();
     let pos = FactoryPos::new(dim.raw() as i32, x, y, z);
     enum LiveCreateInteract {
         Inserted,
@@ -1112,9 +1110,9 @@ fn live_create_interact_block(
                 .ok()?
                 .map(i64::from)?
         };
-        let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
-        let selected = *me.held.lock().unwrap_or_else(|e| e.into_inner());
-        let creative = *me.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1;
+        let mut inv = me.inv.lock_unpoison();
+        let selected = *me.held.lock_unpoison();
+        let creative = *me.gm.lock_unpoison() == 1;
         let before = inv.clone();
         let mut source = (item, 1u8, Vec::new());
         let accepted = pickup_into_inventory(&mut inv, selected, creative, &mut source);
@@ -1159,7 +1157,7 @@ fn live_create_interact_block(
                 p.extend_from_slice(&slot.to_be_bytes());
                 p.extend_from_slice(&slot_wire(&st));
                 let _ = send_packet(
-                    &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                    &mut me.sock.lock_unpoison(),
                     0x15,
                     p,
                 );
@@ -1365,8 +1363,8 @@ fn live_create_tick() {
     let generation = TICK_IDX.load(Ordering::Relaxed);
     let frames = create_adapter::neoforge_wire::encode_kinetic_batches(&tags, generation);
     for client in client_snapshot() {
-        let dim = (*client.dim.lock().unwrap_or_else(|e| e.into_inner())).raw() as i32;
-        let mut socket = client.sock.lock().unwrap_or_else(|e| e.into_inner());
+        let dim = (*client.dim.lock_unpoison()).raw() as i32;
+        let mut socket = client.sock.lock_unpoison();
         live_create_send_kinetic_frames(&mut socket, &frames, Some(dim));
     }
 }
@@ -1395,12 +1393,11 @@ fn live_create_sync_on_join(s: &mut TcpStream) {
         client_snapshot().into_iter().find_map(|client| {
             let addr = client
                 .sock
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .peer_addr()
                 .ok()?;
             (addr == peer)
-                .then(|| (*client.dim.lock().unwrap_or_else(|e| e.into_inner())).raw() as i32)
+                .then(|| (*client.dim.lock_unpoison()).raw() as i32)
         })
     });
     live_create_send_kinetic_frames(s, &frames, client_dim);

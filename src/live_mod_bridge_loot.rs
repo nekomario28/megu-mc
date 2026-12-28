@@ -27,7 +27,7 @@ fn live_namespaced_item_name(name: &str) -> String {
 fn live_mod_with_registry_plan<R>(
     resolve: impl FnOnce(&UnifiedModRegistryPlan) -> Option<R>,
 ) -> Option<R> {
-    let suite = live_mod_suite().lock().unwrap_or_else(|e| e.into_inner());
+    let suite = live_mod_suite().lock_unpoison();
     resolve(suite.registry_plan.as_ref()?)
 }
 
@@ -62,8 +62,7 @@ fn inject_live_mod_loot_underlay(content: &mut DatapackContent, tables: &BTreeMa
 #[cfg(feature = "mod-suite")]
 fn apply_live_mod_loot_underlay_to_content(content: &mut DatapackContent) {
     let tables = live_mod_suite()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .loot_tables_raw
         .clone();
     inject_live_mod_loot_underlay(content, &tables);
@@ -80,9 +79,9 @@ fn publish_live_mod_loot_underlay(tables: &BTreeMap<String, String>) {
     }
     let mut content = DatapackContent::default();
     inject_live_mod_loot_underlay(&mut content, tables);
-    let mut loot = loot_tables().lock().unwrap_or_else(|e| e.into_inner());
-    let mut raw = raw_loot_tables().lock().unwrap_or_else(|e| e.into_inner());
-    let mut mob = mob_loot_tables().lock().unwrap_or_else(|e| e.into_inner());
+    let mut loot = loot_tables().lock_unpoison();
+    let mut raw = raw_loot_tables().lock_unpoison();
+    let mut mob = mob_loot_tables().lock_unpoison();
     for (key, body) in content.loot_raw {
         raw.entry(key).or_insert(body);
     }
@@ -164,7 +163,7 @@ fn apply_live_mod_loot_modifiers(
     seed: u64,
 ) -> Vec<Stack> {
     let (mut engine, tables, item_tags) = {
-        let suite = live_mod_suite().lock().unwrap_or_else(|e| e.into_inner());
+        let suite = live_mod_suite().lock_unpoison();
         if !suite.active || suite.glm_engine.active_order().is_empty() {
             return drops;
         }
@@ -194,7 +193,7 @@ fn apply_live_mod_loot_modifiers(
     let report =
         engine.apply_loot_modifiers(loot_table_id, &context, &mut glm_drops, resolver, seed);
     if !report.fired_modifiers.is_empty() || !report.diagnostics.is_empty() {
-        let mut suite = live_mod_suite().lock().unwrap_or_else(|e| e.into_inner());
+        let mut suite = live_mod_suite().lock_unpoison();
         for modifier in &report.fired_modifiers {
             suite.loot_provenance.record_action(
                 DiffDomain::LootTable,
@@ -282,7 +281,7 @@ fn live_missing_dependency_plan_json(report: &MissingDependencyPlan) -> String {
 
 #[cfg(feature = "mod-suite")]
 fn live_provenance_diff_json() -> String {
-    let suite = live_mod_suite().lock().unwrap_or_else(|e| e.into_inner());
+    let suite = live_mod_suite().lock_unpoison();
     let diff = suite.loot_reload_diff;
     let hooks = suite
         .bytecode_loot_hooks

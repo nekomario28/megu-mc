@@ -118,7 +118,7 @@ type AnvilSpawnLedger = OnceLock<Mutex<HashSet<AnvilEntityKey>>>;
 static ANVIL_SAVE_TRANSACTION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn anvil_save_transaction_lock() -> std::sync::MutexGuard<'static, ()> {
-    anvil_lock(&ANVIL_SAVE_TRANSACTION_LOCK)
+    ANVIL_SAVE_TRANSACTION_LOCK.lock_unpoison()
 }
 
 /// Capture the on-disk Anvil world before importing or migrating it. The
@@ -233,11 +233,6 @@ fn anvil_put(
     value: AnvilNbt,
 ) {
     fields.insert(crate::nbt::NbtString::text(key), value);
-}
-/// Poison-tolerant guard for the module's global stores: a panic while a store
-/// is held must never take the codec down.
-fn anvil_lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 fn anvil_s(v: &str) -> AnvilNbt {
     AnvilNbt::String(crate::nbt::NbtString::text(v))
@@ -667,7 +662,7 @@ fn anvil_section_biomes() -> &'static LockedMap<DimChunkKey, HashMap<i8, AnvilSe
 /// to fall back to the generator's paletted section biome store.
 fn anvil_section_biome_at(dim: DimId, x: i32, y: i32, z: i32) -> Option<String> {
     let map = ANVIL_SECTION_BIOMES.get()?;
-    let guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    let guard = map.lock_unpoison();
     if guard.is_empty() {
         return None;
     }
@@ -742,7 +737,7 @@ fn anvil_remember_level_dat(level: &AnvilLevelDat) {
         ANVIL_LEVEL_EMITTED_KEYS,
         ANVIL_LEVEL_PRESERVED_MAX_FIELDS,
     );
-    let mut map = anvil_lock(anvil_level_preserved());
+    let mut map = anvil_level_preserved().lock_unpoison();
     map.clear();
     map.extend(extras);
 }
@@ -758,7 +753,7 @@ fn anvil_remember_chunk(dim: DimId, chunk: &AnvilChunk, root: &AnvilNbt) {
     let extras =
         anvil_preserved_root_fields(root, ANVIL_CHUNK_EMITTED_KEYS, ANVIL_PRESERVE_MAX_FIELDS);
     {
-        let mut map = anvil_lock(anvil_chunk_preserved());
+        let mut map = anvil_chunk_preserved().lock_unpoison();
         if extras.is_empty() {
             map.remove(&(dim, chunk.cx, chunk.cz));
         } else {
@@ -778,7 +773,7 @@ fn anvil_remember_chunk(dim: DimId, chunk: &AnvilChunk, root: &AnvilNbt) {
             );
         }
     }
-    let mut map = anvil_lock(anvil_block_tombstones());
+    let mut map = anvil_block_tombstones().lock_unpoison();
     if tombstones.is_empty() {
         map.remove(&(dim, chunk.cx, chunk.cz));
     } else {
@@ -800,7 +795,7 @@ fn anvil_remember_chunk(dim: DimId, chunk: &AnvilChunk, root: &AnvilNbt) {
             biomes.insert(section.y, cells);
         }
     }
-    let mut biome_map = anvil_lock(anvil_section_biomes());
+    let mut biome_map = anvil_section_biomes().lock_unpoison();
     if biomes.is_empty() {
         biome_map.remove(&(dim, chunk.cx, chunk.cz));
     } else {
@@ -930,7 +925,7 @@ fn write_level_dat_path(path: &std::path::Path, level: &AnvilLevelDat) -> Result
 /// Live `GameRules` compound from `command_gamerules()` + the eight atomic rules
 /// `gamerule_value` treats as authoritative.
 fn anvil_gamerules_nbt() -> AnvilNbt {
-    let rules = anvil_lock(command_gamerules());
+    let rules = command_gamerules().lock_unpoison();
     let entries: Vec<(String, i32, bool)> = COMMAND_GAMERULE_DEFAULTS
         .iter()
         .map(|&(name, is_bool, _)| {
@@ -949,7 +944,7 @@ fn anvil_gamerules_nbt() -> AnvilNbt {
 /// Apply a parsed `GameRules` compound: known rules update both the command
 /// registry and the eight live atomics; unknown names are ignored.
 fn anvil_apply_gamerules(rules: &std::collections::BTreeMap<String, String>) {
-    let mut map = anvil_lock(command_gamerules());
+    let mut map = command_gamerules().lock_unpoison();
     for &(name, is_bool, _) in COMMAND_GAMERULE_DEFAULTS {
         let Some(text) = rules.get(name) else {
             continue;
@@ -1177,8 +1172,7 @@ fn anvil_ms_per_tick() -> i64 {
 /// clamped at zero because the field is a countdown, not a signed timer.
 fn anvil_clear_weather_time() -> i32 {
     weather_state()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .clear_weather_time()
         .max(0)
 }
@@ -1195,12 +1189,12 @@ fn anvil_level_dat_from_state(level_name: &str, data_version: i32) -> AnvilLevel
     // snapshot never holds the spawn point, the border and the preserved root
     // entries at the same time.
     let spawn = {
-        let store = anvil_lock(&WORLD_SPAWN);
+        let store = WORLD_SPAWN.lock_unpoison();
         *store
     };
     let now_ms = border_now_ms();
     let border = {
-        let store = anvil_lock(world_border());
+        let store = world_border().lock_unpoison();
         *store
     };
     let raining = RAINING.load(Ordering::Relaxed);
@@ -1211,7 +1205,7 @@ fn anvil_level_dat_from_state(level_name: &str, data_version: i32) -> AnvilLevel
     let gamerules = anvil_to_core_nbt(&anvil_gamerules_nbt());
     let dimensions = anvil_to_core_nbt(&anvil_level_dimensions());
     let preserved = {
-        let store = anvil_lock(anvil_level_preserved());
+        let store = anvil_level_preserved().lock_unpoison();
         store
             .iter()
             .map(|(key, value)| {
@@ -1266,7 +1260,7 @@ fn anvil_apply_level_dat(level: &AnvilLevelDat) {
     anvil_remember_level_dat(level);
     WORLD_SEED.store(level.seed() as u64, Ordering::Relaxed);
     let (sx, sy, sz, angle) = level.spawn();
-    *anvil_lock(&WORLD_SPAWN) = (
+    *WORLD_SPAWN.lock_unpoison() = (
         f64::from(sx) + 0.5,
         f64::from(sy),
         f64::from(sz) + 0.5,
@@ -1305,7 +1299,7 @@ fn anvil_apply_level_dat(level: &AnvilLevelDat) {
     // `weather_import_external` reads these as the state's own values instead of
     // an external write it has to rebuild (which would drop the countdown).
     {
-        let mut w = weather_state().lock().unwrap_or_else(|e| e.into_inner());
+        let mut w = weather_state().lock_unpoison();
         *w = megu_core::world_cycle::VanillaWeatherState::from_saved(
             level.clear_weather_time(),
             rain_time,
@@ -1318,7 +1312,7 @@ fn anvil_apply_level_dat(level: &AnvilLevelDat) {
     MIRROR_THUNDER.store(THUNDERING.load(Ordering::Relaxed), Ordering::Relaxed);
     let (cx, cz, size, warn_blocks, warn_time, damage, safe) = level.border();
     {
-        let mut border = anvil_lock(world_border());
+        let mut border = world_border().lock_unpoison();
         border.center_x = cx;
         border.center_z = cz;
         border.old_size = size.clamp(1.0, WORLD_BORDER_MAX_SIZE);
@@ -1664,7 +1658,7 @@ fn anvil_write_poi_regions(
             )
         })
         .collect();
-    let known = anvil_lock(anvil_poi_chunks()).iter().copied().collect();
+    let known = anvil_poi_chunks().lock_unpoison().iter().copied().collect();
     let (files, records, stored) =
         megu_state_store::anvil_codecs::poi::anvil_write_poi_regions_core(
             out_dir,
@@ -1704,7 +1698,7 @@ fn anvil_write_poi_regions(
             },
         )?;
     {
-        let mut chunks = anvil_lock(anvil_poi_chunks());
+        let mut chunks = anvil_poi_chunks().lock_unpoison();
         for key in stored {
             if chunks.len() >= ANVIL_MAX_POI_CHUNKS {
                 break;
@@ -1940,7 +1934,7 @@ fn anvil_scoreboard_dat_path(world_root: &std::path::Path) -> Result<std::path::
 
 /// Whether the imported `data/` lanes carry one document, by dimension and stem.
 fn anvil_saved_data_has_document(dimension: &str, name: &str) -> bool {
-    anvil_lock(anvil_saved_data())
+    anvil_saved_data().lock_unpoison()
         .get(dimension)
         .is_some_and(|lane| lane.store.get(name).is_some() || lane.verbatim.contains_key(name))
 }
@@ -2008,7 +2002,7 @@ fn scoreboard_dat_from_state(
     teams: &TeamRegistry,
 ) -> ScoreboardDatSnapshot {
     let mut snapshot = scoreboard_dat_objectives(board);
-    let visibilities = anvil_lock(team_death_message_visibilities()).clone();
+    let visibilities = team_death_message_visibilities().lock_unpoison().clone();
     snapshot.teams = scoreboard_dat_teams(teams, &visibilities);
     snapshot
 }
@@ -2052,7 +2046,7 @@ fn write_scoreboard_dat(
 /// Each global is taken in its own scope; no two are ever held together.
 fn anvil_apply_scoreboard_dat(snapshot: &ScoreboardDatSnapshot) {
     {
-        let mut board = scoreboard().lock().unwrap_or_else(|e| e.into_inner());
+        let mut board = scoreboard().lock_unpoison();
         *board = ScoreboardEngine::default();
         for objective in &snapshot.objectives {
             board
@@ -2081,7 +2075,7 @@ fn anvil_apply_scoreboard_dat(snapshot: &ScoreboardDatSnapshot) {
         }
     }
     {
-        let mut registry = teams().lock().unwrap_or_else(|e| e.into_inner());
+        let mut registry = teams().lock_unpoison();
         *registry = TeamRegistry::default();
         for (team, _) in &snapshot.teams {
             registry.teams.insert(team.name.clone(), team.clone());
@@ -2091,7 +2085,7 @@ fn anvil_apply_scoreboard_dat(snapshot: &ScoreboardDatSnapshot) {
         }
     }
     {
-        let mut visibilities = anvil_lock(team_death_message_visibilities());
+        let mut visibilities = team_death_message_visibilities().lock_unpoison();
         visibilities.clear();
         for (team, visibility) in &snapshot.teams {
             visibilities.insert(team.name.clone(), visibility.clone());
@@ -2110,12 +2104,12 @@ fn anvil_write_scoreboard_dat(world_root: &std::path::Path) -> Result<bool, Stri
     let owned =
         anvil_saved_data_has_document(DimId::Overworld.dimension_id(), ANVIL_SCOREBOARD_DAT_NAME);
     let mut snapshot = {
-        let board = scoreboard().lock().unwrap_or_else(|e| e.into_inner());
+        let board = scoreboard().lock_unpoison();
         scoreboard_dat_objectives(&board)
     };
-    let visibilities = anvil_lock(team_death_message_visibilities()).clone();
+    let visibilities = team_death_message_visibilities().lock_unpoison().clone();
     snapshot.teams = {
-        let registry = teams().lock().unwrap_or_else(|e| e.into_inner());
+        let registry = teams().lock_unpoison();
         scoreboard_dat_teams(&registry, &visibilities)
     };
     let has_state = !snapshot.objectives.is_empty()
@@ -2363,7 +2357,7 @@ fn anvil_remember_block_entity_extras(key: DimBlockPos, entity: &AnvilNbt) {
         front: side("front_text"),
         back: side("back_text"),
     };
-    let mut map = anvil_lock(anvil_block_entity_extras());
+    let mut map = anvil_block_entity_extras().lock_unpoison();
     if extras.is_empty() {
         map.remove(&key);
     } else if map.contains_key(&key) || map.len() < ANVIL_MAX_BLOCK_ENTITY_EXTRA_RECORDS {
@@ -2376,7 +2370,7 @@ fn anvil_remember_block_entity_extras(key: DimBlockPos, entity: &AnvilNbt) {
 /// key survives — the contract `anvil_level_preserved` gives `level.dat`, applied per
 /// block entity.
 fn anvil_merge_block_entity_extras(key: DimBlockPos, tag: AnvilNbt) -> AnvilNbt {
-    let extras = anvil_lock(anvil_block_entity_extras()).get(&key).cloned();
+    let extras = anvil_block_entity_extras().lock_unpoison().get(&key).cloned();
     match (tag, extras) {
         (AnvilNbt::Compound(mut fields), Some(extras)) => {
             for (name, value) in extras.root {
@@ -2453,7 +2447,7 @@ fn apply_anvil_import(report: &AnvilImportReport) {
     // plus whatever the strict reader refused (kept verbatim, so the export pass
     // writes back exactly what the world directory carried).
     {
-        let mut saved = anvil_lock(anvil_saved_data());
+        let mut saved = anvil_saved_data().lock_unpoison();
         saved.clear();
         for (dimension, lane) in &report.saved_data {
             saved.insert(dimension.clone(), lane.clone());
@@ -2465,7 +2459,7 @@ fn apply_anvil_import(report: &AnvilImportReport) {
     // raw tag is what keeps mob-specific and modded keys the `EntityPersistRecord`
     // projection does not model.
     {
-        let mut entities = anvil_lock(anvil_entities());
+        let mut entities = anvil_entities().lock_unpoison();
         entities.clear();
         for (dim, record, tag) in &report.entities {
             if anvil_restore_live_entity(*dim, tag) {
@@ -2481,7 +2475,7 @@ fn apply_anvil_import(report: &AnvilImportReport) {
     // emptied entity chunk (clear its slot) from a chunk it never read (copy
     // through).
     {
-        let mut chunks = anvil_lock(anvil_entity_chunks());
+        let mut chunks = anvil_entity_chunks().lock_unpoison();
         chunks.clear();
         for &key in &report.entity_chunks {
             if chunks.len() >= ANVIL_MAX_ENTITY_CHUNKS {
@@ -2493,8 +2487,8 @@ fn apply_anvil_import(report: &AnvilImportReport) {
     // A fresh import is a fresh snapshot: a death recorded against the previous
     // world says nothing about a UUID in this one, so the tombstones and the spawn
     // ledger both start empty and only gameplay against *this* world fills them.
-    anvil_lock(anvil_entity_tombstones()).clear();
-    anvil_lock(anvil_entity_spawns()).clear();
+    anvil_entity_tombstones().lock_unpoison().clear();
+    anvil_entity_spawns().lock_unpoison().clear();
     // `poi/r.<rx>.<rz>.mca`: vanilla's point-of-interest store, installed into the
     // village registry with every record's `free_tickets` and `type` intact. The
     // registry is reset first, so a session's scans cannot outlive the world they
@@ -2515,7 +2509,7 @@ fn apply_anvil_import(report: &AnvilImportReport) {
         }
     }
     {
-        let mut chunks = anvil_lock(anvil_poi_chunks());
+        let mut chunks = anvil_poi_chunks().lock_unpoison();
         chunks.clear();
         for &key in &report.poi_chunks {
             if chunks.len() >= ANVIL_MAX_POI_CHUNKS {
@@ -2655,7 +2649,7 @@ fn anvil_export_sections(
 ) -> Vec<AnvilSection> {
     let min_y = worldgen::min_y_dim(dim);
     let tombstones: HashMap<i8, HashMap<u16, megu_core::nbt::Tag>> =
-        anvil_lock(anvil_block_tombstones())
+        anvil_block_tombstones().lock_unpoison()
             .get(&(dim, cx, cz))
             .map(|sections| {
                 sections
@@ -2672,7 +2666,7 @@ fn anvil_export_sections(
                     .collect()
             })
             .unwrap_or_default();
-    let source_biomes = anvil_lock(anvil_section_biomes())
+    let source_biomes = anvil_section_biomes().lock_unpoison()
         .get(&(dim, cx, cz))
         .cloned()
         .unwrap_or_default();
@@ -2766,13 +2760,13 @@ fn anvil_export_biomes(dim: DimId, cx: i32, sy: i32, cz: i32) -> Option<Box<[Str
 /// registry over an imported record.
 fn anvil_export_block_entities(dim: DimId, cx: i32, cz: i32) -> Vec<AnvilNbt> {
     let mut by_pos: std::collections::BTreeMap<(i32, i32, i32), AnvilNbt> = Default::default();
-    for (&(d, x, y, z), tag) in anvil_lock(anvil_block_entities()).iter() {
+    for (&(d, x, y, z), tag) in anvil_block_entities().lock_unpoison().iter() {
         if d == dim && anvil_in_chunk(cx, cz, x, z) {
             by_pos.insert((x, y, z), tag.clone());
         }
     }
     // Generated spawners are keyed by dimension and carry full entity NBT.
-    for (&(spawner_dim, (x, y, z)), tag) in anvil_lock(generated_content()).spawners.iter() {
+    for (&(spawner_dim, (x, y, z)), tag) in generated_content().lock_unpoison().spawners.iter() {
         if spawner_dim == dim && anvil_in_chunk(cx, cz, x, z) {
             by_pos.insert((x, y, z), tag.clone());
         }
@@ -2882,11 +2876,11 @@ fn anvil_dim_entity_dir(dim: DimId) -> Option<String> {
 /// restores, and inventing one here would assert state this snapshot lacks.
 fn anvil_live_entity_tag(mob: &Mob) -> Option<AnvilNbt> {
     let spec = entity_spec_by_id(mob.etype)?;
-    let (x, y, z, yaw, pitch) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
-    let health = *mob.hp.lock().unwrap_or_else(|e| e.into_inner());
-    let motion = *mob.vel.lock().unwrap_or_else(|e| e.into_inner());
-    let fire = *mob.fire_ticks.lock().unwrap_or_else(|e| e.into_inner());
-    let air = *mob.air.lock().unwrap_or_else(|e| e.into_inner());
+    let (x, y, z, yaw, pitch) = *mob.pos.lock_unpoison();
+    let health = *mob.hp.lock_unpoison();
+    let motion = *mob.vel.lock_unpoison();
+    let fire = *mob.fire_ticks.lock_unpoison();
+    let air = *mob.air.lock_unpoison();
     let short = |v: i32| i16::try_from(v).unwrap_or(i16::MAX);
     Some(anvil_obj(&[
         ("id", anvil_s(spec.name)),
@@ -2947,7 +2941,7 @@ fn anvil_write_entity_regions(
         .into_iter()
         .map(|(dim, tag)| (dim, anvil_to_core_nbt(&tag)))
         .collect();
-    let known = anvil_lock(anvil_entity_chunks()).iter().copied().collect();
+    let known = anvil_entity_chunks().lock_unpoison().iter().copied().collect();
     let timestamp = anvil_region_timestamp();
     let (files, records, stored) =
         megu_state_store::anvil_codecs::entity::anvil_write_entity_regions_core(
@@ -2988,7 +2982,7 @@ fn anvil_write_entity_regions(
             },
         )?;
     {
-        let mut chunks = anvil_lock(anvil_entity_chunks());
+        let mut chunks = anvil_entity_chunks().lock_unpoison();
         for key in stored {
             if chunks.len() >= ANVIL_MAX_ENTITY_CHUNKS {
                 break;
@@ -4058,7 +4052,7 @@ mod anvil_vanilla_data_test_support {
     pub(super) fn anvil_record_entity_death(uuid: [u8; 16]) {
         /// Bound on retained tombstones, for the same reason as the record cap.
         const ANVIL_MAX_ENTITY_TOMBSTONES: usize = 65_536;
-        let mut tombstones = anvil_lock(anvil_entity_tombstones());
+        let mut tombstones = anvil_entity_tombstones().lock_unpoison();
         if tombstones.len() >= ANVIL_MAX_ENTITY_TOMBSTONES || tombstones.contains(&uuid) {
             return;
         }
@@ -4511,7 +4505,7 @@ fn playerdata_nbt_root(uuid: &[u8; 16], save: &PlayerSave) -> AnvilNbt {
         // `fabric:attachments`, `warden_spawn_tracker`,
         // `ShoulderEntityLeft`/`Right`, `RootVehicle`, ...) merges back
         // verbatim — never over an emitted key.
-        let preserved = anvil_lock(anvil_playerdata_preserved()).get(uuid).cloned();
+        let preserved = anvil_playerdata_preserved().lock_unpoison().get(uuid).cloned();
         if let Some(extras) = preserved {
             for (key, value) in extras {
                 map.entry(key).or_insert(value);
@@ -4591,14 +4585,14 @@ fn write_playerdata_dat(
 /// the owner here: position/dimension, health, food, saturation, exhaustion,
 /// inventory, ender chest, XP, absorption and gamemode all come from it.
 fn anvil_playerdata_records() -> Vec<([u8; 16], PlayerSave)> {
-    let mut players: std::collections::BTreeMap<[u8; 16], PlayerSave> = anvil_lock(saved_players())
+    let mut players: std::collections::BTreeMap<[u8; 16], PlayerSave> = saved_players().lock_unpoison()
         .iter()
         .map(|(uuid, save)| (*uuid, save.clone()))
         .collect();
     // Snapshot the client list before touching any per-client lock, so no
     // other holder of `clients()` waits on `saved_players` behind us.
     for client in client_snapshot() {
-        let inventory = anvil_lock(&client.inv).clone();
+        let inventory = client.inv.lock_unpoison().clone();
         let mut live = PlayerSave::capture(&client, client_dim_pos(&client), &inventory);
         // A typed bed/anchor record only exists in the persisted snapshot: the
         // live client tracks the stand point alone, so an equal point keeps the
@@ -4629,7 +4623,7 @@ fn anvil_playerdata_records() -> Vec<([u8; 16], PlayerSave)> {
 fn write_all_playerdata_dat(world_dir: &std::path::Path) -> Result<(usize, usize), String> {
     let players: Vec<([u8; 16], PlayerSave)> = anvil_playerdata_records();
     let dir = world_dir.join("playerdata");
-    let mut hashes = anvil_lock(anvil_playerdata_hashes());
+    let mut hashes = anvil_playerdata_hashes().lock_unpoison();
     let mut written = 0;
     let mut skipped = 0;
     for (uuid, save) in &players {
@@ -4666,7 +4660,7 @@ fn playerdata_read_generation(path: &std::path::Path) -> Result<AnvilPlayerdataR
 /// exactly the state a crash between the two renames leaves behind, and unlike
 /// `level.dat_old` this file is the only copy of that player.
 fn load_all_playerdata_dat(world_dir: &std::path::Path) -> Result<usize, String> {
-    anvil_lock(recipe_books()).clear();
+    recipe_books().lock_unpoison().clear();
     let candidates = megu_state_store::anvil_codecs::misc::playerdata_candidates(world_dir)?;
     let mut loaded = 0;
     for (uuid, live_path, backup_path) in candidates {
@@ -4705,14 +4699,14 @@ fn load_all_playerdata_dat(world_dir: &std::path::Path) -> Result<usize, String>
         }
         anvil_apply_playerdata_extensions(&uuid, &extras);
         {
-            let mut preserved = anvil_lock(anvil_playerdata_preserved());
+            let mut preserved = anvil_playerdata_preserved().lock_unpoison();
             if extras.is_empty() {
                 preserved.remove(&uuid);
             } else {
                 preserved.insert(uuid, extras);
             }
         }
-        anvil_lock(saved_players()).insert(uuid, save);
+        saved_players().lock_unpoison().insert(uuid, save);
         loaded += 1;
     }
     Ok(loaded)
@@ -4786,7 +4780,7 @@ fn live_anvil_save_dir(dir: &std::path::Path) -> Result<AnvilSaveSummary, String
     // Full-save and incremental paths take the transaction lock before the
     // persisted-hash lock, keeping one lock order across both writers.
     let _transaction = anvil_save_transaction_lock();
-    let mut hashes = anvil_lock(anvil_persisted_hashes());
+    let mut hashes = anvil_persisted_hashes().lock_unpoison();
     for ((dim, rx, rz), chunks) in by_region {
         let region = LiveSaveRegion {
             dir,
@@ -4825,7 +4819,7 @@ fn live_anvil_save_dir(dir: &std::path::Path) -> Result<AnvilSaveSummary, String
     // A merged full save persists everything the incremental queue tracked:
     // the queued entries are durable now, so the queue starts the next tick
     // empty rather than re-checking what was just written.
-    anvil_lock(anvil_incremental_saves()).drain_pending();
+    anvil_incremental_saves().lock_unpoison().drain_pending();
     if anvil_save_trace_enabled() {
         eprintln!(
             "[anvil] saved dir={} regions={} players={} ms={}",
@@ -5013,7 +5007,7 @@ fn live_anvil_save_tick(dir: &std::path::Path) -> Result<AnvilIncrementalSaveSum
         .collect();
     let mut summary = AnvilIncrementalSaveSummary::default();
     {
-        let mut queue = anvil_lock(anvil_incremental_saves());
+        let mut queue = anvil_incremental_saves().lock_unpoison();
         for (&(dim, cx, cz), cells) in &snapshot {
             // Pacing estimate only: ~8 bytes per overlay cell plus one sector
             // of header/NBT slack bounds the tick's byte leg within an order
@@ -5097,7 +5091,7 @@ fn snapshot_unified_block_entities(
     items_at: &mut HashSet<(i32, i32, i32)>,
 ) {
     let records: Vec<((i32, i32, i32), AnvilNbt, bool, bool, Option<&'static str>)> = {
-        let store = anvil_lock(unified_block_entities());
+        let store = unified_block_entities().lock_unpoison();
         let mut out: Vec<_> = store
             .iter_in_chunk(dim, cx, cz)
             .filter(|(_, entity)| !matches!(entity, BlockEntity::MobSpawner(_)))
@@ -5242,7 +5236,7 @@ fn flush_single_chunk_to_anvil_dir_outcome(
         skipped_unchanged: false,
     };
     {
-        let mut hashes = anvil_lock(anvil_persisted_hashes());
+        let mut hashes = anvil_persisted_hashes().lock_unpoison();
         if anvil_payload_unchanged(
             key.clone(),
             fresh_hash,
@@ -5290,7 +5284,7 @@ fn flush_single_chunk_to_anvil_dir_outcome(
             };
             let key: DimBlockPos = (dim, x, y, z);
             let id = anvil_str(entity, "id").unwrap_or_default();
-            anvil_lock(anvil_block_entities()).insert(key, entity.clone());
+            anvil_block_entities().lock_unpoison().insert(key, entity.clone());
             if id.ends_with(":sign") || id.ends_with(":hanging_sign") {
                 apply_chunk_sign(key, entity);
             }
@@ -5299,8 +5293,7 @@ fn flush_single_chunk_to_anvil_dir_outcome(
             }
             if id == "minecraft:mob_spawner" {
                 generated_content()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .spawners
                     .insert((dim, (x, y, z)), entity.clone());
             }
@@ -5309,7 +5302,7 @@ fn flush_single_chunk_to_anvil_dir_outcome(
                 "minecraft:bell" | "minecraft:sculk_catalyst" | "minecraft:beehive" | "minecraft:conduit"
             ) {
                 if let Some(be) = BlockEntity::from_anvil_nbt(entity) {
-                    anvil_lock(unified_block_entities()).insert(key, be);
+                    unified_block_entities().lock_unpoison().insert(key, be);
                 }
             }
             if !restore_live_block_entity(key, entity) && !apply_chunk_container(key, &id, entity) {
@@ -5345,9 +5338,9 @@ fn flush_single_chunk_to_anvil_dir_outcome(
             },
         };
         if sign.is_empty_default() {
-            anvil_lock(unified_block_entities()).remove_sign(key);
+            unified_block_entities().lock_unpoison().remove_sign(key);
         } else {
-            anvil_lock(unified_block_entities()).insert(key, BlockEntity::Sign(sign));
+            unified_block_entities().lock_unpoison().insert(key, BlockEntity::Sign(sign));
         }
     }
 
@@ -5384,7 +5377,7 @@ fn flush_single_chunk_to_anvil_dir_outcome(
         match ContainerKind::for_block(id) {
             Some(ContainerKind::Furnace) => {
                 if let Some(be) = BlockEntity::from_anvil_nbt(entity) {
-                    anvil_lock(unified_block_entities()).insert(key, be);
+                    unified_block_entities().lock_unpoison().insert(key, be);
                     wake_furnace_at(key.0, key.1, key.2, key.3);
                     true
                 } else {
@@ -5392,7 +5385,7 @@ fn flush_single_chunk_to_anvil_dir_outcome(
                 }
             }
             Some(_) => {
-                anvil_lock(unified_block_entities()).insert(
+                unified_block_entities().lock_unpoison().insert(
                     key,
                     BlockEntity::Container(UnifiedContainerBe {
                         kind: ContainerBeKind::from_block_name(id),
@@ -5403,7 +5396,7 @@ fn flush_single_chunk_to_anvil_dir_outcome(
             }
             None if id == "minecraft:brewing_stand" => {
                 if let Some(be) = BlockEntity::from_anvil_nbt(entity) {
-                    anvil_lock(unified_block_entities()).insert(key, be);
+                    unified_block_entities().lock_unpoison().insert(key, be);
                     true
                 } else {
                     false
@@ -5423,7 +5416,7 @@ fn flush_single_chunk_to_anvil_dir_outcome(
         let Some(table) = anvil_str(entity, "LootTable") else {
             return;
         };
-        anvil_lock(unified_block_entities()).insert(
+        unified_block_entities().lock_unpoison().insert(
             key,
             BlockEntity::Container(UnifiedContainerBe {
                 kind: ContainerBeKind::from_block_name(id),
@@ -6026,23 +6019,23 @@ let mut rules = Vec::new();
             // spawn point, border, gamerules and block entities together.
             let w = world().read_all();
             let spawn = {
-                let store = anvil_lock(&WORLD_SPAWN);
+                let store = WORLD_SPAWN.lock_unpoison();
                 *store
             };
             let border = {
-                let store = anvil_lock(world_border());
+                let store = world_border().lock_unpoison();
                 *store
             };
             let rules = {
-                let store = anvil_lock(command_gamerules());
+                let store = command_gamerules().lock_unpoison();
                 store.clone()
             };
             let entities = {
-                let store = anvil_lock(anvil_block_entities());
+                let store = anvil_block_entities().lock_unpoison();
                 store.clone()
             };
             let sign_entries: Vec<(DimBlockPos, Option<UnifiedSignBe>)> = {
-                let store = anvil_lock(unified_block_entities());
+                let store = unified_block_entities().lock_unpoison();
                 sign_keys.iter().map(|&k| (k, store.sign(k).cloned())).collect()
             };
             Self {
@@ -6073,18 +6066,18 @@ let mut rules = Vec::new();
     impl std::ops::Drop for AnvilWorldFixture {
         fn drop(&mut self) {
             WORLD_SEED.store(self.seed, Ordering::Relaxed);
-            *anvil_lock(&WORLD_SPAWN) = self.spawn;
+            *WORLD_SPAWN.lock_unpoison() = self.spawn;
             WORLD_TIME.store(self.time, Ordering::Relaxed);
             DIFFICULTY.store(self.difficulty, Ordering::Relaxed);
             RAINING.store(self.raining, Ordering::Relaxed);
             THUNDERING.store(self.thundering, Ordering::Relaxed);
             DEFAULT_GAME_MODE.store(self.game_mode, Ordering::Relaxed);
-            *anvil_lock(world_border()) = self.border;
+            *world_border().lock_unpoison() = self.border;
             let restored = std::mem::take(&mut self.rules);
             for (&name, &val) in &restored {
                 gamerule_atomic_store(name, val);
             }
-            *anvil_lock(command_gamerules()) = restored;
+            *command_gamerules().lock_unpoison() = restored;
             GR_KEEP_INVENTORY.store(self.rule_keep, Ordering::Relaxed);
             GR_DAYLIGHT_CYCLE.store(self.rule_day, Ordering::Relaxed);
             GR_WEATHER_CYCLE.store(self.rule_weather, Ordering::Relaxed);
@@ -6094,8 +6087,8 @@ let mut rules = Vec::new();
             GR_MOB_LOOT.store(self.rule_loot, Ordering::Relaxed);
             GR_MAX_ENTITY_CRAMMING.store(self.rule_cram, Ordering::Relaxed);
             world().restore_all(std::mem::take(&mut self.world_snapshot));
-            *anvil_lock(anvil_block_entities()) = std::mem::take(&mut self.entities);
-            let mut s = anvil_lock(unified_block_entities());
+            *anvil_block_entities().lock_unpoison() = std::mem::take(&mut self.entities);
+            let mut s = unified_block_entities().lock_unpoison();
             for (key, entry) in self.sign_entries.drain(..) {
                 match entry {
                     Some(sign) => {
@@ -6135,8 +6128,8 @@ let mut rules = Vec::new();
             w.insert(nether, HashMap::from([(local_idx(2, 40, 3), netherrack)]));
             w.insert(end, HashMap::from([(local_idx(4, 50, 5), end_stone)]));
         }
-        anvil_lock(anvil_block_entities()).clear();
-        anvil_lock(unified_block_entities()).with_sign_mut(sign_key, false, |sign| {
+        anvil_block_entities().lock_unpoison().clear();
+        unified_block_entities().lock_unpoison().with_sign_mut(sign_key, false, |sign| {
             sign.front_lines = [
                 "first".into(),
                 "second".into(),
@@ -6145,20 +6138,20 @@ let mut rules = Vec::new();
             ];
         });
         WORLD_SEED.store(0x1234_5678_9abc_def0, Ordering::Relaxed);
-        *anvil_lock(&WORLD_SPAWN) = (12.5, 72.0, -34.5, 45.0);
+        *WORLD_SPAWN.lock_unpoison() = (12.5, 72.0, -34.5, 45.0);
         WORLD_TIME.store(131_000, Ordering::Relaxed);
         DIFFICULTY.store(3, Ordering::Relaxed);
         RAINING.store(5_000, Ordering::Relaxed);
         THUNDERING.store(300, Ordering::Relaxed);
         {
-            let mut rules = anvil_lock(command_gamerules());
+            let mut rules = command_gamerules().lock_unpoison();
             rules.insert("keepInventory", 1);
             rules.insert("randomTickSpeed", 9);
         }
         GR_KEEP_INVENTORY.store(1, Ordering::Relaxed);
         gamerule_atomic_store("randomTickSpeed", 9);
         {
-            let mut border = anvil_lock(world_border());
+            let mut border = world_border().lock_unpoison();
             border.center_x = 100.5;
             border.center_z = -20.25;
             border.old_size = 8_000.0;
@@ -6269,19 +6262,19 @@ let mut rules = Vec::new();
         assert_eq!(overlay_block_dim(DimId::Nether, 2, 40, 3), Some(netherrack));
         assert_eq!(overlay_block_dim(DimId::End, 4, 50, 5), Some(end_stone));
         assert_eq!(WORLD_SEED.load(Ordering::Relaxed), 0x1234_5678_9abc_def0);
-        assert_eq!(*anvil_lock(&WORLD_SPAWN), (12.5, 72.0, -34.5, 45.0));
+        assert_eq!(*WORLD_SPAWN.lock_unpoison(), (12.5, 72.0, -34.5, 45.0));
         assert_eq!(WORLD_TIME.load(Ordering::Relaxed), 131_000);
         assert_eq!(DIFFICULTY.load(Ordering::Relaxed), 3);
         assert_eq!(RAINING.load(Ordering::Relaxed), 5_000);
         assert_eq!(THUNDERING.load(Ordering::Relaxed), 300);
         {
-            let rules = anvil_lock(command_gamerules());
+            let rules = command_gamerules().lock_unpoison();
             assert_eq!(rules["keepInventory"], 1);
             assert_eq!(rules["randomTickSpeed"], 9);
         }
         assert_eq!(GR_KEEP_INVENTORY.load(Ordering::Relaxed), 1);
         {
-            let b = *anvil_lock(world_border());
+            let b = *world_border().lock_unpoison();
             assert_eq!(
                 (b.center_x, b.center_z, b.new_size),
                 (100.5, -20.25, 8_000.0)
@@ -6289,13 +6282,13 @@ let mut rules = Vec::new();
             assert_eq!((b.warning_blocks, b.warning_time_secs), (10, 20));
         }
         assert_eq!(
-            anvil_lock(unified_block_entities())
+            unified_block_entities().lock_unpoison()
                 .sign(sign_key)
                 .unwrap()
                 .front_lines[..2],
             ["first".to_string(), "second".to_string()]
         );
-        assert!(anvil_lock(anvil_block_entities()).contains_key(&(DimId::Overworld, 3, 80, 3)));
+        assert!(anvil_block_entities().lock_unpoison().contains_key(&(DimId::Overworld, 3, 80, 3)));
 
         // Second cycle: export the now-applied world and re-import it; both the
         // blocks and the sign entity survive a full export -> import -> export
@@ -6650,7 +6643,7 @@ let mut rules = Vec::new();
             );
         }
         WORLD_SEED.store(0x0123_4567_89ab_cdef, Ordering::Relaxed);
-        *anvil_lock(&WORLD_SPAWN) = (8.5, 65.0, -3.5, 90.0);
+        *WORLD_SPAWN.lock_unpoison() = (8.5, 65.0, -3.5, 90.0);
         WORLD_TIME.store(77_000, Ordering::Relaxed);
 
         let dir = anvil_tmp_dir("live-rt");
@@ -6671,7 +6664,7 @@ let mut rules = Vec::new();
         // Wipe live state, then the load must bring it all back.
         world().clear();
         WORLD_SEED.store(0, Ordering::Relaxed);
-        *anvil_lock(&WORLD_SPAWN) = (0.5, 0.0, 0.5, 0.0);
+        *WORLD_SPAWN.lock_unpoison() = (0.5, 0.0, 0.5, 0.0);
         WORLD_TIME.store(0, Ordering::Relaxed);
         let load = live_anvil_load_dir(&dir).unwrap();
         assert!(!load.initialized);
@@ -6688,7 +6681,7 @@ let mut rules = Vec::new();
         );
         assert_eq!(overlay_block_dim(DimId::End, 4, 50, -5), Some(end_stone));
         assert_eq!(WORLD_SEED.load(Ordering::Relaxed), 0x0123_4567_89ab_cdef);
-        assert_eq!(*anvil_lock(&WORLD_SPAWN), (8.5, 65.0, -3.5, 90.0));
+        assert_eq!(*WORLD_SPAWN.lock_unpoison(), (8.5, 65.0, -3.5, 90.0));
         assert_eq!(WORLD_TIME.load(Ordering::Relaxed), 77_000);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -6855,7 +6848,7 @@ let mut rules = Vec::new();
                 forced: true,
             }),
         };
-        anvil_lock(saved_players()).insert(uuid, save.clone());
+        saved_players().lock_unpoison().insert(uuid, save.clone());
 
         let written = live_anvil_save_dir(&dir).unwrap();
         assert_eq!(written.players_written, 1);
@@ -6868,10 +6861,10 @@ let mut rules = Vec::new();
         assert!(!file.with_extension("tmp").exists());
 
         // Fresh state: the reload must restore every field from disk alone.
-        anvil_lock(saved_players()).clear();
+        saved_players().lock_unpoison().clear();
         let loaded = live_anvil_load_dir(&dir).unwrap();
         assert_eq!(loaded.players_loaded, 1);
-        let restored = anvil_lock(saved_players())
+        let restored = saved_players().lock_unpoison()
             .get(&uuid)
             .cloned()
             .expect("player restored");
@@ -7114,8 +7107,8 @@ let mut rules = Vec::new();
         let dir = anvil_tmp_dir("export-playerdata");
         let uuid = [0x3Cu8; 16];
         let sword = name_to_item("minecraft:iron_sword").expect("iron sword item");
-        let saved_before = std::mem::take(&mut *anvil_lock(saved_players()));
-        anvil_lock(saved_players()).clear();
+        let saved_before = std::mem::take(&mut *saved_players().lock_unpoison());
+        saved_players().lock_unpoison().clear();
         let mut save = bare_player_save();
         save.inventory.insert(36i16, (sword, 1u8, Vec::new()));
         save.ender_chest.insert(0i16, (sword, 2u8, Vec::new()));
@@ -7126,7 +7119,7 @@ let mut rules = Vec::new();
             angle: -45.0,
             forced: false,
         });
-        anvil_lock(saved_players()).insert(uuid, save.clone());
+        saved_players().lock_unpoison().insert(uuid, save.clone());
 
         let report = export_anvil_world(&dir).unwrap();
         assert_eq!(report.players_written, 1);
@@ -7157,7 +7150,7 @@ let mut rules = Vec::new();
             "the anchor block, one below the stand point"
         );
 
-        *anvil_lock(saved_players()) = saved_before;
+        *saved_players().lock_unpoison() = saved_before;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -7242,7 +7235,7 @@ let mut rules = Vec::new();
             0,
             "a corrupt .dat restores nobody and fails nobody else"
         );
-        assert!(anvil_lock(saved_players()).is_empty());
+        assert!(saved_players().lock_unpoison().is_empty());
         assert!(
             !corrupt.exists(),
             "the corrupt file no longer holds the live name"
@@ -7475,7 +7468,7 @@ let mut rules = Vec::new();
             }
         }
         // A tight budget forces multi-tick drainage.
-        anvil_lock(anvil_incremental_saves()).budget = IncrementalSaveBudget {
+        anvil_incremental_saves().lock_unpoison().budget = IncrementalSaveBudget {
             max_chunks_per_tick: 1,
             max_bytes_per_tick: usize::MAX,
         };
@@ -7508,12 +7501,12 @@ let mut rules = Vec::new();
         assert_eq!(skipped, flushed, "every drain of an unchanged chunk skips");
         assert_eq!(bytes, 0, "skipped chunks commit zero bytes");
         // Restore the default budget for other tests sharing the process.
-        anvil_lock(anvil_incremental_saves()).budget = IncrementalSaveBudget::default();
+        anvil_incremental_saves().lock_unpoison().budget = IncrementalSaveBudget::default();
         // A full save after partial queue work drains everything and clears
         // the queue.
         let save = live_anvil_save_dir(&dir).unwrap();
         assert!(save.chunks_written <= 2);
-        assert_eq!(anvil_lock(anvil_incremental_saves()).len(), 0);
+        assert_eq!(anvil_incremental_saves().lock_unpoison().len(), 0);
         let region = read_region_file(&dir.join("region").join("r.0.0.mca")).unwrap();
         assert!(region.chunks.contains_key(&(0, 0)));
         assert!(region.chunks.contains_key(&(1, 0)));
@@ -7778,7 +7771,7 @@ mod anvil_dim_tests {
     fn custom_dimension_maps_to_the_vanilla_dimensions_path() {
         let _world = crate::world_guard();
         let _gen = worldgen::lock_gen_for_tests();
-        let _guard = anvil_lock(&ANVIL_DIM_LOCK);
+        let _guard = ANVIL_DIM_LOCK.lock_unpoison();
         worldgen::reset_dimension_registry();
         let sources = vec![worldgen::DatapackDimensionSource::Entries(vec![
             (
@@ -7861,7 +7854,7 @@ mod anvil_dim_tests {
     fn live_save_region_skips_unregistered_dimension_without_panicking() {
         let _world = crate::world_guard();
         let _gen = worldgen::lock_gen_for_tests();
-        let _guard = anvil_lock(&ANVIL_DIM_LOCK);
+        let _guard = ANVIL_DIM_LOCK.lock_unpoison();
         worldgen::reset_dimension_registry();
         let unregistered = DimId::from_raw(200);
         assert_eq!(
@@ -7905,7 +7898,7 @@ mod anvil_dim_tests {
     fn live_save_and_export_skip_unregistered_dimension_overlay() {
         let _world = crate::world_guard();
         let _gen = worldgen::lock_gen_for_tests();
-        let _guard = anvil_lock(&ANVIL_DIM_LOCK);
+        let _guard = ANVIL_DIM_LOCK.lock_unpoison();
         worldgen::reset_dimension_registry();
         let unregistered = DimId::from_raw(200);
         let prior = world().snapshot();
@@ -7984,31 +7977,31 @@ mod anvil_lossless_tests {
         fn new() -> Self {
             let _world = crate::world_guard();
             let _gen = worldgen::lock_gen_for_tests();
-            let _dim = anvil_lock(&ANVIL_LOSSLESS_DIM_LOCK);
+            let _dim = ANVIL_LOSSLESS_DIM_LOCK.lock_unpoison();
             worldgen::reset_dimension_registry();
             let fixture = LosslessFixture {
                 world: world().snapshot(),
-                block_entities: anvil_lock(anvil_block_entities()).clone(),
-                chunk_preserved: anvil_lock(anvil_chunk_preserved()).clone(),
-                tombstones: anvil_lock(anvil_block_tombstones()).clone(),
-                section_biomes: anvil_lock(anvil_section_biomes()).clone(),
-                player_preserved: anvil_lock(anvil_playerdata_preserved()).clone(),
-                saved: anvil_lock(saved_players()).clone(),
-                persisted: anvil_lock(anvil_persisted_hashes()).clone(),
-                playerdata_hashes: anvil_lock(anvil_playerdata_hashes()).clone(),
+                block_entities: anvil_block_entities().lock_unpoison().clone(),
+                chunk_preserved: anvil_chunk_preserved().lock_unpoison().clone(),
+                tombstones: anvil_block_tombstones().lock_unpoison().clone(),
+                section_biomes: anvil_section_biomes().lock_unpoison().clone(),
+                player_preserved: anvil_playerdata_preserved().lock_unpoison().clone(),
+                saved: saved_players().lock_unpoison().clone(),
+                persisted: anvil_persisted_hashes().lock_unpoison().clone(),
+                playerdata_hashes: anvil_playerdata_hashes().lock_unpoison().clone(),
                 _world,
                 _gen,
                 _dim,
             };
             world().clear();
-            anvil_lock(anvil_block_entities()).clear();
-            anvil_lock(anvil_chunk_preserved()).clear();
-            anvil_lock(anvil_block_tombstones()).clear();
-            anvil_lock(anvil_section_biomes()).clear();
-            anvil_lock(anvil_playerdata_preserved()).clear();
-            anvil_lock(saved_players()).clear();
-            anvil_lock(anvil_persisted_hashes()).clear();
-            anvil_lock(anvil_playerdata_hashes()).clear();
+            anvil_block_entities().lock_unpoison().clear();
+            anvil_chunk_preserved().lock_unpoison().clear();
+            anvil_block_tombstones().lock_unpoison().clear();
+            anvil_section_biomes().lock_unpoison().clear();
+            anvil_playerdata_preserved().lock_unpoison().clear();
+            saved_players().lock_unpoison().clear();
+            anvil_persisted_hashes().lock_unpoison().clear();
+            anvil_playerdata_hashes().lock_unpoison().clear();
             fixture
         }
     }
@@ -8016,14 +8009,14 @@ mod anvil_lossless_tests {
     impl std::ops::Drop for LosslessFixture {
         fn drop(&mut self) {
             world().restore_all(std::mem::take(&mut self.world));
-            *anvil_lock(anvil_block_entities()) = std::mem::take(&mut self.block_entities);
-            *anvil_lock(anvil_chunk_preserved()) = std::mem::take(&mut self.chunk_preserved);
-            *anvil_lock(anvil_block_tombstones()) = std::mem::take(&mut self.tombstones);
-            *anvil_lock(anvil_section_biomes()) = std::mem::take(&mut self.section_biomes);
-            *anvil_lock(anvil_playerdata_preserved()) = std::mem::take(&mut self.player_preserved);
-            *anvil_lock(saved_players()) = std::mem::take(&mut self.saved);
-            *anvil_lock(anvil_persisted_hashes()) = std::mem::take(&mut self.persisted);
-            *anvil_lock(anvil_playerdata_hashes()) = std::mem::take(&mut self.playerdata_hashes);
+            *anvil_block_entities().lock_unpoison() = std::mem::take(&mut self.block_entities);
+            *anvil_chunk_preserved().lock_unpoison() = std::mem::take(&mut self.chunk_preserved);
+            *anvil_block_tombstones().lock_unpoison() = std::mem::take(&mut self.tombstones);
+            *anvil_section_biomes().lock_unpoison() = std::mem::take(&mut self.section_biomes);
+            *anvil_playerdata_preserved().lock_unpoison() = std::mem::take(&mut self.player_preserved);
+            *saved_players().lock_unpoison() = std::mem::take(&mut self.saved);
+            *anvil_persisted_hashes().lock_unpoison() = std::mem::take(&mut self.persisted);
+            *anvil_playerdata_hashes().lock_unpoison() = std::mem::take(&mut self.playerdata_hashes);
             worldgen::reset_dimension_registry();
         }
     }
@@ -8728,10 +8721,10 @@ mod anvil_container_save_tests {
             let _world = crate::world_guard();
             let _gen = worldgen::lock_gen_for_tests();
             let world_cells = world().snapshot();
-            let block_entities = anvil_lock(anvil_block_entities()).clone();
-            let saved_entity_containers = anvil_lock(entity_containers()).clone();
-            let unified = anvil_lock(unified_block_entities()).clone();
-            let persisted = anvil_lock(anvil_persisted_hashes()).clone();
+            let block_entities = anvil_block_entities().lock_unpoison().clone();
+            let saved_entity_containers = entity_containers().lock_unpoison().clone();
+            let unified = unified_block_entities().lock_unpoison().clone();
+            let persisted = anvil_persisted_hashes().lock_unpoison().clone();
             let fixture = ContainerSaveFixture {
                 world: world_cells,
                 block_entities,
@@ -8742,10 +8735,10 @@ mod anvil_container_save_tests {
                 _gen,
             };
             world().clear();
-            anvil_lock(anvil_block_entities()).clear();
-            anvil_lock(entity_containers()).clear();
-            anvil_lock(unified_block_entities()).clear();
-            anvil_lock(anvil_persisted_hashes()).clear();
+            anvil_block_entities().lock_unpoison().clear();
+            entity_containers().lock_unpoison().clear();
+            unified_block_entities().lock_unpoison().clear();
+            anvil_persisted_hashes().lock_unpoison().clear();
             fixture
         }
     }
@@ -8753,10 +8746,10 @@ mod anvil_container_save_tests {
     impl std::ops::Drop for ContainerSaveFixture {
         fn drop(&mut self) {
             world().restore_all(std::mem::take(&mut self.world));
-            *anvil_lock(anvil_block_entities()) = std::mem::take(&mut self.block_entities);
-            *anvil_lock(entity_containers()) = std::mem::take(&mut self.entity_containers);
-            *anvil_lock(unified_block_entities()) = std::mem::take(&mut self.unified);
-            *anvil_lock(anvil_persisted_hashes()) = std::mem::take(&mut self.persisted);
+            *anvil_block_entities().lock_unpoison() = std::mem::take(&mut self.block_entities);
+            *entity_containers().lock_unpoison() = std::mem::take(&mut self.entity_containers);
+            *unified_block_entities().lock_unpoison() = std::mem::take(&mut self.unified);
+            *anvil_persisted_hashes().lock_unpoison() = std::mem::take(&mut self.persisted);
         }
     }
 
@@ -8865,25 +8858,25 @@ mod anvil_container_save_tests {
             (1, coal_id.clone()),
             (2, ingot_id.clone()),
         ]);
-        anvil_lock(unified_block_entities()).insert_container_items(chest_pos, chest_slots.clone());
-        anvil_lock(unified_block_entities()).insert_container_items(shulker_pos, shulker_slots.clone());
-        anvil_lock(unified_block_entities()).insert_furnace(furnace_pos, furnace);
+        unified_block_entities().lock_unpoison().insert_container_items(chest_pos, chest_slots.clone());
+        unified_block_entities().lock_unpoison().insert_container_items(shulker_pos, shulker_slots.clone());
+        unified_block_entities().lock_unpoison().insert_furnace(furnace_pos, furnace);
 
         let summary = live_anvil_save_dir(&dir).expect("full save succeeds");
         assert!(summary.chunks_written >= 1, "the dirty chunk reached disk");
 
         // Non-evicting: every live container is still in its own store.
         assert_eq!(
-            anvil_lock(unified_block_entities()).container_items(chest_pos),
+            unified_block_entities().lock_unpoison().container_items(chest_pos),
             Some(&chest_slots),
             "a save must not consume the live chest"
         );
         assert_eq!(
-            anvil_lock(unified_block_entities()).container_items(shulker_pos),
+            unified_block_entities().lock_unpoison().container_items(shulker_pos),
             Some(&shulker_slots),
             "a save must not consume the live shulker box"
         );
-        let kept = anvil_lock(unified_block_entities())
+        let kept = unified_block_entities().lock_unpoison()
             .furnace(furnace_pos)
             .expect("a save must not consume the live furnace")
             .clone();
@@ -8929,7 +8922,7 @@ mod anvil_container_save_tests {
         dirty_chunk(DimId::Overworld, cx, cz);
         let chest_pos: DimBlockPos = (DimId::Overworld, cx * 16 + 4, 66, cz * 16 + 5);
         plant_block(DimId::Overworld, chest_pos, "chest");
-        anvil_lock(anvil_block_entities()).insert(
+        anvil_block_entities().lock_unpoison().insert(
             chest_pos,
             anvil_obj(&[
                 ("id", anvil_s("minecraft:chest")),
@@ -8945,7 +8938,7 @@ mod anvil_container_save_tests {
         let apple = name_to_item("minecraft:golden_apple").expect("golden apple item");
         let mut slots: HashMap<i16, Stack> = HashMap::new();
         slots.insert(0, (apple, 2, Vec::new()));
-        anvil_lock(unified_block_entities()).insert_container_items(chest_pos, slots.clone());
+        unified_block_entities().lock_unpoison().insert_container_items(chest_pos, slots.clone());
 
         live_anvil_save_dir(&dir).expect("full save succeeds");
 
@@ -8992,13 +8985,13 @@ mod anvil_container_save_tests {
         let coal = name_to_item("minecraft:coal").expect("coal item");
         let mut chest_slots: HashMap<i16, Stack> = HashMap::new();
         chest_slots.insert(0, (diamond, 5, Vec::new()));
-        anvil_lock(unified_block_entities()).insert_container_items(chest_pos, chest_slots.clone());
+        unified_block_entities().lock_unpoison().insert_container_items(chest_pos, chest_slots.clone());
         let mut furnace = Furnace::empty();
         furnace.input = (diamond, 3, Vec::new());
         furnace.fuel = (coal, 2, Vec::new());
         furnace.burn_left = 90;
         furnace.progress = 12;
-        anvil_lock(unified_block_entities()).insert_furnace(furnace_pos, furnace);
+        unified_block_entities().lock_unpoison().insert_furnace(furnace_pos, furnace);
 
         let report = export_anvil_world(&dir).expect("export succeeds");
         assert_eq!(report.chunks_written, 1);
@@ -9139,7 +9132,7 @@ mod anvil_save_interop_tests {
     impl LevelWriteGuard {
         fn new() -> Self {
             LevelWriteGuard {
-                preserved: std::mem::take(&mut *anvil_lock(anvil_level_preserved())),
+                preserved: std::mem::take(&mut *anvil_level_preserved().lock_unpoison()),
                 world_age: ANVIL_WORLD_AGE.load(Ordering::Relaxed),
             }
         }
@@ -9147,7 +9140,7 @@ mod anvil_save_interop_tests {
 
     impl std::ops::Drop for LevelWriteGuard {
         fn drop(&mut self) {
-            *anvil_lock(anvil_level_preserved()) = std::mem::take(&mut self.preserved);
+            *anvil_level_preserved().lock_unpoison() = std::mem::take(&mut self.preserved);
             ANVIL_WORLD_AGE.store(self.world_age, Ordering::Relaxed);
         }
     }
@@ -9503,7 +9496,7 @@ mod anvil_mod_extras_tests {
         assert_eq!(report.saved_data_files["minecraft:overworld"], 2);
 
         // The write pass publishes both documents under that dimension's `data/`.
-        anvil_lock(anvil_saved_data()).insert("minecraft:overworld".to_owned(), lane);
+        anvil_saved_data().lock_unpoison().insert("minecraft:overworld".to_owned(), lane);
         let out = dir.join("out");
         assert_eq!(
             anvil_write_saved_data(&out, &AnvilExportOptions::default()).unwrap(),
@@ -9523,7 +9516,7 @@ mod anvil_mod_extras_tests {
             anvil_write_saved_data(&out, &AnvilExportOptions::default()).unwrap(),
             0
         );
-        anvil_lock(anvil_saved_data()).clear();
+        anvil_saved_data().lock_unpoison().clear();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -9578,7 +9571,7 @@ let dir = tmp_dir("preserve");
         assert_eq!(report.chunk_errors.len(), 3, "{:?}", report.chunk_errors);
 
         // The refused documents go back out byte-for-byte instead of being dropped.
-        anvil_lock(anvil_saved_data()).insert("minecraft:overworld".to_owned(), lane);
+        anvil_saved_data().lock_unpoison().insert("minecraft:overworld".to_owned(), lane);
         let out = dir.join("out");
         assert_eq!(
             anvil_write_saved_data(&out, &AnvilExportOptions::default()).unwrap(),
@@ -9590,7 +9583,7 @@ let dir = tmp_dir("preserve");
         );
         assert!(out.join("data").join("no_envelope.dat").is_file());
         assert!(!out.join("data").join("bad name.dat").exists());
-        anvil_lock(anvil_saved_data()).clear();
+        anvil_saved_data().lock_unpoison().clear();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -9636,7 +9629,7 @@ let dir = tmp_dir("per-dimension");
         assert_eq!(uses("minecraft:the_nether"), Some(DataValue::Int(2)));
 
         {
-            let mut global = anvil_lock(anvil_saved_data());
+            let mut global = anvil_saved_data().lock_unpoison();
             global.clear();
             global.extend(lanes);
         }
@@ -9651,7 +9644,7 @@ let dir = tmp_dir("per-dimension");
             !out.join("DIM1").exists(),
             "a dimension with no aux data creates no directory"
         );
-        anvil_lock(anvil_saved_data()).clear();
+        anvil_saved_data().lock_unpoison().clear();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -9684,7 +9677,7 @@ let dir = tmp_dir("stamp");
         )
         .unwrap();
         assert_eq!(lane.store.len(), 1, "{:?}", report.chunk_errors);
-        anvil_lock(anvil_saved_data()).insert("minecraft:overworld".to_owned(), lane);
+        anvil_saved_data().lock_unpoison().insert("minecraft:overworld".to_owned(), lane);
 
         let out = dir.join("out");
         let options = AnvilExportOptions {
@@ -9704,7 +9697,7 @@ let dir = tmp_dir("stamp");
             1,
             "a Mod's own envelope key survives the stamp"
         );
-        anvil_lock(anvil_saved_data()).clear();
+        anvil_saved_data().lock_unpoison().clear();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -9732,7 +9725,7 @@ let dir = tmp_dir("mismatched");
         assert_eq!(lane.verbatim.get("future_state"), Some(&future));
         assert_eq!(report.chunk_errors.len(), 1, "{:?}", report.chunk_errors);
 
-        anvil_lock(anvil_saved_data()).insert("minecraft:overworld".to_owned(), lane);
+        anvil_saved_data().lock_unpoison().insert("minecraft:overworld".to_owned(), lane);
         let out = dir.join("out");
         assert_eq!(
             anvil_write_saved_data(&out, &AnvilExportOptions::default()).unwrap(),
@@ -9743,7 +9736,7 @@ let dir = tmp_dir("mismatched");
             future,
             "the export must not claim a datafix it never ran"
         );
-        anvil_lock(anvil_saved_data()).clear();
+        anvil_saved_data().lock_unpoison().clear();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -9780,7 +9773,7 @@ let dir = tmp_dir("limits");
         );
         assert_eq!(report.chunk_errors.len(), 1, "{:?}", report.chunk_errors);
 
-        anvil_lock(anvil_saved_data()).insert("minecraft:overworld".to_owned(), lane);
+        anvil_saved_data().lock_unpoison().insert("minecraft:overworld".to_owned(), lane);
         let out = dir.join("out");
         assert_eq!(
             anvil_write_saved_data(&out, &AnvilExportOptions::default()).unwrap(),
@@ -9788,7 +9781,7 @@ let dir = tmp_dir("limits");
         );
         assert!(out.join("data").join("first.dat").is_file());
         assert!(out.join("data").join("second.dat").is_file());
-        anvil_lock(anvil_saved_data()).clear();
+        anvil_saved_data().lock_unpoison().clear();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -9863,7 +9856,7 @@ let dir = tmp_dir("limits");
         anvil_remember_block_entity_extras(key, &plain);
         let merged = anvil_merge_block_entity_extras(key, plain.clone());
         assert_eq!(merged, plain);
-        anvil_lock(anvil_block_entity_extras()).clear();
+        anvil_block_entity_extras().lock_unpoison().clear();
     }
 }
 
@@ -9930,7 +9923,7 @@ mod a1_p0_level_dat_world_settings_tests {
             let world = crate::world_guard();
             WorldSettingsFixture {
                 seed: WORLD_SEED.load(Ordering::Relaxed),
-                spawn: *anvil_lock(&WORLD_SPAWN),
+                spawn: *WORLD_SPAWN.lock_unpoison(),
                 time: WORLD_TIME.load(Ordering::Relaxed),
                 world_age: ANVIL_WORLD_AGE.load(Ordering::Relaxed),
                 difficulty: DIFFICULTY.load(Ordering::Relaxed),
@@ -9939,8 +9932,8 @@ mod a1_p0_level_dat_world_settings_tests {
                 allow_commands: ALLOW_COMMANDS.load(Ordering::Relaxed),
                 raining: RAINING.load(Ordering::Relaxed),
                 thundering: THUNDERING.load(Ordering::Relaxed),
-                border: *anvil_lock(world_border()),
-                preserved: anvil_lock(anvil_level_preserved()).clone(),
+                border: *world_border().lock_unpoison(),
+                preserved: anvil_level_preserved().lock_unpoison().clone(),
                 _world: world,
             }
         }
@@ -9957,7 +9950,7 @@ mod a1_p0_level_dat_world_settings_tests {
     impl std::ops::Drop for WorldSettingsFixture {
         fn drop(&mut self) {
             WORLD_SEED.store(self.seed, Ordering::Relaxed);
-            *anvil_lock(&WORLD_SPAWN) = self.spawn;
+            *WORLD_SPAWN.lock_unpoison() = self.spawn;
             WORLD_TIME.store(self.time, Ordering::Relaxed);
             ANVIL_WORLD_AGE.store(self.world_age, Ordering::Relaxed);
             DIFFICULTY.store(self.difficulty, Ordering::Relaxed);
@@ -9966,8 +9959,8 @@ mod a1_p0_level_dat_world_settings_tests {
             ALLOW_COMMANDS.store(self.allow_commands, Ordering::Relaxed);
             RAINING.store(self.raining, Ordering::Relaxed);
             THUNDERING.store(self.thundering, Ordering::Relaxed);
-            *anvil_lock(world_border()) = self.border;
-            *anvil_lock(anvil_level_preserved()) = std::mem::take(&mut self.preserved);
+            *world_border().lock_unpoison() = self.border;
+            *anvil_level_preserved().lock_unpoison() = std::mem::take(&mut self.preserved);
         }
     }
 
@@ -10148,15 +10141,15 @@ mod anvil_persistence_followup_tests {
     /// goes has its slot cleared instead of being carried forward.
     #[test]
     fn entity_regions_round_trip_and_clear_the_emptied_chunk_slot() {
-        let _guard = anvil_lock(&FOLLOWUP_LOCK);
+        let _guard = FOLLOWUP_LOCK.lock_unpoison();
         // The live mob store is written by this path too, so hold the world guard
         // the other fixtures use: a mob a neighbouring test spawned in these chunks
         // would otherwise join the file and make the counts a race.
         let _world = crate::world_guard();
         let dir = tmp_dir("entities");
-        anvil_lock(anvil_entity_chunks()).clear();
+        anvil_entity_chunks().lock_unpoison().clear();
         {
-            let mut store = anvil_lock(anvil_entities());
+            let mut store = anvil_entities().lock_unpoison();
             store.clear();
             store.insert(
                 (DimId::Overworld, [1; 16]),
@@ -10210,7 +10203,7 @@ mod anvil_persistence_followup_tests {
         // record is gone instead of being copied through and resurrected, while
         // chunk (5,0)'s record is unaffected.
         {
-            let mut store = anvil_lock(anvil_entities());
+            let mut store = anvil_entities().lock_unpoison();
             store.remove(&(DimId::Overworld, [1; 16]));
         }
         {
@@ -10227,8 +10220,8 @@ mod anvil_persistence_followup_tests {
         );
         assert!(region.chunks.contains_key(&(5, 0)));
 
-        anvil_lock(anvil_entities()).clear();
-        anvil_lock(anvil_entity_chunks()).clear();
+        anvil_entities().lock_unpoison().clear();
+        anvil_entity_chunks().lock_unpoison().clear();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -10260,15 +10253,15 @@ mod anvil_persistence_followup_tests {
     /// holding four global locks at once — the rule `tools/lock_order_audit.py`
     /// enforces for every function in the tree, test fixtures included.
     fn live_weather_snapshot() -> megu_core::world_cycle::VanillaWeatherState {
-        *weather_state().lock().unwrap_or_else(|e| e.into_inner())
+        *weather_state().lock_unpoison()
     }
 
     fn live_border_snapshot() -> WorldBorderState {
-        *anvil_lock(world_border())
+        *world_border().lock_unpoison()
     }
 
     fn level_preserved_snapshot() -> std::collections::BTreeMap<crate::nbt::NbtString, AnvilNbt> {
-        anvil_lock(anvil_level_preserved()).clone()
+        anvil_level_preserved().lock_unpoison().clone()
     }
 
     impl LevelFixture {
@@ -10276,7 +10269,7 @@ mod anvil_persistence_followup_tests {
             let world = crate::world_guard();
             LevelFixture {
                 seed: WORLD_SEED.load(Ordering::Relaxed),
-                spawn: *anvil_lock(&WORLD_SPAWN),
+                spawn: *WORLD_SPAWN.lock_unpoison(),
                 time: WORLD_TIME.load(Ordering::Relaxed),
                 world_age: ANVIL_WORLD_AGE.load(Ordering::Relaxed),
                 difficulty: DIFFICULTY.load(Ordering::Relaxed),
@@ -10298,7 +10291,7 @@ mod anvil_persistence_followup_tests {
     impl std::ops::Drop for LevelFixture {
         fn drop(&mut self) {
             WORLD_SEED.store(self.seed, Ordering::Relaxed);
-            *anvil_lock(&WORLD_SPAWN) = self.spawn;
+            *WORLD_SPAWN.lock_unpoison() = self.spawn;
             WORLD_TIME.store(self.time, Ordering::Relaxed);
             ANVIL_WORLD_AGE.store(self.world_age, Ordering::Relaxed);
             DIFFICULTY.store(self.difficulty, Ordering::Relaxed);
@@ -10309,9 +10302,9 @@ mod anvil_persistence_followup_tests {
             THUNDERING.store(self.thundering, Ordering::Relaxed);
             MIRROR_RAIN.store(self.mirror_rain, Ordering::Relaxed);
             MIRROR_THUNDER.store(self.mirror_thunder, Ordering::Relaxed);
-            *weather_state().lock().unwrap_or_else(|e| e.into_inner()) = self.weather;
-            *anvil_lock(world_border()) = self.border;
-            *anvil_lock(anvil_level_preserved()) = std::mem::take(&mut self.preserved);
+            *weather_state().lock_unpoison() = self.weather;
+            *world_border().lock_unpoison() = self.border;
+            *anvil_level_preserved().lock_unpoison() = std::mem::take(&mut self.preserved);
         }
     }
 
@@ -10321,7 +10314,7 @@ mod anvil_persistence_followup_tests {
     /// load and a save that never wrote it lost the rest of the pause.
     #[test]
     fn clear_weather_time_survives_import_and_decays_with_the_weather_tick() {
-        let _guard = anvil_lock(&FOLLOWUP_LOCK);
+        let _guard = FOLLOWUP_LOCK.lock_unpoison();
         let _fixture = LevelFixture::take();
         let stored = anvil_obj(&[
             ("raining", AnvilNbt::Byte(0)),
@@ -10338,7 +10331,7 @@ mod anvil_persistence_followup_tests {
         assert_eq!(MIRROR_RAIN.load(Ordering::Relaxed), 0);
         // One `advanceWeatherCycle`.
         {
-            let mut state = weather_state().lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = weather_state().lock_unpoison();
             let mut sampler = |_bound: i32| 0;
             let _events = state.tick(true, true, &mut sampler);
         }
@@ -10352,7 +10345,7 @@ mod anvil_persistence_followup_tests {
     /// ticks — vanilla's `WorldBorder$Settings` field, not milliseconds.
     #[test]
     fn border_lerp_resumes_after_import_and_emits_ticks() {
-        let _guard = anvil_lock(&FOLLOWUP_LOCK);
+        let _guard = FOLLOWUP_LOCK.lock_unpoison();
         let _fixture = LevelFixture::take();
         let stored = anvil_obj(&[
             ("BorderCenterX", AnvilNbt::Double(0.0f64.to_bits())),
@@ -10362,7 +10355,7 @@ mod anvil_persistence_followup_tests {
             ("BorderSizeLerpTime", AnvilNbt::Long(200)),
         ]);
         anvil_apply_level_dat(&anvil_level_dat_root(stored));
-        let border = *anvil_lock(world_border());
+        let border = *world_border().lock_unpoison();
         assert_eq!(border.old_size, 100.0);
         assert_eq!(border.new_size, 50.0);
         assert_eq!(border.lerp_duration_ms, 200 * anvil_ms_per_tick());
@@ -10416,7 +10409,7 @@ mod anvil_persistence_followup_tests {
     #[cfg(all(test, megu_vanilla_data))]
     #[test]
     fn heightmaps_are_recomputed_from_the_written_sections() {
-        let _guard = anvil_lock(&FOLLOWUP_LOCK);
+        let _guard = FOLLOWUP_LOCK.lock_unpoison();
         // `anvil_chunk_preserved` is one of the maps every fixture clears, so hold
         // the same guard they do for the preserved-copy leg of this test.
         let _world = crate::world_guard();
@@ -10467,7 +10460,7 @@ mod anvil_persistence_followup_tests {
             dropped_sections: 0,
         };
         {
-            let mut preserved = anvil_lock(anvil_chunk_preserved());
+            let mut preserved = anvil_chunk_preserved().lock_unpoison();
             preserved.insert(
                 (dim, 0, 0),
                 [(
@@ -10482,7 +10475,7 @@ mod anvil_persistence_followup_tests {
             );
         }
         let encoded = anvil_chunk_to_nbt(dim, &chunk, dim.min_y() >> 4);
-        anvil_lock(anvil_chunk_preserved()).remove(&(dim, 0, 0));
+        anvil_chunk_preserved().lock_unpoison().remove(&(dim, 0, 0));
         let fresh = encoded.get("Heightmaps").expect("Heightmaps emitted");
         let Some(AnvilNbt::LongArray(fresh_surface)) = fresh.get("WORLD_SURFACE") else {
             panic!("WORLD_SURFACE missing after the encode: {fresh:?}");
@@ -10540,16 +10533,16 @@ mod anvil_poi_region_tests {
 
     impl PoiStoreFixture {
         fn new() -> Self {
-            let registries = std::mem::take(&mut *village_lock(live_pois()));
-            let chunks = std::mem::take(&mut *anvil_lock(anvil_poi_chunks()));
+            let registries = std::mem::take(&mut *live_pois().lock_unpoison());
+            let chunks = std::mem::take(&mut *anvil_poi_chunks().lock_unpoison());
             Self { registries, chunks }
         }
     }
 
     impl std::ops::Drop for PoiStoreFixture {
         fn drop(&mut self) {
-            *village_lock(live_pois()) = std::mem::take(&mut self.registries);
-            *anvil_lock(anvil_poi_chunks()) = std::mem::take(&mut self.chunks);
+            *live_pois().lock_unpoison() = std::mem::take(&mut self.registries);
+            *anvil_poi_chunks().lock_unpoison() = std::mem::take(&mut self.chunks);
         }
     }
 
@@ -10802,7 +10795,7 @@ mod anvil_poi_region_tests {
             }],
         );
         {
-            let mut registries = village_lock(live_pois());
+            let mut registries = live_pois().lock_unpoison();
             let pois = registries.entry(DimId::Overworld).or_default();
             assert!(pois.claim((0, 64, 0), [0x44; 16]));
         }

@@ -809,8 +809,7 @@ fn live_create_runtime_init() -> Option<LiveCreateRuntime> {
 #[cfg(feature = "mod-suite")]
 fn live_create_refresh_machines(rt: &mut LiveCreateRuntime) {
     let mut catalog = live_machine_catalog()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     catalog.report_if_empty();
     if rt.machine_catalog_revision == catalog.revision {
         return;
@@ -846,8 +845,7 @@ fn live_create_with<R>(f: impl FnOnce(&mut LiveCreateRuntime) -> R) -> Option<R>
         return None;
     }
     let mut guard = live_create_state()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     if guard.is_none() {
         *guard = live_create_runtime_init();
     }

@@ -1,3 +1,4 @@
+use megu_core::MutexExt;
 use super::*;
 use crate::block_registry::breg;
 use std::collections::BTreeMap;
@@ -1565,7 +1566,7 @@ fn light_scene_fingerprint() -> (usize, usize, u32, u32, Vec<u8>) {
         .map(|sec| sec.iter().fold(0u8, |acc, b| acc ^ b))
         .collect();
     let chunks = world().len();
-    let floors = sky_floors_cache().lock().unwrap_or_else(|e| e.into_inner()).len();
+    let floors = sky_floors_cache().lock_unpoison().len();
     let marker = block_at(1, 250, 1);
     let tunnel = block_at(4, 7, 2);
     (chunks, floors, marker, tunnel, light)
@@ -1759,8 +1760,7 @@ fn deep_state_memo_returns_the_value_it_computed() {
     crate::test_support::require_vanilla_data();
     let _guard = crate::worldgen::lock_gen_for_tests();
     let _measurement = crate::worldgen::M3_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     worldgen::m3_test_force(true);
     worldgen::m3_reset_local();
     let mut g = worldgen::Gen::load_preset(0, name_to_state, worldgen::NoisePreset::Nether)
@@ -3602,7 +3602,7 @@ const DYNAMIC_DIM_TYPE: &str = r##"{
 fn dynamic_dim_datapack_registers_flat_dimension() {
     let _world_guard = world_guard();
     let _gen_guard = crate::worldgen::lock_gen_for_tests();
-    let _guard = DYNAMIC_DIM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = DYNAMIC_DIM_LOCK.lock_unpoison();
     worldgen::reset_dimension_registry();
     let sources = dynamic_dim_entries(&[
         ("data/custom/dimension_type/my_type.json", DYNAMIC_DIM_TYPE),
@@ -3644,7 +3644,7 @@ fn dynamic_dim_datapack_registers_flat_dimension() {
 fn dynamic_dim_slots_are_sorted_and_stable_by_canonical_name() {
     let _world_guard = world_guard();
     let _gen_guard = crate::worldgen::lock_gen_for_tests();
-    let _guard = DYNAMIC_DIM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = DYNAMIC_DIM_LOCK.lock_unpoison();
     worldgen::reset_dimension_registry();
     let sources = dynamic_dim_entries(&[
         ("data/zz/dimension_type/t.json", DYNAMIC_DIM_TYPE),
@@ -3666,7 +3666,7 @@ fn dynamic_dim_slots_are_sorted_and_stable_by_canonical_name() {
 fn dynamic_dim_invalid_geometry_is_rejected() {
     let _world_guard = world_guard();
     let _gen_guard = crate::worldgen::lock_gen_for_tests();
-    let _guard = DYNAMIC_DIM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = DYNAMIC_DIM_LOCK.lock_unpoison();
     worldgen::reset_dimension_registry();
     for (min_y, height) in [(-33, 192), (-32, 190), (0, 0)] {
         let ty = DYNAMIC_DIM_TYPE
@@ -3687,7 +3687,7 @@ fn dynamic_dim_invalid_geometry_is_rejected() {
 fn dynamic_dim_noise_generator_uses_custom_window() {
     let _world_guard = world_guard();
     let _gen_guard = crate::worldgen::lock_gen_for_tests();
-    let _guard = DYNAMIC_DIM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = DYNAMIC_DIM_LOCK.lock_unpoison();
     worldgen::reset_dimension_registry();
     let sources = dynamic_dim_entries(&[
         ("data/nz/dimension_type/t.json", DYNAMIC_DIM_TYPE),
@@ -3711,7 +3711,7 @@ fn dynamic_dim_noise_generator_uses_custom_window() {
 fn dynamic_dim_join_game_names_all_dimensions() {
     let _world_guard = world_guard();
     let _gen_guard = crate::worldgen::lock_gen_for_tests();
-    let _guard = DYNAMIC_DIM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = DYNAMIC_DIM_LOCK.lock_unpoison();
     worldgen::reset_dimension_registry();
     let sources = dynamic_dim_entries(&[
         ("data/custom/dimension_type/my_type.json", DYNAMIC_DIM_TYPE),
@@ -3737,7 +3737,7 @@ fn dynamic_dim_join_game_names_all_dimensions() {
 fn dynamic_dim_execute_in_resolves_custom_name() {
     let _world_guard = world_guard();
     let _gen_guard = crate::worldgen::lock_gen_for_tests();
-    let _guard = DYNAMIC_DIM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = DYNAMIC_DIM_LOCK.lock_unpoison();
     worldgen::reset_dimension_registry();
     let sources = dynamic_dim_entries(&[
         ("data/custom/dimension_type/my_type.json", DYNAMIC_DIM_TYPE),
@@ -3815,7 +3815,7 @@ fn lod_test_req1(resolution: u8, cx: i32, cz: i32) -> Vec<u8> {
 fn dynamic_dim_chunk_packet_cache_isolates_dimensions() {
     let _world_guard = world_guard();
     let _gen_guard = crate::worldgen::lock_gen_for_tests();
-    let _guard = DYNAMIC_DIM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = DYNAMIC_DIM_LOCK.lock_unpoison();
     worldgen::reset_dimension_registry();
     let sources = dynamic_dim_entries(&[
         ("data/lodc/dimension_type/t.json", DYNAMIC_DIM_TYPE),
@@ -3866,7 +3866,7 @@ fn dynamic_dim_chunk_packet_cache_isolates_dimensions() {
 fn dynamic_dim_broadcast_near_isolates_custom_dimensions() {
     let _world_guard = world_guard();
     let _gen_guard = crate::worldgen::lock_gen_for_tests();
-    let _guard = DYNAMIC_DIM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = DYNAMIC_DIM_LOCK.lock_unpoison();
     worldgen::reset_dimension_registry();
     let sources = dynamic_dim_entries(&[
         ("data/lodb/dimension_type/t.json", DYNAMIC_DIM_TYPE),
@@ -3883,8 +3883,8 @@ fn dynamic_dim_broadcast_near_isolates_custom_dimensions() {
     let mk_client = |eid: i32, dim: DimId| {
         let (mut c, r) = effect_tests::client_pair();
         c.eid = eid;
-        *c.dim.lock().unwrap_or_else(|e| e.into_inner()) = dim;
-        *c.pos.lock().unwrap_or_else(|e| e.into_inner()) = (0.0, 70.0, 0.0, 0.0, 0.0, true);
+        *c.dim.lock_unpoison() = dim;
+        *c.pos.lock_unpoison() = (0.0, 70.0, 0.0, 0.0, 0.0, true);
         r.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
         (Arc::new(c), r)
     };
@@ -4054,7 +4054,7 @@ fn lod_v1_wire_matches_client_app_codec_and_vanilla_unaffected() {
     // -- the column encoder answers for the Overworld and a custom dimension --
     let _world_guard = world_guard();
     let _gen_guard = crate::worldgen::lock_gen_for_tests();
-    let _guard = DYNAMIC_DIM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = DYNAMIC_DIM_LOCK.lock_unpoison();
     worldgen::reset_dimension_registry();
     let sources = dynamic_dim_entries(&[
         ("data/lodw/dimension_type/t.json", DYNAMIC_DIM_TYPE),

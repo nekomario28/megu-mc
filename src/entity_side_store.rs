@@ -243,8 +243,7 @@ static ENTITY_SIDES: OnceLock<Mutex<EntitySideStore>> = OnceLock::new();
 pub(crate) fn entity_sides() -> std::sync::MutexGuard<'static, EntitySideStore> {
     ENTITY_SIDES
         .get_or_init(Mutex::default)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
 }
 
 impl EntitySideStore {

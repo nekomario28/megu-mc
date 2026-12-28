@@ -1299,8 +1299,7 @@ fn recipes_unlocked_by_item(item_name: &str) -> Vec<String> {
     let bare = dp_bare_id(&dp_norm_id(item_name)).to_owned();
     let revision = content_revision();
     let mut index = rbs_recipe_unlock_index()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     if index.0 != revision {
         index.1 = rbs_recipe_unlock_index_build();
         index.0 = revision;
@@ -1332,14 +1331,13 @@ fn recipes_unlocked_by_item(item_name: &str) -> Vec<String> {
 /// matching vanilla's `byKey` miss.
 fn unlock_named_recipes_and_sync(c: &Client, ids: &[String]) -> Vec<String> {
     let universe: std::collections::BTreeSet<String> = recipe_ids()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .iter()
         .cloned()
         .collect();
     let mut changed: Vec<String> = Vec::new();
     let packet = {
-        let mut books = recipe_books().lock().unwrap_or_else(|e| e.into_inner());
+        let mut books = recipe_books().lock_unpoison();
         let book = books.entry(c.uuid).or_default();
         for id in ids {
             if universe.contains(id) && book.unlock(id) {
@@ -1360,7 +1358,7 @@ fn unlock_named_recipes_and_sync(c: &Client, ids: &[String]) -> Vec<String> {
     };
     if let Some(payload) = packet {
         let _ = send_packet(
-            &mut c.sock.lock().unwrap_or_else(|e| e.into_inner()),
+            &mut c.sock.lock_unpoison(),
             0x41,
             payload,
         );
@@ -1861,11 +1859,10 @@ mod recipes_and_stats_tests {
         client.uuid = [0x41; 16];
         let client = Arc::new(client);
         let saved_books =
-            std::mem::take(&mut *recipe_books().lock().unwrap_or_else(|e| e.into_inner()));
-        let saved_ids = std::mem::take(&mut *recipe_ids().lock().unwrap_or_else(|e| e.into_inner()));
+            std::mem::take(&mut *recipe_books().lock_unpoison());
+        let saved_ids = std::mem::take(&mut *recipe_ids().lock_unpoison());
         recipe_ids()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert("minecraft:oak_planks".to_owned());
 
         let unlocked = unlock_recipes_for_item_and_sync(&client, "minecraft:oak_log");
@@ -1886,8 +1883,8 @@ mod recipes_and_stats_tests {
         assert!(unlock_recipes_for_item_and_sync(&client, "minecraft:oak_log").is_empty());
         assert!(read_packet(&mut rx, deadline).is_none());
 
-        *recipe_books().lock().unwrap_or_else(|e| e.into_inner()) = saved_books;
-        *recipe_ids().lock().unwrap_or_else(|e| e.into_inner()) = saved_ids;
+        *recipe_books().lock_unpoison() = saved_books;
+        *recipe_ids().lock_unpoison() = saved_ids;
     }
 
     /// A knowledge book's `minecraft:recipes` list grants through the same
@@ -1900,12 +1897,11 @@ mod recipes_and_stats_tests {
         client.uuid = [0x42; 16];
         let client = Arc::new(client);
         let saved_books =
-            std::mem::take(&mut *recipe_books().lock().unwrap_or_else(|e| e.into_inner()));
-        let saved_ids = std::mem::take(&mut *recipe_ids().lock().unwrap_or_else(|e| e.into_inner()));
+            std::mem::take(&mut *recipe_books().lock_unpoison());
+        let saved_ids = std::mem::take(&mut *recipe_ids().lock_unpoison());
         for id in ["fixture:one", "fixture:two"] {
             recipe_ids()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .insert(id.to_owned());
         }
         let named = vec![
@@ -1934,8 +1930,8 @@ mod recipes_and_stats_tests {
             unlocked
         );
 
-        *recipe_books().lock().unwrap_or_else(|e| e.into_inner()) = saved_books;
-        *recipe_ids().lock().unwrap_or_else(|e| e.into_inner()) = saved_ids;
+        *recipe_books().lock_unpoison() = saved_books;
+        *recipe_ids().lock_unpoison() = saved_ids;
     }
 
     /// One result-slot take is one `Stats.ITEM_CRAFTED` counter for the taken
@@ -1947,10 +1943,10 @@ mod recipes_and_stats_tests {
         client.uuid = [0x43; 16];
         let client = Arc::new(client);
         let saved_stats =
-            std::mem::take(&mut *player_stats().lock().unwrap_or_else(|e| e.into_inner()));
+            std::mem::take(&mut *player_stats().lock_unpoison());
         let saved_books =
-            std::mem::take(&mut *recipe_books().lock().unwrap_or_else(|e| e.into_inner()));
-        let saved_ids = std::mem::take(&mut *recipe_ids().lock().unwrap_or_else(|e| e.into_inner()));
+            std::mem::take(&mut *recipe_books().lock_unpoison());
+        let saved_ids = std::mem::take(&mut *recipe_ids().lock_unpoison());
         let Some(stick) = name_to_item("stick") else {
             return;
         };
@@ -1959,8 +1955,7 @@ mod recipes_and_stats_tests {
         };
         crafted_take_stats_and_unlock(&client, stick, 4);
         let counters = player_stats()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(&client.uuid)
             .cloned()
             .unwrap_or_default();
@@ -1969,8 +1964,7 @@ mod recipes_and_stats_tests {
         crafted_take_stats_and_unlock(&client, 0, 4);
         assert_eq!(
             player_stats()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&client.uuid)
                 .cloned()
                 .unwrap_or_default()
@@ -1978,8 +1972,8 @@ mod recipes_and_stats_tests {
             0
         );
 
-        *player_stats().lock().unwrap_or_else(|e| e.into_inner()) = saved_stats;
-        *recipe_books().lock().unwrap_or_else(|e| e.into_inner()) = saved_books;
-        *recipe_ids().lock().unwrap_or_else(|e| e.into_inner()) = saved_ids;
+        *player_stats().lock_unpoison() = saved_stats;
+        *recipe_books().lock_unpoison() = saved_books;
+        *recipe_ids().lock_unpoison() = saved_ids;
     }
 }

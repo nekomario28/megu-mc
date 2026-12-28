@@ -71,7 +71,7 @@ fn with_save_guard<R>(f: impl FnOnce() -> R) -> R {
     }
     let prof = save_lock_prof();
     let __wt = std::time::Instant::now();
-    let _save = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _save = SAVE_LOCK.lock_unpoison();
     if prof {
         let __w = __wt.elapsed();
         if __w > std::time::Duration::from_millis(20) {
@@ -206,9 +206,9 @@ fn resolve_world_seed(requested: Option<u64>, saved: Option<u64>) -> Result<u64,
 fn rebuild_derived_indexes() {
     let owned = GENERATED_FLUID_OWNER
         .get()
-        .map(|owner| owner.lock().unwrap_or_else(|e| e.into_inner()).owned.clone())
+        .map(|owner| owner.lock_unpoison().owned.clone())
         .unwrap_or_default();
-    let lamp_on = !plugins().lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+    let lamp_on = !plugins().lock_unpoison().is_empty();
     let mut waters_new: Vec<(i32, i32, i32)> = Vec::new();
     let mut water_sched: Vec<(i32, i32, i32)> = Vec::new();
     let mut lavas_new: Vec<(i32, i32, i32)> = Vec::new();
@@ -270,7 +270,7 @@ fn rebuild_derived_indexes() {
         wtr.len()
     };
     {
-        let mut queue = water_queue().lock().unwrap_or_else(|e| e.into_inner());
+        let mut queue = water_queue().lock_unpoison();
         for pos in water_sched {
             queue.schedule(pos, 1);
         }
@@ -282,20 +282,20 @@ fn rebuild_derived_indexes() {
         }
     }
     {
-        let mut queue = lava_queue().lock().unwrap_or_else(|e| e.into_inner());
+        let mut queue = lava_queue().lock_unpoison();
         for pos in lava_sched {
             queue.schedule(pos, 1);
         }
     }
     let hopper_len = {
-        let mut hh = hoppers().lock().unwrap_or_else(|e| e.into_inner());
+        let mut hh = hoppers().lock_unpoison();
         for pos in hoppers_new {
             hh.insert(pos);
         }
         hh.len()
     };
     {
-        let mut queue = hopper_queue().lock().unwrap_or_else(|e| e.into_inner());
+        let mut queue = hopper_queue().lock_unpoison();
         for pos in hopper_sched {
             queue.schedule(pos, 1);
         }
@@ -308,7 +308,7 @@ fn rebuild_derived_indexes() {
         cg.len()
     };
     let cell_len = {
-        let mut cells = plugin_cells().lock().unwrap_or_else(|e| e.into_inner());
+        let mut cells = plugin_cells().lock_unpoison();
         for (key, cell) in cells_new {
             cells.entry(key).or_default().push(cell);
         }
@@ -326,49 +326,45 @@ fn clear_live_world_state_for_load() {
     world().clear_for_world_load(|| {
         let _ = clear_derived_chunk_caches();
     });
-    falling().lock().unwrap_or_else(|e| e.into_inner()).clear();
-    drops().lock().unwrap_or_else(|e| e.into_inner()).clear();
-    xps().lock().unwrap_or_else(|e| e.into_inner()).clear();
-    arrows().lock().unwrap_or_else(|e| e.into_inner()).clear();
-    bobbers().lock().unwrap_or_else(|e| e.into_inner()).clear();
-    pearls().lock().unwrap_or_else(|e| e.into_inner()).clear();
-    primed().lock().unwrap_or_else(|e| e.into_inner()).clear();
-    mobs().lock().unwrap_or_else(|e| e.into_inner()).clear();
-    drop_dims().lock().unwrap_or_else(|e| e.into_inner()).clear();
-    entity_dims().write().unwrap_or_else(|e| e.into_inner()).clear();
+    falling().lock_unpoison().clear();
+    drops().lock_unpoison().clear();
+    xps().lock_unpoison().clear();
+    arrows().lock_unpoison().clear();
+    bobbers().lock_unpoison().clear();
+    pearls().lock_unpoison().clear();
+    primed().lock_unpoison().clear();
+    mobs().lock_unpoison().clear();
+    drop_dims().lock_unpoison().clear();
+    entity_dims().write_unpoison().clear();
     entity_sides().clear_all();
     player_sessions().clear_all();
-    tags().lock().unwrap_or_else(|e| e.into_inner()).clear();
-    attrs().lock().unwrap_or_else(|e| e.into_inner()).clear();
-    live_mob_states().lock().unwrap_or_else(|e| e.into_inner()).clear();
-    live_villagers().lock().unwrap_or_else(|e| e.into_inner()).clear();
-    saved_raids().lock().unwrap_or_else(|e| e.into_inner()).clear();
-    live_raid_mobs().lock().unwrap_or_else(|e| e.into_inner()).clear();
-    live_raid_captains().lock().unwrap_or_else(|e| e.into_inner()).clear();
-    live_raid_wave_totals().lock().unwrap_or_else(|e| e.into_inner()).clear();
-    entity_containers().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    tags().lock_unpoison().clear();
+    attrs().lock_unpoison().clear();
+    live_mob_states().lock_unpoison().clear();
+    live_villagers().lock_unpoison().clear();
+    saved_raids().lock_unpoison().clear();
+    live_raid_mobs().lock_unpoison().clear();
+    live_raid_captains().lock_unpoison().clear();
+    live_raid_wave_totals().lock_unpoison().clear();
+    entity_containers().lock_unpoison().clear();
     unified_block_entities()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .clear();
     anvil_block_entities()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .clear();
-    anvil_lock(anvil_entities()).clear();
-    anvil_lock(anvil_entity_chunks()).clear();
-    anvil_lock(anvil_entity_tombstones()).clear();
-    anvil_lock(anvil_entity_spawns()).clear();
+    anvil_entities().lock_unpoison().clear();
+    anvil_entity_chunks().lock_unpoison().clear();
+    anvil_entity_tombstones().lock_unpoison().clear();
+    anvil_entity_spawns().lock_unpoison().clear();
     world_runtime().clear_all();
-    *generated_content().lock().unwrap_or_else(|e| e.into_inner()) =
+    *generated_content().lock_unpoison() =
         generated_content::Content::default();
     saved_players()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .clear();
     player_extra_saves()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .clear();
     set_end_dragon_fight_save(None);
 }
@@ -381,8 +377,7 @@ fn save_world_in(dir: &std::path::Path) -> std::io::Result<()> {
         ));
     }
     let _writer = SAVE_WRITER
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
+        .lock_unpoison();
     let _session_lock = lock_world_save_dir(dir).map_err(std::io::Error::other)?;
     with_save_guard(|| {
         materialize_pending_generation();
@@ -406,8 +401,7 @@ fn save_world() {
 /// Load a Vanilla 1.21.1 Anvil world from `dir` into the live stores.
 fn load_world_in(dir: &std::path::Path) -> std::io::Result<()> {
     let _writer = SAVE_WRITER
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
+        .lock_unpoison();
     let _session_lock = lock_world_save_dir(dir).map_err(std::io::Error::other)?;
     with_save_guard(|| {
         if anvil_dir_has_data(dir) {
@@ -427,13 +421,13 @@ fn load_world_in(dir: &std::path::Path) -> std::io::Result<()> {
 /// block-state edits in `world()`.
 fn collect_block_entity_chunks() -> Vec<DimChunkKey> {
     let mut out = Vec::new();
-    for &(dim, x, _, z) in anvil_lock(anvil_block_entities()).keys() {
+    for &(dim, x, _, z) in anvil_block_entities().lock_unpoison().keys() {
         out.push((dim, x >> 4, z >> 4));
     }
-    for &(dim, (x, _, z)) in anvil_lock(generated_content()).spawners.keys() {
+    for &(dim, (x, _, z)) in generated_content().lock_unpoison().spawners.keys() {
         out.push((dim, x >> 4, z >> 4));
     }
-    out.extend(anvil_lock(unified_block_entities()).chunk_keys());
+    out.extend(unified_block_entities().lock_unpoison().chunk_keys());
     out
 }
 
@@ -441,7 +435,7 @@ fn collect_block_entity_chunks() -> Vec<DimChunkKey> {
 /// on full world load while keeping the verbatim tags in `anvil_entities()` and
 /// recording them in `anvil_entity_spawns()` so death retires them cleanly.
 fn materialize_imported_mobs_for_load() {
-    let imported: Vec<((DimId, [u8; 16]), AnvilNbt)> = anvil_lock(anvil_entities())
+    let imported: Vec<((DimId, [u8; 16]), AnvilNbt)> = anvil_entities().lock_unpoison()
         .iter()
         .map(|(&k, v)| (k, v.clone()))
         .collect();
@@ -473,8 +467,7 @@ fn materialize_imported_mobs_for_load() {
         let state = LiveMobState::new(spec.id);
         if state.behavior.is_some() {
             live_mob_states()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .insert(eid, state);
         }
         restored_mobs.push(Arc::new(Mob {
@@ -497,10 +490,9 @@ fn materialize_imported_mobs_for_load() {
     }
     if !restored_mobs.is_empty() {
         mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .extend(restored_mobs);
-        let mut spawns = anvil_lock(anvil_entity_spawns());
+        let mut spawns = anvil_entity_spawns().lock_unpoison();
         for key in spawned_keys {
             if spawns.len() >= ANVIL_MAX_ENTITY_SPAWNS {
                 break;

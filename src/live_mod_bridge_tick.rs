@@ -118,7 +118,7 @@ fn live_mod_suite_boot() {
         suite.load_progression_json(std::path::Path::new(path));
     }
     suite.active = true;
-    *live_mod_suite().lock().unwrap_or_else(|e| e.into_inner()) = suite;
+    *live_mod_suite().lock_unpoison() = suite;
     // A fresh boot never inherits capability endpoints from a previous
     // suite lifetime.
     live_cap_reset();
@@ -142,8 +142,8 @@ fn live_mod_appleskin_sync(client: &Client) {
         if !suite.active {
             return;
         }
-        let exhaustion = *client.walk_acc.lock().unwrap_or_else(|e| e.into_inner()) as f32;
-        let saturation = *client.sat.lock().unwrap_or_else(|e| e.into_inner());
+        let exhaustion = *client.walk_acc.lock_unpoison() as f32;
+        let saturation = *client.sat.lock_unpoison();
         let tracker = suite
             .appleskin
             .entry(client.eid)
@@ -187,7 +187,7 @@ fn live_mod_appleskin_sync(client: &Client) {
 /// only and do not by themselves make the transfer pass hot.
 #[cfg(feature = "mod-suite")]
 fn live_cap_bus_work_bits() -> (bool, bool) {
-    let state = live_cap_state().lock().unwrap_or_else(|e| e.into_inner());
+    let state = live_cap_state().lock_unpoison();
     (
         !state.create_cells.is_empty(),
         !state.generic_cells.is_empty(),
@@ -231,8 +231,7 @@ fn live_mod_tick_has_work() -> bool {
         return true;
     }
     if live_mod_suite()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .active
     {
         return true;
@@ -242,30 +241,27 @@ fn live_mod_tick_has_work() -> bool {
     }
     let lazy_has_work = {
         let lazy = live_lazy_catchup_state()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         lazy.limits.enabled && !lazy.factories.is_empty()
     };
     if lazy_has_work {
         return true;
     }
     if !live_auto_optimizer()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .batcher
         .is_empty()
     {
         return true;
     }
     if !live_colossal_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .forges
         .is_empty()
     {
         return true;
     }
-    let magic = live_magic_state().lock().unwrap_or_else(|e| e.into_inner());
+    let magic = live_magic_state().lock_unpoison();
     !magic.players.is_empty() || !magic.registry.is_empty()
 }
 
@@ -300,7 +296,7 @@ fn live_mod_tick() {
     live_mod_dispatch_server_tick(true);
     let _completed = live_mod_tick_cooking_pots(TICK_IDX.load(Ordering::Relaxed));
     {
-        let mut suite = live_mod_suite().lock().unwrap_or_else(|e| e.into_inner());
+        let mut suite = live_mod_suite().lock_unpoison();
         let mut pot_deltas = Vec::new();
         suite.pot_cluster.drain_sync_deltas(&mut pot_deltas);
         if !suite.creatures.is_empty() {
@@ -360,20 +356,20 @@ fn live_mod_tick() {
             overlay_entries,
         );
     }
-    let players = clients().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let players = clients().lock_unpoison().clone();
     let connected: HashSet<[u8; 16]> = players.iter().map(|client| client.uuid).collect();
     {
         let connected_sessions: HashSet<(i32, [u8; 16])> = players
             .iter()
             .map(|client| (client.eid, client.uuid))
             .collect();
-        let mut suite = live_mod_suite().lock().unwrap_or_else(|e| e.into_inner());
+        let mut suite = live_mod_suite().lock_unpoison();
         suite
             .season_sync
             .retain(|eid, (uuid, _)| connected_sessions.contains(&(*eid, *uuid)));
     }
     {
-        let mut magic = live_magic_state().lock().unwrap_or_else(|e| e.into_inner());
+        let mut magic = live_magic_state().lock_unpoison();
         magic.players.retain(|uuid, _| connected.contains(uuid));
     }
     for client in &players {
@@ -432,7 +428,7 @@ fn live_mod_registry_sync_frame() -> Option<Arc<[u8]>> {
         }
     }
 
-    let mut suite = live_mod_suite().lock().unwrap_or_else(|e| e.into_inner());
+    let mut suite = live_mod_suite().lock_unpoison();
     // The plan owns every modded block state whenever it has any: it is a
     // projection of the same frozen table `BReg::extend_create_registry`
     // appended, so emitting the dense registry's states as well would put two
@@ -590,8 +586,7 @@ fn live_check_progression_barrier(
 #[cfg(feature = "mod-suite")]
 fn live_player_advancement_set(player: &str) -> BTreeSet<String> {
     let tracker = player_advancements()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     tracker
         .definitions
         .iter()
@@ -646,7 +641,7 @@ fn live_progression_denies_break(me: &Client, dim: DimId, x: i32, y: i32, z: i32
             }
         }
     }
-    let creative = matches!(*me.gm.lock().unwrap_or_else(|e| e.into_inner()), 1 | 3);
+    let creative = matches!(*me.gm.lock_unpoison(), 1 | 3);
     match live_check_progression_barrier(&dim_id, &biome, &advancements, creative) {
         LiveProgressionVerdict::Locked {
             block_break_blocked: true,

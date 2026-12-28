@@ -38,8 +38,7 @@ fn live_mod_seasonal_weather() -> &'static Mutex<Option<LiveModSeasonalWeather>>
 #[cfg(feature = "mod-suite")]
 fn live_mod_seasonal_weather_armed() -> bool {
     live_mod_seasonal_weather()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .is_some()
 }
 
@@ -102,8 +101,7 @@ pub fn live_mod_arm_seasonal_weather_rules(world_ticks: i64, melt_temp_threshold
         return false;
     }
     *live_mod_seasonal_weather()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = Some(LiveModSeasonalWeather {
+        .lock_unpoison() = Some(LiveModSeasonalWeather {
         melt_temp_threshold,
         armed_temp_offset: signal.temp_offset,
     });
@@ -124,8 +122,7 @@ pub fn live_mod_arm_seasonal_weather_rules(world_ticks: i64, melt_temp_threshold
 #[cfg(feature = "mod-suite")]
 pub fn live_mod_disarm_seasonal_weather_rules() -> bool {
     let was_armed = live_mod_seasonal_weather()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .take()
         .is_some();
     // Unconditional: the overlay pass is a process-global rule, and a test or
@@ -150,8 +147,7 @@ fn live_mod_seasonal_weather_tick() {
 #[cfg(feature = "mod-suite")]
 fn live_mod_seasonal_weather_tick_at(world_ticks: i64) {
     let Some(armed) = *live_mod_seasonal_weather()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
     else {
         return;
     };
@@ -298,8 +294,7 @@ mod live_mod_seasonal_weather_tests {
         assert!(!live_mod_arm_seasonal_weather_rules(winter, f32::INFINITY));
         assert_eq!(
             live_mod_seasonal_weather()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .as_ref()
                 .map(|rules| rules.melt_temp_threshold),
             Some(0.15),
@@ -310,16 +305,14 @@ mod live_mod_seasonal_weather_tests {
         // and the mirrored offset is what `arm_weather_sunlight_rule` got.
         live_mod_seasonal_weather_tick_at(winter);
         let rearmed = *live_mod_seasonal_weather()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         assert_eq!(rearmed.map(|rules| rules.armed_temp_offset), Some(-0.70));
         assert_eq!(rearmed.map(|rules| rules.melt_temp_threshold), Some(0.15));
         // Idle ticks inside one season never re-arm.
         live_mod_seasonal_weather_tick_at(winter + 60_000);
         assert_eq!(
             live_mod_seasonal_weather()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .as_ref()
                 .map(|rules| rules.armed_temp_offset),
             Some(-0.70)
@@ -373,26 +366,25 @@ pub fn live_mod_emit_season_sync(cid: u64, world_ticks: u64, biome_temp: f32) ->
         return false;
     };
     let client = {
-        let players = clients().lock().unwrap_or_else(|e| e.into_inner());
+        let players = clients().lock_unpoison();
         players.iter().find(|player| player.eid == eid).cloned()
     };
     let Some(client) = client else {
         return false;
     };
     {
-        let suite = live_mod_suite().lock().unwrap_or_else(|e| e.into_inner());
+        let suite = live_mod_suite().lock_unpoison();
         if !suite.active || suite.season_sync.get(&eid) == Some(&(client.uuid, frame)) {
             return false;
         }
     }
     let sent = {
-        let mut socket = client.sock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut socket = client.sock.lock_unpoison();
         live_mod_send_payload(&mut socket, &channel, &payload).is_ok()
     };
     if sent {
         live_mod_suite()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .season_sync
             .insert(eid, (client.uuid, frame));
     }

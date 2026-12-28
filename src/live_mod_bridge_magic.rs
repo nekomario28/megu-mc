@@ -139,7 +139,7 @@ pub fn live_mod_magic_set_attributes(
     uuid: [u8; 16],
     attributes: lmb_magic::MagicAttributes,
 ) -> Result<(), LiveMagicError> {
-    let mut magic = live_magic_state().lock().unwrap_or_else(|e| e.into_inner());
+    let mut magic = live_magic_state().lock_unpoison();
     let player = magic.player_mut(uuid)?;
     let current = player.caster.mana.current_mana;
     player.caster.mana = lmb_magic::ManaPool::with_mana(attributes, current);
@@ -152,8 +152,7 @@ pub fn live_mod_magic_register_status(
     definition: lmb_magic::StatusEffectDefinition,
 ) -> Result<(), lmb_magic::StatusDefError> {
     let registered = live_magic_state()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .registry
         .register(definition);
     if registered.is_ok() {
@@ -169,7 +168,7 @@ pub fn live_mod_magic_apply_status(
     amplifier: u8,
     duration_ticks: u32,
 ) -> Result<(), LiveMagicError> {
-    let mut magic = live_magic_state().lock().unwrap_or_else(|e| e.into_inner());
+    let mut magic = live_magic_state().lock_unpoison();
     let def = magic
         .registry
         .get(id)
@@ -189,7 +188,7 @@ pub fn live_mod_magic_apply_status(
 /// Consume active absorption pools before the host applies remaining damage.
 #[cfg(feature = "mod-suite")]
 pub fn live_mod_magic_absorb_damage(uuid: [u8; 16], damage: f32) -> f32 {
-    let mut magic = live_magic_state().lock().unwrap_or_else(|e| e.into_inner());
+    let mut magic = live_magic_state().lock_unpoison();
     magic
         .players
         .get_mut(&uuid)
@@ -204,7 +203,7 @@ pub fn live_mod_magic_cast(
     spell: &lmb_magic::SpellDefinition,
 ) -> Result<LiveMagicCast, LiveMagicError> {
     spell.validate().map_err(LiveMagicError::InvalidSpell)?;
-    let mut magic = live_magic_state().lock().unwrap_or_else(|e| e.into_inner());
+    let mut magic = live_magic_state().lock_unpoison();
     let silenced = magic
         .players
         .get(&uuid)
@@ -243,7 +242,7 @@ pub fn live_mod_magic_cast(
 /// A server-wide status registry also enables magic for joining players.
 #[cfg(feature = "mod-suite")]
 fn live_mod_magic_tick_player(uuid: [u8; 16]) -> Option<LiveMagicTick> {
-    let mut magic = live_magic_state().lock().unwrap_or_else(|e| e.into_inner());
+    let mut magic = live_magic_state().lock_unpoison();
     if !magic.registry.is_empty() {
         magic.player_mut(uuid).ok()?;
     }
@@ -305,8 +304,7 @@ fn live_mod_magic_tick_player(uuid: [u8; 16]) -> Option<LiveMagicTick> {
 #[cfg(feature = "mod-suite")]
 pub fn live_mod_magic_remove_player(uuid: [u8; 16]) -> bool {
     live_magic_state()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .players
         .remove(&uuid)
         .is_some()
@@ -343,6 +341,6 @@ fn live_mod_magic_send_frame(client: &Client, frame: &[u8]) {
     if read_varint(&mut bytes) != Some(LIVE_MOD_S2C_CUSTOM_PAYLOAD_ID) {
         return;
     }
-    let mut socket = client.sock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut socket = client.sock.lock_unpoison();
     let _ = send_packet(&mut socket, LIVE_MOD_S2C_CUSTOM_PAYLOAD_ID, bytes.to_vec());
 }

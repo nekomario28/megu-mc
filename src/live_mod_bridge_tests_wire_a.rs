@@ -19,8 +19,7 @@ mod wire_mods_tests {
     /// Snapshot of the active subscriptions in boot-scan order, for tests.
     fn live_mod_dispatch_hook(hook: StandardEventHook) -> Vec<(String, LiftedBinding)> {
         live_mod_suite()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .hook_bindings(hook)
             .cloned()
             .collect()
@@ -29,7 +28,7 @@ mod wire_mods_tests {
     pub(crate) fn fresh_suite() {
         {
             let suite = live_mod_suite();
-            let mut guard = suite.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = suite.lock_unpoison();
             *guard = LiveModSuite::new();
             // Recover the replaced test fixture, not production lock failures.
             suite.clear_poison();
@@ -37,8 +36,7 @@ mod wire_mods_tests {
         // The published JAR-first block table belongs to the suite lifetime that
         // scanned it; a fresh suite must not inherit another test's table.
         *live_mod_block_registry_slot()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
+            .lock_unpoison() = None;
         crate::block_registry::mod_registry_test_support::reset_item_registry();
         crate::block_registry::block_registry_test_support::reset_dense_registry();
         live_cap_reset();
@@ -603,7 +601,7 @@ mod wire_mods_tests {
             .iter()
             .any(|id| id == "custom_mod:add_emerald"));
         suite.active = true;
-        *live_mod_suite().lock().unwrap_or_else(|e| e.into_inner()) = suite;
+        *live_mod_suite().lock_unpoison() = suite;
         let drops = apply_live_mod_loot_modifiers(
             "minecraft:chests/simple_dungeon",
             DimId::Overworld,
@@ -915,7 +913,7 @@ mod wire_mods_tests {
             std::env::remove_var("MEGU_MODS_DIR");
         }
         let (adapted, cooking_recipes, hooks, reports) = {
-            let suite = live_mod_suite().lock().unwrap_or_else(|e| e.into_inner());
+            let suite = live_mod_suite().lock_unpoison();
             (
                 suite.auto_adapted.clone(),
                 suite.culinary_stats.cooking_recipes,
@@ -1253,8 +1251,7 @@ mod wire_mods_tests {
         let _guard = crate::world_guard();
         fresh_suite();
         live_mod_suite()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .active = true;
         live_mod_refresh_hook_gate();
         let (me, mut peer) = lmb_client("wire_appleskin", 977_101);
@@ -1278,15 +1275,15 @@ mod wire_mods_tests {
         assert_eq!(sat_sent, 5.0);
 
         // Sub-epsilon drift is suppressed; a >=0.01 move emits once.
-        *me.sat.lock().unwrap_or_else(|e| e.into_inner()) = 5.005;
+        *me.sat.lock_unpoison() = 5.005;
         live_mod_appleskin_sync(&me);
         assert!(lmb_silent(&mut peer), "sub-epsilon drift must stay silent");
 
         // Advance one server tick so the DistanceTier::Near coalescer's
         // 1-tick cadence allows the next changed observation to emit.
         TICK_IDX.fetch_add(1, Ordering::Relaxed);
-        *me.sat.lock().unwrap_or_else(|e| e.into_inner()) = 4.5;
-        *me.walk_acc.lock().unwrap_or_else(|e| e.into_inner()) = 0.25;
+        *me.sat.lock_unpoison() = 4.5;
+        *me.walk_acc.lock_unpoison() = 0.25;
         live_mod_appleskin_sync(&me);
         let mut channels = Vec::new();
         for _ in 0..2 {
@@ -1310,7 +1307,7 @@ mod wire_mods_tests {
         // An inactive suite emits nothing even with changed values.
         fresh_suite();
         let (me2, mut peer2) = lmb_client("wire_appleskin_off", 977_102);
-        *me2.sat.lock().unwrap_or_else(|e| e.into_inner()) = 1.0;
+        *me2.sat.lock_unpoison() = 1.0;
         live_mod_appleskin_sync(&me2);
         assert!(lmb_silent(&mut peer2), "inactive suite must emit nothing");
     }
@@ -1322,14 +1319,12 @@ mod wire_mods_tests {
 
         fresh_suite();
         live_mod_suite()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .active = true;
         let (player_a, mut peer_a) = lmb_client("wire_season_a", 977_201);
         let (player_b, mut peer_b) = lmb_client("wire_season_b", 977_202);
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .extend([Arc::clone(&player_a), Arc::clone(&player_b)]);
 
         let (channel, payload) = live_mod_season_sync_frame(0, 0.8).unwrap();
@@ -1361,8 +1356,7 @@ mod wire_mods_tests {
         assert!(!live_mod_emit_season_sync(u64::MAX, 0, 0.8));
         assert!(live_mod_season_sync_frame(0, f32::NAN).is_none());
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|client| client.eid != 977_201 && client.eid != 977_202);
         fresh_suite();
     }
@@ -1478,8 +1472,7 @@ mod wire_mods_tests {
         let _guard = crate::world_guard();
         fresh_suite();
         live_mod_suite()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .barriers = ProgressionBarrierEngine::new(vec![lmb_gate_rule()]);
 
         // Missing the gate advancement -> Locked with the full payload.
@@ -1546,7 +1539,7 @@ mod wire_mods_tests {
         let _guard = crate::world_guard();
         fresh_suite();
         {
-            let mut suite = live_mod_suite().lock().unwrap_or_else(|e| e.into_inner());
+            let mut suite = live_mod_suite().lock_unpoison();
             suite.barriers = ProgressionBarrierEngine::new(vec![lmb_gate_rule()]);
         }
         let (me, mut peer) = lmb_client("wire_gate", 977_103);
@@ -1638,7 +1631,7 @@ mod wire_mods_tests {
         );
         std::fs::write(&manifest_path, json).unwrap();
         {
-            let mut suite = live_mod_suite().lock().unwrap_or_else(|e| e.into_inner());
+            let mut suite = live_mod_suite().lock_unpoison();
             suite.arm_mod_sync_json(&manifest_path);
             assert!(suite.mod_sync_body.is_some(), "valid manifest must arm");
         }
@@ -1685,7 +1678,7 @@ mod wire_mods_tests {
         )
         .unwrap();
         {
-            let mut suite = live_mod_suite().lock().unwrap_or_else(|e| e.into_inner());
+            let mut suite = live_mod_suite().lock_unpoison();
             suite.arm_mod_sync_json(&bad);
             assert!(
                 suite.mod_sync_body.is_none(),
@@ -1696,7 +1689,7 @@ mod wire_mods_tests {
         let worse = dir.join("worse.json");
         std::fs::write(&worse, b"{").unwrap();
         {
-            let mut suite = live_mod_suite().lock().unwrap_or_else(|e| e.into_inner());
+            let mut suite = live_mod_suite().lock_unpoison();
             suite.arm_mod_sync_json(&worse);
             assert!(suite.mod_sync_body.is_none());
         }

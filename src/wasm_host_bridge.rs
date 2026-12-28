@@ -61,6 +61,7 @@
 //!   owner the launchers' conventions live behind). JARs are compiled before
 //!   world load, so a mod's `megu_on_load` can read nothing but defaults.
 
+use megu_core::MutexExt;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -455,8 +456,7 @@ impl MeguHost for LiveServerMeguHost {
     fn spine_section_rev(&mut self, key: SectionKey) -> Option<u64> {
         Some(
             crate::shared_section_revs()
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
+                .lock_unpoison()
                 .section_rev(key),
         )
     }
@@ -464,8 +464,7 @@ impl MeguHost for LiveServerMeguHost {
     fn spine_chunk_rev(&mut self, key: ChunkKey) -> Option<u64> {
         Some(
             crate::shared_section_revs()
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
+                .lock_unpoison()
                 .chunk_rev(key),
         )
     }
@@ -473,8 +472,7 @@ impl MeguHost for LiveServerMeguHost {
     fn spine_bump_block(&mut self, dim: DimIndex, x: i32, y: i32, z: i32) -> Option<u64> {
         Some(
             crate::shared_section_revs()
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
+                .lock_unpoison()
                 .bump_block(dim, x, y, z)
                 .0,
         )
@@ -606,8 +604,7 @@ impl MeguHost for LiveServerMeguHost {
 /// One live entity, by vanilla entity id.
 fn live_mob(entity_handle: i32) -> Option<std::sync::Arc<crate::Mob>> {
     crate::mobs()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
+        .lock_unpoison()
         .iter()
         .find(|mob| mob.eid == entity_handle)
         .cloned()
@@ -1666,8 +1663,7 @@ pub fn census() -> Tier2Census {
 /// Every quarantined hook with its fault, for operator surfaces and tests.
 pub fn quarantined() -> Vec<(String, String)> {
     let guard = tier2_slot()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
+        .lock_unpoison();
     let Some(runtime) = guard.as_ref() else {
         return Vec::new();
     };
@@ -1757,8 +1753,7 @@ pub fn boot() {
     }
     let hook_mask = runtime.hook_mask;
     *tier2_slot()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner()) = Some(runtime);
+        .lock_unpoison() = Some(runtime);
     TIER2_HOOK_MASK.store(hook_mask, Ordering::Release);
     TIER2_ACTIVE.store(true, Ordering::Release);
     log_census(&census(), &cache_dir);
@@ -2025,8 +2020,7 @@ pub fn dispatch_server_tick(tick: i64) {
     TIER2_SLOW_PATH_ENTRIES.fetch_add(1, Ordering::Relaxed);
     let chat = {
         let mut guard = tier2_slot()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+            .lock_unpoison();
         guard.as_mut().map(|runtime| {
             let Tier2Runtime {
                 supervisor,
@@ -2077,8 +2071,7 @@ pub fn dispatch_event(kind: StandardEventHook, ctx: Tier2EventCtx) -> bool {
     TIER2_SLOW_PATH_ENTRIES.fetch_add(1, Ordering::Relaxed);
     let (cancelled, chat) = {
         let mut guard = tier2_slot()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+            .lock_unpoison();
         match guard.as_mut() {
             Some(runtime) => {
                 let cancelled = dispatch_event_locked(kind, ctx, runtime);
@@ -2143,8 +2136,7 @@ pub fn dispatch_damage_pre(entity_id: i32, amount: f32, dim: DimId) -> Option<f3
     let ctx = damage_pre_ctx(entity_id, amount, dim);
     let (result, chat) = {
         let mut guard = tier2_slot()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+            .lock_unpoison();
         match guard.as_mut() {
             Some(runtime) => {
                 let Tier2Runtime {
@@ -2320,8 +2312,7 @@ pub fn shutdown() {
     let quarantined = quarantined();
     let runtime = {
         let mut guard = tier2_slot()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+            .lock_unpoison();
         guard.take()
     };
     let Some(Tier2Runtime {
@@ -2704,7 +2695,7 @@ mod tests {
     static TEST_GUARD: Mutex<()> = Mutex::new(());
 
     fn serialize() -> std::sync::MutexGuard<'static, ()> {
-        TEST_GUARD.lock().unwrap_or_else(|error| error.into_inner())
+        TEST_GUARD.lock_unpoison()
     }
 
     /// Install a test fleet by loading modules straight into a fresh runtime
@@ -2717,8 +2708,7 @@ mod tests {
             TIER2_HOOK_MASK.store(0, Ordering::Release);
             TIER2_ACTIVE.store(false, Ordering::Release);
             *tier2_slot()
-                .lock()
-                .unwrap_or_else(|error| error.into_inner()) = None;
+                .lock_unpoison() = None;
         }
     }
 
@@ -2749,8 +2739,7 @@ mod tests {
         runtime.census.hooks_loaded = modules.len() as u64;
         let hook_mask = runtime.hook_mask;
         *tier2_slot()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(runtime);
+            .lock_unpoison() = Some(runtime);
         TIER2_HOOK_MASK.store(hook_mask, Ordering::Release);
         TIER2_ACTIVE.store(true, Ordering::Release);
         TestFleet
@@ -3062,8 +3051,7 @@ mod tests {
         };
         let mask = runtime.hook_mask;
         *tier2_slot()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(runtime);
+            .lock_unpoison() = Some(runtime);
         TIER2_HOOK_MASK.store(mask, Ordering::Release);
         TIER2_ACTIVE.store(true, Ordering::Release);
         let _fleet = TestFleet;
@@ -3112,8 +3100,7 @@ mod tests {
         };
         let mask = runtime.hook_mask;
         *tier2_slot()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(runtime);
+            .lock_unpoison() = Some(runtime);
         TIER2_HOOK_MASK.store(mask, Ordering::Release);
         TIER2_ACTIVE.store(true, Ordering::Release);
         let _fleet = TestFleet;

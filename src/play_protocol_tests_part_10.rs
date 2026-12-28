@@ -132,11 +132,11 @@ mod play_protocol_opt_s2_tests {
         let second_key = u64::MAX - 102;
         let first = wire_state_or_insert(first_key);
         let second = wire_state_or_insert(second_key);
-        let held_first = first.lock().unwrap_or_else(|e| e.into_inner());
+        let held_first = first.lock_unpoison();
         let (done, result) = std::sync::mpsc::sync_channel(1);
         let worker = std::thread::spawn(move || {
             let second_lookup = wire_state(second_key).expect("second connection remains addressable");
-            let _held_second = second_lookup.lock().unwrap_or_else(|e| e.into_inner());
+            let _held_second = second_lookup.lock_unpoison();
             done.send(Arc::ptr_eq(&second_lookup, &second)).unwrap();
         });
         assert!(result

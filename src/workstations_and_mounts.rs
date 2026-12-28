@@ -246,15 +246,13 @@ fn wm_stonecut_loaded() -> Arc<StonecutTable> {
     let key = (
         CONTENT_REVISION.load(Ordering::Acquire),
         datapack_registry()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .stonecutting
             .len(),
     );
     let mut cache = CACHE
         .get_or_init(|| Mutex::new(((u64::MAX, usize::MAX), Arc::default())))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     if cache.0 != key {
         cache.1 = Arc::new(wm_stonecut_loaded_table());
         cache.0 = key;
@@ -265,8 +263,8 @@ fn wm_stonecut_loaded() -> Arc<StonecutTable> {
 fn wm_stonecut_loaded_table() -> StonecutTable {
     let mut table: StonecutTable = HashMap::new();
     {
-        let legacy = item_tags().lock().unwrap_or_else(|e| e.into_inner());
-        let registry = datapack_registry().lock().unwrap_or_else(|e| e.into_inner());
+        let legacy = item_tags().lock_unpoison();
+        let registry = datapack_registry().lock_unpoison();
         for recipe in &registry.stonecutting {
             for ingr in &recipe.ingredients {
                 for input in wm_stonecut_ingredient_items(&registry, &legacy, ingr, 0) {
@@ -2021,15 +2019,13 @@ mod workstations_and_mounts_tests {
         };
         let saved_recipes = std::mem::take(
             &mut *datapack_registry()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()),
+                .lock_unpoison(),
         );
-        let saved_tags = std::mem::take(&mut *item_tags().lock().unwrap_or_else(|e| e.into_inner()));
+        let saved_tags = std::mem::take(&mut *item_tags().lock_unpoison());
         CONTENT_REVISION.fetch_add(1, Ordering::Release);
         {
             let mut registry = datapack_registry()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             registry.tags.entry("item".to_owned()).or_default().insert(
                 "test:wm_cut".to_owned(),
                 vec!["minecraft:cobblestone".to_owned()],
@@ -2049,9 +2045,8 @@ mod workstations_and_mounts_tests {
         assert!(wm_stonecut_recipes("dirt").is_empty());
 
         *datapack_registry()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = saved_recipes;
-        *item_tags().lock().unwrap_or_else(|e| e.into_inner()) = saved_tags;
+            .lock_unpoison() = saved_recipes;
+        *item_tags().lock_unpoison() = saved_tags;
         CONTENT_REVISION.fetch_add(1, Ordering::Release);
     }
 

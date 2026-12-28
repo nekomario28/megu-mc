@@ -430,7 +430,7 @@ mod connection_limits_wire_tests {
         let (client, mut peer) = effect_tests::client_pair();
         let payload = vec![0x5au8; 253]; // 1-byte packet id (0x28) + 253 bytes = 254-byte frame
         {
-            let mut sock = client.sock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut sock = client.sock.lock_unpoison();
             send_packet(&mut sock, 0x28, payload.clone()).unwrap();
             send_packet(&mut sock, 0x28, payload.clone()).unwrap();
         }
@@ -449,7 +449,7 @@ mod connection_limits_wire_tests {
 
         for threshold in [-1, 0, 256] {
             let (client, mut peer) = effect_tests::client_pair();
-            let mut login_socket = client.sock.lock().unwrap_or_else(|e| e.into_inner()).try_clone().unwrap();
+            let mut login_socket = client.sock.lock_unpoison().try_clone().unwrap();
             let registration = negotiate_compression(&mut login_socket, threshold).unwrap();
             let compression = usize::try_from(threshold).ok();
             if compression.is_some() {
@@ -468,7 +468,7 @@ mod connection_limits_wire_tests {
             client.enter_play_wire(compression, Default::default());
             let mut rx = RxBuf::new(compression);
             for payload in [vec![0x12], vec![0x34; 512]] {
-                send_packet(&mut client.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x26, payload.clone()).unwrap();
+                send_packet(&mut client.sock.lock_unpoison(), 0x26, payload.clone()).unwrap();
                 let end = deadline();
                 loop {
                     assert!(Instant::now() < end, "Play frame did not arrive");
@@ -516,14 +516,14 @@ mod connection_limits_wire_tests {
         };
         let entities = [arrow];
         play_wire_test_support::sync_entity_interest(&client, &entities);
-        assert!(!client.seen.lock().unwrap_or_else(|e| e.into_inner()).contains(&eid));
-        client.chunks.lock().unwrap_or_else(|e| e.into_inner()).insert((1, 0));
+        assert!(!client.seen.lock_unpoison().contains(&eid));
+        client.chunks.lock_unpoison().insert((1, 0));
         play_wire_test_support::sync_entity_interest(&client, &entities);
         assert_eq!(
             read_packet(&mut peer, deadline()),
             Some((0x01, spawn_typed_pkt(eid, 4, x, y, z)))
         );
-        assert!(client.seen.lock().unwrap_or_else(|e| e.into_inner()).contains(&eid));
+        assert!(client.seen.lock_unpoison().contains(&eid));
 
         let upper = x + f64::from(i16::MAX) / 4096.0;
         let next = upper + 1.5;
@@ -555,13 +555,13 @@ mod connection_limits_wire_tests {
         assert!(!entity_in_tracking_range((0.0, 0.0), (64.0, 64.0), 4, 8));
         assert!(!entity_in_tracking_range((0.0, 0.0), (64.01, 0.0), 4, 8));
         assert!(!entity_in_tracking_range((0.0, 0.0), (33.0, 0.0), 4, 2));
-        client.chunks.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        client.chunks.lock_unpoison().clear();
         play_wire_test_support::sync_entity_interest(&client, &entities);
         assert_eq!(
             read_packet(&mut peer, deadline()),
             Some((0x42, vec![1, 77]))
         );
-        assert!(!client.seen.lock().unwrap_or_else(|e| e.into_inner()).contains(&eid));
+        assert!(!client.seen.lock_unpoison().contains(&eid));
     }
 
     #[test]
@@ -837,7 +837,7 @@ mod connection_limits_wire_tests {
             })
             .unwrap();
         let (client, mut peer) = effect_tests::client_pair();
-        write_frame(&mut client.sock.lock().unwrap_or_else(|e| e.into_inner()), packet, Some(256)).unwrap();
+        write_frame(&mut client.sock.lock_unpoison(), packet, Some(256)).unwrap();
         let (id, body) = read_login_frame(&mut peer, deadline(), Some(256)).unwrap();
         assert_eq!(id, 0x07);
         let mut body = body.as_slice();
@@ -889,14 +889,14 @@ mod connection_limits_wire_tests {
         let mk = |eid: i32, x: f64, z: f64| {
             let (mut c, r) = effect_tests::client_pair();
             c.eid = eid;
-            *c.pos.lock().unwrap_or_else(|e| e.into_inner()) = (x, 70.0, z, 0.0, 0.0, true);
+            *c.pos.lock_unpoison() = (x, 70.0, z, 0.0, 0.0, true);
             r.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
             (Arc::new(c), r)
         };
         let (near, mut r_near) = mk(11, 10.0, 0.0);
         let (mid, mut r_mid) = mk(12, 30.0, 0.0);
         let (other_dim, mut r_dim) = mk(13, 0.0, 0.0);
-        *other_dim.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Nether;
+        *other_dim.dim.lock_unpoison() = DimId::Nether;
         let (edge, mut r_edge) = mk(14, 16.0, 0.0);
         let (far, mut r_far) = mk(15, 40.0, 0.0);
         let audience = [near, mid, other_dim, edge, far];
@@ -962,13 +962,13 @@ mod connection_limits_wire_tests {
             return;
         }
         crate::test_support::require_vanilla_data();
-        let _guard = WORLD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = WORLD_TEST_LOCK.lock_unpoison();
         let _gen_guard = crate::worldgen::lock_gen_for_tests();
         assert!(worldgen::init(0, crate::name_to_state), "overworld");
         let dim = DimId::Overworld;
         let (cx, cz) = (0, 0);
         clear_chunk_caches_for_tests();
-        chunk_packet_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        chunk_packet_cache().lock_unpoison().clear();
         let mut gen = GenSources::new();
         let f1 = cached_chunk_frame(None, &mut gen, dim, cx, cz, false);
         let mut gen2 = GenSources::new();
@@ -1018,27 +1018,27 @@ mod sleep_protocol_parity_tests {
     #[test]
     fn bed_sleep_respects_100_ticks_and_players_sleeping_percentage() {
         let _guard = world_guard();
-        let _serial = SLEEP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let old_clients = std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner()));
+        let _serial = SLEEP_TEST_LOCK.lock_unpoison();
+        let old_clients = std::mem::take(&mut *clients().lock_unpoison());
         let old_world_time = WORLD_TIME.load(Ordering::Relaxed);
         let old_percentage = gamerule_atomic_value("playersSleepingPercentage").unwrap_or(100);
         let (client, _peer) = effect_tests::client_pair();
         let client = Arc::new(client);
-        clients().lock().unwrap_or_else(|e| e.into_inner()).push(client.clone());
+        clients().lock_unpoison().push(client.clone());
 
         WORLD_TIME.store(13000, Ordering::Relaxed);
         enter_bed(&client, 0, 64, 0);
-        assert!(client.sleeping.lock().unwrap_or_else(|e| e.into_inner()).is_some());
+        assert!(client.sleeping.lock_unpoison().is_some());
         // Entering a bed does not skip the night immediately.
         assert_eq!(WORLD_TIME.load(Ordering::Relaxed), 13000);
         for _ in 0..99 {
             sleep_tick();
         }
         assert_eq!(WORLD_TIME.load(Ordering::Relaxed), 13000);
-        assert!(client.sleeping.lock().unwrap_or_else(|e| e.into_inner()).is_some());
+        assert!(client.sleeping.lock_unpoison().is_some());
         sleep_tick();
         assert_eq!(WORLD_TIME.load(Ordering::Relaxed), 24000);
-        assert!(client.sleeping.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+        assert!(client.sleeping.lock_unpoison().is_none());
 
         // playersSleepingPercentage > 100 can never be met.
         WORLD_TIME.store(13000, Ordering::Relaxed);
@@ -1065,7 +1065,7 @@ mod sleep_protocol_parity_tests {
         }
         assert_eq!(WORLD_TIME.load(Ordering::Relaxed), 13000);
 
-        *clients().lock().unwrap_or_else(|e| e.into_inner()) = old_clients;
+        *clients().lock_unpoison() = old_clients;
         WORLD_TIME.store(old_world_time, Ordering::Relaxed);
     }
 
@@ -1080,7 +1080,7 @@ mod sleep_protocol_parity_tests {
 
         let _guard = crate::world_guard();
 
-        let _serial = SLEEP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _serial = SLEEP_TEST_LOCK.lock_unpoison();
         let old_time = WORLD_TIME.load(Ordering::Relaxed);
         let old_raining = RAINING.load(Ordering::Relaxed);
         let old_thundering = THUNDERING.load(Ordering::Relaxed);
@@ -1124,7 +1124,7 @@ mod sleep_protocol_parity_tests {
 
         let _guard = crate::world_guard();
 
-        let _serial = SLEEP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _serial = SLEEP_TEST_LOCK.lock_unpoison();
         // Vanilla 1.21.1 default: 256; `0`/negative disables; positive is the
         // negotiated threshold.
         assert_eq!(connection_limits::compression_threshold_env(|_| None), 256);
@@ -1137,7 +1137,7 @@ mod sleep_protocol_parity_tests {
 
         let (client, mut peer) = effect_tests::client_pair();
         client.enter_play_wire(None, Default::default());
-        send_view_distance(&mut client.sock.lock().unwrap_or_else(|e| e.into_inner()), live_view_distance());
+        send_view_distance(&mut client.sock.lock_unpoison(), live_view_distance());
         assert_eq!(
             read_packet(&mut peer, deadline()),
             Some((0x55, vec![live_view_distance() as u8]))
@@ -1192,7 +1192,7 @@ mod sleep_protocol_parity_tests {
             ents: vec![entity],
             index,
         };
-        let mut seen = client.seen.lock().unwrap_or_else(|e| e.into_inner());
+        let mut seen = client.seen.lock_unpoison();
         let mut csock = ChunkSock::Locked(&client.sock);
         pair_chunk_entities(
             &client,
@@ -1215,12 +1215,11 @@ mod sleep_protocol_parity_tests {
         );
         assert!(client
             .seen
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .contains(&777));
         // A second delivery of the same column does not respawn it.
         let mut csock = ChunkSock::Locked(&client.sock);
-        let mut seen = client.seen.lock().unwrap_or_else(|e| e.into_inner());
+        let mut seen = client.seen.lock_unpoison();
         pair_chunk_entities(
             &client,
             &mut seen,

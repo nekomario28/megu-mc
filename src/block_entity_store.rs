@@ -1527,8 +1527,7 @@ impl BlockEntityStore {
         let first_scan = self.scanned_at == 0;
         self.scanned_at = sequence;
         let mut changed = chunk_versions()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .filter_map(|(&key, &version)| {
                 (self.chunk_versions.insert(key, version) != Some(version)).then_some(key)

@@ -30,15 +30,13 @@ mod alpha4_fishing_loot_tests {
     fn fishing_install_loot_json(id: &str, body: &str) -> impl FnOnce() {
         let key = id.to_string();
         let previous = crate::raw_loot_tables()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(key.clone(), body.to_string());
         CONTENT_REVISION.fetch_add(1, Ordering::Relaxed);
         move || {
             CONTENT_REVISION.fetch_add(1, Ordering::Relaxed);
             let mut tables = crate::raw_loot_tables()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             match previous {
                 Some(body) => {
                     tables.insert(key, body);
@@ -173,8 +171,7 @@ mod alpha4_fishing_loot_tests {
         let _guard = crate::world_guard();
         let key = "minecraft:gameplay/fishing".to_string();
         let previous = crate::raw_loot_tables()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&key);
         CONTENT_REVISION.fetch_add(1, Ordering::Relaxed);
         // Only meaningful when this install has no jar/mount to fall back on.
@@ -185,8 +182,7 @@ mod alpha4_fishing_loot_tests {
         let after = crate::chest_loot::loot_test_support::unmounted_loot_table_count();
         if let Some(body) = previous {
             crate::raw_loot_tables()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .insert(key, body);
         }
         CONTENT_REVISION.fetch_add(1, Ordering::Relaxed);
@@ -206,7 +202,7 @@ mod alpha4_fishing_loot_tests {
             return;
         }
         let tables = loot_tables();
-        let mut loaded = tables.lock().unwrap_or_else(|e| e.into_inner());
+        let mut loaded = tables.lock_unpoison();
         let previous = std::mem::take(&mut *loaded);
         drop(loaded);
         for (name, id) in [
@@ -223,7 +219,7 @@ mod alpha4_fishing_loot_tests {
             );
             assert!(!result.is_empty(), "{name} should have built-in loot");
         }
-        *tables.lock().unwrap_or_else(|e| e.into_inner()) = previous;
+        *tables.lock_unpoison() = previous;
     }
 }
 impl ContainerKey {
@@ -784,7 +780,7 @@ fn enchant_level(c: &Comps, id: i64) -> i64 {
 }
 fn loaded_enchantment<T>(id: i64, read: impl FnOnce(&DatapackEnchantment) -> T) -> Option<T> {
     let name = enchant_name(id)?;
-    let registry = dynamic_registries().lock().unwrap_or_else(|e| e.into_inner());
+    let registry = dynamic_registries().lock_unpoison();
     registry.enchantment.get(name).map(read)
 }
 
@@ -843,7 +839,7 @@ fn enchant_applicable(item: i64, eid: i64) -> bool {
     if let Some(supported) = loaded_enchantment(eid, |entry| entry.supported_items.clone()) {
         return supported.into_iter().any(|member| match member.strip_prefix('#') {
             Some(tag) => {
-                let registry = datapack_registry().lock().unwrap_or_else(|e| e.into_inner());
+                let registry = datapack_registry().lock_unpoison();
                 registry.tags.get("item").is_some_and(|tags| {
                     dp_item_tag_match(tags, &dp_norm_id(tag), item)
                 })
@@ -903,11 +899,11 @@ fn damage_stack(st: &mut Stack, random: f32) -> bool {
     false
 }
 fn damage_held(me: &Arc<Client>) -> bool {
-    let slot = 36 + *me.held.lock().unwrap_or_else(|e| e.into_inner());
+    let slot = 36 + *me.held.lock_unpoison();
     damage_inv_slot(me, slot)
 }
 fn damage_inv_slot(me: &Client, slot: i16) -> bool {
-    let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+    let mut inv = me.inv.lock_unpoison();
     let Some(st) = inv.get_mut(&slot) else {
         return false;
     };
@@ -929,8 +925,7 @@ fn damage_inv_slot(me: &Client, slot: i16) -> bool {
 fn inventory_slot_resync(me: &Client, slot: i16) {
     let st = me
         .inv
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&slot)
         .cloned()
         .unwrap_or((0, 0, Vec::new()));
@@ -940,7 +935,7 @@ fn inventory_slot_resync(me: &Client, slot: i16) {
 // resend the held slot to the owner after damage/break so the client
 // model stays honest
 fn held_slot_resync(me: &Client) {
-    let hs = *me.held.lock().unwrap_or_else(|e| e.into_inner());
+    let hs = *me.held.lock_unpoison();
     inventory_slot_resync(me, 36 + hs);
 }
 
@@ -1105,8 +1100,7 @@ fn drop_dims() -> &'static Mutex<HashMap<i32, DimId>> {
 fn note_drop_dim(eid: i32, dim: DimId) {
     if dim != DimId::Overworld {
         drop_dims()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(eid, dim);
     }
 }
@@ -1122,7 +1116,7 @@ fn drop_dim_in(index: &HashMap<i32, DimId>, eid: i32) -> DimId {
 /// `drop_dim_in` for a single eid, under the index lock.
 #[cfg(test)]
 fn drop_dim_of(eid: i32) -> DimId {
-    let index = drop_dims().lock().unwrap_or_else(|e| e.into_inner());
+    let index = drop_dims().lock_unpoison();
     drop_dim_in(&index, eid)
 }
 
@@ -1264,9 +1258,9 @@ fn broadcast_drop_spawn_to_dim(dim: DimId, drop: &Drop) {
         if cdim != dim {
             continue;
         }
-        let view = *client.view.lock().unwrap_or_else(|e| e.into_inner());
+        let view = *client.view.lock_unpoison();
         let in_range = {
-            let chunks = client.chunks.lock().unwrap_or_else(|e| e.into_inner());
+            let chunks = client.chunks.lock_unpoison();
             !chunks.is_empty()
                 && chunks.contains(&chunk)
                 && entity_in_tracking_range((px, pz), (drop.x, drop.z), range, view)
@@ -1276,8 +1270,7 @@ fn broadcast_drop_spawn_to_dim(dim: DimId, drop: &Drop) {
         }
         let newly_seen = client
             .seen
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(drop.eid);
         if !newly_seen {
             continue;
@@ -1304,14 +1297,12 @@ fn drop_spawn_in_dim(dim: DimId, spawn: DropSpawn) -> i32 {
         thrower: spawn.thrower,
     };
     drops()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .push(drop.clone());
     note_drop_dim(eid, dim);
     mark_drops_merge_dirty();
     drop_pending()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .insert(eid);
     broadcast_drop_spawn_to_dim(dim, &drop);
     eid
@@ -1383,14 +1374,12 @@ fn drop_spawn_scattered(
     }
     .world_scatter(dim);
     drops()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .push(drop.clone());
     note_drop_dim(eid, dim);
     mark_drops_merge_dirty();
     drop_pending()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .insert(eid);
     broadcast_drop_spawn_to_dim(dim, &drop);
     eid
@@ -1424,13 +1413,13 @@ fn drop_merge_pending_locked(dp: &mut Vec<Drop>, pending: &HashSet<i32>) -> Vec<
 /// pinned save-payload fixture (which never spawns through `drop_spawn`).
 fn drop_merge_pending() {
     let pending: HashSet<i32> = {
-        let mut p = drop_pending().lock().unwrap_or_else(|e| e.into_inner());
+        let mut p = drop_pending().lock_unpoison();
         if p.is_empty() {
             return;
         }
         std::mem::take(&mut *p)
     };
-    let mut dp = drops().lock().unwrap_or_else(|e| e.into_inner());
+    let mut dp = drops().lock_unpoison();
     if dp.len() <= DROP_MERGE_FLOOR {
         return;
     }
@@ -1730,14 +1719,13 @@ fn vanilla_cooking_recipes() -> &'static [VanillaCookingEntry] {
 
 fn vanilla_datapack_loaded() -> bool {
     packs()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .iter()
         .any(|pack| matches!(pack.name.as_str(), "vanilla" | "vanilla_jar"))
 }
 
 fn cooking_result(kind: CookingKind, item: i64) -> Option<CookingResult> {
-    let registry = datapack_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let registry = datapack_registry().lock_unpoison();
     if let Some(result) = registry.cooking.resolve(kind, item, registry.tags.get("item")) {
         return Some(result);
     }
@@ -1753,8 +1741,7 @@ fn cooking_result(kind: CookingKind, item: i64) -> Option<CookingResult> {
     #[cfg(test)]
     if kind == CookingKind::Smelting && !has_typed_recipes {
         if let Some((_, output, count, experience)) = json_smelts()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .find(|(ingredient, _, _, _)| ingr_match(ingredient, item, 0))
         {
@@ -1774,7 +1761,7 @@ fn cooking_result(kind: CookingKind, item: i64) -> Option<CookingResult> {
 /// (one recipe per input item). Vanilla `recipesUsed` counts smelts per
 /// recipe entry, and the furnace XP roll needs that same granularity.
 fn cooking_result_keyed(kind: CookingKind, item: i64) -> Option<(u64, CookingResult)> {
-    let registry = datapack_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let registry = datapack_registry().lock_unpoison();
     let item_tags = registry.tags.get("item");
     let hit = registry
         .cooking
@@ -1829,13 +1816,12 @@ fn furnace_tick() {
     let now = FURNACE_TICK_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut due = Vec::new();
     furnace_due_queue()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .drain_due_into(now, &mut due);
     if due.is_empty() {
         return;
     }
-    let mut fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+    let mut fs = unified_block_entities().lock_unpoison();
     // One region borrow for the whole batch. Acquiring the mutex per furnace was
     // what dominated this stage, not the set lookup itself.
     let region = region_guard();
@@ -2035,7 +2021,7 @@ fn furnace_tick() {
         }
     }
     if !rearm.is_empty() {
-        let mut q = furnace_due_queue().lock().unwrap_or_else(|e| e.into_inner());
+        let mut q = furnace_due_queue().lock_unpoison();
         for pos in rearm {
             q.schedule_due(pos, now + 1);
         }
@@ -2052,7 +2038,7 @@ fn furnace_tick() {
         wake_comparator_output_signal(pos.0, (pos.1, pos.2, pos.3));
     }
     for c in client_snapshot() {
-        let fp = *c.open_furnace.lock().unwrap_or_else(|e| e.into_inner());
+        let fp = *c.open_furnace.lock_unpoison();
         let Some(pos @ (dim, x, y, z)) = fp else {
             continue;
         };
@@ -2168,7 +2154,7 @@ fn comps_fingerprint(comps: &Comps) -> u64 {
 /// version tuple is read and the map rebuilt under the same `drops()` lock,
 /// so the snapshot and its stamp can never disagree.
 fn ensure_drop_cells() {
-    let dl = drops().lock().unwrap_or_else(|e| e.into_inner());
+    let dl = drops().lock_unpoison();
     let len = dl.len();
     let mark = NEXT_EID.load(Ordering::Relaxed);
     let (first_eid, last_eid) = match (dl.first(), dl.last()) {
@@ -2177,7 +2163,7 @@ fn ensure_drop_cells() {
     };
     let tick = TICK_IDX.load(Ordering::Relaxed);
     {
-        let dc = drop_cells().lock().unwrap_or_else(|e| e.into_inner());
+        let dc = drop_cells().lock_unpoison();
         if dc.built_tick == tick
             && dc.len == len
             && dc.mark == mark
@@ -2189,7 +2175,7 @@ fn ensure_drop_cells() {
     }
     let mut map: HashMap<(i32, i32, i32), Vec<DropCellSnap>> =
         HashMap::with_capacity(len.saturating_mul(2).saturating_add(8));
-    let dims = drop_dims().lock().unwrap_or_else(|e| e.into_inner());
+    let dims = drop_dims().lock_unpoison();
     for d in dl.iter() {
         let snap = DropCellSnap {
             eid: d.eid,
@@ -2205,7 +2191,7 @@ fn ensure_drop_cells() {
             .push(snap);
     }
     drop(dims);
-    let mut dc = drop_cells().lock().unwrap_or_else(|e| e.into_inner());
+    let mut dc = drop_cells().lock_unpoison();
     dc.len = len;
     dc.mark = mark;
     dc.first_eid = first_eid;
@@ -2251,7 +2237,7 @@ fn each_suction_cell(hx: i32, hy: i32, hz: i32, mut f: impl FnMut(i32, i32, i32)
 /// proved the index matches `drops()` membership.
 fn suction_nonempty_in(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
     ensure_drop_cells();
-    let dc = drop_cells().lock().unwrap_or_else(|e| e.into_inner());
+    let dc = drop_cells().lock_unpoison();
     each_suction_cell(hx, hy, hz, |cx, cy, cz| {
         dc.map.get(&(cx, cy, cz)).is_some_and(|v| {
             v.iter()
@@ -2265,7 +2251,7 @@ fn suction_nonempty_in(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
 /// nothing.
 fn suction_snaps_into_in(dim: DimId, hx: i32, hy: i32, hz: i32, out: &mut Vec<DropCellSnap>) {
     ensure_drop_cells();
-    let dc = drop_cells().lock().unwrap_or_else(|e| e.into_inner());
+    let dc = drop_cells().lock_unpoison();
     out.clear();
     each_suction_cell(hx, hy, hz, |cx, cy, cz| {
         if let Some(v) = dc.map.get(&(cx, cy, cz)) {
@@ -2352,7 +2338,7 @@ fn hopper_probe_epoch_in_dim(dim: DimId, hx: i32, hy: i32, hz: i32, dst: (i32, i
     acc = mix_pos(acc, ap);
     acc = mix_pos(acc, dp);
     {
-        let store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        let store = unified_block_entities().lock_unpoison();
         for pos in [Some(own), Some(above), ap, Some(dst), dp]
             .into_iter()
             .flatten()
@@ -2365,7 +2351,7 @@ fn hopper_probe_epoch_in_dim(dim: DimId, hx: i32, hy: i32, hz: i32, dst: (i32, i
     {
         let carts = hopper_carts_above_dim(dim, hx, hy, hz);
         if !carts.is_empty() {
-            let entities = entity_containers().lock().unwrap_or_else(|e| e.into_inner());
+            let entities = entity_containers().lock_unpoison();
             for (uuid, _) in carts {
                 acc = mix_container_map(acc, entities.get(&EntityContainerKey::Cart(uuid)));
             }
@@ -2560,7 +2546,7 @@ fn wake_comparator_output_signals(dim: DimId, positions: &[BlockPos]) {
 /// fire it unconditionally after any mutation.
 fn wake_furnace_at(dim: DimId, x: i32, y: i32, z: i32) {
     {
-        let mut queue = furnace_due_queue().lock().unwrap_or_else(|e| e.into_inner());
+        let mut queue = furnace_due_queue().lock_unpoison();
         queue.wake((dim, x, y, z), FURNACE_TICK_SEQ.load(Ordering::Relaxed));
     }
     wake_hoppers_around((dim, x, y, z));
@@ -2575,8 +2561,7 @@ fn wake_furnace_at(dim: DimId, x: i32, y: i32, z: i32) {
 /// inside `BlockEntity::Furnace` and is dropped with the store entry.
 fn remove_furnace_at(dim: DimId, x: i32, y: i32, z: i32) {
     furnace_due_queue()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .remove((dim, x, y, z));
 }
 
@@ -2586,12 +2571,11 @@ fn remove_furnace_at(dim: DimId, x: i32, y: i32, z: i32) {
 fn rebuild_furnace_due_queue() {
     let now = FURNACE_TICK_SEQ.load(Ordering::Relaxed);
     let keys: Vec<DimBlockPos> = unified_block_entities()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .iter()
         .filter_map(|(&pos, entity)| matches!(entity, BlockEntity::Furnace(_)).then_some(pos))
         .collect();
-    let mut q = furnace_due_queue().lock().unwrap_or_else(|e| e.into_inner());
+    let mut q = furnace_due_queue().lock_unpoison();
     q.clear();
     for key in keys {
         q.wake(key, now);
@@ -2643,8 +2627,7 @@ fn brewing_epoch(entry: &UnifiedBrewingBe, rev: u64) -> u128 {
 fn hopper_due_in_dim(dim: DimId) -> Vec<BlockPos> {
     if dim == DimId::Overworld {
         hopper_queue()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .due()
     } else {
         dim_queue_due(dim_hopper_queues(), dim)
@@ -2666,13 +2649,11 @@ fn hopper_requeue_in_dim(dim: DimId, pos: BlockPos) {
 fn hopper_unregister_in_dim(dim: DimId, pos: BlockPos) {
     if dim == DimId::Overworld {
         hoppers()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&pos);
     } else {
         dim_hoppers()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&(dim, pos.0, pos.1, pos.2));
     }
 }
@@ -2682,13 +2663,11 @@ fn hopper_unregister_in_dim(dim: DimId, pos: BlockPos) {
 fn hopper_registered_in_dim(dim: DimId, pos: BlockPos) -> bool {
     if dim == DimId::Overworld {
         hoppers()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .contains(&pos)
     } else {
         dim_hoppers()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .contains(&(dim, pos.0, pos.1, pos.2))
     }
 }
@@ -2717,8 +2696,7 @@ fn hopper_tick_dim(dim: DimId) {
         let Some((facing, enabled)) = hopper_state_facing(st) else {
             hopper_unregister_in_dim(dim, pos);
             hopper_sleep()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .remove(&(dim, hx, hy, hz));
             continue;
         };
@@ -2742,7 +2720,7 @@ fn hopper_tick_dim(dim: DimId) {
         // probe runs only for cached-idle hoppers, so a working hopper pays
         // nothing extra.
         let idle_epoch = {
-            let sl = hopper_sleep().lock().unwrap_or_else(|e| e.into_inner());
+            let sl = hopper_sleep().lock_unpoison();
             sl.get(&(dim, hx, hy, hz))
                 .and_then(|s| s.idle.then_some(s.epoch))
         };
@@ -2765,7 +2743,7 @@ fn hopper_tick_dim(dim: DimId) {
         // order and the returned `did` already covers the suction.
         let (_, did) = hopper_transfer_dim(dim, pos, st).unwrap_or((dst, false));
         {
-            let mut sl = hopper_sleep().lock().unwrap_or_else(|e| e.into_inner());
+            let mut sl = hopper_sleep().lock_unpoison();
             if sl.len() > HOPPER_SLEEP_MAX {
                 sl.retain(|k, _| hopper_registered_in_dim(k.0, (k.1, k.2, k.3)));
             }
@@ -2825,8 +2803,7 @@ fn hopper_dest_slot(
 fn hopper_container_slots(dim: DimId, pos: BlockPos) -> Option<i16> {
     let state = block_at_dim(dim, pos.0, pos.1, pos.2);
     let store_backed = unified_block_entities()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .container_items((dim, pos.0, pos.1, pos.2))
         .is_some();
     let Some(reg) = breg() else {
@@ -2979,8 +2956,7 @@ fn hopper_note_receiver_cooldown(dim: DimId, dst: BlockPos, src: BlockPos) {
     mark.cooldown_until = until;
     drop(marks);
     backoff()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .insert((dim, dst.0, dst.1, dst.2), (until, 0));
 }
 
@@ -2998,8 +2974,7 @@ fn hopper_sched_result(dim: DimId, pos: BlockPos, did_work: bool) {
             .or_default()
             .cooldown_until = until;
         backoff()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert((dim, pos.0, pos.1, pos.2), (until, 0));
     }
 }
@@ -3007,8 +2982,8 @@ fn hopper_sched_result(dim: DimId, pos: BlockPos, did_work: bool) {
 fn hopper_furnace_sync(pos: DimBlockPos) {
     let slots = furnace_slot_snapshot_dim(pos.0, (pos.1, pos.2, pos.3));
     for client in client_snapshot() {
-        if *client.open_furnace.lock().unwrap_or_else(|e| e.into_inner()) == Some(pos) {
-            let inv = client.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if *client.open_furnace.lock_unpoison() == Some(pos) {
+            let inv = client.inv.lock_unpoison().clone();
             furnace_push_items_snap(&client, &inv, &slots);
         }
     }
@@ -3022,7 +2997,7 @@ fn hopper_furnace_sync(pos: DimBlockPos) {
 fn hopper_push_furnace(pos: DimBlockPos, face: (i32, i32, i32), stack: &Stack) -> bool {
     let slot = if face == (0, 1, 0) { 0 } else { 1 };
     let (item, _, comps) = stack;
-    let mut fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+    let mut fs = unified_block_entities().lock_unpoison();
     if fs.furnace(pos).is_none() {
         let empty = Furnace::empty();
         if slot == 1 && !furnace_fuel_place_ok(&empty, *item) {
@@ -3072,7 +3047,7 @@ fn furnace_fuel_take_ok(fuel: &Stack) -> bool {
 /// consuming an item. `hopper_pull_dim` uses this to check hopper capacity
 /// before mutating the furnace inventory.
 fn hopper_furnace_peek(pos: DimBlockPos) -> Option<(i64, Comps)> {
-    let fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+    let fs = unified_block_entities().lock_unpoison();
     let furnace = fs.furnace(pos)?;
     if furnace.output.1 > 0 {
         Some((furnace.output.0, furnace.output.2.clone()))
@@ -3087,7 +3062,7 @@ fn hopper_furnace_peek(pos: DimBlockPos) -> Option<(i64, Comps)> {
 /// furnace. The output is always extractable; the fuel slot exposes only a
 /// bucket or water bucket, which is the lava bucket return path.
 fn hopper_pull_furnace(pos: DimBlockPos) -> Option<(i64, Comps)> {
-    let mut fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+    let mut fs = unified_block_entities().lock_unpoison();
     let furnace = fs.furnace_mut(pos)?;
     let slot = if furnace.output.1 > 0 {
         &mut furnace.output
@@ -3177,8 +3152,7 @@ fn hopper_cap_comps_decode(raw: &[u8]) -> Comps {
 fn hopper_push_mod_target(dim: DimId, hx: i32, hy: i32, hz: i32, dst: BlockPos) -> bool {
     let source_pos = (dim, hx, hy, hz);
     let mut candidates: Vec<(i16, Stack)> = unified_block_entities()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .container_items(source_pos)
         .into_iter()
         .flat_map(|slots| slots.iter())
@@ -3205,7 +3179,7 @@ fn hopper_push_mod_target(dim: DimId, hx: i32, hy: i32, hz: i32, dst: BlockPos) 
         {
             continue;
         }
-        let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        let mut store = unified_block_entities().lock_unpoison();
         let mut remove_source = false;
         if let Some(source) = store
             .container_items_mut(source_pos)
@@ -3246,8 +3220,7 @@ fn hopper_push_mod_target(_dim: DimId, _hx: i32, _hy: i32, _hz: i32, _dst: Block
 fn hopper_cap_endpoint_present(dim: DimId, pos: BlockPos) -> bool {
     let coord = live_cap_coord(dim, pos.0, pos.1, pos.2);
     if live_cap_bus()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .item_endpoint(&coord)
         .is_some()
     {
@@ -3255,8 +3228,7 @@ fn hopper_cap_endpoint_present(dim: DimId, pos: BlockPos) -> bool {
     }
     let fpos = FactoryPos::new(dim.raw() as i32, pos.0, pos.1, pos.2);
     live_cap_state()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .create_cells
         .contains_key(&fpos)
 }
@@ -3291,7 +3263,7 @@ fn hopper_pull_mod_source(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
     // Capacity check mirrors the container path exactly: merge onto a
     // partial matching stack first, else the first empty of the five slots.
     let fits = {
-        let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        let mut store = unified_block_entities().lock_unpoison();
         let own = store.container_items_or_insert(own_pos);
         let max = item_stack_max(probe_item, &probe_comps) as u8;
         own.iter()
@@ -3320,7 +3292,7 @@ fn hopper_pull_mod_source(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
     if let Some(item) = name_to_item(&stack.item_id) {
         let comps = hopper_cap_comps_decode(&stack.raw_components);
         let max = item_stack_max(item, &comps) as u8;
-        let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        let mut store = unified_block_entities().lock_unpoison();
         let own = store.container_items_or_insert(own_pos);
         let mut remaining = stack.count.min(u8::MAX as u32) as u8;
         while remaining > 0 {
@@ -3397,8 +3369,7 @@ fn hopper_push_crafter(
     let Some(reg) = breg() else { return false };
     let dst_state = block_at_dim(dim, dst.0, dst.1, dst.2);
     let mut store = unified_block_entities()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     let Some(entity) = store.at(reg, (dim, dst.0, dst.1, dst.2), dst_state) else {
         return false;
     };
@@ -3417,8 +3388,7 @@ fn hopper_pull_crafter(dim: DimId, src: BlockPos) -> Option<(usize, Stack)> {
     let reg = breg()?;
     let src_state = block_at_dim(dim, src.0, src.1, src.2);
     let mut store = unified_block_entities()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     let entity = store.at(reg, (dim, src.0, src.1, src.2), src_state)?;
     let BlockEntity::Crafter(entry) = entity else {
         return None;
@@ -3441,8 +3411,7 @@ fn hopper_pull_crafter_commit(dim: DimId, src: BlockPos, index: usize) -> Option
     let reg = breg()?;
     let src_state = block_at_dim(dim, src.0, src.1, src.2);
     let mut store = unified_block_entities()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     let entity = store.at(reg, (dim, src.0, src.1, src.2), src_state)?;
     let BlockEntity::Crafter(entry) = entity else {
         return None;
@@ -3456,8 +3425,7 @@ fn hopper_return_crafter_item(dim: DimId, src: BlockPos, index: usize, item: Blo
     let Some(reg) = breg() else { return };
     let src_state = block_at_dim(dim, src.0, src.1, src.2);
     let mut store = unified_block_entities()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     let Some(entity) = store.at(reg, (dim, src.0, src.1, src.2), src_state) else {
         return;
     };
@@ -3619,8 +3587,7 @@ fn hopper_push_dim(dim: DimId, hx: i32, hy: i32, hz: i32, dst: BlockPos) -> bool
                 let mut single = BlockEntityItem::from_stack(&(stack.0, 1, stack.2.clone()));
                 let inserted = {
                     let mut store = unified_block_entities()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
+                        .lock_unpoison();
                     match store.at(reg, (dim, dst.0, dst.1, dst.2), dst_state) {
                         Some(BlockEntity::Jukebox(jb)) => {
                             jb.record.is_none() && jb.insert(&mut single, jukebox_song_for)
@@ -3643,8 +3610,7 @@ fn hopper_push_dim(dim: DimId, hx: i32, hy: i32, hz: i32, dst: BlockPos) -> bool
                 let mut single = BlockEntityItem::from_stack(&(stack.0, 1, stack.2.clone()));
                 let inserted_slot = {
                     let mut store = unified_block_entities()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
+                        .lock_unpoison();
                     match store.at(reg, (dim, dst.0, dst.1, dst.2), dst_state) {
                         Some(BlockEntity::ChiseledBookshelf(shelf)) => {
                             let mut placed = None;
@@ -3687,8 +3653,7 @@ fn hopper_push_dim(dim: DimId, hx: i32, hy: i32, hz: i32, dst: BlockPos) -> bool
                     return false;
                 };
                 let mut store = unified_block_entities()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                    .lock_unpoison();
                 let inserted = store
                     .with_brewing_stand_mut(key, |entry| {
                         if from_top {
@@ -3767,8 +3732,7 @@ fn hopper_push_dim(dim: DimId, hx: i32, hy: i32, hz: i32, dst: BlockPos) -> bool
     // blocks a later slot's transfer.
     let source_key = (dim, hx, hy, hz);
     let mut candidates: Vec<(i16, Stack)> = unified_block_entities()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .container_items(source_key)
         .into_iter()
         .flat_map(|slots| slots.iter())
@@ -3794,7 +3758,7 @@ fn hopper_push_dim(dim: DimId, hx: i32, hy: i32, hz: i32, dst: BlockPos) -> bool
     let dst_is_hopper = dst_names[0]
         .as_deref()
         .is_some_and(|name| name == "minecraft:hopper");
-    let mut all = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = unified_block_entities().lock_unpoison();
     for (source_slot, (item, _, comps)) in candidates {
         let item_is_shulker = item_to_name(item).is_some_and(shulker_box_item_named);
         let stack_max = item_stack_max(item, &comps) as u8;
@@ -3874,19 +3838,19 @@ fn hopper_carts_above_dim(dim: DimId, hx: i32, hy: i32, hz: i32) -> Vec<([u8; 16
             && cz - 0.49 < max_z
     };
     let mut out = Vec::new();
-    for mob in mobs().lock().unwrap_or_else(|e| e.into_inner()).iter() {
+    for mob in mobs().lock_unpoison().iter() {
         if mob.dim != dim {
             continue;
         }
         let Some(limit) = entity_spec_by_id(mob.etype).and_then(|s| hopper_cart_slot_limit(s.name)) else {
             continue;
         };
-        let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let (mx, my, mz, ..) = *mob.pos.lock_unpoison();
         if overlaps(mx, my, mz) {
             out.push((mob.uuid, limit));
         }
     }
-    for cart in generated_content().lock().unwrap_or_else(|e| e.into_inner()).carts.iter() {
+    for cart in generated_content().lock_unpoison().carts.iter() {
         if cart.dim() != dim {
             continue;
         }
@@ -3950,8 +3914,7 @@ fn hopper_pull_dim(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
         if src_name == "minecraft:jukebox" {
             let peek = {
                 let store = unified_block_entities()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                    .lock_unpoison();
                 store.get((dim, src.0, src.1, src.2)).and_then(|entity| match entity {
                     BlockEntity::Jukebox(jb) => {
                         jb.record.as_ref().and_then(BlockEntityItem::to_stack)
@@ -3967,8 +3930,7 @@ fn hopper_pull_dim(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
             }
             let ejected = {
                 let mut store = unified_block_entities()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                    .lock_unpoison();
                 store
                     .get_mut((dim, src.0, src.1, src.2))
                     .and_then(|entity| match entity {
@@ -3992,8 +3954,7 @@ fn hopper_pull_dim(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
         if src_name == "minecraft:chiseled_bookshelf" {
             let peek = {
                 let store = unified_block_entities()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                    .lock_unpoison();
                 store.get((dim, src.0, src.1, src.2)).and_then(|entity| match entity {
                     BlockEntity::ChiseledBookshelf(shelf) => shelf
                         .slots
@@ -4015,8 +3976,7 @@ fn hopper_pull_dim(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
             }
             let taken = {
                 let mut store = unified_block_entities()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                    .lock_unpoison();
                 store
                     .get_mut((dim, src.0, src.1, src.2))
                     .and_then(|entity| match entity {
@@ -4044,8 +4004,7 @@ fn hopper_pull_dim(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
             let key = (dim, src.0, src.1, src.2);
             let candidate: Option<(usize, Stack)> = {
                 let store = unified_block_entities()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                    .lock_unpoison();
                 store.brewing_stand(key).and_then(|entry| {
                     (0..4usize).find_map(|slot| {
                         let st = &entry.menu.slots[slot];
@@ -4068,8 +4027,7 @@ fn hopper_pull_dim(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
             };
             let removed = {
                 let mut store = unified_block_entities()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                    .lock_unpoison();
                 store.brewing_stand_mut(key).is_some_and(|entry| {
                     let st = &mut entry.menu.slots[slot];
                     if st.1 == 0 || st.0 != stack.0 {
@@ -4123,8 +4081,8 @@ fn hopper_pull_dim(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
         let carts = hopper_carts_above_dim(dim, hx, hy, hz);
         if !carts.is_empty() {
             // Canonical lock order: `unified_block_entities()` before `entity_containers()`.
-            let mut blocks = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
-            let mut entities = entity_containers().lock().unwrap_or_else(|e| e.into_inner());
+            let mut blocks = unified_block_entities().lock_unpoison();
+            let mut entities = entity_containers().lock_unpoison();
             for (uuid, limit) in carts {
                 let key = EntityContainerKey::Cart(uuid);
                 let stacks: std::collections::BTreeMap<i16, Stack> = entities
@@ -4173,7 +4131,7 @@ fn hopper_pull_dim(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
     if let Some(partner) = partner {
         unpack_block_loot_if_needed((dim, partner.0, partner.1, partner.2));
     }
-    let mut all = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = unified_block_entities().lock_unpoison();
     let mut sources = vec![(src, src_slots)];
     if let Some(partner) = partner {
         sources.push((partner, 27));
@@ -4233,8 +4191,7 @@ fn hopper_container_above_present(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool
         || hopper_container_slots(dim, above).is_some()
         || !hopper_carts_above_dim(dim, hx, hy, hz).is_empty()
         || unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .brewing_stand((dim, above.0, above.1, above.2))
             .is_some()
     {
@@ -4277,8 +4234,8 @@ fn hopper_suck_in_dim(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
     }
     let mut cell = HOPPER_CELL_SCRATCH.with(scratch_take);
     {
-        let dl = drops().lock().unwrap_or_else(|e| e.into_inner());
-        let dims = drop_dims().lock().unwrap_or_else(|e| e.into_inner());
+        let dl = drops().lock_unpoison();
+        let dims = drop_dims().lock_unpoison();
         cell.extend(
             dl.iter()
                 .filter(|d| {
@@ -4294,7 +4251,7 @@ fn hopper_suck_in_dim(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
         let smax = item_stack_max(item, &dcp) as u8;
         let mut remaining = cnt;
         {
-            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let mut store = unified_block_entities().lock_unpoison();
             let own = store.container_items_or_insert((dim, hx, hy, hz));
             // `Hopper.addItem` fills the five slots in order: each takes
             // `min(remaining, space)` where space is `smax` for an empty
@@ -4321,7 +4278,7 @@ fn hopper_suck_in_dim(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
             // `drh.a(bqk,cjh)`: a fully consumed entity is discarded and the
             // scan stops — the activation reports success and owes the
             // mover its cooldown.
-            drops().lock().unwrap_or_else(|e| e.into_inner()).retain(|d| d.eid != deid);
+            drops().lock_unpoison().retain(|d| d.eid != deid);
             let mut p = Vec::new();
             write_varint(&mut p, 1);
             write_varint(&mut p, deid as i64);
@@ -4330,8 +4287,7 @@ fn hopper_suck_in_dim(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
             break;
         }
         if let Some(d) = drops()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter_mut()
             .find(|d| d.eid == deid)
         {
@@ -4504,8 +4460,7 @@ fn dispense_spawn_primed_tnt(dim: DimId, x: f64, y: f64, z: f64) {
     let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
     set_entity_dim(eid, dim);
     primed()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .push(Primed {
             eid,
             x,
@@ -4605,7 +4560,7 @@ fn dispense_container_insert(dim: DimId, pos: BlockPos, stack: &Stack) -> bool {
     // name the changed half (a double chest's two halves share the signal).
     let mut changed: Vec<BlockPos> = Vec::with_capacity(2);
     let inserted = {
-        let mut all = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = unified_block_entities().lock_unpoison();
         let mut destinations = vec![(key, pos, limit)];
         if let Some(partner) = partner {
             destinations.push(((dim, partner.0, partner.1, partner.2), partner, 27));
@@ -4702,8 +4657,7 @@ fn dispense_launch_projectile(
     match entity {
         "arrow" | "spectral_arrow" => {
             arrows()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .push(Arrow {
                     eid,
                     owner: -1,
@@ -4796,8 +4750,8 @@ fn dispense_launch_projectile(
         "wind_charge" => {
             if let Some(etype) = name_to_etype("wind_charge") {
                 if let Some(mob) = spawn_item_entity(dim, pos, etype, stack) {
-                    *mob.pos.lock().unwrap_or_else(|e| e.into_inner()) = (x, y, z, 0.0, 0.0);
-                    *mob.vel.lock().unwrap_or_else(|e| e.into_inner()) = velocity;
+                    *mob.pos.lock_unpoison() = (x, y, z, 0.0, 0.0);
+                    *mob.vel.lock_unpoison() = velocity;
                 }
             } else {
                 broadcast_simple_entity_spawn(dim, eid, entity, [x, y, z], velocity, 0);
@@ -4919,8 +4873,7 @@ fn dispense_shears(dim: DimId, pos: BlockPos) -> bool {
     let bogged_etype = name_to_etype("bogged").unwrap_or(-1);
     let mut worked = false;
     let mobs_snapshot: Vec<Arc<Mob>> = mobs()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .iter()
         .filter(|mob| {
             mob.dim == dim
@@ -4929,7 +4882,7 @@ fn dispense_shears(dim: DimId, pos: BlockPos) -> bool {
                     || mob.etype == snow_golem_etype
                     || (bogged_etype >= 0 && mob.etype == bogged_etype))
                 && {
-                    let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                    let (mx, my, mz, ..) = *mob.pos.lock_unpoison();
                     mx >= f64::from(pos.0) - 0.5
                         && mx < f64::from(pos.0) + 1.5
                         && my >= f64::from(pos.1) - 0.5
@@ -5094,7 +5047,7 @@ fn place_item_container_contents(dim: DimId, pos: BlockPos, stack: &Stack, slots
         return false;
     };
     let key = (dim, pos.0, pos.1, pos.2);
-    let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+    let mut store = unified_block_entities().lock_unpoison();
     let map = store.container_items_or_insert(key);
     map.clear();
     for (slot, entry) in contents.into_iter().take(slots.max(0) as usize).enumerate() {
@@ -5390,13 +5343,13 @@ fn dispense_armor(dim: DimId, front: BlockPos, stack: &Stack) -> bool {
         let (cdim, px, py, pz, ..) = client_dim_pos(&client);
         if cdim != dim
             || client.is_spectator()
-            || *client.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0
+            || *client.hp.lock_unpoison() <= 0.0
             || !overlaps(px, py, pz, 0.3, 1.8)
         {
             continue;
         }
         let installed_pts = {
-            let mut inv = client.inv.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inv = client.inv.lock_unpoison();
             if inv.get(&player_slot).is_some_and(|st| st.1 > 0) {
                 None
             } else {
@@ -5405,7 +5358,7 @@ fn dispense_armor(dim: DimId, front: BlockPos, stack: &Stack) -> bool {
             }
         };
         if let Some(pts) = installed_pts {
-            *client.armor_pts.lock().unwrap_or_else(|e| e.into_inner()) = pts;
+            *client.armor_pts.lock_unpoison() = pts;
             inventory_slot_resync(&client, player_slot);
             if let Some(pkt) = player_equipment_packet(&client) {
                 broadcast_near(dim, px, py, pz, client.eid, move |_| (0x5b, pkt.clone()));
@@ -5415,15 +5368,14 @@ fn dispense_armor(dim: DimId, front: BlockPos, stack: &Stack) -> bool {
     }
 
     let stand_eids: Vec<i32> = mobs()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .iter()
         .filter(|mob| {
             mob.dim == dim
                 && etype_is(mob.etype, "armor_stand")
-                && *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0
+                && *mob.hp.lock_unpoison() > 0.0
                 && {
-                    let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                    let (mx, my, mz, ..) = *mob.pos.lock_unpoison();
                     let (w, h) = entity_dimensions_1211(mob.etype);
                     overlaps(mx, my, mz, f64::from(w) * 0.5, f64::from(h))
                 }
@@ -5534,17 +5486,17 @@ fn dispense_saddle(dim: DimId, front: BlockPos) -> bool {
     let (fx0, fy0, fz0) = (front.0 as f64, front.1 as f64, front.2 as f64);
     let (fx1, fy1, fz1) = (fx0 + 1.0, fy0 + 1.0, fz0 + 1.0);
     let candidates: Vec<Arc<Mob>> = {
-        let guard = mobs().lock().unwrap_or_else(|e| e.into_inner());
+        let guard = mobs().lock_unpoison();
         guard
             .iter()
             .filter(|m| {
                 if m.dim != dim {
                     return false;
                 }
-                if *m.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0 {
+                if *m.hp.lock_unpoison() <= 0.0 {
                     return false;
                 }
-                let (mx, my, mz, ..) = *m.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let (mx, my, mz, ..) = *m.pos.lock_unpoison();
                 mx >= fx0 - 0.5
                     && mx <= fx1 + 0.5
                     && my >= fy0 - 0.5
@@ -5581,7 +5533,7 @@ fn dispense_saddle(dim: DimId, front: BlockPos) -> bool {
                 continue;
             }
             broadcast_mob_meta(mob.eid, meta_idx, MetaValue::Boolean(true));
-            let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let (mx, my, mz, ..) = *mob.pos.lock_unpoison();
             play_world_sound(dim, sound, SOUND_SOURCE_NEUTRAL, mx, my, mz, 0.5, 1.0);
             return true;
         }
@@ -5598,8 +5550,7 @@ fn dispense_saddle(dim: DimId, front: BlockPos) -> bool {
             let extra_tamed = {
                 let key = format!("e:{}", mob.eid);
                 data_entity_extras()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .get(&key)
                     .and_then(|tag| tag.get("Tame"))
                     .and_then(data_nbt_f64)
@@ -5622,7 +5573,7 @@ fn dispense_saddle(dim: DimId, front: BlockPos) -> bool {
                 continue;
             }
             broadcast_mob_meta(mob.eid, 17, MetaValue::Byte(0x06));
-            let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let (mx, my, mz, ..) = *mob.pos.lock_unpoison();
             play_world_sound(
                 dim,
                 "entity.horse.saddle",
@@ -5646,20 +5597,19 @@ fn dispense_front_adult_mobs(dim: DimId, front: BlockPos) -> Vec<Arc<Mob>> {
     let ages = live_mob_ages()
         .clone();
     mobs()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .iter()
         .filter(|m| {
             if m.dim != dim {
                 return false;
             }
-            if *m.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0 {
+            if *m.hp.lock_unpoison() <= 0.0 {
                 return false;
             }
             if ages.get(&m.eid).is_some_and(|&age| age < 0) {
                 return false;
             }
-            let (mx, my, mz, ..) = *m.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let (mx, my, mz, ..) = *m.pos.lock_unpoison();
             mx >= fx0 - 0.5
                 && mx <= fx1 + 0.5
                 && my >= fy0 - 0.5
@@ -5675,8 +5625,7 @@ fn equine_mob_is_tamed(eid: i32) -> bool {
     let extra_tamed = {
         let key = format!("e:{eid}");
         data_entity_extras()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(&key)
             .and_then(|tag| tag.get("Tame"))
             .and_then(data_nbt_f64)
@@ -5723,7 +5672,7 @@ fn dispense_horse_chest(dim: DimId, front: BlockPos) -> bool {
             continue;
         }
         broadcast_mob_meta(mob.eid, 19, MetaValue::Boolean(true));
-        let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let (mx, my, mz, ..) = *mob.pos.lock_unpoison();
         play_world_sound(dim, "entity.donkey.chest", SOUND_SOURCE_NEUTRAL, mx, my, mz, 0.5, 1.0);
         return true;
     }
@@ -5750,7 +5699,7 @@ fn dispense_horse_armor(dim: DimId, front: BlockPos, stack: &Stack) -> bool {
         }
         let pkt = wolf_body_armor_packet(mob.eid, &single);
         broadcast_seen(mob.eid, move |_| (0x5B, pkt.clone()));
-        let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let (mx, my, mz, ..) = *mob.pos.lock_unpoison();
         play_world_sound(dim, "entity.horse.armor", SOUND_SOURCE_NEUTRAL, mx, my, mz, 0.5, 1.0);
         return true;
     }
@@ -5780,7 +5729,7 @@ fn dispense_llama_carpet(dim: DimId, front: BlockPos, stack: &Stack) -> bool {
         }
         let pkt = wolf_body_armor_packet(mob.eid, &single);
         broadcast_seen(mob.eid, move |_| (0x5B, pkt.clone()));
-        let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let (mx, my, mz, ..) = *mob.pos.lock_unpoison();
         play_world_sound(dim, "entity.llama.swag", SOUND_SOURCE_NEUTRAL, mx, my, mz, 0.5, 1.0);
         return true;
     }
@@ -5994,7 +5943,7 @@ fn live_dispense_dim(dim: DimId, dx: i32, dy: i32, dz: i32) -> bool {
         return false;
     };
     let (slot, stack) = {
-        let store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        let store = unified_block_entities().lock_unpoison();
         let Some(map) = store.container_items((dim, dx, dy, dz)) else { return false };
         let start = world_rng::next_below(size.max(1) as u32) as i16;
         let mut found = None;
@@ -6306,7 +6255,7 @@ fn xp_take_delay_tick(cls: &[Arc<Client>]) -> HashSet<i32> {
 /// this alone — a merged orb pays its own `value` per touch, not the total.
 /// `None` once the row is gone.
 fn xp_orb_take_points(eid: i32) -> Option<i32> {
-    let rows = xps().lock().unwrap_or_else(|e| e.into_inner());
+    let rows = xps().lock_unpoison();
     let model = xp_orb_model();
     let row = rows.iter().find(|x| x.eid == eid)?;
     Some(xp_orb_of(row, &model).value)
@@ -6319,12 +6268,11 @@ fn xp_orb_take_points(eid: i32) -> Option<i32> {
 /// store has no equipment split, so the candidate set stays every carried stack
 /// and only the draw itself is pinned to the vanilla one.
 fn xp_mending_candidates(c: &Client) -> Vec<(i16, i32)> {
-    let held = *c.held.lock().unwrap_or_else(|e| e.into_inner());
+    let held = *c.held.lock_unpoison();
     let equip_slots = [36 + held, 45, 5, 6, 7, 8];
     let mut cands: Vec<(i16, i32)> = c
         .inv
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .iter()
         .filter(|(&slot, (it, _, cc))| {
             equip_slots.contains(&slot) && *it > 0 && enchant_level(cc, 22) > 0
@@ -6371,7 +6319,7 @@ fn xp_mending_apply(c: &Client, repairs: &[(i16, i32)]) {
         return;
     }
     {
-        let mut inv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inv = c.inv.lock_unpoison();
         for &(slot, damage) in repairs {
             if let Some((it, cnt, mut cc)) = inv.remove(&slot) {
                 comp_set_varint(&mut cc, COMP_DAMAGE, i64::from(damage));
@@ -6393,7 +6341,7 @@ fn xp_mending_apply(c: &Client, repairs: &[(i16, i32)]) {
 /// this orb earlier in the tick is not undone by the take.
 fn xp_orb_spend_unit(eid: i32, player_eid: i32) -> bool {
     let gone = {
-        let mut rows = xps().lock().unwrap_or_else(|e| e.into_inner());
+        let mut rows = xps().lock_unpoison();
         let Some(at) = rows.iter().position(|x| x.eid == eid) else {
             return false;
         };
@@ -6442,8 +6390,8 @@ fn drop_tick() {
         // per drop, and reading it here keeps the index lock paired with the
         // pool lock instead of cloning the whole map every tick.
         let ds: Vec<DropPickupSnapshot> = {
-            let dl = drops().lock().unwrap_or_else(|e| e.into_inner());
-            let dims = drop_dims().lock().unwrap_or_else(|e| e.into_inner());
+            let dl = drops().lock_unpoison();
+            let dims = drop_dims().lock_unpoison();
             dl.iter()
                 .map(|d| {
                     (
@@ -6461,8 +6409,8 @@ fn drop_tick() {
         let touches: Vec<(bool, bool, DimId, EntityAabb)> = cls
             .iter()
             .map(|c| {
-                let alive = *c.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0;
-                let pdim = *c.dim.lock().unwrap_or_else(|e| e.into_inner());
+                let alive = *c.hp.lock_unpoison() > 0.0;
+                let pdim = *c.dim.lock_unpoison();
                 (c.is_spectator(), alive, pdim, c.touch_aabb())
             })
             .collect();
@@ -6505,7 +6453,7 @@ fn drop_tick() {
         // player's own level, so an orb is never reachable across dimensions. The
         // orb positions are snapshotted because a take locks the store this reads.
         let orbs: Vec<(i32, DimId, [f64; 3])> = {
-            let xs = xps().lock().unwrap_or_else(|e| e.into_inner());
+            let xs = xps().lock_unpoison();
             xs.iter()
                 .map(|x| (x.eid, entity_dim_of(x.eid), [x.x, x.y, x.z]))
                 .collect()
@@ -6513,9 +6461,9 @@ fn drop_tick() {
         if !orbs.is_empty() {
             for c in &cls {
                 let (pdim, alive, spectator, [px, py, pz]) = {
-                    let p = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
-                    let dim = *c.dim.lock().unwrap_or_else(|e| e.into_inner());
-                    let alive = *c.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0;
+                    let p = *c.pos.lock_unpoison();
+                    let dim = *c.dim.lock_unpoison();
+                    let alive = *c.hp.lock_unpoison() > 0.0;
                     (dim, alive, c.is_spectator(), [p.0, p.1, p.2])
                 };
                 if !alive || spectator || !ready.contains(&c.eid) {
@@ -6578,16 +6526,16 @@ fn drop_tick() {
     }
     __t = __prof.then(std::time::Instant::now);
     for (deid, c) in taken {
-        let selected = *c.held.lock().unwrap_or_else(|e| e.into_inner());
-        let creative = *c.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1;
+        let selected = *c.held.lock_unpoison();
+        let creative = *c.gm.lock_unpoison() == 1;
         let spectator = c.is_spectator();
-        let alive = *c.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0;
+        let alive = *c.hp.lock_unpoison() > 0.0;
         let player_aabb = c.touch_aabb();
         let (accepted, original, picked_item, picked_count, changed, remaining) = {
             // Same inventory -> drops lock order as actor_tick. Read the live
             // entity, not a stack snapshot another collector may have consumed.
-            let mut inv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
-            let mut ds = drops().lock().unwrap_or_else(|e| e.into_inner());
+            let mut inv = c.inv.lock_unpoison();
+            let mut ds = drops().lock_unpoison();
             let Some(d) = ds.iter_mut().find(|d| d.eid == deid) else {
                 continue;
             };
@@ -6643,7 +6591,7 @@ fn drop_tick() {
                 })
                 .collect();
             if changed.iter().any(|(slot, _)| (5..=8).contains(slot)) {
-                *c.armor_pts.lock().unwrap_or_else(|e| e.into_inner()) = armor_pts_of(&inv);
+                *c.armor_pts.lock_unpoison() = armor_pts_of(&inv);
             }
             (
                 accepted || restored,
@@ -6688,8 +6636,8 @@ fn drop_tick() {
     // where hoppers and hopper minecarts can collect them.
     if let Some(reg) = breg() {
         let falling: Vec<(i32, DimId, i32, f64, i32)> = {
-            let dl = drops().lock().unwrap_or_else(|e| e.into_inner());
-            let dims = drop_dims().lock().unwrap_or_else(|e| e.into_inner());
+            let dl = drops().lock_unpoison();
+            let dims = drop_dims().lock_unpoison();
             dl.iter()
                 .filter_map(|d| {
                     let bx = d.x.floor() as i32;
@@ -6749,7 +6697,7 @@ fn drop_tick() {
         }
         if !settled.is_empty() {
             let moved: Vec<(i32, f64, f64, f64)> = {
-                let mut dl = drops().lock().unwrap_or_else(|e| e.into_inner());
+                let mut dl = drops().lock_unpoison();
                 settled.into_iter().filter_map(|(eid, ny)| dl.iter_mut().find(|d| d.eid == eid).map(|d| { d.y = ny; (d.eid, d.x, d.y, d.z) })).collect()
             };
             for (eid, dx, dy, dz) in moved {
@@ -6762,7 +6710,7 @@ fn drop_tick() {
     {
         // despawn drops after 300s (vanilla); a hard cap bounds the flood
         // inside any one despawn window — oldest lose first.
-        let mut dp = drops().lock().unwrap_or_else(|e| e.into_inner());
+        let mut dp = drops().lock_unpoison();
         let life = server_ticks(DROP_LIFE_GT) as i32;
         for d in dp.iter_mut() {
             if is_hot(d.x as i32, d.z as i32) {
@@ -6792,7 +6740,7 @@ fn drop_tick() {
             {
                 // Scoped so the side-index lock is released before any of the
                 // despawn notifications below reach the network.
-                let dims = drop_dims().lock().unwrap_or_else(|e| e.into_inner());
+                let dims = drop_dims().lock_unpoison();
                 burned.extend(
                     dp.iter()
                         .filter(|d| {
@@ -6872,7 +6820,7 @@ fn drop_tick() {
         shrink_if_sparse(&mut dp);
         // Retire eids that left the pool. The index only ever holds
         // non-Overworld spawns, so this stays free on an Overworld world.
-        let mut dims = drop_dims().lock().unwrap_or_else(|e| e.into_inner());
+        let mut dims = drop_dims().lock_unpoison();
         if !dims.is_empty() {
             let live: HashSet<i32> = dp.iter().map(|d| d.eid).collect();
             dims.retain(|eid, _| live.contains(eid));
@@ -6974,7 +6922,7 @@ fn furnace_slots(pos: (i32, i32, i32)) -> HashMap<i16, Stack> {
 /// reads the furnace that lives in `dim`, not whatever shares its coords
 /// elsewhere.
 fn furnace_slots_dim(dim: DimId, pos: (i32, i32, i32)) -> HashMap<i16, Stack> {
-    let fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+    let fs = unified_block_entities().lock_unpoison();
     fs.furnace((dim, pos.0, pos.1, pos.2))
         .map(|f| {
             let mut m = HashMap::new();
@@ -7232,8 +7180,8 @@ fn fishing_catch(rod: &Stack, owner_eid: i32, open_water: bool) -> Vec<Stack> {
 }
 
 pub(crate) fn fishing_enchant_levels(client: &Client) -> (i32, i32) {
-    let selected = *client.held.lock().unwrap_or_else(|e| e.into_inner());
-    let inventory = client.inv.lock().unwrap_or_else(|e| e.into_inner());
+    let selected = *client.held.lock_unpoison();
+    let inventory = client.inv.lock_unpoison();
     let components = inventory
         .get(&(36 + selected))
         .map(|stack| &stack.2);
@@ -7290,8 +7238,7 @@ fn roll_loot_container_slots_at(
     // through `loot_tables()`). It is the bounded model, so entry weights and
     // component functions are lost — never take this path when a body exists.
     let pools = loot_tables()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(loot_table)
         .map(|p| {
             p.iter()
@@ -7350,7 +7297,7 @@ fn unpack_block_loot_if_needed(pos: DimBlockPos) -> bool {
         // the block entity before this removal, and the roll that follows the
         // break still reads `copy_components`/`minecraft:dynamic` off it.
         let retired = {
-            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let mut store = unified_block_entities().lock_unpoison();
             match store.block_id_of(pos) {
                 Some(id) => {
                     let current = breg().and_then(|reg| {
@@ -7371,14 +7318,13 @@ fn unpack_block_loot_if_needed(pos: DimBlockPos) -> bool {
             park_destroyed_block_entity(pos, block, payload);
         }
         let pending = unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .take_pending_loot(pos);
         let Some((kind, loot_table, loot_seed)) = pending else {
             return false;
         };
         let rolled = roll_loot_container_slots_at(kind, &loot_table, loot_seed, Some(pos));
-        let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        let mut store = unified_block_entities().lock_unpoison();
         let slots = store.container_items_or_insert(pos);
         for (slot, stack) in rolled {
             slots.insert(slot, stack);
@@ -7550,7 +7496,7 @@ fn loot_block_entity_source(key: DimBlockPos, state: u32) -> LootBlockEntitySour
 /// and encoded after it is released, so no other registry guard nests inside it.
 fn loot_container_component(key: DimBlockPos) -> Option<Vec<u8>> {
     let slots = {
-        let store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        let store = unified_block_entities().lock_unpoison();
         let slots = store.container_items(key)?;
         if !slots.values().any(|stack| stack.1 > 0) {
             return None;
@@ -7641,7 +7587,7 @@ fn container_loot_component_payload(loot: &BlockLootTable) -> Option<Vec<u8>> {
     crate::nbt::write_network_nbt(&Tag::Compound(fields)).ok()
 }
 fn window_has_pending_loot(window: (ContainerKey, Option<ContainerKey>)) -> bool {
-    let store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+    let store = unified_block_entities().lock_unpoison();
     [Some(window.0), window.1]
         .into_iter()
         .flatten()
@@ -8191,8 +8137,7 @@ fn loot_trim_holder_ids() -> std::sync::Arc<LootTrimHolderIds> {
         .get_or_init(|| {
             std::sync::Mutex::new((u64::MAX, std::sync::Arc::<LootTrimHolderIds>::default()))
         })
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     if cached.0 != revision {
         *cached = (revision, std::sync::Arc::new(load_loot_trim_holder_ids()));
     }
@@ -10068,13 +10013,11 @@ impl ContainerWindowLock<'static> {
         match key {
             ContainerKey::Block(_) => Self::Blocks(
                 unified_block_entities()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()),
+                    .lock_unpoison(),
             ),
             ContainerKey::Cart(_) | ContainerKey::EnderChest(_) => Self::Entities(
                 entity_containers()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()),
+                    .lock_unpoison(),
             ),
         }
     }
@@ -10129,15 +10072,15 @@ fn container_read<R>(key: ContainerKey, f: impl FnOnce(Option<&HashMap<i16, Stac
 fn container_write<R>(key: ContainerKey, f: impl FnOnce(&mut HashMap<i16, Stack>) -> R) -> R {
     match key {
         ContainerKey::Block(pos) => {
-            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let mut store = unified_block_entities().lock_unpoison();
             f(store.container_items_or_insert(pos))
         }
         ContainerKey::Cart(u) => {
-            let mut map = entity_containers().lock().unwrap_or_else(|e| e.into_inner());
+            let mut map = entity_containers().lock_unpoison();
             f(map.entry(EntityContainerKey::Cart(u)).or_default())
         }
         ContainerKey::EnderChest(u) => {
-            let mut map = entity_containers().lock().unwrap_or_else(|e| e.into_inner());
+            let mut map = entity_containers().lock_unpoison();
             f(map.entry(EntityContainerKey::EnderChest(u)).or_default())
         }
     }
@@ -10145,12 +10088,10 @@ fn container_write<R>(key: ContainerKey, f: impl FnOnce(&mut HashMap<i16, Stack>
 
 fn container_total_count() -> usize {
     let blocks = unified_block_entities()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .container_count();
     let entities = entity_containers()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .len();
     blocks + entities
 }
@@ -10166,14 +10107,12 @@ fn container_exists(key: ContainerKey) -> bool {
         ContainerKey::EnderChest(_) => true,
         ContainerKey::Cart(uuid) => {
             generated_content()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .carts
                 .iter()
                 .any(|c| c.uuid().ok() == Some(uuid))
                 || mobs()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .iter()
                     .any(|m| m.uuid == uuid && container_vehicle_menu_of(m.etype).is_some())
         }
@@ -10220,10 +10159,10 @@ fn broadcast_block_update(audience: &[Arc<Client>], pos: BlockPos, state: u32) {
     fanout_in(
         audience,
         |c| {
-            if c.chunks.lock().unwrap_or_else(|e| e.into_inner()).contains(&chunk) {
+            if c.chunks.lock_unpoison().contains(&chunk) {
                 return true;
             }
-            let at = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let at = *c.pos.lock_unpoison();
             let (dx, dy, dz) = (
                 at.0 - f64::from(pos.0),
                 at.1 - f64::from(pos.1),
@@ -10279,7 +10218,7 @@ fn broadcast_block_event(audience: &[Arc<Client>], pos: BlockPos, action: u8, pa
     fanout_in(
         audience,
         |c| {
-            let at = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let at = *c.pos.lock_unpoison();
             let (dx, dy, dz) = (
                 at.0 - f64::from(pos.0),
                 at.1 - f64::from(pos.1),
@@ -10325,12 +10264,11 @@ fn window_live_for(
     if matches!(open, (ContainerKey::EnderChest(_), None)) {
         let anchor = c
             .chest_sync
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .as_ref()
             .filter(|s| s.window == open)
             .and_then(|s| s.anchor);
-        let client_dim = *c.dim.lock().unwrap_or_else(|e| e.into_inner());
+        let client_dim = *c.dim.lock_unpoison();
         return anchor
             .is_some_and(|pos| ender_chest_named(block_at_dim(client_dim, pos.0, pos.1, pos.2)));
     }
@@ -10349,7 +10287,7 @@ fn invalidate_container_windows(
     let mut closed = 0;
     for c in audience {
         let had = {
-            let mut open = c.open_chest.lock().unwrap_or_else(|e| e.into_inner());
+            let mut open = c.open_chest.lock_unpoison();
             if open.is_some_and(|(a, b)| a == key || b == Some(key)) {
                 *open = None;
                 true
@@ -10358,7 +10296,7 @@ fn invalidate_container_windows(
             }
         };
         if had {
-            *c.chest_sync.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *c.chest_sync.lock_unpoison() = None;
         }
         if had {
             if let Ok(mut w) = c.sock.lock() {
@@ -10381,7 +10319,7 @@ fn invalidate_container_windows_dim(
     let mut closed = 0;
     for c in audience {
         let had = {
-            let mut open = c.open_chest.lock().unwrap_or_else(|e| e.into_inner());
+            let mut open = c.open_chest.lock_unpoison();
             if open.is_some_and(|(a, b)| a == key || b == Some(key)) {
                 *open = None;
                 true
@@ -10390,7 +10328,7 @@ fn invalidate_container_windows_dim(
             }
         };
         if had {
-            *c.chest_sync.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *c.chest_sync.lock_unpoison() = None;
         }
         if had {
             if let Ok(mut w) = c.sock.lock() {
@@ -10414,12 +10352,12 @@ fn invalidate_ender_chest_windows_dim(
 ) -> usize {
     let mut closed = 0;
     for c in audience {
-        if *c.dim.lock().unwrap_or_else(|e| e.into_inner()) != dim {
+        if *c.dim.lock_unpoison() != dim {
             continue;
         }
         let had = {
-            let mut open = c.open_chest.lock().unwrap_or_else(|e| e.into_inner());
-            let mut sync = c.chest_sync.lock().unwrap_or_else(|e| e.into_inner());
+            let mut open = c.open_chest.lock_unpoison();
+            let mut sync = c.chest_sync.lock_unpoison();
             let matches_anchor = open.is_some_and(|(a, b)| {
                 matches!(a, ContainerKey::EnderChest(_)) && b.is_none()
             }) && sync.as_ref().and_then(|s| s.anchor) == Some(pos);
@@ -10447,7 +10385,7 @@ fn invalidate_client_chest_window(
 ) {
     if matches!(open, (ContainerKey::EnderChest(_), None)) {
         if let Some((_, Some(pos))) = client_open_window_and_anchor(me) {
-            let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+            let dim = *me.dim.lock_unpoison();
             invalidate_ender_chest_windows_dim(audience, dim, pos);
             return;
         }
@@ -10671,8 +10609,7 @@ fn chest_window_menu(open: (ContainerKey, Option<ContainerKey>)) -> BlockMenu {
         },
         ContainerKey::EnderChest(_) => BlockMenu::Chest { wide: false },
         ContainerKey::Cart(uuid) => mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .find(|m| m.uuid == uuid)
             .and_then(|m| container_vehicle_menu_of(m.etype).map(|(menu, _, _)| menu))
@@ -10715,7 +10652,7 @@ fn container_menu_slots(dim: DimId, pos: BlockPos, menu: BlockMenu) -> Option<Ve
     let slots = menu.container_slots()?;
     let key = (dim, pos.0, pos.1, pos.2);
     let mut out = vec![(0, 0, Vec::new()); slots as usize];
-    let stores = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+    let stores = unified_block_entities().lock_unpoison();
     if let Some(store) = stores.container_items(key) {
         for (index, stack) in out.iter_mut().enumerate() {
             let slot = index as i16;
@@ -10741,7 +10678,7 @@ fn container_menu_with_slots_mut<R>(
 ) -> Option<R> {
     let slots = menu.container_slots()?;
     let key = (dim, pos.0, pos.1, pos.2);
-    let mut stores = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+    let mut stores = unified_block_entities().lock_unpoison();
     let mut stacks = vec![(0, 0, Vec::new()); slots as usize];
     if let Some(store) = stores.container_items(key) {
         for (index, stack) in stacks.iter_mut().enumerate() {
@@ -10992,11 +10929,10 @@ fn chest_window_halves(open: (ContainerKey, Option<ContainerKey>)) -> Vec<BlockP
 type OpenWindowAnchor = ((ContainerKey, Option<ContainerKey>), Option<BlockPos>);
 
 fn client_open_window_and_anchor(c: &Client) -> Option<OpenWindowAnchor> {
-    let open = (*c.open_chest.lock().unwrap_or_else(|e| e.into_inner()))?;
+    let open = (*c.open_chest.lock_unpoison())?;
     let anchor = c
         .chest_sync
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .as_ref()
         .filter(|s| s.window == open)
         .and_then(|s| s.anchor);
@@ -11030,12 +10966,12 @@ fn is_cat_sitting_on_chest(pos: BlockPos) -> bool {
         f64::from(pos.1 + 2),
         f64::from(pos.2 + 1),
     ];
-    let ms = mobs().lock().unwrap_or_else(|e| e.into_inner());
+    let ms = mobs().lock_unpoison();
     ms.iter().any(|m| {
-        if m.etype != cat || !sitting.contains(&m.eid) || *m.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0 {
+        if m.etype != cat || !sitting.contains(&m.eid) || *m.hp.lock_unpoison() <= 0.0 {
             return false;
         }
-        let (mx, my, mz, ..) = *m.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let (mx, my, mz, ..) = *m.pos.lock_unpoison();
         aabb_overlaps(
             (min, max),
             ([mx - 0.3, my, mz - 0.3], [mx + 0.3, my + 0.7, mz + 0.3]),
@@ -11059,9 +10995,9 @@ fn chest_window_blocked(window: (ContainerKey, Option<ContainerKey>)) -> bool {
     false
 }
 fn client_eye_pos(c: &Client) -> (f64, f64, f64) {
-    let (px, py, pz, ..) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let (px, py, pz, ..) = *c.pos.lock_unpoison();
     // 1.21.1 `Player` pose eye heights (`cmx.<clinit>`): standing 1.62f, crouching 1.27f.
-    let eye_h = if *c.sneaking.lock().unwrap_or_else(|e| e.into_inner()) {
+    let eye_h = if *c.sneaking.lock_unpoison() {
         1.27
     } else {
         1.62
@@ -11080,7 +11016,7 @@ fn can_interact_with_block(c: &Client, pos: BlockPos, extra: f64) -> bool {
     // `double d = this.blockInteractionRange() + distance;`
     // `return new AABB(pos).distanceToSqr(this.getEyePosition()) < d * d;`
     // `Attributes.BLOCK_INTERACTION_RANGE` = 4.5, creative modifier `+0.5` -> 5.0.
-    let creative = *c.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1;
+    let creative = *c.gm.lock_unpoison() == 1;
     let base = {
         let attr = attr_effective_of(&c.name, "generic.block_interaction_range");
         if attr > 0.0 {
@@ -11096,8 +11032,8 @@ fn can_interact_with_block(c: &Client, pos: BlockPos, extra: f64) -> bool {
         }
     };
     let d = (base + extra).max(0.0);
-    let (px, py, pz, ..) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
-    let dim = *c.dim.lock().unwrap_or_else(|e| e.into_inner());
+    let (px, py, pz, ..) = *c.pos.lock_unpoison();
+    let dim = *c.dim.lock_unpoison();
     let eye = (px, client_eye_y(c, dim, px, py, pz), pz);
     let min = [f64::from(pos.0), f64::from(pos.1), f64::from(pos.2)];
     let max = [
@@ -11120,7 +11056,7 @@ fn chest_still_valid(
     }
     match open {
         (ContainerKey::EnderChest(_), _) => {
-            let client_dim = *c.dim.lock().unwrap_or_else(|e| e.into_inner());
+            let client_dim = *c.dim.lock_unpoison();
             anchor.is_some_and(|pos| {
                 ender_chest_named(block_at_dim(client_dim, pos.0, pos.1, pos.2))
                     && can_interact_with_block(c, pos, 4.0)
@@ -11138,18 +11074,16 @@ fn chest_still_valid(
             }
         }
         (ContainerKey::Cart(uuid), _) => {
-            let client_dim = *c.dim.lock().unwrap_or_else(|e| e.into_inner());
+            let client_dim = *c.dim.lock_unpoison();
             let cart_pos = generated_content()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .carts
                 .iter()
                 .find(|cart| cart.uuid().ok() == Some(uuid) && cart.dim() == client_dim)
                 .and_then(|cart| cart.pos().ok())
                 .or_else(|| {
                     mobs()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .lock_unpoison()
                         .iter()
                         .find(|m| {
                             m.uuid == uuid
@@ -11157,7 +11091,7 @@ fn chest_still_valid(
                                 && container_vehicle_menu_of(m.etype).is_some()
                         })
                         .map(|m| {
-                            let (x, y, z, ..) = *m.pos.lock().unwrap_or_else(|e| e.into_inner());
+                            let (x, y, z, ..) = *m.pos.lock_unpoison();
                             [x, y, z]
                         })
                 });
@@ -11165,7 +11099,7 @@ fn chest_still_valid(
                 return false;
             };
             // `Attributes.ENTITY_INTERACTION_RANGE` = 3.0, creative modifier `+2.0` -> 5.0.
-            let base = if *c.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1 {
+            let base = if *c.gm.lock_unpoison() == 1 {
                 5.0
             } else {
                 3.0
@@ -11216,26 +11150,25 @@ fn chest_viewer_tick_on(audience: &[Arc<Client>]) {
     }
     let mut updates = CHEST_SYNC_SCRATCH.with(scratch_take);
     for c in audience {
-        let open = *c.open_chest.lock().unwrap_or_else(|e| e.into_inner());
+        let open = *c.open_chest.lock_unpoison();
         let Some(win) = open else {
-            *c.chest_sync.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *c.chest_sync.lock_unpoison() = None;
             continue;
         };
         let anchor = c
             .chest_sync
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .as_ref()
             .filter(|s| s.window == win)
             .and_then(|s| s.anchor);
         if !chest_still_valid(c, win, anchor) {
             // Anchor halves live in the clicking client's dimension; block
             // halves carry their own dim in the key.
-            let client_dim = *c.dim.lock().unwrap_or_else(|e| e.into_inner());
+            let client_dim = *c.dim.lock_unpoison();
             let halves = client_window_halves_dim(win, anchor, client_dim);
             let before = chest_opener_snapshot_dim(audience, &halves);
-            *c.open_chest.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            *c.chest_sync.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *c.open_chest.lock_unpoison() = None;
+            *c.chest_sync.lock_unpoison() = None;
             if let Ok(mut w) = c.sock.lock() {
                 let _ = send_packet(&mut w, 0x12, vec![1u8]);
             }
@@ -11250,7 +11183,7 @@ fn chest_viewer_tick_on(audience: &[Arc<Client>]) {
         updates.clear();
         {
             let all = ContainerWindowLock::lock(win.0);
-            let mut sync_guard = c.chest_sync.lock().unwrap_or_else(|e| e.into_inner());
+            let mut sync_guard = c.chest_sync.lock_unpoison();
             let sync = sync_guard.get_or_insert_with(|| ChestSyncState {
                 window: win,
                 anchor,
@@ -14139,7 +14072,7 @@ fn live_confirm_beacon_menu(
     secondary: Option<BeaconEffect>,
 ) -> Option<bool> {
     let connection = live_menu_connection(c)?;
-    let mut active = connection.active.lock().unwrap_or_else(|e| e.into_inner());
+    let mut active = connection.active.lock_unpoison();
     let session = active.as_mut().filter(|s| s.anchor == Some(anchor))?;
     let LiveMenu::Beacon(menu) = &mut session.menu else {
         return None;
@@ -14154,8 +14087,7 @@ fn live_confirm_beacon_menu(
     let state = block_at_dim(dim, x, y, z);
     {
         let mut store = unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         let Some(BlockEntity::Beacon(beacon)) = store.at(reg, anchor, state) else {
             return Some(false);
         };
@@ -16180,15 +16112,14 @@ pub(crate) fn materialize_generated_brushable(
     let entity = BlockEntity::Brushable(Brushable::from_nbt(&Tag::Compound(fields)));
     if let Some(block) = reg.block_id_of(state) {
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert_with_block((dim, pos.0, pos.1, pos.2), block, entity);
     }
 }
 
 #[cfg(all(test, megu_vanilla_data))]
 pub(crate) fn generated_brushable_loot_table(dim: DimId, pos: (i32, i32, i32)) -> Option<String> {
-    let store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+    let store = unified_block_entities().lock_unpoison();
     let BlockEntity::Brushable(brushable) = store.get((dim, pos.0, pos.1, pos.2))? else {
         return None;
     };
@@ -16201,7 +16132,7 @@ fn live_block_entity_snapshot(key @ (dim, x, y, z): DimBlockPos) -> Option<(u32,
         let reg = breg()?;
         let state = block_at_dim(dim, x, y, z);
         let id = live_block_entity_id(reg.name_of(state))?;
-        let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        let mut store = unified_block_entities().lock_unpoison();
         let Tag::Compound(mut fields) = store.at(reg, key, state)?.to_payload_nbt() else {
             return None;
         };
@@ -16233,8 +16164,7 @@ fn restore_live_block_entity(key @ (dim, x, y, z): DimBlockPos, tag: &Tag) -> bo
             return false;
         };
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert_with_block(key, block, entity);
         true
     })
@@ -16320,8 +16250,7 @@ fn forget_destroyed_block_entity(pos: DimBlockPos) {
 /// `chests()` owns instead.
 fn live_block_entity_payload(key: DimBlockPos) -> Option<Tag> {
     let store = unified_block_entities()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     store
         .get(key)
         .filter(|entity| entity.is_live_be_family())
@@ -16621,7 +16550,7 @@ fn live_vault_state(reg: &BReg, state: u32, vault: &Vault) -> u32 {
 fn live_entity_hit(c: &Client, (x, y, z): BlockPos) -> Option<(RsDir, [f64; 3])> {
     let (eye_x, eye_y, eye_z) = client_eye_pos(c);
     let eye = [eye_x - x as f64, eye_y - y as f64, eye_z - z as f64];
-    let (_, _, _, yaw, pitch, _) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let (_, _, _, yaw, pitch, _) = *c.pos.lock_unpoison();
     let (yaw_sin, yaw_cos) = f64::from(yaw).to_radians().sin_cos();
     let (pitch_sin, pitch_cos) = f64::from(pitch).to_radians().sin_cos();
     let ray = [-yaw_sin * pitch_cos, -pitch_sin, yaw_cos * pitch_cos];
@@ -16691,10 +16620,10 @@ fn use_live_block_entity(
             open_live_menu(c, Some(key), LiveMenu::Lectern);
             return true;
         }
-        let creative = *c.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1;
-        let held_index = *c.held.lock().unwrap_or_else(|e| e.into_inner());
+        let creative = *c.gm.lock_unpoison() == 1;
+        let held_index = *c.held.lock_unpoison();
         let hit = || packet_hit.or_else(|| live_entity_hit(c, (x, y, z)));
-        let mut inv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inv = c.inv.lock_unpoison();
         let inv_before = inv.clone();
         let stack = inv.get(&selected).cloned().unwrap_or_default();
         let mut held = BlockEntityItem::from_stack(&stack);
@@ -16706,7 +16635,7 @@ fn use_live_block_entity(
         let mut inventory_changed = false;
         let mut sync_block_entity = false;
         let used = {
-            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let mut store = unified_block_entities().lock_unpoison();
             let Some(entity) = store.at(reg, key, state) else {
                 return false;
             };
@@ -16938,10 +16867,10 @@ fn beacon_effect_box_contains(
 fn live_beacon_pulse((dim, x, y, z): DimBlockPos, pulse: BeaconPulse, players: &[Arc<Client>]) {
     let range = f64::from(pulse.range);
     for player in players {
-        if *player.dim.lock().unwrap_or_else(|e| e.into_inner()) != dim || player.is_spectator() {
+        if *player.dim.lock_unpoison() != dim || player.is_spectator() {
             continue;
         }
-        let (px, py, pz, ..) = *player.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let (px, py, pz, ..) = *player.pos.lock_unpoison();
         if !beacon_effect_box_contains((x, y, z), range, dim.height(), (px, py, pz)) {
             continue;
         }
@@ -16956,7 +16885,7 @@ fn live_beacon_pulse((dim, x, y, z): DimBlockPos, pulse: BeaconPulse, players: &
             let amp = i32::from(amp);
             let left = server_ticks(pulse.duration as u64) as i32;
             {
-                let mut effects = player.effs.lock().unwrap_or_else(|e| e.into_inner());
+                let mut effects = player.effs.lock_unpoison();
                 if effects
                     .iter()
                     .any(|e| e.id == id && (e.amp > amp || e.amp == amp && e.left >= left))
@@ -16967,7 +16896,7 @@ fn live_beacon_pulse((dim, x, y, z): DimBlockPos, pulse: BeaconPulse, players: &
                 effects.push(Eff { id, amp, left });
             }
             let packet = beacon_entity_effect_pkt(player.eid, id, amp, pulse.duration);
-            let _ = send_packet(&mut player.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x76, packet.clone());
+            let _ = send_packet(&mut player.sock.lock_unpoison(), 0x76, packet.clone());
             broadcast_seen_ex(player.eid, player.eid, |_| (0x76, packet.clone()));
         }
     }
@@ -16981,13 +16910,13 @@ fn nearby_block_entity_players(
     players
         .iter()
         .filter_map(|player| {
-            if *player.dim.lock().unwrap_or_else(|e| e.into_inner()) != dim
+            if *player.dim.lock_unpoison() != dim
                 || player.is_spectator()
-                || *player.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0
+                || *player.hp.lock_unpoison() <= 0.0
             {
                 return None;
             }
-            let (px, py, pz, ..) = *player.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let (px, py, pz, ..) = *player.pos.lock_unpoison();
             let distance = (px - x as f64 - 0.5).powi(2)
                 + (py - y as f64 - 0.5).powi(2)
                 + (pz - z as f64 - 0.5).powi(2);
@@ -17036,7 +16965,7 @@ fn live_crafter_recipe(
 }
 
 fn live_crafter_powered(reg: &'static BReg, (dim, x, y, z): DimBlockPos, now: i64) -> bool {
-    let mut dimensions = live_redstone().lock().unwrap_or_else(|e| e.into_inner());
+    let mut dimensions = live_redstone().lock_unpoison();
     let mut empty = LiveRedstoneState::default();
     let mut world = LiveRedstoneWorld {
         dim,
@@ -17064,7 +16993,7 @@ fn trial_spawner_convert_omen(client: &Arc<Client>) -> bool {
     let Some(trial) = live_effect_id("trial_omen") else { return false };
     let bad = live_effect_id("bad_omen");
     let active_bad = {
-        let effs = client.effs.lock().unwrap_or_else(|e| e.into_inner());
+        let effs = client.effs.lock_unpoison();
         effs.iter()
             .find(|eff| Some(eff.id) == bad)
             .map(|eff| eff.amp)
@@ -17075,8 +17004,7 @@ fn trial_spawner_convert_omen(client: &Arc<Client>) -> bool {
         let converted = server_ticks(18_000u64 * level as u64) as i32;
         let remaining = client
             .effs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .find(|eff| eff.id == trial)
             .map_or(0, |eff| eff.left);
@@ -17085,8 +17013,7 @@ fn trial_spawner_convert_omen(client: &Arc<Client>) -> bool {
     }
     client
         .effs
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .iter()
         .any(|eff| eff.id == trial)
 }
@@ -17114,10 +17041,10 @@ fn tick_live_trial_spawner(
         let reach = f64::from(spawner.required_player_range);
         let mut ominous_visitor = false;
         for client in players.iter().filter(|client| {
-            *client.dim.lock().unwrap_or_else(|e| e.into_inner()) == dim
-                && *client.gm.lock().unwrap_or_else(|e| e.into_inner()) == 0
+            *client.dim.lock_unpoison() == dim
+                && *client.gm.lock_unpoison() == 0
         }) {
-            let (px, py, pz, ..) = *client.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let (px, py, pz, ..) = *client.pos.lock_unpoison();
             let outside = [px - center[0], py - center[1], pz - center[2]]
                 .iter()
                 .map(|axis| axis.abs() - 0.5)
@@ -17132,7 +17059,7 @@ fn tick_live_trial_spawner(
             state = reg.with_prop(state, "ominous", "true");
             let tracked: HashSet<[u8; 16]> = spawner.current_mobs.iter().copied().collect();
             let removed_eids: Vec<i32> = {
-                let mobs = mobs().lock().unwrap_or_else(|e| e.into_inner());
+                let mobs = mobs().lock_unpoison();
                 mobs.iter()
                     .filter(|mob| mob.dim == dim && tracked.contains(&mob.uuid))
                     .map(|mob| mob.eid)
@@ -17231,11 +17158,11 @@ fn tick_live_trial_spawner(
     let range = config_number("spawn_range")
         .filter(|value| (1..=128).contains(value))
         .unwrap_or(4);
-    let mut mobs = mobs().lock().unwrap_or_else(|e| e.into_inner());
+    let mut mobs = mobs().lock_unpoison();
     for uuid in spawner.current_mobs.clone() {
         if !mobs
             .iter()
-            .any(|mob| mob.dim == dim && mob.uuid == uuid && *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0)
+            .any(|mob| mob.dim == dim && mob.uuid == uuid && *mob.hp.lock_unpoison() > 0.0)
         {
             spawner.remove_mob(now, interval, uuid);
         }
@@ -17301,7 +17228,7 @@ fn tick_live_block_entities(players: &[Arc<Client>]) {
         let game_time = live_block_entity_time();
         let crafter_powered: HashMap<DimBlockPos, bool> = {
             let crafter_keys: Vec<DimBlockPos> = {
-                let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+                let mut store = unified_block_entities().lock_unpoison();
                 store.discover(reg);
                 store
                     .iter()
@@ -17316,7 +17243,7 @@ fn tick_live_block_entities(players: &[Arc<Client>]) {
                 .collect()
         };
         let updates = {
-            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let mut store = unified_block_entities().lock_unpoison();
             let mut updates = Vec::new();
             for (&key @ (dim, x, y, z), entity) in store.iter_mut() {
                 if !matches!(
@@ -17467,7 +17394,7 @@ fn tick_live_block_entities(players: &[Arc<Client>]) {
                     let Some(connection) = live_menu_connection(player) else {
                         continue;
                     };
-                    let mut active = connection.active.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut active = connection.active.lock_unpoison();
                     if let Some(session) = active.as_mut().filter(|session| {
                         matches!(session.menu, LiveMenu::Crafter) && session.anchor == Some(key)
                     }) {
@@ -18358,8 +18285,8 @@ fn open_chest_for_client(
         stat_increment_container_open(me, block);
     }
     let initial = chest_window_slots(window);
-    *me.open_chest.lock().unwrap_or_else(|e| e.into_inner()) = Some(window);
-    *me.chest_sync.lock().unwrap_or_else(|e| e.into_inner()) = Some(ChestSyncState {
+    *me.open_chest.lock_unpoison() = Some(window);
+    *me.chest_sync.lock_unpoison() = Some(ChestSyncState {
         window,
         anchor,
         state_id: 0,
@@ -18368,7 +18295,7 @@ fn open_chest_for_client(
     // Vanilla's `sendInitial` runs `incrementStateId()` on the fresh menu: the
     // open snapshot carries 1 and every later delta continues from there.
     let open_state_id = {
-        let mut sync_guard = me.chest_sync.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sync_guard = me.chest_sync.lock_unpoison();
         let Some(sync) = sync_guard.as_mut() else {
             return;
         };
@@ -18884,8 +18811,8 @@ fn paint_slot(me: &Client, wsl: i16, per: u8, cur: &mut Stack) {
     if per == 0 || cur.1 < per {
         return;
     }
-    let chest_pos = *me.open_chest.lock().unwrap_or_else(|e| e.into_inner());
-    let furnace_pos = *me.open_furnace.lock().unwrap_or_else(|e| e.into_inner());
+    let chest_pos = *me.open_chest.lock_unpoison();
+    let furnace_pos = *me.open_furnace.lock_unpoison();
     if let Some((cp, cp2)) = chest_pos {
         if !window_live_for(me, (cp, cp2)) {
             invalidate_client_chest_window(&client_snapshot(), me, (cp, cp2));
@@ -18893,7 +18820,7 @@ fn paint_slot(me: &Client, wsl: i16, per: u8, cur: &mut Stack) {
         }
         let rows = chest_window_slot_count((cp, cp2));
         let mut all = ContainerWindowLock::lock(cp);
-        let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inv = me.inv.lock_unpoison();
         if wsl < 0 || wsl >= rows + 36 {
             return;
         }
@@ -18917,16 +18844,16 @@ fn paint_slot(me: &Client, wsl: i16, per: u8, cur: &mut Stack) {
         // vanilla doesn't allow painting into furnace input/fuel/output;
         // only inventory slots 3..38 (key = wsl+6)
         if (3..39).contains(&wsl) {
-            let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inv = me.inv.lock_unpoison();
             let k = wsl + 6;
             let st = inv.entry(k).or_insert((0, 0, Vec::new()));
             if paint_stack_into_slot(st, cur, per) {
                 resync_slot(me, 2, wsl, st);
             }
         }
-    } else if *me.open_table.lock().unwrap_or_else(|e| e.into_inner()) {
+    } else if *me.open_table.lock_unpoison() {
         if (10..=45).contains(&wsl) {
-            let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inv = me.inv.lock_unpoison();
             let index = wsl - 1;
             let stack = inv.entry(index).or_default();
             if paint_stack_into_slot(stack, cur, per) {
@@ -18934,7 +18861,7 @@ fn paint_slot(me: &Client, wsl: i16, per: u8, cur: &mut Stack) {
                 resync_slot(me, 3, wsl, stack);
             }
         } else if (1..=9).contains(&wsl) {
-            let mut grid = me.craft9.lock().unwrap_or_else(|e| e.into_inner());
+            let mut grid = me.craft9.lock_unpoison();
             let stack = grid.entry(wsl).or_default();
             if paint_stack_into_slot(stack, cur, per) {
                 resync_slot(me, 3, wsl, stack);
@@ -18944,13 +18871,13 @@ fn paint_slot(me: &Client, wsl: i16, per: u8, cur: &mut Stack) {
         // inventory window: storage/offhand (inv keys) + matching armor + craft 1-4
         if (9..=44).contains(&wsl) || wsl == 45
             || ((5..=8).contains(&wsl) && armor_slot_for(cur.0) == wsl) {
-            let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inv = me.inv.lock_unpoison();
             let st = inv.entry(wsl).or_insert((0, 0, Vec::new()));
             if paint_stack_into_slot(st, cur, per) {
                 resync_slot(me, 0, wsl, st);
             }
         } else if (1..=4).contains(&wsl) {
-            let mut grid = me.craft.lock().unwrap_or_else(|e| e.into_inner());
+            let mut grid = me.craft.lock_unpoison();
             let st = grid.entry(wsl).or_insert((0, 0, Vec::new()));
             if paint_stack_into_slot(st, cur, per) {
                 resync_slot(me, 0, wsl, st);
@@ -18965,7 +18892,7 @@ fn send_chest_slot(me: &Client, wslot: i16, st: &Stack) {
         (0, 0, Vec::new())
     };
     let (state_id, anchor) = {
-        let mut sync_guard = me.chest_sync.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sync_guard = me.chest_sync.lock_unpoison();
         if let Some(sync) = sync_guard.as_mut() {
             sync.state_id = (sync.state_id + 1) & 0x7fff;
             if wslot >= 0 {
@@ -18989,7 +18916,7 @@ fn send_chest_slot(me: &Client, wslot: i16, st: &Stack) {
     // mode and drag paint funnels through here): vanilla `setChanged` on the
     // container wakes its output-signal neighbours. No guard is held here.
     if wslot >= 0 {
-        let window = *me.open_chest.lock().unwrap_or_else(|e| e.into_inner());
+        let window = *me.open_chest.lock_unpoison();
         if let Some((first, second)) = window {
             let chest_rows = if second.is_some() { 54 } else { 27 };
             if (0..chest_rows).contains(&wslot) {
@@ -18997,7 +18924,7 @@ fn send_chest_slot(me: &Client, wslot: i16, st: &Stack) {
                 match key {
                     ContainerKey::EnderChest(_) => {
                         if let Some((ax, ay, az)) = anchor {
-                            let client_dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+                            let client_dim = *me.dim.lock_unpoison();
                             wake_comparator_output_signal(client_dim, (ax, ay, az));
                         }
                     }
@@ -19014,7 +18941,7 @@ fn send_chest_slot(me: &Client, wslot: i16, st: &Stack) {
 fn resync_slot(me: &Client, wid: u8, wslot: i16, st: &Stack) {
     if wid == 1 {
         send_chest_slot(me, wslot, st);
-        if let Some((first, second)) = *me.open_chest.lock().unwrap_or_else(|e| e.into_inner()) {
+        if let Some((first, second)) = *me.open_chest.lock_unpoison() {
             let chest_rows = if second.is_some() { 54 } else { 27 };
             if (0..chest_rows).contains(&wslot) {
                 let key = if wslot < 27 { first } else { second.unwrap_or(first) };
@@ -19697,7 +19624,7 @@ fn send_furnace_progress(
     progress: i32,
     total: i32,
 ) {
-    let mut sock = me.sock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut sock = me.sock.lock_unpoison();
     for property in [
         WindowPropertyUpdate { property: 0, value: lit_time.clamp(0, i32::from(i16::MAX)) as i16 },
         WindowPropertyUpdate { property: 1, value: lit_duration.clamp(0, i32::from(i16::MAX)) as i16 },
@@ -19709,7 +19636,7 @@ fn send_furnace_progress(
 }
 
 fn furnace_slot_snapshot_dim(dim: DimId, pos: (i32, i32, i32)) -> [Stack; 3] {
-    let fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+    let fs = unified_block_entities().lock_unpoison();
     let f = fs.furnace((dim, pos.0, pos.1, pos.2));
     [
         f.map(|f| f.input.clone()).unwrap_or((0, 0, Vec::new())),
@@ -19755,7 +19682,7 @@ fn ingr_match(ig: &Ingr, item: i64, depth: usize) -> bool {
             // cycle guard, so tags loaded by `/reload` (or a pack the legacy
             // mirror has not been refreshed with) still answer membership.
             {
-                let registry = datapack_registry().lock().unwrap_or_else(|e| e.into_inner());
+                let registry = datapack_registry().lock_unpoison();
                 if let Some(map) = registry.tags.get("item") {
                     if map.contains_key(&tag) && dp_item_tag_match(map, &tag, item) {
                         return true;
@@ -19763,8 +19690,7 @@ fn ingr_match(ig: &Ingr, item: i64, depth: usize) -> bool {
                 }
             }
             let members = item_tags()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(t)
                 .cloned()
                 .unwrap_or_default();
@@ -19893,8 +19819,8 @@ fn stonecutter_result_sort_key(item: i64) -> (bool, &'static str, i64) {
 /// 1.21.1 `RecipeManager.getRecipesFor` (`ItemStack.getDescriptionId`) order.
 /// `Ingr::Tag` alternatives resolve through the loaded `item` tags.
 fn live_dp_stonecut_recipes(item: i64) -> Vec<(i64, u8)> {
-    let legacy = item_tags().lock().unwrap_or_else(|e| e.into_inner());
-    let registry = datapack_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let legacy = item_tags().lock_unpoison();
+    let registry = datapack_registry().lock_unpoison();
     let mut out: Vec<(i64, u8)> = registry
         .stonecutting
         .iter()
@@ -19968,8 +19894,8 @@ fn live_stonecutter_take(menu: &mut StonecutterMenu) -> Option<Stack> {
 /// manager's template/base/addition ingredient sets decide what each slot
 /// accepts, covering custom templates and additions the builtin rules reject.
 fn live_dp_smithing_slot_accepts(slot: usize, stack: &Stack) -> bool {
-    let legacy = item_tags().lock().unwrap_or_else(|e| e.into_inner());
-    let registry = datapack_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let legacy = item_tags().lock_unpoison();
+    let registry = datapack_registry().lock_unpoison();
     registry
         .smithing_transform
         .iter()
@@ -20012,8 +19938,8 @@ fn live_smithing_result(template: &Stack, base: &Stack, addition: &Stack) -> Opt
         return None;
     }
     {
-        let legacy = item_tags().lock().unwrap_or_else(|e| e.into_inner());
-        let registry = datapack_registry().lock().unwrap_or_else(|e| e.into_inner());
+        let legacy = item_tags().lock_unpoison();
+        let registry = datapack_registry().lock_unpoison();
         let matches = |recipe: &SmithingRecipe| {
             dp_slot_matches(&registry, &legacy, &recipe.template, template)
                 && dp_slot_matches(&registry, &legacy, &recipe.base, base)
@@ -20087,12 +20013,12 @@ pub(crate) fn comparator_analog_output_dim(dim: DimId, pos @ (x, y, z): BlockPos
         // Check `command_block_minecart` first (`DetectorRailBlock.getAnalogOutputSignal`
         // prioritizes `MinecartCommandBlock` before `Container` carts).
         let cmd_cart_eid: Option<i32> = {
-            let live = mobs().lock().unwrap_or_else(|e| e.into_inner());
+            let live = mobs().lock_unpoison();
             live.iter().find_map(|mob| {
                 if mob.dim != dim || !etype_is(mob.etype, "command_block_minecart") {
                     return None;
                 }
-                let (px, py, pz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let (px, py, pz, ..) = *mob.pos.lock_unpoison();
                 cart_on_rail(px, py, pz).then_some(mob.eid)
             })
         };
@@ -20107,8 +20033,7 @@ pub(crate) fn comparator_analog_output_dim(dim: DimId, pos @ (x, y, z): BlockPos
         }
         let cart_info: Option<([u8; 16], usize)> = {
             let gen = generated_content()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             gen.carts.iter().find_map(|cart| {
                 if cart.dim() != dim {
                     return None;
@@ -20129,14 +20054,14 @@ pub(crate) fn comparator_analog_output_dim(dim: DimId, pos @ (x, y, z): BlockPos
             })
         }
         .or_else(|| {
-            let live = mobs().lock().unwrap_or_else(|e| e.into_inner());
+            let live = mobs().lock_unpoison();
             live.iter().find_map(|mob| {
                 if mob.dim != dim {
                     return None;
                 }
                 let spec_name = entity_spec_by_id(mob.etype)?.name;
                 let size = hopper_cart_slot_limit(spec_name)? as usize;
-                let (px, py, pz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let (px, py, pz, ..) = *mob.pos.lock_unpoison();
                 cart_on_rail(px, py, pz).then_some((mob.uuid, size))
             })
         });
@@ -20146,7 +20071,7 @@ pub(crate) fn comparator_analog_output_dim(dim: DimId, pos @ (x, y, z): BlockPos
             }));
         };
         let slots: Vec<(u32, u32)> = {
-            let all = entity_containers().lock().unwrap_or_else(|e| e.into_inner());
+            let all = entity_containers().lock_unpoison();
             all.get(&EntityContainerKey::Cart(uuid))
                 .map(|m| m.values().map(fullness).collect())
                 .unwrap_or_default()
@@ -20196,7 +20121,7 @@ pub(crate) fn comparator_analog_output_dim(dim: DimId, pos @ (x, y, z): BlockPos
         "minecraft:furnace" | "minecraft:blast_furnace" | "minecraft:smoker"
     ) {
         let slots: Vec<(u32, u32)> = {
-            let furnaces = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let furnaces = unified_block_entities().lock_unpoison();
             furnaces
                 .furnace((dim, x, y, z))
                 .map(|f| [&f.input, &f.fuel, &f.output].map(fullness).to_vec())
@@ -20214,7 +20139,7 @@ pub(crate) fn comparator_analog_output_dim(dim: DimId, pos @ (x, y, z): BlockPos
     if size == 0 {
         return None;
     }
-    let store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+    let store = unified_block_entities().lock_unpoison();
     let window = chest_window_dim(dim, x, y, z);
     let containers = [Some(window.0), window.1];
     let slots = containers
@@ -20237,7 +20162,7 @@ fn json_craft_match(g: &HashMap<i16, Stack>, dim: i16) -> Option<Stack> {
     // vanilla translation: the pattern's bounding box may sit at any
     // offset inside the grid; cells outside it must be air
     let at = |x: i16, y: i16| g.get(&(y * dim + x + 1)).map(|e| e.0).unwrap_or(0);
-    for r in json_recipes().lock().unwrap_or_else(|e| e.into_inner()).iter() {
+    for r in json_recipes().lock_unpoison().iter() {
         if !r.shaped {
             // shapeless: multiset of ingredients == multiset of grid items
             let mut items: Vec<i64> = (1..=(dim * dim))
@@ -20589,7 +20514,7 @@ impl LiveMenu {
             Self::Lectern => (17, "Lectern"),
             Self::Enchanting(_) => (13, "Enchant"),
             Self::Merchant(eid, _) => {
-                let traders = live_wandering_traders().lock().unwrap_or_else(|e| e.into_inner());
+                let traders = live_wandering_traders().lock_unpoison();
                 (19, if traders.contains_key(eid) { "Wandering Trader" } else { "Villager" })
             }
             Self::Smithing(_) => (21, "Upgrade Gear"),
@@ -20617,15 +20542,13 @@ impl LiveMenu {
             Self::Cartography(_) => Some(Cow::Borrowed("container.cartography_table")),
             Self::Merchant(eid, _) => {
                 let is_trader = live_wandering_traders()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .contains_key(eid);
                 if is_trader {
                     return Some(Cow::Borrowed("entity.minecraft.wandering_trader"));
                 }
                 let key = live_villagers()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .get(eid)
                     .map(|villager| match villager.profession_key() {
                         VillagerProfessionKey::Vanilla(prof) => {
@@ -20711,7 +20634,7 @@ fn live_menu_connection(c: &Client) -> Option<Arc<LiveMenuConnection>> {
         .get(&c.eid)
         .map(|session| Arc::clone(&session.menus))?;
     if let Some(saved) = saved_player_enchantment_seed(&c.uuid) {
-        let mut seed = connection.enchantment_seed.lock().unwrap_or_else(|e| e.into_inner());
+        let mut seed = connection.enchantment_seed.lock_unpoison();
         *seed = saved;
     }
     Some(connection)
@@ -20720,8 +20643,7 @@ fn live_menu_connection(c: &Client) -> Option<Arc<LiveMenuConnection>> {
 fn live_menu_id(c: &Client) -> Option<u8> {
     live_menu_connection(c)?
         .active
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .as_ref()
         .map(|menu| menu.id)
 }
@@ -20776,7 +20698,7 @@ fn merchant_item_prototype(item: i64) -> &'static Comps {
 }
 
 fn live_merchant_offers(id: i32, window: u8) -> Option<MerchantOffersPacket> {
-    let traders = live_wandering_traders().lock().unwrap_or_else(|e| e.into_inner());
+    let traders = live_wandering_traders().lock_unpoison();
     if let Some(trader) = traders.get(&id) {
         return Some(MerchantOffersPacket {
             window_id: i32::from(window),
@@ -20788,7 +20710,7 @@ fn live_merchant_offers(id: i32, window: u8) -> Option<MerchantOffersPacket> {
         });
     }
     drop(traders);
-    let villagers = live_villagers().lock().unwrap_or_else(|e| e.into_inner());
+    let villagers = live_villagers().lock_unpoison();
     let villager = villagers.get(&id)?;
     Some(MerchantOffersPacket {
         window_id: i32::from(window),
@@ -20821,23 +20743,23 @@ fn resolve_villager_merchant_offers(villager: &mut Villager) -> bool {
 
 fn open_live_merchant(c: &Client, mob: &Mob) {
     let (dim, x, y, z, ..) = client_dim_pos(c);
-    let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let (mx, my, mz, ..) = *mob.pos.lock_unpoison();
     if c.is_spectator() || dim != mob.dim
         || (x - mx).powi(2) + (y - my).powi(2) + (z - mz).powi(2) > 64.0
-        || *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0
+        || *mob.hp.lock_unpoison() <= 0.0
     {
         return;
     }
     let Some(connection) = live_menu_connection(c) else {
         return;
     };
-    if matches!(connection.active.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|s| &s.menu),
+    if matches!(connection.active.lock_unpoison().as_ref().map(|s| &s.menu),
                 Some(LiveMenu::Merchant(id, _)) if *id == mob.eid)
     {
         return;
     }
     if Some(mob.etype) == name_to_etype("wandering_trader") {
-        let mut traders = live_wandering_traders().lock().unwrap_or_else(|e| e.into_inner());
+        let mut traders = live_wandering_traders().lock_unpoison();
         let trader = traders.entry(mob.eid).or_insert_with(|| LiveWanderingTrader {
             despawn_delay: WANDERING_TRADER_DESPAWN_TICKS,
             offers: wandering_trader_offers(|bound| world_rng::next_below(bound as u32) as usize),
@@ -20858,12 +20780,12 @@ fn open_live_merchant(c: &Client, mob: &Mob) {
     // the site profession and its real trade rows. Unemployed and nitwit
     // villagers refuse to open a trade window (vanilla 1.21.1).
     let has_trades = {
-        let mut villagers = live_villagers().lock().unwrap_or_else(|e| e.into_inner());
+        let mut villagers = live_villagers().lock_unpoison();
         let villager = villagers
             .entry(mob.eid)
             .or_insert_with(|| Villager::new(mob.uuid, VillagerProfession::None));
         if villager.job_site.is_none() || villager.offers.is_empty() {
-            let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let (x, y, z, ..) = *mob.pos.lock_unpoison();
             live_villager_bind_pois(
                 dim,
                 (x.floor() as i32, y.floor() as i32, z.floor() as i32),
@@ -20883,8 +20805,8 @@ fn open_live_merchant(c: &Client, mob: &Mob) {
         return;
     }
     let opened = {
-        let mut villagers = live_villagers().lock().unwrap_or_else(|e| e.into_inner());
-        let registries = live_pois().lock().unwrap_or_else(|e| e.into_inner());
+        let mut villagers = live_villagers().lock_unpoison();
+        let registries = live_pois().lock_unpoison();
         let empty = PoiRegistry::default();
         let pois = registries.get(&dim).unwrap_or(&empty);
         villagers
@@ -20902,7 +20824,7 @@ fn open_live_merchant(c: &Client, mob: &Mob) {
 
 #[cfg(all(test, megu_vanilla_data))]
 fn open_live_block_menu(c: &Client, key: DimBlockPos, state: u32) -> bool {
-    let held = *c.held.lock().unwrap_or_else(|e| e.into_inner());
+    let held = *c.held.lock_unpoison();
     open_live_block_menu_for_hand(c, key, state, held, true)
 }
 
@@ -20946,8 +20868,8 @@ fn open_live_block_menu_for_hit(
                 return;
             }
             close_live_menu(c, false, true);
-            *c.open_furnace.lock().unwrap_or_else(|e| e.into_inner()) = Some(key);
-            let inv = c.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            *c.open_furnace.lock_unpoison() = Some(key);
+            let inv = c.inv.lock_unpoison().clone();
             let slots = furnace_slot_snapshot_dim(dim, (x, y, z));
             open_furnace_window_kind(c, &inv, &slots, kind);
         });
@@ -21013,12 +20935,11 @@ fn open_live_block_menu_for_hit(
             }
             if matches!(menu, LiveMenu::Brewing) {
                 unified_block_entities()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .with_brewing_stand_mut(key, |_| {});
             }
             if matches!(menu, LiveMenu::Crafter) {
-                unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).at(reg, key, state);
+                unified_block_entities().lock_unpoison().at(reg, key, state);
             }
             open_live_menu(c, Some(key), menu);
         });
@@ -21043,16 +20964,16 @@ fn open_live_menu(c: &Client, anchor: Option<DimBlockPos>, menu: LiveMenu) {
     close_live_menu(c, false, false);
     if let Some((window, old_anchor)) = client_open_window_and_anchor(c) {
         let audience = client_snapshot();
-        let client_dim = *c.dim.lock().unwrap_or_else(|e| e.into_inner());
+        let client_dim = *c.dim.lock_unpoison();
         let halves = client_window_halves_dim(window, old_anchor, client_dim);
         let before = chest_opener_snapshot_dim(&audience, &halves);
-        *c.open_chest.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *c.chest_sync.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *c.open_chest.lock_unpoison() = None;
+        *c.chest_sync.lock_unpoison() = None;
         sync_chest_openers_dim(&audience, &before);
     }
-    *c.open_furnace.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    if std::mem::take(&mut *c.open_table.lock().unwrap_or_else(|e| e.into_inner())) {
-        let grid = std::mem::take(&mut *c.craft9.lock().unwrap_or_else(|e| e.into_inner()));
+    *c.open_furnace.lock_unpoison() = None;
+    if std::mem::take(&mut *c.open_table.lock_unpoison()) {
+        let grid = std::mem::take(&mut *c.craft9.lock_unpoison());
         return_live_inputs(c, grid.into_values());
     }
 
@@ -21069,7 +20990,7 @@ fn open_live_menu(c: &Client, anchor: Option<DimBlockPos>, menu: LiveMenu) {
             break current;
         }
     };
-    let mut active = connection.active.lock().unwrap_or_else(|e| e.into_inner());
+    let mut active = connection.active.lock_unpoison();
     let session = active.insert(LiveMenuSession {
         id,
         state_id: 0,
@@ -21088,7 +21009,7 @@ fn open_live_menu(c: &Client, anchor: Option<DimBlockPos>, menu: LiveMenu) {
     } else {
         packet.extend_from_slice(&chat_nbt(title));
     }
-    let _ = send_packet(&mut c.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x33, packet);
+    let _ = send_packet(&mut c.sock.lock_unpoison(), 0x33, packet);
     sync_live_menu(c, session, true);
 }
 
@@ -21130,7 +21051,7 @@ fn crafter_contents_put_inventory_before_read_only_preview() {
     grid[8] = grid_item.clone();
     let inv = HashMap::from([(9, inventory_item.clone()), (44, hotbar_item.clone())]);
     send_live_contents(
-        &mut client.sock.lock().unwrap_or_else(|e| e.into_inner()),
+        &mut client.sock.lock_unpoison(),
         1, 1, (&grid, std::slice::from_ref(&output_item)), &inv, 9..45, &Stack::default(),
     );
     let (id, body) = read_packet(&mut receiver, Instant::now() + Duration::from_secs(1)).unwrap();
@@ -21221,8 +21142,7 @@ fn live_banner_pattern_order() -> Arc<[String]> {
     let revision = content_revision();
     let mut cached = ORDER
         .get_or_init(|| Mutex::new((u64::MAX, Arc::default())))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     if cached.0 != revision {
         let vanilla_loaded = vanilla_datapack_loaded();
         let packets = if vanilla_loaded || std::path::Path::new("config_packets.bin").is_file() {
@@ -21296,7 +21216,7 @@ fn live_banner_patterns_data(layers: &[BannerLayer]) -> Vec<u8> {
     let mut data = Vec::new();
     write_varint(&mut data, layers.len() as i64);
     let order = live_banner_pattern_order();
-    let definitions = dynamic_registries().lock().unwrap_or_else(|e| e.into_inner());
+    let definitions = dynamic_registries().lock_unpoison();
     for layer in layers {
         if let Some(id) = order.iter().position(|name| name == &layer.pattern) {
             // Holder streams reserve zero for inline definitions (COMP_TRIM).
@@ -21323,7 +21243,7 @@ fn live_loom_patterns(menu: &LoomMenu) -> Vec<String> {
     );
     let mut members = Vec::new();
     {
-        let registry = datapack_registry().lock().unwrap_or_else(|e| e.into_inner());
+        let registry = datapack_registry().lock_unpoison();
         let tags = registry.tags.get("banner_pattern").filter(|tags| tags.contains_key(&tag));
         if let Some(tags) = tags {
             tag_expand_into(tags, &tag, &mut HashSet::new(), &mut HashSet::new(), &mut members);
@@ -21490,7 +21410,7 @@ fn sync_live_menu_mode(
             // "Too Expensive!"; only the output slot empties.
             let (level_cost, result) = menu.result_with_cost(
                 &anvil_hover_name(&menu.left),
-                *c.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1,
+                *c.gm.lock_unpoison() == 1,
             );
             properties.extend(anvil_window_properties(level_cost));
             vec![
@@ -21504,7 +21424,7 @@ fn sync_live_menu_mode(
             vec![menu.item.clone(), menu.lapis.clone()]
         }
         LiveMenu::Brewing => {
-            let store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let store = unified_block_entities().lock_unpoison();
             let Some(entry) = session.anchor.and_then(|anchor| store.brewing_stand(anchor)) else {
                 return;
             };
@@ -21512,7 +21432,7 @@ fn sync_live_menu_mode(
             entry.menu.slots.to_vec()
         }
         LiveMenu::Crafter => {
-            let store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let store = unified_block_entities().lock_unpoison();
             let Some(BlockEntity::Crafter(entry)) =
                 session.anchor.and_then(|anchor| store.get(anchor))
             else {
@@ -21546,7 +21466,7 @@ fn sync_live_menu_mode(
             let (Some(reg), state) = (breg(), block_at_dim(dim, x, y, z)) else {
                 return;
             };
-            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let mut store = unified_block_entities().lock_unpoison();
             let Some(BlockEntity::Lectern(entry)) = store.at(reg, (dim, x, y, z), state)
             else {
                 return;
@@ -21639,7 +21559,7 @@ fn sync_live_menu_mode(
             let (Some(reg), state) = (breg(), block_at_dim(dim, x, y, z)) else {
                 return;
             };
-            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let mut store = unified_block_entities().lock_unpoison();
             let Some(BlockEntity::Beacon(beacon)) =
                 store.at(reg, (dim, x, y, z), state)
             else {
@@ -21684,9 +21604,9 @@ fn sync_live_menu_mode(
         LiveMenuSyncMode::Full => {
             let prev_container = std::mem::replace(&mut session.sent_container, slots.clone());
             session.state_id = (session.state_id + 1) & 0x7fff;
-            let inventory = c.inv.lock().unwrap_or_else(|e| e.into_inner());
-            let cursor = c.cursor.lock().unwrap_or_else(|e| e.into_inner());
-            let mut sock = c.sock.lock().unwrap_or_else(|e| e.into_inner());
+            let inventory = c.inv.lock_unpoison();
+            let cursor = c.cursor.lock_unpoison();
+            let mut sock = c.sock.lock_unpoison();
             if let Some(payload) = offers {
                 let _ = send_packet(&mut sock, 0x2d, payload);
             }
@@ -21742,7 +21662,7 @@ fn sync_live_menu_mode(
         }
         LiveMenuSyncMode::Changes => {
             let is_crafter = matches!(session.menu, LiveMenu::Crafter);
-            let mut sock = c.sock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut sock = c.sock.lock_unpoison();
             for (index, stack) in slots.iter().enumerate() {
                 if session.sent_container.get(index) != Some(stack) {
                     session.state_id = (session.state_id + 1) & 0x7fff;
@@ -21816,16 +21736,16 @@ fn throw_from_player(c: &Client, stack: Stack) {
     if stack.1 == 0 {
         return;
     }
-    let (x, y, z, ..) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
-    let dim = *c.dim.lock().unwrap_or_else(|e| e.into_inner());
+    let (x, y, z, ..) = *c.pos.lock_unpoison();
+    let dim = *c.dim.lock_unpoison();
     throw_live_stack(dim, c.uuid, (x, y, z), stack);
 }
 
 fn return_live_inputs(c: &Client, stacks: impl IntoIterator<Item = Stack>) {
-    let (x, y, z, ..) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
-    let dim = *c.dim.lock().unwrap_or_else(|e| e.into_inner());
-    let selected = *c.held.lock().unwrap_or_else(|e| e.into_inner());
-    let mut inventory = c.inv.lock().unwrap_or_else(|e| e.into_inner());
+    let (x, y, z, ..) = *c.pos.lock_unpoison();
+    let dim = *c.dim.lock_unpoison();
+    let selected = *c.held.lock_unpoison();
+    let mut inventory = c.inv.lock_unpoison();
     for mut stack in stacks {
         pickup_into_inventory(&mut inventory, selected, false, &mut stack);
         drop_live_stack_dim(dim, (x, y + 1.3, z), stack);
@@ -21840,7 +21760,7 @@ fn close_live_menu_id(c: &Client, id: Option<u8>, send_close: bool, sync: bool) 
     let Some(connection) = live_menu_connection(c) else {
         return;
     };
-    let mut active = connection.active.lock().unwrap_or_else(|e| e.into_inner());
+    let mut active = connection.active.lock_unpoison();
     if id.is_some_and(|id| active.as_ref().is_none_or(|s| s.id != id)) {
         return;
     }
@@ -21848,23 +21768,23 @@ fn close_live_menu_id(c: &Client, id: Option<u8>, send_close: bool, sync: bool) 
         return;
     };
     if let LiveMenu::Merchant(id, _) = session.menu {
-        if let Some(trader) = live_wandering_traders().lock().unwrap_or_else(|e| e.into_inner()).get_mut(&id) {
+        if let Some(trader) = live_wandering_traders().lock_unpoison().get_mut(&id) {
             if trader.customer == Some(c.uuid) {
                 trader.customer = None;
             }
         }
-        if let Some(villager) = live_villagers().lock().unwrap_or_else(|e| e.into_inner()).get_mut(&id) {
+        if let Some(villager) = live_villagers().lock_unpoison().get_mut(&id) {
             if villager.trading_player == Some(c.uuid) {
                 villager.stop_trading();
             }
         }
     }
     let before_inv = if sync && !send_close {
-        Some(c.inv.lock().unwrap_or_else(|e| e.into_inner()).clone())
+        Some(c.inv.lock_unpoison().clone())
     } else {
         None
     };
-    let cursor = std::mem::take(&mut *c.cursor.lock().unwrap_or_else(|e| e.into_inner()));
+    let cursor = std::mem::take(&mut *c.cursor.lock_unpoison());
     return_live_inputs(
         c,
         session
@@ -21875,8 +21795,8 @@ fn close_live_menu_id(c: &Client, id: Option<u8>, send_close: bool, sync: bool) 
             .chain([cursor]),
     );
     if sync {
-        let inventory = c.inv.lock().unwrap_or_else(|e| e.into_inner());
-        let mut sock = c.sock.lock().unwrap_or_else(|e| e.into_inner());
+        let inventory = c.inv.lock_unpoison();
+        let mut sock = c.sock.lock_unpoison();
         if send_close {
             let _ = send_packet(&mut sock, 0x12, vec![session.id]);
             send_live_contents(&mut sock, 0, inv_state_next(c), (&[], &[]), &inventory, 0..46, &Stack::default());
@@ -21921,7 +21841,7 @@ fn refresh_live_enchanting(connection: &LiveMenuConnection, session: &mut LiveMe
                 )
             },
         );
-        menu.refresh_offers(*connection.enchantment_seed.lock().unwrap_or_else(|e| e.into_inner()), shelves);
+        menu.refresh_offers(*connection.enchantment_seed.lock_unpoison(), shelves);
     }
 }
 
@@ -21929,7 +21849,7 @@ fn live_anvil_rename(c: &Client, text: &str) {
     let Some(connection) = live_menu_connection(c) else {
         return;
     };
-    let mut active = connection.active.lock().unwrap_or_else(|e| e.into_inner());
+    let mut active = connection.active.lock_unpoison();
     if let Some(session) = active.as_mut() {
         if let LiveMenu::Anvil(menu) = &mut session.menu {
             if menu.rename(text) {
@@ -21943,7 +21863,7 @@ fn live_enchant_button(c: &Client, window: i32, button: i32) {
     let Some(connection) = live_menu_connection(c) else {
         return;
     };
-    let mut active = connection.active.lock().unwrap_or_else(|e| e.into_inner());
+    let mut active = connection.active.lock_unpoison();
     let Some(session) = active.as_mut().filter(|s| i32::from(s.id) == window) else {
         return;
     };
@@ -21977,8 +21897,8 @@ fn live_enchant_button(c: &Client, window: i32, button: i32) {
     let mut enchanting_anchor = None;
     if let LiveMenu::Enchanting(menu) = &mut session.menu {
         enchanting_anchor = session.anchor;
-        let creative = *c.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1;
-        let mut seed = connection.enchantment_seed.lock().unwrap_or_else(|e| e.into_inner());
+        let creative = *c.gm.lock_unpoison() == 1;
+        let mut seed = connection.enchantment_seed.lock_unpoison();
         let mut rng = generation_math::Lcg::new(i64::from(*seed) as u64);
         let before = *seed;
         let _ = send_player_xp(c, |xp| {
@@ -22008,12 +21928,12 @@ fn live_enchant_button(c: &Client, window: i32, button: i32) {
 fn live_lectern_button(c: &Client, key @ (dim, x, y, z): DimBlockPos, button: i32) {
     let Some(reg) = breg() else { return };
     let state = block_at_dim(dim, x, y, z);
-    let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+    let mut store = unified_block_entities().lock_unpoison();
     let Some(BlockEntity::Lectern(entry)) = store.at(reg, key, state) else {
         return;
     };
     let (lectern, pulse_end) = (&mut entry.lectern, &mut entry.pulse_end);
-    if button == 3 && matches!(*c.gm.lock().unwrap_or_else(|e| e.into_inner()), 0 | 1) {
+    if button == 3 && matches!(*c.gm.lock_unpoison(), 0 | 1) {
         if let Some(book) = lectern.book.as_ref().and_then(BlockEntityItem::to_stack) {
             lectern.take_book();
             *pulse_end = None;
@@ -22045,14 +21965,14 @@ fn live_select_trade(c: &Client, index: i32) {
     let Some(connection) = live_menu_connection(c) else {
         return;
     };
-    let mut active = connection.active.lock().unwrap_or_else(|e| e.into_inner());
+    let mut active = connection.active.lock_unpoison();
     if let Some(session) = active.as_mut() {
         if let LiveMenu::Merchant(id, menu) = &mut session.menu {
             if let Some(merchant) = live_merchant_offers(*id, session.id) {
                 menu.select_trade(
                     index,
                     &merchant.offers,
-                    &mut c.inv.lock().unwrap_or_else(|e| e.into_inner()),
+                    &mut c.inv.lock_unpoison(),
                     &MerchantItems(&merchant_item_comps),
                 );
             }
@@ -22410,7 +22330,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
     let Some(connection) = live_menu_connection(c) else {
         return;
     };
-    let mut active = connection.active.lock().unwrap_or_else(|e| e.into_inner());
+    let mut active = connection.active.lock_unpoison();
     let Some(session) = active.as_mut().filter(|s| s.id == window) else {
         return;
     };
@@ -22459,8 +22379,8 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
         | LiveMenu::Cartography(_) => slots - 1,
         _ => -1,
     };
-    let mut inventory = c.inv.lock().unwrap_or_else(|e| e.into_inner());
-    let mut cursor = c.cursor.lock().unwrap_or_else(|e| e.into_inner());
+    let mut inventory = c.inv.lock_unpoison();
+    let mut cursor = c.cursor.lock_unpoison();
     let mut offer_changed = false;
     let mut wear_anvil = false;
     let mut anvil_used = false;
@@ -22491,8 +22411,8 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
         container_changed |= fx.container;
         if fx.horse.is_some() { horse_armor_sync = fx.horse; }
     } else if matches!(click, ClickType::Swap | ClickType::Clone | ClickType::Throw) {
-        let creative = *c.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1;
-        let selected = *c.held.lock().unwrap_or_else(|e| e.into_inner());
+        let creative = *c.gm.lock_unpoison() == 1;
+        let selected = *c.held.lock_unpoison();
         let mut drop_item = |stack: Stack| throw_from_player(c, stack);
         let fx = live_swap_clone_throw(c, session, slots, output_slot, &mut inventory, &mut cursor, slot, click, button, creative, selected, &mut drop_item);
         offer_changed |= fx.offer;
@@ -22547,7 +22467,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
             let Some(anchor) = session.anchor else {
                 return;
             };
-            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let mut store = unified_block_entities().lock_unpoison();
             if let Some(entry) = store.brewing_stand_mut(anchor) {
                 let bottle_before = entry.menu.slots[slot as usize].clone();
                 brewing_changed = if click == ClickType::Pickup {
@@ -22555,7 +22475,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
                 } else {
                     let stack = &mut entry.menu.slots[slot as usize];
                     let before = stack.1;
-                    pickup_into_inventory(&mut inventory, *c.held.lock().unwrap_or_else(|e| e.into_inner()), false, stack);
+                    pickup_into_inventory(&mut inventory, *c.held.lock_unpoison(), false, stack);
                     before != stack.1
                 };
                 // `CriteriaTriggers.BREWED_POTION`: a player taking a brewed
@@ -22571,7 +22491,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
             let Some(anchor) = session.anchor else {
                 return;
             };
-            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let mut store = unified_block_entities().lock_unpoison();
             if let Some(BlockEntity::Crafter(entry)) = store.get_mut(anchor) {
                 let crafter = &mut entry.crafter;
                 let index = slot as usize;
@@ -22595,7 +22515,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
                     } else {
                         pickup_into_inventory(
                             &mut inventory,
-                            *c.held.lock().unwrap_or_else(|e| e.into_inner()),
+                            *c.held.lock_unpoison(),
                             false,
                             &mut target,
                         );
@@ -22612,7 +22532,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
             if !(0..slots_len).contains(&slot) {
                 return;
             }
-            let selected = *c.held.lock().unwrap_or_else(|e| e.into_inner());
+            let selected = *c.held.lock_unpoison();
             let mut container_taken = None;
             let Some(updated) = container_menu_with_slots_mut(dim, (x, y, z), menu, |stacks| {
                 let Some(target) = stacks.get_mut(slot as usize) else {
@@ -22640,7 +22560,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
                 container_takes.push(taken);
             }
         } else if let LiveMenu::Horse { entity_id, is_llama } = session.menu {
-            let selected = *c.held.lock().unwrap_or_else(|e| e.into_inner());
+            let selected = *c.held.lock_unpoison();
             let limit = live_input_limit(&session.menu, slot as usize, &cursor);
             if slot == 0 && !is_llama {
                 let mut target: Stack = if is_mob_saddled(entity_id) {
@@ -22697,7 +22617,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
             if click == ClickType::Pickup {
                 click_live_input(target, &mut cursor, button, limit);
             } else {
-                pickup_into_inventory(&mut inventory, *c.held.lock().unwrap_or_else(|e| e.into_inner()), false, target);
+                pickup_into_inventory(&mut inventory, *c.held.lock_unpoison(), false, target);
             }
             drop(inputs);
             if let (LiveMenu::Stonecutter(menu), Some(before)) =
@@ -22723,7 +22643,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
                 let Some(anchor) = session.anchor else {
                     return;
                 };
-                let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+                let mut store = unified_block_entities().lock_unpoison();
                 if let Some(entry) = store.brewing_stand_mut(anchor) {
                     // Only merge or use an empty slot during shift-click.
                     for target in [4, 3, 0, 1, 2] {
@@ -22739,7 +22659,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
                 let Some(anchor) = session.anchor else {
                     return;
                 };
-                let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+                let mut store = unified_block_entities().lock_unpoison();
                 if let Some(BlockEntity::Crafter(entry)) = store.get_mut(anchor) {
                     let crafter = &mut entry.crafter;
                     if let Some(item) = BlockEntityItem::from_stack(&source) {
@@ -22756,7 +22676,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
                 // into a matching container stack first, then the first empty slot.
                 if let Some(slots_len) = menu.container_slots() {
                     if let Some((dim, x, y, z)) = session.anchor {
-                        let mut stores = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+                        let mut stores = unified_block_entities().lock_unpoison();
                         let store = stores.container_items_or_insert((dim, x, y, z));
                         if move_item_stack_to(store, &mut source, 0..slots_len, false) {
                             container_changed = true;
@@ -22885,7 +22805,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
                 let Some(connection) = live_menu_connection(&viewer) else {
                     continue;
                 };
-                let mut active = connection.active.lock().unwrap_or_else(|e| e.into_inner());
+                let mut active = connection.active.lock_unpoison();
                 if let Some(session) = active
                     .as_mut()
                     .filter(|s| matches!(s.menu, LiveMenu::Brewing) && s.anchor == Some(key))
@@ -22913,7 +22833,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
         }
     }
     if offer_changed {
-        let (x, y, z, ..) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let (x, y, z, ..) = *c.pos.lock_unpoison();
         xp_spawn(x, y + 1.0, z, (3 + world_rng::next_u64() % 4) as i16);
     }
 }
@@ -22939,18 +22859,18 @@ fn wear_live_anvil(dim: DimId, x: i32, y: i32, z: i32) -> bool {
 }
 
 fn live_menu_valid(c: &Client, session: &LiveMenuSession) -> bool {
-    let dim = *c.dim.lock().unwrap_or_else(|e| e.into_inner());
-    let (px, py, pz, ..) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let dim = *c.dim.lock_unpoison();
+    let (px, py, pz, ..) = *c.pos.lock_unpoison();
     let close_to =
         |x: f64, y: f64, z: f64| (px - x).powi(2) + (py - y).powi(2) + (pz - z).powi(2) <= 64.0;
     if let LiveMenu::Merchant(eid, _) | LiveMenu::Horse { entity_id: eid, .. } = session.menu {
-        return mobs().lock().unwrap_or_else(|e| e.into_inner()).iter().any(|mob| {
+        return mobs().lock_unpoison().iter().any(|mob| {
             if mob.eid != eid || mob.dim != dim
-                || *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0
+                || *mob.hp.lock_unpoison() <= 0.0
             {
                 return false;
             }
-            let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let (x, y, z, ..) = *mob.pos.lock_unpoison();
             close_to(x, y, z)
         });
     }
@@ -22996,7 +22916,7 @@ fn live_menu_tick() {
         let Some(connection) = live_menu_connection(&c) else {
             continue;
         };
-        let active = connection.active.lock().unwrap_or_else(|e| e.into_inner());
+        let active = connection.active.lock_unpoison();
         if let Some(id) = active
             .as_ref()
             .filter(|s| !live_menu_valid(&c, s))
@@ -23029,8 +22949,7 @@ fn live_menu_tick() {
                 };
                 let state = block_at_dim(dim, x, y, z);
                 let mut store = unified_block_entities()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                    .lock_unpoison();
                 matches!(
                     store.at(reg, anchor, state),
                     Some(BlockEntity::Beacon(beacon))
@@ -23049,13 +22968,12 @@ fn live_menu_tick() {
     if TICK_IDX
         .load(Ordering::Relaxed)
         .is_multiple_of(server_ticks(20))
-        && !live_villagers().lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        && !live_villagers().lock_unpoison().is_empty()
     {
-        let mobs = mobs().lock().unwrap_or_else(|e| e.into_inner());
+        let mobs = mobs().lock_unpoison();
         let alive: HashSet<_> = mobs.iter().map(|mob| mob.eid).collect();
         live_villagers()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|id, _| alive.contains(id));
     }
 }
@@ -23644,7 +23562,7 @@ fn potion_id_of_kind(kind: PotionKind) -> Option<usize> {
 /// enchanted apple or a totem already left behind.
 fn grant_absorption_floor(c: &Client, amp: i32) {
     let grant = (amp + 1) as f32 * 4.0;
-    let mut absorb = c.absorb.lock().unwrap_or_else(|e| e.into_inner());
+    let mut absorb = c.absorb.lock_unpoison();
     *absorb = (*absorb).max(grant);
 }
 
@@ -23693,8 +23611,8 @@ fn apply_instant_potion_effect(
 /// `FoodData.values_after_eating` model every eat path uses.
 fn apply_instant_saturation(c: &Client, amplifier: i32) {
     let food_gain = amplifier.saturating_add(1).max(0);
-    let mut food = c.food.lock().unwrap_or_else(|e| e.into_inner());
-    let mut sat = c.sat.lock().unwrap_or_else(|e| e.into_inner());
+    let mut food = c.food.lock_unpoison();
+    let mut sat = c.sat.lock_unpoison();
     let (next_food, next_sat) =
         FoodData::values_after_eating(*food, *sat, food_gain, food_gain as f32 * 2.0);
     let changed = (next_food, next_sat) != (*food, *sat);
@@ -23706,10 +23624,10 @@ fn apply_instant_saturation(c: &Client, amplifier: i32) {
         // `ServerPlayer` syncs food and saturation through the health packet, the
         // same one the eat path in this file sends after a `values_after_eating`.
         // The payload is built before the socket lock, as in that path.
-        let hp = *c.hp.lock().unwrap_or_else(|e| e.into_inner());
+        let hp = *c.hp.lock_unpoison();
         let packet = health_pkt_c(hp, c);
         let _ = send_packet(
-            &mut c.sock.lock().unwrap_or_else(|e| e.into_inner()),
+            &mut c.sock.lock_unpoison(),
             0x5d,
             packet,
         );
@@ -23831,13 +23749,13 @@ fn consume_with_remainder(
     expected_item: i64,
     remainder: Option<Stack>,
 ) {
-    if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1 {
+    if *me.gm.lock_unpoison() == 1 {
         return;
     }
     let rem = remainder.filter(|r| r.0 > 0 && r.1 > 0);
     let mut extra_remainder = None;
     {
-        let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inv = me.inv.lock_unpoison();
         let Some(cur) = inv.get(&use_slot).cloned() else {
             return;
         };
@@ -23862,10 +23780,10 @@ fn consume_with_remainder(
 }
 
 fn consume_exact_hand_stack(me: &Client, slot: i16, item: i64) {
-    if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1 {
+    if *me.gm.lock_unpoison() == 1 {
         return;
     }
-    let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+    let mut inv = me.inv.lock_unpoison();
     if let Some(mut stack) = inv.get(&slot).cloned() {
         if stack.0 == item {
             stack.1 = stack.1.saturating_sub(1);
@@ -23882,13 +23800,13 @@ fn give_stack_or_drop(me: &Arc<Client>, stack: Stack) {
     if stack.1 == 0 {
         return;
     }
-    let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
-    let (x, y, z, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
-    if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1 {
+    let dim = *me.dim.lock_unpoison();
+    let (x, y, z, ..) = *me.pos.lock_unpoison();
+    if *me.gm.lock_unpoison() == 1 {
         return;
     }
-    let held_index = *me.held.lock().unwrap_or_else(|e| e.into_inner());
-    let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+    let held_index = *me.held.lock_unpoison();
+    let mut inv = me.inv.lock_unpoison();
     let before = inv.clone();
     let mut candidate = inv.clone();
     let mut remaining = stack;
@@ -23939,17 +23857,17 @@ fn stop_active_item_use(me: &Client) -> Option<i64> {
 /// automatically once `eat_seconds * 20` game ticks have elapsed, without
 /// requiring a client `RELEASE_USE_ITEM` (`C2S_PLAYER_ACTION` status 5).
 fn tick_player_item_use(me: &Arc<Client>) {
-    if me.eat_start.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+    if me.eat_start.lock_unpoison().is_none() {
         return;
     }
     let Some(start) = item_use_start_ticks()
         .get(&me.eid)
         .copied()
     else {
-        *me.eat_start.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *me.eat_start.lock_unpoison() = None;
         return;
     };
-    let held_slot = *me.held.lock().unwrap_or_else(|e| e.into_inner());
+    let held_slot = *me.held.lock_unpoison();
     let eat_hand = use_item_hand_store()
         .get(&me.eid)
         .copied()
@@ -23960,14 +23878,14 @@ fn tick_player_item_use(me: &Arc<Client>) {
         held_slot
     });
     let req_gt = {
-        let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+        let inv = me.inv.lock_unpoison();
         inv.get(&eat_slot)
             .and_then(stack_food)
             .map(|fc| ((fc.eat_seconds.max(0.0) * 20.0) as u64).max(1))
             .unwrap_or(32)
     };
     if TICK_IDX.load(Ordering::Relaxed).saturating_sub(start) >= server_ticks(req_gt) {
-        me.eat_start.lock().unwrap_or_else(|e| e.into_inner()).take();
+        me.eat_start.lock_unpoison().take();
         let _ = take_item_use_ticks(me);
         air_use_item(me, held_slot, -1, None, true);
     }
@@ -24026,14 +23944,14 @@ fn broadcast_simple_entity_spawn(
     let radius = (f64::from(spec.client_tracking_range) * 16.0).max(64.0);
     let mut shared = None;
     for client in client_snapshot() {
-        if *client.dim.lock().unwrap_or_else(|e| e.into_inner()) != dim {
+        if *client.dim.lock_unpoison() != dim {
             continue;
         }
-        let (px, py, pz, ..) = *client.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let (px, py, pz, ..) = *client.pos.lock_unpoison();
         if !connection_limits::within_broadcast_range(px, py, pz, x, y, z, radius) {
             continue;
         }
-        let mut seen = client.seen.lock().unwrap_or_else(|e| e.into_inner());
+        let mut seen = client.seen.lock_unpoison();
         if let Ok(mut socket) = client.sock.lock() {
             let _ = send_broadcast_frame(&mut socket, &mut shared, 0x01, &packet);
             seen.insert(eid);
@@ -24050,7 +23968,7 @@ fn spawn_brewed_potion_projectile(
     slot: i16,
     item: i64,
 ) {
-    let (x, y, z, yaw, pitch, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let (x, y, z, yaw, pitch, ..) = *me.pos.lock_unpoison();
     let yr = f64::from(yaw).to_radians();
     // Vanilla `SplashPotionItem.use` / `LingeringPotionItem.use`:
     // `shootFromRotation(player, xRot, yRot, -20.0F, 0.5F, 1.0F)` — pitch - 20 deg.
@@ -24061,7 +23979,7 @@ fn spawn_brewed_potion_projectile(
         -pr.sin() * speed,
         yr.cos() * pr.cos() * speed,
     ];
-    let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+    let dim = *me.dim.lock_unpoison();
     let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
     let projectile = LivePotionProjectile {
         eid,
@@ -24145,7 +24063,7 @@ fn potion_apply_effect_to_mob(
             .map(|spec| spec.max_health)
             .unwrap_or(20.0);
         let next_hp = {
-            let mut hp = mob.hp.lock().unwrap_or_else(|e| e.into_inner());
+            let mut hp = mob.hp.lock_unpoison();
             if *hp <= 0.0 {
                 return;
             }
@@ -24228,9 +24146,9 @@ fn potion_effect_area_apply(
     }
     let pvp_enabled = effective_pvp_enabled(dim.dimension_id());
     for player in players.iter().filter(|player| {
-        *player.dim.lock().unwrap_or_else(|e| e.into_inner()) == dim && !player.is_spectator()
+        *player.dim.lock_unpoison() == dim && !player.is_spectator()
     }) {
-        let (x, y, z, ..) = *player.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let (x, y, z, ..) = *player.pos.lock_unpoison();
         let center_y = y + 0.9;
         let distance = ((x - pos[0]).powi(2) + (center_y - pos[1]).powi(2) + (z - pos[2]).powi(2)).sqrt();
         let direct = distance <= 0.75;
@@ -24250,8 +24168,7 @@ fn potion_effect_area_apply(
     }
     let mob_snap: Vec<Arc<Mob>> = {
         mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .filter(|m| {
                 m.dim == dim
@@ -24261,7 +24178,7 @@ fn potion_effect_area_apply(
             .collect()
     };
     for mob in mob_snap {
-        let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let (mx, my, mz, ..) = *mob.pos.lock_unpoison();
         let half_h = entity_spec_by_id(mob.etype)
             .map(|spec| f64::from(spec.height) * 0.5)
             .unwrap_or(0.5);
@@ -24328,15 +24245,14 @@ fn tick_live_potion_projectiles(players: &[Arc<Client>]) {
             .is_empty();
         if has_proj {
             mobs()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .iter()
                 .filter_map(|m| {
                     let spec = entity_spec_by_id(m.etype)?;
                     if spec.max_health <= 0.0 {
                         return None;
                     }
-                    let (mx, my, mz, ..) = *m.pos.lock().unwrap_or_else(|e| e.into_inner());
+                    let (mx, my, mz, ..) = *m.pos.lock_unpoison();
                     Some((
                         m.dim,
                         mx,
@@ -24371,10 +24287,10 @@ fn tick_live_potion_projectiles(players: &[Arc<Client>]) {
             let pos = [projectile.x, projectile.y, projectile.z];
             let player_hit = players.iter().any(|player| {
                 player.eid != projectile.owner
-                    && *player.dim.lock().unwrap_or_else(|e| e.into_inner()) == projectile.dim
+                    && *player.dim.lock_unpoison() == projectile.dim
                     && !player.is_spectator()
                     && {
-                        let (x, y, z, ..) = *player.pos.lock().unwrap_or_else(|e| e.into_inner());
+                        let (x, y, z, ..) = *player.pos.lock_unpoison();
                         (x - pos[0]).abs() < 0.6
                             && (z - pos[2]).abs() < 0.6
                             && pos[1] > y - 0.2
@@ -24509,8 +24425,7 @@ fn hydrate_live_brewing_stand_from_nbt(
         None
     };
     unified_block_entities()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .insert(key, BlockEntity::BrewingStand(entry));
     brewing_sleep()
         .remove(&key);
@@ -24554,8 +24469,7 @@ fn hydrate_furnace_from_nbt(
         f.burn_left
     };
     unified_block_entities()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .insert_furnace(key, f);
     wake_furnace_at(dim, x, y, z);
 }
@@ -24563,8 +24477,7 @@ fn hydrate_furnace_from_nbt(
 fn update_brewing_bottles(key @ (dim, x, y, z): DimBlockPos) {
     let Some(reg) = breg() else { return };
     let bottles = unified_block_entities()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .brewing_stand(key)
         .map(|entry| std::array::from_fn::<_, 3, _>(|i| entry.menu.slots[i].1 != 0));
     let Some(bottles) = bottles else { return };
@@ -24599,7 +24512,7 @@ fn live_brewing_tick() {
     with_save_guard(|| {
         let mut updates = BREWING_UPDATES_SCRATCH.with(scratch_map_take);
         {
-            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let mut store = unified_block_entities().lock_unpoison();
             let mut sleep = brewing_sleep();
             let mut stand_count = 0usize;
             for (&key, entity) in store.iter_mut() {
@@ -24691,7 +24604,7 @@ fn live_brewing_tick() {
             let Some(connection) = live_menu_connection(&client) else {
                 continue;
             };
-            let mut active = connection.active.lock().unwrap_or_else(|e| e.into_inner());
+            let mut active = connection.active.lock_unpoison();
             let Some(session) = active.as_mut() else {
                 continue;
             };
@@ -24702,7 +24615,7 @@ fn live_brewing_tick() {
                 if *slots {
                     broadcast_live_menu_changes(&client, session);
                 } else {
-                    let mut sock = client.sock.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut sock = client.sock.lock_unpoison();
                     for property in properties {
                         let _ = send_packet(&mut sock, 0x14, property.encode(session.id).to_vec());
                     }
@@ -24813,7 +24726,7 @@ fn chorus_cooldown_start(me: &Client, item: i64) {
     let mut cp = Vec::new();
     write_varint(&mut cp, item);
     write_varint(&mut cp, 20);
-    let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x17, cp);
+    let _ = send_packet(&mut me.sock.lock_unpoison(), 0x17, cp);
 }
 
 /// One `LivingEntity.randomTeleport` roll in the player's own dimension, as
@@ -25129,16 +25042,15 @@ fn try_use_bucket_air(me: &Arc<Client>, use_slot: i16, used_item: i64) -> bool {
     };
     let used_stack = {
         me.inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(&use_slot)
             .cloned()
             .unwrap_or((used_item, 1, Vec::new()))
     };
-    let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
-    let (px, py, pz, yaw, pitch, _) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let dim = *me.dim.lock_unpoison();
+    let (px, py, pz, yaw, pitch, _) = *me.pos.lock_unpoison();
     let eye_y = client_eye_y(me, dim, px, py, pz);
-    let creative = *me.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1;
+    let creative = *me.gm.lock_unpoison() == 1;
     let reach = if creative { 5.0 } else { 4.5 };
 
     if item_name == "bucket" {
@@ -25298,7 +25210,7 @@ fn try_use_bucket_air(me: &Arc<Client>, use_slot: i16, used_item: i64) -> bool {
 // food, shield). seq is acked here; callers must not ack again.
 fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, eat_release: bool) {
     if seq >= 0 {
-        let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
+        let _ = send_packet(&mut me.sock.lock_unpoison(), 0x05, ack(seq));
     }
     let use_hand = if eat_release {
         stop_active_item_use(me).or(hand).unwrap_or(0)
@@ -25308,13 +25220,13 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
     let hand_index = if use_hand == 1 { OFFHAND_USE_INDEX } else { held_slot };
     let use_slot = held_player_menu_slot(hand_index);
     {
-        let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+        let inv = me.inv.lock_unpoison();
         let used_stack = inv.get(&use_slot).cloned().unwrap_or_default();
         let used_item = used_stack.0;
         if item_to_name(used_item) == Some("fishing_rod") {
             // fishing rod: cast or reel
             drop(inv);
-            let mut fb = bobbers().lock().unwrap_or_else(|e| e.into_inner());
+            let mut fb = bobbers().lock_unpoison();
             if let Some(ix) = fb.iter().position(|b| b.owner == me.eid) {
                 let b = fb.remove(ix);
                 let reeled = b.bit;
@@ -25329,21 +25241,21 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                     if catch.is_empty() {
                         return;
                     }
-                    let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+                    let dim = *me.dim.lock_unpoison();
                     let selected = held_player_menu_slot(held_slot);
-                    let creative = *me.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1;
+                    let creative = *me.gm.lock_unpoison() == 1;
                     for (fish, fcnt, fcomps) in catch {
                         let mut stack: Stack = (fish, fcnt, fcomps);
-                        let before = me.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        let before = me.inv.lock_unpoison().clone();
                         {
-                            let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut inv = me.inv.lock_unpoison();
                             pickup_into_inventory(&mut inv, selected, creative, &mut stack);
                         }
-                        let after = me.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        let after = me.inv.lock_unpoison().clone();
                         sync_inventory_changes(me, &before, &after);
                         if stack.1 > 0 {
                             let (px, py, pz, ..) =
-                                *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                                *me.pos.lock_unpoison();
                             drop_spawn_in_dim(
                                 dim,
                                 DropSpawn {
@@ -25371,7 +25283,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                     }
                 }
             } else {
-                let (x, y, z, yaw, pitch, _g) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let (x, y, z, yaw, pitch, _g) = *me.pos.lock_unpoison();
                 let yr = (yaw as f64).to_radians();
                 let pr = (pitch as f64).to_radians();
                 let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
@@ -25397,10 +25309,10 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
         }
         if used_item == 993 {
             // ender pearl: throw (vanilla 20t cooldown)
-            if me.pearl_cd.lock().unwrap_or_else(|e| e.into_inner()).elapsed() < Duration::from_secs(1) {
+            if me.pearl_cd.lock_unpoison().elapsed() < Duration::from_secs(1) {
                 return;
             }
-            *me.pearl_cd.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+            *me.pearl_cd.lock_unpoison() = Instant::now();
             {
                 let mut cp = Vec::new();
                 write_varint(&mut cp, 993); // itemID
@@ -25410,7 +25322,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                 }
             }
             drop(inv);
-            let (x, y, z, yaw, pitch, _g) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let (x, y, z, yaw, pitch, _g) = *me.pos.lock_unpoison();
             let yr = (yaw as f64).to_radians();
             let pr = (pitch as f64).to_radians();
             let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
@@ -25425,7 +25337,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                 dz: yr.cos() * pr.cos() * 2.0,
                 ttl: server_ticks(PEARL_TTL_GT) as i32,
             };
-            pearls().lock().unwrap_or_else(|e| e.into_inner()).push(pe);
+            pearls().lock_unpoison().push(pe);
             // spawn streams via interest_tick
             consume_exact_hand_stack(me, use_slot, used_item);
             inventory_slot_resync(me, use_slot);
@@ -25434,8 +25346,8 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
         if matches!(item_to_name(used_item), Some("snowball" | "egg")) {
             // snowball/egg: throw (egg may hatch a chicken)
             drop(inv);
-            let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
-            let (x, y, z, yaw, pitch, _g) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let dim = *me.dim.lock_unpoison();
+            let (x, y, z, yaw, pitch, _g) = *me.pos.lock_unpoison();
             let yr = (yaw as f64).to_radians();
             let pr = (pitch as f64).to_radians();
             let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
@@ -25467,15 +25379,15 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             // `shootFromRotation` it along the look vector (speed 1.5,
             // inaccuracy 1.0), then `entity.wind_charge.throw`.
             drop(inv);
-            let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
-            let (x, y, z, yaw, pitch, _g) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let dim = *me.dim.lock_unpoison();
+            let (x, y, z, yaw, pitch, _g) = *me.pos.lock_unpoison();
             if let Some(etype) = name_to_etype("wind_charge") {
                 let yr = (yaw as f64).to_radians();
                 let pr = (pitch as f64).to_radians();
                 let eye_y = y + 1.62;
                 let cell = (x.floor() as i32, eye_y.floor() as i32, z.floor() as i32);
                 if let Some(mob) = spawn_item_entity(dim, cell, etype, &used_stack) {
-                    *mob.pos.lock().unwrap_or_else(|e| e.into_inner()) = (x, eye_y, z, yaw, pitch);
+                    *mob.pos.lock_unpoison() = (x, eye_y, z, yaw, pitch);
                     // `Entity.shoot` inaccuracy: `random.triangle(0,
                     // 0.0172275)` per axis on the normalized 1.5-speed vector.
                     let jitter = || {
@@ -25484,7 +25396,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                         };
                         (unit(0) + unit(24) - 1.0) * 0.0172275
                     };
-                    *mob.vel.lock().unwrap_or_else(|e| e.into_inner()) = [
+                    *mob.vel.lock_unpoison() = [
                         -yr.sin() * pr.cos() * 1.5 + jitter(),
                         -pr.sin() * 1.5 + jitter(),
                         yr.cos() * pr.cos() * 1.5 + jitter(),
@@ -25527,14 +25439,14 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             // play `item.bundle.drop_contents`.
             drop(inv);
             let dropped = {
-                let mut inv2 = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+                let mut inv2 = me.inv.lock_unpoison();
                 inv2.get_mut(&use_slot)
                     .map(bundle_air_drop_contents)
                     .unwrap_or_default()
             };
             if !dropped.is_empty() {
-                let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
-                let (x, y, z, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let dim = *me.dim.lock_unpoison();
+                let (x, y, z, ..) = *me.pos.lock_unpoison();
                 for item_stack in dropped {
                     if item_stack.0 != 0 && item_stack.1 > 0 {
                         drop_spawn_in_dim(
@@ -25572,8 +25484,8 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             // `filled_map` centered at the player's position, and play
             // `ui.cartography_table.take_result`.
             drop(inv);
-            let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
-            let (x, y, z, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let dim = *me.dim.lock_unpoison();
+            let (x, y, z, ..) = *me.pos.lock_unpoison();
             if let Some(filled) = create_filled_map_stack(dim, x.floor() as i32, z.floor() as i32) {
                 consume_exact_hand_stack(me, use_slot, used_item);
                 give_stack_or_drop(me, filled);
@@ -25597,8 +25509,8 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             // offset -20, speed 0.7), and shatter into XP orbs (`3 + nextInt(5)
             // + nextInt(5)`) on impact.
             drop(inv);
-            let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
-            let (x, y, z, yaw, pitch, _g) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let dim = *me.dim.lock_unpoison();
+            let (x, y, z, yaw, pitch, _g) = *me.pos.lock_unpoison();
             let yr = (yaw as f64).to_radians();
             let pr = ((pitch - 20.0) as f64).to_radians();
             let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
@@ -25637,21 +25549,21 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             drop(inv);
             if let Some(vehicle_eid) = vehicle_of(me.eid) {
                 let mount = {
-                    let ms = mobs().lock().unwrap_or_else(|e| e.into_inner());
+                    let ms = mobs().lock_unpoison();
                     ms.iter().find(|m| m.eid == vehicle_eid).cloned()
                 };
                 if let Some(mob) = mount {
                     if vehicle_kind_of(mob.etype) == Some(required_kind) {
-                        let (_, _, _, yaw, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                        let (_, _, _, yaw, ..) = *me.pos.lock_unpoison();
                         let yr = f64::from(yaw).to_radians();
                         {
-                            let mut vel = mob.vel.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut vel = mob.vel.lock_unpoison();
                             vel[0] = -yr.sin() * 0.45;
                             vel[2] = yr.cos() * 0.45;
                         }
-                        let creative = *me.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1;
+                        let creative = *me.gm.lock_unpoison() == 1;
                         if !creative {
-                            let mut inv2 = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut inv2 = me.inv.lock_unpoison();
                             if let Some(st) = inv2.get_mut(&use_slot) {
                                 let _ = damage_food_on_a_stick(st, cost);
                             }
@@ -25678,10 +25590,10 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             // bottle whenever the player targets water in the air.
             drop(inv);
             if let Some(reg) = breg() {
-                let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
-                let (x, y, z, yaw, pitch, _) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let dim = *me.dim.lock_unpoison();
+                let (x, y, z, yaw, pitch, _) = *me.pos.lock_unpoison();
                 let eye_y = client_eye_y(me, dim, x, y, z);
-                let creative = *me.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1;
+                let creative = *me.gm.lock_unpoison() == 1;
                 let reach = if creative { 5.0 } else { 4.5 };
                 if let Some(hit) = fluid_pov_raycast(
                     reg,
@@ -25727,10 +25639,10 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             // `lily_pad` / `frogspawn` one block above the hit water source.
             drop(inv);
             if let Some(reg) = breg() {
-                let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
-                let (x, y, z, yaw, pitch, _) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let dim = *me.dim.lock_unpoison();
+                let (x, y, z, yaw, pitch, _) = *me.pos.lock_unpoison();
                 let eye_y = client_eye_y(me, dim, x, y, z);
-                let creative = *me.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1;
+                let creative = *me.gm.lock_unpoison() == 1;
                 let reach = if creative { 5.0 } else { 4.5 };
                 if let Some(ray_hit) = fluid_pov_raycast(
                     reg,
@@ -25782,8 +25694,8 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             // reach 5.0) over water or solid blocks to spawn any boat/chest_boat/raft.
             drop(inv);
             if let Some(reg) = breg() {
-                let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
-                let (x, y, z, yaw, pitch, _) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let dim = *me.dim.lock_unpoison();
+                let (x, y, z, yaw, pitch, _) = *me.pos.lock_unpoison();
                 let eye_y = client_eye_y(me, dim, x, y, z);
                 if let Some(ray_hit) = fluid_pov_raycast(
                     reg,
@@ -25813,8 +25725,8 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             // bit 0) and play zoom sound to other viewers only (Vanilla plays
             // spyglass audio client-side for the using player).
             drop(inv);
-            let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
-            let (x, y, z, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let dim = *me.dim.lock_unpoison();
+            let (x, y, z, ..) = *me.pos.lock_unpoison();
             if !eat_release {
                 start_active_item_use(me, use_hand);
                 ac_v2_note_use_item(me);
@@ -25850,7 +25762,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                     if !eat_release {
                         drop(inv);
                         start_active_item_use(me, use_hand);
-                        *me.eat_start.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+                        *me.eat_start.lock_unpoison() = Some(Instant::now());
                         ac_v2_note_use_item(me);
                         return;
                     }
@@ -25876,12 +25788,12 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
         if item_to_name(used_item) == Some("shield") {
             drop(inv);
             if !eat_release {
-                *me.blocking.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                *me.blocking.lock_unpoison() = true;
                 note_item_use_start(me);
                 start_active_item_use(me, use_hand);
                 ac_v2_note_use_item(me);
             } else {
-                *me.blocking.lock().unwrap_or_else(|e| e.into_inner()) = false;
+                *me.blocking.lock_unpoison() = false;
             }
             return;
         }
@@ -25898,8 +25810,8 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             // vanilla: right-click equips armor into its slot (swaps)
             drop(inv);
             let hs = use_slot;
-            let creative = *me.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1;
-            let mut inv2 = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+            let creative = *me.gm.lock_unpoison() == 1;
+            let mut inv2 = me.inv.lock_unpoison();
             if armor_removal_blocked(asl, inv2.get(&asl), creative) {
                 drop(inv2);
                 inventory_slot_resync(me, use_slot);
@@ -25928,8 +25840,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             {
                 let st = me
                     .inv
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .get(&asl)
                     .cloned()
                     .unwrap_or((0, 0, Vec::new()));
@@ -25949,7 +25860,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                 // vanilla: milk is a 32-tick drink like food
                 drop(inv);
                 start_active_item_use(me, use_hand);
-                *me.eat_start.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+                *me.eat_start.lock_unpoison() = Some(Instant::now());
                 ac_v2_note_use_item(me);
                 return;
             }
@@ -25957,14 +25868,14 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             // The Raid Omen countdown is the effect instance itself —
             // clearing `effs` below cancels it, matching vanilla milk.
             let gone: Vec<i32> = {
-                let mut ef = me.effs.lock().unwrap_or_else(|e| e.into_inner());
+                let mut ef = me.effs.lock_unpoison();
                 let g: Vec<i32> = ef.iter().map(|e| e.id).collect();
                 ef.clear();
                 g
             };
             for id in &gone {
                 let pk = remove_effect_pkt(me.eid, *id);
-                let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x43, pk.clone());
+                let _ = send_packet(&mut me.sock.lock_unpoison(), 0x43, pk.clone());
                 broadcast_seen(me.eid, |_c| (0x43, pk.clone()));
             }
             let bucket = name_to_item("bucket").map(|id| (id, 1, Vec::new()));
@@ -26002,16 +25913,16 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
         if matches!(item_to_name(used_item), Some("bow" | "crossbow" | "trident")) {
             drop(inv);
             start_active_item_use(me, use_hand);
-            *me.bow_draw.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+            *me.bow_draw.lock_unpoison() = Some(Instant::now());
             ac_v2_note_use_item(me);
             return;
         }
     }
-    if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 {
+    if *me.gm.lock_unpoison() != 1 {
         // Only the exact hand that started the use may feed the player. An
         // empty hand is a pass, never a search through arbitrary inventory slots.
         let (slot, it, fc, eaten) = {
-            let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+            let inv = me.inv.lock_unpoison();
             match inv.get(&use_slot) {
                 Some(st) if stack_food(st).is_some() => {
                     (use_slot, st.0, stack_food(st), st.clone())
@@ -26019,7 +25930,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                 _ => (use_slot, 0, None, (0, 0, Vec::new())),
             }
         };
-        let cur_food = *me.food.lock().unwrap_or_else(|e| e.into_inner());
+        let cur_food = *me.food.lock_unpoison();
         // `ItemCooldowns.isOnCooldown` fails the use outright: a cooling-down
         // chorus fruit never starts the eat.
         let chorus_cd_hit =
@@ -26031,7 +25942,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
         if edible && !eat_release {
             // vanilla: eating holds use for 32 ticks; nothing consumed yet
             start_active_item_use(me, use_hand);
-            *me.eat_start.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+            *me.eat_start.lock_unpoison() = Some(Instant::now());
             ac_v2_note_use_item(me);
         }
         if edible && eat_release {
@@ -26043,8 +25954,8 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                 converts_to: (0, 0, Vec::new()),
                 effects: Vec::new(),
             });
-            let mut f = me.food.lock().unwrap_or_else(|e| e.into_inner());
-            let mut st = me.sat.lock().unwrap_or_else(|e| e.into_inner());
+            let mut f = me.food.lock_unpoison();
+            let mut st = me.sat.lock_unpoison();
             (*f, *st) = FoodData::values_after_eating(
                 *f,
                 *st,
@@ -26058,8 +25969,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             consume_with_remainder(me, slot, it, remainder);
             let st_now = me
                 .inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&slot)
                 .cloned()
                 .unwrap_or((0, 0, Vec::new()));
@@ -26067,15 +25977,15 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             write_varint(&mut p, i64::from(inv_state_next(me)));
             p.extend_from_slice(&slot.to_be_bytes());
             p.extend_from_slice(&slot_wire(&st_now));
-            let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x15, p);
-            let hh = *me.hp.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x5d, health_pkt_c(hh, me));
+            let _ = send_packet(&mut me.sock.lock_unpoison(), 0x15, p);
+            let hh = *me.hp.lock_unpoison();
+            let _ = send_packet(&mut me.sock.lock_unpoison(), 0x5d, health_pkt_c(hh, me));
             // vanilla food side-effects: component `effects`, suspicious stew
             // rolls, and the item defaults table.
             for &(ch, eid2, amp, ticks) in &stack_food_effects(&eaten) {
                 if (world_rng::next_u64() % 100) < ch {
                     {
-                        let mut ef = me.effs.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut ef = me.effs.lock_unpoison();
                         ef.retain(|e| e.id != eid2);
                         ef.push(Eff {
                             id: eid2,
@@ -26087,21 +25997,21 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                         grant_absorption_floor(me, amp);
                     }
                     let pk = entity_effect_pkt(me.eid, eid2, amp, ticks);
-                    let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x76, pk.clone());
+                    let _ = send_packet(&mut me.sock.lock_unpoison(), 0x76, pk.clone());
                     broadcast_seen(me.eid, |_c| (0x76, pk.clone()));
                 }
             }
             // honey bottle clears poison only
             if it == name_to_item("honey_bottle").unwrap_or(-9) {
                 let had = {
-                    let mut ef = me.effs.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut ef = me.effs.lock_unpoison();
                     let h = ef.iter().any(|e| e.id == 18);
                     ef.retain(|e| e.id != 18);
                     h
                 };
                 if had {
                     let pk = remove_effect_pkt(me.eid, 18);
-                    let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x43, pk.clone());
+                    let _ = send_packet(&mut me.sock.lock_unpoison(), 0x43, pk.clone());
                     broadcast_seen(me.eid, |_c| (0x43, pk.clone()));
                 }
             }
@@ -26113,8 +26023,8 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                 // `finishUsingItem` dismounts a rider before its first roll.
                 player_dismount(me, false);
                 let (px, py, pz, yaw, pitch, _) =
-                    *me.pos.lock().unwrap_or_else(|e| e.into_inner());
-                let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+                    *me.pos.lock_unpoison();
+                let dim = *me.dim.lock_unpoison();
                 let mut landing = None;
                 for _ in 0..16 {
                     let roll = (
@@ -26129,12 +26039,12 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                 }
                 if let Some((nx, ny, nz)) = landing {
                     {
-                        let mut w = me.sock.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut w = me.sock.lock_unpoison();
                         teleport_in_dimension(me, &mut w, (nx, ny, nz, yaw, pitch));
                     }
                     // `randomTeleport` zeroes the fall distance: the meter
                     // re-bases at the landing so the hop arrives clean.
-                    *me.fall_from.lock().unwrap_or_else(|e| e.into_inner()) = ny;
+                    *me.fall_from.lock_unpoison() = ny;
                     // `entity.chorus_fruit.teleport` rides the entity for the
                     // trackers watching it.
                     broadcast_entity_sound(me.eid, "minecraft:entity.chorus_fruit.teleport", 7);
@@ -26150,8 +26060,8 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             // 0.5 and `getSoundPitch()` = `1 + (rand - 0.5) * 0.1` through the
             // player's PLAYERS source. `Player.completeUsingItem` then plays
             // `entity.player.burp` at (1, 1) on the same position.
-            let (ex, ey, ez, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
-            let edim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+            let (ex, ey, ez, ..) = *me.pos.lock_unpoison();
+            let edim = *me.dim.lock_unpoison();
             let drink = comp_get(&eaten.2, COMP_POTION_CONTENTS).is_some()
                 || matches!(item_to_name(it), Some("milk_bucket" | "honey_bottle"));
             let eat_sound = if drink {
@@ -26305,7 +26215,7 @@ mod p5a_beacon_tests {
         if let Some((dim, x, y, z)) = menu.anchor {
             let Some(reg) = breg() else { return false };
             let state = block_at_dim(dim, x, y, z);
-            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let mut store = unified_block_entities().lock_unpoison();
             let Some(BlockEntity::Beacon(beacon)) =
                 store.at(reg, (dim, x, y, z), state)
             else {
@@ -26347,10 +26257,10 @@ mod p5a_beacon_tests {
     impl BeaconWorld {
         fn new() -> Self {
             Self {
-                store: std::mem::take(&mut *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner())),
+                store: std::mem::take(&mut *unified_block_entities().lock_unpoison()),
                 cells: Vec::new(),
                 sessions: std::mem::take(&mut *player_mechanism_sessions()),
-                players: std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner())),
+                players: std::mem::take(&mut *clients().lock_unpoison()),
             }
         }
 
@@ -26370,9 +26280,9 @@ mod p5a_beacon_tests {
             for &((dim, x, y, z), state) in self.cells.iter().rev() {
                 set_block_dim(dim, x, y, z, state);
             }
-            *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.store);
+            *unified_block_entities().lock_unpoison() = std::mem::take(&mut self.store);
             *player_mechanism_sessions() = std::mem::take(&mut self.sessions);
-            *clients().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.players);
+            *clients().lock_unpoison() = std::mem::take(&mut self.players);
         }
     }
 
@@ -26403,7 +26313,7 @@ mod p5a_beacon_tests {
             DimId::Overworld, "wandering_trader", (0.0, 70.0, 0.0, 0.0, 0.0),
         ).unwrap();
         let offers = wandering_trader_offers(|_| 0);
-        live_wandering_traders().lock().unwrap_or_else(|e| e.into_inner()).insert(
+        live_wandering_traders().lock_unpoison().insert(
             trader.eid,
             LiveWanderingTrader {
                 despawn_delay: 10,
@@ -26424,7 +26334,7 @@ mod p5a_beacon_tests {
 
         live_special_spawn_tick(&[]);
         let status = || {
-            let traders = live_wandering_traders().lock().unwrap_or_else(|e| e.into_inner());
+            let traders = live_wandering_traders().lock_unpoison();
             let entry = &traders[&trader.eid];
             (entry.despawn_delay, entry.customer)
         };
@@ -26465,7 +26375,7 @@ mod p5a_beacon_tests {
 
     #[cfg(all(test, megu_vanilla_data))]
     fn beacon_of(key: DimBlockPos) -> (Option<BeaconEffect>, Option<BeaconEffect>, i32) {
-        let store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        let store = unified_block_entities().lock_unpoison();
         let Some(BlockEntity::Beacon(beacon)) = store.get(key) else {
             panic!("beacon entity missing at {key:?}");
         };
@@ -26602,7 +26512,7 @@ mod p5a_beacon_tests {
         // Seed a level-4 pyramid with a running Speed effect.
         {
             let reg = breg().unwrap();
-            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let mut store = unified_block_entities().lock_unpoison();
             let Some(BlockEntity::Beacon(beacon)) =
                 store.at(reg, key, block_at_dim(dim, x, y, z))
             else {
@@ -26613,7 +26523,7 @@ mod p5a_beacon_tests {
         }
         let (mut c, mut rx) = client_pair();
         c.eid = 5252;
-        *c.pos.lock().unwrap_or_else(|e| e.into_inner()) = (
+        *c.pos.lock_unpoison() = (
             f64::from(x) + 0.5,
             f64::from(y) + 1.0,
             f64::from(z) + 0.5,
@@ -26652,7 +26562,7 @@ mod p5a_beacon_tests {
             "level 4, primary speed(1), no secondary"
         );
         let conn = live_menu_connection(&c).unwrap();
-        let mut active = conn.active.lock().unwrap_or_else(|e| e.into_inner());
+        let mut active = conn.active.lock_unpoison();
         let session = active.as_mut().unwrap();
         assert!(live_menu_valid(&c, session));
         let LiveMenu::Beacon(menu) = &mut session.menu else {
@@ -26680,7 +26590,7 @@ mod p5a_beacon_tests {
         world.place(key2, "beacon");
         {
             let reg = breg().unwrap();
-            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let mut store = unified_block_entities().lock_unpoison();
             let Some(BlockEntity::Beacon(beacon)) =
                 store.at(reg, (dim2, x2, y2, z2), block_at_dim(dim2, x2, y2, z2))
             else {
@@ -26713,7 +26623,7 @@ mod p5a_beacon_tests {
         let state = world.place(key, "beacon");
         let (mut c, mut rx) = client_pair();
         c.eid = 5253;
-        *c.pos.lock().unwrap_or_else(|e| e.into_inner()) = (
+        *c.pos.lock_unpoison() = (
             f64::from(x) + 0.5,
             f64::from(y) + 1.0,
             f64::from(z) + 0.5,
@@ -26727,35 +26637,35 @@ mod p5a_beacon_tests {
         let window = live_menu_id(&c).unwrap();
         // Cursor with 3 iron ingots: a click pays exactly one into slot 0.
         let iron = name_to_item("iron_ingot").unwrap();
-        *c.cursor.lock().unwrap_or_else(|e| e.into_inner()) = (iron, 3, Vec::new());
+        *c.cursor.lock_unpoison() = (iron, 3, Vec::new());
         live_menu_click(&c, window, 0, 0, 0);
         {
             let conn = live_menu_connection(&c).unwrap();
-            let active = conn.active.lock().unwrap_or_else(|e| e.into_inner());
+            let active = conn.active.lock_unpoison();
             let LiveMenu::Beacon(menu) = &active.as_ref().unwrap().menu else {
                 panic!("beacon menu expected");
             };
             assert_eq!(menu.payment, (iron, 1, Vec::new()));
         }
-        assert_eq!(c.cursor.lock().unwrap_or_else(|e| e.into_inner()).1, 2);
+        assert_eq!(c.cursor.lock_unpoison().1, 2);
         // A sword on the cursor cannot displace the payment or enter the slot.
         let sword = name_to_item("iron_sword").unwrap();
-        *c.cursor.lock().unwrap_or_else(|e| e.into_inner()) = (sword, 1, Vec::new());
+        *c.cursor.lock_unpoison() = (sword, 1, Vec::new());
         live_menu_click(&c, window, 0, 0, 0);
         {
             let conn = live_menu_connection(&c).unwrap();
-            let active = conn.active.lock().unwrap_or_else(|e| e.into_inner());
+            let active = conn.active.lock_unpoison();
             let LiveMenu::Beacon(menu) = &active.as_ref().unwrap().menu else {
                 panic!("beacon menu expected");
             };
             assert_eq!(menu.payment, (iron, 1, Vec::new()));
         }
-        assert_eq!(*c.cursor.lock().unwrap_or_else(|e| e.into_inner()), (sword, 1, Vec::new()));
+        assert_eq!(*c.cursor.lock_unpoison(), (sword, 1, Vec::new()));
         // With an empty cursor the payment comes back out of slot 0.
-        *c.cursor.lock().unwrap_or_else(|e| e.into_inner()) = Stack::default();
+        *c.cursor.lock_unpoison() = Stack::default();
         live_menu_click(&c, window, 0, 0, 0);
         let conn = live_menu_connection(&c).unwrap();
-        let active = conn.active.lock().unwrap_or_else(|e| e.into_inner());
+        let active = conn.active.lock_unpoison();
         let LiveMenu::Beacon(menu) = &active.as_ref().unwrap().menu else {
             panic!("beacon menu expected");
         };
@@ -26794,7 +26704,7 @@ mod p5a_beacon_tests {
         }
         let (mut c, mut rx) = client_pair();
         c.eid = 5260;
-        *c.pos.lock().unwrap_or_else(|e| e.into_inner()) = (
+        *c.pos.lock_unpoison() = (
             f64::from(x) + 0.5,
             f64::from(y) + 1.0,
             f64::from(z) + 0.5,
@@ -26805,8 +26715,7 @@ mod p5a_beacon_tests {
         attach(&c);
         let client_arc = Arc::new(c);
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(Arc::clone(&client_arc));
         assert!(open_live_block_menu(&client_arc, key, state));
         let initial_frames = read_frames(&mut rx);
@@ -26823,8 +26732,7 @@ mod p5a_beacon_tests {
         {
             let reg = breg().unwrap();
             let mut store = unified_block_entities()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             let Some(BlockEntity::Beacon(beacon)) =
                 store.at(reg, key, block_at_dim(dim, x, y, z))
             else {
@@ -26845,7 +26753,7 @@ mod p5a_beacon_tests {
 
         // Place iron_ingot into slot 0 and confirm Speed via live_confirm_beacon_menu.
         let iron = name_to_item("iron_ingot").unwrap();
-        *client_arc.cursor.lock().unwrap_or_else(|e| e.into_inner()) = (iron, 1, Vec::new());
+        *client_arc.cursor.lock_unpoison() = (iron, 1, Vec::new());
         live_menu_click(&client_arc, window, 0, 0, 0);
         let _ = read_frames(&mut rx);
         assert_eq!(
@@ -26874,7 +26782,7 @@ mod p5a_beacon_tests {
         let state = world.place(key, "stonecutter");
         let (mut c, _rx) = client_pair();
         c.eid = 5261;
-        *c.pos.lock().unwrap_or_else(|e| e.into_inner()) = (
+        *c.pos.lock_unpoison() = (
             f64::from(x) + 0.5,
             f64::from(y) + 1.0,
             f64::from(z) + 0.5,
@@ -26883,8 +26791,7 @@ mod p5a_beacon_tests {
             true,
         );
         c.inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(36, (stone, 2, Vec::new()));
         attach(&c);
         assert!(open_live_block_menu(&c, key, state));
@@ -26897,7 +26804,7 @@ mod p5a_beacon_tests {
         live_menu_click(&c, window, 1, 0, 1);
 
         let conn = live_menu_connection(&c).unwrap();
-        let active = conn.active.lock().unwrap_or_else(|e| e.into_inner());
+        let active = conn.active.lock_unpoison();
         let LiveMenu::Stonecutter(menu) = &active.as_ref().unwrap().menu else {
             panic!("stonecutter menu expected");
         };
@@ -26905,8 +26812,7 @@ mod p5a_beacon_tests {
         drop(active);
         let crafted_total: u32 = c
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .values()
             .filter(|st| st.0 == chiseled)
             .map(|st| u32::from(st.1))
@@ -26928,7 +26834,7 @@ mod p5a_beacon_tests {
         );
         let (mut c, _rx) = client_pair();
         c.eid = 5262;
-        *c.pos.lock().unwrap_or_else(|e| e.into_inner()) = (
+        *c.pos.lock_unpoison() = (
             f64::from(x) + 0.5,
             f64::from(y) + 1.0,
             f64::from(z) + 0.5,
@@ -26937,8 +26843,7 @@ mod p5a_beacon_tests {
             true,
         );
         c.inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(36, (sword, 1, comps));
         attach(&c);
         assert!(open_live_block_menu(&c, key, state));
@@ -26948,7 +26853,7 @@ mod p5a_beacon_tests {
         live_menu_click(&c, window, 0, 0, 0);
         {
             let conn = live_menu_connection(&c).unwrap();
-            let active = conn.active.lock().unwrap_or_else(|e| e.into_inner());
+            let active = conn.active.lock_unpoison();
             let LiveMenu::Grindstone(menu) = &active.as_ref().unwrap().menu else {
                 panic!("grindstone menu expected");
             };
@@ -26958,23 +26863,22 @@ mod p5a_beacon_tests {
             assert!(xp_base > 0);
         }
         // Shift-click output slot 2: consumes slot 0 and spawns a disenchant XP orb.
-        let prev_xps = std::mem::take(&mut *xps().lock().unwrap_or_else(|e| e.into_inner()));
+        let prev_xps = std::mem::take(&mut *xps().lock_unpoison());
         live_menu_click(&c, window, 2, 0, 1);
         {
             let conn = live_menu_connection(&c).unwrap();
-            let active = conn.active.lock().unwrap_or_else(|e| e.into_inner());
+            let active = conn.active.lock_unpoison();
             let LiveMenu::Grindstone(menu) = &active.as_ref().unwrap().menu else {
                 panic!("grindstone menu expected");
             };
             assert_eq!(menu.top.1, 0, "input slot 0 must be consumed");
         }
         let spawned_xp: i32 = xps()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .map(|orb| i32::from(orb.val))
             .sum();
-        *xps().lock().unwrap_or_else(|e| e.into_inner()) = prev_xps;
+        *xps().lock_unpoison() = prev_xps;
         assert!(
             spawned_xp > 0,
             "grindstone disenchant must spawn an XP orb at the grindstone"
@@ -27006,15 +26910,15 @@ mod p6c_hopper_parity_tests {
 
     fn save_world() -> SavedWorld {
         SavedWorld {
-            hoppers: std::mem::take(&mut *hoppers().lock().unwrap_or_else(|e| e.into_inner())),
+            hoppers: std::mem::take(&mut *hoppers().lock_unpoison()),
             unified: std::mem::take(
-                &mut *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()),
+                &mut *unified_block_entities().lock_unpoison(),
             ),
-            drops: std::mem::take(&mut *drops().lock().unwrap_or_else(|e| e.into_inner())),
-            forced: std::mem::take(&mut *forceloaded().lock().unwrap_or_else(|e| e.into_inner())),
-            backoff: std::mem::take(&mut *backoff().lock().unwrap_or_else(|e| e.into_inner())),
+            drops: std::mem::take(&mut *drops().lock_unpoison()),
+            forced: std::mem::take(&mut *forceloaded().lock_unpoison()),
+            backoff: std::mem::take(&mut *backoff().lock_unpoison()),
             marks: std::mem::take(&mut *hopper_marks()),
-            sleep: std::mem::take(&mut *hopper_sleep().lock().unwrap_or_else(|e| e.into_inner())),
+            sleep: std::mem::take(&mut *hopper_sleep().lock_unpoison()),
             tick: TICK.swap(1, Ordering::Relaxed),
             index: TICK_IDX.swap(0, Ordering::Relaxed),
             hot: test_region().0,
@@ -27027,14 +26931,14 @@ mod p6c_hopper_parity_tests {
             set_block(0, y, 0, 0);
         }
         set_block(1, HY, 0, 0);
-        hopper_queue().lock().unwrap_or_else(|e| e.into_inner()).cancel(HPOS);
-        *hoppers().lock().unwrap_or_else(|e| e.into_inner()) = saved.hoppers;
-        *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()) = saved.unified;
-        *drops().lock().unwrap_or_else(|e| e.into_inner()) = saved.drops;
-        *forceloaded().lock().unwrap_or_else(|e| e.into_inner()) = saved.forced;
-        *backoff().lock().unwrap_or_else(|e| e.into_inner()) = saved.backoff;
+        hopper_queue().lock_unpoison().cancel(HPOS);
+        *hoppers().lock_unpoison() = saved.hoppers;
+        *unified_block_entities().lock_unpoison() = saved.unified;
+        *drops().lock_unpoison() = saved.drops;
+        *forceloaded().lock_unpoison() = saved.forced;
+        *backoff().lock_unpoison() = saved.backoff;
         *hopper_marks() = saved.marks;
-        *hopper_sleep().lock().unwrap_or_else(|e| e.into_inner()) = saved.sleep;
+        *hopper_sleep().lock_unpoison() = saved.sleep;
         TICK.store(saved.tick, Ordering::Relaxed);
         TICK_IDX.store(saved.index, Ordering::Relaxed);
         set_test_region(saved.hot, saved.warm);
@@ -27044,21 +26948,19 @@ mod p6c_hopper_parity_tests {
     /// queue slot so `set_block`'s schedule call cannot lose to a leftover.
     fn begin_hopper_world() {
         set_test_region(HashSet::from([(0, 0)]), HashSet::from([(0, 0)]));
-        hopper_queue().lock().unwrap_or_else(|e| e.into_inner()).cancel(HPOS);
+        hopper_queue().lock_unpoison().cancel(HPOS);
     }
 
     fn put(pos: (i32, i32, i32), slot: i16, stack: Stack) {
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .container_items_or_insert(ow_block(pos))
             .insert(slot, stack);
     }
 
     fn stacks_at(pos: (i32, i32, i32)) -> Vec<(i64, u8)> {
         let mut v: Vec<(i64, u8)> = unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .container_items(ow_block(pos))
             .map(|m| m.values().map(|(i, c, _)| (*i, *c)).collect())
             .unwrap_or_default();
@@ -27164,7 +27066,7 @@ mod p6c_hopper_parity_tests {
         let hy = HY;
         let item = name_to_item("raw_iron").unwrap_or(1);
         set_block(0, hy, 0, 9229); // facing east into air, no container above
-        drops().lock().unwrap_or_else(|e| e.into_inner()).push(Drop {
+        drops().lock_unpoison().push(Drop {
             eid: 9001,
             x: 0.5,
             y: hy as f64 + 0.9,
@@ -27180,14 +27082,14 @@ mod p6c_hopper_parity_tests {
         // Vanilla `Hopper.addItem`: the entity's whole stack fits the hopper's
         // five slots, so the entity leaves with nothing — not one item.
         assert_eq!(stacks_at(HPOS), vec![(item, 10)]);
-        assert!(drops().lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+        assert!(drops().lock_unpoison().is_empty());
 
         // A stack that does not fit leaves the remainder on the entity.
         let slot_items = [1u8, 2, 3, 4];
         for (i, c) in slot_items.iter().enumerate() {
             put(HPOS, i as i16, (item, *c, Vec::new()));
         }
-        drops().lock().unwrap_or_else(|e| e.into_inner()).push(Drop {
+        drops().lock_unpoison().push(Drop {
             eid: 9002,
             x: 0.5,
             y: hy as f64 + 0.9,
@@ -27209,7 +27111,7 @@ mod p6c_hopper_parity_tests {
             stacks_at(HPOS),
             vec![(item, 3), (item, 3), (item, 4), (item, 64)]
         );
-        assert!(drops().lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+        assert!(drops().lock_unpoison().is_empty());
         restore_world(saved);
     }
 
@@ -27479,19 +27381,19 @@ mod w2_live_wire_tests {
         fn new() -> Self {
             Self {
                 registry: std::mem::take(
-                    &mut *datapack_registry().lock().unwrap_or_else(|e| e.into_inner()),
+                    &mut *datapack_registry().lock_unpoison(),
                 ),
                 items: std::mem::take(
-                    &mut *item_tags().lock().unwrap_or_else(|e| e.into_inner()),
+                    &mut *item_tags().lock_unpoison(),
                 ),
                 recipes: std::mem::take(
-                    &mut *json_recipes().lock().unwrap_or_else(|e| e.into_inner()),
+                    &mut *json_recipes().lock_unpoison(),
                 ),
                 smelts: std::mem::take(
-                    &mut *json_smelts().lock().unwrap_or_else(|e| e.into_inner()),
+                    &mut *json_smelts().lock_unpoison(),
                 ),
                 entities: std::mem::take(
-                    &mut *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()),
+                    &mut *unified_block_entities().lock_unpoison(),
                 ),
                 vanilla_recipe_sources: VANILLA_RECIPE_SOURCES.swap(false, Ordering::Relaxed),
             }
@@ -27506,29 +27408,29 @@ mod w2_live_wire_tests {
         }
 
         fn registry_mut(&mut self) -> std::sync::MutexGuard<'_, DatapackRegistry> {
-            datapack_registry().lock().unwrap_or_else(|e| e.into_inner())
+            datapack_registry().lock_unpoison()
         }
 
         fn recipes_mut(&mut self) -> std::sync::MutexGuard<'_, Vec<JsonRecipe>> {
-            json_recipes().lock().unwrap_or_else(|e| e.into_inner())
+            json_recipes().lock_unpoison()
         }
 
         fn smelts_mut(&mut self) -> std::sync::MutexGuard<'_, Vec<SmeltRecipe>> {
-            json_smelts().lock().unwrap_or_else(|e| e.into_inner())
+            json_smelts().lock_unpoison()
         }
     }
 
     impl std::ops::Drop for DatapackWorld {
         fn drop(&mut self) {
-            *datapack_registry().lock().unwrap_or_else(|e| e.into_inner()) =
+            *datapack_registry().lock_unpoison() =
                 std::mem::take(&mut self.registry);
-            *item_tags().lock().unwrap_or_else(|e| e.into_inner()) =
+            *item_tags().lock_unpoison() =
                 std::mem::take(&mut self.items);
-            *json_recipes().lock().unwrap_or_else(|e| e.into_inner()) =
+            *json_recipes().lock_unpoison() =
                 std::mem::take(&mut self.recipes);
-            *json_smelts().lock().unwrap_or_else(|e| e.into_inner()) =
+            *json_smelts().lock_unpoison() =
                 std::mem::take(&mut self.smelts);
-            *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()) =
+            *unified_block_entities().lock_unpoison() =
                 std::mem::take(&mut self.entities);
             VANILLA_RECIPE_SOURCES.store(self.vanilla_recipe_sources, Ordering::Relaxed);
         }
@@ -27761,8 +27663,7 @@ mod w2_live_wire_tests {
         let mut book2 = BlockEntityItem::new("minecraft:book", 1);
         assert!(live_shelf.insert_book(2, &mut book2));
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(
                 (DimId::Overworld, x + 2, y, z),
                 BlockEntity::ChiseledBookshelf(live_shelf),
@@ -27891,8 +27792,8 @@ mod qol_death_restore_tests {
     impl DeathDropWorld {
         fn take() -> Self {
             Self {
-                clients: std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner())),
-                drops: std::mem::take(&mut *drops().lock().unwrap_or_else(|e| e.into_inner())),
+                clients: std::mem::take(&mut *clients().lock_unpoison()),
+                drops: std::mem::take(&mut *drops().lock_unpoison()),
                 hints: std::mem::replace(
                     &mut *death_slot_hints(),
                     DeathSlotHintTable {
@@ -27906,8 +27807,8 @@ mod qol_death_restore_tests {
     }
     impl std::ops::Drop for DeathDropWorld {
         fn drop(&mut self) {
-            *clients().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.clients);
-            *drops().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.drops);
+            *clients().lock_unpoison() = std::mem::take(&mut self.clients);
+            *drops().lock_unpoison() = std::mem::take(&mut self.drops);
             *death_slot_hints() =
                 std::mem::replace(
                     &mut self.hints,
@@ -27925,11 +27826,11 @@ mod qol_death_restore_tests {
         let (mut client, _receiver) = client_pair();
         client.name = name.to_owned();
         let client = Arc::new(client);
-        clients().lock().unwrap_or_else(|e| e.into_inner()).push(client.clone());
+        clients().lock_unpoison().push(client.clone());
         client
     }
     fn push_death_drop(eid: i32, item: i64, cnt: u8, owner: &str, slot: i16) {
-        drops().lock().unwrap_or_else(|e| e.into_inner()).push(Drop {
+        drops().lock_unpoison().push(Drop {
             eid,
             x: 0.0,
             y: 70.0,
@@ -28169,21 +28070,20 @@ mod qol_death_restore_tests {
         let client = live_client("alice");
         client
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(36, stack(cobble, 32));
         // The death-path entry point: a real entity plus its slot hint. Age it
         // past the pickup delay the way 30+ live ticks of `drop_tick` would.
         let deid = spawn_death_drop((0.0, 70.0, 0.0), stack(sword, 1), "alice", 36);
         {
-            let mut ds = drops().lock().unwrap_or_else(|e| e.into_inner());
+            let mut ds = drops().lock_unpoison();
             ds.iter_mut().find(|d| d.eid == deid).unwrap().age = 100;
         }
         drop_tick();
-        let inv = client.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let inv = client.inv.lock_unpoison().clone();
         assert_eq!(inv.get(&36), Some(&stack(sword, 1)), "sword did not come home");
         assert_eq!(inv.get(&37), Some(&stack(cobble, 32)), "collider was lost or overwritten");
-        assert!(drops().lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+        assert!(drops().lock_unpoison().is_empty());
         assert!(death_slot_hints().map.is_empty());
     }
 
@@ -28200,10 +28100,10 @@ mod qol_death_restore_tests {
         let client = live_client("alice");
         push_death_drop(7778, netherite, 1, "alice", 8);
         drop_tick();
-        let inv = client.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let inv = client.inv.lock_unpoison().clone();
         assert_eq!(inv.get(&8), Some(&stack(netherite, 1)));
-        assert_eq!(*client.armor_pts.lock().unwrap_or_else(|e| e.into_inner()), armor_pts_of(&inv));
-        assert_eq!(*client.armor_pts.lock().unwrap_or_else(|e| e.into_inner()), 3);
+        assert_eq!(*client.armor_pts.lock_unpoison(), armor_pts_of(&inv));
+        assert_eq!(*client.armor_pts.lock_unpoison(), 3);
     }
 
     /// Live path, disabled: the identical drop with the identical hint takes
@@ -28218,7 +28118,7 @@ mod qol_death_restore_tests {
         push_death_drop(7779, sword, 1, "alice", 20);
         assert!(!death_slot_restore_enabled());
         drop_tick();
-        let inv = client.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let inv = client.inv.lock_unpoison().clone();
         assert_eq!(inv, HashMap::from([(36i16, stack(sword, 1))]), "hint applied while disabled");
     }
 
@@ -28234,7 +28134,7 @@ mod qol_death_restore_tests {
         let client = live_client("bob");
         push_death_drop(7780, sword, 1, "alice", 20);
         drop_tick();
-        let inv = client.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let inv = client.inv.lock_unpoison().clone();
         assert_eq!(inv, HashMap::from([(36i16, stack(sword, 1))]), "foreign pickup used the hint");
         // The hint outlives the pickup attempt: the entity is gone but the
         // table retired it with the drop.
@@ -28359,17 +28259,17 @@ mod bot_hopper_tests {
 
     fn save_world() -> SavedWorld {
         SavedWorld {
-            hoppers: std::mem::take(&mut *hoppers().lock().unwrap_or_else(|e| e.into_inner())),
+            hoppers: std::mem::take(&mut *hoppers().lock_unpoison()),
             unified: std::mem::take(
-                &mut *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()),
+                &mut *unified_block_entities().lock_unpoison(),
             ),
-            drops: std::mem::take(&mut *drops().lock().unwrap_or_else(|e| e.into_inner())),
-            forced: std::mem::take(&mut *forceloaded().lock().unwrap_or_else(|e| e.into_inner())),
-            backoff: std::mem::take(&mut *backoff().lock().unwrap_or_else(|e| e.into_inner())),
+            drops: std::mem::take(&mut *drops().lock_unpoison()),
+            forced: std::mem::take(&mut *forceloaded().lock_unpoison()),
+            backoff: std::mem::take(&mut *backoff().lock_unpoison()),
             marks: std::mem::take(&mut *hopper_marks()),
-            sleep: std::mem::take(&mut *hopper_sleep().lock().unwrap_or_else(|e| e.into_inner())),
+            sleep: std::mem::take(&mut *hopper_sleep().lock_unpoison()),
             cells: std::mem::replace(
-                &mut *drop_cells().lock().unwrap_or_else(|e| e.into_inner()),
+                &mut *drop_cells().lock_unpoison(),
                 DropCells {
                     len: usize::MAX,
                     mark: 0,
@@ -28393,18 +28293,17 @@ mod bot_hopper_tests {
         for pos in &saved.placed {
             set_block(pos.0, pos.1, pos.2, 0);
             hopper_queue()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .cancel(*pos);
         }
-        *hoppers().lock().unwrap_or_else(|e| e.into_inner()) = saved.hoppers;
-        *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()) = saved.unified;
-        *drops().lock().unwrap_or_else(|e| e.into_inner()) = saved.drops;
-        *forceloaded().lock().unwrap_or_else(|e| e.into_inner()) = saved.forced;
-        *backoff().lock().unwrap_or_else(|e| e.into_inner()) = saved.backoff;
+        *hoppers().lock_unpoison() = saved.hoppers;
+        *unified_block_entities().lock_unpoison() = saved.unified;
+        *drops().lock_unpoison() = saved.drops;
+        *forceloaded().lock_unpoison() = saved.forced;
+        *backoff().lock_unpoison() = saved.backoff;
         *hopper_marks() = saved.marks;
-        *hopper_sleep().lock().unwrap_or_else(|e| e.into_inner()) = saved.sleep;
-        *drop_cells().lock().unwrap_or_else(|e| e.into_inner()) = saved.cells;
+        *hopper_sleep().lock_unpoison() = saved.sleep;
+        *drop_cells().lock_unpoison() = saved.cells;
         TICK.store(saved.tick, Ordering::Relaxed);
         TICK_IDX.store(saved.index, Ordering::Relaxed);
         HOPPER_SCAN_RUNS.store(saved.runs, Ordering::Relaxed);
@@ -28426,16 +28325,14 @@ mod bot_hopper_tests {
 
     fn put(pos: (i32, i32, i32), slot: i16, stack: Stack) {
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .container_items_or_insert(ow_block(pos))
             .insert(slot, stack);
     }
 
     fn stacks_at(pos: (i32, i32, i32)) -> Vec<(i64, u8)> {
         let mut v: Vec<(i64, u8)> = unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .container_items(ow_block(pos))
             .map(|m| m.values().map(|(i, c, _)| (*i, *c)).collect())
             .unwrap_or_default();
@@ -28446,8 +28343,8 @@ mod bot_hopper_tests {
     /// Put every test hopper on this tick's due bucket with no backoff, the
     /// cadence vanilla gives a hopper: one activation per game tick.
     fn make_all_due(placed: &[(i32, i32, i32)]) {
-        let mut b = backoff().lock().unwrap_or_else(|e| e.into_inner());
-        let mut q = hopper_queue().lock().unwrap_or_else(|e| e.into_inner());
+        let mut b = backoff().lock_unpoison();
+        let mut q = hopper_queue().lock_unpoison();
         for pos in placed {
             b.remove(&(DimId::Overworld, pos.0, pos.1, pos.2));
             q.requeue(*pos, 1);
@@ -28564,7 +28461,7 @@ mod bot_hopper_tests {
         // Wake on a drop above, same tick: a second idle hopper sucks the item
         // entity out of its suction cell during the very next activation.
         let victim2 = placed[1];
-        drops().lock().unwrap_or_else(|e| e.into_inner()).push(Drop {
+        drops().lock_unpoison().push(Drop {
             eid: 71001,
             x: victim2.0 as f64 + 0.5,
             y: victim2.1 as f64 + 0.9,
@@ -28781,37 +28678,35 @@ mod f2_hopper_furnace_tests {
                 .map(|&(dim, x, y, z)| ((dim, x, y, z), block_at_dim(dim, x, y, z)))
                 .collect();
             let unified = std::mem::take(
-                &mut *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()),
+                &mut *unified_block_entities().lock_unpoison(),
             );
             let furnace_due = std::mem::replace(
                 &mut *furnace_due_queue()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()),
+                    .lock_unpoison(),
                 tick_queue::DueMachineQueue::new(),
             );
             let recipes =
-                std::mem::take(&mut *json_smelts().lock().unwrap_or_else(|e| e.into_inner()));
+                std::mem::take(&mut *json_smelts().lock_unpoison());
             let furnace_seq = FURNACE_TICK_SEQ.swap(0, Ordering::Relaxed);
             let furnace_visits = FURNACE_TICK_VISITS.swap(0, Ordering::Relaxed);
             let content_revision = CONTENT_REVISION.swap(0, Ordering::Relaxed);
             let region = test_region();
             let hoppers =
-                std::mem::take(&mut *hoppers().lock().unwrap_or_else(|e| e.into_inner()));
+                std::mem::take(&mut *hoppers().lock_unpoison());
             let dim_hoppers =
-                std::mem::take(&mut *dim_hoppers().lock().unwrap_or_else(|e| e.into_inner()));
+                std::mem::take(&mut *dim_hoppers().lock_unpoison());
             let hopper_queue = std::mem::replace(
-                &mut *hopper_queue().lock().unwrap_or_else(|e| e.into_inner()),
+                &mut *hopper_queue().lock_unpoison(),
                 tick_queue::TickQueue::new(),
             );
             let dim_hopper_queues = std::mem::take(
                 &mut *dim_hopper_queues()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()),
+                    .lock_unpoison(),
             );
             let backoff =
-                std::mem::take(&mut *backoff().lock().unwrap_or_else(|e| e.into_inner()));
+                std::mem::take(&mut *backoff().lock_unpoison());
             let hopper_sleep =
-                std::mem::take(&mut *hopper_sleep().lock().unwrap_or_else(|e| e.into_inner()));
+                std::mem::take(&mut *hopper_sleep().lock_unpoison());
             let saved = Self {
                 blocks: old_blocks,
                 unified,
@@ -28839,23 +28734,23 @@ mod f2_hopper_furnace_tests {
             for &((dim, x, y, z), state) in &self.blocks {
                 set_block_dim(dim, x, y, z, state);
             }
-            *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()) =
+            *unified_block_entities().lock_unpoison() =
                 std::mem::take(&mut self.unified);
-            *furnace_due_queue().lock().unwrap_or_else(|e| e.into_inner()) =
+            *furnace_due_queue().lock_unpoison() =
                 std::mem::replace(&mut self.furnace_due, tick_queue::DueMachineQueue::new());
-            *json_smelts().lock().unwrap_or_else(|e| e.into_inner()) =
+            *json_smelts().lock_unpoison() =
                 std::mem::take(&mut self.recipes);
-            *hoppers().lock().unwrap_or_else(|e| e.into_inner()) =
+            *hoppers().lock_unpoison() =
                 std::mem::take(&mut self.hoppers);
-            *dim_hoppers().lock().unwrap_or_else(|e| e.into_inner()) =
+            *dim_hoppers().lock_unpoison() =
                 std::mem::take(&mut self.dim_hoppers);
-            *hopper_queue().lock().unwrap_or_else(|e| e.into_inner()) =
+            *hopper_queue().lock_unpoison() =
                 std::mem::replace(&mut self.hopper_queue, tick_queue::TickQueue::new());
-            *dim_hopper_queues().lock().unwrap_or_else(|e| e.into_inner()) =
+            *dim_hopper_queues().lock_unpoison() =
                 std::mem::take(&mut self.dim_hopper_queues);
-            *backoff().lock().unwrap_or_else(|e| e.into_inner()) =
+            *backoff().lock_unpoison() =
                 std::mem::take(&mut self.backoff);
-            *hopper_sleep().lock().unwrap_or_else(|e| e.into_inner()) =
+            *hopper_sleep().lock_unpoison() =
                 std::mem::take(&mut self.hopper_sleep);
             FURNACE_TICK_SEQ.store(self.furnace_seq, Ordering::Relaxed);
             FURNACE_TICK_VISITS.store(self.furnace_visits, Ordering::Relaxed);
@@ -28906,16 +28801,14 @@ mod f2_hopper_furnace_tests {
 
     fn put(dim: DimId, pos: BlockPos, slot: i16, stack: Stack) {
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .container_items_or_insert((dim, pos.0, pos.1, pos.2))
             .insert(slot, stack);
     }
 
     fn items(dim: DimId, pos: BlockPos) -> Vec<(i64, u8)> {
         let mut stacks: Vec<_> = unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .container_items((dim, pos.0, pos.1, pos.2))
             .into_iter()
             .flat_map(|slots| slots.values())
@@ -28954,18 +28847,16 @@ mod f2_hopper_furnace_tests {
         let ingot = name_to_item("iron_ingot").expect("iron ingot item");
         let coal = name_to_item("coal").expect("coal item");
         json_smelts()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push((Ingr::Item(ore), ingot, 1, 0.7));
         CONTENT_REVISION.fetch_add(1, Ordering::Relaxed);
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert_furnace((dim, furnace.0, furnace.1, furnace.2), blank_furnace());
         wake_furnace_at(dim, furnace.0, furnace.1, furnace.2);
         furnace_tick();
         assert_eq!(
-            furnace_due_queue().lock().unwrap_or_else(|e| e.into_inner()).len(),
+            furnace_due_queue().lock_unpoison().len(),
             0,
             "an idle furnace settles into sleep before hopper insertion"
         );
@@ -28980,7 +28871,7 @@ mod f2_hopper_furnace_tests {
         assert!(items(dim, top).is_empty());
         assert!(items(dim, side).is_empty());
         assert_eq!(
-            furnace_due_queue().lock().unwrap_or_else(|e| e.into_inner()).len(),
+            furnace_due_queue().lock_unpoison().len(),
             1,
             "hopper slot changes must wake the sleeping furnace"
         );
@@ -28989,7 +28880,7 @@ mod f2_hopper_furnace_tests {
             furnace_tick();
         }
         assert_eq!(
-            unified_block_entities().lock().unwrap_or_else(|e| e.into_inner())
+            unified_block_entities().lock_unpoison()
                 .furnace((dim, furnace.0, furnace.1, furnace.2)).unwrap().output,
             (ingot, 1, Vec::new()),
             "the slot wake must cook iron ore to an ingot over 200 ticks"
@@ -29020,30 +28911,27 @@ mod f2_hopper_furnace_tests {
         f.input = (ore, 2, Vec::new());
         f.fuel = (coal, 2, Vec::new());
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert_furnace((dim, furnace.0, furnace.1, furnace.2), f);
         put(dim, side, 0, (stone, 1, Vec::new()));
 
         assert!(!hopper_transfer_dim(dim, side, hopper_state(reg, hopper, "east", true)).unwrap().1);
         assert!(!hopper_transfer_dim(dim, bottom, hopper_state(reg, hopper, "down", true)).unwrap().1);
         {
-            let fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let fs = unified_block_entities().lock_unpoison();
             let f = fs.furnace((dim, furnace.0, furnace.1, furnace.2)).unwrap();
             assert_eq!(f.input, (ore, 2, Vec::new()));
             assert_eq!(f.fuel, (coal, 2, Vec::new()));
         }
 
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .furnace_mut((dim, furnace.0, furnace.1, furnace.2)).unwrap().output =
             (ingot, 1, Vec::new());
         assert!(hopper_transfer_dim(dim, bottom, hopper_state(reg, hopper, "down", true)).unwrap().1);
         assert_eq!(items(dim, bottom), vec![(ingot, 1)]);
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .furnace_mut((dim, furnace.0, furnace.1, furnace.2)).unwrap().fuel =
             (bucket, 1, Vec::new());
         assert!(hopper_transfer_dim(dim, bottom, hopper_state(reg, hopper, "down", true)).unwrap().1);
@@ -29076,8 +28964,7 @@ mod f2_hopper_furnace_tests {
         for (dim, state) in [a, b, c].into_iter().zip(station_states) {
             place(dim, furnace, state);
             unified_block_entities()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .insert_furnace((dim, furnace.0, furnace.1, furnace.2), blank_furnace());
         }
         let ore = name_to_item("raw_iron").expect("raw iron item");
@@ -29095,7 +28982,7 @@ mod f2_hopper_furnace_tests {
         assert_eq!(items(a, top), vec![(ore, 1)], "locked hopper retains its item");
         assert_eq!(items(b, top), Vec::<(i64, u8)>::new());
         assert_eq!(items(c, side), Vec::<(i64, u8)>::new());
-        let fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        let fs = unified_block_entities().lock_unpoison();
         assert_eq!(fs.furnace((a, furnace.0, furnace.1, furnace.2)).unwrap().input.1, 0);
         assert_eq!(fs.furnace((b, furnace.0, furnace.1, furnace.2)).unwrap().input, (ore, 1, Vec::new()));
         assert_eq!(fs.furnace((c, furnace.0, furnace.1, furnace.2)).unwrap().fuel, (coal, 1, Vec::new()));
@@ -29117,8 +29004,7 @@ mod f2_hopper_furnace_tests {
         place(dim, furnace, furnace_state);
         assert!(
             unified_block_entities()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .furnace((dim, furnace.0, furnace.1, furnace.2))
                 .is_none(),
             "fresh furnace starts without a unified store entry"
@@ -29129,8 +29015,7 @@ mod f2_hopper_furnace_tests {
         let coal = name_to_item("coal").expect("coal item");
         let cobble = name_to_item("cobblestone").expect("cobblestone item");
         json_smelts()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push((Ingr::Item(raw_iron), ingot, 1, 0.7));
         CONTENT_REVISION.fetch_add(1, Ordering::Relaxed);
 
@@ -29142,8 +29027,7 @@ mod f2_hopper_furnace_tests {
         assert!(!hopper_transfer_dim(dim, side, side_state).unwrap().1);
         assert!(
             unified_block_entities()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .furnace((dim, furnace.0, furnace.1, furnace.2))
                 .is_none(),
             "rejected side push must not create an empty furnace entry"
@@ -29153,7 +29037,7 @@ mod f2_hopper_furnace_tests {
         put(dim, side, 0, (coal, 2, Vec::new()));
         assert!(hopper_transfer_dim(dim, side, side_state).unwrap().1);
         {
-            let fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let fs = unified_block_entities().lock_unpoison();
             let f = fs
                 .furnace((dim, furnace.0, furnace.1, furnace.2))
                 .expect("side hopper fuel push materializes furnace");
@@ -29165,7 +29049,7 @@ mod f2_hopper_furnace_tests {
         assert!(hopper_transfer_dim(dim, top, top_state).unwrap().1);
         furnace_tick();
         {
-            let fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let fs = unified_block_entities().lock_unpoison();
             let f = fs
                 .furnace((dim, furnace.0, furnace.1, furnace.2))
                 .expect("furnace present after top push");
@@ -29201,11 +29085,10 @@ mod xpoll_be_sleep_tests {
     #[cfg(megu_vanilla_data)]
     fn save_be() -> SavedBe {
         furnace_due_queue()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .clear();
         let (furnaces, stands) = {
-            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let mut store = unified_block_entities().lock_unpoison();
             let keys: Vec<DimBlockPos> = store
                 .iter()
                 .filter_map(|(&k, e)| {
@@ -29237,7 +29120,7 @@ mod xpoll_be_sleep_tests {
     #[cfg(megu_vanilla_data)]
     fn restore_be(saved: SavedBe) {
         {
-            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let mut store = unified_block_entities().lock_unpoison();
             store.retain(|_, e| !matches!(e, BlockEntity::Furnace(_) | BlockEntity::BrewingStand(_)));
             for (k, f) in saved.furnaces {
                 store.insert(k, BlockEntity::Furnace(f));
@@ -29373,14 +29256,14 @@ mod xpoll_be_sleep_tests {
         let mut furnace = blank_furnace();
         furnace.input = (item("raw_iron"), 1, Vec::new());
         furnace.fuel = (item("coal"), 1, Vec::new());
-        unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).insert_furnace(key, furnace);
+        unified_block_entities().lock_unpoison().insert_furnace(key, furnace);
         rebuild_furnace_due_queue();
         for _ in 1..server_ticks(6) {
             furnace_tick();
         }
         assert_eq!(furnace_slot_snapshot_dim(DimId::Overworld, (4, 140, 4))[2], Stack::default());
         furnace_tick();
-        let furnaces = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        let furnaces = unified_block_entities().lock_unpoison();
         let f = furnaces.furnace(key).unwrap();
         assert_eq!(f.output, (item("gold_ingot"), 2, Vec::new()));
         assert_eq!(f.xp, 1.75);
@@ -29397,7 +29280,7 @@ mod xpoll_be_sleep_tests {
         }
         assert!(std::env::var_os("MEGU_VANILLA_JAR").is_some());
         reload_datapacks(std::path::Path::new(DATAPACK_DIRECTORY), None, false).unwrap();
-        assert!(packs().lock().unwrap_or_else(|e| e.into_inner()).iter().any(|pack| pack.name == "vanilla_jar"));
+        assert!(packs().lock_unpoison().iter().any(|pack| pack.name == "vanilla_jar"));
         let item = |name| name_to_item(name).unwrap();
         assert_eq!(smelt_out(item("wet_sponge")), Some((item("sponge"), 1)));
         assert_eq!(furnace_recipe_out(FurnaceKind::BlastFurnace, item("ancient_debris")), Some((item("netherite_scrap"), 1)));
@@ -29436,7 +29319,7 @@ mod xpoll_be_sleep_tests {
         set_test_region(warm.clone(), warm);
 
         {
-            let mut fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let mut fs = unified_block_entities().lock_unpoison();
             // 32x32 even grid inside the 64x64 warm range; (62,140,62) is the
             // one grid corner no idle entry can occupy.
             for i in 0..n_idle {
@@ -29463,7 +29346,7 @@ mod xpoll_be_sleep_tests {
             "the settle pass steps every furnace exactly once"
         );
         {
-            let fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let fs = unified_block_entities().lock_unpoison();
             let f = fs.furnace(active_pos).unwrap();
             assert_eq!(f.progress, 1, "the cooker ignites on the settle tick");
             // `litTime--` runs before the fuel is taken, so the ignition tick
@@ -29483,7 +29366,7 @@ mod xpoll_be_sleep_tests {
             "only the active furnace may be visited after the settle pass"
         );
         {
-            let fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let fs = unified_block_entities().lock_unpoison();
             let f = fs.furnace(active_pos).unwrap();
             assert_eq!(f.progress, 51, "the cooker advances one step per tick");
             assert_eq!(f.burn_left, server_ticks(1600) as i32 - 50);
@@ -29491,8 +29374,7 @@ mod xpoll_be_sleep_tests {
         }
         assert_eq!(
             furnace_due_queue()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .len(),
             1,
             "only the cooker still holds a deadline"
@@ -29519,7 +29401,7 @@ mod xpoll_be_sleep_tests {
         let pos = ow_block((4, 140, 4));
 
         {
-            let mut fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let mut fs = unified_block_entities().lock_unpoison();
             fs.insert_furnace(pos, blank_furnace());
         }
         rebuild_furnace_due_queue();
@@ -29528,15 +29410,14 @@ mod xpoll_be_sleep_tests {
         assert_eq!(furnace_visits(), 1);
         assert!(
             furnace_due_queue()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .is_empty(),
             "an inert furnace must not stay scheduled"
         );
 
         // The mutation event: fuel + input land, the writer wakes it.
         {
-            let mut fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let mut fs = unified_block_entities().lock_unpoison();
             let f = fs.furnace_mut(pos).unwrap();
             f.input = (iron, 1, Vec::new());
             f.fuel = (coal, 1, Vec::new());
@@ -29546,7 +29427,7 @@ mod xpoll_be_sleep_tests {
         furnace_tick();
         assert_eq!(furnace_visits() - before, 1, "the wake drains exactly once");
         {
-            let fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let fs = unified_block_entities().lock_unpoison();
             let f = fs.furnace(pos).unwrap();
             assert_eq!(f.progress, 1, "woken furnace cooks on the wake tick");
             assert_eq!(f.burn_left, server_ticks(1600) as i32);
@@ -29558,7 +29439,7 @@ mod xpoll_be_sleep_tests {
             furnace_tick();
         }
         {
-            let fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let fs = unified_block_entities().lock_unpoison();
             let f = fs.furnace(pos).unwrap();
             assert_eq!(
                 f.output,
@@ -29578,7 +29459,7 @@ mod xpoll_be_sleep_tests {
         // write path wakes it itself); the next pass proves it inert and it
         // falls back asleep for good.
         {
-            let mut fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let mut fs = unified_block_entities().lock_unpoison();
             fs.furnace_mut(pos).unwrap().burn_left = 0;
         }
         wake_furnace_at(DimId::Overworld, 4, 140, 4);
@@ -29607,7 +29488,7 @@ mod xpoll_be_sleep_tests {
         let pos = ow_block((4, 140, 4));
 
         {
-            let mut fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let mut fs = unified_block_entities().lock_unpoison();
             let mut active = blank_furnace();
             active.input = (iron, 1, Vec::new());
             active.fuel = (coal, 1, Vec::new());
@@ -29618,8 +29499,7 @@ mod xpoll_be_sleep_tests {
         assert_eq!(furnace_visits(), 1);
         assert_eq!(
             furnace_due_queue()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .len(),
             1,
             "a burning furnace re-arms itself"
@@ -29627,14 +29507,12 @@ mod xpoll_be_sleep_tests {
 
         // The break path removes the entry and cancels its deadline together.
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove_furnace(pos);
         remove_furnace_at(DimId::Overworld, 4, 140, 4);
         assert!(
             furnace_due_queue()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .is_empty(),
             "a broken furnace must not stay scheduled"
         );
@@ -29677,15 +29555,13 @@ mod xpoll_be_sleep_tests {
                 ..Default::default()
             };
             unified_block_entities()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .insert(key_a, BlockEntity::BrewingStand(UnifiedBrewingBe { stand, menu }));
         }
         // Stand B: no fuel, no powder, nothing brewable.
         let key_b: DimBlockPos = (DimId::Overworld, 10, 140, 8);
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(key_b, BlockEntity::BrewingStand(UnifiedBrewingBe::default()));
 
         // Tick 1 proves both stands inert and records their fingerprints;
@@ -29700,7 +29576,7 @@ mod xpoll_be_sleep_tests {
         // Insert nether wart into A: the slot fingerprint changes, so the
         // very next tick wakes the stand and the brew starts like vanilla.
         {
-            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let mut store = unified_block_entities().lock_unpoison();
             store.brewing_stand_mut(key_a).unwrap().menu.slots[3] =
                 (name_to_item("nether_wart").unwrap(), 1, Vec::new());
         }
@@ -29708,7 +29584,7 @@ mod xpoll_be_sleep_tests {
         live_brewing_tick();
         let (steps_a, skips_a) = brewing_counters();
         {
-            let store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let store = unified_block_entities().lock_unpoison();
             let a = &store.brewing_stand(key_a).unwrap().stand;
             assert_eq!(a.brew_time, 400, "the wake tick starts the brew");
             assert_eq!(a.fuel, 19, "one fuel point spent on the same tick");
@@ -29721,7 +29597,7 @@ mod xpoll_be_sleep_tests {
         // same-tick wake burns one powder into 20 fuel.
         live_brewing_tick();
         {
-            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let mut store = unified_block_entities().lock_unpoison();
             store.brewing_stand_mut(key_b).unwrap().menu.slots[4] =
                 (name_to_item("blaze_powder").unwrap(), 1, Vec::new());
         }
@@ -29729,7 +29605,7 @@ mod xpoll_be_sleep_tests {
         live_brewing_tick();
         let (steps_b, skips_c) = brewing_counters();
         {
-            let store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let store = unified_block_entities().lock_unpoison();
             let b = store.brewing_stand(key_b).unwrap();
             assert_eq!(b.stand.fuel, 20, "powder burns to fuel on the wake tick");
             assert_eq!(b.menu.slots[4].1, 0, "one powder consumed");
@@ -30607,11 +30483,10 @@ fn block_entity_lock(key: DimBlockPos) -> Option<LockPredicate> {
 /// does not satisfy the predicate. Returns true when access is allowed.
 fn container_lock_gate(c: &Client, key: DimBlockPos) -> bool {
     let Some(pred) = block_entity_lock(key) else { return true };
-    let held_index = *c.held.lock().unwrap_or_else(|e| e.into_inner());
+    let held_index = *c.held.lock_unpoison();
     let held = c
         .inv
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&(36 + held_index))
         .cloned()
         .unwrap_or_default();
@@ -30816,8 +30691,7 @@ fn try_spawn_egg_use(
     let menu_slot = held_player_menu_slot(held_slot);
     let Some(stack) = me
         .inv
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&menu_slot)
         .cloned()
     else {
@@ -30876,7 +30750,7 @@ fn mob_bucket_stack(mob: &Arc<Mob>) -> Option<Stack> {
             fields.insert(NbtString::text(flag), Tag::Byte(1));
         }
     }
-    let hp = *mob.hp.lock().unwrap_or_else(|e| e.into_inner());
+    let hp = *mob.hp.lock_unpoison();
     fields.insert(NbtString::text("Health"), Tag::Float(hp.to_bits()));
     match entity_spec_by_id(mob.etype).map(|spec| spec.name) {
         Some("minecraft:axolotl") => {
@@ -31779,10 +31653,9 @@ fn vehicle_item_placement(item: i64) -> Option<(&'static str, VehicleKind, bool)
 fn register_live_vehicle_mob(mob: &Arc<Mob>) {
     set_entity_dim(mob.eid, mob.dim);
     if let Some(kind) = live_vehicle_kind_of(mob.etype) {
-        let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let (x, y, z, ..) = *mob.pos.lock_unpoison();
         mounts()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .registry
             .register_vehicle(mob.eid, kind, [x, y, z]);
     }
@@ -31826,7 +31699,7 @@ fn spawn_vehicle_placement(
     item: i64,
 ) -> bool {
     let Some(etype) = name_to_etype(entity) else { return false };
-    let yaw = c.pos.lock().unwrap_or_else(|e| e.into_inner()).3;
+    let yaw = c.pos.lock_unpoison().3;
     if spawn_live_mob_canonical(CanonicalMobSpawn {
         etype,
         dim,
@@ -31858,7 +31731,7 @@ fn use_item_component_on_block(
     let Some(reg) = breg() else { return false };
     let block_name = reg.name_of(state);
     let held = {
-        let inv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
+        let inv = c.inv.lock_unpoison();
         inv.get(&selected).cloned().unwrap_or_default()
     };
     if held.1 == 0 {
@@ -31880,8 +31753,7 @@ fn use_item_component_on_block(
         data.push(1);
         let mut st = held;
         comp_set(&mut st.2, COMP_LODESTONE_TRACKER, data);
-        c.inv.lock()
-            .unwrap_or_else(|e| e.into_inner())
+        c.inv.lock_unpoison()
             .insert(selected, st);
         inventory_slot_resync(c, selected);
         return true;
@@ -32046,8 +31918,8 @@ fn cauldron_item_interact(
         }
     }
     // Creative still transforms the cauldron but keeps the held stack.
-    if *c.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 {
-        let mut inv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
+    if *c.gm.lock_unpoison() != 1 {
+        let mut inv = c.inv.lock_unpoison();
         let cur = inv.get(&selected).cloned().unwrap_or_default();
         if cur.1 > 0 {
             if cur.1 <= 1 {
@@ -32058,7 +31930,7 @@ fn cauldron_item_interact(
                 pickup_into_inventory(&mut inv, selected, false, &mut extra);
                 drop(inv);
                 if extra.1 > 0 {
-                    let (px, py, pz, ..) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
+                    let (px, py, pz, ..) = *c.pos.lock_unpoison();
                     drop_live_stack_dim(key.0, (px, py + 1.3, pz), extra);
                 }
             }
@@ -32080,8 +31952,7 @@ fn crossbow_fire_loaded(me: &Arc<Client>, held_slot: i16) {
     let selected = held_player_menu_slot(held_slot);
     let held = me
         .inv
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&selected)
         .cloned()
         .unwrap_or_default();
@@ -32092,14 +31963,14 @@ fn crossbow_fire_loaded(me: &Arc<Client>, held_slot: i16) {
         return;
     }
     {
-        let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inv = me.inv.lock_unpoison();
         if let Some(st) = inv.get_mut(&selected) {
             st.2.retain(|(ty, _)| *ty != COMP_CHARGED_PROJECTILES);
         }
     }
     inventory_slot_resync(me, selected);
-    let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
-    let (x, y, z, yaw, pitch, _g) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let dim = *me.dim.lock_unpoison();
+    let (x, y, z, yaw, pitch, _g) = *me.pos.lock_unpoison();
     let yr = (yaw as f64).to_radians();
     let pr = (pitch as f64).to_radians();
     let multi = enchant_level(&held.2, 23) > 0;
@@ -32170,7 +32041,7 @@ fn crossbow_fire_loaded(me: &Arc<Client>, held_slot: i16) {
                 0
             };
             let arrow_eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
-            arrows().lock().unwrap_or_else(|e| e.into_inner()).push(Arrow {
+            arrows().lock_unpoison().push(Arrow {
                 eid: arrow_eid,
                 owner: me.eid,
                 x,
@@ -32209,7 +32080,7 @@ fn crossbow_fire_loaded(me: &Arc<Client>, held_slot: i16) {
     if damage_inv_slot(me, selected) {
         let snd = sound_pkt_named_src("entity.item.break", SOUND_SOURCE_PLAYERS, x, y + 1.0, z);
         broadcast_near(
-            *me.dim.lock().unwrap_or_else(|e| e.into_inner()),
+            *me.dim.lock_unpoison(),
             x,
             y + 1.0,
             z,
@@ -32226,7 +32097,7 @@ fn goat_horn_use(me: &Arc<Client>, held_slot: i16) {
     static GOAT_HORN_CD: Registry<i32, Instant> = OnceLock::new();
     let cd = GOAT_HORN_CD.get_or_init(|| Mutex::new(HashMap::new()));
     {
-        let cds = cd.lock().unwrap_or_else(|e| e.into_inner());
+        let cds = cd.lock_unpoison();
         if cds
             .get(&me.eid)
             .is_some_and(|t| t.elapsed() < Duration::from_secs(7))
@@ -32237,27 +32108,25 @@ fn goat_horn_use(me: &Arc<Client>, held_slot: i16) {
     let selected = 36 + held_slot;
     let held = me
         .inv
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&selected)
         .cloned()
         .unwrap_or_default();
     let sound = comp_get(&held.2, COMP_INSTRUMENT)
         .and_then(instrument_sound)
         .unwrap_or_else(|| "minecraft:item.goat_horn.sound.0".to_string());
-    cd.lock()
-        .unwrap_or_else(|e| e.into_inner())
+    cd.lock_unpoison()
         .insert(me.eid, Instant::now());
     {
         let mut cp = Vec::new();
         write_varint(&mut cp, held.0.max(1));
         write_varint(&mut cp, 140);
-        let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x17, cp);
+        let _ = send_packet(&mut me.sock.lock_unpoison(), 0x17, cp);
     }
-    let (x, y, z, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let (x, y, z, ..) = *me.pos.lock_unpoison();
     let snd = sound_pkt_named_src(&sound, SOUND_SOURCE_PLAYERS, x, y + 1.0, z);
     broadcast_near(
-        *me.dim.lock().unwrap_or_else(|e| e.into_inner()),
+        *me.dim.lock_unpoison(),
         x,
         y + 1.0,
         z,
@@ -32274,8 +32143,7 @@ fn knowledge_book_use(me: &Arc<Client>, held_slot: i16) {
     let selected = 36 + held_slot;
     let held = me
         .inv
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&selected)
         .cloned()
         .unwrap_or_default();
@@ -32286,8 +32154,8 @@ fn knowledge_book_use(me: &Arc<Client>, held_slot: i16) {
         // player's persisted `PlayerRecipeBook` and go out as one `0x41` ADD.
         unlock_named_recipes_and_sync(me, &recipes);
     }
-    if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 {
-        let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+    if *me.gm.lock_unpoison() != 1 {
+        let mut inv = me.inv.lock_unpoison();
         if let Some(st) = inv.get_mut(&selected) {
             st.1 = st.1.saturating_sub(1);
             if st.1 == 0 {
@@ -32340,14 +32208,14 @@ fn tick_elytra_firework_boosts(players: &[Arc<Client>]) {
                 continue;
             };
             if boost.left == 0
-                || !*player.fall_fly.lock().unwrap_or_else(|e| e.into_inner())
-                || *player.dim.lock().unwrap_or_else(|e| e.into_inner()) != boost.dim
+                || !*player.fall_fly.lock_unpoison()
+                || *player.dim.lock_unpoison() != boost.dim
             {
                 finished.push(*rocket);
                 continue;
             }
             boost.left -= 1;
-            let (x, y, z, yaw, pitch, ..) = *player.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let (x, y, z, yaw, pitch, ..) = *player.pos.lock_unpoison();
             boost.velocity = elytra_firework_boost_step(boost.velocity, player_look_vector(yaw, pitch));
             let wire = boost.velocity.map(|axis| (axis.clamp(-3.9, 3.9) * 8000.0) as i16);
             let packet = velocity_pkt(boost.owner, wire[0], wire[1], wire[2]);
@@ -32364,7 +32232,7 @@ fn tick_elytra_firework_boosts(players: &[Arc<Client>]) {
     for (player, owner, velocity, packet) in sends {
         ac_expect_motion(owner, velocity);
         let _ = send_packet(
-            &mut player.sock.lock().unwrap_or_else(|e| e.into_inner()),
+            &mut player.sock.lock_unpoison(),
             0x5a,
             packet,
         );
@@ -32393,8 +32261,7 @@ fn tick_elytra_firework_boosts(players: &[Arc<Client>]) {
 fn firework_rocket_use(me: &Arc<Client>, selected: i16) {
     let held = me
         .inv
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&selected)
         .cloned()
         .unwrap_or_default();
@@ -32404,10 +32271,10 @@ fn firework_rocket_use(me: &Arc<Client>, selected: i16) {
     let (flight, explosions) = comp_get(&held.2, COMP_FIREWORKS)
         .and_then(decode_fireworks)
         .unwrap_or((3, 0));
-    let (x, y, z, yaw, pitch, _g) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let (x, y, z, yaw, pitch, _g) = *me.pos.lock_unpoison();
     let yr = (yaw as f64).to_radians();
     let pr = (pitch as f64).to_radians();
-    let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+    let dim = *me.dim.lock_unpoison();
     let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
     let ttl = server_ticks(firework_lifetime_game_ticks(
         flight.max(1),
@@ -32461,7 +32328,7 @@ fn firework_rocket_use(me: &Arc<Client>, selected: i16) {
         0,
         -1,
     );
-    if *me.fall_fly.lock().unwrap_or_else(|e| e.into_inner()) {
+    if *me.fall_fly.lock_unpoison() {
         let mut boosts = elytra_firework_boosts();
         boosts.retain(|_, boost| boost.left > 0);
         if boosts.len() < MAX_ELYTRA_FIREWORK_BOOSTS || boosts.contains_key(&eid) {
@@ -32477,8 +32344,8 @@ fn firework_rocket_use(me: &Arc<Client>, selected: i16) {
             );
         }
     }
-    if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 {
-        let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+    if *me.gm.lock_unpoison() != 1 {
+        let mut inv = me.inv.lock_unpoison();
         if let Some(st) = inv.get_mut(&selected) {
             st.1 = st.1.saturating_sub(1);
             if st.1 == 0 {
@@ -32504,8 +32371,7 @@ fn firework_rocket_use_on(
 ) {
     let held = me
         .inv
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&selected)
         .cloned()
         .unwrap_or_default();
@@ -32576,8 +32442,8 @@ fn firework_rocket_use_on(
         0,
         -1,
     );
-    if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 {
-        let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+    if *me.gm.lock_unpoison() != 1 {
+        let mut inv = me.inv.lock_unpoison();
         if let Some(st) = inv.get_mut(&selected) {
             st.1 = st.1.saturating_sub(1);
             if st.1 == 0 {
@@ -33452,12 +33318,12 @@ mod mega_scale_xp_tests {
     impl MegaXpWorld {
         fn take() -> Self {
             Self {
-                clients: std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner())),
-                drops: std::mem::take(&mut *drops().lock().unwrap_or_else(|e| e.into_inner())),
+                clients: std::mem::take(&mut *clients().lock_unpoison()),
+                drops: std::mem::take(&mut *drops().lock_unpoison()),
                 drop_pending: std::mem::take(
-                    &mut *drop_pending().lock().unwrap_or_else(|e| e.into_inner()),
+                    &mut *drop_pending().lock_unpoison(),
                 ),
-                xps: std::mem::take(&mut *xps().lock().unwrap_or_else(|e| e.into_inner())),
+                xps: std::mem::take(&mut *xps().lock_unpoison()),
                 xp_model: std::mem::take(
                     &mut *xp_orb_model(),
                 ),
@@ -33474,11 +33340,11 @@ mod mega_scale_xp_tests {
 
     impl std::ops::Drop for MegaXpWorld {
         fn drop(&mut self) {
-            *clients().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.clients);
-            *drops().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.drops);
-            *drop_pending().lock().unwrap_or_else(|e| e.into_inner()) =
+            *clients().lock_unpoison() = std::mem::take(&mut self.clients);
+            *drops().lock_unpoison() = std::mem::take(&mut self.drops);
+            *drop_pending().lock_unpoison() =
                 std::mem::take(&mut self.drop_pending);
-            *xps().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.xps);
+            *xps().lock_unpoison() = std::mem::take(&mut self.xps);
             *xp_orb_model() =
                 std::mem::take(&mut self.xp_model);
             *take_xp_delays() =
@@ -33512,7 +33378,7 @@ mod mega_scale_xp_tests {
         }
         drop_tick();
         {
-            let xs = xps().lock().unwrap_or_else(|e| e.into_inner());
+            let xs = xps().lock_unpoison();
             let total: u64 = xs.iter().map(|x| u64::from(x.val as u16)).sum();
             assert_eq!(total, total_expected, "merging must conserve every XP point");
             assert!(
@@ -33528,7 +33394,7 @@ mod mega_scale_xp_tests {
         // A live client on the cluster collects the merged batch next tick.
         let (mut client, _rx) = client_pair();
         client.eid = 777_001;
-        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) = (at.0, at.1, at.2, 0.0, 0.0, true);
+        *client.pos.lock_unpoison() = (at.0, at.1, at.2, 0.0, 0.0, true);
         let client = Arc::new(client);
         player_mechanism_sessions()
             .insert(
@@ -33544,8 +33410,7 @@ mod mega_scale_xp_tests {
                 },
             );
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(client.clone());
         // A take spends one unit of one orb and arms a two-tick delay, so the
         // batch drains at one unit per window instead of in a single pass: the
@@ -33553,11 +33418,11 @@ mod mega_scale_xp_tests {
         // on that count and the loop also proves the pool drains rather than
         // stalling on a take that never lands.
         let mut ticks = 0;
-        while !xps().lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        while !xps().lock_unpoison().is_empty() {
             assert!(
                 ticks < 4200,
                 "every orb inside pickup reach must be collected, {} left",
-                xps().lock().unwrap_or_else(|e| e.into_inner()).len()
+                xps().lock_unpoison().len()
             );
             drop_tick();
             ticks += 1;
@@ -33567,7 +33432,7 @@ mod mega_scale_xp_tests {
             "one take per two ticks, so the batch cannot land in a single pass"
         );
         assert_eq!(
-            *client.xp.lock().unwrap_or_else(|e| e.into_inner()),
+            *client.xp.lock_unpoison(),
             total_expected as i64,
             "the player must receive the exact conserved XP total"
         );
@@ -33587,11 +33452,11 @@ mod mega_scale_xp_tests {
     ) -> Arc<Client> {
         let (mut client, _rx) = client_pair();
         client.eid = eid;
-        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+        *client.pos.lock_unpoison() =
             (pos.0, pos.1, pos.2, 0.0, 0.0, true);
-        *client.gm.lock().unwrap_or_else(|e| e.into_inner()) = gm;
-        *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = hp;
-        *client.dim.lock().unwrap_or_else(|e| e.into_inner()) = dim;
+        *client.gm.lock_unpoison() = gm;
+        *client.hp.lock_unpoison() = hp;
+        *client.dim.lock_unpoison() = dim;
         let client = Arc::new(client);
         player_mechanism_sessions()
             .insert(
@@ -33607,8 +33472,7 @@ mod mega_scale_xp_tests {
                 },
             );
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(client.clone());
         client
     }
@@ -33625,23 +33489,23 @@ mod mega_scale_xp_tests {
         xp_spawn(at.0 - 1.0, at.1, at.2, 3);
         drop_tick();
         assert_eq!(
-            xps().lock().unwrap_or_else(|e| e.into_inner()).len(),
+            xps().lock_unpoison().len(),
             1,
             "one touch per tick, not the whole pile"
         );
-        assert_eq!(*client.xp.lock().unwrap_or_else(|e| e.into_inner()), 3);
+        assert_eq!(*client.xp.lock_unpoison(), 3);
         drop_tick();
         assert_eq!(
-            xps().lock().unwrap_or_else(|e| e.into_inner()).len(),
+            xps().lock_unpoison().len(),
             1,
             "takeXpDelay still holds the second orb one tick later"
         );
         drop_tick();
         assert!(
-            xps().lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+            xps().lock_unpoison().is_empty(),
             "two ticks after the first take the second orb is admitted"
         );
-        assert_eq!(*client.xp.lock().unwrap_or_else(|e| e.into_inner()), 6);
+        assert_eq!(*client.xp.lock_unpoison(), 6);
     }
 
     /// The three ways the orb-major scan handed a player an orb they cannot touch
@@ -33665,13 +33529,13 @@ mod mega_scale_xp_tests {
             drop_tick();
         }
         assert_eq!(
-            xps().lock().unwrap_or_else(|e| e.into_inner()).len(),
+            xps().lock_unpoison().len(),
             1,
             "an orb only a refused player can reach must survive"
         );
         for client in &refused {
             assert_eq!(
-                *client.xp.lock().unwrap_or_else(|e| e.into_inner()),
+                *client.xp.lock_unpoison(),
                 0,
                 "player {} must not collect XP it cannot touch in vanilla",
                 client.eid
@@ -33681,10 +33545,10 @@ mod mega_scale_xp_tests {
         let live = xp_client(880_004, at, 0, 20.0, DimId::Overworld, 0);
         drop_tick();
         assert!(
-            xps().lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+            xps().lock_unpoison().is_empty(),
             "the live player in the orb's dimension must take it"
         );
-        assert_eq!(*live.xp.lock().unwrap_or_else(|e| e.into_inner()), 7);
+        assert_eq!(*live.xp.lock_unpoison(), 7);
     }
 
     /// `repairPlayerItems` charges the repaired durability's integer half, not a
@@ -33701,18 +33565,17 @@ mod mega_scale_xp_tests {
         comp_set_varint(&mut comps, COMP_DAMAGE, 7);
         client
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(36, (name_to_item("diamond_pickaxe").unwrap(), 1, comps));
         // One orb worth exactly the seven points the take spends.
         xp_spawn(at.0, at.1, at.2, 7);
-        assert_eq!(xps().lock().unwrap_or_else(|e| e.into_inner())[0].val, 7);
+        assert_eq!(xps().lock_unpoison()[0].val, 7);
         drop_tick();
         assert!(
-            xps().lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+            xps().lock_unpoison().is_empty(),
             "the whole take was either repaired or granted"
         );
-        let inv = client.inv.lock().unwrap_or_else(|e| e.into_inner());
+        let inv = client.inv.lock_unpoison();
         let (_, _, repaired) = inv.get(&36).expect("the item stays in its slot");
         assert_eq!(
             comp_varint(repaired, COMP_DAMAGE).unwrap_or(0),
@@ -33721,7 +33584,7 @@ mod mega_scale_xp_tests {
         );
         drop(inv);
         assert_eq!(
-            *client.xp.lock().unwrap_or_else(|e| e.into_inner()),
+            *client.xp.lock_unpoison(),
             4,
             "seven points less the three the repair charged"
         );
@@ -33740,12 +33603,12 @@ mod mega_scale_xp_tests {
         xp_spawn(at.0, at.1, at.2, 7);
         drop_tick();
         assert_eq!(
-            xps().lock().unwrap_or_else(|e| e.into_inner()).len(),
+            xps().lock_unpoison().len(),
             1,
             "a refused grant must leave the orb where it was"
         );
         assert_eq!(
-            *client.xp.lock().unwrap_or_else(|e| e.into_inner()),
+            *client.xp.lock_unpoison(),
             0,
             "the refused grant must not move the stored total"
         );
@@ -33847,7 +33710,7 @@ mod s5_multidim_tests {
         let pos = (8_700_001, 64, -8_700_001);
         let stack: Stack = (803, 7, Vec::new());
         {
-            let mut all = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let mut all = unified_block_entities().lock_unpoison();
             all.insert_container_items(
                 (DimId::Nether, pos.0, pos.1, pos.2),
                 HashMap::from([(0i16, stack.clone())]),
@@ -33855,7 +33718,7 @@ mod s5_multidim_tests {
             all.insert_container_items(ow_block(pos), HashMap::from([(1i16, stack.clone())]));
         }
         {
-            let all = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let all = unified_block_entities().lock_unpoison();
             let nether = all.container_items((DimId::Nether, pos.0, pos.1, pos.2)).unwrap();
             assert_eq!(nether.get(&0).map(|s| s.1), Some(7));
             assert!(nether.get(&1).is_none(), "the Overworld slot leaked into the Nether key");
@@ -33867,7 +33730,7 @@ mod s5_multidim_tests {
                 "a dimension with no container must not read the Overworld's"
             );
         }
-        let mut all = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = unified_block_entities().lock_unpoison();
         all.remove_container_items((DimId::Nether, pos.0, pos.1, pos.2));
         all.remove_container_items(ow_block(pos));
     }
@@ -33905,14 +33768,14 @@ mod s5_multidim_tests {
         let mut cells = OverlayCells::new();
         cells.set(DimId::Nether, dst.0, dst.1, dst.2, 2954); // chest fallback range
         {
-            let mut all = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let mut all = unified_block_entities().lock_unpoison();
             all.insert_container_items(
                 (DimId::Nether, hx, hy, hz),
                 HashMap::from([(0i16, (803i64, 5u8, Vec::new()) as Stack)]),
             );
         }
         assert!(hopper_push_dim(DimId::Nether, hx, hy, hz, dst));
-        let mut all = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = unified_block_entities().lock_unpoison();
         let own = all.container_items((DimId::Nether, hx, hy, hz)).unwrap();
         assert_eq!(own.get(&0).map(|s| s.1), Some(4), "one item per activation");
         let into = all.container_items((DimId::Nether, dst.0, dst.1, dst.2)).unwrap();
@@ -33958,16 +33821,16 @@ mod s5_multidim_tests {
         );
         assert!(hopper_suck_in_dim(DimId::Nether, hx, hy, hz));
         {
-            let all = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let all = unified_block_entities().lock_unpoison();
             let own = all.container_items((DimId::Nether, hx, hy, hz)).unwrap();
             assert_eq!(own.get(&0).map(|s| s.1), Some(3));
             assert!(all.container_items(ow_block((hx, hy, hz))).is_none());
         }
-        assert!(drops().lock().unwrap_or_else(|e| e.into_inner()).iter().all(|d| d.eid != eid));
-        let mut all = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        assert!(drops().lock_unpoison().iter().all(|d| d.eid != eid));
+        let mut all = unified_block_entities().lock_unpoison();
         all.remove_container_items((DimId::Nether, hx, hy, hz));
-        drop_dims().lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);
-        drop_pending().lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);
+        drop_dims().lock_unpoison().remove(&eid);
+        drop_pending().lock_unpoison().remove(&eid);
     }
 
     /// A Nether container change leaves the Overworld sleep-probe fingerprint
@@ -33979,7 +33842,7 @@ mod s5_multidim_tests {
         let dst = (hx + 1, hy, hz);
         let e1 = hopper_probe_epoch_in_dim(DimId::Overworld, hx, hy, hz, dst);
         {
-            let mut all = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let mut all = unified_block_entities().lock_unpoison();
             all.insert_container_items(
                 (DimId::Nether, hx, hy, hz),
                 HashMap::from([(0i16, (803i64, 5u8, Vec::new()) as Stack)]),
@@ -33988,7 +33851,7 @@ mod s5_multidim_tests {
         let e2 = hopper_probe_epoch_in_dim(DimId::Overworld, hx, hy, hz, dst);
         assert_eq!(e1, e2, "a Nether write must not move the Overworld probe");
         {
-            let mut all = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let mut all = unified_block_entities().lock_unpoison();
             all.insert_container_items(
                 ow_block((hx, hy, hz)),
                 HashMap::from([(0i16, (803i64, 5u8, Vec::new()) as Stack)]),
@@ -33996,7 +33859,7 @@ mod s5_multidim_tests {
         }
         let e3 = hopper_probe_epoch_in_dim(DimId::Overworld, hx, hy, hz, dst);
         assert_ne!(e2, e3, "an Overworld write must move the Overworld probe");
-        let mut all = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = unified_block_entities().lock_unpoison();
         all.remove_container_items((DimId::Nether, hx, hy, hz));
         all.remove_container_items(ow_block((hx, hy, hz)));
     }
@@ -34047,7 +33910,7 @@ mod s5_multidim_tests {
         let mut cells = OverlayCells::new();
         cells.set(DimId::Overworld, pos.0, pos.1, pos.2, 2954); // chest fallback range
         let (client, mut rx) = crate::effect_tests::client_pair();
-        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) = (
+        *client.pos.lock_unpoison() = (
             pos.0 as f64 + 0.5,
             pos.1 as f64 + 1.0,
             pos.2 as f64 + 0.5,
@@ -34057,9 +33920,9 @@ mod s5_multidim_tests {
         );
         let c = Arc::new(client);
         let win = (ContainerKey::ow(pos), None);
-        *c.open_chest.lock().unwrap_or_else(|e| e.into_inner()) = Some(win);
+        *c.open_chest.lock_unpoison() = Some(win);
         {
-            let mut all = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let mut all = unified_block_entities().lock_unpoison();
             all.insert_container_items(
                 ow_block(pos),
                 HashMap::from([(0i16, (803i64, 3u8, Vec::new()) as Stack)]),
@@ -34071,7 +33934,7 @@ mod s5_multidim_tests {
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].0, 0x15);
         {
-            let sync = c.chest_sync.lock().unwrap_or_else(|e| e.into_inner());
+            let sync = c.chest_sync.lock_unpoison();
             let sync = sync.as_ref().unwrap();
             assert_eq!(sync.last_slots[0], (803, 3, Vec::new()));
             assert_eq!(sync.last_slots.len(), 27);
@@ -34081,7 +33944,7 @@ mod s5_multidim_tests {
         assert!(read_frames(&mut rx).is_empty(), "an unchanged window must send nothing");
         // One slot changed: exactly one frame.
         {
-            let mut all = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let mut all = unified_block_entities().lock_unpoison();
             all.container_items_mut(ow_block(pos))
                 .unwrap()
                 .insert(5i16, (804i64, 2u8, Vec::new()));
@@ -34092,7 +33955,7 @@ mod s5_multidim_tests {
         assert_eq!(changed[0].0, 0x15);
         // Slot removed: one frame carrying the empty slot.
         {
-            let mut all = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let mut all = unified_block_entities().lock_unpoison();
             all.container_items_mut(ow_block(pos)).unwrap().remove(&0i16);
         }
         chest_viewer_tick_on(std::slice::from_ref(&c));
@@ -34102,8 +33965,8 @@ mod s5_multidim_tests {
         // Idle again.
         chest_viewer_tick_on(std::slice::from_ref(&c));
         assert!(read_frames(&mut rx).is_empty());
-        *c.open_chest.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        let mut all = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        *c.open_chest.lock_unpoison() = None;
+        let mut all = unified_block_entities().lock_unpoison();
         all.remove_container_items(ow_block(pos));
     }
 }
@@ -34120,16 +33983,14 @@ mod xmod1_hopper_cap_tests {
 
     fn hopper_put(dim: DimId, pos: BlockPos, slot: i16, stack: Stack) {
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .container_items_or_insert((dim, pos.0, pos.1, pos.2))
             .insert(slot, stack);
     }
 
     fn hopper_stacks(dim: DimId, pos: BlockPos) -> Vec<(i16, Stack)> {
         let mut stacks: Vec<_> = unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .container_items((dim, pos.0, pos.1, pos.2))
             .into_iter()
             .flat_map(|slots| slots.iter())
@@ -34142,8 +34003,7 @@ mod xmod1_hopper_cap_tests {
 
     fn hopper_clear(dim: DimId, pos: BlockPos) {
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove_container_items((dim, pos.0, pos.1, pos.2));
     }
 
@@ -34191,8 +34051,7 @@ mod xmod1_hopper_cap_tests {
             let now = TICK_IDX.load(Ordering::Relaxed);
             assert_eq!(
                 backoff()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .get(&(dim, hpos.0, hpos.1, hpos.2))
                     .copied(),
                 Some((now + server_ticks(HOPPER_TRANSFER_COOLDOWN as u64), 0)),
@@ -34207,8 +34066,7 @@ mod xmod1_hopper_cap_tests {
             assert!(sched_ready_dim(dim, hpos.0, hpos.1, hpos.2));
 
             backoff()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .remove(&(dim, hpos.0, hpos.1, hpos.2));
             live_cap_unregister(dim, dst.0, dst.1, dst.2);
             hopper_clear(dim, hpos);
@@ -34555,9 +34413,9 @@ mod audit1_s3_tests {
     }
 
     fn remove_test_drop(eid: i32) {
-        drops().lock().unwrap_or_else(|e| e.into_inner()).retain(|drop| drop.eid != eid);
-        drop_dims().lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);
-        drop_pending().lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);
+        drops().lock_unpoison().retain(|drop| drop.eid != eid);
+        drop_dims().lock_unpoison().remove(&eid);
+        drop_pending().lock_unpoison().remove(&eid);
     }
 
     #[test]
@@ -34818,17 +34676,17 @@ mod audit1_s3_tests {
         let _guard = world_guard();
         let (client, _rx) = client_pair();
         let (x, y, z) = (8_900_101.5, 70.0, -8_900_101.5);
-        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) = (x, y, z, 0.0, 0.0, false);
-        *client.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Nether;
+        *client.pos.lock_unpoison() = (x, y, z, 0.0, 0.0, false);
+        *client.dim.lock_unpoison() = DimId::Nether;
         {
-            let mut inv = client.inv.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inv = client.inv.lock_unpoison();
             for slot in 9..=44 {
                 inv.insert(slot, (name_to_item("stone").unwrap(), 64, Vec::new()));
             }
         }
         let diamond = name_to_item("diamond").unwrap();
         return_live_inputs(&client, [(diamond, 1, Vec::new())]);
-        let dropped = drops().lock().unwrap_or_else(|e| e.into_inner()).iter().find(|drop| {
+        let dropped = drops().lock_unpoison().iter().find(|drop| {
             drop.item == diamond && (drop.x - x).abs() < 0.01 && (drop.z - z).abs() < 0.01
         }).cloned().expect("a full inventory leaves a workstation overflow drop");
         assert_eq!(drop_dim_of(dropped.eid), DimId::Nether);
@@ -34838,7 +34696,7 @@ mod audit1_s3_tests {
             let bx = if dim == DimId::Nether { 8_900_103 } else { 8_900_105 };
             eject_brewing_glass_bottle((dim, bx, 70, -bx));
             let bottle = name_to_item("glass_bottle").unwrap();
-            let dropped = drops().lock().unwrap_or_else(|e| e.into_inner()).iter().find(|drop| {
+            let dropped = drops().lock_unpoison().iter().find(|drop| {
                 drop.item == bottle && (drop.x - (bx as f64 + 0.5)).abs() < 0.01
             }).cloned().expect("brewing ejects the dragon-breath bottle remainder");
             assert_eq!(drop_dim_of(dropped.eid), dim);
@@ -35044,18 +34902,17 @@ mod surv2_trials_furnaces_potions_tests {
         }
 
         let key = (DimId::Nether, 9_310_000, 70, -9_310_000);
-        let prev_xps = std::mem::take(&mut *xps().lock().unwrap_or_else(|e| e.into_inner()));
+        let prev_xps = std::mem::take(&mut *xps().lock_unpoison());
         let mut f = Furnace::empty();
         f.xp = 3.0;
         let mut xp_used = vec![(1, 3, 1.0)];
         furnace_xp_pop(key.0, &mut f, &mut xp_used, key.1 as f64, key.2 as f64, key.3 as f64);
         let spawned_eids: Vec<i32> = xps()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .map(|orb| orb.eid)
             .collect();
-        *xps().lock().unwrap_or_else(|e| e.into_inner()) = prev_xps;
+        *xps().lock_unpoison() = prev_xps;
         assert!(!spawned_eids.is_empty(), "popping furnace XP spawns at least one orb");
         for eid in spawned_eids {
             assert_eq!(
@@ -35108,9 +34965,9 @@ mod surv2_trials_furnaces_potions_tests {
         let client = Arc::new(client);
         let bad = live_effect_id("bad_omen").unwrap();
         let trial = live_effect_id("trial_omen").unwrap();
-        client.effs.lock().unwrap_or_else(|e| e.into_inner()).push(Eff { id: bad, amp: 1, left: 100 });
+        client.effs.lock_unpoison().push(Eff { id: bad, amp: 1, left: 100 });
         assert!(trial_spawner_convert_omen(&client));
-        let effs = client.effs.lock().unwrap_or_else(|e| e.into_inner());
+        let effs = client.effs.lock_unpoison();
         assert!(!effs.iter().any(|eff| eff.id == bad));
         let converted = effs.iter().find(|eff| eff.id == trial).expect("bad omen converts to trial omen");
         assert_eq!(converted.amp, 1);
@@ -35127,15 +34984,15 @@ mod surv2_trials_furnaces_potions_tests {
         let (client, _rx) = client_pair();
         let client = Arc::new(client);
         let bread = name_to_item("bread").unwrap();
-        client.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(9, (bread, 1, Vec::new()));
-        *client.food.lock().unwrap_or_else(|e| e.into_inner()) = 10;
+        client.inv.lock_unpoison().insert(9, (bread, 1, Vec::new()));
+        *client.food.lock_unpoison() = 10;
         air_use_item(&client, 0, 0, Some(0), true);
         assert_eq!(
-            client.inv.lock().unwrap_or_else(|e| e.into_inner()).get(&9).map(|stack| stack.1),
+            client.inv.lock_unpoison().get(&9).map(|stack| stack.1),
             Some(1),
             "empty mainhand must not consume inventory food"
         );
-        assert_eq!(*client.food.lock().unwrap_or_else(|e| e.into_inner()), 10);
+        assert_eq!(*client.food.lock_unpoison(), 10);
 
         // The drink/splash/lingering uses below need the pinned potion registry
         // (a holder id has no meaning without it), so a checkout that carries no
@@ -35148,7 +35005,7 @@ mod surv2_trials_furnaces_potions_tests {
             .iter()
             .position(|&(_, kind)| kind == PotionKind::Swiftness)
             .unwrap();
-        client.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        client.inv.lock_unpoison().insert(
             45,
             (
                 potion_item,
@@ -35163,19 +35020,17 @@ mod surv2_trials_furnaces_potions_tests {
         let speed = live_effect_id("speed").unwrap();
         assert!(client
             .effs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .any(|eff| eff.id == speed));
         assert!(client
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .values()
             .any(|stack| stack.0 == name_to_item("glass_bottle").unwrap()));
 
         let splash_item = name_to_item("splash_potion").unwrap();
-        client.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        client.inv.lock_unpoison().insert(
             45,
             (
                 splash_item,
@@ -35193,10 +35048,10 @@ mod surv2_trials_furnaces_potions_tests {
             before + 1,
             "splash potion use dispatches a tracked projectile"
         );
-        assert!(!client.inv.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&45));
+        assert!(!client.inv.lock_unpoison().contains_key(&45));
 
         let lingering_item = name_to_item("lingering_potion").unwrap();
-        client.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        client.inv.lock_unpoison().insert(
             45,
             (
                 lingering_item,
@@ -35211,45 +35066,44 @@ mod surv2_trials_furnaces_potions_tests {
         assert!(live_potion_projectiles()
             .iter()
             .any(|projectile| projectile.owner == client.eid && projectile.lingering));
-        assert!(!client.inv.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&45));
+        assert!(!client.inv.lock_unpoison().contains_key(&45));
 
-        client.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        client.inv.lock_unpoison().insert(
             36,
             (name_to_item("iron_sword").unwrap(), 1, Vec::new()),
         );
-        client.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        client.inv.lock_unpoison().insert(
             45,
             (name_to_item("shield").unwrap(), 1, Vec::new()),
         );
         air_use_item(&client, 0, 0, Some(1), false);
-        assert!(*client.blocking.lock().unwrap_or_else(|e| e.into_inner()));
-        *client.blocking.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        assert!(*client.blocking.lock_unpoison());
+        *client.blocking.lock_unpoison() = false;
 
         // Milk clears the Raid Omen effect, so its last tick never runs and
         // `Raids.createOrExtendRaid` cannot fire.
         let raid_omen = live_effect_id("raid_omen").unwrap();
-        client.effs.lock().unwrap_or_else(|e| e.into_inner()).push(Eff {
+        client.effs.lock_unpoison().push(Eff {
             id: raid_omen,
             amp: 0,
             left: server_ticks(u64::from(RAID_OMEN_TICKS)) as i32,
         });
-        client.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        client.inv.lock_unpoison().insert(
             45,
             (name_to_item("milk_bucket").unwrap(), 1, Vec::new()),
         );
         air_use_item(&client, 0, 0, Some(1), true);
         assert!(!client
             .effs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .any(|eff| eff.id == raid_omen));
 
         let rocket = name_to_item("firework_rocket").unwrap();
-        client.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(45, (rocket, 1, Vec::new()));
-        *client.fall_fly.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        client.inv.lock_unpoison().insert(45, (rocket, 1, Vec::new()));
+        *client.fall_fly.lock_unpoison() = true;
         firework_rocket_use(&client, 45);
-        assert!(!client.inv.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&45));
+        assert!(!client.inv.lock_unpoison().contains_key(&45));
         assert!(elytra_firework_boosts()
             .values()
             .any(|boost| boost.owner == client.eid));
@@ -35261,11 +35115,11 @@ mod surv2_trials_furnaces_potions_tests {
             .retain(|_, boost| boost.owner != client.eid);
         fireworks()
             .retain(|firework| firework.owner != client.eid);
-        *client.fall_fly.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        *client.fall_fly.lock_unpoison() = false;
 
         let minecart = name_to_item("minecart").unwrap();
-        client.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(36, (minecart, 1, Vec::new()));
-        let mob_before = mobs().lock().unwrap_or_else(|e| e.into_inner()).len();
+        client.inv.lock_unpoison().insert(36, (minecart, 1, Vec::new()));
+        let mob_before = mobs().lock_unpoison().len();
         assert!(spawn_vehicle_placement(
             &client,
             DimId::Nether,
@@ -35275,13 +35129,13 @@ mod surv2_trials_furnaces_potions_tests {
             36,
             minecart,
         ));
-        assert_eq!(mobs().lock().unwrap_or_else(|e| e.into_inner()).len(), mob_before + 1);
-        assert!(!client.inv.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&36));
+        assert_eq!(mobs().lock_unpoison().len(), mob_before + 1);
+        assert!(!client.inv.lock_unpoison().contains_key(&36));
         if let Some(reg) = breg() {
             let water = reg.state_of("minecraft:water", None);
             let boat = name_to_item("oak_boat").unwrap();
-            client.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(36, (boat, 1, Vec::new()));
-            let before_boats = mobs().lock().unwrap_or_else(|e| e.into_inner()).len();
+            client.inv.lock_unpoison().insert(36, (boat, 1, Vec::new()));
+            let before_boats = mobs().lock_unpoison().len();
             assert!(place_vehicle_item(
                 &client,
                 (DimId::Nether, 20, 70, 20),
@@ -35289,11 +35143,11 @@ mod surv2_trials_furnaces_potions_tests {
                 36,
                 &(boat, 1, Vec::new()),
             ));
-            assert_eq!(mobs().lock().unwrap_or_else(|e| e.into_inner()).len(), before_boats + 1);
-            assert!(!client.inv.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&36));
+            assert_eq!(mobs().lock_unpoison().len(), before_boats + 1);
+            assert!(!client.inv.lock_unpoison().contains_key(&36));
 
             let rail = reg.state_of("minecraft:rail", None);
-            client.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(36, (minecart, 1, Vec::new()));
+            client.inv.lock_unpoison().insert(36, (minecart, 1, Vec::new()));
             assert!(place_vehicle_item(
                 &client,
                 (DimId::Nether, 10, 70, 10),
@@ -35499,20 +35353,19 @@ mod jukebox_song_table_and_potion_anvil_wiring_tests {
             );
             live_potion_contents(&stack).expect("the component decodes")
         };
-        let hp = || *client.hp.lock().unwrap_or_else(|e| e.into_inner());
+        let hp = || *client.hp.lock_unpoison();
         // Instant damage goes through `hurt`, so each application must clear
         // the invulnerability window the previous one opened — the same
         // `invulnerableTime`/`lastHurt` pair vanilla ticks down.
         let fresh_window = || {
             *client
                 .invulnerable
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = 0;
-            *client.last_hurt.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
+                .lock_unpoison() = 0;
+            *client.last_hurt.lock_unpoison() = 0.0;
         };
         potion_apply_to_player(&client, &contents(PotionKind::Healing), 1.0, 1.0);
         assert_eq!(hp(), 20.0, "a full bar clamps instant health");
-        *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = 10.0;
+        *client.hp.lock_unpoison() = 10.0;
         potion_apply_to_player(&client, &contents(PotionKind::Healing), 1.0, 1.0);
         assert_eq!(hp(), 14.0);
         fresh_window();
@@ -35525,7 +35378,7 @@ mod jukebox_song_table_and_potion_anvil_wiring_tests {
         // come back from a splash of healing.
         potion_apply_to_player(&client, &contents(PotionKind::StrongHealing), 1.0, 1.0);
         assert_eq!(hp(), 0.0, "a dead player cannot be healed back");
-        *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = 4.0;
+        *client.hp.lock_unpoison() = 4.0;
         fresh_window();
         potion_apply_to_player(&client, &contents(PotionKind::StrongHealing), 1.0, 1.0);
         assert_eq!(hp(), 12.0, "strong healing restores 4 << 1 = 8");
@@ -35542,7 +35395,7 @@ mod jukebox_song_table_and_potion_anvil_wiring_tests {
         let _guard = crate::world_guard();
         let (client, _receiver) = crate::effect_tests::client_pair();
         set_effect_max_health_bonus(&client.name, 8.0);
-        *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = 18.0;
+        *client.hp.lock_unpoison() = 18.0;
         let id = potion_id_of_kind(PotionKind::Healing).expect("healing registry row");
         let stack = (
             name_to_item("potion").expect("potion item"),
@@ -35555,7 +35408,7 @@ mod jukebox_song_table_and_potion_anvil_wiring_tests {
         let contents = live_potion_contents(&stack).expect("the component decodes");
         potion_apply_to_player(&client, &contents, 1.0, 1.0);
         assert_eq!(
-            *client.hp.lock().unwrap_or_else(|e| e.into_inner()),
+            *client.hp.lock_unpoison(),
             22.0,
             "18 + 4 under a boosted max of 28"
         );
@@ -35568,22 +35421,22 @@ mod jukebox_song_table_and_potion_anvil_wiring_tests {
     fn golden_apple_absorption_grant_never_shrinks_the_pool() {
         let _guard = crate::world_guard();
         let (client, _receiver) = crate::effect_tests::client_pair();
-        *client.absorb.lock().unwrap_or_else(|e| e.into_inner()) = 12.0;
+        *client.absorb.lock_unpoison() = 12.0;
         grant_absorption_floor(&client, 0);
         assert_eq!(
-            *client.absorb.lock().unwrap_or_else(|e| e.into_inner()),
+            *client.absorb.lock_unpoison(),
             12.0,
             "a 4-heart apple cannot shrink a 12-heart pool"
         );
         grant_absorption_floor(&client, 2);
         assert_eq!(
-            *client.absorb.lock().unwrap_or_else(|e| e.into_inner()),
+            *client.absorb.lock_unpoison(),
             12.0,
             "an equal grant changes nothing"
         );
         grant_absorption_floor(&client, 3);
         assert_eq!(
-            *client.absorb.lock().unwrap_or_else(|e| e.into_inner()),
+            *client.absorb.lock_unpoison(),
             16.0,
             "a stronger apple still raises the pool"
         );
@@ -35596,13 +35449,12 @@ mod jukebox_song_table_and_potion_anvil_wiring_tests {
         let saved_tick = TICK_IDX.swap(100, Ordering::Relaxed);
         let (client, _receiver) = crate::effect_tests::client_pair();
         let client = Arc::new(client);
-        *client.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
-        *client.held.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        *client.gm.lock_unpoison() = 0;
+        *client.held.lock_unpoison() = 0;
         let apple = name_to_item("golden_apple").expect("golden_apple item id");
         client
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(36, (apple, 1, Vec::new()));
 
         note_item_use_start(&client);
@@ -35610,8 +35462,7 @@ mod jukebox_song_table_and_potion_anvil_wiring_tests {
         assert!(
             client
                 .eat_start
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .is_some(),
             "eating must start when C2S_USE_ITEM is received"
         );
@@ -35622,8 +35473,7 @@ mod jukebox_song_table_and_potion_anvil_wiring_tests {
         assert!(
             client
                 .inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .contains_key(&36),
             "golden apple must not be consumed before 32 ticks"
         );
@@ -35634,21 +35484,18 @@ mod jukebox_song_table_and_potion_anvil_wiring_tests {
 
         let consumed = !client
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .contains_key(&36);
         let mut eff_ids: Vec<i32> = client
             .effs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .map(|e| e.id)
             .collect();
         eff_ids.sort_unstable();
         let still_eating = client
             .eat_start
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .is_some();
 
         TICK_IDX.store(saved_tick, Ordering::Relaxed);
@@ -35875,13 +35722,13 @@ mod vanilla_1211_parity_tests {
     impl JsonRecipesGuard {
         fn take() -> Self {
             Self(std::mem::take(
-                &mut *json_recipes().lock().unwrap_or_else(|e| e.into_inner()),
+                &mut *json_recipes().lock_unpoison(),
             ))
         }
     }
     impl std::ops::Drop for JsonRecipesGuard {
         fn drop(&mut self) {
-            *json_recipes().lock().unwrap_or_else(|e| e.into_inner()) =
+            *json_recipes().lock_unpoison() =
                 std::mem::take(&mut self.0);
         }
     }
@@ -35914,7 +35761,7 @@ mod vanilla_1211_parity_tests {
         let planks = item("oak_planks");
         let stick = item("stick");
         {
-            let mut recipes = json_recipes().lock().unwrap_or_else(|e| e.into_inner());
+            let mut recipes = json_recipes().lock_unpoison();
             // oak_stairs silhouette:  "  #" / " ##" / "#  "
             recipes.push(shaped_fixture(
                 &["  #", " ##", "#  "],
@@ -36067,7 +35914,7 @@ mod vanilla_1211_parity_tests {
         let pos = ow_block((0, 70, 0));
         test_region_warm_insert((0, 0));
         {
-            let mut fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let mut fs = unified_block_entities().lock_unpoison();
             fs.retain(|_, e| !matches!(e, BlockEntity::Furnace(_)));
             fs.insert_furnace(pos, furnace);
         }
@@ -36075,7 +35922,7 @@ mod vanilla_1211_parity_tests {
         let mut frames = Vec::with_capacity(ticks);
         for _ in 0..ticks {
             furnace_tick();
-            let fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let fs = unified_block_entities().lock_unpoison();
             let f = fs.furnace(pos).unwrap();
             frames.push(TickFrame {
                 input: f.input.clone(),
@@ -36086,17 +35933,14 @@ mod vanilla_1211_parity_tests {
             });
         }
         let last = unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove_furnace(pos)
             .expect("the driven furnace must still be registered");
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|_, e| !matches!(e, BlockEntity::Furnace(_)));
         furnace_due_queue()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .clear();
         test_region_warm_remove(&(0, 0));
         (frames, last)
@@ -36216,15 +36060,15 @@ mod vanilla_1211_parity_tests {
     impl FurnaceXpWorld {
         fn take() -> Self {
             Self {
-                clients: std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner())),
-                xps: std::mem::take(&mut *xps().lock().unwrap_or_else(|e| e.into_inner())),
+                clients: std::mem::take(&mut *clients().lock_unpoison()),
+                xps: std::mem::take(&mut *xps().lock_unpoison()),
             }
         }
     }
     impl std::ops::Drop for FurnaceXpWorld {
         fn drop(&mut self) {
-            *clients().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.clients);
-            *xps().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.xps);
+            *clients().lock_unpoison() = std::mem::take(&mut self.clients);
+            *xps().lock_unpoison() = std::mem::take(&mut self.xps);
         }
     }
 
@@ -36244,8 +36088,7 @@ mod vanilla_1211_parity_tests {
         assert!(ledger.is_empty(), "the ledger drains with the pop");
         let live_orbs = || {
             xps()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .iter()
                 .map(|x| x.val)
                 .collect::<Vec<_>>()
@@ -36344,8 +36187,7 @@ mod vanilla_1211_parity_tests {
         let reg = breg().unwrap();
         client
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(slot, held.clone());
         let cauldron = cauldron_state_of(reg, state).unwrap();
         let used = cauldron_item_interact(client, (DimId::Overworld, 5, 140, 5), state, slot, &held, cauldron, reg);
@@ -36357,8 +36199,7 @@ mod vanilla_1211_parity_tests {
     fn held_at(client: &Client, slot: i16) -> Stack {
         client
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(&slot)
             .cloned()
             .unwrap_or_default()
@@ -36726,10 +36567,9 @@ mod vanilla_1211_parity_tests {
         let sponge = name_to_item("sponge").expect("sponge");
         let bucket = name_to_item("bucket").expect("bucket");
         let water = name_to_item("water_bucket").expect("water_bucket");
-        let saved_smelts = std::mem::take(&mut *json_smelts().lock().unwrap_or_else(|e| e.into_inner()));
+        let saved_smelts = std::mem::take(&mut *json_smelts().lock_unpoison());
         json_smelts()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push((Ingr::Item(wet), sponge, 1, 0.1));
         CONTENT_REVISION.fetch_add(1, Ordering::Relaxed);
         let total = server_ticks(200) as i32;
@@ -36751,7 +36591,7 @@ mod vanilla_1211_parity_tests {
             "the fuel bucket becomes a water bucket on the burn tick"
         );
         assert_eq!(f.input, (0, 0, Vec::new()), "the input was consumed");
-        *json_smelts().lock().unwrap_or_else(|e| e.into_inner()) = saved_smelts;
+        *json_smelts().lock_unpoison() = saved_smelts;
         CONTENT_REVISION.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -36807,8 +36647,7 @@ mod vanilla_1211_parity_tests {
         let water = name_to_item("water_bucket").expect("water_bucket");
         let reset = |furnace: Furnace| {
             unified_block_entities()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .insert_furnace(pos, furnace);
         };
 
@@ -36816,7 +36655,7 @@ mod vanilla_1211_parity_tests {
         reset(Furnace::empty());
         assert!(hopper_push_furnace(pos, (0, 1, 0), &(coal, 1, Vec::new())));
         {
-            let fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let fs = unified_block_entities().lock_unpoison();
             let f = fs.furnace(pos).unwrap();
             assert_eq!(f.input, (coal, 1, Vec::new()));
             assert_eq!(f.fuel, (0, 0, Vec::new()));
@@ -36827,7 +36666,7 @@ mod vanilla_1211_parity_tests {
         assert!(!hopper_push_furnace(pos, (1, 0, 0), &(iron, 1, Vec::new())));
         assert!(hopper_push_furnace(pos, (1, 0, 0), &(coal, 1, Vec::new())));
         {
-            let fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let fs = unified_block_entities().lock_unpoison();
             let f = fs.furnace(pos).unwrap();
             assert_eq!(f.fuel, (coal, 1, Vec::new()));
             assert_eq!(f.input, (0, 0, Vec::new()));
@@ -36837,7 +36676,7 @@ mod vanilla_1211_parity_tests {
         reset(Furnace::empty());
         assert!(hopper_push_furnace(pos, (0, -1, 0), &(coal, 1, Vec::new())));
         {
-            let fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let fs = unified_block_entities().lock_unpoison();
             assert_eq!(fs.furnace(pos).unwrap().fuel, (coal, 1, Vec::new()));
         }
 
@@ -36870,12 +36709,10 @@ mod vanilla_1211_parity_tests {
         });
         assert_eq!(hopper_pull_furnace(pos), None, "coal stays put");
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|_, e| !matches!(e, BlockEntity::Furnace(_)));
         furnace_due_queue()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .clear();
         test_region_warm_remove(&(0, 0));
     }
@@ -36902,7 +36739,7 @@ mod vanilla_1211_parity_tests {
         let iron = name_to_item("raw_iron").expect("raw_iron");
         let coal = name_to_item("coal").expect("coal");
         {
-            let mut fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let mut fs = unified_block_entities().lock_unpoison();
             fs.retain(|_, e| !matches!(e, BlockEntity::Furnace(_)));
             fs.insert_furnace(
                 pos,
@@ -36925,7 +36762,7 @@ mod vanilla_1211_parity_tests {
         // Bank exactly one burn tick left with nothing to relight from: the
         // next tick drains to zero and vanilla flips the state back.
         {
-            let mut fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let mut fs = unified_block_entities().lock_unpoison();
             let f = fs.furnace_mut(pos).unwrap();
             f.burn_left = 1;
             f.fuel = (0, 0, Vec::new());
@@ -36939,12 +36776,10 @@ mod vanilla_1211_parity_tests {
 
         set_block_dim(DimId::Overworld, 0, 70, 0, prev);
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|_, e| !matches!(e, BlockEntity::Furnace(_)));
         furnace_due_queue()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .clear();
         test_region_warm_remove(&(0, 0));
     }
@@ -36961,15 +36796,14 @@ mod vanilla_1211_parity_tests {
         let pos = ow_block((0, 70, 0));
         test_region_warm_insert((0, 0));
         let (client, mut rx) = client_pair();
-        *client.open_furnace.lock().unwrap_or_else(|e| e.into_inner()) = Some(pos);
+        *client.open_furnace.lock_unpoison() = Some(pos);
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(Arc::new(client));
         let iron = name_to_item("raw_iron").expect("raw_iron");
         let coal = name_to_item("coal").expect("coal");
         {
-            let mut fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let mut fs = unified_block_entities().lock_unpoison();
             fs.retain(|_, e| !matches!(e, BlockEntity::Furnace(_)));
             let mut f = probe_furnace(
                 (iron, 4, Vec::new()),
@@ -37020,12 +36854,10 @@ mod vanilla_1211_parity_tests {
         );
 
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|_, e| !matches!(e, BlockEntity::Furnace(_)));
         furnace_due_queue()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .clear();
         test_region_warm_remove(&(0, 0));
     }
@@ -37179,13 +37011,13 @@ mod p0_farm_world_parity_tests {
         entities: BlockEntityStore,
     }
     fn save() -> Saved {
-        let drops = std::mem::take(&mut *drops().lock().unwrap_or_else(|e| e.into_inner()));
-        let drop_dims = std::mem::take(&mut *drop_dims().lock().unwrap_or_else(|e| e.into_inner()));
-        let pending = std::mem::take(&mut *drop_pending().lock().unwrap_or_else(|e| e.into_inner()));
-        let tnts = std::mem::take(&mut *primed().lock().unwrap_or_else(|e| e.into_inner()));
+        let drops = std::mem::take(&mut *drops().lock_unpoison());
+        let drop_dims = std::mem::take(&mut *drop_dims().lock_unpoison());
+        let pending = std::mem::take(&mut *drop_pending().lock_unpoison());
+        let tnts = std::mem::take(&mut *primed().lock_unpoison());
         let tick_idx = TICK_IDX.swap(1_000_000, Ordering::Relaxed);
         let entities =
-            std::mem::take(&mut *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()));
+            std::mem::take(&mut *unified_block_entities().lock_unpoison());
         Saved {
             drops,
             drop_dims,
@@ -37196,21 +37028,20 @@ mod p0_farm_world_parity_tests {
         }
     }
     fn restore(saved: Saved) {
-        *drops().lock().unwrap_or_else(|e| e.into_inner()) = saved.drops;
-        *drop_dims().lock().unwrap_or_else(|e| e.into_inner()) = saved.drop_dims;
-        *drop_pending().lock().unwrap_or_else(|e| e.into_inner()) = saved.pending;
+        *drops().lock_unpoison() = saved.drops;
+        *drop_dims().lock_unpoison() = saved.drop_dims;
+        *drop_pending().lock_unpoison() = saved.pending;
         let spawned: Vec<i32> = primed()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .map(|tnt| tnt.eid)
             .collect();
         for eid in spawned {
             clear_entity_dim(eid);
         }
-        *primed().lock().unwrap_or_else(|e| e.into_inner()) = saved.tnts;
+        *primed().lock_unpoison() = saved.tnts;
         TICK_IDX.store(saved.tick_idx, Ordering::Relaxed);
-        *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()) = saved.entities;
+        *unified_block_entities().lock_unpoison() = saved.entities;
     }
 
     fn facing_state(name: &str, facing: &str) -> u32 {
@@ -37220,16 +37051,14 @@ mod p0_farm_world_parity_tests {
 
     fn put_container(dim: DimId, pos: (i32, i32, i32), slot: i16, stack: Stack) {
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .container_items_or_insert((dim, pos.0, pos.1, pos.2))
             .insert(slot, stack);
     }
 
     fn container_at(dim: DimId, pos: (i32, i32, i32)) -> Vec<(i16, i64, u8)> {
         let mut v: Vec<(i16, i64, u8)> = unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .container_items((dim, pos.0, pos.1, pos.2))
             .map(|m| {
                 m.iter()
@@ -37354,7 +37183,7 @@ mod p0_farm_world_parity_tests {
         put_container(dim, (dx, PY, 0), 0, (tnt_item, 1, Vec::new()));
         assert!(live_dispense_dim(dim, dx, PY, 0));
         {
-            let tnts = primed().lock().unwrap_or_else(|e| e.into_inner());
+            let tnts = primed().lock_unpoison();
             let t = tnts
                 .iter()
                 .find(|t| entity_dim_of(t.eid) == dim)
@@ -37371,7 +37200,7 @@ mod p0_farm_world_parity_tests {
         assert!(live_dispense_dim(dim, dx, PY, 0));
         assert_eq!(block_at_dim(dim, dx + 1, PY, 0), 0, "tnt block consumed");
         {
-            let tnts = primed().lock().unwrap_or_else(|e| e.into_inner());
+            let tnts = primed().lock_unpoison();
             assert!(tnts.iter().filter(|t| entity_dim_of(t.eid) == dim).count() >= 2);
         }
         let steel_after = container_slot(dim, (dx, PY, 0), 0).expect("steel remains");
@@ -37403,8 +37232,7 @@ mod p0_farm_world_parity_tests {
 
     fn container_slot(dim: DimId, pos: (i32, i32, i32), slot: i16) -> Option<Stack> {
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .container_items((dim, pos.0, pos.1, pos.2))
             .and_then(|m| m.get(&slot).cloned())
     }
@@ -37426,11 +37254,11 @@ mod p0_farm_world_parity_tests {
         assert_eq!(container_at(dim, (dx, PY, 0)), vec![(0, dirt, 2)]);
         assert_eq!(container_at(dim, (dx + 1, PY, 0)), vec![(0, dirt, 1)]);
         // Face the dropper at open air: the item ejects as a drop entity.
-        let drops_before = drops().lock().unwrap_or_else(|e| e.into_inner()).len();
+        let drops_before = drops().lock_unpoison().len();
         cells.set(dim, dx, PY, 0, facing_state("dropper", "up"));
         assert!(live_dispense_dim(dim, dx, PY, 0));
         let ejected = {
-            let dl = drops().lock().unwrap_or_else(|e| e.into_inner());
+            let dl = drops().lock_unpoison();
             assert!(dl.len() > drops_before, "empty face ejects an item entity");
             dl.last().map(|d| (d.eid, d.item))
         };
@@ -37438,8 +37266,7 @@ mod p0_farm_world_parity_tests {
         assert_eq!(item, dirt);
         assert_eq!(
             drop_dims()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&eid)
                 .copied(),
             Some(dim)
@@ -37461,7 +37288,7 @@ mod p0_farm_world_parity_tests {
         let lit = reg.with_prop(base, "lit", "true");
         cells.set(dim, pos.0, pos.1, pos.2, lit);
         {
-            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let mut store = unified_block_entities().lock_unpoison();
             let entity = store
                 .at(reg, (dim, pos.0, pos.1, pos.2), lit)
                 .expect("campfire block entity");
@@ -37479,8 +37306,7 @@ mod p0_farm_world_parity_tests {
         }
         let cooked = name_to_item("cooked_beef").unwrap();
         let cooked_eids: Vec<i32> = drops()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .filter(|d| d.item == cooked)
             .map(|d| d.eid)
@@ -37491,8 +37317,7 @@ mod p0_farm_world_parity_tests {
         );
         assert!(
             cooked_eids.iter().any(|eid| drop_dims()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(eid)
                 .copied()
                 == Some(dim)),
@@ -37518,7 +37343,7 @@ mod p0_farm_world_parity_tests {
         // Disable slot 0 on the east crafter while it is still empty: the
         // vanilla insert preference skips it and lands on slot 1.
         {
-            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let mut store = unified_block_entities().lock_unpoison();
             let entity = store
                 .at(reg, (dim, hx + 1, PY, 0), block_at_dim(dim, hx + 1, PY, 0))
                 .expect("crafter entity");
@@ -37529,7 +37354,7 @@ mod p0_farm_world_parity_tests {
         }
         assert!(hopper_push_dim(dim, hx, PY, 0, (hx + 1, PY, 0)));
         {
-            let store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let store = unified_block_entities().lock_unpoison();
             let entity = store
                 .get((dim, hx + 1, PY, 0))
                 .expect("crafter entity");
@@ -37544,7 +37369,7 @@ mod p0_farm_world_parity_tests {
         assert_eq!(container_at(dim, (hx, PY, 0)), vec![(0, iron, 1)]);
         // Pull from the crafter above: slot order 0..9, one item per pull.
         {
-            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let mut store = unified_block_entities().lock_unpoison();
             let entity = store
                 .at(reg, (dim, hx, PY + 1, 0), block_at_dim(dim, hx, PY + 1, 0))
                 .expect("crafter entity");
@@ -37562,7 +37387,7 @@ mod p0_farm_world_parity_tests {
             vec![(0, iron, 1), (1, coal, 1)]
         );
         {
-            let store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let store = unified_block_entities().lock_unpoison();
             let entity = store
                 .get((dim, hx, PY + 1, 0))
                 .expect("crafter entity");
@@ -37674,13 +37499,13 @@ mod stage12_lane2_wiring_tests {
         // One let binding per store: each guard drops at its own statement,
         // so the audit never sees two global locks held at once.
         let redstone =
-            std::mem::take(&mut *live_redstone().lock().unwrap_or_else(|e| e.into_inner()));
+            std::mem::take(&mut *live_redstone().lock_unpoison());
         let entities =
-            std::mem::take(&mut *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()));
-        let drops = std::mem::take(&mut *drops().lock().unwrap_or_else(|e| e.into_inner()));
-        let drop_dims = std::mem::take(&mut *drop_dims().lock().unwrap_or_else(|e| e.into_inner()));
-        let pending = std::mem::take(&mut *drop_pending().lock().unwrap_or_else(|e| e.into_inner()));
-        let tnts = std::mem::take(&mut *primed().lock().unwrap_or_else(|e| e.into_inner()));
+            std::mem::take(&mut *unified_block_entities().lock_unpoison());
+        let drops = std::mem::take(&mut *drops().lock_unpoison());
+        let drop_dims = std::mem::take(&mut *drop_dims().lock_unpoison());
+        let pending = std::mem::take(&mut *drop_pending().lock_unpoison());
+        let tnts = std::mem::take(&mut *primed().lock_unpoison());
         let tick_idx = TICK_IDX.swap(2_000_000, Ordering::Relaxed);
         Saved {
             redstone,
@@ -37693,21 +37518,20 @@ mod stage12_lane2_wiring_tests {
         }
     }
     fn restore(saved: Saved) {
-        *live_redstone().lock().unwrap_or_else(|e| e.into_inner()) = saved.redstone;
+        *live_redstone().lock_unpoison() = saved.redstone;
         let spawned: Vec<i32> = primed()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .map(|tnt| tnt.eid)
             .collect();
         for eid in spawned {
             clear_entity_dim(eid);
         }
-        *primed().lock().unwrap_or_else(|e| e.into_inner()) = saved.tnts;
-        *drops().lock().unwrap_or_else(|e| e.into_inner()) = saved.drops;
-        *drop_dims().lock().unwrap_or_else(|e| e.into_inner()) = saved.drop_dims;
-        *drop_pending().lock().unwrap_or_else(|e| e.into_inner()) = saved.pending;
-        *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()) = saved.entities;
+        *primed().lock_unpoison() = saved.tnts;
+        *drops().lock_unpoison() = saved.drops;
+        *drop_dims().lock_unpoison() = saved.drop_dims;
+        *drop_pending().lock_unpoison() = saved.pending;
+        *unified_block_entities().lock_unpoison() = saved.entities;
         TICK_IDX.store(saved.tick_idx, Ordering::Relaxed);
     }
 
@@ -37725,16 +37549,14 @@ mod stage12_lane2_wiring_tests {
 
     fn put_container(dim: DimId, pos: (i32, i32, i32), slot: i16, stack: Stack) {
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .container_items_or_insert((dim, pos.0, pos.1, pos.2))
             .insert(slot, stack);
     }
 
     fn container_at(dim: DimId, pos: (i32, i32, i32)) -> Vec<(i16, i64, u8)> {
         let mut v: Vec<(i16, i64, u8)> = unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .container_items((dim, pos.0, pos.1, pos.2))
             .map(|m| m.iter().map(|(s, (i, c, _))| (*s, *i, *c)).collect())
             .unwrap_or_default();
@@ -37752,16 +37574,14 @@ mod stage12_lane2_wiring_tests {
             return false;
         };
         live_redstone()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(&dim)
             .is_some_and(|st| st.pending.contains_key(&(RsPos(pos.0, pos.1, pos.2), block_id as u32)))
     }
 
     fn clear_redstone(dim: DimId) {
         live_redstone()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&dim);
     }
 
@@ -37868,8 +37688,7 @@ mod stage12_lane2_wiring_tests {
         let held = (water_bucket, 1, Vec::new());
         client
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(36, held.clone());
         clear_redstone(dim);
         let used = cauldron_item_interact(
@@ -37968,7 +37787,7 @@ mod repair_item_tests {
 
     impl CurseTag {
         fn install() -> Self {
-            let mut registry = datapack_registry().lock().unwrap_or_else(|e| e.into_inner());
+            let mut registry = datapack_registry().lock_unpoison();
             let previous = registry
                 .tags
                 .entry("enchantment".to_owned())
@@ -37986,7 +37805,7 @@ mod repair_item_tests {
 
     impl std::ops::Drop for CurseTag {
         fn drop(&mut self) {
-            let mut registry = datapack_registry().lock().unwrap_or_else(|e| e.into_inner());
+            let mut registry = datapack_registry().lock_unpoison();
             let map = registry.tags.entry("enchantment".to_owned()).or_default();
             match self.0.take() {
                 Some(previous) => {
@@ -38285,7 +38104,7 @@ mod container_window_tests {
     fn placed(state: u32, key: DimBlockPos, player: &Client) {
         let (dim, x, y, z) = key;
         place_block_dim(dim, x, y, z, state);
-        *player.pos.lock().unwrap_or_else(|e| e.into_inner()) = (
+        *player.pos.lock_unpoison() = (
             f64::from(x) + 0.5,
             f64::from(y) + 1.0,
             f64::from(z) + 0.5,
@@ -38361,8 +38180,8 @@ mod container_window_tests {
         let window = (ContainerKey::Block((dim, x, y, z)), None);
         open_chest_for_client(&c, window, None, &HashMap::new(), "Shulker Box");
         let (menu_type, total) = opened_window(&read_frames(&mut rx));
-        *c.open_chest.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *c.chest_sync.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *c.open_chest.lock_unpoison() = None;
+        *c.chest_sync.lock_unpoison() = None;
         place_block_dim(dim, x, y, z, previous);
         assert_eq!(menu_type, MENU_TYPE_SHULKER_BOX, "MenuType.shulker_box");
         assert_eq!(total, 27 + 36, "twenty-seven container slots");
@@ -38380,16 +38199,14 @@ mod stage12_lane2_cap_preferred_tests {
 
     fn hopper_put(dim: DimId, pos: BlockPos, slot: i16, stack: Stack) {
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .container_items_or_insert((dim, pos.0, pos.1, pos.2))
             .insert(slot, stack);
     }
 
     fn hopper_stacks(dim: DimId, pos: BlockPos) -> Vec<(i16, Stack)> {
         let mut stacks: Vec<_> = unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .container_items((dim, pos.0, pos.1, pos.2))
             .into_iter()
             .flat_map(|slots| slots.iter())
@@ -38402,8 +38219,7 @@ mod stage12_lane2_cap_preferred_tests {
 
     fn hopper_clear(dim: DimId, pos: BlockPos) {
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove_container_items((dim, pos.0, pos.1, pos.2));
     }
 
@@ -39179,7 +38995,7 @@ mod vp2_potion_and_entity_item_tests {
         let expected =
             effects::effect_internal_id(effects::effect_registry_id("regeneration").unwrap())
                 .expect("regeneration has an internal id");
-        let effs = client.effs.lock().unwrap_or_else(|e| e.into_inner());
+        let effs = client.effs.lock_unpoison();
         let granted = effs
             .iter()
             .find(|eff| eff.id == expected)
@@ -39197,7 +39013,7 @@ mod vp2_potion_and_entity_item_tests {
         }
         let _guard = crate::world_guard();
         let (client, _peer) = crate::effect_tests::client_pair_with_eid(42_903);
-        *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = 4.0;
+        *client.hp.lock_unpoison() = 4.0;
         let item = with_component(
             loot_item("minecraft:potion", 1),
             "minecraft:potion_contents",
@@ -39207,7 +39023,7 @@ mod vp2_potion_and_entity_item_tests {
         let contents = live_potion_contents(&(item_id, 1, comps)).expect("decodes");
         potion_apply_to_player(&client, &contents, 1.0, 1.0);
         assert_eq!(
-            *client.hp.lock().unwrap_or_else(|e| e.into_inner()),
+            *client.hp.lock_unpoison(),
             12.0,
             "instant health amplifier 1 restores 4 << 1 = 8 of the missing 16"
         );
@@ -39226,8 +39042,8 @@ mod vp2_potion_and_entity_item_tests {
         }
         let _guard = crate::world_guard();
         let (client, _peer) = crate::effect_tests::client_pair_with_eid(42_905);
-        *client.food.lock().unwrap_or_else(|e| e.into_inner()) = 10;
-        *client.sat.lock().unwrap_or_else(|e| e.into_inner()) = 2.0;
+        *client.food.lock_unpoison() = 10;
+        *client.sat.lock_unpoison() = 2.0;
         let item = with_component(
             loot_item("minecraft:potion", 1),
             "minecraft:potion_contents",
@@ -39240,17 +39056,16 @@ mod vp2_potion_and_entity_item_tests {
         // distance scaling that used to drop the 1-tick row applies nothing here.
         potion_apply_to_player(&client, &contents, 0.0, 0.0);
         assert_eq!(
-            *client.food.lock().unwrap_or_else(|e| e.into_inner()),
+            *client.food.lock_unpoison(),
             12,
             "FoodData.eat(amplifier + 1 = 2, 1.0) on 10 food"
         );
-        let sat = *client.sat.lock().unwrap_or_else(|e| e.into_inner());
+        let sat = *client.sat.lock_unpoison();
         assert!((sat - 6.0).abs() < 1e-6, "2.0 + 2 * 2.0 saturation, got {sat}");
         assert!(
             client
                 .effs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .is_empty(),
             "an instantaneous effect never enters the live effect store"
         );
@@ -39278,12 +39093,12 @@ mod vp2_potion_and_entity_item_tests {
         let thrower = Arc::new(thrower);
         let target = Arc::new(target);
         let pos = [10.0, 64.0, 10.0];
-        *thrower.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Overworld;
-        *target.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Overworld;
-        *thrower.pos.lock().unwrap_or_else(|e| e.into_inner()) = (pos[0], pos[1], pos[2], 0.0, 0.0, true);
-        *target.pos.lock().unwrap_or_else(|e| e.into_inner()) = (pos[0], pos[1], pos[2], 0.0, 0.0, true);
-        *thrower.hp.lock().unwrap_or_else(|e| e.into_inner()) = 20.0;
-        *target.hp.lock().unwrap_or_else(|e| e.into_inner()) = 20.0;
+        *thrower.dim.lock_unpoison() = DimId::Overworld;
+        *target.dim.lock_unpoison() = DimId::Overworld;
+        *thrower.pos.lock_unpoison() = (pos[0], pos[1], pos[2], 0.0, 0.0, true);
+        *target.pos.lock_unpoison() = (pos[0], pos[1], pos[2], 0.0, 0.0, true);
+        *thrower.hp.lock_unpoison() = 20.0;
+        *target.hp.lock_unpoison() = 20.0;
 
         let make_contents = |item_id_str: &str, json: &str| {
             let item = with_component(loot_item(item_id_str, 1), "minecraft:potion_contents", json);
@@ -39309,12 +39124,12 @@ mod vp2_potion_and_entity_item_tests {
         // Harmful instant damage: target spared, self-throw still hurts thrower.
         potion_effect_area_apply(DimId::Overworld, Some(thrower.eid), pos, &harming, false, &players);
         assert_eq!(
-            *target.hp.lock().unwrap_or_else(|e| e.into_inner()),
+            *target.hp.lock_unpoison(),
             20.0,
             "harmful splash potion must not damage another player when PvP is disabled"
         );
         assert!(
-            *thrower.hp.lock().unwrap_or_else(|e| e.into_inner()) < 20.0,
+            *thrower.hp.lock_unpoison() < 20.0,
             "self-thrown harmful splash potion still damages the thrower when PvP is disabled"
         );
 
@@ -39323,8 +39138,7 @@ mod vp2_potion_and_entity_item_tests {
         assert!(
             !target
                 .effs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .iter()
                 .any(|e| e.id == poison_id),
             "harmful lingering potion must not poison another player when PvP is disabled"
@@ -39332,8 +39146,7 @@ mod vp2_potion_and_entity_item_tests {
         assert!(
             thrower
                 .effs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .iter()
                 .any(|e| e.id == poison_id),
             "self-thrown lingering poison still applies to the thrower"
@@ -39343,7 +39156,7 @@ mod vp2_potion_and_entity_item_tests {
         // target receives Resistance but not Slowness.
         potion_effect_area_apply(DimId::Overworld, Some(thrower.eid), pos, &turtle, false, &players);
         {
-            let effs = target.effs.lock().unwrap_or_else(|e| e.into_inner());
+            let effs = target.effs.lock_unpoison();
             assert!(
                 !effs.iter().any(|e| e.id == slowness_id),
                 "harmful Slowness component is skipped on another player when PvP is disabled"
@@ -39355,19 +39168,19 @@ mod vp2_potion_and_entity_item_tests {
         }
 
         // Beneficial instant healing still heals another player when PvP is disabled.
-        *target.hp.lock().unwrap_or_else(|e| e.into_inner()) = 10.0;
+        *target.hp.lock_unpoison() = 10.0;
         potion_effect_area_apply(DimId::Overworld, Some(thrower.eid), pos, &healing, false, &players);
         assert!(
-            *target.hp.lock().unwrap_or_else(|e| e.into_inner()) > 10.0,
+            *target.hp.lock_unpoison() > 10.0,
             "beneficial splash healing still heals another player when PvP is disabled"
         );
 
         // Re-enable PvP: harmful splash now damages target.
         apply_runtime_server_config(None, None, None, Some(true), None, None);
-        *target.hp.lock().unwrap_or_else(|e| e.into_inner()) = 20.0;
+        *target.hp.lock_unpoison() = 20.0;
         potion_effect_area_apply(DimId::Overworld, Some(thrower.eid), pos, &harming, false, &players);
         assert!(
-            *target.hp.lock().unwrap_or_else(|e| e.into_inner()) < 20.0,
+            *target.hp.lock_unpoison() < 20.0,
             "harmful splash damages another player once PvP is enabled"
         );
     }
@@ -39529,7 +39342,7 @@ mod vp2_potion_and_entity_item_tests {
         let released = spawn_item_entity(DimId::Overworld, (8, 70, 8), axolotl, &bucket)
             .expect("release spawns the mob");
         load_mob_bucket_tag(&released, &tag);
-        assert_eq!(*released.hp.lock().unwrap_or_else(|e| e.into_inner()), 4.0);
+        assert_eq!(*released.hp.lock_unpoison(), 4.0);
         assert_eq!(
             mob_custom_names()
                 .get(&released.eid)
@@ -39814,8 +39627,7 @@ mod vp5b_component_wire_tests {
         let stack = component_bearing_stack();
         client
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(9, stack.clone());
         inventory_slot_resync(&client, 9);
 
@@ -39887,7 +39699,7 @@ mod vp5b_component_wire_tests {
         let inv = HashMap::from([(9i16, stone.clone()), (10i16, water.clone())]);
         let trailing: &[Stack] = &[];
         send_live_contents(
-            &mut client.sock.lock().unwrap_or_else(|e| e.into_inner()),
+            &mut client.sock.lock_unpoison(),
             3,
             7,
             (&slots, trailing),
@@ -39963,7 +39775,7 @@ mod vp5b_component_wire_tests {
         };
         let packet = drop_meta_pkt(&drop);
         let _ = send_packet(
-            &mut client.sock.lock().unwrap_or_else(|e| e.into_inner()),
+            &mut client.sock.lock_unpoison(),
             0x58,
             packet.clone(),
         );
@@ -40032,13 +39844,13 @@ mod psa_c2_jigsaw_structure_block_tests {
     impl LiveEntities {
         fn take() -> Self {
             Self(std::mem::take(
-                &mut *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()),
+                &mut *unified_block_entities().lock_unpoison(),
             ))
         }
     }
     impl std::ops::Drop for LiveEntities {
         fn drop(&mut self) {
-            *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()) =
+            *unified_block_entities().lock_unpoison() =
                 std::mem::take(&mut self.0);
         }
     }
@@ -40684,39 +40496,36 @@ mod hopper_dimension_invariance_tests {
     }
 
     fn save() -> Saved {
-        let hoppers = std::mem::take(&mut *hoppers().lock().unwrap_or_else(|e| e.into_inner()));
+        let hoppers = std::mem::take(&mut *hoppers().lock_unpoison());
         let hopper_queue = std::mem::replace(
-            &mut *hopper_queue().lock().unwrap_or_else(|e| e.into_inner()),
+            &mut *hopper_queue().lock_unpoison(),
             tick_queue::TickQueue::new(),
         );
         let dim_hoppers =
-            std::mem::take(&mut *dim_hoppers().lock().unwrap_or_else(|e| e.into_inner()));
+            std::mem::take(&mut *dim_hoppers().lock_unpoison());
         let dim_hopper_queues = std::mem::take(
             &mut *dim_hopper_queues()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()),
+                .lock_unpoison(),
         );
-        let sleep = std::mem::take(&mut *hopper_sleep().lock().unwrap_or_else(|e| e.into_inner()));
+        let sleep = std::mem::take(&mut *hopper_sleep().lock_unpoison());
         let marks = std::mem::take(&mut *hopper_marks());
-        let backoff = std::mem::take(&mut *backoff().lock().unwrap_or_else(|e| e.into_inner()));
+        let backoff = std::mem::take(&mut *backoff().lock_unpoison());
         let unified = std::mem::take(
-            &mut *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()),
+            &mut *unified_block_entities().lock_unpoison(),
         );
         let furnace_due = std::mem::replace(
             &mut *furnace_due_queue()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()),
+                .lock_unpoison(),
             tick_queue::DueMachineQueue::new(),
         );
-        let drops = std::mem::take(&mut *drops().lock().unwrap_or_else(|e| e.into_inner()));
-        let drop_dims = std::mem::take(&mut *drop_dims().lock().unwrap_or_else(|e| e.into_inner()));
+        let drops = std::mem::take(&mut *drops().lock_unpoison());
+        let drop_dims = std::mem::take(&mut *drop_dims().lock_unpoison());
         let drop_pending = std::mem::take(
             &mut *drop_pending()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()),
+                .lock_unpoison(),
         );
         let cells = std::mem::replace(
-            &mut *drop_cells().lock().unwrap_or_else(|e| e.into_inner()),
+            &mut *drop_cells().lock_unpoison(),
             DropCells {
                 len: usize::MAX,
                 mark: 0,
@@ -40748,19 +40557,19 @@ mod hopper_dimension_invariance_tests {
     }
 
     fn restore(saved: Saved) {
-        *hoppers().lock().unwrap_or_else(|e| e.into_inner()) = saved.hoppers;
-        *hopper_queue().lock().unwrap_or_else(|e| e.into_inner()) = saved.hopper_queue;
-        *dim_hoppers().lock().unwrap_or_else(|e| e.into_inner()) = saved.dim_hoppers;
-        *dim_hopper_queues().lock().unwrap_or_else(|e| e.into_inner()) = saved.dim_hopper_queues;
-        *hopper_sleep().lock().unwrap_or_else(|e| e.into_inner()) = saved.sleep;
+        *hoppers().lock_unpoison() = saved.hoppers;
+        *hopper_queue().lock_unpoison() = saved.hopper_queue;
+        *dim_hoppers().lock_unpoison() = saved.dim_hoppers;
+        *dim_hopper_queues().lock_unpoison() = saved.dim_hopper_queues;
+        *hopper_sleep().lock_unpoison() = saved.sleep;
         *hopper_marks() = saved.marks;
-        *backoff().lock().unwrap_or_else(|e| e.into_inner()) = saved.backoff;
-        *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()) = saved.unified;
-        *furnace_due_queue().lock().unwrap_or_else(|e| e.into_inner()) = saved.furnace_due;
-        *drops().lock().unwrap_or_else(|e| e.into_inner()) = saved.drops;
-        *drop_dims().lock().unwrap_or_else(|e| e.into_inner()) = saved.drop_dims;
-        *drop_pending().lock().unwrap_or_else(|e| e.into_inner()) = saved.drop_pending;
-        *drop_cells().lock().unwrap_or_else(|e| e.into_inner()) = saved.cells;
+        *backoff().lock_unpoison() = saved.backoff;
+        *unified_block_entities().lock_unpoison() = saved.unified;
+        *furnace_due_queue().lock_unpoison() = saved.furnace_due;
+        *drops().lock_unpoison() = saved.drops;
+        *drop_dims().lock_unpoison() = saved.drop_dims;
+        *drop_pending().lock_unpoison() = saved.drop_pending;
+        *drop_cells().lock_unpoison() = saved.cells;
         set_test_region(saved.region.0, saved.region.1);
         TICK_IDX.store(saved.tick_idx, Ordering::Relaxed);
         HOPPER_SCAN_RUNS.store(saved.runs, Ordering::Relaxed);
@@ -40798,16 +40607,14 @@ mod hopper_dimension_invariance_tests {
 
     fn put(dim: DimId, pos: BlockPos, slot: i16, stack: Stack) {
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .container_items_or_insert((dim, pos.0, pos.1, pos.2))
             .insert(slot, stack);
     }
 
     fn contents(dim: DimId, pos: BlockPos) -> Vec<(i64, u8)> {
         let mut v: Vec<(i64, u8)> = unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .container_items((dim, pos.0, pos.1, pos.2))
             .map(|m| m.values().map(|(item, cnt, _)| (*item, *cnt)).collect())
             .unwrap_or_default();
@@ -40821,13 +40628,11 @@ mod hopper_dimension_invariance_tests {
         cells.set(dim, pos.0, pos.1, pos.2, hopper_state(facing));
         let registered = if dim == DimId::Overworld {
             hoppers()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .contains(&pos)
         } else {
             dim_hoppers()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .contains(&(dim, pos.0, pos.1, pos.2))
         };
         assert!(registered, "placing a hopper in {dim:?} must register it");
@@ -40870,8 +40675,7 @@ mod hopper_dimension_invariance_tests {
             );
             assert!(
                 !drops()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .iter()
                     .any(|d| d.eid == eid),
                 "{dim:?}: a fully consumed item entity leaves the pool"
@@ -40920,14 +40724,12 @@ mod hopper_dimension_invariance_tests {
             place_hopper(&mut cells, dim, hopper_pos, "down");
             cells.set(dim, hx, PY - 1, 0, container_state("furnace"));
             unified_block_entities()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .insert_furnace(furnace_pos, Furnace::empty());
             put(dim, hopper_pos, 0, (item, 1, Vec::new()));
             hopper_tick_dim(dim);
             let input = unified_block_entities()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .furnace(furnace_pos)
                 .expect("furnace entry")
                 .input
@@ -40993,8 +40795,7 @@ mod hopper_dimension_invariance_tests {
         put(dim, hopper_pos, 0, (item, 2, Vec::new()));
         assert!(
             !hoppers()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .contains(&hopper_pos),
             "a Nether hopper must not register in the Overworld section"
         );
@@ -41304,15 +41105,15 @@ mod w12_enchant_beacon_parity_tests {
         let _guard = world_guard();
         let (me, _rx) = crate::effect_tests::client_pair();
         let me = Arc::new(me);
-        *lk(&me.pos) = (1020.0, 64.0, -500.0, 0.0, 88.0, true);
+        *me.pos.lock_unpoison() = (1020.0, 64.0, -500.0, 0.0, 88.0, true);
         let bottle_item = name_to_item("experience_bottle").expect("experience_bottle item");
-        lk(&me.inv).insert(36, (bottle_item, 2, Vec::new()));
+        me.inv.lock_unpoison().insert(36, (bottle_item, 2, Vec::new()));
         let before_len = snowballs().len();
 
         air_use_item(&me, 0, 1, Some(0), false);
 
         assert_eq!(
-            lk(&me.inv).get(&36).map(|st| st.1),
+            me.inv.lock_unpoison().get(&36).map(|st| st.1),
             Some(1),
             "throwing an experience_bottle must consume 1 from survival hand"
         );
@@ -41354,8 +41155,8 @@ mod w12_enchant_beacon_parity_tests {
         let (client, _rx) = client_pair();
         let client = Arc::new(client);
         let dim = DimId::Overworld;
-        *client.dim.lock().unwrap_or_else(|e| e.into_inner()) = dim;
-        *client.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        *client.dim.lock_unpoison() = dim;
+        *client.gm.lock_unpoison() = 0;
 
         let ax = 12_340;
         let ay = 120;
@@ -41376,12 +41177,11 @@ mod w12_enchant_beacon_parity_tests {
         let lava_bucket = name_to_item("lava_bucket").expect("lava_bucket");
 
         // 1. Place water via C2S_USE_ITEM (air_use_item)
-        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+        *client.pos.lock_unpoison() =
             (f64::from(ax) + 4.5, f64::from(ay), f64::from(az) + 5.5, 180.0, 39.0, true);
         client
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(slot0, (water_bucket, 1, Vec::new()));
         air_use_item(&client, 0, 1, Some(0), false);
         assert_eq!(reg.name_of(block_at_dim(dim, ax + 4, ay, az + 3)), "minecraft:water");
@@ -41392,23 +41192,21 @@ mod w12_enchant_beacon_parity_tests {
         assert_eq!(
             client
                 .inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&slot0)
                 .map(|s| s.0),
             Some(bucket)
         );
 
         // 2. Pick up water source via C2S_USE_ITEM (ClipContext.Fluid.SOURCE_ONLY)
-        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+        *client.pos.lock_unpoison() =
             (f64::from(ax) + 4.5, f64::from(ay), f64::from(az) + 5.5, 180.0, 29.25, true);
         air_use_item(&client, 0, 2, Some(0), false);
         assert_eq!(block_at_dim(dim, ax + 4, ay, az + 3), 0);
         assert_eq!(
             client
                 .inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&slot0)
                 .map(|s| s.0),
             Some(water_bucket)
@@ -41419,16 +41217,14 @@ mod w12_enchant_beacon_parity_tests {
         set_block_dim(dim, ax + 4, ay, az + 3, flowing_water);
         client
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(slot0, (bucket, 1, Vec::new()));
         air_use_item(&client, 0, 3, Some(0), false);
         assert_eq!(block_at_dim(dim, ax + 4, ay, az + 3), flowing_water);
         assert_eq!(
             client
                 .inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&slot0)
                 .map(|s| s.0),
             Some(bucket)
@@ -41436,33 +41232,30 @@ mod w12_enchant_beacon_parity_tests {
 
         // 4. Place and pick up lava source via C2S_USE_ITEM
         set_block_dim(dim, ax + 4, ay, az + 3, 0);
-        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+        *client.pos.lock_unpoison() =
             (f64::from(ax) + 4.5, f64::from(ay), f64::from(az) + 5.5, 180.0, 39.0, true);
         client
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(slot0, (lava_bucket, 1, Vec::new()));
         air_use_item(&client, 0, 4, Some(0), false);
         assert_eq!(reg.name_of(block_at_dim(dim, ax + 4, ay, az + 3)), "minecraft:lava");
         assert_eq!(
             client
                 .inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&slot0)
                 .map(|s| s.0),
             Some(bucket)
         );
-        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+        *client.pos.lock_unpoison() =
             (f64::from(ax) + 4.5, f64::from(ay), f64::from(az) + 5.5, 180.0, 29.25, true);
         air_use_item(&client, 0, 5, Some(0), false);
         assert_eq!(block_at_dim(dim, ax + 4, ay, az + 3), 0);
         assert_eq!(
             client
                 .inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&slot0)
                 .map(|s| s.0),
             Some(lava_bucket)
@@ -41476,8 +41269,8 @@ mod w12_enchant_beacon_parity_tests {
         let (client, _rx) = client_pair();
         let client = Arc::new(client);
         let dim = DimId::Overworld;
-        *client.dim.lock().unwrap_or_else(|e| e.into_inner()) = dim;
-        *client.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        *client.dim.lock_unpoison() = dim;
+        *client.gm.lock_unpoison() = 0;
 
         let campfire_lit = reg.with_prop(
             reg.with_prop(reg.state_of("minecraft:campfire", None), "lit", "true"),
@@ -41512,12 +41305,11 @@ mod w12_enchant_beacon_parity_tests {
         let slot0 = held_player_menu_slot(0);
         let water_bucket = name_to_item("water_bucket").expect("water_bucket");
         let bucket = name_to_item("bucket").expect("bucket");
-        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+        *client.pos.lock_unpoison() =
             (f64::from(ax) + 2.5, f64::from(ay), f64::from(az) + 3.0, 180.0, 35.0, true);
         client
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(slot0, (water_bucket, 1, Vec::new()));
         air_use_item(&client, 0, 1, Some(0), false);
         let after = block_at_dim(dim, ax + 2, ay, az + 1);
@@ -41526,8 +41318,7 @@ mod w12_enchant_beacon_parity_tests {
         assert_eq!(
             client
                 .inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&slot0)
                 .map(|s| s.0),
             Some(bucket)
@@ -41566,16 +41357,14 @@ mod w12_enchant_beacon_parity_tests {
         set_block_dim(dim, cx + 1, cy, cz, chest_state);
         let chest_pos = (dim, cx + 1, cy, cz);
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove_container_items(chest_pos);
 
         let planks_item = BlockEntityItem::new("oak_planks", 4).expect("oak_planks");
         crafter_dispense_item(reg, (dim, cx, cy, cz), crafter_east, planks_item);
 
         let slot0 = unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .container_items(chest_pos)
             .and_then(|slots| slots.get(&0))
             .cloned();
@@ -41586,8 +41375,7 @@ mod w12_enchant_beacon_parity_tests {
         );
 
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove_container_items(chest_pos);
         set_block_dim(dim, cx, cy, cz, 0);
         set_block_dim(dim, cx + 1, cy, cz, 0);
@@ -41677,8 +41465,8 @@ fn broadcast_leave_bed_animate(me: &Client) {
 /// restore the pose, and broadcast `0x03` Animate (`LEAVE_BED`). Returns true
 /// when the player was sleeping.
 fn wake_if_sleeping(me: &Client) -> bool {
-    if let Some(state) = me.sleeping.lock().unwrap_or_else(|e| e.into_inner()).take() {
-        let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(state) = me.sleeping.lock_unpoison().take() {
+        let dim = *me.dim.lock_unpoison();
         set_bed_occupied(dim, state.bed, false);
         broadcast_sleep_pose(me, false, state.bed);
         broadcast_leave_bed_animate(me);
@@ -41729,7 +41517,7 @@ fn skip_night() {
     let mut thunder_level = vec![8u8]; // THUNDER_LEVEL_CHANGE(0.0)
     thunder_level.extend_from_slice(&0f32.to_be_bytes());
     for c in &all_clients {
-        let is_overworld = *c.dim.lock().unwrap_or_else(|e| e.into_inner()) == DimId::Overworld;
+        let is_overworld = *c.dim.lock_unpoison() == DimId::Overworld;
         if is_overworld {
             if let Ok(mut w) = c.sock.lock() {
                 if daylight_cycle {
@@ -41793,12 +41581,12 @@ fn sleep_tick() {
     let clients = client_snapshot();
     let mut any_ready = false;
     for c in &clients {
-        let dim = *c.dim.lock().unwrap_or_else(|e| e.into_inner());
-        let mut sl = c.sleeping.lock().unwrap_or_else(|e| e.into_inner());
+        let dim = *c.dim.lock_unpoison();
+        let mut sl = c.sleeping.lock_unpoison();
         let Some(mut state) = *sl else {
             continue;
         };
-        let last_hurt = *c.last_hurt.lock().unwrap_or_else(|e| e.into_inner());
+        let last_hurt = *c.last_hurt.lock_unpoison();
         let bed = state.bed;
         let bed_broken = state.had_bed && !is_bed_state(block_at_dim(dim, bed.0, bed.1, bed.2));
         if last_hurt > state.last_hurt || bed_broken {
@@ -41823,9 +41611,9 @@ fn sleep_tick() {
     // Vanilla counts everyone in the Overworld (awake or asleep) in the
     // denominator; `playersSleepingPercentage` > 100 can never be met.
     let (sleeping, all) = sleep_status_counts(clients.iter().map(|c| {
-        let dim = *c.dim.lock().unwrap_or_else(|e| e.into_inner());
+        let dim = *c.dim.lock_unpoison();
         let spectator = c.is_spectator();
-        let ticks = c.sleeping.lock().unwrap_or_else(|e| e.into_inner()).map(|s| s.ticks);
+        let ticks = c.sleeping.lock_unpoison().map(|s| s.ticks);
         (dim, spectator, ticks)
     }));
     if all == 0 {

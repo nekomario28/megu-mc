@@ -2940,13 +2940,6 @@ mod ops_sre_tests {
 // section owns the state and the deterministic query/restore mechanics.
 // ---------------------------------------------------------------------------
 
-/// Lock a mutex while recovering the guard from a poisoned lock, exactly as
-/// the operator surfaces already did inline: a poisoned cache must not cascade
-/// into the command path, but no lock invariant is weakened here.
-fn lock_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 /// Bounded ring of live block edits. 8_192 entries covers several minutes of
 /// heavy griefing at ~50 edits/sec while staying under ~1 MiB resident.
 const LIVE_BLOCK_AUDIT_CAP: usize = 8_192;
@@ -2996,7 +2989,7 @@ fn record_live_block_audit(
         new_state,
         tick,
     };
-    let mut audit = lock_recover(live_block_audit());
+    let mut audit = live_block_audit().lock_unpoison();
     if audit.len() >= LIVE_BLOCK_AUDIT_CAP {
         audit.pop_front();
     }
@@ -3017,7 +3010,7 @@ struct LiveBlockAuditQuery {
 }
 
 fn query_live_block_audit(query: &LiveBlockAuditQuery) -> Vec<LiveBlockAuditEntry> {
-    let audit = lock_recover(live_block_audit());
+    let audit = live_block_audit().lock_unpoison();
     let radius_sq = i64::from(query.radius.max(0)) * i64::from(query.radius.max(0));
     audit
         .iter()
@@ -3055,7 +3048,7 @@ fn query_live_block_audit(query: &LiveBlockAuditQuery) -> Vec<LiveBlockAuditEntr
 }
 
 fn live_block_audit_len() -> usize {
-    lock_recover(live_block_audit()).len()
+    live_block_audit().lock_unpoison().len()
 }
 
 /// What one `/megu rollback` pass did, persisted so operators can audit the
@@ -3085,7 +3078,7 @@ fn live_rollback_log() -> &'static Mutex<std::collections::VecDeque<LiveRollback
 }
 
 fn record_live_rollback_summary(summary: LiveRollbackSummary) {
-    let mut log = lock_recover(live_rollback_log());
+    let mut log = live_rollback_log().lock_unpoison();
     if log.len() >= LIVE_ROLLBACK_CAP {
         log.pop_front();
     }
@@ -3093,7 +3086,7 @@ fn record_live_rollback_summary(summary: LiveRollbackSummary) {
 }
 
 fn live_rollback_summaries() -> Vec<LiveRollbackSummary> {
-    lock_recover(live_rollback_log())
+    live_rollback_log().lock_unpoison()
         .iter()
         .cloned()
         .collect()
@@ -3776,7 +3769,7 @@ fn send_claims_snapshot_to_client(client: &Client, dim: DimId) {
     let online = client_snapshot();
     let mut payloads = Vec::new();
     {
-        let mut store = lock_recover(live_claims());
+        let mut store = live_claims().lock_unpoison();
         store.world.record_player_seen(
             &uuid_text(&client.uuid),
             &client.name,
@@ -3793,7 +3786,7 @@ fn send_claims_snapshot_to_client(client: &Client, dim: DimId) {
             ),
         }
     }
-    let mut sock = client.sock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut sock = client.sock.lock_unpoison();
     for payload in payloads {
         let Some(body) = claims_frame_body(&payload) else {
             continue;
@@ -3811,7 +3804,7 @@ fn send_claims_snapshot_to_client(client: &Client, dim: DimId) {
 /// honoured, and the per-player quota binds unless the actor is an operator.
 fn claims_c2s_claim_chunk(client: &Client, dim: DimId, cx: i32, cz: i32) {
     let key = (dim, cx, cz);
-    let mut store = lock_recover(live_claims());
+    let mut store = live_claims().lock_unpoison();
     let tick = TICK.load(Ordering::Relaxed);
     store
         .world
@@ -3860,7 +3853,7 @@ fn claims_c2s_claim_chunk(client: &Client, dim: DimId, cx: i32, cz: i32) {
 /// same gate `/megu claim unclaim` uses (operators through `admin-unclaim`).
 fn claims_c2s_unclaim_chunk(client: &Client, dim: DimId, cx: i32, cz: i32) {
     let key = (dim, cx, cz);
-    let mut store = lock_recover(live_claims());
+    let mut store = live_claims().lock_unpoison();
     let is_op = client_permission_level(client) >= 4;
     let owned = store
         .get(&key)
@@ -3880,7 +3873,7 @@ fn claims_c2s_set_permission(
     permission_index: u8,
     allowed: bool,
 ) {
-    let mut store = lock_recover(live_claims());
+    let mut store = live_claims().lock_unpoison();
     let target_name = store.actor_name(target_uuid);
     if target_name == client.name {
         // Granting yourself permission inside your own claim is a no-op; the
@@ -3899,7 +3892,7 @@ fn claims_c2s_set_permission(
 
 /// Drop every permission override the acting player granted to `target_uuid`.
 fn claims_c2s_revoke_player(client: &Client, target_uuid: &str) {
-    let mut store = lock_recover(live_claims());
+    let mut store = live_claims().lock_unpoison();
     let target_name = store.actor_name(target_uuid);
     if target_name == client.name {
         return;
@@ -3926,7 +3919,7 @@ fn handle_claims_c2s(client: &Client, payload: &[u8]) {
             return;
         }
     };
-    let dim = *client.dim.lock().unwrap_or_else(|e| e.into_inner());
+    let dim = *client.dim.lock_unpoison();
     match action {
         megu_proto::claims_wire::ClaimsClientAction::RequestSync => {}
         megu_proto::claims_wire::ClaimsClientAction::ClaimChunk { cx, cz } => {
@@ -3975,10 +3968,10 @@ fn claim_chunk_key(dim: DimId, x: i32, z: i32) -> (DimId, i32, i32) {
 }
 
 fn has_any_operators() -> bool {
-    if !lock_recover(ops_registry()).entries.is_empty() {
+    if !ops_registry().lock_unpoison().entries.is_empty() {
         return true;
     }
-    !lock_recover(&OPERATORS).is_empty()
+    !OPERATORS.lock_unpoison().is_empty()
 }
 
 /// Vanilla 1.21.1 `DedicatedServer.isUnderSpawnProtection(ServerLevel, BlockPos, Player)`:
@@ -3994,7 +3987,7 @@ fn is_under_spawn_protection(dim: DimId, x: i32, z: i32, op_level: u8) -> bool {
     if radius <= 0 || !has_any_operators() {
         return false;
     }
-    let spawn = *lock_recover(&WORLD_SPAWN);
+    let spawn = *WORLD_SPAWN.lock_unpoison();
     let spawn_x = spawn.0.floor() as i32;
     let spawn_z = spawn.2.floor() as i32;
     let dx = (i64::from(x) - i64::from(spawn_x)).abs();
@@ -4031,7 +4024,7 @@ fn can_player_modify_block(
     if is_under_spawn_protection(dim, x, z, op_level) {
         return false;
     }
-    let claims = lock_recover(live_claims());
+    let claims = live_claims().lock_unpoison();
     claims.player_allowed(dim, x, z, player_name, ClaimAction::BlockBreak)
 }
 
@@ -4050,7 +4043,7 @@ fn live_claims_player_action(
     if is_op {
         return true;
     }
-    let mut claims = lock_recover(live_claims());
+    let mut claims = live_claims().lock_unpoison();
     if !player_uuid.is_empty() {
         claims.world.record_player_seen(
             player_uuid,
@@ -4139,7 +4132,7 @@ fn live_claim_cross_border_action(
     actor_uuid: Option<&str>,
     make_action: impl FnOnce(ClaimChunkKey, Option<String>) -> ClaimAction,
 ) -> bool {
-    let claims = lock_recover(live_claims());
+    let claims = live_claims().lock_unpoison();
     let src_key = claim_chunk_key(dim, src_bx, src_bz);
     let target_key = claim_chunk_key(dim, target_bx, target_bz);
     let (Some(source), Some(target)) = (
@@ -4197,7 +4190,7 @@ pub(crate) fn can_entity_be_pushed_or_lured(
     actor_uuid: &str,
     is_lure: bool,
 ) -> bool {
-    let claims = lock_recover(live_claims());
+    let claims = live_claims().lock_unpoison();
     let actor = claims.actor_name(actor_uuid);
     let action = if is_lure {
         ClaimAction::EntityTemptOrLure
@@ -4422,7 +4415,7 @@ fn format_backup_status_report() -> String {
 /// sources `/status` and `/profile` read: the hotspot profiler's tick
 /// percentiles, the online player list, the hot chunk set and process RSS.
 fn live_operator_metrics_prometheus() -> String {
-    let report = lock_recover(live_hotspot_profiler()).summary(0);
+    let report = live_hotspot_profiler().lock_unpoison().summary(0);
     let health = operator_health_snapshot();
     OperatorMetricsSnapshot {
         tps: report.tps,
@@ -5288,8 +5281,7 @@ fn render_remote_page(token: &str) -> String {
 /// small JSON shape the remote page's Status button reads.
 fn remote_control_status_json() -> String {
     let perf = live_hotspot_profiler()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .summary(0);
     let health = operator_health_snapshot();
     format!(
@@ -5762,8 +5754,7 @@ fn effective_pvp_enabled(dim_key: &str) -> bool {
     if let Some(id) = dim_key.strip_prefix("megu:") {
         let live = live_pvp_enabled();
         let worlds = managed_worlds()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         if let Some(world) = worlds.get(id) {
             return world.pvp.unwrap_or(live);
         }
@@ -6497,8 +6488,7 @@ mod operator_ux_admin_core_tests {
         let _guard = world_guard();
         {
             let mut worlds = managed_worlds()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             let mut arena = hub_world("uw_pvp_arena");
             arena.pvp = Some(true);
             worlds.add(arena).expect("arena world");
@@ -6527,8 +6517,7 @@ mod operator_ux_admin_core_tests {
         );
         assert!(effective_pvp_enabled("megu:unknown_world"));
         let mut worlds = managed_worlds()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         worlds.remove("uw_pvp_arena");
         worlds.remove("uw_pvp_inherit");
     }
@@ -6606,12 +6595,12 @@ mod operator_ux_admin_core_tests {
     impl SpawnProtectStateGuard {
         fn capture() -> Self {
             let prev_radius = live_spawn_protect_radius();
-            let prev_spawn = *lock_recover(&WORLD_SPAWN);
-            let prev_ops_registry = lock_recover(ops_registry()).clone();
-            let prev_operators = lock_recover(&OPERATORS).clone();
-            lock_recover(live_claims()).clear();
-            lock_recover(ops_registry()).entries.clear();
-            lock_recover(&OPERATORS).clear();
+            let prev_spawn = *WORLD_SPAWN.lock_unpoison();
+            let prev_ops_registry = ops_registry().lock_unpoison().clone();
+            let prev_operators = OPERATORS.lock_unpoison().clone();
+            live_claims().lock_unpoison().clear();
+            ops_registry().lock_unpoison().entries.clear();
+            OPERATORS.lock_unpoison().clear();
             Self {
                 prev_radius,
                 prev_spawn,
@@ -6624,10 +6613,10 @@ mod operator_ux_admin_core_tests {
     impl std::ops::Drop for SpawnProtectStateGuard {
         fn drop(&mut self) {
             let _ = set_live_spawn_protect_radius(self.prev_radius);
-            *lock_recover(&WORLD_SPAWN) = self.prev_spawn;
-            *lock_recover(ops_registry()) = self.prev_ops_registry.clone();
-            *lock_recover(&OPERATORS) = self.prev_operators.clone();
-            lock_recover(live_claims()).clear();
+            *WORLD_SPAWN.lock_unpoison() = self.prev_spawn;
+            *ops_registry().lock_unpoison() = self.prev_ops_registry.clone();
+            *OPERATORS.lock_unpoison() = self.prev_operators.clone();
+            live_claims().lock_unpoison().clear();
         }
     }
 
@@ -6635,20 +6624,20 @@ mod operator_ux_admin_core_tests {
     fn spawn_protection_allows_non_ops_when_ops_list_is_empty() {
         let _world = world_guard();
         let _state = SpawnProtectStateGuard::capture();
-        *lock_recover(&WORLD_SPAWN) = (10.5, 64.0, -20.5, 0.0);
+        *WORLD_SPAWN.lock_unpoison() = (10.5, 64.0, -20.5, 0.0);
         set_live_spawn_protect_radius(16).expect("valid radius");
 
         // Vanilla quirk: with an empty ops list, spawn protection is inactive.
         assert!(can_player_modify_block(DimId::Overworld, 10, -20, "alice", 0));
 
         // Adding any op activates spawn protection for non-ops inside the radius.
-        lock_recover(ops_registry()).set("server_op", 1, false);
+        ops_registry().lock_unpoison().set("server_op", 1, false);
         assert!(!can_player_modify_block(DimId::Overworld, 10, -20, "alice", 0));
 
         // Legacy OPERATORS set alone also counts as a non-empty ops list.
-        lock_recover(ops_registry()).entries.clear();
+        ops_registry().lock_unpoison().entries.clear();
         assert!(can_player_modify_block(DimId::Overworld, 10, -20, "alice", 0));
-        lock_recover(&OPERATORS).insert("legacy_op".to_owned());
+        OPERATORS.lock_unpoison().insert("legacy_op".to_owned());
         assert!(!can_player_modify_block(DimId::Overworld, 10, -20, "alice", 0));
     }
 
@@ -6656,9 +6645,9 @@ mod operator_ux_admin_core_tests {
     fn spawn_protection_any_op_level_one_through_four_bypasses() {
         let _world = world_guard();
         let _state = SpawnProtectStateGuard::capture();
-        *lock_recover(&WORLD_SPAWN) = (0.5, 64.0, 0.5, 0.0);
+        *WORLD_SPAWN.lock_unpoison() = (0.5, 64.0, 0.5, 0.0);
         set_live_spawn_protect_radius(16).expect("valid radius");
-        lock_recover(ops_registry()).set("admin", 4, false);
+        ops_registry().lock_unpoison().set("admin", 4, false);
 
         assert!(!can_player_modify_block(DimId::Overworld, 0, 0, "regular", 0));
         for op_level in 1..=4 {
@@ -6673,9 +6662,9 @@ mod operator_ux_admin_core_tests {
     fn spawn_protection_uses_chebyshev_distance_and_overworld_only() {
         let _world = world_guard();
         let _state = SpawnProtectStateGuard::capture();
-        *lock_recover(&WORLD_SPAWN) = (0.5, 64.0, 0.5, 0.0);
+        *WORLD_SPAWN.lock_unpoison() = (0.5, 64.0, 0.5, 0.0);
         set_live_spawn_protect_radius(16).expect("valid radius");
-        lock_recover(ops_registry()).set("admin", 4, false);
+        ops_registry().lock_unpoison().set("admin", 4, false);
 
         // Square corners at Chebyshev distance == 16 must be protected
         // (Euclidean distance sqrt(512) > 16 would have missed them).

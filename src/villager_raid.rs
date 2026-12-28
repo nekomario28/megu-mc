@@ -326,7 +326,7 @@ fn poi_kind_for_type(poi_type: &str) -> PoiKind {
     // A mod villager profession registers its workstation as a POI under its
     // own id, so a type the mod registry claims is a job site this build serves.
     if MOD_VILLAGER_GATE.is_armed()
-        && village_lock(mod_villager_registry())
+        && mod_villager_registry().lock_unpoison()
             .professions
             .contains_key(poi_type)
     {
@@ -1925,8 +1925,7 @@ impl Villager {
                 .and_then(|client| {
                     client
                         .effs
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .lock_unpoison()
                         .iter()
                         .find(|eff| eff.id == hero)
                         .map(|eff| eff.amp as u8)
@@ -3100,7 +3099,7 @@ fn equine_kind_of(etype: i64) -> Option<EquineKind> {
 
 fn live_native_mob(eid: i32, name: &str) -> Option<Arc<Mob>> {
     let etype = name_to_etype(name)?;
-    mobs().lock().unwrap_or_else(|e| e.into_inner())
+    mobs().lock_unpoison()
         .iter().find(|mob| mob.eid == eid && mob.etype == etype)
         .cloned()
 }
@@ -3113,7 +3112,7 @@ fn live_iron_golem_repair(eid: i32, iron_ingot: bool) -> bool {
     let state = states.entry(eid)
         .or_insert(NativeUtilityState::Iron(IronGolemState::default()));
     if let NativeUtilityState::Iron(_) = state {
-        IronGolemState::repair(&mut mob.hp.lock().unwrap_or_else(|e| e.into_inner()), iron_ingot)
+        IronGolemState::repair(&mut mob.hp.lock_unpoison(), iron_ingot)
     } else {
         false
     }
@@ -3134,7 +3133,7 @@ fn live_snow_golem_shear(eid: i32) -> bool {
         .or_insert(NativeUtilityState::Snow(SnowGolemState::default()));
     if let NativeUtilityState::Snow(snow) = state {
         if snow.shear() {
-            let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let (x, y, z, ..) = *mob.pos.lock_unpoison();
             if let Some(item) = name_to_item("carved_pumpkin") {
                 drop_live_stack_dim(mob.dim, (x, y, z), (item, 1, Vec::new()));
             }
@@ -3207,7 +3206,7 @@ pub(crate) fn villager_raid_interact_mob(
     let outcome = match kind {
         "iron_golem" if item == "iron_ingot" => {
             live_iron_golem_repair(mob_eid, true).then(|| MobInteractOutcome::IronGolemRepaired {
-                hp_after: *mob.hp.lock().unwrap_or_else(|e| e.into_inner()),
+                hp_after: *mob.hp.lock_unpoison(),
             })
         }
         "snow_golem" if item == "shears" => {
@@ -3217,8 +3216,7 @@ pub(crate) fn villager_raid_interact_mob(
             let now = TICK.load(Ordering::Relaxed);
             let weakness_id = live_effect_id("weakness");
             let weakened_potion = live_mob_states()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&mob_eid)
                 .is_some_and(|state| {
                     state.potions.iter().any(|(effect, until)| {
@@ -3238,11 +3236,10 @@ pub(crate) fn villager_raid_interact_mob(
                 .find(|client| client.eid == player_eid)
                 .map(|client| client.uuid)?;
             let (profession, mod_profession, xp, offers, age_ticks) = live_zombie_villager_data()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .remove(&mob_eid)
                 .unwrap_or((VillagerProfession::None, None, 0, Vec::new(), 0));
-            live_zombie_villager_cures().lock().unwrap_or_else(|e| e.into_inner()).insert(
+            live_zombie_villager_cures().lock_unpoison().insert(
                 mob_eid,
                 ZombieVillagerCure::start(
                     owner,
@@ -3254,7 +3251,7 @@ pub(crate) fn villager_raid_interact_mob(
                 )
                 .with_age_ticks(age_ticks),
             );
-            if let Some(state) = live_mob_states().lock().unwrap_or_else(|e| e.into_inner()).get_mut(&mob_eid) {
+            if let Some(state) = live_mob_states().lock_unpoison().get_mut(&mob_eid) {
                 state.potions.retain(|(effect, _)| *effect != WitchPotion::Weakness);
             }
             if let Some(wid) = weakness_id {
@@ -3267,7 +3264,7 @@ pub(crate) fn villager_raid_interact_mob(
             // The cross-file outcome contract has no zombie-curing variant yet;
             // this variant carries the same consume-one-held-item consequence.
             Some(MobInteractOutcome::IronGolemRepaired {
-                hp_after: *mob.hp.lock().unwrap_or_else(|e| e.into_inner()),
+                hp_after: *mob.hp.lock_unpoison(),
             })
         }
         "allay" => {
@@ -3331,7 +3328,7 @@ fn live_allay_duplicate(eid: i32, dancing: bool, jukebox_active: bool, shard: bo
     // separate phases.
     with_save_guard(|| {
         {
-            let mobs_guard = mobs().lock().unwrap_or_else(|e| e.into_inner());
+            let mobs_guard = mobs().lock_unpoison();
             if mobs_guard.len() >= MOB_CAP {
                 return None;
             }
@@ -3346,10 +3343,10 @@ fn live_allay_duplicate(eid: i32, dancing: bool, jukebox_active: bool, shard: bo
         if !duplicate {
             return None;
         }
-        let position = *original.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let position = *original.pos.lock_unpoison();
         let mob = new_live_mob(spec.id, original.dim, position, spec.max_health, None);
         {
-            let mut mobs_guard = mobs().lock().unwrap_or_else(|e| e.into_inner());
+            let mut mobs_guard = mobs().lock_unpoison();
             mobs_guard.push(mob.clone());
         }
         {
@@ -3407,13 +3404,12 @@ fn live_allay_collect_and_deliver(mob: &Arc<Mob>, at: [f64; 3], tick: u64) {
     // Filter drops by the dimension index so Allays operate in every dimension
     // and never collect an item from another dimension's coordinates.
     let drop_dim_index = drop_dims()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .clone();
     let candidate = {
         let states = live_native_utility_states();
         let Some(NativeUtilityState::Allay(allay)) = states.get(&mob.eid) else { return };
-        drops().lock().unwrap_or_else(|e| e.into_inner()).iter()
+        drops().lock_unpoison().iter()
             .filter(|drop| {
                 drop_dim_in(&drop_dim_index, drop.eid) == mob.dim
                     && drop.pickup_delay_elapsed()
@@ -3435,7 +3431,7 @@ fn live_allay_collect_and_deliver(mob: &Arc<Mob>, at: [f64; 3], tick: u64) {
     let consumed = with_save_guard(|| {
         let mut states = live_native_utility_states();
         let Some(NativeUtilityState::Allay(allay)) = states.get_mut(&mob.eid) else { return None };
-        let mut ground = drops().lock().unwrap_or_else(|e| e.into_inner());
+        let mut ground = drops().lock_unpoison();
         let index = ground.iter().position(|drop| drop.eid == eid)?;
         if !allay.collect_drop(&ground[index], at) { return None; }
         let count = ground[index].cnt;
@@ -3444,8 +3440,7 @@ fn live_allay_collect_and_deliver(mob: &Arc<Mob>, at: [f64; 3], tick: u64) {
     });
     if let Some(count) = consumed {
         drop_dims()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&eid);
         broadcast_seen(eid, |_c| (0x6f, collect_pkt(eid, mob.eid, count)));
         broadcast_seen_destroy(eid);
@@ -3456,7 +3451,7 @@ fn live_utility_move_toward(mob: &Mob, from: [f64; 3], to: [f64; 3]) {
     let delta = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
     let distance = delta.iter().map(|v| v * v).sum::<f64>().sqrt();
     if distance > f64::EPSILON {
-        let mut velocity = mob.vel.lock().unwrap_or_else(|e| e.into_inner());
+        let mut velocity = mob.vel.lock_unpoison();
         for axis in 0..3 {
             velocity[axis] = delta[axis] / distance * 0.28;
         }
@@ -3469,7 +3464,7 @@ fn live_fox_collect(mob: &Arc<Mob>, at: [f64; 3]) {
         let mut states = live_native_utility_states();
         let Some(NativeUtilityState::Fox(fox)) = states.get_mut(&mob.eid) else { return None };
         if fox.sleeping || fox.held.is_some() { return None; }
-        let mut ground = drops().lock().unwrap_or_else(|e| e.into_inner());
+        let mut ground = drops().lock_unpoison();
         let drop = ground.iter_mut().find(|drop| {
             drop.target.is_none() && drop.pickup_delay_elapsed() && drop.cnt > 0
                 && (drop.x - at[0]).powi(2) + (drop.y - at[1]).powi(2)
@@ -3555,7 +3550,7 @@ fn live_camel_dash(eid: i32, tick: u64, yaw: f32) -> Option<[f64; 3]> {
         _ => return None,
     };
     drop(states);
-    let mut velocity = mob.vel.lock().unwrap_or_else(|e| e.into_inner());
+    let mut velocity = mob.vel.lock_unpoison();
     velocity[0] += impulse[0];
     velocity[1] += impulse[1];
     velocity[2] += impulse[2];
@@ -3568,8 +3563,7 @@ fn live_camel_dash(eid: i32, tick: u64, yaw: f32) -> Option<[f64; 3]> {
 fn live_allay_jukebox_step(mob: &Arc<Mob>, at: [f64; 3], tick: u64) {
     let playing = {
         let store = unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         let found = store.iter().any(|(&(d, jx, jy, jz), be)| {
             d == mob.dim
                 && matches!(
@@ -3624,14 +3618,13 @@ fn live_golem_provoke_step(mob: &Arc<Mob>, at: [f64; 3], _tick: u64) {
     }
     let villager_type = name_to_etype("villager");
     let nearby_villagers: Vec<i32> = mobs()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .iter()
         .filter_map(|other| {
             if Some(other.etype) != villager_type {
                 return None;
             }
-            let (mx, my, mz, ..) = *other.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let (mx, my, mz, ..) = *other.pos.lock_unpoison();
             ((mx - at[0]).powi(2) + (my - at[1]).powi(2) + (mz - at[2]).powi(2)
                 <= 16.0_f64.powi(2))
             .then_some(other.eid)
@@ -3641,7 +3634,7 @@ fn live_golem_provoke_step(mob: &Arc<Mob>, at: [f64; 3], _tick: u64) {
         return;
     }
     {
-        let villagers = live_villagers().lock().unwrap_or_else(|e| e.into_inner());
+        let villagers = live_villagers().lock_unpoison();
         for (client, pos) in targets {
             let (mut threat, mut attack) = (false, false);
             for eid in &nearby_villagers {
@@ -3699,8 +3692,7 @@ fn live_equine_pending_foals() -> &'static Mutex<Vec<PendingFoal>> {
 /// state first materializes.
 fn live_equine_utility_step(mob: &Arc<Mob>, kind: EquineKind, at: [f64; 3], tick: u64) {
     let rider = mounts()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .registry
         .passengers_of(mob.eid)
         .first()
@@ -3768,8 +3760,7 @@ fn live_equine_utility_step(mob: &Arc<Mob>, kind: EquineKind, at: [f64; 3], tick
     // the camel dash reads.
     if let (Some(_), Some(strength)) = (rider, jump_strength) {
         let jump_held = mounts()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .steering
             .get(&mob.eid)
             .is_some_and(|input| input.jump);
@@ -3782,7 +3773,7 @@ fn live_equine_utility_step(mob: &Arc<Mob>, kind: EquineKind, at: [f64; 3], tick
             let grounded = crate::block_registry::breg()
                 .is_some_and(|reg| !reg.is_air(block_at_dim(mob.dim, bx, by - 1, bz)));
             if grounded {
-                mob.vel.lock().unwrap_or_else(|e| e.into_inner())[1] =
+                mob.vel.lock_unpoison()[1] =
                     equine_jump_velocity(strength, charge);
             }
         }
@@ -3792,8 +3783,7 @@ fn live_equine_utility_step(mob: &Arc<Mob>, kind: EquineKind, at: [f64; 3], tick
             // `ejectPassengers` + `makeMad`: the failed roll throws the rider
             // off at the registry's safe dismount offset.
             let seat = mounts()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .registry
                 .dismount(rider);
             if let Some([dx, dy, dz]) = seat {
@@ -3802,14 +3792,13 @@ fn live_equine_utility_step(mob: &Arc<Mob>, kind: EquineKind, at: [f64; 3], tick
                     .find(|client| client.eid == rider)
                     .cloned()
                 {
-                    let mut pos = client.pos.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut pos = client.pos.lock_unpoison();
                     pos.0 = dx;
                     pos.1 = dy;
                     pos.2 = dz;
                 }
                 let packet = mounts()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .registry
                     .encode_set_passengers(mob.eid);
                 broadcast_seen_packet(mob.eid, 0x5f, &packet);
@@ -3824,18 +3813,17 @@ fn live_equine_utility_step(mob: &Arc<Mob>, kind: EquineKind, at: [f64; 3], tick
 /// freshly-seen equine instead claims any pending record at its position —
 /// that is the foal receiving its bred attributes and baby age.
 fn live_equine_breed_roll(mob: &Arc<Mob>, at: [f64; 3], tick: u64) {
-    if *mob.love.lock().unwrap_or_else(|e| e.into_inner()) > 0 {
+    if *mob.love.lock_unpoison() > 0 {
         let mate_eid = mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .find(|other| {
                 other.eid != mob.eid
                     && other.etype == mob.etype
-                    && *other.love.lock().unwrap_or_else(|e| e.into_inner()) > 0
+                    && *other.love.lock_unpoison() > 0
                     && {
                         let (ox, oy, oz, ..) =
-                            *other.pos.lock().unwrap_or_else(|e| e.into_inner());
+                            *other.pos.lock_unpoison();
                         (ox - at[0]).powi(2) + (oy - at[1]).powi(2) + (oz - at[2]).powi(2)
                             <= 4.0
                     }
@@ -3862,8 +3850,7 @@ fn live_equine_breed_roll(mob: &Arc<Mob>, at: [f64; 3], tick: u64) {
         // age reset below never holds it while the state table is locked.
         {
             let mut pending = live_equine_pending_foals()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             pending.retain(|&(_, _, _, when)| tick.saturating_sub(when) <= 100);
             // One record per breeding episode per site — a second roll for the
             // same pair in the same tick would overwrite identical data anyway.
@@ -3899,8 +3886,7 @@ fn live_equine_breed_roll(mob: &Arc<Mob>, at: [f64; 3], tick: u64) {
         }
         let claim = {
             let mut pending = live_equine_pending_foals()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             pending
                 .iter()
                 .position(|&(dim, pos, _, when)| {
@@ -3940,8 +3926,7 @@ fn live_parrot_utility_step(mob: &Arc<Mob>, at: [f64; 3], tick: u64) {
     };
     let (owner, on_shoulder, perched_ticks) = {
         let pet = live_mob_states()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(&mob.eid)
             .and_then(|state| match &state.behavior {
                 Some(MobBehaviorState::Parrot(pet)) => Some((pet.owner, pet.sitting)),
@@ -3973,7 +3958,7 @@ fn live_parrot_utility_step(mob: &Arc<Mob>, at: [f64; 3], tick: u64) {
         .find(|client| {
             client.uuid == owner
                 && !client.is_spectator()
-                && *client.dim.lock().unwrap_or_else(|e| e.into_inner()) == mob.dim
+                && *client.dim.lock_unpoison() == mob.dim
         })
         .cloned()
     else {
@@ -3986,17 +3971,16 @@ fn live_parrot_utility_step(mob: &Arc<Mob>, at: [f64; 3], tick: u64) {
     let in_powder_snow = reg.name_of(feet) == "minecraft:powder_snow";
     if on_shoulder {
         let hazards = ShoulderDropConditions {
-            fall_distance: (*client.fall_from.lock().unwrap_or_else(|e| e.into_inner()) - py)
+            fall_distance: (*client.fall_from.lock_unpoison() - py)
                 .max(0.0) as f32,
             in_water,
-            player_flying: *client.fall_fly.lock().unwrap_or_else(|e| e.into_inner()),
+            player_flying: *client.fall_fly.lock_unpoison(),
             player_sleeping: client
                 .sleeping
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .is_some(),
             in_powder_snow,
-            player_damaged: *client.invulnerable.lock().unwrap_or_else(|e| e.into_inner()) > 0,
+            player_damaged: *client.invulnerable.lock_unpoison() > 0,
             // Riptide launches are not modeled in this build.
             spin_attack: false,
         };
@@ -4012,12 +3996,11 @@ fn live_parrot_utility_step(mob: &Arc<Mob>, at: [f64; 3], tick: u64) {
         if !dropped {
             // Still perched: keep the entity glued to its owner's shoulder.
             {
-                let mut pos = mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let mut pos = mob.pos.lock_unpoison();
                 *pos = (px, py + 1.0, pz, pos.3, pos.4);
             }
             mob.vel
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .fill(0.0);
             if tick.is_multiple_of(20) {
                 broadcast_seen(mob.eid, |_| {
@@ -4043,10 +4026,9 @@ fn live_parrot_utility_step(mob: &Arc<Mob>, at: [f64; 3], tick: u64) {
                 + (py - at[1]).powi(2)
                 + (pz - at[2]).powi(2)
                 <= 2.25,
-            player_on_ground: client.pos.lock().unwrap_or_else(|e| e.into_inner()).5,
+            player_on_ground: client.pos.lock_unpoison().5,
             player_mounted: mounts()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .registry
                 .vehicle_of
                 .contains_key(&client.eid),
@@ -4074,7 +4056,7 @@ fn live_construct_golem(dim: DimId, pumpkin: BlockPos) -> Option<Arc<Mob>> {
             ConstructedGolem::Snow => "snow_golem",
         };
         let spec = entity_spec_by_name(name)?;
-        if mobs().lock().unwrap_or_else(|e| e.into_inner()).len() >= MOB_CAP {
+        if mobs().lock_unpoison().len() >= MOB_CAP {
             return None;
         }
         let air = reg.state_of("minecraft:air", None);
@@ -4087,7 +4069,7 @@ fn live_construct_golem(dim: DimId, pumpkin: BlockPos) -> Option<Arc<Mob>> {
             (pumpkin.0 as f64 + 0.5, (pumpkin.1 - 2) as f64, pumpkin.2 as f64 + 0.5, 0.0, 0.0),
             spec.max_health, None,
         );
-        mobs().lock().unwrap_or_else(|e| e.into_inner()).push(mob.clone());
+        mobs().lock_unpoison().push(mob.clone());
         let state = match kind {
             ConstructedGolem::Iron => NativeUtilityState::Iron(IronGolemState { player_created: true }),
             ConstructedGolem::Snow => NativeUtilityState::Snow(SnowGolemState::default()),
@@ -4210,12 +4192,12 @@ type VillagerHostileSight = (DimId, (f64, f64, f64), f32, &'static str);
 fn live_villager_sensor_snapshot() -> (HashMap<i32, VillagerEntitySight>, Vec<VillagerHostileSight>) {
     let mut villagers = HashMap::new();
     let mut hostiles = Vec::new();
-    for mob in mobs().lock().unwrap_or_else(|e| e.into_inner()).iter() {
+    for mob in mobs().lock_unpoison().iter() {
         if !village_mob_alive(mob) {
             continue;
         }
         let Some(spec) = entity_spec_by_id(mob.etype) else { continue };
-        let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let (x, y, z, ..) = *mob.pos.lock_unpoison();
         if spec.name == "minecraft:villager" {
             villagers.insert(mob.eid, (mob.dim, (x, y, z), spec.eye_height));
         } else if villager_hostile_detection_radius(spec.name).is_some() {
@@ -4498,10 +4480,10 @@ fn live_village_golem_tick(_tick: u64) {
     if !world_time.is_multiple_of(VILLAGER_GOLEM_PANIC_INTERVAL) {
         return;
     }
-    if village_lock(live_villagers()).is_empty() {
+    if live_villagers().lock_unpoison().is_empty() {
         return;
     }
-    let snapshots: Vec<_> = mobs().lock().unwrap_or_else(|e| e.into_inner())
+    let snapshots: Vec<_> = mobs().lock_unpoison()
         .iter().filter(|mob| village_mob_alive(mob))
         .map(|mob| (mob.eid, mob.dim, village_mob_block_pos(mob), mob.etype)).collect();
     let villager_type = name_to_etype("villager");
@@ -4519,7 +4501,7 @@ fn live_village_golem_tick(_tick: u64) {
     let sensor_tick = world_time.is_multiple_of(VILLAGER_GOLEM_SENSOR_INTERVAL);
     let mut spawn_votes: HashMap<i32, (DimId, BlockPos, bool)> = HashMap::new();
     {
-        let mut villagers = live_villagers().lock().unwrap_or_else(|e| e.into_inner());
+        let mut villagers = live_villagers().lock_unpoison();
         if sensor_tick {
             for (&eid, villager) in villagers.iter_mut() {
                 let Some(&(dim, pos)) = positions.get(&eid) else { continue };
@@ -4574,7 +4556,7 @@ fn live_village_golem_tick(_tick: u64) {
             // stamped overlapping villagers. Re-run the vote against the live
             // memory so one village cannot create duplicate defenders at once.
             let still_allowed = {
-                let villagers = live_villagers().lock().unwrap_or_else(|e| e.into_inner());
+                let villagers = live_villagers().lock_unpoison();
                 let gathered = gather_golem_summoners(center, dim, &positions, &villagers, world_time);
                 village_golem_spawn_allowed(gathered.len(), panicking)
             };
@@ -4582,7 +4564,7 @@ fn live_village_golem_tick(_tick: u64) {
                 continue;
             }
             with_save_guard(|| {
-                let mut current = mobs().lock().unwrap_or_else(|e| e.into_inner());
+                let mut current = mobs().lock_unpoison();
                 let mob = new_live_mob(spec.id, dim,
                     (x as f64 + 0.5, y as f64, z as f64 + 0.5, 0.0, 0.0), spec.max_health, None);
                 current.push(mob.clone());
@@ -4591,7 +4573,7 @@ fn live_village_golem_tick(_tick: u64) {
                     .insert(mob.eid, NativeUtilityState::Iron(IronGolemState { player_created: false }));
             });
             stamp_golem_detected(
-                &mut live_villagers().lock().unwrap_or_else(|e| e.into_inner()),
+                &mut live_villagers().lock_unpoison(),
                 &box_villagers,
                 world_time,
             );
@@ -4611,7 +4593,7 @@ fn live_utility_mob_tick(tick: u64) {
     let parrot_type = name_to_etype("parrot");
     let panda_type = name_to_etype("panda");
     let relevant: Vec<Arc<Mob>> = mobs()
-        .lock().unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .iter()
         .filter(|mob| {
             [
@@ -4630,7 +4612,7 @@ fn live_utility_mob_tick(tick: u64) {
         .cloned()
         .collect();
     let alive = tick.is_multiple_of(400).then(|| {
-        mobs().lock().unwrap_or_else(|e| e.into_inner())
+        mobs().lock_unpoison()
             .iter().map(|mob| mob.eid).collect::<HashSet<i32>>()
     });
     if let Some(alive) = alive {
@@ -4640,8 +4622,8 @@ fn live_utility_mob_tick(tick: u64) {
     if relevant.is_empty() { return; }
     let Some(reg) = crate::block_registry::breg() else { return };
     for mob in relevant {
-        if *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0 { continue; }
-        let (x, y, z, yaw, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        if *mob.hp.lock_unpoison() <= 0.0 { continue; }
+        let (x, y, z, yaw, ..) = *mob.pos.lock_unpoison();
         let (bx, by, bz) = (x.floor() as i32, y.floor() as i32, z.floor() as i32);
         if Some(mob.etype) == axolotl_type {
             let rain_exposed = mob.dim == DimId::Overworld
@@ -4654,7 +4636,7 @@ fn live_utility_mob_tick(tick: u64) {
             });
             let (dmg, heal_to) = {
                 let mut states = live_native_utility_states();
-                let cur_hp = *mob.hp.lock().unwrap_or_else(|e| e.into_inner());
+                let cur_hp = *mob.hp.lock_unpoison();
                 let mut tmp_hp = cur_hp;
                 let state = states.entry(mob.eid).or_insert_with(|| NativeUtilityState::Axolotl(AxolotlState::new(cur_hp)));
                 if let NativeUtilityState::Axolotl(axolotl) = state {
@@ -4674,7 +4656,7 @@ fn live_utility_mob_tick(tick: u64) {
                     MobDeathMode::Env { in_lava: false },
                 );
             } else if let Some(new_hp) = heal_to {
-                *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) = new_hp;
+                *mob.hp.lock_unpoison() = new_hp;
             }
         } else if Some(mob.etype) == snow_type {
             // `SnowGolem.aiStep`: `level().getBiome(blockPosition()).is(
@@ -4699,7 +4681,7 @@ fn live_utility_mob_tick(tick: u64) {
                 let mut states = live_native_utility_states();
                 let state = states.entry(mob.eid).or_insert_with(|| NativeUtilityState::Snow(SnowGolemState::default()));
                 if let NativeUtilityState::Snow(_) = state {
-                    let cur_hp = *mob.hp.lock().unwrap_or_else(|e| e.into_inner());
+                    let cur_hp = *mob.hp.lock_unpoison();
                     let mut tmp_hp = cur_hp;
                     let place = SnowGolemState::environment_tick(&mut tmp_hp, hot, snow_here);
                     (place, (cur_hp - tmp_hp).max(0.0))
@@ -4742,13 +4724,13 @@ fn live_utility_mob_tick(tick: u64) {
                 live_camel_toggle_sitting(mob.eid);
             }
             if sitting {
-                *mob.vel.lock().unwrap_or_else(|e| e.into_inner()) = [0.0; 3];
+                *mob.vel.lock_unpoison() = [0.0; 3];
             } else {
                 // `Camel.saddle` rider jump input fires the dash on its
                 // 55-tick cooldown — the same `ServerboundPlayerInputPacket`
                 // bit0 the steering map stores per vehicle.
                 let dash_input = {
-                    let live = mounts().lock().unwrap_or_else(|e| e.into_inner());
+                    let live = mounts().lock_unpoison();
                     !live.registry.passengers_of(mob.eid).is_empty()
                         && live
                             .steering
@@ -4762,7 +4744,7 @@ fn live_utility_mob_tick(tick: u64) {
         } else if Some(mob.etype) == allay_type {
             // Vanilla `Allay.tick`: once ticked with `duplicationCooldown <= 0`,
             // `DATA_CAN_DUPLICATE` becomes true (`CanDuplicate: 1b`).
-            let mut extras = data_entity_extras().lock().unwrap_or_else(|e| e.into_inner());
+            let mut extras = data_entity_extras().lock_unpoison();
             let cd = with_entity_key(mob.eid, |key| {
                 extras
                     .get(key)
@@ -4966,7 +4948,7 @@ type PendingRaidDeath = (i32, DimId, [f64; 3]);
 
 
 fn live_raid_note_death(eid: i32, dim: DimId, pos: [f64; 3]) {
-    if !village_lock(live_raid_mobs()).contains_key(&eid) {
+    if !live_raid_mobs().lock_unpoison().contains_key(&eid) {
         return;
     }
     let mut pending = live_raid_pending_deaths();
@@ -4988,7 +4970,7 @@ fn live_poi_scan(dim: DimId, center: BlockPos) -> usize {
     };
     let min_y = (center.1 - LIVE_POI_SCAN_RADIUS).max(dim.min_y());
     let max_y = (center.1 + LIVE_POI_SCAN_RADIUS).min(dim.min_y() + dim.height() - 1);
-    let mut registries = village_lock(live_pois());
+    let mut registries = live_pois().lock_unpoison();
     scan_poi_box(
         registries.entry(dim).or_default(),
         reg,
@@ -5023,7 +5005,7 @@ fn village_poi_import(dim: DimId, records: &[PoiStoredRecord]) -> usize {
     if records.is_empty() {
         return 0;
     }
-    let mut registries = village_lock(live_pois());
+    let mut registries = live_pois().lock_unpoison();
     let pois = registries.entry(dim).or_default();
     for record in records {
         pois.insert_persisted(record);
@@ -5041,7 +5023,7 @@ fn village_poi_import(dim: DimId, records: &[PoiStoredRecord]) -> usize {
 /// key here and the writer never has to re-derive it. Records are ordered by
 /// position, which makes the encoded section byte-stable across saves.
 fn village_poi_export() -> Vec<(DimId, i32, i32, i32, Vec<PoiStoredRecord>)> {
-    let registries = village_lock(live_pois());
+    let registries = live_pois().lock_unpoison();
     let mut out: Vec<(DimId, i32, i32, i32, Vec<PoiStoredRecord>)> = Vec::new();
     for (&dim, registry) in registries.iter() {
         let mut sections: std::collections::BTreeMap<(i32, i32, i32), Vec<PoiStoredRecord>> =
@@ -5069,7 +5051,7 @@ fn village_poi_export() -> Vec<(DimId, i32, i32, i32, Vec<PoiStoredRecord>)> {
 /// imported `poi/r.<rx>.<rz>.mca` sections alone, so no scan taken against the
 /// previous world survives into the new one.
 fn village_poi_reset() {
-    village_lock(live_pois()).clear();
+    live_pois().lock_unpoison().clear();
 }
 
 // ---------- Vanilla 1.21.1 trade pools ----------
@@ -5414,7 +5396,7 @@ fn mod_villager_profession_for_workstation(block_name: &str) -> Option<String> {
         return None;
     }
     let block = megu_core::id::ResourceLocation::parse(block_name).ok()?;
-    village_lock(mod_villager_registry())
+    mod_villager_registry().lock_unpoison()
         .workstations
         .get(block.as_str())
         .cloned()
@@ -5559,7 +5541,7 @@ pub(crate) fn register_mod_villager_profession(
         return Err("mod villager profession contains an invalid trade blueprint".to_owned());
     }
     let id = profession.as_str().to_owned();
-    let mut registry = village_lock(mod_villager_registry());
+    let mut registry = mod_villager_registry().lock_unpoison();
     if registry.professions.len() >= MAX_MOD_VILLAGER_PROFESSIONS {
         return Err("mod villager profession registry is full".to_owned());
     }
@@ -5591,7 +5573,7 @@ pub(crate) fn register_mod_villager_trade(
         return Err("mod villager trade blueprint is invalid".to_owned());
     }
     let profession = mod_resource(profession, "profession")?;
-    let mut registry = village_lock(mod_villager_registry());
+    let mut registry = mod_villager_registry().lock_unpoison();
     if registry.blueprint_count() >= MAX_MOD_VILLAGER_BLUEPRINTS {
         return Err("mod villager trade blueprint cap reached".to_owned());
     }
@@ -5618,7 +5600,7 @@ pub(crate) fn register_mod_wanderer_trade(
     if !offer.valid() {
         return Err("mod wanderer trade blueprint is invalid".to_owned());
     }
-    let mut registry = village_lock(mod_villager_registry());
+    let mut registry = mod_villager_registry().lock_unpoison();
     if registry.blueprint_count() >= MAX_MOD_VILLAGER_BLUEPRINTS {
         return Err("mod villager trade blueprint cap reached".to_owned());
     }
@@ -5638,7 +5620,7 @@ pub(crate) fn register_mod_villager_hostile(
     if !radius.is_finite() || !(0.0 < radius && radius <= 64.0) {
         return Err(format!("mod villager hostile radius {radius} is outside (0, 64]"));
     }
-    let mut registry = village_lock(mod_villager_registry());
+    let mut registry = mod_villager_registry().lock_unpoison();
     if !registry.hostiles.contains_key(&entity) && registry.hostiles.len() >= MAX_MOD_VILLAGER_HOSTILES {
         return Err("mod villager hostile registry is full".to_owned());
     }
@@ -5651,7 +5633,7 @@ pub(crate) fn register_mod_villager_hostile(
 /// Drop every mod profession, POI, trade and hostile registration. Used by
 /// datapack reload and by tests so registrations never leak between cases.
 pub(crate) fn clear_mod_villager_registries() {
-    *village_lock(mod_villager_registry()) = ModVillagerRegistry::default();
+    *mod_villager_registry().lock_unpoison() = ModVillagerRegistry::default();
     MOD_VILLAGER_GATE.disarm();
 }
 
@@ -5671,7 +5653,7 @@ pub(crate) fn mod_villager_profession_work_sound(profession: &str) -> Option<Str
         return None;
     }
     let profession = megu_core::id::ResourceLocation::parse(profession).ok()?;
-    village_lock(mod_villager_registry())
+    mod_villager_registry().lock_unpoison()
         .professions
         .get(profession.as_str())
         .and_then(|mod_profession| mod_profession.work_sound.clone())
@@ -5693,7 +5675,7 @@ fn mod_villager_profession_id(villager: VillageUuid) -> Option<String> {
     if !MOD_VILLAGER_GATE.is_armed() {
         return None;
     }
-    village_lock(mod_villager_registry())
+    mod_villager_registry().lock_unpoison()
         .villager_professions
         .get(&villager)
         .cloned()
@@ -5703,7 +5685,7 @@ fn set_mod_villager_profession(villager: VillageUuid, profession: Option<String>
     if !MOD_VILLAGER_GATE.is_armed() {
         return;
     }
-    let mut registry = village_lock(mod_villager_registry());
+    let mut registry = mod_villager_registry().lock_unpoison();
     match profession {
         Some(id) => {
             registry.villager_professions.insert(villager, id);
@@ -5723,7 +5705,7 @@ fn mod_villager_hostile_radius(entity_name: &str) -> Option<f64> {
         return None;
     }
     let entity = megu_core::id::ResourceLocation::parse(entity_name).ok()?;
-    village_lock(mod_villager_registry())
+    mod_villager_registry().lock_unpoison()
         .hostiles
         .get(entity.as_str())
         .copied()
@@ -5739,7 +5721,7 @@ fn mod_trade_candidates(
     if !MOD_VILLAGER_GATE.is_armed() {
         return Vec::new();
     }
-    let registry = village_lock(mod_villager_registry());
+    let registry = mod_villager_registry().lock_unpoison();
     let mut candidates = Vec::new();
     if let VillagerProfessionKey::Mod(id) = profession {
         if let Some(mod_profession) = registry.professions.get(id) {
@@ -6036,7 +6018,7 @@ fn wandering_trader_offers(mut roll: impl FnMut(usize) -> usize) -> Vec<Merchant
         .map(TradeCandidate::Vanilla)
         .collect();
     if MOD_VILLAGER_GATE.is_armed() {
-        let registry = village_lock(mod_villager_registry());
+        let registry = mod_villager_registry().lock_unpoison();
         for (pool, candidates) in [
             (ModWandererPool::Common, &mut common),
             (ModWandererPool::Rare, &mut rare),
@@ -6062,7 +6044,7 @@ fn wandering_trader_offers(mut roll: impl FnMut(usize) -> usize) -> Vec<Merchant
 /// and before a merchant opens.
 fn live_villager_bind_pois(dim: DimId, position: BlockPos, villager: &mut Villager) {
     live_poi_scan(dim, position);
-    let mut registries = village_lock(live_pois());
+    let mut registries = live_pois().lock_unpoison();
     let pois = registries.entry(dim).or_default();
     // Re-attach the bindings this villager's save restored before the scan's
     // records are consulted: the position is the holder side of a ticket the
@@ -6236,21 +6218,17 @@ fn hero_gift_cooldown(roll: u32) -> u32 {
     600 + roll % 6_001
 }
 
-fn village_lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|error| error.into_inner())
-}
-
 fn village_mob_alive(mob: &Mob) -> bool {
-    *village_lock(&mob.hp) > 0.0
+    *mob.hp.lock_unpoison() > 0.0
 }
 
 fn village_mob_block_pos(mob: &Mob) -> BlockPos {
-    let (x, y, z, ..) = *village_lock(&mob.pos);
+    let (x, y, z, ..) = *mob.pos.lock_unpoison();
     (x.floor() as i32, y.floor() as i32, z.floor() as i32)
 }
 
 fn with_village_pois<T>(dim: DimId, f: impl FnOnce(&PoiRegistry) -> T) -> T {
-    let registries = village_lock(live_pois());
+    let registries = live_pois().lock_unpoison();
     match registries.get(&dim) {
         Some(pois) => f(pois),
         None => f(&PoiRegistry::default()),
@@ -6282,10 +6260,10 @@ fn convert_dead_villagers(
         if percent == 0 || world_rng::next_below(100) >= u32::from(percent) || !can_spawn {
             continue;
         }
-        let age_ticks = village_lock(live_villager_family_states())
+        let age_ticks = live_villager_family_states().lock_unpoison()
             .get(&eid)
             .map_or(0, |state| state.age_ticks);
-        let data = village_lock(live_villagers())
+        let data = live_villagers().lock_unpoison()
             .get(&eid)
             .map(|villager| {
                 (
@@ -6301,7 +6279,7 @@ fn convert_dead_villagers(
         if let Some(zombie) = live_spawn_named(dim, "zombie_villager", (
             f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5, 0.0, 0.0,
         )) {
-            village_lock(live_zombie_villager_data()).insert(zombie.eid, data);
+            live_zombie_villager_data().lock_unpoison().insert(zombie.eid, data);
         }
     }
 }
@@ -6310,13 +6288,13 @@ fn live_villager_locations() -> Vec<VillagerLocation> {
     let villager_type = name_to_etype("villager");
     let mut live = Vec::new();
     let mut dead = Vec::new();
-    let mobs = village_lock(mobs());
+    let mobs = mobs().lock_unpoison();
     for mob in mobs.iter().filter(|mob| Some(mob.etype) == villager_type) {
         let position = village_mob_block_pos(mob);
         if village_mob_alive(mob) {
             live.push((mob.eid, mob.uuid, mob.dim, position));
         } else {
-            let hurt_tick = *mob.last_hurt_tick.lock().unwrap_or_else(|e| e.into_inner());
+            let hurt_tick = *mob.last_hurt_tick.lock_unpoison();
             dead.push((mob.eid, mob.dim, position, hurt_tick));
         }
     }
@@ -6346,7 +6324,7 @@ fn live_villager_locations() -> Vec<VillagerLocation> {
 fn live_villager_tick(tick: u64) {
     live_drain_pending_trade_orbs();
     let live = live_villager_locations();
-    let mut villagers = village_lock(live_villagers());
+    let mut villagers = live_villagers().lock_unpoison();
     if live.is_empty() && villagers.is_empty() {
         return;
     }
@@ -6355,7 +6333,7 @@ fn live_villager_tick(tick: u64) {
     // goes; without this a village stays claimed by ghosts.
     let mut registries = None;
     for (_, mut villager) in villagers.extract_if(|eid, _| !live_eids.contains(eid)) {
-        let registries = registries.get_or_insert_with(|| village_lock(live_pois()));
+        let registries = registries.get_or_insert_with(|| live_pois().lock_unpoison());
         for pois in registries.values_mut() {
             villager.release_pois(pois);
         }
@@ -6373,7 +6351,7 @@ fn live_villager_tick(tick: u64) {
     let sensor_reg = crate::block_registry::breg();
     let mut panic_states = villager_panic_states();
     panic_states.retain(|eid, _| live_eids.contains(eid));
-    let mut family = village_lock(live_villager_family_states());
+    let mut family = live_villager_family_states().lock_unpoison();
     family.retain(|eid, _| live_eids.contains(eid));
     let mut farmer_jobs = Vec::new();
     let mut brain_moves: Vec<(i32, DimId, BlockPos, VillagerActivity)> = Vec::new();
@@ -6417,7 +6395,7 @@ fn live_villager_tick(tick: u64) {
             }
             _ => false,
         };
-        let raid_panicking = village_lock(saved_raids()).iter().any(|(rdim, raid)| {
+        let raid_panicking = saved_raids().lock_unpoison().iter().any(|(rdim, raid)| {
             *rdim == dim && raid.state == RaidState::InProgress && villager_within(position, raid.center, 64)
         });
         let panicking = hostile_seen || raid_panicking;
@@ -6479,7 +6457,7 @@ fn live_villager_tick(tick: u64) {
         if let Some(reg) = breg() {
             for (eid, dim, position, site) in farmer_jobs {
                 if let Some(points) = farmer_harvest_replant_nearby_crop(reg, dim, position, site) {
-                    if let Some(state) = village_lock(live_villager_family_states()).get_mut(&eid)
+                    if let Some(state) = live_villager_family_states().lock_unpoison().get_mut(&eid)
                     {
                         state.food_points = (state.food_points + points).min(24);
                     }
@@ -6514,11 +6492,11 @@ fn live_villager_collect_food(live: &[(i32, VillageUuid, DimId, BlockPos)]) {
     }
     let live_eids: HashSet<i32> = live.iter().map(|&(eid, ..)| eid).collect();
     {
-        let mut invs = village_lock(live_villager_inventories());
+        let mut invs = live_villager_inventories().lock_unpoison();
         invs.retain(|eid, _| live_eids.contains(eid));
     }
     let adult_eids: HashSet<i32> = {
-        let family = village_lock(live_villager_family_states());
+        let family = live_villager_family_states().lock_unpoison();
         live.iter()
             .filter(|&&(eid, ..)| family.get(&eid).is_none_or(|st| st.age_ticks >= 0))
             .map(|&(eid, ..)| eid)
@@ -6528,19 +6506,19 @@ fn live_villager_collect_food(live: &[(i32, VillageUuid, DimId, BlockPos)]) {
         return;
     }
     let positions: Vec<(i32, DimId, [f64; 3])> = {
-        let current = mobs().lock().unwrap_or_else(|e| e.into_inner());
+        let current = mobs().lock_unpoison();
         current
             .iter()
             .filter(|m| adult_eids.contains(&m.eid) && village_mob_alive(m))
             .map(|m| {
-                let (x, y, z, ..) = *m.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let (x, y, z, ..) = *m.pos.lock_unpoison();
                 (m.eid, m.dim, [x, y, z])
             })
             .collect()
     };
     for (eid, dim, at) in positions {
         let picked = with_save_guard(|| {
-            let mut ground = drops().lock().unwrap_or_else(|e| e.into_inner());
+            let mut ground = drops().lock_unpoison();
             let idx = ground.iter().position(|drop| {
                 dim == DimId::Overworld
                     && drop.target.is_none()
@@ -6564,7 +6542,7 @@ fn live_villager_collect_food(live: &[(i32, VillageUuid, DimId, BlockPos)]) {
             continue;
         };
         {
-            let mut invs = village_lock(live_villager_inventories());
+            let mut invs = live_villager_inventories().lock_unpoison();
             let slots = invs.entry(eid).or_default();
             let mut rem = stack.1;
             for existing in slots.iter_mut() {
@@ -6582,7 +6560,7 @@ fn live_villager_collect_food(live: &[(i32, VillageUuid, DimId, BlockPos)]) {
             }
         }
         {
-            let mut family = village_lock(live_villager_family_states());
+            let mut family = live_villager_family_states().lock_unpoison();
             family.entry(eid).or_default().food_points += points;
         }
         broadcast_seen(drop_eid, |_c| (0x6f, collect_pkt(drop_eid, eid, count)));
@@ -6591,7 +6569,7 @@ fn live_villager_collect_food(live: &[(i32, VillageUuid, DimId, BlockPos)]) {
 }
 
 pub(crate) fn live_villager_inventory_nbt(eid: i32) -> Option<ExecTag> {
-    let invs = village_lock(live_villager_inventories());
+    let invs = live_villager_inventories().lock_unpoison();
     let slots = invs.get(&eid)?;
     if slots.is_empty() {
         return None;
@@ -6618,14 +6596,14 @@ pub(crate) fn try_zombify_killed_villager(
         return false;
     }
     let (profession, mod_profession, xp, offers) = {
-        let mut villagers = village_lock(live_villagers());
+        let mut villagers = live_villagers().lock_unpoison();
         villagers
             .remove(&villager_eid)
             .map(|v| (v.profession, None, v.villager_xp, v.offers))
             .unwrap_or((VillagerProfession::None, None, 0, Vec::new()))
     };
     let age_ticks = {
-        let mut family = village_lock(live_villager_family_states());
+        let mut family = live_villager_family_states().lock_unpoison();
         family.remove(&villager_eid).map_or(0, |st| st.age_ticks)
     };
     let Some(zombie) = live_spawn_named(
@@ -6636,8 +6614,7 @@ pub(crate) fn try_zombify_killed_villager(
         return false;
     };
     live_zombie_villager_data()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .insert(
             zombie.eid,
             (profession, mod_profession, xp, offers, age_ticks),
@@ -6647,8 +6624,7 @@ pub(crate) fn try_zombify_killed_villager(
 
 pub(crate) fn live_zombie_villager_nbt_data(eid: i32) -> (i32, Option<(String, i32)>) {
     if let Some(cure) = live_zombie_villager_cures()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&eid)
     {
         return (
@@ -6660,8 +6636,7 @@ pub(crate) fn live_zombie_villager_nbt_data(eid: i32) -> (i32, Option<(String, i
         );
     }
     if let Some((prof, _, xp, _, _)) = live_zombie_villager_data()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&eid)
     {
         return (
@@ -6677,8 +6652,7 @@ pub(crate) fn live_zombie_villager_nbt_data(eid: i32) -> (i32, Option<(String, i
 
 pub(crate) fn register_live_wandering_trader(eid: i32) {
     let mut traders = live_wandering_traders()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     // Vanilla `WanderingTrader` initializes `despawnDelay = 0`; only
     // `WanderingTraderSpawner` sets `48000` on natural spawns.
     traders.entry(eid).or_insert_with(|| LiveWanderingTrader {
@@ -6692,8 +6666,7 @@ pub(crate) fn live_wandering_trader_nbt_data(eid: i32) -> (i32, ExecTag) {
     register_live_wandering_trader(eid);
     let (despawn_delay, offers) = {
         let traders = live_wandering_traders()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         traders
             .get(&eid)
             .map(|t| (t.despawn_delay as i32, t.offers.clone()))
@@ -6752,7 +6725,7 @@ fn live_villager_step_brain_targets(moves: &[(i32, DimId, BlockPos, VillagerActi
         return;
     };
     let live_by_eid: HashMap<i32, Arc<Mob>> = {
-        let current = mobs().lock().unwrap_or_else(|e| e.into_inner());
+        let current = mobs().lock_unpoison();
         current
             .iter()
             .filter(|mob| village_mob_alive(mob))
@@ -6766,7 +6739,7 @@ fn live_villager_step_brain_targets(moves: &[(i32, DimId, BlockPos, VillagerActi
         if mob.dim != dim {
             continue;
         }
-        let (x, y, z, _yaw, pitch) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let (x, y, z, _yaw, pitch) = *mob.pos.lock_unpoison();
         let dx = f64::from(tx) + 0.5 - x;
         let dz = f64::from(tz) + 0.5 - z;
         let dist = dx.hypot(dz);
@@ -6800,7 +6773,7 @@ fn live_villager_step_brain_targets(moves: &[(i32, DimId, BlockPos, VillagerActi
             continue;
         };
         let new_yaw = (-dx).atan2(dz).to_degrees() as f32;
-        *mob.pos.lock().unwrap_or_else(|e| e.into_inner()) = (nx, ny, nz, new_yaw, pitch);
+        *mob.pos.lock_unpoison() = (nx, ny, nz, new_yaw, pitch);
         broadcast_seen(mob.eid, |_| {
             (0x70, entity_teleport(mob.eid, nx, ny, nz, new_yaw, pitch, true))
         });
@@ -6819,7 +6792,7 @@ fn live_villager_hero_gift(
         cdim == dim && (x - f64::from(position.0)).powi(2)
             + (y - f64::from(position.1)).powi(2)
             + (z - f64::from(position.2)).powi(2) <= 25.0
-            && village_lock(&client.effs).iter().any(|eff| eff.id == effect)
+            && client.effs.lock_unpoison().iter().any(|eff| eff.id == effect)
     });
     let Some(hero) = hero else { return 0 };
     let roll = world_rng::next_below(u32::MAX);
@@ -6840,7 +6813,7 @@ fn live_villager_hero_gift(
 /// Food sharing and breeding run on the once-per-second brain tick.
 fn live_villager_breeding(live: &[VillagerLocation]) {
     let mut breeding = Vec::new();
-    let mut family = village_lock(live_villager_family_states());
+    let mut family = live_villager_family_states().lock_unpoison();
     for (i, &(aeid, _, adim, apos)) in live.iter().enumerate() {
         for &(beid, _, bdim, bpos) in &live[i + 1..] {
             if adim != bdim || !villager_within(apos, bpos, 3) { continue; }
@@ -6867,7 +6840,7 @@ fn live_villager_breeding(live: &[VillagerLocation]) {
             let willing = [aeid, beid].into_iter()
                 .all(|eid| villager_willing(family[&eid].food_points));
             if !willing { continue; }
-            let registries = village_lock(live_pois());
+            let registries = live_pois().lock_unpoison();
             if !registries.get(&adim).is_some_and(|pois| villager_can_breed(pois, apos, 48, 2)) {
                 continue;
             }
@@ -6878,13 +6851,13 @@ fn live_villager_breeding(live: &[VillagerLocation]) {
     drop(family);
     for (aeid, beid, dim, apos, bpos) in breeding {
         with_save_guard(|| {
-            let mut family = village_lock(live_villager_family_states());
+            let mut family = live_villager_family_states().lock_unpoison();
             if ![aeid, beid].into_iter().all(|eid| family.get(&eid)
                 .is_some_and(|state| villager_willing(state.food_points)))
             {
                 return;
             }
-            let both_alive = village_lock(mobs()).iter()
+            let both_alive = mobs().lock_unpoison().iter()
                 .filter(|mob| [aeid, beid].contains(&mob.eid)
                     && village_mob_alive(mob))
                 .count() == 2;
@@ -6920,14 +6893,14 @@ fn live_villager_breeding(live: &[VillagerLocation]) {
 /// Advance zombie-villager curing timers. Completion respawns the villager,
 /// restores profession/XP/offers, and records the curer gossip discount.
 fn live_zombie_villager_cure_tick() {
-    let mut cures = village_lock(live_zombie_villager_cures());
+    let mut cures = live_zombie_villager_cures().lock_unpoison();
     if cures.is_empty() { return; }
-    let positions: HashMap<_, _> = village_lock(mobs()).iter()
+    let positions: HashMap<_, _> = mobs().lock_unpoison().iter()
         .map(|mob| (mob.eid, (mob.dim, village_mob_block_pos(mob)))).collect();
     evict_live_villager_registry_overflow(&mut cures);
     cures.retain(|eid, _| positions.contains_key(eid));
     {
-        let mut data = village_lock(live_zombie_villager_data());
+        let mut data = live_zombie_villager_data().lock_unpoison();
         evict_live_villager_registry_overflow(&mut data);
         data.retain(|eid, _| positions.contains_key(eid));
     }
@@ -6958,7 +6931,7 @@ fn live_zombie_villager_cure_tick() {
 
     let mut discarded: HashMap<i32, Arc<Mob>> = HashMap::new();
     {
-        let live_mobs = village_lock(mobs());
+        let live_mobs = mobs().lock_unpoison();
         for (eid, ..) in &completed {
             if let Some(zombie) = live_mobs.iter().find(|mob| mob.eid == *eid) {
                 discarded.insert(*eid, zombie.clone());
@@ -6982,9 +6955,9 @@ fn live_zombie_villager_cure_tick() {
             villager.offers = offers;
             villager.gossip.cure(curer);
             set_mod_villager_profession(mob.uuid, mod_profession);
-            village_lock(live_villagers()).insert(mob.eid, villager);
+            live_villagers().lock_unpoison().insert(mob.eid, villager);
             if age_ticks < 0 {
-                village_lock(live_villager_family_states()).insert(
+                live_villager_family_states().lock_unpoison().insert(
                     mob.eid,
                     VillagerFamilyState {
                         age_ticks,
@@ -7138,7 +7111,7 @@ fn live_effect_id(name: &str) -> Option<i32> {
 /// `live_mob_player_effect` does for potion contact effects.
 fn live_grant_effect(client: &Client, id: i32, amp: i32, left: i32) {
     {
-        let mut effs = client.effs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut effs = client.effs.lock_unpoison();
         if effs
             .iter()
             .any(|eff| eff.id == id && eff.left >= left && eff.amp >= amp)
@@ -7156,7 +7129,7 @@ fn live_grant_effect(client: &Client, id: i32, amp: i32, left: i32) {
 }
 
 fn live_remove_effect(client: &Client, id: i32) {
-    client.effs.lock().unwrap_or_else(|e| e.into_inner()).retain(|eff| eff.id != id);
+    client.effs.lock_unpoison().retain(|eff| eff.id != id);
     let packet = remove_effect_pkt(client.eid, id);
     if let Ok(mut sock) = client.sock.lock() {
         let _ = send_packet(&mut sock, 0x43, packet.clone());
@@ -7182,7 +7155,7 @@ fn bad_omen_village_entry(client: &Client) -> bool {
     let (dim, x, y, z, ..) = client_dim_pos(client);
     let position = (x.floor() as i32, y.floor() as i32, z.floor() as i32);
     let in_village = {
-        let registries = village_lock(live_pois());
+        let registries = live_pois().lock_unpoison();
         registries.get(&dim).is_some_and(|pois| {
             pois.claimed_near(position)
                 .any(|(_, kind)| matches!(kind, PoiKind::Bed | PoiKind::Bell))
@@ -7194,7 +7167,7 @@ fn bad_omen_village_entry(client: &Client) -> bool {
     // `level.getRaidAt(pos)`: a live raid whose center sits inside the raid
     // tracking radius and already carries `getMaxRaidOmenLevel()` (5) keeps
     // Bad Omen from converting.
-    let raid_maxed = village_lock(saved_raids()).iter().any(|(raid_dim, raid)| {
+    let raid_maxed = saved_raids().lock_unpoison().iter().any(|(raid_dim, raid)| {
         *raid_dim == dim
             && raid.omen_level >= MAX_RAID_OMEN_LEVEL
             && villager_within(position, raid.center, RAID_TRACKING_RADIUS)
@@ -7203,7 +7176,7 @@ fn bad_omen_village_entry(client: &Client) -> bool {
         return false;
     }
     // `ServerPlayer.setRaidOmenPosition(blockPosition)`.
-    let mut origins = village_lock(live_raid_omen_origins());
+    let mut origins = live_raid_omen_origins().lock_unpoison();
     if origins.len() >= MAX_RAID_OMEN_ORIGINS && !origins.contains_key(&client.uuid) {
         if let Some(stale) = origins.keys().next().copied() {
             origins.remove(&stale);
@@ -7231,7 +7204,7 @@ fn raid_omen_expire_tick(client: &Client, amplifier: i32) {
     // position is consumed whether or not a raid can start — vanilla clears
     // it unconditionally once it was set.
     let Some((origin_dim, origin_pos)) =
-        village_lock(live_raid_omen_origins()).remove(&client.uuid)
+        live_raid_omen_origins().lock_unpoison().remove(&client.uuid)
     else {
         return;
     };
@@ -7253,7 +7226,7 @@ fn raid_omen_expire_tick(client: &Client, amplifier: i32) {
     // absorbs the omen level instead of a second raid stacking on it.
     let raid_center = live_raid_village_center(origin_dim, origin_pos);
     let extended = {
-        let mut raids = village_lock(saved_raids());
+        let mut raids = saved_raids().lock_unpoison();
         let tracking_sq = raid_tracking_dist_sqr();
         let found = raids
             .iter_mut()
@@ -7281,7 +7254,7 @@ fn raid_omen_expire_tick(client: &Client, amplifier: i32) {
         return;
     }
     let raid = {
-        let registries = village_lock(live_pois());
+        let registries = live_pois().lock_unpoison();
         registries.get(&origin_dim).and_then(|pois| {
             let mut omen = Some(RaidOmen {
                 bad_omen_level: omen_level,
@@ -7292,7 +7265,7 @@ fn raid_omen_expire_tick(client: &Client, amplifier: i32) {
     };
     if let Some(raid) = raid {
         live_raid_bossbar_write(origin_dim, raid.center, 0, 0, &clients);
-        village_lock(saved_raids()).push((origin_dim, raid));
+        saved_raids().lock_unpoison().push((origin_dim, raid));
     }
 }
 
@@ -7306,8 +7279,8 @@ fn live_wither_bossbar_tick() {
     let clients = client_snapshot();
     let mut live: Vec<(i32, i64, DimId, BlockPos, f32)> = Vec::new();
     {
-        let mob_list = village_lock(mobs());
-        let states = village_lock(live_mob_states());
+        let mob_list = mobs().lock_unpoison();
+        let states = live_mob_states().lock_unpoison();
         for mob in mob_list.iter() {
             if Some(mob.etype) != wither_etype {
                 continue;
@@ -7318,7 +7291,7 @@ fn live_wither_bossbar_tick() {
             else {
                 continue;
             };
-            let hp = *village_lock(&mob.hp);
+            let hp = *mob.hp.lock_unpoison();
             if hp <= 0.0 {
                 continue;
             }
@@ -7331,7 +7304,7 @@ fn live_wither_bossbar_tick() {
             ));
         }
     }
-    let mut bars = bossbars().lock().unwrap_or_else(|e| e.into_inner());
+    let mut bars = bossbars().lock_unpoison();
     let prefix = "megu:wither-";
     let live_ids: HashSet<String> =
         live.iter().map(|(eid, ..)| format!("{prefix}{eid}")).collect();
@@ -7426,18 +7399,18 @@ fn live_ender_dragon_bossbar_tick() {
     let dragon_etype = name_to_etype("ender_dragon");
     let clients = client_snapshot();
     let live_progress: Option<f32> = dragon_etype.and_then(|etype| {
-        let mob_list = village_lock(mobs());
+        let mob_list = mobs().lock_unpoison();
         let max_hp = default_mob_hp("ender_dragon").max(1.0);
         mob_list
             .iter()
             .filter(|mob| mob.dim == DimId::End && mob.etype == etype)
             .filter_map(|mob| {
-                let hp = *village_lock(&mob.hp);
+                let hp = *mob.hp.lock_unpoison();
                 (hp > 0.0).then_some((hp / max_hp).clamp(0.0, 1.0))
             })
             .next()
     });
-    let mut bars = bossbars().lock().unwrap_or_else(|e| e.into_inner());
+    let mut bars = bossbars().lock_unpoison();
     let Some(progress) = live_progress else {
         if let Some(bar) = bars.remove(DRAGON_BAR_ID) {
             let pkt = bossbar_pkt(DRAGON_BAR_ID, 1, Some(&bar));
@@ -7548,7 +7521,7 @@ fn live_raid_bossbar_write(
     let id = live_raid_bar_id(dim, center);
     let audience = live_raid_audience(clients, dim, center);
     if action == 1 {
-        let bar = bossbars().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        let bar = bossbars().lock_unpoison().remove(&id);
         let pkt = bossbar_pkt(&id, 1, bar.as_ref());
         for client in audience {
             if let Ok(mut sock) = client.sock.lock() {
@@ -7557,12 +7530,12 @@ fn live_raid_bossbar_write(
         }
         return;
     }
-    let total = village_lock(live_raid_wave_totals())
+    let total = live_raid_wave_totals().lock_unpoison()
         .get(&(dim, center))
         .copied()
         .unwrap_or(1)
         .max(1);
-    let mut bars = bossbars().lock().unwrap_or_else(|e| e.into_inner());
+    let mut bars = bossbars().lock_unpoison();
     let bar = bars.entry(id.clone()).or_insert_with(|| Bossbar {
         name: "Raid".into(),
         color: 1,
@@ -7665,7 +7638,7 @@ fn live_raid_spawn_wave(
         };
         let yaw = world_rng::next_below(360) as f32;
         let spawned = with_save_guard(|| {
-            let mut current = village_lock(mobs());
+            let mut current = mobs().lock_unpoison();
             if current.len() >= MOB_CAP {
                 return None;
             }
@@ -7687,13 +7660,13 @@ fn live_raid_spawn_wave(
             roster.insert(raider_id, (mob.uuid, wave.captain == Some(raider_id)));
             if !captain_spawned && matches!(kind, RaiderType::Vindicator | RaiderType::Evoker | RaiderType::Pillager) {
                 captain_spawned = true;
-                village_lock(live_raid_captains()).insert(mob.eid, (dim, center));
+                live_raid_captains().lock_unpoison().insert(mob.eid, (dim, center));
             }
-            village_lock(live_raid_mobs())
+            live_raid_mobs().lock_unpoison()
                 .insert(mob.eid, (dim, center, raider_id));
         }
     }
-    village_lock(live_raid_wave_totals())
+    live_raid_wave_totals().lock_unpoison()
         .insert((dim, center), remaining.len() as i32);
     (remaining, roster, first_raider_eid)
 }
@@ -7713,7 +7686,7 @@ fn bell_glowing_range_contains(bell: BlockPos, pos: BlockPos) -> bool {
 /// state; resetting it here makes the edge one-shot instead of a permanent
 /// glowing aura.
 fn live_consume_powered_bells(dim: DimId) -> Vec<BlockPos> {
-    let positions: Vec<BlockPos> = village_lock(live_pois())
+    let positions: Vec<BlockPos> = live_pois().lock_unpoison()
         .get(&dim)
         .map(|pois| {
             pois.records
@@ -7741,18 +7714,18 @@ fn live_consume_powered_bells(dim: DimId) -> Vec<BlockPos> {
 }
 
 fn live_apply_bell_glowing(dim: DimId, bell: BlockPos, tick: u64) {
-    let raiders: Vec<i32> = village_lock(live_raid_mobs())
+    let raiders: Vec<i32> = live_raid_mobs().lock_unpoison()
         .iter()
         .filter_map(|(&eid, &(rdim, _, _))| (rdim == dim).then_some(eid))
         .collect();
     if raiders.is_empty() {
         return;
     }
-    let mob_list = village_lock(mobs());
-    let mut glowing = village_lock(live_raid_glowing());
+    let mob_list = mobs().lock_unpoison();
+    let mut glowing = live_raid_glowing().lock_unpoison();
     for eid in raiders {
         let in_range = mob_list.iter().find(|mob| mob.eid == eid).is_some_and(|mob| {
-            let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let (x, y, z, ..) = *mob.pos.lock_unpoison();
             bell_glowing_range_contains(bell, (x.floor() as i32, y.floor() as i32, z.floor() as i32))
         });
         if !in_range {
@@ -7794,7 +7767,7 @@ fn live_raid_nearest_player(
 fn live_axolotl_support(client: &Client) {
     let Some(regen) = live_effect_id("regeneration") else { return };
     let (amp, left) = {
-        let effs = client.effs.lock().unwrap_or_else(|e| e.into_inner());
+        let effs = client.effs.lock_unpoison();
         effs.iter()
             .find(|eff| eff.id == regen)
             .map(|eff| (eff.amp, eff.left))
@@ -7821,17 +7794,16 @@ fn live_axolotl_kill_assist(killer: VillageUuid, clients: &[Arc<Client>]) {
     let (dim, x, y, z, ..) = client_dim_pos(client);
     let axolotl_type = name_to_etype("axolotl");
     let assisted = mobs()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .iter()
         .any(|mob| {
             if Some(mob.etype) != axolotl_type || mob.dim != dim {
                 return false;
             }
-            if *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0 {
+            if *mob.hp.lock_unpoison() <= 0.0 {
                 return false;
             }
-            let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let (mx, my, mz, ..) = *mob.pos.lock_unpoison();
             (mx - x).abs() <= 20.0 && (my - y).abs() <= 20.0 && (mz - z).abs() <= 20.0
         });
     if assisted {
@@ -7871,17 +7843,17 @@ fn live_raid_area_entity_ticking(
 /// bossbar mirroring the raid.
 fn live_raid_step() {
     let raid_dims = {
-        let raids = village_lock(saved_raids());
+        let raids = saved_raids().lock_unpoison();
         (!raids.is_empty()).then(|| raids.iter().map(|(dim, _)| *dim).collect::<HashSet<_>>())
     };
     if raid_dims.is_none() {
-        village_lock(live_raid_mobs()).clear();
-        village_lock(live_raid_captains()).clear();
-        village_lock(live_raid_wave_totals()).clear();
+        live_raid_mobs().lock_unpoison().clear();
+        live_raid_captains().lock_unpoison().clear();
+        live_raid_wave_totals().lock_unpoison().clear();
     }
     let now = TICK.load(Ordering::Relaxed);
     {
-        let mut glowing = village_lock(live_raid_glowing());
+        let mut glowing = live_raid_glowing().lock_unpoison();
         evict_live_villager_registry_overflow(&mut glowing);
         for (eid, _) in glowing.extract_if(|_, until| *until <= now) {
             broadcast_seen(eid, |_| (0x58, live_mob_metadata(eid, 0, 0, 0)));
@@ -7897,7 +7869,7 @@ fn live_raid_step() {
     // `Raid.tick`'s `active` recomputation: a raid whose village is not
     // entity-ticking is held still, and `Raid.updateRaiders` does not run, so
     // members that are merely out of sight keep their wave slot.
-    let ticking: HashMap<(DimId, BlockPos), bool> = village_lock(saved_raids())
+    let ticking: HashMap<(DimId, BlockPos), bool> = saved_raids().lock_unpoison()
         .iter()
         .map(|(dim, raid)| {
             (
@@ -7924,8 +7896,8 @@ fn live_raid_step() {
     let mut removed = Vec::new();
     let mut assist_killers = HashSet::new();
     {
-        let tracked = village_lock(live_raid_mobs());
-        let mob_list = village_lock(mobs());
+        let tracked = live_raid_mobs().lock_unpoison();
+        let mob_list = mobs().lock_unpoison();
         let pending: Vec<(i32, DimId, [f64; 3])> =
             std::mem::take(&mut *live_raid_pending_deaths());
         for (eid, dim, pos) in &pending {
@@ -7947,10 +7919,10 @@ fn live_raid_step() {
             }
             let mob = mob_list.iter().find(|mob| mob.eid == eid);
             match mob {
-                Some(mob) if *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0 => {
+                Some(mob) if *mob.hp.lock_unpoison() <= 0.0 => {
                     // Dead but still in the live list — the death lanes have
                     // not drained it yet.
-                    let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                    let (x, y, z, ..) = *mob.pos.lock_unpoison();
                     let killer = live_raid_nearest_player(&clients, dim, (x, y, z));
                     defeated.push((eid, dim, center, raider, killer));
                 }
@@ -7979,14 +7951,14 @@ fn live_raid_step() {
     // Keep the raid advance and its actual mobs in the same save transaction,
     // but release the raid registry before any spawn or network update.
     let (events, horns, ended, moved) = with_save_guard(|| {
-        let mut raids = village_lock(saved_raids());
+        let mut raids = saved_raids().lock_unpoison();
         let mut events = Vec::new();
         let mut moved: Vec<(DimId, BlockPos, BlockPos)> = Vec::new();
         if !defeated.is_empty() || !removed.is_empty() {
-            let mut tracked = village_lock(live_raid_mobs());
+            let mut tracked = live_raid_mobs().lock_unpoison();
             for (eid, dim, center, raider) in removed {
                 tracked.remove(&eid);
-                village_lock(live_raid_captains()).remove(&eid);
+                live_raid_captains().lock_unpoison().remove(&eid);
                 if let Some((_, raid)) = raids
                     .iter_mut()
                     .find(|(d, raid)| *d == dim && raid.center == center)
@@ -7995,7 +7967,7 @@ fn live_raid_step() {
                         // `Raid.G` shrinks with the member, so the bossbar
                         // denominator follows the live wave.
                         if let Some(total) =
-                            village_lock(live_raid_wave_totals()).get_mut(&(dim, center))
+                            live_raid_wave_totals().lock_unpoison().get_mut(&(dim, center))
                         {
                             *total = (*total - 1).max(1);
                         }
@@ -8004,10 +7976,10 @@ fn live_raid_step() {
             }
             for (eid, dim, center, raider, killer) in defeated {
                 tracked.remove(&eid);
-                if village_lock(live_raid_captains()).remove(&eid).is_some() {
+                if live_raid_captains().lock_unpoison().remove(&eid).is_some() {
                     if let Some(banner) = name_to_item("ominous_banner") {
-                        let pos = village_lock(mobs()).iter().find(|mob| mob.eid == eid)
-                            .map(|mob| *mob.pos.lock().unwrap_or_else(|e| e.into_inner()));
+                        let pos = mobs().lock_unpoison().iter().find(|mob| mob.eid == eid)
+                            .map(|mob| *mob.pos.lock_unpoison());
                         if let Some((x, y, z, ..)) = pos {
                             drop_spawn_in_dim(dim, DropSpawn {
                                 x, y, z, item: banner, cnt: 1, comps: Vec::new(), age: 0, target: None, thrower: killer,
@@ -8030,7 +8002,7 @@ fn live_raid_step() {
             // A raid restored from save_v2 has its roster but not the volatile
             // wave-start denominator. Rebuild it once from the wave table so
             // the bossbar drains against the original total rather than 1.
-            village_lock(live_raid_wave_totals()).entry((*dim, raid.center)).or_insert_with(|| {
+            live_raid_wave_totals().lock_unpoison().entry((*dim, raid.center)).or_insert_with(|| {
                 let total = if raid.waves_spawned > 0 {
                     let row = raid.waves_spawned.min(raid.regular_waves).saturating_sub(1);
                     RAID_BASE_WAVES.get(usize::from(row))
@@ -8065,9 +8037,9 @@ fn live_raid_step() {
             .map(|(dim, raid)| (*dim, raid.center))
             .collect();
         if !ended.is_empty() {
-            let mut tracked = village_lock(live_raid_mobs());
-            let mut totals = village_lock(live_raid_wave_totals());
-            let mut captains = village_lock(live_raid_captains());
+            let mut tracked = live_raid_mobs().lock_unpoison();
+            let mut totals = live_raid_wave_totals().lock_unpoison();
+            let mut captains = live_raid_captains().lock_unpoison();
             for (dim, center) in &ended {
                 captains.retain(|_, raid| *raid != (*dim, *center));
                 tracked.retain(|_, (d, c, _)| !(*d == *dim && *c == *center));
@@ -8083,7 +8055,7 @@ fn live_raid_step() {
             };
             let (remaining, roster, horn) = live_raid_spawn_wave(*dim, *center, *regular_waves, *wave);
             *count = remaining.len() as i32;
-            let mut raids = village_lock(saved_raids());
+            let mut raids = saved_raids().lock_unpoison();
             if let Some((_, raid)) = raids.iter_mut().find(|(d, raid)| {
                 *d == *dim && raid.center == *center && raid.waves_spawned == wave.number
             }) {
@@ -8098,17 +8070,17 @@ fn live_raid_step() {
     // volatile wave state to the new centre: the tracked raiders, the wave
     // denominator and the bossbar are all keyed by it.
     for (dim, before, after) in moved {
-        let mut totals = village_lock(live_raid_wave_totals());
+        let mut totals = live_raid_wave_totals().lock_unpoison();
         if let Some(total) = totals.remove(&(dim, before)) {
             totals.insert((dim, after), total);
         }
         drop(totals);
-        for tracked in village_lock(live_raid_mobs()).values_mut() {
+        for tracked in live_raid_mobs().lock_unpoison().values_mut() {
             if tracked.0 == dim && tracked.1 == before {
                 tracked.1 = after;
             }
         }
-        for captain in village_lock(live_raid_captains()).values_mut() {
+        for captain in live_raid_captains().lock_unpoison().values_mut() {
             if *captain == (dim, before) {
                 *captain = (dim, after);
             }
@@ -8154,10 +8126,10 @@ fn live_raid_step() {
                     .and_then(|uuid| clients.iter().find(|client| client.uuid == *uuid))
                     .map(|client| client.eid)
                     .unwrap_or(0);
-                let positions: Vec<(f64, f64, f64)> = village_lock(mobs()).iter()
+                let positions: Vec<(f64, f64, f64)> = mobs().lock_unpoison().iter()
                     .filter(|mob| mob.dim == dim && Some(mob.etype) == villager_etype)
                     .filter_map(|mob| {
-                        let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                        let (x, y, z, ..) = *mob.pos.lock_unpoison();
                         villager_within((x.floor() as i32, y.floor() as i32, z.floor() as i32), center, 64)
                             .then_some((x, y, z))
                     }).collect();
@@ -8984,8 +8956,7 @@ impl CatSpawnerWorld for LiveCatSpawnerWorld<'_> {
         // empty blocks at feet/head. `isValidSpawn` is the solid-face rule
         // already owned by the natural spawner's placement machinery.
         let (min_x, min_z, max_x, max_z) = world_border()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .bounds(border_now_ms());
         if !(min_x..max_x).contains(&f64::from(pos.0))
             || !(min_z..max_z).contains(&f64::from(pos.2))
@@ -9025,14 +8996,13 @@ impl CatSpawnerWorld for LiveCatSpawnerWorld<'_> {
             return 0;
         };
         mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .filter(|mob| {
                 if mob.dim != DimId::Overworld || mob.etype != cat_type {
                     return false;
                 }
-                let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let (x, y, z, ..) = *mob.pos.lock_unpoison();
                 cat_box_intersects(pos, horizontal, vertical, (x, y, z), spec.width, spec.height)
             })
             .count()
@@ -9142,7 +9112,7 @@ fn special_spawn_state() -> &'static Mutex<SpecialSpawnState> {
 fn live_spawn_named(dim: DimId, name: &str, pos: (f64, f64, f64, f32, f32)) -> Option<Arc<Mob>> {
     let spec = entity_spec_by_name(name)?;
     with_save_guard(|| {
-        let mut current = mobs().lock().unwrap_or_else(|e| e.into_inner());
+        let mut current = mobs().lock_unpoison();
         if current.len() >= MOB_CAP {
             return None;
         }
@@ -9192,7 +9162,7 @@ fn live_spawn_trader(dim: DimId, center: (f64, f64, f64)) -> bool {
             (bx as f64 + 0.5, by as f64, bz as f64 + 0.5, yaw, 0.0),
         ) {
             let offers = wandering_trader_offers(|bound| world_rng::next_below(bound as u32) as usize);
-            live_wandering_traders().lock().unwrap_or_else(|e| e.into_inner())
+            live_wandering_traders().lock_unpoison()
                 .insert(trader.eid, LiveWanderingTrader {
                     despawn_delay: WANDERING_TRADER_DESPAWN_TICKS,
                     offers,
@@ -9277,11 +9247,11 @@ fn living_warden_near(dim: DimId, pos: BlockPos, radius: f64) -> bool {
     let Some(warden_type) = name_to_etype("warden") else { return false };
     let center = (pos.0 as f64 + 0.5, pos.1 as f64, pos.2 as f64 + 0.5);
     let radius_sq = radius * radius;
-    mobs().lock().unwrap_or_else(|e| e.into_inner()).iter().any(|mob| {
+    mobs().lock_unpoison().iter().any(|mob| {
         mob.dim == dim && mob.etype == warden_type
-            && *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0
+            && *mob.hp.lock_unpoison() > 0.0
             && {
-                let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let (x, y, z, ..) = *mob.pos.lock_unpoison();
                 (x - center.0).powi(2) + (y - center.1).powi(2) + (z - center.2).powi(2) <= radius_sq
             }
     })
@@ -9320,7 +9290,7 @@ pub(crate) fn on_sculk_shrieker_vibration(
     let spawn_pos = find_warden_spawn_position(dim, shrieker_pos);
     let warden_nearby = living_warden_near(dim, shrieker_pos, WARDEN_DUPLICATE_CHECK_RADIUS);
     let result = {
-        let mut state = special_spawn_state().lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = special_spawn_state().lock_unpoison();
         process_sculk_shrieker_warning(
             &mut state,
             player_id,
@@ -9363,7 +9333,7 @@ pub(crate) fn on_sculk_shrieker_vibration(
 }
 
 pub(crate) fn live_villager_nbt_data(eid: i32) -> Option<(String, i32)> {
-    let villagers = village_lock(live_villagers());
+    let villagers = live_villagers().lock_unpoison();
     let villager = villagers.get(&eid)?;
     let prof = format!("minecraft:{}", villager.profession.id());
     Some((prof, villager.level() as i32))
@@ -9379,20 +9349,20 @@ pub(crate) fn apply_sculk_shrieker_darkness(dim: DimId, shrieker_pos: BlockPos) 
         f64::from(shrieker_pos.1) + 0.5,
         f64::from(shrieker_pos.2) + 0.5,
     );
-    let snap = clients().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let snap = clients().lock_unpoison().clone();
     for c in snap {
-        if *c.dim.lock().unwrap_or_else(|e| e.into_inner()) != dim {
+        if *c.dim.lock_unpoison() != dim {
             continue;
         }
-        let gm = *c.gm.lock().unwrap_or_else(|e| e.into_inner());
+        let gm = *c.gm.lock_unpoison();
         if gm == 1 || gm == 3 {
             continue;
         }
-        let (px, py, pz, ..) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let (px, py, pz, ..) = *c.pos.lock_unpoison();
         let d2 = (px - sx).powi(2) + (py - sy).powi(2) + (pz - sz).powi(2);
         if d2 <= 40.0 * 40.0 {
             {
-                let mut ef = c.effs.lock().unwrap_or_else(|e| e.into_inner());
+                let mut ef = c.effs.lock_unpoison();
                 ef.retain(|e| e.id != 32);
                 ef.push(Eff {
                     id: 32,
@@ -9402,7 +9372,7 @@ pub(crate) fn apply_sculk_shrieker_darkness(dim: DimId, shrieker_pos: BlockPos) 
             }
             let pk = entity_effect_pkt(c.eid, 32, 0, dur);
             let _ = send_packet(
-                &mut c.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                &mut c.sock.lock_unpoison(),
                 0x76,
                 pk.clone(),
             );
@@ -9460,17 +9430,17 @@ fn can_summon_shrieker_near(dim: DimId, bx: i32, by: i32, bz: i32) -> bool {
 fn live_special_spawn_tick(clients: &[Arc<Client>]) {
     let now = TICK.load(Ordering::Relaxed);
     let world_time = WORLD_TIME.load(Ordering::Relaxed);
-    let mut state = special_spawn_state().lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = special_spawn_state().lock_unpoison();
     let overworld_players: Vec<(VillageUuid, (f64, f64, f64), bool)> = clients
         .iter()
         .filter(|client| !client.is_spectator())
-        .filter(|client| *client.dim.lock().unwrap_or_else(|e| e.into_inner()) == DimId::Overworld)
+        .filter(|client| *client.dim.lock_unpoison() == DimId::Overworld)
         .map(|client| {
-            let (x, y, z, ..) = *client.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let (x, y, z, ..) = *client.pos.lock_unpoison();
             (
                 client.uuid,
                 (x, y, z),
-                client.sleeping.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
+                client.sleeping.lock_unpoison().is_some(),
             )
         })
         .collect();
@@ -9533,10 +9503,10 @@ fn live_special_spawn_tick(clients: &[Arc<Client>]) {
     drop(state);
     {
         let live_eids: HashSet<i32> = {
-            let mobs_guard = mobs().lock().unwrap_or_else(|e| e.into_inner());
+            let mobs_guard = mobs().lock_unpoison();
             mobs_guard.iter().map(|mob| mob.eid).collect()
         };
-        let mut traders = live_wandering_traders().lock().unwrap_or_else(|e| e.into_inner());
+        let mut traders = live_wandering_traders().lock_unpoison();
         if !traders.is_empty() {
             traders.retain(|eid, _| live_eids.contains(eid));
         }
@@ -9553,7 +9523,7 @@ fn live_special_spawn_tick(clients: &[Arc<Client>]) {
             // Retire from a mob snapshot so the trader store is never held while
             // the registry is locked.
             let retiring: Vec<Arc<Mob>> = {
-                let mob_list = mobs().lock().unwrap_or_else(|e| e.into_inner());
+                let mob_list = mobs().lock_unpoison();
                 expired
                     .iter()
                     .filter_map(|eid| mob_list.iter().find(|mob| mob.eid == *eid).cloned())
@@ -9563,11 +9533,11 @@ fn live_special_spawn_tick(clients: &[Arc<Client>]) {
                 traders.remove(&eid);
             }
             for mob in retiring {
-                *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
+                *mob.hp.lock_unpoison() = 0.0;
             }
         }
     }
-    let mut state = special_spawn_state().lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = special_spawn_state().lock_unpoison();
 
     // `PhantomSpawner`: every ~1-2 minutes sweep each unslept player.
     if now >= state.insomnia_next {
@@ -11960,7 +11930,7 @@ mod villager_raid_tests {
             villager.offers.clone(),
         );
         let claim_holds = {
-            let registries = live_pois().lock().unwrap_or_else(|e| e.into_inner());
+            let registries = live_pois().lock_unpoison();
             registries.get(&DimId::Overworld).is_some_and(|pois| {
                 pois.has_claim(
                     lectern,
@@ -12012,16 +11982,16 @@ mod villager_raid_tests {
     impl LiveRaidFixture {
         fn new() -> Self {
             Self {
-                clients: std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner())),
-                mob_list: std::mem::take(&mut *mobs().lock().unwrap_or_else(|e| e.into_inner())),
-                raids: std::mem::take(&mut *saved_raids().lock().unwrap_or_else(|e| e.into_inner())),
-                villagers: std::mem::take(&mut *live_villagers().lock().unwrap_or_else(|e| e.into_inner())),
+                clients: std::mem::take(&mut *clients().lock_unpoison()),
+                mob_list: std::mem::take(&mut *mobs().lock_unpoison()),
+                raids: std::mem::take(&mut *saved_raids().lock_unpoison()),
+                villagers: std::mem::take(&mut *live_villagers().lock_unpoison()),
                 panic_states: std::mem::take(&mut *villager_panic_states()),
-                pois: std::mem::take(&mut *live_pois().lock().unwrap_or_else(|e| e.into_inner())),
-                omen_origins: std::mem::take(&mut *live_raid_omen_origins().lock().unwrap_or_else(|e| e.into_inner())),
+                pois: std::mem::take(&mut *live_pois().lock_unpoison()),
+                omen_origins: std::mem::take(&mut *live_raid_omen_origins().lock_unpoison()),
                 pending_deaths: std::mem::take(&mut *live_raid_pending_deaths()),
-                raiders: std::mem::take(&mut *live_raid_mobs().lock().unwrap_or_else(|e| e.into_inner())),
-                totals: std::mem::take(&mut *live_raid_wave_totals().lock().unwrap_or_else(|e| e.into_inner())),
+                raiders: std::mem::take(&mut *live_raid_mobs().lock_unpoison()),
+                totals: std::mem::take(&mut *live_raid_wave_totals().lock_unpoison()),
                 cells: Vec::new(),
                 mob_spawning: GR_MOB_SPAWNING.swap(1, Ordering::Relaxed),
                 difficulty: DIFFICULTY.swap(1, Ordering::Relaxed),
@@ -12040,16 +12010,16 @@ mod villager_raid_tests {
             GR_MOB_SPAWNING.store(self.mob_spawning, Ordering::Relaxed);
             DIFFICULTY.store(self.difficulty, Ordering::Relaxed);
             TICK.store(self.tick, Ordering::Relaxed);
-            *clients().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.clients);
-            *mobs().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.mob_list);
-            *saved_raids().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.raids);
-            *live_villagers().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.villagers);
+            *clients().lock_unpoison() = std::mem::take(&mut self.clients);
+            *mobs().lock_unpoison() = std::mem::take(&mut self.mob_list);
+            *saved_raids().lock_unpoison() = std::mem::take(&mut self.raids);
+            *live_villagers().lock_unpoison() = std::mem::take(&mut self.villagers);
             *villager_panic_states() = std::mem::take(&mut self.panic_states);
-            *live_pois().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.pois);
-            *live_raid_omen_origins().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.omen_origins);
+            *live_pois().lock_unpoison() = std::mem::take(&mut self.pois);
+            *live_raid_omen_origins().lock_unpoison() = std::mem::take(&mut self.omen_origins);
             *live_raid_pending_deaths() = std::mem::take(&mut self.pending_deaths);
-            *live_raid_mobs().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.raiders);
-            *live_raid_wave_totals().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.totals);
+            *live_raid_mobs().lock_unpoison() = std::mem::take(&mut self.raiders);
+            *live_raid_wave_totals().lock_unpoison() = std::mem::take(&mut self.totals);
         }
     }
 
@@ -12462,17 +12432,17 @@ mod villager_raid_tests {
             None,
         );
         {
-            let mut registries = live_pois().lock().unwrap_or_else(|e| e.into_inner());
+            let mut registries = live_pois().lock_unpoison();
             let pois = registries.entry(DimId::Overworld).or_default();
             pois.register(bed, PoiKind::Bed);
             pois.register(bell, PoiKind::Bell);
             assert!(pois.claim(bed, villager_mob.uuid));
             assert!(pois.claim(bell, villager_mob.uuid));
         }
-        mobs().lock().unwrap_or_else(|e| e.into_inner()).push(Arc::clone(&villager_mob));
+        mobs().lock_unpoison().push(Arc::clone(&villager_mob));
         // The omen carrier stands inside the village with Bad Omen.
         let (client, _receiver) = effect_tests::client_pair();
-        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) = (
+        *client.pos.lock_unpoison() = (
             village.0 as f64 + 0.5,
             village.1 as f64,
             village.2 as f64 + 0.5,
@@ -12480,13 +12450,13 @@ mod villager_raid_tests {
             0.0,
             true,
         );
-        client.effs.lock().unwrap_or_else(|e| e.into_inner()).push(Eff {
+        client.effs.lock_unpoison().push(Eff {
             id: bad_omen,
             amp: 0,
             left: server_ticks(120_000) as i32,
         });
         let client = Arc::new(client);
-        clients().lock().unwrap_or_else(|e| e.into_inner()).push(Arc::clone(&client));
+        clients().lock_unpoison().push(Arc::clone(&client));
 
         // Bad Omen converts to a raid omen inside `tick_effects` on the first
         // tick; the Raid Omen instance then counts down the vanilla 600 ticks
@@ -12499,27 +12469,26 @@ mod villager_raid_tests {
         assert!(
             client
                 .effs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .iter()
                 .all(|eff| eff.id != bad_omen),
             "bad omen should have converted on village entry"
         );
-        let raids_now = saved_raids().lock().unwrap_or_else(|e| e.into_inner()).len();
+        let raids_now = saved_raids().lock_unpoison().len();
         assert_eq!(raids_now, 1, "a raid should start inside the village");
         // Wave one spawns after the vanilla 300-tick countdown.
         for _ in 0..=u64::from(RAID_WAVE_COUNTDOWN) {
             villager_raid_tick();
         }
-        let first_wave: Vec<i32> = live_raid_mobs().lock().unwrap_or_else(|e| e.into_inner()).keys().copied().collect();
+        let first_wave: Vec<i32> = live_raid_mobs().lock_unpoison().keys().copied().collect();
         assert!(!first_wave.is_empty(), "the first wave should spawn live raiders");
         assert_eq!(
-            village_lock(live_raid_wave_totals()).values().copied().next(),
+            live_raid_wave_totals().lock_unpoison().values().copied().next(),
             Some(first_wave.len() as i32),
             "the bossbar total should include every spawned raider"
         );
         {
-            let mob_list = mobs().lock().unwrap_or_else(|e| e.into_inner());
+            let mob_list = mobs().lock_unpoison();
             let pillager = name_to_etype("pillager").unwrap();
             let vindicator = name_to_etype("vindicator").unwrap();
             let mut pillagers = 0usize;
@@ -12543,17 +12512,17 @@ mod villager_raid_tests {
         // Killing every raider counts as defeats; the next countdown then
         // advances the raid to wave two.
         {
-            let mob_list = mobs().lock().unwrap_or_else(|e| e.into_inner());
+            let mob_list = mobs().lock_unpoison();
             for &eid in &first_wave {
                 let mob = mob_list.iter().find(|mob| mob.eid == eid).unwrap();
-                *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
+                *mob.hp.lock_unpoison() = 0.0;
             }
         }
         for _ in 0..=(u64::from(RAID_WAVE_COUNTDOWN) + 30) {
             villager_raid_tick();
         }
         {
-            let raids = saved_raids().lock().unwrap_or_else(|e| e.into_inner());
+            let raids = saved_raids().lock_unpoison();
             let (_, raid) = raids.first().expect("the raid should still be active");
             assert_eq!(
                 raid.waves_spawned, 2,
@@ -12561,7 +12530,7 @@ mod villager_raid_tests {
             );
             assert_eq!(raid.state, RaidState::InProgress);
         }
-        let second_wave: Vec<i32> = live_raid_mobs().lock().unwrap_or_else(|e| e.into_inner()).keys().copied().collect();
+        let second_wave: Vec<i32> = live_raid_mobs().lock_unpoison().keys().copied().collect();
         assert!(
             !second_wave.is_empty() && second_wave.iter().all(|eid| !first_wave.contains(eid)),
             "wave two should spawn a fresh set of live raider mobs"
@@ -12580,7 +12549,7 @@ mod villager_raid_tests {
         let (pois, _) = village();
         let mut raid = start_raid(&pois, RaidDifficulty::Easy, 1);
         let center = raid.center;
-        village_lock(live_pois()).insert(DimId::Overworld, pois);
+        live_pois().lock_unpoison().insert(DimId::Overworld, pois);
         let villager_etype = name_to_etype("villager").unwrap();
         let villager_spec = entity_spec_by_name("villager").unwrap();
         let villager_mob = new_live_mob(
@@ -12597,8 +12566,7 @@ mod villager_raid_tests {
             None,
         );
         mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(villager_mob);
         let died = RaidRaiderId { wave: 1, slot: 0 };
         let vanished = RaidRaiderId { wave: 1, slot: 1 };
@@ -12628,22 +12596,22 @@ mod villager_raid_tests {
         let gone_mob = at(1.5);
         let far_mob = at(200.0);
         {
-            let mut mob_list = mobs().lock().unwrap_or_else(|e| e.into_inner());
+            let mut mob_list = mobs().lock_unpoison();
             mob_list.push(Arc::clone(&dead_mob));
             mob_list.push(Arc::clone(&gone_mob));
             mob_list.push(Arc::clone(&far_mob));
         }
         {
-            let mut tracked = live_raid_mobs().lock().unwrap_or_else(|e| e.into_inner());
+            let mut tracked = live_raid_mobs().lock_unpoison();
             tracked.insert(dead_mob.eid, (DimId::Overworld, center, died));
             tracked.insert(gone_mob.eid, (DimId::Overworld, center, vanished));
             tracked.insert(far_mob.eid, (DimId::Overworld, center, far));
         }
-        village_lock(saved_raids()).push((DimId::Overworld, raid));
-        village_lock(live_raid_wave_totals()).insert((DimId::Overworld, center), 5);
+        saved_raids().lock_unpoison().push((DimId::Overworld, raid));
+        live_raid_wave_totals().lock_unpoison().insert((DimId::Overworld, center), 5);
         // A player beside the raid is the death's killer candidate.
         let (client, _receiver) = effect_tests::client_pair();
-        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) = (
+        *client.pos.lock_unpoison() = (
             center.0 as f64 + 0.5,
             center.1 as f64,
             center.2 as f64 + 0.5,
@@ -12652,7 +12620,7 @@ mod villager_raid_tests {
             true,
         );
         let client = Arc::new(client);
-        clients().lock().unwrap_or_else(|e| e.into_inner()).push(Arc::clone(&client));
+        clients().lock_unpoison().push(Arc::clone(&client));
         // The died raider goes through the kill lane: a death notice, then
         // removal from the live list. The other two simply vanish — the
         // far one is still alive but outside the 112-block raid bounds.
@@ -12662,12 +12630,12 @@ mod villager_raid_tests {
             [center.0 as f64 + 0.5, center.1 as f64, center.2 as f64 + 0.5],
         );
         {
-            let mut mob_list = mobs().lock().unwrap_or_else(|e| e.into_inner());
+            let mut mob_list = mobs().lock_unpoison();
             mob_list.retain(|mob| mob.eid != dead_mob.eid && mob.eid != gone_mob.eid);
         }
         live_raid_step();
         {
-            let raids = village_lock(saved_raids());
+            let raids = saved_raids().lock_unpoison();
             let (_, raid) = raids
                 .iter()
                 .find(|(dim, _)| *dim == DimId::Overworld)
@@ -12680,10 +12648,10 @@ mod villager_raid_tests {
         }
         // Both removals shrank the wave total; the defeat did not.
         assert_eq!(
-            village_lock(live_raid_wave_totals()).get(&(DimId::Overworld, center)),
+            live_raid_wave_totals().lock_unpoison().get(&(DimId::Overworld, center)),
             Some(&3)
         );
-        assert!(village_lock(live_raid_mobs()).is_empty());
+        assert!(live_raid_mobs().lock_unpoison().is_empty());
     }
 
     /// `Raid.tick`'s `active` gate end to end: a player who walks away pauses
@@ -12694,7 +12662,7 @@ mod villager_raid_tests {
     fn live_raid_pauses_away_from_the_village_and_resyncs_one_bar_on_return() {
         let _guard = crate::world_guard();
         let _fixture = LiveRaidFixture::new();
-        let bars_before: Vec<String> = village_lock(bossbars()).keys().cloned().collect();
+        let bars_before: Vec<String> = bossbars().lock_unpoison().keys().cloned().collect();
         let (pois, _) = village();
         let mut raid = start_raid(&pois, RaidDifficulty::Easy, 1);
         let center = raid.center;
@@ -12709,7 +12677,7 @@ mod villager_raid_tests {
         // The live registry has to hold the village this raid stands in: a
         // claimed bed in its own section, and a villager to keep it alive.
         {
-            let mut registries = village_lock(live_pois());
+            let mut registries = live_pois().lock_unpoison();
             let live = registries.entry(DimId::Overworld).or_default();
             live.register(BED, PoiKind::Bed);
             assert!(live.claim(BED, PLAYER));
@@ -12745,18 +12713,18 @@ mod villager_raid_tests {
             None,
         );
         {
-            let mut mob_list = mobs().lock().unwrap_or_else(|e| e.into_inner());
+            let mut mob_list = mobs().lock_unpoison();
             mob_list.push(Arc::clone(&villager));
             mob_list.push(Arc::clone(&raider));
         }
-        village_lock(live_raid_mobs()).insert(raider.eid, (DimId::Overworld, center, stayed));
-        village_lock(saved_raids()).push((DimId::Overworld, raid));
-        village_lock(live_raid_wave_totals()).insert((DimId::Overworld, center), 1);
+        live_raid_mobs().lock_unpoison().insert(raider.eid, (DimId::Overworld, center, stayed));
+        saved_raids().lock_unpoison().push((DimId::Overworld, raid));
+        live_raid_wave_totals().lock_unpoison().insert((DimId::Overworld, center), 1);
         let bar_id = live_raid_bar_id(DimId::Overworld, center);
 
         // The player walks four hundred blocks out: the village stops ticking.
         let (client, _receiver) = effect_tests::client_pair();
-        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) = (
+        *client.pos.lock_unpoison() = (
             center.0 as f64 + 400.0,
             center.1 as f64,
             center.2 as f64 + 0.5,
@@ -12766,34 +12734,33 @@ mod villager_raid_tests {
         );
         let client = Arc::new(client);
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(Arc::clone(&client));
         for _ in 0..40 {
             live_raid_step();
         }
         {
-            let raids = village_lock(saved_raids());
+            let raids = saved_raids().lock_unpoison();
             let (_, raid) = raids.first().expect("the raid must survive the walk");
             assert_eq!(raid.state, RaidState::InProgress);
             assert_eq!(raid.ticks_elapsed, elapsed, "a paused raid does not tick");
         }
         assert_eq!(
-            village_lock(live_raid_mobs()).len(),
+            live_raid_mobs().lock_unpoison().len(),
             1,
             "an out-of-sight raider keeps its wave slot"
         );
         assert_eq!(
-            village_lock(live_raid_wave_totals()).get(&(DimId::Overworld, center)),
+            live_raid_wave_totals().lock_unpoison().get(&(DimId::Overworld, center)),
             Some(&1)
         );
         assert!(
-            !village_lock(bossbars()).contains_key(&bar_id),
+            !bossbars().lock_unpoison().contains_key(&bar_id),
             "a paused raid leaves no bar behind"
         );
 
         // Returning to the village resumes the raid and re-adds exactly one bar.
-        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) = (
+        *client.pos.lock_unpoison() = (
             center.0 as f64 + 0.5,
             center.1 as f64,
             center.2 as f64 + 0.5,
@@ -12803,12 +12770,12 @@ mod villager_raid_tests {
         );
         live_raid_step();
         {
-            let raids = village_lock(saved_raids());
+            let raids = saved_raids().lock_unpoison();
             let (_, raid) = raids.first().expect("the raid resumes");
             assert_eq!(raid.ticks_elapsed, elapsed + 1);
             assert_eq!(raid.remaining.len(), 1);
         }
-        let bars = village_lock(bossbars());
+        let bars = bossbars().lock_unpoison();
         assert!(bars.contains_key(&bar_id), "the returned player gets the bar");
         assert_eq!(
             bars.keys().filter(|id| **id == bar_id).count(),
@@ -12817,7 +12784,7 @@ mod villager_raid_tests {
         );
         drop(bars);
         {
-            let mut bars = village_lock(bossbars());
+            let mut bars = bossbars().lock_unpoison();
             bars.retain(|id, _| bars_before.contains(id));
         }
     }
@@ -12840,25 +12807,21 @@ mod villager_raid_tests {
             return false;
         };
         advancements()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(id.to_string(), advancement);
         let extras = content.advancement_extras.remove(id).unwrap_or_default();
         advancement_extras()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(id.to_string(), extras);
         true
     }
 
     fn uninstall_vanilla_advancement(id: &str) {
         advancements()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(id);
         advancement_extras()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(id);
     }
 
@@ -12875,16 +12838,13 @@ mod villager_raid_tests {
         let me = Arc::new(client);
         let pname = me.name.clone();
         adv_done()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&pname);
         adv_prog()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&pname);
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(me.clone());
         let mut villager = trading_villager([offer()]);
         let mut menu = MerchantMenu {
@@ -12894,24 +12854,20 @@ mod villager_raid_tests {
         assert!(villager.trade(PLAYER, &mut menu, &items()).is_some());
         assert!(
             adv_done()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&pname)
                 .is_some_and(|done| done.contains(id)),
             "a completed trade grants the trade advancement"
         );
         villager.stop_trading();
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|client| client.eid != 4321);
         adv_done()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&pname);
         adv_prog()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&pname);
         uninstall_vanilla_advancement(id);
     }
@@ -12942,7 +12898,7 @@ mod poi_store_tests {
 
     impl PoiRegistryFixture {
         pub(super) fn new() -> Self {
-            let mut registries = village_lock(live_pois());
+            let mut registries = live_pois().lock_unpoison();
             let saved = std::mem::take(&mut *registries);
             Self(saved)
         }
@@ -12950,7 +12906,7 @@ mod poi_store_tests {
 
     impl std::ops::Drop for PoiRegistryFixture {
         fn drop(&mut self) {
-            *village_lock(live_pois()) = std::mem::take(&mut self.0);
+            *live_pois().lock_unpoison() = std::mem::take(&mut self.0);
         }
     }
 
@@ -13126,7 +13082,7 @@ mod poi_store_tests {
     fn poi_village_sections_need_a_claimed_home_and_one_section_reach() {
         let _fixture = PoiRegistryFixture::new();
         {
-            let mut registries = village_lock(live_pois());
+            let mut registries = live_pois().lock_unpoison();
             registries
                 .entry(DimId::Overworld)
                 .or_default()
@@ -13164,7 +13120,7 @@ mod poi_store_tests {
         // A released ticket turns the village back off, as the tracker's source
         // test reads the record's tickets rather than remembering sections.
         {
-            let mut registries = village_lock(live_pois());
+            let mut registries = live_pois().lock_unpoison();
             let pois = registries.get_mut(&DimId::Overworld).unwrap();
             pois.release((0, 64, 0), VILLAGER);
             assert!(!pois.is_village((0, 64, 0)));
@@ -13308,7 +13264,7 @@ mod p2_parity_village_tests {
     struct StoredRules(Vec<(&'static str, i32)>);
     impl StoredRules {
         fn take(names: &[&'static str]) -> Self {
-            let map = command_gamerules().lock().unwrap_or_else(|e| e.into_inner());
+            let map = command_gamerules().lock_unpoison();
             StoredRules(
                 names
                     .iter()
@@ -13317,12 +13273,12 @@ mod p2_parity_village_tests {
             )
         }
         fn set(&self, name: &'static str, value: i32) {
-            command_gamerules().lock().unwrap_or_else(|e| e.into_inner()).insert(name, value);
+            command_gamerules().lock_unpoison().insert(name, value);
         }
     }
     impl std::ops::Drop for StoredRules {
         fn drop(&mut self) {
-            let mut map = command_gamerules().lock().unwrap_or_else(|e| e.into_inner());
+            let mut map = command_gamerules().lock_unpoison();
             for (name, value) in self.0.drain(..) {
                 map.insert(name, value);
             }
@@ -13408,12 +13364,12 @@ mod p2_parity_village_tests {
             return;
         };
         let _stored = StoredRules::take(&["doInsomnia"]);
-        let old_clients = std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner()));
-        let old_mobs = std::mem::take(&mut *mobs().lock().unwrap_or_else(|e| e.into_inner()));
+        let old_clients = std::mem::take(&mut *clients().lock_unpoison());
+        let old_mobs = std::mem::take(&mut *mobs().lock_unpoison());
         let old_time = WORLD_TIME.swap(15_000, Ordering::Relaxed);
         let old_tick = TICK.swap(500_000, Ordering::Relaxed);
         let old_spawn = {
-            let mut state = special_spawn_state().lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = special_spawn_state().lock_unpoison();
             std::mem::take(&mut *state)
         };
         struct Restore(
@@ -13425,43 +13381,43 @@ mod p2_parity_village_tests {
         );
         impl std::ops::Drop for Restore {
             fn drop(&mut self) {
-                *clients().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.0);
-                *mobs().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.1);
+                *clients().lock_unpoison() = std::mem::take(&mut self.0);
+                *mobs().lock_unpoison() = std::mem::take(&mut self.1);
                 WORLD_TIME.store(self.2, Ordering::Relaxed);
                 TICK.store(self.3, Ordering::Relaxed);
-                *special_spawn_state().lock().unwrap_or_else(|e| e.into_inner()) =
+                *special_spawn_state().lock_unpoison() =
                     std::mem::take(&mut self.4);
             }
         }
         let _restore = Restore(old_clients, old_mobs, old_time, old_tick, old_spawn);
 
         let (client, _receiver) = effect_tests::client_pair();
-        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) = (0.5, 150.0, 0.5, 0.0, 0.0, true);
+        *client.pos.lock_unpoison() = (0.5, 150.0, 0.5, 0.0, 0.0, true);
         let uuid = client.uuid;
         let client = Arc::new(client);
-        clients().lock().unwrap_or_else(|e| e.into_inner()).push(Arc::clone(&client));
+        clients().lock_unpoison().push(Arc::clone(&client));
         {
-            let mut state = special_spawn_state().lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = special_spawn_state().lock_unpoison();
             state.time_since_rest.insert(uuid, 100_000);
             // Sweep now, then force the next sweep through the tick call.
             state.insomnia_next = 500_000;
         }
 
         // doInsomnia=false: the sweep runs but no phantom spawns.
-        command_gamerules().lock().unwrap_or_else(|e| e.into_inner()).insert("doInsomnia", 0);
+        command_gamerules().lock_unpoison().insert("doInsomnia", 0);
         live_special_spawn_tick(&[Arc::clone(&client)]);
         assert!(
-            mobs().lock().unwrap_or_else(|e| e.into_inner()).iter().all(|mob| mob.etype != phantom),
+            mobs().lock_unpoison().iter().all(|mob| mob.etype != phantom),
             "doInsomnia=false must block phantom spawns"
         );
 
         // doInsomnia=true: the same state spawns phantoms for the sleepless.
         // The first sweep rescheduled `insomnia_next`, so force it due again.
-        command_gamerules().lock().unwrap_or_else(|e| e.into_inner()).insert("doInsomnia", 1);
-        special_spawn_state().lock().unwrap_or_else(|e| e.into_inner()).insomnia_next = 500_000;
+        command_gamerules().lock_unpoison().insert("doInsomnia", 1);
+        special_spawn_state().lock_unpoison().insomnia_next = 500_000;
         live_special_spawn_tick(&[Arc::clone(&client)]);
         assert!(
-            mobs().lock().unwrap_or_else(|e| e.into_inner()).iter().any(|mob| mob.etype == phantom),
+            mobs().lock_unpoison().iter().any(|mob| mob.etype == phantom),
             "doInsomnia=true must spawn phantoms for a 100k-tick insomniac"
         );
     }
@@ -13484,8 +13440,8 @@ mod p2_parity_village_tests {
             return;
         };
 
-        let old_clients = std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner()));
-        let old_mobs = std::mem::take(&mut *mobs().lock().unwrap_or_else(|e| e.into_inner()));
+        let old_clients = std::mem::take(&mut *clients().lock_unpoison());
+        let old_mobs = std::mem::take(&mut *mobs().lock_unpoison());
         let old_time = WORLD_TIME.swap(1_000, Ordering::Relaxed);
         // A tick that is not a multiple of 20 keeps the warden arm parked for
         // the whole run; patrol and insomnia park on `u64::MAX` next-ticks, so
@@ -13493,7 +13449,7 @@ mod p2_parity_village_tests {
         let old_tick = TICK.swap(7, Ordering::Relaxed);
         let old_rng = world_rng::saved_state();
         let old_spawn = {
-            let mut state = special_spawn_state().lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = special_spawn_state().lock_unpoison();
             std::mem::take(&mut *state)
         };
         struct Restore(
@@ -13506,32 +13462,32 @@ mod p2_parity_village_tests {
         );
         impl std::ops::Drop for Restore {
             fn drop(&mut self) {
-                *clients().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.0);
-                *mobs().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.1);
+                *clients().lock_unpoison() = std::mem::take(&mut self.0);
+                *mobs().lock_unpoison() = std::mem::take(&mut self.1);
                 WORLD_TIME.store(self.2, Ordering::Relaxed);
                 TICK.store(self.3, Ordering::Relaxed);
                 world_rng::restore(self.4);
-                *special_spawn_state().lock().unwrap_or_else(|e| e.into_inner()) =
+                *special_spawn_state().lock_unpoison() =
                     std::mem::take(&mut self.5);
             }
         }
         let _restore = Restore(old_clients, old_mobs, old_time, old_tick, old_rng, old_spawn);
 
         let (client, _receiver) = effect_tests::client_pair();
-        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) = (0.5, 70.0, 0.5, 0.0, 0.0, true);
+        *client.pos.lock_unpoison() = (0.5, 70.0, 0.5, 0.0, 0.0, true);
         let client = Arc::new(client);
-        clients().lock().unwrap_or_else(|e| e.into_inner()).push(Arc::clone(&client));
+        clients().lock_unpoison().push(Arc::clone(&client));
         let roster = [Arc::clone(&client)];
 
         let mob_kinds = || {
-            let mobs = mobs().lock().unwrap_or_else(|e| e.into_inner());
+            let mobs = mobs().lock_unpoison();
             (
                 mobs.iter().filter(|mob| mob.etype == trader).count(),
                 mobs.iter().filter(|mob| mob.etype == llama).count(),
             )
         };
         let fresh_state = || {
-            let mut state = special_spawn_state().lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = special_spawn_state().lock_unpoison();
             *state = SpecialSpawnState {
                 patrol_next: u64::MAX,
                 insomnia_next: u64::MAX,
@@ -13551,7 +13507,7 @@ mod p2_parity_village_tests {
         world_rng::restore(42);
         fresh_state();
         {
-            let state = special_spawn_state().lock().unwrap_or_else(|e| e.into_inner());
+            let state = special_spawn_state().lock_unpoison();
             assert_eq!(state.trader_tick_delay, 1_200, "the 1200-tick slot countdown opens fresh");
             assert_eq!(state.trader_spawn_delay, 24_000, "a fresh world opens with a full spawn delay");
             assert_eq!(state.trader_spawn_chance, 25, "a fresh world opens at the 25 first-attempt chance");
@@ -13582,7 +13538,7 @@ mod p2_parity_village_tests {
         // `doMobSpawning=false` blocks the attempt: a fresh state run through
         // the whole window leaves no trader and never advances the chance.
         gamerule_atomic_store("doMobSpawning", 0);
-        mobs().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        mobs().lock_unpoison().clear();
         fresh_state();
         world_rng::restore(42);
         for _ in 0..30_000 {
@@ -13590,7 +13546,7 @@ mod p2_parity_village_tests {
         }
         assert_eq!(mob_kinds(), (0, 0), "doMobSpawning=false must block the wandering trader");
         {
-            let state = special_spawn_state().lock().unwrap_or_else(|e| e.into_inner());
+            let state = special_spawn_state().lock_unpoison();
             assert_eq!(state.trader_spawn_chance, 25, "a blocked attempt must not advance the chance");
         }
         gamerule_atomic_store("doMobSpawning", 1);
@@ -14007,22 +13963,22 @@ mod p2_parity_village_tests {
         crate::test_support::require_vanilla_data();
         let _guard = world_guard();
         let _rules = Rules::take(&["doMobSpawning"]);
-        let old_mobs = std::mem::take(&mut *mobs().lock().unwrap_or_else(|e| e.into_inner()));
+        let old_mobs = std::mem::take(&mut *mobs().lock_unpoison());
         let old_time = WORLD_TIME.swap(1_000, Ordering::Relaxed);
         let old_tick = TICK.swap(7, Ordering::Relaxed);
         let old_rng = world_rng::saved_state();
         let old_spawn = {
-            let mut state = special_spawn_state().lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = special_spawn_state().lock_unpoison();
             std::mem::take(&mut *state)
         };
         struct Restore(Vec<Arc<Mob>>, u64, u64, u64, SpecialSpawnState);
         impl std::ops::Drop for Restore {
             fn drop(&mut self) {
-                *mobs().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.0);
+                *mobs().lock_unpoison() = std::mem::take(&mut self.0);
                 WORLD_TIME.store(self.1, Ordering::Relaxed);
                 TICK.store(self.2, Ordering::Relaxed);
                 world_rng::restore(self.3);
-                *special_spawn_state().lock().unwrap_or_else(|e| e.into_inner()) =
+                *special_spawn_state().lock_unpoison() =
                     std::mem::take(&mut self.4);
             }
         }
@@ -14030,7 +13986,7 @@ mod p2_parity_village_tests {
 
         gamerule_atomic_store("doMobSpawning", 1);
         {
-            let mut state = special_spawn_state().lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = special_spawn_state().lock_unpoison();
             state.patrol_next = u64::MAX;
             state.insomnia_next = u64::MAX;
             state.trader_tick_delay = u32::MAX;
@@ -14044,7 +14000,7 @@ mod p2_parity_village_tests {
             "the empty-player cat attempt must not touch the shared random stream"
         );
         assert_eq!(
-            special_spawn_state().lock().unwrap_or_else(|e| e.into_inner()).cat.next_tick,
+            special_spawn_state().lock_unpoison().cat.next_tick,
             CatSpawner::TICK_DELAY,
             "the first eligible empty-world tick still resets the vanilla countdown"
         );
@@ -14255,24 +14211,24 @@ mod p2_parity_village_tests {
             return;
         };
         let _mob_rule = Rules::take(&["doMobSpawning"]);
-        let old_clients = std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner()));
-        let old_mobs = std::mem::take(&mut *mobs().lock().unwrap_or_else(|e| e.into_inner()));
+        let old_clients = std::mem::take(&mut *clients().lock_unpoison());
+        let old_mobs = std::mem::take(&mut *mobs().lock_unpoison());
         let old_time = WORLD_TIME.swap(18_000, Ordering::Relaxed);
         let old_difficulty = DIFFICULTY.swap(2, Ordering::Relaxed);
         let old_rng = world_rng::saved_state();
         let old_spawn = {
-            let mut state = special_spawn_state().lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = special_spawn_state().lock_unpoison();
             std::mem::take(&mut *state)
         };
         struct Restore(Vec<Arc<Client>>, Vec<Arc<Mob>>, u64, u8, u64, SpecialSpawnState);
         impl std::ops::Drop for Restore {
             fn drop(&mut self) {
-                *clients().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.0);
-                *mobs().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.1);
+                *clients().lock_unpoison() = std::mem::take(&mut self.0);
+                *mobs().lock_unpoison() = std::mem::take(&mut self.1);
                 WORLD_TIME.store(self.2, Ordering::Relaxed);
                 DIFFICULTY.store(self.3, Ordering::Relaxed);
                 world_rng::restore(self.4);
-                *special_spawn_state().lock().unwrap_or_else(|e| e.into_inner()) =
+                *special_spawn_state().lock_unpoison() =
                     std::mem::take(&mut self.5);
             }
         }
@@ -14290,19 +14246,19 @@ mod p2_parity_village_tests {
         struct NoPois(HashMap<DimId, PoiRegistry>);
         impl std::ops::Drop for NoPois {
             fn drop(&mut self) {
-                *village_lock(live_pois()) = std::mem::take(&mut self.0);
+                *live_pois().lock_unpoison() = std::mem::take(&mut self.0);
             }
         }
-        let _no_pois = NoPois(std::mem::take(&mut *village_lock(live_pois())));
+        let _no_pois = NoPois(std::mem::take(&mut *live_pois().lock_unpoison()));
 
         let (client, _receiver) = effect_tests::client_pair();
-        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) = (0.5, 70.0, 0.5, 0.0, 0.0, true);
+        *client.pos.lock_unpoison() = (0.5, 70.0, 0.5, 0.0, 0.0, true);
         let client = Arc::new(client);
         let roster = [Arc::clone(&client)];
 
         // Park every other custom-spawner arm so the siege owns the only draw.
         let park = || {
-            let mut state = special_spawn_state().lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = special_spawn_state().lock_unpoison();
             state.patrol_next = u64::MAX;
             state.insomnia_next = u64::MAX;
             state.trader_tick_delay = u32::MAX;
@@ -14321,7 +14277,7 @@ mod p2_parity_village_tests {
             "doMobSpawning=false must not advance the random stream"
         );
         assert!(
-            mobs().lock().unwrap_or_else(|e| e.into_inner())
+            mobs().lock_unpoison()
                 .iter()
                 .all(|mob| mob.etype != zombie),
             "doMobSpawning=false must not spawn a siege zombie"
@@ -14346,7 +14302,7 @@ mod p2_parity_village_tests {
         // No village POIs in this fixture, so `isVillage` refuses and nothing
         // spawns even with the roll armed.
         assert!(
-            mobs().lock().unwrap_or_else(|e| e.into_inner())
+            mobs().lock_unpoison()
                 .iter()
                 .all(|mob| mob.etype != zombie),
             "a player outside a village never arms a siege centre"
@@ -14815,7 +14771,7 @@ mod parity_live_wire_utility_tests {
     fn push_mob(name: &str, pos: (f64, f64, f64, f32, f32), hp: f32) -> Arc<Mob> {
         let spec = entity_spec_by_name(name).unwrap_or_else(|| panic!("{name} spec"));
         let mob = new_live_mob(spec.id, DimId::Overworld, pos, hp, None);
-        mobs().lock().unwrap_or_else(|e| e.into_inner()).push(mob.clone());
+        mobs().lock_unpoison().push(mob.clone());
         mob
     }
 
@@ -14854,7 +14810,7 @@ mod parity_live_wire_utility_tests {
         // and its release applies the vanilla jump-strength-scaled velocity —
         // `equine_jump_velocity` executed by the live tick.
         {
-            let mut live = mounts().lock().unwrap_or_else(|e| e.into_inner());
+            let mut live = mounts().lock_unpoison();
             live.registry.register_vehicle(
                 horse.eid,
                 VehicleKind::Horse,
@@ -14882,7 +14838,7 @@ mod parity_live_wire_utility_tests {
             "holding the jump bit charges the equine jump",
         );
         {
-            let mut live = mounts().lock().unwrap_or_else(|e| e.into_inner());
+            let mut live = mounts().lock_unpoison();
             live.steering.insert(
                 horse.eid,
                 PlayerInputPacket {
@@ -14895,7 +14851,7 @@ mod parity_live_wire_utility_tests {
         }
         live_utility_mob_tick(3);
         assert!(
-            horse.vel.lock().unwrap_or_else(|e| e.into_inner())[1] > 0.0,
+            horse.vel.lock_unpoison()[1] > 0.0,
             "releasing the charged jump applies equine_jump_velocity upward",
         );
         assert_eq!(
@@ -14936,7 +14892,7 @@ mod parity_live_wire_utility_tests {
             matches!(utility_state(axolotl.eid), Some(NativeUtilityState::Axolotl(_))),
             "axolotl state must materialize through live_utility_mob_tick",
         );
-        *axolotl.hp.lock().unwrap_or_else(|e| e.into_inner()) = 5.0;
+        *axolotl.hp.lock_unpoison() = 5.0;
         live_utility_mob_tick(12);
         match utility_state(axolotl.eid) {
             Some(NativeUtilityState::Axolotl(state)) => assert!(
@@ -14951,7 +14907,7 @@ mod parity_live_wire_utility_tests {
             live_utility_mob_tick(t);
         }
         assert_eq!(
-            *axolotl.hp.lock().unwrap_or_else(|e| e.into_inner()),
+            *axolotl.hp.lock_unpoison(),
             6.0,
             "play-dead regeneration heals through the live tick",
         );
@@ -14978,23 +14934,23 @@ mod parity_live_wire_utility_tests {
                 BlockEntity::Jukebox(jb),
             );
         }
-        let mobs_before = mobs().lock().unwrap_or_else(|e| e.into_inner()).len();
+        let mobs_before = mobs().lock_unpoison().len();
         live_utility_mob_tick(10);
         assert!(
-            mobs().lock().unwrap_or_else(|e| e.into_inner()).len() > mobs_before,
+            mobs().lock_unpoison().len() > mobs_before,
             "a dancing shard-carrier allay duplicates through the live tick",
         );
 
         // Iron golem: iron-ingot repair runs the live item-interaction entry.
         let golem = push_mob("iron_golem", (32_040.5, 81.0, 32_000.5, 0.0, 0.0), 50.0);
         assert!(live_iron_golem_repair(golem.eid, true));
-        assert_eq!(*golem.hp.lock().unwrap_or_else(|e| e.into_inner()), 75.0);
+        assert_eq!(*golem.hp.lock_unpoison(), 75.0);
 
         // Camel: the rider's steering jump bit fires the dash on its cooldown
         // through the same tick branch that reads PlayerInputPacket.
         let camel = push_mob("camel", (32_050.5, 81.0, 32_000.5, 0.0, 0.0), 32.0);
         {
-            let mut live = mounts().lock().unwrap_or_else(|e| e.into_inner());
+            let mut live = mounts().lock_unpoison();
             live.registry.register_vehicle(
                 camel.eid,
                 VehicleKind::Camel,
@@ -15016,7 +14972,7 @@ mod parity_live_wire_utility_tests {
         let mut dashed = false;
         for tick in 100u64..2_600 {
             live_utility_mob_tick(tick);
-            if *camel.vel.lock().unwrap_or_else(|e| e.into_inner()) != [0.0; 3] {
+            if *camel.vel.lock_unpoison() != [0.0; 3] {
                 dashed = true;
                 break;
             }
@@ -15033,7 +14989,7 @@ mod villager_raid_interact_dispatch_tests {
     fn push_test_mob(name: &str, dim: DimId, hp: f32) -> Arc<Mob> {
         let spec = entity_spec_by_name(name).unwrap_or_else(|| panic!("{name} spec"));
         let mob = new_live_mob(spec.id, dim, (0.5, 70.0, 0.5, 0.0, 0.0), hp, None);
-        mobs().lock().unwrap_or_else(|e| e.into_inner()).push(mob.clone());
+        mobs().lock_unpoison().push(mob.clone());
         mob
     }
 
@@ -15043,8 +14999,7 @@ mod villager_raid_interact_dispatch_tests {
         client.uuid = uuid;
         let client = Arc::new(client);
         crate::clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(client.clone());
         client
     }
@@ -15062,7 +15017,7 @@ mod villager_raid_interact_dispatch_tests {
             Some(MobInteractOutcome::IronGolemRepaired { hp_after: 75.0 })
         );
         // Repair clamps at the 100 HP cap and refuses a full-health golem.
-        *golem.hp.lock().unwrap_or_else(|e| e.into_inner()) = 90.0;
+        *golem.hp.lock_unpoison() = 90.0;
         assert_eq!(
             villager_raid_interact_mob(
                 DimId::Overworld,
@@ -15107,13 +15062,13 @@ mod villager_raid_interact_dispatch_tests {
     let _guard = crate::world_guard();
 
         let golem = push_test_mob("snow_golem", DimId::Overworld, 4.0);
-        let drops_before = drops().lock().unwrap_or_else(|e| e.into_inner()).len();
+        let drops_before = drops().lock_unpoison().len();
         assert_eq!(
             villager_raid_interact_mob(DimId::Overworld, golem.eid, "snow_golem", "shears", 7),
             Some(MobInteractOutcome::SnowGolemSheared)
         );
         {
-            let drops = drops().lock().unwrap_or_else(|e| e.into_inner());
+            let drops = drops().lock_unpoison();
             assert_eq!(drops.len(), drops_before + 1, "shearing drops the pumpkin");
             let pumpkin = name_to_item("carved_pumpkin").expect("carved_pumpkin id");
             assert_eq!(drops.last().map(|drop| drop.item), Some(pumpkin));
@@ -15569,10 +15524,10 @@ mod villager_raid_interact_dispatch_tests {
         }
         assert_eq!(block_at_dim(DimId::Overworld, x + 1, y, z), air);
         let spawned = {
-            let live = mobs().lock().unwrap_or_else(|e| e.into_inner());
+            let live = mobs().lock_unpoison();
             live.iter().find(|mob| {
                 mob.dim == DimId::Overworld && mob.etype == 119 && {
-                    let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                    let (mx, my, mz, ..) = *mob.pos.lock_unpoison();
                     (mx - (x as f64 + 1.5)).abs() < 1.0e-6
                         && (my - (y as f64 + 0.55)).abs() < 1.0e-6
                         && (mz - (z as f64 + 0.5)).abs() < 1.0e-6
@@ -15661,12 +15616,12 @@ mod villager_raid_interact_dispatch_tests {
         )
         .expect("spawn parent b");
 
-        village_lock(live_pois())
+        live_pois().lock_unpoison()
             .entry(DimId::Overworld)
             .or_default()
             .register(bed_pos, PoiKind::Bed);
         {
-            let mut family = village_lock(live_villager_family_states());
+            let mut family = live_villager_family_states().lock_unpoison();
             family.insert(
                 mob_a.eid,
                 VillagerFamilyState {
@@ -15692,7 +15647,7 @@ mod villager_raid_interact_dispatch_tests {
         live_villager_breeding(&live);
 
         let (food_a, food_b, age_a, age_b) = {
-            let family = village_lock(live_villager_family_states());
+            let family = live_villager_family_states().lock_unpoison();
             let sa = family.get(&mob_a.eid).copied().unwrap_or_default();
             let sb = family.get(&mob_b.eid).copied().unwrap_or_default();
             (sa.food_points, sb.food_points, sa.age_ticks, sb.age_ticks)
@@ -15703,14 +15658,14 @@ mod villager_raid_interact_dispatch_tests {
         assert_eq!(age_b, VILLAGER_BREEDING_COOLDOWN_TICKS);
 
         let mut to_remove = HashMap::new();
-        for mob in village_lock(mobs()).iter() {
+        for mob in mobs().lock_unpoison().iter() {
             let bp = village_mob_block_pos(mob);
             if mob.eid == mob_a.eid || mob.eid == mob_b.eid || bp == pos_a || bp == pos_b {
                 to_remove.insert(mob.eid, mob.clone());
             }
         }
         discard_natural_hostiles(&to_remove);
-        let mut family = village_lock(live_villager_family_states());
+        let mut family = live_villager_family_states().lock_unpoison();
         for eid in to_remove.keys() {
             family.remove(eid);
         }
@@ -15738,21 +15693,21 @@ mod villager_raid_interact_dispatch_tests {
         )
         .with_age_ticks(-12_000);
         cure.ticks_left = 1;
-        village_lock(live_zombie_villager_cures()).insert(zombie_eid, cure);
+        live_zombie_villager_cures().lock_unpoison().insert(zombie_eid, cure);
 
         live_zombie_villager_cure_tick();
 
-        let zombie_still_present = village_lock(mobs())
+        let zombie_still_present = mobs().lock_unpoison()
             .iter()
             .any(|mob| mob.eid == zombie_eid);
         assert!(!zombie_still_present, "cured zombie villager must be removed cleanly");
         assert!(
-            *zombie.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0,
+            *zombie.hp.lock_unpoison() > 0.0,
             "clean discard must not set hp = 0.0"
         );
 
         let villager_type = name_to_etype("villager");
-        let cured = village_lock(mobs())
+        let cured = mobs().lock_unpoison()
             .iter()
             .find(|mob| {
                 Some(mob.etype) == villager_type && village_mob_block_pos(mob) == pos
@@ -15760,7 +15715,7 @@ mod villager_raid_interact_dispatch_tests {
             .cloned()
             .expect("cured villager spawned at zombie position");
 
-        let cured_age = village_lock(live_villager_family_states())
+        let cured_age = live_villager_family_states().lock_unpoison()
             .get(&cured.eid)
             .map_or(0, |s| s.age_ticks);
         assert_eq!(cured_age, -12_000, "baby age_ticks must be preserved on cure");
@@ -15778,8 +15733,8 @@ mod villager_raid_interact_dispatch_tests {
         let mut to_remove = HashMap::new();
         to_remove.insert(cured.eid, cured.clone());
         discard_natural_hostiles(&to_remove);
-        village_lock(live_villagers()).remove(&cured.eid);
-        village_lock(live_villager_family_states()).remove(&cured.eid);
+        live_villagers().lock_unpoison().remove(&cured.eid);
+        live_villager_family_states().lock_unpoison().remove(&cured.eid);
         mob_effects().remove(&cured.eid);
     }
 

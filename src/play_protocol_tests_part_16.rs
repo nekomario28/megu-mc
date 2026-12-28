@@ -80,27 +80,27 @@ mod security_hardening_tests {
         let (mut raw_client, _peer) = effect_tests::client_pair();
         raw_client.eid = 97_002;
         let client = Arc::new(raw_client);
-        *client.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Nether;
+        *client.dim.lock_unpoison() = DimId::Nether;
         let stone = 1;
         for slot in 9..=44 {
-            client.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(slot, (stone, 64, Vec::new()));
+            client.inv.lock_unpoison().insert(slot, (stone, 64, Vec::new()));
         }
-        let before_slot_9 = client.inv.lock().unwrap_or_else(|e| e.into_inner()).get(&9).cloned();
+        let before_slot_9 = client.inv.lock_unpoison().get(&9).cloned();
         let water_bucket = 909;
-        let drops_before: HashSet<i32> = drops().lock().unwrap_or_else(|e| e.into_inner()).iter().map(|drop| drop.eid).collect();
+        let drops_before: HashSet<i32> = drops().lock_unpoison().iter().map(|drop| drop.eid).collect();
         player_give_or_drop_dim(&client, (water_bucket, 1, Vec::new()));
         assert_eq!(
-            client.inv.lock().unwrap_or_else(|e| e.into_inner()).get(&9).cloned(),
+            client.inv.lock_unpoison().get(&9).cloned(),
             before_slot_9,
             "a full inventory must overflow to the world, never overwrite slot 9"
         );
         let spawned = {
-            let live_drops = drops().lock().unwrap_or_else(|e| e.into_inner());
+            let live_drops = drops().lock_unpoison();
             live_drops.iter().find(|drop| !drops_before.contains(&drop.eid) && drop.item == water_bucket).map(|drop| drop.eid)
         }.expect("overflow water bucket item entity");
         assert_eq!(drop_dim_of(spawned), DimId::Nether);
-        drops().lock().unwrap_or_else(|e| e.into_inner()).retain(|drop| drop.eid != spawned);
-        drop_dims().lock().unwrap_or_else(|e| e.into_inner()).remove(&spawned);
+        drops().lock_unpoison().retain(|drop| drop.eid != spawned);
+        drop_dims().lock_unpoison().remove(&spawned);
     }
 
     /// H2: a panic inside the guarded connection scope still runs the full
@@ -122,8 +122,7 @@ mod security_hardening_tests {
         );
 
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(me.clone());
         // Seed the per-EID tables the guard is responsible for draining.
         mark_authenticated(eid);
@@ -162,8 +161,7 @@ mod security_hardening_tests {
 
         assert!(
             !clients()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .iter()
                 .any(|c| c.eid == eid),
             "panic teardown removed the client — no ghost client remains"
@@ -211,8 +209,7 @@ mod security_hardening_tests {
         );
         assert!(
             !lod_v1_shared()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .buckets
                 .contains_key(&eid),
             "lod_v1 rate bucket drained with the connection"
@@ -220,15 +217,13 @@ mod security_hardening_tests {
         // Inventory + position snapshots are persisted, not lost.
         assert!(
             inv_store()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .contains_key("totem-test"),
             "disconnect saved the inventory snapshot"
         );
         assert!(
             pos_store()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .contains_key("totem-test"),
             "disconnect saved the position snapshot"
         );
@@ -264,8 +259,7 @@ mod security_hardening_tests {
             "a second active connection remains refused"
         );
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(me.clone());
 
         drop(ConnectionCleanupGuard::new(
@@ -276,8 +270,7 @@ mod security_hardening_tests {
 
         assert!(
             !clients()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .iter()
                 .any(|client| client.eid == me.eid),
             "EOF cleanup unregisters the client before reconnect"
@@ -396,8 +389,7 @@ mod security_hardening_tests {
         client.uuid = [0x42; 16];
         let me = Arc::new(client);
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(me.clone());
         kick_duplicate_login_sessions(&me.uuid);
         let mut buf = [0u8; 8192];
@@ -408,8 +400,7 @@ mod security_hardening_tests {
             "old session receives the translatable duplicate-login disconnect"
         );
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|c| c.eid != me.eid);
     }
 
@@ -428,8 +419,7 @@ mod security_hardening_tests {
         let key = (DimId::Overworld, cx, cz, res);
         lod_v1_forget(client.eid); // fresh rate bucket
         lod_v1_shared()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .frames
             .remove(&key);
 
@@ -439,8 +429,7 @@ mod security_hardening_tests {
         assert_eq!(scans1, scans0 + 1, "cold request runs one column scan");
         assert!(
             lod_v1_shared()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .frames
                 .contains_key(&key),
             "the frame is cached after the scan"
@@ -456,8 +445,7 @@ mod security_hardening_tests {
         invalidate_lod_v1_chunk(DimId::Overworld, cx, cz);
         assert!(
             !lod_v1_shared()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .frames
                 .contains_key(&key),
             "invalidation drops the cached frame"
@@ -601,8 +589,8 @@ mod play_protocol_drag_paint_tests {
 
     /// Every item unit the client holds: cursor stack plus all inventory cells.
     fn held_units(client: &Client) -> u64 {
-        let cur = client.cursor.lock().unwrap_or_else(|e| e.into_inner());
-        let inv = client.inv.lock().unwrap_or_else(|e| e.into_inner());
+        let cur = client.cursor.lock_unpoison();
+        let inv = client.inv.lock_unpoison();
         u64::from(cur.1) + inv.values().map(|st| u64::from(st.1)).sum::<u64>()
     }
 
@@ -618,7 +606,7 @@ mod play_protocol_drag_paint_tests {
 
         let (client, _peer) = client_pair();
         let dirt = name_to_item("dirt").unwrap();
-        *client.cursor.lock().unwrap_or_else(|e| e.into_inner()) = (dirt, 1, Vec::new());
+        *client.cursor.lock_unpoison() = (dirt, 1, Vec::new());
 
         drag_paint_click(&client, 9, 4); // right-drag start (slot not painted)
         for wsl in [9i16, 10, 11, 12, 13, 14, 15, 10] {
@@ -626,7 +614,7 @@ mod play_protocol_drag_paint_tests {
         }
         drag_paint_click(&client, 15, 6); // right-drag end
 
-        let inv = client.inv.lock().unwrap_or_else(|e| e.into_inner());
+        let inv = client.inv.lock_unpoison();
         let mut painted: Vec<(i16, u8)> = inv
             .iter()
             .filter(|(_, st)| st.1 > 0)
@@ -639,7 +627,7 @@ mod play_protocol_drag_paint_tests {
             "only the first painted slot receives the single item"
         );
         drop(inv);
-        let cur = client.cursor.lock().unwrap_or_else(|e| e.into_inner());
+        let cur = client.cursor.lock_unpoison();
         assert_eq!(
             *cur,
             (0, 0, Vec::new()),
@@ -663,19 +651,19 @@ mod play_protocol_drag_paint_tests {
 
         // Right-drag 3 items over [9, 10, 9]: unique slots 9 and 10 take one
         // each; without dedup slot 9 would be painted twice and take two.
-        *client.cursor.lock().unwrap_or_else(|e| e.into_inner()) = (dirt, 3, Vec::new());
+        *client.cursor.lock_unpoison() = (dirt, 3, Vec::new());
         drag_paint_click(&client, 9, 4);
         for wsl in [9i16, 10, 9] {
             drag_paint_click(&client, wsl, 5);
         }
         drag_paint_click(&client, 9, 6);
         {
-            let inv = client.inv.lock().unwrap_or_else(|e| e.into_inner());
+            let inv = client.inv.lock_unpoison();
             assert_eq!(inv.get(&9).map(|st| st.1), Some(1), "slot 9 painted once");
             assert_eq!(inv.get(&10).map(|st| st.1), Some(1), "slot 10 painted once");
         }
         assert_eq!(
-            client.cursor.lock().unwrap_or_else(|e| e.into_inner()).1,
+            client.cursor.lock_unpoison().1,
             1,
             "the third item stays on the cursor"
         );
@@ -683,19 +671,19 @@ mod play_protocol_drag_paint_tests {
 
         // Left-drag 4 items over [20, 21, 20]: two unique slots -> 2 each.
         let (client, _peer) = client_pair();
-        *client.cursor.lock().unwrap_or_else(|e| e.into_inner()) = (dirt, 4, Vec::new());
+        *client.cursor.lock_unpoison() = (dirt, 4, Vec::new());
         drag_paint_click(&client, 20, 0);
         for wsl in [20i16, 21, 20] {
             drag_paint_click(&client, wsl, 1);
         }
         drag_paint_click(&client, 20, 2);
         {
-            let inv = client.inv.lock().unwrap_or_else(|e| e.into_inner());
+            let inv = client.inv.lock_unpoison();
             assert_eq!(inv.get(&20).map(|st| st.1), Some(2), "slot 20 gets the even share");
             assert_eq!(inv.get(&21).map(|st| st.1), Some(2), "slot 21 gets the even share");
         }
         assert_eq!(
-            client.cursor.lock().unwrap_or_else(|e| e.into_inner()).1,
+            client.cursor.lock_unpoison().1,
             0,
             "left-drag empties the cursor exactly"
         );
@@ -1027,7 +1015,7 @@ mod gap_s2c_18_tests {
         // Seed a datapack tag the capture cannot already carry.
         let sentinel = "megu_test:sentinel_tag";
         {
-            let mut registry = datapack_registry().lock().unwrap_or_else(|e| e.into_inner());
+            let mut registry = datapack_registry().lock_unpoison();
             registry
                 .tags
                 .entry("block".to_string())
@@ -1036,8 +1024,7 @@ mod gap_s2c_18_tests {
         }
         config_tags_merge(&mut config);
         datapack_registry()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .tags
             .get_mut("block")
             .map(|m| m.remove(sentinel));
@@ -1112,8 +1099,7 @@ mod interest_sync_tests {
         client.enter_play_wire(None, Default::default());
         client
             .chunks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert((1, 0));
         (client, peer)
     }
@@ -1154,15 +1140,14 @@ mod interest_sync_tests {
 
         let (viewer, mut viewer_peer) = tracked_client();
         let (watcher, _watcher_peer) = peer_client(991_337);
-        *watcher.gm.lock().unwrap_or_else(|e| e.into_inner()) = 3;
+        *watcher.gm.lock_unpoison() = 3;
         let entities = [player_entity(DimId::Overworld, &watcher, 16.0, 0.0)];
 
         play_wire_test_support::sync_entity_interest(&viewer, &entities);
         assert!(
             !viewer
                 .seen
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .contains(&watcher.eid),
             "a survival viewer must not track a spectator"
         );
@@ -1175,13 +1160,12 @@ mod interest_sync_tests {
         // The same row for a spectating viewer: vanilla's
         // `this.getCamera() == this` arm accepts another spectator whose
         // camera is itself.
-        *viewer.gm.lock().unwrap_or_else(|e| e.into_inner()) = 3;
+        *viewer.gm.lock_unpoison() = 3;
         play_wire_test_support::sync_entity_interest(&viewer, &entities);
         assert!(
             viewer
                 .seen
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .contains(&watcher.eid),
             "a spectator viewer must see another spectator"
         );
@@ -1203,8 +1187,7 @@ mod interest_sync_tests {
         assert!(
             viewer
                 .seen
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .contains(&watcher.eid),
             "two survival players track each other"
         );
@@ -1214,13 +1197,12 @@ mod interest_sync_tests {
         assert!(read_packet(&mut viewer_peer, drain_until).is_some());
         while read_packet(&mut viewer_peer, drain_until).is_some() {}
 
-        *watcher.gm.lock().unwrap_or_else(|e| e.into_inner()) = 3;
+        *watcher.gm.lock_unpoison() = 3;
         play_wire_test_support::sync_entity_interest(&viewer, &entities);
         assert!(
             !viewer
                 .seen
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .contains(&watcher.eid),
             "the spectator leaves the survival viewer's tracked set"
         );
@@ -1244,8 +1226,7 @@ mod interest_sync_tests {
         );
         assert!(client
             .seen
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .contains(&77));
         let built = materializations();
         assert_eq!(built, 1, "the entering entity materializes once");
@@ -1260,8 +1241,7 @@ mod interest_sync_tests {
         assert_eq!(read_packet(&mut peer, Instant::now()), None);
         assert!(client
             .seen
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .contains(&77));
     }
 
@@ -1284,8 +1264,7 @@ mod interest_sync_tests {
         );
         assert!(!client
             .seen
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .contains(&77));
         assert_eq!(read_packet(&mut peer, Instant::now()), None);
     }
@@ -1302,17 +1281,15 @@ mod interest_sync_tests {
         // sits in chunk (2,1): two cells over and one over, yet only ~16
         // blocks away — well inside the 32-block view. The integer chunk-gap
         // rejection must not drop it.
-        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+        *client.pos.lock_unpoison() =
             (15.9, 70.0, 15.9, 0.0, 0.0, true);
         client
             .chunks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .clear();
         client
             .chunks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert((2, 1));
         let entities = [typed_entity(DimId::Overworld, 77, 32.1, 16.1)];
         play_wire_test_support::sync_entity_interest(&client, &entities);
@@ -1334,7 +1311,7 @@ mod interest_sync_tests {
             Some((0x01, spawn_typed_pkt(77, 4, 16.0, 70.0, 0.0)))
         );
 
-        *client.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Nether;
+        *client.dim.lock_unpoison() = DimId::Nether;
         play_wire_test_support::sync_entity_interest(&client, &overworld);
         assert_eq!(
             read_packet(&mut peer, deadline()),
@@ -1343,8 +1320,7 @@ mod interest_sync_tests {
         );
         assert!(!client
             .seen
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .contains(&77));
 
         let nether = [typed_entity(DimId::Nether, 77, 16.0, 0.0)];
@@ -1356,8 +1332,7 @@ mod interest_sync_tests {
         );
         assert!(client
             .seen
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .contains(&77));
     }
 }
@@ -1400,13 +1375,11 @@ mod aeronautics_portal_transfer_tests {
     impl std::ops::Drop for PortalTransferCleanup {
         fn drop(&mut self) {
             clients()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .retain(|client| client.eid != self.eid);
             aeronautics_bridge_remove_portal_gate(self.gate_id);
             aeronautics_portal_endpoint_gates()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .clear();
             if let Ok(mut bridge) = aeronautics_bridge().lock() {
                 bridge.passengers.remove(&self.eid);
@@ -1447,11 +1420,10 @@ mod aeronautics_portal_transfer_tests {
         let _cleanup = PortalTransferCleanup { eid, gate_id };
         let (me, _peer) = parity_58_c2s_tests::p58_client("portal_rider", eid);
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(me.clone());
         {
-            let mut bridge = aeronautics_bridge().lock().unwrap_or_else(|e| e.into_inner());
+            let mut bridge = aeronautics_bridge().lock_unpoison();
             bridge.passengers.insert(eid, (ship_id, [0.0, 1.0, 0.0]));
             bridge.pending_passenger_transfers.clear();
             bridge.pending_passenger_transfers.push(AirshipPassengerPortalTransfer {
@@ -1467,10 +1439,10 @@ mod aeronautics_portal_transfer_tests {
 
         assert_eq!(aeronautics_portal_transfer_tick(), 1);
         assert_eq!(
-            *me.dim.lock().unwrap_or_else(|e| e.into_inner()),
+            *me.dim.lock_unpoison(),
             DimId::Nether
         );
-        let pos = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let pos = *me.pos.lock_unpoison();
         assert_eq!((pos.0, pos.2), (9.0, 8.5));
         assert!(
             (pos.1 - 70.0).abs() < 1.0e-6,
@@ -1479,8 +1451,7 @@ mod aeronautics_portal_transfer_tests {
         );
         assert_eq!((pos.3, pos.4), (0.0, 0.0));
         let mounted = aeronautics_bridge()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .passengers
             .get(&eid)
             .copied();
@@ -1500,29 +1471,26 @@ mod aeronautics_portal_transfer_tests {
         let eid = 991_772;
         let (me, _peer) = parity_58_c2s_tests::p58_client("portal_idle", eid);
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(me.clone());
         aeronautics_bridge()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .pending_passenger_transfers
             .clear();
-        let before_dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
-        let before_pos = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let before_dim = *me.dim.lock_unpoison();
+        let before_pos = *me.pos.lock_unpoison();
         assert_eq!(aeronautics_portal_transfer_tick(), 0);
         assert_eq!(aeronautics_portal_straddle_tick(), 0);
         assert_eq!(
-            *me.dim.lock().unwrap_or_else(|e| e.into_inner()),
+            *me.dim.lock_unpoison(),
             before_dim
         );
         assert_eq!(
-            *me.pos.lock().unwrap_or_else(|e| e.into_inner()),
+            *me.pos.lock_unpoison(),
             before_pos
         );
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|client| client.eid != eid);
     }
 }
@@ -1581,35 +1549,31 @@ mod admin_wire_play_tests {
         let _guard = world_guard();
         let etype = name_to_etype("iron_golem").expect("iron_golem in registry");
         let mob = fix_tame_rejoin_tests::fx_spawn_mob(etype, (0.5, 65.0, 0.5));
-        *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) = 10.0;
+        *mob.hp.lock_unpoison() = 10.0;
         let (me, _peer) = parity_58_c2s_tests::p58_client("aw_golem", 991002);
         let ingot = name_to_item("iron_ingot").expect("iron_ingot");
         me.inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(36, (ingot, 2, Vec::new()));
 
         assert!(utility_mob_interact(&me, mob.eid, 36));
-        let hp = *mob.hp.lock().unwrap_or_else(|e| e.into_inner());
+        let hp = *mob.hp.lock_unpoison();
         assert!((hp - 35.0).abs() < 1e-6, "hp {hp}");
-        let left = me.inv.lock().unwrap_or_else(|e| e.into_inner()).get(&36).cloned();
+        let left = me.inv.lock_unpoison().get(&36).cloned();
         assert_eq!(left.map(|st| st.1), Some(1), "one ingot consumed");
 
         // A full-health golem takes no repair — the click is not consumed.
-        *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) = 100.0;
+        *mob.hp.lock_unpoison() = 100.0;
         me.inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(36, (ingot, 1, Vec::new()));
         assert!(!utility_mob_interact(&me, mob.eid, 36));
 
         mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|m| m.eid != mob.eid);
         live_mob_states()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&mob.eid);
     }
 
@@ -1618,7 +1582,7 @@ mod admin_wire_play_tests {
     #[test]
     fn spawn_radius_scatter_obeys_the_live_gamerule() {
         let _guard = world_guard();
-        let mut rules = command_gamerules().lock().unwrap_or_else(|e| e.into_inner());
+        let mut rules = command_gamerules().lock_unpoison();
         let previous = rules.insert("spawnRadius", 6);
         drop(rules);
 
@@ -1629,7 +1593,7 @@ mod admin_wire_play_tests {
             assert!(dx.abs() <= 6 && dz.abs() <= 6, "offset {dx} {dz}");
         }
 
-        let mut rules = command_gamerules().lock().unwrap_or_else(|e| e.into_inner());
+        let mut rules = command_gamerules().lock_unpoison();
         match previous {
             Some(v) => rules.insert("spawnRadius", v),
             None => rules.remove("spawnRadius"),

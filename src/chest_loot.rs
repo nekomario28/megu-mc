@@ -1,6 +1,7 @@
 //! Seeded 1.21.1 `minecraft:chests/abandoned_mineshaft` chest-loot table fill.
 //! Produces exact vanilla `(slot, item, count, stored_enchantment)` entries from
 //! a 48-bit `Lcg` seed without depending on runtime inventory or network types.
+use megu_core::MutexExt;
 use crate::generation_math::Lcg;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -805,7 +806,7 @@ fn int_bounds_hold(bounds: Option<&J>, actual: i32, default_min: i32) -> bool {
 fn note_unproven_entity_flag(key: &str) {
     static SEEN: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
     let seen = SEEN.get_or_init(|| Mutex::new(Vec::new()));
-    let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seen = seen.lock_unpoison();
     if !seen.iter().any(|held| held == key) {
         seen.push(key.to_owned());
         eprintln!(
@@ -1453,8 +1454,7 @@ pub(crate) fn register_custom_loot_condition(
         return Err("custom loot condition id is empty".to_string());
     }
     let mut handlers = custom_loot_handlers()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     if !handlers.conditions.contains_key(&id) && handlers.handler_count() >= MAX_CUSTOM_LOOT_HANDLERS {
         return Err(format!("custom loot handler table is full; refusing '{id}'"));
     }
@@ -1473,8 +1473,7 @@ pub(crate) fn register_custom_loot_function(
         return Err("custom loot function id is empty".to_string());
     }
     let mut handlers = custom_loot_handlers()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     if !handlers.functions.contains_key(&id) && handlers.handler_count() >= MAX_CUSTOM_LOOT_HANDLERS {
         return Err(format!("custom loot handler table is full; refusing '{id}'"));
     }
@@ -1487,8 +1486,7 @@ pub(crate) fn register_custom_loot_function(
 pub(crate) fn unregister_custom_loot_handlers(id: &str) -> bool {
     let id = custom_loot_type_id(id);
     let mut handlers = custom_loot_handlers()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     let condition = handlers.conditions.remove(&id).is_some();
     let function = handlers.functions.remove(&id).is_some();
     CUSTOM_LOOT_HANDLER_COUNT.store(handlers.handler_count(), std::sync::atomic::Ordering::Relaxed);
@@ -1500,8 +1498,7 @@ pub(crate) fn unregister_custom_loot_handlers(id: &str) -> bool {
 /// closed with no trace of the type a consumer is missing.
 pub(crate) fn unregistered_custom_loot_types() -> Vec<String> {
     custom_loot_handlers()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .unregistered
         .clone()
 }
@@ -1531,8 +1528,7 @@ fn custom_loot_condition(id: &str) -> Option<CustomLootCondition> {
         return None;
     }
     custom_loot_handlers()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .conditions
         .get(id)
         .cloned()
@@ -1544,8 +1540,7 @@ fn custom_loot_function(id: &str) -> Option<CustomLootFunction> {
         return None;
     }
     custom_loot_handlers()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .functions
         .get(id)
         .cloned()
@@ -1555,8 +1550,7 @@ fn custom_loot_function(id: &str) -> Option<CustomLootFunction> {
 /// vanilla table never pays for it.
 fn remember_unregistered_loot_type(id: &str) {
     custom_loot_handlers()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .remember_unregistered(id);
 }
 
@@ -1568,7 +1562,7 @@ static MISSING_LOOT_ENCHANTMENTS: OnceLock<Mutex<Vec<String>>> = OnceLock::new()
 
 fn remember_missing_loot_enchantment(id: &str) {
     let seen = MISSING_LOOT_ENCHANTMENTS.get_or_init(|| Mutex::new(Vec::new()));
-    let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seen = seen.lock_unpoison();
     if seen.len() < MAX_OBSERVED_LOOT_TYPES && !seen.iter().any(|held| held == id) {
         seen.push(id.to_owned());
     }
@@ -1578,8 +1572,7 @@ fn remember_missing_loot_enchantment(id: &str) {
 pub(crate) fn missing_loot_enchantments() -> Vec<String> {
     MISSING_LOOT_ENCHANTMENTS
         .get_or_init(|| Mutex::new(Vec::new()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .clone()
 }
 
@@ -1627,14 +1620,13 @@ pub(crate) fn predicate_bodies() -> &'static Mutex<HashMap<String, String>> {
 /// the previous body behind.
 pub(crate) fn publish_predicate_bodies(mut bodies: HashMap<String, String>) {
     bound_loot_documents("predicate", &mut bodies);
-    *predicate_bodies().lock().unwrap_or_else(|e| e.into_inner()) = bodies;
+    *predicate_bodies().lock_unpoison() = bodies;
 }
 
 /// The raw JSON body of predicate `ns:path` (a bare path reads as `minecraft:`).
 pub(crate) fn predicate_body(id: &str) -> Option<String> {
     predicate_bodies()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&loot_id(id))
         .cloned()
 }
@@ -1649,7 +1641,7 @@ fn item_modifier_bodies() -> &'static Mutex<HashMap<String, String>> {
 /// [`publish_predicate_bodies`].
 pub(crate) fn publish_item_modifier_bodies(mut bodies: HashMap<String, String>) {
     bound_loot_documents("item_modifier", &mut bodies);
-    *item_modifier_bodies().lock().unwrap_or_else(|e| e.into_inner()) = bodies;
+    *item_modifier_bodies().lock_unpoison() = bodies;
 }
 
 /// Record one `data/<ns>/item_modifier/*.json` body. The incremental form exists
@@ -1661,8 +1653,7 @@ pub(crate) fn publish_item_modifier_bodies(mut bodies: HashMap<String, String>) 
 pub(crate) fn note_item_modifier_body(id: &str, body: &str) {
     let id = loot_id(id);
     let mut bodies = item_modifier_bodies()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     if bodies.len() >= MAX_LOOT_DOCUMENTS && !bodies.contains_key(&id) {
         return;
     }
@@ -1672,8 +1663,7 @@ pub(crate) fn note_item_modifier_body(id: &str, body: &str) {
 /// The raw JSON body of item modifier `ns:path`.
 pub(crate) fn item_modifier_body(id: &str) -> Option<String> {
     item_modifier_bodies()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&loot_id(id))
         .cloned()
 }
@@ -1721,7 +1711,7 @@ fn with_reference_frame<R>(key: String, body: impl FnOnce() -> R) -> Option<R> {
 /// with no trace.
 fn note_loot_reference_cycle(key: &str) {
     let seen = LOOT_REFERENCE_CYCLES.get_or_init(|| Mutex::new(Vec::new()));
-    let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seen = seen.lock_unpoison();
     if seen.len() < MAX_OBSERVED_LOOT_TYPES && !seen.iter().any(|held| held == key) {
         seen.push(key.to_owned());
         eprintln!(
@@ -2299,7 +2289,7 @@ fn json_true(value: &J) -> bool {
 /// `LootContext.EntityTarget`.
 fn note_fill_player_head_target_missing(target: &str) {
     let seen = FILL_PLAYER_HEAD_TARGETS.get_or_init(|| Mutex::new(Vec::new()));
-    let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seen = seen.lock_unpoison();
     if seen.len() < MAX_OBSERVED_LOOT_TYPES && !seen.iter().any(|held| held == target) {
         seen.push(target.to_owned());
         eprintln!(
@@ -2377,7 +2367,7 @@ fn custom_data_path_steps(path: &str) -> Option<Vec<String>> {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b':'));
     if !supported {
         let seen = UNSUPPORTED.get_or_init(|| Mutex::new(Vec::new()));
-        let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+        let mut seen = seen.lock_unpoison();
         if seen.len() < MAX_OBSERVED_LOOT_TYPES && !seen.iter().any(|held| held == path) {
             seen.push(path.to_owned());
             eprintln!(
@@ -2873,8 +2863,7 @@ pub(crate) fn loot_enchantment_fact(id: &str) -> Option<LootEnchantmentFact> {
     let key = (crate::content_revision(), loot_id(id));
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(hit) = cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&key)
         .cloned()
     {
@@ -2890,7 +2879,7 @@ pub(crate) fn loot_enchantment_fact(id: &str) -> Option<LootEnchantmentFact> {
         primary_items: facts.primary_items.as_deref().map(expand_item_tag_members),
         exclusive_set: expand_enchantment_tag_members(&facts.exclusive_set),
     };
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = cache.lock_unpoison();
     if guard.len() >= MAX_LOOT_ENCHANTMENT_FACTS {
         guard.clear();
     }
@@ -3707,8 +3696,7 @@ pub(crate) fn vanilla_loot_table_json(id: &str) -> Option<&'static str> {
         format!("minecraft:{id}")
     };
     if let Some(body) = vanilla_loot_table_bodies()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&id)
         .copied()
     {
@@ -3716,8 +3704,7 @@ pub(crate) fn vanilla_loot_table_json(id: &str) -> Option<&'static str> {
     }
     let body: &'static str = Box::leak(read_builtin_loot_table(&id)?.into_boxed_str());
     vanilla_loot_table_bodies()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .insert(id, body);
     Some(body)
 }
@@ -3778,8 +3765,7 @@ fn parsed_loot_table(id: &str) -> Option<std::sync::Arc<J>> {
     let key = (crate::content_revision(), id.to_string());
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(hit) = cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&key)
         .cloned()
     {
@@ -3788,7 +3774,7 @@ fn parsed_loot_table(id: &str) -> Option<std::sync::Arc<J>> {
     let parsed = loot_table_body(id)
         .and_then(|json| jparse(json.as_bytes()))
         .map(Arc::new);
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = cache.lock_unpoison();
     if guard.len() >= CAP {
         guard.clear();
     }
@@ -3992,8 +3978,7 @@ pub(crate) mod loot_test_support {
     pub(crate) fn loot_reference_cycles() -> Vec<String> {
         LOOT_REFERENCE_CYCLES
             .get_or_init(|| Mutex::new(Vec::new()))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .clone()
     }
 
@@ -4085,8 +4070,7 @@ mod audit1_loot_tests {
         let _guard = crate::world_guard();
         let key = "minecraft:chests/abandoned_mineshaft".to_string();
         let previous = crate::raw_loot_tables()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(
                 key.clone(),
                 r#"{"pools":[{"rolls":{"type":"minecraft:constant","value":2.0},"entries":[{"type":"minecraft:item","name":"minecraft:diamond"}]}]}"#.to_string(),
@@ -4097,10 +4081,10 @@ mod audit1_loot_tests {
         assert!(entries.iter().all(|entry| entry.count == 1));
         match previous {
             Some(previous) => {
-                crate::raw_loot_tables().lock().unwrap_or_else(|e| e.into_inner()).insert(key, previous);
+                crate::raw_loot_tables().lock_unpoison().insert(key, previous);
             }
             None => {
-                crate::raw_loot_tables().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+                crate::raw_loot_tables().lock_unpoison().remove(&key);
             }
         }
     }
@@ -4113,8 +4097,7 @@ mod audit1_loot_tests {
         let _guard = crate::world_guard();
         let key = "minecraft:chests/abandoned_mineshaft".to_string();
         let previous = crate::raw_loot_tables()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&key);
         // Only meaningful when this install has no mount/JAR to fall back on.
         let unmounted = vanilla_loot_table_json(&key).is_none();
@@ -4123,8 +4106,7 @@ mod audit1_loot_tests {
         let after = loot_test_support::unmounted_loot_table_count();
         if let Some(previous) = previous {
             crate::raw_loot_tables()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .insert(key, previous);
         }
         if unmounted {
@@ -4746,8 +4728,7 @@ mod loot_unification_tests {
     fn a_condition_reference_resolves_the_published_predicate() {
         let _guard = crate::world_guard();
         predicate_bodies()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(
                 "a9f:raining_or_not".to_string(),
                 r#"{"condition":"minecraft:weather_check"}"#.to_string(),
@@ -4757,8 +4738,7 @@ mod loot_unification_tests {
             &LootContext::default(),
         );
         predicate_bodies()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove("a9f:raining_or_not");
         assert!(referenced, "a nameless weather_check holds vacuously");
     }
@@ -4768,7 +4748,7 @@ mod loot_unification_tests {
     fn a_condition_reference_cycle_is_recorded() {
         let _guard = crate::world_guard();
         {
-            let mut bodies = predicate_bodies().lock().unwrap_or_else(|e| e.into_inner());
+            let mut bodies = predicate_bodies().lock_unpoison();
             bodies.insert(
                 "a9f:cycle_a".to_string(),
                 r#"{"condition":"minecraft:reference","name":"a9f:cycle_b"}"#.to_string(),
@@ -4784,7 +4764,7 @@ mod loot_unification_tests {
         );
         let cycles = loot_test_support::loot_reference_cycles();
         {
-            let mut bodies = predicate_bodies().lock().unwrap_or_else(|e| e.into_inner());
+            let mut bodies = predicate_bodies().lock_unpoison();
             bodies.remove("a9f:cycle_a");
             bodies.remove("a9f:cycle_b");
         }

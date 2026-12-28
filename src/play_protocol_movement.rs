@@ -4,8 +4,7 @@ fn play_c2s_teleport_confirm(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPa
     if let Some(id) = read_protocol_i32(&mut payload).filter(|_| payload.is_empty()) {
         let verdict = me
             .teleport
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .confirm(id);
         // `handleAcceptTeleportPacket`: an id that matches `awaitingTeleport`
         // with no awaited position behind it is a protocol break, not a no-op.
@@ -15,7 +14,7 @@ fn play_c2s_teleport_confirm(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPa
                 me.name
             );
             play_disconnect_key(
-                &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                &mut me.sock.lock_unpoison(),
                 "multiplayer.disconnect.invalid_player_movement",
             );
             return PlayPacketControl::Break;
@@ -39,8 +38,7 @@ fn play_c2s_teleport_confirm(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPa
 fn awaiting_teleport_gate(me: &Arc<Client>) -> bool {
     if me
         .teleport
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .movement_allowed()
     {
         return false;
@@ -48,8 +46,8 @@ fn awaiting_teleport_gate(me: &Arc<Client>) -> bool {
     let tick = server_tick();
     // `ac_setback` takes the same three locks in this order; the gate only
     // reaches for them on the retry path, not on every frame.
-    let mut sock = me.sock.lock().unwrap_or_else(|e| e.into_inner());
-    let mut teleport = me.teleport.lock().unwrap_or_else(|e| e.into_inner());
+    let mut sock = me.sock.lock_unpoison();
+    let mut teleport = me.teleport.lock_unpoison();
     if teleport.movement_allowed() {
         return false;
     }
@@ -59,7 +57,7 @@ fn awaiting_teleport_gate(me: &Arc<Client>) -> bool {
     // Vanilla re-sends `awaitingPositionFromClient` with the player's *current*
     // rotations.
     let (yaw, pitch) = {
-        let p = me.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let p = me.pos.lock_unpoison();
         (p.3, p.4)
     };
     let id = teleport.begin();
@@ -96,7 +94,7 @@ fn play_c2s_player_movement(
         }
         // Anti-cheat runs before any lock is taken: it reads attributes, effects
         // and blocks around the player, and may pull the player back.
-        let before = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let before = *me.pos.lock_unpoison();
         // Vanilla `handleMovePlayer` returns a passenger's frame after moving
         // nothing but the look: the seat owns the position
         // (`Entity.positionRider`), so the packet's coordinates are discarded
@@ -121,7 +119,7 @@ fn play_c2s_player_movement(
         // `isFallFlying` under the gamerule.
         let checked_gnd = if riding {
             before.5
-        } else if *me.fall_fly.lock().unwrap_or_else(|e| e.into_inner())
+        } else if *me.fall_fly.lock_unpoison()
             && gamerule_live_value("disableElytraMovementCheck") != 0
         {
             claimed
@@ -134,11 +132,11 @@ fn play_c2s_player_movement(
                 }
             }
         };
-        let teleport = me.teleport.lock().unwrap_or_else(|e| e.into_inner());
+        let teleport = me.teleport.lock_unpoison();
         if !teleport.movement_allowed() {
             return PlayPacketControl::Skip;
         }
-        let mut p = me.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let mut p = me.pos.lock_unpoison();
         let (mut yaw, mut pitch, gnd) = (p.3, p.4, checked_gnd);
         if pid == 0x1b && b.len() >= 33 {
             let (Some(yaw_b), Some(pitch_b)) = (
@@ -176,7 +174,7 @@ fn play_c2s_player_movement(
             update_underground_lane(&me);
         }
         let window = ChunkWindow::at(px, pz, view);
-        let current = with_play_wire(&me.sock.lock().unwrap_or_else(|e| e.into_inner()), |play| {
+        let current = with_play_wire(&me.sock.lock_unpoison(), |play| {
             play.chunk_delivery.window()
         })
         .flatten();
@@ -224,13 +222,13 @@ fn play_c2s_player_rotation(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPac
         if awaiting_teleport_gate(&me) {
             return PlayPacketControl::Skip;
         }
-        let teleport = me.teleport.lock().unwrap_or_else(|e| e.into_inner());
+        let teleport = me.teleport.lock_unpoison();
         if !teleport.movement_allowed() {
             return PlayPacketControl::Skip;
         }
-        let before = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let before = *me.pos.lock_unpoison();
         let gnd = ac_effective_ground(&me, (before.0, before.1, before.2), b[8] != 0);
-        let mut p = me.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let mut p = me.pos.lock_unpoison();
         let prev_gnd = p.5;
         p.3 = yaw;
         p.4 = pitch;
@@ -257,13 +255,13 @@ fn play_c2s_entity_action(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacke
     let _eid = read_varint(&mut sl);
     if let Some(act) = read_varint(&mut sl) {
         match act {
-            0 => *me.sneaking.lock().unwrap_or_else(|e| e.into_inner()) = true,
-            1 => *me.sneaking.lock().unwrap_or_else(|e| e.into_inner()) = false,
+            0 => *me.sneaking.lock_unpoison() = true,
+            1 => *me.sneaking.lock_unpoison() = false,
             2 => {
                 wake_if_sleeping(&me);
             }
             3 | 4 => {
-                *me.sprinting.lock().unwrap_or_else(|e| e.into_inner()) = act == 3;
+                *me.sprinting.lock_unpoison() = act == 3;
                 // v2: sprint-while-using-item is impossible for
                 // a vanilla client — the FSM keeps the proof.
                 ac_v2_note_sprint(&me, act == 3);
@@ -280,17 +278,17 @@ fn play_c2s_entity_action(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacke
             // environment no longer supports must not stay on the wire.
             8 => {
                 if can_start_fall_flying(&me) {
-                    *me.fall_fly.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                    *me.fall_fly.lock_unpoison() = true;
                 } else if !can_glide(&me) {
-                    *me.fall_fly.lock().unwrap_or_else(|e| e.into_inner()) = false;
+                    *me.fall_fly.lock_unpoison() = false;
                 }
             }
             _ => {}
         }
         if (0..=1).contains(&act) || (3..=4).contains(&act) || act == 8 {
-            let sneak = *me.sneaking.lock().unwrap_or_else(|e| e.into_inner());
-            let sprint = *me.sprinting.lock().unwrap_or_else(|e| e.into_inner());
-            let glide = *me.fall_fly.lock().unwrap_or_else(|e| e.into_inner());
+            let sneak = *me.sneaking.lock_unpoison();
+            let sprint = *me.sprinting.lock_unpoison();
+            let glide = *me.fall_fly.lock_unpoison();
             let p = encode_player_pose_metadata(me.eid, sneak, sprint, glide);
             broadcast_seen_packet(me.eid, 0x58, &p);
         }
@@ -308,16 +306,16 @@ fn play_c2s_player_flying(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacke
         if awaiting_teleport_gate(&me) {
             return PlayPacketControl::Skip;
         }
-        let teleport = me.teleport.lock().unwrap_or_else(|e| e.into_inner());
+        let teleport = me.teleport.lock_unpoison();
         if !teleport.movement_allowed() {
             return PlayPacketControl::Skip;
         }
         let at = {
-            let p = me.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let p = me.pos.lock_unpoison();
             (p.0, p.1, p.2)
         };
         let gnd = ac_effective_ground(&me, at, b[0] != 0);
-        let mut p = me.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let mut p = me.pos.lock_unpoison();
         let prev_gnd = p.5;
         p.5 = gnd;
         drop(p);
@@ -347,7 +345,7 @@ fn play_c2s_move_vehicle(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacket
         // protocol break, and vanilla answers it with this key.
         eprintln!("[spine] {} disconnected: malformed vehicle move", me.name);
         play_disconnect_key(
-            &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+            &mut me.sock.lock_unpoison(),
             "multiplayer.disconnect.invalid_vehicle_movement",
         );
         return PlayPacketControl::Break;
@@ -363,8 +361,7 @@ fn play_c2s_paddle_boat(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacketC
     if let Some(paddle) = decode_paddle_boat(b) {
         if let Some(vehicle) = vehicle_of(me.eid) {
             mounts()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .paddling
                 .insert(vehicle, paddle);
         }
@@ -382,14 +379,12 @@ fn play_c2s_player_input(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacket
         if let Some(vehicle) = vehicle_of(me.eid) {
             if input.unmount {
                 mounts()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .steering
                     .remove(&vehicle);
             } else {
                 mounts()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .steering
                     .insert(vehicle, input);
             }

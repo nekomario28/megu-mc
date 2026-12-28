@@ -30,8 +30,7 @@ mod live_mod_respawn_tests {
     #[cfg(megu_vanilla_data)]
     fn install_tag(tag: &str, members: &[&str]) -> Option<Vec<String>> {
         block_tags()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(
                 tag.to_string(),
                 members.iter().map(|m| (*m).to_string()).collect(),
@@ -40,7 +39,7 @@ mod live_mod_respawn_tests {
 
     #[cfg(megu_vanilla_data)]
     fn restore_tag(tag: &str, previous: Option<Vec<String>>) {
-        let mut tags = block_tags().lock().unwrap_or_else(|e| e.into_inner());
+        let mut tags = block_tags().lock_unpoison();
         match previous {
             Some(members) => {
                 tags.insert(tag.to_string(), members);
@@ -855,7 +854,7 @@ mod live_wire_relay_tests {
     fn magic_forget_player_drops_registered_state_once() {
         let _guard = crate::world_guard();
         let uuid = [0x5a; 16];
-        *live_magic_state().lock().unwrap_or_else(|e| e.into_inner()) = LiveMagicState::default();
+        *live_magic_state().lock_unpoison() = LiveMagicState::default();
         live_mod_magic_set_attributes(uuid, lmb_magic::MagicAttributes::default())
             .expect("a caster entry is created on demand");
 
@@ -865,8 +864,7 @@ mod live_wire_relay_tests {
             "disconnect cleanup is idempotent for a UUID that holds nothing"
         );
         assert!(live_magic_state()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .players
             .is_empty());
     }
@@ -915,8 +913,7 @@ mod live_wire_relay_tests {
 
         let fired = {
             let mut bridge = mod_offload_bridge()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             bridge.offload.register_orbital_rule(OrbitalTransitionRule::new(
                 "test-relay",
                 test_dim.raw(),
@@ -944,8 +941,7 @@ mod live_wire_relay_tests {
             "an idle tick drains nothing and leaves the queue empty"
         );
         mod_offload_bridge()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .offload
             .unregister_orbital_ship(0x0b17);
     }

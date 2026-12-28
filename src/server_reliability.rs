@@ -815,12 +815,12 @@ fn online_auth_slot() -> &'static Mutex<Option<Arc<dyn OnlineAuth>>> {
 /// Install (or clear) the online-mode provider. Startup wiring and tests use
 /// this; the login path reads through `online_auth_provider`.
 pub(crate) fn set_online_auth_provider(provider: Option<Arc<dyn OnlineAuth>>) {
-    *online_auth_slot().lock().unwrap_or_else(|e| e.into_inner()) = provider;
+    *online_auth_slot().lock_unpoison() = provider;
 }
 
 /// The installed provider, or `None` when online mode must fail closed.
 pub(crate) fn online_auth_provider() -> Option<Arc<dyn OnlineAuth>> {
-    online_auth_slot().lock().unwrap_or_else(|e| e.into_inner()).clone()
+    online_auth_slot().lock_unpoison().clone()
 }
 
 // ================= async background autosave =================
@@ -1475,8 +1475,7 @@ impl TickFaultQuarantine {
 
     pub(crate) fn is_quarantined(&self, target: &QuarantineTarget) -> bool {
         self.records
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(target)
             .is_some_and(|r| r.quarantined)
     }
@@ -1484,8 +1483,7 @@ impl TickFaultQuarantine {
     /// The operator-facing line recorded for a target's last fault.
     pub(crate) fn diagnostic(&self, target: &QuarantineTarget) -> Option<String> {
         self.records
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(target)
             .map(|r| r.diagnostic.clone())
     }
@@ -1493,8 +1491,7 @@ impl TickFaultQuarantine {
     /// Every currently frozen target, for `/ops` surfaces and persistence.
     pub(crate) fn quarantined(&self) -> Vec<QuarantineTarget> {
         self.records
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .filter(|(_, r)| r.quarantined)
             .map(|(t, _)| t.clone())
@@ -1514,7 +1511,7 @@ impl TickFaultQuarantine {
                 target.describe()
             ));
         }
-        let mut records = self.records.lock().unwrap_or_else(|e| e.into_inner());
+        let mut records = self.records.lock_unpoison();
         if records.get(target).is_some_and(|r| r.quarantined) {
             records.remove(target);
             return Ok(true);
@@ -1528,7 +1525,7 @@ impl TickFaultQuarantine {
         ops_data_path_checked(path, "quarantine evidence")?;
         let mut out = String::from(QUARANTINE_FILE_HEADER);
         out.push('\n');
-        for (target, record) in self.records.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        for (target, record) in self.records.lock_unpoison().iter() {
             if !record.quarantined {
                 continue;
             }
@@ -1556,7 +1553,7 @@ impl TickFaultQuarantine {
         let quarantine = TickFaultQuarantine::new(max_consecutive_faults);
         for line in text.lines() {
             if let Some((target, faults, diagnostic)) = parse_quarantine_line(line) {
-                quarantine.records.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                quarantine.records.lock_unpoison().insert(
                     target,
                     QuarantineRecord {
                         consecutive_faults: faults,
@@ -1699,7 +1696,7 @@ pub(crate) fn run_quarantined_tick(
     f: impl FnOnce() + std::panic::UnwindSafe,
 ) -> TickFaultOutcome {
     {
-        let records = quarantine.records.lock().unwrap_or_else(|e| e.into_inner());
+        let records = quarantine.records.lock_unpoison();
         if records.get(&target).is_some_and(|r| r.quarantined) {
             return TickFaultOutcome::SkippedQuarantined;
         }
@@ -1709,14 +1706,14 @@ pub(crate) fn run_quarantined_tick(
         Err(payload) => Some(panic_payload_message(&payload)),
     };
     let Some(message) = panic else {
-        let mut records = quarantine.records.lock().unwrap_or_else(|e| e.into_inner());
+        let mut records = quarantine.records.lock_unpoison();
         if let Some(record) = records.get_mut(&target) {
             record.consecutive_faults = 0;
         }
         return TickFaultOutcome::Ticked;
     };
     let message = quarantine_sanitize(&message);
-    let mut records = quarantine.records.lock().unwrap_or_else(|e| e.into_inner());
+    let mut records = quarantine.records.lock_unpoison();
     let record = records
         .entry(target.clone())
         .or_insert_with(|| QuarantineRecord {
@@ -1980,7 +1977,7 @@ impl ChunkHotspotQuarantine {
         tick: u64,
     ) {
         let key = (dim, cx, cz);
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.lock_unpoison();
         let ChunkHotspotState { chunks, alerts } = &mut *state;
         if chunks.len() >= CHUNK_HOTSPOT_MAX_TRACKED && !chunks.contains_key(&key) {
             evict_oldest_chunk_entry(chunks);
@@ -2028,7 +2025,7 @@ impl ChunkHotspotQuarantine {
     /// may; a quarantined chunk owns exactly one `tick % cadence == phase`
     /// slot per cadence window.
     pub(crate) fn chunk_due(&self, dim: DimId, cx: i32, cz: i32, tick: u64) -> bool {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let state = self.state.lock_unpoison();
         match state.chunks.get(&(dim, cx, cz)) {
             Some(entry) if entry.quarantined => {
                 tick % self.policy.cadence.max(1) == entry.phase
@@ -2041,8 +2038,7 @@ impl ChunkHotspotQuarantine {
     #[cfg(test)]
     pub(crate) fn is_chunk_quarantined(&self, dim: DimId, cx: i32, cz: i32) -> bool {
         self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .chunks
             .get(&(dim, cx, cz))
             .is_some_and(|entry| entry.quarantined)
@@ -2052,7 +2048,7 @@ impl ChunkHotspotQuarantine {
     /// quarantine was actually lifted.
     #[cfg(test)]
     pub(crate) fn clear_chunk_quarantine(&self, dim: DimId, cx: i32, cz: i32) -> bool {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.lock_unpoison();
         let ChunkHotspotState { chunks, alerts } = &mut *state;
         let Some(entry) = chunks.get_mut(&(dim, cx, cz)) else {
             return false;
@@ -2078,8 +2074,7 @@ impl ChunkHotspotQuarantine {
     #[cfg(test)]
     pub(crate) fn alerts(&self) -> Vec<String> {
         self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .alerts
             .clone()
     }
@@ -2088,7 +2083,7 @@ impl ChunkHotspotQuarantine {
     /// `(dim, cx, cz)` so the ordering is deterministic for reports.
     #[cfg(test)]
     pub(crate) fn top_lag_hotspots(&self, limit: usize) -> Vec<ChunkHotspotSummary> {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let state = self.state.lock_unpoison();
         let mut out = chunk_hotspot_summaries(&state.chunks);
         out.truncate(limit);
         out
@@ -2098,7 +2093,7 @@ impl ChunkHotspotQuarantine {
     /// force, the tracked/quarantined counts, the top hotspots and the recent
     /// operator alerts — all from in-memory counters, no profiler attach.
     pub(crate) fn format_hotspot_report(&self) -> String {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let state = self.state.lock_unpoison();
         let quarantined = state
             .chunks
             .values()

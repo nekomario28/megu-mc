@@ -13,8 +13,7 @@ fn end_dragon_fight_live_seen() -> &'static AtomicBool {
 fn persist_end_dragon_fight(fight: &EndDragonFightController) {
     let old = end_dragon_fight_save();
     let dragon_uuid = mobs()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .iter()
         .find(|mob| mob.dim == DimId::End && etype_is(mob.etype, "ender_dragon"))
         .map(|mob| mob.uuid)
@@ -32,7 +31,7 @@ fn persist_end_dragon_fight(fight: &EndDragonFightController) {
 
 fn live_end_dragon_fight_controller(
 ) -> std::sync::MutexGuard<'static, Option<EndDragonFightController>> {
-    let mut slot = end_dragon_fight_controller().lock().unwrap_or_else(|e| e.into_inner());
+    let mut slot = end_dragon_fight_controller().lock_unpoison();
     if slot.is_none() {
         let portal_y = live_dragon_portal_y(DimId::End);
         let seed = WORLD_SEED.load(Ordering::Relaxed);
@@ -50,11 +49,11 @@ fn live_end_dragon_fight_controller(
 }
 
 fn spawn_end_crystal_entity(dim: DimId, position: [f64; 3]) -> bool {
-    let exists = mobs().lock().unwrap_or_else(|e| e.into_inner()).iter().any(|mob| {
+    let exists = mobs().lock_unpoison().iter().any(|mob| {
         if mob.dim != dim || !etype_is(mob.etype, "end_crystal") {
             return false;
         }
-        let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let (x, y, z, ..) = *mob.pos.lock_unpoison();
         (x - position[0]).powi(2) + (y - position[1]).powi(2) + (z - position[2]).powi(2) < 1.0
     });
     !exists && insert_live_mob(30, dim, (position[0], position[1], position[2], 0.0, 0.0), 1.0, None)
@@ -64,9 +63,9 @@ fn apply_end_dragon_fight_events(events: Vec<EndDragonFightEvent>) {
     for event in events {
         match event {
             EndDragonFightEvent::SpawnDragon { position, .. } => {
-                let exists = mobs().lock().unwrap_or_else(|e| e.into_inner()).iter().any(|mob| {
+                let exists = mobs().lock_unpoison().iter().any(|mob| {
                     mob.dim == DimId::End && etype_is(mob.etype, "ender_dragon")
-                        && *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0
+                        && *mob.hp.lock_unpoison() > 0.0
                 });
                 if !exists {
                     insert_live_mob(31, DimId::End, (position[0], position[1], position[2], 0.0, 0.0), 200.0, None);
@@ -122,19 +121,18 @@ fn live_end_dragon_fight_arrival() {
 /// controller owns fight state, crystal inventory and respawn sequencing.
 fn live_end_dragon_fight_tick() {
     let dragon = mobs()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .iter()
         .find(|mob| {
             mob.dim == DimId::End && etype_is(mob.etype, "ender_dragon")
-                && *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0
+                && *mob.hp.lock_unpoison() > 0.0
         })
         .cloned();
     if dragon.is_some() {
         end_dragon_fight_live_seen().store(true, Ordering::Relaxed);
     }
     let dragon_pos = dragon.as_ref().map(|mob| {
-        let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let (x, y, z, ..) = *mob.pos.lock_unpoison();
         [x, y, z]
     });
     let mut killed = false;
@@ -191,8 +189,7 @@ fn player_has_levitation(me: &Client) -> bool {
         return false;
     };
     me.effs
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .iter()
         .any(|effect| effect.id == internal)
 }
@@ -208,8 +205,7 @@ fn player_has_levitation(me: &Client) -> bool {
 fn can_glide(me: &Client) -> bool {
     let chest = me
         .inv
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&6)
         .cloned()
         .unwrap_or((0, 0, Vec::new()));
@@ -226,7 +222,7 @@ fn can_glide(me: &Client) -> bool {
         return false;
     }
     let (px, py, pz, on_ground) = {
-        let p = me.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let p = me.pos.lock_unpoison();
         (p.0, p.1, p.2, p.5)
     };
     if on_ground {
@@ -234,7 +230,7 @@ fn can_glide(me: &Client) -> bool {
     }
     // `isInWater` is the entity's bounding box, not its eyes: a player standing
     // in a shallow pool with their head clear cannot glide off the surface.
-    let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+    let dim = *me.dim.lock_unpoison();
     if aabb_in_water_dim(dim, player_bounding_box(px, py, pz, false, false)) {
         return false;
     }
@@ -244,7 +240,7 @@ fn can_glide(me: &Client) -> bool {
 /// Whether action 8 may start fall-flying: vanilla's
 /// `Player.tryToStartFallFlying` gate — not already gliding, and `canGlide`.
 fn can_start_fall_flying(me: &Client) -> bool {
-    if *me.fall_fly.lock().unwrap_or_else(|e| e.into_inner()) {
+    if *me.fall_fly.lock_unpoison() {
         return false;
     }
     can_glide(me)
@@ -254,7 +250,7 @@ fn can_start_fall_flying(me: &Client) -> bool {
 /// vanilla pickup box. Sneak movement is passed through and rejected by the
 /// shrieker owner, keeping the silence rule in one authoritative place.
 fn dispatch_player_shrieker_vibration(me: &Client, at: (f64, f64, f64)) {
-    if *me.dim.lock().unwrap_or_else(|e| e.into_inner()) != DimId::Overworld {
+    if *me.dim.lock_unpoison() != DimId::Overworld {
         return;
     }
     let (bx, by, bz) = (at.0.floor() as i32, at.1.floor() as i32, at.2.floor() as i32);
@@ -263,7 +259,7 @@ fn dispatch_player_shrieker_vibration(me: &Client, at: (f64, f64, f64)) {
     if !can_summon_shrieker_near(DimId::Overworld, bx, by, bz) {
         return;
     }
-    let sneaking = *me.sneaking.lock().unwrap_or_else(|e| e.into_inner());
+    let sneaking = *me.sneaking.lock_unpoison();
     let now_tick = TICK.load(Ordering::Relaxed);
     for dx in -8i32..=8 {
         for dy in -4i32..=4 {
@@ -874,8 +870,7 @@ fn place_item_frame(
         return false;
     }
     let mut gen = generated_content()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     if gen.frames.len() >= FRAME_CAP {
         return false;
     }
@@ -993,7 +988,7 @@ fn try_place_decoration(
     };
     let placed = match kind {
         DecorationItem::ArmorStand => {
-            let rotation = me.pos.lock().unwrap_or_else(|e| e.into_inner()).3;
+            let rotation = me.pos.lock_unpoison().3;
             place_armor_stand(reg, dim, clicked, face, rotation)
         }
         DecorationItem::ItemFrame | DecorationItem::GlowItemFrame => {
@@ -1047,11 +1042,11 @@ fn send_window0_slot(me: &Client, slot: i16, stack: &Stack) {
 /// Consume one item from the active hotbar hand in survival-like modes and
 /// echo the hand slot. Returns false when the hand is already empty.
 fn consume_one_held_item(me: &Client, held_slot: i16) -> bool {
-    if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1 {
+    if *me.gm.lock_unpoison() == 1 {
         return true;
     }
     let key = held_player_menu_slot(held_slot);
-    let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+    let mut inv = me.inv.lock_unpoison();
     let Some((item, count, comps)) = inv.get(&key).cloned() else { return false };
     if count == 0 { return false; }
     if count == 1 {
@@ -1090,7 +1085,7 @@ fn with_inventory_resync<R>(me: &Client, f: impl FnOnce() -> R) -> R {
             });
         }
     }
-    let before = me.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let before = me.inv.lock_unpoison().clone();
     let prev = WINDOW0_SYNCED.with(|cell| cell.borrow_mut().replace((me.eid, Vec::new())));
     let guard = SyncGuard(prev);
     let out = f();
@@ -1101,7 +1096,7 @@ fn with_inventory_resync<R>(me: &Client, f: impl FnOnce() -> R) -> R {
             .unwrap_or_default()
     });
     drop(guard);
-    let after = me.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let after = me.inv.lock_unpoison().clone();
     let slots: std::collections::BTreeSet<i16> = before.keys().chain(after.keys()).copied().collect();
     for slot in slots {
         if before.get(&slot) == after.get(&slot) {
@@ -1123,18 +1118,18 @@ fn with_inventory_resync<R>(me: &Client, f: impl FnOnce() -> R) -> R {
 /// Vanilla `Inventory.add` followed by the dimension-correct overflow drop at
 /// the player's feet. Returns the inventory snapshot after the attempt.
 fn player_give_or_drop_dim(me: &Client, mut stack: Stack) {
-    let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
-    let selected = *me.held.lock().unwrap_or_else(|e| e.into_inner());
-    let creative = *me.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1;
-    let before = me.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let dim = *me.dim.lock_unpoison();
+    let selected = *me.held.lock_unpoison();
+    let creative = *me.gm.lock_unpoison() == 1;
+    let before = me.inv.lock_unpoison().clone();
     {
-        let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inv = me.inv.lock_unpoison();
         pickup_into_inventory(&mut inv, held_player_menu_slot(selected), creative, &mut stack);
     }
-    let after = me.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let after = me.inv.lock_unpoison().clone();
     sync_inventory_changes(me, &before, &after);
     if stack.1 > 0 {
-        let (x, y, z, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let (x, y, z, ..) = *me.pos.lock_unpoison();
         drop_live_stack_dim(dim, (x, y + 1.3, z), stack);
     }
 }
@@ -1147,7 +1142,7 @@ fn persist_live_enchantment_seeds() {
     let sessions = player_mechanism_sessions();
     for client in client_snapshot() {
         let Some(session) = sessions.get(&client.eid) else { continue };
-        let seed = *session.menus.enchantment_seed.lock().unwrap_or_else(|e| e.into_inner());
+        let seed = *session.menus.enchantment_seed.lock_unpoison();
         if saved_player_enchantment_seed(&client.uuid) != Some(seed) {
             set_saved_player_enchantment_seed(client.uuid, Some(seed));
         }
@@ -1184,7 +1179,7 @@ fn handle(s: TcpStream) {
 /// disconnect path does. Each step is idempotent, so running it after the
 /// `Drop` guard's own teardown (or after a partial teardown) is safe.
 fn forget_live_client(eid: i32) {
-    clients().lock().unwrap_or_else(|e| e.into_inner()).retain(|c| c.eid != eid);
+    clients().lock_unpoison().retain(|c| c.eid != eid);
     live_mount_forget(eid);
     forget_per_eid_state(eid);
 }
@@ -1210,20 +1205,19 @@ fn forget_per_eid_state(eid: i32) {
     beacon_menu_anchors().remove(&eid);
     // PARITY-58-C2S: per-connection packet state dies with the connection.
     chat_ack_offsets().remove(&eid);
-    client_cookies().lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);
+    client_cookies().lock_unpoison().remove(&eid);
     pending_cookie_requests()
         .remove(&eid);
     player_last_xp_levels()
         .remove(&eid);
     // Map colour/decoration drain state dies with the connection.
     map_holders()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .retain(|holder, _| holder.0 != eid);
     debug_sample_subscribers().remove(&eid);
     last_client_pongs().remove(&eid);
     client_abilities_flying().remove(&eid);
-    seen_advancement_state().lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);
+    seen_advancement_state().lock_unpoison().remove(&eid);
     combat_sessions().remove(&eid);
     reconfigure_acked().remove(&eid);
     reconfigure_pending()
@@ -1310,8 +1304,7 @@ fn try_tool_block_use(
     let menu_slot = held_player_menu_slot(held_slot);
     let stack = me
         .inv
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&menu_slot)
         .cloned();
     let Some((item, _, _)) = stack else {
@@ -1353,7 +1346,7 @@ fn try_tool_block_use(
         let above = block_at_dim(dim, pos.0, pos.1 + 1, pos.2);
         if !reg.is_air(above) {
             let _ = send_packet(
-                &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                &mut me.sock.lock_unpoison(),
                 0x05,
                 ack(seq),
             );
@@ -1386,7 +1379,7 @@ fn try_tool_block_use(
     };
     if !place(pos, new_state) {
         let _ = send_packet(
-            &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+            &mut me.sock.lock_unpoison(),
             0x05,
             ack(seq),
         );
@@ -1415,7 +1408,7 @@ fn try_tool_block_use(
     );
     // `HoneycombItem.useOn`: consumes 1 honeycomb in survival; axe/hoe/shovel
     // transforms use `hurtAndBreak(1, ...)`. Creative takes neither.
-    if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 {
+    if *me.gm.lock_unpoison() != 1 {
         if result.action == ToolAction::WaxCopper {
             consume_one_item(me, menu_slot);
         } else {
@@ -1424,7 +1417,7 @@ fn try_tool_block_use(
         }
     }
     let _ = send_packet(
-        &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+        &mut me.sock.lock_unpoison(),
         0x05,
         ack(seq),
     );
@@ -1433,7 +1426,7 @@ fn try_tool_block_use(
 
 fn use_air_item_from_hand(me: &Arc<Client>, hotbar: i16, hand: i64, seq: i64) {
     if me.is_spectator() {
-        let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
+        let _ = send_packet(&mut me.sock.lock_unpoison(), 0x05, ack(seq));
         return;
     }
     let held = if hand == 1 { OFFHAND_USE_INDEX } else { hotbar };
@@ -1464,19 +1457,18 @@ fn play_c2s_use_item_for_hand_inner(
         // `play_c2s_use_item`). An unmodded server pays one relaxed gate load
         // and dispatches nothing; `Consume` and `Cancel` both mean the client
         // gets the sequence acked without a vanilla use.
-        let dim = *cx.me.dim.lock().unwrap_or_else(|e| e.into_inner());
+        let dim = *cx.me.dim.lock_unpoison();
         let slot = if hand == 1 { OFFHAND_MENU_SLOT } else { held_player_menu_slot(*cx.held_slot) };
         let held_item = cx
             .me
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(&slot)
             .map_or(0, |stack| stack.0);
         if live_mod_dispatch_item_use_pre(dim, held_item, u8::try_from(hand).unwrap_or(0), cx.me.eid)
             != LIVE_HOOK_PASS
         {
-            let _ = send_packet(&mut cx.me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
+            let _ = send_packet(&mut cx.me.sock.lock_unpoison(), 0x05, ack(seq));
             return PlayPacketControl::Handled;
         }
     }
@@ -1484,11 +1476,11 @@ fn play_c2s_use_item_for_hand_inner(
         return play_c2s_use_item(cx, body);
     }
     if !cx.me.is_spectator() {
-        let item = cx.me.inv.lock().unwrap_or_else(|e| e.into_inner())
+        let item = cx.me.inv.lock_unpoison()
             .get(&OFFHAND_MENU_SLOT).map(|stack| stack.0);
         if item.is_some_and(|item| item_to_name(item) == Some("written_book")) {
             if let Some((id, payload)) = encode_play_open_book(hand as u8) {
-                let _ = send_packet(&mut cx.me.sock.lock().unwrap_or_else(|e| e.into_inner()), id, payload);
+                let _ = send_packet(&mut cx.me.sock.lock_unpoison(), id, payload);
             }
         }
     }
@@ -1497,10 +1489,10 @@ fn play_c2s_use_item_for_hand_inner(
 }
 
 fn skip_block_use(me: &Client, hotbar: i16) -> bool {
-    if !*me.sneaking.lock().unwrap_or_else(|e| e.into_inner()) {
+    if !*me.sneaking.lock_unpoison() {
         return false;
     }
-    let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+    let inv = me.inv.lock_unpoison();
     [held_player_menu_slot(hotbar), OFFHAND_MENU_SLOT]
         .iter()
         .any(|slot| inv.get(slot).is_some_and(|stack| stack.0 != 0 && stack.1 > 0))
@@ -1640,8 +1632,8 @@ const CAKE_SLICE_SATURATION: f32 = 0.4;
 /// Creative is the only invulnerable mode that reaches this path — a spectator
 /// never gets past the interaction gate above — and `needsFood` is `food < 20`.
 fn player_can_eat(me: &Client) -> bool {
-    *me.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1
-        || *me.food.lock().unwrap_or_else(|e| e.into_inner()) < 20
+    *me.gm.lock_unpoison() == 1
+        || *me.food.lock_unpoison() < 20
 }
 
 /// The `minecraft:cake` state carrying `bites`. `CandleCakeBlock.useWithoutItem`
@@ -1678,8 +1670,7 @@ fn try_place_candle_on_cake(
     }
     let held_item = me
         .inv
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&held_player_menu_slot(held_slot))
         .map(|stack| stack.0)
         .unwrap_or(0);
@@ -1750,14 +1741,14 @@ fn try_eat_cake(me: &Arc<Client>, dim: DimId, pos: BlockPos, state: u32) -> bool
     // resulting food level. Food is locked before saturation everywhere else in
     // the tick, and this path keeps that order.
     {
-        let mut food = me.food.lock().unwrap_or_else(|e| e.into_inner());
-        let mut sat = me.sat.lock().unwrap_or_else(|e| e.into_inner());
+        let mut food = me.food.lock_unpoison();
+        let mut sat = me.sat.lock_unpoison();
         *food = (*food + CAKE_SLICE_FOOD).min(20);
         *sat = (*sat + CAKE_SLICE_SATURATION).min((*food) as f32);
     }
-    let hp = *me.hp.lock().unwrap_or_else(|e| e.into_inner());
+    let hp = *me.hp.lock_unpoison();
     {
-        let mut sock = me.sock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sock = me.sock.lock_unpoison();
         let _ = send_packet(&mut sock, 0x5d, health_pkt_c(hp, me));
     }
     let next = if bites < CAKE_MAX_BITES {
@@ -1813,8 +1804,7 @@ fn use_random(dim: DimId, x: i32, y: i32, z: i32, salt: u64) -> u64 {
 fn player_facing_name(me: &Client) -> &'static str {
     let yaw = me
         .pos
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .3;
     ["south", "west", "north", "east"]
         [(yaw.rem_euclid(360.0) * 4.0 / 360.0 + 0.5).floor() as usize & 3]

@@ -361,8 +361,7 @@ fn apply_fair_play_policy_from_properties(
 ) {
     let fp = props.fair_play_policy();
     let mut live = live_server_policy()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     live.minimap_mode = fp.minimap_mode.as_str().to_owned();
     live.allow_cave_map = fp.allow_cave_map;
     live.allow_mob_radar = fp.allow_mob_radar;
@@ -1240,7 +1239,7 @@ fn apply_operator_tables(doc: &ServerConfigDoc) -> Vec<String> {
     let mut warnings = Vec::new();
     // [servers.<name>] hub directory + [servers] fallback.
     {
-        let mut directory = hub_directory().lock().unwrap_or_else(|e| e.into_inner());
+        let mut directory = hub_directory().lock_unpoison();
         for (table, keys) in doc {
             let Some(name) = table.strip_prefix("servers.") else {
                 continue;
@@ -1321,8 +1320,7 @@ fn apply_operator_tables(doc: &ServerConfigDoc) -> Vec<String> {
             spawn,
         };
         if let Err(e) = managed_worlds()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .add(world)
         {
             warnings.push(format!("[{table}] {e}"));
@@ -2681,14 +2679,14 @@ admin_token = "secret"
 
         let notes = apply_operator_tables(&doc);
         assert!(notes.is_empty(), "{notes:?}");
-        let directory = hub_directory().lock().unwrap_or_else(|e| e.into_inner());
+        let directory = hub_directory().lock_unpoison();
         assert_eq!(directory.resolve("lobby"), Some(("127.0.0.1", 25566)));
         assert_eq!(
             directory.fallback().map(|(n, h, p)| (n.to_owned(), h.to_owned(), p)),
             Some(("lobby".to_owned(), "127.0.0.1".to_owned(), 25566))
         );
         drop(directory);
-        let worlds = managed_worlds().lock().unwrap_or_else(|e| e.into_inner());
+        let worlds = managed_worlds().lock_unpoison();
         let farm = worlds.get("farm").expect("farm world applied");
         assert_eq!(farm.spawn, [0.5, 64.0, 8.5]);
         assert_eq!(farm.seed, Some(424_242));
@@ -2714,11 +2712,11 @@ admin_token = "secret"
         assert_eq!(rc.bind_addr, "127.0.0.1:25575");
         assert_eq!(rc.admin_token, "secret");
 
-        let mut directory = hub_directory().lock().unwrap_or_else(|e| e.into_inner());
+        let mut directory = hub_directory().lock_unpoison();
         directory.remove_server("lobby");
         directory.remove_server("game");
         drop(directory);
-        let mut worlds = managed_worlds().lock().unwrap_or_else(|e| e.into_inner());
+        let mut worlds = managed_worlds().lock_unpoison();
         worlds.remove("farm");
         worlds.remove("voidlab");
     }
@@ -2793,8 +2791,7 @@ admin_token = "secret"
     fn server_properties_fair_play_policy_propagates_to_live_policy() {
         let _guard = crate::test_support::global_world_test_guard();
         let saved = live_server_policy()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .clone();
 
         // Pure Vanilla file (keys absent) preserves permissive defaults.
@@ -2803,8 +2800,7 @@ admin_token = "secret"
         apply_fair_play_policy_from_properties(&vanilla);
         {
             let live = live_server_policy()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             assert_eq!(live.minimap_mode, "unrestricted");
             assert!(live.allow_cave_map);
             assert!(live.allow_mob_radar);
@@ -2820,8 +2816,7 @@ admin_token = "secret"
         apply_fair_play_policy_from_properties(&restricted);
         {
             let live = live_server_policy()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             assert_eq!(live.minimap_mode, "fair_play");
             assert!(!live.allow_cave_map);
             assert!(!live.allow_mob_radar);
@@ -2830,7 +2825,6 @@ admin_token = "secret"
         }
 
         *live_server_policy()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = saved;
+            .lock_unpoison() = saved;
     }
 }

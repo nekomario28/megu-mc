@@ -346,13 +346,13 @@ fn play_c2s_client_information(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> Play
     let effective = requested.clamp(2, live_view_distance());
     if effective != *cx.view {
         *cx.view = effective;
-        *me.view.lock().unwrap_or_else(|e| e.into_inner()) = *cx.view;
+        *me.view.lock_unpoison() = *cx.view;
         send_view_distance(
-            &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+            &mut me.sock.lock_unpoison(),
             *cx.view,
         );
         connection_limits::set_chunk_feedback_window(
-            &mut me.chunk_ack.lock().unwrap_or_else(|e| e.into_inner()),
+            &mut me.chunk_ack.lock_unpoison(),
             window_batch(*cx.view),
         );
         // A view-distance change resets the remembered chunk-cache centre so
@@ -404,7 +404,7 @@ fn play_c2s_chat_command(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacket
         if !connection_limits::chat_text_valid(&m) {
             eprintln!("[spine] {} disconnected: illegal chat command", me.name);
             play_disconnect(
-                &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                &mut me.sock.lock_unpoison(),
                 "Illegal characters in chat",
             );
             return PlayPacketControl::Break;
@@ -414,7 +414,7 @@ fn play_c2s_chat_command(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacket
         if !cx.chat_throttle.allow(Instant::now()) && client_permission_level(&me) == 0 {
             eprintln!("[spine] {} disconnected: chat spam", me.name);
             play_disconnect(
-                &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                &mut me.sock.lock_unpoison(),
                 "Kicked for spamming!",
             );
             return PlayPacketControl::Break;
@@ -431,7 +431,7 @@ fn play_c2s_chat_message(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacket
     // admission + relay in `live_chat_message` (P7a / #132).
     if let Err(text) = live_chat_message(&me, b, cx.chat_throttle) {
         eprintln!("[spine] {} disconnected: {}", me.name, text);
-        play_disconnect(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), text);
+        play_disconnect(&mut me.sock.lock_unpoison(), text);
         return PlayPacketControl::Break;
     }
     PlayPacketControl::Handled
@@ -446,7 +446,7 @@ fn play_c2s_client_command(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPack
     let action = read_varint(&mut sl);
     if action == Some(1) && sl.is_empty() {
         let body = {
-            let mut stats = player_stats().lock().unwrap_or_else(|e| e.into_inner());
+            let mut stats = player_stats().lock_unpoison();
             let stats = stats.entry(me.uuid).or_default();
             // P8b-2: the protocol-767 `award_stats` payload comes
             // from the P8b-2 codec over the live counter book —
@@ -460,18 +460,18 @@ fn play_c2s_client_command(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPack
             encode_award_stats_0x04(&entries)
         };
         let _ = send_packet(
-            &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+            &mut me.sock.lock_unpoison(),
             0x04,
             body,
         );
     } else if action == Some(0) && sl.is_empty() {
         // `ServerGamePacketListenerImpl.handleClientCommand`: PERFORM_RESPAWN is
         // ignored while the player is alive, before any death handling runs.
-        if *me.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0 {
+        if *me.hp.lock_unpoison() > 0.0 {
             return PlayPacketControl::Skip;
         }
         drop_player_items_on_death(&me);
-        *me.hp.lock().unwrap_or_else(|e| e.into_inner()) = max_hp_of(&me.name);
+        *me.hp.lock_unpoison() = max_hp_of(&me.name);
         // `ServerPlayer.stopRiding` on death: the respawn starts
         // unmounted wherever the death happened.
         player_dismount(&me, false);
@@ -489,13 +489,13 @@ fn play_c2s_client_command(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPack
         // is where the spawn point was set, with a full window rebuild.
         let (sdim, (rx, ry, rz, yaw)) = match stand {
             Some(stand) => {
-                *me.spawn_pt.lock().unwrap_or_else(|e| e.into_inner()) = Some((
+                *me.spawn_pt.lock_unpoison() = Some((
                     stand.position.0,
                     stand.position.1,
                     stand.position.2,
                     stand.angle,
                 ));
-                *me.spawn_dim.lock().unwrap_or_else(|e| e.into_inner()) = stand.dim;
+                *me.spawn_dim.lock_unpoison() = stand.dim;
                 (
                     stand.dim,
                     (
@@ -511,11 +511,10 @@ fn play_c2s_client_command(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPack
                 // respawn anchor was actually set and is now missing/obstructed,
                 // tell the client to print `block.minecraft.spawn.not_valid` via
                 // GameEvent 0 (`NO_RESPAWN_BLOCK_AVAILABLE`, param 0.0).
-                *me.spawn_pt.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                *me.spawn_dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Overworld;
+                *me.spawn_pt.lock_unpoison() = None;
+                *me.spawn_dim.lock_unpoison() = DimId::Overworld;
                 if let Some(save) = saved_players()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .get_mut(&me.uuid)
                 {
                     save.respawn = None;
@@ -524,14 +523,14 @@ fn play_c2s_client_command(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPack
                     let mut game_event = vec![0u8];
                     game_event.extend_from_slice(&0f32.to_be_bytes());
                     let _ = send_packet(
-                        &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                        &mut me.sock.lock_unpoison(),
                         0x22,
                         game_event,
                     );
                 }
                 // `spawnRadius`: a bedless respawn scatters onto safe ground
                 // inside the radius square around world spawn.
-                let w = *WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+                let w = *WORLD_SPAWN.lock_unpoison();
                 (
                     DimId::Overworld,
                     resolve_safe_world_spawn_pos(DimId::Overworld, w),
@@ -558,11 +557,11 @@ fn play_c2s_client_command(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPack
         }
         let _ = send_player_xp(&me, |_| Ok(()));
         {
-            let iv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
-            *me.armor_pts.lock().unwrap_or_else(|e| e.into_inner()) = armor_pts_of(&iv);
+            let iv = me.inv.lock_unpoison();
+            *me.armor_pts.lock_unpoison() = armor_pts_of(&iv);
         }
         let _ = send_packet(
-            &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+            &mut me.sock.lock_unpoison(),
             0x5d,
             health_pkt_c(max_hp_of(&me.name), &me),
         );
@@ -576,7 +575,7 @@ fn play_c2s_client_command(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPack
         write_varint(&mut q, i64::from(inv_state_next(&me)));
         write_varint(&mut q, 46);
         {
-            let iv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+            let iv = me.inv.lock_unpoison();
             for i in 0..46i16 {
                 let (it, c, _cc) = iv.get(&i).cloned().unwrap_or((0, 0, Vec::new()));
                 q.extend_from_slice(&slot_wire(&(it, c, _cc)));
@@ -584,11 +583,11 @@ fn play_c2s_client_command(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPack
         }
         q.extend_from_slice(&slot_wire(&(0, 0, Vec::new()))); // carried
         let _ = send_packet(
-            &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+            &mut me.sock.lock_unpoison(),
             0x13,
             q,
         );
-        let inventory = me.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let inventory = me.inv.lock_unpoison().clone();
         save_live_player_snapshot(&me, client_dim_pos(&me), &inventory);
     }
     PlayPacketControl::Handled
@@ -646,14 +645,13 @@ fn play_c2s_seen_advancements(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayP
     // ClosedScreen carries nothing.
     if let Some(state) = decode_seen_advancements(b) {
         seen_advancement_state()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(me.eid, state.clone());
         // vanilla `PlayerAdvancements.setSelectedTab` answers the
         // request: OpenedTab echoes the tab, ClosedScreen sends
         // an empty selection.
         let _ = send_packet(
-            &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+            &mut me.sock.lock_unpoison(),
             0x4a,
             encode_play_select_advancements_tab(state.1.as_deref()).1,
         );
@@ -752,8 +750,7 @@ mod set_clientinfo_1_tests {
     impl std::ops::Drop for ViewerCleanup {
         fn drop(&mut self) {
             clients()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .retain(|c| c.eid != self.0);
         }
     }
@@ -908,12 +905,10 @@ mod set_clientinfo_1_tests {
         // entity tracker forwards `set_entity_data` to.
         viewer
             .seen
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(me.eid);
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(viewer.clone());
 
         // First announcement: neither field has a previous value, so both rows

@@ -278,7 +278,7 @@ mod p8a_parity_protocol_tests {
         let _guard = world_guard();
         let (x, y, z) = (2_500_009, 201, 2_500_011);
         let (client, _peer) = p8a_loopback_client("P8aOpener", -770001);
-        *client.open_chest.lock().unwrap_or_else(|e| e.into_inner()) =
+        *client.open_chest.lock_unpoison() =
             Some((ContainerKey::Block((DimId::Nether, x, y, z)), None));
         let audience = vec![Arc::clone(&client)];
         assert_eq!(half_openers_dim(DimId::Nether, &audience, (x, y, z)), 1);
@@ -357,18 +357,17 @@ mod bot_net2_tests {
     /// way `negotiate_compression` does for a live connection.
     fn arm_compression(client: &Client, threshold: usize) {
         let key = {
-            let sock = client.sock.lock().unwrap_or_else(|e| e.into_inner());
+            let sock = client.sock.lock_unpoison();
             socket_key(&sock)
         };
         wire_state_or_insert(key)
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .compression = Some(threshold);
     }
 
     fn clear_socket_wire(client: &Client) {
         let key = {
-            let sock = client.sock.lock().unwrap_or_else(|e| e.into_inner());
+            let sock = client.sock.lock_unpoison();
             socket_key(&sock)
         };
         unregister_socket_wire(key);
@@ -500,10 +499,10 @@ mod bot_net2_tests {
         Aes128Cfb8::new(&secret, &secret).encrypt(&mut expected);
 
         {
-            let mut socket = client.sock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut socket = client.sock.lock_unpoison();
             enable_conn_encryption(&socket, &secret);
             let state = wire_state(socket_key(&socket)).unwrap();
-            let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = state.lock_unpoison();
             state.compression = Some(256);
             state.play = Some(PlayWireState::default());
             state.tx_queue = Some(Arc::clone(&queue));
@@ -557,34 +556,30 @@ mod bot_net2_tests {
         fn take() -> Self {
             Self {
                 clients: std::mem::take(
-                    &mut *clients().lock().unwrap_or_else(|e| e.into_inner()),
+                    &mut *clients().lock_unpoison(),
                 ),
-                mobs: std::mem::take(&mut *mobs().lock().unwrap_or_else(|e| e.into_inner())),
+                mobs: std::mem::take(&mut *mobs().lock_unpoison()),
                 states: std::mem::take(
                     &mut *live_mob_states()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()),
+                        .lock_unpoison(),
                 ),
                 world: world().take_all(),
                 region: std::mem::take(
-                    &mut *region().lock().unwrap_or_else(|e| e.into_inner()),
+                    &mut *region().lock_unpoison(),
                 ),
                 forced: std::mem::take(
                     &mut *forceloaded()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()),
+                        .lock_unpoison(),
                 ),
-                spawn: *WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner()),
+                spawn: *WORLD_SPAWN.lock_unpoison(),
                 tick_idx: TICK_IDX.load(Ordering::Relaxed),
                 tickets: std::mem::take(
                     &mut *live_chunk_tickets()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()),
+                        .lock_unpoison(),
                 ),
                 evicted: std::mem::take(
                     &mut *evicted_regions()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()),
+                        .lock_unpoison(),
                 ),
                 env_unload: std::env::var("MEGU_AUTO_UNLOAD_TICKS").ok(),
                 env_anvil: std::env::var("MEGU_ANVIL_WORLD_DIR").ok(),
@@ -595,27 +590,23 @@ mod bot_net2_tests {
     #[cfg(megu_vanilla_data)]
     impl std::ops::Drop for BotNet2World {
         fn drop(&mut self) {
-            *clients().lock().unwrap_or_else(|e| e.into_inner()) =
+            *clients().lock_unpoison() =
                 std::mem::take(&mut self.clients);
-            *mobs().lock().unwrap_or_else(|e| e.into_inner()) =
+            *mobs().lock_unpoison() =
                 std::mem::take(&mut self.mobs);
             *live_mob_states()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.states);
+                .lock_unpoison() = std::mem::take(&mut self.states);
             world().restore_all(std::mem::take(&mut self.world));
-            *region().lock().unwrap_or_else(|e| e.into_inner()) =
+            *region().lock_unpoison() =
                 std::mem::take(&mut self.region);
             *forceloaded()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.forced);
-            *WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner()) = self.spawn;
+                .lock_unpoison() = std::mem::take(&mut self.forced);
+            *WORLD_SPAWN.lock_unpoison() = self.spawn;
             TICK_IDX.store(self.tick_idx, Ordering::Relaxed);
             *live_chunk_tickets()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.tickets);
+                .lock_unpoison() = std::mem::take(&mut self.tickets);
             *evicted_regions()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.evicted);
+                .lock_unpoison() = std::mem::take(&mut self.evicted);
             match self.env_unload.take() {
                 Some(v) => std::env::set_var("MEGU_AUTO_UNLOAD_TICKS", v),
                 None => std::env::remove_var("MEGU_AUTO_UNLOAD_TICKS"),
@@ -643,15 +634,13 @@ mod bot_net2_tests {
             None
         ));
         let wolf = mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .last()
             .expect("inserted")
             .clone();
         {
             let mut states = live_mob_states()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             let state = states.get_mut(&wolf.eid).expect("wolf behavior state");
             let Some(MobBehaviorState::Wolf(pet)) = &mut state.behavior else {
                 panic!("insert_live_mob(122) must produce a wolf pet");
@@ -690,15 +679,15 @@ mod bot_net2_tests {
 
         let (mut owner_c, _rx) = crate::effect_tests::client_pair();
         owner_c.uuid = [7u8; 16];
-        *owner_c.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+        *owner_c.pos.lock_unpoison() =
             (0.5, 64.0, 0.5, 0.0, 0.0, true);
-        *clients().lock().unwrap_or_else(|e| e.into_inner()) = vec![Arc::new(owner_c)];
+        *clients().lock_unpoison() = vec![Arc::new(owner_c)];
 
         let wolf = tamed_wolf((13.5, 64.0, 0.5), [7u8; 16], false);
         refresh_hot();
         mob_tick();
 
-        let (x, y, z, ..) = *wolf.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let (x, y, z, ..) = *wolf.pos.lock_unpoison();
         assert_eq!(
             (x, y, z),
             (-2.5, 64.0, -2.5),
@@ -728,15 +717,15 @@ mod bot_net2_tests {
 
         let (mut owner_c, _rx) = crate::effect_tests::client_pair();
         owner_c.uuid = [9u8; 16];
-        *owner_c.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+        *owner_c.pos.lock_unpoison() =
             (0.5, 64.0, 0.5, 0.0, 0.0, true);
-        *clients().lock().unwrap_or_else(|e| e.into_inner()) = vec![Arc::new(owner_c)];
+        *clients().lock_unpoison() = vec![Arc::new(owner_c)];
 
         let wolf = tamed_wolf((-13.5, 64.0, 0.5), [9u8; 16], true);
         refresh_hot();
         mob_tick();
 
-        let (x, y, z, ..) = *wolf.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let (x, y, z, ..) = *wolf.pos.lock_unpoison();
         assert_eq!(
             (x, y, z),
             (-13.5, 64.0, 0.5),
@@ -757,7 +746,7 @@ mod bot_net2_tests {
         // digest bit-identical with the hook wired in.
         std::env::remove_var("MEGU_AUTO_UNLOAD_TICKS");
         std::env::remove_var("MEGU_ANVIL_WORLD_DIR");
-        *WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner()) = (0.5, 64.0, 0.5, 0.0);
+        *WORLD_SPAWN.lock_unpoison() = (0.5, 64.0, 0.5, 0.0);
         assert_eq!(auto_unload_period(), 0, "unset disables the stage");
         std::env::set_var("MEGU_AUTO_UNLOAD_TICKS", "0");
         assert_eq!(auto_unload_period(), 0, "an explicit 0 disables too");
@@ -795,8 +784,7 @@ mod bot_net2_tests {
         );
         assert!(
             !evicted_regions()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .is_empty(),
             "with no Anvil dir the unload parks in evicted_regions"
         );
@@ -905,7 +893,7 @@ mod parity_58_c2s_tests {
     struct P58Guard(Vec<(&'static str, i32)>, u8, u8);
     impl P58Guard {
         fn take(names: &[&'static str]) -> Self {
-            let rules = command_gamerules().lock().unwrap_or_else(|e| e.into_inner());
+            let rules = command_gamerules().lock_unpoison();
             let taken = names
                 .iter()
                 .map(|n| (*n, rules.get(n).copied().unwrap_or(-1)))
@@ -919,7 +907,7 @@ mod parity_58_c2s_tests {
     }
     impl std::ops::Drop for P58Guard {
         fn drop(&mut self) {
-            let mut rules = command_gamerules().lock().unwrap_or_else(|e| e.into_inner());
+            let mut rules = command_gamerules().lock_unpoison();
             for (n, v) in self.0.drain(..) {
                 rules.insert(n, v);
             }
@@ -935,8 +923,7 @@ mod parity_58_c2s_tests {
         fn drop(&mut self) {
             let eids = std::mem::take(&mut self.0);
             clients()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .retain(|c| !eids.contains(&c.eid));
         }
     }
@@ -945,7 +932,7 @@ mod parity_58_c2s_tests {
     struct P58Op(String);
     impl std::ops::Drop for P58Op {
         fn drop(&mut self) {
-            OPERATORS.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+            OPERATORS.lock_unpoison().remove(&self.0);
         }
     }
 
@@ -963,8 +950,7 @@ mod parity_58_c2s_tests {
     impl std::ops::Drop for PearlCleanup {
         fn drop(&mut self) {
             pearls()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .retain(|p| p.eid != 99001 && p.eid != 99002);
             death_drop_marks().remove(&self.0);
         }
@@ -1203,7 +1189,7 @@ mod parity_58_c2s_tests {
         let body = payload.to_be_bytes();
         assert_eq!(decode_ping_request(&body), Some(payload));
         let _ = send_packet(
-            &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+            &mut me.sock.lock_unpoison(),
             0x36,
             body.to_vec(),
         );
@@ -1233,7 +1219,7 @@ mod parity_58_c2s_tests {
 
         // Creative: the same request takes the flying bit.
         let (me2, mut peer2) = p58_client("P58Crea", 58003);
-        *me2.gm.lock().unwrap_or_else(|e| e.into_inner()) = 1;
+        *me2.gm.lock_unpoison() = 1;
         c2s_apply_player_abilities(&me2, 0x02);
         assert_eq!(
             client_abilities_flying()
@@ -1254,7 +1240,7 @@ mod parity_58_c2s_tests {
         let _guard = world_guard();
         let _keep = P58Guard::take(&[]);
         let (me, mut peer) = p58_client("P58Lock", 58004);
-        clients().lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
+        clients().lock_unpoison().push(me.clone());
         let _cl = P58Clients(vec![me.eid]);
 
         DIFFICULTY_LOCKED.store(0, Ordering::Relaxed);
@@ -1262,8 +1248,7 @@ mod parity_58_c2s_tests {
         assert_eq!(DIFFICULTY_LOCKED.load(Ordering::Relaxed), 0);
 
         OPERATORS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(me.name.to_ascii_lowercase());
         let _op = P58Op(me.name.to_ascii_lowercase());
         assert!(c2s_apply_lock_difficulty(&me, true), "OP locks");
@@ -1281,7 +1266,7 @@ mod parity_58_c2s_tests {
         let _guard = world_guard();
         let (me, _peer) = p58_client("P58Book", 58005);
         // Raw slot 0 -> window slot 36.
-        me.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(36, (1091, 1, Vec::new()));
+        me.inv.lock_unpoison().insert(36, (1091, 1, Vec::new()));
         let book = EditBookUpdate {
             slot: 0,
             pages: vec!["p1".to_string(), "p2".to_string()],
@@ -1289,7 +1274,7 @@ mod parity_58_c2s_tests {
         };
         c2s_apply_edit_book(&me, &book);
         {
-            let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+            let inv = me.inv.lock_unpoison();
             let (item, _count, comps) = inv.get(&36).expect("book still there");
             assert_eq!(*item, 1091, "unsigned stays writable_book");
             assert_eq!(comps.len(), 1);
@@ -1302,20 +1287,20 @@ mod parity_58_c2s_tests {
         };
         c2s_apply_edit_book(&me, &sign);
         {
-            let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+            let inv = me.inv.lock_unpoison();
             let (item, _count, comps) = inv.get(&36).expect("signed book");
             assert_eq!(*item, 1092, "title signs into written_book");
             assert_eq!(comps[0].0, 34, "written_book_content");
         }
         // A written book is immutable: a further edit must not rewrite it.
-        let before = me.inv.lock().unwrap_or_else(|e| e.into_inner()).get(&36).cloned();
+        let before = me.inv.lock_unpoison().get(&36).cloned();
         let again = EditBookUpdate {
             slot: 0,
             pages: vec!["hack".to_string()],
             title: None,
         };
         c2s_apply_edit_book(&me, &again);
-        assert_eq!(me.inv.lock().unwrap_or_else(|e| e.into_inner()).get(&36).cloned(), before);
+        assert_eq!(me.inv.lock_unpoison().get(&36).cloned(), before);
     }
 
     /// `teleport_to_entity` (0x37) resolves a target player to a same-dimension
@@ -1324,17 +1309,17 @@ mod parity_58_c2s_tests {
     fn parity_58_c2s_spectate_teleport_writes_teleport() {
         let _guard = world_guard();
         let (target, _tpeer) = p58_client("P58Target", 58006);
-        *target.pos.lock().unwrap_or_else(|e| e.into_inner()) = (10.5, 70.0, -4.5, 90.0, 10.0, true);
-        clients().lock().unwrap_or_else(|e| e.into_inner()).push(target.clone());
+        *target.pos.lock_unpoison() = (10.5, 70.0, -4.5, 90.0, 10.0, true);
+        clients().lock_unpoison().push(target.clone());
         let (me, mut peer) = p58_client("P58Spec", 58007);
-        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 3;
-        clients().lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
+        *me.gm.lock_unpoison() = 3;
+        clients().lock_unpoison().push(me.clone());
         let _cl = P58Clients(vec![target.eid, me.eid]);
 
         c2s_spectate_teleport(&me, &target.uuid);
         let (id, _body) = p58_frame(&mut peer).expect("teleport packet");
         assert_eq!(id, 0x40, "same-dimension spectate teleports");
-        let pos = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let pos = *me.pos.lock_unpoison();
         assert_eq!((pos.0, pos.1, pos.2), (10.5, 70.0, -4.5));
 
         // An unknown uuid is a quiet no-op — no packet, position untouched.
@@ -1348,7 +1333,7 @@ mod parity_58_c2s_tests {
     fn parity_58_c2s_debug_sample_subscriber_gets_tick_time() {
         let _guard = world_guard();
         let (me, mut peer) = p58_client("P58Dbg", 58008);
-        clients().lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
+        clients().lock_unpoison().push(me.clone());
         let _cl = P58Clients(vec![me.eid]);
         let eid = me.eid;
         debug_sample_subscribers()
@@ -1371,19 +1356,17 @@ mod parity_58_c2s_tests {
         let _guard = world_guard();
         let _keep = P58Guard::take(&["reducedDebugInfo"]);
         let (me, mut peer) = p58_client("P58Debug", 58009);
-        clients().lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
+        clients().lock_unpoison().push(me.clone());
         let _cl = P58Clients(vec![me.eid]);
 
         command_gamerules()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert("reducedDebugInfo", 0);
         gamerule_watch_tick(); // re-baselines the watcher
         assert!(p58_frame(&mut peer).is_none(), "no event while unchanged");
 
         command_gamerules()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert("reducedDebugInfo", 1);
         gamerule_watch_tick();
         let (id, body) = p58_frame(&mut peer).expect("status 22");
@@ -1391,8 +1374,7 @@ mod parity_58_c2s_tests {
         assert_eq!(body.last().copied(), Some(22u8));
 
         command_gamerules()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert("reducedDebugInfo", 0);
         gamerule_watch_tick();
         let (id2, body2) = p58_frame(&mut peer).expect("status 23");
@@ -1407,9 +1389,9 @@ mod parity_58_c2s_tests {
         let _guard = world_guard();
         let _keep = P58Guard::take(&["enderPearlsVanishOnDeath"]);
         let (me, _peer) = p58_client("P58Pearl", 58010);
-        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 3; // spectator: early return after pearl cleanup
-        *me.hp.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
-        pearls().lock().unwrap_or_else(|e| e.into_inner()).push(Pearl {
+        *me.gm.lock_unpoison() = 3; // spectator: early return after pearl cleanup
+        *me.hp.lock_unpoison() = 0.0;
+        pearls().lock_unpoison().push(Pearl {
             eid: 99001,
             owner: me.eid,
             x: 0.0,
@@ -1420,7 +1402,7 @@ mod parity_58_c2s_tests {
             dz: 0.0,
             ttl: 20,
         });
-        pearls().lock().unwrap_or_else(|e| e.into_inner()).push(Pearl {
+        pearls().lock_unpoison().push(Pearl {
             eid: 99002,
             owner: -777,
             x: 0.0,
@@ -1434,12 +1416,11 @@ mod parity_58_c2s_tests {
         let _pearl_cleanup = PearlCleanup(me.eid);
 
         command_gamerules()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert("enderPearlsVanishOnDeath", 1);
         drop_player_items_on_death(&me);
         {
-            let pq = pearls().lock().unwrap_or_else(|e| e.into_inner());
+            let pq = pearls().lock_unpoison();
             assert!(!pq.iter().any(|p| p.eid == 99001), "owner's pearl vanished");
             assert!(pq.iter().any(|p| p.eid == 99002), "others keep flying");
         }
@@ -1470,13 +1451,11 @@ mod parity_58_c2s_tests {
             ("spectatorsGenerateChunks", 0, 1),
         ] {
             command_gamerules()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .insert(name, on);
             assert_eq!(gamerule_live_value(name), on, "{name} on");
             command_gamerules()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .insert(name, off);
             assert_eq!(gamerule_live_value(name), off, "{name} off");
         }
@@ -1490,22 +1469,20 @@ mod parity_58_c2s_tests {
         let _keep = P58Guard::take(&["globalSoundEvents"]);
         let (near, mut near_peer) = p58_client("P58Near", 58011);
         let (far, mut far_peer) = p58_client("P58Far", 58012);
-        *far.pos.lock().unwrap_or_else(|e| e.into_inner()) = (5000.5, 65.0, 5000.5, 0.0, 0.0, true);
-        clients().lock().unwrap_or_else(|e| e.into_inner()).push(near.clone());
-        clients().lock().unwrap_or_else(|e| e.into_inner()).push(far.clone());
+        *far.pos.lock_unpoison() = (5000.5, 65.0, 5000.5, 0.0, 0.0, true);
+        clients().lock_unpoison().push(near.clone());
+        clients().lock_unpoison().push(far.clone());
         let _cl = P58Clients(vec![near.eid, far.eid]);
 
         command_gamerules()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert("globalSoundEvents", 0);
         end_portal_spawn_sound(DimId::Overworld, 0.5, 65.0, 0.5);
         assert!(p58_frame(&mut near_peer).is_some(), "near listener hears it");
         assert!(p58_frame(&mut far_peer).is_none(), "far player out of radius");
 
         command_gamerules()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert("globalSoundEvents", 1);
         end_portal_spawn_sound(DimId::Overworld, 0.5, 65.0, 0.5);
         assert!(p58_frame(&mut near_peer).is_some());

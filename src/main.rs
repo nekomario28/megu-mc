@@ -5,6 +5,7 @@
 use crate::block_registry::breg;
 use crate::json::{jparse, J};
 use crate::worldgen::DimId;
+use megu_core::{MutexExt, RwLockExt};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -211,16 +212,15 @@ mod main_wire_subsystem_tests {
                 vel: Mutex::new([0.0; 3]),
             });
             spawned.push(mob.clone());
-            mobs().lock().unwrap_or_else(|e| e.into_inner()).push(mob);
+            mobs().lock_unpoison().push(mob);
         }
         assert!(snowball_hit_mob(DimId::Overworld, spawned[0].eid, 1.0, 0.0));
-        assert_eq!(*spawned[0].hp.lock().unwrap_or_else(|e| e.into_inner()), 17.0);
+        assert_eq!(*spawned[0].hp.lock_unpoison(), 17.0);
         assert!(snowball_hit_mob(DimId::Overworld, spawned[1].eid, 1.0, 0.0));
-        assert_eq!(*spawned[1].hp.lock().unwrap_or_else(|e| e.into_inner()), 20.0);
-        assert!(spawned[1].pos.lock().unwrap_or_else(|e| e.into_inner()).0 > 10.0);
+        assert_eq!(*spawned[1].hp.lock_unpoison(), 20.0);
+        assert!(spawned[1].pos.lock_unpoison().0 > 10.0);
         mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|mob| !spawned.iter().any(|spawned| spawned.eid == mob.eid));
     }
 }
@@ -541,7 +541,7 @@ fn mob_apply_fall_landing(
         MobDeathMode::Defer,
     ) {
         if next_hp <= 0.0 {
-            let burning = *m.fire_ticks.lock().unwrap_or_else(|e| e.into_inner()) > 0;
+            let burning = *m.fire_ticks.lock_unpoison() > 0;
             mob_env_die(m.eid, m.etype, x, y, z, burning);
         }
     }
@@ -560,7 +560,7 @@ fn mob_gravity_step(
     // Vanilla `Entity.isNoGravity`: mobs with `NoGravity:1b` skip gravity
     // and fall-distance accumulation.
     if mob_has_no_gravity(m.eid) {
-        lk(&m.vel)[1] = 0.0;
+        m.vel.lock_unpoison()[1] = 0.0;
         mob_reset_fall_distance(m.eid);
         return None;
     }
@@ -569,7 +569,7 @@ fn mob_gravity_step(
     if let Some(lev_amp) = mob_effect_amplifier(m.eid, "levitation") {
         let (w, h) = mob_dimensions(m.etype);
         let vy = {
-            let mut vel = lk(&m.vel);
+            let mut vel = m.vel.lock_unpoison();
             let target = 0.05 * f64::from(lev_amp.saturating_add(1));
             let next_vy = (vel[1] + (target - vel[1]) * 0.2) * 0.98;
             vel[1] = next_vy;
@@ -593,13 +593,13 @@ fn mob_gravity_step(
     if mob_in_water_dim(dim, m.etype, mp.0, mp.1, mp.2)
         || mob_in_lava_dim(dim, m.etype, mp.0, mp.1, mp.2)
     {
-        lk(&m.vel)[1] = 0.0;
+        m.vel.lock_unpoison()[1] = 0.0;
         mob_reset_fall_distance(m.eid);
         return None;
     }
     let min_y = dim.min_y() as f64;
     if mob_has_support_dim(dim, m.etype, mp.0, mp.1, mp.2) {
-        lk(&m.vel)[1] = 0.0;
+        m.vel.lock_unpoison()[1] = 0.0;
         let accumulated = {
             let falls = mob_fall_distances();
             falls.get(&m.eid).copied().unwrap_or(0.0)
@@ -618,7 +618,7 @@ fn mob_gravity_step(
     }
     let (w, h) = mob_dimensions(m.etype);
     let vy = {
-        let mut vel = lk(&m.vel);
+        let mut vel = m.vel.lock_unpoison();
         let next_vy = ((vel[1] - 0.08) * 0.98).max(-3.92);
         vel[1] = next_vy;
         next_vy
@@ -652,7 +652,7 @@ fn mob_gravity_step(
         }
     }
     if resets_fall {
-        lk(&m.vel)[1] = 0.0;
+        m.vel.lock_unpoison()[1] = 0.0;
         mob_reset_fall_distance(m.eid);
         return None;
     }
@@ -660,7 +660,7 @@ fn mob_gravity_step(
     let landed = (res.delta[1] - vy).abs() > 1e-6
         || mob_has_support_dim(dim, m.etype, mp.0, mp.1, mp.2);
     if landed {
-        lk(&m.vel)[1] = 0.0;
+        m.vel.lock_unpoison()[1] = 0.0;
         let prior = {
             let falls = mob_fall_distances();
             falls.get(&m.eid).copied().unwrap_or(0.0)
@@ -924,16 +924,14 @@ pub(crate) fn world_surface_dim(dim: DimId, x: i32, z: i32) -> i32 {
     let key = (dim, x >> 4, z >> 4);
     let epoch = chunk_opacity_version_dim(dim, key.1, key.2);
     let cached = world_surface_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(key, epoch);
     let heights = if let Some(heights) = cached {
         heights
     } else {
         let computed = compute_world_surface_chunk(dim, key.1, key.2);
         world_surface_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .put(key, epoch, computed);
         computed
     };
@@ -1034,7 +1032,7 @@ fn wall_anchor(cell: &'static OnceLock<Mutex<Instant>>) -> &'static Mutex<Instan
 /// previous firing, so neither cadence nor tick position can shift the interval.
 fn every_ms(cell: &'static OnceLock<Mutex<Instant>>, period: u64, body: impl FnOnce()) {
     let fire = {
-        let mut last = wall_anchor(cell).lock().unwrap_or_else(|e| e.into_inner());
+        let mut last = wall_anchor(cell).lock_unpoison();
         if last.elapsed() >= Duration::from_millis(period) {
             *last = Instant::now();
             true
@@ -1479,7 +1477,7 @@ fn pressure_plate_tick() {
     let mut spots: std::collections::HashMap<(DimId, i32, i32, i32), PlateOccupancy> =
         std::collections::HashMap::new();
     {
-        for c in clients().lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        for c in clients().lock_unpoison().iter() {
             // `BasePressurePlateBlock.getSignalStrength` counts the entities in
             // its touch box with `Level.getEntitiesOfClass`, whose default
             // selector is `EntitySelector.NO_SPECTATORS`. A spectator therefore
@@ -1488,8 +1486,8 @@ fn pressure_plate_tick() {
             if c.is_spectator() {
                 continue;
             }
-            let dim = *c.dim.lock().unwrap_or_else(|e| e.into_inner());
-            let p = c.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let dim = *c.dim.lock_unpoison();
+            let p = c.pos.lock_unpoison();
             let entry = spots
                 .entry((dim, p.0.floor() as i32, p.1.floor() as i32, p.2.floor() as i32))
                 .or_default();
@@ -1499,11 +1497,10 @@ fn pressure_plate_tick() {
     }
     {
         for m in mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
         {
-            let p = m.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let p = m.pos.lock_unpoison();
             let entry = spots
                 .entry((m.dim, p.0.floor() as i32, p.1.floor() as i32, p.2.floor() as i32))
                 .or_default();
@@ -1512,8 +1509,8 @@ fn pressure_plate_tick() {
         }
     }
     {
-        let dp = drops().lock().unwrap_or_else(|e| e.into_inner());
-        let dims = drop_dims().lock().unwrap_or_else(|e| e.into_inner());
+        let dp = drops().lock_unpoison();
+        let dims = drop_dims().lock_unpoison();
         for d in dp.iter() {
             let dim = drop_dim_in(&dims, d.eid);
             let entry = spots
@@ -1526,7 +1523,7 @@ fn pressure_plate_tick() {
         tickprof::add("plates/spot_gather", t.elapsed());
     }
     let __tloop = __prof.then(std::time::Instant::now);
-    let mut pw = powered_plates().lock().unwrap_or_else(|e| e.into_inner());
+    let mut pw = powered_plates().lock_unpoison();
     if __prof {
         use std::sync::atomic::Ordering;
         tickprof::PLATE_SPOTS.fetch_add(spots.len() as u64, Ordering::Relaxed);
@@ -1650,8 +1647,7 @@ fn environment_time_tick() {
     __t = __prof.then(std::time::Instant::now);
     let t = TICK.fetch_add(1, Ordering::Relaxed);
     world_border()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .finish_lerp(border_now_ms());
     {
         if let Some(t) = __t {
@@ -1673,24 +1669,23 @@ fn environment_time_tick() {
         // One store per block: the guards of a dozen stores read straight into
         // one argument list would all be held at once, so each count is taken in
         // the scope that releases it.
-        let mobs_len = { mobs().lock().unwrap_or_else(|e| e.into_inner()).len() };
-        let drops_len = { drops().lock().unwrap_or_else(|e| e.into_inner()).len() };
-        let xps_len = { xps().lock().unwrap_or_else(|e| e.into_inner()).len() };
-        let arrows_len = { arrows().lock().unwrap_or_else(|e| e.into_inner()).len() };
-        let bobbers_len = { bobbers().lock().unwrap_or_else(|e| e.into_inner()).len() };
-        let pearls_len = { pearls().lock().unwrap_or_else(|e| e.into_inner()).len() };
-        let primed_len = { primed().lock().unwrap_or_else(|e| e.into_inner()).len() };
+        let mobs_len = { mobs().lock_unpoison().len() };
+        let drops_len = { drops().lock_unpoison().len() };
+        let xps_len = { xps().lock_unpoison().len() };
+        let arrows_len = { arrows().lock_unpoison().len() };
+        let bobbers_len = { bobbers().lock_unpoison().len() };
+        let pearls_len = { pearls().lock_unpoison().len() };
+        let primed_len = { primed().lock_unpoison().len() };
         let chests_len = container_total_count();
         let furnaces_len = {
             unified_block_entities()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .furnace_count()
         };
         let crops_len = { crops().len() };
         let world_len = world().len();
-        let inv_len = { inv_store().lock().unwrap_or_else(|e| e.into_inner()).len() };
-        let clients_len = { clients().lock().unwrap_or_else(|e| e.into_inner()).len() };
+        let inv_len = { inv_store().lock_unpoison().len() };
+        let clients_len = { clients().lock_unpoison().len() };
         eprintln!("[sz] t={t} {} | mobs={mobs_len} drops={drops_len} xps={xps_len} arrows={arrows_len} bob={bobbers_len} pearl={pearls_len} primed={primed_len} chests={chests_len} furn={furnaces_len} crops={crops_len} world={world_len} inv={inv_len} clients={clients_len}", rss.trim());
     });
     tick_environment_weather(t, __prof, &mut __t);
@@ -1770,7 +1765,7 @@ fn weather_import_external() {
     let rain_level = imported.rain_level();
     let thunder_level = imported.thunder_level();
     {
-        let mut w = weather_state().lock().unwrap_or_else(|e| e.into_inner());
+        let mut w = weather_state().lock_unpoison();
         *w = imported;
     }
     // Mirror `ServerLevel.prepareWeather()`'s loaded levels so join sync and
@@ -1785,7 +1780,7 @@ fn weather_import_external() {
 /// move the state machine, mirror the persisted timers, then send the level and
 /// transition game events. The reply text stays with the command handler.
 fn weather_command_apply(mode: &str, duration: i32) {
-    let mut w = weather_state().lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = weather_state().lock_unpoison();
     match mode {
         "clear" => w.set_clear(duration),
         "rain" => w.set_rain(duration),
@@ -1874,8 +1869,7 @@ fn power_lightning_rod(dim: DimId, x: i32, y: i32, z: i32) {
     let due = TICK_IDX.load(Ordering::Relaxed) as i64 + server_ticks(LIGHTNING_ROD_POWERED_GT) as i64;
     let sub_order = BLOCK_TICK_ORDER.fetch_add(1, Ordering::Relaxed);
     block_ticks()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .schedule(scheduled_ticks::ScheduledTick {
             pos: (x, y, z),
             block,
@@ -1897,8 +1891,7 @@ fn schedule_button_release(dim: DimId, x: i32, y: i32, z: i32, block: u32, press
     let due = TICK_IDX.load(Ordering::Relaxed) as i64 + server_ticks(press_ticks) as i64;
     let sub_order = BLOCK_TICK_ORDER.fetch_add(1, Ordering::Relaxed);
     block_ticks()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .schedule(scheduled_ticks::ScheduledTick {
             pos: (x, y, z),
             block,
@@ -1915,8 +1908,7 @@ fn schedule_block_tick_gt(dim: DimId, x: i32, y: i32, z: i32, block: u32, delay_
     let due = TICK_IDX.load(Ordering::Relaxed) as i64 + server_ticks(delay_gt) as i64;
     let sub_order = BLOCK_TICK_ORDER.fetch_add(1, Ordering::Relaxed);
     block_ticks()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .schedule(scheduled_ticks::ScheduledTick {
             pos: (x, y, z),
             block,
@@ -1936,8 +1928,7 @@ fn schedule_composter_ready(dim: DimId, x: i32, y: i32, z: i32, block: u32) {
     let due = TICK_IDX.load(Ordering::Relaxed) as i64 + server_ticks(20) as i64;
     let sub_order = BLOCK_TICK_ORDER.fetch_add(1, Ordering::Relaxed);
     block_ticks()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .schedule(scheduled_ticks::ScheduledTick {
             pos: (x, y, z),
             block,
@@ -2031,14 +2022,14 @@ fn apply_lightning_bolt_strike(dim: DimId, x: f64, y: f64, z: f64) {
     // the bolt's 3-block horizontal / [-3, +9] vertical AABB.
     let bolt_etype = name_to_etype("lightning_bolt");
     let hit: Vec<Arc<Mob>> = {
-        let mobs_snap = mobs().lock().unwrap_or_else(|e| e.into_inner());
+        let mobs_snap = mobs().lock_unpoison();
         mobs_snap
             .iter()
             .filter(|m| {
                 if m.dim != dim || Some(m.etype) == bolt_etype {
                     return false;
                 }
-                let (mx, my, mz, ..) = *m.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let (mx, my, mz, ..) = *m.pos.lock_unpoison();
                 (mx - x).abs() <= 3.0
                     && my >= y - 3.0
                     && my <= y + 9.0
@@ -2112,12 +2103,12 @@ fn natural_lightning_strike(dim: DimId, x: i32, z: i32) {
     {
         let mut hit: Vec<Arc<Mob>> = Vec::new();
         {
-            let mobs_snap = mobs().lock().unwrap_or_else(|e| e.into_inner());
+            let mobs_snap = mobs().lock_unpoison();
             for m in mobs_snap.iter() {
                 if m.dim != dim {
                     continue;
                 }
-                let (mx, my, mz, ..) = *m.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let (mx, my, mz, ..) = *m.pos.lock_unpoison();
                 if (mx - (bx as f64 + 0.5)).abs() > 3.0
                     || (my - by as f64).abs() > 3.0
                     || (mz - (bz as f64 + 0.5)).abs() > 3.0
@@ -2132,10 +2123,10 @@ fn natural_lightning_strike(dim: DimId, x: i32, z: i32) {
         }
     }
     for c in client_snapshot() {
-        if *c.dim.lock().unwrap_or_else(|e| e.into_inner()) != dim {
+        if *c.dim.lock_unpoison() != dim {
             continue;
         }
-        let (px, py, pz, ..) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let (px, py, pz, ..) = *c.pos.lock_unpoison();
         if (px - (bx as f64 + 0.5)).abs() > 3.0
             || (py - by as f64).abs() > 3.0
             || (pz - (bz as f64 + 0.5)).abs() > 3.0
@@ -2184,8 +2175,7 @@ fn thunder_hit_apply(mob: &Mob, dim: DimId, bolt_eid: i32) {
                 };
                 {
                     let mut extras = data_entity_extras()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
+                        .lock_unpoison();
                     let key = format!("e:{}", mob.eid);
                     let mut root = extras
                         .remove(&key)
@@ -2199,7 +2189,7 @@ fn thunder_hit_apply(mob: &Mob, dim: DimId, bolt_eid: i32) {
                     extras.insert(key, root);
                 }
                 broadcast_mob_meta(mob.eid, 17, MetaValue::String(variant.to_owned()));
-                let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let (mx, my, mz, ..) = *mob.pos.lock_unpoison();
                 play_world_sound(
                     dim,
                     "entity.mooshroom.convert",
@@ -2229,7 +2219,7 @@ fn thunder_hit_apply(mob: &Mob, dim: DimId, bolt_eid: i32) {
 fn lightning_strike_damage(mob: &Mob, amount: f32, ignite: bool) {
     if ignite {
         let became_on_fire = {
-            let mut ft = mob.fire_ticks.lock().unwrap_or_else(|e| e.into_inner());
+            let mut ft = mob.fire_ticks.lock_unpoison();
             let was_off = *ft <= 0;
             *ft = server_ticks(160) as i32;
             was_off
@@ -2274,8 +2264,7 @@ fn thunder_hit_copy_extras(source: Option<&ExecTag>, new_eid: i32) {
         return;
     }
     data_entity_extras()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .insert(format!("e:{new_eid}"), root);
 }
 
@@ -2307,8 +2296,7 @@ fn thunder_hit_convert(mob: &Mob, conversion: ThunderHitConversion) -> bool {
     };
     let extras = with_entity_key(old_eid, |key| {
         data_entity_extras()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(key)
             .cloned()
     });
@@ -2317,7 +2305,7 @@ fn thunder_hit_convert(mob: &Mob, conversion: ThunderHitConversion) -> bool {
             .get(&old_eid)
             .is_some_and(|flags| flags.persistence_required);
     let drop_pos = {
-        let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let (x, y, z, ..) = *mob.pos.lock_unpoison();
         (x, y, z)
     };
     let Some(target_etype) = name_to_etype(conversion.target_entity()) else {
@@ -2351,9 +2339,9 @@ fn thunder_hit_convert(mob: &Mob, conversion: ThunderHitConversion) -> bool {
         // `Villager.thunderHit` releases the brain's POI claims inside the
         // strike; the villager tick's dead-eid sweep would release them a tick
         // later, but the vanilla order runs here.
-        let mut villagers = village_lock(live_villagers());
+        let mut villagers = live_villagers().lock_unpoison();
         if let Some(mut villager) = villagers.remove(&old_eid) {
-            let mut pois = village_lock(live_pois());
+            let mut pois = live_pois().lock_unpoison();
             for registry in pois.values_mut() {
                 villager.release_pois(registry);
             }
@@ -2392,8 +2380,7 @@ fn thunder_hit_convert(mob: &Mob, conversion: ThunderHitConversion) -> bool {
         .remove(&old_eid);
     with_entity_key(old_eid, |key| {
         data_entity_extras()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(key);
     });
     true
@@ -2405,7 +2392,7 @@ fn thunder_hit_convert(mob: &Mob, conversion: ThunderHitConversion) -> bool {
 fn spawn_skeleton_trap(dim: DimId, bx: i32, by: i32, bz: i32) {
     let Some(horse) = name_to_etype("skeleton_horse") else { return };
     let Some(skeleton) = name_to_etype("skeleton") else { return };
-    let mut live = mobs().lock().unwrap_or_else(|e| e.into_inner());
+    let mut live = mobs().lock_unpoison();
     if live.len() + 8 >= MOB_CAP {
         return;
     }
@@ -2437,7 +2424,7 @@ fn weather_thundering_visible() -> bool {
 fn weather_tick_once() -> megu_core::world_cycle::WeatherTickEvents {
     weather_import_external();
     let do_cycle = GR_WEATHER_CYCLE.load(Ordering::Relaxed) == 1;
-    let mut w = weather_state().lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = weather_state().lock_unpoison();
     let mut sampler = |bound: i32| -> i32 {
         if bound <= 0 {
             return 0;
@@ -2518,7 +2505,7 @@ fn spectator_environment_reset(c: &Client) {
     w1_frozen_ticks()
         .remove(&c.eid);
     let max_air = server_ticks(AIR_SUPPLY_GT) as i32;
-    let mut air = c.air.lock().unwrap_or_else(|e| e.into_inner());
+    let mut air = c.air.lock_unpoison();
     if *air < max_air {
         *air = max_air;
     }
@@ -2545,8 +2532,8 @@ fn tick_environment_players(
         }
         let cls: &[Arc<Client>] = env_clients;
         for c in cls.iter() {
-            let gm = *c.gm.lock().unwrap_or_else(|e| e.into_inner());
-            if *c.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0 {
+            let gm = *c.gm.lock_unpoison();
+            if *c.hp.lock_unpoison() <= 0.0 {
                 continue;
             }
             refresh_equip_attrs(c);
@@ -2578,7 +2565,7 @@ fn tick_environment_players(
             // nothing else.
             let is_creative = gm == 1;
             let (px, py, pz, ..) = {
-                let p = c.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let p = c.pos.lock_unpoison();
                 *p
             };
             // elytra fall-flying: vanilla `LivingEntity.updateFallFlying`
@@ -2596,8 +2583,8 @@ fn tick_environment_players(
             // stay on the survival path exactly as they were, `is_creative`
             // included.
             if !is_creative {
-                let ff = *c.fall_from.lock().unwrap_or_else(|e| e.into_inner());
-                let was_gliding = *c.fall_fly.lock().unwrap_or_else(|e| e.into_inner());
+                let ff = *c.fall_from.lock_unpoison();
+                let was_gliding = *c.fall_fly.lock_unpoison();
                 let glide = elytra_glide_gate(
                     can_glide(c),
                     vehicle_of(c.eid).is_some(),
@@ -2626,19 +2613,18 @@ fn tick_environment_players(
                     damage_inv_slot(c, 6);
                     let st =
                         c.inv
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
+                            .lock_unpoison()
                             .get(&6i16)
                             .cloned()
                             .unwrap_or((0, 0, Vec::new()));
                     resync_slot(c, 0, 6, &st);
                 }
-                let mut fl = c.fall_fly.lock().unwrap_or_else(|e| e.into_inner());
+                let mut fl = c.fall_fly.lock_unpoison();
                 if *fl != glide {
                     *fl = glide;
                     drop(fl);
-                    let sneak = *c.sneaking.lock().unwrap_or_else(|e| e.into_inner());
-                    let sprint = *c.sprinting.lock().unwrap_or_else(|e| e.into_inner());
+                    let sneak = *c.sneaking.lock_unpoison();
+                    let sprint = *c.sprinting.lock_unpoison();
                     let mut p = Vec::new();
                     write_varint(&mut p, c.eid as i64);
                     p.push(0);
@@ -2663,7 +2649,7 @@ fn tick_environment_players(
             // `Player.isInvulnerableTo` handles Creative/Spectator.
             elytra_wall_collision_tick(
                 c,
-                *c.dim.lock().unwrap_or_else(|e| e.into_inner()),
+                *c.dim.lock_unpoison(),
                 px,
                 py,
                 pz,
@@ -2671,37 +2657,37 @@ fn tick_environment_players(
             // ServerPlayer decrements the damage cooldown on its own tick, in
             // every mode.
             {
-                let mut invulnerable = c.invulnerable.lock().unwrap_or_else(|e| e.into_inner());
+                let mut invulnerable = c.invulnerable.lock_unpoison();
                 *invulnerable = (*invulnerable - 1).max(0);
             }
             // Hunger is the other survival-only pass: vanilla `Player.tick`
             // feeds `causeFoodExhaustion`, which returns early for an invulnerable
             // (creative) player, so a creative player's food never moves — and
             // `FoodData.starve` can therefore never reach them either.
-            let horiz_moved = { let (lx, _, lz) = *lk(&c.lastp); (px - lx).abs() >= 0.003 || (pz - lz).abs() >= 0.003 };
+            let horiz_moved = { let (lx, _, lz) = *c.lastp.lock_unpoison(); (px - lx).abs() >= 0.003 || (pz - lz).abs() >= 0.003 };
             let (mut h, mut dirty) = if is_creative {
-                (c.hp.lock().unwrap_or_else(|e| e.into_inner()), false)
+                (c.hp.lock_unpoison(), false)
             } else {
                 tick_player_item_use(c);
                 let exhaustion = player_movement_exhaustion(c, (px, py, pz));
-                let mut h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
+                let mut h = c.hp.lock_unpoison();
                 let dirty = tick_player_food(c, &mut h, max_hp_of(&c.name), exhaustion, t);
                 if *h <= 0.0 {
                     drop(h);
                     totem_check(c);
-                    h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
+                    h = c.hp.lock_unpoison();
                 }
                 (h, dirty)
             };
             let mut lethal_damage_type: Option<&str> = None;
-            let player_dim = *c.dim.lock().unwrap_or_else(|e| e.into_inner());
+            let player_dim = *c.dim.lock_unpoison();
             // `ServerPlayer.tick` -> `awardStat(Stats.PLAY_TIME)` once per tick,
             // then the movement statistics and movement vibrations. Both run in
             // every game mode, exactly as vanilla's `Player.tick` does.
             custom_stat_inc(c, "minecraft:play_time", 1);
             player_movement_statistics(c, player_dim);
-            let sneaking = *c.sneaking.lock().unwrap_or_else(|e| e.into_inner());
-            let fall_fly = *c.fall_fly.lock().unwrap_or_else(|e| e.into_inner());
+            let sneaking = *c.sneaking.lock_unpoison();
+            let fall_fly = *c.fall_fly.lock_unpoison();
             let submerged =
                 player_drowning_submerged(player_dim, px, py, pz, sneaking, fall_fly);
             let (bx, by, bz) = (px.floor() as i32, py.floor() as i32, pz.floor() as i32);
@@ -2709,7 +2695,7 @@ fn tick_environment_players(
             let head_st =
                 block_at_loaded_dim(player_dim, bx, (py + 1.62).floor() as i32, bz).unwrap_or(0);
             let (fire_immune, can_breathe_underwater) = {
-                let effs = c.effs.lock().unwrap_or_else(|e| e.into_inner());
+                let effs = c.effs.lock_unpoison();
                 let fi = effs.iter().any(|e| e.id == 11);
                 let wb = effs.iter().any(|e| e.id == 12 || e.id == 28);
                 (fi, wb)
@@ -2717,14 +2703,14 @@ fn tick_environment_players(
             {
                 // drowning: 1.21.1 Entity.updateFluidOnEyes + LivingEntity.baseTick (!bubble_column)
                 let max_air = server_ticks(AIR_SUPPLY_GT) as i32;
-                let mut air = c.air.lock().unwrap_or_else(|e| e.into_inner());
+                let mut air = c.air.lock_unpoison();
                 let prev_air = *air;
                 if !submerged {
                     *air = (*air + 4).min(max_air);
                 } else if !can_breathe_underwater {
                     if *air > 0 {
                         let resp: i64 = {
-                            let iv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
+                            let iv = c.inv.lock_unpoison();
                             enchant_level(&iv.get(&5i16).map(|v| v.2.clone()).unwrap_or_default(), 30)
                         };
                         if resp == 0 || t.is_multiple_of((resp + 1) as u64) {
@@ -2740,8 +2726,8 @@ fn tick_environment_players(
                             lethal_damage_type = Some("drown");
                             dirty = true;
                         }
-                        h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
-                        air = c.air.lock().unwrap_or_else(|e| e.into_inner());
+                        h = c.hp.lock_unpoison();
+                        air = c.air.lock_unpoison();
                     }
                 }
                 let cur_air = *air;
@@ -2763,7 +2749,7 @@ fn tick_environment_players(
                         lethal_damage_type = Some("lava");
                         dirty = true;
                     }
-                    h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
+                    h = c.hp.lock_unpoison();
                 }
                 // standing in fire / soul_fire: 1hp/s (fire) or 2hp/s (soul_fire),
                 // fire_resist immune, matches all fire blockstate variants
@@ -2780,7 +2766,7 @@ fn tick_environment_players(
                         lethal_damage_type = Some("in_fire");
                         dirty = true;
                     }
-                    h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
+                    h = c.hp.lock_unpoison();
                 }
                 // player remainingFireTicks: ignited by lava (15s) or fire/soul_fire (8s),
                 // extinguished in water, ticks down and deals 1hp/s on_fire damage.
@@ -2826,7 +2812,7 @@ fn tick_environment_players(
                     if was_burning != is_burning {
                         drop(h);
                         sync_entity_fire_flag(c.eid, is_burning);
-                        h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
+                        h = c.hp.lock_unpoison();
                     }
                     if fire_dmg_tick && !is_creative && GR_FIRE_DAMAGE.load(Ordering::Relaxed) != 0
                     {
@@ -2835,7 +2821,7 @@ fn tick_environment_players(
                             lethal_damage_type = Some("on_fire");
                             dirty = true;
                         }
-                        h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
+                        h = c.hp.lock_unpoison();
                     }
                 }
                 // powder snow: vanilla LivingEntity freezes for 7s, thaws at -2/tick
@@ -2844,7 +2830,7 @@ fn tick_environment_players(
                     let in_powder = block_name_is(feet_st, "minecraft:powder_snow")
                         || block_name_is(head_st, "minecraft:powder_snow");
                     let has_leather_armor = {
-                        let iv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
+                        let iv = c.inv.lock_unpoison();
                         (5i16..=8).any(|slot| {
                             iv.get(&slot)
                                 .is_some_and(|v| item_in_tag(v.0, "minecraft:freeze_immune_wearables"))
@@ -2883,7 +2869,7 @@ fn tick_environment_players(
                             lethal_damage_type = Some("freeze");
                             dirty = true;
                         }
-                        h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
+                        h = c.hp.lock_unpoison();
                     }
                 }
                 // void: 4hp per 0.5s below `dim.min_y() - 64` (vanilla -128 in Overworld).
@@ -2893,7 +2879,7 @@ fn tick_environment_players(
                         lethal_damage_type = Some("out_of_world");
                         dirty = true;
                     }
-                    h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
+                    h = c.hp.lock_unpoison();
                 }
                 // suffocation: Vanilla `Entity.isInWall` (`bsr.bF`: 0.48×1e-6×0.48 eye AABB).
                 if !is_creative && t.is_multiple_of(server_ticks(10)) && head_st != u32::MAX && [(-0.24, -0.24), (0.24, -0.24), (-0.24, 0.24), (0.24, 0.24)].iter().any(|&(ox, oz)| mob_cell_solid_dim(player_dim, px + ox, py + 1.62, pz + oz)) {
@@ -2902,7 +2888,7 @@ fn tick_environment_players(
                         lethal_damage_type = Some("in_wall");
                         dirty = true;
                     }
-                    h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
+                    h = c.hp.lock_unpoison();
                 }
                 // contact damage: cactus AABB overlap, magma underfoot, berry bush
                 if !is_creative && t.is_multiple_of(server_ticks(10)) {
@@ -2923,10 +2909,10 @@ fn tick_environment_players(
                             lethal_damage_type = Some("cactus");
                             dirty = true;
                         }
-                        h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
+                        h = c.hp.lock_unpoison();
                     }
                     let has_frost_walker = {
-                        let iv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
+                        let iv = c.inv.lock_unpoison();
                         iv.get(&8i16).is_some_and(|v| enchant_level(&v.2, 14) > 0)
                     };
                     let underfoot_st = block_at_loaded_dim(player_dim, bx, (py - 0.5).floor() as i32, bz).unwrap_or(0);
@@ -2941,7 +2927,7 @@ fn tick_environment_players(
                             lethal_damage_type = Some("hot_floor");
                             dirty = true;
                         }
-                        h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
+                        h = c.hp.lock_unpoison();
                     }
                     // Vanilla `SweetBerryBushBlock.entityInside` (`doc.a`): age > 0 and horizontal movement >= 0.003.
                     if horiz_moved && block_name_is(feet_st, "minecraft:sweet_berry_bush") && breg().and_then(|r| r.get_prop(feet_st, "age")).is_some_and(|a| a != "0") {
@@ -2950,15 +2936,14 @@ fn tick_environment_players(
                             lethal_damage_type = Some("sweet_berry_bush");
                             dirty = true;
                         }
-                        h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
+                        h = c.hp.lock_unpoison();
                     }
                     // Vanilla 1.21.1 `LivingEntity.baseTick` world-border damage:
                     // survival/adventure players outside `border + damage_safe_zone`
                     // take `max(1, floor((dist - safe_zone) * damage_per_block))`
                     // `outside_border` damage gated by hurt invulnerability.
                     let wb_dmg = world_border()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .lock_unpoison()
                         .border_damage_for_pos(px, pz, border_now_ms());
                     if wb_dmg > 0.0 {
                         drop(h);
@@ -2966,7 +2951,7 @@ fn tick_environment_players(
                             lethal_damage_type = Some("outside_border");
                             dirty = true;
                         }
-                        h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
+                        h = c.hp.lock_unpoison();
                     }
                 }
             }
@@ -3031,7 +3016,7 @@ fn tick_environment_player_followups(
     {
         let __tloop = __prof.then(std::time::Instant::now);
         for c in env_clients.iter() {
-            let view = *c.view.lock().unwrap_or_else(|e| e.into_inner());
+            let view = *c.view.lock_unpoison();
             tick_portal(c, view);
         }
         if let Some(t) = __tloop {
@@ -3062,10 +3047,10 @@ fn tick_environment_crops_and_autosave(
         // the epoch bumps before the gate inside `autosave_world` reads it.
         // The census is taken one store at a time: three or more guards alive in
         // a single condition would overlap, and every answer is a bool anyway.
-        let has_mobs = !mobs().lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-        let has_drops = !drops().lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-        let has_arrows = !arrows().lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-        let has_falling = !falling().lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        let has_mobs = !mobs().lock_unpoison().is_empty();
+        let has_drops = !drops().lock_unpoison().is_empty();
+        let has_arrows = !arrows().lock_unpoison().is_empty();
+        let has_falling = !falling().lock_unpoison().is_empty();
         let has_crops = !crops().is_empty();
         if !env_clients.is_empty()
             || has_mobs
@@ -3172,8 +3157,7 @@ fn quiescent_random_tick_chunks_cached() -> std::sync::Arc<QuiescentRandomTickCh
     let tick = TICK_IDX.load(Ordering::Relaxed);
     let mut guard = CACHE
         .get_or_init(|| Mutex::new(None))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     if let Some((cached_tick, chunks)) = guard.as_ref() {
         if *cached_tick == tick {
             return chunks.clone();
@@ -3187,7 +3171,7 @@ fn quiescent_random_tick_chunks_cached() -> std::sync::Arc<QuiescentRandomTickCh
 fn tick_environment_bobbers(region: &Region, env_clients: &[Arc<Client>]) {
     {
         // fishing bobbers: fly, land on water, bite after 3-7 s
-        let mut fb = bobbers().lock().unwrap_or_else(|e| e.into_inner());
+        let mut fb = bobbers().lock_unpoison();
         static FLIGHTS: OnceLock<Mutex<ProjectileFlights>> = OnceLock::new();
         let mut flights = ProjectileFlights::begin(&FLIGHTS);
         if fb.is_empty() {
@@ -3330,7 +3314,7 @@ fn tick_environment_bobbers(region: &Region, env_clients: &[Arc<Client>]) {
 fn tick_environment_pearls(region: &Region, env_clients: &[Arc<Client>]) {
     {
         // thrown pearls: fly, on expiry teleport owner
-        let mut pl = pearls().lock().unwrap_or_else(|e| e.into_inner());
+        let mut pl = pearls().lock_unpoison();
         static FLIGHTS: OnceLock<Mutex<ProjectileFlights>> = OnceLock::new();
         let mut flights = ProjectileFlights::begin(&FLIGHTS);
         if pl.is_empty() {
@@ -3374,7 +3358,7 @@ fn tick_environment_pearls(region: &Region, env_clients: &[Arc<Client>]) {
             clear_entity_dim(eid);
             if let Some(c) = env_clients
                 .iter()
-                .find(|c| c.eid == owner && *lk(&c.dim) == pdim)
+                .find(|c| c.eid == owner && *c.dim.lock_unpoison() == pdim)
             {
                 if let Some(ProjectileContact::Block {
                     cell: [x, y, z], ..
@@ -3389,10 +3373,10 @@ fn tick_environment_pearls(region: &Region, env_clients: &[Arc<Client>]) {
                 // The endermite appears where the player was standing when the
                 // pearl landed — vanilla rolls it before the teleport happens.
                 let (pre_x, pre_y, pre_z) = {
-                    let p = c.pos.lock().unwrap_or_else(|e| e.into_inner());
+                    let p = c.pos.lock_unpoison();
                     (p.0, p.1, p.2)
                 };
-                let (_, _, _, yaw, pitch, _) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let (_, _, _, yaw, pitch, _) = *c.pos.lock_unpoison();
                 if let Ok(mut w) = c.sock.lock() {
                     teleport_in_dimension(c, &mut w, (tx, ty, tz, yaw, pitch));
                 }
@@ -3586,7 +3570,7 @@ fn tick_environment_xp_orbs(region: &Region) {
         let __prof = tickprof::enabled();
         let mut __t = __prof.then(std::time::Instant::now);
         {
-            let mut xl = xps().lock().unwrap_or_else(|e| e.into_inner());
+            let mut xl = xps().lock_unpoison();
             evict_oldest_front(&mut xl, XP_CAP, |x| broadcast_seen_destroy(x.eid));
         }
         if let Some(t) = __t {
@@ -3608,7 +3592,7 @@ fn tick_environment_xp_orbs(region: &Region) {
         if let Some(t) = __t {
             tickprof::add("env/xp_motion", t.elapsed());
         }
-        let mut xl = xps().lock().unwrap_or_else(|e| e.into_inner());
+        let mut xl = xps().lock_unpoison();
         shrink_if_sparse(&mut xl);
     }
 }
@@ -3725,7 +3709,7 @@ impl xp_orbs::OrbTerrain for XpOrbTerrain {
 fn xp_orb_motion_pass(region: &Region) {
     let players = xp_orb_players();
     let (motion, gone) = {
-        let mut rows = xps().lock().unwrap_or_else(|e| e.into_inner());
+        let mut rows = xps().lock_unpoison();
         if rows.is_empty() {
             return;
         }
@@ -3812,8 +3796,7 @@ fn tick_environment_functions(
     // #minecraft:tick functions run once per game tick (TICK_MS = 50ms = 20/s, the
     // vanilla rate)
     let ticks: Vec<Arc<str>> = packs()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .iter()
         .flat_map(|p| p.tick.iter().cloned())
         .collect();
@@ -3822,7 +3805,7 @@ fn tick_environment_functions(
     }
     // /schedule due functions
     let due: Vec<String> = {
-        let mut sf = sched_fns().lock().unwrap_or_else(|e| e.into_inner());
+        let mut sf = sched_fns().lock_unpoison();
         let d: Vec<String> = sf
             .iter()
             .filter(|(_, dt)| *dt <= t)
@@ -3872,12 +3855,11 @@ fn live_mob_category(etype: i64) -> Option<MobCategory> {
 /// the list do not count against it.
 fn live_category_count(dim: DimId, category: MobCategory) -> usize {
     mobs()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .iter()
         .filter(|mob| {
             mob.dim == dim
-                && *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0
+                && *mob.hp.lock_unpoison() > 0.0
                 && live_mob_category(mob.etype) == Some(category)
         })
         .count()
@@ -3913,7 +3895,7 @@ fn live_natural_spawn_in_pack(
         return false;
     };
     with_save_guard(|| {
-        let mut current = mobs().lock().unwrap_or_else(|e| e.into_inner());
+        let mut current = mobs().lock_unpoison();
         if current.len() >= MOB_CAP {
             return false;
         }
@@ -4172,26 +4154,25 @@ fn dynamic_gameplay_lights(
 ) -> Vec<DynamicGameplayLight> {
     let mut lights = Vec::new();
     for client in clients {
-        if *client.dim.lock().unwrap_or_else(|e| e.into_inner()) != dim {
+        if *client.dim.lock_unpoison() != dim {
             continue;
         }
-        let slot = 36 + *client.held.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = 36 + *client.held.lock_unpoison();
         let level = client
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(&slot)
             .and_then(|stack| item_to_state(stack.0))
             .map_or(0, |st| reg.luminance_of(st));
         if level > 0 {
-            let (x, y, z, ..) = *client.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let (x, y, z, ..) = *client.pos.lock_unpoison();
             lights.push(DynamicGameplayLight {
                 pos: [x as f32, (y + 1.0) as f32, z as f32],
                 light_level: level,
             });
         }
     }
-    for item_drop in drops().lock().unwrap_or_else(|e| e.into_inner()).iter() {
+    for item_drop in drops().lock_unpoison().iter() {
         let level = item_to_state(item_drop.item).map_or(0, |st| reg.luminance_of(st));
         if level > 0 {
             lights.push(DynamicGameplayLight {
@@ -4200,9 +4181,9 @@ fn dynamic_gameplay_lights(
             });
         }
     }
-    for mob in mobs().lock().unwrap_or_else(|e| e.into_inner()).iter() {
-        if mob.dim == dim && *mob.fire_ticks.lock().unwrap_or_else(|e| e.into_inner()) > 0 {
-            let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+    for mob in mobs().lock_unpoison().iter() {
+        if mob.dim == dim && *mob.fire_ticks.lock_unpoison() > 0 {
+            let (x, y, z, ..) = *mob.pos.lock_unpoison();
             lights.push(DynamicGameplayLight {
                 pos: [x as f32, (y + 0.5) as f32, z as f32],
                 light_level: 15,
@@ -4217,11 +4198,11 @@ fn live_spawn_anchors(clients: &[Arc<Client>], dim: DimId) -> Vec<[f64; 3]> {
     clients
         .iter()
         .filter_map(|client| {
-            if client.is_spectator() || *client.dim.lock().unwrap_or_else(|e| e.into_inner()) != dim
+            if client.is_spectator() || *client.dim.lock_unpoison() != dim
             {
                 return None;
             }
-            let (x, y, z, ..) = *client.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let (x, y, z, ..) = *client.pos.lock_unpoison();
             Some([x, y, z])
         })
         .collect()
@@ -4266,7 +4247,7 @@ fn live_spawn_position_ok(
     if nearest_squared <= SPAWN_MIN_PLAYER_DIST_SQ {
         return false;
     }
-    let (sx, sy, sz, _) = *WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+    let (sx, sy, sz, _) = *WORLD_SPAWN.lock_unpoison();
     let spawn_dx = sx.floor() + 0.5 - (f64::from(x) + 0.5);
     let spawn_dy = sy.floor() + 0.5 - f64::from(y);
     let spawn_dz = sz.floor() + 0.5 - (f64::from(z) + 0.5);
@@ -4274,8 +4255,7 @@ fn live_spawn_position_ok(
         return false;
     }
     let (min_x, min_z, max_x, max_z) = world_border()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .bounds(border_now_ms());
     (min_x..max_x).contains(&f64::from(x)) && (min_z..max_z).contains(&f64::from(z))
 }
@@ -4817,7 +4797,7 @@ fn live_chunkgen_visit(dim: DimId, cx: i32, cz: i32) -> bool {
 /// separately from the visit tracking. Returns whether the pass executed.
 fn live_chunkgen_run(dim: DimId, cx: i32, cz: i32, probability: Option<f32>) -> bool {
     if GR_MOB_SPAWNING.load(Ordering::Relaxed) != 1
-        || (probability.is_none() && mobs().lock().unwrap_or_else(|e| e.into_inner()).len() >= 180)
+        || (probability.is_none() && mobs().lock_unpoison().len() >= 180)
     {
         return false;
     }
@@ -4913,15 +4893,14 @@ fn actors() -> &'static Mutex<HashMap<String, Arc<Actor>>> {
 }
 fn actor_tick() {
     let acts: Vec<Arc<Actor>> = actors()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .values()
         .cloned()
         .collect();
     for a in acts {
-        let act = *a.action.lock().unwrap_or_else(|e| e.into_inner());
-        let look = *a.look.lock().unwrap_or_else(|e| e.into_inner());
-        let (ax, ay, az) = *a.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let act = *a.action.lock_unpoison();
+        let look = *a.look.lock_unpoison();
+        let (ax, ay, az) = *a.pos.lock_unpoison();
         // The dimension the fake player acts in, from the same `ENTITY_DIMS`
         // registry every other entity reads (`entity_dim_of`). A carpet actor
         // spawns where its command's context says, so the spawn/teleport paths
@@ -4965,12 +4944,12 @@ fn actor_tick() {
                         (0, hz.signum() as i32)
                     };
                     let (px, py, pz) = (tx + ox, ty, tz + oz);
-                    let (item, cnt, _hc) = a.held.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let (item, cnt, _hc) = a.held.lock_unpoison().clone();
                     if item != 0 && cnt > 0 && block_at_dim(dim, px, py, pz) == 0 {
                         if let Some(st) = item_to_state(item) {
                             set_block_dim(dim, px, py, pz, st);
                             note_block_update_dim(dim, px, py, pz, st);
-                            let mut h = a.held.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut h = a.held.lock_unpoison();
                             h.1 = h.1.saturating_sub(1);
                             if h.1 == 0 {
                                 h.0 = 0;
@@ -4984,8 +4963,8 @@ fn actor_tick() {
         // absorb nearby drops via shared 1.21.1 AABB + target pickup gate
         {
             let actor_aabb = player_touch_aabb(ax, ay, az, false, false);
-            let mut inv = a.inv.lock().unwrap_or_else(|e| e.into_inner());
-            let mut ds = drops().lock().unwrap_or_else(|e| e.into_inner());
+            let mut inv = a.inv.lock_unpoison();
+            let mut ds = drops().lock_unpoison();
             let mut gone: Vec<i32> = vec![];
             let mut shrunk: Vec<(i32, Vec<u8>)> = vec![];
             for d in ds.iter_mut() {
@@ -5100,7 +5079,7 @@ fn lava_tick() {
 /// its own cadence and delegates each due cell to [`step_lava_cell`].
 fn lava_tick_dim(dim: DimId) {
     let due = if dim == DimId::Overworld {
-        let mut q = lava_queue().lock().unwrap_or_else(|e| e.into_inner());
+        let mut q = lava_queue().lock_unpoison();
         q.due()
     } else {
         dim_queue_due(dim_lava_queues(), dim)
@@ -5263,7 +5242,7 @@ fn water_tick() {
 /// delegates each due cell to [`step_water_cell`].
 fn water_tick_dim(dim: DimId) {
     let due = if dim == DimId::Overworld {
-        let mut q = water_queue().lock().unwrap_or_else(|e| e.into_inner());
+        let mut q = water_queue().lock_unpoison();
         q.due()
     } else {
         dim_queue_due(dim_water_queues(), dim)
@@ -5393,7 +5372,7 @@ fn spawn_live_mob_canonical(spec: CanonicalMobSpawn<'_>) -> Option<Arc<Mob>> {
             })
     });
     let mob = {
-        let mut live = mobs().lock().unwrap_or_else(|e| e.into_inner());
+        let mut live = mobs().lock_unpoison();
         if live.len() >= MOB_CAP {
             return None;
         }
@@ -5413,8 +5392,7 @@ fn spawn_live_mob_canonical(spec: CanonicalMobSpawn<'_>) -> Option<Arc<Mob>> {
         }
     }) {
         attrs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .entry(format!("e:{}", mob.eid))
             .or_default()
             .insert("generic.max_health".to_string(), f64::from(edge * edge));
@@ -5511,8 +5489,7 @@ fn new_live_mob(
     }
     if state.behavior.is_some() {
         live_mob_states()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(eid, state);
     }
     let mut uuid = [0u8; 16];
@@ -5555,27 +5532,23 @@ fn retire_mob_side_tables(eid: i32, _etype: i64, keep_death_context: bool) {
     retire_entity_bossbar(eid);
     entity_sides().retire_mob(eid, keep_death_context);
     entity_dims()
-        .write()
-        .unwrap_or_else(|e| e.into_inner())
+        .write_unpoison()
         .remove(&eid);
     with_entity_key(eid, |key| {
         data_entity_extras()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(key);
         tags()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(key);
     });
 }
 
 fn remove_live_mob(eid: i32) -> Option<(Arc<Mob>, Option<LiveMobState>)> {
-    let mut mobs = mobs().lock().unwrap_or_else(|e| e.into_inner());
+    let mut mobs = mobs().lock_unpoison();
     let index = mobs.iter().position(|mob| mob.eid == eid)?;
     let state = live_mob_states()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .remove(&eid);
     let mob = mobs.remove(index);
     shrink_if_sparse(&mut mobs);
@@ -5604,10 +5577,10 @@ fn remove_live_mob(eid: i32) -> Option<(Arc<Mob>, Option<LiveMobState>)> {
 /// goes out. Returns the newborn so conversion callers can replay the copied
 /// entity state (`ThunderHitCopyRules`) under the new id.
 fn convert_live_mob(mob: &Mob, dim: DimId, etype: i64) -> Option<Arc<Mob>> {
-    let pos = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
-    let mut mobs = mobs().lock().unwrap_or_else(|e| e.into_inner());
+    let pos = *mob.pos.lock_unpoison();
+    let mut mobs = mobs().lock_unpoison();
     let slot = mobs.iter_mut().find(|entry| entry.eid == mob.eid)?;
-    if *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0 {
+    if *mob.hp.lock_unpoison() <= 0.0 {
         return None;
     }
     let spec = entity_spec_by_id(etype)?;
@@ -5618,8 +5591,7 @@ fn convert_live_mob(mob: &Mob, dim: DimId, etype: i64) -> Option<Arc<Mob>> {
     // set even though the slot is reused, so the prune has to run again.
     bump_mob_death_epoch();
     live_mob_states()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .remove(&mob.eid);
     drop(mobs);
     retire_mob_side_tables(mob.eid, mob.etype, false);
@@ -5686,24 +5658,24 @@ fn vanilla_lead_tether(target_eid: i32, anchor: TetherAnchor) -> EntityTether {
 /// Position + dimension of any entity id this server tracks: players first,
 /// then mobs. `None` means the entity is gone (disconnect/death).
 fn entity_pos_dim(eid: i32) -> Option<(DimId, f64, f64, f64)> {
-    let clients = clients().lock().unwrap_or_else(|e| e.into_inner());
+    let clients = clients().lock_unpoison();
     if let Some(c) = clients.iter().find(|c| c.eid == eid) {
-        let p = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
-        let dim = *c.dim.lock().unwrap_or_else(|e| e.into_inner());
+        let p = *c.pos.lock_unpoison();
+        let dim = *c.dim.lock_unpoison();
         return Some((dim, p.0, p.1, p.2));
     }
     drop(clients);
-    let mobs = mobs().lock().unwrap_or_else(|e| e.into_inner());
+    let mobs = mobs().lock_unpoison();
     let m = mobs.iter().find(|m| m.eid == eid)?;
-    let p = *m.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let p = *m.pos.lock_unpoison();
     Some((m.dim, p.0, p.1, p.2))
 }
 
 /// A mob's position + dimension by entity id — the tether target lookup.
 fn mob_tether_pos(eid: i32) -> Option<(DimId, f64, f64, f64)> {
-    let mobs = mobs().lock().unwrap_or_else(|e| e.into_inner());
+    let mobs = mobs().lock_unpoison();
     let m = mobs.iter().find(|m| m.eid == eid)?;
-    let p = *m.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let p = *m.pos.lock_unpoison();
     Some((m.dim, p.0, p.1, p.2))
 }
 
@@ -5892,18 +5864,18 @@ fn broadcast_mob_custom_name(eid: i32, name: &str) {
 /// displacement-based, so the position is advanced here directly.
 fn tether_move(eid: i32, delta: [f64; 3]) {
     let mob = {
-        let mobs = mobs().lock().unwrap_or_else(|e| e.into_inner());
+        let mobs = mobs().lock_unpoison();
         mobs.iter().find(|m| m.eid == eid).cloned()
     };
     let Some(mob) = mob else { return };
     {
-        let mut p = mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let mut p = mob.pos.lock_unpoison();
         p.0 += delta[0];
         p.1 += delta[1];
         p.2 += delta[2];
     }
-    let (x, y, z, yaw, pitch) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
-    *mob.vel.lock().unwrap_or_else(|e| e.into_inner()) = delta;
+    let (x, y, z, yaw, pitch) = *mob.pos.lock_unpoison();
+    *mob.vel.lock_unpoison() = delta;
     let grounded = mob_has_support_dim(mob.dim, mob.etype, x, y, z);
     broadcast_seen(eid, move |_c| {
         (0x70, entity_teleport(eid, x, y, z, yaw, pitch, grounded))
@@ -5913,12 +5885,12 @@ fn tether_move(eid: i32, delta: [f64; 3]) {
 /// Set the tethered mob's position outright (the non-breaking chain clamp).
 fn tether_set_pos(eid: i32, x: f64, y: f64, z: f64) {
     let mob = {
-        let mobs = mobs().lock().unwrap_or_else(|e| e.into_inner());
+        let mobs = mobs().lock_unpoison();
         mobs.iter().find(|m| m.eid == eid).cloned()
     };
     let Some(mob) = mob else { return };
-    let (.., yaw, pitch) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
-    *mob.pos.lock().unwrap_or_else(|e| e.into_inner()) = (x, y, z, yaw, pitch);
+    let (.., yaw, pitch) = *mob.pos.lock_unpoison();
+    *mob.pos.lock_unpoison() = (x, y, z, yaw, pitch);
     let grounded = mob_has_support_dim(mob.dim, mob.etype, x, y, z);
     broadcast_seen(eid, move |_c| {
         (0x70, entity_teleport(eid, x, y, z, yaw, pitch, grounded))
@@ -6017,31 +5989,29 @@ fn tether_tick() {
 }
 
 fn live_mob_interact(client: &Client, target: i32, slot: i16) -> bool {
-    let gm = *client.gm.lock().unwrap_or_else(|e| e.into_inner());
+    let gm = *client.gm.lock_unpoison();
     if gm == 3
         || !client
             .seen
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .contains(&target)
     {
         return false;
     }
     let mob = mobs()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .iter()
         .find(|mob| mob.eid == target && etype_any(mob.etype, &["cat", "piglin", "wolf"]))
         .cloned();
     let Some(mob) = mob else { return false };
-    let mut inv = client.inv.lock().unwrap_or_else(|e| e.into_inner());
+    let mut inv = client.inv.lock_unpoison();
     let item_id = inv.get(&slot).map(|stack| stack.0).unwrap_or(0);
     let item = item_to_name(item_id).unwrap_or("");
     let mut pet_update = None;
     let mut tame_status = None;
     let mut pet_hp = None;
     let consumed = {
-        let mut states = live_mob_states().lock().unwrap_or_else(|e| e.into_inner());
+        let mut states = live_mob_states().lock_unpoison();
         let state = states
             .entry(target)
             .or_insert_with(|| LiveMobState::new(mob.etype));
@@ -6067,7 +6037,7 @@ fn live_mob_interact(client: &Client, target: i32, slot: i16) -> bool {
                             && animal_food_tag(mob.etype)
                                 .is_some_and(|tag| item_in_tag(item_id, &tag));
                         if is_pet_food {
-                            let cur_hp = *mob.hp.lock().unwrap_or_else(|e| e.into_inner());
+                            let cur_hp = *mob.hp.lock_unpoison();
                             let max_hp = pet.max_hp();
                             let nutrition = food_value(item_id) as f32;
                             let heal = if etype_is(mob.etype, "wolf") {
@@ -6085,7 +6055,7 @@ fn live_mob_interact(client: &Client, target: i32, slot: i16) -> bool {
                                     .get(&mob.eid)
                                     .copied()
                                     .unwrap_or(0);
-                                let love = *mob.love.lock().unwrap_or_else(|e| e.into_inner());
+                                let love = *mob.love.lock_unpoison();
                                 let can_feed = age < 0 || (age == 0 && love == 0);
                                 if !can_feed {
                                     if let Some(sitting) = pet.toggle_sitting(client.uuid) {
@@ -6120,7 +6090,7 @@ fn live_mob_interact(client: &Client, target: i32, slot: i16) -> bool {
         drop(inv);
     }
     if let Some(hp) = pet_hp {
-        *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) = hp;
+        *mob.hp.lock_unpoison() = hp;
         let meta = mob_health_metadata(target, hp);
         broadcast_seen_packet(target, 0x58, &meta);
     }
@@ -6158,22 +6128,21 @@ struct LiveMobPlayer<'a> {
 
 impl<'a> LiveMobPlayer<'a> {
     fn new(client: &'a Arc<Client>) -> Self {
-        let (x, y, z, ..) = *client.pos.lock().unwrap_or_else(|e| e.into_inner());
-        let slot = 36 + *client.held.lock().unwrap_or_else(|e| e.into_inner());
+        let (x, y, z, ..) = *client.pos.lock_unpoison();
+        let slot = 36 + *client.held.lock_unpoison();
         let held_item = client
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(&slot)
             .map(|stack| stack.0 as u32);
-        let gm = *client.gm.lock().unwrap_or_else(|e| e.into_inner());
+        let gm = *client.gm.lock_unpoison();
         Self {
             client,
             pos: (x, y, z),
-            dim: *client.dim.lock().unwrap_or_else(|e| e.into_inner()),
+            dim: *client.dim.lock_unpoison(),
             held_item,
             attackable: matches!(gm, 0 | 2)
-                && *client.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0,
+                && *client.hp.lock_unpoison() > 0.0,
             creative_or_spectator: matches!(gm, 1 | 3),
         }
     }
@@ -7116,8 +7085,7 @@ mod jump_behaviour_tests {
 fn mob_has_no_gravity(eid: i32) -> bool {
     with_entity_key(eid, |key| {
         data_entity_extras()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(key)
             .and_then(|t| t.get("NoGravity"))
             .is_some_and(|t| match t {
@@ -7131,8 +7099,7 @@ fn mob_has_no_gravity(eid: i32) -> bool {
 fn mob_has_no_ai(eid: i32) -> bool {
     with_entity_key(eid, |key| {
         data_entity_extras()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(key)
             .and_then(|t| t.get("NoAI"))
             .is_some_and(|t| match t {
@@ -7147,7 +7114,7 @@ fn mob_has_no_ai(eid: i32) -> bool {
 /// state; 0 for every other mob (`MagmaCube` scales its hop by this).
 fn live_mob_slime_size(eid: i32) -> i32 {
     let states = live_mob_states();
-    let states = states.lock().unwrap_or_else(|e| e.into_inner());
+    let states = states.lock_unpoison();
     match states.get(&eid).map(|state| &state.behavior) {
         Some(Some(MobBehaviorState::Slime { behavior, .. })) => behavior.size as i32,
         _ => 0,
@@ -7192,7 +7159,7 @@ fn apply_mob_jump_launch(
     pos.0 = moved[0];
     pos.1 = moved[1];
     pos.2 = moved[2];
-    lk(&mob.vel)[1] = launch.vy;
+    mob.vel.lock_unpoison()[1] = launch.vy;
     mob_reset_fall_distance(mob.eid);
     if etype_is(mob.etype, "rabbit") {
         // `Rabbit.jumpFromGround`'s `broadcastEntityEvent(this, (byte)1)`.
@@ -7213,7 +7180,7 @@ fn live_mob_move(
     prey: Option<(f64, f64, f64)>,
 ) {
     let no_gravity = mob_has_no_gravity(mob.eid);
-    let mut pos = mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let mut pos = mob.pos.lock_unpoison();
     let old = *pos;
     let (dx, _, dz) = result.movement_delta;
     let (width, height) = entity_dimensions_1211(mob.etype);
@@ -7231,7 +7198,7 @@ fn live_mob_move(
         // the residual `vy` carries the arc into `mob_gravity_step`.
         let speed_modifier = live_mob_speed_modifier(mob.etype, dx, dz);
         let horizontal_sqr = {
-            let vel = lk(&mob.vel);
+            let vel = mob.vel.lock_unpoison();
             vel[0] * vel[0] + vel[2] * vel[2]
         };
         let launch = live_mob_jump_launch(LiveMobJumpInput {
@@ -7324,7 +7291,7 @@ fn live_mob_move(
                     if dim == DimId::Overworld {
                         drop(pos);
                         let landed = landing::cow_land(mob, landing_pos, fall);
-                        pos = mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                        pos = mob.pos.lock_unpoison();
                         if landed {
                             pos.1 += 1.0 / 16.0;
                         }
@@ -7346,7 +7313,7 @@ fn live_mob_move(
         && etype_is(mob.etype, "fox")
         && !mob_has_support_dim(dim, mob.etype, pos.0, pos.1, pos.2)
     {
-        let vy = lk(&mob.vel)[1];
+        let vy = mob.vel.lock_unpoison()[1];
         pos.4 = fox_pounce_pitch((dx, vy, dz), pos.4);
     }
     let (x, y, z, yaw, pitch) = *pos;
@@ -7381,7 +7348,7 @@ fn live_skeleton_shoot(
         } else {
             Duration::from_secs(3)
         };
-        let mut last_hit = mob.last_hit.lock().unwrap_or_else(|e| e.into_inner());
+        let mut last_hit = mob.last_hit.lock_unpoison();
         if last_hit.elapsed() < cadence {
             return;
         }
@@ -7389,8 +7356,7 @@ fn live_skeleton_shoot(
     }
     let arrow = skeleton_arrow_launch(mob, pos, target, action);
     arrows()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .push(arrow);
 }
 
@@ -7417,8 +7383,7 @@ fn live_mob_spawn_packets(mob: &Mob) -> Vec<(i64, Vec<u8>)> {
         packets.push((0x59, set_entity_link_pkt(mob.eid, holding)));
     }
     if let Some(state) = live_mob_states()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&mob.eid)
     {
         let now = TICK.load(Ordering::Relaxed);
@@ -7783,11 +7748,11 @@ fn tick_live_mob_projectiles(reg: &crate::block_registry::BReg, players: &[LiveM
         let snowball = projectile.snowball;
         if snowball {
             let target = {
-                let mobs = mobs().lock().unwrap_or_else(|e| e.into_inner());
+                let mobs = mobs().lock_unpoison();
                 mobs.iter()
                     .filter(|mob| mob.dim == dim && mob.eid != projectile.owner)
                     .find_map(|mob| {
-                        let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                        let (x, y, z, ..) = *mob.pos.lock_unpoison();
                         let bounds = Aabb::new([x - 0.3, y - 0.1, z - 0.3], [x + 0.3, y + 1.8, z + 0.3]);
                         bounds.clip(pos, end).map(|_| mob.eid)
                     })
@@ -7887,7 +7852,7 @@ fn live_mob_behavior_step(
     crystals: &[DragonCrystal],
     players: &[LiveMobPlayer<'_>],
 ) -> Vec<MobBehaviorEffect> {
-    let mut states = live_mob_states().lock().unwrap_or_else(|e| e.into_inner());
+    let mut states = live_mob_states().lock_unpoison();
     let state = states
         .entry(mob.eid)
         .or_insert_with(|| LiveMobState::new(mob.etype));
@@ -7901,7 +7866,7 @@ fn live_mob_behavior_step(
             Some(MobTargetSnapshot {
                 eid,
                 pos: [player.pos.0, player.pos.1, player.pos.2],
-                hp: *player.client.hp.lock().unwrap_or_else(|e| e.into_inner()),
+                hp: *player.client.hp.lock_unpoison(),
                 visible: true,
             })
         });
@@ -7926,7 +7891,7 @@ fn live_mob_behavior_step(
     let active_effects: Vec<_> = state.potions.iter().map(|&(effect, _)| effect).collect();
     let target_effects = if matches!(behavior, MobBehaviorState::Witch(_)) {
         target.map_or_else(Vec::new, |target| {
-            let active = target.client.effs.lock().unwrap_or_else(|e| e.into_inner());
+            let active = target.client.effs.lock_unpoison();
             [
                 WitchPotion::Slowness,
                 WitchPotion::Poison,
@@ -7945,8 +7910,7 @@ fn live_mob_behavior_step(
     };
     let shot_ready = || {
         mob.last_hit
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .elapsed()
             >= Duration::from_secs(2)
     };
@@ -7999,7 +7963,7 @@ fn live_mob_behavior_step(
         .iter()
         .any(|effect| matches!(effect, MobBehaviorEffect::LaunchProjectile { .. }))
     {
-        *mob.last_hit.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        *mob.last_hit.lock_unpoison() = Instant::now();
     }
     let mut dragon_wing_sweep: Option<[f64; 3]> = None;
     let is_warden = matches!(behavior, MobBehaviorState::Warden(_));
@@ -8067,8 +8031,7 @@ fn live_mob_behavior_step(
                     let already_long = player
                         .client
                         .effs
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .lock_unpoison()
                         .iter()
                         .any(|e| e.id == darkness_id && e.left > threshold);
                     if !already_long {
@@ -8095,10 +8058,9 @@ fn tick_armadillo_roll_up(
     let dim = mob.dim;
     let recently_hurt = mob
         .last_hurt_tick
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .is_some_and(|t| tick.saturating_sub(t) <= 80);
-    let on_fire = *mob.fire_ticks.lock().unwrap_or_else(|e| e.into_inner()) > 0;
+    let on_fire = *mob.fire_ticks.lock_unpoison() > 0;
     let movement_suppressed = water_or_fire || on_fire;
     let undead_horizontal_distance_sq = mobs_snap
         .iter()
@@ -8106,10 +8068,10 @@ fn tick_armadillo_roll_up(
             other.dim == dim
                 && other.eid != mob.eid
                 && enchantment_targets_undead(other.etype)
-                && *other.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0
+                && *other.hp.lock_unpoison() > 0.0
         })
         .filter_map(|other| {
-            let (ox, oy, oz, ..) = *other.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let (ox, oy, oz, ..) = *other.pos.lock_unpoison();
             ((oy - pos[1]).abs() <= 4.0)
                 .then_some((ox - pos[0]).powi(2) + (oz - pos[2]).powi(2))
         })
@@ -8123,8 +8085,7 @@ fn tick_armadillo_roll_up(
         let sprinting = *player
             .client
             .sprinting
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         let mounted = vehicle_of(player.client.eid).is_some();
         if !(sprinting || mounted) {
             continue;
@@ -8146,7 +8107,7 @@ fn tick_armadillo_roll_up(
         movement_suppressed,
     );
     let new_state = {
-        let mut states = live_mob_states().lock().unwrap_or_else(|e| e.into_inner());
+        let mut states = live_mob_states().lock_unpoison();
         let entry = states
             .entry(mob.eid)
             .or_insert_with(|| LiveMobState::new(mob.etype));
@@ -8261,8 +8222,7 @@ fn apply_live_mob_effects(
         match effect {
             SetOnFire(charged) => {
                 if let Some(state) = live_mob_states()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .get_mut(&mob.eid)
                 {
                     state.blaze_charged = charged;
@@ -8356,11 +8316,11 @@ fn apply_live_mob_effects(
             WitherCageClear => live_wither_cage_clear(dim, pos),
             Teleport { to: [x, y, z] } => {
                 let (yaw, pitch) = {
-                    let mut position = mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut position = mob.pos.lock_unpoison();
                     *position = (x, y, z, position.3, position.4);
                     (position.3, position.4)
                 };
-                mob.vel.lock().unwrap_or_else(|e| e.into_inner()).fill(0.0);
+                mob.vel.lock_unpoison().fill(0.0);
                 broadcast_seen(mob.eid, |_| {
                     (
                         0x70,
@@ -8402,8 +8362,7 @@ fn apply_live_mob_effects(
                 if target_eid == mob.eid {
                     let ticks = server_ticks(u64::from(duration_ticks));
                     if let Some(state) = live_mob_states()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .lock_unpoison()
                         .get_mut(&mob.eid)
                     {
                         state.potions.retain(|&(old, _)| old != effect);
@@ -8431,7 +8390,7 @@ fn apply_live_mob_effects(
                 }
             }
             HealSelf(amount) => {
-                let mut hp = mob.hp.lock().unwrap_or_else(|e| e.into_inner());
+                let mut hp = mob.hp.lock_unpoison();
                 let alive = *hp > 0.0;
                 if let (true, Some(spec)) = (alive, entity_spec_by_id(mob.etype)) {
                     *hp = (*hp + amount).min(spec.max_health);
@@ -8524,7 +8483,7 @@ fn apply_live_mob_effects(
                 let target = player(player_eid).map(|p| p.client.uuid);
                 let stacks = piglin_barter_stacks(mob.etype);
                 for (item, cnt, comps) in stacks {
-                    if drops().lock().unwrap_or_else(|e| e.into_inner()).len() >= DROP_CAP {
+                    if drops().lock_unpoison().len() >= DROP_CAP {
                         break;
                     }
                     drop_spawn_in_dim(
@@ -8683,13 +8642,13 @@ fn sync_live_entity_bossbars(mobs_snap: &[Arc<Mob>], players: &[LiveMobPlayer<'_
         let Some((title_key, color, style, flags, radius)) = entity_bossbar_spec(mob.etype) else {
             continue;
         };
-        let hp = *mob.hp.lock().unwrap_or_else(|e| e.into_inner());
+        let hp = *mob.hp.lock_unpoison();
         if hp <= 0.0 {
             continue;
         }
         let max_hp = entity_max_health_1211(mob.etype).max(1.0);
         let progress = (hp / max_hp).clamp(0.0, 1.0);
-        let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let (mx, my, mz, ..) = *mob.pos.lock_unpoison();
         let whole_end = etype_is(mob.etype, "ender_dragon") && mob.dim == DimId::End;
         let r2 = radius * radius;
         let mut viewers = HashSet::new();
@@ -8842,7 +8801,7 @@ fn w1_live_target_projectile_hit(
 ) {
     let Some(reg) = breg() else { return };
     let (writes, dispensers, sounds, tnt, note_blocks, piston_drops, piston_events, piston_bes, flight_writes, piston_sounds) = {
-        let mut dimensions = live_redstone().lock().unwrap_or_else(|e| e.into_inner());
+        let mut dimensions = live_redstone().lock_unpoison();
         let state = dimensions.entry(dim).or_default();
         let mut torches = std::mem::take(&mut state.torches);
         let now = TICK_IDX.load(Ordering::Relaxed);
@@ -8912,8 +8871,7 @@ fn w1_arrow_tick() {
         before.clear();
         before.extend(
             arrows()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .iter()
                 .map(|a| (a.eid, ([a.x, a.y, a.z, a.dx, a.dy, a.dz], a.stuck))),
         );
@@ -8938,8 +8896,7 @@ fn ignite_block_from_burning_projectile(
             note_block_update_dim(dim, x, y, z, 0);
             let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
             primed()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .push(Primed {
                     eid,
                     x: f64::from(x) + 0.5,
@@ -9015,7 +8972,7 @@ fn w1_arrow_tick_inner(before: &mut HashMap<i32, ([f64; 6], bool)>) {
     let mut burning_cells: Vec<(DimId, [i32; 3])> = Vec::new();
     let mut wooden_button_hits: Vec<(DimId, [i32; 3])> = Vec::new();
     {
-        let after = arrows().lock().unwrap_or_else(|e| e.into_inner());
+        let after = arrows().lock_unpoison();
         for a in after.iter() {
             let dim = entity_dim_of(a.eid);
             // Vanilla `ButtonBlock.checkPressed` (`dgi.d`): intersects the
@@ -9229,20 +9186,18 @@ struct FurnaceMinecartState {
 /// `charcoal` adds 3600 fuel ticks (up to 32000), consumes 1 fuel in Survival,
 /// and sets `(xPush, zPush) = (cart.x - player.x, cart.z - player.z)`.
 fn furnace_minecart_interact(client: &Client, target: i32, slot: i16) -> bool {
-    if *client.gm.lock().unwrap_or_else(|e| e.into_inner()) == 3 {
+    if *client.gm.lock_unpoison() == 3 {
         return false;
     }
     let mob = mobs()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .iter()
         .find(|m| m.eid == target && etype_is(m.etype, "furnace_minecart"))
         .cloned();
     let Some(mob) = mob else { return false };
     let held_id = client
         .inv
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&slot)
         .map(|st| st.0)
         .unwrap_or(0);
@@ -9251,8 +9206,8 @@ fn furnace_minecart_interact(client: &Client, target: i32, slot: i16) -> bool {
     {
         return false;
     }
-    let (cx, _, cz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
-    let (px, _, pz, ..) = *client.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let (cx, _, cz, ..) = *mob.pos.lock_unpoison();
+    let (px, _, pz, ..) = *client.pos.lock_unpoison();
     let fueled = {
         let mut carts = furnace_minecarts();
         if carts.len() >= MAX_TRACKED_MINECARTS && !carts.contains_key(&target) {
@@ -9289,13 +9244,12 @@ fn is_mob_saddled(eid: i32) -> bool {
 ///   or tamed `horse`/`donkey`/`mule`/`camel`/`skeleton_horse`/`zombie_horse` (flags meta 17 bit 0x04)
 /// - `minecraft:chest` on alive, adult, tamed, unchested `llama`/`trader_llama`/`donkey`/`mule` (meta 19)
 fn saddle_mob_interact(client: &Client, target: i32, slot: i16) -> bool {
-    if *client.gm.lock().unwrap_or_else(|e| e.into_inner()) == 3 {
+    if *client.gm.lock_unpoison() == 3 {
         return false;
     }
     let held_id = client
         .inv
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&slot)
         .map(|st| st.0)
         .unwrap_or(0);
@@ -9304,8 +9258,7 @@ fn saddle_mob_interact(client: &Client, target: i32, slot: i16) -> bool {
         return false;
     }
     let mob = mobs()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .iter()
         .find(|m| m.eid == target)
         .cloned();
@@ -9313,7 +9266,7 @@ fn saddle_mob_interact(client: &Client, target: i32, slot: i16) -> bool {
     let Some(spec_name) = entity_spec_by_id(mob.etype).map(|spec| spec.name) else {
         return false;
     };
-    if *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0 {
+    if *mob.hp.lock_unpoison() <= 0.0 {
         return false;
     }
     let is_baby = live_mob_ages()
@@ -9328,8 +9281,7 @@ fn saddle_mob_interact(client: &Client, target: i32, slot: i16) -> bool {
         };
         let extra_tamed = with_entity_key(target, |key| {
             data_entity_extras()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(key)
                 .and_then(|tag| tag.get("Tame"))
                 .and_then(data_nbt_f64)
@@ -9367,7 +9319,7 @@ fn saddle_mob_interact(client: &Client, target: i32, slot: i16) -> bool {
         } else {
             "entity.donkey.chest"
         };
-        let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let (mx, my, mz, ..) = *mob.pos.lock_unpoison();
         play_world_sound(mob.dim, sound, SOUND_SOURCE_NEUTRAL, mx, my, mz, 0.5, 1.0);
         consume_one_item(client, slot);
         return true;
@@ -9388,7 +9340,7 @@ fn saddle_mob_interact(client: &Client, target: i32, slot: i16) -> bool {
             return false;
         }
         broadcast_mob_meta(target, meta_idx, MetaValue::Boolean(true));
-        let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let (mx, my, mz, ..) = *mob.pos.lock_unpoison();
         play_world_sound(mob.dim, sound, SOUND_SOURCE_NEUTRAL, mx, my, mz, 0.5, 1.0);
         consume_one_item(client, slot);
         return true;
@@ -9408,8 +9360,7 @@ fn saddle_mob_interact(client: &Client, target: i32, slot: i16) -> bool {
     let is_camel = spec_name == "minecraft:camel";
     let extra_tamed = with_entity_key(target, |key| {
         data_entity_extras()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(key)
             .and_then(|tag| tag.get("Tame"))
             .and_then(data_nbt_f64)
@@ -9456,7 +9407,7 @@ fn saddle_mob_interact(client: &Client, target: i32, slot: i16) -> bool {
     } else {
         "entity.horse.saddle"
     };
-    let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let (mx, my, mz, ..) = *mob.pos.lock_unpoison();
     play_world_sound(mob.dim, sound, SOUND_SOURCE_NEUTRAL, mx, my, mz, 0.5, 1.0);
     consume_one_item(client, slot);
     true
@@ -9465,8 +9416,7 @@ fn saddle_mob_interact(client: &Client, target: i32, slot: i16) -> bool {
 fn w1_vehicle_tick() {
     let Some(reg) = breg() else { return };
     let snap: Vec<(Arc<Mob>, VehicleKind)> = mobs()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .iter()
         .filter_map(|mob| live_vehicle_kind_of(mob.etype).map(|kind| (mob.clone(), kind)))
         .collect();
@@ -9490,7 +9440,7 @@ fn w1_vehicle_tick() {
         return;
     }
     let seats: HashMap<i32, SeatSnapshot> = {
-        let live = mounts().lock().unwrap_or_else(|e| e.into_inner());
+        let live = mounts().lock_unpoison();
         snap.iter()
             .map(|(mob, _)| {
                 (
@@ -9524,7 +9474,7 @@ fn w1_vehicle_tick() {
     let mut fueled_furnace_carts: Vec<i32> = Vec::new();
     let mut activator_eject_vehicles: Vec<i32> = Vec::new();
     for (mob, kind) in &snap {
-        let (x, y, z, yaw, pitch, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let (x, y, z, yaw, pitch, ..) = *mob.pos.lock_unpoison();
         if !region.is_hot(x as i32, z as i32) {
             continue;
         }
@@ -9558,7 +9508,7 @@ fn w1_vehicle_tick() {
                     down: input.is_some_and(|i| i.forward < 0.0),
                 };
                 let (yaw2, rot, vel) = if let Some(driver) = &driver {
-                    let steer = f64::from(driver.pos.lock().unwrap_or_else(|e| e.into_inner()).3);
+                    let steer = f64::from(driver.pos.lock_unpoison().3);
                     wm_boat_control_tick(boat_input, steer, state.delta_rot, state.vel)
                 } else {
                     // An empty boat just damps its hull rotation (cov.J runs
@@ -9713,7 +9663,7 @@ fn w1_vehicle_tick() {
                 // Rideable mobs only take physics while a driver sits on them;
                 // unridden ones keep their own AI.
                 let Some(driver) = &driver else { continue };
-                let driver_yaw = f64::from(driver.pos.lock().unwrap_or_else(|e| e.into_inner()).3);
+                let driver_yaw = f64::from(driver.pos.lock_unpoison().3);
                 new_yaw = driver_yaw as f32;
                 let input = input.unwrap_or(PlayerInputPacket {
                     sideways: 0.0,
@@ -9803,7 +9753,7 @@ fn w1_vehicle_tick() {
                 }
             }
         }
-        *mob.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+        *mob.pos.lock_unpoison() =
             (new_pos[0], new_pos[1], new_pos[2], new_yaw, pitch);
         if entity_spec_by_id(mob.etype).is_some_and(|spec| spec.name == "minecraft:hopper_minecart") {
             hopper_minecart_suck(dim, mob.uuid, new_pos);
@@ -9816,7 +9766,7 @@ fn w1_vehicle_tick() {
         for (seat, &passenger) in passengers.iter().enumerate() {
             let off = kind.seat_offset(seat);
             if let Some(client) = client_list.iter().find(|c| c.eid == passenger).cloned() {
-                let mut p = client.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let mut p = client.pos.lock_unpoison();
                 let delta = [
                     new_pos[0] + off[0] - p.0,
                     new_pos[1] + off[1] - p.1,
@@ -9869,7 +9819,7 @@ fn w1_vehicle_tick() {
         }
     }
     if !rider_updates.is_empty() {
-        let mut mounts = mounts().lock().unwrap_or_else(|e| e.into_inner());
+        let mut mounts = mounts().lock_unpoison();
         for (eid, pos) in rider_updates {
             mounts.registry.register_rider(eid, pos);
         }
@@ -9877,7 +9827,7 @@ fn w1_vehicle_tick() {
     if !activator_eject_vehicles.is_empty() {
         let mut ejected_packets: Vec<(i32, Vec<u8>)> = Vec::new();
         {
-            let mut live = mounts().lock().unwrap_or_else(|e| e.into_inner());
+            let mut live = mounts().lock_unpoison();
             for vid in activator_eject_vehicles {
                 let pax: Vec<i32> = live.registry.passengers_of(vid).to_vec();
                 if pax.is_empty() {
@@ -9961,8 +9911,7 @@ fn w1_tick_tnt_minecarts(carts: &[(i32, DimId, [f64; 3])]) {
     }
     for (eid, dim, pos) in detonate {
         mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|m| m.eid != eid);
         w1_vehicle_phys()
             .remove(&eid);
@@ -10033,7 +9982,7 @@ fn w1_hostile_mob_tick(tick: W1HostileTick<'_, '_>) -> bool {
             // per-tick displacements, applied straight to the live position.
             if tick.velocity != [0.0; 3] {
                 let (x, y, z, yaw, pitch) = {
-                    let mut p = m.pos.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut p = m.pos.lock_unpoison();
                     p.0 += tick.velocity[0];
                     p.1 += tick.velocity[1];
                     p.2 += tick.velocity[2];
@@ -10066,7 +10015,7 @@ fn w1_hostile_mob_tick(tick: W1HostileTick<'_, '_>) -> bool {
             }
             if let Some(([dx, dz], yaw, pitch)) = combat_move {
                 let (old, next) = {
-                    let mut mp = m.pos.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut mp = m.pos.lock_unpoison();
                     let old = *mp;
                     if !mob_has_no_gravity(m.eid) {
                         mob_collide_move_dim(dim, m, &mut mp, dx, dz);
@@ -10116,7 +10065,7 @@ fn w1_hostile_mob_tick(tick: W1HostileTick<'_, '_>) -> bool {
                         .is_none_or(|&color| color == 11)
                 })
                 .map(|sheep| {
-                    let p = *sheep.pos.lock().unwrap_or_else(|e| e.into_inner());
+                    let p = *sheep.pos.lock_unpoison();
                     (sheep.eid, [p.0, p.1, p.2])
                 })
                 .collect();
@@ -10281,8 +10230,7 @@ fn w1_hostile_mob_tick(tick: W1HostileTick<'_, '_>) -> bool {
                         let covered = player
                             .client
                             .effs
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
+                            .lock_unpoison()
                             .iter()
                             .any(|eff| eff.id == fatigue && eff.left >= 1200);
                         if covered {
@@ -10449,7 +10397,7 @@ fn prune_dead_mob_registries(
     };
     snap.clear();
     {
-        let mobs = mobs().lock().unwrap_or_else(|e| e.into_inner());
+        let mobs = mobs().lock_unpoison();
         snap.reserve(mobs.len());
         for mob in mobs.iter() {
             stamp.fold(mob.eid);
@@ -10470,8 +10418,7 @@ fn prune_dead_mob_registries(
         .retain(|eid, _| alive.contains(eid));
     LIVE_MOB_AI.with(|ai| ai.borrow_mut().retain(|eid, _| alive.contains(eid)));
     live_mob_states()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .retain(|eid, _| alive.contains(eid));
     w1_live_mob_ai()
         .retain(|eid, _| alive.contains(eid));
@@ -10528,8 +10475,7 @@ impl EntityTickingWindow {
                 })
                 .collect(),
             forced: forceloaded()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .iter()
                 .copied()
                 .collect(),
@@ -10568,12 +10514,12 @@ fn refill_entity_ticking_mobs(window: &EntityTickingWindow, out: &mut Vec<Arc<Mo
         // The mob list and the per-mob position lock are taken in two separate
         // passes: `mobs()` never nests with `mob.pos` here, which is the order
         // every other writer to these two takes them in.
-        let mobs = mobs().lock().unwrap_or_else(|e| e.into_inner());
+        let mobs = mobs().lock_unpoison();
         out.reserve(mobs.len());
         out.extend(mobs.iter().cloned());
     }
     out.retain(|mob| {
-        let (x, _, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let (x, _, z, ..) = *mob.pos.lock_unpoison();
         window.ticks_entity(mob.dim, x, z)
     });
 }
@@ -10611,7 +10557,7 @@ fn mob_tick() {
         } = &mut *scratch.borrow_mut();
         clients_snap.clear();
         {
-            let clients = clients().lock().unwrap_or_else(|e| e.into_inner());
+            let clients = clients().lock_unpoison();
             clients_snap.extend(clients.iter().cloned());
         }
         let players: Vec<_> = clients_snap.iter().map(LiveMobPlayer::new).collect();
@@ -10655,7 +10601,7 @@ fn mob_tick() {
                 if mob.dim != *dim {
                     continue;
                 }
-                let (x, _, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let (x, _, z, ..) = *mob.pos.lock_unpoison();
                 if window.ticks_entity(*dim, x, z) {
                     stage.mobs.push(Arc::clone(mob));
                 }
@@ -10696,7 +10642,7 @@ fn mob_tick() {
         for mob in ticking.iter() {
             mob_vocalize_tick(mob);
             if let Some(spec) = entity_spec_by_id(mob.etype) {
-                let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let (mx, my, mz, ..) = *mob.pos.lock_unpoison();
                 let _ = landing::dispatch_entity_inside_block(
                     mob.dim,
                     mx.floor() as i32,
@@ -10781,8 +10727,8 @@ fn mob_fire_and_persistence_tick(live: &[Arc<Mob>], work: &mut Vec<Mob>) {
     // through `Mutex::get_mut`, which needs neither a lock nor an allocation.
     refill_mob_work_copies(live, work);
     let candidates: Vec<_> = {
-        let world_drops = drops().lock().unwrap_or_else(|e| e.into_inner());
-        let dims = drop_dims().lock().unwrap_or_else(|e| e.into_inner());
+        let world_drops = drops().lock_unpoison();
+        let dims = drop_dims().lock_unpoison();
         world_drops
             .iter()
             .filter_map(|item| {
@@ -10805,7 +10751,7 @@ fn mob_fire_and_persistence_tick(live: &[Arc<Mob>], work: &mut Vec<Mob>) {
         &candidates,
         TICK_IDX.load(Ordering::Relaxed),
         |mob| {
-            let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let (x, y, z, ..) = *mob.pos.lock_unpoison();
             mob_in_water_dim(mob.dim, mob.etype, x, y, z)
                 || (mob.dim == DimId::Overworld
                     && RAINING.load(Ordering::Relaxed) != 0
@@ -10825,7 +10771,7 @@ fn mob_fire_and_persistence_tick(live: &[Arc<Mob>], work: &mut Vec<Mob>) {
     }
     if !outcome.pickups.is_empty() {
         let removed: HashSet<_> = outcome.pickups.iter().map(|pickup| pickup.item_eid).collect();
-        let mut world_drops = drops().lock().unwrap_or_else(|e| e.into_inner());
+        let mut world_drops = drops().lock_unpoison();
         world_drops.retain(|item| !removed.contains(&item.eid));
         drop(world_drops);
         for eid in removed {
@@ -11108,7 +11054,7 @@ fn apply_entity_push_step_dim(
         for (idx, m) in mobs_snap.iter().enumerate() {
             let dmg = cram_dmgs[idx];
             let accepted = if dmg > 0.0 {
-                let mut last = m.last_hurt_tick.lock().unwrap_or_else(|e| e.into_inner());
+                let mut last = m.last_hurt_tick.lock_unpoison();
                 hurt_window_accepts(&mut last, TICK.load(Ordering::Relaxed))
             } else {
                 false
@@ -11128,7 +11074,7 @@ fn apply_entity_push_step_dim(
             }
             let [dx, dz] = mob_deltas[idx];
             if dx != 0.0 || dz != 0.0 {
-                let mut mp = m.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let mut mp = m.pos.lock_unpoison();
                 let (prev_x, prev_z) = (mp.0, mp.2);
                 mob_collide_move_dim(dim, m, &mut mp, dx, dz);
                 if (mp.0 - prev_x).abs() > 1e-9 || (mp.2 - prev_z).abs() > 1e-9 {
@@ -11267,8 +11213,8 @@ fn prepare_live_mob_dimension(
             .filter(|player| player.dim == dim)
             .map(|player| ObservedPlayer {
                 entity_id: player.client.eid,
-                game_mode: *player.client.gm.lock().unwrap_or_else(|e| e.into_inner()),
-                alive: *player.client.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0,
+                game_mode: *player.client.gm.lock_unpoison(),
+                alive: *player.client.hp.lock_unpoison() > 0.0,
             }),
     );
     // H9/H10/H11: the pure per-mob probes (block/fluid/env reads, the pet
@@ -11393,8 +11339,7 @@ fn fill_mob_tick_facts(mobs_snap: &[Arc<Mob>], out: &mut [MobTickFacts]) {
         return;
     }
     let extras = data_entity_extras()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     if !extras.is_empty() {
         let cap = server_ticks(140) as u32;
         for (facts, mob) in out.iter_mut().zip(mobs_snap) {
@@ -11496,7 +11441,7 @@ fn commit_live_mob_dimension(
         let crystals = &mut stage.crystals;
         crystals.clear();
         crystals.extend(stage.mobs.iter().filter(|mob| etype_is(mob.etype, "end_crystal")).map(|mob| {
-            let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let (x, y, z, ..) = *mob.pos.lock_unpoison();
             DragonCrystal {
                 entity: mob.eid,
                 position: [x, y, z],
@@ -11548,7 +11493,7 @@ fn commit_live_mob_dimension(
     // guard spans the loop instead of one acquisition per mob.
     const MAX_MOB_TICKS_FROZEN: usize = 8192;
     static MOB_TICKS_FROZEN: OnceLock<Mutex<EntityIntMap<u32>>> = OnceLock::new();
-    let mut mob_ticks_frozen = lk(MOB_TICKS_FROZEN.get_or_init(Mutex::default));
+    let mut mob_ticks_frozen = MOB_TICKS_FROZEN.get_or_init(Mutex::default).lock_unpoison();
     for (mob_idx, m) in mobs_snap.iter().enumerate() {
         if dead_by_cramming[mob_idx] {
             continue;
@@ -11563,8 +11508,8 @@ fn commit_live_mob_dimension(
         // suppresses `serverAiStep` goals, NOT `aiStep` daylight sun-burning;
         // only `Invulnerable`, helmet, shade, water/rain, or fire resistance do.
         let skip_sun_burn = is_invulnerable;
-        let mut mp = m.pos.lock().unwrap_or_else(|e| e.into_inner());
-        if *m.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0 {
+        let mut mp = m.pos.lock_unpoison();
+        if *m.hp.lock_unpoison() <= 0.0 {
             let (mx, my, mz, ..) = *mp;
             drop(mp);
             mob_env_die(
@@ -11573,7 +11518,7 @@ fn commit_live_mob_dimension(
                 mx,
                 my,
                 mz,
-                *m.fire_ticks.lock().unwrap_or_else(|e| e.into_inner()) > 0,
+                *m.fire_ticks.lock_unpoison() > 0,
             );
             continue;
         }
@@ -11610,8 +11555,7 @@ fn commit_live_mob_dimension(
         // the tick.
         if etype_any(m.etype, &["cat", "wolf"]) {
             let pet_state = live_mob_states()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&m.eid)
                 .and_then(|state| match &state.behavior {
                     Some(MobBehaviorState::Wolf(pet) | MobBehaviorState::Cat(pet)) => {
@@ -11645,7 +11589,7 @@ fn commit_live_mob_dimension(
                         let (yaw, pitch) = (mp.3, mp.4);
                         *mp = (tx, ty, tz, yaw, pitch);
                         drop(mp);
-                        m.vel.lock().unwrap_or_else(|e| e.into_inner()).fill(0.0);
+                        m.vel.lock_unpoison().fill(0.0);
                         let teleport_pkt = entity_teleport(m.eid, tx, ty, tz, yaw, pitch, true);
                         broadcast_seen_packet(m.eid, 0x70, &teleport_pkt);
                         continue;
@@ -11665,7 +11609,7 @@ fn commit_live_mob_dimension(
         let (in_water, in_lava) = (mob_env.in_water, mob_env.in_lava);
         if in_water {
             let extinguished = {
-                let mut ft = m.fire_ticks.lock().unwrap_or_else(|e| e.into_inner());
+                let mut ft = m.fire_ticks.lock_unpoison();
                 let was_on = *ft > 0;
                 *ft = 0;
                 was_on
@@ -11675,7 +11619,7 @@ fn commit_live_mob_dimension(
             }
         }
         let pre_horiz_vel = {
-            let v = *m.vel.lock().unwrap_or_else(|e| e.into_inner());
+            let v = *m.vel.lock_unpoison();
             v[0].abs().max(v[2].abs())
         };
         // GP-1 hands vertical travel in fluids to LivingEntity.travel.
@@ -11694,7 +11638,7 @@ fn commit_live_mob_dimension(
             // air drag (0.91) / ground friction (0.546) so wind-burst and
             // explosion impulses carry mobs across ticks.
             let (vx, vz) = {
-                let vel = m.vel.lock().unwrap_or_else(|e| e.into_inner());
+                let vel = m.vel.lock_unpoison();
                 (vel[0], vel[2])
             };
             if vx.abs() > 0.003 || vz.abs() > 0.003 {
@@ -11713,7 +11657,7 @@ fn commit_live_mob_dimension(
                 mp.0 = next[0];
                 mp.2 = next[2];
                 let drag = if on_ground { 0.546 } else { 0.91 };
-                let mut vel = m.vel.lock().unwrap_or_else(|e| e.into_inner());
+                let mut vel = m.vel.lock_unpoison();
                 vel[0] = if (vx * drag).abs() < 0.003 { 0.0 } else { vx * drag };
                 vel[2] = if (vz * drag).abs() < 0.003 { 0.0 } else { vz * drag };
                 if moved {
@@ -11723,7 +11667,7 @@ fn commit_live_mob_dimension(
                     broadcast_seen_packet(m.eid, 0x70, &teleport_pkt);
                 }
             } else {
-                let mut vel = m.vel.lock().unwrap_or_else(|e| e.into_inner());
+                let mut vel = m.vel.lock_unpoison();
                 vel[0] = 0.0;
                 vel[2] = 0.0;
             }
@@ -11782,7 +11726,7 @@ fn commit_live_mob_dimension(
             ],
         ) {
             // Vanilla `WaterAnimal.handleAirSupply`: breathe in water, suffocate out of water.
-            let mut air = m.air.lock().unwrap_or_else(|e| e.into_inner());
+            let mut air = m.air.lock_unpoison();
             if in_water || submerged {
                 *air = server_ticks(AIR_SUPPLY_GT) as i32;
             } else if *air > 0 {
@@ -11824,7 +11768,7 @@ fn commit_live_mob_dimension(
                     rows.iter()
                         .any(|e| e.left > 0 && (Some(e.id) == wb_id || Some(e.id) == cp_id))
                 });
-            let mut air = m.air.lock().unwrap_or_else(|e| e.into_inner());
+            let mut air = m.air.lock_unpoison();
             if !submerged {
                 *air = server_ticks(AIR_SUPPLY_GT) as i32;
             } else if has_water_breathing {
@@ -11899,7 +11843,7 @@ fn commit_live_mob_dimension(
             if sun_burn && dim == DimId::Overworld {
                 let sunlight_burn = server_ticks(160) as i32;
                 let became_on_fire = {
-                    let mut fire_ticks = m.fire_ticks.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut fire_ticks = m.fire_ticks.lock_unpoison();
                     let was_off = *fire_ticks <= 0;
                     *fire_ticks = (*fire_ticks).max(sunlight_burn);
                     was_off
@@ -11911,7 +11855,7 @@ fn commit_live_mob_dimension(
         }
         {
             let (fire_damage, extinguished) = {
-                let mut fire_ticks = m.fire_ticks.lock().unwrap_or_else(|e| e.into_inner());
+                let mut fire_ticks = m.fire_ticks.lock_unpoison();
                 let was_on = *fire_ticks > 0;
                 let (remaining, fire_damage) =
                     fire_tick_update(*fire_ticks, tick, mob_fire_immune(m.etype));
@@ -12021,7 +11965,7 @@ fn commit_live_mob_dimension(
             {
                 continue;
             }
-            mp = m.pos.lock().unwrap_or_else(|e| e.into_inner());
+            mp = m.pos.lock_unpoison();
         }
 
         let position = (mp.0, mp.1, mp.2);
@@ -12031,8 +11975,7 @@ fn commit_live_mob_dimension(
         // hurt keeps any of these families hostile regardless of daylight.
         let provoked = m
             .hurt_at
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .elapsed()
             < Duration::from_secs(10);
         // The pure targeting scan (nearest/attackable player pick, spider and
@@ -12088,7 +12031,7 @@ fn commit_live_mob_dimension(
                 "piglin", "shulker", "slime", "warden", "witch", "wither", "wolf",
             ],
         ) {
-            let hp = *m.hp.lock().unwrap_or_else(|e| e.into_inner());
+            let hp = *m.hp.lock_unpoison();
             let effects = live_mob_behavior_step(
                 m,
                 reg,
@@ -12111,7 +12054,7 @@ fn commit_live_mob_dimension(
                         MobTargetSnapshot {
                             eid: seen.entity_id,
                             pos: [target.pos.0, target.pos.1, target.pos.2],
-                            hp: *target.client.hp.lock().unwrap_or_else(|e| e.into_inner()),
+                            hp: *target.client.hp.lock_unpoison(),
                             visible: seen.line_of_sight,
                         }
                     }),
@@ -12202,7 +12145,7 @@ fn commit_live_mob_dimension(
             }
         }
         let in_love = {
-            let mut love = m.love.lock().unwrap_or_else(|e| e.into_inner());
+            let mut love = m.love.lock_unpoison();
             *love = (*love - 1).max(0);
             *love > 0
         };
@@ -12218,12 +12161,12 @@ fn commit_live_mob_dimension(
                     return None;
                 }
                 let mate = &mobs_snap[entity.idx];
-                if *mate.love.lock().unwrap_or_else(|e| e.into_inner()) <= 0
-                    || *mate.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0
+                if *mate.love.lock_unpoison() <= 0
+                    || *mate.hp.lock_unpoison() <= 0.0
                 {
                     return None;
                 }
-                let (x, y, z, ..) = *mate.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let (x, y, z, ..) = *mate.pos.lock_unpoison();
                 let mut p = AiEntityPerception::new(mate.eid, (x, y, z));
                 p.in_love = true;
                 p.compatible = true;
@@ -12245,7 +12188,7 @@ fn commit_live_mob_dimension(
         if is_no_ai {
             if etype_is(m.etype, "creeper") && is_creeper_ignited(m.eid) {
                 sync_creeper_swell(m.eid, true);
-                let mut fuse = m.fuse.lock().unwrap_or_else(|e| e.into_inner());
+                let mut fuse = m.fuse.lock_unpoison();
                 *fuse += 1;
                 if *fuse >= creeper_fuse_limit_ticks(m.eid) {
                     drop(fuse);
@@ -12279,8 +12222,7 @@ fn commit_live_mob_dimension(
             on_ground,
             recently_hurt: m
                 .hurt_at
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .elapsed()
                 < Duration::from_secs(2),
             in_love,
@@ -12317,15 +12259,14 @@ fn commit_live_mob_dimension(
                 }
                 let other = &mobs_snap[entity.idx];
                 if other.eid == m.eid
-                    || *other.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0
+                    || *other.hp.lock_unpoison() <= 0.0
                 {
                     continue;
                 }
-                let (ox, oy, oz, ..) = *other.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let (ox, oy, oz, ..) = *other.pos.lock_unpoison();
                 let scared = etype_is(other.etype, "armadillo")
                     && live_mob_states()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .lock_unpoison()
                         .get(&other.eid)
                         .is_some_and(|st| {
                             matches!(
@@ -12378,7 +12319,7 @@ fn commit_live_mob_dimension(
             // `Creeper.DATA_SWELL_DIR`: 1 while the swell goal has a valid
             // target (or the creeper is lit), -1 otherwise.
             sync_creeper_swell(m.eid, swell);
-            let mut fuse = m.fuse.lock().unwrap_or_else(|e| e.into_inner());
+            let mut fuse = m.fuse.lock_unpoison();
             *fuse = if swell { *fuse + 1 } else { (*fuse - 1).max(0) };
             if *fuse >= creeper_fuse_limit_ticks(m.eid) {
                 drop(fuse);
@@ -12397,7 +12338,7 @@ fn commit_live_mob_dimension(
             }
         }
         let sitting = etype_any(m.etype, &["cat", "wolf"])
-            && live_mob_states().lock().unwrap_or_else(|e| e.into_inner()).get(&m.eid).is_some_and(|state| {
+            && live_mob_states().lock_unpoison().get(&m.eid).is_some_and(|state| {
                 matches!(&state.behavior, Some(MobBehaviorState::Cat(pet) | MobBehaviorState::Wolf(pet)) if pet.sitting)
             });
         // The fox pounce's prey: whichever entity this tick's attack target is.
@@ -12406,7 +12347,7 @@ fn commit_live_mob_dimension(
                 return Some(player.pos);
             }
             by_eid.get(&target_eid).map(|&idx| {
-                let (x, y, z, ..) = *mobs_snap[idx].pos.lock().unwrap_or_else(|e| e.into_inner());
+                let (x, y, z, ..) = *mobs_snap[idx].pos.lock_unpoison();
                 (x, y, z)
             })
         });
@@ -12438,7 +12379,7 @@ fn commit_live_mob_dimension(
             }
         } else if let Some(victim_eid) = result.attack_target {
             let victim = by_eid.get(&victim_eid).map(|&idx| &mobs_snap[idx]).filter(|other| {
-                other.dim == dim && *other.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0
+                other.dim == dim && *other.hp.lock_unpoison() > 0.0
             });
             if let Some(victim) = victim {
                 let dmg = with_entity_key(m.eid, |key| {
@@ -12467,11 +12408,11 @@ fn commit_live_mob_dimension(
                 if other.eid == m.eid
                     || other.dim != dim
                     || !etype_is(other.etype, "villager")
-                    || *other.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0
+                    || *other.hp.lock_unpoison() <= 0.0
                 {
                     continue;
                 }
-                let (ox, oy, oz, ..) = *other.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let (ox, oy, oz, ..) = *other.pos.lock_unpoison();
                 let dsq = (ox - pos[0]).powi(2) + (oy - pos[1]).powi(2) + (oz - pos[2]).powi(2);
                 if dsq <= 256.0 && nearest_v.is_none_or(|(_, _, best)| dsq < best) {
                     nearest_v = Some((other, [ox, oy, oz], dsq));
@@ -12494,7 +12435,7 @@ fn commit_live_mob_dimension(
                                 None,
                                 MobDeathMode::Env { in_lava: false },
                             );
-                            if *victim.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0 {
+                            if *victim.hp.lock_unpoison() <= 0.0 {
                                 try_zombify_killed_villager(victim.eid, dim, (ox, oy, oz));
                             }
                         }
@@ -12506,7 +12447,7 @@ fn commit_live_mob_dimension(
                     let (fbx, fby, fbz) = (nx.floor() as i32, pos[1].floor() as i32, nz.floor() as i32);
                     if mob_passable(block_at_cached_dim(dim, fbx, fby, fbz)) && mob_passable(block_at_cached_dim(dim, fbx, fby + 1, fbz)) {
                         let yaw = (-(ox - pos[0])).atan2(oz - pos[2]).to_degrees() as f32;
-                        let (ry, rp) = { let mut mp = m.pos.lock().unwrap_or_else(|e| e.into_inner()); mp.0 = nx; mp.2 = nz; mp.3 = yaw; (mp.3, mp.4) };
+                        let (ry, rp) = { let mut mp = m.pos.lock_unpoison(); mp.0 = nx; mp.2 = nz; mp.3 = yaw; (mp.3, mp.4) };
                         let mut tp = Vec::with_capacity(32);
                         write_varint(&mut tp, i64::from(m.eid));
                         tp.extend_from_slice(&nx.to_be_bytes()); tp.extend_from_slice(&pos[1].to_be_bytes()); tp.extend_from_slice(&nz.to_be_bytes());
@@ -12696,8 +12637,7 @@ mod finalize_spawn_and_breeding_tests {
         live_mob_ages()
             .remove(&mob.eid);
         live_mob_states()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&mob.eid);
     }
 
@@ -13195,8 +13135,8 @@ mod finalize_spawn_and_breeding_tests {
 /// [`note_bred_parent_cooldown`] (egg layers and the mule cross, whose newborn
 /// the edge detector cannot match to a parent's etype).
 fn finish_live_mob_breed(mob: &Mob, mate: &Mob, dim: DimId, x: f64, y: f64, z: f64) {
-    *mob.love.lock().unwrap_or_else(|e| e.into_inner()) = 0;
-    *mate.love.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+    *mob.love.lock_unpoison() = 0;
+    *mate.love.lock_unpoison() = 0;
     for parent in [mob, mate] {
         broadcast_seen(parent.eid, move |_| {
             (0x1f, entity_event_pkt(parent.eid, 18))
@@ -13311,8 +13251,8 @@ fn live_mob_breed(mob: &Mob, mate: &Mob, dim: DimId, a: (f64, f64, f64), b: (f64
     // has no `broadcastEntityEvent(18)` on this path, so no hearts.
     if short == "turtle" {
         note_turtle_bred(mob.eid);
-        *mob.love.lock().unwrap_or_else(|e| e.into_inner()) = 0;
-        *mate.love.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        *mob.love.lock_unpoison() = 0;
+        *mate.love.lock_unpoison() = 0;
         if GR_MOB_LOOT.load(Ordering::Relaxed) != 0 {
             xp_spawn_dim(dim, x, y, z, (1 + world_rng::next_u64() % 7) as i16);
         }
@@ -13470,7 +13410,7 @@ fn live_mob_breed(mob: &Mob, mate: &Mob, dim: DimId, a: (f64, f64, f64), b: (f64
                 rolls.panda_genes = Some(genes);
             });
             if panda_gene_resolve(genes.0, genes.1) == 5 {
-                *baby.hp.lock().unwrap_or_else(|e| e.into_inner()) = 10.0;
+                *baby.hp.lock_unpoison() = 10.0;
             }
         }
         // `Rabbit.getBreedOffspring` (`cfy.b`): `getRandomRabbitType` at the
@@ -13615,7 +13555,7 @@ type CoordSet<K> = megu_core::coords::CoordSet<K>;
 fn timed_region() -> TimedGuard<std::sync::MutexGuard<'static, Region>> {
     let prof = lockprof::enabled();
     let t = prof.then(std::time::Instant::now);
-    let guard = region().lock().unwrap_or_else(|e| e.into_inner());
+    let guard = region().lock_unpoison();
     TimedGuard {
         guard,
         waited: t.map(|t| t.elapsed().as_nanos() as u64),
@@ -13771,8 +13711,7 @@ fn frame_set_field(frame: &mut generated_content::Frame, key: &str, tag: crate::
 }
 fn generated_spawner_chunk_entities(dim: DimId, cx: i32, cz: i32) -> Vec<ChunkBlockEntity> {
     generated_content()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .spawners
         .iter()
         .filter_map(|(&(spawner_dim, pos), tag)| {
@@ -13834,11 +13773,11 @@ fn materialize_generated_end_crystals() {
 /// in the End — the dedupe both the generation drain and the fight
 /// controller's materialize events need.
 fn end_crystal_near(x: f64, y: f64, z: f64) -> bool {
-    mobs().lock().unwrap_or_else(|e| e.into_inner()).iter().any(|mob| {
+    mobs().lock_unpoison().iter().any(|mob| {
         if mob.dim != DimId::End || !etype_is(mob.etype, "end_crystal") {
             return false;
         }
-        let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let (mx, my, mz, ..) = *mob.pos.lock_unpoison();
         (mx - x).abs() <= 1.0 && (my - y).abs() <= 1.0 && (mz - z).abs() <= 1.0
     })
 }
@@ -13898,7 +13837,7 @@ fn end_dragon_fight_events(
                 if !allow_dragon_spawn {
                     continue;
                 }
-                let dragon_alive = mobs().lock().unwrap_or_else(|e| e.into_inner()).iter()
+                let dragon_alive = mobs().lock_unpoison().iter()
                     .any(|mob| mob.dim == DimId::End && etype_is(mob.etype, "ender_dragon"));
                 if !dragon_alive {
                     insert_live_mob(
@@ -13954,7 +13893,7 @@ fn end_dragon_fight_events(
 /// dragon itself round-trip through the entity records; the slot carries what
 /// entities cannot — the kill history, the portal state and the crystal count.
 fn end_dragon_fight_mirror_save(fight: &LiveDragonFight) {
-    let mobs = mobs().lock().unwrap_or_else(|e| e.into_inner());
+    let mobs = mobs().lock_unpoison();
     let dragon = mobs.iter().find(|mob| mob.dim == DimId::End && etype_is(mob.etype, "ender_dragon"));
     let crystals = mobs.iter().filter(|mob| mob.dim == DimId::End && etype_is(mob.etype, "end_crystal")).count();
     let portal_y = live_dragon_portal_y(DimId::End);
@@ -13974,10 +13913,10 @@ fn end_dragon_fight_mirror_save(fight: &LiveDragonFight) {
 fn end_dragon_fight_tick() {
     let portal_y = live_dragon_portal_y(DimId::End);
     {
-        let mut slot = end_dragon_fight().lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = end_dragon_fight().lock_unpoison();
         if slot.is_none() {
             let end_live = {
-                let mobs = mobs().lock().unwrap_or_else(|e| e.into_inner());
+                let mobs = mobs().lock_unpoison();
                 let entity_present = mobs
                     .iter()
                     .any(|mob| mob.dim == DimId::End && etype_any(mob.etype, &["end_crystal", "ender_dragon"]));
@@ -13985,11 +13924,10 @@ fn end_dragon_fight_tick() {
                 entity_present
                     || end_dragon_fight_save().is_some()
                     || clients()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .lock_unpoison()
                         .iter()
                         .any(|client| {
-                            *client.dim.lock().unwrap_or_else(|e| e.into_inner()) == DimId::End
+                            *client.dim.lock_unpoison() == DimId::End
                         })
             };
             if !end_live {
@@ -13999,11 +13937,11 @@ fn end_dragon_fight_tick() {
         }
         let fight = slot.as_mut().expect("fight initialized above");
         let dragon_pos = {
-            let mobs = mobs().lock().unwrap_or_else(|e| e.into_inner());
+            let mobs = mobs().lock_unpoison();
             mobs.iter()
                 .find(|mob| mob.dim == DimId::End && etype_is(mob.etype, "ender_dragon"))
                 .map(|mob| {
-                    let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                    let (x, y, z, ..) = *mob.pos.lock_unpoison();
                     [x, y, z]
                 })
         };
@@ -14015,11 +13953,11 @@ fn end_dragon_fight_tick() {
             // a respawn ritual in progress, whoever placed them.
             let rim = dragon_respawn_crystal_positions(portal_y);
             let placed: Vec<[i32; 3]> = {
-                let mobs = mobs().lock().unwrap_or_else(|e| e.into_inner());
+                let mobs = mobs().lock_unpoison();
                 mobs.iter()
                     .filter(|mob| mob.dim == DimId::End && etype_is(mob.etype, "end_crystal"))
                     .filter_map(|mob| {
-                        let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                        let (x, y, z, ..) = *mob.pos.lock_unpoison();
                         let block = [x.floor() as i32, y.floor() as i32, z.floor() as i32];
                         rim.contains(&block).then_some(block)
                     })
@@ -14039,7 +13977,7 @@ fn end_dragon_fight_tick() {
 /// `remove_live_mob` hook: a dying End crystal leaves the fight's healing
 /// linkage and, while the ritual is restoring pillars, the rim set.
 fn end_dragon_fight_crystal_destroyed(x: f64, y: f64, z: f64) {
-    let mut slot = end_dragon_fight().lock().unwrap_or_else(|e| e.into_inner());
+    let mut slot = end_dragon_fight().lock_unpoison();
     if let Some(fight) = slot.as_mut() {
         fight.controller.on_end_crystal_destroyed([
             x.floor() as i32,
@@ -14053,7 +13991,7 @@ fn end_dragon_fight_crystal_destroyed(x: f64, y: f64, z: f64) {
 /// controller consumes one kill (its private count drives the respawned
 /// fight's behavior) and the mirror follows.
 fn end_dragon_fight_note_kill() {
-    let mut slot = end_dragon_fight().lock().unwrap_or_else(|e| e.into_inner());
+    let mut slot = end_dragon_fight().lock_unpoison();
     if let Some(fight) = slot.as_mut() {
         fight.controller.on_dragon_killed();
         fight.kills = fight.kills.saturating_add(1);
@@ -14140,7 +14078,7 @@ fn apply_template_entity_nbt(
     summon_apply_mob_nbt(mob, &crate::nbt::Tag::Compound(fields));
     // `Entity.moveTo` after the load: the placement's position and transformed yaw, and
     // the pitch the compound loaded.
-    let mut state = mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = mob.pos.lock_unpoison();
     let pitch = state.4;
     *state = (pos[0], pos[1], pos[2], yaw, pitch);
     true
@@ -14164,8 +14102,7 @@ fn materialize_generation_payloads_for_dim(
                 // on placed chests/barrels/pots/dispensers/hoppers until first non-spectator
                 // open, automation access, or destruction.
                 unified_block_entities()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .set_pending_loot((dim, pos.0, pos.1, pos.2), kind, loot_table, loot_seed);
             }
             crate::generation_payload::GenerationPayload::Container { .. }
@@ -14194,7 +14131,7 @@ fn materialize_generation_payloads_for_dim(
                 };
                 match kind {
                     ContainerKind::Chest | ContainerKind::BlockContainer(_) => {
-                        let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+                        let mut store = unified_block_entities().lock_unpoison();
                         let entry = store.container_items_or_insert((dim, pos.0, pos.1, pos.2));
                         for (slot, stack) in container_slots {
                             entry.insert(slot, stack);
@@ -14202,8 +14139,7 @@ fn materialize_generation_payloads_for_dim(
                     }
                     ContainerKind::Furnace => {
                         unified_block_entities()
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
+                            .lock_unpoison()
                             .with_furnace_mut((dim, pos.0, pos.1, pos.2), |furnace| {
                                 for (slot, stack) in container_slots {
                                     match slot {
@@ -14232,8 +14168,7 @@ fn materialize_generation_payloads_for_dim(
                 );
                 if actual == state {
                     generated_content()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .lock_unpoison()
                         .spawners
                         .entry((dim, pos))
                         .or_insert_with(|| generated_content::spawner_nbt(pos));
@@ -14250,8 +14185,7 @@ fn materialize_generation_payloads_for_dim(
                 );
                 if actual == state {
                     generated_content()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .lock_unpoison()
                         .spawners
                         .entry((dim, pos))
                         .or_insert_with(|| generated_content::spawner_nbt_for(pos, &entity_id));
@@ -14288,8 +14222,7 @@ fn materialize_generation_payloads_for_dim(
                 uuid[8] = (uuid[8] & 63) | 128;
                 let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
                 generated_content()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .carts
                     .push(generated_content::Cart::new_in_dim(eid, uuid, pos, loot_seed, dim));
             }
@@ -14299,8 +14232,7 @@ fn materialize_generation_payloads_for_dim(
                 // store, so its UUID, facing and framed stack survive a save like a
                 // generated cart's loot does.
                 let mut gen = generated_content()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                    .lock_unpoison();
                 if gen.frames.len() >= FRAME_CAP {
                     continue;
                 }
@@ -14322,8 +14254,7 @@ fn materialize_generation_payloads_for_dim(
             crate::generation_payload::GenerationPayload::Sign(lines) => {
                 let hanging = is_hanging_sign_block_state(block_at_dim(dim, pos.0, pos.1, pos.2));
                 unified_block_entities()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .with_sign_mut((dim, pos.0, pos.1, pos.2), hanging, |sign| {
                         sign.front_lines = lines;
                     });
@@ -14388,8 +14319,7 @@ fn unpack_cart_loot_if_needed(uuid: [u8; 16]) {
     with_save_guard(|| {
         let taken = {
             let mut gen = generated_content()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             let Some(cart) = gen.carts.iter_mut().find(|c| c.uuid().ok() == Some(uuid)) else {
                 return;
             };
@@ -14406,8 +14336,7 @@ fn unpack_cart_loot_if_needed(uuid: [u8; 16]) {
             if table == "minecraft:chests/abandoned_mineshaft" {
                 let slots = roll_cart_loot(seed);
                 entity_containers()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .entry(EntityContainerKey::Cart(uuid))
                     .or_insert(slots);
             }
@@ -14417,8 +14346,7 @@ fn unpack_cart_loot_if_needed(uuid: [u8; 16]) {
 fn break_generated_cart(target_eid: i32, drop_loot: bool) -> bool {
     let broken = with_save_guard(|| {
         let mut gen = generated_content()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         let idx = gen.carts.iter().position(|c| c.eid == target_eid)?;
         let mut cart = gen.carts.remove(idx);
         let pos = cart.pos().unwrap_or([0.0, 0.0, 0.0]);
@@ -14428,8 +14356,7 @@ fn break_generated_cart(target_eid: i32, drop_loot: bool) -> bool {
         let mut spilled = Vec::new();
         if let Some(uuid) = uuid {
             if let Some(slots) = entity_containers()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .remove(&EntityContainerKey::Cart(uuid))
             {
                 spilled.extend(
@@ -14460,7 +14387,7 @@ fn break_generated_cart(target_eid: i32, drop_loot: bool) -> bool {
         return false;
     };
     if drop_loot && gr_do_entity_drops() {
-        let mut ds = drops().lock().unwrap_or_else(|e| e.into_inner());
+        let mut ds = drops().lock_unpoison();
         if let Some(cart_item) = name_to_item("chest_minecart") {
             ds.push(
                 Drop {
@@ -14500,7 +14427,7 @@ fn break_generated_cart(target_eid: i32, drop_loot: bool) -> bool {
         let key = ContainerKey::Cart(uuid);
         for c in client_snapshot() {
             let close = {
-                let mut open = c.open_chest.lock().unwrap_or_else(|e| e.into_inner());
+                let mut open = c.open_chest.lock_unpoison();
                 if open.is_some_and(|(a, b)| a == key || b == Some(key)) {
                     *open = None;
                     true
@@ -14509,7 +14436,7 @@ fn break_generated_cart(target_eid: i32, drop_loot: bool) -> bool {
                 }
             };
             if close {
-                *c.chest_sync.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *c.chest_sync.lock_unpoison() = None;
                 if let Ok(mut w) = c.sock.lock() {
                     let _ = send_packet(&mut w, 0x12, vec![1u8]);
                 }
@@ -14621,7 +14548,7 @@ fn hopper_cart_disabled_by_rail(dim: DimId, pos: [f64; 3]) -> bool {
 fn hopper_cart_insert(uuid: [u8; 16], item: i64, cnt: u8, comps: &Comps) -> u8 {
     let smax = item_stack_max(item, comps) as u8;
     let mut remaining = cnt;
-    let mut all = entity_containers().lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = entity_containers().lock_unpoison();
     let own = all.entry(EntityContainerKey::Cart(uuid)).or_default();
     let mut moved = 0u8;
     while remaining > 0 {
@@ -14661,8 +14588,8 @@ fn hopper_minecart_suck(dim: DimId, uuid: [u8; 16], pos: [f64; 3]) -> bool {
     if let Some(src_slots) = hopper_container_slots(dim, above) {
         unpack_block_loot_if_needed((dim, above.0, above.1, above.2));
         // Canonical lock order: `unified_block_entities()` before `entity_containers()`.
-        let mut blocks = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
-        let mut entities = entity_containers().lock().unwrap_or_else(|e| e.into_inner());
+        let mut blocks = unified_block_entities().lock_unpoison();
+        let mut entities = entity_containers().lock_unpoison();
         let src_key = (dim, above.0, above.1, above.2);
         let cart_key = EntityContainerKey::Cart(uuid);
         let picked = blocks.container_items(src_key).and_then(|src| {
@@ -14717,8 +14644,8 @@ fn hopper_minecart_suck(dim: DimId, uuid: [u8; 16], pos: [f64; 3]) -> bool {
     let near_min = [pos[0] - 0.74, pos[1], pos[2] - 0.74];
     let near_max = [pos[0] + 0.74, pos[1] + 0.7, pos[2] + 0.74];
     let candidates: Vec<(i32, i64, u8, Comps)> = {
-        let dl = drops().lock().unwrap_or_else(|e| e.into_inner());
-        let dims = drop_dims().lock().unwrap_or_else(|e| e.into_inner());
+        let dl = drops().lock_unpoison();
+        let dims = drop_dims().lock_unpoison();
         dl.iter()
             .filter(|d| {
                 if drop_dim_in(&dims, d.eid) != dim {
@@ -14740,20 +14667,17 @@ fn hopper_minecart_suck(dim: DimId, uuid: [u8; 16], pos: [f64; 3]) -> bool {
         let remaining = cnt - moved;
         if remaining == 0 {
             drops()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .retain(|d| d.eid != deid);
             drop_dims()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .remove(&deid);
             let mut packet = Vec::new();
             write_varint(&mut packet, 1);
             write_varint(&mut packet, deid as i64);
             broadcast_seen(deid, |_c| (0x42, packet.clone()));
         } else if let Some(drop) = drops()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter_mut()
             .find(|d| d.eid == deid)
         {
@@ -14768,8 +14692,7 @@ fn cart_tick() {
     let carts_snap: Vec<([u8; 16], i32, crate::minecart::State, bool, DimId)> = {
         let region = region_guard();
         let gen = generated_content()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         gen.carts
             .iter()
             .filter_map(|c| {
@@ -14792,7 +14715,7 @@ fn cart_tick() {
         return;
     }
     let signals: HashMap<[u8; 16], i32> = {
-        let ch = entity_containers().lock().unwrap_or_else(|e| e.into_inner());
+        let ch = entity_containers().lock_unpoison();
         carts_snap
             .iter()
             .filter(|(_, _, _, loot_pending, _)| !*loot_pending)
@@ -14815,7 +14738,7 @@ fn cart_tick() {
         let mut world_view = CartRuntimeWorld { dim: cart_dim };
         state.tick(&mut world_view, loot_pending, signal);
         let is_hopper_cart = {
-            let gen = generated_content().lock().unwrap_or_else(|e| e.into_inner());
+            let gen = generated_content().lock_unpoison();
             gen.carts.iter().any(|cart| {
                 cart.uuid().ok() == Some(uuid)
                     && cart
@@ -14840,8 +14763,7 @@ fn cart_tick() {
     }
     let applied = with_save_guard(|| {
         let mut gen = generated_content()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         let mut out = Vec::with_capacity(updates.len());
         for (uuid, eid, state, send_pos, send_vel) in updates {
             if let Some(cart) = gen.carts.iter_mut().find(|c| c.uuid().ok() == Some(uuid)) {
@@ -14926,7 +14848,7 @@ fn spawn_aabb(spec: &EntitySpec, pos: [f64; 3]) -> ([f64; 3], [f64; 3]) {
 /// A type id with no row cannot be in `mobs()` — both insert paths resolve the
 /// spec first — so the degenerate box is unreachable; it overlaps nothing.
 fn mob_bounds(mob: &Arc<Mob>) -> ([f64; 3], [f64; 3]) {
-    let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let (mx, my, mz, ..) = *mob.pos.lock_unpoison();
     let (half, height) = match entity_spec_by_id(mob.etype) {
         Some(spec) => (f64::from(spec.width) / 2.0, f64::from(spec.height)),
         None => (0.0, 0.0),
@@ -15010,7 +14932,7 @@ fn monster_light_rules(dim: DimId) -> Option<MonsterLightRules> {
     static CACHE: OnceLock<Mutex<HashMap<u32, Option<MonsterLightRules>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let cached = {
-        let table = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let table = cache.lock_unpoison();
         table.get(&dim.raw()).copied()
     };
     if let Some(rules) = cached {
@@ -15044,7 +14966,7 @@ fn monster_light_rules(dim: DimId) -> Option<MonsterLightRules> {
             dim.dimension_id()
         );
     }
-    let mut table = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let mut table = cache.lock_unpoison();
     if table.len() < MAX_MONSTER_LIGHT_RULE_CACHE {
         table.insert(dim.raw(), resolved);
     }
@@ -15159,8 +15081,7 @@ fn warn_unported_spawn_rule(owner: &str, method: &str) {
     let fresh = {
         let mut warned = WARNED
             .get_or_init(|| Mutex::new(HashSet::new()))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         warned.len() < MAX_SPAWNER_RULE_WARNINGS
             && warned.insert((owner.to_owned(), method.to_owned()))
     };
@@ -15204,10 +15125,10 @@ impl SpawnerRuntimeWorld<'_> {
         let gen = self.gen_sources.get_or_insert_with(|| {
             let mut merged: GenSources = HashMap::new();
             for c in self.clients_snap {
-                if *c.dim.lock().unwrap_or_else(|e| e.into_inner()) != dim {
+                if *c.dim.lock_unpoison() != dim {
                     continue;
                 }
-                let g = c.gen_sources.lock().unwrap_or_else(|e| e.into_inner());
+                let g = c.gen_sources.lock_unpoison();
                 for (&k, v) in g.iter() {
                     merged.entry(k).or_insert_with(|| v.clone());
                 }
@@ -15392,13 +15313,12 @@ impl crate::spawner::World for SpawnerRuntimeWorld<'_> {
             (origin.2 + 1 + range) as f64,
         ];
         mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .filter(|m| {
                 m.dim == dim
                     && m.etype == etype
-                    && *m.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0
+                    && *m.hp.lock_unpoison() > 0.0
             })
             .filter(|m| aabb_overlaps(mob_bounds(m), (box_min, box_max)))
             .count()
@@ -15421,19 +15341,17 @@ impl crate::spawner::World for SpawnerRuntimeWorld<'_> {
             return false;
         }
         if mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .filter(|m| {
-                m.dim == dim && *m.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0
+                m.dim == dim && *m.hp.lock_unpoison() > 0.0
             })
             .any(|m| aabb_overlaps(bb, mob_bounds(m)))
         {
             return false;
         }
         !generated_content()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .carts
             .iter()
             .filter(|c| c.dim() == dim)
@@ -15479,9 +15397,9 @@ fn spawner_tick() {
     // guard is per dimension: an Overworld player never activates a Nether spawner.
     let mut players_by_dim: HashMap<DimId, Vec<SpawnerPlayer>> = HashMap::new();
     for c in clients_snap.iter().filter(|c| !c.is_spectator()) {
-        let dim = *c.dim.lock().unwrap_or_else(|e| e.into_inner());
-        let p = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
-        let gm = *c.gm.lock().unwrap_or_else(|e| e.into_inner());
+        let dim = *c.dim.lock_unpoison();
+        let p = *c.pos.lock_unpoison();
+        let gm = *c.gm.lock_unpoison();
         players_by_dim.entry(dim).or_default().push(SpawnerPlayer {
             pos: [p.0, p.1, p.2],
             creative: gm == 1,
@@ -15490,8 +15408,7 @@ fn spawner_tick() {
     let mut spawners_snap: Vec<(DimId, BlockPos, crate::nbt::Tag)> = {
         let region = region_guard();
         let gen = generated_content()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         gen.spawners
             .iter()
             .filter(|((spawner_dim, pos), tag)| {
@@ -15562,8 +15479,7 @@ fn spawner_tick() {
     }
     with_save_guard(|| {
         let mut gen = generated_content()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         for (dim, origin, tag) in spawners_snap {
             if let Some(slot) = gen.spawners.get_mut(&(dim, origin)) {
                 *slot = tag;
@@ -15875,8 +15791,7 @@ fn hidden_states() -> &'static HashSet<u32> {
     HIDDEN.get_or_init(|| {
         // Load the environment's extra ids now, so `is_hidden` knows whether to look.
         if !hidden_extra()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .is_empty()
         {
             HIDDEN_EXTRA_USED.store(true, Ordering::Relaxed);
@@ -16029,7 +15944,7 @@ fn register_hidden_tags_from_dir(root: &std::path::Path) -> usize {
         return 0;
     };
     let mut added = 0usize;
-    let mut extra = hidden_extra().lock().unwrap_or_else(|e| e.into_inner());
+    let mut extra = hidden_extra().lock_unpoison();
     for st in 0..reg.state_count() as u32 {
         let name = reg.name_of(st);
         if block_ids.contains(name) && extra.insert(st) {
@@ -16062,8 +15977,7 @@ fn is_hidden(st: u32) -> bool {
         && (hidden_states().contains(&st)
             || (HIDDEN_EXTRA_USED.load(Ordering::Relaxed)
                 && hidden_extra()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .contains(&st)))
 }
 
@@ -16085,8 +15999,7 @@ impl HiddenSet {
         HiddenSet {
             base: hidden_states(),
             extra: hidden_extra()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .clone(),
         }
     }
@@ -16328,16 +16241,14 @@ fn scheduled_tick_chunks_cached() -> (Arc<CoordSet<(i32, i32)>>, usize) {
     let generation = current_gen_seq();
     let worldgen_ready = worldgen::enabled();
     let mut forced: Vec<(i32, i32)> = forceloaded()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .iter()
         .copied()
         .collect();
     forced.sort_unstable();
     let forced_n = forced.len();
     let mut cache = scheduled_tick_chunk_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     {
         let region = region_guard();
         if let Some(entry) = cache.as_ref() {
@@ -16436,21 +16347,20 @@ fn refresh_hot() {
     // locks, so hot must never block on pos underneath itself.
     forced.extend(
         forceloaded()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .copied(),
     );
     forced.sort_unstable();
-    for c in clients().lock().unwrap_or_else(|e| e.into_inner()).iter() {
-        let p = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
+    for c in clients().lock_unpoison().iter() {
+        let p = *c.pos.lock_unpoison();
         centers.push((
             (p.0.floor() as i32).div_euclid(16),
             (p.2.floor() as i32).div_euclid(16),
         ));
     }
-    for a in actors().lock().unwrap_or_else(|e| e.into_inner()).values() {
-        let p = *a.pos.lock().unwrap_or_else(|e| e.into_inner());
+    for a in actors().lock_unpoison().values() {
+        let p = *a.pos.lock_unpoison();
         centers.push((
             (p.0.floor() as i32).div_euclid(16),
             (p.2.floor() as i32).div_euclid(16),
@@ -16474,7 +16384,7 @@ fn refresh_hot() {
     // crossing a chunk boundary or a forceload change can never collide into a
     // skipped rebuild.
     let idle = {
-        let r = region().lock().unwrap_or_else(|e| e.into_inner());
+        let r = region().lock_unpoison();
         r.sig.as_ref().is_some_and(|sig| {
             sig.warm_radius == warm_radius && sig.centers == centers && sig.forced == forced
         })
@@ -16517,7 +16427,7 @@ fn refresh_hot() {
             extend_chunk_square(&mut w, center, skirt);
         }
     }
-    let mut r = region().lock().unwrap_or_else(|e| e.into_inner());
+    let mut r = region().lock_unpoison();
     r.hot = h;
     let previous_warm = std::mem::replace(&mut r.warm, w);
     r.sig = Some(HotSig {
@@ -16544,8 +16454,7 @@ fn refresh_hot() {
 #[cfg(test)]
 fn is_warm(x: i32, z: i32) -> bool {
     region()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .is_warm(x, z)
 }
 
@@ -16655,8 +16564,7 @@ fn schedule_leaf_neighbors(x: i32, y: i32, z: i32, changed_state: u32) {
         let due = TICK_IDX.load(Ordering::Relaxed) as i64 + 1;
         let sub_order = BLOCK_TICK_ORDER.fetch_add(1, Ordering::Relaxed);
         block_ticks()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .schedule(scheduled_ticks::ScheduledTick {
                 pos: p,
                 block,
@@ -16780,7 +16688,7 @@ fn scheduled_block_tick_prelude() -> ScheduledBlockReadPrelude {
     // before the eligible set is derived: that set reads the region, and the
     // queue lock is never held across a region acquisition.
     {
-        let guard = block_ticks().lock().unwrap_or_else(|e| e.into_inner());
+        let guard = block_ticks().lock_unpoison();
         if !has_generated && !guard.has_any_due(now) {
             return ScheduledBlockReadPrelude {
                 epoch,
@@ -16791,8 +16699,7 @@ fn scheduled_block_tick_prelude() -> ScheduledBlockReadPrelude {
     }
     let eligible = scheduled_tick_chunks();
     let due = block_ticks()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .peek_due(now, 65_536, |chunk| eligible.contains(&chunk));
     if due.is_empty() && !has_generated {
         return ScheduledBlockReadPrelude {
@@ -16883,8 +16790,7 @@ fn scheduled_block_tick_inner(prelude: ScheduledBlockReadPrelude) {
     }
     __t = __prof.then(std::time::Instant::now);
     let due = block_ticks()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .collect(now, 65_536, |chunk| eligible.contains(&chunk));
     if let Some(t) = __t {
         tickprof::add("sched/collect", t.elapsed());
@@ -16937,7 +16843,7 @@ fn scheduled_block_tick_inner(prelude: ScheduledBlockReadPrelude) {
         // unprocessed entries at their original deadlines, then let the final
         // save snapshot the writes already committed here.
         if i % 64 == 0 && shutdown_requested() {
-            let mut pending = block_ticks().lock().unwrap_or_else(|e| e.into_inner());
+            let mut pending = block_ticks().lock_unpoison();
             for tick in &due[i..] {
                 pending.schedule(*tick);
             }
@@ -17156,16 +17062,14 @@ fn settle_prewarmed_leaf_ticks(dim: DimId, coords: &[(i32, i32)]) {
     let generated = worldgen::take_generated_leaf_ticks();
     if !generated.is_empty() {
         block_ticks()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .unpack_generated(generated, now);
     }
     const STRIDE: usize = 7;
     with_save_guard(|| {
         for pass in 0..=7_i64 {
             let due = block_ticks()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .collect(now + pass, 65_536, |chunk| eligible.contains(&chunk));
             if due.is_empty() {
                 if pass > 0 {
@@ -17237,10 +17141,10 @@ fn dim_fluid_owners() -> &'static Mutex<HashMap<DimId, GeneratedFluidOwner>> {
 /// per-dimension map for the rest. `f` runs under exactly one owner lock.
 fn with_fluid_owner<R>(dim: DimId, f: impl FnOnce(&mut GeneratedFluidOwner) -> R) -> R {
     if dim == DimId::Overworld {
-        let mut owner = generated_fluid_owner().lock().unwrap_or_else(|e| e.into_inner());
+        let mut owner = generated_fluid_owner().lock_unpoison();
         f(&mut owner)
     } else {
-        let mut owners = dim_fluid_owners().lock().unwrap_or_else(|e| e.into_inner());
+        let mut owners = dim_fluid_owners().lock_unpoison();
         debug_assert!(
             owners.len() < MAX_DIM_FLUID_OWNERS || owners.contains_key(&dim),
             "DimId keyspace outgrew MAX_DIM_FLUID_OWNERS"
@@ -17925,16 +17829,14 @@ fn lava_queue() -> &'static Mutex<tick_queue::TickQueue> {
 fn requeue_fluid(queue: &Mutex<tick_queue::TickQueue>, pos: (i32, i32, i32), period: u64) {
     let now = TICK_IDX.load(Ordering::Relaxed);
     let delay = match backoff()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&(DimId::Overworld, pos.0, pos.1, pos.2))
     {
         Some((due, _)) if *due > now => (*due - now).div_ceil(period) as usize,
         _ => 1,
     };
     queue
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .schedule(pos, delay);
 }
 fn requeue_lava(x: i32, y: i32, z: i32) {
@@ -17954,16 +17856,14 @@ fn water_queue() -> &'static Mutex<tick_queue::TickQueue> {
 fn requeue_water(x: i32, y: i32, z: i32) {
     let now = TICK_IDX.load(Ordering::Relaxed);
     let delay = match backoff()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&(DimId::Overworld, x, y, z))
     {
         Some((due, _)) if *due > now => (*due - now) as usize,
         _ => server_ticks(WATER_TICK_GT) as usize,
     };
     water_queue()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .schedule((x, y, z), delay);
 }
 /// any world mutation resets backoff for the cell and its 6 neighbors —
@@ -17980,15 +17880,14 @@ fn ticked_chunks() -> Vec<(i32, i32)> {
         r.hot.iter().copied().collect()
     };
     let mut forced: Vec<(i32, i32)> = forceloaded()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .iter()
         .copied()
         .collect();
     hot.sort_unstable();
     forced.sort_unstable();
     let cache = CACHE.get_or_init(|| Mutex::new((Vec::new(), Vec::new(), Vec::new())));
-    let mut cached = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cached = cache.lock_unpoison();
     if cached.0 != hot || cached.1 != forced {
         let mut chunks = hot.clone();
         chunks.extend(forced.iter().copied());
@@ -18105,9 +18004,9 @@ struct ElytraMotionSample {
 
 
 fn elytra_wall_collision_tick(client: &Arc<Client>, dim: DimId, x: f64, y: f64, z: f64) {
-    let fall_flying = *client.fall_fly.lock().unwrap_or_else(|e| e.into_inner());
-    let gm = *client.gm.lock().unwrap_or_else(|e| e.into_inner());
-    let alive = *client.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0;
+    let fall_flying = *client.fall_fly.lock_unpoison();
+    let gm = *client.gm.lock_unpoison();
+    let alive = *client.hp.lock_unpoison() > 0.0;
     let mut samples = elytra_motion_samples();
     let previous = samples.get(&client.eid).copied();
     let current_speed = previous
@@ -18156,7 +18055,7 @@ fn elytra_wall_collision_tick(client: &Arc<Client>, dim: DimId, x: f64, y: f64, 
                     .and_then(|p| p.effects.as_deref()),
             );
             broadcast_entity_sound(client.eid, hurt_sound, 7);
-            if *client.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0 {
+            if *client.hp.lock_unpoison() <= 0.0 {
                 drop_player_items_on_death(client);
                 player_death_broadcast(&client.name, "fly_into_wall");
             }
@@ -18529,13 +18428,12 @@ fn fox_mouth_set_equipment_packet(eid: i32, held: &Stack) -> Vec<u8> {
 
 fn broadcast_entity_spawn_to_dim(dim: DimId, eid: i32, packet: &[u8]) {
     for client in client_snapshot() {
-        if *client.dim.lock().unwrap_or_else(|e| e.into_inner()) != dim {
+        if *client.dim.lock_unpoison() != dim {
             continue;
         }
         client
             .seen
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(eid);
         if let Ok(mut socket) = client.sock.lock() {
             let _ = send_packet(&mut socket, 0x01, packet.to_vec());
@@ -18545,8 +18443,7 @@ fn broadcast_entity_spawn_to_dim(dim: DimId, eid: i32, packet: &[u8]) {
 
 fn snowball_hit_mob(dim: DimId, eid: i32, dx: f64, dz: f64) -> bool {
     let target = mobs()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .iter()
         .find(|mob| mob.eid == eid && mob.dim == dim)
         .cloned();
@@ -18557,7 +18454,7 @@ fn snowball_hit_mob(dim: DimId, eid: i32, dx: f64, dz: f64) -> bool {
         let length = (dx * dx + dz * dz).sqrt().max(0.01);
         let (kx, kz) = (dx / length * 0.5, dz / length * 0.5);
         let (x, y, z, yaw, pitch) = {
-            let mut pos = target.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pos = target.pos.lock_unpoison();
             pos.0 += kx;
             pos.2 += kz;
             *pos
@@ -18576,8 +18473,8 @@ fn snowball_hit_mob(dim: DimId, eid: i32, dx: f64, dz: f64) -> bool {
             MobDeathMode::Env { in_lava: false },
         );
     } else {
-        *target.hurt_at.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
-        *target.last_hurt_tick.lock().unwrap_or_else(|e| e.into_inner()) =
+        *target.hurt_at.lock_unpoison() = Instant::now();
+        *target.last_hurt_tick.lock_unpoison() =
             Some(TICK_IDX.load(Ordering::Relaxed));
         broadcast_seen(eid, |_| (0x24, hurt_anim(eid)));
         if let Some(body) = damage_event_packet(eid, &DamageSource::new("thrown")) {
@@ -18606,7 +18503,7 @@ fn fox_mouth_equipment_tick() {
         .collect();
     let last = LAST_MOUTHS.get_or_init(|| Mutex::new(HashMap::new()));
     let changed: Vec<(i32, Stack)> = {
-        let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+        let mut last = last.lock_unpoison();
         let changed = mouths
             .iter()
             .filter(|(eid, stack)| last.get(eid) != Some(*stack))
@@ -19316,17 +19213,16 @@ fn sched_invalidate(x: i32, y: i32, z: i32) {
         (x, y, z - 1),
     ];
     {
-        let mut b = backoff().lock().unwrap_or_else(|e| e.into_inner());
+        let mut b = backoff().lock_unpoison();
         for c in cells {
             b.remove(&(DimId::Overworld, c.0, c.1, c.2));
         }
     }
     if !water_queue()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .is_empty()
     {
-        let mut q = water_queue().lock().unwrap_or_else(|e| e.into_inner());
+        let mut q = water_queue().lock_unpoison();
         // Only promote neighbors (`cells[1..]`), not `(x, y, z)` itself, so a
         // freshly scheduled water cell keeps its Vanilla 5-GT `WATER_TICK_GT`
         // delay instead of immediately collapsing to 1 tick on placement.
@@ -19335,21 +19231,19 @@ fn sched_invalidate(x: i32, y: i32, z: i32) {
         }
     }
     if !lava_queue()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .is_empty()
     {
-        let mut q = lava_queue().lock().unwrap_or_else(|e| e.into_inner());
+        let mut q = lava_queue().lock_unpoison();
         for c in cells {
             q.promote(c);
         }
     }
     if !hopper_queue()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .is_empty()
     {
-        let mut q = hopper_queue().lock().unwrap_or_else(|e| e.into_inner());
+        let mut q = hopper_queue().lock_unpoison();
         for c in cells {
             q.promote(c);
         }
@@ -19401,8 +19295,7 @@ impl PluginApi {
     pub fn mark_hidden(&mut self, st: u32) -> Result<(), &'static str> {
         self.spend()?;
         hidden_extra()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(st);
         HIDDEN_EXTRA_USED.store(true, Ordering::Relaxed);
         Ok(())
@@ -19416,7 +19309,7 @@ impl PluginApi {
         warm_ok: bool,
     ) -> Result<(), &'static str> {
         self.spend()?;
-        let mut cells = plugin_cells().lock().unwrap_or_else(|e| e.into_inner());
+        let mut cells = plugin_cells().lock_unpoison();
         if cells.values().flatten().filter(|c| c.pi == self.pi).count() >= PLUGIN_MAX_CELLS {
             return Err("cell cap");
         }
@@ -19487,7 +19380,7 @@ fn plugins() -> &'static Mutex<Vec<Box<dyn Plugin>>> {
 /// store's bucket key is the cell's dimension, so the removal names the same
 /// `(dim, chunk)` the registration used.
 fn plugin_sched_remove_dim(dim: DimId, x: i32, y: i32, z: i32) {
-    let mut cells = plugin_cells().lock().unwrap_or_else(|e| e.into_inner());
+    let mut cells = plugin_cells().lock_unpoison();
     let ck = (dim, x >> 4, z >> 4);
     if let Some(b) = cells.get_mut(&ck) {
         b.retain(|c| !(c.x == x && c.y == y && c.z == z));
@@ -19500,12 +19393,12 @@ fn plugin_sched_remove_dim(dim: DimId, x: i32, y: i32, z: i32) {
 // every set_block wakes plugin cells within Chebyshev-1 (vanilla
 // neighbor-update reach) — invalidation is NOT depth-gated.
 fn plugin_invalidate_dim(dim: DimId, x: i32, y: i32, z: i32) {
-    let cells = plugin_cells().lock().unwrap_or_else(|e| e.into_inner());
+    let cells = plugin_cells().lock_unpoison();
     if cells.is_empty() {
         return;
     }
     // a cell within Chebyshev-1 lives in one of the 3x3 surrounding chunks
-    let mut b = plugin_backoff().lock().unwrap_or_else(|e| e.into_inner());
+    let mut b = plugin_backoff().lock_unpoison();
     for cx in (x >> 4) - 1..=(x >> 4) + 1 {
         for cz in (z >> 4) - 1..=(z >> 4) + 1 {
             if let Some(bucket) = cells.get(&(dim, cx, cz)) {
@@ -19520,7 +19413,7 @@ fn plugin_invalidate_dim(dim: DimId, x: i32, y: i32, z: i32) {
 }
 
 fn plugin_tick() {
-    let nplug = { plugins().lock().unwrap_or_else(|e| e.into_inner()).len() };
+    let nplug = { plugins().lock_unpoison().len() };
     if nplug == 0 {
         return;
     }
@@ -19530,8 +19423,7 @@ fn plugin_tick() {
     // carries the key's dimension into the backoff key and the plugin's API
     // rather than flattening the buckets into one anonymous list.
     let cells: Vec<(DimId, PluginCell)> = plugin_cells()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .iter()
         .flat_map(|(&(dim, _, _), bucket)| bucket.iter().map(move |c| (dim, c.clone())))
         .collect();
@@ -19543,8 +19435,7 @@ fn plugin_tick() {
     for (dim, c) in cells {
         let ck = (dim, c.pi, c.x, c.y, c.z, c.key);
         let due = plugin_backoff()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(&ck)
             .map(|(t, _)| *t <= now)
             .unwrap_or(true);
@@ -19560,13 +19451,13 @@ fn plugin_tick() {
             dim,
         };
         let res = {
-            let mut pl = plugins().lock().unwrap_or_else(|e| e.into_inner());
+            let mut pl = plugins().lock_unpoison();
             match pl.get_mut(c.pi) {
                 Some(p) => p.tick_cell(&mut api, c.x, c.y, c.z, c.key),
                 None => continue,
             }
         };
-        let mut b = plugin_backoff().lock().unwrap_or_else(|e| e.into_inner());
+        let mut b = plugin_backoff().lock_unpoison();
         if res == WorkResult::Work {
             b.remove(&ck);
         } else {
@@ -19632,8 +19523,7 @@ fn visible_block_update_state(dim: DimId, x: i32, y: i32, z: i32, st: u32) -> u3
 fn note_block_update_dim(dim: DimId, x: i32, y: i32, z: i32, st: u32) {
     let out = visible_block_update_state(dim, x, y, z, st);
     pending_blocks()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .entry((dim, x.div_euclid(16), y.div_euclid(16), z.div_euclid(16)))
         .or_default()
         .insert((((x & 15) << 8) | ((z & 15) << 4) | (y & 15)) as u16, out);
@@ -19641,15 +19531,14 @@ fn note_block_update_dim(dim: DimId, x: i32, y: i32, z: i32, st: u32) {
 fn apply_queued_block_updates() {
     // The tick and connection threads can both flush. Publish batches in order.
     static FLUSH: Mutex<()> = Mutex::new(());
-    let _flush = FLUSH.lock().unwrap_or_else(|e| e.into_inner());
+    let _flush = FLUSH.lock_unpoison();
     // `handleUseItemOn` resends `ClientboundBlockUpdatePacket` for the clicked
     // cell and `clicked + face` to the acting client at the end of every
     // use_on; they precede the dirty-cell batch like vanilla's tail sends.
     for c in client_snapshot() {
         if let Some((dim, rx, ry, rz, rface)) = c
             .use_on_resend
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .take()
         {
             let (fx, fy, fz) = FACE_OFF[(rface.clamp(0, 5)) as usize];
@@ -19658,14 +19547,14 @@ fn apply_queued_block_updates() {
                 write_pos(&mut p, px, py, pz);
                 write_varint(&mut p, block_at_dim(dim, px, py, pz) as i64);
                 let _ = send_packet(
-                    &mut c.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                    &mut c.sock.lock_unpoison(),
                     0x09,
                     p,
                 );
             }
         }
     }
-    let map = std::mem::take(&mut *pending_blocks().lock().unwrap_or_else(|e| e.into_inner()));
+    let map = std::mem::take(&mut *pending_blocks().lock_unpoison());
     // `PlayerChunk.broadcastChanges` counts dirty cells per *chunk*: exactly
     // one dirty cell anywhere in the column goes out as `block_update` (0x09);
     // two or more emit `section_blocks_update` (0x49) per section, even when a
@@ -20038,8 +19927,7 @@ fn set_trapped_chest_power_dim(dim: DimId, pos: BlockPos, power: u8) {
     let clamped = power.min(15);
     let changed = {
         let mut map = trapped_chest_power_map()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         let key = (dim, pos.0, pos.1, pos.2);
         let prev = map.get(&key).copied().unwrap_or(0);
         if clamped == 0 {
@@ -20051,8 +19939,7 @@ fn set_trapped_chest_power_dim(dim: DimId, pos: BlockPos, power: u8) {
     };
     if changed {
         if let Some(state) = live_redstone()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get_mut(&dim)
         {
             state.netlist = None;
@@ -20062,8 +19949,7 @@ fn set_trapped_chest_power_dim(dim: DimId, pos: BlockPos, power: u8) {
 
 fn trapped_chest_power_dim(dim: DimId, pos: BlockPos) -> u8 {
     trapped_chest_power_map()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&(dim, pos.0, pos.1, pos.2))
         .copied()
         .unwrap_or(0)
@@ -20108,8 +19994,7 @@ fn retire_block_entity_dim(dim: DimId, x: i32, y: i32, z: i32, old: u32, new: u3
     // chest at a broken chest's spot must NOT resurrect the old contents —
     // that is an item-dupe).
     unified_block_entities()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .remove_sign(dbp);
     // Retire per-block-position auxiliary state tables on block identity change
     // so broken/overwritten/pushed blocks never leave ghost state behind.
@@ -20149,8 +20034,7 @@ fn retire_block_entity_dim(dim: DimId, x: i32, y: i32, z: i32, old: u32, new: u3
             && r.name_of(new) != "minecraft:decorated_pot"
     }) {
         let store = unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         match store.get(dbp) {
             Some(BlockEntity::DecoratedPot(pot)) => {
                 pot.item.as_ref().and_then(BlockEntityItem::to_stack)
@@ -20171,8 +20055,7 @@ fn retire_block_entity_dim(dim: DimId, x: i32, y: i32, z: i32, old: u32, new: u3
     }
     let key = ContainerKey::Block(dbp);
     let removed = unified_block_entities()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .remove_container_items(dbp);
     if shulker_box_named(old) {
         // `DropSelfWithComponents`: the box drops as exactly ONE item. Its
@@ -20207,8 +20090,7 @@ fn retire_block_entity_dim(dim: DimId, x: i32, y: i32, z: i32, old: u32, new: u3
         );
     }
     if let Some(f) = unified_block_entities()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .remove_furnace(dbp)
     {
         // The block entity is gone: cancel its due-queue deadline so no
@@ -20247,8 +20129,7 @@ fn retire_block_entity_dim(dim: DimId, x: i32, y: i32, z: i32, old: u32, new: u3
             note_drop_dim(drop.eid, dim);
         }
         drops()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .extend(spilled);
     }
     // `ChestBlockEntity.setRemoved` -> `recheckOpeners`: a menu built on a
@@ -20501,8 +20382,7 @@ fn commit_block_cell_hooks_dim(
 ) {
     if Some(st) != name_to_state("spawner") {
         generated_content()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .spawners
             .remove(&(dim, (x, y, z)));
     }
@@ -20549,8 +20429,7 @@ fn register_scheduled_block_dim(
         plugin_sched_remove_dim(dim, x, y, z);
         if st == ST_GROWTH_LAMP {
             plugin_cells()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .entry((DimId::Overworld, x >> 4, z >> 4))
                 .or_default()
                 .push(PluginCell {
@@ -20717,13 +20596,12 @@ fn commit_redstone_writes(
 /// starve, but an edit flood must not grow the index into an OOM surface —
 /// past the bound the block still lands, it just is not tick-scheduled.
 fn register_overworld_scheduled(x: i32, y: i32, z: i32, st: u32, native_fluid_controlled: bool) {
-    let mut hh = hoppers().lock().unwrap_or_else(|e| e.into_inner());
+    let mut hh = hoppers().lock_unpoison();
     if hopper_state_facing(st).is_some() {
         if hh.len() < DIM_SCHEDULED_CAP || hh.contains(&(x, y, z)) {
             hh.insert((x, y, z));
             hopper_queue()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .schedule((x, y, z), 1);
         }
     } else {
@@ -20740,16 +20618,14 @@ fn register_overworld_scheduled(x: i32, y: i32, z: i32, st: u32, native_fluid_co
             wtr.insert((x, y, z));
             if !native_fluid_controlled {
                 water_queue()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .schedule((x, y, z), server_ticks(WATER_TICK_GT) as usize);
             }
         }
     } else {
         wtr.remove(&(x, y, z));
         water_queue()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .cancel((x, y, z));
     }
     drop(wtr);
@@ -20759,16 +20635,14 @@ fn register_overworld_scheduled(x: i32, y: i32, z: i32, st: u32, native_fluid_co
             lv.insert((x, y, z));
             if !native_fluid_controlled {
                 lava_queue()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .schedule((x, y, z), 1);
             }
         }
     } else {
         lv.remove(&(x, y, z));
         lava_queue()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .cancel((x, y, z));
     }
     drop(lv);
@@ -20813,8 +20687,7 @@ fn dim_queue_schedule(
     delay: usize,
 ) {
     queues
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .entry(dim)
         .or_insert_with(tick_queue::TickQueue::new)
         .schedule(pos, delay);
@@ -20825,8 +20698,7 @@ fn dim_queue_due(
     dim: DimId,
 ) -> Vec<(i32, i32, i32)> {
     queues
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get_mut(&dim)
         .map(|q| q.due())
         .unwrap_or_default()
@@ -20838,8 +20710,7 @@ fn dim_queue_cancel(
     pos: (i32, i32, i32),
 ) {
     if let Some(q) = queues
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get_mut(&dim)
     {
         q.cancel(pos);
@@ -20863,7 +20734,7 @@ fn wake_hoppers_around((dim, x, y, z): DimBlockPos) {
     // takes the hopper registries, so the backoff guard is released here.
     let mut promotable = Vec::new();
     {
-        let mut backoffs = backoff().lock().unwrap_or_else(|e| e.into_inner());
+        let mut backoffs = backoff().lock_unpoison();
         for pos in positions {
             if hopper_state_facing(block_at_dim(dim, pos.0, pos.1, pos.2)).is_none() {
                 continue;
@@ -20883,23 +20754,19 @@ fn wake_hoppers_around((dim, x, y, z): DimBlockPos) {
     for pos in promotable {
         if dim == DimId::Overworld {
             if hoppers()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .contains(&pos)
             {
                 hopper_queue()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .promote(pos);
             }
         } else if dim_hoppers()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .contains(&(dim, pos.0, pos.1, pos.2))
         {
             let mut queues = dim_hopper_queues()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             if let Some(queue) = queues.get_mut(&dim) {
                 queue.promote(pos);
             }
@@ -20924,7 +20791,7 @@ fn register_dim_scheduled(
     native_fluid_controlled: bool,
 ) {
     {
-        let mut hh = dim_hoppers().lock().unwrap_or_else(|e| e.into_inner());
+        let mut hh = dim_hoppers().lock_unpoison();
         if hopper_state_facing(st).is_some() {
             if hh.len() < DIM_SCHEDULED_CAP || hh.contains(&(dim, x, y, z)) {
                 hh.insert((dim, x, y, z));
@@ -20978,8 +20845,7 @@ fn register_dim_scheduled(
 fn sched_ready_dim(dim: DimId, x: i32, y: i32, z: i32) -> bool {
     let now = TICK_IDX.load(Ordering::Relaxed);
     backoff()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&(dim, x, y, z))
         .map(|(t, _)| *t <= now)
         .unwrap_or(true)
@@ -20987,7 +20853,7 @@ fn sched_ready_dim(dim: DimId, x: i32, y: i32, z: i32) -> bool {
 
 fn sched_result_dim(dim: DimId, x: i32, y: i32, z: i32, did_work: bool) {
     let now = TICK_IDX.load(Ordering::Relaxed);
-    let mut b = backoff().lock().unwrap_or_else(|e| e.into_inner());
+    let mut b = backoff().lock_unpoison();
     let key = (dim, x, y, z);
     if did_work {
         b.remove(&key);
@@ -21015,8 +20881,7 @@ fn requeue_fluid_dim_delay(
 ) {
     let now = TICK_IDX.load(Ordering::Relaxed);
     let delay = match backoff()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&(dim, pos.0, pos.1, pos.2))
     {
         Some((due, _)) if *due > now => (*due - now).div_ceil(period) as usize,
@@ -21143,8 +21008,7 @@ fn dim_hopper_tick(dim: DimId) {
         let st = block_at_dim(dim, hx, hy, hz);
         let Some((facing, enabled)) = hopper_state_facing(st) else {
             dim_hoppers()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .remove(&(dim, hx, hy, hz));
             continue;
         };
@@ -21451,8 +21315,7 @@ fn wire_netlist_cover(
         sections.insert(SectionKey::from_block_pos(dim, x, y, z));
     }
     let table = shared_section_revs()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     let mut cover = BTreeMap::new();
     for s in sections {
         for dx in -1..=1_i32 {
@@ -21657,8 +21520,7 @@ impl LiveRedstoneWorld<'_> {
                     let bz0 = f64::from(pos.2) - 0.25;
                     let bz1 = f64::from(pos.2) + 1.25;
                     arrows()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .lock_unpoison()
                         .iter()
                         .any(|a| {
                             entity_dim_of(a.eid) == self.dim
@@ -21728,8 +21590,7 @@ impl RedstoneBlockWorld for LiveRedstoneWorld<'_> {
         let mut found: Option<u8> = None;
         {
             let gen = generated_content()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             for frame in &gen.frames {
                 if frame.dim() != self.dim || frame.facing().ok() != Some(want_face) {
                     continue;
@@ -21746,7 +21607,7 @@ impl RedstoneBlockWorld for LiveRedstoneWorld<'_> {
         }
         // Also scan live summoned `item_frame` / `glow_item_frame` entities in `mobs()`.
         let frame_eids: Vec<i32> = {
-            let ms = mobs().lock().unwrap_or_else(|e| e.into_inner());
+            let ms = mobs().lock_unpoison();
             ms.iter()
                 .filter(|m| {
                     m.dim == self.dim
@@ -21755,7 +21616,7 @@ impl RedstoneBlockWorld for LiveRedstoneWorld<'_> {
                         })
                 })
                 .filter_map(|m| {
-                    let (mx, my, mz, ..) = *m.pos.lock().unwrap_or_else(|e| e.into_inner());
+                    let (mx, my, mz, ..) = *m.pos.lock_unpoison();
                     (mx.floor() as i32 == x && my.floor() as i32 == y && mz.floor() as i32 == z)
                         .then_some(m.eid)
                 })
@@ -21763,8 +21624,7 @@ impl RedstoneBlockWorld for LiveRedstoneWorld<'_> {
         };
         if !frame_eids.is_empty() {
             let extras = data_entity_extras()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             for eid in frame_eids {
                 let root = extras.get(&format!("e:{eid}"));
                 let frame_face = root
@@ -21802,8 +21662,7 @@ impl RedstoneBlockWorld for LiveRedstoneWorld<'_> {
     fn jukebox_is_playing(&self, pos @ RsPos(x, y, z): RsPos) -> Option<bool> {
         self.state_at(pos);
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get((self.dim, x, y, z))
             .and_then(|entity| match entity {
                 BlockEntity::Jukebox(box_) => Some(box_.is_playing()),
@@ -21823,22 +21682,22 @@ impl RedstoneBlockWorld for LiveRedstoneWorld<'_> {
             wx0 < max_x && wx1 > min_x && wy0 < max_y && wy1 > min_y && wz0 < max_z && wz1 > min_z
         };
         {
-            for c in clients().lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                if c.is_spectator() || *c.dim.lock().unwrap_or_else(|e| e.into_inner()) != self.dim {
+            for c in clients().lock_unpoison().iter() {
+                if c.is_spectator() || *c.dim.lock_unpoison() != self.dim {
                     continue;
                 }
-                let p = c.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let p = c.pos.lock_unpoison();
                 if overlaps(p.0 - 0.3, p.1, p.2 - 0.3, p.0 + 0.3, p.1 + 1.8, p.2 + 0.3) {
                     return true;
                 }
             }
         }
         {
-            for m in mobs().lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            for m in mobs().lock_unpoison().iter() {
                 if m.dim != self.dim {
                     continue;
                 }
-                let p = m.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let p = m.pos.lock_unpoison();
                 let (w, h) = entity_dimensions_1211(m.etype);
                 let hw = f64::from(w) * 0.5;
                 if overlaps(p.0 - hw, p.1, p.2 - hw, p.0 + hw, p.1 + f64::from(h), p.2 + hw) {
@@ -21847,8 +21706,8 @@ impl RedstoneBlockWorld for LiveRedstoneWorld<'_> {
             }
         }
         {
-            let dp = drops().lock().unwrap_or_else(|e| e.into_inner());
-            let dims = drop_dims().lock().unwrap_or_else(|e| e.into_inner());
+            let dp = drops().lock_unpoison();
+            let dims = drop_dims().lock_unpoison();
             for d in dp.iter() {
                 if drop_dim_in(&dims, d.eid) != self.dim {
                     continue;
@@ -21881,8 +21740,7 @@ impl RedstoneBlockWorld for LiveRedstoneWorld<'_> {
         }
         if changed {
             shared_section_revs()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .bump_block_local(
                     megu_core::coords::DimIndex(self.dim.raw()),
                     pos.0,
@@ -21917,8 +21775,7 @@ impl RedstoneBlockWorld for LiveRedstoneWorld<'_> {
         }
         if changed {
             shared_section_revs()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .bump_block_local(
                     megu_core::coords::DimIndex(self.dim.raw()),
                     pos.0,
@@ -21985,8 +21842,7 @@ impl RedstoneBlockWorld for LiveRedstoneWorld<'_> {
     /// update tag to clients watching the chunk.
     fn mark_moving_piston(&mut self, pos: RsPos, be: RsMovingPistonBe) {
         live_piston_marks()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .mark(self.dim_id(), pos, be);
         self.piston_bes.push((pos, be));
     }
@@ -21994,16 +21850,14 @@ impl RedstoneBlockWorld for LiveRedstoneWorld<'_> {
     /// The live `moving_piston` block entity still in flight at `pos`.
     fn moving_piston_at(&self, pos: RsPos, now: u64) -> Option<RsMovingPiston> {
         live_piston_marks()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .moving_at(self.dim_id(), pos, now)
     }
 
     /// Remove and return the flight entity for `triggerEvent`'s `finalTick`.
     fn take_moving_piston(&mut self, pos: RsPos) -> Option<RsMovingPistonBe> {
         live_piston_marks()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .take(self.dim_id(), pos)
     }
 
@@ -22077,8 +21931,7 @@ fn live_block_changed(dim: DimId, pos @ RsPos(x, y, z): RsPos, old: u32, new: u3
     let Some(reg) = breg() else { return };
     if reg.block_id_of(old) != reg.block_id_of(new) {
         if let Some(state) = live_redstone()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get_mut(&dim)
         {
             state.comparator_outputs.remove(&pos);
@@ -22144,8 +21997,7 @@ fn commit_live_redstone_effects(
         // play `entity.tnt.primed`, and key the entity to this dimension.
         let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
         primed()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(Primed {
                 eid,
                 x: f64::from(x) + 0.5,
@@ -22281,7 +22133,7 @@ fn dispatch_sculk_sensor_vibration(dim: DimId, origin: (f64, f64, f64), event: &
         };
         let before = block_at_dim(dim, sx, sy, sz);
         {
-            let mut dimensions = live_redstone().lock().unwrap_or_else(|e| e.into_inner());
+            let mut dimensions = live_redstone().lock_unpoison();
             dimensions
                 .entry(dim)
                 .or_default()
@@ -22290,7 +22142,7 @@ fn dispatch_sculk_sensor_vibration(dim: DimId, origin: (f64, f64, f64), event: &
         }
         run_redstone_pass(dim, sensor_pos, None);
         {
-            let mut dimensions = live_redstone().lock().unwrap_or_else(|e| e.into_inner());
+            let mut dimensions = live_redstone().lock_unpoison();
             if let Some(state) = dimensions.get_mut(&dim) {
                 state.sculk_vibrations.remove(&sensor_pos);
             }
@@ -22370,7 +22222,7 @@ fn schedule_daylight_detector_tick(dim: DimId, pos: RsPos, state: u32) {
     let now = TICK_IDX.load(Ordering::Relaxed);
     let game_time = now.saturating_mul(u64::from(GAME_TICKS_PER_TICK));
     let delay = 20 - (game_time % 20);
-    let mut dimensions = live_redstone().lock().unwrap_or_else(|e| e.into_inner());
+    let mut dimensions = live_redstone().lock_unpoison();
     let rs = dimensions.entry(dim).or_default();
     let key = (pos, block_id as u32);
     if let std::collections::btree_map::Entry::Vacant(entry) = rs.pending.entry(key) {
@@ -22410,7 +22262,7 @@ fn notify_adjacent_observers_dim(dim: DimId, changed: RsPos) {
         return;
     }
     let now = TICK_IDX.load(Ordering::Relaxed);
-    let mut dimensions = live_redstone().lock().unwrap_or_else(|e| e.into_inner());
+    let mut dimensions = live_redstone().lock_unpoison();
     let rs = dimensions.entry(dim).or_default();
     for (obs, block_id) in to_schedule {
         let key = (obs, block_id);
@@ -22432,7 +22284,7 @@ fn notify_adjacent_observers_dim(dim: DimId, changed: RsPos) {
 fn run_redstone_pass(dim: DimId, origin: RsPos, scheduled: Option<u32>) {
     let Some(reg) = breg() else { return };
     let (writes, dispensers, sounds, tnt, note_blocks, piston_drops, piston_events, piston_bes, flight_writes, piston_sounds) = {
-        let mut dimensions = live_redstone().lock().unwrap_or_else(|e| e.into_inner());
+        let mut dimensions = live_redstone().lock_unpoison();
         let state = dimensions.entry(dim).or_default();
         let mut torches = std::mem::take(&mut state.torches);
         let mut netlist = state.netlist.take();
@@ -22631,7 +22483,7 @@ fn tripwire_break_notify(dim: DimId, (x, y, z): BlockPos, old: u32, broken_with_
             }
             if let Some(block_id) = reg.block_id_of(pulsed) {
                 let block_id = block_id as u32;
-                let mut dimensions = live_redstone().lock().unwrap_or_else(|e| e.into_inner());
+                let mut dimensions = live_redstone().lock_unpoison();
                 let state = dimensions.entry(dim).or_default();
                 let key = (hpos, block_id);
                 if let std::collections::btree_map::Entry::Vacant(entry) =
@@ -22837,8 +22689,7 @@ fn live_redstone_tick() {
         let now = TICK_IDX.load(Ordering::Relaxed);
         let mut due = Vec::new();
         for (&dim, state) in live_redstone()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter_mut()
         {
             while let Some(&Reverse((when, _, _, _, _))) = state.ticks.peek() {
@@ -22863,7 +22714,7 @@ fn live_redstone_tick() {
         }
         for (dim, sequence, pos, id) in due {
             let pending = {
-                let mut dimensions = live_redstone().lock().unwrap_or_else(|e| e.into_inner());
+                let mut dimensions = live_redstone().lock_unpoison();
                 let Some(dimension) = dimensions.get_mut(&dim) else {
                     continue;
                 };
@@ -22910,7 +22761,7 @@ fn live_redstone_tick() {
                 {
                     if let Some(block_id) = reg.block_id_of(landed_state) {
                         let mut dimensions =
-                            live_redstone().lock().unwrap_or_else(|e| e.into_inner());
+                            live_redstone().lock_unpoison();
                         let rs = dimensions.entry(dim).or_default();
                         let key = (RsPos(x, y, z), block_id as u32);
                         if let std::collections::btree_map::Entry::Vacant(entry) =
@@ -23038,11 +22889,11 @@ fn moving_piston_push_entities(dim: DimId, pos: RsPos, be: &RsMovingPistonBe, de
         }
         (push > 0.0).then_some(push)
     };
-    for mob in mobs().lock().unwrap_or_else(|e| e.into_inner()).iter() {
+    for mob in mobs().lock_unpoison().iter() {
         if mob.dim != dim {
             continue;
         }
-        let mut p = mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let mut p = mob.pos.lock_unpoison();
         let (w, h) = mob_dimensions(mob.etype);
         let aabb = EntityAabb::from_dimensions(p.0, p.1, p.2, w, h);
         let on_ground = mob_has_support_dim(dim, mob.etype, p.0, p.1, p.2);
@@ -23056,7 +22907,7 @@ fn moving_piston_push_entities(dim: DimId, pos: RsPos, be: &RsMovingPistonBe, de
         if is_slime {
             // `moveCollidedEntities`'s slime arm stamps the delta-movement
             // axis to ±1 for every non-player entity.
-            let mut vel = mob.vel.lock().unwrap_or_else(|e| e.into_inner());
+            let mut vel = mob.vel.lock_unpoison();
             if dx != 0 {
                 vel[0] = f64::from(dx);
             } else if dy != 0 {
@@ -23072,10 +22923,10 @@ fn moving_piston_push_entities(dim: DimId, pos: RsPos, be: &RsMovingPistonBe, de
     // this keeps the server-side AABB honest between position packets; the
     // vanilla client predicts the same push locally.
     for client in client_snapshot() {
-        if *client.dim.lock().unwrap_or_else(|e| e.into_inner()) != dim {
+        if *client.dim.lock_unpoison() != dim {
             continue;
         }
-        let mut p = client.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let mut p = client.pos.lock_unpoison();
         // Vanilla `EntityDimensions` for the player: 0.6 x 1.8.
         let aabb = EntityAabb::from_dimensions(p.0, p.1, p.2, 0.6, 1.8);
         let Some(push) = push_one(aabb, p.5) else {
@@ -23126,11 +22977,10 @@ fn use_redstone_component(c: &Client, (dim, x, y, z): DimBlockPos, state: u32) -
             let Some(cauldron) = cauldron_state_of(reg, state) else {
                 return false;
             };
-            let held_slot = 36 + *c.held.lock().unwrap_or_else(|e| e.into_inner());
+            let held_slot = 36 + *c.held.lock_unpoison();
             let held_stack = c
                 .inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&held_slot)
                 .cloned();
             let held_name = held_stack
@@ -23173,11 +23023,11 @@ fn use_redstone_component(c: &Client, (dim, x, y, z): DimBlockPos, state: u32) -
                 // `ItemUtils.createFilledResult`: the empty container swaps in
                 // for a single held item; a stacked one shrinks and the filled
                 // item drops back into the inventory.
-                if *c.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 {
-                    let before = c.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if *c.gm.lock_unpoison() != 1 {
+                    let before = c.inv.lock_unpoison().clone();
                     let mut overflow: Option<Stack> = None;
                     {
-                        let mut inv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut inv = c.inv.lock_unpoison();
                         let filled = outcome.returns.as_deref().and_then(name_to_item);
                         let held = inv.get(&held_slot).cloned().unwrap_or_default();
                         if held.1 > 0 {
@@ -23238,7 +23088,7 @@ fn use_redstone_component(c: &Client, (dim, x, y, z): DimBlockPos, state: u32) -
                             }
                         }
                     }
-                    let after = c.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let after = c.inv.lock_unpoison().clone();
                     inventory_slot_resync(c, held_slot);
                     for slot in before
                         .keys()
@@ -23252,7 +23102,7 @@ fn use_redstone_component(c: &Client, (dim, x, y, z): DimBlockPos, state: u32) -
                     }
                     if let Some(filled_stack) = overflow {
                         let (px, py, pz, ..) =
-                            *c.pos.lock().unwrap_or_else(|e| e.into_inner());
+                            *c.pos.lock_unpoison();
                         drop_live_stack_dim(dim, (px, py + 1.3, pz), filled_stack);
                     }
                 }
@@ -23268,11 +23118,10 @@ fn use_redstone_component(c: &Client, (dim, x, y, z): DimBlockPos, state: u32) -
                 "minecraft:dirt" | "minecraft:coarse_dirt" | "minecraft:rooted_dirt"
             ) =>
         {
-            let held_slot = 36 + *c.held.lock().unwrap_or_else(|e| e.into_inner());
+            let held_slot = 36 + *c.held.lock_unpoison();
             let held_stack = c
                 .inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&held_slot)
                 .cloned();
             let is_water_bottle = held_stack.as_ref().is_some_and(|st| {
@@ -23303,11 +23152,11 @@ fn use_redstone_component(c: &Client, (dim, x, y, z): DimBlockPos, state: u32) -
                     1.0,
                     1.0,
                 );
-                if *c.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 {
-                    let before = c.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if *c.gm.lock_unpoison() != 1 {
+                    let before = c.inv.lock_unpoison().clone();
                     let mut overflow: Option<Stack> = None;
                     {
-                        let mut inv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut inv = c.inv.lock_unpoison();
                         let bottle_id = name_to_item("minecraft:glass_bottle");
                         let held = inv.get(&held_slot).cloned().unwrap_or_default();
                         if held.1 > 0 {
@@ -23334,7 +23183,7 @@ fn use_redstone_component(c: &Client, (dim, x, y, z): DimBlockPos, state: u32) -
                             }
                         }
                     }
-                    let after = c.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let after = c.inv.lock_unpoison().clone();
                     inventory_slot_resync(c, held_slot);
                     for slot in before
                         .keys()
@@ -23348,7 +23197,7 @@ fn use_redstone_component(c: &Client, (dim, x, y, z): DimBlockPos, state: u32) -
                     }
                     if let Some(filled_stack) = overflow {
                         let (px, py, pz, ..) =
-                            *c.pos.lock().unwrap_or_else(|e| e.into_inner());
+                            *c.pos.lock_unpoison();
                         drop_live_stack_dim(dim, (px, py + 1.3, pz), filled_stack);
                     }
                 }
@@ -23363,11 +23212,10 @@ fn use_redstone_component(c: &Client, (dim, x, y, z): DimBlockPos, state: u32) -
                 .get_prop(state, "charges")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0);
-            let held_slot = 36 + *c.held.lock().unwrap_or_else(|e| e.into_inner());
+            let held_slot = 36 + *c.held.lock_unpoison();
             let held_name = c
                 .inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&held_slot)
                 .and_then(|stack| item_to_name(stack.0).map(str::to_owned));
             let anchors_work = worldgen::dim_respawn_anchor_works(dim);
@@ -23379,8 +23227,8 @@ fn use_redstone_component(c: &Client, (dim, x, y, z): DimBlockPos, state: u32) -
                         if set_block_if_dim(dim, x, y, z, updated, Some(state)) {
                             note_block_update_dim(dim, x, y, z, updated);
                         }
-                        if *c.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 {
-                            let mut inv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
+                        if *c.gm.lock_unpoison() != 1 {
+                            let mut inv = c.inv.lock_unpoison();
                             if let Some(held) = inv.get(&held_slot).cloned() {
                                 if held.1 <= 1 {
                                     inv.remove(&held_slot);
@@ -23394,12 +23242,12 @@ fn use_redstone_component(c: &Client, (dim, x, y, z): DimBlockPos, state: u32) -
                 }
                 AnchorOutcome::RespawnSet => {
                     if !c.is_spectator() {
-                        let angle = c.pos.lock().unwrap_or_else(|e| e.into_inner()).3;
+                        let angle = c.pos.lock_unpoison().3;
                         let position = (x as f64 + 0.5, y as f64 + 0.5, z as f64 + 0.5);
-                        *c.spawn_pt.lock().unwrap_or_else(|e| e.into_inner()) =
+                        *c.spawn_pt.lock_unpoison() =
                             Some((position.0, position.1, position.2, angle));
-                        *c.spawn_dim.lock().unwrap_or_else(|e| e.into_inner()) = dim;
-                        let inventory = c.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        *c.spawn_dim.lock_unpoison() = dim;
+                        let inventory = c.inv.lock_unpoison().clone();
                         let mut snapshot = PlayerSave::capture(c, client_dim_pos(c), &inventory);
                         snapshot.respawn = Some(SpawnTarget {
                             kind: SpawnTargetKind::Anchor,
@@ -23409,8 +23257,7 @@ fn use_redstone_component(c: &Client, (dim, x, y, z): DimBlockPos, state: u32) -
                             forced: false,
                         });
                         saved_players()
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
+                            .lock_unpoison()
                             .insert(c.uuid, snapshot);
                         let mut sp = Vec::new();
                         write_pos(&mut sp, x, y, z);
@@ -24409,23 +24256,23 @@ fn placement_intersects_entity(
     if shapes.is_empty() {
         return false;
     }
-    for client in clients().lock().unwrap_or_else(|e| e.into_inner()).iter() {
+    for client in clients().lock_unpoison().iter() {
         if client.is_spectator()
-            || *client.dim.lock().unwrap_or_else(|e| e.into_inner()) != dim
+            || *client.dim.lock_unpoison() != dim
         {
             continue;
         }
-        let (px, py, pz, ..) = *client.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let (px, py, pz, ..) = *client.pos.lock_unpoison();
         let box_ = player_obstruction_box(client, dim, px, py, pz);
         if shapes.iter().any(|shape| shape.intersects(box_)) {
             return true;
         }
     }
-    for mob in mobs().lock().unwrap_or_else(|e| e.into_inner()).iter() {
+    for mob in mobs().lock_unpoison().iter() {
         if mob.dim != dim {
             continue;
         }
-        let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let (mx, my, mz, ..) = *mob.pos.lock_unpoison();
         let (width, height) = entity_dimensions_1211(mob.etype);
         let box_ = EntityAabb::from_dimensions(mx, my, mz, width, height);
         if shapes.iter().any(|shape| shape.intersects(box_)) {
@@ -24550,8 +24397,8 @@ fn try_live_block_placement(
     if reg.name_of(st0) != full {
         return false;
     }
-    let (_, _, _, yaw, pitch, _) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
-    let sneaking = *c.sneaking.lock().unwrap_or_else(|e| e.into_inner());
+    let (_, _, _, yaw, pitch, _) = *c.pos.lock_unpoison();
+    let sneaking = *c.sneaking.lock_unpoison();
     let ctx = PlacementCtx {
         dim,
         clicked: (x, y, z),
@@ -24573,15 +24420,14 @@ fn try_live_block_placement(
         }
         return false;
     };
-    let game_mode = *c.gm.lock().unwrap_or_else(|e| e.into_inner());
+    let game_mode = *c.gm.lock_unpoison();
     if game_mode == 3 {
         return true;
     }
     if game_mode == 2 {
         let held_stack = c
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(&held_player_menu_slot(held))
             .cloned()
             .unwrap_or((0, 0, Vec::new()));
@@ -24652,7 +24498,7 @@ fn try_live_block_placement(
     // `getStateForPlacement` gave them, or the derived half would collapse onto
     // the primary one.
     let placed_stack = {
-        let inv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
+        let inv = c.inv.lock_unpoison();
         inv.get(&(36 + held))
             .filter(|stack| stack.0 == item && stack.1 > 0)
             .cloned()
@@ -24699,8 +24545,7 @@ fn try_live_block_placement(
         let slot_idx = held_player_menu_slot(held);
         let stack = c
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(&slot_idx)
             .cloned()
             .unwrap_or((0, 0, Vec::new()));
@@ -24790,12 +24635,11 @@ fn try_live_block_placement(
                 // `SolidBucketItem` spends the bucket unless
                 // `player.hasInfiniteMaterials()`, so Adventure trades it for the
                 // empty bucket like Survival instead of keeping powder snow forever.
-                if !ac_has_infinite_materials(*c.gm.lock().unwrap_or_else(|e| e.into_inner())) {
+                if !ac_has_infinite_materials(*c.gm.lock_unpoison()) {
                     if let Some(empty_bucket) = name_to_item("minecraft:bucket") {
                         let slot = 36 + held;
                         c.inv
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
+                            .lock_unpoison()
                             .insert(slot, (empty_bucket, 1, Vec::new()));
                         inventory_slot_resync(c, slot);
                     } else {
@@ -25043,8 +24887,7 @@ fn schedule_falling_callback(dim: DimId, pos: (i32, i32, i32), block: u32, due: 
     if dim == DimId::Overworld {
         let sub_order = BLOCK_TICK_ORDER.fetch_add(1, Ordering::Relaxed);
         block_ticks()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .schedule(scheduled_ticks::ScheduledTick {
                 pos,
                 // Native ScheduledTick de-duplicates per block identity, independent
@@ -25056,7 +24899,7 @@ fn schedule_falling_callback(dim: DimId, pos: (i32, i32, i32), block: u32, due: 
             });
         return;
     }
-    let mut pending = pending_falls().lock().unwrap_or_else(|e| e.into_inner());
+    let mut pending = pending_falls().lock_unpoison();
     if pending.len() >= MAX_PENDING_FALLS && !pending.contains_key(&(dim, pos.0, pos.1, pos.2)) {
         if let Some(stale) = pending.keys().next().copied() {
             pending.remove(&stale);
@@ -25078,7 +24921,7 @@ fn pending_fall_tick() {
     let now = TICK_IDX.load(Ordering::Relaxed) as i64;
     let due: Vec<(DimBlockPos, PendingFall)> = {
         let region = region_guard();
-        let mut pending = pending_falls().lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = pending_falls().lock_unpoison();
         if pending.is_empty() {
             return;
         }
@@ -25134,12 +24977,11 @@ mod multidim_falling_callback_tests {
             (region.hot.clone(), region.warm.clone())
         };
         let saved_falls = falling()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .clone();
         // The callback only fires in a ticking chunk, so warm this one column.
         {
-            let mut region = region().lock().unwrap_or_else(|e| e.into_inner());
+            let mut region = region().lock_unpoison();
             region.hot.insert((x >> 4, z >> 4));
             region.warm.insert((x >> 4, z >> 4));
             region.sig = None;
@@ -25149,8 +24991,7 @@ mod multidim_falling_callback_tests {
         }
         set_block_dim(DimId::Nether, x, y, z, sand);
         pending_falls()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .clear();
         let spawned_before = saved_falls.len();
 
@@ -25158,8 +24999,7 @@ mod multidim_falling_callback_tests {
         note_falling_dim(DimId::Nether, x, y, z);
         assert!(
             pending_falls()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .contains_key(&(DimId::Nether, x, y, z)),
             "a Nether gravity block books its callback instead of falling inline"
         );
@@ -25172,7 +25012,7 @@ mod multidim_falling_callback_tests {
         pending_fall_tick();
         assert_eq!(block_at_dim(DimId::Nether, x, y, z), sand);
         assert_eq!(
-            falling().lock().unwrap_or_else(|e| e.into_inner()).len(),
+            falling().lock_unpoison().len(),
             spawned_before,
             "no falling entity inside the two-game-tick window"
         );
@@ -25187,14 +25027,13 @@ mod multidim_falling_callback_tests {
             "a replaced gravity block stays put"
         );
         assert_eq!(
-            falling().lock().unwrap_or_else(|e| e.into_inner()).len(),
+            falling().lock_unpoison().len(),
             spawned_before,
             "a cancelled callback spawns no entity"
         );
         assert!(
             pending_falls()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .is_empty(),
             "the collected callback released its reservation"
         );
@@ -25210,24 +25049,22 @@ mod multidim_falling_callback_tests {
             "the due callback claims the block"
         );
         let spawned = falling()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .filter(|f| f.x == f64::from(x) + 0.5 && f.z == f64::from(z) + 0.5)
             .count();
         assert_eq!(spawned, 1, "exactly one falling entity, in the Nether");
 
         // Restore the world, the region and the entity pool this test touched.
-        *falling().lock().unwrap_or_else(|e| e.into_inner()) = saved_falls;
+        *falling().lock_unpoison() = saved_falls;
         pending_falls()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .clear();
         for (py, st) in before {
             set_block_dim(DimId::Nether, x, py, z, st);
         }
         {
-            let mut region = region().lock().unwrap_or_else(|e| e.into_inner());
+            let mut region = region().lock_unpoison();
             region.hot = saved_region.0;
             region.warm = saved_region.1;
             region.sig = None;
@@ -25257,8 +25094,7 @@ fn spawn_fall_dim(dim: DimId, px: i32, py: i32, pz: i32, st: u32) {
         set_entity_dim(eid, dim);
         note_fall_start_y(eid, py as f64);
         falling()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(Fall {
                 eid,
                 x: px as f64 + 0.5,
@@ -25421,7 +25257,7 @@ fn place_block_dim(dim: DimId, wx: i32, wy: i32, wz: i32, st: u32) {
 /// thread always sees the complete in-flight set; draining showed it an empty queue and lost
 /// blocks that had already left the world.
 fn begin_falling_tick() -> (Vec<Fall>, std::collections::HashSet<i32>) {
-    let guard = falling().lock().unwrap_or_else(|e| e.into_inner());
+    let guard = falling().lock_unpoison();
     if guard.is_empty() {
         return (Vec::new(), std::collections::HashSet::new());
     }
@@ -25434,7 +25270,7 @@ fn begin_falling_tick() -> (Vec<Fall>, std::collections::HashSet<i32>) {
 /// Retire the ids this tick handled and re-add the survivors. `retain` keeps any entity a
 /// connection thread pushed during the pass, which is why the queue is not simply assigned.
 fn end_falling_tick(processed: &std::collections::HashSet<i32>, keep: Vec<Fall>) {
-    let mut f = falling().lock().unwrap_or_else(|e| e.into_inner());
+    let mut f = falling().lock_unpoison();
     f.retain(|e| !processed.contains(&e.eid));
     f.extend(keep);
 }
@@ -25466,8 +25302,7 @@ fn falling_block_hurts_entities(eid: i32) -> bool {
     with_entity_key(eid, |key| {
         matches!(
             data_entity_extras()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(key)
                 .and_then(|root| root.get("HurtEntities")),
             Some(ExecTag::Byte(v)) if *v != 0
@@ -25519,8 +25354,7 @@ fn falling_tick() {
             f.time += 1;
             let no_gravity = {
                 let extras = data_entity_extras()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                    .lock_unpoison();
                 with_prefixed_entity_key('o', f.eid, |key| extras.get(key))
                     .or_else(|| with_entity_key(f.eid, |key| extras.get(key)))
                     .and_then(|t| t.get("NoGravity"))
@@ -25717,8 +25551,7 @@ fn falling_tick() {
                 rest.dy = 0.0;
                 note_fall_start_y(rest.eid, start_y);
                 falling()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .push(rest);
             }
         }
@@ -25728,14 +25561,14 @@ fn falling_tick() {
         let (y0, y1) = (top as f64, (top + 1) as f64);
         let (z0, z1) = (bz as f64, (bz + 1) as f64);
         for c in client_snapshot() {
-            if *c.dim.lock().unwrap_or_else(|e| e.into_inner()) != dim {
+            if *c.dim.lock_unpoison() != dim {
                 continue;
             }
-            let gm = *c.gm.lock().unwrap_or_else(|e| e.into_inner());
+            let gm = *c.gm.lock_unpoison();
             if gm == 1 || gm == 3 {
                 continue;
             }
-            let (px, py, pz, ..) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let (px, py, pz, ..) = *c.pos.lock_unpoison();
             if px + 0.3 > x0 && px - 0.3 < x1 && py + 1.8 > y0 && py < y1 && pz + 0.3 > z0 && pz - 0.3 < z1 {
                 if let Some(health) = live_env_damage(&c, dmg, dmg_type) {
                     if health <= 0.0 {
@@ -25749,12 +25582,12 @@ fn falling_tick() {
                 }
             }
         }
-        let mobs_snap: Vec<Arc<Mob>> = mobs().lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mobs_snap: Vec<Arc<Mob>> = mobs().lock_unpoison().clone();
         for m in mobs_snap {
             if m.dim != dim {
                 continue;
             }
-            let (mx, my, mz, ..) = *m.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let (mx, my, mz, ..) = *m.pos.lock_unpoison();
             let (mw, mh) = mob_dimensions(m.etype);
             let hw = f64::from(mw) * 0.5;
             if mx + hw > x0 && mx - hw < x1 && my + f64::from(mh) > y0 && my < y1 && mz + hw > z0 && mz - hw < z1 {
@@ -26509,8 +26342,7 @@ fn update_adjacent_structure_blocks(dim: DimId, x: i32, y: i32, z: i32) {
         let powered = rs_neighbor_signal(&placement_world(reg, dim), RsPos(bx, by, bz), true) != 0;
         let triggered: Option<StructureBlock> = {
             let mut store = unified_block_entities()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             if let Some(BlockEntity::StructureBlock(sb)) = store.at(reg, (dim, bx, by, bz), st) {
                 if sb.powered == powered {
                     None
@@ -26606,18 +26438,17 @@ fn gc_backoff() {
         index.iter().copied().collect::<std::collections::HashSet<_>>()
     };
     let hh = {
-        let index = hoppers().lock().unwrap_or_else(|e| e.into_inner());
+        let index = hoppers().lock_unpoison();
         index.iter().copied().collect::<std::collections::HashSet<_>>()
     };
     let cells = {
-        let index = plugin_cells().lock().unwrap_or_else(|e| e.into_inner());
+        let index = plugin_cells().lock_unpoison();
         index.clone()
     };
     // waters/hoppers are Overworld-only indexes. A non-Overworld backoff stays live only while a
     // plugin cell in that same dimension names its position; neither may answer for another dim.
     backoff()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .retain(|k, _| {
             let (dim, x, y, z) = *k;
             let plugin_live = cells.iter().any(|((cdim, _, _), bucket)| {
@@ -26626,7 +26457,7 @@ fn gc_backoff() {
             (dim == DimId::Overworld && (wtr.contains(&(x, y, z)) || hh.contains(&(x, y, z))))
                 || plugin_live
         });
-    let mut pb = plugin_backoff().lock().unwrap_or_else(|e| e.into_inner());
+    let mut pb = plugin_backoff().lock_unpoison();
     let live: std::collections::HashSet<CellKey> = cells
         .iter()
         .flat_map(|((dim, _, _), bucket)| {
@@ -26866,7 +26697,7 @@ fn http_server() {
             let data = Arc::clone(&data);
             let canonical_target = Arc::clone(&canonical_target);
             thread::spawn(move || loop {
-                let next = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                let next = rx.lock_unpoison().recv();
                 let Ok(mut stream) = next else {
                     break;
                 };
@@ -28004,7 +27835,7 @@ impl BandStore {
 
     /// Insert (or replace) and evict the oldest entry when the bound is passed.
     fn put(&self, key: (DimId, i32, i32), version: u64, band: std::sync::Arc<OpBand>) {
-        let mut order = self.order.lock().unwrap_or_else(|e| e.into_inner());
+        let mut order = self.order.lock_unpoison();
         let seq = current_gen_seq();
         if self.generation.swap(seq, Ordering::Relaxed) != seq {
             self.map.clear();
@@ -28023,7 +27854,7 @@ impl BandStore {
     /// Drop every cached band on bulk overlay load or cold test reset.
     fn clear(&self) {
         self.map.clear();
-        self.order.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.order.lock_unpoison().clear();
     }
 }
 
@@ -28121,7 +27952,7 @@ impl SectionStore {
         let dropped = self.map.len();
         if dropped > 0 {
             self.map.clear();
-            self.order.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            self.order.lock_unpoison().clear();
         }
         SECTION_PUBLISH_EPOCH.fetch_add(1, Ordering::Relaxed);
         dropped
@@ -28134,7 +27965,7 @@ impl SectionStore {
     /// this cannot invert the `WORLD` shard -> `map` shard order that
     /// `publish_section` and `store_patch` share.
     fn ensure_column(&self, dim: DimId, key: DimChunkKey) {
-        let mut order = self.order.lock().unwrap_or_else(|e| e.into_inner());
+        let mut order = self.order.lock_unpoison();
         let seq = current_gen_seq();
         if self.generation.swap(seq, Ordering::Relaxed) != seq {
             self.map.clear();
@@ -28153,7 +27984,7 @@ impl SectionStore {
     /// at a time, and never called with a `WORLD` shard held.
     fn evict_to_cap(&self) {
         let limit = section_store_cap();
-        let mut order = self.order.lock().unwrap_or_else(|e| e.into_inner());
+        let mut order = self.order.lock_unpoison();
         while order.len() > limit {
             let Some(old) = order.pop_front() else {
                 break;
@@ -28166,8 +27997,7 @@ impl SectionStore {
     #[cfg(all(test, megu_vanilla_data))]
     fn remove_column(&self, key: &DimChunkKey) -> Option<LiveColumn> {
         self.order
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|k| k != key);
         SECTION_PUBLISH_EPOCH.fetch_add(1, Ordering::Relaxed);
         self.map.remove(key)
@@ -28179,8 +28009,7 @@ impl SectionStore {
     fn insert_column(&self, key: DimChunkKey, column: LiveColumn) {
         self.map.insert(key, column);
         self.order
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push_back(key);
         SECTION_PUBLISH_EPOCH.fetch_add(1, Ordering::Relaxed);
     }
@@ -28196,7 +28025,7 @@ impl SectionStore {
 fn clear_derived_chunk_caches() -> usize {
     if let Some(all) = MAP_CHUNK_CACHE.get() {
         for slot in all.shards.iter() {
-            let mut shard = slot.lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut shard = slot.lock.lock_unpoison();
             shard.map.clear();
             shard.order.clear();
         }
@@ -28204,22 +28033,21 @@ fn clear_derived_chunk_caches() -> usize {
     op_bands().clear();
     let dropped = section_store().clear();
     {
-        let mut cache = sky_floors_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = sky_floors_cache().lock_unpoison();
         cache.map.clear();
         cache.order.clear();
     }
-    *live_light_cache().lock().unwrap_or_else(|e| e.into_inner()) = LiveLightCache::default();
-    *gen_light_cache().lock().unwrap_or_else(|e| e.into_inner()) = GenLightCache::default();
-    live_light_engines().lock().unwrap_or_else(|e| e.into_inner()).clear();
-    pending_light_edits().lock().unwrap_or_else(|e| e.into_inner()).clear();
-    chunk_versions().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    *live_light_cache().lock_unpoison() = LiveLightCache::default();
+    *gen_light_cache().lock_unpoison() = GenLightCache::default();
+    live_light_engines().lock_unpoison().clear();
+    pending_light_edits().lock_unpoison().clear();
+    chunk_versions().lock_unpoison().clear();
     chunk_opacity_versions()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .clear();
     CHUNK_VERSION_SEQ.fetch_add(1, Ordering::Relaxed);
     if let Some(biomes) = BIOME_COLUMN_CACHE.get() {
-        let mut guard = biomes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = biomes.lock_unpoison();
         guard.map.clear();
         guard.order.clear();
     }
@@ -28454,7 +28282,7 @@ pub(crate) fn publish_chunk_emitters(
     feature_heights: Option<[i32; 256]>,
 ) {
     let store = published_emitters_store();
-    let mut inner = store.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let mut inner = store.inner.lock_unpoison();
     let seq = current_gen_seq();
     if store.generation.swap(seq, Ordering::Relaxed) != seq {
         inner.0.clear();
@@ -28481,7 +28309,7 @@ pub(crate) fn publish_chunk_emitters(
 pub(crate) fn seed_published_emitters(dim: DimId, coords: &[(i32, i32)], gen: &mut GenSources) {
     let store = published_emitters_store();
     let seq = current_gen_seq();
-    let inner = store.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let inner = store.inner.lock_unpoison();
     if store.generation.load(Ordering::Relaxed) != seq {
         return;
     }
@@ -28501,7 +28329,7 @@ pub(crate) fn seed_published_emitters(dim: DimId, coords: &[(i32, i32)], gen: &m
 fn published_chunk_cols(dim: DimId, cx: i32, cz: i32) -> Option<std::sync::Arc<worldgen::ChunkCols>> {
     let store = published_emitters_store();
     let seq = current_gen_seq();
-    let inner = store.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let inner = store.inner.lock_unpoison();
     if store.generation.load(Ordering::Relaxed) != seq {
         return None;
     }
@@ -28520,7 +28348,7 @@ fn published_chunk_height_meta(
 ) -> Option<(std::sync::Arc<worldgen::ChunkCols>, [i32; 256])> {
     let store = published_emitters_store();
     let seq = current_gen_seq();
-    let inner = store.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let inner = store.inner.lock_unpoison();
     if store.generation.load(Ordering::Relaxed) != seq {
         return None;
     }
@@ -29051,8 +28879,7 @@ fn chunk_opacity_versions() -> &'static LockedMap<DimChunkKey, u64> {
 
 fn chunk_version_dim(dim: DimId, cx: i32, cz: i32) -> u64 {
     chunk_versions()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&(dim, cx, cz))
         .copied()
         .unwrap_or(0)
@@ -29060,8 +28887,7 @@ fn chunk_version_dim(dim: DimId, cx: i32, cz: i32) -> u64 {
 
 fn chunk_opacity_version_dim(dim: DimId, cx: i32, cz: i32) -> u64 {
     chunk_opacity_versions()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&(dim, cx, cz))
         .copied()
         .unwrap_or(0)
@@ -29086,13 +28912,11 @@ fn bump_world_epoch_dim_opts(dim: DimId, x: i32, z: i32, blocking_changed: bool)
         }
     }
     chunk_versions()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .insert((dim, x >> 4, z >> 4), seq);
     if blocking_changed {
         chunk_opacity_versions()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert((dim, x >> 4, z >> 4), seq);
     }
     // Retire cached `lod_v1` frames for the written chunk promptly; the epoch
@@ -29122,7 +28946,7 @@ fn cached_chunk_biomes(
     let seq = current_gen_seq();
     let cache = BIOME_COLUMN_CACHE.get_or_init(|| Mutex::new(BiomeColumnCache::default()));
     {
-        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = cache.lock_unpoison();
         if guard.generation != seq {
             guard.map.clear();
             guard.order.clear();
@@ -29143,7 +28967,7 @@ fn cached_chunk_biomes(
         cols.push(b);
     }
     let arc = std::sync::Arc::new(cols);
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = cache.lock_unpoison();
     if guard.generation == seq
         && guard
             .map
@@ -29307,8 +29131,7 @@ fn sky_floors_dim(
     let __t = chunkprof::enabled().then(std::time::Instant::now);
     let epoch = chunk_opacity_version_dim(dim, cx, cz);
     if let Some(floors) = sky_floors_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get((dim, cx, cz), epoch)
     {
         if let Some(t) = __t {
@@ -29466,8 +29289,7 @@ fn sky_floors_dim(
         );
     }
     sky_floors_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .put((dim, cx, cz), epoch, floors);
     if let Some(t) = __t {
         chunkprof::add(&chunkprof::FLOORS, t);
@@ -30479,8 +30301,7 @@ fn state_chunk_packet_get_or_build(
 ) -> Vec<u8> {
     let expected_gen = {
         let mut cache = state_chunk_packet_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         match cache.try_get(packet_key) {
             Ok(frame) => return frame.to_vec(),
             Err(generation) => generation,
@@ -30493,8 +30314,7 @@ fn state_chunk_packet_get_or_build(
     // deadlock and lets chunk-delivery workers encode in parallel.
     let built = build();
     let _ = state_chunk_packet_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .insert_if_generation(packet_key, expected_gen, built.as_slice());
     built
 }
@@ -30547,13 +30367,11 @@ fn map_chunk_lane(cx: i32, cz: i32, dim: DimId, gen: &mut GenSources, occluded: 
         // Release the cache mutex before encoding so `build_map_chunk_lane` never
         // acquires `SAVE_LOCK` while holding `state_chunk_packet_cache()`.
         let expected_gen = state_chunk_packet_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .bump_chunk(dim.raw(), cx, cz);
         let built = build_map_chunk_lane(cx, cz, dim, gen, occluded);
         let _ = state_chunk_packet_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert_if_generation(packet_key, expected_gen, built.as_slice());
         built
     };
@@ -31463,8 +31281,7 @@ fn note_light_edit(dim: DimId, pos: Position, old: u32, new: u32) {
     let Some(reg) = breg() else { return };
     if reg.opacity_of(old) == 15 && reg.opacity_of(new) < 15 && ac_anti_fullbright_enabled() {
         light_reveals()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .entry(dim)
             .or_default()
             .push(pos);
@@ -31473,8 +31290,7 @@ fn note_light_edit(dim: DimId, pos: Position, old: u32, new: u32) {
     let new = light_properties(reg, new);
     if old != new {
         pending_light_edits()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .entry(dim)
             .or_default()
             .entry(pos)
@@ -31516,7 +31332,7 @@ fn live_light_cache() -> &'static Mutex<LiveLightCache> {
 
 fn settled_live_light(dim: DimId, cx: i32, cz: i32) -> Option<Arc<SettledLiveLight>> {
     let light = {
-        let cache = live_light_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let cache = live_light_cache().lock_unpoison();
         if cache.generation != current_gen_seq() {
             return None;
         }
@@ -31534,8 +31350,7 @@ fn settled_live_light(dim: DimId, cx: i32, cz: i32) -> Option<Arc<SettledLiveLig
 /// light is keyed on this tuple instead, so those writes do not evict it.
 fn chunk_light_versions_3x3(dim: DimId, cx: i32, cz: i32) -> [u64; 9] {
     let guard = chunk_opacity_versions()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     let mut out = [0u64; 9];
     let mut i = 0;
     for dx in -1..=1 {
@@ -31628,7 +31443,7 @@ fn gen_light_cache() -> &'static Mutex<GenLightCache> {
 fn published_chunk_3x3_populated(dim: DimId, cx: i32, cz: i32) -> bool {
     let store = published_emitters_store();
     let seq = current_gen_seq();
-    let inner = store.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let inner = store.inner.lock_unpoison();
     if store.generation.load(Ordering::Relaxed) != seq {
         return false;
     }
@@ -31668,7 +31483,7 @@ fn stored_gen_sky_light(dim: DimId, cx: i32, cz: i32) -> Option<Vec<[u8; 2048]>>
         return None;
     }
     let versions = chunk_light_versions_3x3(dim, cx, cz);
-    let cache = gen_light_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let cache = gen_light_cache().lock_unpoison();
     if cache.generation != current_gen_seq() {
         return None;
     }
@@ -31692,7 +31507,7 @@ fn stored_gen_block_light(
         return None;
     }
     let versions = chunk_light_versions_3x3(dim, cx, cz);
-    let cache = gen_light_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let cache = gen_light_cache().lock_unpoison();
     if cache.generation != current_gen_seq() {
         return None;
     }
@@ -31718,7 +31533,7 @@ fn store_gen_light(
     sky: Option<Vec<[u8; 2048]>>,
     block: Option<Vec<[u8; 2048]>>,
 ) {
-    let mut cache = gen_light_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let mut cache = gen_light_cache().lock_unpoison();
     let seq = current_gen_seq();
     if cache.generation != seq {
         cache.chunks.clear();
@@ -31900,8 +31715,7 @@ fn live_light_engines() -> &'static Mutex<HashMap<DimId, LiveLightEngine>> {
 /// so this stage call is a single nonblocking send.
 fn apply_queued_light_updates() {
     if pending_light_edits()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .is_empty()
     {
         return;
@@ -31918,8 +31732,7 @@ fn light_worker() -> &'static std::sync::mpsc::Sender<()> {
             .spawn(move || {
                 while rx.recv().is_ok() {
                     while !pending_light_edits()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .lock_unpoison()
                         .is_empty()
                     {
                         light_pass_once();
@@ -31950,19 +31763,17 @@ struct LightPassPlan {
 fn light_pass_once() {
     let mut pending = std::mem::take(
         &mut *pending_light_edits()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()),
+            .lock_unpoison(),
     );
     let audience = client_snapshot();
     let mut held: HashMap<DimId, HashSet<Chunk>> = HashMap::new();
     for client in &audience {
         // Do not hold the dimension lock while waiting on a chunk stream.
-        let dim = *client.dim.lock().unwrap_or_else(|e| e.into_inner());
+        let dim = *client.dim.lock_unpoison();
         held.entry(dim).or_default().extend(
             client
                 .chunks
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .iter()
                 .copied(),
         );
@@ -31987,8 +31798,7 @@ fn light_pass_once() {
         plans.clear();
         {
             let engines = live_light_engines()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             for (&dim, edits) in &pending {
                 let (old, new): (HashMap<_, _>, Vec<_>) = edits
                     .iter()
@@ -32147,8 +31957,7 @@ fn light_pass_once() {
         // Fold in edits queued while reading so the retry plans for them too.
         let more = std::mem::take(
             &mut *pending_light_edits()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()),
+                .lock_unpoison(),
         );
         for (dim, edits) in more {
             pending.entry(dim).or_default().extend(edits);
@@ -32156,8 +31965,7 @@ fn light_pass_once() {
     }
 
     let mut engines = live_light_engines()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     for (plan, snapshots) in plans.into_iter().zip(snapshots) {
         let LightPassPlan {
             dim,
@@ -32234,7 +32042,7 @@ fn light_pass_once() {
         let updates = entry.engine.edit_batch(new, targets);
         let mut settled_keys: Vec<DimChunkKey> = Vec::new();
         {
-            let mut cache = live_light_cache().lock().unwrap_or_else(|e| e.into_inner());
+            let mut cache = live_light_cache().lock_unpoison();
             if cache.generation != generation {
                 *cache = LiveLightCache {
                     generation,
@@ -32269,7 +32077,7 @@ fn light_pass_once() {
         // Once a chunk's light settles into `LiveLightCache`, any generation-fallback
         // entry in `GenLightCache` is shadowed and redundant; evict it immediately.
         if !settled_keys.is_empty() {
-            let mut gen_cache = gen_light_cache().lock().unwrap_or_else(|e| e.into_inner());
+            let mut gen_cache = gen_light_cache().lock_unpoison();
             let mut removed = false;
             for key in &settled_keys {
                 if gen_cache.chunks.remove(key).is_some() {
@@ -32311,8 +32119,7 @@ fn light_pass_once() {
             Vec::new()
         } else {
             light_reveals()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .remove(&dim)
                 .unwrap_or_default()
         };
@@ -32516,8 +32323,7 @@ fn broadcast_admin_feedback(source: &str, message: &str) {
         return;
     }
     let connected: Vec<Arc<Client>> = clients()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .clone();
     if connected.is_empty() {
         return;
@@ -32526,12 +32332,11 @@ fn broadcast_admin_feedback(source: &str, message: &str) {
     let payload = system_chat(&formatted);
     for client in connected {
         let is_op = ops_registry()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .is_op(&client.name);
         if is_op {
             let _ = send_packet(
-                &mut client.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                &mut client.sock.lock_unpoison(),
                 0x6c,
                 payload.clone(),
             );
@@ -32845,6 +32650,7 @@ pub(crate) mod chunkprof {
 }
 
 pub(crate) mod tickprof {
+    use megu_core::MutexExt;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Mutex;
     use std::sync::OnceLock;
@@ -32861,7 +32667,7 @@ pub(crate) mod tickprof {
     }
     pub(crate) fn add(name: &'static str, elapsed: std::time::Duration) {
         let v = NS.get_or_init(|| Mutex::new(Vec::new()));
-        let mut v = v.lock().unwrap_or_else(|e| e.into_inner());
+        let mut v = v.lock_unpoison();
         match v.iter_mut().find(|(n, _)| *n == name) {
             Some(e) => e.1 += elapsed.as_nanos() as u64,
             None => v.push((name, elapsed.as_nanos() as u64)),
@@ -32874,7 +32680,7 @@ pub(crate) mod tickprof {
         let n = TICKS.swap(0, Ordering::Relaxed).max(1) as f64;
         let v = NS.get_or_init(|| Mutex::new(Vec::new()));
         let mut rows: Vec<(&str, f64)> = {
-            let mut v = v.lock().unwrap_or_else(|e| e.into_inner());
+            let mut v = v.lock_unpoison();
             let rows = v
                 .iter()
                 .map(|(name, ns)| (*name, *ns as f64 / 1e6 / n))
@@ -32940,7 +32746,7 @@ fn live_balancer() -> &'static Mutex<AutoLoadBalancer> {
 /// Feed the smoother one measured tick duration and publish the stage it
 /// settles on. The tick loop is the only caller outside tests.
 fn observe_live_tick(work: Duration) -> LoadBudget {
-    let mut balancer = live_balancer().lock().unwrap_or_else(|e| e.into_inner());
+    let mut balancer = live_balancer().lock_unpoison();
     let budget = balancer.observe(work);
     LIVE_BUDGET_STAGE.store(balancer.stage(), Ordering::Relaxed);
     budget
@@ -32968,11 +32774,10 @@ fn operator_max_players() -> usize {
 /// the balancer and the region are each taken only inside their own lock.
 fn operator_health_snapshot() -> OperatorHealthSnapshot {
     let mspt_ms = live_balancer()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .mspt();
     let players = client_snapshot();
-    let loaded_chunks = region().lock().unwrap_or_else(|e| e.into_inner()).hot.len();
+    let loaded_chunks = region().lock_unpoison().hot.len();
     OperatorHealthSnapshot {
         mspt_ms,
         tps: tps_of(mspt_ms),
@@ -33035,8 +32840,7 @@ fn run_restart_command(args: &[&str]) -> String {
     };
     let now_tick = TICK_IDX.load(Ordering::Relaxed);
     let mut ctrl = restart_controller()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     match parsed {
         RestartCommand::Cancel => {
             if ctrl.cancel() {
@@ -33103,8 +32907,7 @@ fn handle_restart_tick_outcome(outcome: RestartTickOutcome) {
 fn restart_countdown_tick() {
     let now_tick = TICK_IDX.load(Ordering::Relaxed);
     let outcome = restart_controller()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .tick(now_tick);
     handle_restart_tick_outcome(outcome);
 }
@@ -33230,14 +33033,13 @@ fn dwal_flush_pending() {
     if !DWAL_ON.load(Ordering::Relaxed) {
         return;
     }
-    let mut journal = live_dwal().lock().unwrap_or_else(|e| e.into_inner());
+    let mut journal = live_dwal().lock_unpoison();
     let Some(wal) = journal.as_mut() else {
         return;
     };
     let records: Vec<DeltaWalRecord> = {
         let mut pending = per_tick_wal_buffer()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         if pending.is_empty() {
             return;
         }
@@ -33264,8 +33066,7 @@ fn dwal_flush_pending() {
             // `or_insert` keeps any newer state a concurrent edit committed
             // for the same cell while the batch was in flight.
             let mut pending = per_tick_wal_buffer()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             for record in records {
                 let DeltaWalRecord::BlockSet {
                     dim,
@@ -33298,8 +33099,7 @@ fn dwal_note_block_set(dim: DimId, x: i32, y: i32, z: i32, state: u32) {
         return;
     }
     let mut pending = per_tick_wal_buffer()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     pending.insert((dim, x, y, z), state);
     if pending.len() >= PER_TICK_WAL_CAP {
         drop(pending);
@@ -33321,7 +33121,7 @@ fn dwal_save_checkpointed(dir: &std::path::Path) -> Result<(), String> {
     if SAVE_GUARD.with(|g| g.get()) {
         return Err("world save called inside an ownership transition".into());
     }
-    let _writer = SAVE_WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    let _writer = SAVE_WRITER.lock_unpoison();
     let _session_lock = lock_world_save_dir(dir)?;
     let epoch_at_start = with_save_guard(|| {
         dwal_flush_pending();
@@ -33332,8 +33132,8 @@ fn dwal_save_checkpointed(dir: &std::path::Path) -> Result<(), String> {
         }
         Ok::<u64, String>(epoch)
     })?;
-    let _save = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut journal = live_dwal().lock().unwrap_or_else(|e| e.into_inner());
+    let _save = SAVE_LOCK.lock_unpoison();
+    let mut journal = live_dwal().lock_unpoison();
     if WORLD_PERSIST_DIRTY_EPOCH.load(Ordering::Acquire) == epoch_at_start {
         if let Some(wal) = journal.as_mut() {
             let checkpoint_seq = wal.next_seq();
@@ -33409,7 +33209,7 @@ fn dwal_boot_recover_and_arm() {
     }
     match DeltaWalJournal::open(&path) {
         Ok(wal) => {
-            *live_dwal().lock().unwrap_or_else(|e| e.into_inner()) = Some(wal);
+            *live_dwal().lock_unpoison() = Some(wal);
             DWAL_ON.store(true, Ordering::Relaxed);
             eprintln!("[spine] delta WAL armed at {}", path.display());
         }
@@ -33477,7 +33277,7 @@ fn mob_spawn_permitted(slot: usize, scale: f64) -> bool {
     if scale >= 1.0 {
         return true;
     }
-    let mut credit = MOB_SPAWN_CREDIT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut credit = MOB_SPAWN_CREDIT.lock_unpoison();
     credit[slot] += scale;
     if credit[slot] >= 1.0 {
         credit[slot] -= 1.0;
@@ -33502,7 +33302,7 @@ fn start_lan_announcer(port: u16) {
     let motd = std::env::var("MEGU_MOTD").unwrap_or_else(|_| "megu".into());
     match LanAnnouncer::start(&motd, port) {
         Ok(announcer) => {
-            *LAN_ANNOUNCER.lock().unwrap_or_else(|e| e.into_inner()) = Some(announcer);
+            *LAN_ANNOUNCER.lock_unpoison() = Some(announcer);
             eprintln!("[lan] advertising \"{motd}\" on port {port}");
         }
         Err(error) => eprintln!("[lan] multicast announcement unavailable: {error}"),
@@ -33511,8 +33311,7 @@ fn start_lan_announcer(port: u16) {
 
 fn stop_lan_announcer() {
     if let Some(announcer) = LAN_ANNOUNCER
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .take()
     {
         announcer.stop();
@@ -33593,7 +33392,7 @@ fn start_gs4_query(bind: &str, game_port: u16) {
     let stop = Arc::new(AtomicBool::new(false));
     match spawn_gs4_query_thread(&format!("{bind}:{port}"), snapshot_fn, stop.clone()) {
         Ok((addr, join)) => {
-            *GS4_QUERY.lock().unwrap_or_else(|e| e.into_inner()) = Some(Gs4QueryHandle {
+            *GS4_QUERY.lock_unpoison() = Some(Gs4QueryHandle {
                 stop,
                 join: Some(join),
             });
@@ -33608,7 +33407,7 @@ fn start_gs4_query(bind: &str, game_port: u16) {
 // thread with it.
 fn stop_gs4_query() {
     // Dropping the handle flips the flag and joins the responder thread.
-    GS4_QUERY.lock().unwrap_or_else(|e| e.into_inner()).take();
+    GS4_QUERY.lock_unpoison().take();
 }
 
 /// Take a pre-load Anvil snapshot into `MEGU_ANVIL_BACKUP_DIR` when configured.
@@ -33650,13 +33449,13 @@ fn compute_safe_initial_world_spawn() -> (f64, f64, f64) {
 /// duration is left alone, and the 0x76 notification reaches the player and
 /// their trackers — the same wire shape `live_mob_player_effect` sends.
 fn w_be_grant_effect(client: &Client, id: i32, amp: i32, game_ticks: i32) {
-    if !matches!(*client.gm.lock().unwrap_or_else(|e| e.into_inner()), 0 | 2)
-        || *client.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0
+    if !matches!(*client.gm.lock_unpoison(), 0 | 2)
+        || *client.hp.lock_unpoison() <= 0.0
     {
         return;
     }
     let ticks = server_ticks(game_ticks.max(0) as u64) as i32;
-    let mut effects = client.effs.lock().unwrap_or_else(|e| e.into_inner());
+    let mut effects = client.effs.lock_unpoison();
     if effects
         .iter()
         .any(|effect| effect.id == id && effect.amp >= amp && effect.left >= ticks)
@@ -33703,14 +33502,14 @@ fn world_block_entity_tick() {
             let players: Vec<Arc<Client>> = clients
                 .iter()
                 .filter(|c| {
-                    !c.is_spectator() && *c.dim.lock().unwrap_or_else(|e| e.into_inner()) == dim
+                    !c.is_spectator() && *c.dim.lock_unpoison() == dim
                 })
                 .cloned()
                 .collect();
             let positions: Vec<[f64; 3]> = players
                 .iter()
                 .map(|c| {
-                    let p = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
+                    let p = *c.pos.lock_unpoison();
                     [p.0, p.1, p.2]
                 })
                 .collect();
@@ -33812,8 +33611,7 @@ fn forceloaded_dim() -> DimId {
 fn forceloaded_dim_chunks() -> Vec<DimChunkKey> {
     let dim = forceloaded_dim();
     forceloaded()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .iter()
         .map(|&(cx, cz)| (dim, cx, cz))
         .collect()
@@ -33866,14 +33664,12 @@ fn auto_unload_tick() {
     }
     let active = live_client_view_chunks();
     let forced = forceloaded()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .clone();
     // Restore any chunk that was previously parked in `evicted_regions` when a
     // client's view window or `/forceload` re-enters it.
     let has_parked = !evicted_regions()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .is_empty();
     if has_parked {
         for (dim, cx, cz) in active.iter().copied().chain(forceloaded_dim_chunks()) {
@@ -34019,7 +33815,7 @@ mod chunk_unload_overlay_tests {
 /// two zombies (etype 124) appear on the surface near spawn; a world that
 /// already restored mobs from a save is never re-seeded.
 fn seed_debug_mobs(enabled: bool) {
-    if !enabled || !mobs().lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+    if !enabled || !mobs().lock_unpoison().is_empty() {
         return;
     }
     // (etype, x, z): 22=cow, 124=zombie (1.21.1 entity ids)
@@ -34051,7 +33847,7 @@ fn take_claim_sync_frames() -> Vec<megu_server_files::claims::ClaimsWireFrame> {
     // The guard is released before any socket or client lock is touched: the
     // claim store is only read here, and the send path below must not run
     // under it.
-    let mut store = lock_recover(live_claims());
+    let mut store = live_claims().lock_unpoison();
     store.world.drain_wire_frames()
 }
 
@@ -34075,7 +33871,7 @@ fn claims_sync_tick() {
         };
         fanout_packet_in(
             &audience,
-            |c| *c.dim.lock().unwrap_or_else(|e| e.into_inner()) == dim,
+            |c| *c.dim.lock_unpoison() == dim,
             0x19,
             &frame.body,
             &mut shared,
@@ -34112,7 +33908,7 @@ mod claims_sync_wire_tests {
     }
 
     fn reset_claim_store() {
-        let mut store = lock_recover(live_claims());
+        let mut store = live_claims().lock_unpoison();
         store.clear();
     }
 
@@ -34132,8 +33928,7 @@ mod claims_sync_wire_tests {
         impl std::ops::Drop for ClaimsFixture {
             fn drop(&mut self) {
                 clients()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .retain(|c| c.eid != 8_123_457 && c.eid != 8_123_458);
                 reset_claim_store();
             }
@@ -34142,17 +33937,16 @@ mod claims_sync_wire_tests {
         reset_claim_store();
 
         let (here, mut here_rx) = effect_tests::client_pair_with_eid(8_123_457);
-        *here.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Overworld;
+        *here.dim.lock_unpoison() = DimId::Overworld;
         let (elsewhere, mut elsewhere_rx) = effect_tests::client_pair_with_eid(8_123_458);
-        *elsewhere.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Nether;
+        *elsewhere.dim.lock_unpoison() = DimId::Nether;
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .extend([Arc::new(here), Arc::new(elsewhere)]);
 
         let owner = "00000000-0000-0000-0000-000000c1a1a1".to_owned();
         {
-            let mut store = lock_recover(live_claims());
+            let mut store = live_claims().lock_unpoison();
             let _ = store.insert(
                 (DimId::Overworld, 5, -7),
                 LiveClaimRecord {
@@ -34263,8 +34057,7 @@ mod claims_sync_wire_tests {
     impl std::ops::Drop for ClaimsChannelFixture {
         fn drop(&mut self) {
             clients()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .retain(|c| !self.eids.contains(&c.eid));
             for eid in &self.eids {
                 client_megu_channels_forget(*eid);
@@ -34295,12 +34088,11 @@ mod claims_sync_wire_tests {
         owner.uuid = [0x21; 16];
         owner.name = "claims-owner".to_owned();
         let owner_name = owner.name.clone();
-        *owner.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Overworld;
-        *owner.pos.lock().unwrap_or_else(|e| e.into_inner()) = (0.5, 70.0, 0.5, 0.0, 0.0, true);
+        *owner.dim.lock_unpoison() = DimId::Overworld;
+        *owner.pos.lock_unpoison() = (0.5, 70.0, 0.5, 0.0, 0.0, true);
         let owner = Arc::new(owner);
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(owner.clone());
 
         // The roster resolves a UUID to the name the claim matrix is keyed on,
@@ -34308,7 +34100,7 @@ mod claims_sync_wire_tests {
         let target_uuid = "00000000-0000-0000-0000-0000000f41e2".to_owned();
         let target_name = "friend".to_owned();
         {
-            let mut store = lock_recover(live_claims());
+            let mut store = live_claims().lock_unpoison();
             store
                 .world
                 .record_player_seen(&target_uuid, &target_name, 0);
@@ -34322,7 +34114,7 @@ mod claims_sync_wire_tests {
             &c2s_frame(megu_proto::claims_wire::CHANNEL_MEGU_CLAIMS_V1, &claim),
         );
         {
-            let store = lock_recover(live_claims());
+            let store = live_claims().lock_unpoison();
             let record = store
                 .get(&(DimId::Overworld, 3, -7))
                 .expect("the GUI claim landed in the live store");
@@ -34379,7 +34171,7 @@ mod claims_sync_wire_tests {
             );
         }
         {
-            let store = lock_recover(live_claims());
+            let store = live_claims().lock_unpoison();
             let perms = store
                 .world
                 .protection_config(&owner_name, &SubClaimId::main())
@@ -34447,7 +34239,7 @@ mod claims_sync_wire_tests {
             &c2s_frame(megu_proto::claims_wire::CHANNEL_MEGU_CLAIMS_V1, &explosions),
         );
         {
-            let store = lock_recover(live_claims());
+            let store = live_claims().lock_unpoison();
             let perms = store
                 .world
                 .protection_config(&owner_name, &SubClaimId::main())
@@ -34474,7 +34266,7 @@ mod claims_sync_wire_tests {
             &c2s_frame(megu_proto::claims_wire::CHANNEL_MEGU_CLAIMS_V1, &unclaim),
         );
         assert!(
-            lock_recover(live_claims())
+            live_claims().lock_unpoison()
                 .get(&(DimId::Overworld, 3, -7))
                 .is_none(),
             "the GUI unclaim removed the live record"
@@ -34511,13 +34303,13 @@ mod claims_sync_wire_tests {
         let (mut joiner, mut rx) = effect_tests::client_pair_with_eid(8_123_472);
         joiner.uuid = [0x22; 16];
         joiner.name = "claims-joiner".to_owned();
-        *joiner.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Overworld;
+        *joiner.dim.lock_unpoison() = DimId::Overworld;
         let joiner = Arc::new(joiner);
 
         // A claim another player staked before this one joined.
         let neighbour = "someone-else".to_owned();
         {
-            let mut store = lock_recover(live_claims());
+            let mut store = live_claims().lock_unpoison();
             let _ = store.insert(
                 (DimId::Overworld, 2, 5),
                 LiveClaimRecord {
@@ -35183,7 +34975,7 @@ fn send_dynamic_mod_menu_open(
     open: &ServerDynamicMenuOpen,
 ) -> Result<(), ServerMenuOpenError> {
     let body = mod_menu_open_payload(open)?;
-    let mut socket = c.sock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut socket = c.sock.lock_unpoison();
     if let Err(error) = send_packet(&mut socket, 0x19, body) {
         // Observable: a screen that never arrived is not a silent no-op.
         eprintln!(
@@ -35220,8 +35012,7 @@ fn declare_mod_dynamic_menu(block: Option<&str>, open: ServerDynamicMenuOpen) ->
     }
     let menu_id = open.menu_id.clone();
     let mut menus = declared_mod_menus()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     let _ = menus.insert(
         menu_id,
         DeclaredModMenu {
@@ -35235,8 +35026,7 @@ fn declare_mod_dynamic_menu(block: Option<&str>, open: ServerDynamicMenuOpen) ->
 /// The screen declared under `menu_id`, if a loaded mod declared one.
 fn declared_mod_menu(menu_id: &str) -> Option<ServerDynamicMenuOpen> {
     declared_mod_menus()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(menu_id)
         .map(|declared| declared.open.clone())
 }
@@ -35244,8 +35034,7 @@ fn declared_mod_menu(menu_id: &str) -> Option<ServerDynamicMenuOpen> {
 /// The screen the block `block_id` declares, if a loaded mod declared one.
 fn declared_mod_menu_for_block(block_id: &str) -> Option<ServerDynamicMenuOpen> {
     declared_mod_menus()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .values()
         .find(|declared| declared.block.as_deref() == Some(block_id))
         .map(|declared| declared.open.clone())
@@ -35669,8 +35458,7 @@ mod mod_menu_open_wire_tests {
             &mut *player_mechanism_sessions(),
         );
         declared_mod_menus()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .clear();
 
         let (client, mut receiver) = effect_tests::client_pair_with_eid(8_123_459);
@@ -35708,8 +35496,7 @@ mod mod_menu_open_wire_tests {
         assert!(!open_mod_dynamic_menu(&client, "example:undeclared"));
 
         declared_mod_menus()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .clear();
         *player_mechanism_sessions() = saved_sessions;
     }
@@ -35737,7 +35524,7 @@ fn aeronautics_sync_tick() {
         let body = subworld_sync_custom_payload(&payload);
         for client in client_snapshot()
             .iter()
-            .filter(|client| *client.dim.lock().unwrap_or_else(|e| e.into_inner()) == dim)
+            .filter(|client| *client.dim.lock_unpoison() == dim)
         {
             if let Ok(mut socket) = client.sock.lock() {
                 let _ = send_packet(&mut socket, 0x19, body.clone());
@@ -35759,11 +35546,11 @@ fn broadcast_seen_net_budget<F: Fn(&Client) -> (i64, Vec<u8>)>(
     let tick = TICK_IDX.load(Ordering::Relaxed);
     let mut shared = None;
     for client in client_snapshot().iter() {
-        let seen = client.seen.lock().unwrap_or_else(|e| e.into_inner());
+        let seen = client.seen.lock_unpoison();
         if !seen.contains(&eid) {
             continue;
         }
-        let p = *client.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let p = *client.pos.lock_unpoison();
         let yaw = (p.3 as f64).to_radians();
         let pitch = (p.4 as f64).to_radians();
         let fwd = [
@@ -35809,29 +35596,25 @@ fn can_short_circuit_idle_tick(online_players: usize) -> bool {
         return false;
     }
     if !forceloaded()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .is_empty()
     {
         return false;
     }
     if !actors()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .is_empty()
     {
         return false;
     }
     if !pending_blocks()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .is_empty()
     {
         return false;
     }
     pending_light_edits()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .values()
         .all(|edits| edits.is_empty())
 }
@@ -35880,8 +35663,7 @@ fn singleplayer_paused() -> bool {
 /// a multiplayer world whatever its game mode says.
 fn lan_open_to_players() -> bool {
     LAN_ANNOUNCER
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .is_some()
 }
 
@@ -35987,8 +35769,7 @@ fn game_tick(mut step: impl FnMut(&'static str, fn())) {
         | LifecycleAction::RejectLogin => {}
     }
     if server_lifecycle()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
+        .lock_unpoison()
         .state()
         == LifecycleState::Sleeping
     {
@@ -35998,8 +35779,7 @@ fn game_tick(mut step: impl FnMut(&'static str, fn())) {
     // queued budget; a sprint always runs. The default is unfrozen, so callers
     // (including tests) that never froze see no change.
     if !tick_controller()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .should_run_game_tick()
     {
         return;
@@ -36171,8 +35951,7 @@ fn game_tick(mut step: impl FnMut(&'static str, fn())) {
     // the sample `debug_sample` subscribers are handed each tick.
     push_debug_tick_sample(wire_us);
     live_hotspot_profiler()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .record_tick_us(wire_us);
     ac_note_server_tick_ms(wire_us / 1000);
     live_observe_server_tick_mspt(f64::from(wire_us) / 1000.0);
@@ -36495,15 +36274,13 @@ fn server_lifecycle() -> &'static Mutex<ServerLifecycleController> {
 
 fn lifecycle_on_tick(now: Instant, online_players: usize) -> LifecycleAction {
     server_lifecycle()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
+        .lock_unpoison()
         .update(now, online_players)
 }
 
 fn lifecycle_wake_on_join() -> LifecycleAction {
     server_lifecycle()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
+        .lock_unpoison()
         .on_incoming_login_attempt("incoming", true)
 }
 
@@ -36731,7 +36508,7 @@ fn tui_enable_cbreak() {
         .filter(|s| !s.is_empty());
     if let Some(state_str) = saved {
         let slot = TUI_SAVED_STTY.get_or_init(|| Mutex::new(None));
-        *slot.lock().unwrap_or_else(|error| error.into_inner()) = Some(state_str);
+        *slot.lock_unpoison() = Some(state_str);
         let _ = std::process::Command::new("stty")
             .args(["-icanon", "-echo", "-isig", "min", "1", "time", "0"])
             .stdin(std::process::Stdio::inherit())
@@ -36746,8 +36523,7 @@ fn tui_enable_cbreak() {}
 fn tui_restore_stty() {
     if let Some(slot) = TUI_SAVED_STTY.get() {
         let saved = slot
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .lock_unpoison()
             .take();
         if let Some(state_str) = saved {
             let _ = std::process::Command::new("stty")
@@ -36887,8 +36663,7 @@ fn restore_tui_terminal() {
 fn operator_status_summary() -> String {
     let health = operator_health_snapshot();
     let report = live_hotspot_profiler()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
+        .lock_unpoison()
         .summary(0);
     format_operator_status_summary(&OperatorStatusSummary {
         tps: report.tps,
@@ -36910,18 +36685,15 @@ fn tui_ingest_live_snapshot(
 ) {
     let health = operator_health_snapshot();
     let report = live_hotspot_profiler()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
+        .lock_unpoison()
         .summary(5);
     let lifecycle = server_lifecycle()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
+        .lock_unpoison()
         .state();
     let (mem_mib, threads, cpu_pct) = sample_self_proc(prev_cpu);
     #[cfg(feature = "mod-suite")]
     let active_mods = live_mod_suite()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
+        .lock_unpoison()
         .reports
         .len() as u64;
     #[cfg(not(feature = "mod-suite"))]
@@ -36953,7 +36725,7 @@ fn start_server_tui(bind: &str, port: u16, identity_mode: &str, startup_summary:
     let options = console_options().clone();
     let state = Arc::new(Mutex::new(ServerTuiState::with_options(&options)));
     {
-        let mut locked = state.lock().unwrap_or_else(|error| error.into_inner());
+        let mut locked = state.lock_unpoison();
         locked.ingest_log_line(&format!(
             "megu v{} listening {bind}:{port} ({identity_mode}, engine {})",
             megu_core::version::TargetVersion::V1_21_1.id(),
@@ -36981,7 +36753,7 @@ fn start_server_tui(bind: &str, port: u16, identity_mode: &str, startup_summary:
             }
             let (cols, rows) = tui_terminal_size();
             let maybe_frame = {
-                let mut locked = state.lock().unwrap_or_else(|error| error.into_inner());
+                let mut locked = state.lock_unpoison();
                 if last_snapshot.elapsed() >= Duration::from_secs(1) {
                     tui_ingest_live_snapshot(&mut locked, &mut prev_cpu);
                     last_snapshot = Instant::now();
@@ -37021,8 +36793,7 @@ fn start_server_tui(bind: &str, port: u16, identity_mode: &str, startup_summary:
                 }
                 let actions = {
                     let mut locked = input_state
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner());
+                        .lock_unpoison();
                     locked.feed_input(&buf[..n])
                 };
                 for action in actions {
@@ -37031,8 +36802,7 @@ fn start_server_tui(bind: &str, port: u16, identity_mode: &str, startup_summary:
                             let is_stop = command.eq_ignore_ascii_case("stop");
                             {
                                 let mut locked = input_state
-                                    .lock()
-                                    .unwrap_or_else(|error| error.into_inner());
+                                    .lock_unpoison();
                                 locked.push_command_echo(&command);
                                 if is_stop {
                                     locked.mark_stopping();
@@ -37049,8 +36819,7 @@ fn start_server_tui(bind: &str, port: u16, identity_mode: &str, startup_summary:
                         }
                         TuiAction::RequestStop => {
                             input_state
-                                .lock()
-                                .unwrap_or_else(|error| error.into_inner())
+                                .lock_unpoison()
                                 .mark_stopping();
                             restore_tui_terminal();
                             let mut none: Option<&Client> = None;
@@ -37134,7 +36903,7 @@ fn place_spawn_bonus_chest(spawn: (f64, f64, f64)) -> bool {
         None,
     );
     {
-        let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        let mut store = unified_block_entities().lock_unpoison();
         let entry = store.container_items_or_insert((dim, pos.0, pos.1, pos.2));
         for (slot, stack) in slots {
             entry.insert(slot, stack);
@@ -37170,8 +36939,7 @@ fn place_spawn_bonus_chest(spawn: (f64, f64, f64)) -> bool {
         pos.1,
         pos.2,
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .container_items((dim, pos.0, pos.1, pos.2))
             .map_or(0, std::collections::HashMap::len)
     );
@@ -37213,8 +36981,7 @@ fn load_modules_config_from_dir(dir: &std::path::Path) -> ModulesConfig {
 /// caller holds the table's lock across the work a gate guards.
 fn active_modules_config() -> ModulesConfig {
     modules_config_cell()
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
+        .read_unpoison()
         .clone()
 }
 
@@ -37240,8 +37007,7 @@ fn install_modules_config(dir: &std::path::Path) -> ModulesConfig {
         eprintln!("[megu] opt-in modules enabled: {}", enabled.join(", "));
     }
     *modules_config_cell()
-        .write()
-        .unwrap_or_else(|e| e.into_inner()) = config;
+        .write_unpoison() = config;
     active_modules_config()
 }
 
@@ -38301,7 +38067,7 @@ fn main() {
                     .flat_map(|x| (oz - halo..oz + n + halo).map(move |z| (x, z)))
                     .collect();
                 {
-                    let mut region = region().lock().unwrap_or_else(|e| e.into_inner());
+                    let mut region = region().lock_unpoison();
                     region.hot = warm.clone();
                     region.warm = warm;
                     region.sig = None;
@@ -38315,8 +38081,7 @@ fn main() {
                     for x in ox..ox + n {
                         for z in oz..oz + n {
                             forceloaded()
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
+                                .lock_unpoison()
                                 .insert((x, z));
                         }
                     }
@@ -38858,7 +38623,7 @@ fn main() {
             // is the preset's layer top (first air), like `getSpawnHeight`.
             let spawn_surface = worldgen::custom_surface_height(DimId::Overworld)
                 .unwrap_or_else(|| worldgen::surface_of(0, 0));
-            *WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner()) =
+            *WORLD_SPAWN.lock_unpoison() =
                 (0.5, spawn_surface as f64 + 0.5, 0.5, 0.0);
             eprintln!("[wg] vanilla datapack worldgen active (seed {})", wg_seed);
             if let Ok(spec) = std::env::var("MEGU_DFDUMP") {
@@ -38913,7 +38678,7 @@ fn main() {
         .then(|| vanilla_initial_world_spawn(DimId::Overworld))
         .flatten();
     let prewarm_spawn_xyz = {
-        let mut spawn = WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+        let mut spawn = WORLD_SPAWN.lock_unpoison();
         if let Some((x, y, z)) = vanilla_spawn {
             *spawn = (f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5, 0.0);
             eprintln!("[spine] vanilla world spawn at {x} {y} {z}");
@@ -39195,7 +38960,7 @@ fn main() {
 /// only — the production `Region::hot`/`warm` stay `CoordSet`.
 #[cfg(test)]
 pub fn test_region() -> RegionSets {
-    let r = region().lock().unwrap_or_else(|e| e.into_inner());
+    let r = region().lock_unpoison();
     (
         r.hot.iter().copied().collect(),
         r.warm.iter().copied().collect(),
@@ -39203,26 +38968,26 @@ pub fn test_region() -> RegionSets {
 }
 #[cfg(test)]
 pub fn set_test_region(hot: HashSet<(i32, i32)>, warm: HashSet<(i32, i32)>) {
-    let mut r = region().lock().unwrap_or_else(|e| e.into_inner());
+    let mut r = region().lock_unpoison();
     r.hot = hot.into_iter().collect();
     r.warm = warm.into_iter().collect();
     r.sig = None;
 }
 #[cfg(test)]
 pub fn set_test_region_warm(warm: HashSet<(i32, i32)>) {
-    let mut r = region().lock().unwrap_or_else(|e| e.into_inner());
+    let mut r = region().lock_unpoison();
     r.warm = warm.into_iter().collect();
     r.sig = None;
 }
 #[cfg(test)]
 pub fn test_region_warm_insert(c: (i32, i32)) {
-    let mut r = region().lock().unwrap_or_else(|e| e.into_inner());
+    let mut r = region().lock_unpoison();
     r.warm.insert(c);
     r.sig = None;
 }
 #[cfg(test)]
 pub fn test_region_warm_remove(c: &(i32, i32)) {
-    let mut r = region().lock().unwrap_or_else(|e| e.into_inner());
+    let mut r = region().lock_unpoison();
     r.warm.remove(c);
     r.sig = None;
 }
@@ -39257,9 +39022,9 @@ mod live_state_test_support {
 
     /// Back to a fresh balancer: `LoadBudget::FULL` and no smoothed overload stage.
     pub(crate) fn reset_live_load_balancer() {
-        *live_balancer().lock().unwrap_or_else(|e| e.into_inner()) = AutoLoadBalancer::new();
+        *live_balancer().lock_unpoison() = AutoLoadBalancer::new();
         LIVE_BUDGET_STAGE.store(0, Ordering::Relaxed);
-        *MOB_SPAWN_CREDIT.lock().unwrap_or_else(|e| e.into_inner()) = [0.0; 6];
+        *MOB_SPAWN_CREDIT.lock_unpoison() = [0.0; 6];
     }
 
 
@@ -39299,6 +39064,7 @@ pub(crate) mod mineshaft {
     pub use megu_worldgen::mineshaft::*;
     #[cfg(all(test, megu_vanilla_data))]
     mod tests {
+        use megu_core::MutexExt;
         include!("mineshaft_tests.rs");
     }
 }
@@ -39322,6 +39088,7 @@ pub(crate) mod structure_template {
     pub use megu_worldgen::structure_template::*;
     #[cfg(all(test, megu_vanilla_data))]
     mod tests {
+        use megu_core::MutexExt;
         include!("structure_template_world_tests.rs");
     }
 }
@@ -39349,14 +39116,14 @@ mod xp_orb_motion_tests {
     #[test]
     fn the_orb_tick_falls_a_hot_orb_and_leaves_a_cold_one_frozen() {
         let _guard = world_guard();
-        let old_xps = std::mem::take(&mut *xps().lock().unwrap_or_else(|e| e.into_inner()));
+        let old_xps = std::mem::take(&mut *xps().lock_unpoison());
         let old_model =
             std::mem::take(&mut *xp_orb_model());
         let (old_hot, old_warm) = test_region();
         // The first orb's chunk is hot; the second one is a chunk away and cold.
         set_test_region(HashSet::from([(0, 0)]), HashSet::new());
         for (eid, x) in [(91_001, 0.5), (91_002, 16.5)] {
-            xps().lock().unwrap_or_else(|e| e.into_inner()).push(Xp {
+            xps().lock_unpoison().push(Xp {
                 eid,
                 x,
                 y: ORB_Y,
@@ -39370,12 +39137,11 @@ mod xp_orb_motion_tests {
             tick_environment_xp_orbs(&region);
         }
         let ys: Vec<(i32, f64)> = xps()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .map(|row| (row.eid, row.y))
             .collect();
-        *xps().lock().unwrap_or_else(|e| e.into_inner()) = old_xps;
+        *xps().lock_unpoison() = old_xps;
         *xp_orb_model() = old_model;
         set_test_region(old_hot, old_warm);
         let hot = ys.iter().find(|(eid, _)| *eid == 91_001).map(|(_, y)| *y);
@@ -39452,24 +39218,24 @@ mod sky_tower_parity_tests {
 
     impl SkyFixture {
         fn take() -> Self {
-            *world_surface_cache().lock().unwrap_or_else(|e| e.into_inner()) =
+            *world_surface_cache().lock_unpoison() =
                 WorldSurfaceCache::default();
             Self {
                 world: world().take_all(),
-                unified: std::mem::take(&mut *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner())),
-                entity_containers: std::mem::take(&mut *entity_containers().lock().unwrap_or_else(|e| e.into_inner())),
-                drops: std::mem::take(&mut *drops().lock().unwrap_or_else(|e| e.into_inner())),
+                unified: std::mem::take(&mut *unified_block_entities().lock_unpoison()),
+                entity_containers: std::mem::take(&mut *entity_containers().lock_unpoison()),
+                drops: std::mem::take(&mut *drops().lock_unpoison()),
                 drop_dims: std::mem::take(
-                    &mut *drop_dims().lock().unwrap_or_else(|e| e.into_inner()),
+                    &mut *drop_dims().lock_unpoison(),
                 ),
-                mobs: std::mem::take(&mut *mobs().lock().unwrap_or_else(|e| e.into_inner())),
-                clients: std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner())),
-                arrows: std::mem::take(&mut *arrows().lock().unwrap_or_else(|e| e.into_inner())),
+                mobs: std::mem::take(&mut *mobs().lock_unpoison()),
+                clients: std::mem::take(&mut *clients().lock_unpoison()),
+                arrows: std::mem::take(&mut *arrows().lock_unpoison()),
                 entity_dims: std::mem::take(
-                    &mut *entity_dims().write().unwrap_or_else(|e| e.into_inner()),
+                    &mut *entity_dims().write_unpoison(),
                 ),
                 generated: std::mem::take(
-                    &mut *generated_content().lock().unwrap_or_else(|e| e.into_inner()),
+                    &mut *generated_content().lock_unpoison(),
                 ),
                 region: test_region(),
                 tick: TICK_IDX.load(Ordering::Relaxed),
@@ -39480,24 +39246,24 @@ mod sky_tower_parity_tests {
     impl std::ops::Drop for SkyFixture {
         fn drop(&mut self) {
             world().restore_all(std::mem::take(&mut self.world));
-            *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.unified);
-            *entity_containers().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.entity_containers);
-            *drops().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.drops);
-            *drop_dims().lock().unwrap_or_else(|e| e.into_inner()) =
+            *unified_block_entities().lock_unpoison() = std::mem::take(&mut self.unified);
+            *entity_containers().lock_unpoison() = std::mem::take(&mut self.entity_containers);
+            *drops().lock_unpoison() = std::mem::take(&mut self.drops);
+            *drop_dims().lock_unpoison() =
                 std::mem::take(&mut self.drop_dims);
-            *mobs().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.mobs);
-            *clients().lock().unwrap_or_else(|e| e.into_inner()) =
+            *mobs().lock_unpoison() = std::mem::take(&mut self.mobs);
+            *clients().lock_unpoison() =
                 std::mem::take(&mut self.clients);
-            *arrows().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.arrows);
-            *entity_dims().write().unwrap_or_else(|e| e.into_inner()) =
+            *arrows().lock_unpoison() = std::mem::take(&mut self.arrows);
+            *entity_dims().write_unpoison() =
                 std::mem::take(&mut self.entity_dims);
-            *generated_content().lock().unwrap_or_else(|e| e.into_inner()) =
+            *generated_content().lock_unpoison() =
                 std::mem::take(&mut self.generated);
             set_test_region(self.region.0.clone(), self.region.1.clone());
             TICK_IDX.store(self.tick, Ordering::Relaxed);
             mob_fall_distances()
                 .clear();
-            *world_surface_cache().lock().unwrap_or_else(|e| e.into_inner()) =
+            *world_surface_cache().lock_unpoison() =
                 WorldSurfaceCache::default();
         }
     }
@@ -39593,19 +39359,18 @@ mod sky_tower_parity_tests {
         let water_bucket = name_to_item("water_bucket").expect("water bucket item");
         let empty_bucket = name_to_item("bucket").expect("empty bucket item");
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert_container_items(key, HashMap::from([(0i16, (water_bucket, 1, Vec::new()))]));
         fire_dispenser_dim(DimId::Overworld, 10, 70, 0, dispenser);
         assert_eq!(block_at(11, 70, 0), water);
         assert_eq!(
-            unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).container_items(key).and_then(|m| m.get(&0)).map(|s| s.0),
+            unified_block_entities().lock_unpoison().container_items(key).and_then(|m| m.get(&0)).map(|s| s.0),
             Some(empty_bucket)
         );
         fire_dispenser_dim(DimId::Overworld, 10, 70, 0, dispenser);
         assert_eq!(block_at(11, 70, 0), 0);
         assert_eq!(
-            unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).container_items(key).and_then(|m| m.get(&0)).map(|s| s.0),
+            unified_block_entities().lock_unpoison().container_items(key).and_then(|m| m.get(&0)).map(|s| s.0),
             Some(water_bucket)
         );
     }
@@ -39707,39 +39472,39 @@ mod sky_tower_parity_tests {
         }
         let zombie = sky_mob(121001, 124, 20.5, 222.0, 20.5, 20.0);
         {
-            let mut pos = zombie.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pos = zombie.pos.lock_unpoison();
             mob_snap_y(&zombie, &mut pos);
         }
-        assert_eq!(*zombie.hp.lock().unwrap_or_else(|e| e.into_inner()), 1.0);
+        assert_eq!(*zombie.hp.lock_unpoison(), 1.0);
 
         let dying = sky_mob(121002, 124, 21.5, 224.0, 20.5, 20.0);
-        mobs().lock().unwrap_or_else(|e| e.into_inner()).push(dying.clone());
+        mobs().lock_unpoison().push(dying.clone());
         {
-            let mut pos = dying.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pos = dying.pos.lock_unpoison();
             mob_snap_y(&dying, &mut pos);
         }
         assert!(
-            !mobs().lock().unwrap_or_else(|e| e.into_inner()).iter().any(|m| m.eid == dying.eid),
+            !mobs().lock_unpoison().iter().any(|m| m.eid == dying.eid),
             "a lethal landing must route through environmental death immediately"
         );
 
         for (eid, etype) in [(121003, 57), (121004, 19)] {
             let immune = sky_mob(eid, etype, 22.5 + f64::from(eid - 121003), 224.0, 20.5, 20.0);
             {
-                let mut pos = immune.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let mut pos = immune.pos.lock_unpoison();
                 mob_snap_y(&immune, &mut pos);
             }
-            assert_eq!(*immune.hp.lock().unwrap_or_else(|e| e.into_inner()), 20.0);
+            assert_eq!(*immune.hp.lock_unpoison(), 20.0);
         }
 
         let water = test_water_state();
         set_block(26, 200, 20, water);
         let wet = sky_mob(121005, 124, 26.5, 222.0, 20.5, 20.0);
         {
-            let mut pos = wet.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pos = wet.pos.lock_unpoison();
             mob_snap_y(&wet, &mut pos);
         }
-        assert_eq!(*wet.hp.lock().unwrap_or_else(|e| e.into_inner()), 20.0);
+        assert_eq!(*wet.hp.lock_unpoison(), 20.0);
     }
 
     #[test]
@@ -39753,7 +39518,7 @@ mod sky_tower_parity_tests {
         let pos = [30.5, 64.0625, 30.5];
         let uuid = [77u8; 16];
         let deid = 122001;
-        drops().lock().unwrap_or_else(|e| e.into_inner()).push(Drop {
+        drops().lock_unpoison().push(Drop {
             eid: deid,
             x: 30.5,
             y: 66.0,
@@ -39766,16 +39531,15 @@ mod sky_tower_parity_tests {
             thrower: None,
         });
         drop_dims()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(deid, DimId::Overworld);
         assert!(hopper_minecart_suck(DimId::Overworld, uuid, pos));
         let key = EntityContainerKey::Cart(uuid);
         assert_eq!(
-            entity_containers().lock().unwrap_or_else(|e| e.into_inner()).get(&key).and_then(|m| m.get(&0)).map(|s| (s.0, s.1)),
+            entity_containers().lock_unpoison().get(&key).and_then(|m| m.get(&0)).map(|s| (s.0, s.1)),
             Some((item, 3))
         );
-        assert!(drops().lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+        assert!(drops().lock_unpoison().is_empty());
 
         let Some(reg) = breg() else {
             return;
@@ -39789,7 +39553,7 @@ mod sky_tower_parity_tests {
         set_block(30, 64, 30, rail);
         let uuid2 = [78u8; 16];
         let deid2 = 122002;
-        drops().lock().unwrap_or_else(|e| e.into_inner()).push(Drop {
+        drops().lock_unpoison().push(Drop {
             eid: deid2,
             x: 30.5,
             y: 66.0,
@@ -39802,13 +39566,11 @@ mod sky_tower_parity_tests {
             thrower: None,
         });
         drop_dims()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(deid2, DimId::Overworld);
         assert!(!hopper_minecart_suck(DimId::Overworld, uuid2, pos));
         assert!(entity_containers()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(&EntityContainerKey::Cart(uuid2))
             .is_none_or(|m| m.is_empty()));
     }
@@ -39824,7 +39586,7 @@ mod sky_tower_parity_tests {
         set_block_dim(DimId::Overworld, x, y, z, flower);
         let eid = 122_101;
         set_entity_dim(eid, DimId::End);
-        arrows().lock().unwrap_or_else(|e| e.into_inner()).push(Arrow {
+        arrows().lock_unpoison().push(Arrow {
             eid,
             owner: -1,
             x: x as f64 + 0.5,
@@ -39890,11 +39652,11 @@ mod sky_tower_parity_tests {
             z as f64 + 0.5,
             20.0,
         );
-        *mob.vel.lock().unwrap_or_else(|e| e.into_inner()) = [0.2, 0.0, 0.0];
-        mobs().lock().unwrap_or_else(|e| e.into_inner()).push(mob.clone());
+        *mob.vel.lock_unpoison() = [0.2, 0.0, 0.0];
+        mobs().lock_unpoison().push(mob.clone());
         let (client, _receiver) = effect_tests::client_pair_with_eid(122_111);
-        *client.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Nether;
-        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+        *client.dim.lock_unpoison() = DimId::Nether;
+        *client.pos.lock_unpoison() =
             (x as f64 + 3.5, y as f64 + 1.0, z as f64 + 0.5, 0.0, 0.0, true);
         let client = Arc::new(client);
         let players = vec![LiveMobPlayer::new(&client)];
@@ -39910,7 +39672,7 @@ mod sky_tower_parity_tests {
 
         commit_live_mob_dimension(DimId::Nether, reg, &mut stage, &players, &mut breed);
 
-        let vel = *mob.vel.lock().unwrap_or_else(|e| e.into_inner());
+        let vel = *mob.vel.lock_unpoison();
         assert!(
             vel.iter().any(|component| component.abs() > 1e-9),
             "the Nether lava travel branch must preserve fluid velocity; the old Overworld gate cleared it: {vel:?}"
@@ -39931,16 +39693,14 @@ mod sky_tower_parity_tests {
             }
             let eid = 122_120 + case;
             let mob = sky_mob_in_dim(dim, eid, cow, x as f64 + 0.5, 65.0, z as f64 + 0.5, 20.0);
-            mobs().lock().unwrap_or_else(|e| e.into_inner()).push(mob);
+            mobs().lock_unpoison().push(mob);
             let (client, mut receiver) = effect_tests::client_pair_with_eid(122_130 + case);
             client
                 .seen
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .insert(eid);
             clients()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .push(Arc::new(client));
 
             tether_move(eid, [0.0, 0.0, 0.0]);
@@ -39975,8 +39735,7 @@ mod sky_tower_parity_tests {
             fields.remove(&crate::nbt::NbtString::text("LootTableSeed"));
         }
         generated_content()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .carts
             .push(cart);
         let nether_item = name_to_item("rotten_flesh").expect("rotten flesh item");
@@ -39984,7 +39743,7 @@ mod sky_tower_parity_tests {
         let nether_drop = 122_141;
         let overworld_drop = 122_142;
         for (eid, item) in [(overworld_drop, overworld_item), (nether_drop, nether_item)] {
-            drops().lock().unwrap_or_else(|e| e.into_inner()).push(Drop {
+            drops().lock_unpoison().push(Drop {
                 eid,
                 x: x as f64 + 0.5,
                 y: y as f64 + 1.5,
@@ -39998,16 +39757,14 @@ mod sky_tower_parity_tests {
             });
         }
         drop_dims()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(nether_drop, DimId::Nether);
 
         cart_tick();
 
         assert_eq!(
             entity_containers()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&EntityContainerKey::Cart(uuid))
                 .and_then(|slots| slots.get(&0))
                 .map(|stack| (stack.0, stack.1)),
@@ -40015,8 +39772,7 @@ mod sky_tower_parity_tests {
             "the cart must collect the drop in its own Nether dimension"
         );
         let remaining: Vec<i32> = drops()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .map(|drop| drop.eid)
             .collect();
@@ -40122,29 +39878,27 @@ mod mineshaft_runtime_tests {
             // One store per statement: a guard written into the struct literal below would
             // live until the whole snapshot is built, parking every store at once.
             let world = world().take_all();
-            let unified = std::mem::take(&mut *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()));
-            let entity_containers = std::mem::take(&mut *entity_containers().lock().unwrap_or_else(|e| e.into_inner()));
-            let drops = std::mem::take(&mut *drops().lock().unwrap_or_else(|e| e.into_inner()));
-            let mobs = std::mem::take(&mut *mobs().lock().unwrap_or_else(|e| e.into_inner()));
-            let clients = std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner()));
+            let unified = std::mem::take(&mut *unified_block_entities().lock_unpoison());
+            let entity_containers = std::mem::take(&mut *entity_containers().lock_unpoison());
+            let drops = std::mem::take(&mut *drops().lock_unpoison());
+            let mobs = std::mem::take(&mut *mobs().lock_unpoison());
+            let clients = std::mem::take(&mut *clients().lock_unpoison());
             let forced = std::mem::take(
-                &mut *forceloaded().lock().unwrap_or_else(|e| e.into_inner()),
+                &mut *forceloaded().lock_unpoison(),
             );
             let generated = std::mem::take(
                 &mut *generated_content()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()),
+                    .lock_unpoison(),
             );
             let region = test_region();
             let world_time = WORLD_TIME.load(Ordering::Relaxed);
             let difficulty = DIFFICULTY.load(Ordering::Relaxed);
             let tick_idx = TICK_IDX.load(Ordering::Relaxed);
             let rng = world_rng::saved_state();
-            let spawn = *WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+            let spawn = *WORLD_SPAWN.lock_unpoison();
             let special_spawn = {
                 let mut state = special_spawn_state()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                    .lock_unpoison();
                 let saved = std::mem::take(&mut *state);
                 // `SpecialSpawnState::default()` leaves every timer at 0, so
                 // the first `villager_raid` tick drains `trader_spawn_delay`
@@ -40180,26 +39934,24 @@ mod mineshaft_runtime_tests {
     impl std::ops::Drop for RuntimeSnapshot {
         fn drop(&mut self) {
             world().restore_all(std::mem::take(&mut self.world));
-            *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.unified);
-            *entity_containers().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.entity_containers);
-            *drops().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.drops);
-            *mobs().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.mobs);
-            *clients().lock().unwrap_or_else(|e| e.into_inner()) =
+            *unified_block_entities().lock_unpoison() = std::mem::take(&mut self.unified);
+            *entity_containers().lock_unpoison() = std::mem::take(&mut self.entity_containers);
+            *drops().lock_unpoison() = std::mem::take(&mut self.drops);
+            *mobs().lock_unpoison() = std::mem::take(&mut self.mobs);
+            *clients().lock_unpoison() =
                 std::mem::take(&mut self.clients);
-            *forceloaded().lock().unwrap_or_else(|e| e.into_inner()) =
+            *forceloaded().lock_unpoison() =
                 std::mem::take(&mut self.forced);
             *generated_content()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.generated);
+                .lock_unpoison() = std::mem::take(&mut self.generated);
             set_test_region(self.region.0.clone(), self.region.1.clone());
             WORLD_TIME.store(self.world_time, Ordering::Relaxed);
             DIFFICULTY.store(self.difficulty, Ordering::Relaxed);
             TICK_IDX.store(self.tick_idx, Ordering::Relaxed);
             world_rng::restore(self.rng);
-            *WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner()) = self.spawn;
+            *WORLD_SPAWN.lock_unpoison() = self.spawn;
             *special_spawn_state()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.special_spawn);
+                .lock_unpoison() = std::mem::take(&mut self.special_spawn);
         }
     }
 
@@ -40323,8 +40075,7 @@ mod mineshaft_runtime_tests {
         let reg_deadline = Instant::now() + Duration::from_secs(2);
         let me = loop {
             if let Some(found) = clients()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .iter()
                 .find(|c| c.name == name)
                 .cloned()
@@ -40404,10 +40155,9 @@ mod mineshaft_runtime_tests {
         crate::reload_datapacks(std::path::Path::new("datapacks"), None, false).expect("vanilla loads");
         let _guard = world_guard();
         let _snap = RuntimeSnapshot::take();
-        *WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner()) = (0.5, 70.0, 1.5, 180.0);
+        *WORLD_SPAWN.lock_unpoison() = (0.5, 70.0, 1.5, 180.0);
         forceloaded()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert((0, 0));
         refresh_hot();
 
@@ -40418,16 +40168,14 @@ mod mineshaft_runtime_tests {
         )]);
         let (cart_eid, cart_uuid) = {
             let gen = generated_content()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             assert_eq!(gen.carts.len(), 1);
             assert!(gen.carts[0].has_loot_table());
             assert!(gen.carts[0].data.get("Items").is_none());
             (gen.carts[0].eid, gen.carts[0].uuid().unwrap())
         };
         assert!(!entity_containers()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .contains_key(&EntityContainerKey::Cart(cart_uuid)));
 
         // Save before any interaction: cart keeps LootTable and no Items.
@@ -40438,7 +40186,7 @@ mod mineshaft_runtime_tests {
 
         // Connect real client via handle() and set survival mode.
         let (mut sock, server_thread, me) = connect_play_client("CartTester", [9u8; 16]);
-        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        *me.gm.lock_unpoison() = 0;
 
         // Open the cart via 0x16 interact (mouse=0).
         let mut interact = Vec::new();
@@ -40476,8 +40224,7 @@ mod mineshaft_runtime_tests {
         }
         {
             let gen = generated_content()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             assert!(!gen.carts[0].has_loot_table());
             assert!(gen.carts[0].data.get("Items").is_none());
         }
@@ -40499,8 +40246,7 @@ mod mineshaft_runtime_tests {
         );
         assert!(me
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .values()
             .any(|st| {
                 st.0 == name_to_item("enchanted_book").unwrap()
@@ -40512,8 +40258,7 @@ mod mineshaft_runtime_tests {
         let wait_close = Instant::now() + Duration::from_secs(2);
         while me
             .open_chest
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .is_some()
         {
             assert!(
@@ -40528,25 +40273,22 @@ mod mineshaft_runtime_tests {
         let _ = std::fs::remove_dir_all(&mid_save_dir);
         save_world_in(&mid_save_dir).unwrap();
         let expected_after_take = entity_containers()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(&EntityContainerKey::Cart(cart_uuid))
             .cloned()
             .unwrap();
         assert!(!expected_after_take.contains_key(&book_entry.slot));
 
-        entity_containers().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        entity_containers().lock_unpoison().clear();
         generated_content()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .carts
             .clear();
         load_world_in(&mid_save_dir).unwrap();
         let _ = std::fs::remove_dir_all(&mid_save_dir);
         let reloaded_eid = {
             let gen = generated_content()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             assert_eq!(gen.carts.len(), 1);
             assert!(!gen.carts[0].has_loot_table());
             assert!(gen.carts[0].data.get("Items").is_none());
@@ -40554,8 +40296,7 @@ mod mineshaft_runtime_tests {
         };
         assert_eq!(
             entity_containers()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&EntityContainerKey::Cart(cart_uuid)),
             Some(&expected_after_take)
         );
@@ -40573,40 +40314,35 @@ mod mineshaft_runtime_tests {
 
         // Empty the cart completely -> save -> reload -> remains empty and does not re-roll.
         entity_containers()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get_mut(&EntityContainerKey::Cart(cart_uuid))
             .unwrap()
             .clear();
         let empty_save_dir = std::env::temp_dir().join(format!("megu-cart-empty-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&empty_save_dir);
         save_world_in(&empty_save_dir).unwrap();
-        entity_containers().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        entity_containers().lock_unpoison().clear();
         generated_content()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .carts
             .clear();
         load_world_in(&empty_save_dir).unwrap();
         let _ = std::fs::remove_dir_all(&empty_save_dir);
         let empty_reloaded_eid = {
             let gen = generated_content()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             assert!(!gen.carts[0].has_loot_table());
             gen.carts[0].eid
         };
         assert!(entity_containers()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(&EntityContainerKey::Cart(cart_uuid))
             .is_some_and(HashMap::is_empty));
 
         // Put a diamond inside, open it, and break the cart in survival (0x16 mouse=1).
         let diamond = name_to_item("diamond").unwrap();
         entity_containers()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get_mut(&EntityContainerKey::Cart(cart_uuid))
             .unwrap()
             .insert(0, (diamond, 2, Vec::new()));
@@ -40621,8 +40357,7 @@ mod mineshaft_runtime_tests {
 
         // Register cart as seen so 0x42 destroy reaches this client.
         me.seen
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(empty_reloaded_eid);
         let mut attack = Vec::new();
         write_varint(&mut attack, empty_reloaded_eid as i64);
@@ -40638,22 +40373,18 @@ mod mineshaft_runtime_tests {
         assert_eq!(read_varint(&mut dp), Some(empty_reloaded_eid as i64));
 
         assert!(generated_content()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .carts
             .is_empty());
         assert!(!entity_containers()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .contains_key(&EntityContainerKey::Cart(cart_uuid)));
         assert!(me
             .open_chest
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .is_none());
         let dropped: Vec<(i64, u8)> = drops()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .map(|d| (d.item, d.cnt))
             .collect();
@@ -40661,14 +40392,13 @@ mod mineshaft_runtime_tests {
         assert!(dropped.contains(&(diamond, 2)));
 
         // Unopened seeded cart broken in survival spills loot + chest_minecart.
-        drops().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        drops().lock_unpoison().clear();
         materialize_generation_payloads(vec![(
             (0, 70, 0),
             crate::generation_payload::GenerationPayload::ChestMinecart { loot_seed: 3 },
         )]);
         let unopened_eid = generated_content()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .carts[0]
             .eid;
         let mut attack_unopened = Vec::new();
@@ -40678,15 +40408,14 @@ mod mineshaft_runtime_tests {
         send_packet(&mut sock, 0x16, attack_unopened).unwrap();
         let wait_drop = Instant::now() + Duration::from_secs(2);
         while !generated_content()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .carts
             .is_empty()
         {
             assert!(Instant::now() < wait_drop);
             std::thread::sleep(Duration::from_millis(5));
         }
-        let has_book = drops().lock().unwrap_or_else(|e| e.into_inner()).iter().any(|d| {
+        let has_book = drops().lock_unpoison().iter().any(|d| {
             d.item == name_to_item("enchanted_book").unwrap()
                 && comp_get(&d.comps, COMP_STORED_ENCHANTMENTS).is_some()
         });
@@ -40776,15 +40505,15 @@ mod mineshaft_runtime_tests {
         ac_floor();
         let stone = name_to_state("stone").unwrap();
         let (mut sock, server_thread, me) = connect_play_client(name, uuid);
-        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        *me.gm.lock_unpoison() = 0;
         {
-            let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inv = me.inv.lock_unpoison();
             inv.insert(36, (name_to_item("stone").unwrap(), 1, Vec::new()));
             // Two placements share the dirt stack (into stone, then into air);
             // a successful place consumes one, so the stack needs two.
             inv.insert(37, (name_to_item("dirt").unwrap(), 2, Vec::new()));
         }
-        *me.pos.lock().unwrap_or_else(|e| e.into_inner()) = (0.5, 71.0, 0.5, 0.0, 0.0, true);
+        *me.pos.lock_unpoison() = (0.5, 71.0, 0.5, 0.0, 0.0, true);
         // Infinite blocks: a one-item stack placed twice.
         ac_place(&mut sock, (1, 70, 0), 1, 1);
         assert_eq!(
@@ -40794,8 +40523,7 @@ mod mineshaft_runtime_tests {
         );
         let first_place_consumed = me
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(&36)
             .is_none();
         ac_place(&mut sock, (1, 71, 0), 1, 2);
@@ -40810,7 +40538,7 @@ mod mineshaft_runtime_tests {
         // A one-packet teleport.
         ac_move(&mut sock, (0.5, 71.0, 0.5), true);
         ac_move(&mut sock, (9000.5, 71.0, -9000.5), true);
-        let teleport_accepted = me.pos.lock().unwrap_or_else(|e| e.into_inner()).0 > 100.0;
+        let teleport_accepted = me.pos.lock_unpoison().0 > 100.0;
         if teleport_accepted {
             ac_move(&mut sock, (0.5, 71.0, 0.5), true);
         } else {
@@ -40823,16 +40551,16 @@ mod mineshaft_runtime_tests {
         // Expire the 60-tick login spawn-invulnerability window so vanilla fall
         // damage reaches the player immediately.
         me.spawn_invulnerable.store(0, Ordering::Relaxed);
-        *me.hp.lock().unwrap_or_else(|e| e.into_inner()) = 20.0;
-        *me.pos.lock().unwrap_or_else(|e| e.into_inner()) = (0.5, 100.0, 0.5, 0.0, 0.0, true);
-        *me.fall_from.lock().unwrap_or_else(|e| e.into_inner()) = 100.0;
+        *me.hp.lock_unpoison() = 20.0;
+        *me.pos.lock_unpoison() = (0.5, 100.0, 0.5, 0.0, 0.0, true);
+        *me.fall_from.lock_unpoison() = 100.0;
         let mut y = 100.0;
         while y > 71.0 {
             y = (y - 3.0f64).max(71.0);
             ac_move(&mut sock, (0.5, y, 0.5), true);
         }
         std::thread::sleep(Duration::from_millis(100));
-        let nofall_hp = *me.hp.lock().unwrap_or_else(|e| e.into_inner());
+        let nofall_hp = *me.hp.lock_unpoison();
         let _ = sock.shutdown(Shutdown::Both);
         drop(sock);
         let _ = server_thread.join();
@@ -40854,10 +40582,9 @@ mod mineshaft_runtime_tests {
         crate::test_support::require_vanilla_data();
         let _guard = world_guard();
         let _snap = RuntimeSnapshot::take();
-        *WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner()) = (0.5, 71.0, 0.5, 0.0);
+        *WORLD_SPAWN.lock_unpoison() = (0.5, 71.0, 0.5, 0.0);
         forceloaded()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert((0, 0));
         refresh_hot();
         let off = ac_exploit_run("AcOff", [0x41u8; 16], AcPreset::Off);
@@ -40891,21 +40618,20 @@ mod mineshaft_runtime_tests {
         ac_test_set_player_preset(name, AcPreset::Standard);
         ac_floor();
         let (mut sock, server_thread, me) = connect_play_client(name, uuid);
-        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        *me.gm.lock_unpoison() = 0;
         if boosted {
             attrs()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .entry(format!("p:{name}"))
                 .or_default()
                 .insert("generic.movement_speed".into(), 0.4);
-            me.effs.lock().unwrap_or_else(|e| e.into_inner()).push(Eff {
+            me.effs.lock_unpoison().push(Eff {
                 id: 0,
                 amp: 1,
                 left: 1_000_000,
             });
         }
-        *me.pos.lock().unwrap_or_else(|e| e.into_inner()) = (0.5, 71.0, 0.5, 0.0, 0.0, true);
+        *me.pos.lock_unpoison() = (0.5, 71.0, 0.5, 0.0, 0.0, true);
         for i in 0..80 {
             let x = if i % 2 == 0 { 2.5 } else { 0.5 };
             ac_move(&mut sock, (x, 71.0, 0.5), true);
@@ -40913,8 +40639,7 @@ mod mineshaft_runtime_tests {
         let flags = ac_flag_count(me.eid, AcCheckId::Movement);
         let vl = ac_violation_level(me.eid, AcCheckId::Movement);
         attrs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&format!("p:{name}"));
         let _ = sock.shutdown(Shutdown::Both);
         drop(sock);
@@ -40930,10 +40655,9 @@ mod mineshaft_runtime_tests {
         crate::test_support::require_vanilla_data();
         let _guard = world_guard();
         let _snap = RuntimeSnapshot::take();
-        *WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner()) = (0.5, 71.0, 0.5, 0.0);
+        *WORLD_SPAWN.lock_unpoison() = (0.5, 71.0, 0.5, 0.0);
         forceloaded()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert((0, 0));
         refresh_hot();
         let boosted = ac_speed_run("AcBoosted", [0x43u8; 16], true);
@@ -40951,22 +40675,20 @@ mod mineshaft_runtime_tests {
         crate::test_support::require_vanilla_data();
         let _guard = world_guard();
         let _snap = RuntimeSnapshot::take();
-        *WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner()) = (0.5, 71.0, 0.5, 0.0);
+        *WORLD_SPAWN.lock_unpoison() = (0.5, 71.0, 0.5, 0.0);
         forceloaded()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert((0, 0));
         refresh_hot();
         ac_floor();
-        let x_of = |me: &Arc<Client>| me.pos.lock().unwrap_or_else(|e| e.into_inner()).0;
+        let x_of = |me: &Arc<Client>| me.pos.lock_unpoison().0;
 
         ac_test_set_player_preset("AcBuilder", AcPreset::Standard);
         let (mut sock, server_thread, me) = connect_play_client("AcBuilder", [0x45u8; 16]);
-        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 1;
-        *me.pos.lock().unwrap_or_else(|e| e.into_inner()) = (0.5, 71.0, 0.5, 0.0, 0.0, true);
+        *me.gm.lock_unpoison() = 1;
+        *me.pos.lock_unpoison() = (0.5, 71.0, 0.5, 0.0, 0.0, true);
         me.inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(36, (name_to_item("dirt").unwrap(), 1, Vec::new()));
         // Creative: a 40-block flight in one packet and an air-placement are fine.
         ac_move(&mut sock, (40.5, 90.0, 0.5), false);
@@ -40976,11 +40698,11 @@ mod mineshaft_runtime_tests {
         ac_place(&mut sock, (-1, 72, 0), 1, 1);
         assert_ne!(block_at(-1, 73, 0), 0, "creative may place against air");
         // Spectator: same.
-        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 3;
+        *me.gm.lock_unpoison() = 3;
         ac_move(&mut sock, (30.5, 60.0, 0.5), false);
         assert_eq!(x_of(&me), 30.5, "spectator flight must not be pulled back");
         // Back to survival mid-air: the landing is graced...
-        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        *me.gm.lock_unpoison() = 0;
         ac_move(&mut sock, (20.5, 71.0, 0.5), true);
         assert_eq!(ac_exemption(&me), Some("game mode change"));
         assert_eq!(
@@ -41007,8 +40729,8 @@ mod mineshaft_runtime_tests {
         ac_test_set_player_preset("AcOperator", AcPreset::Standard);
         std::env::set_var("MEGU_ALLOW_PLAYER_ADMIN_COMMANDS", "1");
         let (mut sock, server_thread, me) = connect_play_client("AcOperator", [0x46u8; 16]);
-        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
-        *me.pos.lock().unwrap_or_else(|e| e.into_inner()) = (0.5, 71.0, 0.5, 0.0, 0.0, true);
+        *me.gm.lock_unpoison() = 0;
+        *me.pos.lock_unpoison() = (0.5, 71.0, 0.5, 0.0, 0.0, true);
         ac_move(&mut sock, (9000.5, 71.0, 0.5), true);
         let op_x = x_of(&me);
         let reason = ac_exemption(&me);
@@ -41029,10 +40751,9 @@ mod mineshaft_runtime_tests {
         crate::test_support::require_vanilla_data();
         let _guard = world_guard();
         let _snap = RuntimeSnapshot::take();
-        *WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner()) = (0.5, 70.0, 0.5, 0.0);
+        *WORLD_SPAWN.lock_unpoison() = (0.5, 70.0, 0.5, 0.0);
         forceloaded()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert((0, 0));
         refresh_hot();
 
@@ -41102,15 +40823,14 @@ mod mineshaft_runtime_tests {
         )]);
         set_block(0, 71, 2, stone_st);
         let cart_eid = generated_content()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .carts[0]
             .eid;
 
         let (mut sock_a, th_a, alice) = connect_play_client("Alice", [0x11u8; 16]);
         let (mut sock_b, th_b, bob) = connect_play_client("Bob", [0x22u8; 16]);
-        *alice.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
-        *bob.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        *alice.gm.lock_unpoison() = 0;
+        *bob.gm.lock_unpoison() = 0;
 
         let use_until_ack =
             |sock: &mut TcpStream, pos: BlockPos, seq: i64| -> Vec<(i64, Vec<u8>)> {
@@ -41140,13 +40860,13 @@ mod mineshaft_runtime_tests {
             };
 
         // 1. Blocked single, blocked double (via left or right), and blocked ender chest refuse open.
-        *alice.pos.lock().unwrap_or_else(|e| e.into_inner()) = (2.5, 70.0, 1.5, 0.0, 0.0, true);
+        *alice.pos.lock_unpoison() = (2.5, 70.0, 1.5, 0.0, 0.0, true);
         for (idx, pos) in [blocked_single, blocked_left, blocked_right, blocked_ender]
             .into_iter()
             .enumerate()
         {
             if pos == blocked_ender {
-                *alice.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+                *alice.pos.lock_unpoison() =
                     (2.5, 70.0, 5.5, 0.0, 0.0, true);
             }
             let pkts = use_until_ack(&mut sock_a, pos, 100 + idx as i64);
@@ -41158,13 +40878,12 @@ mod mineshaft_runtime_tests {
             );
             assert!(alice
                 .open_chest
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .is_none());
         }
 
         // 2. Barrel and minecart chest under stone still open normally.
-        *alice.pos.lock().unwrap_or_else(|e| e.into_inner()) = (2.5, 70.0, 8.5, 0.0, 0.0, true);
+        *alice.pos.lock_unpoison() = (2.5, 70.0, 8.5, 0.0, 0.0, true);
         let barrel_pkts = use_until_ack(&mut sock_a, barrel, 200);
         assert!(
             barrel_pkts.iter().any(|(pid, _)| *pid == 0x33),
@@ -41172,22 +40891,20 @@ mod mineshaft_runtime_tests {
         );
         assert!(alice
             .open_chest
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .is_some());
         send_packet(&mut sock_a, 0x0f, vec![1u8]).unwrap();
         let wait_close = Instant::now() + Duration::from_secs(2);
         while alice
             .open_chest
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .is_some()
         {
             assert!(Instant::now() < wait_close);
             std::thread::sleep(Duration::from_millis(5));
         }
 
-        *alice.pos.lock().unwrap_or_else(|e| e.into_inner()) = (0.5, 70.0, 2.5, 0.0, 0.0, true);
+        *alice.pos.lock_unpoison() = (0.5, 70.0, 2.5, 0.0, 0.0, true);
         let mut cart_open = Vec::new();
         write_varint(&mut cart_open, cart_eid as i64);
         write_varint(&mut cart_open, 0);
@@ -41196,18 +40913,17 @@ mod mineshaft_runtime_tests {
         send_packet(&mut sock_a, 0x16, cart_open).unwrap();
         let _ = wait_packet(&mut sock_a, 0x33);
         let _ = wait_packet(&mut sock_a, 0x13);
-        *alice.pos.lock().unwrap_or_else(|e| e.into_inner()) = (0.5, 70.0, 10.5, 0.0, 0.0, true);
+        *alice.pos.lock_unpoison() = (0.5, 70.0, 10.5, 0.0, 0.0, true);
         game_tick(|_, tick| tick());
         assert_eq!(wait_packet(&mut sock_a, 0x12), vec![1u8]);
         assert!(alice
             .open_chest
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .is_none());
 
         // 3. Alice & Bob open the unblocked double chest -> Alice clicks -> Bob gets 0x15 on tick.
-        *alice.pos.lock().unwrap_or_else(|e| e.into_inner()) = (4.5, 70.0, 1.5, 0.0, 0.0, true);
-        *bob.pos.lock().unwrap_or_else(|e| e.into_inner()) = (4.5, 70.0, 1.5, 0.0, 0.0, true);
+        *alice.pos.lock_unpoison() = (4.5, 70.0, 1.5, 0.0, 0.0, true);
+        *bob.pos.lock_unpoison() = (4.5, 70.0, 1.5, 0.0, 0.0, true);
         let open_a = use_until_ack(&mut sock_a, open_left, 301);
         assert!(open_a.iter().any(|(pid, _)| *pid == 0x33));
         let open_b = use_until_ack(&mut sock_b, open_right, 302);
@@ -41216,8 +40932,7 @@ mod mineshaft_runtime_tests {
         let diamond = name_to_item("diamond").unwrap();
         alice
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(9, (diamond, 1, Vec::new()));
         let mut click1 = vec![1u8];
         write_varint(&mut click1, 0);
@@ -41254,13 +40969,12 @@ mod mineshaft_runtime_tests {
         assert_eq!(slot_read_wire(sl), Some((30, (diamond, 1, Vec::new()))));
 
         // 4. Alice walks out of reach -> game_tick closes her window (0x12) and drops 0x08 to 1.
-        *alice.pos.lock().unwrap_or_else(|e| e.into_inner()) = (15.0, 70.0, 0.5, 0.0, 0.0, true);
+        *alice.pos.lock_unpoison() = (15.0, 70.0, 0.5, 0.0, 0.0, true);
         game_tick(|_, tick| tick());
         assert_eq!(wait_packet(&mut sock_a, 0x12), vec![1u8]);
         assert!(alice
             .open_chest
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .is_none());
 
         let mut dropped_counts = Vec::new();
@@ -41288,10 +41002,9 @@ mod mineshaft_runtime_tests {
         crate::test_support::require_vanilla_data();
         let _guard = world_guard();
         let _snap = RuntimeSnapshot::take();
-        *WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner()) = (0.5, 70.0, 0.5, 0.0);
+        *WORLD_SPAWN.lock_unpoison() = (0.5, 70.0, 0.5, 0.0);
         forceloaded()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert((0, 0));
         refresh_hot();
 
@@ -41329,8 +41042,7 @@ mod mineshaft_runtime_tests {
             ),
         ]);
         let cart_eid = generated_content()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .carts[0]
             .eid;
 
@@ -41365,34 +41077,30 @@ mod mineshaft_runtime_tests {
             };
 
         // 1. Spectator cannot open or trigger lazy LootTable materialization; survival unpacks once.
-        *alice.gm.lock().unwrap_or_else(|e| e.into_inner()) = 3;
-        *alice.pos.lock().unwrap_or_else(|e| e.into_inner()) = (2.5, 70.0, 1.5, 0.0, 0.0, true);
+        *alice.gm.lock_unpoison() = 3;
+        *alice.pos.lock_unpoison() = (2.5, 70.0, 1.5, 0.0, 0.0, true);
         let spec_pkts = use_until_ack(&mut sock_a, loot_chest, 1);
         assert!(
             !spec_pkts.iter().any(|(pid, _)| matches!(*pid, 0x33 | 0x13)),
             "spectator must not open unopened loot chest"
         );
         assert!(unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .has_pending_loot(ow_block(loot_chest)));
         assert!(unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .container_items(ow_block(loot_chest))
             .is_none());
 
-        *alice.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        *alice.gm.lock_unpoison() = 0;
         let surv_pkts = use_until_ack(&mut sock_a, loot_chest, 2);
         assert!(surv_pkts.iter().any(|(pid, _)| *pid == 0x33));
         assert!(!unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .has_pending_loot(ow_block(loot_chest)));
         assert_eq!(
             unified_block_entities()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .container_items(ow_block(loot_chest))
                 .cloned(),
             Some(roll_cart_loot(77777))
@@ -41401,8 +41109,7 @@ mod mineshaft_runtime_tests {
         let deadline = Instant::now() + Duration::from_secs(2);
         while alice
             .open_chest
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .is_some()
         {
             assert!(Instant::now() < deadline);
@@ -41410,8 +41117,8 @@ mod mineshaft_runtime_tests {
         }
 
         // 2. Barrel 0x38 open/close toggles open=true/false via 0x09 on Bob, never 0x08.
-        *alice.pos.lock().unwrap_or_else(|e| e.into_inner()) = (2.5, 70.0, 4.5, 0.0, 0.0, true);
-        *bob.pos.lock().unwrap_or_else(|e| e.into_inner()) = (2.5, 70.0, 4.5, 0.0, 0.0, true);
+        *alice.pos.lock_unpoison() = (2.5, 70.0, 4.5, 0.0, 0.0, true);
+        *bob.pos.lock_unpoison() = (2.5, 70.0, 4.5, 0.0, 0.0, true);
         let _ = use_until_ack(&mut sock_a, barrel_pos, 3);
         let mut bob_open_upd = Vec::new();
         for _ in 0..8 {
@@ -41440,12 +41147,11 @@ mod mineshaft_runtime_tests {
         // 3. Ender chest 0x38 open emits 0x08 (action=1, count=1), and break closes with 0x12.
         let emerald = name_to_item("emerald").unwrap();
         entity_containers()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .entry(EntityContainerKey::EnderChest(alice.uuid))
             .or_default()
             .insert(0, (emerald, 2, Vec::new()));
-        *alice.pos.lock().unwrap_or_else(|e| e.into_inner()) = (2.5, 70.0, 7.5, 0.0, 0.0, true);
+        *alice.pos.lock_unpoison() = (2.5, 70.0, 7.5, 0.0, 0.0, true);
         let _ = use_until_ack(&mut sock_a, ender_pos, 4);
         let ev = wait_packet(&mut sock_b, 0x08);
         assert_eq!(play_wire_test_support::read_pos(&ev[..8]), ender_pos);
@@ -41457,13 +41163,11 @@ mod mineshaft_runtime_tests {
         assert_eq!(wait_packet(&mut sock_a, 0x12), vec![1u8]);
         assert!(alice
             .open_chest
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .is_none());
         assert_eq!(
             entity_containers()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&EntityContainerKey::EnderChest(alice.uuid))
                 .and_then(|m| m.get(&0))
                 .map(|s| (s.0, s.1)),
@@ -41471,7 +41175,7 @@ mod mineshaft_runtime_tests {
         );
 
         // 4. MinecartChest 0x16 opens 0x33+0x13 without emitting any 0x08 lid event.
-        *alice.pos.lock().unwrap_or_else(|e| e.into_inner()) = (0.5, 70.0, 2.5, 0.0, 0.0, true);
+        *alice.pos.lock_unpoison() = (0.5, 70.0, 2.5, 0.0, 0.0, true);
         let mut cart_open = Vec::new();
         write_varint(&mut cart_open, cart_eid as i64);
         write_varint(&mut cart_open, 0);
@@ -41628,19 +41332,17 @@ mod mineshaft_runtime_tests {
         );
 
         let (client, _receiver) = effect_tests::client_pair();
-        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+        *client.pos.lock_unpoison() =
             (player_x, 64.0, player_z, 0.0, 0.0, true);
-        *client.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        *client.gm.lock_unpoison() = 0;
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(Arc::new(client));
         for &(x, z) in &candidates {
             for dx in -2..=2 {
                 for dz in -2..=2 {
                     forceloaded()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .lock_unpoison()
                         .insert(((x + dx) >> 4, (z + dz) >> 4));
                 }
             }
@@ -41659,8 +41361,7 @@ mod mineshaft_runtime_tests {
             None,
         );
         mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .extend((0..cap - 1).map(|_| filler.clone()));
         assert_eq!(
             live_category_count(DimId::Overworld, MobCategory::Creature),
@@ -41675,8 +41376,7 @@ mod mineshaft_runtime_tests {
             "the successful candidate should add one creature and never exceed the cap"
         );
         let newly_spawned = mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .filter(|mob| !Arc::ptr_eq(mob, &filler))
             .count();
@@ -41697,8 +41397,7 @@ mod mineshaft_runtime_tests {
         DIFFICULTY.store(2, Ordering::Relaxed);
         WORLD_TIME.store(6000, Ordering::Relaxed);
         forceloaded()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert((0, 0));
         refresh_hot();
 
@@ -41723,26 +41422,23 @@ mod mineshaft_runtime_tests {
             );
         }
         generated_content()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .spawners
             .insert((DimId::Overworld, (0, -20, 0)), sp_nbt);
 
         let (client, mut receiver) = effect_tests::client_pair();
-        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) = (6.5, -20.0, 0.5, 0.0, 0.0, true);
-        *client.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        *client.pos.lock_unpoison() = (6.5, -20.0, 0.5, 0.0, 0.0, true);
+        *client.gm.lock_unpoison() = 0;
         let client = Arc::new(client);
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(client.clone());
 
         // Delay 2 -> 1 -> 0 -> fire on 3rd tick
         game_tick(|_, tick| tick());
         assert_eq!(
             generated_content()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .spawners[&(DimId::Overworld, (0, -20, 0))]
                 .get("Delay")
                 .and_then(|t| match t {
@@ -41751,13 +41447,12 @@ mod mineshaft_runtime_tests {
                 }),
             Some(1)
         );
-        assert!(mobs().lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+        assert!(mobs().lock_unpoison().is_empty());
 
         game_tick(|_, tick| tick());
         assert_eq!(
             generated_content()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .spawners[&(DimId::Overworld, (0, -20, 0))]
                 .get("Delay")
                 .and_then(|t| match t {
@@ -41771,8 +41466,7 @@ mod mineshaft_runtime_tests {
         let mut spawned = false;
         for _ in 0..8 {
             if let crate::nbt::Tag::Compound(ref mut f) = generated_content()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .spawners
                 .get_mut(&(DimId::Overworld, (0, -20, 0)))
                 .unwrap()
@@ -41786,8 +41480,7 @@ mod mineshaft_runtime_tests {
             }
             game_tick(|_, tick| tick());
             if mobs()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .iter()
                 .any(|m| m.etype == cave_spider)
             {
@@ -41800,16 +41493,14 @@ mod mineshaft_runtime_tests {
             "spawner in dark enclosed chamber should insert cave_spider"
         );
         let spider_hp = mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .find(|m| m.etype == cave_spider)
-            .map(|m| *m.hp.lock().unwrap_or_else(|e| e.into_inner()))
+            .map(|m| *m.hp.lock_unpoison())
             .unwrap();
         assert_eq!(spider_hp, 12.0);
         let reset_delay = generated_content()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .spawners[&(DimId::Overworld, (0, -20, 0))]
             .get("Delay")
             .and_then(|t| match t {
@@ -41825,8 +41516,7 @@ mod mineshaft_runtime_tests {
         // Check world event 2004 packet sent to nearby player.
         let _ = client
             .sock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .shutdown(Shutdown::Write);
         let mut got_2004 = false;
         while let Some((pid, body)) =
@@ -41850,23 +41540,20 @@ mod mineshaft_runtime_tests {
         let _ = std::fs::remove_dir_all(&saved_dir);
         save_world_in(&saved_dir).unwrap();
         let spider_count_before = mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .filter(|m| m.etype == cave_spider)
             .count();
-        mobs().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        mobs().lock_unpoison().clear();
         generated_content()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .spawners
             .clear();
         load_world_in(&saved_dir).unwrap();
         let _ = std::fs::remove_dir_all(&saved_dir);
         assert_eq!(
             generated_content()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .spawners[&(DimId::Overworld, (0, -20, 0))]
                 .get("Delay")
                 .and_then(|t| match t {
@@ -41877,8 +41564,7 @@ mod mineshaft_runtime_tests {
         );
         assert_eq!(
             mobs()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .iter()
                 .filter(|m| m.etype == cave_spider)
                 .count(),
@@ -41886,12 +41572,11 @@ mod mineshaft_runtime_tests {
         );
 
         // Torch light blocks spawning and keeps Delay == 0.
-        mobs().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        mobs().lock_unpoison().clear();
         let torch = name_to_state("torch").unwrap();
         set_block(0, -19, 0, torch);
         if let crate::nbt::Tag::Compound(ref mut f) = generated_content()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .spawners
             .get_mut(&(DimId::Overworld, (0, -20, 0)))
             .unwrap()
@@ -41903,13 +41588,12 @@ mod mineshaft_runtime_tests {
         }
         spawner_tick();
         assert!(
-            mobs().lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+            mobs().lock_unpoison().is_empty(),
             "torch light must suppress cave spider spawn"
         );
         assert_eq!(
             generated_content()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .spawners[&(DimId::Overworld, (0, -20, 0))]
                 .get("Delay")
                 .and_then(|t| match t {
@@ -41923,8 +41607,7 @@ mod mineshaft_runtime_tests {
         // MaxNearbyEntities=6 cap prevents spawning above 6 and resets Delay.
         for i in 0..6 {
             mobs()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .push(Arc::new(Mob {
                     dim: DimId::Overworld,
                     eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
@@ -41943,8 +41626,7 @@ mod mineshaft_runtime_tests {
                 }));
         }
         if let crate::nbt::Tag::Compound(ref mut f) = generated_content()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .spawners
             .get_mut(&(DimId::Overworld, (0, -20, 0)))
             .unwrap()
@@ -41955,10 +41637,9 @@ mod mineshaft_runtime_tests {
             );
         }
         spawner_tick();
-        assert_eq!(mobs().lock().unwrap_or_else(|e| e.into_inner()).len(), 6);
+        assert_eq!(mobs().lock_unpoison().len(), 6);
         let cap_delay = generated_content()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .spawners[&(DimId::Overworld, (0, -20, 0))]
             .get("Delay")
             .and_then(|t| match t {
@@ -41971,8 +41652,7 @@ mod mineshaft_runtime_tests {
         // Breaking the spawner block removes its owned NBT entry.
         set_block(0, -20, 0, 0);
         assert!(!generated_content()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .spawners
             .contains_key(&(DimId::Overworld, (0, -20, 0))));
     }
@@ -41982,8 +41662,7 @@ mod mineshaft_runtime_tests {
         let _guard = world_guard();
         let _snap = RuntimeSnapshot::take();
         forceloaded()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert((0, 0));
         refresh_hot();
 
@@ -42019,23 +41698,20 @@ mod mineshaft_runtime_tests {
         )]);
         let cart_eid = {
             let mut gen = generated_content()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             gen.carts[0].set_pos([0.5, 70.0625, 0.5]);
             gen.carts[0].eid
         };
 
         let (client, mut receiver) = effect_tests::client_pair();
-        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) = (2.0, 70.0, 0.5, 0.0, 0.0, true);
+        *client.pos.lock_unpoison() = (2.0, 70.0, 0.5, 0.0, 0.0, true);
         client
             .chunks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert((0, 0));
         let client = Arc::new(client);
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(client.clone());
 
         // Interest pass sends spawn packet; 2 game_ticks advance powered cart (tick 1 boosts vel=0.02, tick 2 moves east) and broadcast 0x70 + 0x5a.
@@ -42044,8 +41720,7 @@ mod mineshaft_runtime_tests {
         game_tick(|_, tick| tick());
         let (pos1, vel1) = {
             let gen = generated_content()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             (gen.carts[0].pos().unwrap(), gen.carts[0].motion())
         };
         assert!(
@@ -42055,8 +41730,7 @@ mod mineshaft_runtime_tests {
 
         let _ = client
             .sock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .shutdown(Shutdown::Write);
         let mut saw_spawn = false;
         let mut saw_teleport = false;
@@ -42082,15 +41756,13 @@ mod mineshaft_runtime_tests {
         let _ = std::fs::remove_dir_all(&saved_dir);
         save_world_in(&saved_dir).unwrap();
         generated_content()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .carts
             .clear();
         load_world_in(&saved_dir).unwrap();
         let _ = std::fs::remove_dir_all(&saved_dir);
         let reloaded = generated_content()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .carts[0]
             .clone();
         assert_eq!(reloaded.pos().unwrap(), pos1);
@@ -42112,13 +41784,11 @@ mod mineshaft_runtime_tests {
                 full_slots.insert(s, (stone_item, 64, Vec::new()));
             }
             entity_containers()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .insert(EntityContainerKey::Cart(uuid_c), full_slots);
 
             let mut gen = generated_content()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             gen.carts.clear();
             let mut pending = generated_content::Cart::new(1001, uuid_a, (2, 70, 0), 1);
             pending.set_pos([2.5, 70.0625, 0.5]);
@@ -42138,8 +41808,7 @@ mod mineshaft_runtime_tests {
         cart_tick();
         let (v_pending, v_empty, v_full) = {
             let gen = generated_content()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             (
                 gen.carts[0].motion()[0],
                 gen.carts[1].motion()[0],
@@ -42163,8 +41832,7 @@ mod mineshaft_runtime_tests {
         set_block(5, 70, 0, stone);
         {
             let mut gen = generated_content()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             gen.carts.truncate(1);
             gen.carts[0].set_pos([4.45, 70.0625, 0.5]);
             gen.carts[0].set_motion([0.3, 0.0, 0.0]);
@@ -42172,8 +41840,7 @@ mod mineshaft_runtime_tests {
         cart_tick();
         let (obs_pos, obs_vel) = {
             let gen = generated_content()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             (gen.carts[0].pos().unwrap(), gen.carts[0].motion())
         };
         assert!(
@@ -42184,8 +41851,7 @@ mod mineshaft_runtime_tests {
         // Off-rail gravity & ground slowdown.
         {
             let mut gen = generated_content()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             gen.carts[0].set_pos([0.5, 70.05, 2.5]);
             gen.carts[0].set_motion([0.2, 0.0, 0.0]);
             gen.carts[0].set_on_ground(false);
@@ -42194,8 +41860,7 @@ mod mineshaft_runtime_tests {
         cart_tick();
         cart_tick();
         let off = generated_content()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .carts[0]
             .clone();
         assert!(
@@ -42218,8 +41883,7 @@ mod mineshaft_runtime_tests {
         let _guard = world_guard();
         let _snap = RuntimeSnapshot::take();
         forceloaded()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert((0, 0));
         refresh_hot();
 
@@ -42242,8 +41906,7 @@ mod mineshaft_runtime_tests {
             ),
         ]);
         let frames = generated_content()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .frames
             .clone();
         assert_eq!(frames.len(), 2);
@@ -42318,22 +41981,19 @@ mod mineshaft_runtime_tests {
 
         // A client in range is spawned the frame and sent its stack.
         let (client, mut receiver) = effect_tests::client_pair();
-        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) = (4.5, 70.0, 4.5, 0.0, 0.0, true);
+        *client.pos.lock_unpoison() = (4.5, 70.0, 4.5, 0.0, 0.0, true);
         client
             .chunks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert((0, 0));
         let client = Arc::new(client);
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(client.clone());
         interest_tick();
         let _ = client
             .sock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .shutdown(Shutdown::Write);
         let (mut saw_spawn, mut saw_data, mut spawn_data) = (false, false, 0i64);
         while let Some((pid, body)) =
@@ -42366,15 +42026,13 @@ mod mineshaft_runtime_tests {
         let _ = std::fs::remove_dir_all(&saved_dir);
         save_world_in(&saved_dir).unwrap();
         generated_content()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .frames
             .clear();
         load_world_in(&saved_dir).unwrap();
         let _ = std::fs::remove_dir_all(&saved_dir);
         let mut reloaded = generated_content()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .frames
             .clone();
         reloaded.sort_by(|a, b| {
@@ -42462,7 +42120,7 @@ mod mineshaft_runtime_tests {
         ];
         materialize_generation_payloads_for_dim(DimId::End, end_payloads);
 
-        let store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        let store = unified_block_entities().lock_unpoison();
         assert!(store.has_pending_loot((DimId::Nether, 0, 64, 0)));
         assert!(store.has_pending_loot((DimId::End, 0, 64, 0)));
         assert!(!store.has_pending_loot((DimId::Overworld, 0, 64, 0)));
@@ -42470,12 +42128,12 @@ mod mineshaft_runtime_tests {
         // Deferred loot chests materialize lazily on first open/unpack, not eagerly at generation.
         assert!(unpack_block_loot_if_needed((DimId::Nether, 0, 64, 0)));
         assert!(unpack_block_loot_if_needed((DimId::End, 0, 64, 0)));
-        let store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        let store = unified_block_entities().lock_unpoison();
         assert!(store.container_items((DimId::Nether, 0, 64, 0)).is_some());
         assert!(store.container_items((DimId::End, 0, 64, 0)).is_some());
         assert!(store.container_items(ow_block((0, 64, 0))).is_none());
         drop(store);
-        let generated = generated_content().lock().unwrap_or_else(|e| e.into_inner());
+        let generated = generated_content().lock_unpoison();
         assert!(generated.spawners.contains_key(&(DimId::Nether, (1, 64, 0))));
         assert!(generated.spawners.contains_key(&(DimId::Overworld, (3, 64, 0))));
         assert!(generated.spawners.contains_key(&(DimId::End, (4, 64, 0))));
@@ -42492,7 +42150,7 @@ mod mineshaft_runtime_tests {
         assert!(!generated_spawner_chunk_entities(DimId::Overworld, 0, 0)
             .iter()
             .any(|(pos, _, _)| *pos == (1, 64, 0)));
-        assert!(mobs().lock().unwrap_or_else(|e| e.into_inner()).iter().any(|mob| {
+        assert!(mobs().lock_unpoison().iter().any(|mob| {
             mob.dim == DimId::End && mob.etype == name_to_etype("shulker").unwrap()
         }));
         let brushable_pos = (6, 64, 0);
@@ -42521,12 +42179,12 @@ mod mineshaft_runtime_tests {
         let saved_dir = std::env::temp_dir().join(format!("megu-genpayload-rt-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&saved_dir);
         save_world_in(&saved_dir).unwrap();
-        *generated_content().lock().unwrap_or_else(|e| e.into_inner()) =
+        *generated_content().lock_unpoison() =
             generated_content::Content::default();
-        unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        unified_block_entities().lock_unpoison().clear();
         load_world_in(&saved_dir).expect("generated payload save reload");
         let _ = std::fs::remove_dir_all(&saved_dir);
-        let generated = generated_content().lock().unwrap_or_else(|e| e.into_inner());
+        let generated = generated_content().lock_unpoison();
         for key in [
             (DimId::Overworld, (3, 64, 0)),
             (DimId::Nether, (1, 64, 0)),
@@ -42558,9 +42216,9 @@ mod mineshaft_runtime_tests {
             generated_brushable_loot_table(DimId::End, pos).as_deref(),
             Some("minecraft:archaeology/ocean_ruin_cold")
         );
-        assert!(unified_block_entities().lock().unwrap_or_else(|e| e.into_inner())
+        assert!(unified_block_entities().lock_unpoison()
             .container_items((DimId::End, pos.0, pos.1, pos.2)).is_none());
-        assert!(!unified_block_entities().lock().unwrap_or_else(|e| e.into_inner())
+        assert!(!unified_block_entities().lock_unpoison()
             .has_pending_loot((DimId::End, pos.0, pos.1, pos.2)));
     }
 
@@ -42572,17 +42230,15 @@ mod mineshaft_runtime_tests {
         let _guard = world_guard();
         let _snap = RuntimeSnapshot::take();
         forceloaded()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert((0, 0));
         refresh_hot();
 
         let (client, _receiver) = effect_tests::client_pair();
-        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) = (0.5, 64.0, 0.5, 0.0, 0.0, true);
-        *client.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        *client.pos.lock_unpoison() = (0.5, 64.0, 0.5, 0.0, 0.0, true);
+        *client.gm.lock_unpoison() = 0;
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(Arc::new(client));
 
         // Direct spawner::tick accepts the general 1.21.1 monster mobs (the
@@ -42695,8 +42351,7 @@ mod mineshaft_runtime_tests {
         assert_eq!(block_at(3, 64, 4), spawner_state);
         {
             let mut gen = generated_content()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             for (pos, expected_id) in [
                 ((1, 64, 2), "minecraft:blaze"),
                 ((3, 64, 4), "minecraft:silverfish"),
@@ -42730,7 +42385,7 @@ mod mineshaft_runtime_tests {
         DIFFICULTY.store(difficulty, Ordering::Relaxed);
 
         // Verify all 15 living structure entities materialized with expected etype, pos, and HP.
-        let ms = mobs().lock().unwrap_or_else(|e| e.into_inner());
+        let ms = mobs().lock_unpoison();
         assert_eq!(ms.len(), expected_mobs.len());
         for (i, (id, expected_hp)) in expected_mobs.iter().enumerate() {
             let etype = name_to_etype(id).unwrap();
@@ -42739,17 +42394,17 @@ mod mineshaft_runtime_tests {
                 .find(|m| m.etype == etype)
                 .expect("materialized mob");
             assert_eq!(
-                *mob.hp.lock().unwrap_or_else(|e| e.into_inner()),
+                *mob.hp.lock_unpoison(),
                 *expected_hp
             );
-            let p = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let p = *mob.pos.lock_unpoison();
             assert_eq!(p, (i as f64 + 0.5, 65.0, 5.5, 90.0, 0.0));
         }
         drop(ms);
 
         // Respect MOB_CAP when mobs() is full.
         {
-            let mut ms = mobs().lock().unwrap_or_else(|e| e.into_inner());
+            let mut ms = mobs().lock_unpoison();
             while ms.len() < MOB_CAP {
                 ms.push(Arc::new(Mob {
                     dim: DimId::Overworld,
@@ -42779,7 +42434,7 @@ mod mineshaft_runtime_tests {
             },
         )]);
         assert_eq!(
-            mobs().lock().unwrap_or_else(|e| e.into_inner()).len(),
+            mobs().lock_unpoison().len(),
             MOB_CAP
         );
     }
@@ -42855,11 +42510,10 @@ mod mineshaft_runtime_tests {
     /// Replace the live spawner set with one armed spawner and tick the real
     /// runtime (`spawner_tick`, not `spawner::tick` against a stub world).
     fn tick_one_spawner(dim: DimId, origin: (i32, i32, i32), tag: crate::nbt::Tag) {
-        mobs().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        mobs().lock_unpoison().clear();
         {
             let mut gen = generated_content()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             gen.spawners.clear();
             gen.spawners.insert((dim, origin), tag);
         }
@@ -42888,8 +42542,7 @@ mod mineshaft_runtime_tests {
         DIFFICULTY.store(2, Ordering::Relaxed);
         WORLD_TIME.store(6000, Ordering::Relaxed);
         forceloaded()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert((0, 0));
         refresh_hot();
 
@@ -42902,11 +42555,10 @@ mod mineshaft_runtime_tests {
         // Eight blocks from the fixed position: `Silverfish.checkSilverfishSpawnRules`
         // needs no player within five, and every rule needs one within
         // `RequiredPlayerRange`.
-        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) = (10.5, 40.0, 2.5, 0.0, 0.0, true);
-        *client.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        *client.pos.lock_unpoison() = (10.5, 40.0, 2.5, 0.0, 0.0, true);
+        *client.gm.lock_unpoison() = 0;
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(Arc::new(client));
 
         // Dungeon (25% skeleton, 50% zombie, 25% spider) and stronghold (silverfish)
@@ -42924,12 +42576,12 @@ mod mineshaft_runtime_tests {
                 armed_spawner(id, Some(CHAMBER_SPAWN)),
             );
             let etype = name_to_etype(id).unwrap();
-            let ms = mobs().lock().unwrap_or_else(|e| e.into_inner());
+            let ms = mobs().lock_unpoison();
             assert_eq!(ms.len(), 1, "{id}: one fixed position, one spawn");
             assert_eq!(ms[0].etype, etype, "{id} spawns the type its NBT names");
             assert_eq!(ms[0].dim, DimId::Overworld, "{id} stays in its dimension");
             assert_eq!(
-                *ms[0].hp.lock().unwrap_or_else(|e| e.into_inner()),
+                *ms[0].hp.lock_unpoison(),
                 hp,
                 "{id} takes its own registered hit points"
             );
@@ -42941,7 +42593,7 @@ mod mineshaft_runtime_tests {
         let zombie = name_to_etype("zombie").unwrap();
         for (other, capped) in [(zombie, true), (cave_spider, false)] {
             {
-                let mut ms = mobs().lock().unwrap_or_else(|e| e.into_inner());
+                let mut ms = mobs().lock_unpoison();
                 ms.clear();
                 for at in NEIGHBOUR_CELLS {
                     ms.push(new_live_mob(
@@ -42955,8 +42607,7 @@ mod mineshaft_runtime_tests {
             }
             {
                 let mut gen = generated_content()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                    .lock_unpoison();
                 gen.spawners.clear();
                 gen.spawners.insert(
                     (DimId::Overworld, SPAWNER_CELL),
@@ -42965,8 +42616,7 @@ mod mineshaft_runtime_tests {
             }
             spawner_tick();
             let zombies = mobs()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .iter()
                 .filter(|m| m.etype == zombie)
                 .count();
@@ -43000,18 +42650,16 @@ mod mineshaft_runtime_tests {
         DIFFICULTY.store(2, Ordering::Relaxed);
         WORLD_TIME.store(6000, Ordering::Relaxed);
         forceloaded()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert((0, 0));
         refresh_hot();
 
         let (client, _receiver) = effect_tests::client_pair();
-        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) = (0.5, 40.0, 0.5, 0.0, 0.0, true);
-        *client.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
-        *client.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Nether;
+        *client.pos.lock_unpoison() = (0.5, 40.0, 0.5, 0.0, 0.0, true);
+        *client.gm.lock_unpoison() = 0;
+        *client.dim.lock_unpoison() = DimId::Nether;
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(Arc::new(client));
         set_block_dim(DimId::Nether, 0, 40, 0, name_to_state("spawner").unwrap());
 
@@ -43027,11 +42675,11 @@ mod mineshaft_runtime_tests {
                 armed_spawner(id, Some([2.5, 40.0, 0.5])),
             );
             let etype = name_to_etype(id).unwrap();
-            let ms = mobs().lock().unwrap_or_else(|e| e.into_inner());
+            let ms = mobs().lock_unpoison();
             assert_eq!(ms.len(), 1, "{id}: a Nether player activates the spawner");
             assert_eq!(ms[0].etype, etype, "{id} spawns its own type");
             assert_eq!(ms[0].dim, DimId::Nether, "{id} spawns in the Nether");
-            let alive = *ms[0].hp.lock().unwrap_or_else(|e| e.into_inner());
+            let alive = *ms[0].hp.lock_unpoison();
             match hp {
                 Some(hp) => assert_eq!(alive, hp, "{id} takes its registered hit points"),
                 // A magma cube's hit points follow its `finalizeSpawn` size roll,
@@ -43055,17 +42703,15 @@ mod mineshaft_runtime_tests {
         let _snap = RuntimeSnapshot::take();
         DIFFICULTY.store(2, Ordering::Relaxed);
         forceloaded()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert((0, 0));
         refresh_hot();
 
         let (client, _receiver) = effect_tests::client_pair();
-        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) = (0.5, 40.0, 0.5, 0.0, 0.0, true);
-        *client.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        *client.pos.lock_unpoison() = (0.5, 40.0, 0.5, 0.0, 0.0, true);
+        *client.gm.lock_unpoison() = 0;
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(Arc::new(client));
 
         tick_one_spawner(
@@ -43074,12 +42720,11 @@ mod mineshaft_runtime_tests {
             armed_spawner("mymod:shadow_knight", None),
         );
         assert!(
-            mobs().lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+            mobs().lock_unpoison().is_empty(),
             "an unregistered entity id inserts nothing"
         );
         let delay = generated_content()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .spawners[&(DimId::Overworld, SPAWNER_CELL)]
             .get("Delay")
             .and_then(|t| match t {
@@ -43227,7 +42872,7 @@ mod mineshaft_runtime_tests {
         );
 
         let (villager_eid, stand_eid) = {
-            let ms = mobs().lock().unwrap_or_else(|e| e.into_inner());
+            let ms = mobs().lock_unpoison();
             let villager = ms
                 .iter()
                 .find(|mob| mob.etype == name_to_etype("minecraft:villager").unwrap())
@@ -43239,18 +42884,18 @@ mod mineshaft_runtime_tests {
             // `moveTo` after the load: the payload's position and yaw, the loaded pitch —
             // the compound's own `Pos`/`Rotation[0]` never survive.
             assert_eq!(
-                *villager.pos.lock().unwrap_or_else(|e| e.into_inner()),
+                *villager.pos.lock_unpoison(),
                 (2.5, 71.0, 1.5, 45.0, 12.0),
                 "the placement's triple and transformed yaw win, the compound's pitch stays"
             );
             assert_eq!(
-                *stand.pos.lock().unwrap_or_else(|e| e.into_inner()),
+                *stand.pos.lock_unpoison(),
                 (4.5, 71.0, 5.5, 90.0, 0.0)
             );
             (villager.eid, stand.eid)
         };
 
-        let extras = data_entity_extras().lock().unwrap_or_else(|e| e.into_inner());
+        let extras = data_entity_extras().lock_unpoison();
         let villager = extras
             .get(&format!("e:{villager_eid}"))
             .expect("the villager's compound reached its `/data` record");
@@ -43331,8 +42976,7 @@ mod dim_block_entity_invalidation_tests {
             Self {
                 store: std::mem::take(
                     &mut *unified_block_entities()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()),
+                        .lock_unpoison(),
                 ),
                 cells: Vec::new(),
                 signs: Vec::new(),
@@ -43346,14 +42990,13 @@ mod dim_block_entity_invalidation_tests {
                 set_block_dim(dim, x, y, z, state);
             }
             if !self.signs.is_empty() {
-                let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+                let mut store = unified_block_entities().lock_unpoison();
                 for &key in &self.signs {
                     store.remove_sign(key);
                 }
             }
             *unified_block_entities()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.store);
+                .lock_unpoison() = std::mem::take(&mut self.store);
         }
     }
 
@@ -43394,8 +43037,7 @@ mod dim_block_entity_invalidation_tests {
         // Sign text follows the same identity rule on this write path.
         restore.signs.push(key);
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .with_sign_mut(key, false, |sign| {
                 sign.front_lines = [
                     "text".to_owned(),
@@ -43410,13 +43052,11 @@ mod dim_block_entity_invalidation_tests {
         // no discovery scan required.
         set_block_dim(dim, x, y, z, 0);
         assert!(unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(key)
             .is_none());
         assert!(unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .sign(key)
             .is_none());
 
@@ -43431,10 +43071,10 @@ mod dim_block_entity_invalidation_tests {
 mod wire_ops_tests {
     use super::*;
 
-    /// Poison-tolerant lock: the ratchet forbids growing `.lock().unwrap_or_else(|e| e.into_inner())`,
+    /// Poison-tolerant lock: the ratchet forbids growing `.lock_unpoison()`,
     /// tests included.
     fn wire_lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-        m.lock().unwrap_or_else(|e| e.into_inner())
+        m.lock_unpoison()
     }
 
     fn wire_ops_dir(tag: &str) -> std::path::PathBuf {
@@ -43588,10 +43228,10 @@ mod wire_ops_tests {
 mod ultra_disk_5_tests {
     use super::*;
 
-    /// Poison-tolerant lock: the ratchet forbids growing `.lock().unwrap_or_else(|e| e.into_inner())`,
+    /// Poison-tolerant lock: the ratchet forbids growing `.lock_unpoison()`,
     /// tests included.
     fn d5_lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-        m.lock().unwrap_or_else(|e| e.into_inner())
+        m.lock_unpoison()
     }
 
     fn d5_dir(tag: &str) -> std::path::PathBuf {
@@ -43791,7 +43431,7 @@ mod ultra_disk_5_tests {
         let baseline = LAST_SAVED_EPOCH.load(Ordering::Acquire);
 
         let saved_clients =
-            std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner()));
+            std::mem::take(&mut *clients().lock_unpoison());
         let uuid = [0x5du8; 16];
         let (mut client, _peer) = effect_tests::client_pair();
         client.eid = 97_531;
@@ -43799,23 +43439,20 @@ mod ultra_disk_5_tests {
         client.name = "sp3-save-test".into();
         let me = Arc::new(client);
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(me.clone());
 
         play_wire_test_support::disconnect_cleanup(&me, "127.0.0.1:test");
         let after_disconnect_missing = clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .all(|c| c.eid != me.eid);
-        *clients().lock().unwrap_or_else(|e| e.into_inner()) = saved_clients;
+        *clients().lock_unpoison() = saved_clients;
 
         assert!(after_disconnect_missing, "teardown removed the client");
         assert!(
             saved_players()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .contains_key(&uuid),
             "the disconnect snapshot reached saved_players"
         );
@@ -43832,16 +43469,13 @@ mod ultra_disk_5_tests {
         // Leave nothing behind: the player's stores, the overlay file (only
         // when this test created it) and a re-baselined epoch pair.
         saved_players()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&uuid);
         inv_store()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove("sp3-save-test");
         pos_store()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove("sp3-save-test");
         if !pre_existing {
             test_support::remove_world_save(&save_dir).unwrap();
@@ -43859,10 +43493,10 @@ mod ultra_disk_5_tests {
 mod p8a_parity_tests {
     use super::*;
 
-    /// Poison-tolerant lock: the ratchet forbids growing `.lock().unwrap_or_else(|e| e.into_inner())`,
+    /// Poison-tolerant lock: the ratchet forbids growing `.lock_unpoison()`,
     /// tests included.
     fn p8a_lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-        m.lock().unwrap_or_else(|e| e.into_inner())
+        m.lock_unpoison()
     }
 
     /// #124: `game_tick` stages follow Vanilla `ServerLevel.tick` order —
@@ -43980,7 +43614,7 @@ mod w3_live_wire_tests {
     /// registered in the live tick loop, without letting the whole world tick.
     fn run_tick_stage(stage: &'static str) {
         {
-            let mut ctl = tick_controller().lock().unwrap_or_else(|e| e.into_inner());
+            let mut ctl = tick_controller().lock_unpoison();
             ctl.frozen = false;
             ctl.step_remaining = 0;
             ctl.sprint_remaining = 0;
@@ -44024,12 +43658,11 @@ mod w3_live_wire_tests {
         let mut disc = BlockEntityItem::new("minecraft:music_disc_cat", 1);
         assert!(jb.insert(&mut disc, jukebox_song_for));
         let _ = register_world_block_entity(dim, box_pos, BlockEntity::Jukebox(jb));
-        let base_drops = drops().lock().unwrap_or_else(|e| e.into_inner()).len();
+        let base_drops = drops().lock_unpoison().len();
         run_tick_stage("block_entities");
         let cooked = name_to_item("minecraft:cooked_beef").expect("item id");
         let dropped = drops()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .skip(base_drops)
             .any(|drop| {
@@ -44039,8 +43672,7 @@ mod w3_live_wire_tests {
                     && (drop.z - (f64::from(fire_pos.2) + 0.5)).abs() < f64::EPSILON
             });
         drops()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .truncate(base_drops);
         let BlockEntity::Jukebox(jukebox) =
             remove_world_block_entity(dim, box_pos).expect("jukebox")
@@ -44085,7 +43717,7 @@ mod w3_live_wire_tests {
         let _ = register_world_block_entity(dim, pos, BlockEntity::Beacon(beacon));
         let (mut client, _receiver) = crate::effect_tests::client_pair();
         client.eid = 0x7A33;
-        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) = (
+        *client.pos.lock_unpoison() = (
             f64::from(pos.0) + 1.5,
             f64::from(pos.1) + 2.0,
             f64::from(pos.2) + 1.5,
@@ -44094,15 +43726,14 @@ mod w3_live_wire_tests {
             true,
         );
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(Arc::new(client));
         // The beacon fires on `world_tick % 80 == 0`; game_tick advances
         // TICK_IDX once before the stage runs.
         let saved_tick = TICK_IDX.swap(79, Ordering::Relaxed);
         run_tick_stage("block_entities");
         TICK_IDX.store(saved_tick, Ordering::Relaxed);
-        let mut cls = clients().lock().unwrap_or_else(|e| e.into_inner());
+        let mut cls = clients().lock_unpoison();
         let client = cls
             .iter()
             .find(|c| c.eid == 0x7A33)
@@ -44111,7 +43742,7 @@ mod w3_live_wire_tests {
         cls.retain(|c| c.eid != 0x7A33);
         drop(cls);
         remove_world_block_entity(dim, pos);
-        let effects = client.effs.lock().unwrap_or_else(|e| e.into_inner());
+        let effects = client.effs.lock_unpoison();
         assert!(
             effects
                 .iter()
@@ -44134,8 +43765,7 @@ mod w3_live_wire_tests {
         ];
         let saved_env: Vec<Option<std::ffi::OsString>> = ENVS.iter().map(env::var_os).collect();
         let saved_policy = live_server_policy()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .clone();
         for name in ENVS {
             env::remove_var(name);
@@ -44143,8 +43773,7 @@ mod w3_live_wire_tests {
         let restore = |saved_env: &[Option<std::ffi::OsString>],
                        saved_policy: &LiveServerPolicy| {
             *live_server_policy()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = saved_policy.clone();
+                .lock_unpoison() = saved_policy.clone();
             for (name, value) in ENVS.iter().zip(saved_env) {
                 match value {
                     Some(v) => env::set_var(name, v),
@@ -44158,8 +43787,7 @@ mod w3_live_wire_tests {
         assert!(map_fair_play_join_chats(&policy).is_empty());
         // fair_play with all features allowed → the reset signal only.
         live_server_policy()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .minimap_mode = "fair_play".to_owned();
         let policy = map_fair_play_policy();
         assert!(policy.fair_play);
@@ -44167,8 +43795,7 @@ mod w3_live_wire_tests {
         assert_eq!(map_fair_play_join_chats(&policy).len(), 1);
         // Denying mob radar adds the selective code after the reset.
         live_server_policy()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .allow_mob_radar = false;
         let policy = map_fair_play_policy();
         assert_eq!(
@@ -44177,16 +43804,14 @@ mod w3_live_wire_tests {
         );
         // Denying everything under fair_play collapses to the full lock.
         live_server_policy()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .allow_cave_map = false;
         let policy = map_fair_play_policy();
         assert_eq!(policy.control, "§f§a§i§r§x§a§e§r§o");
         // `disabled` is the full lock on its own.
         {
             let mut p = live_server_policy()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             p.minimap_mode = "disabled".to_owned();
             p.allow_cave_map = true;
             p.allow_mob_radar = true;
@@ -44196,8 +43821,7 @@ mod w3_live_wire_tests {
         // The env flag still forces the lock under an unrestricted policy.
         {
             let mut p = live_server_policy()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             p.minimap_mode = "unrestricted".to_owned();
         }
         env::set_var("MEGU_FAIR_PLAY", "1");
@@ -44206,13 +43830,11 @@ mod w3_live_wire_tests {
         env::remove_var("MEGU_FAIR_PLAY");
         // `max_frame_mib` scales the decompressed frame bound.
         live_server_policy()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .max_frame_mib = 8;
         assert_eq!(live_play_frame_bound(), (8usize << 20) - 1);
         live_server_policy()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .max_frame_mib = 2;
         assert_eq!(live_play_frame_bound(), ingress_guard::MAX_PLAY_FRAME);
         restore(&saved_env, &saved_policy);
@@ -44255,8 +43877,7 @@ mod vanilla_leash_tests {
             None,
         );
         mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(mob.clone());
         mob
     }
@@ -44269,8 +43890,7 @@ mod vanilla_leash_tests {
         client.pos = Mutex::new((pos.0, pos.1, pos.2, 0.0, 0.0, true));
         let client = Arc::new(client);
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(client.clone());
         (client, peer)
     }
@@ -44283,12 +43903,10 @@ mod vanilla_leash_tests {
         fn drop(&mut self) {
             for &eid in &self.eids {
                 mobs()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .retain(|m| m.eid != eid);
                 live_mob_states()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .remove(&eid);
                 mob_custom_names()
                     .remove(&eid);
@@ -44297,8 +43915,8 @@ mod vanilla_leash_tests {
                 .clear();
             leash_knots()
                 .clear();
-            drops().lock().unwrap_or_else(|e| e.into_inner()).clear();
-            let mut cls = clients().lock().unwrap_or_else(|e| e.into_inner());
+            drops().lock_unpoison().clear();
+            let mut cls = clients().lock_unpoison();
             for &eid in &self.client_eids {
                 cls.retain(|c| c.eid != eid);
             }
@@ -44326,13 +43944,12 @@ mod vanilla_leash_tests {
     #[test]
     fn vanilla_leash_attach_pull_snap_and_drop() {
         let _world_guard = world_guard();
-        drops().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        drops().lock_unpoison().clear();
         let mob = vl_spawn_mob(22, (0.0, 70.0, 8.0)); // cow, 8 blocks out
         let (client, mut peer) = vl_client(42420, (0.0, 70.0, 0.0));
         client
             .seen
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(mob.eid);
         let _cleanup = VlCleanup {
             eids: vec![mob.eid],
@@ -44341,8 +43958,7 @@ mod vanilla_leash_tests {
         let lead = name_to_item("lead").unwrap();
         client
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(36, (lead, 2, Vec::new()));
 
         // Right-click with a lead: tether to the player, wire 0x59(mob, player),
@@ -44357,8 +43973,7 @@ mod vanilla_leash_tests {
         assert_eq!(
             client
                 .inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&36)
                 .map(|s| s.1),
             Some(1)
@@ -44376,14 +43991,14 @@ mod vanilla_leash_tests {
         // copySign(d^2 * 0.4, d): one tick pulls 0.4 toward the holder.
         tether_tick();
         {
-            let p = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let p = *mob.pos.lock_unpoison();
             assert!(
                 (p.2 - 7.6).abs() < 1e-9,
                 "elastic pull must move the mob 0.4 blocks, got z={}",
                 p.2
             );
             assert_eq!(
-                *mob.vel.lock().unwrap_or_else(|e| e.into_inner()),
+                *mob.vel.lock_unpoison(),
                 [0.0, 0.0, -0.4]
             );
         }
@@ -44392,12 +44007,12 @@ mod vanilla_leash_tests {
 
         // Past the 10-block lead it snaps: detach on the wire and a lead drop
         // at the mob's position.
-        *mob.pos.lock().unwrap_or_else(|e| e.into_inner()) = (0.0, 70.0, 11.0, 0.0, 0.0);
+        *mob.pos.lock_unpoison() = (0.0, 70.0, 11.0, 0.0, 0.0);
         tether_tick();
         assert!(entity_tethers()
             .is_empty());
         assert_eq!(vl_read(&mut peer), (0x59, set_entity_link_pkt(mob.eid, -1)));
-        let ds = drops().lock().unwrap_or_else(|e| e.into_inner());
+        let ds = drops().lock_unpoison();
         assert_eq!(ds.len(), 1);
         assert_eq!((ds[0].item, ds[0].cnt), (lead, 1));
         assert!(
@@ -44410,7 +44025,7 @@ mod vanilla_leash_tests {
     #[test]
     fn vanilla_leash_chain_tether_clamps_at_max_length() {
         let _world_guard = world_guard();
-        drops().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        drops().lock_unpoison().clear();
         let mob = vl_spawn_mob(22, (20.0, 70.0, 0.0));
         let (client, _peer) = vl_client(42421, (0.0, 70.0, 0.0));
         let _cleanup = VlCleanup {
@@ -44431,7 +44046,7 @@ mod vanilla_leash_tests {
             );
         tether_tick();
         // 20 > 14, non-breaking: pulled onto the 14-block sphere, still held.
-        let p = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let p = *mob.pos.lock_unpoison();
         assert!(
             (p.0 - 14.0).abs() < 1e-9,
             "clamped to max_length, x={}",
@@ -44439,7 +44054,7 @@ mod vanilla_leash_tests {
         );
         assert!(entity_tethers()
             .contains_key(&mob.eid));
-        assert!(drops().lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+        assert!(drops().lock_unpoison().is_empty());
         // A second tick at exactly max_length leaves the tether intact.
         tether_tick();
         assert!(entity_tethers()
@@ -44449,11 +44064,11 @@ mod vanilla_leash_tests {
     #[test]
     fn vanilla_leash_fence_hitch_reanchors_and_knot_break_detaches() {
         let _world_guard = world_guard();
-        drops().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        drops().lock_unpoison().clear();
         let mob = vl_spawn_mob(87, (2.0, 70.0, 2.0)); // sheep
         let (client, mut peer) = vl_client(42422, (0.0, 70.0, 0.0));
         {
-            let mut seen = client.seen.lock().unwrap_or_else(|e| e.into_inner());
+            let mut seen = client.seen.lock_unpoison();
             seen.insert(mob.eid);
         }
         let _cleanup = VlCleanup {
@@ -44479,8 +44094,7 @@ mod vanilla_leash_tests {
         let knot = knot_eid_at(DimId::Overworld, (5, 70, 5)).expect("knot spawned");
         client
             .seen
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(knot);
         assert_eq!(
             vl_read(&mut peer),
@@ -44518,7 +44132,7 @@ mod vanilla_leash_tests {
             .is_empty());
         assert_eq!(vl_read(&mut peer), (0x59, set_entity_link_pkt(mob.eid, -1)));
         assert_eq!(vl_read(&mut peer), (0x42, remove_entities_payload(&[knot])));
-        let ds = drops().lock().unwrap_or_else(|e| e.into_inner());
+        let ds = drops().lock_unpoison();
         assert_eq!(ds.len(), 1);
         assert_eq!(ds[0].item, name_to_item("lead").unwrap());
     }
@@ -44586,8 +44200,7 @@ mod vanilla_leash_tests {
         let (client, mut peer) = vl_client(42423, (0.0, 70.0, 0.0));
         client
             .seen
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(mob.eid);
         let _cleanup = VlCleanup {
             eids: vec![mob.eid],
@@ -44597,15 +44210,13 @@ mod vanilla_leash_tests {
         // An unrenamed tag does nothing.
         client
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(36, (tag, 1, Vec::new()));
         assert!(!leash_name_tag_interact(&client, mob.eid, 36));
         // A renamed tag applies the custom name and is consumed in survival.
         client
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(36, (tag, 1, vec![(COMP_CUSTOM_NAME, nbt_string("Bessie"))]));
         assert!(leash_name_tag_interact(&client, mob.eid, 36));
         assert_eq!(
@@ -44628,8 +44239,7 @@ mod vanilla_leash_tests {
         assert_eq!(&sl[6 + name_len..], &[0xff]);
         // When CustomNameVisible: 1b is explicitly set, slot 3 is emitted.
         data_entity_extras()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(
                 format!("e:{}", mob.eid),
                 ExecTag::Compound(std::collections::BTreeMap::from([(
@@ -44642,13 +44252,11 @@ mod vanilla_leash_tests {
         assert!(read_varint(&mut vsl).is_some());
         assert_eq!(&vsl[6 + name_len..], &[3, 8, 1, 0xff]);
         data_entity_extras()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&format!("e:{}", mob.eid));
         assert!(client
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(&36)
             .is_none());
     }
@@ -44656,13 +44264,12 @@ mod vanilla_leash_tests {
     #[test]
     fn vanilla_leash_disconnect_detaches_held_leads() {
         let _world_guard = world_guard();
-        drops().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        drops().lock_unpoison().clear();
         let mob = vl_spawn_mob(22, (4.0, 70.0, 4.0));
         let (client, mut peer) = vl_client(42424, (0.0, 70.0, 0.0));
         client
             .seen
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(mob.eid);
         let _cleanup = VlCleanup {
             eids: vec![mob.eid],
@@ -44682,7 +44289,7 @@ mod vanilla_leash_tests {
         assert!(entity_tethers()
             .is_empty());
         assert_eq!(vl_read(&mut peer), (0x59, set_entity_link_pkt(mob.eid, -1)));
-        let ds = drops().lock().unwrap_or_else(|e| e.into_inner());
+        let ds = drops().lock_unpoison();
         assert_eq!(ds.len(), 1);
         assert_eq!(ds[0].item, name_to_item("lead").unwrap());
         assert!(
@@ -44706,14 +44313,14 @@ mod issue88_seed_mobs_tests {
     #[test]
     fn seed_debug_mobs_off_by_default_and_only_into_empty_world() {
         let _world_guard = world_guard();
-        let saved = std::mem::take(&mut *mobs().lock().unwrap_or_else(|e| e.into_inner()));
+        let saved = std::mem::take(&mut *mobs().lock_unpoison());
         seed_debug_mobs(false);
-        assert_eq!(mobs().lock().unwrap_or_else(|e| e.into_inner()).len(), 0);
+        assert_eq!(mobs().lock_unpoison().len(), 0);
         seed_debug_mobs(true);
-        assert_eq!(mobs().lock().unwrap_or_else(|e| e.into_inner()).len(), 4);
+        assert_eq!(mobs().lock_unpoison().len(), 4);
         seed_debug_mobs(true);
-        assert_eq!(mobs().lock().unwrap_or_else(|e| e.into_inner()).len(), 4);
-        let mut ms = mobs().lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(mobs().lock_unpoison().len(), 4);
+        let mut ms = mobs().lock_unpoison();
         ms.clear();
         ms.extend(saved);
     }
@@ -44793,12 +44400,10 @@ mod mega_w2_tests {
         let seed_side_tables = |eid: i32| {
             let tag_key = format!("e:{eid}");
             data_entity_extras()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .insert(tag_key.clone(), ExecTag::Compound(BTreeMap::new()));
             tags()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .insert(tag_key, HashSet::from(["w95".to_string()]));
             w1_wool_colors()
                 .insert(eid, 14);
@@ -44811,23 +44416,20 @@ mod mega_w2_tests {
             mob_fire_ticks()
                 .insert(eid, 20);
             entity_dims()
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
+                .write_unpoison()
                 .insert(eid, DimId::Overworld);
         };
         let assert_retired = |eid: i32, check_death_ctx: bool, ctx: &str| {
             let tag_key = format!("e:{eid}");
             assert!(
                 !data_entity_extras()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .contains_key(&tag_key),
                 "{ctx}: data_entity_extras leaked"
             );
             assert!(
                 !tags()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .contains_key(&tag_key),
                 "{ctx}: tags leaked"
             );
@@ -44860,15 +44462,13 @@ mod mega_w2_tests {
             );
             assert!(
                 !entity_dims()
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .read_unpoison()
                     .contains_key(&eid),
                 "{ctx}: entity_dims leaked"
             );
             assert!(
                 !live_mob_states()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .contains_key(&eid),
                 "{ctx}: live_mob_states leaked"
             );
@@ -44881,7 +44481,7 @@ mod mega_w2_tests {
 
         // 1. remove_live_mob retires every non-death-context side-table.
         let m1 = new_live_mob(zombie_etype, DimId::Overworld, (10.0, 64.0, 10.0, 0.0, 0.0), 20.0, None);
-        mobs().lock().unwrap_or_else(|e| e.into_inner()).push(m1.clone());
+        mobs().lock_unpoison().push(m1.clone());
         seed_side_tables(m1.eid);
         assert!(remove_live_mob(m1.eid).is_some());
         assert_retired(m1.eid, false, "remove_live_mob");
@@ -44889,7 +44489,7 @@ mod mega_w2_tests {
 
         // 2. convert_live_mob retires every side-table for the old eid.
         let m2 = new_live_mob(pig_etype, DimId::Overworld, (12.0, 64.0, 10.0, 0.0, 0.0), 10.0, None);
-        mobs().lock().unwrap_or_else(|e| e.into_inner()).push(m2.clone());
+        mobs().lock_unpoison().push(m2.clone());
         seed_side_tables(m2.eid);
         let converted = convert_live_mob(&m2, DimId::Overworld, piglin_etype).expect("convert_live_mob");
         assert_retired(m2.eid, true, "convert_live_mob");
@@ -44897,7 +44497,7 @@ mod mega_w2_tests {
 
         // 3. discard_natural_hostiles retires every side-table.
         let m3 = new_live_mob(zombie_etype, DimId::Overworld, (14.0, 64.0, 10.0, 0.0, 0.0), 20.0, None);
-        mobs().lock().unwrap_or_else(|e| e.into_inner()).push(m3.clone());
+        mobs().lock_unpoison().push(m3.clone());
         seed_side_tables(m3.eid);
         let mut discarded = HashMap::new();
         discarded.insert(m3.eid, m3.clone());
@@ -44907,10 +44507,10 @@ mod mega_w2_tests {
         // 4. Parrot single-source-of-truth: live_mob_states() drives both
         //    entity metadata (`pet_meta_fields`) and `/data get entity` (`Owner`, `Sitting`).
         let parrot = new_live_mob(parrot_etype, DimId::Overworld, (16.0, 64.0, 10.0, 0.0, 0.0), 6.0, None);
-        mobs().lock().unwrap_or_else(|e| e.into_inner()).push(parrot.clone());
+        mobs().lock_unpoison().push(parrot.clone());
         let owner_uuid = [0x11u8; 16];
         {
-            let mut states = live_mob_states().lock().unwrap_or_else(|e| e.into_inner());
+            let mut states = live_mob_states().lock_unpoison();
             let state = states
                 .entry(parrot.eid)
                 .or_insert_with(|| LiveMobState::new(parrot.etype));
@@ -44939,7 +44539,7 @@ mod mega_w2_tests {
         //    honors it (Resistance III -> 60% reduction -> 4.0 damage on 10.0 raw).
         let pig_etype = name_to_etype("pig").expect("pig etype");
         let pig = new_live_mob(pig_etype, DimId::Overworld, (24.0, 64.0, 24.0, 0.0, 0.0), 20.0, None);
-        mobs().lock().unwrap_or_else(|e| e.into_inner()).push(pig.clone());
+        mobs().lock_unpoison().push(pig.clone());
         let res_id = name_to_effect("resistance").expect("resistance effect id");
         mob_effects().insert(
             pig.eid,
@@ -44974,7 +44574,7 @@ mod mega_w2_tests {
         retire_mob_side_tables(pig.eid, pig.etype, false);
         assert!(!creeper_ignited().contains(&pig.eid));
         assert!(!mob_effects().contains_key(&pig.eid));
-        mobs().lock().unwrap_or_else(|e| e.into_inner()).retain(|m| m.eid != pig.eid);
+        mobs().lock_unpoison().retain(|m| m.eid != pig.eid);
 
         // 4. `retire_block_entity_dim` clears auxiliary per-block-pos tables on identity change.
         let dim = DimId::Overworld;
@@ -45000,7 +44600,7 @@ mod mega_w2_tests {
         //    and lethal Wither damage, and removes expired rows.
         let pig_etype = name_to_etype("pig").expect("pig etype");
         let pig = new_live_mob(pig_etype, DimId::Overworld, (30.0, 64.0, 30.0, 0.0, 0.0), 10.0, None);
-        mobs().lock().unwrap_or_else(|e| e.into_inner()).push(pig.clone());
+        mobs().lock_unpoison().push(pig.clone());
 
         // Regeneration I (id 9): interval 50gt -> fires at duration 50, heals +1.0
         // Infinite Resistance I (id 10): duration i32::MAX must remain i32::MAX
@@ -45013,9 +44613,9 @@ mod mega_w2_tests {
                 Eff { id: 0, amp: 0, left: 1 },
             ],
         );
-        *pig.hp.lock().unwrap_or_else(|e| e.into_inner()) = 5.0;
+        *pig.hp.lock_unpoison() = 5.0;
         tick_mob_effects_step();
-        let hp_after_regen = *pig.hp.lock().unwrap_or_else(|e| e.into_inner());
+        let hp_after_regen = *pig.hp.lock_unpoison();
         assert!(
             (hp_after_regen - 6.0).abs() < 1e-4,
             "Regeneration I must heal mob +1.0 HP (got {hp_after_regen})"
@@ -45032,19 +44632,19 @@ mod mega_w2_tests {
         }
 
         // Poison I (id 18) on a 1.5 HP pig: clamped at 1.0 HP (non-lethal).
-        *pig.hp.lock().unwrap_or_else(|e| e.into_inner()) = 1.5;
+        *pig.hp.lock_unpoison() = 1.5;
         mob_effects().insert(
             pig.eid,
             vec![Eff { id: 18, amp: 0, left: server_ticks(25) as i32 }],
         );
         tick_mob_effects_step();
-        let hp_after_poison = *pig.hp.lock().unwrap_or_else(|e| e.into_inner());
+        let hp_after_poison = *pig.hp.lock_unpoison();
         assert!(
             (hp_after_poison - 1.0).abs() < 1e-4,
             "Poison must stop at 1.0 HP (got {hp_after_poison})"
         );
         retire_mob_side_tables(pig.eid, pig.etype, false);
-        mobs().lock().unwrap_or_else(|e| e.into_inner()).retain(|m| m.eid != pig.eid);
+        mobs().lock_unpoison().retain(|m| m.eid != pig.eid);
 
         // 2. Multi-dim chest pairing: breaking one half of a Nether double chest
         //    repairs the surviving half back to `type=single` via `commit_block_cell_hooks_dim`.
@@ -45076,11 +44676,10 @@ mod mega_w2_tests {
         let ctx = CmdCtx { me: None, x: 0.0, y: 64.0, z: 0.0 };
 
         // 1) Dispenser-spawned TNT lands in canonical `primed()` (visible to `@e[type=minecraft:tnt]`).
-        let old_primed = std::mem::take(&mut *primed().lock().unwrap_or_else(|e| e.into_inner()));
+        let old_primed = std::mem::take(&mut *primed().lock_unpoison());
         dispense_spawn_primed_tnt(DimId::Overworld, 12.5, 70.0, 12.5);
         let tnt_eid = primed()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .last()
             .map(|p| p.eid);
         let eid = tnt_eid.expect("dispensed TNT must land in canonical primed() store");
@@ -45091,15 +44690,14 @@ mod mega_w2_tests {
             "dispensed TNT must be selectable via @e[type=minecraft:tnt]: {found}"
         );
         clear_entity_dim(eid);
-        *primed().lock().unwrap_or_else(|e| e.into_inner()) = old_primed;
+        *primed().lock_unpoison() = old_primed;
 
         // 2) `/data remove entity ... ArmorItems[3]` clears Head in live `mob_equipment()`.
         let z_etype = name_to_etype("zombie").expect("zombie etype");
         let mob = new_live_mob(z_etype, DimId::Overworld, (20.5, 70.0, 20.5, 0.0, 0.0), 20.0, None);
         let z_eid = mob.eid;
         mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(mob.clone());
         let _ = run_command_ctx(&ctx, "/tag @e[type=minecraft:zombie,limit=1] add w99_armor", &mut None);
         let _ = run_command_ctx(
@@ -45127,8 +44725,7 @@ mod mega_w2_tests {
         );
         retire_mob_side_tables(z_eid, mob.etype, false);
         mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|m| m.eid != z_eid);
     }
 
@@ -45199,8 +44796,7 @@ mod mega_w2_tests {
         }
         assert!(
             pending_blocks()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .is_empty(),
             "apply_queued_block_updates drained the per-section 0x49 batches"
         );
@@ -45254,8 +44850,7 @@ mod mega_w2_tests {
             ));
         }
         let snap: Vec<Arc<Mob>> = mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .filter(|m| m.dim == dim)
             .cloned()
@@ -45272,7 +44867,7 @@ mod mega_w2_tests {
         let positions: Vec<(f64, f64)> = snap
             .iter()
             .map(|m| {
-                let p = m.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let p = m.pos.lock_unpoison();
                 (p.0, p.2)
             })
             .collect();
@@ -45282,8 +44877,7 @@ mod mega_w2_tests {
             "Nether push separated the overlapping mobs: {positions:?}"
         );
         mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|m| m.dim != dim);
     }
 }
@@ -45721,10 +45315,9 @@ mod wired_server_state_cs_tests {
     fn quiescent_scheduler_publishes_only_random_tick_active_chunks() {
         let _guard = crate::test_support::global_world_test_guard();
         let saved_clients =
-            std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner()));
+            std::mem::take(&mut *clients().lock_unpoison());
         forceloaded()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert((0, 0));
         refresh_hot();
         quiescent_chunk_tick();
@@ -45734,13 +45327,12 @@ mod wired_server_state_cs_tests {
         assert!(chunks.iter().any(|&(dim, _, _)| dim == DimId::Overworld));
 
         forceloaded()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&(0, 0));
         refresh_hot();
         quiescent_chunk_tick();
         assert!(quiescent_random_tick_chunks().is_empty());
-        *clients().lock().unwrap_or_else(|e| e.into_inner()) = saved_clients;
+        *clients().lock_unpoison() = saved_clients;
     }
 
 
@@ -45773,7 +45365,7 @@ mod surv1b_main_tests {
             spec.max_health,
             None,
         );
-        mobs().lock().unwrap_or_else(|e| e.into_inner()).push(Arc::clone(&mob));
+        mobs().lock_unpoison().push(Arc::clone(&mob));
         let stone = reg.state_of("minecraft:stone", None);
         let inside = placement_intersects_entity(reg, DimId::Overworld, &[((10, 64, 10), stone)]);
         let above = placement_intersects_entity(reg, DimId::Overworld, &[((10, 68, 10), stone)]);
@@ -45787,7 +45379,7 @@ mod surv1b_main_tests {
             spec.max_health,
             None,
         );
-        mobs().lock().unwrap_or_else(|e| e.into_inner()).push(Arc::clone(&nether_mob));
+        mobs().lock_unpoison().push(Arc::clone(&nether_mob));
         let nether_only =
             !placement_intersects_entity(reg, DimId::Overworld, &[((10, 64, 10), stone)]);
         remove_live_mob(nether_mob.eid);
@@ -45828,8 +45420,8 @@ mod surv1b_main_tests {
             spec.max_health,
             None,
         );
-        mobs().lock().unwrap_or_else(|e| e.into_inner()).push(Arc::clone(&mob));
-        powered_plates().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        mobs().lock_unpoison().push(Arc::clone(&mob));
+        powered_plates().lock_unpoison().clear();
         pressure_plate_tick();
         let nether_after = overlay_block_dim(DimId::Nether, x, y, z);
         let overworld_after = overlay_block_dim(DimId::Overworld, x, y, z);
@@ -45852,7 +45444,7 @@ mod surv1b_main_tests {
                 }
             }
         }
-        powered_plates().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        powered_plates().lock_unpoison().clear();
         assert_eq!(nether_after, Some(unpowered - 1), "Nether plate powers in the Nether");
         assert_eq!(overworld_after, Some(unpowered), "Overworld plate at same xyz stays unpowered");
         assert_eq!(nether_released, Some(unpowered), "Nether plate releases when the mob leaves");
@@ -45964,20 +45556,18 @@ mod p0_vanilla_parity_tests {
             let key = (dim, x, y, z);
             set_block_dim(dim, x, y, z, chest);
             unified_block_entities()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .insert_container_items(key, HashMap::from([(0i16, occupied_stack(diamond, 3))]));
-            let before = drops().lock().unwrap_or_else(|e| e.into_inner()).len();
+            let before = drops().lock_unpoison().len();
             set_block_dim(dim, x, y, z, air);
             assert!(
                 unified_block_entities()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .container_items(key)
                     .is_none(),
                 "{dim:?} chest entry must not survive its block"
             );
-            let ds = drops().lock().unwrap_or_else(|e| e.into_inner());
+            let ds = drops().lock_unpoison();
             assert!(
                 ds[before..].iter().any(|d| d.item == diamond && d.cnt == 3),
                 "{dim:?} chest contents must spill as drops"
@@ -46008,8 +45598,7 @@ mod p0_vanilla_parity_tests {
         let (x, y, z) = (950, 60, 950);
         let key = (dim, x, y, z);
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert_container_items(
                 key,
                 HashMap::from([
@@ -46017,16 +45606,15 @@ mod p0_vanilla_parity_tests {
                     (4i16, occupied_stack(item, 1)),
                 ]),
             );
-        let before = drops().lock().unwrap_or_else(|e| e.into_inner()).len();
+        let before = drops().lock_unpoison().len();
         retire_block_entity_dim(dim, x, y, z, shulker, air);
         assert!(
             unified_block_entities()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .container_items(key)
                 .is_none()
         );
-        let ds = drops().lock().unwrap_or_else(|e| e.into_inner());
+        let ds = drops().lock_unpoison();
         let added = &ds[before..];
         assert_eq!(
             added.len(),
@@ -46151,7 +45739,7 @@ mod stage12_lane1_wire_tests {
     }
     impl WeatherGuard {
         fn take() -> Self {
-            let state = *weather_state().lock().unwrap_or_else(|e| e.into_inner());
+            let state = *weather_state().lock_unpoison();
             Self {
                 state,
                 rain: RAINING.load(Ordering::Relaxed),
@@ -46167,7 +45755,7 @@ mod stage12_lane1_wire_tests {
     }
     impl std::ops::Drop for WeatherGuard {
         fn drop(&mut self) {
-            *weather_state().lock().unwrap_or_else(|e| e.into_inner()) = self.state;
+            *weather_state().lock_unpoison() = self.state;
             RAINING.store(self.rain, Ordering::Relaxed);
             THUNDERING.store(self.thunder, Ordering::Relaxed);
             RAIN_LEVEL_BITS.store(self.rain_bits, Ordering::Relaxed);
@@ -46184,14 +45772,14 @@ mod stage12_lane1_wire_tests {
         let _world = world_guard();
         let _g = WeatherGuard::take();
         GR_WEATHER_CYCLE.store(1, Ordering::Relaxed);
-        *weather_state().lock().unwrap_or_else(|e| e.into_inner()) =
+        *weather_state().lock_unpoison() =
             VanillaWeatherState::from_saved(0, 1, 900, false, false);
         // The one-tick rain timer expires: the flag flips and the ramp starts.
         let events = weather_tick_once();
         assert!(events.contains_id(GAME_EVENT_RAIN_LEVEL_CHANGE), "{events:?}");
         assert!(!events.contains_id(GAME_EVENT_START_RAINING), "{events:?}");
         {
-            let w = weather_state().lock().unwrap_or_else(|e| e.into_inner());
+            let w = weather_state().lock_unpoison();
             assert!(w.is_raining());
             assert_eq!(w.rain_time(), 0);
             assert_eq!(w.thunder_time(), 899, "thunder timer keeps its own clock");
@@ -46202,7 +45790,7 @@ mod stage12_lane1_wire_tests {
         assert_eq!(THUNDERING.load(Ordering::Relaxed), 0);
         // Next tick resamples the rain duration, exactly like `advanceWeatherCycle`.
         let _ = weather_tick_once();
-        let w = weather_state().lock().unwrap_or_else(|e| e.into_inner());
+        let w = weather_state().lock_unpoison();
         assert!((12_000..=24_000).contains(&w.rain_time()), "{}", w.rain_time());
         assert_eq!(
             RAINING.load(Ordering::Relaxed),
@@ -46218,7 +45806,7 @@ mod stage12_lane1_wire_tests {
         // Pin the state and the mirror it is checked against, so the direct
         // writes below always read as an external write instead of colliding with
         // whatever the previous fixture left behind.
-        *weather_state().lock().unwrap_or_else(|e| e.into_inner()) =
+        *weather_state().lock_unpoison() =
             VanillaWeatherState::from_saved(0, 1, 900, false, false);
         MIRROR_RAIN.store(1, Ordering::Relaxed);
         MIRROR_THUNDER.store(900, Ordering::Relaxed);
@@ -46227,7 +45815,7 @@ mod stage12_lane1_wire_tests {
         THUNDERING.store(120, Ordering::Relaxed);
         weather_import_external();
         {
-            let w = weather_state().lock().unwrap_or_else(|e| e.into_inner());
+            let w = weather_state().lock_unpoison();
             assert!(w.is_raining() && w.is_thundering());
             assert_eq!(w.rain_time(), 500);
             assert_eq!(w.thunder_time(), 120);
@@ -46242,7 +45830,7 @@ mod stage12_lane1_wire_tests {
         RAINING.store(0, Ordering::Relaxed);
         THUNDERING.store(0, Ordering::Relaxed);
         weather_import_external();
-        let w = weather_state().lock().unwrap_or_else(|e| e.into_inner());
+        let w = weather_state().lock_unpoison();
         assert!(!w.is_raining() && !w.is_thundering());
         assert_eq!(w.rain_time(), 0);
         assert_eq!(w.thunder_time(), 0);
@@ -46389,8 +45977,7 @@ mod placed_item_block_entity_component_tests {
             }
             for &key in &self.containers {
                 unified_block_entities()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .remove(key);
             }
             for &(dim, pos) in &self.entities {
@@ -46401,8 +45988,7 @@ mod placed_item_block_entity_component_tests {
 
     fn placed_contents(dim: DimId, pos: (i32, i32, i32)) -> HashMap<i16, Stack> {
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .container_items((dim, pos.0, pos.1, pos.2))
             .cloned()
             .unwrap_or_default()
@@ -46440,8 +46026,7 @@ mod placed_item_block_entity_component_tests {
         let stack = stack_of(item, vec![(COMP_CONTAINER, payload)]);
         client
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(36, stack);
         assert!(
             place_on_top(&client, dim, clicked, 0, item),
@@ -46531,8 +46116,7 @@ mod placed_item_block_entity_component_tests {
         let comps = beehive_bees_component(&occupants).expect("bees component");
         client
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(36, stack_of(item, comps));
         assert!(
             place_on_top(&client, dim, clicked, 0, item),
@@ -46584,8 +46168,7 @@ mod placed_item_block_entity_component_tests {
         let payload = crate::nbt::write_network_nbt(&tag).expect("network NBT");
         client
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(36, stack_of(item, vec![(COMP_BLOCK_ENTITY_DATA, payload)]));
         assert!(
             place_on_top(&client, dim, clicked, 0, item),
@@ -46605,8 +46188,7 @@ mod placed_item_block_entity_component_tests {
     /// not cause.
     fn clear_dim_redstone(dim: DimId) {
         live_redstone()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&dim);
     }
 
@@ -46659,7 +46241,7 @@ mod placed_item_block_entity_component_tests {
         for slot in 0..13i16 {
             slots.insert(slot, (apples, 64, Vec::new()));
         }
-        client.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        client.inv.lock_unpoison().insert(
             36,
             stack_of(
                 item,
@@ -46687,7 +46269,7 @@ mod placed_item_block_entity_component_tests {
             .expect("the comparator is still in place") as u32;
         let comparator_pos = RsPos(comparator.0, comparator.1, comparator.2);
         let woken = {
-            let mut dimensions = live_redstone().lock().unwrap_or_else(|e| e.into_inner());
+            let mut dimensions = live_redstone().lock_unpoison();
             dimensions
                 .get_mut(&dim)
                 .expect("the comparator's dimension holds live redstone state")
@@ -46704,8 +46286,7 @@ mod placed_item_block_entity_component_tests {
         // placement's own neighbour pass cached.
         with_redstone_origins(|| run_redstone_pass(dim, comparator_pos, Some(block_id)));
         let output = live_redstone()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(&dim)
             .and_then(|state| state.comparator_outputs.get(&comparator_pos).copied());
         assert_eq!(
@@ -46774,8 +46355,7 @@ mod loot_source_break_tests {
             set_block_dim(dim, x, y, z, self.previous);
             note_block_update_dim(dim, x, y, z, self.previous);
             unified_block_entities()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .remove(self.key);
             world_rng::restore(self.rng);
         }
@@ -47050,7 +46630,7 @@ mod loot_source_break_tests {
         let shulker = cell.place("shulker_box");
         // `BaseContainerBlockEntity.collectImplicitComponents` serializes the
         // container's slots as `minecraft:container`; `chests()` owns them here.
-        unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).insert_container_items(
+        unified_block_entities().lock_unpoison().insert_container_items(
             cell.key,
             HashMap::from([
                 (0i16, (item("apple"), 2u8, Vec::new())),
@@ -47206,7 +46786,7 @@ mod main_rs_ops_tests {
         set_test_region(HashSet::from([(x >> 4, z >> 4)]), HashSet::new());
         let saved_idx = TICK_IDX.load(Ordering::Relaxed);
         let saved_ticks = {
-            let mut queued = block_ticks().lock().unwrap_or_else(|e| e.into_inner());
+            let mut queued = block_ticks().lock_unpoison();
             std::mem::replace(&mut *queued, scheduled_ticks::ScheduledTicks::new())
         };
         TICK_IDX.store(1_000, Ordering::Relaxed);
@@ -47242,7 +46822,7 @@ mod main_rs_ops_tests {
         );
         // Clean up: the queue, the index, the region and the fixture cell.
         {
-            let mut queued = block_ticks().lock().unwrap_or_else(|e| e.into_inner());
+            let mut queued = block_ticks().lock_unpoison();
             *queued = saved_ticks;
         }
         TICK_IDX.store(saved_idx, Ordering::Relaxed);
@@ -47296,22 +46876,20 @@ mod main_rs_ops_tests {
             w.entry(key).or_default().insert(cell, up);
         }
         let saved_mobs =
-            std::mem::take(&mut *mobs().lock().unwrap_or_else(|e| e.into_inner()));
+            std::mem::take(&mut *mobs().lock_unpoison());
         powered_plates()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .clear();
 
         let place = |eid: i32, game_mode: u8| -> Arc<Client> {
             let (client, _sock) = crate::effect_tests::client_pair_with_eid(eid);
-            *client.gm.lock().unwrap_or_else(|e| e.into_inner()) = game_mode;
-            *client.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Overworld;
-            *client.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+            *client.gm.lock_unpoison() = game_mode;
+            *client.dim.lock_unpoison() = DimId::Overworld;
+            *client.pos.lock_unpoison() =
                 (f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5, 0.0, 0.0, true);
             let client = Arc::new(client);
             clients()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .push(Arc::clone(&client));
             client
         };
@@ -47326,8 +46904,7 @@ mod main_rs_ops_tests {
         // The same cell with an ordinary player must press it, or the assertion
         // above would pass for a scan that never saw the plate.
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|c| c.eid != spectator.eid);
         let survival = place(948_102, 0);
         pressure_plate_tick();
@@ -47339,14 +46916,12 @@ mod main_rs_ops_tests {
         );
         // Clean up: the client fixture, the contact set and the fixture cell.
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|c| c.eid != survival.eid);
         powered_plates()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .clear();
-        *mobs().lock().unwrap_or_else(|e| e.into_inner()) = saved_mobs;
+        *mobs().lock_unpoison() = saved_mobs;
         {
             let mut w = world().write_all();
             if let Some(chunk) = w.get_mut(&key) {
@@ -47401,10 +46976,10 @@ mod entity_ticking_window_tests {
             // together, so the fixture cannot sit on the wrong side of the
             // tick's own mob → client → forceload order.
             let saved_clients =
-                std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner()));
-            let saved_mobs = std::mem::take(&mut *mobs().lock().unwrap_or_else(|e| e.into_inner()));
+                std::mem::take(&mut *clients().lock_unpoison());
+            let saved_mobs = std::mem::take(&mut *mobs().lock_unpoison());
             let saved_forced =
-                std::mem::take(&mut *forceloaded().lock().unwrap_or_else(|e| e.into_inner()));
+                std::mem::take(&mut *forceloaded().lock_unpoison());
             Self {
                 clients: saved_clients,
                 mobs: saved_mobs,
@@ -47418,10 +46993,10 @@ mod entity_ticking_window_tests {
 
     impl std::ops::Drop for WindowFixture {
         fn drop(&mut self) {
-            *clients().lock().unwrap_or_else(|e| e.into_inner()) =
+            *clients().lock_unpoison() =
                 std::mem::take(&mut self.clients);
-            *mobs().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.mobs);
-            *forceloaded().lock().unwrap_or_else(|e| e.into_inner()) =
+            *mobs().lock_unpoison() = std::mem::take(&mut self.mobs);
+            *forceloaded().lock_unpoison() =
                 std::mem::take(&mut self.forced);
             TICK.store(self.tick, Ordering::Relaxed);
             RAINING.store(self.raining, Ordering::Relaxed);
@@ -47436,8 +47011,8 @@ mod entity_ticking_window_tests {
     /// attempts to reach it.
     fn player(eid: i32, dim: DimId, pos: (f64, f64, f64)) -> (Arc<Client>, TcpStream) {
         let (client, peer) = crate::effect_tests::client_pair_with_eid(eid);
-        *client.dim.lock().unwrap_or_else(|e| e.into_inner()) = dim;
-        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+        *client.dim.lock_unpoison() = dim;
+        *client.pos.lock_unpoison() =
             (pos.0, pos.1, pos.2, 0.0, 0.0, true);
         (Arc::new(client), peer)
     }
@@ -47469,11 +47044,11 @@ mod entity_ticking_window_tests {
     }
 
     fn fire_ticks_of(mob: &Arc<Mob>) -> i32 {
-        *mob.fire_ticks.lock().unwrap_or_else(|e| e.into_inner())
+        *mob.fire_ticks.lock_unpoison()
     }
 
     fn pos_of(mob: &Arc<Mob>) -> (f64, f64, f64, f32, f32) {
-        *mob.pos.lock().unwrap_or_else(|e| e.into_inner())
+        *mob.pos.lock_unpoison()
     }
 
     #[test]
@@ -47533,8 +47108,7 @@ mod entity_ticking_window_tests {
         );
 
         forceloaded()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert((far_chunk, 0));
         let forced = EntityTickingWindow::new(&players);
         assert!(
@@ -47563,11 +47137,11 @@ mod entity_ticking_window_tests {
         let distant = cow(9_602, DimId::Overworld, chunk_edge(far_chunk), 120.0, 0.5);
         let elsewhere = cow(9_603, DimId::Nether, 0.5, 120.0, 0.5);
         for mob in [&near, &distant, &elsewhere] {
-            *mob.fire_ticks.lock().unwrap_or_else(|e| e.into_inner()) = 40;
+            *mob.fire_ticks.lock_unpoison() = 40;
         }
         let (me, _peer) = player(9_604, DimId::Overworld, (0.5, 64.0, 0.5));
-        *clients().lock().unwrap_or_else(|e| e.into_inner()) = vec![me];
-        *mobs().lock().unwrap_or_else(|e| e.into_inner()) =
+        *clients().lock_unpoison() = vec![me];
+        *mobs().lock_unpoison() =
             vec![near.clone(), distant.clone(), elsewhere.clone()];
         refresh_hot();
         mob_tick();
@@ -47617,7 +47191,7 @@ mod entity_ticking_window_tests {
         for eid in [9_611, 9_612, 9_613] {
             ignite_mob(eid, 40);
         }
-        *mobs().lock().unwrap_or_else(|e| e.into_inner()) =
+        *mobs().lock_unpoison() =
             vec![near.clone(), distant.clone(), elsewhere.clone()];
         let (me, _peer) = player(9_614, DimId::Overworld, (0.5, 64.0, 0.5));
         let players = [LiveMobPlayer::new(&me)];
@@ -47651,7 +47225,7 @@ mod entity_ticking_window_tests {
 
         let distant = cow(9_621, DimId::Overworld, chunk_edge(far_chunk), 120.0, 0.5);
         ignite_mob(9_621, 40);
-        *mobs().lock().unwrap_or_else(|e| e.into_inner()) = vec![distant.clone()];
+        *mobs().lock_unpoison() = vec![distant.clone()];
         let (me, _peer) = player(9_622, DimId::Overworld, (0.5, 64.0, 0.5));
         let players = [LiveMobPlayer::new(&me)];
 
@@ -47663,8 +47237,7 @@ mod entity_ticking_window_tests {
         );
 
         forceloaded()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert((far_chunk, 0));
         run_fire_and_persistence(&EntityTickingWindow::new(&players));
         assert_eq!(
@@ -47690,8 +47263,7 @@ mod thunder_hit_live_tests {
 
     fn mob_eids() -> HashSet<i32> {
         mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .map(|m| m.eid)
             .collect()
@@ -47702,8 +47274,7 @@ mod thunder_hit_live_tests {
     #[cfg(megu_vanilla_data)]
     fn added_mob(before: &HashSet<i32>) -> Arc<Mob> {
         let added: Vec<Arc<Mob>> = mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .filter(|m| !before.contains(&m.eid))
             .cloned()
@@ -47726,8 +47297,7 @@ mod thunder_hit_live_tests {
         live_mob_ages()
             .remove(&eid);
         data_entity_extras()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&format!("e:{eid}"));
         mob_loot_hits().remove(&eid);
         entity_sides().retire_mob(eid, false);
@@ -47759,8 +47329,7 @@ mod thunder_hit_live_tests {
             );
         }
         data_entity_extras()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(format!("e:{old_eid}"), root);
 
         let before = mob_eids();
@@ -47772,7 +47341,7 @@ mod thunder_hit_live_tests {
             entity_spec_by_id(converted.etype).map(|spec| spec.name),
             Some("minecraft:zombified_piglin")
         );
-        let (x, y, z, yaw, pitch) = *converted.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let (x, y, z, yaw, pitch) = *converted.pos.lock_unpoison();
         assert_eq!((x, y, z, yaw, pitch), pos, "position and rotation carry over");
         assert_eq!(
             live_mob_ages()
@@ -47792,8 +47361,7 @@ mod thunder_hit_live_tests {
             "PersistenceRequired copies to the newborn"
         );
         let extras = data_entity_extras()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(&format!("e:{}", converted.eid))
             .cloned();
         assert!(
@@ -47812,7 +47380,7 @@ mod thunder_hit_live_tests {
         assert_eq!(hand.0, sword, "Pig.thunderHit arms the golden sword");
         assert_eq!(hand.1, 1);
         assert_eq!(
-            *converted.hp.lock().unwrap_or_else(|e| e.into_inner()),
+            *converted.hp.lock_unpoison(),
             default_mob_hp("zombified_piglin"),
             "the conversion does not also apply lightning damage"
         );
@@ -47846,7 +47414,7 @@ mod thunder_hit_live_tests {
             entity_spec_by_id(converted.etype).map(|spec| spec.name),
             Some("minecraft:witch")
         );
-        let (x, y, z, yaw, pitch) = *converted.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let (x, y, z, yaw, pitch) = *converted.pos.lock_unpoison();
         assert_eq!((x, y, z, yaw, pitch), pos);
         assert_eq!(
             mob_custom_names()
@@ -47879,8 +47447,7 @@ mod thunder_hit_live_tests {
         let turtle = spawn_mob("turtle", pos, 12.0);
         let eid = turtle.eid;
         let before_drops: HashSet<i32> = drops()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .map(|d| d.eid)
             .collect();
@@ -47890,8 +47457,7 @@ mod thunder_hit_live_tests {
         assert!(!mob_eids().contains(&eid), "Float.MAX_VALUE kills the turtle");
         let bowl = name_to_item("bowl").expect("bowl item");
         let spawned: Vec<(i64, u8)> = drops()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .filter(|d| !before_drops.contains(&d.eid))
             .map(|d| (d.item, d.cnt))
@@ -47901,8 +47467,7 @@ mod thunder_hit_live_tests {
             "the lightning-conditioned bowl pool must drop exactly one bowl: {spawned:?}"
         );
         drops()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|d| before_drops.contains(&d.eid));
         remove_test_mob(&turtle);
         GR_MOB_LOOT.store(saved_loot, Ordering::Relaxed);
@@ -47916,15 +47481,15 @@ mod thunder_hit_live_tests {
         let pos = (4_545_004.5, 70.0, -4_545_004.5, 0.0, 0.0);
         let stand = spawn_mob("armor_stand", pos, 10.0);
         let eid = stand.eid;
-        let hp = *stand.hp.lock().unwrap_or_else(|e| e.into_inner());
-        let fire = *stand.fire_ticks.lock().unwrap_or_else(|e| e.into_inner());
+        let hp = *stand.hp.lock_unpoison();
+        let fire = *stand.fire_ticks.lock_unpoison();
 
         thunder_hit_apply(&stand, DimId::Overworld, 9_999_004);
 
         assert!(mob_eids().contains(&eid), "the stand is not removed");
-        assert_eq!(*stand.hp.lock().unwrap_or_else(|e| e.into_inner()), hp);
+        assert_eq!(*stand.hp.lock_unpoison(), hp);
         assert_eq!(
-            *stand.fire_ticks.lock().unwrap_or_else(|e| e.into_inner()),
+            *stand.fire_ticks.lock_unpoison(),
             fire,
             "ArmorStand.thunderHit never reaches the base fire path"
         );
@@ -48176,15 +47741,14 @@ mod w10_root_parity_main_tests {
         let _guard = world_guard();
         let Some(reg) = breg() else { return };
         let old_forced =
-            std::mem::take(&mut *forceloaded().lock().unwrap_or_else(|e| e.into_inner()));
+            std::mem::take(&mut *forceloaded().lock_unpoison());
         let old_tick = TICK.swap(1, Ordering::Relaxed);
         let old_index = TICK_IDX.swap(100, Ordering::Relaxed);
         let (old_hot, old_warm) = test_region();
 
         let (bx, by, bz) = (32, 140, 32);
         forceloaded()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert((bx >> 4, bz >> 4));
         refresh_hot();
 
@@ -48204,7 +47768,7 @@ mod w10_root_parity_main_tests {
         let at_due = block_at(bx, by, bz);
 
         set_block(bx, by, bz, prev);
-        *forceloaded().lock().unwrap_or_else(|e| e.into_inner()) = old_forced;
+        *forceloaded().lock_unpoison() = old_forced;
         TICK.store(old_tick, Ordering::Relaxed);
         TICK_IDX.store(old_index, Ordering::Relaxed);
         set_test_region(old_hot, old_warm);
@@ -48281,18 +47845,16 @@ mod w10_root_parity_main_tests {
         );
         set_block_dim(dim, bx, by, bz, shelf_state);
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(key);
 
         let (c, _rx) = effect_tests::client_pair();
-        *c.dim.lock().unwrap_or_else(|e| e.into_inner()) = dim;
+        *c.dim.lock_unpoison() = dim;
         // Look direction deliberately misses the block so only packet_hit resolves the slot.
-        *c.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+        *c.pos.lock_unpoison() =
             (f64::from(bx) + 0.5, f64::from(by), f64::from(bz) + 1.5, 180.0, 10.0, true);
         c.inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(36, (book_item, 4, Vec::new()));
 
         let ok0 = open_live_block_menu_for_hit(
@@ -48307,8 +47869,7 @@ mod w10_root_parity_main_tests {
         let sig1 = comparator_analog_output_dim(dim, (bx, by, bz));
         let count1 = c
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(&36)
             .map_or(0, |s| s.1);
 
@@ -48324,8 +47885,7 @@ mod w10_root_parity_main_tests {
         let sig2 = comparator_analog_output_dim(dim, (bx, by, bz));
 
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(key);
         set_block_dim(dim, bx, by, bz, prev);
 
@@ -48348,8 +47908,8 @@ mod w10_root_parity_main_tests {
         let iron = reg.state_of("minecraft:iron_block", None);
         let pumpkin = reg.state_of("minecraft:carved_pumpkin", None);
 
-        let old_mobs = std::mem::take(&mut *mobs().lock().unwrap_or_else(|e| e.into_inner()));
-        let old_pending = std::mem::take(&mut *pending_blocks().lock().unwrap_or_else(|e| e.into_inner()));
+        let old_mobs = std::mem::take(&mut *mobs().lock_unpoison());
+        let old_pending = std::mem::take(&mut *pending_blocks().lock_unpoison());
 
         let snow_cells = [(bx, by, bz), (bx, by + 1, bz), (bx, by + 2, bz)];
         set_block_dim(dim, bx, by, bz, snow);
@@ -48372,7 +47932,7 @@ mod w10_root_parity_main_tests {
         set_block_dim(dim, ix, by + 2, bz, pumpkin);
         let iron_mob = live_construct_golem(dim, (ix, by + 2, bz));
 
-        let queued = pending_blocks().lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let queued = pending_blocks().lock_unpoison().clone();
         let all_air = snow_cells
             .iter()
             .chain(iron_cells.iter())
@@ -48386,8 +47946,8 @@ mod w10_root_parity_main_tests {
         for &(x, y, z) in snow_cells.iter().chain(iron_cells.iter()) {
             set_block_dim(dim, x, y, z, air);
         }
-        *mobs().lock().unwrap_or_else(|e| e.into_inner()) = old_mobs;
-        *pending_blocks().lock().unwrap_or_else(|e| e.into_inner()) = old_pending;
+        *mobs().lock_unpoison() = old_mobs;
+        *pending_blocks().lock_unpoison() = old_pending;
 
         assert!(snow_mob.is_some(), "snow golem must spawn");
         assert!(iron_mob.is_some(), "iron golem must spawn");
@@ -48406,15 +47966,14 @@ mod w10_root_parity_main_tests {
         let air = reg.state_of("minecraft:air", None);
         let sensor = reg.state_of("minecraft:sculk_sensor", None);
         let old_rs =
-            std::mem::take(&mut *live_redstone().lock().unwrap_or_else(|e| e.into_inner()));
+            std::mem::take(&mut *live_redstone().lock_unpoison());
         set_block_dim(dim, bx, by, bz, sensor);
         let (me, _peer) = crate::effect_tests::client_pair();
         player_move_samples()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&me.eid);
         let stand_at = |x: f64| {
-            *me.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+            *me.pos.lock_unpoison() =
                 (f64::from(bx) + x, f64::from(by) + 1.0, f64::from(bz) + 0.5, 0.0, 0.0, true);
         };
         let heard = || {
@@ -48425,20 +47984,19 @@ mod w10_root_parity_main_tests {
         // First sample: no delta, so nothing is emitted and the phase stays put.
         stand_at(0.5);
         player_movement_statistics(&me, dim);
-        *me.sneaking.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        *me.sneaking.lock_unpoison() = true;
         stand_at(1.5);
         player_movement_statistics(&me, dim);
         let sneaking_frequency = heard();
-        *me.sneaking.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        *me.sneaking.lock_unpoison() = false;
         stand_at(2.5);
         player_movement_statistics(&me, dim);
         let standing_frequency = heard();
         player_move_samples()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&me.eid);
         set_block_dim(dim, bx, by, bz, air);
-        *live_redstone().lock().unwrap_or_else(|e| e.into_inner()) = old_rs;
+        *live_redstone().lock_unpoison() = old_rs;
         assert_eq!(
             sneaking_frequency, None,
             "a crouching walk must emit no step vibration"
@@ -48476,8 +48034,8 @@ mod wave49_phase7_parity_tests {
         let tripwire = reg.state_of("minecraft:tripwire", None);
         let wire = reg.state_of("minecraft:redstone_wire", None);
 
-        let old_rs = std::mem::take(&mut *live_redstone().lock().unwrap_or_else(|e| e.into_inner()));
-        let old_clients = std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner()));
+        let old_rs = std::mem::take(&mut *live_redstone().lock_unpoison());
+        let old_clients = std::mem::take(&mut *clients().lock_unpoison());
 
         set_block_dim(dim, bx, by, bz, stone);
         set_block_dim(dim, bx + 4, by, bz, stone);
@@ -48493,11 +48051,11 @@ mod wave49_phase7_parity_tests {
 
         // Place a survival player inside the tripwire cell and run pressure_plate_tick.
         let (c, _rx) = effect_tests::client_pair();
-        *c.dim.lock().unwrap_or_else(|e| e.into_inner()) = dim;
-        *c.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
-        *c.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+        *c.dim.lock_unpoison() = dim;
+        *c.gm.lock_unpoison() = 0;
+        *c.pos.lock_unpoison() =
             (f64::from(bx + 2) + 0.5, f64::from(by), f64::from(bz) + 0.5, 0.0, 0.0, true);
-        clients().lock().unwrap_or_else(|e| e.into_inner()).push(Arc::new(c));
+        clients().lock_unpoison().push(Arc::new(c));
         pressure_plate_tick();
 
         let hw_pow = reg.get_prop(block_at_dim(dim, bx + 1, by, bz), "powered");
@@ -48509,8 +48067,8 @@ mod wave49_phase7_parity_tests {
             set_block_dim(dim, bx + dx, by, bz, air);
         }
         set_block_dim(dim, bx + 1, by, bz - 1, air);
-        *clients().lock().unwrap_or_else(|e| e.into_inner()) = old_clients;
-        *live_redstone().lock().unwrap_or_else(|e| e.into_inner()) = old_rs;
+        *clients().lock_unpoison() = old_clients;
+        *live_redstone().lock_unpoison() = old_rs;
         active_tripwires().clear();
 
         assert_eq!(hw_att.as_deref(), Some("true"), "west hook must attach");
@@ -48533,9 +48091,9 @@ mod wave49_phase7_parity_tests {
         let heavy = reg.state_of("minecraft:heavy_weighted_pressure_plate", None);
         let wire = reg.state_of("minecraft:redstone_wire", None);
 
-        let old_rs = std::mem::take(&mut *live_redstone().lock().unwrap_or_else(|e| e.into_inner()));
-        let old_drops = std::mem::take(&mut *drops().lock().unwrap_or_else(|e| e.into_inner()));
-        let old_pw = std::mem::take(&mut *powered_plates().lock().unwrap_or_else(|e| e.into_inner()));
+        let old_rs = std::mem::take(&mut *live_redstone().lock_unpoison());
+        let old_drops = std::mem::take(&mut *drops().lock_unpoison());
+        let old_pw = std::mem::take(&mut *powered_plates().lock_unpoison());
 
         set_block_dim(dim, bx, by, bz, light);
         set_block_dim(dim, bx + 1, by, bz, wire);
@@ -48555,7 +48113,7 @@ mod wave49_phase7_parity_tests {
             None,
         );
         // Clamp drop exactly inside the plate cell (drop_spawn_scattered adds small scatter).
-        if let Some(d) = drops().lock().unwrap_or_else(|e| e.into_inner()).iter_mut().find(|d| d.eid == eid1) {
+        if let Some(d) = drops().lock_unpoison().iter_mut().find(|d| d.eid == eid1) {
             d.x = f64::from(bx) + 0.5;
             d.y = f64::from(by) + 0.05;
             d.z = f64::from(bz) + 0.5;
@@ -48576,9 +48134,9 @@ mod wave49_phase7_parity_tests {
         set_block_dim(dim, bx, by, bz, air);
         set_block_dim(dim, bx + 1, by, bz, air);
         set_block_dim(dim, bx + 4, by, bz, air);
-        *drops().lock().unwrap_or_else(|e| e.into_inner()) = old_drops;
-        *powered_plates().lock().unwrap_or_else(|e| e.into_inner()) = old_pw;
-        *live_redstone().lock().unwrap_or_else(|e| e.into_inner()) = old_rs;
+        *drops().lock_unpoison() = old_drops;
+        *powered_plates().lock_unpoison() = old_pw;
+        *live_redstone().lock_unpoison() = old_rs;
 
         assert_eq!(light_pow.as_deref(), Some("1"), "1 item on light plate must emit power 1");
         assert_eq!(wire_pow.as_deref(), Some("1"), "adjacent wire must receive power 1");
@@ -48597,7 +48155,7 @@ mod wave49_phase7_parity_tests {
         let wire = reg.state_of("minecraft:redstone_wire", None);
         let key = (dim, bx, by, bz);
 
-        let old_rs = std::mem::take(&mut *live_redstone().lock().unwrap_or_else(|e| e.into_inner()));
+        let old_rs = std::mem::take(&mut *live_redstone().lock_unpoison());
         set_block_dim(dim, bx, by, bz, jukebox);
         set_block_dim(dim, bx - 1, by, bz, wire);
 
@@ -48605,9 +48163,9 @@ mod wave49_phase7_parity_tests {
 
         let disc_item = name_to_item("music_disc_cat").expect("music_disc_cat item");
         let (c, _rx) = effect_tests::client_pair();
-        *c.dim.lock().unwrap_or_else(|e| e.into_inner()) = dim;
-        *c.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
-        c.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(36, (disc_item, 1, Vec::new()));
+        *c.dim.lock_unpoison() = dim;
+        *c.gm.lock_unpoison() = 0;
+        c.inv.lock_unpoison().insert(36, (disc_item, 1, Vec::new()));
 
         let inserted = open_live_block_menu_for_hit(
             &c,
@@ -48630,10 +48188,10 @@ mod wave49_phase7_parity_tests {
         );
         let wire_after_eject = reg.get_prop(block_at_dim(dim, bx - 1, by, bz), "power");
 
-        unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).remove(key);
+        unified_block_entities().lock_unpoison().remove(key);
         set_block_dim(dim, bx, by, bz, air);
         set_block_dim(dim, bx - 1, by, bz, air);
-        *live_redstone().lock().unwrap_or_else(|e| e.into_inner()) = old_rs;
+        *live_redstone().lock_unpoison() = old_rs;
 
         assert!(inserted && ejected, "jukebox insert and eject must succeed");
         assert_eq!(wire_before.as_deref(), Some("0"));
@@ -48654,16 +48212,16 @@ mod wave49_phase7_parity_tests {
         let honeycomb = name_to_item("honeycomb").expect("honeycomb item");
         let (c, _rx) = effect_tests::client_pair();
         let c = Arc::new(c);
-        *c.dim.lock().unwrap_or_else(|e| e.into_inner()) = dim;
-        *c.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
-        c.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(36, (honeycomb, 4, Vec::new()));
+        *c.dim.lock_unpoison() = dim;
+        *c.gm.lock_unpoison() = 0;
+        c.inv.lock_unpoison().insert(36, (honeycomb, 4, Vec::new()));
 
         let ok = try_tool_block_use(&c, dim, (bx, by, bz), 1, 0, 1, &|pos, st| {
             set_block_dim(dim, pos.0, pos.1, pos.2, st);
             true
         });
         let block_after = reg.name_of(block_at_dim(dim, bx, by, bz)).to_string();
-        let count_after = c.inv.lock().unwrap_or_else(|e| e.into_inner()).get(&36).map_or(0, |s| s.1);
+        let count_after = c.inv.lock_unpoison().get(&36).map_or(0, |s| s.1);
 
         set_block_dim(dim, bx, by, bz, air);
 
@@ -48741,8 +48299,8 @@ mod wave49_phase7_parity_tests {
         );
         let wire = reg.state_of("minecraft:redstone_wire", None);
 
-        let old_rs = std::mem::take(&mut *live_redstone().lock().unwrap_or_else(|e| e.into_inner()));
-        let old_frames = std::mem::take(&mut generated_content().lock().unwrap_or_else(|e| e.into_inner()).frames);
+        let old_rs = std::mem::take(&mut *live_redstone().lock_unpoison());
+        let old_frames = std::mem::take(&mut generated_content().lock_unpoison().frames);
 
         set_block_dim(dim, bx, by, bz, stone);
         set_block_dim(dim, bx, by, bz - 1, comp);
@@ -48750,8 +48308,7 @@ mod wave49_phase7_parity_tests {
 
         let placed = place_item_frame(reg, dim, (bx, by, bz), 3, DecorationItem::ItemFrame);
         let frame_eid = generated_content()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .frames
             .last()
             .map(|f| f.eid);
@@ -48759,11 +48316,11 @@ mod wave49_phase7_parity_tests {
         let diamond = name_to_item("diamond").expect("diamond item");
         let (c, _rx) = effect_tests::client_pair();
         let c = Arc::new(c);
-        *c.dim.lock().unwrap_or_else(|e| e.into_inner()) = dim;
-        *c.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
-        *c.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+        *c.dim.lock_unpoison() = dim;
+        *c.gm.lock_unpoison() = 0;
+        *c.pos.lock_unpoison() =
             (f64::from(bx) + 0.5, f64::from(by), f64::from(bz + 2) + 0.5, 180.0, 0.0, true);
-        c.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(36, (diamond, 1, Vec::new()));
+        c.inv.lock_unpoison().insert(36, (diamond, 1, Vec::new()));
 
         let mut ins_ok = false;
         let mut count_after_ins = 99u8;
@@ -48771,7 +48328,7 @@ mod wave49_phase7_parity_tests {
         let mut wire_after_rot = None;
         if let Some(eid) = frame_eid {
             ins_ok = frame_interact(&c, eid, 36);
-            count_after_ins = c.inv.lock().unwrap_or_else(|e| e.into_inner()).get(&36).map_or(0, |s| s.1);
+            count_after_ins = c.inv.lock_unpoison().get(&36).map_or(0, |s| s.1);
             // Advance 2 game ticks for the comparator scheduled tick.
             for _ in 0..3 {
                 TICK_IDX.fetch_add(1, Ordering::Relaxed);
@@ -48787,11 +48344,11 @@ mod wave49_phase7_parity_tests {
             wire_after_rot = reg.get_prop(block_at_dim(dim, bx, by, bz - 2), "power");
         }
 
-        generated_content().lock().unwrap_or_else(|e| e.into_inner()).frames = old_frames;
+        generated_content().lock_unpoison().frames = old_frames;
         set_block_dim(dim, bx, by, bz, air);
         set_block_dim(dim, bx, by, bz - 1, air);
         set_block_dim(dim, bx, by, bz - 2, air);
-        *live_redstone().lock().unwrap_or_else(|e| e.into_inner()) = old_rs;
+        *live_redstone().lock_unpoison() = old_rs;
 
         assert!(placed && frame_eid.is_some(), "item frame must place on south wall face");
         assert!(ins_ok, "inserting item into frame must succeed");
@@ -48878,9 +48435,9 @@ mod wave49_phase7_parity_tests {
 
         let (c, _rx) = effect_tests::client_pair();
         let c = Arc::new(c);
-        *c.dim.lock().unwrap_or_else(|e| e.into_inner()) = dim;
-        *c.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
-        c.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(36, (snow_item, 4, Vec::new()));
+        *c.dim.lock_unpoison() = dim;
+        *c.gm.lock_unpoison() = 0;
+        c.inv.lock_unpoison().insert(36, (snow_item, 4, Vec::new()));
 
         let ok1 = try_live_block_placement(&c, (dim, bx, by, bz), 1, (0.5, 0.125, 0.5), 0, snow_item, snow1);
         let l1 = reg.get_prop(block_at_dim(dim, bx, by, bz), "layers");
@@ -48914,9 +48471,9 @@ mod wave49_phase7_parity_tests {
 
         let (c, _rx) = effect_tests::client_pair();
         let c = Arc::new(c);
-        *c.dim.lock().unwrap_or_else(|e| e.into_inner()) = dim;
-        *c.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
-        c.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(36, (cane_item, 4, Vec::new()));
+        *c.dim.lock_unpoison() = dim;
+        *c.gm.lock_unpoison() = 0;
+        c.inv.lock_unpoison().insert(36, (cane_item, 4, Vec::new()));
 
         let ok_dry = try_live_block_placement(&c, (dim, bx, by - 1, bz), 1, (0.5, 1.0, 0.5), 0, cane_item, sand);
         let dry_after = reg.name_of(block_at_dim(dim, bx, by, bz)).to_string();
@@ -48960,18 +48517,18 @@ mod wave49_phase7_parity_tests {
         let shears = name_to_item("shears").expect("shears");
         let (c, _rx) = effect_tests::client_pair();
         let c = Arc::new(c);
-        *c.dim.lock().unwrap_or_else(|e| e.into_inner()) = dim;
-        *c.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
-        c.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(36, (bottle, 1, Vec::new()));
+        *c.dim.lock_unpoison() = dim;
+        *c.gm.lock_unpoison() = 0;
+        c.inv.lock_unpoison().insert(36, (bottle, 1, Vec::new()));
 
         let ok_bot = try_use_block_family(&c, dim, (bx, by, bz), hive, 0, 3);
         let lvl1 = reg.get_prop(block_at_dim(dim, bx, by, bz), "honey_level");
-        let got_item = c.inv.lock().unwrap_or_else(|e| e.into_inner()).get(&36).map(|s| (s.0, s.1));
+        let got_item = c.inv.lock_unpoison().get(&36).map(|s| (s.0, s.1));
 
-        c.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(36, (shears, 1, Vec::new()));
+        c.inv.lock_unpoison().insert(36, (shears, 1, Vec::new()));
         let ok_shr = try_use_block_family(&c, dim, (bx + 2, by, bz), hive, 0, 3);
         let lvl2 = reg.get_prop(block_at_dim(dim, bx + 2, by, bz), "honey_level");
-        let shr_comps = c.inv.lock().unwrap_or_else(|e| e.into_inner()).get(&36).map(|s| s.2.len()).unwrap_or(0);
+        let shr_comps = c.inv.lock_unpoison().get(&36).map(|s| s.2.len()).unwrap_or(0);
 
         set_block_dim(dim, bx, by, bz, air);
         set_block_dim(dim, bx + 2, by, bz, air);
@@ -49006,20 +48563,19 @@ mod wave49_phase7_parity_tests {
             None,
         );
         let uuid = mob.uuid;
-        mobs().lock().unwrap_or_else(|e| e.into_inner()).push(mob);
+        mobs().lock_unpoison().push(mob);
         hopper_cart_insert(uuid, diamond, 1, &Vec::new());
 
         let pulled = hopper_pull_dim(dim, bx, by, bz);
         let in_hopper = unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .container_items((dim, bx, by, bz))
             .and_then(|m| m.get(&0))
             .map(|s| (s.0, s.1));
 
-        mobs().lock().unwrap_or_else(|e| e.into_inner()).retain(|m| m.uuid != uuid);
-        unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).remove((dim, bx, by, bz));
-        entity_containers().lock().unwrap_or_else(|e| e.into_inner()).remove(&EntityContainerKey::Cart(uuid));
+        mobs().lock_unpoison().retain(|m| m.uuid != uuid);
+        unified_block_entities().lock_unpoison().remove((dim, bx, by, bz));
+        entity_containers().lock_unpoison().remove(&EntityContainerKey::Cart(uuid));
         set_block_dim(dim, bx, by, bz, air);
         set_block_dim(dim, bx, by + 1, bz, air);
 
@@ -49041,8 +48597,7 @@ mod wave49_phase7_parity_tests {
         summon_apply_mob_nbt(&mob, &tag);
 
         let record = live_villagers()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&mob.eid)
             .expect("villager must be registered in live_villagers");
         assert_eq!(record.profession, VillagerProfession::Farmer);
@@ -49062,14 +48617,13 @@ mod wave49_phase7_parity_tests {
         let helmet = name_to_item("minecraft:iron_helmet").expect("iron_helmet");
         let stand = new_live_mob(stand_etype, DimId::Overworld, (12.5, 64.0, 12.5, 0.0, 0.0), 20.0, None);
         let stand_eid = stand.eid;
-        mobs().lock().unwrap_or_else(|e| e.into_inner()).push(stand);
+        mobs().lock_unpoison().push(stand);
 
         let (c, _rx) = crate::effect_tests::client_pair();
         let c = Arc::new(c);
-        *c.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        *c.gm.lock_unpoison() = 0;
         c.inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(36, (helmet, 1, Vec::new()));
 
         let handled = armor_stand_interact(&c, stand_eid, 36, Some([0.0, 1.5, 0.0]));
@@ -49078,14 +48632,12 @@ mod wave49_phase7_parity_tests {
             .map(|eq| (eq.get(EquipmentSlot::Head).0, eq.get(EquipmentSlot::Head).1));
         let remaining = c
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(&36)
             .map(|s| s.1)
             .unwrap_or(0);
         mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|m| m.eid != stand_eid);
 
         assert!(handled);
@@ -49115,7 +48667,7 @@ mod wave49_phase7_parity_tests {
         //    and return to powered=false when the redstone_block is removed.
         set_block_dim(dim, bx, by - 1, bz, stone);
         set_block_dim(dim, bx, by, bz, rail_ew);
-        pending_blocks().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        pending_blocks().lock_unpoison().clear();
         place_block_dim(dim, bx, by, bz - 1, redstone_block);
 
         let rail_after_power = block_at_dim(dim, bx, by, bz);
@@ -49130,8 +48682,7 @@ mod wave49_phase7_parity_tests {
             "adjacent redstone_block must power activator_rail"
         );
         let queued_rail = pending_blocks()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(&(dim, bx.div_euclid(16), by.div_euclid(16), bz.div_euclid(16)))
             .and_then(|recs| {
                 recs.get(&((((bx & 15) << 8) | ((bz & 15) << 4) | (by & 15)) as u16))
@@ -49183,7 +48734,7 @@ mod wave49_phase7_parity_tests {
             None,
         );
         let cart_eid = cart.eid;
-        mobs().lock().unwrap_or_else(|e| e.into_inner()).push(cart);
+        mobs().lock_unpoison().push(cart);
         let cart_pos = [
             f64::from(bx) + 0.5,
             f64::from(by) + 0.1,
@@ -49199,8 +48750,7 @@ mod wave49_phase7_parity_tests {
 
         // Cleanup
         mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|m| m.eid != cart_eid);
         tnt_minecart_fuses()
             .remove(&cart_eid);
@@ -49229,7 +48779,7 @@ mod wave49_phase7_parity_tests {
     #[cfg(megu_vanilla_data)]
     #[test]
     fn wave70_phase23_and_fuzz2000_engine_contracts() {
-        let _guard = WORLD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = WORLD_TEST_LOCK.lock_unpoison();
         let reg = breg().expect("block registry");
         let dim = DimId::Overworld;
         let air = reg.state_of("minecraft:air", None);
@@ -49253,12 +48803,12 @@ mod wave49_phase7_parity_tests {
             reg.get_prop(block_at_dim(dim, bx, by, bz), "lit").as_deref(),
             Some("true")
         );
-        let primed_before = primed().lock().unwrap_or_else(|e| e.into_inner()).len();
+        let primed_before = primed().lock_unpoison().len();
         assert!(ignite_block_from_burning_projectile(reg, dim, bx + 2, by, bz));
         assert_eq!(block_at_dim(dim, bx + 2, by, bz), air);
-        let primed_after = primed().lock().unwrap_or_else(|e| e.into_inner()).len();
+        let primed_after = primed().lock_unpoison().len();
         assert_eq!(primed_after, primed_before + 1);
-        primed().lock().unwrap_or_else(|e| e.into_inner()).pop();
+        primed().lock_unpoison().pop();
 
         // 3) Default max_stack_size stripped from item component patches.
         assert!(parse_item_comps("minecraft:written_book[minecraft:max_stack_size=16]").is_empty());
@@ -49308,7 +48858,7 @@ mod wave49_phase7_parity_tests {
             Some("true")
         );
         {
-            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let mut store = unified_block_entities().lock_unpoison();
             store.insert_container_items(
                 (dim, bx + 8, by + 1, bz),
                 HashMap::from([(0, (diamond, 3, Vec::new()))]),
@@ -49331,7 +48881,7 @@ mod wave49_phase7_parity_tests {
             [f64::from(bx + 10) + 0.5, f64::from(by) + 0.1, f64::from(bz) + 0.5]
         ));
         {
-            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let mut store = unified_block_entities().lock_unpoison();
             assert_eq!(
                 store.container_items((dim, bx + 8, by + 1, bz))
                     .and_then(|m| m.get(&0))
@@ -49348,7 +48898,7 @@ mod wave49_phase7_parity_tests {
             store.remove((dim, bx + 10, by + 1, bz));
         }
         {
-            let mut entities = entity_containers().lock().unwrap_or_else(|e| e.into_inner());
+            let mut entities = entity_containers().lock_unpoison();
             entities.remove(&EntityContainerKey::Cart(u1));
             entities.remove(&EntityContainerKey::Cart(u2));
         }
@@ -49455,8 +49005,7 @@ mod wave49_phase7_parity_tests {
         mob_effects()
             .remove(&raider_eid);
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove((dim, bell_pos.0, bell_pos.1, bell_pos.2));
 
         // 4) `NetherPortalBlock.randomTick` spawns a zombified piglin only in
@@ -49507,7 +49056,7 @@ mod wave49_phase7_parity_tests {
                 16.0,
                 None,
             );
-            let mut mp = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let mut mp = *mob.pos.lock_unpoison();
             let y0 = mp.1;
             mob_collide_move_dim(dim, &mob, &mut mp, 0.8, 0.0);
             assert!(
@@ -49530,7 +49079,7 @@ mod wave49_phase7_parity_tests {
             20.0,
             None,
         );
-        let mut zmp = *zombie.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let mut zmp = *zombie.pos.lock_unpoison();
         let zy0 = zmp.1;
         mob_collide_move_dim(dim, &zombie, &mut zmp, 0.8, 0.0);
         assert!(
@@ -49581,8 +49130,7 @@ mod wave5_main_dimension_and_data_tests {
         let chunk = (x >> 4, z >> 4);
         for (eid, dim) in [(90_001, DimId::Nether), (90_002, DimId::End)] {
             falling()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .push(Fall {
                     eid,
                     x: f64::from(x) + 0.5,
@@ -49598,7 +49146,7 @@ mod wave5_main_dimension_and_data_tests {
         set_test_region(HashSet::new(), HashSet::new());
         falling_tick();
         {
-            let active = falling().lock().unwrap_or_else(|e| e.into_inner());
+            let active = falling().lock_unpoison();
             for eid in [90_001, 90_002] {
                 let fall = active
                     .iter()
@@ -49618,7 +49166,7 @@ mod wave5_main_dimension_and_data_tests {
         warm.insert(chunk);
         set_test_region(HashSet::new(), warm);
         falling_tick();
-        let active = falling().lock().unwrap_or_else(|e| e.into_inner());
+        let active = falling().lock_unpoison();
         for eid in [90_001, 90_002] {
             let fall = active
                 .iter()
@@ -49835,8 +49383,8 @@ mod wave5_main_dimension_and_data_tests {
         set_block_dim(DimId::Nether, x, y, z, stone);
         let eid = 90_101;
         set_entity_dim(eid, DimId::Nether);
-        let saved = std::mem::take(&mut *actors().lock().unwrap_or_else(|e| e.into_inner()));
-        actors().lock().unwrap_or_else(|e| e.into_inner()).insert(
+        let saved = std::mem::take(&mut *actors().lock_unpoison());
+        actors().lock_unpoison().insert(
             "bot".into(),
             Arc::new(Actor {
                 name: "bot".into(),
@@ -49849,7 +49397,7 @@ mod wave5_main_dimension_and_data_tests {
             }),
         );
         actor_tick();
-        *actors().lock().unwrap_or_else(|e| e.into_inner()) = saved;
+        *actors().lock_unpoison() = saved;
         assert_eq!(
             block_at_dim(DimId::Nether, x, y, z),
             0,
@@ -49883,9 +49431,9 @@ mod creative_environment_state_tests {
         pos: (i32, i32, i32),
     ) -> (Arc<Client>, std::net::TcpStream) {
         let (client, peer) = crate::effect_tests::client_pair_with_eid(eid);
-        *client.gm.lock().unwrap_or_else(|e| e.into_inner()) = game_mode;
-        *client.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Overworld;
-        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) = (
+        *client.gm.lock_unpoison() = game_mode;
+        *client.dim.lock_unpoison() = DimId::Overworld;
+        *client.pos.lock_unpoison() = (
             f64::from(pos.0) + 0.5,
             f64::from(pos.1),
             f64::from(pos.2) + 0.5,
@@ -49895,8 +49443,7 @@ mod creative_environment_state_tests {
         );
         let client = Arc::new(client);
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(Arc::clone(&client));
         (client, peer)
     }
@@ -49968,7 +49515,7 @@ mod creative_environment_state_tests {
         let water = reg.state_of("minecraft:water", None);
 
         let (creative, mut peer) = player_at(970_101, 1, (x, y, z));
-        let before = *creative.hp.lock().unwrap_or_else(|e| e.into_inner());
+        let before = *creative.hp.lock_unpoison();
 
         set_block_dim(DimId::Overworld, x, y, z, lava);
         tick_once(&creative, 20);
@@ -49981,7 +49528,7 @@ mod creative_environment_state_tests {
             "the burning creative player must be told so on the wire"
         );
         assert_eq!(
-            *creative.hp.lock().unwrap_or_else(|e| e.into_inner()),
+            *creative.hp.lock_unpoison(),
             before,
             "creative lava damage must be refused"
         );
@@ -49999,7 +49546,7 @@ mod creative_environment_state_tests {
             "the extinguished player's on_fire bit must go back down: {extinguished:?}"
         );
         assert_eq!(
-            *creative.hp.lock().unwrap_or_else(|e| e.into_inner()),
+            *creative.hp.lock_unpoison(),
             before,
             "the water cell deals no damage either"
         );
@@ -50038,7 +49585,7 @@ mod creative_environment_state_tests {
             "the freeze ramp is cleared with the burn"
         );
         assert_eq!(
-            *spectator.hp.lock().unwrap_or_else(|e| e.into_inner()),
+            *spectator.hp.lock_unpoison(),
             20.0,
             "environmental damage never reaches a spectator"
         );
@@ -50061,11 +49608,10 @@ mod creative_environment_state_tests {
         // not rejected by an inherited invulnerability cooldown.
         *survival
             .invulnerable
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = 0;
+            .lock_unpoison() = 0;
         tick_once(&survival, 20);
         assert!(
-            *survival.hp.lock().unwrap_or_else(|e| e.into_inner()) < 20.0,
+            *survival.hp.lock_unpoison() < 20.0,
             "the survival arm must still take lava damage in the same cell"
         );
         player_fire_ticks()
@@ -50198,8 +49744,7 @@ mod spawn_bonus_chest_tests {
             set_block_dim(DimId::Overworld, x + dx, y, z + dz, 0);
         }
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(key);
 
         assert!(place_spawn_bonus_chest((
@@ -50226,15 +49771,14 @@ mod spawn_bonus_chest_tests {
         // The contents are the datapack table's, so only assert them where the
         // install actually mounts `minecraft:chests/spawn_bonus_chest`.
         if crate::chest_loot::loot_table_available("minecraft:chests/spawn_bonus_chest") {
-            let store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let store = unified_block_entities().lock_unpoison();
             assert!(
                 store.container_items(key).is_some_and(|slots| !slots.is_empty()),
                 "the spawn chest must be filled from its loot table"
             );
         }
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(key);
     }
 
@@ -50255,8 +49799,7 @@ mod spawn_bonus_chest_tests {
             "the placed cell must answer as a container"
         );
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove((DimId::Overworld, x, y, z));
     }
 }
@@ -50292,9 +49835,9 @@ mod block_state_placement_tests {
         set_block_dim(dim, x, y + 1, z, 0);
         let stack = light_stack(level);
         let (client, _peer) = crate::effect_tests::client_pair_with_eid(970_401);
-        *client.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
-        *client.dim.lock().unwrap_or_else(|e| e.into_inner()) = dim;
-        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) = (
+        *client.gm.lock_unpoison() = 0;
+        *client.dim.lock_unpoison() = dim;
+        *client.pos.lock_unpoison() = (
             f64::from(x) + 0.5,
             f64::from(y) + 1.0,
             f64::from(z) + 0.5,
@@ -50304,8 +49847,7 @@ mod block_state_placement_tests {
         );
         client
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(36, stack.clone());
         // Up-face click on the stone below: the light lands at (x, y+1, z).
         assert!(try_live_block_placement(
@@ -50432,14 +49974,13 @@ mod wall_mount_survive_tests {
             .expect("the wall banner drops a banner item");
         set_block_dim(dim, support.0, support.1, support.2, stone);
         set_block_dim(dim, here.0, here.1, here.2, wall_banner);
-        let drops_before = drops().lock().unwrap_or_else(|e| e.into_inner()).len();
+        let drops_before = drops().lock_unpoison().len();
         let tile_drops = GR_DO_TILE_DROPS.swap(1, Ordering::Relaxed);
         set_block_dim(dim, support.0, support.1, support.2, air);
         note_fragile_supports_dim(dim, support.0, support.1, support.2);
         GR_DO_TILE_DROPS.store(tile_drops, Ordering::Relaxed);
         let spawned = drops()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .skip(drops_before)
             .filter(|drop| drop.item == banner_drop)

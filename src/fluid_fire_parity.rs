@@ -150,8 +150,7 @@ pub(crate) fn lava_sched_result(
         let now = TICK_IDX.load(Ordering::Relaxed);
         let due = now.saturating_add(invocations.saturating_mul(period));
         backoff()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert((dim, x, y, z), (due, 0));
         return;
     }
@@ -624,8 +623,7 @@ fn fire_write(reg: &BReg, dim: DimId, x: i32, y: i32, z: i32, state: u32) {
 fn fire_prime_tnt(dim: DimId, x: i32, y: i32, z: i32) {
     let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
     primed()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .push(Primed {
             eid,
             x: f64::from(x) + 0.5,
@@ -914,14 +912,14 @@ pub(crate) fn bubble_column_entity_inside_block(
 /// `BubbleColumnBlock.entityInside` for a mob, run every server tick from the
 /// mob tick loop even when the mob is stationary.
 pub(crate) fn tick_mob_bubble_column(mob: &Mob, reg: &BReg) {
-    let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let (mx, my, mz, ..) = *mob.pos.lock_unpoison();
     let (bx, by, bz) = (mx.floor() as i32, my.floor() as i32, mz.floor() as i32);
     let Some((drag_down, above_is_air)) = bubble_column_rule(reg, mob.dim, bx, by, bz) else {
         return;
     };
-    let current = mob.vel.lock().unwrap_or_else(|e| e.into_inner())[1];
+    let current = mob.vel.lock_unpoison()[1];
     let step = bubble_column_step(current, drag_down, above_is_air);
-    mob.vel.lock().unwrap_or_else(|e| e.into_inner())[1] = step.next_vy;
+    mob.vel.lock_unpoison()[1] = step.next_vy;
     if step.reset_fall_distance {
         mob_reset_fall_distance(mob.eid);
     }
@@ -934,17 +932,17 @@ pub(crate) fn tick_mob_bubble_column(mob: &Mob, reg: &BReg) {
 /// gets the Vanilla velocity, fall-distance reset and air refresh.
 pub(crate) fn bubble_column_player_tick(c: &Client, reg: &BReg) {
     let eid = c.eid;
-    let game_mode = *c.gm.lock().unwrap_or_else(|e| e.into_inner());
+    let game_mode = *c.gm.lock_unpoison();
     if game_mode == 3 {
         player_bubble_vy()
             .remove(&eid);
         return;
     }
-    if *c.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0 {
+    if *c.hp.lock_unpoison() <= 0.0 {
         return;
     }
-    let dim = *c.dim.lock().unwrap_or_else(|e| e.into_inner());
-    let (x, y, z, ..) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let dim = *c.dim.lock_unpoison();
+    let (x, y, z, ..) = *c.pos.lock_unpoison();
     let (bx, by, bz) = (x.floor() as i32, y.floor() as i32, z.floor() as i32);
     let Some((drag_down, above_is_air)) = bubble_column_rule(reg, dim, bx, by, bz) else {
         player_bubble_vy()
@@ -958,15 +956,15 @@ pub(crate) fn bubble_column_player_tick(c: &Client, reg: &BReg) {
     let step = bubble_column_step(current, drag_down, above_is_air);
     player_bubble_vy()
         .insert(eid, step.next_vy);
-    let (lx, _, lz) = *c.lastp.lock().unwrap_or_else(|e| e.into_inner());
+    let (lx, _, lz) = *c.lastp.lock_unpoison();
     crate::landing::send_player_velocity(c, x - lx, step.next_vy, z - lz);
     let max_air = server_ticks(AIR_SUPPLY_GT) as i32;
     {
-        let mut air = c.air.lock().unwrap_or_else(|e| e.into_inner());
+        let mut air = c.air.lock_unpoison();
         *air = (*air + 4).min(max_air);
     }
     if step.reset_fall_distance {
-        *c.fall_from.lock().unwrap_or_else(|e| e.into_inner()) = y;
+        *c.fall_from.lock_unpoison() = y;
         crate::landing::save_player_fall_state(eid, 0.0, y);
     }
 }
@@ -1237,14 +1235,14 @@ mod fluid_fire_parity_world_tests {
         let reg = breg().expect("registry");
         let old_waters = std::mem::take(&mut *waters());
         let old_queue = std::mem::replace(
-            &mut *water_queue().lock().unwrap_or_else(|e| e.into_inner()),
+            &mut *water_queue().lock_unpoison(),
             tick_queue::TickQueue::new(),
         );
-        let old_backoff = std::mem::take(&mut *backoff().lock().unwrap_or_else(|e| e.into_inner()));
+        let old_backoff = std::mem::take(&mut *backoff().lock_unpoison());
         let old_forced =
-            std::mem::take(&mut *forceloaded().lock().unwrap_or_else(|e| e.into_inner()));
+            std::mem::take(&mut *forceloaded().lock_unpoison());
         let old_owner = std::mem::replace(
-            &mut *generated_fluid_owner().lock().unwrap_or_else(|e| e.into_inner()),
+            &mut *generated_fluid_owner().lock_unpoison(),
             GeneratedFluidOwner::new(),
         );
         let old_tick = TICK.swap(1, Ordering::Relaxed);
@@ -1252,8 +1250,7 @@ mod fluid_fire_parity_world_tests {
         let (old_hot, old_warm) = test_region();
         let (x, y, z) = (5200, 150, 5200);
         forceloaded()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert((x >> 4, z >> 4));
         refresh_hot();
         let stone = reg.state_of("minecraft:stone", None);
@@ -1290,10 +1287,10 @@ mod fluid_fire_parity_world_tests {
             }
         }
         *waters() = old_waters;
-        *water_queue().lock().unwrap_or_else(|e| e.into_inner()) = old_queue;
-        *backoff().lock().unwrap_or_else(|e| e.into_inner()) = old_backoff;
-        *forceloaded().lock().unwrap_or_else(|e| e.into_inner()) = old_forced;
-        *generated_fluid_owner().lock().unwrap_or_else(|e| e.into_inner()) = old_owner;
+        *water_queue().lock_unpoison() = old_queue;
+        *backoff().lock_unpoison() = old_backoff;
+        *forceloaded().lock_unpoison() = old_forced;
+        *generated_fluid_owner().lock_unpoison() = old_owner;
         WATERLOGGED_DEFER.with(|v| v.borrow_mut().clear());
         TICK.store(old_tick, Ordering::Relaxed);
         TICK_IDX.store(old_index, Ordering::Relaxed);
@@ -1307,14 +1304,14 @@ mod fluid_fire_parity_world_tests {
         let reg = breg().expect("registry");
         let old_lavas = std::mem::take(&mut *lavas());
         let old_queue = std::mem::replace(
-            &mut *lava_queue().lock().unwrap_or_else(|e| e.into_inner()),
+            &mut *lava_queue().lock_unpoison(),
             tick_queue::TickQueue::new(),
         );
-        let old_backoff = std::mem::take(&mut *backoff().lock().unwrap_or_else(|e| e.into_inner()));
+        let old_backoff = std::mem::take(&mut *backoff().lock_unpoison());
         let old_forced =
-            std::mem::take(&mut *forceloaded().lock().unwrap_or_else(|e| e.into_inner()));
+            std::mem::take(&mut *forceloaded().lock_unpoison());
         let old_owner = std::mem::replace(
-            &mut *generated_fluid_owner().lock().unwrap_or_else(|e| e.into_inner()),
+            &mut *generated_fluid_owner().lock_unpoison(),
             GeneratedFluidOwner::new(),
         );
         let old_tick = TICK.swap(1, Ordering::Relaxed);
@@ -1322,8 +1319,7 @@ mod fluid_fire_parity_world_tests {
         let (old_hot, old_warm) = test_region();
         let (x, y, z) = (5240, 150, 5240);
         forceloaded()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert((x >> 4, z >> 4));
         refresh_hot();
         let stone = reg.state_of("minecraft:stone", None);
@@ -1379,10 +1375,10 @@ mod fluid_fire_parity_world_tests {
             }
         }
         *lavas() = old_lavas;
-        *lava_queue().lock().unwrap_or_else(|e| e.into_inner()) = old_queue;
-        *backoff().lock().unwrap_or_else(|e| e.into_inner()) = old_backoff;
-        *forceloaded().lock().unwrap_or_else(|e| e.into_inner()) = old_forced;
-        *generated_fluid_owner().lock().unwrap_or_else(|e| e.into_inner()) = old_owner;
+        *lava_queue().lock_unpoison() = old_queue;
+        *backoff().lock_unpoison() = old_backoff;
+        *forceloaded().lock_unpoison() = old_forced;
+        *generated_fluid_owner().lock_unpoison() = old_owner;
         WATERLOGGED_DEFER.with(|v| v.borrow_mut().clear());
         TICK.store(old_tick, Ordering::Relaxed);
         TICK_IDX.store(old_index, Ordering::Relaxed);
@@ -1413,7 +1409,7 @@ mod fluid_fire_parity_world_tests {
         let reg = breg().expect("registry");
         let dim = DimId::Overworld;
         let old_owner = std::mem::replace(
-            &mut *generated_fluid_owner().lock().unwrap_or_else(|e| e.into_inner()),
+            &mut *generated_fluid_owner().lock_unpoison(),
             GeneratedFluidOwner::new(),
         );
         let (x, y, z) = (5280, 150, 5280);
@@ -1482,7 +1478,7 @@ mod fluid_fire_parity_world_tests {
             reg.name_of(block_at_dim(dim, x + 1, y, z)),
             "minecraft:cobblestone"
         );
-        *generated_fluid_owner().lock().unwrap_or_else(|e| e.into_inner()) = old_owner;
+        *generated_fluid_owner().lock_unpoison() = old_owner;
         WATERLOGGED_DEFER.with(|v| v.borrow_mut().clear());
     }
 
@@ -1530,7 +1526,7 @@ mod fluid_fire_parity_world_tests {
         let fire = reg.state_of("minecraft:fire", None);
         cells.set(dim, x, y, z, fire);
         let old_ticks = std::mem::replace(
-            &mut *block_ticks().lock().unwrap_or_else(|e| e.into_inner()),
+            &mut *block_ticks().lock_unpoison(),
             scheduled_ticks::ScheduledTicks::new(),
         );
         let old_rain = RAINING.swap(60, Ordering::Relaxed);
@@ -1549,25 +1545,25 @@ mod fluid_fire_parity_world_tests {
         cells.set(dim, x, y - 1, z, reg.state_of("minecraft:stone", None));
         cells.set(dim, x, y, z, fire);
         cells.set(dim, x + 1, y, z, reg.state_of("minecraft:tnt", None));
-        let old_tnt = std::mem::take(&mut *primed().lock().unwrap_or_else(|e| e.into_inner()));
+        let old_tnt = std::mem::take(&mut *primed().lock_unpoison());
         let old_rules = GR_DO_FIRE_TICK.swap(1, Ordering::Relaxed);
         for _ in 0..200 {
             let st = block_at_dim(dim, x, y, z);
             if reg.name_of(st) == "minecraft:fire" {
                 fire_scheduled_tick(reg, dim, x, y, z, st);
             }
-            if primed().lock().unwrap_or_else(|e| e.into_inner()).len() > old_tnt.len() {
+            if primed().lock_unpoison().len() > old_tnt.len() {
                 break;
             }
         }
-        let primed_now = primed().lock().unwrap_or_else(|e| e.into_inner()).len();
-        *primed().lock().unwrap_or_else(|e| e.into_inner()) = old_tnt;
+        let primed_now = primed().lock_unpoison().len();
+        *primed().lock_unpoison() = old_tnt;
         GR_DO_FIRE_TICK.store(old_rules, Ordering::Relaxed);
         assert!(
             primed_now > 0 || reg.name_of(block_at_dim(dim, x + 1, y, z)) != "minecraft:tnt",
             "checkBurnOut must consume a TNT neighbour"
         );
-        *block_ticks().lock().unwrap_or_else(|e| e.into_inner()) = old_ticks;
+        *block_ticks().lock_unpoison() = old_ticks;
     }
 
     #[test]
@@ -1584,21 +1580,21 @@ mod fluid_fire_parity_world_tests {
         cells.set(dim, x, y + 1, z, 0);
         let (client, _peer) = crate::effect_tests::client_pair();
         let client = Arc::new(client);
-        *client.dim.lock().unwrap_or_else(|e| e.into_inner()) = dim;
-        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+        *client.dim.lock_unpoison() = dim;
+        *client.pos.lock_unpoison() =
             (f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5, 0.0, 0.0, false);
-        *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = 20.0;
-        *client.air.lock().unwrap_or_else(|e| e.into_inner()) = 100;
+        *client.hp.lock_unpoison() = 20.0;
+        *client.air.lock_unpoison() = 100;
         bubble_column_player_tick(&client, reg);
-        assert_eq!(*client.air.lock().unwrap_or_else(|e| e.into_inner()), 104);
+        assert_eq!(*client.air.lock_unpoison(), 104);
         bubble_column_player_tick(&client, reg);
-        assert_eq!(*client.air.lock().unwrap_or_else(|e| e.into_inner()), 108);
+        assert_eq!(*client.air.lock_unpoison(), 108);
         // Above-air bubble column never resets fall distance; with a ceiling
         // block above (inside column) it does.
-        *client.fall_from.lock().unwrap_or_else(|e| e.into_inner()) = 160.0;
+        *client.fall_from.lock_unpoison() = 160.0;
         cells.set(dim, x, y + 1, z, reg.state_of("minecraft:stone", None));
         bubble_column_player_tick(&client, reg);
-        assert_eq!(*client.fall_from.lock().unwrap_or_else(|e| e.into_inner()), f64::from(y));
+        assert_eq!(*client.fall_from.lock_unpoison(), f64::from(y));
         // Drag-down caps at -0.3 inside and -0.9 above air.
         cells.set(dim, x, y, z, down);
         cells.set(dim, x, y + 1, z, 0);
@@ -1633,7 +1629,7 @@ mod fluid_fire_parity_world_tests {
         cells.set(dim, x, y, z, up);
         cells.set(dim, x, y + 1, z, 0);
         tick_mob_bubble_column(&mob, reg);
-        assert!(mob.vel.lock().unwrap_or_else(|e| e.into_inner())[1] > 0.0);
+        assert!(mob.vel.lock_unpoison()[1] > 0.0);
         cells.set(dim, x, y + 1, z, reg.state_of("minecraft:stone", None));
         mob_reset_fall_distance(mob.eid);
         let _ = mob_fall_distances()
@@ -1659,32 +1655,30 @@ mod fluid_fire_parity_world_tests {
             target: None,
             thrower: None,
         };
-        let old_drops = std::mem::take(&mut *drops().lock().unwrap_or_else(|e| e.into_inner()));
+        let old_drops = std::mem::take(&mut *drops().lock_unpoison());
         let old_forced =
-            std::mem::take(&mut *forceloaded().lock().unwrap_or_else(|e| e.into_inner()));
+            std::mem::take(&mut *forceloaded().lock_unpoison());
         let old_dim = {
-            let mut dims = drop_dims().lock().unwrap_or_else(|e| e.into_inner());
+            let mut dims = drop_dims().lock_unpoison();
             let old = dims.clone();
             dims.insert(drop.eid, dim);
             old
         };
         forceloaded()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert((x >> 4, z >> 4));
         refresh_hot();
         let start_y = drop.y;
-        drops().lock().unwrap_or_else(|e| e.into_inner()).push(drop.clone());
+        drops().lock_unpoison().push(drop.clone());
         drop_tick();
         let moved_y = drops()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .find(|d| d.eid == drop.eid)
             .map(|d| d.y);
-        *drops().lock().unwrap_or_else(|e| e.into_inner()) = old_drops;
-        *drop_dims().lock().unwrap_or_else(|e| e.into_inner()) = old_dim;
-        *forceloaded().lock().unwrap_or_else(|e| e.into_inner()) = old_forced;
+        *drops().lock_unpoison() = old_drops;
+        *drop_dims().lock_unpoison() = old_dim;
+        *forceloaded().lock_unpoison() = old_forced;
         assert!(
             moved_y.is_some_and(|moved| (moved - start_y).abs() > 1e-6),
             "an item drop inside a bubble column must move on the server tick"

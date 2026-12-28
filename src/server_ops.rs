@@ -2042,7 +2042,7 @@ mod server_ops_tests {
         let bans = Mutex::new(BanRegistry::default());
         let whitelist = Mutex::new(WhitelistRegistry::default());
         let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut guard = bans.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = bans.lock_unpoison();
             guard.ban_player("Griefer", "griefing", "Server", "now");
             panic!("synthetic handler panic");
         }));
@@ -2050,8 +2050,8 @@ mod server_ops_tests {
         // Without recovery this lock() would cascade-panic; with it the ban the
         // panic committed is still visible and mutations keep working.
         {
-            let mut guard = bans.lock().unwrap_or_else(|e| e.into_inner());
-            let mut wl = whitelist.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = bans.lock_unpoison();
+            let mut wl = whitelist.lock_unpoison();
             assert!(guard.player_ban("griefer").is_some());
             let (reply, _) = exec_server_ops_command(
                 "banlist",
@@ -2065,8 +2065,8 @@ mod server_ops_tests {
         }
         // `login_identity`-pure admission logic is untouched by the poison.
         let ops = OpsRegistry::default();
-        let wl = whitelist.lock().unwrap_or_else(|e| e.into_inner());
-        let b = bans.lock().unwrap_or_else(|e| e.into_inner());
+        let wl = whitelist.lock_unpoison();
+        let b = bans.lock_unpoison();
         assert!(check_login_admission("Newbie", "1.2.3.4", 0, 4, &ops, &b, &wl).is_ok());
         assert!(check_login_admission("Griefer", "1.2.3.4", 0, 4, &ops, &b, &wl).is_err());
     }

@@ -140,8 +140,7 @@ fn live_ingest_external_graph_deltas(
     create_adapter::offload_bridge::BridgeError,
 > {
     mod_offload_bridge()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .offload
         .ingest_external_deltas(deltas)
 }
@@ -151,8 +150,7 @@ fn live_ingest_external_graph_deltas(
 #[cfg(feature = "create-offload")]
 fn live_take_orbital_transitions() -> Vec<create_adapter::orbital::ShipDimensionTransition> {
     mod_offload_bridge()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .offload
         .take_orbital_transitions()
 }
@@ -186,8 +184,8 @@ fn live_mod_orbital_step() {
             else {
                 continue;
             };
-            let (_, _, _, yaw, pitch, _) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
-            let view = *me.view.lock().unwrap_or_else(|e| e.into_inner());
+            let (_, _, _, yaw, pitch, _) = *me.pos.lock_unpoison();
+            let view = *me.view.lock_unpoison();
             let [x, y, z] = passenger.new_pos;
             switch_client_dimension(me, target_dim, (x, y, z, yaw, pitch), view);
             ac_grant_grace(
@@ -284,8 +282,7 @@ pub(crate) fn live_server_budget_scale() -> f32 {
 #[cfg(feature = "mod-suite")]
 fn live_server_opt_summary() -> (f64, f64, f64, f64, usize) {
     let rt = live_server_opt_runtime()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     (
         rt.mspt_p95.estimate().unwrap_or(0.0),
         rt.mspt_p99.estimate().unwrap_or(0.0),

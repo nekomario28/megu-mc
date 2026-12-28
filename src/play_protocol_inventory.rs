@@ -2,9 +2,9 @@
 /// draw, and their tick/hand tracking) when the player switches hotbar slots,
 /// matching vanilla `ServerGamePacketListenerImpl::handleSetCarriedItem`.
 fn cancel_active_item_use(me: &Client) {
-    *me.blocking.lock().unwrap_or_else(|e| e.into_inner()) = false;
-    me.eat_start.lock().unwrap_or_else(|e| e.into_inner()).take();
-    me.bow_draw.lock().unwrap_or_else(|e| e.into_inner()).take();
+    *me.blocking.lock_unpoison() = false;
+    me.eat_start.lock_unpoison().take();
+    me.bow_draw.lock_unpoison().take();
     item_use_start_ticks()
         .remove(&me.eid);
     let _ = stop_active_item_use(me);
@@ -22,7 +22,7 @@ fn play_c2s_held_item_slot(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPack
                 cancel_active_item_use(&me);
             }
             held_slot = next_slot;
-            *me.held.lock().unwrap_or_else(|e| e.into_inner()) = held_slot;
+            *me.held.lock_unpoison() = held_slot;
             sync_main_hand_attack_ticker(&me);
             // `MapItem.inventoryTick` needs no help here: the per-tick pass in
             // `map_inventory_tick` already tracks the map in this slot, and the
@@ -35,7 +35,7 @@ fn play_c2s_held_item_slot(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPack
 
 fn play_c2s_pick_item(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacketControl {
     let me = Arc::clone(cx.me);
-    if me.is_spectator() || *me.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0 {
+    if me.is_spectator() || *me.hp.lock_unpoison() <= 0.0 {
         return PlayPacketControl::Handled;
     }
     let mut held_slot = *cx.held_slot;
@@ -65,8 +65,7 @@ fn play_c2s_recipe_book_change_settings(
     let mut sl = b;
     if let Some(s) = decode_recipe_book_change_settings(&mut sl) {
         recipe_books()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .entry(me.uuid)
             .or_default()
             .apply_book_settings(s.book_type, s.book_open, s.filter_active);
@@ -80,8 +79,7 @@ fn play_c2s_recipe_book_seen_recipe(cx: &mut PlayPacketContext<'_>, b: &[u8]) ->
     let mut sl = b;
     if let Some(id) = decode_recipe_book_seen_recipe(&mut sl) {
         recipe_books()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .entry(me.uuid)
             .or_default()
             .seen_recipe(&id);
@@ -114,8 +112,7 @@ fn creative_drop_throttle_allows(eid: i32) -> bool {
     let now = TICK_IDX.load(Ordering::Relaxed);
     let mut states = CREATIVE_DROP_STATE
         .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     if states.len() > CREATIVE_DROP_PLAYERS {
         states.retain(|_, (_, last)| now.saturating_sub(*last) <= CREATIVE_DROP_IDLE_TICKS);
     }
@@ -135,8 +132,8 @@ fn play_c2s_set_creative_slot(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayP
     let me = Arc::clone(cx.me);
     // set_creative_slot: slot i16 + slot data (alive creative only)
     if b.len() >= 3
-        && *me.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1
-        && *me.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0
+        && *me.gm.lock_unpoison() == 1
+        && *me.hp.lock_unpoison() > 0.0
     {
         let Some((slot, mut st)) = slot_read_wire(b) else {
             return PlayPacketControl::Skip;
@@ -166,8 +163,8 @@ fn play_c2s_set_creative_slot(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayP
         ac_sanitize_creative_item(&mut st, client_permission_level(&me));
         if negative {
             if st.1 > 0 && creative_drop_throttle_allows(me.eid) {
-                let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
-                let (px, py, pz, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let dim = *me.dim.lock_unpoison();
+                let (px, py, pz, ..) = *me.pos.lock_unpoison();
                 drop_live_stack_dim(dim, (px, py + 1.3, pz), st);
             }
             return PlayPacketControl::Handled;
@@ -175,14 +172,14 @@ fn play_c2s_set_creative_slot(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayP
         // Menu slots 1-4 are the 2x2 crafting grid, which lives in `me.craft`,
         // not the flat `me.inv` map every other slot uses.
         if (1..=4).contains(&slot) {
-            let mut grid = me.craft.lock().unwrap_or_else(|e| e.into_inner());
+            let mut grid = me.craft.lock_unpoison();
             if st.1 > 0 {
                 grid.insert(slot, st.clone());
             } else {
                 grid.remove(&slot);
             }
         } else {
-            let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inv = me.inv.lock_unpoison();
             if st.1 > 0 {
                 inv.insert(slot, st.clone());
             } else {
@@ -190,8 +187,8 @@ fn play_c2s_set_creative_slot(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayP
             }
         }
         {
-            let iv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
-            *me.armor_pts.lock().unwrap_or_else(|e| e.into_inner()) = armor_pts_of(&iv);
+            let iv = me.inv.lock_unpoison();
+            *me.armor_pts.lock_unpoison() = armor_pts_of(&iv);
         }
         // echo container set_slot (0x15): window 0 echoes carry the
         // shared inventory counter (`incrementStateId`), not 0.
@@ -200,7 +197,7 @@ fn play_c2s_set_creative_slot(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayP
         p.extend_from_slice(&slot.to_be_bytes());
         p.extend_from_slice(&slot_wire(&st));
         let _ = send_packet(
-            &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+            &mut me.sock.lock_unpoison(),
             0x15,
             p,
         );
@@ -269,7 +266,7 @@ fn play_c2s_set_beacon_effect(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayP
     };
     let primary = primary.and_then(beacon_effect_from_wire);
     let secondary = secondary.and_then(beacon_effect_from_wire);
-    let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+    let dim = *me.dim.lock_unpoison();
     if let Some((bdim, bx, by, bz)) = live_beacon_anchor(&me, dim) {
         let (applied, resync_held) = with_save_guard(|| {
             if let Some(confirmed) =
@@ -282,18 +279,16 @@ fn play_c2s_set_beacon_effect(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayP
             };
             let state = block_at_dim(bdim, bx, by, bz);
             let mut store = unified_block_entities()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             let Some(BlockEntity::Beacon(beacon)) = store.at(reg, (bdim, bx, by, bz), state)
             else {
                 return (false, false);
             };
             let held_slot =
-                held_player_menu_slot(*me.held.lock().unwrap_or_else(|e| e.into_inner()));
+                held_player_menu_slot(*me.held.lock_unpoison());
             let stack = me
                 .inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&held_slot)
                 .cloned()
                 .unwrap_or_default();
@@ -302,7 +297,7 @@ fn play_c2s_set_beacon_effect(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayP
                 return (false, false);
             }
             map_take(
-                &mut me.inv.lock().unwrap_or_else(|e| e.into_inner()),
+                &mut me.inv.lock_unpoison(),
                 held_slot,
                 1,
             );
@@ -364,26 +359,26 @@ fn play_c2s_close_window(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacket
     let chest_window = client_open_window_and_anchor(&me);
     if let Some((open, anchor)) = chest_window {
         let audience = client_snapshot();
-        let cdim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+        let cdim = *me.dim.lock_unpoison();
         let halves = client_window_halves_dim(open, anchor, cdim);
         let before = chest_opener_snapshot_dim(&audience, &halves);
-        *me.open_chest.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *me.chest_sync.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *me.open_chest.lock_unpoison() = None;
+        *me.chest_sync.lock_unpoison() = None;
         sync_chest_openers_dim(&audience, &before);
     }
-    *me.open_chest.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    *me.chest_sync.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    *me.open_furnace.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    *me.open_table.lock().unwrap_or_else(|e| e.into_inner()) = false;
+    *me.open_chest.lock_unpoison() = None;
+    *me.chest_sync.lock_unpoison() = None;
+    *me.open_furnace.lock_unpoison() = None;
+    *me.open_table.lock_unpoison() = false;
     beacon_menu_anchors()
         .remove(&me.eid);
     {
         // vanilla containerMenu.removed: the carried stack is
         // thrown into the world, crafting grid goes back to inv
-        let cur = std::mem::take(&mut *me.cursor.lock().unwrap_or_else(|e| e.into_inner()));
+        let cur = std::mem::take(&mut *me.cursor.lock_unpoison());
         if cur.1 > 0 {
-            let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
-            let (px, py, pz, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let dim = *me.dim.lock_unpoison();
+            let (px, py, pz, ..) = *me.pos.lock_unpoison();
             spawn_drop_in_dim(
                 Drop {
                     eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
@@ -402,16 +397,16 @@ fn play_c2s_close_window(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacket
         }
         let mut leftovers = Vec::new();
         {
-            let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inv = me.inv.lock_unpoison();
             for g in [&me.craft, &me.craft9] {
                 leftovers.extend(return_crafting_grid_to_inventory(
                     &mut inv,
-                    &mut g.lock().unwrap_or_else(|e| e.into_inner()),
+                    &mut g.lock_unpoison(),
                 ));
             }
         }
         return_live_inputs(&me, leftovers);
-        *me.drag.lock().unwrap_or_else(|e| e.into_inner()) = (-1, Vec::new());
+        *me.drag.lock_unpoison() = (-1, Vec::new());
     }
     PlayPacketControl::Handled
 }
@@ -437,7 +432,7 @@ fn open_shulker_window_rows(open: (ContainerKey, Option<ContainerKey>)) -> Optio
 /// (`Player.canInteractWithBlock(pos, 4.0)`): same dimension, block is still a
 /// furnace/blast_furnace/smoker in the block registry, and within reach.
 fn furnace_still_valid(c: &Client, fp: DimBlockPos) -> bool {
-    if *c.dim.lock().unwrap_or_else(|e| e.into_inner()) != fp.0 {
+    if *c.dim.lock_unpoison() != fp.0 {
         return false;
     }
     let block_ok = breg().is_some_and(|reg| {
@@ -449,7 +444,7 @@ fn furnace_still_valid(c: &Client, fp: DimBlockPos) -> bool {
 /// Close a client's open furnace window (id 2) cleanly by clearing server state
 /// and emitting `ClientboundContainerClosePacket` (`0x12`).
 fn close_furnace_window(c: &Client) {
-    *c.open_furnace.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *c.open_furnace.lock_unpoison() = None;
     if let Ok(mut sock) = c.sock.lock() {
         let _ = send_packet(&mut sock, 0x12, vec![2u8]);
     }
@@ -464,7 +459,7 @@ fn sync_furnace_viewers(
     props: (i32, i32, i32, i32),
 ) {
     for viewer in client_snapshot() {
-        if *viewer.open_furnace.lock().unwrap_or_else(|e| e.into_inner()) != Some(fp) {
+        if *viewer.open_furnace.lock_unpoison() != Some(fp) {
             continue;
         }
         if !furnace_still_valid(&viewer, fp) {
@@ -492,7 +487,7 @@ fn play_c2s_window_click_mode0(
     if btn > 1 {
         return PlayPacketControl::Handled;
     }
-    let chest_pos = *me.open_chest.lock().unwrap_or_else(|e| e.into_inner());
+    let chest_pos = *me.open_chest.lock_unpoison();
     let shulker_rows = chest_pos.and_then(open_shulker_window_rows);
     if let Some((cp, cp2)) = chest_pos {
         if !window_live_for(me, (cp, cp2)) {
@@ -502,8 +497,8 @@ fn play_c2s_window_click_mode0(
         // chest window: single 0-26 chest,27-62 inv | double 0-26 A,27-53 B,54-89 inv
         let rows = if cp2.is_some() { 54i16 } else { 27i16 };
         let mut all = ContainerWindowLock::lock(cp);
-        let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
-        let mut cur = me.cursor.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inv = me.inv.lock_unpoison();
+        let mut cur = me.cursor.lock_unpoison();
         if slot == -999 {
             if cur.1 > 0 {
                 // vanilla: left-click outside = throw whole stack, right-click = one
@@ -514,9 +509,9 @@ fn play_c2s_window_click_mode0(
                 } else {
                     cur.1 -= n;
                 }
-                let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+                let dim = *me.dim.lock_unpoison();
                 let (px, py, pz, ..) = {
-                    let p = me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                    let p = me.pos.lock_unpoison();
                     *p
                 };
                 let d = Drop {
@@ -587,13 +582,13 @@ fn play_c2s_window_click_mode0(
         }
         return PlayPacketControl::Skip;
     }
-    let furnace_pos = *me.open_furnace.lock().unwrap_or_else(|e| e.into_inner());
+    let furnace_pos = *me.open_furnace.lock_unpoison();
     if let Some(fp) = furnace_pos {
         if client_snapshot().iter().any(|c| c.eid == me.eid) && !furnace_still_valid(me, fp) {
             close_furnace_window(me);
             return PlayPacketControl::Skip;
         }
-        let mut fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        let mut fs = unified_block_entities().lock_unpoison();
         if fs.furnace_entry(fp).is_none() {
             fs.insert_furnace(fp, Furnace::empty());
         }
@@ -601,8 +596,8 @@ fn play_c2s_window_click_mode0(
             return PlayPacketControl::Skip;
         };
         let (f, xp_used) = (&mut entry.furnace, &mut entry.xp_used);
-        let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
-        let mut cur = me.cursor.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inv = me.inv.lock_unpoison();
+        let mut cur = me.cursor.lock_unpoison();
         let mut furnace_taken: Option<(i64, u8)> = None;
         if slot == -999 {
             if cur.1 > 0 {
@@ -614,9 +609,9 @@ fn play_c2s_window_click_mode0(
                 } else {
                     cur.1 -= n;
                 }
-                let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+                let dim = *me.dim.lock_unpoison();
                 let (px, py, pz, ..) = {
-                    let p = me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                    let p = me.pos.lock_unpoison();
                     *p
                 };
                 let d = Drop {
@@ -671,7 +666,7 @@ fn play_c2s_window_click_mode0(
                     // `FurnaceResultSlot.onTake` awards the stored xp once per
                     // take, however many items left the slot.
                     let (px, py, pz, ..) = {
-                        let p = me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                        let p = me.pos.lock_unpoison();
                         *p
                     };
                     furnace_xp_pop(fp.0, f, xp_used, px, py, pz);
@@ -790,7 +785,7 @@ fn play_c2s_window_click_mode0(
             } else {
                 let islot = slot + 6;
                 click_slot(&mut inv, &mut cur, islot, btn as i8);
-                *me.armor_pts.lock().unwrap_or_else(|e| e.into_inner()) = armor_pts_of(&inv);
+                *me.armor_pts.lock_unpoison() = armor_pts_of(&inv);
             }
         }
         // Snapshot the changed slots and properties before acquiring the socket mutex.
@@ -807,7 +802,7 @@ fn play_c2s_window_click_mode0(
         drop(inv);
         drop(fs);
         if (0..39).contains(&slot) {
-            let mut sock = me.sock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut sock = me.sock.lock_unpoison();
             for (wsl, st) in slots.iter().enumerate() {
                 let mut p = vec![2u8];
                 write_varint(&mut p, i64::from(inv_state_next(me)));
@@ -836,13 +831,13 @@ fn play_c2s_window_click_mode0(
         }
         return PlayPacketControl::Skip;
     }
-    if *me.open_table.lock().unwrap_or_else(|e| e.into_inner()) {
+    if *me.open_table.lock_unpoison() {
         if slot != -999 && !(0..=45).contains(&slot) {
             return PlayPacketControl::Skip;
         }
-        let mut grid = me.craft9.lock().unwrap_or_else(|e| e.into_inner());
-        let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
-        let mut cur = me.cursor.lock().unwrap_or_else(|e| e.into_inner());
+        let mut grid = me.craft9.lock_unpoison();
+        let mut inv = me.inv.lock_unpoison();
+        let mut cur = me.cursor.lock_unpoison();
         let mut crafted_take: Option<(i64, u8)> = None;
         if slot == -999 {
             if cur.1 > 0 {
@@ -853,9 +848,9 @@ fn play_c2s_window_click_mode0(
                 } else {
                     cur.1 -= n;
                 }
-                let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+                let dim = *me.dim.lock_unpoison();
                 let (px, py, pz, ..) = {
-                    let p = me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                    let p = me.pos.lock_unpoison();
                     *p
                 };
                 let d = Drop {
@@ -901,9 +896,9 @@ fn play_c2s_window_click_mode0(
                 };
                 if take > 0 {
                     let overflow = consume_crafting_grid(&mut grid, 1..=9);
-                    let selected = *me.held.lock().unwrap_or_else(|e| e.into_inner());
-                    let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
-                    let (px, py, pz, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                    let selected = *me.held.lock_unpoison();
+                    let dim = *me.dim.lock_unpoison();
+                    let (px, py, pz, ..) = *me.pos.lock_unpoison();
                     for mut remainder in overflow {
                         pickup_into_inventory(&mut inv, selected, false, &mut remainder);
                         if remainder.1 > 0 {
@@ -918,7 +913,7 @@ fn play_c2s_window_click_mode0(
             click_slot(&mut grid, &mut cur, slot, btn as i8);
         } else if (10..=45).contains(&slot) {
             click_slot(&mut inv, &mut cur, slot - 1, btn as i8);
-            *me.armor_pts.lock().unwrap_or_else(|e| e.into_inner()) = armor_pts_of(&inv);
+            *me.armor_pts.lock_unpoison() = armor_pts_of(&inv);
         }
         // echo changed slot + result
         let (it, c, _ce) = if slot == 0 {
@@ -941,7 +936,7 @@ fn play_c2s_window_click_mode0(
             p.extend_from_slice(&slot.to_be_bytes());
             p.extend_from_slice(&slot_wire(&(it, c, _ce)));
             let _ = send_packet(
-                &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                &mut me.sock.lock_unpoison(),
                 0x15,
                 p,
             );
@@ -951,7 +946,7 @@ fn play_c2s_window_click_mode0(
         p0.extend_from_slice(&0i16.to_be_bytes());
         p0.extend_from_slice(&slot_wire(&out));
         let _ = send_packet(
-            &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+            &mut me.sock.lock_unpoison(),
             0x15,
             p0,
         );
@@ -964,7 +959,7 @@ fn play_c2s_window_click_mode0(
                     &grid.get(&grid_slot).cloned().unwrap_or_default(),
                 ));
                 let _ = send_packet(
-                    &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                    &mut me.sock.lock_unpoison(),
                     0x15,
                     p,
                 );
@@ -981,25 +976,25 @@ fn play_c2s_window_click_mode0(
     // changed, in menu order (result, grid, armor, inventory,
     // offhand), then the carried stack when it differs from the
     // stack the client acknowledged in this click.
-    let pre_grid = me.craft.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let pre_inv = me.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let pre_grid = me.craft.lock_unpoison().clone();
+    let pre_inv = me.inv.lock_unpoison().clone();
     let pre_result = craft_result(&pre_grid).unwrap_or((0, 0, Vec::new()));
     let mut crafted_take_2x2: Option<(i64, u8)> = None;
     if slot == -999 {
         let cur = {
-            let c = me.cursor.lock().unwrap_or_else(|e| e.into_inner());
+            let c = me.cursor.lock_unpoison();
             c.clone()
         };
         if cur.1 > 0 {
             let n = if btn == 1 { 1 } else { cur.1 };
             if n >= cur.1 {
-                *me.cursor.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0, Vec::new());
+                *me.cursor.lock_unpoison() = (0, 0, Vec::new());
             } else {
-                me.cursor.lock().unwrap_or_else(|e| e.into_inner()).1 -= n;
+                me.cursor.lock_unpoison().1 -= n;
             }
-            let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+            let dim = *me.dim.lock_unpoison();
             let (px, py, pz, ..) = {
-                let p = me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let p = me.pos.lock_unpoison();
                 *p
             };
             let d = Drop {
@@ -1018,8 +1013,8 @@ fn play_c2s_window_click_mode0(
         }
     } else if slot == 0 {
         // craft output: take result, consume one of each ingredient
-        let mut cur = me.cursor.lock().unwrap_or_else(|e| e.into_inner());
-        let mut grid = me.craft.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cur = me.cursor.lock_unpoison();
+        let mut grid = me.craft.lock_unpoison();
         if let Some((ri, rc, _rc)) = craft_result(&grid) {
             // Same ResultSlot take rules as the 3x3 table: whole stack on
             // left-click with an empty cursor, `(count+1)/2` on right-click,
@@ -1048,8 +1043,8 @@ fn play_c2s_window_click_mode0(
             }
         }
     } else if (1..=4).contains(&slot) {
-        let mut grid = me.craft.lock().unwrap_or_else(|e| e.into_inner());
-        let mut cur = me.cursor.lock().unwrap_or_else(|e| e.into_inner());
+        let mut grid = me.craft.lock_unpoison();
+        let mut cur = me.cursor.lock_unpoison();
         click_slot(&mut grid, &mut cur, slot, btn as i8);
     } else if (5..=8).contains(&slot) || slot == 45 {
         // armor + offhand: vanilla restricts armor
@@ -1097,24 +1092,24 @@ fn play_c2s_window_click_mode0(
                 _ => true,
             }
         };
-        let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
-        let mut cur = me.cursor.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inv = me.inv.lock_unpoison();
+        let mut cur = me.cursor.lock_unpoison();
         if cur.1 > 0 && armor_slot_ok(cur.0, slot) || cur.1 == 0 {
             click_slot(&mut inv, &mut cur, slot, btn as i8);
-            *me.armor_pts.lock().unwrap_or_else(|e| e.into_inner()) = armor_pts_of(&inv);
+            *me.armor_pts.lock_unpoison() = armor_pts_of(&inv);
         }
     } else if (9..=44).contains(&slot) {
-        let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
-        let mut cur = me.cursor.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inv = me.inv.lock_unpoison();
+        let mut cur = me.cursor.lock_unpoison();
         click_slot(&mut inv, &mut cur, slot, btn as i8);
-        *me.armor_pts.lock().unwrap_or_else(|e| e.into_inner()) = armor_pts_of(&inv);
+        *me.armor_pts.lock_unpoison() = armor_pts_of(&inv);
     }
-    let post_grid = me.craft.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let post_inv = me.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let post_cur = me.cursor.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let post_grid = me.craft.lock_unpoison().clone();
+    let post_inv = me.inv.lock_unpoison().clone();
+    let post_cur = me.cursor.lock_unpoison().clone();
     let post_result = craft_result(&post_grid).unwrap_or((0, 0, Vec::new()));
     let carried = click_carried_stack(click_tail);
-    let mut sock = me.sock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut sock = me.sock.lock_unpoison();
     if post_result != pre_result {
         let mut p = vec![0u8];
         write_varint(&mut p, i64::from(inv_state_next(me)));
@@ -1177,7 +1172,7 @@ fn play_c2s_window_click_mode2(me: &Arc<Client>, slot: i16, btn: u8) -> PlayPack
     let Some(hand_slot) = inventory_swap_slot(btn as i8) else {
         return PlayPacketControl::Skip;
     };
-    let chest_pos = *me.open_chest.lock().unwrap_or_else(|e| e.into_inner());
+    let chest_pos = *me.open_chest.lock_unpoison();
     let shulker_rows = chest_pos.and_then(open_shulker_window_rows);
     if let Some(window @ (first, second)) = chest_pos {
         if !window_live_for(me, window) {
@@ -1189,7 +1184,7 @@ fn play_c2s_window_click_mode2(me: &Arc<Client>, slot: i16, btn: u8) -> PlayPack
             return PlayPacketControl::Skip;
         }
         let mut all = ContainerWindowLock::lock(first);
-        let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inv = me.inv.lock_unpoison();
         // `AbstractContainerMenu.swapSlot`: a destination slot that refuses the
         // carried stack leaves both sides alone, which is what a shulker box
         // swapped into its own container does here.
@@ -1256,7 +1251,7 @@ fn play_c2s_window_click_mode2(me: &Arc<Client>, slot: i16, btn: u8) -> PlayPack
         return PlayPacketControl::Handled;
     }
 
-    let furnace_pos = *me.open_furnace.lock().unwrap_or_else(|e| e.into_inner());
+    let furnace_pos = *me.open_furnace.lock_unpoison();
     if let Some(fp) = furnace_pos {
         if client_snapshot().iter().any(|c| c.eid == me.eid) && !furnace_still_valid(me, fp) {
             close_furnace_window(me);
@@ -1265,8 +1260,8 @@ fn play_c2s_window_click_mode2(me: &Arc<Client>, slot: i16, btn: u8) -> PlayPack
         if !(0..39).contains(&slot) {
             return PlayPacketControl::Skip;
         }
-        let mut fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
-        let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fs = unified_block_entities().lock_unpoison();
+        let mut inv = me.inv.lock_unpoison();
         let mut furnace_swap_taken: Option<(i64, u8)> = None;
         let clicked = if slot >= 3 {
             let index = slot + 6;
@@ -1301,7 +1296,7 @@ fn play_c2s_window_click_mode2(me: &Arc<Client>, slot: i16, btn: u8) -> PlayPack
                 let clicked = target.clone();
                 furnace.dirty = true;
                 if slot == 2 && inv.contains_key(&hand_slot) {
-                    let (x, y, z, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                    let (x, y, z, ..) = *me.pos.lock_unpoison();
                     furnace_xp_pop(fp.0, furnace, xp_used, x, y, z);
                     if let Some(st) = inv.get(&hand_slot) {
                         furnace_swap_taken = Some((st.0, st.1));
@@ -1352,8 +1347,8 @@ fn play_c2s_crafting_table_click(me: &Arc<Client>, slot: i16, button: u8, mode: 
     if !(0..=45).contains(&slot) {
         return;
     }
-    let mut grid = me.craft9.lock().unwrap_or_else(|e| e.into_inner());
-    let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+    let mut grid = me.craft9.lock_unpoison();
+    let mut inv = me.inv.lock_unpoison();
     let before = inv.clone();
     let mut outgoing = Vec::new();
     let mut crafted_takes: Vec<(i64, u8)> = Vec::new();
@@ -1364,7 +1359,7 @@ fn play_c2s_crafting_table_click(me: &Arc<Client>, slot: i16, button: u8, mode: 
                 &mut grid,
                 1..=9,
                 craft3_result,
-                *me.held.lock().unwrap_or_else(|e| e.into_inner()),
+                *me.held.lock_unpoison(),
             );
             outgoing.extend(drops);
             crafted_takes.extend(takes);
@@ -1418,7 +1413,7 @@ fn play_c2s_crafting_table_click(me: &Arc<Client>, slot: i16, button: u8, mode: 
                         inv.insert(hand, result);
                         // `ResultSlot.onTake` remainders join the inventory
                         // first and only drop what does not fit.
-                        let selected = *me.held.lock().unwrap_or_else(|e| e.into_inner());
+                        let selected = *me.held.lock_unpoison();
                         for mut remainder in consume_crafting_grid(&mut grid, 1..=9) {
                             pickup_into_inventory(&mut inv, selected, false, &mut remainder);
                             if remainder.1 > 0 {
@@ -1442,12 +1437,12 @@ fn play_c2s_crafting_table_click(me: &Arc<Client>, slot: i16, button: u8, mode: 
         }
         // THROW requires an empty carried stack and reads `button == 0` as
         // one item, anything else as the whole stack.
-        (4, 0) if me.cursor.lock().unwrap_or_else(|e| e.into_inner()).1 == 0 => {
+        (4, 0) if me.cursor.lock_unpoison().1 == 0 => {
             if let Some(result) = craft3_result(&grid) {
                 let n = if button == 0 { 1.min(result.1) } else { result.1 };
                 crafted_takes.push((result.0, n));
                 outgoing.push((result.0, n, result.2.clone()));
-                let selected = *me.held.lock().unwrap_or_else(|e| e.into_inner());
+                let selected = *me.held.lock_unpoison();
                 for mut remainder in consume_crafting_grid(&mut grid, 1..=9) {
                     pickup_into_inventory(&mut inv, selected, false, &mut remainder);
                     if remainder.1 > 0 {
@@ -1456,7 +1451,7 @@ fn play_c2s_crafting_table_click(me: &Arc<Client>, slot: i16, button: u8, mode: 
                 }
             }
         }
-        (4, _) if me.cursor.lock().unwrap_or_else(|e| e.into_inner()).1 == 0 => {
+        (4, _) if me.cursor.lock_unpoison().1 == 0 => {
             let (slots, index) = if slot <= 9 { (&mut *grid, slot) } else { (&mut *inv, slot - 1) };
             outgoing.extend(map_take(slots, index, if button == 0 { 1 } else { u8::MAX }));
         }
@@ -1557,24 +1552,24 @@ fn play_c2s_window_click_mode6(
     // server exposes is pickable, so an occupied click is a no-op. `button ==
     // 0` walks the menu slots forward, anything else walks them backward, and
     // each direction runs two passes — partial stacks first, then full ones.
-    let chest_pos = *me.open_chest.lock().unwrap_or_else(|e| e.into_inner());
+    let chest_pos = *me.open_chest.lock_unpoison();
     if let Some((cp, cp2)) = chest_pos {
         if !window_live_for(me, (cp, cp2)) {
             invalidate_client_chest_window(&client_snapshot(), me, (cp, cp2));
             return PlayPacketControl::Skip;
         }
     }
-    let furnace_pos = *me.open_furnace.lock().unwrap_or_else(|e| e.into_inner());
+    let furnace_pos = *me.open_furnace.lock_unpoison();
     if let Some(fp) = furnace_pos {
         if client_snapshot().iter().any(|c| c.eid == me.eid) && !furnace_still_valid(me, fp) {
             close_furnace_window(me);
             return PlayPacketControl::Skip;
         }
     }
-    let table_open = *me.open_table.lock().unwrap_or_else(|e| e.into_inner());
+    let table_open = *me.open_table.lock_unpoison();
     let forward = button == 0;
 
-    let mut cur = me.cursor.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cur = me.cursor.lock_unpoison();
     if cur.1 == 0 {
         return PlayPacketControl::Handled;
     }
@@ -1583,9 +1578,9 @@ fn play_c2s_window_click_mode6(
     // Resolve the clicked slot; an occupied pickable slot suppresses the
     // gather entirely.
     let clicked_occupied = {
-        let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
-        let grid = me.craft.lock().unwrap_or_else(|e| e.into_inner());
-        let grid9 = me.craft9.lock().unwrap_or_else(|e| e.into_inner());
+        let inv = me.inv.lock_unpoison();
+        let grid = me.craft.lock_unpoison();
+        let grid9 = me.craft9.lock_unpoison();
         if let Some((cp, cp2)) = chest_pos {
             let rows = if cp2.is_some() { 54i16 } else { 27i16 };
             if !(0..rows + 36).contains(&slot) {
@@ -1609,8 +1604,7 @@ fn play_c2s_window_click_mode6(
                 true
             } else if slot < 3 {
                 unified_block_entities()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .furnace(fp)
                     .map(|f| match slot {
                         0 => f.input.1,
@@ -1657,7 +1651,7 @@ fn play_c2s_window_click_mode6(
             let full_pass = pass == 1;
             if let Some((cp, cp2)) = chest_pos {
                 let mut all = ContainerWindowLock::lock(cp);
-                let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+                let mut inv = me.inv.lock_unpoison();
                 let positions: Vec<_> = [cp].into_iter().chain(cp2).collect();
                 if forward {
                     for pos in &positions {
@@ -1684,8 +1678,8 @@ fn play_c2s_window_click_mode6(
                     }
                 }
             } else if let Some(fp) = furnace_pos {
-                let mut fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
-                let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+                let mut fs = unified_block_entities().lock_unpoison();
+                let mut inv = me.inv.lock_unpoison();
                 if forward {
                     if let Some(entry) = fs.furnace_entry_mut(fp) {
                         let (f, xp_used) = (&mut entry.furnace, &mut entry.xp_used);
@@ -1694,7 +1688,7 @@ fn play_c2s_window_click_mode6(
                         pickup_all_pass_stack(&mut f.fuel, cur, cap, full_pass);
                         pickup_all_pass_stack(&mut f.output, cur, cap, full_pass);
                         if f.output.1 < out_before {
-                            let (px, py, pz, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                            let (px, py, pz, ..) = *me.pos.lock_unpoison();
                             furnace_xp_pop(fp.0, f, xp_used, px, py, pz);
                         }
                     }
@@ -1713,14 +1707,14 @@ fn play_c2s_window_click_mode6(
                         pickup_all_pass_stack(&mut f.fuel, cur, cap, full_pass);
                         pickup_all_pass_stack(&mut f.input, cur, cap, full_pass);
                         if f.output.1 < out_before {
-                            let (px, py, pz, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                            let (px, py, pz, ..) = *me.pos.lock_unpoison();
                             furnace_xp_pop(fp.0, f, xp_used, px, py, pz);
                         }
                     }
                 }
             } else if table_open {
-                let mut grid9 = me.craft9.lock().unwrap_or_else(|e| e.into_inner());
-                let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+                let mut grid9 = me.craft9.lock_unpoison();
+                let mut inv = me.inv.lock_unpoison();
                 if forward {
                     let keys: Vec<i16> = (1..=9).collect();
                     pickup_all_pass_map(&mut grid9, &keys, cur, cap, full_pass);
@@ -1736,8 +1730,8 @@ fn play_c2s_window_click_mode6(
                     pickup_all_pass_map(&mut grid9, &keys, cur, cap, full_pass);
                 }
             } else {
-                let mut grid = me.craft.lock().unwrap_or_else(|e| e.into_inner());
-                let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+                let mut grid = me.craft.lock_unpoison();
+                let mut inv = me.inv.lock_unpoison();
                 if forward {
                     let craft_keys: Vec<i16> = (1..=4).collect();
                     pickup_all_pass_map(&mut grid, &craft_keys, cur, cap, full_pass);
@@ -1783,7 +1777,7 @@ fn play_c2s_window_click_mode6(
     }
     if let Some(fp) = furnace_pos {
         let (slots, props) = {
-            let fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let fs = unified_block_entities().lock_unpoison();
             let f = fs.furnace(fp);
             (
                 [
@@ -1810,7 +1804,7 @@ fn play_c2s_window_click_mode14(
 ) -> PlayPacketControl {
     // vanilla click modes: 4=throw hovered slot (btn 0=one,
     // 1=whole stack); 1=shift-move between regions
-    let chest_pos = *me.open_chest.lock().unwrap_or_else(|e| e.into_inner());
+    let chest_pos = *me.open_chest.lock_unpoison();
     let shulker_rows = chest_pos.and_then(open_shulker_window_rows);
     if let Some((cp, cp2)) = chest_pos {
         if !window_live_for(me, (cp, cp2)) {
@@ -1818,10 +1812,10 @@ fn play_c2s_window_click_mode14(
             return PlayPacketControl::Skip;
         }
     }
-    let furnace_pos = *me.open_furnace.lock().unwrap_or_else(|e| e.into_inner());
-    let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+    let furnace_pos = *me.open_furnace.lock_unpoison();
+    let dim = *me.dim.lock_unpoison();
     let (px, py, pz, ..) = {
-        let p = me.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let p = me.pos.lock_unpoison();
         *p
     };
     macro_rules! throw {
@@ -1850,10 +1844,10 @@ fn play_c2s_window_click_mode14(
         // window slots: 0..rows chest | rows..rows+36 inv(key=slot-rows+9)
         let rows = if cp2.is_some() { 54i16 } else { 27i16 };
         let mut all = ContainerWindowLock::lock(cp);
-        let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inv = me.inv.lock_unpoison();
         // `doClick`'s THROW arm requires an empty carried stack; a cursor-held
         // stack makes the whole click a no-op.
-        let cursor_empty = me.cursor.lock().unwrap_or_else(|e| e.into_inner()).1 == 0;
+        let cursor_empty = me.cursor.lock_unpoison().1 == 0;
         if slot >= 0 && slot < rows + 36 && (mode != 4 || cursor_empty) {
             let in_cont = slot < rows;
             if mode == 4 {
@@ -1954,9 +1948,9 @@ fn play_c2s_window_click_mode14(
         }
         // window: 0 input,1 fuel,2 output | 3..38 inv(key=slot+6)
         let mut furnace_taken_shift: Option<(i64, u8)> = None;
-        let mut fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
-        let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
-        let cursor_empty = me.cursor.lock().unwrap_or_else(|e| e.into_inner()).1 == 0;
+        let mut fs = unified_block_entities().lock_unpoison();
+        let mut inv = me.inv.lock_unpoison();
+        let cursor_empty = me.cursor.lock_unpoison().1 == 0;
         if (0..39).contains(&slot) && (mode != 4 || cursor_empty) {
             if mode == 4 {
                 if slot >= 3 {
@@ -1986,7 +1980,7 @@ fn play_c2s_window_click_mode14(
                             f.dirty = true;
                             if slot == 2 {
                                 let (px, py, pz, ..) = {
-                                    let p = me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                                    let p = me.pos.lock_unpoison();
                                     *p
                                 };
                                 furnace_xp_pop(fp.0, f, xp_used, px, py, pz);
@@ -2016,7 +2010,7 @@ fn play_c2s_window_click_mode14(
                         }
                         if moved {
                             let (px, py, pz, ..) = {
-                                let p = me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                                let p = me.pos.lock_unpoison();
                                 *p
                             };
                             furnace_xp_pop(fp.0, f, xp_used, px, py, pz);
@@ -2144,9 +2138,9 @@ fn play_c2s_window_click_mode14(
     }
     let mut crafted_takes_2x2: Vec<(i64, u8)> = Vec::new();
     {
-        let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
-        let mut grid = me.craft.lock().unwrap_or_else(|e| e.into_inner());
-        let cursor_empty = me.cursor.lock().unwrap_or_else(|e| e.into_inner()).1 == 0;
+        let mut inv = me.inv.lock_unpoison();
+        let mut grid = me.craft.lock_unpoison();
+        let cursor_empty = me.cursor.lock_unpoison().1 == 0;
         if mode == 4 && !cursor_empty {
             // THROW with a carried stack is a vanilla no-op; fall through to
             // the resync below with nothing changed.
@@ -2158,9 +2152,9 @@ fn play_c2s_window_click_mode14(
                 if let Some(result) = craft_result(&grid) {
                     let n = if btn == 0 { 1.min(result.1) } else { result.1 };
                     crafted_takes_2x2.push((result.0, n));
-                    let (px, py, pz, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                    let (px, py, pz, ..) = *me.pos.lock_unpoison();
                     drop_live_stack_dim(dim, (px, py + 1.3, pz), (result.0, n, result.2.clone()));
-                    let selected = *me.held.lock().unwrap_or_else(|e| e.into_inner());
+                    let selected = *me.held.lock_unpoison();
                     for mut remainder in consume_crafting_grid(&mut grid, 1..=4) {
                         pickup_into_inventory(&mut inv, selected, false, &mut remainder);
                         if remainder.1 > 0 {
@@ -2186,7 +2180,7 @@ fn play_c2s_window_click_mode14(
                 &inv.get(&slot).cloned().unwrap_or((0, 0, Vec::new())),
             );
         } else if slot == 0 {
-            let selected = *me.held.lock().unwrap_or_else(|e| e.into_inner());
+            let selected = *me.held.lock_unpoison();
             let (overflow, takes) = quick_move_crafting_result_with_takes(
                 &mut inv,
                 &mut grid,
@@ -2195,14 +2189,14 @@ fn play_c2s_window_click_mode14(
                 selected,
             );
             crafted_takes_2x2.extend(takes);
-            let (px, py, pz, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let (px, py, pz, ..) = *me.pos.lock_unpoison();
             for remainder in overflow {
                 drop_live_stack_dim(dim, (px, py + 1.3, pz), remainder);
             }
         } else {
             window0_quick_move_slot(&mut inv, &mut grid, slot);
         }
-        *me.armor_pts.lock().unwrap_or_else(|e| e.into_inner()) = armor_pts_of(&inv);
+        *me.armor_pts.lock_unpoison() = armor_pts_of(&inv);
         drop(grid);
         drop(inv);
         if !crafted_takes_2x2.is_empty() {
@@ -2212,7 +2206,7 @@ fn play_c2s_window_click_mode14(
             crafted_take_triggers(me);
         }
         if slot == 0 {
-            let grid = me.craft.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let grid = me.craft.lock_unpoison().clone();
             resync_slot(me, 0, 0, &craft_result(&grid).unwrap_or_default());
             for craft_slot in 1..=4i16 {
                 resync_slot(
@@ -2222,7 +2216,7 @@ fn play_c2s_window_click_mode14(
                     &grid.get(&craft_slot).cloned().unwrap_or_default(),
                 );
             }
-            let inventory = me.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let inventory = me.inv.lock_unpoison().clone();
             for inventory_slot in 5..=45i16 {
                 resync_slot(
                     me,
@@ -2231,11 +2225,11 @@ fn play_c2s_window_click_mode14(
                     &inventory.get(&inventory_slot).cloned().unwrap_or_default(),
                 );
             }
-            let cursor = me.cursor.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let cursor = me.cursor.lock_unpoison().clone();
             resync_slot(me, 0, -1, &cursor);
         } else {
             resync_slot(me, 0, slot, &{
-                let i2 = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+                let i2 = me.inv.lock_unpoison();
                 i2.get(&slot).cloned().unwrap_or((0, 0, Vec::new()))
             });
         }
@@ -2244,8 +2238,7 @@ fn play_c2s_window_click_mode14(
             for asl in [5i16, 6, 7, 8, 45] {
                 let st2 = me
                     .inv
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .get(&asl)
                     .cloned()
                     .unwrap_or((0, 0, Vec::new()));
@@ -2275,7 +2268,7 @@ fn play_c2s_window_click(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacket
             return PlayPacketControl::Skip;
         };
         let click_tail = sl;
-        if me.is_spectator() || *me.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0 {
+        if me.is_spectator() || *me.hp.lock_unpoison() <= 0.0 {
             resend_container_content(&me, wid);
             return PlayPacketControl::Skip;
         }
@@ -2285,7 +2278,7 @@ fn play_c2s_window_click(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacket
                 // pushes the authoritative contents first, then
                 // processes the click anyway.
                 let _ = live_menu_connection(&me).is_some_and(|conn| {
-                    let mut session = conn.active.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut session = conn.active.lock_unpoison();
                     match session.as_mut() {
                         Some(s) if s.id == wid && s.state_id != click_state_id => {
                             sync_live_menu(&me, s, false);
@@ -2296,7 +2289,7 @@ fn play_c2s_window_click(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacket
                 });
                 let anvil_before = if slot == 2 {
                     live_menu_connection(&me).and_then(|conn| {
-                        let session = conn.active.lock().unwrap_or_else(|e| e.into_inner());
+                        let session = conn.active.lock_unpoison();
                         match session.as_ref() {
                             Some(s) if s.id == wid => match &s.menu {
                                 LiveMenu::Anvil(menu) if menu.left.1 > 0 => {
@@ -2313,7 +2306,7 @@ fn play_c2s_window_click(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacket
                 with_save_guard(|| live_menu_click(&me, wid, slot, btn as i8, mode));
                 if let Some((before_left, before_right)) = anvil_before {
                     let consumed = live_menu_connection(&me).is_some_and(|conn| {
-                        let session = conn.active.lock().unwrap_or_else(|e| e.into_inner());
+                        let session = conn.active.lock_unpoison();
                         match session.as_ref() {
                             Some(s) if s.id == wid => match &s.menu {
                                 LiveMenu::Anvil(menu) => {
@@ -2325,8 +2318,8 @@ fn play_c2s_window_click(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacket
                         }
                     });
                     if consumed {
-                        let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
-                        let (px, py, pz, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                        let dim = *me.dim.lock_unpoison();
+                        let (px, py, pz, ..) = *me.pos.lock_unpoison();
                         play_world_sound(
                             dim,
                             "block.anvil.use",
@@ -2344,19 +2337,17 @@ fn play_c2s_window_click(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacket
         }
         let active = if me
             .open_chest
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .is_some()
         {
             1
         } else if me
             .open_furnace
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .is_some()
         {
             2
-        } else if *me.open_table.lock().unwrap_or_else(|e| e.into_inner()) {
+        } else if *me.open_table.lock_unpoison() {
             3
         } else {
             0
@@ -2374,19 +2365,18 @@ fn play_c2s_window_click(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacket
         if container_state_stale(&me, wid, click_state_id) {
             resend_container_content(&me, wid);
         }
-        let creative = *me.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1;
+        let creative = *me.gm.lock_unpoison() == 1;
         if wid == 0 && (5..=8).contains(&slot) && matches!(mode, 0 | 1 | 4) {
             let stack = me
                 .inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&slot)
                 .cloned();
             if armor_removal_blocked(slot, stack.as_ref(), creative) {
                 if let Some(blocked) = stack.as_ref() {
                     resync_slot(&me, 0, slot, blocked);
                 }
-                let cursor = me.cursor.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let cursor = me.cursor.lock_unpoison().clone();
                 resync_slot(&me, 0, -1, &cursor);
                 return PlayPacketControl::Skip;
             }
@@ -2438,7 +2428,7 @@ fn play_c2s_window_click(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacket
 /// (vanilla `CLONE`) and the clone quick-craft share it.
 fn open_window_slot_stack(me: &Client, slot: i16) -> Option<Stack> {
     let empty = || (0, 0, Vec::new());
-    if let Some((first, second)) = *me.open_chest.lock().unwrap_or_else(|e| e.into_inner()) {
+    if let Some((first, second)) = *me.open_chest.lock_unpoison() {
         let rows = if second.is_some() { 54i16 } else { 27i16 };
         if !(0..rows + 36).contains(&slot) {
             return None;
@@ -2446,8 +2436,7 @@ fn open_window_slot_stack(me: &Client, slot: i16) -> Option<Stack> {
         if slot >= rows {
             return Some(
                 me.inv
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .get(&(slot - rows + 9))
                     .cloned()
                     .unwrap_or_else(empty),
@@ -2465,21 +2454,20 @@ fn open_window_slot_stack(me: &Client, slot: i16) -> Option<Stack> {
                 .unwrap_or_else(empty)
         }));
     }
-    if let Some(fp) = *me.open_furnace.lock().unwrap_or_else(|e| e.into_inner()) {
+    if let Some(fp) = *me.open_furnace.lock_unpoison() {
         if !(0..39).contains(&slot) {
             return None;
         }
         if slot >= 3 {
             return Some(
                 me.inv
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .get(&(slot + 6))
                     .cloned()
                     .unwrap_or_else(empty),
             );
         }
-        let store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        let store = unified_block_entities().lock_unpoison();
         return Some(match store.furnace(fp) {
             Some(furnace) => match slot {
                 0 => furnace.input.clone(),
@@ -2489,19 +2477,18 @@ fn open_window_slot_stack(me: &Client, slot: i16) -> Option<Stack> {
             None => empty(),
         });
     }
-    if *me.open_table.lock().unwrap_or_else(|e| e.into_inner()) {
+    if *me.open_table.lock_unpoison() {
         if !(0..=45).contains(&slot) {
             return None;
         }
         if slot == 0 {
-            let grid = me.craft9.lock().unwrap_or_else(|e| e.into_inner());
+            let grid = me.craft9.lock_unpoison();
             return Some(craft3_result(&grid).unwrap_or_else(empty));
         }
         if slot <= 9 {
             return Some(
                 me.craft9
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .get(&slot)
                     .cloned()
                     .unwrap_or_else(empty),
@@ -2509,8 +2496,7 @@ fn open_window_slot_stack(me: &Client, slot: i16) -> Option<Stack> {
         }
         return Some(
             me.inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&(slot - 1))
                 .cloned()
                 .unwrap_or_else(empty),
@@ -2521,14 +2507,13 @@ fn open_window_slot_stack(me: &Client, slot: i16) -> Option<Stack> {
         return None;
     }
     if slot == 0 {
-        let grid = me.craft.lock().unwrap_or_else(|e| e.into_inner());
+        let grid = me.craft.lock_unpoison();
         return Some(craft_result(&grid).unwrap_or_else(empty));
     }
     if slot <= 4 {
         return Some(
             me.craft
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&slot)
                 .cloned()
                 .unwrap_or_else(empty),
@@ -2536,8 +2521,7 @@ fn open_window_slot_stack(me: &Client, slot: i16) -> Option<Stack> {
     }
     Some(
         me.inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(&slot)
             .cloned()
             .unwrap_or_else(empty),
@@ -2568,7 +2552,7 @@ fn play_c2s_window_click_mode3(
     creative: bool,
     slot: i16,
 ) -> PlayPacketControl {
-    let carried_empty = me.cursor.lock().unwrap_or_else(|e| e.into_inner()).1 == 0;
+    let carried_empty = me.cursor.lock_unpoison().1 == 0;
     let source = if creative && carried_empty && slot >= 0 {
         open_window_slot_stack(me, slot).filter(|st| st.1 > 0)
     } else {
@@ -2577,7 +2561,7 @@ fn play_c2s_window_click_mode3(
     if let Some(stack) = source {
         // `copyWithCount(stack.getMaxStackSize())`, not the slot's own count.
         let count = item_stack_max(stack.0, &stack.2).clamp(1, 99) as u8;
-        *me.cursor.lock().unwrap_or_else(|e| e.into_inner()) = (stack.0, count, stack.2);
+        *me.cursor.lock_unpoison() = (stack.0, count, stack.2);
     } else if !creative {
         // A vanilla client only sends `CLONE` while `hasInfiniteMaterials()`
         // (`fot`'s pick-item gate), so a survival `CLONE` is a broken or
@@ -2615,12 +2599,12 @@ fn play_c2s_window_click_mode5_clone(
     if !creative {
         // `isValidQuickcraftType(2, player)` is false: the vanilla state
         // machine resets and no slot is ever collected.
-        *me.drag.lock().unwrap_or_else(|e| e.into_inner()) = (-1, Vec::new());
+        *me.drag.lock_unpoison() = (-1, Vec::new());
         return PlayPacketControl::Handled;
     }
-    let carried = me.cursor.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let carried = me.cursor.lock_unpoison().clone();
     let slot_valid = (button & 3) != 1 || open_window_slot_stack(me, slot).is_some();
-    let mut drag = me.drag.lock().unwrap_or_else(|e| e.into_inner());
+    let mut drag = me.drag.lock_unpoison();
     let mut painted = None;
     match button & 3 {
         // QUICKCRAFT_HEADER_START
@@ -2666,7 +2650,7 @@ fn clone_drag_end(me: &Client, wid: u8, painted: &[i16], carried: &Stack) {
     }
     // `ShulkerBoxSlot.mayPlace`: a shulker box container refuses shulker box
     // block items, so those cells never take the clone.
-    let shulker_rows = (*me.open_chest.lock().unwrap_or_else(|e| e.into_inner()))
+    let shulker_rows = (*me.open_chest.lock_unpoison())
         .and_then(open_shulker_window_rows);
     let place = item_stack_max(carried.0, &carried.2).clamp(1, 99) as u8;
     let mut remaining = i64::from(carried.1);
@@ -2708,7 +2692,7 @@ fn clone_drag_end(me: &Client, wid: u8, painted: &[i16], carried: &Stack) {
         (0, 0, Vec::new())
     };
     let changed = {
-        let mut current = me.cursor.lock().unwrap_or_else(|e| e.into_inner());
+        let mut current = me.cursor.lock_unpoison();
         let changed = *current != cursor;
         *current = cursor.clone();
         changed
@@ -2749,7 +2733,7 @@ mod shulker_nesting_click_tests {
         let (x, y, z) = (31_320, 70, 31_320);
         set_block_dim(dim, x, y, z, reg.state_of("minecraft:shulker_box", None));
         let key = ContainerKey::Block((dim, x, y, z));
-        *me.open_chest.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, None));
+        *me.open_chest.lock_unpoison() = Some((key, None));
         let shulker = (
             name_to_item("shulker_box").expect("shulker box item"),
             1,
@@ -2761,10 +2745,10 @@ mod shulker_nesting_click_tests {
         };
 
         // Slot put: the cursor carries the shulker box into an empty container slot.
-        *me.cursor.lock().unwrap_or_else(|e| e.into_inner()) = shulker.clone();
+        *me.cursor.lock_unpoison() = shulker.clone();
         assert_eq!(play_c2s_window_click_mode0(&me, 0, 0, &[]), PlayPacketControl::Skip);
         assert_eq!(
-            me.cursor.lock().unwrap_or_else(|e| e.into_inner()).0,
+            me.cursor.lock_unpoison().0,
             shulker.0,
             "a refused slot put leaves the carried stack on the cursor"
         );
@@ -2772,14 +2756,12 @@ mod shulker_nesting_click_tests {
 
         // Hotbar swap: hotbar slot 0 (inventory key 36) holds the shulker box.
         me.inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(36, shulker.clone());
         play_c2s_window_click_mode2(&me, 0, 0);
         assert!(
             me.inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&36)
                 .is_some_and(|st| st.0 == shulker.0),
             "a refused hotbar swap keeps the shulker box in the hotbar"
@@ -2788,14 +2770,12 @@ mod shulker_nesting_click_tests {
 
         // Shift-click from the inventory half: window slot 27 is inventory key 9.
         me.inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(9, shulker.clone());
         play_c2s_window_click_mode14(&me, 27, 0, 1);
         assert!(
             me.inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&9)
                 .is_some_and(|st| st.0 == shulker.0),
             "a refused shift-click keeps the shulker box in the inventory"
@@ -2804,7 +2784,7 @@ mod shulker_nesting_click_tests {
 
         // Control: the same click with a plain item is accepted, so the guard rejects
         // the nesting rather than the window.
-        *me.cursor.lock().unwrap_or_else(|e| e.into_inner()) = stone.clone();
+        *me.cursor.lock_unpoison() = stone.clone();
         play_c2s_window_click_mode0(&me, 0, 0, &[]);
         assert_eq!(
             stored(0),
@@ -2813,8 +2793,7 @@ mod shulker_nesting_click_tests {
         );
 
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove_container_items((dim, x, y, z));
         set_block_dim(dim, x, y, z, 0);
     }
@@ -2826,7 +2805,7 @@ mod clone_click_tests {
 
     fn pair(creative: bool) -> Arc<Client> {
         let (me, _peer) = crate::effect_tests::client_pair();
-        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = if creative { 1 } else { 0 };
+        *me.gm.lock_unpoison() = if creative { 1 } else { 0 };
         Arc::new(me)
     }
 
@@ -2836,19 +2815,17 @@ mod clone_click_tests {
 
     fn cursor(me: &Client) -> Stack {
         me.cursor
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .clone()
     }
 
     fn set_cursor(me: &Client, stack: Stack) {
-        *me.cursor.lock().unwrap_or_else(|e| e.into_inner()) = stack;
+        *me.cursor.lock_unpoison() = stack;
     }
 
     fn stored(me: &Client, slot: i16) -> Stack {
         me.inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(&slot)
             .cloned()
             .unwrap_or((0, 0, Vec::new()))
@@ -2856,8 +2833,7 @@ mod clone_click_tests {
 
     fn put(me: &Client, slot: i16, stack: Stack) {
         me.inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(slot, stack);
     }
 
@@ -2963,7 +2939,7 @@ mod clone_click_tests {
             );
         }
         assert_eq!(
-            *me.drag.lock().unwrap_or_else(|e| e.into_inner()),
+            *me.drag.lock_unpoison(),
             (8, vec![36, 37]),
             "CONTINUE collects each painted slot once"
         );
@@ -2972,7 +2948,7 @@ mod clone_click_tests {
         assert_eq!(stored(&me, 37), stone(64), "empty slot filled");
         assert_eq!(cursor(&me), (0, 0, Vec::new()), "the drag spends the carried stack");
         assert_eq!(
-            *me.drag.lock().unwrap_or_else(|e| e.into_inner()),
+            *me.drag.lock_unpoison(),
             (-1, Vec::new()),
             "END resets the quick-craft state"
         );
@@ -3015,12 +2991,12 @@ mod clone_click_tests {
         let me = pair(true);
         play_c2s_window_click_mode5_clone(&me, 0, true, -999, 8);
         assert_eq!(
-            *me.drag.lock().unwrap_or_else(|e| e.into_inner()),
+            *me.drag.lock_unpoison(),
             (-1, Vec::new())
         );
         play_c2s_window_click_mode5_clone(&me, 0, true, 36, 9);
         assert_eq!(
-            *me.drag.lock().unwrap_or_else(|e| e.into_inner()),
+            *me.drag.lock_unpoison(),
             (-1, Vec::new())
         );
     }
@@ -3045,10 +3021,10 @@ mod ac_hotbar_inventory_tests {
         let (me, _peer) = crate::effect_tests::client_pair();
         let me = Arc::new(me);
         let now = Instant::now();
-        *me.held.lock().unwrap_or_else(|e| e.into_inner()) = 0;
-        *me.blocking.lock().unwrap_or_else(|e| e.into_inner()) = true;
-        *me.eat_start.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
-        *me.bow_draw.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
+        *me.held.lock_unpoison() = 0;
+        *me.blocking.lock_unpoison() = true;
+        *me.eat_start.lock_unpoison() = Some(now);
+        *me.bow_draw.lock_unpoison() = Some(now);
         note_item_use_start(&me);
         start_active_item_use(&me, 0);
 
@@ -3073,25 +3049,25 @@ mod ac_hotbar_inventory_tests {
         // Re-selecting the current slot preserves active item use (no vanilla false positive).
         play_c2s_held_item_slot(&mut cx, &0i16.to_be_bytes());
         assert_eq!(*cx.held_slot, 0);
-        assert!(*me.blocking.lock().unwrap_or_else(|e| e.into_inner()));
-        assert!(me.eat_start.lock().unwrap_or_else(|e| e.into_inner()).is_some());
-        assert!(me.bow_draw.lock().unwrap_or_else(|e| e.into_inner()).is_some());
+        assert!(*me.blocking.lock_unpoison());
+        assert!(me.eat_start.lock_unpoison().is_some());
+        assert!(me.bow_draw.lock_unpoison().is_some());
 
         // Out-of-range hotbar indices are dropped fail-closed, never clamped.
         for bad in [-1i16, 9, i16::MIN, i16::MAX] {
             play_c2s_held_item_slot(&mut cx, &bad.to_be_bytes());
             assert_eq!(*cx.held_slot, 0);
-            assert_eq!(*me.held.lock().unwrap_or_else(|e| e.into_inner()), 0);
-            assert!(*me.blocking.lock().unwrap_or_else(|e| e.into_inner()));
+            assert_eq!(*me.held.lock_unpoison(), 0);
+            assert!(*me.blocking.lock_unpoison());
         }
 
         // Switching to a different valid hotbar slot cancels all active item use.
         play_c2s_held_item_slot(&mut cx, &2i16.to_be_bytes());
         assert_eq!(*cx.held_slot, 2);
-        assert_eq!(*me.held.lock().unwrap_or_else(|e| e.into_inner()), 2);
-        assert!(!*me.blocking.lock().unwrap_or_else(|e| e.into_inner()));
-        assert!(me.eat_start.lock().unwrap_or_else(|e| e.into_inner()).is_none());
-        assert!(me.bow_draw.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+        assert_eq!(*me.held.lock_unpoison(), 2);
+        assert!(!*me.blocking.lock_unpoison());
+        assert!(me.eat_start.lock_unpoison().is_none());
+        assert!(me.bow_draw.lock_unpoison().is_none());
         assert!(!item_use_start_ticks()
             .contains_key(&me.eid));
         assert!(!use_item_hand_store()
@@ -3106,7 +3082,7 @@ mod ac_hotbar_inventory_tests {
         let main_stack: Stack = (1, 16, Vec::new());
         let offhand_stack: Stack = (2, 8, Vec::new());
         {
-            let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inv = me.inv.lock_unpoison();
             inv.insert(36, main_stack.clone());
             inv.insert(OFFHAND_MENU_SLOT, offhand_stack.clone());
         }
@@ -3131,49 +3107,47 @@ mod ac_hotbar_inventory_tests {
         let swap_offhand = click_packet(0, 36, 40, 2);
 
         // Dead player: offhand swap rejected.
-        *me.hp.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
+        *me.hp.lock_unpoison() = 0.0;
         assert_eq!(
             play_c2s_window_click(&mut cx, &swap_offhand),
             PlayPacketControl::Skip
         );
         assert_eq!(
-            me.inv.lock().unwrap_or_else(|e| e.into_inner()).get(&36),
+            me.inv.lock_unpoison().get(&36),
             Some(&main_stack)
         );
         assert_eq!(
             me.inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&OFFHAND_MENU_SLOT),
             Some(&offhand_stack)
         );
 
         // Spectator: offhand swap rejected.
-        *me.hp.lock().unwrap_or_else(|e| e.into_inner()) = 20.0;
-        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 3;
+        *me.hp.lock_unpoison() = 20.0;
+        *me.gm.lock_unpoison() = 3;
         assert_eq!(
             play_c2s_window_click(&mut cx, &swap_offhand),
             PlayPacketControl::Skip
         );
         assert_eq!(
-            me.inv.lock().unwrap_or_else(|e| e.into_inner()).get(&36),
+            me.inv.lock_unpoison().get(&36),
             Some(&main_stack)
         );
 
         // Alive survival player: offhand swap succeeds.
-        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        *me.gm.lock_unpoison() = 0;
         assert_eq!(
             play_c2s_window_click(&mut cx, &swap_offhand),
             PlayPacketControl::Handled
         );
         assert_eq!(
-            me.inv.lock().unwrap_or_else(|e| e.into_inner()).get(&36),
+            me.inv.lock_unpoison().get(&36),
             Some(&offhand_stack)
         );
         assert_eq!(
             me.inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&OFFHAND_MENU_SLOT),
             Some(&main_stack)
         );
@@ -3206,22 +3180,20 @@ mod ac_hotbar_inventory_tests {
         pkt.extend_from_slice(&slot_wire(&(1, 1, Vec::new())));
 
         // Survival cannot set creative slots.
-        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        *me.gm.lock_unpoison() = 0;
         play_c2s_set_creative_slot(&mut cx, &pkt);
         assert!(!me
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .contains_key(&36));
 
         // Dead creative player cannot set creative slots.
-        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 1;
-        *me.hp.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
+        *me.gm.lock_unpoison() = 1;
+        *me.hp.lock_unpoison() = 0.0;
         play_c2s_set_creative_slot(&mut cx, &pkt);
         assert!(!me
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .contains_key(&36));
     }
 
@@ -3230,8 +3202,8 @@ mod ac_hotbar_inventory_tests {
         let _guard = crate::world_guard();
         let (me, _peer) = crate::effect_tests::client_pair();
         let me = Arc::new(me);
-        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 1;
-        *me.cursor.lock().unwrap_or_else(|e| e.into_inner()) = (1, 64, Vec::new());
+        *me.gm.lock_unpoison() = 1;
+        *me.cursor.lock_unpoison() = (1, 64, Vec::new());
 
         play_c2s_window_click_mode5_clone(&me, 0, true, -999, 8);
         for bad in [-5i16, 46, 1000] {
@@ -3239,15 +3211,14 @@ mod ac_hotbar_inventory_tests {
         }
         assert!(
             me.drag
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .1
                 .is_empty(),
             "out-of-range slots must not accumulate in clone drag state"
         );
         play_c2s_window_click_mode5_clone(&me, 0, true, 36, 9);
         assert_eq!(
-            me.drag.lock().unwrap_or_else(|e| e.into_inner()).1,
+            me.drag.lock_unpoison().1,
             vec![36]
         );
     }
@@ -3258,15 +3229,15 @@ mod ac_hotbar_inventory_tests {
 /// observers see the lying-down animation. Actual time travel happens in
 /// `sleep_tick` after 100 slept ticks.
 fn enter_bed(me: &Client, x: i32, y: i32, z: i32) {
-    let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+    let dim = *me.dim.lock_unpoison();
     let had_bed = is_bed_state(block_at_dim(dim, x, y, z));
     if had_bed {
         set_bed_occupied(dim, (x, y, z), true);
     }
-    *me.sleeping.lock().unwrap_or_else(|e| e.into_inner()) = Some(Sleeping {
+    *me.sleeping.lock_unpoison() = Some(Sleeping {
         bed: (x, y, z),
         ticks: 0,
-        last_hurt: *me.last_hurt.lock().unwrap_or_else(|e| e.into_inner()),
+        last_hurt: *me.last_hurt.lock_unpoison(),
         had_bed,
     });
     broadcast_sleep_pose(me, true, (x, y, z));

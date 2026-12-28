@@ -1,3 +1,4 @@
+use megu_core::MutexExt;
 use super::*;
 
 // Reference tick for the cached production path: a slow, uncached transcription
@@ -20,7 +21,7 @@ fn pack_changed() {
 }
 
 fn reference_tick() {
-    let mut fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+    let mut fs = unified_block_entities().lock_unpoison();
     let mut dirty_pos: Vec<(i32, i32, i32)> = Vec::new();
     for (pos, entity) in fs.iter_mut() {
         let BlockEntity::Furnace(entry) = entity else {
@@ -125,13 +126,13 @@ fn reference_tick() {
     if dirty_pos.is_empty() {
         return;
     }
-    let cs: Vec<Arc<Client>> = { clients().lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect() };
+    let cs: Vec<Arc<Client>> = { clients().lock_unpoison().iter().cloned().collect() };
     for c in cs {
-        let fp = *c.open_furnace.lock().unwrap_or_else(|e| e.into_inner());
+        let fp = *c.open_furnace.lock_unpoison();
         if let Some((DimId::Overworld, x, y, z)) = fp {
             let fp = (x, y, z);
             if dirty_pos.contains(&fp) {
-                let inv = c.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let inv = c.inv.lock_unpoison().clone();
                 furnace_push_items(&c, fp, &inv);
             }
         }
@@ -171,11 +172,11 @@ fn run(scenario: usize, tick: fn()) -> Vec<Frame> {
     let gold = name_to_item("gold_ingot").unwrap();
     let coal = name_to_item("coal").unwrap();
     let diamond = name_to_item("diamond").unwrap();
-    json_smelts().lock().unwrap_or_else(|e| e.into_inner()).clear();
-    item_tags().lock().unwrap_or_else(|e| e.into_inner()).remove("test:smelt");
+    json_smelts().lock_unpoison().clear();
+    item_tags().lock_unpoison().remove("test:smelt");
     test_region_warm_insert((0, 0));
     {
-        let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        let mut store = unified_block_entities().lock_unpoison();
         store.retain(|_, e| !matches!(e, BlockEntity::Furnace(_)));
         store.insert_furnace(pos, new_furnace());
     }
@@ -186,7 +187,7 @@ fn run(scenario: usize, tick: fn()) -> Vec<Frame> {
         // is released; at most one pack change fires per iteration.
         let mut pack_dirty = false;
         {
-            let mut fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let mut fs = unified_block_entities().lock_unpoison();
             let f = fs.furnace_mut(pos).unwrap();
             if time == server_ticks(50) as usize {
                 f.input = (if scenario == 2 { diamond } else { iron }, 3, Vec::new());
@@ -210,14 +211,13 @@ fn run(scenario: usize, tick: fn()) -> Vec<Frame> {
                 if time == server_ticks(100) as usize {
                     // Cached builtin miss must not conceal a newly added datapack recipe.
                     json_smelts()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .lock_unpoison()
                         .push((Ingr::Item(diamond), gold, 2, 1.5));
                     pack_dirty = true;
                 }
                 if time == server_ticks(325) as usize {
-                    json_smelts().lock().unwrap_or_else(|e| e.into_inner()).clear();
-                    json_smelts().lock().unwrap_or_else(|e| e.into_inner()).push((
+                    json_smelts().lock_unpoison().clear();
+                    json_smelts().lock_unpoison().push((
                         Ingr::Tag("test:smelt".into()),
                         gold,
                         2,
@@ -227,13 +227,12 @@ fn run(scenario: usize, tick: fn()) -> Vec<Frame> {
                 }
                 if time == server_ticks(350) as usize {
                     item_tags()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .lock_unpoison()
                         .insert("test:smelt".into(), vec!["diamond".into()]);
                     pack_dirty = true;
                 }
                 if time == server_ticks(425) as usize {
-                    item_tags().lock().unwrap_or_else(|e| e.into_inner()).remove("test:smelt");
+                    item_tags().lock_unpoison().remove("test:smelt");
                     pack_dirty = true;
                 }
                 if time == server_ticks(500) as usize {
@@ -251,7 +250,7 @@ fn run(scenario: usize, tick: fn()) -> Vec<Frame> {
         // full-scan tick this replaces observed every change unconditionally.
         wake_furnace_at(pos.0, pos.1, pos.2, pos.3);
         tick();
-        let fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        let fs = unified_block_entities().lock_unpoison();
         let f = fs.furnace(pos).unwrap();
         trace.push(Frame {
             input: f.input.clone(),
@@ -274,11 +273,10 @@ impl LegacySmeltFixtureGuard {
     fn enter() -> Self {
         let saved_cooking = std::mem::take(
             &mut datapack_registry()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .cooking,
         );
-        let saved_packs = std::mem::take(&mut *packs().lock().unwrap_or_else(|e| e.into_inner()));
+        let saved_packs = std::mem::take(&mut *packs().lock_unpoison());
         CONTENT_REVISION.fetch_add(1, Ordering::Relaxed);
         Self {
             saved_cooking,
@@ -290,10 +288,9 @@ impl LegacySmeltFixtureGuard {
 impl std::ops::Drop for LegacySmeltFixtureGuard {
     fn drop(&mut self) {
         datapack_registry()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .cooking = std::mem::take(&mut self.saved_cooking);
-        *packs().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.saved_packs);
+        *packs().lock_unpoison() = std::mem::take(&mut self.saved_packs);
         CONTENT_REVISION.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -341,11 +338,10 @@ fn cached_tick_matches_v237_with_input_output_recipe_and_tag_changes() {
         }
     }
     unified_block_entities()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .retain(|_, e| !matches!(e, BlockEntity::Furnace(_)));
-    json_smelts().lock().unwrap_or_else(|e| e.into_inner()).clear();
-    item_tags().lock().unwrap_or_else(|e| e.into_inner()).remove("test:smelt");
+    json_smelts().lock_unpoison().clear();
+    item_tags().lock_unpoison().remove("test:smelt");
     test_region_warm_remove(&(0, 0));
 }
 
@@ -376,7 +372,7 @@ fn nether_furnace_ticks_and_keeps_its_dimension_key() {
     let coal = name_to_item("coal").unwrap();
     test_region_warm_insert((0, 0));
     {
-        let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        let mut store = unified_block_entities().lock_unpoison();
         store.retain(|_, e| !matches!(e, BlockEntity::Furnace(_)));
         let mut furnace = new_furnace();
         furnace.input = (input, 1, Vec::new());
@@ -387,19 +383,17 @@ fn nether_furnace_ticks_and_keeps_its_dimension_key() {
 
     furnace_tick();
 
-    let guard = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+    let guard = unified_block_entities().lock_unpoison();
     let furnace = guard.furnace(pos).unwrap();
     assert_eq!(furnace.progress, 1);
     assert_eq!(furnace.output, (0, 0, Vec::new()));
     assert!(guard.furnace(ow_block((0, 70, 0))).is_none());
     drop(guard);
     unified_block_entities()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .retain(|_, e| !matches!(e, BlockEntity::Furnace(_)));
     furnace_due_queue()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .clear();
     super::test_region_warm_remove(&(0, 0));
 }
@@ -418,7 +412,7 @@ fn a_content_reload_invalidates_cached_smelting() {
     let _legacy_guard = LegacySmeltFixtureGuard::enter();
     // `Ingr` is not Clone, so the pack recipe is appended and then truncated off
     // rather than saved and restored.
-    let len_before = json_smelts().lock().unwrap_or_else(|e| e.into_inner()).len();
+    let len_before = json_smelts().lock_unpoison().len();
     let item = name_to_item("oak_log").expect("oak_log must exist");
     let mut cache: CachedLookup<(i64, u64), Option<(i64, u8)>> = CachedLookup::default();
 
@@ -432,8 +426,7 @@ fn a_content_reload_invalidates_cached_smelting() {
 
     // A pack now overrides the recipe, but nothing has announced a reload yet.
     json_smelts()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .push((Ingr::Item(item), 42, 3, 0.5));
     assert_eq!(
         cache.get_or_compute((item, rev), || smelt_out(item)),
@@ -449,7 +442,7 @@ fn a_content_reload_invalidates_cached_smelting() {
         "a new revision must re-resolve the recipe"
     );
 
-    json_smelts().lock().unwrap_or_else(|e| e.into_inner()).truncate(len_before);
+    json_smelts().lock_unpoison().truncate(len_before);
     CONTENT_REVISION.fetch_add(1, Ordering::Relaxed);
 }
 
@@ -468,12 +461,11 @@ fn cached_smelting_beats_rescanning_datapack_recipes() {
     let _guard = world_guard();
 
     let _legacy_guard = LegacySmeltFixtureGuard::enter();
-    let len_before = json_smelts().lock().unwrap_or_else(|e| e.into_inner()).len();
+    let len_before = json_smelts().lock_unpoison().len();
     // Recipes that match nothing under test, so every scan runs to the end.
     for i in 0..40i64 {
         json_smelts()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push((Ingr::Item(900_000 + i), 42, 1, 0.0));
     }
     let names = ["oak_log", "raw_iron", "sand", "cobblestone", "raw_gold"];
@@ -505,7 +497,7 @@ fn cached_smelting_beats_rescanning_datapack_recipes() {
     }
     let cached = t1.elapsed();
 
-    json_smelts().lock().unwrap_or_else(|e| e.into_inner()).truncate(len_before);
+    json_smelts().lock_unpoison().truncate(len_before);
     CONTENT_REVISION.fetch_add(1, Ordering::Relaxed);
     assert_eq!(
         uncached_sum, cached_sum,

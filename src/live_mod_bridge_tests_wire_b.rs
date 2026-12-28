@@ -202,7 +202,7 @@ version="3.0.0"
         let mut suite = LiveModSuite::new();
         suite.scan_mods_dir(&dir);
         suite.active = true;
-        *live_mod_suite().lock().unwrap_or_else(|e| e.into_inner()) = suite;
+        *live_mod_suite().lock_unpoison() = suite;
         live_mod_refresh_hook_gate();
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -224,7 +224,7 @@ version="3.0.0"
             None,
             None
         ));
-        assert_eq!(*client.hp.lock().unwrap_or_else(|e| e.into_inner()), 10.0);
+        assert_eq!(*client.hp.lock_unpoison(), 10.0);
     }
 
     #[test]
@@ -235,7 +235,7 @@ version="3.0.0"
         // Rewriting handler + EntityDamagePre binding armed.
         lmb_arm_damage_dispatch(&lmb_damage_dispatch_jar(&lmb_halve_damage_class()));
         {
-            let suite = live_mod_suite().lock().unwrap_or_else(|e| e.into_inner());
+            let suite = live_mod_suite().lock_unpoison();
             assert_eq!(suite.lifted_hooks.len(), 1);
             assert_eq!(suite.damage_hooks.len(), 1);
         }
@@ -246,7 +246,7 @@ version="3.0.0"
         assert_eq!(live_mod_entity_damage_pre(14.0), Some(7.0));
         assert_eq!(live_mod_entity_damage_pre(6.0), Some(6.0));
         {
-            let suite = live_mod_suite().lock().unwrap_or_else(|e| e.into_inner());
+            let suite = live_mod_suite().lock_unpoison();
             assert_eq!(
                 suite.hook_fires.get(&StandardEventHook::EntityDamagePre),
                 Some(&2)
@@ -263,9 +263,9 @@ version="3.0.0"
             None,
             None
         ));
-        assert_eq!(*client.hp.lock().unwrap_or_else(|e| e.into_inner()), 13.0);
+        assert_eq!(*client.hp.lock_unpoison(), 13.0);
         {
-            let suite = live_mod_suite().lock().unwrap_or_else(|e| e.into_inner());
+            let suite = live_mod_suite().lock_unpoison();
             assert_eq!(
                 suite.hook_fires.get(&StandardEventHook::EntityDamagePre),
                 Some(&3)
@@ -285,7 +285,7 @@ version="3.0.0"
             None,
             None
         ));
-        assert_eq!(*client.hp.lock().unwrap_or_else(|e| e.into_inner()), 20.0);
+        assert_eq!(*client.hp.lock_unpoison(), 20.0);
 
         fresh_suite();
     }
@@ -300,8 +300,7 @@ version="3.0.0"
 
         let (client, mut peer) = lmb_client("vanilla_magic_probe", 977_305);
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(Arc::clone(&client));
         live_mod_tick();
         let no_initial_frame = lmb_silent(&mut peer);
@@ -315,8 +314,7 @@ version="3.0.0"
         live_mod_tick();
         let frame = lmb_read_frame(&mut peer, &mut Vec::new());
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|player| player.eid != client.eid);
         reset_magic();
 
@@ -337,7 +335,7 @@ version="3.0.0"
         // Zero hooks: the real tick path dispatches nothing.
         live_mod_tick();
         {
-            let suite = live_mod_suite().lock().unwrap_or_else(|e| e.into_inner());
+            let suite = live_mod_suite().lock_unpoison();
             assert!(suite.hook_fires.is_empty());
         }
 
@@ -356,13 +354,13 @@ version="3.0.0"
         let mut suite = LiveModSuite::new();
         suite.scan_mods_dir(&dir);
         suite.active = true;
-        *live_mod_suite().lock().unwrap_or_else(|e| e.into_inner()) = suite;
+        *live_mod_suite().lock_unpoison() = suite;
         live_mod_refresh_hook_gate();
         let _ = std::fs::remove_dir_all(dir);
 
         live_mod_tick();
         {
-            let suite = live_mod_suite().lock().unwrap_or_else(|e| e.into_inner());
+            let suite = live_mod_suite().lock_unpoison();
             assert_eq!(
                 suite.hook_fires.get(&StandardEventHook::ServerTickPre),
                 Some(&1),
@@ -402,7 +400,7 @@ version="3.0.0"
         suite.scan_mods_dir(&dir);
         assert!(suite.culinary_stats.cutting_recipes >= 2);
         suite.active = true;
-        *live_mod_suite().lock().unwrap_or_else(|e| e.into_inner()) = suite;
+        *live_mod_suite().lock_unpoison() = suite;
         live_mod_refresh_hook_gate();
 
         let key = (DimId::Overworld, 10, 64, -3);
@@ -411,10 +409,9 @@ version="3.0.0"
         pot.container = Some(("minecraft:bowl".into(), 1));
         live_mod_set_cooking_pot(key.0.raw(), key.1, key.2, key.3, pot.clone(), 100);
         {
-            let suite = live_mod_suite().lock().unwrap_or_else(|e| e.into_inner());
+            let suite = live_mod_suite().lock_unpoison();
             assert!(suite.cooking_pots[&key]
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .pot()
                 .is_sleeping());
             assert!(suite.cooking_deadlines.is_empty());
@@ -432,8 +429,7 @@ version="3.0.0"
         assert_eq!(cut.outputs, [("unknownaddon:carrot_slices".to_string(), 3)]);
         live_mod_remove_cooking_pot(key.0.raw(), key.1, key.2, key.3);
         assert!(live_mod_suite()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .cooking_pots
             .is_empty());
         let _ = std::fs::remove_dir_all(dir);
@@ -491,8 +487,7 @@ version="3.0.0"
         );
         std::fs::write(&file, json).unwrap();
         live_mod_suite()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .arm_mod_sync_json(&file);
         let probe = live_mod_sync_root_hash_probe().expect("armed MSH1 probe");
         assert_eq!(probe.len(), 36);
@@ -517,10 +512,9 @@ version="3.0.0"
 
         let _guard = crate::world_guard();
         crate::wire_mods_tests::fresh_suite();
-        *live_magic_state().lock().unwrap_or_else(|e| e.into_inner()) = LiveMagicState::default();
+        *live_magic_state().lock_unpoison() = LiveMagicState::default();
         *dimension_mod_bridge()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = DimensionModRuntimeBridge::new();
+            .lock_unpoison() = DimensionModRuntimeBridge::new();
 
         // ---- culinary: a real JAR scan feeds the live dispatchers ----
         let dir = lmb_temp_dir("mega-w3");
@@ -545,7 +539,7 @@ version="3.0.0"
         let mut suite = LiveModSuite::new();
         suite.scan_mods_dir(&dir);
         suite.active = true;
-        *live_mod_suite().lock().unwrap_or_else(|e| e.into_inner()) = suite;
+        *live_mod_suite().lock_unpoison() = suite;
         live_mod_refresh_hook_gate();
 
         // Heated pot with carrot + bowl completes the scanned recipe on its deadline.
@@ -570,8 +564,7 @@ version="3.0.0"
         // ---- SSN1 season sync on a real socket, deduplicated per player ----
         let (season_player, mut season_peer) = lmb_client("mega_w3_season", 977_300);
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(Arc::clone(&season_player));
         assert!(live_mod_emit_season_sync(977_300, 0, 0.8));
         let mut stash = Vec::new();
@@ -583,8 +576,7 @@ version="3.0.0"
         assert!(!live_mod_emit_season_sync(977_300, 0, 0.8));
         assert!(lmb_silent(&mut season_peer));
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|c| c.eid != 977_300);
 
         // ---- right-click harvest: seed deducted from the loot, crop replanted ----
@@ -676,8 +668,7 @@ version="3.0.0"
         // ---- dimension portal: transition -> intent -> anti-cheat grace ----
         {
             let mut b = dimension_mod_bridge()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             b.register_portal_rule(dim_mod::PortalRule::new(
                 "megaw3:nether_portal",
                 dim_mod::PortalTrigger::VerticalFrame {
@@ -708,8 +699,7 @@ version="3.0.0"
         let source_pos = [4000.5, 70.0, -2000.5];
         let intent = {
             let b = dimension_mod_bridge()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             b.try_mod_portal_teleport(
                 traveller.eid,
                 DimId::Overworld,
@@ -743,9 +733,8 @@ version="3.0.0"
 
         // Leave every global clean for the next test.
         *dimension_mod_bridge()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = DimensionModRuntimeBridge::new();
-        *live_magic_state().lock().unwrap_or_else(|e| e.into_inner()) = LiveMagicState::default();
+            .lock_unpoison() = DimensionModRuntimeBridge::new();
+        *live_magic_state().lock_unpoison() = LiveMagicState::default();
         fresh_suite();
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -843,7 +832,7 @@ version="3.0.0"
         // invalidation path — drive it rather than poking fields.
         let dir = lmb_temp_dir("mrs1-rescan");
         {
-            let mut suite = live_mod_suite().lock().unwrap_or_else(|e| e.into_inner());
+            let mut suite = live_mod_suite().lock_unpoison();
             suite.scan_mods_dir(&dir);
         }
         let third = live_mod_registry_sync_frame().expect("post-rescan join must emit MRS1");
@@ -895,7 +884,7 @@ version="3.0.0"
             suite.registry_plan.is_some(),
             "adapted JAR must produce an MRS1 registry plan"
         );
-        *live_mod_suite().lock().unwrap_or_else(|e| e.into_inner()) = suite;
+        *live_mod_suite().lock_unpoison() = suite;
         live_mod_refresh_hook_gate();
 
         let frame = live_mod_registry_sync_frame().expect("generic mods must emit MRS1");
@@ -956,7 +945,7 @@ version="3.0.0"
         let mut suite = LiveModSuite::new();
         suite.scan_mods_dir(&dir);
         let plan = suite.registry_plan.clone().expect("JAR-loaded plan");
-        *live_mod_suite().lock().unwrap_or_else(|e| e.into_inner()) = suite;
+        *live_mod_suite().lock_unpoison() = suite;
         live_mod_refresh_hook_gate();
 
         // (a) The adapter registry the same JAR builds.
@@ -1055,7 +1044,7 @@ version="3.0.0"
         let mut suite = LiveModSuite::new();
         suite.scan_mods_dir(&dir);
         let plan = suite.registry_plan.clone().expect("JAR-loaded plan");
-        *live_mod_suite().lock().unwrap_or_else(|e| e.into_inner()) = suite;
+        *live_mod_suite().lock_unpoison() = suite;
         live_mod_refresh_hook_gate();
 
         let registry = live_create_block_registry().expect("published JAR-first table");
@@ -1162,7 +1151,7 @@ version="3.0.0"
         std::fs::write(dir.join("testmod.jar"), &jar).unwrap();
         let mut suite = LiveModSuite::new();
         suite.scan_mods_dir(&dir);
-        *live_mod_suite().lock().unwrap_or_else(|e| e.into_inner()) = suite;
+        *live_mod_suite().lock_unpoison() = suite;
         live_mod_refresh_hook_gate();
 
         // Partial-property selectors overlay the default state, exactly
@@ -1213,8 +1202,7 @@ version="3.0.0"
         fresh_suite();
         LIVE_CREATE_TEST_GATE.store(1, Ordering::Relaxed);
         *live_create_state()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
+            .lock_unpoison() = None;
 
         // A minimal plan with one custom block — no real JAR needed.
         let mut suite = LiveModSuite::new();
@@ -1239,7 +1227,7 @@ version="3.0.0"
             content: RegistryContentIndex::default(),
             bytecode_facts: BTreeMap::new(),
         });
-        *live_mod_suite().lock().unwrap_or_else(|e| e.into_inner()) = suite;
+        *live_mod_suite().lock_unpoison() = suite;
         live_mod_refresh_hook_gate();
 
         // A tracked cell holding the plan state serializes under the
@@ -1275,8 +1263,7 @@ version="3.0.0"
 
         fresh_suite();
         *live_create_state()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
+            .lock_unpoison() = None;
         LIVE_CREATE_TEST_GATE.store(0, Ordering::Relaxed);
     }
 
@@ -1330,7 +1317,7 @@ version="3.0.0"
         .unwrap();
         let mut suite = LiveModSuite::new();
         suite.scan_mods_dir(&dir);
-        *live_mod_suite().lock().unwrap_or_else(|e| e.into_inner()) = suite;
+        *live_mod_suite().lock_unpoison() = suite;
         live_mod_refresh_hook_gate();
 
         // `c:`, `forge:` and `neoforge:` spellings hit the same canonical
@@ -1376,7 +1363,7 @@ version="3.0.0"
         // The culinary flat `TagIndex` picked up the flattened export on
         // both spellings — `#` chains pre-expanded.
         {
-            let suite = live_mod_suite().lock().unwrap_or_else(|e| e.into_inner());
+            let suite = live_mod_suite().lock_unpoison();
             assert!(mod_adapter_core::culinary_adapter::tag_contains(
                 &suite.culinary.tags,
                 "c:ingots/iron",
@@ -1402,8 +1389,7 @@ version="3.0.0"
         fresh_suite();
         LIVE_CREATE_TEST_GATE.store(1, Ordering::Relaxed);
         *live_create_state()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
+            .lock_unpoison() = None;
         live_cap_reset();
 
         let reg = live_create_block_registry().expect("armed registry");
@@ -1477,8 +1463,7 @@ version="3.0.0"
         fresh_suite();
         LIVE_CREATE_TEST_GATE.store(1, Ordering::Relaxed);
         *live_create_state()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
+            .lock_unpoison() = None;
         live_cap_reset();
 
         let dir = lmb_temp_dir("xmod1-pot");
@@ -1490,7 +1475,7 @@ version="3.0.0"
         let mut suite = LiveModSuite::new();
         suite.scan_mods_dir(&dir);
         suite.active = true;
-        *live_mod_suite().lock().unwrap_or_else(|e| e.into_inner()) = suite;
+        *live_mod_suite().lock_unpoison() = suite;
         live_mod_refresh_hook_gate();
 
         let reg = live_create_block_registry().expect("armed registry");
@@ -1522,11 +1507,11 @@ version="3.0.0"
         );
         live_cap_bus_step();
         let adapter = {
-            let suite = live_mod_suite().lock().unwrap_or_else(|e| e.into_inner());
+            let suite = live_mod_suite().lock_unpoison();
             suite.cooking_pots[&(DimId::Overworld, px, py, pz)].clone()
         };
         {
-            let guard = adapter.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = adapter.lock_unpoison();
             assert!(guard.pot().inputs.iter().any(|s| {
                 s.as_ref()
                     .is_some_and(|(id, c)| id == "minecraft:carrot" && *c == 1)
@@ -1571,8 +1556,7 @@ version="3.0.0"
         fresh_suite();
         LIVE_CREATE_TEST_GATE.store(1, Ordering::Relaxed);
         *live_create_state()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
+            .lock_unpoison() = None;
         live_cap_reset();
         let reg = live_create_block_registry().expect("armed registry");
         let chute_st = reg.default_state("create:chute").expect("create:chute");
@@ -1588,8 +1572,7 @@ version="3.0.0"
         );
         {
             let guard = live_create_state()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             let rt = guard.as_ref().expect("runtime armed");
             let held = rt
                 .held
@@ -1717,8 +1700,7 @@ version="3.0.0"
         // restoring whatever was loaded after the test.
         let saved = {
             let mut bridge = mod_offload_bridge()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             std::mem::replace(
                 &mut bridge.profiles,
                 vec![mod_adapter_core::profile::mekanism_class_profile()],
@@ -1756,8 +1738,7 @@ version="3.0.0"
         ));
         live_cap_unregister(dim, x, y, z);
         mod_offload_bridge()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .profiles = saved;
         fresh_suite();
     }

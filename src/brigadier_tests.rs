@@ -1,5 +1,6 @@
 //! Live server `/execute` integration tests (require `crate::run_command_ctx`).
 
+use megu_core::MutexExt;
 fn execute_console(command: &str) -> String {
     let source = crate::CmdCtx {
         me: None,
@@ -24,10 +25,9 @@ fn execute_pipeline_forks_and_carries_each_entity_position_and_rotation() {
         let (mut player, peer) = crate::effect_tests::client_pair();
         player.name = name.into();
         player.eid += index as i32;
-        *player.pos.lock().unwrap_or_else(|e| e.into_inner()) = (x, 80.0, 30.5, yaw, 0.0, true);
+        *player.pos.lock_unpoison() = (x, 80.0, 30.5, yaw, 0.0, true);
         crate::clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(std::sync::Arc::new(player));
         peers.push(peer);
     }
@@ -70,11 +70,11 @@ fn execute_pipeline_forks_and_carries_each_entity_position_and_rotation() {
         "executed 2 command(s)"
     );
     assert_eq!(
-        crate::scoreboard().lock().unwrap_or_else(|e| e.into_inner()).get("Last", "exec"),
+        crate::scoreboard().lock_unpoison().get("Last", "exec"),
         Some(7)
     );
 
-    crate::pearls().lock().unwrap_or_else(|e| e.into_inner()).push(crate::Pearl {
+    crate::pearls().lock_unpoison().push(crate::Pearl {
         eid: 9000,
         owner: 4242,
         x: 0.5,
@@ -127,7 +127,7 @@ fn execute_pipeline_runs_in_selected_dimension_and_evaluates_world_conditions() 
         .flatten()
         .expect("overworld biome at (32, 90, 32)");
     let biome_short = biome_here.strip_prefix("minecraft:").unwrap_or(&biome_here);
-    crate::forceloaded().lock().unwrap_or_else(|e| e.into_inner()).insert((2, 2));
+    crate::forceloaded().lock_unpoison().insert((2, 2));
     assert_eq!(
         execute_console(&format!(
             "/execute positioned 32.5 90 32.5 if loaded ~ ~ ~ if biome ~ ~ ~ {biome_short} run setblock ~ ~ ~ stone"
@@ -138,7 +138,7 @@ fn execute_pipeline_runs_in_selected_dimension_and_evaluates_world_conditions() 
         execute_console("/execute positioned 32.5 0 32.5 positioned over world_surface if block ~ ~-1 ~ stone if blocks 32 90 32 32 90 32 ~ ~-1 ~ all"),
         "Test passed"
     );
-    crate::predicates().lock().unwrap_or_else(|e| e.into_inner()).insert(
+    crate::predicates().lock_unpoison().insert(
         "test:always".into(),
         r#"{"condition":"minecraft:time_check","period":1,"value":0}"#.into(),
     );
@@ -192,7 +192,7 @@ fn execute_pipeline_runs_nested_commands_and_stores_result_and_success_separatel
         "Unknown command: missing_command"
     );
     assert_eq!(
-        crate::scoreboard().lock().unwrap_or_else(|e| e.into_inner()).get("unknown", "exec"),
+        crate::scoreboard().lock_unpoison().get("unknown", "exec"),
         Some(0)
     );
     assert_eq!(
@@ -200,7 +200,7 @@ fn execute_pipeline_runs_nested_commands_and_stores_result_and_success_separatel
         "Test failed"
     );
     assert_eq!(
-        crate::scoreboard().lock().unwrap_or_else(|e| e.into_inner()).get("untouched", "exec"),
+        crate::scoreboard().lock_unpoison().get("untouched", "exec"),
         None
     );
     assert_eq!(
@@ -236,7 +236,7 @@ fn execute_pipeline_summons_and_stores_in_live_entity_and_block_data() {
     crate::set_block(pos.0, pos.1, pos.2, crate::name_to_state("chest").unwrap());
     let item = crate::name_to_item("stone").unwrap();
     let components = vec![(crate::COMP_CUSTOM_DATA, vec![10, 0])];
-    crate::unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).insert_container_items(
+    crate::unified_block_entities().lock_unpoison().insert_container_items(
         crate::ow_block(pos),
         [(0, (item, 1, components.clone()))].into(),
     );
@@ -251,7 +251,7 @@ fn execute_pipeline_summons_and_stores_in_live_entity_and_block_data() {
         "Test passed"
     );
     assert_eq!(
-        crate::unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).container_items(crate::ow_block(pos)).unwrap()[&0],
+        crate::unified_block_entities().lock_unpoison().container_items(crate::ow_block(pos)).unwrap()[&0],
         (item, 8, components)
     );
 }

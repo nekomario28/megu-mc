@@ -11,13 +11,12 @@ fn disconnect_cleanup_with_login(
     // refinement must never fall back to the previous login's stale state.
     let preliminary_inventory = me_cleanup
         .inv
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .clone();
     save_live_player_snapshot(me_cleanup, client_dim_pos(me_cleanup), &preliminary_inventory);
     // EOF ends the live session immediately. Do this before item, menu and
     // persistence work so status/login admission stops counting a dead socket.
-    let mut cls = clients().lock().unwrap_or_else(|e| e.into_inner());
+    let mut cls = clients().lock_unpoison();
     cls.retain(|c| c.eid != me_cleanup.eid);
     let last_client_left = cls.is_empty();
     drop(cls);
@@ -29,21 +28,20 @@ fn disconnect_cleanup_with_login(
     // cannot retain the bounding-box of chunk keys past disconnect.
     me_cleanup
         .chunks
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .clear();
     {
         eprintln!("[spine] {} left (from {})", me_cleanup.name, peer);
         {
             // remove owned projectile/bobber entities
-            let mut fb = bobbers().lock().unwrap_or_else(|e| e.into_inner());
+            let mut fb = bobbers().lock_unpoison();
             let gone_b: Vec<i32> = fb
                 .iter()
                 .filter(|b| b.owner == me_cleanup.eid)
                 .map(|b| b.eid)
                 .collect();
             fb.retain(|b| b.owner != me_cleanup.eid);
-            let mut pq = pearls().lock().unwrap_or_else(|e| e.into_inner());
+            let mut pq = pearls().lock_unpoison();
             let gone_p: Vec<i32> = pq
                 .iter()
                 .filter(|p| p.owner == me_cleanup.eid)
@@ -61,18 +59,18 @@ fn disconnect_cleanup_with_login(
             // are placed back into the inventory (the
             // overflow falls on the ground as item entities)
             let mut back: Vec<Stack> = Vec::new();
-            let cur = std::mem::take(&mut *me_cleanup.cursor.lock().unwrap_or_else(|e| e.into_inner()));
+            let cur = std::mem::take(&mut *me_cleanup.cursor.lock_unpoison());
             if cur.1 > 0 {
                 back.push(cur);
             }
             for g in [&me_cleanup.craft, &me_cleanup.craft9] {
-                for (_, st) in std::mem::take(&mut *g.lock().unwrap_or_else(|e| e.into_inner())) {
+                for (_, st) in std::mem::take(&mut *g.lock_unpoison()) {
                     if st.1 > 0 {
                         back.push(st);
                     }
                 }
             }
-            let mut inv = me_cleanup.inv.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inv = me_cleanup.inv.lock_unpoison();
             let mut to_drop: Vec<Stack> = Vec::new();
             for st in back {
                 // merge into matching stacks first, then first empty slot
@@ -100,8 +98,8 @@ fn disconnect_cleanup_with_login(
                 }
             }
             if !to_drop.is_empty() {
-                let dim = *me_cleanup.dim.lock().unwrap_or_else(|e| e.into_inner());
-                let (px, py, pz, ..) = *me_cleanup.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let dim = *me_cleanup.dim.lock_unpoison();
+                let (px, py, pz, ..) = *me_cleanup.pos.lock_unpoison();
                 for st in to_drop {
                     spawn_drop_in_dim(
                         Drop {
@@ -120,24 +118,22 @@ fn disconnect_cleanup_with_login(
                     );
                 }
             }
-            *me_cleanup.drag.lock().unwrap_or_else(|e| e.into_inner()) = (-1, Vec::new());
+            *me_cleanup.drag.lock_unpoison() = (-1, Vec::new());
             let inventory_snapshot = inv.clone();
             drop(inv);
             inv_store()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .insert(me_cleanup.name.clone(), inventory_snapshot.clone());
             // A logout persists the dimension the player was actually in, so the next
             // login's 0x2b Join Game and first chunk window resume in that world.
             let record = client_dim_pos(me_cleanup);
-            pos_store().lock().unwrap_or_else(|e| e.into_inner()).insert(me_cleanup.name.clone(), record);
+            pos_store().lock_unpoison().insert(me_cleanup.name.clone(), record);
             save_live_player_snapshot(me_cleanup, record, &inventory_snapshot);
             // The working copy now lives in `saved_players`; drop the
             // UUID-keyed ender-chest entry or every unique joiner accretes one
             // forever. Rejoin reinserts it from the save (login path).
             entity_containers()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .remove(&EntityContainerKey::EnderChest(me_cleanup.uuid));
         }
         // The player snapshot is now durable in memory/on disk. Let a fast
@@ -146,17 +142,17 @@ fn disconnect_cleanup_with_login(
         drop(login.take());
         // vanilla `ServerPlayer.disconnect` -> `containerMenu.removed` -> stopOpen:
         // the leaving viewer stops counting before it leaves the client list. The window
-        // is read into a local first: `if let Some(open) = *mutex.lock().unwrap_or_else(|e| e.into_inner())` holds
+        // is read into a local first: `if let Some(open) = *mutex.lock_unpoison()` holds
         // the lock for the whole body, and the body locks it again to clear it.
         if let Some((open, anchor)) = client_open_window_and_anchor(me_cleanup) {
             let audience = client_snapshot();
             let mut before_audience = audience.clone();
             before_audience.push(Arc::clone(me_cleanup));
-            let cdim = *me_cleanup.dim.lock().unwrap_or_else(|e| e.into_inner());
+            let cdim = *me_cleanup.dim.lock_unpoison();
             let halves = client_window_halves_dim(open, anchor, cdim);
             let before = chest_opener_snapshot_dim(&before_audience, &halves);
-            *me_cleanup.open_chest.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            *me_cleanup.chest_sync.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *me_cleanup.open_chest.lock_unpoison() = None;
+            *me_cleanup.chest_sync.lock_unpoison() = None;
             sync_chest_openers_dim(&audience, &before);
         }
         #[cfg(feature = "neoforge-events")]
@@ -166,7 +162,7 @@ fn disconnect_cleanup_with_login(
                 java_compat::S1Event::PlayerLogout(me_cleanup.eid, me_cleanup.name.clone()),
             );
         }
-        *me_cleanup.sleeping.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *me_cleanup.sleeping.lock_unpoison() = None;
         forget_per_eid_state(me_cleanup.eid);
         // `Entity.remove` on the leaving player: they step out of any vehicle
         // and the vehicle's trackers get the updated SetPassengers.
@@ -180,7 +176,7 @@ fn disconnect_cleanup_with_login(
         let p = player_info_remove_pkt(&[me_cleanup.uuid]);
         for viewer in client_snapshot() {
             let _ = send_packet(
-                &mut viewer.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                &mut viewer.sock.lock_unpoison(),
                 0x3d,
                 p.clone(),
             );
@@ -277,10 +273,10 @@ fn parrot_state_view(pet: &PetBehavior) -> ParrotState {
 }
 
 fn consume_one_item(client: &Client, slot: i16) {
-    if *client.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1 {
+    if *client.gm.lock_unpoison() == 1 {
         return;
     }
-    let mut inv = client.inv.lock().unwrap_or_else(|e| e.into_inner());
+    let mut inv = client.inv.lock_unpoison();
     if let Some(stack) = inv.get_mut(&slot) {
         stack.1 -= 1;
         if stack.1 == 0 {
@@ -347,7 +343,7 @@ fn mob_health_metadata(eid: i32, hp: f32) -> Vec<u8> {
 /// to the owner — the same container 0x15 resync the bucket path uses.
 fn consume_held_one(me: &Arc<Client>, slot: i16) {
     {
-        let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inv = me.inv.lock_unpoison();
         if let Some((item, count, comps)) = inv.get(&slot).cloned() {
             if count > 1 {
                 inv.insert(slot, (item, count - 1, comps));
@@ -365,13 +361,13 @@ fn consume_held_one(me: &Arc<Client>, slot: i16) {
 /// still-stacked input keeps the remainder and merges the result through the
 /// normal pickup path (dropping whatever does not fit).
 fn fill_held_result(me: &Client, menu_slot: i16, result: Stack) {
-    if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1 {
+    if *me.gm.lock_unpoison() == 1 {
         player_give_or_drop_dim(me, result);
         return;
     }
     let mut emptied = false;
     {
-        let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inv = me.inv.lock_unpoison();
         if let Some((item, count, comps)) = inv.get(&menu_slot).cloned() {
             if count > 1 {
                 inv.insert(menu_slot, (item, count - 1, comps));
@@ -403,8 +399,7 @@ fn try_fill_water_bottle(me: &Arc<Client>, dim: DimId, pos: BlockPos, held_slot:
     let menu_slot = held_player_menu_slot(held_slot);
     let Some((item, _, _)) = me
         .inv
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&menu_slot)
         .cloned()
     else {
@@ -462,13 +457,12 @@ fn sync_panda_equipment(target: i32, stack: Stack) {
 /// watchers, and the equipment packet an allay's hand needs. Returns `true`
 /// when the click was consumed.
 fn utility_mob_interact(me: &Arc<Client>, target: i32, slot: i16) -> bool {
-    if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) == 3 {
+    if *me.gm.lock_unpoison() == 3 {
         return false;
     }
     let held: Option<Stack> = me
         .inv
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&slot)
         .cloned();
     let held_name = held
@@ -476,8 +470,7 @@ fn utility_mob_interact(me: &Arc<Client>, target: i32, slot: i16) -> bool {
         .and_then(|st| item_to_name(st.0))
         .unwrap_or("air");
     let mob = mobs()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .iter()
         .find(|m| m.eid == target)
         .cloned();
@@ -501,13 +494,13 @@ fn utility_mob_interact(me: &Arc<Client>, target: i32, slot: i16) -> bool {
             drop_spawn_scattered(mob.dim, mx, my + 0.5, mz, item, count, comps, 0, None, None);
         }
         broadcast_entity_sound(target, "minecraft:entity.bogged.shear", SOUND_SOURCE_PLAYERS);
-        if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 {
+        if *me.gm.lock_unpoison() != 1 {
             damage_inv_slot(me, slot);
             inventory_slot_resync(me, slot);
         }
         return true;
     }
-    let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+    let dim = *me.dim.lock_unpoison();
     let Some(outcome) = villager_raid_interact_mob(dim, target, kind, held_name, me.eid) else {
         return false;
     };
@@ -519,7 +512,7 @@ fn utility_mob_interact(me: &Arc<Client>, target: i32, slot: i16) -> bool {
             broadcast_seen_packet(target, 0x58, &meta);
         }
         MobInteractOutcome::SnowGolemSheared => {
-            if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 {
+            if *me.gm.lock_unpoison() != 1 {
                 damage_inv_slot(me, slot);
                 inventory_slot_resync(me, slot);
             }
@@ -545,8 +538,7 @@ fn utility_mob_interact(me: &Arc<Client>, target: i32, slot: i16) -> bool {
         }
         MobInteractOutcome::AllayItemTaken(stack) => {
             me.inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .insert(slot, stack);
             held_slot_resync(me);
             broadcast_entity_sound(target, "minecraft:entity.allay.item_taken", 6);

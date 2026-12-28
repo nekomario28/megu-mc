@@ -129,7 +129,7 @@ fn live_cap_sync_generic_endpoint(dim: DimId, x: i32, y: i32, z: i32, st: u32) {
             live_cap_generic_shape(&block_id)
         }
     });
-    let mut state = live_cap_state().lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = live_cap_state().lock_unpoison();
     match (shape, state.generic_cells.get(&key).copied()) {
         (Some(new), Some(old)) if new == old => {}
         (Some(new), old) => {
@@ -159,8 +159,7 @@ fn live_cap_profile_claims_block(block_id: &str) -> bool {
     #[cfg(feature = "create-offload")]
     {
         let bridge = mod_offload_bridge()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         if bridge.profiles.iter().any(|p| p.declares_capability_block(block_id)) {
             return true;
         }
@@ -192,7 +191,7 @@ fn live_cap_generic_step() {
         return;
     }
     let cells: Vec<((DimId, i32, i32, i32), GenericCapShape)> = {
-        let state = live_cap_state().lock().unwrap_or_else(|e| e.into_inner());
+        let state = live_cap_state().lock_unpoison();
         state
             .generic_cells
             .iter()

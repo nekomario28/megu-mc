@@ -8,7 +8,7 @@ pub fn live_mod_equip_accessory(
     index: usize,
     item: AccessoryItem,
 ) -> Result<(), AccessoryError> {
-    let mut suite = live_mod_suite().lock().unwrap_or_else(|e| e.into_inner());
+    let mut suite = live_mod_suite().lock_unpoison();
     suite
         .accessories
         .entry(player.to_string())
@@ -20,8 +20,7 @@ pub fn live_mod_equip_accessory(
 #[cfg(feature = "mod-suite")]
 pub fn live_mod_accessory_attributes(player: &str) -> BTreeMap<String, AttributeTotals> {
     live_mod_suite()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .accessories
         .get(player)
         .map(AccessoryInventory::aggregate_attribute_modifiers)
@@ -32,8 +31,7 @@ pub fn live_mod_accessory_attributes(player: &str) -> BTreeMap<String, Attribute
 #[cfg(feature = "mod-suite")]
 pub fn live_mod_sync_root_hash_probe() -> Option<[u8; 36]> {
     live_mod_suite()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .mod_sync_root_hash
         .as_ref()
         .map(lmb_sync::encode_root_hash_probe)
@@ -43,7 +41,7 @@ pub fn live_mod_sync_root_hash_probe() -> Option<[u8; 36]> {
 /// or invalid probe requires the full manifest for reconciliation.
 #[cfg(feature = "mod-suite")]
 pub fn live_mod_sync_manifest_for_client_probe(client_probe: Option<&[u8]>) -> Option<Vec<u8>> {
-    let suite = live_mod_suite().lock().unwrap_or_else(|e| e.into_inner());
+    let suite = live_mod_suite().lock_unpoison();
     if let (Some(expected), Some(probe)) = (suite.mod_sync_root_hash, client_probe) {
         if let Ok(actual) = lmb_sync::decode_root_hash_probe(probe) {
             if lmb_sync::digest_eq(&actual, &expected) {
@@ -114,7 +112,7 @@ pub fn live_mod_loader_payload_registrations() -> Vec<neoforge_negotiation::Loca
     let mut channels = BTreeSet::new();
     let suite_has_registry;
     {
-        let suite = live_mod_suite().lock().unwrap_or_else(|e| e.into_inner());
+        let suite = live_mod_suite().lock_unpoison();
         suite_has_registry = suite.registry_plan.is_some();
         if suite.mod_sync_body.is_some() {
             channels.insert(lmb_sync::MOD_SYNC_CHANNEL.to_string());
@@ -136,7 +134,7 @@ pub fn live_mod_loader_payload_registrations() -> Vec<neoforge_negotiation::Loca
         channels.insert(create_adapter::neoforge_wire::CHANNEL_CREATE_KINETIC_SYNC.to_string());
     }
     let magic_has_content = {
-        let magic = live_magic_state().lock().unwrap_or_else(|e| e.into_inner());
+        let magic = live_magic_state().lock_unpoison();
         !magic.registry.is_empty() || !magic.players.is_empty()
     };
     if magic_has_content {

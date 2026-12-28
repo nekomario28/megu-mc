@@ -1,3 +1,4 @@
+use megu_core::MutexExt;
 use super::*;
 
 // Both shapes below are taken from the 1.21.1 jar rather than from this codec's
@@ -85,12 +86,12 @@ fn anvil_persist_entity_slot(
 #[test]
 fn anvil_entity_region_slots_keep_position_and_an_emptied_chunk_is_cleared() {
     let _world = crate::world_guard();
-    let saved_entities = anvil_lock(anvil_entities()).clone();
-    let saved_chunks = anvil_lock(anvil_entity_chunks()).clone();
+    let saved_entities = anvil_entities().lock_unpoison().clone();
+    let saved_chunks = anvil_entity_chunks().lock_unpoison().clone();
     // `apply_anvil_import` replaces the `data/` lanes as well; this fixture
     // imports no `SavedData`, so the store has to be put back by hand.
-    let saved_saved_data = anvil_lock(anvil_saved_data()).clone();
-    let live_mobs = std::mem::take(&mut *mobs().lock().unwrap_or_else(|e| e.into_inner()));
+    let saved_saved_data = anvil_saved_data().lock_unpoison().clone();
+    let live_mobs = std::mem::take(&mut *mobs().lock_unpoison());
     let dir = anvil_persist_dir("entity-position");
     let entity_dir = dir.join("entities");
     std::fs::create_dir_all(&entity_dir).unwrap();
@@ -161,7 +162,7 @@ fn anvil_entity_region_slots_keep_position_and_an_emptied_chunk_is_cleared() {
         report.chunk_errors
     );
     apply_anvil_import(&report);
-    assert_eq!(anvil_lock(anvil_entity_chunks()).len(), 4);
+    assert_eq!(anvil_entity_chunks().lock_unpoison().len(), 4);
     // `Position` is read back out of a slot exactly as `readChunkPos` does.
     assert_eq!(
         anvil_entity_chunk_position(&region.chunks[&(5, 0)].nbt),
@@ -184,7 +185,7 @@ fn anvil_entity_region_slots_keep_position_and_an_emptied_chunk_is_cleared() {
 
     // The chunk (0,0) pig dies: its record leaves the store, so the save has to
     // clear the slot instead of writing the world's dead mob back to disk.
-    anvil_lock(anvil_entities()).remove(&(DimId::Overworld, [1; 16]));
+    anvil_entities().lock_unpoison().remove(&(DimId::Overworld, [1; 16]));
     {
         let _transaction = anvil_save_transaction_lock();
         anvil_write_entity_regions(&dir, ANVIL_DATA_VERSION).expect("entity regions write");
@@ -247,10 +248,10 @@ fn anvil_entity_region_slots_keep_position_and_an_emptied_chunk_is_cleared() {
         "the foreign record's payload survives the merge"
     );
 
-    *anvil_lock(anvil_entities()) = saved_entities;
-    *anvil_lock(anvil_entity_chunks()) = saved_chunks;
-    *anvil_lock(anvil_saved_data()) = saved_saved_data;
-    *mobs().lock().unwrap_or_else(|e| e.into_inner()) = live_mobs;
+    *anvil_entities().lock_unpoison() = saved_entities;
+    *anvil_entity_chunks().lock_unpoison() = saved_chunks;
+    *anvil_saved_data().lock_unpoison() = saved_saved_data;
+    *mobs().lock_unpoison() = live_mobs;
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -266,9 +267,9 @@ fn anvil_entity_region_slots_keep_position_and_an_emptied_chunk_is_cleared() {
 #[test]
 fn anvil_cleared_entity_slot_stamps_a_unix_epoch_second() {
     let _world = crate::world_guard();
-    let saved_entities = anvil_lock(anvil_entities()).clone();
-    let saved_chunks = anvil_lock(anvil_entity_chunks()).clone();
-    let live_mobs = std::mem::take(&mut *mobs().lock().unwrap_or_else(|e| e.into_inner()));
+    let saved_entities = anvil_entities().lock_unpoison().clone();
+    let saved_chunks = anvil_entity_chunks().lock_unpoison().clone();
+    let live_mobs = std::mem::take(&mut *mobs().lock_unpoison());
     let dir = anvil_persist_dir("entity-clear-stamp");
     let entity_dir = dir.join("entities");
     std::fs::create_dir_all(&entity_dir).unwrap();
@@ -295,9 +296,9 @@ fn anvil_cleared_entity_slot_stamps_a_unix_epoch_second() {
     write_region_file(&path, &region).expect("entity region fixture");
     // `ChunkPos` slot packing: `(cx & 31) + (cz & 31) * 32`.
     let slot = usize::try_from((chunk.0 & 31) + (chunk.1 & 31) * 32).expect("slot index");
-    anvil_lock(anvil_entities()).clear();
-    anvil_lock(anvil_entity_chunks()).clear();
-    anvil_lock(anvil_entity_chunks()).insert((DimId::Overworld, chunk.0, chunk.1));
+    anvil_entities().lock_unpoison().clear();
+    anvil_entity_chunks().lock_unpoison().clear();
+    anvil_entity_chunks().lock_unpoison().insert((DimId::Overworld, chunk.0, chunk.1));
 
     // The production clock is the oracle: vanilla region timestamps are a
     // wall-clock seconds counter by format, so the write must land inside the
@@ -331,9 +332,9 @@ fn anvil_cleared_entity_slot_stamps_a_unix_epoch_second() {
         "the stamp is the save's own wall-clock second ({stamp} vs {before}..{after})"
     );
 
-    *anvil_lock(anvil_entities()) = saved_entities;
-    *anvil_lock(anvil_entity_chunks()) = saved_chunks;
-    *mobs().lock().unwrap_or_else(|e| e.into_inner()) = live_mobs;
+    *anvil_entities().lock_unpoison() = saved_entities;
+    *anvil_entity_chunks().lock_unpoison() = saved_chunks;
+    *mobs().lock_unpoison() = live_mobs;
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -352,11 +353,11 @@ fn anvil_cleared_entity_slot_stamps_a_unix_epoch_second() {
 #[test]
 fn anvil_killed_imported_mob_is_not_resurrected_by_the_next_entity_export() {
     let _world = crate::world_guard();
-    let saved_entities = anvil_lock(anvil_entities()).clone();
-    let saved_chunks = anvil_lock(anvil_entity_chunks()).clone();
-    let live_mobs = std::mem::take(&mut *mobs().lock().unwrap_or_else(|e| e.into_inner()));
-    anvil_lock(anvil_entity_tombstones()).clear();
-    anvil_lock(anvil_entity_spawns()).clear();
+    let saved_entities = anvil_entities().lock_unpoison().clone();
+    let saved_chunks = anvil_entity_chunks().lock_unpoison().clone();
+    let live_mobs = std::mem::take(&mut *mobs().lock_unpoison());
+    anvil_entity_tombstones().lock_unpoison().clear();
+    anvil_entity_spawns().lock_unpoison().clear();
     let dir = anvil_persist_dir("entity-tombstone");
     let entity_dir = dir.join("entities");
     std::fs::create_dir_all(&entity_dir).unwrap();
@@ -394,9 +395,9 @@ fn anvil_killed_imported_mob_is_not_resurrected_by_the_next_entity_export() {
     anvil_import_entity_dir(&entity_dir, DimId::Overworld, &mut report).expect("entity import");
     assert_eq!(report.entities.len(), 4, "every entity loaded");
     apply_anvil_import(&report);
-    assert_eq!(anvil_lock(anvil_entities()).len(), 4);
+    assert_eq!(anvil_entities().lock_unpoison().len(), 4);
     assert!(
-        anvil_lock(anvil_entity_spawns()).is_empty(),
+        anvil_entity_spawns().lock_unpoison().is_empty(),
         "an import spawns nothing by itself, so nothing is recorded as spawned yet"
     );
 
@@ -405,8 +406,7 @@ fn anvil_killed_imported_mob_is_not_resurrected_by_the_next_entity_export() {
         .expect("cow is a vanilla entity type")
         .id;
     mobs()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .push(Arc::new(Mob {
             dim: DimId::Overworld,
             eid: 4242,
@@ -441,7 +441,7 @@ fn anvil_killed_imported_mob_is_not_resurrected_by_the_next_entity_export() {
         );
     }
     assert!(
-        anvil_lock(anvil_entity_spawns()).contains(&(DimId::Overworld, [2u8; 16])),
+        anvil_entity_spawns().lock_unpoison().contains(&(DimId::Overworld, [2u8; 16])),
         "a record with a live mob behind it is recorded as spawned"
     );
 
@@ -451,8 +451,7 @@ fn anvil_killed_imported_mob_is_not_resurrected_by_the_next_entity_export() {
     anvil_vanilla_data_test_support::anvil_record_entity_death([1u8; 16]);
     anvil_vanilla_data_test_support::anvil_record_entity_death([4u8; 16]);
     mobs()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .clear();
     {
         let _transaction = anvil_save_transaction_lock();
@@ -491,11 +490,11 @@ fn anvil_killed_imported_mob_is_not_resurrected_by_the_next_entity_export() {
         "the surviving record is the sheep's own verbatim compound"
     );
 
-    anvil_lock(anvil_entity_tombstones()).clear();
-    anvil_lock(anvil_entity_spawns()).clear();
-    *anvil_lock(anvil_entities()) = saved_entities;
-    *anvil_lock(anvil_entity_chunks()) = saved_chunks;
-    *mobs().lock().unwrap_or_else(|e| e.into_inner()) = live_mobs;
+    anvil_entity_tombstones().lock_unpoison().clear();
+    anvil_entity_spawns().lock_unpoison().clear();
+    *anvil_entities().lock_unpoison() = saved_entities;
+    *anvil_entity_chunks().lock_unpoison() = saved_chunks;
+    *mobs().lock_unpoison() = live_mobs;
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -512,10 +511,10 @@ fn anvil_killed_imported_mob_is_not_resurrected_by_the_next_entity_export() {
 #[test]
 fn anvil_scoreboard_dat_round_trips_objectives_scores_slots_and_teams() {
     let _world = crate::world_guard();
-    let saved_board = std::mem::take(&mut *scoreboard().lock().unwrap_or_else(|e| e.into_inner()));
-    let saved_teams = std::mem::take(&mut *teams().lock().unwrap_or_else(|e| e.into_inner()));
-    let saved_visibilities = anvil_lock(team_death_message_visibilities()).clone();
-    anvil_lock(team_death_message_visibilities()).clear();
+    let saved_board = std::mem::take(&mut *scoreboard().lock_unpoison());
+    let saved_teams = std::mem::take(&mut *teams().lock_unpoison());
+    let saved_visibilities = team_death_message_visibilities().lock_unpoison().clone();
+    team_death_message_visibilities().lock_unpoison().clear();
     let dir = anvil_persist_dir("scoreboard");
     let path = anvil_scoreboard_dat_path(&dir).expect("scoreboard.dat path");
     std::fs::create_dir_all(path.parent().expect("data directory")).unwrap();
@@ -564,7 +563,7 @@ fn anvil_scoreboard_dat_round_trips_objectives_scores_slots_and_teams() {
     }
     team_registry.join("red", "alice").unwrap();
     team_registry.join("red", "bob").unwrap();
-    anvil_lock(team_death_message_visibilities()).insert("red".to_owned(), "never".to_owned());
+    team_death_message_visibilities().lock_unpoison().insert("red".to_owned(), "never".to_owned());
 
     write_scoreboard_dat(&path, &board, &team_registry).expect("scoreboard.dat write");
     assert!(path.is_file(), "the write lands under <world>/data/");
@@ -737,7 +736,7 @@ fn anvil_scoreboard_dat_round_trips_objectives_scores_slots_and_teams() {
     // the fixture it came from.
     anvil_apply_scoreboard_dat(&snapshot);
     {
-        let live = scoreboard().lock().unwrap_or_else(|e| e.into_inner());
+        let live = scoreboard().lock_unpoison();
         assert_eq!(live.objectives.len(), 2);
         assert_eq!(live.get("alice", "obj"), Some(7));
         assert_eq!(live.get("alice", "gate"), Some(2));
@@ -761,7 +760,7 @@ fn anvil_scoreboard_dat_round_trips_objectives_scores_slots_and_teams() {
         );
     }
     {
-        let registry = teams().lock().unwrap_or_else(|e| e.into_inner());
+        let registry = teams().lock_unpoison();
         let team = registry.get("red").expect("the red team is restored");
         assert_eq!(team.display_name, "Red Team");
         assert_eq!(team.color, team_color_id("red").unwrap());
@@ -783,9 +782,9 @@ fn anvil_scoreboard_dat_round_trips_objectives_scores_slots_and_teams() {
         "the side map the packet lane reads keeps the team's visibility"
     );
 
-    *scoreboard().lock().unwrap_or_else(|e| e.into_inner()) = saved_board;
-    *teams().lock().unwrap_or_else(|e| e.into_inner()) = saved_teams;
-    *anvil_lock(team_death_message_visibilities()) = saved_visibilities;
+    *scoreboard().lock_unpoison() = saved_board;
+    *teams().lock_unpoison() = saved_teams;
+    *team_death_message_visibilities().lock_unpoison() = saved_visibilities;
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -836,7 +835,7 @@ fn playerdata_save_rotates_dat_old_and_the_loader_falls_back_to_it() {
     // health. A first write has nothing to rotate.
     let mut first = anvil_persist_player_save();
     first.position = (DimId::Overworld, 1.5, 64.0, 2.5, 0.0, 0.0);
-    anvil_lock(saved_players()).insert(uuid, first.clone());
+    saved_players().lock_unpoison().insert(uuid, first.clone());
     write_all_playerdata_dat(&dir).expect("first playerdata write");
     assert!(live_path.is_file(), "the live .dat exists");
     assert!(
@@ -849,7 +848,7 @@ fn playerdata_save_rotates_dat_old_and_the_loader_falls_back_to_it() {
     let mut second = first.clone();
     second.position = (DimId::Overworld, 40.5, 70.0, -12.5, 90.0, 0.0);
     second.health = 7.0;
-    anvil_lock(saved_players()).insert(uuid, second);
+    saved_players().lock_unpoison().insert(uuid, second);
     write_all_playerdata_dat(&dir).expect("second playerdata write");
     assert!(backup_path.is_file(), "the previous generation is kept");
     let (_, rotated, _) =
@@ -866,7 +865,7 @@ fn playerdata_save_rotates_dat_old_and_the_loader_falls_back_to_it() {
     // Corrupt the live generation: the loader must quarantine it and restore the
     // player from `.dat_old`.
     std::fs::write(&live_path, b"not gzip at all").unwrap();
-    anvil_lock(saved_players()).remove(&uuid);
+    saved_players().lock_unpoison().remove(&uuid);
     assert_eq!(
         load_all_playerdata_dat(&dir).expect("load falls back"),
         1,
@@ -885,7 +884,7 @@ fn playerdata_save_rotates_dat_old_and_the_loader_falls_back_to_it() {
         backup_path.is_file(),
         "the generation the player was restored from is still on disk"
     );
-    let restored = anvil_lock(saved_players())
+    let restored = saved_players().lock_unpoison()
         .get(&uuid)
         .cloned()
         .expect("the player was restored from `.dat_old`");
@@ -900,13 +899,13 @@ fn playerdata_save_rotates_dat_old_and_the_loader_falls_back_to_it() {
 
     // A crash between the rotation's two renames leaves `.dat_old` alone with no
     // live file: the next load adopts it, because it is that player's only copy.
-    anvil_lock(saved_players()).remove(&uuid);
+    saved_players().lock_unpoison().remove(&uuid);
     assert_eq!(
         load_all_playerdata_dat(&dir).expect("load adopts .dat_old"),
         1,
         "a lone `.dat_old` restores the player"
     );
-    let adopted = anvil_lock(saved_players())
+    let adopted = saved_players().lock_unpoison()
         .get(&uuid)
         .cloned()
         .expect("a lone `.dat_old` restores the player");
@@ -916,7 +915,7 @@ fn playerdata_save_rotates_dat_old_and_the_loader_falls_back_to_it() {
     );
     assert_eq!(adopted.health, 20.0, "unchanged by the adoption");
 
-    anvil_lock(saved_players()).remove(&uuid);
+    saved_players().lock_unpoison().remove(&uuid);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -945,35 +944,32 @@ fn playerdata_export_writes_the_live_online_state_over_the_stale_snapshot() {
     stale.health = 3.0;
     stale.food = 2;
     stale.xp_total = 5;
-    anvil_lock(saved_players()).insert(uuid, stale);
+    saved_players().lock_unpoison().insert(uuid, stale);
 
     // They are still online, and every field has moved on since: the Nether at
     // (100.5, 70, -200.5), creative, 17 health, 11 food, 6 absorption, 55 XP and
     // an iron sword in the hotbar.
     let (mut live, _peer) = effect_tests::client_pair_with_eid(9501);
     live.uuid = uuid;
-    *live.pos.lock().unwrap_or_else(|e| e.into_inner()) = (100.5, 70.0, -200.5, 90.0, -5.0, true);
-    *live.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Nether;
-    *live.hp.lock().unwrap_or_else(|e| e.into_inner()) = 17.0;
-    *live.food.lock().unwrap_or_else(|e| e.into_inner()) = 11;
-    *live.absorb.lock().unwrap_or_else(|e| e.into_inner()) = 6.0;
-    *live.gm.lock().unwrap_or_else(|e| e.into_inner()) = 1;
-    *live.xp.lock().unwrap_or_else(|e| e.into_inner()) = 55;
-    *live.sat.lock().unwrap_or_else(|e| e.into_inner()) = 3.5;
+    *live.pos.lock_unpoison() = (100.5, 70.0, -200.5, 90.0, -5.0, true);
+    *live.dim.lock_unpoison() = DimId::Nether;
+    *live.hp.lock_unpoison() = 17.0;
+    *live.food.lock_unpoison() = 11;
+    *live.absorb.lock_unpoison() = 6.0;
+    *live.gm.lock_unpoison() = 1;
+    *live.xp.lock_unpoison() = 55;
+    *live.sat.lock_unpoison() = 3.5;
     live.inv
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .insert(36i16, (sword, 1u8, Vec::new()));
     let live = std::sync::Arc::new(live);
     clients()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .push(live.clone());
 
     let written = write_all_playerdata_dat(&dir).expect("playerdata export").0;
     clients()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .retain(|c| c.eid != 9501);
     assert!(written >= 1, "the online player was written: {written}");
 
@@ -998,7 +994,7 @@ fn playerdata_export_writes_the_live_online_state_over_the_stale_snapshot() {
         "the live hotbar"
     );
 
-    anvil_lock(saved_players()).remove(&uuid);
+    saved_players().lock_unpoison().remove(&uuid);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

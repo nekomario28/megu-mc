@@ -73,7 +73,7 @@ fn raid_tracking_dist_sqr() -> i128 {
 }
 
 fn live_raid_village_center(dim: DimId, origin: BlockPos) -> BlockPos {
-    let registries = village_lock(live_pois());
+    let registries = live_pois().lock_unpoison();
     registries
         .get(&dim)
         .map_or(origin, |pois| pois.village_raid_center(origin))
@@ -235,15 +235,13 @@ fn villager_merchant_states() -> &'static Mutex<HashMap<VillageUuid, VillagerMer
 
 fn villager_merchant_forget(id: VillageUuid) {
     villager_merchant_states()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .remove(&id);
 }
 
 fn villager_merchant_state(villager: &Villager) -> Option<VillagerMerchantState> {
     villager_merchant_states()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&villager.id)
         .copied()
 }
@@ -278,8 +276,7 @@ impl Villager {
         self.villager_xp = self.villager_xp.wrapping_add(offer_xp);
         {
             let mut states = villager_merchant_states()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             if states.len() >= MAX_VILLAGER_MERCHANT_STATES && !states.contains_key(&self.id) {
                 if let Some(stale) = states.keys().next().copied() {
                     states.remove(&stale);
@@ -298,8 +295,7 @@ impl Villager {
         }
         {
             let mut pending = live_pending_trade_orbs()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             if pending.len() >= MAX_PENDING_TRADE_ORBS {
                 pending.remove(0);
             }
@@ -319,8 +315,7 @@ impl Villager {
         }
         let (apply_regeneration, unlocked) = {
             let mut states = villager_merchant_states()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             let Some(state) = states.get_mut(&self.id) else {
                 return false;
             };
@@ -378,16 +373,14 @@ fn live_apply_villager_regeneration(eid: i32) {
 fn live_drain_pending_trade_orbs() {
     let pending: Vec<(VillageUuid, i32)> = {
         let mut queue = live_pending_trade_orbs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         if queue.is_empty() {
             return;
         }
         std::mem::take(&mut *queue)
     };
     let live_mobs: Vec<Arc<Mob>> = mobs()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .clone();
     for (uuid, orb) in pending {
         let Some(mob) = live_mobs
@@ -396,7 +389,7 @@ fn live_drain_pending_trade_orbs() {
         else {
             continue;
         };
-        let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let (x, y, z, ..) = *mob.pos.lock_unpoison();
         xp_spawn_dim(
             mob.dim,
             x,

@@ -436,7 +436,7 @@ fn send_respawn_deplete_sound(me: &Client, stand: RespawnStand, keep_all_player_
         1.0,
     );
     let _ = send_packet(
-        &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+        &mut me.sock.lock_unpoison(),
         0x68,
         body,
     );
@@ -462,17 +462,16 @@ fn respawn_deplete_block(stand: &RespawnStand) -> Option<(i32, i32, i32)> {
 /// not been snapshotted yet (a test client, or the first tick after a join).
 fn player_respawn_target(me: &Client) -> Option<SpawnTarget> {
     if let Some(target) = saved_players()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&me.uuid)
         .and_then(|save| save.respawn)
     {
         return Some(target);
     }
-    let (x, y, z, angle) = (*me.spawn_pt.lock().unwrap_or_else(|e| e.into_inner()))?;
+    let (x, y, z, angle) = (*me.spawn_pt.lock_unpoison())?;
     Some(SpawnTarget {
         kind: SpawnTargetKind::Legacy,
-        dim: *me.spawn_dim.lock().unwrap_or_else(|e| e.into_inner()),
+        dim: *me.spawn_dim.lock_unpoison(),
         position: (x, y, z),
         angle,
         forced: false,
@@ -786,7 +785,7 @@ fn interest_tick() {
             spawn,
         });
     };
-    for cart in generated_content().lock().unwrap_or_else(|e| e.into_inner()).carts.iter() {
+    for cart in generated_content().lock_unpoison().carts.iter() {
         let cart = cart.clone();
         let pos = cart.pos().expect("validated generated cart");
         queue(
@@ -798,7 +797,7 @@ fn interest_tick() {
             SpawnDescriptor::Cart(cart),
         );
     }
-    for frame in generated_content().lock().unwrap_or_else(|e| e.into_inner()).frames.iter() {
+    for frame in generated_content().lock_unpoison().frames.iter() {
         let frame = frame.clone();
         let pos = frame.pos().expect("validated generated frame");
         queue(
@@ -816,8 +815,8 @@ fn interest_tick() {
         );
     }
     let mut live_eids = HashSet::new();
-    for m in mobs().lock().unwrap_or_else(|e| e.into_inner()).iter() {
-        let p = *m.pos.lock().unwrap_or_else(|e| e.into_inner());
+    for m in mobs().lock_unpoison().iter() {
+        let p = *m.pos.lock_unpoison();
         let mob = m.clone();
         live_eids.insert(mob.eid);
         queue(
@@ -889,8 +888,8 @@ fn interest_tick() {
     // `hopper_suck_in_dim` — the pool, then the index — and both are released
     // before the tick sweep below, which spawns drops itself.
     {
-        let drop_pool = drops().lock().unwrap_or_else(|e| e.into_inner());
-        let drop_dim_index = drop_dims().lock().unwrap_or_else(|e| e.into_inner());
+        let drop_pool = drops().lock_unpoison();
+        let drop_dim_index = drop_dims().lock_unpoison();
         for d in drop_pool.iter() {
             let (eid, x, y, z, item, cnt, comps) =
                 (d.eid, d.x, d.y, d.z, d.item, d.cnt, d.comps.clone());
@@ -915,7 +914,7 @@ fn interest_tick() {
             );
         }
     }
-    for a in arrows().lock().unwrap_or_else(|e| e.into_inner()).iter() {
+    for a in arrows().lock_unpoison().iter() {
         let etype = match a.kind {
             1 => name_to_etype("trident").unwrap_or(112),
             2 => name_to_etype("spectral_arrow").unwrap_or(99),
@@ -936,7 +935,7 @@ fn interest_tick() {
             },
         );
     }
-    for b in bobbers().lock().unwrap_or_else(|e| e.into_inner()).iter() {
+    for b in bobbers().lock_unpoison().iter() {
         let (eid, x, y, z) = (b.eid, b.x, b.y, b.z);
         queue(
             entity_dim_of(eid),
@@ -953,7 +952,7 @@ fn interest_tick() {
             },
         );
     }
-    for p in pearls().lock().unwrap_or_else(|e| e.into_inner()).iter() {
+    for p in pearls().lock_unpoison().iter() {
         let (eid, x, y, z) = (p.eid, p.x, p.y, p.z);
         queue(
             entity_dim_of(eid),
@@ -992,7 +991,7 @@ fn interest_tick() {
             },
         );
     }
-    for e in eyes().lock().unwrap_or_else(|e| e.into_inner()).iter() {
+    for e in eyes().lock_unpoison().iter() {
         let (eid, x, y, z) = (e.eid, e.x, e.y, e.z);
         queue(
             entity_dim_of(eid),
@@ -1009,7 +1008,7 @@ fn interest_tick() {
             },
         );
     }
-    for t in primed().lock().unwrap_or_else(|e| e.into_inner()).iter() {
+    for t in primed().lock_unpoison().iter() {
         let (eid, x, y, z) = (t.eid, t.x, t.y, t.z);
         queue(
             entity_dim_of(eid),
@@ -1026,7 +1025,7 @@ fn interest_tick() {
             },
         );
     }
-    for f in falling().lock().unwrap_or_else(|e| e.into_inner()).iter() {
+    for f in falling().lock_unpoison().iter() {
         let (eid, x, y, z, state) = (f.eid, f.x, f.y, f.z, f.state);
         queue(
             entity_dim_of(eid),
@@ -1044,7 +1043,7 @@ fn interest_tick() {
         );
     }
     {
-        let xs = xps().lock().unwrap_or_else(|e| e.into_inner());
+        let xs = xps().lock_unpoison();
         // The wire value is `ExperienceOrb.value`, which the row only carries
         // while the orb is one unit; the model table has the rest.
         let model = xp_orb_model();
@@ -1093,8 +1092,7 @@ fn interest_tick() {
     // sender reads this snapshot instead of waiting for the next sweep.
     *INTEREST_SNAPSHOT
         .get_or_init(|| Mutex::new(None))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(InterestSnapshot { ents, index }));
+        .lock_unpoison() = Some(Arc::new(InterestSnapshot { ents, index }));
     dig_progress_tick(&cls);
     combat_tick(&cls);
     flight_kick_tick(&cls);
@@ -1116,10 +1114,10 @@ fn broadcast_block_destroy(cls: &[Arc<Client>], dim: DimId, pos: (i32, i32, i32)
     let (x, y, z) = pos;
     let mut shared = None;
     for c in cls {
-        if c.eid == breaker || *c.dim.lock().unwrap_or_else(|e| e.into_inner()) != dim {
+        if c.eid == breaker || *c.dim.lock_unpoison() != dim {
             continue;
         }
-        let (px, py, pz, ..) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let (px, py, pz, ..) = *c.pos.lock_unpoison();
         let (dx, dy, dz) = (px - x as f64 - 0.5, py - y as f64 - 0.5, pz - z as f64 - 0.5);
         if dx * dx + dy * dy + dz * dz <= 32.0 * 32.0 {
             if let Ok(mut w) = c.sock.lock() {
@@ -1142,23 +1140,23 @@ fn broadcast_block_destroy(cls: &[Arc<Client>], dim: DimId, pos: (i32, i32, i32)
 /// the local crack animation, so it is excluded from the broadcast.
 fn dig_progress_tick(cls: &[Arc<Client>]) {
     for c in cls {
-        let Some(dig) = *c.dig.lock().unwrap_or_else(|e| e.into_inner()) else {
+        let Some(dig) = *c.dig.lock_unpoison() else {
             continue;
         };
         let (dim, x, y, z) = dig.pos;
-        if c.is_spectator() || *c.dim.lock().unwrap_or_else(|e| e.into_inner()) != dim {
-            *c.dig.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if c.is_spectator() || *c.dim.lock_unpoison() != dim {
+            *c.dig.lock_unpoison() = None;
             broadcast_block_destroy(cls, dim, (x, y, z), c.eid, -1);
             continue;
         }
         if !can_interact_with_block(c, (x, y, z), 1.0) {
-            *c.dig.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *c.dig.lock_unpoison() = None;
             broadcast_block_destroy(cls, dim, (x, y, z), c.eid, -1);
             continue;
         }
         let current = block_at_dim(dim, x, y, z);
         if current != dig.state {
-            *c.dig.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *c.dig.lock_unpoison() = None;
             continue;
         }
         let elapsed_ticks = TICK_IDX.load(Ordering::Relaxed).saturating_sub(dig.start_tick);
@@ -1166,7 +1164,7 @@ fn dig_progress_tick(cls: &[Arc<Client>]) {
         let stage = ((elapsed_ticks as f64 / required_ticks as f64) * 10.0)
             .clamp(0.0, 9.0) as i8;
         if stage != dig.last_stage {
-            if let Some(d) = c.dig.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            if let Some(d) = c.dig.lock_unpoison().as_mut() {
                 d.last_stage = stage;
             }
             broadcast_block_destroy(cls, dim, (x, y, z), c.eid, stage);
@@ -1190,7 +1188,7 @@ fn combat_note_damage(victim: &Client) {
             sessions.insert(victim.eid, (now, now));
             drop(sessions);
             let _ = send_packet(
-                &mut victim.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                &mut victim.sock.lock_unpoison(),
                 0x3b,
                 encode_play_player_combat_enter().1,
             );
@@ -1219,22 +1217,22 @@ fn flight_kick_tick(cls: &[Arc<Client>]) {
     }
     let air_supply = server_ticks(AIR_SUPPLY_GT) as i32;
     for c in cls {
-        let exempt = matches!(*c.gm.lock().unwrap_or_else(|e| e.into_inner()), 1 | 3)
-            || *c.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0
-            || c.sleeping.lock().unwrap_or_else(|e| e.into_inner()).is_some()
-            || *c.fall_fly.lock().unwrap_or_else(|e| e.into_inner())
+        let exempt = matches!(*c.gm.lock_unpoison(), 1 | 3)
+            || *c.hp.lock_unpoison() <= 0.0
+            || c.sleeping.lock_unpoison().is_some()
+            || *c.fall_fly.lock_unpoison()
             || vehicle_of(c.eid).is_some()
-            || *c.air.lock().unwrap_or_else(|e| e.into_inner()) < air_supply;
+            || *c.air.lock_unpoison() < air_supply;
         if exempt {
             floating.remove(&c.eid);
             continue;
         }
-        let (x, y, z, _, _, grounded) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let (x, y, z, _, _, grounded) = *c.pos.lock_unpoison();
         let entry = floating.entry(c.eid).or_insert((0, y));
         let dy = y - entry.1;
         entry.1 = y;
         let supported = crate::block_registry::breg().is_some_and(|reg| {
-            let dim = *c.dim.lock().unwrap_or_else(|e| e.into_inner());
+            let dim = *c.dim.lock_unpoison();
             let (bx, bz) = (x.floor() as i32, z.floor() as i32);
             [y - 0.1, y - 0.55]
                 .iter()
@@ -1257,7 +1255,7 @@ fn flight_kick_tick(cls: &[Arc<Client>]) {
 /// carries the death instead.
 fn combat_tick(cls: &[Arc<Client>]) {
     for c in cls {
-        let alive = *c.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0;
+        let alive = *c.hp.lock_unpoison() > 0.0;
         let ended = {
             let mut sessions = combat_sessions();
             match sessions.get(&c.eid) {
@@ -1275,7 +1273,7 @@ fn combat_tick(cls: &[Arc<Client>]) {
         if let Some(duration) = ended {
             let ticks = (duration.as_millis() / 50) as u32;
             let _ = send_packet(
-                &mut c.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                &mut c.sock.lock_unpoison(),
                 0x3a,
                 encode_play_player_combat_end(ticks).1,
             );
@@ -1364,7 +1362,7 @@ fn send_pick_slot(me: &Client, items_slot: i16, st: &Stack) {
     write_varint(&mut p, i64::from(inv_state_next(me)));
     p.extend_from_slice(&items_slot.to_be_bytes());
     p.extend_from_slice(&slot_wire(st));
-    let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x15, p);
+    let _ = send_packet(&mut me.sock.lock_unpoison(), 0x15, p);
 }
 
 /// `ServerGamePacketListenerImpl.handlePickItem` + `Inventory.pickSlot`
@@ -1387,16 +1385,16 @@ fn pick_item(me: &Arc<Client>, held_slot: &mut i16, slot: i64) {
             .expect("validated pick-item hotbar index");
         let slot = i16::from(hotbar.index());
         *held_slot = slot;
-        *me.held.lock().unwrap_or_else(|e| e.into_inner()) = slot;
+        *me.held.lock_unpoison() = slot;
         let _ = send_packet(
-            &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+            &mut me.sock.lock_unpoison(),
             0x53,
             vec![slot as u8],
         );
         return;
     }
     let hslot = {
-        let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+        let inv = me.inv.lock_unpoison();
         suitable_hotbar_slot(&inv, *held_slot)
     };
     // items index -> menu slot: hotbar i -> 36+i, main i -> i
@@ -1404,7 +1402,7 @@ fn pick_item(me: &Arc<Client>, held_slot: &mut i16, slot: i64) {
         .expect("selected hotbar slot is valid");
     let hot_menu = i16::from(player_menu_hotbar_slot(hotbar).index());
     let (st_hot, st_main) = {
-        let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inv = me.inv.lock_unpoison();
         let displaced = inv.get(&hot_menu).cloned().unwrap_or((0, 0, Vec::new()));
         let picked = inv.get(&slot).cloned().unwrap_or((0, 0, Vec::new()));
         if picked.0 != 0 && picked.1 > 0 {
@@ -1423,11 +1421,11 @@ fn pick_item(me: &Arc<Client>, held_slot: &mut i16, slot: i64) {
         )
     };
     *held_slot = hslot;
-    *me.held.lock().unwrap_or_else(|e| e.into_inner()) = hslot;
+    *me.held.lock_unpoison() = hslot;
     send_pick_slot(me, hslot, &st_hot);
     send_pick_slot(me, slot, &st_main);
     let _ = send_packet(
-        &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+        &mut me.sock.lock_unpoison(),
         0x53,
         vec![hslot as u8],
     );
@@ -1470,8 +1468,7 @@ fn log_unevaluable_adventure_predicate(block: &str, reason: &str) {
     static LOGGED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     let mut seen = LOGGED
         .get_or_init(|| Mutex::new(HashSet::new()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     let key = format!("{block}\u{1}{reason}");
     if seen.len() < MAX_LOGGED_ADVENTURE_PREDICATES && seen.insert(key) {
         eprintln!(
@@ -1753,13 +1750,13 @@ fn finish_block_break(me: &Arc<Client>, dim: DimId, x: i32, y: i32, z: i32, old:
 /// `mayDestroy` recheck, the progression gate, and the NeoForge break event
 /// all apply to every expanded cell exactly as they do to the origin.
 fn finish_block_break_one(me: &Arc<Client>, dim: DimId, x: i32, y: i32, z: i32, old: u32) {
-    let game_mode = *me.gm.lock().unwrap_or_else(|e| e.into_inner());
+    let game_mode = *me.gm.lock_unpoison();
     if game_mode == 3 {
         return;
     }
     let held = {
-        let held_slot = *me.held.lock().unwrap_or_else(|e| e.into_inner());
-        let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+        let held_slot = *me.held.lock_unpoison();
+        let inv = me.inv.lock_unpoison();
         inv.get(&held_player_menu_slot(held_slot)).cloned().unwrap_or((0, 0, Vec::new()))
     };
     // Vanilla rechecks mayDestroy in `destroyAndAck`: an adventure-mode dig
@@ -1864,8 +1861,8 @@ fn finish_block_break_one(me: &Arc<Client>, dim: DimId, x: i32, y: i32, z: i32, 
         clear_detached_nether_portal(dim, x, y, z);
     }
     dispatch_player_shrieker_vibration(me, (x as f64 + 0.5, y as f64 + 0.5, z as f64 + 0.5));
-    if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 {
-        *me.walk_acc.lock().unwrap_or_else(|e| e.into_inner()) += 0.005; // block-break exhaustion
+    if *me.gm.lock_unpoison() != 1 {
+        *me.walk_acc.lock_unpoison() += 0.005; // block-break exhaustion
         // `Stats.BLOCK_MINED` for the block that was there — keyed by the
         // block item registry id like every other mined stat entry.
         if let Some(reg) = crate::block_registry::breg() {
@@ -1882,10 +1879,10 @@ fn finish_block_break_one(me: &Arc<Client>, dim: DimId, x: i32, y: i32, z: i32, 
         {
             if damage_held(me) {
                 let (pxx, pyy, pzz, ..) = {
-                    let p = me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                    let p = me.pos.lock_unpoison();
                     *p
                 };
-                let sound_dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+                let sound_dim = *me.dim.lock_unpoison();
                 play_world_sound(
                     sound_dim,
                     "entity.item.break",
@@ -2066,7 +2063,7 @@ fn live_mine_cut_all_tool(held: &Stack) -> mod_adapter_core::mine_cut_all::ToolD
         }
     }
     {
-        let item_tags = item_tags().lock().unwrap_or_else(|e| e.into_inner());
+        let item_tags = item_tags().lock_unpoison();
         for (tag, members) in item_tags.iter() {
             if members.iter().any(|m| name_to_item(m) == Some(held.0)) {
                 tags.insert(tag.clone());
@@ -2110,7 +2107,7 @@ fn live_mine_cut_all_plan(
     if config.mine_all.is_off() && config.cut_all.is_off() {
         return mca::MineCutAllPlan::default();
     }
-    let sneaking = *me.sneaking.lock().unwrap_or_else(|e| e.into_inner());
+    let sneaking = *me.sneaking.lock_unpoison();
     if !config.mine_all.allows(sneaking) && !config.cut_all.allows(sneaking) {
         return mca::MineCutAllPlan::default();
     }
@@ -2118,10 +2115,9 @@ fn live_mine_cut_all_plan(
         return mca::MineCutAllPlan::default();
     };
     let held = {
-        let held_slot = *me.held.lock().unwrap_or_else(|e| e.into_inner());
+        let held_slot = *me.held.lock_unpoison();
         me.inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(&held_player_menu_slot(held_slot))
             .cloned()
             .unwrap_or((0, 0, Vec::new()))

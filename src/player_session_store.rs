@@ -56,8 +56,7 @@ static PLAYER_SESSIONS: OnceLock<Mutex<PlayerSessionStore>> = OnceLock::new();
 pub(crate) fn player_sessions() -> std::sync::MutexGuard<'static, PlayerSessionStore> {
     PLAYER_SESSIONS
         .get_or_init(Mutex::default)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
 }
 
 impl PlayerSessionStore {

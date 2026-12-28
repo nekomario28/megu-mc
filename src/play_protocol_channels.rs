@@ -2,7 +2,7 @@ fn play_c2s_keepalive(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacketCon
     let me = Arc::clone(cx.me);
     if !cx.keepalive.reply(b) {
         play_disconnect(
-            &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+            &mut me.sock.lock_unpoison(),
             "Timed out",
         );
         return PlayPacketControl::Break;
@@ -23,7 +23,7 @@ fn play_c2s_chunk_batch_received(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> Pl
     // big-endian f32 bytes. Answering an outstanding batch opens the next
     // batch; unsolicited acks when no batch is in flight do not pump.
     let acked = {
-        let mut ack = me.chunk_ack.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ack = me.chunk_ack.lock_unpoison();
         ack.acknowledge(b)
     };
     match acked {
@@ -65,13 +65,13 @@ fn play_c2s_resource_pack_status(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> Pl
         // still holds a stale pack; `resource_pack_pop` with no id
         // clears the whole stack.
         let _ = send_play_resource_pack_pop(
-            &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+            &mut me.sock.lock_unpoison(),
             None,
         );
     }
     if resource_pack_status_disconnects(status) {
         play_disconnect(
-            &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+            &mut me.sock.lock_unpoison(),
             "This server requires the configured resource pack.",
         );
         return PlayPacketControl::Break;
@@ -102,8 +102,7 @@ fn play_c2s_cookie_response(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPac
     if let Some((key, payload)) = decode_cookie_response(b) {
         if take_pending_cookie_request(me.eid, &key) {
             let mut map = client_cookies()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             let entry = map.entry(me.eid).or_default();
             if entry.contains_key(&key) || entry.len() < COOKIE_MAX_PER_PLAYER {
                 entry.insert(key, payload);
@@ -119,7 +118,7 @@ fn play_c2s_ping_request(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacket
     // (S2C 0x36) — the client's play-phase latency readout.
     if let Some(payload) = decode_ping_request(b) {
         let _ = send_packet(
-            &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+            &mut me.sock.lock_unpoison(),
             0x36,
             payload.to_be_bytes().to_vec(),
         );

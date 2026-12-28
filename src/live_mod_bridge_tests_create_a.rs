@@ -26,8 +26,7 @@ mod live_create_tests {
     pub(crate) fn arm() {
         LIVE_CREATE_TEST_GATE.store(1, Ordering::Relaxed);
         *live_create_state()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
+            .lock_unpoison() = None;
         // A rebuilt runtime owns no capability endpoints — drop the stale
         // bus state the previous runtime left registered.
         live_cap_reset();
@@ -40,7 +39,7 @@ mod live_create_tests {
         // `src/live_mod_bridge.rs` supplies machine recipes by hand: the rows
         // below are recipe JSON parsed by the loader's own parser and folded by
         // `LiveMachineCatalog::fold`, exactly as a JAR's `data/` folder is.
-        *live_machine_catalog().lock().unwrap_or_else(|e| e.into_inner()) =
+        *live_machine_catalog().lock_unpoison() =
             LiveMachineCatalog::default();
         install_create_machine_fixture();
     }
@@ -113,8 +112,7 @@ mod live_create_tests {
             rejected_classes: 0,
         };
         live_machine_catalog()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .fold(&bundle, "create", "create-fixture.jar", &facts);
     }
 
@@ -633,10 +631,9 @@ mod live_create_tests {
         ac_test_set_player_preset(&me.name, AcPreset::Standard);
         let iron = name_to_item("minecraft:iron_ingot").expect("iron item");
         me.inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(36, (iron, 4, Vec::new()));
-        *me.held.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        *me.held.lock_unpoison() = 0;
 
         // Right-click inserts one ingot onto the depot and consumes it.
         assert!(live_create_interact_block(
@@ -650,8 +647,7 @@ mod live_create_tests {
         ));
         assert_eq!(
             me.inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&36)
                 .map(|s| s.1),
             Some(3),
@@ -700,7 +696,7 @@ mod live_create_tests {
         });
 
         // Empty-handed right-click returns the sheet to the inventory.
-        me.inv.lock().unwrap_or_else(|e| e.into_inner()).remove(&36);
+        me.inv.lock_unpoison().remove(&36);
         assert!(live_create_interact_block(
             &me,
             DimId::Overworld,
@@ -712,15 +708,14 @@ mod live_create_tests {
         ));
         assert_eq!(
             me.inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&36)
                 .map(|s| (s.0, s.1)),
             Some((sheet, 1))
         );
         live_create_with(|rt| assert!(rt.held.get(&depot_pos).is_none_or(|h| h.items.is_empty())));
         // Nothing left to take: empty hand on an empty depot is unhandled.
-        me.inv.lock().unwrap_or_else(|e| e.into_inner()).remove(&36);
+        me.inv.lock_unpoison().remove(&36);
         assert!(!live_create_interact_block(
             &me,
             DimId::Overworld,
@@ -751,8 +746,7 @@ mod live_create_tests {
         ac_test_set_player_preset(&me.name, AcPreset::Standard);
         let iron = name_to_item("minecraft:iron_ingot").expect("iron item");
         me.inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(36, (iron, 2, Vec::new()));
 
         // Insert one ingot onto the belt's transport machine.
@@ -767,8 +761,7 @@ mod live_create_tests {
         ));
         assert_eq!(
             me.inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&36)
                 .map(|s| s.1),
             Some(1)
@@ -787,7 +780,7 @@ mod live_create_tests {
                 .is_some_and(|m| m.output_items == 1))));
 
         // Empty-handed click collects it back into the inventory.
-        me.inv.lock().unwrap_or_else(|e| e.into_inner()).remove(&36);
+        me.inv.lock_unpoison().remove(&36);
         assert!(live_create_interact_block(
             &me,
             DimId::Overworld,
@@ -799,8 +792,7 @@ mod live_create_tests {
         ));
         assert_eq!(
             me.inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&36)
                 .map(|s| (s.0, s.1)),
             Some((iron, 1))
@@ -1317,17 +1309,15 @@ mod live_create_tests {
     pub(crate) fn opt_reset() {
         live_auto_optimizer_reset();
         *live_lazy_catchup_state()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = LiveLazyCatchUpState::default();
+            .lock_unpoison() = LiveLazyCatchUpState::default();
         *live_colossal_registry()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = LiveColossalAndForgeRegistry::default();
+            .lock_unpoison() = LiveColossalAndForgeRegistry::default();
         live_cap_reset();
         // The block probe's id source prefers the JAR registry plan —
         // drop any plan a previous test installed so an empty world cell
         // probes as air/unloaded rather than a stale modded id.
         {
-            let mut suite = live_mod_suite().lock().unwrap_or_else(|e| e.into_inner());
+            let mut suite = live_mod_suite().lock_unpoison();
             suite.registry_plan = None;
         }
     }

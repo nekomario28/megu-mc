@@ -328,7 +328,7 @@ fn apply_entity_push_step(
         // `this.hurt(cramming(), 6.0F)`: the invulnerability window can reject the hit
         // outright, and a rejected hit does not stop the entity moving this tick.
         let accepted = if dmg > 0.0 {
-            let mut last = m.last_hurt_tick.lock().unwrap_or_else(|e| e.into_inner());
+            let mut last = m.last_hurt_tick.lock_unpoison();
             hurt_window_accepts(&mut last, TICK.load(Ordering::Relaxed))
         } else {
             false
@@ -348,7 +348,7 @@ fn apply_entity_push_step(
         }
         let [dx, dz] = mob_deltas[idx];
         if dx != 0.0 || dz != 0.0 {
-            let mut mp = m.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let mut mp = m.pos.lock_unpoison();
             let (prev_x, prev_z) = (mp.0, mp.2);
             mob_collide_move(m, &mut mp, dx, dz);
             if (mp.0 - prev_x).abs() > 1e-9 || (mp.2 - prev_z).abs() > 1e-9 {
@@ -401,19 +401,19 @@ mod entity_push_tests {
             // never holds one global mutex while acquiring the next.
             let world = world().take_all();
             let mobs = {
-                let mut guard = mobs().lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = mobs().lock_unpoison();
                 std::mem::take(&mut *guard)
             };
             let drops = {
-                let mut guard = drops().lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = drops().lock_unpoison();
                 std::mem::take(&mut *guard)
             };
             let region = {
-                let mut guard = region().lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = region().lock_unpoison();
                 std::mem::take(&mut *guard)
             };
             let clients = {
-                let mut guard = clients().lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = clients().lock_unpoison();
                 std::mem::take(&mut *guard)
             };
             Self {
@@ -437,10 +437,10 @@ mod entity_push_tests {
             // Restore in the same canonical order as capture; every guard is
             // a separate statement and never nests another global acquisition.
             world().restore_all(std::mem::take(&mut self.world));
-            *mobs().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.mobs);
-            *drops().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.drops);
-            *region().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.region);
-            *clients().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.clients);
+            *mobs().lock_unpoison() = std::mem::take(&mut self.mobs);
+            *drops().lock_unpoison() = std::mem::take(&mut self.drops);
+            *region().lock_unpoison() = std::mem::take(&mut self.region);
+            *clients().lock_unpoison() = std::mem::take(&mut self.clients);
         }
     }
 
@@ -741,14 +741,13 @@ mod entity_push_tests {
         // 5. Breeding cows within 3.0 blocks using EntitySpatialGrid::query_radius_xz_into.
         let breed_a = spawn_test_mob(9607, 22, 4.5, 64.0, 8.5, 10.0);
         let breed_b = spawn_test_mob(9608, 22, 7.0, 64.0, 8.5, 10.0);
-        *breed_a.love.lock().unwrap_or_else(|e| e.into_inner()) = 20;
-        *breed_b.love.lock().unwrap_or_else(|e| e.into_inner()) = 20;
+        *breed_a.love.lock_unpoison() = 20;
+        *breed_b.love.lock_unpoison() = 20;
 
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .extend([spec_client, surv_client.clone()]);
-        mobs().lock().unwrap_or_else(|e| e.into_inner()).extend([
+        mobs().lock_unpoison().extend([
             cow_a.clone(),
             cow_b.clone(),
             cow_spec.clone(),
@@ -763,24 +762,24 @@ mod entity_push_tests {
         TICK.store(1, Ordering::Relaxed);
         mob_tick();
 
-        let ax = cow_a.pos.lock().unwrap_or_else(|e| e.into_inner()).0;
-        let bx = cow_b.pos.lock().unwrap_or_else(|e| e.into_inner()).0;
+        let ax = cow_a.pos.lock_unpoison().0;
+        let bx = cow_b.pos.lock_unpoison().0;
         assert!(ax < 0.35, "cow_a should be pushed -X away from cow_b, got {ax}");
         assert!(
             bx <= 0.55 + 1e-6,
             "cow_b must NOT penetrate stone wall at x=1.0 (max center 0.55), got {bx}"
         );
         assert!(
-            (cow_spec.pos.lock().unwrap_or_else(|e| e.into_inner()).0 - 4.5).abs() < 1e-12,
+            (cow_spec.pos.lock_unpoison().0 - 4.5).abs() < 1e-12,
             "spectator client must NOT push cow_spec"
         );
         assert!(
-            cow_surv.pos.lock().unwrap_or_else(|e| e.into_inner()).0 < 8.5,
+            cow_surv.pos.lock_unpoison().0 < 8.5,
             "survival client must push cow_surv -X, got {}",
-            cow_surv.pos.lock().unwrap_or_else(|e| e.into_inner()).0
+            cow_surv.pos.lock_unpoison().0
         );
         assert!(
-            (cow_nonpush.pos.lock().unwrap_or_else(|e| e.into_inner()).0 - 4.6).abs() < 1e-12,
+            (cow_nonpush.pos.lock_unpoison().0 - 4.6).abs() < 1e-12,
             "armor stand must NOT push cow_nonpush"
         );
         // Survival client should have received a 0x5a SetEntityMotion packet.
@@ -793,10 +792,10 @@ mod entity_push_tests {
         assert_eq!(read_varint(&mut r), Some(9692));
 
         // Breeding must have spawned a baby cow + consumed love.
-        assert_eq!(*breed_a.love.lock().unwrap_or_else(|e| e.into_inner()), 0);
-        assert_eq!(*breed_b.love.lock().unwrap_or_else(|e| e.into_inner()), 0);
+        assert_eq!(*breed_a.love.lock_unpoison(), 0);
+        assert_eq!(*breed_b.love.lock_unpoison(), 0);
         assert!(
-            mobs().lock().unwrap_or_else(|e| e.into_inner()).len() >= 9,
+            mobs().lock_unpoison().len() >= 9,
             "breeding must spawn baby cow via spatial grid"
         );
 
@@ -827,10 +826,10 @@ mod entity_push_tests {
             run_command_ctx(&console_ctx, "/gamerule maxEntityCramming 24", &mut None),
             "Gamerule maxEntityCramming is now set to: 24"
         );
-        mobs().lock().unwrap_or_else(|e| e.into_inner()).clear();
-        drops().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        mobs().lock_unpoison().clear();
+        drops().lock_unpoison().clear();
         for i in 0..25 {
-            mobs().lock().unwrap_or_else(|e| e.into_inner()).push(spawn_test_mob(
+            mobs().lock_unpoison().push(spawn_test_mob(
                 9700 + i,
                 22,
                 0.5 + (i as f64) * 1e-4,
@@ -844,27 +843,27 @@ mod entity_push_tests {
         for _ in 0..8 {
             TICK.fetch_add(1, Ordering::Relaxed);
             mob_tick();
-            if mobs().lock().unwrap_or_else(|e| e.into_inner()).len() < 25 {
+            if mobs().lock_unpoison().len() < 25 {
                 break;
             }
         }
-        let alive_after = mobs().lock().unwrap_or_else(|e| e.into_inner()).len();
+        let alive_after = mobs().lock_unpoison().len();
         assert!(
             alive_after < 25,
             "25 stacked cows with maxEntityCramming=24 must suffer lethal cramming, alive={alive_after}"
         );
         assert!(
-            !drops().lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+            !drops().lock_unpoison().is_empty(),
             "lethal cramming must drop mob loot via mob_env_die"
         );
 
         // 7. The damage goes through `LivingEntity.hurt`, so the 10-tick invulnerability window
         //    applies: no mob can lose more than one 6.0 hit inside two ticks. Without the window
         //    a pile takes damage on every tick its own `nextInt(4) == 0` roll fires.
-        mobs().lock().unwrap_or_else(|e| e.into_inner()).clear();
-        drops().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        mobs().lock_unpoison().clear();
+        drops().lock_unpoison().clear();
         for i in 0..25 {
-            mobs().lock().unwrap_or_else(|e| e.into_inner()).push(spawn_test_mob(
+            mobs().lock_unpoison().push(spawn_test_mob(
                 9800 + i,
                 22,
                 0.5 + (i as f64) * 1e-4,
@@ -879,10 +878,10 @@ mod entity_push_tests {
             mob_tick();
         }
         {
-            let ms = mobs().lock().unwrap_or_else(|e| e.into_inner());
+            let ms = mobs().lock_unpoison();
             assert_eq!(ms.len(), 25, "two ticks of cramming must not kill a 20 hp cow");
             for m in ms.iter() {
-                let lost = 20.0 - *m.hp.lock().unwrap_or_else(|e| e.into_inner());
+                let lost = 20.0 - *m.hp.lock_unpoison();
                 assert!(
                     lost <= ENTITY_CRAMMING_DAMAGE + 1e-6,
                     "mob {} lost {lost} hp in two ticks; the hurt window allows one 6.0 hit",
@@ -896,20 +895,20 @@ mod entity_push_tests {
         // under test, not pile stability.
         for _ in 0..80 {
             {
-                let ms = mobs().lock().unwrap_or_else(|e| e.into_inner());
+                let ms = mobs().lock_unpoison();
                 for (i, m) in ms.iter().enumerate() {
-                    *m.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+                    *m.pos.lock_unpoison() =
                         (0.5 + (i as f64) * 1e-4, 64.0, 4.5, 0.0, 0.0);
                 }
             }
             TICK.fetch_add(1, Ordering::Relaxed);
             mob_tick();
-            if mobs().lock().unwrap_or_else(|e| e.into_inner()).len() < 25 {
+            if mobs().lock_unpoison().len() < 25 {
                 break;
             }
         }
         assert!(
-            mobs().lock().unwrap_or_else(|e| e.into_inner()).len() < 25,
+            mobs().lock_unpoison().len() < 25,
             "cramming must still kill a 20 hp pile at the window-limited rate"
         );
     }
@@ -997,26 +996,26 @@ mod entity_push_tests {
         }
         let cow_a = spawn_test_mob(9501, 22, 0.35, 64.0, 0.5, 10.0);
         let cow_b = spawn_test_mob(9502, 22, 0.54, 64.0, 0.5, 10.0);
-        mobs().lock().unwrap_or_else(|e| e.into_inner()).extend([cow_a.clone(), cow_b.clone()]);
+        mobs().lock_unpoison().extend([cow_a.clone(), cow_b.clone()]);
         refresh_hot();
         TICK.store(1, Ordering::Relaxed);
         assert!(
-            clients().lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+            clients().lock_unpoison().is_empty(),
             "this fixture must start without a client for the gate to be the thing measured"
         );
         mob_tick();
         assert_eq!(
-            *cow_a.pos.lock().unwrap_or_else(|e| e.into_inner()),
+            *cow_a.pos.lock_unpoison(),
             (0.35, 64.0, 0.5, 0.0, 0.0),
             "with no client, mob_tick must not touch mobs at all"
         );
         // The same overlapping pair with one client present: now the loop runs.
         let (client, _peer) = make_dummy_client(9591, 0.9, 64.0, 0.5, 0);
-        clients().lock().unwrap_or_else(|e| e.into_inner()).push(client);
+        clients().lock_unpoison().push(client);
         refresh_hot();
         mob_tick();
         assert_ne!(
-            cow_a.pos.lock().unwrap_or_else(|e| e.into_inner()).0,
+            cow_a.pos.lock_unpoison().0,
             0.35,
             "with a client present, mob_tick must do mob work"
         );

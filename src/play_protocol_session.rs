@@ -116,7 +116,7 @@ fn send_commands_tree(socket: &mut TcpStream, level: u8) -> std::io::Result<()> 
 /// one call rather than a re-implementation per command.
 pub(crate) fn send_commands_tree_to_player(me: &Client) -> bool {
     let level = client_permission_level(me);
-    let mut socket = me.sock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut socket = me.sock.lock_unpoison();
     if send_packet(&mut socket, 0x1f, permission_event(me.eid, level)).is_err() {
         return false;
     }
@@ -847,7 +847,7 @@ fn encode_legacy_server_list_ping_reply(
 
 /// Answer a raw `0xFE` Legacy Server List Ping and close the socket cleanly.
 fn handle_handshake_legacy_ping(s: &mut TcpStream, payload: &[u8]) {
-    let online = clients().lock().unwrap_or_else(|e| e.into_inner()).len();
+    let online = clients().lock_unpoison().len();
     let max = live_max_players();
     let motd = std::env::var("MEGU_MOTD").unwrap_or_else(|_| "megu".to_owned());
     let modern = payload.first().copied() == Some(0x01);
@@ -977,8 +977,7 @@ fn negotiate_preplay_session(mut s: TcpStream) -> Option<PreplaySession> {
     if next == 1 {
         if let Some((0, _)) = read_preplay_frame(&mut s, login_deadline, None, &mut preplay_rate) {
             let online_players: Vec<(String, [u8; 16])> = clients()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .iter()
                 .map(|c| status_sample_entry(c))
                 .collect();
@@ -1065,8 +1064,8 @@ fn negotiate_preplay_session(mut s: TcpStream) -> Option<PreplaySession> {
     // the player cap — evaluated before Login Success so the refusal arrives
     // as a Login-state Disconnect like Vanilla's.
     {
-        let online = clients().lock().unwrap_or_else(|e| e.into_inner()).len();
-        let mut live = live_admission().lock().unwrap_or_else(|e| e.into_inner());
+        let online = clients().lock_unpoison().len();
+        let mut live = live_admission().lock_unpoison();
         let live = live.get_or_insert_with(|| LiveAdmission::load(std::path::Path::new(".")));
         // A `/ban`, `/pardon`, `/whitelist` or `/op` issued since the last
         // login — or a file an operator edited by hand — lands on the next
@@ -1223,8 +1222,7 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
     // the camera position must agree or the client asks for chunks from the wrong generator.
     let player_uuid: [u8; 16] = uuid.as_slice().try_into().unwrap();
     let saved_player = saved_players()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&player_uuid)
         .cloned();
     let (saved_dim, sx, sy, sz, syaw, spitch) = saved_player
@@ -1232,13 +1230,12 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
         .map(|save| save.position)
         .or_else(|| {
             pos_store()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&name)
                 .copied()
         })
         .unwrap_or_else(|| {
-            let w = *WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+            let w = *WORLD_SPAWN.lock_unpoison();
             let (x, y, z, yaw) = resolve_safe_world_spawn_pos(DimId::Overworld, w);
             (DimId::Overworld, x, y, z, yaw, 0.0)
         });
@@ -1295,7 +1292,7 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
         }
     }
     {
-        let board = scoreboard().lock().unwrap_or_else(|e| e.into_inner());
+        let board = scoreboard().lock_unpoison();
         for (pkt_id, pkt_body) in encode_join_scoreboard_and_teams_packets(&player_uuid, &board) {
             let _ = send_packet(&mut s, pkt_id, pkt_body);
         }
@@ -1347,7 +1344,7 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
     // initialize-border packet leads, then set_time, spawn position and the
     // weather game events — in that order.
     {
-        let border = world_border().lock().unwrap_or_else(|e| e.into_inner());
+        let border = world_border().lock_unpoison();
         let now = border_now_ms();
         let mut snapshot = *border;
         snapshot.finish_lerp(now);
@@ -1363,7 +1360,7 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
     };
     tm.extend_from_slice(&day_time.to_be_bytes());
     let _ = send_packet(&mut s, 0x64, tm);
-    let spawn = *WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+    let spawn = *WORLD_SPAWN.lock_unpoison();
     let _ = send_packet(&mut s, 0x56, spawn_position_packet(spawn));
     let mut gs = vec![13u8];
     gs.extend_from_slice(&0f32.to_be_bytes());
@@ -1385,7 +1382,7 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
     // (`!doImmediateRespawn`) and `doLimitedCrafting` inside `0x2b` Join Game;
     // game events 11 and 12 are only broadcast on subsequent `/gamerule` changes.
     {
-        let ctl = tick_controller().lock().unwrap_or_else(|e| e.into_inner());
+        let ctl = tick_controller().lock_unpoison();
         let _ = send_packet(
             &mut s,
             0x71,
@@ -1408,8 +1405,7 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
         .map(|save| save.inventory.clone())
         .or_else(|| {
             inv_store()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&name)
                 .cloned()
         });
@@ -1467,13 +1463,12 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
             .collect();
         if !tick_recipes.is_empty() {
             let universe: Vec<String> = recipe_ids()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .iter()
                 .cloned()
                 .collect();
             let packets: Vec<Vec<u8>> = {
-                let mut books = recipe_books().lock().unwrap_or_else(|e| e.into_inner());
+                let mut books = recipe_books().lock_unpoison();
                 let book = books.entry(player_uuid).or_default();
                 tick_recipes
                     .iter()
@@ -1493,8 +1488,7 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
     // `minecraft:tick` join unlocks) are added.
     {
         let mut tracker = player_advancements()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         restore_player_advancements(&mut tracker, &name);
         let (id, body) = tracker.join_advancement_packet_live(&name, advancement_time_ms());
         let _ = send_packet(&mut s, id, body);
@@ -1665,8 +1659,7 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
     // client would leave in the clear.
     if let Some(cipher) = conn_cipher(&s) {
         wire_state_or_insert(socket_key(&writer))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .cipher = Some(cipher);
     }
     sync_player_flying(player_eid, initial_gm, None);
@@ -1762,8 +1755,8 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
     // until a 2s idle timeout or a subsequent ack. Lock order: `chunk_ack -> chunks`.
     let full_window = ChunkWindow::at(sx, sz, view);
     let retry_chunks = {
-        let ack = me.chunk_ack.lock().unwrap_or_else(|e| e.into_inner());
-        let chunks = me.chunks.lock().unwrap_or_else(|e| e.into_inner());
+        let ack = me.chunk_ack.lock_unpoison();
+        let chunks = me.chunks.lock_unpoison();
         ack.has_pending() || full_window.unsent(&chunks).next().is_some()
     };
     if !me.enter_play_wire(compression, chunk_delivery) {
@@ -1795,12 +1788,11 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
     }
     if let Some(save) = saved_player.as_ref() {
         entity_containers()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(EntityContainerKey::EnderChest(me.uuid), save.ender_chest.clone());
         for &(id, amp, left) in &save.effects {
             let _ = send_packet(
-                &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                &mut me.sock.lock_unpoison(),
                 0x76,
                 entity_effect_pkt(me.eid, id, amp, left),
             );
@@ -1829,7 +1821,7 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
         // interest-gated — the sweep sends it only once the other player
         // enters visible range.
         {
-            let mut cls = clients().lock().unwrap_or_else(|e| e.into_inner());
+            let mut cls = clients().lock_unpoison();
             cls.push(me.clone());
         }
         #[cfg(feature = "mod-suite")]
@@ -1848,7 +1840,7 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
             if !extra.is_empty() {
                 let (_, body) = encode_play_custom_chat_completions(0, &extra);
                 let _ = send_packet(
-                    &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                    &mut me.sock.lock_unpoison(),
                     0x18,
                     body,
                 );
@@ -1856,7 +1848,7 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
         }
         // Match bossbar command lock order so a joining member receives one Add.
         let bar_packets: Vec<Vec<u8>> = {
-            let bars = bossbars().lock().unwrap_or_else(|e| e.into_inner());
+            let bars = bossbars().lock_unpoison();
             bars.iter()
                 .filter(|(_, bar)| bar.shown_to(&me))
                 .map(|(id, bar)| bossbar_pkt(id, 0, Some(bar)))
@@ -1864,7 +1856,7 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
         };
         for body in bar_packets {
             let _ = send_packet(
-                &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                &mut me.sock.lock_unpoison(),
                 0x0a,
                 body,
             );
@@ -1894,16 +1886,15 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
     }
     // refresh armor points from restored inventory
     {
-        let iv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
-        *me.armor_pts.lock().unwrap_or_else(|e| e.into_inner()) = armor_pts_of(&iv);
+        let iv = me.inv.lock_unpoison();
+        *me.armor_pts.lock_unpoison() = armor_pts_of(&iv);
     }
     // Answers that landed during the configuration phase carry over: a
     // requested cookie response keyed by name and a pong probe keyed by eid,
     // matching how the play-phase `0x11`/`0x27` handlers store them.
     if !link.cookies.is_empty() {
         let mut map = client_cookies()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         let entry = map.entry(me.eid).or_default();
         for (key, payload) in std::mem::take(&mut link.cookies) {
             if entry.contains_key(&key) || entry.len() < COOKIE_MAX_PER_PLAYER {
@@ -1924,21 +1915,21 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
     send_attrs(&me);
     // echo restored inventory slots so the client sees them
     {
-        let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+        let inv = me.inv.lock_unpoison();
         for (&slot, st) in inv.iter() {
             let mut p = vec![0u8];
             write_varint(&mut p, i64::from(inv_state_next(&me)));
             p.extend_from_slice(&slot.to_be_bytes());
             p.extend_from_slice(&slot_wire(st));
             let _ = send_packet(
-                &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                &mut me.sock.lock_unpoison(),
                 0x15,
                 p,
             );
         }
     }
     {
-        let ms = mobs().lock().unwrap_or_else(|e| e.into_inner());
+        let ms = mobs().lock_unpoison();
         // mobs/drops stream via interest_tick (distance-gated)
         drop(ms);
         // drops/xp/mobs stream via interest_tick (distance-gated)
@@ -1960,7 +1951,7 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
         // survives `HIDDEN`.
         if accepts_chat_delivery(&me, ChatDelivery::SystemMessage { overlay: false }) {
             for chat in map_fair_play_join_chats(&policy) {
-                let mut sock = me.sock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut sock = me.sock.lock_unpoison();
                 let _ = send_packet(&mut sock, 0x6c, chat);
             }
         }
@@ -1982,7 +1973,7 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
         write_str(&mut body, megu_proto::voice_relay::VOICE_CONFIG_CHANNEL);
         body.extend_from_slice(&vcfg);
         let _ = send_packet(
-            &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+            &mut me.sock.lock_unpoison(),
             0x19,
             body,
         );
@@ -2062,7 +2053,7 @@ fn run_play_session(session: PlaySession) {
         match keepalive.tick(Instant::now(), next_keepalive_id) {
             KeepaliveAction::Send(id) => {
                 if send_packet(
-                    &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                    &mut me.sock.lock_unpoison(),
                     0x26,
                     id.to_be_bytes().to_vec(),
                 )
@@ -2074,7 +2065,7 @@ fn run_play_session(session: PlaySession) {
                 // client with ClientboundPingPacket on its connection-alive
                 // cadence; the C2S 0x27 answer lands on `last_client_pongs`.
                 if send_packet(
-                    &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                    &mut me.sock.lock_unpoison(),
                     0x35,
                     encode_play_ping(id as i32).1,
                 )
@@ -2087,7 +2078,7 @@ fn run_play_session(session: PlaySession) {
             }
             KeepaliveAction::TimedOut => {
                 play_disconnect(
-                    &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                    &mut me.sock.lock_unpoison(),
                     "Timed out",
                 );
                 break 'conn;
@@ -2118,8 +2109,7 @@ fn run_play_session(session: PlaySession) {
         // A client that stopped answering chunk batches is gone, even on an idle socket.
         if me
             .chunk_ack
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .timed_out(Instant::now())
         {
             eprintln!(
@@ -2165,7 +2155,7 @@ fn run_play_session(session: PlaySession) {
                         me.name, idle_limit
                     );
                     play_disconnect(
-                        &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                        &mut me.sock.lock_unpoison(),
                         "Timed out",
                     );
                     break 'conn;
@@ -2202,7 +2192,7 @@ fn run_play_session(session: PlaySession) {
                     packet_rate.dropped()
                 );
                 play_disconnect(
-                    &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                    &mut me.sock.lock_unpoison(),
                     "Packet rate limit exceeded",
                 );
                 break 'conn;
@@ -2219,7 +2209,7 @@ fn run_play_session(session: PlaySession) {
             // `multiplayer.disconnect.invalid_player_movement` — a translation
             // key, so the client renders it in its own language.
             play_disconnect_key(
-                &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                &mut me.sock.lock_unpoison(),
                 "multiplayer.disconnect.invalid_player_movement",
             );
             break 'conn;
@@ -2381,7 +2371,7 @@ mod set_clientinfo_1_session_tests {
     fn play_join_sends_a_valid_commands_tree_frame() {
         let (me, mut peer) = effect_tests::client_pair_with_eid(9_200_001);
         {
-            let mut socket = me.sock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut socket = me.sock.lock_unpoison();
             send_commands_tree(&mut socket, 0).expect("the join burst sends the tree");
         }
         let (id, body) = read_frame(&mut peer).expect("the client receives 0x11");
@@ -3005,8 +2995,7 @@ mod config_negotiation_session_tests {
         let _guard = crate::world_guard();
         let has_player = |uuid: [u8; 16]| {
             live_magic_state()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .players
                 .contains_key(&uuid)
         };

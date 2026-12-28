@@ -428,7 +428,7 @@ pub(crate) fn mob_vocalize_tick(mob: &Arc<Mob>) {
     let Some(row) = sound_row(mob.etype) else {
         return;
     };
-    let (x, y, z, ..) = *lk(&mob.pos);
+    let (x, y, z, ..) = *mob.pos.lock_unpoison();
     // `Mob.R()` — `getAmbientSoundInterval` defaults to 80 when the type does
     // not override it; a null/missing artifact value means "no override".
     let interval = match row.get("ambient_interval") {
@@ -758,10 +758,9 @@ mod entity_sound_tests {
         let (client, mut peer) = crate::effect_tests::client_pair_with_eid(970_600);
         client
             .seen
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(mob_eid);
-        lk(clients()).push(Arc::new(client));
+        clients().lock_unpoison().push(Arc::new(client));
         let mob = test_mob(mob_eid, "zombie");
         emit_entity_sound(&mob, "death");
         let packets = drain_peer(&mut peer);
@@ -785,10 +784,9 @@ mod entity_sound_tests {
         let (client, mut peer) = crate::effect_tests::client_pair_with_eid(970_601);
         client
             .seen
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(mob_eid);
-        lk(clients()).push(Arc::new(client));
+        clients().lock_unpoison().push(Arc::new(client));
         let mob = test_mob(mob_eid, "cow");
         mob_hurt_sound(&mob);
         let packets = drain_peer(&mut peer);

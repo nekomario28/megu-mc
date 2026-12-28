@@ -423,13 +423,12 @@ fn villager_type_id(name: &str) -> Option<i32> {
 /// Profession enum order matches the `VillagerProfession` registry order;
 /// `VillagerLevel` discriminants are 1..=5.
 fn villager_meta_triple(mob: &Mob) -> (i32, i32, i32) {
-    let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let (x, y, z, ..) = *mob.pos.lock_unpoison();
     let kind = mob_meta_rolls_for(mob)
         .villager_kind
         .unwrap_or_else(|| villager_kind_at(mob.dim, x, y, z));
     let (profession, level) = live_villagers()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&mob.eid)
         .map(|v| (v.profession as i32, v.level() as i32))
         .unwrap_or((0, 1));
@@ -586,7 +585,7 @@ fn mob_meta_rolls_for(mob: &Mob) -> MobMetaRolls {
 }
 
 fn mob_biome_name(mob: &Mob) -> Option<String> {
-    let (x, y, z, _, _) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let (x, y, z, _, _) = *mob.pos.lock_unpoison();
     worldgen::biome_name_at_dim_lockfree(mob.dim, x as i32, y as i32, z as i32)
 }
 
@@ -758,7 +757,7 @@ fn cat_spawn_variant(mob: &Mob) -> Option<u32> {
 /// `Cat.finalizeSpawn`'s `getStructureWithPieceAt(pos,
 /// StructureTags.CATS_SPAWN_AS_BLACK)` probe.
 fn cat_in_black_structure(mob: &Mob) -> bool {
-    let (x, y, z, _, _) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let (x, y, z, _, _) = *mob.pos.lock_unpoison();
     let wanted: std::collections::HashSet<String> =
         datapack_tag_members("worldgen/structure", "cats_spawn_as_black")
             .into_iter()
@@ -811,8 +810,7 @@ fn synced_registry_bodies(kind: &str) -> HashMap<String, String> {
         }
     }
     let registry = dynamic_registries()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     match kind {
         "wolf_variant" => {
             for (id, entry) in &registry.wolf_variant {
@@ -1254,8 +1252,8 @@ fn roll_mob_meta(mob: &Mob, wool_record: Option<u8>) -> MobMetaRolls {
         "dolphin" => {
             // `Dolphin.finalizeSpawn`: initialize max air supply (4800 ticks)
             // and zero pitch (`setXRot(0.0F)`).
-            *mob.air.lock().unwrap_or_else(|e| e.into_inner()) = 4_800;
-            mob.pos.lock().unwrap_or_else(|e| e.into_inner()).4 = 0.0;
+            *mob.air.lock_unpoison() = 4_800;
+            mob.pos.lock_unpoison().4 = 0.0;
         }
         "hoglin" => {
             // `Hoglin.finalizeSpawn`: flat 20% baby roll (`nextFloat() < 0.2F`).
@@ -1305,7 +1303,7 @@ fn roll_mob_meta(mob: &Mob, wool_record: Option<u8>) -> MobMetaRolls {
         "shulker" => {
             // `Shulker.finalizeSpawn`: zeros rotation (`setYRot(0.0F)`,
             // `setXRot(0.0F)`) and keeps default `ATTACH_FACE = Direction.DOWN`.
-            let mut pos = mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pos = mob.pos.lock_unpoison();
             pos.3 = 0.0;
             pos.4 = 0.0;
         }
@@ -1334,7 +1332,7 @@ fn roll_mob_meta(mob: &Mob, wool_record: Option<u8>) -> MobMetaRolls {
         "turtle" => {
             // `Turtle.finalizeSpawn`: `setHomePos(blockPosition())` anchors
             // `TurtleLayEggGoal` to the spawn beach.
-            let (x, y, z, _, _) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let (x, y, z, _, _) = *mob.pos.lock_unpoison();
             note_turtle_spawn(mob.eid, (x, y, z));
         }
         "vex" => {
@@ -1595,8 +1593,7 @@ fn pick_bred_parent_variant<T: Copy>(self_v: T, mate_v: T) -> T {
 /// is held (the guard cannot outlive the expression).
 fn pet_meta_fields(eid: i32) -> Option<(bool, Option<[u8; 16]>, u8)> {
     live_mob_states()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&eid)
         .and_then(|state| match &state.behavior {
             Some(MobBehaviorState::Wolf(pet))
@@ -1631,8 +1628,7 @@ fn push_nondefault(out: &mut Vec<MetaEntry>, index: u8, value: MetaValue, is_def
 /// entity's NBT extras (`Entity.DATA_CUSTOM_NAME_VISIBLE` defaults to `false`).
 fn mob_custom_name_visible(eid: i32) -> bool {
     data_entity_extras()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&format!("e:{eid}"))
         .and_then(|tag| tag.get("CustomNameVisible"))
         .and_then(data_nbt_f64)
@@ -1677,7 +1673,7 @@ fn mob_metadata_entries(mob: &Mob) -> Vec<MetaEntry> {
     // `LivingEntity.DATA_HEALTH_ID` (9, float): define default is 1.0f and
     // `LivingEntity`'s constructor sets it to `getMaxHealth()`, so every live
     // mob with `hp != 1.0` carries index 9 in `getNonDefaultValues()`.
-    let hp = *mob.hp.lock().unwrap_or_else(|e| e.into_inner());
+    let hp = *mob.hp.lock_unpoison();
     push_nondefault(
         &mut out,
         9,
@@ -1688,8 +1684,7 @@ fn mob_metadata_entries(mob: &Mob) -> Vec<MetaEntry> {
     // `Mob.DATA_MOB_FLAGS_ID` (15, byte): bit 0 = NoAI, bit 1 = LeftHanded.
     if short != "armor_stand" {
         let no_ai = data_entity_extras()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(&format!("e:{}", mob.eid))
             .and_then(|tag| tag.get("NoAI"))
             .and_then(data_nbt_f64)
@@ -1700,8 +1695,7 @@ fn mob_metadata_entries(mob: &Mob) -> Vec<MetaEntry> {
 
     // `Blaze.DATA_FLAGS` (16, byte): bit 0 is the charged state.
     let blaze_charged = live_mob_states()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&mob.eid)
         .is_some_and(|state| state.blaze_charged);
     if blaze_charged {
@@ -1884,8 +1878,7 @@ fn mob_metadata_entries(mob: &Mob) -> Vec<MetaEntry> {
         }
         "slime" | "magma_cube" => {
             if let Some(MobBehaviorState::Slime { behavior, .. }) = live_mob_states()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&mob.eid)
                 .and_then(|state| state.behavior.as_ref())
             {
@@ -1895,8 +1888,7 @@ fn mob_metadata_entries(mob: &Mob) -> Vec<MetaEntry> {
         }
         "shulker" => {
             let peek = live_mob_states()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&mob.eid)
                 .and_then(|state| match &state.behavior {
                     Some(MobBehaviorState::Shulker(behavior)) => Some(behavior.peek()),
@@ -1913,8 +1905,7 @@ fn mob_metadata_entries(mob: &Mob) -> Vec<MetaEntry> {
         }
         "armadillo" => {
             let state = live_mob_states()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&mob.eid)
                 .and_then(|s| match &s.behavior {
                     Some(MobBehaviorState::Armadillo(behavior)) => Some(behavior.state),
@@ -2067,8 +2058,7 @@ fn sheep_wool_color(eid: i32) -> u8 {
     explicit
         .or_else(|| {
             data_entity_extras()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&format!("e:{eid}"))
                 .and_then(|tag| tag.get("Color"))
                 .and_then(|v| match v {
@@ -3114,11 +3104,11 @@ mod tests {
             let rolls = roll_mob_meta(&mob, None);
             match name {
                 "dolphin" => {
-                    assert_eq!(*mob.air.lock().unwrap_or_else(|e| e.into_inner()), 4_800);
-                    assert_eq!(mob.pos.lock().unwrap_or_else(|e| e.into_inner()).4, 0.0);
+                    assert_eq!(*mob.air.lock_unpoison(), 4_800);
+                    assert_eq!(mob.pos.lock_unpoison().4, 0.0);
                 }
                 "shulker" => {
-                    let (_, _, _, yaw, pitch) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                    let (_, _, _, yaw, pitch) = *mob.pos.lock_unpoison();
                     assert_eq!((yaw, pitch), (0.0, 0.0));
                 }
                 "turtle" => {

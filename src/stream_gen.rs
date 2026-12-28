@@ -33,6 +33,7 @@
 //!   encode's `take_published`, the sky-floor scan's `cell_source`, and
 //!   `block_at_cached`/`stored_state` readers answer without the generator lock.
 
+use megu_core::MutexExt;
 use crate::worldgen::{self, DimId, Gen, PrefetchedTerrain};
 use megu_core::coords::CoordMap;
 use std::collections::{BTreeMap, VecDeque};
@@ -94,7 +95,7 @@ struct TicketInner {
 
 impl TicketInner {
     fn resolve(&self, ok: bool) {
-        *self.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(ok);
+        *self.outcome.lock_unpoison() = Some(ok);
         self.ready.notify_all();
     }
 }
@@ -120,7 +121,7 @@ impl Ticket {
     /// generated it; `false` on any failure — the caller then runs the same
     /// inline path it would have without a ticket.
     pub(crate) fn wait(&self) -> bool {
-        let mut outcome = self.0.outcome.lock().unwrap_or_else(|e| e.into_inner());
+        let mut outcome = self.0.outcome.lock_unpoison();
         loop {
             if let Some(ok) = *outcome {
                 return ok;
@@ -136,7 +137,7 @@ impl Ticket {
     /// generation lane (vanilla `channelInactive` removes the session
     /// immediately).
     pub(crate) fn wait_timeout(&self, dur: std::time::Duration) -> Option<bool> {
-        let mut outcome = self.0.outcome.lock().unwrap_or_else(|e| e.into_inner());
+        let mut outcome = self.0.outcome.lock_unpoison();
         loop {
             if let Some(ok) = *outcome {
                 return Some(ok);
@@ -155,7 +156,7 @@ impl Ticket {
 
     /// The resolved outcome without blocking.
     pub(crate) fn peek(&self) -> Option<bool> {
-        *self.0.outcome.lock().unwrap_or_else(|e| e.into_inner())
+        *self.0.outcome.lock_unpoison()
     }
 }
 
@@ -210,7 +211,7 @@ impl<P> QueueState<P> {
         // waiter parked on a ticket the reset erased would otherwise hang
         // forever — the failed outcome is what makes it take the inline path.
         for t in self.tickets.values() {
-            *t.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(false);
+            *t.outcome.lock_unpoison() = Some(false);
             t.ready.notify_all();
         }
         for (_, (t, _)) in std::mem::take(&mut self.prepared) {
@@ -287,7 +288,7 @@ impl<J: StreamJob> Queue<J> {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, QueueState<J::Prepared>> {
-        self.shared.inner.lock().unwrap_or_else(|e| e.into_inner())
+        self.shared.inner.lock_unpoison()
     }
 
     /// Enqueue `(dim, cx, cz)` for generation at the default priority.
@@ -336,8 +337,7 @@ impl<J: StreamJob> Queue<J> {
                     .filter(|t| t.seq == seq)
                     .is_some_and(|t| {
                         t.outcome
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
+                            .lock_unpoison()
                             .is_some()
                     });
                 if resolved && st.tickets.len() >= self.cap {
@@ -377,7 +377,7 @@ impl<J: StreamJob> Queue<J> {
     /// than parking the caller forever.
     fn ensure_spawned(&self) -> bool {
         *self.spawned.get_or_init(|| {
-            let mut handles = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+            let mut handles = self.handles.lock_unpoison();
             let mut ok = true;
             for i in 0..self.workers {
                 let shared = Arc::clone(&self.shared);
@@ -439,7 +439,7 @@ impl<J: StreamJob> Queue<J> {
         self.join_lanes();
         let mut st = self.lock();
         for (_, (ticket, _)) in std::mem::take(&mut st.prepared) {
-            *ticket.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(false);
+            *ticket.outcome.lock_unpoison() = Some(false);
             ticket.ready.notify_all();
         }
     }
@@ -447,7 +447,7 @@ impl<J: StreamJob> Queue<J> {
     fn join_lanes(&self) {
         let me = std::thread::current().id();
         let mut skipped_self = false;
-        let mut handles = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+        let mut handles = self.handles.lock_unpoison();
         for h in handles.drain(..) {
             // A job that drops the last owner runs inside a lane: it cannot
             // join itself, and that lane has already observed `stopped`.
@@ -495,7 +495,7 @@ impl<J: StreamJob> Drop for Queue<J> {
 
 impl<J: StreamJob> QueueShared<J> {
     fn lock(&self) -> std::sync::MutexGuard<'_, QueueState<J::Prepared>> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+        self.inner.lock_unpoison()
     }
 
     /// Worker loop: claim the next pending ticket, build its pure half, hand it
@@ -931,7 +931,7 @@ impl SectionPool {
             return false;
         }
         {
-            let mut st = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.shared.inner.lock_unpoison();
             if st.stopped || st.outstanding >= self.cap {
                 return false;
             }
@@ -950,7 +950,7 @@ impl SectionPool {
 
     fn ensure_spawned(&self) -> bool {
         *self.spawned.get_or_init(|| {
-            let mut handles = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+            let mut handles = self.handles.lock_unpoison();
             let mut ok = true;
             for i in 0..self.workers {
                 let shared = Arc::clone(&self.shared);
@@ -974,7 +974,7 @@ impl SectionPool {
     /// own ticket, exactly as an in-flight prepare does on the queue above.
     fn shutdown(&self) {
         {
-            let mut st = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.shared.inner.lock_unpoison();
             st.stopped = true;
             for task in std::mem::take(&mut st.queue) {
                 st.outstanding = st.outstanding.saturating_sub(1);
@@ -984,7 +984,7 @@ impl SectionPool {
         self.shared.cv.notify_all();
         let me = std::thread::current().id();
         let mut skipped_self = false;
-        let mut handles = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+        let mut handles = self.handles.lock_unpoison();
         for h in handles.drain(..) {
             if h.thread().id() == me {
                 skipped_self = true;
@@ -1062,7 +1062,7 @@ fn section_worker_loop(shared: Arc<SectionShared>) {
     let _live = LiveGuard(&shared.live);
     loop {
         let task = {
-            let mut st = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = shared.inner.lock_unpoison();
             loop {
                 if let Some(t) = st.queue.pop_front() {
                     break t;
@@ -1081,7 +1081,7 @@ fn section_worker_loop(shared: Arc<SectionShared>) {
         }))
         .unwrap_or(false);
         {
-            let mut st = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = shared.inner.lock_unpoison();
             st.outstanding = st.outstanding.saturating_sub(1);
         }
         if ok {
@@ -1251,8 +1251,7 @@ mod tests {
         }
         fn committed_order(&self) -> Vec<GenKey> {
             self.committed
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .iter()
                 .map(|(k, _)| *k)
                 .collect()
@@ -1263,22 +1262,21 @@ mod tests {
         type Prepared = GenKey;
         fn prepare(&self, key: GenKey) -> Result<GenKey, ()> {
             if let Some(gate) = &self.gate {
-                let mut open = gate.0.lock().unwrap_or_else(|e| e.into_inner());
+                let mut open = gate.0.lock_unpoison();
                 while !*open {
                     open = gate.1.wait(open).unwrap_or_else(|e| e.into_inner());
                 }
             }
             if let Some((gate_key, gate)) = &self.prepare_gate {
                 if *gate_key == key {
-                    let mut open = gate.0.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut open = gate.0.lock_unpoison();
                     while !*open {
                         open = gate.1.wait(open).unwrap_or_else(|e| e.into_inner());
                     }
                 }
             }
             self.prepared_on
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .push((key, std::thread::current().id()));
             if self.fail_prepare.contains(&key) {
                 return Err(());
@@ -1287,12 +1285,11 @@ mod tests {
         }
         fn commit(&self, key: GenKey, _prepared: GenKey, _ticket: Ticket) -> CommitDisposition {
             self.committed
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .push((key, std::thread::current().id()));
             if let Some((gate_key, gate)) = &self.commit_gate {
                 if *gate_key == key {
-                    let mut open = gate.0.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut open = gate.0.lock_unpoison();
                     while !*open {
                         open = gate.1.wait(open).unwrap_or_else(|e| e.into_inner());
                     }
@@ -1328,12 +1325,12 @@ mod tests {
             "equal priorities keep sequence order even when prepares race"
         );
         let job = &q.shared.job;
-        let committed = job.committed.lock().unwrap_or_else(|e| e.into_inner());
+        let committed = job.committed.lock_unpoison();
         for (_, tid) in committed.iter() {
             assert_ne!(*tid, caller, "commits must run on the committer thread");
         }
         drop(committed);
-        let prepared_on = job.prepared_on.lock().unwrap_or_else(|e| e.into_inner());
+        let prepared_on = job.prepared_on.lock_unpoison();
         for (_, tid) in prepared_on.iter() {
             assert_ne!(*tid, caller, "prepares must run on worker threads");
         }
@@ -1354,7 +1351,7 @@ mod tests {
         }
         let far = q.request_priority(key(10), 1, 1_000).unwrap();
         let near = q.request_priority(key(1), 1, 1).unwrap();
-        *gate.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        *gate.0.lock_unpoison() = true;
         gate.1.notify_all();
         assert!(blocker.wait());
         assert!(near.wait());
@@ -1363,8 +1360,7 @@ mod tests {
             .shared
             .job
             .prepared_on
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .map(|(k, _)| *k)
             .collect::<Vec<_>>();
@@ -1395,7 +1391,7 @@ mod tests {
             "a ready near ticket must not wait behind an unprepared far sequence"
         );
         assert_eq!(far.peek(), None, "the stalled far prepare is still unresolved");
-        *gate.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        *gate.0.lock_unpoison() = true;
         gate.1.notify_all();
         assert!(far.wait());
         assert_eq!(
@@ -1427,7 +1423,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let promoted_again = q.request_priority(key(1), 1, 1).unwrap();
-        *commit_gate.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        *commit_gate.0.lock_unpoison() = true;
         commit_gate.1.notify_all();
         assert!(blocker.wait());
         assert!(far.wait());
@@ -1500,7 +1496,7 @@ mod tests {
         // The worker is parked inside the gated prepare, so nothing resolves:
         // the third request must be declined, not queued past the bound.
         assert!(q.request(key(3), 1).is_none());
-        *gate.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        *gate.0.lock_unpoison() = true;
         gate.1.notify_all();
         assert!(a.wait());
         assert!(b.wait());
@@ -1525,7 +1521,7 @@ mod tests {
             None,
             "a gated prepare must report pending, not block"
         );
-        *gate.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        *gate.0.lock_unpoison() = true;
         gate.1.notify_all();
         assert_eq!(
             t.wait_timeout(std::time::Duration::from_secs(5)),
@@ -1681,7 +1677,7 @@ mod tests {
             // the committer already gone, so `shutdown`'s post-join drain is
             // the only thing that can settle the ticket.
             std::thread::sleep(std::time::Duration::from_millis(20));
-            *gate.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            *gate.0.lock_unpoison() = true;
             gate.1.notify_all();
             rx.recv_timeout(std::time::Duration::from_secs(10))
                 .expect("drop must join the in-flight worker");
@@ -1739,7 +1735,7 @@ mod tests {
 
     fn gated_section_run(_dim: DimId, _cx: i32, _cz: i32) -> bool {
         SECTION_IN_FLIGHT.fetch_add(1, Ordering::Relaxed);
-        let mut open = SECTION_GATE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut open = SECTION_GATE.lock_unpoison();
         while !*open {
             open = SECTION_GATE_CV
                 .wait(open)
@@ -1754,7 +1750,7 @@ mod tests {
         // still queued when shutdown drains the FIFO, so it must resolve failed
         // instead of stranding its waiter — while the in-flight chunk finishes
         // and still settles its own ticket.
-        *SECTION_GATE.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        *SECTION_GATE.lock_unpoison() = false;
         SECTION_IN_FLIGHT.store(0, Ordering::Relaxed);
         let pool = SectionPool::new(1, 8, gated_section_run);
         let shared = pool.shared_handle();
@@ -1777,7 +1773,7 @@ mod tests {
                 let _ = tx.send(());
             });
             std::thread::sleep(std::time::Duration::from_millis(20));
-            *SECTION_GATE.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            *SECTION_GATE.lock_unpoison() = true;
             SECTION_GATE_CV.notify_all();
             rx.recv_timeout(std::time::Duration::from_secs(10))
                 .expect("drop must join the parked section worker");

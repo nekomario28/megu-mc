@@ -321,8 +321,7 @@ fn lod_v1_shared() -> &'static Mutex<LodV1Shared> {
 /// per-eid state (`forget_per_eid_state` calls this).
 fn lod_v1_forget(eid: i32) {
     lod_v1_shared()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .buckets
         .remove(&eid);
 }
@@ -332,15 +331,14 @@ fn lod_v1_forget(eid: i32) {
 /// than only on the next epoch-miss.
 fn invalidate_lod_v1_chunk(dim: DimId, cx: i32, cz: i32) {
     lod_v1_shared()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .frames
         .retain(|&(d, x, z, _), _| !(d == dim && x == cx && z == cz));
 }
 
 /// The cached frame for `key` when it is still at the chunk's live epoch.
 fn lod_v1_cached(key: (DimId, i32, i32, u8), epoch: u64) -> Option<Vec<u8>> {
-    let shared = lod_v1_shared().lock().unwrap_or_else(|e| e.into_inner());
+    let shared = lod_v1_shared().lock_unpoison();
     match shared.frames.get(&key) {
         Some(&(at_epoch, _, ref frame)) if at_epoch == epoch => Some(frame.clone()),
         _ => None,
@@ -349,7 +347,7 @@ fn lod_v1_cached(key: (DimId, i32, i32, u8), epoch: u64) -> Option<Vec<u8>> {
 
 /// Whether `eid`'s bucket can spend a token now.
 fn lod_v1_rate_take(eid: i32, now: Instant) -> bool {
-    let mut shared = lod_v1_shared().lock().unwrap_or_else(|e| e.into_inner());
+    let mut shared = lod_v1_shared().lock_unpoison();
     shared
         .buckets
         .entry(eid)
@@ -365,7 +363,7 @@ fn lod_v1_rate_take(eid: i32, now: Instant) -> bool {
 /// epoch — so plain oldest-first keeps this critical section a leaf (no calls
 /// into `chunk_versions`, which `invalidate_lod_v1_chunk` may be holding).
 fn lod_v1_cache_insert(key: (DimId, i32, i32, u8), epoch: u64, frame: &[u8], now: Instant) {
-    let mut shared = lod_v1_shared().lock().unwrap_or_else(|e| e.into_inner());
+    let mut shared = lod_v1_shared().lock_unpoison();
     if shared.frames.len() >= LOD_V1_CACHE_CAP && !shared.frames.contains_key(&key) {
         while shared.frames.len() >= LOD_V1_CACHE_CAP {
             let Some(&oldest) = shared
@@ -412,8 +410,7 @@ fn client_megu_channels() -> &'static Mutex<ClientMeguChannels> {
 /// Whether `eid` advertised `channel` on `minecraft:register`.
 fn client_supports_megu_channel(eid: i32, channel: &str) -> bool {
     client_megu_channels()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&eid)
         .is_some_and(|channels| channels.contains(channel))
 }
@@ -422,8 +419,7 @@ fn client_supports_megu_channel(eid: i32, channel: &str) -> bool {
 /// per-eid state (`forget_per_eid_state` calls this).
 fn client_megu_channels_forget(eid: i32) {
     client_megu_channels()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .remove(&eid);
 }
 
@@ -438,7 +434,7 @@ fn client_megu_channels_register(eid: i32, payload: &[u8]) {
     if names.is_empty() {
         return;
     }
-    let mut map = client_megu_channels().lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = client_megu_channels().lock_unpoison();
     let entry = map.entry(eid).or_default();
     for name in names {
         if entry.len() >= CLIENT_MEGU_CHANNELS_MAX {
@@ -454,7 +450,7 @@ fn client_megu_channels_unregister(eid: i32, payload: &[u8]) {
     if names.is_empty() {
         return;
     }
-    let mut map = client_megu_channels().lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = client_megu_channels().lock_unpoison();
     let empty = match map.get_mut(&eid) {
         Some(entry) => {
             for name in &names {
@@ -484,8 +480,7 @@ fn note_unknown_megu_c2s_channel(channel: &str) {
     let drops = UNKNOWN_MEGU_C2S_DROPS.fetch_add(1, Ordering::Relaxed) + 1;
     let mut reported = UNKNOWN_MEGU_C2S_NAMES
         .get_or_init(|| Mutex::new(std::collections::BTreeSet::new()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     if reported.len() >= UNKNOWN_MEGU_C2S_NAMES_MAX || !reported.insert(channel.to_owned()) {
         return;
     }
@@ -505,7 +500,7 @@ fn lod_v1_register(client: &Client, payload: &[u8]) {
     let mut out = Vec::with_capacity(LOD_V1_CHANNEL.len() + 8);
     write_str(&mut out, "minecraft:register");
     out.extend_from_slice(LOD_V1_CHANNEL.as_bytes());
-    let _ = send_packet(&mut client.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x19, out);
+    let _ = send_packet(&mut client.sock.lock_unpoison(), 0x19, out);
 }
 
 /// A `minecraft:unregister` naming the channel flips the opt-in flag off.
@@ -532,7 +527,7 @@ fn lod_v1_request(client: &Client, payload: &[u8]) {
     }
     let cx = i32::from_le_bytes(payload[5..9].try_into().expect("request cx"));
     let cz = i32::from_le_bytes(payload[9..13].try_into().expect("request cz"));
-    let (px, _, pz, ..) = *client.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let (px, _, pz, ..) = *client.pos.lock_unpoison();
     let near = (i64::from(cx) - i64::from(px.floor() as i32 >> 4))
         .abs()
         .max((i64::from(cz) - i64::from(pz.floor() as i32 >> 4)).abs());
@@ -545,7 +540,7 @@ fn lod_v1_request(client: &Client, payload: &[u8]) {
     if !lod_v1_rate_take(client.eid, now) {
         return;
     }
-    let dim = *client.dim.lock().unwrap_or_else(|e| e.into_inner());
+    let dim = *client.dim.lock_unpoison();
     let key = (dim, cx, cz, resolution);
     let epoch = chunk_version_dim(dim, cx, cz);
     let frame = match lod_v1_cached(key, epoch) {
@@ -567,7 +562,7 @@ fn lod_v1_request(client: &Client, payload: &[u8]) {
     let mut out = Vec::with_capacity(frame.len() + LOD_V1_CHANNEL.len() + 8);
     write_str(&mut out, LOD_V1_CHANNEL);
     out.extend_from_slice(&frame);
-    let _ = send_packet(&mut client.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x19, out);
+    let _ = send_packet(&mut client.sock.lock_unpoison(), 0x19, out);
 }
 
 /// C2S `0x12` (Custom Payload) dispatch. `minecraft:register`,

@@ -17,7 +17,7 @@ thread_local! {
 fn cmd_dim(ctx: &CmdCtx) -> DimId {
     EXEC_DIM
         .with(|d| d.get())
-        .or_else(|| ctx.me.as_ref().map(|c| *c.dim.lock().unwrap_or_else(|e| e.into_inner())))
+        .or_else(|| ctx.me.as_ref().map(|c| *c.dim.lock_unpoison()))
         .unwrap_or(DimId::Overworld)
 }
 fn cmd_anchor() -> u8 {
@@ -131,7 +131,7 @@ fn execute_loot_context(
         }
         ExecuteEntity::Mob(mob) => {
             ctx.this_on_fire =
-                *mob.fire_ticks.lock().unwrap_or_else(|e| e.into_inner()) > 0;
+                *mob.fire_ticks.lock_unpoison() > 0;
             ctx.this_is_baby = is_baby(mob.eid);
             if let Some(ExecTag::String(name)) = execute_entity_extra_nbt()
                 .get(&mob.eid)
@@ -217,7 +217,7 @@ fn execute_location_block(
 /// a score in. An objective it holds none in is absent from the map, which the
 /// evaluator reads as `Scoreboard.getPlayerScoreInfo` answering `null`.
 fn execute_scores_of(holder: &str) -> std::collections::BTreeMap<String, i32> {
-    let board = scoreboard().lock().unwrap_or_else(|e| e.into_inner());
+    let board = scoreboard().lock_unpoison();
     let mut out = std::collections::BTreeMap::new();
     for (objective, scores) in &board.scores {
         if let Some(score) = scores.get(holder) {
@@ -267,7 +267,7 @@ impl ExecuteEntity {
 
     fn dimension(&self) -> DimId {
         match self {
-            Self::Player(player) => *player.dim.lock().unwrap_or_else(|e| e.into_inner()),
+            Self::Player(player) => *player.dim.lock_unpoison(),
             Self::Mob(mob) => mob.dim,
             Self::Other { dimension, .. } => *dimension,
         }
@@ -276,10 +276,10 @@ impl ExecuteEntity {
     fn location(&self) -> ([f64; 3], [f64; 2]) {
         let (x, y, z, yaw, pitch) = match self {
             Self::Player(player) => {
-                let (x, y, z, yaw, pitch, _) = *player.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let (x, y, z, yaw, pitch, _) = *player.pos.lock_unpoison();
                 (x, y, z, yaw, pitch)
             }
-            Self::Mob(mob) => *mob.pos.lock().unwrap_or_else(|e| e.into_inner()),
+            Self::Mob(mob) => *mob.pos.lock_unpoison(),
             Self::Other { pos, .. } => return (*pos, [0.0; 2]),
         };
         ([x, y, z], [f64::from(yaw), f64::from(pitch)])
@@ -288,8 +288,8 @@ impl ExecuteEntity {
     fn eye_height(&self) -> f64 {
         f64::from(match self {
             Self::Player(player) => {
-                let sneaking = *player.sneaking.lock().unwrap_or_else(|e| e.into_inner());
-                let flying = *player.fall_fly.lock().unwrap_or_else(|e| e.into_inner());
+                let sneaking = *player.sneaking.lock_unpoison();
+                let flying = *player.fall_fly.lock_unpoison();
                 player_eye_height(sneaking, flying)
             }
             Self::Mob(mob) => entity_eye_height_1211(mob.etype),
@@ -301,10 +301,10 @@ impl ExecuteEntity {
 
     fn health(&self) -> Option<f32> {
         match self {
-            Self::Player(player) => Some(*player.hp.lock().unwrap_or_else(|e| e.into_inner())),
+            Self::Player(player) => Some(*player.hp.lock_unpoison()),
             Self::Mob(mob) => entity_spec_by_id(mob.etype)
                 .is_some_and(|spec| spec.max_health > 0.0)
-                .then(|| *mob.hp.lock().unwrap_or_else(|e| e.into_inner())),
+                .then(|| *mob.hp.lock_unpoison()),
             Self::Other { .. } => None,
         }
     }
@@ -381,8 +381,7 @@ impl ExecuteEntity {
             }
             .or_else(|| {
                 let extras = data_entity_extras()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                    .lock_unpoison();
                 extras
                     .get(&self.tag_key())
                     .or_else(|| extras.get(&format!("e:{eid}")))
@@ -393,8 +392,7 @@ impl ExecuteEntity {
                 return Some(p.eid);
             }
             mobs()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .iter()
                 .find(|m| m.uuid == bytes)
                 .map(|m| m.eid)
@@ -432,7 +430,7 @@ impl ExecuteEntity {
             return None;
         };
         let owner = {
-            let states = live_mob_states().lock().unwrap_or_else(|e| e.into_inner());
+            let states = live_mob_states().lock_unpoison();
             match states.get(&mob.eid)?.behavior.as_ref()? {
                 MobBehaviorState::Wolf(pet)
                 | MobBehaviorState::Cat(pet)
@@ -452,7 +450,7 @@ impl ExecuteEntity {
         let Self::Mob(mob) = self else {
             return None;
         };
-        let states = live_mob_states().lock().unwrap_or_else(|e| e.into_inner());
+        let states = live_mob_states().lock_unpoison();
         match states.get(&mob.eid)?.behavior.as_ref()? {
             MobBehaviorState::Warden(warden) => warden.target,
             _ => None,
@@ -488,8 +486,7 @@ fn execute_leasher(eid: i32) -> Option<i32> {
 /// out over, one forked source per passenger.
 fn execute_passengers(vehicle: i32) -> Vec<i32> {
     mounts()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .registry
         .passengers_of(vehicle)
         .to_vec()
@@ -502,8 +499,7 @@ fn execute_entities() -> Vec<ExecuteEntity> {
         .collect();
     entities.extend(
         mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .cloned()
             .map(ExecuteEntity::Mob),
@@ -512,8 +508,7 @@ fn execute_entities() -> Vec<ExecuteEntity> {
         ($registry:ident, $kind:literal, $owner:expr) => {
             entities.extend(
                 $registry()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .iter()
                     .map(|e| ExecuteEntity::Other {
                         id: e.eid,
@@ -532,8 +527,7 @@ fn execute_entities() -> Vec<ExecuteEntity> {
     add_entities!(bobbers, "fishing_bobber", |b: &Bobber| Some(b.owner));
     add_entities!(xps, "experience_orb", |_: &Xp| None);
     let arrow_raw: Vec<_> = arrows()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .iter()
         .map(|a| {
             (
@@ -568,7 +562,7 @@ fn execute_entities() -> Vec<ExecuteEntity> {
         .map(|f| (f.eid, [f.x, f.y, f.z], f.owner))
         .collect();
     if !arrow_raw.is_empty() || !sb_raw.is_empty() || !fw_raw.is_empty() {
-        let dims = entity_dims().read().unwrap_or_else(|e| e.into_inner());
+        let dims = entity_dims().read_unpoison();
         for (id, kind, pos, owner) in arrow_raw {
             entities.push(ExecuteEntity::Other {
                 id,
@@ -599,8 +593,7 @@ fn execute_entities() -> Vec<ExecuteEntity> {
     }
     entities.extend(
         eyes()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .map(|e| ExecuteEntity::Other {
                 id: e.eid,
@@ -765,7 +758,7 @@ impl ExecuteSource {
             entities.push(entity.clone());
         }
 
-        let tag_snapshot = tags().lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let tag_snapshot = tags().lock_unpoison().clone();
         let entity_tags: Vec<Vec<&str>> = entities
             .iter()
             .map(|entity| {
@@ -826,7 +819,7 @@ impl ExecuteSource {
             .flatten()
             .collect();
         let score_snapshot: Vec<HashMap<&str, i32>> = {
-            let board = scoreboard().lock().unwrap_or_else(|e| e.into_inner());
+            let board = scoreboard().lock_unpoison();
             entities
                 .iter()
                 .map(|entity| {
@@ -915,7 +908,7 @@ impl ExecuteSource {
                 let (name, level, gamemode) = match entity {
                     ExecuteEntity::Player(player) => {
                         use brigadier::SelectorGameMode::*;
-                        let mode = match *player.gm.lock().unwrap_or_else(|e| e.into_inner()) {
+                        let mode = match *player.gm.lock_unpoison() {
                             1 => Creative,
                             2 => Adventure,
                             3 => Spectator,
@@ -945,8 +938,7 @@ impl ExecuteSource {
                 let advancements = match entity {
                     ExecuteEntity::Player(player) if !advancement_filters.is_empty() => {
                         let tracker = player_advancements()
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
+                            .lock_unpoison();
                         let player_rows = tracker.progress.get(&player.name);
                         let mut map = HashMap::with_capacity(advancement_filters.len());
                         for &req_id in &advancement_filters {
@@ -1033,7 +1025,7 @@ impl ExecuteSource {
                 .collect());
         }
         if target == "*" {
-            let board = scoreboard().lock().unwrap_or_else(|e| e.into_inner());
+            let board = scoreboard().lock_unpoison();
             let mut holders: Vec<_> = board
                 .scores
                 .get(objective)
@@ -1151,7 +1143,7 @@ impl ExecuteSource {
                 {
                     return Err("Invalid summon position".into());
                 }
-                let mut live = mobs().lock().unwrap_or_else(|e| e.into_inner());
+                let mut live = mobs().lock_unpoison();
                 if live.len() >= MOB_CAP {
                     return Err("mob cap reached".into());
                 }
@@ -1225,7 +1217,7 @@ fn execute_chunk_loaded(dim: DimId, x: i32, z: i32) -> bool {
     // Everything below is keyed by the queried dimension, so a Nether or End chunk
     // reports loaded on the same evidence an Overworld chunk does.
     region_guard().is_warm(x, z)
-        || forceloaded().lock().unwrap_or_else(|e| e.into_inner()).contains(&chunk)
+        || forceloaded().lock_unpoison().contains(&chunk)
         || world()
             .read(&(dim, chunk.0, chunk.1))
             .get(&(dim, chunk.0, chunk.1))
@@ -1242,12 +1234,12 @@ fn execute_chunk_loaded(dim: DimId, x: i32, z: i32) -> bool {
         }
         || worldgen::with_gen_dim(dim, |g| g.pop_done.contains(&chunk)).unwrap_or(false)
         || client_snapshot().iter().any(|client| {
-            *client.dim.lock().unwrap_or_else(|e| e.into_inner()) == dim && client.chunks.lock().unwrap_or_else(|e| e.into_inner()).contains(&chunk)
+            *client.dim.lock_unpoison() == dim && client.chunks.lock_unpoison().contains(&chunk)
         })
 }
 
 fn execute_predicate(id: &str, source: &ExecuteSource) -> Option<bool> {
-    let body = predicates().lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned()?;
+    let body = predicates().lock_unpoison().get(id).cloned()?;
     Some(pred_eval(&body, source))
 }
 
@@ -1514,7 +1506,7 @@ fn execute_condition(
             } else {
                 None
             };
-            let board = scoreboard().lock().unwrap_or_else(|e| e.into_inner());
+            let board = scoreboard().lock_unpoison();
             let get = |holder: Option<String>, objective: &str| board.get(&holder?, objective);
             let value = get(holder, objective);
             let matched = match test {
@@ -1537,8 +1529,7 @@ fn execute_condition(
         Biome { pos, biome } => {
             let (x, y, z) = source.block_position(*pos)?;
             let actual = biome_overrides()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&source.dimension)
                 .and_then(|m| m.get(&(x >> 2, y >> 2, z >> 2)))
                 .cloned()
@@ -1716,7 +1707,7 @@ fn execute_items_condition(
             let mut checked_special = false;
             if is_furnace_at_dim(source.dimension, x, y, z) {
                 checked_special = true;
-                if let Some(f) = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).furnace(key) {
+                if let Some(f) = unified_block_entities().lock_unpoison().furnace(key) {
                     let stacks = [(0i16, &f.input), (1, &f.fuel), (2, &f.output)];
                     for (idx, stack) in stacks {
                         if (want_all || want_idx == Some(idx))
@@ -1732,7 +1723,7 @@ fn execute_items_condition(
                 checked_special = true;
                 if let Some(reg) = breg() {
                     let st = block_at_dim(source.dimension, x, y, z);
-                    let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+                    let mut store = unified_block_entities().lock_unpoison();
                     if let Some(BlockEntity::Crafter(entry)) = store.at(reg, key, st) {
                         for (idx, item_opt) in entry.crafter.slots.iter().enumerate() {
                             if want_all || want_idx == Some(idx as i16) {
@@ -1750,8 +1741,7 @@ fn execute_items_condition(
             }) {
                 checked_special = true;
                 if let Some(entry) = unified_block_entities()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .brewing_stand(key)
                 {
                     for (idx, stack) in entry.menu.slots.iter().enumerate() {
@@ -1769,7 +1759,7 @@ fn execute_items_condition(
                 if want_all || want_idx == Some(0) {
                     if let Some(reg) = breg() {
                         let st = block_at_dim(source.dimension, x, y, z);
-                        let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+                        let mut store = unified_block_entities().lock_unpoison();
                         if let Some(BlockEntity::DecoratedPot(pot)) = store.at(reg, key, st) {
                             if let Some(stack) = pot.item.as_ref().and_then(|it| it.to_stack()) {
                                 if execute_item_matches_predicate(&stack, &item_target, &tests) {
@@ -1781,7 +1771,7 @@ fn execute_items_condition(
                 }
             }
             if !checked_special {
-                let store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+                let store = unified_block_entities().lock_unpoison();
                 let Some(slots) = store.container_items((source.dimension, x, y, z)) else {
                     return Ok(None);
                 };
@@ -1806,7 +1796,7 @@ fn execute_items_condition(
                 match entity {
                     ExecuteEntity::Player(player) => {
                         if slot == "enderchest.*" || slot.starts_with("enderchest.") {
-                            let store = entity_containers().lock().unwrap_or_else(|e| e.into_inner());
+                            let store = entity_containers().lock_unpoison();
                             if let Some(ec) = store.get(&EntityContainerKey::EnderChest(player.uuid)) {
                                 if slot == "enderchest.*" {
                                     for stack in ec.values() {
@@ -1827,9 +1817,9 @@ fn execute_items_condition(
                             }
                             continue;
                         }
-                        let held = *player.held.lock().unwrap_or_else(|e| e.into_inner());
+                        let held = *player.held.lock_unpoison();
                         let indices = execute_player_slot_indices(slot, held);
-                        let inv = player.inv.lock().unwrap_or_else(|e| e.into_inner());
+                        let inv = player.inv.lock_unpoison();
                         for idx in indices {
                             if let Some(stack) = inv.get(&idx) {
                                 if execute_item_matches_predicate(stack, &item_target, &tests) {
@@ -1840,7 +1830,7 @@ fn execute_items_condition(
                     }
                     ExecuteEntity::Mob(mob) => {
                         if slot == "horse.saddle" {
-                            let store = entity_containers().lock().unwrap_or_else(|e| e.into_inner());
+                            let store = entity_containers().lock_unpoison();
                             if let Some(stack) = store
                                 .get(&EntityContainerKey::Cart(mob.uuid))
                                 .and_then(|m| m.get(&400))
@@ -1852,7 +1842,7 @@ fn execute_items_condition(
                             continue;
                         }
                         if slot == "contents" {
-                            let store = entity_containers().lock().unwrap_or_else(|e| e.into_inner());
+                            let store = entity_containers().lock_unpoison();
                             if let Some(stack) = store
                                 .get(&EntityContainerKey::Cart(mob.uuid))
                                 .and_then(|m| m.get(&499))
@@ -1864,7 +1854,7 @@ fn execute_items_condition(
                             continue;
                         }
                         if slot == "villager.*" || slot.starts_with("villager.") {
-                            let store = entity_containers().lock().unwrap_or_else(|e| e.into_inner());
+                            let store = entity_containers().lock_unpoison();
                             if let Some(m) = store.get(&EntityContainerKey::Cart(mob.uuid)) {
                                 if slot == "villager.*" {
                                     for idx in 300..308i16 {
@@ -1888,7 +1878,7 @@ fn execute_items_condition(
                             continue;
                         }
                         if slot == "horse.*" || slot.starts_with("horse.") {
-                            let store = entity_containers().lock().unwrap_or_else(|e| e.into_inner());
+                            let store = entity_containers().lock_unpoison();
                             if let Some(m) = store.get(&EntityContainerKey::Cart(mob.uuid)) {
                                 if slot == "horse.*" {
                                     for idx in 500..515i16 {
@@ -1915,7 +1905,7 @@ fn execute_items_condition(
                             .strip_prefix("container.")
                             .and_then(|n| n.parse::<i16>().ok())
                         {
-                            let store = entity_containers().lock().unwrap_or_else(|e| e.into_inner());
+                            let store = entity_containers().lock_unpoison();
                             if let Some(stack) = store
                                 .get(&EntityContainerKey::Cart(mob.uuid))
                                 .and_then(|m| m.get(&c_idx))
@@ -1944,7 +1934,7 @@ fn execute_items_condition(
                         kind: "minecraft:item",
                         ..
                     } if matches!(slot, "contents" | "container.0" | "container.*") => {
-                        let ds = drops().lock().unwrap_or_else(|e| e.into_inner());
+                        let ds = drops().lock_unpoison();
                         if let Some(item) = ds.iter().find(|d| d.eid == *id) {
                             let stack: Stack = (item.item, item.cnt, item.comps.clone());
                             if execute_item_matches_predicate(&stack, &item_target, &tests) {
@@ -2655,8 +2645,7 @@ fn vanilla_block_entity_defaults() -> &'static HashMap<String, BTreeMap<NbtStrin
 
 fn execute_block_data(dim: DimId, pos @ (x, y, z): BlockPos) -> Option<ExecTag> {
     let ov = data_block_overrides()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&(dim, x, y, z))
         .cloned();
     let live = execute_block_data_live(dim, pos);
@@ -2675,7 +2664,7 @@ fn execute_block_data(dim: DimId, pos @ (x, y, z): BlockPos) -> Option<ExecTag> 
 }
 
 fn execute_block_data_live(dim: DimId, (x, y, z): BlockPos) -> Option<ExecTag> {
-    let generated = generated_content().lock().unwrap_or_else(|e| e.into_inner());
+    let generated = generated_content().lock_unpoison();
     if let Some(tag) = generated.spawners.get(&(dim, (x, y, z))) {
         let mut tag = tag.clone();
         if let ExecTag::Compound(fields) = &mut tag {
@@ -2689,7 +2678,7 @@ fn execute_block_data_live(dim: DimId, (x, y, z): BlockPos) -> Option<ExecTag> {
     let state = block_at_dim(dim, x, y, z);
     let block_full_name = breg().map(|reg| reg.name_of(state).to_string());
     let key = (dim, x, y, z);
-    if let Some(furnace) = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).furnace(key) {
+    if let Some(furnace) = unified_block_entities().lock_unpoison().furnace(key) {
         let slots = HashMap::from([
             (0, furnace.input.clone()),
             (1, furnace.fuel.clone()),
@@ -2723,8 +2712,7 @@ fn execute_block_data_live(dim: DimId, (x, y, z): BlockPos) -> Option<ExecTag> {
         return Some(ExecTag::Compound(fields));
     }
     if let Some(stand) = unified_block_entities()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .brewing_stand(key)
     {
         let slots: HashMap<i16, Stack> = stand
@@ -2774,7 +2762,7 @@ fn execute_block_data_live(dim: DimId, (x, y, z): BlockPos) -> Option<ExecTag> {
             return Some(ExecTag::Compound(fields));
         }
     }
-    if let Some(slots) = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).container_items(key) {
+    if let Some(slots) = unified_block_entities().lock_unpoison().container_items(key) {
         let mut fields = block_full_name
             .as_deref()
             .and_then(|full| vanilla_block_entity_defaults().get(full))
@@ -2844,8 +2832,7 @@ fn execute_block_data_live(dim: DimId, (x, y, z): BlockPos) -> Option<ExecTag> {
     }
     if block_full_name.as_deref() == Some("minecraft:comparator") {
         let sig = live_redstone()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(&dim)
             .and_then(|rs| rs.comparator_outputs.get(&RsPos(x, y, z)).copied())
             .unwrap_or(0);
@@ -2999,9 +2986,9 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
         ExecuteEntity::Player(player) => {
             fields.insert(
                 NbtString::text("AbsorptionAmount"),
-                ExecTag::Float((*player.absorb.lock().unwrap_or_else(|e| e.into_inner())).to_bits()),
+                ExecTag::Float((*player.absorb.lock_unpoison()).to_bits()),
             );
-            let on_ground = player.pos.lock().unwrap_or_else(|e| e.into_inner()).5;
+            let on_ground = player.pos.lock_unpoison().5;
             fields.insert(
                 NbtString::text("OnGround"),
                 ExecTag::Byte(i8::from(on_ground)),
@@ -3009,7 +2996,7 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
             fields.insert(
                 NbtString::text("Air"),
                 ExecTag::Short(
-                    (*player.air.lock().unwrap_or_else(|e| e.into_inner())
+                    (*player.air.lock_unpoison()
                         * GAME_TICKS_PER_TICK as i32) as i16,
                 ),
             );
@@ -3021,12 +3008,12 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
             fields.insert(NbtString::text("Fire"), ExecTag::Short(fire_gt as i16));
             fields.insert(
                 NbtString::text("playerGameType"),
-                ExecTag::Int(i32::from(*player.gm.lock().unwrap_or_else(|e| e.into_inner()))),
+                ExecTag::Int(i32::from(*player.gm.lock_unpoison())),
             );
             if let Some((sx, sy, sz, yaw)) =
-                *player.spawn_pt.lock().unwrap_or_else(|e| e.into_inner())
+                *player.spawn_pt.lock_unpoison()
             {
-                let sdim = *player.spawn_dim.lock().unwrap_or_else(|e| e.into_inner());
+                let sdim = *player.spawn_dim.lock_unpoison();
                 fields.insert(NbtString::text("SpawnX"), ExecTag::Int(sx.floor() as i32));
                 fields.insert(NbtString::text("SpawnY"), ExecTag::Int(sy.floor() as i32));
                 fields.insert(NbtString::text("SpawnZ"), ExecTag::Int(sz.floor() as i32));
@@ -3037,12 +3024,12 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
                 );
                 fields.insert(NbtString::text("SpawnForced"), ExecTag::Byte(1));
             }
-            let held = *player.held.lock().unwrap_or_else(|e| e.into_inner());
+            let held = *player.held.lock_unpoison();
             fields.insert(
                 NbtString::text("SelectedItemSlot"),
                 ExecTag::Int(i32::from(held)),
             );
-            let inv = player.inv.lock().unwrap_or_else(|e| e.into_inner());
+            let inv = player.inv.lock_unpoison();
             fields.insert(
                 NbtString::text("Inventory"),
                 stacks_to_items_nbt(&playerdata_slots_to_vanilla(&inv)),
@@ -3065,8 +3052,7 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
             drop(inv);
             let mut ender_items: Vec<ExecTag> = Vec::new();
             if let Some(slots) = entity_containers()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&EntityContainerKey::EnderChest(player.uuid))
             {
                 let mut ordered: Vec<(i16, Stack)> =
@@ -3083,8 +3069,7 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
             fields.insert(NbtString::text("EnderItems"), ExecTag::List(10, ender_items));
             let eff_list: Vec<ExecTag> = player
                 .effs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .iter()
                 .filter_map(|eff| {
                     let eff_name =
@@ -3125,19 +3110,19 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
             fields.insert(
                 NbtString::text("Air"),
                 ExecTag::Short(
-                    (*mob.air.lock().unwrap_or_else(|e| e.into_inner())
+                    (*mob.air.lock_unpoison()
                         * GAME_TICKS_PER_TICK as i32) as i16,
                 ),
             );
             fields.insert(
                 NbtString::text("Fire"),
                 ExecTag::Short(
-                    (*mob.fire_ticks.lock().unwrap_or_else(|e| e.into_inner())
+                    (*mob.fire_ticks.lock_unpoison()
                         * GAME_TICKS_PER_TICK as i32) as i16,
                 ),
             );
             if matches!(kind, "minecraft:creeper" | "minecraft:tnt") {
-                let fuse = *mob.fuse.lock().unwrap_or_else(|e| e.into_inner());
+                let fuse = *mob.fuse.lock_unpoison();
                 let fuse_val = if kind == "minecraft:creeper" && fuse == 0 {
                     30
                 } else {
@@ -3148,7 +3133,7 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
                     ExecTag::Short(fuse_val as i16),
                 );
             }
-            let vel = *mob.vel.lock().unwrap_or_else(|e| e.into_inner());
+            let vel = *mob.vel.lock_unpoison();
             fields.insert(
                 NbtString::text("Motion"),
                 ExecTag::List(6, vel.map(|n| ExecTag::Double(n.to_bits())).into()),
@@ -3218,8 +3203,7 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
             if matches!(kind, "minecraft:hopper_minecart" | "minecraft:chest_minecart") {
                 let mut cart_items: Vec<ExecTag> = Vec::new();
                 if let Some(slots) = entity_containers()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .get(&EntityContainerKey::Cart(mob.uuid))
                 {
                     let mut ordered: Vec<(i16, Stack)> =
@@ -3236,7 +3220,7 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
                 fields.insert(NbtString::text("Items"), ExecTag::List(10, cart_items));
             }
             if kind == "minecraft:hopper_minecart" {
-                let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let (mx, my, mz, ..) = *mob.pos.lock_unpoison();
                 let enabled = !hopper_cart_disabled_by_rail(mob.dim, [mx, my, mz]);
                 fields.insert(NbtString::text("Enabled"), ExecTag::Byte(i8::from(enabled)));
             }
@@ -3363,8 +3347,7 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
                 }
                 "minecraft:slime" | "minecraft:magma_cube" => {
                     if let Some(edge) = live_mob_states()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .lock_unpoison()
                         .get(&mob.eid)
                         .and_then(|st| match st.behavior.as_ref() {
                             Some(MobBehaviorState::Slime { behavior, .. }) => {
@@ -3389,8 +3372,7 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
         } => {
             fields.insert(NbtString::text("OnGround"), ExecTag::Byte(1));
             if let Some(item) = drops()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .iter()
                 .find(|item| item.eid == *id)
                 .and_then(|item| stack_to_nbt(0, &(item.item, item.cnt, item.comps.clone())))
@@ -3432,16 +3414,16 @@ fn execute_read_data(
             let selected = source.select(target)?;
             match selected.as_slice() {
                 [entity] => Some(data_entity_root(entity)),
-                [] => actors().lock().unwrap_or_else(|e| e.into_inner()).get(target).map(|actor| {
+                [] => actors().lock_unpoison().get(target).map(|actor| {
                     execute_nbt_compound([(
                         "Inventory",
-                        stacks_to_items_nbt(&actor.inv.lock().unwrap_or_else(|e| e.into_inner())),
+                        stacks_to_items_nbt(&actor.inv.lock_unpoison()),
                     )])
                 }),
                 _ => return Err("Expected a single data entity".into()),
             }
         }
-        ExecuteDataTarget::Storage(id) => execute_storage().lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned(),
+        ExecuteDataTarget::Storage(id) => execute_storage().lock_unpoison().get(id).cloned(),
     })
 }
 
@@ -3469,14 +3451,13 @@ impl BoundExecuteStore {
                     return Err("No score holders found".into());
                 }
                 scoreboard()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .require_writable(objective)
                     .map_err(scoreboard_command_error)?;
                 BoundExecuteTarget::Score(holders, objective.clone())
             }
             ExecuteStoreTarget::Bossbar { id, field } => {
-                if !bossbars().lock().unwrap_or_else(|e| e.into_inner()).contains_key(id) {
+                if !bossbars().lock_unpoison().contains_key(id) {
                     return Err(format!("Unknown bossbar '{id}'"));
                 }
                 BoundExecuteTarget::Bossbar(id.clone(), *field)
@@ -3544,7 +3525,7 @@ impl BoundExecuteStore {
         };
         match &self.target {
             BoundExecuteTarget::Score(holders, objective) => {
-                let mut board = scoreboard().lock().unwrap_or_else(|e| e.into_inner());
+                let mut board = scoreboard().lock_unpoison();
                 let available = board
                     .scores
                     .get(objective)
@@ -3566,7 +3547,7 @@ impl BoundExecuteStore {
                 }
             }
             BoundExecuteTarget::Bossbar(id, field) => {
-                let mut bars = bossbars().lock().unwrap_or_else(|e| e.into_inner());
+                let mut bars = bossbars().lock_unpoison();
                 let bar = bars
                     .get_mut(id)
                     .ok_or_else(|| format!("Unknown bossbar '{id}'"))?;
@@ -3579,11 +3560,11 @@ impl BoundExecuteStore {
                     .iter()
                     .filter(|player| bar.shown_to(player))
                 {
-                    let _ = send_packet(&mut player.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x0a, packet.clone());
+                    let _ = send_packet(&mut player.sock.lock_unpoison(), 0x0a, packet.clone());
                 }
             }
             BoundExecuteTarget::Storage(id, path, ty, scale) => {
-                let mut storage = execute_storage().lock().unwrap_or_else(|e| e.into_inner());
+                let mut storage = execute_storage().lock_unpoison();
                 let mut data = storage
                     .get(id)
                     .cloned()
@@ -3660,7 +3641,7 @@ fn execute_write_extra_entity_path(
         }
         store.insert(eid, fields.clone());
         drop(store);
-        let mut extras = data_entity_extras().lock().unwrap_or_else(|e| e.into_inner());
+        let mut extras = data_entity_extras().lock_unpoison();
         let entry = extras
             .entry(format!("e:{eid}"))
             .or_insert_with(|| ExecTag::Compound(Default::default()));
@@ -3686,7 +3667,7 @@ fn execute_write_mob_data(mob: &Mob, path: &ExecuteNbtPath, value: &ExecTag) -> 
                         .ok_or("Invalid entity data value")?;
                     let max =
                         entity_spec_by_id(mob.etype).map_or(f32::MAX, |spec| spec.max_health);
-                    *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) =
+                    *mob.hp.lock_unpoison() =
                         (number as f32).clamp(0.0, max);
                     Ok(())
                 }
@@ -3694,7 +3675,7 @@ fn execute_write_mob_data(mob: &Mob, path: &ExecuteNbtPath, value: &ExecTag) -> 
                     let number = execute_nbt_number(value)
                         .filter(|n| n.is_finite())
                         .ok_or("Invalid entity data value")?;
-                    *mob.air.lock().unwrap_or_else(|e| e.into_inner()) =
+                    *mob.air.lock_unpoison() =
                         number as i16 as i32;
                     Ok(())
                 }
@@ -3702,7 +3683,7 @@ fn execute_write_mob_data(mob: &Mob, path: &ExecuteNbtPath, value: &ExecTag) -> 
                     let number = execute_nbt_number(value)
                         .filter(|n| n.is_finite())
                         .ok_or("Invalid entity data value")?;
-                    *mob.fire_ticks.lock().unwrap_or_else(|e| e.into_inner()) =
+                    *mob.fire_ticks.lock_unpoison() =
                         number as i16 as i32 / GAME_TICKS_PER_TICK as i32;
                     Ok(())
                 }
@@ -3710,7 +3691,7 @@ fn execute_write_mob_data(mob: &Mob, path: &ExecuteNbtPath, value: &ExecTag) -> 
                     let number = execute_nbt_number(value)
                         .filter(|n| n.is_finite())
                         .ok_or("Invalid entity data value")?;
-                    *mob.fuse.lock().unwrap_or_else(|e| e.into_inner()) =
+                    *mob.fuse.lock_unpoison() =
                         (number as i32).clamp(0, i16::MAX as i32);
                     Ok(())
                 }
@@ -3726,40 +3707,40 @@ fn execute_write_mob_data(mob: &Mob, path: &ExecuteNbtPath, value: &ExecTag) -> 
                     .ok_or("Invalid entity data value")?;
                 match (k.as_str(), *index, value) {
                     ("Pos", 0 | -3, ExecTag::Double(_)) => {
-                        mob.pos.lock().unwrap_or_else(|e| e.into_inner()).0 =
+                        mob.pos.lock_unpoison().0 =
                             number.clamp(-30_000_000.0, 30_000_000.0);
                         return Ok(());
                     }
                     ("Pos", 1 | -2, ExecTag::Double(_)) => {
-                        mob.pos.lock().unwrap_or_else(|e| e.into_inner()).1 =
+                        mob.pos.lock_unpoison().1 =
                             number.clamp(-20_000_000.0, 20_000_000.0);
                         return Ok(());
                     }
                     ("Pos", 2 | -1, ExecTag::Double(_)) => {
-                        mob.pos.lock().unwrap_or_else(|e| e.into_inner()).2 =
+                        mob.pos.lock_unpoison().2 =
                             number.clamp(-30_000_000.0, 30_000_000.0);
                         return Ok(());
                     }
                     ("Rotation", 0 | -2, ExecTag::Float(_)) => {
-                        mob.pos.lock().unwrap_or_else(|e| e.into_inner()).3 = number as f32;
+                        mob.pos.lock_unpoison().3 = number as f32;
                         return Ok(());
                     }
                     ("Rotation", 1 | -1, ExecTag::Float(_)) => {
-                        mob.pos.lock().unwrap_or_else(|e| e.into_inner()).4 = number as f32;
+                        mob.pos.lock_unpoison().4 = number as f32;
                         return Ok(());
                     }
                     ("Motion", 0 | -3, ExecTag::Double(_)) => {
-                        mob.vel.lock().unwrap_or_else(|e| e.into_inner())[0] =
+                        mob.vel.lock_unpoison()[0] =
                             number.clamp(-10.0, 10.0);
                         return Ok(());
                     }
                     ("Motion", 1 | -2, ExecTag::Double(_)) => {
-                        mob.vel.lock().unwrap_or_else(|e| e.into_inner())[1] =
+                        mob.vel.lock_unpoison()[1] =
                             number.clamp(-10.0, 10.0);
                         return Ok(());
                     }
                     ("Motion", 2 | -1, ExecTag::Double(_)) => {
-                        mob.vel.lock().unwrap_or_else(|e| e.into_inner())[2] =
+                        mob.vel.lock_unpoison()[2] =
                             number.clamp(-10.0, 10.0);
                         return Ok(());
                     }
@@ -3790,7 +3771,7 @@ fn execute_write_other_entity_data(
                         .filter(|n| n.is_finite())
                         .ok_or("Invalid entity data value")?
                         .clamp(1.0, 99.0) as u8;
-                    let mut ds = drops().lock().unwrap_or_else(|e| e.into_inner());
+                    let mut ds = drops().lock_unpoison();
                     if let Some(drop_item) = ds.iter_mut().find(|d| d.eid == eid) {
                         drop_item.cnt = count;
                         return Ok(());
@@ -3802,7 +3783,7 @@ fn execute_write_other_entity_data(
                     let number = execute_nbt_number(value)
                         .filter(|n| n.is_finite())
                         .ok_or("Invalid entity data value")?;
-                    let mut ds = drops().lock().unwrap_or_else(|e| e.into_inner());
+                    let mut ds = drops().lock_unpoison();
                     if let Some(drop_item) = ds.iter_mut().find(|d| d.eid == eid) {
                         match (*index, value) {
                             (0 | -3, ExecTag::Double(_)) => {
@@ -3842,7 +3823,7 @@ fn execute_write_block_data(
         if matches!(key.as_str(), "id" | "x" | "y" | "z") {
             return Err(unsupported());
         }
-        let mut generated = generated_content().lock().unwrap_or_else(|e| e.into_inner());
+        let mut generated = generated_content().lock_unpoison();
         if let Some(data) = generated.spawners.get_mut(&(dim, pos)) {
             let mut updated = data.clone();
             if !path.set(&mut updated, value) {
@@ -3854,7 +3835,7 @@ fn execute_write_block_data(
         drop(generated);
         let (x, y, z) = pos;
         if is_furnace_at_dim(dim, x, y, z) {
-            unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).with_furnace_mut((dim, x, y, z), |furnace| {
+            unified_block_entities().lock_unpoison().with_furnace_mut((dim, x, y, z), |furnace| {
                 match (key.as_str(), path.0.len()) {
                     ("BurnTime", 1) | ("CookTime", 1) => {
                         let ticks = execute_nbt_number(value).ok_or_else(unsupported)? as i16;
@@ -3877,7 +3858,7 @@ fn execute_write_block_data(
             return Ok(());
         }
         if key == "Items" {
-            let mut containers = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let mut containers = unified_block_entities().lock_unpoison();
             if let Some(slots) = containers.container_items_mut((dim, x, y, z)) {
                 return execute_write_items(slots, path, value);
             }
@@ -3894,8 +3875,7 @@ fn execute_write_block_data(
         if let Some(mut data) = execute_block_data(dim, (x, y, z)) {
             if path.set(&mut data, value) {
                 data_block_overrides()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .insert((dim, x, y, z), data.clone());
                 data_sync_live_block_entity(dim, (x, y, z), &data);
                 return Ok(());
@@ -4228,7 +4208,7 @@ fn execute_run(
             if entities.is_empty() {
                 return Err("No entity was found".into());
             }
-            let tags = tags().lock().unwrap_or_else(|e| e.into_inner());
+            let tags = tags().lock_unpoison();
             let mut unique: std::collections::HashSet<&str> = std::collections::HashSet::new();
             for entity in &entities {
                 if let Some(set) = tags.get(&entity.tag_key()) {
@@ -4241,7 +4221,7 @@ fn execute_run(
         }
         ("tag", [target, action @ ("add" | "remove"), tag]) => {
             let entities = source.select(target)?;
-            let mut tags = tags().lock().unwrap_or_else(|e| e.into_inner());
+            let mut tags = tags().lock_unpoison();
             let count = entities
                 .iter()
                 .filter(|entity| {
@@ -4261,7 +4241,7 @@ fn execute_run(
         }
         ("kill", [] | ["@s"]) => {
             if let Some(ExecuteEntity::Mob(mob)) = &source.entity {
-                let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let (x, y, z, ..) = *mob.pos.lock_unpoison();
                 kill_mob_memory_credit(mob.eid, mob.etype, x, y, z);
                 return Ok(1);
             }
@@ -4356,7 +4336,7 @@ fn execute_run(
                         None
                     } else if args.len() == 6 {
                         let cur = {
-                            let p = mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                            let p = mob.pos.lock_unpoison();
                             (p.3, p.4)
                         };
                         let parse_ang = |tok: &str, base: f32| -> Option<f32> {
@@ -4391,7 +4371,7 @@ fn execute_run(
                     };
                     if args.len() == 4 || explicit_rot.is_some() {
                         let (yaw, pitch) = {
-                            let mut p = mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut p = mob.pos.lock_unpoison();
                             p.0 = tx;
                             p.1 = ty;
                             p.2 = tz;
@@ -4467,7 +4447,7 @@ fn execute_run_scoreboard(
     if holders.is_empty() || sources.is_empty() {
         return Err("No score holders found".into());
     }
-    let mut board = scoreboard().lock().unwrap_or_else(|e| e.into_inner());
+    let mut board = scoreboard().lock_unpoison();
     let mut result = 0i32;
     let mut replies = Vec::new();
     let mut resolved = args.to_vec();
@@ -4498,7 +4478,7 @@ fn execute_run_scoreboard(
     drop(board);
     if let Some(client) = s {
         let _ = send_packet(
-            &mut client.sock.lock().unwrap_or_else(|e| e.into_inner()),
+            &mut client.sock.lock_unpoison(),
             0x6c,
             system_chat(&replies.join("; ")),
         );
@@ -4625,7 +4605,7 @@ fn block_tag_has(tag: &str, st: u32, depth: usize) -> bool {
         return false;
     }
     let members = {
-        let map = block_tags().lock().unwrap_or_else(|e| e.into_inner());
+        let map = block_tags().lock_unpoison();
         map.get(tag).cloned()
     };
     let Some(members) = members else {
@@ -4795,7 +4775,7 @@ mod execute_dimension_tests {
         let _guard = crate::world_guard();
 
         let base = {
-            let mut live = crate::packs().lock().unwrap_or_else(|e| e.into_inner());
+            let mut live = crate::packs().lock_unpoison();
             let base = live.len();
             let mut functions = std::collections::HashMap::new();
             for (id, lines) in [
@@ -4828,7 +4808,7 @@ mod execute_dimension_tests {
             run("/execute if function test:macro"),
             run("/execute if function test:missing"),
         ];
-        crate::packs().lock().unwrap_or_else(|e| e.into_inner()).truncate(base);
+        crate::packs().lock_unpoison().truncate(base);
         assert_eq!(
             replies,
             [
@@ -4898,8 +4878,7 @@ mod execute_dimension_tests {
         let mut lines: SignLines = Default::default();
         lines[0] = "Hello".to_owned();
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .with_sign_mut((DimId::Nether, 56, 80, 40), false, |sign| {
                 sign.front_lines = lines;
             });
@@ -4945,8 +4924,7 @@ mod execute_store_tests {
 
     fn stored_score(holder: &str, objective: &str) -> Option<i32> {
         scoreboard()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(holder, objective)
     }
 
@@ -4989,8 +4967,7 @@ mod execute_store_tests {
         );
         assert_eq!(stored_score("holder", "typed"), Some(0));
         scoreboard()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove_objective("typed");
     }
 
@@ -5002,8 +4979,7 @@ mod execute_store_tests {
         client.name = "typed_target".into();
         let player = Arc::new(client);
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(player.clone());
         assert_eq!(
             console("/scoreboard objectives add typed dummy"),
@@ -5018,12 +4994,10 @@ mod execute_store_tests {
         );
         assert_eq!(stored_score("holder", "typed"), Some(5));
         scoreboard()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove_objective("typed");
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|c| c.eid != 7161);
         drop(receiver);
     }
@@ -5046,8 +5020,7 @@ mod execute_on_relation_tests {
             None,
         );
         mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(mob.clone());
         mob
     }
@@ -5057,7 +5030,7 @@ mod execute_on_relation_tests {
     }
 
     fn mount_test_passenger(vehicle: i32, passenger: i32) {
-        let mut live = mounts().lock().unwrap_or_else(|e| e.into_inner());
+        let mut live = mounts().lock_unpoison();
         live.registry
             .register_vehicle(vehicle, VehicleKind::Boat, [0.0, 80.0, 0.0]);
         live.registry.register_rider(passenger, [0.0, 80.0, 0.0]);
@@ -5067,12 +5040,12 @@ mod execute_on_relation_tests {
     }
 
     fn unmount_test_passenger(passenger: i32) {
-        let mut live = mounts().lock().unwrap_or_else(|e| e.into_inner());
+        let mut live = mounts().lock_unpoison();
         live.registry.dismount(passenger);
     }
 
     fn forget_test_vehicle(vehicle: i32) {
-        let mut live = mounts().lock().unwrap_or_else(|e| e.into_inner());
+        let mut live = mounts().lock_unpoison();
         live.registry.kinds.remove(&vehicle);
         live.registry.positions.remove(&vehicle);
         live.registry.passengers.remove(&vehicle);
@@ -5151,8 +5124,7 @@ mod execute_on_relation_tests {
         client.name = "execute_on_holder".into();
         let player = Arc::new(client);
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(player.clone());
         mount_test_passenger(boat.eid, player.eid);
         let boat_entity = ExecuteEntity::Mob(boat.clone());
@@ -5195,8 +5167,7 @@ mod execute_on_relation_tests {
         // `owner` is the tamed pet's owner uuid resolved to the live client.
         let wolf = spawn_test_mob(122);
         if let Some(MobBehaviorState::Wolf(pet)) = live_mob_states()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get_mut(&wolf.eid)
             .and_then(|state| state.behavior.as_mut())
         {
@@ -5217,8 +5188,7 @@ mod execute_on_relation_tests {
             .related(ExecuteRelation::Target)
             .is_empty());
         if let Some(MobBehaviorState::Warden(behavior)) = live_mob_states()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get_mut(&warden.eid)
             .and_then(|state| state.behavior.as_mut())
         {
@@ -5239,8 +5209,7 @@ mod execute_on_relation_tests {
         forget_test_mob(wolf.eid);
         forget_test_mob(boat.eid);
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|c| c.eid != 9611);
         drop(receiver);
     }
@@ -5257,8 +5226,7 @@ mod execute_function_frame_tests {
     /// be dropped by name without disturbing another test's packs.
     fn install_pack(name: &str, functions: Vec<(String, Vec<String>)>) {
         packs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(Datapack {
                 name: name.to_owned(),
                 functions: functions.into_iter().collect(),
@@ -5269,8 +5237,7 @@ mod execute_function_frame_tests {
 
     fn drop_pack(name: &str) {
         packs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|pack| pack.name != name);
     }
 
@@ -5350,8 +5317,7 @@ mod execute_function_frame_tests {
             )],
         );
         let previous = command_gamerules()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert("maxCommandChainLength", 32);
         let mut ran = 0usize;
         let result = execute_function_run("a9f:loop", None, &mut |_| {
@@ -5361,14 +5327,12 @@ mod execute_function_frame_tests {
         match previous {
             Some(value) => {
                 command_gamerules()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .insert("maxCommandChainLength", value);
             }
             None => {
                 command_gamerules()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .remove("maxCommandChainLength");
             }
         }
@@ -5402,12 +5366,10 @@ mod execute_function_frame_tests {
             &mut None,
         );
         let score = scoreboard()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get("holder", "a9f");
         scoreboard()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove_objective("a9f");
         drop_pack("a9f-run");
         assert_eq!(failed, "Function a9f:greet could not be instantiated");
@@ -5544,8 +5506,7 @@ mod execute_predicate_owner_tests {
     fn execute_if_predicate_resolves_through_the_one_registry() {
         let _world = crate::world_guard();
         predicates()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(
                 "a9f:always".to_string(),
                 r#"{"condition":"minecraft:inverted","term":{"condition":"minecraft:random_chance","chance":0.0}}"#
@@ -5553,8 +5514,7 @@ mod execute_predicate_owner_tests {
             );
         let reply = run_command_ctx(&console(), "/execute if predicate a9f:always", &mut None);
         predicates()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove("a9f:always");
         assert_eq!(reply, "Test passed");
     }
@@ -5565,7 +5525,7 @@ mod execute_predicate_owner_tests {
     fn a_predicate_reference_cycle_is_recorded() {
         let _world = crate::world_guard();
         {
-            let mut bodies = predicates().lock().unwrap_or_else(|e| e.into_inner());
+            let mut bodies = predicates().lock_unpoison();
             bodies.insert(
                 "a9f:loop_a".to_string(),
                 r#"{"condition":"minecraft:reference","name":"a9f:loop_b"}"#.to_string(),
@@ -5582,7 +5542,7 @@ mod execute_predicate_owner_tests {
         );
         let cycles = crate::chest_loot::loot_test_support::loot_reference_cycles();
         {
-            let mut bodies = predicates().lock().unwrap_or_else(|e| e.into_inner());
+            let mut bodies = predicates().lock_unpoison();
             bodies.remove("a9f:loop_a");
             bodies.remove("a9f:loop_b");
         }
@@ -5683,7 +5643,7 @@ mod execute_predicate_owner_tests {
         // Block container wildcard match.
         let key = (DimId::Overworld, 710, 64, 710);
         {
-            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let mut store = unified_block_entities().lock_unpoison();
             let mut map = HashMap::new();
             map.insert(0i16, (diamond, 3, Vec::new()));
             map.insert(4i16, (diamond, 4, Vec::new()));
@@ -5704,7 +5664,7 @@ mod execute_predicate_owner_tests {
         let count = execute_items_condition(&source, &ExecuteItemsTarget::Block(pos), "container.*", "*")
             .expect("container.* succeeds");
         assert_eq!(count, Some(7));
-        unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).remove(key);
+        unified_block_entities().lock_unpoison().remove(key);
     }
 
     #[test]
@@ -5737,8 +5697,7 @@ mod execute_predicate_owner_tests {
             dimension: DimId::Overworld,
         };
         tags()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .entry(entity.tag_key())
             .or_default()
             .insert("w26_tag".to_owned());
@@ -5755,8 +5714,7 @@ mod execute_predicate_owner_tests {
         execute_entity_extra_nbt()
             .remove(&eid);
         tags()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&entity.tag_key());
     }
 

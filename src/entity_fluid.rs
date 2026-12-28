@@ -903,7 +903,7 @@ fn mob_fluid_travel_tick(
 ) -> Option<FluidTravelOutcome> {
     let (w, h) = mob_dimensions(m.etype);
     let pos = [mp.0, mp.1, mp.2];
-    let mut vel = *m.vel.lock().unwrap_or_else(|e| e.into_inner());
+    let mut vel = *m.vel.lock_unpoison();
     let (water, lava) = mob_fluid_states_vel_dim(m.dim, m.etype, pos, vel);
     let (kind, state) = if water.in_fluid {
         (EntityFluidKind::Water, water)
@@ -911,7 +911,7 @@ fn mob_fluid_travel_tick(
         (EntityFluidKind::Lava, lava)
     } else {
         if vel != [0.0; 3] {
-            *m.vel.lock().unwrap_or_else(|e| e.into_inner()) = [0.0; 3];
+            *m.vel.lock_unpoison() = [0.0; 3];
         }
         return None;
     };
@@ -958,7 +958,7 @@ fn mob_fluid_travel_tick(
     mp.0 += out.moved[0];
     mp.1 += out.moved[1];
     mp.2 += out.moved[2];
-    *m.vel.lock().unwrap_or_else(|e| e.into_inner()) = out.vel;
+    *m.vel.lock_unpoison() = out.vel;
     Some(out)
 }
 
@@ -1199,11 +1199,11 @@ mod entity_fluid_tests {
             // restore, with each mutex guard scoped to its own statement.
             let world = world().take_all();
             let mobs = {
-                let mut guard = mobs().lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = mobs().lock_unpoison();
                 std::mem::take(&mut *guard)
             };
             let region = {
-                let mut guard = region().lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = region().lock_unpoison();
                 std::mem::take(&mut *guard)
             };
             Self { world, mobs, region }
@@ -1213,8 +1213,8 @@ mod entity_fluid_tests {
     impl std::ops::Drop for FluidTestWorldSnapshot {
         fn drop(&mut self) {
             world().restore_all(std::mem::take(&mut self.world));
-            *mobs().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.mobs);
-            *region().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.region);
+            *mobs().lock_unpoison() = std::mem::take(&mut self.mobs);
+            *region().lock_unpoison() = std::mem::take(&mut self.region);
         }
     }
 
@@ -1763,7 +1763,7 @@ mod entity_fluid_tests {
         });
         set_block(6, 60, 0, 80); // 1-deep water over stone at y=59
         {
-            let mut mp = cow_water.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let mut mp = cow_water.pos.lock_unpoison();
             crate::sky_tower_parity_tests::mob_snap_y(&cow_water, &mut mp);
             assert!(
                 (mp.1 - 60.0).abs() < 1e-6,
@@ -1771,7 +1771,7 @@ mod entity_fluid_tests {
             );
         }
         assert_eq!(
-            *cow_water.hp.lock().unwrap_or_else(|e| e.into_inner()),
+            *cow_water.hp.lock_unpoison(),
             10.0,
             "landing in water must reset fall distance and deal 0 fall damage"
         );
@@ -1794,11 +1794,11 @@ mod entity_fluid_tests {
             air: Mutex::new(server_ticks(AIR_SUPPLY_GT) as i32),
         });
         {
-            let mut mp = cow_dry.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let mut mp = cow_dry.pos.lock_unpoison();
             crate::sky_tower_parity_tests::mob_snap_y(&cow_dry, &mut mp);
             assert!((mp.1 - 60.0).abs() < 1e-6);
         }
-        assert_eq!(*cow_dry.hp.lock().unwrap_or_else(|e| e.into_inner()), 5.0, "8-block dry fall deals 5 dmg");
+        assert_eq!(*cow_dry.hp.lock_unpoison(), 5.0, "8-block dry fall deals 5 dmg");
 
         // Mob water current push + drowning + lava burn in mob_tick.
         // Build a 1x1 channel along +X from x=-2..=2 at y=60 over stone y=59.
@@ -1878,8 +1878,8 @@ mod entity_fluid_tests {
             use_on_resend: Mutex::new(None),
             chunk_warm: Mutex::new(HashMap::new()),
         });
-        let old_clients = std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner()));
-        clients().lock().unwrap_or_else(|e| e.into_inner()).push(dummy_client);
+        let old_clients = std::mem::take(&mut *clients().lock_unpoison());
+        clients().lock_unpoison().push(dummy_client);
         let old_tick = TICK.load(Ordering::Relaxed);
         let old_world_time = WORLD_TIME.load(Ordering::Relaxed);
         TICK.store(server_ticks(10), Ordering::Relaxed);
@@ -1973,7 +1973,7 @@ mod entity_fluid_tests {
             love: Mutex::new(0),
             air: Mutex::new(server_ticks(AIR_SUPPLY_GT) as i32),
         });
-        mobs().lock().unwrap_or_else(|e| e.into_inner()).extend([
+        mobs().lock_unpoison().extend([
             chicken.clone(),
             pig_lava.clone(),
             blaze_lava.clone(),
@@ -1986,31 +1986,31 @@ mod entity_fluid_tests {
 
         WORLD_TIME.store(old_world_time, Ordering::Relaxed);
         TICK.store(old_tick, Ordering::Relaxed);
-        *clients().lock().unwrap_or_else(|e| e.into_inner()) = old_clients;
+        *clients().lock_unpoison() = old_clients;
 
-        assert_eq!(*chicken.air.lock().unwrap_or_else(|e| e.into_inner()), 9, "chicken air must drain in water");
+        assert_eq!(*chicken.air.lock_unpoison(), 9, "chicken air must drain in water");
         assert!(
-            chicken.pos.lock().unwrap_or_else(|e| e.into_inner()).0 > 0.5,
+            chicken.pos.lock_unpoison().0 > 0.5,
             "chicken must be pushed +X by water current: {:?}",
-            *chicken.pos.lock().unwrap_or_else(|e| e.into_inner())
+            *chicken.pos.lock_unpoison()
         );
         assert_eq!(
-            *pig_lava.hp.lock().unwrap_or_else(|e| e.into_inner()),
+            *pig_lava.hp.lock_unpoison(),
             6.0,
             "pig in flowing lava must take 4.0 damage on 10-tick boundary"
         );
         assert_eq!(
-            *blaze_lava.hp.lock().unwrap_or_else(|e| e.into_inner()),
+            *blaze_lava.hp.lock_unpoison(),
             20.0,
             "fire-immune blaze must take 0 lava damage"
         );
         assert_eq!(
-            *zombie_water.fire_ticks.lock().unwrap_or_else(|e| e.into_inner()),
+            *zombie_water.fire_ticks.lock_unpoison(),
             0,
             "zombie daylight burn counter must clear in water"
         );
         assert_eq!(
-            *creeper_water.fuse.lock().unwrap_or_else(|e| e.into_inner()),
+            *creeper_water.fuse.lock_unpoison(),
             8,
             "creeper fuse must NOT be cleared by water contact (7 -> 8, not 0 -> 1)"
         );
@@ -2181,8 +2181,7 @@ mod entity_fluid_tests {
         {
             let mut mp = nether_water_mob
                 .pos
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             assert!(
                 mob_fluid_travel_tick(&nether_water_mob, &mut mp).is_some(),
                 "a Nether mob must detect Nether water even when the Overworld cell is air"
@@ -2203,8 +2202,7 @@ mod entity_fluid_tests {
         {
             let mut mp = nether_lava_mob
                 .pos
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             assert!(
                 mob_fluid_travel_tick(&nether_lava_mob, &mut mp).is_some(),
                 "a Nether mob must detect Nether lava even when the Overworld cell is air"

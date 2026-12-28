@@ -1,26 +1,27 @@
+use megu_core::MutexExt;
 use super::*;
 use crate::effects::*;
 
 #[test]
 fn respawn_reset_clears_transient_state_and_retains_inventory() {
     let (client, _receiver) = client_pair();
-    client.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(45, (1, 1, Vec::new()));
-    client.effs.lock().unwrap_or_else(|e| e.into_inner()).push(Eff { id: 1, amp: 0, left: 100 });
-    *client.absorb.lock().unwrap_or_else(|e| e.into_inner()) = 4.0;
-    *client.air.lock().unwrap_or_else(|e| e.into_inner()) = 0;
-    *client.invulnerable.lock().unwrap_or_else(|e| e.into_inner()) = 10;
-    *client.last_hurt.lock().unwrap_or_else(|e| e.into_inner()) = 5.0;
-    *client.blocking.lock().unwrap_or_else(|e| e.into_inner()) = true;
-    *client.food.lock().unwrap_or_else(|e| e.into_inner()) = 2;
+    client.inv.lock_unpoison().insert(45, (1, 1, Vec::new()));
+    client.effs.lock_unpoison().push(Eff { id: 1, amp: 0, left: 100 });
+    *client.absorb.lock_unpoison() = 4.0;
+    *client.air.lock_unpoison() = 0;
+    *client.invulnerable.lock_unpoison() = 10;
+    *client.last_hurt.lock_unpoison() = 5.0;
+    *client.blocking.lock_unpoison() = true;
+    *client.food.lock_unpoison() = 2;
     reset_player_food(&client);
-    assert!(client.effs.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
-    assert_eq!(*client.absorb.lock().unwrap_or_else(|e| e.into_inner()), 0.0);
-    assert_eq!(*client.air.lock().unwrap_or_else(|e| e.into_inner()), AIR_SUPPLY_GT as i32);
-    assert_eq!(*client.invulnerable.lock().unwrap_or_else(|e| e.into_inner()), 0);
-    assert_eq!(*client.last_hurt.lock().unwrap_or_else(|e| e.into_inner()), 0.0);
-    assert!(!*client.blocking.lock().unwrap_or_else(|e| e.into_inner()));
-    assert_eq!(*client.food.lock().unwrap_or_else(|e| e.into_inner()), 20);
-    assert!(client.inv.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&45));
+    assert!(client.effs.lock_unpoison().is_empty());
+    assert_eq!(*client.absorb.lock_unpoison(), 0.0);
+    assert_eq!(*client.air.lock_unpoison(), AIR_SUPPLY_GT as i32);
+    assert_eq!(*client.invulnerable.lock_unpoison(), 0);
+    assert_eq!(*client.last_hurt.lock_unpoison(), 0.0);
+    assert!(!*client.blocking.lock_unpoison());
+    assert_eq!(*client.food.lock_unpoison(), 20);
+    assert!(client.inv.lock_unpoison().contains_key(&45));
 }
 
 #[test]
@@ -29,10 +30,10 @@ fn attack_speed_effects_change_live_melee_charge() {
     let (client, _receiver) = client_pair();
     let client = Arc::new(client);
     let sword = name_to_item("diamond_sword").unwrap();
-    *client.last_melee.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now() - Duration::from_millis(300);
+    *client.last_melee.lock_unpoison() = Instant::now() - Duration::from_millis(300);
     let normal = melee_charge(&client, sword);
-    client.effs.lock().unwrap_or_else(|e| e.into_inner()).push(Eff { id: 2, amp: 1, left: 100 });
-    *client.last_melee.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now() - Duration::from_millis(300);
+    client.effs.lock_unpoison().push(Eff { id: 2, amp: 1, left: 100 });
+    *client.last_melee.lock_unpoison() = Instant::now() - Duration::from_millis(300);
     let haste = melee_charge(&client, sword);
     assert!(haste > normal * 1.1 && haste < 1.0);
 }
@@ -43,11 +44,11 @@ fn armor_damage_honors_custom_maximum_and_breaks() {
     let client = Arc::new(client);
     let mut comps = Vec::new();
     comp_set_varint(&mut comps, COMP_MAX_DAMAGE, 2);
-    client.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(5, (name_to_item("iron_helmet").unwrap(), 1, comps));
+    client.inv.lock_unpoison().insert(5, (name_to_item("iron_helmet").unwrap(), 1, comps));
     damage_armor(&client, 4.0);
-    assert_eq!(comp_varint(&client.inv.lock().unwrap_or_else(|e| e.into_inner())[&5].2, COMP_DAMAGE), Some(1));
+    assert_eq!(comp_varint(&client.inv.lock_unpoison()[&5].2, COMP_DAMAGE), Some(1));
     damage_armor(&client, 4.0);
-    assert!(!client.inv.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&5));
+    assert!(!client.inv.lock_unpoison().contains_key(&5));
 }
 
 pub(crate) fn player_attack_damage_wire_id(config: &[(i64, Vec<u8>)]) -> Option<i32> {
@@ -203,31 +204,29 @@ fn death_protection_updates_state_and_sends_effect_changes() {
     let totem = name_to_item("totem_of_undying").unwrap();
     client
         .inv
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .insert(45, (totem, 2, Vec::new()));
-    *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
-    client.effs.lock().unwrap_or_else(|e| e.into_inner()).push(Eff {
+    *client.hp.lock_unpoison() = 0.0;
+    client.effs.lock_unpoison().push(Eff {
         id: 18,
         amp: 1,
         left: 80,
     });
     totem_check(&client);
-    assert_eq!(*client.hp.lock().unwrap_or_else(|e| e.into_inner()), 1.0);
+    assert_eq!(*client.hp.lock_unpoison(), 1.0);
     assert_eq!(
-        client.inv.lock().unwrap_or_else(|e| e.into_inner()).get(&45),
+        client.inv.lock_unpoison().get(&45),
         Some(&(totem, 1, Vec::new()))
     );
-    assert_eq!(*client.absorb.lock().unwrap_or_else(|e| e.into_inner()), 8.0);
+    assert_eq!(*client.absorb.lock_unpoison(), 8.0);
     assert_eq!(hurt_absorb(&client, 3.0), 0.0);
-    assert_eq!(*client.absorb.lock().unwrap_or_else(|e| e.into_inner()), 5.0);
+    assert_eq!(*client.absorb.lock_unpoison(), 5.0);
     assert_eq!(hurt_absorb(&client, 7.0), 2.0);
-    assert_eq!(*client.absorb.lock().unwrap_or_else(|e| e.into_inner()), 0.0);
+    assert_eq!(*client.absorb.lock_unpoison(), 0.0);
 
     client
         .sock
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .shutdown(std::net::Shutdown::Write)
         .unwrap();
     let mut changes = Vec::new();
@@ -304,22 +303,22 @@ fn totem_replaces_existing_effects_with_vanilla_grant() {
 #[test]
 fn wither_death_protection_stops_old_effects_and_keeps_new_grants() {
     let (client, _receiver) = client_pair();
-    client.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(
+    client.inv.lock_unpoison().insert(
         45,
         (name_to_item("totem_of_undying").unwrap(), 1, Vec::new()),
     );
     // Start old Absorption I and spend its 4.0 shield before lethal Wither hits:
     // Vanilla Wither drains Absorption before real HP, so an unspent shield would
     // absorb the 1.0 Wither tick instead of triggering death protection.
-    *client.effs.lock().unwrap_or_else(|e| e.into_inner()) = vec![Eff {
+    *client.effs.lock_unpoison() = vec![Eff {
         id: 21,
         amp: 0,
         left: 2,
     }];
     effects::tick_effects(&client);
-    *client.absorb.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
-    *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = 1.0;
-    *client.effs.lock().unwrap_or_else(|e| e.into_inner()) = vec![
+    *client.absorb.lock_unpoison() = 0.0;
+    *client.hp.lock_unpoison() = 1.0;
+    *client.effs.lock_unpoison() = vec![
         Eff {
             id: 21,
             amp: 0,
@@ -337,14 +336,13 @@ fn wither_death_protection_stops_old_effects_and_keeps_new_grants() {
         }, // must not run after death protection removes it
     ];
     effects::tick_effects(&client);
-    assert_eq!(*client.hp.lock().unwrap_or_else(|e| e.into_inner()), 1.0);
-    assert!(!client.inv.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&45));
-    assert_eq!(*client.food.lock().unwrap_or_else(|e| e.into_inner()), 20);
-    assert_eq!(*client.absorb.lock().unwrap_or_else(|e| e.into_inner()), 8.0);
+    assert_eq!(*client.hp.lock_unpoison(), 1.0);
+    assert!(!client.inv.lock_unpoison().contains_key(&45));
+    assert_eq!(*client.food.lock_unpoison(), 20);
+    assert_eq!(*client.absorb.lock_unpoison(), 8.0);
     let mut actual: Vec<_> = client
         .effs
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .iter()
         .map(|e| (e.id, e.amp, e.left))
         .collect();
@@ -355,26 +353,26 @@ fn wither_death_protection_stops_old_effects_and_keeps_new_grants() {
 #[test]
 fn absorption_expiry_removes_unspent_shield() {
     let (client, _receiver) = client_pair();
-    *client.absorb.lock().unwrap_or_else(|e| e.into_inner()) = 8.0;
-    client.effs.lock().unwrap_or_else(|e| e.into_inner()).push(Eff {
+    *client.absorb.lock_unpoison() = 8.0;
+    client.effs.lock_unpoison().push(Eff {
         id: 21,
         amp: 1,
         left: 2,
     });
     effects::tick_effects(&client);
     assert_eq!(
-        *client.absorb.lock().unwrap_or_else(|e| e.into_inner()),
+        *client.absorb.lock_unpoison(),
         8.0,
         "still active before expiry"
     );
     effects::tick_effects(&client);
-    assert!(client.effs.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+    assert!(client.effs.lock_unpoison().is_empty());
     assert_eq!(
         hurt_absorb(&client, 3.0),
         3.0,
         "expired absorption must not intercept damage"
     );
-    assert_eq!(*client.absorb.lock().unwrap_or_else(|e| e.into_inner()), 0.0);
+    assert_eq!(*client.absorb.lock_unpoison(), 0.0);
 }
 
 /// `AbsorptionMobEffect#onEffectStarted` grants the pool once —
@@ -386,8 +384,8 @@ fn absorption_expiry_removes_unspent_shield() {
 #[test]
 fn v1211_absorption_pool_is_granted_once_and_a_spent_pool_ends_the_effect() {
     let (client, _receiver) = client_pair_with_eid(5101);
-    *client.absorb.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
-    *client.effs.lock().unwrap_or_else(|e| e.into_inner()) = vec![Eff {
+    *client.absorb.lock_unpoison() = 0.0;
+    *client.effs.lock_unpoison() = vec![Eff {
         id: 21,
         amp: 0,
         left: 600,
@@ -395,39 +393,38 @@ fn v1211_absorption_pool_is_granted_once_and_a_spent_pool_ends_the_effect() {
 
     effects::tick_effects(&client);
     assert_eq!(
-        *client.absorb.lock().unwrap_or_else(|e| e.into_inner()),
+        *client.absorb.lock_unpoison(),
         4.0,
         "the start grant is 4 * (amplifier + 1)"
     );
 
     // Damage spends the pool; the tick is not what empties it.
     assert_eq!(hurt_absorb(&client, 4.0), 0.0);
-    assert_eq!(*client.absorb.lock().unwrap_or_else(|e| e.into_inner()), 0.0);
+    assert_eq!(*client.absorb.lock_unpoison(), 0.0);
 
     effects::tick_effects(&client);
     assert_eq!(
-        *client.absorb.lock().unwrap_or_else(|e| e.into_inner()),
+        *client.absorb.lock_unpoison(),
         0.0,
         "a spent pool is never refilled on a tick"
     );
     assert!(
         client
             .effs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .is_empty(),
         "a spent pool removes the absorption effect"
     );
 
     // Having lost the effect, a fresh instance is a fresh start grant again.
-    *client.effs.lock().unwrap_or_else(|e| e.into_inner()) = vec![Eff {
+    *client.effs.lock_unpoison() = vec![Eff {
         id: 21,
         amp: 0,
         left: 600,
     }];
     effects::tick_effects(&client);
     assert_eq!(
-        *client.absorb.lock().unwrap_or_else(|e| e.into_inner()),
+        *client.absorb.lock_unpoison(),
         4.0,
         "a re-granted instance starts a new pool"
     );
@@ -439,30 +436,30 @@ fn v1211_absorption_pool_is_granted_once_and_a_spent_pool_ends_the_effect() {
 #[test]
 fn v1211_absorption_reapplication_takes_the_max_and_never_shrinks_the_pool() {
     let (client, _receiver) = client_pair_with_eid(5102);
-    *client.absorb.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
-    *client.effs.lock().unwrap_or_else(|e| e.into_inner()) = vec![Eff {
+    *client.absorb.lock_unpoison() = 0.0;
+    *client.effs.lock_unpoison() = vec![Eff {
         id: 21,
         amp: 2,
         left: 600,
     }];
     effects::tick_effects(&client);
     assert_eq!(
-        *client.absorb.lock().unwrap_or_else(|e| e.into_inner()),
+        *client.absorb.lock_unpoison(),
         12.0,
         "level three grants 4 * 3"
     );
 
     assert_eq!(hurt_absorb(&client, 3.0), 0.0);
-    assert_eq!(*client.absorb.lock().unwrap_or_else(|e| e.into_inner()), 9.0);
+    assert_eq!(*client.absorb.lock_unpoison(), 9.0);
 
-    *client.effs.lock().unwrap_or_else(|e| e.into_inner()) = vec![Eff {
+    *client.effs.lock_unpoison() = vec![Eff {
         id: 21,
         amp: 0,
         left: 600,
     }];
     effects::tick_effects(&client);
     assert_eq!(
-        *client.absorb.lock().unwrap_or_else(|e| e.into_inner()),
+        *client.absorb.lock_unpoison(),
         9.0,
         "a weaker reapplication takes the max, not the smaller grant"
     );
@@ -472,23 +469,23 @@ fn v1211_absorption_reapplication_takes_the_max_and_never_shrinks_the_pool() {
 #[test]
 fn v1211_absorption_upgrade_raises_the_pool_to_the_new_grant() {
     let (client, _receiver) = client_pair_with_eid(5103);
-    *client.absorb.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
-    *client.effs.lock().unwrap_or_else(|e| e.into_inner()) = vec![Eff {
+    *client.absorb.lock_unpoison() = 0.0;
+    *client.effs.lock_unpoison() = vec![Eff {
         id: 21,
         amp: 0,
         left: 600,
     }];
     effects::tick_effects(&client);
-    assert_eq!(*client.absorb.lock().unwrap_or_else(|e| e.into_inner()), 4.0);
+    assert_eq!(*client.absorb.lock_unpoison(), 4.0);
 
-    *client.effs.lock().unwrap_or_else(|e| e.into_inner()) = vec![Eff {
+    *client.effs.lock_unpoison() = vec![Eff {
         id: 21,
         amp: 1,
         left: 600,
     }];
     effects::tick_effects(&client);
     assert_eq!(
-        *client.absorb.lock().unwrap_or_else(|e| e.into_inner()),
+        *client.absorb.lock_unpoison(),
         8.0,
         "level two grants 8"
     );
@@ -500,29 +497,28 @@ fn v1211_absorption_upgrade_raises_the_pool_to_the_new_grant() {
 #[test]
 fn v1211_absorption_expiry_clamps_the_unspent_pool_to_zero() {
     let (client, _receiver) = client_pair_with_eid(5104);
-    *client.absorb.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
-    *client.effs.lock().unwrap_or_else(|e| e.into_inner()) = vec![Eff {
+    *client.absorb.lock_unpoison() = 0.0;
+    *client.effs.lock_unpoison() = vec![Eff {
         id: 21,
         amp: 2,
         left: 3,
     }];
     effects::tick_effects(&client);
-    assert_eq!(*client.absorb.lock().unwrap_or_else(|e| e.into_inner()), 12.0);
+    assert_eq!(*client.absorb.lock_unpoison(), 12.0);
     assert_eq!(hurt_absorb(&client, 5.0), 0.0);
-    assert_eq!(*client.absorb.lock().unwrap_or_else(|e| e.into_inner()), 7.0);
+    assert_eq!(*client.absorb.lock_unpoison(), 7.0);
 
     effects::tick_effects(&client);
     effects::tick_effects(&client);
     assert!(
         client
             .effs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .is_empty(),
         "three ticks carry a three-tick instance out"
     );
     assert_eq!(
-        *client.absorb.lock().unwrap_or_else(|e| e.into_inner()),
+        *client.absorb.lock_unpoison(),
         0.0,
         "expiry clamps the unspent pool to the new maximum"
     );
@@ -535,54 +531,54 @@ fn v1211_absorption_expiry_clamps_the_unspent_pool_to_zero() {
 fn v1211_instant_health_heals_four_per_level_not_a_full_bar() {
     let (client, _receiver) = client_pair();
 
-    *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = 10.0;
-    *client.effs.lock().unwrap_or_else(|e| e.into_inner()) = vec![Eff {
+    *client.hp.lock_unpoison() = 10.0;
+    *client.effs.lock_unpoison() = vec![Eff {
         id: 5,
         amp: 0,
         left: 20,
     }];
     effects::tick_effects(&client);
     assert_eq!(
-        *client.hp.lock().unwrap_or_else(|e| e.into_inner()),
+        *client.hp.lock_unpoison(),
         14.0,
         "instant health I heals 4, not a full bar"
     );
 
-    *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = 10.0;
-    *client.effs.lock().unwrap_or_else(|e| e.into_inner()) = vec![Eff {
+    *client.hp.lock_unpoison() = 10.0;
+    *client.effs.lock_unpoison() = vec![Eff {
         id: 5,
         amp: 1,
         left: 20,
     }];
     effects::tick_effects(&client);
     assert_eq!(
-        *client.hp.lock().unwrap_or_else(|e| e.into_inner()),
+        *client.hp.lock_unpoison(),
         18.0,
         "instant health II heals 8"
     );
 
-    *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = 10.0;
-    *client.effs.lock().unwrap_or_else(|e| e.into_inner()) = vec![Eff {
+    *client.hp.lock_unpoison() = 10.0;
+    *client.effs.lock_unpoison() = vec![Eff {
         id: 6,
         amp: 0,
         left: 20,
     }];
     effects::tick_effects(&client);
     assert_eq!(
-        *client.hp.lock().unwrap_or_else(|e| e.into_inner()),
+        *client.hp.lock_unpoison(),
         4.0,
         "instant damage I deals 6"
     );
 
-    *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = 20.0;
-    *client.effs.lock().unwrap_or_else(|e| e.into_inner()) = vec![Eff {
+    *client.hp.lock_unpoison() = 20.0;
+    *client.effs.lock_unpoison() = vec![Eff {
         id: 6,
         amp: 1,
         left: 20,
     }];
     effects::tick_effects(&client);
     assert_eq!(
-        *client.hp.lock().unwrap_or_else(|e| e.into_inner()),
+        *client.hp.lock_unpoison(),
         8.0,
         "instant damage II deals 12"
     );
@@ -595,11 +591,11 @@ fn v1211_instant_health_heals_four_per_level_not_a_full_bar() {
 #[test]
 fn v1211_creative_effects_still_tick_and_only_damage_is_refused() {
     let (client, _receiver) = client_pair();
-    *client.gm.lock().unwrap_or_else(|e| e.into_inner()) = 1;
-    *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = 10.0;
-    *client.food.lock().unwrap_or_else(|e| e.into_inner()) = 10;
-    *client.sat.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
-    *client.effs.lock().unwrap_or_else(|e| e.into_inner()) = vec![
+    *client.gm.lock_unpoison() = 1;
+    *client.hp.lock_unpoison() = 10.0;
+    *client.food.lock_unpoison() = 10;
+    *client.sat.lock_unpoison() = 0.0;
+    *client.effs.lock_unpoison() = vec![
         Eff {
             id: 5,
             amp: 0,
@@ -619,20 +615,19 @@ fn v1211_creative_effects_still_tick_and_only_damage_is_refused() {
 
     effects::tick_effects(&client);
     assert_eq!(
-        *client.hp.lock().unwrap_or_else(|e| e.into_inner()),
+        *client.hp.lock_unpoison(),
         14.0,
         "instant health still heals a creative player"
     );
     assert_eq!(
-        *client.food.lock().unwrap_or_else(|e| e.into_inner()),
+        *client.food.lock_unpoison(),
         11,
         "saturation still restores food"
     );
     assert_eq!(
         client
             .effs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .len(),
         2,
         "the instant instance acts once and leaves, the rest keep counting down"
@@ -640,8 +635,7 @@ fn v1211_creative_effects_still_tick_and_only_damage_is_refused() {
     assert!(
         client
             .effs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .all(|e| e.id != 5),
         "the instant instance is gone"
@@ -649,19 +643,19 @@ fn v1211_creative_effects_still_tick_and_only_damage_is_refused() {
 
     // The 25th remaining tick is the poison tick; on a creative player it
     // lands but cannot bite.
-    *client.effs.lock().unwrap_or_else(|e| e.into_inner()) = vec![Eff {
+    *client.effs.lock_unpoison() = vec![Eff {
         id: 18,
         amp: 0,
         left: 25,
     }];
     effects::tick_effects(&client);
     assert_eq!(
-        *client.hp.lock().unwrap_or_else(|e| e.into_inner()),
+        *client.hp.lock_unpoison(),
         14.0,
         "poison cannot hurt a creative player"
     );
     assert_eq!(
-        client.effs.lock().unwrap_or_else(|e| e.into_inner())[0].left,
+        client.effs.lock_unpoison()[0].left,
         24,
         "the instance still counts down in creative"
     );
@@ -677,11 +671,11 @@ fn vulnerability_follows_vanillas_invulnerable_time_rule() {
 
     // a first hit applies in full and arms the twenty-tick window
     assert_eq!(damage_after_invulnerability(&c, 5.0), Some((5.0, true)));
-    assert_eq!(*c.invulnerable.lock().unwrap_or_else(|e| e.into_inner()), 20);
-    assert_eq!(*c.last_hurt.lock().unwrap_or_else(|e| e.into_inner()), 5.0);
+    assert_eq!(*c.invulnerable.lock_unpoison(), 20);
+    assert_eq!(*c.last_hurt.lock_unpoison(), 5.0);
 
     // nine ticks later the window is still open (20 -> 11)
-    *c.invulnerable.lock().unwrap_or_else(|e| e.into_inner()) = 11;
+    *c.invulnerable.lock_unpoison() = 11;
     assert_eq!(
         damage_after_invulnerability(&c, 5.0),
         None,
@@ -698,21 +692,21 @@ fn vulnerability_follows_vanillas_invulnerable_time_rule() {
         "a stronger hit applies only the difference without a new hurt event"
     );
     assert_eq!(
-        *c.invulnerable.lock().unwrap_or_else(|e| e.into_inner()),
+        *c.invulnerable.lock_unpoison(),
         11,
         "the difference hit must not refresh the timer"
     );
     assert_eq!(
-        *c.last_hurt.lock().unwrap_or_else(|e| e.into_inner()),
+        *c.last_hurt.lock_unpoison(),
         8.0,
         "the difference hit moves the recorded amount up"
     );
 
     // at ten ticks the full-immunity window is over
-    *c.invulnerable.lock().unwrap_or_else(|e| e.into_inner()) = 10;
+    *c.invulnerable.lock_unpoison() = 10;
     assert_eq!(damage_after_invulnerability(&c, 1.0), Some((1.0, true)));
-    assert_eq!(*c.invulnerable.lock().unwrap_or_else(|e| e.into_inner()), 20);
-    assert_eq!(*c.last_hurt.lock().unwrap_or_else(|e| e.into_inner()), 1.0);
+    assert_eq!(*c.invulnerable.lock_unpoison(), 20);
+    assert_eq!(*c.last_hurt.lock_unpoison(), 1.0);
 }
 
 /// A rejected hit must leave the state it is measured against untouched - the
@@ -721,10 +715,10 @@ fn vulnerability_follows_vanillas_invulnerable_time_rule() {
 fn a_rejected_hit_changes_nothing() {
     let (c, _sock) = client_pair();
     assert_eq!(damage_after_invulnerability(&c, 4.0), Some((4.0, true)));
-    *c.invulnerable.lock().unwrap_or_else(|e| e.into_inner()) = 15;
+    *c.invulnerable.lock_unpoison() = 15;
     assert_eq!(damage_after_invulnerability(&c, 4.0), None);
-    assert_eq!(*c.last_hurt.lock().unwrap_or_else(|e| e.into_inner()), 4.0);
-    assert_eq!(*c.invulnerable.lock().unwrap_or_else(|e| e.into_inner()), 15);
+    assert_eq!(*c.last_hurt.lock_unpoison(), 4.0);
+    assert_eq!(*c.invulnerable.lock_unpoison(), 15);
 }
 
 #[test]
@@ -903,11 +897,11 @@ fn vanilla_food_air_levitation_and_instant_effect_formulas() {
 #[test]
 fn tick_effects_apply_saturation_water_breathing_and_regeneration() {
     let (client, _receiver) = client_pair();
-    *client.food.lock().unwrap_or_else(|e| e.into_inner()) = 18;
-    *client.sat.lock().unwrap_or_else(|e| e.into_inner()) = 4.0;
-    *client.air.lock().unwrap_or_else(|e| e.into_inner()) = 3;
-    *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = 10.0;
-    *client.effs.lock().unwrap_or_else(|e| e.into_inner()) = vec![
+    *client.food.lock_unpoison() = 18;
+    *client.sat.lock_unpoison() = 4.0;
+    *client.air.lock_unpoison() = 3;
+    *client.hp.lock_unpoison() = 10.0;
+    *client.effs.lock_unpoison() = vec![
         Eff {
             id: 22,
             amp: 0,
@@ -927,33 +921,33 @@ fn tick_effects_apply_saturation_water_breathing_and_regeneration() {
 
     effects::tick_effects(&client);
 
-    assert_eq!(*client.food.lock().unwrap_or_else(|e| e.into_inner()), 19);
-    assert_eq!(*client.sat.lock().unwrap_or_else(|e| e.into_inner()), 6.0);
-    assert_eq!(*client.air.lock().unwrap_or_else(|e| e.into_inner()), AIR_SUPPLY_GT as i32);
-    assert_eq!(*client.hp.lock().unwrap_or_else(|e| e.into_inner()), 11.0);
+    assert_eq!(*client.food.lock_unpoison(), 19);
+    assert_eq!(*client.sat.lock_unpoison(), 6.0);
+    assert_eq!(*client.air.lock_unpoison(), AIR_SUPPLY_GT as i32);
+    assert_eq!(*client.hp.lock_unpoison(), 11.0);
 }
 
 #[test]
 fn tick_effects_keep_poison_nonlethal_and_wither_lethal() {
     let (client, _receiver) = client_pair();
-    *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = 1.0;
-    client.effs.lock().unwrap_or_else(|e| e.into_inner()).push(Eff {
+    *client.hp.lock_unpoison() = 1.0;
+    client.effs.lock_unpoison().push(Eff {
         id: 18,
         amp: 0,
         left: 26,
     });
     effects::tick_effects(&client);
-    assert_eq!(*client.hp.lock().unwrap_or_else(|e| e.into_inner()), 1.0);
+    assert_eq!(*client.hp.lock_unpoison(), 1.0);
 
-    client.effs.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = 1.0;
+    client.effs.lock_unpoison().clear();
+    *client.hp.lock_unpoison() = 1.0;
     // `MobEffectInstance#tick` samples the wither period with the remaining
     // duration before decrementing, so the lethal tick is the one at 40.
-    client.effs.lock().unwrap_or_else(|e| e.into_inner()).push(Eff {
+    client.effs.lock_unpoison().push(Eff {
         id: 19,
         amp: 0,
         left: 40,
     });
     effects::tick_effects(&client);
-    assert_eq!(*client.hp.lock().unwrap_or_else(|e| e.into_inner()), 0.0);
+    assert_eq!(*client.hp.lock_unpoison(), 0.0);
 }

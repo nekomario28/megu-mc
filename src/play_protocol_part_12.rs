@@ -201,8 +201,7 @@ fn nether_portal_target(dim: DimId, bx: i32, by: i32, bz: i32) -> Option<(DimId,
     let policy = portal_search_policy(dim, ndim);
     let (nx, nz) = (bx as f64 * policy.scale_xz, bz as f64 * policy.scale_xz);
     let (min_x, min_z, max_x, max_z) = world_border()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .bounds(border_now_ms());
     let (nx, nz) = (nx.clamp(min_x, max_x), nz.clamp(min_z, max_z));
     let ny = (by as f64).clamp(
@@ -227,8 +226,7 @@ const MAX_PORTAL_TICK_ENTRIES: usize = 8192;
 fn clear_portal_game_ticks(uuid: [u8; 16]) {
     PORTAL_GAME_TICKS
         .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .remove(&uuid);
 }
 
@@ -241,8 +239,7 @@ fn clear_portal_game_ticks(uuid: [u8; 16]) {
 fn advance_portal_game_ticks(uuid: [u8; 16], tick: u64) -> u32 {
     let mut values = PORTAL_GAME_TICKS
         .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     if values.len() >= MAX_PORTAL_TICK_ENTRIES && !values.contains_key(&uuid) {
         if let Some(stale) = values.keys().next().copied() {
             values.remove(&stale);
@@ -265,8 +262,7 @@ fn advance_portal_game_ticks(uuid: [u8; 16], tick: u64) -> u32 {
 fn decay_portal_game_ticks(uuid: [u8; 16], tick: u64) -> u32 {
     let mut values = PORTAL_GAME_TICKS
         .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     let Some(entry) = values.get_mut(&uuid) else {
         return 0;
     };
@@ -284,13 +280,11 @@ fn decay_portal_game_ticks(uuid: [u8; 16], tick: u64) -> u32 {
 
 fn has_seen_credits(uuid: [u8; 16]) -> bool {
     saved_player_seen_credits(&uuid)
-        || SEEN_CREDITS.get_or_init(|| Mutex::new(HashMap::new())).lock()
-        .unwrap_or_else(|e| e.into_inner()).contains_key(&uuid)
+        || SEEN_CREDITS.get_or_init(|| Mutex::new(HashMap::new())).lock_unpoison().contains_key(&uuid)
 }
 
 fn mark_seen_credits(uuid: [u8; 16]) -> bool {
-    let mut credits = SEEN_CREDITS.get_or_init(|| Mutex::new(HashMap::new())).lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut credits = SEEN_CREDITS.get_or_init(|| Mutex::new(HashMap::new())).lock_unpoison();
     if credits.len() >= MAX_SEEN_CREDIT_ENTRIES && !credits.contains_key(&uuid) {
         if let Some(stale) = credits.keys().next().copied() { credits.remove(&stale); }
     }
@@ -303,7 +297,7 @@ fn send_win_game_event(me: &Client) {
     let first = !has_seen_credits(me.uuid);
     let mut ge = vec![4u8];
     ge.extend_from_slice(&(if first { 1.0f32 } else { 0.0f32 }).to_be_bytes());
-    let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x22, ge);
+    let _ = send_packet(&mut me.sock.lock_unpoison(), 0x22, ge);
     if first && mark_seen_credits(me.uuid) {
         set_saved_player_seen_credits(me.uuid, true);
     }
@@ -322,11 +316,11 @@ fn enter_portal(
     pitch: f32,
     view: i32,
 ) {
-    let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+    let dim = *me.dim.lock_unpoison();
     // Measured entry velocity (per-tick displacement into the portal cell):
     // feeds both the gravity-flip landing clamp and the MSP1 commit.
-    let (px, py, pz, _, _, _) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
-    let (lx, ly, lz) = *me.lastp.lock().unwrap_or_else(|e| e.into_inner());
+    let (px, py, pz, _, _, _) = *me.pos.lock_unpoison();
+    let (lx, ly, lz) = *me.lastp.lock_unpoison();
     let entry_vel = [px - lx, py - ly, pz - lz];
     let (target_dim, landing) = if is_end_portal_state(st) {
         if dim != DimId::End {
@@ -356,15 +350,15 @@ fn enter_portal(
             // charge and plays no deplete sound.
             send_win_game_event(me);
             let (sdim, sx, sy, sz) = {
-                let spawn = *me.spawn_pt.lock().unwrap_or_else(|e| e.into_inner());
+                let spawn = *me.spawn_pt.lock_unpoison();
                 if let Some(pos) = spawn {
-                    let sdim = *me.spawn_dim.lock().unwrap_or_else(|e| e.into_inner());
+                    let sdim = *me.spawn_dim.lock_unpoison();
                     (sdim, pos.0, pos.1, pos.2)
                 } else {
                     // No respawn point: `EndPortalBlock.getPortalDestination`
                     // returns the Overworld's shared spawn, not whatever
                     // `spawn_dim` last recorded.
-                    let w = *WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+                    let w = *WORLD_SPAWN.lock_unpoison();
                     let safe = resolve_safe_world_spawn_pos(DimId::Overworld, w);
                     (DimId::Overworld, safe.0, safe.1, safe.2)
                 }
@@ -495,7 +489,7 @@ fn enter_portal(
     let arrival_block = portal_link(target_dim).map_or(NETHER_PORTAL_BLOCK, |link| {
         link.portal_block
     });
-    *me.in_portal.lock().unwrap_or_else(|e| e.into_inner()) =
+    *me.in_portal.lock_unpoison() =
         portal_state_is_named(arrival, arrival_block) || is_end_portal_state(arrival);
 }
 
@@ -511,20 +505,20 @@ fn nether_portal_transition_ticks(gm: u8) -> u32 {
 
 /// Called after a movement frame. Returns whether a dimension transition happened.
 fn tick_portal(me: &Arc<Client>, view: i32) -> bool {
-    let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
-    let (px, py, pz, yaw, pitch, _) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let dim = *me.dim.lock_unpoison();
+    let (px, py, pz, yaw, pitch, _) = *me.pos.lock_unpoison();
     let (bx, by, bz) = (px.floor() as i32, py.floor() as i32, pz.floor() as i32);
     let st = block_at_dim(dim, bx, by, bz);
     // Standing in the block the dimension's link names — `nether_portal` for the vanilla
     // rows, a mod's own block for a registered link — is what starts a transfer.
     let portal_block = portal_link(dim).map_or(NETHER_PORTAL_BLOCK, |link| link.portal_block);
     if !portal_state_is_named(st, portal_block) && !is_end_portal_state(st) {
-        *me.in_portal.lock().unwrap_or_else(|e| e.into_inner()) = false;
-        *me.portal_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *me.in_portal.lock_unpoison() = false;
+        *me.portal_at.lock_unpoison() = None;
         decay_portal_game_ticks(me.uuid, TICK.load(Ordering::Relaxed));
         return false;
     }
-    if *me.in_portal.lock().unwrap_or_else(|e| e.into_inner()) {
+    if *me.in_portal.lock_unpoison() {
         return false; // arrival guard: wait until the player leaves the portal block
     }
     if is_end_portal_state(st) {
@@ -539,7 +533,7 @@ fn tick_portal(me: &Arc<Client>, view: i32) -> bool {
     // `playersNetherPortalCreativeDelay` (creative/spectator, 1 GT) are vanilla
     // game ticks of 50 ms. The gamerule read goes through the
     // `player_mechanisms` hook (MEGA-W2 §2.3).
-    let delay_gt = nether_portal_transition_ticks(*me.gm.lock().unwrap_or_else(|e| e.into_inner()));
+    let delay_gt = nether_portal_transition_ticks(*me.gm.lock_unpoison());
     // A zero delay disables the wait, and a 1-GT delay completes on the tick the
     // player enters (`portalTime` starts at 1), so both crossings are immediate.
     if delay_gt <= 1 {
@@ -550,7 +544,7 @@ fn tick_portal(me: &Arc<Client>, view: i32) -> bool {
     if ticks < delay_gt {
         return false;
     }
-    *me.portal_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *me.portal_at.lock_unpoison() = None;
     clear_portal_game_ticks(me.uuid);
     enter_portal(me, st, bx, by, bz, yaw, pitch, view);
     true
@@ -623,8 +617,7 @@ fn non_player_portal_cooldown_step(state: &mut PortalCooldown, inside: bool, tic
 fn non_player_portal_cooldown(eid: i32, inside: bool, tick: u64) -> bool {
     let mut cooldowns = NON_PLAYER_PORTAL_COOLDOWN
         .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     if cooldowns.len() >= MAX_NON_PLAYER_PORTAL_COOLDOWNS && !cooldowns.contains_key(&eid) {
         if let Some(stale) = cooldowns.keys().next().copied() {
             cooldowns.remove(&stale);
@@ -662,7 +655,7 @@ struct NonPlayerPortalArrival {
 /// `findDimensionEntryPoint` lands; neither arm rotates the motion.
 fn non_player_end_arrival(dim: DimId, motion: [f64; 3]) -> NonPlayerPortalArrival {
     if dim == DimId::End {
-        let w = *WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+        let w = *WORLD_SPAWN.lock_unpoison();
         let safe = resolve_safe_world_spawn_pos(DimId::Overworld, w);
         return NonPlayerPortalArrival {
             dim: DimId::Overworld,
@@ -825,7 +818,7 @@ fn non_player_portal_arrival_at(
 /// End drop happens to share.
 fn spawn_drop_in_dim(d: Drop, dim: DimId) {
     note_drop_dim(d.eid, dim);
-    drops().lock().unwrap_or_else(|e| e.into_inner()).push(d);
+    drops().lock_unpoison().push(d);
 }
 
 /// `Entity.handlePortal` for every item entity and arrow: an entity standing in
@@ -841,13 +834,12 @@ fn spawn_drop_in_dim(d: Drop, dim: DimId) {
 /// carry the perpendicular-axis turn.
 fn non_player_portal_step_drops_and_arrows(tick: u64) {
     let items: Vec<(i32, f64, f64, f64)> = drops()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .iter()
         .map(|d| (d.eid, d.x, d.y, d.z))
         .collect();
     let arrow_snaps: Vec<(i32, f64, f64, f64, [f64; 3])> = {
-        let pool = arrows().lock().unwrap_or_else(|e| e.into_inner());
+        let pool = arrows().lock_unpoison();
         pool.iter()
             .map(|a| (a.eid, a.x, a.y, a.z, [a.dx, a.dy, a.dz]))
             .collect()
@@ -859,8 +851,7 @@ fn non_player_portal_step_drops_and_arrows(tick: u64) {
     // the Overworld. Cloned once instead of held: the pool locks above and this
     // one are never taken together.
     let item_dims: HashMap<i32, DimId> = drop_dims()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .clone();
     let mut moved_items: Vec<(i32, NonPlayerPortalArrival)> = Vec::new();
     for (eid, x, y, z) in items {
@@ -891,7 +882,7 @@ fn non_player_portal_step_drops_and_arrows(tick: u64) {
     }
     if !moved_items.is_empty() {
         let moves: HashMap<i32, NonPlayerPortalArrival> = moved_items.iter().copied().collect();
-        let mut pool = drops().lock().unwrap_or_else(|e| e.into_inner());
+        let mut pool = drops().lock_unpoison();
         for d in pool.iter_mut() {
             if let Some(arrival) = moves.get(&d.eid) {
                 d.x = arrival.position.0;
@@ -902,7 +893,7 @@ fn non_player_portal_step_drops_and_arrows(tick: u64) {
         drop(pool);
         // Same update as `set_entity_dim`, on the drop side index: the dimension
         // is stored as an exception to Overworld, so a return trip removes it.
-        let mut index = drop_dims().lock().unwrap_or_else(|e| e.into_inner());
+        let mut index = drop_dims().lock_unpoison();
         for (eid, arrival) in &moved_items {
             if arrival.dim == DimId::Overworld {
                 index.remove(eid);
@@ -915,7 +906,7 @@ fn non_player_portal_step_drops_and_arrows(tick: u64) {
     if !moved_arrows.is_empty() {
         let moves: HashMap<i32, NonPlayerPortalArrival> = moved_arrows.iter().copied().collect();
         {
-            let mut pool = arrows().lock().unwrap_or_else(|e| e.into_inner());
+            let mut pool = arrows().lock_unpoison();
             for a in pool.iter_mut() {
                 if let Some(arrival) = moves.get(&a.eid) {
                     a.x = arrival.position.0;
@@ -946,7 +937,7 @@ fn non_player_portal_step_drops_and_arrows(tick: u64) {
 /// forever; it now crosses, which is the half this file owns.
 fn non_player_portal_step_carts(tick: u64) {
     let carts: Vec<(i32, DimId, [f64; 3], [f64; 3])> = {
-        let gen = generated_content().lock().unwrap_or_else(|e| e.into_inner());
+        let gen = generated_content().lock_unpoison();
         gen.carts
             .iter()
             .filter_map(|c| c.pos().ok().map(|pos| (c.eid, c.dim(), pos, c.motion())))
@@ -971,7 +962,7 @@ fn non_player_portal_step_carts(tick: u64) {
     if moved.is_empty() {
         return;
     }
-    let mut gen = generated_content().lock().unwrap_or_else(|e| e.into_inner());
+    let mut gen = generated_content().lock_unpoison();
     for (eid, arrival) in moved {
         let Some(cart) = gen.carts.iter_mut().find(|c| c.eid == eid) else {
             continue;
@@ -1108,8 +1099,7 @@ fn try_insert_ender_eye(
     }
     let held = me
         .inv
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&held_player_menu_slot(held_slot))
         .map(|s| s.0)
         .unwrap_or(0);
@@ -1120,8 +1110,8 @@ fn try_insert_ender_eye(
     let eyed = reg.with_prop(clicked, "eye", "true");
     set_block_dim(dim, x, y, z, eyed);
     note_block_update_dim(dim, x, y, z, eyed);
-    if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 {
-        let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+    if *me.gm.lock_unpoison() != 1 {
+        let mut inv = me.inv.lock_unpoison();
         let hs = held_player_menu_slot(held_slot);
         if let Some((it, c, cc)) = inv.get(&hs).cloned() {
             if it == 1006 {
@@ -1136,7 +1126,7 @@ fn try_insert_ender_eye(
         inventory_slot_resync(me, hs);
     }
     try_end_portal_activation(reg, dim, x, y, z);
-    let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
+    let _ = send_packet(&mut me.sock.lock_unpoison(), 0x05, ack(seq));
     true
 }
 
@@ -1165,8 +1155,7 @@ fn try_bind_lodestone_compass(
     let slot = held_player_menu_slot(held_slot);
     let held = me
         .inv
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&slot)
         .cloned()
         .unwrap_or_default();
@@ -1191,13 +1180,12 @@ fn try_bind_lodestone_compass(
         1.0,
         1.0,
     );
-    let creative = *me.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1;
+    let creative = *me.gm.lock_unpoison() == 1;
     if creative || held.1 == 1 {
         let mut bound = held;
         comp_set(&mut bound.2, COMP_LODESTONE_TRACKER, data);
         me.inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(slot, bound);
         inventory_slot_resync(me, slot);
     } else {
@@ -1208,13 +1196,12 @@ fn try_bind_lodestone_compass(
         let mut stack = held;
         stack.1 -= 1;
         me.inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(slot, stack);
         inventory_slot_resync(me, slot);
         give_stack_or_drop(me, single);
     }
-    let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
+    let _ = send_packet(&mut me.sock.lock_unpoison(), 0x05, ack(seq));
     true
 }
 
@@ -1229,9 +1216,9 @@ fn lodestone_compass_tick(cls: &[Arc<Client>]) {
         return;
     };
     for c in cls {
-        let dim = *c.dim.lock().unwrap_or_else(|e| e.into_inner());
+        let dim = *c.dim.lock_unpoison();
         let bound: Vec<(i16, LodestoneTracker)> = {
-            let inv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
+            let inv = c.inv.lock_unpoison();
             inv.iter()
                 .filter(|(_, stack)| stack.1 > 0)
                 .filter_map(|(slot, stack)| {
@@ -1266,7 +1253,7 @@ fn lodestone_compass_tick(cls: &[Arc<Client>]) {
 /// holds the compass the pass read, then resync just that slot to its owner.
 fn rewrite_lodestone_component(c: &Arc<Client>, slot: i16, data: &[u8]) {
     let updated = {
-        let mut inv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inv = c.inv.lock_unpoison();
         match inv.get_mut(&slot) {
             Some(stack) if comp_get(&stack.2, COMP_LODESTONE_TRACKER).is_some() => {
                 comp_set(&mut stack.2, COMP_LODESTONE_TRACKER, data.to_vec());
@@ -1301,10 +1288,10 @@ fn eyes() -> &'static Mutex<Vec<EnderEye>> {
 const EYE_TTL_GT: u64 = 80;
 
 fn spawn_eye_of_ender(me: &Arc<Client>, tx: f64, tz: f64) -> i32 {
-    let (x, y, z, _, _, _) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let (x, y, z, _, _, _) = *me.pos.lock_unpoison();
     let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
     set_entity_dim(eid, DimId::Overworld);
-    eyes().lock().unwrap_or_else(|e| e.into_inner()).push(EnderEye {
+    eyes().lock_unpoison().push(EnderEye {
         eid,
         owner: me.eid,
         x,
@@ -1326,19 +1313,18 @@ fn spawn_eye_of_ender(me: &Arc<Client>, tx: f64, tz: f64) -> i32 {
 fn try_use_ender_eye(me: &Arc<Client>, held_slot: i16, seq: i64) -> bool {
     let held = me
         .inv
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&held_player_menu_slot(held_slot))
         .map(|s| s.0)
         .unwrap_or(0);
     if item_to_name(held) != Some("ender_eye") {
         return false;
     }
-    let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
-    if *me.dim.lock().unwrap_or_else(|e| e.into_inner()) != DimId::Overworld {
+    let _ = send_packet(&mut me.sock.lock_unpoison(), 0x05, ack(seq));
+    if *me.dim.lock_unpoison() != DimId::Overworld {
         return true;
     }
-    let (px, _, pz, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let (px, _, pz, ..) = *me.pos.lock_unpoison();
     let target = match locate_structure_spiral(
         DimId::Overworld,
         "#minecraft:eye_of_ender_located",
@@ -1354,8 +1340,8 @@ fn try_use_ender_eye(me: &Arc<Client>, held_slot: i16, seq: i64) -> bool {
         return true;
     };
     spawn_eye_of_ender(me, tx, tz);
-    if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 {
-        let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+    if *me.gm.lock_unpoison() != 1 {
+        let mut inv = me.inv.lock_unpoison();
         let hs = held_player_menu_slot(held_slot);
         if let Some((it, c, cc)) = inv.get(&hs).cloned() {
             if it == held {
@@ -1375,7 +1361,7 @@ fn try_use_ender_eye(me: &Arc<Client>, held_slot: i16, seq: i64) -> bool {
 /// `EyeOfEnder.tick`: drift toward the stronghold while shimmying upward, then
 /// on expiry the vanilla 20% shatter roll decides destroy vs `ender_eye` drop.
 fn tick_eyes_of_ender() {
-    let mut ey = eyes().lock().unwrap_or_else(|e| e.into_inner());
+    let mut ey = eyes().lock_unpoison();
     if ey.is_empty() {
         return;
     }
@@ -1421,7 +1407,7 @@ fn eye_of_ender_expire(e: EnderEye, roll: u64) {
     if roll.is_multiple_of(5) {
         return;
     }
-    drops().lock().unwrap_or_else(|e2| e2.into_inner()).push(
+    drops().lock_unpoison().push(
         Drop {
             eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
             x: e.x,
@@ -1519,22 +1505,20 @@ fn gateway_mark(eid: i32, now: u64) {
 fn end_gateway_warp(me: &Arc<Client>, gateway: (i32, i32, i32)) -> (f64, f64, f64) {
     let (ex, ey, ez) = end_gateway_exit_pos(gateway);
     let (yaw, pitch) = {
-        let p = me.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let p = me.pos.lock_unpoison();
         (p.3, p.4)
     };
     let vehicle = vehicle_of(me.eid);
     if let Some(v) = vehicle {
         if let Some(mob) = mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .find(|m| m.eid == v)
             .cloned()
         {
-            *mob.pos.lock().unwrap_or_else(|e| e.into_inner()) = (ex, ey, ez, yaw, pitch);
+            *mob.pos.lock_unpoison() = (ex, ey, ez, yaw, pitch);
             mounts()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .registry
                 .register_rider(v, [ex, ey, ez]);
             let rider_teleport = entity_teleport(v, ex, ey, ez, yaw, pitch, true);
@@ -1546,7 +1530,7 @@ fn end_gateway_warp(me: &Arc<Client>, gateway: (i32, i32, i32)) -> (f64, f64, f6
     let (tx, ty, tz) = vehicle
         .and_then(|v| {
             let (kind, seat) = {
-                let live = mounts().lock().unwrap_or_else(|e| e.into_inner());
+                let live = mounts().lock_unpoison();
                 let kind = live.registry.kinds.get(&v).copied()?;
                 let seat = live
                     .registry
@@ -1560,10 +1544,10 @@ fn end_gateway_warp(me: &Arc<Client>, gateway: (i32, i32, i32)) -> (f64, f64, f6
         .map(|off| (ex + off[0], ey + off[1], ez + off[2]))
         .unwrap_or((ex, ey, ez));
     {
-        let mut w = me.sock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut w = me.sock.lock_unpoison();
         teleport_in_dimension(me, &mut w, (tx, ty, tz, yaw, pitch));
     }
-    *me.fall_from.lock().unwrap_or_else(|e| e.into_inner()) = ty;
+    *me.fall_from.lock_unpoison() = ty;
     (ex, ey, ez)
 }
 
@@ -1573,16 +1557,16 @@ fn end_gateway_warp(me: &Arc<Client>, gateway: (i32, i32, i32)) -> (f64, f64, f6
 /// per `GATEWAY_COOLDOWN_GT`, keyed on the entity that entered. Returns whether
 /// a warp happened.
 fn end_gateway_entry_check(me: &Arc<Client>, now: u64) -> bool {
-    if me.is_spectator() || *me.dim.lock().unwrap_or_else(|e| e.into_inner()) != DimId::End {
+    if me.is_spectator() || *me.dim.lock_unpoison() != DimId::End {
         return false;
     }
     if let Some(vehicle) = vehicle_of(me.eid) {
         let gateway = {
-            let ms = mobs().lock().unwrap_or_else(|e| e.into_inner());
+            let ms = mobs().lock_unpoison();
             let Some(mob) = ms.iter().find(|m| m.eid == vehicle) else {
                 return false;
             };
-            let p = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let p = *mob.pos.lock_unpoison();
             (
                 p.0.floor() as i32,
                 p.1.floor() as i32,
@@ -1598,7 +1582,7 @@ fn end_gateway_entry_check(me: &Arc<Client>, now: u64) -> bool {
         }
         return false;
     }
-    let (px, py, pz, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let (px, py, pz, ..) = *me.pos.lock_unpoison();
     let (bx, bz) = (px.floor() as i32, pz.floor() as i32);
     for by in [py.floor() as i32, (py + 1.0).floor() as i32] {
         if is_end_gateway_state(block_at_dim(DimId::End, bx, by, bz))
@@ -1645,8 +1629,7 @@ fn pearl_landed_endermite(dim: DimId, x: f64, y: f64, z: f64, roll: u64) -> bool
 /// The signs one dimension's chunk packet carries (O(chunk) via `BlockEntityStore::chunk_index`).
 fn signs_in_chunk(dim: DimId, cx: i32, cz: i32) -> Vec<(DimBlockPos, UnifiedSignBe)> {
     unified_block_entities()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .signs_in_chunk(dim, cx, cz)
 }
 /// One sign side's dye state, mirroring `SignText`'s `color` and
@@ -1679,14 +1662,12 @@ fn sign_meta_at(dim: DimId, x: i32, y: i32, z: i32) -> SignBlockMeta {
     let key = (dim, x, y, z);
     if !is_sign_block_state(block_at_dim(dim, x, y, z)) {
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove_sign(key);
         return SignBlockMeta::default();
     }
     unified_block_entities()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .sign(key)
         .map(|sign| sign.meta.clone())
         .unwrap_or_default()
@@ -1694,16 +1675,14 @@ fn sign_meta_at(dim: DimId, x: i32, y: i32, z: i32) -> SignBlockMeta {
 fn sign_meta_update(dim: DimId, x: i32, y: i32, z: i32, f: impl FnOnce(&mut SignBlockMeta)) {
     let hanging = is_hanging_sign_block_state(block_at_dim(dim, x, y, z));
     unified_block_entities()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .with_sign_mut((dim, x, y, z), hanging, |sign| f(&mut sign.meta));
 }
 /// Both sides' stored text lines for one sign position; a missing side is the
 /// all-empty `SignLines` vanilla shows for an untouched side.
 fn sign_lines_at(dim: DimId, x: i32, y: i32, z: i32) -> ([String; 4], [String; 4]) {
     unified_block_entities()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .sign((dim, x, y, z))
         .map(|sign| (sign.front_lines.clone(), sign.back_lines.clone()))
         .unwrap_or_default()
@@ -1805,8 +1784,7 @@ fn restore_sign_block_entity(dim: DimId, x: i32, y: i32, z: i32, state: u32, tag
     let back = sign_side_from_nbt(tag, "back_text");
     let waxed = block_entity_number(tag, "is_waxed").map(|w| w != 0);
     unified_block_entities()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .with_sign_mut((dim, x, y, z), hanging, |sign| {
             sign.hanging = hanging;
             if let Some((lines, meta)) = front {
@@ -1987,12 +1965,12 @@ fn use_sign_item(
     if !is_sign_block_state(st) {
         return false;
     }
-    let gm = *me.gm.lock().unwrap_or_else(|e| e.into_inner());
+    let gm = *me.gm.lock_unpoison();
     // Spectator cannot interact with signs at all.
     if gm == 3 {
         return false;
     }
-    let pos = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let pos = *me.pos.lock_unpoison();
     // Waxed: `useWithoutItem` plays WAXED_SIGN_INTERACT_FAIL and succeeds;
     // no dye, no editor.
     if sign_meta_at(dim, x, y, z).is_waxed {
@@ -2007,12 +1985,12 @@ fn use_sign_item(
             pos.2,
         );
         let _ = send_packet(
-            &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+            &mut me.sock.lock_unpoison(),
             0x68,
             snd,
         );
         let _ = send_packet(
-            &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+            &mut me.sock.lock_unpoison(),
             0x05,
             ack(seq),
         );
@@ -2026,7 +2004,7 @@ fn use_sign_item(
         return false;
     }
     let inv_slot = held_player_menu_slot(held_slot);
-    let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+    let mut inv = me.inv.lock_unpoison();
     let Some(held) = inv.get_mut(&inv_slot).filter(|stack| stack.1 > 0) else {
         return false;
     };
@@ -2098,7 +2076,7 @@ fn use_sign_item(
     }
     let sign_pkt = sign_entity_pkt(dim, x, y, z);
     broadcast_chunk_dim_packet(dim, x.div_euclid(16), z.div_euclid(16), 0x07, &sign_pkt);
-    let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
+    let _ = send_packet(&mut me.sock.lock_unpoison(), 0x05, ack(seq));
     true
 }
 fn sign_base_for_item(item: i64) -> Option<u32> {
@@ -2131,11 +2109,11 @@ fn teleport_in_dimension(
     sock: &mut TcpStream,
     (x, y, z, yaw, pitch): (f64, f64, f64, f32, f32),
 ) {
-    let mut teleport = c.teleport.lock().unwrap_or_else(|e| e.into_inner());
+    let mut teleport = c.teleport.lock_unpoison();
     let id = teleport.begin();
     ac_expect_teleport(c.eid);
     ac_note_tx_grant(c.eid, i64::from(id), megu_core::anticheat_v2::TxKind::Teleport);
-    *c.pos.lock().unwrap_or_else(|e| e.into_inner()) = (x, y, z, yaw, pitch, true);
+    *c.pos.lock_unpoison() = (x, y, z, yaw, pitch, true);
     send_prepared_teleport(sock, &mut teleport, (x, y, z, yaw, pitch), id);
 }
 

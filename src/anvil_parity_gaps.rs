@@ -41,7 +41,7 @@ fn anvil_live_block_ticks_for_chunk(dim: DimId, cx: i32, cz: i32) -> Vec<AnvilNb
     }
     let Some(reg) = breg() else { return Vec::new() };
     let now = TICK_IDX.load(Ordering::Relaxed) as i64;
-    let ticks = anvil_lock(block_ticks())
+    let ticks = block_ticks().lock_unpoison()
         .peek_due(i64::MAX, usize::MAX, |chunk| chunk == (cx, cz));
     ticks
         .into_iter()
@@ -79,7 +79,7 @@ fn anvil_has_fluid_owner(dim: DimId) -> bool {
     } else {
         DIM_GENERATED_FLUID_OWNERS
             .get()
-            .is_some_and(|owners| anvil_lock(owners).contains_key(&dim))
+            .is_some_and(|owners| owners.lock_unpoison().contains_key(&dim))
     }
 }
 fn anvil_live_fluid_ticks_for_chunk(dim: DimId, cx: i32, cz: i32) -> Vec<AnvilNbt> {
@@ -135,7 +135,7 @@ fn anvil_restore_chunk_scheduled_ticks(dim: DimId, cx: i32, cz: i32, root: &Anvi
         if let (Some(reg), Some(list)) =
             (breg(), root.get("block_ticks").and_then(AnvilNbt::list))
         {
-            let mut queue = anvil_lock(block_ticks());
+            let mut queue = block_ticks().lock_unpoison();
             for entry in list {
                 let (Some(id), Some(x), Some(y), Some(z), Some(delay)) = (
                     anvil_str(entry, "i"),
@@ -227,7 +227,7 @@ fn anvil_chunk_to_nbt(dim: DimId, chunk: &AnvilChunk, y_pos: i32) -> AnvilNbt {
     ]);
     if let AnvilNbt::Compound(fields) = &mut root {
         let preserved =
-            anvil_lock(anvil_chunk_preserved()).get(&(dim, chunk.cx, chunk.cz)).cloned();
+            anvil_chunk_preserved().lock_unpoison().get(&(dim, chunk.cx, chunk.cz)).cloned();
         if let Some(extras) = preserved {
             for (key, value) in extras {
                 fields.entry(key).or_insert(value);
@@ -304,7 +304,7 @@ fn anvil_attach_playerdata_extensions(
     let seed = saved_player_enchantment_seed(uuid).unwrap_or(0);
     anvil_put(map, "seenCredits", AnvilNbt::Byte(i8::from(seen)));
     anvil_put(map, "XpSeed", AnvilNbt::Int(seed));
-    let live = anvil_lock(recipe_books()).get(uuid).cloned();
+    let live = recipe_books().lock_unpoison().get(uuid).cloned();
     if let Some(book) = live {
         anvil_put(map, "recipeBook", anvil_recipe_book_nbt(&book));
     } else if !map.contains_key(&crate::nbt::NbtString::text("recipeBook")) {
@@ -315,12 +315,12 @@ fn anvil_apply_playerdata_nbt_extensions(uuid: &[u8; 16], root: &AnvilNbt) {
     set_saved_player_seen_credits(*uuid, anvil_num(root, "seenCredits", 0) != 0);
     let seed = i32::try_from(anvil_num(root, "XpSeed", 0)).ok().filter(|seed| *seed != 0);
     set_saved_player_enchantment_seed(*uuid, seed);
-    anvil_lock(recipe_books()).remove(uuid);
+    recipe_books().lock_unpoison().remove(uuid);
     if let Some(book_tag) = root.get("recipeBook") {
         if anvil_recipe_book_has_schema(book_tag) {
             let book = anvil_recipe_book_from_nbt(book_tag);
             if book != PlayerRecipeBook::default() {
-                anvil_lock(recipe_books()).insert(*uuid, book);
+                recipe_books().lock_unpoison().insert(*uuid, book);
             }
         }
     }
@@ -337,22 +337,22 @@ fn anvil_player_names() -> &'static Mutex<HashMap<[u8; 16], String>> {
 }
 #[cfg(test)]
 fn anvil_remember_player_name(uuid: [u8; 16], name: &str) {
-    anvil_lock(anvil_player_names()).insert(uuid, name.to_owned());
+    anvil_player_names().lock_unpoison().insert(uuid, name.to_owned());
 }
 fn anvil_player_name_map() -> HashMap<[u8; 16], String> {
-    let mut map = anvil_lock(anvil_player_names()).clone();
+    let mut map = anvil_player_names().lock_unpoison().clone();
     for client in client_snapshot() {
         map.insert(client.uuid, client.name.clone());
     }
     {
-        let claims = live_claims().lock().unwrap_or_else(|error| error.into_inner());
+        let claims = live_claims().lock_unpoison();
         for (uuid_text, record) in claims.world.known_players() {
             if let Some(uuid) = playerdata_uuid_of(uuid_text) {
                 map.entry(uuid).or_insert_with(|| record.name.clone());
             }
         }
     }
-    *anvil_lock(anvil_player_names()) = map.clone();
+    *anvil_player_names().lock_unpoison() = map.clone();
     map
 }
 fn anvil_uuid_dashed(uuid: &[u8; 16]) -> String {
@@ -575,21 +575,18 @@ fn anvil_parse_advancement_time(value: &str) -> Option<i64> {
 fn anvil_advancement_doc_for_player(player: &str) -> megu_core::json::JsonValue {
     use megu_core::json::JsonValue;
     let done: HashSet<String> = adv_done()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
+        .lock_unpoison()
         .get(player)
         .cloned()
         .unwrap_or_default();
     let datapack = adv_prog()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
+        .lock_unpoison()
         .get(player)
         .cloned()
         .unwrap_or_default();
     let (core_progress, core_requirements, completed_core) = {
         let tracker = player_advancements()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+            .lock_unpoison();
         let progress = tracker.progress.get(player).cloned().unwrap_or_default();
         let mut converted: std::collections::BTreeMap<
             String,
@@ -688,8 +685,7 @@ fn anvil_apply_advancement_doc(
     let mut completed_core = Vec::new();
     {
         let mut tracker = player_advancements()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+            .lock_unpoison();
         for (id, done, mut criteria) in parsed {
             if let Some(definition) = tracker.definition(&id) {
                 if done {
@@ -720,8 +716,7 @@ fn anvil_apply_advancement_doc(
     }
     if !datapack_rows.is_empty() {
         let mut progress = adv_prog()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+            .lock_unpoison();
         let row = progress.entry(player.to_owned()).or_default();
         for (id, criteria) in datapack_rows {
             row.entry(id).or_default().extend(criteria);
@@ -729,8 +724,7 @@ fn anvil_apply_advancement_doc(
     }
     done_ids.extend(completed_core);
     let mut done = adv_done()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
+        .lock_unpoison();
     if done_ids.is_empty() { done.remove(player); } else { done.insert(player.to_owned(), done_ids); }
     Ok(())
 }
@@ -760,7 +754,7 @@ fn anvil_pending_advancements(
 }
 fn anvil_apply_pending_advancements(names: &HashMap<[u8; 16], String>) {
     let pending = {
-        let mut slot = anvil_lock(anvil_pending_advancements());
+        let mut slot = anvil_pending_advancements().lock_unpoison();
         if slot.is_empty() { return; }
         std::mem::take(&mut *slot)
     };
@@ -775,7 +769,7 @@ fn anvil_apply_pending_advancements(names: &HashMap<[u8; 16], String>) {
             None => keep.push((uuid, doc)),
         }
     }
-    if !keep.is_empty() { anvil_lock(anvil_pending_advancements()).extend(keep); }
+    if !keep.is_empty() { anvil_pending_advancements().lock_unpoison().extend(keep); }
 }
 fn anvil_write_player_aux_json(
     world_root: &std::path::Path,
@@ -785,7 +779,7 @@ fn anvil_write_player_aux_json(
     anvil_apply_pending_advancements(&names);
     let mut written = 0usize;
     let stats: Vec<([u8; 16], PlayerStats)> = {
-        let store = player_stats().lock().unwrap_or_else(|error| error.into_inner());
+        let store = player_stats().lock_unpoison();
         let mut entries: Vec<_> =
             store.iter().map(|(uuid, stats)| (*uuid, stats.clone())).collect();
         entries.sort_unstable_by_key(|(uuid, _)| *uuid);
@@ -797,16 +791,15 @@ fn anvil_write_player_aux_json(
         }
     }
     let mut names_set: std::collections::BTreeSet<String> = Default::default();
-    names_set.extend(adv_done().lock().unwrap_or_else(|error| error.into_inner()).keys().cloned());
+    names_set.extend(adv_done().lock_unpoison().keys().cloned());
     names_set.extend(
         player_advancements()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .lock_unpoison()
             .progress
             .keys()
             .cloned(),
     );
-    names_set.extend(adv_prog().lock().unwrap_or_else(|error| error.into_inner()).keys().cloned());
+    names_set.extend(adv_prog().lock_unpoison().keys().cloned());
     let mut by_name: HashMap<String, [u8; 16]> = HashMap::new();
     for (uuid, name) in &names {
         by_name.entry(name.clone()).or_insert(*uuid);
@@ -826,12 +819,12 @@ fn anvil_write_player_aux_json(
     Ok(written)
 }
 fn anvil_load_player_aux_json(world_root: &std::path::Path) -> Result<(), String> {
-    player_stats().lock().unwrap_or_else(|error| error.into_inner()).clear();
-    adv_prog().lock().unwrap_or_else(|error| error.into_inner()).clear();
-    adv_done().lock().unwrap_or_else(|error| error.into_inner()).clear();
-    *player_advancements().lock().unwrap_or_else(|error| error.into_inner()) =
+    player_stats().lock_unpoison().clear();
+    adv_prog().lock_unpoison().clear();
+    adv_done().lock_unpoison().clear();
+    *player_advancements().lock_unpoison() =
         AdvancementTracker::default();
-    anvil_lock(anvil_pending_advancements()).clear();
+    anvil_pending_advancements().lock_unpoison().clear();
     let names = anvil_player_name_map();
     let stats_dir = world_root.join("stats");
     if let Ok(entries) = std::fs::read_dir(&stats_dir) {
@@ -850,7 +843,7 @@ fn anvil_load_player_aux_json(world_root: &std::path::Path) -> Result<(), String
             };
             match anvil_read_stats_json_file(&path) {
                 Ok(stats) => {
-                    anvil_lock(player_stats()).insert(uuid, stats);
+                    player_stats().lock_unpoison().insert(uuid, stats);
                 }
                 Err(error) => eprintln!("[anvil] stats load {}: {error}", path.display()),
             }
@@ -883,7 +876,7 @@ fn anvil_load_player_aux_json(world_root: &std::path::Path) -> Result<(), String
                             "[anvil] advancement load {}: no player name known; kept pending",
                             path.display()
                         );
-                        anvil_lock(anvil_pending_advancements()).push((uuid, doc));
+                        anvil_pending_advancements().lock_unpoison().push((uuid, doc));
                     }
                 },
                 Err(error) => {
@@ -997,7 +990,7 @@ fn anvil_boss_bar_overlay_id(name: &str) -> u8 {
         .unwrap_or(0)
 }
 fn anvil_dragon_fight_nbt() -> AnvilNbt {
-    let extras = anvil_lock(anvil_dragon_fight_extras()).clone();
+    let extras = anvil_dragon_fight_extras().lock_unpoison().clone();
     let Some(save) = end_dragon_fight_save() else {
         return anvil_obj(&[
             ("NeedsStateScanning", AnvilNbt::Byte(1)),
@@ -1078,7 +1071,7 @@ fn anvil_decode_dragon_fight(data: &AnvilNbt) {
         crystals_alive: 0,
     });
     set_end_dragon_fight_save(save);
-    *anvil_lock(anvil_dragon_fight_extras()) = Some(extras);
+    *anvil_dragon_fight_extras().lock_unpoison() = Some(extras);
 }
 fn anvil_bossbar_name_json(name: &str) -> String {
     if name.is_empty() {
@@ -1088,7 +1081,7 @@ fn anvil_bossbar_name_json(name: &str) -> String {
     }
 }
 fn anvil_custom_boss_events_nbt() -> AnvilNbt {
-    let bars = anvil_lock(bossbars());
+    let bars = bossbars().lock_unpoison();
     let mut fields = std::collections::BTreeMap::new();
     for (id, bar) in bars.iter() {
         let mut uuids: Vec<&[u8; 16]> = bar.players.iter().collect();
@@ -1166,7 +1159,7 @@ fn anvil_decode_custom_boss_events(data: &AnvilNbt) {
             },
         );
     }
-    *anvil_lock(bossbars()) = decoded;
+    *bossbars().lock_unpoison() = decoded;
 }
 fn anvil_attach_level_parity(level: &mut AnvilLevelDat) {
     level.set("DragonFight", anvil_to_core_nbt(&anvil_dragon_fight_nbt()));
@@ -1331,7 +1324,7 @@ fn anvil_ingest_imported_raids() {
     let mut owned = HashSet::new();
     let mut extras_out: AnvilRaidExtras = Default::default();
     {
-        let mut lanes = anvil_lock(anvil_saved_data());
+        let mut lanes = anvil_saved_data().lock_unpoison();
         for dim in [DimId::Overworld, DimId::Nether, DimId::End] {
             let stem = anvil_raid_file_stem(dim);
             let Some(lane) = lanes.get_mut(dim.dimension_id()) else { continue };
@@ -1364,9 +1357,9 @@ fn anvil_ingest_imported_raids() {
             lane.verbatim.remove(stem);
         }
     }
-    *saved_raids().lock().unwrap_or_else(|error| error.into_inner()) = collected;
-    *anvil_lock(anvil_raids_owned()) = owned;
-    *anvil_lock(anvil_raids_extras()) = extras_out;
+    *saved_raids().lock_unpoison() = collected;
+    *anvil_raids_owned().lock_unpoison() = owned;
+    *anvil_raids_extras().lock_unpoison() = extras_out;
 }
 fn anvil_write_raids_dat(
     world_root: &std::path::Path,
@@ -1374,7 +1367,7 @@ fn anvil_write_raids_dat(
 ) -> Result<usize, String> {
     let mut by_dim: std::collections::BTreeMap<DimId, Vec<AnvilNbt>> = Default::default();
     {
-        let raids = saved_raids().lock().unwrap_or_else(|error| error.into_inner());
+        let raids = saved_raids().lock_unpoison();
         let mut next_id: HashMap<DimId, i32> = HashMap::new();
         for (dim, raid) in raids.iter() {
             let id = next_id.entry(*dim).or_insert(1);
@@ -1382,14 +1375,14 @@ fn anvil_write_raids_dat(
             *id += 1;
         }
     }
-    let owned = anvil_lock(anvil_raids_owned()).clone();
+    let owned = anvil_raids_owned().lock_unpoison().clone();
     for dim in &owned {
         by_dim.entry(*dim).or_default();
     }
     if by_dim.is_empty() {
         return Ok(0);
     }
-    let extras = anvil_lock(anvil_raids_extras()).clone();
+    let extras = anvil_raids_extras().lock_unpoison().clone();
     let mut written = 0usize;
     let mut processed = Vec::new();
     for (dim, raid_tags) in by_dim {
@@ -1419,7 +1412,7 @@ fn anvil_write_raids_dat(
         }
     }
     if !processed.is_empty() {
-        let mut owned = anvil_lock(anvil_raids_owned());
+        let mut owned = anvil_raids_owned().lock_unpoison();
         for dim in processed {
             owned.insert(dim);
         }
@@ -1506,8 +1499,7 @@ fn anvil_live_entity_uuid_for_eid(eid: i32) -> Option<[u8; 16]> {
         return Some(client.uuid);
     }
     mobs()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
+        .lock_unpoison()
         .iter()
         .find(|mob| mob.eid == eid)
         .map(|mob| mob.uuid)
@@ -1519,8 +1511,7 @@ fn anvil_live_entity_eid_for_uuid(uuid: &[u8; 16]) -> Option<i32> {
         return Some(client.eid);
     }
     mobs()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
+        .lock_unpoison()
         .iter()
         .find(|mob| mob.uuid == *uuid)
         .map(|mob| mob.eid)
@@ -1693,8 +1684,8 @@ fn anvil_fall_entity_tag(fall: &Fall, dim: DimId) -> (DimId, [u8; 16], AnvilNbt)
 fn anvil_live_nonmob_entities() -> Vec<(DimId, [u8; 16], AnvilNbt)> {
     let mut out = Vec::new();
     let (drops_snapshot, drop_dims_snapshot) = {
-        let drops = drops().lock().unwrap_or_else(|error| error.into_inner()).clone();
-        let dims = drop_dims().lock().unwrap_or_else(|error| error.into_inner()).clone();
+        let drops = drops().lock_unpoison().clone();
+        let dims = drop_dims().lock_unpoison().clone();
         (drops, dims)
     };
     for drop in drops_snapshot {
@@ -1704,27 +1695,25 @@ fn anvil_live_nonmob_entities() -> Vec<(DimId, [u8; 16], AnvilNbt)> {
         }
     }
     let xp_snapshot: Vec<(i32, f64, f64, f64, i16, i32)> = xps()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
+        .lock_unpoison()
         .iter()
         .map(|orb| (orb.eid, orb.x, orb.y, orb.z, orb.val, orb.age))
         .collect();
     for (eid, x, y, z, value, age) in xp_snapshot {
         out.push(anvil_xp_entity_tag(eid, entity_dim_of(eid), x, y, z, value, age));
     }
-    let arrow_snapshot = arrows().lock().unwrap_or_else(|error| error.into_inner()).clone();
+    let arrow_snapshot = arrows().lock_unpoison().clone();
     for arrow in arrow_snapshot {
         if let Some(entity) = anvil_arrow_entity_tag(&arrow, entity_dim_of(arrow.eid)) {
             out.push(entity);
         }
     }
-    let primed_snapshot = primed().lock().unwrap_or_else(|error| error.into_inner()).clone();
+    let primed_snapshot = primed().lock_unpoison().clone();
     for entry in primed_snapshot {
         out.push(anvil_primed_entity_tag(&entry, entity_dim_of(entry.eid)));
     }
     let pearl_snapshot: Vec<(i32, i32, f64, f64, f64, f64, f64, f64)> = pearls()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
+        .lock_unpoison()
         .iter()
         .map(|pearl| {
             (pearl.eid, pearl.owner, pearl.x, pearl.y, pearl.z, pearl.dx, pearl.dy, pearl.dz)
@@ -1733,12 +1722,12 @@ fn anvil_live_nonmob_entities() -> Vec<(DimId, [u8; 16], AnvilNbt)> {
     for (eid, owner, x, y, z, dx, dy, dz) in pearl_snapshot {
         out.push(anvil_pearl_entity_tag(eid, owner, entity_dim_of(eid), x, y, z, dx, dy, dz));
     }
-    let fall_snapshot = falling().lock().unwrap_or_else(|error| error.into_inner()).clone();
+    let fall_snapshot = falling().lock_unpoison().clone();
     for entry in fall_snapshot {
         out.push(anvil_fall_entity_tag(&entry, entity_dim_of(entry.eid)));
     }
     let (carts_snapshot, frames_snapshot) = {
-        let gen = generated_content().lock().unwrap_or_else(|error| error.into_inner());
+        let gen = generated_content().lock_unpoison();
         (gen.carts.clone(), gen.frames.clone())
     };
     for cart in carts_snapshot {
@@ -1764,8 +1753,7 @@ fn anvil_live_nonmob_entities() -> Vec<(DimId, [u8; 16], AnvilNbt)> {
             });
             if !cart.has_loot_table() {
                 let slots = entity_containers()
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
+                    .lock_unpoison()
                     .get(&EntityContainerKey::Cart(uuid))
                     .cloned()
                     .unwrap_or_default();
@@ -1800,22 +1788,22 @@ fn anvil_live_nonmob_entities() -> Vec<(DimId, [u8; 16], AnvilNbt)> {
     out
 }
 fn anvil_export_entities() -> Vec<(DimId, AnvilNbt)> {
-    let live = mobs().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let live = mobs().lock_unpoison().clone();
     let imported: std::collections::BTreeMap<(DimId, [u8; 16]), AnvilNbt> =
-        anvil_lock(anvil_entities())
+        anvil_entities().lock_unpoison()
             .iter()
             .map(|(&(dim, uuid), tag)| ((dim, uuid), tag.clone()))
             .collect();
     {
-        let mut spawns = anvil_lock(anvil_entity_spawns());
+        let mut spawns = anvil_entity_spawns().lock_unpoison();
         for mob in &live {
             if imported.contains_key(&(mob.dim, mob.uuid)) && spawns.len() < ANVIL_MAX_ENTITY_SPAWNS {
                 spawns.insert((mob.dim, mob.uuid));
             }
         }
     }
-    let tombstones = anvil_lock(anvil_entity_tombstones()).clone();
-    let spawns = anvil_lock(anvil_entity_spawns()).clone();
+    let tombstones = anvil_entity_tombstones().lock_unpoison().clone();
+    let spawns = anvil_entity_spawns().lock_unpoison().clone();
     let alive: HashSet<(DimId, [u8; 16])> = live.iter().map(|mob| (mob.dim, mob.uuid)).collect();
     let mut by_id: std::collections::BTreeMap<(DimId, [u8; 16]), AnvilNbt> = imported
         .into_iter()
@@ -1862,8 +1850,7 @@ fn anvil_restore_live_entity(dim: DimId, tag: &AnvilNbt) -> bool {
                 .and_then(|items| items_nbt_to_stacks(&items).ok())
                 .unwrap_or_default();
             entity_containers()
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
+                .lock_unpoison()
                 .insert(EntityContainerKey::Cart(uuid), slots);
         }
         fields.insert(
@@ -1872,8 +1859,7 @@ fn anvil_restore_live_entity(dim: DimId, tag: &AnvilNbt) -> bool {
         );
         let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
         generated_content()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .lock_unpoison()
             .carts
             .push(generated_content::Cart {
                 eid,
@@ -1891,8 +1877,7 @@ fn anvil_restore_live_entity(dim: DimId, tag: &AnvilNbt) -> bool {
         );
         let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
         generated_content()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .lock_unpoison()
             .frames
             .push(generated_content::Frame {
                 eid,
@@ -1943,7 +1928,7 @@ fn anvil_restore_live_entity(dim: DimId, tag: &AnvilNbt) -> bool {
             let total = value.saturating_mul(count).clamp(0, i64::from(i16::MAX)) as i16;
             let age = anvil_num(tag, "Age", 0) as i32;
             let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
-            xps().lock().unwrap_or_else(|error| error.into_inner()).push(Xp {
+            xps().lock_unpoison().push(Xp {
                 eid,
                 x,
                 y,
@@ -2006,7 +1991,7 @@ fn anvil_restore_live_entity(dim: DimId, tag: &AnvilNbt) -> bool {
             };
             let last_hit = if kind == 1 && anvil_num(tag, "DealtDamage", 0) != 0 { -2 } else { -1 };
             let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
-            arrows().lock().unwrap_or_else(|error| error.into_inner()).push(Arrow {
+            arrows().lock_unpoison().push(Arrow {
                 eid,
                 owner,
                 x,
@@ -2037,7 +2022,7 @@ fn anvil_restore_live_entity(dim: DimId, tag: &AnvilNbt) -> bool {
         "minecraft:tnt" => {
             let fuse = anvil_num(tag, "fuse", TNT_FUSE_GT as i64).max(1);
             let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
-            primed().lock().unwrap_or_else(|error| error.into_inner()).push(Primed {
+            primed().lock_unpoison().push(Primed {
                 eid,
                 x,
                 y,
@@ -2052,7 +2037,7 @@ fn anvil_restore_live_entity(dim: DimId, tag: &AnvilNbt) -> bool {
                 .and_then(|uuid| anvil_live_entity_eid_for_uuid(&uuid))
                 .unwrap_or(-1);
             let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
-            pearls().lock().unwrap_or_else(|error| error.into_inner()).push(Pearl {
+            pearls().lock_unpoison().push(Pearl {
                 eid,
                 owner,
                 x,
@@ -2074,7 +2059,7 @@ fn anvil_restore_live_entity(dim: DimId, tag: &AnvilNbt) -> bool {
                 return false;
             }
             let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
-            falling().lock().unwrap_or_else(|error| error.into_inner()).push(Fall {
+            falling().lock_unpoison().push(Fall {
                 eid,
                 x,
                 y,
@@ -2144,15 +2129,15 @@ mod anvil_parity_gaps_tests {
     fn scheduled_tick_nbt_round_trips_into_live_queues() {
         let _guard = world_guard(); test_support::require_vanilla_data();
         let leaves = name_to_state("minecraft:oak_leaves").expect("oak_leaves"); let old_blocks = std::mem::replace(
-            &mut *block_ticks().lock().unwrap_or_else(|e| e.into_inner()),
+            &mut *block_ticks().lock_unpoison(),
             scheduled_ticks::ScheduledTicks::new(),
         ); let old_auth = anvil_block_ticks_authoritative().clone();
         let old_fluid_auth = anvil_fluid_ticks_authoritative().clone(); let old_owner = GENERATED_FLUID_OWNER.get().map(|slot| {
-            let owner = slot.lock().unwrap_or_else(|e| e.into_inner()); (owner.next_order, owner.queue.clone(), owner.owned.clone())
+            let owner = slot.lock_unpoison(); (owner.next_order, owner.queue.clone(), owner.owned.clone())
         }); anvil_block_ticks_authoritative().clear();
         anvil_fluid_ticks_authoritative().clear(); let (cx, cz) = (2, -1);
         let pos = (cx * 16 + 3, 64, cz * 16 + 5); let now = TICK_IDX.load(Ordering::Relaxed) as i64;
-        block_ticks().lock().unwrap_or_else(|e| e.into_inner()).schedule(
+        block_ticks().lock_unpoison().schedule(
             scheduled_ticks::ScheduledTick { pos, block: leaves, due: now + 7, priority: 0, sub_order: 0 },
         ); with_fluid_owner(DimId::Overworld, |owner| {
             owner.queue = scheduled_ticks::ScheduledTicks::new(); owner.next_order = 1;
@@ -2166,18 +2151,17 @@ mod anvil_parity_gaps_tests {
         assert_eq!((anvil_i32(&blocks[0], "t"), anvil_i32(&blocks[0], "x")), (Some(7), Some(pos.0)));
         let fluids = root.get("fluid_ticks").and_then(AnvilNbt::list).unwrap(); assert_eq!(fluids.len(), 1);
         assert_eq!((anvil_str(&fluids[0], "i").as_deref(), anvil_i32(&fluids[0], "t")), (Some("minecraft:lava"), Some(3)));
-        *block_ticks().lock().unwrap_or_else(|e| e.into_inner()) = scheduled_ticks::ScheduledTicks::new(); with_fluid_owner(DimId::Overworld, |owner| {
+        *block_ticks().lock_unpoison() = scheduled_ticks::ScheduledTicks::new(); with_fluid_owner(DimId::Overworld, |owner| {
             owner.queue = scheduled_ticks::ScheduledTicks::new(); owner.next_order = 0;
             owner.owned.clear();
         }); anvil_restore_chunk_scheduled_ticks(DimId::Overworld, cx, cz, &root);
         let restored = block_ticks()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .peek_due(i64::MAX, usize::MAX, |c| c == (cx, cz)); assert_eq!(restored.len(), 1);
         assert_eq!((restored[0].pos, restored[0].block, restored[0].due), (pos, leaves, now + 7)); let restored_fluid = with_fluid_owner(DimId::Overworld, |owner| {
             owner.queue.peek_due(i64::MAX, usize::MAX, |c| c == (cx, cz))
         }); assert_eq!(restored_fluid.len(), 1);
-        *block_ticks().lock().unwrap_or_else(|e| e.into_inner()) = old_blocks; *anvil_block_ticks_authoritative() = old_auth;
+        *block_ticks().lock_unpoison() = old_blocks; *anvil_block_ticks_authoritative() = old_auth;
         *anvil_fluid_ticks_authoritative() = old_fluid_auth; with_fluid_owner(DimId::Overworld, |owner| match &old_owner {
             Some((next, queue, owned)) => {
                 owner.next_order = *next; owner.queue = queue.clone();
@@ -2191,39 +2175,39 @@ mod anvil_parity_gaps_tests {
     }
     #[test]
     fn playerdata_extra_fields_and_recipe_book_round_trip() {
-        let _guard = world_guard(); let old_extras = player_extra_saves().lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let old_books = recipe_books().lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let old_players = saved_players().lock().unwrap_or_else(|e| e.into_inner()).clone(); let dir = tmp_anvil_dir("playerdata");
+        let _guard = world_guard(); let old_extras = player_extra_saves().lock_unpoison().clone();
+        let old_books = recipe_books().lock_unpoison().clone();
+        let old_players = saved_players().lock_unpoison().clone(); let dir = tmp_anvil_dir("playerdata");
         let uuid = [0x5au8; 16]; set_saved_player_seen_credits(uuid, true);
         set_saved_player_enchantment_seed(uuid, Some(-12345)); let mut book = PlayerRecipeBook::default();
         book.unlocked.insert("minecraft:stick".to_owned()); book.displayed.insert("minecraft:stick".to_owned());
-        book.settings.set(RecipeBookCategory::Crafting, true, false); recipe_books().lock().unwrap_or_else(|e| e.into_inner()).insert(uuid, book.clone());
+        book.settings.set(RecipeBookCategory::Crafting, true, false); recipe_books().lock_unpoison().insert(uuid, book.clone());
         let save = test_player_save(); write_playerdata_dat(&dir, &uuid, &save).unwrap();
-        player_extra_saves().lock().unwrap_or_else(|e| e.into_inner()).clear(); recipe_books().lock().unwrap_or_else(|e| e.into_inner()).clear();
-        saved_players().lock().unwrap_or_else(|e| e.into_inner()).clear(); assert_eq!(load_all_playerdata_dat(&dir).unwrap(), 1);
+        player_extra_saves().lock_unpoison().clear(); recipe_books().lock_unpoison().clear();
+        saved_players().lock_unpoison().clear(); assert_eq!(load_all_playerdata_dat(&dir).unwrap(), 1);
         assert_eq!(saved_player_enchantment_seed(&uuid), Some(-12345)); assert!(saved_player_seen_credits(&uuid));
-        assert_eq!(recipe_books().lock().unwrap_or_else(|e| e.into_inner()).get(&uuid), Some(&book)); let root = playerdata_nbt_root(&uuid, &save);
+        assert_eq!(recipe_books().lock_unpoison().get(&uuid), Some(&book)); let root = playerdata_nbt_root(&uuid, &save);
         assert_eq!(anvil_i32(&root, "XpSeed"), Some(-12345)); let bytes = playerdata_to_bytes(&uuid, &save).unwrap();
         let (recorded, _, _) = playerdata_from_bytes(&bytes).unwrap(); assert_eq!(recorded, Some(uuid));
-        *player_extra_saves().lock().unwrap_or_else(|e| e.into_inner()) = old_extras; *recipe_books().lock().unwrap_or_else(|e| e.into_inner()) = old_books;
-        *saved_players().lock().unwrap_or_else(|e| e.into_inner()) = old_players; let _ = std::fs::remove_dir_all(&dir);
+        *player_extra_saves().lock_unpoison() = old_extras; *recipe_books().lock_unpoison() = old_books;
+        *saved_players().lock_unpoison() = old_players; let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
     fn vanilla_stats_and_advancement_json_round_trip() {
-        let _guard = world_guard(); let old_done = std::mem::take(&mut *adv_done().lock().unwrap_or_else(|e| e.into_inner()));
+        let _guard = world_guard(); let old_done = std::mem::take(&mut *adv_done().lock_unpoison());
         let old_core = std::mem::replace(
-            &mut *player_advancements().lock().unwrap_or_else(|e| e.into_inner()),
+            &mut *player_advancements().lock_unpoison(),
             AdvancementTracker::default(),
-        ); let old_dp = std::mem::take(&mut *adv_prog().lock().unwrap_or_else(|e| e.into_inner()));
-        let old_stats = std::mem::take(&mut *player_stats().lock().unwrap_or_else(|e| e.into_inner())); let old_names = anvil_lock(anvil_player_names()).clone();
+        ); let old_dp = std::mem::take(&mut *adv_prog().lock_unpoison());
+        let old_stats = std::mem::take(&mut *player_stats().lock_unpoison()); let old_names = anvil_player_names().lock_unpoison().clone();
         let dir = tmp_anvil_dir("aux-json"); let uuid = [0x6bu8; 16];
         anvil_remember_player_name(uuid, "AdvTester"); let stone_id = rbs_protocol_table()
             .registry_id("minecraft:block", "minecraft:stone")
             .expect("stone") as i32; let custom_id = custom_stat_id("minecraft:play_time").expect("play_time");
         let mut stats = PlayerStats::new(); stats.increment(StatCategory::Mined, stone_id, 5);
-        stats.increment(StatCategory::Custom, custom_id, 7); player_stats().lock().unwrap_or_else(|e| e.into_inner()).insert(uuid, stats);
+        stats.increment(StatCategory::Custom, custom_id, 7); player_stats().lock_unpoison().insert(uuid, stats);
         let mut core_id = None; {
-            let mut tracker = player_advancements().lock().unwrap_or_else(|e| e.into_inner());
+            let mut tracker = player_advancements().lock_unpoison();
             if let Some(def) = tracker.definitions.first() {
                 if let Some(criterion) = def.requirements.iter().flat_map(|g| g.iter().copied()).next() {
                     let id = def.id.to_owned(); tracker.grant_criterion("AdvTester", &id, criterion, 1_700_000_000_000);
@@ -2232,13 +2216,13 @@ mod anvil_parity_gaps_tests {
             }
         }
         {
-            let mut done = adv_done().lock().unwrap_or_else(|e| e.into_inner()); let row = done.entry("AdvTester".to_owned()).or_default();
+            let mut done = adv_done().lock_unpoison(); let row = done.entry("AdvTester".to_owned()).or_default();
             row.insert("test:dp".to_owned());
             if let Some((id, _)) = &core_id {
                 row.insert(id.clone());
             }
         }
-        adv_prog().lock().unwrap_or_else(|e| e.into_inner()).insert(
+        adv_prog().lock_unpoison().insert(
             "AdvTester".to_owned(),
             HashMap::from([("test:dp".to_owned(), HashSet::from(["crit".to_owned()]))]),
         ); assert!(anvil_write_player_aux_json(&dir, ANVIL_DATA_VERSION).unwrap() >= 2);
@@ -2248,49 +2232,47 @@ mod anvil_parity_gaps_tests {
         ] {
             assert!(path.is_file(), "missing {}", path.display());
         }
-        player_stats().lock().unwrap_or_else(|e| e.into_inner()).clear(); adv_prog().lock().unwrap_or_else(|e| e.into_inner()).clear();
-        adv_done().lock().unwrap_or_else(|e| e.into_inner()).clear(); *player_advancements().lock().unwrap_or_else(|e| e.into_inner()) = AdvancementTracker::default();
+        player_stats().lock_unpoison().clear(); adv_prog().lock_unpoison().clear();
+        adv_done().lock_unpoison().clear(); *player_advancements().lock_unpoison() = AdvancementTracker::default();
         anvil_load_player_aux_json(&dir).unwrap(); let loaded = player_stats()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(&uuid)
             .cloned()
             .expect("stats"); assert_eq!(loaded.counts.get(&(StatCategory::Mined, stone_id)), Some(&5));
         assert!(adv_prog()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get("AdvTester")
             .is_some_and(|rows| rows["test:dp"].contains("crit")));
         {
-            let done = adv_done().lock().unwrap_or_else(|e| e.into_inner());
+            let done = adv_done().lock_unpoison();
             assert!(done["AdvTester"].contains("test:dp"));
             if let Some((id, _)) = &core_id {
                 assert!(done["AdvTester"].contains(id));
             }
         }
         if let Some((id, criterion)) = core_id {
-            let tracker = player_advancements().lock().unwrap_or_else(|e| e.into_inner());
+            let tracker = player_advancements().lock_unpoison();
             assert_eq!(tracker.progress["AdvTester"][id.as_str()][criterion.as_str()], 1_700_000_000_000);
         }
-        *adv_done().lock().unwrap_or_else(|e| e.into_inner()) = old_done; *player_advancements().lock().unwrap_or_else(|e| e.into_inner()) = old_core;
-        *adv_prog().lock().unwrap_or_else(|e| e.into_inner()) = old_dp; *player_stats().lock().unwrap_or_else(|e| e.into_inner()) = old_stats;
-        *anvil_lock(anvil_player_names()) = old_names; let _ = std::fs::remove_dir_all(&dir);
+        *adv_done().lock_unpoison() = old_done; *player_advancements().lock_unpoison() = old_core;
+        *adv_prog().lock_unpoison() = old_dp; *player_stats().lock_unpoison() = old_stats;
+        *anvil_player_names().lock_unpoison() = old_names; let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
     fn level_dat_dragon_fight_and_custom_boss_events_round_trip() {
         let _guard = world_guard(); let old_fight = end_dragon_fight_save();
-        let old_extras = anvil_lock(anvil_dragon_fight_extras()).clone(); let old_bars = std::mem::take(&mut *bossbars().lock().unwrap_or_else(|e| e.into_inner()));
+        let old_extras = anvil_dragon_fight_extras().lock_unpoison().clone(); let old_bars = std::mem::take(&mut *bossbars().lock_unpoison());
         let (dragon, portal, player_uuid) = ([0x22u8; 16], (0, 77, 0), [0x11u8; 16]); set_end_dragon_fight_save(Some(EndDragonFightSave {
             dragon_killed: true,
             previously_killed: true,
             dragon_uuid: Some(dragon),
             exit_portal_origin: Some(portal),
             crystals_alive: 3,
-        })); *anvil_lock(anvil_dragon_fight_extras()) = Some(AnvilDragonFightExtras {
+        })); *anvil_dragon_fight_extras().lock_unpoison() = Some(AnvilDragonFightExtras {
             needs_state_scanning: Some(false),
             is_respawning: false,
             gateways: Some(vec![1, 4, 9]),
-        }); bossbars().lock().unwrap_or_else(|e| e.into_inner()).insert(
+        }); bossbars().lock_unpoison().insert(
             "minecraft:parity_bar".to_owned(),
             Bossbar {
                 name: "Parity Bar".to_owned(),
@@ -2314,19 +2296,19 @@ mod anvil_parity_gaps_tests {
         let bar = events.get("minecraft:parity_bar").expect("bar"); assert_eq!(anvil_str(bar, "Color"), anvil_boss_bar_color_name(2));
         assert_eq!(anvil_str(bar, "Overlay"), anvil_boss_bar_overlay_name(1)); assert_eq!(anvil_i32(bar, "Value"), Some(25));
         assert_eq!(anvil_component_text(&anvil_str(bar, "Name").unwrap()), "Parity Bar"); set_end_dragon_fight_save(None);
-        *anvil_lock(anvil_dragon_fight_extras()) = None; bossbars().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        *anvil_dragon_fight_extras().lock_unpoison() = None; bossbars().lock_unpoison().clear();
         anvil_apply_level_parity(&level); let restored = end_dragon_fight_save().expect("fight restored");
         assert!(restored.dragon_killed && restored.previously_killed); assert_eq!((restored.dragon_uuid, restored.exit_portal_origin), (Some(dragon), Some(portal)));
-        let bars = bossbars().lock().unwrap_or_else(|e| e.into_inner()); let bar = bars.get("minecraft:parity_bar").expect("bar restored");
+        let bars = bossbars().lock_unpoison(); let bar = bars.get("minecraft:parity_bar").expect("bar restored");
         assert_eq!((bar.name.as_str(), bar.color, bar.style), ("Parity Bar", 2, 1)); assert_eq!((bar.value, bar.max, bar.visible), (25, 100, true));
         assert!(bar.players.contains(&player_uuid)); drop(bars);
-        set_end_dragon_fight_save(old_fight); *anvil_lock(anvil_dragon_fight_extras()) = old_extras;
-        *bossbars().lock().unwrap_or_else(|e| e.into_inner()) = old_bars;
+        set_end_dragon_fight_save(old_fight); *anvil_dragon_fight_extras().lock_unpoison() = old_extras;
+        *bossbars().lock_unpoison() = old_bars;
     }
     #[test]
     fn raids_saved_data_nbt_round_trips() {
-        let _guard = world_guard(); let old_raids = std::mem::take(&mut *saved_raids().lock().unwrap_or_else(|e| e.into_inner()));
-        let old_owned = anvil_lock(anvil_raids_owned()).clone(); let old_extras = anvil_lock(anvil_raids_extras()).clone();
+        let _guard = world_guard(); let old_raids = std::mem::take(&mut *saved_raids().lock_unpoison());
+        let old_owned = anvil_raids_owned().lock_unpoison().clone(); let old_extras = anvil_raids_extras().lock_unpoison().clone();
         let raid = Raid {
             center: (10, 64, -5),
             state: RaidState::InProgress,
@@ -2351,54 +2333,54 @@ mod anvil_parity_gaps_tests {
             (got.center, got.state, got.regular_waves, got.total_waves, got.waves_spawned),
             ((10, 64, -5), RaidState::InProgress, 5, 6, 2)
         ); assert_eq!((got.countdown, got.ticks_elapsed, got.omen_level), (123, 456, 2));
-        assert!(got.participants.contains(&[0x44u8; 16])); saved_raids().lock().unwrap_or_else(|e| e.into_inner()).push((DimId::Overworld, raid));
-        anvil_lock(anvil_raids_owned()).clear(); let dir = tmp_anvil_dir("raids");
+        assert!(got.participants.contains(&[0x44u8; 16])); saved_raids().lock_unpoison().push((DimId::Overworld, raid));
+        anvil_raids_owned().lock_unpoison().clear(); let dir = tmp_anvil_dir("raids");
         assert_eq!(anvil_write_raids_dat(&dir, ANVIL_DATA_VERSION).unwrap(), 1); let bytes = std::fs::read(dir.join("data").join("raids.dat")).unwrap();
         let (_, root) = crate::nbt::read_gzip(&bytes, ANVIL_LEVEL_NBT_BUDGET).unwrap();
         let restored = anvil_decode_raids_data(DimId::Overworld, root.get("data").unwrap()); assert_eq!(restored.len(), 1);
-        *saved_raids().lock().unwrap_or_else(|e| e.into_inner()) = old_raids; *anvil_lock(anvil_raids_owned()) = old_owned;
-        *anvil_lock(anvil_raids_extras()) = old_extras; let _ = std::fs::remove_dir_all(&dir);
+        *saved_raids().lock_unpoison() = old_raids; *anvil_raids_owned().lock_unpoison() = old_owned;
+        *anvil_raids_extras().lock_unpoison() = old_extras; let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
     fn live_non_mob_entities_round_trip() {
         let _guard = world_guard(); test_support::require_vanilla_data();
-        let old_mobs = std::mem::take(&mut *mobs().lock().unwrap_or_else(|e| e.into_inner()));
-        let old_drops = std::mem::take(&mut *drops().lock().unwrap_or_else(|e| e.into_inner()));
-        let old_drop_dims = std::mem::take(&mut *drop_dims().lock().unwrap_or_else(|e| e.into_inner()));
-        let old_pending = std::mem::take(&mut *drop_pending().lock().unwrap_or_else(|e| e.into_inner()));
-        let old_xps = std::mem::take(&mut *xps().lock().unwrap_or_else(|e| e.into_inner()));
-        let old_arrows = std::mem::take(&mut *arrows().lock().unwrap_or_else(|e| e.into_inner()));
-        let old_primed = std::mem::take(&mut *primed().lock().unwrap_or_else(|e| e.into_inner()));
-        let old_pearls = std::mem::take(&mut *pearls().lock().unwrap_or_else(|e| e.into_inner()));
-        let old_falling = std::mem::take(&mut *falling().lock().unwrap_or_else(|e| e.into_inner()));
-        let old_dims = entity_dims().read().unwrap_or_else(|e| e.into_inner()).clone(); let old_anvil_entities = anvil_lock(anvil_entities()).clone();
-        let old_tombstones = anvil_lock(anvil_entity_tombstones()).clone(); let old_spawns = anvil_lock(anvil_entity_spawns()).clone();
+        let old_mobs = std::mem::take(&mut *mobs().lock_unpoison());
+        let old_drops = std::mem::take(&mut *drops().lock_unpoison());
+        let old_drop_dims = std::mem::take(&mut *drop_dims().lock_unpoison());
+        let old_pending = std::mem::take(&mut *drop_pending().lock_unpoison());
+        let old_xps = std::mem::take(&mut *xps().lock_unpoison());
+        let old_arrows = std::mem::take(&mut *arrows().lock_unpoison());
+        let old_primed = std::mem::take(&mut *primed().lock_unpoison());
+        let old_pearls = std::mem::take(&mut *pearls().lock_unpoison());
+        let old_falling = std::mem::take(&mut *falling().lock_unpoison());
+        let old_dims = entity_dims().read_unpoison().clone(); let old_anvil_entities = anvil_entities().lock_unpoison().clone();
+        let old_tombstones = anvil_entity_tombstones().lock_unpoison().clone(); let old_spawns = anvil_entity_spawns().lock_unpoison().clone();
         let old_fall_starts = fall_start_y().clone();
-        let old_orb_models = xp_orb_model().clone(); anvil_lock(anvil_entities()).clear();
-        anvil_lock(anvil_entity_tombstones()).clear(); anvil_lock(anvil_entity_spawns()).clear();
+        let old_orb_models = xp_orb_model().clone(); anvil_entities().lock_unpoison().clear();
+        anvil_entity_tombstones().lock_unpoison().clear(); anvil_entity_spawns().lock_unpoison().clear();
         let (stone, arrow_item, sand) = (
             name_to_item("minecraft:stone").expect("stone"),
             name_to_item("minecraft:arrow").expect("arrow"),
             name_to_state("minecraft:sand").expect("sand"),
         ); let (target, thrower) = ([0x91u8; 16], [0x81u8; 16]);
-        drops().lock().unwrap_or_else(|e| e.into_inner()).push(Drop {
+        drops().lock_unpoison().push(Drop {
             eid: 880_001, x: 1.5, y: 64.0, z: 2.5, item: stone, cnt: 3, comps: Vec::new(),
             age: 4, target: Some(target), thrower: Some(thrower),
-        }); xps().lock().unwrap_or_else(|e| e.into_inner()).push(Xp {
+        }); xps().lock_unpoison().push(Xp {
             eid: 880_002, x: 3.0, y: 65.0, z: 4.0, val: 7, age: 11,
         }); let arrow = Arrow {
             eid: 880_003, owner: -1, x: 5.0, y: 66.0, z: 7.0, dx: 0.25, dy: -0.1, dz: 0.5,
             ttl: 1200, dmg: 5.0, fire: 0, punch: 0, kind: 0, loy: 0, ret_item: arrow_item,
             ret_comps: Vec::new(), pierce: 2, last_hit: -1, stuck: false, dmg_base: 4.0,
             crit: true, shake: 0, pickup: 1,
-        }; arrows().lock().unwrap_or_else(|e| e.into_inner()).push(arrow.clone());
-        arrows().lock().unwrap_or_else(|e| e.into_inner()).push(Arrow {
+        }; arrows().lock_unpoison().push(arrow.clone());
+        arrows().lock_unpoison().push(Arrow {
             eid: 880_004, kind: 2, ret_item: 0, crit: false, ..arrow
-        }); primed().lock().unwrap_or_else(|e| e.into_inner()).push(Primed {
+        }); primed().lock_unpoison().push(Primed {
             eid: 880_005, x: 8.5, y: 70.0, z: 8.5, left: 40,
-        }); pearls().lock().unwrap_or_else(|e| e.into_inner()).push(Pearl {
+        }); pearls().lock_unpoison().push(Pearl {
             eid: 880_006, owner: -1, x: 9.0, y: 71.0, z: 9.0, dx: 0.5, dy: 0.25, dz: -0.75, ttl: 100,
-        }); falling().lock().unwrap_or_else(|e| e.into_inner()).push(Fall {
+        }); falling().lock_unpoison().push(Fall {
             eid: 880_007, x: 10.5, y: 72.0, z: 10.5, dy: -0.2, state: sand, time: 3,
         });
         for eid in 880_001..=880_007 {
@@ -2418,27 +2400,27 @@ mod anvil_parity_gaps_tests {
         assert!((anvil_entity_vec3(pearl, "Motion").unwrap()[0] - 0.5).abs() < 1e-6);
         let fall = entity_tag_of(&exported, "minecraft:falling_block").expect("falling_block");
         assert_eq!((fall.get("BlockState").and_then(|s| anvil_str(s, "Name")).as_deref(), anvil_i32(fall, "Time")), (Some("minecraft:sand"), Some(3)));
-        *drops().lock().unwrap_or_else(|e| e.into_inner()) = Vec::new(); *drop_dims().lock().unwrap_or_else(|e| e.into_inner()) = HashMap::new();
-        *drop_pending().lock().unwrap_or_else(|e| e.into_inner()) = HashSet::new(); *xps().lock().unwrap_or_else(|e| e.into_inner()) = Vec::new();
-        *arrows().lock().unwrap_or_else(|e| e.into_inner()) = Vec::new(); *primed().lock().unwrap_or_else(|e| e.into_inner()) = Vec::new();
-        *pearls().lock().unwrap_or_else(|e| e.into_inner()) = Vec::new(); *falling().lock().unwrap_or_else(|e| e.into_inner()) = Vec::new();
+        *drops().lock_unpoison() = Vec::new(); *drop_dims().lock_unpoison() = HashMap::new();
+        *drop_pending().lock_unpoison() = HashSet::new(); *xps().lock_unpoison() = Vec::new();
+        *arrows().lock_unpoison() = Vec::new(); *primed().lock_unpoison() = Vec::new();
+        *pearls().lock_unpoison() = Vec::new(); *falling().lock_unpoison() = Vec::new();
         for (_, tag) in &exported {
             assert!(anvil_restore_live_entity(DimId::Overworld, tag));
         }
-        let restored_drop = drops().lock().unwrap_or_else(|e| e.into_inner())[0].clone(); assert_eq!((restored_drop.cnt, restored_drop.age), (3, 4));
-        let restored_xp = xps().lock().unwrap_or_else(|e| e.into_inner()); assert_eq!((restored_xp.len(), restored_xp[0].val, restored_xp[0].age), (1, 7, 11));
-        drop(restored_xp); let restored_arrows = arrows().lock().unwrap_or_else(|e| e.into_inner());
+        let restored_drop = drops().lock_unpoison()[0].clone(); assert_eq!((restored_drop.cnt, restored_drop.age), (3, 4));
+        let restored_xp = xps().lock_unpoison(); assert_eq!((restored_xp.len(), restored_xp[0].val, restored_xp[0].age), (1, 7, 11));
+        drop(restored_xp); let restored_arrows = arrows().lock_unpoison();
         assert_eq!(restored_arrows.len(), 2); assert!(restored_arrows.iter().any(|a| a.kind == 0 && a.crit && a.pierce == 2));
-        drop(restored_arrows); assert_eq!(primed().lock().unwrap_or_else(|e| e.into_inner())[0].left, 40);
-        assert!((pearls().lock().unwrap_or_else(|e| e.into_inner())[0].dx - 0.5).abs() < 1e-6);
-        { let guard = falling().lock().unwrap_or_else(|e| e.into_inner()); assert_eq!((guard[0].state, guard[0].time), (sand, 3)); }
-        *mobs().lock().unwrap_or_else(|e| e.into_inner()) = old_mobs;
-        *drops().lock().unwrap_or_else(|e| e.into_inner()) = old_drops; *drop_dims().lock().unwrap_or_else(|e| e.into_inner()) = old_drop_dims;
-        *drop_pending().lock().unwrap_or_else(|e| e.into_inner()) = old_pending; *xps().lock().unwrap_or_else(|e| e.into_inner()) = old_xps;
-        *arrows().lock().unwrap_or_else(|e| e.into_inner()) = old_arrows; *primed().lock().unwrap_or_else(|e| e.into_inner()) = old_primed;
-        *pearls().lock().unwrap_or_else(|e| e.into_inner()) = old_pearls; *falling().lock().unwrap_or_else(|e| e.into_inner()) = old_falling;
-        *entity_dims().write().unwrap_or_else(|e| e.into_inner()) = old_dims; *anvil_lock(anvil_entities()) = old_anvil_entities;
-        *anvil_lock(anvil_entity_tombstones()) = old_tombstones; *anvil_lock(anvil_entity_spawns()) = old_spawns;
+        drop(restored_arrows); assert_eq!(primed().lock_unpoison()[0].left, 40);
+        assert!((pearls().lock_unpoison()[0].dx - 0.5).abs() < 1e-6);
+        { let guard = falling().lock_unpoison(); assert_eq!((guard[0].state, guard[0].time), (sand, 3)); }
+        *mobs().lock_unpoison() = old_mobs;
+        *drops().lock_unpoison() = old_drops; *drop_dims().lock_unpoison() = old_drop_dims;
+        *drop_pending().lock_unpoison() = old_pending; *xps().lock_unpoison() = old_xps;
+        *arrows().lock_unpoison() = old_arrows; *primed().lock_unpoison() = old_primed;
+        *pearls().lock_unpoison() = old_pearls; *falling().lock_unpoison() = old_falling;
+        *entity_dims().write_unpoison() = old_dims; *anvil_entities().lock_unpoison() = old_anvil_entities;
+        *anvil_entity_tombstones().lock_unpoison() = old_tombstones; *anvil_entity_spawns().lock_unpoison() = old_spawns;
         *fall_start_y() = old_fall_starts;
         *xp_orb_model() = old_orb_models;
     }

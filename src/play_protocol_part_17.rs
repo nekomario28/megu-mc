@@ -34,10 +34,10 @@ fn play_c2s_world_interaction_inner(
             };
             if me.is_spectator() {
                 if matches!(status, 0..=2) {
-                    let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+                    let dim = *me.dim.lock_unpoison();
                     ac_resync_block(&me, dim, (x, y, z));
                 }
-                let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
+                let _ = send_packet(&mut me.sock.lock_unpoison(), 0x05, ack(seq));
                 return PlayPacketControl::Handled;
             }
             if status == 5 {
@@ -45,12 +45,12 @@ fn play_c2s_world_interaction_inner(
                 // `LivingEntity.completeUsingItem` -> `gameEvent
                 // (GameEvent.ITEM_INTERACT_FINISH, pos, player)`.
                 {
-                    let (ix, iy, iz, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
-                    let use_dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+                    let (ix, iy, iz, ..) = *me.pos.lock_unpoison();
+                    let use_dim = *me.dim.lock_unpoison();
                     emit_game_event_at(use_dim, "item_interact_finish", [ix, iy, iz]);
                 }
-                *me.blocking.lock().unwrap_or_else(|e| e.into_inner()) = false;
-                let eat0 = me.eat_start.lock().unwrap_or_else(|e| e.into_inner()).take();
+                *me.blocking.lock_unpoison() = false;
+                let eat0 = me.eat_start.lock_unpoison().take();
                 if let Some(_t0) = eat0 {
                     // Vanilla `FoodProperties.eatDurationTicks`: `(int)(eatSeconds * 20.0f)`
                     // (e.g. dried_kelp = 16, honey_bottle = 40), defaulting to 32 ticks
@@ -65,7 +65,7 @@ fn play_c2s_world_interaction_inner(
                         held_slot
                     });
                     let req_gt = {
-                        let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+                        let inv = me.inv.lock_unpoison();
                         inv.get(&eat_slot)
                             .and_then(stack_food)
                             .map(|fc| ((fc.eat_seconds.max(0.0) * 20.0) as u64).max(1))
@@ -77,7 +77,7 @@ fn play_c2s_world_interaction_inner(
                         // instead. Both rows are frequency 8 in the pinned
                         // sound facts.
                         let (event, eaten_item) = {
-                            let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+                            let inv = me.inv.lock_unpoison();
                             let st = inv.get(&eat_slot);
                             let item = st.map(|s| s.0).unwrap_or(0);
                             let ev = match st.and_then(stack_food) {
@@ -86,8 +86,8 @@ fn play_c2s_world_interaction_inner(
                             };
                             (ev, item)
                         };
-                        let (ix, iy, iz, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
-                        let use_dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+                        let (ix, iy, iz, ..) = *me.pos.lock_unpoison();
+                        let use_dim = *me.dim.lock_unpoison();
                         emit_game_event_at(use_dim, event, [ix, iy, iz]);
                         air_use_item(&me, held_slot, seq, None, true);
                         if eaten_item > 0 {
@@ -100,8 +100,7 @@ fn play_c2s_world_interaction_inner(
                 let held_slot = if hand == 1 { OFFHAND_USE_INDEX } else { held_slot };
                 let draw_started = me
                     .bow_draw
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .take()
                     .is_some();
                 let draw_t = if draw_started {
@@ -111,7 +110,7 @@ fn play_c2s_world_interaction_inner(
                 };
                 if draw_t > 0 {
                     let arrow_slot = {
-                        let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+                        let inv = me.inv.lock_unpoison();
                         let is_arrow = |i: i64| {
                             matches!(
                                 item_to_name(i),
@@ -126,7 +125,7 @@ fn play_c2s_world_interaction_inner(
                             .find(|sl| inv.get(sl).is_some_and(|(i, c, _)| *c > 0 && is_arrow(*i)))
                     };
                     let (hit, _) = {
-                        let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+                        let inv = me.inv.lock_unpoison();
                         (inv.get(&held_player_menu_slot(held_slot)).map(|v| v.0).unwrap_or(0), 0)
                     };
                     let bow_full_ticks = server_ticks(20).max(1);
@@ -135,7 +134,7 @@ fn play_c2s_world_interaction_inner(
                     // release fires only when that power reaches 0.1.
                     let pow_f = (charge_t * charge_t + 2.0 * charge_t) / 3.0;
                     let qc = {
-                        let i2 = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+                        let i2 = me.inv.lock_unpoison();
                         enchant_level(
                             &i2.get(&held_player_menu_slot(held_slot))
                                 .map(|v| v.2.clone())
@@ -163,9 +162,9 @@ fn play_c2s_world_interaction_inner(
                         // the next right-click is what fires. Multishot stores
                         // the vanilla three projectile entries.
                         let selected = held_player_menu_slot(held_slot);
-                        let creative = *me.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1;
+                        let creative = *me.gm.lock_unpoison() == 1;
                         let ammo = arrow_slot.and_then(|slot| {
-                            me.inv.lock().unwrap_or_else(|e| e.into_inner()).get(&slot).cloned().map(|stack| (slot, stack))
+                            me.inv.lock_unpoison().get(&slot).cloned().map(|stack| (slot, stack))
                         });
                         if creative || ammo.is_some() {
                             let projectile = ammo
@@ -175,7 +174,7 @@ fn play_c2s_world_interaction_inner(
                             if !creative {
                                 if let Some((slot, _)) = ammo {
                                     let consumed = {
-                                        let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+                                        let mut inv = me.inv.lock_unpoison();
                                         if let Some(stack) = inv.get_mut(&slot) {
                                             stack.1 = stack.1.saturating_sub(1);
                                             if stack.1 == 0 {
@@ -192,7 +191,7 @@ fn play_c2s_world_interaction_inner(
                                 }
                             }
                             let multishot = {
-                                let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+                                let inv = me.inv.lock_unpoison();
                                 enchant_level(&inv.get(&selected).map(|v| v.2.clone()).unwrap_or_default(), 23) > 0
                             };
                             let projectiles = if multishot {
@@ -200,7 +199,7 @@ fn play_c2s_world_interaction_inner(
                             } else {
                                 vec![projectile]
                             };
-                            let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut inv = me.inv.lock_unpoison();
                             if let Some(crossbow) = inv.get_mut(&selected) {
                                 comp_set(
                                     &mut crossbow.2,
@@ -214,13 +213,12 @@ fn play_c2s_world_interaction_inner(
                         return PlayPacketControl::Skip;
                     }
                     let holds_launcher = held_role == bow_item || held_role == crossbow_item;
-                    let creative = *me.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1;
+                    let creative = *me.gm.lock_unpoison() == 1;
                     if holds_launcher && can_fire && (creative || arrow_slot.is_some()) {
                         let ammo_stack = arrow_slot
                             .and_then(|asl| {
                                 me.inv
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
+                                    .lock_unpoison()
                                     .get(&asl)
                                     .cloned()
                             })
@@ -233,7 +231,7 @@ fn play_c2s_world_interaction_inner(
                             Vec::new()
                         };
                         let inf = {
-                            let i2 = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+                            let i2 = me.inv.lock_unpoison();
                             enchant_level(
                                 &i2.get(&held_player_menu_slot(held_slot))
                                     .map(|v| v.2.clone())
@@ -245,7 +243,7 @@ fn play_c2s_world_interaction_inner(
                         if !creative && !(inf && ammo_name == "arrow") {
                             if let Some(asl) = arrow_slot {
                                 let consumed = {
-                                    let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+                                    let mut inv = me.inv.lock_unpoison();
                                     if let Some(stack) = inv.get_mut(&asl) {
                                         stack.1 = stack.1.saturating_sub(1);
                                         if stack.1 == 0 {
@@ -261,12 +259,12 @@ fn play_c2s_world_interaction_inner(
                                 }
                             }
                         }
-                        let (x, y, z, yaw, pitch, _g) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                        let (x, y, z, yaw, pitch, _g) = *me.pos.lock_unpoison();
                         let yr = (yaw as f64).to_radians();
                         let pr = (pitch as f64).to_radians();
                         // bow enchants: power scales arrow dmg, flame ignites, punch knocks
                         let held_c = {
-                            let i2 = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+                            let i2 = me.inv.lock_unpoison();
                             i2.get(&held_player_menu_slot(held_slot))
                                 .map(|v| v.2.clone())
                                 .unwrap_or_default()
@@ -279,7 +277,7 @@ fn play_c2s_world_interaction_inner(
                         } else {
                             0
                         };
-                        let projectile_dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+                        let projectile_dim = *me.dim.lock_unpoison();
                         // `BowItem.releaseUsing`/`performShooting`: velocity
                         // is power*3.0 (bow) or 3.15 (crossbow), inaccuracy
                         // 1.0 through `Projectile.shoot`'s triangular spread,
@@ -322,7 +320,7 @@ fn play_c2s_world_interaction_inner(
                         let (admg, afire, apunch, apierce, adbase, acrit) =
                             (a.dmg, a.fire, a.punch, a.pierce, a.dmg_base, a.crit);
                         let arrow_eid = a.eid;
-                        arrows().lock().unwrap_or_else(|e| e.into_inner()).push(a);
+                        arrows().lock_unpoison().push(a);
                         set_entity_dim(arrow_eid, projectile_dim);
                         // multishot (crossbow): `cvn.a(Laqu;…)` fans the
                         // projectiles by rotating the view vector about
@@ -344,7 +342,7 @@ fn play_c2s_world_interaction_inner(
                                 );
                                 let [dx2, dy2, dz2] = projectile_launch_velocity(dir, 3.15, 1.0);
                                 let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
-                                arrows().lock().unwrap_or_else(|e| e.into_inner()).push(Arrow {
+                                arrows().lock_unpoison().push(Arrow {
                                     eid,
                                     owner: me.eid,
                                     x,
@@ -392,7 +390,7 @@ fn play_c2s_world_interaction_inner(
                         emit_game_event_at(projectile_dim, "projectile_shoot", [x, y + 1.0, z]);
                         // vanilla: firing a bow/crossbow wears it
                         if damage_inv_slot(&me, held_player_menu_slot(held_slot)) {
-                            let sound_dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+                            let sound_dim = *me.dim.lock_unpoison();
                             play_world_sound(
                                 sound_dim,
                                 "entity.item.break",
@@ -413,13 +411,13 @@ fn play_c2s_world_interaction_inner(
                         // trident throw / riptide launch
                         let hs = held_player_menu_slot(held_slot);
                         let held_st = {
-                            let i2 = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+                            let i2 = me.inv.lock_unpoison();
                             i2.get(&hs).cloned().unwrap_or((0, 0, Vec::new()))
                         };
                         let riptide = enchant_level(&held_st.2, 31);
                         if (1..=3).contains(&riptide) {
                             let (x, y, z, yaw, pitch, on_ground) =
-                                *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                                *me.pos.lock_unpoison();
                             let (yr, pr) = ((yaw as f64).to_radians(), (pitch as f64).to_radians());
                             let eval = evaluate_trident_special(&TridentSpecialCtx {
                                 riptide,
@@ -447,7 +445,7 @@ fn play_c2s_world_interaction_inner(
                                 );
                                 broadcast_spin_flags(&me, true);
                                 if launch.ground_boost > 0.0 {
-                                    let mut p = me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                                    let mut p = me.pos.lock_unpoison();
                                     p.1 += launch.ground_boost;
                                 }
                                 let snd = sound_pkt_named_ex(
@@ -460,7 +458,7 @@ fn play_c2s_world_interaction_inner(
                                     1.0,
                                 );
                                 broadcast_seen_packet(me.eid, 0x68, &snd);
-                                if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 {
+                                if *me.gm.lock_unpoison() != 1 {
                                     damage_inv_slot(&me, hs);
                                     inventory_slot_resync(&me, hs);
                                 }
@@ -471,8 +469,8 @@ fn play_c2s_world_interaction_inner(
                             let chan = enchant_level(&held_st.2, 5);
                             // survival consumes the thrown trident; it lands as a
                             // pickupable drop (or returns at owner's feet w/ loyalty)
-                            if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 {
-                                let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+                            if *me.gm.lock_unpoison() != 1 {
+                                let mut inv = me.inv.lock_unpoison();
                                 if let Some(st) = inv.get_mut(&hs) {
                                     if st.1 <= 1 {
                                         inv.remove(&hs);
@@ -481,22 +479,22 @@ fn play_c2s_world_interaction_inner(
                                     }
                                 }
                             }
-                            let (x, y, z, yaw, pitch, _g) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                            let (x, y, z, yaw, pitch, _g) = *me.pos.lock_unpoison();
                             let yr = (yaw as f64).to_radians();
                             let pr = (pitch as f64).to_radians();
-                            let projectile_dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+                            let projectile_dim = *me.dim.lock_unpoison();
                             let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
                             // `TridentItem.releaseUsing`: `shootFromRotation(…,
                             // 2.5, 1.0)`; creative holders get
                             // `Pickup.CREATIVE_ONLY` (`cnd$a.c`).
                             let aim = [-yr.sin() * pr.cos(), -pr.sin(), yr.cos() * pr.cos()];
                             let [dx, dy, dz] = projectile_launch_velocity(aim, 2.5, 1.0);
-                            let pickup: u8 = if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1 {
+                            let pickup: u8 = if *me.gm.lock_unpoison() == 1 {
                                 2
                             } else {
                                 1
                             };
-                            arrows().lock().unwrap_or_else(|e| e.into_inner()).push(Arrow {
+                            arrows().lock_unpoison().push(Arrow {
                                 eid,
                                 owner: me.eid,
                                 x,
@@ -530,7 +528,7 @@ fn play_c2s_world_interaction_inner(
             if status == 6 {
                 // swap_item_in_hand: held <-> offhand (F key)
                 let hs = held_player_menu_slot(held_slot);
-                let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+                let mut inv = me.inv.lock_unpoison();
                 let a = inv.remove(&hs).unwrap_or((0, 0, Vec::new()));
                 let offhand_stack = inv.remove(&45i16).unwrap_or((0, 0, Vec::new()));
                 if offhand_stack.1 > 0 {
@@ -549,7 +547,7 @@ fn play_c2s_world_interaction_inner(
                     // vanilla: Q-drop works in creative too
                     let hs = held_player_menu_slot(held_slot);
                     let it = {
-                        let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut inv = me.inv.lock_unpoison();
                         if let std::collections::hash_map::Entry::Occupied(mut entry) = inv.entry(hs) {
                             let (item, held_count, comps) = entry.get();
                             let count = if status == 3 { *held_count } else { 1 };
@@ -566,8 +564,8 @@ fn play_c2s_world_interaction_inner(
                     };
                     if let Some((item, cnt, comps)) = it {
                         let (px, py, pz, yaw, pitch, _) =
-                            *me.pos.lock().unwrap_or_else(|e| e.into_inner());
-                        let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+                            *me.pos.lock_unpoison();
+                        let dim = *me.dim.lock_unpoison();
                         let yr = f64::from(yaw).to_radians();
                         let pr = f64::from(pitch).to_radians();
                         let mut dx = -yr.sin() * pr.cos() * 0.3;
@@ -615,7 +613,7 @@ fn play_c2s_world_interaction_inner(
                             }
                         }
                         let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
-                        drops().lock().unwrap_or_else(|e| e.into_inner()).push(Drop {
+                        drops().lock_unpoison().push(Drop {
                             eid,
                             x: tx,
                             y: ty,
@@ -644,7 +642,7 @@ fn play_c2s_world_interaction_inner(
                 // aborted dig: `Level.destroyBlockProgress(-1)` clears the
                 // cracks on every viewer the stage broadcasts reached.
                 mining_progress_clear(me.eid);
-                if let Some(dig) = me.dig.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                if let Some(dig) = me.dig.lock_unpoison().take() {
                     broadcast_block_destroy(
                         &client_snapshot(),
                         dig.pos.0,
@@ -661,22 +659,22 @@ fn play_c2s_world_interaction_inner(
                 }
                 // Vanilla `ServerPlayerGameMode.handleBlockBreakAction`:
                 // `player.canInteractWithBlock(pos, 1.0)` (AABB nearest point).
-                let (px, py, pz, _, _, on_ground) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
-                let game_mode = *me.gm.lock().unwrap_or_else(|e| e.into_inner());
+                let (px, py, pz, _, _, on_ground) = *me.pos.lock_unpoison();
+                let game_mode = *me.gm.lock_unpoison();
                 let gm_creative = game_mode == 1;
-                let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+                let dim = *me.dim.lock_unpoison();
                 let eye_y = client_eye_y(&me, dim, px, py, pz);
                 let in_range = can_interact_with_block(&me, (x, y, z), 1.0);
                 let old = block_at_dim(dim, x, y, z);
                 let held = {
-                    let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+                    let inv = me.inv.lock_unpoison();
                     inv.get(&held_player_menu_slot(held_slot))
                         .cloned()
                         .unwrap_or((0, 0, Vec::new()))
                 };
                 let (req, instant) = if in_range {
                     let (haste, fatigue) = {
-                        let effects = me.effs.lock().unwrap_or_else(|e| e.into_inner());
+                        let effects = me.effs.lock_unpoison();
                         let haste = effects
                             .iter()
                             .filter(|effect| effect.id == 2 || effect.id == 28)
@@ -696,7 +694,7 @@ fn play_c2s_world_interaction_inner(
                         );
                         registry.has_water(block_at_dim(dim, bx, by, bz))
                     });
-                    let aqua_affinity = me.inv.lock().unwrap_or_else(|e| e.into_inner()).get(&5)
+                    let aqua_affinity = me.inv.lock_unpoison().get(&5)
                         .is_some_and(|helmet| enchant_level(&helmet.2, 0) > 0);
                     let base_speed = tool_dig_speed(&held, old as i64);
                     let modified_speed = mining_speed_with_modifiers(
@@ -783,7 +781,7 @@ fn play_c2s_world_interaction_inner(
                     } else if let Some(t) = req {
                         if status == 0 {
                             let per_tick = destroy_progress_per_tick_for_seconds(t);
-                            *me.dig.lock().unwrap_or_else(|e| e.into_inner()) = Some(PendingDig {
+                            *me.dig.lock_unpoison() = Some(PendingDig {
                                 pos: (dim, x, y, z),
                                 state: old,
                                 start_tick: current_tick,
@@ -815,7 +813,7 @@ fn play_c2s_world_interaction_inner(
                                 if per_tick * elapsed as f32 >= 0.7 {
                                     mining_progress_clear(me.eid);
                                     let finished_dig =
-                                        me.dig.lock().unwrap_or_else(|e| e.into_inner()).take();
+                                        me.dig.lock_unpoison().take();
                                     if let Some(dig) = finished_dig {
                                         broadcast_block_destroy(
                                             &client_snapshot(),
@@ -842,7 +840,7 @@ fn play_c2s_world_interaction_inner(
                     }
                 }
                 if break_now {
-                    *me.dig.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    *me.dig.lock_unpoison() = None;
                     mining_progress_clear(me.eid);
                 }
                 // Universal block-break seam: the loader-agnostic hook family
@@ -889,7 +887,7 @@ fn play_c2s_world_interaction_inner(
                 }
             }
             ac_v2_note_dig(&me, status, instant_possible, seq);
-            let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
+            let _ = send_packet(&mut me.sock.lock_unpoison(), 0x05, ack(seq));
             PlayPacketControl::Handled
         }
         0x38 => {
@@ -929,25 +927,25 @@ fn play_c2s_world_interaction_inner(
             // Vanilla `ServerGamePacketListenerImpl.handleUseItemOn`:
             // `player.canInteractWithBlock(pos, 1.0)` (AABB nearest point).
             {
-                let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+                let dim = *me.dim.lock_unpoison();
                 if !can_interact_with_block(&me, (x, y, z), 1.0) {
                     // Rejected place: the client predicted the placement;
                     // resync the clicked cell before the ack so it never
                     // keeps a phantom block.
                     ac_resync_block(&me, dim, (x, y, z));
-                    let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
+                    let _ = send_packet(&mut me.sock.lock_unpoison(), 0x05, ack(seq));
                     return PlayPacketControl::Skip;
                 }
-                let yaw = me.pos.lock().unwrap_or_else(|e| e.into_inner()).3;
+                let yaw = me.pos.lock_unpoison().3;
                 ac_v2_note_use_on(&me, face, seq, yaw);
             }
             let (dx, dy, dz) = FACE_OFF[(face.clamp(0, 5)) as usize];
             let (tx, ty, tz) = (x + dx, y + dy, z + dz);
-            let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+            let dim = *me.dim.lock_unpoison();
             // `handleUseItemOn` resends the clicked and face-adjacent cell
             // states after the interaction; the next flush emits them so
             // they carry the post-write states like vanilla's tail sends.
-            *me.use_on_resend.lock().unwrap_or_else(|e| e.into_inner()) =
+            *me.use_on_resend.lock_unpoison() =
                 Some((dim, x, y, z, face));
             let clicked = block_at_dim(dim, x, y, z);
             if me.is_spectator() {
@@ -956,7 +954,7 @@ fn play_c2s_world_interaction_inner(
                 {
                     open_live_block_menu_for_hand(&me, (dim, x, y, z), clicked, held_slot, true);
                 }
-                let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
+                let _ = send_packet(&mut me.sock.lock_unpoison(), 0x05, ack(seq));
                 return PlayPacketControl::Handled;
             }
             // ServerPlayerGameMode.useItemOn checks secondary use and both stacks.
@@ -970,8 +968,7 @@ fn play_c2s_world_interaction_inner(
             // clicked cell before the ack so the client keeps no phantom state.
             let held_hook_item = me
                 .inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&held_player_menu_slot(held_slot))
                 .map_or(0, |stack| stack.0);
             match live_mod_dispatch_block_use_pre(
@@ -986,11 +983,11 @@ fn play_c2s_world_interaction_inner(
             ) {
                 LIVE_HOOK_CANCEL => {
                     ac_resync_block(&me, dim, (x, y, z));
-                    let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
+                    let _ = send_packet(&mut me.sock.lock_unpoison(), 0x05, ack(seq));
                     return PlayPacketControl::Handled;
                 }
                 LIVE_HOOK_CONSUME => {
-                    let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
+                    let _ = send_packet(&mut me.sock.lock_unpoison(), 0x05, ack(seq));
                     return PlayPacketControl::Handled;
                 }
                 _ => {}
@@ -998,7 +995,7 @@ fn play_c2s_world_interaction_inner(
             #[cfg(feature = "neoforge-events")]
             if !neoforge_right_click_block(&me, dim, x, y, z, clicked, face as i32, hand as i32) {
                 let _ = send_packet(
-                    &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                    &mut me.sock.lock_unpoison(),
                     0x05,
                     ack(seq),
                 );
@@ -1015,7 +1012,7 @@ fn play_c2s_world_interaction_inner(
                 if live_mod_block_on_use(dim.raw(), x, y, z, &held_name, &held_name, seed).is_some()
                 {
                     let _ = send_packet(
-                        &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                        &mut me.sock.lock_unpoison(),
                         0x05,
                         ack(seq),
                     );
@@ -1050,7 +1047,7 @@ fn play_c2s_world_interaction_inner(
             // network; the world write resyncs the blockstate.
             #[cfg(feature = "mod-suite")]
             if live_create_wrench_use(&me, dim, x, y, z, clicked, held_slot) {
-                let mut socket = me.sock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut socket = me.sock.lock_unpoison();
                 let _ = send_packet(&mut socket, 0x05, ack(seq));
                 return PlayPacketControl::Skip;
             }
@@ -1060,7 +1057,7 @@ fn play_c2s_world_interaction_inner(
             // stored/processed item back into the inventory.
             #[cfg(feature = "mod-suite")]
             if live_create_interact_block(&me, dim, x, y, z, clicked, held_slot) {
-                let mut socket = me.sock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut socket = me.sock.lock_unpoison();
                 let _ = send_packet(&mut socket, 0x05, ack(seq));
                 return PlayPacketControl::Skip;
             }
@@ -1073,7 +1070,7 @@ fn play_c2s_world_interaction_inner(
             // `useItemOn`'s own gate: a sneaking player with a stack in hand
             // bypasses the block, so no screen opens for them either.
             if block_use && modded_block_dynamic_menu(&me, clicked) {
-                let mut socket = me.sock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut socket = me.sock.lock_unpoison();
                 let _ = send_packet(&mut socket, 0x05, ack(seq));
                 return PlayPacketControl::Skip;
             }
@@ -1087,8 +1084,7 @@ fn play_c2s_world_interaction_inner(
                 if check_hook {
                     let placed_hook_item = me
                         .inv
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .lock_unpoison()
                         .get(&held_player_menu_slot(held_slot))
                         .map_or(0, |stack| stack.0);
                     if live_mod_dispatch_block_place_pre(
@@ -1119,13 +1115,12 @@ fn play_c2s_world_interaction_inner(
                     ac_resync_block(&me, dim, pos);
                     return false;
                 }
-                if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) == 2 {
+                if *me.gm.lock_unpoison() == 2 {
                     // Adventure `mayPlace`: the held stack's can_place_on
                     // predicates must match the clicked block.
                     let held = me
                         .inv
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .lock_unpoison()
                         .get(&held_player_menu_slot(held_slot))
                         .cloned()
                         .unwrap_or((0, 0, Vec::new()));
@@ -1183,17 +1178,17 @@ fn play_c2s_world_interaction_inner(
             if crate::block_registry::breg().is_some_and(|reg| {
                     matches!(reg.name_of(clicked), "minecraft:bedrock" | "minecraft:obsidian")
                 })
-                && me.inv.lock().unwrap_or_else(|e| e.into_inner())
+                && me.inv.lock_unpoison()
                     .get(&held_player_menu_slot(held_slot))
                     .and_then(|stack| item_to_name(stack.0))
                     == Some("end_crystal")
                 && crate::block_registry::breg().is_some_and(|reg| reg.is_air(block_at_dim(dim, tx, ty, tz)))
             {
-                let occupied = mobs().lock().unwrap_or_else(|e| e.into_inner()).iter().any(|mob| {
+                let occupied = mobs().lock_unpoison().iter().any(|mob| {
                     if mob.dim != dim || !etype_is(mob.etype, "end_crystal") {
                         return false;
                     }
-                    let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                    let (mx, my, mz, ..) = *mob.pos.lock_unpoison();
                     (mx.floor() as i32, my.floor() as i32, mz.floor() as i32) == (tx, ty, tz)
                 });
                 if !occupied {
@@ -1214,7 +1209,7 @@ fn play_c2s_world_interaction_inner(
                         consume_one_held_item(&me, held_slot);
                     }
                 }
-                let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
+                let _ = send_packet(&mut me.sock.lock_unpoison(), 0x05, ack(seq));
                 return PlayPacketControl::Skip;
             }
             // `ComposterBlock.useItemOn`: compostables advance levels 0..6;
@@ -1243,8 +1238,7 @@ fn play_c2s_world_interaction_inner(
                     } else {
                         let held_item = me
                             .inv
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
+                            .lock_unpoison()
                             .get(&held_player_menu_slot(held_slot))
                             .and_then(|stack| item_to_name(stack.0).map(str::to_owned));
                         if let Some(item) = held_item {
@@ -1277,7 +1271,7 @@ fn play_c2s_world_interaction_inner(
                     }
                 }
                 if handled {
-                    let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
+                    let _ = send_packet(&mut me.sock.lock_unpoison(), 0x05, ack(seq));
                     return PlayPacketControl::Skip;
                 }
             }
@@ -1292,8 +1286,7 @@ fn play_c2s_world_interaction_inner(
                         .unwrap_or(0);
                     let held_item = me
                         .inv
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .lock_unpoison()
                         .get(&held_player_menu_slot(held_slot))
                         .and_then(|stack| item_to_name(stack.0).map(str::to_owned));
                     let anchors_work = crate::worldgen::dim_respawn_anchor_works(dim);
@@ -1306,19 +1299,19 @@ fn play_c2s_world_interaction_inner(
                             }
                         }
                         AnchorOutcome::RespawnSet => {
-                            let angle = me.pos.lock().unwrap_or_else(|e| e.into_inner()).3;
+                            let angle = me.pos.lock_unpoison().3;
                             let position = (x as f64 + 0.5, y as f64 + 1.0, z as f64 + 0.5);
-                            *me.spawn_pt.lock().unwrap_or_else(|e| e.into_inner()) = Some((position.0, position.1, position.2, angle));
-                            *me.spawn_dim.lock().unwrap_or_else(|e| e.into_inner()) = dim;
-                            let inventory = me.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                            *me.spawn_pt.lock_unpoison() = Some((position.0, position.1, position.2, angle));
+                            *me.spawn_dim.lock_unpoison() = dim;
+                            let inventory = me.inv.lock_unpoison().clone();
                             let mut snapshot = PlayerSave::capture(&me, client_dim_pos(&me), &inventory);
                             snapshot.respawn = Some(SpawnTarget { kind: SpawnTargetKind::Anchor, dim, position, angle, forced: false });
-                            saved_players().lock().unwrap_or_else(|e| e.into_inner()).insert(me.uuid, snapshot);
+                            saved_players().lock_unpoison().insert(me.uuid, snapshot);
                             let mut spawn = Vec::new();
                             write_pos(&mut spawn, x, y, z);
                             spawn.extend_from_slice(&angle.to_be_bytes());
-                            let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x56, spawn);
-                            let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x6c, system_chat("Respawn point set"));
+                            let _ = send_packet(&mut me.sock.lock_unpoison(), 0x56, spawn);
+                            let _ = send_packet(&mut me.sock.lock_unpoison(), 0x6c, system_chat("Respawn point set"));
                         }
                         AnchorOutcome::Explode { power } => {
                             set_block_dim(dim, x, y, z, 0);
@@ -1343,14 +1336,14 @@ fn play_c2s_world_interaction_inner(
                         }
                         AnchorOutcome::Pass => {}
                     }
-                    let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
+                    let _ = send_packet(&mut me.sock.lock_unpoison(), 0x05, ack(seq));
                     return PlayPacketControl::Skip;
                 }
             }
             // `CakeBlock.useItemOn`: placing a candle onto an uneaten cake
             // converts it into `minecraft:*candle_cake[lit=false]` before eating.
             if block_use && try_place_candle_on_cake(&me, dim, (x, y, z), clicked, held_slot) {
-                let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
+                let _ = send_packet(&mut me.sock.lock_unpoison(), 0x05, ack(seq));
                 return PlayPacketControl::Skip;
             }
             // `CandleCakeBlock.useItemOn` returns `SKIP_DEFAULT_BLOCK_INTERACTION`
@@ -1359,8 +1352,7 @@ fn play_c2s_world_interaction_inner(
             let lighting_candle_cake = breg().is_some_and(|reg| candle_cake_named(reg.name_of(clicked)))
                 && me
                     .inv
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .get(&held_player_menu_slot(held_slot))
                     .and_then(|stack| item_to_name(stack.0))
                     .is_some_and(|n| matches!(n, "flint_and_steel" | "fire_charge"));
@@ -1369,7 +1361,7 @@ fn play_c2s_world_interaction_inner(
             // the block on the last slice. A candle cake eats slice zero and
             // leaves `cake[bites=1]` behind.
             if block_use && !lighting_candle_cake && try_eat_cake(&me, dim, (x, y, z), clicked) {
-                let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
+                let _ = send_packet(&mut me.sock.lock_unpoison(), 0x05, ack(seq));
                 return PlayPacketControl::Skip;
             }
             // `FlowerPotBlock`: potting and unpotting both swap the cell for the
@@ -1383,13 +1375,12 @@ fn play_c2s_world_interaction_inner(
             {
                 let held_item = me
                     .inv
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .get(&held_player_menu_slot(held_slot))
                     .map(|stack| stack.0)
                     .unwrap_or(0);
                 if try_use_flower_pot(&me, dim, (x, y, z), clicked, held_slot, held_item) {
-                    let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
+                    let _ = send_packet(&mut me.sock.lock_unpoison(), 0x05, ack(seq));
                     return PlayPacketControl::Skip;
                 }
             }
@@ -1405,7 +1396,7 @@ fn play_c2s_world_interaction_inner(
                     f64::from(cursor.1),
                 )
             {
-                let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
+                let _ = send_packet(&mut me.sock.lock_unpoison(), 0x05, ack(seq));
                 return PlayPacketControl::Skip;
             }
             // `FenceBlock.useItemOn` -> `LeadItem.bindPlayerMobs`: a fence
@@ -1419,7 +1410,7 @@ fn play_c2s_world_interaction_inner(
                 && hitch_player_tethers(me.eid, dim, (x, y, z))
             {
                 let _ = send_packet(
-                    &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                    &mut me.sock.lock_unpoison(),
                     0x05,
                     ack(seq),
                 );
@@ -1456,7 +1447,7 @@ fn play_c2s_world_interaction_inner(
                 ))
                 || (default_block_use && use_redstone_component(&me, (dim, x, y, z), clicked))
             {
-                let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
+                let _ = send_packet(&mut me.sock.lock_unpoison(), 0x05, ack(seq));
                 return PlayPacketControl::Skip;
             }
             // `useItemOn`/`useWithoutItem` block families whose vanilla click is
@@ -1472,7 +1463,7 @@ fn play_c2s_world_interaction_inner(
                     face.clamp(0, 5) as usize,
                 )
             {
-                let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
+                let _ = send_packet(&mut me.sock.lock_unpoison(), 0x05, ack(seq));
                 return PlayPacketControl::Skip;
             }
             // Sign applicators run before the editor path, as in
@@ -1481,27 +1472,27 @@ fn play_c2s_world_interaction_inner(
                 if use_sign_item(&me, dim, x, y, z, held_slot, seq) {
                     return PlayPacketControl::Skip;
                 }
-                let gm = *me.gm.lock().unwrap_or_else(|e| e.into_inner());
+                let gm = *me.gm.lock_unpoison();
                 let can_edit = default_block_use && matches!(gm, 0 | 1)
                     && can_player_modify_block(dim, x, z, &me.name, client_permission_level(&me));
                 if can_edit {
-                    let (px, _, pz, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                    let (px, _, pz, ..) = *me.pos.lock_unpoison();
                     let front = sign_facing_front(x, z, clicked, px, pz);
                     send_sign_editor(&me, (x, y, z), front);
                 }
                 if can_edit || gm == 3 {
-                    let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
+                    let _ = send_packet(&mut me.sock.lock_unpoison(), 0x05, ack(seq));
                     return PlayPacketControl::Skip;
                 }
             }
             if default_block_use && try_open_storage(&me, (dim, x, y, z), clicked) {
-                let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
+                let _ = send_packet(&mut me.sock.lock_unpoison(), 0x05, ack(seq));
                 return PlayPacketControl::Skip;
             }
             // The older right-click handlers use Overworld-only block state.
             // In another dimension, route the newly supported items before them.
             if dim != DimId::Overworld {
-                let held = me.inv.lock().unwrap_or_else(|e| e.into_inner()).get(&held_player_menu_slot(held_slot)).map(|s| s.0);
+                let held = me.inv.lock_unpoison().get(&held_player_menu_slot(held_slot)).map(|s| s.0);
                 if let Some(item) = held {
                     if try_live_block_placement(
                         &me,
@@ -1512,7 +1503,7 @@ fn play_c2s_world_interaction_inner(
                         item,
                         clicked,
                     ) {
-                        let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
+                        let _ = send_packet(&mut me.sock.lock_unpoison(), 0x05, ack(seq));
                         return PlayPacketControl::Skip;
                     }
                 }
@@ -1521,17 +1512,17 @@ fn play_c2s_world_interaction_inner(
             // above — name-keyed, fire-charge aware, and damage-aware.
             if default_block_use && clicked == name_to_state("crafting_table").unwrap_or(u32::MAX) {
                 close_live_menu(&me, false, true);
-                *me.open_table.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                *me.open_table.lock_unpoison() = true;
                 menu_state_reset(&me, 3);
                 let mut p = Vec::new();
                 write_varint(&mut p, 3); // windowId 3
                 write_varint(&mut p, 12); // crafting menu
                 p.extend_from_slice(&translate_component_nbt("container.crafting"));
-                let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x33, p);
+                let _ = send_packet(&mut me.sock.lock_unpoison(), 0x33, p);
                 // Vanilla `ServerPlayer.openMenu` -> `initMenu` -> `sendAllDataToRemote`:
                 // send a single `S2C_CONTAINER_SET_CONTENT` (0x13) with the empty 3x3
                 // grid (slots 0..10) and the player's live inventory (slots 10..46).
-                let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let inv = me.inv.lock_unpoison().clone();
                 let mut r = vec![3u8];
                 write_varint(&mut r, i64::from(menu_state_next(&me, 3)));
                 write_varint(&mut r, 46);
@@ -1544,8 +1535,8 @@ fn play_c2s_world_interaction_inner(
                     r.extend_from_slice(&slot_wire(&(it, c, _cc)));
                 }
                 r.extend_from_slice(&slot_wire(&(0, 0, Vec::new())));
-                let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x13, r);
-                let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
+                let _ = send_packet(&mut me.sock.lock_unpoison(), 0x13, r);
+                let _ = send_packet(&mut me.sock.lock_unpoison(), 0x05, ack(seq));
                 return PlayPacketControl::Skip;
             }
             if default_block_use && clicked == name_to_state("furnace").unwrap_or(u32::MAX) {
@@ -1559,15 +1550,15 @@ fn play_c2s_world_interaction_inner(
                     &me.name,
                     client_permission_level(&me) >= 4,
                 ) {
-                    let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
+                    let _ = send_packet(&mut me.sock.lock_unpoison(), 0x05, ack(seq));
                     return PlayPacketControl::Skip;
                 }
                 close_live_menu(&me, false, true);
-                *me.open_furnace.lock().unwrap_or_else(|e| e.into_inner()) = Some((dim, x, y, z));
-                let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                *me.open_furnace.lock_unpoison() = Some((dim, x, y, z));
+                let inv = me.inv.lock_unpoison().clone();
                 let slots = furnace_slot_snapshot_dim(dim, (x, y, z));
                 open_furnace_window(&me, &inv, &slots);
-                let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
+                let _ = send_packet(&mut me.sock.lock_unpoison(), 0x05, ack(seq));
                 return PlayPacketControl::Skip;
             }
             // `BottleItem.use`: a glass bottle on a `#minecraft:water` source
@@ -1576,7 +1567,7 @@ fn play_c2s_world_interaction_inner(
             // `PotionContents.createItemStack(Items.POTION, Potions.WATER)`.
             if try_fill_water_bottle(&me, dim, (x, y, z), held_slot) {
                 let _ = send_packet(
-                    &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                    &mut me.sock.lock_unpoison(),
                     0x05,
                     ack(seq),
                 );
@@ -1590,7 +1581,7 @@ fn play_c2s_world_interaction_inner(
             // `use_bed` (`survival_block_parity.rs`).
             if default_block_use && is_bed_state(clicked) {
                 use_bed(&me, dim, (x, y, z));
-                let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
+                let _ = send_packet(&mut me.sock.lock_unpoison(), 0x05, ack(seq));
                 return PlayPacketControl::Skip;
             }
             // door toggle: flip `open` on both halves + play vanilla open/close sound.
@@ -1622,7 +1613,7 @@ fn play_c2s_world_interaction_inner(
                     }
                     emit_game_event(dim, if open { "block_open" } else { "block_close" }, x, y, z);
                 }
-                let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
+                let _ = send_packet(&mut me.sock.lock_unpoison(), 0x05, ack(seq));
                 return PlayPacketControl::Skip;
             }
             if default_block_use && trapdoor_state(clicked) {
@@ -1642,12 +1633,12 @@ fn play_c2s_world_interaction_inner(
                 } else {
                     try_toggle_trapdoor(dim, x, y, z);
                 }
-                let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
+                let _ = send_packet(&mut me.sock.lock_unpoison(), 0x05, ack(seq));
                 return PlayPacketControl::Skip;
             }
             // hotbar slots are window slots 36..=44
             let held = {
-                let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+                let inv = me.inv.lock_unpoison();
                 inv.get(&held_player_menu_slot(held_slot)).cloned()
             };
             // `BoneMealItem.useOn`: growCrop first, then a sturdy face's adjacent
@@ -1659,7 +1650,7 @@ fn play_c2s_world_interaction_inner(
                     {
                         sync_local_world_event(dim, ex, ey, ez, 1505, 15, -1);
                         consume_one_held_item(&me, held_slot);
-                        let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
+                        let _ = send_packet(&mut me.sock.lock_unpoison(), 0x05, ack(seq));
                         return PlayPacketControl::Skip;
                     }
                 }
@@ -1684,7 +1675,7 @@ fn play_c2s_world_interaction_inner(
                         {
                             if !place((tx, ty, tz), crop_state) {
                                 let _ = send_packet(
-                                    &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                                    &mut me.sock.lock_unpoison(),
                                     0x05,
                                     ack(seq),
                                 );
@@ -1692,7 +1683,7 @@ fn play_c2s_world_interaction_inner(
                             }
                             consume_one_held_item(&me, held_slot);
                             let _ = send_packet(
-                                &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                                &mut me.sock.lock_unpoison(),
                                 0x05,
                                 ack(seq),
                             );
@@ -1704,19 +1695,19 @@ fn play_c2s_world_interaction_inner(
             if let Some(held_stack) = held.as_ref() {
                 let item = held_stack.0;
                 if let Some(sb) = sign_base_for_item(item) {
-                    let gm = *me.gm.lock().unwrap_or_else(|e| e.into_inner());
+                    let gm = *me.gm.lock_unpoison();
                     if gm == 3 {
-                        let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
+                        let _ = send_packet(&mut me.sock.lock_unpoison(), 0x05, ack(seq));
                         return PlayPacketControl::Skip;
                     }
                     let yaw = {
-                        let p = me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                        let p = me.pos.lock_unpoison();
                         p.3
                     } as f64;
                     let rot = (((180.0 + yaw) * 16.0 / 360.0 + 0.5) as i64 & 15) as u32;
                     let st = sb + rot * 2 + 1;
                     if !place((tx, ty, tz), st) {
-                        let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
+                        let _ = send_packet(&mut me.sock.lock_unpoison(), 0x05, ack(seq));
                         return PlayPacketControl::Skip;
                     }
                     // `SignItem` is a `BlockItem`: vanilla places through
@@ -1757,7 +1748,7 @@ fn play_c2s_world_interaction_inner(
                     if !components_applied && matches!(gm, 0 | 1) {
                         send_sign_editor(&me, (tx, ty, tz), true);
                     }
-                    let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
+                    let _ = send_packet(&mut me.sock.lock_unpoison(), 0x05, ack(seq));
                     return PlayPacketControl::Skip;
                 }
                 // `FlintAndSteelItem.useOn` / `FireChargeItem`: fire on the
@@ -1804,7 +1795,7 @@ fn play_c2s_world_interaction_inner(
                                     );
                                     if igniter == "fire_charge" {
                                         consume_one_held_item(&me, held_slot);
-                                    } else if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1
+                                    } else if *me.gm.lock_unpoison() != 1
                                     {
                                         let slot = held_player_menu_slot(held_slot);
                                         damage_inv_slot(&me, slot);
@@ -1813,7 +1804,7 @@ fn play_c2s_world_interaction_inner(
                                 }
                             }
                             let _ = send_packet(
-                                &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                                &mut me.sock.lock_unpoison(),
                                 0x05,
                                 ack(seq),
                             );
@@ -1839,12 +1830,12 @@ fn play_c2s_world_interaction_inner(
                         }
                         if igniter == "fire_charge" {
                             consume_one_held_item(&me, held_slot);
-                        } else if *me.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 {
+                        } else if *me.gm.lock_unpoison() != 1 {
                             damage_inv_slot(&me, held_player_menu_slot(held_slot));
                             inventory_slot_resync(&me, held_player_menu_slot(held_slot));
                         }
                     }
-                    let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
+                    let _ = send_packet(&mut me.sock.lock_unpoison(), 0x05, ack(seq));
                     return PlayPacketControl::Skip;
                 }
                 // `FireworkRocketItem.useOn`: launch a firework rocket from the
@@ -1860,7 +1851,7 @@ fn play_c2s_world_interaction_inner(
                         held_player_menu_slot(held_slot),
                     );
                     let _ = send_packet(
-                        &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                        &mut me.sock.lock_unpoison(),
                         0x05,
                         ack(seq),
                     );
@@ -1880,7 +1871,7 @@ fn play_c2s_world_interaction_inner(
                     item,
                     block_use,
                 ) {
-                    let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
+                    let _ = send_packet(&mut me.sock.lock_unpoison(), 0x05, ack(seq));
                     return PlayPacketControl::Skip;
                 }
                 // `SpawnEggItem.useOn`: the egg's `EntityType` spawns in the
@@ -1894,7 +1885,7 @@ fn play_c2s_world_interaction_inner(
                     face.clamp(0, 5) as usize,
                     held_slot,
                 ) {
-                    let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
+                    let _ = send_packet(&mut me.sock.lock_unpoison(), 0x05, ack(seq));
                     return PlayPacketControl::Skip;
                 }
                 let place_checked = if let Some(preview_state) = item_to_state(item) {
@@ -1910,7 +1901,7 @@ fn play_c2s_world_interaction_inner(
                     {
                         ac_resync_block(&me, dim, (tx, ty, tz));
                         let _ = send_packet(
-                            &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                            &mut me.sock.lock_unpoison(),
                             0x05,
                             ack(seq),
                         );
@@ -1922,8 +1913,8 @@ fn play_c2s_world_interaction_inner(
                 };
                 if item_to_name(item) == Some("scaffolding") {
                     if let Some(reg) = crate::block_registry::breg() {
-                        let yaw = me.pos.lock().unwrap_or_else(|e| e.into_inner()).3;
-                        let sneaking = *me.sneaking.lock().unwrap_or_else(|e| e.into_inner());
+                        let yaw = me.pos.lock_unpoison().3;
+                        let sneaking = *me.sneaking.lock_unpoison();
                         let face_u = face.clamp(0, 5) as usize;
                         let target_pos = if reg.name_of(clicked) == "minecraft:scaffolding" {
                             // Vanilla `ScaffoldingBlockItem.updatePlacementContext`:
@@ -1995,7 +1986,7 @@ fn play_c2s_world_interaction_inner(
                             }
                         }
                         let _ = send_packet(
-                            &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                            &mut me.sock.lock_unpoison(),
                             0x05,
                             ack(seq),
                         );
@@ -2011,7 +2002,7 @@ fn play_c2s_world_interaction_inner(
                     item,
                     clicked,
                 ) {
-                    let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
+                    let _ = send_packet(&mut me.sock.lock_unpoison(), 0x05, ack(seq));
                     return PlayPacketControl::Skip;
                 }
                 if let Some(st) = item_to_state(item) {
@@ -2021,8 +2012,8 @@ fn play_c2s_world_interaction_inner(
                     // `waterlogged` from the fluid it replaces.
                     let st = match chest_kind(st) {
                         Some(name) => {
-                            let yaw = me.pos.lock().unwrap_or_else(|e| e.into_inner()).3;
-                            let sneaking = *me.sneaking.lock().unwrap_or_else(|e| e.into_inner());
+                            let yaw = me.pos.lock_unpoison().3;
+                            let sneaking = *me.sneaking.lock_unpoison();
                             chest_placement_state_dim(
                                 dim,
                                 name,
@@ -2051,7 +2042,7 @@ fn play_c2s_world_interaction_inner(
                     }
                 }
             }
-            let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x05, ack(seq));
+            let _ = send_packet(&mut me.sock.lock_unpoison(), 0x05, ack(seq));
             PlayPacketControl::Handled
         }
         _ => PlayPacketControl::Handled,
@@ -2144,15 +2135,15 @@ fn dig_seconds_for_can_harvest(block: i64, held: &Stack, can: bool) -> Option<f3
     Some(h * if can { 1.5 } else { 5.0 } / speed)
 }
 fn clear_dig_record_and_cracks(me: &Arc<Client>) {
-    if let Some(dig) = me.dig.lock().unwrap_or_else(|e| e.into_inner()).take() {
+    if let Some(dig) = me.dig.lock_unpoison().take() {
         broadcast_block_destroy(&client_snapshot(), dig.pos.0,
             (dig.pos.1, dig.pos.2, dig.pos.3), me.eid, -1);
     }
 }
 fn finish_delayed_block_break(me: &Arc<Client>, dim: DimId, (x, y, z): (i32, i32, i32), old: u32) {
     let held = {
-        let held_slot = *me.held.lock().unwrap_or_else(|e| e.into_inner());
-        let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+        let held_slot = *me.held.lock_unpoison();
+        let inv = me.inv.lock_unpoison();
         inv.get(&held_player_menu_slot(held_slot)).cloned().unwrap_or((0, 0, Vec::new()))
     };
     if live_mod_dispatch_block_break_pre(dim, x, y, z, old, held.0, me.eid) == LIVE_HOOK_CANCEL {
@@ -2184,7 +2175,7 @@ fn tick_delayed_block_destroys_in(cls: &[Arc<Client>]) {
     let now = TICK_IDX.load(Ordering::Relaxed);
     for c in cls {
         let Some(st) = mining_progress_get(c.eid) else { continue; };
-        let dim = *c.dim.lock().unwrap_or_else(|e| e.into_inner());
+        let dim = *c.dim.lock_unpoison();
         if c.is_spectator() {
             mining_progress_clear(c.eid);
             clear_dig_record_and_cracks(c);
@@ -2217,7 +2208,7 @@ fn tick_delayed_block_destroys_in(cls: &[Arc<Client>]) {
             let current = block_at_dim(pdim, x, y, z);
             let stale = pdim != dim
                 || block_registry::breg().is_some_and(|r| r.is_air(current))
-                || c.dig.lock().unwrap_or_else(|e| e.into_inner()).is_none();
+                || c.dig.lock_unpoison().is_none();
             if stale {
                 mining_progress_clear(c.eid);
                 clear_dig_record_and_cracks(c);
@@ -2229,13 +2220,13 @@ fn tick_delayed_block_destroys_in(cls: &[Arc<Client>]) {
 /// sleeping 0.2x0.2, crouching 0.6x1.5, swimming/elytra/riptide 0.6x0.6,
 /// standing 0.6x1.8, with the headroom cascade consulting real block shapes.
 fn player_obstruction_box(client: &Client, dim: DimId, px: f64, py: f64, pz: f64) -> EntityAabb {
-    if client.sleeping.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+    if client.sleeping.lock_unpoison().is_some() {
         let dims = megu_core::pose_ray::PlayerPoseKind::Sleeping.dimensions();
         return EntityAabb::from_dimensions(px, py, pz, dims.width, dims.height);
     }
-    let sneaking = *client.sneaking.lock().unwrap_or_else(|e| e.into_inner());
-    let fall_flying = *client.fall_fly.lock().unwrap_or_else(|e| e.into_inner());
-    let sprinting = *client.sprinting.lock().unwrap_or_else(|e| e.into_inner());
+    let sneaking = *client.sneaking.lock_unpoison();
+    let fall_flying = *client.fall_fly.lock_unpoison();
+    let sprinting = *client.sprinting.lock_unpoison();
     let swimming = sprinting && aabb_in_water_dim(dim, player_bounding_box(px, py, pz, false, false));
     let riptide = riptide_spin().get(&client.eid)
         .is_some_and(|until| *until > TICK_IDX.load(Ordering::Relaxed));
@@ -2287,7 +2278,7 @@ mod block_break_place_parity_tests {
         let pos = (0, 70, 1);
         let old = block_at_dim(dim, pos.0, pos.1, pos.2);
         let saved_tick = TICK_IDX.load(Ordering::Relaxed);
-        let old_drops = std::mem::take(&mut *drops().lock().unwrap_or_else(|e| e.into_inner()));
+        let old_drops = std::mem::take(&mut *drops().lock_unpoison());
         let dirt = reg.state_of("minecraft:dirt", None);
         set_block_dim(dim, pos.0, pos.1, pos.2, dirt);
         // STOP without START must not break.
@@ -2314,7 +2305,7 @@ mod block_break_place_parity_tests {
         tick_delayed_block_destroys_in(std::slice::from_ref(&me));
         assert_eq!(block_at_dim(dim, pos.0, pos.1, pos.2), 0, "elapsed 15 breaks");
         mining_progress_clear(eid);
-        *drops().lock().unwrap_or_else(|e| e.into_inner()) = old_drops;
+        *drops().lock_unpoison() = old_drops;
         TICK_IDX.store(saved_tick, Ordering::Relaxed);
         set_block_dim(dim, pos.0, pos.1, pos.2, old);
     }
@@ -2356,18 +2347,18 @@ mod block_break_place_parity_tests {
         let (me, _peer) = crate::effect_tests::client_pair_with_eid(eid);
         let dim = DimId::Overworld;
         let (x, y, z) = (0.5, 200.0, 0.5);
-        *me.pos.lock().unwrap_or_else(|e| e.into_inner()) = (x, y, z, 0.0, 0.0, true);
+        *me.pos.lock_unpoison() = (x, y, z, 0.0, 0.0, true);
         let height = |b: EntityAabb| b.max_y - b.min_y;
         let width = |b: EntityAabb| b.max_x - b.min_x;
         let standing = player_obstruction_box(&me, dim, x, y, z);
         assert!((height(standing) - 1.8).abs() < 1e-6 && (width(standing) - 0.6).abs() < 1e-6);
-        *me.sneaking.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        *me.sneaking.lock_unpoison() = true;
         assert!((height(player_obstruction_box(&me, dim, x, y, z)) - 1.5).abs() < 1e-6);
-        *me.sneaking.lock().unwrap_or_else(|e| e.into_inner()) = false;
-        *me.fall_fly.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        *me.sneaking.lock_unpoison() = false;
+        *me.fall_fly.lock_unpoison() = true;
         assert!((height(player_obstruction_box(&me, dim, x, y, z)) - 0.6).abs() < 1e-6);
-        *me.fall_fly.lock().unwrap_or_else(|e| e.into_inner()) = false;
-        *me.sleeping.lock().unwrap_or_else(|e| e.into_inner()) = Some(Sleeping {
+        *me.fall_fly.lock_unpoison() = false;
+        *me.sleeping.lock_unpoison() = Some(Sleeping {
             bed: (0, 200, 0),
             ticks: 0,
             last_hurt: 0.0,
@@ -2375,7 +2366,7 @@ mod block_break_place_parity_tests {
         });
         let sleep = player_obstruction_box(&me, dim, x, y, z);
         assert!((height(sleep) - 0.2).abs() < 1e-6 && (width(sleep) - 0.2).abs() < 1e-6);
-        *me.sleeping.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *me.sleeping.lock_unpoison() = None;
         let top_slab = reg.with_prop(reg.state_of("minecraft:oak_slab", None), "type", "top");
         let old_slab = block_at_dim(dim, 0, 201, 0);
         set_block_dim(dim, 0, 201, 0, top_slab);

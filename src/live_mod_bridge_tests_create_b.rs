@@ -62,7 +62,7 @@ mod live_create_tests_scan {
         // channel) clears every cached verdict — the next lookup
         // re-resolves and runs compute again.
         {
-            let mut suite = live_mod_suite().lock().unwrap_or_else(|e| e.into_inner());
+            let mut suite = live_mod_suite().lock_unpoison();
             suite.registry_revision = suite.registry_revision.wrapping_add(1);
         }
         let sixth = live_auto_recipe_lookup(KIND_A, fp, |_| {
@@ -652,10 +652,9 @@ mod live_create_tests_scan {
     fn reset_idle_fastpath_state() {
         opt_reset();
         crate::wire_mods_tests::fresh_suite();
-        *live_magic_state().lock().unwrap_or_else(|e| e.into_inner()) = LiveMagicState::default();
+        *live_magic_state().lock_unpoison() = LiveMagicState::default();
         *live_create_state()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
+            .lock_unpoison() = None;
         LIVE_CREATE_TEST_GATE.store(2, Ordering::Relaxed);
         LIVE_MOD_TICK_ACTIVE.store(1, Ordering::Release);
         LIVE_CREATE_TICK_ACTIVE.store(1, Ordering::Release);
@@ -718,7 +717,7 @@ mod live_create_tests_scan {
         assert!(!idle_registrations[0].optional);
 
         {
-            let mut suite = live_mod_suite().lock().unwrap_or_else(|e| e.into_inner());
+            let mut suite = live_mod_suite().lock_unpoison();
             suite.active = true;
             suite.mod_sync_body = Some(Vec::new());
             suite.registry_plan = Some(UnifiedModRegistryPlan {
@@ -901,8 +900,7 @@ mod live_create_tests_scan {
             rejected_classes: 0,
         };
         live_machine_catalog()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .fold(&bundle, "zzzmod", "zzzmod.jar", &facts);
     }
 
@@ -1066,8 +1064,7 @@ mod live_create_tests_scan {
         }
         live_mod_publish_block_registry(None);
         *live_create_state()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
+            .lock_unpoison() = None;
         live_cap_reset();
     }
 
@@ -1117,8 +1114,7 @@ mod live_create_tests_scan {
         }
         live_mod_publish_block_registry(None);
         *live_create_state()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
+            .lock_unpoison() = None;
         live_cap_reset();
     }
 }

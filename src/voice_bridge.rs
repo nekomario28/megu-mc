@@ -274,8 +274,7 @@ fn voice_bridge_boot() {
                 .local_addr()
                 .map_or_else(|| configured.to_string(), |bound| bound.to_string());
             *voice_bridge_cell()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some(bridge);
+                .lock_unpoison() = Some(bridge);
             VOICE_BRIDGE_ACTIVE.store(true, Ordering::Release);
             eprintln!(
                 "[megu] proximity voice (VCR1) listening on {addr} (max={max_distance}m whisper={whisper_distance}m)"
@@ -305,8 +304,7 @@ fn voice_bridge_on_player_join(
         return None;
     }
     let mut cell = voice_bridge_cell()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     cell.as_mut()?.join_player(uuid, dim, pos, secret)
 }
 
@@ -316,8 +314,7 @@ fn voice_bridge_on_player_leave(uuid: [u8; 16]) {
         return;
     }
     let mut cell = voice_bridge_cell()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     if let Some(bridge) = cell.as_mut() {
         bridge.leave_player(&uuid);
     }
@@ -333,14 +330,13 @@ fn voice_bridge_tick() {
     let players: Vec<VoicePlayerPose> = client_snapshot()
         .iter()
         .map(|client| {
-            let dim = *client.dim.lock().unwrap_or_else(|e| e.into_inner());
-            let pos = *client.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let dim = *client.dim.lock_unpoison();
+            let pos = *client.pos.lock_unpoison();
             (client.uuid, dim, (pos.0, pos.1, pos.2))
         })
         .collect();
     let mut cell = voice_bridge_cell()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     let Some(bridge) = cell.as_mut() else {
         return;
     };
@@ -358,8 +354,7 @@ fn voice_bridge_tick() {
 fn voice_bridge_shutdown() {
     VOICE_BRIDGE_ACTIVE.store(false, Ordering::Release);
     let taken = voice_bridge_cell()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .take();
     let Some(bridge) = taken else {
         return;

@@ -3963,7 +3963,7 @@ pub(crate) fn shear_bogged(mob: &Mob) -> Option<Vec<Stack>> {
     if !etype_is(mob.etype, "bogged") {
         return None;
     }
-    let alive = *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0;
+    let alive = *mob.hp.lock_unpoison() > 0.0;
     if !bogged_ready_for_shearing(alive, is_bogged_sheared(mob.eid)) {
         return None;
     }
@@ -5809,7 +5809,7 @@ struct AnimalBreedState {
 /// `setAge(6000)` lockout — while cooling down, love the feed path grants is
 /// suppressed exactly like `isReadyToBreed == false` refuses `setInLove`.
 pub(crate) fn live_animal_breed_cooldown_tick() {
-    let mobs_guard = mobs().lock().unwrap_or_else(|e| e.into_inner());
+    let mobs_guard = mobs().lock_unpoison();
     let alive: HashSet<i32> = mobs_guard.iter().map(|mob| mob.eid).collect();
     let mut states = live_animal_breed_states();
     states.retain(|eid, _| alive.contains(eid));
@@ -5820,22 +5820,22 @@ pub(crate) fn live_animal_breed_cooldown_tick() {
     let mut newborns: Vec<(i64, DimId, [f64; 3])> = Vec::new();
     for mob in mobs_guard.iter() {
         let is_new = primed && !states.contains_key(&mob.eid);
-        let love = *mob.love.lock().unwrap_or_else(|e| e.into_inner());
+        let love = *mob.love.lock_unpoison();
         let state = states.entry(mob.eid).or_default();
         if state.cooldown > 0 {
             state.cooldown -= 1;
             if love > 0 {
-                *mob.love.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+                *mob.love.lock_unpoison() = 0;
             }
         }
         let effective_love = if state.cooldown > 0 { 0 } else { love };
         if state.last_love > 0 && effective_love == 0 {
-            let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let (x, y, z, ..) = *mob.pos.lock_unpoison();
             consumed.push((mob.eid, mob.etype, mob.dim, [x, y, z]));
         }
         state.last_love = effective_love;
         if is_new {
-            let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let (x, y, z, ..) = *mob.pos.lock_unpoison();
             newborns.push((mob.etype, mob.dim, [x, y, z]));
         }
     }
@@ -5879,7 +5879,7 @@ fn note_bred_parent_cooldown(mob: &Mob, mate: &Mob) {
 /// the taming side-effect health. An untamed breeding parent (wild cats can
 /// still enter love) leaves the newborn's `PetBehavior` at its own defaults.
 fn note_bred_pet_fields(mob: &Mob, mate: &Mob, baby: &Mob) {
-    let mut states = live_mob_states().lock().unwrap_or_else(|e| e.into_inner());
+    let mut states = live_mob_states().lock_unpoison();
     let pet_of = |eid: i32| -> Option<(Option<[u8; 16]>, u8)> {
         states.get(&eid).and_then(|state| match &state.behavior {
             Some(MobBehaviorState::Wolf(p) | MobBehaviorState::Cat(p)) => {
@@ -5910,7 +5910,7 @@ fn note_bred_pet_fields(mob: &Mob, mate: &Mob, baby: &Mob) {
     pet.sitting = false;
     // `setTame(true, applyTamingSideEffects)` — the wolf's tamed max health.
     pet.hp = pet.max_hp();
-    *baby.hp.lock().unwrap_or_else(|e| e.into_inner()) = pet.max_hp();
+    *baby.hp.lock_unpoison() = pet.max_hp();
 }
 
 /// Ceiling on the `IS_PREGNANT` eid set. Live mobs are bounded by `MOB_CAP`
@@ -5939,7 +5939,7 @@ fn live_frog_lay_step(mob: &Mob, dim: DimId, on_ground: bool, in_water: bool) {
     let Some(reg) = crate::block_registry::breg() else {
         return;
     };
-    let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let (x, y, z, ..) = *mob.pos.lock_unpoison();
     let (bx, by, bz) = (x.floor() as i32, y.floor() as i32, z.floor() as i32);
     for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
         let (wx, wy, wz) = (bx + dx, by - 1, bz + dz);
@@ -6025,7 +6025,7 @@ fn live_turtle_lay_step(mob: &Mob, dim: DimId, on_ground: bool, in_water: bool) 
     let Some(reg) = crate::block_registry::breg() else {
         return;
     };
-    let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let (x, y, z, ..) = *mob.pos.lock_unpoison();
     let (bx, by, bz) = (x.floor() as i32, y.floor() as i32, z.floor() as i32);
     let digging = {
         let mut nests = live_turtle_nests();
@@ -6081,7 +6081,7 @@ fn live_turtle_lay_step(mob: &Mob, dim: DimId, on_ground: bool, in_water: bool) 
         nest.dig_ticks = 0;
     }
     // `cgf.s(600)`: `setInLoveTime(600)` re-arms the love clock after laying.
-    *mob.love.lock().unwrap_or_else(|e| e.into_inner()) = 600;
+    *mob.love.lock_unpoison() = 600;
 }
 
 /// Vanilla `Zombie.aiStep` drowning conversion: eyes in water for 600 ticks
@@ -6127,7 +6127,7 @@ pub(crate) fn live_zombie_drown_tick() {
     type MobPos = (f64, f64, f64, f32, f32);
     let mut converted: Vec<(i32, DimId, MobPos, &'static str)> = Vec::new();
     {
-        let mobs_guard = mobs().lock().unwrap_or_else(|e| e.into_inner());
+        let mobs_guard = mobs().lock_unpoison();
         let alive: HashSet<i32> = mobs_guard.iter().map(|mob| mob.eid).collect();
         let mut sides = entity_sides();
         let EntitySideStore {
@@ -6147,7 +6147,7 @@ pub(crate) fn live_zombie_drown_tick() {
                     if *rem > 0 {
                         *rem -= 1;
                         if *rem == 0 {
-                            let pos = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                            let pos = *mob.pos.lock_unpoison();
                             converted.push((mob.eid, mob.dim, pos, "stray"));
                         }
                     }
@@ -6159,7 +6159,7 @@ pub(crate) fn live_zombie_drown_tick() {
                 Some("minecraft:husk") => "zombie",
                 _ => continue,
             };
-            let (x, y, z, yaw, pitch) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let (x, y, z, yaw, pitch) = *mob.pos.lock_unpoison();
             let state = states.entry(mob.eid).or_insert(ZombieDrownState {
                 submerged: 0,
                 converting: 0,
@@ -6817,8 +6817,7 @@ mod mob_behaviors_tests {
         ]}"##;
         let key = "minecraft:gameplay/piglin_bartering".to_string();
         let previous = crate::raw_loot_tables()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(key.clone(), body.to_string());
         crate::CONTENT_REVISION.fetch_add(1, Ordering::Relaxed);
         let mut saw_potion = false;
@@ -6845,8 +6844,7 @@ mod mob_behaviors_tests {
         crate::CONTENT_REVISION.fetch_add(1, Ordering::Relaxed);
         {
             let mut tables = crate::raw_loot_tables()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             match previous {
                 Some(restored) => {
                     tables.insert(key, restored);
@@ -8895,9 +8893,9 @@ mod thunder_shear_parity_tests {
         set_bogged_sheared(eid, true);
         assert!(shear_bogged(&bogged).is_none(), "a sheared bogged is not shearable");
         set_bogged_sheared(eid, false);
-        *bogged.hp.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
+        *bogged.hp.lock_unpoison() = 0.0;
         assert!(shear_bogged(&bogged).is_none(), "a dead bogged is not shearable");
-        *bogged.hp.lock().unwrap_or_else(|e| e.into_inner()) = 16.0;
+        *bogged.hp.lock_unpoison() = 16.0;
         set_bogged_sheared(eid, false);
         world_rng::restore(old_rng);
         entity_sides().retire_mob(eid, false);
@@ -8974,7 +8972,7 @@ mod p2_parity_mob_tests {
     struct StoredRules(Vec<(&'static str, i32)>);
     impl StoredRules {
         fn take(names: &[&'static str]) -> Self {
-            let map = command_gamerules().lock().unwrap_or_else(|e| e.into_inner());
+            let map = command_gamerules().lock_unpoison();
             StoredRules(
                 names
                     .iter()
@@ -8983,12 +8981,12 @@ mod p2_parity_mob_tests {
             )
         }
         fn set(&self, name: &'static str, value: i32) {
-            command_gamerules().lock().unwrap_or_else(|e| e.into_inner()).insert(name, value);
+            command_gamerules().lock_unpoison().insert(name, value);
         }
     }
     impl std::ops::Drop for StoredRules {
         fn drop(&mut self) {
-            let mut map = command_gamerules().lock().unwrap_or_else(|e| e.into_inner());
+            let mut map = command_gamerules().lock_unpoison();
             for (name, value) in self.0.drain(..) {
                 map.insert(name, value);
             }

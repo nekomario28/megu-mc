@@ -68,8 +68,7 @@ fn live_auto_machine_key(pos: FactoryPos) -> u64 {
 #[cfg(feature = "mod-suite")]
 fn live_auto_machine_should_tick(pos: FactoryPos, tick: u64) -> bool {
     live_auto_optimizer()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .backoff
         .should_tick(live_auto_machine_key(pos), tick)
 }
@@ -80,8 +79,7 @@ fn live_auto_machine_should_tick(pos: FactoryPos, tick: u64) -> bool {
 #[cfg(feature = "mod-suite")]
 fn live_auto_machine_record(pos: FactoryPos, changed: bool) {
     live_auto_optimizer()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .backoff
         .record_tick_result(live_auto_machine_key(pos), changed);
 }
@@ -90,8 +88,7 @@ fn live_auto_machine_record(pos: FactoryPos, changed: bool) {
 #[cfg(feature = "mod-suite")]
 fn live_auto_machine_remove(pos: FactoryPos) {
     live_auto_optimizer()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .backoff
         .remove(live_auto_machine_key(pos));
 }
@@ -109,8 +106,7 @@ fn live_auto_machine_wake_positions(positions: &[FactoryPos]) {
         .map(|p| live_auto_machine_key(*p))
         .collect();
     live_auto_optimizer()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .backoff
         .wake_neighbors(&keys);
 }
@@ -164,35 +160,29 @@ fn live_auto_recipe_lookup(
     compute: impl FnOnce(&TagIndex) -> Option<u32>,
 ) -> Option<u32> {
     let rev = live_mod_suite()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .registry_revision;
     let stale = live_auto_optimizer()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .tag_rev
         != Some(rev);
     if stale {
         let flat = live_mod_suite()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .unified_tags
             .export_flat(TagDomain::Item);
         let mut opt = live_auto_optimizer()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         opt.item_tags = Arc::new(flat);
         opt.tag_rev = Some(rev);
         opt.recipes.invalidate_all();
     }
     let tags = live_auto_optimizer()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .item_tags
         .clone();
     live_auto_optimizer()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .recipes
         .lookup_or_compute(machine_kind, fingerprint, || compute(&tags))
 }
@@ -290,8 +280,7 @@ fn live_colossal_registry() -> &'static Mutex<LiveColossalAndForgeRegistry> {
 #[cfg(feature = "mod-suite")]
 fn live_forge_cores(matches: impl Fn(&BlockCoord) -> bool) -> Vec<BlockCoord> {
     live_colossal_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .forges
         .keys()
         .filter(|coord| matches(coord))
@@ -325,23 +314,19 @@ fn live_block_probe(dim: DimId, pos: [i32; 3]) -> Option<BlockProbe> {
         return None;
     }
     let rev = live_mod_suite()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .registry_revision;
     let stale = live_colossal_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .tag_rev
         != Some(rev);
     if stale {
         let flat = live_mod_suite()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .unified_tags
             .export_flat(TagDomain::Block);
         let mut reg = live_colossal_registry()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         reg.block_member_tags.clear();
         for (tag, members) in flat {
             for member in members {
@@ -354,8 +339,7 @@ fn live_block_probe(dim: DimId, pos: [i32; 3]) -> Option<BlockProbe> {
         reg.tag_rev = Some(rev);
     }
     let tags = live_colossal_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .block_member_tags
         .get(&id)
         .cloned()
@@ -399,8 +383,7 @@ pub(crate) struct LiveAutoOptimizerStats {
 #[cfg(feature = "mod-suite")]
 pub(crate) fn live_mod_auto_optimizer_stats() -> LiveAutoOptimizerStats {
     let opt = live_auto_optimizer()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     let memo = opt.recipes.stats();
     let backoff = opt.backoff.stats();
     let coalesce = opt.coalescer.stats();
@@ -430,8 +413,7 @@ pub(crate) fn live_mod_auto_optimizer_stats() -> LiveAutoOptimizerStats {
 #[cfg(feature = "mod-suite")]
 pub(crate) fn live_auto_optimizer_reset() {
     *live_auto_optimizer()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = LiveModAutoOptimizer::new();
+        .lock_unpoison() = LiveModAutoOptimizer::new();
     LIVE_MOD_BLOCK_HOOKS_ACTIVE.store(false, Ordering::Relaxed);
 }
 
@@ -454,8 +436,7 @@ pub(crate) fn live_mod_delta_should_emit(
     };
     matches!(
         live_auto_optimizer()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .coalescer
             .should_emit(source_id, payload, current_tick, tier),
         EmitDecision::Send
@@ -476,8 +457,7 @@ pub(crate) fn live_mod_bulk_record_set_block(
         return;
     }
     live_auto_optimizer()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .batcher
         .record_set_block(dim.raw() as i32, x, y, z, old_state, new_state);
     live_mod_tick_arm();
@@ -498,8 +478,7 @@ pub(crate) fn live_mod_bulk_record_set_block_unlit(
         return;
     }
     live_auto_optimizer()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .batcher
         .record_set_block_unlit(dim.raw() as i32, x, y, z, old_state, new_state);
     live_mod_tick_arm();
@@ -510,8 +489,7 @@ pub(crate) fn live_mod_bulk_record_set_block_unlit(
 #[cfg(feature = "mod-suite")]
 pub(crate) fn live_mod_bulk_drain() -> Vec<BulkSectionBatch> {
     live_auto_optimizer()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .batcher
         .drain_section_batches()
 }
@@ -521,8 +499,7 @@ pub(crate) fn live_mod_bulk_drain() -> Vec<BulkSectionBatch> {
 #[cfg(feature = "mod-suite")]
 pub(crate) fn live_mod_lazy_catchup_enabled() -> bool {
     live_lazy_catchup_state()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .limits
         .enabled
 }
@@ -532,8 +509,7 @@ pub(crate) fn live_mod_lazy_catchup_enabled() -> bool {
 #[cfg(feature = "mod-suite")]
 pub(crate) fn live_mod_lazy_catchup_set_enabled(enabled: bool) {
     live_lazy_catchup_state()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .limits
         .enabled = enabled;
     if enabled {
@@ -550,8 +526,7 @@ pub(crate) fn live_mod_lazy_catchup_furnace(
     delta_ticks: u64,
 ) -> FurnaceCatchUpReport {
     let limits = live_lazy_catchup_state()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .limits;
     catch_up_furnace(&limits, state, delta_ticks)
 }
@@ -567,8 +542,7 @@ pub(crate) fn live_mod_lazy_catchup_growth(
     seed: u64,
 ) -> u8 {
     let limits = live_lazy_catchup_state()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .limits;
     catch_up_growth_stage(
         &limits,
@@ -587,8 +561,7 @@ pub(crate) fn live_mod_lazy_catchup_machine(
     delta_ticks: u64,
 ) -> MachineCatchUpReport {
     let limits = live_lazy_catchup_state()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .limits;
     catch_up_machine_batch(&limits, state, delta_ticks)
 }
@@ -599,8 +572,7 @@ pub(crate) fn live_mod_lazy_catchup_machine(
 #[cfg(feature = "mod-suite")]
 pub(crate) fn live_mod_headless_factory_register(node: HeadlessFactoryNode) -> bool {
     let accepted = live_lazy_catchup_state()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .factories
         .add_node(node)
         .is_ok();
@@ -614,8 +586,7 @@ pub(crate) fn live_mod_headless_factory_register(node: HeadlessFactoryNode) -> b
 #[cfg(feature = "mod-suite")]
 pub(crate) fn live_mod_headless_factory_remove(node_id: u64) -> bool {
     live_lazy_catchup_state()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .factories
         .remove_node(node_id)
         .is_ok()
@@ -625,8 +596,7 @@ pub(crate) fn live_mod_headless_factory_remove(node_id: u64) -> bool {
 #[cfg(feature = "mod-suite")]
 pub(crate) fn live_mod_headless_factory_len() -> usize {
     live_lazy_catchup_state()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .factories
         .len()
 }
@@ -638,8 +608,7 @@ pub(crate) fn live_mod_headless_factory_len() -> usize {
 #[cfg(feature = "mod-suite")]
 pub(crate) fn live_mod_headless_factory_step(ticks: u64) -> u64 {
     let mut state = live_lazy_catchup_state()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     let limits = state.limits;
     state
         .factories
@@ -666,8 +635,7 @@ pub(crate) fn live_forge_register(
     let coord = live_cap_coord(dim, x, y, z);
     let runtime = Arc::new(Mutex::new(MultiBlockForgeRuntime::new([x, y, z])));
     let valid = runtime
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .revalidate(&spec, &mut |pos| live_block_probe(dim, pos));
     live_cap_bus_guard().register_item_handler(
         coord.clone(),
@@ -676,8 +644,7 @@ pub(crate) fn live_forge_register(
         }),
     );
     live_colossal_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .forges
         .insert(coord, LiveForgeEntry { spec, runtime });
     LIVE_MOD_BLOCK_HOOKS_ACTIVE.store(true, Ordering::Relaxed);
@@ -693,8 +660,7 @@ pub(crate) fn live_forge_unregister(dim: DimId, x: i32, y: i32, z: i32) -> bool 
     live_cap_bus_guard().unregister_item_handler(&coord);
     let (removed, forges_empty) = {
         let mut reg = live_colossal_registry()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         let removed = reg.forges.remove(&coord).is_some();
         (removed, reg.forges.is_empty())
     };
@@ -714,8 +680,7 @@ fn live_forge_entry(
 ) -> Option<(MultiBlockForgeSpec, Arc<Mutex<MultiBlockForgeRuntime>>)> {
     let coord = live_cap_coord(dim, x, y, z);
     live_colossal_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .forges
         .get(&coord)
         .map(|e| (e.spec.clone(), e.runtime.clone()))
@@ -727,8 +692,7 @@ fn live_forge_entry(
 pub(crate) fn live_forge_revalidate(dim: DimId, x: i32, y: i32, z: i32) -> Option<bool> {
     let (spec, runtime) = live_forge_entry(dim, x, y, z)?;
     let valid = runtime
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .revalidate(&spec, &mut |pos| live_block_probe(dim, pos));
     Some(valid)
 }
@@ -740,8 +704,7 @@ pub(crate) fn live_forge_revalidate(dim: DimId, x: i32, y: i32, z: i32) -> Optio
 pub(crate) fn live_forge_tick(dim: DimId, x: i32, y: i32, z: i32) -> Option<ForgeTickEvents> {
     let (spec, runtime) = live_forge_entry(dim, x, y, z)?;
     let events = runtime
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .tick(&spec);
     Some(events)
 }
@@ -760,8 +723,7 @@ pub(crate) fn live_forge_apply_breath(
 ) -> Option<bool> {
     let (spec, runtime) = live_forge_entry(dim, x, y, z)?;
     let accepted = runtime
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .apply_breath(&spec, element, ticks);
     Some(accepted)
 }
@@ -770,8 +732,7 @@ pub(crate) fn live_forge_apply_breath(
 #[cfg(feature = "mod-suite")]
 pub(crate) fn live_colossal_register_hitbox(id: &str, hitbox: MultiPartHitbox) {
     live_colossal_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .hitboxes
         .insert(id.to_string(), hitbox);
 }
@@ -780,8 +741,7 @@ pub(crate) fn live_colossal_register_hitbox(id: &str, hitbox: MultiPartHitbox) {
 #[cfg(feature = "mod-suite")]
 pub(crate) fn live_colossal_unregister_hitbox(id: &str) -> bool {
     live_colossal_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .hitboxes
         .remove(id)
         .is_some()
@@ -804,8 +764,7 @@ pub(crate) fn live_colossal_hit_test(
     max_dist: f64,
 ) -> Option<PartHit> {
     let hitbox = live_colossal_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .hitboxes
         .get(id)
         .cloned()?;
@@ -825,8 +784,7 @@ pub(crate) fn live_colossal_stage_at(curve: &GrowthStageCurve, age_ticks: u64) -
 #[cfg(feature = "mod-suite")]
 pub(crate) fn live_breath_register(id: &str, spec: ElementalBreathSpec) {
     live_colossal_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .breaths
         .insert(id.to_string(), spec);
 }
@@ -845,8 +803,7 @@ pub(crate) fn live_breath_evaluate(
     entities: &[BreathEntity],
 ) -> Option<BreathOutcome> {
     let spec = live_colossal_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .breaths
         .get(id)
         .cloned()?;
@@ -948,8 +905,7 @@ fn live_mod_forge_on_block_set(dim: DimId, x: i32, y: i32, z: i32, old: u32, st:
     }
     let coord = live_cap_coord(dim, x, y, z);
     if live_colossal_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .forges
         .contains_key(&coord)
     {
@@ -1012,7 +968,7 @@ fn live_mod_sync_cooking_pots(
     let above_key = (dim, x, y + 1, z);
     let above_is_pot = live_mod_cooking_pot_name(block_at_dim(dim, x, y + 1, z));
     let (pot_set, pot_remove, above_set) = {
-        let suite = live_mod_suite().lock().unwrap_or_else(|e| e.into_inner());
+        let suite = live_mod_suite().lock_unpoison();
         if !suite.active {
             return;
         }
@@ -1026,7 +982,7 @@ fn live_mod_sync_cooking_pots(
             let heated = heat_below(x, y, z);
             match suite.cooking_pots.get(&key) {
                 Some(adapter) => {
-                    let guard = adapter.lock().unwrap_or_else(|e| e.into_inner());
+                    let guard = adapter.lock_unpoison();
                     let mut pot = guard.pot().clone();
                     (pot.heated != heated).then(|| {
                         pot.heated = heated;
@@ -1046,7 +1002,7 @@ fn live_mod_sync_cooking_pots(
         let above_set = if above_is_pot && suite.cooking_pots.contains_key(&above_key) {
             let heated = heat_below(x, y + 1, z);
             suite.cooking_pots.get(&above_key).and_then(|adapter| {
-                let guard = adapter.lock().unwrap_or_else(|e| e.into_inner());
+                let guard = adapter.lock_unpoison();
                 let mut pot = guard.pot().clone();
                 (pot.heated != heated).then(|| {
                     pot.heated = heated;
@@ -1086,8 +1042,7 @@ fn live_catchup_on_region_change(
     live_stamp_cold_chunks(left_warm, now_tick);
     for &(cx, cz) in returned_warm {
         let Some(start) = live_lazy_catchup_state()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .cold_since
             .remove(&(cx, cz))
         else {
@@ -1114,8 +1069,7 @@ fn live_stamp_cold_chunks(left_warm: &HashSet<(i32, i32)>, now_tick: u64) {
         return;
     }
     let mut cold = live_lazy_catchup_state()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     for &chunk in left_warm {
         cold.cold_since.entry(chunk).or_insert(now_tick);
     }
@@ -1151,7 +1105,7 @@ fn live_stamp_cold_chunks(left_warm: &HashSet<(i32, i32)>, now_tick: u64) {
 /// Like live smelting, the output must be empty or match the recipe.
 #[cfg(feature = "mod-suite")]
 fn live_catchup_furnaces(cx: i32, cz: i32, delta: u64) {
-    let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+    let mut store = unified_block_entities().lock_unpoison();
     for (&(_, x, _, z), entity) in store.iter_mut() {
         let BlockEntity::Furnace(entry) = entity else {
             continue;
@@ -1233,8 +1187,7 @@ fn live_settle_headless_chunk(cx: i32, cz: i32, delta: u64) {
     let mut settled_cycles = 0u64;
     {
         let mut cold = live_lazy_catchup_state()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         let ids: Vec<u64> = cold
             .factory_chunks
             .iter()
@@ -1292,7 +1245,7 @@ fn live_colossal_attack_scale(
     // stage anchor is the adult hitbox scale.
     let stage = live_colossal_stage_at(&curve, u64::MAX);
     let stage_scale = curve.spec_for_stage(stage).hitbox_scale;
-    let (x, y, z, yaw, pitch) = *m.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let (x, y, z, yaw, pitch) = *m.pos.lock_unpoison();
     live_colossal_hit_test(
         LIVE_ENDER_DRAGON_ID,
         [x, y, z],
@@ -1320,12 +1273,11 @@ fn live_breath_distance_sq([x, y, z]: [f64; 3], origin: [f64; 3]) -> f64 {
 #[cfg(feature = "mod-suite")]
 fn live_dragon_breath_mods(dim: DimId, pos: [f64; 3]) {
     let entities: Vec<BreathEntity> = mobs()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .iter()
         .filter(|m| m.dim == dim)
         .filter_map(|m| {
-            let (x, y, z, _, _) = *m.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let (x, y, z, _, _) = *m.pos.lock_unpoison();
             (live_breath_distance_sq([x, y, z], pos) <= 20.0 * 20.0).then_some(BreathEntity {
                 entity_id: m.eid as u64,
                 center: [x, y, z],

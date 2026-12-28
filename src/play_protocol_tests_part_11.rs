@@ -26,8 +26,7 @@ mod bogged_shear_interact_tests {
         );
         let eid = bogged.eid;
         mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(bogged.clone());
         set_bogged_sheared(eid, false);
         let before = drop_eids();
@@ -39,8 +38,7 @@ mod bogged_shear_interact_tests {
         );
         assert!(is_bogged_sheared(eid), "DATA_SHEARED index 16 flips");
         let spawned: Vec<(i64, u8, String)> = drops()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .filter(|d| !before.contains(&d.eid))
             .map(|d| {
@@ -62,8 +60,7 @@ mod bogged_shear_interact_tests {
         }
         let hand = me
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(&slot)
             .cloned()
             .unwrap_or((0, 0, Vec::new()));
@@ -79,14 +76,13 @@ mod bogged_shear_interact_tests {
         assert!(matches!(again, PlayPacketControl::Handled));
 
         // Creative mode never damages the tool.
-        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 1;
+        *me.gm.lock_unpoison() = 1;
         set_bogged_sheared(eid, false);
         let creative = play_c2s_use_entity_interact(&me, eid, slot);
         assert!(matches!(creative, PlayPacketControl::Skip));
         let creative_hand = me
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(&slot)
             .cloned()
             .unwrap_or((0, 0, Vec::new()));
@@ -97,13 +93,11 @@ mod bogged_shear_interact_tests {
         );
 
         mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|m| m.eid != eid);
         entity_sides().retire_mob(eid, false);
         drops()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|d| before.contains(&d.eid));
     }
 
@@ -123,8 +117,7 @@ mod bogged_shear_interact_tests {
         );
         let eid = bogged.eid;
         mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(bogged.clone());
         set_bogged_sheared(eid, false);
 
@@ -133,8 +126,7 @@ mod bogged_shear_interact_tests {
         assert!(!is_bogged_sheared(eid), "no shear without shears");
 
         mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|m| m.eid != eid);
         entity_sides().retire_mob(eid, false);
     }
@@ -163,20 +155,17 @@ mod w24_block_use_and_snow_golem_shear_tests {
         let golem = test_mob(941_010, golem_type, DimId::Overworld);
         let eid = golem.eid;
         mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(golem);
         let before: HashSet<i32> = drops()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .map(|d| d.eid)
             .collect();
 
         assert!(utility_mob_interact(&me, eid, slot));
         let spawned: Vec<i64> = drops()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .filter(|d| !before.contains(&d.eid))
             .map(|d| d.item)
@@ -184,8 +173,7 @@ mod w24_block_use_and_snow_golem_shear_tests {
         assert!(spawned.contains(&carved_pumpkin));
         let survival_hand = me
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(&slot)
             .cloned()
             .unwrap_or((0, 0, Vec::new()));
@@ -193,30 +181,26 @@ mod w24_block_use_and_snow_golem_shear_tests {
         assert!(!utility_mob_interact(&me, eid, slot));
 
         // Creative mode leaves shears undamaged on a fresh snow golem.
-        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 1;
+        *me.gm.lock_unpoison() = 1;
         let golem2 = test_mob(941_011, golem_type, DimId::Overworld);
         let eid2 = golem2.eid;
         mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(golem2);
         assert!(utility_mob_interact(&me, eid2, slot));
         let creative_hand = me
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(&slot)
             .cloned()
             .unwrap_or((0, 0, Vec::new()));
         assert_eq!(comp_varint(&creative_hand.2, COMP_DAMAGE).unwrap_or(0), 1);
 
         mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|m| m.eid != eid && m.eid != eid2);
         drops()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|d| before.contains(&d.eid));
     }
 
@@ -280,8 +264,7 @@ mod w24_block_use_and_snow_golem_shear_tests {
         let vine_with_berries = reg.with_prop(vine_base, "berries", "true");
         set_block_dim(DimId::Overworld, pos.0, pos.1, pos.2, vine_with_berries);
         let before: HashSet<i32> = drops()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .map(|d| d.eid)
             .collect();
@@ -328,8 +311,7 @@ mod w24_block_use_and_snow_golem_shear_tests {
 
         set_block_dim(DimId::Overworld, pos.0, pos.1, pos.2, 0);
         drops()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|d| before.contains(&d.eid));
     }
 }

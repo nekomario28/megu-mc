@@ -34,16 +34,14 @@ mod live_mod_entity_interact_tests {
     fn spawn_test_mob(eid: i32, name: &str) -> Arc<Mob> {
         let mob = test_mob(eid, name_to_etype(name).unwrap(), DimId::Overworld);
         mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(Arc::clone(&mob));
         mob
     }
 
     fn forget_mobs(eids: &[i32]) {
         mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|mob| !eids.contains(&mob.eid));
     }
 
@@ -323,8 +321,7 @@ mod live_mod_block_lifecycle_tests {
         members: &[&str],
     ) -> Option<Vec<String>> {
         store
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(tag.to_string(), members.iter().map(|m| (*m).to_string()).collect())
     }
 
@@ -333,7 +330,7 @@ mod live_mod_block_lifecycle_tests {
         tag: &str,
         previous: Option<Vec<String>>,
     ) {
-        let mut tags = store.lock().unwrap_or_else(|e| e.into_inner());
+        let mut tags = store.lock_unpoison();
         match previous {
             Some(members) => {
                 tags.insert(tag.to_string(), members);

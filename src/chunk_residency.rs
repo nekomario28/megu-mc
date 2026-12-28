@@ -113,10 +113,9 @@ fn evicted_regions() -> &'static LockedMap<(DimId, i32, i32), EvictedRegionArchi
 /// around the world-spawn chunk, the set vanilla keeps entity-ticking at all
 /// times. Only the Overworld carries a world spawn.
 fn live_spawn_ticket_chunks() -> HashSet<DimChunkKey> {
-    let (sx, _, sz, _) = *WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+    let (sx, _, sz, _) = *WORLD_SPAWN.lock_unpoison();
     let radius = command_gamerules()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get("spawnChunkRadius")
         .copied()
         .unwrap_or(2)
@@ -141,15 +140,13 @@ fn live_spawn_ticket_chunks() -> HashSet<DimChunkKey> {
 /// looking at right now".
 fn live_client_view_chunks() -> HashSet<DimChunkKey> {
     clients()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .iter()
         .flat_map(|client| {
-            let dim = *client.dim.lock().unwrap_or_else(|e| e.into_inner());
+            let dim = *client.dim.lock_unpoison();
             client
                 .chunks
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .iter()
                 .map(|&(cx, cz)| (dim, cx, cz))
                 .collect::<Vec<_>>()
@@ -164,8 +161,7 @@ fn live_client_view_chunks() -> HashSet<DimChunkKey> {
 fn live_chunk_is_ticketed(dim: DimId, cx: i32, cz: i32) -> bool {
     live_spawn_ticket_chunks().contains(&(dim, cx, cz))
         || forceloaded()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .contains(&(cx, cz))
         || live_client_view_chunks().contains(&(dim, cx, cz))
 }
@@ -178,12 +174,10 @@ fn live_chunk_has_records(dim: DimId, cx: i32, cz: i32) -> bool {
     let in_chunk = |x: i32, z: i32| x >> 4 == cx && z >> 4 == cz;
     let block_in_chunk = |&(d, x, _, z): &DimBlockPos| d == dim && in_chunk(x, z);
     unified_block_entities()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .has_in_chunk(dim, cx, cz)
         || anvil_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .keys()
             .any(block_in_chunk)
 }
@@ -197,15 +191,13 @@ fn live_resident_chunks() -> HashSet<DimChunkKey> {
     // every block-entity store locked until the whole `for` finished.
     out.extend(
         anvil_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .keys()
             .map(block_chunk),
     );
     out.extend(
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .chunk_keys(),
     );
     out.extend(
@@ -214,11 +206,10 @@ fn live_resident_chunks() -> HashSet<DimChunkKey> {
             .map(block_chunk),
     );
     for mob in mobs()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .iter()
     {
-        let (x, _, z, _, _) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let (x, _, z, _, _) = *mob.pos.lock_unpoison();
         out.insert((
             mob.dim,
             (x.floor() as i32).div_euclid(16),
@@ -228,7 +219,7 @@ fn live_resident_chunks() -> HashSet<DimChunkKey> {
     // Drops carry no dimension in this store; they are parked with the
     // Overworld chunk their position falls in, the same dim the legacy save
     // section writes them under.
-    for item_drop in drops().lock().unwrap_or_else(|e| e.into_inner()).iter() {
+    for item_drop in drops().lock_unpoison().iter() {
         out.insert((
             DimId::Overworld,
             (item_drop.x.floor() as i32).div_euclid(16),
@@ -252,8 +243,7 @@ fn park_evicted_chunk(dim: DimId, cx: i32, cz: i32) -> EvictedChunkArchive {
     };
     archive.unified_entities = {
         let mut store = unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         store.drop_chunk_version(dim, cx, cz);
         store.remove_chunk(dim, cx, cz)
     };
@@ -264,8 +254,7 @@ fn park_evicted_chunk(dim: DimId, cx: i32, cz: i32) -> EvictedChunkArchive {
     }
     {
         let mut store = anvil_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         let keys: Vec<DimBlockPos> = store
             .keys()
             .copied()
@@ -291,8 +280,7 @@ fn park_evicted_chunk(dim: DimId, cx: i32, cz: i32) -> EvictedChunkArchive {
         }
     }
     chunk_versions()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .remove(&(dim, cx, cz));
     op_bands().map.remove(&(dim, cx, cz));
     section_store().map.remove(&(dim, cx, cz));
@@ -310,11 +298,11 @@ fn park_evicted_chunk(dim: DimId, cx: i32, cz: i32) -> EvictedChunkArchive {
 fn drain_chunk_entities(dim: DimId, cx: i32, cz: i32) -> (usize, Vec<ParkedMob>, Vec<Drop>) {
     let mut parked_mobs = Vec::new();
     {
-        let mut ms = mobs().lock().unwrap_or_else(|e| e.into_inner());
+        let mut ms = mobs().lock_unpoison();
         let mut i = 0;
         while i < ms.len() {
             let in_chunk = ms[i].dim == dim && {
-                let (x, _, z, _, _) = *ms[i].pos.lock().unwrap_or_else(|e| e.into_inner());
+                let (x, _, z, _, _) = *ms[i].pos.lock_unpoison();
                 (x.floor() as i32).div_euclid(16) == cx
                     && (z.floor() as i32).div_euclid(16) == cz
             };
@@ -337,20 +325,17 @@ fn drain_chunk_entities(dim: DimId, cx: i32, cz: i32) -> (usize, Vec<ParkedMob>,
     for mob in parked_mobs {
         let eid = mob.eid;
         let live_state = live_mob_states()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&eid);
         let sides = entity_sides().park_mob(eid);
         let villager = live_villagers()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&eid);
         let tags = tags()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&format!("e:{eid}"));
         let (attrs_map, selector_attrs) = {
-            let mut attrs = attrs().lock().unwrap_or_else(|e| e.into_inner());
+            let mut attrs = attrs().lock_unpoison();
             (
                 attrs.remove(&format!("e:{eid}")),
                 attrs.remove(&format!("e:m:{eid}")),
@@ -368,11 +353,10 @@ fn drain_chunk_entities(dim: DimId, cx: i32, cz: i32) -> (usize, Vec<ParkedMob>,
     }
     let mut parked_drops = Vec::new();
     let drop_dim_index = drop_dims()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .clone();
     {
-        let mut ds = drops().lock().unwrap_or_else(|e| e.into_inner());
+        let mut ds = drops().lock_unpoison();
         let mut i = 0;
         while i < ds.len() {
             let in_dim = drop_dim_in(&drop_dim_index, ds[i].eid) == dim;
@@ -387,7 +371,7 @@ fn drain_chunk_entities(dim: DimId, cx: i32, cz: i32) -> (usize, Vec<ParkedMob>,
         }
     }
     if dim != DimId::Overworld && !parked_drops.is_empty() {
-        let mut dims = drop_dims().lock().unwrap_or_else(|e| e.into_inner());
+        let mut dims = drop_dims().lock_unpoison();
         for d in &parked_drops {
             dims.remove(&d.eid);
         }
@@ -442,16 +426,14 @@ fn unload_unticketed_chunk_overlays(
             summary.blocks_flushed = archive.edits.len();
             if archive.has_records() {
                 evicted_regions()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .entry((dim, cx.div_euclid(32), cz.div_euclid(32)))
                     .or_default()
                     .insert((cx, cz), archive);
             }
         }
         live_chunk_tickets()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&(dim, cx, cz));
         if summary.blocks_flushed > 0
             || summary.block_entities_unloaded > 0
@@ -482,7 +464,7 @@ fn sweep_unticketed_regions(
     // The forceload set is dimension-agnostic server state — a ticket at
     // `(cx, cz)` covers that chunk in every registered dimension.
     {
-        let forced = forceloaded().lock().unwrap_or_else(|e| e.into_inner());
+        let forced = forceloaded().lock_unpoison();
         for dim in DimId::all_registered() {
             for &(cx, cz) in forceloaded_chunks.iter().chain(forced.iter()) {
                 covered.insert((dim, cx, cz));
@@ -493,8 +475,7 @@ fn sweep_unticketed_regions(
     let mut residents = live_resident_chunks();
     {
         let mut tickets = live_chunk_tickets()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         for key in covered.intersection(&residents) {
             tickets.insert(*key, current_tick);
         }
@@ -508,8 +489,7 @@ fn sweep_unticketed_regions(
             break;
         }
         let last = live_chunk_tickets()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(&(dim, cx, cz))
             .copied()
             .unwrap_or(0);
@@ -531,8 +511,7 @@ fn sweep_unticketed_regions(
 fn rehydrate_evicted_chunk(dim: DimId, cx: i32, cz: i32) -> bool {
     let archive = {
         let mut regions = evicted_regions()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         let region_key = (dim, cx.div_euclid(32), cz.div_euclid(32));
         let archive = regions
             .get_mut(&region_key)
@@ -556,8 +535,7 @@ fn rehydrate_evicted_chunk(dim: DimId, cx: i32, cz: i32) -> bool {
             let mut wake_furnaces = Vec::new();
             {
                 let mut store = unified_block_entities()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                    .lock_unpoison();
                 for (pos, entity) in archive.unified_entities {
                     if matches!(entity, BlockEntity::Furnace(_)) {
                         wake_furnaces.push(pos);
@@ -571,8 +549,7 @@ fn rehydrate_evicted_chunk(dim: DimId, cx: i32, cz: i32) -> bool {
         }
         for (pos, tag) in archive.anvil_records {
             anvil_block_entities()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .insert(pos, tag);
         }
         for (pos, age) in archive.crops {
@@ -583,8 +560,7 @@ fn rehydrate_evicted_chunk(dim: DimId, cx: i32, cz: i32) -> bool {
             let eid = parked.mob.eid;
             if let Some(state) = parked.live_state {
                 live_mob_states()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .insert(eid, state);
             }
             if let Some(sides) = parked.sides {
@@ -592,18 +568,16 @@ fn rehydrate_evicted_chunk(dim: DimId, cx: i32, cz: i32) -> bool {
             }
             if let Some(villager) = parked.villager {
                 live_villagers()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .insert(eid, villager);
             }
             if let Some(tag_set) = parked.tags {
                 tags()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .insert(format!("e:{eid}"), tag_set);
             }
             {
-                let mut attrs = attrs().lock().unwrap_or_else(|e| e.into_inner());
+                let mut attrs = attrs().lock_unpoison();
                 if let Some(values) = parked.attrs {
                     attrs.insert(format!("e:{eid}"), values);
                 }
@@ -612,16 +586,14 @@ fn rehydrate_evicted_chunk(dim: DimId, cx: i32, cz: i32) -> bool {
                 }
             }
             mobs()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .push(parked.mob);
         }
         for d in &archive.drops {
             note_drop_dim(d.eid, dim);
         }
         drops()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .extend(archive.drops);
     });
     true

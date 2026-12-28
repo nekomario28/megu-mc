@@ -5,6 +5,7 @@
 // exposure rays and the assertions read the same world, and `OwnerWorld`
 // restores every shared store on `Drop` so a failed assertion cannot leave the
 // next test a half-destroyed world.
+use megu_core::MutexExt;
 use super::*;
     use std::io::Read;
 
@@ -34,19 +35,18 @@ use super::*;
             // One store per statement: each guard is released before the next
             // store is locked, so the fixture never holds two at once.
             let world = world().take_all();
-            let primed = std::mem::take(&mut *primed().lock().unwrap_or_else(|e| e.into_inner()));
-            let drops = std::mem::take(&mut *drops().lock().unwrap_or_else(|e| e.into_inner()));
-            let xps = std::mem::take(&mut *xps().lock().unwrap_or_else(|e| e.into_inner()));
+            let primed = std::mem::take(&mut *primed().lock_unpoison());
+            let drops = std::mem::take(&mut *drops().lock_unpoison());
+            let xps = std::mem::take(&mut *xps().lock_unpoison());
             let queue =
-                std::mem::take(&mut *mega_blast_queue().lock().unwrap_or_else(|e| e.into_inner()));
-            let clients = std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner()));
-            let mobs = std::mem::take(&mut *mobs().lock().unwrap_or_else(|e| e.into_inner()));
+                std::mem::take(&mut *mega_blast_queue().lock_unpoison());
+            let clients = std::mem::take(&mut *clients().lock_unpoison());
+            let mobs = std::mem::take(&mut *mobs().lock_unpoison());
             let hurt_amounts =
                 std::mem::take(&mut *mob_last_hurt_amount());
             let extras = std::mem::take(
                 &mut *data_entity_extras()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()),
+                    .lock_unpoison(),
             );
             let rng = world_rng::saved_state();
             Self {
@@ -69,16 +69,15 @@ use super::*;
     impl std::ops::Drop for OwnerWorld {
         fn drop(&mut self) {
             world().restore_all(std::mem::take(&mut self.world));
-            *lk(primed()) = std::mem::take(&mut self.primed);
-            *lk(drops()) = std::mem::take(&mut self.drops);
-            *lk(xps()) = std::mem::take(&mut self.xps);
-            *lk(mega_blast_queue()) = std::mem::take(&mut self.queue);
-            *lk(clients()) = std::mem::take(&mut self.clients);
-            *lk(mobs()) = std::mem::take(&mut self.mobs);
+            *primed().lock_unpoison() = std::mem::take(&mut self.primed);
+            *drops().lock_unpoison() = std::mem::take(&mut self.drops);
+            *xps().lock_unpoison() = std::mem::take(&mut self.xps);
+            *mega_blast_queue().lock_unpoison() = std::mem::take(&mut self.queue);
+            *clients().lock_unpoison() = std::mem::take(&mut self.clients);
+            *mobs().lock_unpoison() = std::mem::take(&mut self.mobs);
             *mob_last_hurt_amount() = std::mem::take(&mut self.hurt_amounts);
             *data_entity_extras()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.extras);
+                .lock_unpoison() = std::mem::take(&mut self.extras);
             world_rng::restore(self.rng);
             GR_DO_TILE_DROPS.store(self.tile_drops, Ordering::Relaxed);
             DIFFICULTY.store(self.difficulty, Ordering::Relaxed);
@@ -111,7 +110,7 @@ use super::*;
             air: Mutex::new(server_ticks(AIR_SUPPLY_GT) as i32),
             vel: Mutex::new([0.0; 3]),
         });
-        lk(mobs()).push(Arc::clone(&mob));
+        mobs().lock_unpoison().push(Arc::clone(&mob));
         mob
     }
 
@@ -207,7 +206,7 @@ use super::*;
 
         explode_tnt(dim, origin, 4.0);
 
-        let lost = 20.0 - *lk(&mob.hp);
+        let lost = 20.0 - *mob.hp.lock_unpoison();
         assert!(
             (lost - expected).abs() < 1e-3,
             "a blast at power 4 six blocks away must pay {expected} to the mob, not {lost}"
@@ -215,7 +214,7 @@ use super::*;
 
         // A wall between the blast and the mob blocks every exposure ray: no
         // damage, and the mob keeps the health it has.
-        let hp_before = *lk(&mob.hp);
+        let hp_before = *mob.hp.lock_unpoison();
         let wall = at.0 + 3;
         for dy in -2..=3 {
             for dz in -2..=2 {
@@ -224,7 +223,7 @@ use super::*;
         }
         explode_tnt(dim, origin, 4.0);
         assert_eq!(
-            *lk(&mob.hp),
+            *mob.hp.lock_unpoison(),
             hp_before,
             "a fully occluded blast pays nothing to the mob behind the wall"
         );
@@ -246,8 +245,7 @@ use super::*;
         let mut reader = brigadier::StringReader::new("{powered:1b}");
         let tag = execute_read_snbt(&mut reader, 0).expect("the powered byte parses");
         data_entity_extras()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert("e:960001".to_owned(), tag);
         assert!(creeper_powered(960_001));
 
@@ -333,8 +331,7 @@ use super::*;
         explode_tnt(dim, origin, 4.0);
         assert!(
             mobs()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .iter()
                 .all(|mob| mob.eid != 970_002),
             "the blast must destroy the crystal"
@@ -397,11 +394,11 @@ use super::*;
         let origin = [f64::from(at.0) + 0.5, f64::from(at.1) + 0.5, f64::from(at.2) + 0.5];
         let (mut client, mut peer) = crate::effect_tests::client_pair();
         client.eid = 980_001;
-        *lk(&client.pos) = (origin[0] + 5.0, origin[1], origin[2], 0.0, 0.0, true);
-        *lk(&client.dim) = dim;
+        *client.pos.lock_unpoison() = (origin[0] + 5.0, origin[1], origin[2], 0.0, 0.0, true);
+        *client.dim.lock_unpoison() = dim;
         let client = Arc::new(client);
-        lk(clients()).push(Arc::clone(&client));
-        let (px, py, pz, ..) = *lk(&client.pos);
+        clients().lock_unpoison().push(Arc::clone(&client));
+        let (px, py, pz, ..) = *client.pos.lock_unpoison();
         let eye_y = client_eye_y(&client, dim, px, py, pz);
         let expected = explosion_knockback_impulse(
             [px - origin[0], eye_y - origin[1], pz - origin[2]],
@@ -491,7 +488,7 @@ use super::*;
                 true
             };
             assert!(ran, "the blast must run");
-            outcomes.push((cleared_cells(dim, at, 20, stone).len(), 20.0 - *lk(&mob.hp)));
+            outcomes.push((cleared_cells(dim, at, 20, stone).len(), 20.0 - *mob.hp.lock_unpoison()));
         }
         assert!(outcomes[0].0 > 0, "the TNT fixture must destroy cells");
         assert_eq!(

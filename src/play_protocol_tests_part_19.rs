@@ -380,16 +380,16 @@ mod w15_server_spawn_exec_tests {
     #[test]
     fn non_player_end_arrival_resolves_safe_overworld_spawn() {
         let _guard = world_guard();
-        let saved_spawn = *WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_spawn = *WORLD_SPAWN.lock_unpoison();
         let saved_safe = SAFE_WORLD_SPAWN_ACTIVE.swap(true, Ordering::Relaxed);
         let raw = (12.5, 64.0, -8.5, 0.0);
-        *WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner()) = raw;
+        *WORLD_SPAWN.lock_unpoison() = raw;
 
         let expected = resolve_safe_world_spawn_pos(DimId::Overworld, raw);
         let motion = [0.25, -0.1, 0.5];
         let arrival = non_player_end_arrival(DimId::End, motion);
 
-        *WORLD_SPAWN.lock().unwrap_or_else(|e| e.into_inner()) = saved_spawn;
+        *WORLD_SPAWN.lock_unpoison() = saved_spawn;
         SAFE_WORLD_SPAWN_ACTIVE.store(saved_safe, Ordering::Relaxed);
 
         assert_eq!(arrival.dim, DimId::Overworld);
@@ -423,10 +423,9 @@ mod w15_server_spawn_exec_tests {
 
         let (client, _receiver) = crate::effect_tests::client_pair();
         let client = Arc::new(client);
-        *client.gm.lock().unwrap_or_else(|e| e.into_inner()) = 1;
+        *client.gm.lock_unpoison() = 1;
         pending_blocks()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .clear();
 
         let handled = try_use_block_family(&client, DimId::Overworld, (x, y, z), clicked, 0, 1);
@@ -439,8 +438,7 @@ mod w15_server_spawn_exec_tests {
         );
         let packed = (((x & 15) << 8) | ((z & 15) << 4) | (y & 15)) as u16;
         let queued_state = pending_blocks()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(&key)
             .and_then(|m| m.get(&packed))
             .copied();
@@ -519,28 +517,25 @@ mod w50_p8_parity_tests {
 
         let (client, mut receiver) = crate::effect_tests::client_pair_with_eid(50_079);
         let client = Arc::new(client);
-        *client.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        *client.gm.lock_unpoison() = 0;
         client
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(36, (flint, 1, Vec::new()));
-        let primed_before = primed().lock().unwrap_or_else(|e| e.into_inner()).len();
+        let primed_before = primed().lock_unpoison().len();
 
         let handled = try_use_block_family(&client, DimId::Overworld, (x, y, z), clicked, 0, 3);
         let after_block = block_at_dim(DimId::Overworld, x, y, z);
         let slot_after = client
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(&36)
             .cloned();
-        let primed_after = primed().lock().unwrap_or_else(|e| e.into_inner()).len();
+        let primed_after = primed().lock_unpoison().len();
 
         set_block_dim(DimId::Overworld, x, y, z, prev);
         primed()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .truncate(primed_before);
 
         let packets = drain_packets(&mut receiver);
@@ -572,23 +567,20 @@ mod w50_p8_parity_tests {
         };
         let (client, mut receiver) = crate::effect_tests::client_pair_with_eid(50_083);
         let client = Arc::new(client);
-        *client.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
-        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) = (10.5, 65.0, 12.5, 180.0, 0.0, true);
+        *client.gm.lock_unpoison() = 0;
+        *client.pos.lock_unpoison() = (10.5, 65.0, 12.5, 180.0, 0.0, true);
         client
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(36, (rocket, 4, Vec::new()));
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(Arc::clone(&client));
 
         firework_rocket_use_on(&client, DimId::Overworld, (10, 64, 10), 1, (0.5, 1.0, 0.5), 36);
 
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|c| c.eid != client.eid);
         let spawned = fireworks()
             .iter()
@@ -598,8 +590,7 @@ mod w50_p8_parity_tests {
             .retain(|fw| fw.owner != client.eid);
         let remaining = client
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(&36)
             .map(|st| st.1);
 

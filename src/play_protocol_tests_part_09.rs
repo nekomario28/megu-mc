@@ -28,7 +28,7 @@ mod lodestone_compass_wire_tests {
     }
 
     fn tracker_of(me: &Arc<Client>, slot: i16) -> Option<LodestoneTracker> {
-        let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+        let inv = me.inv.lock_unpoison();
         let stack = inv.get(&slot)?;
         LodestoneTracker::from_component(comp_get(&stack.2, COMP_LODESTONE_TRACKER)?)
     }
@@ -40,14 +40,14 @@ mod lodestone_compass_wire_tests {
         let _guard = world_guard();
         let (me, _peer) = crate::effect_tests::client_pair();
         let me = Arc::new(me);
-        *me.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+        *me.pos.lock_unpoison() =
             (1.5, 70.0, 1.5, 0.0, 0.0, true);
         let pos = (1, 70, 1);
         let lodestone = name_to_state("lodestone").expect("lodestone state");
         let previous = block_at(pos.0, pos.1, pos.2);
         set_block(pos.0, pos.1, pos.2, lodestone);
         let slot = held_player_menu_slot(0);
-        me.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        me.inv.lock_unpoison().insert(
             slot,
             (name_to_item("compass").expect("compass item"), 1, Vec::new()),
         );
@@ -74,8 +74,7 @@ mod lodestone_compass_wire_tests {
         // The compass keeps its binding while the lodestone stands (the chunk
         // has to be ticketed for the tick pass to treat it as loaded).
         forceloaded()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert((pos.0 >> 4, pos.2 >> 4));
         lodestone_compass_tick(std::slice::from_ref(&me));
         assert_eq!(tracker_of(&me, slot).unwrap().target, Some(target));
@@ -89,11 +88,10 @@ mod lodestone_compass_wire_tests {
         assert!(cleared.tracked);
 
         forceloaded()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&(pos.0 >> 4, pos.2 >> 4));
         set_block(pos.0, pos.1, pos.2, previous);
-        me.inv.lock().unwrap_or_else(|e| e.into_inner()).remove(&slot);
+        me.inv.lock_unpoison().remove(&slot);
     }
 }
 
@@ -156,15 +154,14 @@ mod decoration_placement_tests {
 
     #[cfg(megu_vanilla_data)]
     fn hold(me: &Client, slot: i16, item: &str) {
-        *me.inv.lock().unwrap_or_else(|e| e.into_inner()) =
+        *me.inv.lock_unpoison() =
             HashMap::from([(held_player_menu_slot(slot), (name_to_item(item).unwrap(), 2, Vec::new()))]);
     }
 
     #[cfg(megu_vanilla_data)]
     fn held_count(me: &Client, slot: i16) -> Option<u8> {
         me.inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(&held_player_menu_slot(slot))
             .map(|stack| stack.1)
     }
@@ -178,8 +175,7 @@ mod decoration_placement_tests {
     impl Registered {
         fn add(me: &Arc<Client>) -> Self {
             clients()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .push(me.clone());
             Self(me.eid)
         }
@@ -189,8 +185,7 @@ mod decoration_placement_tests {
     impl std::ops::Drop for Registered {
         fn drop(&mut self) {
             clients()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .retain(|client| client.eid != self.0);
         }
     }
@@ -198,14 +193,13 @@ mod decoration_placement_tests {
     #[cfg(megu_vanilla_data)]
     fn live_mob(etype: i64, at: (i32, i32, i32)) -> Option<Arc<Mob>> {
         mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .find(|mob| {
                 if mob.dim != DimId::Overworld || mob.etype != etype {
                     return false;
                 }
-                let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let (x, y, z, ..) = *mob.pos.lock_unpoison();
                 (
                     (x - 0.5).round() as i32,
                     (y - 0.5).round() as i32 + i32::from(etype != ARMOR_STAND_ENTITY_TYPE),
@@ -227,10 +221,9 @@ mod decoration_placement_tests {
     #[cfg(megu_vanilla_data)]
     impl DecoWorld {
         fn new(cells: &[(i32, i32, i32)]) -> Self {
-            let mobs_before = mobs().lock().unwrap_or_else(|e| e.into_inner()).len();
+            let mobs_before = mobs().lock_unpoison().len();
             let frames_before = generated_content()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .frames
                 .len();
             for &(x, y, z) in cells {
@@ -255,12 +248,11 @@ mod decoration_placement_tests {
     impl std::ops::Drop for DecoWorld {
         fn drop(&mut self) {
             self.clear();
-            let mut live = mobs().lock().unwrap_or_else(|e| e.into_inner());
+            let mut live = mobs().lock_unpoison();
             live.truncate(self.mobs_before);
             drop(live);
             let mut gen = generated_content()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             gen.frames.truncate(self.frames_before);
         }
     }
@@ -399,8 +391,7 @@ mod decoration_placement_tests {
         me.uuid = [0x5a; 16];
         custom_stat_inc(&me, "minecraft:megu_not_a_statistic", 1);
         let stats = player_stats()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(&me.uuid)
             .cloned()
             .unwrap_or_default();
@@ -572,12 +563,12 @@ mod decoration_placement_tests {
         set_block_dim(DimId::Overworld, floor.0, floor.1, floor.2, name_to_state("stone").unwrap());
         hold(&me, 0, "armor_stand");
         // A 90-degree look yaw snaps to -90: `floor((wrap(90 - 180) + 22.5) / 45) * 45`.
-        *me.pos.lock().unwrap_or_else(|e| e.into_inner()) = (0.5, 70.0, 0.5, 90.0, 0.0, true);
+        *me.pos.lock_unpoison() = (0.5, 70.0, 0.5, 90.0, 0.0, true);
         let mut slot = 0;
         use_on(&me, &mut slot, floor, 1);
         assert_eq!(held_count(&me, 0), Some(1), "survival spends one stand");
         let stand = live_mob(ARMOR_STAND_ENTITY_TYPE, (1, 71, 1)).expect("stand spawned");
-        let (x, y, z, yaw, _) = *stand.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let (x, y, z, yaw, _) = *stand.pos.lock_unpoison();
         assert_eq!((x, y, z), (1.5, 71.0, 1.5));
         assert_eq!(yaw, -90.0);
         // The placement sound is the stand's, at its own position.
@@ -603,7 +594,7 @@ mod decoration_placement_tests {
         let mut world = DecoWorld::new(&[(1, 71, 1), (1, 72, 1)]);
         set_block_dim(DimId::Overworld, floor.0, floor.1, floor.2, name_to_state("stone").unwrap());
         hold(&me, 0, "armor_stand");
-        *me.pos.lock().unwrap_or_else(|e| e.into_inner()) = (0.5, 70.0, 0.5, 0.0, 0.0, true);
+        *me.pos.lock_unpoison() = (0.5, 70.0, 0.5, 0.0, 0.0, true);
 
         // A block in the stand's upper cell blocks the 0.5 x 1.975 box.
         set_block_dim(DimId::Overworld, 1, 72, 1, name_to_state("stone").unwrap());
@@ -613,18 +604,18 @@ mod decoration_placement_tests {
         assert!(live_mob(ARMOR_STAND_ENTITY_TYPE, (1, 71, 1)).is_none());
 
         set_block_dim(DimId::Overworld, 1, 72, 1, 0);
-        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 1;
+        *me.gm.lock_unpoison() = 1;
         use_on(&me, &mut slot, floor, 1);
         assert_eq!(held_count(&me, 0), Some(2), "creative keeps the stand");
         assert!(live_mob(ARMOR_STAND_ENTITY_TYPE, (1, 71, 1)).is_some());
 
         // Face-down is `InteractionResult.FAIL` in `ArmorStandItem.useOn`.
-        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        *me.gm.lock_unpoison() = 0;
         set_block_dim(DimId::Overworld, 1, 71, 1, 0);
-        let before = mobs().lock().unwrap_or_else(|e| e.into_inner()).len();
+        let before = mobs().lock_unpoison().len();
         use_on(&me, &mut slot, floor, 0);
         assert_eq!(
-            mobs().lock().unwrap_or_else(|e| e.into_inner()).len(),
+            mobs().lock_unpoison().len(),
             before,
             "a downward face places nothing"
         );
@@ -640,15 +631,14 @@ mod decoration_placement_tests {
         let wall = (1, 70, 1);
         let mut world = DecoWorld::new(&[(1, 70, 0), (1, 71, 1)]);
         set_block_dim(DimId::Overworld, wall.0, wall.1, wall.2, name_to_state("stone").unwrap());
-        *me.pos.lock().unwrap_or_else(|e| e.into_inner()) = (0.5, 70.0, 0.5, 0.0, 0.0, true);
+        *me.pos.lock_unpoison() = (0.5, 70.0, 0.5, 0.0, 0.0, true);
 
         hold(&me, 0, "item_frame");
         let mut slot = 0;
         use_on(&me, &mut slot, wall, 2); // north face: the frame hangs at z-1
         assert_eq!(held_count(&me, 0), Some(1));
         let frames = generated_content()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .frames
             .clone();
         let frame = frames.iter().find(|f| f.facing() == Ok(2) && !f.glow()).expect("frame placed");
@@ -660,8 +650,7 @@ mod decoration_placement_tests {
         use_on(&me, &mut slot, wall, 1); // top face: a frame may hang under a ceiling
         assert_eq!(held_count(&me, 1), Some(1));
         let frames = generated_content()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .frames
             .clone();
         assert!(
@@ -684,15 +673,13 @@ mod decoration_placement_tests {
         hold(&me, 2, "item_frame");
         let mut slot = 2;
         let before = generated_content()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .frames
             .len();
         use_on(&me, &mut slot, wall, 2);
         assert_eq!(
             generated_content()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .frames
                 .len(),
             before
@@ -724,7 +711,7 @@ mod decoration_placement_tests {
         for x in 1..=2 {
             set_block_dim(DimId::Overworld, x, 70, 2, name_to_state("stone").unwrap());
         }
-        *me.pos.lock().unwrap_or_else(|e| e.into_inner()) = (0.5, 70.0, 0.5, 0.0, 0.0, true);
+        *me.pos.lock_unpoison() = (0.5, 70.0, 0.5, 0.0, 0.0, true);
         hold(&me, 0, "painting");
         let mut slot = 0;
         use_on(&me, &mut slot, (1, 70, 2), 2);
@@ -733,13 +720,13 @@ mod decoration_placement_tests {
         // `live_mob` rounding can name, so find the overworld painting nearest
         // the clicked wall's centre.
         let painting = {
-            let ms = mobs().lock().unwrap_or_else(|e| e.into_inner());
+            let ms = mobs().lock_unpoison();
             let mut best: Option<(Arc<Mob>, f64)> = None;
             for mob in ms.iter() {
                 if mob.dim != DimId::Overworld || mob.etype != PAINTING_ENTITY_TYPE {
                     continue;
                 }
-                let p = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let p = *mob.pos.lock_unpoison();
                 let d = (p.0 - 2.0).powi(2) + (p.1 - 70.5).powi(2) + (p.2 - 2.0).powi(2);
                 if best.as_ref().is_none_or(|(_, bd)| d < *bd) {
                     best = Some((mob.clone(), d));
@@ -747,7 +734,7 @@ mod decoration_placement_tests {
             }
             best.map(|(mob, _)| mob).expect("painting spawned")
         };
-        let (x, y, z, yaw, _) = *painting.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let (x, y, z, yaw, _) = *painting.pos.lock_unpoison();
         // Even width shifts the centre half a block along the wall's right axis
         // (east for a north-facing painting); a 1x1 pick would keep x at 1.5.
         assert_eq!((x, y, z), (2.0, 70.5, 1.5 + 0.46875));
@@ -755,11 +742,11 @@ mod decoration_placement_tests {
         assert_eq!(hanging_object_data(yaw), 2);
 
         // Vertical faces are `HangingEntityItem.mayPlace` failures.
-        let before = mobs().lock().unwrap_or_else(|e| e.into_inner()).len();
+        let before = mobs().lock_unpoison().len();
         hold(&me, 1, "painting");
         let mut slot = 1;
         use_on(&me, &mut slot, (1, 70, 2), 1);
-        assert_eq!(mobs().lock().unwrap_or_else(|e| e.into_inner()).len(), before);
+        assert_eq!(mobs().lock_unpoison().len(), before);
         assert_eq!(held_count(&me, 1), Some(2));
 
         // No sturdy wall at all -> `Painting.create` returns empty and nothing
@@ -768,7 +755,7 @@ mod decoration_placement_tests {
         hold(&me, 2, "painting");
         let mut slot = 2;
         use_on(&me, &mut slot, (1, 70, 2), 2);
-        assert_eq!(mobs().lock().unwrap_or_else(|e| e.into_inner()).len(), before);
+        assert_eq!(mobs().lock_unpoison().len(), before);
         assert_eq!(held_count(&me, 2), Some(2));
     }
 
@@ -840,8 +827,8 @@ mod decoration_placement_tests {
         let mut world = DecoWorld::new(&[(1, 71, 1), (1, 72, 1)]);
         set_block_dim(DimId::Overworld, floor.0, floor.1, floor.2, name_to_state("stone").unwrap());
         hold(&me, 0, "armor_stand");
-        *me.pos.lock().unwrap_or_else(|e| e.into_inner()) = (0.5, 70.0, 0.5, 0.0, 0.0, true);
-        *me.sneaking.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        *me.pos.lock_unpoison() = (0.5, 70.0, 0.5, 0.0, 0.0, true);
+        *me.sneaking.lock_unpoison() = true;
         let mut slot = 0;
         use_on(&me, &mut slot, floor, 1);
         assert_eq!(held_count(&me, 0), Some(2));

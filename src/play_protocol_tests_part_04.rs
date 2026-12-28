@@ -155,14 +155,13 @@ mod chunk_warm_eviction_tests {
             return;
         }
         crate::test_support::require_vanilla_data();
-        let _guard = WORLD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = WORLD_TEST_LOCK.lock_unpoison();
         let _gen_guard = crate::worldgen::lock_gen_for_tests();
         assert!(worldgen::init(0, crate::name_to_state), "overworld");
         let dim = DimId::Overworld;
         clear_chunk_caches_for_tests();
         chunk_packet_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .clear();
 
         // The warm halo of the window's only unsent column: `(0, 0)` unsent,
@@ -218,9 +217,9 @@ mod chunk_warm_eviction_tests {
         }
 
         let (client, _peer) = crate::effect_tests::client_pair();
-        *client.gen_sources.lock().unwrap_or_else(|e| e.into_inner()) = seed_gen;
+        *client.gen_sources.lock_unpoison() = seed_gen;
         {
-            let mut sent = client.chunks.lock().unwrap_or_else(|e| e.into_inner());
+            let mut sent = client.chunks.lock_unpoison();
             for &(cx, cz) in &columns {
                 if (cx, cz) != target {
                     sent.insert((cx, cz));
@@ -243,7 +242,7 @@ mod chunk_warm_eviction_tests {
             &mut megu_core::coords::CoordSet::default(),
         );
         {
-            let warm = client.chunk_warm.lock().unwrap_or_else(|e| e.into_inner());
+            let warm = client.chunk_warm.lock_unpoison();
             let entry = warm
                 .get(&target)
                 .expect("a verified hit still owes re-validation");
@@ -252,8 +251,7 @@ mod chunk_warm_eviction_tests {
         assert!(
             client
                 .gen_sources
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .contains_key(&target),
             "the hit keeps the emitters the eviction will outlive"
         );
@@ -264,8 +262,7 @@ mod chunk_warm_eviction_tests {
         let generation = current_gen_seq();
         {
             let mut cache = chunk_packet_cache()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             for i in 0..connection_limits::CHUNK_PACKET_CACHE_CAP {
                 cache.insert(
                     generation,
@@ -290,7 +287,7 @@ mod chunk_warm_eviction_tests {
         // frame — `select_batch`'s Hit-only resolve would Miss forever
         // without the re-arm.
         {
-            let mut gen = client.gen_sources.lock().unwrap_or_else(|e| e.into_inner());
+            let mut gen = client.gen_sources.lock_unpoison();
             assert!(gen.contains_key(&target), "the column stays gen-covered");
             assert!(
                 matches!(
@@ -316,7 +313,7 @@ mod chunk_warm_eviction_tests {
             &mut megu_core::coords::CoordSet::default(),
         );
         let ticket = {
-            let warm = client.chunk_warm.lock().unwrap_or_else(|e| e.into_inner());
+            let warm = client.chunk_warm.lock_unpoison();
             warm.get(&target)
                 .and_then(|e| e.ticket.clone())
                 .expect("an evicted frame re-arms a build on the retry cadence")
@@ -343,7 +340,7 @@ mod chunk_warm_eviction_tests {
             &mut megu_core::coords::CoordSet::default(),
         );
         {
-            let mut gen = client.gen_sources.lock().unwrap_or_else(|e| e.into_inner());
+            let mut gen = client.gen_sources.lock_unpoison();
             assert!(
                 matches!(
                     chunk_frame_lookup(None, &mut gen, dim, target.0, target.1, false),
@@ -353,7 +350,7 @@ mod chunk_warm_eviction_tests {
             );
         }
         {
-            let warm = client.chunk_warm.lock().unwrap_or_else(|e| e.into_inner());
+            let warm = client.chunk_warm.lock_unpoison();
             let entry = warm
                 .get(&target)
                 .expect("the re-verified column keeps its recheck");

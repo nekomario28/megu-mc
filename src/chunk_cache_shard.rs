@@ -116,8 +116,7 @@ fn map_chunk_cache_shard(key: &MapChunkCacheKey) -> &'static Mutex<MapChunkShard
 /// candidate `map_chunk_lane` re-derives `map_chunk_sig` for.
 fn map_chunk_cache_sig(key: &MapChunkCacheKey, versions: &[u64; 9]) -> Option<u64> {
     let mut shard = map_chunk_cache_shard(key)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     shard.sync_generation();
     shard
         .map
@@ -141,8 +140,7 @@ fn map_chunk_cache_hit(
     sig: u64,
 ) -> Option<MapChunkCacheHit> {
     let mut shard = map_chunk_cache_shard(key)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     shard.sync_generation();
     let entry = shard.map.get(key)?;
     if entry.versions != *versions || entry.sig != sig {
@@ -176,8 +174,7 @@ fn map_chunk_cache_store(insert: MapChunkCacheInsert) {
         payload: insert.payload,
     };
     let mut shard = map_chunk_cache_shard(&key)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     shard.sync_generation();
     if shard.map.insert(key, entry).is_none() {
         shard.order.push_back(key);
@@ -236,8 +233,7 @@ fn state_chunk_packet_key(
 fn chunk_versions_3x3(dim: DimId, cx: i32, cz: i32) -> [u64; 9] {
     let center_ver = chunk_version_dim(dim, cx, cz);
     let light_guard = chunk_opacity_versions()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     let mut out = [0u64; 9];
     let mut i = 0;
     for dx in -1..=1 {

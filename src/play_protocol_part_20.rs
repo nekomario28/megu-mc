@@ -34,26 +34,23 @@ fn tamable_flags_metadata(eid: i32, flags: u8) -> Vec<u8> {
 }
 
 fn pet_collar_or_parrot_interact(client: &Client, target: i32, slot: i16) -> bool {
-    if *client.gm.lock().unwrap_or_else(|e| e.into_inner()) == 3
+    if *client.gm.lock_unpoison() == 3
         || !client
             .seen
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .contains(&target)
     {
         return false;
     }
     let mob = mobs()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .iter()
         .find(|m| m.eid == target && etype_any(m.etype, &["cat", "parrot", "wolf"]))
         .cloned();
     let Some(mob) = mob else { return false };
     let item = client
         .inv
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&slot)
         .map(|stack| stack.0)
         .unwrap_or(0);
@@ -68,7 +65,7 @@ fn pet_collar_or_parrot_interact(client: &Client, target: i32, slot: i16) -> boo
         // order. Matching by item name — not by registry id — is what keeps a
         // mod's own item from impersonating vanilla seed ids.
         let held_name = item_to_name(item).unwrap_or("air");
-        let mut states = live_mob_states().lock().unwrap_or_else(|e| e.into_inner());
+        let mut states = live_mob_states().lock_unpoison();
         let state = states
             .entry(target)
             .or_insert_with(|| LiveMobState::new(mob.etype));
@@ -83,7 +80,7 @@ fn pet_collar_or_parrot_interact(client: &Client, target: i32, slot: i16) -> boo
                     pet.owner = parrot.owner;
                     pet.sitting = parrot.sitting_ordered;
                     if tamed_now {
-                        pet.hp = *mob.hp.lock().unwrap_or_else(|e| e.into_inner());
+                        pet.hp = *mob.hp.lock_unpoison();
                     }
                     effect = Some(PetInteract::ParrotFed {
                         tamed_now,
@@ -107,7 +104,7 @@ fn pet_collar_or_parrot_interact(client: &Client, target: i32, slot: i16) -> boo
         // clicker, wearing no body armor and not a baby, takes one
         // `wolf_armor` into `EquipmentSlot.BODY`.
         let owns = {
-            let mut states = live_mob_states().lock().unwrap_or_else(|e| e.into_inner());
+            let mut states = live_mob_states().lock_unpoison();
             let state = states
                 .entry(target)
                 .or_insert_with(|| LiveMobState::new(mob.etype));
@@ -129,7 +126,7 @@ fn pet_collar_or_parrot_interact(client: &Client, target: i32, slot: i16) -> boo
         }
     } else if mob.etype == WOLF_ENTITY_TYPE && is_shear_tool(item) {
         let owns = {
-            let states = live_mob_states().lock().unwrap_or_else(|e| e.into_inner());
+            let states = live_mob_states().lock_unpoison();
             states.get(&target).is_some_and(|state| {
                 matches!(
                     &state.behavior,
@@ -141,7 +138,7 @@ fn pet_collar_or_parrot_interact(client: &Client, target: i32, slot: i16) -> boo
             let removed = wolf_body_armor()
                 .remove(&target)
                 .or_else(|| {
-                    let mut ex = data_entity_extras().lock().unwrap_or_else(|e| e.into_inner());
+                    let mut ex = data_entity_extras().lock_unpoison();
                     let Some(ExecTag::Compound(fields)) = ex.get_mut(&format!("e:{target}")) else {
                         return None;
                     };
@@ -154,8 +151,7 @@ fn pet_collar_or_parrot_interact(client: &Client, target: i32, slot: i16) -> boo
                     Some((id, 1, Vec::new()))
                 });
             if let Some(ExecTag::Compound(fields)) = data_entity_extras()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get_mut(&format!("e:{target}"))
             {
                 fields.remove(&NbtString::text("body_armor_item"));
@@ -181,7 +177,7 @@ fn pet_collar_or_parrot_interact(client: &Client, target: i32, slot: i16) -> boo
                     "minecraft:item.armor.unequip_wolf",
                     SOUND_SOURCE_NEUTRAL,
                 );
-                if *client.gm.lock().unwrap_or_else(|e| e.into_inner()) != 1 {
+                if *client.gm.lock_unpoison() != 1 {
                     damage_inv_slot(client, slot);
                     inventory_slot_resync(client, slot);
                 }
@@ -189,7 +185,7 @@ fn pet_collar_or_parrot_interact(client: &Client, target: i32, slot: i16) -> boo
             }
         }
     } else if let Some(color) = pet_dye_color(item) {
-        let mut states = live_mob_states().lock().unwrap_or_else(|e| e.into_inner());
+        let mut states = live_mob_states().lock_unpoison();
         let state = states
             .entry(target)
             .or_insert_with(|| LiveMobState::new(mob.etype));
@@ -263,7 +259,7 @@ fn pet_collar_or_parrot_interact(client: &Client, target: i32, slot: i16) -> boo
         // The cookie hit is a `playerAttack` from the clicker, so the death roll
         // must see that player as its attacker (looting, `killed_by_player`).
         record_mob_loot_attacker(target, client.eid, MobLootDirect::Attacker);
-        let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let (x, y, z, ..) = *mob.pos.lock_unpoison();
         kill_mob(target, mob.etype, x, y, z);
     }
     true
@@ -289,26 +285,24 @@ fn renamed_custom_name(comps: &Comps) -> Option<String> {
 /// `stack.getItem() == Items.WATER_BUCKET` and `entity.isAlive()`; the mob's
 /// `*_bucket` item is what fixes the bucketable membership.
 fn mob_bucket_capture_interact(client: &Client, target: i32, slot: i16) -> bool {
-    if *client.gm.lock().unwrap_or_else(|e| e.into_inner()) == 3 {
+    if *client.gm.lock_unpoison() == 3 {
         return false;
     }
     let held = client
         .inv
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&slot)
         .map(|stack| stack.0);
     if held != name_to_item("water_bucket") {
         return false;
     }
     let mob = mobs()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .iter()
         .find(|mob| mob.eid == target)
         .cloned();
     let Some(mob) = mob else { return false };
-    if *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0 {
+    if *mob.hp.lock_unpoison() <= 0.0 {
         return false;
     }
     let Some(bucket) = mob_bucket_stack(&mob) else {
@@ -333,7 +327,7 @@ fn broadcast_live_mob_spawn_to_dim(mob: &Arc<Mob>) {
     if clients.is_empty() {
         return;
     }
-    let (mx, _, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let (mx, _, mz, ..) = *mob.pos.lock_unpoison();
     let range = entity_tracking_range(mob.etype);
     let chunk = (spatial_chunk_coord(mx), spatial_chunk_coord(mz));
     let packets = if mob.etype == PAINTING_ENTITY_TYPE {
@@ -353,9 +347,9 @@ fn broadcast_live_mob_spawn_to_dim(mob: &Arc<Mob>) {
         if cdim != mob.dim {
             continue;
         }
-        let view = *client.view.lock().unwrap_or_else(|e| e.into_inner());
+        let view = *client.view.lock_unpoison();
         let in_range = {
-            let chunks = client.chunks.lock().unwrap_or_else(|e| e.into_inner());
+            let chunks = client.chunks.lock_unpoison();
             !chunks.is_empty()
                 && chunks.contains(&chunk)
                 && entity_in_tracking_range((px, pz), (mx, mz), range, view)
@@ -365,8 +359,7 @@ fn broadcast_live_mob_spawn_to_dim(mob: &Arc<Mob>) {
         }
         let newly_seen = client
             .seen
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(mob.eid);
         if !newly_seen {
             continue;
@@ -388,7 +381,7 @@ fn broadcast_live_mob_spawn_to_dim(mob: &Arc<Mob>) {
 /// detaches an existing tether, and a renamed `name_tag` writes the mob's
 /// custom name (metadata slots 2 and 3) and consumes one tag outside creative.
 fn leash_name_tag_interact(client: &Client, target: i32, slot: i16) -> bool {
-    let gm = *client.gm.lock().unwrap_or_else(|e| e.into_inner());
+    let gm = *client.gm.lock_unpoison();
     if gm == 3 {
         return false;
     }
@@ -396,8 +389,7 @@ fn leash_name_tag_interact(client: &Client, target: i32, slot: i16) -> bool {
         return true;
     }
     let mob = mobs()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .iter()
         .find(|m| m.eid == target)
         .cloned();
@@ -409,7 +401,7 @@ fn leash_name_tag_interact(client: &Client, target: i32, slot: i16) -> bool {
         let drop_pos = if gm == 1 {
             None
         } else {
-            let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let (x, y, z, ..) = *mob.pos.lock_unpoison();
             Some((x, y, z))
         };
         detach_tether(target, drop_pos);
@@ -417,8 +409,7 @@ fn leash_name_tag_interact(client: &Client, target: i32, slot: i16) -> bool {
     }
     let (item, comps) = client
         .inv
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&slot)
         .map(|stack| (stack.0, stack.2.clone()))
         .unwrap_or((0, Vec::new()));
@@ -426,7 +417,7 @@ fn leash_name_tag_interact(client: &Client, target: i32, slot: i16) -> bool {
         if entity_tethers()
             .contains_key(&target)
         {
-            let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let (x, y, z, ..) = *mob.pos.lock_unpoison();
             detach_tether(target, Some((x, y, z)));
         } else {
             attach_tether(vanilla_lead_tether(
@@ -445,8 +436,7 @@ fn leash_name_tag_interact(client: &Client, target: i32, slot: i16) -> bool {
             .insert(target, name.clone());
         mark_mob_named_persistent(target);
         if let ExecTag::Compound(fields) = data_entity_extras()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .entry(format!("e:{target}"))
             .or_insert_with(|| ExecTag::Compound(std::collections::BTreeMap::new()))
         {
@@ -583,7 +573,7 @@ fn half_openers_dim(dim: DimId, audience: &[Arc<Client>], pos: BlockPos) -> u32 
             if matches!(a, ContainerKey::EnderChest(_)) && b.is_none() {
                 // An ender window only opens the block in the client's own
                 // dimension: same coordinates elsewhere are a different chest.
-                if *c.dim.lock().unwrap_or_else(|e| e.into_inner()) != dim {
+                if *c.dim.lock_unpoison() != dim {
                     return false;
                 }
                 return c
@@ -649,10 +639,10 @@ fn broadcast_block_event_dim_block(
     fanout_in(
         audience,
         |c| {
-            if *c.dim.lock().unwrap_or_else(|e| e.into_inner()) != dim {
+            if *c.dim.lock_unpoison() != dim {
                 return false;
             }
-            let at = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let at = *c.pos.lock_unpoison();
             let (dx, dy, dz) = (
                 at.0 - f64::from(pos.0),
                 at.1 - f64::from(pos.1),
@@ -673,17 +663,16 @@ fn broadcast_block_update_dim(audience: &[Arc<Client>], dim: DimId, pos: BlockPo
     fanout_in(
         audience,
         |c| {
-            if *c.dim.lock().unwrap_or_else(|e| e.into_inner()) != dim {
+            if *c.dim.lock_unpoison() != dim {
                 return false;
             }
             if c.chunks
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .contains(&chunk)
             {
                 return true;
             }
-            let at = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let at = *c.pos.lock_unpoison();
             let (dx, dy, dz) = (
                 at.0 - f64::from(pos.0),
                 at.1 - f64::from(pos.1),

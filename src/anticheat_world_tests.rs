@@ -6,6 +6,7 @@
 //! decode helpers (`rv`, `read_container`, `wire_states`) would need a per-item dead-code
 //! allowance, because no fixture such a build keeps ever reads them.
 #![cfg(megu_vanilla_data)]
+use megu_core::MutexExt;
 use super::*;
 
 #[cfg(megu_vanilla_data)]
@@ -99,7 +100,7 @@ fn buried_valuables_never_reach_the_wire_and_visible_ones_do() {
     if crate::test_support::isolated_world_test() {
         return;
     }
-    let _guard = WORLD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = WORLD_TEST_LOCK.lock_unpoison();
     let _g = crate::worldgen::lock_gen_for_tests();
     assert!(worldgen::init(0, crate::name_to_state));
     assert!(worldgen::init_dim(DimId::Nether, 0, crate::name_to_state));
@@ -176,22 +177,21 @@ fn buried_valuables_never_reach_the_wire_and_visible_ones_do() {
     let li = (((x & 15) << 8) | ((z & 15) << 4) | (y & 15)) as u16;
     let update = || {
         pending_blocks()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(&key)
             .and_then(|m| m.get(&li).copied())
     };
-    std::mem::take(&mut *pending_blocks().lock().unwrap_or_else(|e| e.into_inner()));
+    std::mem::take(&mut *pending_blocks().lock_unpoison());
     set_block_dim(DimId::Nether, x + 1, y, z, 0);
     assert_eq!(
         update(),
         Some(debris),
         "mining the neighbour reveals the debris"
     );
-    std::mem::take(&mut *pending_blocks().lock().unwrap_or_else(|e| e.into_inner()));
+    std::mem::take(&mut *pending_blocks().lock_unpoison());
     set_block_dim(DimId::Nether, x + 1, y, z, rack);
     assert_eq!(update(), Some(rack), "filling it hides the debris again");
-    std::mem::take(&mut *pending_blocks().lock().unwrap_or_else(|e| e.into_inner()));
+    std::mem::take(&mut *pending_blocks().lock_unpoison());
     for (a, b, c) in SIDES.iter().copied().chain([(0, 0, 0), (2, 0, 0)]) {
         let (px, py, pz) = (x + a, y + b, z + c);
         set_block_dim(
@@ -202,7 +202,7 @@ fn buried_valuables_never_reach_the_wire_and_visible_ones_do() {
             base_state_dim(DimId::Nether, px, py, pz),
         );
     }
-    std::mem::take(&mut *pending_blocks().lock().unwrap_or_else(|e| e.into_inner()));
+    std::mem::take(&mut *pending_blocks().lock_unpoison());
 }
 
 /// Every state of a hidden block is hidden, and see-through blocks expose a face.
@@ -300,7 +300,7 @@ fn zero_light_sections_use_the_empty_masks_losslessly() {
     if crate::test_support::isolated_world_test() {
         return;
     }
-    let _guard = WORLD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = WORLD_TEST_LOCK.lock_unpoison();
     let _g = crate::worldgen::lock_gen_for_tests();
     assert!(worldgen::init(0, crate::name_to_state));
     ac_test_set_anti_fullbright(Some(false));
@@ -337,7 +337,7 @@ fn sealed_pocket_light_is_hidden_until_the_pocket_is_opened() {
     if crate::test_support::isolated_world_test() {
         return;
     }
-    let _guard = WORLD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = WORLD_TEST_LOCK.lock_unpoison();
     let _g = crate::worldgen::lock_gen_for_tests();
     assert!(worldgen::init(0, crate::name_to_state));
     let dim = DimId::Overworld;
@@ -400,12 +400,11 @@ fn sealed_pocket_light_is_hidden_until_the_pocket_is_opened() {
         .find(|&(x, y, z)| reg.opacity_of(block_at_dim(dim, x, y, z)) == 15)
         .expect("a pocket has a wall");
     let before = block_at_dim(dim, wx, wy, wz);
-    light_reveals().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    light_reveals().lock_unpoison().clear();
     set_block(wx, wy, wz, 0);
     assert!(
         light_reveals()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(&dim)
             .is_some_and(|v| v.contains(&Position::new(wx, wy, wz))),
         "opening the pocket queues a light re-send"
@@ -422,7 +421,7 @@ fn sealed_pocket_light_is_hidden_until_the_pocket_is_opened() {
         "opened pocket keeps its light"
     );
     set_block(wx, wy, wz, before);
-    light_reveals().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    light_reveals().lock_unpoison().clear();
     ac_test_set_anti_fullbright(None);
     println!("antifullbright: {hidden_total} of {lit_total} lit light bytes cleared before the first pocket");
 }
@@ -436,7 +435,7 @@ fn buried_block_entity_nbt_is_suppressed_until_exposed() {
     if crate::test_support::isolated_world_test() {
         return;
     }
-    let _guard = WORLD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = WORLD_TEST_LOCK.lock_unpoison();
     let _g = crate::worldgen::lock_gen_for_tests();
     assert!(worldgen::init(0, crate::name_to_state));
     ac_test_set_anti_xray(Some(true));
@@ -523,7 +522,7 @@ fn conventional_c_and_forge_ore_tags_auto_register_for_antixray() {
 
     // Clean up test state and directory.
     {
-        let mut extra = hidden_extra().lock().unwrap_or_else(|e| e.into_inner());
+        let mut extra = hidden_extra().lock_unpoison();
         extra.remove(&gold);
         extra.remove(&iron);
     }
@@ -717,7 +716,7 @@ fn edited_block_entity_blocks_ride_the_chunk_packet() {
     if !crate::block_registry::block_facts_test_support::block_entity_facts_test_ready() {
         return;
     }
-    let _guard = WORLD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = WORLD_TEST_LOCK.lock_unpoison();
     let _g = crate::worldgen::lock_gen_for_tests();
     assert!(worldgen::init(0, crate::name_to_state));
     let facts = crate::block_registry::block_entity_facts().expect("block entity facts");
@@ -752,7 +751,7 @@ fn worldgen_chunk_packet_lists_every_be_bearing_state() {
     if crate::test_support::isolated_world_test() {
         return;
     }
-    let _guard = WORLD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = WORLD_TEST_LOCK.lock_unpoison();
     let _g = crate::worldgen::lock_gen_for_tests();
     // The per-state rows this asserts are the generated artifact's.
     if !crate::block_registry::block_facts_test_support::block_entity_facts_test_ready() {
@@ -858,7 +857,7 @@ fn underground_occlusion_masks_caves_and_stronghold_sections_for_surface_player(
     if crate::test_support::isolated_world_test() {
         return;
     }
-    let _guard = WORLD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = WORLD_TEST_LOCK.lock_unpoison();
     let _g = crate::worldgen::lock_gen_for_tests();
     assert!(worldgen::init(0, crate::name_to_state));
     ac_test_set_anti_xray(Some(true));
@@ -1036,15 +1035,15 @@ fn underground_occlusion_reveals_on_descent_and_hysteresis() {
         ac_test_set_underground_occlusion(None);
         return;
     }
-    let _guard = WORLD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = WORLD_TEST_LOCK.lock_unpoison();
     let _g = crate::worldgen::lock_gen_for_tests();
     assert!(worldgen::init(0, crate::name_to_state));
 
     // A client on the surface: the lane evaluates occluded, nothing is resent.
     let (client, mut receiver) = crate::effect_tests::client_pair();
-    *client.pos.lock().unwrap_or_else(|e| e.into_inner()) = (8.0, 70.0, 8.0, 0.0, 0.0, true);
-    client.chunks.lock().unwrap_or_else(|e| e.into_inner()).insert((0, 0));
-    client.chunks.lock().unwrap_or_else(|e| e.into_inner()).insert((3, 0));
+    *client.pos.lock_unpoison() = (8.0, 70.0, 8.0, 0.0, 0.0, true);
+    client.chunks.lock_unpoison().insert((0, 0));
+    client.chunks.lock_unpoison().insert((3, 0));
     assert!(update_underground_lane(&client));
     assert!(!client.underground_revealed.load(Ordering::Relaxed));
     assert!(
@@ -1054,7 +1053,7 @@ fn underground_occlusion_reveals_on_descent_and_hysteresis() {
 
     // Descend below Y=48 inside the same column: the lane flips to revealed and
     // every held chunk is re-sent real, nearest first.
-    client.pos.lock().unwrap_or_else(|e| e.into_inner()).1 = 30.0;
+    client.pos.lock_unpoison().1 = 30.0;
     assert!(!update_underground_lane(&client));
     assert!(client.underground_revealed.load(Ordering::Relaxed));
     let mut gen: GenSources = HashMap::new();
@@ -1075,11 +1074,11 @@ fn underground_occlusion_reveals_on_descent_and_hysteresis() {
 
     // Inside the hysteresis band the lane does not flap: back up to Y=55 stays
     // revealed, and only the clear-surface threshold re-occludes.
-    client.pos.lock().unwrap_or_else(|e| e.into_inner()).1 = 55.0;
+    client.pos.lock_unpoison().1 = 55.0;
     assert!(!update_underground_lane(&client));
     assert!(client.underground_revealed.load(Ordering::Relaxed));
     let surface = height_at_dim(DimId::Overworld, 8, 8);
-    client.pos.lock().unwrap_or_else(|e| e.into_inner()).1 = ((surface + 4).max(61)) as f64;
+    client.pos.lock_unpoison().1 = ((surface + 4).max(61)) as f64;
     assert!(update_underground_lane(&client));
     assert!(!client.underground_revealed.load(Ordering::Relaxed));
     let f1 = recv_wire_frame(&mut receiver).expect("re-occluded first frame");
@@ -1155,7 +1154,7 @@ fn underground_occlusion_skips_spectators_and_nether_end_and_config_off() {
         ac_test_set_underground_occlusion(None);
         return;
     }
-    let _guard = WORLD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = WORLD_TEST_LOCK.lock_unpoison();
     let _g = crate::worldgen::lock_gen_for_tests();
     assert!(worldgen::init(0, crate::name_to_state));
     assert!(worldgen::init_dim(DimId::Nether, 0, crate::name_to_state));
@@ -1198,7 +1197,7 @@ fn underground_occlusion_preserves_open_ravines_and_oceans() {
     if crate::test_support::isolated_world_test() {
         return;
     }
-    let _guard = WORLD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = WORLD_TEST_LOCK.lock_unpoison();
     let _g = crate::worldgen::lock_gen_for_tests();
     assert!(worldgen::init(0, crate::name_to_state));
     ac_test_set_underground_occlusion(Some(true));

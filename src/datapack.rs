@@ -223,7 +223,7 @@ pub(crate) fn datapack_enchantment_tag_members(tag: &str) -> Vec<String> {
 /// normalize to `minecraft:<name>` via `dp_norm_id`).
 fn datapack_tag_members(category: &str, id: &str) -> Vec<String> {
     let norm = dp_norm_id(id);
-    let registry = datapack_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let registry = datapack_registry().lock_unpoison();
     let mut out = Vec::new();
     if let Some(map) = registry.tags.get(category) {
         tag_expand_into(map, &norm, &mut HashSet::new(), &mut HashSet::new(), &mut out);
@@ -237,7 +237,7 @@ fn datapack_tag_members(category: &str, id: &str) -> Vec<String> {
 /// no pack supplied that registry category at all.
 fn datapack_tag_members_loaded(category: &str, id: &str) -> Option<Vec<String>> {
     let norm = dp_norm_id(id);
-    let registry = datapack_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let registry = datapack_registry().lock_unpoison();
     let map = registry.tags.get(category)?;
     if !map.contains_key(&norm) {
         return None;
@@ -249,7 +249,7 @@ fn datapack_tag_members_loaded(category: &str, id: &str) -> Option<Vec<String>> 
 
 /// `#ref`-aware membership test used by `/fillbiome ... replace #tag`.
 fn datapack_tag_contains(category: &str, id: &str, member: &str) -> bool {
-    let registry = datapack_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let registry = datapack_registry().lock_unpoison();
     registry
         .tags
         .get(category)
@@ -259,7 +259,7 @@ fn datapack_tag_contains(category: &str, id: &str, member: &str) -> bool {
 /// `true` when `#<id>` is a loaded tag in `category`. A tag the packs never
 /// define is not an empty tag: callers fall back to the pinned 1.21.1 table.
 fn datapack_tag_known(category: &str, id: &str) -> bool {
-    let registry = datapack_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let registry = datapack_registry().lock_unpoison();
     registry
         .tags
         .get(category)
@@ -272,7 +272,7 @@ fn datapack_tag_known(category: &str, id: &str) -> bool {
 /// membership table for it.
 fn loaded_damage_type_tag_flags(member: &str) -> [Option<bool>; 8] {
     let member = dp_norm_id(member);
-    let registry = datapack_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let registry = datapack_registry().lock_unpoison();
     let mut out = [None; 8];
     let Some(map) = registry.tags.get("damage_type") else {
         return out;
@@ -1515,8 +1515,7 @@ fn custom_recipes() -> &'static Mutex<Vec<CustomRecipeEntry>> {
 pub(crate) fn custom_recipe_types() -> Vec<(String, usize)> {
     let mut types: Vec<(String, usize)> = Vec::new();
     for entry in custom_recipes()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .iter()
     {
         match types.iter_mut().find(|(name, _)| *name == entry.recipe_type) {
@@ -1531,8 +1530,7 @@ pub(crate) fn custom_recipe_types() -> Vec<(String, usize)> {
 /// Every retained recipe of one authored `type` (`mymod:crushing`), in load order.
 pub(crate) fn custom_recipes_of_type(recipe_type: &str) -> Vec<CustomRecipeEntry> {
     custom_recipes()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .iter()
         .filter(|entry| entry.recipe_type == recipe_type)
         .cloned()
@@ -1698,8 +1696,7 @@ fn biome_overrides() -> &'static Mutex<BiomeOverrideMap> {
 /// generator's natural `worldgen::biome_at` answer.
 fn effective_biome_name(dim: DimId, qx: i32, qy: i32, qz: i32) -> Option<String> {
     if let Some(name) = biome_overrides()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&dim)
         .and_then(|m| m.get(&(qx, qy, qz)))
     {
@@ -2858,7 +2855,7 @@ fn expand_datapack_holders(category: &str, members: &[String]) -> Vec<String> {
 
 pub(crate) fn datapack_enchantment_facts(id: &str) -> Option<EnchantmentFacts> {
     let entry = {
-        let registry = dynamic_registries().lock().unwrap_or_else(|e| e.into_inner());
+        let registry = dynamic_registries().lock_unpoison();
         registry.enchantment.get(&dp_norm_id(id)).cloned()?
     };
     Some(EnchantmentFacts {
@@ -2880,7 +2877,7 @@ pub(crate) fn datapack_enchantment_facts(id: &str) -> Option<EnchantmentFacts> {
 /// needs a pinned registry-order artifact this tree does not extract yet, so
 /// the loaded map's sorted ids are the deterministic substitute.
 pub(crate) fn datapack_enchantment_ids() -> Vec<String> {
-    let registry = dynamic_registries().lock().unwrap_or_else(|e| e.into_inner());
+    let registry = dynamic_registries().lock_unpoison();
     registry.enchantment.keys().cloned().collect()
 }
 
@@ -2888,7 +2885,7 @@ pub(crate) fn datapack_enchantment_ids() -> Vec<String> {
 /// implied). `None` when the registry has no such entry — a datapack-only id
 /// before its pack is enabled, or a bare test tree.
 pub(crate) fn datapack_damage_type(id: &str) -> Option<DamageTypeProfile> {
-    let registry = dynamic_registries().lock().unwrap_or_else(|e| e.into_inner());
+    let registry = dynamic_registries().lock_unpoison();
     let entry = registry.damage_type.get(&dp_norm_id(id))?;
     Some(DamageTypeProfile {
         scaling: DamageScaling::parse(&entry.scaling),
@@ -3167,7 +3164,7 @@ fn dyn_instrument(body: &str, j: &J) -> DatapackInstrument {
 #[cfg(test)]
 fn load_dynamic_registries(base: &std::path::Path) -> DynamicDataRegistries {
     let mut regs = DynamicDataRegistries::default();
-    let disabled = disabled_datapacks().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let disabled = disabled_datapacks().lock_unpoison().clone();
     for (name, path, zip) in datapack_sources(base) {
         if disabled.contains(&name) {
             continue;
@@ -3345,16 +3342,14 @@ pub(crate) fn datapack_custom_biomes() -> std::collections::BTreeMap<String, Dat
     let mut out = std::collections::BTreeMap::new();
     let base = std::path::Path::new(DATAPACK_DIRECTORY);
     let disabled = disabled_datapacks()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .clone();
     let mut sources = datapack_sources(base);
     // Same rank `reload_datapacks` applies: explicit enabled-pack order first,
     // unranked packs last in name order (`vanilla` is skipped below either way).
     {
         let order = datapack_order()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         let rank: HashMap<&str, usize> = order
             .iter()
             .enumerate()
@@ -3452,14 +3447,12 @@ fn worldgen_pack_zip_entries(path: &std::path::Path) -> Vec<(String, String)> {
 pub(crate) fn load_worldgen_registries(base: &std::path::Path) -> DatapackWorldgenRegistries {
     let mut regs = DatapackWorldgenRegistries::default();
     let disabled = disabled_datapacks()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .clone();
     let mut sources = datapack_sources(base);
     {
         let order = datapack_order()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         let rank: HashMap<&str, usize> = order
             .iter()
             .enumerate()
@@ -3506,8 +3499,7 @@ pub(crate) fn reload_worldgen_registries(base: &std::path::Path) -> usize {
     let loaded = load_worldgen_registries(base);
     let total = loaded.total_entries();
     *worldgen_registries_store()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = loaded;
+        .lock_unpoison() = loaded;
     total
 }
 
@@ -3515,8 +3507,7 @@ pub(crate) fn reload_worldgen_registries(base: &std::path::Path) -> usize {
 /// and canonical id (`namespace:path` or bare `minecraft:` path).
 pub(crate) fn datapack_worldgen_entry(kind: WorldgenRegistryKind, id: &str) -> Option<String> {
     worldgen_registries_store()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(kind, id)
         .map(str::to_owned)
 }
@@ -3533,16 +3524,14 @@ pub(crate) fn datapack_worldgen_entries(
     kind: WorldgenRegistryKind,
 ) -> std::collections::BTreeMap<String, String> {
     worldgen_registries_store()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .entries_raw(kind)
 }
 
 /// Deterministic `(dir_name, count)` summary across all 16 worldgen registries.
 pub(crate) fn datapack_worldgen_summary() -> Vec<(&'static str, usize)> {
     worldgen_registries_store()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .summary()
 }
 
@@ -3661,7 +3650,7 @@ mod p3_datapack_tests {
         reload_datapacks(root, None, false).expect("synthetic pack loads");
 
         {
-            let registry = datapack_registry().lock().unwrap_or_else(|e| e.into_inner());
+            let registry = datapack_registry().lock_unpoison();
             for category in [
                 "block",
                 "item",
@@ -3708,8 +3697,8 @@ mod p3_datapack_tests {
         assert!(!datapack_tag_contains("item", "test:nested", "minecraft:emerald"));
         assert!(datapack_tag_contains("item", "test:cycle_a", "minecraft:dirt"));
         // Builtins still seed the legacy block/item maps.
-        assert!(block_tags().lock().unwrap_or_else(|e| e.into_inner()).contains_key("minecraft:logs"));
-        assert!(block_tags().lock().unwrap_or_else(|e| e.into_inner()).contains_key("test:probe"));
+        assert!(block_tags().lock_unpoison().contains_key("minecraft:logs"));
+        assert!(block_tags().lock_unpoison().contains_key("test:probe"));
     }
 
     #[test]
@@ -3756,7 +3745,7 @@ mod p3_datapack_tests {
         );
         reload_datapacks(Path::new("datapacks"), None, false).expect("loads");
 
-        let registry = datapack_registry().lock().unwrap_or_else(|e| e.into_inner());
+        let registry = datapack_registry().lock_unpoison();
         assert_eq!(registry.stonecutting.len(), 2);
         let (first, second) = (&registry.stonecutting[0], &registry.stonecutting[1]);
         assert!(
@@ -3806,7 +3795,7 @@ mod p3_datapack_tests {
         }
         // cwd is the repo root here: the real datapacks/ tree loads.
         reload_datapacks(Path::new("datapacks"), None, false).expect("vanilla loads");
-        let registry = datapack_registry().lock().unwrap_or_else(|e| e.into_inner());
+        let registry = datapack_registry().lock_unpoison();
         let block = registry.tags.get("block").expect("block category");
         assert!(
             block.len() >= 184,
@@ -3842,7 +3831,7 @@ mod p3_datapack_tests {
         );
         // `tags/worldgen/biome/has_structure/*.json` lands under the two-level
         // `worldgen/biome` category — proving the nested category split.
-        let registry = datapack_registry().lock().unwrap_or_else(|e| e.into_inner());
+        let registry = datapack_registry().lock_unpoison();
         let biome = registry
             .tags
             .get("worldgen/biome")
@@ -4885,7 +4874,7 @@ mod mod_recipe_type_tests {
         assert_eq!(content.custom_recipes.len(), 1);
 
         // The published store answers a per-type lookup.
-        *custom_recipes().lock().unwrap_or_else(|e| e.into_inner()) =
+        *custom_recipes().lock_unpoison() =
             content.custom_recipes.clone();
         let found = custom_recipes_of_type("mymod:crushing");
         assert_eq!(found.len(), 1);
@@ -4896,8 +4885,7 @@ mod mod_recipe_type_tests {
             vec![("mymod:crushing".to_string(), 1)]
         );
         custom_recipes()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .clear();
     }
 }

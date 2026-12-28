@@ -1,3 +1,4 @@
+use megu_core::MutexExt;
 use super::*;
 use megu_core::ext_gate::ExtGate;
 
@@ -303,8 +304,7 @@ pub(crate) fn register_mod_effect(
     // independent locks, and no caller ever holds both at once.
     let interned = intern_extension_name(&DYNAMIC_EFFECT_NAMES, MAX_INTERNED_EFFECT_NAMES, &key)?;
     let mut registry = dynamic_effects()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     let spec = ModEffectSpec {
         name: interned,
         category,
@@ -333,8 +333,7 @@ pub(crate) fn register_mod_effect(
 const _: fn() -> usize = clear_mod_effects;
 pub(crate) fn clear_mod_effects() -> usize {
     let mut registry = dynamic_effects()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     let removed = registry.specs.len();
     registry.specs.clear();
     registry.by_key.clear();
@@ -353,8 +352,7 @@ fn dynamic_effect_spec(registry_id: i32) -> Option<ModEffectSpec> {
     }
     let slot = usize::try_from(registry_id.checked_sub(first_dynamic_effect_id())?).ok()?;
     dynamic_effects()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .specs
         .get(slot)
         .copied()
@@ -366,8 +364,7 @@ fn dynamic_effect_slot(name: &str) -> Option<usize> {
         return None;
     }
     dynamic_effects()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .by_key
         .get(name.trim())
         .copied()
@@ -936,10 +933,10 @@ fn effect_runtime_states() -> &'static Mutex<HashMap<i32, EffectTickState>> {
 /// pass rebroadcasts the full composition rather than its two bits alone.
 fn effect_shared_flags(c: &Client, summary: &EffectRuntimeSummary) -> u8 {
     let mut flags = 0u8;
-    if *c.sneaking.lock().unwrap_or_else(|e| e.into_inner()) {
+    if *c.sneaking.lock_unpoison() {
         flags |= 0x02;
     }
-    if *c.sprinting.lock().unwrap_or_else(|e| e.into_inner()) {
+    if *c.sprinting.lock_unpoison() {
         flags |= 0x08;
     }
     if summary.invisible {
@@ -948,7 +945,7 @@ fn effect_shared_flags(c: &Client, summary: &EffectRuntimeSummary) -> u8 {
     if summary.outlined {
         flags |= 0x40;
     }
-    if *c.fall_fly.lock().unwrap_or_else(|e| e.into_inner()) {
+    if *c.fall_fly.lock_unpoison() {
         flags |= 0x80;
     }
     flags
@@ -1004,14 +1001,13 @@ pub(super) fn apply_effect_death_at(
     let seed = effect_fx_seed(eid);
     if summary.has_oozing {
         let nearby = mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .filter(|m| {
                 m.etype == SLIME_ETYPE
                     && m.dim == dim
                     && {
-                        let (mx, my, mz, ..) = *m.pos.lock().unwrap_or_else(|e| e.into_inner());
+                        let (mx, my, mz, ..) = *m.pos.lock_unpoison();
                         (mx - x).abs() < 1.0 && (my - y).abs() < 1.0 && (mz - z).abs() < 1.0
                     }
             })
@@ -1058,8 +1054,8 @@ pub(super) fn apply_effect_death_at(
 }
 
 fn apply_effect_death(c: &Client, summary: &EffectRuntimeSummary) {
-    let (x, y, z, ..) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
-    let dim = *c.dim.lock().unwrap_or_else(|e| e.into_inner());
+    let (x, y, z, ..) = *c.pos.lock_unpoison();
+    let dim = *c.dim.lock_unpoison();
     apply_effect_death_at(c.eid, dim, [x, y, z], summary);
 }
 
@@ -1068,8 +1064,8 @@ fn spawn_infested_silverfish(c: &Client, count: u8) {
     if count == 0 {
         return;
     }
-    let (x, y, z, ..) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
-    let dim = *c.dim.lock().unwrap_or_else(|e| e.into_inner());
+    let (x, y, z, ..) = *c.pos.lock_unpoison();
+    let dim = *c.dim.lock_unpoison();
     let seed = effect_fx_seed(c.eid);
     for i in 0..count {
         let jx = ((seed >> (u64::from(i) * 11)) % 40) as f64 / 40.0 - 0.5;
@@ -1092,13 +1088,12 @@ fn spawn_infested_silverfish(c: &Client, count: u8) {
 /// Chambers carriers.
 fn apply_effect_runtime(c: &Client, summary: &EffectRuntimeSummary) {
     let flags = effect_shared_flags(c, summary);
-    let last_hurt = *c.last_hurt.lock().unwrap_or_else(|e| e.into_inner());
-    let invulnerable = *c.invulnerable.lock().unwrap_or_else(|e| e.into_inner());
-    let dead = *c.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0;
+    let last_hurt = *c.last_hurt.lock_unpoison();
+    let invulnerable = *c.invulnerable.lock_unpoison();
+    let dead = *c.hp.lock_unpoison() <= 0.0;
     let (flag_change, hurt_edge, death_edge) = {
         let mut states = effect_runtime_states()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         let tick = TICK.load(Ordering::Relaxed);
         if tick != 0 && tick.is_multiple_of(256) {
             let live: HashSet<i32> = client_snapshot().iter().map(|cl| cl.eid).collect();
@@ -1128,8 +1123,7 @@ fn apply_effect_runtime(c: &Client, summary: &EffectRuntimeSummary) {
     if tick != 0 && tick.is_multiple_of(256) {
         let live: HashSet<i32> = client_snapshot().iter().map(|cl| cl.eid).collect();
         absorption_levels()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|eid, _| live.contains(eid));
     }
     if flag_change || flags & 0x60 != 0 {
@@ -1141,8 +1135,8 @@ fn apply_effect_runtime(c: &Client, summary: &EffectRuntimeSummary) {
     // carry: tracking the live height keeps `fall_from` at the point a landing
     // after expiry is measured from.
     if summary.negates_fall_damage || summary.levitation_velocity != 0.0 {
-        let (_, y, ..) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
-        *c.fall_from.lock().unwrap_or_else(|e| e.into_inner()) = y;
+        let (_, y, ..) = *c.pos.lock_unpoison();
+        *c.fall_from.lock_unpoison() = y;
     }
     if hurt_edge {
         let count = infested_on_hurt_silverfish_count(
@@ -1182,8 +1176,7 @@ fn absorption_levels() -> &'static Mutex<HashMap<i32, i32>> {
 /// continuation.
 fn absorption_start_grant(c: &Client, level: Option<i32>) -> f32 {
     let mut levels = absorption_levels()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     match level {
         Some(amplifier) => {
             let previous = levels.insert(c.eid, amplifier);
@@ -1234,7 +1227,7 @@ fn sync_effect_attribute_bonuses(c: &Client, ef: &[Eff], started_absorption: f32
     // Only a shrinking bonus can push current health over the new maximum.
     if health < previous {
         let mh = max_hp_of(&c.name);
-        let mut h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
+        let mut h = c.hp.lock_unpoison();
         if *h > mh {
             *h = mh;
             changed = true;
@@ -1242,7 +1235,7 @@ fn sync_effect_attribute_bonuses(c: &Client, ef: &[Eff], started_absorption: f32
     }
     let absorption = effect_attribute_bonus(&pairs, "absorption");
     {
-        let mut a = c.absorb.lock().unwrap_or_else(|e| e.into_inner());
+        let mut a = c.absorb.lock_unpoison();
         let next = if absorption <= 0.0 {
             0.0
         } else {
@@ -1254,7 +1247,7 @@ fn sync_effect_attribute_bonuses(c: &Client, ef: &[Eff], started_absorption: f32
         }
     }
     if changed {
-        let hp = *c.hp.lock().unwrap_or_else(|e| e.into_inner());
+        let hp = *c.hp.lock_unpoison();
         if let Ok(mut w) = c.sock.lock() {
             let _ = send_packet(&mut w, 0x5d, health_pkt_c(hp, c));
         }
@@ -1320,18 +1313,16 @@ fn adv_effect_set(ef: &[Eff]) -> Vec<i32> {
 /// Fire the advancement triggers this tick owns from the state it already reads.
 fn note_adv_effect_events(c: &Client) {
     let active = {
-        let ef = c.effs.lock().unwrap_or_else(|e| e.into_inner());
+        let ef = c.effs.lock_unpoison();
         adv_effect_set(&ef)
     };
     let sleeping = c
         .sleeping
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .is_some();
     let (effects_changed, started_sleeping, location_due) = {
         let mut edges = adv_effect_edges()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         if edges.len() >= MAX_ADV_EFFECT_EDGES && !edges.contains_key(&c.eid) {
             // Bounded table: a dropped row re-derives its edge on the next tick,
             // and a re-derived edge can only re-report the set already active.
@@ -1370,7 +1361,7 @@ pub(super) fn tick_effects(c: &Client) {
     if let Some(t) = __t {
         crate::tickprof::add("fx/adv_call", t.elapsed());
     }
-    let mut ef = c.effs.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ef = c.effs.lock_unpoison();
     if ef.is_empty() {
         drop(ef);
         // `/effect clear` and respawn empty the set out-of-band; the bonus
@@ -1388,7 +1379,7 @@ pub(super) fn tick_effects(c: &Client) {
         ef.iter().find(|e| e.id == 21).map(|e| e.amp),
     );
     if started_absorption > 0.0 {
-        let mut a = c.absorb.lock().unwrap_or_else(|e| e.into_inner());
+        let mut a = c.absorb.lock_unpoison();
         *a = (*a).max(started_absorption);
     }
     let mut dirty2 = false;
@@ -1406,7 +1397,7 @@ pub(super) fn tick_effects(c: &Client) {
     // effects still tick, still expire and still pay out. The one thing a
     // creative player cannot take is damage (`Player#isInvulnerableTo`), so
     // only the harmful arms below stand down.
-    let damage_blocked = *c.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1;
+    let damage_blocked = *c.gm.lock_unpoison() == 1;
     for e in ef.iter_mut() {
         // `MobEffectInstance#tick` samples `shouldApplyEffectTickThisTick`
         // with the *remaining* duration and only then calls
@@ -1417,7 +1408,7 @@ pub(super) fn tick_effects(c: &Client) {
         if e.left != i32::MAX {
             e.left -= 1;
         }
-        let mut h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
+        let mut h = c.hp.lock_unpoison();
         match e.id {
             // Instant Health (5) and Instant Damage (6). Vanilla
             // `InstantenousMobEffect` applies on grant and stores no instance,
@@ -1467,8 +1458,8 @@ pub(super) fn tick_effects(c: &Client) {
                 // death-protection arm below cannot fire for one either. The
                 // effect guard is held here; do not re-lock it through totem_check.
                 if !damage_blocked && *h <= 0.0 {
-                    let mut inv2 = c.inv.lock().unwrap_or_else(|e| e.into_inner());
-                    let hk = 36i16 + (*c.held.lock().unwrap_or_else(|e| e.into_inner()));
+                    let mut inv2 = c.inv.lock_unpoison();
+                    let hk = 36i16 + (*c.held.lock_unpoison());
                     let mut saved = false;
                     let mut saved_k = -1i16;
                     let mut saved_now = (0i64, 0u8, Vec::new());
@@ -1494,10 +1485,10 @@ pub(super) fn tick_effects(c: &Client) {
                         let mut st_pkt = Vec::new();
                         st_pkt.extend_from_slice(&c.eid.to_be_bytes());
                         st_pkt.push(35);
-                        let _ = send_packet(&mut c.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x1f, st_pkt.clone());
+                        let _ = send_packet(&mut c.sock.lock_unpoison(), 0x1f, st_pkt.clone());
                         broadcast_seen(c.eid, |_c| (0x1f, st_pkt.clone()));
                         let (px, py, pz, ..) = {
-                            let p = c.pos.lock().unwrap_or_else(|e| e.into_inner());
+                            let p = c.pos.lock_unpoison();
                             *p
                         };
                         let snd =
@@ -1512,7 +1503,7 @@ pub(super) fn tick_effects(c: &Client) {
             // spent pool ends the effect on the server instead of refilling
             // it. The grant itself already happened in `onEffectStarted`.
             21 => {
-                if *c.absorb.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0 {
+                if *c.absorb.lock_unpoison() <= 0.0 {
                     e.left = 0;
                 }
             }
@@ -1521,22 +1512,22 @@ pub(super) fn tick_effects(c: &Client) {
             // two saturation points, capped at the resulting food level.
             22 => {
                 drop(h);
-                let mut f = c.food.lock().unwrap_or_else(|e| e.into_inner());
-                let mut sat = c.sat.lock().unwrap_or_else(|e| e.into_inner());
+                let mut f = c.food.lock_unpoison();
+                let mut sat = c.sat.lock_unpoison();
                 let (next_food, next_sat) = saturation_tick_for(*f, *sat, e.amp);
                 dirty2 |= next_food != *f || next_sat != *sat;
                 *f = next_food;
                 *sat = next_sat;
                 drop(sat);
                 drop(f);
-                h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
+                h = c.hp.lock_unpoison();
             }
             12 | 28 => {
                 // Water Breathing and Conduit Power prevent the ordinary air
                 // supply from reaching the drowning threshold.
                 drop(h);
-                *c.air.lock().unwrap_or_else(|e| e.into_inner()) = server_ticks(AIR_SUPPLY_GT) as i32;
-                h = c.hp.lock().unwrap_or_else(|e| e.into_inner());
+                *c.air.lock_unpoison() = server_ticks(AIR_SUPPLY_GT) as i32;
+                h = c.hp.lock_unpoison();
             }
             // `BadOmenMobEffect.isDurationEffectTick` answers true, so the
             // village-entry check runs on every tick the instance lives; a
@@ -1567,7 +1558,7 @@ pub(super) fn tick_effects(c: &Client) {
     }
     if dirty2 {
         if let Ok(mut w) = c.sock.lock() {
-            let _ = send_packet(&mut w, 0x5d, health_pkt_c(*c.hp.lock().unwrap_or_else(|e| e.into_inner()), c));
+            let _ = send_packet(&mut w, 0x5d, health_pkt_c(*c.hp.lock_unpoison(), c));
         }
     }
     for id in &expired {
@@ -1584,7 +1575,7 @@ pub(super) fn tick_effects(c: &Client) {
             let source = crate::DamageSource::new(damage_type);
             let _ = crate::player_hurt_apply(c, raw, &source, None);
         }
-        ef = c.effs.lock().unwrap_or_else(|e| e.into_inner());
+        ef = c.effs.lock_unpoison();
     }
     // Expired effects belong to the old set, not to the death-protection grant.
     if grant_totem {
@@ -1700,27 +1691,27 @@ mod tests {
     #[test]
     fn p5b_parity_poison_stops_at_one_hp_and_wither_is_lethal_live() {
         let (client, _receiver) = crate::effect_tests::client_pair();
-        *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = 1.0;
-        client.effs.lock().unwrap_or_else(|e| e.into_inner()).push(Eff {
+        *client.hp.lock_unpoison() = 1.0;
+        client.effs.lock_unpoison().push(Eff {
             id: 18,
             amp: 0,
             left: 26,
         });
         tick_effects(&client);
-        assert_eq!(*client.hp.lock().unwrap_or_else(|e| e.into_inner()), 1.0);
+        assert_eq!(*client.hp.lock_unpoison(), 1.0);
 
-        client.effs.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = 1.0;
+        client.effs.lock_unpoison().clear();
+        *client.hp.lock_unpoison() = 1.0;
         // `MobEffectInstance#tick` samples the wither's 40-tick period with the
         // remaining duration *before* the decrement, so the damage tick is the
         // one that starts at 40.
-        client.effs.lock().unwrap_or_else(|e| e.into_inner()).push(Eff {
+        client.effs.lock_unpoison().push(Eff {
             id: 19,
             amp: 0,
             left: 40,
         });
         tick_effects(&client);
-        assert_eq!(*client.hp.lock().unwrap_or_else(|e| e.into_inner()), 0.0);
+        assert_eq!(*client.hp.lock_unpoison(), 0.0);
     }
 
     #[test]
@@ -1736,33 +1727,32 @@ mod tests {
         let _diff_guard = DiffRestore(prev_diff);
         let (client, _receiver) = crate::effect_tests::client_pair();
         // Poison drains Absorption before real health.
-        *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = 20.0;
+        *client.hp.lock_unpoison() = 20.0;
         live_grant_effect(&client, 21, 0, 100);
         tick_effects(&client);
         assert_eq!(
-            *client.absorb.lock().unwrap_or_else(|e| e.into_inner()),
+            *client.absorb.lock_unpoison(),
             4.0
         );
         client
             .effs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(Eff {
                 id: 18,
                 amp: 0,
                 left: 25,
             });
         tick_effects(&client);
-        assert_eq!(*client.hp.lock().unwrap_or_else(|e| e.into_inner()), 20.0);
+        assert_eq!(*client.hp.lock_unpoison(), 20.0);
         assert_eq!(
-            *client.absorb.lock().unwrap_or_else(|e| e.into_inner()),
+            *client.absorb.lock_unpoison(),
             3.0
         );
 
         // Wither is reduced 20% by Resistance I (id 10, amp 0).
-        *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = 20.0;
-        *client.absorb.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
-        *client.effs.lock().unwrap_or_else(|e| e.into_inner()) = vec![
+        *client.hp.lock_unpoison() = 20.0;
+        *client.absorb.lock_unpoison() = 0.0;
+        *client.effs.lock_unpoison() = vec![
             Eff {
                 id: 19,
                 amp: 0,
@@ -1775,7 +1765,7 @@ mod tests {
             },
         ];
         tick_effects(&client);
-        let hp_after = *client.hp.lock().unwrap_or_else(|e| e.into_inner());
+        let hp_after = *client.hp.lock_unpoison();
         assert!(
             (hp_after - 19.2).abs() < 1e-5,
             "Resistance I must reduce 1.0 Wither damage to 0.8 (got hp={hp_after})"
@@ -1785,8 +1775,8 @@ mod tests {
     #[test]
     fn v1211_stored_instant_damage_respects_resistance_epf_and_absorption() {
         let (client, _receiver) = crate::effect_tests::client_pair();
-        *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = 20.0;
-        *client.absorb.lock().unwrap_or_else(|e| e.into_inner()) = 2.0;
+        *client.hp.lock_unpoison() = 20.0;
+        *client.absorb.lock_unpoison() = 2.0;
         // Protection IV on chestplate (slot 6, enchant id 27 -> EPF 4 -> 16% off).
         let mut chest_comps = Vec::new();
         comp_set(
@@ -1796,11 +1786,10 @@ mod tests {
         );
         client
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(6, (1, 1, chest_comps));
         // Stored Instant Damage I (id 6, amp 0 -> raw 6.0) + Resistance I (id 10, amp 0 -> 20% off).
-        *client.effs.lock().unwrap_or_else(|e| e.into_inner()) = vec![
+        *client.effs.lock_unpoison() = vec![
             Eff {
                 id: 6,
                 amp: 0,
@@ -1815,8 +1804,8 @@ mod tests {
         tick_effects(&client);
         // 6.0 * 0.8 (Resistance I) * 0.84 (Protection IV) = 4.032; Absorption absorbs 2.0 -> 2.032 HP loss.
         let want_hp = 20.0 - (6.0 * 0.8 * 0.84 - 2.0) as f32;
-        let hp_after = *client.hp.lock().unwrap_or_else(|e| e.into_inner());
-        let absorb_after = *client.absorb.lock().unwrap_or_else(|e| e.into_inner());
+        let hp_after = *client.hp.lock_unpoison();
+        let absorb_after = *client.absorb.lock_unpoison();
         assert_eq!(absorb_after, 0.0, "Absorption pool must drain before HP");
         assert!(
             (hp_after - want_hp).abs() < 1e-4,
@@ -1825,8 +1814,7 @@ mod tests {
         assert!(
             !client
                 .effs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .iter()
                 .any(|e| e.id == 6),
             "stored Instant Damage must expire after its first tick"
@@ -1836,28 +1824,28 @@ mod tests {
     #[test]
     fn v1211_poison_drops_fractional_health_below_one_non_lethally() {
         let (client, _receiver) = crate::effect_tests::client_pair();
-        *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = 1.5;
-        *client.effs.lock().unwrap_or_else(|e| e.into_inner()) = vec![Eff {
+        *client.hp.lock_unpoison() = 1.5;
+        *client.effs.lock_unpoison() = vec![Eff {
             id: 18,
             amp: 0,
             left: 25,
         }];
         tick_effects(&client);
-        let hp_after = *client.hp.lock().unwrap_or_else(|e| e.into_inner());
+        let hp_after = *client.hp.lock_unpoison();
         assert!(
             (hp_after - 0.5).abs() < 1e-5,
             "Vanilla PoisonMobEffect drops 1.5 HP to 0.5 HP (got {hp_after})"
         );
 
         // Next poison tick sees hp <= 1.0 and deals no further damage.
-        *client.effs.lock().unwrap_or_else(|e| e.into_inner()) = vec![Eff {
+        *client.effs.lock_unpoison() = vec![Eff {
             id: 18,
             amp: 0,
             left: 25,
         }];
         tick_effects(&client);
         assert!(
-            (*client.hp.lock().unwrap_or_else(|e| e.into_inner()) - 0.5).abs() < 1e-5,
+            (*client.hp.lock_unpoison() - 0.5).abs() < 1e-5,
             "Poison must not damage once HP is <= 1.0"
         );
     }
@@ -1869,41 +1857,41 @@ mod tests {
         // a 25-tick poison first bites on the tick that starts at 25 and a
         // 1-tick wither never bites at all.
         let (client, _receiver) = crate::effect_tests::client_pair();
-        *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = 10.0;
-        *client.effs.lock().unwrap_or_else(|e| e.into_inner()) =
+        *client.hp.lock_unpoison() = 10.0;
+        *client.effs.lock_unpoison() =
             vec![Eff { id: 18, amp: 0, left: 25 }];
         tick_effects(&client);
         assert_eq!(
-            *client.hp.lock().unwrap_or_else(|e| e.into_inner()),
+            *client.hp.lock_unpoison(),
             9.0,
             "the 25th remaining tick is the first poison tick"
         );
 
-        *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = 10.0;
-        *client.effs.lock().unwrap_or_else(|e| e.into_inner()) =
+        *client.hp.lock_unpoison() = 10.0;
+        *client.effs.lock_unpoison() =
             vec![Eff { id: 18, amp: 0, left: 26 }];
         tick_effects(&client);
         assert_eq!(
-            *client.hp.lock().unwrap_or_else(|e| e.into_inner()),
+            *client.hp.lock_unpoison(),
             10.0,
             "one tick early is not a poison tick"
         );
         assert_eq!(
-            client.effs.lock().unwrap_or_else(|e| e.into_inner())[0].left,
+            client.effs.lock_unpoison()[0].left,
             25,
             "the instance only counts down"
         );
 
-        *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = 10.0;
-        *client.effs.lock().unwrap_or_else(|e| e.into_inner()) =
+        *client.hp.lock_unpoison() = 10.0;
+        *client.effs.lock_unpoison() =
             vec![Eff { id: 19, amp: 0, left: 1 }];
         tick_effects(&client);
         assert_eq!(
-            *client.hp.lock().unwrap_or_else(|e| e.into_inner()),
+            *client.hp.lock_unpoison(),
             10.0,
             "a one-tick wither expires without dealing damage"
         );
-        assert!(client.effs.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+        assert!(client.effs.lock_unpoison().is_empty());
     }
 
     #[test]
@@ -1928,36 +1916,36 @@ mod tests {
         // A stored instant instance acts once on its first tick and is dropped:
         // vanilla never keeps one, so this is the only observable path here.
         let (client, _receiver) = crate::effect_tests::client_pair();
-        *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = 10.0;
-        *client.effs.lock().unwrap_or_else(|e| e.into_inner()) =
+        *client.hp.lock_unpoison() = 10.0;
+        *client.effs.lock_unpoison() =
             vec![Eff { id: 5, amp: 1, left: 600 }];
         tick_effects(&client);
         assert_eq!(
-            *client.hp.lock().unwrap_or_else(|e| e.into_inner()),
+            *client.hp.lock_unpoison(),
             18.0,
             "instant health II heals 8 and expires"
         );
-        assert!(client.effs.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+        assert!(client.effs.lock_unpoison().is_empty());
 
-        *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = 20.0;
-        *client.effs.lock().unwrap_or_else(|e| e.into_inner()) =
+        *client.hp.lock_unpoison() = 20.0;
+        *client.effs.lock_unpoison() =
             vec![Eff { id: 5, amp: 3, left: 600 }];
         tick_effects(&client);
         assert_eq!(
-            *client.hp.lock().unwrap_or_else(|e| e.into_inner()),
+            *client.hp.lock_unpoison(),
             20.0,
             "instant health never heals past the max health"
         );
 
-        *client.effs.lock().unwrap_or_else(|e| e.into_inner()) =
+        *client.effs.lock_unpoison() =
             vec![Eff { id: 6, amp: 0, left: 600 }];
         tick_effects(&client);
         assert_eq!(
-            *client.hp.lock().unwrap_or_else(|e| e.into_inner()),
+            *client.hp.lock_unpoison(),
             14.0,
             "instant damage deals 6 and expires"
         );
-        assert!(client.effs.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+        assert!(client.effs.lock_unpoison().is_empty());
     }
 
     #[test]
@@ -1986,16 +1974,16 @@ mod tests {
     #[test]
     fn p5b_parity_tick_effects_apply_amplified_saturation_live() {
         let (client, _receiver) = crate::effect_tests::client_pair();
-        *client.food.lock().unwrap_or_else(|e| e.into_inner()) = 10;
-        *client.sat.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
-        client.effs.lock().unwrap_or_else(|e| e.into_inner()).push(Eff {
+        *client.food.lock_unpoison() = 10;
+        *client.sat.lock_unpoison() = 0.0;
+        client.effs.lock_unpoison().push(Eff {
             id: 22,
             amp: 1,
             left: 20,
         });
         tick_effects(&client);
-        assert_eq!(*client.food.lock().unwrap_or_else(|e| e.into_inner()), 12);
-        assert_eq!(*client.sat.lock().unwrap_or_else(|e| e.into_inner()), 4.0);
+        assert_eq!(*client.food.lock_unpoison(), 12);
+        assert_eq!(*client.sat.lock_unpoison(), 4.0);
     }
 
     #[test]
@@ -2118,14 +2106,13 @@ mod tests {
 
         let (client, _receiver) = crate::effect_tests::client_pair();
         effect_runtime_states()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .clear();
-        *client.sneaking.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        *client.sneaking.lock_unpoison() = true;
         let summary = summarize_active_effects(&[(14, 0), (24, 0)]);
         assert_eq!(effect_shared_flags(&client, &summary), 0x02 | 0x20 | 0x40);
-        *client.sprinting.lock().unwrap_or_else(|e| e.into_inner()) = true;
-        *client.fall_fly.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        *client.sprinting.lock_unpoison() = true;
+        *client.fall_fly.lock_unpoison() = true;
         assert_eq!(effect_shared_flags(&client, &summary), 0x02 | 0x08 | 0x20 | 0x40 | 0x80);
         assert_eq!(effect_shared_flags(&client, &summarize_active_effects(&[])), 0x0a | 0x80);
     }
@@ -2137,32 +2124,28 @@ mod tests {
         let _guard = crate::world_guard();
 let (client, _receiver) = crate::effect_tests::client_pair();
         effect_runtime_states()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .clear();
-        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+        *client.pos.lock_unpoison() =
             (47_000.5, 200.0, 47_000.5, 0.0, 0.0, false);
         // First tick alive latches `dead=false`; the second observes the edge.
         client
             .effs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(Eff { id: 37, amp: 0, left: 600 });
         client
             .effs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(Eff { id: 36, amp: 0, left: 600 });
         tick_effects(&client);
-        *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
+        *client.hp.lock_unpoison() = 0.0;
         tick_effects(&client);
 
         let spawned: Vec<i32> = mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .filter(|m| m.etype == SLIME_ETYPE && {
-                let (mx, my, mz, ..) = *m.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let (mx, my, mz, ..) = *m.pos.lock_unpoison();
                 (mx - 47_000.5).abs() < 2.0 && (my - 200.0).abs() < 2.0 && (mz - 47_000.5).abs() < 2.0
             })
             .map(|m| m.eid)
@@ -2172,7 +2155,7 @@ let (client, _receiver) = crate::effect_tests::client_pair();
             "oozing releases up to two medium slimes, got {spawned:?}"
         );
         for eid in &spawned {
-            let states = live_mob_states().lock().unwrap_or_else(|e| e.into_inner());
+            let states = live_mob_states().lock_unpoison();
             let state = states.get(eid).expect("slime state");
             assert!(
                 matches!(
@@ -2216,37 +2199,35 @@ let (client, _receiver) = crate::effect_tests::client_pair();
 
         let (client, _receiver) = crate::effect_tests::client_pair();
         effect_runtime_states()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .clear();
-        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+        *client.pos.lock_unpoison() =
             (0.0, 64.0, 0.0, 0.0, 0.0, false);
-        *client.fall_from.lock().unwrap_or_else(|e| e.into_inner()) = 120.0;
+        *client.fall_from.lock_unpoison() = 120.0;
         client
             .effs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(Eff { id: 27, amp: 0, left: 600 });
         tick_effects(&client);
         assert_eq!(
-            *client.fall_from.lock().unwrap_or_else(|e| e.into_inner()),
+            *client.fall_from.lock_unpoison(),
             64.0,
             "slow falling keeps fall distance at the live height"
         );
-        *client.effs.lock().unwrap_or_else(|e| e.into_inner()) =
+        *client.effs.lock_unpoison() =
             vec![Eff { id: 24, amp: 0, left: 600 }];
-        *client.fall_from.lock().unwrap_or_else(|e| e.into_inner()) = 120.0;
+        *client.fall_from.lock_unpoison() = 120.0;
         tick_effects(&client);
         assert_eq!(
-            *client.fall_from.lock().unwrap_or_else(|e| e.into_inner()),
+            *client.fall_from.lock_unpoison(),
             64.0,
             "levitation re-arms the fall base while rising"
         );
-        *client.effs.lock().unwrap_or_else(|e| e.into_inner()) = vec![Eff { id: 1, amp: 0, left: 600 }];
-        *client.fall_from.lock().unwrap_or_else(|e| e.into_inner()) = 120.0;
+        *client.effs.lock_unpoison() = vec![Eff { id: 1, amp: 0, left: 600 }];
+        *client.fall_from.lock_unpoison() = 120.0;
         tick_effects(&client);
         assert_eq!(
-            *client.fall_from.lock().unwrap_or_else(|e| e.into_inner()),
+            *client.fall_from.lock_unpoison(),
             120.0,
             "unrelated effects leave fall_from alone"
         );
@@ -2257,18 +2238,16 @@ let (client, _receiver) = crate::effect_tests::client_pair();
                 // Mutates shared entity registries; the guard keeps concurrent tests out.
         let _guard = crate::world_guard();
 let (client, _receiver) = crate::effect_tests::client_pair();
-        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+        *client.pos.lock_unpoison() =
             (48_000.5, 210.0, 48_000.5, 0.0, 0.0, false);
         let before: HashSet<i32> = mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .map(|m| m.eid)
             .collect();
         spawn_infested_silverfish(&client, 2);
         let spawned: Vec<i32> = mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .filter(|m| m.etype == SILVERFISH_ETYPE && !before.contains(&m.eid))
             .map(|m| m.eid)
@@ -2279,8 +2258,7 @@ let (client, _receiver) = crate::effect_tests::client_pair();
         }
         spawn_infested_silverfish(&client, 0);
         let after: HashSet<i32> = mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .map(|m| m.eid)
             .collect();
@@ -2299,9 +2277,9 @@ let mob = new_live_mob(
             Some(SlimeSize::Medium),
         );
         let eid = mob.eid;
-        mobs().lock().unwrap_or_else(|e| e.into_inner()).push(mob.clone());
+        mobs().lock_unpoison().push(mob.clone());
         wind_charged_death_burst(DimId::Overworld, [49_000.5, 200.5, 49_000.5], 3.5);
-        let (mx, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let (mx, ..) = *mob.pos.lock_unpoison();
         assert!(mx > 49_001.5, "the burst pushes the mob away, got {mx}");
         remove_live_mob(eid);
     }
@@ -2349,68 +2327,66 @@ let mob = new_live_mob(
 // A dedicated entity id: the Absorption start edge is recorded per
         // client, so this test must not share one with another test.
         let (client, _receiver) = crate::effect_tests::client_pair_with_eid(5105);
-        lk(equip_attrs()).remove(&client.name);
+        equip_attrs().lock_unpoison().remove(&client.name);
         set_effect_max_health_bonus(&client.name, 0.0);
-        *client.absorb.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
+        *client.absorb.lock_unpoison() = 0.0;
         let base = max_hp_of(&client.name);
 
         // Health Boost II is +8.0 max health (4.0 per level).
         client
             .effs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(Eff { id: 20, amp: 1, left: 600 });
         tick_effects(&client);
         assert_eq!(max_hp_of(&client.name), base + 8.0);
 
         // Health above the new maximum clamps when the bonus shrinks.
-        *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = base + 10.0;
-        *client.effs.lock().unwrap_or_else(|e| e.into_inner()) =
+        *client.hp.lock_unpoison() = base + 10.0;
+        *client.effs.lock_unpoison() =
             vec![Eff { id: 20, amp: 0, left: 600 }];
         tick_effects(&client);
         assert_eq!(max_hp_of(&client.name), base + 4.0);
         assert_eq!(
-            *client.hp.lock().unwrap_or_else(|e| e.into_inner()),
+            *client.hp.lock_unpoison(),
             base + 4.0
         );
 
         // Full expiry drops the bonus and clamps back to the base maximum.
-        *client.effs.lock().unwrap_or_else(|e| e.into_inner()) = vec![];
+        *client.effs.lock_unpoison() = vec![];
         tick_effects(&client);
         assert_eq!(max_hp_of(&client.name), base);
-        assert_eq!(*client.hp.lock().unwrap_or_else(|e| e.into_inner()), base);
+        assert_eq!(*client.hp.lock_unpoison(), base);
 
         // Absorption I hands out 4.0 once, when the instance starts. A tick
         // never refills the pool: a partial pool keeps its value and a fully
         // spent one tears the effect down instead of pouring it back.
-        *client.effs.lock().unwrap_or_else(|e| e.into_inner()) =
+        *client.effs.lock_unpoison() =
             vec![Eff { id: 21, amp: 0, left: 600 }];
         tick_effects(&client);
-        assert_eq!(*client.absorb.lock().unwrap_or_else(|e| e.into_inner()), 4.0);
-        *client.absorb.lock().unwrap_or_else(|e| e.into_inner()) = 2.0;
+        assert_eq!(*client.absorb.lock_unpoison(), 4.0);
+        *client.absorb.lock_unpoison() = 2.0;
         tick_effects(&client);
-        assert_eq!(*client.absorb.lock().unwrap_or_else(|e| e.into_inner()), 2.0);
-        *client.absorb.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
+        assert_eq!(*client.absorb.lock_unpoison(), 2.0);
+        *client.absorb.lock_unpoison() = 0.0;
         tick_effects(&client);
-        assert_eq!(*client.absorb.lock().unwrap_or_else(|e| e.into_inner()), 0.0);
+        assert_eq!(*client.absorb.lock_unpoison(), 0.0);
         assert!(
             client
                 .effs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .is_empty(),
             "a spent pool ends the absorption effect"
         );
 
         // Amplifier I doubles the pool, and natural expiry clears it.
-        *client.effs.lock().unwrap_or_else(|e| e.into_inner()) =
+        *client.effs.lock_unpoison() =
             vec![Eff { id: 21, amp: 1, left: 2 }];
-        *client.absorb.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
+        *client.absorb.lock_unpoison() = 0.0;
         tick_effects(&client);
-        assert_eq!(*client.absorb.lock().unwrap_or_else(|e| e.into_inner()), 8.0);
+        assert_eq!(*client.absorb.lock_unpoison(), 8.0);
         tick_effects(&client);
-        assert!(client.effs.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
-        assert_eq!(*client.absorb.lock().unwrap_or_else(|e| e.into_inner()), 0.0);
+        assert!(client.effs.lock_unpoison().is_empty());
+        assert_eq!(*client.absorb.lock_unpoison(), 0.0);
         set_effect_max_health_bonus(&client.name, 0.0);
     }
 
@@ -2605,8 +2581,7 @@ let mob = new_live_mob(
         let condition = crate::json::jparse(br#"{"effects":{"minecraft:speed":{}}}"#)
             .expect("an effects_changed condition parses");
         crate::advancements()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(
                 id.to_string(),
                 crate::Advancement {
@@ -2616,8 +2591,7 @@ let mob = new_live_mob(
             );
         {
             let mut extras = crate::advancement_extras()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             let mut predicates = HashMap::new();
             predicates.insert("effect".to_string(), condition);
             extras.insert(
@@ -2632,23 +2606,20 @@ let mob = new_live_mob(
         }
         let marked = || {
             crate::adv_prog()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&pname)
                 .and_then(|rows| rows.get(id))
                 .is_some_and(|criteria| criteria.contains("effect"))
         };
         let clear = || {
             if let Some(rows) = crate::adv_prog()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get_mut(&pname)
             {
                 rows.remove(id);
             }
             if let Some(done) = crate::adv_done()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get_mut(&pname)
             {
                 done.remove(id);
@@ -2656,18 +2627,15 @@ let mob = new_live_mob(
         };
         clear();
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(me.clone());
         adv_effect_edges()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&me.eid);
         // The first grant of Speed is a change: the event fires and the
         // criterion that names Speed records.
         me.effs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(Eff {
                 id: effect_internal_id(speed).expect("speed resolves"),
                 amp: 0,
@@ -2682,8 +2650,7 @@ let mob = new_live_mob(
         // The location trigger rides the 20-tick cadence, not every tick.
         {
             let mut edges = adv_effect_edges()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             let edge = edges
                 .get_mut(&me.eid)
                 .expect("the tick registered an edge");
@@ -2692,8 +2659,7 @@ let mob = new_live_mob(
         note_adv_effect_events(&me);
         {
             let edges = adv_effect_edges()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             assert_eq!(
                 edges
                     .get(&me.eid)
@@ -2704,20 +2670,16 @@ let mob = new_live_mob(
         }
         clear();
         crate::advancements()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(id);
         crate::advancement_extras()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(id);
         adv_effect_edges()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&me.eid);
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|client| client.eid != 4317);
     }
 }

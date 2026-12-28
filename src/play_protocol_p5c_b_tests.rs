@@ -17,14 +17,14 @@
         _rules.set("playersNetherPortalDefaultDelay", 5);
         assert!(!tick_portal(&me, 2));
         assert_eq!(
-            *me.dim.lock().unwrap_or_else(|e| e.into_inner()),
+            *me.dim.lock_unpoison(),
             DimId::Overworld
         );
         // Polling again inside the same server tick must not advance the wait;
         // only an authoritative game-tick edge may do so.
         assert!(!tick_portal(&me, 2));
         assert_eq!(
-            *me.dim.lock().unwrap_or_else(|e| e.into_inner()),
+            *me.dim.lock_unpoison(),
             DimId::Overworld
         );
         for _ in 0..3 {
@@ -37,29 +37,29 @@
             "the fifth game tick completes the configured delay"
         );
         assert_eq!(
-            *me.dim.lock().unwrap_or_else(|e| e.into_inner()),
+            *me.dim.lock_unpoison(),
             DimId::Nether
         );
 
         // A zero delay enters on the same call.
-        *me.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Overworld;
-        *me.in_portal.lock().unwrap_or_else(|e| e.into_inner()) = false;
-        *me.pos.lock().unwrap_or_else(|e| e.into_inner()) = (0.5, 65.0, 0.5, 0.0, 0.0, true);
+        *me.dim.lock_unpoison() = DimId::Overworld;
+        *me.in_portal.lock_unpoison() = false;
+        *me.pos.lock_unpoison() = (0.5, 65.0, 0.5, 0.0, 0.0, true);
         _rules.set("playersNetherPortalDefaultDelay", 0);
         assert!(tick_portal(&me, 2));
-        assert_eq!(*me.dim.lock().unwrap_or_else(|e| e.into_inner()), DimId::Nether);
+        assert_eq!(*me.dim.lock_unpoison(), DimId::Nether);
 
         // The creative rule is a separate key: a creative player still waits
         // when only the default delay is zero.
-        *me.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Overworld;
-        *me.in_portal.lock().unwrap_or_else(|e| e.into_inner()) = false;
-        *me.pos.lock().unwrap_or_else(|e| e.into_inner()) = (0.5, 65.0, 0.5, 0.0, 0.0, true);
-        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 1;
+        *me.dim.lock_unpoison() = DimId::Overworld;
+        *me.in_portal.lock_unpoison() = false;
+        *me.pos.lock_unpoison() = (0.5, 65.0, 0.5, 0.0, 0.0, true);
+        *me.gm.lock_unpoison() = 1;
         _rules.set("playersNetherPortalCreativeDelay", 5);
         assert!(!tick_portal(&me, 2));
-        assert_eq!(*me.dim.lock().unwrap_or_else(|e| e.into_inner()), DimId::Overworld);
-        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
-        *me.in_portal.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        assert_eq!(*me.dim.lock_unpoison(), DimId::Overworld);
+        *me.gm.lock_unpoison() = 0;
+        *me.in_portal.lock_unpoison() = false;
     }
 
     /// `ServerPlayer.getPortalTransitionTime` keys the delay on
@@ -114,7 +114,7 @@
         ]);
         let reg = crate::block_registry::breg().unwrap();
         let (me, _peer) = loopback_client("w1endportal", 0x7403);
-        *me.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::End;
+        *me.dim.lock_unpoison() = DimId::End;
         _rules.set("playersNetherPortalDefaultDelay", 0);
         // An operator-placed nether_portal in the End has no destination: the
         // trip must be a no-op, not the old `.expect` panic per tick.
@@ -123,7 +123,7 @@
         tick_portal(&me, 2);
         set_block_dim(DimId::End, 0, 65, 0, prev);
         assert_eq!(
-            *me.dim.lock().unwrap_or_else(|e| e.into_inner()),
+            *me.dim.lock_unpoison(),
             DimId::End,
             "a Nether portal in the End must not switch dimensions"
         );
@@ -220,20 +220,20 @@
         // drop-decay gate and a panic can never leak the override.
         let _tile_drops = play_vanilla_test_support::AtomicRuleGuard::store(&GR_DO_TILE_DROPS, 1);
         let (me, _peer) = loopback_client("w1boom", 0x7402);
-        clients().lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
+        clients().lock_unpoison().push(me.clone());
         let _clean = LiveCleanup {
             eid: me.eid,
             difficulty: DIFFICULTY.load(Ordering::Relaxed),
         };
         let mut cells = Cells::new();
         cells.set(4, 64, 0, reg.state_of("minecraft:chest", None));
-        unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).insert_container_items(
+        unified_block_entities().lock_unpoison().insert_container_items(
             ow_block((4, 64, 0)),
             HashMap::from([(0i16, (1i64, 3u8, Vec::new()))]),
         );
         _rules.set("tntExplosionDropDecay", 0);
         let rolls0 = W1_EXPLOSION_DROP_ROLLS.load(Ordering::Relaxed);
-        primed().lock().unwrap_or_else(|e| e.into_inner()).push(Primed {
+        primed().lock_unpoison().push(Primed {
             eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
             x: 4.5,
             y: 65.0,
@@ -251,13 +251,12 @@
         );
         assert!(
             drops()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .iter()
                 .any(|d| d.item == 1 && d.cnt == 3),
             "decay-off chest spill must drop its stack"
         );
-        unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).remove(ow_block((4, 64, 0)));
+        unified_block_entities().lock_unpoison().remove(ow_block((4, 64, 0)));
     }
 
     #[test]
@@ -266,7 +265,7 @@
         let _guard = world_guard();
         let reg = crate::block_registry::breg().unwrap();
         let (me, _peer) = loopback_client("w1rs", 0x7501);
-        clients().lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
+        clients().lock_unpoison().push(me.clone());
         let _clean = LiveCleanup {
             eid: me.eid,
             difficulty: DIFFICULTY.load(Ordering::Relaxed),
@@ -299,7 +298,7 @@
         // A live arrow sticking into a `target` block runs
         // `rs_target_projectile_hit` and powers the block.
         cells.set(4, 64, 4, reg.state_of("minecraft:target", None));
-        arrows().lock().unwrap_or_else(|e| e.into_inner()).push(Arrow {
+        arrows().lock_unpoison().push(Arrow {
             eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
             owner: -1,
             x: 4.5,
@@ -414,8 +413,8 @@
             let _guard = world_guard();
             let reg = crate::block_registry::breg().unwrap();
             let (me, _peer) = loopback_client("vanillaend1", 0x7a01);
-            *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
-            me.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(36, (1006, 1, Vec::new()));
+            *me.gm.lock_unpoison() = 0;
+            me.inv.lock_unpoison().insert(36, (1006, 1, Vec::new()));
             let mut cells = DimCells::new();
 
             // A complete 12th-eye ring: every edge frame eyed but one.
@@ -446,7 +445,7 @@
                 "the clicked frame gained its eye"
             );
             assert!(
-                !me.inv.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&36),
+                !me.inv.lock_unpoison().contains_key(&36),
                 "survival consumes the placed eye"
             );
 
@@ -461,7 +460,7 @@
                 &[(1, 0), (2, 0)],
                 false,
             );
-            me.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(36, (1006, 1, Vec::new()));
+            me.inv.lock_unpoison().insert(36, (1006, 1, Vec::new()));
             assert!(try_insert_ender_eye(
                 &me,
                 DimId::Overworld,
@@ -486,7 +485,7 @@
             // frame still cannot light it.
             let mut cells = DimCells::new();
             end_portal_ring(&mut cells, DimId::Overworld, 300, 60, 300, &[(1, 0)], true);
-            me.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(36, (1006, 1, Vec::new()));
+            me.inv.lock_unpoison().insert(36, (1006, 1, Vec::new()));
             assert!(try_insert_ender_eye(
                 &me,
                 DimId::Overworld,
@@ -516,17 +515,17 @@
             crate::test_support::require_vanilla_data();
             let _guard = world_guard();
             let (me, _peer) = loopback_client("vanillaend2", 0x7a02);
-            *me.pos.lock().unwrap_or_else(|e| e.into_inner()) = (10.5, 70.0, 20.5, 0.0, 0.0, true);
+            *me.pos.lock_unpoison() = (10.5, 70.0, 20.5, 0.0, 0.0, true);
             let eid = spawn_eye_of_ender(&me, 1000.0, -1000.0);
             let (x0, z0, ttl0) = {
-                let ey = eyes().lock().unwrap_or_else(|e| e.into_inner());
+                let ey = eyes().lock_unpoison();
                 let e = ey.iter().find(|e| e.eid == eid).unwrap();
                 (e.x, e.z, e.ttl)
             };
             assert_eq!(ttl0, server_ticks(EYE_TTL_GT) as i32);
             tick_eyes_of_ender();
             let (x1, z1, y1) = {
-                let ey = eyes().lock().unwrap_or_else(|e| e.into_inner());
+                let ey = eyes().lock_unpoison();
                 let e = ey.iter().find(|e| e.eid == eid).unwrap();
                 (e.x, e.z, e.y)
             };
@@ -536,10 +535,10 @@
                 "the eye must drift toward its stronghold target"
             );
             assert!(y1 > 71.5, "the eye shimmies upward while it flies");
-            eyes().lock().unwrap_or_else(|e| e.into_inner()).retain(|e| e.eid != eid);
+            eyes().lock_unpoison().retain(|e| e.eid != eid);
 
             // Expiry: a multiple-of-5 roll shatters; anything else drops the eye.
-            let drops0 = drops().lock().unwrap_or_else(|e| e.into_inner()).len();
+            let drops0 = drops().lock_unpoison().len();
             eye_of_ender_expire(
                 EnderEye {
                     eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
@@ -554,7 +553,7 @@
                 10,
             );
             assert_eq!(
-                drops().lock().unwrap_or_else(|e| e.into_inner()).len(),
+                drops().lock_unpoison().len(),
                 drops0,
                 "a 20% roll shatters — no item"
             );
@@ -571,7 +570,7 @@
                 },
                 3,
             );
-            let dl = drops().lock().unwrap_or_else(|e| e.into_inner());
+            let dl = drops().lock_unpoison();
             let last = dl.iter().last().unwrap();
             assert_eq!(dl.len(), drops0 + 1, "an 80% roll drops the eye");
             assert_eq!(last.item, 1006, "the drop is an ender_eye");
@@ -584,7 +583,7 @@
                 (last.x, last.y, last.z)
             );
             drop(dl);
-            drops().lock().unwrap_or_else(|e| e.into_inner()).pop();
+            drops().lock_unpoison().pop();
         }
 
         /// `try_use_ender_eye` only claims the swing when an `ender_eye` is
@@ -596,19 +595,19 @@
             let _guard = world_guard();
             let (me, _peer) = loopback_client("vanillaend3", 0x7a03);
             assert!(!try_use_ender_eye(&me, 0, 9), "empty hand is not an eye use");
-            me.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(36, (993, 3, Vec::new()));
+            me.inv.lock_unpoison().insert(36, (993, 3, Vec::new()));
             assert!(!try_use_ender_eye(&me, 0, 9), "a pearl stack is not an eye use");
-            me.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(36, (1006, 3, Vec::new()));
-            *me.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Nether;
-            let eyes0 = eyes().lock().unwrap_or_else(|e| e.into_inner()).len();
+            me.inv.lock_unpoison().insert(36, (1006, 3, Vec::new()));
+            *me.dim.lock_unpoison() = DimId::Nether;
+            let eyes0 = eyes().lock_unpoison().len();
             assert!(try_use_ender_eye(&me, 0, 9), "the eye use is still handled");
-            assert_eq!(eyes().lock().unwrap_or_else(|e| e.into_inner()).len(), eyes0, "no eye spawns in the Nether");
+            assert_eq!(eyes().lock_unpoison().len(), eyes0, "no eye spawns in the Nether");
             assert_eq!(
-                me.inv.lock().unwrap_or_else(|e| e.into_inner()).get(&36).map(|s| s.1),
+                me.inv.lock_unpoison().get(&36).map(|s| s.1),
                 Some(3),
                 "a dim-gated use keeps its item"
             );
-            *me.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Overworld;
+            *me.dim.lock_unpoison() = DimId::Overworld;
         }
 
         /// A main-island gateway exit lands ~1024 blocks out along the same ray;
@@ -619,8 +618,8 @@
             crate::test_support::require_vanilla_data();
             let _guard = world_guard();
             let (me, _peer) = loopback_client("vanillaend4", 0x7a04);
-            *me.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::End;
-            *me.fall_from.lock().unwrap_or_else(|e| e.into_inner()) = 200.0;
+            *me.dim.lock_unpoison() = DimId::End;
+            *me.fall_from.lock_unpoison() = 200.0;
             let mut cells = DimCells::new();
             cells.set(DimId::End, 100, 60, 50, 12514);
             let (ex, ey, ez) = end_gateway_exit_pos((100, 60, 50));
@@ -647,13 +646,13 @@
             );
             assert_eq!(ey, 66.0, "the arrival stands on the pad");
             // The warp moves the player there with a clean fall meter.
-            let before = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
-            *me.pos.lock().unwrap_or_else(|e| e.into_inner()) = (100.5, 61.0, 50.5, before.3, before.4, before.5);
+            let before = *me.pos.lock_unpoison();
+            *me.pos.lock_unpoison() = (100.5, 61.0, 50.5, before.3, before.4, before.5);
             end_gateway_warp(&me, (100, 60, 50));
-            let p = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let p = *me.pos.lock_unpoison();
             assert!((p.0 - ex).abs() < 1.0 && (p.2 - ez).abs() < 1.0);
             assert_eq!(
-                *me.fall_from.lock().unwrap_or_else(|e| e.into_inner()),
+                *me.fall_from.lock_unpoison(),
                 p.1,
                 "fall_from resets at the exit: zero fall damage"
             );
@@ -683,14 +682,14 @@
             crate::test_support::require_vanilla_data();
             let _guard = world_guard();
             let (me, _peer) = loopback_client("vanillaend5", 0x7a05);
-            *me.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::End;
+            *me.dim.lock_unpoison() = DimId::End;
             let mut cells = DimCells::new();
             cells.set(DimId::End, 50, 60, 30, 12514);
-            *me.pos.lock().unwrap_or_else(|e| e.into_inner()) = (50.5, 60.0, 30.5, 0.0, 0.0, true);
+            *me.pos.lock_unpoison() = (50.5, 60.0, 30.5, 0.0, 0.0, true);
             let now = 10_000u64;
             gateway_warps().remove(&me.eid);
             assert!(end_gateway_entry_check(&me, now), "standing inside warps");
-            let p = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let p = *me.pos.lock_unpoison();
             let r = (p.0 * p.0 + p.2 * p.2).sqrt();
             assert!(r > 512.0, "the warp reached an outer island (r={r})");
             // Inside the cooldown the entry check refuses a second warp even
@@ -713,7 +712,7 @@
             crate::test_support::require_vanilla_data();
             let _guard = world_guard();
             let (me, _peer) = loopback_client("vanillaend6", 0x7a06);
-            *me.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::End;
+            *me.dim.lock_unpoison() = DimId::End;
             let mut cells = DimCells::new();
             cells.set(DimId::End, 40, 60, 40, 12514);
             let boat_eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
@@ -733,30 +732,30 @@
                 air: Mutex::new(server_ticks(AIR_SUPPLY_GT) as i32),
                 vel: Mutex::new([0.0; 3]),
             });
-            mobs().lock().unwrap_or_else(|e| e.into_inner()).push(boat.clone());
+            mobs().lock_unpoison().push(boat.clone());
             {
-                let mut live = mounts().lock().unwrap_or_else(|e| e.into_inner());
+                let mut live = mounts().lock_unpoison();
                 live.registry.register_vehicle(boat_eid, VehicleKind::Boat, [40.5, 60.0, 40.5]);
                 live.registry
                     .register_rider(me.eid, [40.5, 60.7, 40.5]);
                 live.registry.mount(boat_eid, me.eid).unwrap();
             }
-            *me.pos.lock().unwrap_or_else(|e| e.into_inner()) = (40.5, 60.7, 40.5, 0.0, 0.0, true);
+            *me.pos.lock_unpoison() = (40.5, 60.7, 40.5, 0.0, 0.0, true);
             let now = 20_000u64;
             gateway_warps().remove(&boat_eid);
             gateway_warps().remove(&me.eid);
             assert!(end_gateway_entry_check(&me, now), "the ridden boat warps");
-            let bp = *boat.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let bp = *boat.pos.lock_unpoison();
             let br = (bp.0 * bp.0 + bp.2 * bp.2).sqrt();
             assert!(br > 512.0, "the boat lands on an outer island (r={br})");
-            let pp = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let pp = *me.pos.lock_unpoison();
             assert!(
                 (pp.0 - bp.0).abs() < 2.0 && (pp.2 - bp.2).abs() < 2.0,
                 "the rider lands re-seated on the boat"
             );
             // Clean up the mount so other tests see an empty graph.
             live_mount_forget(me.eid);
-            mobs().lock().unwrap_or_else(|e| e.into_inner()).retain(|m| m.eid != boat_eid);
+            mobs().lock_unpoison().retain(|m| m.eid != boat_eid);
             gateway_warps().remove(&boat_eid);
         }
 
@@ -767,25 +766,25 @@
             crate::test_support::require_vanilla_data();
             let _guard = world_guard();
             GR_MOB_SPAWNING.store(1, Ordering::Relaxed);
-            let mobs0 = mobs().lock().unwrap_or_else(|e| e.into_inner()).len();
+            let mobs0 = mobs().lock_unpoison().len();
             assert!(
                 pearl_landed_endermite(DimId::Overworld, 5.5, 65.0, 5.5, 40),
                 "a multiple-of-20 roll spawns the endermite"
             );
-            let last = mobs().lock().unwrap_or_else(|e| e.into_inner()).last().unwrap().clone();
+            let last = mobs().lock_unpoison().last().unwrap().clone();
             assert_eq!(last.etype, 34, "the spawn is an endermite");
             assert_eq!(
-                *last.pos.lock().unwrap_or_else(|e| e.into_inner()),
+                *last.pos.lock_unpoison(),
                 (5.5, 65.0, 5.5, 0.0, 0.0),
                 "the endermite lands at the player's pre-teleport position"
             );
             assert_eq!(last.dim, DimId::Overworld);
-            mobs().lock().unwrap_or_else(|e| e.into_inner()).retain(|m| m.eid != last.eid);
+            mobs().lock_unpoison().retain(|m| m.eid != last.eid);
             assert!(
                 !pearl_landed_endermite(DimId::Overworld, 5.5, 65.0, 5.5, 7),
                 "a non-multiple-of-20 roll spawns nothing"
             );
-            assert_eq!(mobs().lock().unwrap_or_else(|e| e.into_inner()).len(), mobs0);
+            assert_eq!(mobs().lock_unpoison().len(), mobs0);
             GR_MOB_SPAWNING.store(0, Ordering::Relaxed);
             assert!(
                 !pearl_landed_endermite(DimId::Overworld, 5.5, 65.0, 5.5, 60),
@@ -852,10 +851,10 @@
             ]);
             _rules.set("playersNetherPortalDefaultDelay", 80);
             let (me, _peer) = loopback_client("vanillaendportin", 0x7a10);
-            *me.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Nether;
-            *me.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+            *me.dim.lock_unpoison() = DimId::Nether;
+            *me.pos.lock_unpoison() =
                 (0.5, 65.0, 0.5, 0.0, 0.0, true);
-            *me.lastp.lock().unwrap_or_else(|e| e.into_inner()) = (0.5, 65.0, 0.5);
+            *me.lastp.lock_unpoison() = (0.5, 65.0, 0.5);
             let mut cells = DimCells::new();
             cells.set(DimId::Nether, 0, 65, 0, end_portal_state());
             // Register the platform region for restore: materialise_end_spawn
@@ -869,15 +868,15 @@
                 }
             }
             assert!(tick_portal(&me, 2), "a live end portal in the Nether warps");
-            assert_eq!(*me.dim.lock().unwrap_or_else(|e| e.into_inner()), DimId::End);
-            let p = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(*me.dim.lock_unpoison(), DimId::End);
+            let p = *me.pos.lock_unpoison();
             assert_eq!(
                 (p.0, p.1, p.2),
                 (100.5, 49.0, 0.5),
                 "platform arrival, got {p:?}"
             );
             assert_eq!(
-                *me.fall_from.lock().unwrap_or_else(|e| e.into_inner()),
+                *me.fall_from.lock_unpoison(),
                 49.0,
                 "fall_from re-bases at the platform"
             );
@@ -901,29 +900,29 @@
             ]);
             _rules.set("playersNetherPortalDefaultDelay", 0);
             let (me, mut peer) = loopback_client("vanillaendportout", 0x7a11);
-            *me.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::End;
-            *me.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+            *me.dim.lock_unpoison() = DimId::End;
+            *me.pos.lock_unpoison() =
                 (5.5, 61.0, 5.5, 0.0, 0.0, true);
-            *me.lastp.lock().unwrap_or_else(|e| e.into_inner()) = (5.5, 61.0, 5.5);
-            *me.spawn_dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Overworld;
-            *me.spawn_pt.lock().unwrap_or_else(|e| e.into_inner()) =
+            *me.lastp.lock_unpoison() = (5.5, 61.0, 5.5);
+            *me.spawn_dim.lock_unpoison() = DimId::Overworld;
+            *me.spawn_pt.lock_unpoison() =
                 Some((10.5, 66.0, -20.5, 0.0));
-            *me.fall_from.lock().unwrap_or_else(|e| e.into_inner()) = 300.0;
+            *me.fall_from.lock_unpoison() = 300.0;
             let mut cells = DimCells::new();
             cells.set(DimId::End, 5, 61, 5, end_portal_state());
             assert!(tick_portal(&me, 2), "the exit portal warps");
             assert_eq!(
-                *me.dim.lock().unwrap_or_else(|e| e.into_inner()),
+                *me.dim.lock_unpoison(),
                 DimId::Overworld
             );
-            let p = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let p = *me.pos.lock_unpoison();
             assert_eq!(
                 (p.0, p.1, p.2),
                 (10.5, 66.0, -20.5),
                 "respawn arrival, got {p:?}"
             );
             assert_eq!(
-                *me.fall_from.lock().unwrap_or_else(|e| e.into_inner()),
+                *me.fall_from.lock_unpoison(),
                 66.0,
                 "fall_from re-bases at the respawn y"
             );
@@ -934,11 +933,11 @@
             );
 
             // A second exit carries param 0.0 — no credits again.
-            *me.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::End;
-            *me.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+            *me.dim.lock_unpoison() = DimId::End;
+            *me.pos.lock_unpoison() =
                 (5.5, 61.0, 5.5, 0.0, 0.0, true);
-            *me.lastp.lock().unwrap_or_else(|e| e.into_inner()) = (5.5, 61.0, 5.5);
-            *me.in_portal.lock().unwrap_or_else(|e| e.into_inner()) = false;
+            *me.lastp.lock_unpoison() = (5.5, 61.0, 5.5);
+            *me.in_portal.lock_unpoison() = false;
             assert!(tick_portal(&me, 2), "the second exit warps");
             assert_eq!(
                 win_game_events(&mut peer),
@@ -991,13 +990,12 @@
             let (me, mut peer) = loopback_client("vanillachorus1", 0x7a12);
             let fruit = name_to_item("chorus_fruit").unwrap();
             me.inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .insert(36, (fruit, 1, Vec::new()));
-            *me.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::End;
-            *me.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+            *me.dim.lock_unpoison() = DimId::End;
+            *me.pos.lock_unpoison() =
                 (100.5, 62.0, 0.5, 0.0, 0.0, true);
-            *me.fall_from.lock().unwrap_or_else(|e| e.into_inner()) = 140.0;
+            *me.fall_from.lock_unpoison() = 140.0;
             // A 17x17 end_stone island at y=60 under the player: every +-8
             // roll lands on it with feet at y=61.
             let mut cells = DimCells::new();
@@ -1013,15 +1011,15 @@
             chorus_cd()
                 .remove(&me.eid);
             air_use_item(&me, 0, 0, None, true);
-            let p = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let p = *me.pos.lock_unpoison();
             assert_eq!(p.1, 61.0, "the roll stands on the island, got {p:?}");
             assert!(
                 (p.0 - 100.5).abs() <= 8.5 && (p.2 - 0.5).abs() <= 8.5,
                 "the hop stays inside +-8 blocks, got {p:?}"
             );
-            assert_eq!(*me.dim.lock().unwrap_or_else(|e| e.into_inner()), DimId::End);
+            assert_eq!(*me.dim.lock_unpoison(), DimId::End);
             assert_eq!(
-                *me.fall_from.lock().unwrap_or_else(|e| e.into_inner()),
+                *me.fall_from.lock_unpoison(),
                 61.0,
                 "fall_from re-bases at the landing"
             );
@@ -1036,12 +1034,11 @@
             assert!(cooldown, "the 20-tick cooldown packet rides the wire");
             // Inside the cooldown a second fruit does nothing.
             me.inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .insert(36, (fruit, 1, Vec::new()));
-            let before = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let before = *me.pos.lock_unpoison();
             air_use_item(&me, 0, 0, None, true);
-            let after = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let after = *me.pos.lock_unpoison();
             assert_eq!(
                 (before.0, before.1, before.2),
                 (after.0, after.1, after.2),
@@ -1049,8 +1046,7 @@
             );
             assert_eq!(
                 me.inv
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .get(&36)
                     .map(|s| s.1),
                 Some(1),
@@ -1412,11 +1408,10 @@
             let _guard = world_guard();
             let (me, mut peer) = loopback_client("b31bnobed", 0x7b03);
             saved_players()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .remove(&me.uuid);
-            *me.spawn_pt.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            *me.hp.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
+            *me.spawn_pt.lock_unpoison() = None;
+            *me.hp.lock_unpoison() = 0.0;
             // An unforced target on a solid block: no bed, no anchor, no fallback.
             let stone = SpawnTarget {
                 kind: SpawnTargetKind::Legacy,
@@ -1425,12 +1420,11 @@
                 angle: 0.0,
                 forced: false,
             };
-            let inventory = me.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let inventory = me.inv.lock_unpoison().clone();
             let mut snapshot = PlayerSave::capture(&me, client_dim_pos(&me), &inventory);
             snapshot.respawn = Some(stone);
             saved_players()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .insert(me.uuid, snapshot);
             let now = Instant::now();
             let mut cx = PlayPacketContext {
@@ -1458,22 +1452,20 @@
                 "GameEvent 0 NO_RESPAWN_BLOCK_AVAILABLE, got {packets:?}"
             );
             assert_eq!(
-                *me.spawn_pt.lock().unwrap_or_else(|e| e.into_inner()),
+                *me.spawn_pt.lock_unpoison(),
                 None,
                 "the respawned player carries no spawn point"
             );
             assert_eq!(
                 saved_players()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .get(&me.uuid)
                     .and_then(|save| save.respawn),
                 None,
                 "the stored target is cleared, like copyRespawnPosition's skip"
             );
             saved_players()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .remove(&me.uuid);
         }
 
@@ -1518,7 +1510,7 @@
                     "3",
                 ),
             );
-            let inventory = me.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let inventory = me.inv.lock_unpoison().clone();
             let mut snapshot = PlayerSave::capture(&me, client_dim_pos(&me), &inventory);
             snapshot.respawn = Some(SpawnTarget {
                 kind: SpawnTargetKind::Anchor,
@@ -1528,15 +1520,14 @@
                 forced: false,
             });
             saved_players()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .insert(me.uuid, snapshot);
-            *me.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::End;
-            *me.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+            *me.dim.lock_unpoison() = DimId::End;
+            *me.pos.lock_unpoison() =
                 (5.5, 61.0, 5.5, 0.0, 0.0, true);
-            *me.lastp.lock().unwrap_or_else(|e| e.into_inner()) = (5.5, 61.0, 5.5);
-            *me.spawn_dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Nether;
-            *me.spawn_pt.lock().unwrap_or_else(|e| e.into_inner()) =
+            *me.lastp.lock_unpoison() = (5.5, 61.0, 5.5);
+            *me.spawn_dim.lock_unpoison() = DimId::Nether;
+            *me.spawn_pt.lock_unpoison() =
                 Some((f64::from(x) + 0.5, f64::from(y), f64::from(z) - 0.5, 0.0));
             cells.set(DimId::End, 5, 61, 5, end_portal_state());
             assert!(tick_portal(&me, 2), "the exit portal warps");
@@ -1559,8 +1550,7 @@
                 "the keepAllPlayerData respawn spends no anchor charge"
             );
             saved_players()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .remove(&me.uuid);
         }
     }
@@ -1584,8 +1574,7 @@
         impl MineCutPolicy {
             fn set(mine: &str, cut: &str) -> Self {
                 let mut policy = live_server_policy()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                    .lock_unpoison();
                 let prev = (policy.mine_all.clone(), policy.cut_all.clone());
                 policy.set("mine_all", mine).unwrap();
                 policy.set("cut_all", cut).unwrap();
@@ -1595,8 +1584,7 @@
         impl std::ops::Drop for MineCutPolicy {
             fn drop(&mut self) {
                 let mut policy = live_server_policy()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                    .lock_unpoison();
                 policy.set("mine_all", &self.0 .0).unwrap();
                 policy.set("cut_all", &self.0 .1).unwrap();
             }
@@ -1612,11 +1600,10 @@
             comps: Vec<(i64, Vec<u8>)>,
         ) -> (Arc<Client>, std::net::TcpStream) {
             let (me, peer) = loopback_client(name, eid);
-            *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
-            let held_slot = *me.held.lock().unwrap_or_else(|e| e.into_inner());
+            *me.gm.lock_unpoison() = 0;
+            let held_slot = *me.held.lock_unpoison();
             me.inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .insert(held_player_menu_slot(held_slot), (item, 1, comps));
             (me, peer)
         }
@@ -1634,8 +1621,7 @@
             fn claim(dim: DimId, x: i32, z: i32) -> Self {
                 let key = claim_chunk_key(dim, x, z);
                 live_claims()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .insert(
                         key,
                         LiveClaimRecord {
@@ -1650,8 +1636,7 @@
         impl std::ops::Drop for ForeignClaim {
             fn drop(&mut self) {
                 live_claims()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .remove(&self.0);
             }
         }
@@ -1725,7 +1710,7 @@
             }
             // Diamond axe (841) — axe family is the CutAll tool family.
             let (me, _peer) = minecut_client("minecut_sneak", 0x7b03, 841, Vec::new());
-            *me.sneaking.lock().unwrap_or_else(|e| e.into_inner()) = false;
+            *me.sneaking.lock_unpoison() = false;
             finish_block_break(&me, DimId::Overworld, 5200, 70, 5000, log);
             assert_eq!(block_at(5200, 70, 5000), air, "origin broke");
             assert_eq!(
@@ -1734,7 +1719,7 @@
                 "standing player gets vanilla single-block break"
             );
             // Replenish the origin and re-break while sneaking.
-            *me.sneaking.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            *me.sneaking.lock_unpoison() = true;
             finish_block_break(&me, DimId::Overworld, 5200, 71, 5000, log);
             assert_eq!(block_at(5200, 71, 5000), air, "sneak origin broke");
             assert_eq!(
@@ -1784,7 +1769,7 @@
     fn fall_death_broadcast_relays_vanilla_message() {
         let _guard = world_guard();
         let (me, mut peer) = loopback_client("fallvictim", 0x7c01);
-        clients().lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
+        clients().lock_unpoison().push(me.clone());
         let _clean = LiveCleanup {
             eid: me.eid,
             difficulty: DIFFICULTY.load(Ordering::Relaxed),
@@ -1828,28 +1813,25 @@
             comps: Vec<(i64, Vec<u8>)>,
         ) -> (Arc<Client>, std::net::TcpStream) {
             let (me, peer) = loopback_client(name, eid);
-            *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = gm;
-            let held_slot = *me.held.lock().unwrap_or_else(|e| e.into_inner());
+            *me.gm.lock_unpoison() = gm;
+            let held_slot = *me.held.lock_unpoison();
             me.inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .insert(held_player_menu_slot(held_slot), (item, 1, comps));
             (me, peer)
         }
 
         fn held_damage(me: &Client) -> Option<i64> {
-            let held_slot = *me.held.lock().unwrap_or_else(|e| e.into_inner());
+            let held_slot = *me.held.lock_unpoison();
             me.inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&held_player_menu_slot(held_slot))
                 .and_then(|s| comp_varint(&s.2, COMP_DAMAGE))
         }
 
         fn mined_stat(me: &Client, block_id: i32) -> i32 {
             player_stats()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&me.uuid)
                 .map(|s| s.get(StatCategory::Mined, block_id))
                 .unwrap_or(0)
@@ -1857,8 +1839,7 @@
 
         fn drops_at(x: i32, y: i32, z: i32) -> Vec<i64> {
             drops()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .iter()
                 .filter(|d| {
                     (d.x - (x as f64 + 0.5)).abs() < 1.0
@@ -1889,7 +1870,7 @@
                 840,
                 vec![(COMP_MAX_DAMAGE, varint(100)), (COMP_DAMAGE, varint(0))],
             );
-            let walk_before = *me.walk_acc.lock().unwrap_or_else(|e| e.into_inner());
+            let walk_before = *me.walk_acc.lock_unpoison();
             let stat_before = mined_stat(&me, reg.block_id_of(stone).unwrap_or(-1));
             finish_block_break(&me, DimId::Overworld, x, y, z, stone);
             assert_eq!(block_at(x, y, z), reg.state_of("minecraft:air", None));
@@ -1903,7 +1884,7 @@
                 "Stats.BLOCK_MINED increments once"
             );
             assert!(
-                (*me.walk_acc.lock().unwrap_or_else(|e| e.into_inner()) - walk_before
+                (*me.walk_acc.lock_unpoison() - walk_before
                     - 0.005)
                     .abs()
                     < 1e-6,
@@ -1941,7 +1922,7 @@
                 "creative break spawns no drops"
             );
             assert_eq!(
-                *me.walk_acc.lock().unwrap_or_else(|e| e.into_inner()),
+                *me.walk_acc.lock_unpoison(),
                 0.0,
                 "creative break adds no exhaustion"
             );
@@ -2037,7 +2018,7 @@
         let _guard = world_guard();
         let reg = crate::block_registry::breg().unwrap();
         let (me, _peer) = loopback_client("tooluse", 0x7601);
-        clients().lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
+        clients().lock_unpoison().push(me.clone());
         let _clean = LiveCleanup {
             eid: me.eid,
             difficulty: DIFFICULTY.load(Ordering::Relaxed),
@@ -2048,11 +2029,10 @@
         {
             let item = name_to_item(name).unwrap();
             me.inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .insert(held_player_menu_slot(slot as i16), (item, 1, Vec::new()));
         }
-        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        *me.gm.lock_unpoison() = 0;
         let mut cells = Cells::new();
         let dim = DimId::Overworld;
         let place = |pos: BlockPos, st: u32| {

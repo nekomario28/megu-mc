@@ -46,7 +46,7 @@ fn deliver_neoforge_messages(source: Option<&Client>, messages: Vec<(i32, String
                     .map(Arc::as_ref)
             });
             if let Some(client) = recipient {
-                let _ = send_packet(&mut client.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x6c, system_chat(&text));
+                let _ = send_packet(&mut client.sock.lock_unpoison(), 0x6c, system_chat(&text));
             }
         }
     }
@@ -99,7 +99,7 @@ fn neoforge_resync_block(client: &Client, dim: DimId, (x, y, z): BlockPos) {
     let mut body = Vec::new();
     write_pos(&mut body, x, y, z);
     write_varint(&mut body, i64::from(visible));
-    let _ = send_packet(&mut client.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x09, body);
+    let _ = send_packet(&mut client.sock.lock_unpoison(), 0x09, body);
 }
 
 #[cfg(feature = "neoforge-events")]
@@ -220,7 +220,7 @@ fn neoforge_payload(client: &Client, mut body: &[u8]) {
         packet.extend_from_slice(&envelope.bytes);
         for recipient in &audience {
             if envelope.target_eid.is_none_or(|eid| eid == recipient.eid) {
-                let _ = send_packet(&mut recipient.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x19, packet.clone());
+                let _ = send_packet(&mut recipient.sock.lock_unpoison(), 0x19, packet.clone());
             }
         }
     }
@@ -414,7 +414,7 @@ type WaterTouchState = (bool, f64, f64, f64);
 
 
 fn drop_player_items_on_death(player: &Client) {
-    if *player.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0 {
+    if *player.hp.lock_unpoison() > 0.0 {
         return;
     }
     if !death_drop_marks().insert(player.eid) {
@@ -440,8 +440,8 @@ fn drop_player_items_on_death(player: &Client) {
     // `entity.player.death` at volume/pitch (1, 1) through their own PLAYERS
     // source. It fires before the keepInventory gate below because vanilla's
     // `die` plays the sound whether or not the inventory scatters.
-    let (ddx, ddy, ddz, ..) = *player.pos.lock().unwrap_or_else(|e| e.into_inner());
-    let ddim = *player.dim.lock().unwrap_or_else(|e| e.into_inner());
+    let (ddx, ddy, ddz, ..) = *player.pos.lock_unpoison();
+    let ddim = *player.dim.lock_unpoison();
     play_world_sound(
         ddim,
         "entity.player.death",
@@ -457,7 +457,7 @@ fn drop_player_items_on_death(player: &Client) {
     // vanilla `LivingEntity.die`'s pearl cleanup.
     if gamerule_live_value("enderPearlsVanishOnDeath") != 0 {
         let gone: Vec<i32> = {
-            let mut pq = pearls().lock().unwrap_or_else(|e| e.into_inner());
+            let mut pq = pearls().lock_unpoison();
             let gone: Vec<i32> = pq
                 .iter()
                 .filter(|p| p.owner == player.eid)
@@ -471,29 +471,29 @@ fn drop_player_items_on_death(player: &Client) {
         }
     }
     if GR_KEEP_INVENTORY.load(Ordering::Relaxed) != 0
-        || !matches!(*player.gm.lock().unwrap_or_else(|e| e.into_inner()), 0 | 2)
+        || !matches!(*player.gm.lock_unpoison(), 0 | 2)
     {
         return;
     }
     close_live_menu(player, true, true);
-    let (dx, dy, dz, ..) = *player.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let (dx, dy, dz, ..) = *player.pos.lock_unpoison();
     // The inventory scatters where the player died, so the drop's dimension is
     // the death dimension: tagging it Overworld is how a Nether death used to
     // leave its gear standing at the same coordinates in the Overworld.
-    let death_dim = *player.dim.lock().unwrap_or_else(|e| e.into_inner());
+    let death_dim = *player.dim.lock_unpoison();
     let mut spill: Vec<Stack> = {
-        let mut inventory = player.inv.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inventory = player.inv.lock_unpoison();
         let items = inventory.values().cloned().collect();
         inventory.clear();
         items
     };
-    *player.armor_pts.lock().unwrap_or_else(|e| e.into_inner()) = 0;
-    let cursor = std::mem::take(&mut *player.cursor.lock().unwrap_or_else(|e| e.into_inner()));
+    *player.armor_pts.lock_unpoison() = 0;
+    let cursor = std::mem::take(&mut *player.cursor.lock_unpoison());
     if cursor.1 > 0 {
         spill.push(cursor);
     }
     for grid in [&player.craft, &player.craft9] {
-        spill.extend(std::mem::take(&mut *grid.lock().unwrap_or_else(|e| e.into_inner())).into_values());
+        spill.extend(std::mem::take(&mut *grid.lock_unpoison()).into_values());
     }
     for (item, cnt, comps) in spill
         .into_iter()
@@ -538,7 +538,7 @@ fn save_live_player_snapshot(
     inventory: &HashMap<i16, Stack>,
 ) {
     let mut snapshot = PlayerSave::capture(player, position, inventory);
-    let mut saved = saved_players().lock().unwrap_or_else(|e| e.into_inner());
+    let mut saved = saved_players().lock_unpoison();
     if let (Some(old), Some(current)) = (
         saved.get(&player.uuid).and_then(|save| save.respawn),
         snapshot.respawn,
@@ -714,8 +714,7 @@ fn map_fair_play_policy() -> MapFairPlayPolicy {
     // switches and `disabled` is the full lock — the same resolution
     // `server.properties` and the integrated client spell.
     let live = live_server_policy()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .clone();
     let allow_cave_map = allow("MEGU_ALLOW_CAVE_MAP") && live.allow_cave_map;
     let allow_entity_radar =
@@ -947,8 +946,8 @@ fn mob_equipment_packet(mob: &Mob) -> Option<Vec<u8>> {
 /// hand is the selected hotbar slot (36..=44), the off hand is menu slot 45,
 /// and armor is menu slots 5..=8 in vanilla order head→feet.
 fn player_equipment(me: &Client) -> EntityEquipment {
-    let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
-    let held = *me.held.lock().unwrap_or_else(|e| e.into_inner());
+    let inv = me.inv.lock_unpoison();
+    let held = *me.held.lock_unpoison();
     let stack = |slot: i16| inv.get(&slot).cloned().unwrap_or((0, 0, Vec::new()));
     let mut eq = EntityEquipment::default();
     eq.set(EquipmentSlot::MainHand, stack(held_player_menu_slot(held)));
@@ -1040,7 +1039,7 @@ fn try_mount_vehicle(me: &Arc<Client>, target: i32, hand_slot: i16) -> bool {
         return false;
     }
     let Some(mob) = ({
-        let ms = mobs().lock().unwrap_or_else(|e| e.into_inner());
+        let ms = mobs().lock_unpoison();
         ms.iter().find(|m| m.eid == target).cloned()
     }) else {
         return false;
@@ -1058,7 +1057,7 @@ fn try_mount_vehicle(me: &Arc<Client>, target: i32, hand_slot: i16) -> bool {
             return false;
         }
         let held = {
-            let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+            let inv = me.inv.lock_unpoison();
             inv.get(&hand_slot).map(|st| st.0).unwrap_or(0)
         };
         if animal_food_tag(mob.etype).is_some_and(|tag| item_in_tag(held, &tag)) {
@@ -1076,14 +1075,14 @@ fn try_mount_vehicle(me: &Arc<Client>, target: i32, hand_slot: i16) -> bool {
         return false;
     }
     let at = {
-        let p = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let p = *mob.pos.lock_unpoison();
         [p.0, p.1, p.2]
     };
     let (seat, prev_dismount) = {
-        let mut live = mounts().lock().unwrap_or_else(|e| e.into_inner());
+        let mut live = mounts().lock_unpoison();
         live.registry.register_vehicle(target, kind, at);
         let rider = {
-            let p = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let p = *me.pos.lock_unpoison();
             [p.0, p.1, p.2]
         };
         live.registry.register_rider(me.eid, rider);
@@ -1108,11 +1107,11 @@ fn try_mount_vehicle(me: &Arc<Client>, target: i32, hand_slot: i16) -> bool {
     // the carry is credited so anti-cheat does not flag the seat move.
     let off = kind.seat_offset(seat);
     {
-        let mut p = me.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let mut p = me.pos.lock_unpoison();
         *p = (at[0] + off[0], at[1] + off[1], at[2] + off[2], p.3, p.4, p.5);
     }
     ac_note_carried_motion(me.eid, [off[0], off[1], off[2]]);
-    let packet = mounts().lock().unwrap_or_else(|e| e.into_inner()).registry.encode_set_passengers(target);
+    let packet = mounts().lock_unpoison().registry.encode_set_passengers(target);
     broadcast_seen_packet(target, 0x5f, &packet);
     if let Some((prev_v, prev_pkt)) = prev_dismount {
         broadcast_seen_packet(prev_v, 0x5f, &prev_pkt);
@@ -1167,12 +1166,12 @@ fn live_vehicle_env(dim: DimId, etype: i64, pos: [f64; 3], kind: VehicleKind) ->
 /// position plus yaw, every seated rider re-seated, the driver credited for
 /// the carry and a `0x70` teleport to the vehicle's trackers.
 fn step_live_vehicle(me: &Arc<Client>, pkt: &MoveVehiclePacket) {
-    let Some(vehicle) = mounts().lock().unwrap_or_else(|e| e.into_inner()).registry.vehicle_of.get(&me.eid).copied()
+    let Some(vehicle) = mounts().lock_unpoison().registry.vehicle_of.get(&me.eid).copied()
     else {
         return;
     };
     let Some(mob) = ({
-        let ms = mobs().lock().unwrap_or_else(|e| e.into_inner());
+        let ms = mobs().lock_unpoison();
         ms.iter().find(|m| m.eid == vehicle).cloned()
     }) else {
         return;
@@ -1180,14 +1179,14 @@ fn step_live_vehicle(me: &Arc<Client>, pkt: &MoveVehiclePacket) {
     let Some(kind) = vehicle_kind_of(mob.etype) else {
         return;
     };
-    let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+    let dim = *me.dim.lock_unpoison();
     let from = {
-        let p = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let p = *mob.pos.lock_unpoison();
         [p.0, p.1, p.2]
     };
     let env = live_vehicle_env(dim, mob.etype, from, kind);
     let step = {
-        let mut live = mounts().lock().unwrap_or_else(|e| e.into_inner());
+        let mut live = mounts().lock_unpoison();
         // The registry's last word on the vehicle position is what the vanilla
         // anti-cheat distance check prices the step against.
         live.registry.register_rider(vehicle, from);
@@ -1196,9 +1195,9 @@ fn step_live_vehicle(me: &Arc<Client>, pkt: &MoveVehiclePacket) {
     let Ok(step) = step else {
         // vanilla `handleMoveVehicle`: a rejected move snaps the client's
         // predicted vehicle back to the server's authoritative transform.
-        let p = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let p = *mob.pos.lock_unpoison();
         let _ = send_packet(
-            &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+            &mut me.sock.lock_unpoison(),
             0x31,
             encode_play_move_vehicle((p.0, p.1, p.2), p.3, p.4).1,
         );
@@ -1214,16 +1213,16 @@ fn step_live_vehicle(me: &Arc<Client>, pkt: &MoveVehiclePacket) {
             Some(&uuid_text(&me.uuid)),
         )
     {
-        let p = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let p = *mob.pos.lock_unpoison();
         let _ = send_packet(
-            &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),
+            &mut me.sock.lock_unpoison(),
             0x31,
             encode_play_move_vehicle((p.0, p.1, p.2), p.3, p.4).1,
         );
         return;
     }
     {
-        let mut p = mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let mut p = mob.pos.lock_unpoison();
         p.0 = step.pos[0];
         p.1 = step.pos[1];
         p.2 = step.pos[2];
@@ -1235,15 +1234,14 @@ fn step_live_vehicle(me: &Arc<Client>, pkt: &MoveVehiclePacket) {
         [step.carry_delta.0, step.carry_delta.1, step.carry_delta.2],
     );
     let seat = mounts()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .registry
         .passengers_of(vehicle)
         .iter()
         .position(|&e| e == me.eid);
     if let Some(seat) = seat {
         let off = kind.seat_offset(seat);
-        let mut p = me.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let mut p = me.pos.lock_unpoison();
         let (yaw, pitch, ground) = (p.3, p.4, p.5);
         *p = (
             step.pos[0] + off[0],
@@ -1260,7 +1258,7 @@ fn step_live_vehicle(me: &Arc<Client>, pkt: &MoveVehiclePacket) {
 
 /// The vehicle a passenger eid is riding, per the live mount graph.
 fn vehicle_of(eid: i32) -> Option<i32> {
-    mounts().lock().unwrap_or_else(|e| e.into_inner()).registry.vehicle_of.get(&eid).copied()
+    mounts().lock_unpoison().registry.vehicle_of.get(&eid).copied()
 }
 
 /// Pick a non-colliding dismount position near the vehicle, falling back to the
@@ -1291,27 +1289,27 @@ fn player_dismount(me: &Arc<Client>, reposition: bool) {
         return;
     };
     let (base, at) = {
-        let mut live = mounts().lock().unwrap_or_else(|e| e.into_inner());
+        let mut live = mounts().lock_unpoison();
         let base = live.registry.positions.get(&vehicle).copied();
         let at = live.registry.dismount(me.eid);
         (base, at)
     };
     let Some(at) = at else { return };
     if reposition {
-        let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+        let dim = *me.dim.lock_unpoison();
         let safe = safe_dismount_pos(dim, at, base.unwrap_or(at));
         let (yaw, pitch) = {
-            let p = me.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let p = me.pos.lock_unpoison();
             (p.3, p.4)
         };
-        let mut sock = me.sock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sock = me.sock.lock_unpoison();
         teleport_in_dimension(me, &mut sock, (safe[0], safe[1], safe[2], yaw, pitch));
     } else {
-        let mut p = me.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let mut p = me.pos.lock_unpoison();
         let (yaw, pitch, ground) = (p.3, p.4, p.5);
         *p = (at[0], at[1], at[2], yaw, pitch, ground);
     }
-    let packet = mounts().lock().unwrap_or_else(|e| e.into_inner()).registry.encode_set_passengers(vehicle);
+    let packet = mounts().lock_unpoison().registry.encode_set_passengers(vehicle);
     broadcast_seen_packet(vehicle, 0x5f, &packet);
 }
 
@@ -1322,7 +1320,7 @@ fn live_mount_forget(eid: i32) {
     let mut freed: Vec<(i32, [f64; 3])> = Vec::new();
     let mut updated: Vec<i32> = Vec::new();
     let vehicle_base = {
-        let mut live = mounts().lock().unwrap_or_else(|e| e.into_inner());
+        let mut live = mounts().lock_unpoison();
         let base = live.registry.positions.get(&eid).copied();
         let seats = live.registry.passengers_of(eid).to_vec();
         if !seats.is_empty() {
@@ -1345,27 +1343,26 @@ fn live_mount_forget(eid: i32) {
     for (passenger, at) in freed {
         let client = {
             clients()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .iter()
                 .find(|c| c.eid == passenger)
                 .cloned()
         };
         if let Some(client) = client {
-            let dim = *client.dim.lock().unwrap_or_else(|e| e.into_inner());
+            let dim = *client.dim.lock_unpoison();
             let safe = safe_dismount_pos(dim, at, vehicle_base.unwrap_or(at));
             let (yaw, pitch) = {
-                let p = client.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let p = client.pos.lock_unpoison();
                 (p.3, p.4)
             };
-            let mut sock = client.sock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut sock = client.sock.lock_unpoison();
             teleport_in_dimension(&client, &mut sock, (safe[0], safe[1], safe[2], yaw, pitch));
         }
     }
     updated.sort_unstable();
     updated.dedup();
     for vehicle in updated {
-        let packet = mounts().lock().unwrap_or_else(|e| e.into_inner()).registry.encode_set_passengers(vehicle);
+        let packet = mounts().lock_unpoison().registry.encode_set_passengers(vehicle);
     broadcast_seen_packet(vehicle, 0x5f, &packet);
     }
 }
@@ -1392,8 +1389,7 @@ fn live_chat_validate(
 ) -> Result<ChatVerdict, ChatRejectReason> {
     let policy = chat_signature_policy();
     let is_op = live_admission()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .as_ref()
         .is_some_and(|admission| {
             admission.ops.is_op_authenticated(
@@ -1443,7 +1439,7 @@ fn live_chat_relay(me: &Arc<Client>, env: &ChatMessageEnvelope, m: &str, verdict
             let mut body = frame.as_slice();
             let _ = read_varint(&mut body);
             let payload = body.to_vec();
-            let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x39, payload.clone());
+            let _ = send_packet(&mut me.sock.lock_unpoison(), 0x39, payload.clone());
             broadcast_player_chat(me.eid, 0x39, &payload);
         }
         ChatVerdict::Disguised => {
@@ -1457,7 +1453,7 @@ fn live_chat_relay(me: &Arc<Client>, env: &ChatMessageEnvelope, m: &str, verdict
             let mut disguised_body = disguised_frame.as_slice();
             let _ = read_varint(&mut disguised_body);
             let disguised_payload = disguised_body.to_vec();
-            let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x1e, disguised_payload.clone());
+            let _ = send_packet(&mut me.sock.lock_unpoison(), 0x1e, disguised_payload.clone());
             broadcast_packet(me.eid, 0x1e, &disguised_payload);
         }
     }
@@ -1533,8 +1529,7 @@ fn player_stats() -> &'static Mutex<HashMap<[u8; 16], PlayerStats>> {
 /// `StatsCounter.increment` for a live client.
 fn stat_increment(me: &Client, category: StatCategory, stat_id: i32, delta: i32) {
     player_stats()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .entry(me.uuid)
         .or_default()
         .increment(category, stat_id, delta);
@@ -1666,11 +1661,10 @@ const MAX_PLAYER_MOVE_SAMPLES: usize = 4096;
 /// from the client's own reported flag (`player_move_samples`), not from the
 /// vertical delta, so a jump and a landing are real transitions.
 fn player_movement_statistics(c: &Client, dim: DimId) {
-    let (x, y, z, _, _, on_ground) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let (x, y, z, _, _, on_ground) = *c.pos.lock_unpoison();
     let (px, py, pz, was_on_ground) = {
         let mut samples = player_move_samples()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         if samples.len() >= MAX_PLAYER_MOVE_SAMPLES && !samples.contains_key(&c.eid) {
             samples.clear();
         }
@@ -1680,9 +1674,9 @@ fn player_movement_statistics(c: &Client, dim: DimId) {
         previous
     };
     let (dx, dy, dz) = (x - px, y - py, z - pz);
-    let sneaking = *c.sneaking.lock().unwrap_or_else(|e| e.into_inner());
-    let sprinting = *c.sprinting.lock().unwrap_or_else(|e| e.into_inner());
-    let fall_fly = *c.fall_fly.lock().unwrap_or_else(|e| e.into_inner());
+    let sneaking = *c.sneaking.lock_unpoison();
+    let sprinting = *c.sprinting.lock_unpoison();
+    let fall_fly = *c.fall_fly.lock_unpoison();
     let aabb = player_bounding_box(x, y, z, sneaking, fall_fly);
     let in_water = aabb_in_water_dim(dim, aabb);
     let eye_in_water = eye_in_fluid_with(
@@ -1731,8 +1725,7 @@ fn player_movement_statistics(c: &Client, dim: DimId) {
 /// runtime grants — the 0x41 INIT `recipes` list source.
 fn player_recipe_book(uuid: [u8; 16]) -> PlayerRecipeBook {
     recipe_books()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .entry(uuid)
         .or_default()
         .clone()

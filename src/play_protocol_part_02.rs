@@ -107,8 +107,7 @@ fn decode_packet(
 /// small. The default `2` lands exactly on `ingress_guard::MAX_PLAY_FRAME`.
 fn live_play_frame_bound() -> usize {
     ((live_server_policy()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .max_frame_mib as usize)
         << 20)
         - 1
@@ -184,7 +183,7 @@ impl RxBuf {
             Ok(0) => RxOut::Closed,
             Ok(n) => {
                 if let Some(cipher) = conn_cipher(s) {
-                    cipher.rx.lock().unwrap_or_else(|e| e.into_inner()).decrypt(&mut tmp[..n]);
+                    cipher.rx.lock_unpoison().decrypt(&mut tmp[..n]);
                 }
                 self.buf.extend(&tmp[..n]);
                 match self.try_frame() {
@@ -236,7 +235,7 @@ struct ConnCipher {
 /// already performs.
 fn conn_cipher(s: &TcpStream) -> Option<Arc<ConnCipher>> {
     let state = wire_state(socket_key(s))?;
-    let cipher = state.lock().unwrap_or_else(|e| e.into_inner()).cipher.clone();
+    let cipher = state.lock_unpoison().cipher.clone();
     cipher
 }
 /// Arm encryption on `s`'s wire entry with the negotiated shared secret. Called
@@ -248,7 +247,7 @@ fn enable_conn_encryption(s: &TcpStream, secret: &[u8; 16]) {
         tx: Mutex::new(Aes128Cfb8::new(secret, secret)),
     });
     let state = wire_state_or_insert(socket_key(s));
-    state.lock().unwrap_or_else(|e| e.into_inner()).cipher = Some(cipher);
+    state.lock_unpoison().cipher = Some(cipher);
 }
 #[derive(Default)]
 struct PlayWireState {
@@ -449,22 +448,21 @@ fn socket_wire() -> &'static std::sync::RwLock<HashMap<u64, Arc<Mutex<SocketWire
     SOCKET_WIRE.get_or_init(std::sync::RwLock::default)
 }
 fn wire_state(key: u64) -> Option<Arc<Mutex<SocketWireState>>> {
-    SOCKET_WIRE.get()?.read().unwrap_or_else(|e| e.into_inner()).get(&key).cloned()
+    SOCKET_WIRE.get()?.read_unpoison().get(&key).cloned()
 }
 fn wire_state_or_insert(key: u64) -> Arc<Mutex<SocketWireState>> {
-    let mut states = socket_wire().write().unwrap_or_else(|e| e.into_inner());
+    let mut states = socket_wire().write_unpoison();
     Arc::clone(states.entry(key).or_insert_with(|| Arc::new(Mutex::default())))
 }
 fn with_play_wire<T>(socket: &TcpStream, f: impl FnOnce(&mut PlayWireState) -> T) -> Option<T> {
     let state = wire_state(socket_key(socket))?;
-    let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = state.lock_unpoison();
     state.play.as_mut().map(f)
 }
 fn unregister_socket_wire(key: u64) {
     if let Some(states) = SOCKET_WIRE.get() {
         states
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
+            .write_unpoison()
             .remove(&key);
     }
 }
@@ -495,7 +493,7 @@ fn negotiate_compression(
     let state = wire_state_or_insert(key);
     // Merge, not overwrite: online-mode login arms a cipher on this socket
     // before compression is negotiated.
-    state.lock().unwrap_or_else(|e| e.into_inner()).compression = Some(size);
+    state.lock_unpoison().compression = Some(size);
     Ok(Some(LoginCompression(key)))
 }
 fn send_packet(s: &mut TcpStream, mut id: i64, mut payload: Vec<u8>) -> std::io::Result<()> {
@@ -512,7 +510,7 @@ fn send_packet(s: &mut TcpStream, mut id: i64, mut payload: Vec<u8>) -> std::io:
     }
     let mut send = true;
     let (compression, queued) = wire_state(socket_key(s)).map(|state| {
-        let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = state.lock_unpoison();
         if let Some(play) = &mut state.play {
             send = play.update_packet(&mut id, &mut payload, TICK_IDX.load(Ordering::Relaxed));
         }
@@ -562,7 +560,7 @@ fn queue_play_frame(
     let queue = state.tx_queue.as_ref()?;
     if let Some(cipher) = &state.cipher {
         let mut bytes = frame.to_vec();
-        cipher.tx.lock().unwrap_or_else(|e| e.into_inner()).encrypt(&mut bytes);
+        cipher.tx.lock_unpoison().encrypt(&mut bytes);
         frame = Arc::from(bytes);
     }
     let result = queue.try_enqueue_arc(frame);
@@ -577,7 +575,7 @@ fn queue_play_owned_frame(
 ) -> Option<Result<(), connection_limits::TxQueueError>> {
     let queue = state.tx_queue.as_ref()?;
     if let Some(cipher) = &state.cipher {
-        cipher.tx.lock().unwrap_or_else(|e| e.into_inner()).encrypt(&mut frame);
+        cipher.tx.lock_unpoison().encrypt(&mut frame);
     }
     let result = queue.try_enqueue(frame);
     if result == Err(connection_limits::TxQueueError::BackpressureSlowClient) {
@@ -606,7 +604,7 @@ fn write_frame(s: &mut TcpStream, body: &[u8], compression: Option<usize>) -> st
     // synchronous handshake writes. Once Play is armed, all entry points use
     // the same produce-order serialization, including direct frame writers.
     let queued = wire_state(socket_key(s)).and_then(|state| {
-        let state = state.lock().unwrap_or_else(|e| e.into_inner());
+        let state = state.lock_unpoison();
         if state.tx_queue.is_some() {
             queue_play_owned_frame(&state, encoded_frame(body, compression))
         } else {
@@ -618,7 +616,7 @@ fn write_frame(s: &mut TcpStream, body: &[u8], compression: Option<usize>) -> st
     }
     let mut frame = encoded_frame(body, compression);
     if let Some(cipher) = conn_cipher(s) {
-        cipher.tx.lock().unwrap_or_else(|e| e.into_inner()).encrypt(&mut frame);
+        cipher.tx.lock_unpoison().encrypt(&mut frame);
     }
     let result = s.write_all(&frame);
     if result.is_err() {
@@ -634,7 +632,7 @@ fn write_frame(s: &mut TcpStream, body: &[u8], compression: Option<usize>) -> st
 /// allocation the other recipients still have to send.
 fn write_raw_frame_arc(s: &mut TcpStream, frame: Arc<[u8]>) -> std::io::Result<()> {
     let queued = wire_state(socket_key(s)).and_then(|state| {
-        let state = state.lock().unwrap_or_else(|e| e.into_inner());
+        let state = state.lock_unpoison();
         queue_play_frame(&state, frame.clone())
     });
     if let Some(result) = queued {
@@ -644,8 +642,7 @@ fn write_raw_frame_arc(s: &mut TcpStream, frame: Arc<[u8]>) -> std::io::Result<(
         let mut bytes = frame.to_vec();
         cipher
             .tx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .encrypt(&mut bytes);
         s.write_all(&bytes)
     } else {
@@ -715,7 +712,7 @@ fn send_broadcast_frame(
     let mut send = true;
     let mut rewritten: Option<Vec<u8>> = None;
     let (compression, queued) = wire_state(socket_key(s)).map(|state| {
-        let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = state.lock_unpoison();
         if let Some(play) = &mut state.play {
             let mut wire_id = id;
             let mut scratch = payload.to_vec();
@@ -795,9 +792,9 @@ fn dig_required_ticks(seconds: f32, fraction: f64) -> u64 {
 /// client's flags and the collision shapes that would force the 1x1 pose.
 /// A hardcoded `py + 1.62` rejects real 1x1-trapdoor branch mining.
 fn client_eye_y(me: &Client, dim: DimId, px: f64, py: f64, pz: f64) -> f64 {
-    let sneaking = *me.sneaking.lock().unwrap_or_else(|e| e.into_inner());
-    let fall_fly = *me.fall_fly.lock().unwrap_or_else(|e| e.into_inner());
-    let sprinting = *me.sprinting.lock().unwrap_or_else(|e| e.into_inner());
+    let sneaking = *me.sneaking.lock_unpoison();
+    let fall_fly = *me.fall_fly.lock_unpoison();
+    let sprinting = *me.sprinting.lock_unpoison();
     // `Player.updateSwimming`: the swim flag is `isSprinting && isInWater`.
     let swimming =
         sprinting && aabb_in_water_dim(dim, player_bounding_box(px, py, pz, false, false));
@@ -961,7 +958,7 @@ impl Client {
         chunk_delivery: connection_limits::ChunkDelivery,
     ) -> std::io::Result<()> {
         let (key, mut stream) = {
-            let socket = self.sock.lock().unwrap_or_else(|e| e.into_inner());
+            let socket = self.sock.lock_unpoison();
             (socket_key(&socket), socket.try_clone()?)
         };
         // The Play writer uses its own fd. Login/config and initial Join Game
@@ -984,7 +981,7 @@ impl Client {
         let state = wire_state_or_insert(key);
         // Merge, not overwrite: the encryption handshake may have armed a
         // cipher on this writer fd before the play state existed.
-        let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = state.lock_unpoison();
         state.compression = compression;
         state.play = Some(PlayWireState {
             // The join burst already announced the spawn/rejoin chunk: the
@@ -1013,8 +1010,7 @@ impl Client {
         drop(socket);
         let queue = wire_state(key).and_then(|state| {
             state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .tx_queue
                 .clone()
         });
@@ -1033,8 +1029,7 @@ impl Client {
         drop(socket);
         let queue = wire_state(key).and_then(|state| {
             state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .tx_queue
                 .clone()
         });
@@ -1046,13 +1041,13 @@ impl Client {
     /// joining here ensures no detached per-client writer survives teardown.
     fn close_play_writer(&self) {
         let key = {
-            let socket = self.sock.lock().unwrap_or_else(|e| e.into_inner());
+            let socket = self.sock.lock_unpoison();
             socket_key(&socket)
         };
         let (queue, writer) = {
             match wire_state(key) {
                 Some(state) => {
-                    let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut state = state.lock_unpoison();
                     (state.tx_queue.clone(), state.tx_writer.take())
                 }
                 None => (None, None),
@@ -1061,19 +1056,19 @@ impl Client {
         if let Some(queue) = queue {
             queue.close();
         }
-        let socket = self.sock.lock().unwrap_or_else(|e| e.into_inner());
+        let socket = self.sock.lock_unpoison();
         shutdown_and_join_writer(&socket, writer, &self.name);
     }
     fn is_creative(&self) -> bool {
-        *self.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1
+        *self.gm.lock_unpoison() == 1
     }
     fn is_spectator(&self) -> bool {
-        *self.gm.lock().unwrap_or_else(|e| e.into_inner()) == 3
+        *self.gm.lock_unpoison() == 3
     }
     fn touch_aabb(&self) -> EntityAabb {
-        let (px, py, pz, ..) = *self.pos.lock().unwrap_or_else(|e| e.into_inner());
-        let sneaking = *self.sneaking.lock().unwrap_or_else(|e| e.into_inner());
-        let fall_fly = *self.fall_fly.lock().unwrap_or_else(|e| e.into_inner());
+        let (px, py, pz, ..) = *self.pos.lock_unpoison();
+        let sneaking = *self.sneaking.lock_unpoison();
+        let fall_fly = *self.fall_fly.lock_unpoison();
         player_touch_aabb(px, py, pz, sneaking, fall_fly)
     }
 }
@@ -1223,7 +1218,7 @@ fn load_skin_properties(name: &str) -> Option<(String, String)> {
 /// Give `t` its resolved textures and re-announce it so connected viewers see them.
 fn apply_skin(t: &Arc<Client>, res: Option<(String, String)>) {
     if let Some((v, sig)) = res {
-        *t.skin.lock().unwrap_or_else(|e| e.into_inner()) = Some((v.clone(), sig.clone()));
+        *t.skin.lock_unpoison() = Some((v.clone(), sig.clone()));
         // re-add player info so already-connected viewers pick up the skin.
         // Snapshot the audience and drop `clients()` before any socket write:
         // a peer that stopped reading must never park the registry lock every
@@ -1234,7 +1229,7 @@ fn apply_skin(t: &Arc<Client>, res: Option<(String, String)>) {
         }
         let pi = player_info_add(t);
         for c in audience {
-            let _ = send_packet(&mut c.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x3e, pi.clone());
+            let _ = send_packet(&mut c.sock.lock_unpoison(), 0x3e, pi.clone());
         }
     }
 }
@@ -1257,7 +1252,7 @@ impl std::ops::Drop for SkinLookupSlot {
 fn kick_skin(name: String, target: &Arc<Client>) {
     // Mojang names are case-insensitive; one cache entry per name, not per spelling.
     let key = name.to_ascii_lowercase();
-    let hit = skin_cache_get(&skin_cache().lock().unwrap_or_else(|e| e.into_inner()), &key, Instant::now());
+    let hit = skin_cache_get(&skin_cache().lock_unpoison(), &key, Instant::now());
     if let Some(res) = hit {
         apply_skin(target, res);
         return;
@@ -1271,7 +1266,7 @@ fn kick_skin(name: String, target: &Arc<Client>) {
         let _slot = slot;
         let r = load_skin_properties(&name);
         skin_cache_put(
-            &mut skin_cache().lock().unwrap_or_else(|e| e.into_inner()),
+            &mut skin_cache().lock_unpoison(),
             key,
             r.clone(),
             Instant::now(),
@@ -1344,8 +1339,8 @@ fn player_info_update_body(entries: &[PlayerInfoRow<'_>]) -> Vec<u8> {
     p
 }
 fn player_info_add(c: &Client) -> Vec<u8> {
-    let skin = c.skin.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let gamemode = *c.gm.lock().unwrap_or_else(|e| e.into_inner());
+    let skin = c.skin.lock_unpoison().clone();
+    let gamemode = *c.gm.lock_unpoison();
     player_info_update_body(&[(&c.uuid, c.name.as_str(), &skin, gamemode, true, 0)])
 }
 /// The join-burst `0x3e` the joining client receives: one packet whose entries
@@ -1354,8 +1349,8 @@ fn player_info_update_for_clients(others: &[Arc<Client>]) -> Vec<u8> {
     let mut p = vec![0x3fu8];
     write_varint(&mut p, others.len() as i64);
     for c in others {
-        let skin = c.skin.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let gamemode = *c.gm.lock().unwrap_or_else(|e| e.into_inner());
+        let skin = c.skin.lock_unpoison().clone();
+        let gamemode = *c.gm.lock_unpoison();
         player_info_entry_write(&mut p, &c.uuid, &c.name, &skin, gamemode, true, 0);
     }
     p
@@ -1371,7 +1366,7 @@ fn player_info_remove_pkt(uuids: &[[u8; 16]]) -> Vec<u8> {
     p
 }
 fn spawn_player(c: &Client) -> Vec<u8> {
-    let (x, y, z, yaw, pitch, _g) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let (x, y, z, yaw, pitch, _g) = *c.pos.lock_unpoison();
     let mut p = Vec::new();
     write_varint(&mut p, c.eid as i64);
     p.extend_from_slice(&c.uuid);
@@ -1407,7 +1402,7 @@ fn head_rot(eid: i32, yaw: f32) -> Vec<u8> {
 /// before the rule was written down, so the rule is a function rather than a
 /// comment that the next caller has to find.
 fn client_snapshot() -> Vec<Arc<Client>> {
-    clients().lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect()
+    clients().lock_unpoison().iter().cloned().collect()
 }
 /// Send one packet to every client the predicate accepts. The snapshot is taken
 /// before any send, so the lock order above is structural rather than remembered.
@@ -1480,7 +1475,7 @@ fn broadcast_seen_ex_packet(eid: i32, excl: i32, id: i64, packet: &[u8]) {
     let audience = client_snapshot();
     let mut shared = None;
     for client in audience.iter().filter(|c| c.eid != excl) {
-        let seen = client.seen.lock().unwrap_or_else(|e| e.into_inner());
+        let seen = client.seen.lock_unpoison();
         if seen.contains(&eid) {
             if let Ok(mut socket) = client.sock.lock() {
                 let _ = send_broadcast_frame(&mut socket, &mut shared, id, packet);
@@ -1499,11 +1494,11 @@ fn menu_state_ids() -> &'static Mutex<HashMap<(i32, u8), i32>> {
     IDS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 fn active_cursor_menu_wid(me: &Client) -> u8 {
-    if me.open_chest.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+    if me.open_chest.lock_unpoison().is_some() {
         1
-    } else if me.open_furnace.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+    } else if me.open_furnace.lock_unpoison().is_some() {
         2
-    } else if *me.open_table.lock().unwrap_or_else(|e| e.into_inner()) {
+    } else if *me.open_table.lock_unpoison() {
         3
     } else {
         0
@@ -1514,14 +1509,12 @@ fn menu_state_reset(me: &Client, wid: u8) {
         return;
     }
     menu_state_ids()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .insert((me.eid, wid), 0);
 }
 fn menu_state_clear_client(eid: i32) {
     menu_state_ids()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .retain(|&(client_eid, _), _| client_eid != eid);
 }
 fn menu_state_next(me: &Client, wid: u8) -> i32 {
@@ -1533,7 +1526,7 @@ fn menu_state_next(me: &Client, wid: u8) -> i32 {
     match target {
         0 | 0xfe => inv_state_next(me),
         1 => {
-            let mut sync = me.chest_sync.lock().unwrap_or_else(|e| e.into_inner());
+            let mut sync = me.chest_sync.lock_unpoison();
             if let Some(s) = sync.as_mut() {
                 s.state_id = (s.state_id + 1) & 0x7fff;
                 s.state_id
@@ -1542,7 +1535,7 @@ fn menu_state_next(me: &Client, wid: u8) -> i32 {
             }
         }
         other => {
-            let mut map = menu_state_ids().lock().unwrap_or_else(|e| e.into_inner());
+            let mut map = menu_state_ids().lock_unpoison();
             let entry = map.entry((me.eid, other)).or_insert(0);
             *entry = (*entry + 1) & 0x7fff;
             *entry
@@ -1561,13 +1554,11 @@ fn container_state_stale(me: &Client, wid: u8, click_state_id: i32) -> bool {
         0 => me.inv_state_id.load(Ordering::Relaxed),
         1 => me
             .chest_sync
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .as_ref()
             .map_or(0, |sync| sync.state_id),
         2 | 3 => menu_state_ids()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(&(me.eid, wid))
             .copied()
             .unwrap_or(0),
@@ -1597,8 +1588,8 @@ fn container_content_body_zero(
 /// authoritative counter advances and every slot is resent, so the client and
 /// server re-agree instead of drifting apart.
 fn resend_container_content(me: &Client, wid: u8) {
-    let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let cursor = me.cursor.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let inv = me.inv.lock_unpoison().clone();
+    let cursor = me.cursor.lock_unpoison().clone();
     let empty = Stack::default();
     let mut q = vec![wid];
     match wid {
@@ -1610,12 +1601,12 @@ fn resend_container_content(me: &Client, wid: u8) {
             }
         }
         1 => {
-            let Some(window) = *me.open_chest.lock().unwrap_or_else(|e| e.into_inner()) else {
+            let Some(window) = *me.open_chest.lock_unpoison() else {
                 return;
             };
             let slots = chest_window_slots(window);
             let state_id = {
-                let mut sync = me.chest_sync.lock().unwrap_or_else(|e| e.into_inner());
+                let mut sync = me.chest_sync.lock_unpoison();
                 let sync = sync.get_or_insert_with(|| ChestSyncState {
                     window,
                     anchor: None,
@@ -1636,7 +1627,7 @@ fn resend_container_content(me: &Client, wid: u8) {
             }
         }
         2 => {
-            let Some((dim, x, y, z)) = *me.open_furnace.lock().unwrap_or_else(|e| e.into_inner()) else {
+            let Some((dim, x, y, z)) = *me.open_furnace.lock_unpoison() else {
                 return;
             };
             write_varint(&mut q, i64::from(menu_state_next(me, 2)));
@@ -1649,7 +1640,7 @@ fn resend_container_content(me: &Client, wid: u8) {
             }
         }
         3 => {
-            let craft9 = me.craft9.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let craft9 = me.craft9.lock_unpoison().clone();
             write_varint(&mut q, i64::from(menu_state_next(me, 3)));
             write_varint(&mut q, 46);
             let result = craft3_result(&craft9).unwrap_or_default();
@@ -1697,21 +1688,21 @@ fn live_valid_quickcraft_type(kind: i32, creative: bool) -> bool {
 }
 fn legacy_slot_may_place(me: &Client, wsl: i16, stack: &Stack) -> bool {
     if wsl < 0 { return false; }
-    if let Some(open) = *me.open_chest.lock().unwrap_or_else(|e| e.into_inner()) {
+    if let Some(open) = *me.open_chest.lock_unpoison() {
         let rows = chest_window_slot_count(open);
         if wsl >= rows + 36 { return false; }
         return !(wsl < rows && open_shulker_window_rows(open).is_some_and(|s| wsl < s)
             && !shulker_menu_slot_accepts(stack.0));
     }
-    if me.open_furnace.lock().unwrap_or_else(|e| e.into_inner()).is_some() { return (3..39).contains(&wsl); }
-    if *me.open_table.lock().unwrap_or_else(|e| e.into_inner()) { return (1..=45).contains(&wsl); }
+    if me.open_furnace.lock_unpoison().is_some() { return (3..39).contains(&wsl); }
+    if *me.open_table.lock_unpoison() { return (1..=45).contains(&wsl); }
     (9..=45).contains(&wsl) || (1..=4).contains(&wsl)
         || ((5..=8).contains(&wsl) && armor_slot_for(stack.0) == wsl)
 }
 fn drag_paint_click(me: &Client, slot: i16, button: i32) {
     let (header, kind) = (quickcraft_header(button), quickcraft_type(button));
-    let carried = me.cursor.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let mut dr = me.drag.lock().unwrap_or_else(|e| e.into_inner());
+    let carried = me.cursor.lock_unpoison().clone();
+    let mut dr = me.drag.lock_unpoison();
     match header {
         0 => { dr.1.clear(); dr.0 = if carried.1 == 0 || kind > 1 { -1 } else { button }; }
         1 => {
@@ -1730,7 +1721,7 @@ fn drag_paint_click(me: &Client, slot: i16, button: i32) {
             dr.0 = -1;
             drop(dr);
             if !active || carried.1 == 0 || painted.is_empty() { return; }
-            let mut cur = me.cursor.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cur = me.cursor.lock_unpoison();
             if cur.1 == 0 { return; }
             let painted_len = painted.len();
             if kind != 2 && i64::from(cur.1) < painted_len as i64 { return; }
@@ -1764,13 +1755,13 @@ fn live_slot_update<R>(
     drop(inputs);
     match &mut session.menu {
         LiveMenu::Brewing => {
-            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let mut store = unified_block_entities().lock_unpoison();
             let (changed, r) = f(store.brewing_stand_mut(anchor?)?.menu.slots.get_mut(idx)?);
             if changed { fx.brewing = true; }
             Some(r)
         }
         LiveMenu::Crafter => {
-            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let mut store = unified_block_entities().lock_unpoison();
             let BlockEntity::Crafter(UnifiedCrafterBe { crafter, .. }) = store.get_mut(anchor?)? else { return None; };
             if idx >= 9 || crafter.disabled[idx] || crafter.loot_table.is_some() { return None; }
             let mut target = crafter.slots().get(idx).and_then(|i| i.as_ref()).and_then(BlockEntityItem::to_stack).unwrap_or_default();
@@ -1834,7 +1825,7 @@ fn live_slot_limit(session: &LiveMenuSession, slot: i16, slots: i16, output: i16
         },
         LiveMenu::Crafter => {
             let Some(key) = session.anchor else { return 0; };
-            let store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let store = unified_block_entities().lock_unpoison();
             let Some(BlockEntity::Crafter(UnifiedCrafterBe { crafter, .. })) = store.get(key) else { return 0; };
             if idx >= 9 || crafter.disabled[idx] || crafter.loot_table.is_some() || BlockEntityItem::from_stack(stack).is_none() { return 0; }
             stack_max_of(stack).min(VANILLA_SLOT_MAX) as u8
@@ -1844,7 +1835,7 @@ fn live_slot_limit(session: &LiveMenuSession, slot: i16, slots: i16, output: i16
     }
 }
 fn live_result_preview(c: &Client, session: &mut LiveMenuSession) -> Stack {
-    let creative = *c.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1;
+    let creative = *c.gm.lock_unpoison() == 1;
     let (anchor, window) = (session.anchor, session.id);
     match &mut session.menu {
         LiveMenu::Anvil(menu) => {
@@ -1864,7 +1855,7 @@ fn live_result_preview(c: &Client, session: &mut LiveMenuSession) -> Stack {
         }).unwrap_or_default(),
         LiveMenu::Crafter => {
             let Some(key) = anchor else { return Stack::default(); };
-            let store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let store = unified_block_entities().lock_unpoison();
             let Some(BlockEntity::Crafter(entry)) = store.get(key) else { return Stack::default(); };
             live_crafter_recipe(entry.crafter.slots()).and_then(|(result, _)| result.to_stack()).unwrap_or_default()
         }
@@ -1885,7 +1876,7 @@ fn live_take_result_raw(
     match &mut session.menu {
         LiveMenu::Anvil(menu) => {
             let name = anvil_hover_name(&menu.left);
-            let creative = *c.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1;
+            let creative = *c.gm.lock_unpoison() == 1;
             let _ = send_player_xp(c, |xp| {
                 if let Some(result) = menu.take_result(&name, xp, creative, |r| receive(r), || Some((world_rng::next_u64() >> 40) as f32 / 16_777_216.0)) {
                     out.wear_anvil = result.damage_anvil;
@@ -1955,7 +1946,7 @@ fn live_take_result_raw(
             }
         }
         LiveMenu::Merchant(id, menu) => {
-            let mut traders = live_wandering_traders().lock().unwrap_or_else(|e| e.into_inner());
+            let mut traders = live_wandering_traders().lock_unpoison();
             let items = MerchantItems(&merchant_item_comps);
             let result = if let Some(trader) = traders.get_mut(id) {
                 menu.active_offer(&trader.offers, &items).and_then(|index| {
@@ -1966,7 +1957,7 @@ fn live_take_result_raw(
                 })
             } else {
                 drop(traders);
-                let mut villagers = live_villagers().lock().unwrap_or_else(|e| e.into_inner());
+                let mut villagers = live_villagers().lock_unpoison();
                 villagers.get_mut(id).and_then(|villager| {
                     let index = menu.active_offer(&villager.offers, &items)?;
                     receive(&villager.offers[index].result).then_some(())?;
@@ -2026,7 +2017,7 @@ fn live_quick_craft(
     cursor: &mut Stack, slot: i16, button: i8, slots: i16, output: i16,
 ) -> LiveSlotEffects {
     let mut fx = LiveSlotEffects::default();
-    let creative = *c.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1;
+    let creative = *c.gm.lock_unpoison() == 1;
     let (old, header, kind) = (session.quickcraft.status, quickcraft_header(i32::from(button)), quickcraft_type(i32::from(button)));
     session.quickcraft.status = header;
     if !((old == 1 && header == 2) || old == header) || cursor.1 == 0 {
@@ -2252,10 +2243,10 @@ fn live_quick_move_fallback(menu: &LiveMenu, source: &Stack, attempted: bool) ->
 }
 fn window0_swap_click(me: &Arc<Client>, slot: i16, hand_slot: i16) -> bool {
     if slot == hand_slot || !(0..=45).contains(&slot) { return false; }
-    let creative = *me.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1;
-    let selected = *me.held.lock().unwrap_or_else(|e| e.into_inner());
-    let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
-    let mut grid = me.craft.lock().unwrap_or_else(|e| e.into_inner());
+    let creative = *me.gm.lock_unpoison() == 1;
+    let selected = *me.held.lock_unpoison();
+    let mut inv = me.inv.lock_unpoison();
+    let mut grid = me.craft.lock_unpoison();
     let (result_slot, armor_slot, grid_slot) = (slot == 0, (5..=8).contains(&slot), (1..=4).contains(&slot));
     let mut target = if result_slot { craft_result(&grid).unwrap_or_default() }
         else if grid_slot { grid.get(&slot).cloned().unwrap_or_default() }
@@ -2304,26 +2295,26 @@ fn window0_swap_click(me: &Arc<Client>, slot: i16, hand_slot: i16) -> bool {
     if changed && !result_slot {
         if grid_slot { if target.1 == 0 { grid.remove(&slot); } else { grid.insert(slot, target); } }
         else if target.1 == 0 { inv.remove(&slot); } else { inv.insert(slot, target); }
-        *me.armor_pts.lock().unwrap_or_else(|e| e.into_inner()) = armor_pts_of(&inv);
+        *me.armor_pts.lock_unpoison() = armor_pts_of(&inv);
     }
     drop(grid);
     drop(inv);
     if changed {
         if result_slot || grid_slot {
-            let grid = me.craft.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let grid = me.craft.lock_unpoison().clone();
             resync_slot(me, 0, 0, &craft_result(&grid).unwrap_or_default());
             for index in 1..=4i16 { resync_slot(me, 0, index, &grid.get(&index).cloned().unwrap_or_default()); }
         } else {
-            let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let inv = me.inv.lock_unpoison().clone();
             resync_slot(me, 0, slot, &inv.get(&slot).cloned().unwrap_or_default());
         }
-        let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let inv = me.inv.lock_unpoison().clone();
         resync_slot(me, 0, hand_slot, &inv.get(&hand_slot).cloned().unwrap_or_default());
         for asl in 5..=8i16 { resync_slot(me, 0, asl, &inv.get(&asl).cloned().unwrap_or_default()); }
     }
     if !drops.is_empty() {
-        let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
-        let (px, py, pz, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let dim = *me.dim.lock_unpoison();
+        let (px, py, pz, ..) = *me.pos.lock_unpoison();
         for stack in drops { drop_live_stack_dim(dim, (px, py + 1.3, pz), stack); }
     }
     if let Some((item, count)) = crafted {
@@ -2440,14 +2431,14 @@ mod lane_3_fix_6_tests {
         let LiveMenu::Anvil(menu) = &session.menu else { panic!("anvil") };
         assert_eq!((menu.left.1, menu.right.1, cursor.1), (3, 3, 1));
         let (dirt, _peer) = crate::effect_tests::client_pair();
-        *dirt.cursor.lock().unwrap_or_else(|e| e.into_inner()) = stack("stone", 2);
+        *dirt.cursor.lock_unpoison() = stack("stone", 2);
         drag_paint_click(&dirt, -999, 0);
         for slot in [9i16, 10, 11] { drag_paint_click(&dirt, slot, 1); }
         drag_paint_click(&dirt, -999, 2);
-        let inv = dirt.inv.lock().unwrap_or_else(|e| e.into_inner());
+        let inv = dirt.inv.lock_unpoison();
         assert_eq!((inv.get(&9).map(|s| s.1), inv.get(&10).map(|s| s.1), inv.get(&11).map(|s| s.1)), (Some(1), Some(1), None));
         drop(inv);
-        assert_eq!(dirt.cursor.lock().unwrap_or_else(|e| e.into_inner()).1, 0);
+        assert_eq!(dirt.cursor.lock_unpoison().1, 0);
     }
     #[test]
     fn window0_swap_and_quick_move_cover_armor_offhand_and_result() {
@@ -2455,26 +2446,26 @@ mod lane_3_fix_6_tests {
         let (me, _peer) = crate::effect_tests::client_pair();
         let me = Arc::new(me);
         {
-            let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inv = me.inv.lock_unpoison();
             inv.insert(36, stack("diamond_helmet", 1));
             inv.insert(9, stack("shield", 1));
         }
         assert!(window0_swap_click(&me, 5, 36));
-        assert_eq!(me.inv.lock().unwrap_or_else(|e| e.into_inner()).get(&5).map(|s| s.0), Some(item("diamond_helmet")));
+        assert_eq!(me.inv.lock_unpoison().get(&5).map(|s| s.0), Some(item("diamond_helmet")));
         {
-            let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
-            let mut grid = me.craft.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inv = me.inv.lock_unpoison();
+            let mut grid = me.craft.lock_unpoison();
             window0_quick_move_slot(&mut inv, &mut grid, 9);
         }
         {
-            let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+            let inv = me.inv.lock_unpoison();
             assert_eq!(inv.get(&45).map(|s| s.0), Some(item("shield")));
             assert!(!inv.contains_key(&9));
         }
-        me.craft.lock().unwrap_or_else(|e| e.into_inner()).insert(1, stack("oak_log", 1));
+        me.craft.lock_unpoison().insert(1, stack("oak_log", 1));
         assert!(window0_swap_click(&me, 0, 36));
-        assert_eq!(me.inv.lock().unwrap_or_else(|e| e.into_inner()).get(&36).map(|s| s.0), Some(item("oak_planks")));
-        assert!(me.craft.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+        assert_eq!(me.inv.lock_unpoison().get(&36).map(|s| s.0), Some(item("oak_planks")));
+        assert!(me.craft.lock_unpoison().is_empty());
     }
     #[test]
     fn anvil_wear_reports_only_the_break_to_air() {

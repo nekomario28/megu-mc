@@ -1,3 +1,4 @@
+use megu_core::MutexExt;
 use super::live_state_test_support::reset_live_load_balancer;
 use super::*;
 
@@ -61,12 +62,12 @@ fn help_reports_specific_usage_and_alias_is_read_only() {
 #[test]
 fn forceload_can_query_negative_chunk_and_remove_all() {
     let _world = world_guard();
-    let previous = std::mem::take(&mut *forceloaded().lock().unwrap_or_else(|e| e.into_inner()));
+    let previous = std::mem::take(&mut *forceloaded().lock_unpoison());
     let ctx = command_context(None);
     let added = run_command_ctx(&ctx, "/forceload add -1 -1", &mut None);
     let queried = run_command_ctx(&ctx, "/forceload query -1 -1", &mut None);
     let removed = run_command_ctx(&ctx, "/forceload remove all", &mut None);
-    *forceloaded().lock().unwrap_or_else(|e| e.into_inner()) = previous;
+    *forceloaded().lock_unpoison() = previous;
     assert!(added.contains("1 chunks"), "{added}");
     assert!(queried.contains("Chunk [-1, -1]") && queried.contains("force loading"), "{queried}");
     assert!(removed.contains("Removed 1"), "{removed}");
@@ -82,11 +83,11 @@ fn entity_selectors_include_live_non_players_and_select_nearest_or_random() {
     let (mut player, _hold) = crate::effect_tests::client_pair();
     player.eid = 4244;
     player.name = "selector-test".into();
-    *player.gm.lock().unwrap_or_else(|e| e.into_inner()) = 1;
-    *player.pos.lock().unwrap_or_else(|e| e.into_inner()) = (0.5, 16.0, 0.5, 0.0, 0.0, false);
+    *player.gm.lock_unpoison() = 1;
+    *player.pos.lock_unpoison() = (0.5, 16.0, 0.5, 0.0, 0.0, false);
     let player_eid = player.eid;
-    clients().lock().unwrap_or_else(|e| e.into_inner()).push(Arc::new(player));
-    drops().lock().unwrap_or_else(|e| e.into_inner()).push(Drop {
+    clients().lock_unpoison().push(Arc::new(player));
+    drops().lock_unpoison().push(Drop {
         eid: 4245,
         x: 1.0,
         y: 16.0,
@@ -98,7 +99,7 @@ fn entity_selectors_include_live_non_players_and_select_nearest_or_random() {
         target: None,
         thrower: None,
     });
-    drops().lock().unwrap_or_else(|e| e.into_inner()).push(Drop {
+    drops().lock_unpoison().push(Drop {
         eid: 4246,
         x: 4.0,
         y: 16.0,
@@ -117,26 +118,26 @@ fn entity_selectors_include_live_non_players_and_select_nearest_or_random() {
         10.0,
         None,
     ));
-    let mob_eid = mobs().lock().unwrap_or_else(|e| e.into_inner()).last().unwrap().eid;
+    let mob_eid = mobs().lock_unpoison().last().unwrap().eid;
 
     {
-        let mut board = scoreboard().lock().unwrap_or_else(|e| e.into_inner());
+        let mut board = scoreboard().lock_unpoison();
         apply_scoreboard_command(&mut board, &["objectives", "add", "selector_test", "dummy"]).unwrap();
         board.set("selector-test", "selector_test", 7).unwrap();
     }
     let player_filter = resolve_selector("@a[name=selector-test,gamemode=creative,level=0,scores={selector_test=7}]", None);
-    scoreboard().lock().unwrap_or_else(|e| e.into_inner()).remove_objective("selector_test");
+    scoreboard().lock_unpoison().remove_objective("selector_test");
     let all_entities = resolve_selector("@e", None);
     let all_players = resolve_selector("@a", None);
     let nearest_item = resolve_selector("@n[type=item]", None);
     let random_item = resolve_selector("@r[type=item]", None);
     let filtered = resolve_selector(r#"@e[type=item,nbt={Item:{id:"minecraft:stone"}},distance=..2,sort=nearest,limit=1]"#, None);
-    tags().lock().unwrap_or_else(|e| e.into_inner()).entry("d:4246".into()).or_default().insert("marked".into());
+    tags().lock_unpoison().entry("d:4246".into()).or_default().insert("marked".into());
     let tagged = resolve_selector("@e[type=item,tag=marked,sort=furthest,limit=1]", None);
-    tags().lock().unwrap_or_else(|e| e.into_inner()).remove("d:4246");
+    tags().lock_unpoison().remove("d:4246");
 
-    clients().lock().unwrap_or_else(|e| e.into_inner()).retain(|c| c.eid != player_eid);
-    drops().lock().unwrap_or_else(|e| e.into_inner()).retain(|d| d.eid != 4245 && d.eid != 4246);
+    clients().lock_unpoison().retain(|c| c.eid != player_eid);
+    drops().lock_unpoison().retain(|d| d.eid != 4245 && d.eid != 4246);
     remove_live_mob(mob_eid);
 
     assert_eq!(player_filter, vec![player_eid.to_string()]);
@@ -182,12 +183,12 @@ fn summon_uses_the_mobs_initial_health() {
         run_command_ctx(&ctx, "/summon minecraft:cow 0 64 0", &mut None),
         "Summoned minecraft:cow"
     );
-    let mobs = mobs().lock().unwrap_or_else(|e| e.into_inner());
+    let mobs = mobs().lock_unpoison();
     let [cow] = mobs.as_slice() else {
         panic!("expected exactly one summoned mob");
     };
     assert_eq!(cow.etype, name_to_etype("cow").unwrap());
-    assert_eq!(*cow.hp.lock().unwrap_or_else(|e| e.into_inner()), 10.0);
+    assert_eq!(*cow.hp.lock_unpoison(), 10.0);
 }
 
 // `/tag <targets> list <tag>` is a console/RCON path: players may only run
@@ -208,8 +209,8 @@ fn tag_list_reports_every_matched_target() {
     first.eid = 81_234_601;
     second.eid = 81_234_602;
     let (ea, eb) = (first.eid, second.eid);
-    clients().lock().unwrap_or_else(|e| e.into_inner()).push(Arc::new(first));
-    clients().lock().unwrap_or_else(|e| e.into_inner()).push(Arc::new(second));
+    clients().lock_unpoison().push(Arc::new(first));
+    clients().lock_unpoison().push(Arc::new(second));
 
     let ctx = CmdCtx {
         me: None,
@@ -222,11 +223,10 @@ fn tag_list_reports_every_matched_target() {
 
     // put the shared registries back the way they were
     clients()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .retain(|c| c.eid != ea && c.eid != eb);
     {
-        let mut tm = tags().lock().unwrap_or_else(|e| e.into_inner());
+        let mut tm = tags().lock_unpoison();
         for st in tm.values_mut() {
             st.remove("repo_test_tag");
         }
@@ -435,7 +435,7 @@ fn operators_persist_and_gate_player_commands() {
     );
     assert_eq!(run(&player, "/time set 123"), "Set time to 123");
 
-    OPERATORS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    OPERATORS.lock_unpoison().clear();
     load_operators(path).unwrap();
     assert!(player_is_admin("FIXTURE_OP"));
     assert!(run(&player, "/op Another").contains("a server operator"));
@@ -519,30 +519,29 @@ fn datapack_reload_replaces_caches_and_replays_the_load_hook() {
     assert_eq!(WORLD_TIME.load(Ordering::Relaxed), 73);
     let enabled = |present| {
         assert_eq!(
-            item_tags().lock().unwrap_or_else(|e| e.into_inner()).contains_key("test:bundle"),
+            item_tags().lock_unpoison().contains_key("test:bundle"),
             present
         );
         assert_eq!(
-            block_tags().lock().unwrap_or_else(|e| e.into_inner()).contains_key("test:bundle"),
+            block_tags().lock_unpoison().contains_key("test:bundle"),
             present
         );
-        assert!(block_tags().lock().unwrap_or_else(|e| e.into_inner()).contains_key("minecraft:logs"));
-        assert_eq!(!json_recipes().lock().unwrap_or_else(|e| e.into_inner()).is_empty(), present);
-        assert_eq!(!json_smelts().lock().unwrap_or_else(|e| e.into_inner()).is_empty(), present);
-        assert_eq!(!loot_tables().lock().unwrap_or_else(|e| e.into_inner()).is_empty(), present);
-        assert_eq!(!mob_loot_tables().lock().unwrap_or_else(|e| e.into_inner()).is_empty(), present);
+        assert!(block_tags().lock_unpoison().contains_key("minecraft:logs"));
+        assert_eq!(!json_recipes().lock_unpoison().is_empty(), present);
+        assert_eq!(!json_smelts().lock_unpoison().is_empty(), present);
+        assert_eq!(!loot_tables().lock_unpoison().is_empty(), present);
+        assert_eq!(!mob_loot_tables().lock_unpoison().is_empty(), present);
         assert_eq!(
-            advancements().lock().unwrap_or_else(|e| e.into_inner()).contains_key("test:first"),
+            advancements().lock_unpoison().contains_key("test:first"),
             present
         );
         assert_eq!(
-            predicates().lock().unwrap_or_else(|e| e.into_inner()).contains_key("test:any"),
+            predicates().lock_unpoison().contains_key("test:any"),
             present
         );
         assert_eq!(
             packs()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .iter()
                 .any(|pack| pack.tick == vec![Arc::<str>::from("test:on_tick")]),
             present
@@ -550,7 +549,7 @@ fn datapack_reload_replaces_caches_and_replays_the_load_hook() {
     };
     enabled(true);
     adv_event("FirstPlayer", "tick", None);
-    assert!(adv_done().lock().unwrap_or_else(|e| e.into_inner())["FirstPlayer"].contains("test:first"));
+    assert!(adv_done().lock_unpoison()["FirstPlayer"].contains("test:first"));
 
     assert_eq!(run("/datapack disable absent"), "Unknown datapack 'absent'");
     assert_eq!(content_revision(), revision + 1);
@@ -559,7 +558,7 @@ fn datapack_reload_replaces_caches_and_replays_the_load_hook() {
     assert_eq!(run("/reload"), "Reloading! (1 pack(s))");
     enabled(false);
     adv_event("SecondPlayer", "tick", None);
-    assert!(!adv_done().lock().unwrap_or_else(|e| e.into_inner()).contains_key("SecondPlayer"));
+    assert!(!adv_done().lock_unpoison().contains_key("SecondPlayer"));
     WORLD_TIME.store(90, Ordering::Relaxed);
 
     assert!(run("/datapack enable test.zip").starts_with("Enabled datapack"));
@@ -567,7 +566,7 @@ fn datapack_reload_replaces_caches_and_replays_the_load_hook() {
     enabled(true);
     assert_eq!(WORLD_TIME.load(Ordering::Relaxed), 73);
     adv_event("SecondPlayer", "tick", None);
-    assert!(adv_done().lock().unwrap_or_else(|e| e.into_inner())["SecondPlayer"].contains("test:first"));
+    assert!(adv_done().lock_unpoison()["SecondPlayer"].contains("test:first"));
 }
 
 #[test]
@@ -874,17 +873,17 @@ fn clear_max_count_applies_per_player_and_zero_only_counts() {
     first.eid = 76301;
     second.eid = 76302;
     let stone = name_to_item("stone").unwrap();
-    first.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(0, (stone, 10, Vec::new()));
-    second.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(0, (stone, 10, Vec::new()));
+    first.inv.lock_unpoison().insert(0, (stone, 10, Vec::new()));
+    second.inv.lock_unpoison().insert(0, (stone, 10, Vec::new()));
     let first = Arc::new(first);
     let second = Arc::new(second);
-    clients().lock().unwrap_or_else(|e| e.into_inner()).extend([first.clone(), second.clone()]);
+    clients().lock_unpoison().extend([first.clone(), second.clone()]);
     let ctx = command_context(None);
     let counted = run_command_ctx(&ctx, "/clear @a stone 0", &mut None);
-    let unchanged = (first.inv.lock().unwrap_or_else(|e| e.into_inner())[&0].1, second.inv.lock().unwrap_or_else(|e| e.into_inner())[&0].1);
+    let unchanged = (first.inv.lock_unpoison()[&0].1, second.inv.lock_unpoison()[&0].1);
     let cleared = run_command_ctx(&ctx, "/clear @a stone 3", &mut None);
-    let remaining = (first.inv.lock().unwrap_or_else(|e| e.into_inner())[&0].1, second.inv.lock().unwrap_or_else(|e| e.into_inner())[&0].1);
-    clients().lock().unwrap_or_else(|e| e.into_inner()).retain(|c| c.eid != first.eid && c.eid != second.eid);
+    let remaining = (first.inv.lock_unpoison()[&0].1, second.inv.lock_unpoison()[&0].1);
+    clients().lock_unpoison().retain(|c| c.eid != first.eid && c.eid != second.eid);
     assert_eq!(counted, "Cleared 20 item(s)");
     assert_eq!(unchanged, (10, 10));
     assert_eq!(cleared, "Cleared 6 item(s)");
@@ -903,14 +902,14 @@ fn enchant_rejects_invalid_levels_and_kill_removes_selected_items() {
     let _world = world_guard();
     let ctx = command_context(None);
     assert_eq!(run_command_ctx(&ctx, "/enchant nobody sharpness nope", &mut None), "Invalid enchantment level");
-    drops().lock().unwrap_or_else(|e| e.into_inner()).push(Drop {
+    drops().lock_unpoison().push(Drop {
         eid: 5251, x: 0.5, y: 16.0, z: 0.5,
         item: name_to_item("stone").unwrap(), cnt: 1, comps: Vec::new(),
         age: 0, target: None, thrower: None,
     });
     let result = run_command_ctx(&ctx, "/kill @e[type=item,nbt={Item:{id:\"minecraft:stone\"}},limit=1]", &mut None);
     assert_eq!(result, "Killed 1");
-    assert!(!drops().lock().unwrap_or_else(|e| e.into_inner()).iter().any(|item| item.eid == 5251));
+    assert!(!drops().lock_unpoison().iter().any(|item| item.eid == 5251));
 }
 
 // ---------- /spreadplayers, /particle, /playsound, raw loot tables (#197) ----------
@@ -919,7 +918,7 @@ fn packet_client(eid: i32, name: &str, x: f64, y: f64, z: f64) -> (Arc<Client>, 
     let (mut client, receiver) = crate::effect_tests::client_pair();
     client.eid = eid;
     client.name = name.into();
-    *client.pos.lock().unwrap_or_else(|e| e.into_inner()) = (x, y, z, 0.0, 0.0, true);
+    *client.pos.lock_unpoison() = (x, y, z, 0.0, 0.0, true);
     receiver
         .set_read_timeout(Some(std::time::Duration::from_millis(300)))
         .unwrap();
@@ -980,10 +979,10 @@ fn spreadplayers_rejects_bad_arguments_and_empty_targets() {
     // `under` at the dimension floor leaves no scannable column, so the
     // 10,000-attempt spread must fail deterministically.
     let (a, _ra) = packet_client(8301, "spread-floor", 0.5, 16.0, 0.5);
-    clients().lock().unwrap_or_else(|e| e.into_inner()).push(a.clone());
+    clients().lock_unpoison().push(a.clone());
     assert!(run("/spreadplayers 0 0 1 10 under -64 false spread-floor")
         .starts_with("Could not spread"));
-    clients().lock().unwrap_or_else(|e| e.into_inner()).retain(|c| c.eid != a.eid);
+    clients().lock_unpoison().retain(|c| c.eid != a.eid);
 }
 
 #[test]
@@ -992,7 +991,7 @@ fn spreadplayers_places_players_and_mobs_deterministically() {
     let _world = world_guard();
     let (a, _ra) = packet_client(8311, "spread-a", 0.5, 16.0, 0.5);
     let (b, _rb) = packet_client(8312, "spread-b", 1.5, 16.0, 0.5);
-    clients().lock().unwrap_or_else(|e| e.into_inner()).extend([a.clone(), b.clone()]);
+    clients().lock_unpoison().extend([a.clone(), b.clone()]);
     assert!(insert_live_mob(
         name_to_etype("cow").unwrap(),
         DimId::Overworld,
@@ -1000,12 +999,11 @@ fn spreadplayers_places_players_and_mobs_deterministically() {
         10.0,
         None,
     ));
-    let mob_eid = mobs().lock().unwrap_or_else(|e| e.into_inner()).last().unwrap().eid;
+    let mob_eid = mobs().lock_unpoison().last().unwrap().eid;
     // Tag the fixture mob so the selector cannot pick up mobs left behind by
     // earlier tests in this process.
     tags()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .entry(format!("e:{mob_eid}"))
         .or_default()
         .insert("spread_fixture".into());
@@ -1014,36 +1012,36 @@ fn spreadplayers_places_players_and_mobs_deterministically() {
     let run = |msg| run_command_ctx(&ctx, msg, &mut None);
     let state = world_rng::saved_state();
     let first = run("/spreadplayers 0 0 5 20 false spread-a spread-b @e[tag=spread_fixture]");
-    let pa = *a.pos.lock().unwrap_or_else(|e| e.into_inner());
-    let pb = *b.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let pa = *a.pos.lock_unpoison();
+    let pb = *b.pos.lock_unpoison();
     let mob_pos = {
-        let mobs = mobs().lock().unwrap_or_else(|e| e.into_inner());
+        let mobs = mobs().lock_unpoison();
         let m = mobs.iter().find(|m| m.eid == mob_eid).unwrap();
-        let p = m.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let p = m.pos.lock_unpoison();
         *p
     };
     // Replay from the same RNG state: vanilla spread is deterministic.
-    *a.pos.lock().unwrap_or_else(|e| e.into_inner()) = (0.5, 16.0, 0.5, 0.0, 0.0, true);
-    *b.pos.lock().unwrap_or_else(|e| e.into_inner()) = (1.5, 16.0, 0.5, 0.0, 0.0, true);
+    *a.pos.lock_unpoison() = (0.5, 16.0, 0.5, 0.0, 0.0, true);
+    *b.pos.lock_unpoison() = (1.5, 16.0, 0.5, 0.0, 0.0, true);
     {
-        let mobs = mobs().lock().unwrap_or_else(|e| e.into_inner());
+        let mobs = mobs().lock_unpoison();
         let m = mobs.iter().find(|m| m.eid == mob_eid).unwrap();
-        *m.pos.lock().unwrap_or_else(|e| e.into_inner()) = (2.0, 16.0, 0.5, 0.0, 0.0);
+        *m.pos.lock_unpoison() = (2.0, 16.0, 0.5, 0.0, 0.0);
     }
     world_rng::restore(state);
     let second = run("/spreadplayers 0 0 5 20 false spread-a spread-b @e[tag=spread_fixture]");
-    let pa2 = *a.pos.lock().unwrap_or_else(|e| e.into_inner());
-    let pb2 = *b.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let pa2 = *a.pos.lock_unpoison();
+    let pb2 = *b.pos.lock_unpoison();
     let mob_pos2 = {
-        let mobs = mobs().lock().unwrap_or_else(|e| e.into_inner());
+        let mobs = mobs().lock_unpoison();
         let m = mobs.iter().find(|m| m.eid == mob_eid).unwrap();
-        let p = m.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let p = m.pos.lock_unpoison();
         *p
     };
 
-    clients().lock().unwrap_or_else(|e| e.into_inner()).retain(|c| c.eid != 8311 && c.eid != 8312);
+    clients().lock_unpoison().retain(|c| c.eid != 8311 && c.eid != 8312);
     remove_live_mob(mob_eid);
-    tags().lock().unwrap_or_else(|e| e.into_inner()).remove(&format!("e:{mob_eid}"));
+    tags().lock_unpoison().remove(&format!("e:{mob_eid}"));
 
     assert!(first.starts_with("Spread 3 entities"), "{first}");
     assert_eq!(first, second);
@@ -1064,10 +1062,10 @@ fn spreadplayers_places_players_and_mobs_deterministically() {
 
     // `under` bounds the surface scan by maxHeight.
     let (c, _rc) = packet_client(8313, "spread-under", 0.5, 16.0, 0.5);
-    clients().lock().unwrap_or_else(|e| e.into_inner()).push(c.clone());
+    clients().lock_unpoison().push(c.clone());
     let under = run("/spreadplayers 0 0 1 10 under 100 false spread-under");
-    let pc = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
-    clients().lock().unwrap_or_else(|e| e.into_inner()).retain(|cl| cl.eid != c.eid);
+    let pc = *c.pos.lock_unpoison();
+    clients().lock_unpoison().retain(|cl| cl.eid != c.eid);
     assert!(under.starts_with("Spread"), "{under}");
     assert!(pc.1 <= 100.0 && pc.1 >= -64.0, "y {}", pc.1);
 }
@@ -1077,7 +1075,7 @@ fn particle_validates_ids_and_encodes_viewer_scoped_packets() {
     let _world = world_guard();
     let (a, mut ra) = packet_client(8321, "particle-a", 0.5, 16.0, 0.5);
     let (b, mut rb) = packet_client(8322, "particle-b", 100.0, 16.0, 0.5);
-    clients().lock().unwrap_or_else(|e| e.into_inner()).extend([a.clone(), b.clone()]);
+    clients().lock_unpoison().extend([a.clone(), b.clone()]);
     let ctx = command_context(None);
     let run = |msg| run_command_ctx(&ctx, msg, &mut None);
 
@@ -1130,7 +1128,7 @@ fn particle_validates_ids_and_encodes_viewer_scoped_packets() {
 
     // `normal` mode uses the 32-block radius: move b to 40 blocks and give it
     // force explicitly through a second viewer selector.
-    *b.pos.lock().unwrap_or_else(|e| e.into_inner()) = (40.5, 16.0, 0.5, 0.0, 0.0, true);
+    *b.pos.lock_unpoison() = (40.5, 16.0, 0.5, 0.0, 0.0, true);
     let ranged = run("/particle flame 0.5 16 0.5 0 0 0 0 1 normal particle-b");
     assert_eq!(ranged, "No players in range");
     let forced = run("/particle flame 0.5 16 0.5 0 0 0 0 1 force particle-b");
@@ -1141,7 +1139,7 @@ fn particle_validates_ids_and_encodes_viewer_scoped_packets() {
     assert_eq!(be_i32(&payload, 41), 1);
     assert!(read_frame(&mut ra).is_none(), "viewer-scoped: a gets nothing");
 
-    clients().lock().unwrap_or_else(|e| e.into_inner()).retain(|c| c.eid != 8321 && c.eid != 8322);
+    clients().lock_unpoison().retain(|c| c.eid != 8321 && c.eid != 8322);
 }
 
 #[test]
@@ -1152,15 +1150,14 @@ fn playsound_validates_arguments_and_encodes_sound_packets() {
     impl std::ops::Drop for Cleanup {
         fn drop(&mut self) {
             clients()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .retain(|c| c.eid != 8331);
             std::env::remove_var("MEGU_ALLOW_PLAYER_ADMIN_COMMANDS");
         }
     }
     let _cleanup = Cleanup;
     let (a, mut ra) = packet_client(8331, "sound-a", 0.5, 16.0, 0.5);
-    clients().lock().unwrap_or_else(|e| e.into_inner()).push(a.clone());
+    clients().lock_unpoison().push(a.clone());
     std::env::set_var("MEGU_ALLOW_PLAYER_ADMIN_COMMANDS", "1");
     let ctx = command_context(Some(a.clone()));
     let run = |msg| run_command_ctx(&ctx, msg, &mut None);
@@ -1233,7 +1230,7 @@ fn playsound_validates_arguments_and_encodes_sound_packets() {
 
     // minVolume: a target outside 16*volume hears the sound re-centred two
     // blocks from itself toward the source, at minVolume.
-    *a.pos.lock().unwrap_or_else(|e| e.into_inner()) = (200.0, 16.0, 0.5, 0.0, 0.0, true);
+    *a.pos.lock_unpoison() = (200.0, 16.0, 0.5, 0.0, 0.0, true);
     let distant = run("/playsound entity.player.levelup @a 0 16 0 1.0 1.0 0.5");
     assert_eq!(distant, "Played sound to 1 player(s)");
     let (_id, payload) = read_frame(&mut ra).expect("minVolume packet");
@@ -1246,7 +1243,7 @@ fn playsound_validates_arguments_and_encodes_sound_packets() {
     assert_eq!(be_f32(&payload, base + 12), 0.5, "minVolume");
     assert_eq!(be_f32(&payload, base + 16), 1.0);
 
-    clients().lock().unwrap_or_else(|e| e.into_inner()).retain(|c| c.eid != 8331);
+    clients().lock_unpoison().retain(|c| c.eid != 8331);
     std::env::remove_var("MEGU_ALLOW_PLAYER_ADMIN_COMMANDS");
 }
 
@@ -1299,7 +1296,7 @@ fn datapack_raw_loot_tables_keep_json_and_follow_reload() {
         loot_table_json("other:no_pools").as_deref(),
         Some(r#"{"note":"raw only, nothing the pool parser keeps"}"#)
     );
-    assert!(!loot_tables().lock().unwrap_or_else(|e| e.into_inner()).contains_key("other:no_pools"));
+    assert!(!loot_tables().lock_unpoison().contains_key("other:no_pools"));
     // Singular and plural folder spellings share the same resource id space.
     assert_eq!(
         loot_table_json("test:plural/only").as_deref(),
@@ -1309,7 +1306,7 @@ fn datapack_raw_loot_tables_keep_json_and_follow_reload() {
     // parsed pool registry agrees with the raw winner.
     let shared = loot_table_json("test:chests/shared").unwrap();
     assert!(shared.contains("\"note\":\"zip\""), "{shared}");
-    assert!(loot_tables().lock().unwrap_or_else(|e| e.into_inner())["test:chests/shared"]
+    assert!(loot_tables().lock_unpoison()["test:chests/shared"]
         .iter()
         .any(|pool| !pool.entries.is_empty()));
     assert!(loot_table_json("test:chests/zipped").unwrap().contains("emerald"));
@@ -1347,19 +1344,19 @@ fn live_commands_dispatch_ban_whitelist_team_tick_locate_random_and_recipe() {
     beta.eid = 8402;
     beta.name = "wl_beta".into();
     let (ea, eb) = (alpha.eid, beta.eid);
-    clients().lock().unwrap_or_else(|e| e.into_inner()).extend([Arc::new(alpha), Arc::new(beta)]);
+    clients().lock_unpoison().extend([Arc::new(alpha), Arc::new(beta)]);
 
     // /ban + /banlist + /pardon reach BanRegistry (and persist under ".").
     assert!(run("/ban wl_alpha").starts_with("Banned wl_alpha"));
-    assert!(ban_registry().lock().unwrap_or_else(|e| e.into_inner()).player_ban("wl_alpha").is_some());
+    assert!(ban_registry().lock_unpoison().player_ban("wl_alpha").is_some());
     assert!(run("/banlist").contains("wl_alpha"));
     assert!(run("/pardon wl_alpha").contains("wl_alpha"));
-    assert!(ban_registry().lock().unwrap_or_else(|e| e.into_inner()).player_ban("wl_alpha").is_none());
+    assert!(ban_registry().lock_unpoison().player_ban("wl_alpha").is_none());
 
     // /whitelist add/on/list/off/remove.
     assert!(run("/whitelist add wl_beta").contains("wl_beta"));
     assert!(run("/whitelist on").contains("turned on"));
-    assert!(whitelist_registry().lock().unwrap_or_else(|e| e.into_inner()).enabled);
+    assert!(whitelist_registry().lock_unpoison().enabled);
     assert!(run("/whitelist list").contains("wl_beta"));
     assert!(run("/whitelist off").contains("turned off"));
     assert!(run("/whitelist remove wl_beta").contains("wl_beta"));
@@ -1393,18 +1390,18 @@ fn live_commands_dispatch_ban_whitelist_team_tick_locate_random_and_recipe() {
     assert!(rolled.is_empty() || rolled.contains("Server rolled"), "{rolled}");
 
     // /recipe give|take against the live recipe universe.
-    recipe_ids().lock().unwrap_or_else(|e| e.into_inner()).insert("fixture:stone".to_owned());
+    recipe_ids().lock_unpoison().insert("fixture:stone".to_owned());
     assert_eq!(run("/recipe give wl_beta fixture:stone"), "Unlocked 1 recipes for wl_beta");
     assert_eq!(run("/recipe take wl_beta fixture:stone"), "Took 1 recipes from wl_beta");
     assert_eq!(run("/recipe give wl_beta fixture:bogus"), "Unknown recipe 'fixture:bogus'");
 
     // Restore every shared registry the test mutated.
     run("/tick unfreeze");
-    teams().lock().unwrap_or_else(|e| e.into_inner()).remove("wl_team").ok();
-    whitelist_registry().lock().unwrap_or_else(|e| e.into_inner()).enabled = false;
-    recipe_ids().lock().unwrap_or_else(|e| e.into_inner()).remove("fixture:stone");
-    recipe_books().lock().unwrap_or_else(|e| e.into_inner()).clear();
-    clients().lock().unwrap_or_else(|e| e.into_inner()).retain(|c| c.eid != ea && c.eid != eb);
+    teams().lock_unpoison().remove("wl_team").ok();
+    whitelist_registry().lock_unpoison().enabled = false;
+    recipe_ids().lock_unpoison().remove("fixture:stone");
+    recipe_books().lock_unpoison().clear();
+    clients().lock_unpoison().retain(|c| c.eid != ea && c.eid != eb);
 }
 
 /// Vanilla `hasPermission(level)`: level-0 players get only the everyone set,
@@ -1426,7 +1423,7 @@ fn live_permission_levels_gate_commands_and_function_return_stops_execution() {
         client.name = name.to_owned();
         client.eid = eid;
         let client = Arc::new(client);
-        clients().lock().unwrap_or_else(|e| e.into_inner()).push(client.clone());
+        clients().lock_unpoison().push(client.clone());
         command_context(Some(client))
     };
     let plain = fixture("perm_none", 8411);
@@ -1434,7 +1431,7 @@ fn live_permission_levels_gate_commands_and_function_return_stops_execution() {
     let level3 = fixture("perm_three", 8413);
     let level4 = fixture("perm_four", 8414);
     {
-        let mut ops = ops_registry().lock().unwrap_or_else(|e| e.into_inner());
+        let mut ops = ops_registry().lock_unpoison();
         ops.entries.clear();
         ops.set("perm_two", 2, false);
         ops.set("perm_three", 3, false);
@@ -1503,7 +1500,7 @@ fn live_permission_levels_gate_commands_and_function_return_stops_execution() {
             "test:w1_macro".to_owned(),
             vec!["$time set $(t)".to_owned()],
         );
-        packs().lock().unwrap_or_else(|e| e.into_inner()).push(Datapack {
+        packs().lock_unpoison().push(Datapack {
             name: "w1test".to_owned(),
             functions,
             load: Vec::new(),
@@ -1523,13 +1520,13 @@ fn live_permission_levels_gate_commands_and_function_return_stops_execution() {
 
     // Restore shared state.
     WORLD_TIME.store(before_time, Ordering::Relaxed);
-    packs().lock().unwrap_or_else(|e| e.into_inner()).retain(|p| p.name != "w1test");
+    packs().lock_unpoison().retain(|p| p.name != "w1test");
     {
-        let mut ops = ops_registry().lock().unwrap_or_else(|e| e.into_inner());
+        let mut ops = ops_registry().lock_unpoison();
         ops.entries.clear();
     }
-    ban_registry().lock().unwrap_or_else(|e| e.into_inner()).players.clear();
-    clients().lock().unwrap_or_else(|e| e.into_inner()).retain(|c| !(8411..=8414).contains(&c.eid));
+    ban_registry().lock_unpoison().players.clear();
+    clients().lock_unpoison().retain(|c| !(8411..=8414).contains(&c.eid));
 }
 
 #[test]
@@ -1551,7 +1548,7 @@ fn execute_non_player_sources_keep_dispatcher_permission_level() {
     let level3 = fixture("perm_three", 8612);
     let console = command_context(None);
     {
-        let mut ops = ops_registry().lock().unwrap_or_else(|e| e.into_inner());
+        let mut ops = ops_registry().lock_unpoison();
         ops.entries.clear();
         ops.set("perm_two", 2, false);
         ops.set("perm_three", 3, false);
@@ -1565,11 +1562,10 @@ fn execute_non_player_sources_keep_dispatcher_permission_level() {
         None,
     );
     let zombie_eid = zombie.eid;
-    mobs().lock().unwrap_or_else(|e| e.into_inner()).push(zombie);
+    mobs().lock_unpoison().push(zombie);
     let mob_eids = || {
         mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .map(|mob| mob.eid)
             .collect::<HashSet<_>>()
@@ -1597,8 +1593,7 @@ fn execute_non_player_sources_keep_dispatcher_permission_level() {
     assert!(denied.contains("permission"), "{denied}");
     assert!(
         ban_registry()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .players
             .iter()
             .all(|entry| !entry.name.eq_ignore_ascii_case("ExecVictim"))
@@ -1682,14 +1677,14 @@ fn w5_console_status_reports_health_and_players_cannot_see_status() {
     player.name = "w5_status_probe".to_owned();
     player.eid = 8461;
     let player = Arc::new(player);
-    clients().lock().unwrap_or_else(|e| e.into_inner()).push(player.clone());
+    clients().lock_unpoison().push(player.clone());
     let pctx = command_context(Some(player));
 
     // A level-0 player is stopped by the permission gate.
     assert!(!run_command_ctx(&pctx, "/status", &mut None).starts_with("Status:"));
     // Even a level-4 player source is not the console: `status` stays
     // console/RCON only.
-    ops_registry().lock().unwrap_or_else(|e| e.into_inner()).set("w5_status_probe", 4, false);
+    ops_registry().lock_unpoison().set("w5_status_probe", 4, false);
     assert_eq!(
         run_command_ctx(&pctx, "/status", &mut None),
         "Unknown command: status"
@@ -1697,11 +1692,10 @@ fn w5_console_status_reports_health_and_players_cannot_see_status() {
 
     // Restore shared state.
     ops_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .entries
         .retain(|e| e.name != "w5_status_probe");
-    clients().lock().unwrap_or_else(|e| e.into_inner()).retain(|c| c.eid != 8461);
+    clients().lock_unpoison().retain(|c| c.eid != 8461);
     reset_live_load_balancer();
 }
 
@@ -1831,8 +1825,7 @@ fn multidim_destroy_and_container_drops_preserve_dimension_identity() {
     let chest = reg.state_of("minecraft:chest", None);
     let diamond = name_to_item("diamond").expect("diamond");
     let before_eids: HashSet<i32> = drops()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .iter()
         .map(|d| d.eid)
         .collect();
@@ -1840,17 +1833,15 @@ fn multidim_destroy_and_container_drops_preserve_dimension_identity() {
     let (mut me, _peer) = crate::effect_tests::client_pair_with_eid(991_234);
     me.name = "multidim_drop_op".to_owned();
     let prev_ops = ops_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .entries
         .clone();
     ops_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .set(&me.name, 4, false);
     let me = Arc::new(me);
-    *me.dim.lock().unwrap_or_else(|e| e.into_inner()) = DimId::Nether;
-    *me.pos.lock().unwrap_or_else(|e| e.into_inner()) = (316.5, 70.0, 310.5, 0.0, 0.0, true);
+    *me.dim.lock_unpoison() = DimId::Nether;
+    *me.pos.lock_unpoison() = (316.5, 70.0, 310.5, 0.0, 0.0, true);
 
     // 1. `/fill ... destroy` and `/setblock ... destroy` in the Nether must emit
     //    their block drops in `DimId::Nether` (neither voided nor sent to Overworld).
@@ -1876,8 +1867,7 @@ fn multidim_destroy_and_container_drops_preserve_dimension_identity() {
     // 2. Breaking a chest in the Nether must spill its contents in `DimId::Nether`.
     set_block_dim(DimId::Nether, 312, 70, 310, chest);
     unified_block_entities()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .insert_container_items(
             (DimId::Nether, 312, 70, 310),
             HashMap::from([(0i16, (diamond, 3u8, Vec::new()))]),
@@ -1888,7 +1878,7 @@ fn multidim_destroy_and_container_drops_preserve_dimension_identity() {
     spawn_frame_drop(DimId::End, [315.5, 70.5, 310.5], &(diamond, 1u8, Vec::new()));
 
     // 4. Closing a container with a carried cursor stack in the Nether drops in `DimId::Nether`.
-    *me.cursor.lock().unwrap_or_else(|e| e.into_inner()) = (diamond, 2u8, Vec::new());
+    *me.cursor.lock_unpoison() = (diamond, 2u8, Vec::new());
     let mut keepalive = connection_limits::KeepaliveState::new(Instant::now());
     let mut keepalive_sent_at = None;
     let mut retry_chunks = false;
@@ -1909,8 +1899,7 @@ fn multidim_destroy_and_container_drops_preserve_dimension_identity() {
     let _ = play_c2s_close_window(&mut cx, &[0]);
 
     let new_drops: Vec<Drop> = drops()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .iter()
         .filter(|d| !before_eids.contains(&d.eid))
         .cloned()
@@ -1950,16 +1939,13 @@ fn multidim_destroy_and_container_drops_preserve_dimension_identity() {
     // Clean up any drops and op entries created by this test.
     let new_ids: HashSet<i32> = new_drops.iter().map(|d| d.eid).collect();
     drops()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .retain(|d| !new_ids.contains(&d.eid));
     drop_dims()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .retain(|eid, _| !new_ids.contains(eid));
     ops_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .entries = prev_ops;
     GR_DO_TILE_DROPS.store(prev_tile_drops, Ordering::Relaxed);
 }
@@ -1967,7 +1953,7 @@ fn multidim_destroy_and_container_drops_preserve_dimension_identity() {
 #[test]
 fn beehive_admission_failure_at_mob_cap_preserves_live_bee() {
     let _guard = crate::world_guard();
-    let prev_mobs = std::mem::take(&mut *mobs().lock().unwrap_or_else(|e| e.into_inner()));
+    let prev_mobs = std::mem::take(&mut *mobs().lock_unpoison());
     let pos = (420, 70, 420);
     let key = (DimId::Overworld, pos.0, pos.1, pos.2);
     // Seed a full beehive (3/3 occupants) so admission fails.
@@ -1985,7 +1971,7 @@ fn beehive_admission_failure_at_mob_cap_preserves_live_bee() {
     let filler = spawn_live_mob(DimId::Overworld, "minecraft:pig", [0.0, 64.0, 0.0], 0.0)
         .expect("filler mob");
     {
-        let mut live = mobs().lock().unwrap_or_else(|e| e.into_inner());
+        let mut live = mobs().lock_unpoison();
         live.push(bee);
         // Saturate `mobs()` to MOB_CAP so a remove-then-repush would have failed.
         while live.len() < MOB_CAP {
@@ -1995,8 +1981,7 @@ fn beehive_admission_failure_at_mob_cap_preserves_live_bee() {
     assert!(!admit_live_bee_into_hive(DimId::Overworld, pos, bee_eid, true));
     assert!(
         mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .iter()
             .any(|m| m.eid == bee_eid),
         "failed hive admission at MOB_CAP must never delete the live bee"
@@ -2004,7 +1989,7 @@ fn beehive_admission_failure_at_mob_cap_preserves_live_bee() {
 
     // Cleanup.
     lock_world_block_entities().remove(key);
-    *mobs().lock().unwrap_or_else(|e| e.into_inner()) = prev_mobs;
+    *mobs().lock_unpoison() = prev_mobs;
     bump_mob_death_epoch();
 }
 
@@ -2048,7 +2033,7 @@ struct LiveMobs(Vec<Arc<Mob>>);
 impl LiveMobs {
     fn take() -> Self {
         Self(std::mem::take(
-            &mut *mobs().lock().unwrap_or_else(|e| e.into_inner()),
+            &mut *mobs().lock_unpoison(),
         ))
     }
 }
@@ -2056,7 +2041,7 @@ impl LiveMobs {
 #[cfg(megu_vanilla_data)]
 impl std::ops::Drop for LiveMobs {
     fn drop(&mut self) {
-        *mobs().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.0);
+        *mobs().lock_unpoison() = std::mem::take(&mut self.0);
         bump_mob_death_epoch();
     }
 }
@@ -2109,7 +2094,7 @@ fn wave1_env_probe_glass_ceiling_and_eye_height_match_vanilla() {
 
 #[test]
 fn wave1_data_entity_root_preserves_live_slime_size() {
-    let prev_mobs = mobs().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let prev_mobs = mobs().lock_unpoison().clone();
     let slime_id = entity_spec_by_name("slime").expect("slime").id;
     insert_live_mob(
         slime_id,
@@ -2119,8 +2104,7 @@ fn wave1_data_entity_root_preserves_live_slime_size() {
         Some(SlimeSize::Medium),
     );
     let slime = mobs()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .last()
         .cloned()
         .expect("inserted slime");
@@ -2134,7 +2118,7 @@ fn wave1_data_entity_root_preserves_live_slime_size() {
         Some(&ExecTag::Int(1)),
         "put_default must not overwrite prefilled Slime Size=1 with 0"
     );
-    *mobs().lock().unwrap_or_else(|e| e.into_inner()) = prev_mobs;
+    *mobs().lock_unpoison() = prev_mobs;
     bump_mob_death_epoch();
 }
 
@@ -2169,7 +2153,7 @@ fn wave1_fall_landing_on_honey_excludes_final_tick_descent() {
         0.0625,
         false,
     );
-    let hp = *villager.hp.lock().unwrap_or_else(|e| e.into_inner());
+    let hp = *villager.hp.lock_unpoison();
     assert!(
         (hp - 18.0).abs() < 1e-4,
         "13.0 accumulated fall onto honey (0.2x) must deal 2 HP (18.0 left), got {hp}"

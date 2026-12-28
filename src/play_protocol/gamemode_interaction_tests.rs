@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
+use megu_core::MutexExt;
 use super::*;
 
 #[cfg(megu_vanilla_data)]
@@ -26,8 +27,7 @@ struct ClientRegistration(std::sync::Arc<Client>);
 impl ClientRegistration {
     fn add(me: &Arc<Client>) -> Self {
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push(me.clone());
         Self(me.clone())
     }
@@ -37,8 +37,7 @@ impl ClientRegistration {
 impl std::ops::Drop for ClientRegistration {
     fn drop(&mut self) {
         clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|client| !Arc::ptr_eq(client, &self.0));
     }
 }
@@ -56,20 +55,20 @@ fn creative_cannot_attack_block_items_start_no_destroy() {
     }
     let (me, _peer) = crate::effect_tests::client_pair();
     let me = Arc::new(me);
-    *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 1;
+    *me.gm.lock_unpoison() = 1;
     let (x, y, z) = (0, 70, 3);
     let stone = name_to_state("stone").unwrap();
     let previous = block_at(x, y, z);
     let now = Instant::now();
     let held_slot = held_player_menu_slot(0);
-    let mut inventory = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+    let mut inventory = me.inv.lock_unpoison();
     let default = name_to_item("stone").unwrap();
     *inventory.entry(held_slot).or_insert((default, 1, Vec::new())) = (default, 1, Vec::new());
     drop(inventory);
 
     let dig = |item: Option<&str>| {
         {
-            let mut inventory = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inventory = me.inv.lock_unpoison();
             match item {
                 Some(name) => {
                     let id = name_to_item(name).expect("held item exists");
@@ -97,7 +96,7 @@ fn creative_cannot_attack_block_items_start_no_destroy() {
         packet.push(1);
         write_varint(&mut packet, 1);
         play_c2s_world_interaction(&mut cx, 0x24, &packet);
-        me.dig.lock().unwrap_or_else(|e| e.into_inner()).take();
+        me.dig.lock_unpoison().take();
         block_at(x, y, z) == stone
     };
     for blocking in [
@@ -121,7 +120,7 @@ fn creative_cannot_attack_block_items_start_no_destroy() {
     }
     assert!(!dig(None), "the bare hand still breaks a block");
     set_block(x, y, z, previous);
-    me.inv.lock().unwrap_or_else(|e| e.into_inner()).remove(&held_slot);
+    me.inv.lock_unpoison().remove(&held_slot);
 }
 
 /// The gate is creative-only: a survival player holding the same sword
@@ -135,7 +134,7 @@ fn survival_sword_still_starts_a_destroy() {
     }
     let (me, _peer) = crate::effect_tests::client_pair();
     let me = Arc::new(me);
-    *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+    *me.gm.lock_unpoison() = 0;
     let (x, y, z) = (0, 70, 2);
     let stone = name_to_state("stone").unwrap();
     let previous = block_at(x, y, z);
@@ -143,8 +142,7 @@ fn survival_sword_still_starts_a_destroy() {
     let held_slot = held_player_menu_slot(0);
     let sword = name_to_item("diamond_sword").unwrap();
     me.inv
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .insert(held_slot, (sword, 1, Vec::new()));
     let now = Instant::now();
     let mut cx = PlayPacketContext {
@@ -163,12 +161,11 @@ fn survival_sword_still_starts_a_destroy() {
     packet.push(1);
     write_varint(&mut packet, 1);
     play_c2s_world_interaction(&mut cx, 0x24, &packet);
-    let pending = me.dig.lock().unwrap_or_else(|e| e.into_inner()).is_some();
-    *me.dig.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let pending = me.dig.lock_unpoison().is_some();
+    *me.dig.lock_unpoison() = None;
     set_block(x, y, z, previous);
     me.inv
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .remove(&held_slot);
     assert!(pending, "a survival sword records a pending dig");
 }
@@ -189,32 +186,31 @@ fn survival_start_then_stop_breaks_the_block() {
     }
     let (me, _peer) = crate::effect_tests::client_pair();
     let me = Arc::new(me);
-    *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+    *me.gm.lock_unpoison() = 0;
     let (x, y, z) = (0, 70, 3);
     let stone = name_to_state("stone").unwrap();
     let previous = block_at(x, y, z);
     set_block(x, y, z, stone);
     let held_slot = held_player_menu_slot(0);
-    me.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(
+    me.inv.lock_unpoison().insert(
         held_slot,
         (name_to_item("diamond_pickaxe").unwrap(), 1, Vec::new()),
     );
 
     // START_DESTROY_BLOCK: the dig is recorded, the world is untouched.
     crate::mod_lifecycle_wire_tests::dig(&me, 0, 0, (x, y, z), 1);
-    let started = me.dig.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+    let started = me.dig.lock_unpoison().is_some();
     let after_start = block_at(x, y, z);
 
     // STOP_DESTROY_BLOCK on the very next packet, long before any
     // tick-derived estimate would have elapsed.
     crate::mod_lifecycle_wire_tests::dig(&me, 0, 2, (x, y, z), 2);
     let after_stop = block_at(x, y, z);
-    let pending = me.dig.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+    let pending = me.dig.lock_unpoison().is_some();
 
     set_block(x, y, z, previous);
     me.inv
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .remove(&held_slot);
     assert!(started, "a survival START records a pending dig");
     assert_eq!(
@@ -234,12 +230,12 @@ fn spectator_cannot_break_blocks() {
     let _guard = world_guard();
     let (me, _peer) = crate::effect_tests::client_pair();
     let me = Arc::new(me);
-    *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 3;
+    *me.gm.lock_unpoison() = 3;
     let (x, y, z) = (0, 70, 1);
     let stone = name_to_state("stone").unwrap();
     let previous = block_at(x, y, z);
     set_block(x, y, z, stone);
-    let drops_before = drops().lock().unwrap_or_else(|e| e.into_inner()).len();
+    let drops_before = drops().lock_unpoison().len();
 
     let now = Instant::now();
     let mut cx = PlayPacketContext {
@@ -259,13 +255,13 @@ fn spectator_cannot_break_blocks() {
         packet.push(1);
         write_varint(&mut packet, status + 1);
         play_c2s_world_interaction(&mut cx, 0x24, &packet);
-        assert!(me.dig.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+        assert!(me.dig.lock_unpoison().is_none());
     }
     finish_block_break(&me, DimId::Overworld, x, y, z, stone);
     let actual = block_at(x, y, z);
     set_block(x, y, z, previous);
     assert_eq!(actual, stone);
-    assert_eq!(drops().lock().unwrap_or_else(|e| e.into_inner()).len(), drops_before);
+    assert_eq!(drops().lock_unpoison().len(), drops_before);
 }
 
 /// The break seam fans the broken block's own `GameEvent` out to a sculk
@@ -284,7 +280,7 @@ fn a_broken_fire_block_vibes_block_destroy_beside_the_extinguish_event() {
     let (me, _peer) = crate::effect_tests::client_pair();
     let me = Arc::new(me);
     let old_rs =
-        std::mem::take(&mut *live_redstone().lock().unwrap_or_else(|e| e.into_inner()));
+        std::mem::take(&mut *live_redstone().lock_unpoison());
     set_block_dim(dim, bx + 1, by, bz, sensor);
     set_block_dim(dim, bx, by, bz, fire);
     finish_block_break(&me, dim, bx, by, bz, fire);
@@ -294,7 +290,7 @@ fn a_broken_fire_block_vibes_block_destroy_beside_the_extinguish_event() {
         .copied();
     set_block_dim(dim, bx + 1, by, bz, air);
     set_block_dim(dim, bx, by, bz, air);
-    *live_redstone().lock().unwrap_or_else(|e| e.into_inner()) = old_rs;
+    *live_redstone().lock_unpoison() = old_rs;
     assert_eq!(destroyed, air, "the fire block must be gone");
     assert_eq!(
         frequency,
@@ -330,12 +326,12 @@ fn sneaking_skips_block_use_only_if_either_hand_has_an_item() {
     let (me, _peer) = crate::effect_tests::client_pair();
     let stack = (name_to_item("stone").unwrap(), 1, Vec::new());
     assert!(!skip_block_use(&me, 0));
-    *me.sneaking.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    *me.sneaking.lock_unpoison() = true;
     assert!(!skip_block_use(&me, 0));
     for slot in [36, OFFHAND_MENU_SLOT] {
-        me.inv.lock().unwrap_or_else(|e| e.into_inner()).insert(slot, stack.clone());
+        me.inv.lock_unpoison().insert(slot, stack.clone());
         assert!(skip_block_use(&me, 0));
-        me.inv.lock().unwrap_or_else(|e| e.into_inner()).remove(&slot);
+        me.inv.lock_unpoison().remove(&slot);
     }
     assert!(!skip_block_use(&me, 0));
 }
@@ -355,11 +351,11 @@ fn block_break_emits_the_2001_level_event_with_the_state_id() {
     }
     let (me, mut peer) = crate::effect_tests::client_pair();
     let me = Arc::new(me);
-    *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+    *me.gm.lock_unpoison() = 0;
     let (x, y, z) = (2, 70, 4);
     // Stand next to the cell so the 64-block `sync_local_world_event` ring
     // reaches this client.
-    *me.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+    *me.pos.lock_unpoison() =
         (x as f64 + 1.5, y as f64, z as f64 + 0.5, 0.0, 0.0, true);
     let stone = name_to_state("stone").unwrap();
     set_block(x, y, z, stone);
@@ -422,19 +418,17 @@ fn local_level_events_never_set_the_global_flag() {
     let me = Arc::new(me);
     let (x, y, z) = (2, 70, 4);
     // Close enough for the 64-block ring in both branches.
-    *me.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+    *me.pos.lock_unpoison() =
         (x as f64 + 1.5, y as f64, z as f64 + 0.5, 0.0, 0.0, true);
     let _registered = ClientRegistration::add(&me);
     let previous_rule = command_gamerules()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .insert("globalSoundEvents", 1);
     sync_world_event(DimId::Overworld, x, y, z, 1023, 0);
     sync_local_world_event(DimId::Overworld, x, y, z, 2001, 7, -1);
     // The rule off: both events ride the local ring.
     command_gamerules()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .insert("globalSoundEvents", 0);
     sync_world_event(DimId::Overworld, x, y, z, 1023, 0);
     sync_local_world_event(DimId::Overworld, x, y, z, 2001, 7, -1);
@@ -442,8 +436,7 @@ fn local_level_events_never_set_the_global_flag() {
     // not leave the gamerule switched for the tests that follow it.
     {
         let mut rules = command_gamerules()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         let _ = match previous_rule {
             Some(value) => rules.insert("globalSoundEvents", value),
             None => rules.remove("globalSoundEvents"),

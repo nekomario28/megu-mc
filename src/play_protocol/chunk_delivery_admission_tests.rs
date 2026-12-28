@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
+use megu_core::MutexExt;
 use super::*;
 
 /// One production send pass: the tick pump's own lock order (`seen → ack →
@@ -6,11 +7,11 @@ use super::*;
 /// `chunk_send_pass_locked` selection. The warm pass is skipped so the
 /// fixture observes admission and delivery, not prefetch timing.
 fn send_pass(client: &Arc<Client>, dim: DimId, window: ChunkWindow) {
-    let view = *client.view.lock().unwrap_or_else(|e| e.into_inner());
-    let mut seen = client.seen.lock().unwrap_or_else(|e| e.into_inner());
-    let mut ack = client.chunk_ack.lock().unwrap_or_else(|e| e.into_inner());
-    let mut sent = client.chunks.lock().unwrap_or_else(|e| e.into_inner());
-    let mut gen = client.gen_sources.lock().unwrap_or_else(|e| e.into_inner());
+    let view = *client.view.lock_unpoison();
+    let mut seen = client.seen.lock_unpoison();
+    let mut ack = client.chunk_ack.lock_unpoison();
+    let mut sent = client.chunks.lock_unpoison();
+    let mut gen = client.gen_sources.lock_unpoison();
     let mut unsent = megu_core::coords::CoordSet::default();
     for c in window.unsent(&sent) {
         unsent.insert(c);
@@ -41,7 +42,7 @@ fn send_pass(client: &Arc<Client>, dim: DimId, window: ChunkWindow) {
 /// cache instead of the delivery pool.
 fn build_frame(client: &Arc<Client>, dim: DimId, (cx, cz): (i32, i32)) {
     let compression = with_sock(&client.sock, |s| socket_compression(s));
-    let mut gen = client.gen_sources.lock().unwrap_or_else(|e| e.into_inner());
+    let mut gen = client.gen_sources.lock_unpoison();
     let _ = cached_chunk_frame(compression, &mut gen, dim, cx, cz, false);
 }
 
@@ -49,7 +50,7 @@ fn pending(client: &Client) -> Vec<(i32, i32)> {
     // `ChunkFeedback` exposes membership, not the set; the window bounds
     // what can be pending, so probe it.
     let window = ChunkWindow::at(0.0, 0.0, 10);
-    let ack = client.chunk_ack.lock().unwrap_or_else(|e| e.into_inner());
+    let ack = client.chunk_ack.lock_unpoison();
     let mut out: Vec<(i32, i32)> = window
         .unsent(&HashSet::new())
         .filter(|c| ack.pending_contains(*c))
@@ -61,8 +62,7 @@ fn pending(client: &Client) -> Vec<(i32, i32)> {
 fn held(client: &Client) -> HashSet<(i32, i32)> {
     client
         .chunks
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .clone()
 }
 
@@ -85,8 +85,7 @@ fn prepare() -> Option<(Arc<Client>, DimId, std::net::TcpStream)> {
     let dim = DimId::Overworld;
     clear_chunk_caches_for_tests();
     chunk_packet_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .clear();
     let (client, peer) = crate::effect_tests::client_pair();
     Some((Arc::new(client), dim, peer))
@@ -100,7 +99,7 @@ fn prepare() -> Option<(Arc<Client>, DimId, std::net::TcpStream)> {
 /// and streams once its frame exists.
 #[test]
 fn window_chunks_beyond_the_login_ring_enter_pending_and_stream() {
-    let _world = WORLD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _world = WORLD_TEST_LOCK.lock_unpoison();
     let _gen_guard = crate::worldgen::lock_gen_for_tests();
     let Some((client, dim, _peer)) = prepare() else {
         return;
@@ -110,7 +109,7 @@ fn window_chunks_beyond_the_login_ring_enter_pending_and_stream() {
 
     // Pass one: every frame cache cold, `gen` empty — the state that used
     // to starve the window. Every owed column is admitted anyway.
-    *client.gen_sources.lock().unwrap_or_else(|e| e.into_inner()) = GenSources::new();
+    *client.gen_sources.lock_unpoison() = GenSources::new();
     TICK_IDX.fetch_add(1, Ordering::Relaxed);
     send_pass(&client, dim, window);
     assert!(
@@ -128,8 +127,7 @@ fn window_chunks_beyond_the_login_ring_enter_pending_and_stream() {
     // single pass may cover the whole window instead of the nearest nine.
     client
         .chunk_ack
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .acknowledge(&64.0f32.to_be_bytes())
         .expect("chunk batch acknowledgement");
 
@@ -156,14 +154,14 @@ fn window_chunks_beyond_the_login_ring_enter_pending_and_stream() {
 /// the observable half of that fallback.
 #[test]
 fn stalled_window_chunk_is_reported_and_forced_after_the_bounded_wait() {
-    let _world = WORLD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _world = WORLD_TEST_LOCK.lock_unpoison();
     let _gen_guard = crate::worldgen::lock_gen_for_tests();
     let Some((client, dim, _peer)) = prepare() else {
         return;
     };
     let window = ChunkWindow::at(0.0, 0.0, 0);
 
-    *client.gen_sources.lock().unwrap_or_else(|e| e.into_inner()) = GenSources::new();
+    *client.gen_sources.lock_unpoison() = GenSources::new();
     TICK_IDX.fetch_add(1, Ordering::Relaxed);
     send_pass(&client, dim, window);
     let (reported, forced) = chunk_stall_counts();

@@ -51,8 +51,7 @@ fn chunk_stall_sweep(
     tick: u64,
 ) -> HashSet<(i32, i32)> {
     let mut marks = chunk_stall_marks()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     // A column that was delivered or left the window closes its episode, so a
     // later stall starts from a fresh `since` and reports again.
     marks.retain(|&(e, cx, cz), _| e != eid || owed.contains(&(cx, cz)));
@@ -102,8 +101,7 @@ fn chunk_stall_note_unresolved(eid: i32, unresolved: &[(i32, i32)], tick: u64) {
         return;
     }
     let mut marks = chunk_stall_marks()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     for &c in unresolved {
         marks.entry((eid, c.0, c.1)).or_insert(ChunkStallMark {
             since: tick,

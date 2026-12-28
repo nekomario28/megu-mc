@@ -28,6 +28,7 @@
 //! mechanics can be tested with a stub job exactly like `stream_gen`'s queue.
 //! `FrameJob`/`FrameOutcome` and the `0x27` build live with the send loop.
 
+use megu_core::MutexExt;
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -67,7 +68,7 @@ impl<R> Ticket<R> {
     /// the fixture the resolution semantics are pinned with.
     #[cfg(test)]
     pub(crate) fn wait(&self) -> Option<Arc<R>> {
-        let mut outcome = self.0.outcome.lock().unwrap_or_else(|e| e.into_inner());
+        let mut outcome = self.0.outcome.lock_unpoison();
         loop {
             if let Some(done) = &*outcome {
                 return done.clone().ok();
@@ -83,7 +84,7 @@ impl<R> Ticket<R> {
     /// behind a slow build (vanilla `channelInactive` removes the session
     /// immediately).
     pub(crate) fn wait_timeout(&self, dur: std::time::Duration) -> Option<Option<Arc<R>>> {
-        let mut outcome = self.0.outcome.lock().unwrap_or_else(|e| e.into_inner());
+        let mut outcome = self.0.outcome.lock_unpoison();
         loop {
             if let Some(done) = &*outcome {
                 return Some(done.clone().ok());
@@ -107,8 +108,7 @@ impl<R> Ticket<R> {
     pub(crate) fn poll(&self) -> Option<Option<Arc<R>>> {
         self.0
             .outcome
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .clone()
             .map(|done| done.ok())
     }
@@ -119,8 +119,7 @@ impl<R> Ticket<R> {
     fn peek(&self) -> Option<Result<Arc<R>, ()>> {
         self.0
             .outcome
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .clone()
     }
 }
@@ -151,12 +150,12 @@ struct Shared<K, J, R> {
 
 impl<K: Eq + Hash, J, R> Shared<K, J, R> {
     fn lock(&self) -> std::sync::MutexGuard<'_, PoolState<K, J, R>> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+        self.state.lock_unpoison()
     }
 
     /// Resolve a ticket so waiters fall back instead of hanging.
     fn resolve(ticket: &TicketInner<R>, outcome: Result<Arc<R>, ()>) {
-        *ticket.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
+        *ticket.outcome.lock_unpoison() = Some(outcome);
         ticket.ready.notify_all();
     }
 
@@ -249,7 +248,7 @@ impl<K: Eq + Hash + Copy + Send + 'static, J: Send + 'static, R: Send + Sync + '
     fn ensure_spawned(&self) -> bool {
         let mut spawned_any = false;
         self.spawned.get_or_init(|| {
-            let mut handles = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+            let mut handles = self.handles.lock_unpoison();
             for i in 0..self.workers {
                 let shared = Arc::clone(&self.shared);
                 match std::thread::Builder::new()
@@ -266,7 +265,7 @@ impl<K: Eq + Hash + Copy + Send + 'static, J: Send + 'static, R: Send + Sync + '
         });
         // OnceLock caches the attempt, not the outcome: if every spawn failed
         // `handles` is empty and requests must degrade to inline builds.
-        spawned_any || !self.handles.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        spawned_any || !self.handles.lock_unpoison().is_empty()
     }
 
     /// Enqueue `job` for `key`, or return the live ticket a racing requester
@@ -345,7 +344,7 @@ impl<K: Eq + Hash + Copy + Send + 'static, J: Send + 'static, R: Send + Sync + '
             }
         }
         self.shared.work_cv.notify_all();
-        let mut handles = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+        let mut handles = self.handles.lock_unpoison();
         for h in handles.drain(..) {
             let _ = h.join();
         }
@@ -464,7 +463,7 @@ mod tests {
     fn run(job: Job) -> Option<u64> {
         job.started.fetch_add(1, Ordering::Relaxed);
         if let Some(gate) = &job.gate {
-            let mut open = gate.0.lock().unwrap_or_else(|e| e.into_inner());
+            let mut open = gate.0.lock_unpoison();
             while !*open {
                 open = gate.1.wait(open).unwrap_or_else(|e| e.into_inner());
             }
@@ -524,7 +523,7 @@ mod tests {
         // The build is still parked: every waiter must see the same ticket
         // resolving once, not four builds.
         assert_eq!(pool.in_flight_len(), 1);
-        *gate.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        *gate.0.lock_unpoison() = true;
         gate.1.notify_all();
         for t in tickets {
             assert_eq!(t.wait().as_deref(), Some(&70));
@@ -558,7 +557,7 @@ mod tests {
             None,
             "a gated build must report pending, not block"
         );
-        *gate.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        *gate.0.lock_unpoison() = true;
         gate.1.notify_all();
         assert_eq!(
             ticket
@@ -598,7 +597,7 @@ mod tests {
         assert!(parked.peek().is_none());
         assert_eq!(second.wait().as_deref(), Some(&20));
         assert!(parked.peek().is_none(), "parked job still unresolved");
-        *gate.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        *gate.0.lock_unpoison() = true;
         gate.1.notify_all();
         assert_eq!(parked.wait().as_deref(), Some(&10));
         pool.shutdown();
@@ -692,7 +691,7 @@ mod tests {
         // One running, one pending — the bound is reached, so the next request
         // degrades to the caller's inline path instead of queueing past it.
         assert!(pool.request(3, job(3)).is_none());
-        *gate.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        *gate.0.lock_unpoison() = true;
         gate.1.notify_all();
         assert_eq!(a.wait().as_deref(), Some(&10));
         assert!(b.wait().is_none(), "a failed job resolves as a fallback");
@@ -724,7 +723,7 @@ mod tests {
         std::thread::scope(|s| {
             s.spawn(|| pool.shutdown());
             assert!(queued.wait().is_none(), "shutdown resolves the queue as failed");
-            *gate.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            *gate.0.lock_unpoison() = true;
             gate.1.notify_all();
             assert_eq!(running.wait().as_deref(), Some(&10));
         });
@@ -760,7 +759,7 @@ mod tests {
             .unwrap();
         drop(stale);
         let live = pool.request(3, job(3)).unwrap();
-        *gate.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        *gate.0.lock_unpoison() = true;
         gate.1.notify_all();
         assert_eq!(running.wait().as_deref(), Some(&10));
         assert_eq!(live.wait().as_deref(), Some(&30));

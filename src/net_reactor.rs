@@ -44,6 +44,7 @@
 //! | `MEGU_NET_HANDSHAKE_TIMEOUT_SECS` | the login timeout | wall-clock budget before a silent socket is evicted |
 //! | `MEGU_NET_DISPATCH_TIMEOUT_SECS` | the handshake timeout | longest a ready socket may wait for a free worker |
 
+use megu_core::MutexExt;
 use std::collections::VecDeque;
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
@@ -330,7 +331,7 @@ impl Pool {
         self.closed.store(true, Ordering::Release);
         // Taking the lock serialises with a worker between its empty check and
         // its wait, so no worker can miss the wakeup and sleep forever.
-        drop(self.jobs.lock().unwrap_or_else(|e| e.into_inner()));
+        drop(self.jobs.lock_unpoison());
         self.ready.notify_all();
     }
 }
@@ -357,7 +358,7 @@ fn worker_loop(pool: Arc<Pool>) {
     pool.stats.workers.fetch_add(1, Ordering::SeqCst);
     loop {
         let job = {
-            let mut jobs = pool.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            let mut jobs = pool.jobs.lock_unpoison();
             loop {
                 if let Some(job) = jobs.pop_front() {
                     break Some(job);
@@ -605,8 +606,7 @@ impl Reactor {
         };
         self.pool
             .jobs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .push_back(job);
         self.pool.ready.notify_one();
     }
@@ -797,7 +797,7 @@ mod tests {
     ) -> Arc<dyn PeerAdmission> {
         Arc::new(move |ip: IpAddr| -> Option<Box<dyn Send>> {
             {
-                let mut counts = held.lock().unwrap_or_else(|e| e.into_inner());
+                let mut counts = held.lock_unpoison();
                 let count = counts.entry(ip).or_insert(0);
                 if *count >= limit {
                     return None;
@@ -818,7 +818,7 @@ mod tests {
 
     impl Drop for HeldSlot {
         fn drop(&mut self) {
-            let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+            let mut held = self.held.lock_unpoison();
             if let Some(count) = held.get_mut(&self.ip) {
                 *count = count.saturating_sub(1);
                 if *count == 0 {
@@ -848,8 +848,7 @@ mod tests {
                 let refusals = Arc::clone(&refusals);
                 Arc::new(move |peer: &str, why: &str| {
                     refusals
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .lock_unpoison()
                         .push(format!("{peer}: {why}"));
                 })
             };
@@ -883,8 +882,7 @@ mod tests {
 
         fn refusal_log(&self) -> Vec<String> {
             self.refusals
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .clone()
         }
 
@@ -1115,8 +1113,7 @@ mod tests {
         assert!(wait_until(WAIT, || harness.stats.active() == 0));
         assert!(
             wait_until(WAIT, || held
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .is_empty()),
             "the gate slots are released when the connection ends"
         );

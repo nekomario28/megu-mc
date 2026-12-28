@@ -177,7 +177,7 @@ fn chunk_packet_revision(
 /// per-packet `send_packet` lookup is not repeated per chunk.
 fn socket_compression(s: &TcpStream) -> Option<usize> {
     let state = wire_state(socket_key(s))?;
-    let compression = state.lock().unwrap_or_else(|e| e.into_inner()).compression;
+    let compression = state.lock_unpoison().compression;
     compression
 }
 
@@ -260,8 +260,7 @@ fn lookup_cached_frame(
     compression: Option<usize>,
 ) -> Option<(Arc<[u8]>, Vec<((i32, i32, i32), u8)>)> {
     let found = chunk_packet_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .lookup_frame(generation, key, revision, compression)?;
     match found {
         connection_limits::CachedFrameLookup::Ready(frame, emitters) => Some((frame, emitters)),
@@ -272,8 +271,7 @@ fn lookup_cached_frame(
             let frame: Arc<[u8]> =
                 Arc::from(connection_limits::encode_compressed_frame(body, threshold));
             let mut cache = chunk_packet_cache()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             let frame = cache.insert_framed(
                 generation,
                 key,
@@ -373,7 +371,7 @@ fn build_chunk_frame_inline(
         }
         return frame;
     }
-    let mut cache = chunk_packet_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let mut cache = chunk_packet_cache().lock_unpoison();
     cache.insert_framed(
         plan.generation,
         plan.key,
@@ -510,7 +508,7 @@ fn run_frame_job(job: FrameJob) -> Option<FrameOutcome> {
     // a throwaway `Plain` buffer.
     let frame = connection_limits::ChunkPacketCache::frame_uncached(&packet, job.compression);
     let frame = {
-        let mut cache = chunk_packet_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = chunk_packet_cache().lock_unpoison();
         cache.insert_framed(
             job.plan.generation,
             job.plan.key,
@@ -671,7 +669,7 @@ const CHUNK_WAIT_PROBE: Duration = Duration::from_millis(200);
 /// this socket for a block-entity update cannot deadlock against a stalled
 /// delivery wait (the W12 `sock → SAVE_LOCK → sock` cycle).
 fn with_sock<T>(sock: &Mutex<TcpStream>, f: impl FnOnce(&mut TcpStream) -> T) -> T {
-    let mut guard = sock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = sock.lock_unpoison();
     f(&mut guard)
 }
 
@@ -1134,8 +1132,7 @@ fn stream_chunks(
     // `news` warmed at boot or by peer joins) before lookup so initial join
     // hits Pass-2 pre-lit frames with full 3x3 cross-chunk block light.
     chunk_packet_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .seed_emitters(current_gen_seq(), dim, occluded, &news, gen);
     // The default arm builds misses on the bounded async delivery pool: cache
     // hits write immediately, misses build on background workers while earlier
@@ -1321,8 +1318,8 @@ fn maybe_play_player_levelup_sound(me: &Client, old_level: i32, new_level: i32) 
     player_last_xp_levels()
         .insert(me.eid, new_level);
     if new_level > old_level && new_level > 0 && (old_level / 5) < (new_level / 5) {
-        let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
-        let (px, py, pz, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let dim = *me.dim.lock_unpoison();
+        let (px, py, pz, ..) = *me.pos.lock_unpoison();
         let volume = (new_level.min(30) as f32 / 30.0) * 0.75;
         play_world_sound(
             dim,
@@ -1360,8 +1357,8 @@ fn player_levelup_sound_tick(cls: &[Arc<Client>]) {
         }
     }
     for (c, new_level) in leveled {
-        let dim = *c.dim.lock().unwrap_or_else(|e| e.into_inner());
-        let (px, py, pz, ..) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let dim = *c.dim.lock_unpoison();
+        let (px, py, pz, ..) = *c.pos.lock_unpoison();
         let volume = (new_level.min(30) as f32 / 30.0) * 0.75;
         play_world_sound(
             dim,
@@ -1840,7 +1837,7 @@ fn decode_teleport_to_entity(body: &[u8]) -> Option<[u8; 16]> {
 /// section shares: `hasPermissions(2)` plus creative mode.
 fn sender_gamemaster_permitted(me: &Client) -> bool {
     client_permission_level(me) >= 2
-        && *me.gm.lock().unwrap_or_else(|e| e.into_inner()) == 1
+        && *me.gm.lock_unpoison() == 1
 }
 
 /// `BuiltInRegistries.BLOCK_ENTITY_TYPE` names of the two blocks whose editor

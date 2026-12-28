@@ -38,6 +38,7 @@
 //! `canPassThrough (:330-332)` — [`Context::can_pass`] — is the same face gate with the
 //! cell-level tests around it, so the horizontal spread and the slope search ask it there
 //! too.
+use megu_core::RwLockExt;
 use megu_core::coords::CoordMap;
 use megu_core::ext_gate::ExtGate;
 use megu_core::id::ResourceLocation;
@@ -1462,7 +1463,7 @@ impl CustomFluidRegistry {
         }
         let mut spec = spec.clamped();
         spec.id = id.as_str().to_string();
-        let mut table = self.table().write().unwrap_or_else(|e| e.into_inner());
+        let mut table = self.table().write_unpoison();
         if let Some(&registered) = table.by_name.get(&spec.id) {
             return Some(registered);
         }
@@ -1486,8 +1487,7 @@ impl CustomFluidRegistry {
             return None;
         }
         self.table()
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .read_unpoison()
             .fluids
             .get(usize::from(id))
             .cloned()
@@ -1500,8 +1500,7 @@ impl CustomFluidRegistry {
         }
         let name = ResourceLocation::parse(name.trim()).ok()?;
         self.table()
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
+            .read_unpoison()
             .by_name
             .get(name.as_str())
             .copied()
@@ -1511,7 +1510,7 @@ impl CustomFluidRegistry {
     /// contributes its fluid types again.
     pub(crate) fn clear(&self) {
         {
-            let mut table = self.table().write().unwrap_or_else(|e| e.into_inner());
+            let mut table = self.table().write_unpoison();
             table.fluids.clear();
             table.by_name.clear();
         }

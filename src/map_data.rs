@@ -581,9 +581,9 @@ pub(crate) fn map_inventory_tick(c: &Client) {
     let Some(facts) = map_color_facts() else {
         return;
     };
-    let held = *c.held.lock().unwrap_or_else(|e| e.into_inner());
+    let held = *c.held.lock_unpoison();
     let (main, off) = {
-        let inv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
+        let inv = c.inv.lock_unpoison();
         (
             inv.get(&held_player_menu_slot(held))
                 .cloned()
@@ -592,10 +592,10 @@ pub(crate) fn map_inventory_tick(c: &Client) {
         )
     };
     let (px, _, pz, ..) = {
-        let p = c.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let p = c.pos.lock_unpoison();
         *p
     };
-    let dim = *c.dim.lock().unwrap_or_else(|e| e.into_inner());
+    let dim = *c.dim.lock_unpoison();
     if map_stack_id(&main).is_some() {
         map_tick_map(c, reg, facts, &main, true, dim, (px, pz));
     }
@@ -625,7 +625,7 @@ fn map_tick_map(
     // the selected hotbar stack or the offhand stack.
     let carried = selected || offhand_holds(c, stack);
     let (rect, decorations) = {
-        let mut holders = map_holders().lock().unwrap_or_else(|e| e.into_inner());
+        let mut holders = map_holders().lock_unpoison();
         let key = (c.eid, map_id);
         if holders.len() >= MAX_MAP_HOLDERS && !holders.contains_key(&key) {
             // Bounded: a session carrying more maps than the ceiling drops an
@@ -684,8 +684,7 @@ fn map_scans(locked: bool, carried: bool, same_dimension: bool) -> bool {
 /// `player.getOffhandItem() == stack`: the offhand half of the `inventoryTick` gate.
 fn offhand_holds(c: &Client, stack: &Stack) -> bool {
     c.inv
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&OFFHAND_MENU_SLOT)
         .is_some_and(|off| off == stack)
 }
@@ -720,7 +719,7 @@ fn send_map_item_data(
         return;
     };
     let _ = send_packet(
-        &mut c.sock.lock().unwrap_or_else(|e| e.into_inner()),
+        &mut c.sock.lock_unpoison(),
         0x2c,
         payload,
     );

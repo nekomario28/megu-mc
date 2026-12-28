@@ -33,7 +33,7 @@ mod play_wire_test_support {
     ) {
         if let Some(dim) = audience
             .first()
-            .map(|client| *client.dim.lock().unwrap_or_else(|e| e.into_inner()))
+            .map(|client| *client.dim.lock_unpoison())
         {
             broadcast_chunk_dim_in(dim, audience, cx, cz, mk);
         }
@@ -271,7 +271,7 @@ mod mod_lifecycle_wire_tests {
     }
 
     fn hold(me: &Client, slot: i16, item: &str, comps: Comps) {
-        *me.inv.lock().unwrap_or_else(|e| e.into_inner()) = HashMap::from([(
+        *me.inv.lock_unpoison() = HashMap::from([(
             held_player_menu_slot(slot),
             (name_to_item(item).unwrap(), 2, comps),
         )]);
@@ -282,13 +282,12 @@ mod mod_lifecycle_wire_tests {
     /// test restores the process-wide store on the way out.
     fn install_item_tag(tag: &str, members: &[&str]) -> Option<Vec<String>> {
         item_tags()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(tag.to_string(), members.iter().map(|m| (*m).to_string()).collect())
     }
 
     fn restore_item_tag(tag: &str, previous: Option<Vec<String>>) {
-        let mut tags = item_tags().lock().unwrap_or_else(|e| e.into_inner());
+        let mut tags = item_tags().lock_unpoison();
         match previous {
             Some(members) => {
                 tags.insert(tag.to_string(), members);
@@ -301,8 +300,7 @@ mod mod_lifecycle_wire_tests {
 
     fn held_count(me: &Client, slot: i16) -> Option<u8> {
         me.inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .get(&held_player_menu_slot(slot))
             .map(|stack| stack.1)
     }
@@ -402,7 +400,7 @@ mod mod_lifecycle_wire_tests {
         let me = Arc::new(me);
         // Creative `START_DESTROY_BLOCK` is the insta-mine path: the first
         // packet breaks the block, so nothing here depends on dig timing.
-        *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 1;
+        *me.gm.lock_unpoison() = 1;
         let cell = (0, 70, 1);
         let stone = name_to_state("stone").unwrap();
         let previous = block_at(cell.0, cell.1, cell.2);

@@ -183,7 +183,7 @@ fn spawn_mob(m: &Mob) -> Vec<u8> {
             let _ = live_mod_roll_halloween_headgear(spec.name, 1, 1, 1.0);
         }
     }
-    let (x, y, z, yaw, pitch) = *m.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let (x, y, z, yaw, pitch) = *m.pos.lock_unpoison();
     let mut p = Vec::new();
     write_varint(&mut p, m.eid as i64);
     p.extend_from_slice(&m.uuid);
@@ -202,7 +202,7 @@ fn spawn_mob(m: &Mob) -> Vec<u8> {
 /// The live `Mob` keeps the direction in its yaw, which the placement path only
 /// ever writes for the four horizontal faces.
 fn spawn_live_painting(m: &Mob) -> Vec<u8> {
-    let (x, y, z, yaw, pitch) = *m.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let (x, y, z, yaw, pitch) = *m.pos.lock_unpoison();
     let mut p = Vec::new();
     write_varint(&mut p, m.eid as i64);
     p.extend_from_slice(&m.uuid);
@@ -381,10 +381,10 @@ fn play_world_sound_except(
         if exclude_eid == Some(c.eid) {
             continue;
         }
-        if *c.dim.lock().unwrap_or_else(|e| e.into_inner()) != dim {
+        if *c.dim.lock_unpoison() != dim {
             continue;
         }
-        let (px, py, pz, ..) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let (px, py, pz, ..) = *c.pos.lock_unpoison();
         if !connection_limits::within_broadcast_range(px, py, pz, x, y, z, radius) {
             continue;
         }
@@ -862,8 +862,7 @@ fn load_registry_overlays(base: &std::path::Path) -> Result<Vec<Vec<u8>>, String
     // The built-in pack is the base. User packs follow in the server's pack order.
     sources.sort_by_key(|(name, _, _)| name != "vanilla");
     let disabled = disabled_datapacks()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .clone();
     let mut packs = Vec::new();
     if !sources.iter().any(|(name, _, _)| name == "vanilla") {
@@ -1413,7 +1412,7 @@ fn append_custom_dimension_types(config: &mut [(i64, Vec<u8>)]) {
             appended.push((spec.type_key, entry));
         }
         {
-            let mut table = dim_type_entry_ids().lock().unwrap_or_else(|e| e.into_inner());
+            let mut table = dim_type_entry_ids().lock_unpoison();
             for spec in &specs {
                 if let Some(&index) = ids.get(spec.type_key) {
                     table.insert(spec.type_key, index);

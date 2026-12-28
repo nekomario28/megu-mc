@@ -217,24 +217,21 @@ fn mod_respawn_registry() -> &'static Mutex<ModRespawnRegistry> {
 /// after the registry guard is released, so the two acquisitions never overlap.
 fn mod_respawn_record_hook_fire(hook_id: &str) {
     let mut registry = mod_respawn_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     *registry.fires.entry(hook_id.to_string()).or_default() += 1;
 }
 
 /// Record the point the last `RespawnPoint` dispatch answered.
 fn mod_respawn_record_point(point: Option<LiveRespawnPosition>) {
     let mut registry = mod_respawn_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     registry.last_point = point;
 }
 
 /// Record the position the last `Respawn` dispatch answered.
 fn mod_respawn_record_respawn(point: LiveRespawnPosition) {
     let mut registry = mod_respawn_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     registry.last_respawn = Some(point);
 }
 
@@ -272,8 +269,7 @@ pub fn register_mod_respawn_block_role(rule: ModRespawnBlockRoleRule) -> bool {
         return false;
     }
     let mut registry = mod_respawn_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     let source = source.as_deref();
     let registered = if target.starts_with('#') {
         match source {
@@ -309,8 +305,7 @@ pub fn register_mod_respawn_point_hook(priority: i32, hook: ModRespawnPointHook)
         return false;
     }
     let mut registry = mod_respawn_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     if registry.point_hooks.register(priority, hook).is_err() {
         return false;
     }
@@ -329,8 +324,7 @@ pub fn register_mod_respawn_hook(priority: i32, hook: ModRespawnHook) -> bool {
         return false;
     }
     let mut registry = mod_respawn_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     if registry.respawn_hooks.register(priority, hook).is_err() {
         return false;
     }
@@ -342,8 +336,7 @@ pub fn register_mod_respawn_hook(priority: i32, hook: ModRespawnHook) -> bool {
 /// half. The seam parks under the registry guard unless a hook remains.
 pub fn clear_mod_respawn_block_roles() {
     let mut registry = mod_respawn_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     registry.roles.clear();
     registry.sync_gates();
 }
@@ -353,8 +346,7 @@ pub fn clear_mod_respawn_block_roles() {
 /// another mod's rows with it.
 pub fn clear_mod_respawn_block_roles_from(source: &str) -> usize {
     let mut registry = mod_respawn_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     let removed = registry.roles.remove_by_source(source);
     registry.sync_gates();
     removed
@@ -364,8 +356,7 @@ pub fn clear_mod_respawn_block_roles_from(source: &str) -> usize {
 /// to the one-load fast path and the ledger starts over.
 pub fn clear_mod_respawn_hooks() {
     let mut registry = mod_respawn_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     registry.clear();
 }
 
@@ -382,8 +373,7 @@ pub fn live_mod_respawn_role_for(
         return None;
     }
     let registry = mod_respawn_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     registry
         .roles
         .resolve(&canonical_resource_id(block), block_tags)
@@ -403,8 +393,7 @@ pub(crate) fn live_mod_respawn_block_parts(state: u32) -> Option<(String, Vec<St
     // before `mod_block_in_tag` takes the block-tag store.
     let known_tags: Vec<String> = {
         let registry = mod_respawn_registry()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         registry
             .roles
             .roles()
@@ -435,8 +424,7 @@ pub fn live_mod_respawn_block_role(
     let (name, matching) = live_mod_respawn_block_parts(block_state)?;
     let tags: Vec<&str> = matching.iter().map(String::as_str).collect();
     let registry = mod_respawn_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     registry.roles.resolve(&name, &tags).cloned()
 }
 
@@ -506,8 +494,7 @@ pub(crate) fn live_mod_dispatch_respawn_point(
     }
     let hooks: Vec<ModRespawnPointHook> = {
         let mut registry = mod_respawn_registry()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         registry.last_dispatch = Some(LiveModHookContext {
             dim,
             pos: derived.pos,
@@ -553,8 +540,7 @@ pub(crate) fn live_mod_dispatch_respawn(
     }
     let hooks: Vec<ModRespawnHook> = {
         let mut registry = mod_respawn_registry()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         registry.last_dispatch = Some(LiveModHookContext {
             dim,
             pos: resolved.pos,
@@ -591,8 +577,7 @@ pub(crate) fn live_mod_respawn_armed() -> bool {
 /// host bridge drains after a tick, also read by tests.
 pub fn mod_respawn_hook_fires(hook_id: &str) -> u64 {
     mod_respawn_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .fires
         .get(hook_id)
         .copied()
@@ -604,8 +589,7 @@ pub fn mod_respawn_hook_fires(hook_id: &str) -> u64 {
 /// blocks counts twice.
 pub fn mod_respawn_registration_counts() -> (usize, usize, usize, usize) {
     let registry = mod_respawn_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     (
         registry.roles.entry_count(),
         registry.roles.tag_count(),
@@ -618,8 +602,7 @@ pub fn mod_respawn_registration_counts() -> (usize, usize, usize, usize) {
 /// its loader event, and for tests.
 pub(crate) fn mod_respawn_last_dispatch() -> Option<LiveModHookContext> {
     mod_respawn_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .last_dispatch
 }
 
@@ -629,15 +612,13 @@ const _: fn() -> Option<LiveModHookContext> = mod_respawn_last_dispatch;
 /// hook refused it or before the first dispatch.
 pub fn mod_respawn_last_point() -> Option<LiveRespawnPosition> {
     mod_respawn_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .last_point
 }
 
 /// The position the most recent `Respawn` dispatch answered.
 pub fn mod_respawn_last_respawn() -> Option<LiveRespawnPosition> {
     mod_respawn_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .last_respawn
 }

@@ -315,8 +315,8 @@ impl EntitySpatialGrid {
         entities.clear();
         entities.reserve(mobs_snap.len() + cls_snap.len());
         for (idx, m) in mobs_snap.iter().enumerate() {
-            let (x, y, z, _, _) = *m.pos.lock().unwrap_or_else(|e| e.into_inner());
-            let alive = *m.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0;
+            let (x, y, z, _, _) = *m.pos.lock_unpoison();
+            let alive = *m.hp.lock_unpoison() > 0.0;
             let (w, h) = mob_dimensions(m.etype);
             let aabb = EntityAabb::from_dimensions(x, y, z, w, h);
             entities.push(SpatialEntity {
@@ -335,11 +335,11 @@ impl EntitySpatialGrid {
             });
         }
         for (idx, c) in cls_snap.iter().enumerate() {
-            let (x, y, z, _, _, _) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
-            let alive = *c.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0;
+            let (x, y, z, _, _, _) = *c.pos.lock_unpoison();
+            let alive = *c.hp.lock_unpoison() > 0.0;
             let no_physics = c.is_spectator();
-            let sneaking = *c.sneaking.lock().unwrap_or_else(|e| e.into_inner());
-            let fall_fly = *c.fall_fly.lock().unwrap_or_else(|e| e.into_inner());
+            let sneaking = *c.sneaking.lock_unpoison();
+            let fall_fly = *c.fall_fly.lock_unpoison();
             let aabb = player_bounding_box(x, y, z, sneaking, fall_fly);
             let mut row = SpatialEntity {
                 idx,
@@ -753,7 +753,7 @@ mod entity_spatial_tests {
 
         let (survivor, _survivor_peer) = crate::effect_tests::client_pair();
         let (watcher, _watcher_peer) = crate::effect_tests::client_pair_with_eid(991_340);
-        *watcher.gm.lock().unwrap_or_else(|e| e.into_inner()) = 3;
+        *watcher.gm.lock_unpoison() = 3;
         let clients = vec![Arc::new(survivor), Arc::new(watcher)];
         let grid = EntitySpatialGrid::build_mobs_and_clients(&[], &clients);
         let survival = grid

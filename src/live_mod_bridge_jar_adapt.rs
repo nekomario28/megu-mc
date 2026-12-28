@@ -948,8 +948,7 @@ impl LiveModSuite {
         // bindings are exactly this pass's admitted JAR set, never a merge over
         // a previous scan's content.
         *live_machine_catalog()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = LiveMachineCatalog::default();
+            .lock_unpoison() = LiveMachineCatalog::default();
         let culinary_live: BTreeSet<_> = adapted
             .iter()
             .filter_map(|(name, result)| {
@@ -1006,8 +1005,7 @@ impl LiveModSuite {
                     }
                 });
                 live_machine_catalog()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .fold(&result.data_bundle, &namespace, file_name, &facts);
             }
         }
@@ -1259,8 +1257,7 @@ impl LiveModSuite {
     fn set_cooking_pot(&mut self, key: (DimId, i32, i32, i32), pot: CookingPotState, tick: u64) {
         if let Some(previous) = self.cooking_pots.get(&key) {
             if let Some(deadline) = previous
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .pot()
                 .next_completion_tick
             {
@@ -1274,7 +1271,7 @@ impl LiveModSuite {
             .or_insert_with(|| Arc::new(Mutex::new(CookingPotItemAdapter::new())))
             .clone();
         {
-            let mut guard = adapter.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = adapter.lock_unpoison();
             *guard.pot_mut() = pot;
             guard.pot_mut().refresh(&self.culinary, tick);
             if let Some(deadline) = guard.pot().next_completion_tick {
@@ -1301,7 +1298,7 @@ impl LiveModSuite {
         let Some(adapter) = self.cooking_pots.get(&key).cloned() else {
             return;
         };
-        let mut guard = adapter.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = adapter.lock_unpoison();
         if let Some(old) = guard.pot().next_completion_tick {
             self.cooking_deadlines
                 .remove(&(old, key.0, key.1, key.2, key.3));
@@ -1325,7 +1322,7 @@ impl LiveModSuite {
             let Some(adapter) = self.cooking_pots.get(&key).cloned() else {
                 continue;
             };
-            let mut guard = adapter.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = adapter.lock_unpoison();
             if guard.pot().next_completion_tick != Some(deadline) {
                 continue;
             }

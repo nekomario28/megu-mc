@@ -262,8 +262,7 @@ fn mod_entity_in_tag(etype: i64, tag: &str) -> bool {
     let canonical = canonical_resource_id(tag);
     let declared = {
         let registry = mod_entity_interact_registry()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         registry
             .entity_tags
             .get(&canonical)
@@ -299,8 +298,7 @@ fn mod_entity_selector_matches(etype: i64, selector: &ModEntitySelector) -> bool
 /// holds `mobs()` while it drops items, plays sounds or converts the entity.
 fn live_mod_entity_mob(eid: i32) -> Option<Arc<Mob>> {
     mobs()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .iter()
         .find(|mob| mob.eid == eid)
         .cloned()
@@ -309,8 +307,7 @@ fn live_mod_entity_mob(eid: i32) -> Option<Arc<Mob>> {
 /// The held stack's item id on `hand_slot`, `0` when the slot is empty.
 fn mod_entity_held_item(me: &Client, hand_slot: i16) -> i64 {
     me.inv
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&hand_slot)
         .map(|stack| stack.0)
         .unwrap_or(0)
@@ -336,8 +333,7 @@ fn mod_entity_tool_matches(tool: &ModToolMatcher, me: &Client, hand_slot: i16) -
 /// Record one dispatch of `hook_id` in the callback ledger.
 fn mod_entity_record_hook_fire(hook_id: &str) {
     let mut registry = mod_entity_interact_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     *registry.fires.entry(hook_id.to_string()).or_default() += 1;
 }
 
@@ -345,8 +341,7 @@ fn mod_entity_record_hook_fire(hook_id: &str) {
 /// bridge drains after a tick, also read by tests.
 pub fn mod_entity_interact_hook_fires(hook_id: &str) -> u64 {
     mod_entity_interact_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .fires
         .get(hook_id)
         .copied()
@@ -357,8 +352,7 @@ pub fn mod_entity_interact_hook_fires(hook_id: &str) -> u64 {
 /// [`MAX_MOD_ENTITY_INTERACT_RULES`].
 pub fn register_mod_entity_interact_rule(rule: ModEntityInteractRule) -> bool {
     let mut registry = mod_entity_interact_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     if registry.rules.len() >= MAX_MOD_ENTITY_INTERACT_RULES {
         return false;
     }
@@ -370,8 +364,7 @@ pub fn register_mod_entity_interact_rule(rule: ModEntityInteractRule) -> bool {
 /// Remove one previously registered rule. Returns whether it was there.
 pub fn unregister_mod_entity_interact_rule(rule: &ModEntityInteractRule) -> bool {
     let mut registry = mod_entity_interact_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     let Some(index) = registry.rules.iter().position(|armed| armed == rule) else {
         return false;
     };
@@ -384,8 +377,7 @@ pub fn unregister_mod_entity_interact_rule(rule: &ModEntityInteractRule) -> bool
 /// [`MAX_MOD_ENTITY_HOOKS`] bound is reached.
 pub fn register_mod_entity_interact_interceptor(interceptor: ModEntityInteractInterceptor) -> bool {
     let mut registry = mod_entity_interact_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     if registry.interceptors.len() + registry.attack_hooks.len() >= MAX_MOD_ENTITY_HOOKS {
         return false;
     }
@@ -398,8 +390,7 @@ pub fn register_mod_entity_interact_interceptor(interceptor: ModEntityInteractIn
 /// [`MAX_MOD_ENTITY_HOOKS`] bound is reached.
 pub fn register_mod_entity_attack_hook(hook: ModEntityAttackHook) -> bool {
     let mut registry = mod_entity_interact_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     if registry.interceptors.len() + registry.attack_hooks.len() >= MAX_MOD_ENTITY_HOOKS {
         return false;
     }
@@ -415,8 +406,7 @@ pub fn register_mod_entity_attack_hook(hook: ModEntityAttackHook) -> bool {
 pub fn register_mod_entity_tag_members(tag: &str, members: &[&str]) -> usize {
     let canonical = canonical_resource_id(tag);
     let mut registry = mod_entity_interact_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     let mut kept = 0usize;
     for member in members {
         let total: usize = registry.entity_tags.values().map(|members| members.len()).sum();
@@ -438,8 +428,7 @@ pub fn register_mod_entity_tag_members(tag: &str, members: &[&str]) -> usize {
 /// paths stop paying for the registry.
 pub fn clear_mod_entity_interact_registry() {
     let mut registry = mod_entity_interact_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     registry.clear();
     mod_entity_interact_publish(&registry);
 }
@@ -449,7 +438,7 @@ pub fn clear_mod_entity_interact_registry() {
 /// consumed go to the player's inventory.
 fn mod_entity_exchange_held_item(me: &Client, hand_slot: i16, output: i64) {
     let count = {
-        let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inv = me.inv.lock_unpoison();
         let Some((held, count, _)) = inv.get(&hand_slot).cloned() else {
             return;
         };
@@ -472,7 +461,7 @@ fn mod_entity_exchange_held_item(me: &Client, hand_slot: i16, output: i64) {
 /// Take one stack out of the hand — a `CustomEvent` rule's `consume_item`.
 fn mod_entity_consume_held_item(me: &Client, hand_slot: i16) {
     {
-        let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inv = me.inv.lock_unpoison();
         let Some((held, count, comps)) = inv.get(&hand_slot).cloned() else {
             return;
         };
@@ -505,7 +494,7 @@ fn mod_entity_apply_rule(
     hand_slot: i16,
     outcome: &ModEntityInteractOutcome,
 ) {
-    let (mx, my, mz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let (mx, my, mz, ..) = *mob.pos.lock_unpoison();
     match outcome {
         ModEntityInteractOutcome::TransformHeldItem { output_item, sound } => {
             let Some(output) = name_to_item(output_item) else {
@@ -575,8 +564,7 @@ pub fn live_mod_dispatch_entity_interact_pre(target: i32) -> u8 {
     }
     let interceptors = {
         let registry = mod_entity_interact_registry()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         registry.interceptors.clone()
     };
     if interceptors.is_empty() {
@@ -609,8 +597,7 @@ pub fn live_mod_dispatch_entity_attack_pre(target: i32) -> u8 {
     }
     let hooks = {
         let registry = mod_entity_interact_registry()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         registry.attack_hooks.clone()
     };
     if hooks.is_empty() {
@@ -646,8 +633,7 @@ pub fn live_mod_entity_attack_damage_pre(etype: i64, damage: f32) -> Option<f32>
     }
     let hooks = {
         let registry = mod_entity_interact_registry()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         registry.attack_hooks.clone()
     };
     for hook in &hooks {
@@ -680,8 +666,7 @@ pub(crate) fn live_mod_match_entity_interact_rule(
     }
     let rules = {
         let registry = mod_entity_interact_registry()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         registry.rules.clone()
     };
     let Some(mob) = live_mod_entity_mob(target) else {

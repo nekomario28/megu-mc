@@ -503,8 +503,7 @@ fn play_reconfigure_exchange(
         return false;
     }
     clients()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .retain(|c| c.eid != me.eid);
     s.set_read_timeout(Some(Duration::from_millis(250))).ok();
     let t0 = Instant::now();
@@ -537,12 +536,11 @@ fn play_reconfigure_exchange(
     // client-information view distance, cookie responses, a pong probe.
     if link.client_view != *view {
         *view = link.client_view;
-        *me.view.lock().unwrap_or_else(|e| e.into_inner()) = link.client_view;
+        *me.view.lock_unpoison() = link.client_view;
     }
     if !link.cookies.is_empty() {
         let mut map = client_cookies()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         let entry = map.entry(me.eid).or_default();
         for (key, payload) in link.cookies {
             if entry.contains_key(&key) || entry.len() < COOKIE_MAX_PER_PLAYER {
@@ -562,22 +560,22 @@ fn play_reconfigure_exchange(
     // lock login admission and the tick's block-entity path need.
     {
         let cls_snapshot = {
-            let cls = clients().lock().unwrap_or_else(|e| e.into_inner());
+            let cls = clients().lock_unpoison();
             cls.iter().cloned().collect::<Vec<_>>()
         };
         let pi = player_info_add(me);
         for c in cls_snapshot.iter() {
-            let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x3e, player_info_add(c));
-            let _ = send_packet(&mut c.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x3e, pi.clone());
+            let _ = send_packet(&mut me.sock.lock_unpoison(), 0x3e, player_info_add(c));
+            let _ = send_packet(&mut c.sock.lock_unpoison(), 0x3e, pi.clone());
         }
         {
-            let mut cls = clients().lock().unwrap_or_else(|e| e.into_inner());
+            let mut cls = clients().lock_unpoison();
             cls.push(me.clone());
         }
     }
     let (dim, pos) = (
-        *me.dim.lock().unwrap_or_else(|e| e.into_inner()),
-        *me.pos.lock().unwrap_or_else(|e| e.into_inner()),
+        *me.dim.lock_unpoison(),
+        *me.pos.lock_unpoison(),
     );
     switch_client_dimension(me, dim, (pos.0, pos.1, pos.2, pos.3, pos.4), *view);
     true

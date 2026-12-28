@@ -249,8 +249,7 @@ fn structure_block_scan_area(
     }
     let corners: Vec<BlockPos> = {
         let store = unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         store
             .iter()
             .filter_map(|(&(c_dim, cx, cy, cz), entity)| {
@@ -318,8 +317,7 @@ fn apply_jigsaw_generate(
 ) -> usize {
     let clamped_levels = levels.clamp(0, 20);
     jigsaw_generate_requests()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .insert((dim, pos.0, pos.1, pos.2), (clamped_levels, keep_jigsaws));
 
     if !block_cell_carries_block_entity(dim, pos, JIGSAW_BLOCK_ENTITY_TYPE) {
@@ -452,13 +450,13 @@ fn entity_tag_nbt(entity_id: i32) -> Option<Tag> {
     for c in client_snapshot().iter() {
         if c.eid == entity_id {
             let (x, y, z, yaw, pitch, _) =
-                *c.pos.lock().unwrap_or_else(|e| e.into_inner());
+                *c.pos.lock_unpoison();
             return Some(entity_tag_compound("minecraft:player", [x, y, z], [yaw, pitch]));
         }
     }
-    for m in mobs().lock().unwrap_or_else(|e| e.into_inner()).iter() {
+    for m in mobs().lock_unpoison().iter() {
         if m.eid == entity_id {
-            let (x, y, z, yaw, pitch) = *m.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let (x, y, z, yaw, pitch) = *m.pos.lock_unpoison();
             let name = entity_spec_by_id(m.etype)
                 .map(|s| s.name)
                 .unwrap_or("minecraft:pig");
@@ -492,7 +490,7 @@ fn c2s_apply_container_slot_state(me: &Arc<Client>, slot_id: i64, window_id: i64
         return;
     };
     let (session_id, anchor) = {
-        let active = connection.active.lock().unwrap_or_else(|e| e.into_inner());
+        let active = connection.active.lock_unpoison();
         let Some(session) = active.as_ref() else { return };
         if !matches!(session.menu, LiveMenu::Crafter) || i64::from(session.id) != window_id {
             return;
@@ -509,7 +507,7 @@ fn c2s_apply_container_slot_state(me: &Arc<Client>, slot_id: i64, window_id: i64
         if live_block_entity_id(reg.name_of(state)) != Some("minecraft:crafter") {
             return false;
         }
-        let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        let mut store = unified_block_entities().lock_unpoison();
         let Some(BlockEntity::Crafter(entry)) = store.at(reg, key, state) else {
             return false;
         };
@@ -519,7 +517,7 @@ fn c2s_apply_container_slot_state(me: &Arc<Client>, slot_id: i64, window_id: i64
         let mut p = vec![session_id];
         p.extend_from_slice(&(slot_id as i16).to_be_bytes());
         p.extend_from_slice(&(disabled as i16).to_be_bytes());
-        let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x14, p);
+        let _ = send_packet(&mut me.sock.lock_unpoison(), 0x14, p);
         wake_comparator_output_signal(dim, (x, y, z));
     }
 }
@@ -570,7 +568,7 @@ fn c2s_apply_edit_book(me: &Client, book: &EditBookUpdate) {
     };
     let Some(wslot) = wslot else { return };
     let st = {
-        let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inv = me.inv.lock_unpoison();
         let Some((item, count, _)) = inv.get(&wslot).cloned() else {
             return;
         };
@@ -634,9 +632,9 @@ fn sync_player_flying(eid: i32, gm: u8, requested: Option<bool>) -> Vec<u8> {
 
 /// Honor a client's flying toggle only in Creative. Spectator stays flying.
 fn c2s_apply_player_abilities(me: &Client, flags: u8) {
-    let gm = *me.gm.lock().unwrap_or_else(|e| e.into_inner());
+    let gm = *me.gm.lock_unpoison();
     let packet = sync_player_flying(me.eid, gm, Some(flags & 0x02 != 0));
-    let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x38, packet);
+    let _ = send_packet(&mut me.sock.lock_unpoison(), 0x38, packet);
 }
 
 /// `lock_difficulty` apply: OP>=2 only, then the `ChangeDifficulty` broadcast
@@ -656,32 +654,32 @@ fn c2s_apply_lock_difficulty(me: &Client, locked: bool) -> bool {
 /// same respawn path a portal takes.
 fn c2s_spectate_teleport(me: &Arc<Client>, uuid: &[u8; 16]) {
     let target = {
-        let players = clients().lock().unwrap_or_else(|e| e.into_inner());
+        let players = clients().lock_unpoison();
         let found = players.iter().find(|c| &c.uuid == uuid).cloned();
         drop(players);
         found.map(|c| {
             let (x, y, z, yaw, pitch, _) =
-                *c.pos.lock().unwrap_or_else(|e| e.into_inner());
-            (*c.dim.lock().unwrap_or_else(|e| e.into_inner()), x, y, z, yaw, pitch)
+                *c.pos.lock_unpoison();
+            (*c.dim.lock_unpoison(), x, y, z, yaw, pitch)
         })
     }
     .or_else(|| {
-        mobs().lock().unwrap_or_else(|e| e.into_inner()).iter()
+        mobs().lock_unpoison().iter()
             .find(|m| &m.uuid == uuid)
             .map(|m| {
-                let (x, y, z, yaw, pitch) = *m.pos.lock().unwrap_or_else(|e| e.into_inner());
+                let (x, y, z, yaw, pitch) = *m.pos.lock_unpoison();
                 (m.dim, x, y, z, yaw, pitch)
             })
     });
     let Some((dim, x, y, z, yaw, pitch)) = target else {
         return;
     };
-    if dim != *me.dim.lock().unwrap_or_else(|e| e.into_inner()) {
-        let view = *me.view.lock().unwrap_or_else(|e| e.into_inner());
+    if dim != *me.dim.lock_unpoison() {
+        let view = *me.view.lock_unpoison();
         switch_client_dimension(me, dim, (x, y, z, yaw, pitch), view);
         return;
     }
-    let mut sock = me.sock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut sock = me.sock.lock_unpoison();
     teleport_in_dimension(me, &mut sock, (x, y, z, yaw, pitch));
 }
 
@@ -837,8 +835,7 @@ fn live_chunk_block_entities(dim: DimId, cx: i32, cz: i32) -> Vec<ChunkBlockEnti
             return Vec::new();
         };
         let mut store = unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         store.discover(reg);
         let mut entities: Vec<ChunkBlockEntity> = Vec::new();
         for (pos @ (_, x, y, z), entity) in store.iter_in_chunk(dim, cx, cz) {
@@ -983,10 +980,9 @@ fn live_beacon_anchor(me: &Client, dim: DimId) -> Option<DimBlockPos> {
             return Some((adim, x, y, z));
         }
     }
-    let (px, py, pz, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let (px, py, pz, ..) = *me.pos.lock_unpoison();
     unified_block_entities()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .iter()
         .filter(|(&(edim, x, y, z), entity)| {
             edim == dim && matches!(entity, BlockEntity::Beacon(_)) && is_beacon(x, y, z)
@@ -1040,25 +1036,25 @@ fn should_occlude_underground(
 fn resend_loaded_chunks(me: &Client, occluded: bool) {
     let (dim, px, _py, pz, ..) = client_dim_pos(me);
     let (pcx, pcz) = (spatial_chunk_coord(px), spatial_chunk_coord(pz));
-    let mut ordered: Vec<(i32, i32)> = me.chunks.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().collect();
+    let mut ordered: Vec<(i32, i32)> = me.chunks.lock_unpoison().iter().copied().collect();
     ordered.sort_by_key(|&(cx, cz)| {
         let (dx, dz) = (cx - pcx, cz - pcz);
         dx * dx + dz * dz
     });
-    let compression = socket_compression(&me.sock.lock().unwrap_or_else(|e| e.into_inner()));
+    let compression = socket_compression(&me.sock.lock_unpoison());
     // Both `gen_sources` and `sock` are taken only around one frame each so
     // the connection's own pump/sends interleave between chunks instead of
     // waiting behind the whole resend.
     for (cx, cz) in ordered {
-        if *me.dim.lock().unwrap_or_else(|e| e.into_inner()) != dim {
+        if *me.dim.lock_unpoison() != dim {
             return;
         }
         let frame = {
-            let mut gen = me.gen_sources.lock().unwrap_or_else(|e| e.into_inner());
+            let mut gen = me.gen_sources.lock_unpoison();
             cached_chunk_frame(compression, &mut gen, dim, cx, cz, occluded)
         };
-        let mut sock = me.sock.lock().unwrap_or_else(|e| e.into_inner());
-        if *me.dim.lock().unwrap_or_else(|e| e.into_inner()) != dim {
+        let mut sock = me.sock.lock_unpoison();
+        if *me.dim.lock_unpoison() != dim {
             return;
         }
         if write_shared_frame_arc(&mut sock, frame).is_err() {
@@ -1130,7 +1126,7 @@ fn queue_lane_work(eid: i32, work: LaneWork) {
             .spawn(lane_probe_loop);
     });
     let (q, cv) = lane_probe_queue();
-    let mut g = q.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = q.lock_unpoison();
     let dup_probe = matches!(work, LaneWork::Probe)
         && g.iter().any(|&(e, ref w)| e == eid && matches!(w, LaneWork::Probe));
     if !dup_probe {
@@ -1141,7 +1137,7 @@ fn queue_lane_work(eid: i32, work: LaneWork) {
 
 fn lane_probe_loop() {
     let (q, cv) = lane_probe_queue();
-    let mut g = q.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = q.lock_unpoison();
     loop {
         let (eid, work) = loop {
             if let Some(work) = g.pop_front() {
@@ -1156,7 +1152,7 @@ fn lane_probe_loop() {
                 LaneWork::Resend(occluded) => resend_loaded_chunks(&me, occluded),
             }
         }
-        g = q.lock().unwrap_or_else(|e| e.into_inner());
+        g = q.lock_unpoison();
     }
 }
 
@@ -1165,7 +1161,7 @@ fn lane_probe_loop() {
 /// generation lock.
 fn evaluate_underground_lane(me: &Client) {
     let (dim, px, py, pz, ..) = client_dim_pos(me);
-    let gm = *me.gm.lock().unwrap_or_else(|e| e.into_inner());
+    let gm = *me.gm.lock_unpoison();
     let surface = height_at_dim(dim, px.floor() as i32, pz.floor() as i32);
     apply_underground_lane(me, dim, py, surface, gm);
 }
@@ -1179,7 +1175,7 @@ fn evaluate_underground_lane(me: &Client) {
 /// lane as last decided.
 fn update_underground_lane(me: &Client) -> bool {
     let (dim, px, py, pz, ..) = client_dim_pos(me);
-    let gm = *me.gm.lock().unwrap_or_else(|e| e.into_inner());
+    let gm = *me.gm.lock_unpoison();
     if !ac_underground_occlusion_enabled() || !dim.has_skylight() || gm == 3 {
         // `should_occlude_underground`'s own early-outs, hoisted: the surface
         // read is the only expensive input and the lane never engages without
@@ -1237,8 +1233,8 @@ fn chunk_send_for_client(client: &Client, announce_center: bool) -> bool {
     // and holding `chunks`/`gen` across that acquisition would invert the
     // `dim → chunks` order other readers use.
     let (dim, x, _, z, ..) = client_dim_pos(client);
-    let (lx, _, lz) = *client.lastp.lock().unwrap_or_else(|e| e.into_inner());
-    let view = *client.view.lock().unwrap_or_else(|e| e.into_inner());
+    let (lx, _, lz) = *client.lastp.lock_unpoison();
+    let view = *client.view.lock_unpoison();
     let window = ChunkWindow::at(x, z, view);
     let player = (x, z);
     let allow_generate =
@@ -1257,17 +1253,17 @@ fn chunk_send_for_client(client: &Client, announce_center: bool) -> bool {
     // `seen` precedes `ack` here for the same reason `switch_client_dimension`
     // takes it first: entity pairing inside the batch mutates `seen`, and the
     // interest sweep holds `seen → chunks`.
-    let mut seen = client.seen.lock().unwrap_or_else(|e| e.into_inner());
-    let mut ack = client.chunk_ack.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seen = client.seen.lock_unpoison();
+    let mut ack = client.chunk_ack.lock_unpoison();
     // Re-check `dim` under `seen -> ack` (same lock order as `switch_client_dimension`,
     // before acquiring `chunks`/`gen`): if a dimension switch (`0x47` Respawn) completed
     // while `warm_chunk_frames` ran unlocked, abort this pass so old-dimension chunks
     // (with the previous dimension's section count) are never written after `0x47`.
-    if *client.dim.lock().unwrap_or_else(|e| e.into_inner()) != dim {
+    if *client.dim.lock_unpoison() != dim {
         return true;
     }
-    let mut chunks = client.chunks.lock().unwrap_or_else(|e| e.into_inner());
-    let mut gen = client.gen_sources.lock().unwrap_or_else(|e| e.into_inner());
+    let mut chunks = client.chunks.lock_unpoison();
+    let mut gen = client.gen_sources.lock_unpoison();
     let __t1 = __t.elapsed();
     // `client.sock` is deliberately NOT held here: sends lock it per wire
     // operation so a delivery wait on `SAVE_LOCK`/worldgen never parks the
@@ -1328,7 +1324,7 @@ fn warm_chunk_frames(
     let tick = TICK_IDX.load(Ordering::Relaxed);
     // Released before `gen`/`chunk_warm` are taken: the send pass holds
     // `chunks → gen`, so nesting them the other way could deadlock.
-    let sent = client.chunks.lock().unwrap_or_else(|e| e.into_inner());
+    let sent = client.chunks.lock_unpoison();
     in_window.clear();
     let mut warm = megu_core::coords::CoordSet::<(i32, i32)>::default();
     // Modest forward lead (in chunks, capped at 2) only during rapid motion;
@@ -1387,11 +1383,11 @@ fn warm_chunk_frames(
         }
     }
     drop(sent);
-    let mut warm_state = client.chunk_warm.lock().unwrap_or_else(|e| e.into_inner());
+    let mut warm_state = client.chunk_warm.lock_unpoison();
     // Drop leftovers from a previous dimension so a `0x47` Respawn can never
     // leak old-dimension section counts.
     warm_state.retain(|_, e| e.dim == dim);
-    let mut gen = client.gen_sources.lock().unwrap_or_else(|e| e.into_inner());
+    let mut gen = client.gen_sources.lock_unpoison();
     let compression = with_sock(&client.sock, |s| socket_compression(s));
     // Harvest resolved builds first: `Uncached` carries the chunk's own emitters
     // — the same insert the send loop performs — while `Cached` also carries the
@@ -1462,8 +1458,7 @@ fn warm_chunk_frames(
         .collect();
     if !seed_targets.is_empty() {
         chunk_packet_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .seed_emitters(current_gen_seq(), dim, occluded, &seed_targets, &mut gen);
     }
     // For unoccluded worldgen, also seed `gen` from emitters harvested on the

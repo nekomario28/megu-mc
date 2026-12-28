@@ -262,11 +262,11 @@ fn ac_install(config: AcConfig) {
         eprintln!("{note}");
     }
     eprintln!("[anticheat] {}", config.summary());
-    *AC_CONFIG.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(config));
+    *AC_CONFIG.write_unpoison() = Some(Arc::new(config));
 }
 
 fn ac_config() -> Arc<AcConfig> {
-    if let Some(c) = AC_CONFIG.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+    if let Some(c) = AC_CONFIG.read_unpoison().as_ref() {
         return c.clone();
     }
     Arc::new(ac_unbooted_default())
@@ -377,7 +377,7 @@ static TEST_PRESETS: Mutex<Vec<(String, AcPreset)>> = Mutex::new(Vec::new());
 /// anti-cheat fixture from changing what concurrent fixtures see.
 #[cfg(all(test, any(megu_vanilla_data, feature = "create-offload", feature = "mod-suite")))]
 fn ac_test_set_player_preset(name: &str, preset: AcPreset) {
-    let mut v = TEST_PRESETS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut v = TEST_PRESETS.lock_unpoison();
     v.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
     v.push((name.to_owned(), preset));
 }
@@ -386,8 +386,7 @@ fn ac_preset_for(name: &str) -> AcPreset {
     let _ = name; // only the test override is per name; exemptions live in `exemption`
     #[cfg(test)]
     if let Some((_, p)) = TEST_PRESETS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .iter()
         .find(|(n, _)| n.eq_ignore_ascii_case(name))
     {
@@ -746,7 +745,7 @@ fn ac_soul_speed_effective(enchant_lvl: i64, on_soul_block: bool) -> i64 {
 
 fn ac_capture(me: &Client, (x, y, z): (f64, f64, f64)) -> AcMoverState {
     let mut s = AcMoverState::vanilla();
-    if let Some(map) = attrs().lock().unwrap_or_else(|e| e.into_inner()).get(&format!("p:{}", me.name)) {
+    if let Some(map) = attrs().lock_unpoison().get(&format!("p:{}", me.name)) {
         for (name, value) in map {
             let v = *value;
             if !v.is_finite() {
@@ -764,7 +763,7 @@ fn ac_capture(me: &Client, (x, y, z): (f64, f64, f64)) -> AcMoverState {
             }
         }
     }
-    for e in me.effs.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+    for e in me.effs.lock_unpoison().iter() {
         let level = e.amp + 1;
         match e.id {
             0 => s.speed_level = s.speed_level.max(level),
@@ -776,8 +775,8 @@ fn ac_capture(me: &Client, (x, y, z): (f64, f64, f64)) -> AcMoverState {
         }
     }
     let (soul_speed_lvl, has_riptide) = {
-        let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
-        let held = *me.held.lock().unwrap_or_else(|e| e.into_inner());
+        let inv = me.inv.lock_unpoison();
+        let held = *me.held.lock_unpoison();
         let mut soul_lvl = 0;
         if let Some((_, _, comps)) = inv.get(&8) {
             s.depth_strider = enchant_level(comps, 7);
@@ -789,9 +788,9 @@ fn ac_capture(me: &Client, (x, y, z): (f64, f64, f64)) -> AcMoverState {
             .any(|(_, _, comps)| enchant_level(comps, 31) > 0);
         (soul_lvl, riptide)
     };
-    s.gliding = *me.fall_fly.lock().unwrap_or_else(|e| e.into_inner());
-    s.game_mode = *me.gm.lock().unwrap_or_else(|e| e.into_inner());
-    let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+    s.gliding = *me.fall_fly.lock_unpoison();
+    s.game_mode = *me.gm.lock_unpoison();
+    let dim = *me.dim.lock_unpoison();
     let (bx, bz) = (x.floor() as i32, z.floor() as i32);
     let mut in_water = false;
     let mut on_soul_block = false;
@@ -1054,7 +1053,7 @@ fn ac_exemption(me: &Client) -> Option<&'static str> {
     if !c.check_ops && player_is_admin(&me.name) {
         return Some("operator");
     }
-    let gm = *me.gm.lock().unwrap_or_else(|e| e.into_inner());
+    let gm = *me.gm.lock_unpoison();
     let now = Instant::now();
     let in_grace = ac_with_player(me, |ac| {
         if ac.last_game_mode != Some(gm) {
@@ -1205,9 +1204,9 @@ fn ac_grant_grace(eid: i32, for_time: Duration) {
 fn ac_note_explosion(dim: DimId, pos: [f64; 3], power: f64) {
     let targets: Vec<(i32, (f64, f64, f64))> = client_snapshot()
         .iter()
-        .filter(|c| *c.dim.lock().unwrap_or_else(|e| e.into_inner()) == dim)
+        .filter(|c| *c.dim.lock_unpoison() == dim)
         .map(|c| {
-            let (x, y, z, ..) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let (x, y, z, ..) = *c.pos.lock_unpoison();
             (c.eid, (x, y, z))
         })
         .collect();
@@ -1328,13 +1327,13 @@ fn ac_lag_comp() -> &'static Mutex<LagCompensationState> {
 /// Feed the measured tick-body cost into lag compensation; called once per
 /// tick from the tick loop. The value is milliseconds of work, not the period.
 pub(crate) fn ac_note_server_tick_ms(tick_ms: u32) {
-    ac_lag_comp().lock().unwrap_or_else(|e| e.into_inner()).note_tick(tick_ms);
+    ac_lag_comp().lock_unpoison().note_tick(tick_ms);
 }
 
 /// The last tick cost the tick loop reported; 0 means "no ticks measured yet"
 /// which reads as healthy, so an unwired server keeps the strict envelope.
 fn ac_last_tick_ms() -> u32 {
-    ac_lag_comp().lock().unwrap_or_else(|e| e.into_inner()).last_tick_ms
+    ac_lag_comp().lock_unpoison().last_tick_ms
 }
 
 /// `base_max_speed` as the movement check should treat it right now: exact
@@ -1347,8 +1346,7 @@ pub(crate) fn ac_effective_speed_allowance(
     player_rtt_ms: u32,
 ) -> f64 {
     ac_lag_comp()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .effective_speed_allowance(base_max_speed, tick_ms, player_rtt_ms)
 }
 
@@ -1524,7 +1522,7 @@ fn ac_entity_interaction_reach_for(creative: bool, base_range: f64) -> f64 {
 
 fn ac_entity_interaction_reach(me: &Client) -> f64 {
     let base_range = attr_of(&format!("p:{}", me.name), "player.entity_interaction_range");
-    ac_entity_interaction_reach_for(*lk(&me.gm) == 1, base_range)
+    ac_entity_interaction_reach_for(*me.gm.lock_unpoison() == 1, base_range)
 }
 
 fn ac_check_attack(me: &Client, dim: DimId, target: [f64; 3], target_eid: i32) -> bool {
@@ -1536,7 +1534,7 @@ fn ac_check_attack(me: &Client, dim: DimId, target: [f64; 3], target_eid: i32) -
     if clicks > 25 {
         ac_flag(me, AcCheckId::Attack, 1.0, "more than 25 attacks per second");
     }
-    let (x, y, z, yaw, pitch, _) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let (x, y, z, yaw, pitch, _) = *me.pos.lock_unpoison();
     // Canonical pose-aware eye: a crawling or sneaking attacker aims from
     // 0.40/1.27, not a hardcoded standing 1.62.
     let eye = [x, client_eye_y(me, dim, x, y, z), z];
@@ -1819,12 +1817,12 @@ fn ac_has_infinite_materials(gm: u8) -> bool {
 /// resolves to window-0 slot 45. Not an exemption-aware check: an operator in survival
 /// uses up items like anyone else.
 fn ac_consume_placed_item(me: &Client, held_slot: i16) {
-    if ac_has_infinite_materials(*me.gm.lock().unwrap_or_else(|e| e.into_inner())) {
+    if ac_has_infinite_materials(*me.gm.lock_unpoison()) {
         return;
     }
     let slot = 36 + held_slot;
     let stack = {
-        let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inv = me.inv.lock_unpoison();
         map_take(&mut inv, slot, 1);
         inv.get(&slot).cloned().unwrap_or_default()
     };
@@ -1964,7 +1962,7 @@ fn ac_resync_block(me: &Client, dim: DimId, (x, y, z): BlockPos) {
     let mut body = Vec::new();
     write_pos(&mut body, x, y, z);
     write_varint(&mut body, i64::from(visible));
-    let _ = send_packet(&mut me.sock.lock().unwrap_or_else(|e| e.into_inner()), 0x09, body);
+    let _ = send_packet(&mut me.sock.lock_unpoison(), 0x09, body);
 }
 
 // ---------- ground and movement ----------
@@ -2006,8 +2004,7 @@ fn ac_on_aeronautics_subworld(eid: i32) -> bool {
     #[cfg(feature = "create-offload")]
     {
         crate::aeronautics_bridge_raw()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .passengers
             .contains_key(&eid)
     }
@@ -2056,9 +2053,9 @@ fn ac_server_supported(dim: DimId, (x, y, z): (f64, f64, f64)) -> bool {
         }
     }
     // Collidable platform entities (boats, chest boats, shulkers) can support a player.
-    mobs().lock().unwrap_or_else(|e| e.into_inner()).iter().any(|m| {
+    mobs().lock_unpoison().iter().any(|m| {
         m.dim == dim && ac_etype_is_collidable_platform(m.etype) && {
-            let (mx, my, mz, ..) = *m.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let (mx, my, mz, ..) = *m.pos.lock_unpoison();
             (mx - x).abs() < 1.6 && (mz - z).abs() < 1.6 && my <= y + 0.1 && my >= y - 2.5
         }
     })
@@ -2187,8 +2184,8 @@ where
 }
 
 fn ac_player_pose_height(me: &Client, dim: DimId, from: (f64, f64, f64), state: &AcMoverState) -> f64 {
-    let sneaking = *me.sneaking.lock().unwrap_or_else(|e| e.into_inner());
-    let sprinting = *me.sprinting.lock().unwrap_or_else(|e| e.into_inner());
+    let sneaking = *me.sneaking.lock_unpoison();
+    let sprinting = *me.sprinting.lock_unpoison();
     if state.gliding || state.riptide || (sprinting && state.in_fluid) {
         return 0.6;
     }
@@ -2271,7 +2268,7 @@ fn ac_effective_ground(me: &Client, pos: (f64, f64, f64), claimed: bool) -> bool
     if ac_policy(AcCheckId::NoFall, ac_checked_preset(me)).is_none() {
         return claimed;
     }
-    let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+    let dim = *me.dim.lock_unpoison();
     if claimed {
         ac_server_supported(dim, pos)
     } else {
@@ -2294,13 +2291,12 @@ fn ac_check_move(
         };
     }
     let now = Instant::now();
-    let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+    let dim = *me.dim.lock_unpoison();
     let on_subworld = ac_on_aeronautics_subworld(me.eid);
     if let Some(p) = movement {
         let allow_flight = live_allow_flight();
         let bounds = world_border()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .bounds(border_now_ms());
         if ac_world_border_violation(from, to, bounds)
             && ac_flag(me, AcCheckId::Movement, 2.0, "moved outside world border")
@@ -2496,11 +2492,11 @@ fn ac_check_move(
 
 /// Pull the player back to `to` without refilling their movement credit.
 fn ac_setback(me: &Client, to: (f64, f64, f64, f32, f32, bool)) {
-    let mut sock = me.sock.lock().unwrap_or_else(|e| e.into_inner());
-    let mut teleport = me.teleport.lock().unwrap_or_else(|e| e.into_inner());
+    let mut sock = me.sock.lock_unpoison();
+    let mut teleport = me.teleport.lock_unpoison();
     let id = teleport.begin();
     ac_note_tx_grant(me.eid, i64::from(id), megu_core::anticheat_v2::TxKind::Teleport);
-    *me.pos.lock().unwrap_or_else(|e| e.into_inner()) = to;
+    *me.pos.lock_unpoison() = to;
     send_prepared_teleport(&mut sock, &mut teleport, (to.0, to.1, to.2, to.3, to.4), id);
 }
 
@@ -3083,7 +3079,7 @@ mod anticheat_unit_tests {
 
     /// Reset the shared lag state so a test does not inherit another's spikes.
     fn ops2_reset_lag() {
-        *ac_lag_comp().lock().unwrap_or_else(|e| e.into_inner()) = LagCompensationState::default();
+        *ac_lag_comp().lock_unpoison() = LagCompensationState::default();
     }
 
     /// The healthy path is bit-exact: nothing about the checks gets weaker when
@@ -3497,17 +3493,15 @@ mod anticheat_unit_tests {
         let mut left = Vec::new();
         for gm in 0..=3u8 {
             let (client, _rx) = crate::effect_tests::client_pair_with_eid(941_000 + i32::from(gm));
-            *client.gm.lock().unwrap_or_else(|e| e.into_inner()) = gm;
+            *client.gm.lock_unpoison() = gm;
             client
                 .inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .insert(36, (stone, 5, Vec::new()));
             ac_consume_placed_item(&client, 0);
             let remaining = client
                 .inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .get(&36)
                 .map_or(0, |stack| stack.1);
             left.push((gm, remaining));

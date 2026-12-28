@@ -14,6 +14,7 @@
 //! | `MEGU_RCON_MAX_FAILURES` | 5 | failed RCON passwords from one IP before a lockout |
 //! | `MEGU_RCON_LOCKOUT_SECS` | 30 | first lockout length; doubles per further failure, capped at 15 min |
 
+use megu_core::MutexExt;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::sync::{
@@ -388,7 +389,7 @@ pub(crate) fn entity_head_rotation(entity_id: i32, yaw: u8) -> Vec<u8> {
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     // The guarded state is plain counters; a poisoned lock is still usable.
-    m.lock().unwrap_or_else(|e| e.into_inner())
+    m.lock_unpoison()
 }
 
 // ---------------------------------------------------------- chunk delivery

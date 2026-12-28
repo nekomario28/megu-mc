@@ -21,13 +21,12 @@ fn try_use_block_family(
     let name = reg.name_of(clicked);
     let held_item = me
         .inv
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .get(&held_player_menu_slot(held_slot))
         .map(|stack| stack.0)
         .unwrap_or(0);
     let held_name = item_to_name(held_item);
-    let gm = *me.gm.lock().unwrap_or_else(|e| e.into_inner());
+    let gm = *me.gm.lock_unpoison();
     let creative = gm == 1;
     let may_build = gm == 0 || gm == 1;
     let cx = f64::from(x) + 0.5;
@@ -302,7 +301,7 @@ fn try_use_block_family(
                         let slot = held_player_menu_slot(held_slot);
                         let mut overflow: Option<Stack> = None;
                         {
-                            let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut inv = me.inv.lock_unpoison();
                             let cur = inv.get(&slot).cloned().unwrap_or_default();
                             if cur.1 <= 1 {
                                 inv.insert(slot, (honey_bottle, 1, Vec::new()));
@@ -398,7 +397,7 @@ fn try_use_block_family(
         set_block_dim(dim, x, y, z, 0);
         note_block_update_dim(dim, x, y, z, 0);
         let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
-        primed().lock().unwrap_or_else(|e| e.into_inner()).push(Primed {
+        primed().lock_unpoison().push(Primed {
             eid,
             x: cx,
             y: f64::from(y) + 0.5,
@@ -761,7 +760,7 @@ fn try_open_storage(me: &Client, (dim, x, y, z): DimBlockPos, clicked: u32) -> b
     }
     let before = chest_opener_snapshot_dim(&audience, &halves);
     close_live_menu(me, false, true);
-    let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let inv = me.inv.lock_unpoison().clone();
     open_chest_for_client(me, window, anchor, &inv, title);
     sync_chest_openers_dim(&audience, &before);
     // `ChestBlock`/`BarrelBlock`/`ShulkerBoxBlock.useWithoutItem` ->

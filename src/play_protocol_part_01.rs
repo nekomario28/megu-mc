@@ -507,12 +507,12 @@ fn player_client_shared_state(
     sprint: bool,
     glide: bool,
 ) -> (u8, i32, Option<(i32, i32, i32)>) {
-    let (px, py, pz, ..) = *player.pos.lock().unwrap_or_else(|e| e.into_inner());
-    let dim = *player.dim.lock().unwrap_or_else(|e| e.into_inner());
+    let (px, py, pz, ..) = *player.pos.lock_unpoison();
+    let dim = *player.dim.lock_unpoison();
     let swimming =
         sprint && aabb_in_water_dim(dim, player_bounding_box(px, py, pz, false, false));
     let (invisible, glowing) = {
-        let effs = player.effs.lock().unwrap_or_else(|e| e.into_inner());
+        let effs = player.effs.lock_unpoison();
         (
             effs.iter().any(|e| e.id == 13 && e.left > 0),
             effs.iter().any(|e| e.id == 23 && e.left > 0),
@@ -520,8 +520,7 @@ fn player_client_shared_state(
     };
     let sleeping_bed = player
         .sleeping
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .as_ref()
         .map(|s| s.bed);
     let (flags, pose) = player_pose_and_flags(
@@ -541,9 +540,9 @@ fn player_client_shared_state(
 /// shared flags, pose, optional sleeping position, skin customisation layers,
 /// and main hand.
 fn player_spawn_metadata_packet(player: &Client) -> Vec<u8> {
-    let sneak = *player.sneaking.lock().unwrap_or_else(|e| e.into_inner());
-    let sprint = *player.sprinting.lock().unwrap_or_else(|e| e.into_inner());
-    let glide = *player.fall_fly.lock().unwrap_or_else(|e| e.into_inner());
+    let sneak = *player.sneaking.lock_unpoison();
+    let sprint = *player.sprinting.lock_unpoison();
+    let glide = *player.fall_fly.lock_unpoison();
     let (flags, pose, sleeping_bed) = player_client_shared_state(player, sneak, sprint, glide);
     let info = player_client_information(player);
     let mut entries = vec![
@@ -1165,7 +1164,7 @@ fn open_horse_screen(me: &Client) {
         return;
     };
     let kind = {
-        let mounts = mounts().lock().unwrap_or_else(|e| e.into_inner());
+        let mounts = mounts().lock_unpoison();
         mounts.registry.kinds.get(&vehicle).copied()
     };
     if !matches!(
@@ -1188,7 +1187,7 @@ fn open_horse_screen(me: &Client) {
 /// and registers a `LiveMenu::Horse` session so clicks persist saddle/armor/carpet.
 fn open_horse_screen_for_entity(me: &Client, vehicle: i32) {
     let is_llama = {
-        let ms = mobs().lock().unwrap_or_else(|e| e.into_inner());
+        let ms = mobs().lock_unpoison();
         ms.iter().find(|m| m.eid == vehicle).is_some_and(|m| {
             entity_spec_by_id(m.etype)
                 .is_some_and(|spec| matches!(spec.name, "minecraft:llama" | "minecraft:trader_llama"))
@@ -1212,7 +1211,7 @@ fn open_horse_screen_for_entity(me: &Client, vehicle: i32) {
     };
     let armor = live_wolf_body_armor(vehicle).unwrap_or_else(|| empty.clone());
     {
-        let mut active = connection.active.lock().unwrap_or_else(|e| e.into_inner());
+        let mut active = connection.active.lock_unpoison();
         *active = Some(LiveMenuSession {
             id: window_id,
             state_id: 0,
@@ -1226,11 +1225,11 @@ fn open_horse_screen_for_entity(me: &Client, vehicle: i32) {
         });
     }
     let (_, payload) = encode_play_horse_screen_open(window_id, slots, vehicle);
-    let mut w = me.sock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = me.sock.lock_unpoison();
     if send_packet(&mut w, 0x23, payload).is_err() {
         return;
     }
-    let inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+    let inv = me.inv.lock_unpoison();
     let mut content = vec![window_id];
     write_varint(&mut content, 0);
     write_varint(&mut content, i64::from(slots) + 36);
@@ -1291,8 +1290,7 @@ type UpdateTagsRegistries = Vec<(String, Vec<(String, Vec<i32>)>)>;
 fn update_tags_wire_map() -> UpdateTagsRegistries {
     let categories: Vec<(String, Vec<String>)> = {
         let registry = datapack_registry()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         registry
             .tags
             .iter()
@@ -1472,7 +1470,7 @@ fn play_content_revision_sync() {
     }
     if config_registry_overlays_present() {
         let mut pending = reconfigure_pending();
-        for c in clients().lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        for c in clients().lock_unpoison().iter() {
             pending.insert(c.eid);
         }
         return;
@@ -1536,8 +1534,7 @@ fn biome_override_sync_tick() {
     static SEEN: AtomicU64 = AtomicU64::new(0);
     let snapshot: BiomeOverrideSnapshot = {
         let overrides = biome_overrides()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         let total = overrides.values().map(|m| m.len() as u64).sum::<u64>();
         if SEEN.swap(total, Ordering::Relaxed) == total {
             return;
@@ -1582,7 +1579,7 @@ fn read_before(s: &mut TcpStream, mut out: &mut [u8], deadline: Instant) -> Opti
             return None;
         }
         if let Some(cipher) = conn_cipher(s) {
-            cipher.rx.lock().unwrap_or_else(|e| e.into_inner()).decrypt(&mut out[..n]);
+            cipher.rx.lock_unpoison().decrypt(&mut out[..n]);
         }
         out = &mut out[n..];
     }

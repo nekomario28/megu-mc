@@ -4,6 +4,7 @@
 /// The data files this branch ships in the tree. `tools/vanilla_data/gen_vanilla_data.sh`
 /// can rewrite them from a 1.21.1 jar, but they are committed here on purpose: the suite
 /// reads them, so a checkout without them is a broken checkout, not a normal state.
+use megu_core::{MutexExt, RwLockExt};
 #[cfg(megu_vanilla_data)]
 const REQUIRED_DATA: &[&str] = &[
     "assets/blocks_1211.json",
@@ -53,8 +54,7 @@ pub(crate) fn require_vanilla_data() {
 /// with its own reason, not turn every later test into a `PoisonError`.
 pub(crate) fn global_world_test_guard() -> std::sync::MutexGuard<'static, ()> {
     crate::WORLD_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
 }
 
 /// The name libtest gave this test, which is also the selector `--exact` needs.
@@ -335,7 +335,7 @@ impl WorldStateSnapshot {
         let world = crate::world().take_all();
         let entities = WorldOwnedEntityState::take();
         let clients =
-            std::mem::take(&mut *crate::clients().lock().unwrap_or_else(|e| e.into_inner()));
+            std::mem::take(&mut *crate::clients().lock_unpoison());
         let region = {
             let region = crate::test_region();
             crate::set_test_region(Default::default(), Default::default());
@@ -343,40 +343,35 @@ impl WorldStateSnapshot {
         };
         let forced = std::mem::take(
             &mut *crate::forceloaded()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()),
+                .lock_unpoison(),
         );
         let scheduled_blocks = std::mem::replace(
             &mut *crate::block_ticks()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()),
+                .lock_unpoison(),
             crate::scheduled_ticks::ScheduledTicks::new(),
         );
         let tick_idx = crate::TICK_IDX.swap(0, Ordering::Relaxed);
         let block_tick_order = crate::BLOCK_TICK_ORDER.swap(0, Ordering::Relaxed);
         let generated_fluids = crate::GENERATED_FLUID_OWNER.get().map(|owner| {
             std::mem::replace(
-                &mut *owner.lock().unwrap_or_else(|e| e.into_inner()),
+                &mut *owner.lock_unpoison(),
                 crate::GeneratedFluidOwner::new(),
             )
         });
         let dim_generated_fluids = crate::DIM_GENERATED_FLUID_OWNERS.get().map(|owners| {
-            std::mem::take(&mut *owners.lock().unwrap_or_else(|e| e.into_inner()))
+            std::mem::take(&mut *owners.lock_unpoison())
         });
         let unified_block_entities = std::mem::take(
             &mut *crate::unified_block_entities()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()),
+                .lock_unpoison(),
         );
         let entity_containers = std::mem::take(
             &mut *crate::entity_containers()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()),
+                .lock_unpoison(),
         );
         let generated_content = std::mem::take(
             &mut *crate::generated_content()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()),
+                .lock_unpoison(),
         );
         let generated_leaves = crate::worldgen::take_generated_leaf_ticks();
         let generation_effects = crate::worldgen::take_generation_effects_for_isolation();
@@ -448,39 +443,34 @@ impl std::ops::Drop for WorldStateSnapshot {
         // moves forward, and `NEXT_EID` never decreases.
         crate::world().restore_all(std::mem::take(&mut self.world));
         std::mem::take(&mut self.entities).restore();
-        *crate::clients().lock().unwrap_or_else(|e| e.into_inner()) =
+        *crate::clients().lock_unpoison() =
             std::mem::take(&mut self.clients);
         crate::set_test_region(self.region.0.clone(), self.region.1.clone());
         *crate::forceloaded()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.forced);
+            .lock_unpoison() = std::mem::take(&mut self.forced);
         *crate::block_ticks()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = std::mem::replace(
+            .lock_unpoison() = std::mem::replace(
             &mut self.scheduled_blocks,
             crate::scheduled_ticks::ScheduledTicks::new(),
         );
         crate::TICK_IDX.store(self.tick_idx, Ordering::Relaxed);
         crate::BLOCK_TICK_ORDER.store(self.block_tick_order, Ordering::Relaxed);
         if let Some(owner) = crate::GENERATED_FLUID_OWNER.get() {
-            *owner.lock().unwrap_or_else(|e| e.into_inner()) = self
+            *owner.lock_unpoison() = self
                 .generated_fluids
                 .take()
                 .unwrap_or_else(crate::GeneratedFluidOwner::new);
         }
         if let Some(owners) = crate::DIM_GENERATED_FLUID_OWNERS.get() {
-            *owners.lock().unwrap_or_else(|e| e.into_inner()) =
+            *owners.lock_unpoison() =
                 self.dim_generated_fluids.take().unwrap_or_default();
         }
         *crate::unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.unified_block_entities);
+            .lock_unpoison() = std::mem::take(&mut self.unified_block_entities);
         *crate::entity_containers()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.entity_containers);
+            .lock_unpoison() = std::mem::take(&mut self.entity_containers);
         *crate::generated_content()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.generated_content);
+            .lock_unpoison() = std::mem::take(&mut self.generated_content);
         *crate::world_runtime() = std::mem::take(&mut self.world_runtime);
         crate::NEXT_EID.store(self.next_eid, Ordering::SeqCst);
         crate::WORLD_TIME.store(self.world_time, Ordering::Relaxed);
@@ -573,41 +563,41 @@ pub(crate) struct WorldOwnedEntityState {
 
 impl WorldOwnedEntityState {
     pub(crate) fn take() -> Self {
-        let falling = std::mem::take(&mut *crate::falling().lock().unwrap_or_else(|e| e.into_inner()));
-        let drops = std::mem::take(&mut *crate::drops().lock().unwrap_or_else(|e| e.into_inner()));
-        let xps = std::mem::take(&mut *crate::xps().lock().unwrap_or_else(|e| e.into_inner()));
-        let arrows = std::mem::take(&mut *crate::arrows().lock().unwrap_or_else(|e| e.into_inner()));
-        let bobbers = std::mem::take(&mut *crate::bobbers().lock().unwrap_or_else(|e| e.into_inner()));
-        let pearls = std::mem::take(&mut *crate::pearls().lock().unwrap_or_else(|e| e.into_inner()));
-        let primed = std::mem::take(&mut *crate::primed().lock().unwrap_or_else(|e| e.into_inner()));
-        let mobs = std::mem::take(&mut *crate::mobs().lock().unwrap_or_else(|e| e.into_inner()));
-        let drop_dims = std::mem::take(&mut *crate::drop_dims().lock().unwrap_or_else(|e| e.into_inner()));
+        let falling = std::mem::take(&mut *crate::falling().lock_unpoison());
+        let drops = std::mem::take(&mut *crate::drops().lock_unpoison());
+        let xps = std::mem::take(&mut *crate::xps().lock_unpoison());
+        let arrows = std::mem::take(&mut *crate::arrows().lock_unpoison());
+        let bobbers = std::mem::take(&mut *crate::bobbers().lock_unpoison());
+        let pearls = std::mem::take(&mut *crate::pearls().lock_unpoison());
+        let primed = std::mem::take(&mut *crate::primed().lock_unpoison());
+        let mobs = std::mem::take(&mut *crate::mobs().lock_unpoison());
+        let drop_dims = std::mem::take(&mut *crate::drop_dims().lock_unpoison());
         let entity_dims =
-            std::mem::take(&mut *crate::entity_dims().write().unwrap_or_else(|e| e.into_inner()));
+            std::mem::take(&mut *crate::entity_dims().write_unpoison());
         let entity_sides = std::mem::take(&mut *crate::entity_sides());
         let player_sessions = std::mem::take(&mut *crate::player_sessions());
-        let tags = std::mem::take(&mut *crate::tags().lock().unwrap_or_else(|e| e.into_inner()));
-        let attributes = std::mem::take(&mut *crate::attrs().lock().unwrap_or_else(|e| e.into_inner()));
+        let tags = std::mem::take(&mut *crate::tags().lock_unpoison());
+        let attributes = std::mem::take(&mut *crate::attrs().lock_unpoison());
         let mob_states =
-            std::mem::take(&mut *crate::live_mob_states().lock().unwrap_or_else(|e| e.into_inner()));
+            std::mem::take(&mut *crate::live_mob_states().lock_unpoison());
         let villagers =
-            std::mem::take(&mut *crate::live_villagers().lock().unwrap_or_else(|e| e.into_inner()));
+            std::mem::take(&mut *crate::live_villagers().lock_unpoison());
         let saved_raids =
-            std::mem::take(&mut *crate::saved_raids().lock().unwrap_or_else(|e| e.into_inner()));
+            std::mem::take(&mut *crate::saved_raids().lock_unpoison());
         let live_raid_mobs =
-            std::mem::take(&mut *crate::live_raid_mobs().lock().unwrap_or_else(|e| e.into_inner()));
+            std::mem::take(&mut *crate::live_raid_mobs().lock_unpoison());
         let live_raid_captains =
-            std::mem::take(&mut *crate::live_raid_captains().lock().unwrap_or_else(|e| e.into_inner()));
+            std::mem::take(&mut *crate::live_raid_captains().lock_unpoison());
         let live_raid_wave_totals =
-            std::mem::take(&mut *crate::live_raid_wave_totals().lock().unwrap_or_else(|e| e.into_inner()));
+            std::mem::take(&mut *crate::live_raid_wave_totals().lock_unpoison());
         let anvil_entities =
-            std::mem::take(&mut *crate::anvil_entities().lock().unwrap_or_else(|e| e.into_inner()));
+            std::mem::take(&mut *crate::anvil_entities().lock_unpoison());
         let anvil_entity_chunks =
-            std::mem::take(&mut *crate::anvil_entity_chunks().lock().unwrap_or_else(|e| e.into_inner()));
+            std::mem::take(&mut *crate::anvil_entity_chunks().lock_unpoison());
         let anvil_entity_tombstones =
-            std::mem::take(&mut *crate::anvil_entity_tombstones().lock().unwrap_or_else(|e| e.into_inner()));
+            std::mem::take(&mut *crate::anvil_entity_tombstones().lock_unpoison());
         let anvil_entity_spawns =
-            std::mem::take(&mut *crate::anvil_entity_spawns().lock().unwrap_or_else(|e| e.into_inner()));
+            std::mem::take(&mut *crate::anvil_entity_spawns().lock_unpoison());
         Self {
             falling,
             drops,
@@ -637,33 +627,33 @@ impl WorldOwnedEntityState {
     }
 
     pub(crate) fn restore(self) {
-        *crate::falling().lock().unwrap_or_else(|e| e.into_inner()) = self.falling;
-        *crate::drops().lock().unwrap_or_else(|e| e.into_inner()) = self.drops;
-        *crate::xps().lock().unwrap_or_else(|e| e.into_inner()) = self.xps;
-        *crate::arrows().lock().unwrap_or_else(|e| e.into_inner()) = self.arrows;
-        *crate::bobbers().lock().unwrap_or_else(|e| e.into_inner()) = self.bobbers;
-        *crate::pearls().lock().unwrap_or_else(|e| e.into_inner()) = self.pearls;
-        *crate::primed().lock().unwrap_or_else(|e| e.into_inner()) = self.primed;
-        *crate::mobs().lock().unwrap_or_else(|e| e.into_inner()) = self.mobs;
-        *crate::drop_dims().lock().unwrap_or_else(|e| e.into_inner()) = self.drop_dims;
-        *crate::entity_dims().write().unwrap_or_else(|e| e.into_inner()) = self.entity_dims;
+        *crate::falling().lock_unpoison() = self.falling;
+        *crate::drops().lock_unpoison() = self.drops;
+        *crate::xps().lock_unpoison() = self.xps;
+        *crate::arrows().lock_unpoison() = self.arrows;
+        *crate::bobbers().lock_unpoison() = self.bobbers;
+        *crate::pearls().lock_unpoison() = self.pearls;
+        *crate::primed().lock_unpoison() = self.primed;
+        *crate::mobs().lock_unpoison() = self.mobs;
+        *crate::drop_dims().lock_unpoison() = self.drop_dims;
+        *crate::entity_dims().write_unpoison() = self.entity_dims;
         *crate::entity_sides() = self.entity_sides;
         *crate::player_sessions() = self.player_sessions;
-        *crate::tags().lock().unwrap_or_else(|e| e.into_inner()) = self.tags;
-        *crate::attrs().lock().unwrap_or_else(|e| e.into_inner()) = self.attributes;
-        *crate::live_mob_states().lock().unwrap_or_else(|e| e.into_inner()) = self.mob_states;
-        *crate::live_villagers().lock().unwrap_or_else(|e| e.into_inner()) = self.villagers;
-        *crate::saved_raids().lock().unwrap_or_else(|e| e.into_inner()) = self.saved_raids;
-        *crate::live_raid_mobs().lock().unwrap_or_else(|e| e.into_inner()) = self.live_raid_mobs;
-        *crate::live_raid_captains().lock().unwrap_or_else(|e| e.into_inner()) = self.live_raid_captains;
-        *crate::live_raid_wave_totals().lock().unwrap_or_else(|e| e.into_inner()) =
+        *crate::tags().lock_unpoison() = self.tags;
+        *crate::attrs().lock_unpoison() = self.attributes;
+        *crate::live_mob_states().lock_unpoison() = self.mob_states;
+        *crate::live_villagers().lock_unpoison() = self.villagers;
+        *crate::saved_raids().lock_unpoison() = self.saved_raids;
+        *crate::live_raid_mobs().lock_unpoison() = self.live_raid_mobs;
+        *crate::live_raid_captains().lock_unpoison() = self.live_raid_captains;
+        *crate::live_raid_wave_totals().lock_unpoison() =
             self.live_raid_wave_totals;
-        *crate::anvil_entities().lock().unwrap_or_else(|e| e.into_inner()) = self.anvil_entities;
-        *crate::anvil_entity_chunks().lock().unwrap_or_else(|e| e.into_inner()) =
+        *crate::anvil_entities().lock_unpoison() = self.anvil_entities;
+        *crate::anvil_entity_chunks().lock_unpoison() =
             self.anvil_entity_chunks;
-        *crate::anvil_entity_tombstones().lock().unwrap_or_else(|e| e.into_inner()) =
+        *crate::anvil_entity_tombstones().lock_unpoison() =
             self.anvil_entity_tombstones;
-        *crate::anvil_entity_spawns().lock().unwrap_or_else(|e| e.into_inner()) =
+        *crate::anvil_entity_spawns().lock_unpoison() =
             self.anvil_entity_spawns;
     }
 }

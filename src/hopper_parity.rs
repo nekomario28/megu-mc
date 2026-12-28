@@ -15,7 +15,7 @@ fn hopper_double_chest_halves(dim: DimId, pos: BlockPos) -> Option<(BlockPos, Bl
 /// `canTakeItemThroughFace` exposes slot 1 to the DOWN face only while it
 /// holds a `bucket` or `water_bucket`.
 fn hopper_furnace_peek_slot(pos: DimBlockPos, slot: u8) -> Option<(i64, Comps)> {
-    let store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+    let store = unified_block_entities().lock_unpoison();
     let furnace = store.furnace(pos)?;
     match slot {
         2 if furnace.output.1 > 0 => Some((furnace.output.0, furnace.output.2.clone())),
@@ -30,7 +30,7 @@ fn hopper_furnace_peek_slot(pos: DimBlockPos, slot: u8) -> Option<(i64, Comps)> 
 /// after the peeked item was accepted by the hopper, so a refused `addItem`
 /// never consumes the furnace slot.
 fn hopper_pull_furnace_slot(pos: DimBlockPos, slot: u8) -> Option<(i64, Comps)> {
-    let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+    let mut store = unified_block_entities().lock_unpoison();
     let furnace = store.furnace_mut(pos)?;
     let take_output = slot == 2 && furnace.output.1 > 0;
     let take_fuel = slot == 1 && furnace_fuel_take_ok(&furnace.fuel);
@@ -136,19 +136,18 @@ mod lane3_fix8_hopper_parity_tests {
 
     fn save() -> Saved {
         // One let binding per store so no two global locks are held at once.
-        let entity_containers = std::mem::take(&mut *entity_containers().lock().unwrap_or_else(|e| e.into_inner()));
-        let unified = std::mem::take(&mut *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()));
+        let entity_containers = std::mem::take(&mut *entity_containers().lock_unpoison());
+        let unified = std::mem::take(&mut *unified_block_entities().lock_unpoison());
         let furnace_due = std::mem::replace(
             &mut *furnace_due_queue()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()),
+                .lock_unpoison(),
             tick_queue::DueMachineQueue::new(),
         );
-        let drops = std::mem::take(&mut *drops().lock().unwrap_or_else(|e| e.into_inner()));
-        let drop_dims = std::mem::take(&mut *drop_dims().lock().unwrap_or_else(|e| e.into_inner()));
-        let pending = std::mem::take(&mut *drop_pending().lock().unwrap_or_else(|e| e.into_inner()));
+        let drops = std::mem::take(&mut *drops().lock_unpoison());
+        let drop_dims = std::mem::take(&mut *drop_dims().lock_unpoison());
+        let pending = std::mem::take(&mut *drop_pending().lock_unpoison());
         let cells = std::mem::replace(
-            &mut *drop_cells().lock().unwrap_or_else(|e| e.into_inner()),
+            &mut *drop_cells().lock_unpoison(),
             DropCells {
                 len: usize::MAX,
                 mark: 0,
@@ -159,7 +158,7 @@ mod lane3_fix8_hopper_parity_tests {
             },
         );
         let redstone =
-            std::mem::take(&mut *live_redstone().lock().unwrap_or_else(|e| e.into_inner()));
+            std::mem::take(&mut *live_redstone().lock_unpoison());
         let tick_idx = TICK_IDX.swap(3_000_000, Ordering::Relaxed);
         Saved {
             entity_containers,
@@ -175,29 +174,27 @@ mod lane3_fix8_hopper_parity_tests {
     }
 
     fn restore(saved: Saved) {
-        *entity_containers().lock().unwrap_or_else(|e| e.into_inner()) = saved.entity_containers;
-        *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()) = saved.unified;
-        *furnace_due_queue().lock().unwrap_or_else(|e| e.into_inner()) = saved.furnace_due;
-        *drops().lock().unwrap_or_else(|e| e.into_inner()) = saved.drops;
-        *drop_dims().lock().unwrap_or_else(|e| e.into_inner()) = saved.drop_dims;
-        *drop_pending().lock().unwrap_or_else(|e| e.into_inner()) = saved.pending;
-        *drop_cells().lock().unwrap_or_else(|e| e.into_inner()) = saved.cells;
-        *live_redstone().lock().unwrap_or_else(|e| e.into_inner()) = saved.redstone;
+        *entity_containers().lock_unpoison() = saved.entity_containers;
+        *unified_block_entities().lock_unpoison() = saved.unified;
+        *furnace_due_queue().lock_unpoison() = saved.furnace_due;
+        *drops().lock_unpoison() = saved.drops;
+        *drop_dims().lock_unpoison() = saved.drop_dims;
+        *drop_pending().lock_unpoison() = saved.pending;
+        *drop_cells().lock_unpoison() = saved.cells;
+        *live_redstone().lock_unpoison() = saved.redstone;
         TICK_IDX.store(saved.tick_idx, Ordering::Relaxed);
     }
 
     fn put_container(dim: DimId, pos: BlockPos, slot: i16, stack: Stack) {
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .container_items_or_insert((dim, pos.0, pos.1, pos.2))
             .insert(slot, stack);
     }
 
     fn container_row(dim: DimId, pos: BlockPos) -> Vec<(i16, i64, u8)> {
         let mut rows: Vec<_> = unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .container_items((dim, pos.0, pos.1, pos.2))
             .map(|slots| {
                 slots
@@ -252,23 +249,19 @@ mod lane3_fix8_hopper_parity_tests {
         );
         assert!(
             drops()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .iter()
                 .any(|d| d.eid == below),
             "the rejected drop stays in the world"
         );
         drops()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|d| d.eid != below);
         drop_dims()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&below);
         drop_pending()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&below);
 
         spawn(hy as f64 + 0.44);
@@ -370,8 +363,7 @@ mod lane3_fix8_hopper_parity_tests {
             name_to_state("furnace").expect("furnace state"),
         );
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert_furnace(
                 (dim, furnace_pos.0, furnace_pos.1, furnace_pos.2),
                 Furnace {
@@ -393,7 +385,7 @@ mod lane3_fix8_hopper_parity_tests {
             "the bucket fuel item lands in the hopper"
         );
         {
-            let store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let store = unified_block_entities().lock_unpoison();
             let furnace = store
                 .furnace((dim, furnace_pos.0, furnace_pos.1, furnace_pos.2))
                 .expect("furnace entry");
@@ -407,8 +399,7 @@ mod lane3_fix8_hopper_parity_tests {
 
         // Now reject both slots: neither output nor fuel may be consumed.
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert_furnace(
                 (dim, furnace_pos.0, furnace_pos.1, furnace_pos.2),
                 Furnace {
@@ -421,7 +412,7 @@ mod lane3_fix8_hopper_parity_tests {
             put_container(dim, hopper_pos, slot, (stone, 64, Vec::new()));
         }
         assert!(!hopper_pull_dim(dim, hx, hy, hz));
-        let store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        let store = unified_block_entities().lock_unpoison();
         let furnace = store
             .furnace((dim, furnace_pos.0, furnace_pos.1, furnace_pos.2))
             .expect("furnace entry");

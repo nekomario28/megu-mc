@@ -573,7 +573,7 @@ fn queued_generation_payloads_never_take_the_save_lock_on_a_cell_read() {
         g.stage_payloads((512, 512), &mut p);
     });
     crate::worldgen::block_state(0, 64, 0, |_, _, _| {}); // warm before the timeout assertion
-    let save = crate::SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let save = crate::SAVE_LOCK.lock_unpoison();
     let (tx, rx) = std::sync::mpsc::channel();
     let worker = std::thread::spawn(move || {
         crate::wg2_block(0, 64, 0);
@@ -588,16 +588,14 @@ fn queued_generation_payloads_never_take_the_save_lock_on_a_cell_read() {
     );
     assert!(
         crate::generated_content()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .spawners
             .is_empty(),
         "a block read prematurely materialized payloads"
     );
     crate::materialize_pending_generation();
     assert!(crate::generated_content()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .spawners
         .contains_key(&(DimId::Overworld, (7, 20, 7))));
     let p = (8, 20, 7);
@@ -612,8 +610,7 @@ fn queued_generation_payloads_never_take_the_save_lock_on_a_cell_read() {
     )]);
     assert!(
         !crate::generated_content()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .spawners
             .contains_key(&(DimId::Overworld, p)),
         "handoff overwrote a user air edit"

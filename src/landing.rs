@@ -1,4 +1,5 @@
 //! Supported player landing operation. Java callbacks run synchronously on one owner.
+use megu_core::MutexExt;
 use super::*;
 #[cfg(feature = "java-compat")]
 use crate::landing_types::Request;
@@ -100,7 +101,7 @@ static LAZY: Mutex<LazyJvmState> = Mutex::new(LazyJvmState::Unconfigured);
 #[cfg(feature = "java-compat")]
 fn arm_lazy_jvm(config: LazyJvmConfig) -> Result<(), String> {
     {
-        let mut state = lk(&LAZY);
+        let mut state = LAZY.lock_unpoison();
         if !matches!(&*state, LazyJvmState::Unconfigured) {
             return Err("Java owner already initialized".into());
         }
@@ -142,7 +143,7 @@ fn ensure_jvm_started() -> Result<(), String> {
     if CALLBACKS.get().is_some() {
         return Ok(());
     }
-    let mut state = lk(&LAZY);
+    let mut state = LAZY.lock_unpoison();
     if !matches!(&*state, LazyJvmState::Armed(_)) {
         return Ok(());
     }
@@ -236,7 +237,7 @@ pub fn initialize() -> Result<(), String> {
             return Ok(());
         }
         boot_owner(&LazyJvmConfig { classpath, loader })?;
-        *lk(&LAZY) = LazyJvmState::Started;
+        *LAZY.lock_unpoison() = LazyJvmState::Started;
         Ok(())
     }
 }
@@ -410,7 +411,7 @@ pub fn fall_impact(distance: f32, fall_on: FallOn, attributes: FallAttributes) -
 fn attribute_total(key: &str, name: &str, vanilla_default: f32) -> f32 {
     // The table guard has to be released first: `attr_of` takes the same lock.
     let stored = {
-        let table = lk(attrs());
+        let table = attrs().lock_unpoison();
         table.get(key).and_then(|row| row.get(name)).is_some()
     };
     if stored {
@@ -572,7 +573,7 @@ fn commit(trample: Trample) -> Result<bool, String> {
 /// Other mobs are not advertised as supported until their dimensions and landing are validated.
 pub fn cow_land(mob: &Arc<Mob>, position: (i32, i32, i32), distance: f32) -> bool {
     if !crate::etype_is(mob.etype, "cow")
-        || *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0
+        || *mob.hp.lock_unpoison() <= 0.0
     {
         return false;
     }
@@ -792,7 +793,7 @@ pub(crate) fn send_player_velocity(me: &Client, vx: f64, vy: f64, vz: f64) {
 }
 
 fn apply_hook_damage(me: &Client, amount: f32, damage_type: &str) {
-    let was_alive = *me.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0;
+    let was_alive = *me.hp.lock_unpoison() > 0.0;
     if let Some(current) = live_env_damage(me, amount, damage_type) {
         if was_alive && current <= 0.0 {
             drop_player_items_on_death(me);
@@ -802,7 +803,7 @@ fn apply_hook_damage(me: &Client, amount: f32, damage_type: &str) {
 }
 
 fn player_effect_flags(me: &Client) -> (bool, bool) {
-    let effects = me.effs.lock().unwrap_or_else(|e| e.into_inner());
+    let effects = me.effs.lock_unpoison();
     let mut fire_immune = false;
     let mut has_weaving = false;
     for eff in effects.iter() {
@@ -1044,7 +1045,7 @@ fn dispatch_entity_inside(me: &Client, step: &MoveStep, feet: u32) -> bool {
             let next_vy = bubble_column_vertical_velocity(dy, drag_down, above_is_air);
             // Vanilla refills breath inside any bubble column.
             let max_air = server_ticks(AIR_SUPPLY_GT) as i32;
-            let mut air = me.air.lock().unwrap_or_else(|e| e.into_inner());
+            let mut air = me.air.lock_unpoison();
             *air = (*air + 4).min(max_air);
             drop(air);
             send_player_velocity(me, dx, next_vy, dz);
@@ -1177,7 +1178,7 @@ fn dispatch_entity_inside(me: &Client, step: &MoveStep, feet: u32) -> bool {
         }
         "minecraft:sculk_shrieker" => {
             if step.game_mode != 1 && step.game_mode != 3 {
-                let sneaking = *me.sneaking.lock().unwrap_or_else(|e| e.into_inner());
+                let sneaking = *me.sneaking.lock_unpoison();
                 if !sneaking
                     && reg.get_prop(feet, "can_summon").as_deref() == Some("true")
                     && reg.get_prop(feet, "shrieking").as_deref() != Some("true")
@@ -1192,17 +1193,16 @@ fn dispatch_entity_inside(me: &Client, step: &MoveStep, feet: u32) -> bool {
             }
         }
         "minecraft:end_portal" if end_portal_inside_target_dim(dim, false, false).is_some() => {
-            let already_in = *me.in_portal.lock().unwrap_or_else(|e| e.into_inner());
+            let already_in = *me.in_portal.lock_unpoison();
             if !already_in {
                 let client_arc = clients()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .iter()
                     .find(|c| c.eid == me.eid)
                     .cloned();
                 if let Some(client_arc) = client_arc {
                     let (_, _, _, yaw, pitch, _) =
-                        *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                        *me.pos.lock_unpoison();
                     enter_portal(
                         &client_arc,
                         feet,
@@ -1270,7 +1270,7 @@ fn dispatch_step_on(me: &Client, step: &MoveStep, pos: (i32, i32, i32), state: u
             if !invulnerable && GR_FIRE_DAMAGE.load(Ordering::Relaxed) != 0 {
                 let (fire_immune, _) = player_effect_flags(me);
                 let has_frost_walker = {
-                    let iv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
+                    let iv = me.inv.lock_unpoison();
                     iv.get(&8i16)
                         .is_some_and(|v| enchant_level(&v.2, 14) > 0)
                 };
@@ -1345,14 +1345,14 @@ fn player_fall_states() -> &'static Mutex<HashMap<i32, PlayerFallState>> {
 }
 /// Real accumulated `Entity.fallDistance` (the sum of `-dy` on airborne ticks).
 pub(crate) fn player_fall_distance(c: &Client) -> f64 {
-    let peak = *c.fall_from.lock().unwrap_or_else(|e| e.into_inner());
-    player_fall_states().lock().unwrap_or_else(|e| e.into_inner())
+    let peak = *c.fall_from.lock_unpoison();
+    player_fall_states().lock_unpoison()
         .get(&c.eid)
         .filter(|s| s.tracked && (s.fall_from - peak).abs() <= 1e-9)
         .map_or(0.0, |s| s.distance)
 }
 pub(crate) fn save_player_fall_state(eid: i32, distance: f64, fall_from: f64) {
-    let mut states = player_fall_states().lock().unwrap_or_else(|e| e.into_inner());
+    let mut states = player_fall_states().lock_unpoison();
     if states.len() >= MAX_PLAYER_FALL_STATES && !states.contains_key(&eid) {
         if let Some(stale) = states.keys().next().copied() { states.remove(&stale); }
     }
@@ -1361,18 +1361,18 @@ pub(crate) fn save_player_fall_state(eid: i32, distance: f64, fall_from: f64) {
 
 pub fn player_move(me: &Arc<Client>, previous_y: f64, previous_ground: bool) {
     // A spectator's move never lands on anything (no trample/fall bookkeeping).
-    let game_mode = *me.gm.lock().unwrap_or_else(|e| e.into_inner());
+    let game_mode = *me.gm.lock_unpoison();
     if !landing_reaches_the_world(game_mode) {
         return;
     }
-    let (x, y, z, _, _, ground) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let (x, y, z, _, _, ground) = *me.pos.lock_unpoison();
     if !x.is_finite() || !y.is_finite() || !z.is_finite() {
         return;
     }
-    let (lx, ly, lz) = *me.lastp.lock().unwrap_or_else(|e| e.into_inner());
+    let (lx, ly, lz) = *me.lastp.lock_unpoison();
     let (dx, dy, dz) = (x - lx, y - ly, z - lz);
-    let sneaking = *me.sneaking.lock().unwrap_or_else(|e| e.into_inner());
-    let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
+    let sneaking = *me.sneaking.lock_unpoison();
+    let dim = *me.dim.lock_unpoison();
     let water = name_to_state("water").unwrap_or(u32::MAX);
     // Non-generating loaded-chunk lookup for a point in the player's dimension.
     let block_containing = |px: f64, py: f64, pz: f64| {
@@ -1389,10 +1389,10 @@ pub fn player_move(me: &Arc<Client>, previous_y: f64, previous_ground: bool) {
     };
     let feet = block_containing(x, y, z);
     let inside_resets_fall = dispatch_entity_inside(me, &step, feet);
-    let gliding = *me.fall_fly.lock().unwrap_or_else(|e| e.into_inner());
-    let mut peak = me.fall_from.lock().unwrap_or_else(|e| e.into_inner());
+    let gliding = *me.fall_fly.lock_unpoison();
+    let mut peak = me.fall_from.lock_unpoison();
     let mut fall_distance = {
-        let mut states = player_fall_states().lock().unwrap_or_else(|e| e.into_inner());
+        let mut states = player_fall_states().lock_unpoison();
         let state = states.entry(me.eid).or_default();
         if state.tracked && (state.fall_from - *peak).abs() > 1e-9 {
             state.distance = 0.0;
@@ -1424,7 +1424,7 @@ pub fn player_move(me: &Arc<Client>, previous_y: f64, previous_ground: bool) {
         let step_state = block_at_loaded_dim(dim, step_pos.0, step_pos.1, step_pos.2).unwrap_or(0);
         drop(peak);
         dispatch_step_on(me, &step, step_pos, step_state);
-        peak = me.fall_from.lock().unwrap_or_else(|e| e.into_inner());
+        peak = me.fall_from.lock_unpoison();
     }
     if !ground {
         return;
@@ -1448,7 +1448,7 @@ pub fn player_move(me: &Arc<Client>, previous_y: f64, previous_ground: bool) {
     } else {
         1.8
     };
-    if (4286..=4293).contains(&state) && !wet && *me.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0 {
+    if (4286..=4293).contains(&state) && !wet && *me.hp.lock_unpoison() > 0.0 {
         let random = (crate::world_rng::next_u64() >> 40) as f32 / 16777216.0;
         if eligible(distance as f32, random, true, true, true, 0.6, height) {
             match commit(Trample {
@@ -1463,7 +1463,7 @@ pub fn player_move(me: &Arc<Client>, previous_y: f64, previous_ground: bool) {
                 Err(error) => {
                     // Fail closed. Never apply an unreviewed vanilla fallback after callback failure.
                     eprintln!("[mod-compatibility] landing failed: {error}");
-                    let _ = me.sock.lock().unwrap_or_else(|e| e.into_inner()).shutdown(std::net::Shutdown::Both);
+                    let _ = me.sock.lock_unpoison().shutdown(std::net::Shutdown::Both);
                     return;
                 }
             }
@@ -1501,7 +1501,7 @@ pub fn player_move(me: &Arc<Client>, previous_y: f64, previous_ground: bool) {
         // lock and release that lock before the kernel takes an attribute-table
         // lock.
         let jump_boost = {
-            let effects = me.effs.lock().unwrap_or_else(|e| e.into_inner());
+            let effects = me.effs.lock_unpoison();
             jump_boost_bonus(effects.as_slice())
         };
         let impact = landing_impact(
@@ -1540,13 +1540,13 @@ pub fn player_move(me: &Arc<Client>, previous_y: f64, previous_ground: bool) {
                 );
             }
         }
-        let was_alive = *me.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0;
+        let was_alive = *me.hp.lock_unpoison() > 0.0;
         // Typed source: `stalagmite` for an upward dripstone tip and `fall` for
         // every other landing, so armor is bypassed, the source's own tag set
         // drives EPF, and the hurt/health packets plus Damage Event go out
         // through the shared pipeline.
         let current = live_env_damage(me, impact.damage, impact.source.damage_type())
-            .unwrap_or_else(|| *lk(&me.hp));
+            .unwrap_or_else(|| *me.hp.lock_unpoison());
         // Vanilla `die` on a lethal landing: the death sweep's
         // `lethal_damage_type` never sees this hit (it lands between ticks),
         // so the landing path broadcasts the vanilla message itself — once,
@@ -1567,7 +1567,7 @@ mod tests {
 
     #[cfg(feature = "java-compat")]
     fn take_armed() -> Option<LazyJvmConfig> {
-        let mut state = lk(&LAZY);
+        let mut state = LAZY.lock_unpoison();
         if !matches!(&*state, LazyJvmState::Armed(_)) {
             return None;
         }
@@ -1599,12 +1599,12 @@ mod tests {
         let (client, _peer) = crate::effect_tests::client_pair();
         let client = Arc::new(client);
         let land = |mode: u8| {
-            *client.gm.lock().unwrap_or_else(|e| e.into_inner()) = mode;
-            *client.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+            *client.gm.lock_unpoison() = mode;
+            *client.pos.lock_unpoison() =
                 (0.5, 70.0, 0.5, 0.0, 0.0, true);
-            *client.fall_from.lock().unwrap_or_else(|e| e.into_inner()) = 70.5;
+            *client.fall_from.lock_unpoison() = 70.5;
             player_move(&client, 70.0, false);
-            *client.fall_from.lock().unwrap_or_else(|e| e.into_inner())
+            *client.fall_from.lock_unpoison()
         };
         assert_eq!(
             land(3),
@@ -1628,30 +1628,30 @@ mod tests {
         let _guard = crate::world_guard();
         let (client, _peer) = crate::effect_tests::client_pair();
         let client = Arc::new(client);
-        let dim = *client.dim.lock().unwrap_or_else(|e| e.into_inner());
+        let dim = *client.dim.lock_unpoison();
         let saved_floor = block_at_dim(dim, 0, 69, 0);
         let saved_gr = GR_FALL_DAMAGE.swap(1, Ordering::Relaxed);
         let stone = name_to_state("stone").unwrap_or(1);
         place_block_dim(dim, 0, 69, 0, stone);
 
-        *client.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
-        *client.hp.lock().unwrap_or_else(|e| e.into_inner()) = 20.0;
-        *client.invulnerable.lock().unwrap_or_else(|e| e.into_inner()) = 0;
-        *client.fall_from.lock().unwrap_or_else(|e| e.into_inner()) = 80.0;
-        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) = (0.5, 80.0, 0.5, 0.0, 0.0, false);
+        *client.gm.lock_unpoison() = 0;
+        *client.hp.lock_unpoison() = 20.0;
+        *client.invulnerable.lock_unpoison() = 0;
+        *client.fall_from.lock_unpoison() = 80.0;
+        *client.pos.lock_unpoison() = (0.5, 80.0, 0.5, 0.0, 0.0, false);
 
         let mut prev_y = 80.0;
         for next_y in [80.0, 78.0, 76.0, 74.0, 72.0] {
-            *client.pos.lock().unwrap_or_else(|e| e.into_inner()) =
+            *client.pos.lock_unpoison() =
                 (0.5, next_y, 0.5, 0.0, 0.0, false);
             player_move(&client, prev_y, false);
             prev_y = next_y;
         }
-        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) = (0.5, 70.0, 0.5, 0.0, 0.0, true);
+        *client.pos.lock_unpoison() = (0.5, 70.0, 0.5, 0.0, 0.0, true);
         player_move(&client, prev_y, false);
 
-        let hp = *client.hp.lock().unwrap_or_else(|e| e.into_inner());
-        let peak = *client.fall_from.lock().unwrap_or_else(|e| e.into_inner());
+        let hp = *client.hp.lock_unpoison();
+        let peak = *client.fall_from.lock_unpoison();
         place_block_dim(dim, 0, 69, 0, saved_floor);
         GR_FALL_DAMAGE.store(saved_gr, Ordering::Relaxed);
 
@@ -1959,7 +1959,7 @@ mod tests {
         // Mutates the shared per-name attribute table; serialized on the world guard.
         let _guard = crate::world_guard();
         let key = "e:990311";
-        lk(attrs()).remove(key);
+        attrs().lock_unpoison().remove(key);
         assert_eq!(
             fall_attributes(key, 0.0),
             FallAttributes {
@@ -1967,7 +1967,7 @@ mod tests {
                 damage_multiplier: VANILLA_FALL_DAMAGE_MULTIPLIER,
             }
         );
-        lk(attrs()).insert(
+        attrs().lock_unpoison().insert(
             key.to_owned(),
             std::collections::HashMap::from([
                 ("generic.safe_fall_distance".to_owned(), 5.0),
@@ -1995,7 +1995,7 @@ mod tests {
             2.0
         );
         // An explicit zero row wins over the vanilla default.
-        lk(attrs()).insert(
+        attrs().lock_unpoison().insert(
             key.to_owned(),
             std::collections::HashMap::from([("generic.fall_damage_multiplier".to_owned(), 0.0)]),
         );
@@ -2004,7 +2004,7 @@ mod tests {
             fall_attributes(key, 0.0).safe_fall_distance,
             VANILLA_SAFE_FALL_DISTANCE
         );
-        lk(attrs()).remove(key);
+        attrs().lock_unpoison().remove(key);
     }
 
     #[cfg(megu_vanilla_data)]
@@ -2111,7 +2111,7 @@ mod tests {
         fn drop(&mut self) {
             #[cfg(feature = "java-compat")]
             {
-                *lk(&LAZY) = LazyJvmState::Unconfigured;
+                *LAZY.lock_unpoison() = LazyJvmState::Unconfigured;
             }
         }
     }
@@ -2147,8 +2147,7 @@ mod tests {
     #[test]
     fn arming_a_lazy_config_keeps_the_jvm_dormant() {
         let _world_guard = super::super::WORLD_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         let _reset = LazyStateReset;
         let boots = jvm_boot_count();
         let running = is_jvm_running();
@@ -2176,8 +2175,7 @@ mod tests {
     #[test]
     fn lazy_arm_is_one_shot_and_the_first_hook_takes_it() {
         let _world_guard = super::super::WORLD_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         let _reset = LazyStateReset;
         let classpath = existing_classpath();
         arm_lazy_jvm(
@@ -2221,8 +2219,7 @@ mod tests {
     #[test]
     fn unconfigured_commit_is_dormant_and_never_boots_a_jvm() {
         let _world_guard = super::super::WORLD_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         let _reset = LazyStateReset;
         let boots = jvm_boot_count();
         let shortcuts = jvm_dormant_shortcuts();
@@ -2259,7 +2256,7 @@ mod tests {
         // This is the only test here that writes to the shared world, so it must
         // hold the world fixture lock or it corrupts another test's world mid-run.
         // It also has to put the cell back afterwards.
-        let _world_guard = super::super::WORLD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _world_guard = super::super::WORLD_TEST_LOCK.lock_unpoison();
         let p = (811, 71, 811);
         let original = block_at(p.0, p.1, p.2);
         super::super::set_block(p.0, p.1, p.2, 4286);
@@ -2272,7 +2269,7 @@ mod tests {
     }
     #[test]
     fn commit_trample_is_dimension_scoped() {
-        let _world_guard = super::super::WORLD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _world_guard = super::super::WORLD_TEST_LOCK.lock_unpoison();
         let p = (812, 71, 812);
         let orig_ow = block_at_dim(DimId::Overworld, p.0, p.1, p.2);
         let orig_ne = block_at_dim(DimId::Nether, p.0, p.1, p.2);
@@ -2448,12 +2445,12 @@ mod tests {
 
         // BubbleColumnBlock.entityInside refills player air supply.
         let bubble = reg.with_prop(reg.state_of("minecraft:bubble_column", None), "drag", "false");
-        *client.air.lock().unwrap_or_else(|e| e.into_inner()) = 100;
+        *client.air.lock_unpoison() = 100;
         let above_pos = (pos.0, pos.1 + 2, pos.2);
         let orig_above = block_at_dim(DimId::Overworld, above_pos.0, above_pos.1, above_pos.2);
         set_block_dim(DimId::Overworld, above_pos.0, above_pos.1, above_pos.2, reg.state_of("minecraft:stone", None));
         assert!(dispatch_entity_inside(&client, &step, bubble));
-        assert_eq!(*client.air.lock().unwrap_or_else(|e| e.into_inner()), 104);
+        assert_eq!(*client.air.lock_unpoison(), 104);
         set_block_dim(DimId::Overworld, above_pos.0, above_pos.1, above_pos.2, orig_above);
 
         // BigDripleafBlock.entityInside tilts `none` -> `unstable`.

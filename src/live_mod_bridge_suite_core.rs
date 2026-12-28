@@ -62,8 +62,7 @@ fn live_plan_velocity_chunks(
     max_chunks_per_tick: usize,
 ) -> Vec<(i32, i32)> {
     let mut bridge = live_server_perf_bridge()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     bridge.velocity.set_view_distance(view_distance);
     bridge.velocity.plan_chunk_sends(
         player_chunk_x,
@@ -88,8 +87,7 @@ fn live_should_tick_crowd_mob_ai(
     use megu_core::server_perf_governors::EntityTickClass;
 
     let mut bridge = live_server_perf_bridge()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     bridge
         .crowd
         .set_chunk_entity_count(chunk_x, chunk_z, chunk_entity_count);
@@ -512,8 +510,7 @@ mod live_server_perf_bridge_tests {
         ));
         assert_eq!(
             live_server_perf_bridge()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .crowd
                 .decide(EntityTickClass::CrowdMob, entity_id, cx, cz, 0),
             TickDecision::PhysicsOnly

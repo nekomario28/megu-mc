@@ -143,12 +143,11 @@ fn live_mod_suite_has_hooks(suite: &LiveModSuite) -> bool {
 #[cfg(feature = "mod-suite")]
 fn live_mod_refresh_hook_gate() {
     let (armed, suite_active) = {
-        let suite = live_mod_suite().lock().unwrap_or_else(|e| e.into_inner());
+        let suite = live_mod_suite().lock_unpoison();
         (live_mod_suite_has_hooks(&suite), suite.active)
     };
     let has_forges = !live_colossal_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .forges
         .is_empty();
     HAS_LIVE_MOD_HOOKS.store(armed, Ordering::Relaxed);
@@ -163,8 +162,7 @@ fn live_mod_refresh_hook_gate() {
 #[cfg(feature = "mod-suite")]
 pub fn live_mod_unified_runtime() -> UnifiedModRuntime {
     live_mod_suite()
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
+        .lock_unpoison()
         .unified
         .clone()
 }
@@ -218,7 +216,7 @@ fn live_mod_eval_damage_event(initial_damage: f32) -> (f32, bool) {
     if !initial_damage.is_finite() || initial_damage < 0.0 {
         return (initial_damage, false);
     }
-    let suite = live_mod_suite().lock().unwrap_or_else(|e| e.into_inner());
+    let suite = live_mod_suite().lock_unpoison();
     if !suite.active || suite.damage_hooks.is_empty() {
         return (initial_damage, false);
     }
@@ -246,13 +244,12 @@ fn live_mod_fire_hook(hook: StandardEventHook) -> bool {
         return false;
     }
     let subscribed = live_mod_suite()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .hook_bindings(hook)
         .next()
         .is_some();
     if subscribed {
-        let mut suite = live_mod_suite().lock().unwrap_or_else(|e| e.into_inner());
+        let mut suite = live_mod_suite().lock_unpoison();
         *suite.hook_fires.entry(hook).or_default() += 1;
     }
     true
@@ -431,7 +428,7 @@ const _: fn(LiveModExplosion) -> bool = live_mod_explode;
 #[cfg(feature = "mod-suite")]
 pub fn live_mod_set_cooking_pot(dim: u32, x: i32, y: i32, z: i32, pot: CookingPotState, tick: u64) {
     let dim = DimId::from_raw(dim);
-    let mut suite = live_mod_suite().lock().unwrap_or_else(|e| e.into_inner());
+    let mut suite = live_mod_suite().lock_unpoison();
     if suite.active {
         suite.set_cooking_pot((dim, x, y, z), pot, tick);
     }
@@ -442,11 +439,10 @@ pub fn live_mod_set_cooking_pot(dim: u32, x: i32, y: i32, z: i32, pot: CookingPo
 #[cfg(feature = "mod-suite")]
 pub fn live_mod_remove_cooking_pot(dim: u32, x: i32, y: i32, z: i32) {
     let dim = DimId::from_raw(dim);
-    let mut suite = live_mod_suite().lock().unwrap_or_else(|e| e.into_inner());
+    let mut suite = live_mod_suite().lock_unpoison();
     if let Some(adapter) = suite.cooking_pots.remove(&(dim, x, y, z)) {
         if let Some(deadline) = adapter
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .pot()
             .next_completion_tick
         {
@@ -462,7 +458,7 @@ pub fn live_mod_remove_cooking_pot(dim: u32, x: i32, y: i32, z: i32) {
 /// per-tick work, irrespective of how many are registered.
 #[cfg(feature = "mod-suite")]
 fn live_mod_tick_cooking_pots(tick: u64) -> Vec<((DimId, i32, i32, i32), CookResult)> {
-    let mut suite = live_mod_suite().lock().unwrap_or_else(|e| e.into_inner());
+    let mut suite = live_mod_suite().lock_unpoison();
     if suite.active {
         suite.tick_cooking_pots(tick)
     } else {
@@ -478,7 +474,7 @@ fn live_mod_tick_cooking_pots(tick: u64) -> Vec<((DimId, i32, i32, i32), CookRes
 /// recipe by scan order alone.
 #[cfg(feature = "mod-suite")]
 fn live_mod_cutting_board_use(item: &str, tool: &str, seed: u64) -> Option<CuttingOutcome> {
-    let suite = live_mod_suite().lock().unwrap_or_else(|e| e.into_inner());
+    let suite = live_mod_suite().lock_unpoison();
     if !suite.active {
         return None;
     }

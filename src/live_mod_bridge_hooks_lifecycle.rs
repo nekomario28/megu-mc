@@ -225,8 +225,7 @@ fn mod_block_lifecycle_registry() -> &'static Mutex<ModBlockLifecycleRegistry> {
 /// hook list guard is released, so the two acquisitions never overlap.
 fn mod_lifecycle_record_hook_fire(hook_id: &str) {
     let mut registry = mod_block_lifecycle_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     *registry.fires.entry(hook_id.to_string()).or_default() += 1;
 }
 
@@ -234,8 +233,7 @@ fn mod_lifecycle_record_hook_fire(hook_id: &str) {
 /// bridge drains after a tick, also read by tests.
 pub fn mod_block_lifecycle_hook_fires(hook_id: &str) -> u64 {
     mod_block_lifecycle_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .fires
         .get(hook_id)
         .copied()
@@ -246,8 +244,7 @@ pub fn mod_block_lifecycle_hook_fires(hook_id: &str) -> u64 {
 /// forwards to its loader callback. `None` until a seam fires.
 pub(crate) fn mod_block_lifecycle_last_dispatch() -> Option<LiveModHookContext> {
     mod_block_lifecycle_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .last_dispatch
 }
 
@@ -366,8 +363,7 @@ pub fn register_mod_block_break_hook(priority: i32, hook: ModBlockBreakHook) -> 
         return false;
     }
     let mut registry = mod_block_lifecycle_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     registry.block_break.register(priority, hook).is_ok()
 }
 
@@ -378,8 +374,7 @@ pub fn register_mod_block_break_post_hook(priority: i32, hook: ModBlockBreakPost
         return false;
     }
     let mut registry = mod_block_lifecycle_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     registry.block_break_post.register(priority, hook).is_ok()
 }
 
@@ -390,8 +385,7 @@ pub fn register_mod_block_place_hook(priority: i32, hook: ModBlockPlaceHook) -> 
         return false;
     }
     let mut registry = mod_block_lifecycle_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     registry.block_place.register(priority, hook).is_ok()
 }
 
@@ -402,8 +396,7 @@ pub fn register_mod_block_use_hook(priority: i32, hook: ModBlockUseHook) -> bool
         return false;
     }
     let mut registry = mod_block_lifecycle_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     registry.block_use.register(priority, hook).is_ok()
 }
 
@@ -414,8 +407,7 @@ pub fn register_mod_item_use_hook(priority: i32, hook: ModItemUseHook) -> bool {
         return false;
     }
     let mut registry = mod_block_lifecycle_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     registry.item_use.register(priority, hook).is_ok()
 }
 
@@ -427,8 +419,7 @@ pub fn register_mod_crafting_remainder(rule: ModCraftingRemainderRule) -> bool {
     let entry = megu_core::data_map::CraftRemainderEntry::new(rule.remainder);
     let target = rule.target.trim();
     let mut registry = mod_block_lifecycle_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     let registered = if target.starts_with('#') {
         registry
             .crafting_remainders
@@ -450,8 +441,7 @@ pub fn register_mod_crafting_remainder(rule: ModCraftingRemainderRule) -> bool {
 /// concurrent registration cannot land between the empty table and the park.
 pub fn clear_mod_crafting_remainders() {
     let mut registry = mod_block_lifecycle_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     registry.crafting_remainders.clear();
     let recipe = MOD_LIFECYCLE_SEAMS.gate(megu_core::ext_gate::ExtSeam::RecipeMatch);
     recipe.park_if_stable(recipe.snapshot());
@@ -461,8 +451,7 @@ pub fn clear_mod_crafting_remainders() {
 /// mod-unload contract. Every seam returns to the one-load fast path.
 pub fn clear_mod_block_lifecycle_hooks() {
     let mut registry = mod_block_lifecycle_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     registry.clear();
 }
 
@@ -484,8 +473,7 @@ pub(crate) fn live_mod_dispatch_block_break_pre(
     if MOD_LIFECYCLE_SEAMS.is_armed(megu_core::ext_gate::ExtSeam::BlockBreak) {
         let hooks: Vec<ModBlockBreakHook> = {
             let mut registry = mod_block_lifecycle_registry()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             registry.last_dispatch = Some(LiveModHookContext {
                 dim,
                 pos: (x, y, z),
@@ -538,8 +526,7 @@ pub(crate) fn live_mod_dispatch_block_break_post(
     }
     let hooks: Vec<ModBlockBreakPostHook> = {
         let mut registry = mod_block_lifecycle_registry()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         registry.last_dispatch = Some(LiveModHookContext {
             dim,
             pos: (x, y, z),
@@ -576,8 +563,7 @@ pub(crate) fn live_mod_dispatch_block_place_pre(
     if MOD_LIFECYCLE_SEAMS.is_armed(megu_core::ext_gate::ExtSeam::BlockPlace) {
         let hooks: Vec<ModBlockPlaceHook> = {
             let mut registry = mod_block_lifecycle_registry()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             registry.last_dispatch = Some(LiveModHookContext {
                 dim,
                 pos: (x, y, z),
@@ -695,7 +681,7 @@ pub(crate) fn live_mod_dispatch_custom_payload(
     if LIVE_MOD_BLOCK_HOOKS_ACTIVE.load(Ordering::Relaxed) {
         const LIVE_MOD_ACCESSORY_CHANNEL: &str = "megu:accessory_v1";
         let sender = {
-            let players = clients().lock().unwrap_or_else(|e| e.into_inner());
+            let players = clients().lock_unpoison();
             players.iter().find(|c| c.eid == player_id).cloned()
         };
         match channel {
@@ -703,11 +689,11 @@ pub(crate) fn live_mod_dispatch_custom_payload(
                 if let Some(client) = sender {
                     if data.is_empty() {
                         if let Some(probe) = live_mod_sync_root_hash_probe() {
-                            let mut sock = client.sock.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut sock = client.sock.lock_unpoison();
                             let _ = live_mod_send_payload(&mut sock, ch, &probe);
                         }
                     } else if let Some(msy1) = live_mod_sync_manifest_for_client_probe(Some(data)) {
-                        let mut sock = client.sock.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut sock = client.sock.lock_unpoison();
                         let _ = live_mod_send_payload(&mut sock, ch, &msy1);
                     }
                     return true;
@@ -822,7 +808,7 @@ pub(crate) fn live_mod_dispatch_custom_payload(
             for recipient in &audience {
                 if envelope.target_eid.is_none_or(|eid| eid == recipient.eid) {
                     let _ = send_packet(
-                        &mut recipient.sock.lock().unwrap_or_else(|e| e.into_inner()),
+                        &mut recipient.sock.lock_unpoison(),
                         LIVE_MOD_S2C_CUSTOM_PAYLOAD_ID,
                         packet.clone(),
                     );
@@ -896,8 +882,7 @@ pub(crate) fn live_mod_dispatch_block_use_pre(
     }
     let hooks: Vec<ModBlockUseHook> = {
         let mut registry = mod_block_lifecycle_registry()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         registry.last_dispatch = Some(LiveModHookContext {
             dim,
             pos: (x, y, z),
@@ -928,8 +913,7 @@ pub(crate) fn live_mod_dispatch_item_use_pre(dim: DimId, held_item: i64, hand: u
     }
     let hooks: Vec<ModItemUseHook> = {
         let mut registry = mod_block_lifecycle_registry()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         registry.last_dispatch = Some(LiveModHookContext {
             dim,
             pos: (0, 0, 0),
@@ -969,8 +953,7 @@ pub fn live_mod_crafting_remainder(item_id: i64) -> Option<LiveCraftRemainder> {
     // before `item_in_tag` takes the tag stores.
     let known_tags: Vec<String> = {
         let registry = mod_block_lifecycle_registry()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         registry
             .crafting_remainders
             .tag_iter()
@@ -985,8 +968,7 @@ pub fn live_mod_crafting_remainder(item_id: i64) -> Option<LiveCraftRemainder> {
     let tags: Vec<&str> = matching.iter().map(String::as_str).collect();
     let remainder = {
         let registry = mod_block_lifecycle_registry()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         registry.crafting_remainders.resolve(&name, &tags).cloned()
     }?;
     let item = name_to_item(&remainder.remainder)?;

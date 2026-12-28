@@ -613,11 +613,9 @@ fn enchantment_effect_memos() -> &'static Mutex<HashMap<i64, EnchantmentEffectMe
 fn loaded_enchantment_effects(enchantment: i64) -> Option<EnchantmentEffects> {
     let name = enchant_name(enchantment)?;
     let mut memos = enchantment_effect_memos()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     let registry = dynamic_registries()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     let entry = registry.enchantment.get(name)?;
     if !memos
         .get(&enchantment)
@@ -686,12 +684,10 @@ fn enchantment_attribute_effects(
         return Vec::new();
     }
     let mut memos = enchantment_effect_memos()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     {
         let registry = dynamic_registries()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .lock_unpoison();
         let Some(name) = enchant_name(enchantment) else {
             return Vec::new();
         };
@@ -827,8 +823,7 @@ fn note_unsupported_enchant_value_effect(effect_type: &str) {
     static SEEN: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
     let mut seen = SEEN
         .get_or_init(|| Mutex::new(Vec::new()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .lock_unpoison();
     if seen.iter().any(|seen| seen == effect_type) {
         return;
     }
@@ -1662,8 +1657,8 @@ fn channeling_strikes_lightning(
 /// Returns the number of cells frozen this tick.
 fn frost_walker_freeze(c: &Client) -> usize {
     let level = {
-        let inv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
-        let held = *c.held.lock().unwrap_or_else(|e| e.into_inner());
+        let inv = c.inv.lock_unpoison();
+        let held = *c.held.lock_unpoison();
         enchant_effect_inv_slots(14, held, &[8])
             .iter()
             .filter_map(|slot| inv.get(slot))
@@ -1675,11 +1670,11 @@ fn frost_walker_freeze(c: &Client) -> usize {
     if radius <= 0 {
         return 0;
     }
-    let (x, y, z, _, _, grounded) = *c.pos.lock().unwrap_or_else(|e| e.into_inner());
+    let (x, y, z, _, _, grounded) = *c.pos.lock_unpoison();
     if !grounded {
         return 0;
     }
-    let dim = *c.dim.lock().unwrap_or_else(|e| e.into_inner());
+    let dim = *c.dim.lock_unpoison();
     let Some(reg) = crate::block_registry::breg() else {
         return 0;
     };
@@ -1743,8 +1738,8 @@ const FISHING_BASE_WEIGHTS: FishingLootWeights = FishingLootWeights {
 /// `junk -2` per level).
 fn apply_fishing_enchants(c: &Client) {
     let (luck, lure) = {
-        let inv = c.inv.lock().unwrap_or_else(|e| e.into_inner());
-        let held = *c.held.lock().unwrap_or_else(|e| e.into_inner());
+        let inv = c.inv.lock_unpoison();
+        let held = *c.held.lock_unpoison();
         let rod = name_to_item("fishing_rod").unwrap_or(931);
         [36 + held, 45]
             .iter()
@@ -1753,7 +1748,7 @@ fn apply_fishing_enchants(c: &Client) {
             .map(|stack| (enchant_level(&stack.2, 20), enchant_level(&stack.2, 21)))
             .unwrap_or((0, 0))
     };
-    let mut fb = bobbers().lock().unwrap_or_else(|e| e.into_inner());
+    let mut fb = bobbers().lock_unpoison();
     if !fb.iter().any(|b| b.owner == c.eid) {
         fishing_luck().remove(&c.eid);
         fishing_lure_applied()
@@ -2431,7 +2426,7 @@ mod player_mechanisms_combat_mining_durability_tests {
         let key = format!("p:{}", client.name);
         // Start from an empty equipment layer, whatever a previous test left.
         refresh_equip_attrs(&client);
-        lk(synced_equip_attrs()).remove(&client.eid);
+        synced_equip_attrs().lock_unpoison().remove(&client.eid);
         assert_eq!(
             attr_of(&key, "player.sneaking_speed"),
             0.3,
@@ -2455,8 +2450,7 @@ mod player_mechanisms_combat_mining_durability_tests {
         for (level, want) in [(1, 0.45), (2, 0.60), (3, 0.75)] {
             client
                 .inv
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .insert(7, enchanted_item("iron_leggings", &[(swift_sneak, level)]));
             // The production hook refreshes the equipment attribute layer.
             refresh_equip_attrs(&client);
@@ -2470,28 +2464,25 @@ mod player_mechanisms_combat_mining_durability_tests {
         // the level is (level 5 is 0.3 + 0.75 = 1.05 before the clamp).
         client
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(7, enchanted_item("iron_leggings", &[(swift_sneak, 5)]));
         refresh_equip_attrs(&client);
         assert_eq!(attr_of(&key, "player.sneaking_speed"), 1.0);
         // Taking the leggings off restores the base sneak speed.
         client
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&7);
         refresh_equip_attrs(&client);
         assert_eq!(attr_of(&key, "player.sneaking_speed"), 0.3);
         // Swift Sneak changes movement speed only. Vanilla's exhaustion
         // hook still multiplies crouched ground movement by zero.
-        *client.sneaking.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        *client.sneaking.lock_unpoison() = true;
         let ex = player_movement_exhaustion(&client, (1.0, 70.0, 0.0));
         assert_eq!(ex, 0.0, "enchanted crouching charges no exhaustion");
         client
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&7);
         let ex = player_movement_exhaustion(&client, (2.0, 70.0, 0.0));
         assert_eq!(ex, 0.0, "bare crouching charges no exhaustion");
@@ -2503,16 +2494,14 @@ mod player_mechanisms_combat_mining_durability_tests {
         let (client, _rx) = crate::effect_tests::client_pair();
         client
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(36, enchanted_item("fishing_rod", &[(20, 2), (21, 2)]));
         bobbers()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|b| b.eid != 99905);
         fishing_lure_applied()
             .remove(&99905);
-        bobbers().lock().unwrap_or_else(|e| e.into_inner()).push(Bobber {
+        bobbers().lock_unpoison().push(Bobber {
             eid: 99905,
             owner: 4242,
             x: 1.0,
@@ -2538,8 +2527,7 @@ mod player_mechanisms_combat_mining_durability_tests {
         assert_eq!(shift, 200, "lure II subtracts 100 ticks per level");
         let fixture_age = || {
             bobbers()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .iter()
                 .find(|b| b.eid == 99905)
                 .map(|b| b.age)
@@ -2565,8 +2553,7 @@ mod player_mechanisms_combat_mining_durability_tests {
         assert_eq!(fixture_age(), Some(shift));
         // With the bobber gone the catch weights drop out of the map.
         bobbers()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .retain(|b| b.eid != 99905);
         apply_fishing_enchants(&client);
         assert!(fishing_luck()
@@ -3591,9 +3578,9 @@ fn apply_advancement_rewards(client: &Arc<Client>, rewards: &AdvancementRewards)
         let _ = send_player_xp(client, |xp| add_player_xp_points(xp, rewards.experience));
     }
     if !rewards.recipes.is_empty() {
-        let universe: Vec<String> = recipe_ids().lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect();
+        let universe: Vec<String> = recipe_ids().lock_unpoison().iter().cloned().collect();
         let packets = {
-            let mut books = recipe_books().lock().unwrap_or_else(|e| e.into_inner());
+            let mut books = recipe_books().lock_unpoison();
             let book = books
                 .entry(client.uuid)
                 .or_default();
@@ -3613,7 +3600,7 @@ fn apply_advancement_rewards(client: &Arc<Client>, rewards: &AdvancementRewards)
         }
     }
     if !rewards.loot.is_empty() {
-        let (x, y, z, ..) = *client.pos.lock().unwrap_or_else(|e| e.into_inner());
+        let (x, y, z, ..) = *client.pos.lock_unpoison();
         // `AdvancementRewards.grant`: each `loot` entry is a whole loot table
         // rolled under `LootContextParamSets.ADVANCEMENT_REWARD` with
         // `THIS_ENTITY` the awarding player and `ORIGIN` their position, then
@@ -3633,7 +3620,7 @@ fn apply_advancement_rewards(client: &Arc<Client>, rewards: &AdvancementRewards)
                 crate::chest_loot::note_unmounted_loot_table("advancement reward", table);
                 continue;
             };
-            let dim = *client.dim.lock().unwrap_or_else(|e| e.into_inner());
+            let dim = *client.dim.lock_unpoison();
             for (item, cnt, comps) in items
                 .iter()
                 .filter_map(|item| loot_item_to_stack_logged(item, None))
@@ -3840,7 +3827,7 @@ pub(crate) fn resolve_safe_world_spawn_pos(
     if worldgen::dimension_facts(dim).has_skylight && default_game_mode() != 2 {
         let mut radius = spawn_radius_blocks();
         let border = {
-            let state = *world_border().lock().unwrap_or_else(|e| e.into_inner());
+            let state = *world_border().lock_unpoison();
             state
                 .distance_to_border(f64::from(sx), f64::from(sz), border_now_ms())
                 .floor() as i32
@@ -5440,7 +5427,7 @@ mod p2_parity_player_tests {
     struct StoredRules(Vec<(&'static str, i32)>);
     impl StoredRules {
         fn take(names: &[&'static str]) -> Self {
-            let map = command_gamerules().lock().unwrap_or_else(|e| e.into_inner());
+            let map = command_gamerules().lock_unpoison();
             StoredRules(
                 names
                     .iter()
@@ -5449,12 +5436,12 @@ mod p2_parity_player_tests {
             )
         }
         fn set(&self, name: &'static str, value: i32) {
-            command_gamerules().lock().unwrap_or_else(|e| e.into_inner()).insert(name, value);
+            command_gamerules().lock_unpoison().insert(name, value);
         }
     }
     impl std::ops::Drop for StoredRules {
         fn drop(&mut self) {
-            let mut map = command_gamerules().lock().unwrap_or_else(|e| e.into_inner());
+            let mut map = command_gamerules().lock_unpoison();
             for (name, value) in self.0.drain(..) {
                 map.insert(name, value);
             }
@@ -5580,13 +5567,12 @@ mod p2_parity_player_tests {
     fn reward_install_loot_json(id: &str, body: &str) -> impl FnOnce() {
         let key = id.to_string();
         let previous = raw_loot_tables()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(key.clone(), body.to_string());
         CONTENT_REVISION.fetch_add(1, Ordering::Relaxed);
         move || {
             CONTENT_REVISION.fetch_add(1, Ordering::Relaxed);
-            let mut tables = raw_loot_tables().lock().unwrap_or_else(|e| e.into_inner());
+            let mut tables = raw_loot_tables().lock_unpoison();
             match previous {
                 Some(body) => {
                     tables.insert(key, body);
@@ -5614,7 +5600,7 @@ mod p2_parity_player_tests {
             "p5f:advancement_reward",
             r#"{"pools":[{"rolls":1.0,"entries":[{"type":"minecraft:item","name":"minecraft:emerald","functions":[{"function":"minecraft:set_count","count":2.0},{"function":"minecraft:set_potion","id":"minecraft:water"}]}]}]}"#,
         );
-        let before = drops().lock().unwrap_or_else(|e| e.into_inner()).len();
+        let before = drops().lock_unpoison().len();
         apply_advancement_rewards(
             &client,
             &AdvancementRewards {
@@ -5625,8 +5611,7 @@ mod p2_parity_player_tests {
             },
         );
         let gained: Vec<Drop> = drops()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .split_off(before);
         assert_eq!(gained.len(), 1, "one pool roll: {gained:?}");
         assert_eq!((gained[0].item, gained[0].cnt), (emerald, 2));
@@ -5635,7 +5620,7 @@ mod p2_parity_player_tests {
             "set_potion must reach the awarded stack through the shared materializer"
         );
         assert_eq!(gained[0].target, Some(client.uuid));
-        drops().lock().unwrap_or_else(|e| e.into_inner()).truncate(before);
+        drops().lock_unpoison().truncate(before);
         undo();
     }
 
@@ -6370,13 +6355,12 @@ mod p8b2_parity_enchantment_and_stats_tests {
         let flowing = reg.with_prop(water, "level", "1");
         set_block_dim(dim, -2, 69, 2, flowing);
         {
-            let mut p = client.pos.lock().unwrap_or_else(|e| e.into_inner());
+            let mut p = client.pos.lock_unpoison();
             *p = (0.0, 70.0, 0.0, 0.0, 0.0, true);
         }
         client
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert(8, enchanted_item("leather_boots", &[(14, 1)]));
 
         // Live wiring: the movement-exhaustion tick hook runs the freeze.
@@ -6391,15 +6375,14 @@ mod p8b2_parity_enchantment_and_stats_tests {
         );
         let _ = frosted;
         // Airborne the freeze refuses; without boots it refuses too.
-        client.pos.lock().unwrap_or_else(|e| e.into_inner()).5 = false;
+        client.pos.lock_unpoison().5 = false;
         set_block_dim(dim, 0, 69, 0, water);
         assert_eq!(frost_walker_freeze(&client), 0);
         assert_eq!(reg.name_of(block_at_dim(dim, 0, 69, 0)), "minecraft:water");
-        client.pos.lock().unwrap_or_else(|e| e.into_inner()).5 = true;
+        client.pos.lock_unpoison().5 = true;
         client
             .inv
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .remove(&8);
         assert_eq!(frost_walker_freeze(&client), 0);
         for (x, y, z, st) in saved {
@@ -6827,12 +6810,12 @@ pub(crate) fn player_mechanisms_random_block_tick(
         if !live_name.ends_with("_leaves") {
             return Some(RandomBlockTickOutcome::NoChange);
         }
-        let drops_before = drops().lock().unwrap_or_else(|e| e.into_inner()).len();
+        let drops_before = drops().lock_unpoison().len();
         leaf_random_tick(reg, dim, x, y, z, st);
         if block_at_cached_dim(dim, x, y, z) == st {
             return Some(RandomBlockTickOutcome::NoChange);
         }
-        let dropped_item = drops().lock().unwrap_or_else(|e| e.into_inner()).len() > drops_before;
+        let dropped_item = drops().lock_unpoison().len() > drops_before;
         return Some(RandomBlockTickOutcome::LeafDecayed { dropped_item });
     }
     if is_living_coral(name) {

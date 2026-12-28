@@ -1157,7 +1157,7 @@ impl ModOffloadBridge {
         }
         let mut added = 0usize;
         {
-            let mut extra = hidden_extra().lock().unwrap_or_else(|e| e.into_inner());
+            let mut extra = hidden_extra().lock_unpoison();
             if let Some(reg) = breg() {
                 for st in 0..reg.state_count() as u32 {
                     if names.contains(reg.name_of(st)) && extra.insert(st) {
@@ -2361,7 +2361,7 @@ mod mod_offload_bridge_tests {
     use create_adapter::contraption_adapter::{ActorCell, ActorWorldEdit, SuperGlueBox};
 
     fn fresh_bridge() {
-        *mod_offload_bridge().lock().unwrap_or_else(|e| e.into_inner()) = ModOffloadBridge::new();
+        *mod_offload_bridge().lock_unpoison() = ModOffloadBridge::new();
     }
 
     /// Pin this process to "the offload bridge owns Create cells" for the
@@ -2588,7 +2588,7 @@ mod mod_offload_bridge_tests {
         // A 3-block bearing arm at (100,64,100), one rider at the arm tip, and a
         // belt rider carried at 1.2 blocks/tick — over twice the walk allowance.
         {
-            let mut b = mod_offload_bridge().lock().unwrap_or_else(|e| e.into_inner());
+            let mut b = mod_offload_bridge().lock_unpoison();
             b.enable_create();
             let shaft = b
                 .create_registry()
@@ -2637,7 +2637,7 @@ mod mod_offload_bridge_tests {
             );
             belt_pos = belt_to;
 
-            let lift_anchor = mod_offload_bridge().lock().unwrap_or_else(|e| e.into_inner()).contraption_riders
+            let lift_anchor = mod_offload_bridge().lock_unpoison().contraption_riders
                 [&lift_eid]
                 .anchor;
             let v = ac_check_move(
@@ -2683,7 +2683,7 @@ mod mod_offload_bridge_tests {
         let _guard = crate::world_guard();
 
         {
-            let mut b = mod_offload_bridge().lock().unwrap_or_else(|e| e.into_inner());
+            let mut b = mod_offload_bridge().lock_unpoison();
             *b = ModOffloadBridge::new();
             b.enable_create();
             b.load_profiles(mod_profile::builtin_reference_profiles())
@@ -2697,7 +2697,7 @@ mod mod_offload_bridge_tests {
         let (registry, entries) = mod_wire::decode_config_registry_data_0x07(body).unwrap();
         assert_eq!(registry, "minecraft:block");
         let expected_names: Vec<String> = {
-            let b = mod_offload_bridge().lock().unwrap_or_else(|e| e.into_inner());
+            let b = mod_offload_bridge().lock_unpoison();
             let mut names: Vec<String> = b
                 .create_registry()
                 .unwrap()
@@ -2784,7 +2784,7 @@ mod mod_offload_bridge_tests {
         )
         .unwrap();
         let (quartz_states, vault_states) = {
-            let mut b = mod_offload_bridge().lock().unwrap_or_else(|e| e.into_inner());
+            let mut b = mod_offload_bridge().lock_unpoison();
             b.load_profiles(vec![custom]).unwrap();
             let quartz_states = b.mod_state_ids_for_block("testmod:quartz_ore");
             assert!(!quartz_states.is_empty());
@@ -2798,13 +2798,13 @@ mod mod_offload_bridge_tests {
             (quartz_states, vault_states)
         };
         {
-            let extra = hidden_extra().lock().unwrap_or_else(|e| e.into_inner());
+            let extra = hidden_extra().lock_unpoison();
             for st in &quartz_states {
                 assert!(extra.contains(st));
             }
         }
         {
-            let mut b = mod_offload_bridge().lock().unwrap_or_else(|e| e.into_inner());
+            let mut b = mod_offload_bridge().lock_unpoison();
             b.declare_tag("forge:chests", ["testmod:loot_vault", "minecraft:chest"]);
             b.declare_tag("c:ores", ["minecraft:gold_ore"]);
             assert!(vault_states.iter().all(|st| b.mod_state_ids.contains(st)));
@@ -2813,7 +2813,7 @@ mod mod_offload_bridge_tests {
             assert_eq!(b.sync_antixray_tags(), 0);
         }
         {
-            let extra = hidden_extra().lock().unwrap_or_else(|e| e.into_inner());
+            let extra = hidden_extra().lock_unpoison();
             for st in quartz_states.iter().chain(&vault_states) {
                 assert!(extra.contains(st));
             }
@@ -2836,9 +2836,9 @@ mod mod_offload_bridge_tests {
 
         fresh_bridge();
         assert!(mod_offload_config_payloads().is_empty());
-        assert!(!mod_offload_bridge().lock().unwrap_or_else(|e| e.into_inner()).has_work());
+        assert!(!mod_offload_bridge().lock_unpoison().has_work());
         mod_offload_tick();
-        let b = mod_offload_bridge().lock().unwrap_or_else(|e| e.into_inner());
+        let b = mod_offload_bridge().lock_unpoison();
         assert_eq!(b.ticks_stepped, 0, "empty bridge must be a no-op, not ticked");
     }
 
@@ -3522,13 +3522,11 @@ mod mod_offload_bridge_tests {
         fresh_bridge();
         {
             let mut bridge = mod_offload_bridge()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             bridge.enable_create();
         }
         *aeronautics_bridge_raw()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = AeronauticsRuntimeBridge::new();
+            .lock_unpoison() = AeronauticsRuntimeBridge::new();
 
         let link = portal_gate_link(7);
         let tags = mod_offload_upsert_portal_gate(link).expect("gate accepted");
@@ -3536,14 +3534,12 @@ mod mod_offload_bridge_tests {
 
         {
             let aero = aeronautics_bridge_raw()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             assert_eq!(aero.portal_links().gate(7), Some(&link));
         }
         {
             let bridge = mod_offload_bridge_raw()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             assert_eq!(bridge.portal_gates.get(&7), Some(&link));
             let factory = bridge.offload.factory().expect("create factory armed");
             assert_eq!(factory.portal_links().gate(7), Some(&link));
@@ -3555,14 +3551,12 @@ mod mod_offload_bridge_tests {
 
         {
             let aero = aeronautics_bridge_raw()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             assert!(aero.portal_links().gate(7).is_none());
         }
         {
             let bridge = mod_offload_bridge_raw()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             assert!(!bridge.portal_gates.contains_key(&7));
             let factory = bridge.offload.factory().expect("create factory armed");
             assert!(factory.portal_links().gate(7).is_none());
@@ -3576,11 +3570,10 @@ mod mod_offload_bridge_tests {
         let Some(stone_item) = name_to_item("minecraft:stone") else {
             return;
         };
-        let drops_before = drops().lock().unwrap_or_else(|e| e.into_inner()).len();
+        let drops_before = drops().lock_unpoison().len();
         {
             let mut bridge = mod_offload_bridge()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             bridge.committed_actor_drops.push(WorldItemDrop {
                 pos: ModBlockPos::new(DimId::Overworld.raw() as i32, 4, 65, 4),
                 item_id: "minecraft:stone".to_string(),
@@ -3602,8 +3595,7 @@ mod mod_offload_bridge_tests {
 
         {
             let bridge = mod_offload_bridge_raw()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .lock_unpoison();
             assert!(
                 bridge.committed_actor_drops.is_empty(),
                 "mod_offload_tick must drain committed overflow drops"
@@ -3611,7 +3603,7 @@ mod mod_offload_bridge_tests {
         }
 
         let spawned: Vec<Drop> = {
-            let mut pool = drops().lock().unwrap_or_else(|e| e.into_inner());
+            let mut pool = drops().lock_unpoison();
             pool.split_off(drops_before)
         };
         assert_eq!(spawned.len(), 2, "70 stone must split into 64 + 6 stacks");

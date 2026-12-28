@@ -104,7 +104,7 @@ fn register_hidden_block_names(names: impl IntoIterator<Item = impl AsRef<str>>)
     }
     let mut added = 0usize;
     {
-        let mut extra = hidden_extra().lock().unwrap_or_else(|e| e.into_inner());
+        let mut extra = hidden_extra().lock_unpoison();
         for st in state_ids {
             if extra.insert(st) {
                 added += 1;
@@ -2396,8 +2396,7 @@ fn dimension_mod_ensure_orbital_dimension(dim: DimId) -> bool {
             .register_dimension(dim.raw(), descriptor.clone());
     }
     mod_offload_bridge()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
+        .lock_unpoison()
         .offload
         .register_orbital_dimension(dim.raw(), descriptor);
     true
@@ -2557,8 +2556,7 @@ fn adb_capture_block_entity(dim: DimId, pos: [i32; 3]) -> Option<Vec<u8>> {
         records.push((ADB_BE_NBT, body));
     }
     if let Some(slots) = unified_block_entities()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .container_items(key)
         .cloned()
     {
@@ -2573,8 +2571,7 @@ fn adb_capture_block_entity(dim: DimId, pos: [i32; 3]) -> Option<Vec<u8>> {
         records.push((ADB_BE_CONTAINER, body));
     }
     if let Some(furnace) = unified_block_entities()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .furnace(key)
     {
         let mut body = Vec::new();
@@ -2587,8 +2584,7 @@ fn adb_capture_block_entity(dim: DimId, pos: [i32; 3]) -> Option<Vec<u8>> {
         records.push((ADB_BE_FURNACE, body));
     }
     if let Some(sign) = unified_block_entities()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .sign(key)
         .cloned()
     {
@@ -2716,8 +2712,7 @@ fn adb_restore_block_entity(dim: DimId, pos: [i32; 3], payload: &[u8]) -> bool {
             }
             AdbCapturedBlockEntity::Container(slots) => {
                 unified_block_entities()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .insert_container_items(key, slots);
             }
             AdbCapturedBlockEntity::Furnace {
@@ -2732,8 +2727,7 @@ fn adb_restore_block_entity(dim: DimId, pos: [i32; 3], payload: &[u8]) -> bool {
                 // stack on load instead of persisting it.
                 let lit_duration = fuel_ticks(fuel.0);
                 unified_block_entities()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .insert_furnace(
                         key,
                         Furnace {
@@ -2755,8 +2749,7 @@ fn adb_restore_block_entity(dim: DimId, pos: [i32; 3], payload: &[u8]) -> bool {
             AdbCapturedBlockEntity::Sign { front, back, meta } => {
                 let hanging = is_hanging_sign_block_state(block_at_dim(dim, pos[0], pos[1], pos[2]));
                 unified_block_entities()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .lock_unpoison()
                     .with_sign_mut(key, hanging, |sign| {
                         sign.hanging = hanging;
                         sign.front_lines = front;
@@ -2775,8 +2768,7 @@ fn adb_restore_block_entity(dim: DimId, pos: [i32; 3], payload: &[u8]) -> bool {
 fn adb_remove_block_entity_records(dim: DimId, pos: [i32; 3]) {
     let key = (dim, pos[0], pos[1], pos[2]);
     unified_block_entities()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .remove(key);
 }
 
@@ -3387,14 +3379,12 @@ mod aeronautics_and_dim_bridge_tests {
 
     fn adb_lock() -> std::sync::MutexGuard<'static, AeronauticsRuntimeBridge> {
         aeronautics_bridge()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
     }
 
     fn dim_lock() -> std::sync::MutexGuard<'static, DimensionModRuntimeBridge> {
         dimension_mod_bridge()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
     }
 
     #[test]
@@ -3772,8 +3762,7 @@ mod aeronautics_and_dim_bridge_tests {
             // The bridge guard is scoped to its own assertion so the dimension
             // bridge locked below is never held at the same time as this one.
             let offload_bridge = mod_offload_bridge()
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
+                .lock_unpoison();
             let live_orbital = offload_bridge
                 .offload
                 .orbital_router()
@@ -4157,8 +4146,7 @@ mod aeronautics_and_dim_bridge_tests {
         set_block(sign_pos[0], sign_pos[1], sign_pos[2], sign_state);
         let stack: Stack = (1, 3, vec![(7, b"component".to_vec())]);
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .insert_container_items(
                 (DimId::Overworld, chest_pos[0], chest_pos[1], chest_pos[2]),
                 HashMap::from([(4i16, stack.clone())]),
@@ -4178,8 +4166,7 @@ mod aeronautics_and_dim_bridge_tests {
             is_waxed: true,
         };
         unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .with_sign_mut(
                 (DimId::Overworld, sign_pos[0], sign_pos[1], sign_pos[2]),
                 false,
@@ -4229,8 +4216,7 @@ mod aeronautics_and_dim_bridge_tests {
             assert_eq!(block_at(pos[0], pos[1], pos[2]), 0, "source cell must be removed");
         }
         assert!(unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .container_items((DimId::Overworld, base[0], base[1], base[2]))
             .is_none());
         {
@@ -4256,15 +4242,13 @@ mod aeronautics_and_dim_bridge_tests {
         assert_eq!(block_at(shaft_pos[0], shaft_pos[1], shaft_pos[2]), shaft_state);
         assert_eq!(
             unified_block_entities()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .lock_unpoison()
                 .container_items((DimId::Overworld, base[0], base[1], base[2]))
                 .and_then(|slots| slots.get(&4)),
             Some(&stack)
         );
         let restored_sign = unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .sign((DimId::Overworld, sign_pos[0], sign_pos[1], sign_pos[2]))
             .cloned()
             .unwrap();
@@ -4350,8 +4334,7 @@ mod aeronautics_and_dim_bridge_tests {
             assert_eq!(block_at(pos[0], pos[1], pos[2]), 0);
         }
         aeronautics_bridge()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .lock_unpoison()
             .orbital_router
             .register_rule(OrbitalTransitionRule::new(
                 "test-ascent",

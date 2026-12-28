@@ -102,8 +102,7 @@ impl LivePistonMarks {
 /// calls, which take the record themselves).
 pub(crate) fn clear_moving_piston_be(dim: crate::worldgen::DimId, pos: RsPos) {
     live_piston_marks()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .clear(Some(dim), pos);
 }
 
@@ -115,8 +114,7 @@ pub(crate) fn moving_piston_be_present(
     pos: RsPos,
 ) -> bool {
     live_piston_marks()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .present(Some(dim), pos)
 }
 
@@ -143,8 +141,7 @@ pub(crate) fn advance_moving_pistons(now: u64) -> MovingPistonSweep {
         flying: Vec::new(),
     };
     live_piston_marks()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .lock_unpoison()
         .moving
         .retain(|(dim, pos), be| {
             if be.progress >= 1.0 {
@@ -191,7 +188,7 @@ pub(crate) fn update_neighbour_for_output_signal(dim: crate::worldgen::DimId, po
     let Some(reg) = breg() else { return };
     let origin = RsPos(pos.0, pos.1, pos.2);
     let (writes, dispensers, sounds, tnt, note_blocks) = {
-        let mut dimensions = live_redstone().lock().unwrap_or_else(|e| e.into_inner());
+        let mut dimensions = live_redstone().lock_unpoison();
         let state = dimensions.entry(dim).or_default();
         let mut torches = std::mem::take(&mut state.torches);
         let now = TICK_IDX.load(Ordering::Relaxed);
