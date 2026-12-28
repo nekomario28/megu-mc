@@ -599,7 +599,7 @@ mod audit1_finish_tests {
 mod claims_portals_blast_tests {
     use super::*;
 
-    fn claim_for(dim: DimId, bx: i32, bz: i32, owner: &str) -> (DimId, i32, i32) {
+    fn claim_for(dim: DimId, bx: i32, bz: i32, owner: &str) -> DimChunkKey {
         let key = claim_chunk_key(dim, bx, bz);
         live_claims()
             .lock_unpoison()
@@ -614,7 +614,7 @@ mod claims_portals_blast_tests {
         key
     }
 
-    fn unclaim(key: (DimId, i32, i32)) {
+    fn unclaim(key: DimChunkKey) {
         live_claims()
             .lock_unpoison()
             .remove(&key);

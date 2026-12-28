@@ -70,7 +70,7 @@ struct LiveCapState {
     /// implied a generic capability endpoint — the bookkeeping that lets
     /// `live_cap_sync_generic_endpoint` drop exactly the kind it
     /// registered and lets `live_cap_generic_step` find the cells.
-    generic_cells: BTreeMap<(DimId, i32, i32, i32), GenericCapShape>,
+    generic_cells: BTreeMap<DimBlockPos, GenericCapShape>,
 }
 
 #[cfg(feature = "mod-suite")]
@@ -797,7 +797,7 @@ fn live_cap_generic_step() {
     if !live_mod_gate_active(&LIVE_CAP_BUS_ACTIVE) {
         return;
     }
-    let cells: Vec<((DimId, i32, i32, i32), GenericCapShape)> = {
+    let cells: Vec<(DimBlockPos, GenericCapShape)> = {
         let state = live_cap_state().lock_unpoison();
         state
             .generic_cells

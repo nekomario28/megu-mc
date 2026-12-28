@@ -216,8 +216,8 @@ fn rebuild_derived_indexes() {
     let mut lava_sched: Vec<(i32, i32, i32)> = Vec::new();
     let mut hoppers_new: Vec<(i32, i32, i32)> = Vec::new();
     let mut hopper_sched: Vec<(i32, i32, i32)> = Vec::new();
-    let mut crops_new: Vec<((DimId, i32, i32, i32), u8)> = Vec::new();
-    let mut cells_new: Vec<((DimId, i32, i32), PluginCell)> = Vec::new();
+    let mut crops_new: Vec<(DimBlockPos, u8)> = Vec::new();
+    let mut cells_new: Vec<(DimChunkKey, PluginCell)> = Vec::new();
     {
         let w = world().read_all();
         for (&(dim, cx, cz), c) in w.iter() {

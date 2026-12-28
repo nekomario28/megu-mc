@@ -1048,7 +1048,7 @@ impl LiveModSuite {
 
     /// Replace the state of a pot after an inventory/heat/world interaction.
     /// Inserting a sleeping pot adds no deadline to the tick scheduler.
-    fn set_cooking_pot(&mut self, key: (DimId, i32, i32, i32), pot: CookingPotState, tick: u64) {
+    fn set_cooking_pot(&mut self, key: DimBlockPos, pot: CookingPotState, tick: u64) {
         if let Some(previous) = self.cooking_pots.get(&key) {
             if let Some(deadline) = previous
                 .lock_unpoison()
@@ -1088,7 +1088,7 @@ impl LiveModSuite {
     /// [`Self::set_cooking_pot`] — the bus-faced path
     /// (`live_cap_notify_pot_fed`) funnels here so an ingredient a duct
     /// pushed in wakes a sleeping pot exactly like a manual insert.
-    fn refresh_cooking_pot(&mut self, key: (DimId, i32, i32, i32), tick: u64) {
+    fn refresh_cooking_pot(&mut self, key: DimBlockPos, tick: u64) {
         let Some(adapter) = self.cooking_pots.get(&key).cloned() else {
             return;
         };
@@ -1104,7 +1104,7 @@ impl LiveModSuite {
         }
     }
 
-    fn tick_cooking_pots(&mut self, tick: u64) -> Vec<((DimId, i32, i32, i32), CookResult)> {
+    fn tick_cooking_pots(&mut self, tick: u64) -> Vec<(DimBlockPos, CookResult)> {
         let mut completed = Vec::new();
         // With no active pots this checks one empty BTreeSet and returns.
         while let Some(&(deadline, dim, x, y, z)) = self.cooking_deadlines.first() {

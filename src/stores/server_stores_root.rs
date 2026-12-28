@@ -7,7 +7,7 @@
 struct ServerStoresRoot {
     diag_once: Mutex<megu_core::hash::FastHashMap<&'static str, Vec<String>>>,
     ac_lag_comp: Mutex<LagCompensationState>,
-    anvil_poi_chunks: Mutex<HashSet<(DimId, i32, i32)>>,
+    anvil_poi_chunks: Mutex<HashSet<DimChunkKey>>,
     mega_blast_queue: Mutex<std::collections::VecDeque<MegaBlastJob>>,
     pack_format_verdicts: Mutex<std::collections::BTreeMap<String, PackFormatVerdict>>,
     mod_entity_interact_registry: Mutex<ModEntityInteractRegistry>,
@@ -48,7 +48,7 @@ struct ServerStoresRoot {
     be_dim_counts: Mutex<HashMap<DimId, Arc<BeDimCounts>>>,
     be_tick_positions: Mutex<HashMap<DimId, BeTickPositions>>,
     quiescent_scheduler: Mutex<megu_core::quiescent::QuiescentChunkScheduler>,
-    quiescent_random_snapshot_store: Mutex<Vec<(DimId, i32, i32)>>,
+    quiescent_random_snapshot_store: Mutex<Vec<DimChunkKey>>,
     block_overlay_store: Mutex<block_overlay::BlockOverlayStore>,
     weather_sunlight_rule: Mutex<Option<(f32, f32)>>,
     anvil_level_preserved: Mutex<std::collections::BTreeMap<crate::nbt::NbtString, AnvilNbt>>,

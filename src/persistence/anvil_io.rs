@@ -1280,7 +1280,7 @@ struct AnvilImportReport {
     /// without a decodable entity. The export pass clears a slot in this set once
     /// its entity list has emptied, which is what stops a dead mob's record from
     /// being copied through and resurrected.
-    entity_chunks: Vec<(DimId, i32, i32)>,
+    entity_chunks: Vec<DimChunkKey>,
     /// One `data/` lane per dimension, keyed by the canonical dimension id: the
     /// documents that passed the strict `SavedData` envelope plus the ones this
     /// codec refused, whose bytes are kept verbatim. Vanilla keeps one
@@ -1301,7 +1301,7 @@ struct AnvilImportReport {
     poi: Vec<(DimId, i32, i32, AnvilPoiChunk)>,
     /// `(dimension, cx, cz)` of every `poi` slot the import read, so the export
     /// pass can clear a slot whose records have all gone.
-    poi_chunks: Vec<(DimId, i32, i32)>,
+    poi_chunks: Vec<DimChunkKey>,
     /// `poi/r.<rx>.<rz>.mca` files read, and the records they carried: the
     /// intake diagnostic for the POI store, mirroring `region_files`.
     poi_files: usize,
@@ -1478,7 +1478,7 @@ fn anvil_dim_poi_dir(dim: DimId) -> Option<String> {
 /// Every `(dim, cx, cz)` `poi` slot this process has read or written, so the
 /// export pass can clear a slot whose sections have all emptied and never touch
 /// a slot no pass of ours ever opened.
-fn anvil_poi_chunks() -> &'static Mutex<HashSet<(DimId, i32, i32)>> {
+fn anvil_poi_chunks() -> &'static Mutex<HashSet<DimChunkKey>> {
     &server_stores_root().anvil_poi_chunks
 }
 
@@ -2703,7 +2703,7 @@ const ANVIL_MAX_ENTITY_RECORDS: usize = 65_536;
 /// the mirror of vanilla's `EntityStorage.emptyChunks`. It is what lets a save
 /// distinguish "this chunk holds no entity any more, clear its slot" from "this
 /// directory holds a chunk no pass of ours ever read, copy it through".
-fn anvil_entity_chunks() -> &'static Mutex<HashSet<(DimId, i32, i32)>> {
+fn anvil_entity_chunks() -> &'static Mutex<HashSet<DimChunkKey>> {
     &anvil_imports().entity_chunks
 }
 /// Bound on remembered entity chunks, for the same reason as the record cap.
@@ -4727,8 +4727,8 @@ fn live_anvil_save_dir(dir: &std::path::Path) -> Result<AnvilSaveSummary, String
 /// dimensions with no vanilla region path.
 fn anvil_overlay_regions(
     snapshot: &HashMap<DimChunkKey, HashMap<u32, u32>>,
-) -> std::collections::BTreeMap<(DimId, i32, i32), Vec<(i32, i32)>> {
-    let mut by_region: std::collections::BTreeMap<(DimId, i32, i32), std::collections::BTreeSet<(i32, i32)>> =
+) -> std::collections::BTreeMap<DimChunkKey, Vec<(i32, i32)>> {
+    let mut by_region: std::collections::BTreeMap<DimChunkKey, std::collections::BTreeSet<(i32, i32)>> =
         std::collections::BTreeMap::new();
     for (dim, cx, cz) in snapshot.keys().copied().chain(collect_block_entity_chunks()) {
         if anvil_dim_region_dir(dim).is_some() {
@@ -10420,7 +10420,7 @@ mod anvil_poi_region_tests {
     /// records, and hand them back on drop.
     struct PoiStoreFixture {
         registries: HashMap<DimId, PoiRegistry>,
-        chunks: HashSet<(DimId, i32, i32)>,
+        chunks: HashSet<DimChunkKey>,
     }
 
     impl PoiStoreFixture {

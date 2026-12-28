@@ -193,7 +193,7 @@ fn portal_coordinate_ratio(from_scale: f64, to_scale: f64) -> f64 {
 /// The Nether portal landing, as a pure function of the source block. Horizontal
 /// scaling follows the registered dimension coordinate scales; y is clamped
 /// into the destination dimension's own bounds.
-fn nether_portal_target(dim: DimId, bx: i32, by: i32, bz: i32) -> Option<(DimId, i32, i32, i32)> {
+fn nether_portal_target(dim: DimId, bx: i32, by: i32, bz: i32) -> Option<DimBlockPos> {
     // The link table decides the destination: the vanilla Overworld <-> Nether rows, or
     // whatever a mod or datapack registered. A dimension with no link — the End, or a
     // custom dimension nobody wired up — has no portal destination at all.

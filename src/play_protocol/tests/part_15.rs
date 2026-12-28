@@ -504,7 +504,7 @@ mod bot_net2_tests {
     /// back on drop so a failed assert cannot leak state into the next test.
     #[cfg(megu_vanilla_data)]
     type EvictedChunkSnapshot = HashMap<
-        (DimId, i32, i32),
+        DimChunkKey,
         std::collections::BTreeMap<(i32, i32), EvictedChunkArchive>,
     >;
 

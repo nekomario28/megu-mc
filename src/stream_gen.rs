@@ -34,6 +34,7 @@
 //!   `block_at_cached`/`stored_state` readers answer without the generator lock.
 
 use megu_core::MutexExt;
+use crate::world_overlay::DimChunkKey;
 use crate::worldgen::{self, DimId, Gen, PrefetchedTerrain};
 use megu_core::coords::CoordMap;
 use std::collections::{BTreeMap, VecDeque};
@@ -41,7 +42,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 /// A chunk column in a dimension: the ticket key.
-pub(crate) type GenKey = (DimId, i32, i32);
+pub(crate) type GenKey = DimChunkKey;
 
 /// What one queued request becomes on the generating side. `prepare` runs on a
 /// worker and must not hold the generator lock; `commit` runs on the committer

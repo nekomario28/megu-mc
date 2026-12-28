@@ -604,7 +604,7 @@ struct LiveModSuite {
     /// points at (see `LiveSharedItemEndpoint`), so items a Create duct or
     /// a foreign mod pushes through the bus land in the canonical state
     /// the deadline scheduler advances — never a shadow copy.
-    cooking_pots: HashMap<(DimId, i32, i32, i32), Arc<Mutex<CookingPotItemAdapter>>>,
+    cooking_pots: HashMap<DimBlockPos, Arc<Mutex<CookingPotItemAdapter>>>,
     /// One merged `#c:`/`#forge:`/`#neoforge:` tag index over every
     /// scanned mod JAR (Jar-in-Jar members folded in), seeded with the
     /// Vanilla 1.21.1 `c:` baseline. `live_unified_tag_matches` answers
@@ -1669,7 +1669,7 @@ pub fn live_mod_remove_cooking_pot(dim: u32, x: i32, y: i32, z: i32) {
 /// Wake only pots whose deadline is due. Empty or unheated pots perform no
 /// per-tick work, irrespective of how many are registered.
 #[cfg(feature = "mod-suite")]
-fn live_mod_tick_cooking_pots(tick: u64) -> Vec<((DimId, i32, i32, i32), CookResult)> {
+fn live_mod_tick_cooking_pots(tick: u64) -> Vec<(DimBlockPos, CookResult)> {
     let mut suite = live_mod_suite().lock_unpoison();
     if suite.active {
         suite.tick_cooking_pots(tick)

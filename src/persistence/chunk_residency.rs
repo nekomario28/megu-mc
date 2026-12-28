@@ -91,7 +91,7 @@ struct ChunkResidency {
     /// Anvil directory is asked for: region coordinates key the map so "what
     /// did region `(rx, rz)` lose" answers the way the `.mca` merge answers
     /// it on disk.
-    evicted: Registry<(DimId, i32, i32), EvictedRegionArchive>,
+    evicted: Registry<DimChunkKey, EvictedRegionArchive>,
 }
 
 static CHUNK_RESIDENCY: OnceLock<ChunkResidency> = OnceLock::new();
@@ -102,7 +102,7 @@ fn chunk_residency() -> &'static ChunkResidency {
     })
 }
 
-fn evicted_regions() -> &'static LockedMap<(DimId, i32, i32), EvictedRegionArchive> {
+fn evicted_regions() -> &'static LockedMap<DimChunkKey, EvictedRegionArchive> {
     chunk_residency()
         .evicted
         .get_or_init(|| Mutex::new(HashMap::new()))

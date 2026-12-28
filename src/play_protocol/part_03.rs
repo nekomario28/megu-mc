@@ -667,7 +667,7 @@ impl SpawnDescriptor {
 /// instead of SipHash.
 struct InterestChunkIndex {
     order: Vec<usize>,
-    ranges: megu_core::coords::CoordMap<(DimId, i32, i32), (usize, usize)>,
+    ranges: megu_core::coords::CoordMap<DimChunkKey, (usize, usize)>,
 }
 
 impl InterestChunkIndex {
@@ -1428,7 +1428,7 @@ const COMP_CAN_BREAK: i64 = megu_proto::component_ids::CAN_BREAK as i64;
 #[derive(Clone, Copy)]
 struct AdventureTarget {
     state: u32,
-    pos: Option<(DimId, i32, i32, i32)>,
+    pos: Option<DimBlockPos>,
 }
 
 impl AdventureTarget {

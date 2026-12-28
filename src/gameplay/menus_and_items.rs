@@ -40339,7 +40339,7 @@ mod hopper_dimension_invariance_tests {
 
     /// One block site per dimension, far apart so a cross-dimension transfer
     /// cannot look like its own.
-    fn sites() -> [(DimId, i32, i32); 3] {
+    fn sites() -> [DimChunkKey; 3] {
         [(DIMS[0], 0, 0), (DIMS[1], 64, 0), (DIMS[2], 128, 0)]
     }
 

@@ -581,7 +581,7 @@ const AERONAUTICS_PORTAL_STRADDLE_MAGIC: [u8; 4] = *b"APS1";
 const AERONAUTICS_PORTAL_STRADDLE_VERSION: u8 = 1;
 
 #[cfg(all(feature = "mod-suite", feature = "create-offload"))]
-type AeronauticsPortalCellKey = (DimId, i32, i32, i32);
+type AeronauticsPortalCellKey = DimBlockPos;
 
 /// Upper bound on remembered endpoint cells: gate registration must not grow
 /// the lookup map without limit (`unbounded-global-registry`).

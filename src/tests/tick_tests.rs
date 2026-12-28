@@ -10093,8 +10093,8 @@ fn section_store_is_dimension_keyed_and_patch_dirties_wire() {
     let idx = (((y & 15) as usize) << 8) | (((z & 15) as usize) << 4) | ((x & 15) as usize);
     let original = stored_section(DimId::Nether, cx, cz, sy).unwrap().get(idx);
     let other = if original == 1 { 2 } else { 1 };
-    store_patch(DimId::Nether, x, y, z, other);
-    store_patch(DimId::Nether, x, y, z, original);
+    world_write_funnel::write_world_cell_mirrored(DimId::Nether, x, y, z, local_idx(x, y, z), original, other, None);
+    world_write_funnel::write_world_cell_mirrored(DimId::Nether, x, y, z, local_idx(x, y, z), other, original, None);
 
     let patched = stored_section(DimId::Nether, cx, cz, sy).unwrap();
     assert_eq!(patched.get(idx), original, "revert must restore the cell");

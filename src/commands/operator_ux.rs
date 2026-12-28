@@ -2044,7 +2044,7 @@ struct ServerHotspotProfiler {
     ring: Vec<u32>,
     ring_next: usize,
     ring_len: usize,
-    chunks: HashMap<(DimId, i32, i32), ChunkWorkLedger>,
+    chunks: HashMap<DimChunkKey, ChunkWorkLedger>,
 }
 
 impl Default for ServerHotspotProfiler {
@@ -3002,7 +3002,7 @@ fn record_live_block_audit(
 struct LiveBlockAuditQuery {
     actor: Option<String>,
     dim: Option<DimId>,
-    center: Option<(DimId, i32, i32, i32)>,
+    center: Option<DimBlockPos>,
     radius: i32,
     since_tick: Option<u64>,
 }
@@ -3201,7 +3201,7 @@ struct LiveClaimRecord {
 /// helpers below consult. Every mutation through this type mirrors into the
 /// world and persists, so a restart restores exactly what was claimed.
 struct LiveClaims {
-    records: HashMap<(DimId, i32, i32), LiveClaimRecord>,
+    records: HashMap<DimChunkKey, LiveClaimRecord>,
     world: ClaimsWorld,
     /// The directory claims persist into; `None` under `cfg(test)` so unit
     /// tests never write claim files into the checkout — persistence itself
@@ -3368,7 +3368,7 @@ impl LiveClaims {
     /// under `record.owner` and each trusted name becomes a full-access
     /// per-player override. The live quota lives on the map, so the mirror's
     /// own quota is lifted to never refuse the sync.
-    fn mirror_insert(&mut self, key: &(DimId, i32, i32), record: &LiveClaimRecord) {
+    fn mirror_insert(&mut self, key: &DimChunkKey, record: &LiveClaimRecord) {
         let Some(wkey) = live_claim_world_key(key.0, key.1, key.2) else {
             return;
         };
@@ -3396,7 +3396,7 @@ impl LiveClaims {
         }
     }
 
-    fn get(&self, key: &(DimId, i32, i32)) -> Option<&LiveClaimRecord> {
+    fn get(&self, key: &DimChunkKey) -> Option<&LiveClaimRecord> {
         self.records.get(key)
     }
 
@@ -3406,7 +3406,7 @@ impl LiveClaims {
 
     fn insert(
         &mut self,
-        key: (DimId, i32, i32),
+        key: DimChunkKey,
         record: LiveClaimRecord,
     ) -> Option<LiveClaimRecord> {
         let old = self.records.insert(key, record.clone());
@@ -3415,7 +3415,7 @@ impl LiveClaims {
         old
     }
 
-    fn remove(&mut self, key: &(DimId, i32, i32)) -> Option<LiveClaimRecord> {
+    fn remove(&mut self, key: &DimChunkKey) -> Option<LiveClaimRecord> {
         let old = self.records.remove(key);
         if old.is_some() {
             if let Some(wkey) = live_claim_world_key(key.0, key.1, key.2) {
@@ -3429,7 +3429,7 @@ impl LiveClaims {
     /// Set or clear `name`'s per-chunk trust; mirrored into the world as a
     /// full-access per-player override and persisted. `false` when the chunk
     /// is unclaimed.
-    fn set_trusted(&mut self, key: &(DimId, i32, i32), name: &str, trusted: bool) -> bool {
+    fn set_trusted(&mut self, key: &DimChunkKey, name: &str, trusted: bool) -> bool {
         let Some(record) = self.records.get_mut(key) else {
             return false;
         };
@@ -3959,7 +3959,7 @@ fn set_live_spawn_protect_radius(radius: i32) -> Result<(), String> {
     Ok(())
 }
 
-fn claim_chunk_key(dim: DimId, x: i32, z: i32) -> (DimId, i32, i32) {
+fn claim_chunk_key(dim: DimId, x: i32, z: i32) -> DimChunkKey {
     (dim, x.div_euclid(16), z.div_euclid(16))
 }
 

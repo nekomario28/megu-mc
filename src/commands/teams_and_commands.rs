@@ -9407,7 +9407,7 @@ static COMMAND_BLOCK_PASS: AtomicU64 = AtomicU64::new(0);
 /// non-executing cycle. `now` is this pass's [`COMMAND_BLOCK_PASS`] id — the
 /// same-tick identity `lastExecution` dedups on.
 fn command_block_execute_trigger(
-    trigger: (DimId, i32, i32, i32),
+    trigger: DimBlockPos,
     budget: &mut u32,
     now: i64,
 ) {
@@ -9543,7 +9543,7 @@ fn command_block_tick() {
     // on every neighbor change; the pass polls the live signal once per tick
     // per block so the latch below sees vanilla's `powered` transitions.
     if let Some(reg) = breg() {
-        let positions: Vec<(DimId, i32, i32, i32)> = unified_block_entities()
+        let positions: Vec<DimBlockPos> = unified_block_entities()
             .lock_unpoison()
             .iter()
             .filter_map(|(&key, entity)| matches!(entity, BlockEntity::CommandBlock(_)).then_some(key))
@@ -9562,7 +9562,7 @@ fn command_block_tick() {
             set_command_block_powered(dim, (x, y, z), powered);
         }
     }
-    let triggers: Vec<(DimId, i32, i32, i32)> = {
+    let triggers: Vec<DimBlockPos> = {
         let mut store = unified_block_entities()
             .lock_unpoison();
         store

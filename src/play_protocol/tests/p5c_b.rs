@@ -1611,7 +1611,7 @@
 
         /// Claim `chunk` under an unrelated owner so `can_break` denies it
         /// for the test player; removed on drop.
-        struct ForeignClaim((DimId, i32, i32));
+        struct ForeignClaim(DimChunkKey);
         impl ForeignClaim {
             fn claim(dim: DimId, x: i32, z: i32) -> Self {
                 let key = claim_chunk_key(dim, x, z);

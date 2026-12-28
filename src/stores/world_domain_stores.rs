@@ -124,7 +124,7 @@ pub(crate) fn derived_chunk_caches() -> &'static DerivedChunkCaches {
 pub(crate) struct AnvilImportStore {
     block_entities: LockedMap<DimBlockPos, AnvilNbt>,
     entities: LockedMap<AnvilEntityKey, AnvilNbt>,
-    entity_chunks: Mutex<HashSet<(DimId, i32, i32)>>,
+    entity_chunks: Mutex<HashSet<DimChunkKey>>,
     entity_tombstones: Mutex<HashSet<[u8; 16]>>,
     entity_spawns: Mutex<HashSet<AnvilEntityKey>>,
 }

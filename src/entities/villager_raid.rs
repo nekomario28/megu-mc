@@ -2747,7 +2747,7 @@ pub(crate) fn consume_wither_pattern_at(dim: DimId, skull_pos: BlockPos) -> bool
         .iter()
         .map(|&(x, y, z)| block_at_dim(dim, x, y, z))
         .collect();
-    with_save_guard(|| {
+    let spawned = with_save_guard(|| {
         let mut cleared = Vec::new();
         for (&(x, y, z), &old) in pattern.consumed.iter().zip(&expected) {
             if !set_block_if_dim(dim, x, y, z, 0, Some(old)) {
@@ -2757,25 +2757,18 @@ pub(crate) fn consume_wither_pattern_at(dim: DimId, skull_pos: BlockPos) -> bool
                     let _ = set_block_if_dim(dim, *rx, *ry, *rz, *rold, Some(0));
                     note_block_update_dim(dim, *rx, *ry, *rz, *rold);
                 }
-                return false;
+                return None;
             }
             note_block_update_dim(dim, x, y, z, 0);
             cleared.push((x, y, z, old));
         }
-        insert_live_mob(
-            119,
-            dim,
-            (
-                pattern.spawn_pos[0],
-                pattern.spawn_pos[1],
-                pattern.spawn_pos[2],
-                pattern.yaw,
-                0.0,
-            ),
-            100.0,
-            None,
-        )
-    })
+        spawn_live_mob_canonical(CanonicalMobSpawn {
+            etype: 119, dim,
+            pos: (pattern.spawn_pos[0], pattern.spawn_pos[1], pattern.spawn_pos[2], pattern.yaw, 0.0),
+            hp: Some(100.0), slime_size: None, nbt: None, broadcast: false, register_despawn: false,
+        })
+    });
+    if let Some(mob) = spawned { broadcast_live_mob_spawn_to_dim(&mob); true } else { false }
 }
 
 #[derive(Clone, Copy, Debug, Default)]

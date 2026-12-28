@@ -831,54 +831,54 @@ fn block_entity_fully_buried(dim: DimId, x: i32, y: i32, z: i32) -> bool {
 /// The live block entities a 0x27 chunk packet must carry for `(dim, cx, cz)`:
 /// each is encoded as `ChunkBlockEntity` (position, type id, network NBT with
 /// `x`/`y`/`z`/`id` — the same payload `live_block_entity_snapshot` produces).
+/// Intentionally does NOT acquire `SAVE_LOCK`: callers hold per-client chunk
+/// send locks (`seen -> ack -> chunks_state`), and `unified_block_entities()`
+/// already serializes store access without inverting `SAVE_LOCK <-> Client`.
 fn live_chunk_block_entities(dim: DimId, cx: i32, cz: i32) -> Vec<ChunkBlockEntity> {
-    with_save_guard(|| {
-        let Some(reg) = crate::block_registry::breg() else {
-            return Vec::new();
-        };
-        let mut store = unified_block_entities()
-            .lock_unpoison();
-        store.discover(reg);
-        let mut entities: Vec<ChunkBlockEntity> = Vec::new();
-        for (pos @ (_, x, y, z), entity) in store.iter_in_chunk(dim, cx, cz) {
-            if !entity.is_live_be_family() {
-                continue;
-            }
-            // The entry only reaches the client while the block it describes is
-            // still in place.
-            let state = block_at_loaded_dim(dim, x, y, z).unwrap_or(0);
-            if let Some(block) = store.block_id_of(pos) {
-                if reg.block_id_of(state) != Some(block) {
-                    continue;
-                }
-            }
-            if block_entity_fully_buried(dim, x, y, z) {
-                continue;
-            }
-            let Some(id) = live_block_entity_id(reg.name_of(state)) else {
-                continue;
-            };
-            if entity.vanilla_id() != id {
-                continue;
-            }
-            let Some(wire_id) = live_block_entity_wire_id(id) else {
-                continue;
-            };
-            let Tag::Compound(fields) = entity.to_payload_nbt() else {
-                continue;
-            };
-            let mut fields = block_entity_client_fields(fields);
-            for (field, value) in [("x", x), ("y", y), ("z", z)] {
-                block_entity_put(&mut fields, field, Tag::Int(value));
-            }
-            block_entity_put(&mut fields, "id", block_entity_string(id));
-            let Some(nbt) = crate::nbt::write_network_nbt(&Tag::Compound(fields)).ok() else {
-                continue;
-            };
-            entities.push(((x, y, z), wire_id, nbt));
+    let Some(reg) = crate::block_registry::breg() else {
+        return Vec::new();
+    };
+    let mut store = unified_block_entities().lock_unpoison();
+    store.discover(reg);
+    let mut entities: Vec<ChunkBlockEntity> = Vec::new();
+    for (pos @ (_, x, y, z), entity) in store.iter_in_chunk(dim, cx, cz) {
+        if !entity.is_live_be_family() {
+            continue;
         }
-        entities
-    })
+        // The entry only reaches the client while the block it describes is
+        // still in place.
+        let state = block_at_loaded_dim(dim, x, y, z).unwrap_or(0);
+        if let Some(block) = store.block_id_of(pos) {
+            if reg.block_id_of(state) != Some(block) {
+                continue;
+            }
+        }
+        if block_entity_fully_buried(dim, x, y, z) {
+            continue;
+        }
+        let Some(id) = live_block_entity_id(reg.name_of(state)) else {
+            continue;
+        };
+        if entity.vanilla_id() != id {
+            continue;
+        }
+        let Some(wire_id) = live_block_entity_wire_id(id) else {
+            continue;
+        };
+        let Tag::Compound(fields) = entity.to_payload_nbt() else {
+            continue;
+        };
+        let mut fields = block_entity_client_fields(fields);
+        for (field, value) in [("x", x), ("y", y), ("z", z)] {
+            block_entity_put(&mut fields, field, Tag::Int(value));
+        }
+        block_entity_put(&mut fields, "id", block_entity_string(id));
+        let Some(nbt) = crate::nbt::write_network_nbt(&Tag::Compound(fields)).ok() else {
+            continue;
+        };
+        entities.push(((x, y, z), wire_id, nbt));
+    }
+    entities
 }
 
 /// Merge `extra` block-entity entries into an assembled 0x27 payload. The

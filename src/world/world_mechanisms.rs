@@ -7576,7 +7576,7 @@ pub(crate) fn notify_sculk_catalyst_mob_death(dim: DimId, pos: [f64; 3], xp: i16
         return false;
     };
     let mut best: Option<(BlockPos, f64)> = None;
-    let mut stale: Vec<(DimId, i32, i32, i32)> = Vec::new();
+    let mut stale: Vec<DimBlockPos> = Vec::new();
     {
         let store = unified_block_entities()
             .lock_unpoison();
@@ -14852,11 +14852,11 @@ fn quiescent_note_block_mutation(
     revs
 }
 
-fn quiescent_random_snapshot_store() -> &'static Mutex<Vec<(DimId, i32, i32)>> {
+fn quiescent_random_snapshot_store() -> &'static Mutex<Vec<DimChunkKey>> {
     &server_stores_root().quiescent_random_snapshot_store
 }
 
-fn quiescent_random_tick_chunks() -> Vec<(DimId, i32, i32)> {
+fn quiescent_random_tick_chunks() -> Vec<DimChunkKey> {
     quiescent_random_snapshot_store()
         .lock_unpoison()
         .clone()
@@ -14940,7 +14940,7 @@ fn quiescent_chunk_tick() {
     for key in wanted_keys {
         scheduler.wake(key, ActivityMask::RANDOM_TICK);
     }
-    let mut snapshot: Vec<(DimId, i32, i32)> = scheduler
+    let mut snapshot: Vec<DimChunkKey> = scheduler
         .active_chunks()
         .iter()
         .filter(|entry| entry.mask.intersects(ActivityMask::RANDOM_TICK))

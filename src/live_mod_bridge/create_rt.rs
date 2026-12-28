@@ -904,7 +904,7 @@ fn live_create_on_block_set(dim: DimId, x: i32, y: i32, z: i32, old: u32, st: u3
 #[cfg(feature = "mod-suite")]
 fn live_create_block_place(
     c: &Client,
-    (dim, x, y, z): (DimId, i32, i32, i32),
+    (dim, x, y, z): DimBlockPos,
     face: usize,
     held: i16,
     item: i64,

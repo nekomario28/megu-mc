@@ -106,6 +106,8 @@ pub(crate) use megu_worldgen::worldgen;
 // block view every tick.
 pub(crate) use megu_sim::xp_orbs;
 use megu_server_files::server_tui::*;
+#[path = "world/world_write_funnel.rs"]
+mod world_write_funnel;
 include!("world/paletted.rs");
 include!("net/server_config.rs");
 include!("net/server_ops.rs");
@@ -305,7 +307,7 @@ type BulkEditsByChunk = HashMap<(i32, i32), Vec<(i32, i32, i32, u32)>>;
 /// `placement_states`' ordered write set: cell position -> block state.
 type PlacementWrites = Vec<((i32, i32, i32), u32)>;
 /// §5.2③ per-tick coalesced WAL buffer: latest committed state per block pos.
-type PerTickWalBuffer = Mutex<BTreeMap<(DimId, i32, i32, i32), u32>>;
+type PerTickWalBuffer = Mutex<BTreeMap<DimBlockPos, u32>>;
 /// The chunks a client has loaded, as (hot, warm) - the region snapshot.
 #[cfg(test)]
 type RegionSets = (HashSet<ChunkKey>, HashSet<ChunkKey>);
@@ -1364,7 +1366,7 @@ static DIFFICULTY: AtomicU8 = AtomicU8::new(1);
 static DIFFICULTY_LOCKED: AtomicU8 = AtomicU8::new(0);
 // Pressure plate contacts are dimension-scoped: a Nether plate at (x, y, z)
 // must never read or write the Overworld cell at the same coordinates.
-type PoweredPlateSet = Mutex<HashSet<(DimId, i32, i32, i32)>>;
+type PoweredPlateSet = Mutex<HashSet<DimBlockPos>>;
 static POWERED_PLATES: OnceLock<PoweredPlateSet> = OnceLock::new();
 /// Hard cap on simultaneously tracked powered plates. Entries leave the set
 /// the tick after their plate depowers, so this only binds against runaway
@@ -1514,7 +1516,7 @@ fn emit_plate_transition_sound(
     }
 }
 
-type ActiveTripwireSet = HashSet<(DimId, i32, i32, i32)>;
+type ActiveTripwireSet = HashSet<DimBlockPos>;
 
 
 /// Pressure plates and tripwire contact scan: gathers players (excluding
@@ -1524,7 +1526,7 @@ type ActiveTripwireSet = HashSet<(DimId, i32, i32, i32)>;
 fn pressure_plate_tick() {
     let __prof = tickprof::enabled();
     let __tspots = __prof.then(std::time::Instant::now);
-    let mut spots: std::collections::HashMap<(DimId, i32, i32, i32), PlateOccupancy> =
+    let mut spots: std::collections::HashMap<DimBlockPos, PlateOccupancy> =
         std::collections::HashMap::new();
     {
         for c in clients().lock_unpoison().iter() {
@@ -1626,7 +1628,7 @@ fn pressure_plate_tick() {
         tickprof::add("plates/on_loop", t.elapsed());
     }
     let __toff = __prof.then(std::time::Instant::now);
-    let off: Vec<(DimId, i32, i32, i32)> = pw
+    let off: Vec<DimBlockPos> = pw
         .iter()
         .filter(|&&key| !spots.contains_key(&key))
         .copied()
@@ -1655,7 +1657,7 @@ fn pressure_plate_tick() {
         pw.remove(&(dim, x, y, z));
     }
     drop(pw);
-    let tw_off: Vec<(DimId, i32, i32, i32)> = tw_active
+    let tw_off: Vec<DimBlockPos> = tw_active
         .iter()
         .filter(|&&key| !spots.contains_key(&key))
         .copied()
@@ -3143,7 +3145,7 @@ fn elytra_glide_gate(
 /// and the precipitation pass consume the same dense `(dim, cx, cz)` slice
 /// within one server tick, so clone the key list once per `TICK_IDX`
 /// instead of once per consumer.
-type QuiescentRandomTickChunks = Vec<(DimId, i32, i32)>;
+type QuiescentRandomTickChunks = Vec<DimChunkKey>;
 type QuiescentRandomTickCache = Mutex<Option<(u64, std::sync::Arc<QuiescentRandomTickChunks>)>>;
 
 fn quiescent_random_tick_chunks_cached() -> std::sync::Arc<QuiescentRandomTickChunks> {
@@ -9402,7 +9404,7 @@ fn w1_vehicle_tick() {
     };
     let region = region_guard();
     let mut phys = w1_vehicle_phys();
-    let mut occupied_rails: HashSet<(DimId, i32, i32, i32)> = HashSet::new();
+    let mut occupied_rails: HashSet<DimBlockPos> = HashSet::new();
     let mut rider_updates: Vec<(i32, [f64; 3])> = Vec::new();
     let mut tnt_carts: Vec<(i32, DimId, [f64; 3])> = Vec::new();
     let mut fueled_furnace_carts: Vec<i32> = Vec::new();
@@ -10386,7 +10388,7 @@ struct EntityTickingWindow {
     /// player's ticket reaches.
     sim_dist: u32,
     /// `(dim, chunk_x, chunk_z)` of every player — one ticket centre each.
-    centers: Vec<(DimId, i32, i32)>,
+    centers: Vec<DimChunkKey>,
     /// `/forceload` chunk columns. This ticket model keys them to the Overworld,
     /// exactly as `forceloaded()` stores them.
     forced: HashSet<(i32, i32)>,
@@ -13635,15 +13637,21 @@ fn generated_spawner_chunk_entities(dim: DimId, cx: i32, cz: i32) -> Vec<ChunkBl
         .collect()
 }
 /// Safe tick/chunk boundary: keep ownership transitions under save -> gen ->
-/// runtime, never take SAVE_LOCK from a block read holding a mob/player lock.
+/// runtime, never take SAVE_LOCK from a block read holding a mob/player lock
+/// and never broadcast to `Client` locks while holding `SAVE_LOCK`.
 fn materialize_pending_generation() {
-    with_save_guard(|| {
+    let spawned = with_save_guard(|| {
         for dim in DimId::ALL {
             let pending = worldgen::take_generation_payloads_for_dim(dim);
             materialize_generation_payloads_for_dim(dim, pending);
         }
-        materialize_generated_end_crystals();
+        materialize_generated_end_crystals()
     });
+    if !SAVE_GUARD.with(|g| g.get()) {
+        for mob in spawned {
+            broadcast_live_mob_spawn_to_dim(&mob);
+        }
+    }
 }
 
 /// Generated End-spike crystals cross the generation boundary as placements,
@@ -13651,11 +13659,9 @@ fn materialize_pending_generation() {
 /// runtime drains the queue once the End chunk is live. A crystal already
 /// standing within one block (a restored entity record, a respawn-ritual
 /// restoration) suppresses the duplicate.
-fn materialize_generated_end_crystals() {
+fn materialize_generated_end_crystals() -> Vec<Arc<Mob>> {
     let placements = feature::drain_generated_end_crystals();
-    if placements.is_empty() {
-        return;
-    }
+    let mut spawned = Vec::new();
     for crystal in placements {
         let (x, y, z) = (
             f64::from(crystal.x) + 0.5,
@@ -13665,8 +13671,20 @@ fn materialize_generated_end_crystals() {
         if end_crystal_near(x, y, z) {
             continue;
         }
-        insert_live_mob(30, DimId::End, (x, y, z, crystal.yaw, 0.0), 1.0, None);
+        if let Some(mob) = spawn_live_mob_canonical(CanonicalMobSpawn {
+            etype: 30,
+            dim: DimId::End,
+            pos: (x, y, z, crystal.yaw, 0.0),
+            hp: Some(1.0),
+            slime_size: None,
+            nbt: None,
+            broadcast: false,
+            register_despawn: false,
+        }) {
+            spawned.push(mob);
+        }
     }
+    spawned
 }
 
 /// Whether a live end-crystal entity stands within one block of `(x, y, z)`
@@ -14057,13 +14075,8 @@ fn materialize_generation_payloads_for_dim(
                 // The one-shot flag cannot reconstruct this block after cache
                 // eviction. Preserve it in the world, but never undo a user edit.
                 let state = cached_state_id!("spawner").expect("block registry has spawner");
-                let key = (dim, pos.0 >> 4, pos.2 >> 4);
-                let actual = world().insert_generated_if_absent_mirrored(
-                    key,
-                    local_idx(pos.0, pos.1, pos.2),
-                    state,
-                    || store_patch(dim, pos.0, pos.1, pos.2, state),
-                );
+                let actual =
+                    world_write_funnel::insert_generated_world_cell_mirrored(dim, pos, state);
                 if actual == state {
                     generated_content()
                         .lock_unpoison()
@@ -14074,13 +14087,8 @@ fn materialize_generation_payloads_for_dim(
             }
             crate::generation_payload::GenerationPayload::SpawnerEntity(entity_id) => {
                 let state = cached_state_id!("spawner").expect("block registry has spawner");
-                let key = (dim, pos.0 >> 4, pos.2 >> 4);
-                let actual = world().insert_generated_if_absent_mirrored(
-                    key,
-                    local_idx(pos.0, pos.1, pos.2),
-                    state,
-                    || store_patch(dim, pos.0, pos.1, pos.2, state),
-                );
+                let actual =
+                    world_write_funnel::insert_generated_world_cell_mirrored(dim, pos, state);
                 if actual == state {
                     generated_content()
                         .lock_unpoison()
@@ -19977,7 +19985,7 @@ fn block_destroy_drops(st: u32) -> Vec<i64> {
 /// `Vec<i64>` shape this API returns is the legacy item-id list, so components
 /// are expanded away here; callers that can publish a stack should use
 /// [`block_loot_drop_stacks`] directly.
-fn block_destroy_drops_at(st: u32, at: Option<(DimId, i32, i32, i32)>) -> Vec<i64> {
+fn block_destroy_drops_at(st: u32, at: Option<DimBlockPos>) -> Vec<i64> {
     if shulker_box_named(st) {
         return Vec::new();
     }
@@ -20014,7 +20022,7 @@ fn block_destroy_drops_at(st: u32, at: Option<(DimId, i32, i32, i32)>) -> Vec<i6
 fn block_loot_context(
     st: u32,
     held: Option<&Stack>,
-    at: Option<(DimId, i32, i32, i32)>,
+    at: Option<DimBlockPos>,
 ) -> crate::chest_loot::LootContext {
     let mut ctx = crate::chest_loot::LootContext::default();
     // `LootContextParams.EXPLOSION_RADIUS`: vanilla's `Explosion.finalizeExplosion`
@@ -20134,7 +20142,7 @@ fn block_break_drop_state(
 fn block_loot_drop_stacks(
     st: u32,
     held: Option<&Stack>,
-    at: Option<(DimId, i32, i32, i32)>,
+    at: Option<DimBlockPos>,
 ) -> Option<Vec<Stack>> {
     let block = breg()?.name_of(st);
     // Probe before consuming a world RNG draw: blocks with no mounted loot
@@ -20288,9 +20296,7 @@ fn set_block_if_inner_dim_opts(
         dim_base_state(dim, x, y, z).unwrap_or(0)
     };
     let Some((old, was_edited)) =
-        world().write_cell_mirrored(key, idx, pre_state, st, expected, || {
-            store_patch(dim, x, y, z, st);
-        })
+        world_write_funnel::write_world_cell_mirrored(dim, x, y, z, idx, pre_state, st, expected)
     else {
         return false;
     };
@@ -20718,11 +20724,13 @@ fn set_blocks_bulk_dim(dim: DimId, edits: &[(i32, i32, i32, u32)]) -> usize {
                     ));
                 }
             }
-            world().write_chunk_bulk_mirrored(
-                (dim, cx, cz),
+            world_write_funnel::write_world_chunk_bulk_mirrored(
+                dim,
+                cx,
+                cz,
                 &prepared,
                 &mut changed,
-                || store_patch_many(dim, cx, cz, &by_section),
+                &by_section,
             );
             // One band lock for the column's whole edit set: the band is the
             // same write-through view `band_patch_dim` patches per cell. It is
@@ -24256,7 +24264,7 @@ fn fire_dispenser_dim(dim: DimId, dx: i32, dy: i32, dz: i32, st: u32) {
 
 
 thread_local! { static UPD_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) } }
-thread_local! { static UPD_DEFER: std::cell::RefCell<Vec<(DimId, i32, i32, i32)>> = const { std::cell::RefCell::new(Vec::new()) } }
+thread_local! { static UPD_DEFER: std::cell::RefCell<Vec<DimBlockPos>> = const { std::cell::RefCell::new(Vec::new()) } }
 fn block_updated_dim(dim: DimId, x: i32, y: i32, z: i32) {
     // The plugin store is `DimChunkKey`-keyed, so its invalidation follows the
     // write's dimension. The scheduled-tick store behind `sched_invalidate` is
@@ -24868,7 +24876,7 @@ fn falling_tick() {
         // highest cell of the all-passable window above it. Pre-sized to the
         // widest it can get — one entry per active fall — so the map never
         // rehashes while it fills.
-        let mut column_scans: HashMap<(DimId, i32, i32), (i32, i32)> =
+        let mut column_scans: HashMap<DimChunkKey, (i32, i32)> =
             HashMap::with_capacity(n);
         for mut f in active {
             let dim = entity_dim_of(f.eid);
@@ -26745,7 +26753,7 @@ fn block_light_sections_dim(dim: DimId, cx: i32, cz: i32, gen: &GenSources) -> V
     // clones bought nothing. So the scan runs first, over the maps themselves, and the maps
     // are cloned afterwards only for the spread's opacity lookups.
     let mut sources: Vec<((i32, i32, i32), u8)> = Vec::new();
-    let mut w: HashMap<(DimId, i32, i32), HashMap<u32, u32>> = HashMap::new();
+    let mut w: HashMap<DimChunkKey, HashMap<u32, u32>> = HashMap::new();
     {
         let guard = world().read_all();
         // Generated light sources for this chunk and the eight neighbours (recorded by
@@ -27312,7 +27320,7 @@ struct BandStore {
     /// Insertion order for the 256-entry bound; only `put` mutates it, and it
     /// is the one lock a put holds while it takes a shard write lock — `order`
     /// then shard, always in that order.
-    order: Mutex<std::collections::VecDeque<(DimId, i32, i32)>>,
+    order: Mutex<std::collections::VecDeque<DimChunkKey>>,
     /// `worldgen::generation_seq` the entries belong to: a reader rules a
     /// stale band out with one atomic load, and the map itself is cleared on
     /// the next `put` (the old `sync_generation` dropped the same entries —
@@ -27332,7 +27340,7 @@ fn op_bands() -> &'static BandStore {
 }
 
 impl BandStore {
-    fn get(&self, key: (DimId, i32, i32)) -> Option<std::sync::Arc<OpBand>> {
+    fn get(&self, key: DimChunkKey) -> Option<std::sync::Arc<OpBand>> {
         let __t = chunkprof::enabled().then(std::time::Instant::now);
         let band = if self.generation.load(Ordering::Relaxed) == current_gen_seq() {
             self.map.read(&key).get(&key).map(|(_, b)| b.clone())
@@ -27352,7 +27360,7 @@ impl BandStore {
     }
 
     /// Insert (or replace) and evict the oldest entry when the bound is passed.
-    fn put(&self, key: (DimId, i32, i32), version: u64, band: std::sync::Arc<OpBand>) {
+    fn put(&self, key: DimChunkKey, version: u64, band: std::sync::Arc<OpBand>) {
         let mut order = self.order.lock_unpoison();
         let seq = current_gen_seq();
         if self.generation.swap(seq, Ordering::Relaxed) != seq {
@@ -27706,8 +27714,8 @@ struct PublishedChunkMeta {
 }
 
 type PublishedEmittersInner = (
-    std::collections::HashMap<(DimId, i32, i32), PublishedChunkMeta>,
-    std::collections::VecDeque<(DimId, i32, i32)>,
+    std::collections::HashMap<DimChunkKey, PublishedChunkMeta>,
+    std::collections::VecDeque<DimChunkKey>,
 );
 
 struct PublishedEmittersStore {
@@ -27924,72 +27932,7 @@ fn stored_state(dim: DimId, x: i32, y: i32, z: i32) -> Option<u32> {
     )
 }
 
-/// Patch one cell of a published column and advance that column's `version`.
-///
-/// Every production caller holds the cell's `WORLD` shard write lock across
-/// this call (`set_block_if_inner_dim_opts`, `set_blocks_bulk_dim`), which is
-/// the global order `WORLD` shard -> `SECTION_STORE.map` shard. That is what
-/// makes a published column strictly authoritative: a `publish_section` fold
-/// for the same chunk cannot interleave between an overlay write and its mirror
-/// here, so the section never misses an edit and no edit is folded twice.
-fn store_patch(dim: DimId, x: i32, y: i32, z: i32, st: u32) {
-    let Some(idx) = section_index_dim(dim, y & !15) else {
-        return;
-    };
-    let reg = breg();
-    let hidden = HiddenSet::new();
-    let is_opaque = |s: u32| reg.is_some_and(|r| r.opacity_of(s) == 15);
-    let is_hid = |s: u32| hidden.contains(s);
-    let key = (dim, x >> 4, z >> 4);
-    let mut store = section_store().map.write(&key);
-    let Some(col) = store.get_mut(&key) else {
-        return;
-    };
-    {
-        let Some(sec) = col.sections[idx].as_mut() else {
-            return;
-        };
-        std::sync::Arc::make_mut(sec).set(
-            (((y & 15) as usize) << 8) | (((z & 15) as usize) << 4) | ((x & 15) as usize),
-            st,
-            &is_opaque,
-            &is_hid,
-        );
-    }
-    col.version = col.version.wrapping_add(1);
-}
-
-/// `store_patch` for a whole column's edit set: one shard write lock and one
-/// version advance instead of one of each per block. Same `WORLD` shard
-/// precondition as `store_patch` — the caller holds the column's overlay write
-/// lock across the call.
-fn store_patch_many(dim: DimId, cx: i32, cz: i32, by_section: &HashMap<usize, Vec<(usize, u32)>>) {
-    if by_section.is_empty() {
-        return;
-    }
-    let reg = breg();
-    let hidden = HiddenSet::new();
-    let is_opaque = |s: u32| reg.is_some_and(|r| r.opacity_of(s) == 15);
-    let is_hid = |s: u32| hidden.contains(s);
-    let key = (dim, cx, cz);
-    let mut store = section_store().map.write(&key);
-    let Some(col) = store.get_mut(&key) else {
-        return;
-    };
-    for (idx, edits) in by_section {
-        let Some(slot) = col.sections.get_mut(*idx) else {
-            continue;
-        };
-        let Some(sec) = slot.as_mut() else {
-            continue;
-        };
-        let sec = std::sync::Arc::make_mut(sec);
-        for &(cell, st) in edits {
-            sec.set(cell, st, &is_opaque, &is_hid);
-        }
-    }
-    col.version = col.version.wrapping_add(1);
-}
+// `store_patch` / `store_patch_many` live privately in `world_write_funnel`.
 
 fn band_patch_dim(dim: DimId, x: i32, y: i32, z: i32, st: u32) {
     let (cx, cz) = (x >> 4, z >> 4);
@@ -28301,8 +28244,8 @@ impl From<(i32, i32)> for SkyFloorsKey {
     }
 }
 
-impl From<(DimId, i32, i32)> for SkyFloorsKey {
-    fn from((dim, cx, cz): (DimId, i32, i32)) -> Self {
+impl From<DimChunkKey> for SkyFloorsKey {
+    fn from((dim, cx, cz): DimChunkKey) -> Self {
         Self(dim, cx, cz)
     }
 }
@@ -32965,6 +32908,7 @@ fn world_block_entity_tick() {
     if dims.is_empty() {
         return;
     }
+    let mut spawned_mobs: Vec<Arc<Mob>> = Vec::new();
     with_save_guard(|| {
         let clients = client_snapshot();
         let world_tick = TICK_IDX.load(Ordering::Relaxed);
@@ -33034,16 +32978,18 @@ fn world_block_entity_tick() {
                         ..
                     } => {
                         if let Some(etype) = name_to_etype(&entity_id) {
-                            let _ = spawn_live_mob_canonical(CanonicalMobSpawn {
+                            if let Some(mob) = spawn_live_mob_canonical(CanonicalMobSpawn {
                                 etype,
                                 dim,
                                 pos: (location[0], location[1], location[2], 0.0, 0.0),
                                 hp: Some(default_mob_hp(&entity_id)),
                                 slime_size: None,
                                 nbt: None,
-                                broadcast: true,
+                                broadcast: false,
                                 register_despawn: true,
-                            });
+                            }) {
+                                spawned_mobs.push(mob);
+                            }
                         }
                     }
                     WorldBlockEntityEvent::BeaconEffect {
@@ -33065,6 +33011,9 @@ fn world_block_entity_tick() {
             }
         }
     });
+    for mob in spawned_mobs {
+        broadcast_live_mob_spawn_to_dim(&mob);
+    }
 }
 
 /// The dimension `/forceload` chunk columns belong to.

@@ -1605,7 +1605,7 @@ impl ChunkCostKind {
 }
 
 /// `(dimension, chunk x, chunk z)` — the identity a hotspot is quarantined by.
-type ChunkHotspotKey = (DimId, i32, i32);
+type ChunkHotspotKey = DimChunkKey;
 
 /// Tunables for `ChunkHotspotQuarantine`; `Default` is the shipped policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2644,7 +2644,7 @@ mod server_reliability_tests {
     /// One cost sample per tick for `ticks` consecutive ticks.
     fn hotspot_ticks(
         q: &ChunkHotspotQuarantine,
-        chunk: (DimId, i32, i32),
+        chunk: DimChunkKey,
         kind: ChunkCostKind,
         cost_us: u64,
         first_tick: u64,
@@ -2783,7 +2783,7 @@ mod server_reliability_tests {
         hotspot_ticks(&q, (DimId::End, 3, 3), ChunkCostKind::BlockEntity, 2_000, 0, 3);
         hotspot_ticks(&q, (DimId::Overworld, 4, 4), ChunkCostKind::Redstone, 100, 0, 3);
         let top = q.top_lag_hotspots(10);
-        let coords: Vec<(DimId, i32, i32)> = top.iter().map(|s| (s.dim, s.cx, s.cz)).collect();
+        let coords: Vec<DimChunkKey> = top.iter().map(|s| (s.dim, s.cx, s.cz)).collect();
         assert_eq!(
             coords,
             vec![
