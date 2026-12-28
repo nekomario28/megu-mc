@@ -404,18 +404,18 @@ fn template_sign_text_matches_native_and_reaches_the_sign_store() {
     }
     crate::materialize_generation_payloads(g.take_staged_payloads());
     assert_eq!(
-        crate::signs()
+        crate::unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&(crate::worldgen::DimId::Overworld, cell.0, cell.1, cell.2, 1))
-            .cloned(),
+            .sign((crate::worldgen::DimId::Overworld, cell.0, cell.1, cell.2))
+            .map(|s| s.front_lines.clone()),
         Some(["Hi".to_string(), String::new(), String::new(), String::new()]),
         "the sign store holds the front lines the template carried"
     );
-    crate::signs()
+    crate::unified_block_entities()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .remove(&(crate::worldgen::DimId::Overworld, cell.0, cell.1, cell.2, 1));
+        .remove_sign((crate::worldgen::DimId::Overworld, cell.0, cell.1, cell.2));
 }
 
 /// A furnace's `Items` belong in `furnaces()`, not `chests()`: the furnace window reads

@@ -10985,19 +10985,22 @@ fn m3_p5_map_chunk_cache_hit_and_invalidation() {
     );
     // A sign edit goes through the sign registry without moving the version; the
     // per-call signature must catch it.
-    let key: SignKey = (dim, 8, 70, 8, 1);
-    {
-        let mut sg = signs().lock().unwrap_or_else(|e| e.into_inner());
-        let mut lines: SignLines = Default::default();
-        lines[0] = "hello".to_string();
-        sg.insert(key, lines);
-    }
+    let key: DimBlockPos = (dim, 8, 70, 8);
+    unified_block_entities()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .with_sign_mut(key, false, |sign| {
+            sign.front_lines[0] = "hello".to_string();
+        });
     let p4 = map_chunk(cx, cz, dim, &mut gen);
     assert_ne!(
         p4, p3_restored,
         "a sign edit must invalidate the cached map_chunk payload"
     );
-    signs().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+    unified_block_entities()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove_sign(key);
     set_block_dim(dim, 8, 70, 8, cur);
     clear_chunk_caches_for_tests();
     let p5 = map_chunk(cx, cz, dim, &mut gen);

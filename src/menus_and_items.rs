@@ -2678,7 +2678,7 @@ static BREWING_ACTIVE_STEPS: AtomicU64 = AtomicU64::new(0);
 /// revision. The derived `bottles`/`ingredient`/`blaze_powder` fields are
 /// re-derived from the slots inside `LiveBrewingStand::tick`, so the slots
 /// cover them.
-fn brewing_epoch(entry: &LiveBrewingStand, rev: u64) -> u128 {
+fn brewing_epoch(entry: &UnifiedBrewingBe, rev: u64) -> u128 {
     let mut acc = mixv(rev as u128, 0xD6E8_FEB8_6659_FD93);
     for (slot, stack) in entry.menu.slots.iter().enumerate() {
         acc = mix_stack_entry(acc, slot as i16, stack);
@@ -3773,51 +3773,54 @@ fn hopper_push_dim(dim: DimId, hx: i32, hy: i32, hz: i32, dst: BlockPos) -> bool
                 let Some(item_name) = item_to_name(stack.0) else {
                     return false;
                 };
-                let mut stands = live_brewing_stands()
+                let mut store = unified_block_entities()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                let entry = stands.entry(key).or_default();
-                let inserted = if from_top {
-                    if BrewingIngredient::from_item(item_name).is_none() {
-                        false
-                    } else {
-                        let slot = &mut entry.menu.slots[3];
-                        let max = item_stack_max(stack.0, &stack.2) as u8;
-                        if slot.1 == 0 {
-                            *slot = (stack.0, 1, stack.2.clone());
-                            true
-                        } else if slot.0 == stack.0 && slot.2 == stack.2 && slot.1 < max {
-                            slot.1 += 1;
-                            true
+                let inserted = store
+                    .with_brewing_stand_mut(key, |entry| {
+                        if from_top {
+                            if BrewingIngredient::from_item(item_name).is_none() {
+                                false
+                            } else {
+                                let slot = &mut entry.menu.slots[3];
+                                let max = item_stack_max(stack.0, &stack.2) as u8;
+                                if slot.1 == 0 {
+                                    *slot = (stack.0, 1, stack.2.clone());
+                                    true
+                                } else if slot.0 == stack.0 && slot.2 == stack.2 && slot.1 < max {
+                                    slot.1 += 1;
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                        } else if item_name == "blaze_powder" {
+                            let slot = &mut entry.menu.slots[4];
+                            let max = item_stack_max(stack.0, &stack.2) as u8;
+                            if slot.1 == 0 {
+                                *slot = (stack.0, 1, stack.2.clone());
+                                true
+                            } else if slot.0 == stack.0 && slot.2 == stack.2 && slot.1 < max {
+                                slot.1 += 1;
+                                true
+                            } else {
+                                false
+                            }
+                        } else if matches!(
+                            item_name,
+                            "potion" | "splash_potion" | "lingering_potion" | "glass_bottle"
+                        ) {
+                            if let Some(empty) = entry.menu.slots[..3].iter_mut().find(|s| s.1 == 0) {
+                                *empty = (stack.0, 1, stack.2.clone());
+                                true
+                            } else {
+                                false
+                            }
                         } else {
                             false
                         }
-                    }
-                } else if item_name == "blaze_powder" {
-                    let slot = &mut entry.menu.slots[4];
-                    let max = item_stack_max(stack.0, &stack.2) as u8;
-                    if slot.1 == 0 {
-                        *slot = (stack.0, 1, stack.2.clone());
-                        true
-                    } else if slot.0 == stack.0 && slot.2 == stack.2 && slot.1 < max {
-                        slot.1 += 1;
-                        true
-                    } else {
-                        false
-                    }
-                } else if matches!(
-                    item_name,
-                    "potion" | "splash_potion" | "lingering_potion" | "glass_bottle"
-                ) {
-                    if let Some(empty) = entry.menu.slots[..3].iter_mut().find(|s| s.1 == 0) {
-                        *empty = (stack.0, 1, stack.2.clone());
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
+                    })
+                    .unwrap_or(false);
                 inserted
             });
             if pushed {
@@ -4140,10 +4143,10 @@ fn hopper_pull_dim(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
         if src_name == "minecraft:brewing_stand" {
             let key = (dim, src.0, src.1, src.2);
             let candidate: Option<(usize, Stack)> = {
-                let stands = live_brewing_stands()
+                let store = unified_block_entities()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                stands.get(&key).and_then(|entry| {
+                store.brewing_stand(key).and_then(|entry| {
                     (0..4usize).find_map(|slot| {
                         let st = &entry.menu.slots[slot];
                         if st.1 == 0 {
@@ -4164,10 +4167,10 @@ fn hopper_pull_dim(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
                 return false;
             };
             let removed = {
-                let mut stands = live_brewing_stands()
+                let mut store = unified_block_entities()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                stands.get_mut(&key).is_some_and(|entry| {
+                store.brewing_stand_mut(key).is_some_and(|entry| {
                     let st = &mut entry.menu.slots[slot];
                     if st.1 == 0 || st.0 != stack.0 {
                         return false;
@@ -4326,10 +4329,11 @@ fn hopper_container_above_present(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool
         || hopper_crafter_at(dim, above)
         || hopper_container_slots(dim, above).is_some()
         || !hopper_carts_above_dim(dim, hx, hy, hz).is_empty()
-        || live_brewing_stands()
+        || unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains_key(&(dim, above.0, above.1, above.2))
+            .brewing_stand((dim, above.0, above.1, above.2))
+            .is_some()
     {
         return true;
     }
@@ -20450,25 +20454,6 @@ pub(crate) fn comparator_analog_output_dim(dim: DimId, pos @ (x, y, z): BlockPos
     let reg = breg()?;
     let state = block_at_dim(dim, x, y, z);
     let name = reg.name_of(state);
-    // Live brewing stands store their 5 slots in `live_brewing_stands()`
-    // (hydrated by `/setblock`, GUI clicks, hoppers, and brewing ticks), while
-    // `wbe_default_for` also seeds an empty `VanillaBlockEntity::BrewingStand`
-    // in `world_block_entities()`. Check the live store before W-BE so live
-    // stands are never shadowed by the empty default W-BE record.
-    if name == "minecraft:brewing_stand" {
-        let live_slots = {
-            let stands = live_brewing_stands().lock().unwrap_or_else(|e| e.into_inner());
-            stands
-                .get(&(dim, x, y, z))
-                .map(|entry| entry.menu.slots.iter().map(fullness).collect::<Vec<_>>())
-        };
-        if let Some(slots) = live_slots {
-            return Some(rs_comparator_signal(&RsAnalogSource::Container {
-                slots,
-                num_slots: 5,
-            }));
-        }
-    }
     if let Some(signal) = comparator_signal_at_be(dim, pos) {
         return Some(signal);
     }
@@ -20592,19 +20577,6 @@ pub(crate) fn comparator_analog_output_dim(dim: DimId, pos @ (x, y, z): BlockPos
             return Some(rs_comparator_signal(&RsAnalogSource::CopperBulb { lit }));
         }
         _ => {}
-    }
-    if name == "minecraft:brewing_stand" {
-        let slots = {
-            let stands = live_brewing_stands().lock().unwrap_or_else(|e| e.into_inner());
-            stands
-                .get(&(dim, x, y, z))
-                .map(|entry| entry.menu.slots.iter().map(fullness).collect::<Vec<_>>())
-                .unwrap_or_default()
-        };
-        return Some(rs_comparator_signal(&RsAnalogSource::Container {
-            slots,
-            num_slots: 5,
-        }));
     }
     // The furnace family carries a live record, so its fill is read from that record
     // rather than from an empty container of the wrong size.
@@ -21432,11 +21404,10 @@ fn open_live_block_menu_for_hit(
                 return;
             }
             if matches!(menu, LiveMenu::Brewing) {
-                live_brewing_stands()
+                unified_block_entities()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .entry(key)
-                    .or_default();
+                    .with_brewing_stand_mut(key, |_| {});
             }
             if matches!(menu, LiveMenu::Crafter) {
                 live_block_entities().lock().unwrap_or_else(|e| e.into_inner()).at(reg, key, state);
@@ -21933,8 +21904,8 @@ fn sync_live_menu_mode(
             vec![menu.item.clone(), menu.lapis.clone()]
         }
         LiveMenu::Brewing => {
-            let stands = live_brewing_stands().lock().unwrap_or_else(|e| e.into_inner());
-            let Some(entry) = session.anchor.as_ref().and_then(|anchor| stands.get(anchor)) else {
+            let store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = session.anchor.and_then(|anchor| store.brewing_stand(anchor)) else {
                 return;
             };
             properties.extend(brewing_window_properties(&entry.stand));
@@ -22973,8 +22944,8 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
             let Some(anchor) = session.anchor else {
                 return;
             };
-            let mut stands = live_brewing_stands().lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = stands.get_mut(&anchor) {
+            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = store.brewing_stand_mut(anchor) {
                 let bottle_before = entry.menu.slots[slot as usize].clone();
                 brewing_changed = if click == ClickType::Pickup {
                     entry.menu.click_slot(slot, button, &mut cursor)
@@ -23150,8 +23121,8 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
                 let Some(anchor) = session.anchor else {
                     return;
                 };
-                let mut stands = live_brewing_stands().lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(entry) = stands.get_mut(&anchor) {
+                let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = store.brewing_stand_mut(anchor) {
                     // Only merge or use an empty slot during shift-click.
                     for target in [4, 3, 0, 1, 2] {
                         let placed = &entry.menu.slots[target as usize];
@@ -24925,60 +24896,6 @@ fn tick_live_potion_projectiles(players: &[Arc<Client>]) {
     }
 }
 
-#[derive(Default)]
-struct LiveBrewingStand {
-    stand: BrewingStand,
-    menu: BrewingMenu,
-}
-
-impl LiveBrewingStand {
-    fn tick(&mut self) -> (bool, bool, bool) {
-        let [first, second, third, ingredient, powder] = &mut self.menu.slots;
-        self.stand.bottles = [first, second, third].map(|stack| live_potion_stack(stack));
-        self.stand.ingredient = item_to_name(ingredient.0)
-            .and_then(BrewingIngredient::from_item)
-            .map(|item| (item, ingredient.1));
-        self.stand.blaze_powder = powder.1;
-        let before = (self.stand.brew_time, self.stand.fuel, powder.1);
-        let tick = self.stand.tick();
-        consume_menu_stack(powder, powder.1 - self.stand.blaze_powder);
-        let mut slots_changed = before.2 != powder.1;
-        let mut eject = false;
-        if let BrewingTick::Completed {
-            ejected_glass_bottle,
-        } = tick
-        {
-            for (stack, potion) in self.menu.slots[..3].iter_mut().zip(self.stand.bottles) {
-                if let Some(potion) = potion.filter(|p| Some(*p) != live_potion_stack(stack)) {
-                    update_live_potion(stack, potion);
-                }
-            }
-            let ingredient = &mut self.menu.slots[3];
-            consume_menu_stack(ingredient, 1);
-            if self
-                .stand
-                .ingredient
-                .is_some_and(|(item, _)| item == BrewingIngredient::GlassBottle)
-            {
-                *ingredient = (
-                    name_to_item("glass_bottle").expect("item registry has glass_bottle"),
-                    1,
-                    Vec::new(),
-                );
-            }
-            slots_changed = true;
-            eject = ejected_glass_bottle;
-        }
-        let properties_changed = (before.0, before.1) != (self.stand.brew_time, self.stand.fuel);
-        (slots_changed, properties_changed, eject)
-    }
-}
-
-fn live_brewing_stands() -> &'static LockedMap<DimBlockPos, LiveBrewingStand> {
-    static STANDS: Registry<DimBlockPos, LiveBrewingStand> = OnceLock::new();
-    STANDS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
 fn nbt_compound_i32(
     fields: &BTreeMap<crate::nbt::NbtString, crate::nbt::Tag>,
     key: &str,
@@ -24996,7 +24913,7 @@ fn hydrate_live_brewing_stand_from_nbt(
     key: DimBlockPos,
     fields: &BTreeMap<crate::nbt::NbtString, crate::nbt::Tag>,
 ) {
-    let mut entry = LiveBrewingStand::default();
+    let mut entry = UnifiedBrewingBe::default();
     if let Some(items) = fields.get(&crate::nbt::NbtString::text("Items")) {
         if let Ok(slots) = items_nbt_to_stacks(items) {
             for (slot, stack) in slots {
@@ -25025,10 +24942,10 @@ fn hydrate_live_brewing_stand_from_nbt(
     } else {
         None
     };
-    live_brewing_stands()
+    unified_block_entities()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(key, entry);
+        .insert(key, BlockEntity::BrewingStand(entry));
     brewing_sleep()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -25081,10 +24998,10 @@ fn hydrate_furnace_from_nbt(
 
 fn update_brewing_bottles(key @ (dim, x, y, z): DimBlockPos) {
     let Some(reg) = breg() else { return };
-    let bottles = live_brewing_stands()
+    let bottles = unified_block_entities()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get(&key)
+        .brewing_stand(key)
         .map(|entry| std::array::from_fn::<_, 3, _>(|i| entry.menu.slots[i].1 != 0));
     let Some(bottles) = bottles else { return };
     let state = block_at_dim(dim, x, y, z);
@@ -25105,22 +25022,6 @@ fn update_brewing_bottles(key @ (dim, x, y, z): DimBlockPos) {
     }
 }
 
-fn remove_live_brewing_stand(key @ (dim, x, y, z): DimBlockPos) {
-    brewing_sleep()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&key);
-    if let Some(entry) = live_brewing_stands().lock().unwrap_or_else(|e| e.into_inner()).remove(&key) {
-        for stack in entry.menu.slots {
-            drop_live_stack_dim(
-                dim,
-                (f64::from(x) + 0.5, f64::from(y) + 0.5, f64::from(z) + 0.5),
-                stack,
-            );
-        }
-    }
-}
-
 fn eject_brewing_glass_bottle((dim, x, y, z): DimBlockPos) {
     let Some(item) = name_to_item("glass_bottle") else { return };
     drop_live_stack_dim(
@@ -25134,9 +25035,14 @@ fn live_brewing_tick() {
     with_save_guard(|| {
         let mut updates = BREWING_UPDATES_SCRATCH.with(scratch_map_take);
         {
-            let mut stands = live_brewing_stands().lock().unwrap_or_else(|e| e.into_inner());
+            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
             let mut sleep = brewing_sleep().lock().unwrap_or_else(|e| e.into_inner());
-            for (&key, entry) in stands.iter_mut() {
+            let mut stand_count = 0usize;
+            for (&key, entity) in store.iter_mut() {
+                let BlockEntity::BrewingStand(entry) = entity else {
+                    continue;
+                };
+                stand_count += 1;
                 // Idle-sleep probe (the BOT-HOPPER cross-apply): an inert stand
                 // is a pure function of its slots, persisted timers and the
                 // content revision, so an unchanged fingerprint skips the
@@ -25197,11 +25103,8 @@ fn live_brewing_tick() {
                     );
                 }
             }
-            // Entries for positions whose stand was removed outside
-            // `remove_live_brewing_stand` can only make the map larger than
-            // the store; sweep then.
-            if sleep.len() > stands.len() {
-                sleep.retain(|k, _| stands.contains_key(k));
+            if sleep.len() > stand_count {
+                sleep.retain(|k, _| store.brewing_stand(*k).is_some());
             }
         }
         if updates.is_empty() {
@@ -29726,7 +29629,7 @@ mod xpoll_be_sleep_tests {
     #[cfg(megu_vanilla_data)]
     struct SavedBe {
         furnaces: HashMap<DimBlockPos, Furnace>,
-        stands: HashMap<DimBlockPos, LiveBrewingStand>,
+        stands: Vec<(DimBlockPos, UnifiedBrewingBe)>,
         bsleep: HashMap<DimBlockPos, u128>,
         fvisits: u64,
         bskips: u64,
@@ -29740,13 +29643,22 @@ mod xpoll_be_sleep_tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        let stands = {
+            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let keys: Vec<DimBlockPos> = store
+                .iter()
+                .filter_map(|(&k, e)| matches!(e, BlockEntity::BrewingStand(_)).then_some(k))
+                .collect();
+            keys.into_iter()
+                .filter_map(|k| match store.remove(k) {
+                    Some(BlockEntity::BrewingStand(s)) => Some((k, s)),
+                    _ => None,
+                })
+                .collect()
+        };
         SavedBe {
             furnaces: std::mem::take(&mut *furnaces().lock().unwrap_or_else(|e| e.into_inner())),
-            stands: std::mem::take(
-                &mut *live_brewing_stands()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()),
-            ),
+            stands,
             bsleep: std::mem::take(&mut *brewing_sleep().lock().unwrap_or_else(|e| e.into_inner())),
             fvisits: FURNACE_TICK_VISITS.swap(0, Ordering::Relaxed),
             bskips: BREWING_SLEEP_SKIPS.swap(0, Ordering::Relaxed),
@@ -29762,9 +29674,13 @@ mod xpoll_be_sleep_tests {
         // furnaces left behind are dropped and the surviving entries get a
         // fresh settle pass.
         rebuild_furnace_due_queue();
-        *live_brewing_stands()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = saved.stands;
+        {
+            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            store.retain(|_, e| !matches!(e, BlockEntity::BrewingStand(_)));
+            for (k, s) in saved.stands {
+                store.insert(k, BlockEntity::BrewingStand(s));
+            }
+        }
         *brewing_sleep().lock().unwrap_or_else(|e| e.into_inner()) = saved.bsleep;
         FURNACE_TICK_VISITS.store(saved.fvisits, Ordering::Relaxed);
         BREWING_SLEEP_SKIPS.store(saved.bskips, Ordering::Relaxed);
@@ -30190,17 +30106,17 @@ mod xpoll_be_sleep_tests {
                 fuel: 20,
                 ..Default::default()
             };
-            live_brewing_stands()
+            unified_block_entities()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(key_a, LiveBrewingStand { stand, menu });
+                .insert(key_a, BlockEntity::BrewingStand(UnifiedBrewingBe { stand, menu }));
         }
         // Stand B: no fuel, no powder, nothing brewable.
         let key_b: DimBlockPos = (DimId::Overworld, 10, 140, 8);
-        live_brewing_stands()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(key_b, LiveBrewingStand::default());
+            .insert(key_b, BlockEntity::BrewingStand(UnifiedBrewingBe::default()));
 
         // Tick 1 proves both stands inert and records their fingerprints;
         // the following ticks are fingerprint skips.
@@ -30214,16 +30130,16 @@ mod xpoll_be_sleep_tests {
         // Insert nether wart into A: the slot fingerprint changes, so the
         // very next tick wakes the stand and the brew starts like vanilla.
         {
-            let mut stands = live_brewing_stands().lock().unwrap_or_else(|e| e.into_inner());
-            stands.get_mut(&key_a).unwrap().menu.slots[3] =
+            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            store.brewing_stand_mut(key_a).unwrap().menu.slots[3] =
                 (name_to_item("nether_wart").unwrap(), 1, Vec::new());
         }
         let (steps_w, skips_w) = brewing_counters();
         live_brewing_tick();
         let (steps_a, skips_a) = brewing_counters();
         {
-            let stands = live_brewing_stands().lock().unwrap_or_else(|e| e.into_inner());
-            let a = &stands.get(&key_a).unwrap().stand;
+            let store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let a = &store.brewing_stand(key_a).unwrap().stand;
             assert_eq!(a.brew_time, 400, "the wake tick starts the brew");
             assert_eq!(a.fuel, 19, "one fuel point spent on the same tick");
             assert_eq!(a.active_ingredient, Some(BrewingIngredient::NetherWart));
@@ -30235,16 +30151,16 @@ mod xpoll_be_sleep_tests {
         // same-tick wake burns one powder into 20 fuel.
         live_brewing_tick();
         {
-            let mut stands = live_brewing_stands().lock().unwrap_or_else(|e| e.into_inner());
-            stands.get_mut(&key_b).unwrap().menu.slots[4] =
+            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            store.brewing_stand_mut(key_b).unwrap().menu.slots[4] =
                 (name_to_item("blaze_powder").unwrap(), 1, Vec::new());
         }
         let (_, skips_b) = brewing_counters();
         live_brewing_tick();
         let (steps_b, skips_c) = brewing_counters();
         {
-            let stands = live_brewing_stands().lock().unwrap_or_else(|e| e.into_inner());
-            let b = stands.get(&key_b).unwrap();
+            let store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let b = store.brewing_stand(key_b).unwrap();
             assert_eq!(b.stand.fuel, 20, "powder burns to fuel on the wake tick");
             assert_eq!(b.menu.slots[4].1, 0, "one powder consumed");
         }

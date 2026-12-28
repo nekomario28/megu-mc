@@ -1779,7 +1779,11 @@ fn execute_items_condition(
                 reg.name_of(block_at_dim(source.dimension, x, y, z)) == "minecraft:brewing_stand"
             }) {
                 checked_special = true;
-                if let Some(entry) = live_brewing_stands().lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+                if let Some(entry) = unified_block_entities()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .brewing_stand(key)
+                {
                     for (idx, stack) in entry.menu.slots.iter().enumerate() {
                         if (want_all || want_idx == Some(idx as i16))
                             && execute_item_matches_predicate(stack, &item_target, &tests)
@@ -2748,10 +2752,10 @@ fn execute_block_data_live(dim: DimId, (x, y, z): BlockPos) -> Option<ExecTag> {
         );
         return Some(ExecTag::Compound(fields));
     }
-    if let Some(stand) = live_brewing_stands()
+    if let Some(stand) = unified_block_entities()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get(&key)
+        .brewing_stand(key)
     {
         let slots: HashMap<i16, Stack> = stand
             .menu
@@ -2933,10 +2937,9 @@ fn execute_sign_block_data(dim: DimId, (x, y, z): BlockPos, state: u32) -> ExecT
     let id = breg()
         .and_then(|reg| block_entity_type_of(reg.name_of(state)))
         .unwrap_or("minecraft:sign");
-    let store = signs().lock().unwrap_or_else(|e| e.into_inner());
+    let (front_lines, back_lines) = sign_lines_at(dim, x, y, z);
     let meta = sign_meta_at(dim, x, y, z);
-    let side = |front: u8, side_meta: &SignSideMeta| {
-        let lines = store.get(&(dim, x, y, z, front)).cloned().unwrap_or_default();
+    let side = |lines: &[String; 4], side_meta: &SignSideMeta| {
         execute_nbt_compound([
             ("color", ExecTag::String(NbtString::text(&side_meta.color))),
             (
@@ -2957,8 +2960,8 @@ fn execute_sign_block_data(dim: DimId, (x, y, z): BlockPos, state: u32) -> ExecT
     };
     execute_nbt_compound([
         ("id", ExecTag::String(NbtString::text(id))),
-        ("front_text", side(1, &meta.front)),
-        ("back_text", side(0, &meta.back)),
+        ("front_text", side(&front_lines, &meta.front)),
+        ("back_text", side(&back_lines, &meta.back)),
         ("is_waxed", ExecTag::Byte(i8::from(meta.is_waxed))),
     ])
 }
@@ -4956,10 +4959,12 @@ mod execute_dimension_tests {
         // projection reads it the way the chunk packet writes it.
         let mut lines: SignLines = Default::default();
         lines[0] = "Hello".to_owned();
-        signs()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert((DimId::Nether, 56, 80, 40, 1), lines);
+            .with_sign_mut((DimId::Nether, 56, 80, 40), false, |sign| {
+                sign.front_lines = lines;
+            });
         assert_eq!(
             execute_console(
                 "/execute in minecraft:the_nether if data block 56 80 40 front_text.messages[0]"

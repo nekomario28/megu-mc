@@ -240,7 +240,6 @@ type Registry<K, V> = OnceLock<Mutex<HashMap<K, V>>>;
 /// What those accessors hand out.
 type LockedMap<K, V> = Mutex<HashMap<K, V>>;
 /// One stored sign in a named dimension: its four lines, front or back.
-type SignKey = (DimId, i32, i32, i32, u8);
 type SignLines = [String; 4];
 /// A block entity on its way out inside a chunk packet: position, type, NBT.
 type ChunkBlockEntity = (BlockPos, i64, Vec<u8>);
@@ -14945,11 +14944,13 @@ fn materialize_generation_payloads_for_dim(
                 ));
             }
             crate::generation_payload::GenerationPayload::Sign(lines) => {
-                // Key `front = 1`: the template's text is the front side.
-                signs()
+                let hanging = is_hanging_sign_block_state(block_at_dim(dim, pos.0, pos.1, pos.2));
+                unified_block_entities()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .insert((dim, pos.0, pos.1, pos.2, 1), lines);
+                    .with_sign_mut((dim, pos.0, pos.1, pos.2), hanging, |sign| {
+                        sign.front_lines = lines;
+                    });
             }
             crate::generation_payload::GenerationPayload::Brushable { loot_table, loot_seed } => {
                 materialize_generated_brushable(dim, pos, &loot_table, loot_seed);
@@ -20736,14 +20737,10 @@ fn retire_block_entity_dim(dim: DimId, x: i32, y: i32, z: i32, old: u32, new: u3
     // per-position metadata cannot survive the block that owned it (a new
     // chest at a broken chest's spot must NOT resurrect the old contents —
     // that is an item-dupe).
-    // O(1) direct removal: the key's side byte is the sign face, so a
-    // block break kills exactly the front and back entries — never a
-    // linear scan over every stored sign (MEGA-W2 §3.1).
-    {
-        let mut store = signs().lock().unwrap_or_else(|e| e.into_inner());
-        store.remove(&(dim, x, y, z, 0));
-        store.remove(&(dim, x, y, z, 1));
-    }
+    unified_block_entities()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove_sign(dbp);
     // Retire per-block-position auxiliary state tables on block identity change
     // so broken/overwritten/pushed blocks never leave ghost state behind.
     live_trial_vaults()
@@ -22792,9 +22789,6 @@ fn live_block_changed(dim: DimId, pos @ RsPos(x, y, z): RsPos, old: u32, new: u3
             if let Some(id) = reg.block_id_of(old) {
                 state.pending.remove(&(pos, id as u32));
             }
-        }
-        if reg.name_of(old) == "minecraft:brewing_stand" {
-            remove_live_brewing_stand((dim, x, y, z));
         }
     }
     if !redstone_component(reg, old)
@@ -31526,31 +31520,24 @@ fn build_map_chunk_lane(
     // would otherwise render blank until edited after each chunk load
     let mut be: Vec<ChunkBlockEntity> = signs_in_chunk(dim, cx, cz)
         .into_iter()
-        .map(|((_, x, y, z, front), lines)| {
-            let empty: [String; 4] = Default::default();
-            let (fl, bl) = if front != 0 {
-                (&lines, &empty)
-            } else {
-                (&empty, &lines)
-            };
+        .map(|((_, x, y, z), sign)| {
             let mut n = Vec::new();
             n.push(10);
-            let meta = sign_meta_at(dim, x, y, z);
             sign_side_nbt_meta(
                 &mut n,
                 "front_text",
-                fl,
-                &meta.front.color,
-                meta.front.has_glowing_text,
+                &sign.front_lines,
+                &sign.meta.front.color,
+                sign.meta.front.has_glowing_text,
             );
             sign_side_nbt_meta(
                 &mut n,
                 "back_text",
-                bl,
-                &meta.back.color,
-                meta.back.has_glowing_text,
+                &sign.back_lines,
+                &sign.meta.back.color,
+                sign.meta.back.has_glowing_text,
             );
-            nbt_named_byte(&mut n, "is_waxed", u8::from(meta.is_waxed));
+            nbt_named_byte(&mut n, "is_waxed", u8::from(sign.meta.is_waxed));
             n.push(0);
             // `sign`=7 / `hanging_sign`=8 from the same pinned table; 7 is the
             // vanilla id the oracle anchors, kept only for a pack without it.
@@ -44076,7 +44063,7 @@ mod dim_block_entity_invalidation_tests {
     struct Restore {
         store: LiveBlockEntityStore,
         cells: Vec<(DimBlockPos, u32)>,
-        signs: Vec<SignKey>,
+        signs: Vec<DimBlockPos>,
     }
 
     impl Restore {
@@ -44099,9 +44086,9 @@ mod dim_block_entity_invalidation_tests {
                 set_block_dim(dim, x, y, z, state);
             }
             if !self.signs.is_empty() {
-                let mut store = signs().lock().unwrap_or_else(|e| e.into_inner());
-                for key in &self.signs {
-                    store.remove(key);
+                let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+                for &key in &self.signs {
+                    store.remove_sign(key);
                 }
             }
             *live_block_entities()
@@ -44145,19 +44132,19 @@ mod dim_block_entity_invalidation_tests {
         assert_eq!(tag.get("patterns"), Some(&patterns));
 
         // Sign text follows the same identity rule on this write path.
-        for side in [0u8, 1] {
-            let sign_key = (dim, x, y, z, side);
-            restore.signs.push(sign_key);
-            signs().lock().unwrap_or_else(|e| e.into_inner()).insert(
-                sign_key,
-                [
+        restore.signs.push(key);
+        unified_block_entities()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .with_sign_mut(key, false, |sign| {
+                sign.front_lines = [
                     "text".to_owned(),
                     String::new(),
                     String::new(),
                     String::new(),
-                ],
-            );
-        }
+                ];
+                sign.back_lines = sign.front_lines.clone();
+            });
 
         // Breaking the block retires the entity and the sign text at once —
         // no discovery scan required.
@@ -44167,10 +44154,11 @@ mod dim_block_entity_invalidation_tests {
             .unwrap_or_else(|e| e.into_inner())
             .entries
             .contains_key(&key));
-        let sign_store = signs().lock().unwrap_or_else(|e| e.into_inner());
-        assert!(!sign_store.contains_key(&(dim, x, y, z, 0)));
-        assert!(!sign_store.contains_key(&(dim, x, y, z, 1)));
-        drop(sign_store);
+        assert!(unified_block_entities()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sign(key)
+            .is_none());
 
         // Re-placing the same block must not resurrect the stale payload.
         set_block_dim(dim, x, y, z, banner);

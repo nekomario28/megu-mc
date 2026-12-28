@@ -408,6 +408,12 @@ pub(crate) struct UnifiedSignBe {
 }
 
 impl UnifiedSignBe {
+    pub(crate) fn is_empty_default(&self) -> bool {
+        self.front_lines.iter().all(String::is_empty)
+            && self.back_lines.iter().all(String::is_empty)
+            && sign_meta_is_default(&self.meta)
+    }
+
     fn decode_payload(tag: &Tag, hanging: bool) -> Option<Self> {
         let mut sign = Self {
             hanging,
@@ -480,7 +486,7 @@ fn sign_side_tag(lines: &SignLines, color: &str, has_glowing_text: bool) -> Tag 
 /// `BrewingStand` state (`BrewTime`/`Fuel`/active ingredient).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct UnifiedBrewingBe {
-    pub(crate) slots: [Stack; 5],
+    pub(crate) menu: BrewingMenu,
     pub(crate) stand: BrewingStand,
 }
 
@@ -512,6 +518,45 @@ impl UnifiedBrewingBe {
         }
     }
 
+    pub(crate) fn tick(&mut self) -> (bool, bool, bool) {
+        let [first, second, third, ingredient, powder] = &mut self.menu.slots;
+        self.stand.bottles = [first, second, third].map(|stack| live_potion_stack(stack));
+        self.stand.ingredient = item_to_name(ingredient.0)
+            .and_then(BrewingIngredient::from_item)
+            .map(|item| (item, ingredient.1));
+        self.stand.blaze_powder = powder.1;
+        let before = (self.stand.brew_time, self.stand.fuel, powder.1);
+        let tick = self.stand.tick();
+        consume_menu_stack(powder, powder.1 - self.stand.blaze_powder);
+        let mut slots_changed = before.2 != powder.1;
+        let mut eject = false;
+        if let BrewingTick::Completed {
+            ejected_glass_bottle,
+        } = tick
+        {
+            for (stack, potion) in self.menu.slots[..3].iter_mut().zip(self.stand.bottles) {
+                if let Some(potion) = potion.filter(|p| Some(*p) != live_potion_stack(stack)) {
+                    update_live_potion(stack, potion);
+                }
+            }
+            let ingredient = &mut self.menu.slots[3];
+            consume_menu_stack(ingredient, 1);
+            if self
+                .stand
+                .ingredient
+                .is_some_and(|(item, _)| item == BrewingIngredient::GlassBottle)
+            {
+                if let Some(glass) = name_to_item("glass_bottle") {
+                    *ingredient = (glass, 1, Vec::new());
+                }
+            }
+            slots_changed = true;
+            eject = ejected_glass_bottle;
+        }
+        let properties_changed = (before.0, before.1) != (self.stand.brew_time, self.stand.fuel);
+        (slots_changed, properties_changed, eject)
+    }
+
     fn decode_payload(tag: &Tag) -> Option<Self> {
         let slots = match tag.get("Items") {
             None => HashMap::new(),
@@ -528,14 +573,14 @@ impl UnifiedBrewingBe {
         let fuel = u8::try_from(be_num(tag, "Fuel", 0)?).ok()?;
         let stand = Self::stand_from_slots(&merged, brew_time, fuel);
         Some(Self {
-            slots: merged,
+            menu: BrewingMenu { slots: merged },
             stand,
         })
     }
 
     fn encode_payload(&self) -> Tag {
         let mut slots = HashMap::new();
-        for (index, stack) in self.slots.iter().enumerate() {
+        for (index, stack) in self.menu.slots.iter().enumerate() {
             if stack.1 > 0 {
                 slots.insert(index as i16, stack.clone());
             }
@@ -563,7 +608,7 @@ impl UnifiedBrewingBe {
                 .unwrap_or((0, 0, Vec::new()));
         }
         Self {
-            slots,
+            menu: BrewingMenu { slots },
             stand: stand.clone(),
         }
     }
@@ -832,6 +877,7 @@ impl BlockEntity {
                     .collect()
             }
             Self::BrewingStand(stand) => stand
+                .menu
                 .slots
                 .iter()
                 .filter(|stack| stack.1 > 0)
@@ -1477,6 +1523,93 @@ impl BlockEntityStore {
         }
     }
 
+    pub(crate) fn sign(&self, pos: DimBlockPos) -> Option<&UnifiedSignBe> {
+        match self.entries.get(&pos) {
+            Some(BlockEntity::Sign(sign)) => Some(sign),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn with_sign_mut(
+        &mut self,
+        pos: DimBlockPos,
+        hanging: bool,
+        f: impl FnOnce(&mut UnifiedSignBe),
+    ) {
+        if !matches!(self.entries.get(&pos), Some(BlockEntity::Sign(_))) {
+            self.insert(
+                pos,
+                BlockEntity::Sign(UnifiedSignBe {
+                    hanging,
+                    ..UnifiedSignBe::default()
+                }),
+            );
+        }
+        let drop_empty = if let Some(BlockEntity::Sign(sign)) = self.entries.get_mut(&pos) {
+            f(sign);
+            sign.is_empty_default()
+        } else {
+            false
+        };
+        if drop_empty {
+            self.remove(pos);
+        }
+    }
+
+    pub(crate) fn remove_sign(&mut self, pos: DimBlockPos) -> Option<UnifiedSignBe> {
+        if !matches!(self.entries.get(&pos), Some(BlockEntity::Sign(_))) {
+            return None;
+        }
+        match self.remove(pos) {
+            Some(BlockEntity::Sign(sign)) => Some(sign),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn signs_in_chunk(&self, dim: DimId, cx: i32, cz: i32) -> Vec<(DimBlockPos, UnifiedSignBe)> {
+        self.iter_in_chunk(dim, cx, cz)
+            .filter_map(|(pos, entity)| match entity {
+                BlockEntity::Sign(sign) => Some((pos, sign.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn sign_count(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|entity| matches!(entity, BlockEntity::Sign(_)))
+            .count()
+    }
+
+    pub(crate) fn brewing_stand(&self, pos: DimBlockPos) -> Option<&UnifiedBrewingBe> {
+        match self.entries.get(&pos) {
+            Some(BlockEntity::BrewingStand(stand)) => Some(stand),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn brewing_stand_mut(&mut self, pos: DimBlockPos) -> Option<&mut UnifiedBrewingBe> {
+        match self.entries.get_mut(&pos) {
+            Some(BlockEntity::BrewingStand(stand)) => Some(stand),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn with_brewing_stand_mut<R>(
+        &mut self,
+        pos: DimBlockPos,
+        f: impl FnOnce(&mut UnifiedBrewingBe) -> R,
+    ) -> Option<R> {
+        if !matches!(self.entries.get(&pos), Some(BlockEntity::BrewingStand(_))) {
+            self.insert(pos, BlockEntity::BrewingStand(UnifiedBrewingBe::default()));
+        }
+        match self.entries.get_mut(&pos) {
+            Some(BlockEntity::BrewingStand(stand)) => Some(f(stand)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn retire_at(&mut self, pos: DimBlockPos) -> Option<RetiredBlockEntity> {
         let entity = self.remove(pos)?;
         let spill_items = entity.break_spill_items();
@@ -1747,7 +1880,7 @@ mod block_entity_store_tests {
             }),
             BlockEntity::BrewingStand(UnifiedBrewingBe {
                 stand: UnifiedBrewingBe::stand_from_slots(&brewing_slots, 250, 7),
-                slots: brewing_slots,
+                menu: BrewingMenu { slots: brewing_slots },
             }),
             BlockEntity::Crafter(CrafterBlockEntity {
                 slots: [
@@ -1974,7 +2107,7 @@ mod block_entity_store_tests {
             brew_pos,
             BlockEntity::BrewingStand(UnifiedBrewingBe {
                 stand: UnifiedBrewingBe::stand_from_slots(&brewing_slots, 0, 5),
-                slots: brewing_slots,
+                menu: BrewingMenu { slots: brewing_slots },
             }),
         );
         let campfire_pos = (DimId::Overworld, 14, 64, 10);
@@ -2118,9 +2251,9 @@ mod block_entity_store_tests {
         };
         assert_eq!(payload.stand.brew_time, 120);
         assert_eq!(payload.stand.fuel, 6);
-        assert_eq!(payload.slots[0].1, 1);
-        assert_eq!(payload.slots[3].1, 4);
-        assert_eq!(payload.slots[4].1, 3);
+        assert_eq!(payload.menu.slots[0].1, 1);
+        assert_eq!(payload.menu.slots[3].1, 4);
+        assert_eq!(payload.menu.slots[4].1, 3);
         let back = VanillaBlockEntity::try_from(&unified).expect("brewing stand is shared");
         match back {
             VanillaBlockEntity::BrewingStand(decoded) => {

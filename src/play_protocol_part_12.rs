@@ -1653,20 +1653,12 @@ fn pearl_landed_endermite(dim: DimId, x: f64, y: f64, z: f64, roll: u64) -> bool
     .is_some()
 }
 
-static SIGNS: Registry<SignKey, SignLines> = OnceLock::new();
-fn signs() -> &'static LockedMap<SignKey, SignLines> {
-    SIGNS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-/// The signs one dimension's chunk packet carries. One filter owns the dimension check so a chunk
-/// sent to the Nether cannot answer with an Overworld sign at the same coordinates (and vice versa).
-fn signs_in_chunk(dim: DimId, cx: i32, cz: i32) -> Vec<(SignKey, SignLines)> {
-    signs()
+/// The signs one dimension's chunk packet carries (O(chunk) via `BlockEntityStore::chunk_index`).
+fn signs_in_chunk(dim: DimId, cx: i32, cz: i32) -> Vec<(DimBlockPos, UnifiedSignBe)> {
+    unified_block_entities()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .filter(|(&(sdim, x, _, z, _), _)| sdim == dim && x >> 4 == cx && z >> 4 == cz)
-        .map(|(k, v)| (*k, v.clone()))
-        .collect()
+        .signs_in_chunk(dim, cx, cz)
 }
 /// One sign side's dye state, mirroring `SignText`'s `color` and
 /// `hasGlowingText`. Vanilla defaults are `black` and `false`.
@@ -1683,18 +1675,13 @@ impl Default for SignSideMeta {
         }
     }
 }
-/// `SignBlockEntity` display state Save v2 does not persist: both sides' dye
-/// state plus the block-level wax flag. Keyed by block position only — the
-/// wax flag belongs to the sign block, not to either side.
+/// `SignBlockEntity` display state: both sides' dye state plus the block-level
+/// wax flag. Owned inside `BlockEntity::Sign(UnifiedSignBe)`.
 #[derive(Clone, Default)]
 struct SignBlockMeta {
     front: SignSideMeta,
     back: SignSideMeta,
     is_waxed: bool,
-}
-static SIGN_META: Registry<(DimId, i32, i32, i32), SignBlockMeta> = OnceLock::new();
-fn sign_meta() -> &'static LockedMap<(DimId, i32, i32, i32), SignBlockMeta> {
-    SIGN_META.get_or_init(|| Mutex::new(HashMap::new()))
 }
 /// The sign's display metadata, or vanilla defaults when none was applied.
 /// A position whose block stopped being a sign drops its entry on read, so a
@@ -1702,38 +1689,41 @@ fn sign_meta() -> &'static LockedMap<(DimId, i32, i32, i32), SignBlockMeta> {
 fn sign_meta_at(dim: DimId, x: i32, y: i32, z: i32) -> SignBlockMeta {
     let key = (dim, x, y, z);
     if !is_sign_block_state(block_at_dim(dim, x, y, z)) {
-        sign_meta()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&key);
+            .remove_sign(key);
         return SignBlockMeta::default();
     }
-    sign_meta()
+    unified_block_entities()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get(&key)
-        .cloned()
+        .sign(key)
+        .map(|sign| sign.meta.clone())
         .unwrap_or_default()
 }
 fn sign_meta_update(dim: DimId, x: i32, y: i32, z: i32, f: impl FnOnce(&mut SignBlockMeta)) {
-    f(sign_meta()
+    let hanging = is_hanging_sign_block_state(block_at_dim(dim, x, y, z));
+    unified_block_entities()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .entry((dim, x, y, z))
-        .or_default());
+        .with_sign_mut((dim, x, y, z), hanging, |sign| f(&mut sign.meta));
 }
 /// Both sides' stored text lines for one sign position; a missing side is the
 /// all-empty `SignLines` vanilla shows for an untouched side.
 fn sign_lines_at(dim: DimId, x: i32, y: i32, z: i32) -> ([String; 4], [String; 4]) {
-    let g = signs().lock().unwrap_or_else(|e| e.into_inner());
-    (
-        g.get(&(dim, x, y, z, 1))
-            .cloned()
-            .unwrap_or_else(Default::default),
-        g.get(&(dim, x, y, z, 0))
-            .cloned()
-            .unwrap_or_else(Default::default),
-    )
+    unified_block_entities()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .sign((dim, x, y, z))
+        .map(|sign| (sign.front_lines.clone(), sign.back_lines.clone()))
+        .unwrap_or_default()
+}
+fn is_hanging_sign_block_state(state: u32) -> bool {
+    crate::block_registry::breg().is_some_and(|reg| {
+        let name = reg.name_of(state);
+        name.ends_with("_hanging_sign") || name.ends_with("_wall_hanging_sign")
+    })
 }
 fn is_sign_block_state(state: u32) -> bool {
     crate::block_registry::breg().is_some_and(|reg| {
@@ -1821,29 +1811,27 @@ fn restore_sign_block_entity(dim: DimId, x: i32, y: i32, z: i32, state: u32, tag
     if !type_matches {
         return false;
     }
-    for (name, side) in [("front_text", 1u8), ("back_text", 0u8)] {
-        let Some((lines, meta)) = sign_side_from_nbt(tag, name) else {
-            continue;
-        };
-        // An all-empty side reads the same as a missing one, so it drops the
-        // record instead of persisting four empty strings; a payload that
-        // clears a side clears it the same way.
-        let key = (dim, x, y, z, side);
-        let mut store = signs().lock().unwrap_or_else(|e| e.into_inner());
-        if lines.iter().all(|line| line.is_empty()) {
-            store.remove(&key);
-        } else {
-            store.insert(key, lines);
-        }
-        drop(store);
-        sign_meta_update(dim, x, y, z, |block| match side {
-            1 => block.front = meta,
-            _ => block.back = meta,
+    let hanging = payload_id.ends_with(":hanging_sign") || is_hanging_sign_block_state(state);
+    let front = sign_side_from_nbt(tag, "front_text");
+    let back = sign_side_from_nbt(tag, "back_text");
+    let waxed = block_entity_number(tag, "is_waxed").map(|w| w != 0);
+    unified_block_entities()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .with_sign_mut((dim, x, y, z), hanging, |sign| {
+            sign.hanging = hanging;
+            if let Some((lines, meta)) = front {
+                sign.front_lines = lines;
+                sign.meta.front = meta;
+            }
+            if let Some((lines, meta)) = back {
+                sign.back_lines = lines;
+                sign.meta.back = meta;
+            }
+            if let Some(is_waxed) = waxed {
+                sign.meta.is_waxed = is_waxed;
+            }
         });
-    }
-    if let Some(waxed) = block_entity_number(tag, "is_waxed") {
-        sign_meta_update(dim, x, y, z, |block| block.is_waxed = waxed != 0);
-    }
     true
 }
 

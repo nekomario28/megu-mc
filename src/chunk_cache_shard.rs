@@ -265,16 +265,26 @@ fn map_chunk_sig(dim: DimId, cx: i32, cz: i32, gen: &GenSources) -> u64 {
     const PRIME: u64 = megu_core::hash::FNV1A64_PRIME;
     let mut sign_acc = 0u64;
     let mut sign_count = 0u64;
-    for (k, lines) in signs_in_chunk(dim, cx, cz) {
+    for ((_, x, y, z), sign) in signs_in_chunk(dim, cx, cz) {
         let mut h = OFFSET;
-        for v in [k.1, k.2, k.3] {
+        for v in [x, y, z] {
             h = (h ^ v as u64).wrapping_mul(PRIME);
         }
-        h = (h ^ k.4 as u64).wrapping_mul(PRIME);
-        for line in lines.iter() {
-            h = (h ^ 0xff).wrapping_mul(PRIME);
-            for b in line.bytes() {
+        h = (h ^ u64::from(sign.hanging)).wrapping_mul(PRIME);
+        h = (h ^ u64::from(sign.meta.is_waxed)).wrapping_mul(PRIME);
+        for (lines, side_meta) in [
+            (&sign.front_lines, &sign.meta.front),
+            (&sign.back_lines, &sign.meta.back),
+        ] {
+            h = (h ^ u64::from(side_meta.has_glowing_text)).wrapping_mul(PRIME);
+            for b in side_meta.color.bytes() {
                 h = (h ^ b as u64).wrapping_mul(PRIME);
+            }
+            for line in lines.iter() {
+                h = (h ^ 0xff).wrapping_mul(PRIME);
+                for b in line.bytes() {
+                    h = (h ^ b as u64).wrapping_mul(PRIME);
+                }
             }
         }
         sign_acc = sign_acc.wrapping_add(h);

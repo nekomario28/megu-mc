@@ -3143,7 +3143,7 @@ fn brewing_window_properties(stand: &BrewingStand) -> [WindowPropertyUpdate; 2] 
     ]
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct BrewingMenu {
     slots: [Stack; 5],
 }

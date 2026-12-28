@@ -55,8 +55,6 @@ struct EvictedChunkArchive {
     edits: HashMap<u32, u32>,
     chests: Vec<(DimBlockPos, HashMap<i16, Stack>)>,
     furnaces: Vec<(DimBlockPos, Furnace)>,
-    brewing: Vec<(DimBlockPos, LiveBrewingStand)>,
-    signs: Vec<(SignKey, SignLines)>,
     live_entities: Vec<(DimBlockPos, (i32, LiveBlockEntity))>,
     unified_entities: Vec<(DimBlockPos, BlockEntity)>,
     anvil_records: Vec<(DimBlockPos, AnvilNbt)>,
@@ -73,8 +71,6 @@ impl EvictedChunkArchive {
         !(self.edits.is_empty()
             && self.chests.is_empty()
             && self.furnaces.is_empty()
-            && self.brewing.is_empty()
-            && self.signs.is_empty()
             && self.live_entities.is_empty()
             && self.unified_entities.is_empty()
             && self.anvil_records.is_empty()
@@ -90,8 +86,6 @@ impl EvictedChunkArchive {
     fn block_entity_records(&self) -> usize {
         self.chests.len()
             + self.furnaces.len()
-            + self.brewing.len()
-            + self.signs.len()
             + self.live_entities.len()
             + self.unified_entities.len()
             + self.anvil_records.len()
@@ -207,16 +201,6 @@ fn live_chunk_has_records(dim: DimId, cx: i32, cz: i32) -> bool {
             .unwrap_or_else(|e| e.into_inner())
             .keys()
             .any(block_in_chunk)
-        || live_brewing_stands()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .keys()
-            .any(block_in_chunk)
-        || signs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .keys()
-            .any(|&(d, x, _, z, _)| d == dim && in_chunk(x, z))
         || live_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -264,13 +248,6 @@ fn live_resident_chunks() -> HashSet<DimChunkKey> {
             .map(block_chunk),
     );
     out.extend(
-        live_brewing_stands()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .keys()
-            .map(block_chunk),
-    );
-    out.extend(
         anvil_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -304,13 +281,6 @@ fn live_resident_chunks() -> HashSet<DimChunkKey> {
             .unwrap_or_else(|e| e.into_inner())
             .keys()
             .map(block_chunk),
-    );
-    out.extend(
-        signs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .keys()
-            .map(|&(d, x, _, z, _)| (d, x >> 4, z >> 4)),
     );
     for mob in mobs()
         .lock()
@@ -377,34 +347,6 @@ fn park_evicted_chunk(dim: DimId, cx: i32, cz: i32) -> EvictedChunkArchive {
             if let Some(furnace) = store.remove(&key) {
                 remove_furnace_at(key.0, key.1, key.2, key.3);
                 archive.furnaces.push((key, furnace));
-            }
-        }
-    }
-    {
-        let mut store = live_brewing_stands()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let keys: Vec<DimBlockPos> = store
-            .keys()
-            .copied()
-            .filter(|&(d, x, _, z)| d == dim && in_chunk(x, z))
-            .collect();
-        for key in keys {
-            if let Some(stand) = store.remove(&key) {
-                archive.brewing.push((key, stand));
-            }
-        }
-    }
-    {
-        let mut store = signs().lock().unwrap_or_else(|e| e.into_inner());
-        let keys: Vec<SignKey> = store
-            .keys()
-            .copied()
-            .filter(|&(d, x, _, z, _)| d == dim && in_chunk(x, z))
-            .collect();
-        for key in keys {
-            if let Some(lines) = store.remove(&key) {
-                archive.signs.push((key, lines));
             }
         }
     }
@@ -754,18 +696,6 @@ fn rehydrate_evicted_chunk(dim: DimId, cx: i32, cz: i32) -> bool {
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(pos, furnace);
             wake_furnace_at(pos.0, pos.1, pos.2, pos.3);
-        }
-        for (pos, stand) in archive.brewing {
-            live_brewing_stands()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(pos, stand);
-        }
-        for (key, lines) in archive.signs {
-            signs()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(key, lines);
         }
         {
             let mut store = live_block_entities()

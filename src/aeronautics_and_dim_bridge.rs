@@ -2586,30 +2586,21 @@ fn adb_capture_block_entity(dim: DimId, pos: [i32; 3]) -> Option<Vec<u8>> {
         body.extend_from_slice(&furnace.xp.to_be_bytes());
         records.push((ADB_BE_FURNACE, body));
     }
-    let front = signs()
+    if let Some(sign) = unified_block_entities()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get(&(dim, pos[0], pos[1], pos[2], 0))
-        .cloned();
-    let back = signs()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&(dim, pos[0], pos[1], pos[2], 1))
-        .cloned();
-    let meta = sign_meta()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&key)
+        .sign(key)
         .cloned()
-        .unwrap_or_default();
-    if front.is_some() || back.is_some() || !sign_meta_is_default(&meta) {
-        let mut body = Vec::new();
-        adb_be_w_lines(&mut body, &front.clone().unwrap_or_default());
-        adb_be_w_lines(&mut body, &back.clone().unwrap_or_default());
-        adb_be_w_side(&mut body, &meta.front);
-        adb_be_w_side(&mut body, &meta.back);
-        body.push(u8::from(meta.is_waxed));
-        records.push((ADB_BE_SIGN, body));
+    {
+        if !sign.is_empty_default() {
+            let mut body = Vec::new();
+            adb_be_w_lines(&mut body, &sign.front_lines);
+            adb_be_w_lines(&mut body, &sign.back_lines);
+            adb_be_w_side(&mut body, &sign.meta.front);
+            adb_be_w_side(&mut body, &sign.meta.back);
+            body.push(u8::from(sign.meta.is_waxed));
+            records.push((ADB_BE_SIGN, body));
+        }
     }
     if records.is_empty() {
         return None;
@@ -2762,25 +2753,16 @@ fn adb_restore_block_entity(dim: DimId, pos: [i32; 3], payload: &[u8]) -> bool {
                 wake_furnace_at(dim, pos[0], pos[1], pos[2]);
             }
             AdbCapturedBlockEntity::Sign { front, back, meta } => {
-                signs()
+                let hanging = is_hanging_sign_block_state(block_at_dim(dim, pos[0], pos[1], pos[2]));
+                unified_block_entities()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .insert((dim, pos[0], pos[1], pos[2], 0), front);
-                signs()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert((dim, pos[0], pos[1], pos[2], 1), back);
-                if sign_meta_is_default(&meta) {
-                    sign_meta()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&key);
-                } else {
-                    sign_meta()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(key, meta);
-                }
+                    .with_sign_mut(key, hanging, |sign| {
+                        sign.hanging = hanging;
+                        sign.front_lines = front;
+                        sign.back_lines = back;
+                        sign.meta = meta;
+                    });
             }
         }
     }
@@ -2804,18 +2786,10 @@ fn adb_remove_block_entity_records(dim: DimId, pos: [i32; 3]) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&key);
-    signs()
+    unified_block_entities()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .remove(&(dim, pos[0], pos[1], pos[2], 0));
-    signs()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&(dim, pos[0], pos[1], pos[2], 1));
-    sign_meta()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&key);
+        .remove(key);
 }
 
 /// Exact vanilla argument spelling for a live runtime state. `BReg::name_of`
@@ -4207,19 +4181,6 @@ mod aeronautics_and_dim_bridge_tests {
             String::new(),
             String::new(),
         ];
-        signs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                (
-                    DimId::Overworld,
-                    sign_pos[0],
-                    sign_pos[1],
-                    sign_pos[2],
-                    0,
-                ),
-                lines.clone(),
-            );
         let meta = SignBlockMeta {
             front: SignSideMeta {
                 color: "blue".to_string(),
@@ -4228,12 +4189,16 @@ mod aeronautics_and_dim_bridge_tests {
             back: SignSideMeta::default(),
             is_waxed: true,
         };
-        sign_meta()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(
+            .with_sign_mut(
                 (DimId::Overworld, sign_pos[0], sign_pos[1], sign_pos[2]),
-                meta.clone(),
+                false,
+                |sign| {
+                    sign.front_lines = lines.clone();
+                    sign.meta = meta.clone();
+                },
             );
         let blocks = [
             (sign_pos, sign_state, "minecraft:oak_sign"),
@@ -4309,19 +4274,14 @@ mod aeronautics_and_dim_bridge_tests {
                 .and_then(|slots| slots.get(&4)),
             Some(&stack)
         );
-        assert_eq!(
-            signs()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&(DimId::Overworld, sign_pos[0], sign_pos[1], sign_pos[2], 0)),
-            Some(&lines)
-        );
-        let restored_meta = sign_meta()
+        let restored_sign = unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&(DimId::Overworld, sign_pos[0], sign_pos[1], sign_pos[2]))
+            .sign((DimId::Overworld, sign_pos[0], sign_pos[1], sign_pos[2]))
             .cloned()
             .unwrap();
+        assert_eq!(restored_sign.front_lines, lines);
+        let restored_meta = restored_sign.meta;
         assert!(restored_meta.is_waxed);
         assert_eq!(restored_meta.front.color, meta.front.color);
         assert!(restored_meta.front.has_glowing_text);

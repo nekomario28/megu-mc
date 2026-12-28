@@ -3357,6 +3357,22 @@ pub(crate) fn comparator_signal_at_be(dim: DimId, pos: BlockPos) -> Option<u8> {
     let store = lock_world_block_entities();
     let be_signal = match store.get((dim, pos.0, pos.1, pos.2)) {
         Some(BlockEntity::BrewingStand(be)) => {
+            if be.menu.slots.iter().any(|s| s.0 != 0 && s.1 > 0) {
+                let slots: Vec<(u32, u32)> = be
+                    .menu
+                    .slots
+                    .iter()
+                    .map(|s| {
+                        let c = u32::from(s.1);
+                        let m = if c == 0 { 1 } else { item_stack_max(s.0, &s.2).max(1) as u32 };
+                        (c, m)
+                    })
+                    .collect();
+                return Some(rs_comparator_signal(&RsAnalogSource::Container {
+                    slots,
+                    num_slots: 5,
+                }));
+            }
             let stand = &be.stand;
             let slots: [Option<BeSlotItem>; 5] = std::array::from_fn(|index| match index {
                 0..=2 => stand.bottles[index].map(|potion| {
@@ -4550,11 +4566,23 @@ fn admit_live_bee_into_hive(dim: DimId, pos: BlockPos, eid: i32, force_enter: bo
 /// Advance every registered ticking entity for one world tick and return the
 /// effects to be committed by the simulation owner after releasing the mutex.
 /// `nearby_players` contains positions from `dim` in stable caller order.
+/// Brewing stands are ticked exclusively by `live_brewing_tick()` (which owns
+/// GUI sync, bottle props, and idle sleep), preventing double-speed brewing.
 pub(crate) fn tick_world_block_entities(
     dim: DimId,
     world_tick: u64,
     nearby_players: &[[f64; 3]],
     rand_seed: u64,
+) -> Vec<WorldBlockEntityEvent> {
+    tick_world_block_entities_inner(dim, world_tick, nearby_players, rand_seed, false)
+}
+
+fn tick_world_block_entities_inner(
+    dim: DimId,
+    world_tick: u64,
+    nearby_players: &[[f64; 3]],
+    rand_seed: u64,
+    tick_brewing: bool,
 ) -> Vec<WorldBlockEntityEvent> {
     let mut store = lock_world_block_entities();
     if store.is_empty() {
@@ -4622,7 +4650,7 @@ pub(crate) fn tick_world_block_entities(
         let Some(entity) = store.get_mut((dim, x, y, z)) else { continue };
         let idle = match &*entity {
             BlockEntity::Campfire(fire) => fire.slots.iter().all(Option::is_none),
-            BlockEntity::BrewingStand(be) => brewing_inert(&be.stand),
+            BlockEntity::BrewingStand(be) => !tick_brewing || brewing_inert(&be.stand),
             BlockEntity::MobSpawner(_) => nearby_players.is_empty(),
             BlockEntity::Jukebox(jukebox) => {
                 jukebox.record_item.is_none() || jukebox.ticks_since_song_started == u64::MAX
@@ -5459,12 +5487,12 @@ mod w_be_integration_tests {
             ..Default::default()
         };
         place(dim, pos, VanillaBlockEntity::BrewingStand(stand));
-        assert!(tick_world_block_entities(dim, 0, &[], 123).is_empty());
+        assert!(tick_world_block_entities_inner(dim, 0, &[], 123, true).is_empty());
         assert!(comparator_signal_at_be(dim, pos).is_some_and(|s| s > 0));
         for tick in 1..400 {
-            assert!(tick_world_block_entities(dim, tick, &[], 123).is_empty());
+            assert!(tick_world_block_entities_inner(dim, tick, &[], 123, true).is_empty());
         }
-        assert_eq!(tick_world_block_entities(dim, 400, &[], 123), [
+        assert_eq!(tick_world_block_entities_inner(dim, 400, &[], 123, true), [
             WorldBlockEntityEvent::Brewed { pos, ejected_glass_bottle: false }
         ]);
         let VanillaBlockEntity::BrewingStand(stand) = remove(dim, pos) else { panic!("stand") };
@@ -5914,7 +5942,7 @@ mod w_be_integration_tests {
         let dispatched = || counts.dispatched.load(Ordering::Relaxed);
         let skipped = || counts.skipped.load(Ordering::Relaxed);
         let (d0, s0) = (dispatched(), skipped());
-        assert!(tick_world_block_entities(dim, 0, &[], 42).is_empty());
+        assert!(tick_world_block_entities_inner(dim, 0, &[], 42, true).is_empty());
         assert_eq!(
             dispatched() - d0,
             2,
@@ -5925,16 +5953,16 @@ mod w_be_integration_tests {
         // Vanilla progression: 399 quiet ticks, then the brew completes on
         // tick 400 exactly like the single-stand fixture.
         for tick in 1..400 {
-            assert!(tick_world_block_entities(dim, tick, &[], 42).is_empty());
+            assert!(tick_world_block_entities_inner(dim, tick, &[], 42, true).is_empty());
         }
-        assert_eq!(tick_world_block_entities(dim, 400, &[], 42), [
+        assert_eq!(tick_world_block_entities_inner(dim, 400, &[], 42, true), [
             WorldBlockEntityEvent::Brewed { pos: brew_pos, ejected_glass_bottle: false }
         ]);
 
         // Once the brew finishes the stand goes inert and sleeps too: the
         // next pass dispatches only the still-playing jukebox.
         let (d1, s1) = (dispatched(), skipped());
-        assert!(tick_world_block_entities(dim, 401, &[], 42).is_empty());
+        assert!(tick_world_block_entities_inner(dim, 401, &[], 42, true).is_empty());
         assert_eq!(dispatched() - d1, 1);
         assert_eq!(skipped() - s1, 501);
 
@@ -7678,11 +7706,16 @@ pub(crate) fn wbe_reconcile_change(
         return;
     }
     let mut removed_beehive = None;
+    let mut removed_brewing_slots: Option<[Stack; 5]> = None;
     {
         let mut store = lock_world_block_entities();
         if touches_wbe {
-            if let Some(BlockEntity::Beehive(hive)) = store.reconcile_world_entity(key, new_default) {
-                removed_beehive = Some(hive);
+            match store.reconcile_world_entity(key, new_default) {
+                Some(BlockEntity::Beehive(hive)) => removed_beehive = Some(hive),
+                Some(BlockEntity::BrewingStand(stand)) => {
+                    removed_brewing_slots = Some(stand.menu.slots);
+                }
+                _ => {}
             }
             if matches!(new_name, "minecraft:beehive" | "minecraft:bee_nest") {
                 if let Some(hl) = reg
@@ -7702,6 +7735,19 @@ pub(crate) fn wbe_reconcile_change(
             store.reconcile_sculk_catalyst(key, new_name == "minecraft:sculk_catalyst");
         }
     }
+    if let Some(slots) = removed_brewing_slots {
+        brewing_sleep()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+        for stack in slots {
+            drop_live_stack_dim(
+                dim,
+                (f64::from(pos.0) + 0.5, f64::from(pos.1) + 0.5, f64::from(pos.2) + 0.5),
+                stack,
+            );
+        }
+    }
     if let Some(hive) = removed_beehive {
         if let Some(old_block) = reg.block_id_of(old) {
             park_destroyed_block_entity(key, old_block, hive.to_nbt());
@@ -7719,6 +7765,7 @@ pub(crate) fn extra_wbe_active_dims() -> Vec<DimId> {
                 catalyst.bloom_ticks > 0 || !catalyst.cursors.is_empty()
             }
             BlockEntity::Bell(bell) => bell.shaking || bell.resonating,
+            BlockEntity::BrewingStand(_) => false,
             other => other.is_world_be_family(),
         };
         if active {

@@ -2401,20 +2401,6 @@ fn anvil_merge_block_entity_extras(key: DimBlockPos, tag: AnvilNbt) -> AnvilNbt 
     }
 }
 
-/// The sign entity's `id` for the block at a position (hanging signs share the
-/// front/back text schema but carry their own id).
-fn anvil_sign_id(dim: DimId, x: i32, y: i32, z: i32) -> &'static str {
-    let hanging = breg().is_some_and(|reg| {
-        reg.name_of(block_at_dim(dim, x, y, z))
-            .ends_with("hanging_sign")
-    });
-    if hanging {
-        "minecraft:hanging_sign"
-    } else {
-        "minecraft:sign"
-    }
-}
-
 /// `SignText`-shaped compound for one side of a sign, matching the shape
 /// `sign_side_nbt` writes for the wire: color, glow flag, and the message list —
 /// each message a JSON string component. `filtered_messages` is omitted the way
@@ -2775,8 +2761,8 @@ fn anvil_export_biomes(dim: DimId, cx: i32, sy: i32, cz: i32) -> Option<Box<[Str
 }
 
 /// The `block_entities` for one exported chunk: imported entities that no live
-/// registry owns, the sign text registries, and generated spawners. Position
-/// dedup prefers the live registry over an imported record.
+/// registry owns and generated spawners. Position dedup prefers the live
+/// registry over an imported record.
 fn anvil_export_block_entities(dim: DimId, cx: i32, cz: i32) -> Vec<AnvilNbt> {
     let mut by_pos: std::collections::BTreeMap<(i32, i32, i32), AnvilNbt> = Default::default();
     for (&(d, x, y, z), tag) in anvil_lock(anvil_block_entities()).iter() {
@@ -2790,37 +2776,6 @@ fn anvil_export_block_entities(dim: DimId, cx: i32, cz: i32) -> Vec<AnvilNbt> {
             by_pos.insert((x, y, z), tag.clone());
         }
     }
-    for ((sdim, x, y, z, front), lines) in signs_in_chunk(dim, cx, cz) {
-        debug_assert_eq!(sdim, dim);
-        let empty = || [String::new(), String::new(), String::new(), String::new()];
-        let (fl, bl) = if front != 0 {
-            (lines, empty())
-        } else {
-            (empty(), lines)
-        };
-        let meta = sign_meta_at(dim, x, y, z);
-        by_pos.insert(
-            (x, y, z),
-            anvil_obj(&[
-                ("id", anvil_s(anvil_sign_id(dim, x, y, z))),
-                ("x", AnvilNbt::Int(x)),
-                ("y", AnvilNbt::Int(y)),
-                ("z", AnvilNbt::Int(z)),
-                (
-                    "front_text",
-                    anvil_sign_side(&fl, true, &meta.front.color, meta.front.has_glowing_text),
-                ),
-                (
-                    "back_text",
-                    anvil_sign_side(&bl, true, &meta.back.color, meta.back.has_glowing_text),
-                ),
-                ("is_waxed", AnvilNbt::Byte(i8::from(meta.is_waxed))),
-            ]),
-        );
-    }
-    // The sign branch above rebuilds a record from the live text registries, which
-    // would drop every key this codec does not model (`filtered_messages`, a mod's own
-    // payload). Merging the captured extras back under the modeled values keeps them.
     by_pos
         .into_iter()
         .map(|((x, y, z), tag)| anvil_merge_block_entity_extras((dim, x, y, z), tag))
@@ -5153,15 +5108,14 @@ fn snapshot_chunk_block_entities(dim: DimId, cx: i32, cz: i32) -> Vec<AnvilNbt> 
             by_pos.insert((x, y, z), entity);
         }
     }
-    snapshot_unified_block_entities(dim, cx, cz, &mut by_pos);
-    snapshot_live_entity_records(dim, cx, cz, &mut by_pos);
     // Positions whose contents already materialized: a `LootTable` must not be
     // written next to live `Items`, or a reload would roll the table over the
     // real contents.
     let mut items_at = HashSet::new();
+    snapshot_unified_block_entities(dim, cx, cz, &mut by_pos, &mut items_at);
+    snapshot_live_entity_records(dim, cx, cz, &mut by_pos);
     snapshot_chest_records(dim, cx, cz, &mut by_pos, &mut items_at);
     snapshot_furnace_records(dim, cx, cz, &mut by_pos, &mut items_at);
-    snapshot_brewing_stand_records(dim, cx, cz, &mut by_pos, &mut items_at);
     snapshot_command_block_records(dim, cx, cz, &mut by_pos);
     // The pending pass skips those positions, so an imported tag that still
     // named a table loses it here instead of shipping both.
@@ -5200,16 +5154,16 @@ fn snapshot_live_entity_records(
 
 /// Merge typed block entities exclusively owned by `unified_block_entities()`
 /// for one chunk into the position map. Families still co-owned by legacy
-/// persistence stores (`live_block_entities`, `live_brewing_stands`,
-/// `snapshot_command_block_records`) stay on their own snapshot passes until
-/// Wave S5-C consolidates them.
+/// persistence stores (`live_block_entities`, `snapshot_command_block_records`)
+/// stay on their own snapshot passes until remaining S5-C slices consolidate them.
 fn snapshot_unified_block_entities(
     dim: DimId,
     cx: i32,
     cz: i32,
     by_pos: &mut std::collections::BTreeMap<(i32, i32, i32), AnvilNbt>,
+    items_at: &mut HashSet<(i32, i32, i32)>,
 ) {
-    let records: Vec<((i32, i32, i32), AnvilNbt)> = anvil_lock(unified_block_entities())
+    let records: Vec<((i32, i32, i32), AnvilNbt, bool, bool)> = anvil_lock(unified_block_entities())
         .iter_in_chunk(dim, cx, cz)
         .filter(|(_, entity)| {
             matches!(
@@ -5218,12 +5172,29 @@ fn snapshot_unified_block_entities(
                     | BlockEntity::SculkCatalyst(_)
                     | BlockEntity::Beehive(_)
                     | BlockEntity::Conduit(_)
+                    | BlockEntity::Sign(_)
+                    | BlockEntity::BrewingStand(_)
             )
         })
-        .map(|((_, x, y, z), entity)| ((x, y, z), entity.to_anvil_nbt(x, y, z)))
+        .map(|((_, x, y, z), entity)| {
+            (
+                (x, y, z),
+                entity.to_anvil_nbt(x, y, z),
+                matches!(entity, BlockEntity::Sign(_)),
+                matches!(entity, BlockEntity::BrewingStand(_)),
+            )
+        })
         .collect();
-    for (pos, tag) in records {
+    for (pos, tag, is_sign, is_brewing) in records {
+        let tag = if is_sign {
+            anvil_merge_block_entity_extras((dim, pos.0, pos.1, pos.2), tag)
+        } else {
+            tag
+        };
         snapshot_put_live_record(by_pos, pos, tag);
+        if is_brewing {
+            items_at.insert(pos);
+        }
     }
 }
 
@@ -5379,49 +5350,6 @@ fn snapshot_command_block_records(
     }
 }
 
-/// Merge the five-slot brewing-stand stores with their brew/fuel counters.
-fn snapshot_brewing_stand_records(
-    dim: DimId,
-    cx: i32,
-    cz: i32,
-    by_pos: &mut std::collections::BTreeMap<(i32, i32, i32), AnvilNbt>,
-    items_at: &mut HashSet<(i32, i32, i32)>,
-) {
-    let entries: Vec<(DimBlockPos, HashMap<i16, Stack>, u16, u8)> =
-        anvil_lock(live_brewing_stands())
-            .iter()
-            .filter(|&(&(d, x, _, z), _)| d == dim && anvil_in_chunk(cx, cz, x, z))
-            .map(|(key, live)| {
-                let slots = live
-                    .menu
-                    .slots
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, stack)| stack.1 > 0)
-                    .map(|(slot, stack)| (slot as i16, stack.clone()))
-                    .collect();
-                (*key, slots, live.stand.brew_time, live.stand.fuel)
-            })
-            .collect();
-    for ((_, x, y, z), slots, brew_time, fuel) in entries {
-        let Some(fields) = anvil_be_fields(by_pos, x, y, z, "minecraft:brewing_stand") else {
-            continue;
-        };
-        anvil_put(fields, "Items", stacks_to_items_nbt(&slots));
-        anvil_put(
-            fields,
-            "BrewTime",
-            AnvilNbt::Short(i32::from(brew_time).clamp(0, i32::from(i16::MAX)) as i16),
-        );
-        anvil_put(
-            fields,
-            "Fuel",
-            AnvilNbt::Byte(i8::try_from(fuel).unwrap_or(i8::MAX)),
-        );
-        items_at.insert((x, y, z));
-    }
-}
-
 /// Merge pending `LootTable`s for positions whose contents never materialized:
 /// writing one beside live `Items` would roll the table over real contents.
 fn snapshot_pending_loot_records(
@@ -5540,48 +5468,14 @@ fn flush_single_chunk_to_anvil_dir_outcome(
 
 // ---------- block-entity re-hydration for Anvil world loads ----------
 
-    /// A live brewing stand rebuilt from its vanilla `Items`/`BrewTime`/`Fuel`
-    /// record: the menu keeps the raw stacks and the stand state is re-derived
-    /// from them exactly the way `LiveBrewingStand::tick` derives it each pass.
-    fn live_brewing_stand_from_nbt(entity: &AnvilNbt, slots: &HashMap<i16, Stack>) -> LiveBrewingStand {
-        let mut menu_slots: [Stack; 5] = Default::default();
-        for (&slot, stack) in slots {
-            if let Ok(index) = usize::try_from(slot) {
-                if let Some(target) = menu_slots.get_mut(index) {
-                    *target = stack.clone();
-                }
-            }
-        }
-        let ingredient = item_to_name(menu_slots[3].0)
-            .and_then(BrewingIngredient::from_item)
-            .filter(|_| menu_slots[3].1 > 0)
-            .map(|item| (item, menu_slots[3].1));
-        LiveBrewingStand {
-            stand: BrewingStand {
-                bottles: [
-                    live_potion_stack(&menu_slots[0]),
-                    live_potion_stack(&menu_slots[1]),
-                    live_potion_stack(&menu_slots[2]),
-                ],
-                ingredient,
-                blaze_powder: menu_slots[4].1,
-                fuel: anvil_num(entity, "Fuel", 0).clamp(0, i64::from(u8::MAX)) as u8,
-                brew_time: anvil_num(entity, "BrewTime", 0).clamp(0, i64::from(u16::MAX)) as u16,
-                active_ingredient: None,
-            },
-            menu: BrewingMenu { slots: menu_slots },
-        }
-    }
-
-
     /// Re-home one flushed chunk's `block_entities` into the live stores: `Items`
-    /// records go to `chests()`/`furnaces()`/`live_brewing_stands()` by the
-    /// record's container kind, sign text to `signs()`, an unspent `LootTable` back
-    /// to `pending_block_loot()`, and store-owned kinds (beacon, decorated pot, …)
-    /// to `live_block_entities()`. Every record also lands in
-    /// `anvil_block_entities()`: what no live store owns is still re-exported
-    /// verbatim, so a flush -> reload -> flush cycle loses no tag — the same
-    /// treatment `apply_anvil_import` gives an imported chunk.
+    /// records go to `chests()`/`furnaces()`/`unified_block_entities()` by the
+    /// record's container kind, sign text to `unified_block_entities()`, an
+    /// unspent `LootTable` back to `pending_block_loot()`, and store-owned kinds
+    /// (beacon, decorated pot, …) to `live_block_entities()`. Every record also
+    /// lands in `anvil_block_entities()`: what no live store owns is still
+    /// re-exported verbatim, so a flush -> reload -> flush cycle loses no tag —
+    /// the same treatment `apply_anvil_import` gives an imported chunk.
     fn apply_chunk_block_entities(dim: DimId, entities: &[AnvilNbt]) {
         for entity in entities {
             let (Some(x), Some(y), Some(z)) = (
@@ -5625,22 +5519,13 @@ fn flush_single_chunk_to_anvil_dir_outcome(
         }
     }
 
-    /// Re-home one sign/hanging-sign record's front/back text and flags.
+    /// Re-home one sign/hanging-sign record's front/back text and flags into
+    /// `unified_block_entities()`.
     fn apply_chunk_sign(key: DimBlockPos, entity: &AnvilNbt) {
         let (dim, x, y, z) = key;
-        // Captured before any store guard is taken, so the extras lock is never held
-        // beside the sign-text or meta locks.
         anvil_remember_block_entity_extras(key, entity);
-        let mut sign_map = anvil_lock(signs());
-        let front = anvil_sign_lines(entity.get("front_text"));
-        if front.iter().any(|line| !line.is_empty()) {
-            sign_map.insert((dim, x, y, z, 1), front);
-        }
-        let back = anvil_sign_lines(entity.get("back_text"));
-        if back.iter().any(|line| !line.is_empty()) {
-            sign_map.insert((dim, x, y, z, 0), back);
-        }
-        drop(sign_map);
+        let hanging = anvil_str(entity, "id").is_some_and(|id| id.ends_with(":hanging_sign"))
+            || is_hanging_sign_block_state(block_at_dim(dim, x, y, z));
         let side_meta = |side: Option<&AnvilNbt>| SignSideMeta {
             color: side
                 .and_then(|s| anvil_str(s, "color"))
@@ -5650,12 +5535,21 @@ fn flush_single_chunk_to_anvil_dir_outcome(
                 .unwrap_or(0)
                 != 0,
         };
-        let meta = SignBlockMeta {
-            front: side_meta(entity.get("front_text")),
-            back: side_meta(entity.get("back_text")),
-            is_waxed: anvil_num(entity, "is_waxed", 0) != 0,
+        let sign = UnifiedSignBe {
+            hanging,
+            front_lines: anvil_sign_lines(entity.get("front_text")),
+            back_lines: anvil_sign_lines(entity.get("back_text")),
+            meta: SignBlockMeta {
+                front: side_meta(entity.get("front_text")),
+                back: side_meta(entity.get("back_text")),
+                is_waxed: anvil_num(entity, "is_waxed", 0) != 0,
+            },
         };
-        anvil_lock(sign_meta()).insert((dim, x, y, z), meta);
+        if sign.is_empty_default() {
+            anvil_lock(unified_block_entities()).remove_sign(key);
+        } else {
+            anvil_lock(unified_block_entities()).insert(key, BlockEntity::Sign(sign));
+        }
     }
 
     /// Re-home one `minecraft:command_block` record's `CommandBlockEntity`
@@ -5733,9 +5627,12 @@ fn flush_single_chunk_to_anvil_dir_outcome(
                 true
             }
             None if id == "minecraft:brewing_stand" => {
-                anvil_lock(live_brewing_stands())
-                    .insert(key, live_brewing_stand_from_nbt(entity, &slots));
-                true
+                if let Some(be) = BlockEntity::from_anvil_nbt(entity) {
+                    anvil_lock(unified_block_entities()).insert(key, be);
+                    true
+                } else {
+                    false
+                }
             }
             None => false,
         }
@@ -6337,11 +6234,11 @@ let mut rules = Vec::new();
         rule_cram: i32,
         world_snapshot: HashMap<DimChunkKey, HashMap<u32, u32>>,
         entities: HashMap<DimBlockPos, AnvilNbt>,
-        sign_entries: Vec<(SignKey, Option<SignLines>)>,
+        sign_entries: Vec<(DimBlockPos, Option<UnifiedSignBe>)>,
     }
 
     impl AnvilWorldFixture {
-        fn capture(sign_keys: &[SignKey]) -> Self {
+        fn capture(sign_keys: &[DimBlockPos]) -> Self {
             // One store per statement: a guard temporary inside the struct
             // literal would live until the whole fixture is built, holding the
             // spawn point, border, gamerules and block entities together.
@@ -6362,9 +6259,9 @@ let mut rules = Vec::new();
                 let store = anvil_lock(anvil_block_entities());
                 store.clone()
             };
-            let sign_entries: Vec<(SignKey, Option<SignLines>)> = {
-                let store = anvil_lock(signs());
-                sign_keys.iter().map(|&k| (k, store.get(&k).cloned())).collect()
+            let sign_entries: Vec<(DimBlockPos, Option<UnifiedSignBe>)> = {
+                let store = anvil_lock(unified_block_entities());
+                sign_keys.iter().map(|&k| (k, store.sign(k).cloned())).collect()
             };
             Self {
                 seed: WORLD_SEED.load(Ordering::Relaxed),
@@ -6416,14 +6313,14 @@ let mut rules = Vec::new();
             GR_MAX_ENTITY_CRAMMING.store(self.rule_cram, Ordering::Relaxed);
             world().restore_all(std::mem::take(&mut self.world_snapshot));
             *anvil_lock(anvil_block_entities()) = std::mem::take(&mut self.entities);
-            let mut s = anvil_lock(signs());
+            let mut s = anvil_lock(unified_block_entities());
             for (key, entry) in self.sign_entries.drain(..) {
                 match entry {
-                    Some(lines) => {
-                        s.insert(key, lines);
+                    Some(sign) => {
+                        s.insert(key, BlockEntity::Sign(sign));
                     }
                     None => {
-                        s.remove(&key);
+                        s.remove_sign(key);
                     }
                 }
             }
@@ -6436,7 +6333,7 @@ let mut rules = Vec::new();
         let ow = (DimId::Overworld, 0i32, 0i32);
         let nether = (DimId::Nether, 0i32, 0i32);
         let end = (DimId::End, 0i32, 0i32);
-        let sign_key: SignKey = (DimId::Overworld, 3, 80, 3, 1);
+        let sign_key: DimBlockPos = (DimId::Overworld, 3, 80, 3);
         let _fixture = AnvilWorldFixture::capture(&[sign_key]);
 
         // Distinctive edits across all three dims: (pos -> vanilla state).
@@ -6457,15 +6354,14 @@ let mut rules = Vec::new();
             w.insert(end, HashMap::from([(local_idx(4, 50, 5), end_stone)]));
         }
         anvil_lock(anvil_block_entities()).clear();
-        anvil_lock(signs()).insert(
-            sign_key,
-            [
+        anvil_lock(unified_block_entities()).with_sign_mut(sign_key, false, |sign| {
+            sign.front_lines = [
                 "first".into(),
                 "second".into(),
                 String::new(),
                 "fourth".into(),
-            ],
-        );
+            ];
+        });
         WORLD_SEED.store(0x1234_5678_9abc_def0, Ordering::Relaxed);
         *anvil_lock(&WORLD_SPAWN) = (12.5, 72.0, -34.5, 45.0);
         WORLD_TIME.store(131_000, Ordering::Relaxed);
@@ -6611,7 +6507,10 @@ let mut rules = Vec::new();
             assert_eq!((b.warning_blocks, b.warning_time_secs), (10, 20));
         }
         assert_eq!(
-            anvil_lock(signs())[&sign_key][..2],
+            anvil_lock(unified_block_entities())
+                .sign(sign_key)
+                .unwrap()
+                .front_lines[..2],
             ["first".to_string(), "second".to_string()]
         );
         assert!(anvil_lock(anvil_block_entities()).contains_key(&(DimId::Overworld, 3, 80, 3)));

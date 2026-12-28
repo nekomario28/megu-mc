@@ -8054,17 +8054,15 @@ fn setblock_attach_nbt(dim: DimId, x: i32, y: i32, z: i32, tag: ExecTag) {
             }
             None
         };
-        if let Some(ft) = fields.get(&NbtString::text("front_text")) {
-            if let Some(lines) = parse_side(ft, &mut meta.front) {
-                signs().lock().unwrap_or_else(|e| e.into_inner()).insert((dim, x, y, z, 1), lines);
-            }
-        }
-        if let Some(bt) = fields.get(&NbtString::text("back_text")) {
-            if let Some(lines) = parse_side(bt, &mut meta.back) {
-                signs().lock().unwrap_or_else(|e| e.into_inner()).insert((dim, x, y, z, 0), lines);
-            }
-        }
-        sign_meta().lock().unwrap_or_else(|e| e.into_inner()).insert(key, meta);
+        let front_lines = fields.get(&NbtString::text("front_text")).and_then(|ft| parse_side(ft, &mut meta.front));
+        let back_lines = fields.get(&NbtString::text("back_text")).and_then(|bt| parse_side(bt, &mut meta.back));
+        let hanging = is_hanging_sign_block_state(state);
+        unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).with_sign_mut(key, hanging, |sign| {
+            sign.hanging = hanging;
+            if let Some(lines) = front_lines { sign.front_lines = lines; }
+            if let Some(lines) = back_lines { sign.back_lines = lines; }
+            sign.meta = meta;
+        });
         return;
     }
     if block_name.as_deref() == Some("minecraft:comparator") {
@@ -15359,10 +15357,10 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                                 reg.name_of(block_at_dim(dim, bx, by, bz)) == "minecraft:brewing_stand"
                             }) && (0..5).contains(&s_slot)
                             {
-                                live_brewing_stands()
+                                unified_block_entities()
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
-                                    .get(&(dim, bx, by, bz))
+                                    .brewing_stand((dim, bx, by, bz))
                                     .map(|entry| entry.menu.slots[s_slot as usize].clone())
                             } else if breg().is_some_and(|reg| {
                                 reg.name_of(block_at_dim(dim, bx, by, bz)) == "minecraft:decorated_pot"
@@ -15820,10 +15818,10 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                                 reg.name_of(block_at_dim(dim, sx, sy, sz)) == "minecraft:brewing_stand"
                             }) && (0..5).contains(&s_slot)
                             {
-                                live_brewing_stands()
+                                unified_block_entities()
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
-                                    .get(&(dim, sx, sy, sz))
+                                    .brewing_stand((dim, sx, sy, sz))
                                     .map(|entry| entry.menu.slots[s_slot as usize].clone())
                             } else if breg().is_some_and(|reg| {
                                 reg.name_of(block_at_dim(dim, sx, sy, sz)) == "minecraft:decorated_pot"
@@ -15908,17 +15906,9 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                             reg.name_of(block_at_dim(dim, bx, by, bz)) == "minecraft:brewing_stand"
                         }) && (0..5).contains(&dst_slot)
                         {
-                            {
-                                let mut stands = live_brewing_stands()
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner());
-                                let entry = stands.entry((dim, bx, by, bz)).or_default();
-                                entry.menu.slots[dst_slot as usize] = if stack.0 == 0 || stack.1 == 0 {
-                                    (0, 0, Vec::new())
-                                } else {
-                                    stack
-                                };
-                            }
+                            let val = if stack.0 == 0 || stack.1 == 0 { (0, 0, Vec::new()) } else { stack };
+                            unified_block_entities().lock().unwrap_or_else(|e| e.into_inner())
+                                .with_brewing_stand_mut((dim, bx, by, bz), |e| e.menu.slots[dst_slot as usize] = val);
                             brewing_sleep()
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
@@ -16024,17 +16014,9 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                             reg.name_of(block_at_dim(dim, bx, by, bz)) == "minecraft:brewing_stand"
                         }) && (0..5).contains(&slot)
                         {
-                            {
-                                let mut stands = live_brewing_stands()
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner());
-                                let entry = stands.entry((dim, bx, by, bz)).or_default();
-                                entry.menu.slots[slot as usize] = if item == 0 || cnt == 0 {
-                                    (0, 0, Vec::new())
-                                } else {
-                                    (item, cnt, comps)
-                                };
-                            }
+                            let val = if item == 0 || cnt == 0 { (0, 0, Vec::new()) } else { (item, cnt, comps) };
+                            unified_block_entities().lock().unwrap_or_else(|e| e.into_inner())
+                                .with_brewing_stand_mut((dim, bx, by, bz), |e| e.menu.slots[slot as usize] = val);
                             brewing_sleep()
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
@@ -16632,7 +16614,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
             let primed_n = primed().lock().unwrap_or_else(|e| e.into_inner()).len();
             let chest_n = chests().lock().unwrap_or_else(|e| e.into_inner()).len();
             let furnace_n = furnaces().lock().unwrap_or_else(|e| e.into_inner()).len();
-            let sign_n = signs().lock().unwrap_or_else(|e| e.into_inner()).len();
+            let sign_n = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).sign_count();
             let recipe_n = json_recipes().lock().unwrap_or_else(|e| e.into_inner()).len();
             let tag_n = block_tags().lock().unwrap_or_else(|e| e.into_inner()).len();
             format!("mobs={mob_n} drops={drop_n} xps={xp_n} arrows={arrow_n} bobbers={bobber_n} pearls={pearl_n} primed={primed_n} chests={chest_n} furnaces={furnace_n} signs={sign_n}")

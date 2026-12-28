@@ -1772,8 +1772,8 @@ fn live_slot_update<R>(
     drop(inputs);
     match &mut session.menu {
         LiveMenu::Brewing => {
-            let mut stands = live_brewing_stands().lock().unwrap_or_else(|e| e.into_inner());
-            let (changed, r) = f(stands.get_mut(&anchor?)?.menu.slots.get_mut(idx)?);
+            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let (changed, r) = f(store.brewing_stand_mut(anchor?)?.menu.slots.get_mut(idx)?);
             if changed { fx.brewing = true; }
             Some(r)
         }

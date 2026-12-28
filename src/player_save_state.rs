@@ -341,12 +341,10 @@ fn dim_key(dim: DimId) -> String {
     dim.dimension_id().to_string()
 }
 
-#[cfg(feature = "mod-suite")]
 fn sign_side_is_default(side: &SignSideMeta) -> bool {
     side.color == "black" && !side.has_glowing_text
 }
 
-#[cfg(feature = "mod-suite")]
 fn sign_meta_is_default(meta: &SignBlockMeta) -> bool {
     sign_side_is_default(&meta.front)
         && sign_side_is_default(&meta.back)

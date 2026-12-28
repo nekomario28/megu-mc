@@ -881,14 +881,7 @@ fn note_chunk_delivered(
     }
     // one block-entity packet per sign position; it carries both
     // sides' lines plus dye/glow/wax state from `sign_entity_pkt`
-    let snap = signs_in_chunk(dim, cx, cz);
-    let mut positions: Vec<(i32, i32, i32)> = Vec::new();
-    for ((_, sx, sy, sz, _), _) in snap {
-        if !positions.contains(&(sx, sy, sz)) {
-            positions.push((sx, sy, sz));
-        }
-    }
-    for (sx, sy, sz) in positions {
+    for ((_, sx, sy, sz), _) in signs_in_chunk(dim, cx, cz) {
         let pkt = sign_entity_pkt(dim, sx, sy, sz);
         let _ = sock.with(|s| send_packet(s, 0x07, pkt));
     }

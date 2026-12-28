@@ -1295,13 +1295,12 @@
         assert!(is_sign_block_state(sign));
         let (sx, sy, sz) = (12, 70, 12);
         set_block_dim(DimId::Overworld, sx, sy, sz, sign);
-        signs()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                (DimId::Overworld, sx, sy, sz, 1),
-                ["hi".to_string(), String::new(), String::new(), String::new()],
-            );
+            .with_sign_mut((DimId::Overworld, sx, sy, sz), false, |sign| {
+                sign.front_lines = ["hi".to_string(), String::new(), String::new(), String::new()];
+            });
         let (me, mut peer) = loopback_client("SignDye", 42013);
         let _cleanup = LiveCleanup {
             eid: me.eid,
@@ -1401,14 +1400,10 @@
 
         // Cleanup: no sign state may leak into other tests.
         set_block_dim(DimId::Overworld, sx, sy, sz, 0);
-        signs()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&(DimId::Overworld, sx, sy, sz, 1));
-        sign_meta()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&(DimId::Overworld, sx, sy, sz));
+            .remove_sign((DimId::Overworld, sx, sy, sz));
     }
 
     #[test]
@@ -1449,13 +1444,12 @@
             .insert(36, (dirt, 1, Vec::new()));
         assert!(!use_sign_item(&me, DimId::Overworld, sx, sy, sz, 0, 2));
         // With text present, re-dyeing the same color is a no-op -> false.
-        signs()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                (DimId::Overworld, sx, sy, sz, 1),
-                ["hi".to_string(), String::new(), String::new(), String::new()],
-            );
+            .with_sign_mut((DimId::Overworld, sx, sy, sz), false, |sign| {
+                sign.front_lines = ["hi".to_string(), String::new(), String::new(), String::new()];
+            });
         let red = name_to_item("red_dye").unwrap();
         me.inv
             .lock()
@@ -1468,14 +1462,10 @@
             .insert(36, (red, 1, Vec::new()));
         assert!(!use_sign_item(&me, DimId::Overworld, sx, sy, sz, 0, 4));
         set_block_dim(DimId::Overworld, sx, sy, sz, 0);
-        signs()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&(DimId::Overworld, sx, sy, sz, 1));
-        sign_meta()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&(DimId::Overworld, sx, sy, sz));
+            .remove_sign((DimId::Overworld, sx, sy, sz));
     }
 
     /// One `SignText` side in the shape `sign_entity_pkt` writes it: four JSON
@@ -1503,8 +1493,7 @@
     struct SignPlaceScratch {
         dim: DimId,
         cells: Vec<((i32, i32, i32), u32)>,
-        signs: Vec<SignKey>,
-        meta: Vec<(i32, i32, i32)>,
+        signs: Vec<(i32, i32, i32)>,
     }
 
     impl SignPlaceScratch {
@@ -1513,7 +1502,6 @@
                 dim,
                 cells: Vec::new(),
                 signs: Vec::new(),
-                meta: Vec::new(),
             }
         }
 
@@ -1523,10 +1511,7 @@
         }
 
         fn sign(&mut self, pos: (i32, i32, i32)) {
-            for side in [0u8, 1] {
-                self.signs.push((self.dim, pos.0, pos.1, pos.2, side));
-            }
-            self.meta.push(pos);
+            self.signs.push(pos);
         }
     }
 
@@ -1535,17 +1520,9 @@
             for &(pos, state) in self.cells.iter().rev() {
                 set_block_dim(self.dim, pos.0, pos.1, pos.2, state);
             }
-            {
-                let mut store = signs().lock().unwrap_or_else(|e| e.into_inner());
-                for key in &self.signs {
-                    store.remove(key);
-                }
-            }
-            {
-                let mut store = sign_meta().lock().unwrap_or_else(|e| e.into_inner());
-                for pos in &self.meta {
-                    store.remove(&(self.dim, pos.0, pos.1, pos.2));
-                }
+            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            for pos in &self.signs {
+                store.remove_sign((self.dim, pos.0, pos.1, pos.2));
             }
         }
     }
@@ -1703,10 +1680,11 @@
             .0
             .iter()
             .all(|line| line.is_empty()));
-        assert!(!signs()
+        assert!(unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains_key(&(dim, pos.0, pos.1, pos.2, 1)));
+            .sign((dim, pos.0, pos.1, pos.2))
+            .is_none());
     }
 
     #[test]
@@ -1715,17 +1693,13 @@
         let (sx, sy, sz) = (18, 72, 18);
         // Standing oak_sign rotation=0 state id is 4302 (inside 4302..=4589).
         set_block_dim(DimId::Overworld, sx, sy, sz, 4302);
-        signs()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                (DimId::Overworld, sx, sy, sz, 1),
-                ["hi".to_string(), String::new(), String::new(), String::new()],
-            );
-        sign_meta()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&(DimId::Overworld, sx, sy, sz));
+            .with_sign_mut((DimId::Overworld, sx, sy, sz), false, |sign| {
+                sign.front_lines = ["hi".to_string(), String::new(), String::new(), String::new()];
+            });
+        sign_meta_update(DimId::Overworld, sx, sy, sz, |meta| *meta = SignBlockMeta::default());
         let (me, mut peer) = loopback_client("sign_gm_check", 920_101);
         *me.pos.lock().unwrap_or_else(|e| e.into_inner()) = (18.5, 72.0, 20.5, 0.0, 0.0, true);
 
@@ -1784,14 +1758,10 @@
         assert!(!use_sign_item(&me, DimId::Overworld, sx, sy, sz, 0, 3));
 
         set_block_dim(DimId::Overworld, sx, sy, sz, 0);
-        signs()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&(DimId::Overworld, sx, sy, sz, 1));
-        sign_meta()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&(DimId::Overworld, sx, sy, sz));
+            .remove_sign((DimId::Overworld, sx, sy, sz));
     }
 
     /// A `custom_name` component payload: an NBT string of `len` bytes.

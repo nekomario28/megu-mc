@@ -46,10 +46,17 @@ fn play_c2s_update_sign(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacketC
         {
             return PlayPacketControl::Skip;
         }
-        signs()
+        let hanging = is_hanging_sign_block_state(block_at_dim(dim, sx, sy, sz));
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert((dim, sx, sy, sz, front), lines.clone());
+            .with_sign_mut((dim, sx, sy, sz), hanging, |sign| {
+                if front != 0 {
+                    sign.front_lines = lines.clone();
+                } else {
+                    sign.back_lines = lines.clone();
+                }
+            });
         let sign_pkt = sign_entity_pkt(dim, sx, sy, sz);
         broadcast_chunk_dim_packet(dim, sx.div_euclid(16), sz.div_euclid(16), 0x07, &sign_pkt);
     }
