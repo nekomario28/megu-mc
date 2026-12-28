@@ -214,10 +214,11 @@ fn chat_messages_wrap_into_rows_inside_the_chat_window() {
             pair[1].1
         );
     }
-    // The newest row sits at the chat anchor (`hy - 12`) in logical px.
+    // The newest row sits at Vanilla `ChatComponent.render`'s baseline
+    // (`guiHeight - 40 - lineHeight`, i.e. `hy - 18 - pitch`) in logical px.
     let scale = ui.effective_scale(720) as i32;
     let logical_h = (720 + scale - 1) / scale;
-    assert_eq!(rows.last().unwrap().0, logical_h - 22 - 12);
+    assert_eq!(rows.last().unwrap().0, logical_h - 40 - pitch);
 
     clear_text_metrics();
 }

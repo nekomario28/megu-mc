@@ -394,6 +394,7 @@ fn humanoid_setup_anim_exposes_vanilla_model_space() {
         right_handed: true,
         crouching: false,
         riding: false,
+        ..HumanoidAnim::default()
     });
     close(pose.right_leg.rotation[0], WALK_PHASE.cos() * 1.4, "right leg");
     close(

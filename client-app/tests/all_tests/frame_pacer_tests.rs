@@ -7,7 +7,8 @@ use std::path::PathBuf;
 use megu_client::cli::parse_args;
 use megu_client::frame_pacer::{FrameBudgetPacer, FrameStats, FRAME_STATS_WINDOW};
 use megu_client::settings::{
-    ClientSettings, FPS_SLIDER_PRESETS, MAX_MAX_FPS, MIN_MAX_FPS, VANILLA_OPTIONS_UNLIMITED_FPS,
+    ClientSettings, FPS_SLIDER_PRESETS, MAX_FPS_MATCH_MONITOR, MAX_MAX_FPS, MIN_MAX_FPS,
+    VANILLA_OPTIONS_UNLIMITED_FPS,
 };
 
 fn scratch_dir(tag: &str) -> PathBuf {
@@ -23,21 +24,11 @@ fn fps_bounds_and_slider_presets_are_canonical() {
     assert_eq!(MAX_MAX_FPS, 2000);
     assert_eq!(VANILLA_OPTIONS_UNLIMITED_FPS, 260);
 
-    let expected: &[Option<u32>] = &[
-        Some(30),
-        Some(60),
-        Some(120),
-        Some(144),
-        Some(165),
-        Some(240),
-        Some(280),
-        Some(320),
-        Some(360),
-        Some(480),
-        Some(600),
-        None,
-    ];
-    assert_eq!(FPS_SLIDER_PRESETS, expected);
+    // Canonical Vanilla 1.21.1 stops (10..=250, step 10), Match Monitor, Unlimited.
+    let mut expected: Vec<Option<u32>> = (1..=25).map(|n| Some(n * 10)).collect();
+    expected.push(Some(MAX_FPS_MATCH_MONITOR));
+    expected.push(None);
+    assert_eq!(FPS_SLIDER_PRESETS, expected.as_slice());
 }
 
 #[test]
