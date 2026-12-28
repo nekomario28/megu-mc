@@ -34,8 +34,7 @@ struct ChunkStallMark {
 /// only while their column is owed: [`chunk_stall_sweep`] prunes everything the
 /// sender no longer owes, so the map holds at most one window per connection.
 fn chunk_stall_marks() -> &'static Mutex<HashMap<(i32, i32, i32), ChunkStallMark>> {
-    static MARKS: OnceLock<Mutex<HashMap<(i32, i32, i32), ChunkStallMark>>> = OnceLock::new();
-    MARKS.get_or_init(Mutex::default)
+    &server_stores_root().chunk_stall_marks
 }
 
 /// Age this connection's unresolvable columns and return the ones past

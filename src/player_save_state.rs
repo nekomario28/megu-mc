@@ -202,8 +202,7 @@ struct EndDragonFightSave {
 }
 
 fn end_dragon_fight_slot() -> &'static Mutex<Option<EndDragonFightSave>> {
-    static FIGHT: OnceLock<Mutex<Option<EndDragonFightSave>>> = OnceLock::new();
-    FIGHT.get_or_init(Mutex::default)
+    &server_stores_root().end_dragon_fight_slot
 }
 
 fn end_dragon_fight_save() -> Option<EndDragonFightSave> {

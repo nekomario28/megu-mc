@@ -557,8 +557,7 @@ const MAX_MAP_HOLDERS: usize = 4096;
 /// `MapItemSavedData.holdingPlayerMap`, keyed by `(player eid, map id)` because Megu keeps one
 /// connection per player rather than a `ServerPlayer` object graph.
 fn map_holders() -> &'static Mutex<HashMap<(i32, i64), MapHolder>> {
-    static HOLDERS: OnceLock<Mutex<HashMap<(i32, i64), MapHolder>>> = OnceLock::new();
-    HOLDERS.get_or_init(|| Mutex::new(HashMap::new()))
+    &server_stores_root().map_holders
 }
 
 /// The map id a stack carries: `minecraft:filled_map` with a `minecraft:map_id` component.

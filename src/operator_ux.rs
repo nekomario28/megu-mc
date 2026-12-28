@@ -2959,9 +2959,7 @@ struct LiveBlockAuditEntry {
 }
 
 fn live_block_audit() -> &'static Mutex<std::collections::VecDeque<LiveBlockAuditEntry>> {
-    static AUDIT: OnceLock<Mutex<std::collections::VecDeque<LiveBlockAuditEntry>>> =
-        OnceLock::new();
-    AUDIT.get_or_init(|| Mutex::new(std::collections::VecDeque::new()))
+    &server_stores_root().live_block_audit
 }
 
 /// Record one live block edit. Called by the command-driven writers
@@ -3072,9 +3070,7 @@ struct LiveRollbackSummary {
 const LIVE_ROLLBACK_CAP: usize = 256;
 
 fn live_rollback_log() -> &'static Mutex<std::collections::VecDeque<LiveRollbackSummary>> {
-    static LOG: OnceLock<Mutex<std::collections::VecDeque<LiveRollbackSummary>>> =
-        OnceLock::new();
-    LOG.get_or_init(|| Mutex::new(std::collections::VecDeque::new()))
+    &server_stores_root().live_rollback_log
 }
 
 fn record_live_rollback_summary(summary: LiveRollbackSummary) {

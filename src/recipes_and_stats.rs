@@ -1289,8 +1289,7 @@ fn rbs_recipe_unlock_index_build() -> HashMap<String, Vec<String>> {
 type RecipeUnlockIndexCache = (u64, HashMap<String, Vec<String>>);
 
 fn rbs_recipe_unlock_index() -> &'static Mutex<RecipeUnlockIndexCache> {
-    static INDEX: OnceLock<Mutex<RecipeUnlockIndexCache>> = OnceLock::new();
-    INDEX.get_or_init(|| Mutex::new((u64::MAX, HashMap::new())))
+    &server_stores_root().rbs_recipe_unlock_index
 }
 
 /// The recipe ids whose ingredients name `item_name`, sorted: the explicit item

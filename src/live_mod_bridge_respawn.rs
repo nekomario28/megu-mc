@@ -209,8 +209,7 @@ impl ModRespawnRegistry {
 }
 
 fn mod_respawn_registry() -> &'static Mutex<ModRespawnRegistry> {
-    static REGISTRY: OnceLock<Mutex<ModRespawnRegistry>> = OnceLock::new();
-    REGISTRY.get_or_init(|| Mutex::new(ModRespawnRegistry::new()))
+    &server_stores_root().mod_respawn_registry
 }
 
 /// Record one dispatch of a respawn `hook_id` in the callback ledger. Called

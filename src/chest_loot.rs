@@ -804,11 +804,7 @@ fn int_bounds_hold(bounds: Option<&J>, actual: i32, default_min: i32) -> bool {
 
 /// One-time note that an `entity_properties` flag had no fact behind it.
 fn note_unproven_entity_flag(key: &str) {
-    static SEEN: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
-    let seen = SEEN.get_or_init(|| Mutex::new(Vec::new()));
-    let mut seen = seen.lock_unpoison();
-    if !seen.iter().any(|held| held == key) {
-        seen.push(key.to_owned());
+    if crate::diag_note_once("loot_unproven_entity_flag", key, usize::MAX) {
         eprintln!(
             "megu-server: loot: `entity_properties` flag `{key}` is not provable for this \
              context's `this` entity; the predicate fails closed"
@@ -1554,26 +1550,13 @@ fn remember_unregistered_loot_type(id: &str) {
         .remember_unregistered(id);
 }
 
-/// Enchantment ids a loot function named but the loaded registries could not
-/// describe. Bounded like the unregistered-type list and exposed so a missing
-/// datapack/registry fact is observable instead of silently shrinking the
-/// candidate pool.
-static MISSING_LOOT_ENCHANTMENTS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
-
 fn remember_missing_loot_enchantment(id: &str) {
-    let seen = MISSING_LOOT_ENCHANTMENTS.get_or_init(|| Mutex::new(Vec::new()));
-    let mut seen = seen.lock_unpoison();
-    if seen.len() < MAX_OBSERVED_LOOT_TYPES && !seen.iter().any(|held| held == id) {
-        seen.push(id.to_owned());
-    }
+    let _ = crate::diag_note_once("loot_missing_enchantments", id, MAX_OBSERVED_LOOT_TYPES);
 }
 
 /// The enchantment ids no loaded registry entry described, in first-seen order.
 pub(crate) fn missing_loot_enchantments() -> Vec<String> {
-    MISSING_LOOT_ENCHANTMENTS
-        .get_or_init(|| Mutex::new(Vec::new()))
-        .lock_unpoison()
-        .clone()
+    crate::diag_note_entries("loot_missing_enchantments")
 }
 
 // ---------------------------------------------------------------------------
@@ -1710,18 +1693,13 @@ fn with_reference_frame<R>(key: String, body: impl FnOnce() -> R) -> Option<R> {
 /// loop is a pack bug, but it must be visible instead of evaluating to `false`
 /// with no trace.
 fn note_loot_reference_cycle(key: &str) {
-    let seen = LOOT_REFERENCE_CYCLES.get_or_init(|| Mutex::new(Vec::new()));
-    let mut seen = seen.lock_unpoison();
-    if seen.len() < MAX_OBSERVED_LOOT_TYPES && !seen.iter().any(|held| held == key) {
-        seen.push(key.to_owned());
+    if crate::diag_note_once("loot_reference_cycles", key, MAX_OBSERVED_LOOT_TYPES) {
         eprintln!(
             "megu-server: loot: `reference` cycle or `{MAX_REFERENCE_DEPTH}`-deep chain at \
              `{key}`; the reference fails closed"
         );
     }
 }
-
-static LOOT_REFERENCE_CYCLES: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 
 /// Evaluate the condition document `id` names, one level into a `reference`.
 fn referenced_condition_holds(
@@ -2288,18 +2266,13 @@ fn json_true(value: &J) -> bool {
 /// `THIS_ENTITY`: the loot context carries one game profile, not one per
 /// `LootContext.EntityTarget`.
 fn note_fill_player_head_target_missing(target: &str) {
-    let seen = FILL_PLAYER_HEAD_TARGETS.get_or_init(|| Mutex::new(Vec::new()));
-    let mut seen = seen.lock_unpoison();
-    if seen.len() < MAX_OBSERVED_LOOT_TYPES && !seen.iter().any(|held| held == target) {
-        seen.push(target.to_owned());
+    if crate::diag_note_once("loot_fill_player_head_targets", target, MAX_OBSERVED_LOOT_TYPES) {
         eprintln!(
             "megu-server: loot: `fill_player_head` names the `{target}` entity target, and this \
              loot context carries only `this`'s game profile; the function writes no profile"
         );
     }
 }
-
-static FILL_PLAYER_HEAD_TARGETS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 
 /// `SetLoreFunction`: the `lore` list, replacing or appending to the stack's
 /// `minecraft:lore` component. The optional `entity` field selects a loot
@@ -2360,16 +2333,12 @@ fn set_attributes(item: &mut LootItem, function: &J) {
 /// dotted compound keys the function is used with, and records the first path it
 /// cannot follow instead of writing a plausible-looking wrong value.
 fn custom_data_path_steps(path: &str) -> Option<Vec<String>> {
-    static UNSUPPORTED: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
     let supported = !path.is_empty()
         && path
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b':'));
     if !supported {
-        let seen = UNSUPPORTED.get_or_init(|| Mutex::new(Vec::new()));
-        let mut seen = seen.lock_unpoison();
-        if seen.len() < MAX_OBSERVED_LOOT_TYPES && !seen.iter().any(|held| held == path) {
-            seen.push(path.to_owned());
+        if crate::diag_note_once("loot_custom_data_unsupported", path, MAX_OBSERVED_LOOT_TYPES) {
             eprintln!(
                 "megu-server: loot: `copy_custom_data` path `{path}` needs a list index, \
                  wildcard or filter this evaluator does not follow; the operation is skipped"
@@ -3976,10 +3945,7 @@ pub(crate) mod loot_test_support {
     /// Every `reference` id that looped or exceeded [`MAX_REFERENCE_DEPTH`], in
     /// first-seen order.
     pub(crate) fn loot_reference_cycles() -> Vec<String> {
-        LOOT_REFERENCE_CYCLES
-            .get_or_init(|| Mutex::new(Vec::new()))
-            .lock_unpoison()
-            .clone()
+        crate::diag_note_entries("loot_reference_cycles")
     }
 
     /// Expand one entry directly into stacks, bypassing pool weighting. This is

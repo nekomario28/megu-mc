@@ -490,17 +490,10 @@ const MAX_UNMODELLED_OVERRIDE_WARNINGS: usize = 1024;
 /// back to the pre-extraction answer, once per type, so the gap is observable
 /// rather than silent.
 fn warn_unmodelled_removal_override(mob: &Mob) {
-    static WARNED: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
     let Some(spec) = entity_spec_by_id(mob.etype) else {
         return;
     };
-    let mut warned = WARNED
-        .get_or_init(Mutex::default)
-        .lock_unpoison();
-    if warned.len() >= MAX_UNMODELLED_OVERRIDE_WARNINGS {
-        return;
-    }
-    if warned.insert(spec.name) {
+    if diag_note_once("mob_unmodelled_removal_override", spec.name, MAX_UNMODELLED_OVERRIDE_WARNINGS) {
         eprintln!(
             "[mob-despawn] {} asks live state this build does not carry for its \
              `removeWhenFarAway` override; it keeps the category-distance removal rule \

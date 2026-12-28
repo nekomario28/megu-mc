@@ -620,8 +620,7 @@ mod rsa_online_auth_tests {
 }
 
 fn online_auth_slot() -> &'static Mutex<Option<Arc<dyn OnlineAuth>>> {
-    static SLOT: OnceLock<Mutex<Option<Arc<dyn OnlineAuth>>>> = OnceLock::new();
-    SLOT.get_or_init(|| Mutex::new(None))
+    &server_stores_root().online_auth_slot
 }
 
 /// Install (or clear) the online-mode provider. Startup wiring and tests use

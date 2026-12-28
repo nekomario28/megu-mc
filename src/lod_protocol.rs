@@ -302,8 +302,7 @@ struct LodV1Shared {
 }
 
 fn lod_v1_shared() -> &'static Mutex<LodV1Shared> {
-    static SHARED: OnceLock<Mutex<LodV1Shared>> = OnceLock::new();
-    SHARED.get_or_init(|| Mutex::new(LodV1Shared::default()))
+    &server_stores_root().lod_v1_shared
 }
 
 /// Drop a disconnected connection's request bucket with the rest of its
@@ -392,8 +391,7 @@ const CLIENT_MEGU_CHANNELS_MAX: usize = 64;
 type ClientMeguChannels = HashMap<i32, std::collections::BTreeSet<String>>;
 
 fn client_megu_channels() -> &'static Mutex<ClientMeguChannels> {
-    static CHANNELS: OnceLock<Mutex<ClientMeguChannels>> = OnceLock::new();
-    CHANNELS.get_or_init(|| Mutex::new(ClientMeguChannels::new()))
+    &server_stores_root().client_megu_channels
 }
 
 /// Whether `eid` advertised `channel` on `minecraft:register`.
@@ -463,14 +461,9 @@ static UNKNOWN_MEGU_C2S_DROPS: AtomicU64 = AtomicU64::new(0);
 /// stops growing; the counter keeps moving after that.
 const UNKNOWN_MEGU_C2S_NAMES_MAX: usize = 64;
 
-static UNKNOWN_MEGU_C2S_NAMES: OnceLock<Mutex<std::collections::BTreeSet<String>>> = OnceLock::new();
-
 fn note_unknown_megu_c2s_channel(channel: &str) {
     let drops = UNKNOWN_MEGU_C2S_DROPS.fetch_add(1, Ordering::Relaxed) + 1;
-    let mut reported = UNKNOWN_MEGU_C2S_NAMES
-        .get_or_init(|| Mutex::new(std::collections::BTreeSet::new()))
-        .lock_unpoison();
-    if reported.len() >= UNKNOWN_MEGU_C2S_NAMES_MAX || !reported.insert(channel.to_owned()) {
+    if !diag_note_once("unknown_megu_c2s_channel", channel, UNKNOWN_MEGU_C2S_NAMES_MAX) {
         return;
     }
     eprintln!(

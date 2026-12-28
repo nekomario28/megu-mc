@@ -199,8 +199,7 @@ static MOD_ENTITY_INTERACT_STATE: AtomicU64 = AtomicU64::new(0);
 const MOD_ENTITY_INTERACT_RULE_BITS: u64 = 0xFFFF_FFFF;
 
 fn mod_entity_interact_registry() -> &'static Mutex<ModEntityInteractRegistry> {
-    static REGISTRY: OnceLock<Mutex<ModEntityInteractRegistry>> = OnceLock::new();
-    REGISTRY.get_or_init(|| Mutex::new(ModEntityInteractRegistry::default()))
+    &server_stores_root().mod_entity_interact_registry
 }
 
 /// Republish the idle gate from the live registry contents.

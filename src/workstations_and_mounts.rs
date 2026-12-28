@@ -561,10 +561,7 @@ fn wm_banner_pattern_tag_members(tag: &str) -> Vec<String> {
 /// [`wm_banner_pattern_tag_members`]: a loom with no mountable pack is a missing
 /// data path, and it must say so instead of quietly offering fewer shapes.
 fn note_unmounted_banner_pattern_tag(tag: &str) {
-    static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    /// Distinct banner-pattern tags the missing-pack line is reported for.
-    const MAX_BANNER_PATTERN_TAG_NOTICES: usize = MAX_NOTICE_KEYS;
-    if note_once(&SEEN, tag, MAX_BANNER_PATTERN_TAG_NOTICES) {
+    if diag_note_once("unmounted_banner_pattern_tag", tag, MAX_NOTICE_KEYS) {
         eprintln!(
             "megu-server: banner patterns: `#{tag}` is not defined by any enabled pack, so the \
              loom offers no shape for it; mount the vanilla datapack for the banner_pattern tags"
@@ -1114,10 +1111,7 @@ fn mob_spawn_main_hand(name: &str, difficulty: u8, roll: u64) -> Option<(Option<
 /// above [`default_mob_equipment`]): a mob that spawned with a weapon and no
 /// armour must not look like a complete vanilla spawn.
 fn note_mob_armor_spawn_debt(class: &str) {
-    static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    /// Distinct mob classes the missing-armour-roll line is reported for.
-    const MAX_MOB_ARMOR_DEBT_NOTICES: usize = MAX_NOTICE_KEYS;
-    if note_once(&SEEN, class, MAX_MOB_ARMOR_DEBT_NOTICES) {
+    if diag_note_once("mob_armor_spawn_debt", class, MAX_NOTICE_KEYS) {
         eprintln!(
             "megu-server: mob equipment: `{class}` spawned without the vanilla \
              `Mob.populateDefaultEquipmentSlots` armour roll (no `getEquipmentForSlot` ladder \

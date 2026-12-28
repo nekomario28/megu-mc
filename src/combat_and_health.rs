@@ -881,28 +881,8 @@ fn item_facts_are_loaded() -> bool {
 const MAX_NOTICE_KEYS: usize = 1024;
 
 /// Report `key` through `seen` when it has not been reported before and the set
-/// still has room under `max`, recording it so the answer sticks.
-fn note_once(seen: &OnceLock<Mutex<HashSet<String>>>, key: &str, max: usize) -> bool {
-    let mut reported = seen
-        .get_or_init(Default::default)
-        .lock_unpoison();
-    if reported.contains(key) || reported.len() >= max {
-        return false;
-    }
-    reported.insert(key.to_owned());
-    true
-}
-
-/// One line per answer per process naming the consumer that had to fall back because
-/// `assets/item_facts_1211.json` is unmounted; the loader has already logged the file and
-/// the generator, so this names what it took down. A fallback here is never silent: the
-/// deleted tables are exactly the shape that hid a missing data path behind a copy of the
-/// numbers it stood in for.
 fn note_item_facts_fallback(what: &str) {
-    static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    /// Distinct item-facts consumers the fallback line is reported for.
-    const MAX_FALLBACK_NOTICES: usize = MAX_NOTICE_KEYS;
-    if note_once(&SEEN, what, MAX_FALLBACK_NOTICES) {
+    if diag_note_once("item_facts_fallback", what, MAX_NOTICE_KEYS) {
         eprintln!(
             "megu-server: item facts: the {what} lookup has no data path, so vanilla items \
              answer the bare-handed defaults until the artifact loads"
@@ -913,10 +893,7 @@ fn note_item_facts_fallback(what: &str) {
 /// One line per unmappable attribute name: a modifier for an attribute this build has no
 /// protocol id for cannot be folded, and dropping it silently would understate the value.
 fn note_unmapped_item_attribute(attribute: &str) {
-    static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    /// Distinct attribute names the fold reports as unmappable.
-    const MAX_ATTRIBUTE_NOTICES: usize = MAX_NOTICE_KEYS;
-    if note_once(&SEEN, attribute, MAX_ATTRIBUTE_NOTICES) {
+    if diag_note_once("unmapped_item_attribute", attribute, MAX_NOTICE_KEYS) {
         eprintln!(
             "megu-server: item facts: attribute `{attribute}` has no protocol id in this \
              build, so an item modifier for it cannot be folded"
@@ -1049,10 +1026,7 @@ fn pack_item_tag_contains(tag: &str, item_name: &str) -> bool {
 /// deleted id band answered sword/axe class without a pack; a boot with no vanilla pack
 /// must say so instead of silently dropping the sweep and the axe shield-disable.
 fn note_unmounted_item_tag(tag: &str) {
-    static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    /// Distinct item tags the missing-pack line is reported for.
-    const MAX_ITEM_TAG_NOTICES: usize = MAX_NOTICE_KEYS;
-    if note_once(&SEEN, tag, MAX_ITEM_TAG_NOTICES) {
+    if diag_note_once("unmounted_item_tag", tag, MAX_NOTICE_KEYS) {
         eprintln!(
             "megu-server: item tags: `#{tag}` is not defined by any enabled pack, so no \
              item answers it; mount the vanilla datapack for sword/axe class membership"
@@ -7164,8 +7138,7 @@ impl MegaBlastJob {
 /// Pending mega-blast ring plans, drained one bounded slice per
 /// `primed_tick`.
 fn mega_blast_queue() -> &'static Mutex<std::collections::VecDeque<MegaBlastJob>> {
-    static Q: OnceLock<Mutex<std::collections::VecDeque<MegaBlastJob>>> = OnceLock::new();
-    Q.get_or_init(|| Mutex::new(std::collections::VecDeque::new()))
+    &server_stores_root().mega_blast_queue
 }
 
 /// Collapse `(item, count)` pairs into <= `MEGA_BLAST_STACK` stacks in
@@ -9529,10 +9502,7 @@ fn item_food_effect_rows(item: i64) -> Vec<FoodEffectRow> {
         let Some(internal) = crate::effects::effect_registry_id(&fact.effect_id)
             .and_then(crate::effects::effect_internal_id)
         else {
-            static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-            /// Distinct unregistered effect ids the food path reports.
-            const MAX_FOOD_EFFECT_ID_NOTICES: usize = MAX_NOTICE_KEYS;
-            if note_once(&SEEN, &fact.effect_id, MAX_FOOD_EFFECT_ID_NOTICES) {
+            if diag_note_once("food_effect_id_missing", &fact.effect_id, MAX_NOTICE_KEYS) {
                 eprintln!(
                     "megu-server: item facts: food effect `{}` is not in the loaded \
                      mob-effect registry, so it cannot be applied",
@@ -9556,10 +9526,7 @@ fn item_food_effect_rows(item: i64) -> Vec<FoodEffectRow> {
 /// defaults, so this fires only for pack-edited data — the same shape as the other
 /// missing-data notices in this file, not a posture toward the shipped artifact.
 fn note_untraveled_food_effect_flags(effect_id: &str) {
-    static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    /// Distinct effect ids the display-flag line is reported for.
-    const MAX_FOOD_FLAG_NOTICES: usize = MAX_NOTICE_KEYS;
-    if note_once(&SEEN, effect_id, MAX_FOOD_FLAG_NOTICES) {
+    if diag_note_once("untraveled_food_effect_flags", effect_id, MAX_NOTICE_KEYS) {
         eprintln!(
             "megu-server: item facts: food effect `{effect_id}` sets ambient/particle/icon \
              flags the eat path cannot send; it is applied with vanilla's display defaults"

@@ -5384,8 +5384,7 @@ struct ModVillagerRegistry {
 }
 
 fn mod_villager_registry() -> &'static Mutex<ModVillagerRegistry> {
-    static REGISTRY: OnceLock<Mutex<ModVillagerRegistry>> = OnceLock::new();
-    REGISTRY.get_or_init(|| Mutex::new(ModVillagerRegistry::default()))
+    &server_stores_root().mod_villager_registry
 }
 
 fn mod_villager_profession_for_workstation(block_name: &str) -> Option<String> {
@@ -9114,8 +9113,7 @@ impl Default for SpecialSpawnState {
 }
 
 fn special_spawn_state() -> &'static Mutex<SpecialSpawnState> {
-    static STATE: OnceLock<Mutex<SpecialSpawnState>> = OnceLock::new();
-    STATE.get_or_init(Mutex::default)
+    &server_stores_root().special_spawn_state
 }
 
 /// Spawn one named mob at a position, the same way raid waves place raiders.

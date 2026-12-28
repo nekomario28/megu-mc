@@ -229,8 +229,7 @@ struct VillagerMerchantState {
 }
 
 fn villager_merchant_states() -> &'static Mutex<HashMap<VillageUuid, VillagerMerchantState>> {
-    static STATES: OnceLock<Mutex<HashMap<VillageUuid, VillagerMerchantState>>> = OnceLock::new();
-    STATES.get_or_init(Mutex::default)
+    &server_stores_root().villager_merchant_states
 }
 
 fn villager_merchant_forget(id: VillageUuid) {
@@ -252,8 +251,7 @@ fn villager_merchant_level(villager: &Villager) -> VillagerLevel {
 }
 
 fn live_pending_trade_orbs() -> &'static Mutex<Vec<(VillageUuid, i32)>> {
-    static PENDING: OnceLock<Mutex<Vec<(VillageUuid, i32)>>> = OnceLock::new();
-    PENDING.get_or_init(Mutex::default)
+    &server_stores_root().live_pending_trade_orbs
 }
 
 impl Villager {

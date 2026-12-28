@@ -1279,9 +1279,7 @@ const COOKIE_KEY_MAX: usize = 256;
 const COOKIE_MAX_PER_PLAYER: usize = 16;
 
 fn client_cookies() -> &'static Mutex<ClientCookies> {
-    static COOKIES: OnceLock<Mutex<ClientCookies>> =
-        OnceLock::new();
-    COOKIES.get_or_init(|| Mutex::new(HashMap::new()))
+    &server_stores_root().client_cookies
 }
 
 /// Pending `cookie_request` keys issued by the server per connection (`eid`).
@@ -1388,8 +1386,7 @@ fn player_levelup_sound_tick(cls: &[Arc<Client>]) {
 type SeenAdvancementState = HashMap<i32, (i64, Option<String>)>;
 
 fn seen_advancement_state() -> &'static Mutex<SeenAdvancementState> {
-    static SEEN: OnceLock<Mutex<SeenAdvancementState>> = OnceLock::new();
-    SEEN.get_or_init(|| Mutex::new(HashMap::new()))
+    &server_stores_root().seen_advancement_state
 }
 
 /// `ServerboundConfigurationAcknowledgedPacket` arrivals — the client finished
@@ -1458,8 +1455,7 @@ struct StructureBlockUpdate {
 /// `jigsaw_generate` requests an OP+creative client sent, keyed by the jigsaw
 /// block position: `(levels, keep_jigsaws)`.
 fn jigsaw_generate_requests() -> &'static Mutex<HashMap<DimBlockPos, (i64, bool)>> {
-    static REQUESTS: OnceLock<Mutex<HashMap<DimBlockPos, (i64, bool)>>> = OnceLock::new();
-    REQUESTS.get_or_init(|| Mutex::new(HashMap::new()))
+    &server_stores_root().jigsaw_generate_requests
 }
 
 // --- fail-closed decoders ----------------------------------------------------

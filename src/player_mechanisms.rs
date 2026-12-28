@@ -603,8 +603,7 @@ struct EnchantmentEffectMemo {
 const MAX_ENCHANTMENT_EFFECT_MEMOS: usize = 4096;
 
 fn enchantment_effect_memos() -> &'static Mutex<HashMap<i64, EnchantmentEffectMemo>> {
-    static MEMOS: OnceLock<Mutex<HashMap<i64, EnchantmentEffectMemo>>> = OnceLock::new();
-    MEMOS.get_or_init(|| Mutex::new(HashMap::new()))
+    &server_stores_root().enchantment_effect_memos
 }
 
 /// The memoized parse of the loaded enchantment `enchantment`'s `effects`
@@ -820,18 +819,12 @@ fn parse_wind_burst_effect(list: &J) -> Option<WindBurstEffect> {
 /// One line the first time an `effects` value effect uses a type this reader
 /// has no accumulate rule for.
 fn note_unsupported_enchant_value_effect(effect_type: &str) {
-    static SEEN: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
-    let mut seen = SEEN
-        .get_or_init(|| Mutex::new(Vec::new()))
-        .lock_unpoison();
-    if seen.iter().any(|seen| seen == effect_type) {
-        return;
+    if diag_note_once("unsupported_enchant_value_effect", effect_type, usize::MAX) {
+        eprintln!(
+            "megu-server: enchantment effect type `{effect_type}` has no accumulate rule here; \
+             its entry contributes nothing"
+        );
     }
-    eprintln!(
-        "megu-server: enchantment effect type `{effect_type}` has no accumulate rule here; \
-         its entry contributes nothing"
-    );
-    seen.push(effect_type.to_owned());
 }
 
 /// Read the `effects.minecraft:attributes` list of one enchantment body.

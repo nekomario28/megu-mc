@@ -1319,8 +1319,7 @@ impl LagCompensationState {
 }
 
 fn ac_lag_comp() -> &'static Mutex<LagCompensationState> {
-    static S: OnceLock<Mutex<LagCompensationState>> = OnceLock::new();
-    S.get_or_init(|| Mutex::new(LagCompensationState::default()))
+    &server_stores_root().ac_lag_comp
 }
 
 /// Feed the measured tick-body cost into lag compensation; called once per

@@ -121,6 +121,7 @@ include!("entity_spatial.rs");
 include!("entity_push.rs");
 include!("entity_registry.rs");
 include!("world_runtime_store.rs");
+include!("server_stores_root.rs");
 include!("world_domain_stores.rs");
 include!("command_world_store.rs");
 include!("entity_side_store.rs");
@@ -13713,8 +13714,7 @@ struct LiveDragonFight {
 }
 
 fn end_dragon_fight() -> &'static Mutex<Option<LiveDragonFight>> {
-    static FIGHT: OnceLock<Mutex<Option<LiveDragonFight>>> = OnceLock::new();
-    FIGHT.get_or_init(Mutex::default)
+    &server_stores_root().end_dragon_fight
 }
 
 /// Restore-aware initialization: the controller always opens with a live
@@ -13918,8 +13918,7 @@ fn end_dragon_fight_note_kill() {
     }
 }
 fn generated_content() -> &'static Mutex<generated_content::Content> {
-    static CONTENT: OnceLock<Mutex<generated_content::Content>> = OnceLock::new();
-    CONTENT.get_or_init(|| Mutex::new(generated_content::Content::default()))
+    &server_stores_root().generated_content
 }
 #[cfg(all(test, megu_vanilla_data))]
 fn materialize_generation_payloads(
@@ -14996,15 +14995,11 @@ fn spawn_placement_rule(entity: &str) -> SpawnPlacementRule {
 const MAX_SPAWNER_RULE_WARNINGS: usize = 256;
 
 fn warn_unported_spawn_rule(owner: &str, method: &str) {
-    static WARNED: OnceLock<Mutex<HashSet<(String, String)>>> = OnceLock::new();
-    let fresh = {
-        let mut warned = WARNED
-            .get_or_init(|| Mutex::new(HashSet::new()))
-            .lock_unpoison();
-        warned.len() < MAX_SPAWNER_RULE_WARNINGS
-            && warned.insert((owner.to_owned(), method.to_owned()))
-    };
-    if fresh {
+    if diag_note_once(
+        "spawner_unported_rule",
+        &format!("{owner}.{method}"),
+        MAX_SPAWNER_RULE_WARNINGS,
+    ) {
         eprintln!(
             "megu-server: spawner spawn rule {owner}.{method} is not ported; the spawner applies \
              the type's category gate (and the darkness rule for a hostile type) until it lands"
@@ -20902,9 +20897,7 @@ struct LiveWireNetlist {
 /// every live block write so the redstone wire netlist can prove a
 /// compiled dust topology is still valid with O(covered) map reads.
 fn shared_section_revs() -> &'static Mutex<megu_core::section_rev::SharedSectionRevTable> {
-    static TABLE: OnceLock<Mutex<megu_core::section_rev::SharedSectionRevTable>> =
-        OnceLock::new();
-    TABLE.get_or_init(|| Mutex::new(megu_core::section_rev::SharedSectionRevTable::new()))
+    &server_stores_root().shared_section_revs
 }
 
 /// Sections a compiled wire netlist depends on, each mapped to the shared
@@ -32482,8 +32475,7 @@ fn note_world_saved_through(epoch: u64) {
 static DWAL_ON: AtomicBool = AtomicBool::new(false);
 
 fn live_dwal() -> &'static Mutex<Option<DeltaWalJournal>> {
-    static JOURNAL: OnceLock<Mutex<Option<DeltaWalJournal>>> = OnceLock::new();
-    JOURNAL.get_or_init(|| Mutex::new(None))
+    &server_stores_root().live_dwal
 }
 
 fn dwal_enabled() -> bool {
@@ -34178,9 +34170,7 @@ struct DeclaredModMenu {
 }
 
 fn declared_mod_menus() -> &'static Mutex<std::collections::BTreeMap<String, DeclaredModMenu>> {
-    static MENUS: OnceLock<Mutex<std::collections::BTreeMap<String, DeclaredModMenu>>> =
-        OnceLock::new();
-    MENUS.get_or_init(|| Mutex::new(std::collections::BTreeMap::new()))
+    &server_stores_root().declared_mod_menus
 }
 
 /// Declare a loaded mod's own `MenuType` screen. The descriptor is validated

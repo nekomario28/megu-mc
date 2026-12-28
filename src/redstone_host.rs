@@ -33,8 +33,7 @@ pub(crate) struct LivePistonMarks {
 }
 
 fn live_piston_marks() -> &'static Mutex<LivePistonMarks> {
-    static MARKS: OnceLock<Mutex<LivePistonMarks>> = OnceLock::new();
-    MARKS.get_or_init(|| Mutex::new(LivePistonMarks::default()))
+    &server_stores_root().live_piston_marks
 }
 
 impl LivePistonMarks {

@@ -57,8 +57,7 @@ struct BeDimCounts {
     hits: AtomicU64,
 }
 fn be_dim_counts() -> &'static Mutex<HashMap<DimId, Arc<BeDimCounts>>> {
-    static COUNTS: OnceLock<Mutex<HashMap<DimId, Arc<BeDimCounts>>>> = OnceLock::new();
-    COUNTS.get_or_init(|| Mutex::new(HashMap::new()))
+    &server_stores_root().be_dim_counts
 }
 fn be_counts_for(dim: DimId) -> Arc<BeDimCounts> {
     be_dim_counts()
@@ -79,8 +78,7 @@ struct BeTickPositions {
     positions: Arc<Vec<(i32, i32, i32)>>,
 }
 fn be_tick_positions() -> &'static Mutex<HashMap<DimId, BeTickPositions>> {
-    static CACHE: OnceLock<Mutex<HashMap<DimId, BeTickPositions>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    &server_stores_root().be_tick_positions
 }
 /// The tick loop's machine arms, as a discriminant for the position
 /// fingerprint. `0` marks the families that fall through to `_`.
@@ -14744,9 +14742,7 @@ mod parity_live_wire_world_tests {
 /// lazy-schedule backoff reset share one ingress. Tick-scoped systems then
 /// read dense active slices instead of scanning loaded-but-idle columns.
 fn quiescent_scheduler() -> &'static Mutex<megu_core::quiescent::QuiescentChunkScheduler> {
-    static SCHEDULER: OnceLock<Mutex<megu_core::quiescent::QuiescentChunkScheduler>> =
-        OnceLock::new();
-    SCHEDULER.get_or_init(|| Mutex::new(megu_core::quiescent::QuiescentChunkScheduler::new()))
+    &server_stores_root().quiescent_scheduler
 }
 
 /// Generic live-mutation wake bit. Vanilla categories are added when the old
@@ -14857,8 +14853,7 @@ fn quiescent_note_block_mutation(
 }
 
 fn quiescent_random_snapshot_store() -> &'static Mutex<Vec<(DimId, i32, i32)>> {
-    static SNAPSHOT: OnceLock<Mutex<Vec<(DimId, i32, i32)>>> = OnceLock::new();
-    SNAPSHOT.get_or_init(|| Mutex::new(Vec::new()))
+    &server_stores_root().quiescent_random_snapshot_store
 }
 
 fn quiescent_random_tick_chunks() -> Vec<(DimId, i32, i32)> {
@@ -15103,9 +15098,8 @@ mod block_overlay {
     }
 
     fn block_overlay_store() -> &'static Mutex<BlockOverlayStore> {
-        static STORE: OnceLock<Mutex<BlockOverlayStore>> = OnceLock::new();
-        STORE.get_or_init(|| Mutex::new(BlockOverlayStore::new()))
-    }
+    &server_stores_root().block_overlay_store
+}
 
     /// Mod-facing attach point: overlay `entry` onto `pos` in `dim` without
     /// touching the block state underneath. `false` means rejected (see
@@ -15184,9 +15178,8 @@ mod block_overlay {
     type WeatherSunlightRule = (f32, f32);
 
     fn weather_sunlight_rule() -> &'static Mutex<Option<WeatherSunlightRule>> {
-        static RULE: OnceLock<Mutex<Option<WeatherSunlightRule>>> = OnceLock::new();
-        RULE.get_or_init(|| Mutex::new(None))
-    }
+    &server_stores_root().weather_sunlight_rule
+}
 
     /// Arm the pass with the mod's seasonal offset and melt threshold.
     /// Non-finite values are rejected: they could only produce a rule that

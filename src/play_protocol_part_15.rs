@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
 fn end_dragon_fight_controller() -> &'static Mutex<Option<EndDragonFightController>> {
-    static FIGHT: OnceLock<Mutex<Option<EndDragonFightController>>> = OnceLock::new();
-    FIGHT.get_or_init(Mutex::default)
+    &server_stores_root().end_dragon_fight_controller
 }
 
 fn end_dragon_fight_live_seen() -> &'static AtomicBool {

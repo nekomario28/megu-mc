@@ -1465,12 +1465,11 @@ impl AdventureTarget {
 /// keeps a client that spams digs from turning that into a log flood.
 fn log_unevaluable_adventure_predicate(block: &str, reason: &str) {
     const MAX_LOGGED_ADVENTURE_PREDICATES: usize = 64;
-    static LOGGED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    let mut seen = LOGGED
-        .get_or_init(|| Mutex::new(HashSet::new()))
-        .lock_unpoison();
-    let key = format!("{block}\u{1}{reason}");
-    if seen.len() < MAX_LOGGED_ADVENTURE_PREDICATES && seen.insert(key) {
+    if diag_note_once(
+        "adventure_predicate_unevaluable",
+        &format!("{block}\u{1}{reason}"),
+        MAX_LOGGED_ADVENTURE_PREDICATES,
+    ) {
         eprintln!(
             "[adventure] {block}: can_break/can_place_on predicate denied \
              (cannot be evaluated: {reason})"

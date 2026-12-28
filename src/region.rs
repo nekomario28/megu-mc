@@ -340,8 +340,7 @@ impl IncrementalSaveQueue {
 
 /// The process-wide incremental queue the live autosave ticks drain through.
 fn anvil_incremental_saves() -> &'static Mutex<IncrementalSaveQueue> {
-    static QUEUE: OnceLock<Mutex<IncrementalSaveQueue>> = OnceLock::new();
-    QUEUE.get_or_init(|| Mutex::new(IncrementalSaveQueue::new(IncrementalSaveBudget::default())))
+    &server_stores_root().anvil_incremental_saves
 }
 
 // ---------- crash-recovery: dir fsync + reopen staging sweep ----------

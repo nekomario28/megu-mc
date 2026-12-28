@@ -1583,8 +1583,7 @@ fn anvil_dim_poi_dir(dim: DimId) -> Option<String> {
 /// export pass can clear a slot whose sections have all emptied and never touch
 /// a slot no pass of ours ever opened.
 fn anvil_poi_chunks() -> &'static Mutex<HashSet<(DimId, i32, i32)>> {
-    static ANVIL_POI_CHUNKS: OnceLock<Mutex<HashSet<(DimId, i32, i32)>>> = OnceLock::new();
-    ANVIL_POI_CHUNKS.get_or_init(|| Mutex::new(HashSet::new()))
+    &server_stores_root().anvil_poi_chunks
 }
 
 /// Bound on remembered `poi` chunks, for the same reason as the entity cap: a

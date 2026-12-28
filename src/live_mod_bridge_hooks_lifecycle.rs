@@ -217,8 +217,7 @@ impl ModBlockLifecycleRegistry {
 }
 
 fn mod_block_lifecycle_registry() -> &'static Mutex<ModBlockLifecycleRegistry> {
-    static REGISTRY: OnceLock<Mutex<ModBlockLifecycleRegistry>> = OnceLock::new();
-    REGISTRY.get_or_init(|| Mutex::new(ModBlockLifecycleRegistry::new()))
+    &server_stores_root().mod_block_lifecycle_registry
 }
 
 /// Record one dispatch of `hook_id` in the callback ledger. Called after the

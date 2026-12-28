@@ -1442,8 +1442,7 @@ fn append_custom_dimension_types(config: &mut [(i64, Vec<u8>)]) {
 /// custom dimensions reference, published by `append_custom_dimension_types` when the
 /// config blob is built.
 fn dim_type_entry_ids() -> &'static Mutex<HashMap<&'static str, i32>> {
-    static IDS: OnceLock<Mutex<HashMap<&'static str, i32>>> = OnceLock::new();
-    IDS.get_or_init(Mutex::default)
+    &server_stores_root().dim_type_entry_ids
 }
 
 /// `minecraft:damage_type` registry name -> wire index for the merged config

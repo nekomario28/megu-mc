@@ -1327,10 +1327,7 @@ struct RawDatapack {
 /// on a DPC1 warm hit they come back verbatim from the snapshot.
 fn pack_format_verdicts(
 ) -> &'static Mutex<std::collections::BTreeMap<String, PackFormatVerdict>> {
-    static VERDICTS: OnceLock<
-        Mutex<std::collections::BTreeMap<String, PackFormatVerdict>>,
-    > = OnceLock::new();
-    VERDICTS.get_or_init(|| Mutex::new(std::collections::BTreeMap::new()))
+    &server_stores_root().pack_format_verdicts
 }
 
 /// Whether the most recent `reload_datapacks` was served by the DPC1 startup
@@ -6450,8 +6447,7 @@ impl AdvPlayerFacts {
 /// A predicate arm this event API has no carrier for, reported once per
 /// `(trigger, key)` so a data path that cannot answer is never silent.
 fn note_unverifiable_advancement_condition(event: &str, key: &str) {
-    static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    if note_once(&SEEN, &format!("{event}/{key}"), MAX_NOTICE_KEYS) {
+    if diag_note_once("advancement_unverifiable", &format!("{event}/{key}"), MAX_NOTICE_KEYS) {
         eprintln!(
             "megu-server: advancement conditions: the {event} trigger carries no {key} \
              predicate value, so that arm fails closed until the carrier exists"

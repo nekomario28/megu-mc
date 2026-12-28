@@ -1447,8 +1447,7 @@ fn broadcast<F: Fn(&Client) -> (i64, Vec<u8>)>(me_eid: i32, mk: F) {
 /// `wid == 3` crafting) so open container traffic never mutates window 0's
 /// `inv_state_id` (Vanilla `AbstractContainerMenu.stateId` is per-menu).
 fn menu_state_ids() -> &'static Mutex<HashMap<(i32, u8), i32>> {
-    static IDS: OnceLock<Mutex<HashMap<(i32, u8), i32>>> = OnceLock::new();
-    IDS.get_or_init(|| Mutex::new(HashMap::new()))
+    &server_stores_root().menu_state_ids
 }
 fn active_cursor_menu_wid(me: &Client) -> u8 {
     let menus = me.menus.lock_unpoison();

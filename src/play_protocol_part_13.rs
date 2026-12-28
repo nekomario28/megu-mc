@@ -665,8 +665,7 @@ impl LiveAdmission {
 }
 
 fn live_admission() -> &'static Mutex<Option<LiveAdmission>> {
-    static LIVE: OnceLock<Mutex<Option<LiveAdmission>>> = OnceLock::new();
-    LIVE.get_or_init(|| Mutex::new(None))
+    &server_stores_root().live_admission
 }
 
 /// `login_disconnect` for computed reasons: a ban carries an operator-supplied
@@ -1008,8 +1007,7 @@ struct LiveMounts {
 }
 
 fn mounts() -> &'static Mutex<LiveMounts> {
-    static MOUNTS: OnceLock<Mutex<LiveMounts>> = OnceLock::new();
-    MOUNTS.get_or_init(Mutex::default)
+    &server_stores_root().mounts
 }
 
 /// `entity_types` that can carry a player (`AbstractBoat`, `AbstractMinecart`
@@ -1516,14 +1514,12 @@ fn live_chat_message(
 /// Per-player recipe books keyed by player uuid — `Client` literals stay
 /// untouched across lanes.
 fn recipe_books() -> &'static Mutex<HashMap<[u8; 16], PlayerRecipeBook>> {
-    static BOOKS: OnceLock<Mutex<HashMap<[u8; 16], PlayerRecipeBook>>> = OnceLock::new();
-    BOOKS.get_or_init(Mutex::default)
+    &server_stores_root().recipe_books
 }
 
 /// Per-player `StatsCounter` (S2C 0x04 AwardStats source).
 fn player_stats() -> &'static Mutex<HashMap<[u8; 16], PlayerStats>> {
-    static STATS: OnceLock<Mutex<HashMap<[u8; 16], PlayerStats>>> = OnceLock::new();
-    STATS.get_or_init(Mutex::default)
+    &server_stores_root().player_stats
 }
 
 /// `StatsCounter.increment` for a live client.
@@ -1635,8 +1631,7 @@ fn movement_stat_arms(
 type PlayerMoveSampleMap = HashMap<i32, (f64, f64, f64, bool)>;
 
 fn player_move_samples() -> &'static Mutex<PlayerMoveSampleMap> {
-    static SAMPLES: OnceLock<Mutex<PlayerMoveSampleMap>> = OnceLock::new();
-    SAMPLES.get_or_init(Mutex::default)
+    &server_stores_root().player_move_samples
 }
 
 /// Ceiling on the per-player movement-sample rows. A row is one `(f64, f64,
