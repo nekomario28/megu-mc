@@ -1674,7 +1674,7 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
         sock: Mutex::new(writer),
         inv: Mutex::new(saved_inv.unwrap_or_default()),
         cursor: Mutex::new((0, 0, Vec::new())),
-        menus: Mutex::new(ClientMenus { drag: (-1, Vec::new()), open_chest: None, chest_sync: None, open_furnace: None, craft: HashMap::new(), craft9: HashMap::new(), use_on_resend: None }),
+        menus: Mutex::new(ClientMenus { drag: (-1, Vec::new()), open_chest: None, chest_sync: None, open_furnace: None, craft: SlotMap::default(), craft9: SlotMap::default(), use_on_resend: None }),
         open_table: std::sync::atomic::AtomicBool::new(false),
         actions: Mutex::new(ClientActions { bow_draw: None, dig: None, eat_start: None, last_melee: Instant::now() - Duration::from_secs(10), shield_cd: Instant::now() - Duration::from_secs(10), pearl_cd: Instant::now() - Duration::from_secs(10), portal_at: None, sleeping: None }),
         blocking: std::sync::atomic::AtomicBool::new(false),

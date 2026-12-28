@@ -532,7 +532,7 @@ fn play_c2s_window_click_mode0(
                 return PlayPacketControl::Skip;
             }
         } else if slot >= 0 && slot < rows + 36 {
-            let (gslot, gmap): (i16, &mut HashMap<i16, Stack>) = if slot < 27 {
+            let (gslot, gmap): (i16, &mut SlotMap) = if slot < 27 {
                 let Some(m) = all.or_default(cp) else { return PlayPacketControl::Skip; };
                 (slot, m)
             } else if slot < rows {
@@ -1155,7 +1155,7 @@ fn play_c2s_window_click_mode0(
     PlayPacketControl::Handled
 }
 
-fn swap_inventory_slots(inv: &mut HashMap<i16, Stack>, a: i16, b: i16) {
+fn swap_inventory_slots(inv: &mut SlotMap, a: i16, b: i16) {
     if a == b {
         return;
     }
@@ -1483,7 +1483,7 @@ fn play_c2s_crafting_table_click(me: &Arc<Client>, slot: i16, button: u8, mode: 
 /// `doClick`'s second sweep, which also drains stacks that were already full
 /// on the first pass.
 fn pickup_all_pass_map(
-    map: &mut HashMap<i16, Stack>,
+    map: &mut SlotMap,
     keys: &[i16],
     cursor: &mut Stack,
     cap: i64,
@@ -1869,7 +1869,7 @@ fn play_c2s_window_click_mode14(
             } else {
                 let get_slot = |index,
                                 all: &ContainerWindowLock<'_>,
-                                inv: &HashMap<i16, Stack>| {
+                                inv: &SlotMap| {
                     if index >= rows {
                         inv.get(&(index - rows + 9)).cloned().unwrap_or_default()
                     } else {

@@ -1332,7 +1332,7 @@ fn hotbar_slot_from_menu(menu: i16) -> Option<megu_core::slot_coords::HotbarSlot
     megu_core::slot_coords::HotbarSlot::try_from(menu).ok()
 }
 
-fn suitable_hotbar_slot(inv: &HashMap<i16, Stack>, held: i16) -> i16 {
+fn suitable_hotbar_slot(inv: &SlotMap, held: i16) -> i16 {
     for i in 0..9i16 {
         let cand = (held + i) % 9;
         let empty = inv

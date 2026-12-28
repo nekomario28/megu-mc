@@ -229,7 +229,7 @@
         cells.set(4, 64, 0, reg.state_of("minecraft:chest", None));
         unified_block_entities().lock_unpoison().insert_container_items(
             ow_block((4, 64, 0)),
-            HashMap::from([(0i16, (1i64, 3u8, Vec::new()))]),
+            SlotMap::from_iter([(0i16, (1i64, 3u8, Vec::new()))]),
         );
         _rules.set("tntExplosionDropDecay", 0);
         let rolls0 = W1_EXPLOSION_DROP_ROLLS.load(Ordering::Relaxed);

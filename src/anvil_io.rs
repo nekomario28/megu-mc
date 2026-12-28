@@ -3667,7 +3667,7 @@ fn anvil_authored_block_entity(
             let id = anvil_authored_container_id(sections, min_y, pos)?;
             let mut fields = anvil_block_entity_record(&id, pos);
             anvil_merge_saved_record(&mut fields, record.as_ref());
-            let stacks: HashMap<i16, Stack> = slots
+            let stacks: SlotMap = slots
                 .iter()
                 .map(|&(slot, item, count)| (slot, (item, count, Vec::new())))
                 .collect();
@@ -4345,7 +4345,7 @@ fn playerdata_rotation(tag: &AnvilNbt) -> Result<[f32; 2], String> {
 }
 
 /// One inventory-style `Items` list, `None` when the field is absent.
-fn playerdata_items(tag: &AnvilNbt, key: &str) -> Result<Option<HashMap<i16, Stack>>, String> {
+fn playerdata_items(tag: &AnvilNbt, key: &str) -> Result<Option<SlotMap>, String> {
     tag.get(key)
         .map(items_nbt_to_stacks)
         .transpose()
@@ -6822,13 +6822,13 @@ let mut rules = Vec::new();
         let uuid = [0xABu8; 16];
         let sword = name_to_item("minecraft:iron_sword").expect("iron_sword item");
         let apple = name_to_item("minecraft:apple").expect("apple item");
-        let mut inventory = HashMap::new();
+        let mut inventory = SlotMap::default();
         inventory.insert(36i16, (sword, 1u8, Vec::new()));
         inventory.insert(10i16, (apple, 7u8, Vec::new()));
         let save = PlayerSave {
             position: (DimId::Nether, 128.5, 70.25, -256.5, 90.0, -10.0),
             inventory,
-            ender_chest: HashMap::from([(0i16, (sword, 2u8, Vec::new()))]),
+            ender_chest: SlotMap::from_iter([(0i16, (sword, 2u8, Vec::new()))]),
             held: 0,
             health: 13.5,
             absorption: 4.0,
@@ -6919,8 +6919,8 @@ let mut rules = Vec::new();
     fn bare_player_save() -> PlayerSave {
         PlayerSave {
             position: (DimId::Overworld, 0.5, 64.0, 0.5, 0.0, 0.0),
-            inventory: HashMap::new(),
-            ender_chest: HashMap::new(),
+            inventory: SlotMap::default(),
+            ender_chest: SlotMap::default(),
             held: 0,
             health: 20.0,
             absorption: 0.0,
@@ -7260,8 +7260,8 @@ let mut rules = Vec::new();
             let outside = dir.join("outside.dat");
             let save = PlayerSave {
                 position: (DimId::Overworld, 0.0, 64.0, 0.0, 0.0, 0.0),
-                inventory: HashMap::new(),
-                ender_chest: HashMap::new(),
+                inventory: SlotMap::default(),
+                ender_chest: SlotMap::default(),
                 held: 0,
                 health: 20.0,
                 absorption: 0.0,
@@ -8331,8 +8331,8 @@ mod anvil_lossless_tests {
         let uuid = [0x42u8; 16];
         let save = PlayerSave {
             position: (DimId::Overworld, 1.5, 65.0, -2.5, 45.0, -5.0),
-            inventory: HashMap::new(),
-            ender_chest: HashMap::new(),
+            inventory: SlotMap::default(),
+            ender_chest: SlotMap::default(),
             held: 4,
             health: 18.0,
             absorption: 2.0,
@@ -8709,7 +8709,7 @@ mod anvil_container_save_tests {
     struct ContainerSaveFixture {
         world: HashMap<DimChunkKey, HashMap<u32, u32>>,
         block_entities: HashMap<DimBlockPos, AnvilNbt>,
-        entity_containers: HashMap<EntityContainerKey, HashMap<i16, Stack>>,
+        entity_containers: HashMap<EntityContainerKey, SlotMap>,
         unified: BlockEntityStore,
         persisted: HashMap<AnvilPersistedKey, u64>,
         _world: std::sync::MutexGuard<'static, ()>,
@@ -8825,12 +8825,12 @@ mod anvil_container_save_tests {
 
         let diamond = name_to_item("minecraft:diamond").expect("diamond item");
         let sword = name_to_item("minecraft:iron_sword").expect("iron sword item");
-        let mut chest_slots: HashMap<i16, Stack> = HashMap::new();
+        let mut chest_slots: SlotMap = SlotMap::default();
         chest_slots.insert(0, (diamond, 5, Vec::new()));
         // A data component rides the same record: dropping it would hand the
         // player a repaired sword back.
         chest_slots.insert(3, (sword, 1, vec![(COMP_DAMAGE, vec![7])]));
-        let mut shulker_slots: HashMap<i16, Stack> = HashMap::new();
+        let mut shulker_slots: SlotMap = SlotMap::default();
         shulker_slots.insert(0, (diamond, 64, Vec::new()));
         let raw_iron_id: Stack = (
             name_to_item("minecraft:raw_iron").expect("raw iron item"),
@@ -8853,7 +8853,7 @@ mod anvil_container_save_tests {
         furnace.output = ingot_id.clone();
         furnace.burn_left = 120;
         furnace.progress = 45;
-        let furnace_slots: HashMap<i16, Stack> = HashMap::from([
+        let furnace_slots: SlotMap = SlotMap::from_iter([
             (0i16, raw_iron_id.clone()),
             (1, coal_id.clone()),
             (2, ingot_id.clone()),
@@ -8936,7 +8936,7 @@ mod anvil_container_save_tests {
             ]),
         );
         let apple = name_to_item("minecraft:golden_apple").expect("golden apple item");
-        let mut slots: HashMap<i16, Stack> = HashMap::new();
+        let mut slots: SlotMap = SlotMap::default();
         slots.insert(0, (apple, 2, Vec::new()));
         unified_block_entities().lock_unpoison().insert_container_items(chest_pos, slots.clone());
 
@@ -8983,7 +8983,7 @@ mod anvil_container_save_tests {
 
         let diamond = name_to_item("minecraft:diamond").expect("diamond item");
         let coal = name_to_item("minecraft:coal").expect("coal item");
-        let mut chest_slots: HashMap<i16, Stack> = HashMap::new();
+        let mut chest_slots: SlotMap = SlotMap::default();
         chest_slots.insert(0, (diamond, 5, Vec::new()));
         unified_block_entities().lock_unpoison().insert_container_items(chest_pos, chest_slots.clone());
         let mut furnace = Furnace::empty();
@@ -9229,8 +9229,8 @@ mod anvil_save_interop_tests {
         let uuid = [0x5au8; 16];
         let save = PlayerSave {
             position: (DimId::Overworld, 0.5, 64.0, 0.5, 90.0, 0.0),
-            inventory: HashMap::new(),
-            ender_chest: HashMap::new(),
+            inventory: SlotMap::default(),
+            ender_chest: SlotMap::default(),
             held: 0,
             health: 20.0,
             absorption: 0.0,

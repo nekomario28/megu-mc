@@ -4360,7 +4360,7 @@ fn data_item_nbt(stack: Option<&Stack>) -> Option<ExecTag> {
 
 /// Vanilla `ArmorItems` order is feet, legs, chest, head — window-0 slots
 /// 8, 7, 6, 5 on this server.
-fn data_armor_items(inv: &HashMap<i16, Stack>) -> ExecTag {
+fn data_armor_items(inv: &SlotMap) -> ExecTag {
     ExecTag::List(
         10,
         [8, 7, 6, 5]
@@ -4375,7 +4375,7 @@ fn data_armor_items(inv: &HashMap<i16, Stack>) -> ExecTag {
 
 /// Vanilla `HandItems` order is main hand then off hand — the held hotbar
 /// stack and window slot 45.
-fn data_hand_items(inv: &HashMap<i16, Stack>, held: i16) -> ExecTag {
+fn data_hand_items(inv: &SlotMap, held: i16) -> ExecTag {
     ExecTag::List(
         10,
         [36 + held, 45]
@@ -12090,7 +12090,7 @@ mod p6d_parity_tests {
         unified_block_entities()
             .lock()
             .unwrap()
-            .insert_container_items(key, HashMap::from([(0i16, (stone, 3u8, Vec::new()))]));
+            .insert_container_items(key, SlotMap::from_iter([(0i16, (stone, 3u8, Vec::new()))]));
         let got = p6d_run(&ctx, "/data get block 40 90 40 Items");
         assert!(got.starts_with("40, 90, 40 has the following block data"), "{got}");
         assert!(got.contains("\"minecraft:stone\""), "{got}");
@@ -13767,7 +13767,7 @@ mod policy_cmd_tests {
             .clone();
         assert_eq!(
             inv,
-            HashMap::from([(36i16, (sword, 1, Vec::new()))]),
+            SlotMap::from_iter([(36i16, (sword, 1, Vec::new()))]),
             "hint applied while the policy was reset"
         );
         policy_reset();

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
 fn consume_crafting_grid(
-    grid: &mut HashMap<i16, Stack>,
+    grid: &mut SlotMap,
     slots: std::ops::RangeInclusive<i16>,
 ) -> Vec<Stack> {
     let mut overflow = Vec::new();
@@ -38,8 +38,8 @@ fn consume_crafting_grid(
 }
 
 fn return_crafting_grid_to_inventory(
-    inv: &mut HashMap<i16, Stack>,
-    grid: &mut HashMap<i16, Stack>,
+    inv: &mut SlotMap,
+    grid: &mut SlotMap,
 ) -> Vec<Stack> {
     let mut overflow = Vec::new();
     for stack in std::mem::take(grid).into_values() {
@@ -59,10 +59,10 @@ fn return_crafting_grid_to_inventory(
 /// before the move. `selected` is the hotbar index `Inventory.add` merges
 /// remainders toward first. Returns the stacks that must drop.
 fn quick_move_crafting_result_with_takes(
-    inv: &mut HashMap<i16, Stack>,
-    grid: &mut HashMap<i16, Stack>,
+    inv: &mut SlotMap,
+    grid: &mut SlotMap,
     slots: std::ops::RangeInclusive<i16>,
-    result: fn(&HashMap<i16, Stack>) -> Option<Stack>,
+    result: fn(&SlotMap) -> Option<Stack>,
     selected: i16,
 ) -> (Vec<Stack>, Vec<(i64, u8)>) {
     let mut drops = Vec::new();

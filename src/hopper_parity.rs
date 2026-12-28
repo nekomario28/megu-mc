@@ -123,7 +123,7 @@ mod lane3_fix8_hopper_parity_tests {
     }
 
     struct Saved {
-        entity_containers: HashMap<EntityContainerKey, HashMap<i16, Stack>>,
+        entity_containers: HashMap<EntityContainerKey, SlotMap>,
         unified: BlockEntityStore,
         furnace_due: tick_queue::DueMachineQueue<DimBlockPos>,
         drops: Vec<Drop>,

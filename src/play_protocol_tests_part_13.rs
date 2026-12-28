@@ -1038,8 +1038,8 @@ mod fix_tame_rejoin_tests {
                 uuid,
                 PlayerSave {
                     position,
-                    inventory: HashMap::new(),
-                    ender_chest: HashMap::new(),
+                    inventory: SlotMap::default(),
+                    ender_chest: SlotMap::default(),
                     held: 0,
                     health: 20.0,
                     absorption: 0.0,

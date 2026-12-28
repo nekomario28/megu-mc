@@ -153,7 +153,7 @@ mod decoration_placement_tests {
     #[cfg(megu_vanilla_data)]
     fn hold(me: &Client, slot: i16, item: &str) {
         *me.inv.lock_unpoison() =
-            HashMap::from([(held_player_menu_slot(slot), (name_to_item(item).unwrap(), 2, Vec::new()))]);
+            SlotMap::from_iter([(held_player_menu_slot(slot), (name_to_item(item).unwrap(), 2, Vec::new()))]);
     }
 
     #[cfg(megu_vanilla_data)]

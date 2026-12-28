@@ -337,7 +337,7 @@ mod w11_ac_place_mining_tests {
 
     #[test]
     fn place_recipe_pick_slot_ignores_armor_and_blocks_transmutation() {
-        let mut inv: HashMap<i16, Stack> = HashMap::new();
+        let mut inv: SlotMap = SlotMap::default();
         // Equipped armor slot 5 must never be pulled.
         inv.insert(5, (36, 1, Vec::new()));
         // Offhand slot 45 must never be pulled.

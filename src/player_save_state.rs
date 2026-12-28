@@ -13,8 +13,8 @@ static HARDCORE: AtomicBool = AtomicBool::new(false);
 /// `level.dat` `allowCommands`: whether the world was created with cheats on.
 static ALLOW_COMMANDS: AtomicBool = AtomicBool::new(true);
 
-static INV_STORE: OnceLock<Mutex<HashMap<String, HashMap<i16, Stack>>>> = OnceLock::new();
-fn inv_store() -> &'static Mutex<HashMap<String, HashMap<i16, Stack>>> {
+static INV_STORE: OnceLock<Mutex<HashMap<String, SlotMap>>> = OnceLock::new();
+fn inv_store() -> &'static Mutex<HashMap<String, SlotMap>> {
     INV_STORE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -129,8 +129,8 @@ impl SpawnTarget {
 #[derive(Clone, Debug, PartialEq)]
 struct PlayerSave {
     position: DimPosRot,
-    inventory: HashMap<i16, Stack>,
-    ender_chest: HashMap<i16, Stack>,
+    inventory: SlotMap,
+    ender_chest: SlotMap,
     held: i16,
     health: f32,
     absorption: f32,
@@ -226,7 +226,7 @@ fn saved_value<T: Copy>(value: &Mutex<T>) -> T {
     *value.lock_unpoison()
 }
 
-fn saved_slots(slots: &HashMap<i16, Stack>, range: std::ops::Range<i16>) -> HashMap<i16, Stack> {
+fn saved_slots(slots: &SlotMap, range: std::ops::Range<i16>) -> SlotMap {
     range
         .filter_map(|slot| {
             slots
@@ -238,7 +238,7 @@ fn saved_slots(slots: &HashMap<i16, Stack>, range: std::ops::Range<i16>) -> Hash
 }
 
 impl PlayerSave {
-    fn capture(client: &Client, position: DimPosRot, inventory: &HashMap<i16, Stack>) -> Self {
+    fn capture(client: &Client, position: DimPosRot, inventory: &SlotMap) -> Self {
         let (xp_total, (xp_level, xp_progress)) = {
             let total = client.xp.lock_unpoison();
             let sessions = player_mechanism_sessions();

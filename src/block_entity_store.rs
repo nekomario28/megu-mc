@@ -286,7 +286,7 @@ impl ContainerBeKind {
 /// unrepresentable by construction.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ContainerContents {
-    Items(HashMap<i16, Stack>),
+    Items(SlotMap),
     PendingLoot {
         kind: crate::generation_payload::ContainerKind,
         table: String,
@@ -296,7 +296,7 @@ pub(crate) enum ContainerContents {
 
 impl Default for ContainerContents {
     fn default() -> Self {
-        Self::Items(HashMap::new())
+        Self::Items(SlotMap::default())
     }
 }
 
@@ -323,7 +323,7 @@ impl UnifiedContainerBe {
         } else if tag.get("LootTable").is_some() {
             return None;
         } else {
-            ContainerContents::Items(HashMap::new())
+            ContainerContents::Items(SlotMap::default())
         };
         Some(Self { kind, contents })
     }
@@ -366,7 +366,7 @@ pub(crate) struct UnifiedFurnaceBe {
 impl UnifiedFurnaceBe {
     fn decode_payload(tag: &Tag, kind: FurnaceBeKind) -> Option<Self> {
         let slots = match tag.get("Items") {
-            None => HashMap::new(),
+            None => SlotMap::default(),
             Some(items) => items_nbt_to_stacks(items).ok()?,
         };
         let input = slots.get(&0).cloned().unwrap_or_default();
@@ -422,7 +422,7 @@ impl UnifiedFurnaceBe {
 
     fn encode_payload(&self) -> Tag {
         let f = &self.furnace;
-        let mut slots = HashMap::new();
+        let mut slots = SlotMap::default();
         for (slot, stack) in [(0i16, &f.input), (1, &f.fuel), (2, &f.output)] {
             if stack.1 > 0 {
                 slots.insert(slot, stack.clone());
@@ -620,7 +620,7 @@ impl UnifiedBrewingBe {
 
     fn decode_payload(tag: &Tag) -> Option<Self> {
         let slots = match tag.get("Items") {
-            None => HashMap::new(),
+            None => SlotMap::default(),
             Some(items) => items_nbt_to_stacks(items).ok()?,
         };
         let mut merged: [Stack; 5] = std::array::from_fn(|_| (0, 0, Vec::new()));
@@ -640,7 +640,7 @@ impl UnifiedBrewingBe {
     }
 
     fn encode_payload(&self) -> Tag {
-        let mut slots = HashMap::new();
+        let mut slots = SlotMap::default();
         for (index, stack) in self.menu.slots.iter().enumerate() {
             if stack.1 > 0 {
                 slots.insert(index as i16, stack.clone());
@@ -1395,7 +1395,7 @@ pub(crate) struct BlockEntityStore {
     /// loops skip static storage. Mutually exclusive with `entries` at any
     /// `pos` (including `ContainerContents::PendingLoot`), indexed together in
     /// `chunk_index`.
-    containers: HashMap<DimBlockPos, (ContainerBeKind, HashMap<i16, Stack>)>,
+    containers: HashMap<DimBlockPos, (ContainerBeKind, SlotMap)>,
     /// Optional owning block id for entries materialized through `at()` /
     /// `insert_with_block()`. Same-block property writes preserve the entry;
     /// block-identity changes evict it on sight or during `discover()`.
@@ -1634,7 +1634,7 @@ impl BlockEntityStore {
         dim: DimId,
         cx: i32,
         cz: i32,
-    ) -> impl Iterator<Item = (DimBlockPos, ContainerBeKind, &HashMap<i16, Stack>)> + '_ {
+    ) -> impl Iterator<Item = (DimBlockPos, ContainerBeKind, &SlotMap)> + '_ {
         self.chunk_index
             .get(&(dim, cx, cz))
             .into_iter()
@@ -1912,17 +1912,17 @@ impl BlockEntityStore {
             .count()
     }
 
-    pub(crate) fn container_items(&self, pos: DimBlockPos) -> Option<&HashMap<i16, Stack>> {
+    pub(crate) fn container_items(&self, pos: DimBlockPos) -> Option<&SlotMap> {
         self.containers.get(&pos).map(|(_, items)| items)
     }
 
-    pub(crate) fn container_items_mut(&mut self, pos: DimBlockPos) -> Option<&mut HashMap<i16, Stack>> {
+    pub(crate) fn container_items_mut(&mut self, pos: DimBlockPos) -> Option<&mut SlotMap> {
         let (_, items) = self.containers.get_mut(&pos)?;
         self.version = self.version.wrapping_add(1);
         Some(items)
     }
 
-    pub(crate) fn container_items_or_insert(&mut self, pos: DimBlockPos) -> &mut HashMap<i16, Stack> {
+    pub(crate) fn container_items_or_insert(&mut self, pos: DimBlockPos) -> &mut SlotMap {
         self.version = self.version.wrapping_add(1);
         let prev_kind = match self.entries.remove(&pos) {
             Some(BlockEntity::Container(existing)) => Some(existing.kind),
@@ -1935,11 +1935,11 @@ impl BlockEntityStore {
         &mut self
             .containers
             .entry(pos)
-            .or_insert_with(|| (prev_kind.unwrap_or_else(|| ContainerBeKind::from_live_block(pos)), HashMap::new()))
+            .or_insert_with(|| (prev_kind.unwrap_or_else(|| ContainerBeKind::from_live_block(pos)), SlotMap::default()))
             .1
     }
 
-    pub(crate) fn insert_container_items(&mut self, pos: DimBlockPos, items: HashMap<i16, Stack>) -> Option<HashMap<i16, Stack>> {
+    pub(crate) fn insert_container_items(&mut self, pos: DimBlockPos, items: SlotMap) -> Option<SlotMap> {
         let kind = ContainerBeKind::from_live_block(pos);
         match self.insert(pos, BlockEntity::Container(UnifiedContainerBe { kind, contents: ContainerContents::Items(items) })) {
             Some(BlockEntity::Container(UnifiedContainerBe { contents: ContainerContents::Items(prev), .. })) => Some(prev),
@@ -1947,7 +1947,7 @@ impl BlockEntityStore {
         }
     }
 
-    pub(crate) fn remove_container_items(&mut self, pos: DimBlockPos) -> Option<HashMap<i16, Stack>> {
+    pub(crate) fn remove_container_items(&mut self, pos: DimBlockPos) -> Option<SlotMap> {
         let (_, items) = self.containers.remove(&pos)?;
         self.block_ids.remove(&pos);
         self.index_drop(pos);
@@ -2057,7 +2057,7 @@ mod block_entity_store_tests {
     }
 
     fn sample_entities() -> Vec<BlockEntity> {
-        let mut container_items = HashMap::new();
+        let mut container_items = SlotMap::default();
         container_items.insert(0i16, stack("chest", 1));
         container_items.insert(5i16, stack("diamond", 12));
         let mut furnace = Furnace::empty();
@@ -2126,7 +2126,7 @@ mod block_entity_store_tests {
             }),
             BlockEntity::Container(UnifiedContainerBe {
                 kind: ContainerBeKind::ShulkerBox,
-                contents: ContainerContents::Items(HashMap::new()),
+                contents: ContainerContents::Items(SlotMap::default()),
             }),
             BlockEntity::Furnace(UnifiedFurnaceBe {
                 kind: FurnaceBeKind::Furnace,
@@ -2341,7 +2341,7 @@ mod block_entity_store_tests {
     #[test]
     fn retire_at_spills_inventories_and_stored_xp() {
         let mut store = BlockEntityStore::new();
-        let mut items = HashMap::new();
+        let mut items = SlotMap::default();
         items.insert(0i16, stack("stone", 16));
         items.insert(3i16, stack("apple", 2));
         let container_pos = (DimId::Overworld, 10, 64, 10);

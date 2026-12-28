@@ -238,7 +238,7 @@ fn execute_pipeline_summons_and_stores_in_live_entity_and_block_data() {
     let components = vec![(crate::COMP_CUSTOM_DATA, vec![10, 0])];
     crate::unified_block_entities().lock_unpoison().insert_container_items(
         crate::ow_block(pos),
-        [(0, (item, 1, components.clone()))].into(),
+        crate::SlotMap::from_iter([(0, (item, 1, components.clone()))]),
     );
     assert_eq!(
         execute_console("/execute store result block 50 80 50 Items[0].count int 2 run scoreboard players get number exec"),

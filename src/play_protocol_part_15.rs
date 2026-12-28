@@ -1061,7 +1061,7 @@ fn consume_one_held_item(me: &Client, held_slot: i16) -> bool {
 }
 
 /// Send one window-0 slot echo for every inventory slot whose value changed.
-fn sync_inventory_changes(me: &Client, before: &HashMap<i16, Stack>, after: &HashMap<i16, Stack>) {
+fn sync_inventory_changes(me: &Client, before: &SlotMap, after: &SlotMap) {
     let slots: std::collections::BTreeSet<i16> = before.keys().chain(after.keys()).copied().collect();
     for slot in slots {
         if before.get(&slot) == after.get(&slot) {

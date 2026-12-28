@@ -187,7 +187,7 @@ fn eval_decorated_pot(recipe: &SpecialRecipe, ingredients: &[i64; 4]) -> Option<
 // so both placements have to craft. The left-aligned case alone is not enough
 // to tell an offset search apart from a search that only ever tries x=0.
 
-fn row_of(slots: &[(i16, i64)]) -> HashMap<i16, Stack> {
+fn row_of(slots: &[(i16, i64)]) -> SlotMap {
     slots
         .iter()
         .map(|(s, it)| (*s, (*it, 1, Comps::new())))
@@ -256,7 +256,7 @@ fn vanilla_log_crafting_keeps_each_species_and_four_plank_output() {
         ("crimson_stem", "crimson_planks"),
         ("warped_stem", "warped_planks"),
     ] {
-        let grid = HashMap::from([(1, (name_to_item(log).unwrap(), 1, Vec::new()))]);
+        let grid = SlotMap::from_iter([(1, (name_to_item(log).unwrap(), 1, Vec::new()))]);
         assert_eq!(
             craft_result(&grid),
             Some((name_to_item(planks).unwrap(), 4, Vec::new())),
@@ -270,14 +270,14 @@ fn crafting_consumption_returns_bucket_remainders_and_preserves_stacked_inputs()
     let _guard = crate::world_guard();
     let milk_bucket = name_to_item("milk_bucket").unwrap();
     let bucket = name_to_item("bucket").unwrap();
-    let mut single = HashMap::from([(1, (milk_bucket, 1, Vec::new()))]);
+    let mut single = SlotMap::from_iter([(1, (milk_bucket, 1, Vec::new()))]);
 
     let overflow = consume_crafting_grid(&mut single, 1..=4);
 
     assert!(overflow.is_empty());
     assert_eq!(single.get(&1), Some(&(bucket, 1, Vec::new())));
 
-    let mut stacked = HashMap::from([(1, (milk_bucket, 2, Vec::new()))]);
+    let mut stacked = SlotMap::from_iter([(1, (milk_bucket, 2, Vec::new()))]);
     let overflow = consume_crafting_grid(&mut stacked, 1..=4);
 
     assert_eq!(stacked.get(&1), Some(&(milk_bucket, 1, Vec::new())));
@@ -289,8 +289,8 @@ fn crafting_shift_click_moves_each_available_result_and_consumes_inputs() {
     let _guard = crate::world_guard();
     let log = name_to_item("oak_log").unwrap();
     let planks = name_to_item("oak_planks").unwrap();
-    let mut grid = HashMap::from([(1, (log, 2, Vec::new()))]);
-    let mut inv = HashMap::new();
+    let mut grid = SlotMap::from_iter([(1, (log, 2, Vec::new()))]);
+    let mut inv = SlotMap::default();
 
     let (overflow, _) =
         quick_move_crafting_result_with_takes(&mut inv, &mut grid, 1..=4, craft_result, 0);
@@ -312,7 +312,7 @@ fn inventory_menu_button_40_swaps_with_offhand() {
 
     let stone = (name_to_item("stone").unwrap(), 4, Vec::new());
     let shield = (name_to_item("shield").unwrap(), 1, Vec::new());
-    let mut inv = HashMap::from([(36, stone.clone()), (45, shield.clone())]);
+    let mut inv = SlotMap::from_iter([(36, stone.clone()), (45, shield.clone())]);
     swap_inventory_slots(&mut inv, 36, offhand);
     assert_eq!(inv.get(&36), Some(&shield));
     assert_eq!(inv.get(&45), Some(&stone));
@@ -389,8 +389,8 @@ fn container_close_overflow_preserves_items_when_inventory_is_full() {
     let dirt = name_to_item("dirt").unwrap();
     let mut inv = (9..=44)
         .map(|slot| (slot, (stone, 64, vec![])))
-        .collect::<HashMap<_, _>>();
-    let mut grid = HashMap::from([(1, (stone, 3, Vec::new())), (2, (dirt, 2, Vec::new()))]);
+        .collect::<SlotMap>();
+    let mut grid = SlotMap::from_iter([(1, (stone, 3, Vec::new())), (2, (dirt, 2, Vec::new()))]);
 
     let overflow = return_crafting_grid_to_inventory(&mut inv, &mut grid);
 

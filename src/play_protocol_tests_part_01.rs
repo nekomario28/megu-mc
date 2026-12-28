@@ -271,7 +271,7 @@ mod mod_lifecycle_wire_tests {
     }
 
     fn hold(me: &Client, slot: i16, item: &str, comps: Comps) {
-        *me.inv.lock_unpoison() = HashMap::from([(
+        *me.inv.lock_unpoison() = SlotMap::from_iter([(
             held_player_menu_slot(slot),
             (name_to_item(item).unwrap(), 2, comps),
         )]);
@@ -313,7 +313,7 @@ mod mod_lifecycle_wire_tests {
         let glass_bottle = name_to_item("glass_bottle").unwrap();
         let water = name_to_item("water_bucket").unwrap();
         let honey = name_to_item("honey_bottle").unwrap();
-        let mut grid = HashMap::from([(0i16, (water, 1, Vec::new()))]);
+        let mut grid = SlotMap::from_iter([(0i16, (water, 1, Vec::new()))]);
         // The vanilla row decides while the mod lane is parked.
         assert_eq!(crafting_remainder(water), Some((bucket, 1, Vec::new())));
         assert_eq!(

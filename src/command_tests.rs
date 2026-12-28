@@ -1868,7 +1868,7 @@ fn multidim_destroy_and_container_drops_preserve_dimension_identity() {
         .lock_unpoison()
         .insert_container_items(
             (DimId::Nether, 312, 70, 310),
-            HashMap::from([(0i16, (diamond, 3u8, Vec::new()))]),
+            SlotMap::from_iter([(0i16, (diamond, 3u8, Vec::new()))]),
         );
     set_block_dim(DimId::Nether, 312, 70, 310, COMMAND_AIR_STATE);
 

@@ -791,7 +791,9 @@ mod anvil_slot_conversion_tests {
 }
 
 /// A window-0 slot map re-keyed to the `Slot` keys vanilla writes.
-pub fn playerdata_slots_to_vanilla<T: Clone>(slots: &std::collections::HashMap<i16, T>) -> std::collections::HashMap<i16, T> {
+pub fn playerdata_slots_to_vanilla<T: Clone, S: std::hash::BuildHasher + Default>(
+    slots: &std::collections::HashMap<i16, T, S>,
+) -> std::collections::HashMap<i16, T, S> {
     slots
         .iter()
         .filter_map(|(&slot, stack)| {
@@ -801,9 +803,9 @@ pub fn playerdata_slots_to_vanilla<T: Clone>(slots: &std::collections::HashMap<i
 }
 
 /// A vanilla `Slot`-keyed map re-keyed to window-0 player inventory slots.
-pub fn playerdata_slots_from_vanilla<T>(
-    slots: std::collections::HashMap<i16, T>,
-) -> std::collections::HashMap<i16, T> {
+pub fn playerdata_slots_from_vanilla<T, S: std::hash::BuildHasher + Default>(
+    slots: std::collections::HashMap<i16, T, S>,
+) -> std::collections::HashMap<i16, T, S> {
     slots
         .into_iter()
         .filter_map(|(slot, stack)| playerdata_slot_from_vanilla(slot).map(|key| (key, stack)))

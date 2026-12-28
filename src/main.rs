@@ -761,6 +761,10 @@ impl std::hash::Hasher for EntityIntHasher {
         }
     }
 
+    fn write_i16(&mut self, value: i16) {
+        self.mix(u64::from(value as u16));
+    }
+
     fn write_i32(&mut self, value: i32) {
         self.mix(u64::from(value as u32));
     }
@@ -773,6 +777,10 @@ pub(crate) type EntityIntMap<V> =
 /// The set shape of [`EntityIntMap`].
 pub(crate) type EntityIntSet =
     std::collections::HashSet<i32, std::hash::BuildHasherDefault<EntityIntHasher>>;
+
+/// Container/inventory slot map keyed by `i16` slot index with zero-crypto FxHash.
+pub(crate) type SlotMap =
+    std::collections::HashMap<i16, Stack, std::hash::BuildHasherDefault<EntityIntHasher>>;
 
 // Every per-entity side table runs the hasher above. `sheared()`,
 // `sitting_cats()`, `live_mob_states()` and `mob_last_hurt_amount()` were the
@@ -4865,7 +4873,7 @@ struct Actor {
     look: Mutex<Option<(i32, i32, i32)>>,
     action: Mutex<&'static str>, // "" | "attack" | "use"
     held: Mutex<Stack>,
-    inv: Mutex<HashMap<i16, Stack>>,
+    inv: Mutex<SlotMap>,
 }
 static ACTORS: OnceLock<Mutex<HashMap<String, Arc<Actor>>>> = OnceLock::new();
 fn actors() -> &'static Mutex<HashMap<String, Arc<Actor>>> {
@@ -14179,8 +14187,8 @@ fn materialize_generation_payloads_for_dim(
 /// mounts no `minecraft:chests/abandoned_mineshaft` document (bare boot, no
 /// vanilla pack). Kept for startup resilience and counted/logged by
 /// `chest_loot::abandoned_mineshaft`, never used while a table is mounted.
-fn roll_cart_loot_fallback(seed: i64) -> HashMap<i16, Stack> {
-    let mut out = HashMap::new();
+fn roll_cart_loot_fallback(seed: i64) -> SlotMap {
+    let mut out = SlotMap::default();
     for entry in crate::chest_loot::abandoned_mineshaft(seed) {
         let Some(item) = name_to_item(&entry.item) else {
             continue;
@@ -14199,7 +14207,7 @@ fn roll_cart_loot_fallback(seed: i64) -> HashMap<i16, Stack> {
     out
 }
 
-fn roll_cart_loot(seed: i64) -> HashMap<i16, Stack> {
+fn roll_cart_loot(seed: i64) -> SlotMap {
     const TABLE: &str = "minecraft:chests/abandoned_mineshaft";
     // Vanilla fills chest minecarts and chest blocks through the same
     // `RandomizableContainer.unpackLootTable` path, so a minecart with a loot
@@ -14368,7 +14376,7 @@ fn aabb_collides_blocks(min: [f64; 3], max: [f64; 3]) -> bool {
                 && max[2] > wmin[2] + 1e-7
         })
 }
-fn cart_comparator_signal(slots: &HashMap<i16, Stack>) -> i32 {
+fn cart_comparator_signal(slots: &SlotMap) -> i32 {
     let entries: Vec<(u32, u32)> = (0..27i16)
         .filter_map(|slot| slots.get(&slot))
         .filter(|(item, count, _)| *item > 0 && *count > 0)
@@ -19740,7 +19748,7 @@ const SHULKER_BOX_SLOTS: i16 = 27;
 /// shape `container_slots`/`decode_stack_list` read back and the same one
 /// `loot_container_payload` writes. Slot indices outside the box's 27 cannot
 /// exist in the placed block entity and are dropped.
-fn shulker_container_component(slots: &HashMap<i16, Stack>) -> Vec<u8> {
+fn shulker_container_component(slots: &SlotMap) -> Vec<u8> {
     container_contents_component(slots, SHULKER_BOX_SLOTS)
 }
 
@@ -19750,7 +19758,7 @@ fn shulker_container_component(slots: &HashMap<i16, Stack>) -> Vec<u8> {
 /// shape `container_slots`/`decode_stack_list` read back and the same one
 /// `loot_container_payload` writes. Slots at or beyond `limit` cannot exist in
 /// the placed block entity and are dropped.
-fn container_contents_component(slots: &HashMap<i16, Stack>, limit: i16) -> Vec<u8> {
+fn container_contents_component(slots: &SlotMap, limit: i16) -> Vec<u8> {
     let mut occupied: Vec<(i64, Stack)> = slots
         .iter()
         .filter(|(slot, _)| (0..limit).contains(*slot))
@@ -38756,7 +38764,7 @@ mod sky_tower_parity_tests {
     struct SkyFixture {
         world: HashMap<DimChunkKey, HashMap<u32, u32>>,
         unified: BlockEntityStore,
-        entity_containers: HashMap<EntityContainerKey, HashMap<i16, Stack>>,
+        entity_containers: HashMap<EntityContainerKey, SlotMap>,
         drops: Vec<Drop>,
         drop_dims: HashMap<i32, DimId>,
         mobs: MobStore,
@@ -38910,7 +38918,7 @@ mod sky_tower_parity_tests {
         let empty_bucket = name_to_item("bucket").expect("empty bucket item");
         unified_block_entities()
             .lock_unpoison()
-            .insert_container_items(key, HashMap::from([(0i16, (water_bucket, 1, Vec::new()))]));
+            .insert_container_items(key, SlotMap::from_iter([(0i16, (water_bucket, 1, Vec::new()))]));
         fire_dispenser_dim(DimId::Overworld, 10, 70, 0, dispenser);
         assert_eq!(block_at(11, 70, 0), water);
         assert_eq!(
@@ -39408,7 +39416,7 @@ mod mineshaft_runtime_tests {
     struct RuntimeSnapshot {
         world: HashMap<DimChunkKey, HashMap<u32, u32>>,
         unified: BlockEntityStore,
-        entity_containers: HashMap<EntityContainerKey, HashMap<i16, Stack>>,
+        entity_containers: HashMap<EntityContainerKey, SlotMap>,
         drops: Vec<Drop>,
         mobs: MobStore,
         clients: Vec<Arc<Client>>,
@@ -41295,7 +41303,7 @@ mod mineshaft_runtime_tests {
         let uuid_c = [0x33u8; 16];
         {
             let stone_item = name_to_item("stone").unwrap();
-            let mut full_slots = HashMap::new();
+            let mut full_slots = SlotMap::default();
             for s in 0..27i16 {
                 full_slots.insert(s, (stone_item, 64, Vec::new()));
             }
@@ -45018,7 +45026,6 @@ mod surv1b_main_tests {
 #[cfg(test)]
 mod p0_vanilla_parity_tests {
     use super::*;
-    use std::collections::HashMap;
 
     fn occupied_stack(item: i64, count: u8) -> Stack {
         (item, count, Vec::new())
@@ -45054,7 +45061,7 @@ mod p0_vanilla_parity_tests {
             set_block_dim(dim, x, y, z, chest);
             unified_block_entities()
                 .lock_unpoison()
-                .insert_container_items(key, HashMap::from([(0i16, occupied_stack(diamond, 3))]));
+                .insert_container_items(key, SlotMap::from_iter([(0i16, occupied_stack(diamond, 3))]));
             let before = drops().lock_unpoison().len();
             set_block_dim(dim, x, y, z, air);
             assert!(
@@ -45098,7 +45105,7 @@ mod p0_vanilla_parity_tests {
             .lock_unpoison()
             .insert_container_items(
                 key,
-                HashMap::from([
+                SlotMap::from_iter([
                     (0i16, occupied_stack(dirt, 7)),
                     (4i16, occupied_stack(item, 1)),
                 ]),
@@ -45483,7 +45490,7 @@ mod placed_item_block_entity_component_tests {
         }
     }
 
-    fn placed_contents(dim: DimId, pos: (i32, i32, i32)) -> HashMap<i16, Stack> {
+    fn placed_contents(dim: DimId, pos: (i32, i32, i32)) -> SlotMap {
         unified_block_entities()
             .lock_unpoison()
             .container_items((dim, pos.0, pos.1, pos.2))
@@ -45734,7 +45741,7 @@ mod placed_item_block_entity_component_tests {
         );
         clear_dim_redstone(dim);
         // 13 full stacks of the box's 27 slots: a fill no empty box reaches.
-        let mut slots: HashMap<i16, Stack> = HashMap::new();
+        let mut slots: SlotMap = SlotMap::default();
         for slot in 0..13i16 {
             slots.insert(slot, (apples, 64, Vec::new()));
         }
@@ -46129,7 +46136,7 @@ mod loot_source_break_tests {
         // container's slots as `minecraft:container`; `chests()` owns them here.
         unified_block_entities().lock_unpoison().insert_container_items(
             cell.key,
-            HashMap::from([
+            SlotMap::from_iter([
                 (0i16, (item("apple"), 2u8, Vec::new())),
                 (9i16, (item("dirt"), 5u8, Vec::new())),
             ]),
@@ -48350,11 +48357,11 @@ mod wave49_phase7_parity_tests {
             let mut store = unified_block_entities().lock_unpoison();
             store.insert_container_items(
                 (dim, bx + 8, by + 1, bz),
-                HashMap::from([(0, (diamond, 3, Vec::new()))]),
+                SlotMap::from_iter([(0, (diamond, 3, Vec::new()))]),
             );
             store.insert_container_items(
                 (dim, bx + 10, by + 1, bz),
-                HashMap::from([(0, (diamond, 3, Vec::new()))]),
+                SlotMap::from_iter([(0, (diamond, 3, Vec::new()))]),
             );
         }
         let u1 = [0x70; 16];
@@ -48882,7 +48889,7 @@ mod wave5_main_dimension_and_data_tests {
                 look: Mutex::new(Some((x, y, z))),
                 action: Mutex::new("attack"),
                 held: Mutex::new((0, 0, Vec::new())),
-                inv: Mutex::new(HashMap::new()),
+                inv: Mutex::new(SlotMap::default()),
             }),
         );
         actor_tick();

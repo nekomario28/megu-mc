@@ -2291,7 +2291,7 @@ fn mix_stack_entry(acc: u128, slot: i16, st: &Stack) -> u128 {
 /// Fingerprint one container map. Absent and present-but-empty hash
 /// differently — the scan reads them through the same slot probes, and the
 /// distinction costs nothing.
-fn mix_container_map(acc: u128, map: Option<&HashMap<i16, Stack>>) -> u128 {
+fn mix_container_map(acc: u128, map: Option<&SlotMap>) -> u128 {
     let Some(m) = map else {
         return mixv(acc, u64::MAX);
     };
@@ -2761,7 +2761,7 @@ const HOPPER_SLOTS: i16 = HOPPER_INVENTORY_SIZE as i16;
 /// takes the item — mergeable stacks get no priority over earlier empty
 /// slots, and `canPlaceItem` gates each candidate (a hopper accepts all).
 fn hopper_dest_slot(
-    slots: &HashMap<i16, Stack>,
+    slots: &SlotMap,
     limit: i16,
     item: i64,
     comps: &Comps,
@@ -6879,17 +6879,17 @@ fn is_furnace_at(x: i32, y: i32, z: i32) -> bool {
 fn is_furnace_at_dim(dim: DimId, x: i32, y: i32, z: i32) -> bool {
     furnace_named(block_at_dim(dim, x, y, z))
 }
-fn furnace_slots(pos: (i32, i32, i32)) -> HashMap<i16, Stack> {
+fn furnace_slots(pos: (i32, i32, i32)) -> SlotMap {
     furnace_slots_dim(DimId::Overworld, pos)
 }
 /// `furnace_slots` in `dim`: the store is keyed `DimBlockPos`, so the lookup
 /// reads the furnace that lives in `dim`, not whatever shares its coords
 /// elsewhere.
-fn furnace_slots_dim(dim: DimId, pos: (i32, i32, i32)) -> HashMap<i16, Stack> {
+fn furnace_slots_dim(dim: DimId, pos: (i32, i32, i32)) -> SlotMap {
     let fs = unified_block_entities().lock_unpoison();
     fs.furnace((dim, pos.0, pos.1, pos.2))
         .map(|f| {
-            let mut m = HashMap::new();
+            let mut m = SlotMap::default();
             if f.input.1 > 0 {
                 m.insert(0i16, f.input.clone());
             }
@@ -7161,7 +7161,7 @@ fn roll_loot_container_slots(
     kind: crate::generation_payload::ContainerKind,
     loot_table: &str,
     loot_seed: Option<i64>,
-) -> HashMap<i16, Stack> {
+) -> SlotMap {
     roll_loot_container_slots_at(kind, loot_table, loot_seed, None)
 }
 
@@ -7170,7 +7170,7 @@ fn roll_loot_container_slots_at(
     loot_table: &str,
     loot_seed: Option<i64>,
     origin: Option<DimBlockPos>,
-) -> HashMap<i16, Stack> {
+) -> SlotMap {
     use crate::generation_payload::ContainerKind;
     // 1.21.1 `RandomizableContainer.unpackLootTable` treats seed 0 as unseeded (`RandomSource.create()`).
     let seed = loot_seed
@@ -7224,10 +7224,10 @@ fn roll_loot_container_slots_at(
                 .collect::<Vec<_>>()
         });
     let Some(pools) = pools else {
-        return HashMap::new();
+        return SlotMap::default();
     };
     let items = roll_loot_seeded(&pools, seed);
-    let mut out = HashMap::new();
+    let mut out = SlotMap::default();
     if items.is_empty() || slot_limit == 0 {
         return out;
     }
@@ -9855,7 +9855,7 @@ pub(crate) fn unpack_loot_table_json(
     table_json: &str,
     seed: i64,
     slot_limit: usize,
-) -> HashMap<i16, Stack> {
+) -> SlotMap {
     unpack_loot_table_json_at(table_json, seed, slot_limit, None, None)
 }
 
@@ -9868,9 +9868,9 @@ fn unpack_loot_table_json_at(
     slot_limit: usize,
     origin: Option<DimBlockPos>,
     loot_table_id: Option<&str>,
-) -> HashMap<i16, Stack> {
+) -> SlotMap {
     let _ = TRIGGER_GENERATE_LOOT;
-    let mut out = HashMap::new();
+    let mut out = SlotMap::default();
     let Some(table) = crate::chest_loot::jparse(table_json.as_bytes()) else {
         return out;
     };
@@ -9962,14 +9962,14 @@ pub(crate) enum EntityContainerKey {
     EnderChest([u8; 16]),
 }
 
-fn entity_containers() -> &'static LockedMap<EntityContainerKey, HashMap<i16, Stack>> {
-    static STORE: Registry<EntityContainerKey, HashMap<i16, Stack>> = OnceLock::new();
+fn entity_containers() -> &'static LockedMap<EntityContainerKey, SlotMap> {
+    static STORE: Registry<EntityContainerKey, SlotMap> = OnceLock::new();
     STORE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 enum ContainerWindowLock<'a> {
     Blocks(std::sync::MutexGuard<'a, BlockEntityStore>),
-    Entities(std::sync::MutexGuard<'a, HashMap<EntityContainerKey, HashMap<i16, Stack>>>),
+    Entities(std::sync::MutexGuard<'a, HashMap<EntityContainerKey, SlotMap>>),
 }
 
 impl ContainerWindowLock<'static> {
@@ -9988,7 +9988,7 @@ impl ContainerWindowLock<'static> {
 }
 
 impl ContainerWindowLock<'_> {
-    fn get(&self, key: ContainerKey) -> Option<&HashMap<i16, Stack>> {
+    fn get(&self, key: ContainerKey) -> Option<&SlotMap> {
         match (self, key) {
             (Self::Blocks(store), ContainerKey::Block(pos)) => store.container_items(pos),
             (Self::Entities(map), ContainerKey::Cart(u)) => map.get(&EntityContainerKey::Cart(u)),
@@ -9999,7 +9999,7 @@ impl ContainerWindowLock<'_> {
         }
     }
 
-    fn get_mut(&mut self, key: ContainerKey) -> Option<&mut HashMap<i16, Stack>> {
+    fn get_mut(&mut self, key: ContainerKey) -> Option<&mut SlotMap> {
         match (self, key) {
             (Self::Blocks(store), ContainerKey::Block(pos)) => store.container_items_mut(pos),
             (Self::Entities(map), ContainerKey::Cart(u)) => {
@@ -10012,7 +10012,7 @@ impl ContainerWindowLock<'_> {
         }
     }
 
-    fn or_default(&mut self, key: ContainerKey) -> Option<&mut HashMap<i16, Stack>> {
+    fn or_default(&mut self, key: ContainerKey) -> Option<&mut SlotMap> {
         match (self, key) {
             (Self::Blocks(store), ContainerKey::Block(pos)) => {
                 Some(store.container_items_or_insert(pos))
@@ -10028,12 +10028,12 @@ impl ContainerWindowLock<'_> {
     }
 }
 
-fn container_read<R>(key: ContainerKey, f: impl FnOnce(Option<&HashMap<i16, Stack>>) -> R) -> R {
+fn container_read<R>(key: ContainerKey, f: impl FnOnce(Option<&SlotMap>) -> R) -> R {
     let guard = ContainerWindowLock::lock(key);
     f(guard.get(key))
 }
 
-fn container_write<R>(key: ContainerKey, f: impl FnOnce(&mut HashMap<i16, Stack>) -> R) -> R {
+fn container_write<R>(key: ContainerKey, f: impl FnOnce(&mut SlotMap) -> R) -> R {
     match key {
         ContainerKey::Block(pos) => {
             let mut store = unified_block_entities().lock_unpoison();
@@ -13079,7 +13079,7 @@ fn stack_to_nbt(slot: i16, (item, count, comps): &Stack) -> Option<crate::nbt::T
     }
     Some(Tag::Compound(entry))
 }
-fn stacks_to_items_nbt(slots: &HashMap<i16, Stack>) -> crate::nbt::Tag {
+fn stacks_to_items_nbt(slots: &SlotMap) -> crate::nbt::Tag {
     let mut keys: Vec<i16> = slots.keys().copied().collect();
     keys.sort_unstable();
     let items: Vec<crate::nbt::Tag> = keys
@@ -13447,10 +13447,10 @@ fn comps_from_nbt_entry(entry: &crate::nbt::Tag, depth: usize) -> Comps {
     comps
 }
 
-fn items_nbt_to_stacks(tag: &crate::nbt::Tag) -> Result<HashMap<i16, Stack>, &'static str> {
+fn items_nbt_to_stacks(tag: &crate::nbt::Tag) -> Result<SlotMap, &'static str> {
     use crate::nbt::Tag;
     let list = tag.list().ok_or("cart Items is not a list")?;
-    let mut out = HashMap::new();
+    let mut out = SlotMap::default();
     for entry in list {
         let slot = match entry.get("Slot") {
             Some(Tag::Byte(b)) => i16::from(*b),
@@ -16885,7 +16885,7 @@ fn nearby_block_entity_players(
 fn live_crafter_recipe(
     slots: &[Option<BlockEntityItem>; 9],
 ) -> Option<(BlockEntityItem, Vec<BlockEntityItem>)> {
-    let mut grid = HashMap::new();
+    let mut grid = SlotMap::default();
     for (i, item) in slots.iter().enumerate() {
         if let Some(item) = item {
             grid.insert(i as i16 + 1, item.to_stack()?);
@@ -18155,7 +18155,7 @@ fn write_open_chest_packets(
     s: &mut TcpStream,
     menu: BlockMenu,
     initial: &[Stack],
-    inv: &HashMap<i16, Stack>,
+    inv: &SlotMap,
     title: &str,
     state_id: i32,
 ) {
@@ -18188,7 +18188,7 @@ fn open_chest_window(
     s: &mut TcpStream,
     first: ContainerKey,
     second: Option<ContainerKey>,
-    inv: &HashMap<i16, Stack>,
+    inv: &SlotMap,
     title: &str,
     state_id: i32,
 ) {
@@ -18222,7 +18222,7 @@ fn open_chest_for_client(
     me: &Client,
     window: (ContainerKey, Option<ContainerKey>),
     anchor: Option<BlockPos>,
-    inv: &HashMap<i16, Stack>,
+    inv: &SlotMap,
     title: &str,
 ) {
     if !me.is_spectator() {
@@ -18340,7 +18340,7 @@ mod armor_slot_tests {
 }
 // remove up to n items of the stack at k (n>=stack size takes all);
 // returns what was removed
-fn map_take(map: &mut HashMap<i16, Stack>, k: i16, n: u8) -> Option<Stack> {
+fn map_take(map: &mut SlotMap, k: i16, n: u8) -> Option<Stack> {
     let st = map.get(&k).cloned()?;
     if st.1 == 0 {
         return None;
@@ -18354,7 +18354,7 @@ fn map_take(map: &mut HashMap<i16, Stack>, k: i16, n: u8) -> Option<Stack> {
     Some((st.0, take, st.2))
 }
 // Slot.safeInsert for an unrestricted slot: compatible components, bounded count.
-fn insert_into_slot(map: &mut HashMap<i16, Stack>, slot: i16, source: &mut Stack, amount: u8) {
+fn insert_into_slot(map: &mut SlotMap, slot: i16, source: &mut Stack, amount: u8) {
     let target = map.get(&slot).filter(|st| st.1 > 0);
     if target.is_some_and(|st| st.0 != source.0 || st.2 != source.2) {
         return;
@@ -18388,7 +18388,7 @@ fn pickup_is_damaged(st: &Stack) -> bool {
 fn stack_is_stackable(st: &Stack) -> bool {
     stack_max_of(st) > 1 && !pickup_is_damaged(st)
 }
-fn pickup_slot_with_space(map: &HashMap<i16, Stack>, selected: i16, source: &Stack) -> Option<i16> {
+fn pickup_slot_with_space(map: &SlotMap, selected: i16, source: &Stack) -> Option<i16> {
     [36 + selected, 45]
         .into_iter()
         .chain(pickup_inventory_order())
@@ -18407,7 +18407,7 @@ fn pickup_slot_with_space(map: &HashMap<i16, Stack>, selected: i16, source: &Sta
 // merges, then hotbar/main empties, repeated until exhausted or no progress.
 // Horizon inventory_pickup informed the port; actual-class vectors pin this version.
 fn pickup_into_inventory(
-    map: &mut HashMap<i16, Stack>,
+    map: &mut SlotMap,
     selected: i16,
     creative: bool,
     source: &mut Stack,
@@ -18443,7 +18443,7 @@ fn pickup_into_inventory(
     }
 }
 fn merge_into_slots(
-    map: &mut HashMap<i16, Stack>,
+    map: &mut SlotMap,
     order: impl Iterator<Item = i16>,
     source: &mut Stack,
 ) {
@@ -18463,7 +18463,7 @@ fn merge_into_slots(
 // The order is supplied by the menu; result slots pass the player range
 // reversed (hotbar first), container menus pass it forward.
 fn move_to_slots(
-    map: &mut HashMap<i16, Stack>,
+    map: &mut SlotMap,
     order: impl Iterator<Item = i16> + Clone,
     mut source: Stack,
 ) -> Stack {
@@ -18484,7 +18484,7 @@ fn move_to_slots(
 /// item — so unstackable items fan out one-per-slot and partial fills keep
 /// going until a whole pass moves nothing.
 fn move_to_slots_retry(
-    map: &mut HashMap<i16, Stack>,
+    map: &mut SlotMap,
     order: impl Iterator<Item = i16> + Clone,
     mut source: Stack,
 ) -> Stack {
@@ -18594,7 +18594,7 @@ fn death_restore_slot_accepts(original_slot: i16, st: &Stack) -> bool {
 ///   or comes back to the ground whole.
 /// - Case D (slot not restorable for this item): normal inventory insert.
 fn insert_with_death_slot_restore(
-    inv: &mut HashMap<i16, Stack>,
+    inv: &mut SlotMap,
     picked: Stack,
     original_slot: i16,
 ) -> Option<Stack> {
@@ -18661,17 +18661,17 @@ fn spawn_death_drop(
     eid
 }
 trait ContainerWindowSlots {
-    fn or_default(&mut self, key: ContainerKey) -> Option<&mut HashMap<i16, Stack>>;
+    fn or_default(&mut self, key: ContainerKey) -> Option<&mut SlotMap>;
 }
 
 impl ContainerWindowSlots for ContainerWindowLock<'_> {
-    fn or_default(&mut self, key: ContainerKey) -> Option<&mut HashMap<i16, Stack>> {
+    fn or_default(&mut self, key: ContainerKey) -> Option<&mut SlotMap> {
         ContainerWindowLock::or_default(self, key)
     }
 }
 
-impl ContainerWindowSlots for HashMap<ContainerKey, HashMap<i16, Stack>> {
-    fn or_default(&mut self, key: ContainerKey) -> Option<&mut HashMap<i16, Stack>> {
+impl ContainerWindowSlots for HashMap<ContainerKey, SlotMap> {
+    fn or_default(&mut self, key: ContainerKey) -> Option<&mut SlotMap> {
         Some(self.entry(key).or_default())
     }
 }
@@ -18679,7 +18679,7 @@ impl ContainerWindowSlots for HashMap<ContainerKey, HashMap<i16, Stack>> {
 // The single/double chest menu shares one transfer owner; storage remains per container.
 fn quick_move_chest<S: ContainerWindowSlots>(
     all: &mut S,
-    inv: &mut HashMap<i16, Stack>,
+    inv: &mut SlotMap,
     cp: ContainerKey,
     cp2: Option<ContainerKey>,
     slot: i16,
@@ -18925,7 +18925,7 @@ fn resync_slot(me: &Client, wid: u8, wslot: i16, st: &Stack) {
 // Plain, unrestricted slots only; result/equipment slots retain their own policy.
 // Adapted from Horizon menu::pickup_inner (MIT; third_party/licenses/horizon.txt),
 // checked against 1.21.1 AbstractContainerMenu.doClick / Slot.safeInsert.
-fn click_slot(m: &mut HashMap<i16, Stack>, cur: &mut Stack, slot: i16, btn: i8) {
+fn click_slot(m: &mut SlotMap, cur: &mut Stack, slot: i16, btn: i8) {
     if !matches!(btn, 0 | 1) {
         return;
     }
@@ -19157,7 +19157,7 @@ fn merge_repair_curses(first: &Comps, second: &Comps, out: &mut Comps) {
     comp_set(out, COMP_ENCHANTMENTS, enchantments_data(&levels, show_tip));
 }
 
-fn special_craft_match(grid: &HashMap<i16, Stack>, width: i16) -> Option<SpecialCraft> {
+fn special_craft_match(grid: &SlotMap, width: i16) -> Option<SpecialCraft> {
     let entries: Vec<(i16, Stack)> = (1..=width * width)
         .filter_map(|slot| {
             grid.get(&slot)
@@ -19520,7 +19520,7 @@ fn special_craft_match(grid: &HashMap<i16, Stack>, width: i16) -> Option<Special
     None
 }
 
-fn craft_result(grid: &HashMap<i16, Stack>) -> Option<Stack> {
+fn craft_result(grid: &SlotMap) -> Option<Stack> {
     if let Some(r) = json_craft_match(grid, 2) {
         return Some(r);
     }
@@ -19551,13 +19551,13 @@ fn craft_result(grid: &HashMap<i16, Stack>) -> Option<Stack> {
     // `dyed_color` component like the cauldron does.
     dyed_craft_any((1..=4).filter_map(|i| grid.get(&i)))
 }
-fn open_furnace_window(me: &Client, inv: &HashMap<i16, Stack>, slots: &[Stack; 3]) {
+fn open_furnace_window(me: &Client, inv: &SlotMap, slots: &[Stack; 3]) {
     open_furnace_window_kind(me, inv, slots, FurnaceKind::Furnace);
 }
 
 fn open_furnace_window_kind(
     me: &Client,
-    inv: &HashMap<i16, Stack>,
+    inv: &SlotMap,
     slots: &[Stack; 3],
     kind: FurnaceKind,
 ) {
@@ -19601,7 +19601,7 @@ fn furnace_slot_snapshot_dim(dim: DimId, pos: (i32, i32, i32)) -> [Stack; 3] {
         f.map(|f| f.output.clone()).unwrap_or((0, 0, Vec::new())),
     ]
 }
-fn furnace_push_items_snap(me: &Client, inv: &HashMap<i16, Stack>, slots: &[Stack; 3]) {
+fn furnace_push_items_snap(me: &Client, inv: &SlotMap, slots: &[Stack; 3]) {
     let mut q = vec![2u8];
     write_varint(&mut q, i64::from(menu_state_next(me, 2)));
     write_varint(&mut q, 39);
@@ -19619,7 +19619,7 @@ fn furnace_push_items_snap(me: &Client, inv: &HashMap<i16, Stack>, slots: &[Stac
 }
 // The frozen reference in furnace_cache_tests still exercises the original signature.
 #[cfg(test)]
-fn furnace_push_items(me: &Client, pos: (i32, i32, i32), inv: &HashMap<i16, Stack>) {
+fn furnace_push_items(me: &Client, pos: (i32, i32, i32), inv: &SlotMap) {
     let slots = furnace_slot_snapshot_dim(DimId::Overworld, pos);
     furnace_push_items_snap(me, inv, &slots);
 }
@@ -20115,7 +20115,7 @@ pub(crate) fn comparator_analog_output_dim(dim: DimId, pos @ (x, y, z): BlockPos
     }))
 }
 
-fn json_craft_match(g: &HashMap<i16, Stack>, dim: i16) -> Option<Stack> {
+fn json_craft_match(g: &SlotMap, dim: i16) -> Option<Stack> {
     // vanilla translation: the pattern's bounding box may sit at any
     // offset inside the grid; cells outside it must be air
     let at = |x: i16, y: i16| g.get(&(y * dim + x + 1)).map(|e| e.0).unwrap_or(0);
@@ -20225,7 +20225,7 @@ fn json_craft_match(g: &HashMap<i16, Stack>, dim: i16) -> Option<Stack> {
     }
     None
 }
-fn craft3_result(g: &HashMap<i16, Stack>) -> Option<Stack> {
+fn craft3_result(g: &SlotMap) -> Option<Stack> {
     if let Some(r) = json_craft_match(g, 3) {
         return Some(r);
     }
@@ -20412,7 +20412,7 @@ fn craft3_result(g: &HashMap<i16, Stack>) -> Option<Stack> {
         return name_to_item("bow").map(|r| (r, 1, Vec::new()));
     }
     // also accept 2x2-style recipes in the big grid
-    let g2: HashMap<i16, Stack> = g.clone();
+    let g2: SlotMap = g.clone();
     // single log -> its own planks (vanilla #minecraft:logs, type-preserving)
     if (1..=9).filter(|&i| !air(i)).count() == 1 {
         if let Some(it) = (1..=9).find(|&i| !air(i)).map(at) {
@@ -20975,7 +20975,7 @@ fn send_live_contents(
     id: u8,
     state_id: i32,
     (slots, trailing_slots): (&[Stack], &[Stack]),
-    inventory: &HashMap<i16, Stack>,
+    inventory: &SlotMap,
     player_slots: std::ops::Range<i16>,
     cursor: &Stack,
 ) {
@@ -21006,7 +21006,7 @@ fn crafter_contents_put_inventory_before_read_only_preview() {
     let output_item = (name_to_item("crafting_table").unwrap(), 1, Vec::new());
     let mut grid = vec![Stack::default(); CRAFTER_GRID_SLOTS as usize];
     grid[8] = grid_item.clone();
-    let inv = HashMap::from([(9, inventory_item.clone()), (44, hotbar_item.clone())]);
+    let inv = SlotMap::from_iter([(9, inventory_item.clone()), (44, hotbar_item.clone())]);
     send_live_contents(
         &mut client.sock.lock_unpoison(),
         1, 1, (&grid, std::slice::from_ref(&output_item)), &inv, 9..45, &Stack::default(),
@@ -21990,7 +21990,7 @@ fn live_input_limit(menu: &LiveMenu, slot: usize, stack: &Stack) -> u8 {
 
 fn click_live_input(target: &mut Stack, cursor: &mut Stack, button: i8, limit: u8) {
     if cursor.1 == 0 || limit == stack_max_of(cursor) as u8 {
-        let mut slot = HashMap::from([(0, std::mem::take(target))]);
+        let mut slot = SlotMap::from_iter([(0, std::mem::take(target))]);
         click_slot(&mut slot, cursor, 0, button);
         *target = slot.remove(&0).unwrap_or_default();
     } else if limit != 0 && target.1 == 0 {
@@ -22065,7 +22065,7 @@ const LIVE_HOTBAR_SLOTS: std::ops::Range<i16> = 36..45;
 /// Returns vanilla's `flag` — whether anything moved — which is what lets a
 /// caller treat a refused transfer as a no-op instead of a partial one.
 fn move_item_stack_to(
-    map: &mut HashMap<i16, Stack>,
+    map: &mut SlotMap,
     source: &mut Stack,
     range: std::ops::Range<i16>,
     reverse: bool,
@@ -22126,7 +22126,7 @@ fn swap_source_slot(button: i8) -> Option<i16> {
 fn live_slot_click(
     target: &mut Stack,
     cursor: &mut Stack,
-    inventory: &mut HashMap<i16, Stack>,
+    inventory: &mut SlotMap,
     click: ClickType,
     button: i8,
     limit: u8,
@@ -22246,7 +22246,7 @@ fn pickup_all_take(target: &mut Stack, cursor: &mut Stack, full_pass: bool) -> b
 #[cfg(test)]
 fn pickup_all_into_cursor(
     menu_slots: &mut [&mut Stack],
-    inventory: &mut HashMap<i16, Stack>,
+    inventory: &mut SlotMap,
     cursor: &mut Stack,
     button: i8,
 ) -> bool {
@@ -27560,7 +27560,7 @@ mod w2_live_wire_tests {
             out: result,
             out_cnt: 4,
         });
-        let grid: HashMap<i16, Stack> = HashMap::from([(1i16, (coal, 1, Vec::new()))]);
+        let grid: SlotMap = SlotMap::from_iter([(1i16, (coal, 1, Vec::new()))]);
         assert_eq!(json_craft_match(&grid, 2), Some((result, 4, Vec::new())));
 
         world
@@ -27725,7 +27725,7 @@ mod qol_death_restore_tests {
     /// The multiset the conservation proof quantifies over: `inv` slots plus
     /// whatever is left on the ground, keyed by item id AND components so a
     /// component-silent overwrite counts as loss.
-    fn multiset(inv: &HashMap<i16, Stack>, ground: &[Stack]) -> HashMap<(i64, Comps), u64> {
+    fn multiset(inv: &SlotMap, ground: &[Stack]) -> HashMap<(i64, Comps), u64> {
         let mut m: HashMap<(i64, Comps), u64> = HashMap::new();
         for st in inv.values().chain(ground.iter()) {
             if st.0 != 0 && st.1 > 0 {
@@ -27736,9 +27736,9 @@ mod qol_death_restore_tests {
     }
     /// multiset(inv_before) + multiset(picked) == multiset(inv_after) + multiset(remaining).
     fn assert_conserved(
-        before: &HashMap<i16, Stack>,
+        before: &SlotMap,
         picked: &Stack,
-        after: &HashMap<i16, Stack>,
+        after: &SlotMap,
         remaining: Option<&Stack>,
     ) {
         let lhs = multiset(before, std::slice::from_ref(picked));
@@ -27746,7 +27746,7 @@ mod qol_death_restore_tests {
         assert_eq!(lhs, rhs, "item multiset not conserved: {before:?} + {picked:?} -> {after:?} + {remaining:?}");
     }
     /// Run the restore and assert the conservation invariant on this call.
-    fn run_restore(inv: &mut HashMap<i16, Stack>, picked: Stack, slot: i16) -> Option<Stack> {
+    fn run_restore(inv: &mut SlotMap, picked: Stack, slot: i16) -> Option<Stack> {
         let before = inv.clone();
         let rem = insert_with_death_slot_restore(inv, picked.clone(), slot);
         assert_conserved(&before, &picked, inv, rem.as_ref());
@@ -27845,7 +27845,7 @@ mod qol_death_restore_tests {
             (9, stack(dirt, 64)),
             (20, stack(cobble, 48)),
         ];
-        let mut inv = HashMap::new();
+        let mut inv = SlotMap::default();
         for (slot, st) in &kit {
             assert_eq!(run_restore(&mut inv, st.clone(), *slot), None, "slot {slot} rejected its item");
             assert_eq!(inv.get(slot), Some(st), "slot {slot} does not hold its own item");
@@ -27860,7 +27860,7 @@ mod qol_death_restore_tests {
     fn qol_death_restore_occupied_hotbar_relocates_collider_and_conserves() {
         let sword = item("diamond_sword");
         let cobble = item("cobblestone");
-        let mut inv = HashMap::from([(36i16, stack(cobble, 64)), (9, stack(cobble, 10))]);
+        let mut inv = SlotMap::from_iter([(36i16, stack(cobble, 64)), (9, stack(cobble, 10))]);
         assert_eq!(run_restore(&mut inv, stack(sword, 1), 36), None);
         assert_eq!(inv.get(&36), Some(&stack(sword, 1)));
         // Hotbar-first order: 37 is the first free storage slot.
@@ -27878,7 +27878,7 @@ mod qol_death_restore_tests {
         let netherite = item("netherite_boots");
         let leather = item("leather_boots");
         let dirt = item("dirt");
-        let mut inv = HashMap::from([(8i16, stack(leather, 1)), (36, stack(dirt, 64))]);
+        let mut inv = SlotMap::from_iter([(8i16, stack(leather, 1)), (36, stack(dirt, 64))]);
         assert_eq!(run_restore(&mut inv, stack(netherite, 1), 8), None);
         assert_eq!(inv.get(&8), Some(&stack(netherite, 1)));
         assert_eq!(inv.get(&37), Some(&stack(leather, 1)));
@@ -27892,7 +27892,7 @@ mod qol_death_restore_tests {
     fn qol_death_restore_occupied_offhand_relocates_and_conserves() {
         let shield = item("shield");
         let torch = item("torch");
-        let mut inv = HashMap::from([(45i16, stack(torch, 20))]);
+        let mut inv = SlotMap::from_iter([(45i16, stack(torch, 20))]);
         assert_eq!(run_restore(&mut inv, stack(shield, 1), 45), None);
         assert_eq!(inv.get(&45), Some(&stack(shield, 1)));
         assert_eq!(inv.get(&36), Some(&stack(torch, 20)));
@@ -27904,7 +27904,7 @@ mod qol_death_restore_tests {
     #[test]
     fn qol_death_restore_merge_fills_original_slot_then_overflows() {
         let dirt = item("dirt");
-        let mut inv = HashMap::from([(36i16, stack(dirt, 60))]);
+        let mut inv = SlotMap::from_iter([(36i16, stack(dirt, 60))]);
         assert_eq!(run_restore(&mut inv, stack(dirt, 10), 36), None);
         assert_eq!(inv.get(&36), Some(&stack(dirt, 64)));
         assert_eq!(inv.get(&37), Some(&stack(dirt, 6)));
@@ -27916,7 +27916,7 @@ mod qol_death_restore_tests {
     #[test]
     fn qol_death_restore_unstackable_collision_with_self_inserts_elsewhere() {
         let helmet = item("iron_helmet");
-        let mut inv = HashMap::from([(5i16, stack(helmet, 1))]);
+        let mut inv = SlotMap::from_iter([(5i16, stack(helmet, 1))]);
         assert_eq!(run_restore(&mut inv, stack(helmet, 1), 5), None);
         assert_eq!(inv.get(&5), Some(&stack(helmet, 1)));
         assert_eq!(inv.get(&36), Some(&stack(helmet, 1)));
@@ -27932,7 +27932,7 @@ mod qol_death_restore_tests {
         let sword = item("diamond_sword");
         let netherite = item("netherite_boots");
         let leather = item("leather_boots");
-        let mut inv: HashMap<i16, Stack> = (9..=44).map(|s| (s, stack(dirt, 64))).collect();
+        let mut inv: SlotMap = (9..=44).map(|s| (s, stack(dirt, 64))).collect();
         inv.insert(8, stack(leather, 1));
         let before = inv.clone();
         assert_eq!(
@@ -27955,7 +27955,7 @@ mod qol_death_restore_tests {
     #[test]
     fn qol_death_restore_full_inventory_partial_merge_keeps_exact_remainder() {
         let dirt = item("dirt");
-        let mut inv: HashMap<i16, Stack> = (9..=44).map(|s| (s, stack(dirt, 64))).collect();
+        let mut inv: SlotMap = (9..=44).map(|s| (s, stack(dirt, 64))).collect();
         inv.insert(20, stack(dirt, 63));
         assert_eq!(
             run_restore(&mut inv, stack(dirt, 10), 20),
@@ -27977,18 +27977,18 @@ mod qol_death_restore_tests {
         let helmet = item("diamond_helmet");
         let dirt = item("dirt");
         for slot in [-1i16, 0, 2, 4, 46, 100] {
-            let mut inv = HashMap::new();
+            let mut inv = SlotMap::default();
             assert_eq!(run_restore(&mut inv, stack(dirt, 5), slot), None);
-            assert_eq!(inv, HashMap::from([(36i16, stack(dirt, 5))]), "slot {slot}");
+            assert_eq!(inv, SlotMap::from_iter([(36i16, stack(dirt, 5))]), "slot {slot}");
         }
         // A helmet hinted for the boots slot is not a legal target either.
-        let mut inv = HashMap::new();
+        let mut inv = SlotMap::default();
         assert_eq!(run_restore(&mut inv, stack(helmet, 1), 8), None);
-        assert_eq!(inv, HashMap::from([(36i16, stack(helmet, 1))]));
+        assert_eq!(inv, SlotMap::from_iter([(36i16, stack(helmet, 1))]));
         // ...while it is legal for its own slot.
-        let mut inv = HashMap::new();
+        let mut inv = SlotMap::default();
         assert_eq!(run_restore(&mut inv, stack(helmet, 1), 5), None);
-        assert_eq!(inv, HashMap::from([(5i16, stack(helmet, 1))]));
+        assert_eq!(inv, SlotMap::from_iter([(5i16, stack(helmet, 1))]));
     }
 
     /// The gating: off by default, owner-name match required, and the table
@@ -28089,7 +28089,7 @@ mod qol_death_restore_tests {
         assert!(!death_slot_restore_enabled());
         drop_tick();
         let inv = client.inv.lock_unpoison().clone();
-        assert_eq!(inv, HashMap::from([(36i16, stack(sword, 1))]), "hint applied while disabled");
+        assert_eq!(inv, SlotMap::from_iter([(36i16, stack(sword, 1))]), "hint applied while disabled");
     }
 
     /// Live path, enabled: Bob picking up Alice's death drop is a normal
@@ -28105,7 +28105,7 @@ mod qol_death_restore_tests {
         push_death_drop(7780, sword, 1, "alice", 20);
         drop_tick();
         let inv = client.inv.lock_unpoison().clone();
-        assert_eq!(inv, HashMap::from([(36i16, stack(sword, 1))]), "foreign pickup used the hint");
+        assert_eq!(inv, SlotMap::from_iter([(36i16, stack(sword, 1))]), "foreign pickup used the hint");
         // The hint outlives the pickup attempt: the entity is gone but the
         // table retired it with the drop.
         assert!(death_slot_hints().map.is_empty());
@@ -28154,7 +28154,7 @@ mod qol_death_restore_tests {
             let max = item_stack_max(it, &comps).clamp(1, 64) as u64;
             (it, (1 + next() % max).min(u64::from(u8::MAX)) as u8, comps)
         };
-        let mut inv: HashMap<i16, Stack> = HashMap::new();
+        let mut inv: SlotMap = SlotMap::default();
         let mut ground: Vec<Stack> = Vec::new();
         let mut steps = 0;
         while steps < 500 {
@@ -33677,9 +33677,9 @@ mod s5_multidim_tests {
             let mut all = unified_block_entities().lock_unpoison();
             all.insert_container_items(
                 (DimId::Nether, pos.0, pos.1, pos.2),
-                HashMap::from([(0i16, stack.clone())]),
+                SlotMap::from_iter([(0i16, stack.clone())]),
             );
-            all.insert_container_items(ow_block(pos), HashMap::from([(1i16, stack.clone())]));
+            all.insert_container_items(ow_block(pos), SlotMap::from_iter([(1i16, stack.clone())]));
         }
         {
             let all = unified_block_entities().lock_unpoison();
@@ -33735,7 +33735,7 @@ mod s5_multidim_tests {
             let mut all = unified_block_entities().lock_unpoison();
             all.insert_container_items(
                 (DimId::Nether, hx, hy, hz),
-                HashMap::from([(0i16, (803i64, 5u8, Vec::new()) as Stack)]),
+                SlotMap::from_iter([(0i16, (803i64, 5u8, Vec::new()) as Stack)]),
             );
         }
         assert!(hopper_push_dim(DimId::Nether, hx, hy, hz, dst));
@@ -33809,7 +33809,7 @@ mod s5_multidim_tests {
             let mut all = unified_block_entities().lock_unpoison();
             all.insert_container_items(
                 (DimId::Nether, hx, hy, hz),
-                HashMap::from([(0i16, (803i64, 5u8, Vec::new()) as Stack)]),
+                SlotMap::from_iter([(0i16, (803i64, 5u8, Vec::new()) as Stack)]),
             );
         }
         let e2 = hopper_probe_epoch_in_dim(DimId::Overworld, hx, hy, hz, dst);
@@ -33818,7 +33818,7 @@ mod s5_multidim_tests {
             let mut all = unified_block_entities().lock_unpoison();
             all.insert_container_items(
                 ow_block((hx, hy, hz)),
-                HashMap::from([(0i16, (803i64, 5u8, Vec::new()) as Stack)]),
+                SlotMap::from_iter([(0i16, (803i64, 5u8, Vec::new()) as Stack)]),
             );
         }
         let e3 = hopper_probe_epoch_in_dim(DimId::Overworld, hx, hy, hz, dst);
@@ -33889,7 +33889,7 @@ mod s5_multidim_tests {
             let mut all = unified_block_entities().lock_unpoison();
             all.insert_container_items(
                 ow_block(pos),
-                HashMap::from([(0i16, (803i64, 3u8, Vec::new()) as Stack)]),
+                SlotMap::from_iter([(0i16, (803i64, 3u8, Vec::new()) as Stack)]),
             );
         }
         // First visit surfaces the seeded slot: one SetSlot frame.
@@ -34372,7 +34372,7 @@ mod audit1_s3_tests {
         out
     }
 
-    fn grid(entries: &[(i16, Stack)]) -> HashMap<i16, Stack> {
+    fn grid(entries: &[(i16, Stack)]) -> SlotMap {
         entries.iter().cloned().collect()
     }
 
@@ -34511,7 +34511,7 @@ mod audit1_s3_tests {
         assert_eq!(matched.output.1, 2, "map cloning output includes the consumed exemplar copy");
         assert_eq!(matched.output.2, filled.2);
 
-        let mut extending = HashMap::new();
+        let mut extending = SlotMap::default();
         for slot in 1..=9 {
             extending.insert(slot, item_stack("paper"));
         }
@@ -34571,7 +34571,7 @@ mod audit1_s3_tests {
         let mut potion = item_stack("lingering_potion");
         let contents = encode_potion_contents_payload(Some(7), None, &[]);
         potion.2.push((COMP_POTION_CONTENTS, contents.clone()));
-        let mut arrows = HashMap::new();
+        let mut arrows = SlotMap::default();
         for slot in 1..=9 {
             arrows.insert(slot, item_stack("arrow"));
         }
@@ -34851,7 +34851,7 @@ mod surv2_trials_furnaces_potions_tests {
         assert_eq!(FurnaceKind::BlastFurnace.menu_type(), 10);
 
         let (client, mut rx) = client_pair();
-        let inv = HashMap::new();
+        let inv = SlotMap::default();
         let slots = [Stack::default(), Stack::default(), Stack::default()];
         open_furnace_window_kind(&client, &inv, &slots, FurnaceKind::BlastFurnace);
         open_furnace_window_kind(&client, &inv, &slots, FurnaceKind::Smoker);
@@ -35692,7 +35692,7 @@ mod vanilla_1211_parity_tests {
         }
     }
 
-    fn grid3(cells: &[(i16, i16, i64)]) -> HashMap<i16, Stack> {
+    fn grid3(cells: &[(i16, i16, i64)]) -> SlotMap {
         cells
             .iter()
             .map(|&(x, y, item)| (y * 3 + x + 1, (item, 1, Vec::new())))
@@ -35740,7 +35740,7 @@ mod vanilla_1211_parity_tests {
                 item("bow"),
             ));
         }
-        let out = |g: &HashMap<i16, Stack>| json_craft_match(g, 3).map(|s| (s.0, s.1));
+        let out = |g: &SlotMap| json_craft_match(g, 3).map(|s| (s.0, s.1));
         // Unmirrored placements.
         assert_eq!(
             out(&grid3(&[(2, 0, planks), (1, 1, planks), (2, 1, planks), (0, 2, planks)])),
@@ -37789,11 +37789,11 @@ mod repair_item_tests {
         (item, count, comps)
     }
 
-    fn grid(first: Stack, second: Stack) -> HashMap<i16, Stack> {
-        HashMap::from([(1, first), (2, second)])
+    fn grid(first: Stack, second: Stack) -> SlotMap {
+        SlotMap::from_iter([(1, first), (2, second)])
     }
 
-    fn repaired(grid: &HashMap<i16, Stack>) -> Option<Stack> {
+    fn repaired(grid: &SlotMap) -> Option<Stack> {
         special_craft_match(grid, 2).map(|craft| craft.output)
     }
 
@@ -38137,7 +38137,7 @@ mod container_window_tests {
         c.eid = 6_120;
         placed(state, (dim, x, y, z), &c);
         let window = (ContainerKey::Block((dim, x, y, z)), None);
-        open_chest_for_client(&c, window, None, &HashMap::new(), "Shulker Box");
+        open_chest_for_client(&c, window, None, &SlotMap::default(), "Shulker Box");
         let (menu_type, total) = opened_window(&read_frames(&mut rx));
         c.menus.lock_unpoison().open_chest = None;
         c.menus.lock_unpoison().chest_sync = None;
@@ -38338,7 +38338,7 @@ mod a3_click_type_parity_tests {
 
         let _guard = crate::world_guard();
 
-        let mut map = HashMap::new();
+        let mut map = SlotMap::default();
         let mut source = stack(1, 5);
         assert!(move_item_stack_to(
             &mut map,
@@ -38360,7 +38360,7 @@ mod a3_click_type_parity_tests {
 
         let _guard = crate::world_guard();
 
-        let mut map = HashMap::new();
+        let mut map = SlotMap::default();
         let mut source = stack(1, 3);
         assert!(move_item_stack_to(
             &mut map,
@@ -38378,7 +38378,7 @@ mod a3_click_type_parity_tests {
 
         let _guard = crate::world_guard();
 
-        let mut map = HashMap::new();
+        let mut map = SlotMap::default();
         map.insert(10, stack(1, 32));
         map.insert(11, stack(2, 5));
         let mut source = stack(1, 64);
@@ -38402,7 +38402,7 @@ mod a3_click_type_parity_tests {
 
         let _guard = crate::world_guard();
 
-        let mut map = HashMap::new();
+        let mut map = SlotMap::default();
         for key in LIVE_MAIN_SLOTS {
             map.insert(key, stack(9, 64));
         }
@@ -38422,7 +38422,7 @@ mod a3_click_type_parity_tests {
 
         let _guard = crate::world_guard();
 
-        let mut inventory: HashMap<i16, Stack> = HashMap::new();
+        let mut inventory: SlotMap = SlotMap::default();
         let mut cursor = Stack::default();
         let thrown = RefCell::new(Vec::new());
         let mut drop_item = |stack: Stack| thrown.borrow_mut().push(stack);
@@ -38478,7 +38478,7 @@ mod a3_click_type_parity_tests {
 
         let _guard = crate::world_guard();
 
-        let mut inventory: HashMap<i16, Stack> = HashMap::new();
+        let mut inventory: SlotMap = SlotMap::default();
         let mut cursor = Stack::default();
         let dropped = RefCell::new(Vec::new());
         let mut drop_item = |stack: Stack| dropped.borrow_mut().push(stack);
@@ -38529,7 +38529,7 @@ mod a3_click_type_parity_tests {
 
         let _guard = crate::world_guard();
 
-        let mut inventory: HashMap<i16, Stack> = HashMap::new();
+        let mut inventory: SlotMap = SlotMap::default();
         inventory.insert(37, stack(3, 12));
         let mut cursor = Stack::default();
         let dropped = RefCell::new(Vec::new());
@@ -38590,7 +38590,7 @@ mod a3_click_type_parity_tests {
 
         let _guard = crate::world_guard();
 
-        let mut inventory: HashMap<i16, Stack> = HashMap::new();
+        let mut inventory: SlotMap = SlotMap::default();
         inventory.insert(38, stack(5, 4));
         let mut cursor = Stack::default();
         let dropped = RefCell::new(Vec::new());
@@ -38620,7 +38620,7 @@ mod a3_click_type_parity_tests {
 
         // A full inventory cannot take the displaced stack, so vanilla's
         // `Inventory.add` failure turns into `Player.drop`.
-        let mut inventory: HashMap<i16, Stack> = HashMap::new();
+        let mut inventory: SlotMap = SlotMap::default();
         for key in LIVE_PLAYER_SLOTS {
             inventory.insert(key, stack(99, 64));
         }
@@ -38652,7 +38652,7 @@ mod a3_click_type_parity_tests {
 
         let _guard = crate::world_guard();
 
-        let mut inventory: HashMap<i16, Stack> = HashMap::new();
+        let mut inventory: SlotMap = SlotMap::default();
         inventory.insert(20, stack(6, 3));
         inventory.insert(21, stack(9, 7));
         inventory.insert(40, stack(6, 4));
@@ -38679,7 +38679,7 @@ mod a3_click_type_parity_tests {
 
         let _guard = crate::world_guard();
 
-        let mut inventory: HashMap<i16, Stack> = HashMap::new();
+        let mut inventory: SlotMap = SlotMap::default();
         inventory.insert(20, stack(6, 3));
         inventory.insert(40, stack(6, 4));
         let mut cursor = stack(6, 50);
@@ -39484,7 +39484,6 @@ mod vp5b_potion_registry_tests {
 mod vp5b_component_wire_tests {
     use super::*;
     use crate::effect_tests::client_pair_with_eid;
-    use std::collections::HashMap;
     use std::net::TcpStream;
     use std::time::{Duration, Instant};
 
@@ -39655,7 +39654,7 @@ mod vp5b_component_wire_tests {
             comp_get(&water.2, COMP_POTION_CONTENTS),
             Some(&[1u8, 0, 0, 0][..])
         );
-        let inv = HashMap::from([(9i16, stone.clone()), (10i16, water.clone())]);
+        let inv = SlotMap::from_iter([(9i16, stone.clone()), (10i16, water.clone())]);
         let trailing: &[Stack] = &[];
         send_live_contents(
             &mut client.sock.lock_unpoison(),

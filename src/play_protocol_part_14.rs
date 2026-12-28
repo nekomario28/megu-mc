@@ -314,7 +314,7 @@ fn place_ingredient_accepts(ingredient: &RbsIngredient, item: i64) -> bool {
 /// id and data components so `PlaceRecipe` cannot transmute items or duplicate
 /// custom components.
 fn place_recipe_pick_slot(
-    inv: &HashMap<i16, Stack>,
+    inv: &SlotMap,
     existing: Option<&Stack>,
     ingredient: &RbsIngredient,
 ) -> Option<(i16, i64, Comps)> {

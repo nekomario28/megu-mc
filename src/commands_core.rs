@@ -16325,7 +16325,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                         acts.insert(name.clone(), Arc::new(Actor {
                             name: name.clone(), eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
                             pos: Mutex::new((ctx.x, ctx.y, ctx.z)), look: Mutex::new(None),
-                            action: Mutex::new(""), held: Mutex::new((0, 0, Vec::new())), inv: Mutex::new(HashMap::new()),
+                            action: Mutex::new(""), held: Mutex::new((0, 0, Vec::new())), inv: Mutex::new(SlotMap::default()),
                         }));
                         format!("Spawned {}", name)
                     } else { format!("{} already spawned", name) }
@@ -18032,7 +18032,7 @@ mod p5f_parity_tests {
                     look: Mutex::new(None),
                     action: Mutex::new(""),
                     held: Mutex::new((0, 0, Vec::new())),
-                    inv: Mutex::new(HashMap::new()),
+                    inv: Mutex::new(SlotMap::default()),
                 }),
             );
         }
@@ -21102,7 +21102,7 @@ mod item_replace_dimension_tests {
         set_block_dim(DimId::Nether, pos.0, pos.1, pos.2, chest_state);
         unified_block_entities()
             .lock_unpoison()
-            .insert_container_items((DimId::Nether, pos.0, pos.1, pos.2), HashMap::new());
+            .insert_container_items((DimId::Nether, pos.0, pos.1, pos.2), SlotMap::default());
         assert_eq!(
             console("/execute in minecraft:the_nether run item replace block 1270 70 1270 container.3 with stone 7"),
             "executed 1 command(s)"
@@ -22251,7 +22251,7 @@ mod gcmd2c_tests {
         let stone = name_to_item("stone").expect("stone is a registry item");
         unified_block_entities()
             .lock_unpoison()
-            .insert_container_items(ow_block(pos), HashMap::from([(0, (stone, 3, Vec::new()))]));
+            .insert_container_items(ow_block(pos), SlotMap::from_iter([(0, (stone, 3, Vec::new()))]));
         let ctx = CmdCtx {
             me: None,
             x: 0.5,

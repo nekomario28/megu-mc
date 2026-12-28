@@ -4754,7 +4754,7 @@ fn grant_totem_effects(c: &Client, ef: &mut Vec<Eff>) {
 /// `calculateValue`'s three-stage fold on the registry base of `0.0`. Vanilla
 /// (`btn.eK` offsets 0..10) answers `Mth.floor(getAttributeValue(ARMOR))`, so a
 /// fractional 10.5 reduces as 10, never as 11.
-fn armor_pts_of(inv: &HashMap<i16, Stack>) -> i32 {
+fn armor_pts_of(inv: &SlotMap) -> i32 {
     let slots = [
         (5i16, ItemAttrSlotGroup::Head),
         (6, ItemAttrSlotGroup::Chest),
@@ -11249,7 +11249,7 @@ mod p1_combat_tests {
         // armor slot; a piece with an explicit component replaces its vanilla
         // default points entirely.
         let helm = name_to_item("iron_helmet").unwrap();
-        let mut inv = HashMap::new();
+        let mut inv = SlotMap::default();
         inv.insert(5i16, (helm, 1, Vec::new()));
         assert_eq!(armor_pts_of(&inv), 2);
         let boosted = (
@@ -11336,7 +11336,7 @@ mod p1_combat_tests {
         let _g = CombatGuard::new();
         let (client, _rx) = client_pair();
         let client = Arc::new(client);
-        let mut inv: HashMap<i16, Stack> = HashMap::new();
+        let mut inv: SlotMap = SlotMap::default();
         // The chestplate's vanilla 8 points come from the table (no component);
         // the helmet's explicit attribute_modifiers component replaces its
         // table row with a fractional 2.5, so the instance resolves to 10.5.
@@ -17284,7 +17284,7 @@ mod gp_fix4_item_facts_tests {
         let chest = piece("netherite_chestplate");
         let legs = piece("netherite_leggings");
         let boots = piece("netherite_boots");
-        let mut inv: HashMap<i16, Stack> = HashMap::new();
+        let mut inv: SlotMap = SlotMap::default();
         inv.insert(5, helm.clone());
         inv.insert(6, chest.clone());
         inv.insert(7, legs.clone());
@@ -17316,7 +17316,7 @@ mod gp_fix4_item_facts_tests {
             11.0
         );
         // An elytra carries no armour row at all: the chest slot stays at zero.
-        let mut elytra_inv: HashMap<i16, Stack> = HashMap::new();
+        let mut elytra_inv: SlotMap = SlotMap::default();
         elytra_inv.insert(6, piece("elytra"));
         assert_eq!(armor_pts_of(&elytra_inv), 0);
     }

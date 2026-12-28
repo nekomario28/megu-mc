@@ -2134,7 +2134,7 @@ fn sheep_dye_mix_color(color_a: u8, color_b: u8) -> Option<u8> {
     let dyes = [DyeColor::by_id(color_a)?, DyeColor::by_id(color_b)?];
     // `CraftingInput.of(2, 1, List.of(...))`: two cells, one item each, so a
     // two-wide grid is the smallest faithful match input.
-    let mut grid: HashMap<i16, Stack> = HashMap::new();
+    let mut grid: SlotMap = SlotMap::default();
     for (cell, dye) in [1i16, 2].into_iter().zip(dyes) {
         grid.insert(cell, (name_to_item(dye.item_id())?, 1, Vec::new()));
     }

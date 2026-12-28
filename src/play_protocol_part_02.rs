@@ -810,7 +810,7 @@ struct Client {
     teleport: Mutex<connection_limits::TeleportSync>,
     hp: Mutex<f32>,
     sock: Mutex<TcpStream>,
-    inv: Mutex<HashMap<i16, Stack>>,
+    inv: Mutex<SlotMap>,
     cursor: Mutex<Stack>,
     menus: Mutex<ClientMenus>,
     open_table: std::sync::atomic::AtomicBool,
@@ -1531,7 +1531,7 @@ fn container_state_stale(me: &Client, wid: u8, click_state_id: i32) -> bool {
 /// produces during `placeNewPlayer`: stateId, 46 slots, carried item. Built
 /// without a `Client` so the join burst can emit it before registration.
 fn container_content_body_zero(
-    inv: &HashMap<i16, Stack>,
+    inv: &SlotMap,
     cursor: &Stack,
     state_id: i32,
 ) -> Vec<u8> {
@@ -1847,12 +1847,12 @@ fn live_result_preview(c: &Client, session: &mut LiveMenuSession) -> Stack {
 }
 #[derive(Default)]
 struct LiveResultTake {
-    output: Option<Stack>, inventory: Option<HashMap<i16, Stack>>, offer: bool,
+    output: Option<Stack>, inventory: Option<SlotMap>, offer: bool,
     wear_anvil: bool, anvil_used: bool, grind_xp: i64, carto_state: Option<MapState>,
     crafted: Vec<Stack>,
 }
 fn live_take_result_raw(
-    c: &Client, session: &mut LiveMenuSession, inventory: &HashMap<i16, Stack>,
+    c: &Client, session: &mut LiveMenuSession, inventory: &SlotMap,
     quick_move: bool, receive: &mut dyn FnMut(&Stack) -> bool,
 ) -> LiveResultTake {
     let mut out = LiveResultTake::default();
@@ -1969,7 +1969,7 @@ fn apply_live_result_world(c: &Client, session: &LiveMenuSession, grind_xp: i64,
     }
 }
 fn take_live_result_into_effects(
-    c: &Client, session: &mut LiveMenuSession, inventory: &HashMap<i16, Stack>, fx: &mut LiveSlotEffects,
+    c: &Client, session: &mut LiveMenuSession, inventory: &SlotMap, fx: &mut LiveSlotEffects,
 ) -> Option<Stack> {
     let mut receive = |_: &Stack| true;
     let take = live_take_result_raw(c, session, inventory, false, &mut receive);
@@ -1984,7 +1984,7 @@ fn live_window_slot_count(session: &LiveMenuSession, slots: i16) -> i16 {
     slots + if matches!(session.menu, LiveMenu::Crafter) { 37 } else { 36 }
 }
 fn live_window_stack(
-    session: &mut LiveMenuSession, inventory: &HashMap<i16, Stack>,
+    session: &mut LiveMenuSession, inventory: &SlotMap,
     slot: i16, slots: i16, output: i16,
 ) -> Option<Stack> {
     if slot < 0 { return None; }
@@ -1996,7 +1996,7 @@ fn live_window_stack(
     None
 }
 fn live_quick_craft(
-    c: &Client, session: &mut LiveMenuSession, inventory: &mut HashMap<i16, Stack>,
+    c: &Client, session: &mut LiveMenuSession, inventory: &mut SlotMap,
     cursor: &mut Stack, slot: i16, button: i8, slots: i16, output: i16,
 ) -> LiveSlotEffects {
     let mut fx = LiveSlotEffects::default();
@@ -2065,7 +2065,7 @@ fn live_quick_craft(
 }
 fn live_swap_clone_throw(
     c: &Client, session: &mut LiveMenuSession, slots: i16, output: i16,
-    inventory: &mut HashMap<i16, Stack>, cursor: &mut Stack, slot: i16,
+    inventory: &mut SlotMap, cursor: &mut Stack, slot: i16,
     click: ClickType, button: i8, creative: bool, selected: i16, drop_item: &mut dyn FnMut(Stack),
 ) -> LiveSlotEffects {
     let mut fx = LiveSlotEffects::default();
@@ -2134,7 +2134,7 @@ fn live_swap_clone_throw(
 }
 fn live_pickup_all_live(
     c: &Client, session: &mut LiveMenuSession, slots: i16, output: i16,
-    inventory: &mut HashMap<i16, Stack>, cursor: &mut Stack, slot: i16, button: i8,
+    inventory: &mut SlotMap, cursor: &mut Stack, slot: i16, button: i8,
 ) -> LiveSlotEffects {
     let mut fx = LiveSlotEffects::default();
     if matches!(session.menu, LiveMenu::Merchant(..)) || cursor.1 == 0 { return fx; }
@@ -2306,7 +2306,7 @@ fn window0_swap_click(me: &Arc<Client>, slot: i16, hand_slot: i16) -> bool {
     }
     changed
 }
-fn window0_quick_move_slot(inv: &mut HashMap<i16, Stack>, grid: &mut HashMap<i16, Stack>, slot: i16) {
+fn window0_quick_move_slot(inv: &mut SlotMap, grid: &mut SlotMap, slot: i16) {
     if (1..=4).contains(&slot) {
         if let Some(stack) = grid.remove(&slot) {
             let rem = move_to_slots_retry(inv, 9..=44, stack);
@@ -2406,7 +2406,7 @@ mod lane_3_fix_6_tests {
         let mut session = LiveMenuSession { id: 4, state_id: 0, anchor: None,
             menu: LiveMenu::Anvil(AnvilMenu::default()), sent_container: Vec::new(),
             quickcraft: QuickCraftState::default() };
-        let (mut inv, mut cursor) = (HashMap::new(), stack("stone", 7));
+        let (mut inv, mut cursor) = (SlotMap::default(), stack("stone", 7));
         live_quick_craft(&client, &mut session, &mut inv, &mut cursor, -999, 0, 3, 2);
         live_quick_craft(&client, &mut session, &mut inv, &mut cursor, 0, 1, 3, 2);
         live_quick_craft(&client, &mut session, &mut inv, &mut cursor, 1, 1, 3, 2);

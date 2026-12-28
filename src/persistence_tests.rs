@@ -790,8 +790,8 @@ fn anvil_scoreboard_dat_round_trips_objectives_scores_slots_and_teams() {
 fn anvil_persist_player_save() -> PlayerSave {
     PlayerSave {
         position: (DimId::Overworld, 0.5, 64.0, 0.5, 0.0, 0.0),
-        inventory: HashMap::new(),
-        ender_chest: HashMap::new(),
+        inventory: SlotMap::default(),
+        ender_chest: SlotMap::default(),
         held: 0,
         health: 20.0,
         absorption: 0.0,

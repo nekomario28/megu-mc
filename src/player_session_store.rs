@@ -82,8 +82,8 @@ pub(crate) struct ClientMenus {
     pub(crate) open_chest: Option<(ContainerKey, Option<ContainerKey>)>,
     pub(crate) chest_sync: Option<ChestSyncState>,
     pub(crate) open_furnace: Option<DimBlockPos>,
-    pub(crate) craft: HashMap<i16, Stack>,
-    pub(crate) craft9: HashMap<i16, Stack>,
+    pub(crate) craft: SlotMap,
+    pub(crate) craft9: SlotMap,
     pub(crate) use_on_resend: Option<(DimId, i32, i32, i32, i64)>,
 }
 
@@ -133,11 +133,11 @@ impl Client {
         StoreGuard::new(self.menus.lock_unpoison(), |s| &s.chest_sync, |s| &mut s.chest_sync)
     }
     #[inline]
-    pub(crate) fn craft_guard(&self) -> StoreGuard<'_, ClientMenus, HashMap<i16, Stack>> {
+    pub(crate) fn craft_guard(&self) -> StoreGuard<'_, ClientMenus, SlotMap> {
         StoreGuard::new(self.menus.lock_unpoison(), |s| &s.craft, |s| &mut s.craft)
     }
     #[inline]
-    pub(crate) fn craft9_guard(&self) -> StoreGuard<'_, ClientMenus, HashMap<i16, Stack>> {
+    pub(crate) fn craft9_guard(&self) -> StoreGuard<'_, ClientMenus, SlotMap> {
         StoreGuard::new(self.menus.lock_unpoison(), |s| &s.craft9, |s| &mut s.craft9)
     }
     #[inline]

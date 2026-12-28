@@ -1087,7 +1087,7 @@ impl MerchantMenu {
         &mut self,
         index: i32,
         offers: &[MerchantOffer],
-        inventory: &mut HashMap<i16, Stack>,
+        inventory: &mut SlotMap,
         items: &MerchantItems<'_>,
     ) {
         self.selection_hint = index;
@@ -1178,7 +1178,7 @@ const MERCHANT_INVENTORY_SLOTS: std::ops::RangeInclusive<i16> = 9..=44;
 
 fn return_merchant_payment(
     payment: &mut Stack,
-    inventory: &mut HashMap<i16, Stack>,
+    inventory: &mut SlotMap,
     items: &MerchantItems<'_>,
 ) -> bool {
     let original_count = payment.1;
@@ -1208,7 +1208,7 @@ fn return_merchant_payment(
 fn fill_merchant_payment(
     payment: &mut Stack,
     cost: &ItemCost,
-    inventory: &mut HashMap<i16, Stack>,
+    inventory: &mut SlotMap,
     items: &MerchantItems<'_>,
 ) {
     for slot in MERCHANT_INVENTORY_SLOTS {
@@ -10840,7 +10840,7 @@ mod villager_raid_tests {
         };
         let explicit_default = (WHEAT, 30, vec![(1, vec![64])]);
         let variant = (WHEAT, 7, vec![(COMP_UNBREAKABLE, vec![1])]);
-        let mut inventory = HashMap::from([
+        let mut inventory = SlotMap::from_iter([
             (9, explicit_default),
             (10, variant.clone()),
             (11, stack(WHEAT, 40)),
@@ -10852,7 +10852,7 @@ mod villager_raid_tests {
         assert_eq!(menu.payments, [stack(WHEAT, 64), stack(BOOK, 3)]);
         assert_eq!(
             inventory,
-            HashMap::from([
+            SlotMap::from_iter([
                 (10, variant),
                 (11, stack(WHEAT, 6)),
                 (44, stack(EMERALD, 2)),
@@ -10870,7 +10870,7 @@ mod villager_raid_tests {
         };
         let mut inventory = (9..=44)
             .map(|slot| (slot, stack(EMERALD, 64)))
-            .collect::<HashMap<_, _>>();
+            .collect::<SlotMap>();
         inventory.insert(44, stack(WHEAT, 62));
         inventory.insert(43, stack(WHEAT, 63));
         menu.select_trade(0, &[offer()], &mut inventory, &items());
@@ -10954,7 +10954,7 @@ mod villager_raid_tests {
             },
         ]);
         let mut menu = MerchantMenu::default();
-        let mut inventory = HashMap::from([(9, stack(WHEAT, 64)), (10, stack(BOOK, 4))]);
+        let mut inventory = SlotMap::from_iter([(9, stack(WHEAT, 64)), (10, stack(BOOK, 4))]);
 
         menu.select_trade(0, &villager.offers, &mut inventory, &items());
         assert_eq!(menu.payments, [stack(WHEAT, 64), stack(BOOK, 4)]);
@@ -10978,13 +10978,13 @@ mod villager_raid_tests {
             payments: [stack(WHEAT, 20), stack(BOOK, 2)],
             selection_hint: 1,
         };
-        let mut inventory = HashMap::from([(9, stack(WHEAT, 51))]);
+        let mut inventory = SlotMap::from_iter([(9, stack(WHEAT, 51))]);
         assert_eq!(menu.active_offer(&offers, &items()), None);
         for index in [-1, 2, i32::MAX] {
             menu.select_trade(index, &offers, &mut inventory, &items());
             assert_eq!(menu.active_offer(&offers, &items()), Some(0));
             assert_eq!(menu.payments, [stack(WHEAT, 20), stack(BOOK, 2)]);
-            assert_eq!(inventory, HashMap::from([(9, stack(WHEAT, 51))]));
+            assert_eq!(inventory, SlotMap::from_iter([(9, stack(WHEAT, 51))]));
         }
     }
 

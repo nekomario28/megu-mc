@@ -129,9 +129,9 @@
             teleport: Mutex::new(Default::default()),
             hp: Mutex::new(20.0),
             sock: Mutex::new(stream),
-            inv: Mutex::new(HashMap::new()),
+            inv: Mutex::new(SlotMap::default()),
             cursor: Mutex::new((0, 0, Vec::new())),
-            menus: Mutex::new(ClientMenus { drag: (0, Vec::new()), open_chest: None, chest_sync: None, open_furnace: None, craft: HashMap::new(), craft9: HashMap::new(), use_on_resend: None }),
+            menus: Mutex::new(ClientMenus { drag: (0, Vec::new()), open_chest: None, chest_sync: None, open_furnace: None, craft: SlotMap::default(), craft9: SlotMap::default(), use_on_resend: None }),
             open_table: std::sync::atomic::AtomicBool::new(false),
             actions: Mutex::new(ClientActions { bow_draw: None, dig: None, eat_start: None, last_melee: Instant::now() - Duration::from_secs(10), shield_cd: Instant::now() - Duration::from_secs(10), pearl_cd: Instant::now() - Duration::from_secs(10), portal_at: None, sleeping: None }),
             blocking: std::sync::atomic::AtomicBool::new(false),
@@ -1026,19 +1026,19 @@
         let _guard = crate::world_guard();
 
         let dirt = name_to_item("dirt").unwrap();
-        let mut inv = HashMap::new();
+        let mut inv = SlotMap::default();
         // Held slot itself empty -> stays put.
         assert_eq!(suitable_hotbar_slot(&inv, 3), 3);
         // Occupied held -> next empty scanning forward.
         inv.insert(39i16, (dirt, 1, Vec::new())); // hotbar 3
         assert_eq!(suitable_hotbar_slot(&inv, 3), 4);
         // Scan wraps: held 8 and hotbar 0 taken -> hotbar 1.
-        let mut inv = HashMap::new();
+        let mut inv = SlotMap::default();
         inv.insert(44i16, (dirt, 1, Vec::new()));
         inv.insert(36i16, (dirt, 1, Vec::new()));
         assert_eq!(suitable_hotbar_slot(&inv, 8), 1);
         // Full plain hotbar -> the held slot itself.
-        let mut inv = HashMap::new();
+        let mut inv = SlotMap::default();
         for i in 0..9i16 {
             inv.insert(held_player_menu_slot(i), (dirt, 1, Vec::new()));
         }

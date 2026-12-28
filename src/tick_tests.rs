@@ -484,7 +484,7 @@ fn m2_crafting_log_to_planks_uses_item_registry_ids() {
         let want = if log == "bamboo_block" { 2 } else { 4 };
         assert_eq!(planks_yield_for_log(log_id), Some((plank_id, want)), "{log}");
         assert!(tag_planks(plank_id), "{plank}");
-        let grid = HashMap::from([(1i16, (log_id, 1u8, Vec::new()))]);
+        let grid = SlotMap::from_iter([(1i16, (log_id, 1u8, Vec::new()))]);
         assert_eq!(craft_result(&grid), Some((plank_id, want, Vec::new())), "{log}");
     }
     assert!(!tag_planks(name_to_item("tuff_wall").unwrap()));
@@ -826,7 +826,7 @@ struct WorldSnapshot {
     scheduled_blocks: scheduled_ticks::ScheduledTicks,
     generated_fluids: Option<GeneratedFluidOwner>,
     unified_block_entities: BlockEntityStore,
-    entity_containers: HashMap<EntityContainerKey, HashMap<i16, Stack>>,
+    entity_containers: HashMap<EntityContainerKey, SlotMap>,
     generated_leaves: Vec<worldgen::GeneratedTick>,
     generation_effects: worldgen::GenerationEffectsIsolationSnapshot,
     gen_seq: u64,
@@ -1615,7 +1615,7 @@ fn pickup_tick_drains_across_selected_offhand_then_hotbar() {
     );
     assert_eq!(
         actual,
-        HashMap::from([
+        SlotMap::from_iter([
             (40, (stone, 64, vec![])),
             (45, (stone, 64, vec![])),
             (36, (stone, 62, vec![])),
@@ -1719,10 +1719,10 @@ fn pickup_tick_tries_the_next_player_but_never_inserts_a_stale_stack() {
                     "creative fallback consumes the entity before the next player"
                 );
             } else {
-                assert_eq!(b, HashMap::from([(36, (stone, 10, vec![]))]));
+                assert_eq!(b, SlotMap::from_iter([(36, (stone, 10, vec![]))]));
             }
         } else {
-            assert_eq!(a, HashMap::from([(36, (stone, 10, vec![]))]));
+            assert_eq!(a, SlotMap::from_iter([(36, (stone, 10, vec![]))]));
             assert!(b.is_empty(), "a stale candidate duplicated the item");
         }
     }
@@ -2042,7 +2042,7 @@ fn pickup_tick_delay_keeps_the_next_player_eligible() {
     );
     assert_eq!(
         *second.inv.lock_unpoison(),
-        HashMap::from([(36, (stone, 10, vec![]))]),
+        SlotMap::from_iter([(36, (stone, 10, vec![]))]),
         "the next eligible player must receive the aged drop"
     );
     assert_eq!(
@@ -2261,7 +2261,7 @@ fn pickup_tick_enforces_target_uuid_over_closer_non_target() {
         look: Mutex::new(None),
         action: Mutex::new(""),
         held: Mutex::new((0, 0, Vec::new())),
-        inv: Mutex::new(HashMap::new()),
+        inv: Mutex::new(SlotMap::default()),
     });
     actors().lock_unpoison().insert("bot".into(), actor.clone());
     *clients().lock_unpoison() = vec![closer.clone()];
@@ -2406,7 +2406,7 @@ fn region_membership_matches_hot_plus_skirt_across_input_changes() {
                 look: Mutex::new(None),
                 action: Mutex::new(""),
                 held: Mutex::new((0, 0, Vec::new())),
-                inv: Mutex::new(HashMap::new()),
+                inv: Mutex::new(SlotMap::default()),
             }),
         );
     }
@@ -2467,7 +2467,7 @@ fn region_membership_matches_hot_plus_skirt_across_input_changes() {
                     look: Mutex::new(None),
                     action: Mutex::new(""),
                     held: Mutex::new((0, 0, Vec::new())),
-                    inv: Mutex::new(HashMap::new()),
+                    inv: Mutex::new(SlotMap::default()),
                 }),
             );
         }
@@ -2550,7 +2550,7 @@ fn refresh_hot_skips_rebuild_while_inputs_are_unchanged() {
             look: Mutex::new(None),
             action: Mutex::new(""),
             held: Mutex::new((0, 0, Vec::new())),
-            inv: Mutex::new(HashMap::new()),
+            inv: Mutex::new(SlotMap::default()),
         }),
     );
     refresh_hot();
@@ -3371,7 +3371,7 @@ fn profile_game_tick() {
                     look: Mutex::new(None),
                     action: Mutex::new(""),
                     held: Mutex::new((0, 0, Vec::new())),
-                    inv: Mutex::new(HashMap::new()),
+                    inv: Mutex::new(SlotMap::default()),
                 }),
             );
         }
@@ -8392,7 +8392,7 @@ fn breaking_a_chest_drops_each_stack_once_and_leaves_no_entry() {
     let iron = name_to_item("iron_ingot").unwrap();
     let gold = name_to_item("gold_ingot").unwrap();
     set_block(pos.0, pos.1, pos.2, chest_state("chest"));
-    let mut slots: HashMap<i16, Stack> = HashMap::new();
+    let mut slots: SlotMap = SlotMap::default();
     slots.insert(0, (iron, 5, Vec::new()));
     slots.insert(7, (gold, 2, Vec::new()));
     slots.insert(9, (0, 0, Vec::new()));
@@ -8481,7 +8481,7 @@ fn chest_pairing_states_and_contents_survive_a_save_and_load() {
         Some((right, left)),
         "the pair is re-derived from the reloaded states"
     );
-    let containers: HashMap<DimBlockPos, HashMap<i16, Stack>> = {
+    let containers: HashMap<DimBlockPos, SlotMap> = {
         let store = unified_block_entities()
             .lock_unpoison();
         store
@@ -8751,9 +8751,9 @@ fn chest_contract_multi_viewer_broadcast_changes() {
     let (v3, mut r3) = fast_chest_viewer(103, other);
     let audience = [v1.clone(), v2.clone(), v3.clone()];
 
-    open_chest_for_client(&v1, win, None, &HashMap::new(), "Chest");
-    open_chest_for_client(&v2, win, None, &HashMap::new(), "Chest");
-    open_chest_for_client(&v3, other_win, None, &HashMap::new(), "Chest");
+    open_chest_for_client(&v1, win, None, &SlotMap::default(), "Chest");
+    open_chest_for_client(&v2, win, None, &SlotMap::default(), "Chest");
+    open_chest_for_client(&v3, other_win, None, &SlotMap::default(), "Chest");
     // Drain initial 0x33 + 0x13 packets.
     assert!(frames_on(&mut r1).iter().any(|(pid, _)| *pid == 0x33));
     assert!(frames_on(&mut r2).iter().any(|(pid, _)| *pid == 0x33));
@@ -8849,7 +8849,7 @@ fn chest_contract_recheck_openers_reach_and_lid_close() {
     // For survival (`4.5 + 4.0 = 8.5`), eye at z = 69.40 gives dz = 8.40, dy = 0.62 -> dist = 8.423 < 8.5.
     *v1.pos_guard() = (89.5, f64::from(y), 69.40, 0.0, 0.0, true);
     let before = chest_opener_snapshot(&audience, &[right, left]);
-    open_chest_for_client(&v1, win, None, &HashMap::new(), "Chest");
+    open_chest_for_client(&v1, win, None, &SlotMap::default(), "Chest");
     sync_chest_openers(&audience, &before);
     let _ = frames_on(&mut r1);
     assert_eq!(
@@ -8893,7 +8893,7 @@ fn chest_contract_recheck_openers_reach_and_lid_close() {
     // Double chest: within 8.5 of `right` (x = 97.5 -> dx = 7.5) but > 8.5 from `left` (dx = 8.5)
     // must still fail `CompoundContainer.stillValid` and close.
     *v1.pos_guard() = (97.5, f64::from(y), 60.5, 0.0, 0.0, true);
-    open_chest_for_client(&v1, win, None, &HashMap::new(), "Chest");
+    open_chest_for_client(&v1, win, None, &SlotMap::default(), "Chest");
     let _ = frames_on(&mut r1);
     chest_viewer_tick_on(&audience);
     assert!(
@@ -8906,7 +8906,7 @@ fn chest_contract_recheck_openers_reach_and_lid_close() {
     // Crouching eye height (1.27 vs 1.62) affects vertical reach cleanly.
     *v1.pos_guard() = (89.5, f64::from(y) + 7.89, 60.5, 0.0, 0.0, true);
     v1.sneaking.set(true);
-    open_chest_for_client(&v1, win, None, &HashMap::new(), "Chest");
+    open_chest_for_client(&v1, win, None, &SlotMap::default(), "Chest");
     let _ = frames_on(&mut r1);
     chest_viewer_tick_on(&audience);
     assert!(
@@ -8931,7 +8931,7 @@ fn chest_contract_recheck_openers_reach_and_lid_close() {
     );
     let ek = ender_container_key(&v1.uuid);
     *v1.pos_guard() = (88.5, f64::from(y), 60.5, 0.0, 0.0, true);
-    open_chest_for_client(&v1, (ek, None), Some(ender_pos), &HashMap::new(), "Ender Chest");
+    open_chest_for_client(&v1, (ek, None), Some(ender_pos), &SlotMap::default(), "Ender Chest");
     let _ = frames_on(&mut r1);
     chest_viewer_tick_on(&audience);
     assert!(v1.menus.lock_unpoison().open_chest.is_some());
@@ -9042,7 +9042,7 @@ fn chest_contract_3d_block_loot_stays_lazy_until_first_open() {
         &viewer,
         (ContainerKey::ow(chest_pos), None),
         None,
-        &HashMap::new(),
+        &SlotMap::default(),
         "Chest",
     );
     let expected_chest = roll_cart_loot(424242);
@@ -9060,7 +9060,7 @@ fn chest_contract_3d_block_loot_stays_lazy_until_first_open() {
         &viewer,
         (ContainerKey::ow(chest_pos), None),
         None,
-        &HashMap::new(),
+        &SlotMap::default(),
         "Chest",
     );
     assert!(
@@ -9078,7 +9078,7 @@ fn chest_contract_3d_block_loot_stays_lazy_until_first_open() {
         &viewer,
         (ContainerKey::ow(save_pos), None),
         None,
-        &HashMap::new(),
+        &SlotMap::default(),
         "Barrel",
     );
     assert_eq!(
@@ -9142,14 +9142,14 @@ fn chest_contract_3d_block_loot_stays_lazy_until_first_open() {
         &viewer,
         (ContainerKey::ow(seed_a), None),
         None,
-        &HashMap::new(),
+        &SlotMap::default(),
         "Chest",
     );
     open_chest_for_client(
         &viewer,
         (ContainerKey::ow(seed_b), None),
         None,
-        &HashMap::new(),
+        &SlotMap::default(),
         "Chest",
     );
     let rolled_a = unified_block_entities().lock_unpoison().container_items(ow_block(seed_a)).cloned();
@@ -9192,7 +9192,7 @@ fn chest_contract_3d_barrel_toggles_open_property_without_block_event() {
 
     // 0 -> 1: open becomes true preserving facing=north, 0x09 broadcast, NO 0x08.
     let before = chest_opener_snapshot(&audience, &[barrel_pos]);
-    open_chest_for_client(&v1, win, None, &HashMap::new(), "Barrel");
+    open_chest_for_client(&v1, win, None, &SlotMap::default(), "Barrel");
     sync_chest_openers(&audience, &before);
     assert_eq!(block_at(barrel_pos.0, barrel_pos.1, barrel_pos.2), open_north);
     let obs_frames = frames_on(&mut r_obs);
@@ -9209,7 +9209,7 @@ fn chest_contract_3d_barrel_toggles_open_property_without_block_event() {
 
     // 1 -> 2: remains open=true, no extra 0x09 or 0x08.
     let before = chest_opener_snapshot(&audience, &[barrel_pos]);
-    open_chest_for_client(&v2, win, None, &HashMap::new(), "Barrel");
+    open_chest_for_client(&v2, win, None, &SlotMap::default(), "Barrel");
     sync_chest_openers(&audience, &before);
     assert_eq!(block_at(barrel_pos.0, barrel_pos.1, barrel_pos.2), open_north);
     assert!(frames_on(&mut r_obs).is_empty(), "1 -> 2 must emit neither 0x08 nor 0x09");
@@ -9367,7 +9367,7 @@ fn chest_contract_3d_ender_chest_emits_block_event_and_invalidates_on_break() {
         &v1,
         (ender_container_key(&v1.uuid), None),
         Some(ender_a),
-        &HashMap::new(),
+        &SlotMap::default(),
         "Ender Chest",
     );
     sync_chest_openers(&audience, &before);
@@ -9382,7 +9382,7 @@ fn chest_contract_3d_ender_chest_emits_block_event_and_invalidates_on_break() {
         &v2,
         (ender_container_key(&v2.uuid), None),
         Some(ender_a),
-        &HashMap::new(),
+        &SlotMap::default(),
         "Ender Chest",
     );
     sync_chest_openers(&audience, &before);
@@ -9398,7 +9398,7 @@ fn chest_contract_3d_ender_chest_emits_block_event_and_invalidates_on_break() {
         &other,
         (ender_container_key(&other.uuid), None),
         Some(ender_b),
-        &HashMap::new(),
+        &SlotMap::default(),
         "Ender Chest",
     );
     sync_chest_openers(&audience, &before);
@@ -9414,7 +9414,7 @@ fn chest_contract_3d_ender_chest_emits_block_event_and_invalidates_on_break() {
         &spec,
         (ender_container_key(&spec.uuid), None),
         Some(ender_a),
-        &HashMap::new(),
+        &SlotMap::default(),
         "Ender Chest",
     );
     sync_chest_openers(&audience, &before);

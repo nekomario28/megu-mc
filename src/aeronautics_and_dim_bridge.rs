@@ -2431,7 +2431,7 @@ const ADB_BE_SIGN: u8 = 4;
 
 enum AdbCapturedBlockEntity {
     Nbt(nbt::Tag),
-    Container(HashMap<i16, Stack>),
+    Container(SlotMap),
     Furnace {
         input: Stack,
         fuel: Stack,

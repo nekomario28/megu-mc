@@ -2676,7 +2676,7 @@ fn execute_block_data_live(dim: DimId, (x, y, z): BlockPos) -> Option<ExecTag> {
     let block_full_name = breg().map(|reg| reg.name_of(state).to_string());
     let key = (dim, x, y, z);
     if let Some(furnace) = unified_block_entities().lock_unpoison().furnace(key) {
-        let slots = HashMap::from([
+        let slots = SlotMap::from_iter([
             (0, furnace.input.clone()),
             (1, furnace.fuel.clone()),
             (2, furnace.output.clone()),
@@ -2712,7 +2712,7 @@ fn execute_block_data_live(dim: DimId, (x, y, z): BlockPos) -> Option<ExecTag> {
         .lock_unpoison()
         .brewing_stand(key)
     {
-        let slots: HashMap<i16, Stack> = stand
+        let slots: SlotMap = stand
             .menu
             .slots
             .iter()
@@ -3833,7 +3833,7 @@ fn execute_write_block_data(
                             i32::from(ticks) / GAME_TICKS_PER_TICK as i32;
                     }
                     ("Items", _) => {
-                        let mut slots = HashMap::from([(0, furnace.input.clone()), (1, furnace.fuel.clone()), (2, furnace.output.clone())]);
+                        let mut slots = SlotMap::from_iter([(0, furnace.input.clone()), (1, furnace.fuel.clone()), (2, furnace.output.clone())]);
                         execute_write_items(&mut slots, path, value)?;
                         furnace.input = slots.remove(&0).unwrap_or_default();
                         furnace.fuel = slots.remove(&1).unwrap_or_default();
@@ -3875,7 +3875,7 @@ fn execute_write_block_data(
 }
 
 fn execute_write_items(
-    slots: &mut HashMap<i16, Stack>,
+    slots: &mut SlotMap,
     path: &ExecuteNbtPath,
     value: &ExecTag,
 ) -> Result<(), String> {
@@ -5623,7 +5623,7 @@ mod execute_predicate_owner_tests {
         let key = (DimId::Overworld, 710, 64, 710);
         {
             let mut store = unified_block_entities().lock_unpoison();
-            let mut map = HashMap::new();
+            let mut map = SlotMap::default();
             map.insert(0i16, (diamond, 3, Vec::new()));
             map.insert(4i16, (diamond, 4, Vec::new()));
             store.insert_container_items(key, map);

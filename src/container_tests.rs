@@ -19,7 +19,7 @@ fn stack(value: &J) -> Stack {
     }
     (item, value.get("count").unwrap().num() as u8, comps)
 }
-fn slot_map(value: &J) -> HashMap<i16, Stack> {
+fn slot_map(value: &J) -> SlotMap {
     let J::Obj(fields) = value else {
         panic!("slot map required")
     };
@@ -56,7 +56,7 @@ fn container_transfers_match_real_1_21_1_classes() {
             "insert" => {
                 let mut source = stack(row.get("source").unwrap());
                 let target = stack(row.get("target").unwrap());
-                let mut slots = HashMap::new();
+                let mut slots = SlotMap::default();
                 if target.1 > 0 {
                     slots.insert(0, target);
                 }
@@ -84,7 +84,7 @@ fn container_transfers_match_real_1_21_1_classes() {
                 let cp = ContainerKey::ow((0, 70, 0));
                 let cp2 = (rows == 54).then_some(ContainerKey::ow((1, 70, 0)));
                 let mut all = HashMap::new();
-                let mut inv = HashMap::new();
+                let mut inv = SlotMap::default();
                 for (slot, st) in slot_map(row.get("slots").unwrap()) {
                     if slot < rows {
                         let (pos, key) = if slot < 27 {
@@ -92,7 +92,7 @@ fn container_transfers_match_real_1_21_1_classes() {
                         } else {
                             (cp2.unwrap(), slot - 27)
                         };
-                        all.entry(pos).or_insert_with(HashMap::new).insert(key, st);
+                        all.entry(pos).or_insert_with(SlotMap::default).insert(key, st);
                     } else {
                         inv.insert(slot - rows + 9, st);
                     }
@@ -104,7 +104,7 @@ fn container_transfers_match_real_1_21_1_classes() {
                     cp2,
                     row.get("clicked").unwrap().num() as i16,
                 );
-                let mut actual = HashMap::new();
+                let mut actual = SlotMap::default();
                 for (pos, slots) in all {
                     for (key, st) in slots {
                         actual.insert(if pos == cp { key } else { key + 27 }, st);
@@ -134,7 +134,7 @@ fn inventory_menu_slot(native: i16) -> i16 {
         other => panic!("not a 1.21.1 inventory slot: {other}"),
     }
 }
-fn inventory_slots(value: &J) -> HashMap<i16, Stack> {
+fn inventory_slots(value: &J) -> SlotMap {
     slot_map(value)
         .into_iter()
         .filter(|(_, st)| st.1 > 0)
@@ -225,7 +225,7 @@ fn container_chest_item_reaches_the_placed_default_state() {
 fn container_pickup_fills_space_instead_of_swapping_a_partial_stack() {
     // Same-item overflow used to swap the entire slot and cursor in every plain menu.
     let item = name_to_item("stone").unwrap();
-    let mut slots = HashMap::from([(0, (item, 60, vec![]))]);
+    let mut slots = SlotMap::from_iter([(0, (item, 60, vec![]))]);
     let mut carried = (item, 10, vec![]);
     click_slot(&mut slots, &mut carried, 0, 0);
     assert_eq!(slots[&0], (item, 64, vec![]));
@@ -240,7 +240,7 @@ fn container_pickup_fills_space_instead_of_swapping_a_partial_stack() {
 fn container_right_pickup_swaps_unlike_stacks_and_rounds_up_a_half() {
     let stone = name_to_item("stone").unwrap();
     let dirt = name_to_item("dirt").unwrap();
-    let mut slots = HashMap::from([(0, (stone, 5, vec![]))]);
+    let mut slots = SlotMap::from_iter([(0, (stone, 5, vec![]))]);
     let mut carried = (dirt, 3, vec![]);
     click_slot(&mut slots, &mut carried, 0, 1);
     assert_eq!(slots[&0], (dirt, 3, vec![]));
@@ -258,7 +258,7 @@ fn container_pickup_respects_component_limits_on_empty_slots_and_swaps() {
     let mut comps = vec![];
     comp_set_varint(&mut comps, 1, 16);
     let mut carried = (stone, 20, comps.clone());
-    let mut slots = HashMap::from([(0, (dirt, 3, vec![]))]);
+    let mut slots = SlotMap::from_iter([(0, (dirt, 3, vec![]))]);
     let before = (slots.clone(), carried.clone());
     click_slot(&mut slots, &mut carried, 0, 1);
     assert_eq!(
@@ -288,7 +288,7 @@ fn container_left_right_clicks_conserve_items_at_stack_limits() {
     let _guard = crate::world_guard();
 
     let stone = name_to_item("stone").unwrap();
-    let mut slots = HashMap::new();
+    let mut slots = SlotMap::default();
     let mut cursor = (stone, 70, vec![]);
     let before = container_item_totals([cursor.clone()]);
 
@@ -302,7 +302,7 @@ fn container_left_right_clicks_conserve_items_at_stack_limits() {
     );
 
     // Right-click an odd stack takes ceil(n/2); right-click with a cursor places one.
-    let mut odd = HashMap::from([(1, (stone, 5, vec![]))]);
+    let mut odd = SlotMap::from_iter([(1, (stone, 5, vec![]))]);
     let mut empty_cursor = (0, 0, vec![]);
     let odd_before = container_item_totals(odd.values().cloned());
     click_slot(&mut odd, &mut empty_cursor, 1, 1);
@@ -326,7 +326,7 @@ fn container_same_item_with_different_components_never_merges() {
     let stone = name_to_item("stone").unwrap();
     let mut named = vec![];
     comp_set(&mut named, COMP_CUSTOM_NAME, b"named".to_vec());
-    let mut slots = HashMap::from([(0, (stone, 60, vec![]))]);
+    let mut slots = SlotMap::from_iter([(0, (stone, 60, vec![]))]);
     let mut cursor = (stone, 10, named.clone());
     let before = container_item_totals(slots.values().cloned().chain([cursor.clone()]));
 
@@ -348,9 +348,9 @@ fn container_quick_move_merges_before_empty_slots_and_keeps_full_target_remainde
     let chest = ContainerKey::ow((0, 70, 0));
     let mut all = HashMap::from([(
         chest,
-        HashMap::from([(0, (stone, 60, vec![])), (2, (stone, 63, vec![]))]),
+        SlotMap::from_iter([(0, (stone, 60, vec![])), (2, (stone, 63, vec![]))]),
     )]);
-    let mut inv = HashMap::from([(44, (stone, 10, vec![]))]);
+    let mut inv = SlotMap::from_iter([(44, (stone, 10, vec![]))]);
     let before = container_item_totals(
         all.values()
             .flat_map(|slots| slots.values().cloned())
@@ -378,10 +378,10 @@ fn container_quick_move_merges_before_empty_slots_and_keeps_full_target_remainde
     // A completely full destination leaves the origin unchanged.
     let mut full = (0..27)
         .map(|slot| (slot, (stone, 64, vec![])))
-        .collect::<HashMap<_, _>>();
+        .collect::<SlotMap>();
     full.insert(0, (stone, 7, vec![]));
     let mut all = HashMap::from([(chest, full)]);
-    let inv_before: HashMap<i16, Stack> = (9..=44)
+    let inv_before: SlotMap = (9..=44)
         .map(|slot| (slot, (name_to_item("dirt").unwrap(), 64, vec![])))
         .collect();
     let mut inv = inv_before;

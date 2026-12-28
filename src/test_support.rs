@@ -305,7 +305,7 @@ pub(crate) struct WorldStateSnapshot {
     dim_generated_fluids:
         Option<std::collections::HashMap<crate::worldgen::DimId, crate::GeneratedFluidOwner>>,
     unified_block_entities: crate::BlockEntityStore,
-    entity_containers: std::collections::HashMap<crate::EntityContainerKey, std::collections::HashMap<i16, crate::Stack>>,
+    entity_containers: std::collections::HashMap<crate::EntityContainerKey, crate::SlotMap>,
     generated_content: crate::generated_content::Content,
     generated_leaves: Vec<crate::worldgen::GeneratedTick>,
     generation_effects: crate::worldgen::GenerationEffectsIsolationSnapshot,

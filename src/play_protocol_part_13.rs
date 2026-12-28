@@ -537,7 +537,7 @@ fn drop_player_items_on_death(player: &Client) {
 fn save_live_player_snapshot(
     player: &Arc<Client>,
     position: DimPosRot,
-    inventory: &HashMap<i16, Stack>,
+    inventory: &SlotMap,
 ) {
     let mut snapshot = PlayerSave::capture(player, position, inventory);
     let mut saved = saved_players().lock_unpoison();

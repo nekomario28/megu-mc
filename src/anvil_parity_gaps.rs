@@ -2095,8 +2095,8 @@ mod anvil_parity_gaps_tests {
     fn test_player_save() -> PlayerSave {
         PlayerSave {
             position: (DimId::Overworld, 1.5, 64.0, 2.5, 0.0, 0.0),
-            inventory: HashMap::new(),
-            ender_chest: HashMap::new(),
+            inventory: SlotMap::default(),
+            ender_chest: SlotMap::default(),
             held: 0,
             health: 20.0,
             absorption: 0.0,
