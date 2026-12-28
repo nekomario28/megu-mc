@@ -5936,10 +5936,6 @@ const MAX_FROG_PREGNANCY_ROWS: usize = 65_536;
 
 /// `Frog`'s `IS_PREGNANT` (`ccs.Y`) brain memory as an eid set — written by
 /// `Frog.spawnChildFromBreeding`, erased by [`live_frog_lay_step`].
-fn live_frog_pregnancies() -> &'static Mutex<EntityIntSet> {
-    static PREGNANT: OnceLock<Mutex<EntityIntSet>> = OnceLock::new();
-    PREGNANT.get_or_init(Mutex::default)
-}
 
 /// `TryLaySpawnOnWaterNearLand` (`byh`): a pregnant frog out of water and on
 /// the ground scans the horizontal neighbours of `blockPosition().below()`
@@ -5951,8 +5947,6 @@ fn live_frog_lay_step(mob: &Mob, dim: DimId, on_ground: bool, in_water: bool) {
         return;
     }
     if !live_frog_pregnancies()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .contains(&mob.eid)
     {
         return;
@@ -5984,8 +5978,6 @@ fn live_frog_lay_step(mob: &Mob, dim: DimId, on_ground: bool, in_water: bool) {
             SOUND_SOURCE_NEUTRAL,
         );
         live_frog_pregnancies()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&mob.eid);
         return;
     }
@@ -6008,17 +6000,11 @@ struct TurtleEggState {
 /// missed.
 const MAX_TURTLE_NEST_ROWS: usize = 65_536;
 
-fn live_turtle_nests() -> &'static Mutex<EntityIntMap<TurtleEggState>> {
-    static NESTS: OnceLock<Mutex<EntityIntMap<TurtleEggState>>> = OnceLock::new();
-    NESTS.get_or_init(Mutex::default)
-}
 
 /// `Turtle.finalizeSpawn`'s `setHomePos(blockPosition())` — recorded when the
 /// entity materializes so the `TurtleLayEggGoal` range test has its anchor.
 fn note_turtle_spawn(eid: i32, pos: (f64, f64, f64)) {
     live_turtle_nests()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .entry(eid)
         .or_default()
         .home = Some((
@@ -6032,8 +6018,6 @@ fn note_turtle_spawn(eid: i32, pos: (f64, f64, f64)) {
 /// egg-carrying turtle refuses a new love window until it lays.
 fn turtle_can_fall_in_love(eid: i32) -> bool {
     !live_turtle_nests()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .get(&eid)
         .is_some_and(|nest| nest.has_egg)
 }
@@ -6041,8 +6025,6 @@ fn turtle_can_fall_in_love(eid: i32) -> bool {
 /// `Turtle.setHasEgg` on the `TurtleBreedGoal.breed` goal owner.
 fn note_turtle_bred(eid: i32) {
     live_turtle_nests()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .entry(eid)
         .or_default()
         .has_egg = true;
@@ -6061,9 +6043,7 @@ fn live_turtle_lay_step(mob: &Mob, dim: DimId, on_ground: bool, in_water: bool) 
     let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
     let (bx, by, bz) = (x.floor() as i32, y.floor() as i32, z.floor() as i32);
     let digging = {
-        let mut nests = live_turtle_nests()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut nests = live_turtle_nests();
         let Some(nest) = nests.get_mut(&mob.eid) else {
             return;
         };
@@ -6110,8 +6090,6 @@ fn live_turtle_lay_step(mob: &Mob, dim: DimId, on_ground: bool, in_water: bool) 
         0.9 + world_rng::next_f64() as f32 * 0.2,
     );
     if let Some(nest) = live_turtle_nests()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .get_mut(&mob.eid)
     {
         nest.has_egg = false;
@@ -8949,7 +8927,7 @@ mod thunder_shear_parity_tests {
         *bogged.hp.lock().unwrap_or_else(|e| e.into_inner()) = 16.0;
         set_bogged_sheared(eid, false);
         world_rng::restore(old_rng);
-        forget_mob_meta(eid);
+        entity_sides().retire_mob(eid, false);
     }
 
     /// The turtle's bowl is not a hardcoded `thunderHit` drop: vanilla's

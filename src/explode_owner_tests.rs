@@ -42,7 +42,7 @@ use super::*;
             let clients = std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner()));
             let mobs = std::mem::take(&mut *mobs().lock().unwrap_or_else(|e| e.into_inner()));
             let hurt_amounts =
-                std::mem::take(&mut *mob_last_hurt_amount().lock().unwrap_or_else(|e| e.into_inner()));
+                std::mem::take(&mut *mob_last_hurt_amount());
             let extras = std::mem::take(
                 &mut *data_entity_extras()
                     .lock()
@@ -75,7 +75,7 @@ use super::*;
             *lk(mega_blast_queue()) = std::mem::take(&mut self.queue);
             *lk(clients()) = std::mem::take(&mut self.clients);
             *lk(mobs()) = std::mem::take(&mut self.mobs);
-            *lk(mob_last_hurt_amount()) = std::mem::take(&mut self.hurt_amounts);
+            *mob_last_hurt_amount() = std::mem::take(&mut self.hurt_amounts);
             *data_entity_extras()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.extras);

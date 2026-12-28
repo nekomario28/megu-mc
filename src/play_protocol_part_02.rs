@@ -1802,17 +1802,17 @@ fn live_slot_update<R>(
                 let (changed, r) = f(&mut target);
                 if changed {
                     let now = target.1 > 0;
-                    let mut s = saddled_mobs().lock().unwrap_or_else(|e| e.into_inner());
+                    let mut s = saddled_mobs();
                     if now { s.insert(eid); } else { s.remove(&eid); }
                     drop(s);
-                    if let Some(NativeUtilityState::Equine(eq)) = live_native_utility_states().lock().unwrap_or_else(|e| e.into_inner()).get_mut(&eid) { eq.saddled = now; }
+                    if let Some(NativeUtilityState::Equine(eq)) = live_native_utility_states().get_mut(&eid) { eq.saddled = now; }
                 }
                 Some(r)
             } else if idx == 1 {
                 let mut target = live_wolf_body_armor(eid).unwrap_or_default();
                 let (changed, r) = f(&mut target);
                 if changed {
-                    let mut worn = wolf_body_armor().lock().unwrap_or_else(|e| e.into_inner());
+                    let mut worn = wolf_body_armor();
                     if target.1 > 0 { worn.insert(eid, target.clone()); } else { worn.remove(&eid); }
                     drop(worn);
                     fx.horse = Some((eid, target));

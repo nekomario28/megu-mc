@@ -175,9 +175,7 @@ fn mob_xyz(mob: &Mob) -> (f64, f64, f64) {
 /// this live model does not carry.
 fn live_panda_eat_snack(me: &Client, mob: &Mob, held_it: i64, hand_slot: i16) {
     let flags = {
-        let mut states = live_native_utility_states()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut states = live_native_utility_states();
         let panda = match states
             .entry(mob.eid)
             .or_insert_with(|| NativeUtilityState::Panda(PandaState::default()))
@@ -197,7 +195,7 @@ fn live_panda_eat_snack(me: &Client, mob: &Mob, held_it: i64, hand_slot: i16) {
     // `spawnAtLocation`ed first unless the player is sneaking.
     let sneaking = *me.sneaking.lock().unwrap_or_else(|e| e.into_inner());
     let (old, equip_packet) = {
-        let mut equipment = mob_equipment().lock().unwrap_or_else(|e| e.into_inner());
+        let mut equipment = mob_equipment();
         let eq = equipment.entry(mob.eid).or_insert_with(|| {
             default_mob_equipment("panda", DIFFICULTY.load(Ordering::Relaxed), 0)
         });
@@ -276,8 +274,6 @@ fn sheep_dye_interact(me: &Arc<Client>, target: i32, slot: i16) -> bool {
         return false;
     };
     w1_wool_colors()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .insert(target, color);
     broadcast_sheep_wool(target);
     consume_one_item(me, slot);
@@ -806,9 +802,7 @@ fn try_feed_equine(me: &Arc<Client>, target: i32, hand_slot: i16) -> bool {
         return false;
     };
     let max_hp = {
-        let states = live_native_utility_states()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let states = live_native_utility_states();
         match states.get(&target) {
             Some(NativeUtilityState::Equine(eq)) => eq.max_health,
             _ => entity_spec_by_id(mob.etype).map_or(30.0, |spec| spec.max_health),
@@ -825,9 +819,7 @@ fn try_feed_equine(me: &Arc<Client>, target: i32, hand_slot: i16) -> bool {
         }
     }
     let tamed = {
-        let mut states = live_native_utility_states()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut states = live_native_utility_states();
         let state = states
             .entry(target)
             .or_insert_with(|| NativeUtilityState::Equine(EquineState::new(kind)));
@@ -944,11 +936,8 @@ fn play_c2s_use_entity_interact(
     }
     // `LeashFenceKnotEntity.interact` runs `LeadItem.bindPlayerMobs`:
     // every mob leashed to this player re-anchors onto the knot.
-    if let Some(&(kdim, kpos)) = leash_knots()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&target)
-    {
+    let knot = leash_knots().get(&target).copied();
+    if let Some((kdim, kpos)) = knot {
         if kdim == *me.dim.lock().unwrap_or_else(|e| e.into_inner()) {
             hitch_player_tethers(me.eid, kdim, kpos);
         }
@@ -1042,13 +1031,9 @@ fn play_c2s_use_entity_interact(
             // sheep's dimension.
             if mob.etype == animal_etype("sheep") {
                 let already_sheared = sheared()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
                     .contains(&target);
                 if !already_sheared {
                     sheared()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
                         .insert(target);
                     // `Sheep.setSheared` dirties `DATA_WOOL_ID` (index 17):
                     // the sheared bit flips for every tracker.
@@ -1227,8 +1212,6 @@ fn play_c2s_use_entity_interact(
             // the fall-through is the `Animal` feed arm below.
             if mob.etype == animal_etype("armadillo") && held_is(held_it, "brush") {
                 let baby = live_mob_ages()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
                     .get(&target)
                     .is_some_and(|age| *age < 0);
                 if !baby {
@@ -1299,9 +1282,7 @@ fn play_c2s_use_entity_interact(
                         let mut consumed = false;
                         let mut can_breed_age = true;
                         {
-                            let mut ages = live_mob_ages()
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
+                            let mut ages = live_mob_ages();
                             if let Some(age) = ages.get_mut(&mob.eid) {
                                 if *age < 0 {
                                     *age += feeding_age_up_ticks(-*age);
@@ -1745,8 +1726,6 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
     // `LeashFenceKnotEntity.hurt`: the knot breaks and every
     // tether it anchored detaches with its lead.
     let leash_same_dim = leash_knots()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .get(&target)
         .map(|&(kdim, _)| kdim == attacker_dim);
     if let Some(same_dim) = leash_same_dim {
@@ -2214,8 +2193,6 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                 // thorns damage back to a non-creative/spectator melee attacker.
                 if !me.is_creative() && !me.is_spectator() {
                     let thorns_level: i64 = mob_equipment()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
                         .get(&m.eid)
                         .map(|eq| {
                             [
@@ -2242,8 +2219,6 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                     // (`!isMoving`), direct melee attackers take 2 thorns damage.
                     if etype_any(m.etype, &["guardian", "elder_guardian"]) {
                         let spikes_extended = !w1_live_mob_ai()
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
                             .get(&m.eid)
                             .is_some_and(|ai| matches!(ai, W1LiveMobAi::Guardian(g) if g.moving));
                         let spike_dmg = guardian_spikes_reflect_damage(spikes_extended, true);
@@ -2532,8 +2507,6 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
         // its seat, and the mob's equipment record dies with it.
         live_mount_forget(deid);
         mob_equipment()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&deid);
         // The vanilla table owns looting (`enchanted_count_increase`,
         // `random_chance_with_enchanted_bonus`) through the attacker context the
@@ -2688,8 +2661,6 @@ fn play_c2s_use_entity_action(
             })
             .or_else(|| {
                 leash_knots()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
                     .get(&target)
                     .filter(|&&(kdim, _)| kdim == dim)
                     .map(|&(_, p)| {
@@ -2853,7 +2824,7 @@ fn armor_stand_interact(
     };
 
     let (prev_item, packet) = {
-        let mut equipment = mob_equipment().lock().unwrap_or_else(|e| e.into_inner());
+        let mut equipment = mob_equipment();
         let eq = equipment.entry(target).or_default();
         let before = eq.clone();
         let prev = eq.get(eq_slot).clone();
@@ -3156,10 +3127,10 @@ mod melee_dimension_tests {
         *lk(&attacker.dim) = DimId::Nether;
 
         let knot_eid = 899_031;
-        lk(leash_knots()).insert(knot_eid, (DimId::Overworld, (0, 70, 0)));
+        leash_knots().insert(knot_eid, (DimId::Overworld, (0, 70, 0)));
         play_c2s_use_entity_attack(&attacker, knot_eid, 0);
-        assert!(lk(leash_knots()).contains_key(&knot_eid));
-        lk(leash_knots()).remove(&knot_eid);
+        assert!(leash_knots().contains_key(&knot_eid));
+        leash_knots().remove(&knot_eid);
 
         let cart_eid = 899_032;
         lk(generated_content()).carts.push(generated_content::Cart::new_in_dim(
@@ -3326,8 +3297,6 @@ mod animal_interaction_tests {
         let _guard = world_guard();
         for color in 0u8..16 {
             w1_wool_colors()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .insert(920_900, color);
             let dye = megu_core::dye_and_items::DyeColor::by_id(color).unwrap();
             let want = name_to_item(&format!("{}_wool", dye.name())).unwrap();
@@ -3335,8 +3304,6 @@ mod animal_interaction_tests {
         }
         // No recorded colour is vanilla's sheep default, white.
         w1_wool_colors()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&920_900);
         assert_eq!(
             sheep_wool_item(920_900),
@@ -3373,8 +3340,6 @@ mod animal_interaction_tests {
             .unwrap_or_else(|e| e.into_inner())
             .push(sheep.clone());
         w1_wool_colors()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(sheep.eid, 14); // red
         let red_wool = name_to_item("red_wool").unwrap();
         let before = drop_eids();
@@ -3406,12 +3371,8 @@ mod animal_interaction_tests {
             .unwrap_or_else(|e| e.into_inner())
             .retain(|m| m.eid != sheep.eid);
         sheared()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&sheep.eid);
         w1_wool_colors()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&sheep.eid);
         drops()
             .lock()
@@ -3450,8 +3411,6 @@ mod animal_interaction_tests {
 
         // Reset sheared state and verify creative mode leaves shears untouched.
         sheared()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&sheep.eid);
         *me.gm.lock().unwrap_or_else(|e| e.into_inner()) = 1;
         let control_creative = play_c2s_use_entity_interact(&me, sheep.eid, slot);
@@ -3473,8 +3432,6 @@ mod animal_interaction_tests {
             .unwrap_or_else(|e| e.into_inner())
             .retain(|m| m.eid != sheep.eid);
         sheared()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&sheep.eid);
         drops()
             .lock()
@@ -3664,8 +3621,6 @@ mod animal_interaction_tests {
         );
         // The vanilla shear path is untouched by the idle gate.
         w1_wool_colors()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(sheep.eid, 0);
         let before = drop_eids();
         let control = play_c2s_use_entity_interact(&me, sheep.eid, slot);
@@ -3681,12 +3636,8 @@ mod animal_interaction_tests {
             .unwrap_or_else(|e| e.into_inner())
             .retain(|m| m.eid != sheep.eid);
         sheared()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&sheep.eid);
         w1_wool_colors()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&sheep.eid);
         drops()
             .lock()
@@ -3722,8 +3673,6 @@ mod animal_interaction_tests {
             .unwrap_or_else(|e| e.into_inner())
             .push(sheep.clone());
         w1_wool_colors()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(sheep.eid, 11); // blue
         let before = drop_eids();
         let control = play_c2s_use_entity_interact(&me, sheep.eid, slot);
@@ -3768,12 +3717,8 @@ mod animal_interaction_tests {
             .unwrap_or_else(|e| e.into_inner())
             .retain(|m| m.eid != sheep.eid && m.eid != mooshroom.eid && m.etype != cow);
         sheared()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&sheep.eid);
         w1_wool_colors()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&sheep.eid);
         drops()
             .lock()
@@ -3829,8 +3774,6 @@ mod animal_interaction_tests {
         }
         assert!(
             sheared()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .contains(&sheep.eid),
             "`mark_sheared` marked the entity"
         );
@@ -3851,8 +3794,6 @@ mod animal_interaction_tests {
             .unwrap_or_else(|e| e.into_inner())
             .retain(|m| m.eid != sheep.eid);
         sheared()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&sheep.eid);
         drops()
             .lock()
@@ -3945,8 +3886,6 @@ mod animal_interaction_tests {
         );
         assert!(
             !sheared()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .contains(&sheep.eid),
             "the mob was not modified"
         );
@@ -4084,16 +4023,12 @@ mod animal_interaction_tests {
             .unwrap_or_else(|e| e.into_inner())
             .push(calf.clone());
         live_mob_ages()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(calf.eid, MOB_BABY_START_AGE);
         let speed_up = feeding_age_up_ticks(-MOB_BABY_START_AGE);
         assert_eq!(speed_up, 2_400, "120 seconds of a newborn's -24000 ticks");
         let control = play_c2s_use_entity_interact(&me, calf.eid, slot);
         assert!(matches!(control, PlayPacketControl::Skip));
         let age = live_mob_ages()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .get(&calf.eid)
             .copied();
         assert_eq!(
@@ -4111,8 +4046,6 @@ mod animal_interaction_tests {
         // zero without reaching it.
         play_c2s_use_entity_interact(&me, calf.eid, slot);
         let next = live_mob_ages()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .get(&calf.eid)
             .copied()
             .unwrap_or(0);
@@ -4121,8 +4054,6 @@ mod animal_interaction_tests {
             "a second feed moves the remaining age toward 0, got {next}"
         );
         live_mob_ages()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&calf.eid);
         mobs()
             .lock()
@@ -4195,8 +4126,6 @@ mod animal_interaction_tests {
         assert_eq!(lk(&me.inv).get(&slot).map(|hand| hand.1), Some(1));
         assert!(
             mob_persistence_flags()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .get(&hoglin.eid)
                 .is_some_and(|flags| flags.persistence_required),
             "`setPersistenceRequired` after the feed"
@@ -4288,8 +4217,6 @@ mod animal_interaction_tests {
         );
         assert_eq!(*lk(&near.love), 0, "the trust roll never enters love");
         ocelot_trusting_eids()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&near.eid);
         update_mob_persistence_flags(near.eid, |flags| flags.persistence_required = false);
         mobs()
@@ -4319,16 +4246,12 @@ mod animal_interaction_tests {
         assert_eq!(lk(&me.inv).get(&slot).map(|hand| hand.1), Some(1));
         assert!(
             dolphin_got_fish_eids()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .contains(&dolphin.eid),
             "`setGotFish(true)` after the feed"
         );
         // A dolphin never enters love — `Animal.mobInteract` is not inherited.
         assert_eq!(*lk(&dolphin.love), 0);
         dolphin_got_fish_eids()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&dolphin.eid);
         mobs()
             .lock()
@@ -4376,16 +4299,12 @@ mod animal_interaction_tests {
             .unwrap_or_else(|e| e.into_inner())
             .push(baby.clone());
         live_mob_ages()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(baby.eid, MOB_BABY_START_AGE);
         let before = drop_eids();
         let control = play_c2s_use_entity_interact(&me, baby.eid, slot);
         assert!(matches!(control, PlayPacketControl::Handled));
         assert!(new_drops_of_item(&before, scute).is_empty());
         live_mob_ages()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&baby.eid);
         mobs()
             .lock()
@@ -4414,9 +4333,7 @@ mod animal_interaction_tests {
         assert!(matches!(control, PlayPacketControl::Skip));
         assert_eq!(lk(&me.inv).get(&slot).map(|hand| hand.1), Some(2));
         let (sitting, eating) = {
-            let states = live_native_utility_states()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let states = live_native_utility_states();
             match states.get(&panda.eid) {
                 Some(NativeUtilityState::Panda(panda)) => (panda.sitting(), panda.eat_counter),
                 other => panic!("expected a Panda utility state, got {other:?}"),
@@ -4425,8 +4342,6 @@ mod animal_interaction_tests {
         assert!(sitting, "the panda sits to eat");
         assert_eq!(eating, 1, "the eat counter starts at 1");
         let hand = mob_equipment()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .get(&panda.eid)
             .map(|eq| eq.get(EquipmentSlot::MainHand).clone());
         assert_eq!(
@@ -4435,12 +4350,8 @@ mod animal_interaction_tests {
             "one bamboo moves to the panda's main hand"
         );
         mob_equipment()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&panda.eid);
         live_native_utility_states()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&panda.eid);
         mobs()
             .lock()
@@ -4471,8 +4382,6 @@ mod animal_interaction_tests {
         );
         // `isTamed` — a tamed skeleton horse mounts like a plain horse.
         live_native_utility_states()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(
                 horse.eid,
                 NativeUtilityState::Equine(EquineState {
@@ -4491,8 +4400,6 @@ mod animal_interaction_tests {
         live.registry.positions.remove(&me.eid);
         drop(live);
         live_native_utility_states()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&horse.eid);
         mobs()
             .lock()
@@ -4540,7 +4447,7 @@ mod animal_interaction_tests {
         assert!(creeper_flint_ignite_interact(&me, creeper.eid, slot));
         assert!(is_creeper_ignited(creeper.eid));
 
-        forget_mob_meta(creeper.eid);
+        entity_sides().retire_mob(creeper.eid, false);
         mobs()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -4566,8 +4473,6 @@ mod animal_interaction_tests {
         assert!(live_equine_tamed(horse.eid));
 
         live_native_utility_states()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&horse.eid);
     }
 

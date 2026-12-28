@@ -2607,8 +2607,6 @@ mod workstations_and_mounts_tests {
         let eid = 515151;
         let armor = st("wolf_armor", 1, Vec::new());
         wolf_body_armor()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(eid, armor.clone());
         let pkt = encode_set_equipment(eid, &EntityEquipment::default());
         let (_, entries) = decode_set_equipment(&pkt).unwrap();
@@ -2621,8 +2619,6 @@ mod workstations_and_mounts_tests {
         assert_eq!(entries, vec![(6, armor.clone())]);
         assert_eq!(live_wolf_body_armor(eid), Some(armor));
         wolf_body_armor()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&eid);
         assert_eq!(live_wolf_body_armor(eid), None);
     }

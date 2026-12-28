@@ -1931,8 +1931,6 @@
         ));
         let cart_eid = mobs().lock().unwrap_or_else(|e| e.into_inner()).last().unwrap().eid;
         w1_vehicle_phys()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(cart_eid, W1VehiclePhys {
                 vel: [0.1, 0.0, 0.0],
                 ..W1VehiclePhys::default()
@@ -1987,7 +1985,7 @@
             "minecart on a live powered rail must move (pos = {cart_pos:?})"
         );
         assert!(
-            w1_vehicle_phys().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&cart_eid),
+            w1_vehicle_phys().contains_key(&cart_eid),
             "vehicle tick must register physics state for the cart"
         );
         let boat = mobs()
@@ -2062,7 +2060,7 @@
             });
         }
 
-        let states = w1_live_mob_ai().lock().unwrap_or_else(|e| e.into_inner());
+        let states = w1_live_mob_ai();
         for &eid in &eids {
             assert!(
                 states.contains_key(&eid),
@@ -2087,7 +2085,7 @@
             "phantom behavior must own its live motion (pos = {p:?})"
         );
         for eid in eids {
-            w1_live_mob_ai().lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);
+            w1_live_mob_ai().remove(&eid);
             remove_live_mob(eid);
         }
     }

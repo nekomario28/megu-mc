@@ -3398,8 +3398,6 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
             let air = *player.air.lock().unwrap_or_else(|e| e.into_inner());
             put("Air", ExecTag::Short(air.clamp(-300, 30_000) as i16));
             let frozen_ticks = w1_frozen_ticks()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .get(&player.eid)
                 .copied()
                 .unwrap_or(0);
@@ -3627,8 +3625,6 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
                     match entity_can_pick_up_loot_site(spec.name) {
                         Some("always") => true,
                         Some("spawn_roll") => mob_can_pick_up_loot_rolls()
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
                             .get(&mob.eid)
                             .copied()
                             .unwrap_or(false),
@@ -4043,8 +4039,6 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
             // `/data get entity` reflects live shearing, dyeing, naming, collars,
             // saddles, chests, and mob equipment rather than stale spawn defaults.
             if let Some(custom_name) = mob_custom_names()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .get(&mob.eid)
                 .cloned()
             {
@@ -4053,8 +4047,6 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
             }
             if is_living {
                 let live_eq = mob_equipment()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
                     .get(&mob.eid)
                     .cloned();
                 if let Some(eq) = live_eq {
@@ -4145,16 +4137,12 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
                     }
                     "minecraft:sheep" => {
                         if let Some(color) = w1_wool_colors()
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
                             .get(&mob.eid)
                             .copied()
                         {
                             put("Color", ExecTag::Byte(color as i8));
                         }
                         let is_sheared = sheared()
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
                             .contains(&mob.eid);
                         put("Sheared", ExecTag::Byte(i8::from(is_sheared)));
                     }
@@ -4227,8 +4215,6 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
                     | "minecraft:llama"
                     | "minecraft:trader_llama" => {
                         let equine_flags = live_native_utility_states()
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
                             .get(&mob.eid)
                             .and_then(|state| match state {
                                 NativeUtilityState::Equine(eq) => Some((
@@ -4321,8 +4307,6 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
                 put("InLove", ExecTag::Int(love_ticks));
             }
             if let Some(&age) = live_mob_ages()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .get(&mob.eid)
             {
                 put("Age", ExecTag::Int(age));
@@ -4633,7 +4617,7 @@ fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) 
             if let ExecuteEntity::Mob(mob) = entity {
                 let saddled = data_nbt_f64(value).is_some_and(|v| v != 0.0);
                 {
-                    let mut guard = saddled_mobs().lock().unwrap_or_else(|e| e.into_inner());
+                    let mut guard = saddled_mobs();
                     if saddled {
                         if guard.len() < MAX_SADDLED_MOBS || guard.contains(&mob.eid) {
                             guard.insert(mob.eid);
@@ -4814,9 +4798,7 @@ fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) 
                             .map(|spec| spec.name)
                             .unwrap_or("");
                         let (before, after) = {
-                            let mut equipment = mob_equipment()
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
+                            let mut equipment = mob_equipment();
                             let entry = equipment.entry(mob.eid).or_insert_with(|| {
                                 default_mob_equipment(
                                     spec_name,
@@ -4876,9 +4858,7 @@ fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) 
                             .map(|spec| spec.name)
                             .unwrap_or("");
                         let (before, after) = {
-                            let mut equipment = mob_equipment()
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
+                            let mut equipment = mob_equipment();
                             let entry = equipment.entry(mob.eid).or_insert_with(|| {
                                 default_mob_equipment(
                                     spec_name,
@@ -4933,8 +4913,6 @@ fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) 
                 if etype_is(mob.etype, "sheep") {
                     if let Some(color) = data_nbt_f64(value) {
                         w1_wool_colors()
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
                             .insert(mob.eid, (color as i32 & 0x0f) as u8);
                         broadcast_sheep_wool(mob.eid);
                     }
@@ -4947,7 +4925,7 @@ fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) 
             if let ExecuteEntity::Mob(mob) = entity {
                 if etype_is(mob.etype, "sheep") {
                     if let Some(v) = data_nbt_f64(value) {
-                        let mut sh = sheared().lock().unwrap_or_else(|e| e.into_inner());
+                        let mut sh = sheared();
                         if v != 0.0 {
                             sh.insert(mob.eid);
                         } else {
@@ -4966,9 +4944,7 @@ fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) 
                 if etype_is(mob.etype, "snow_golem") {
                     if let Some(v) = data_nbt_f64(value) {
                         let has_pumpkin = v != 0.0;
-                        let mut states = live_native_utility_states()
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
+                        let mut states = live_native_utility_states();
                         if let Some(NativeUtilityState::Snow(snow)) = states.get_mut(&mob.eid) {
                             snow.sheared = !has_pumpkin;
                         } else {
@@ -5011,8 +4987,6 @@ fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) 
             if let ExecuteEntity::Mob(mob) = entity {
                 if let Some(v) = data_nbt_f64(value) {
                     live_mob_ages()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
                         .insert(mob.eid, v as i32);
                     return;
                 }
@@ -5068,9 +5042,7 @@ fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) 
                 if let Some(kind) = equine_kind_of(mob.etype) {
                     if let Some(v) = data_nbt_f64(value) {
                         let tamed = v != 0.0;
-                        let mut states = live_native_utility_states()
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
+                        let mut states = live_native_utility_states();
                         let state = states
                             .entry(mob.eid)
                             .or_insert_with(|| NativeUtilityState::Equine(EquineState::new(kind)));
@@ -5094,9 +5066,7 @@ fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) 
                 if let Some(kind) = equine_kind {
                     if let Some(v) = data_nbt_f64(value) {
                         let chested = v != 0.0;
-                        let mut states = live_native_utility_states()
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
+                        let mut states = live_native_utility_states();
                         let state = states
                             .entry(mob.eid)
                             .or_insert_with(|| NativeUtilityState::Equine(EquineState::new(kind)));
@@ -5116,8 +5086,6 @@ fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) 
                         if let ExecuteEntity::Mob(mob) = entity {
                             let plain = component_literal_text(&text);
                             mob_custom_names()
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
                                 .insert(mob.eid, plain.clone());
                             broadcast_mob_custom_name(mob.eid, &plain);
                         }
@@ -5216,9 +5184,7 @@ fn data_remove_entity_field(entity: &ExecuteEntity, name: &str) {
                 }
                 ExecuteEntity::Mob(mob) => {
                     let change = {
-                        let mut equipment = mob_equipment()
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
+                        let mut equipment = mob_equipment();
                         equipment.get_mut(&mob.eid).map(|entry| {
                             let before = entry.clone();
                             for eq_slot in [
@@ -5253,9 +5219,7 @@ fn data_remove_entity_field(entity: &ExecuteEntity, name: &str) {
                 }
                 ExecuteEntity::Mob(mob) => {
                     let change = {
-                        let mut equipment = mob_equipment()
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
+                        let mut equipment = mob_equipment();
                         equipment.get_mut(&mob.eid).map(|entry| {
                             let before = entry.clone();
                             for eq_slot in [EquipmentSlot::MainHand, EquipmentSlot::OffHand] {
@@ -9014,8 +8978,6 @@ fn attr_effective_of(key: &str, name: &str) -> f64 {
         .and_then(|s| s.parse::<i32>().ok())
     {
         mob_effects()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .get(&eid)
             .map(|rows| {
                 rows.iter()
@@ -9497,25 +9459,10 @@ struct CommandMinecartRecord {
 }
 
 /// Live command-minecart state (command blocks live in `unified_block_entities()`).
-struct CommandBlockStores {
-    /// Every live command minecart, keyed entity id.
-    carts: OnceLock<Mutex<HashMap<i32, CommandMinecartRecord>>>,
-}
-
-fn command_block_stores() -> &'static CommandBlockStores {
-    static STORES: OnceLock<CommandBlockStores> = OnceLock::new();
-    STORES.get_or_init(|| CommandBlockStores {
-        carts: OnceLock::new(),
-    })
-}
-
 fn get_command_block_cloned(key: DimBlockPos) -> Option<CommandBlockRecord> {
     unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).command_block(key).cloned()
 }
 
-fn command_minecarts() -> &'static Mutex<HashMap<i32, CommandMinecartRecord>> {
-    command_block_stores().carts.get_or_init(|| Mutex::new(HashMap::new()))
-}
 
 /// `enable-command-block` policy: `MEGU_ENABLE_COMMAND_BLOCK` in the
 /// environment (server policy may layer the same switch). Anything but an
@@ -9897,16 +9844,12 @@ pub(crate) fn command_block_save_apply(
 /// Register a live command minecart (spawn or `set_command_minecart` edit).
 fn upsert_command_minecart(rec: CommandMinecartRecord) {
     command_minecarts()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .insert(rec.entity_id, rec);
 }
 
 /// The activator-rail signal: powered rail -> `activated = true`.
 fn set_command_minecart_activated(entity_id: i32, activated: bool) {
     if let Some(rec) = command_minecarts()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .get_mut(&entity_id)
     {
         if !activated {
@@ -9917,12 +9860,6 @@ fn set_command_minecart_activated(entity_id: i32, activated: bool) {
 }
 
 /// Drop the minecart record when the entity dies.
-fn remove_command_minecart(entity_id: i32) -> Option<CommandMinecartRecord> {
-    command_minecarts()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&entity_id)
-}
 
 /// `minecraft:(chain_|repeating_)?command_block` — the three placed forms.
 fn command_block_name(name: &str) -> bool {
@@ -9974,9 +9911,7 @@ fn command_minecart_tick() {
     // command source, and a record for a removed entity is dropped.
     {
         let mobs = mobs().lock().unwrap_or_else(|e| e.into_inner());
-        let mut carts = command_minecarts()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut carts = command_minecarts();
         let reg = breg();
         let mut rail_updates = Vec::new();
         for (id, rec) in carts.iter_mut() {
@@ -10013,9 +9948,7 @@ fn command_minecart_tick() {
         }
     }
     let due: Vec<i32> = {
-        let mut carts = command_minecarts()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut carts = command_minecarts();
         carts
             .iter_mut()
             .filter_map(|(id, rec)| {
@@ -10030,9 +9963,7 @@ fn command_minecart_tick() {
     };
     for entity_id in due {
         let snapshot = {
-            let carts = command_minecarts()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let carts = command_minecarts();
             carts.get(&entity_id).map(|rec| {
                 (rec.dim, rec.x, rec.y, rec.z, rec.command.clone(), rec.track_output)
             })
@@ -10042,8 +9973,6 @@ fn command_minecart_tick() {
         };
         let (success, reply) = command_source_run(dim, x, y, z, &command);
         if let Some(rec) = command_minecarts()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .get_mut(&entity_id)
         {
             rec.success_count = success;
@@ -10194,9 +10123,7 @@ fn apply_set_command_minecart(
     pkt: SetCommandMinecartUpdate,
 ) -> Result<(), String> {
     command_block_edit_permitted(caller_op_level, caller_gamemode, enable_cmd_block)?;
-    let mut carts = command_minecarts()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut carts = command_minecarts();
     let rec = carts.entry(pkt.entity_id).or_insert_with(|| {
         CommandMinecartRecord {
             entity_id: pkt.entity_id,
@@ -14064,8 +13991,6 @@ mod vanilla_cmdblk_tests {
             .unwrap_or_else(|e| e.into_inner())
             .retain(|_, entity| !matches!(entity, BlockEntity::CommandBlock(_)));
         command_minecarts()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .clear();
     }
 
@@ -14317,7 +14242,7 @@ mod vanilla_cmdblk_tests {
         assert!(apply_set_command_minecart(0, 1, true, dim, cart.clone()).is_err());
         assert!(apply_set_command_minecart(2, 0, true, dim, cart.clone()).is_err());
         assert!(apply_set_command_minecart(2, 1, true, dim, cart.clone()).is_ok());
-        let carts = command_minecarts().lock().unwrap_or_else(|e| e.into_inner());
+        let carts = command_minecarts();
         assert_eq!(carts[&77].command, "say hi");
         assert!(carts[&77].track_output);
     }
@@ -14440,7 +14365,7 @@ mod vanilla_cmdblk_tests {
         set_command_minecart_activated(9, false);
         command_minecart_tick();
         assert_eq!(world_time(), t0 + 3, "deactivation stops the cadence");
-        let carts = command_minecarts().lock().unwrap_or_else(|e| e.into_inner());
+        let carts = command_minecarts();
         assert_eq!(carts[&9].success_count, 1);
         assert!(carts[&9].last_output.contains("Set the time"));
     }

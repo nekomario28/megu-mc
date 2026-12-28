@@ -397,10 +397,6 @@ struct MobSoundState {
     last_z: f64,
 }
 
-fn mob_sound_state() -> &'static Mutex<EntityIntMap<MobSoundState>> {
-    static STATE: OnceLock<Mutex<EntityIntMap<MobSoundState>>> = OnceLock::new();
-    STATE.get_or_init(Mutex::default)
-}
 
 /// Prune the per-eid sound state to mobs still live — dead, despawned and
 /// converted-away mobs must not leak accumulator entries over a long-running
@@ -413,7 +409,7 @@ fn mob_sound_state() -> &'static Mutex<EntityIntMap<MobSoundState>> {
 /// left the mob list without passing through it; the caller therefore runs it
 /// only when the live set actually changed.
 pub(crate) fn mob_sound_state_prune(live: &EntityIntSet) {
-    lk(mob_sound_state()).retain(|eid, _| live.contains(eid));
+    mob_sound_state().retain(|eid, _| live.contains(eid));
 }
 
 /// `entity.<event>` -> the `J::Str` payload, `None` for null/missing.
@@ -449,7 +445,7 @@ pub(crate) fn mob_vocalize_tick(mob: &Arc<Mob>) {
     let mut ambient_fire = false;
     let mut step_fire: Option<(&'static str, f32, f32)> = None;
     {
-        let mut states = lk(mob_sound_state());
+        let mut states = mob_sound_state();
         let st = states.entry(mob.eid).or_insert_with(|| MobSoundState {
             step_next: 1.0,
             last_x: x,
@@ -808,7 +804,7 @@ mod entity_sound_tests {
         set_test_region(HashSet::from([(0, 0)]), HashSet::new());
         let mob = test_mob(970_603, "zombie");
         mob_vocalize_tick(&mob);
-        let cd = lk(mob_sound_state()).get(&mob.eid).map(|st| st.ambient_cd);
+        let cd = mob_sound_state().get(&mob.eid).map(|st| st.ambient_cd);
         // The counter climbs to 1, or a genuine `nextInt(1000) < 1` fire
         // (p = 0.001) already reset it to `-interval` — both prove the
         // `Mob.baseTick` gate ran on the production tick path.
@@ -817,7 +813,7 @@ mod entity_sound_tests {
             "ambient countdown state after one tick: {cd:?}"
         );
         mob_vocalize_tick(&mob);
-        let cd2 = lk(mob_sound_state()).get(&mob.eid).map(|st| st.ambient_cd);
+        let cd2 = mob_sound_state().get(&mob.eid).map(|st| st.ambient_cd);
         assert!(cd2.is_some());
     }
 }

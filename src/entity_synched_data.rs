@@ -102,28 +102,16 @@ struct MobMetaRolls {
 /// an evicted roll re-derives from `roll_mob_meta` on that mob's next read.
 const MAX_SPAWN_ROLL_ROWS: usize = 65_536;
 
-fn mob_meta_rolls() -> &'static Mutex<EntityIntMap<MobMetaRolls>> {
-    static ROLLS: OnceLock<Mutex<EntityIntMap<MobMetaRolls>>> = OnceLock::new();
-    ROLLS.get_or_init(Mutex::default)
-}
 
 /// Registry id of the painting a placed `Mob` carries. `place_painting`
 /// chooses the variant before `insert_live_mob_entity` allocates the eid, so
 /// the id is recorded against the eid there.
-fn painting_variant_rolls() -> &'static Mutex<EntityIntMap<u32>> {
-    static ROLLS: OnceLock<Mutex<EntityIntMap<u32>>> = OnceLock::new();
-    ROLLS.get_or_init(Mutex::default)
-}
 
 /// Per-eid `Mob.canPickUpLoot`. Vanilla stores a boolean on the mob itself:
 /// the zombie and skeleton `finalizeSpawn` chains roll it once, constructors of
 /// the always-on types set it, and later pickup/conversion paths can mutate it.
 /// It is deliberately separate from [`MobMetaRolls`], whose entries are variant
 /// rolls rather than mutable living-entity state.
-fn mob_can_pick_up_loot_rolls() -> &'static Mutex<EntityIntMap<bool>> {
-    static ROLLS: OnceLock<Mutex<EntityIntMap<bool>>> = OnceLock::new();
-    ROLLS.get_or_init(Mutex::default)
-}
 
 /// Whether the pickup boolean has already been written, either by the
 /// finalizeSpawn roll or by a later `setCanPickUpLoot` mutation. The write
@@ -131,16 +119,12 @@ fn mob_can_pick_up_loot_rolls() -> &'static Mutex<EntityIntMap<bool>> {
 /// Megu: a later explicit mutation must not be overwritten when it runs.
 fn mob_can_pick_up_loot_was_assigned(eid: i32) -> bool {
     mob_can_pick_up_loot_rolls()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .contains_key(&eid)
 }
 
 /// `Mob.setCanPickUpLoot`: overwrite this mob's own pickup boolean.
 pub(crate) fn set_mob_can_pick_up_loot(eid: i32, can_pick_up: bool) {
     mob_can_pick_up_loot_rolls()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .insert(eid, can_pick_up);
 }
 
@@ -148,20 +132,12 @@ pub(crate) fn set_mob_can_pick_up_loot(eid: i32, can_pick_up: bool) {
 /// an absent row therefore means false, not a missing fact.
 pub(crate) fn mob_spawn_pick_up_loot(eid: i32) -> bool {
     mob_can_pick_up_loot_rolls()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .get(&eid)
         .copied()
         .unwrap_or(false)
 }
 
 /// Drop the per-eid `canPickUpLoot` row when its entity leaves the world.
-pub(crate) fn clear_mob_can_pick_up_loot(eid: i32) {
-    mob_can_pick_up_loot_rolls()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&eid);
-}
 
 /// The jar-extracted `can_pick_up_loot_site` policy for one entity type. This
 /// is the data distinction the pickup pass needs: `always` is a type-level true,
@@ -179,210 +155,11 @@ pub(crate) fn entity_can_pick_up_loot_site(name: &str) -> Option<&'static str> {
 /// Called from `place_painting` right after the mob exists.
 fn note_painting_variant(eid: i32, registry_id: u32) {
     painting_variant_rolls()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .insert(eid, registry_id);
 }
 
 /// Drop every per-eid spawn-roll memo when the mob leaves the world — the
 /// same lifecycle `live_mob_ages`/`sheared` follow in `remove_live_mob`.
-fn forget_mob_meta(eid: i32) {
-    clear_mob_can_pick_up_loot(eid);
-    mob_meta_rolls()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&eid);
-    painting_variant_rolls()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&eid);
-    mooshroom_brown()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&eid);
-    creeper_fuse_limits()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&eid);
-    mooshroom_last_bolt()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&eid);
-    bogged_sheared()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&eid);
-    armadillo_state_sent()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&eid);
-    creeper_ignited()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&eid);
-    creeper_swell_sent()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&eid);
-    villager_meta_sent()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&eid);
-    shulker_peek_sent()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&eid);
-    guardian_meta_sent()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&eid);
-    // `IS_PREGNANT`/`hasEgg`/`homePos` leave with the mob — eids are not
-    // reused, so a leftover would just be an unreachable row.
-    live_frog_pregnancies()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&eid);
-    live_turtle_nests()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&eid);
-    // `DATA_PUMPKIN_ID` is backed by the live utility-state row while a snow
-    // golem exists. Entity ids are not reused, so the row must leave with the
-    // entity rather than leaking its shear/bit state into the id space.
-    live_native_utility_states()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&eid);
-    // `Ocelot.isTrusting`/`Dolphin.gotFish` are entity fields in vanilla — the
-    // flag leaves with the mob like the utility-state row above.
-    ocelot_trusting_eids()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&eid);
-    dolphin_got_fish_eids()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&eid);
-    creeper_ignited()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&eid);
-    villager_meta_sent()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&eid);
-    shulker_peek_sent()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&eid);
-    guardian_meta_sent()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&eid);
-    creeper_swell_sent()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&eid);
-    evict_excess_synched_entity_rows();
-}
-
-/// Enforce every per-eid ceiling these entity-state stores carry — the ones
-/// declared in this file plus the breeding-lane (`mob_behaviors.rs`) and
-/// utility-mob (`villager_raid.rs`) eid stores whose rows share the same
-/// `forget_mob_meta` lifecycle. A mob leaving the world is the point the
-/// stores are already pruned, so it is also the point the defensive ceilings
-/// are applied: each store is locked on its own, never nested, and the loops
-/// run zero times unless a removal path was missed.
-fn evict_excess_synched_entity_rows() {
-    {
-        let mut rolls = mob_meta_rolls().lock().unwrap_or_else(|e| e.into_inner());
-        evict_excess_entity_map(&mut rolls, MAX_SPAWN_ROLL_ROWS);
-    }
-    {
-        let mut pickup = mob_can_pick_up_loot_rolls()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        evict_excess_entity_map(&mut pickup, MAX_SPAWN_ROLL_ROWS);
-    }
-    {
-        let mut rolls = painting_variant_rolls()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        evict_excess_entity_map(&mut rolls, MAX_SPAWN_ROLL_ROWS);
-    }
-    {
-        let mut brown = mooshroom_brown().lock().unwrap_or_else(|e| e.into_inner());
-        evict_excess_entity_ids(&mut brown, MAX_MOOSHROOM_STATE_ROWS);
-    }
-    {
-        let mut last = mooshroom_last_bolt()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        evict_excess_entity_map(&mut last, MAX_MOOSHROOM_STATE_ROWS);
-    }
-    {
-        let mut sheared = bogged_sheared().lock().unwrap_or_else(|e| e.into_inner());
-        evict_excess_entity_ids(&mut sheared, MAX_BOGGED_SHEARED_ROWS);
-    }
-    {
-        let mut ignited = creeper_ignited().lock().unwrap_or_else(|e| e.into_inner());
-        evict_excess_entity_ids(&mut ignited, MAX_CREEPER_IGNITED_ROWS);
-    }
-    {
-        let mut sent = villager_meta_sent()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        evict_excess_entity_map(&mut sent, MAX_META_SENT_ROWS);
-    }
-    {
-        let mut sent = shulker_peek_sent()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        evict_excess_entity_map(&mut sent, MAX_META_SENT_ROWS);
-    }
-    {
-        let mut sent = guardian_meta_sent()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        evict_excess_entity_map(&mut sent, MAX_META_SENT_ROWS);
-    }
-    {
-        let mut sent = creeper_swell_sent()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        evict_excess_entity_map(&mut sent, MAX_META_SENT_ROWS);
-    }
-    {
-        let mut pregnant = live_frog_pregnancies()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        evict_excess_entity_ids(&mut pregnant, MAX_FROG_PREGNANCY_ROWS);
-    }
-    {
-        let mut touches = water_touch_states()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        evict_excess_entity_map(&mut touches, MAX_WATER_TOUCH_ROWS);
-    }
-    {
-        let mut nests = live_turtle_nests()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        evict_excess_entity_map(&mut nests, MAX_TURTLE_NEST_ROWS);
-    }
-    {
-        let mut trusting = ocelot_trusting_eids()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        evict_excess_entity_ids(&mut trusting, MAX_OCELOT_TRUSTING_ROWS);
-    }
-    {
-        let mut fish = dolphin_got_fish_eids()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        evict_excess_entity_ids(&mut fish, MAX_DOLPHIN_GOT_FISH_ROWS);
-    }
-}
 
 // ---------- change-event state (lane W12-ENTITY-STATE-METADATA-2) ----------
 //
@@ -400,32 +177,22 @@ const MAX_MOOSHROOM_STATE_ROWS: usize = 65_536;
 /// `MushroomCow` brown-variant eids. Vanilla stores the variant on
 /// `DATA_TYPE` (index 17, `String`); a natural mooshroom is always `red` —
 /// brown arrives only through `MushroomCow.thunderHit` or breeding.
-fn mooshroom_brown() -> &'static Mutex<EntityIntSet> {
-    static BROWN: OnceLock<Mutex<EntityIntSet>> = OnceLock::new();
-    BROWN.get_or_init(Mutex::default)
-}
 
 /// The lightning-bolt entity id that last toggled each mooshroom — vanilla's
 /// `MushroomCow.ch` (`lastLightningBoltUUID`): the same bolt cannot toggle a
 /// mooshroom twice.
-fn mooshroom_last_bolt() -> &'static Mutex<EntityIntMap<i32>> {
-    static LAST: OnceLock<Mutex<EntityIntMap<i32>>> = OnceLock::new();
-    LAST.get_or_init(Mutex::default)
-}
 
 /// `MushroomCow.thunderHit`: a bolt that has not already toggled this
 /// mooshroom flips `red`/`brown` and returns `true` (the caller plays the
 /// `entity.mooshroom.convert` sound and broadcasts `DATA_TYPE`).
 fn mooshroom_thunder_hit(eid: i32, bolt_eid: i32) -> bool {
-    let mut last = mooshroom_last_bolt()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut last = mooshroom_last_bolt();
     if last.get(&eid) == Some(&bolt_eid) {
         return false;
     }
     last.insert(eid, bolt_eid);
     drop(last);
-    let mut brown = mooshroom_brown().lock().unwrap_or_else(|e| e.into_inner());
+    let mut brown = mooshroom_brown();
     if brown.contains(&eid) {
         brown.remove(&eid);
     } else {
@@ -438,8 +205,6 @@ fn mooshroom_thunder_hit(eid: i32, bolt_eid: i32) -> bool {
 /// (`MushroomCow.shear` picks the variant's mushroom block) and spawn meta.
 fn is_mooshroom_brown(eid: i32) -> bool {
     mooshroom_brown()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .contains(&eid)
 }
 
@@ -453,16 +218,10 @@ const MAX_BOGGED_SHEARED_ROWS: usize = 65_536;
 /// pinned jar defines the accessor with `EntityDataSerializers.BOOLEAN`.
 const META_INDEX_BOGGED_SHEARED: u8 = 16;
 
-fn bogged_sheared() -> &'static Mutex<EntityIntSet> {
-    static SHEARED: OnceLock<Mutex<EntityIntSet>> = OnceLock::new();
-    SHEARED.get_or_init(Mutex::default)
-}
 
 /// `Bogged.isSheared` — true only after the one-way shear mutation.
 pub(crate) fn is_bogged_sheared(eid: i32) -> bool {
     bogged_sheared()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .contains(&eid)
 }
 
@@ -471,7 +230,7 @@ pub(crate) fn is_bogged_sheared(eid: i32) -> bool {
 /// the boolean mutator is kept whole because it is the synched-data owner.
 pub(crate) fn set_bogged_sheared(eid: i32, sheared: bool) {
     let changed = {
-        let mut rows = bogged_sheared().lock().unwrap_or_else(|e| e.into_inner());
+        let mut rows = bogged_sheared();
         if sheared {
             rows.insert(eid)
         } else {
@@ -489,8 +248,6 @@ const SNOW_GOLEM_PUMPKIN_BIT: u8 = 0x10;
 
 fn snow_golem_state_sheared(eid: i32) -> bool {
     live_native_utility_states()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .get(&eid)
         .is_some_and(|state| matches!(state, NativeUtilityState::Snow(snow) if snow.sheared))
 }
@@ -519,15 +276,9 @@ const MAX_CREEPER_IGNITED_ROWS: usize = 65_536;
 /// `Creeper` `DATA_IS_IGNITED` (index 18): flint-and-steel ignition is
 /// irrevocable until the fuse resolves, so this is a set, not a flag that
 /// ticks back down.
-fn creeper_ignited() -> &'static Mutex<EntityIntSet> {
-    static IGNITED: OnceLock<Mutex<EntityIntSet>> = OnceLock::new();
-    IGNITED.get_or_init(Mutex::default)
-}
 
 fn is_creeper_ignited(eid: i32) -> bool {
     creeper_ignited()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .contains(&eid)
 }
 
@@ -535,23 +286,15 @@ fn is_creeper_ignited(eid: i32) -> bool {
 /// `DATA_IS_IGNITED` and let the fuse grow regardless of target.
 pub(crate) fn ignite_creeper(eid: i32) {
     creeper_ignited()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .insert(eid);
     broadcast_mob_meta(eid, 18, MetaValue::Boolean(true));
 }
 
 /// Per-creeper `Fuse` NBT override in game ticks (`Creeper.maxSwell`, default
 /// `CREEPER_IGNITE_GT = 30`). Bounded to `MAX_CREEPER_IGNITED_ROWS`.
-fn creeper_fuse_limits() -> &'static Mutex<EntityIntMap<u64>> {
-    static FUSE_LIMITS: OnceLock<Mutex<EntityIntMap<u64>>> = OnceLock::new();
-    FUSE_LIMITS.get_or_init(Mutex::default)
-}
 
 pub(crate) fn set_creeper_fuse_limit(eid: i32, fuse_gt: u64) {
-    let mut limits = creeper_fuse_limits()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut limits = creeper_fuse_limits();
     if limits.len() >= MAX_CREEPER_IGNITED_ROWS && !limits.contains_key(&eid) {
         limits.clear();
     }
@@ -560,8 +303,6 @@ pub(crate) fn set_creeper_fuse_limit(eid: i32, fuse_gt: u64) {
 
 pub(crate) fn creeper_fuse_limit_ticks(eid: i32) -> i32 {
     let gt = creeper_fuse_limits()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .get(&eid)
         .copied()
         .unwrap_or(CREEPER_IGNITE_GT);
@@ -578,27 +319,11 @@ type VillagerDataKey = (i32, i32, i32);
 /// Last `VillagerDataKey` sent for each villager eid — the spawn emission and
 /// every change broadcast update it, so the dirty check in `live_villager_tick`
 /// compares against what watchers hold.
-fn villager_meta_sent() -> &'static Mutex<EntityIntMap<VillagerDataKey>> {
-    static SENT: OnceLock<Mutex<EntityIntMap<VillagerDataKey>>> = OnceLock::new();
-    SENT.get_or_init(Mutex::default)
-}
 
 /// Last `DATA_PEEK` byte sent for each shulker eid.
-fn shulker_peek_sent() -> &'static Mutex<EntityIntMap<u8>> {
-    static SENT: OnceLock<Mutex<EntityIntMap<u8>>> = OnceLock::new();
-    SENT.get_or_init(Mutex::default)
-}
 
-fn armadillo_state_sent() -> &'static Mutex<EntityIntMap<u8>> {
-    static SENT: OnceLock<Mutex<EntityIntMap<u8>>> = OnceLock::new();
-    SENT.get_or_init(Mutex::default)
-}
 
 /// Last `(DATA_ID_MOVING, DATA_ID_ATTACK_TARGET)` pair sent per guardian eid.
-fn guardian_meta_sent() -> &'static Mutex<EntityIntMap<(bool, i32)>> {
-    static SENT: OnceLock<Mutex<EntityIntMap<(bool, i32)>>> = OnceLock::new();
-    SENT.get_or_init(Mutex::default)
-}
 
 /// Ceiling on the four "last `SynchedEntityData` value sent" stores above. An
 /// evicted eid re-seeds on its next `sync_*` comparison, which costs one
@@ -606,10 +331,6 @@ fn guardian_meta_sent() -> &'static Mutex<EntityIntMap<(bool, i32)>> {
 const MAX_META_SENT_ROWS: usize = 65_536;
 
 /// Last `DATA_SWELL_DIR` int sent per creeper eid.
-fn creeper_swell_sent() -> &'static Mutex<EntityIntMap<i32>> {
-    static SENT: OnceLock<Mutex<EntityIntMap<i32>>> = OnceLock::new();
-    SENT.get_or_init(Mutex::default)
-}
 
 /// `VillagerType.byBiome` kind id for a spawn position: the biome name at
 /// `(dim, x, y, z)` resolved through the bytecode-derived
@@ -751,9 +472,7 @@ pub(crate) fn sync_villager_meta(
     kind_at: impl FnOnce() -> i32,
 ) {
     let next = {
-        let mut sent = villager_meta_sent()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut sent = villager_meta_sent();
         let next = villager_meta_update(sent.get(&eid).copied(), profession, level, kind_at);
         if let Some(triple) = next {
             sent.insert(eid, triple);
@@ -777,8 +496,6 @@ pub(crate) fn sync_villager_meta(
 /// first `sync_villager_meta` of a tick does not rebroadcast it.
 fn note_villager_meta_sent(eid: i32, triple: (i32, i32, i32)) {
     villager_meta_sent()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .insert(eid, triple);
 }
 
@@ -786,9 +503,7 @@ fn note_villager_meta_sent(eid: i32, triple: (i32, i32, i32)) {
 /// the client renders keys off the attack-target entity id.
 pub(crate) fn sync_guardian_meta(eid: i32, moving: bool, target: i32) {
     let (moving_changed, target_changed) = {
-        let mut sent = guardian_meta_sent()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut sent = guardian_meta_sent();
         let last = sent.get(&eid).copied().unwrap_or((false, 0));
         if last == (moving, target) {
             (false, false)
@@ -809,9 +524,7 @@ pub(crate) fn sync_guardian_meta(eid: i32, moving: bool, target: i32) {
 /// open/close edge (`setPeekAmount(100)`/`(0)`).
 pub(crate) fn sync_shulker_peek(eid: i32, peek: u8) {
     let changed = {
-        let mut sent = shulker_peek_sent()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut sent = shulker_peek_sent();
         if sent.get(&eid) == Some(&peek) {
             false
         } else {
@@ -826,9 +539,7 @@ pub(crate) fn sync_shulker_peek(eid: i32, peek: u8) {
 
 pub(crate) fn sync_armadillo_state_meta(eid: i32, state: u8) {
     let changed = {
-        let mut sent = armadillo_state_sent()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut sent = armadillo_state_sent();
         if sent.get(&eid) == Some(&state) {
             false
         } else {
@@ -849,9 +560,7 @@ pub(crate) fn sync_armadillo_state_meta(eid: i32, state: u8) {
 pub(crate) fn sync_creeper_swell(eid: i32, swelling: bool) {
     let dir = if swelling { 1 } else { -1 };
     let changed = {
-        let mut sent = creeper_swell_sent()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut sent = creeper_swell_sent();
         if sent.get(&eid) == Some(&dir) {
             false
         } else {
@@ -865,18 +574,15 @@ pub(crate) fn sync_creeper_swell(eid: i32, swelling: bool) {
 }
 
 fn mob_meta_rolls_for(mob: &Mob) -> MobMetaRolls {
-    // The explicit wool record is read *before* the memo lock: `roll_mob_meta`
-    // runs inside it, and `sheep_wool_color` takes the wool store first, so
-    // reaching for it from in there would nest the two guards the other way.
-    let wool_record = w1_wool_colors()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&mob.eid)
-        .copied();
-    let mut rolls = mob_meta_rolls().lock().unwrap_or_else(|e| e.into_inner());
-    *rolls
-        .entry(mob.eid)
-        .or_insert_with(|| roll_mob_meta(mob, wool_record))
+    let wool_record = {
+        let sides = entity_sides();
+        if let Some(&existing) = sides.meta_rolls.get(&mob.eid) {
+            return existing;
+        }
+        sides.wool_colors.get(&mob.eid).copied()
+    };
+    let rolled = roll_mob_meta(mob, wool_record);
+    *entity_sides().meta_rolls.entry(mob.eid).or_insert(rolled)
 }
 
 fn mob_biome_name(mob: &Mob) -> Option<String> {
@@ -1555,8 +1261,6 @@ fn roll_mob_meta(mob: &Mob, wool_record: Option<u8>) -> MobMetaRolls {
             // `Hoglin.finalizeSpawn`: flat 20% baby roll (`nextFloat() < 0.2F`).
             if world_rng::next_f64() < 0.2 {
                 live_mob_ages()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
                     .entry(mob.eid)
                     .or_insert(-24_000);
             }
@@ -1574,8 +1278,6 @@ fn roll_mob_meta(mob: &Mob, wool_record: Option<u8>) -> MobMetaRolls {
             // and gold-barter pickup enabled (`setCanPickUpLoot(true)`).
             if world_rng::next_f64() < 0.2 {
                 live_mob_ages()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
                     .entry(mob.eid)
                     .or_insert(-24_000);
             }
@@ -1625,8 +1327,6 @@ fn roll_mob_meta(mob: &Mob, wool_record: Option<u8>) -> MobMetaRolls {
                 rolls.strider_saddled = true;
             } else if world_rng::next_below(10) == 0 {
                 live_mob_ages()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
                     .entry(mob.eid)
                     .or_insert(-24_000);
             }
@@ -1667,8 +1367,6 @@ fn horse_variant_for(mob: &Mob) -> i32 {
 /// so its first `set_entity_data` already carries them.
 fn set_horse_variant(eid: i32, variant: i32) {
     mob_meta_rolls()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .entry(eid)
         .or_default()
         .horse_variant = Some(variant);
@@ -1689,7 +1387,7 @@ fn llama_variant_for(mob: &Mob) -> i32 {
 /// `Llama.getBreedOffspring`'s two `setStrength`/`setVariant` writes on the
 /// newborn, recorded before it is tracked.
 fn set_llama_genetics(eid: i32, strength: i32, variant: i32) {
-    let mut rolls = mob_meta_rolls().lock().unwrap_or_else(|e| e.into_inner());
+    let mut rolls = mob_meta_rolls();
     let row = rolls.entry(eid).or_default();
     row.llama_strength = Some(strength);
     row.llama_variant = Some(variant);
@@ -1701,7 +1399,7 @@ fn set_llama_genetics(eid: i32, strength: i32, variant: i32) {
 /// `roll_mob_meta` must not fire for it (`set_horse_variant`/`set_llama_genetics`
 /// above predate this generic seam).
 fn set_bred_offspring_rolls(eid: i32, update: impl FnOnce(&mut MobMetaRolls)) {
-    let mut rolls = mob_meta_rolls().lock().unwrap_or_else(|e| e.into_inner());
+    let mut rolls = mob_meta_rolls();
     update(rolls.entry(eid).or_default());
 }
 
@@ -1912,16 +1610,12 @@ fn pet_meta_fields(eid: i32) -> Option<(bool, Option<[u8; 16]>, u8)> {
 
 fn is_baby(eid: i32) -> bool {
     live_mob_ages()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .get(&eid)
         .is_some_and(|age| *age < 0)
 }
 
 fn is_sheared(eid: i32) -> bool {
     sheared()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .contains(&eid)
 }
 
@@ -1966,8 +1660,6 @@ fn mob_metadata_entries(mob: &Mob) -> Vec<MetaEntry> {
     // defaults to `false` and is only non-default when `CustomNameVisible: 1b`
     // is explicitly set (independent of `setCustomName`).
     if let Some(custom) = mob_custom_names()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .get(&mob.eid)
     {
         out.push(MetaEntry::new(
@@ -2213,8 +1905,6 @@ fn mob_metadata_entries(mob: &Mob) -> Vec<MetaEntry> {
                 .unwrap_or(0);
             push_nondefault(&mut out, 17, MetaValue::Byte(peek), peek == 0);
             shulker_peek_sent()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .insert(mob.eid, peek);
             // ATTACH_FACE (16) default is down — Megu shulkers spawn on the
             // ground, so the field keeps its define default. COLOUR (18)
@@ -2233,16 +1923,12 @@ fn mob_metadata_entries(mob: &Mob) -> Vec<MetaEntry> {
                 .unwrap_or(0);
             push_nondefault(&mut out, 17, MetaValue::ArmadilloState(i32::from(state)), state == 0);
             armadillo_state_sent()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .insert(mob.eid, state);
         }
         "painting" => {
             // The variant is chosen in `place_painting` and recorded by
             // `note_painting_variant`; natural spawns never pick paintings.
             let id = painting_variant_rolls()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .get(&mob.eid)
                 .copied();
             if let Some(id) = id {
@@ -2264,8 +1950,6 @@ fn mob_metadata_entries(mob: &Mob) -> Vec<MetaEntry> {
             // `DATA_SWELL_DIR` is -1 at spawn; the sent-cache records that so
             // the first `sync_creeper_swell` only fires on a real edge.
             creeper_swell_sent()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .insert(mob.eid, -1);
         }
         "guardian" | "elder_guardian" => {
@@ -2274,8 +1958,6 @@ fn mob_metadata_entries(mob: &Mob) -> Vec<MetaEntry> {
             // client guardian beam needs the target id. Values are kept by
             // `GuardianBehavior` and synced by `sync_guardian_meta`.
             let guardian_state = w1_live_mob_ai()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .get(&mob.eid)
                 .and_then(|ai| match ai {
                     W1LiveMobAi::Guardian(behavior) => {
@@ -2287,8 +1969,6 @@ fn mob_metadata_entries(mob: &Mob) -> Vec<MetaEntry> {
                 push_nondefault(&mut out, 16, MetaValue::Boolean(moving), !moving);
                 push_nondefault(&mut out, 17, MetaValue::Int(target), target == 0);
                 guardian_meta_sent()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
                     .insert(mob.eid, (moving, target));
             }
         }
@@ -2377,11 +2057,14 @@ fn broadcast_mob_meta(mob_eid: i32, index: u8, value: MetaValue) {
 /// `Sheep.getColor()` dye id: an explicit dye record wins, else the
 /// `finalizeSpawn` roll memoized for this eid.
 fn sheep_wool_color(eid: i32) -> u8 {
-    w1_wool_colors()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&eid)
-        .copied()
+    let (explicit, rolled) = {
+        let sides = entity_sides();
+        (
+            sides.wool_colors.get(&eid).copied(),
+            sides.meta_rolls.get(&eid).and_then(|rolls| rolls.sheep_wool),
+        )
+    };
+    explicit
         .or_else(|| {
             data_entity_extras()
                 .lock()
@@ -2394,13 +2077,7 @@ fn sheep_wool_color(eid: i32) -> u8 {
                     _ => None,
                 })
         })
-        .or_else(|| {
-            mob_meta_rolls()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&eid)
-                .and_then(|rolls| rolls.sheep_wool)
-        })
+        .or(rolled)
         .unwrap_or(0)
 }
 
@@ -2917,8 +2594,6 @@ mod tests {
         );
         let dye = DyeColor::Purple.id();
         w1_wool_colors()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(mob.eid, dye);
         let before = world_rng::saved_state();
         assert_eq!(
@@ -2936,10 +2611,8 @@ mod tests {
             before,
             "a bred newborn must not draw the spawn colour roll"
         );
-        forget_mob_meta(mob.eid);
+        entity_sides().retire_mob(mob.eid, false);
         w1_wool_colors()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&mob.eid);
     }
 
@@ -2958,16 +2631,12 @@ mod tests {
             None,
         );
         mob_meta_rolls()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(mob.eid, MobMetaRolls::default());
         assert_eq!(
             mob_spawn_meta_packet(&mob),
             encode_set_entity_data_checked(mob.eid, &[MetaEntry::new(9, MetaValue::Float(10.0))])
         );
         mooshroom_brown()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(mob.eid);
         assert_eq!(
             mob_spawn_meta_packet(&mob),
@@ -2979,7 +2648,7 @@ mod tests {
                 ]
             )
         );
-        forget_mob_meta(mob.eid);
+        entity_sides().retire_mob(mob.eid, false);
     }
 
     #[test]
@@ -3135,7 +2804,7 @@ mod tests {
         assert!(rolls.llama_strength.is_some(), "trader_llama rolls strength");
         assert!(rolls.llama_variant.is_some(), "trader_llama rolls variant");
         world_rng::restore(saved);
-        forget_mob_meta(mob.eid);
+        entity_sides().retire_mob(mob.eid, false);
     }
 
     /// W3 `TropicalFish.finalizeSpawn`'s 10% arm: `Util.getRandom(
@@ -3259,7 +2928,7 @@ mod tests {
         );
         set_mob_can_pick_up_loot(mob.eid, !expected);
         assert_eq!(mob_spawn_pick_up_loot(mob.eid), !expected);
-        forget_mob_meta(mob.eid);
+        entity_sides().retire_mob(mob.eid, false);
         assert!(!mob_spawn_pick_up_loot(mob.eid));
         // An explicit `setCanPickUpLoot` is entity state, not a variant-roll
         // input: the lazy finalize memo must not overwrite it later.
@@ -3276,7 +2945,7 @@ mod tests {
             },
             "only the left_handed roll is drawn when canPickUpLoot was already assigned"
         );
-        forget_mob_meta(mob.eid);
+        entity_sides().retire_mob(mob.eid, false);
         DIFFICULTY.store(old_difficulty, Ordering::Relaxed);
         WORLD_TIME.store(old_time, Ordering::Relaxed);
         world_rng::restore(old_rng);
@@ -3297,8 +2966,6 @@ mod tests {
             None,
         );
         mob_meta_rolls()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(bogged.eid, MobMetaRolls::default());
         assert_eq!(
             mob_spawn_meta_packet(&bogged),
@@ -3319,7 +2986,7 @@ mod tests {
                 ]
             )
         );
-        forget_mob_meta(bogged.eid);
+        entity_sides().retire_mob(bogged.eid, false);
         assert!(!is_bogged_sheared(bogged.eid));
 
         let snow_type = name_to_etype("snow_golem").expect("snow golem is a registered type");
@@ -3331,8 +2998,6 @@ mod tests {
             None,
         );
         mob_meta_rolls()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(snow.eid, MobMetaRolls::default());
         assert!(snow_golem_has_pumpkin(snow.eid));
         assert_eq!(snow_golem_pumpkin_byte(snow.eid), 0x10);
@@ -3342,9 +3007,7 @@ mod tests {
             "the define-time 0x10 byte is not emitted as a non-default value"
         );
         {
-            let mut states = live_native_utility_states()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut states = live_native_utility_states();
             let state = states
                 .entry(snow.eid)
                 .or_insert(NativeUtilityState::Snow(SnowGolemState::default()));
@@ -3366,10 +3029,8 @@ mod tests {
             )
         );
         live_native_utility_states()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&snow.eid);
-        forget_mob_meta(snow.eid);
+        entity_sides().retire_mob(snow.eid, false);
     }
     #[test]
     fn axolotl_breed_rare_roll_and_parent_pick() {
@@ -3462,8 +3123,6 @@ mod tests {
                 }
                 "turtle" => {
                     let home = live_turtle_nests()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
                         .get(&mob.eid)
                         .and_then(|nest| nest.home);
                     assert_eq!(home, Some((12, 64, -9)));
@@ -3482,10 +3141,8 @@ mod tests {
                     let _ = mob_spawn_meta_packet(&mob);
                 }
             }
-            forget_mob_meta(mob.eid);
+            entity_sides().retire_mob(mob.eid, false);
             live_mob_ages()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .remove(&mob.eid);
         }
     }

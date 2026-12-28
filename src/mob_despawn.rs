@@ -33,13 +33,9 @@ fn should_exempt_from_despawn(flags: MobPersistenceFlags) -> bool {
 
 /// Call from an entity interaction whenever its persistent attributes change.
 /// Entries are keyed by the live entity id, which is unique within a session.
-fn mob_persistence_flags() -> &'static Mutex<EntityIntMap<MobPersistenceFlags>> {
-    static FLAGS: OnceLock<Mutex<EntityIntMap<MobPersistenceFlags>>> = OnceLock::new();
-    FLAGS.get_or_init(Mutex::default)
-}
 
 fn set_mob_persistence_flags(eid: i32, flags: MobPersistenceFlags) {
-    let mut known = mob_persistence_flags().lock().unwrap_or_else(|e| e.into_inner());
+    let mut known = mob_persistence_flags();
     if should_exempt_from_despawn(flags) {
         known.insert(eid, flags);
     } else {
@@ -51,8 +47,6 @@ fn set_mob_persistence_flags(eid: i32, flags: MobPersistenceFlags) {
 /// of `set_mob_persistence_flags`.
 fn update_mob_persistence_flags(eid: i32, mutate: impl FnOnce(&mut MobPersistenceFlags)) {
     let mut flags = mob_persistence_flags()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .get(&eid)
         .copied()
         .unwrap_or_default();
@@ -82,17 +76,11 @@ pub(crate) fn mark_mob_bucket_spawned(eid: i32) {
 /// Items a live mob picked up off the ground (entity id -> item id). Vanilla
 /// `Mob`/`Fox`/`Allay` pickup implies `PersistenceRequired`: a mob carrying a
 /// found item never despawns.
-pub(crate) fn mob_picked_up_items() -> &'static Mutex<EntityIntMap<u32>> {
-    static ITEMS: OnceLock<Mutex<EntityIntMap<u32>>> = OnceLock::new();
-    ITEMS.get_or_init(Mutex::default)
-}
 
 /// Record one picked-up item and set `PersistenceRequired`, matching the
 /// vanilla pickup path (`Mob.setItemSlot` + `canPickUpLoot`).
 pub(crate) fn mark_mob_picked_up_item(eid: i32, item_id: u32) {
     mob_picked_up_items()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .insert(eid, item_id);
     update_mob_persistence_flags(eid, |flags| flags.persistence_required = true);
 }
@@ -131,8 +119,6 @@ pub(crate) fn try_mob_pickup_item(mob: &Mob, item_id: u32) -> bool {
     }
     if !mob_can_pick_up_dropped_item(mob.eid, mob.etype)
         || mob_picked_up_items()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .contains_key(&mob.eid)
     {
         return false;
@@ -142,16 +128,6 @@ pub(crate) fn try_mob_pickup_item(mob: &Mob, item_id: u32) -> bool {
 }
 
 /// Drop every despawn-immunity record for a removed or dead mob.
-pub(crate) fn clear_mob_persistence_state(eid: i32) {
-    mob_persistence_flags()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&eid);
-    mob_picked_up_items()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&eid);
-}
 
 /// Vanilla name-tag easter eggs, resolved from the entity type plus the exact
 /// custom name. Every name check is case-sensitive, matching
@@ -193,8 +169,6 @@ pub(crate) fn classify_name_tag_easter_egg(
 /// name is hostile to every non-illager entity (vanilla `Vindicator` JOHNNY).
 pub(crate) fn vindicator_is_johnny(eid: i32, etype: i64) -> bool {
     mob_custom_names()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .get(&eid)
         .is_some_and(|name| {
             classify_name_tag_easter_egg(etype, name) == Some(NameTagEasterEgg::JohnnyVindicator)
@@ -256,8 +230,6 @@ pub(crate) fn evaluate_mob_item_pickups(
             || etype_is(mob.etype, "villager")
             || *mob.hp.lock().unwrap_or_else(|e| e.into_inner()) <= 0.0
             || mob_picked_up_items()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .contains_key(&mob.eid)
         {
             continue;
@@ -402,8 +374,6 @@ fn live_despawn_exempt(mob: &Mob) -> bool {
 /// a name tag, a lead tether, a held found item, a live mount, a tamed owner.
 fn live_persistence_flags(mob: &Mob) -> MobPersistenceFlags {
     let mut flags = mob_persistence_flags()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .get(&mob.eid)
         .copied()
         .unwrap_or_default();
@@ -419,16 +389,10 @@ fn live_persistence_flags(mob: &Mob) -> MobPersistenceFlags {
     // The live registries are authoritative even when nobody set a stored
     // flag: a name tag, a lead tether or a held found item each exempt.
     flags.custom_named |= mob_custom_names()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .contains_key(&mob.eid);
     flags.leashed |= entity_tethers()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .contains_key(&mob.eid);
     flags.persistence_required |= mob_picked_up_items()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .contains_key(&mob.eid)
         || mob_is_persistent(mob.eid);
     // Live mounting is authoritative. A passenger or a ridden mob cannot
@@ -1144,13 +1108,9 @@ mod mob_despawn_tests {
         // A name tag lands both persistence bits the moment it is applied.
         let named = zombie(77_001, (0.0, 70.0, 0.0));
         mob_custom_names()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(named.eid, "Clyde".to_string());
         mark_mob_named_persistent(named.eid);
         let flags = mob_persistence_flags()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .get(&named.eid)
             .copied()
             .unwrap_or_default();
@@ -1173,8 +1133,6 @@ mod mob_despawn_tests {
         // A live lead tether exempts with no stored flag at all.
         let leashed = zombie(77_003, (0.0, 70.0, 0.0));
         entity_tethers()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(
                 leashed.eid,
                 vanilla_lead_tether(leashed.eid, TetherAnchor::Entity(77_900)),
@@ -1204,16 +1162,12 @@ mod mob_despawn_tests {
         assert!(peaceful_check(&named) && peaceful_check(&holder));
 
         mob_custom_names()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&77_001);
         entity_tethers()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&77_003);
-        clear_mob_persistence_state(77_001);
-        clear_mob_persistence_state(77_002);
-        clear_mob_can_pick_up_loot(77_002);
+        { let mut s = entity_sides(); s.persistence_flags.remove(&(77_001)); s.picked_up_items.remove(&(77_001)); }
+        { let mut s = entity_sides(); s.persistence_flags.remove(&(77_002)); s.picked_up_items.remove(&(77_002)); }
+        mob_can_pick_up_loot_rolls().remove(&(77_002));
     }
 
     #[test]
@@ -1261,7 +1215,7 @@ mod mob_despawn_tests {
                 "{name} after a failed roll"
             );
         }
-        clear_mob_can_pick_up_loot(77_100);
+        mob_can_pick_up_loot_rolls().remove(&(77_100));
         // `allay` only ever calls `setCanPickUpLoot(canPickUpLoot())`, so its
         // own item handling is a goal, not the `Mob` pickup path.
         for name in ["cow", "creeper", "allay", "sheep", "iron_golem", "item"] {
@@ -1278,19 +1232,13 @@ mod mob_despawn_tests {
         mark_mob_picked_up_item(77_006, 7);
         assert_eq!(
             mob_picked_up_items()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .get(&77_006),
             Some(&7)
         );
-        clear_mob_persistence_state(77_006);
+        { let mut s = entity_sides(); s.persistence_flags.remove(&(77_006)); s.picked_up_items.remove(&(77_006)); }
         assert!(!mob_picked_up_items()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .contains_key(&77_006));
         assert!(!mob_persistence_flags()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .contains_key(&77_006));
     }
 
@@ -1351,8 +1299,6 @@ mod mob_despawn_tests {
         let vindicator = name_to_etype("vindicator").unwrap();
         let zombie_t = name_to_etype("zombie").unwrap();
         mob_custom_names()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(77_007, "Johnny".to_string());
         assert!(vindicator_is_johnny(77_007, vindicator));
         // The egg checks the type too: a "Johnny" zombie is not one.
@@ -1361,13 +1307,9 @@ mod mob_despawn_tests {
         assert!(!vindicator_is_johnny(77_008, vindicator));
         // Case-sensitive: lowercase johnny does not trigger it.
         mob_custom_names()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(77_007, "johnny".to_string());
         assert!(!vindicator_is_johnny(77_007, vindicator));
         mob_custom_names()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&77_007);
     }
 
@@ -1420,9 +1362,9 @@ mod mob_despawn_tests {
         hostile.no_action_time = 2000;
         assert!(!hostile.check_despawn(&holder, false, Some(200.0_f64.powi(2)), &HashSet::new()));
 
-        clear_mob_persistence_state(78_001);
-        clear_mob_can_pick_up_loot(78_001);
-        clear_mob_can_pick_up_loot(78_002);
+        { let mut s = entity_sides(); s.persistence_flags.remove(&(78_001)); s.picked_up_items.remove(&(78_001)); }
+        mob_can_pick_up_loot_rolls().remove(&(78_001));
+        mob_can_pick_up_loot_rolls().remove(&(78_002));
     }
 
     #[test]
@@ -1468,15 +1410,13 @@ mod mob_despawn_tests {
             z: 0.0,
         };
         assert!(evaluate_mob_item_pickups(&mut mobs, &[second], 1.45).is_empty());
-        clear_mob_persistence_state(78_010);
-        clear_mob_can_pick_up_loot(78_010);
+        { let mut s = entity_sides(); s.persistence_flags.remove(&(78_010)); s.picked_up_items.remove(&(78_010)); }
+        mob_can_pick_up_loot_rolls().remove(&(78_010));
     }
 
     #[test]
     fn johnny_vindicator_targets_the_nearest_non_vindicator_mob() {
         mob_custom_names()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(78_020, "Johnny".to_string());
         let johnny = mob_at(78_020, (0.0, 70.0, 0.0), DimId::Overworld, "vindicator");
         let sheep_far = mob_at(78_021, (10.0, 70.0, 0.0), DimId::Overworld, "sheep");
@@ -1516,32 +1456,24 @@ mod mob_despawn_tests {
         // An unnamed vindicator never sweeps, and vanilla compares the name
         // exactly: lowercase "johnny" is not the egg.
         mob_custom_names()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&78_020);
         assert_eq!(
             select_johnny_vindicator_target(&johnny, &candidates, 16.0),
             None
         );
         mob_custom_names()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(78_020, "johnny".to_string());
         assert_eq!(
             select_johnny_vindicator_target(&johnny, &candidates, 16.0),
             None
         );
         mob_custom_names()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&78_020);
     }
 
     #[test]
     fn johnny_target_ties_break_on_entity_id() {
         mob_custom_names()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(78_030, "Johnny".to_string());
         let johnny = mob_at(78_030, (0.0, 70.0, 0.0), DimId::Overworld, "vindicator");
         // Two candidates at the exact same distance: the lower eid wins.
@@ -1554,8 +1486,6 @@ mod mob_despawn_tests {
             Some(78_031)
         );
         mob_custom_names()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&78_030);
     }
 
@@ -1563,8 +1493,6 @@ mod mob_despawn_tests {
     #[cfg(megu_vanilla_data)]
     fn tick_entry_runs_pickup_and_johnny_sweep_deterministically() {
         mob_custom_names()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(78_040, "Johnny".to_string());
         let mut mobs = vec![
             mob_at(78_040, (0.0, 70.0, 0.0), DimId::Overworld, "vindicator"),
@@ -1600,11 +1528,9 @@ mod mob_despawn_tests {
         assert_eq!(pairs, [(78_040, 78_041)]);
 
         mob_custom_names()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&78_040);
-        clear_mob_persistence_state(78_041);
-        clear_mob_can_pick_up_loot(78_041);
+        { let mut s = entity_sides(); s.persistence_flags.remove(&(78_041)); s.picked_up_items.remove(&(78_041)); }
+        mob_can_pick_up_loot_rolls().remove(&(78_041));
     }
 
     #[test]
@@ -1636,15 +1562,13 @@ mod mob_despawn_tests {
             }],
             "only the same-dimension zombie may claim the drop"
         );
-        clear_mob_persistence_state(78_051);
-        clear_mob_can_pick_up_loot(78_050);
-        clear_mob_can_pick_up_loot(78_051);
+        { let mut s = entity_sides(); s.persistence_flags.remove(&(78_051)); s.picked_up_items.remove(&(78_051)); }
+        mob_can_pick_up_loot_rolls().remove(&(78_050));
+        mob_can_pick_up_loot_rolls().remove(&(78_051));
 
         // A Johnny vindicator's sweep is dimension-scoped too: sharing
         // coordinates across a portal is not proximity.
         mob_custom_names()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(78_052, "Johnny".to_string());
         let johnny = mob_at(78_052, (0.0, 70.0, 0.0), DimId::Overworld, "vindicator");
         let nether_cow = mob_at(78_053, (0.0, 70.0, 0.0), DimId::Nether, "cow");
@@ -1659,8 +1583,6 @@ mod mob_despawn_tests {
             Some(78_054)
         );
         mob_custom_names()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&78_052);
     }
 
@@ -1683,8 +1605,6 @@ mod mob_despawn_tests {
         ignite_mob(78_061, server_ticks(80) as u32);
         ignite_mob(78_062, server_ticks(80) as u32);
         mob_custom_names()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(78_062, "Johnny".to_string());
         let items = [DroppedItemCandidate {
             item_eid: 78_160,
@@ -1728,19 +1648,15 @@ mod mob_despawn_tests {
 
         // A Johnny target in the same dimension is reported through the step.
         mob_custom_names()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(78_062, "Johnny".to_string());
         mobs.push(mob_at(78_063, (1.0, 70.0, 0.0), DimId::Overworld, "cow"));
         let out = mob_fire_and_persistence_tick_step(&mut mobs, &items, burn_interval * 3, |_| false);
         assert_eq!(out.johnny_targets, [(78_062, 78_063)]);
 
         mob_custom_names()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&78_062);
-        clear_mob_persistence_state(78_060);
-        clear_mob_can_pick_up_loot(78_060);
+        { let mut s = entity_sides(); s.persistence_flags.remove(&(78_060)); s.picked_up_items.remove(&(78_060)); }
+        mob_can_pick_up_loot_rolls().remove(&(78_060));
         extinguish_mob_fire(78_060);
         extinguish_mob_fire(78_061);
         extinguish_mob_fire(78_062);
@@ -1850,8 +1766,6 @@ mod mob_despawn_tests {
         // 200 blocks out is past every category radius.
         let named = push_passive_mob("cod", 90_021, (200.0, 62.0, 0.0));
         mob_custom_names()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(named.eid, "Bubbles".to_string());
         let bucketed = push_passive_mob("axolotl", 90_022, (200.0, 40.0, 0.0));
         mark_mob_bucket_spawned(bucketed.eid);
@@ -1872,11 +1786,9 @@ mod mob_despawn_tests {
         );
 
         mob_custom_names()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&named.eid);
         for eid in [90_021, 90_022, 90_023, 90_024] {
-            clear_mob_persistence_state(eid);
+            { let mut s = entity_sides(); s.persistence_flags.remove(&(eid)); s.picked_up_items.remove(&(eid)); }
         }
         clear_despawn_fixtures();
     }
@@ -1976,7 +1888,7 @@ mod mob_despawn_tests {
                     "{name} must survive 200 blocks at {idle} idle ticks"
                 );
             }
-            clear_mob_persistence_state(mob.eid);
+            { let mut s = entity_sides(); s.persistence_flags.remove(&(mob.eid)); s.picked_up_items.remove(&(mob.eid)); }
         }
     }
 
@@ -2015,7 +1927,7 @@ mod mob_despawn_tests {
                 DespawnDecision::DespawnNow,
                 "{name} must be discarded by its first Peaceful check"
             );
-            clear_mob_persistence_state(mob.eid);
+            { let mut s = entity_sides(); s.persistence_flags.remove(&(mob.eid)); s.picked_up_items.remove(&(mob.eid)); }
         }
         for (index, name) in ["ender_dragon", "hoglin", "shulker", "cow", "villager"]
             .iter()
@@ -2046,7 +1958,7 @@ mod mob_despawn_tests {
                 DespawnDecision::Keep,
                 "{name} must survive Peaceful"
             );
-            clear_mob_persistence_state(mob.eid);
+            { let mut s = entity_sides(); s.persistence_flags.remove(&(mob.eid)); s.picked_up_items.remove(&(mob.eid)); }
         }
     }
 
@@ -2097,7 +2009,7 @@ mod mob_despawn_tests {
                 DespawnDecision::ResetNoActionTime,
                 "{name} holding the item survives 200 blocks"
             );
-            clear_mob_persistence_state(eid);
+            { let mut s = entity_sides(); s.persistence_flags.remove(&(eid)); s.picked_up_items.remove(&(eid)); }
         }
         // A type whose class never arms `setCanPickUpLoot` ignores the drop.
         let mut cow = mob_at(9_400, (0.0, 70.0, 0.0), DimId::Overworld, "cow");
@@ -2130,7 +2042,7 @@ mod mob_despawn_tests {
         let policy = despawn_policy_1211(chicken.etype).unwrap_or_else(|| panic!("chicken"));
         assert_eq!(policy.removal(), RemoveWhenFarAway::Conditional);
         assert!(!live_removal_applies(&chicken, policy, &HashSet::new()));
-        clear_mob_persistence_state(chicken.eid);
+        { let mut s = entity_sides(); s.persistence_flags.remove(&(chicken.eid)); s.picked_up_items.remove(&(chicken.eid)); }
 
         // `Raider.removeWhenFarAway` is `getCurrentRaid() == null ?
         // super.removeWhenFarAway(d) : false`.
@@ -2140,6 +2052,6 @@ mod mob_despawn_tests {
         assert!(live_removal_applies(&pillager, raider, &HashSet::new()));
         let in_raid: HashSet<i32> = [9_601].into_iter().collect();
         assert!(!live_removal_applies(&pillager, raider, &in_raid));
-        clear_mob_persistence_state(pillager.eid);
+        { let mut s = entity_sides(); s.persistence_flags.remove(&(pillager.eid)); s.picked_up_items.remove(&(pillager.eid)); }
     }
 }

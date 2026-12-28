@@ -253,7 +253,7 @@ pub(crate) fn live_entity_in_rain(
 /// and breaks/clears at `getMaxDamage()`. Returns `true` when the ignite is
 /// suppressed.
 pub(crate) fn damage_sun_burning_helmet(eid: i32) -> bool {
-    let mut equipment = mob_equipment().lock().unwrap_or_else(|e| e.into_inner());
+    let mut equipment = mob_equipment();
     let Some(eq) = equipment.get_mut(&eid) else {
         return false;
     };
@@ -564,7 +564,7 @@ fn apply_one_arrow_effect_to_mob(
             effect.duration.max(1)
         };
         if let Some(eff_id) = live_effect_id(row.name) {
-            let mut ce = mob_effects().lock().unwrap_or_else(|e| e.into_inner());
+            let mut ce = mob_effects();
             let list = ce.entry(m.eid).or_default();
             list.retain(|e| e.id != eff_id);
             list.push(Eff {

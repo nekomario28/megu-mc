@@ -76,6 +76,7 @@ include!("entity_fluid.rs");
 include!("entity_spatial.rs");
 include!("entity_push.rs");
 include!("entity_registry.rs");
+include!("entity_side_store.rs");
 include!("mob_ai.rs");
 include!("natural_spawner.rs");
 include!("redstone_host.rs");
@@ -369,10 +370,6 @@ mod evict_oldest_front_tests {
 // chunk of a structure.
 const FRAME_CAP: usize = 4096;
 
-fn mob_fall_distances() -> &'static Mutex<EntityIntMap<f32>> {
-    static FALL_DISTANCES: OnceLock<Mutex<EntityIntMap<f32>>> = OnceLock::new();
-    FALL_DISTANCES.get_or_init(Mutex::default)
-}
 
 /// Vanilla `LivingEntity` types whose `causeFallDamage` is disabled either by
 /// `#minecraft:fall_damage_immune` or by `EnderDragon`'s type override.
@@ -415,8 +412,6 @@ fn mob_fall_damage_immune(etype: i64) -> bool {
 
 fn mob_reset_fall_distance(eid: i32) {
     mob_fall_distances()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .remove(&eid);
 }
 
@@ -449,7 +444,7 @@ fn mob_is_bed_block(name: &str) -> bool {
 
 fn mob_effect_amplifier(eid: i32, effect_name: &str) -> Option<i32> {
     let eff_id = name_to_effect(effect_name)?;
-    lk(mob_effects())
+    mob_effects()
         .get(&eid)
         .and_then(|rows| rows.iter().find(|e| e.id == eff_id && e.left > 0).map(|e| e.amp))
 }
@@ -508,7 +503,7 @@ fn mob_apply_fall_landing(
     let support_y = (y - 0.2).floor() as i32;
     let support = block_at_dim(dim, bx, support_y, bz);
     let has_slow_falling = name_to_effect("slow_falling").is_some_and(|sf_id| {
-        lk(mob_effects())
+        mob_effects()
             .get(&m.eid)
             .is_some_and(|rows| rows.iter().any(|e| e.id == sf_id && e.left > 0))
     });
@@ -526,7 +521,7 @@ fn mob_apply_fall_landing(
     // accumulated on prior airborne ticks (`else if (dy < 0) fallDistance -= dy`),
     // never adding the landing tick's final descent.
     let distance = {
-        let mut falls = mob_fall_distances().lock().unwrap_or_else(|e| e.into_inner());
+        let mut falls = mob_fall_distances();
         falls.remove(&m.eid).unwrap_or(0.0)
     };
     if distance <= 0.0 {
@@ -604,7 +599,7 @@ fn mob_gravity_step(
     if mob_has_support_dim(dim, m.etype, mp.0, mp.1, mp.2) {
         lk(&m.vel)[1] = 0.0;
         let accumulated = {
-            let falls = mob_fall_distances().lock().unwrap_or_else(|e| e.into_inner());
+            let falls = mob_fall_distances();
             falls.get(&m.eid).copied().unwrap_or(0.0)
         };
         if accumulated > 0.0 {
@@ -665,7 +660,7 @@ fn mob_gravity_step(
     if landed {
         lk(&m.vel)[1] = 0.0;
         let prior = {
-            let falls = mob_fall_distances().lock().unwrap_or_else(|e| e.into_inner());
+            let falls = mob_fall_distances();
             falls.get(&m.eid).copied().unwrap_or(0.0)
         };
         let total_fall = prior;
@@ -678,7 +673,7 @@ fn mob_gravity_step(
     }
 
     if descent > 0.0 {
-        let mut falls = mob_fall_distances().lock().unwrap_or_else(|e| e.into_inner());
+        let mut falls = mob_fall_distances();
         *falls.entry(m.eid).or_insert(0.0) += descent;
     }
     None
@@ -786,14 +781,6 @@ fn shrink_if_sparse<T>(v: &mut Vec<T>) {
     if v.capacity() > 256 && v.len() * 4 < v.capacity() {
         v.shrink_to(v.len().max(64));
     }
-}
-static SHEARED: OnceLock<Mutex<EntityIntSet>> = OnceLock::new();
-fn sheared() -> &'static Mutex<EntityIntSet> {
-    SHEARED.get_or_init(Mutex::default)
-}
-static SITTING_CATS: OnceLock<Mutex<EntityIntSet>> = OnceLock::new();
-fn sitting_cats() -> &'static Mutex<EntityIntSet> {
-    SITTING_CATS.get_or_init(Mutex::default)
 }
 fn surface_y(x: i32, z: i32) -> f64 {
     world_surface_dim(DimId::Overworld, x, z) as f64 + 1.0
@@ -2322,8 +2309,6 @@ fn thunder_hit_convert(mob: &Mob, conversion: ThunderHitConversion) -> bool {
     // registries stay keyed on the old id until the dead-eid prune.
     let age = if rules.baby {
         live_mob_ages()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .get(&old_eid)
             .copied()
     } else {
@@ -2331,8 +2316,6 @@ fn thunder_hit_convert(mob: &Mob, conversion: ThunderHitConversion) -> bool {
     };
     let custom_name = if rules.custom_name {
         mob_custom_names()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .get(&old_eid)
             .cloned()
     } else {
@@ -2347,8 +2330,6 @@ fn thunder_hit_convert(mob: &Mob, conversion: ThunderHitConversion) -> bool {
     });
     let persistent = rules.persistence_required
         && mob_persistence_flags()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .get(&old_eid)
             .is_some_and(|flags| flags.persistence_required);
     let drop_pos = {
@@ -2367,8 +2348,6 @@ fn thunder_hit_convert(mob: &Mob, conversion: ThunderHitConversion) -> bool {
     let new_eid = new_mob.eid;
     if let Some(age) = age {
         live_mob_ages()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(new_eid, age);
     }
     if rules.no_ai || rules.custom_name_visible || rules.persistence_required {
@@ -2376,8 +2355,6 @@ fn thunder_hit_convert(mob: &Mob, conversion: ThunderHitConversion) -> bool {
     }
     if let Some(name) = custom_name {
         mob_custom_names()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(new_eid, name.clone());
         broadcast_mob_custom_name(new_eid, &name);
     }
@@ -2407,7 +2384,7 @@ fn thunder_hit_convert(mob: &Mob, conversion: ThunderHitConversion) -> bool {
                 .map(|spec| spec.name)
                 .unwrap_or("");
             let packet = {
-                let mut equipment = mob_equipment().lock().unwrap_or_else(|e| e.into_inner());
+                let mut equipment = mob_equipment();
                 let eq = equipment.entry(new_eid).or_insert_with(|| {
                     default_mob_equipment(
                         spec_name,
@@ -2424,16 +2401,10 @@ fn thunder_hit_convert(mob: &Mob, conversion: ThunderHitConversion) -> bool {
     // The discarded entity's per-eid rows die with it; the live state already
     // moved onto `new_eid` above.
     live_mob_ages()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .remove(&old_eid);
     mob_custom_names()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .remove(&old_eid);
     mob_persistence_flags()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .remove(&old_eid);
     with_entity_key(old_eid, |key| {
         data_entity_extras()
@@ -2563,8 +2534,6 @@ fn spectator_environment_reset(c: &Client) {
         sync_entity_fire_flag(c.eid, false);
     }
     w1_frozen_ticks()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .remove(&c.eid);
     let max_air = server_ticks(AIR_SUPPLY_GT) as i32;
     let mut air = c.air.lock().unwrap_or_else(|e| e.into_inner());
@@ -2901,7 +2870,7 @@ fn tick_environment_players(
                     };
                     let max_frozen = server_ticks(140);
                     let (prev_frozen, frozen) = {
-                        let mut timers = w1_frozen_ticks().lock().unwrap_or_else(|e| e.into_inner());
+                        let mut timers = w1_frozen_ticks();
                         let prev = timers.get(&c.eid).copied().unwrap_or(0);
                         let cur = if in_powder && !has_leather_armor {
                             let entry = timers.entry(c.eid).or_insert(0);
@@ -3032,8 +3001,6 @@ fn tick_environment_players(
                         sync_entity_fire_flag(c.eid, false);
                     }
                     w1_frozen_ticks()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
                         .remove(&c.eid);
                     drop_player_items_on_death(c);
                     player_death_broadcast(c.name.as_str(), lethal_damage_type.unwrap_or("starve"));
@@ -4131,8 +4098,6 @@ fn finalize_natural_spawn_baby(mob: &Mob, pack_index: usize) {
         return;
     }
     live_mob_ages()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .insert(mob.eid, MOB_BABY_START_AGE);
 }
 
@@ -5381,10 +5346,6 @@ fn live_mob_states() -> &'static Mutex<EntityIntMap<LiveMobState>> {
 /// Vanilla `AgeableMob.age`: negative while the mob is a baby counting up to
 /// adult (`setBaby` writes -24000, `ageUp` adds 1 per tick). Only mobs that
 /// can be young carry an entry; adults have none.
-fn live_mob_ages() -> &'static Mutex<EntityIntMap<i32>> {
-    static AGES: OnceLock<Mutex<EntityIntMap<i32>>> = OnceLock::new();
-    AGES.get_or_init(Mutex::default)
-}
 
 /// `AgeableMob.DATA_BABY_ID`: the `EntityDataSerializers.BOOLEAN` accessor every
 /// `AgeableMob` descendant shares — index 16 (Entity's 8 defines +
@@ -5517,8 +5478,6 @@ fn spawn_live_mob_canonical(spec: CanonicalMobSpawn<'_>) -> Option<Arc<Mob>> {
         // NBT is supplied, so the mob starts bare-handed rather than receiving
         // default spawn equipment on first view.
         mob_equipment()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .entry(mob.eid)
             .or_default();
         summon_apply_mob_nbt(&mob, tag);
@@ -5618,92 +5577,11 @@ fn new_live_mob(
 /// and `mob_effects()` (inspected after lethal effect application) are left for
 /// the death pipeline; non-death removals (`convert_live_mob`,
 /// `discard_natural_hostiles`) clear them too.
-fn retire_mob_side_tables(eid: i32, etype: i64, keep_death_context: bool) {
-    mob_reset_fall_distance(eid);
+fn retire_mob_side_tables(eid: i32, _etype: i64, keep_death_context: bool) {
     retire_entity_bossbar(eid);
-    live_mob_ages()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&eid);
-    sheared()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&eid);
-    sitting_cats()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&eid);
-    spider_climbing_mobs()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&eid);
-    wolf_body_armor()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&eid);
-    if etype_is(etype, "command_block_minecart") {
-        remove_command_minecart(eid);
-    }
-    furnace_minecarts()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&eid);
-    tnt_minecart_fuses()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&eid);
-    saddled_mobs()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&eid);
-    mob_custom_names()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&eid);
-    w1_wool_colors()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&eid);
-    w1_live_mob_ai()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&eid);
-    w1_frozen_ticks()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&eid);
-    w1_vehicle_phys()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&eid);
-    mob_equipment()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&eid);
-    mob_fire_ticks()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&eid);
-    mob_last_hurt_amount()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&eid);
-    if !keep_death_context {
-        mob_effects()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&eid);
-        mob_loot_hits()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&eid);
-    }
+    entity_sides().retire_mob(eid, keep_death_context);
     entity_dims()
         .write()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&eid);
-    water_touch_states()
-        .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&eid);
     with_entity_key(eid, |key| {
@@ -5716,12 +5594,6 @@ fn retire_mob_side_tables(eid: i32, etype: i64, keep_death_context: bool) {
             .unwrap_or_else(|e| e.into_inner())
             .remove(key);
     });
-    clear_mob_persistence_state(eid);
-    mob_sound_state()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&eid);
-    forget_mob_meta(eid);
 }
 
 fn remove_live_mob(eid: i32) -> Option<(Arc<Mob>, Option<LiveMobState>)> {
@@ -5810,21 +5682,9 @@ struct EntityTether {
     break_on_stretch: bool,
     drop_item_on_break: Option<i32>,
 }
-static ENTITY_TETHERS: OnceLock<Mutex<HashMap<i32, EntityTether>>> = OnceLock::new();
-fn entity_tethers() -> &'static Mutex<HashMap<i32, EntityTether>> {
-    ENTITY_TETHERS.get_or_init(|| Mutex::new(HashMap::new()))
-}
 /// Custom names applied by `name_tag`, keyed by the mob's entity id. Metadata
 /// slot 2/3 broadcasts keep the viewers in sync; the entry dies with the mob.
-static MOB_CUSTOM_NAMES: OnceLock<Mutex<EntityIntMap<String>>> = OnceLock::new();
-fn mob_custom_names() -> &'static Mutex<EntityIntMap<String>> {
-    MOB_CUSTOM_NAMES.get_or_init(Mutex::default)
-}
 /// Live `leash_knot` entities: knot eid -> (dimension, fence block position).
-static LEASH_KNOTS: OnceLock<Mutex<HashMap<i32, (DimId, BlockPos)>>> = OnceLock::new();
-fn leash_knots() -> &'static Mutex<HashMap<i32, (DimId, BlockPos)>> {
-    LEASH_KNOTS.get_or_init(|| Mutex::new(HashMap::new()))
-}
 
 /// Protocol 767 S2C `set_entity_link` (`0x59`): the attached entity id then the
 /// holding entity id, both as big-endian `i32`. A holding id of `-1` detaches
@@ -5879,8 +5739,6 @@ fn tether_anchor_pos(anchor: &TetherAnchor) -> Option<(DimId, f64, f64, f64)> {
     match *anchor {
         TetherAnchor::Entity(eid) => entity_pos_dim(eid),
         TetherAnchor::FenceKnot { dim, pos, knot_eid } => leash_knots()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .contains_key(&knot_eid)
             .then_some((
                 dim,
@@ -5900,8 +5758,6 @@ fn attach_tether(tether: EntityTether) {
     };
     let target = tether.target_eid;
     entity_tethers()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .insert(target, tether);
     broadcast_seen(target, move |_c| {
         (0x59, set_entity_link_pkt(target, holding))
@@ -5913,8 +5769,6 @@ fn attach_tether(tether: EntityTether) {
 /// spawns the lead at the entity). Returns the removed tether.
 fn detach_tether(target_eid: i32, drop_pos: Option<(f64, f64, f64)>) -> Option<EntityTether> {
     let tether = entity_tethers()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .remove(&target_eid)?;
     broadcast_seen(target_eid, move |_c| {
         (0x59, set_entity_link_pkt(target_eid, -1))
@@ -5942,7 +5796,7 @@ fn detach_tether(target_eid: i32, drop_pos: Option<(f64, f64, f64)>) -> Option<E
 /// (its own record is already gone when this runs).
 fn detach_tethers_involving(eid: i32, drop_pos_of_eid: Option<(f64, f64, f64)>) {
     let work: Vec<(i32, bool)> = {
-        let map = entity_tethers().lock().unwrap_or_else(|e| e.into_inner());
+        let map = entity_tethers();
         map.values()
             .filter(|t| {
                 t.target_eid == eid || matches!(t.anchor, TetherAnchor::Entity(a) if a == eid)
@@ -5963,8 +5817,6 @@ fn detach_tethers_involving(eid: i32, drop_pos_of_eid: Option<(f64, f64, f64)>) 
 /// The knot entity sitting on `(dim, pos)`, if one is already spawned there.
 fn knot_eid_at(dim: DimId, pos: BlockPos) -> Option<i32> {
     leash_knots()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .iter()
         .find(|(_, &(d, p))| d == dim && p == pos)
         .map(|(&eid, _)| eid)
@@ -5978,8 +5830,6 @@ fn ensure_leash_knot(dim: DimId, pos: BlockPos) -> i32 {
     }
     let knot_eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
     leash_knots()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .insert(knot_eid, (dim, pos));
     knot_eid
 }
@@ -5989,8 +5839,6 @@ fn ensure_leash_knot(dim: DimId, pos: BlockPos) -> i32 {
 /// the right-click then falls through to the fence's normal behaviour.
 fn hitch_player_tethers(player_eid: i32, dim: DimId, pos: BlockPos) -> bool {
     let held: Vec<i32> = entity_tethers()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .values()
         .filter(|t| t.anchor == TetherAnchor::Entity(player_eid))
         .map(|t| t.target_eid)
@@ -6000,7 +5848,7 @@ fn hitch_player_tethers(player_eid: i32, dim: DimId, pos: BlockPos) -> bool {
     }
     let knot_eid = ensure_leash_knot(dim, pos);
     for target in held {
-        let mut map = entity_tethers().lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = entity_tethers();
         if let Some(t) = map.get_mut(&target) {
             t.anchor = TetherAnchor::FenceKnot { dim, pos, knot_eid };
         }
@@ -6017,16 +5865,12 @@ fn hitch_player_tethers(player_eid: i32, dim: DimId, pos: BlockPos) -> bool {
 /// `0x42` destroy for the knot itself.
 fn break_leash_knot(knot_eid: i32) -> bool {
     if leash_knots()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .remove(&knot_eid)
         .is_none()
     {
         return false;
     }
     let anchored: Vec<i32> = entity_tethers()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .values()
         .filter(
             |t| matches!(t.anchor, TetherAnchor::FenceKnot { knot_eid: k, .. } if k == knot_eid),
@@ -6164,8 +6008,6 @@ fn tether_step(tether: &EntityTether) {
 /// moves the answer, and the tag is where vanilla reads it.
 fn leash_knot_survival_tick() {
     let knots: Vec<(i32, DimId, BlockPos)> = leash_knots()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .iter()
         .map(|(&eid, &(dim, pos))| (eid, dim, pos))
         .collect();
@@ -6183,21 +6025,15 @@ fn leash_knot_survival_tick() {
 /// `is_empty`: zero RNG draws, zero entity scans, and the empty-world digest
 /// stays byte-identical.
 fn tether_tick() {
-    let empty = entity_tethers()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .is_empty()
-        && leash_knots()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty();
+    let empty = {
+        let sides = entity_sides();
+        sides.entity_tethers.is_empty() && sides.leash_knots.is_empty()
+    };
     if empty {
         return;
     }
     leash_knot_survival_tick();
     let tethers: Vec<EntityTether> = entity_tethers()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .values()
         .copied()
         .collect();
@@ -6272,8 +6108,6 @@ fn live_mob_interact(client: &Client, target: i32, slot: i16) -> bool {
                                 true
                             } else {
                                 let age = live_mob_ages()
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
                                     .get(&mob.eid)
                                     .copied()
                                     .unwrap_or(0);
@@ -6318,7 +6152,7 @@ fn live_mob_interact(client: &Client, target: i32, slot: i16) -> bool {
     }
     if let Some((sitting, tamed)) = pet_update {
         if etype_is(mob.etype, "cat") {
-            let mut cats = sitting_cats().lock().unwrap_or_else(|e| e.into_inner());
+            let mut cats = sitting_cats();
             if sitting {
                 cats.insert(target);
             } else {
@@ -7600,8 +7434,6 @@ fn live_mob_spawn_packets(mob: &Mob) -> Vec<(i64, Vec<u8>)> {
     // flags, collar, variant/state fields — right after `AddEntity`.
     packets.push((0x58, mob_spawn_meta_packet(mob)));
     if let Some(tether) = entity_tethers()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .get(&mob.eid)
     {
         let holding = match tether.anchor {
@@ -8777,10 +8609,6 @@ enum W1LiveMobAi {
     Guardian(GuardianBehavior),
 }
 
-fn w1_live_mob_ai() -> &'static Mutex<EntityIntMap<W1LiveMobAi>> {
-    static AI: OnceLock<Mutex<EntityIntMap<W1LiveMobAi>>> = OnceLock::new();
-    AI.get_or_init(Mutex::default)
-}
 
 /// elder guardian 29, evoker 35, guardian 50, phantom 76, pillager 80.
 fn w1_hostile_ai_owns(etype: i64) -> bool {
@@ -8807,10 +8635,6 @@ fn w1_evoker_fangs() -> &'static Mutex<Vec<(i32, i32)>> {
 /// Wool colors the live wololo wrote: mob eid -> dye index. Sheep colors are
 /// not instanced at spawn yet, so an unrecorded sheep still counts as a blue
 /// candidate for the easter-egg spell.
-fn w1_wool_colors() -> &'static Mutex<EntityIntMap<u8>> {
-    static WOOL: OnceLock<Mutex<EntityIntMap<u8>>> = OnceLock::new();
-    WOOL.get_or_init(Mutex::default)
-}
 
 const MAX_PLAYER_FIRE_TICKS: usize = 4096;
 
@@ -9002,10 +8826,6 @@ fn sync_live_entity_bossbars(mobs_snap: &[Arc<Mob>], players: &[LiveMobPlayer<'_
 
 /// Per-player powder-snow contact time in server ticks (`Entity#getTicksFrozen`
 /// is not instanced on `Client` yet, so the live ramp is tracked here).
-fn w1_frozen_ticks() -> &'static Mutex<EntityIntMap<u64>> {
-    static FROZEN: OnceLock<Mutex<EntityIntMap<u64>>> = OnceLock::new();
-    FROZEN.get_or_init(Mutex::default)
-}
 
 /// Vanilla `LivingEntity.bB`: per-entity count of consecutive fall-flying
 /// ticks (`Client` carries no such field yet). The counter resets the tick
@@ -9414,10 +9234,6 @@ struct W1VehiclePhys {
     boost_total: u32,
 }
 
-fn w1_vehicle_phys() -> &'static Mutex<HashMap<i32, W1VehiclePhys>> {
-    static PHYS: OnceLock<Mutex<HashMap<i32, W1VehiclePhys>>> = OnceLock::new();
-    PHYS.get_or_init(Mutex::default)
-}
 
 /// Detector-rail cells a live minecart currently occupies: the `powered`
 /// property is written while a cart sits on the rail and cleared when the
@@ -9471,10 +9287,6 @@ fn live_vehicle_kind_of(etype: i64) -> Option<VehicleKind> {
 
 const MAX_TRACKED_MINECARTS: usize = 4096;
 
-fn tnt_minecart_fuses() -> &'static Mutex<HashMap<i32, i32>> {
-    static FUSES: OnceLock<Mutex<HashMap<i32, i32>>> = OnceLock::new();
-    FUSES.get_or_init(Mutex::default)
-}
 
 #[derive(Clone, Copy, Default)]
 struct FurnaceMinecartState {
@@ -9483,10 +9295,6 @@ struct FurnaceMinecartState {
     z_push: f64,
 }
 
-fn furnace_minecarts() -> &'static Mutex<HashMap<i32, FurnaceMinecartState>> {
-    static CARTS: OnceLock<Mutex<HashMap<i32, FurnaceMinecartState>>> = OnceLock::new();
-    CARTS.get_or_init(Mutex::default)
-}
 
 /// Vanilla 1.21.1 `MinecartFurnace.interact`: right-clicking with `coal` or
 /// `charcoal` adds 3600 fuel ticks (up to 32000), consumes 1 fuel in Survival,
@@ -9517,7 +9325,7 @@ fn furnace_minecart_interact(client: &Client, target: i32, slot: i16) -> bool {
     let (cx, _, cz, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
     let (px, _, pz, ..) = *client.pos.lock().unwrap_or_else(|e| e.into_inner());
     let fueled = {
-        let mut carts = furnace_minecarts().lock().unwrap_or_else(|e| e.into_inner());
+        let mut carts = furnace_minecarts();
         if carts.len() >= MAX_TRACKED_MINECARTS && !carts.contains_key(&target) {
             return false;
         }
@@ -9540,15 +9348,9 @@ fn furnace_minecart_interact(client: &Client, target: i32, slot: i16) -> bool {
 
 const MAX_SADDLED_MOBS: usize = 4096;
 
-fn saddled_mobs() -> &'static Mutex<HashSet<i32>> {
-    static SADDLED: OnceLock<Mutex<HashSet<i32>>> = OnceLock::new();
-    SADDLED.get_or_init(Mutex::default)
-}
 
 fn is_mob_saddled(eid: i32) -> bool {
     saddled_mobs()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .contains(&eid)
 }
 
@@ -9586,8 +9388,6 @@ fn saddle_mob_interact(client: &Client, target: i32, slot: i16) -> bool {
         return false;
     }
     let is_baby = live_mob_ages()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .get(&target)
         .is_some_and(|&age| age < 0);
     if is_baby {
@@ -9607,9 +9407,7 @@ fn saddle_mob_interact(client: &Client, target: i32, slot: i16) -> bool {
                 .is_some_and(|v| v != 0.0)
         });
         let equipped = {
-            let mut states = live_native_utility_states()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut states = live_native_utility_states();
             let state = states.entry(target).or_insert_with(|| {
                 let roll = || f64::from(world_rng::next_below(10_000)) / 10_000.0;
                 let mut eq = EquineState::spawned(
@@ -9651,7 +9449,7 @@ fn saddle_mob_interact(client: &Client, target: i32, slot: i16) -> bool {
         _ => None,
     } {
         let newly_saddled = {
-            let mut guard = saddled_mobs().lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = saddled_mobs();
             if guard.len() >= MAX_SADDLED_MOBS && !guard.contains(&target) {
                 return false;
             }
@@ -9689,15 +9487,13 @@ fn saddle_mob_interact(client: &Client, target: i32, slot: i16) -> bool {
             .is_some_and(|v| v != 0.0)
     });
     let equine_tamed = live_native_utility_states()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .get(&target)
         .is_some_and(|state| matches!(state, NativeUtilityState::Equine(eq) if eq.tamed));
     if !(is_camel || extra_tamed || equine_tamed) {
         return false;
     }
     let newly_saddled = {
-        let mut guard = saddled_mobs().lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = saddled_mobs();
         if guard.len() >= MAX_SADDLED_MOBS && !guard.contains(&target) {
             return false;
         }
@@ -9707,9 +9503,7 @@ fn saddle_mob_interact(client: &Client, target: i32, slot: i16) -> bool {
         return false;
     }
     if let Some(kind) = equine_kind_of(mob.etype) {
-        let mut states = live_native_utility_states()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut states = live_native_utility_states();
         let state = states.entry(target).or_insert_with(|| {
             let roll = || f64::from(world_rng::next_below(10_000)) / 10_000.0;
             let mut eq = EquineState::spawned(
@@ -9750,16 +9544,10 @@ fn w1_vehicle_tick() {
     {
         let live: HashSet<i32> = snap.iter().map(|(mob, _)| mob.eid).collect();
         w1_vehicle_phys()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .retain(|eid, _| live.contains(eid));
         tnt_minecart_fuses()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .retain(|eid, _| live.contains(eid));
         furnace_minecarts()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .retain(|eid, _| live.contains(eid));
     }
     if snap.is_empty() {
@@ -9794,7 +9582,7 @@ fn w1_vehicle_tick() {
     let client_list = client_snapshot();
     // Snapshot active furnace minecart push vectors before taking region/phys locks.
     let furnace_pushes: HashMap<i32, (f64, f64)> = {
-        let carts = furnace_minecarts().lock().unwrap_or_else(|e| e.into_inner());
+        let carts = furnace_minecarts();
         carts
             .iter()
             .filter(|(_, fc)| fc.fuel > 0)
@@ -9802,7 +9590,7 @@ fn w1_vehicle_tick() {
             .collect()
     };
     let region = region_guard();
-    let mut phys = w1_vehicle_phys().lock().unwrap_or_else(|e| e.into_inner());
+    let mut phys = w1_vehicle_phys();
     let mut occupied_rails: HashSet<(DimId, i32, i32, i32)> = HashSet::new();
     let mut rider_updates: Vec<(i32, [f64; 3])> = Vec::new();
     let mut tnt_carts: Vec<(i32, DimId, [f64; 3])> = Vec::new();
@@ -10137,7 +9925,7 @@ fn w1_vehicle_tick() {
     if !fueled_furnace_carts.is_empty() {
         let mut ran_out_eids = Vec::new();
         {
-            let mut carts = furnace_minecarts().lock().unwrap_or_else(|e| e.into_inner());
+            let mut carts = furnace_minecarts();
             for eid in fueled_furnace_carts {
                 if let Some(fc) = carts.get_mut(&eid) {
                     if fc.fuel > 0 {
@@ -10209,9 +9997,7 @@ fn w1_tick_tnt_minecarts(carts: &[(i32, DimId, [f64; 3])]) {
         let mut primed_now = false;
         let mut exploded_now = false;
         {
-            let mut fuses = tnt_minecart_fuses()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut fuses = tnt_minecart_fuses();
             if on_powered_activator && !fuses.contains_key(&eid) {
                 fuses.insert(eid, server_ticks(TNT_FUSE_GT) as i32);
                 primed_now = true;
@@ -10246,8 +10032,6 @@ fn w1_tick_tnt_minecarts(carts: &[(i32, DimId, [f64; 3])]) {
             .unwrap_or_else(|e| e.into_inner())
             .retain(|m| m.eid != eid);
         w1_vehicle_phys()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&eid);
         let mut remove_pkt = Vec::new();
         write_varint(&mut remove_pkt, 1);
@@ -10293,7 +10077,7 @@ fn w1_hostile_mob_tick(tick: W1HostileTick<'_, '_>) -> bool {
     let visible = target
         .zip(perception)
         .filter(|(_, seen)| seen.line_of_sight);
-    let mut states = w1_live_mob_ai().lock().unwrap_or_else(|e| e.into_inner());
+    let mut states = w1_live_mob_ai();
     let ai = states
         .entry(m.eid)
         .or_insert_with(|| w1_live_mob_ai_for(m.etype));
@@ -10395,8 +10179,6 @@ fn w1_hostile_mob_tick(tick: W1HostileTick<'_, '_>) -> bool {
                 .filter(|sheep| etype_is(sheep.etype, "sheep") && sheep.dim == dim)
                 .filter(|sheep| {
                     w1_wool_colors()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
                         .get(&sheep.eid)
                         .is_none_or(|&color| color == 11)
                 })
@@ -10476,8 +10258,6 @@ fn w1_hostile_mob_tick(tick: W1HostileTick<'_, '_>) -> bool {
                 }
                 Some(EvokerEvent::Wololo { target: sheep_eid }) => {
                     w1_wool_colors()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
                         .insert(sheep_eid, 14);
                     // `Sheep.DATA_WOOL_ID` is index 17 (the packed byte is
                     // `(color & 0x0F) | (sheared ? 0x10 : 0)`; index 16 is
@@ -10485,8 +10265,6 @@ fn w1_hostile_mob_tick(tick: W1HostileTick<'_, '_>) -> bool {
                     // preserves the sheared bit.
                     let wool_byte = 14u8
                         | if sheared()
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
                             .contains(&sheep_eid)
                         {
                             0x10
@@ -10758,8 +10536,6 @@ fn prune_dead_mob_registries(
     alive.reserve(snap.len());
     alive.extend(snap.iter().map(|mob| mob.eid));
     mob_fall_distances()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .retain(|eid, _| alive.contains(eid));
     LIVE_MOB_AI.with(|ai| ai.borrow_mut().retain(|eid, _| alive.contains(eid)));
     live_mob_states()
@@ -10767,16 +10543,10 @@ fn prune_dead_mob_registries(
         .unwrap_or_else(|e| e.into_inner())
         .retain(|eid, _| alive.contains(eid));
     w1_live_mob_ai()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .retain(|eid, _| alive.contains(eid));
     w1_wool_colors()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .retain(|eid, _| alive.contains(eid));
     mob_custom_names()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .retain(|eid, _| alive.contains(eid));
     true
 }
@@ -11132,8 +10902,6 @@ fn mob_fire_and_persistence_tick(live: &[Arc<Mob>], work: &mut Vec<Mob>) {
         }
         for pickup in outcome.pickups {
             if let Some(item) = mob_picked_up_items()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .get(&pickup.mob_eid)
                 .copied()
             {
@@ -11247,10 +11015,6 @@ const META_INDEX_SPIDER_FLAGS: u8 = 16;
 /// vertical climb velocity when `onClimbable() && horizontalCollision`.
 const VANILLA_CLIMB_UP_SPEED: f64 = 0.2;
 
-fn spider_climbing_mobs() -> &'static Mutex<EntityIntSet> {
-    static CLIMBING: OnceLock<Mutex<EntityIntSet>> = OnceLock::new();
-    CLIMBING.get_or_init(Mutex::default)
-}
 
 /// `Spider` (`cko`) and its subclass `CaveSpider` both override `onClimbable()`
 /// to climb any vertical wall on `horizontalCollision`.
@@ -11263,9 +11027,7 @@ fn mob_can_climb_walls(etype: i64) -> bool {
 /// `DATA_FLAGS_ID` (index 16) and broadcasts metadata only when the bit flips.
 fn set_spider_climbing(eid: i32, climbing: bool) {
     let changed = {
-        let mut set = spider_climbing_mobs()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut set = spider_climbing_mobs();
         if climbing {
             set.insert(eid)
         } else {
@@ -11730,7 +11492,7 @@ fn fill_mob_tick_facts(mobs_snap: &[Arc<Mob>], out: &mut [MobTickFacts]) {
         }
     }
     drop(extras);
-    let equipment = mob_equipment().lock().unwrap_or_else(|e| e.into_inner());
+    let equipment = mob_equipment();
     if !equipment.is_empty() {
         for (facts, mob) in out.iter_mut().zip(mobs_snap) {
             let Some(eq) = equipment.get(&mob.eid) else {
@@ -12127,7 +11889,7 @@ fn commit_live_mob_dimension(
             let wb_id = name_to_effect("water_breathing");
             let cp_id = name_to_effect("conduit_power");
             let has_water_breathing = (wb_id.is_some() || cp_id.is_some())
-                && lk(mob_effects()).get(&m.eid).is_some_and(|rows| {
+                && mob_effects().get(&m.eid).is_some_and(|rows| {
                     rows.iter()
                         .any(|e| e.left > 0 && (Some(e.id) == wb_id || Some(e.id) == cp_id))
                 });
@@ -12459,8 +12221,6 @@ fn commit_live_mob_dimension(
 
         if etype_is(m.etype, "sheep")
             && sheared()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .contains(&m.eid)
             && block_name_is(
                 mob_env.below_or(plans.epoch_fresh(), || block_at_dim(dim, bx, by - 1, bz)),
@@ -12471,8 +12231,6 @@ fn commit_live_mob_dimension(
         {
             set_block_dim(dim, bx, by - 1, bz, name_to_state("dirt").unwrap_or(0));
             sheared()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .remove(&m.eid);
             // `Sheep.setSheared(false)` regrows the wool: the `0x10` bit of
             // `DATA_WOOL_ID` (index 17) clears for every tracker.
@@ -12483,7 +12241,7 @@ fn commit_live_mob_dimension(
         // `AgeableMob.ageUp`: a bred baby ages one tick per tick until it
         // reaches 0, when `DATA_BABY_ID` flips off for every tracker.
         let grew_up = {
-            let mut ages = live_mob_ages().lock().unwrap_or_else(|e| e.into_inner());
+            let mut ages = live_mob_ages();
             let matured = match ages.get_mut(&m.eid) {
                 Some(age) if *age < 0 => {
                     *age += 1;
@@ -13007,8 +12765,6 @@ mod finalize_spawn_and_breeding_tests {
 
     fn drop_mob(mob: &Mob) {
         live_mob_ages()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&mob.eid);
         live_mob_states()
             .lock()
@@ -13529,9 +13285,7 @@ fn finish_live_mob_breed(mob: &Mob, mate: &Mob, dim: DimId, x: f64, y: f64, z: f
 /// plants the rolled record directly on the newborn's `EquineState`.
 fn plant_bred_mule_stats(mob: &Mob, mate: &Mob, baby: &Mob) {
     let rand_unit = f64::from(world_rng::next_below(10_000)) / 10_000.0;
-    let mut states = live_native_utility_states()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut states = live_native_utility_states();
     for parent in [mob, mate] {
         let Some(kind) = equine_kind_of(parent.etype) else {
             continue;
@@ -13586,8 +13340,6 @@ fn live_mob_breed(mob: &Mob, mate: &Mob, dim: DimId, a: (f64, f64, f64), b: (f64
     // it into a `frogspawn` block later, so no newborn lands here.
     if short == "frog" {
         live_frog_pregnancies()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(mob.eid);
         finish_live_mob_breed(mob, mate, dim, x, y, z);
         note_bred_parent_cooldown(mob, mate);
@@ -13653,8 +13405,6 @@ fn live_mob_breed(mob: &Mob, mate: &Mob, dim: DimId, a: (f64, f64, f64), b: (f64
         return;
     };
     live_mob_ages()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .insert(baby.eid, MOB_BABY_START_AGE);
     // Every variant seam below writes the newborn's record *before* the tracker
     // materializes its spawn packets — `insert_live_mob_entity` only appends to
@@ -13669,8 +13419,6 @@ fn live_mob_breed(mob: &Mob, mate: &Mob, dim: DimId, a: (f64, f64, f64), b: (f64
             let color =
                 sheep_breed_offspring_color(sheep_wool_color(mob.eid), sheep_wool_color(mate.eid));
             w1_wool_colors()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .insert(baby.eid, color);
         }
         // `MushroomCow.getBreedOffspring` (`cfr.c(aqu,bsl)`): `setVariant(
@@ -13683,8 +13431,6 @@ fn live_mob_breed(mob: &Mob, mate: &Mob, dim: DimId, a: (f64, f64, f64), b: (f64
             );
             if baby_brown {
                 mooshroom_brown()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
                     .insert(baby.eid);
             }
         }
@@ -18933,8 +18679,6 @@ fn snowball_hit_mob(dim: DimId, eid: i32, dx: f64, dz: f64) -> bool {
 fn fox_mouth_equipment_tick() {
     static LAST_MOUTHS: OnceLock<Mutex<HashMap<i32, Stack>>> = OnceLock::new();
     let mouths: HashMap<i32, Stack> = live_native_utility_states()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .iter()
         .filter_map(|(&eid, state)| match state {
             NativeUtilityState::Fox(fox) => fox.held.clone().map(|stack| (eid, stack)),
@@ -39889,8 +39633,6 @@ mod sky_tower_parity_tests {
             set_test_region(self.region.0.clone(), self.region.1.clone());
             TICK_IDX.store(self.tick, Ordering::Relaxed);
             mob_fall_distances()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .clear();
             *world_surface_cache().lock().unwrap_or_else(|e| e.into_inner()) =
                 WorldSurfaceCache::default();
@@ -40079,8 +39821,6 @@ mod sky_tower_parity_tests {
             let descent = (mp.1 - sy) as f32;
             if !resets_fall && descent > 0.0 {
                 mob_fall_distances()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
                     .entry(m.eid)
                     .and_modify(|dist| *dist += descent)
                     .or_insert(descent);
@@ -43697,8 +43437,6 @@ mod mineshaft_runtime_tests {
 
         // `ArmorItems` is stored on live `mob_equipment()` as the SSOT.
         let head_item = mob_equipment()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .get(&stand_eid)
             .map(|eq| eq.get(EquipmentSlot::Head).0)
             .unwrap_or(0);
@@ -44690,17 +44428,11 @@ mod vanilla_leash_tests {
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&eid);
                 mob_custom_names()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
                     .remove(&eid);
             }
             entity_tethers()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .clear();
             leash_knots()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .clear();
             drops().lock().unwrap_or_else(|e| e.into_inner()).clear();
             let mut cls = clients().lock().unwrap_or_else(|e| e.into_inner());
@@ -44769,7 +44501,7 @@ mod vanilla_leash_tests {
             Some(1)
         );
         {
-            let tethers = entity_tethers().lock().unwrap_or_else(|e| e.into_inner());
+            let tethers = entity_tethers();
             let t = tethers.get(&mob.eid).expect("tether recorded");
             assert_eq!(t.anchor, TetherAnchor::Entity(client.eid));
             assert_eq!((t.max_length, t.elastic_start), (10.0, 6.0));
@@ -44800,8 +44532,6 @@ mod vanilla_leash_tests {
         *mob.pos.lock().unwrap_or_else(|e| e.into_inner()) = (0.0, 70.0, 11.0, 0.0, 0.0);
         tether_tick();
         assert!(entity_tethers()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .is_empty());
         assert_eq!(vl_read(&mut peer), (0x59, set_entity_link_pkt(mob.eid, -1)));
         let ds = drops().lock().unwrap_or_else(|e| e.into_inner());
@@ -44825,8 +44555,6 @@ mod vanilla_leash_tests {
             client_eids: vec![client.eid],
         };
         entity_tethers()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(
                 mob.eid,
                 EntityTether {
@@ -44847,15 +44575,11 @@ mod vanilla_leash_tests {
             p.0
         );
         assert!(entity_tethers()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .contains_key(&mob.eid));
         assert!(drops().lock().unwrap_or_else(|e| e.into_inner()).is_empty());
         // A second tick at exactly max_length leaves the tether intact.
         tether_tick();
         assert!(entity_tethers()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .contains_key(&mob.eid));
     }
 
@@ -44900,7 +44624,7 @@ mod vanilla_leash_tests {
             (0x59, set_entity_link_pkt(mob.eid, knot))
         );
         {
-            let tethers = entity_tethers().lock().unwrap_or_else(|e| e.into_inner());
+            let tethers = entity_tethers();
             assert_eq!(
                 tethers.get(&mob.eid).map(|t| t.anchor),
                 Some(TetherAnchor::FenceKnot {
@@ -44928,8 +44652,6 @@ mod vanilla_leash_tests {
         // destroys the knot entity for its trackers.
         assert!(break_leash_knot(knot));
         assert!(entity_tethers()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .is_empty());
         assert_eq!(vl_read(&mut peer), (0x59, set_entity_link_pkt(mob.eid, -1)));
         assert_eq!(vl_read(&mut peer), (0x42, remove_entities_payload(&[knot])));
@@ -44965,16 +44687,12 @@ mod vanilla_leash_tests {
         set_block_dim(DimId::Overworld, untagged.0, untagged.1, untagged.2, stone);
         let (on_tag, off_tag) = (42_501, 42_502);
         leash_knots()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .extend([
                 (on_tag, (DimId::Overworld, tagged)),
                 (off_tag, (DimId::Overworld, untagged)),
             ]);
         tether_tick();
         let surviving = leash_knots()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .get(&on_tag)
             .copied();
         assert_eq!(
@@ -44984,14 +44702,10 @@ mod vanilla_leash_tests {
         );
         assert!(
             !leash_knots()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .contains_key(&off_tag),
             "a knot on a block outside the fences tag dies the same tick"
         );
         leash_knots()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .clear();
         set_block_dim(
             DimId::Overworld,
@@ -45033,8 +44747,6 @@ mod vanilla_leash_tests {
         assert!(leash_name_tag_interact(&client, mob.eid, 36));
         assert_eq!(
             mob_custom_names()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .get(&mob.eid)
                 .cloned(),
             Some("Bessie".to_string())
@@ -45105,8 +44817,6 @@ mod vanilla_leash_tests {
         // detach with the wire form and drop at the mob.
         detach_tethers_involving(client.eid, None);
         assert!(entity_tethers()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .is_empty());
         assert_eq!(vl_read(&mut peer), (0x59, set_entity_link_pkt(mob.eid, -1)));
         let ds = drops().lock().unwrap_or_else(|e| e.into_inner());
@@ -45228,24 +44938,14 @@ mod mega_w2_tests {
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(tag_key, HashSet::from(["w95".to_string()]));
             w1_wool_colors()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .insert(eid, 14);
             w1_frozen_ticks()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .insert(eid, 40);
             mob_equipment()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .insert(eid, EntityEquipment::default());
             mob_effects()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .insert(eid, Vec::new());
             mob_fire_ticks()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .insert(eid, 20);
             entity_dims()
                 .write()
@@ -45270,38 +44970,28 @@ mod mega_w2_tests {
             );
             assert!(
                 !w1_wool_colors()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
                     .contains_key(&eid),
                 "{ctx}: w1_wool_colors leaked"
             );
             assert!(
                 !w1_frozen_ticks()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
                     .contains_key(&eid),
                 "{ctx}: w1_frozen_ticks leaked"
             );
             assert!(
                 !mob_equipment()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
                     .contains_key(&eid),
                 "{ctx}: mob_equipment leaked"
             );
             if check_death_ctx {
                 assert!(
                     !mob_effects()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
                         .contains_key(&eid),
                     "{ctx}: mob_effects leaked"
                 );
             }
             assert!(
                 !mob_fire_ticks()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
                     .contains_key(&eid),
                 "{ctx}: mob_fire_ticks leaked"
             );
@@ -45332,7 +45022,7 @@ mod mega_w2_tests {
         seed_side_tables(m1.eid);
         assert!(remove_live_mob(m1.eid).is_some());
         assert_retired(m1.eid, false, "remove_live_mob");
-        mob_effects().lock().unwrap_or_else(|e| e.into_inner()).remove(&m1.eid);
+        mob_effects().remove(&m1.eid);
 
         // 2. convert_live_mob retires every side-table for the old eid.
         let m2 = new_live_mob(pig_etype, DimId::Overworld, (12.0, 64.0, 10.0, 0.0, 0.0), 10.0, None);
@@ -45388,7 +45078,7 @@ mod mega_w2_tests {
         let pig = new_live_mob(pig_etype, DimId::Overworld, (24.0, 64.0, 24.0, 0.0, 0.0), 20.0, None);
         mobs().lock().unwrap_or_else(|e| e.into_inner()).push(pig.clone());
         let res_id = name_to_effect("resistance").expect("resistance effect id");
-        mob_effects().lock().unwrap_or_else(|e| e.into_inner()).insert(
+        mob_effects().insert(
             pig.eid,
             vec![Eff { id: res_id, amp: 2, left: 200 }],
         );
@@ -45417,10 +45107,10 @@ mod mega_w2_tests {
         );
 
         // 3. `retire_mob_side_tables` clears newly wired synched-data + sound tables.
-        creeper_ignited().lock().unwrap_or_else(|e| e.into_inner()).insert(pig.eid);
+        creeper_ignited().insert(pig.eid);
         retire_mob_side_tables(pig.eid, pig.etype, false);
-        assert!(!creeper_ignited().lock().unwrap_or_else(|e| e.into_inner()).contains(&pig.eid));
-        assert!(!mob_effects().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&pig.eid));
+        assert!(!creeper_ignited().contains(&pig.eid));
+        assert!(!mob_effects().contains_key(&pig.eid));
         mobs().lock().unwrap_or_else(|e| e.into_inner()).retain(|m| m.eid != pig.eid);
 
         // 4. `retire_block_entity_dim` clears auxiliary per-block-pos tables on identity change.
@@ -45452,7 +45142,7 @@ mod mega_w2_tests {
         // Regeneration I (id 9): interval 50gt -> fires at duration 50, heals +1.0
         // Infinite Resistance I (id 10): duration i32::MAX must remain i32::MAX
         // Expiring Speed I (id 0): duration 1 -> removed after 1 tick
-        mob_effects().lock().unwrap_or_else(|e| e.into_inner()).insert(
+        mob_effects().insert(
             pig.eid,
             vec![
                 Eff { id: 9, amp: 0, left: server_ticks(50) as i32 },
@@ -45468,7 +45158,7 @@ mod mega_w2_tests {
             "Regeneration I must heal mob +1.0 HP (got {hp_after_regen})"
         );
         {
-            let store = mob_effects().lock().unwrap_or_else(|e| e.into_inner());
+            let store = mob_effects();
             let list = store.get(&pig.eid).expect("remaining effects");
             assert!(list.iter().all(|e| e.id != 0), "1-tick effect must expire");
             assert_eq!(
@@ -45480,7 +45170,7 @@ mod mega_w2_tests {
 
         // Poison I (id 18) on a 1.5 HP pig: clamped at 1.0 HP (non-lethal).
         *pig.hp.lock().unwrap_or_else(|e| e.into_inner()) = 1.5;
-        mob_effects().lock().unwrap_or_else(|e| e.into_inner()).insert(
+        mob_effects().insert(
             pig.eid,
             vec![Eff { id: 18, amp: 0, left: server_ticks(25) as i32 }],
         );
@@ -45555,8 +45245,6 @@ mod mega_w2_tests {
             &mut None,
         );
         let head_before = mob_equipment()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .get(&z_eid)
             .map(|eq| eq.get(EquipmentSlot::Head).clone())
             .unwrap_or_default();
@@ -45567,8 +45255,6 @@ mod mega_w2_tests {
             &mut None,
         );
         let head_after = mob_equipment()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .get(&z_eid)
             .map(|eq| eq.get(EquipmentSlot::Head).clone())
             .unwrap_or_default();
@@ -47876,7 +47562,7 @@ mod entity_ticking_window_tests {
                 std::mem::take(&mut self.forced);
             TICK.store(self.tick, Ordering::Relaxed);
             RAINING.store(self.raining, Ordering::Relaxed);
-            let mut fire = mob_fire_ticks().lock().unwrap_or_else(|e| e.into_inner());
+            let mut fire = mob_fire_ticks();
             for eid in &self.fire_eids {
                 fire.remove(eid);
             }
@@ -48169,27 +47855,19 @@ mod thunder_hit_live_tests {
         let eid = mob.eid;
         remove_live_mob(eid);
         mob_equipment()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&eid);
         mob_persistence_flags()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&eid);
         mob_custom_names()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&eid);
         live_mob_ages()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&eid);
         data_entity_extras()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&format!("e:{eid}"));
-        lk(mob_loot_hits()).remove(&eid);
-        forget_mob_meta(eid);
+        mob_loot_hits().remove(&eid);
+        entity_sides().retire_mob(eid, false);
     }
 
     /// `Pig.thunderHit` outside peaceful: the pig is discarded and a
@@ -48206,12 +47884,8 @@ mod thunder_hit_live_tests {
         let pig = spawn_mob("pig", pos, 10.0);
         let old_eid = pig.eid;
         live_mob_ages()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(old_eid, MOB_BABY_START_AGE);
         mob_custom_names()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(old_eid, "Babe".to_owned());
         mark_mob_named_persistent(old_eid);
         let mut root = ExecTag::Compound(std::collections::BTreeMap::new());
@@ -48239,23 +47913,17 @@ mod thunder_hit_live_tests {
         assert_eq!((x, y, z, yaw, pitch), pos, "position and rotation carry over");
         assert_eq!(
             live_mob_ages()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .get(&converted.eid),
             Some(&MOB_BABY_START_AGE),
             "the pig-only baby copy rule keeps the exact age"
         );
         assert_eq!(
             mob_custom_names()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .get(&converted.eid),
             Some(&"Babe".to_owned())
         );
         assert!(
             mob_persistence_flags()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .get(&converted.eid)
                 .is_some_and(|flags| flags.persistence_required),
             "PersistenceRequired copies to the newborn"
@@ -48274,8 +47942,6 @@ mod thunder_hit_live_tests {
         );
         let sword = name_to_item("golden_sword").expect("golden sword item");
         let equipment = mob_equipment()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .get(&converted.eid)
             .cloned()
             .expect("the conversion arms the newborn");
@@ -48306,8 +47972,6 @@ mod thunder_hit_live_tests {
         let villager = spawn_mob("villager", pos, 20.0);
         let old_eid = villager.eid;
         mob_custom_names()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(old_eid, "Elder".to_owned());
 
         let before = mob_eids();
@@ -48323,15 +47987,11 @@ mod thunder_hit_live_tests {
         assert_eq!((x, y, z, yaw, pitch), pos);
         assert_eq!(
             mob_custom_names()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .get(&converted.eid),
             Some(&"Elder".to_owned())
         );
         let sword = name_to_item("golden_sword").expect("golden sword item");
         let hand = mob_equipment()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .get(&converted.eid)
             .map(|eq| eq.get(EquipmentSlot::MainHand).clone())
             .unwrap_or((0, 0, Vec::new()));
@@ -49553,8 +49213,6 @@ mod wave49_phase7_parity_tests {
 
         let handled = armor_stand_interact(&c, stand_eid, 36, Some([0.0, 1.5, 0.0]));
         let equipped = mob_equipment()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&stand_eid)
             .map(|eq| (eq.get(EquipmentSlot::Head).0, eq.get(EquipmentSlot::Head).1));
         let remaining = c
@@ -49684,8 +49342,6 @@ mod wave49_phase7_parity_tests {
             .unwrap_or_else(|e| e.into_inner())
             .retain(|m| m.eid != cart_eid);
         tnt_minecart_fuses()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&cart_eid);
         for dx in 0..=9 {
             set_block_dim(dim, bx + dx, by, bz, air);
@@ -49932,14 +49588,10 @@ mod wave49_phase7_parity_tests {
         }
         let glow_id = name_to_effect("minecraft:glowing").expect("glowing effect id");
         let has_glow = mob_effects()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .get(&raider_eid)
             .is_some_and(|list| list.iter().any(|e| e.id == glow_id && e.left > 0));
         assert!(has_glow, "ringing bell near raider must apply Glowing after resonance");
         mob_effects()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&raider_eid);
         unified_block_entities()
             .lock()
@@ -50004,8 +49656,6 @@ mod wave49_phase7_parity_tests {
             );
             assert!(
                 spider_climbing_mobs()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
                     .contains(&mob.eid),
                 "{name} must latch climbing flag on horizontal collision"
             );
@@ -50524,15 +50174,11 @@ mod creative_environment_state_tests {
             .unwrap_or_else(|e| e.into_inner())
             .insert(spectator.eid, 120);
         w1_frozen_ticks()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(spectator.eid, 60);
         tick_once(&spectator, 21);
         assert_eq!(fire_ticks(spectator.eid), 0, "spectator extinguishes");
         assert!(
             !w1_frozen_ticks()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .contains_key(&spectator.eid),
             "the freeze ramp is cleared with the burn"
         );
@@ -50542,8 +50188,6 @@ mod creative_environment_state_tests {
             "environmental damage never reaches a spectator"
         );
         w1_frozen_ticks()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&spectator.eid);
     }
 
@@ -50574,8 +50218,6 @@ mod creative_environment_state_tests {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&survival.eid);
         w1_frozen_ticks()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&survival.eid);
     }
 }

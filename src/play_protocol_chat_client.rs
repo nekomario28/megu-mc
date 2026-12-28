@@ -569,8 +569,6 @@ fn play_c2s_client_command(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPack
             .unwrap_or_else(|e| e.into_inner())
             .remove(&me.eid);
         w1_frozen_ticks()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&me.eid);
         reset_player_food(&me);
         // Vanilla `PlayerList.respawn` constructs a fresh `ServerPlayer` with

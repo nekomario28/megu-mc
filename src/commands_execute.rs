@@ -492,8 +492,6 @@ fn execute_controlling_passenger(vehicle: i32) -> Option<i32> {
 /// out of the selector universe, so it answers "no leasher".
 fn execute_leasher(eid: i32) -> Option<i32> {
     match entity_tethers()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .get(&eid)
         .map(|tether| tether.anchor)
     {
@@ -904,7 +902,7 @@ impl ExecuteSource {
             .map(|entity| p3b_team_of(&entity.score_holder()))
             .collect();
         let entity_names: Vec<String> = {
-            let custom = mob_custom_names().lock().unwrap_or_else(|e| e.into_inner());
+            let custom = mob_custom_names();
             entities
                 .iter()
                 .map(|entity| match entity {
@@ -1958,7 +1956,7 @@ fn execute_items_condition(
                         }
                         let eq_slots = execute_mob_equipment_slots(slot);
                         if !eq_slots.is_empty() {
-                            let eq = mob_equipment().lock().unwrap_or_else(|e| e.into_inner());
+                            let eq = mob_equipment();
                             if let Some(loadout) = eq.get(&mob.eid) {
                                 for eq_slot in eq_slots {
                                     let stack = loadout.get(eq_slot);
@@ -3196,8 +3194,6 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
                     ExecTag::Float(0.0f32.to_bits()),
                 );
                 if let Some(loadout) = mob_equipment()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
                     .get(&mob.eid)
                     .cloned()
                 {
@@ -3215,8 +3211,6 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
                     fields.insert(NbtString::text("HandItems"), ExecTag::List(10, hand_list));
                 }
                 let eff_list: Vec<ExecTag> = mob_effects()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
                     .get(&mob.eid)
                     .map(|list| {
                         list.iter()
@@ -3283,8 +3277,6 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
             }
             if kind == "minecraft:furnace_minecart" {
                 let fuel = furnace_minecarts()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
                     .get(&mob.eid)
                     .map(|fc| fc.fuel.clamp(0, i32::from(i16::MAX)) as i16)
                     .unwrap_or(0);
@@ -3292,8 +3284,6 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
             }
             if kind == "minecraft:tnt_minecart" {
                 let fuse = tnt_minecart_fuses()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
                     .get(&mob.eid)
                     .copied()
                     .unwrap_or(-1);
@@ -3302,16 +3292,12 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
             match kind {
                 "minecraft:sheep" => {
                     if let Some(color) = w1_wool_colors()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
                         .get(&mob.eid)
                         .copied()
                     {
                         fields.insert(NbtString::text("Color"), ExecTag::Byte(color as i8));
                     }
                     let is_sheared = sheared()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
                         .contains(&mob.eid);
                     fields.insert(NbtString::text("Sheared"), ExecTag::Byte(i8::from(is_sheared)));
                 }
@@ -3364,8 +3350,6 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
                 | "minecraft:llama"
                 | "minecraft:trader_llama") => {
                     let equine_flags = live_native_utility_states()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
                         .get(&mob.eid)
                         .and_then(|state| match state {
                             NativeUtilityState::Equine(eq) => {
@@ -5225,8 +5209,6 @@ mod execute_on_relation_tests {
         // A lead tied to a live player names that player; a lead hitched to a
         // fence post holds a `leash_knot`, which is not a selector entity.
         entity_tethers()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(
                 boat.eid,
                 vanilla_lead_tether(boat.eid, TetherAnchor::Entity(player.eid)),
@@ -5236,8 +5218,6 @@ mod execute_on_relation_tests {
             vec![player.eid]
         );
         entity_tethers()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(
                 boat.eid,
                 vanilla_lead_tether(
@@ -5291,8 +5271,6 @@ mod execute_on_relation_tests {
         assert!(boat_entity.related(ExecuteRelation::Attacker).is_empty());
 
         entity_tethers()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&boat.eid);
         unmount_test_passenger(player.eid);
         forget_test_vehicle(boat.eid);

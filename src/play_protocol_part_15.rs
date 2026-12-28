@@ -1214,7 +1214,7 @@ fn forget_per_eid_state(eid: i32) {
     player_mechanism_sessions().lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);
     item_use_start_ticks().lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);
     death_drop_marks().lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);
-    water_touch_states().lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);
+    water_touch_states().remove(&eid);
     beacon_menu_anchors().lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);
     // PARITY-58-C2S: per-connection packet state dies with the connection.
     chat_ack_offsets().lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);

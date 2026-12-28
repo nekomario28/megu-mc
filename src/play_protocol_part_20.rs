@@ -117,18 +117,12 @@ fn pet_collar_or_parrot_interact(client: &Client, target: i32, slot: i16) -> boo
             )
         };
         let wearing = wolf_body_armor()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .contains_key(&target);
         let baby = live_mob_ages()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .get(&target)
             .is_some_and(|age| *age < 0);
         if owns && !wearing && !baby {
             wolf_body_armor()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .insert(target, (item, 1, Vec::new()));
             consume = true;
             effect = Some(PetInteract::WolfArmored);
@@ -145,8 +139,6 @@ fn pet_collar_or_parrot_interact(client: &Client, target: i32, slot: i16) -> boo
         };
         if owns {
             let removed = wolf_body_armor()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .remove(&target)
                 .or_else(|| {
                     let mut ex = data_entity_extras().lock().unwrap_or_else(|e| e.into_inner());
@@ -246,8 +238,6 @@ fn pet_collar_or_parrot_interact(client: &Client, target: i32, slot: i16) -> boo
         }
         Some(PetInteract::WolfArmored) => {
             let stack = wolf_body_armor()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .get(&target)
                 .cloned()
                 .unwrap_or((0, 0, Vec::new()));
@@ -262,8 +252,6 @@ fn pet_collar_or_parrot_interact(client: &Client, target: i32, slot: i16) -> boo
         // player kill, so the loot and XP path is `kill_mob`.
         if let Some(poison) = name_to_effect("poison") {
             mob_effects()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .entry(target)
                 .or_default()
                 .push(Eff {
@@ -330,7 +318,7 @@ fn mob_bucket_capture_interact(client: &Client, target: i32, slot: i16) -> bool 
     // `Bucketable.interactWithBucket` ends with `entity.discard()`.
     if remove_live_mob(target).is_some() {
         live_mount_forget(target);
-        lk(mob_equipment()).remove(&target);
+        mob_equipment().remove(&target);
         broadcast_seen_destroy(target);
     }
     true
@@ -415,8 +403,6 @@ fn leash_name_tag_interact(client: &Client, target: i32, slot: i16) -> bool {
         .cloned();
     let Some(mob) = mob else { return false };
     let held_by_player = entity_tethers()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .get(&target)
         .is_some_and(|tether| tether.anchor == TetherAnchor::Entity(client.eid));
     if held_by_player {
@@ -438,8 +424,6 @@ fn leash_name_tag_interact(client: &Client, target: i32, slot: i16) -> bool {
         .unwrap_or((0, Vec::new()));
     if Some(item) == name_to_item("lead") {
         if entity_tethers()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .contains_key(&target)
         {
             let (x, y, z, ..) = *mob.pos.lock().unwrap_or_else(|e| e.into_inner());
@@ -458,8 +442,6 @@ fn leash_name_tag_interact(client: &Client, target: i32, slot: i16) -> bool {
             return false;
         };
         mob_custom_names()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(target, name.clone());
         mark_mob_named_persistent(target);
         if let ExecTag::Compound(fields) = data_entity_extras()

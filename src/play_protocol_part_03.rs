@@ -830,12 +830,8 @@ fn interest_tick() {
         );
     }
     mob_equipment()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .retain(|eid, _| live_eids.contains(eid));
     for (&knot_eid, &(dim, pos)) in leash_knots()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .iter()
     {
         let (x, y, z) = (

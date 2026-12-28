@@ -7529,9 +7529,7 @@ fn tick_bell_block_entities(dim: DimId, live_mobs: &[LiveMobSnapshot]) {
     }
     if let Some(gid) = glow_id {
         if !glowing_raiders.is_empty() {
-            let mut ce = mob_effects()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut ce = mob_effects();
             for &eid in &glowing_raiders {
                 let list = ce.entry(eid).or_default();
                 list.retain(|e| e.id != gid);

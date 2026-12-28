@@ -5015,15 +5015,11 @@ fn dispense_shears(dim: DimId, pos: BlockPos) -> bool {
             continue;
         }
         let already = sheared()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .contains(&mob.eid);
         if already {
             continue;
         }
         sheared()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(mob.eid);
         // `Sheep.setSheared` dirties `DATA_WOOL_ID` (index 17) for trackers.
         broadcast_sheep_wool(mob.eid);
@@ -5379,8 +5375,6 @@ fn dispense_carved_pumpkin(dim: DimId, front: BlockPos) -> bool {
                 register_despawn: false,
             }) {
                 live_native_utility_states()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
                     .insert(
                         mob.eid,
                         NativeUtilityState::Iron(IronGolemState { player_created: true }),
@@ -5466,7 +5460,7 @@ fn dispense_armor(dim: DimId, front: BlockPos, stack: &Stack) -> bool {
         .collect();
     for eid in stand_eids {
         let packet = {
-            let mut equipment = mob_equipment().lock().unwrap_or_else(|e| e.into_inner());
+            let mut equipment = mob_equipment();
             let eq = equipment.entry(eid).or_default();
             if eq.get(eq_slot).1 > 0 {
                 None
@@ -5594,8 +5588,6 @@ fn dispense_saddle(dim: DimId, front: BlockPos) -> bool {
             continue;
         };
         let is_baby = live_mob_ages()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .get(&mob.eid)
             .is_some_and(|&age| age < 0);
         if is_baby {
@@ -5607,7 +5599,7 @@ fn dispense_saddle(dim: DimId, front: BlockPos) -> bool {
             _ => None,
         } {
             let newly_saddled = {
-                let mut guard = saddled_mobs().lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = saddled_mobs();
                 if guard.len() >= MAX_SADDLED_MOBS && !guard.contains(&mob.eid) {
                     continue;
                 }
@@ -5642,15 +5634,13 @@ fn dispense_saddle(dim: DimId, front: BlockPos) -> bool {
                     .is_some_and(|v| v != 0.0)
             };
             let equine_tamed = live_native_utility_states()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .get(&mob.eid)
                 .is_some_and(|st| matches!(st, NativeUtilityState::Equine(eq) if eq.tamed));
             if !(is_camel || extra_tamed || equine_tamed) {
                 continue;
             }
             let newly_saddled = {
-                let mut guard = saddled_mobs().lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = saddled_mobs();
                 if guard.len() >= MAX_SADDLED_MOBS && !guard.contains(&mob.eid) {
                     continue;
                 }
@@ -5682,8 +5672,6 @@ fn dispense_front_adult_mobs(dim: DimId, front: BlockPos) -> Vec<Arc<Mob>> {
     let (fx0, fy0, fz0) = (front.0 as f64, front.1 as f64, front.2 as f64);
     let (fx1, fy1, fz1) = (fx0 + 1.0, fy0 + 1.0, fz0 + 1.0);
     let ages = live_mob_ages()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .clone();
     mobs()
         .lock()
@@ -5723,8 +5711,6 @@ fn equine_mob_is_tamed(eid: i32) -> bool {
             .is_some_and(|v| v != 0.0)
     };
     let equine_tamed = live_native_utility_states()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .get(&eid)
         .is_some_and(|st| matches!(st, NativeUtilityState::Equine(eq) if eq.tamed));
     extra_tamed || equine_tamed
@@ -5741,9 +5727,7 @@ fn dispense_horse_chest(dim: DimId, front: BlockPos) -> bool {
             continue;
         }
         let equipped = {
-            let mut states = live_native_utility_states()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut states = live_native_utility_states();
             let state = states.entry(mob.eid).or_insert_with(|| {
                 let roll = || f64::from(world_rng::next_below(10_000)) / 10_000.0;
                 let mut eq = EquineState::spawned(
@@ -5786,7 +5770,7 @@ fn dispense_horse_armor(dim: DimId, front: BlockPos, stack: &Stack) -> bool {
         }
         let single: Stack = (stack.0, 1, stack.2.clone());
         {
-            let mut map = lk(wolf_body_armor());
+            let mut map = wolf_body_armor();
             if map.len() >= MAX_WOLF_BODY_ARMOR_ENTRIES && !map.contains_key(&mob.eid) {
                 continue;
             }
@@ -5816,7 +5800,7 @@ fn dispense_llama_carpet(dim: DimId, front: BlockPos, stack: &Stack) -> bool {
         }
         let single: Stack = (stack.0, 1, stack.2.clone());
         {
-            let mut map = lk(wolf_body_armor());
+            let mut map = wolf_body_armor();
             if map.len() >= MAX_WOLF_BODY_ARMOR_ENTRIES && !map.contains_key(&mob.eid) {
                 continue;
             }
@@ -11071,7 +11055,7 @@ fn cat_etype() -> Option<i64> {
 /// `ChestBlock.isCatSittingOnChest` (`dhb.b(Ldcx;Ljd;)Z`): true when a sitting `Cat`
 /// (`? extends Cat`, dimensions `0.6 x 0.7`) intersects `AABB(x, y+1, z, x+1, y+2, z+1)`.
 fn is_cat_sitting_on_chest(pos: BlockPos) -> bool {
-    let sitting = sitting_cats().lock().unwrap_or_else(|e| e.into_inner());
+    let sitting = sitting_cats();
     if sitting.is_empty() {
         return false;
     }
@@ -17205,7 +17189,7 @@ fn tick_live_trial_spawner(
             for eid in removed_eids {
                 if remove_live_mob(eid).is_some() {
                     live_mount_forget(eid);
-                    mob_equipment().lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);
+                    mob_equipment().remove(&eid);
                     broadcast_seen_destroy(eid);
                 }
             }
@@ -20172,8 +20156,6 @@ pub(crate) fn comparator_analog_output_dim(dim: DimId, pos @ (x, y, z): BlockPos
         };
         if let Some(eid) = cmd_cart_eid {
             let success_count = command_minecarts()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .get(&eid)
                 .map(|rec| rec.success_count)
                 .unwrap_or(0);
@@ -22743,7 +22725,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
                 }
                 let now_saddled = target.1 > 0;
                 {
-                    let mut s = saddled_mobs().lock().unwrap_or_else(|e| e.into_inner());
+                    let mut s = saddled_mobs();
                     if now_saddled {
                         s.insert(entity_id);
                     } else {
@@ -22751,8 +22733,6 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
                     }
                 }
                 if let Some(NativeUtilityState::Equine(eq)) = live_native_utility_states()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
                     .get_mut(&entity_id)
                 {
                     eq.saddled = now_saddled;
@@ -22765,7 +22745,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
                     pickup_into_inventory(&mut inventory, selected, false, &mut target);
                 }
                 {
-                    let mut worn = wolf_body_armor().lock().unwrap_or_else(|e| e.into_inner());
+                    let mut worn = wolf_body_armor();
                     if target.1 > 0 {
                         worn.insert(entity_id, target.clone());
                     } else {
@@ -22859,12 +22839,8 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
                     && !is_mob_saddled(entity_id)
                 {
                     saddled_mobs()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
                         .insert(entity_id);
                     if let Some(NativeUtilityState::Equine(eq)) = live_native_utility_states()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
                         .get_mut(&entity_id)
                     {
                         eq.saddled = true;
@@ -22875,8 +22851,6 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
                 {
                     let equipped = (source.0, 1, source.2.clone());
                     wolf_body_armor()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
                         .insert(entity_id, equipped.clone());
                     consume_menu_stack(&mut source, 1);
                     horse_armor_sync = Some((entity_id, equipped));
@@ -24222,7 +24196,7 @@ fn potion_apply_effect_to_mob(
         };
         let ticks = ((effect.duration as f32) * duration_scale).round().max(1.0) as i32;
         {
-            let mut store = mob_effects().lock().unwrap_or_else(|e| e.into_inner());
+            let mut store = mob_effects();
             let list = store.entry(mob.eid).or_default();
             list.retain(|e| e.id != eff_id);
             list.push(Eff {
@@ -30857,7 +30831,7 @@ fn apply_live_entity_age(mob: &Arc<Mob>, tag: &crate::nbt::Tag) {
         return;
     };
     let age = i32::try_from(age).unwrap_or(0);
-    let mut ages = live_mob_ages().lock().unwrap_or_else(|e| e.into_inner());
+    let mut ages = live_mob_ages();
     if age < 0 {
         ages.insert(mob.eid, age);
     } else {
@@ -30870,7 +30844,7 @@ fn apply_live_entity_age(mob: &Arc<Mob>, tag: &crate::nbt::Tag) {
 /// `roll_mob_meta` draw: vanilla `loadFromBucketTag` assigns the variant the
 /// bucket carried instead of rolling a fresh one.
 fn set_mob_variant(mob: &Arc<Mob>, update: impl FnOnce(&mut MobMetaRolls)) {
-    let mut rolls = mob_meta_rolls().lock().unwrap_or_else(|e| e.into_inner());
+    let mut rolls = mob_meta_rolls();
     update(rolls.entry(mob.eid).or_default());
 }
 
@@ -30926,8 +30900,6 @@ fn spawn_item_entity(
     )?;
     if let Some(name) = renamed_custom_name(&stack.2) {
         mob_custom_names()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(mob.eid, name.clone());
         broadcast_mob_custom_name(mob.eid, &name);
     }
@@ -30998,8 +30970,6 @@ fn mob_bucket_stack(mob: &Arc<Mob>) -> Option<Stack> {
     let item = mob_bucket_item_for_etype(mob.etype)?;
     let mut comps: Comps = Vec::new();
     if let Some(name) = mob_custom_names()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .get(&mob.eid)
         .cloned()
     {
@@ -31026,8 +30996,6 @@ fn mob_bucket_stack(mob: &Arc<Mob>) -> Option<Stack> {
                 Tag::Int(rolls.axolotl_variant.unwrap_or(0)),
             );
             let age = live_mob_ages()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .get(&mob.eid)
                 .copied()
                 .unwrap_or(0);
@@ -39678,12 +39646,8 @@ mod vp2_potion_and_entity_item_tests {
         )
         .expect("mob cap allows one axolotl");
         mob_custom_names()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(mob.eid, "Axel".to_string());
         live_mob_ages()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(mob.eid, -12_000);
         set_mob_variant(&mob, |rolls| rolls.axolotl_variant = Some(2));
 
@@ -39712,8 +39676,6 @@ mod vp2_potion_and_entity_item_tests {
         assert_eq!(*released.hp.lock().unwrap_or_else(|e| e.into_inner()), 4.0);
         assert_eq!(
             mob_custom_names()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .get(&released.eid)
                 .map(String::as_str),
             Some("Axel")
@@ -39725,8 +39687,6 @@ mod vp2_potion_and_entity_item_tests {
         );
         assert_eq!(
             live_mob_ages()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .get(&released.eid)
                 .copied(),
             Some(-12_000),

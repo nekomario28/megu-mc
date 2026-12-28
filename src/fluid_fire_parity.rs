@@ -1649,13 +1649,9 @@ mod fluid_fire_parity_world_tests {
         cells.set(dim, x, y + 1, z, reg.state_of("minecraft:stone", None));
         mob_reset_fall_distance(mob.eid);
         let _ = mob_fall_distances()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(mob.eid, 4.0);
         tick_mob_bubble_column(&mob, reg);
         assert!(!mob_fall_distances()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .contains_key(&mob.eid));
 
         // dispatch_entity_inside_block has a bubble_column arm that does not

@@ -100,7 +100,7 @@ mod bogged_shear_interact_tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|m| m.eid != eid);
-        forget_mob_meta(eid);
+        entity_sides().retire_mob(eid, false);
         drops()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -136,7 +136,7 @@ mod bogged_shear_interact_tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|m| m.eid != eid);
-        forget_mob_meta(eid);
+        entity_sides().retire_mob(eid, false);
     }
 }
 

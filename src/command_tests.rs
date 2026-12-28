@@ -2157,7 +2157,7 @@ fn wave1_fall_landing_on_honey_excludes_final_tick_descent() {
     let eid = villager.eid;
     let _fall = FallDistance(eid);
     {
-        let mut falls = mob_fall_distances().lock().unwrap_or_else(|e| e.into_inner());
+        let mut falls = mob_fall_distances();
         falls.insert(eid, 13.0);
     }
     mob_apply_fall_landing(

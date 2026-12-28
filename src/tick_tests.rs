@@ -8731,7 +8731,7 @@ fn chest_contract_blocked_single_double_cat_and_unblocked_barrel() {
         !chest_window_blocked(win),
         "standing cat does not block ChestBlock.isCatSittingOnChest"
     );
-    sitting_cats().lock().unwrap_or_else(|e| e.into_inner()).insert(cat_eid);
+    sitting_cats().insert(cat_eid);
     assert!(
         is_cat_sitting_on_chest(left),
         "sitting cat on left cell blocks left half"
@@ -8749,7 +8749,7 @@ fn chest_contract_blocked_single_double_cat_and_unblocked_barrel() {
         0.0,
     );
     assert!(!chest_window_blocked(win));
-    sitting_cats().lock().unwrap_or_else(|e| e.into_inner()).remove(&cat_eid);
+    sitting_cats().remove(&cat_eid);
     mobs().lock().unwrap_or_else(|e| e.into_inner()).retain(|m| m.eid != cat_eid);
 
     for cell in [single, left, right] {
@@ -11345,8 +11345,6 @@ fn tick_parallel_mob_tick_matches_serial_observably() {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         w1_live_mob_ai()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .clear();
         live_mob_projectiles()
             .lock()
@@ -11357,32 +11355,20 @@ fn tick_parallel_mob_tick_matches_serial_observably() {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         mob_custom_names()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .clear();
         mob_can_pick_up_loot_rolls()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .clear();
         mob_meta_rolls()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .clear();
         // The sound state is keyed by eid and the eid counter rewinds to 9000
         // for every run: an inherited ambient countdown or step accumulator
         // fires on a different tick than a fresh one, and the firing draws
         // rng — the parallel/serial streams diverge without a reset.
         mob_sound_state()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .clear();
         sitting_cats()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .clear();
         sheared()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .clear();
         xps().lock().unwrap_or_else(|e| e.into_inner()).clear();
         drops().lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -11441,8 +11427,6 @@ fn tick_parallel_mob_tick_matches_serial_observably() {
             .unwrap_or_else(|e| e.into_inner())
             .insert(9_106, wolf_state);
         sheared()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(9_102);
         refresh_hot();
 
@@ -12292,9 +12276,7 @@ mod m53_mob_tick_perf_tests {
         let _guard = world_guard();
         let saved_mobs = std::mem::take(&mut *mobs().lock().unwrap_or_else(|e| e.into_inner()));
         let saved_falls = std::mem::take(
-            &mut *mob_fall_distances()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()),
+            &mut *mob_fall_distances(),
         );
         let cow_t = name_to_etype("cow").unwrap();
 
@@ -12307,8 +12289,6 @@ mod m53_mob_tick_perf_tests {
         *mobs().lock().unwrap_or_else(|e| e.into_inner()) = vec![a.clone(), b.clone()];
         // A row the previous world left for an id no live mob carries.
         mob_fall_distances()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(93_999, 3.0);
 
         assert!(
@@ -12318,8 +12298,6 @@ mod m53_mob_tick_perf_tests {
         assert_eq!(snap.len(), 2, "the snapshot is refilled either way");
         assert!(
             !mob_fall_distances()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .contains_key(&93_999),
             "a stale row is swept by the sweep that runs"
         );
@@ -12329,8 +12307,6 @@ mod m53_mob_tick_perf_tests {
         // ticks is still there afterwards. That is the whole saving — six
         // `retain` scans and a set build per tick on an idle server.
         mob_fall_distances()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(93_998, 1.0);
         assert!(
             !prune_dead_mob_registries(&mut snap, &mut alive, &mut pruned),
@@ -12338,14 +12314,10 @@ mod m53_mob_tick_perf_tests {
         );
         assert!(
             mob_fall_distances()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .contains_key(&93_998),
             "the skipped sweep did nothing at all"
         );
         mob_fall_distances()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&93_998);
 
         // `b` dies and `c` spawns in the same tick, so the length is unchanged:
@@ -12353,8 +12325,6 @@ mod m53_mob_tick_perf_tests {
         let c = test_mob(93_003, cow_t, (2.5, 70.0, 0.5), 10.0);
         *mobs().lock().unwrap_or_else(|e| e.into_inner()) = vec![a.clone(), c.clone()];
         mob_fall_distances()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(93_002, 5.0);
         assert!(
             prune_dead_mob_registries(&mut snap, &mut alive, &mut pruned),
@@ -12362,8 +12332,6 @@ mod m53_mob_tick_perf_tests {
         );
         assert!(
             !mob_fall_distances()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .contains_key(&93_002),
             "the dead mob's row is gone"
         );
@@ -12378,9 +12346,7 @@ mod m53_mob_tick_perf_tests {
         );
 
         *mobs().lock().unwrap_or_else(|e| e.into_inner()) = saved_mobs;
-        *mob_fall_distances()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = saved_falls;
+        *mob_fall_distances() = saved_falls;
     }
 
     #[test]
@@ -12423,8 +12389,6 @@ mod m53_mob_tick_perf_tests {
             ignite_mob(near, server_ticks(80) as u32);
             mob_fire_and_persistence_tick(std::slice::from_ref(&near_mob), &mut retained);
             let held = mob_picked_up_items()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .get(&near)
                 .copied();
             (
@@ -12437,7 +12401,7 @@ mod m53_mob_tick_perf_tests {
 
         // The same two mobs against a buffer that has never held one.
         drops().lock().unwrap_or_else(|e| e.into_inner()).clear();
-        clear_mob_persistence_state(near);
+        { let mut s = entity_sides(); s.persistence_flags.remove(&(near)); s.picked_up_items.remove(&(near)); }
         let mut fresh: Vec<Mob> = Vec::new();
         let fresh_out = {
             ignite_mob(far, server_ticks(80) as u32);
@@ -12451,8 +12415,6 @@ mod m53_mob_tick_perf_tests {
             ignite_mob(near, server_ticks(80) as u32);
             mob_fire_and_persistence_tick(std::slice::from_ref(&near_mob), &mut fresh);
             let held = mob_picked_up_items()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .get(&near)
                 .copied();
             (
@@ -12487,11 +12449,11 @@ mod m53_mob_tick_perf_tests {
 
         for eid in [near, far] {
             extinguish_mob_fire(eid);
-            clear_mob_persistence_state(eid);
-            clear_mob_can_pick_up_loot(eid);
+            { let mut s = entity_sides(); s.persistence_flags.remove(&(eid)); s.picked_up_items.remove(&(eid)); }
+            mob_can_pick_up_loot_rolls().remove(&(eid));
             // The fire damage above is a real hit: it left the loot-roll
             // context and the hurt stamps behind for these two ids.
-            lk(mob_loot_hits()).remove(&eid);
+            mob_loot_hits().remove(&eid);
         }
         drops().lock().unwrap_or_else(|e| e.into_inner()).clear();
         *drops().lock().unwrap_or_else(|e| e.into_inner()) = saved_drops;
@@ -12539,24 +12501,6 @@ mod m54_entity_proto_perf_tests {
     }
 
     /// The [`EntityIntSet`] half of [`ParkedMap`].
-    struct ParkedSet {
-        table: &'static Mutex<EntityIntSet>,
-        saved: EntityIntSet,
-    }
-
-    impl ParkedSet {
-        fn take(table: &'static Mutex<EntityIntSet>) -> Self {
-            let saved = std::mem::take(&mut *table.lock().unwrap_or_else(|e| e.into_inner()));
-            Self { table, saved }
-        }
-    }
-
-    impl std::ops::Drop for ParkedSet {
-        fn drop(&mut self) {
-            *self.table.lock().unwrap_or_else(|e| e.into_inner()) =
-                std::mem::take(&mut self.saved);
-        }
-    }
 
     /// Every probe id inserts, reads back, and removes, and the table is empty
     /// again — the round trip a per-tick lookup does.
@@ -12578,8 +12522,24 @@ mod m54_entity_proto_perf_tests {
         assert!(rows.is_empty(), "the table drains");
     }
 
-    fn roundtrip_set(table: &Mutex<EntityIntSet>) {
-        let mut rows = table.lock().unwrap_or_else(|e| e.into_inner());
+    fn roundtrip_map_mut<V>(rows: &mut EntityIntMap<V>, make: impl Fn(i32) -> V) {
+        for eid in PROBE_EIDS {
+            assert!(
+                rows.insert(eid, make(eid)).is_none(),
+                "each probe id occupies its own row"
+            );
+        }
+        assert_eq!(rows.len(), PROBE_EIDS.len(), "no two probe ids collide");
+        for eid in PROBE_EIDS {
+            assert!(rows.contains_key(&eid), "id {eid} reads back");
+        }
+        for eid in PROBE_EIDS {
+            assert!(rows.remove(&eid).is_some(), "id {eid} removes");
+        }
+        assert!(rows.is_empty(), "the table drains");
+    }
+
+    fn roundtrip_set_mut(rows: &mut EntityIntSet) {
         for eid in PROBE_EIDS {
             assert!(rows.insert(eid), "each probe id is inserted once");
         }
@@ -12593,68 +12553,54 @@ mod m54_entity_proto_perf_tests {
         assert!(rows.is_empty(), "the set drains");
     }
 
+    struct ParkedEntitySides(EntitySideStore);
+    impl ParkedEntitySides {
+        fn take() -> Self {
+            Self(std::mem::take(&mut *entity_sides()))
+        }
+    }
+    impl std::ops::Drop for ParkedEntitySides {
+        fn drop(&mut self) {
+            *entity_sides() = std::mem::take(&mut self.0);
+        }
+    }
+
     /// The four tables M53-B left on the default hasher, plus every eid store in
     /// `entity_synched_data.rs` and `mob_behaviors.rs`, answer the full id space.
     #[test]
     fn every_entity_side_table_roundtrips_the_whole_entity_id_space() {
         let _guard = world_guard();
 
-        // The four former SipHash tables, parked by the same fixture fields the
-        // save/live paths use.
-        let _sheared = ParkedSet::take(sheared());
-        let _sitting = ParkedSet::take(sitting_cats());
+        let _sides = ParkedEntitySides::take();
         let _states = ParkedMap::take(live_mob_states());
-        let _hurt = ParkedMap::take(mob_last_hurt_amount());
-
-        // `entity_synched_data.rs` spawn rolls and change-event ledgers.
-        let _rolls = ParkedMap::take(mob_meta_rolls());
-        let _paintings = ParkedMap::take(painting_variant_rolls());
-        let _pickup = ParkedMap::take(mob_can_pick_up_loot_rolls());
-        let _brown = ParkedSet::take(mooshroom_brown());
-        let _bolt = ParkedMap::take(mooshroom_last_bolt());
-        let _bogged = ParkedSet::take(bogged_sheared());
-        let _ignited = ParkedSet::take(creeper_ignited());
-        let _fuse = ParkedMap::take(creeper_fuse_limits());
-        let _villager = ParkedMap::take(villager_meta_sent());
-        let _shulker = ParkedMap::take(shulker_peek_sent());
-        let _armadillo = ParkedMap::take(armadillo_state_sent());
-        let _guardian = ParkedMap::take(guardian_meta_sent());
-        let _swell = ParkedMap::take(creeper_swell_sent());
-
-        // The breeding and conversion lanes.
         let _breed = ParkedMap::take(live_animal_breed_states());
-        let _pregnant = ParkedSet::take(live_frog_pregnancies());
-        let _nests = ParkedMap::take(live_turtle_nests());
         let _drown = ParkedMap::take(live_zombie_drown_states());
         let _stray = ParkedMap::take(live_skeleton_stray_states());
-
-        // The per-player combat ledgers and the water-touch overlay.
         let _combat = ParkedMap::take(combat_sessions());
         let _floating = ParkedMap::take(floating_ticks());
-        let _touches = ParkedMap::take(water_touch_states());
 
-        roundtrip_set(sheared());
-        roundtrip_set(sitting_cats());
+        roundtrip_set_mut(&mut sheared());
+        roundtrip_set_mut(&mut sitting_cats());
         roundtrip_map(live_mob_states(), |_| LiveMobState::new(0));
-        roundtrip_map(mob_last_hurt_amount(), |_| 1.0f32);
+        roundtrip_map_mut(&mut mob_last_hurt_amount(), |_| 1.0f32);
 
-        roundtrip_map(mob_meta_rolls(), |_| MobMetaRolls::default());
-        roundtrip_map(painting_variant_rolls(), |eid| eid as u32);
-        roundtrip_map(mob_can_pick_up_loot_rolls(), |_| true);
-        roundtrip_set(mooshroom_brown());
-        roundtrip_map(mooshroom_last_bolt(), |eid| eid);
-        roundtrip_set(bogged_sheared());
-        roundtrip_set(creeper_ignited());
-        roundtrip_map(creeper_fuse_limits(), |eid| eid as u64);
-        roundtrip_map(villager_meta_sent(), |eid| (eid, eid, eid));
-        roundtrip_map(shulker_peek_sent(), |eid| eid as u8);
-        roundtrip_map(armadillo_state_sent(), |eid| eid as u8);
-        roundtrip_map(guardian_meta_sent(), |eid| (eid < 0, eid));
-        roundtrip_map(creeper_swell_sent(), |eid| eid);
+        roundtrip_map_mut(&mut mob_meta_rolls(), |_| MobMetaRolls::default());
+        roundtrip_map_mut(&mut painting_variant_rolls(), |eid| eid as u32);
+        roundtrip_map_mut(&mut mob_can_pick_up_loot_rolls(), |_| true);
+        roundtrip_set_mut(&mut mooshroom_brown());
+        roundtrip_map_mut(&mut mooshroom_last_bolt(), |eid| eid);
+        roundtrip_set_mut(&mut bogged_sheared());
+        roundtrip_set_mut(&mut creeper_ignited());
+        roundtrip_map_mut(&mut creeper_fuse_limits(), |eid| eid as u64);
+        roundtrip_map_mut(&mut villager_meta_sent(), |eid| (eid, eid, eid));
+        roundtrip_map_mut(&mut shulker_peek_sent(), |eid| eid as u8);
+        roundtrip_map_mut(&mut armadillo_state_sent(), |eid| eid as u8);
+        roundtrip_map_mut(&mut guardian_meta_sent(), |eid| (eid < 0, eid));
+        roundtrip_map_mut(&mut creeper_swell_sent(), |eid| eid);
 
         roundtrip_map(live_animal_breed_states(), |_| AnimalBreedState::default());
-        roundtrip_set(live_frog_pregnancies());
-        roundtrip_map(live_turtle_nests(), |_| TurtleEggState::default());
+        roundtrip_set_mut(&mut live_frog_pregnancies());
+        roundtrip_map_mut(&mut live_turtle_nests(), |_| TurtleEggState::default());
         roundtrip_map(live_zombie_drown_states(), |_| ZombieDrownState {
             submerged: 0,
             converting: 0,
@@ -12664,7 +12610,7 @@ mod m54_entity_proto_perf_tests {
         let now = std::time::Instant::now();
         roundtrip_map(combat_sessions(), |_| (now, now));
         roundtrip_map(floating_ticks(), |_| (0u32, 0.0f64));
-        roundtrip_map(water_touch_states(), |_| (false, 0.0f64, 0.0f64, 0.0f64));
+        roundtrip_map_mut(&mut water_touch_states(), |_| (false, 0.0f64, 0.0f64, 0.0f64));
     }
 
     /// `MAX_MOB_LAST_HURT_ENTRIES` still holds the table to its ceiling, and a

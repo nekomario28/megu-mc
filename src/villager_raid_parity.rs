@@ -359,7 +359,7 @@ fn live_apply_villager_regeneration(eid: i32) {
     };
     let ticks = server_ticks(200) as i32;
     {
-        let mut effects = lk(mob_effects());
+        let mut effects = mob_effects();
         let entry = effects.entry(eid).or_default();
         entry.retain(|eff| eff.id != regen);
         entry.push(Eff {

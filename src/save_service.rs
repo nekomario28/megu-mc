@@ -336,11 +336,10 @@ fn clear_live_world_state_for_load() {
     mobs().lock().unwrap_or_else(|e| e.into_inner()).clear();
     drop_dims().lock().unwrap_or_else(|e| e.into_inner()).clear();
     entity_dims().write().unwrap_or_else(|e| e.into_inner()).clear();
-    sheared().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    entity_sides().clear_all();
     tags().lock().unwrap_or_else(|e| e.into_inner()).clear();
     attrs().lock().unwrap_or_else(|e| e.into_inner()).clear();
     live_mob_states().lock().unwrap_or_else(|e| e.into_inner()).clear();
-    sitting_cats().lock().unwrap_or_else(|e| e.into_inner()).clear();
     live_villagers().lock().unwrap_or_else(|e| e.into_inner()).clear();
     saved_raids().lock().unwrap_or_else(|e| e.into_inner()).clear();
     live_raid_mobs().lock().unwrap_or_else(|e| e.into_inner()).clear();

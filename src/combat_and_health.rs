@@ -1682,10 +1682,6 @@ fn fire_tick_update(remaining: i32, _tick: u64, fire_immune: bool) -> (i32, bool
 // mob record so weapon ignition can never alias the creeper fuse countdown or
 // the sunlight-burn refresh the environment tick owns. Values are server
 // ticks, matching `fire_aspect_duration_ticks`/`fire_tick_update`.
-static MOB_FIRE_TICKS: OnceLock<Mutex<EntityIntMap<u32>>> = OnceLock::new();
-fn mob_fire_ticks() -> &'static Mutex<EntityIntMap<u32>> {
-    MOB_FIRE_TICKS.get_or_init(Mutex::default)
-}
 /// Vanilla `Entity.igniteForTicks` (`bsr.g` offsets 0..13): only extends the
 /// burn when the new duration exceeds the remaining ticks, without touching
 /// `Mob.fuse` or `Mob.fire_ticks` bookkeeping owned elsewhere.
@@ -1694,7 +1690,7 @@ fn ignite_mob(eid: i32, ticks: u32) {
         return;
     }
     let became_on_fire = {
-        let mut map = lk(mob_fire_ticks());
+        let mut map = mob_fire_ticks();
         let entry = map.entry(eid).or_insert(0);
         let was_off = *entry == 0;
         if *entry < ticks {
@@ -1708,24 +1704,24 @@ fn ignite_mob(eid: i32, ticks: u32) {
 }
 /// The mob's remaining weapon/environmental burn, in server ticks.
 fn mob_fire_ticks_of(eid: i32) -> u32 {
-    lk(mob_fire_ticks())
+    mob_fire_ticks()
         .get(&eid)
         .copied()
         .unwrap_or(0)
 }
 /// Vanilla water/rain extinguish (`Entity.isInWaterOrRain`): clears the burn.
 fn extinguish_mob_fire(eid: i32) {
-    let was_on_fire = lk(mob_fire_ticks()).remove(&eid).is_some_and(|t| t > 0);
+    let was_on_fire = mob_fire_ticks().remove(&eid).is_some_and(|t| t > 0);
     if was_on_fire {
         sync_entity_fire_flag(eid, false);
     }
 }
 pub(crate) fn has_burning_mobs() -> bool {
-    !lk(mob_fire_ticks()).is_empty()
+    !mob_fire_ticks().is_empty()
 }
 
 pub(crate) fn is_mob_on_fire(eid: i32) -> bool {
-    lk(mob_fire_ticks()).contains_key(&eid)
+    mob_fire_ticks().contains_key(&eid)
 }
 
 /// One server tick of burning on the map store: decrements cleanly, pays
@@ -1734,7 +1730,7 @@ pub(crate) fn is_mob_on_fire(eid: i32) -> bool {
 /// The per-tick driver is `mob_fire_and_persistence_tick_step`.
 pub(crate) fn tick_mob_fire(eid: i32, tick: u64, fire_immune: bool, wet: bool) -> bool {
     let (damage, extinguished) = {
-        let mut map = lk(mob_fire_ticks());
+        let mut map = mob_fire_ticks();
         if wet {
             let was_on = map.remove(&eid).is_some_and(|t| t > 0);
             (false, was_on)
@@ -2450,17 +2446,17 @@ fn combat2_state_tick() {
         // Both prune targets are usually empty on an idle server, and building
         // the live-mob set is O(live mobs) per tick. Read the two tables first,
         // one guard at a time, and skip the scan when neither can drop a row.
-        let prune_last_hurt = !lk(mob_last_hurt_amount()).is_empty();
-        let prune_effects = !lk(mob_effects()).is_empty();
+        let prune_last_hurt = !mob_last_hurt_amount().is_empty();
+        let prune_effects = !mob_effects().is_empty();
         if prune_last_hurt || prune_effects {
             let live_mobs: HashSet<i32> = lk(mobs()).iter().map(|mob| mob.eid).collect();
             if prune_last_hurt {
-                let mut last_hurt = lk(mob_last_hurt_amount());
+                let mut last_hurt = mob_last_hurt_amount();
                 last_hurt.retain(|eid, _| live_mobs.contains(eid));
                 bound_mob_last_hurt_amount(&mut last_hurt);
             }
             if prune_effects {
-                let mut effects = lk(mob_effects());
+                let mut effects = mob_effects();
                 effects.retain(|eid, _| live_mobs.contains(eid));
                 bound_mob_effects(&mut effects);
             }
@@ -3198,8 +3194,6 @@ fn mob_disable_shield_without_a_weapon(etype: i64) -> bool {
 /// main hand, which cannot disable a shield.
 fn mob_main_hand_stack(mob: &Mob) -> Stack {
     mob_equipment()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .get(&mob.eid)
         .map(|eq| eq.get(EquipmentSlot::MainHand).clone())
         .unwrap_or_default()
@@ -3905,7 +3899,7 @@ fn mob_death_drops(
     if GR_MOB_LOOT.load(Ordering::Relaxed) != 1 {
         // The roll is suppressed, but the per-eid hit record must not linger
         // for the next mob that reuses this death lane.
-        lk(mob_loot_hits()).remove(&deid);
+        mob_loot_hits().remove(&deid);
         return;
     }
     for (item, cnt, comps) in mob_loot_roll(Some(deid), dim, etype, pos, facts, credit) {
@@ -3941,8 +3935,6 @@ fn kill_mob_with_credit(
 ) {
     extinguish_mob_fire(deid);
     let is_baby = live_mob_ages()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .get(&deid)
         .is_some_and(|&age| age < 0)
         || with_entity_key(deid, |key| {
@@ -3959,8 +3951,6 @@ fn kill_mob_with_credit(
                 })
         });
     let was_saddled = saddled_mobs()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .remove(&deid);
     let mut facts = mob_loot_facts(deid, false);
     let Some((mob, state)) = remove_live_mob(deid) else { return };
@@ -3994,7 +3984,7 @@ fn kill_mob_with_credit(
             xp_spawn_dim(mob.dim, mx, my, mz, xp);
         }
     } else {
-        lk(mob_loot_hits()).remove(&deid);
+        mob_loot_hits().remove(&deid);
     }
     // spawn streams via interest_tick
 }
@@ -4151,16 +4141,12 @@ enum MobLootDirect {
 const MOB_LOOT_HIT_WINDOW_TICKS: u64 = 100;
 const MAX_MOB_LOOT_HITS: usize = 1024;
 
-fn mob_loot_hits() -> &'static Mutex<HashMap<i32, MobLootHit>> {
-    static HITS: OnceLock<Mutex<HashMap<i32, MobLootHit>>> = OnceLock::new();
-    HITS.get_or_init(|| Mutex::new(HashMap::new()))
-}
 
 /// Record or update one mob's last-hit context, keeping the map bounded: stale
 /// entries are evicted first, and only an all-fresh full map is cleared.
 fn remember_mob_loot_hit(deid: i32, update: impl FnOnce(&mut MobLootHit)) {
     let now = TICK_IDX.load(Ordering::Relaxed);
-    let mut hits = lk(mob_loot_hits());
+    let mut hits = mob_loot_hits();
     if hits.len() >= MAX_MOB_LOOT_HITS && !hits.contains_key(&deid) {
         hits.retain(|_, hit| now.saturating_sub(hit.tick) <= MOB_LOOT_HIT_WINDOW_TICKS);
         if hits.len() >= MAX_MOB_LOOT_HITS {
@@ -4176,7 +4162,7 @@ fn remember_mob_loot_hit(deid: i32, update: impl FnOnce(&mut MobLootHit)) {
 /// dropped instead of being used: vanilla's 100-tick memory window is the
 /// owner of "did a player/mob actually get this kill".
 fn take_mob_loot_hit(deid: i32) -> Option<MobLootHit> {
-    let hit = lk(mob_loot_hits()).remove(&deid)?;
+    let hit = mob_loot_hits().remove(&deid)?;
     let now = TICK_IDX.load(Ordering::Relaxed);
     (now.saturating_sub(hit.tick) <= MOB_LOOT_HIT_WINDOW_TICKS).then_some(hit)
 }
@@ -4256,7 +4242,7 @@ fn loot_attacker_equipment(
         };
         return (tool, enchantments);
     }
-    let equipment = lk(mob_equipment())
+    let equipment = mob_equipment()
         .get(&attacker)
         .map(|equipment| equipment.slots.to_vec());
     if let Some(equipment) = equipment {
@@ -5019,14 +5005,6 @@ fn projectile_segment_hits(
 /// only `hurt_at`) is adopted into the tick window on the next tick.
 const MOB_HURT_WINDOW_GT: u64 = 10;
 
-static MOB_LAST_HURT_AMOUNT: OnceLock<Mutex<EntityIntMap<f32>>> = OnceLock::new();
-fn mob_last_hurt_amount() -> &'static Mutex<EntityIntMap<f32>> {
-    MOB_LAST_HURT_AMOUNT.get_or_init(Mutex::default)
-}
-static MOB_EFFECTS: OnceLock<Mutex<EntityIntMap<Vec<Eff>>>> = OnceLock::new();
-fn mob_effects() -> &'static Mutex<EntityIntMap<Vec<Eff>>> {
-    MOB_EFFECTS.get_or_init(Mutex::default)
-}
 static MOB_ABSORPTION_AMOUNTS: OnceLock<Mutex<EntityIntMap<f32>>> = OnceLock::new();
 fn mob_absorption_amounts() -> &'static Mutex<EntityIntMap<f32>> {
     MOB_ABSORPTION_AMOUNTS.get_or_init(Mutex::default)
@@ -5063,7 +5041,7 @@ fn bound_mob_effects(map: &mut EntityIntMap<Vec<Eff>>) {
     }
 }
 fn mob_resistance_damage_factor(mob: &Mob) -> f64 {
-    lk(mob_effects())
+    mob_effects()
         .get(&mob.eid)
         .map_or(1.0, |effs| effs_resistance_damage_factor(effs))
 }
@@ -5085,7 +5063,7 @@ fn tick_mob_effects_step() {
     let mut actions: Vec<(i32, MobEffectAction)> = Vec::new();
     let mut expired: Vec<(i32, i32)> = Vec::new();
     {
-        let mut store = lk(mob_effects());
+        let mut store = mob_effects();
         if store.is_empty() {
             return;
         }
@@ -5304,7 +5282,7 @@ fn mob_armor_values(mob: &Mob) -> (f64, f64) {
         };
         (base_armor, base_toughness)
     });
-    let equipment = lk(mob_equipment());
+    let equipment = mob_equipment();
     let Some(eq) = equipment.get(&mob.eid) else {
         return (base_armor, base_toughness);
     };
@@ -5335,7 +5313,7 @@ fn mob_armor_values(mob: &Mob) -> (f64, f64) {
 /// 1 fall (Feather Falling 3x), 2 explosion (Blast Protection 2x),
 /// 3 projectile (Projectile Protection 2x), 4 fire (Fire Protection 2x).
 fn mob_enchant_epf(mob: &Mob, kind: u8) -> i64 {
-    let equipment = lk(mob_equipment());
+    let equipment = mob_equipment();
     let Some(eq) = equipment.get(&mob.eid) else {
         return 0;
     };
@@ -5375,7 +5353,7 @@ fn mob_damage_source_mitigated(
         if flags.is_fire
             && (mob_fire_immune(mob.etype)
                 || name_to_effect("fire_resistance").is_some_and(|fire_res_id| {
-                    lk(mob_effects())
+                    mob_effects()
                         .get(&mob.eid)
                         .is_some_and(|rows| rows.iter().any(|e| e.id == fire_res_id && e.left > 0))
                 }))
@@ -5385,7 +5363,7 @@ fn mob_damage_source_mitigated(
         if flags.is_fall
             && (mob_fall_damage_immune(mob.etype)
                 || name_to_effect("slow_falling").is_some_and(|slow_fall_id| {
-                    lk(mob_effects())
+                    mob_effects()
                         .get(&mob.eid)
                         .is_some_and(|rows| rows.iter().any(|e| e.id == slow_fall_id && e.left > 0))
                 }))
@@ -5456,7 +5434,7 @@ fn mob_melee_hurt_gate(mob: &Mob, amount: f32) -> Option<f32> {
     let elapsed = lk(&mob.last_hurt_tick).map(|tick| now_tick.saturating_sub(tick));
     let (accepted, in_window) = match elapsed {
         Some(ticks) if ticks < MOB_HURT_WINDOW_GT => {
-            let last = lk(mob_last_hurt_amount())
+            let last = mob_last_hurt_amount()
                 .get(&mob.eid)
                 .copied()
                 .unwrap_or(0.0);
@@ -5471,7 +5449,7 @@ fn mob_melee_hurt_gate(mob: &Mob, amount: f32) -> Option<f32> {
         *lk(&mob.last_hurt_tick) = Some(now_tick);
         *lk(&mob.hurt_at) = Instant::now();
     }
-    lk(mob_last_hurt_amount()).insert(mob.eid, amount);
+    mob_last_hurt_amount().insert(mob.eid, amount);
     Some(accepted)
 }
 
@@ -6181,9 +6159,7 @@ fn arrow_strike_mob(a: &Arrow, m: &Mob, mob_dead: &mut Vec<(i32, i64, f64, f64, 
         // and sync entity shared-flags bit 0x40 (glowing).
         let glow_ticks = server_ticks(200) as i32;
         if let Some(glow_id) = name_to_effect("minecraft:glowing") {
-            let mut ce = mob_effects()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut ce = mob_effects();
             let list = ce.entry(m.eid).or_default();
             list.retain(|e| e.id != glow_id);
             list.push(Eff {
@@ -8555,11 +8531,7 @@ fn live_mob_hit_allowed(mob: &Mob, source: i32, hit: BossHit, direct: MobLootDir
 
 const MAX_WOLF_BODY_ARMOR_ENTRIES: usize = 8192;
 
-static WOLF_BODY_ARMOR: OnceLock<Mutex<HashMap<i32, Stack>>> = OnceLock::new();
 
-fn wolf_body_armor() -> &'static Mutex<HashMap<i32, Stack>> {
-    WOLF_BODY_ARMOR.get_or_init(Mutex::default)
-}
 
 /// `ClientboundSetEquipmentPacket` for the body slot alone. `EquipmentSlot.BODY`
 /// is ordinal `6` and the packet's slot byte is the raw ordinal, so this is the
@@ -8579,7 +8551,7 @@ fn wolf_body_armor_packet(eid: i32, stack: &Stack) -> Vec<u8> {
 /// whose shared six-slot table has no row for the body slot, so
 /// `encode_set_equipment` merges this read and slot 6 reaches the wire.
 pub(crate) fn live_wolf_body_armor(eid: i32) -> Option<Stack> {
-    lk(wolf_body_armor())
+    wolf_body_armor()
         .get(&eid)
         .filter(|stack| stack.1 > 0)
         .cloned()
@@ -8633,8 +8605,6 @@ fn live_wolf_armor_absorb(mob: &Mob, damage_type: &str, amount: f32) -> f32 {
         return amount;
     }
     let worn = wolf_body_armor()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .get(&mob.eid)
         .cloned();
     let Some(stack) = worn else { return amount };
@@ -8660,7 +8630,7 @@ fn live_wolf_armor_absorb(mob: &Mob, damage_type: &str, amount: f32) -> f32 {
     let after = wolf_armor_after_hit(&stack, amount);
     let (px, py, pz, ..) = *lk(&mob.pos);
     {
-        let mut worn = wolf_body_armor().lock().unwrap_or_else(|e| e.into_inner());
+        let mut worn = wolf_body_armor();
         if after.1 == 0 {
             worn.remove(&mob.eid);
         } else {
@@ -9060,7 +9030,7 @@ fn live_mob_melee(mob: &Mob, player: &Arc<Client>, pos: [f64; 3], amount: f32, u
         // Vanilla `DamageSources.mobAttack`: the attacker's display name is a
         // custom name when one is set, and a custom-named held item picks the
         // `... using <item>` line.
-        let name = lk(mob_custom_names())
+        let name = mob_custom_names()
             .get(&mob.eid)
             .cloned()
             .unwrap_or_else(|| {
@@ -9071,7 +9041,7 @@ fn live_mob_melee(mob: &Mob, player: &Arc<Client>, pos: [f64; 3], amount: f32, u
                         .to_owned()
                 })
             });
-        let weapon = lk(mob_equipment())
+        let weapon = mob_equipment()
             .get(&mob.eid)
             .and_then(|eq| renamed_custom_name(&eq.get(EquipmentSlot::MainHand).2));
         let line = system_chat(&format_vanilla_death_message(
@@ -9159,7 +9129,7 @@ fn live_mob_player_effect(client: &Client, id: i32, ticks: u16) {
 
 fn live_mob_death(mob: &Arc<Mob>, state: Option<LiveMobState>, pos: [f64; 3]) {
     let state = state.unwrap_or_else(|| LiveMobState::new(mob.etype));
-    lk(sitting_cats()).remove(&mob.eid);
+    sitting_cats().remove(&mob.eid);
     // `Raider.die` → `Raid.removeFromRaid(_, false)`: the raid step counts a
     // real death as a defeat, so the kill lanes file the notice here — the
     // mob is already out of `mobs()` by the time the step scans.
@@ -9170,7 +9140,7 @@ fn live_mob_death(mob: &Arc<Mob>, state: Option<LiveMobState>, pos: [f64; 3]) {
     // because several kill paths still hold the mob's `pos` guard here — the
     // emit cannot re-lock it on the same thread.
     mob_death_sound_pos(mob, pos[0], pos[1], pos[2]);
-    let eff_pairs: Vec<(i32, i32)> = lk(mob_effects())
+    let eff_pairs: Vec<(i32, i32)> = mob_effects()
         .get(&mob.eid)
         .map(|rows| rows.iter().map(|e| (e.id + 1, e.amp)).collect())
         .unwrap_or_default();
@@ -9307,9 +9277,7 @@ fn player_water_splash_tick(c: &Client) {
         );
     let alive = *lk(&c.hp) > 0.0;
     let (entered, dx, dy, dz) = {
-        let mut touches = water_touch_states()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut touches = water_touch_states();
         match touches.get(&c.eid) {
             Some(&(was_wet, lx, ly, lz)) => {
                 let delta = (x - lx, y - ly, z - lz);
@@ -11273,8 +11241,8 @@ mod p1_combat_tests {
             EquipmentSlot::Chest,
             enchanted_stack("diamond_chestplate", &[(27, 4)]),
         );
-        lk(mob_equipment()).insert(mob.eid, equipment);
-        lk(mob_effects()).insert(
+        mob_equipment().insert(mob.eid, equipment);
+        mob_effects().insert(
             mob.eid,
             vec![Eff {
                 id: 10,
@@ -11294,8 +11262,8 @@ mod p1_combat_tests {
         let breached = mob_melee_mitigate(&mob, 20.0, 4);
         let breach_want = 20.0 * 0.8 * 0.84;
         assert!((breached - breach_want as f32).abs() < 1e-4);
-        lk(mob_equipment()).remove(&mob.eid);
-        lk(mob_effects()).remove(&mob.eid);
+        mob_equipment().remove(&mob.eid);
+        mob_effects().remove(&mob.eid);
     }
 
     #[test]
@@ -11311,7 +11279,7 @@ mod p1_combat_tests {
             EquipmentSlot::Chest,
             enchanted_stack("diamond_chestplate", &[(3, 4)]),
         );
-        lk(mob_equipment()).insert(mob.eid, equipment);
+        mob_equipment().insert(mob.eid, equipment);
 
         let after_armor = 20.0 * (1.0 - 1.6 / 25.0);
         let melee = mob_melee_mitigate(&mob, 20.0, 0);
@@ -11344,10 +11312,10 @@ mod p1_combat_tests {
             EquipmentSlot::Feet,
             enchanted_stack("diamond_boots", &[(3, 4)]),
         );
-        lk(mob_equipment()).insert(mob.eid, full_blast);
+        mob_equipment().insert(mob.eid, full_blast);
         assert_eq!(mob_enchant_epf(&mob, 2), 20);
 
-        lk(mob_equipment()).remove(&mob.eid);
+        mob_equipment().remove(&mob.eid);
     }
 
     #[test]
@@ -12193,7 +12161,7 @@ mod p5a_parity_tests {
     impl std::ops::Drop for FireGuard {
         fn drop(&mut self) {
             TICK_IDX.store(self.time, Ordering::Relaxed);
-            lk(mob_fire_ticks()).clear();
+            mob_fire_ticks().clear();
         }
     }
 
@@ -12332,7 +12300,7 @@ mod p5a_parity_tests {
         ignite_mob(eid, 1);
         assert!(!tick_mob_fire(eid, burn_interval * 4 + 1, false, false));
         assert_eq!(mob_fire_ticks_of(eid), 0);
-        assert!(lk(mob_fire_ticks()).get(&eid).is_none());
+        assert!(mob_fire_ticks().get(&eid).is_none());
     }
 
     // #78 — the immune list keeps covering the vanilla fireImmune family.
@@ -13105,12 +13073,12 @@ mod vanilla_combat2_tests {
         if let Some(id) = name_to_item(item) {
             equipment.set(EquipmentSlot::MainHand, (id, 1u8, Vec::new()));
         }
-        lk(mob_equipment()).insert(mob.eid, equipment);
+        mob_equipment().insert(mob.eid, equipment);
     }
 
     /// An empty main hand: an `EntityEquipment` with no main-hand stack.
     fn clear_mob_main_hand(mob: &Mob) {
-        lk(mob_equipment()).insert(mob.eid, EntityEquipment::default());
+        mob_equipment().insert(mob.eid, EntityEquipment::default());
     }
 
     /// `LivingEntity.canDisableShield` (`btn.fK`) is
@@ -13163,11 +13131,11 @@ mod vanilla_combat2_tests {
             "the warden's canDisableShield override ignores the held item"
         );
         // A mob whose loadout was never announced reads as an empty main hand.
-        lk(mob_equipment()).remove(&unseated.eid);
-        assert!(lk(mob_equipment()).get(&unseated.eid).is_none());
+        mob_equipment().remove(&unseated.eid);
+        assert!(mob_equipment().get(&unseated.eid).is_none());
         assert!(!mob_can_disable_shield(&unseated));
         for mob in [&piglin, &vindicator, &warden] {
-            lk(mob_equipment()).remove(&mob.eid);
+            mob_equipment().remove(&mob.eid);
         }
     }
 
@@ -14401,9 +14369,9 @@ mod dim_entity_tests {
                 &mut *lk(block_ticks()),
                 scheduled_ticks::ScheduledTicks::new(),
             );
-            let fire_ticks = std::mem::take(&mut *mob_fire_ticks().lock().unwrap_or_else(|e| e.into_inner()));
-            let sheared = std::mem::take(&mut *sheared().lock().unwrap_or_else(|e| e.into_inner()));
-            let loot_hits = std::mem::take(&mut *mob_loot_hits().lock().unwrap_or_else(|e| e.into_inner()));
+            let fire_ticks = std::mem::take(&mut *mob_fire_ticks());
+            let sheared = std::mem::take(&mut *sheared());
+            let loot_hits = std::mem::take(&mut *mob_loot_hits());
             let tick = TICK_IDX.swap(0, Ordering::Relaxed);
             let thundering = THUNDERING.swap(0, Ordering::Relaxed);
             Self {
@@ -14463,10 +14431,10 @@ mod dim_entity_tests {
                 &mut self.scheduled,
                 scheduled_ticks::ScheduledTicks::new(),
             );
-            *lk(mob_fire_ticks()) =
+            *mob_fire_ticks() =
                 std::mem::take(&mut self.fire_ticks);
-            *lk(sheared()) = std::mem::take(&mut self.sheared);
-            *lk(mob_loot_hits()) = std::mem::take(&mut self.loot_hits);
+            *sheared() = std::mem::take(&mut self.sheared);
+            *mob_loot_hits() = std::mem::take(&mut self.loot_hits);
             TICK_IDX.store(self.tick, Ordering::Relaxed);
             THUNDERING.store(self.thundering, Ordering::Relaxed);
         }
@@ -16566,8 +16534,8 @@ mod fix_p0_trident_tests {
         assert!((*lk(&mob.hp) - hp).abs() < 1e-6);
         lk(mobs()).clear();
         lk(clients()).clear();
-        lk(mob_last_hurt_amount()).remove(&910_031);
-        lk(mob_effects()).remove(&910_031);
+        mob_last_hurt_amount().remove(&910_031);
+        mob_effects().remove(&910_031);
         clear_entity_dim(910_031);
     }
 
@@ -17364,8 +17332,6 @@ mod player_mechanics_parity_tests {
         crate::set_block_dim(DimId::Overworld, 8, 64, 8, prior);
         lk(clients()).retain(|c| c.eid != 997_001);
         water_touch_states()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&997_001);
     }
 

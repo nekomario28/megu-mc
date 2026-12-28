@@ -416,10 +416,6 @@ const MAX_WATER_TOUCH_ROWS: usize = 65_536;
 
 type WaterTouchState = (bool, f64, f64, f64);
 
-fn water_touch_states() -> &'static Mutex<EntityIntMap<WaterTouchState>> {
-    static STATES: OnceLock<Mutex<EntityIntMap<WaterTouchState>>> = OnceLock::new();
-    STATES.get_or_init(Mutex::default)
-}
 
 fn drop_player_items_on_death(player: &Client) {
     if *player.hp.lock().unwrap_or_else(|e| e.into_inner()) > 0.0 {
@@ -922,10 +918,6 @@ fn forwarded_skin(properties: &[ForwardedProperty]) -> Option<(String, String)> 
 /// Live mob equipment keyed by entity id, so `Mob` literals stay untouched:
 /// `default_mob_equipment` decides the loadout the first time an entity's
 /// spawn packets are built, and the entry dies with the mob.
-fn mob_equipment() -> &'static Mutex<HashMap<i32, EntityEquipment>> {
-    static EQUIPMENT: OnceLock<Mutex<HashMap<i32, EntityEquipment>>> = OnceLock::new();
-    EQUIPMENT.get_or_init(Mutex::default)
-}
 
 /// The `ClientboundSetEquipmentPacket` body for an entity, or `None` when it
 /// has nothing worn at all — vanilla requires at least one slot entry on the
@@ -940,7 +932,7 @@ fn entity_equipment_packet(eid: i32, eq: &EntityEquipment) -> Option<Vec<u8>> {
 fn mob_equipment_packet(mob: &Mob) -> Option<Vec<u8>> {
     let spec = entity_spec_by_id(mob.etype)?;
     let eq = {
-        let mut equipment = mob_equipment().lock().unwrap_or_else(|e| e.into_inner());
+        let mut equipment = mob_equipment();
         equipment
             .entry(mob.eid)
             .or_insert_with(|| {

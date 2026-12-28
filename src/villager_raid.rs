@@ -3046,22 +3046,14 @@ const MAX_OCELOT_TRUSTING_ROWS: usize = 65_536;
 /// `nextInt(3) == 0` roll earns (`cfs.b` → `cfs.x(Z)`). A trusting ocelot is
 /// `requiresCustomPersistence` in vanilla, so the set also marks the despawn
 /// exemption flags.
-fn ocelot_trusting_eids() -> &'static Mutex<HashSet<i32>> {
-    static SET: OnceLock<Mutex<HashSet<i32>>> = OnceLock::new();
-    SET.get_or_init(Mutex::default)
-}
 
 fn live_ocelot_trusting(eid: i32) -> bool {
     ocelot_trusting_eids()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .contains(&eid)
 }
 
 fn live_ocelot_set_trusting(eid: i32) {
     ocelot_trusting_eids()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .insert(eid);
     update_mob_persistence_flags(eid, |flags| flags.persistence_required = true);
 }
@@ -3074,15 +3066,9 @@ const MAX_DOLPHIN_GOT_FISH_ROWS: usize = 65_536;
 /// feed (`cfm.b` → `cfm.x(Z)`). The swim-to-treasure goal that reads it is not
 /// ported in this live model yet; the flag is carried so the interaction is
 /// honest.
-fn dolphin_got_fish_eids() -> &'static Mutex<HashSet<i32>> {
-    static SET: OnceLock<Mutex<HashSet<i32>>> = OnceLock::new();
-    SET.get_or_init(Mutex::default)
-}
 
 fn live_dolphin_got_fish(eid: i32) {
     dolphin_got_fish_eids()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .insert(eid);
 }
 
@@ -3091,8 +3077,6 @@ fn live_dolphin_got_fish(eid: i32) {
 /// tamed bit is clear).
 fn live_equine_tamed(eid: i32) -> bool {
     live_native_utility_states()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .get(&eid)
         .is_some_and(|state| {
             matches!(state, NativeUtilityState::Equine(equine) if equine.tamed)
@@ -3113,10 +3097,6 @@ fn equine_kind_of(etype: i64) -> Option<EquineKind> {
     }
 }
 
-fn live_native_utility_states() -> &'static Mutex<HashMap<i32, NativeUtilityState>> {
-    static STATES: OnceLock<Mutex<HashMap<i32, NativeUtilityState>>> = OnceLock::new();
-    STATES.get_or_init(Mutex::default)
-}
 
 fn live_native_mob(eid: i32, name: &str) -> Option<Arc<Mob>> {
     let etype = name_to_etype(name)?;
@@ -3129,7 +3109,7 @@ fn live_native_mob(eid: i32, name: &str) -> Option<Arc<Mob>> {
 /// periodic tick. Their callers are the corresponding packet/block handlers.
 fn live_iron_golem_repair(eid: i32, iron_ingot: bool) -> bool {
     let Some(mob) = live_native_mob(eid, "iron_golem") else { return false };
-    let mut states = live_native_utility_states().lock().unwrap_or_else(|e| e.into_inner());
+    let mut states = live_native_utility_states();
     let state = states.entry(eid)
         .or_insert(NativeUtilityState::Iron(IronGolemState::default()));
     if let NativeUtilityState::Iron(_) = state {
@@ -3141,7 +3121,7 @@ fn live_iron_golem_repair(eid: i32, iron_ingot: bool) -> bool {
 
 fn live_iron_golem_hostile_to_player(eid: i32, gossip: &VillagerGossip, player: VillageUuid) -> bool {
     if live_native_mob(eid, "iron_golem").is_none() { return false; }
-    let mut states = live_native_utility_states().lock().unwrap_or_else(|e| e.into_inner());
+    let mut states = live_native_utility_states();
     let state = states.entry(eid)
         .or_insert(NativeUtilityState::Iron(IronGolemState::default()));
     matches!(state, NativeUtilityState::Iron(golem) if golem.hostile_to_player(gossip, player))
@@ -3149,7 +3129,7 @@ fn live_iron_golem_hostile_to_player(eid: i32, gossip: &VillagerGossip, player: 
 
 fn live_snow_golem_shear(eid: i32) -> bool {
     let Some(mob) = live_native_mob(eid, "snow_golem") else { return false };
-    let mut states = live_native_utility_states().lock().unwrap_or_else(|e| e.into_inner());
+    let mut states = live_native_utility_states();
     let state = states.entry(eid)
         .or_insert(NativeUtilityState::Snow(SnowGolemState::default()));
     if let NativeUtilityState::Snow(snow) = state {
@@ -3166,7 +3146,7 @@ fn live_snow_golem_shear(eid: i32) -> bool {
 
 fn live_allay_give(eid: i32, player: VillageUuid, item: Stack) -> bool {
     if live_native_mob(eid, "allay").is_none() { return false; }
-    let mut states = live_native_utility_states().lock().unwrap_or_else(|e| e.into_inner());
+    let mut states = live_native_utility_states();
     let state = states.entry(eid)
         .or_insert_with(|| NativeUtilityState::Allay(AllayState::default()));
     if let NativeUtilityState::Allay(allay) = state {
@@ -3181,7 +3161,7 @@ fn live_allay_give(eid: i32, player: VillageUuid, item: Stack) -> bool {
 /// associating with the player who fed it.
 fn live_allay_take(eid: i32) -> Option<Stack> {
     live_native_mob(eid, "allay")?;
-    let mut states = live_native_utility_states().lock().unwrap_or_else(|e| e.into_inner());
+    let mut states = live_native_utility_states();
     let NativeUtilityState::Allay(allay) = states.get_mut(&eid)? else {
         return None;
     };
@@ -3247,8 +3227,6 @@ pub(crate) fn villager_raid_interact_mob(
                 });
             let weakened_effect = weakness_id.is_some_and(|wid| {
                 mob_effects()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
                     .get(&mob_eid)
                     .is_some_and(|effs| effs.iter().any(|e| e.id == wid && e.left > 0))
             });
@@ -3281,8 +3259,6 @@ pub(crate) fn villager_raid_interact_mob(
             }
             if let Some(wid) = weakness_id {
                 if let Some(effs) = mob_effects()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
                     .get_mut(&mob_eid)
                 {
                     effs.retain(|e| e.id != wid);
@@ -3337,7 +3313,7 @@ fn note_interact_advancement(mob_kind: &str, item_name: &str, player_eid: i32) {
 
 fn live_allay_note(eid: i32, note: BlockPos, tick: u64) -> bool {
     if live_native_mob(eid, "allay").is_none() { return false; }
-    let mut states = live_native_utility_states().lock().unwrap_or_else(|e| e.into_inner());
+    let mut states = live_native_utility_states();
     let state = states.entry(eid)
         .or_insert_with(|| NativeUtilityState::Allay(AllayState::default()));
     if let NativeUtilityState::Allay(allay) = state {
@@ -3361,7 +3337,7 @@ fn live_allay_duplicate(eid: i32, dancing: bool, jukebox_active: bool, shard: bo
             }
         }
         let duplicate = {
-            let mut states = live_native_utility_states().lock().unwrap_or_else(|e| e.into_inner());
+            let mut states = live_native_utility_states();
             let state = states.entry(eid)
                 .or_insert_with(|| NativeUtilityState::Allay(AllayState::default()));
             let NativeUtilityState::Allay(allay) = state else { return None };
@@ -3378,7 +3354,7 @@ fn live_allay_duplicate(eid: i32, dancing: bool, jukebox_active: bool, shard: bo
         }
         {
             let mut states =
-                live_native_utility_states().lock().unwrap_or_else(|e| e.into_inner());
+                live_native_utility_states();
             states.insert(mob.eid, NativeUtilityState::Allay(AllayState::default()));
         }
         Some(mob)
@@ -3389,7 +3365,7 @@ fn live_allay_duplicate(eid: i32, dancing: bool, jukebox_active: bool, shard: bo
 /// its linked note block or the player who handed it the sample.
 fn live_allay_collect_and_deliver(mob: &Arc<Mob>, at: [f64; 3], tick: u64) {
     let (owner, note, carrying) = {
-        let mut states = live_native_utility_states().lock().unwrap_or_else(|e| e.into_inner());
+        let mut states = live_native_utility_states();
         let state = states.entry(mob.eid).or_insert_with(|| NativeUtilityState::Allay(AllayState::default()));
         let NativeUtilityState::Allay(allay) = state else { return };
         (allay.owner, allay.delivery_target(tick), allay.collected.is_some())
@@ -3408,7 +3384,7 @@ fn live_allay_collect_and_deliver(mob: &Arc<Mob>, at: [f64; 3], tick: u64) {
             if distance_sq <= 2.5_f64.powi(2) {
                 with_save_guard(|| {
                     let carried = {
-                        let mut states = live_native_utility_states().lock().unwrap_or_else(|e| e.into_inner());
+                        let mut states = live_native_utility_states();
                         match states.get_mut(&mob.eid) {
                             Some(NativeUtilityState::Allay(allay)) => allay.collected.take(),
                             _ => None,
@@ -3435,7 +3411,7 @@ fn live_allay_collect_and_deliver(mob: &Arc<Mob>, at: [f64; 3], tick: u64) {
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     let candidate = {
-        let states = live_native_utility_states().lock().unwrap_or_else(|e| e.into_inner());
+        let states = live_native_utility_states();
         let Some(NativeUtilityState::Allay(allay)) = states.get(&mob.eid) else { return };
         drops().lock().unwrap_or_else(|e| e.into_inner()).iter()
             .filter(|drop| {
@@ -3457,7 +3433,7 @@ fn live_allay_collect_and_deliver(mob: &Arc<Mob>, at: [f64; 3], tick: u64) {
         return;
     }
     let consumed = with_save_guard(|| {
-        let mut states = live_native_utility_states().lock().unwrap_or_else(|e| e.into_inner());
+        let mut states = live_native_utility_states();
         let Some(NativeUtilityState::Allay(allay)) = states.get_mut(&mob.eid) else { return None };
         let mut ground = drops().lock().unwrap_or_else(|e| e.into_inner());
         let index = ground.iter().position(|drop| drop.eid == eid)?;
@@ -3490,7 +3466,7 @@ fn live_utility_move_toward(mob: &Mob, from: [f64; 3], to: [f64; 3]) {
 fn live_fox_collect(mob: &Arc<Mob>, at: [f64; 3]) {
     if mob.dim != DimId::Overworld { return; }
     let collected = with_save_guard(|| {
-        let mut states = live_native_utility_states().lock().unwrap_or_else(|e| e.into_inner());
+        let mut states = live_native_utility_states();
         let Some(NativeUtilityState::Fox(fox)) = states.get_mut(&mob.eid) else { return None };
         if fox.sleeping || fox.held.is_some() { return None; }
         let mut ground = drops().lock().unwrap_or_else(|e| e.into_inner());
@@ -3549,7 +3525,7 @@ fn live_fox_collect(mob: &Arc<Mob>, at: [f64; 3]) {
 
 fn live_fox_trust(eid: i32, player: VillageUuid) -> bool {
     if live_native_mob(eid, "fox").is_none() { return false; }
-    let mut states = live_native_utility_states().lock().unwrap_or_else(|e| e.into_inner());
+    let mut states = live_native_utility_states();
     let state = states.entry(eid)
         .or_insert_with(|| NativeUtilityState::Fox(FoxState::default()));
     if let NativeUtilityState::Fox(fox) = state {
@@ -3560,7 +3536,7 @@ fn live_fox_trust(eid: i32, player: VillageUuid) -> bool {
 
 fn live_camel_toggle_sitting(eid: i32) -> bool {
     if live_native_mob(eid, "camel").is_none() { return false; }
-    let mut states = live_native_utility_states().lock().unwrap_or_else(|e| e.into_inner());
+    let mut states = live_native_utility_states();
     let state = states.entry(eid)
         .or_insert_with(|| NativeUtilityState::Camel(CamelState::default()));
     if let NativeUtilityState::Camel(camel) = state {
@@ -3571,7 +3547,7 @@ fn live_camel_toggle_sitting(eid: i32) -> bool {
 
 fn live_camel_dash(eid: i32, tick: u64, yaw: f32) -> Option<[f64; 3]> {
     let mob = live_native_mob(eid, "camel")?;
-    let mut states = live_native_utility_states().lock().unwrap_or_else(|e| e.into_inner());
+    let mut states = live_native_utility_states();
     let state = states.entry(eid)
         .or_insert_with(|| NativeUtilityState::Camel(CamelState::default()));
     let impulse = match state {
@@ -3612,8 +3588,6 @@ fn live_allay_jukebox_step(mob: &Arc<Mob>, at: [f64; 3], tick: u64) {
     }
     let shard = name_to_item("minecraft:amethyst_shard").is_some_and(|id| {
         live_native_utility_states()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .get(&mob.eid)
             .is_some_and(|state| {
                 matches!(
@@ -3699,9 +3673,6 @@ type PendingFoal = (DimId, [f64; 3], EquineOffspringStats, u64);
 /// Live equine state, one field per concern. Each field keeps its own
 /// `Mutex`, so lock granularity is unchanged from the standalone statics.
 struct EquineStores {
-    /// Per-equine jump-charge percentage while the rider holds the steering
-    /// jump bit, mirroring `AbstractHorse.playerJumpPendingScale` (0..100).
-    charges: OnceLock<Mutex<HashMap<i32, i32>>>,
     /// Foal attributes rolled from two in-love parents by
     /// `live_equine_breed_roll`, waiting for the foal's first utility tick to
     /// claim them. The spawn itself is produced by the generic
@@ -3713,14 +3684,10 @@ struct EquineStores {
 fn equine_stores() -> &'static EquineStores {
     static STORES: OnceLock<EquineStores> = OnceLock::new();
     STORES.get_or_init(|| EquineStores {
-        charges: OnceLock::new(),
         foals: OnceLock::new(),
     })
 }
 
-fn equine_jump_charges() -> &'static Mutex<HashMap<i32, i32>> {
-    equine_stores().charges.get_or_init(Mutex::default)
-}
 
 fn live_equine_pending_foals() -> &'static Mutex<Vec<PendingFoal>> {
     equine_stores().foals.get_or_init(Mutex::default)
@@ -3746,9 +3713,7 @@ fn live_equine_utility_step(mob: &Arc<Mob>, kind: EquineKind, at: [f64; 3], tick
     });
     let rider_uuid = rider_info.as_ref().map(|(uuid, _)| *uuid);
     let (buck, jump_strength) = {
-        let mut states = live_native_utility_states()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut states = live_native_utility_states();
         let state = states.entry(mob.eid).or_insert_with(|| {
             let roll = || f64::from(world_rng::next_below(10_000)) / 10_000.0;
             NativeUtilityState::Equine(EquineState::spawned(
@@ -3808,9 +3773,7 @@ fn live_equine_utility_step(mob: &Arc<Mob>, kind: EquineKind, at: [f64; 3], tick
             .steering
             .get(&mob.eid)
             .is_some_and(|input| input.jump);
-        let mut charges = equine_jump_charges()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut charges = equine_jump_charges();
         if jump_held {
             let charge = charges.entry(mob.eid).or_insert(0);
             *charge = (*charge + 5).min(100);
@@ -3882,9 +3845,7 @@ fn live_equine_breed_roll(mob: &Arc<Mob>, at: [f64; 3], tick: u64) {
             return;
         };
         let stats = {
-            let states = live_native_utility_states()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let states = live_native_utility_states();
             match (states.get(&mob.eid), states.get(&mate_eid)) {
                 // `Animal.isReadyToBreed`: only exact-zero adults pair up.
                 (
@@ -3916,9 +3877,7 @@ fn live_equine_breed_roll(mob: &Arc<Mob>, at: [f64; 3], tick: u64) {
             }
         }
         // `Animal.setAge(6000)` on both parents once the foal roll lands.
-        let mut states = live_native_utility_states()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut states = live_native_utility_states();
         for eid in [mob.eid, mate_eid] {
             if let Some(NativeUtilityState::Equine(equine)) = states.get_mut(&eid) {
                 equine.age_ticks = EQUINE_BREEDING_COOLDOWN_TICKS;
@@ -3929,9 +3888,7 @@ fn live_equine_breed_roll(mob: &Arc<Mob>, at: [f64; 3], tick: u64) {
         // with the state table released, and re-verify before applying: the
         // claim and the age write never nest the two stores.
         let already_bred = {
-            let states = live_native_utility_states()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let states = live_native_utility_states();
             match states.get(&mob.eid) {
                 Some(NativeUtilityState::Equine(equine)) => equine.bred_foal,
                 _ => return,
@@ -3959,9 +3916,7 @@ fn live_equine_breed_roll(mob: &Arc<Mob>, at: [f64; 3], tick: u64) {
         let Some((_, _, stats, _)) = claim else {
             return;
         };
-        let mut states = live_native_utility_states()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut states = live_native_utility_states();
         let Some(NativeUtilityState::Equine(equine)) = states.get_mut(&mob.eid) else {
             return;
         };
@@ -3992,9 +3947,7 @@ fn live_parrot_utility_step(mob: &Arc<Mob>, at: [f64; 3], tick: u64) {
                 Some(MobBehaviorState::Parrot(pet)) => Some((pet.owner, pet.sitting)),
                 _ => None,
             });
-        let mut states = live_native_utility_states()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut states = live_native_utility_states();
         let state = states.entry(mob.eid).or_insert_with(|| {
             NativeUtilityState::Parrot(ParrotState::new((mob.eid as u64 % 5) as u8))
         });
@@ -4048,9 +4001,7 @@ fn live_parrot_utility_step(mob: &Arc<Mob>, at: [f64; 3], tick: u64) {
             spin_attack: false,
         };
         let dropped = {
-            let mut states = live_native_utility_states()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut states = live_native_utility_states();
             match states.get_mut(&mob.eid) {
                 Some(NativeUtilityState::Parrot(parrot)) => {
                     parrot.shoulder_dismount(&hazards, perched_ticks)
@@ -4076,9 +4027,7 @@ fn live_parrot_utility_step(mob: &Arc<Mob>, at: [f64; 3], tick: u64) {
         }
     } else {
         let shoulder_slot_free = {
-            let states = live_native_utility_states()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let states = live_native_utility_states();
             !states.iter().any(|(&eid, state)| {
                 eid != mob.eid
                     && matches!(
@@ -4105,9 +4054,7 @@ fn live_parrot_utility_step(mob: &Arc<Mob>, at: [f64; 3], tick: u64) {
             player_in_powder_snow: in_powder_snow,
             shoulder_slot_free,
         };
-        let mut states = live_native_utility_states()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut states = live_native_utility_states();
         if let Some(NativeUtilityState::Parrot(parrot)) = states.get_mut(&mob.eid) {
             parrot.try_perch_on_shoulder(&ctx);
         }
@@ -4145,8 +4092,7 @@ fn live_construct_golem(dim: DimId, pumpkin: BlockPos) -> Option<Arc<Mob>> {
             ConstructedGolem::Iron => NativeUtilityState::Iron(IronGolemState { player_created: true }),
             ConstructedGolem::Snow => NativeUtilityState::Snow(SnowGolemState::default()),
         };
-        live_native_utility_states()
-            .lock().unwrap_or_else(|e| e.into_inner()).insert(mob.eid, state);
+        live_native_utility_states().insert(mob.eid, state);
         Some(mob)
     })
 }
@@ -4279,10 +4225,6 @@ fn live_villager_sensor_snapshot() -> (HashMap<i32, VillagerEntitySight>, Vec<Vi
     (villagers, hostiles)
 }
 
-fn villager_panic_states() -> &'static Mutex<HashMap<i32, bool>> {
-    static STATES: OnceLock<Mutex<HashMap<i32, bool>>> = OnceLock::new();
-    STATES.get_or_init(|| Mutex::new(HashMap::new()))
-}
 
 fn villager_golem_vote_box_contains(origin: BlockPos, pos: BlockPos) -> bool {
     (pos.0 - origin.0).abs() <= VILLAGER_GOLEM_VOTE_BOX
@@ -4596,7 +4538,7 @@ fn live_village_golem_tick(_tick: u64) {
                 }
             }
         }
-        let panic_states = villager_panic_states().lock().unwrap_or_else(|e| e.into_inner());
+        let panic_states = villager_panic_states();
         for (&eid, &(dim, pos)) in &positions {
             if panic_states.get(&eid).copied().unwrap_or(false) {
                 spawn_votes.insert(eid, (dim, pos, true));
@@ -4645,7 +4587,7 @@ fn live_village_golem_tick(_tick: u64) {
                     (x as f64 + 0.5, y as f64, z as f64 + 0.5, 0.0, 0.0), spec.max_health, None);
                 current.push(mob.clone());
                 drop(current);
-                live_native_utility_states().lock().unwrap_or_else(|e| e.into_inner())
+                live_native_utility_states()
                     .insert(mob.eid, NativeUtilityState::Iron(IronGolemState { player_created: false }));
             });
             stamp_golem_detected(
@@ -4692,7 +4634,7 @@ fn live_utility_mob_tick(tick: u64) {
             .iter().map(|mob| mob.eid).collect::<HashSet<i32>>()
     });
     if let Some(alive) = alive {
-        live_native_utility_states().lock().unwrap_or_else(|e| e.into_inner())
+        live_native_utility_states()
             .retain(|eid, _| alive.contains(eid));
     }
     if relevant.is_empty() { return; }
@@ -4711,7 +4653,7 @@ fn live_utility_mob_tick(tick: u64) {
                     || waterlogged_source(block)
             });
             let (dmg, heal_to) = {
-                let mut states = live_native_utility_states().lock().unwrap_or_else(|e| e.into_inner());
+                let mut states = live_native_utility_states();
                 let cur_hp = *mob.hp.lock().unwrap_or_else(|e| e.into_inner());
                 let mut tmp_hp = cur_hp;
                 let state = states.entry(mob.eid).or_insert_with(|| NativeUtilityState::Axolotl(AxolotlState::new(cur_hp)));
@@ -4754,7 +4696,7 @@ fn live_utility_mob_tick(tick: u64) {
                 && reg.is_solid(block_at_dim(mob.dim, bx, by - 1, bz))
                 && world_griefing_enabled();
             let (place, dmg) = if tick.is_multiple_of(20) {
-                let mut states = live_native_utility_states().lock().unwrap_or_else(|e| e.into_inner());
+                let mut states = live_native_utility_states();
                 let state = states.entry(mob.eid).or_insert_with(|| NativeUtilityState::Snow(SnowGolemState::default()));
                 if let NativeUtilityState::Snow(_) = state {
                     let cur_hp = *mob.hp.lock().unwrap_or_else(|e| e.into_inner());
@@ -4790,9 +4732,7 @@ fn live_utility_mob_tick(tick: u64) {
             // stretch, then stands again. Sitting camels do not drift.
             let phase = tick.wrapping_add(mob.eid as u64 * 97) % 2400;
             let sitting = {
-                let states = live_native_utility_states()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                let states = live_native_utility_states();
                 matches!(
                     states.get(&mob.eid),
                     Some(NativeUtilityState::Camel(camel)) if camel.sitting
@@ -4865,9 +4805,7 @@ fn live_utility_mob_tick(tick: u64) {
             // `performEatingAnimation` (`cft.gH`) only emits mouth particles
             // and the eat sound — nothing a tracker needs — and is skipped.
             let hand_is_food = {
-                let equipment = mob_equipment()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                let equipment = mob_equipment();
                 equipment.get(&mob.eid).is_some_and(|eq| {
                     let (item, count, _) = eq.get(EquipmentSlot::MainHand);
                     *count > 0 && item_in_tag(*item, "panda_food")
@@ -4877,9 +4815,7 @@ fn live_utility_mob_tick(tick: u64) {
             // `nextInt(80) == 1` whenever the main hand holds anything —
             // food or not — and `!sitting` with a held item clears the flag.
             let hand_nonempty = {
-                let equipment = mob_equipment()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                let equipment = mob_equipment();
                 equipment
                     .get(&mob.eid)
                     .is_some_and(|eq| eq.get(EquipmentSlot::MainHand).1 > 0)
@@ -4888,7 +4824,7 @@ fn live_utility_mob_tick(tick: u64) {
             let mut flags_out = None;
             let mut clear_hand = false;
             {
-                let mut states = live_native_utility_states().lock().unwrap_or_else(|e| e.into_inner());
+                let mut states = live_native_utility_states();
                 if let Some(NativeUtilityState::Panda(panda)) = states.get_mut(&mob.eid) {
                     if !panda.eating() && panda.sitting() && hand_nonempty
                         && world_rng::next_below(80) == 1
@@ -4939,7 +4875,7 @@ fn live_utility_mob_tick(tick: u64) {
                     .then_some(client.uuid)
             }).collect::<Vec<_>>();
             let in_water = reg.has_water(block_at_dim(mob.dim, bx, by, bz));
-            let mut states = live_native_utility_states().lock().unwrap_or_else(|e| e.into_inner());
+            let mut states = live_native_utility_states();
             let state = states.entry(mob.eid)
                 .or_insert_with(|| NativeUtilityState::Fox(FoxState::default()));
             if let NativeUtilityState::Fox(fox) = state {
@@ -6445,7 +6381,7 @@ fn live_villager_tick(tick: u64) {
     let hero_effect = live_effect_id("hero_of_the_village");
     let (sensor_positions, sensor_hostiles) = live_villager_sensor_snapshot();
     let sensor_reg = crate::block_registry::breg();
-    let mut panic_states = villager_panic_states().lock().unwrap_or_else(|e| e.into_inner());
+    let mut panic_states = villager_panic_states();
     panic_states.retain(|eid, _| live_eids.contains(eid));
     let mut family = village_lock(live_villager_family_states());
     family.retain(|eid, _| live_eids.contains(eid));
@@ -6535,6 +6471,7 @@ fn live_villager_tick(tick: u64) {
 
     // World writes enter SAVE_LOCK. The snapshot takes that lock before
     // visiting the villager registry.
+    drop(panic_states);
     drop(family);
     drop(villagers);
     for eid in regen_villagers {
@@ -7069,7 +7006,7 @@ fn live_zombie_villager_cure_tick() {
             // (`MobEffects.CONFUSION`, 200 ticks, amp 0) and broadcast level
             // event 1027 (`ZOMBIE_VILLAGER_CURED`).
             if let Some(effect_id) = nausea_id {
-                let mut effects = lk(mob_effects());
+                let mut effects = mob_effects();
                 let entry = effects.entry(mob.eid).or_default();
                 entry.retain(|eff| eff.id != effect_id);
                 entry.push(Eff {
@@ -12089,7 +12026,7 @@ mod villager_raid_tests {
                 mob_list: std::mem::take(&mut *mobs().lock().unwrap_or_else(|e| e.into_inner())),
                 raids: std::mem::take(&mut *saved_raids().lock().unwrap_or_else(|e| e.into_inner())),
                 villagers: std::mem::take(&mut *live_villagers().lock().unwrap_or_else(|e| e.into_inner())),
-                panic_states: std::mem::take(&mut *villager_panic_states().lock().unwrap_or_else(|e| e.into_inner())),
+                panic_states: std::mem::take(&mut *villager_panic_states()),
                 pois: std::mem::take(&mut *live_pois().lock().unwrap_or_else(|e| e.into_inner())),
                 omen_origins: std::mem::take(&mut *live_raid_omen_origins().lock().unwrap_or_else(|e| e.into_inner())),
                 pending_deaths: std::mem::take(&mut *live_raid_pending_deaths().lock().unwrap_or_else(|e| e.into_inner())),
@@ -12117,7 +12054,7 @@ mod villager_raid_tests {
             *mobs().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.mob_list);
             *saved_raids().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.raids);
             *live_villagers().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.villagers);
-            *villager_panic_states().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.panic_states);
+            *villager_panic_states() = std::mem::take(&mut self.panic_states);
             *live_pois().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.pois);
             *live_raid_omen_origins().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.omen_origins);
             *live_raid_pending_deaths().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.pending_deaths);
@@ -14894,8 +14831,6 @@ mod parity_live_wire_utility_tests {
 
     fn utility_state(eid: i32) -> Option<NativeUtilityState> {
         live_native_utility_states()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .get(&eid)
             .cloned()
     }
@@ -14918,9 +14853,7 @@ mod parity_live_wire_utility_tests {
         );
         live_utility_mob_tick(1);
         {
-            let mut states = live_native_utility_states()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut states = live_native_utility_states();
             let Some(NativeUtilityState::Equine(equine)) = states.get_mut(&horse.eid) else {
                 panic!("equine state must materialize through live_utility_mob_tick");
             };
@@ -14953,8 +14886,6 @@ mod parity_live_wire_utility_tests {
         live_utility_mob_tick(2);
         assert_eq!(
             equine_jump_charges()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .get(&horse.eid)
                 .copied(),
             Some(5),
@@ -14979,8 +14910,6 @@ mod parity_live_wire_utility_tests {
         );
         assert_eq!(
             equine_jump_charges()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .get(&horse.eid)
                 .copied(),
             None,
@@ -15042,8 +14971,6 @@ mod parity_live_wire_utility_tests {
         let allay = push_mob("allay", (32_030.5, 81.0, 32_000.5, 0.0, 0.0), 20.0);
         let shard = name_to_item("minecraft:amethyst_shard").expect("amethyst shard id");
         live_native_utility_states()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(
                 allay.eid,
                 NativeUtilityState::Allay(AllayState {
@@ -15263,8 +15190,6 @@ mod villager_raid_interact_dispatch_tests {
         );
         // An unregistered item name never reaches the allay.
         live_native_utility_states()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&allay.eid);
         assert_eq!(
             villager_raid_interact_mob(DimId::End, allay.eid, "allay", "not_a_real_item", 55_001),
@@ -15851,7 +15776,7 @@ mod villager_raid_interact_dispatch_tests {
         assert_eq!(cured_age, -12_000, "baby age_ticks must be preserved on cure");
 
         if let Some(nausea_id) = live_effect_id("nausea") {
-            let effects = lk(mob_effects());
+            let effects = mob_effects();
             let nausea = effects
                 .get(&cured.eid)
                 .and_then(|list| list.iter().find(|eff| eff.id == nausea_id));
@@ -15865,7 +15790,7 @@ mod villager_raid_interact_dispatch_tests {
         discard_natural_hostiles(&to_remove);
         village_lock(live_villagers()).remove(&cured.eid);
         village_lock(live_villager_family_states()).remove(&cured.eid);
-        lk(mob_effects()).remove(&cured.eid);
+        mob_effects().remove(&cured.eid);
     }
 
 }

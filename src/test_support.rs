@@ -555,11 +555,10 @@ pub(crate) struct WorldOwnedEntityState {
     mobs: Vec<std::sync::Arc<crate::Mob>>,
     drop_dims: std::collections::HashMap<i32, crate::DimId>,
     entity_dims: std::collections::HashMap<i32, crate::DimId>,
-    sheared: crate::EntityIntSet,
+    entity_sides: crate::EntitySideStore,
     tags: std::collections::HashMap<String, std::collections::HashSet<String>>,
     attributes: std::collections::HashMap<String, std::collections::HashMap<String, f64>>,
     mob_states: crate::EntityIntMap<crate::LiveMobState>,
-    sitting_cats: crate::EntityIntSet,
     villagers: std::collections::HashMap<i32, crate::Villager>,
     saved_raids: Vec<(crate::DimId, crate::Raid)>,
     live_raid_mobs: std::collections::HashMap<i32, (crate::DimId, crate::BlockPos, crate::RaidRaiderId)>,
@@ -584,13 +583,11 @@ impl WorldOwnedEntityState {
         let drop_dims = std::mem::take(&mut *crate::drop_dims().lock().unwrap_or_else(|e| e.into_inner()));
         let entity_dims =
             std::mem::take(&mut *crate::entity_dims().write().unwrap_or_else(|e| e.into_inner()));
-        let sheared = std::mem::take(&mut *crate::sheared().lock().unwrap_or_else(|e| e.into_inner()));
+        let entity_sides = std::mem::take(&mut *crate::entity_sides());
         let tags = std::mem::take(&mut *crate::tags().lock().unwrap_or_else(|e| e.into_inner()));
         let attributes = std::mem::take(&mut *crate::attrs().lock().unwrap_or_else(|e| e.into_inner()));
         let mob_states =
             std::mem::take(&mut *crate::live_mob_states().lock().unwrap_or_else(|e| e.into_inner()));
-        let sitting_cats =
-            std::mem::take(&mut *crate::sitting_cats().lock().unwrap_or_else(|e| e.into_inner()));
         let villagers =
             std::mem::take(&mut *crate::live_villagers().lock().unwrap_or_else(|e| e.into_inner()));
         let saved_raids =
@@ -620,11 +617,10 @@ impl WorldOwnedEntityState {
             mobs,
             drop_dims,
             entity_dims,
-            sheared,
+            entity_sides,
             tags,
             attributes,
             mob_states,
-            sitting_cats,
             villagers,
             saved_raids,
             live_raid_mobs,
@@ -648,11 +644,10 @@ impl WorldOwnedEntityState {
         *crate::mobs().lock().unwrap_or_else(|e| e.into_inner()) = self.mobs;
         *crate::drop_dims().lock().unwrap_or_else(|e| e.into_inner()) = self.drop_dims;
         *crate::entity_dims().write().unwrap_or_else(|e| e.into_inner()) = self.entity_dims;
-        *crate::sheared().lock().unwrap_or_else(|e| e.into_inner()) = self.sheared;
+        *crate::entity_sides() = self.entity_sides;
         *crate::tags().lock().unwrap_or_else(|e| e.into_inner()) = self.tags;
         *crate::attrs().lock().unwrap_or_else(|e| e.into_inner()) = self.attributes;
         *crate::live_mob_states().lock().unwrap_or_else(|e| e.into_inner()) = self.mob_states;
-        *crate::sitting_cats().lock().unwrap_or_else(|e| e.into_inner()) = self.sitting_cats;
         *crate::live_villagers().lock().unwrap_or_else(|e| e.into_inner()) = self.villagers;
         *crate::saved_raids().lock().unwrap_or_else(|e| e.into_inner()) = self.saved_raids;
         *crate::live_raid_mobs().lock().unwrap_or_else(|e| e.into_inner()) = self.live_raid_mobs;

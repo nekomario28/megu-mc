@@ -2360,8 +2360,6 @@ fn run_effect_command_parity(args: &[&str], me: Option<&Arc<Client>>) -> String 
                     .map(|m| m.eid)
                     .collect();
                 mob_effects()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
                     .retain(|eid, _| live.contains(eid));
             }
             let mut touched = 0usize;
@@ -2446,9 +2444,7 @@ fn run_effect_command_parity(args: &[&str], me: Option<&Arc<Client>>) -> String 
                     }
                     _ => {
                         {
-                            let mut store = mob_effects()
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
+                            let mut store = mob_effects();
                             let list = store.entry(*eid).or_default();
                             if let Some(existing) =
                                 list.iter().find(|e| e.id == effect && e.left > 0)
@@ -2574,9 +2570,7 @@ fn run_effect_command_parity(args: &[&str], me: Option<&Arc<Client>>) -> String 
                     continue;
                 }
                 let gone: Vec<i32> = {
-                    let mut store = mob_effects()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
+                    let mut store = mob_effects();
                     let list = store.entry(*eid).or_default();
                     let removed: Vec<i32> = list
                         .iter()
@@ -2699,8 +2693,6 @@ fn summon_apply_mob_nbt(mob: &Arc<Mob>, tag: &ExecTag) {
                 {
                     let text = component_literal_text(&raw);
                     mob_custom_names()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
                         .insert(mob.eid, text.clone());
                     broadcast_mob_custom_name(mob.eid, &text);
                 }
@@ -2719,8 +2711,6 @@ fn summon_apply_mob_nbt(mob: &Arc<Mob>, tag: &ExecTag) {
             "Color" if etype_is(mob.etype, "sheep") => {
                 if let Some(color) = data_nbt_f64(value) {
                     w1_wool_colors()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
                         .insert(mob.eid, (color as i32 & 0x0f) as u8);
                 }
             }
@@ -2899,9 +2889,7 @@ fn summon_apply_mob_nbt(mob: &Arc<Mob>, tag: &ExecTag) {
             .and_then(data_nbt_f64)
             .is_some_and(|v| v != 0.0);
         if tamed {
-            let mut states = live_native_utility_states()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut states = live_native_utility_states();
             let state = states.entry(mob.eid).or_insert_with(|| {
                 let roll = || f64::from(world_rng::next_below(10_000)) / 10_000.0;
                 NativeUtilityState::Equine(EquineState::spawned(
@@ -3139,8 +3127,6 @@ fn summon_apply_mob_effects(eid: i32, value: &ExecTag) {
     }
     if !parsed.is_empty() {
         mob_effects()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .entry(eid)
             .or_default()
             .extend(parsed);
@@ -12450,9 +12436,7 @@ fn run_loot_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> St
                                 .unwrap_or("");
                             let clamped = make_clamped_stack(st.0, u32::from(st.1), st.2.clone());
                             let (before, after) = {
-                                let mut equipment = mob_equipment()
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner());
+                                let mut equipment = mob_equipment();
                                 let entry = equipment.entry(mob.eid).or_insert_with(|| {
                                     default_mob_equipment(
                                         spec_name,
@@ -13326,9 +13310,7 @@ fn enter_spectator_lifecycle(client: &Client) {
 /// (an `on_shoulder == false` parrot is no longer glued to its owner).
 fn drop_shoulder_entities(client: &Client) {
     let owner = client.uuid;
-    let mut states = live_native_utility_states()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut states = live_native_utility_states();
     for state in states.values_mut() {
         if let NativeUtilityState::Parrot(parrot) = state {
             if parrot.on_shoulder && parrot.owner == Some(owner) {
@@ -15427,8 +15409,6 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                                         _ => None,
                                     }?;
                                     return mob_equipment()
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
                                         .get(&mob_eid)
                                         .map(|eq| eq.get(eq_slot).clone());
                                 }
@@ -15483,9 +15463,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                                     (item, cnt, comps.clone())
                                 };
                                 let (before, after) = {
-                                    let mut equipment = mob_equipment()
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner());
+                                    let mut equipment = mob_equipment();
                                     let entry = equipment.entry(mob.eid).or_insert_with(|| {
                                         default_mob_equipment(
                                             spec_name,
@@ -15720,9 +15698,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                                     }
                                     let Some(eq_slot) = mob_eq_slot else { continue };
                                     let (before, after) = {
-                                        let mut equipment = mob_equipment()
-                                            .lock()
-                                            .unwrap_or_else(|e| e.into_inner());
+                                        let mut equipment = mob_equipment();
                                         let entry = equipment.entry(mob.eid).or_insert_with(|| {
                                             default_mob_equipment(
                                                 spec_name,
@@ -15871,8 +15847,6 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                                         _ => None,
                                     }?;
                                     return mob_equipment()
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
                                         .get(&mob_eid)
                                         .map(|eq| eq.get(eq_slot).clone());
                                 }
@@ -19599,8 +19573,6 @@ mod issue225_parity_tests {
         );
         assert_eq!(
             mob_custom_names()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .get(&cow.eid)
                 .cloned(),
             Some("Bessie".to_owned())
@@ -19654,8 +19626,6 @@ mod issue225_parity_tests {
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&format!("e:{eid}"));
             mob_custom_names()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .remove(eid);
         }
     }
@@ -19785,9 +19755,7 @@ mod issue225_parity_tests {
             "Applied effect to 1 target(s)"
         );
         {
-            let store = mob_effects()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let store = mob_effects();
             let list = store.get(&mob.eid).expect("mob effect entry");
             let eff = list.iter().find(|e| e.id == 1).expect("slowness");
             assert_eq!(eff.amp, 2);
@@ -19807,8 +19775,6 @@ mod issue225_parity_tests {
             "Cleared effects from 1 target(s)"
         );
         assert!(mob_effects()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .get(&mob.eid)
             .map(|l| l.is_empty())
             .unwrap_or(true));
@@ -19823,8 +19789,6 @@ mod issue225_parity_tests {
             .unwrap_or_else(|e| e.into_inner())
             .retain(|m| m.eid != mob.eid);
         mob_effects()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&mob.eid);
         c225_remove_client(&client);
     }
@@ -19919,7 +19883,7 @@ mod issue225_parity_tests {
                 .unwrap_or_else(|e| e.into_inner())
                 .retain(|m| m.eid != mob.eid);
             clear_entity_dim(mob.eid);
-            lk(mob_last_hurt_amount()).remove(&mob.eid);
+            mob_last_hurt_amount().remove(&mob.eid);
         }
         c225_remove_client(&client);
     }
@@ -22135,9 +22099,7 @@ mod gcmd2a_tests {
         let owner = client.uuid;
         let parrot_eid = 918_273;
         {
-            let mut states = live_native_utility_states()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut states = live_native_utility_states();
             let mut parrot = ParrotState::new(0);
             parrot.tamed = true;
             parrot.owner = Some(owner);
@@ -22148,9 +22110,7 @@ mod gcmd2a_tests {
         apply_player_gamemode(&client, GAMEMODE_SPECTATOR);
 
         {
-            let states = live_native_utility_states()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let states = live_native_utility_states();
             let Some(NativeUtilityState::Parrot(parrot)) = states.get(&parrot_eid) else {
                 panic!("the parrot state vanished");
             };
@@ -22160,8 +22120,6 @@ mod gcmd2a_tests {
             );
         }
         live_native_utility_states()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&parrot_eid);
     }
 

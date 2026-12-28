@@ -38,9 +38,8 @@ fn live_chunk_tickets() -> &'static LockedMap<DimChunkKey, u64> {
 struct ParkedMob {
     mob: Arc<Mob>,
     live_state: Option<LiveMobState>,
-    sitting_cat: bool,
+    sides: Option<Box<ParkedMobSides>>,
     villager: Option<Villager>,
-    sheared: bool,
     tags: Option<HashSet<String>>,
     attrs: Option<HashMap<String, f64>>,
     selector_attrs: Option<HashMap<String, f64>>,
@@ -343,15 +342,8 @@ fn drain_chunk_entities(dim: DimId, cx: i32, cz: i32) -> (usize, Vec<ParkedMob>,
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&eid);
-        let sitting_cat = sitting_cats()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&eid);
+        let sides = entity_sides().park_mob(eid);
         let villager = live_villagers()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&eid);
-        let sheared = sheared()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&eid);
@@ -369,9 +361,8 @@ fn drain_chunk_entities(dim: DimId, cx: i32, cz: i32) -> (usize, Vec<ParkedMob>,
         parked.push(ParkedMob {
             mob,
             live_state,
-            sitting_cat,
+            sides,
             villager,
-            sheared,
             tags,
             attrs: attrs_map,
             selector_attrs,
@@ -600,23 +591,14 @@ fn rehydrate_evicted_chunk(dim: DimId, cx: i32, cz: i32) -> bool {
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(eid, state);
             }
-            if parked.sitting_cat {
-                sitting_cats()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(eid);
+            if let Some(sides) = parked.sides {
+                entity_sides().unpark_mob(eid, sides);
             }
             if let Some(villager) = parked.villager {
                 live_villagers()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(eid, villager);
-            }
-            if parked.sheared {
-                sheared()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(eid);
             }
             if let Some(tag_set) = parked.tags {
                 tags()

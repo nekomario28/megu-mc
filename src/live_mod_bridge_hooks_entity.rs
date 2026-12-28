@@ -494,8 +494,6 @@ fn mod_entity_already_marked(target: i32, outcome: &ModEntityInteractOutcome) ->
     };
     *mark_sheared
         && sheared()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .contains(&target)
 }
 
@@ -541,8 +539,6 @@ fn mod_entity_apply_rule(
             }
             if *mark_sheared {
                 sheared()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
                     .insert(mob.eid);
             }
             if *damage_tool {

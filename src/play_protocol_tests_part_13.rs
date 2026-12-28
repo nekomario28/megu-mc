@@ -1455,20 +1455,12 @@ let (mut owner, _os) = effect_tests::client_pair();
             .unwrap_or_else(|e| e.into_inner())
             .remove(&eid);
         mob_effects()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&eid);
         mob_last_hurt_amount()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&eid);
         mob_equipment()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&eid);
         wolf_body_armor()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&eid);
     }
 
@@ -1562,8 +1554,6 @@ let (mut owner, _os) = effect_tests::client_pair();
             "the cookie is eaten before the poison"
         );
         let poisoned = mob_effects()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .get(&parrot.eid)
             .is_some_and(|rows| {
                 rows.iter()
@@ -1620,8 +1610,6 @@ let (mut owner, _os) = effect_tests::client_pair();
         );
         assert!(
             wolf_body_armor()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .contains_key(&wolf.eid),
             "the body slot holds the wolf armor"
         );
@@ -1634,8 +1622,6 @@ let (mut owner, _os) = effect_tests::client_pair();
             "the body armor eats the melee hit"
         );
         let worn = wolf_body_armor()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .get(&wolf.eid)
             .cloned()
             .expect("still worn");
@@ -1648,8 +1634,6 @@ let (mut owner, _os) = effect_tests::client_pair();
         assert_eq!(
             comp_varint(
                 &wolf_body_armor()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
                     .get(&wolf.eid)
                     .cloned()
                     .expect("still worn")
@@ -1665,11 +1649,9 @@ let (mut owner, _os) = effect_tests::client_pair();
         // clears the body slot.
         *wolf.last_hurt_tick.lock().unwrap_or_else(|e| e.into_inner()) = None;
         mob_last_hurt_amount()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .remove(&wolf.eid);
         {
-            let mut worn = wolf_body_armor().lock().unwrap_or_else(|e| e.into_inner());
+            let mut worn = wolf_body_armor();
             if let Some(stack) = worn.get_mut(&wolf.eid) {
                 comp_set_varint(
                     &mut stack.2,
@@ -1681,8 +1663,6 @@ let (mut owner, _os) = effect_tests::client_pair();
         play_c2s_use_entity_attack(&owner, wolf.eid, 0);
         assert!(
             !wolf_body_armor()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .contains_key(&wolf.eid),
             "the hit that breaks the armor empties the body slot"
         );

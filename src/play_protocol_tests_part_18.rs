@@ -1097,8 +1097,6 @@ mod vp2_item_use_entity_component_tests {
         );
         assert_eq!(
             mob_custom_names()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .get(&spawned.eid)
                 .map(String::as_str),
             Some("Bessie"),
@@ -1106,8 +1104,6 @@ mod vp2_item_use_entity_component_tests {
         );
         assert_eq!(
             live_mob_ages()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .get(&spawned.eid)
                 .copied(),
             Some(-24_000),
@@ -1149,8 +1145,6 @@ mod vp2_item_use_entity_component_tests {
         )
         .expect("mob cap allows one axolotl");
         live_mob_ages()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .insert(mob.eid, -12_000);
         set_mob_variant(&mob, |rolls| rolls.axolotl_variant = Some(2));
 
@@ -1231,8 +1225,6 @@ mod vp2_item_use_entity_component_tests {
         );
         assert_eq!(
             live_mob_ages()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
                 .get(&released.eid)
                 .copied(),
             Some(-12_000),
@@ -1246,7 +1238,7 @@ mod vp2_item_use_entity_component_tests {
         set_block(CELL.0, CELL.1, CELL.2, previous);
         set_block(CELL.0, CELL.1 - 1, CELL.2, floor_below);
         me.inv.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        clear_mob_persistence_state(released.eid);
+        { let mut s = entity_sides(); s.persistence_flags.remove(&(released.eid)); s.picked_up_items.remove(&(released.eid)); }
         remove_live_mob(released.eid);
     }
 }
