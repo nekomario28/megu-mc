@@ -85,16 +85,16 @@ fn be_tick_positions() -> &'static Mutex<HashMap<DimId, BeTickPositions>> {
 }
 /// The tick loop's machine arms, as a discriminant for the position
 /// fingerprint. `0` marks the families that fall through to `_`.
-fn be_tick_kind(entity: &VanillaBlockEntity) -> u8 {
+fn be_tick_kind(entity: &BlockEntity) -> u8 {
     match entity {
-        VanillaBlockEntity::Campfire(_) => 1,
-        VanillaBlockEntity::BrewingStand(_) => 2,
-        VanillaBlockEntity::MobSpawner(_) => 3,
-        VanillaBlockEntity::Jukebox(_) => 4,
-        VanillaBlockEntity::Crafter(_) => 5,
-        VanillaBlockEntity::Beacon(_) => 6,
-        VanillaBlockEntity::Conduit(_) => 7,
-        VanillaBlockEntity::Beehive(_) => 8,
+        BlockEntity::Campfire(_) => 1,
+        BlockEntity::BrewingStand(_) => 2,
+        BlockEntity::MobSpawner(_) => 3,
+        BlockEntity::Jukebox(_) => 4,
+        BlockEntity::Crafter(_) => 5,
+        BlockEntity::Beacon(_) => 6,
+        BlockEntity::Conduit(_) => 7,
+        BlockEntity::Beehive(_) => 8,
         _ => 0,
     }
 }
@@ -120,7 +120,7 @@ fn be_fp_mix(a: u64, b: u64) -> (u64, u64) {
 /// steady world pays one hash pass and no `Vec` copy or sort. The same pass
 /// detects any armed spawner whose delay has expired.
 fn be_dim_tick_state(
-    store: &HashMap<DimBlockPos, VanillaBlockEntity>,
+    store: &BlockEntityStore,
     dim: DimId,
     players: &[[f64; 3]],
 ) -> (u128, bool) {
@@ -128,7 +128,7 @@ fn be_dim_tick_state(
     let mut hi = 0u64;
     let mut n = 0u64;
     let mut needs_mobs = false;
-    for (&(d, x, y, z), entity) in store {
+    for (&(d, x, y, z), entity) in store.iter() {
         if d != dim {
             continue;
         }
@@ -138,17 +138,17 @@ fn be_dim_tick_state(
         }
         if !needs_mobs {
             needs_mobs = match entity {
-                VanillaBlockEntity::MobSpawner(spawner) => {
+                BlockEntity::MobSpawner(spawner) => {
                     !players.is_empty()
                         && spawner.delay == 0
                         && spawner_has_player(spawner, (x, y, z), players)
                 }
                 // A hunting conduit's target scan reads the same snapshot;
                 // it does not depend on players being nearby.
-                VanillaBlockEntity::Conduit(conduit) => conduit.hunting,
+                BlockEntity::Conduit(conduit) => conduit.hunting,
                 // A hive with room admits an incoming bee from the same
                 // snapshot (`BeeEnterHiveGoal`).
-                VanillaBlockEntity::Beehive(hive) => hive.occupants.len() < BEEHIVE_MAX_OCCUPANTS,
+                BlockEntity::Beehive(hive) => hive.occupants.len() < BEEHIVE_MAX_OCCUPANTS,
                 _ => false,
             };
         }
@@ -3315,9 +3315,8 @@ pub(crate) enum WorldBlockEntityInteraction {
     VaultUnlocked(Vec<crate::chest_loot::LootItem>),
 }
 
-fn lock_world_block_entities(
-) -> std::sync::MutexGuard<'static, HashMap<DimBlockPos, VanillaBlockEntity>> {
-    world_block_entity_registry()
+fn lock_world_block_entities() -> std::sync::MutexGuard<'static, BlockEntityStore> {
+    unified_block_entities()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
 }
@@ -3337,7 +3336,9 @@ pub(crate) fn register_world_block_entity(
     pos: BlockPos,
     entity: VanillaBlockEntity,
 ) -> Option<VanillaBlockEntity> {
-    lock_world_block_entities().insert((dim, pos.0, pos.1, pos.2), entity)
+    lock_world_block_entities()
+        .insert((dim, pos.0, pos.1, pos.2), BlockEntity::from(entity))
+        .and_then(|old| VanillaBlockEntity::try_from(&old).ok())
 }
 
 #[cfg(test)]
@@ -3345,46 +3346,18 @@ pub(crate) fn remove_world_block_entity(
     dim: DimId,
     pos: BlockPos,
 ) -> Option<VanillaBlockEntity> {
-    lock_world_block_entities().remove(&(dim, pos.0, pos.1, pos.2))
+    lock_world_block_entities()
+        .remove((dim, pos.0, pos.1, pos.2))
+        .and_then(|old| VanillaBlockEntity::try_from(&old).ok())
 }
 
 /// Read the vanilla comparator output of a stored block entity. Families that
 /// have no analog output report 0, while absent positions return None.
 pub(crate) fn comparator_signal_at_be(dim: DimId, pos: BlockPos) -> Option<u8> {
     let store = lock_world_block_entities();
-    let Some(be) = store.get(&(dim, pos.0, pos.1, pos.2)) else {
-        // Analog-output blocks without a block-entity record read their level
-        // or charge straight from the block state (vanilla
-        // `getAnalogOutputSignal` on Composter/RespawnAnchor/Cauldron).
-        drop(store);
-        let reg = breg()?;
-        let st = block_at_dim(dim, pos.0, pos.1, pos.2);
-        return match reg.name_of(st) {
-            "minecraft:composter" => reg
-                .get_prop(st, "level")
-                .and_then(|value| value.parse().ok())
-                .map(|level| rs_comparator_signal(&RsAnalogSource::Composter { level })),
-            "minecraft:respawn_anchor" => reg
-                .get_prop(st, "charges")
-                .and_then(|value| value.parse().ok())
-                .map(|charges| rs_comparator_signal(&RsAnalogSource::RespawnAnchor { charges })),
-            "minecraft:beehive" | "minecraft:bee_nest" => reg
-                .get_prop(st, "honey_level")
-                .and_then(|value| value.parse::<u8>().ok())
-                .map(|honey_level| rs_comparator_signal(&RsAnalogSource::Beehive { honey_level })),
-            // `CommandBlock` reads its `successCount` (clamped 0..15) through
-            // the live command-block records, like vanilla's
-            // `getAnalogOutputSignal`.
-            name if command_block_name(name) => Some(rs_comparator_signal(
-                &RsAnalogSource::CommandBlock {
-                    success_count: i32::from(command_block_comparator_signal(dim, pos)),
-                },
-            )),
-            _ => cauldron_state_of(reg, st).map(|state| state.comparator_signal()),
-        };
-    };
-    Some(match be {
-        VanillaBlockEntity::BrewingStand(stand) => {
+    let be_signal = match store.get((dim, pos.0, pos.1, pos.2)) {
+        Some(BlockEntity::BrewingStand(be)) => {
+            let stand = &be.stand;
             let slots: [Option<BeSlotItem>; 5] = std::array::from_fn(|index| match index {
                 0..=2 => stand.bottles[index].map(|potion| {
                     let name = match potion.form {
@@ -3398,33 +3371,24 @@ pub(crate) fn comparator_signal_at_be(dim: DimId, pos: BlockPos) -> Option<u8> {
                 _ => (stand.blaze_powder > 0)
                     .then(|| ("minecraft:blaze_powder".to_owned(), stand.blaze_powder)),
             });
-            be_container_signal(&slots, 64, pot_stack_max)
+            Some(be_container_signal(&slots, 64, pot_stack_max))
         }
-        VanillaBlockEntity::Crafter(be) => {
-            rs_comparator_signal(&RsAnalogSource::Crafter {
-                signal: be.comparator_signal(),
-            })
+        Some(BlockEntity::Crafter(be)) => Some(rs_comparator_signal(&RsAnalogSource::Crafter {
+            signal: be.comparator_signal(),
+        })),
+        Some(BlockEntity::Campfire(_)) => Some(0),
+        Some(BlockEntity::Jukebox(be)) => Some(rs_comparator_signal(&RsAnalogSource::Jukebox {
+            song_output: Some(be.comparator_signal()),
+        })),
+        Some(BlockEntity::MobSpawner(_)) => Some(0),
+        Some(BlockEntity::Lectern(be)) => Some(be.comparator_signal()),
+        Some(BlockEntity::ChiseledBookshelf(be)) => Some(be.comparator_signal()),
+        Some(BlockEntity::DecoratedPot(be)) => {
+            Some(be.comparator_signal(be.item_id.as_deref().map_or(64, pot_stack_max)))
         }
-        VanillaBlockEntity::Campfire(_) => 0,
-        VanillaBlockEntity::Jukebox(be) => {
-            rs_comparator_signal(&RsAnalogSource::Jukebox {
-                song_output: Some(be.comparator_signal()),
-            })
-        }
-        VanillaBlockEntity::MobSpawner(_) => 0,
-        VanillaBlockEntity::Lectern(be) => be.comparator_signal(),
-        VanillaBlockEntity::ChiseledBookshelf(be) => be.comparator_signal(),
-        VanillaBlockEntity::DecoratedPot(be) => {
-            be.comparator_signal(be.item_id.as_deref().map_or(64, pot_stack_max))
-        }
-        VanillaBlockEntity::Beacon(_) => 0,
-        VanillaBlockEntity::Conduit(_) => 0,
-        VanillaBlockEntity::Beehive(be) => {
-            // Vanilla `BeehiveBlock.getAnalogOutputSignal` reads `HONEY_LEVEL`
-            // from the block state rather than the block entity. Drop `store`
-            // before reading the world state to keep lock order clean, and fall
-            // back to the BE's own `honey_level` when no hive block sits at
-            // `pos` (isolated W-BE tests).
+        Some(BlockEntity::Beacon(_)) => Some(0),
+        Some(BlockEntity::Conduit(_)) => Some(0),
+        Some(BlockEntity::Beehive(be)) => {
             let fallback = be.comparator_signal();
             drop(store);
             let signal = breg()
@@ -3443,7 +3407,34 @@ pub(crate) fn comparator_signal_at_be(dim: DimId, pos: BlockPos) -> Option<u8> {
                 .unwrap_or(fallback);
             return Some(signal);
         }
-    })
+        _ => None,
+    };
+    drop(store);
+    if be_signal.is_some() {
+        return be_signal;
+    }
+    let reg = breg()?;
+    let st = block_at_dim(dim, pos.0, pos.1, pos.2);
+    match reg.name_of(st) {
+        "minecraft:composter" => reg
+            .get_prop(st, "level")
+            .and_then(|value| value.parse().ok())
+            .map(|level| rs_comparator_signal(&RsAnalogSource::Composter { level })),
+        "minecraft:respawn_anchor" => reg
+            .get_prop(st, "charges")
+            .and_then(|value| value.parse().ok())
+            .map(|charges| rs_comparator_signal(&RsAnalogSource::RespawnAnchor { charges })),
+        "minecraft:beehive" | "minecraft:bee_nest" => reg
+            .get_prop(st, "honey_level")
+            .and_then(|value| value.parse::<u8>().ok())
+            .map(|honey_level| rs_comparator_signal(&RsAnalogSource::Beehive { honey_level })),
+        name if command_block_name(name) => Some(rs_comparator_signal(
+            &RsAnalogSource::CommandBlock {
+                success_count: i32::from(command_block_comparator_signal(dim, pos)),
+            },
+        )),
+        _ => cauldron_state_of(reg, st).map(|state| state.comparator_signal()),
+    }
 }
 
 /// Interact with one of the non-ticking container families. For a lectern,
@@ -3482,7 +3473,7 @@ pub(crate) fn interact_world_block_entity_for(
         return Some(result);
     }
     let mut store = lock_world_block_entities();
-    let be = store.get_mut(&(dim, pos.0, pos.1, pos.2))?;
+    let be = store.get_mut((dim, pos.0, pos.1, pos.2))?;
     // Chiseled-bookshelf mutations rebuild every `slot_N_occupied` blockstate
     // prop; the write happens after the registry guard drops so the world
     // store is never taken while it is held.
@@ -3490,7 +3481,7 @@ pub(crate) fn interact_world_block_entity_for(
     let mut beehive_harvested = false;
     let mut angered_bees: Vec<BeeOccupant> = Vec::new();
     let result = match be {
-        VanillaBlockEntity::Lectern(lectern) => match actor_item {
+        BlockEntity::Lectern(lectern) => match actor_item {
             Some(book) if lectern.book_item.is_none() && matches!(
                 vanilla_id_path(book),
                 "writable_book" | "written_book"
@@ -3513,7 +3504,7 @@ pub(crate) fn interact_world_block_entity_for(
             }
             _ => None,
         },
-        VanillaBlockEntity::ChiseledBookshelf(shelf) => {
+        BlockEntity::ChiseledBookshelf(shelf) => {
             let slot = slot_hint?;
             let outcome = match actor_item {
                 Some(book) if matches!(
@@ -3527,7 +3518,7 @@ pub(crate) fn interact_world_block_entity_for(
             bookshelf_sync |= outcome.is_some();
             outcome
         }
-        VanillaBlockEntity::Beehive(hive) => {
+        BlockEntity::Beehive(hive) => {
             // `BeehiveBlock.useItemOn`: shears or a glass bottle at honey
             // level 5 harvests; the harvest calls `emptyAllLivingFromHive`,
             // whose anger gate is `!isSedated()` — i.e.
@@ -3558,7 +3549,7 @@ pub(crate) fn interact_world_block_entity_for(
                 WorldBlockEntityInteraction::ReturnedItem(item.to_string())
             })
         }
-        VanillaBlockEntity::DecoratedPot(pot) => match actor_item {
+        BlockEntity::DecoratedPot(pot) => match actor_item {
             Some(item) if !item.is_empty() => {
                 let stack_max = pot_stack_max(item);
                 if pot.item_id.as_deref().is_some_and(|stored| stored != item)
@@ -3581,7 +3572,7 @@ pub(crate) fn interact_world_block_entity_for(
             }
             _ => None,
         },
-        VanillaBlockEntity::Crafter(crafter) => match actor_item {
+        BlockEntity::Crafter(crafter) => match actor_item {
             None => {
                 let slot = slot_hint?;
                 crafter.set_slot_disabled(slot, !crafter.slot_disabled(slot))
@@ -4072,9 +4063,7 @@ pub(crate) fn sync_beehive_honey_level(dim: DimId, pos: BlockPos) {
     let Some(reg) = breg() else { return };
     let level = {
         let store = lock_world_block_entities();
-        let Some(VanillaBlockEntity::Beehive(hive)) =
-            store.get(&(dim, pos.0, pos.1, pos.2))
-        else {
+        let Some(BlockEntity::Beehive(hive)) = store.get((dim, pos.0, pos.1, pos.2)) else {
             return;
         };
         hive.honey_level.min(5).to_string()
@@ -4094,9 +4083,7 @@ fn sync_bookshelf_slot_props(dim: DimId, pos: BlockPos) {
     let Some(reg) = breg() else { return };
     let occupied: [bool; 6] = {
         let store = lock_world_block_entities();
-        let Some(VanillaBlockEntity::ChiseledBookshelf(shelf)) =
-            store.get(&(dim, pos.0, pos.1, pos.2))
-        else {
+        let Some(BlockEntity::ChiseledBookshelf(shelf)) = store.get((dim, pos.0, pos.1, pos.2)) else {
             return;
         };
         std::array::from_fn(|slot| shelf.slots[slot].is_some())
@@ -4117,7 +4104,7 @@ fn sync_bookshelf_slot_props(dim: DimId, pos: BlockPos) {
 }
 
 fn cached_be_tick_positions(
-    store: &HashMap<DimBlockPos, VanillaBlockEntity>,
+    store: &BlockEntityStore,
     dim: DimId,
     fingerprint: u128,
     counts: &BeDimCounts,
@@ -4435,8 +4422,8 @@ pub(crate) fn break_world_beehive(
     let key = (dim, pos.0, pos.1, pos.2);
     let mut hive = {
         let mut store = lock_world_block_entities();
-        match store.remove(&key) {
-            Some(VanillaBlockEntity::Beehive(hive)) => Some(hive),
+        match store.remove(key) {
+            Some(BlockEntity::Beehive(hive)) => Some(hive),
             Some(other) => {
                 store.insert(key, other);
                 None
@@ -4542,8 +4529,8 @@ fn admit_live_bee_into_hive(dim: DimId, pos: BlockPos, eid: i32, force_enter: bo
     // `MOB_CAP` (preventing loss of the live entity and side-table leaks).
     let stored = {
         let mut store = lock_world_block_entities();
-        match store.get_mut(&(dim, pos.0, pos.1, pos.2)) {
-            Some(VanillaBlockEntity::Beehive(hive)) => hive.try_enter_hive(&entity_id, has_nectar),
+        match store.get_mut((dim, pos.0, pos.1, pos.2)) {
+            Some(BlockEntity::Beehive(hive)) => hive.try_enter_hive(&entity_id, has_nectar),
             _ => false,
         }
     };
@@ -4551,11 +4538,8 @@ fn admit_live_bee_into_hive(dim: DimId, pos: BlockPos, eid: i32, force_enter: bo
         return false;
     }
     if take_live_mob(dim, eid).is_none() {
-        // The bee died or left the world concurrently between lookup and
-        // removal: roll back the hive slot so no phantom occupant remains.
         let mut store = lock_world_block_entities();
-        if let Some(VanillaBlockEntity::Beehive(hive)) = store.get_mut(&(dim, pos.0, pos.1, pos.2))
-        {
+        if let Some(BlockEntity::Beehive(hive)) = store.get_mut((dim, pos.0, pos.1, pos.2)) {
             hive.occupants.pop();
         }
         return false;
@@ -4635,26 +4619,16 @@ pub(crate) fn tick_world_block_entities(
     // have changed are re-polled after the store lock is released.
     for &(x, y, z) in positions.iter() {
         let pos = (x, y, z);
-        let Some(entity) = store.get_mut(&(dim, x, y, z)) else { continue };
-        // Idle sleep: a machine whose tick is provably a no-op is skipped
-        // before dispatch. The predicate reads live state every tick, so any
-        // register/interact/item/redstone/load mutation wakes the machine on
-        // the very next pass — no wake bookkeeping to invalidate.
+        let Some(entity) = store.get_mut((dim, x, y, z)) else { continue };
         let idle = match &*entity {
-            // `tick` on four empty slots returns nothing and mutates
-            // nothing, lit or not; `place` wakes it.
-            VanillaBlockEntity::Campfire(fire) => fire.slots.iter().all(Option::is_none),
-            // `brewing_inert` is exact: `tick` would return `Idle` without
-            // touching a field.
-            VanillaBlockEntity::BrewingStand(stand) => brewing_inert(stand),
-            VanillaBlockEntity::MobSpawner(_) => nearby_players.is_empty(),
-            VanillaBlockEntity::Jukebox(jukebox) => {
+            BlockEntity::Campfire(fire) => fire.slots.iter().all(Option::is_none),
+            BlockEntity::BrewingStand(be) => brewing_inert(&be.stand),
+            BlockEntity::MobSpawner(_) => nearby_players.is_empty(),
+            BlockEntity::Jukebox(jukebox) => {
                 jukebox.record_item.is_none() || jukebox.ticks_since_song_started == u64::MAX
             }
-            // The beacon only acts on its 80-tick pulse.
-            VanillaBlockEntity::Beacon(_) => !world_tick.is_multiple_of(80),
-            // A conduit only acts on its 40-tick rescan boundary.
-            VanillaBlockEntity::Conduit(_) => !ConduitState::rescan_due(world_tick as i64),
+            BlockEntity::Beacon(_) => !world_tick.is_multiple_of(80),
+            BlockEntity::Conduit(_) => !ConduitState::rescan_due(world_tick as i64),
             _ => false,
         };
         if idle {
@@ -4663,18 +4637,18 @@ pub(crate) fn tick_world_block_entities(
         }
         counts.dispatched.fetch_add(1, Ordering::Relaxed);
         match entity {
-            VanillaBlockEntity::Campfire(fire) => {
+            BlockEntity::Campfire(fire) => {
                 let lit = reg.is_some_and(|reg| {
                     reg.get_prop(block_at_dim(dim, x, y, z), "lit").as_deref() == Some("true")
                 });
                 tick_campfire(dim, fire, lit, pos, &mut events);
             }
-            VanillaBlockEntity::BrewingStand(stand) => {
-                if let BrewingTick::Completed { ejected_glass_bottle } = stand.tick() {
+            BlockEntity::BrewingStand(be) => {
+                if let BrewingTick::Completed { ejected_glass_bottle } = be.stand.tick() {
                     events.push(WorldBlockEntityEvent::Brewed { pos, ejected_glass_bottle });
                 }
             }
-            VanillaBlockEntity::MobSpawner(spawner) => {
+            BlockEntity::MobSpawner(spawner) => {
                 if !spawner_has_player(spawner, pos, nearby_players) || !spawner.delay_tick() {
                     continue;
                 }
@@ -4711,13 +4685,13 @@ pub(crate) fn tick_world_block_entities(
                 let random = rng.next_bits(24) as f32 / (1 << 24) as f32;
                 spawner.reset_delay(random);
             }
-            VanillaBlockEntity::Jukebox(jukebox) => {
+            BlockEntity::Jukebox(jukebox) => {
                 jukebox.ticks_since_song_started += 1;
             }
-            VanillaBlockEntity::Crafter(crafter) => {
+            BlockEntity::Crafter(crafter) => {
                 scratch.crafter_power.push((pos, crafter.triggered));
             }
-            VanillaBlockEntity::Beacon(beacon) => {
+            BlockEntity::Beacon(beacon) => {
                 let Some(reg) = reg else { continue };
                 // `BeaconBlockEntity.updateBase`: the pyramid depth is independent
                 // of the beam, so a roofed beacon keeps its buff tier here. Only
@@ -4767,7 +4741,7 @@ pub(crate) fn tick_world_block_entities(
                     }
                 }
             }
-            VanillaBlockEntity::Conduit(conduit) => {
+            BlockEntity::Conduit(conduit) => {
                 // `ConduitBlockEntity.serverTick`: the frame rescan, the
                 // `conduit_power` grant and the hunting pass all run only
                 // when `game_time % 40 == 0`.
@@ -4873,7 +4847,7 @@ pub(crate) fn tick_world_block_entities(
                     }
                 }
             }
-            VanillaBlockEntity::Beehive(hive) => {
+            BlockEntity::Beehive(hive) => {
                 // `BeehiveBlockEntity.serverTick` → `tickOccupants`: a bee
                 // leaves once `ticks_in_hive` passes its occupation minimum
                 // and the world allows it — day and no rain. Released bees
@@ -5878,13 +5852,10 @@ mod w_be_integration_tests {
         assert_eq!(rebuild_hits(&counts()).0, r0 + 2, "remove must invalidate the cache");
 
         // A kind swap at an existing key changes the fingerprint too.
-        world_block_entity_registry()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                (dim, pos.0, pos.1, pos.2),
-                VanillaBlockEntity::Jukebox(JukeboxBlockEntity::default()),
-            );
+        lock_world_block_entities().insert(
+            (dim, pos.0, pos.1, pos.2),
+            BlockEntity::Jukebox(JukeboxBlockEntity::default()),
+        );
         tick_world_block_entities(dim, 5, &[], 7);
         assert_eq!(rebuild_hits(&counts()).0, r0 + 3, "kind swap must invalidate the cache");
         remove(dim, pos);
@@ -7468,30 +7439,30 @@ fn p2_plant_random_tick(
 
 /// A fresh [`VanillaBlockEntity`] for a block family that needs one, or `None`
 /// for blocks without a world block-entity record.
-fn wbe_default_for(name: &str) -> Option<VanillaBlockEntity> {
+fn wbe_default_for(name: &str) -> Option<BlockEntity> {
     Some(match name {
         "minecraft:campfire" | "minecraft:soul_campfire" => {
-            VanillaBlockEntity::Campfire(CampfireBlockEntity::default())
+            BlockEntity::Campfire(CampfireBlockEntity::default())
         }
         "minecraft:brewing_stand" => {
-            VanillaBlockEntity::BrewingStand(BrewingStand::default())
+            BlockEntity::BrewingStand(UnifiedBrewingBe::default())
         }
         "minecraft:spawner" => {
-            VanillaBlockEntity::MobSpawner(MobSpawnerBlockEntity::default())
+            BlockEntity::MobSpawner(MobSpawnerBlockEntity::default())
         }
-        "minecraft:jukebox" => VanillaBlockEntity::Jukebox(JukeboxBlockEntity::default()),
-        "minecraft:lectern" => VanillaBlockEntity::Lectern(LecternBlockEntity::default()),
+        "minecraft:jukebox" => BlockEntity::Jukebox(JukeboxBlockEntity::default()),
+        "minecraft:lectern" => BlockEntity::Lectern(LecternBlockEntity::default()),
         "minecraft:chiseled_bookshelf" => {
-            VanillaBlockEntity::ChiseledBookshelf(ChiseledBookshelfBlockEntity::default())
+            BlockEntity::ChiseledBookshelf(ChiseledBookshelfBlockEntity::default())
         }
         "minecraft:decorated_pot" => {
-            VanillaBlockEntity::DecoratedPot(DecoratedPotBlockEntity::default())
+            BlockEntity::DecoratedPot(DecoratedPotBlockEntity::default())
         }
-        "minecraft:beacon" => VanillaBlockEntity::Beacon(BeaconBlockEntity::default()),
-        "minecraft:crafter" => VanillaBlockEntity::Crafter(CrafterBlockEntity::default()),
-        "minecraft:conduit" => VanillaBlockEntity::Conduit(ConduitState::default()),
+        "minecraft:beacon" => BlockEntity::Beacon(BeaconBlockEntity::default()),
+        "minecraft:crafter" => BlockEntity::Crafter(CrafterBlockEntity::default()),
+        "minecraft:conduit" => BlockEntity::Conduit(ConduitState::default()),
         "minecraft:beehive" | "minecraft:bee_nest" => {
-            VanillaBlockEntity::Beehive(BeehiveState::default())
+            BlockEntity::Beehive(BeehiveState::default())
         }
         _ => return None,
     })
@@ -7678,33 +7649,17 @@ fn wbe_reconcile_at(
     pos: BlockPos,
     st: u32,
 ) {
-    use std::collections::hash_map::Entry;
-    use std::mem::discriminant;
-
-    let mut store = lock_world_block_entities();
-    let key = (dim, pos.0, pos.1, pos.2);
-    match (store.entry(key), wbe_default_for(reg.name_of(st))) {
-        (Entry::Vacant(entry), Some(default)) => {
-            entry.insert(default);
-        }
-        (Entry::Occupied(entry), default)
-            if default.as_ref().is_none_or(|entity| discriminant(entity) != discriminant(entry.get())) =>
-        {
-            entry.remove();
-        }
-        _ => {}
-    }
-    drop(store);
     let block_name = reg.name_of(st);
-    let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+    let key = (dim, pos.0, pos.1, pos.2);
+    let mut store = lock_world_block_entities();
+    store.reconcile_world_entity(key, wbe_default_for(block_name));
     store.reconcile_bell(key, block_name == "minecraft:bell");
     store.reconcile_sculk_catalyst(key, block_name == "minecraft:sculk_catalyst");
 }
 
 /// Immediate registry maintenance on block identity change (`setblock`,
-/// `fill`, player placement/break): only locks the specific block-entity
-/// table when either `old` or `new` belongs to that family, so unrelated
-/// block writes pay zero lock overhead.
+/// `fill`, player placement/break): only locks `unified_block_entities()`
+/// when either `old` or `new` belongs to a managed family.
 pub(crate) fn wbe_reconcile_change(
     reg: &crate::block_registry::BReg,
     dim: DimId,
@@ -7712,56 +7667,34 @@ pub(crate) fn wbe_reconcile_change(
     old: u32,
     new: u32,
 ) {
-    use std::collections::hash_map::Entry;
-    use std::mem::discriminant;
-
     let old_name = reg.name_of(old);
     let new_name = reg.name_of(new);
     let key = (dim, pos.0, pos.1, pos.2);
     let new_default = wbe_default_for(new_name);
-    let mut removed_beehive = None;
-    if new_default.is_some() || wbe_default_for(old_name).is_some() {
-        let mut store = lock_world_block_entities();
-        match (store.entry(key), new_default) {
-            (Entry::Vacant(entry), Some(default)) => {
-                entry.insert(default);
-            }
-            (Entry::Occupied(entry), default)
-                if default
-                    .as_ref()
-                    .is_none_or(|entity| discriminant(entity) != discriminant(entry.get())) =>
-            {
-                let old_entity = if let Some(default) = default {
-                    std::mem::replace(entry.into_mut(), default)
-                } else {
-                    entry.remove()
-                };
-                if let VanillaBlockEntity::Beehive(hive) = old_entity {
-                    removed_beehive = Some(hive);
-                }
-            }
-            _ => {}
-        }
-        if matches!(new_name, "minecraft:beehive" | "minecraft:bee_nest") {
-            if let Some(hl) = reg
-                .get_prop(new, "honey_level")
-                .and_then(|v| v.parse::<u8>().ok())
-            {
-                if let Some(VanillaBlockEntity::Beehive(hive)) = store.get_mut(&key) {
-                    hive.honey_level = hl.min(BEEHIVE_MAX_HONEY_LEVEL);
-                }
-            }
-        }
-    }
-    if let Some(hive) = removed_beehive {
-        if let Some(old_block) = reg.block_id_of(old) {
-            park_destroyed_block_entity(key, old_block, hive.to_nbt());
-        }
-    }
+    let touches_wbe = new_default.is_some() || wbe_default_for(old_name).is_some();
     let touches_bell = old_name == "minecraft:bell" || new_name == "minecraft:bell";
     let touches_catalyst = old_name == "minecraft:sculk_catalyst" || new_name == "minecraft:sculk_catalyst";
-    if touches_bell || touches_catalyst {
-        let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+    if !touches_wbe && !touches_bell && !touches_catalyst {
+        return;
+    }
+    let mut removed_beehive = None;
+    {
+        let mut store = lock_world_block_entities();
+        if touches_wbe {
+            if let Some(BlockEntity::Beehive(hive)) = store.reconcile_world_entity(key, new_default) {
+                removed_beehive = Some(hive);
+            }
+            if matches!(new_name, "minecraft:beehive" | "minecraft:bee_nest") {
+                if let Some(hl) = reg
+                    .get_prop(new, "honey_level")
+                    .and_then(|v| v.parse::<u8>().ok())
+                {
+                    if let Some(BlockEntity::Beehive(hive)) = store.get_mut(key) {
+                        hive.honey_level = hl.min(BEEHIVE_MAX_HONEY_LEVEL);
+                    }
+                }
+            }
+        }
         if touches_bell {
             store.reconcile_bell(key, new_name == "minecraft:bell");
         }
@@ -7769,29 +7702,31 @@ pub(crate) fn wbe_reconcile_change(
             store.reconcile_sculk_catalyst(key, new_name == "minecraft:sculk_catalyst");
         }
     }
-}
-
-/// Dimensions holding active unified block entities (`sculk_catalyst`, `bell`)
-/// so `world_block_entity_tick` ticks them even when the primary W-BE registry
-/// is empty.
-pub(crate) fn extra_wbe_active_dims() -> Vec<DimId> {
-    let mut dims = Vec::new();
-    let store = unified_block_entities()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    for (&(dim, ..), entity) in store.iter() {
-        match entity {
-            BlockEntity::SculkCatalyst(catalyst)
-                if catalyst.bloom_ticks > 0 || !catalyst.cursors.is_empty() =>
-            {
-                dims.push(dim);
-            }
-            BlockEntity::Bell(bell) if bell.shaking || bell.resonating => {
-                dims.push(dim);
-            }
-            _ => {}
+    if let Some(hive) = removed_beehive {
+        if let Some(old_block) = reg.block_id_of(old) {
+            park_destroyed_block_entity(key, old_block, hive.to_nbt());
         }
     }
+}
+
+/// Dimensions holding active world-ticked block entities in `unified_block_entities()`.
+pub(crate) fn extra_wbe_active_dims() -> Vec<DimId> {
+    let mut dims = Vec::new();
+    let store = lock_world_block_entities();
+    for (&(dim, ..), entity) in store.iter() {
+        let active = match entity {
+            BlockEntity::SculkCatalyst(catalyst) => {
+                catalyst.bloom_ticks > 0 || !catalyst.cursors.is_empty()
+            }
+            BlockEntity::Bell(bell) => bell.shaking || bell.resonating,
+            other => other.is_world_be_family(),
+        };
+        if active {
+            dims.push(dim);
+        }
+    }
+    dims.sort_unstable();
+    dims.dedup();
     dims
 }
 
@@ -16966,11 +16901,11 @@ mod w24_world_mechanisms_tests {
         let conduit = reg.with_prop(reg.state_of("minecraft:conduit", None), "waterlogged", "true");
         set_block_dim(dim, cx, cy, cz, conduit);
         assert!(matches!(
-            lock_world_block_entities().get(&(dim, cx, cy, cz)),
-            Some(VanillaBlockEntity::Conduit(_))
+            lock_world_block_entities().get((dim, cx, cy, cz)),
+            Some(BlockEntity::Conduit(_))
         ));
         set_block_dim(dim, cx, cy, cz, air);
-        assert!(!lock_world_block_entities().contains_key(&(dim, cx, cy, cz)));
+        assert!(lock_world_block_entities().get((dim, cx, cy, cz)).is_none());
 
         // 4) Sculk catalyst: set_block_dim registers catalyst, mob death triggers bloom=true and sculk spread.
         let (sx, sy, sz) = (4360, 180, 4360);

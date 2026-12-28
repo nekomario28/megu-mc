@@ -3743,8 +3743,8 @@ fn hopper_push_dim(dim: DimId, hx: i32, hy: i32, hz: i32, dst: BlockPos) -> bool
                 if let Some(idx) = inserted_slot {
                     if let Some(name) = item_to_name(stack.0) {
                         let mut wbe = lock_world_block_entities();
-                        if let Some(VanillaBlockEntity::ChiseledBookshelf(be)) =
-                            wbe.get_mut(&(dim, dst.0, dst.1, dst.2))
+                        if let Some(BlockEntity::ChiseledBookshelf(be)) =
+                            wbe.get_mut((dim, dst.0, dst.1, dst.2))
                         {
                             be.insert_book(idx, &format!("minecraft:{name}"));
                         }
@@ -4120,8 +4120,8 @@ fn hopper_pull_dim(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
             if hopper_insert_own_one(own_pos, taken.0, taken.2) {
                 {
                     let mut wbe = lock_world_block_entities();
-                    if let Some(VanillaBlockEntity::ChiseledBookshelf(be)) =
-                        wbe.get_mut(&(dim, src.0, src.1, src.2))
+                    if let Some(BlockEntity::ChiseledBookshelf(be)) =
+                        wbe.get_mut((dim, src.0, src.1, src.2))
                     {
                         be.remove_book(idx);
                     }

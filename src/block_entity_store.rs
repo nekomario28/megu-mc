@@ -476,17 +476,42 @@ fn sign_side_tag(lines: &SignLines, color: &str, has_glowing_text: bool) -> Tag 
     Tag::Compound(fields)
 }
 
-/// One brewing stand: the five live menu slot stacks plus the persisted
-/// `BrewTime`/`Fuel` timers. The legacy state was split across the live menu
-/// store and the `VanillaBlockEntity::BrewingStand` derived record.
+/// One brewing stand: the five live menu slot stacks plus the live
+/// `BrewingStand` state (`BrewTime`/`Fuel`/active ingredient).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct UnifiedBrewingBe {
     pub(crate) slots: [Stack; 5],
-    pub(crate) brew_time: u16,
-    pub(crate) fuel: u8,
+    pub(crate) stand: BrewingStand,
 }
 
 impl UnifiedBrewingBe {
+    fn stand_from_slots(slots: &[Stack; 5], brew_time: u16, fuel: u8) -> BrewingStand {
+        let bottles: [Option<BrewingPotion>; 3] = std::array::from_fn(|index| {
+            let stack = &slots[index];
+            (stack.1 > 0).then(|| live_potion_stack(stack)).flatten()
+        });
+        let ingredient: Option<(BrewingIngredient, u8)> = if slots[3].1 > 0 {
+            item_to_name(slots[3].0)
+                .and_then(BrewingIngredient::from_item)
+                .map(|item| (item, slots[3].1))
+        } else {
+            None
+        };
+        let active_ingredient: Option<BrewingIngredient> = if brew_time > 0 {
+            ingredient.map(|(item, _)| item)
+        } else {
+            None
+        };
+        BrewingStand {
+            bottles,
+            ingredient,
+            blaze_powder: slots[4].1,
+            fuel,
+            brew_time,
+            active_ingredient,
+        }
+    }
+
     fn decode_payload(tag: &Tag) -> Option<Self> {
         let slots = match tag.get("Items") {
             None => HashMap::new(),
@@ -501,10 +526,10 @@ impl UnifiedBrewingBe {
         }
         let brew_time = u16::try_from(be_num(tag, "BrewTime", 0)?).ok()?;
         let fuel = u8::try_from(be_num(tag, "Fuel", 0)?).ok()?;
+        let stand = Self::stand_from_slots(&merged, brew_time, fuel);
         Some(Self {
             slots: merged,
-            brew_time,
-            fuel,
+            stand,
         })
     }
 
@@ -517,12 +542,12 @@ impl UnifiedBrewingBe {
         }
         let mut fields = BlockEntityNbtFields::new();
         block_entity_put(&mut fields, "Items", stacks_to_items_nbt(&slots));
-        block_entity_put(&mut fields, "BrewTime", Tag::Short(self.brew_time as i16));
-        block_entity_put(&mut fields, "Fuel", Tag::Byte(self.fuel as i8));
+        block_entity_put(&mut fields, "BrewTime", Tag::Short(self.stand.brew_time as i16));
+        block_entity_put(&mut fields, "Fuel", Tag::Byte(self.stand.fuel as i8));
         Tag::Compound(fields)
     }
 
-    fn from_live_stand(stand: &BrewingStand) -> Self {
+    pub(crate) fn from_live_stand(stand: &BrewingStand) -> Self {
         let mut slots: [Stack; 5] = std::array::from_fn(|_| (0, 0, Vec::new()));
         for (slot, bottle) in slots[..3].iter_mut().zip(stand.bottles) {
             if let Some(potion) = bottle {
@@ -539,36 +564,12 @@ impl UnifiedBrewingBe {
         }
         Self {
             slots,
-            brew_time: stand.brew_time,
-            fuel: stand.fuel,
+            stand: stand.clone(),
         }
     }
 
     fn to_live_stand(&self) -> BrewingStand {
-        let bottles: [Option<BrewingPotion>; 3] = std::array::from_fn(|index| {
-            let stack = &self.slots[index];
-            (stack.1 > 0).then(|| live_potion_stack(stack)).flatten()
-        });
-        let ingredient: Option<(BrewingIngredient, u8)> = if self.slots[3].1 > 0 {
-            item_to_name(self.slots[3].0)
-                .and_then(BrewingIngredient::from_item)
-                .map(|item| (item, self.slots[3].1))
-        } else {
-            None
-        };
-        let active_ingredient: Option<BrewingIngredient> = if self.brew_time > 0 {
-            ingredient.map(|(item, _)| item)
-        } else {
-            None
-        };
-        BrewingStand {
-            bottles,
-            ingredient,
-            blaze_powder: self.slots[4].1,
-            fuel: self.fuel,
-            brew_time: self.brew_time,
-            active_ingredient,
-        }
+        self.stand.clone()
     }
 }
 
@@ -792,6 +793,23 @@ impl BlockEntity {
                 None
             }
         }
+    }
+
+    pub(crate) fn is_world_be_family(&self) -> bool {
+        matches!(
+            self,
+            Self::BrewingStand(_)
+                | Self::Crafter(_)
+                | Self::Campfire(_)
+                | Self::Jukebox(_)
+                | Self::MobSpawner(_)
+                | Self::Lectern(_)
+                | Self::ChiseledBookshelf(_)
+                | Self::DecoratedPot(_)
+                | Self::Beacon(_)
+                | Self::Conduit(_)
+                | Self::Beehive(_)
+        )
     }
 
     pub(crate) fn break_spill_items(&self) -> Vec<Stack> {
@@ -1363,6 +1381,27 @@ impl BlockEntityStore {
         }
     }
 
+    pub(crate) fn reconcile_world_entity(
+        &mut self,
+        pos: DimBlockPos,
+        default: Option<BlockEntity>,
+    ) -> Option<BlockEntity> {
+        use std::mem::discriminant;
+        match (self.entries.get(&pos), default) {
+            (None, Some(default)) => {
+                self.insert(pos, default);
+                None
+            }
+            (Some(existing), Some(default))
+                if discriminant(existing) != discriminant(&default) =>
+            {
+                self.insert(pos, default)
+            }
+            (Some(existing), None) if existing.is_world_be_family() => self.remove(pos),
+            _ => None,
+        }
+    }
+
     pub(crate) fn reconcile_bell(&mut self, pos: DimBlockPos, present: bool) {
         if present {
             if !matches!(self.entries.get(&pos), Some(BlockEntity::Bell(_))) {
@@ -1707,9 +1746,8 @@ mod block_entity_store_tests {
                 meta: sign_meta,
             }),
             BlockEntity::BrewingStand(UnifiedBrewingBe {
+                stand: UnifiedBrewingBe::stand_from_slots(&brewing_slots, 250, 7),
                 slots: brewing_slots,
-                brew_time: 250,
-                fuel: 7,
             }),
             BlockEntity::Crafter(CrafterBlockEntity {
                 slots: [
@@ -1935,9 +1973,8 @@ mod block_entity_store_tests {
         store.insert(
             brew_pos,
             BlockEntity::BrewingStand(UnifiedBrewingBe {
+                stand: UnifiedBrewingBe::stand_from_slots(&brewing_slots, 0, 5),
                 slots: brewing_slots,
-                brew_time: 0,
-                fuel: 5,
             }),
         );
         let campfire_pos = (DimId::Overworld, 14, 64, 10);
@@ -2079,8 +2116,8 @@ mod block_entity_store_tests {
         let BlockEntity::BrewingStand(payload) = &unified else {
             panic!("expected brewing stand");
         };
-        assert_eq!(payload.brew_time, 120);
-        assert_eq!(payload.fuel, 6);
+        assert_eq!(payload.stand.brew_time, 120);
+        assert_eq!(payload.stand.fuel, 6);
         assert_eq!(payload.slots[0].1, 1);
         assert_eq!(payload.slots[3].1, 4);
         assert_eq!(payload.slots[4].1, 3);

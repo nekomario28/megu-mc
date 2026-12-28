@@ -2781,9 +2781,9 @@ fn execute_block_data_live(dim: DimId, (x, y, z): BlockPos) -> Option<ExecTag> {
         Some("minecraft:beehive" | "minecraft:bee_nest")
     ) {
         let existing = lock_world_block_entities()
-            .get(&key)
+            .get(key)
             .and_then(|be| match be {
-                VanillaBlockEntity::Beehive(hive) => Some(hive.to_nbt()),
+                BlockEntity::Beehive(hive) => Some(hive.to_nbt()),
                 _ => None,
             });
         if let Some(ExecTag::Compound(mut fields)) = existing {

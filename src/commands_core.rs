@@ -8010,7 +8010,7 @@ fn setblock_attach_nbt(dim: DimId, x: i32, y: i32, z: i32, tag: ExecTag) {
                     hive.honey_level = hl.min(BEEHIVE_MAX_HONEY_LEVEL);
                 }
             }
-            lock_world_block_entities().insert(key, VanillaBlockEntity::Beehive(hive));
+            lock_world_block_entities().insert(key, BlockEntity::Beehive(hive));
         }
         return;
     }
@@ -14606,7 +14606,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                         .min(5);
                     lock_world_block_entities().insert(
                         (dim, x, y, z),
-                        VanillaBlockEntity::Beehive(BeehiveState {
+                        BlockEntity::Beehive(BeehiveState {
                             occupants: Vec::new(),
                             honey_level,
                         }),

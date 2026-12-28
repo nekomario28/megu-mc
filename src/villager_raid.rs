@@ -3591,14 +3591,14 @@ fn live_camel_dash(eid: i32, tick: u64, yaw: f32) -> Option<[f64; 3]> {
 /// that is, within 10 blocks of a jukebox that is mid-song.
 fn live_allay_jukebox_step(mob: &Arc<Mob>, at: [f64; 3], tick: u64) {
     let playing = {
-        let store = world_block_entity_registry()
+        let store = unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        store.iter().any(|(&(d, jx, jy, jz), be)| {
+        let found = store.iter().any(|(&(d, jx, jy, jz), be)| {
             d == mob.dim
                 && matches!(
                     be,
-                    VanillaBlockEntity::Jukebox(jukebox)
+                    BlockEntity::Jukebox(jukebox)
                         if jukebox.record_item.is_some()
                             && jukebox.ticks_since_song_started < 4_000
                 )
@@ -3606,7 +3606,8 @@ fn live_allay_jukebox_step(mob: &Arc<Mob>, at: [f64; 3], tick: u64) {
                     + (f64::from(jy) + 0.5 - at[1]).powi(2)
                     + (f64::from(jz) + 0.5 - at[2]).powi(2)
                     <= 10.0_f64.powi(2)
-        })
+        });
+        found
     };
     if !playing {
         return;

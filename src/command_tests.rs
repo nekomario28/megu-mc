@@ -1977,7 +1977,7 @@ fn beehive_admission_failure_at_mob_cap_preserves_live_bee() {
         assert!(hive.try_enter_hive("minecraft:bee", false));
         assert!(hive.try_enter_hive("minecraft:bee", false));
         assert!(hive.try_enter_hive("minecraft:bee", false));
-        store.insert(key, VanillaBlockEntity::Beehive(hive));
+        store.insert(key, BlockEntity::Beehive(hive));
     }
     let bee = spawn_live_mob(DimId::Overworld, "minecraft:bee", [420.5, 70.5, 420.5], 0.0)
         .expect("bee mob");
@@ -2003,7 +2003,7 @@ fn beehive_admission_failure_at_mob_cap_preserves_live_bee() {
     );
 
     // Cleanup.
-    lock_world_block_entities().remove(&key);
+    lock_world_block_entities().remove(key);
     *mobs().lock().unwrap_or_else(|e| e.into_inner()) = prev_mobs;
     bump_mob_death_epoch();
 }

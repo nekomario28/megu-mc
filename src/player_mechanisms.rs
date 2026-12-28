@@ -3063,7 +3063,7 @@ const BREW_TIME_TICKS: u16 = 400;
 
 const BREW_FUEL_PER_POWDER: u8 = 20;
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct BrewingStand {
     bottles: [Option<BrewingPotion>; 3],
     ingredient: Option<(BrewingIngredient, u8)>,

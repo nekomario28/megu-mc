@@ -5123,8 +5123,8 @@ fn snapshot_chunk_block_entities(dim: DimId, cx: i32, cz: i32) -> Vec<AnvilNbt> 
             by_pos.insert((x, y, z), entity);
         }
     }
-    snapshot_live_entity_records(dim, cx, cz, &mut by_pos);
     snapshot_unified_block_entities(dim, cx, cz, &mut by_pos);
+    snapshot_live_entity_records(dim, cx, cz, &mut by_pos);
     // Positions whose contents already materialized: a `LootTable` must not be
     // written next to live `Items`, or a reload would roll the table over the
     // real contents.
@@ -5168,10 +5168,11 @@ fn snapshot_live_entity_records(
     }
 }
 
-/// Merge typed block entities stored in `unified_block_entities()` for one
-/// chunk into the position map. `CommandBlock` is handled by
-/// `snapshot_command_block_records` to keep its legacy plain-text `LastOutput`
-/// wire intact.
+/// Merge typed block entities exclusively owned by `unified_block_entities()`
+/// for one chunk into the position map. Families still co-owned by legacy
+/// persistence stores (`live_block_entities`, `live_brewing_stands`,
+/// `snapshot_command_block_records`) stay on their own snapshot passes until
+/// Wave S5-C consolidates them.
 fn snapshot_unified_block_entities(
     dim: DimId,
     cx: i32,
@@ -5180,7 +5181,15 @@ fn snapshot_unified_block_entities(
 ) {
     let records: Vec<((i32, i32, i32), AnvilNbt)> = anvil_lock(unified_block_entities())
         .iter_in_chunk(dim, cx, cz)
-        .filter(|(_, entity)| !matches!(entity, BlockEntity::CommandBlock(_)))
+        .filter(|(_, entity)| {
+            matches!(
+                entity,
+                BlockEntity::Bell(_)
+                    | BlockEntity::SculkCatalyst(_)
+                    | BlockEntity::Beehive(_)
+                    | BlockEntity::Conduit(_)
+            )
+        })
         .map(|((_, x, y, z), entity)| ((x, y, z), entity.to_anvil_nbt(x, y, z)))
         .collect();
     for (pos, tag) in records {
@@ -5561,7 +5570,10 @@ fn flush_single_chunk_to_anvil_dir_outcome(
             if id == "minecraft:command_block" {
                 apply_chunk_command_block(key, entity);
             }
-            if matches!(id.as_str(), "minecraft:bell" | "minecraft:sculk_catalyst") {
+            if matches!(
+                id.as_str(),
+                "minecraft:bell" | "minecraft:sculk_catalyst" | "minecraft:beehive" | "minecraft:conduit"
+            ) {
                 if let Some(be) = BlockEntity::from_anvil_nbt(entity) {
                     anvil_lock(unified_block_entities()).insert(key, be);
                 }

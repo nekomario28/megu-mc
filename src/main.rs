@@ -25193,7 +25193,7 @@ fn place_hive_occupants(dim: DimId, pos: BlockPos, state: u32, stack: &Stack) ->
         .min(5);
     lock_world_block_entities().insert(
         (dim, pos.0, pos.1, pos.2),
-        VanillaBlockEntity::Beehive(BeehiveState {
+        BlockEntity::Beehive(BeehiveState {
             occupants,
             honey_level,
         }),
@@ -34417,18 +34417,7 @@ fn world_block_entity_tick() {
     // One registry scan per tick: the dimensions that actually hold W-BE
     // entities. Empty world (the payload-parity case) pays a single lock and
     // no RNG draw; a world with entities ticks only the dimensions present.
-    let dims: Vec<DimId> = {
-        let mut dims: Vec<DimId> = {
-            let store = world_block_entity_registry()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            store.keys().map(|(dim, ..)| *dim).collect()
-        };
-        dims.extend(extra_wbe_active_dims());
-        dims.sort_unstable();
-        dims.dedup();
-        dims
-    };
+    let dims: Vec<DimId> = extra_wbe_active_dims();
     if dims.is_empty() {
         return;
     }
@@ -47346,8 +47335,8 @@ mod placed_item_block_entity_component_tests {
         );
         let hive = {
             let store = lock_world_block_entities();
-            match store.get(&(dim, placed.0, placed.1, placed.2)) {
-                Some(VanillaBlockEntity::Beehive(hive)) => hive.occupants.clone(),
+            match store.get((dim, placed.0, placed.1, placed.2)) {
+                Some(BlockEntity::Beehive(hive)) => hive.occupants.clone(),
                 _ => panic!("the placed hive must own a BeehiveBlockEntity"),
             }
         };

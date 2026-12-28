@@ -246,9 +246,7 @@ fn try_use_block_family(
             if held_name == Some("shears") {
                 {
                     let mut store = lock_world_block_entities();
-                    if let Some(VanillaBlockEntity::Beehive(hive)) =
-                        store.get_mut(&(dim, x, y, z))
-                    {
+                    if let Some(BlockEntity::Beehive(hive)) = store.get_mut((dim, x, y, z)) {
                         hive.honey_level = hive.honey_level.max(honey_level);
                     }
                 }
@@ -280,9 +278,7 @@ fn try_use_block_family(
             if held_name == Some("glass_bottle") {
                 {
                     let mut store = lock_world_block_entities();
-                    if let Some(VanillaBlockEntity::Beehive(hive)) =
-                        store.get_mut(&(dim, x, y, z))
-                    {
+                    if let Some(BlockEntity::Beehive(hive)) = store.get_mut((dim, x, y, z)) {
                         hive.honey_level = hive.honey_level.max(honey_level);
                     }
                 }
