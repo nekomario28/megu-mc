@@ -2671,32 +2671,42 @@ fn anvil_export_sections(
             }
             heights
         });
-    let base = (0..worldgen::height_dim(dim) / 16)
-        .map(|sec| {
-            let sy = min_y + sec * 16;
-            let base = worldgen::terrain_section_dim(dim, cx, sy, cz, crate::feature::populate)
-                .map(|base| base.into_box())
-                .or_else(|| {
-                    fallback_heights.as_ref().map(|heights| {
-                        let mut cells = Box::new([0u32; 4096]);
-                        for ly in 0..16i32 {
-                            let y = sy + ly;
-                            for lz in 0..16i32 {
-                                let z = cz * 16 + lz;
-                                for lx in 0..16i32 {
-                                    let x = cx * 16 + lx;
-                                    let h = heights[((lz << 4) | lx) as usize];
-                                    cells[((ly << 8) | (lz << 4) | lx) as usize] =
-                                        column_state(x, y, z, h);
-                                }
+    let sec_count = worldgen::height_dim(dim) / 16;
+    let top = min_y + sec_count * 16;
+    let base: Vec<(i32, Option<Box<[u32; 4096]>>)> = if let Some(batch) =
+        worldgen::terrain_column_batch_dim(dim, cx, cz, min_y, top, crate::feature::populate)
+    {
+        batch
+            .into_parts()
+            .0
+            .into_iter()
+            .map(|(sy, rows)| (sy, Some(rows.into_box())))
+            .collect()
+    } else {
+        (0..sec_count)
+            .map(|sec| {
+                let sy = min_y + sec * 16;
+                let cells = fallback_heights.as_ref().map(|heights| {
+                    let mut cells = Box::new([0u32; 4096]);
+                    for ly in 0..16i32 {
+                        let y = sy + ly;
+                        for lz in 0..16i32 {
+                            let z = cz * 16 + lz;
+                            for lx in 0..16i32 {
+                                let x = cx * 16 + lx;
+                                let h = heights[((lz << 4) | lx) as usize];
+                                cells[((ly << 8) | (lz << 4) | lx) as usize] =
+                                    column_state(x, y, z, h);
                             }
                         }
-                        cells
-                    })
+                    }
+                    cells
                 });
-            (sy, base)
-        })
-        .collect();
+                (sy, cells)
+            })
+            .collect()
+    };
+    let mut chunk_biomes = anvil_export_chunk_biomes(dim, cx, cz, min_y, sec_count, &source_biomes);
     megu_state_store::anvil_codecs::chunk::anvil_export_sections_core(
         base,
         overlay,
@@ -2705,45 +2715,60 @@ fn anvil_export_sections(
         &tombstones,
         &source_biomes,
         |x: i32, y: i32, z: i32| local_idx(x, y, z),
-        |sy: i32| anvil_export_biomes(dim, cx, sy, cz),
+        |sy: i32| chunk_biomes.remove(&sy),
     )
 }
 
-/// The 4x4x4 biome names for one section from the chunk's `fillBiomesFromNoise`
-/// container (`biome_container_quart` + `biome_name_of_leaf`), or a per-dimension
-/// default when no generator is installed. This is the answer for a section no
-/// import decoded; an imported section keeps the source world's own cells
-/// (`anvil_section_biomes`), because a biome map is save data this build's
-/// generator cannot reconstruct.
-fn anvil_export_biomes(dim: DimId, cx: i32, sy: i32, cz: i32) -> Option<Box<[String; 64]>> {
-    // A custom dimension's fallback is the biome its generator declares for
-    // flat/void fills; a noise custom dimension or a spec-less slot falls back
-    // to the plains default every biome-less reader already uses.
+/// Fetch all missing section biome containers for `(dim, cx, cz)` under a single
+/// generator lock instead of locking `GEN` once per section (24x fewer locks).
+fn anvil_export_chunk_biomes(
+    dim: DimId,
+    cx: i32,
+    cz: i32,
+    min_y: i32,
+    sec_count: i32,
+    source_biomes: &HashMap<i8, AnvilSectionBiomes>,
+) -> HashMap<i32, Box<[String; 64]>> {
+    let needed: Vec<i32> = (0..sec_count)
+        .map(|s| min_y + s * 16)
+        .filter(|sy| !source_biomes.contains_key(&((*sy >> 4) as i8)))
+        .collect();
+    if needed.is_empty() {
+        return HashMap::new();
+    }
     let fallback: String = match dim {
         DimId::Overworld => "minecraft:plains".to_string(),
         DimId::Nether => "minecraft:nether_wastes".to_string(),
         DimId::End => "minecraft:the_end".to_string(),
-        _ => {
-            worldgen::dimension_default_biome(dim).unwrap_or_else(|| "minecraft:plains".to_string())
-        }
+        _ => worldgen::dimension_default_biome(dim).unwrap_or_else(|| "minecraft:plains".to_string()),
     };
-    let names = worldgen::with_gen_dim(dim, |g| {
-        let mut out = Box::new(std::array::from_fn::<String, 64, _>(|_| String::new()));
-        let (qx0, qy0, qz0) = (cx * 4, sy >> 2, cz * 4);
-        for lx in 0..4 {
-            for ly in 0..4 {
-                for lz in 0..4 {
-                    let name = g
-                        .biome_container_quart(qx0 + lx, qy0 + ly, qz0 + lz)
-                        .and_then(|(_, leaf)| g.biome_name_of_leaf(leaf))
-                        .unwrap_or_else(|| fallback.to_string());
-                    out[((ly << 4) | (lz << 2) | lx) as usize] = name;
+    if let Some(map) = worldgen::with_gen_dim(dim, |g| {
+        let mut out = HashMap::with_capacity(needed.len());
+        let (qx0, qz0) = (cx * 4, cz * 4);
+        for &sy in &needed {
+            let qy0 = sy >> 2;
+            let mut cells = Box::new(std::array::from_fn::<String, 64, _>(|_| String::new()));
+            for lx in 0..4 {
+                for ly in 0..4 {
+                    for lz in 0..4 {
+                        let name = g
+                            .biome_container_quart(qx0 + lx, qy0 + ly, qz0 + lz)
+                            .and_then(|(_, leaf)| g.biome_name_of_leaf(leaf))
+                            .unwrap_or_else(|| fallback.clone());
+                        cells[((ly << 4) | (lz << 2) | lx) as usize] = name;
+                    }
                 }
             }
+            out.insert(sy, cells);
         }
         out
-    });
-    Some(names.unwrap_or_else(|| Box::new(std::array::from_fn(|_| fallback.to_string()))))
+    }) {
+        return map;
+    }
+    needed
+        .into_iter()
+        .map(|sy| (sy, Box::new(std::array::from_fn(|_| fallback.clone()))))
+        .collect()
 }
 
 /// The `block_entities` for one exported chunk: imported entities that no live
@@ -8505,7 +8530,8 @@ mod anvil_lossless_tests {
                 .find(|section| anvil_i8(section, "Y") == Some(-4))
                 .expect("generated chunk carries section Y=-4"),
         );
-        let default = anvil_export_biomes(DimId::Overworld, 8, -4, 9)
+        let default = anvil_export_chunk_biomes(DimId::Overworld, 8, 9, -64, 1, &HashMap::new())
+            .remove(&-64)
             .expect("the generator default is always available");
         assert_eq!(
             fresh.as_slice(),

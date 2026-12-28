@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
+mod df_portable;
 
 /// `thread::current().id()` of the game-tick thread, installed when the tick
 /// loop spawns so populate passes executing on the tick thread are measurable
@@ -3571,7 +3572,7 @@ struct LazySdb<'a> {
     min_checked: i32,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AqSecUniform {
     Unknown,
     /// Mixed aquifer levels with known maximum `lvl_y` across all covering cells.
@@ -9117,14 +9118,21 @@ impl DfCols {
         z: i32,
         sc: &mut DfColScratch,
     ) -> [f64; DF4] {
-        #[cfg(target_arch = "x86_64")]
-        {
-            if self.slots <= DF4_SLOTS && !df4_disabled() && df4_avx2() {
-                // SAFETY: `df4_avx2` proved the feature is present at runtime,
-                // and `slots <= DF4_SLOTS` bounds the vector stack.
+        if self.slots <= DF4_SLOTS && !df4_disabled() {
+            #[cfg(target_arch = "x86_64")]
+            if df4_avx2() {
+                // SAFETY: `df4_avx2` proved AVX2 at runtime, and `slots <= DF4_SLOTS` bounds `st`.
                 if let Some(v) = unsafe { run4y_avx2(ops, &sc.v2, g, None, x, y0, ystep, z) } {
                     return v;
                 }
+            } else if let Some(v) =
+                df_portable::run4y_portable(ops, &sc.v2, g, None, x, y0, ystep, z)
+            {
+                return v;
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            if let Some(v) = df_portable::run4y_portable(ops, &sc.v2, g, None, x, y0, ystep, z) {
+                return v;
             }
         }
         std::array::from_fn(|k| self.eval(ops, g, x, y0 + (k as i32) * ystep, z, sc))
@@ -9254,11 +9262,12 @@ pub fn df4_test_force_scalar(on: bool) {
     DF4_TEST_SCALAR.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Does this CPU have the vector arm? Asked once; a host without AVX2 keeps the scalar path.
+/// Does this CPU have AVX2 (and portable override is not forced)?
 #[cfg(target_arch = "x86_64")]
 fn df4_avx2() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
+    !df_portable::df4_force_portable()
+        && *ON.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
 }
 
 // ---------- Layer A2-c: the eight-lane density evaluator ----------
@@ -9288,10 +9297,11 @@ fn df8_disabled() -> bool {
 #[cfg(target_arch = "x86_64")]
 fn df8_avx512() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512dq")
-    })
+    !df_portable::df4_force_portable()
+        && *ON.get_or_init(|| {
+            std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512dq")
+        })
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -9329,19 +9339,24 @@ impl DfProg {
     /// `MEGU_DF_INTERP=1`), so both arms here are programs: the vector one where the CPU
     /// and the program allow it, and otherwise the same four positions one at a time.
     fn eval_x4(&self, g: &Gen, cc: Option<&ChunkCols>, x: i32, y: i32, z: i32) -> [f64; DF4] {
-        #[cfg(target_arch = "x86_64")]
-        {
-            if self.slots <= DF4_SLOTS && !df4_disabled() && df4_avx2() {
-                // SAFETY: `df4_avx2` proved the feature is present at runtime.
-                if let Some(v) = unsafe { run4_avx2(self, g, cc, x, y, z) } {
-                    if m3_on() {
-                        m3_inc(M3_DF4_VEC);
-                    }
-                    return v;
-                }
+        if self.slots <= DF4_SLOTS && !df4_disabled() {
+            #[cfg(target_arch = "x86_64")]
+            let vec_res = if df4_avx2() {
+                // SAFETY: `df4_avx2` proved AVX2 at runtime.
+                unsafe { run4_avx2(self, g, cc, x, y, z) }
+            } else {
+                df_portable::run4_portable(self, g, cc, x, y, z)
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let vec_res = df_portable::run4_portable(self, g, cc, x, y, z);
+            if let Some(v) = vec_res {
                 if m3_on() {
-                    m3_inc(M3_DF4_BAIL);
+                    m3_inc(M3_DF4_VEC);
                 }
+                return v;
+            }
+            if m3_on() {
+                m3_inc(M3_DF4_BAIL);
             }
         }
         let mut out = [0.0f64; DF4];
@@ -13386,6 +13401,7 @@ struct SurfMatsCell {
     rd: std::sync::OnceLock<Box<[i32]>>,
     base_surf: [std::sync::atomic::AtomicI16; 256],
     base_wtop: [std::sync::atomic::AtomicI16; 256],
+    aq_uniform: [AtomicU64; 64],
     cx: i32,
     cz: i32,
 }
@@ -13398,6 +13414,7 @@ impl SurfMatsCell {
             rd: std::sync::OnceLock::new(),
             base_surf: std::array::from_fn(|_| std::sync::atomic::AtomicI16::new(i16::MIN)),
             base_wtop: std::array::from_fn(|_| std::sync::atomic::AtomicI16::new(i16::MIN)),
+            aq_uniform: std::array::from_fn(|_| AtomicU64::new(0)),
             cx,
             cz,
         }
@@ -15540,7 +15557,7 @@ impl Gen {
             if self.aq.is_none() {
                 sy >= self.sea && sy >= -54
             } else if sy >= self.sea && sy >= -53 {
-                aq_uniform = self.aq_section_uniform_halves(cx, sy, cz);
+                aq_uniform = self.aq_section_uniform_halves_cached(cc, cx, sy, cz);
                 half_all_air(aq_uniform[0], sy) && half_all_air(aq_uniform[1], sy + 8)
             } else {
                 false
@@ -15631,7 +15648,7 @@ impl Gen {
             && matches!(aq_uniform[0], AqSecUniform::Unknown)
             && self.upper_bound_interp.is_some()
         {
-            aq_uniform = self.aq_section_uniform_halves(cx, sy, cz);
+            aq_uniform = self.aq_section_uniform_halves_cached(cc, cx, sy, cz);
         }
         if !wg_count()
             && cc.cell_w == 4
@@ -16028,7 +16045,7 @@ impl Gen {
                                     }
                                     if in_y_window && y >= -53 {
                                         if matches!(aq_uniform[0], AqSecUniform::Unknown) {
-                                            aq_uniform = self.aq_section_uniform_halves(cx, sy, cz);
+                                            aq_uniform = self.aq_section_uniform_halves_cached(cc, cx, sy, cz);
                                         }
                                         let cur_aq_u = aq_uniform[yi_rel];
                                         if let AqSecUniform::MixedMaxY(max_lvl_y) = cur_aq_u {
@@ -16155,7 +16172,7 @@ impl Gen {
                             }
                             if in_y_window && y >= -53 {
                                 if matches!(aq_uniform[0], AqSecUniform::Unknown) {
-                                    aq_uniform = self.aq_section_uniform_halves(cx, sy, cz);
+                                    aq_uniform = self.aq_section_uniform_halves_cached(cc, cx, sy, cz);
                                 }
                                 let cur_aq_u = aq_uniform[yi_rel];
                                 if let AqSecUniform::MixedMaxY(max_lvl_y) = cur_aq_u {
@@ -17146,8 +17163,6 @@ impl Gen {
         let last = nx - 1;
         for zi in 0..nx {
             let bz = (cz * 16 + (zi as i32) * self.noise_cell_w) as f64 * xzs;
-            let vz8 = [bz; 8];
-            let vz4 = [bz; 4];
             for xi in 0..nx {
                 let col_base = (zi * nx + xi) * ny;
                 if zi == 0 {
@@ -17188,8 +17203,6 @@ impl Gen {
                     continue;
                 }
                 let bx = (cx * 16 + (xi as i32) * self.noise_cell_w) as f64 * xzs;
-                let vx8 = [bx; 8];
-                let vx4 = [bx; 4];
                 let mut i = 0usize;
                 while i + 8 <= n_act {
                     let vy8 = [
@@ -17202,7 +17215,7 @@ impl Gen {
                         active_y[i + 6],
                         active_y[i + 7],
                     ];
-                    let nv = noise.eval_x8_uncached(vx8, vy8, vz8);
+                    let nv = noise.eval_x8_ycol_uncached(bx, vy8, bz);
                     for k in 0..8 {
                         cells[col_base + active_yi[i + k]] = apply(nv[k]);
                     }
@@ -17215,7 +17228,7 @@ impl Gen {
                         active_y[i + 2],
                         active_y[i + 3],
                     ];
-                    let nv = noise.eval_x4_uncached(vx4, vy4, vz4);
+                    let nv = noise.eval_x4_ycol_uncached(bx, vy4, bz);
                     for k in 0..4 {
                         cells[col_base + active_yi[i + k]] = apply(nv[k]);
                     }
@@ -17960,7 +17973,6 @@ impl Gen {
         // calling `block_density_x8` or `aq_state_fast`. Replay only the very last skipped
         // cell at the end if no later real aquifer call overwrote `self.aq_sched`
         // (preserving `cc.carve_sched` bit for bit).
-        let mut sec_uniform = [AqSecUniform::Unknown; 64];
         let mut last_skipped: Option<(i32, i32, i32)> = None;
         // `prelim_est` is constant across each 4x4 quart cell `(x >> 2, z >> 2)`, so
         // precompute the 16 quart caps once per chunk instead of 256 per-column lookups.
@@ -18013,17 +18025,8 @@ impl Gen {
                                 let half = ((yy & 15) >> 3) as usize;
                                 let hi = (si << 1) | half;
                                 let half_y = sec_y + (half as i32) * 8;
-                                if yy >= -53 && hi < sec_uniform.len() && sec_y + 15 <= top {
-                                    let u = match sec_uniform[hi] {
-                                        AqSecUniform::Unknown => {
-                                            let [u0, u1] =
-                                                self.aq_section_uniform_halves(cx, sec_y, cz);
-                                            sec_uniform[si << 1] = u0;
-                                            sec_uniform[(si << 1) | 1] = u1;
-                                            if half == 0 { u0 } else { u1 }
-                                        }
-                                        other => other,
-                                    };
+                                if yy >= -53 && hi < cc.mats.aq_uniform.len() && sec_y + 15 <= top {
+                                    let u = self.aq_section_uniform_half_cached(cc, cx, sec_y, cz, half);
                                     match u {
                                         AqSecUniform::Uniform((lvl_y, lvl_kind)) => {
                                             if yy >= lvl_y {
@@ -18277,7 +18280,6 @@ impl Gen {
             let water_is_fluid = g.is_fluid_state(water_st);
             let lava_is_air = lava_st == 0 || reg.is_some_and(|r| r.is_air(lava_st));
             let lava_is_fluid = g.is_fluid_state(lava_st);
-            let mut sec_uniform = [AqSecUniform::Unknown; 64];
             let can_strip = no_count
                 && cc.cell_w == 4
                 && cc.cell_h == 8
@@ -18478,19 +18480,10 @@ impl Gen {
                                     let hi = (si << 1) | half;
                                     if y >= -53
                                         && y >= g.min_y
-                                        && hi < sec_uniform.len()
+                                        && hi < cc.mats.aq_uniform.len()
                                         && sec_y + 15 <= top
                                     {
-                                        let u = match sec_uniform[hi] {
-                                            AqSecUniform::Unknown => {
-                                                let [u0, u1] =
-                                                    g.aq_section_uniform_halves(cx, sec_y, cz);
-                                                sec_uniform[si << 1] = u0;
-                                                sec_uniform[(si << 1) | 1] = u1;
-                                                if half == 0 { u0 } else { u1 }
-                                            }
-                                            other => other,
-                                        };
+                                        let u = g.aq_section_uniform_half_cached(cc, cx, sec_y, cz, half);
                                         match u {
                                             AqSecUniform::Uniform(_) => true,
                                             AqSecUniform::MixedMaxY(max_lvl_y) => {
@@ -18570,19 +18563,10 @@ impl Gen {
                                 let hi = (si << 1) | half;
                                 if y >= -53
                                     && y >= g.min_y
-                                    && hi < sec_uniform.len()
+                                    && hi < cc.mats.aq_uniform.len()
                                     && sec_y + 15 <= top
                                 {
-                                    let u = match sec_uniform[hi] {
-                                        AqSecUniform::Unknown => {
-                                            let [u0, u1] =
-                                                g.aq_section_uniform_halves(cx, sec_y, cz);
-                                            sec_uniform[si << 1] = u0;
-                                            sec_uniform[(si << 1) | 1] = u1;
-                                            if half == 0 { u0 } else { u1 }
-                                        }
-                                        other => other,
-                                    };
+                                    let u = g.aq_section_uniform_half_cached(cc, cx, sec_y, cz, half);
                                     match u {
                                         AqSecUniform::MixedMaxY(max_lvl_y)
                                             if y >= max_lvl_y.saturating_add(5) =>

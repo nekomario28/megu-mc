@@ -331,6 +331,26 @@ fn clear_live_world_state_for_load() {
 
 /// Save the live world into `dir` using pure Vanilla 1.21.1 Anvil persistence.
 fn save_world_in(dir: &std::path::Path) -> std::io::Result<()> {
+    save_world_in_guarded(dir, None, false).map(|_| ())
+}
+
+/// Atomically check `LAST_SAVED_EPOCH` under `SAVE_WRITER`, persist when still
+/// dirty (or when `require_level_dat` sees no `level.dat`), and advance
+/// `LAST_SAVED_EPOCH` before releasing `SAVE_WRITER`. Prevents TOCTOU duplicate
+/// saves when disconnect autosave and `SIGTERM` shutdown overlap.
+fn save_world_in_if_dirty(
+    dir: &std::path::Path,
+    min_epoch: u64,
+    require_level_dat: bool,
+) -> std::io::Result<bool> {
+    save_world_in_guarded(dir, Some(min_epoch), require_level_dat)
+}
+
+fn save_world_in_guarded(
+    dir: &std::path::Path,
+    dirty_gate: Option<u64>,
+    require_level_dat: bool,
+) -> std::io::Result<bool> {
     if SAVE_GUARD.with(|guard| guard.get()) {
         return Err(std::io::Error::other(
             "world save called inside an ownership transition",
@@ -338,6 +358,13 @@ fn save_world_in(dir: &std::path::Path) -> std::io::Result<()> {
     }
     let _writer = SAVE_WRITER
         .lock_unpoison();
+    if let Some(min_epoch) = dirty_gate {
+        let already_saved = LAST_SAVED_EPOCH.load(Ordering::Acquire) >= min_epoch;
+        if already_saved && (!require_level_dat || dir.join("level.dat").is_file()) {
+            return Ok(false);
+        }
+    }
+    let epoch_at_save = WORLD_PERSIST_DIRTY_EPOCH.load(Ordering::Acquire);
     let _session_lock = lock_world_save_dir(dir).map_err(std::io::Error::other)?;
     with_save_guard(|| {
         materialize_pending_generation();
@@ -346,8 +373,12 @@ fn save_world_in(dir: &std::path::Path) -> std::io::Result<()> {
             write_atomic_file(&dir.join("create_factory.bin"), &bytes)
                 .map_err(std::io::Error::other)?;
         }
-        Ok(())
-    })
+        Ok::<(), std::io::Error>(())
+    })?;
+    if let Some(min_epoch) = dirty_gate {
+        note_world_saved_through(epoch_at_save.max(min_epoch));
+    }
+    Ok(true)
 }
 
 /// Save the live world into [`world_save_dir`], logging any error.

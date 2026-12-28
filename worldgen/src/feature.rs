@@ -12857,8 +12857,7 @@ pub fn carve_ring(g: &mut Gen, sx: i32, sz: i32) {
 /// function with one argument different (a test can compare them in one process: the
 /// environment is read once per call site and cannot be changed after that).
 fn carve_ring_with(g: &mut Gen, sx: i32, sz: i32, jobs: usize) {
-    // The chunk itself first, then the ring in the `(dx, dz)` scan order of the
-    // double loop it replaces — a fixed 9-cell walk needs no allocation.
+    // The chunk itself first, then the ring in `(dx, dz)` order.
     let order = [
         (sx, sz),
         (sx - 1, sz - 1),
@@ -12872,13 +12871,13 @@ fn carve_ring_with(g: &mut Gen, sx: i32, sz: i32, jobs: usize) {
     ];
     // A diagnostic that prints per-cell lines is ordered by the carver call it came from, so
     // it runs on one thread: interleaved lines from eight workers would not be the same trace.
-    if jobs <= 1 || carver_diag_env() {
+    if carver_diag_env() {
         for (tx, tz) in order {
             apply_carvers(g, tx, tz);
         }
         return;
     }
-    carve_batch(g, &order, jobs, None);
+    carve_batch(g, &order, jobs.max(1), None);
 }
 
 /// `true` when a carver diagnostic that prints per-carver or per-cell lines is on.
@@ -12937,16 +12936,18 @@ pub fn carve_batch(
         }
     }
     if claims.len() < 2 {
-        // The claim is already made, so the chunks cannot go through `apply_carvers` again
-        // (it would see its own claim and return): carve them here instead.
         for (tx, tz) in claims {
-            carve_claimed(g, tx, tz);
+            carve_claimed(g, tx, tz, None);
         }
         return warm_cold_starts(jobs, starts);
     }
-    // Resolve every origin the batch will read once, up front, then share the answer. Workers no
-    // longer recompute 289 `biome_name_at` calls each on a cold thread-local cache.
     let grid = build_origin_grid(g, &claims, jobs);
+    if jobs <= 1 {
+        for (tx, tz) in claims {
+            carve_claimed(g, tx, tz, Some(&grid));
+        }
+        return warm_cold_starts(jobs, starts);
+    }
     let jobs = jobs.min(claims.len().max(starts.map_or(0, ColdStarts::len)));
     let mut results: Vec<Option<CarveSlot>> = claims.iter().map(|_| None).collect();
     let cold_starts_cpu_ns = {
@@ -13117,7 +13118,7 @@ pub fn carve_batch(
             }
             Some(CarveSlot::NoColumns) => {}
             // A worker panicked: the claim is ours, so the chunk is carved here instead.
-            None => carve_claimed(g, tx, tz),
+            None => carve_claimed(g, tx, tz, Some(&grid)),
         }
     }
     if !pre_cols.is_empty() {
@@ -13195,18 +13196,15 @@ enum CarveSlot {
     NoColumns,
 }
 
-/// Carve one already-claimed chunk on the owner and commit it, timed as one carver call.
-///
-/// This is the arm a single-claim ring takes, and the fallback a panicking worker leaves
-/// behind; the timing covers the column build too, which is what the worker side times.
-fn carve_claimed(g: &mut Gen, tx: i32, tz: i32) {
+/// Carve one already-claimed chunk on the owner thread and commit it.
+fn carve_claimed(g: &mut Gen, tx: i32, tz: i32, grid: Option<&OriginGrid>) {
     let t0 = crate::worldgen::m3_start();
     let Some(cc) = g.cols(tx, tz) else {
         return;
     };
     let out = CARVE_SCRATCH.with(|s| {
         let mut scratch = s.borrow_mut();
-        compute_carve_chunk(g, None, None, &cc, tx, tz, &mut scratch)
+        compute_carve_chunk(g, None, grid, &cc, tx, tz, &mut scratch)
     });
     crate::worldgen::m3_elapsed(
         crate::worldgen::M3_CARVER_NS,
@@ -15346,7 +15344,7 @@ pub fn populate(g: &mut Gen, sx: i32, sz: i32) {
             };
             let stats = precarve_order(g, &pending, jobs);
             let t1 = t0.map(|_| std::time::Instant::now());
-            if pending.len() >= 4 {
+            if jobs > 1 && pending.len() >= 4 {
                 let _ = populate_parallel(g, &pending, jobs);
                 if let (Some(t0), Some(t1)) = (t0, t1) {
                     // `precarve` is now the wall time of the fused stage, and

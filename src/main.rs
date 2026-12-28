@@ -32743,11 +32743,15 @@ fn autosave_world() {
         return;
     }
     let dir = world_save_dir();
-    if let Err(error) = save_world_in(&dir) {
-        eprintln!("[spine] WORLD SAVE FAILED ({}): {error}", dir.display());
-        return;
+    match save_world_in_if_dirty(&dir, dirty, false) {
+        Ok(true) => {}
+        Ok(false) => {
+            AUTOSAVE_SKIPPED_UNCHANGED.fetch_add(1, Ordering::Relaxed);
+        }
+        Err(error) => {
+            eprintln!("[spine] WORLD SAVE FAILED ({}): {error}", dir.display());
+        }
     }
-    note_world_saved_through(dirty);
 }
 
 /// Graceful-stop save: skip duplicate pass when the Anvil world on disk already
@@ -32763,14 +32767,8 @@ fn shutdown_world_save() {
     }
     let epoch_at_start = WORLD_PERSIST_DIRTY_EPOCH.load(Ordering::Acquire);
     let dir = world_save_dir();
-    if LAST_SAVED_EPOCH.load(Ordering::Acquire) >= epoch_at_start
-        && dir.join("level.dat").is_file()
-    {
-        return;
-    }
-    match save_world_in(&dir) {
-        Ok(()) => note_world_saved_through(epoch_at_start),
-        Err(error) => eprintln!("[spine] WORLD SAVE FAILED ({}): {error}", dir.display()),
+    if let Err(error) = save_world_in_if_dirty(&dir, epoch_at_start, true) {
+        eprintln!("[spine] WORLD SAVE FAILED ({}): {error}", dir.display());
     }
 }
 
@@ -36900,11 +36898,7 @@ fn main() {
             // clamped up from there. The cap of 512 chunks bounds one parallel
             // arm's `out` tail at 512 * sections * 16 KiB, which is why the
             // group size, not the worker count, decides that peak.
-            let group_size = if dump_workers > 1 {
-                (dump_workers * 20).clamp(terrain_group(dump_workers), 512)
-            } else {
-                terrain_group(dump_workers)
-            };
+            let group_size = (dump_workers * 64).clamp(64, 512);
             let mut prefetched_keys: HashSet<(i32, i32)> = HashSet::new();
             let mut t_pref_ns = 0u128;
             let mut t_pop_ns = 0u128;

@@ -1,4 +1,5 @@
 //! Seeded generation mathematics; no terrain, registry or world-state owner.
+mod perlin_batch;
 
 // ---------- MD5 (name -> 128-bit seed) ----------
 
@@ -722,21 +723,19 @@ impl Perlin {
         self.sample_lerp(fx, fy, fz, rx, ry, rz, ry)
     }
 
-    /// Four scalar [`Perlin::get`] values, bit for bit. The coordinate wrap, the
-    /// permutation hashes and the eight gradient dots are the same scalar operations
-    /// (in the same order); only `smooth` and `lerp3`'s seven stages run across four
-    /// `__m256d` lanes. No FMA: the vector operations are plain mul/add/sub, so no
-    /// operand is rounded differently from the scalar path.
+    /// Four scalar [`Perlin::get`] values, bit for bit (AVX2 or safe portable 4-lane).
     pub fn get_4(&self, x: [f64; 4], y: [f64; 4], z: [f64; 4]) -> [f64; 4] {
         #[cfg(target_arch = "x86_64")]
         {
             static AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            if *AVX2.get_or_init(|| std::arch::is_x86_feature_detected!("avx2")) {
+            if !perlin_batch::perlin_force_portable()
+                && *AVX2.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
+            {
                 // SAFETY: AVX2 was just detected at runtime.
                 return unsafe { self.get_4_avx2(x, y, z) };
             }
         }
-        std::array::from_fn(|k| self.get(x[k], y[k], z[k]))
+        self.get_4_portable(x, y, z)
     }
 
     /// AVX2 kernel behind [`Perlin::get_4`].
@@ -903,19 +902,17 @@ impl Perlin {
         std::mem::transmute::<__m256d, [f64; 4]>(r)
     }
 
-    /// Eight scalar [`Perlin::get`] values, bit for bit. Layer A2-c: the same contract as
-    /// [`Perlin::get_4`], but on one AVX-512 `__m512d`. The wrap, permutation hashes and eight
-    /// gradient dots stay scalar (same order); only `smooth` and `lerp3`'s seven stages run
-    /// across lanes. No FMA is enabled on the kernel, so every add/mul/sub rounds exactly as
-    /// the scalar helper does. A host without AVX-512F/DQ keeps the two-`get_4` path.
+    /// Eight scalar [`Perlin::get`] values, bit for bit (AVX-512 or two `get_4` passes).
     pub fn get_8(&self, x: [f64; 8], y: [f64; 8], z: [f64; 8]) -> [f64; 8] {
         #[cfg(target_arch = "x86_64")]
         {
             static AVX512: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            if *AVX512.get_or_init(|| {
-                std::arch::is_x86_feature_detected!("avx512f")
-                    && std::arch::is_x86_feature_detected!("avx512dq")
-            }) {
+            if !perlin_batch::perlin_force_portable()
+                && *AVX512.get_or_init(|| {
+                    std::arch::is_x86_feature_detected!("avx512f")
+                        && std::arch::is_x86_feature_detected!("avx512dq")
+                })
+            {
                 // SAFETY: both AVX-512 features were just detected at runtime.
                 return unsafe { self.get_8_avx512(x, y, z) };
             }

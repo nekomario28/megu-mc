@@ -710,6 +710,9 @@ impl StreamJob for WorldGenJob {
     /// arm but for one chunk and without a nested `bg_scope!` fanout: the queue
     /// itself is the parallelism, so each prepare is a single scratch generator.
     fn prepare(&self, key: GenKey) -> Result<PreparedChunk, ()> {
+        if crate::shutdown_requested() {
+            return Err(());
+        }
         let (dim, cx, cz) = key;
         let generation = crate::current_gen_seq();
         let (lo, hi) = (dim.min_y(), dim.min_y() + dim.height() - 16);
@@ -760,6 +763,9 @@ impl StreamJob for WorldGenJob {
     /// keeps the "published before the frame build asks" guarantee the
     /// synchronous commit gave.
     fn commit(&self, key: GenKey, prepared: PreparedChunk, ticket: Ticket) -> CommitDisposition {
+        if crate::shutdown_requested() {
+            return CommitDisposition::Resolve(false);
+        }
         let (dim, cx, cz) = key;
         let min_y = dim.min_y();
         let top = min_y + dim.height();
@@ -786,6 +792,12 @@ impl StreamJob for WorldGenJob {
         &self,
         items: Vec<(GenKey, PreparedChunk, Ticket)>,
     ) -> Vec<(Ticket, CommitDisposition)> {
+        if crate::shutdown_requested() {
+            return items
+                .into_iter()
+                .map(|(_, _, ticket)| (ticket, CommitDisposition::Resolve(false)))
+                .collect();
+        }
         let Some(&((dim, _, _), _, _)) = items.first() else {
             return Vec::new();
         };
