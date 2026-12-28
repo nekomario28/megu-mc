@@ -2437,14 +2437,15 @@ fn apply_anvil_import(report: &AnvilImportReport) {
     if let Some(level) = &report.level {
         anvil_apply_level_dat(level);
     }
-    {
-        let mut w = world().write_all();
-        for chunk in &report.chunks {
-            w.entry((chunk.dim, chunk.cx, chunk.cz))
-                .or_default()
-                .extend(chunk.edits.iter().map(|(&k, &v)| (k, v)));
-        }
-    }
+    world().import_chunks(
+        report
+            .chunks
+            .iter()
+            .map(|chunk| ((chunk.dim, chunk.cx, chunk.cz), &chunk.edits)),
+        || {
+            let _ = clear_derived_chunk_caches();
+        },
+    );
     for chunk in &report.chunks {
         apply_chunk_block_entities(chunk.dim, &chunk.block_entities);
     }

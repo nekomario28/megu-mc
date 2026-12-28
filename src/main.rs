@@ -8,7 +8,7 @@ use crate::worldgen::DimId;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::{Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Mutex, OnceLock, RwLock, RwLockReadGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 mod async_chunk_delivery;
@@ -46,6 +46,10 @@ use megu_worldgen::pack_source::{
 mod stream_gen;
 mod tick_stats;
 mod tick_workers;
+mod world_overlay;
+use world_overlay::{
+    ChunkShardMap, DimChunkKey, MAP_SHARDS, ShardedChunks, chunk_shard_of, world,
+};
 pub(crate) use megu_worldgen::trace_env;
 // Zero-JVM Tier-2 mods: the production host ABI, the boot-time `.class` →
 // `.wasm` pass and the plugin supervisor on the tick/event seams. Compiled only
@@ -220,13 +224,6 @@ mod main_wire_subsystem_tests {
 /// A chunk column, for the maps keyed by chunk rather than by block.
 #[cfg(test)]
 type ChunkKey = (i32, i32);
-/// A chunk column *in a named dimension*: the key of the `WORLD` block overlay.
-///
-/// An overlay entry is an edit that replaced terrain, so it belongs to the dimension whose
-/// generator that cell would otherwise have come from. Keyed by chunk alone, a Nether edit and
-/// an Overworld edit of the same `(cx, cz)` are one entry, and whichever was written last answers
-/// for both — the Nether's netherrack appears in the Overworld, or the edit is simply lost.
-type DimChunkKey = (DimId, i32, i32);
 /// A block position *in a named dimension*: the key of the block-scoped registries below. Keyed by
 /// `(x, y, z)` alone, a Nether edit and an Overworld edit at the same coordinates are one entry.
 type DimBlockPos = (DimId, i32, i32, i32);
@@ -13841,8 +13838,7 @@ fn live_mob_breed(mob: &Mob, mate: &Mob, dim: DimId, a: (f64, f64, f64), b: (f64
 }
 
 // ---------- world ----------
-// overlay edits: (dim,cx,cz) -> { packed_local_idx -> blockstate }
-static WORLD: OnceLock<ShardedChunks<HashMap<u32, u32>>> = OnceLock::new();
+// overlay edits live inside `world_overlay::WorldOverlay` (sealed write API).
 /// Wait/hold split for the two locks the tick thread and the connection thread share.
 ///
 /// The tick profile put 10.8 ms of an 11.4 ms tick body in `environment`, a step that
@@ -13930,18 +13926,6 @@ fn timed_world_read(
     }
 }
 
-/// One shard of a [`ShardedChunks`]: `(dim, cx, cz)` keys hashed by the seedless
-/// `CoordHasher` instead of `RandomState`'s SipHash13.
-///
-/// The key is already three integers the caller mixed before it got here, so the
-/// finalisation SipHash13 pays for buys nothing: a per-cell block read took the
-/// shard's read lock and then ~13 rounds of a keyed hash over 12 bytes. The
-/// [`megu_core::coords::CoordHasher`] multiplicative mix is one multiply-and-xor
-/// chain, has no per-process seed, and — because it is seedless — makes the
-/// shard's iteration order identical on every run and every replica, which is
-/// what deterministic replay and checksum comparison need.
-type ChunkShardMap<V> = megu_core::coords::CoordMap<DimChunkKey, V>;
-
 /// A `(i32, i32)` chunk-keyed set hashed by the seedless
 /// [`megu_core::coords::CoordHasher`] instead of SipHash13.
 ///
@@ -13953,256 +13937,6 @@ type ChunkShardMap<V> = megu_core::coords::CoordMap<DimChunkKey, V>;
 /// — the property deterministic replay compares against.
 type CoordSet<K> = megu_core::coords::CoordSet<K>;
 
-/// Independent lock domains a `ShardedChunks` spreads its entries across.
-///
-/// 64 keeps the shard count a power of two (the index is a hash mask) while
-/// being far wider than any realistic concurrent-reader count: the tick
-/// thread, mob workers, connection threads, the light worker and the
-/// stream_gen committer almost never wait on the same domain.
-const MAP_SHARDS: usize = 64;
-
-/// One lock domain of a `ShardedChunks`.
-///
-/// `repr(align(128))` pads the shard so its lock word occupies a cache line of
-/// its own — 128 covers the 128-byte lines Apple Silicon uses, and a 64-byte
-/// x86 line still holds exactly one lock word. Without it, a write lock on
-/// one shard would invalidate the line a neighbouring shard's readers are
-/// hammering, re-creating the global-mutex contention the sharding removed.
-#[repr(align(128))]
-struct Shard<T> {
-    lock: RwLock<T>,
-}
-
-/// Shard index for a chunk key: a multiplicative mix of `(dim, cx, cz)` so
-/// adjacent chunks — the common neighbour scans — land on different locks.
-#[inline]
-fn chunk_shard_of(key: &DimChunkKey) -> usize {
-    let (dim, cx, cz) = *key;
-    let mut h = (cx as u32 as u64)
-        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        .rotate_left(31)
-        ^ (cz as u32 as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
-        ^ (dim.raw() as u64).wrapping_mul(0x1656_67B1_9E37_79F9);
-    h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
-    h ^= h >> 33;
-    (h as usize) & (MAP_SHARDS - 1)
-}
-
-/// Read guards over every shard, taken in index order.
-///
-/// This is the consistent whole-map view the old single `Mutex` gave callers
-/// that iterate or copy the world overlay: every shard stays readable, and a
-/// writer anywhere waits. Acquired in index order, and only ever *after* a
-/// caller that holds no shard locks, so it cannot deadlock against a per-key
-/// `read`/`write`.
-struct ShardsRead<'a, V> {
-    guards: [RwLockReadGuard<'a, ChunkShardMap<V>>; MAP_SHARDS],
-}
-
-impl<V> ShardsRead<'_, V> {
-    fn get(&self, key: &DimChunkKey) -> Option<&V> {
-        self.guards[chunk_shard_of(key)].get(key)
-    }
-    fn len(&self) -> usize {
-        self.guards.iter().map(|g| g.len()).sum()
-    }
-    fn iter(&self) -> impl Iterator<Item = (&DimChunkKey, &V)> + '_ {
-        self.guards.iter().flat_map(|g| g.iter())
-    }
-    fn keys(&self) -> impl Iterator<Item = &DimChunkKey> + '_ {
-        self.guards.iter().flat_map(|g| g.keys())
-    }
-    /// Owned copy of the union — the `guard.clone()` analogue for the
-    /// whole-map view.
-    #[cfg(all(test, megu_vanilla_data))]
-    fn to_map(&self) -> HashMap<DimChunkKey, V>
-    where
-        V: Clone,
-    {
-        self.iter().map(|(k, v)| (*k, v.clone())).collect()
-    }
-}
-
-/// Write guards over every shard, taken in index order. The union view a
-/// whole-map mutation (bulk fixture write, snapshot restore) needs.
-struct ShardsWrite<'a, V> {
-    guards: [RwLockWriteGuard<'a, ChunkShardMap<V>>; MAP_SHARDS],
-}
-
-impl<V> ShardsWrite<'_, V> {
-    #[cfg(test)]
-    fn get_mut(&mut self, key: &DimChunkKey) -> Option<&mut V> {
-        self.guards[chunk_shard_of(key)].get_mut(key)
-    }
-    fn entry(&mut self, key: DimChunkKey) -> std::collections::hash_map::Entry<'_, DimChunkKey, V> {
-        self.guards[chunk_shard_of(&key)].entry(key)
-    }
-    #[cfg(test)]
-    fn insert(&mut self, key: DimChunkKey, value: V) -> Option<V> {
-        self.guards[chunk_shard_of(&key)].insert(key, value)
-    }
-    fn clear(&mut self) {
-        for g in self.guards.iter_mut() {
-            g.clear();
-        }
-    }
-    #[cfg(all(test, megu_vanilla_data))]
-    fn remove(&mut self, key: &DimChunkKey) -> Option<V> {
-        self.guards[chunk_shard_of(key)].remove(key)
-    }
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.guards.iter().map(|g| g.len()).sum()
-    }
-    #[cfg(test)]
-    fn drain_into(&mut self, out: &mut HashMap<DimChunkKey, V>) {
-        for g in self.guards.iter_mut() {
-            out.extend(g.drain());
-        }
-    }
-    #[cfg(test)]
-    fn restore(&mut self, map: HashMap<DimChunkKey, V>) {
-        self.clear();
-        for (key, value) in map {
-            self.insert(key, value);
-        }
-    }
-}
-
-/// A `DimChunkKey`-keyed map whose entries live behind 64 independent
-/// `RwLock`s instead of one global `Mutex`.
-///
-/// A single-chunk `read`/`write` touches only the shard that owns the key, so
-/// concurrent readers of different chunks share read locks in parallel and a
-/// writer stalls only readers of *its* shard — the contention profile that
-/// the tick thread, mob workers, connection threads, the light worker and
-/// the stream_gen committer need on the per-cell block-read path. Whole-map
-/// consumers (`read_all`/`write_all` and the snapshot helpers) take every
-/// shard in index order, which preserves the serialised view the single
-/// mutex provided.
-struct ShardedChunks<V> {
-    shards: Box<[Shard<ChunkShardMap<V>>; MAP_SHARDS]>,
-}
-
-impl<V> ShardedChunks<V> {
-    fn new() -> Self {
-        Self {
-            shards: Box::new(std::array::from_fn(|_| Shard {
-                lock: RwLock::new(ChunkShardMap::default()),
-            })),
-        }
-    }
-
-    /// Shared read guard for the shard that owns `key`.
-    fn read(&self, key: &DimChunkKey) -> RwLockReadGuard<'_, ChunkShardMap<V>> {
-        self.shards[chunk_shard_of(key)]
-            .lock
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Exclusive write guard for the shard that owns `key`.
-    fn write(&self, key: &DimChunkKey) -> RwLockWriteGuard<'_, ChunkShardMap<V>> {
-        self.shards[chunk_shard_of(key)]
-            .lock
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Read-lock every shard, in index order, for a consistent whole-map view.
-    fn read_all(&self) -> ShardsRead<'_, V> {
-        ShardsRead {
-            guards: std::array::from_fn(|i| {
-                self.shards[i]
-                    .lock
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-            }),
-        }
-    }
-
-    /// Write-lock every shard, in index order, for a whole-map mutation.
-    fn write_all(&self) -> ShardsWrite<'_, V> {
-        ShardsWrite {
-            guards: std::array::from_fn(|i| {
-                self.shards[i]
-                    .lock
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner())
-            }),
-        }
-    }
-
-    fn len(&self) -> usize {
-        self.shards
-            .iter()
-            .map(|s| s.lock.read().unwrap_or_else(|e| e.into_inner()).len())
-            .sum()
-    }
-
-    /// `HashMap::get` on one key, cloning the value out under a read lock.
-    fn get_cloned(&self, key: &DimChunkKey) -> Option<V>
-    where
-        V: Clone,
-    {
-        self.read(key).get(key).cloned()
-    }
-
-    #[cfg(all(test, megu_vanilla_data))]
-    fn contains_key(&self, key: &DimChunkKey) -> bool {
-        self.read(key).contains_key(key)
-    }
-
-    fn insert(&self, key: DimChunkKey, value: V) -> Option<V> {
-        self.write(&key).insert(key, value)
-    }
-
-    fn remove(&self, key: &DimChunkKey) -> Option<V> {
-        self.write(key).remove(key)
-    }
-
-    /// Every key in the map, under per-shard read locks.
-    fn keys(&self) -> Vec<DimChunkKey> {
-        let mut out = Vec::new();
-        for s in self.shards.iter() {
-            out.extend(s.lock.read().unwrap_or_else(|e| e.into_inner()).keys());
-        }
-        out
-    }
-
-    /// An owned copy of the whole map, taken under one consistent read view.
-    fn snapshot(&self) -> HashMap<DimChunkKey, V>
-    where
-        V: Clone,
-    {
-        let all = self.read_all();
-        let mut out = HashMap::with_capacity(all.len());
-        out.extend(all.iter().map(|(k, v)| (*k, v.clone())));
-        out
-    }
-
-    /// `std::mem::take` on the whole map: drain every shard into one map.
-    #[cfg(test)]
-    fn take_all(&self) -> HashMap<DimChunkKey, V> {
-        let mut all = self.write_all();
-        let mut out = HashMap::with_capacity(all.len());
-        all.drain_into(&mut out);
-        out
-    }
-
-    /// Replace the whole map with `map` under write locks on every shard.
-    #[cfg(test)]
-    fn restore_all(&self, map: HashMap<DimChunkKey, V>) {
-        self.write_all().restore(map);
-    }
-
-    /// Remove every entry, under write locks on every shard.
-    fn clear(&self) {
-        self.write_all().clear();
-    }
-
-}
-
 fn timed_region() -> TimedGuard<std::sync::MutexGuard<'static, Region>> {
     let prof = lockprof::enabled();
     let t = prof.then(std::time::Instant::now);
@@ -14213,10 +13947,6 @@ fn timed_region() -> TimedGuard<std::sync::MutexGuard<'static, Region>> {
         held_since: t,
         which: 1,
     }
-}
-
-fn world() -> &'static ShardedChunks<HashMap<u32, u32>> {
-    WORLD.get_or_init(ShardedChunks::new)
 }
 
 /// The Overworld's edits for one chunk, from a held `WORLD` guard.
@@ -14823,16 +14553,16 @@ fn materialize_generation_payloads_for_dim(
                 // eviction. Preserve it in the world, but never undo a user edit.
                 let state = name_to_state("spawner").expect("block registry has spawner");
                 let key = (dim, pos.0 >> 4, pos.2 >> 4);
-                let actual = *world()
-                    .write(&key)
-                    .entry(key)
-                    .or_default()
-                    .entry(local_idx(pos.0, pos.1, pos.2))
-                    .or_insert(state);
+                let actual = world().insert_generated_if_absent_mirrored(
+                    key,
+                    local_idx(pos.0, pos.1, pos.2),
+                    state,
+                    || store_patch(dim, pos.0, pos.1, pos.2, state),
+                );
                 if actual == state {
                     generated_content()
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(|e| e.into_inner())
                         .spawners
                         .entry((dim, pos))
                         .or_insert_with(|| generated_content::spawner_nbt(pos));
@@ -14841,12 +14571,12 @@ fn materialize_generation_payloads_for_dim(
             crate::generation_payload::GenerationPayload::SpawnerEntity(entity_id) => {
                 let state = name_to_state("spawner").expect("block registry has spawner");
                 let key = (dim, pos.0 >> 4, pos.2 >> 4);
-                let actual = *world()
-                    .write(&key)
-                    .entry(key)
-                    .or_default()
-                    .entry(local_idx(pos.0, pos.1, pos.2))
-                    .or_insert(state);
+                let actual = world().insert_generated_if_absent_mirrored(
+                    key,
+                    local_idx(pos.0, pos.1, pos.2),
+                    state,
+                    || store_patch(dim, pos.0, pos.1, pos.2, state),
+                );
                 if actual == state {
                     generated_content()
                         .lock()
@@ -21221,32 +20951,12 @@ fn set_block_if_inner_dim_opts(
         // and its overlay answers `dim_base_state` directly, exactly as before.
         dim_base_state(dim, x, y, z).unwrap_or(0)
     };
-    let (old, was_edited) = {
-        // `WORLD` shard -> `SECTION_STORE.map` shard, the global order. Holding the
-        // overlay shard across `store_patch` is what serialises this write against
-        // a `publish_section` fold of the same chunk, so no edit can fall between
-        // the overlay and the section that stands for it.
-        let mut w = world().write(&key);
-        let c = w.entry(key).or_default();
-        let edited = c.get(&idx).copied();
-        let was_edited = edited.is_some() && dim == DimId::Overworld;
-        let old = edited.unwrap_or(pre_state);
-        if expected.is_some_and(|value| old != value) {
-            return false;
-        }
-        if dim == DimId::Overworld {
-            if !was_edited && st == old {
-                c.remove(&idx);
-            } else {
-                c.insert(idx, st);
-            }
-        } else if st == pre_state {
-            c.remove(&idx);
-        } else {
-            c.insert(idx, st);
-        }
-        store_patch(dim, x, y, z, st);
-        (old, was_edited)
+    let Some((old, was_edited)) =
+        world().write_cell_mirrored(key, idx, pre_state, st, expected, || {
+            store_patch(dim, x, y, z, st);
+        })
+    else {
+        return false;
     };
     if dim == DimId::Overworld
         && was_edited
@@ -21257,12 +20967,7 @@ fn set_block_if_inner_dim_opts(
         // repeats it. The generator read above happens before the shard is taken,
         // and the section already holds `st` from the `store_patch` above, so the
         // overlay is the only copy that needs dropping.
-        let mut w = world().write(&key);
-        if let Some(c) = w.get_mut(&key) {
-            if c.get(&idx).copied() == Some(st) {
-                c.remove(&idx);
-            }
-        }
+        world().prune_cell_if_eq(&key, idx, st);
     }
     // The band is a dimension-keyed write-through view of the chunk. The section
     // store was already mirrored inside the `WORLD` critical section above, so
@@ -21956,25 +21661,12 @@ fn set_blocks_bulk_dim(dim: DimId, edits: &[(i32, i32, i32, u32)]) -> usize {
                     ));
                 }
             }
-            {
-                // `WORLD` shard -> `SECTION_STORE.map` shard: the overlay write and
-                // its mirror are one critical section, so a concurrent
-                // `publish_section` fold cannot land between them.
-                let mut w = world().write(&(dim, cx, cz));
-                let c = w.entry((dim, cx, cz)).or_default();
-                for &(x, y, z, st, cell, base) in &prepared {
-                    let old = c.get(&cell).copied().unwrap_or(base);
-                    if st == base {
-                        c.remove(&cell);
-                    } else {
-                        c.insert(cell, st);
-                    }
-                    if st != old {
-                        changed.push((x, y, z, old, st));
-                    }
-                }
-                store_patch_many(dim, cx, cz, &by_section);
-            }
+            world().write_chunk_bulk_mirrored(
+                (dim, cx, cz),
+                &prepared,
+                &mut changed,
+                || store_patch_many(dim, cx, cz, &by_section),
+            );
             // One band lock for the column's whole edit set: the band is the
             // same write-through view `band_patch_dim` patches per cell. It is
             // taken after the overlay shard is released, because

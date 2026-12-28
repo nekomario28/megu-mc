@@ -15,6 +15,7 @@
       "stream_gen",
       "tick_workers",
       "wasm_host_bridge",
+      "world_overlay",
       "xp_orbs"
     ],
     [
@@ -307,6 +308,10 @@
     ],
     [
       "main",
+      "world_overlay"
+    ],
+    [
+      "main",
       "world_rng"
     ],
     [
@@ -347,6 +352,10 @@
     ],
     [
       "wasm_host_bridge",
+      "worldgen"
+    ],
+    [
+      "world_overlay",
       "worldgen"
     ]
   ],

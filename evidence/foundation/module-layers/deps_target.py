@@ -9,7 +9,7 @@ import depsgx as d
 
 layers = [
     ["main"],
-    ["block_overlay", "chest_loot", "java_compat", "landing", "effects", "minecart", "spawner", "tick_persistence", "stream_gen", "tick_workers", "wasm_host_bridge", "xp_orbs"],
+    ["block_overlay", "world_overlay", "chest_loot", "java_compat", "landing", "effects", "minecart", "spawner", "tick_persistence", "stream_gen", "tick_workers", "wasm_host_bridge", "xp_orbs"],
     ["cached_lookup", "world_rng", "tick_queue", "landing_types", "flowing_fluid", "scheduled_ticks"],
     ["feature", "structure_template"],
     ["tree", "mineshaft"],
@@ -36,7 +36,7 @@ graph = d.ModuleGraph(
         ("tick_persistence", "scheduled_ticks"),
         ("stream_gen", "feature"), ("stream_gen", "worldgen"),
         ("tick_workers", "block_registry"), ("tick_workers", "worldgen"),
-        ("block_overlay", "worldgen"), ("wasm_host_bridge", "worldgen"),
+        ("block_overlay", "worldgen"), ("world_overlay", "worldgen"), ("wasm_host_bridge", "worldgen"),
         ("generated_content", "nbt"),
         ("structure_placement", "generation_math"),
         ("mineshaft_layout", "generation_math"),

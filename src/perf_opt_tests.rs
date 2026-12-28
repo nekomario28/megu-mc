@@ -54,8 +54,7 @@ fn map_chunk_heightmap_snapshot_is_byte_identical_to_per_cell_block_at() {
     for (cx, cz) in [(0, 0), (-3, 7)] {
         let mut gen = GenSources::new();
         let _ = map_chunk(cx, cz, DimId::Overworld, &mut gen);
-        let overlay = WORLD
-            .get_or_init(ShardedChunks::new)
+        let overlay = world()
             .get_cloned(&(DimId::Overworld, cx, cz))
             .unwrap_or_default();
         let store = section_store();

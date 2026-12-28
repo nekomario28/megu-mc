@@ -323,7 +323,9 @@ fn rebuild_derived_indexes() {
 /// Clear live world stores before importing an Anvil world directory so a
 /// reload replaces previous in-memory state cleanly instead of merging into it.
 fn clear_live_world_state_for_load() {
-    world().clear();
+    world().clear_for_world_load(|| {
+        let _ = clear_derived_chunk_caches();
+    });
     falling().lock().unwrap_or_else(|e| e.into_inner()).clear();
     drops().lock().unwrap_or_else(|e| e.into_inner()).clear();
     xps().lock().unwrap_or_else(|e| e.into_inner()).clear();

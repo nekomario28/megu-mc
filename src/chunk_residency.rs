@@ -250,9 +250,7 @@ fn live_resident_chunks() -> HashSet<DimChunkKey> {
 fn park_evicted_chunk(dim: DimId, cx: i32, cz: i32) -> EvictedChunkArchive {
     let in_chunk = |x: i32, z: i32| x >> 4 == cx && z >> 4 == cz;
     let mut archive = EvictedChunkArchive {
-        edits: world()
-            .remove(&(dim, cx, cz))
-            .unwrap_or_default(),
+        edits: world().evict_chunk(&(dim, cx, cz)).unwrap_or_default(),
         ..EvictedChunkArchive::default()
     };
     archive.unified_entities = {
@@ -563,7 +561,7 @@ fn rehydrate_evicted_chunk(dim: DimId, cx: i32, cz: i32) -> bool {
     };
     with_save_guard(|| {
         if !archive.edits.is_empty() {
-            world().insert((dim, cx, cz), archive.edits);
+            world().rehydrate_chunk((dim, cx, cz), archive.edits);
         }
         if !archive.unified_entities.is_empty() {
             let mut wake_furnaces = Vec::new();
