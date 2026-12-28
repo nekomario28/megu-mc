@@ -3134,7 +3134,7 @@ fn live_snow_golem_shear(eid: i32) -> bool {
     if let NativeUtilityState::Snow(snow) = state {
         if snow.shear() {
             let (x, y, z, ..) = *mob.pos.lock_unpoison();
-            if let Some(item) = name_to_item("carved_pumpkin") {
+            if let Some(item) = cached_item_id!("carved_pumpkin") {
                 drop_live_stack_dim(mob.dim, (x, y, z), (item, 1, Vec::new()));
             }
             return true;
@@ -5278,9 +5278,9 @@ fn instantiate_trade_parts(
     roll: u32,
 ) -> Option<MerchantOffer> {
     // As with the original factories, all offers require emeralds in the registry.
-    name_to_item("emerald")?;
+    cached_item_id!("emerald")?;
     let result_item = if result_name == "filled_map" {
-        name_to_item("filled_map").or_else(|| name_to_item("map"))?
+        cached_item_id!("filled_map").or_else(|| cached_item_id!("map"))?
     } else {
         name_to_item(result_name)?
     };
@@ -7988,7 +7988,7 @@ fn live_raid_step() {
             for (eid, dim, center, raider, killer) in defeated {
                 tracked.remove(&eid);
                 if live_raid_captains().lock_unpoison().remove(&eid).is_some() {
-                    if let Some(banner) = name_to_item("ominous_banner") {
+                    if let Some(banner) = cached_item_id!("ominous_banner") {
                         let pos = mobs().lock_unpoison().get(eid)
                             .map(|mob| *mob.pos.lock_unpoison());
                         if let Some((x, y, z, ..)) = pos {

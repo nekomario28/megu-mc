@@ -853,11 +853,11 @@ fn enchant_applicable(item: i64, eid: i64) -> bool {
     // Stripped fallback: damageable items accept unbreaking/mending;
     // weapons/tools/armor accept their usual families.
     let tool_kind_opt = item_tool_kind(item);
-    let bow = item == name_to_item("bow").unwrap_or(-1);
-    let xbow = item == name_to_item("crossbow").unwrap_or(-2);
-    let trident = item == name_to_item("trident").unwrap_or(-3);
-    let rod = item == name_to_item("fishing_rod").unwrap_or(-4);
-    let mace = item == name_to_item("mace").unwrap_or(-5);
+    let bow = item == cached_item_id!("bow").unwrap_or(-1);
+    let xbow = item == cached_item_id!("crossbow").unwrap_or(-2);
+    let trident = item == cached_item_id!("trident").unwrap_or(-3);
+    let rod = item == cached_item_id!("fishing_rod").unwrap_or(-4);
+    let mace = item == cached_item_id!("mace").unwrap_or(-5);
     let armor = (1064..=1115).contains(&item); // leather..netherite armor band
     match eid {
         39 | 22 => tool_max_damage(item).is_some() || tool_kind_opt.is_some() || armor, // unbreaking/mending
@@ -1946,9 +1946,9 @@ fn furnace_tick() {
                         } else if f.output.0 == recipe.item && f.output.2.is_empty() {
                             f.output.1 += 1;
                         }
-                        let wet_sponge = name_to_item("wet_sponge");
-                        let bucket = name_to_item("bucket");
-                        let water_bucket = name_to_item("water_bucket");
+                        let wet_sponge = cached_item_id!("wet_sponge");
+                        let bucket = cached_item_id!("bucket");
+                        let water_bucket = cached_item_id!("water_bucket");
                         if wet_sponge == Some(f.input.0)
                             && f.fuel.1 > 0
                             && bucket == Some(f.fuel.0)
@@ -3002,9 +3002,9 @@ fn furnace_fuel_take_ok(fuel: &Stack) -> bool {
     if fuel.1 == 0 {
         return false;
     }
-    match (name_to_item("bucket"), name_to_item("water_bucket")) {
+    match (cached_item_id!("bucket"), cached_item_id!("water_bucket")) {
         (Some(bucket), Some(water)) => fuel.0 == bucket || fuel.0 == water,
-        _ => fuel.0 == name_to_item("bucket").unwrap_or(-1),
+        _ => fuel.0 == cached_item_id!("bucket").unwrap_or(-1),
     }
 }
 
@@ -3864,7 +3864,7 @@ fn hopper_pull_dim(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
         if src_name == "minecraft:composter"
             && reg.get_prop(src_state, "level").as_deref() == Some("8")
         {
-            if let Some(bone_meal) = name_to_item("bone_meal") {
+            if let Some(bone_meal) = cached_item_id!("bone_meal") {
                 if !hopper_insert_own_one(own_pos, bone_meal, Vec::new()) {
                     return false;
                 }
@@ -4554,7 +4554,7 @@ fn dispense_container_insert(dim: DimId, pos: BlockPos, stack: &Stack) -> bool {
                 }
             }
             for slot in 0..target_limit {
-                if let std::collections::hash_map::Entry::Vacant(entry) = target.entry(slot) {
+                if let megu_core::slot_grid::Entry::Vacant(entry) = target.entry(slot) {
                     entry.insert((*item, 1, comps.clone()));
                     changed.push(target_pos);
                     done = true;
@@ -4936,9 +4936,9 @@ fn dispense_shears(dim: DimId, pos: BlockPos) -> bool {
             // Vanilla `MushroomCow.shear`: converts the mooshroom into a cow
             // and drops 5 red (or brown) mushrooms.
             let mushroom = if is_mooshroom_brown(mob.eid) {
-                name_to_item("brown_mushroom")
+                cached_item_id!("brown_mushroom")
             } else {
-                name_to_item("red_mushroom")
+                cached_item_id!("red_mushroom")
             };
             let _ = convert_live_mob(&mob, dim, animal_etype("cow"));
             if let Some(mush_item) = mushroom {
@@ -4976,7 +4976,7 @@ fn dispense_shears(dim: DimId, pos: BlockPos) -> bool {
             if cleared != state {
                 set_block_dim(dim, pos.0, pos.1, pos.2, cleared);
                 note_block_update_dim(dim, pos.0, pos.1, pos.2, cleared);
-                if let Some(honeycomb) = name_to_item("honeycomb") {
+                if let Some(honeycomb) = cached_item_id!("honeycomb") {
                     drop_spawn_in_dim(
                         dim,
                         DropSpawn {
@@ -5101,13 +5101,13 @@ fn dispense_bucket(dim: DimId, pos: BlockPos, item_name: &str) -> Option<i64> {
         {
             if dim_ultrawarm(dim) {
                 evaporate_water_in_ultrawarm(dim, pos);
-                return name_to_item("bucket");
+                return cached_item_id!("bucket");
             }
             let logged = reg.with_prop(target, "waterlogged", "true");
             if logged != target {
                 set_block_dim(dim, pos.0, pos.1, pos.2, logged);
                 note_block_update_dim(dim, pos.0, pos.1, pos.2, logged);
-                return name_to_item("bucket");
+                return cached_item_id!("bucket");
             }
         }
         if !(reg.is_air(target) || reg.is_replaceable(target)) {
@@ -5115,7 +5115,7 @@ fn dispense_bucket(dim: DimId, pos: BlockPos, item_name: &str) -> Option<i64> {
         }
         if fluid_name == "minecraft:water" && dim_ultrawarm(dim) {
             evaporate_water_in_ultrawarm(dim, pos);
-            return name_to_item("bucket");
+            return cached_item_id!("bucket");
         }
         let base = name_to_state(fluid_name.strip_prefix("minecraft:").unwrap_or(fluid_name))?;
         let source = if fluid_name == "minecraft:powder_snow" {
@@ -5125,7 +5125,7 @@ fn dispense_bucket(dim: DimId, pos: BlockPos, item_name: &str) -> Option<i64> {
         };
         set_block_dim(dim, pos.0, pos.1, pos.2, source);
         note_block_update_dim(dim, pos.0, pos.1, pos.2, source);
-        return name_to_item("bucket");
+        return cached_item_id!("bucket");
     }
     // Empty bucket: drain a waterlogged block or scoop a source fluid / powder snow.
     if reg.get_prop(target, "waterlogged").as_deref() == Some("true") {
@@ -5133,7 +5133,7 @@ fn dispense_bucket(dim: DimId, pos: BlockPos, item_name: &str) -> Option<i64> {
         if drained != target {
             set_block_dim(dim, pos.0, pos.1, pos.2, drained);
             note_block_update_dim(dim, pos.0, pos.1, pos.2, drained);
-            return name_to_item("water_bucket");
+            return cached_item_id!("water_bucket");
         }
     }
     let is_source = reg.get_prop(target, "level").as_deref() == Some("0")
@@ -5391,13 +5391,13 @@ fn dispense_glass_bottle(dim: DimId, front: BlockPos) -> Option<Stack> {
             1.0,
             1.0,
         );
-        let honey = name_to_item("honey_bottle")?;
+        let honey = cached_item_id!("honey_bottle")?;
         return Some((honey, 1u8, Vec::new()));
     }
     if !reg.has_water(target) {
         return None;
     }
-    let potion = name_to_item("potion")?;
+    let potion = cached_item_id!("potion")?;
     Some((potion, 1u8, vec![(COMP_POTION_CONTENTS, water_bottle_contents())]))
 }
 
@@ -5793,7 +5793,7 @@ fn dispense_wither_skeleton_skull(dim: DimId, front: BlockPos) -> bool {
     if !(reg.is_air(old) || reg.is_replaceable(old)) {
         return false;
     }
-    let Some(skull) = name_to_state("wither_skeleton_skull") else {
+    let Some(skull) = cached_state_id!("wither_skeleton_skull") else {
         return false;
     };
     set_block_dim(dim, front.0, front.1, front.2, skull);
@@ -5865,7 +5865,7 @@ fn dispense_water_potion(dim: DimId, front: BlockPos, stack: &Stack) -> Option<S
         1.0,
         1.0,
     );
-    let bottle = name_to_item("glass_bottle")?;
+    let bottle = cached_item_id!("glass_bottle")?;
     Some((bottle, 1u8, Vec::new()))
 }
 
@@ -6856,7 +6856,7 @@ fn furnace_fuel_place_ok(f: &Furnace, item: i64) -> bool {
     if fuel_ticks(item) > 0 {
         return true;
     }
-    match name_to_item("bucket") {
+    match cached_item_id!("bucket") {
         Some(bucket) => item == bucket && f.fuel.0 != bucket,
         None => false,
     }
@@ -7486,7 +7486,7 @@ fn pot_decorations_component_payload(sherds: &[Option<ResourceLocation>; 4]) -> 
         let item = side
             .as_ref()
             .and_then(|id| name_to_item(&id.to_string()))
-            .or_else(|| name_to_item("brick"))
+            .or_else(|| cached_item_id!("brick"))
             .unwrap_or(0);
         write_varint(&mut payload, item);
     }
@@ -11320,7 +11320,7 @@ fn chest_touches_dim(dim: DimId, pos: BlockPos, before: u32, after: u32) -> bool
         })
 }
 
-fn name_to_item(n: &str) -> Option<i64> {
+pub(crate) fn name_to_item(n: &str) -> Option<i64> {
     #[cfg(feature = "neoforge-events")]
     if let Some(state) = java_compat::NEOFORGE.get().and_then(|runtime| {
         runtime.registry.runtime_id(landing_types::ModRegistry::Item, n)
@@ -11357,19 +11357,7 @@ fn item_to_name(id: i64) -> Option<&'static str> {
 }
 
 fn item_id_by_name(name: &str) -> Option<i64> {
-    const MAX_ITEM_REGISTRY_IDS: usize = ITEM_NAMES.len();
-    static IDS: OnceLock<HashMap<&'static str, i32>> = OnceLock::new();
-    let name = name.strip_prefix("minecraft:").unwrap_or(name);
-    IDS.get_or_init(|| {
-        let mut ids = HashMap::with_capacity(MAX_ITEM_REGISTRY_IDS);
-        ids.extend(ITEM_NAMES.iter().enumerate().map(|(id, name)| {
-            (name.strip_prefix("minecraft:").unwrap_or(name), id as i32)
-        }));
-        ids
-    })
-    .get(name)
-    .copied()
-    .map(i64::from)
+    megu_proto::item_id_by_name(name).map(i64::from)
 }
 
 #[cfg(test)]
@@ -19349,7 +19337,7 @@ fn special_craft_match(grid: &SlotMap, width: i16) -> Option<SpecialCraft> {
             }
         }
         if valid && paper == 1 && (1..=3).contains(&gunpowder) {
-            let rocket = name_to_item("firework_rocket")?;
+            let rocket = cached_item_id!("firework_rocket")?;
             return no_remainders((
                 rocket,
                 3,
@@ -19385,7 +19373,7 @@ fn special_craft_match(grid: &SlotMap, width: i16) -> Option<SpecialCraft> {
             }
         }
         if valid && gunpowder == 1 && !colors.is_empty() {
-            let star = name_to_item("firework_star")?;
+            let star = cached_item_id!("firework_star")?;
             let explosion = firework_explosion_data(&FireworkExplosion {
                 shape,
                 colors,
@@ -19433,7 +19421,7 @@ fn special_craft_match(grid: &SlotMap, width: i16) -> Option<SpecialCraft> {
                 .all(|(_, stack)| name(stack) == "arrow")
         {
             let potion = center?;
-            let arrow = name_to_item("tipped_arrow")?;
+            let arrow = cached_item_id!("tipped_arrow")?;
             let comps = comp_get(&potion.2, COMP_POTION_CONTENTS)
                 .map(|data| vec![(COMP_POTION_CONTENTS, data.to_vec())])
                 .unwrap_or_default();
@@ -19469,7 +19457,7 @@ fn special_craft_match(grid: &SlotMap, width: i16) -> Option<SpecialCraft> {
                 let effects: Vec<(String, i32)> =
                     flower.iter().map(|entry| (entry.effect.to_owned(), entry.duration)).collect();
                 let data = loot_stew_effects_payload(&effects, "suspicious_stew_effects").ok()?;
-                let stew = name_to_item("suspicious_stew")?;
+                let stew = cached_item_id!("suspicious_stew")?;
                 return no_remainders((stew, 1, vec![(COMP_SUSPICIOUS_STEW_EFFECTS, data)]));
             }
         }
@@ -19503,7 +19491,7 @@ fn special_craft_match(grid: &SlotMap, width: i16) -> Option<SpecialCraft> {
                 for id in ids {
                     write_varint(&mut data, id);
                 }
-                let pot = name_to_item("decorated_pot")?;
+                let pot = cached_item_id!("decorated_pot")?;
                 return no_remainders((pot, 1, vec![(COMP_POT_DECORATIONS, data)]));
             }
         }
@@ -19516,8 +19504,8 @@ fn craft_result(grid: &SlotMap) -> Option<Stack> {
     if let Some(r) = json_craft_match(grid, 2) {
         return Some(r);
     }
-    let stick = name_to_item("stick")?;
-    let table = name_to_item("crafting_table")?;
+    let stick = cached_item_id!("stick")?;
+    let table = cached_item_id!("crafting_table")?;
     let vals: Vec<(i16, i64)> = (1..=4)
         .filter_map(|i| grid.get(&i).map(|(it, _, _)| (i, *it)))
         .collect();
@@ -20239,7 +20227,7 @@ fn craft3_result(g: &SlotMap) -> Option<Stack> {
     // torch: coal directly above stick
     for (c, st) in [(1, 4), (2, 5), (3, 6), (4, 7), (5, 8), (6, 9)] {
         if is(c, "coal") && is(st, "stick") && (1..=9).filter(|&i| !air(i)).count() == 2 {
-            return name_to_item("torch").map(|r| (r, 4, Vec::new()));
+            return cached_item_id!("torch").map(|r| (r, 4, Vec::new()));
         }
     }
     // bread: 3 wheat in a row
@@ -20249,7 +20237,7 @@ fn craft3_result(g: &SlotMap) -> Option<Stack> {
             && is(c, "wheat")
             && (1..=9).filter(|&i| !air(i)).count() == 3
         {
-            return name_to_item("bread").map(|r| (r, 1, Vec::new()));
+            return cached_item_id!("bread").map(|r| (r, 1, Vec::new()));
         }
     }
     // generic tool/armor recipes per material
@@ -20340,16 +20328,16 @@ fn craft3_result(g: &SlotMap) -> Option<Stack> {
     {
         let l = |i: i16| is(i, "leather");
         if l(1) && l(2) && l(3) && l(4) && l(6) && air(5) && air(7) && air(8) && air(9) {
-            return name_to_item("leather_helmet").map(|r| (r, 1, Vec::new()));
+            return cached_item_id!("leather_helmet").map(|r| (r, 1, Vec::new()));
         }
         if l(1) && l(3) && l(4) && l(5) && l(6) && l(7) && l(8) && l(9) && air(2) {
-            return name_to_item("leather_chestplate").map(|r| (r, 1, Vec::new()));
+            return cached_item_id!("leather_chestplate").map(|r| (r, 1, Vec::new()));
         }
         if l(1) && l(2) && l(3) && l(4) && l(6) && l(7) && l(9) && air(5) && air(8) {
-            return name_to_item("leather_leggings").map(|r| (r, 1, Vec::new()));
+            return cached_item_id!("leather_leggings").map(|r| (r, 1, Vec::new()));
         }
         if l(4) && l(6) && l(7) && l(9) && (1..=9).filter(|&i| !air(i)).count() == 4 {
-            return name_to_item("leather_boots").map(|r| (r, 1, Vec::new()));
+            return cached_item_id!("leather_boots").map(|r| (r, 1, Vec::new()));
         }
     }
     // bucket: iron V-shape
@@ -20358,14 +20346,14 @@ fn craft3_result(g: &SlotMap) -> Option<Stack> {
         && is(8, "iron_ingot")
         && (1..=9).filter(|&i| !air(i)).count() == 3
     {
-        return name_to_item("bucket").map(|r| (r, 1, Vec::new()));
+        return cached_item_id!("bucket").map(|r| (r, 1, Vec::new()));
     }
     // shears: 2 iron diagonal-ish
     if ((is(5, "iron_ingot") && is(8, "iron_ingot"))
         || (is(5, "iron_ingot") && is(9, "iron_ingot")))
         && (1..=9).filter(|&i| !air(i)).count() == 2
     {
-        return name_to_item("shears").map(|r| (r, 1, Vec::new()));
+        return cached_item_id!("shears").map(|r| (r, 1, Vec::new()));
     }
     // shield: planks across + iron center-top
     if planks(1)
@@ -20378,7 +20366,7 @@ fn craft3_result(g: &SlotMap) -> Option<Stack> {
         && air(7)
         && air(9)
     {
-        return name_to_item("shield").map(|r| (r, 1, Vec::new()));
+        return cached_item_id!("shield").map(|r| (r, 1, Vec::new()));
     }
     // fishing rod: 3 sticks diagonal + 2 string
     if is(3, "stick")
@@ -20388,7 +20376,7 @@ fn craft3_result(g: &SlotMap) -> Option<Stack> {
         && is(9, "string")
         && (1..=9).filter(|&i| !air(i)).count() == 5
     {
-        return name_to_item("fishing_rod").map(|r| (r, 1, Vec::new()));
+        return cached_item_id!("fishing_rod").map(|r| (r, 1, Vec::new()));
     }
     // bow: sticks + strings
     if is(2, "stick")
@@ -20401,7 +20389,7 @@ fn craft3_result(g: &SlotMap) -> Option<Stack> {
         && air(5)
         && air(7)
     {
-        return name_to_item("bow").map(|r| (r, 1, Vec::new()));
+        return cached_item_id!("bow").map(|r| (r, 1, Vec::new()));
     }
     // also accept 2x2-style recipes in the big grid
     let g2: SlotMap = g.clone();
@@ -20417,7 +20405,7 @@ fn craft3_result(g: &SlotMap) -> Option<Stack> {
         // any 2x2 block of planks -> crafting_table
         for (a, b, c, d) in [(1i16, 2, 4, 5), (2, 3, 5, 6), (4, 5, 7, 8), (5, 6, 8, 9)] {
             if planks(a) && planks(b) && planks(c) && planks(d) {
-                return name_to_item("crafting_table").map(|r| (r, 1, Vec::new()));
+                return cached_item_id!("crafting_table").map(|r| (r, 1, Vec::new()));
             }
         }
     }
@@ -21540,7 +21528,7 @@ fn sync_live_menu_mode(
         LiveMenu::Horse { entity_id, .. } => {
             let empty: Stack = (0, 0, Vec::new());
             let saddle = if is_mob_saddled(*entity_id) {
-                name_to_item("saddle").map_or_else(|| empty.clone(), |id| (id, 1, Vec::new()))
+                cached_item_id!("saddle").map_or_else(|| empty.clone(), |id| (id, 1, Vec::new()))
             } else {
                 empty.clone()
             };
@@ -22515,7 +22503,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
             let limit = live_input_limit(&session.menu, slot as usize, &cursor);
             if slot == 0 && !is_llama {
                 let mut target: Stack = if is_mob_saddled(entity_id) {
-                    name_to_item("saddle").map_or_else(Stack::default, |id| (id, 1, Vec::new()))
+                    cached_item_id!("saddle").map_or_else(Stack::default, |id| (id, 1, Vec::new()))
                 } else {
                     Stack::default()
                 };
@@ -24454,7 +24442,7 @@ fn update_brewing_bottles(key @ (dim, x, y, z): DimBlockPos) {
 }
 
 fn eject_brewing_glass_bottle((dim, x, y, z): DimBlockPos) {
-    let Some(item) = name_to_item("glass_bottle") else { return };
+    let Some(item) = cached_item_id!("glass_bottle") else { return };
     drop_live_stack_dim(
         dim,
         (f64::from(x) + 0.5, f64::from(y) + 0.5, f64::from(z) + 0.5),
@@ -24582,10 +24570,10 @@ fn live_brewing_tick() {
 
 fn always_edible(item: i64) -> bool {
     [
-        name_to_item("golden_apple"),
-        name_to_item("enchanted_golden_apple"),
-        name_to_item("chorus_fruit"),
-        name_to_item("honey_bottle"),
+        cached_item_id!("golden_apple"),
+        cached_item_id!("enchanted_golden_apple"),
+        cached_item_id!("chorus_fruit"),
+        cached_item_id!("honey_bottle"),
     ]
     .contains(&Some(item))
 }
@@ -24742,7 +24730,7 @@ fn bundle_air_drop_contents(stack: &mut Stack) -> Vec<Stack> {
 /// ID, registers `MapState::fresh` centered at `(bx, bz)` in `dim`, and returns
 /// the `filled_map` stack carrying `COMP_MAP_ID`.
 fn create_filled_map_stack(dim: DimId, bx: i32, bz: i32) -> Option<Stack> {
-    let filled = name_to_item("filled_map")?;
+    let filled = cached_item_id!("filled_map")?;
     let map_id = live_next_map_id();
     live_map_states()
         .insert(map_id, MapState::fresh(map_id, dim, bx, bz));
@@ -24785,7 +24773,7 @@ fn damage_food_on_a_stick(stack: &mut Stack, cost: i64) -> bool {
         .unwrap_or(fallback_max);
     let next = comp_varint(&stack.2, COMP_DAMAGE).unwrap_or(0) + cost.max(1);
     if next >= maxd {
-        if let Some(rod) = name_to_item("fishing_rod") {
+        if let Some(rod) = cached_item_id!("fishing_rod") {
             let mut comps = stack.2.clone();
             comps.retain(|(id, _)| *id != COMP_DAMAGE && *id != COMP_MAX_DAMAGE);
             *stack = (rod, 1, comps);
@@ -25076,7 +25064,7 @@ fn try_use_bucket_air(me: &Arc<Client>, use_slot: i16, used_item: i64) -> bool {
             }
         }
         if !creative {
-            if let Some(empty_bucket) = name_to_item("bucket") {
+            if let Some(empty_bucket) = cached_item_id!("bucket") {
                 fill_held_result(me, use_slot, (empty_bucket, 1, Vec::new()));
             }
         }
@@ -25149,7 +25137,7 @@ fn try_use_bucket_air(me: &Arc<Client>, use_slot: i16, used_item: i64) -> bool {
         1.0,
     );
     if !creative {
-        if let Some(empty_bucket) = name_to_item("bucket") {
+        if let Some(empty_bucket) = cached_item_id!("bucket") {
             fill_held_result(me, use_slot, (empty_bucket, 1, Vec::new()));
         }
     }
@@ -25325,7 +25313,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             inventory_slot_resync(me, use_slot);
             return;
         }
-        if used_item == name_to_item("wind_charge").unwrap_or(-9) {
+        if used_item == cached_item_id!("wind_charge").unwrap_or(-9) {
             // `WindChargeItem.use`: spawn the charge at eye height and
             // `shootFromRotation` it along the look vector (speed 1.5,
             // inaccuracy 1.0), then `entity.wind_charge.throw`.
@@ -25378,7 +25366,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             inventory_slot_resync(me, use_slot);
             return;
         }
-        if used_item == name_to_item("writable_book").unwrap_or(-9) {
+        if used_item == cached_item_id!("writable_book").unwrap_or(-9) {
             // `WritableBookItem.use`: `Player.openItemGui` is a server-side
             // no-op — the book editor opens on the client's own successful
             // prediction, so the server only notes the use.
@@ -25558,7 +25546,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                     if reg.fluid_name(hit.state) == "minecraft:water"
                         || reg.name_of(hit.state) == "minecraft:water"
                     {
-                        if let Some(potion_id) = name_to_item("potion") {
+                        if let Some(potion_id) = cached_item_id!("potion") {
                             let (hx, hy, hz) = hit.pos;
                             play_world_sound(
                                 dim,
@@ -25720,7 +25708,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                     let item = used_item;
                     drop(inv);
                     potion_apply_to_player(me, &contents, 1.0, 1.0);
-                    let bottle = name_to_item("glass_bottle").map(|id| (id, 1, Vec::new()));
+                    let bottle = cached_item_id!("glass_bottle").map(|id| (id, 1, Vec::new()));
                     consume_with_remainder(me, use_slot, item, bottle);
                     inventory_slot_resync(me, use_slot);
                     return;
@@ -25828,7 +25816,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                 let _ = send_packet(&mut me.sock.lock_unpoison(), 0x43, pk.clone());
                 broadcast_seen(me.eid, |_c| (0x43, pk.clone()));
             }
-            let bucket = name_to_item("bucket").map(|id| (id, 1, Vec::new()));
+            let bucket = cached_item_id!("bucket").map(|id| (id, 1, Vec::new()));
             consume_with_remainder(me, use_slot, used_item, bucket);
             inventory_slot_resync(me, use_slot);
             return;
@@ -25884,7 +25872,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
         // `ItemCooldowns.isOnCooldown` fails the use outright: a cooling-down
         // chorus fruit never starts the eat.
         let chorus_cd_hit =
-            it == name_to_item("chorus_fruit").unwrap_or(-9) && chorus_on_cooldown(me.eid);
+            it == cached_item_id!("chorus_fruit").unwrap_or(-9) && chorus_on_cooldown(me.eid);
         let edible = !chorus_cd_hit
             && fc
                 .as_ref()
@@ -25950,7 +25938,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                 }
             }
             // honey bottle clears poison only
-            if it == name_to_item("honey_bottle").unwrap_or(-9) {
+            if it == cached_item_id!("honey_bottle").unwrap_or(-9) {
                 let had = {
                     let mut ef = me.effs.lock_unpoison();
                     let h = ef.iter().any(|e| e.id == 18);
@@ -25967,7 +25955,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             // `LivingEntity.randomTeleport` rolls inside the player's own
             // dimension, then the vanilla 20-tick item cooldown whether a roll
             // landed or not.
-            if it == name_to_item("chorus_fruit").unwrap_or(-9) {
+            if it == cached_item_id!("chorus_fruit").unwrap_or(-9) {
                 // `finishUsingItem` dismounts a rider before its first roll.
                 player_dismount(me, false);
                 let (px, py, pz, yaw, pitch, _) =
@@ -29975,7 +29963,7 @@ fn bundle_try_extract(contents: &mut [Stack]) -> Option<(Stack, Vec<u8>)> {
 }
 
 fn is_bundle_item(item: i64) -> bool {
-    item == name_to_item("bundle").unwrap_or(-1)
+    item == cached_item_id!("bundle").unwrap_or(-1)
 }
 
 /// `minecraft:suspicious_stew_effects`: `(effect id, duration game ticks)` —
@@ -30025,9 +30013,9 @@ fn stack_food(st: &Stack) -> Option<FoodComponent> {
         Some("mushroom_stew" | "beetroot_soup" | "rabbit_stew" | "suspicious_stew")
     );
     let converts_to = if bottle_drink {
-        (name_to_item("glass_bottle").unwrap_or(0), 1, Vec::new())
+        (cached_item_id!("glass_bottle").unwrap_or(0), 1, Vec::new())
     } else if bowl_food {
-        (name_to_item("bowl").unwrap_or(0), 1, Vec::new())
+        (cached_item_id!("bowl").unwrap_or(0), 1, Vec::new())
     } else {
         (0, 0, Vec::new())
     };
@@ -31379,7 +31367,7 @@ fn apply_item_component_behavior(ty: i64, data: &[u8]) -> Option<ComponentEffect
             // Vanilla `BundleItem` never holds more than the 64-weight budget;
             // `bundle_total_weight` runs the same accounting `click_slot` uses.
             let tmp = (
-                name_to_item("bundle").unwrap_or(0),
+                cached_item_id!("bundle").unwrap_or(0),
                 1,
                 vec![(ty, data.to_vec())],
             );
@@ -31478,7 +31466,7 @@ fn apply_item_component_behavior(ty: i64, data: &[u8]) -> Option<ComponentEffect
         }
         COMP_PROFILE => {
             let mut st = (
-                name_to_item("player_head").unwrap_or(0),
+                cached_item_id!("player_head").unwrap_or(0),
                 1,
                 vec![(COMP_PROFILE, data.to_vec())],
             );
@@ -31682,7 +31670,7 @@ fn use_item_component_on_block(
     }
     // LodestoneCompassItem.useOn: bind the compass to this lodestone.
     if block_name == "minecraft:lodestone"
-        && held.0 == name_to_item("compass").unwrap_or(-1)
+        && held.0 == cached_item_id!("compass").unwrap_or(-1)
     {
         let pos = ((i64::from(x) & 0x3FFFFFF) << 38)
             | ((i64::from(z) & 0x3FFFFFF) << 12)
@@ -31707,7 +31695,7 @@ fn use_item_component_on_block(
         return cauldron_item_interact(c, key, state, selected, &held, cauldron, reg);
     }
     // DebugStickItem.useOn: cycle the component-selected property value.
-    if held.0 == name_to_item("debug_stick").unwrap_or(-1) {
+    if held.0 == cached_item_id!("debug_stick").unwrap_or(-1) {
         if let Some(next) = debug_stick_cycle(state, &held.2) {
             if next != state {
                 update_live_block_entity_state(key, state, next);
@@ -31913,7 +31901,7 @@ fn crossbow_fire_loaded(me: &Arc<Client>, held_slot: i16) {
     let yr = (yaw as f64).to_radians();
     let pr = (pitch as f64).to_radians();
     let multi = enchant_level(&held.2, 23) > 0;
-    let rocket_item = name_to_item("firework_rocket").unwrap_or(-1);
+    let rocket_item = cached_item_id!("firework_rocket").unwrap_or(-1);
     let pw = enchant_level(&held.2, 25);
     // `cvn.a(Laqu;…)`/`ctc.a(btn,cnp,I,FFF,btn)`: each projectile's view
     // vector is rotated about `getUpVector` by its fan offset — the

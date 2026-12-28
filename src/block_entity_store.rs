@@ -607,7 +607,7 @@ impl UnifiedBrewingBe {
                 .ingredient
                 .is_some_and(|(item, _)| item == BrewingIngredient::GlassBottle)
             {
-                if let Some(glass) = name_to_item("glass_bottle") {
+                if let Some(glass) = cached_item_id!("glass_bottle") {
                     *ingredient = (glass, 1, Vec::new());
                 }
             }

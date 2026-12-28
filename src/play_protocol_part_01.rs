@@ -1203,7 +1203,7 @@ fn open_horse_screen_for_entity(me: &Client, vehicle: i32) {
     let slots: u32 = 2;
     let empty: Stack = (0, 0, Vec::new());
     let saddle = if is_mob_saddled(vehicle) {
-        name_to_item("saddle").map_or_else(|| empty.clone(), |id| (id, 1, Vec::new()))
+        cached_item_id!("saddle").map_or_else(|| empty.clone(), |id| (id, 1, Vec::new()))
     } else {
         empty.clone()
     };

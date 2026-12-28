@@ -1709,7 +1709,7 @@ fn vanilla_shield_attempts(damage: f32) -> i64 {
     }
 }
 fn damage_shield_attempts(me: &Arc<Client>, attempts: i64) {
-    let sh = name_to_item("shield").unwrap_or(-9);
+    let sh = cached_item_id!("shield").unwrap_or(-9);
     let slots = [45i16, 36 + me.held.get()];
     let mut inv = me.inv_guard();
     for slot in slots {
@@ -3007,7 +3007,7 @@ fn evaluate_shield_block(ctx: &ShieldAttackCtx) -> ShieldBlock {
 /// Verifies that `c` actually holds a `minecraft:shield` item in either the
 /// offhand (slot 45) or currently selected mainhand hotbar slot.
 fn client_holds_shield(c: &Client) -> bool {
-    let Some(shield_id) = name_to_item("shield") else {
+    let Some(shield_id) = cached_item_id!("shield") else {
         return false;
     };
     let main_slot = 36 + (c.held.get()).clamp(0, 8);
@@ -3113,7 +3113,7 @@ fn apply_shield_disable(c: &Client) {
     item_use_start_ticks().remove(&c.eid);
     let _ = stop_active_item_use(c);
     c.actions.lock_unpoison().shield_cd = Instant::now();
-    if let Some(shield_id) = name_to_item("shield") {
+    if let Some(shield_id) = cached_item_id!("shield") {
         let mut cp = Vec::new();
         write_varint(&mut cp, shield_id);
         write_varint(&mut cp, 100);
@@ -3517,7 +3517,7 @@ fn trident_restore(c: &Arc<Client>, item: i64, comps: &Comps) {
     let hs = 36 + c.held.get();
     {
         let mut inv = c.inv_guard();
-        if let std::collections::hash_map::Entry::Vacant(e) = inv.entry(hs) {
+        if let megu_core::slot_grid::Entry::Vacant(e) = inv.entry(hs) {
             e.insert((item, TRIDENT_STACK_LIMIT as u8, comps.clone()));
             let st = inv.get(&hs).cloned().unwrap_or((0, 0, Vec::new()));
             drop(inv);
@@ -3872,7 +3872,7 @@ fn kill_mob_with_credit(
     if !is_baby {
         mob_death_drops(deid, mob.dim, etype, [mx, my, mz], facts, credit);
         if was_saddled && GR_MOB_LOOT.load(Ordering::Relaxed) == 1 {
-            if let Some(saddle) = name_to_item("saddle") {
+            if let Some(saddle) = cached_item_id!("saddle") {
                 drop_spawn_scattered(mob.dim, mx, my, mz, saddle, 1, Vec::new(), 0, None, None);
             }
         }
@@ -8192,7 +8192,7 @@ fn explosion_place_fire(dim: DimId, removed: &[[i32; 3]]) {
     let Some(reg) = breg() else {
         return;
     };
-    let Some(fire) = name_to_state("fire") else {
+    let Some(fire) = cached_state_id!("fire") else {
         return;
     };
     let mut cells = removed.to_vec();

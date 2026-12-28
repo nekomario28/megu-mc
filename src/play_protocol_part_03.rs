@@ -1857,7 +1857,7 @@ fn finish_block_break_one(me: &Arc<Client>, dim: DimId, x: i32, y: i32, z: i32, 
     // `NetherPortalBlock.updateShape`: a frame block and the portal interior are
     // each other's survival condition, so breaking an obsidian frame block or any
     // portal cell collapses the whole portal.
-    if is_nether_portal_state(old) || old == name_to_state("obsidian").unwrap_or(2354) {
+    if is_nether_portal_state(old) || old == cached_state_id!("obsidian").unwrap_or(2354) {
         clear_detached_nether_portal(dim, x, y, z);
     }
     dispatch_player_shrieker_vibration(me, (x as f64 + 0.5, y as f64 + 0.5, z as f64 + 0.5));

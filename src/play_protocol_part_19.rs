@@ -405,7 +405,7 @@ fn try_fill_water_bottle(me: &Arc<Client>, dim: DimId, pos: BlockPos, held_slot:
     else {
         return false;
     };
-    let (Some(bottle), Some(potion)) = (name_to_item("glass_bottle"), name_to_item("potion")) else {
+    let (Some(bottle), Some(potion)) = (cached_item_id!("glass_bottle"), cached_item_id!("potion")) else {
         return false;
     };
     if item != bottle {

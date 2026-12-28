@@ -519,10 +519,10 @@ fn crafting_remainder(item: i64) -> Option<Stack> {
     }
     match item_to_name(item)? {
         "water_bucket" | "lava_bucket" | "milk_bucket" => {
-            Some((name_to_item("bucket")?, 1, Vec::new()))
+            Some((cached_item_id!("bucket")?, 1, Vec::new()))
         }
         "honey_bottle" | "dragon_breath" => {
-            Some((name_to_item("glass_bottle")?, 1, Vec::new()))
+            Some((cached_item_id!("glass_bottle")?, 1, Vec::new()))
         }
         _ => None,
     }

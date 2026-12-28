@@ -977,7 +977,7 @@ impl EnchantmentMenu {
         xp.give_experience_levels(-i32::from(price));
         *seed = player_rng.next_i32();
         if item == "book" {
-            if let Some(book) = name_to_item("enchanted_book") {
+            if let Some(book) = cached_item_id!("enchanted_book") {
                 self.item.0 = book;
             }
         }
@@ -1678,7 +1678,7 @@ fn frost_walker_freeze(c: &Client) -> usize {
     let Some(reg) = crate::block_registry::breg() else {
         return 0;
     };
-    let Some(frosted) = name_to_state("frosted_ice") else {
+    let Some(frosted) = cached_state_id!("frosted_ice") else {
         return 0;
     };
     // `freezeNearby` scans `offset(-r,-1,-r)..offset(+r,+1,+r)` and keeps only
@@ -1740,7 +1740,7 @@ fn apply_fishing_enchants(c: &Client) {
     let (luck, lure) = {
         let inv = c.inv_guard();
         let held = c.held.get();
-        let rod = name_to_item("fishing_rod").unwrap_or(931);
+        let rod = cached_item_id!("fishing_rod").unwrap_or(931);
         [36 + held, 45]
             .iter()
             .filter_map(|slot| inv.get(slot))

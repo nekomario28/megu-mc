@@ -173,3 +173,58 @@ impl Fnv1a64 {
         self.0
     }
 }
+
+impl std::hash::Hasher for Fnv1a64 {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        self.update(bytes);
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.0 = (self.0 ^ u64::from(i)).wrapping_mul(FNV1A64_PRIME);
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.0 = (self.0 ^ u64::from(i)).wrapping_mul(FNV1A64_PRIME);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0 ^ u64::from(i)).wrapping_mul(FNV1A64_PRIME);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0 ^ i).wrapping_mul(FNV1A64_PRIME);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (self.0 ^ (i as u64)).wrapping_mul(FNV1A64_PRIME);
+    }
+
+    #[inline]
+    fn write_i32(&mut self, i: i32) {
+        self.0 = (self.0 ^ u64::from(i as u32)).wrapping_mul(FNV1A64_PRIME);
+    }
+
+    #[inline]
+    fn write_i64(&mut self, i: i64) {
+        self.0 = (self.0 ^ (i as u64)).wrapping_mul(FNV1A64_PRIME);
+    }
+}
+
+/// Non-cryptographic `HashMap` backed by [`Fnv1a64`].
+pub type FastHashMap<K, V> =
+    std::collections::HashMap<K, V, std::hash::BuildHasherDefault<Fnv1a64>>;
+
+/// Non-cryptographic `HashSet` backed by [`Fnv1a64`].
+pub type FastHashSet<T> =
+    std::collections::HashSet<T, std::hash::BuildHasherDefault<Fnv1a64>>;

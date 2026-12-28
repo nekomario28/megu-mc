@@ -14,8 +14,8 @@ fn materialize_nether_landing(
     let max_y = portal_floor_ceiling(dim);
     let (bx, by, bz) = find_safe_portal_site(dim, bx, by, bz, policy)
         .unwrap_or((bx, by.clamp(min_y, max_y), bz));
-    let air = name_to_state("air").unwrap_or(0);
-    let obsidian = name_to_state("obsidian").unwrap_or(2354);
+    let air = cached_state_id!("air").unwrap_or(0);
+    let obsidian = cached_state_id!("obsidian").unwrap_or(2354);
     let portal = nether_portal_state_for(true);
     let is_solid_floor = |st: u32| {
         crate::block_registry::breg().map_or(st != 0, |reg| reg.is_solid(st) && !reg.is_liquid(st))
@@ -174,7 +174,7 @@ fn explode_nonworking_bed(
 /// The End spawn platform: vanilla's obsidian 5x5 at (100, 48, 0) with three air layers
 /// above it. Portalled players always arrive here, so it must exist even in a fresh world.
 fn materialize_end_spawn() {
-    let obsidian = name_to_state("obsidian").unwrap_or(2354);
+    let obsidian = cached_state_id!("obsidian").unwrap_or(2354);
     for dx in -2..=2 {
         for dz in -2..=2 {
             set_block_dim(DimId::End, 100 + dx, 48, dz, obsidian);
@@ -1437,7 +1437,7 @@ fn end_top_solid(x: i32, z: i32) -> Option<i32> {
 /// The void fallback for an outer-island exit: a 3x3 `end_stone` pad at y=65
 /// with the two air layers an arrival needs cleared above it.
 fn materialize_end_gateway_pad(ex: i32, ez: i32) {
-    let end_stone = name_to_state("end_stone").unwrap_or(7415);
+    let end_stone = cached_state_id!("end_stone").unwrap_or(7415);
     for dx in -1..=1 {
         for dz in -1..=1 {
             set_block_dim(DimId::End, ex + dx, 65, ez + dz, end_stone);

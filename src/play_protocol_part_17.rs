@@ -404,7 +404,7 @@ fn play_c2s_world_interaction_inner(
                             inventory_slot_resync(&me, asl);
                         }
                     }
-                    if hit == name_to_item("trident").unwrap_or(-9) && draw_t >= server_ticks(10) {
+                    if hit == cached_item_id!("trident").unwrap_or(-9) && draw_t >= server_ticks(10) {
                         // trident throw / riptide launch
                         let hs = held_player_menu_slot(held_slot);
                         let held_st = {
@@ -545,7 +545,7 @@ fn play_c2s_world_interaction_inner(
                     let hs = held_player_menu_slot(held_slot);
                     let it = {
                         let mut inv = me.inv_guard();
-                        if let std::collections::hash_map::Entry::Occupied(mut entry) = inv.entry(hs) {
+                        if let megu_core::slot_grid::Entry::Occupied(mut entry) = inv.entry(hs) {
                             let (item, held_count, comps) = entry.get();
                             let count = if status == 3 { *held_count } else { 1 };
                             let dropped = (*item, count, comps.clone());
@@ -1500,7 +1500,7 @@ fn play_c2s_world_interaction_inner(
             }
             // `TntBlock.useItemOn` priming lives in `try_use_block_family`
             // above — name-keyed, fire-charge aware, and damage-aware.
-            if default_block_use && clicked == name_to_state("crafting_table").unwrap_or(u32::MAX) {
+            if default_block_use && clicked == cached_state_id!("crafting_table").unwrap_or(u32::MAX) {
                 close_live_menu(&me, false, true);
                 me.open_table.set(true);
                 menu_state_reset(&me, 3);
@@ -1529,7 +1529,7 @@ fn play_c2s_world_interaction_inner(
                 let _ = send_packet(&mut me.sock.lock_unpoison(), 0x05, ack(seq));
                 return PlayPacketControl::Skip;
             }
-            if default_block_use && clicked == name_to_state("furnace").unwrap_or(u32::MAX) {
+            if default_block_use && clicked == cached_state_id!("furnace").unwrap_or(u32::MAX) {
                 // Persistent claims: furnace open is a container
                 // interact on the clicked cell.
                 if !can_player_open_container(

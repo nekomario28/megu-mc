@@ -98,7 +98,7 @@ fn pet_collar_or_parrot_interact(client: &Client, target: i32, slot: i16) -> boo
                 ParrotInteract::Pass => {}
             }
         }
-    } else if mob.etype == WOLF_ENTITY_TYPE && Some(item) == name_to_item("wolf_armor") {
+    } else if mob.etype == WOLF_ENTITY_TYPE && Some(item) == cached_item_id!("wolf_armor") {
         // `Wolf.mobInteract`'s body-armor arm: a tamed wolf owned by the
         // clicker, wearing no body armor and not a baby, takes one
         // `wolf_armor` into `EquipmentSlot.BODY`.
@@ -290,7 +290,7 @@ fn mob_bucket_capture_interact(client: &Client, target: i32, slot: i16) -> bool 
         .inv_guard()
         .get(&slot)
         .map(|stack| stack.0);
-    if held != name_to_item("water_bucket") {
+    if held != cached_item_id!("water_bucket") {
         return false;
     }
     let mob = mobs()
@@ -405,7 +405,7 @@ fn leash_name_tag_interact(client: &Client, target: i32, slot: i16) -> bool {
         .get(&slot)
         .map(|stack| (stack.0, stack.2.clone()))
         .unwrap_or((0, Vec::new()));
-    if Some(item) == name_to_item("lead") {
+    if Some(item) == cached_item_id!("lead") {
         if entity_tethers()
             .contains_key(&target)
         {
@@ -420,7 +420,7 @@ fn leash_name_tag_interact(client: &Client, target: i32, slot: i16) -> bool {
         }
         return true;
     }
-    if Some(item) == name_to_item("name_tag") {
+    if Some(item) == cached_item_id!("name_tag") {
         let Some(name) = renamed_custom_name(&comps) else {
             return false;
         };

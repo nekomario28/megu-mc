@@ -1765,7 +1765,7 @@ fn live_slot_update<R>(
         LiveMenu::Horse { entity_id, is_llama } => {
             let (eid, llama) = (*entity_id, *is_llama);
             if idx == 0 && !llama {
-                let mut target = if is_mob_saddled(eid) { name_to_item("saddle").map_or_else(Stack::default, |id| (id, 1, Vec::new())) } else { Stack::default() };
+                let mut target = if is_mob_saddled(eid) { cached_item_id!("saddle").map_or_else(Stack::default, |id| (id, 1, Vec::new())) } else { Stack::default() };
                 let (changed, r) = f(&mut target);
                 if changed {
                     let now = target.1 > 0;

@@ -37,11 +37,11 @@ struct AnimalItems {
 fn animal_items() -> &'static AnimalItems {
     static ITEMS: OnceLock<AnimalItems> = OnceLock::new();
     ITEMS.get_or_init(|| AnimalItems {
-        milk_bucket: name_to_item("milk_bucket").unwrap_or(-1),
-        mushroom_stew: name_to_item("mushroom_stew").unwrap_or(-2),
-        red_mushroom: name_to_item("red_mushroom").unwrap_or(-3),
-        brown_mushroom: name_to_item("brown_mushroom").unwrap_or(-4),
-        white_wool: name_to_item("white_wool").unwrap_or(-5),
+        milk_bucket: cached_item_id!("milk_bucket").unwrap_or(-1),
+        mushroom_stew: cached_item_id!("mushroom_stew").unwrap_or(-2),
+        red_mushroom: cached_item_id!("red_mushroom").unwrap_or(-3),
+        brown_mushroom: cached_item_id!("brown_mushroom").unwrap_or(-4),
+        white_wool: cached_item_id!("white_wool").unwrap_or(-5),
     })
 }
 
@@ -693,7 +693,7 @@ fn play_c2s_use_item(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacketCont
         };
         inv.get(&slot).map(|v| v.0).unwrap_or(0)
     };
-    if held_item == name_to_item("written_book").unwrap_or(-1) {
+    if held_item == cached_item_id!("written_book").unwrap_or(-1) {
         if let Some((_, pl)) = encode_play_open_book(_h.unwrap_or(0) as u8) {
             let _ = send_packet(
                 &mut me.sock.lock_unpoison(),
@@ -1180,7 +1180,7 @@ fn play_c2s_use_entity_interact(
                     .is_some_and(|age| *age < 0);
                 if !baby {
                     let (mx, my, mz) = mob_xyz(mob);
-                    if let Some(scute) = name_to_item("armadillo_scute") {
+                    if let Some(scute) = cached_item_id!("armadillo_scute") {
                         drop_spawn_scattered(
                             mob.dim,
                             mx,

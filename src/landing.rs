@@ -1369,7 +1369,7 @@ pub fn player_move(me: &Arc<Client>, previous_y: f64, previous_ground: bool) {
     let (dx, dy, dz) = (x - lx, y - ly, z - lz);
     let sneaking = me.sneaking.get();
     let dim = *me.dim_guard();
-    let water = name_to_state("water").unwrap_or(u32::MAX);
+    let water = cached_state_id!("water").unwrap_or(u32::MAX);
     // Non-generating loaded-chunk lookup for a point in the player's dimension.
     let block_containing = |px: f64, py: f64, pz: f64| {
         block_at_loaded_dim(dim, px.floor() as i32, py.floor() as i32, pz.floor() as i32)

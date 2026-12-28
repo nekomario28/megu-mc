@@ -10,7 +10,6 @@
 // Mojang class name minus its `Clientbound`/`Serverbound` prefix; every id megu
 // sends or receives appears here under the same numeric value.
 use crate::table::{PacketDir, PacketPhase};
-use std::collections::HashMap;
 use std::sync::OnceLock;
 
 /// `(phase, direction, resource_name, protocol_id)` for the builtin 767 table.
@@ -646,7 +645,7 @@ pub fn item_name_by_id(id: u32) -> Option<&'static str> {
 
 /// Protocol-767 item registry id by bare or `minecraft:`-prefixed name.
 pub fn item_id_by_name(name: &str) -> Option<u32> {
-    static IDS: OnceLock<HashMap<&'static str, u32>> = OnceLock::new();
+    static IDS: OnceLock<megu_core::hash::FastHashMap<&'static str, u32>> = OnceLock::new();
     let name = name.strip_prefix("minecraft:").unwrap_or(name);
     IDS.get_or_init(|| {
         V767_ITEMS
@@ -666,7 +665,7 @@ pub fn component_name_by_id(id: u32) -> Option<&'static str> {
 
 /// Protocol-767 data-component id by bare or `minecraft:`-prefixed name.
 pub fn component_id_by_name(name: &str) -> Option<u32> {
-    static IDS: OnceLock<HashMap<&'static str, u32>> = OnceLock::new();
+    static IDS: OnceLock<megu_core::hash::FastHashMap<&'static str, u32>> = OnceLock::new();
     let name = name.strip_prefix("minecraft:").unwrap_or(name);
     IDS.get_or_init(|| {
         V767_COMPONENTS

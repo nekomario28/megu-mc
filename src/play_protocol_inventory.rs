@@ -675,10 +675,10 @@ fn play_c2s_window_click_mode0(
                     !fuel_slot
                         || st.1 == 0
                         || fuel_ticks(st.0) > 0
-                        || st.0 == name_to_item("bucket").unwrap_or(-1)
+                        || st.0 == cached_item_id!("bucket").unwrap_or(-1)
                 };
                 let slot_cap = |st: &Stack| -> u8 {
-                    if fuel_slot && st.0 == name_to_item("bucket").unwrap_or(-1) {
+                    if fuel_slot && st.0 == cached_item_id!("bucket").unwrap_or(-1) {
                         1
                     } else {
                         item_stack_max(st.0, &st.2).min(64) as u8
@@ -2065,7 +2065,7 @@ fn play_c2s_window_click_mode14(
                         };
                         if dst >= 0 {
                             let m = if dst == 0 { &mut f.input } else { &mut f.fuel };
-                            let slot_cap = if dst == 1 && st.0 == name_to_item("bucket").unwrap_or(-1) {
+                            let slot_cap = if dst == 1 && st.0 == cached_item_id!("bucket").unwrap_or(-1) {
                                 1
                             } else {
                                 item_stack_max(st.0, &st.2).min(255) as u8

@@ -1034,7 +1034,7 @@ pub(super) fn apply_effect_death_at(
     let allow_weaving_cobwebs = GR_MOB_GRIEFING.load(Ordering::Relaxed) != 0
         || client_snapshot().iter().any(|c| c.eid == eid);
     if allow_weaving_cobwebs {
-        if let Some(web) = name_to_state("cobweb") {
+        if let Some(web) = cached_state_id!("cobweb") {
             for (dx, dy, dz) in weaving_on_death_cobweb_offsets(seed, summary.has_weaving) {
                 let (bx, by, bz) = (
                     x.floor() as i32 + dx,

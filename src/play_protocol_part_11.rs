@@ -1964,7 +1964,7 @@ fn try_ignite_nether_portal(reg: &block_registry::BReg, dim: DimId, x: i32, y: i
     if dim == DimId::End {
         return false;
     }
-    let obsidian = name_to_state("obsidian").unwrap_or(u32::MAX);
+    let obsidian = cached_state_id!("obsidian").unwrap_or(u32::MAX);
     if obsidian == u32::MAX {
         return false;
     }
@@ -2116,7 +2116,7 @@ fn find_safe_portal_site(
     let radius = policy.horizontal_radius;
     let min_y = crate::worldgen::min_y_dim(dim) + 1;
     let max_y = portal_floor_ceiling(dim);
-    let obsidian = name_to_state("obsidian").unwrap_or(2354);
+    let obsidian = cached_state_id!("obsidian").unwrap_or(2354);
     let y0 = by.clamp(min_y, max_y);
     let is_solid_floor = |st: u32| {
         crate::block_registry::breg().map_or(st != 0, |reg| reg.is_solid(st) && !reg.is_liquid(st))

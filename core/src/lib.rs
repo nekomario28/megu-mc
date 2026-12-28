@@ -544,6 +544,7 @@ pub mod server_perf_governors;
 pub mod sim_graph;
 pub mod simd_voxel;
 pub mod slot_coords;
+pub mod slot_grid;
 pub mod sparse_set;
 pub(crate) mod stats;
 pub mod sync;

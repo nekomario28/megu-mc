@@ -580,7 +580,7 @@ pub(crate) fn apply_arrow_potion_effects_to_mob(
     if a.kind != 0 || a.ret_comps.is_empty() || hp_after <= 0.0 {
         return;
     }
-    let synth_potion = (name_to_item("potion").unwrap_or(0), 1, a.ret_comps.clone());
+    let synth_potion = (cached_item_id!("potion").unwrap_or(0), 1, a.ret_comps.clone());
     let Some(contents) = live_potion_contents(&synth_potion) else {
         return;
     };
@@ -600,7 +600,7 @@ pub(crate) fn apply_arrow_potion_effects_to_player(c: &Client, comps: &Comps) {
     if comps.is_empty() {
         return;
     }
-    let Some(potion_item) = name_to_item("potion") else {
+    let Some(potion_item) = cached_item_id!("potion") else {
         return;
     };
     let synth = (potion_item, 1, comps.clone());

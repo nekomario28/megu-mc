@@ -146,7 +146,7 @@ fn wm_strip_non_curses(st: &Stack) -> Stack {
         comp_set(&mut out.2, ty, enchantments_data(&surviving, true));
     }
     if surviving.is_empty() && item_to_name(out.0) == Some("enchanted_book") {
-        if let Some(plain) = name_to_item("book") {
+        if let Some(plain) = cached_item_id!("book") {
             out.0 = plain;
         }
     }
@@ -1029,7 +1029,7 @@ fn default_mob_equipment(entity_name: &str, difficulty: u8, roll: u64) -> Entity
     // takes a nautilus shell on `nextFloat() < 0.03F` (the guaranteed-drop
     // flag has no equipment field yet).
     if name == "drowned" && (roll >> 44) % 1_000 < 30 {
-        if let Some(item) = name_to_item("nautilus_shell") {
+        if let Some(item) = cached_item_id!("nautilus_shell") {
             eq.set(EquipmentSlot::OffHand, (item, 1u8, Vec::new()));
         }
     }

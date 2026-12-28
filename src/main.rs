@@ -12,6 +12,47 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Mutex, OnceLock, RwLock, RwLockReadGuard};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// Data-driven zero-hash lookup for a literal vanilla item name.
+/// Resolves via [`name_to_item`] once and caches the live numeric id atomically;
+/// `None` is never cached and no numeric id is hardcoded.
+macro_rules! cached_item_id {
+    ($name:literal) => {{
+        static CACHE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
+        let id = CACHE.load(std::sync::atomic::Ordering::Relaxed);
+        if id >= 0 {
+            Some(id)
+        } else {
+            let resolved = crate::name_to_item($name);
+            if let Some(v) = resolved {
+                CACHE.store(v, std::sync::atomic::Ordering::Relaxed);
+            }
+            resolved
+        }
+    }};
+}
+
+/// Data-driven zero-hash lookup for a literal vanilla default block-state name.
+/// Resolves via [`name_to_state`] once the block registry is initialized and
+/// caches the live state id atomically; pre-init fallback/None is never cached.
+macro_rules! cached_state_id {
+    ($name:literal) => {{
+        static CACHE: std::sync::atomic::AtomicU32 =
+            std::sync::atomic::AtomicU32::new(u32::MAX);
+        let st = CACHE.load(std::sync::atomic::Ordering::Relaxed);
+        if st != u32::MAX {
+            Some(st)
+        } else {
+            let resolved = crate::name_to_state($name);
+            if crate::block_registry::breg().is_some() {
+                if let Some(v) = resolved {
+                    CACHE.store(v, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            resolved
+        }
+    }};
+}
 pub(crate) use megu_server_net::async_chunk_delivery;
 pub(crate) use megu_sim::cached_lookup;
 pub(crate) use megu_server_net::chunk_ack;
@@ -784,9 +825,8 @@ pub(crate) type EntityIntMap<V> =
 pub(crate) type EntityIntSet =
     std::collections::HashSet<i32, std::hash::BuildHasherDefault<EntityIntHasher>>;
 
-/// Container/inventory slot map keyed by `i16` slot index with zero-crypto FxHash.
-pub(crate) type SlotMap =
-    std::collections::HashMap<i16, Stack, std::hash::BuildHasherDefault<EntityIntHasher>>;
+/// Container/inventory slot map keyed by `i16` slot index (bitmask-indexed, zero-hash).
+pub(crate) type SlotMap = megu_core::slot_grid::SlotGrid<Stack>;
 
 // Every per-entity side table runs the hasher above. `sheared()`,
 // `sitting_cats()`, `live_mob_states()` and `mob_last_hurt_amount()` were the
@@ -1879,7 +1919,7 @@ fn power_lightning_rod(dim: DimId, x: i32, y: i32, z: i32) {
     if dim != DimId::Overworld {
         return;
     }
-    let Some(block) = name_to_state("lightning_rod") else {
+    let Some(block) = cached_state_id!("lightning_rod") else {
         return;
     };
     let due = TICK_IDX.load(Ordering::Relaxed) as i64 + server_ticks(LIGHTNING_ROD_POWERED_GT) as i64;
@@ -3378,7 +3418,7 @@ fn shatter_decorated_pot_on_projectile_hit(dim: DimId, (x, y, z): BlockPos) -> b
     }
     let cracked = reg.with_prop(st, "cracked", "true");
     let drops = block_loot_drop_stacks(cracked, None, Some((dim, x, y, z))).unwrap_or_else(|| {
-        name_to_item("brick")
+        cached_item_id!("brick")
             .map(|id| vec![(id, 4, Vec::new())])
             .unwrap_or_default()
     });
@@ -5591,7 +5631,7 @@ fn vanilla_lead_tether(target_eid: i32, anchor: TetherAnchor) -> EntityTether {
         max_length: 10.0,
         elastic_start: 6.0,
         break_on_stretch: true,
-        drop_item_on_break: name_to_item("lead").map(|id| id as i32),
+        drop_item_on_break: cached_item_id!("lead").map(|id| id as i32),
     }
 }
 
@@ -8052,7 +8092,7 @@ fn live_dragon_portal_y(dim: DimId) -> i32 {
     // without `bedrock`, so this is unreachable in a running server — it stays
     // a diagnostic instead of an assertion so a hot-reloaded or torn-down
     // registry degrades to "no podium" for one tick.
-    let Some(bedrock) = name_to_state("bedrock") else {
+    let Some(bedrock) = cached_state_id!("bedrock") else {
         static WARNED: std::sync::Once = std::sync::Once::new();
         WARNED.call_once(|| {
             eprintln!(
@@ -8322,7 +8362,7 @@ fn apply_live_mob_effects(
                 let y = live_dragon_portal_y(dim);
                 // Vanilla `EnderDragon.tickDeath`: `level.globalLevelEvent(1028, pos, 0)`.
                 sync_world_event(dim, 0, y, 0, 1028, 0);
-                let portal = name_to_state("end_portal").expect("block registry has end_portal");
+                let portal = cached_state_id!("end_portal").expect("block registry has end_portal");
                 let first = block_at_dim(dim, 1, y, 0) != portal;
                 let rewards = DragonFightRewards {
                     exit_portal_base: [0, y, 0],
@@ -8338,9 +8378,9 @@ fn apply_live_mob_effects(
                 // Materialize the next bedrock-framed End Gateway on vanilla's
                 // 96-block ring (`EndDragonFight.spawnNewGateway`, capped at 20).
                 if let (Some(gateway), Some(bedrock), Some(air)) = (
-                    name_to_state("end_gateway"),
-                    name_to_state("bedrock"),
-                    name_to_state("air"),
+                    cached_state_id!("end_gateway"),
+                    cached_state_id!("bedrock"),
+                    cached_state_id!("air"),
                 ) {
                     if let Some([gx, gy, gz]) = end_gateway_ring_positions(20, 75)
                         .into_iter()
@@ -11994,13 +12034,13 @@ fn commit_live_mob_dimension(
             && ((m.eid as u64).wrapping_mul(1103515245) ^ tick)
                 .is_multiple_of(MOB_SPAWN_CHANCE_DENOMINATOR)
         {
-            set_block_dim(dim, bx, by - 1, bz, name_to_state("dirt").unwrap_or(0));
+            set_block_dim(dim, bx, by - 1, bz, cached_state_id!("dirt").unwrap_or(0));
             sheared()
                 .remove(&m.eid);
             // `Sheep.setSheared(false)` regrows the wool: the `0x10` bit of
             // `DATA_WOOL_ID` (index 17) clears for every tracker.
             broadcast_sheep_wool(m.eid);
-            note_block_update_dim(dim, bx, by - 1, bz, name_to_state("dirt").unwrap_or(0));
+            note_block_update_dim(dim, bx, by - 1, bz, cached_state_id!("dirt").unwrap_or(0));
         }
 
         // `AgeableMob.ageUp`: a bred baby ages one tick per tick until it
@@ -13744,12 +13784,12 @@ fn end_dragon_fight_events(
                 // reporting it open or a save written now reloads a portal
                 // that is not there.
                 fight.portal_open = false;
-                let portal = name_to_state("end_portal").unwrap_or(0);
+                let portal = cached_state_id!("end_portal").unwrap_or(0);
                 if portal == 0 {
                     continue;
                 }
                 let y = live_dragon_portal_y(DimId::End);
-                let air = name_to_state("air").unwrap_or(0);
+                let air = cached_state_id!("air").unwrap_or(0);
                 for dx in -2..=2 {
                     for dz in -2..=2 {
                         for dy in 0..4 {
@@ -14037,7 +14077,7 @@ fn materialize_generation_payloads_for_dim(
             crate::generation_payload::GenerationPayload::Spawner => {
                 // The one-shot flag cannot reconstruct this block after cache
                 // eviction. Preserve it in the world, but never undo a user edit.
-                let state = name_to_state("spawner").expect("block registry has spawner");
+                let state = cached_state_id!("spawner").expect("block registry has spawner");
                 let key = (dim, pos.0 >> 4, pos.2 >> 4);
                 let actual = world().insert_generated_if_absent_mirrored(
                     key,
@@ -14054,7 +14094,7 @@ fn materialize_generation_payloads_for_dim(
                 }
             }
             crate::generation_payload::GenerationPayload::SpawnerEntity(entity_id) => {
-                let state = name_to_state("spawner").expect("block registry has spawner");
+                let state = cached_state_id!("spawner").expect("block registry has spawner");
                 let key = (dim, pos.0 >> 4, pos.2 >> 4);
                 let actual = world().insert_generated_if_absent_mirrored(
                     key,
@@ -14267,7 +14307,7 @@ fn break_generated_cart(target_eid: i32, drop_loot: bool) -> bool {
     };
     if drop_loot && gr_do_entity_drops() {
         let mut ds = drops().lock_unpoison();
-        if let Some(cart_item) = name_to_item("chest_minecart") {
+        if let Some(cart_item) = cached_item_id!("chest_minecart") {
             ds.push(
                 Drop {
                     eid: NEXT_EID.fetch_add(1, Ordering::SeqCst),
@@ -15450,10 +15490,10 @@ fn column_state(x: i32, y: i32, z: i32, h: i32) -> u32 {
     if y >= h {
         // trunk / leaves live above ground
         if tree_at(x, z) && y < h + 5 {
-            return name_to_state("oak_log").unwrap_or(98);
+            return cached_state_id!("oak_log").unwrap_or(98);
         }
         if y <= 10 && h <= 10 {
-            return name_to_state("water").unwrap_or(98);
+            return cached_state_id!("water").unwrap_or(98);
         }
         if y <= h + 6 {
             for dx in -2i32..=2 {
@@ -15465,7 +15505,7 @@ fn column_state(x: i32, y: i32, z: i32, h: i32) -> u32 {
                     if tree_at(tx, tz) {
                         let th = height_at(tx, tz);
                         if y >= th + 3 && y <= th + 5 {
-                            return name_to_state("oak_leaves").unwrap_or(98);
+                            return cached_state_id!("oak_leaves").unwrap_or(98);
                         }
                     }
                 }
@@ -15478,14 +15518,14 @@ fn column_state(x: i32, y: i32, z: i32, h: i32) -> u32 {
         if y < h - 2 {
             ore_state(x, y, z)
         } else {
-            name_to_state("sand").unwrap_or(10)
+            cached_state_id!("sand").unwrap_or(10)
         }
     } else if y < h - 4 {
         ore_state(x, y, z)
     } else if y < h - 1 {
-        name_to_state("dirt").unwrap_or(10)
+        cached_state_id!("dirt").unwrap_or(10)
     } else {
-        name_to_state("grass_block").unwrap_or(9)
+        cached_state_id!("grass_block").unwrap_or(9)
     }
 }
 // datapack worldgen (worldgen.rs): vanilla density pipeline
@@ -15582,16 +15622,16 @@ fn ore_state(x: i32, y: i32, z: i32) -> u32 {
         ^ (y as i64).wrapping_mul(0xC2B2AE3D)) as u64;
     let oh = oh.wrapping_mul(0x27D4EB2F) ^ (oh >> 15);
     if (-60..=-52).contains(&y) && oh.is_multiple_of(23) {
-        return name_to_state("lava").unwrap_or(1);
+        return cached_state_id!("lava").unwrap_or(1);
     }
     if y <= -32 && oh.is_multiple_of(601) {
-        name_to_state("diamond_ore").unwrap_or(1)
+        cached_state_id!("diamond_ore").unwrap_or(1)
     } else if y <= 4 && oh.is_multiple_of(197) {
-        name_to_state("iron_ore").unwrap_or(1)
+        cached_state_id!("iron_ore").unwrap_or(1)
     } else if oh.is_multiple_of(89) {
-        name_to_state("coal_ore").unwrap_or(1)
+        cached_state_id!("coal_ore").unwrap_or(1)
     } else {
-        name_to_state("stone").unwrap_or(1)
+        cached_state_id!("stone").unwrap_or(1)
     }
 }
 fn base_state(x: i32, y: i32, z: i32) -> u32 {
@@ -15901,17 +15941,17 @@ fn exposes(st: u32) -> bool {
 fn host_rock(dim: DimId, x: i32, y: i32, z: i32, h: i32) -> u32 {
     let solid = |st: u32| !exposes(st) && !is_hidden(st);
     if dim == DimId::Nether {
-        name_to_state("netherrack").unwrap_or(1)
+        cached_state_id!("netherrack").unwrap_or(1)
     } else if dim == DimId::End {
-        name_to_state("end_stone").unwrap_or(1)
+        cached_state_id!("end_stone").unwrap_or(1)
     } else {
         let st = column_state(x, y, z, h);
         if solid(st) {
             st
         } else if y < 0 {
-            name_to_state("deepslate").unwrap_or(1)
+            cached_state_id!("deepslate").unwrap_or(1)
         } else {
-            name_to_state("stone").unwrap_or(1)
+            cached_state_id!("stone").unwrap_or(1)
         }
     }
 }
@@ -20201,7 +20241,7 @@ fn commit_block_cell_hooks_dim(
     st: u32,
     quiet_neighbors: bool,
 ) {
-    if Some(st) != name_to_state("spawner") {
+    if Some(st) != cached_state_id!("spawner") {
         generated_content()
             .lock_unpoison()
             .spawners
@@ -29240,8 +29280,8 @@ fn chunk_data_lane_inner(
     };
     let (mask_deep, mask_shallow) = if occlude_ceil_y.is_some() {
         (
-            name_to_state("deepslate").unwrap_or(1),
-            name_to_state("stone").unwrap_or(1),
+            cached_state_id!("deepslate").unwrap_or(1),
+            cached_state_id!("stone").unwrap_or(1),
         )
     } else {
         (0, 0)
@@ -33035,7 +33075,7 @@ fn world_block_entity_tick() {
                         ejected_glass_bottle,
                     } => {
                         if ejected_glass_bottle {
-                            if let Some(item) = name_to_item("glass_bottle") {
+                            if let Some(item) = cached_item_id!("glass_bottle") {
                                 drop_live_stack_dim(
                                     dim,
                                     (
@@ -36372,10 +36412,10 @@ fn write_server_fatal_crash_report(panic_msg: &str) {
 /// and vanilla's `LevelSettings.bonusChest` is not re-read on load.
 fn place_spawn_bonus_chest(spawn: (f64, f64, f64)) -> bool {
     let Some(reg) = breg() else { return false };
-    let Some(chest_state) = name_to_state("chest") else {
+    let Some(chest_state) = cached_state_id!("chest") else {
         return false;
     };
-    let Some(torch_state) = name_to_state("torch") else {
+    let Some(torch_state) = cached_state_id!("torch") else {
         return false;
     };
     let dim = DimId::Overworld;
@@ -36432,7 +36472,7 @@ fn place_spawn_bonus_chest(spawn: (f64, f64, f64)) -> bool {
         unified_block_entities()
             .lock_unpoison()
             .container_items((dim, pos.0, pos.1, pos.2))
-            .map_or(0, std::collections::HashMap::len)
+            .map_or(0, SlotMap::len)
     );
     true
 }
@@ -36638,7 +36678,7 @@ fn validate_vanilla_content_ready() -> Result<(), String> {
     // `bedrock` is the canary: it is present in every vanilla version, it is
     // the block the End podium test compares against, and a registry that
     // answers it is one whose name index and default states are both usable.
-    if name_to_state("bedrock").is_none() {
+    if cached_state_id!("bedrock").is_none() {
         return Err(format!(
             "the block registry loaded {} states but has no minecraft:bedrock. {}",
             reg.state_count(),
@@ -39821,7 +39861,7 @@ mod mineshaft_runtime_tests {
         assert!(entity_containers()
             .lock_unpoison()
             .get(&EntityContainerKey::Cart(cart_uuid))
-            .is_some_and(HashMap::is_empty));
+            .is_some_and(SlotMap::is_empty));
 
         // Put a diamond inside, open it, and break the cart in survival (0x16 mouse=1).
         let diamond = name_to_item("diamond").unwrap();

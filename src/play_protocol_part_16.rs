@@ -212,7 +212,7 @@ fn try_use_block_family(
         if age <= 1 {
             return false;
         }
-        if let Some(berries) = name_to_item("sweet_berries") {
+        if let Some(berries) = cached_item_id!("sweet_berries") {
             let count = (1 + (use_random(dim, x, y, z, 0x5EED) % 2) + u64::from(age == 3)) as u8;
             drop_live_stack_dim(dim, (cx, cy, cz), (berries, count, Vec::new()));
         }
@@ -263,7 +263,7 @@ fn try_use_block_family(
                     1.0,
                     1.0,
                 );
-                if let Some(honeycomb) = name_to_item("honeycomb") {
+                if let Some(honeycomb) = cached_item_id!("honeycomb") {
                     drop_live_stack_dim(dim, (cx, cy, cz), (honeycomb, 3, Vec::new()));
                 }
                 if !creative {
@@ -296,7 +296,7 @@ fn try_use_block_family(
                     1.0,
                 );
                 if !creative {
-                    if let Some(honey_bottle) = name_to_item("honey_bottle") {
+                    if let Some(honey_bottle) = cached_item_id!("honey_bottle") {
                         let slot = held_player_menu_slot(held_slot);
                         let mut overflow: Option<Stack> = None;
                         {
@@ -353,7 +353,7 @@ fn try_use_block_family(
         if carved != 0 && set_block_if_dim(dim, x, y, z, carved, Some(clicked)) {
             note_block_update_dim(dim, x, y, z, carved);
         }
-        if let Some(seeds) = name_to_item("pumpkin_seeds") {
+        if let Some(seeds) = cached_item_id!("pumpkin_seeds") {
             let sy = f64::from(y) + 0.1;
             let (sx, sz) = match facing_name {
                 "north" => (cx, cz - 0.65),
@@ -456,7 +456,7 @@ fn try_use_block_family(
         if reg.get_prop(clicked, "berries").as_deref() != Some("true") {
             return false;
         }
-        if let Some(berries) = name_to_item("glow_berries") {
+        if let Some(berries) = cached_item_id!("glow_berries") {
             drop_live_stack_dim(dim, (cx, cy, cz), (berries, 1, Vec::new()));
         }
         play_world_sound(dim, "block.cave_vines.pick_berries", SOUND_SOURCE_BLOCKS, cx, cy, cz, 1.0, 1.0);

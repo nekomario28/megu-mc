@@ -4122,7 +4122,7 @@ mod aeronautics_and_dim_bridge_tests {
             .lock_unpoison()
             .insert_container_items(
                 (DimId::Overworld, chest_pos[0], chest_pos[1], chest_pos[2]),
-                HashMap::from([(4i16, stack.clone())]),
+                SlotMap::from([(4i16, stack.clone())]),
             );
         let lines: SignLines = [
             "front one".to_string(),
