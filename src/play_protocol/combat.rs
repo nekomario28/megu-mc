@@ -113,7 +113,7 @@ fn animal_food_tag(etype: i64) -> Option<String> {
 /// the enabled vanilla pack would have loaded — for a tag no pack and no
 /// legacy row defines (a boot before `reload_datapacks`, or a headless test).
 /// Vanilla's own `TagManager` likewise always carries the built-in pack.
-fn pinned_item_tag_contains(canonical: &str, item: i64) -> bool {
+pub(crate) fn pinned_item_tag_contains(canonical: &str, item: i64) -> bool {
     let Some(name) = item_to_name(item) else {
         return false;
     };

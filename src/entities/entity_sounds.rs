@@ -18,7 +18,7 @@
 // - step: `Entity.move` accumulates horizontal distance (`aa += dist *
 //   0.6`) and fires `playStepSound` when it crosses the next integer
 //   threshold while on ground and out of water.
-
+use super::*;
 /// The parsed world-facts document, shared by the row index and the
 /// `sound_sources` order lookup — one `jparse` per process.
 fn entity_sound_facts() -> Option<&'static J> {
@@ -108,7 +108,7 @@ impl<'a> SoundCtx<'a> {
     /// guard across the sound call must never wedge the tick. `MAX` reads as
     /// "not low on health" for the `when` comparisons, the neutral side of
     /// every artifact condition.
-    fn new(mob: &'a Mob, x: f64, y: f64, z: f64) -> Self {
+    pub(crate) fn new(mob: &'a Mob, x: f64, y: f64, z: f64) -> Self {
         let hp = mob
             .hp
             .try_lock()
@@ -388,13 +388,13 @@ pub(crate) fn mob_hurt_sound_eid(eid: i32) {
 /// `Entity.aa`/`aI` (step distance accumulator and its next integer
 /// threshold), and the last position the step pass diffed against.
 #[derive(Default)]
-struct MobSoundState {
-    ambient_cd: i32,
-    step_acc: f32,
-    step_next: f32,
-    last_x: f64,
-    last_y: f64,
-    last_z: f64,
+pub(crate) struct MobSoundState {
+    pub(crate) ambient_cd: i32,
+    pub(crate) step_acc: f32,
+    pub(crate) step_next: f32,
+    pub(crate) last_x: f64,
+    pub(crate) last_y: f64,
+    pub(crate) last_z: f64,
 }
 
 

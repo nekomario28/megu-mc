@@ -12,6 +12,7 @@
 /// `clear_all()` replaces every sub-store with `Default::default()` so no field
 /// can ever leak across world reloads (gamerules automatically restore Vanilla
 /// 1.21.1 defaults from `megu_core::gamerules::GameruleId::ALL`).
+use super::*;
 pub(crate) struct CommandWorldStore {
     rules: Mutex<CommandRulesState>,
     scoreboard: Mutex<ScoreboardEngine>,
@@ -20,7 +21,6 @@ pub(crate) struct CommandWorldStore {
     entity_data: Mutex<EntityCommandDataState>,
     advancements: Mutex<AdvancementProgressState>,
 }
-
 pub(crate) struct CommandRulesState {
     pub(crate) sched_fns: Vec<(String, u64)>,
     pub(crate) forceloaded: HashSet<(i32, i32)>,
@@ -127,7 +127,7 @@ pub(crate) fn scoreboard() -> std::sync::MutexGuard<'static, ScoreboardEngine> {
 }
 
 #[inline]
-fn lock_scoreboard_meta() -> std::sync::MutexGuard<'static, ScoreboardMetaState> {
+pub(crate) fn lock_scoreboard_meta() -> std::sync::MutexGuard<'static, ScoreboardMetaState> {
     command_world().scoreboard_meta.lock_unpoison()
 }
 
@@ -142,7 +142,7 @@ fn lock_entity_command_data() -> std::sync::MutexGuard<'static, EntityCommandDat
 }
 
 #[inline]
-fn lock_advancement_progress() -> std::sync::MutexGuard<'static, AdvancementProgressState> {
+pub(crate) fn lock_advancement_progress() -> std::sync::MutexGuard<'static, AdvancementProgressState> {
     command_world().advancements.lock_unpoison()
 }
 

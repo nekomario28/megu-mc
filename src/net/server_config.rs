@@ -10,7 +10,7 @@
 // has; it keeps the dependency tree at its audited size (see `deny.toml`). A line it
 // cannot read, or a key it does not know, is reported and skipped: a typo must never
 // stop the server.
-
+pub(crate) use super::*;
 /// The file written when none exists. Short on purpose: anti-cheat thresholds are
 /// constants in code, derived from vanilla physics and each player's attributes, so
 /// the file only switches the optional protections on or off.
@@ -51,7 +51,7 @@ const LIVE_MAX_PLAYERS_DEFAULT: usize = 20;
 const LIVE_PVP_DEFAULT: bool = true;
 const LIVE_ALLOW_FLIGHT_DEFAULT: bool = false;
 
-static LIVE_VIEW_DISTANCE: std::sync::atomic::AtomicI32 =
+pub(crate) static LIVE_VIEW_DISTANCE: std::sync::atomic::AtomicI32 =
     std::sync::atomic::AtomicI32::new(LIVE_VIEW_DISTANCE_DEFAULT);
 static LIVE_SIMULATION_DISTANCE: std::sync::atomic::AtomicI32 =
     std::sync::atomic::AtomicI32::new(LIVE_SIMULATION_DISTANCE_DEFAULT);
@@ -326,7 +326,7 @@ impl VanillaServerProperties {
     /// The one boot line reporting what the file resolved to: the audit that
     /// opened this lane found these keys silently absent, so the values now in
     /// effect are logged instead of being invisible.
-    fn summary(&self) -> String {
+    pub(crate) fn summary(&self) -> String {
         let mut out = String::from("vanilla properties:");
         for (key, value) in self.key_values() {
             out.push(' ');
@@ -377,7 +377,7 @@ fn install_vanilla_properties(props: &megu_server_files::properties::ServerPrope
 }
 
 #[derive(Clone, Debug, PartialEq)]
-enum ServerConfigValue {
+pub(crate) enum ServerConfigValue {
     Str(String),
     Int(i64),
     Float(f64),
@@ -411,7 +411,7 @@ impl ServerConfigValue {
 pub(crate) type ServerConfigDoc = BTreeMap<String, BTreeMap<String, ServerConfigValue>>;
 
 /// Parse the TOML subset. Returns the document and a warning per line it skipped.
-fn server_config_parse(text: &str) -> (ServerConfigDoc, Vec<String>) {
+pub(crate) fn server_config_parse(text: &str) -> (ServerConfigDoc, Vec<String>) {
     let mut doc: ServerConfigDoc = BTreeMap::new();
     let mut warnings = Vec::new();
     let mut table = String::new();
@@ -670,7 +670,7 @@ fn server_properties_unescape(s: &str) -> String {
 
 /// Parse a Vanilla `server.properties` body: `#`/`!` comment lines, `key=value` and
 /// `key:value` pairs, Java escapes. Later duplicate keys win, as they do in Vanilla.
-fn server_properties_parse(text: &str) -> BTreeMap<String, String> {
+pub(crate) fn server_properties_parse(text: &str) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for raw in text.lines() {
         let line = raw.trim();
@@ -705,7 +705,7 @@ fn server_properties_parse(text: &str) -> BTreeMap<String, String> {
 
 /// `server.properties` lives next to the `server.toml` in use (the working directory
 /// for the default `server.toml`, the custom file's directory under `MEGU_CONFIG`).
-fn server_properties_path(config_path: &std::path::Path) -> std::path::PathBuf {
+pub(crate) fn server_properties_path(config_path: &std::path::Path) -> std::path::PathBuf {
     config_path
         .parent()
         .map(|dir| dir.join("server.properties"))
@@ -728,7 +728,7 @@ fn server_properties_read_text(path: &std::path::Path) -> Option<String> {
 
 /// Read the Vanilla file when one exists, as the flat key/value map the env
 /// bridge and the ops knobs consume.
-fn server_properties_read(path: &std::path::Path) -> Option<BTreeMap<String, String>> {
+pub(crate) fn server_properties_read(path: &std::path::Path) -> Option<BTreeMap<String, String>> {
     server_properties_read_text(path).map(|text| server_properties_parse(&text))
 }
 
@@ -917,7 +917,7 @@ const SERVER_CONFIG_ANTICHEAT_KEYS: &[&str] = &[
 
 /// The file in use: `MEGU_CONFIG`, else `server.toml` in the working directory
 /// (where the world files live).
-fn server_config_path() -> std::path::PathBuf {
+pub(crate) fn server_config_path() -> std::path::PathBuf {
     std::env::var_os("MEGU_CONFIG")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from("server.toml"))
@@ -998,7 +998,7 @@ fn server_config_server_env(doc: &ServerConfigDoc, is_set: impl Fn(&str) -> bool
 /// Boot step, first thing in `main` while the process is still single-threaded: read the
 /// file and export `[server]` keys as the variables the rest of the server already reads.
 /// Returns the document so the caller can install the `[anticheat]` table.
-fn server_config_boot() -> ServerConfigDoc {
+pub(crate) fn server_config_boot() -> ServerConfigDoc {
     let path = server_config_path();
     let doc = server_config_read_or_create(&path);
     for (env, value) in server_config_server_env(&doc, |name| std::env::var_os(name).is_some()) {
@@ -1103,7 +1103,7 @@ fn server_config_boot() -> ServerConfigDoc {
 
 /// Re-read the file for a live reload (only the tables that can change at run time are
 /// used by the caller). Returns the document and every warning about it.
-fn server_config_reread() -> Result<(ServerConfigDoc, Vec<String>), String> {
+pub(crate) fn server_config_reread() -> Result<(ServerConfigDoc, Vec<String>), String> {
     let path = server_config_path();
     let text = std::fs::read_to_string(&path)
         .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
@@ -1235,7 +1235,7 @@ fn cfg_table_bool(table: &BTreeMap<String, ServerConfigValue>, key: &str) -> Opt
 /// Wire the `[servers]`, `[[worlds]]`, `[lifecycle]` and `[remote_control]`
 /// tables into the live registries the commands read. Problems are reported
 /// like the other config warnings — a bad entry is skipped, never fatal.
-fn apply_operator_tables(doc: &ServerConfigDoc) -> Vec<String> {
+pub(crate) fn apply_operator_tables(doc: &ServerConfigDoc) -> Vec<String> {
     let mut warnings = Vec::new();
     // [servers.<name>] hub directory + [servers] fallback.
     {
@@ -1347,7 +1347,7 @@ fn apply_operator_tables(doc: &ServerConfigDoc) -> Vec<String> {
 /// from one parsed document. Split out from `apply_operator_tables` so the boot
 /// policy can be tested against a document without filling the hub/world
 /// registries that function also owns.
-fn operator_tables_from_doc(doc: &ServerConfigDoc) -> OperatorTablesConfig {
+pub(crate) fn operator_tables_from_doc(doc: &ServerConfigDoc) -> OperatorTablesConfig {
     let lifecycle = doc.get("lifecycle").map(|keys| LifecycleBootConfig {
         idle_sleep_secs: cfg_table_i64(keys, "idle_sleep_secs")
             .map(|v| v.max(0) as u64)
@@ -1697,7 +1697,7 @@ pub(crate) fn runtime_ops() -> Option<&'static RuntimeOpsConfig> {
 
 /// The runtime switch. An atomic, not a resolved `RuntimeOpsConfig` field, so
 /// a live admin toggle can flip it without a reboot.
-static DIRECTIONAL_SHADOW_LIGHT: AtomicBool = AtomicBool::new(false);
+pub(crate) static DIRECTIONAL_SHADOW_LIGHT: AtomicBool = AtomicBool::new(false);
 
 /// Whether the directional shadow gameplay lane is live right now.
 pub(crate) fn directional_shadow_light_enabled() -> bool {

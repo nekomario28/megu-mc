@@ -16,14 +16,14 @@
 //   net.minecraft.world.entity.EntityDimensions       -> bsu
 //   net.minecraft.world.phys.AABB                     -> ewx
 //   net.minecraft.world.phys.Vec3                     -> exc
-
+use super::*;
 // The pure 1.21.1 fluid math — `getOwnHeight`, `hasSameAbove`, `getHeight`,
 // `getFlow`, `isSolidFace`, `updateFluidHeightAndDoFluidPushing` and the
 // `bn()`/`bm()` motion scales — lives in `megu_core::entity_fluid`, the same
 // module client prediction runs. What stays here is this server's binding of
 // it: the `BReg` state-id projection, eye immersion, the dimension-scoped
 // `lava_motion_scale_for_dim`, and `LivingEntity.travel`'s fluid branches.
-use megu_core::entity_fluid::{
+pub(crate) use megu_core::entity_fluid::{
     fluid_push_scale, fluid_vec3_normalize, EntityFluidKind, EntityFluidState, FluidAabb,
     FluidCell, FluidPushResult, LAVA_TEMPERATE_MOTION_SCALE, WATER_MOTION_SCALE,
 };
@@ -35,14 +35,14 @@ impl EntityAabb {
     }
 
     /// 1.21.1 `AABB.deflate(double)` (`ewx.h(D)`).
-    fn deflate(self, d: f64) -> Self {
+    pub(crate) fn deflate(self, d: f64) -> Self {
         self.deflate_xyz(d, d, d)
     }
 }
 
 /// Maps a block state ID to its 1.21.1 `FluidState` (`LiquidBlock.getFluidState` `dko.b_`,
 /// `SimpleWaterloggedBlock`, and always-waterlogged aquatic blocks via `BReg::has_water`).
-fn entity_fluid_state_of(st: u32) -> Option<EntityFluidState> {
+pub(crate) fn entity_fluid_state_of(st: u32) -> Option<EntityFluidState> {
     if let Some(f) = fluid_from_block(st) {
         let kind = match f.kind {
             flowing_fluid::Kind::Water => EntityFluidKind::Water,
@@ -75,7 +75,7 @@ fn entity_fluid_state_of(st: u32) -> Option<EntityFluidState> {
 
 /// `BlockState.blocksMotion()`: `FluidCell::blocks_motion`, which
 /// `FlowingFluid.getFlow` reads before it looks one block lower for fluid.
-fn fluid_blocks_motion(st: u32) -> bool {
+pub(crate) fn fluid_blocks_motion(st: u32) -> bool {
     if let Some(reg) = crate::block_registry::breg() {
         reg.blocks_motion(st)
     } else {
@@ -175,7 +175,7 @@ impl From<EntityAabb> for FluidAabb {
 
 /// 1.21.1 `Entity.updateFluidOnEyes()` (`bsr.H()`, offsets 20–155):
 /// `double d = getEyeY(); BlockPos pos = BlockPos.containing(x, d, z); (float)pos.y + fluidHeight > d`.
-fn eye_in_fluid_with(
+pub(crate) fn eye_in_fluid_with(
     x: f64,
     y: f64,
     z: f64,
@@ -223,7 +223,7 @@ fn aabb_in_lava_with(
         > 0.0
 }
 
-fn aabb_in_water_with(
+pub(crate) fn aabb_in_water_with(
     aabb: EntityAabb,
     get_block: &impl Fn(i32, i32, i32) -> u32,
 ) -> bool {
@@ -239,20 +239,20 @@ fn aabb_in_water_with(
     .in_fluid
 }
 
-fn aabb_in_water_dim(dim: DimId, aabb: EntityAabb) -> bool {
+pub(crate) fn aabb_in_water_dim(dim: DimId, aabb: EntityAabb) -> bool {
     aabb_in_water_with(aabb, &|bx, by, bz| {
         block_at_loaded_dim(dim, bx, by, bz).unwrap_or(0)
     })
 }
 
-fn aabb_in_lava_dim(dim: DimId, aabb: EntityAabb) -> bool {
+pub(crate) fn aabb_in_lava_dim(dim: DimId, aabb: EntityAabb) -> bool {
     aabb_in_lava_with(aabb, &|bx, by, bz| {
         block_at_loaded_dim(dim, bx, by, bz).unwrap_or(0)
     })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PlayerEyePose {
+pub(crate) enum PlayerEyePose {
     Standing,
     Crouching,
     Swimming,
@@ -276,7 +276,7 @@ pub(crate) struct PlayerPoseFlags {
 /// 1.21.1 `Player.<clinit>` (`cmx`) pose eye heights:
 /// standing `1.62f`, crouching `1.27f`, sleeping `0.2f`, and `0.4f` for every
 /// `0.6`-high pose — fall-flying, swimming, and the 1x1 trapdoor crawl share it.
-fn player_eye_height_for_pose(pose: PlayerEyePose) -> f32 {
+pub(crate) fn player_eye_height_for_pose(pose: PlayerEyePose) -> f32 {
     match pose {
         PlayerEyePose::Standing => 1.62,
         PlayerEyePose::Crouching => 1.27,
@@ -328,7 +328,7 @@ pub(crate) fn player_eye_height_for_state(
     ))
 }
 
-fn player_eye_height(sneaking: bool, fall_fly: bool) -> f32 {
+pub(crate) fn player_eye_height(sneaking: bool, fall_fly: bool) -> f32 {
     player_eye_height_for_state(sneaking, fall_fly, false)
 }
 
@@ -336,7 +336,7 @@ fn player_eye_height(sneaking: bool, fall_fly: bool) -> f32 {
 /// real block collision shapes (trapdoors, slabs, ceilings). The box is
 /// deflated by a hair so a pose that only *touches* the geometry — a sneaker
 /// under a 1.5-high gap — still counts as fitting.
-fn player_pose_fits(dim: DimId, x: f64, y: f64, z: f64, height: f64) -> bool {
+pub(crate) fn player_pose_fits(dim: DimId, x: f64, y: f64, z: f64, height: f64) -> bool {
     let e = 1e-4;
     !any_block_collision_box_dim(
         dim,
@@ -349,7 +349,7 @@ fn player_pose_fits(dim: DimId, x: f64, y: f64, z: f64, height: f64) -> bool {
 /// reach and underwater checks. It chooses the tallest pose the client can
 /// legitimately occupy at `(x, y, z)`; `player_eye_height_for_pose` owns the
 /// vanilla height for that pose.
-fn player_eye_height_at(
+pub(crate) fn player_eye_height_at(
     dim: DimId,
     x: f64,
     y: f64,
@@ -403,7 +403,7 @@ pub(crate) fn player_eye_height_at_for_state(
     player_eye_height_for_pose(pose)
 }
 
-fn player_bounding_box(x: f64, y: f64, z: f64, sneaking: bool, fall_fly: bool) -> EntityAabb {
+pub(crate) fn player_bounding_box(x: f64, y: f64, z: f64, sneaking: bool, fall_fly: bool) -> EntityAabb {
     let height = if fall_fly {
         0.6
     } else if sneaking {
@@ -420,7 +420,7 @@ fn player_eye_in_water(x: f64, y: f64, z: f64, sneaking: bool, fall_fly: bool) -
     eye_in_fluid_with(x, y, z, eh, EntityFluidKind::Water, &block_at_cached)
 }
 
-fn player_drowning_submerged(
+pub(crate) fn player_drowning_submerged(
     dim: DimId, x: f64, y: f64, z: f64, sneaking: bool, fall_fly: bool,
 ) -> bool {
     let eh = player_eye_height(sneaking, fall_fly);
@@ -429,7 +429,7 @@ fn player_drowning_submerged(
         && !eye_in_bubble_column_with(x, y, z, eh, &get_block)
 }
 
-fn player_in_lava(dim: DimId, x: f64, y: f64, z: f64, sneaking: bool, fall_fly: bool) -> bool {
+pub(crate) fn player_in_lava(dim: DimId, x: f64, y: f64, z: f64, sneaking: bool, fall_fly: bool) -> bool {
     aabb_in_lava_with(player_bounding_box(x, y, z, sneaking, fall_fly), &|bx, by, bz| {
         block_at_loaded_dim(dim, bx, by, bz).unwrap_or(0)
     })
@@ -441,12 +441,12 @@ fn mob_eye_height(etype: i64) -> f32 {
 }
 
 /// 1.21.1 `EntityType$Builder.fireImmune()` (`bsx$a.c`).
-fn mob_fire_immune(etype: i64) -> bool {
+pub(crate) fn mob_fire_immune(etype: i64) -> bool {
     entity_spec_by_id(etype).is_some_and(|spec| spec.fire_immune)
 }
 
 /// `mob_drowning_submerged` on the dimension's own block view.
-fn mob_drowning_submerged_dim(dim: DimId, etype: i64, x: f64, y: f64, z: f64) -> bool {
+pub(crate) fn mob_drowning_submerged_dim(dim: DimId, etype: i64, x: f64, y: f64, z: f64) -> bool {
     let eh = mob_eye_height(etype);
     let get_block = |bx, by, bz| block_at_loaded_dim(dim, bx, by, bz).unwrap_or(0);
     eye_in_fluid_with(x, y, z, eh, EntityFluidKind::Water, &get_block)
@@ -456,12 +456,12 @@ fn mob_drowning_submerged_dim(dim: DimId, etype: i64, x: f64, y: f64, z: f64) ->
 /// Overworld compatibility wrapper for callers that predate dimension threading.
 /// A coordinate-and-type probe cannot infer a dimension; callers with an entity
 /// must use `mob_in_water_dim` with that entity's `dim`.
-fn mob_in_water(etype: i64, x: f64, y: f64, z: f64) -> bool {
+pub(crate) fn mob_in_water(etype: i64, x: f64, y: f64, z: f64) -> bool {
     mob_in_water_dim(DimId::Overworld, etype, x, y, z)
 }
 
 /// `mob_in_water` on the dimension's own block view.
-fn mob_in_water_dim(dim: DimId, etype: i64, x: f64, y: f64, z: f64) -> bool {
+pub(crate) fn mob_in_water_dim(dim: DimId, etype: i64, x: f64, y: f64, z: f64) -> bool {
     let (w, h) = mob_dimensions(etype);
     aabb_in_water_dim(dim, EntityAabb::from_dimensions(x, y, z, w, h))
 }
@@ -469,12 +469,12 @@ fn mob_in_water_dim(dim: DimId, etype: i64, x: f64, y: f64, z: f64) -> bool {
 /// Overworld compatibility wrapper for callers that predate dimension threading.
 /// A coordinate-and-type probe cannot infer a dimension; callers with an entity
 /// must use `mob_in_lava_dim` with that entity's `dim`.
-fn mob_in_lava(etype: i64, x: f64, y: f64, z: f64) -> bool {
+pub(crate) fn mob_in_lava(etype: i64, x: f64, y: f64, z: f64) -> bool {
     mob_in_lava_dim(DimId::Overworld, etype, x, y, z)
 }
 
 /// `mob_in_lava` on the dimension's own block view.
-fn mob_in_lava_dim(dim: DimId, etype: i64, x: f64, y: f64, z: f64) -> bool {
+pub(crate) fn mob_in_lava_dim(dim: DimId, etype: i64, x: f64, y: f64, z: f64) -> bool {
     let (w, h) = mob_dimensions(etype);
     aabb_in_lava_dim(dim, EntityAabb::from_dimensions(x, y, z, w, h))
 }
@@ -505,7 +505,7 @@ const SLOW_FALLING_GRAVITY: f64 = 0.01;
 /// and `MobEffects.DOLPHINS_GRACE` (`0.96f`, `bsb.D`).
 const WATER_SLOW_DOWN: f32 = 0.8;
 const WATER_SPRINT_SLOW_DOWN: f32 = 0.9;
-const DOLPHINS_GRACE_SLOW_DOWN: f32 = 0.96;
+pub(crate) const DOLPHINS_GRACE_SLOW_DOWN: f32 = 0.96;
 /// `Attributes.WATER_MOVEMENT_EFFICIENCY` (`buw.E`) blends the slow-down toward `0.54600006f`.
 const WATER_MOVEMENT_EFFICIENCY_SLOW_DOWN: f32 = 0.54600006;
 /// `Vec3.multiply(f, 0.8F, f)` (`btn.a` offsets 255–269): the vertical factor is the
@@ -538,17 +538,17 @@ const INPUT_VECTOR_EPSILON: f64 = 1.0e-7;
 static LEVEL_ULTRA_WARM: AtomicBool = AtomicBool::new(false);
 
 #[cfg(all(test, megu_vanilla_data))]
-fn level_ultra_warm() -> bool {
+pub(crate) fn level_ultra_warm() -> bool {
     LEVEL_ULTRA_WARM.load(Ordering::Relaxed)
 }
 
 #[cfg(all(test, megu_vanilla_data))]
-fn set_level_ultra_warm(v: bool) {
+pub(crate) fn set_level_ultra_warm(v: bool) {
     LEVEL_ULTRA_WARM.store(v, Ordering::Relaxed);
 }
 
 /// `Entity.getFluidJumpThreshold()` (`bsr.di()`, offsets 0–19): `eyeHeight < 0.4F ? 0.0 : 0.4`.
-fn fluid_jump_threshold(eye_height: f32) -> f64 {
+pub(crate) fn fluid_jump_threshold(eye_height: f32) -> f64 {
     if eye_height < 0.4 {
         0.0
     } else {
@@ -577,7 +577,7 @@ fn living_gravity(falling: bool, slow_falling: bool) -> f64 {
 /// (`btn.a(DZLexc;)Lexc;`, offsets 0–100): no adjustment for zero gravity or a sprinting
 /// entity; otherwise `y - d / 16`, with the `-0.003` terminal frame that makes a sinking
 /// entity hover instead of accelerating without bound.
-fn fluid_falling_adjusted_movement(
+pub(crate) fn fluid_falling_adjusted_movement(
     gravity: f64,
     falling: bool,
     vel: [f64; 3],
@@ -600,7 +600,7 @@ fn fluid_falling_adjusted_movement(
 
 /// 1.21.1 `Entity.getInputVector(Vec3, float, float)` (`bsr.b(Lexc;FF)Lexc;`, offsets 0–104):
 /// zero below `1.0E-7`, normalized above unit length, scaled by `amount` and rotated by yaw.
-fn fluid_input_vector(input: [f64; 3], amount: f32, yaw_deg: f32) -> [f64; 3] {
+pub(crate) fn fluid_input_vector(input: [f64; 3], amount: f32, yaw_deg: f32) -> [f64; 3] {
     let len_sq = input[0] * input[0] + input[1] * input[1] + input[2] * input[2];
     if len_sq < INPUT_VECTOR_EPSILON {
         return [0.0, 0.0, 0.0];
@@ -634,23 +634,23 @@ fn entity_is_free_blocks_dim(dim: DimId, aabb: EntityAabb) -> bool {
 /// The `LivingEntity.travel` inputs the fluid branches read, separated from the mob so the step
 /// stays pure.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct LivingTravelContext {
+pub(crate) struct LivingTravelContext {
     /// `d` from `btn.a` offsets 8–53.
-    gravity: f64,
+    pub(crate) gravity: f64,
     /// `bl` — `getDeltaMovement().y <= 0.0` sampled at branch entry.
-    falling: bool,
-    sprinting: bool,
-    on_ground: bool,
-    on_climbable: bool,
+    pub(crate) falling: bool,
+    pub(crate) sprinting: bool,
+    pub(crate) on_ground: bool,
+    pub(crate) on_climbable: bool,
     /// `Attributes.WATER_MOVEMENT_EFFICIENCY` (`buw.E`); `0.0` for every vanilla mob.
-    water_movement_efficiency: f32,
-    dolphins_grace: bool,
+    pub(crate) water_movement_efficiency: f32,
+    pub(crate) dolphins_grace: bool,
     /// `LivingEntity.speed` (field `cg`, `btn.fj()`), only read by the efficiency term.
-    speed: f32,
+    pub(crate) speed: f32,
     /// `getFluidHeight(tag)` — the `max_height` of `updateFluidHeightAndDoFluidPushing`.
-    fluid_height: f64,
+    pub(crate) fluid_height: f64,
     /// `getFluidJumpThreshold()`.
-    jump_threshold: f64,
+    pub(crate) jump_threshold: f64,
 }
 
 impl Default for LivingTravelContext {
@@ -673,15 +673,15 @@ impl Default for LivingTravelContext {
 /// The result of one fluid branch: the entity's `deltaMovement` after it and the position delta
 /// its `Entity.move(MoverType.SELF, …)` call applied.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct FluidTravelOutcome {
-    vel: [f64; 3],
-    moved: [f64; 3],
+pub(crate) struct FluidTravelOutcome {
+    pub(crate) vel: [f64; 3],
+    pub(crate) moved: [f64; 3],
 }
 
 /// One `LivingEntity.travel` fluid step (`btn.a(Lexc;)V` offsets 67–561). `move_fn` is
 /// `Entity.move(MoverType.SELF, delta)` returning the applied delta and `horizontalCollision`;
 /// `is_free` is `Entity.isFree(Vec3)`.
-fn travel_fluid_step(
+pub(crate) fn travel_fluid_step(
     kind: EntityFluidKind,
     vel: [f64; 3],
     input: [f64; 3],
@@ -897,7 +897,7 @@ fn mob_fluid_states_vel_dim(
 /// which case the stored `deltaMovement` is cleared, which is the non-fluid branch's friction.
 /// The fluid current push is added to the velocity first, because `Entity.baseTick` runs
 /// `updateInWaterStateAndDoFluidPushing` (and its `addDeltaMovement`) before `travel`.
-fn mob_fluid_travel_tick(
+pub(crate) fn mob_fluid_travel_tick(
     m: &Arc<Mob>,
     mp: &mut (f64, f64, f64, f32, f32),
 ) -> Option<FluidTravelOutcome> {

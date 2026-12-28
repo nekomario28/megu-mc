@@ -26,8 +26,8 @@
 //   Goat                  — 2% screaming, 10% adult loses one horn.
 //   Llama/Horse           — uniform variant (+markings for horse).
 //   Slime/MagmaCube       — `1 << nextInt(3)` size with difficulty bonus.
-
-use megu_core::dye_and_items::DyeColor;
+use super::*;
+pub(crate) use megu_core::dye_and_items::DyeColor;
 
 /// Drop arbitrary excess rows from one eid-keyed store. `HashMap` order is
 /// unspecified, so which row goes is not a promise; any of them re-seeds on its
@@ -35,7 +35,7 @@ use megu_core::dye_and_items::DyeColor;
 ///
 /// Generic over the hasher so the sweep below can trim an [`EntityIntMap`] and
 /// the plain-`HashMap` eid stores of other lanes alike.
-fn evict_excess_entity_map<V, S: std::hash::BuildHasher>(
+pub(crate) fn evict_excess_entity_map<V, S: std::hash::BuildHasher>(
     map: &mut std::collections::HashMap<i32, V, S>,
     max: usize,
 ) {
@@ -48,7 +48,7 @@ fn evict_excess_entity_map<V, S: std::hash::BuildHasher>(
 }
 
 /// The [`HashSet`] half of [`evict_excess_entity_map`].
-fn evict_excess_entity_ids<S: std::hash::BuildHasher>(
+pub(crate) fn evict_excess_entity_ids<S: std::hash::BuildHasher>(
     set: &mut std::collections::HashSet<i32, S>,
     max: usize,
 ) {
@@ -64,43 +64,43 @@ fn evict_excess_entity_ids<S: std::hash::BuildHasher>(
 /// `finalizeSpawn`; the memo keeps the value stable for every tracker that
 /// receives the spawn packet and for later change broadcasts.
 #[derive(Clone, Copy, Default)]
-struct MobMetaRolls {
+pub(crate) struct MobMetaRolls {
     /// `Mob.finalizeSpawn`: `this.setLeftHanded(random.nextFloat() < 0.05F)`
     /// (`Mob.DATA_MOB_FLAGS_ID`, index 15, bit 1).
-    left_handed: bool,
-    sheep_wool: Option<u8>,
-    cat_variant: Option<u32>,
-    wolf_variant: Option<u32>,
-    frog_variant: Option<u32>,
-    rabbit_type: Option<i32>,
-    fish_variant: Option<i32>,
-    axolotl_variant: Option<i32>,
-    parrot_variant: Option<i32>,
-    panda_genes: Option<(u8, u8)>,
-    goat_screaming: bool,
-    goat_left_horn: bool,
-    goat_right_horn: bool,
-    llama_variant: Option<i32>,
-    llama_strength: Option<i32>,
-    horse_variant: Option<i32>,
-    fox_type: Option<i32>,
+    pub(crate) left_handed: bool,
+    pub(crate) sheep_wool: Option<u8>,
+    pub(crate) cat_variant: Option<u32>,
+    pub(crate) wolf_variant: Option<u32>,
+    pub(crate) frog_variant: Option<u32>,
+    pub(crate) rabbit_type: Option<i32>,
+    pub(crate) fish_variant: Option<i32>,
+    pub(crate) axolotl_variant: Option<i32>,
+    pub(crate) parrot_variant: Option<i32>,
+    pub(crate) panda_genes: Option<(u8, u8)>,
+    pub(crate) goat_screaming: bool,
+    pub(crate) goat_left_horn: bool,
+    pub(crate) goat_right_horn: bool,
+    pub(crate) llama_variant: Option<i32>,
+    pub(crate) llama_strength: Option<i32>,
+    pub(crate) horse_variant: Option<i32>,
+    pub(crate) fox_type: Option<i32>,
     /// `Villager.getBreedOffspring` (`cmk.b`) bakes the rolled kind into
     /// `new Villager(type)` — the one writer of the kind field that is *not*
     /// `VillagerType.byBiome` at spawn. `None` keeps the biome answer.
-    villager_kind: Option<i32>,
+    pub(crate) villager_kind: Option<i32>,
     /// `Spider.finalizeSpawn` Hard-difficulty bonus effect roll (`0` speed,
     /// `1` strength, `2` regeneration, `3` invisibility).
-    spider_bonus_effect: Option<u8>,
+    pub(crate) spider_bonus_effect: Option<u8>,
     /// `Strider.finalizeSpawn` 1-in-30 zombified-piglin jockey saddle flag
     /// (`Strider.DATA_SADDLE_ID`, index 19).
-    strider_saddled: bool,
+    pub(crate) strider_saddled: bool,
 }
 
 /// Ceiling on the two spawn-roll memos below. Live mobs are already bounded by
 /// `MOB_CAP`, and [`forget_mob_meta`] drops both rows when a mob leaves the
 /// world, so this is the defensive backstop for an eid one removal path missed;
 /// an evicted roll re-derives from `roll_mob_meta` on that mob's next read.
-const MAX_SPAWN_ROLL_ROWS: usize = 65_536;
+pub(crate) const MAX_SPAWN_ROLL_ROWS: usize = 65_536;
 
 
 /// Registry id of the painting a placed `Mob` carries. `place_painting`
@@ -153,7 +153,7 @@ pub(crate) fn entity_can_pick_up_loot_site(name: &str) -> Option<&'static str> {
 
 /// Record the painting-variant registry id for a freshly placed painting.
 /// Called from `place_painting` right after the mob exists.
-fn note_painting_variant(eid: i32, registry_id: u32) {
+pub(crate) fn note_painting_variant(eid: i32, registry_id: u32) {
     painting_variant_rolls()
         .insert(eid, registry_id);
 }
@@ -172,7 +172,7 @@ fn note_painting_variant(eid: i32, registry_id: u32) {
 /// Ceiling on the two mooshroom stores below, bounded the same way. An evicted
 /// brown flag reverts that mooshroom's `DATA_TYPE` to `red` on the next read; an
 /// evicted bolt id lets the same bolt toggle it once more.
-const MAX_MOOSHROOM_STATE_ROWS: usize = 65_536;
+pub(crate) const MAX_MOOSHROOM_STATE_ROWS: usize = 65_536;
 
 /// `MushroomCow` brown-variant eids. Vanilla stores the variant on
 /// `DATA_TYPE` (index 17, `String`); a natural mooshroom is always `red` —
@@ -185,7 +185,7 @@ const MAX_MOOSHROOM_STATE_ROWS: usize = 65_536;
 /// `MushroomCow.thunderHit`: a bolt that has not already toggled this
 /// mooshroom flips `red`/`brown` and returns `true` (the caller plays the
 /// `entity.mooshroom.convert` sound and broadcasts `DATA_TYPE`).
-fn mooshroom_thunder_hit(eid: i32, bolt_eid: i32) -> bool {
+pub(crate) fn mooshroom_thunder_hit(eid: i32, bolt_eid: i32) -> bool {
     let mut last = mooshroom_last_bolt();
     if last.get(&eid) == Some(&bolt_eid) {
         return false;
@@ -203,7 +203,7 @@ fn mooshroom_thunder_hit(eid: i32, bolt_eid: i32) -> bool {
 
 /// Whether this mooshroom's `DATA_TYPE` is `brown` — read by the shear drop
 /// (`MushroomCow.shear` picks the variant's mushroom block) and spawn meta.
-fn is_mooshroom_brown(eid: i32) -> bool {
+pub(crate) fn is_mooshroom_brown(eid: i32) -> bool {
     mooshroom_brown()
         .contains(&eid)
 }
@@ -211,7 +211,7 @@ fn is_mooshroom_brown(eid: i32) -> bool {
 /// Ceiling on the bogged shear-state set. An evicted eid reverts to the
 /// define-time unsheared default on its next metadata read; the normal removal
 /// path drops the row through [`forget_mob_meta`].
-const MAX_BOGGED_SHEARED_ROWS: usize = 65_536;
+pub(crate) const MAX_BOGGED_SHEARED_ROWS: usize = 65_536;
 
 /// `Bogged.DATA_SHEARED` (index 16, boolean): the bogged is the first
 /// synched-data owner below `Mob` on the `AbstractSkeleton` chain, and the
@@ -271,13 +271,13 @@ pub(crate) fn snow_golem_pumpkin_byte(eid: i32) -> u8 {
 
 /// Ceiling on the ignition set below: an evicted eid loses its ignition flag,
 /// which only an already-resolved fuse would have read.
-const MAX_CREEPER_IGNITED_ROWS: usize = 65_536;
+pub(crate) const MAX_CREEPER_IGNITED_ROWS: usize = 65_536;
 
 /// `Creeper` `DATA_IS_IGNITED` (index 18): flint-and-steel ignition is
 /// irrevocable until the fuse resolves, so this is a set, not a flag that
 /// ticks back down.
 
-fn is_creeper_ignited(eid: i32) -> bool {
+pub(crate) fn is_creeper_ignited(eid: i32) -> bool {
     creeper_ignited()
         .contains(&eid)
 }
@@ -314,7 +314,7 @@ pub(crate) fn creeper_fuse_limit_ticks(eid: i32) -> i32 {
 }
 
 /// `(kind, profession, level)` — the three ints `VillagerData` syncs.
-type VillagerDataKey = (i32, i32, i32);
+pub(crate) type VillagerDataKey = (i32, i32, i32);
 
 /// Last `VillagerDataKey` sent for each villager eid — the spawn emission and
 /// every change broadcast update it, so the dirty check in `live_villager_tick`
@@ -328,14 +328,14 @@ type VillagerDataKey = (i32, i32, i32);
 /// Ceiling on the four "last `SynchedEntityData` value sent" stores above. An
 /// evicted eid re-seeds on its next `sync_*` comparison, which costs one
 /// re-broadcast of the value the client already holds.
-const MAX_META_SENT_ROWS: usize = 65_536;
+pub(crate) const MAX_META_SENT_ROWS: usize = 65_536;
 
 /// Last `DATA_SWELL_DIR` int sent per creeper eid.
 
 /// `VillagerType.byBiome` kind id for a spawn position: the biome name at
 /// `(dim, x, y, z)` resolved through the bytecode-derived
 /// `biome_to_villager_type` table; unmapped biomes get the `plains` default.
-fn villager_kind_at(dim: DimId, x: f64, y: f64, z: f64) -> i32 {
+pub(crate) fn villager_kind_at(dim: DimId, x: f64, y: f64, z: f64) -> i32 {
     villager_type_facts()
         .map(|facts| {
             let biome = worldgen::biome_name_at_dim_lockfree(dim, x as i32, y as i32, z as i32);
@@ -371,7 +371,7 @@ fn villager_kind_at(dim: DimId, x: f64, y: f64, z: f64) -> i32 {
 /// unparsable cases are logged once here (the `OnceLock` runs this body exactly
 /// once) naming the file, the generator and what degrades, instead of silently
 /// defaulting every spawn to plains with no trace of why.
-fn villager_type_facts() -> Option<&'static J> {
+pub(crate) fn villager_type_facts() -> Option<&'static J> {
     const DATA: &str = "assets/villager_type_facts_1211.json";
     const GENERATOR: &str = "tools/villager_type_facts.py";
     const DEGRADE: &str = "every villager spawns with the plains type (id 2) \
@@ -403,7 +403,7 @@ fn villager_type_facts() -> Option<&'static J> {
 /// Registry id of a `villager_type` name — its position in the bootstrap
 /// order `villager_type_order` records (`VillagerType`'s `a(String)`
 /// registration order).
-fn villager_type_id(name: &str) -> Option<i32> {
+pub(crate) fn villager_type_id(name: &str) -> Option<i32> {
     villager_type_facts()?
         .get("villager_type_order")
         .and_then(J::as_arr)
@@ -572,7 +572,7 @@ pub(crate) fn sync_creeper_swell(eid: i32, swelling: bool) {
     }
 }
 
-fn mob_meta_rolls_for(mob: &Mob) -> MobMetaRolls {
+pub(crate) fn mob_meta_rolls_for(mob: &Mob) -> MobMetaRolls {
     let wool_record = {
         let sides = entity_sides();
         if let Some(&existing) = sides.meta_rolls.get(&mob.eid) {
@@ -589,7 +589,7 @@ fn mob_biome_name(mob: &Mob) -> Option<String> {
     worldgen::biome_name_at_dim_lockfree(mob.dim, x as i32, y as i32, z as i32)
 }
 
-fn biome_in_tag(biome: Option<&str>, tag: &str) -> bool {
+pub(crate) fn biome_in_tag(biome: Option<&str>, tag: &str) -> bool {
     let Some(biome) = biome else {
         return false;
     };
@@ -708,7 +708,7 @@ fn mob_variant_bootstrap_ids(kind: &str) -> Vec<String> {
 
 /// Registry id of a `cat_variant` name — its position in the bootstrap
 /// order `mob_variants.cat` records.
-fn cat_variant_id(name: &str) -> Option<u32> {
+pub(crate) fn cat_variant_id(name: &str) -> Option<u32> {
     let id = dp_norm_id(name);
     mob_variant_bootstrap_ids("cat")
         .iter()
@@ -898,7 +898,7 @@ fn wolf_pale_variant_id() -> Option<u32> {
 
 /// Registry id of `minecraft:<name>` in the `painting_variant` synced
 /// registry — the wire position `PaintingVariant` holders carry.
-fn painting_variant_registry_id(name: &str) -> Option<u32> {
+pub(crate) fn painting_variant_registry_id(name: &str) -> Option<u32> {
     let id = dp_norm_id(name);
     synced_registry_ids("painting_variant")
         .iter()
@@ -1042,7 +1042,7 @@ fn roll_rabbit_type(mob: &Mob) -> i32 {
 }
 
 /// `Llama.MAX_STRENGTH` (`chl.cc`): `setStrength` clamps into `1..=5`.
-const LLAMA_MAX_STRENGTH: i32 = 5;
+pub(crate) const LLAMA_MAX_STRENGTH: i32 = 5;
 /// `Llama.setRandomStrength`'s edge: `nextFloat() < 0.04F` widens the bound.
 const LLAMA_STRENGTH_EDGE: f64 = 0.04;
 
@@ -1127,7 +1127,7 @@ fn difficulty_instance_special_multiplier(effective: f32) -> f32 {
 /// because Megu has no chunk inhabited-time store or extractor/owner yet. The
 /// omission is reported once rather than silently presenting the result as a
 /// complete `DifficultyInstance`; world-day and moon inputs remain exact.
-fn mob_spawn_special_multiplier() -> f32 {
+pub(crate) fn mob_spawn_special_multiplier() -> f32 {
     static WARNED: OnceLock<()> = OnceLock::new();
     if WARNED.set(()).is_ok() {
         eprintln!(concat!(
@@ -1357,13 +1357,13 @@ fn roll_mob_meta(mob: &Mob, wool_record: Option<u8>) -> MobMetaRolls {
 /// `Horse.getVariant`/`Horse.getMarkings` with — the spawn `finalizeSpawn` roll
 /// through the memo, so a bred newborn's recorded inheritance and a naturally
 /// spawned horse answer through the same seam.
-fn horse_variant_for(mob: &Mob) -> i32 {
+pub(crate) fn horse_variant_for(mob: &Mob) -> i32 {
     mob_meta_rolls_for(mob).horse_variant.unwrap_or(0)
 }
 
 /// Record a bred newborn horse's inherited coat/markings before it is tracked,
 /// so its first `set_entity_data` already carries them.
-fn set_horse_variant(eid: i32, variant: i32) {
+pub(crate) fn set_horse_variant(eid: i32, variant: i32) {
     mob_meta_rolls()
         .entry(eid)
         .or_default()
@@ -1371,20 +1371,20 @@ fn set_horse_variant(eid: i32, variant: i32) {
 }
 
 /// `Llama.getStrength` (`chl.go`) — the spawn roll through the same memo.
-fn llama_strength_for(mob: &Mob) -> i32 {
+pub(crate) fn llama_strength_for(mob: &Mob) -> i32 {
     mob_meta_rolls_for(mob)
         .llama_strength
         .unwrap_or(LLAMA_MAX_STRENGTH)
 }
 
 /// `Llama.getVariant` (`chl.gv`) — the spawn roll through the same memo.
-fn llama_variant_for(mob: &Mob) -> i32 {
+pub(crate) fn llama_variant_for(mob: &Mob) -> i32 {
     mob_meta_rolls_for(mob).llama_variant.unwrap_or(0)
 }
 
 /// `Llama.getBreedOffspring`'s two `setStrength`/`setVariant` writes on the
 /// newborn, recorded before it is tracked.
-fn set_llama_genetics(eid: i32, strength: i32, variant: i32) {
+pub(crate) fn set_llama_genetics(eid: i32, strength: i32, variant: i32) {
     let mut rolls = mob_meta_rolls();
     let row = rolls.entry(eid).or_default();
     row.llama_strength = Some(strength);
@@ -1396,24 +1396,24 @@ fn set_llama_genetics(eid: i32, strength: i32, variant: i32) {
 /// baby never runs `finalizeSpawn`, so the write itself creates the memo row —
 /// `roll_mob_meta` must not fire for it (`set_horse_variant`/`set_llama_genetics`
 /// above predate this generic seam).
-fn set_bred_offspring_rolls(eid: i32, update: impl FnOnce(&mut MobMetaRolls)) {
+pub(crate) fn set_bred_offspring_rolls(eid: i32, update: impl FnOnce(&mut MobMetaRolls)) {
     let mut rolls = mob_meta_rolls();
     update(rolls.entry(eid).or_default());
 }
 
 /// `Axolotl.getVariant` (`cgq.gk`) — the memo's spawn or breed roll.
-fn axolotl_variant_for(mob: &Mob) -> i32 {
+pub(crate) fn axolotl_variant_for(mob: &Mob) -> i32 {
     mob_meta_rolls_for(mob).axolotl_variant.unwrap_or(0)
 }
 
 /// `Cat.getVariant` (`cfh.gv`) — the raw `cat_variant` registry position.
-fn cat_variant_for(mob: &Mob) -> u32 {
+pub(crate) fn cat_variant_for(mob: &Mob) -> u32 {
     mob_meta_rolls_for(mob).cat_variant.unwrap_or(0)
 }
 
 /// `Wolf.getVariant` (`cgh.gv`) — the raw `wolf_variant` registry position,
 /// `WolfVariants.DEFAULT` (`pale`) as the define-time fallback.
-fn wolf_variant_for(mob: &Mob) -> u32 {
+pub(crate) fn wolf_variant_for(mob: &Mob) -> u32 {
     mob_meta_rolls_for(mob)
         .wolf_variant
         .or_else(wolf_pale_variant_id)
@@ -1421,7 +1421,7 @@ fn wolf_variant_for(mob: &Mob) -> u32 {
 }
 
 /// `Fox.getType` (`cfo.t`) — `Fox.Type.RED` (0) is the define default.
-fn fox_type_for(mob: &Mob) -> i32 {
+pub(crate) fn fox_type_for(mob: &Mob) -> i32 {
     mob_meta_rolls_for(mob).fox_type.unwrap_or(0)
 }
 
@@ -1433,18 +1433,18 @@ fn rabbit_type_for(mob: &Mob) -> i32 {
 
 /// `(mainGene, hiddenGene)` a panda answers `getMainGene`/`getHiddenGene`
 /// with — `Gene.NORMAL`/`NORMAL` is the define default.
-fn panda_genes_for(mob: &Mob) -> (u8, u8) {
+pub(crate) fn panda_genes_for(mob: &Mob) -> (u8, u8) {
     mob_meta_rolls_for(mob).panda_genes.unwrap_or((0, 0))
 }
 
 /// `Goat.isScreamingGoat` (`che.gu`) through the spawn/breed roll memo.
-fn goat_is_screaming(mob: &Mob) -> bool {
+pub(crate) fn goat_is_screaming(mob: &Mob) -> bool {
     mob_meta_rolls_for(mob).goat_screaming
 }
 
 /// The kind id a villager's `VillagerData.type` carries — what
 /// `Villager.getBreedOffspring` reads on each parent for its 50/25/25 pick.
-fn villager_kind_for(mob: &Mob) -> i32 {
+pub(crate) fn villager_kind_for(mob: &Mob) -> i32 {
     villager_meta_triple(mob).0
 }
 
@@ -1465,7 +1465,7 @@ fn axolotl_offspring_variant(self_v: i32, mate_v: i32, rare_roll: u32, pick_self
 /// One `Axolotl.getBreedOffspring` roll in jar order: the `nextInt(1200)`
 /// rare gate, `getRareVariant`'s `nextInt(1)` only on the rare branch, else
 /// the `nextBoolean` parent pick.
-fn roll_axolotl_offspring(self_v: i32, mate_v: i32) -> i32 {
+pub(crate) fn roll_axolotl_offspring(self_v: i32, mate_v: i32) -> i32 {
     let rare_roll = world_rng::next_below(1200);
     if rare_roll == 0 {
         // `Util.getRandom` over `{BLUE}` still consumes the `nextInt` draw.
@@ -1481,14 +1481,14 @@ fn roll_axolotl_offspring(self_v: i32, mate_v: i32) -> i32 {
 /// cooldowns with no live home in Megu): `nextBoolean` picks which parent's
 /// `isScreamingGoat` to test; a screaming parent or `nextDouble() < 0.02`
 /// produces a screaming kid.
-fn goat_offspring_screaming(parent_screaming: bool, mutation: f64) -> bool {
+pub(crate) fn goat_offspring_screaming(parent_screaming: bool, mutation: f64) -> bool {
     parent_screaming || mutation < 0.02
 }
 
 /// `Panda$Gene.resolve` (`cft$a.a(cft$a,cft$a)`): a recessive main gene —
 /// `brown` (4) or `weak` (5) — expresses only when the hidden gene matches;
 /// otherwise the combined gene is `normal` (0).
-fn panda_gene_resolve(main: u8, hidden: u8) -> u8 {
+pub(crate) fn panda_gene_resolve(main: u8, hidden: u8) -> u8 {
     match main {
         4 | 5 if main == hidden => main,
         4 | 5 => 0,
@@ -1517,7 +1517,7 @@ fn panda_offspring_genes(
 /// One `Panda.getBreedOffspring` roll in jar order: the swap `nextBoolean`,
 /// both `pickGene` draws, then each slot's `nextInt(32) == 0` mutation into a
 /// `Gene.getRandom` (`nextInt(16)` weighted) re-roll.
-fn roll_panda_offspring(self_g: (u8, u8), mate_g: (u8, u8)) -> (u8, u8) {
+pub(crate) fn roll_panda_offspring(self_g: (u8, u8), mate_g: (u8, u8)) -> (u8, u8) {
     let mut genes = panda_offspring_genes(
         self_g,
         mate_g,
@@ -1554,7 +1554,7 @@ fn rabbit_offspring_type(
 }
 
 /// One `Rabbit.getBreedOffspring` roll in jar order.
-fn roll_rabbit_offspring(mob: &Mob, mate: &Mob) -> i32 {
+pub(crate) fn roll_rabbit_offspring(mob: &Mob, mate: &Mob) -> i32 {
     let biome_type = roll_rabbit_type_in(rabbit_biome_class(mob_biome_name(mob).as_deref()));
     rabbit_offspring_type(
         biome_type,
@@ -1568,7 +1568,7 @@ fn roll_rabbit_offspring(mob: &Mob, mate: &Mob) -> i32 {
 /// `Villager.getBreedOffspring` (`cmk.b`): one `nextDouble()` — below 0.5 the
 /// `VillagerType.byBiome` answer at this parent's spot, below 0.75 this
 /// parent's `VillagerData.type`, else the mate's.
-fn villager_offspring_kind(biome_kind: i32, self_kind: i32, mate_kind: i32, roll: f64) -> i32 {
+pub(crate) fn villager_offspring_kind(biome_kind: i32, self_kind: i32, mate_kind: i32, roll: f64) -> i32 {
     if roll < 0.5 {
         biome_kind
     } else if roll < 0.75 {
@@ -1581,7 +1581,7 @@ fn villager_offspring_kind(biome_kind: i32, self_kind: i32, mate_kind: i32, roll
 /// The `nextBoolean` parent pick `Cat.getBreedOffspring` (`cfh.b`),
 /// `Wolf.getBreedOffspring` (`cgh.b`) and `Fox.getBreedOffspring` (`cfo.b`)
 /// share for their variant field.
-fn pick_bred_parent_variant<T: Copy>(self_v: T, mate_v: T) -> T {
+pub(crate) fn pick_bred_parent_variant<T: Copy>(self_v: T, mate_v: T) -> T {
     if world_rng::next_below(2) == 0 {
         self_v
     } else {
@@ -1591,7 +1591,7 @@ fn pick_bred_parent_variant<T: Copy>(self_v: T, mate_v: T) -> T {
 
 /// `PetBehavior` fields this module reads, copied out while the state lock
 /// is held (the guard cannot outlive the expression).
-fn pet_meta_fields(eid: i32) -> Option<(bool, Option<[u8; 16]>, u8)> {
+pub(crate) fn pet_meta_fields(eid: i32) -> Option<(bool, Option<[u8; 16]>, u8)> {
     live_mob_states()
         .get(&eid)
         .and_then(|state| match &state.behavior {
@@ -1604,13 +1604,13 @@ fn pet_meta_fields(eid: i32) -> Option<(bool, Option<[u8; 16]>, u8)> {
         })
 }
 
-fn is_baby(eid: i32) -> bool {
+pub(crate) fn is_baby(eid: i32) -> bool {
     live_mob_ages()
         .get(&eid)
         .is_some_and(|age| *age < 0)
 }
 
-fn is_sheared(eid: i32) -> bool {
+pub(crate) fn is_sheared(eid: i32) -> bool {
     sheared()
         .contains(&eid)
 }
@@ -1625,7 +1625,7 @@ fn push_nondefault(out: &mut Vec<MetaEntry>, index: u8, value: MetaValue, is_def
 
 /// True when `CustomNameVisible` was explicitly set to a non-zero value on this
 /// entity's NBT extras (`Entity.DATA_CUSTOM_NAME_VISIBLE` defaults to `false`).
-fn mob_custom_name_visible(eid: i32) -> bool {
+pub(crate) fn mob_custom_name_visible(eid: i32) -> bool {
     data_entity_extras()
         .get(&format!("e:{eid}"))
         .and_then(|tag| tag.get("CustomNameVisible"))
@@ -2027,20 +2027,20 @@ fn mob_metadata_entries(mob: &Mob) -> Vec<MetaEntry> {
 /// non-default metadata set — the spawn-time `getNonDefaultValues` body.
 /// Vanilla sends it right after `AddEntity` even when the set is empty, so
 /// this always returns a body.
-fn mob_spawn_meta_packet(mob: &Mob) -> Vec<u8> {
+pub(crate) fn mob_spawn_meta_packet(mob: &Mob) -> Vec<u8> {
     encode_set_entity_data_checked(mob.eid, &mob_metadata_entries(mob))
 }
 
 /// Broadcast a `set_entity_data` change for one field — the per-tick dirty
 /// path vanilla uses when synced data mutates.
-fn broadcast_mob_meta(mob_eid: i32, index: u8, value: MetaValue) {
+pub(crate) fn broadcast_mob_meta(mob_eid: i32, index: u8, value: MetaValue) {
     let pkt = encode_set_entity_data_checked(mob_eid, &[MetaEntry::new(index, value)]);
     broadcast_seen(mob_eid, move |_c| (0x58, pkt.clone()));
 }
 
 /// `Sheep.getColor()` dye id: an explicit dye record wins, else the
 /// `finalizeSpawn` roll memoized for this eid.
-fn sheep_wool_color(eid: i32) -> u8 {
+pub(crate) fn sheep_wool_color(eid: i32) -> u8 {
     let (explicit, rolled) = {
         let sides = entity_sides();
         (
@@ -2071,7 +2071,7 @@ fn sheep_wool_meta_byte(eid: i32) -> u8 {
 }
 
 /// Broadcast the sheep wool byte — called from shear, dye and regrow paths.
-fn broadcast_sheep_wool(eid: i32) {
+pub(crate) fn broadcast_sheep_wool(eid: i32) {
     broadcast_mob_meta(eid, 17, MetaValue::Byte(sheep_wool_meta_byte(eid)));
 }
 
@@ -2079,7 +2079,7 @@ fn broadcast_sheep_wool(eid: i32) {
 /// `nextInt(100)` below 5 answers black, below 10 gray, below 15 light gray and
 /// below 18 brown; the remaining 82% splits on `nextInt(500) == 0` into pink
 /// and white. `pink_roll` is `None` exactly where vanilla never draws it.
-fn random_sheep_color(pick: u32, pink_roll: Option<u32>) -> u8 {
+pub(crate) fn random_sheep_color(pick: u32, pink_roll: Option<u32>) -> u8 {
     match pick {
         0..=4 => DyeColor::Black.id(),
         5..=9 => DyeColor::Gray.id(),
@@ -2111,7 +2111,7 @@ fn roll_random_sheep_color() -> u8 {
 /// `getColor()`, else one parent's colour on `nextBoolean`. The newborn is
 /// stamped with the result before it is ever tracked, so the spawn
 /// `DATA_WOOL_ID` already carries it.
-fn sheep_breed_offspring_color(color_a: u8, color_b: u8) -> u8 {
+pub(crate) fn sheep_breed_offspring_color(color_a: u8, color_b: u8) -> u8 {
     if let Some(mixed) = sheep_dye_mix_color(color_a, color_b) {
         return mixed;
     }
@@ -2167,7 +2167,7 @@ fn mooshroom_offspring_brown(
 
 /// One `getOffspringType` roll for a breeding `MushroomCow`: the 1/1024 flip
 /// only when the variants match, then the parent pick.
-fn roll_mooshroom_offspring_brown(brown_a: bool, brown_b: bool) -> bool {
+pub(crate) fn roll_mooshroom_offspring_brown(brown_a: bool, brown_b: bool) -> bool {
     let flip_roll = if brown_a == brown_b {
         Some(world_rng::next_below(1024))
     } else {
@@ -2177,7 +2177,7 @@ fn roll_mooshroom_offspring_brown(brown_a: bool, brown_b: bool) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use megu_core::dye_and_items::DyeColor;
 

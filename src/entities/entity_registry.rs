@@ -2,7 +2,7 @@
 // server EntityType registration and DefaultAttributes, including EntityDimensions
 // eye heights, tracking ranges, update intervals, and fire immunity.
 // Rows are indexed by protocol ID.
-
+use super::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum EntityMobCategory {
     Monster,
@@ -662,7 +662,7 @@ impl PersistWriter {
     fn push_f64(&mut self, value: f64) {
         self.push_bytes(&value.to_bits().to_be_bytes());
     }
-    fn push_str(&mut self, value: &str) {
+    pub(crate) fn push_str(&mut self, value: &str) {
         assert!(u16::try_from(value.len()).is_ok(), "ENT2 string too long");
         self.push_u16(value.len() as u16);
         self.push_bytes(value.as_bytes());
@@ -697,7 +697,7 @@ struct PersistReader<'a> {
 
 #[cfg(test)]
 impl PersistReader<'_> {
-    fn bytes(&mut self, n: usize) -> Result<&[u8], &'static str> {
+    pub(crate) fn bytes(&mut self, n: usize) -> Result<&[u8], &'static str> {
         let (head, rest) = self
             .input
             .split_at_checked(n)
@@ -705,39 +705,39 @@ impl PersistReader<'_> {
         self.input = rest;
         Ok(head)
     }
-    fn u8(&mut self) -> Result<u8, &'static str> {
+    pub(crate) fn u8(&mut self) -> Result<u8, &'static str> {
         Ok(self.bytes(1)?[0])
     }
-    fn u16(&mut self) -> Result<u16, &'static str> {
+    pub(crate) fn u16(&mut self) -> Result<u16, &'static str> {
         Ok(u16::from_be_bytes(self.bytes(2)?.try_into().unwrap()))
     }
-    fn i16(&mut self) -> Result<i16, &'static str> {
+    pub(crate) fn i16(&mut self) -> Result<i16, &'static str> {
         Ok(i16::from_be_bytes(self.bytes(2)?.try_into().unwrap()))
     }
-    fn i32(&mut self) -> Result<i32, &'static str> {
+    pub(crate) fn i32(&mut self) -> Result<i32, &'static str> {
         Ok(i32::from_be_bytes(self.bytes(4)?.try_into().unwrap()))
     }
-    fn f32(&mut self) -> Result<f32, &'static str> {
+    pub(crate) fn f32(&mut self) -> Result<f32, &'static str> {
         Ok(f32::from_bits(u32::from_be_bytes(
             self.bytes(4)?.try_into().unwrap(),
         )))
     }
-    fn f64(&mut self) -> Result<f64, &'static str> {
+    pub(crate) fn f64(&mut self) -> Result<f64, &'static str> {
         Ok(f64::from_bits(u64::from_be_bytes(
             self.bytes(8)?.try_into().unwrap(),
         )))
     }
-    fn uuid(&mut self) -> Result<[u8; 16], &'static str> {
+    pub(crate) fn uuid(&mut self) -> Result<[u8; 16], &'static str> {
         Ok(self.bytes(16)?.try_into().unwrap())
     }
-    fn string(&mut self) -> Result<String, &'static str> {
+    pub(crate) fn string(&mut self) -> Result<String, &'static str> {
         let len = usize::from(self.u16()?);
         let bytes = self.bytes(len)?;
         std::str::from_utf8(bytes)
             .map(str::to_owned)
             .map_err(|_| "ENT2 string is not UTF-8")
     }
-    fn present(&mut self) -> Result<bool, &'static str> {
+    pub(crate) fn present(&mut self) -> Result<bool, &'static str> {
         match self.u8()? {
             0 => Ok(false),
             1 => Ok(true),
@@ -753,7 +753,7 @@ impl PersistReader<'_> {
     }
     /// A count prefix is fail-closed twice: over the collection cap and over
     /// the bytes a minimum-size element could still fit in.
-    fn count(&mut self, min_element_bytes: usize) -> Result<u16, &'static str> {
+    pub(crate) fn count(&mut self, min_element_bytes: usize) -> Result<u16, &'static str> {
         let count = self.u16()?;
         if count > PERSIST_MAX_COLLECTION
             || usize::from(count) > self.input.len() / min_element_bytes
@@ -762,7 +762,7 @@ impl PersistReader<'_> {
         }
         Ok(count)
     }
-    fn items<const N: usize>(
+    pub(crate) fn items<const N: usize>(
         &mut self,
     ) -> Result<[Option<(String, u8)>; N], &'static str> {
         let mut slots = Vec::with_capacity(N);

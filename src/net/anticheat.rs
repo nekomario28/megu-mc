@@ -19,14 +19,14 @@
 // Hooks for server-side code that moves players on purpose: [`note_server_velocity`]
 // (called for every `SetEntityMotion` the server sends), [`expect_motion`],
 // [`expect_teleport`], [`grant_grace`] and [`note_explosion`].
-
+pub(crate) use super::*;
 // ---------- configuration ----------
 
 /// Whether the movement, fall and placement checks run. Not a file key any more: they
 /// are always on unless `MEGU_ANTICHEAT=off` (tests, development) or an old file
 /// still says `enabled = false` / `preset = "off"`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AcPreset {
+pub(crate) enum AcPreset {
     Off,
     Standard,
 }
@@ -254,7 +254,7 @@ static AC_ANTI_FULLBRIGHT: AtomicBool = AtomicBool::new(true);
 static AC_ANTI_XRAY_UNDERGROUND: AtomicBool = AtomicBool::new(true);
 
 /// Swap in new settings (boot and `/anticheat reload`).
-fn ac_install(config: AcConfig) {
+pub(crate) fn ac_install(config: AcConfig) {
     AC_ANTI_XRAY.store(config.anti_xray, Ordering::Relaxed);
     AC_ANTI_FULLBRIGHT.store(config.anti_fullbright, Ordering::Relaxed);
     AC_ANTI_XRAY_UNDERGROUND.store(config.hide_underground, Ordering::Relaxed);
@@ -302,7 +302,7 @@ fn ac_booted() -> bool {
 }
 
 /// Read on the chunk-encode hot path: one relaxed load.
-fn ac_anti_xray_enabled() -> bool {
+pub(crate) fn ac_anti_xray_enabled() -> bool {
     #[cfg(test)]
     if let Some(v) = TEST_XRAY.with(|c| c.get()) {
         return v;
@@ -315,7 +315,7 @@ fn ac_anti_xray_enabled() -> bool {
 }
 
 /// Read when block light is built for a chunk.
-fn ac_anti_fullbright_enabled() -> bool {
+pub(crate) fn ac_anti_fullbright_enabled() -> bool {
     #[cfg(test)]
     if let Some(v) = TEST_FULLBRIGHT.with(|c| c.get()) {
         return v;
@@ -330,7 +330,7 @@ fn ac_anti_fullbright_enabled() -> bool {
 /// Whether the surface player's chunk lane occludes deep sections: the section
 /// mask is part of anti-xray, so `antixray = false` turns it off too. Read on
 /// the per-player lane decision, not per section.
-fn ac_underground_occlusion_enabled() -> bool {
+pub(crate) fn ac_underground_occlusion_enabled() -> bool {
     #[cfg(test)]
     if let Some(v) = TEST_UNDERGROUND.with(|c| c.get()) {
         return v && ac_anti_xray_enabled();
@@ -353,20 +353,20 @@ thread_local! {
 /// Per-thread override so a test can flip the anti-xray master switch without
 /// changing what concurrent tests see; `None` restores the configured default.
 #[cfg(all(test, any(megu_vanilla_data, feature = "create-offload")))]
-fn ac_test_set_anti_xray(on: Option<bool>) {
+pub(crate) fn ac_test_set_anti_xray(on: Option<bool>) {
     TEST_XRAY.with(|c| c.set(on));
 }
 
 /// Per-thread override so a light test does not change what concurrent tests see.
 #[cfg(all(test, megu_vanilla_data))]
-fn ac_test_set_anti_fullbright(on: Option<bool>) {
+pub(crate) fn ac_test_set_anti_fullbright(on: Option<bool>) {
     TEST_FULLBRIGHT.with(|c| c.set(on));
 }
 
 /// Per-thread override so an occlusion test does not change what concurrent
 /// tests see; `None` restores the configured default.
 #[cfg(all(test, megu_vanilla_data))]
-fn ac_test_set_underground_occlusion(on: Option<bool>) {
+pub(crate) fn ac_test_set_underground_occlusion(on: Option<bool>) {
     TEST_UNDERGROUND.with(|c| c.set(on));
 }
 
@@ -376,7 +376,7 @@ static TEST_PRESETS: Mutex<Vec<(String, AcPreset)>> = Mutex::new(Vec::new());
 /// Tests run many players against one in-process server; a per-name preset keeps an
 /// anti-cheat fixture from changing what concurrent fixtures see.
 #[cfg(all(test, any(megu_vanilla_data, feature = "create-offload", feature = "mod-suite")))]
-fn ac_test_set_player_preset(name: &str, preset: AcPreset) {
+pub(crate) fn ac_test_set_player_preset(name: &str, preset: AcPreset) {
     let mut v = TEST_PRESETS.lock_unpoison();
     v.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
     v.push((name.to_owned(), preset));
@@ -398,7 +398,7 @@ fn ac_preset_for(name: &str) -> AcPreset {
 // ---------- check registry ----------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum AcCheckId {
+pub(crate) enum AcCheckId {
     Place,
     Movement,
     NoFall,
@@ -415,7 +415,7 @@ impl AcCheckId {
         AcCheckId::Attack,
         AcCheckId::Protocol,
     ];
-    fn index(self) -> usize {
+    pub(crate) fn index(self) -> usize {
         self as usize
     }
     pub(crate) fn name(self) -> &'static str {
@@ -442,7 +442,7 @@ enum Action {
 
 /// One check's behaviour when the checks are on. All numbers are ours, not the operator's.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct AcPolicy {
+pub(crate) struct AcPolicy {
     /// Multiplier on the attribute-derived allowance (movement).
     pub slack: f64,
     /// Movement credit that may build up while a client is quiet or lagging, in ticks.
@@ -604,7 +604,7 @@ const UNKNOWN_MUL: f64 = 2.0;
 
 /// What the server knows about a player right now, gathered once per checked packet.
 #[derive(Clone, Debug, Default, PartialEq)]
-struct AcMoverState {
+pub(crate) struct AcMoverState {
     pub movement_speed: f64,
     pub jump_strength: f64,
     pub gravity: f64,
@@ -644,7 +644,7 @@ impl AcMoverState {
 
 /// Per-tick limits for one player at one moment.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct AcAllowance {
+pub(crate) struct AcAllowance {
     pub horizontal: f64,
     pub up: f64,
     pub down: f64,
@@ -843,7 +843,7 @@ fn ac_capture(me: &Client, (x, y, z): (f64, f64, f64)) -> AcMoverState {
 /// up to `burst_ticks` worth, and every move spends what it covers. Bursty-but-honest
 /// clients (lag, packet batching) spend saved credit; a speed or teleport cheat runs out.
 #[derive(Clone, Debug)]
-struct AcMoveState {
+pub(crate) struct AcMoveState {
     credit: [f64; 3],
     bonus: [f64; 3],
     bonus_until: Option<Instant>,
@@ -928,7 +928,7 @@ impl AcMoveState {
         None
     }
 
-    fn grant(&mut self, extra: [f64; 3], now: Instant) {
+    pub(crate) fn grant(&mut self, extra: [f64; 3], now: Instant) {
         for (bonus, extra) in self.bonus.iter_mut().zip(extra) {
             *bonus = (*bonus + extra).min(BONUS_CAP);
         }
@@ -941,7 +941,7 @@ impl AcMoveState {
 /// packet-order FSM and the mod-declared motion grant — all bounded, all
 /// updated from the live packet checks below.
 #[derive(Debug)]
-struct PlayerAcV2 {
+pub(crate) struct PlayerAcV2 {
     tx: megu_core::anticheat_v2::TransactionEchoQueue<32>,
     cusum: megu_core::anticheat_v2::BehavioralCusumDetector,
     fsm: megu_core::anticheat_v2::ProtocolInvariantFsm,
@@ -953,7 +953,7 @@ struct PlayerAcV2 {
 }
 
 impl PlayerAcV2 {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             tx: megu_core::anticheat_v2::TransactionEchoQueue::new(),
             cusum: megu_core::anticheat_v2::BehavioralCusumDetector::new(),
@@ -968,23 +968,23 @@ impl PlayerAcV2 {
 }
 
 #[derive(Debug)]
-struct PlayerAc {
-    name: String,
-    vl: [f64; 5],
-    vl_at: [Option<Instant>; 5],
-    alert_at: [Option<Instant>; 5],
-    flags: [u64; 5],
-    attack_clicks: std::collections::VecDeque<Instant>,
-    killaura: AcKillAuraState,
-    moves: AcMoveState,
-    v2: PlayerAcV2,
-    nofall_reported: bool,
-    last_game_mode: Option<u8>,
-    game_mode_grace_until: Option<Instant>,
+pub(crate) struct PlayerAc {
+    pub(crate) name: String,
+    pub(crate) vl: [f64; 5],
+    pub(crate) vl_at: [Option<Instant>; 5],
+    pub(crate) alert_at: [Option<Instant>; 5],
+    pub(crate) flags: [u64; 5],
+    pub(crate) attack_clicks: std::collections::VecDeque<Instant>,
+    pub(crate) killaura: AcKillAuraState,
+    pub(crate) moves: AcMoveState,
+    pub(crate) v2: PlayerAcV2,
+    pub(crate) nofall_reported: bool,
+    pub(crate) last_game_mode: Option<u8>,
+    pub(crate) game_mode_grace_until: Option<Instant>,
 }
 
 impl PlayerAc {
-    fn new(name: &str) -> PlayerAc {
+    pub(crate) fn new(name: &str) -> PlayerAc {
         PlayerAc {
             name: name.to_owned(),
             vl: [0.0; 5],
@@ -1045,7 +1045,7 @@ const GAME_MODE_GRACE: Duration = Duration::from_secs(3);
 
 /// Why a player is not checked right now, if they are not. Evaluated on every packet, so
 /// switching game mode or op status takes effect immediately.
-fn ac_exemption(me: &Client) -> Option<&'static str> {
+pub(crate) fn ac_exemption(me: &Client) -> Option<&'static str> {
     let c = ac_config();
     if c.exempt.iter().any(|n| n.eq_ignore_ascii_case(&me.name)) {
         return Some("exempt list");
@@ -1086,7 +1086,7 @@ fn ac_checked_preset(me: &Client) -> AcPreset {
 }
 
 /// The connection is gone.
-fn ac_forget(eid: i32) {
+pub(crate) fn ac_forget(eid: i32) {
     let mut sessions = player_sessions();
     sessions.ac_players.remove(&eid);
     sessions.ac_rtts.remove(&eid);
@@ -1098,7 +1098,7 @@ fn ac_forget(eid: i32) {
 /// The server told entity `eid` to move with velocity `v` (blocks/tick). Called from
 /// `send_packet` for every `SetEntityMotion`, so knockback, launches and anything a mod
 /// does through the server are allowed for without the caller knowing about anti-cheat.
-fn ac_note_server_velocity(eid: i32, v: [f64; 3]) {
+pub(crate) fn ac_note_server_velocity(eid: i32, v: [f64; 3]) {
     let mut map = ac_players();
     let Some(p) = map.get_mut(&eid) else { return };
     let h = v[0].hypot(v[2]);
@@ -1124,7 +1124,7 @@ fn ac_note_server_velocity(eid: i32, v: [f64; 3]) {
 
 /// The client echoed a server transaction id (teleport confirm): folds the
 /// true round-trip into the EWMA estimate and drains every earlier grant.
-fn ac_note_tx_confirm(me: &Client, wire_id: i64) {
+pub(crate) fn ac_note_tx_confirm(me: &Client, wire_id: i64) {
     if wire_id < 0 {
         return;
     }
@@ -1140,7 +1140,7 @@ fn ac_note_tx_confirm(me: &Client, wire_id: i64) {
 
 /// A transaction with a wire id the client will echo — the teleport
 /// confirmation id a prepared/setback teleport already carries.
-fn ac_note_tx_grant(eid: i32, wire_id: i64, kind: megu_core::anticheat_v2::TxKind) {
+pub(crate) fn ac_note_tx_grant(eid: i32, wire_id: i64, kind: megu_core::anticheat_v2::TxKind) {
     if wire_id < 0 {
         return;
     }
@@ -1152,7 +1152,7 @@ fn ac_note_tx_grant(eid: i32, wire_id: i64, kind: megu_core::anticheat_v2::TxKin
 }
 
 /// Public hook: server-side code is about to move this player by `v` blocks/tick.
-fn ac_expect_motion(eid: i32, v: [f64; 3]) {
+pub(crate) fn ac_expect_motion(eid: i32, v: [f64; 3]) {
     ac_note_server_velocity(eid, v);
 }
 
@@ -1160,7 +1160,7 @@ fn ac_expect_motion(eid: i32, v: [f64; 3]) {
 /// grants exact rigid-carry motion credit `[dx, dy, dz]` AND marks the player as
 /// supported for NoFall for 250 ms so smooth riding never rubber-bands or deals false
 /// fall damage, while still blocking real teleports.
-fn ac_note_carried_motion(eid: i32, delta: [f64; 3]) {
+pub(crate) fn ac_note_carried_motion(eid: i32, delta: [f64; 3]) {
     if !delta.iter().all(|v| v.is_finite()) {
         return;
     }
@@ -1179,7 +1179,7 @@ fn ac_note_carried_motion(eid: i32, delta: [f64; 3]) {
 }
 
 /// The server placed the player somewhere: refill credit from the new position.
-fn ac_expect_teleport(eid: i32) {
+pub(crate) fn ac_expect_teleport(eid: i32) {
     if let Some(p) = ac_players().get_mut(&eid) {
         p.moves.fresh = true;
         // v2: mark a teleport transaction pending — its high-bit id can
@@ -1194,14 +1194,14 @@ fn ac_expect_teleport(eid: i32) {
 
 /// Public hook: skip movement checks for `for_time` (custom abilities, cutscenes).
 #[cfg(feature = "create-offload")]
-fn ac_grant_grace(eid: i32, for_time: Duration) {
+pub(crate) fn ac_grant_grace(eid: i32, for_time: Duration) {
     if let Some(p) = ac_players().get_mut(&eid) {
         p.moves.grace_until = Some(Instant::now() + for_time);
     }
 }
 
 /// An explosion's knockback is computed client-side from the explosion packet.
-fn ac_note_explosion(dim: DimId, pos: [f64; 3], power: f64) {
+pub(crate) fn ac_note_explosion(dim: DimId, pos: [f64; 3], power: f64) {
     let targets: Vec<(i32, (f64, f64, f64))> = client_snapshot()
         .iter()
         .filter_map(|c| {
@@ -1259,8 +1259,8 @@ const MAX_CONSECUTIVE_LAG_SPIKES: u32 = 200;
 /// server is degraded and cheats are judged strictly again.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct LagCompensationState {
-    last_tick_ms: u32,
-    consecutive_spike_ticks: u32,
+    pub(crate) last_tick_ms: u32,
+    pub(crate) consecutive_spike_ticks: u32,
 }
 
 impl LagCompensationState {
@@ -1288,7 +1288,7 @@ impl LagCompensationState {
     /// once the consecutive-spike window runs out. Client-controlled KeepAlive
     /// RTT never inflates sustained movement rates (it widens `burst_ticks`
     /// via [`ac_rtt_burst_ticks`] instead).
-    fn multiplier(&self, tick_ms: u32, _player_rtt_ms: u32) -> f64 {
+    pub(crate) fn multiplier(&self, tick_ms: u32, _player_rtt_ms: u32) -> f64 {
         if tick_ms <= LAG_TICK_HEALTHY_MS || !self.spike_window_open() {
             return 1.0;
         }
@@ -1318,7 +1318,7 @@ impl LagCompensationState {
     }
 }
 
-fn ac_lag_comp() -> &'static Mutex<LagCompensationState> {
+pub(crate) fn ac_lag_comp() -> &'static Mutex<LagCompensationState> {
     &server_stores_root().ac_lag_comp
 }
 
@@ -1330,7 +1330,7 @@ pub(crate) fn ac_note_server_tick_ms(tick_ms: u32) {
 
 /// The last tick cost the tick loop reported; 0 means "no ticks measured yet"
 /// which reads as healthy, so an unwired server keeps the strict envelope.
-fn ac_last_tick_ms() -> u32 {
+pub(crate) fn ac_last_tick_ms() -> u32 {
     ac_lag_comp().lock_unpoison().last_tick_ms
 }
 
@@ -1352,7 +1352,7 @@ pub(crate) fn ac_effective_speed_allowance(
 /// `ac_note_player_rtt_ms` (keepalive wiring); absent means quiet, not zero-lat.
 
 /// Record a player's measured round-trip (ms) for lag compensation.
-fn ac_note_player_rtt_ms(eid: i32, rtt_ms: u32) {
+pub(crate) fn ac_note_player_rtt_ms(eid: i32, rtt_ms: u32) {
     ac_rtts().insert(eid, rtt_ms);
 }
 
@@ -1370,7 +1370,7 @@ fn ac_rtt_burst_ticks(player_rtt_ms: u32) -> f64 {
     (bounded_ms / 50.0).min(LAG_RTT_BURST_MAX_TICKS)
 }
 
-fn ac_player_rtt_ms(eid: i32) -> u32 {
+pub(crate) fn ac_player_rtt_ms(eid: i32) -> u32 {
     ac_rtts()
         .get(&eid)
         .copied()
@@ -1428,7 +1428,7 @@ fn ac_flag(me: &Client, check: AcCheckId, amount: f64, detail: &str) -> bool {
     true
 }
 
-fn ac_violation_level(eid: i32, check: AcCheckId) -> f64 {
+pub(crate) fn ac_violation_level(eid: i32, check: AcCheckId) -> f64 {
     let map = ac_players();
     let Some(p) = map.get(&eid) else { return 0.0 };
     let decay = ac_policy(check, ac_preset_for(&p.name))
@@ -1438,7 +1438,7 @@ fn ac_violation_level(eid: i32, check: AcCheckId) -> f64 {
 }
 
 #[cfg(all(test, any(megu_vanilla_data, feature = "create-offload")))]
-fn ac_flag_count(eid: i32, check: AcCheckId) -> u64 {
+pub(crate) fn ac_flag_count(eid: i32, check: AcCheckId) -> u64 {
     ac_players()
         .get(&eid)
         .map(|p| p.flags[check.index()])
@@ -1523,7 +1523,7 @@ fn ac_entity_interaction_reach(me: &Client) -> f64 {
     ac_entity_interaction_reach_for(me.gm.get() == 1, base_range)
 }
 
-fn ac_check_attack(me: &Client, dim: DimId, target: [f64; 3], target_eid: i32) -> bool {
+pub(crate) fn ac_check_attack(me: &Client, dim: DimId, target: [f64; 3], target_eid: i32) -> bool {
     if ac_policy(AcCheckId::Attack, ac_checked_preset(me)).is_none() {
         return true;
     }
@@ -1675,7 +1675,7 @@ const KA_ALERT_INTERVAL: Duration = Duration::from_secs(5);
 /// returns `Some(alert)` for operators and nothing here ever cancels a hit or
 /// disconnects a player.
 #[derive(Debug, Default)]
-struct AcKillAuraState {
+pub(crate) struct AcKillAuraState {
     window: std::collections::VecDeque<AcAttackSample>,
     vl: f64,
     vl_at: Option<Instant>,
@@ -1769,7 +1769,7 @@ impl AcKillAuraState {
 
 /// Vanilla refuses a placement that targets an occupied cell or clicks no block.
 /// Returns `false` when the placement must be refused.
-fn ac_check_place(
+pub(crate) fn ac_check_place(
     me: &Client,
     dim: DimId,
     clicked_pos: BlockPos,
@@ -1804,7 +1804,7 @@ fn ac_check_place(
 /// Adventure (`2`) consumes like Survival. Predicating on `gm == 0` instead put
 /// Adventure in Creative's free-items branch, which duplicated every block an
 /// adventure map placed.
-fn ac_has_infinite_materials(gm: u8) -> bool {
+pub(crate) fn ac_has_infinite_materials(gm: u8) -> bool {
     matches!(gm, 1 | 3)
 }
 
@@ -1814,7 +1814,7 @@ fn ac_has_infinite_materials(gm: u8) -> bool {
 /// not item use. `held_slot` is a use index — 0..=8 hotbar, 9 (`OFFHAND_USE_INDEX`)
 /// resolves to window-0 slot 45. Not an exemption-aware check: an operator in survival
 /// uses up items like anyone else.
-fn ac_consume_placed_item(me: &Client, held_slot: i16) {
+pub(crate) fn ac_consume_placed_item(me: &Client, held_slot: i16) {
     if ac_has_infinite_materials(me.gm.get()) {
         return;
     }
@@ -1838,7 +1838,7 @@ fn ac_consume_placed_item(me: &Client, held_slot: i16) {
 /// FastBreak cadence channel. `instant_possible` is the server-computed
 /// insta-mine verdict for this block+tool (or `true` when the dig could
 /// not be judged — a rejected START may still legally precede a FINISH).
-fn ac_v2_note_dig(me: &Client, status: i64, instant_possible: bool, seq: i64) {
+pub(crate) fn ac_v2_note_dig(me: &Client, status: i64, instant_possible: bool, seq: i64) {
     if ac_policy(AcCheckId::Protocol, ac_checked_preset(me)).is_none() {
         return;
     }
@@ -1882,7 +1882,7 @@ fn ac_v2_note_dig(me: &Client, status: i64, instant_possible: bool, seq: i64) {
 
 /// `use_on` (0x38): face-enum bounds, sequence monotonicity and the
 /// Scaffold placement-cadence/yaw-lock channel.
-fn ac_v2_note_use_on(me: &Client, face: i64, seq: i64, yaw: f32) {
+pub(crate) fn ac_v2_note_use_on(me: &Client, face: i64, seq: i64, yaw: f32) {
     if ac_policy(AcCheckId::Protocol, ac_checked_preset(me)).is_none() {
         return;
     }
@@ -1921,7 +1921,7 @@ fn ac_v2_note_use_on(me: &Client, face: i64, seq: i64, yaw: f32) {
 
 /// `entity_action` 3/4: sprint flag changes — sprinting while an item use
 /// is open is impossible for a vanilla client.
-fn ac_v2_note_sprint(me: &Client, sprinting: bool) {
+pub(crate) fn ac_v2_note_sprint(me: &Client, sprinting: bool) {
     if ac_policy(AcCheckId::Protocol, ac_checked_preset(me)).is_none() {
         return;
     }
@@ -1938,7 +1938,7 @@ fn ac_v2_note_sprint(me: &Client, sprinting: bool) {
 
 /// An item use begins (use_item / use_on that activates food, shield,
 /// bow): illegal while the sprint flag is still up.
-fn ac_v2_note_use_item(me: &Client) {
+pub(crate) fn ac_v2_note_use_item(me: &Client) {
     if ac_policy(AcCheckId::Protocol, ac_checked_preset(me)).is_none() {
         return;
     }
@@ -1954,7 +1954,7 @@ fn ac_v2_note_use_item(me: &Client) {
 }
 
 /// Undo a client-side prediction for one cell.
-fn ac_resync_block(me: &Client, dim: DimId, (x, y, z): BlockPos) {
+pub(crate) fn ac_resync_block(me: &Client, dim: DimId, (x, y, z): BlockPos) {
     let state = block_at_dim(dim, x, y, z);
     let visible = visible_block_update_state(dim, x, y, z, state);
     let mut body = Vec::new();
@@ -2015,7 +2015,7 @@ fn ac_on_aeronautics_subworld(eid: i32) -> bool {
 
 /// Server-side on-ground: a collision box under the player's feet (with a small margin
 /// for edges and latency), or a fluid/climbable cell that cancels fall damage anyway.
-fn ac_server_supported(dim: DimId, (x, y, z): (f64, f64, f64)) -> bool {
+pub(crate) fn ac_server_supported(dim: DimId, (x, y, z): (f64, f64, f64)) -> bool {
     let Some(reg) = crate::block_registry::breg() else {
         return true;
     };
@@ -2254,7 +2254,7 @@ fn ac_world_border_violation(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AcMoveVerdict {
+pub(crate) enum AcMoveVerdict {
     /// Take the move; `ground` replaces the client's on-ground claim.
     Accept { ground: bool },
     /// Refuse the move and pull the player back.
@@ -2262,7 +2262,7 @@ enum AcMoveVerdict {
 }
 
 /// On-ground for packets that carry no position (look / status-only).
-fn ac_effective_ground(me: &Client, pos: (f64, f64, f64), claimed: bool) -> bool {
+pub(crate) fn ac_effective_ground(me: &Client, pos: (f64, f64, f64), claimed: bool) -> bool {
     if ac_policy(AcCheckId::NoFall, ac_checked_preset(me)).is_none() {
         return claimed;
     }
@@ -2274,7 +2274,7 @@ fn ac_effective_ground(me: &Client, pos: (f64, f64, f64), claimed: bool) -> bool
     }
 }
 
-fn ac_check_move(
+pub(crate) fn ac_check_move(
     me: &Client,
     from: (f64, f64, f64),
     to: (f64, f64, f64),
@@ -2488,7 +2488,7 @@ fn ac_check_move(
 }
 
 /// Pull the player back to `to` without refilling their movement credit.
-fn ac_setback(me: &Client, to: (f64, f64, f64, f32, f32, bool)) {
+pub(crate) fn ac_setback(me: &Client, to: (f64, f64, f64, f32, f32, bool)) {
     let mut sock = me.sock.lock_unpoison();
     let mut teleport = me.teleport.lock_unpoison();
     let id = teleport.begin();
@@ -2499,7 +2499,7 @@ fn ac_setback(me: &Client, to: (f64, f64, f64, f32, f32, bool)) {
 
 /// Quietly reload `[anticheat]` from `server.toml` when vanilla `/reload` runs.
 /// Missing `server.toml` is a no-op so pure zero-config servers stay silent.
-fn ac_reload_quiet() {
+pub(crate) fn ac_reload_quiet() {
     let Ok((doc, warnings)) = server_config_reread() else {
         return;
     };
@@ -2521,7 +2521,7 @@ fn ac_reload_quiet() {
 const AC_SIGN_MAX_CHARS: usize = 384;
 
 /// `§` formatting codes vanilla recognises: 0-9/a-f colours, k l m n o r.
-fn ac_is_format_code(c: char) -> bool {
+pub(crate) fn ac_is_format_code(c: char) -> bool {
     matches!(c, '0'..='9' | 'a'..='f' | 'k' | 'l' | 'm' | 'n' | 'o' | 'r')
 }
 

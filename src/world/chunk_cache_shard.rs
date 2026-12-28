@@ -9,7 +9,7 @@
 // its signature re-read and its LRU push. It is now spread over the same 64
 // independent lock domains `ShardedChunks` uses for the block overlay, so two
 // workers encoding different chunks never touch the same mutex.
-
+pub(crate) use super::*;
 /// One cached `map_chunk` validation record, keyed by `(dim, cx, cz, occluded)` (M3 P5).
 ///
 /// Streaming the same chunk to a second player rebuilt the entire 0x27 payload —
@@ -28,7 +28,7 @@
 /// behind one `Arc`, so a hit clones a refcount instead of re-copying the emitter set
 /// while it still holds the shard lock; the copy into `GenSources` (whose value type is
 /// owned by `src/play_protocol.rs`, outside this file) then happens after the unlock.
-struct MapChunkEntry {
+pub(crate) struct MapChunkEntry {
     versions: [u64; 9],
     sig: u64,
     own_emitters: Arc<[((i32, i32, i32), u8)]>,
@@ -45,15 +45,15 @@ const MAP_CHUNK_SHARDS: usize = MAP_SHARDS;
 /// One lock domain of `MAP_CHUNK_CACHE`: an entry map, the per-shard LRU order
 /// that bounds it, and the generator generation the map was built under.
 #[derive(Default)]
-struct MapChunkShard {
-    map: worldgen::CoordMap<MapChunkCacheKey, MapChunkEntry>,
-    order: std::collections::VecDeque<MapChunkCacheKey>,
+pub(crate) struct MapChunkShard {
+    pub(crate) map: worldgen::CoordMap<MapChunkCacheKey, MapChunkEntry>,
+    pub(crate) order: std::collections::VecDeque<MapChunkCacheKey>,
     generation: u64,
 }
 
 impl MapChunkShard {
     /// Drop everything if the generator has been replaced since the last entry was stored.
-    fn sync_generation(&mut self) {
+    pub(crate) fn sync_generation(&mut self) {
         let seq = current_gen_seq();
         if self.generation != seq {
             self.map.clear();
@@ -67,22 +67,22 @@ impl MapChunkShard {
 /// cache line of its own, so a store on one shard does not invalidate the line a
 /// neighbouring shard's lookup is reading.
 #[repr(align(128))]
-struct MapChunkShardLock {
-    lock: Mutex<MapChunkShard>,
+pub(crate) struct MapChunkShardLock {
+    pub(crate) lock: Mutex<MapChunkShard>,
 }
 
 /// The sharded metadata cache: `MAP_CHUNK_SHARDS` independent lock domains.
-struct MapChunkCacheShards {
-    shards: Box<[MapChunkShardLock; MAP_CHUNK_SHARDS]>,
+pub(crate) struct MapChunkCacheShards {
+    pub(crate) shards: Box<[MapChunkShardLock; MAP_CHUNK_SHARDS]>,
 }
 
-static MAP_CHUNK_CACHE: OnceLock<MapChunkCacheShards> = OnceLock::new();
+pub(crate) static MAP_CHUNK_CACHE: OnceLock<MapChunkCacheShards> = OnceLock::new();
 
 /// Entries retained in the `map_chunk` metadata cache; scaled down on <= 2.5 GiB hosts.
 const MAP_CHUNK_CACHE_CAP: usize = 1024;
 
 #[inline]
-fn map_chunk_cache_cap() -> usize {
+pub(crate) fn map_chunk_cache_cap() -> usize {
     if connection_limits::low_memory_mode() {
         128
     } else {
@@ -114,7 +114,7 @@ fn map_chunk_cache_shard(key: &MapChunkCacheKey) -> &'static Mutex<MapChunkShard
 
 /// The entry's stored signature when its 3x3 version tuple still matches: the
 /// candidate `map_chunk_lane` re-derives `map_chunk_sig` for.
-fn map_chunk_cache_sig(key: &MapChunkCacheKey, versions: &[u64; 9]) -> Option<u64> {
+pub(crate) fn map_chunk_cache_sig(key: &MapChunkCacheKey, versions: &[u64; 9]) -> Option<u64> {
     let mut shard = map_chunk_cache_shard(key)
         .lock_unpoison();
     shard.sync_generation();
@@ -125,16 +125,16 @@ fn map_chunk_cache_sig(key: &MapChunkCacheKey, versions: &[u64; 9]) -> Option<u6
 }
 
 /// A metadata hit validated against both the version tuple and the signature.
-struct MapChunkCacheHit {
-    own_emitters: Arc<[((i32, i32, i32), u8)]>,
+pub(crate) struct MapChunkCacheHit {
+    pub(crate) own_emitters: Arc<[((i32, i32, i32), u8)]>,
     #[cfg(not(feature = "mod-suite"))]
-    payload: Arc<[u8]>,
+    pub(crate) payload: Arc<[u8]>,
 }
 
 /// A fully validated hit, taken under one shard lock: both the emitter list and
 /// (without the shared state-store frame cache) the payload bytes are `Arc`
 /// clones, so the lock is released before anything is copied.
-fn map_chunk_cache_hit(
+pub(crate) fn map_chunk_cache_hit(
     key: &MapChunkCacheKey,
     versions: &[u64; 9],
     sig: u64,
@@ -154,17 +154,17 @@ fn map_chunk_cache_hit(
 }
 
 /// What `map_chunk_lane` hands [`map_chunk_cache_store`] after a fresh encode.
-struct MapChunkCacheInsert {
-    key: MapChunkCacheKey,
-    versions: [u64; 9],
-    sig: u64,
-    own_emitters: Arc<[((i32, i32, i32), u8)]>,
+pub(crate) struct MapChunkCacheInsert {
+    pub(crate) key: MapChunkCacheKey,
+    pub(crate) versions: [u64; 9],
+    pub(crate) sig: u64,
+    pub(crate) own_emitters: Arc<[((i32, i32, i32), u8)]>,
     #[cfg(not(feature = "mod-suite"))]
-    payload: Arc<[u8]>,
+    pub(crate) payload: Arc<[u8]>,
 }
 
 /// Store one freshly encoded chunk and evict its shard's oldest entry past the cap.
-fn map_chunk_cache_store(insert: MapChunkCacheInsert) {
+pub(crate) fn map_chunk_cache_store(insert: MapChunkCacheInsert) {
     let key = insert.key;
     let entry = MapChunkEntry {
         versions: insert.versions,
@@ -195,7 +195,7 @@ fn map_chunk_cache_store(insert: MapChunkCacheInsert) {
 /// compression setting, because the payload here is the uncompressed 0x27
 /// frame before per-connection compression.
 #[cfg(feature = "mod-suite")]
-fn state_chunk_packet_cache() -> &'static Mutex<megu_state_store::chunk_packet_cache::ChunkPacketCache> {
+pub(crate) fn state_chunk_packet_cache() -> &'static Mutex<megu_state_store::chunk_packet_cache::ChunkPacketCache> {
     static CACHE: OnceLock<Mutex<megu_state_store::chunk_packet_cache::ChunkPacketCache>> =
         OnceLock::new();
     CACHE.get_or_init(|| {
@@ -212,7 +212,7 @@ fn state_chunk_packet_cache() -> &'static Mutex<megu_state_store::chunk_packet_c
 }
 
 #[cfg(feature = "mod-suite")]
-fn state_chunk_packet_key(
+pub(crate) fn state_chunk_packet_key(
     dim: DimId,
     cx: i32,
     cz: i32,
@@ -230,7 +230,7 @@ fn state_chunk_packet_key(
 /// (opacity/emission) versions: a neighbor write that changes neither opacity
 /// nor emission (such as a leaf `distance` tick) cannot alter `(cx, cz)`'s
 /// encoded blocks or light arrays.
-fn chunk_versions_3x3(dim: DimId, cx: i32, cz: i32) -> [u64; 9] {
+pub(crate) fn chunk_versions_3x3(dim: DimId, cx: i32, cz: i32) -> [u64; 9] {
     let center_ver = chunk_version_dim(dim, cx, cz);
     let light_guard = chunk_opacity_versions()
         .lock_unpoison();
@@ -256,7 +256,7 @@ fn chunk_versions_3x3(dim: DimId, cx: i32, cz: i32) -> [u64; 9] {
 /// signs and dimension-keyed generated spawners (position + NBT), the settled
 /// light revision — or, while light is unsettled, the 8 neighbor chunks'
 /// generated emitters in `gen`, which the fallback light arrays still read.
-fn map_chunk_sig(dim: DimId, cx: i32, cz: i32, gen: &GenSources) -> u64 {
+pub(crate) fn map_chunk_sig(dim: DimId, cx: i32, cz: i32, gen: &GenSources) -> u64 {
     const OFFSET: u64 = megu_core::hash::FNV1A64_OFFSET_BASIS;
     const PRIME: u64 = megu_core::hash::FNV1A64_PRIME;
     let mut sign_acc = 0u64;

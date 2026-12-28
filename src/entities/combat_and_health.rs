@@ -1,83 +1,83 @@
-use megu_core::attributes::{AttributeModifier, AttributeModifierOp};
-use megu_core::ext_gate::ExtGate;
-use megu_core::projectile::{
+use super::*;
+pub(crate) use megu_core::attributes::{AttributeModifier, AttributeModifierOp};
+pub(crate) use megu_core::ext_gate::ExtGate;
+pub(crate) use megu_core::projectile::{
     step_projectile_kinematics, sweep_projectile_segment, Bounds as ProjectileBounds,
     Contact as ProjectileContact, FlightContacts, Impact as ProjectileImpact, ProjectileKind,
 };
-
-struct Eff {
-    id: i32,
-    amp: i32,
-    left: i32,
+pub(crate) struct Eff {
+    pub(crate) id: i32,
+    pub(crate) amp: i32,
+    pub(crate) left: i32,
 } // left: server ticks (TICK_MS)
 
 // ---------- arrows ----------
 // `Clone` is what lets `arrow_tick` integrate a tick on a snapshot of the
 // store and apply it back under one short guard.
 #[derive(Clone)]
-struct Arrow {
-    eid: i32,
-    owner: i32,
-    x: f64,
-    y: f64,
-    z: f64,
-    dx: f64,
-    dy: f64,
-    dz: f64,
-    ttl: i32,
-    dmg: f32,
-    fire: i32,
-    punch: i32,
-    kind: u8,
-    loy: i64,
-    ret_item: i64,
-    ret_comps: Comps,
-    pierce: i32,
-    last_hit: i32,
-    stuck: bool,
+pub(crate) struct Arrow {
+    pub(crate) eid: i32,
+    pub(crate) owner: i32,
+    pub(crate) x: f64,
+    pub(crate) y: f64,
+    pub(crate) z: f64,
+    pub(crate) dx: f64,
+    pub(crate) dy: f64,
+    pub(crate) dz: f64,
+    pub(crate) ttl: i32,
+    pub(crate) dmg: f32,
+    pub(crate) fire: i32,
+    pub(crate) punch: i32,
+    pub(crate) kind: u8,
+    pub(crate) loy: i64,
+    pub(crate) ret_item: i64,
+    pub(crate) ret_comps: Comps,
+    pub(crate) pierce: i32,
+    pub(crate) last_hit: i32,
+    pub(crate) stuck: bool,
     // `AbstractArrow.baseDamage`: the pre-enchant damage scaled by `speed`
     // at impact. 0 means legacy save/test rows that only carry the baked
     // `dmg` value (tridents compute their own damage).
-    dmg_base: f32,
+    pub(crate) dmg_base: f32,
     // `AbstractArrow.critArrow`: crit flag set at launch (bow full draw,
     // crossbow). Adds `nextInt(dmg / 2 + 2)` on a successful hit.
-    crit: bool,
+    pub(crate) crit: bool,
     // `AbstractArrow.shakeTime`: 7 on block impact; each stuck tick
     // decrements it and discards at <= 0 (client shake counter).
-    shake: i32,
+    pub(crate) shake: i32,
     // `AbstractArrow.Pickup`: 0 DISALLOWED, 1 ALLOWED, 2 CREATIVE_ONLY.
-    pickup: u8,
+    pub(crate) pickup: u8,
 }
-fn arrows() -> &'static Mutex<Vec<Arrow>> {
+pub(crate) fn arrows() -> &'static Mutex<Vec<Arrow>> {
     &world_entities().arrows
 }
 // left: server ticks of fuse remaining. Vanilla holds the fuse in game ticks
 // (80 for ordinary TNT), so a loaded world cannot shift it under tick lag.
 #[derive(Clone, Copy)]
-struct Primed {
-    eid: i32,
-    x: f64,
-    y: f64,
-    z: f64,
-    left: i32,
+pub(crate) struct Primed {
+    pub(crate) eid: i32,
+    pub(crate) x: f64,
+    pub(crate) y: f64,
+    pub(crate) z: f64,
+    pub(crate) left: i32,
 }
-fn primed() -> &'static Mutex<Vec<Primed>> {
+pub(crate) fn primed() -> &'static Mutex<Vec<Primed>> {
     &world_entities().primed
 }
 
 pub struct Bobber {
-    eid: i32,
-    owner: i32,
-    x: f64,
-    y: f64,
-    z: f64,
-    dx: f64,
-    dy: f64,
-    dz: f64,
-    age: i32,
-    bit: bool,
+    pub(crate) eid: i32,
+    pub(crate) owner: i32,
+    pub(crate) x: f64,
+    pub(crate) y: f64,
+    pub(crate) z: f64,
+    pub(crate) dx: f64,
+    pub(crate) dy: f64,
+    pub(crate) dz: f64,
+    pub(crate) age: i32,
+    pub(crate) bit: bool,
     /// Remaining ticks the bite dip is shown — vanilla's submerge animation.
-    dip: i32,
+    pub(crate) dip: i32,
     /// Vanilla `FishingHook.openWater` (`cnl.n`): cached by the bobbing tick
     /// while a bite is pending; vanilla resets it to `true` outside that
     /// window, so a fresh cast starts `true`.
@@ -86,7 +86,7 @@ pub struct Bobber {
     /// bobber cell was not water, capped at `MAX_OUT_OF_WATER_TIME`.
     pub(crate) out_of_water_time: u8,
 }
-fn bobbers() -> &'static Mutex<Vec<Bobber>> {
+pub(crate) fn bobbers() -> &'static Mutex<Vec<Bobber>> {
     &world_entities().bobbers
 }
 
@@ -180,37 +180,37 @@ pub fn tick_bobber_open_water(
         b.out_of_water_time = (b.out_of_water_time + 1).min(MAX_OUT_OF_WATER_TIME);
     }
 }
-struct Pearl {
-    eid: i32,
-    owner: i32,
-    x: f64,
-    y: f64,
-    z: f64,
-    dx: f64,
-    dy: f64,
-    dz: f64,
-    ttl: i32,
+pub(crate) struct Pearl {
+    pub(crate) eid: i32,
+    pub(crate) owner: i32,
+    pub(crate) x: f64,
+    pub(crate) y: f64,
+    pub(crate) z: f64,
+    pub(crate) dx: f64,
+    pub(crate) dy: f64,
+    pub(crate) dz: f64,
+    pub(crate) ttl: i32,
 }
-fn pearls() -> &'static Mutex<Vec<Pearl>> {
+pub(crate) fn pearls() -> &'static Mutex<Vec<Pearl>> {
     &world_entities().pearls
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ThrownKind {
+pub(crate) enum ThrownKind {
     Snowball,
     Egg,
     ExperienceBottle,
 }
-struct Snowball {
-    eid: i32,
-    owner: i32,
-    x: f64,
-    y: f64,
-    z: f64,
-    dx: f64,
-    dy: f64,
-    dz: f64,
-    ttl: i32,
-    kind: ThrownKind,
+pub(crate) struct Snowball {
+    pub(crate) eid: i32,
+    pub(crate) owner: i32,
+    pub(crate) x: f64,
+    pub(crate) y: f64,
+    pub(crate) z: f64,
+    pub(crate) dx: f64,
+    pub(crate) dy: f64,
+    pub(crate) dz: f64,
+    pub(crate) ttl: i32,
+    pub(crate) kind: ThrownKind,
 }
 /// A firework rocket in flight (`charged_projectiles` and `firework_rocket`
 /// item uses). `explosions` is the count of `firework_explosion` stars, which
@@ -232,13 +232,13 @@ pub(crate) struct Firework {
 // ---------- xp orbs ----------
 // age: server ticks since spawn. Vanilla counts entity age in game ticks, so a
 // despawn window cannot shift when a loaded world is ticked under lag.
-struct Xp {
-    eid: i32,
-    x: f64,
-    y: f64,
-    z: f64,
-    val: i16,
-    age: i32,
+pub(crate) struct Xp {
+    pub(crate) eid: i32,
+    pub(crate) x: f64,
+    pub(crate) y: f64,
+    pub(crate) z: f64,
+    pub(crate) val: i16,
+    pub(crate) age: i32,
 }
 /// The `SimXp` view lets the `megu_core::zero_change_sim` merge kernel run
 /// the live orb pool — same cell table, chain order and merge contract as
@@ -260,7 +260,7 @@ impl megu_core::zero_change_sim::SimXp for Xp {
         self.val = val;
     }
 }
-fn xps() -> &'static Mutex<Vec<Xp>> {
+pub(crate) fn xps() -> &'static Mutex<Vec<Xp>> {
     &world_entities().xps
 }
 
@@ -271,7 +271,7 @@ fn xps() -> &'static Mutex<Vec<Xp>> {
 // answers `DimId::Overworld` for an eid nobody registered — the dimension those
 // callers always assumed. `clear_entity_dim` retires the entry when the entity
 // despawns so the map cannot grow one row per entity ever spawned.
-fn entity_dims() -> &'static RwLock<EntityIntMap<DimId>> {
+pub(crate) fn entity_dims() -> &'static RwLock<EntityIntMap<DimId>> {
     &world_entities().entity_dims
 }
 
@@ -312,12 +312,12 @@ pub(crate) fn clear_entity_dim(eid: i32) {
 // and not the total.
 
 /// The largest point total one row can carry: `Xp.val` is an `i16`.
-const XP_ROW_MAX_POINTS: i32 = i16::MAX as i32;
+pub(crate) const XP_ROW_MAX_POINTS: i32 = i16::MAX as i32;
 
 /// The model entity a row projects. A row another lane pushed has no model
 /// entry yet and is one unit of its own value, which is exactly what the
 /// `ExperienceOrb(Level, x, y, z, value)` constructor makes.
-fn xp_orb_of(row: &Xp, model: &HashMap<i32, xp_orbs::XpOrb>) -> xp_orbs::XpOrb {
+pub(crate) fn xp_orb_of(row: &Xp, model: &HashMap<i32, xp_orbs::XpOrb>) -> xp_orbs::XpOrb {
     let mut orb = model.get(&row.eid).copied().unwrap_or_else(|| {
         xp_orbs::XpOrb::new(row.eid, [row.x, row.y, row.z], i32::from(row.val))
     });
@@ -416,7 +416,7 @@ impl xp_orbs::OrbWorld for XpAwardWorld {
 /// duplicate the spawn packet. Without this, an orb spawned within
 /// `PICKUP_RADIUS` (e.g. mining ore directly in front of the player) can be
 /// collected by `drop_tick` before the next interest sweep ever announces it.
-fn broadcast_xp_orb_spawns_to_dim(dim: DimId, orbs: &[(i32, f64, f64, f64, i16)]) {
+pub(crate) fn broadcast_xp_orb_spawns_to_dim(dim: DimId, orbs: &[(i32, f64, f64, f64, i16)]) {
     let clients = client_snapshot();
     if clients.is_empty() {
         return;
@@ -466,7 +466,7 @@ fn broadcast_xp_orb_spawns_to_dim(dim: DimId, orbs: &[(i32, f64, f64, f64, i16)]
     }
 }
 
-fn xp_award_dim(
+pub(crate) fn xp_award_dim(
     dim: DimId,
     x: f64,
     y: f64,
@@ -520,14 +520,14 @@ fn xp_award_dim(
 /// Spawn experience worth `val` at `pos` in `dim` through the award, so a total
 /// is paid out at the vanilla thresholds instead of as one entity. Returns the
 /// first entity created.
-fn xp_spawn_dim(dim: DimId, x: f64, y: f64, z: f64, val: i16) -> i32 {
+pub(crate) fn xp_spawn_dim(dim: DimId, x: f64, y: f64, z: f64, val: i16) -> i32 {
     xp_award_dim(dim, x, y, z, i32::from(val), None)
 }
 
 /// The death-drop form of [`xp_spawn_dim`]: vanilla `Player#dropExperience`
 /// awards the total once, and every orb carries the player whose death produced
 /// it.
-fn xp_spawn_owned_dim(
+pub(crate) fn xp_spawn_owned_dim(
     dim: DimId,
     x: f64,
     y: f64,
@@ -540,7 +540,7 @@ fn xp_spawn_owned_dim(
 
 /// `xp_spawn` for callers that predate per-entity dimensions: the orb lands in
 /// the Overworld, the dimension they always assumed.
-fn xp_spawn(x: f64, y: f64, z: f64, val: i16) -> i32 {
+pub(crate) fn xp_spawn(x: f64, y: f64, z: f64, val: i16) -> i32 {
     xp_spawn_dim(DimId::Overworld, x, y, z, val)
 }
 
@@ -549,12 +549,12 @@ fn xp_spawn(x: f64, y: f64, z: f64, val: i16) -> i32 {
 /// model applies. The award draws its own group and joins inside
 /// `ExperienceOrb.award` now, so there is nothing left to sweep; this stub and
 /// its call in `drop_tick` (`menus_and_items.rs`) go together.
-fn xp_merge_pending() {}
+pub(crate) fn xp_merge_pending() {}
 
 /// The live clients as the orb rules see them, tagged with their dimension: a
 /// pool holds one dimension's orbs, so a player only follows or refreshes an orb
 /// they share a level with.
-fn xp_orb_players() -> Vec<(DimId, xp_orbs::OrbPlayer)> {
+pub(crate) fn xp_orb_players() -> Vec<(DimId, xp_orbs::OrbPlayer)> {
     client_snapshot()
         .iter()
         .map(|client| {
@@ -582,7 +582,7 @@ fn xp_orb_players() -> Vec<(DimId, xp_orbs::OrbPlayer)> {
 /// `ExperienceOrb#tick` for every orb the caller reports loaded, one dimension
 /// at a time: the 20-tick scan, the follow refresh, the age count that ends at
 /// `LIFETIME` and the merge. Returns the entities to destroy, in merge order.
-fn xp_orb_tick(loaded: impl Fn(&xp_orbs::XpOrb) -> bool) -> Vec<i32> {
+pub(crate) fn xp_orb_tick(loaded: impl Fn(&xp_orbs::XpOrb) -> bool) -> Vec<i32> {
     let players = xp_orb_players();
     let mut rows = xps().lock_unpoison();
     let mut model = xp_orb_model();
@@ -696,14 +696,14 @@ const MAX_INTERNED_WEAPON_NAMES: usize = 4096;
 /// One registered weapon/tool row: what the item contributes, in the same units the
 /// item-facts table carries.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct ModWeaponSpec {
+pub(crate) struct ModWeaponSpec {
     /// Total melee attack damage the item contributes, bare-handed base included —
     /// the number `vanilla_weapon_attack_damage` answers for a vanilla weapon.
-    attack_damage: f32,
+    pub(crate) attack_damage: f32,
     /// `generic.attack_speed` in attacks per second, i.e. `1.0 / attack_cooldown`.
-    attack_speed: f64,
+    pub(crate) attack_speed: f64,
     /// Vanilla `Tier` level the tool mines at (`0` wood .. `4` netherite).
-    mining_tier: i64,
+    pub(crate) mining_tier: i64,
 }
 
 /// Registered weapon rows, keyed by canonical item name (a `minecraft:` prefix is
@@ -715,7 +715,7 @@ static MOD_WEAPON_NAMES: ExtensionNameCache = OnceLock::new();
 /// The seam gate: `false` on an unmodded process, which is every vanilla attack.
 static MOD_WEAPON_SPEC_GATE: ExtGate = ExtGate::new();
 
-fn mod_weapon_specs() -> &'static Mutex<HashMap<Box<str>, ModWeaponSpec>> {
+pub(crate) fn mod_weapon_specs() -> &'static Mutex<HashMap<Box<str>, ModWeaponSpec>> {
     &server_stores_root().mod_weapon_specs
 }
 
@@ -876,7 +876,7 @@ fn item_facts_are_loaded() -> bool {
 /// stops taking new keys, so the notices stay a bounded budget instead of
 /// growing with the data set. Keys already recorded keep their "reported"
 /// answer, so nothing repeats.
-const MAX_NOTICE_KEYS: usize = 1024;
+pub(crate) const MAX_NOTICE_KEYS: usize = 1024;
 
 /// Report `key` through `seen` when it has not been reported before and the set
 fn note_item_facts_fallback(what: &str) {
@@ -1005,7 +1005,7 @@ fn item_attack_speed(name: &str) -> Option<f64> {
 ///
 /// A tag no enabled pack defines is a missing data path, not an empty tag: it is reported
 /// once, and the answer stays `false` (vanilla's answer for an item outside the tag).
-fn pack_item_tag_contains(tag: &str, item_name: &str) -> bool {
+pub(crate) fn pack_item_tag_contains(tag: &str, item_name: &str) -> bool {
     let bare = item_fact_key(item_name);
     if datapack_tag_known("item", tag) {
         return datapack_tag_contains("item", tag, &format!("minecraft:{bare}"));
@@ -1042,7 +1042,7 @@ const TOOL_KIND_NONE: i64 = -1;
 
 /// The weapon class the melee path distinguishes: [`TOOL_KIND_SWORD`],
 /// [`TOOL_KIND_AXE`] or [`TOOL_KIND_NONE`].
-fn vanilla_tool_kind(item: i64) -> i64 {
+pub(crate) fn vanilla_tool_kind(item: i64) -> i64 {
     let Some(name) = item_to_name(item) else {
         return TOOL_KIND_NONE;
     };
@@ -1058,7 +1058,7 @@ fn vanilla_tool_kind(item: i64) -> i64 {
 // Vanilla 1.21.1 attack cooldown: seconds per full charge,
 // `1.0 / getAttributeValue(ATTACK_SPEED)`. The item's `attribute_modifiers` encode the
 // attack-speed delta from bare-handed 4.0, so the answer is `1.0 / (4.0 + delta)`.
-fn attack_cooldown(item: i64) -> f64 {
+pub(crate) fn attack_cooldown(item: i64) -> f64 {
     // A registered row answers before the item facts, so a modded sword keeps its
     // declared speed instead of the `0.25` bare-hand fallback. One relaxed gate load on
     // an unmodded server.
@@ -1075,7 +1075,7 @@ fn attack_cooldown(item: i64) -> f64 {
 }
 
 /// `data/minecraft/enchantment/sharpness.json`: linear `1.0 + 0.5*(level-1)`.
-fn vanilla_sharpness_damage(level: i64) -> f32 {
+pub(crate) fn vanilla_sharpness_damage(level: i64) -> f32 {
     if level > 0 { 0.5 * level as f32 + 0.5 } else { 0.0 }
 }
 
@@ -1083,7 +1083,7 @@ fn vanilla_sharpness_damage(level: i64) -> f32 {
 /// point: `getAttributeValue(ATTACK_DAMAGE)` for the item alone, i.e. the registry `1.0`
 /// folded with the item's own `generic.attack_damage` modifier. A modded item answers its
 /// registered row instead.
-fn vanilla_weapon_attack_damage(item: i64) -> f32 {
+pub(crate) fn vanilla_weapon_attack_damage(item: i64) -> f32 {
     if let Some(spec) = mod_weapon_spec_of_item(item) {
         return spec.attack_damage;
     }
@@ -1167,7 +1167,7 @@ fn equipped_pairs(c: &Client) -> Vec<(ItemAttrSlotGroup, Stack)> {
 /// operation`. The id is what makes a client-side copy of the same modifier
 /// replace instead of stack (`AttributeInstance.addOrUpdateTransientModifier`).
 #[derive(Clone, Debug, PartialEq)]
-struct EquipAttributeModifier {
+pub(crate) struct EquipAttributeModifier {
     /// Namespaced modifier id: an item component's `modifier_id` or an
     /// enchantment effect's `id`.
     id: String,
@@ -1178,7 +1178,7 @@ struct EquipAttributeModifier {
 /// One player's live equipment attribute layer, rebuilt from the equipped
 /// stacks by `refresh_equip_attrs`.
 #[derive(Clone, Default)]
-struct EquipAttributeLayer {
+pub(crate) struct EquipAttributeLayer {
     /// Canonical Vanilla modifiers of every equipped item — resolved through
     /// `calculate_attribute_value` — keyed by attribute id. This is what
     /// `attr_of` resolves on top of the base value.
@@ -1203,9 +1203,9 @@ fn fold_equip_modifier(folded: &mut Vec<AttributeModifier>, amount: f64, operati
     folded.push(AttributeModifier::new(amount, operation));
 }
 
-type EquippedAttributes = HashMap<String, EquipAttributeLayer>;
+pub(crate) type EquippedAttributes = HashMap<String, EquipAttributeLayer>;
 
-fn refresh_equip_attrs(c: &Client) {
+pub(crate) fn refresh_equip_attrs(c: &Client) {
     let equipped = equipped_pairs(c);
     let pairs: Vec<(ItemAttrSlotGroup, &Stack)> =
         equipped.iter().map(|(g, s)| (*g, s)).collect();
@@ -1307,11 +1307,11 @@ fn melee_attack_speed(me: &Client, item: i64) -> f64 {
 /// wall stamp mirrored into `Client.last_melee` (a wall stamp that does not
 /// match is an out-of-band write — tests set the field directly — and is then
 /// honoured as a reset instead of being treated as cooldown progress).
-struct AttackTicker {
-    tick: u64,
-    held_slot: i16,
-    item: i64,
-    wall: Option<Instant>,
+pub(crate) struct AttackTicker {
+    pub(crate) tick: u64,
+    pub(crate) held_slot: i16,
+    pub(crate) item: i64,
+    pub(crate) wall: Option<Instant>,
 }
 
 fn main_hand_item_id(c: &Client) -> (i16, i64) {
@@ -1328,7 +1328,7 @@ fn main_hand_item_id(c: &Client) -> (i16, i64) {
 /// `Player.resetAttackStrengthTicker()` (`cmx.gs()`). Called once per player
 /// per tick from `player_movement_exhaustion` and immediately on hotbar slot
 /// changes (`C2S_SET_HELD_SLOT` / `C2S_PICK_ITEM`).
-fn sync_main_hand_attack_ticker(c: &Client) {
+pub(crate) fn sync_main_hand_attack_ticker(c: &Client) {
     let now_tick = TICK_IDX.load(Ordering::Relaxed);
     let (held_slot, item) = main_hand_item_id(c);
     let mut map = attack_tickers();
@@ -1364,7 +1364,7 @@ fn sync_main_hand_attack_ticker(c: &Client) {
 // attack reset scaled by `20 / attack_speed`, clamped to 1.0. Driven by
 // TICK_IDX so `/tick freeze` and tick lag freeze the recharge instead of
 // drifting on wall-clock time.
-fn melee_charge(me: &Arc<Client>, item: i64) -> f32 {
+pub(crate) fn melee_charge(me: &Arc<Client>, item: i64) -> f32 {
     let speed_eff = me.effs.lock_unpoison().iter().fold(1.0_f32, |speed, effect| {
         match effect.id {
             2 | 3 => speed * effects::effect_attribute_modifier(
@@ -1463,10 +1463,10 @@ fn enchant_target_in(etype: i64, names: &[&str]) -> bool {
         names.contains(&entity.name.strip_prefix("minecraft:").unwrap_or(""))
     })
 }
-fn enchantment_targets_undead(etype: i64) -> bool {
+pub(crate) fn enchantment_targets_undead(etype: i64) -> bool {
     enchant_target_in(etype, ENCHANT_TARGET_UNDEAD)
 }
-fn enchantment_targets_arthropod(etype: i64) -> bool {
+pub(crate) fn enchantment_targets_arthropod(etype: i64) -> bool {
     enchant_target_in(etype, ENCHANT_TARGET_ARTHROPOD)
 }
 fn enchantment_targets_aquatic(etype: i64) -> bool {
@@ -1487,7 +1487,7 @@ const TYPED_ENCHANT_DAMAGE_PER_LEVEL: f32 = 2.5;
 /// enchantment on `comps` adds a flat `2.5 * level` to the hit. `Player.attack`
 /// and `ThrownTrident.onHitEntity` both run this, so melee and thrown tridents
 /// share the one formula.
-fn typed_damage_bonus(comps: &Comps, etype: i64) -> f32 {
+pub(crate) fn typed_damage_bonus(comps: &Comps, etype: i64) -> f32 {
     [
         (ENCHANT_SMITE, enchantment_targets_undead(etype)),
         (ENCHANT_BANE_OF_ARTHROPODS, enchantment_targets_arthropod(etype)),
@@ -1534,7 +1534,7 @@ fn is_vanilla_critical_hit(ctx: &CritContext) -> bool {
 }
 
 #[expect(clippy::too_many_arguments, reason = "preserve the established placement and simulation call signature")]
-fn melee_critical_allowed(
+pub(crate) fn melee_critical_allowed(
     charge: f32,
     grounded: bool,
     falling: bool,
@@ -1563,7 +1563,7 @@ fn melee_critical_allowed(
 /// by `0.2 + 0.8 * charge^2`, the critical multiplier applies to that scaled
 /// base only, and the enchantment bonus (`getDamageBonus`, scaled by a bare
 /// `charge`) is added afterwards — a crit never multiplies Smite/Bane/Sharpness.
-fn melee_hit_damage(base: f32, enchant_bonus: f32, charge: f32, critical: bool) -> f32 {
+pub(crate) fn melee_hit_damage(base: f32, enchant_bonus: f32, charge: f32, critical: bool) -> f32 {
     melee_hit_damage_with_bonus(base, enchant_bonus, charge, critical, 0.0)
 }
 
@@ -1571,7 +1571,7 @@ fn melee_hit_damage(base: f32, enchant_bonus: f32, charge: f32, critical: bool) 
 /// mace smash bonus is added after that scale, the critical factor multiplies
 /// only this base-plus-smash total, and enchantment damage (scaled by bare
 /// charge) is added last.
-fn melee_hit_damage_with_bonus(
+pub(crate) fn melee_hit_damage_with_bonus(
     base: f32,
     enchant_bonus: f32,
     charge: f32,
@@ -1583,12 +1583,12 @@ fn melee_hit_damage_with_bonus(
     let scaled_bonus = enchant_bonus * charge;
     scaled_base * if critical { 1.5 } else { 1.0 } + scaled_bonus
 }
-fn fire_aspect_duration_ticks(level: i64) -> i32 {
+pub(crate) fn fire_aspect_duration_ticks(level: i64) -> i32 {
     server_ticks(80 * level.max(0) as u64) as i32
 }
 // Vanilla `Entity.baseTick` (`bsr.au`): fire deals 1 HP whenever
 // `remainingFireTicks % 20 == 0`, not on the global world tick modulo.
-fn fire_tick_update(remaining: i32, _tick: u64, fire_immune: bool) -> (i32, bool) {
+pub(crate) fn fire_tick_update(remaining: i32, _tick: u64, fire_immune: bool) -> (i32, bool) {
     let period = (server_ticks(MOB_BURN_TICK_GT) as i32).max(1);
     let damage = remaining > 0 && remaining % period == 0 && !fire_immune;
     (remaining.saturating_sub(1).max(0), damage)
@@ -1602,7 +1602,7 @@ fn fire_tick_update(remaining: i32, _tick: u64, fire_immune: bool) -> (i32, bool
 /// Vanilla `Entity.igniteForTicks` (`bsr.g` offsets 0..13): only extends the
 /// burn when the new duration exceeds the remaining ticks, without touching
 /// `Mob.fuse` or `Mob.fire_ticks` bookkeeping owned elsewhere.
-fn ignite_mob(eid: i32, ticks: u32) {
+pub(crate) fn ignite_mob(eid: i32, ticks: u32) {
     if ticks == 0 {
         return;
     }
@@ -1620,14 +1620,14 @@ fn ignite_mob(eid: i32, ticks: u32) {
     }
 }
 /// The mob's remaining weapon/environmental burn, in server ticks.
-fn mob_fire_ticks_of(eid: i32) -> u32 {
+pub(crate) fn mob_fire_ticks_of(eid: i32) -> u32 {
     mob_fire_ticks()
         .get(&eid)
         .copied()
         .unwrap_or(0)
 }
 /// Vanilla water/rain extinguish (`Entity.isInWaterOrRain`): clears the burn.
-fn extinguish_mob_fire(eid: i32) {
+pub(crate) fn extinguish_mob_fire(eid: i32) {
     let was_on_fire = mob_fire_ticks().remove(&eid).is_some_and(|t| t > 0);
     if was_on_fire {
         sync_entity_fire_flag(eid, false);
@@ -1680,7 +1680,7 @@ fn vanilla_shield_attempts(damage: f32) -> i64 {
         0
     }
 }
-fn damage_shield_attempts(me: &Arc<Client>, attempts: i64) {
+pub(crate) fn damage_shield_attempts(me: &Arc<Client>, attempts: i64) {
     let sh = cached_item_id!("shield").unwrap_or(-9);
     let slots = [45i16, 36 + me.held.get()];
     let mut inv = me.inv_guard();
@@ -1963,13 +1963,13 @@ fn wind_charge_burst(dim: DimId, kind: WindChargeKind, impact: [f64; 3], thrower
 // ---------- mace smash (Density damage / Wind Burst launch) ----------
 
 /// Effects from an accepted mace hit, applied by the combat tick.
-struct MaceSmash {
-    dim: DimId,
-    target: i32,
-    center: [f64; 3],
-    origin: [f64; 3],
-    level: i64,
-    fall: f32,
+pub(crate) struct MaceSmash {
+    pub(crate) dim: DimId,
+    pub(crate) target: i32,
+    pub(crate) center: [f64; 3],
+    pub(crate) origin: [f64; 3],
+    pub(crate) level: i64,
+    pub(crate) fall: f32,
 }
 
 /// Vanilla `WindBurstEnchantment` (id 41): the wielder is flung `0.3 +
@@ -2004,7 +2004,7 @@ pub fn mace_smash_damage_bonus(fall_blocks: f32, density_level: i32) -> f32 {
 /// protection-family EPF. The armor half is `breach_armor_effectiveness` over
 /// the live armored points, so this path and `mob_melee_mitigate` share one
 /// expression instead of respelling `1 - armor_dmg_factor - 0.15 * level`.
-fn dmg_after_breach(c: &Client, raw: f32, kind: u8, breach_level: i64) -> f32 {
+pub(crate) fn dmg_after_breach(c: &Client, raw: f32, kind: u8, breach_level: i64) -> f32 {
     let armor_effectiveness =
         breach_armor_effectiveness(player_armored_points(c, raw), breach_level);
     let arm = f64::from(raw) * (1.0 - armor_effectiveness);
@@ -2022,7 +2022,7 @@ fn wind_burst_bounce_velocity(level: i64) -> f64 {
     }
 }
 
-fn mace_attack_fall(me: &Client, item: i64) -> f32 {
+pub(crate) fn mace_attack_fall(me: &Client, item: i64) -> f32 {
     if item_to_name(item) != Some("mace") {
         return 0.0;
     }
@@ -2035,7 +2035,7 @@ fn mace_attack_fall(me: &Client, item: i64) -> f32 {
 
 /// Called after the victim accepts damage. Reset the fall immediately so a
 /// second attack before the next combat tick cannot reuse it.
-fn queue_mace_smash(me: &Client, held: &Stack, fall: f32, target: i32, center: [f64; 3]) {
+pub(crate) fn queue_mace_smash(me: &Client, held: &Stack, fall: f32, target: i32, center: [f64; 3]) {
     if fall <= 1.5 {
         return;
     }
@@ -2785,7 +2785,7 @@ fn wind_charge_strike_entity(
 /// mobs, and the generic velocity pass already moves them. Burst each charge
 /// on the first entity it meets (`onHitEntity`, which pays the direct hit),
 /// on the first solid-block contact, or after its vanilla 200-tick lifetime.
-fn wind_charge_projectile_step() {
+pub(crate) fn wind_charge_projectile_step() {
     let player_charge = name_to_etype("wind_charge");
     let breeze_charge = name_to_etype("breeze_wind_charge");
     let Some(reg) = breg() else {
@@ -2920,7 +2920,7 @@ fn wind_charge_projectile_step() {
 /// damage (for the durability calc). `isBlocking()` itself requires 5 ticks of
 /// active block use, so `shield_hit_ctx` folds `client_is_blocking` in.
 #[derive(Clone, Copy, Debug)]
-struct ShieldAttackCtx {
+pub(crate) struct ShieldAttackCtx {
     /// A previous 100-tick disable is still running.
     cooldown_active: bool,
     /// `DamageTypeTags.BYPASSES_SHIELD` — nothing blocks it.
@@ -2931,18 +2931,18 @@ struct ShieldAttackCtx {
     to_attacker: [f64; 2],
     /// `LivingEntity.canDisableShield` — the attacker's main-hand item is an
     /// axe, which disables the shield outright with no roll.
-    attacker_can_disable: bool,
+    pub(crate) attacker_can_disable: bool,
     /// Raw incoming damage for the `hurtCurrentlyUsedShield` durability calc.
     damage: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct ShieldBlock {
-    blocked: bool,
+pub(crate) struct ShieldBlock {
+    pub(crate) blocked: bool,
     /// `1 + floor(damage)` when damage >= 3 else 0 (`hurtCurrentlyUsedShield`).
-    durability_attempts: i64,
+    pub(crate) durability_attempts: i64,
     /// `Some(100)` when `disableShield` arms the 100-tick cooldown.
-    disable_ticks: Option<u32>,
+    pub(crate) disable_ticks: Option<u32>,
 }
 
 /// `LivingEntity.isDamageSourceBlocked` + `blockUsingShield`: the frontal
@@ -2950,7 +2950,7 @@ struct ShieldBlock {
 /// and running-cooldown gates, the main-hand-axe disable and the shield
 /// durability math. The pinned `btn.f` bytecode (offsets 0..126) has no
 /// `getTicksUsingItem` term, so an active shield blocks immediately.
-fn evaluate_shield_block(ctx: &ShieldAttackCtx) -> ShieldBlock {
+pub(crate) fn evaluate_shield_block(ctx: &ShieldAttackCtx) -> ShieldBlock {
     let miss = ShieldBlock {
         blocked: false,
         durability_attempts: 0,
@@ -2990,7 +2990,7 @@ fn client_holds_shield(c: &Client) -> bool {
 }
 
 const SHIELD_RAISE_DELAY_GT: u64 = 5;
-fn client_is_blocking(c: &Client) -> bool {
+pub(crate) fn client_is_blocking(c: &Client) -> bool {
     if !c.blocking.get() {
         return false;
     }
@@ -3002,7 +3002,7 @@ fn client_is_blocking(c: &Client) -> bool {
 /// Builds the pure attack context for a hit on `c` from `attacker`: the
 /// wall-clock cooldown flag and the two horizontally-normalized direction
 /// vectors vanilla compares.
-fn shield_hit_ctx(c: &Client, attacker: [f64; 3], damage: f32) -> ShieldAttackCtx {
+pub(crate) fn shield_hit_ctx(c: &Client, attacker: [f64; 3], damage: f32) -> ShieldAttackCtx {
     let (px, _, pz, yaw, _, _) = {
         let p = c.pos_guard();
         *p
@@ -3078,7 +3078,7 @@ fn mob_main_hand_is_axe(mob: &Mob) -> bool {
 
 /// `Player.disableShield`: arm the 100-tick cooldown, stop using the item and
 /// broadcast Entity Event 30 (shield break sound/animation) to trackers.
-fn apply_shield_disable(c: &Client) {
+pub(crate) fn apply_shield_disable(c: &Client) {
     c.blocking.set(false);
     c.actions.lock_unpoison().eat_start.take();
     c.actions.lock_unpoison().bow_draw.take();
@@ -3184,11 +3184,11 @@ const LIVING_FLAG_SPIN_ATTACK: u8 = 0x04;
 const META_INDEX_LIVING_ENTITY_FLAGS: u8 = 8;
 /// `SoundSource.PLAYERS` — the source `TridentItem.releaseUsing` passes for the
 /// throw and riptide release sounds.
-const SOUND_SOURCE_PLAYERS: u32 = 7;
+pub(crate) const SOUND_SOURCE_PLAYERS: u32 = 7;
 
 /// `TridentItem.isTooDamagedToUse`: a trident at `MAX_DAMAGE - 1` damage is
 /// spent and refuses every use.
-fn trident_too_damaged(comps: &Comps) -> bool {
+pub(crate) fn trident_too_damaged(comps: &Comps) -> bool {
     comp_varint(comps, COMP_DAMAGE).unwrap_or(0) >= TRIDENT_MAX_DAMAGE - 1
 }
 
@@ -3247,7 +3247,7 @@ fn arrow_impact_damage(a: &Arrow, speed: f64, etype: Option<i64>) -> f32 {
 /// 0.0172275 * inaccuracy`, and the result is scaled by `velocity`.
 /// Delegates to `megu_core::projectile::projectile_launch_velocity` with the
 /// world RNG stream.
-fn projectile_launch_velocity(aim: [f64; 3], velocity: f64, inaccuracy: f64) -> [f64; 3] {
+pub(crate) fn projectile_launch_velocity(aim: [f64; 3], velocity: f64, inaccuracy: f64) -> [f64; 3] {
     let mut rand = world_rng::next_f64;
     megu_core::projectile::projectile_launch_velocity(aim, velocity, inaccuracy, &mut rand)
 }
@@ -3288,7 +3288,7 @@ fn living_entity_flags_pkt(eid: i32, flags: u8) -> Vec<u8> {
 /// `startAutoSpinAttack`'s flag sync: vanilla writes the living-entity flag bit
 /// server-side and lets the tracker pass carry it, so every watcher plus the
 /// spinner itself sees the spinning pose.
-fn broadcast_spin_flags(c: &Client, spinning: bool) {
+pub(crate) fn broadcast_spin_flags(c: &Client, spinning: bool) {
     let flags = if spinning { LIVING_FLAG_SPIN_ATTACK } else { 0 };
     let pkt = living_entity_flags_pkt(c.eid, flags);
     broadcast_seen_packet(c.eid, 0x58, &pkt);
@@ -3300,7 +3300,7 @@ fn broadcast_spin_flags(c: &Client, spinning: bool) {
 /// Generic `LivingEntity.setLivingEntityFlag` active-item-use metadata sync
 /// (`DATA_LIVING_ENTITY_FLAGS`, index 8: bit 0 = using item, bit 1 = offhand).
 /// Broadcasts `S2C_SET_ENTITY_DATA` (`0x58`) to trackers and the using player.
-fn broadcast_living_use_item_flags(c: &Client, using: bool, offhand: bool) {
+pub(crate) fn broadcast_living_use_item_flags(c: &Client, using: bool, offhand: bool) {
     let flags = if using {
         0x01 | if offhand { 0x02 } else { 0x00 }
     } else {
@@ -3325,42 +3325,42 @@ fn riptide_strength(level: i64) -> f64 {
 /// trident (Loyalty 19 / Riptide 31 / Channeling 5) and the situation flags
 /// each vanilla branch reads.
 #[derive(Clone, Copy, Debug, Default)]
-struct TridentSpecialCtx {
-    loyalty: i64,
-    riptide: i64,
-    channeling: i64,
+pub(crate) struct TridentSpecialCtx {
+    pub(crate) loyalty: i64,
+    pub(crate) riptide: i64,
+    pub(crate) channeling: i64,
     /// `TridentItem.isTooDamagedToUse` on the thrown stack.
-    too_damaged: bool,
+    pub(crate) too_damaged: bool,
     /// `Entity.isInWaterOrRain` for the thrower.
-    wet: bool,
+    pub(crate) wet: bool,
     /// `onGround` of the thrower — vanilla adds a small vertical boost.
-    on_ground: bool,
+    pub(crate) on_ground: bool,
     /// Unit look vector of the thrower.
-    look: [f64; 3],
+    pub(crate) look: [f64; 3],
     /// Trident position (return origin) and the owner's eye position
     /// (return target).
-    trident: [f64; 3],
-    owner: [f64; 3],
+    pub(crate) trident: [f64; 3],
+    pub(crate) owner: [f64; 3],
     /// `level.isThundering()`.
-    thundering: bool,
+    pub(crate) thundering: bool,
     /// `level.canSeeSky(hitBlockPos)`.
-    open_sky: bool,
+    pub(crate) open_sky: bool,
 }
 
 /// `TridentItem.releaseUsing`'s launch payload.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct RiptideLaunch {
+pub(crate) struct RiptideLaunch {
     /// `push(look.normalize() * riptide_strength)` — vanilla scales the unit
     /// look vector by the enchantment's spin-attack-strength value.
-    velocity: [f64; 3],
+    pub(crate) velocity: [f64; 3],
     /// `startAutoSpinAttack(20)`.
-    spin_ticks: u32,
+    pub(crate) spin_ticks: u32,
     /// `move(SELF, 0..1.2..0)` when released on the ground, else 0.
-    ground_boost: f64,
+    pub(crate) ground_boost: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum RiptideOutcome {
+pub(crate) enum RiptideOutcome {
     /// No Riptide on the trident.
     NotRiptide,
     /// Riptide present but the thrower is dry — `releaseUsing` refuses the
@@ -3370,17 +3370,17 @@ enum RiptideOutcome {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct TridentSpecial {
+pub(crate) struct TridentSpecial {
     /// `ThrownTrident`'s Loyalty return impulse `dir * 0.05 * loyalty` toward
     /// the owner's eye — it applies even below `min_y` (the return survives
     /// the void). `None` without Loyalty 1..=3.
     loyalty_return: Option<[f64; 3]>,
-    riptide: RiptideOutcome,
+    pub(crate) riptide: RiptideOutcome,
     /// `ThrownTrident` channeling lightning: thunderstorm AND open sky.
     channeling_lightning: bool,
 }
 
-fn evaluate_trident_special(ctx: &TridentSpecialCtx) -> TridentSpecial {
+pub(crate) fn evaluate_trident_special(ctx: &TridentSpecialCtx) -> TridentSpecial {
     let loyalty_return = if (1..=3).contains(&ctx.loyalty)
         && ctx
             .trident
@@ -3434,7 +3434,7 @@ fn evaluate_trident_special(ctx: &TridentSpecialCtx) -> TridentSpecial {
 
 /// `Level.canSeeSky`: sky light reaches a position only through zero-opacity
 /// states — air and glass pass, while leaves and water attenuate below 15.
-fn can_see_sky(dim: DimId, x: i32, y: i32, z: i32) -> bool {
+pub(crate) fn can_see_sky(dim: DimId, x: i32, y: i32, z: i32) -> bool {
     if !dim.has_skylight() {
         return false;
     }
@@ -3452,7 +3452,7 @@ fn can_see_sky(dim: DimId, x: i32, y: i32, z: i32) -> bool {
 
 /// `Entity.isInWaterOrRain` for a client: the AABB touches water, or it is
 /// raining at a position with open sky.
-fn trident_thrower_wet(c: &Client) -> bool {
+pub(crate) fn trident_thrower_wet(c: &Client) -> bool {
     let (x, y, z, ..) = {
         let p = c.pos_guard();
         *p
@@ -3520,7 +3520,7 @@ fn trident_restore(c: &Arc<Client>, item: i64, comps: &Comps) {
 }
 // vanilla hurtArmor: each worn piece pays max(1, floor(raw/4)); each
 // piece rolls its own Unbreaking. Returns slots that broke (for resync).
-fn damage_armor(me: &Client, raw_dmg: f32) {
+pub(crate) fn damage_armor(me: &Client, raw_dmg: f32) {
     let per = (raw_dmg / 4.0).floor().max(1.0) as i64;
     let mut broke = false;
     {
@@ -3579,7 +3579,7 @@ fn damage_armor(me: &Client, raw_dmg: f32) {
 }
 
 #[cfg(test)]
-fn xp_level(total: i64) -> (i32, f32) {
+pub(crate) fn xp_level(total: i64) -> (i32, f32) {
     let mut l = 0i32;
     let mut acc = 0i64;
     let mut next = 7i64;
@@ -3590,7 +3590,7 @@ fn xp_level(total: i64) -> (i32, f32) {
     }
     (l, ((total - acc) as f32 / next as f32).clamp(0.0, 1.0))
 }
-fn xp_orb_pkt(eid: i32, x: f64, y: f64, z: f64, count: i16) -> Vec<u8> {
+pub(crate) fn xp_orb_pkt(eid: i32, x: f64, y: f64, z: f64, count: i16) -> Vec<u8> {
     let mut p = Vec::new();
     write_varint(&mut p, eid as i64);
     p.extend_from_slice(&x.to_be_bytes());
@@ -3606,7 +3606,7 @@ fn xp_orb_pkt(eid: i32, x: f64, y: f64, z: f64, count: i16) -> Vec<u8> {
 /// which particle it draws (`radius >= 2` picks the large one only when the
 /// interaction is not `KEEP`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum ExplosionBlockInteraction {
+pub(crate) enum ExplosionBlockInteraction {
     Keep,
     Destroy,
     DestroyWithDecay,
@@ -3615,7 +3615,7 @@ enum ExplosionBlockInteraction {
 
 impl ExplosionBlockInteraction {
     /// The wire ordinal is the enum's declaration index.
-    fn wire(self) -> i64 {
+    pub(crate) fn wire(self) -> i64 {
         match self {
             ExplosionBlockInteraction::Keep => 0,
             ExplosionBlockInteraction::Destroy => 1,
@@ -3652,7 +3652,7 @@ const PARTICLE_GUST_EMITTER_LARGE: i64 = 25;
 /// (`sound_event_id_by_name`) so no numeric `SOUND_EVENT` registry ordinal is
 /// hardcoded in production code.
 #[derive(Clone, Copy)]
-struct ExplosionPresentation {
+pub(crate) struct ExplosionPresentation {
     small_particle: i64,
     large_particle: i64,
     sound: &'static str,
@@ -3675,7 +3675,7 @@ const EXPLOSION_PRESENTATION_WIND_CHARGE: ExplosionPresentation = ExplosionPrese
 /// `BreezeWindCharge.explode` (`cog.a`) and `WindChargedMobEffect.onMobRemoved`
 /// (`bsi.a`): `GUST_EMITTER_SMALL` / `GUST_EMITTER_LARGE` paired with
 /// `SoundEvents.BREEZE_WIND_CHARGE_BURST` (`entity.breeze.wind_burst`).
-const EXPLOSION_PRESENTATION_BREEZE_GUST: ExplosionPresentation = ExplosionPresentation {
+pub(crate) const EXPLOSION_PRESENTATION_BREEZE_GUST: ExplosionPresentation = ExplosionPresentation {
     small_particle: PARTICLE_GUST_EMITTER_SMALL,
     large_particle: PARTICLE_GUST_EMITTER_LARGE,
     sound: "entity.breeze.wind_burst",
@@ -3749,7 +3749,7 @@ fn explosion_pkt_with_power(
     )
 }
 // vanilla xp on death: hostile mobs 5, animals 1-3
-fn mob_xp(etype: i64) -> i16 {
+pub(crate) fn mob_xp(etype: i64) -> i16 {
     if [22i64, 19, 77, 87].contains(&etype) {
         (1 + world_rng::next_u64() % 3) as i16
     } else {
@@ -3761,7 +3761,7 @@ fn mob_xp(etype: i64) -> i16 {
 /// age, sheared/wool colour, slime size, captaincy) taken *before*
 /// `remove_live_mob`, because that drops the per-eid registries vanilla reads
 /// `LootContextParams.THIS_ENTITY` from.
-fn mob_death_drops(
+pub(crate) fn mob_death_drops(
     deid: i32,
     dim: DimId,
     etype: i64,
@@ -3784,7 +3784,7 @@ fn mob_death_drops(
 /// accepted hit (melee, arrow, trident, riptide) or typed blast record supplies
 /// `ATTACKING_ENTITY`, its weapon and the damage type, so Looting and attacker
 /// equipment apply exactly as vanilla's `dropFromLootTable` does.
-fn kill_mob(deid: i32, etype: i64, mx: f64, my: f64, mz: f64) {
+pub(crate) fn kill_mob(deid: i32, etype: i64, mx: f64, my: f64, mz: f64) {
     kill_mob_with_credit(deid, etype, mx, my, mz, MobLootCredit::KillingHit);
 }
 
@@ -3794,7 +3794,7 @@ fn kill_mob(deid: i32, etype: i64, mx: f64, my: f64, mz: f64) {
 /// carries `LAST_DAMAGE_PLAYER` only through the 100-tick `lastHurtByPlayer`
 /// memory — never `ATTACKING_ENTITY` — so Looting and attacker equipment must
 /// not boost the drops.
-fn kill_mob_memory_credit(deid: i32, etype: i64, mx: f64, my: f64, mz: f64) {
+pub(crate) fn kill_mob_memory_credit(deid: i32, etype: i64, mx: f64, my: f64, mz: f64) {
     kill_mob_with_credit(deid, etype, mx, my, mz, MobLootCredit::MemoryOnly);
 }
 
@@ -3858,7 +3858,7 @@ fn kill_mob_with_credit(
     // spawn streams via interest_tick
 }
 
-fn mob_env_die(deid: i32, etype: i64, mx: f64, my: f64, mz: f64, burning: bool) {
+pub(crate) fn mob_env_die(deid: i32, etype: i64, mx: f64, my: f64, mz: f64, burning: bool) {
     extinguish_mob_fire(deid);
     // environmental death (suffocation/drowning/fall): drops but no XP —
     // vanilla only drops XP when recently hurt by a player
@@ -3878,7 +3878,7 @@ fn mob_env_die(deid: i32, etype: i64, mx: f64, my: f64, mz: f64, burning: bool) 
         MobLootCredit::MemoryOnly,
     );
 }
-fn roll_loot_seeded(pools: &[LootPool], seed: i64) -> Vec<Stack> {
+pub(crate) fn roll_loot_seeded(pools: &[LootPool], seed: i64) -> Vec<Stack> {
     let mut rng = crate::generation_math::Lcg::new(seed as u64);
     let mut out: Vec<Stack> = Vec::new();
     for pl in pools {
@@ -3908,18 +3908,18 @@ fn roll_loot_seeded(pools: &[LootPool], seed: i64) -> Vec<Stack> {
 /// `LootContextParams.THIS_ENTITY` (`Entity.getFlags`, `Sheep.getColor`,
 /// `Slime.getSize`, `Raider.isCaptain`).
 #[derive(Clone, Copy, Debug, Default)]
-struct MobLootFacts {
-    burning: bool,
+pub(crate) struct MobLootFacts {
+    pub(crate) burning: bool,
     baby: bool,
     sheared: bool,
     /// Wool colour dye id — the `<colour>` segment of `entities/<mob>/<colour>`.
     colour: u8,
     /// `type_specific.size` for slime-like entities.
-    size: Option<i32>,
+    pub(crate) size: Option<i32>,
     captain: bool,
 }
 
-fn mob_loot_facts(deid: i32, burning: bool) -> MobLootFacts {
+pub(crate) fn mob_loot_facts(deid: i32, burning: bool) -> MobLootFacts {
     MobLootFacts {
         burning,
         baby: is_baby(deid),
@@ -3932,7 +3932,7 @@ fn mob_loot_facts(deid: i32, burning: bool) -> MobLootFacts {
 
 /// `Slime.getSize()` from the live behavior state; `None` for every other mob,
 /// which is what makes a `type_specific.size` predicate fail closed.
-fn mob_state_size(state: &Option<LiveMobState>) -> Option<i32> {
+pub(crate) fn mob_state_size(state: &Option<LiveMobState>) -> Option<i32> {
     match state.as_ref().and_then(|state| state.behavior.as_ref()) {
         Some(MobBehaviorState::Slime { behavior, .. }) => Some(behavior.size as i32),
         _ => None,
@@ -3949,28 +3949,28 @@ fn mob_state_size(state: &Option<LiveMobState>) -> Option<i32> {
 /// stacks). This server rolls mob loot after the attacker's inventory may have
 /// moved on, so the equipment levels are copied at hit time.
 #[derive(Clone, Debug, Default)]
-struct MobLootHit {
-    attacker_type: Option<String>,
-    direct_attacker_type: Option<String>,
+pub(crate) struct MobLootHit {
+    pub(crate) attacker_type: Option<String>,
+    pub(crate) direct_attacker_type: Option<String>,
     /// `entity_properties` equipment for `entity: "direct_attacker"`: the
     /// direct entity's enchantment levels when it is a living entity, `None`
     /// for a projectile/explosion direct entity. Carried per participant so an
     /// arrow kill cannot cook meat off the shooter's Fire Aspect sword.
-    direct_attacker_equipment: Option<std::collections::BTreeMap<String, i32>>,
-    attacker_is_player: bool,
-    tool_item: Option<String>,
-    enchantments: std::collections::BTreeMap<String, i32>,
+    pub(crate) direct_attacker_equipment: Option<std::collections::BTreeMap<String, i32>>,
+    pub(crate) attacker_is_player: bool,
+    pub(crate) tool_item: Option<String>,
+    pub(crate) enchantments: std::collections::BTreeMap<String, i32>,
     /// `DamageSource.getType()` resource name (`explosion`, `lightning_bolt`).
-    damage_type: Option<String>,
+    pub(crate) damage_type: Option<String>,
     /// Whether the attacker fields came from a typed `DamageSource` that owns
     /// the kill (the explosion and lightning lanes), rather than from an
     /// accepted hit whose source may not be the one that killed the mob.
-    source_is_killing: bool,
+    pub(crate) source_is_killing: bool,
     /// `LivingEntity.getLuck()` of the killing player: `LootContext`'s `LUCK`
     /// parameter, which scales pool `bonus_rolls` and entry `quality`. `0.0`
     /// unless the killing source's entity is a player.
-    luck: f32,
-    tick: u64,
+    pub(crate) luck: f32,
+    pub(crate) tick: u64,
 }
 
 /// How much of a recorded hit a death roll may use. `DamageSource` owns
@@ -3978,7 +3978,7 @@ struct MobLootHit {
 /// attacker and its weapon. The environmental lane knows only the 100-tick
 /// `lastHurtByPlayer` memory, so it keeps `killed_by_player` and nothing else.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum MobLootCredit {
+pub(crate) enum MobLootCredit {
     /// The death came from the recorded accepted hit (`kill_mob`, the melee
     /// death lane): attacker, weapon and damage type are that hit.
     KillingHit,
@@ -3994,7 +3994,7 @@ enum MobLootCredit {
 /// evaluates `predicate.equipment` against that entity, and only a
 /// `LivingEntity` has equipment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MobLootDirect {
+pub(crate) enum MobLootDirect {
     /// The direct entity is the attacker itself (melee, sweep, riptide spin):
     /// the attacker's own equipment is the predicate input.
     Attacker,
@@ -4036,7 +4036,7 @@ fn take_mob_loot_hit(deid: i32) -> Option<MobLootHit> {
     (now.saturating_sub(hit.tick) <= MOB_LOOT_HIT_WINDOW_TICKS).then_some(hit)
 }
 
-fn loot_entity_type(etype: i64) -> Option<String> {
+pub(crate) fn loot_entity_type(etype: i64) -> Option<String> {
     entity_spec_by_id(etype).map(|spec| spec.name.to_string())
 }
 
@@ -4157,7 +4157,7 @@ fn loot_attacker_luck(attacker: i32) -> f32 {
 /// `entity_properties` equipment predicate asks the *direct* entity: a melee
 /// hit's direct entity is the attacker (equipment applies), a projectile's is
 /// the arrow/trident/wind charge (not living, so no equipment).
-fn record_mob_loot_attacker(deid: i32, source: i32, direct: MobLootDirect) {
+pub(crate) fn record_mob_loot_attacker(deid: i32, source: i32, direct: MobLootDirect) {
     if source <= 0 {
         return;
     }
@@ -4396,7 +4396,7 @@ fn mob_loot_roll(
 /// player's equipment. `TOOL` stays absent — vanilla does not put the
 /// attacker's mainhand into it for this source, so `match_tool` must stay
 /// closed.
-fn mob_loot_from_command(
+pub(crate) fn mob_loot_from_command(
     dim: DimId,
     etype: i64,
     pos: [f64; 3],
@@ -4456,7 +4456,7 @@ fn mob_loot_roll_in_context(
 
 // vanilla mob damage scales with difficulty: easy min(d/2+1,d),
 // normal d, hard d*1.5; peaceful hostiles don't exist.
-fn diff_mob_dmg(d: f32) -> f32 {
+pub(crate) fn diff_mob_dmg(d: f32) -> f32 {
     match DIFFICULTY.load(Ordering::Relaxed) {
         0 => 0.0,
         1 => (d / 2.0 + 1.0).min(d),
@@ -4482,7 +4482,7 @@ fn armor_toughness_of(pairs: &[(ItemAttrSlotGroup, &Stack)]) -> f64 {
 /// `LivingEntity.getAttributeValue(KNOCKBACK_RESISTANCE)`: the worn pieces' modifiers
 /// layered on the registry default of `0.0`, clamped to the attribute's `[0, 1]` domain
 /// the way `LivingEntity.knockback` reads it.
-fn knockback_resist_of(c: &Client) -> f64 {
+pub(crate) fn knockback_resist_of(c: &Client) -> f64 {
     let equipped = equipped_pairs(c);
     let pairs: Vec<(ItemAttrSlotGroup, &Stack)> =
         equipped.iter().map(|(g, s)| (*g, s)).collect();
@@ -4562,7 +4562,7 @@ fn armor_comps_epf<'a>(comps_iter: impl IntoIterator<Item = &'a Comps>, kind: u8
 
 /// Shared vanilla `DamageTypeFlags` → EPF resolver used by both `Client`
 /// (`damage_type_epf`) and `Mob` (`mob_damage_type_epf`).
-fn armor_comps_epf_for_flags<F>(mut kind_epf: F, flags: &DamageTypeFlags) -> i64
+pub(crate) fn armor_comps_epf_for_flags<F>(mut kind_epf: F, flags: &DamageTypeFlags) -> i64
 where
     F: FnMut(u8) -> i64,
 {
@@ -4630,7 +4630,7 @@ fn living_mitigate_damage(
     (after_resistance * (1.0 - 0.04 * epf as f64)) as f32
 }
 
-fn enchant_epf(c: &Client, kind: u8) -> i64 {
+pub(crate) fn enchant_epf(c: &Client, kind: u8) -> i64 {
     let inv = c.inv_guard();
     armor_comps_epf(
         [5i16, 6, 7, 8]
@@ -4658,7 +4658,7 @@ fn void_damage_floor(dim: DimId) -> f64 {
     f64::from(dim.min_y()) - 64.0
 }
 
-fn totem_check(c: &Client) {
+pub(crate) fn totem_check(c: &Client) {
     let hp = *c.hp_guard();
     let kind = {
         let t = *c.transform.lock_unpoison();
@@ -4674,7 +4674,7 @@ fn totem_check(c: &Client) {
     let _ = try_trigger_totem_of_undying(c, hp, kind);
 }
 // Both death-protection paths own the effect guard; do not acquire it here.
-fn totem_effects(ef: &mut Vec<Eff>) {
+pub(crate) fn totem_effects(ef: &mut Vec<Eff>) {
     ef.clear();
     // Vanilla grants 900 / 100 / 800 game ticks. At 20TPS a server tick is a game
     // tick, so these are also the stored server-tick values and the wire takes
@@ -4692,7 +4692,7 @@ fn totem_effects(ef: &mut Vec<Eff>) {
         });
     }
 }
-fn grant_totem_effects(c: &Client, ef: &mut Vec<Eff>) {
+pub(crate) fn grant_totem_effects(c: &Client, ef: &mut Vec<Eff>) {
     for e in ef.iter() {
         let packet = remove_effect_pkt(c.eid, e.id);
         if let Ok(mut w) = c.sock.lock() {
@@ -4717,7 +4717,7 @@ fn grant_totem_effects(c: &Client, ef: &mut Vec<Eff>) {
 /// `calculateValue`'s three-stage fold on the registry base of `0.0`. Vanilla
 /// (`btn.eK` offsets 0..10) answers `Mth.floor(getAttributeValue(ARMOR))`, so a
 /// fractional 10.5 reduces as 10, never as 11.
-fn armor_pts_of(inv: &SlotMap) -> i32 {
+pub(crate) fn armor_pts_of(inv: &SlotMap) -> i32 {
     let slots = [
         (5i16, ItemAttrSlotGroup::Head),
         (6, ItemAttrSlotGroup::Chest),
@@ -4756,7 +4756,7 @@ fn armor_pts_of(inv: &SlotMap) -> i32 {
 /// full pairwise scan made, so which orb is eaten does not change. Sorting the orbs
 /// first, or visiting candidates in any other order, *would* change it.
 #[cfg(test)]
-fn merge_xp_orbs(xl: &mut [Xp]) -> Vec<i32> {
+pub(crate) fn merge_xp_orbs(xl: &mut [Xp]) -> Vec<i32> {
     // Nothing to pair: an idle world must not pay even the merger borrow.
     if xl.len() < 2 {
         return Vec::new();
@@ -4779,21 +4779,21 @@ fn merge_xp_orbs(xl: &mut [Xp]) -> Vec<i32> {
 /// Finite segment geometry. Unlike Valence's inclusive infinite ray, pinned
 /// AABB.clip tests entering faces, with epsilon on transverse bounds and open t.
 #[derive(Clone, Copy)]
-struct Aabb {
-    min: [f64; 3],
-    max: [f64; 3],
+pub(crate) struct Aabb {
+    pub(crate) min: [f64; 3],
+    pub(crate) max: [f64; 3],
 }
 impl Aabb {
-    fn new(a: [f64; 3], b: [f64; 3]) -> Self {
+    pub(crate) fn new(a: [f64; 3], b: [f64; 3]) -> Self {
         Self {
             min: std::array::from_fn(|i| a[i].min(b[i])),
             max: std::array::from_fn(|i| a[i].max(b[i])),
         }
     }
-    fn contains(&self, point: [f64; 3]) -> bool {
+    pub(crate) fn contains(&self, point: [f64; 3]) -> bool {
         (0..3).all(|i| self.min[i] <= point[i] && point[i] < self.max[i])
     }
-    fn clip(&self, start: [f64; 3], end: [f64; 3]) -> Option<[f64; 3]> {
+    pub(crate) fn clip(&self, start: [f64; 3], end: [f64; 3]) -> Option<[f64; 3]> {
         const EPSILON: f64 = 1.0e-7;
         let delta: [f64; 3] = std::array::from_fn(|i| end[i] - start[i]);
         let mut nearest = 1.0;
@@ -4828,7 +4828,7 @@ impl Aabb {
 
 /// Adapter for historical segment regression fixtures.
 #[cfg(all(test, megu_vanilla_data))]
-fn projectile_segment_hits(
+pub(crate) fn projectile_segment_hits(
     start: [f64; 3],
     end: [f64; 3],
     target: (f64, f64, f64),
@@ -4875,7 +4875,7 @@ const MOB_HURT_WINDOW_GT: u64 = 10;
 /// mob list no longer holds — so this is the defensive backstop for a burst of
 /// inserts between two sweeps. Evicting a row only re-opens that mob's hurt
 /// window on its next hit.
-const MAX_MOB_LAST_HURT_ENTRIES: usize = MAX_ALL_MOB_DESPAWN_ENTRIES;
+pub(crate) const MAX_MOB_LAST_HURT_ENTRIES: usize = MAX_ALL_MOB_DESPAWN_ENTRIES;
 /// Hard ceiling on `MOB_EFFECTS` rows, for the same reason: an evicted entry
 /// re-reads as "no effects" until the next application writes it again.
 const MAX_MOB_EFFECTS_ENTRIES: usize = MAX_ALL_MOB_DESPAWN_ENTRIES;
@@ -4883,7 +4883,7 @@ const MAX_MOB_EFFECTS_ENTRIES: usize = MAX_ALL_MOB_DESPAWN_ENTRIES;
 /// Enforce [`MAX_MOB_LAST_HURT_ENTRIES`] after the live-id retain sweep.
 /// HashMap iteration order is arbitrary; any excess row is re-seeded on the
 /// evicted mob's next hurt.
-fn bound_mob_last_hurt_amount(map: &mut EntityIntMap<f32>) {
+pub(crate) fn bound_mob_last_hurt_amount(map: &mut EntityIntMap<f32>) {
     while map.len() > MAX_MOB_LAST_HURT_ENTRIES {
         let Some(eid) = map.keys().next().copied() else {
             break;
@@ -4893,7 +4893,7 @@ fn bound_mob_last_hurt_amount(map: &mut EntityIntMap<f32>) {
 }
 
 /// Enforce [`MAX_MOB_EFFECTS_ENTRIES`] after the live-id retain sweep.
-fn bound_mob_effects(map: &mut EntityIntMap<Vec<Eff>>) {
+pub(crate) fn bound_mob_effects(map: &mut EntityIntMap<Vec<Eff>>) {
     while map.len() > MAX_MOB_EFFECTS_ENTRIES {
         let Some(eid) = map.keys().next().copied() else {
             break;
@@ -4901,7 +4901,7 @@ fn bound_mob_effects(map: &mut EntityIntMap<Vec<Eff>>) {
         map.remove(&eid);
     }
 }
-fn mob_resistance_damage_factor(mob: &Mob) -> f64 {
+pub(crate) fn mob_resistance_damage_factor(mob: &Mob) -> f64 {
     mob_effects()
         .get(&mob.eid)
         .map_or(1.0, |effs| effs_resistance_damage_factor(effs))
@@ -4914,7 +4914,7 @@ fn mob_resistance_damage_factor(mob: &Mob) -> f64 {
 /// and spiders), and lethal Wither (`40 >> amp`, immune on wither/wither_skeleton)
 /// through `apply_mob_damage_mitigated`, and broadcasts `0x43` RemoveMobEffect
 /// plus Glowing shared-flag (`0x40`) clear on expiry.
-fn tick_mob_effects_step() {
+pub(crate) fn tick_mob_effects_step() {
     enum MobEffectAction {
         Heal(f32),
         Poison(f32),
@@ -5187,11 +5187,11 @@ fn mob_enchant_epf(mob: &Mob, kind: u8) -> i64 {
     )
 }
 
-fn mob_damage_type_epf(mob: &Mob, flags: &DamageTypeFlags) -> i64 {
+pub(crate) fn mob_damage_type_epf(mob: &Mob, flags: &DamageTypeFlags) -> i64 {
     armor_comps_epf_for_flags(|kind| mob_enchant_epf(mob, kind), flags)
 }
 
-fn mob_melee_epf(mob: &Mob) -> i64 {
+pub(crate) fn mob_melee_epf(mob: &Mob) -> i64 {
     mob_enchant_epf(mob, 0)
 }
 
@@ -5199,7 +5199,7 @@ fn mob_melee_epf(mob: &Mob) -> i64 {
 /// exact `living_mitigate_damage` pipeline with players, honoring
 /// `bypasses_armor`, `bypasses_effects`, `bypasses_resistance`,
 /// `bypasses_enchantments`, and typed Protection-family EPF.
-fn mob_damage_source_mitigated(
+pub(crate) fn mob_damage_source_mitigated(
     mob: &Mob,
     raw: f32,
     source: &DamageSource<'_>,
@@ -5279,14 +5279,14 @@ fn mob_mitigate_damage(mob: &Mob, raw: f32, kind: u8, breach_level: i64) -> f32 
 /// `LivingEntity.actuallyHurt` for a player melee hit on a mob: armor with
 /// Breach subtracted from the armor-effectiveness fraction, generic Protection
 /// EPF, and any Resistance rows the mob-effect table carries for the victim.
-fn mob_melee_mitigate(mob: &Mob, raw: f32, breach_level: i64) -> f32 {
+pub(crate) fn mob_melee_mitigate(mob: &Mob, raw: f32, breach_level: i64) -> f32 {
     mob_mitigate_damage(mob, raw, 0, breach_level)
 }
 
 /// Vanilla mob melee invulnerability: inside the ten-game-tick window a new
 /// hit lands only for its excess over the stored incoming amount. Outside the
 /// window the full amount lands. Returns the differential amount to apply.
-fn mob_melee_hurt_gate(mob: &Mob, amount: f32) -> Option<f32> {
+pub(crate) fn mob_melee_hurt_gate(mob: &Mob, amount: f32) -> Option<f32> {
     let now_tick = TICK_IDX.load(Ordering::Relaxed);
     let elapsed = mob.hurt.lock_unpoison().last_hurt_tick.map(|tick| now_tick.saturating_sub(tick));
     let (accepted, in_window) = match elapsed {
@@ -5314,7 +5314,7 @@ fn mob_melee_hurt_gate(mob: &Mob, amount: f32) -> Option<f32> {
 /// enderman, blaze, snow golem and strider classes all answer
 /// `iconst_1; ireturn` to the `LivingEntity` accessor (`fl`) in the pinned
 /// jar (blaze `cjm`, enderman `cjt`, snow golem `cgc`, strider `ckq`).
-const WATER_SENSITIVE_ETYPES: [i64; 4] = [8, 33, 96, 103];
+pub(crate) const WATER_SENSITIVE_ETYPES: [i64; 4] = [8, 33, 96, 103];
 
 /// `LivingEntity.tick`'s water-sensitivity tail, verified against the pinned
 /// 1.21.1 jar (class `bul`, method `m_`): once per tick, off the client and
@@ -5328,7 +5328,7 @@ const WATER_SENSITIVE_ETYPES: [i64; 4] = [8, 33, 96, 103];
 /// inside `#minecraft:bypasses_wolf_armor`, so a wolf's body armor never eats
 /// it. The enderman's escape teleport is the behavior tick's own response to
 /// the same two observations, not this pass.
-fn living_water_sensitivity_tick() {
+pub(crate) fn living_water_sensitivity_tick() {
     let Some(reg) = breg() else {
         return;
     };
@@ -5706,7 +5706,7 @@ fn arrow_stuck_step(a: &mut Arrow, eid: i32, adim: DimId, dead: &mut Vec<i32>) {
 /// field `ServerPlayer` reads (`ServerPlayerEntity.isCreative` is the game mode,
 /// while the pose predicate needs the ability flag). A client that never sent
 /// abilities is on foot, which is the packet's own default.
-fn client_abilities_flying_bit(eid: i32) -> bool {
+pub(crate) fn client_abilities_flying_bit(eid: i32) -> bool {
     client_abilities_flying()
         .get(&eid)
         .copied()
@@ -5715,7 +5715,7 @@ fn client_abilities_flying_bit(eid: i32) -> bool {
 
 /// Snapshot target geometry once per projectile family, without retaining
 /// world or entity locks across damage callbacks.
-fn projectile_targets(players: &[Arc<Client>]) -> Vec<(DimId, i32, ProjectileBounds)> {
+pub(crate) fn projectile_targets(players: &[Arc<Client>]) -> Vec<(DimId, i32, ProjectileBounds)> {
     let mut targets = Vec::new();
     for m in mobs().lock_unpoison().iter() {
         if *m.hp.lock_unpoison() <= 0.0 {
@@ -5766,31 +5766,31 @@ fn projectile_targets(players: &[Arc<Client>]) -> Vec<(DimId, i32, ProjectileBou
 // Projectile stores have literal constructors and can be drained on disconnect
 // or reload. Retire flight history for IDs absent from the preceding pass.
 #[derive(Default)]
-struct ProjectileFlights(HashMap<i32, (FlightContacts, bool)>);
+pub(crate) struct ProjectileFlights(pub(crate) HashMap<i32, (FlightContacts, bool)>);
 
 impl ProjectileFlights {
-    fn begin(store: &Mutex<Self>) -> std::sync::MutexGuard<'_, Self> {
+    pub(crate) fn begin(store: &Mutex<Self>) -> std::sync::MutexGuard<'_, Self> {
         let mut flights = store.lock_unpoison();
         flights.0.retain(|_, (_, present)| std::mem::take(present));
         flights
     }
 
-    fn track(&mut self, eid: i32) -> &mut FlightContacts {
+    pub(crate) fn track(&mut self, eid: i32) -> &mut FlightContacts {
         let (flight, present) = self.0.entry(eid).or_default();
         *present = true;
         flight
     }
 }
 
-struct ProjectilePath<'a> {
-    kind: ProjectileKind,
-    dim: DimId,
-    owner: i32,
-    targets: &'a [(DimId, i32, ProjectileBounds)],
+pub(crate) struct ProjectilePath<'a> {
+    pub(crate) kind: ProjectileKind,
+    pub(crate) dim: DimId,
+    pub(crate) owner: i32,
+    pub(crate) targets: &'a [(DimId, i32, ProjectileBounds)],
 }
 
 impl ProjectilePath<'_> {
-    fn hit(
+    pub(crate) fn hit(
         &self,
         pos: [f64; 3],
         vel: [f64; 3],
@@ -5820,7 +5820,7 @@ impl ProjectilePath<'_> {
         )
     }
 
-    fn step(&self, pos: [f64; 3], vel: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    pub(crate) fn step(&self, pos: [f64; 3], vel: [f64; 3]) -> ([f64; 3], [f64; 3]) {
         let [x, y, z] = pos.map(|p| p.floor() as i32);
         let wet = breg().is_some_and(|r| r.has_water(block_at_dim(self.dim, x, y, z)));
         step_projectile_kinematics(pos, vel, wet, self.kind.spec())
@@ -6222,7 +6222,7 @@ fn arrow_apply_hit(hit: ArrowHit) -> Result<(), [f64; 3]> {
     Ok(())
 }
 
-fn arrow_tick() {
+pub(crate) fn arrow_tick() {
     mob_hurt_window_tick();
     living_water_sensitivity_tick();
     combat2_state_tick();
@@ -6688,12 +6688,12 @@ fn blast_cell_at(dim: DimId, x: i32, y: i32, z: i32) -> BlastSample {
 
 /// One destroyed block recorded by a blast raycast.
 #[derive(Clone, Copy)]
-struct BlastRemoval {
-    pos: [i32; 3],
+pub(crate) struct BlastRemoval {
+    pub(crate) pos: [i32; 3],
 }
 
 /// The destroyed-cell set of one explosion, as the active kernel returned it.
-enum BlastOut {
+pub(crate) enum BlastOut {
     #[cfg(feature = "mod-suite")]
     Offload(mod_offload::explosion_batch::BlastResult),
     #[cfg(not(feature = "mod-suite"))]
@@ -6826,7 +6826,7 @@ struct LocalBlastRng(u64);
 
 #[cfg(not(feature = "mod-suite"))]
 impl LocalBlastRng {
-    fn new(seed: u64) -> Self {
+    pub(crate) fn new(seed: u64) -> Self {
         let mut state = seed
             .wrapping_mul(0x9E37_79B9_7F4A_7C15)
             .wrapping_add(0xD1B5_4A32_D192_ED03);
@@ -6836,7 +6836,7 @@ impl LocalBlastRng {
         Self(state)
     }
 
-    fn next_u64(&mut self) -> u64 {
+    pub(crate) fn next_u64(&mut self) -> u64 {
         let mut x = self.0;
         x ^= x >> 12;
         x ^= x << 25;
@@ -6845,7 +6845,7 @@ impl LocalBlastRng {
         x.wrapping_mul(0x2545_F491_4F6C_DD1D)
     }
 
-    fn next_f32(&mut self) -> f32 {
+    pub(crate) fn next_f32(&mut self) -> f32 {
         ((self.next_u64() >> 40) as f32) * (1.0 / 16_777_216.0)
     }
 }
@@ -6863,7 +6863,7 @@ struct LocalBlastCache {
 impl LocalBlastCache {
     /// Rebuild the snapshot; `false` when the volume exceeds
     /// `BLAST_MAX_CACHE_CELLS` — the caller fails closed with zero removals.
-    fn prepare(&mut self, dim: DimId, origin: [f64; 3], power: f32) -> bool {
+    pub(crate) fn prepare(&mut self, dim: DimId, origin: [f64; 3], power: f32) -> bool {
         let Some((min, max)) = local_blast_bounds(origin, power) else {
             self.dims = [0; 3];
             self.cells.clear();
@@ -6902,7 +6902,7 @@ impl LocalBlastCache {
     }
 
     #[inline]
-    fn index_of(&self, x: i32, y: i32, z: i32) -> Option<usize> {
+    pub(crate) fn index_of(&self, x: i32, y: i32, z: i32) -> Option<usize> {
         let (lx, ly, lz) = (
             x as i64 - self.min[0],
             y as i64 - self.min[1],
@@ -7013,7 +7013,7 @@ impl LocalBlastCache {
 /// Concentric-ring slicing of a big destroyed set — `MegaBlastPlan` under
 /// `mod-suite`, the same distance-sorted cursor otherwise. Each
 /// `next_slice` emits at most `MEGA_BLAST_MAX_PER_TICK` removals.
-struct MegaBlastSlices {
+pub(crate) struct MegaBlastSlices {
     #[cfg(feature = "mod-suite")]
     plan: mod_offload::explosion_batch::MegaBlastPlan,
     #[cfg(not(feature = "mod-suite"))]
@@ -7029,7 +7029,7 @@ struct LocalBlastPlan {
 
 #[cfg(not(feature = "mod-suite"))]
 impl LocalBlastPlan {
-    fn new(center: [f64; 3], mut removals: Vec<BlastRemoval>, budget: usize) -> Self {
+    pub(crate) fn new(center: [f64; 3], mut removals: Vec<BlastRemoval>, budget: usize) -> Self {
         let mut keyed: Vec<(f64, BlastRemoval)> = removals
             .drain(..)
             .map(|r| {
@@ -7070,17 +7070,17 @@ impl LocalBlastPlan {
 /// resolved block interaction the per-slice removals and explosion packets
 /// carry. The drop-decay class rides along because the rings land on later
 /// ticks, after the originating call's scope is gone.
-struct MegaBlastJob {
-    dim: DimId,
-    center: [f64; 3],
-    power: f32,
-    block_interaction: ExplosionBlockInteraction,
-    drop_kind: ExplosionDropKind,
-    slices: MegaBlastSlices,
+pub(crate) struct MegaBlastJob {
+    pub(crate) dim: DimId,
+    pub(crate) center: [f64; 3],
+    pub(crate) power: f32,
+    pub(crate) block_interaction: ExplosionBlockInteraction,
+    pub(crate) drop_kind: ExplosionDropKind,
+    pub(crate) slices: MegaBlastSlices,
 }
 
 impl MegaBlastJob {
-    fn new(
+    pub(crate) fn new(
         dim: DimId,
         center: [f64; 3],
         power: f32,
@@ -7134,7 +7134,7 @@ impl MegaBlastJob {
 
 /// Pending mega-blast ring plans, drained one bounded slice per
 /// `primed_tick`.
-fn mega_blast_queue() -> &'static Mutex<std::collections::VecDeque<MegaBlastJob>> {
+pub(crate) fn mega_blast_queue() -> &'static Mutex<std::collections::VecDeque<MegaBlastJob>> {
     &server_stores_root().mega_blast_queue
 }
 
@@ -7171,7 +7171,7 @@ fn coalesce_drop_counts(counts: &HashMap<i64, u64>) -> Vec<(i64, u32)> {
 
 /// One applied slice of a blast's destroyed set.
 #[derive(Default)]
-struct BlastSlice {
+pub(crate) struct BlastSlice {
     /// `ClientboundExplodePacket`'s record list, relative to the explosion's
     /// floored origin cell.
     offsets: Vec<(i8, i8, i8)>,
@@ -7185,7 +7185,7 @@ struct BlastSlice {
 /// with the vanilla 0.5-1.5s chain fuse, coalesce the surviving drops into
 /// `MEGA_BLAST_STACK` chunks, and report the packet offsets relative to `base`
 /// (the explosion's floored origin cell) plus the cells it cleared.
-fn apply_blast_slice(dim: DimId, base: [i32; 3], removals: &[BlastRemoval]) -> BlastSlice {
+pub(crate) fn apply_blast_slice(dim: DimId, base: [i32; 3], removals: &[BlastRemoval]) -> BlastSlice {
     let mut offs: Vec<(i8, i8, i8)> = Vec::with_capacity(removals.len());
     let mut removed: Vec<[i32; 3]> = Vec::with_capacity(removals.len());
     let mut counts: HashMap<i64, u64> = HashMap::new();
@@ -7366,7 +7366,7 @@ fn collider_ray_hit(dim: DimId, start: [f64; 3], end: [f64; 3]) -> bool {
 /// Vanilla `Explosion.getSeenPercent`: cast rays from a grid over the target
 /// AABB towards the explosion centre and return the unobstructed fraction.
 /// X/Z samples carry the vanilla half-remainder inset; Y does not.
-fn seen_percent(center: [f64; 3], aabb: Aabb, dim: DimId) -> f32 {
+pub(crate) fn seen_percent(center: [f64; 3], aabb: Aabb, dim: DimId) -> f32 {
     let [min, max] = [aabb.min, aabb.max];
     let step = [
         1.0 / ((max[0] - min[0]) * 2.0 + 1.0),
@@ -7419,7 +7419,7 @@ fn explosion_knockback_strength(normalized_distance: f64, exposure: f32, resista
     (1.0 - normalized_distance) * f64::from(exposure) * (1.0 - resistance.clamp(0.0, 1.0))
 }
 
-fn explosion_damage_value(power: f64, distance: f64, exposure: f32) -> f32 {
+pub(crate) fn explosion_damage_value(power: f64, distance: f64, exposure: f32) -> f32 {
     if exposure <= 0.0 {
         return 0.0;
     }
@@ -7496,7 +7496,7 @@ fn mega_blast_tick_drain() {
 /// and `mobGriefing` gates exactly one arm — `MOB`. TNT and block explosions
 /// (beds, anchors, crystals) destroy blocks whatever `mobGriefing` says.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum ExplosionInteraction {
+pub(crate) enum ExplosionInteraction {
     None,
     Block,
     Mob,
@@ -7537,7 +7537,7 @@ impl ExplosionInteraction {
 
 /// The vanilla `ExplosionInteraction` name a mod names, or `None` for anything
 /// else — a mod cannot invent a cause, and the gamerules map a known one.
-fn explosion_interaction_named(name: &str) -> Option<ExplosionInteraction> {
+pub(crate) fn explosion_interaction_named(name: &str) -> Option<ExplosionInteraction> {
     Some(match name {
         "none" => ExplosionInteraction::None,
         "block" => ExplosionInteraction::Block,
@@ -7553,35 +7553,35 @@ fn explosion_interaction_named(name: &str) -> Option<ExplosionInteraction> {
 /// the blast carries (`damageSources().explosion(source, owner)`) and the
 /// particle/sound pair the packet needs. `damage` also carries the owner, so a
 /// player-caused blast keeps kill credit on the mobs it kills.
-struct ExplosionSpec<'a> {
-    dim: DimId,
-    pos: [f64; 3],
-    power: f32,
-    fire: bool,
-    interaction: ExplosionInteraction,
-    damage: DamageSource<'a>,
-    presentation: ExplosionPresentation,
+pub(crate) struct ExplosionSpec<'a> {
+    pub(crate) dim: DimId,
+    pub(crate) pos: [f64; 3],
+    pub(crate) power: f32,
+    pub(crate) fire: bool,
+    pub(crate) interaction: ExplosionInteraction,
+    pub(crate) damage: DamageSource<'a>,
+    pub(crate) presentation: ExplosionPresentation,
     /// `ExplosionDamageCalculator.shouldDamageEntity`. `false` only for the
     /// wind charges, whose `AdvancedExplosionDamageCalculator` carries a `false`
     /// flag: they push every entity in range and damage none of them.
-    damage_entities: bool,
+    pub(crate) damage_entities: bool,
     /// `ExplosionDamageCalculator.getKnockbackMultiplier`: `1.0` for the default
     /// calculator, `1.22` for the player-thrown wind charge.
-    knockback_multiplier: f64,
+    pub(crate) knockback_multiplier: f64,
     /// The `BossHit` shape a blast presents to a boss's damage-source gate. Only
     /// the wind charges supply one: `WitherBoss.isDamageSourceBlocked` absorbs
     /// `WindCharge` for free, so the burst must not push through the armor
     /// window. Every other caller leaves this `None` and the gate is untouched.
-    boss_hit: Option<BossHit>,
+    pub(crate) boss_hit: Option<BossHit>,
     /// Vanilla `MinecartTNT.shouldBlockExplode`: a primed TNT minecart blast
     /// refuses to destroy `#minecraft:rails` or any block directly beneath one.
-    spare_rails: bool,
+    pub(crate) spare_rails: bool,
 }
 
 impl<'a> ExplosionSpec<'a> {
     /// `Level.explode(source, x, y, z, power, false, interaction)` — no fire,
     /// default particles and the generic explode sound.
-    fn new(
+    pub(crate) fn new(
         dim: DimId,
         pos: [f64; 3],
         power: f32,
@@ -7603,13 +7603,13 @@ impl<'a> ExplosionSpec<'a> {
         }
     }
 
-    fn with_fire(mut self, fire: bool) -> Self {
+    pub(crate) fn with_fire(mut self, fire: bool) -> Self {
         self.fire = fire;
         self
     }
 
     /// The `shouldDamageEntity == false` calculator: push, never hurt.
-    fn without_entity_damage(mut self) -> Self {
+    pub(crate) fn without_entity_damage(mut self) -> Self {
         self.damage_entities = false;
         self
     }
@@ -7619,7 +7619,7 @@ impl<'a> ExplosionSpec<'a> {
         self
     }
 
-    fn with_presentation(mut self, presentation: ExplosionPresentation) -> Self {
+    pub(crate) fn with_presentation(mut self, presentation: ExplosionPresentation) -> Self {
         self.presentation = presentation;
         self
     }
@@ -7693,7 +7693,7 @@ fn commit_exploded_blocks(
 ///
 /// Returns whether the blast ran. Non-finite or non-positive input mutates
 /// nothing, and a volume beyond the kernel's bounded cache fails closed.
-fn explode_level(spec: &ExplosionSpec<'_>) -> bool {
+pub(crate) fn explode_level(spec: &ExplosionSpec<'_>) -> bool {
     let [ex, ey, ez] = spec.pos;
     let power = f64::from(spec.power);
     // Fail closed: non-finite or non-positive input mutates nothing — a
@@ -8018,7 +8018,7 @@ fn explosion_hurt_entities(
 /// Vanilla `EnderDragon.hurt(EnderDragonPart, ...)`: infer whether an attack
 /// landed on the dragon's head (front arc along facing yaw, or direct
 /// unattributed damage) versus its body/wing/tail hitbox.
-fn dragon_combat_part_for_attacker(mob: &Mob, cause_eid: Option<i32>) -> DragonCombatPart {
+pub(crate) fn dragon_combat_part_for_attacker(mob: &Mob, cause_eid: Option<i32>) -> DragonCombatPart {
     let Some(attacker_eid) = cause_eid else {
         return DragonCombatPart::Head;
     };
@@ -8068,7 +8068,7 @@ fn damage_cause_is_player(source: &DamageSource<'_>) -> bool {
 /// `Entity.getBoundingBox()` for a live mob: the centered `width`/`height` box
 /// the entity registry records, standing on the mob's position. Exposure rays
 /// start from this box, not from the player column.
-fn mob_explosion_aabb(spec: &EntitySpec, x: f64, y: f64, z: f64) -> Aabb {
+pub(crate) fn mob_explosion_aabb(spec: &EntitySpec, x: f64, y: f64, z: f64) -> Aabb {
     let half_width = f64::from(spec.width) / 2.0;
     let height = f64::from(spec.height);
     Aabb::new(
@@ -8082,7 +8082,7 @@ fn mob_explosion_aabb(spec: &EntitySpec, x: f64, y: f64, z: f64) -> Aabb {
 /// `entity.push(...)` — a velocity *addition* in blocks per tick — and hands the
 /// same vector to the player's `ClientboundExplodePacket`, which the client adds
 /// to delta movement. It is never a fixed-point velocity replacement.
-fn explosion_knockback_impulse(
+pub(crate) fn explosion_knockback_impulse(
     delta: [f64; 3],
     normalized_distance: f64,
     exposure: f32,
@@ -8185,7 +8185,7 @@ fn explosion_place_fire(dim: DimId, removed: &[[i32; 3]]) {
 /// `PrimedTnt`: power 4 in vanilla, `Interaction.TNT`, no fire. The power is a
 /// parameter because the mega-scale kernel tests and modded TNT drive the same
 /// path above vanilla's radius.
-fn explode_tnt(dim: DimId, pos: [f64; 3], power: f64) {
+pub(crate) fn explode_tnt(dim: DimId, pos: [f64; 3], power: f64) {
     explode_level(&ExplosionSpec::new(
         dim,
         pos,
@@ -8198,7 +8198,7 @@ fn explode_tnt(dim: DimId, pos: [f64; 3], power: f64) {
 /// `MinecartTNT` fuse detonation: TNT blast at `power` (4.0 in vanilla) that
 /// spares `#minecraft:rails` and the block directly beneath any rail
 /// (`MinecartTNT.shouldBlockExplode`).
-fn explode_tnt_minecart(dim: DimId, pos: [f64; 3], power: f64) {
+pub(crate) fn explode_tnt_minecart(dim: DimId, pos: [f64; 3], power: f64) {
     explode_level(
         &ExplosionSpec::new(
             dim,
@@ -8215,7 +8215,7 @@ fn explode_tnt_minecart(dim: DimId, pos: [f64; 3], power: f64) {
 /// entity's `/data` NBT carries — `Creeper.readAdditionalSaveData` reads the
 /// same key. `Creeper.thunderHit` writes it through [`creeper_set_powered`]
 /// on a lightning strike; `/data` can also set it directly.
-fn creeper_powered(eid: i32) -> bool {
+pub(crate) fn creeper_powered(eid: i32) -> bool {
     matches!(
         data_entity_extras()
             .get_entity(eid)
@@ -8227,7 +8227,7 @@ fn creeper_powered(eid: i32) -> bool {
 /// `Creeper.thunderHit`'s `setPowered(true)`: write the same `powered` byte
 /// `Creeper.readAdditionalSaveData`/`b(ub)` reads into the entity's `/data`
 /// extras, so `creeper_powered` (explosion power, spawn meta) sees it.
-fn creeper_set_powered(eid: i32) {
+pub(crate) fn creeper_set_powered(eid: i32) {
     let mut extras = data_entity_extras();
     if let ExecTag::Compound(fields) =
         extras.entry_entity_or_insert_with(eid, || ExecTag::Compound(Default::default()))
@@ -8239,7 +8239,7 @@ fn creeper_set_powered(eid: i32) {
 /// `Creeper.explodeCreeper`'s radius arithmetic in the pinned jar:
 /// `explosionRadius * (isPowered() ? 2.0F : 1.0F)` with the default radius 3 —
 /// a charged creeper detonates at power 6, an ordinary one at power 3.
-fn creeper_explosion_power(powered: bool) -> f32 {
+pub(crate) fn creeper_explosion_power(powered: bool) -> f32 {
     if powered {
         6.0
     } else {
@@ -8249,7 +8249,7 @@ fn creeper_explosion_power(powered: bool) -> f32 {
 
 /// A creeper's own detonation: `Level.explode(this, x, y, z, power, false, MOB)`
 /// with the creeper as the damage source's cause.
-fn explode_creeper(dim: DimId, pos: [f64; 3], eid: i32) {
+pub(crate) fn explode_creeper(dim: DimId, pos: [f64; 3], eid: i32) {
     explode_level(&ExplosionSpec::new(
         dim,
         pos,
@@ -8266,7 +8266,7 @@ fn explode_at_dim(dim: DimId, ex: f64, ey: f64, ez: f64, power: f64) {
     explode_tnt(dim, [ex, ey, ez], power);
 }
 
-fn primed_tick() {
+pub(crate) fn primed_tick() {
     // Continuations first: one bounded slice from the oldest queued
     // mega-blast drains each tick, so a modded mega-TNT spreads across ticks
     // instead of stalling one.
@@ -8312,7 +8312,7 @@ fn primed_tick() {
 /// living entity). The death roll's `entity_properties` equipment predicate
 /// depends on that distinction, so it is recorded with the hit rather than
 /// guessed later from the attacker id.
-fn live_mob_hit_allowed(mob: &Mob, source: i32, hit: BossHit, direct: MobLootDirect) -> bool {
+pub(crate) fn live_mob_hit_allowed(mob: &Mob, source: i32, hit: BossHit, direct: MobLootDirect) -> bool {
     let accepted = if etype_is(mob.etype, "breeze")
         && matches!(hit, BossHit::Arrow | BossHit::Trident | BossHit::WindCharge)
     {
@@ -8367,7 +8367,7 @@ fn live_mob_hit_allowed(mob: &Mob, source: i32, hit: BossHit, direct: MobLootDir
 // used by wolves alone, so those stacks live here rather than growing a table
 // owned elsewhere.
 
-const MAX_WOLF_BODY_ARMOR_ENTRIES: usize = 8192;
+pub(crate) const MAX_WOLF_BODY_ARMOR_ENTRIES: usize = 8192;
 
 
 
@@ -8375,7 +8375,7 @@ const MAX_WOLF_BODY_ARMOR_ENTRIES: usize = 8192;
 /// is ordinal `6` and the packet's slot byte is the raw ordinal, so this is the
 /// one row no `EntityEquipment` helper writes. An empty stack is how trackers
 /// learn the armor came off.
-fn wolf_body_armor_packet(eid: i32, stack: &Stack) -> Vec<u8> {
+pub(crate) fn wolf_body_armor_packet(eid: i32, stack: &Stack) -> Vec<u8> {
     let mut p = Vec::new();
     write_varint(&mut p, i64::from(eid));
     // Last (only) entry, so no 0x80 continuation bit.
@@ -8438,7 +8438,7 @@ fn wolf_armor_after_hit(stack: &Stack, amount: f32) -> Stack {
 /// reaches the wolf's health — `0.0` when the body armor absorbed it — and
 /// bills the armor stack. `amount` is the differential the hurt window already
 /// accepted, exactly what vanilla hands `actuallyHurt`.
-fn live_wolf_armor_absorb(mob: &Mob, damage_type: &str, amount: f32) -> f32 {
+pub(crate) fn live_wolf_armor_absorb(mob: &Mob, damage_type: &str, amount: f32) -> f32 {
     if mob.etype != WOLF_ENTITY_TYPE || amount <= 0.0 {
         return amount;
     }
@@ -8514,7 +8514,7 @@ impl<'a> DamageSource<'a> {
     }
 }
 
-fn damage_source_flags(source: &DamageSource<'_>) -> DamageTypeFlags {
+pub(crate) fn damage_source_flags(source: &DamageSource<'_>) -> DamageTypeFlags {
     damage_type_flags(source.damage_type)
 }
 
@@ -8609,7 +8609,7 @@ fn explosion_knockback_resist_of(c: &Client) -> f64 {
 /// Protocol 767 Damage Event (`0x1a`) body for one victim. The type id comes
 /// from the shared `minecraft:damage_type` wire table; absent cause/direct
 /// entities encode as `0`, and entity sources carry no source position.
-fn damage_event_packet(victim_eid: i32, source: &DamageSource<'_>) -> Option<Vec<u8>> {
+pub(crate) fn damage_event_packet(victim_eid: i32, source: &DamageSource<'_>) -> Option<Vec<u8>> {
     let type_id = damage_type_wire_id(source.damage_type)?;
     let mut packet = Vec::new();
     write_varint(&mut packet, i64::from(victim_eid));
@@ -8709,7 +8709,7 @@ fn sonic_boom_velocity(
     ))
 }
 
-fn live_mob_damage_player_typed(
+pub(crate) fn live_mob_damage_player_typed(
     player: &Arc<Client>,
     origin: [f64; 3],
     damage: f32,
@@ -8800,7 +8800,7 @@ fn live_mob_damage_player_typed(
     true
 }
 
-fn live_mob_melee(mob: &Mob, player: &Arc<Client>, pos: [f64; 3], amount: f32, up: f64) {
+pub(crate) fn live_mob_melee(mob: &Mob, player: &Arc<Client>, pos: [f64; 3], amount: f32, up: f64) {
     let scaled_damage = if etype_is(mob.etype, "warden") {
         let diff = DIFFICULTY.load(Ordering::Relaxed);
         if diff == 0 {
@@ -8909,7 +8909,7 @@ fn live_mob_melee(mob: &Mob, player: &Arc<Client>, pos: [f64; 3], amount: f32, u
     }
 }
 
-fn live_mob_explosion(dim: DimId, pos: [f64; 3], power: f32, _players: &[LiveMobPlayer<'_>]) {
+pub(crate) fn live_mob_explosion(dim: DimId, pos: [f64; 3], power: f32, _players: &[LiveMobPlayer<'_>]) {
     explode_level(&ExplosionSpec::new(
         dim,
         pos,
@@ -8923,7 +8923,7 @@ fn live_mob_explosion(dim: DimId, pos: [f64; 3], power: f32, _players: &[LiveMob
 /// fire, Interaction.MOB)`. `cause` is the shooter (or the source entity vanilla
 /// passes), `direct` the projectile, so the damage packet and the mob kill
 /// credit name the same entities vanilla does.
-fn explode_mob_projectile(
+pub(crate) fn explode_mob_projectile(
     dim: DimId,
     pos: [f64; 3],
     power: f32,
@@ -8943,7 +8943,7 @@ fn explode_mob_projectile(
     );
 }
 
-fn live_witch_effect_id(potion: WitchPotion) -> i32 {
+pub(crate) fn live_witch_effect_id(potion: WitchPotion) -> i32 {
     match potion {
         WitchPotion::WaterBreathing => 12,
         WitchPotion::FireResistance => 11,
@@ -8956,7 +8956,7 @@ fn live_witch_effect_id(potion: WitchPotion) -> i32 {
     }
 }
 
-fn live_mob_player_effect(client: &Client, id: i32, ticks: u16) {
+pub(crate) fn live_mob_player_effect(client: &Client, id: i32, ticks: u16) {
     if !matches!(client.gm.get(), 0 | 2) || *client.hp_guard() <= 0.0 {
         return;
     }
@@ -8982,7 +8982,7 @@ fn live_mob_player_effect(client: &Client, id: i32, ticks: u16) {
     broadcast_seen_ex(client.eid, client.eid, |_| (0x76, packet.clone()));
 }
 
-fn live_mob_death(mob: &Arc<Mob>, state: Option<LiveMobState>, pos: [f64; 3]) {
+pub(crate) fn live_mob_death(mob: &Arc<Mob>, state: Option<LiveMobState>, pos: [f64; 3]) {
     let state = state.unwrap_or_else(|| LiveMobState::new(mob.etype));
     sitting_cats().remove(&mob.eid);
     // `Raider.die` → `Raid.removeFromRaid(_, false)`: the raid step counts a
@@ -9008,7 +9008,7 @@ fn live_mob_death(mob: &Arc<Mob>, state: Option<LiveMobState>, pos: [f64; 3]) {
     }
 }
 
-fn default_mob_hp(id: &str) -> f32 {
+pub(crate) fn default_mob_hp(id: &str) -> f32 {
     let short = id.strip_prefix("minecraft:").unwrap_or(id);
     if matches!(short, "magma_cube" | "slime") {
         return 16.0;
@@ -9031,16 +9031,16 @@ fn default_mob_hp(id: &str) -> f32 {
     20.0
 }
 
-fn name_to_effect(n: &str) -> Option<i32> {
+pub(crate) fn name_to_effect(n: &str) -> Option<i32> {
     effects::effect_internal_id_by_name(n)
 }
 // The live Hunger effect is consumed by FoodData. The legacy effect tick's
 // direct food decrement is keyed to 16, which remains the protocol registry ID.
-const HUNGER_EFFECT: i32 = -16;
-fn effect_wire_id(id: i32) -> i64 {
+pub(crate) const HUNGER_EFFECT: i32 = -16;
+pub(crate) fn effect_wire_id(id: i32) -> i64 {
     i64::from(if id == HUNGER_EFFECT { 16 } else { id })
 }
-fn entity_effect_pkt(eid: i32, id: i32, amp: i32, ticks: i32) -> Vec<u8> {
+pub(crate) fn entity_effect_pkt(eid: i32, id: i32, amp: i32, ticks: i32) -> Vec<u8> {
     let mut p = Vec::new();
     write_varint(&mut p, eid as i64);
     write_varint(&mut p, effect_wire_id(id));
@@ -9049,20 +9049,20 @@ fn entity_effect_pkt(eid: i32, id: i32, amp: i32, ticks: i32) -> Vec<u8> {
     p.push(0x06); // particles+icon
     p
 }
-fn remove_effect_pkt(eid: i32, id: i32) -> Vec<u8> {
+pub(crate) fn remove_effect_pkt(eid: i32, id: i32) -> Vec<u8> {
     let mut p = Vec::new();
     write_varint(&mut p, eid as i64);
     write_varint(&mut p, effect_wire_id(id));
     p
 }
 
-fn hurt_anim(eid: i32) -> Vec<u8> {
+pub(crate) fn hurt_anim(eid: i32) -> Vec<u8> {
     let mut p = Vec::new();
     write_varint(&mut p, eid as i64);
     p.extend_from_slice(&0f32.to_be_bytes());
     p
 }
-fn health_pkt(hp: f32, food: i32, sat: f32) -> Vec<u8> {
+pub(crate) fn health_pkt(hp: f32, food: i32, sat: f32) -> Vec<u8> {
     let mut p = Vec::new();
     p.extend_from_slice(&hp.to_be_bytes());
     write_varint(&mut p, food as i64);
@@ -9071,10 +9071,10 @@ fn health_pkt(hp: f32, food: i32, sat: f32) -> Vec<u8> {
 }
 
 // Runtime state attached to the connection, alongside the legacy health and XP fields.
-struct PlayerMechanismSession {
-    xp_bar: (i32, f32),
-    food_timer: i32,
-    menus: Arc<LiveMenuConnection>,
+pub(crate) struct PlayerMechanismSession {
+    pub(crate) xp_bar: (i32, f32),
+    pub(crate) food_timer: i32,
+    pub(crate) menus: Arc<LiveMenuConnection>,
 }
 
 
@@ -9082,7 +9082,7 @@ struct PlayerMechanismSession {
 /// spectator, the feet block in `#minecraft:climbable`, or the trapdoor arm —
 /// an open trapdoor at the feet with `Blocks.LADDER` (`dga.cO`) directly
 /// below whose `facing` equals the trapdoor's.
-fn player_on_climbable_dim(c: &Client, x: f64, y: f64, z: f64) -> bool {
+pub(crate) fn player_on_climbable_dim(c: &Client, x: f64, y: f64, z: f64) -> bool {
     if c.gm.get() == 3 {
         return false;
     }
@@ -9118,7 +9118,7 @@ fn player_on_climbable_dim(c: &Client, x: f64, y: f64, z: f64) -> bool {
 /// equivalent — at pitch `1 + (rand − rand) · 0.4`, PLAYERS source like every
 /// `Entity.playSound`. Spectators force the touch flag false like vanilla's
 /// vehicle gate; a dead player keeps tracking state but stays silent.
-fn player_water_splash_tick(c: &Client) {
+pub(crate) fn player_water_splash_tick(c: &Client) {
     let (x, y, z, ..) = *c.pos_guard();
     let dim = *c.dim_guard();
     let wet = c.gm.get() != 3
@@ -9177,7 +9177,7 @@ fn player_water_splash_tick(c: &Client) {
 /// sprinting — crouching and walking literally multiply by `0.0` — and
 /// climbing, fall-flying and ordinary flight charge nothing at all. Stats
 /// (`awardStat`) have no counterpart here; only the exhaustion arm matters.
-fn player_movement_exhaustion(c: &Client, (x, y, z): (f64, f64, f64)) -> f32 {
+pub(crate) fn player_movement_exhaustion(c: &Client, (x, y, z): (f64, f64, f64)) -> f32 {
     // Once per client per tick, before the health lock is taken downstream:
     // keep the equipment attribute view attr_of reports current.
     refresh_equip_attrs(c);
@@ -9235,7 +9235,7 @@ fn player_movement_exhaustion(c: &Client, (x, y, z): (f64, f64, f64)) -> f32 {
     movement + hunger * GAME_TICKS_PER_TICK as f32
 }
 
-fn tick_player_food(c: &Client, max_hp: f32, exhaustion: f32, t: u64) -> bool {
+pub(crate) fn tick_player_food(c: &Client, max_hp: f32, exhaustion: f32, t: u64) -> bool {
     let difficulty = match DIFFICULTY.load(Ordering::Relaxed) {
         0 => HungerDifficulty::Peaceful,
         1 => HungerDifficulty::Easy,
@@ -9331,7 +9331,7 @@ fn tick_player_food(c: &Client, max_hp: f32, exhaustion: f32, t: u64) -> bool {
     changed
 }
 
-fn reset_player_food(c: &Client) {
+pub(crate) fn reset_player_food(c: &Client) {
     let effects = std::mem::take(&mut *c.effs.lock_unpoison());
     for effect in effects {
         let packet = remove_effect_pkt(c.eid, effect.id);
@@ -9365,7 +9365,7 @@ fn reset_player_food(c: &Client) {
     c.hunger_guard().walk_acc = 0.0;
 }
 
-fn add_player_xp_points(xp: &mut PlayerXpState, points: i32) -> Result<(), ExperienceSetError> {
+pub(crate) fn add_player_xp_points(xp: &mut PlayerXpState, points: i32) -> Result<(), ExperienceSetError> {
     // The adapter uses the Java i32 threshold when adding points. A level set by
     // a command can exceed the range in which both it and the next level fit.
     if xp_needed_for_next_level(xp.level) > i64::from(i32::MAX) - 9 {
@@ -9397,7 +9397,7 @@ fn xp_level_progress_from_total(total: i64) -> (i32, f32) {
     (level, (into_level as f32 / needed as f32).clamp(0.0, 1.0))
 }
 
-fn take_dropped_experience(c: &Client) -> i64 {
+pub(crate) fn take_dropped_experience(c: &Client) -> i64 {
     let mut total = c.xp_guard();
     let previous_total = std::mem::take(&mut *total);
     let mut sessions = player_mechanism_sessions();
@@ -9409,7 +9409,7 @@ fn take_dropped_experience(c: &Client) -> i64 {
     dropped_experience_points(level, progress)
 }
 
-fn send_player_xp(
+pub(crate) fn send_player_xp(
     c: &Client,
     update: impl FnOnce(&mut PlayerXpState) -> Result<(), ExperienceSetError>,
 ) -> Result<(), ExperienceSetError> {
@@ -9437,7 +9437,7 @@ fn send_player_xp(
     Ok(())
 }
 
-fn health_pkt_c(hp: f32, c: &Client) -> Vec<u8> {
+pub(crate) fn health_pkt_c(hp: f32, c: &Client) -> Vec<u8> {
     let hunger = *c.hunger_guard();
     health_pkt(hp, hunger.food, hunger.sat)
 }
@@ -9450,11 +9450,11 @@ fn health_pkt_c(hp: f32, c: &Client) -> Vec<u8> {
 // loaded mob-effect registry rather than a numeric literal.
 //
 // One row: `(chance %, internal effect id, amplifier, server ticks)`.
-type FoodEffectRow = (u64, i32, i32, i32);
+pub(crate) type FoodEffectRow = (u64, i32, i32, i32);
 
 /// The artifact's `minecraft:food` effects for one item id, converted once and kept: the
 /// artifact is immutable for the process, while the chance is rolled per eat.
-fn food_effects(item: i64) -> &'static [FoodEffectRow] {
+pub(crate) fn food_effects(item: i64) -> &'static [FoodEffectRow] {
     /// Distinct item ids whose converted rows are kept. Every entry is a leaked
     /// `'static` slice, so the map holds the whole artifact's effect rows once
     /// and clearing at the ceiling only re-leaks a row the next eat asks for.
@@ -9541,7 +9541,7 @@ fn note_untraveled_food_effect_flags(effect_id: &str) {
 /// first (`hurtCurrentlyUsedShield` runs ahead of this gate in vanilla), so a
 /// blocked hit reaches here with a zeroed amount and is rejected while
 /// `invulnerableTime > 10`.
-fn damage_after_invulnerability(c: &Client, amount: f32) -> Option<(f32, bool)> {
+pub(crate) fn damage_after_invulnerability(c: &Client, amount: f32) -> Option<(f32, bool)> {
     let mut hurt = c.hurt_guard();
     if hurt.invulnerable > 10 {
         if amount <= hurt.last_hurt {
@@ -9556,7 +9556,7 @@ fn damage_after_invulnerability(c: &Client, amount: f32) -> Option<(f32, bool)> 
     Some((amount, true))
 }
 
-fn hurt_absorb_on(absorb: &mut f32, dmg: f32) -> f32 {
+pub(crate) fn hurt_absorb_on(absorb: &mut f32, dmg: f32) -> f32 {
     if *absorb <= 0.0 {
         return dmg;
     }
@@ -10068,13 +10068,13 @@ pub(crate) fn live_env_damage(c: &Client, raw: f32, damage_type: &str) -> Option
 /// Vanilla registry row as the `megu_core::attributes` table carries it.
 #[cfg(all(test, megu_vanilla_data))]
 #[derive(Clone, Copy)]
-struct VanillaAttrSpec {
-    default: f64,
-    min: f64,
-    max: f64,
+pub(crate) struct VanillaAttrSpec {
+    pub(crate) default: f64,
+    pub(crate) min: f64,
+    pub(crate) max: f64,
 }
 #[cfg(all(test, megu_vanilla_data))]
-fn vanilla_attr_spec(name: &str) -> Option<VanillaAttrSpec> {
+pub(crate) fn vanilla_attr_spec(name: &str) -> Option<VanillaAttrSpec> {
     megu_core::attributes::attribute_spec_by_id(name).map(|spec| VanillaAttrSpec {
         default: spec.default_value,
         min: spec.min_value,
@@ -10096,7 +10096,7 @@ const MAX_INTERNED_ATTRIBUTE_NAMES: usize = 4096;
 /// One registered extension attribute: the default and the clamp range its pack declared,
 /// in the units the attribute is stored in.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct ModAttributeSpec {
+pub(crate) struct ModAttributeSpec {
     /// Canonical name, interned so `attr_key_name` can answer it as `&'static str`.
     name: &'static str,
     /// Value an instance reads before anything sets it.
@@ -10110,9 +10110,9 @@ struct ModAttributeSpec {
 /// Extension attributes, in registration (and therefore id) order: slot `n` is attribute
 /// id `ATTR_DYNAMIC_BASE + n`.
 #[derive(Default)]
-struct DynamicAttributeRegistry {
-    specs: Vec<ModAttributeSpec>,
-    by_key: HashMap<Box<str>, usize>,
+pub(crate) struct DynamicAttributeRegistry {
+    pub(crate) specs: Vec<ModAttributeSpec>,
+    pub(crate) by_key: HashMap<Box<str>, usize>,
 }
 
 /// Interned extension-attribute names, one per registered row.
@@ -10122,7 +10122,7 @@ static DYNAMIC_ATTRIBUTE_NAMES: ExtensionNameCache = OnceLock::new();
 /// an unmodded process resolves every vanilla attribute without touching the lock.
 static DYNAMIC_ATTRIBUTE_GATE: ExtGate = ExtGate::new();
 
-fn dynamic_attributes() -> &'static Mutex<DynamicAttributeRegistry> {
+pub(crate) fn dynamic_attributes() -> &'static Mutex<DynamicAttributeRegistry> {
     &server_stores_root().dynamic_attributes
 }
 
@@ -10243,7 +10243,7 @@ fn mod_attribute_spec_by_id(id: i64) -> Option<ModAttributeSpec> {
 /// An extension row carries its own range. A vanilla attribute name is never
 /// registered, so the dynamic lookup only ever answers extension names, and the
 /// unarmed fast path is one relaxed load.
-fn mod_attribute_clamp(name: &str, value: f64) -> f64 {
+pub(crate) fn mod_attribute_clamp(name: &str, value: f64) -> f64 {
     if let Some(spec) = megu_core::attributes::attribute_spec_by_id(name) {
         return spec.sanitize_value(value);
     }
@@ -10256,7 +10256,7 @@ fn mod_attribute_clamp(name: &str, value: f64) -> f64 {
     }
 }
 
-fn attr_key_id(name: &str) -> Option<i64> {
+pub(crate) fn attr_key_id(name: &str) -> Option<i64> {
     megu_core::attributes::attribute_spec_by_id(name)
         .map(|spec| i64::from(spec.protocol_id))
         // An extension attribute keeps its own id above the dense table; one relaxed
@@ -10379,7 +10379,7 @@ fn attr_instance_default(key: &str, name: &str) -> f64 {
     attr_default(name)
 }
 /// `attr_key_id`'s inverse for NBT export (`type` names are namespaced).
-fn attr_key_name(id: i64) -> Option<&'static str> {
+pub(crate) fn attr_key_name(id: i64) -> Option<&'static str> {
     u32::try_from(id)
         .ok()
         .and_then(megu_core::attributes::attribute_spec_by_protocol_id)
@@ -10389,14 +10389,14 @@ fn attr_key_name(id: i64) -> Option<&'static str> {
 /// `AttributeInstance.getBaseValue` for `key`/`name`: the stored base, else the
 /// instance default (`attr_instance_default`). Equipment modifiers are never
 /// part of it.
-fn attr_base_value(key: &str, name: &str) -> f64 {
+pub(crate) fn attr_base_value(key: &str, name: &str) -> f64 {
     attrs()
         .get(key)
         .and_then(|m| m.get(name))
         .copied()
         .unwrap_or_else(|| attr_instance_default(key, name))
 }
-fn attr_of(key: &str, name: &str) -> f64 {
+pub(crate) fn attr_of(key: &str, name: &str) -> f64 {
     let base = attr_base_value(key, name);
     // Vanilla attribute instances resolve equipment modifiers on top of the
     // base. The equipment side is cached (computed without taking locks here:
@@ -10429,7 +10429,7 @@ pub(crate) fn set_effect_max_health_bonus(pname: &str, bonus: f32) -> f32 {
     previous
 }
 
-fn max_hp_of(pname: &str) -> f32 {
+pub(crate) fn max_hp_of(pname: &str) -> f32 {
     attr_of(&format!("p:{}", pname), "generic.max_health") as f32
         + effect_max_health_bonuses()
             .get(pname)
@@ -10445,7 +10445,7 @@ fn max_hp_of(pname: &str) -> f32 {
 /// `effects.minecraft:attributes` `add_value` fraction (`level / (level + 1)`)
 /// through `refresh_equip_attrs`. Recomputing it from an enchantment level is
 /// what kept a modifier from any other source out of sweep damage.
-fn player_sweeping_damage_ratio(c: &Client) -> f32 {
+pub(crate) fn player_sweeping_damage_ratio(c: &Client) -> f32 {
     attr_of(&format!("p:{}", c.name), "player.sweeping_damage_ratio") as f32
 }
 /// `ClientboundUpdateAttributesPacket` body for rows already resolved to dense
@@ -10471,7 +10471,7 @@ fn attrs_pkt_rows(eid: i32, rows: &[(i64, f64, Vec<EquipAttributeModifier>)]) ->
     p
 }
 
-fn attrs_pkt(eid: i32, m: &HashMap<String, f64>) -> Vec<u8> {
+pub(crate) fn attrs_pkt(eid: i32, m: &HashMap<String, f64>) -> Vec<u8> {
     // Only the dense table has protocol ids: protocol 767's attribute registry ends at
     // the vanilla 31, so an extension attribute stays server-side instead of being sent
     // as an id the client cannot decode — and the entry count below has to agree with
@@ -10491,7 +10491,7 @@ fn attrs_pkt(eid: i32, m: &HashMap<String, f64>) -> Vec<u8> {
 /// when the enchantment layer really changed. Keyed by eid rather than name: a
 /// fresh session starts with no published state, so a re-login always receives
 /// its rows even when the previous session's gear was identical.
-type SyncedEquipAttrs = HashMap<i32, Vec<(i32, Vec<EquipAttributeModifier>)>>;
+pub(crate) type SyncedEquipAttrs = HashMap<i32, Vec<(i32, Vec<EquipAttributeModifier>)>>;
 
 /// Publish the enchantment half of the equipment attribute layer to the client
 /// through the same `0x75` `ClientboundUpdateAttributesPacket` the join burst
@@ -10506,7 +10506,7 @@ type SyncedEquipAttrs = HashMap<i32, Vec<(i32, Vec<EquipAttributeModifier>)>>;
 ///
 /// The two caches are read one after the other, never nested: `attr_of` reads
 /// `attrs()` before `equip_attrs()`, and this keeps that order.
-fn sync_equip_attribute_rows(c: &Client) {
+pub(crate) fn sync_equip_attribute_rows(c: &Client) {
     let mut current: Vec<(i32, Vec<EquipAttributeModifier>)> = equip_attrs()
         .get(&c.name)
         .map(|l| l.enchantment.iter().map(|(id, m)| (*id, m.clone())).collect())
@@ -10546,7 +10546,7 @@ fn sync_equip_attribute_rows(c: &Client) {
     }
 }
 
-fn send_attrs(c: &Arc<Client>) {
+pub(crate) fn send_attrs(c: &Arc<Client>) {
     let mut m = attrs().get_player(&c.name).cloned().unwrap_or_default();
     for (k, v) in [("generic.attack_speed", BASE_ATTACK_SPEED), ("generic.movement_speed", 0.1), ("generic.max_health", 20.0), ("generic.armor", 0.0)] {
         m.entry(k.to_string()).or_insert(v);
@@ -10626,7 +10626,7 @@ mod xp_death_drop_tests {
 }
 
 #[cfg(test)]
-mod p1_combat_tests {
+pub(crate) mod p1_combat_tests {
     use super::*;
     use crate::effect_tests::client_pair;
 
@@ -11828,7 +11828,7 @@ fn sweeping_attack_gate(charge: f32, on_ground: bool, sprinting: bool, critical:
 fn sweeping_movement_ok(horizontal_delta: f64, movement_speed: f64) -> bool {
     horizontal_delta < movement_speed
 }
-fn sweeping_attack_gate_moved(
+pub(crate) fn sweeping_attack_gate_moved(
     charge: f32, on_ground: bool, sprinting: bool, critical: bool,
     horizontal_delta: f64, movement_speed: f64,
 ) -> bool {
@@ -13802,7 +13802,7 @@ mod mega_scale_t1t3_tests {
     }
 
     impl MegaWorld {
-        pub(super) fn take() -> Self {
+        pub(crate) fn take() -> Self {
             // One store per statement: every guard is released before the next
             // store is locked, so the fixture never nests global locks.
             let tile_drops = GR_DO_TILE_DROPS.swap(1, Ordering::Relaxed);
@@ -14112,15 +14112,15 @@ mod mega_scale_t1t3_tests {
 // dim-threaded blast/arrow/firework ticks. Pure side-table and merge tests
 // need no registry; world-touching ones snapshot the stores they use.
 #[cfg(all(test, megu_vanilla_data))]
-mod dim_entity_tests {
+pub(crate) mod dim_entity_tests {
     use super::effect_tests::client_pair;
     use super::*;
-    use super::combat_vanilla_oracle_support::*;
+    pub(crate) use super::combat_vanilla_oracle_support::*;
 
     /// Save/restore every shared store a dim-scoped entity test can touch.
     /// Restored on `Drop`, so a failed assertion still leaves the next test a
     /// clean world.
-    pub(super) struct DimWorld {
+    pub(crate) struct DimWorld {
         world: HashMap<DimChunkKey, HashMap<u32, u32>>,
         mobs: MobStore,
         live_mob_states: EntityIntMap<LiveMobState>,
@@ -14147,7 +14147,7 @@ mod dim_entity_tests {
     }
 
     impl DimWorld {
-        pub(super) fn take() -> Self {
+        pub(crate) fn take() -> Self {
             // One store per statement: every guard is released before the next
             // store is locked, so the fixture never nests global locks.
             let tile_drops = GR_DO_TILE_DROPS.swap(1, Ordering::Relaxed);

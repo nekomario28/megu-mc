@@ -9,7 +9,7 @@
 // the breakdown. With the flag unset both entry points cost one `OnceLock`
 // read; the marks only ever run on the single-threaded boot path, so the
 // profiler itself is plain state, no lock.
-
+use super::*;
 /// Whether the boot-stage breakdown is armed. Read once — the flag is an
 /// operator diagnostic set before exec, never toggled at runtime.
 fn startup_profile_enabled() -> bool {
@@ -19,7 +19,7 @@ fn startup_profile_enabled() -> bool {
 
 /// One line of the `MEGU_STARTUP_PROFILE` report for a stage that finished on
 /// a helper thread: its own wall time, not a position on the main timeline.
-fn startup_profile_parallel(stage: &str, elapsed: Duration) {
+pub(crate) fn startup_profile_parallel(stage: &str, elapsed: Duration) {
     if !startup_profile_enabled() {
         return;
     }
@@ -29,20 +29,20 @@ fn startup_profile_parallel(stage: &str, elapsed: Duration) {
     );
 }
 
-struct StartupProfiler {
+pub(crate) struct StartupProfiler {
     t0: Instant,
     last: Instant,
 }
 
 impl StartupProfiler {
-    fn new() -> StartupProfiler {
+    pub(crate) fn new() -> StartupProfiler {
         let now = Instant::now();
         StartupProfiler { t0: now, last: now }
     }
 
     /// Emit `[startup] <total> ms (+<delta>) <stage>` for the point the boot
     /// path just reached; a no-op unless `MEGU_STARTUP_PROFILE` is armed.
-    fn mark(&mut self, stage: &str) {
+    pub(crate) fn mark(&mut self, stage: &str) {
         if !startup_profile_enabled() {
             return;
         }

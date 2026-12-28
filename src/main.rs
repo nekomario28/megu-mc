@@ -6,7 +6,7 @@ use crate::block_registry::breg;
 use crate::json::{jparse, J};
 use crate::worldgen::DimId;
 use megu_core::{MutexExt, RwLockExt};
-use std::collections::{HashMap, HashSet};
+use std::{cmp::Reverse, collections::{HashMap, HashSet}};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Mutex, OnceLock, RwLock, RwLockReadGuard};
@@ -108,64 +108,64 @@ pub(crate) use megu_sim::xp_orbs;
 use megu_server_files::server_tui::*;
 #[path = "world/world_write_funnel.rs"]
 mod world_write_funnel;
-include!("world/paletted.rs");
-include!("net/server_config.rs");
-include!("net/server_ops.rs");
-include!("net/server_reliability.rs");
+#[path = "world/paletted.rs"] mod paletted; use paletted::*;
+#[path = "net/server_config.rs"] mod server_config; use server_config::*;
+#[path = "net/server_ops.rs"] mod server_ops; use server_ops::*;
+#[path = "net/server_reliability.rs"] mod server_reliability; use server_reliability::*;
 include!("commands/operator_ux.rs");
-include!("net/anticheat.rs");
-include!("world/lighting.rs");
-include!("entities/entity_collision.rs");
-include!("entities/entity_fluid.rs");
-include!("entities/entity_spatial.rs");
-include!("entities/entity_push.rs");
-include!("entities/entity_registry.rs");
+#[path = "net/anticheat.rs"] mod anticheat; use anticheat::*;
+#[path = "world/lighting.rs"] mod lighting; pub use lighting::*;
+#[path = "entities/entity_collision.rs"] mod entity_collision; use entity_collision::*;
+#[path = "entities/entity_fluid.rs"] mod entity_fluid; use entity_fluid::*;
+#[path = "entities/entity_spatial.rs"] mod entity_spatial; use entity_spatial::*;
+#[path = "entities/entity_push.rs"] mod entity_push; use entity_push::*;
+#[path = "entities/entity_registry.rs"] mod entity_registry; use entity_registry::*;
 include!("stores/world_runtime_store.rs");
-include!("stores/server_stores_root.rs");
-include!("stores/world_domain_stores.rs");
-include!("stores/command_world_store.rs");
-include!("stores/entity_side_store.rs");
-include!("stores/player_session_store.rs");
+#[path = "stores/server_stores_root.rs"] mod server_stores_root; use server_stores_root::*;
+#[path = "stores/world_domain_stores.rs"] mod world_domain_stores; use world_domain_stores::*;
+#[path = "stores/command_world_store.rs"] mod command_world_store; use command_world_store::*;
+#[path = "stores/entity_side_store.rs"] mod entity_side_store; use entity_side_store::*;
+#[path = "stores/player_session_store.rs"] mod player_session_store; use player_session_store::*;
 include!("entities/mob_ai.rs");
 include!("entities/natural_spawner.rs");
-include!("world/redstone_host.rs");
+#[path = "world/redstone_host.rs"] mod redstone_host; use redstone_host::*;
 include!("entities/villager_raid.rs");
 include!("gameplay/player_mechanisms.rs");
-include!("entities/mob_behaviors.rs");
+#[path = "entities/mob_behaviors.rs"] mod mob_behaviors; pub use mob_behaviors::*;
 include!("world/world_mechanisms.rs");
-include!("persistence/player_save_state.rs");
-include!("persistence/save_service.rs");
-include!("persistence/chunk_residency.rs");
+#[path = "persistence/player_save_state.rs"] mod player_save_state; use player_save_state::*;
+#[path = "persistence/save_service.rs"] mod save_service; use save_service::*;
+#[path = "persistence/chunk_residency.rs"] mod chunk_residency; use chunk_residency::*;
 include!("commands/commands_core.rs");
-include!("commands/commands_execute.rs");
-include!("commands/teams_and_commands.rs");
+#[path = "commands/commands_execute.rs"] mod commands_execute; use commands_execute::*;
+#[path = "commands/teams_and_commands.rs"] mod teams_and_commands; use teams_and_commands::*;
 include!("gameplay/menus_and_items.rs");
-include!("gameplay/workstations_and_mounts.rs");
+#[path = "gameplay/workstations_and_mounts.rs"] mod workstations_and_mounts; use workstations_and_mounts::*;
 include!("world/map_data.rs");
 // Wave 6A-4 P1-2: the sharded `0x27` `map_chunk` metadata cache and the
 // validation inputs it is keyed by. Spliced rather than `mod`-declared so the
 // composition root gains no module node for it.
-include!("world/chunk_cache_shard.rs");
-include!("entities/combat_and_health.rs");
+#[path = "world/chunk_cache_shard.rs"] mod chunk_cache_shard; use chunk_cache_shard::*;
+#[path = "entities/combat_and_health.rs"] mod combat_and_health; use combat_and_health::*;
 include!("play_protocol.rs");
-include!("entities/entity_synched_data.rs");
-include!("entities/entity_sounds.rs");
-include!("net/lod_protocol.rs");
+#[path = "entities/entity_synched_data.rs"] mod entity_synched_data; use entity_synched_data::*;
+#[path = "entities/entity_sounds.rs"] mod entity_sounds; use entity_sounds::*;
+#[path = "net/lod_protocol.rs"] mod lod_protocol; use lod_protocol::*;
 // Opt-in `megu:voice_v1` (`VCR1`) proximity voice: spliced in like the other
 // composition-root files, so a `mod` does not add a node to the module-layer
 // graph for a feature that is off unless `MEGU_VOICE_PORT` arms it.
-include!("net/voice_bridge.rs");
+#[path = "net/voice_bridge.rs"] mod voice_bridge; use voice_bridge::*;
 include!("persistence/anvil_io.rs");
-include!("gameplay/recipes_and_stats.rs");
-include!("net/startup_bench.rs");
-#[cfg(feature = "create-offload")]
-include!("live_mod_bridge/mod_offload_bridge.rs");
-#[cfg(feature = "create-offload")]
-include!("live_mod_bridge/aeronautics_and_dim_bridge.rs");
+#[path = "gameplay/recipes_and_stats.rs"] mod recipes_and_stats; use recipes_and_stats::*;
+#[path = "net/startup_bench.rs"] mod startup_bench; use startup_bench::*;
+#[cfg(feature = "create-offload")] #[path = "live_mod_bridge/mod_offload_bridge.rs"] mod mod_offload_bridge;
+#[cfg(feature = "create-offload")] use mod_offload_bridge::*;
+#[cfg(feature = "create-offload")] #[path = "live_mod_bridge/aeronautics_and_dim_bridge.rs"] mod aeronautics_and_dim_bridge;
+#[cfg(feature = "create-offload")] use aeronautics_and_dim_bridge::*;
 include!("live_mod_bridge.rs");
 // Which mod runtime owns a boot (`MEGU_MOD_RUNTIME`): spliced into the
 // composition root, which is the only place the two runtime arms are chosen.
-include!("live_mod_bridge/mod_runtime_select.rs");
+#[path = "live_mod_bridge/mod_runtime_select.rs"] mod mod_runtime_select; use mod_runtime_select::*;
 // SERVER-DIRECTIONAL-SHADOW-GAMEPLAY: reuse the canonical pure solver from
 // `megu_server_files::directional_shadow` directly instead of double-compiling
 // it via `include!()`.
@@ -12370,7 +12370,7 @@ fn commit_live_mob_dimension(
 /// breed at all. Both arguments and the answer are registry names, so the
 /// caller resolves the newborn's id through `entity_spec_by_name` rather than
 /// carrying an entity-type number.
-fn breed_offspring_kind(mother: &'static str, mate: &'static str) -> Option<&'static str> {
+pub(crate) fn breed_offspring_kind(mother: &'static str, mate: &'static str) -> Option<&'static str> {
     let short = |name: &'static str| name.strip_prefix("minecraft:").unwrap_or(name);
     if !mobs_can_breed(Some(short(mother)), Some(short(mate))) {
         return None;
@@ -12454,7 +12454,7 @@ fn horse_offspring_variant(
 /// One `Horse.getBreedOffspring` roll, drawn in the jar's order: the coat
 /// `nextInt(9)`, its `nextInt(7)` only on the 1/9 tail, then the markings
 /// `nextInt(5)` and its `nextInt(5)` only on the 1/5 tail.
-fn roll_horse_offspring(self_variant: i32, mate_variant: i32) -> i32 {
+pub(crate) fn roll_horse_offspring(self_variant: i32, mate_variant: i32) -> i32 {
     let coat_pick = world_rng::next_below(9);
     let coat_random = if coat_pick < 8 {
         0
@@ -12487,7 +12487,7 @@ fn llama_offspring_strength(strength_a: i32, strength_b: i32, pick: u32, bonus: 
 
 /// One `Llama.getBreedOffspring` roll: the strength `nextInt`, the 3%
 /// `nextFloat()` bonus, then the `nextBoolean()` parent pick for the variant.
-fn roll_llama_offspring(strength_a: i32, strength_b: i32) -> (i32, bool) {
+pub(crate) fn roll_llama_offspring(strength_a: i32, strength_b: i32) -> (i32, bool) {
     let bound = strength_a.max(strength_b).max(1) as u32;
     let pick = world_rng::next_below(bound);
     let bonus = world_rng::next_f64() < 0.03;
@@ -13647,7 +13647,7 @@ fn materialize_pending_generation() {
         }
         materialize_generated_end_crystals()
     });
-    if !SAVE_GUARD.with(|g| g.get()) {
+    if !in_save_guard() {
         for mob in spawned {
             broadcast_live_mob_spawn_to_dim(&mob);
         }
@@ -15588,7 +15588,7 @@ fn mob_cell_solid_dim(dim: DimId, x: f64, y: f64, z: f64) -> bool {
     }
 }
 
-fn mob_fluid_travel_tick_dim(
+pub(crate) fn mob_fluid_travel_tick_dim(
     dim: DimId,
     m: &Arc<Mob>,
     mp: &mut (f64, f64, f64, f32, f32),
@@ -22962,7 +22962,7 @@ fn is_powered_rail_name(name: &str) -> bool {
     let path = block_path(name);
     path == "powered_rail" || path.ends_with("_powered_rail")
 }
-fn is_detector_rail_name(name: &str) -> bool {
+pub(crate) fn is_detector_rail_name(name: &str) -> bool {
     let path = block_path(name);
     path == "detector_rail" || path.ends_with("_detector_rail")
 }
@@ -32537,7 +32537,7 @@ fn dwal_note_block_set(dim: DimId, x: i32, y: i32, z: i32, state: u32) {
 /// Flush pending WAL frames, save the Anvil world into `dir`, and compact the
 /// WAL when no newer mutations landed during the save.
 fn dwal_save_checkpointed(dir: &std::path::Path) -> Result<(), String> {
-    if SAVE_GUARD.with(|g| g.get()) {
+    if in_save_guard() {
         return Err("world save called inside an ownership transition".into());
     }
     let _writer = SAVE_WRITER.lock_unpoison();

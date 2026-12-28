@@ -6,14 +6,14 @@
 //   net.minecraft.world.entity.EntitySelector -> bsw
 //   net.minecraft.world.level.GameRules       -> dcs (RULE_MAX_ENTITY_CRAMMING -> dcs.u, default 24)
 //   net.minecraft.util.Mth                    -> ayo (absMax -> ayo.a(DD)D)
-
+use super::*;
 // `Entity.push` impulse constants are owned by `megu_core::crowd_physics`
 // (the same values, one definition): the dense-push solver there and this
 // per-entity pass cannot drift apart.
 use megu_core::crowd_physics::{ENTITY_PUSH_MIN_ABS_MAX, ENTITY_PUSH_STRENGTH};
 /// `GameRules.RULE_MAX_ENTITY_CRAMMING` (`dcs.u`) default — the pile size
 /// that starts dealing cramming damage.
-const ENTITY_CRAMMING_DEFAULT: i32 = 24;
+pub(crate) const ENTITY_CRAMMING_DEFAULT: i32 = 24;
 /// `LivingEntity.pushEntities`'s cramming hit strength: `hurt(cramming(), 6.0F)`.
 const ENTITY_CRAMMING_DAMAGE: f32 = 6.0;
 // Compile-time drift guard: the two cramming pins must stay identical to the
@@ -158,7 +158,7 @@ fn entity_selector_pushable_by(
 }
 
 /// Shared owner for 1.21.1 `LivingEntity.pushEntities()` (`btn.r()V`, offsets 43–216).
-fn push_entities_step_indexed(
+pub(crate) fn push_entities_step_indexed(
     pusher: &SpatialEntity,
     entities: &[SpatialEntity],
     candidate_slots: &[u32],
@@ -247,7 +247,7 @@ fn push_entities_step_with(
 }
 
 #[inline]
-fn clamp_entity_velocity_i16(v: f64) -> i16 {
+pub(crate) fn clamp_entity_velocity_i16(v: f64) -> i16 {
     (v.clamp(-3.9, 3.9) * 8000.0) as i16
 }
 
@@ -255,7 +255,7 @@ fn clamp_entity_velocity_i16(v: f64) -> i16 {
 /// an accepted hit restarts the window. A rejected hit leaves the window alone, exactly like
 /// `btn.a(Lbrk;F)` returning `false` before touching `invulnerableTime`.
 #[inline]
-fn hurt_window_accepts(last_hurt_tick: &mut Option<u64>, now: u64) -> bool {
+pub(crate) fn hurt_window_accepts(last_hurt_tick: &mut Option<u64>, now: u64) -> bool {
     if let Some(prev) = *last_hurt_tick {
         if now.saturating_sub(prev) < ENTITY_HURT_INVULNERABLE_TICKS {
             return false;
@@ -265,7 +265,7 @@ fn hurt_window_accepts(last_hurt_tick: &mut Option<u64>, now: u64) -> bool {
     true
 }
 
-fn apply_entity_push_step(
+pub(crate) fn apply_entity_push_step(
     mobs_snap: &[Arc<Mob>],
     cls_snap: &[Arc<Client>],
     region: &Region,

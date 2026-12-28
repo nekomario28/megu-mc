@@ -21,8 +21,8 @@
 //   * `mod_offload_save_bytes` / `mod_offload_load_bytes` — Save v2 persistence
 //     for placed Create blocks and live contraptions, encoded in create-adapter's
 //     deterministic binary wire style (BE scalars + VarInt counts + MC strings).
-
-use create_adapter::blockstates::{core_create_registry, CreateBlockRegistry, CreateBlockRole};
+use super::*;
+pub(crate) use create_adapter::blockstates::{core_create_registry, CreateBlockRegistry, CreateBlockRole};
 use create_adapter::contraption_adapter::{
     is_immovable_block_id, ActorCell, ActorWorldEdit, ContraptionActor, ContraptionActorKind,
     ContraptionKind, ContraptionSnapshot, ContraptionStorage, ContraptionWorldQuery, CropCell,
@@ -31,7 +31,7 @@ use create_adapter::contraption_adapter::{
 };
 #[cfg(test)]
 use create_adapter::contraption_adapter::{ActorTickReport, ContraptionError, SuperGlueVolume};
-use create_adapter::factory::{CreateFactory, DimBlockPos as ModBlockPos, KineticUpdateTag};
+pub(crate) use create_adapter::factory::{CreateFactory, DimBlockPos as ModBlockPos, KineticUpdateTag};
 use create_adapter::offload_bridge::{AssemblyStress, OffloadBridge, OffloadBudget};
 #[cfg(test)]
 use create_adapter::offload_bridge::OffloadError;
@@ -41,8 +41,8 @@ use create_adapter::neoforge_wire as create_wire;
 use mod_adapter_core::block_behavior::{
     kinetic_from_properties, BehaviorProvenance, BlockBehaviorProfile, BlockBehaviorProfileSet,
 };
-use mod_adapter_core::blockstates::{PropertyDef, UniversalBlockRole, DEFAULT_BASE_STATE_ID};
-use mod_adapter_core::neoforge_wire as mod_wire;
+pub(crate) use mod_adapter_core::blockstates::{PropertyDef, UniversalBlockRole, DEFAULT_BASE_STATE_ID};
+pub(crate) use mod_adapter_core::neoforge_wire as mod_wire;
 use mod_adapter_core::profile as mod_profile;
 use mod_adapter_core::profile::{ModOffloadProfile, UniversalModRuntime};
 // `mod-offload` is a dependency of this crate only under `mod-suite`
@@ -221,7 +221,7 @@ impl MobBlockFacts {
     }
 
     /// The extracted behaviour profile these facts produce for `block_id`.
-    fn profile(&self, block_id: &str) -> BlockBehaviorProfile {
+    pub(crate) fn profile(&self, block_id: &str) -> BlockBehaviorProfile {
         let mut profile = BlockBehaviorProfile::new(block_id);
         if let Some(kinetic) = kinetic_from_properties(&self.properties) {
             profile.kinetic = Some(kinetic);
@@ -254,7 +254,7 @@ impl MobGraphDomain {
     /// record. The router derives the kernel target from them
     /// ([`GraphCapability::kernels`]), so this is a projection of the bridge's
     /// vocabulary and never a second classification.
-    fn capability(self) -> GraphCapability {
+    pub(crate) fn capability(self) -> GraphCapability {
         match self {
             Self::Kinetic => GraphCapability {
                 kinetic_stress: true,
@@ -286,7 +286,7 @@ impl MobKernelRouting {
     /// Register one `CapabilityFeature` per (block, domain) and keep the
     /// report. The budget scales with the feature count, so a large mod pack
     /// routes every block it declares instead of tripping a fixed ceiling.
-    fn register(&mut self, groups: Vec<(String, Vec<CapabilityFeature>)>) {
+    pub(crate) fn register(&mut self, groups: Vec<(String, Vec<CapabilityFeature>)>) {
         let total: usize = groups.iter().map(|(_, features)| features.len()).sum();
         let budget = RoutingBudget {
             max_features_per_mod: total.max(1),
@@ -500,7 +500,7 @@ fn mob_offload_err(err: OffloadError) -> ContraptionError {
 }
 
 impl ModOffloadBridge {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             offload: OffloadBridge::new(),
             universal: None,
@@ -534,7 +534,7 @@ impl ModOffloadBridge {
     /// `universal`/`all` loads the built-in reference profiles; `ae2`, `mekanism`
     /// and `pipez` load single reference profiles. Absent/empty means a fully
     /// vanilla server with zero mod-offload surface.
-    fn from_env() -> Self {
+    pub(crate) fn from_env() -> Self {
         let mut bridge = Self::new();
         let Ok(spec) = std::env::var("MEGU_MOD_OFFLOAD") else {
             return bridge;
@@ -558,7 +558,7 @@ impl ModOffloadBridge {
         bridge
     }
 
-    fn create_registry(&self) -> Option<&CreateBlockRegistry> {
+    pub(crate) fn create_registry(&self) -> Option<&CreateBlockRegistry> {
         self.offload.factory().map(CreateFactory::registry)
     }
 
@@ -843,7 +843,7 @@ impl ModOffloadBridge {
     fn replay_portal_gates(&mut self) {}
 
     /// Anything worth ticking or syncing. The empty bridge is a zero-cost no-op.
-    fn has_work(&self) -> bool {
+    pub(crate) fn has_work(&self) -> bool {
         self.offload.factory().is_some()
             || self.universal.is_some()
             || self.offload.assembly_count() > 0
@@ -1102,7 +1102,7 @@ impl ModOffloadBridge {
     }
 
     /// All expanded runtime state IDs of loaded mod block `name`.
-    fn mod_state_ids_for_block(&self, name: &str) -> Vec<u32> {
+    pub(crate) fn mod_state_ids_for_block(&self, name: &str) -> Vec<u32> {
         let mut out = Vec::new();
         if let Some(jar) = mob_jar_first_block_registry() {
             out.extend(
@@ -1236,7 +1236,7 @@ impl ModOffloadBridge {
     /// coalesced kinetic UpdateTag deltas, the universal runtime step, actor
     /// world edits committed into the live world through the CAS path, and the
     /// exact carry grants into anti-cheat.
-    fn step_tick(&mut self, tick: u64) -> BridgeTickOutput {
+    pub(crate) fn step_tick(&mut self, tick: u64) -> BridgeTickOutput {
         self.step_tick_impl(tick, None, false)
     }
 
@@ -1417,7 +1417,7 @@ impl ModOffloadBridge {
     /// Deterministic Save v2 binary snapshot: placed Create blocks as canonical
     /// blockstate strings (registry-reorder safe) plus live contraptions in
     /// create-adapter's name-based snapshot form.
-    fn save_bytes(&self) -> Vec<u8> {
+    pub(crate) fn save_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(256);
         out.extend_from_slice(&MOD_OFFLOAD_SAVE_MAGIC);
         out.push(MOD_OFFLOAD_SAVE_VERSION);
@@ -1464,7 +1464,7 @@ impl ModOffloadBridge {
     /// Restore a `save_bytes` snapshot: replaces placed Create blocks and live
     /// contraptions. Canonical strings decode against the current registry, so
     /// reordered runtime IDs remap exactly like Save v2 promises.
-    fn load_bytes(&mut self, bytes: &[u8]) -> Result<(), String> {
+    pub(crate) fn load_bytes(&mut self, bytes: &[u8]) -> Result<(), String> {
         let err = |m: &str| format!("mod-offload save: {m}");
         if bytes.len() < 5 || bytes[..4] != MOD_OFFLOAD_SAVE_MAGIC {
             return Err(err("bad magic"));
@@ -1590,7 +1590,7 @@ impl ModOffloadBridge {
 const MAX_BATCH_PLACED: usize = 1 << 20;
 
 /// `name` -> always-namespaced resource location (`"chest"` -> `"minecraft:chest"`).
-fn ns_rl(name: &str) -> String {
+pub(crate) fn ns_rl(name: &str) -> String {
     if name.contains(':') {
         name.to_string()
     } else {
@@ -1759,7 +1759,7 @@ fn mob_actor_world_edit(edit: &ActorWorldEdit) -> Option<WorldBlockEdit> {
 /// anti-xray, block entities, redstone, persistence notes). Fails closed on
 /// out-of-bounds cells, immovable targets, and cells another writer already
 /// raced past; returns whether the edit landed.
-fn mob_commit_world_block_edit(edit: &WorldBlockEdit) -> bool {
+pub(crate) fn mob_commit_world_block_edit(edit: &WorldBlockEdit) -> bool {
     let Ok(raw) = u32::try_from(edit.pos.dim) else {
         return false;
     };
@@ -2092,7 +2092,7 @@ fn mod_offload_bridge_raw() -> &'static Mutex<ModOffloadBridge> {
 }
 
 /// The process-wide bridge, lazily armed from `MEGU_MOD_OFFLOAD`.
-fn mod_offload_bridge() -> &'static Mutex<ModOffloadBridge> {
+pub(crate) fn mod_offload_bridge() -> &'static Mutex<ModOffloadBridge> {
     MOD_OFFLOAD_ACTIVE.store(true, Ordering::Release);
     mod_offload_bridge_raw()
 }
@@ -2148,7 +2148,7 @@ fn mob_spawn_committed_actor_drops(committed: &[WorldItemDrop]) -> usize {
 }
 
 /// Per-tick entry wired from `game_tick` as `run("mod_offload", mod_offload_tick)`.
-fn mod_offload_tick() {
+pub(crate) fn mod_offload_tick() {
     if !MOD_OFFLOAD_ACTIVE.load(Ordering::Acquire) {
         return;
     }

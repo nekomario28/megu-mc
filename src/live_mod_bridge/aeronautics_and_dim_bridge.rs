@@ -30,7 +30,7 @@
 //     `TeleportIntent` and grants `ac_expect_teleport` + `ac_grant_grace`, so
 //     stepping through an Aether / Undergarden / Ad Astra portal can never
 //     false-flag movement checks.
-
+use super::*;
 use create_adapter::addon_profile::{
     builtin_create_addon_profiles, create_registry_with_addons, discover_create_addon_profile,
     CreateAddonProfile, PropulsionSpec,
@@ -362,63 +362,63 @@ fn adb_rider_portal_forward(
 /// `create:*` + addon block registry every sub-world's embedded
 /// [`CreateFactory`] is built from, the live ship fleet, passenger
 /// attachments, and addon profiles discovered from JAR scans.
-struct AeronauticsRuntimeBridge {
+pub(crate) struct AeronauticsRuntimeBridge {
     /// `create:*` + every loaded addon profile's defs, built lazily so an idle
     /// bridge carries no registry. Rebuilt whenever addon discovery adds a
     /// profile so later-assembled ships see the new blocks.
-    registry: Option<CreateBlockRegistry>,
+    pub(crate) registry: Option<CreateBlockRegistry>,
     /// Loaded addon profiles (builtins seeded at construction, discovered
     /// profiles folded in by `discover_addon_jar`).
-    addons: Vec<CreateAddonProfile>,
+    pub(crate) addons: Vec<CreateAddonProfile>,
     /// Live `RigidBodySubWorld` airships keyed by `subworld_id`.
-    airships: BTreeMap<u64, RigidBodySubWorld>,
+    pub(crate) airships: BTreeMap<u64, RigidBodySubWorld>,
     /// `eid -> (subworld_id, local_offset)`; `local_offset` is the rider's
     /// local position measured from the ship's center of mass, exactly what
     /// `passenger_world_delta` consumes.
-    passengers: BTreeMap<i32, (u64, [f64; 3])>,
-    next_subworld_id: u64,
+    pub(crate) passengers: BTreeMap<i32, (u64, [f64; 3])>,
+    pub(crate) next_subworld_id: u64,
     /// Ticks actually stepped — an empty bridge must never tick.
-    ticks_stepped: u64,
+    pub(crate) ticks_stepped: u64,
     /// Encoded S2C frames queued by assembly and simulation ticks.
-    sync_frames: Vec<(u32, Vec<u8>)>,
+    pub(crate) sync_frames: Vec<(u32, Vec<u8>)>,
     /// Monotonic per-ship revisions for client pose deltas.
-    revisions: BTreeMap<u64, u32>,
+    pub(crate) revisions: BTreeMap<u64, u32>,
     /// Assembly revisions checked by helm leases. Unlike pose revisions,
     /// these change only when a ship is assembled/reassembled.
-    assembly_revisions: BTreeMap<u64, u32>,
+    pub(crate) assembly_revisions: BTreeMap<u64, u32>,
     /// Absolute server tick clock supplied by `aeronautics_tick_once_for_server`.
-    server_tick: u64,
+    pub(crate) server_tick: u64,
     /// Player entity id -> authoritative expiring helm lease.
-    helm_leases: BTreeMap<u32, HelmSeatLease>,
+    pub(crate) helm_leases: BTreeMap<u32, HelmSeatLease>,
     /// `(player_id, ship_id)` pairs permitted to execute disassembly.
-    disassembly_permits: BTreeSet<(u32, u64)>,
+    pub(crate) disassembly_permits: BTreeSet<(u32, u64)>,
     /// Rider attachment modes keyed by entity id.
-    rider_kinds: BTreeMap<i32, RiderAttachmentKind>,
+    pub(crate) rider_kinds: BTreeMap<i32, RiderAttachmentKind>,
     /// Last committed start/end rigid poses per ship: `(start_pos,start_quat,end_pos,end_quat)`.
     #[allow(clippy::type_complexity)]
-    committed_poses: BTreeMap<u64, ([f64; 3], [f64; 4], [f64; 3], [f64; 4])>,
+    pub(crate) committed_poses: BTreeMap<u64, ([f64; 3], [f64; 4], [f64; 3], [f64; 4])>,
     /// Serialized block-entity payloads riding each ship's local voxels.
-    ship_block_entities: BTreeMap<u64, BTreeMap<[i32; 3], Vec<u8>>>,
+    pub(crate) ship_block_entities: BTreeMap<u64, BTreeMap<[i32; 3], Vec<u8>>>,
     /// Late-join/dimension-change client tracking: client id -> raw dimension.
     /// Unsupported addon recipe serializers explicitly reported by catalog admission.
-    unsupported_addon_serializers: BTreeSet<String>,
+    pub(crate) unsupported_addon_serializers: BTreeSet<String>,
     /// Per-dimension atmosphere and transition rules for the active fleet.
-    orbital_router: OrbitalTransitionRouter,
+    pub(crate) orbital_router: OrbitalTransitionRouter,
     /// Live portal gates the fleet may straddle or cross. Empty on a world
     /// with no portals, and the only cost a gate-free world pays is the
     /// emptiness check at the head of `step_portal_crossings`.
     #[cfg(feature = "mod-suite")]
-    portal_links: PortalLinkTable,
+    pub(crate) portal_links: PortalLinkTable,
     /// Hulls currently spanning a gate plane, both halves of each.
     #[cfg(feature = "mod-suite")]
-    straddling_ships: BTreeMap<u64, AirshipPortalStraddle>,
+    pub(crate) straddling_ships: BTreeMap<u64, AirshipPortalStraddle>,
     /// Rider camera crossings waiting for the protocol layer to commit.
     #[cfg(feature = "mod-suite")]
-    pending_passenger_transfers: Vec<AirshipPassengerPortalTransfer>,
+    pub(crate) pending_passenger_transfers: Vec<AirshipPassengerPortalTransfer>,
 }
 
 impl AeronauticsRuntimeBridge {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             registry: None,
             addons: builtin_create_addon_profiles(),
@@ -675,7 +675,7 @@ impl AeronauticsRuntimeBridge {
     /// propeller thrust, buoyancy and Euler dynamics. The orbital router uses
     /// the bridge's absolute server tick, so transfer cooldowns are fleet-size
     /// independent. Rider motion is derived from committed start/end poses.
-    fn step(&mut self, dt: f64, gravity: f64, air_density: f64) {
+    pub(crate) fn step(&mut self, dt: f64, gravity: f64, air_density: f64) {
         self.ticks_stepped += 1;
         self.expire_helm_leases();
         self.orbital_router.set_base_gravity(gravity);
@@ -814,7 +814,7 @@ impl AeronauticsRuntimeBridge {
 
     /// The live gate table the fleet crosses against.
     #[cfg(feature = "mod-suite")]
-    fn portal_links(&self) -> &PortalLinkTable {
+    pub(crate) fn portal_links(&self) -> &PortalLinkTable {
         &self.portal_links
     }
 
@@ -1779,26 +1779,26 @@ struct DimModLoadReport {
 /// `dimension_type`/`dimension` tables discovered from JAR scans (with builtin
 /// reference profiles as defaults), one `DimensionEnvProfile` per live
 /// `DimId`, and the anti-xray record of custom ore/chest ids.
-struct DimensionModRuntimeBridge {
+pub(crate) struct DimensionModRuntimeBridge {
     /// Ordered declarative portal rules: every builtin profile's rules plus
     /// any rules registered for custom dims.
     #[cfg(test)]
-    portals: dim_mod::PortalRegistry,
+    pub(crate) portals: dim_mod::PortalRegistry,
     /// `dimension_type` id -> descriptor (builtin defaults; discovered JSON
     /// wins when it disagrees, per the mod-adapter contract).
-    dim_types: BTreeMap<String, dim_mod::DimTypeDescriptor>,
+    pub(crate) dim_types: BTreeMap<String, dim_mod::DimTypeDescriptor>,
     /// `dimension` entry id -> declared `type` id.
-    dim_to_type: BTreeMap<String, String>,
+    pub(crate) dim_to_type: BTreeMap<String, String>,
     /// Live env profile per resolved `DimId`.
-    env_by_dim: BTreeMap<DimId, dim_mod::DimensionEnvProfile>,
+    pub(crate) env_by_dim: BTreeMap<DimId, dim_mod::DimensionEnvProfile>,
     /// Env profile per canonical dim id (builtin-known or discovered).
-    env_by_name: BTreeMap<String, dim_mod::DimensionEnvProfile>,
+    pub(crate) env_by_name: BTreeMap<String, dim_mod::DimensionEnvProfile>,
     /// Canonical dim id -> live `DimId` for dims this bridge registered.
-    registered_dims: BTreeMap<String, DimId>,
+    pub(crate) registered_dims: BTreeMap<String, DimId>,
 }
 
 impl DimensionModRuntimeBridge {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let mut bridge = Self {
             #[cfg(test)]
             portals: dim_mod::PortalRegistry::with_builtin_rules(),
@@ -1912,7 +1912,7 @@ impl DimensionModRuntimeBridge {
     /// `dimension_type.coordinate_scale` for a live `DimId` (8.0 for the
     /// Nether, 1.0 when nothing declares otherwise).
     #[cfg(test)]
-    fn coordinate_scale(&self, dim: DimId) -> f64 {
+    pub(crate) fn coordinate_scale(&self, dim: DimId) -> f64 {
         self.type_desc_for_dim(dim)
             .map(|t| t.coordinate_scale)
             .unwrap_or(1.0)
@@ -2339,18 +2339,18 @@ fn adb_ship_sw6d_record(
 /// leases, and pending sync frames are all empty.
 static SUBWORLD_BRIDGE_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-fn aeronautics_bridge_raw() -> &'static Mutex<AeronauticsRuntimeBridge> {
+pub(crate) fn aeronautics_bridge_raw() -> &'static Mutex<AeronauticsRuntimeBridge> {
     &server_stores_root().aeronautics_bridge
 }
 
 /// The process-wide 6-DOF subworld bridge.
-fn aeronautics_bridge() -> &'static Mutex<AeronauticsRuntimeBridge> {
+pub(crate) fn aeronautics_bridge() -> &'static Mutex<AeronauticsRuntimeBridge> {
     SUBWORLD_BRIDGE_ACTIVE.store(true, Ordering::Release);
     aeronautics_bridge_raw()
 }
 
 /// The process-wide dimension-mod bridge.
-fn dimension_mod_bridge() -> &'static Mutex<DimensionModRuntimeBridge> {
+pub(crate) fn dimension_mod_bridge() -> &'static Mutex<DimensionModRuntimeBridge> {
     &server_stores_root().dimension_mod_bridge
 }
 
@@ -2924,7 +2924,7 @@ fn aeronautics_bridge_assemble_ship(
 /// authoritative: only an unexpired seated lease in the ship's current
 /// dimension and assembly revision may actuate the helm, and destructive
 /// disassembly requires its separate permission bit.
-fn aeronautics_bridge_apply_helm_input(
+pub(crate) fn aeronautics_bridge_apply_helm_input(
     player_eid: u32,
     input: &SubWorldHelmInput,
 ) -> Result<(), String> {
@@ -3051,7 +3051,7 @@ fn aeronautics_bridge_permit_ship_disassembly(player_eid: u32, ship_id: u64) -> 
 }
 
 /// Absolute-server-tick entry point ready for `main.rs` tick wiring.
-fn aeronautics_tick_once_for_server(server_tick: u64) {
+pub(crate) fn aeronautics_tick_once_for_server(server_tick: u64) {
     if !SUBWORLD_BRIDGE_ACTIVE.load(Ordering::Acquire) {
         return;
     }
@@ -3064,7 +3064,7 @@ fn aeronautics_tick_once_for_server(server_tick: u64) {
 }
 
 /// Advance active subworlds and return queued `(dimension, encoded frame)` S2C updates.
-fn aeronautics_bridge_step_and_drain_sync_frames(dt_secs: f32) -> Vec<(DimId, Vec<u8>)> {
+pub(crate) fn aeronautics_bridge_step_and_drain_sync_frames(dt_secs: f32) -> Vec<(DimId, Vec<u8>)> {
     if !dt_secs.is_finite() || dt_secs <= 0.0 || !SUBWORLD_BRIDGE_ACTIVE.load(Ordering::Acquire) {
         return Vec::new();
     }
@@ -3135,7 +3135,7 @@ pub fn aeronautics_bridge_drain_portal_transfers() -> Vec<AirshipPassengerPortal
         .unwrap_or_default()
 }
 
-fn aeronautics_bridge_ship_summaries() -> Vec<(u64, DimId, [f64; 3], [f64; 3])> {
+pub(crate) fn aeronautics_bridge_ship_summaries() -> Vec<(u64, DimId, [f64; 3], [f64; 3])> {
     aeronautics_bridge()
         .lock()
         .map(|bridge| {
@@ -3289,7 +3289,7 @@ pub fn aeronautics_bridge_ingest_external_graph_deltas(
 /// Discover an arbitrary Create addon JAR's profiles and forward its `#c:ores`
 /// /`#c:chests` hidden blocks into anti-xray. Returns the number of state ids
 /// newly hidden.
-fn aeronautics_bridge_discover_addon_jar<I, S, B>(entries: I) -> Result<usize, String>
+pub(crate) fn aeronautics_bridge_discover_addon_jar<I, S, B>(entries: I) -> Result<usize, String>
 where
     I: IntoIterator<Item = (S, B)>,
     S: AsRef<str>,

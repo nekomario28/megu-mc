@@ -18,7 +18,7 @@
 //
 // `VOICE_BRIDGE_ACTIVE` is the tick's fast path: one relaxed load when voice was
 // never armed, so the stage costs a branch on a pure-vanilla server.
-
+pub(crate) use super::*;
 /// Default UDP bind host: loopback, so proximity voice is a same-host / tunneled
 /// feature until the operator opts into a public address.
 const VOICE_DEFAULT_BIND: &str = "127.0.0.1";
@@ -44,7 +44,7 @@ const VOICE_TICK_DATAGRAM_BUDGET: u32 = 64;
 
 /// The environment knobs, resolved and clamped once at boot.
 #[derive(Clone, Debug, PartialEq)]
-struct VoiceBridgeSettings {
+pub(crate) struct VoiceBridgeSettings {
     /// UDP port to bind; `0` only ever appears in a test, where `local_addr`
     /// resolves it to a real ephemeral port before anything is advertised.
     port: u16,
@@ -61,7 +61,7 @@ impl VoiceBridgeSettings {
     /// `Err` is a refused configuration — a malformed port or a non-loopback
     /// bind without `MEGU_ALLOW_PUBLIC_BIND` — which boots with voice disabled
     /// and the reason logged rather than guessing a different address.
-    fn from_env(
+    pub(crate) fn from_env(
         env: &dyn Fn(&str) -> Option<String>,
         allow_public_bind: bool,
     ) -> Result<Option<Self>, String> {
@@ -118,18 +118,18 @@ type VoicePlayerPose = ([u8; 16], DimId, (f64, f64, f64));
 /// The embedded relay plus the distances its `VCFG` notices advertise. One value
 /// per process, owned by `VOICE_BRIDGE`; tests build it directly so nothing
 /// touches the global or opens an unexpected port.
-struct VoiceServerBridge {
-    relay: megu_proto::voice_relay::UdpVoiceRelay,
-    settings: VoiceBridgeSettings,
+pub(crate) struct VoiceServerBridge {
+    pub(crate) relay: megu_proto::voice_relay::UdpVoiceRelay,
+    pub(crate) settings: VoiceBridgeSettings,
     /// The port `VCFG` advertises: the one the socket actually owns, so `0`
     /// (ephemeral) resolves to the real port before any client hears it.
-    udp_port: u16,
+    pub(crate) udp_port: u16,
 }
 
 impl VoiceServerBridge {
     /// Bind the relay on the configured address. The socket is non-blocking, so
     /// this cannot park the boot.
-    fn bind(settings: VoiceBridgeSettings) -> Result<Self, String> {
+    pub(crate) fn bind(settings: VoiceBridgeSettings) -> Result<Self, String> {
         let addr = settings.socket_addr()?;
         let config = megu_proto::voice_relay::VoiceRelayConfig {
             max_distance: f64::from(settings.max_distance),
@@ -152,7 +152,7 @@ impl VoiceServerBridge {
     }
 
     /// The address the relay is bound to, for the boot log and for tests.
-    fn local_addr(&self) -> Option<std::net::SocketAddr> {
+    pub(crate) fn local_addr(&self) -> Option<std::net::SocketAddr> {
         self.relay.local_addr().ok()
     }
 
@@ -237,20 +237,20 @@ static VOICE_BRIDGE_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// broken socket is observable without turning the tick into a log flood.
 static VOICE_RELAY_ERRORS: AtomicU64 = AtomicU64::new(0);
 
-fn voice_bridge_cell() -> &'static Mutex<Option<VoiceServerBridge>> {
+pub(crate) fn voice_bridge_cell() -> &'static Mutex<Option<VoiceServerBridge>> {
     &server_stores_root().voice_bridge_cell
 }
 
 /// `true` when this server armed proximity voice. Consulted before the
 /// Configuration-phase channel advertisement, so a default session advertises
 /// exactly the channels it did before voice existed.
-fn voice_bridge_is_enabled() -> bool {
+pub(crate) fn voice_bridge_is_enabled() -> bool {
     VOICE_BRIDGE_ACTIVE.load(Ordering::Relaxed)
 }
 
 /// Arm the relay from `MEGU_VOICE_*`. Inert unless `MEGU_VOICE_PORT` is a
 /// non-zero port; a refused configuration logs the reason and leaves voice off.
-fn voice_bridge_boot() {
+pub(crate) fn voice_bridge_boot() {
     let settings = match VoiceBridgeSettings::from_env(
         &|name: &str| std::env::var(name).ok(),
         connection_limits::public_bind_allowed(),
@@ -286,7 +286,7 @@ fn voice_bridge_boot() {
 /// Register a joining player and answer the `VCFG` notice to send on
 /// `megu:voice_v1`, or `None` when voice is off (the pure-vanilla path: no secret
 /// is minted, no frame is sent). The session secret is OS CSPRNG bytes.
-fn voice_bridge_on_player_join(
+pub(crate) fn voice_bridge_on_player_join(
     uuid: [u8; 16],
     dim: DimId,
     pos: (f64, f64, f64),
@@ -308,7 +308,7 @@ fn voice_bridge_on_player_join(
 }
 
 /// Drop a player from the relay when their session ends.
-fn voice_bridge_on_player_leave(uuid: [u8; 16]) {
+pub(crate) fn voice_bridge_on_player_leave(uuid: [u8; 16]) {
     if !voice_bridge_is_enabled() {
         return;
     }
@@ -322,7 +322,7 @@ fn voice_bridge_on_player_leave(uuid: [u8; 16]) {
 /// The `voice_bridge` tick stage: transport every live player's position and
 /// dimension into the router, then pump the socket once. One relaxed atomic load
 /// on a server that never armed voice.
-fn voice_bridge_tick() {
+pub(crate) fn voice_bridge_tick() {
     if !VOICE_BRIDGE_ACTIVE.load(Ordering::Relaxed) {
         return;
     }
@@ -350,7 +350,7 @@ fn voice_bridge_tick() {
 
 /// Drop the socket on a clean server stop. Idempotent: a second call finds no
 /// bridge and only clears the flag.
-fn voice_bridge_shutdown() {
+pub(crate) fn voice_bridge_shutdown() {
     VOICE_BRIDGE_ACTIVE.store(false, Ordering::Release);
     let taken = voice_bridge_cell()
         .lock_unpoison()

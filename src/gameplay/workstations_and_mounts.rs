@@ -4,7 +4,7 @@
 // reuses the menus_and_items stack helpers (`Stack`, `Comps`, `comp_*`,
 // `enchantments_*`, `slot_wire`); wiring into menus_and_items.rs and
 // play_protocol.rs is a later drop-in, so every item is test-scoped until then.
-
+pub(crate) use super::*;
 // ---------- menu type ids ----------
 // 1.21.1 `MenuType` registry order: crafter_3x3 occupies index 7, so the tail of
 // the registry is smoker 22 / cartography_table 23 / stonecutter 24.
@@ -16,7 +16,7 @@ const WM_MENU_STONECUTTER: i64 = 24;
 // COMP_PRIOR_WORK); the grindstone result drops it.
 const WM_COMP_REPAIR_COST: i64 = 16;
 // `minecraft:map_id` component id on the 1.21.1 component wire.
-const WM_COMP_MAP_ID: i64 = 26;
+pub(crate) const WM_COMP_MAP_ID: i64 = 26;
 
 // ---------- shared enchant helpers ----------
 fn wm_is_curse(enchant: i64) -> bool {
@@ -28,7 +28,7 @@ fn wm_is_curse(enchant: i64) -> bool {
     matches!(enchant, 2 | 40)
 }
 
-fn wm_stored_enchantments_get(c: &Comps) -> Vec<(i64, i64)> {
+pub(crate) fn wm_stored_enchantments_get(c: &Comps) -> Vec<(i64, i64)> {
     let mut out = Vec::new();
     if let Some(d) = comp_get(c, COMP_STORED_ENCHANTMENTS) {
         let (n, mut p) = read_varint_at(d, 0);
@@ -52,13 +52,13 @@ fn wm_enchant_min_cost(enchant: i64, level: i64) -> i64 {
     resolved_enchantment_min_cost(enchant, level)
 }
 
-fn wm_stack_max_damage(st: &Stack) -> Option<i64> {
+pub(crate) fn wm_stack_max_damage(st: &Stack) -> Option<i64> {
     comp_varint(&st.2, COMP_MAX_DAMAGE)
         .or_else(|| item_to_name(st.0).and_then(item_max_durability).map(i64::from))
         .filter(|max| *max > 0)
 }
 
-fn wm_stack_enchanted(st: &Stack) -> bool {
+pub(crate) fn wm_stack_enchanted(st: &Stack) -> bool {
     !enchantments_get(&st.2).is_empty() || !wm_stored_enchantments_get(&st.2).is_empty()
 }
 
@@ -339,7 +339,7 @@ fn wm_stonecut_ingredient_items(
 
 /// The recipes a stonecutter offers for one input name: the loaded set for that
 /// item plus the copper derivation, deduplicated and in a stable order.
-fn wm_stonecut_recipes(input: &str) -> Vec<(i64, u8)> {
+pub(crate) fn wm_stonecut_recipes(input: &str) -> Vec<(i64, u8)> {
     let mut recipes = Vec::new();
     let loaded = wm_stonecut_loaded();
     if let Some(item) = name_to_item(input) {
@@ -358,22 +358,22 @@ fn wm_stonecut_recipes(input: &str) -> Vec<(i64, u8)> {
 }
 
 #[derive(Default)]
-struct StonecutterMenu {
-    input: Stack,
-    selected_recipe: Option<usize>,
+pub(crate) struct StonecutterMenu {
+    pub(crate) input: Stack,
+    pub(crate) selected_recipe: Option<usize>,
 }
 
 impl StonecutterMenu {
-    fn screen() -> (i64, &'static str) {
+    pub(crate) fn screen() -> (i64, &'static str) {
         (WM_MENU_STONECUTTER, "Stonecutter")
     }
 }
 
 // ---------- grindstone ----------
 #[derive(Default)]
-struct GrindstoneMenu {
-    top: Stack,
-    bottom: Stack,
+pub(crate) struct GrindstoneMenu {
+    pub(crate) top: Stack,
+    pub(crate) bottom: Stack,
 }
 
 // Vanilla `GrindstoneMenu.getExperienceFromItem`: the crafting component's
@@ -390,7 +390,7 @@ fn wm_grind_xp_base(st: &Stack) -> i64 {
 }
 
 impl GrindstoneMenu {
-    fn screen() -> (i64, &'static str) {
+    pub(crate) fn screen() -> (i64, &'static str) {
         (WM_MENU_GRINDSTONE, "Repair & Disenchant")
     }
 
@@ -398,7 +398,7 @@ impl GrindstoneMenu {
     // rejected before the branch split, so a single slot holding a stack of two
     // yields no result at all. A lone item must carry enchantments; a pair must
     // be the same item.
-    fn compute(&self) -> Option<(Stack, i64)> {
+    pub(crate) fn compute(&self) -> Option<(Stack, i64)> {
         if self.top.1 == 0 && self.bottom.1 == 0 {
             return None;
         }
@@ -419,7 +419,7 @@ impl GrindstoneMenu {
     // max. A damageable pair keeps a count of 1; a non-damageable pair needs a
     // stackable item (`getMaxStackSize() >= 2`) and an identical component set,
     // and yields a count of 2.
-    fn merge_items(above: &Stack, below: &Stack) -> Option<Stack> {
+    pub(crate) fn merge_items(above: &Stack, below: &Stack) -> Option<Stack> {
         if above.0 != below.0 {
             return None;
         }
@@ -456,7 +456,7 @@ impl GrindstoneMenu {
     // Deterministic roll of vanilla `getExperienceAmount`:
     // j = ceil(xp_base/2); xp = j + nextInt(j) -> [j, 2j-1]. `roll` in [0,1)
     // picks inside that range.
-    fn take_result(&mut self, roll: f64) -> Option<(Stack, i64)> {
+    pub(crate) fn take_result(&mut self, roll: f64) -> Option<(Stack, i64)> {
         if !(0.0..1.0).contains(&roll) {
             return None;
         }
@@ -486,24 +486,24 @@ impl GrindstoneMenu {
 const WM_MAX_BANNER_LAYERS: usize = 6;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct BannerLayer {
-    pattern: String,
-    color: u8, // DyeColor index 0..=15
+pub(crate) struct BannerLayer {
+    pub(crate) pattern: String,
+    pub(crate) color: u8, // DyeColor index 0..=15
 }
 
 #[derive(Default)]
-struct LoomMenu {
-    banner: Stack,
-    dye: Stack,
-    pattern_item: Stack,
-    banner_layers: Vec<BannerLayer>,
-    selected_pattern: Option<String>,
+pub(crate) struct LoomMenu {
+    pub(crate) banner: Stack,
+    pub(crate) dye: Stack,
+    pub(crate) pattern_item: Stack,
+    pub(crate) banner_layers: Vec<BannerLayer>,
+    pub(crate) selected_pattern: Option<String>,
 }
 
 /// The `<color>_banner` item name a dyeable banner stack carries: a banner is
 /// dyeable exactly when its item id is one of the 16 `DyeColor` names plus
 /// `_banner`, so the colour list stays the core dye kernel's table.
-fn wm_banner_name(st: &Stack) -> Option<&'static str> {
+pub(crate) fn wm_banner_name(st: &Stack) -> Option<&'static str> {
     let name = item_to_name(st.0)?;
     let color = name.strip_suffix("_banner")?;
     megu_core::dye_and_items::DyeColor::ALL
@@ -515,7 +515,7 @@ fn wm_banner_name(st: &Stack) -> Option<&'static str> {
 /// `DyeItem.getDyeColor().getId()` for a `<color>_dye` stack, from the core dye
 /// kernel's `DyeColor::from_item` — the same table the rest of the server reads,
 /// not a second copy of the 16 names.
-fn wm_dye_color_index(st: &Stack) -> Option<u8> {
+pub(crate) fn wm_dye_color_index(st: &Stack) -> Option<u8> {
     item_to_name(st.0)
         .and_then(megu_core::dye_and_items::DyeColor::from_item)
         .map(|color| color.id())
@@ -533,7 +533,7 @@ fn wm_dye_color_index(st: &Stack) -> Option<u8> {
 /// `assets/item_facts_1211.json` (`Items.<x>_banner_pattern`'s
 /// `DataComponents.PROVIDES_BANNER_PATTERNS`), which would replace the naming
 /// convention with the component value.
-fn wm_pattern_item_name(st: &Stack) -> Option<&'static str> {
+pub(crate) fn wm_pattern_item_name(st: &Stack) -> Option<&'static str> {
     let name = item_to_name(st.0)?;
     let stem = name.strip_suffix("_banner_pattern")?;
     let tag = format!("minecraft:pattern_item/{stem}");
@@ -570,7 +570,7 @@ fn note_unmounted_banner_pattern_tag(tag: &str) {
 }
 
 impl LoomMenu {
-    fn screen() -> (i64, &'static str) {
+    pub(crate) fn screen() -> (i64, &'static str) {
         (WM_MENU_LOOM, "Loom")
     }
 
@@ -578,7 +578,7 @@ impl LoomMenu {
     // read packs: an empty pattern slot offers `#minecraft:no_item_required`, a
     // `BannerPatternItem` offers its own `pattern_item/<x>` tag, and any other
     // item offers nothing at all (`List.of()`).
-    fn selectable_patterns(&self) -> Vec<String> {
+    pub(crate) fn selectable_patterns(&self) -> Vec<String> {
         if self.pattern_item.1 == 0 {
             return wm_banner_pattern_tag_members("minecraft:no_item_required");
         }
@@ -621,7 +621,7 @@ impl LoomMenu {
         self.effective_pattern().is_some()
     }
 
-    fn result(&self) -> Stack {
+    pub(crate) fn result(&self) -> Stack {
         if self.can_apply() {
             (self.banner.0, 1u8, self.banner.2.clone())
         } else {
@@ -631,7 +631,7 @@ impl LoomMenu {
 
     // Takes the result: banner + dye are consumed (banner count must be 1), the
     // pattern item is reusable and stays, and the new layer is appended.
-    fn take_result(&mut self) -> Option<(Stack, Vec<BannerLayer>)> {
+    pub(crate) fn take_result(&mut self) -> Option<(Stack, Vec<BannerLayer>)> {
         if !self.can_apply() {
             return None;
         }
@@ -653,8 +653,8 @@ impl LoomMenu {
 
 // ---------- cartography table ----------
 /// `MapPostProcessing` ordinals on the 1.21.1 wire: 0 = LOCK, 1 = SCALE.
-const WM_MAP_POST_LOCK: i64 = 0;
-const WM_MAP_POST_SCALE: i64 = 1;
+pub(crate) const WM_MAP_POST_LOCK: i64 = 0;
+pub(crate) const WM_MAP_POST_SCALE: i64 = 1;
 
 /// Server-side map data: vanilla `MapItemSavedData`.
 ///
@@ -663,23 +663,23 @@ const WM_MAP_POST_SCALE: i64 = 1;
 /// `colors` is shared so the per-tick copy of a state is an `Arc` bump, and
 /// `Arc::make_mut` in `map_update`'s caller is the only writer.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct MapState {
-    map_id: i64,
-    scale: u8, // vanilla 0..=4
-    locked: bool,
+pub(crate) struct MapState {
+    pub(crate) map_id: i64,
+    pub(crate) scale: u8, // vanilla 0..=4
+    pub(crate) locked: bool,
     /// `MapItemSavedData.dimension`: `MapItem.update` returns immediately unless the carrier
     /// stands in it.
-    dim: DimId,
+    pub(crate) dim: DimId,
     /// `centerX`/`centerZ`: the block position the map's top-left pixel covers.
-    center_x: i32,
-    center_z: i32,
+    pub(crate) center_x: i32,
+    pub(crate) center_z: i32,
     /// `colors[MAP_COLORS_LEN]`, `mapColor << 2 | brightness` at `x + y * MAP_SIDE`.
-    colors: Arc<[u8; MAP_COLORS_LEN]>,
+    pub(crate) colors: Arc<[u8; MAP_COLORS_LEN]>,
 }
 
 impl MapState {
     /// `MapItemSavedData.createFresh`: every pixel is `MapColor.NONE`, so a new map opens blank.
-    fn fresh(map_id: i64, dim: DimId, center_x: i32, center_z: i32) -> Self {
+    pub(crate) fn fresh(map_id: i64, dim: DimId, center_x: i32, center_z: i32) -> Self {
         Self {
             map_id,
             scale: 0,
@@ -693,14 +693,14 @@ impl MapState {
 }
 
 #[derive(Default)]
-struct CartographyMenu {
-    map: Stack,
-    addition: Stack,
-    map_state: Option<MapState>,
+pub(crate) struct CartographyMenu {
+    pub(crate) map: Stack,
+    pub(crate) addition: Stack,
+    pub(crate) map_state: Option<MapState>,
 }
 
 impl CartographyMenu {
-    fn screen() -> (i64, &'static str) {
+    pub(crate) fn screen() -> (i64, &'static str) {
         (WM_MENU_CARTOGRAPHY, "Cartography Table")
     }
 
@@ -719,7 +719,7 @@ impl CartographyMenu {
         out
     }
 
-    fn preview(&self) -> Option<(Stack, MapState)> {
+    pub(crate) fn preview(&self) -> Option<(Stack, MapState)> {
         if !self.map_valid() || self.addition.1 == 0 {
             return None;
         }
@@ -755,7 +755,7 @@ impl CartographyMenu {
 
     // `new_map_id` supplies the fresh map id a zoom needs; the caller owns the
     // allocator (vanilla `MapItemSavedData` counter).
-    fn take_result(&mut self, new_map_id: i64) -> Option<(Stack, MapState)> {
+    pub(crate) fn take_result(&mut self, new_map_id: i64) -> Option<(Stack, MapState)> {
         let (mut out, mut state) = self.preview()?;
         if item_to_name(self.addition.0) == Some("paper") {
             state.map_id = new_map_id;
@@ -774,7 +774,7 @@ impl CartographyMenu {
 // ---------- entity equipment (S2C 0x5b SetEquipment) ----------
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-enum EquipmentSlot {
+pub(crate) enum EquipmentSlot {
     MainHand = 0,
     OffHand = 1,
     Feet = 2,
@@ -787,17 +787,17 @@ enum EquipmentSlot {
 }
 
 #[derive(Clone, Default)]
-struct EntityEquipment {
+pub(crate) struct EntityEquipment {
     // Indexed by EquipmentSlot discriminant.
-    slots: [Stack; 7],
+    pub(crate) slots: [Stack; 7],
 }
 
 impl EntityEquipment {
-    fn set(&mut self, slot: EquipmentSlot, st: Stack) {
+    pub(crate) fn set(&mut self, slot: EquipmentSlot, st: Stack) {
         self.slots[slot as usize] = st;
     }
 
-    fn get(&self, slot: EquipmentSlot) -> &Stack {
+    pub(crate) fn get(&self, slot: EquipmentSlot) -> &Stack {
         &self.slots[slot as usize]
     }
 }
@@ -920,7 +920,7 @@ fn wm_stack_decode(b: &[u8]) -> Option<(Stack, usize)> {
 }
 
 // `ClientboundSetEquipmentPacket` body: lock-free core + wolf-body-armor wrapper.
-fn encode_set_equipment_with_body(eid: i32, eq: &EntityEquipment, body_armor: Option<&Stack>) -> Vec<u8> {
+pub(crate) fn encode_set_equipment_with_body(eid: i32, eq: &EntityEquipment, body_armor: Option<&Stack>) -> Vec<u8> {
     let entries: Vec<(u8, &Stack)> = eq.slots.iter().enumerate()
         .filter(|(i, st)| st.1 > 0 && (*i != EquipmentSlot::Body as usize || body_armor.is_none()))
         .map(|(i, st)| (i as u8, st)).collect();
@@ -937,12 +937,12 @@ fn encode_set_equipment_with_body(eid: i32, eq: &EntityEquipment, body_armor: Op
     }
     p
 }
-fn encode_set_equipment(eid: i32, eq: &EntityEquipment) -> Vec<u8> {
+pub(crate) fn encode_set_equipment(eid: i32, eq: &EntityEquipment) -> Vec<u8> {
     encode_set_equipment_with_body(eid, eq, live_wolf_body_armor(eid).as_ref())
 }
 
 #[cfg(test)]
-fn decode_set_equipment(b: &[u8]) -> Option<(i32, Vec<(u8, Stack)>)> {
+pub(crate) fn decode_set_equipment(b: &[u8]) -> Option<(i32, Vec<(u8, Stack)>)> {
     let mut rest = b;
     let eid = read_protocol_i32(&mut rest)?;
     let mut entries = Vec::new();
@@ -998,7 +998,7 @@ fn decode_set_equipment(b: &[u8]) -> Option<(i32, Vec<(u8, Stack)>)> {
 // what gives skeletons, zombies, adult piglins and vexes their armour — the
 // weapon rows below are their overrides only. [`note_mob_armor_spawn_debt`]
 // reports the gap once per process so the missing armour is never silent.
-fn default_mob_equipment(entity_name: &str, difficulty: u8, roll: u64) -> EntityEquipment {
+pub(crate) fn default_mob_equipment(entity_name: &str, difficulty: u8, roll: u64) -> EntityEquipment {
     let mut eq = EntityEquipment::default();
     let name = entity_name.trim_start_matches("minecraft:");
     let Some((weapon, calls_base_roll)) = mob_spawn_main_hand(name, difficulty, roll) else {
@@ -1114,7 +1114,7 @@ fn note_mob_armor_spawn_debt(class: &str) {
 
 // ---------- mount / passenger graph (S2C 0x5f SetPassengers + C2S vehicles) ----------
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum VehicleKind {
+pub(crate) enum VehicleKind {
     Boat,
     ChestBoat,
     Minecart,
@@ -1128,17 +1128,17 @@ enum VehicleKind {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct VehicleEnv {
-    on_water: bool,
-    on_ice: bool,
-    on_lava: bool,
-    on_rail: bool,
+pub(crate) struct VehicleEnv {
+    pub(crate) on_water: bool,
+    pub(crate) on_ice: bool,
+    pub(crate) on_lava: bool,
+    pub(crate) on_rail: bool,
     // LivingEntity MOVEMENT_SPEED attribute; used by rideable mobs.
-    move_speed: f64,
+    pub(crate) move_speed: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum MountError {
+pub(crate) enum MountError {
     Full,
     SelfMount,
     Cycle,
@@ -1146,7 +1146,7 @@ enum MountError {
 }
 
 impl VehicleKind {
-    fn max_passengers(self) -> usize {
+    pub(crate) fn max_passengers(self) -> usize {
         match self {
             Self::Boat | Self::ChestBoat | Self::Camel => 2,
             _ => 1,
@@ -1155,7 +1155,7 @@ impl VehicleKind {
 
     // Seat attachment heights (vanilla getPassengerAttachmentPoint scale, ~0.75
     // of the entity bounding height; index 1 is the rear/second seat).
-    fn seat_offset(self, index: usize) -> [f64; 3] {
+    pub(crate) fn seat_offset(self, index: usize) -> [f64; 3] {
         let (y, back) = match self {
             Self::Boat | Self::ChestBoat => (0.35, -0.6),
             Self::Minecart => (0.15, 0.0),
@@ -1180,7 +1180,7 @@ impl VehicleKind {
     // boats sit at the paddled terminal thrust/(1-friction), carts are clamped
     // to getMaxSpeed on every path, and boosted mounts scale with their
     // MOVEMENT_SPEED attribute at the maximum 1 + 1.15 boost multiplier.
-    fn max_step(self, env: &VehicleEnv) -> f64 {
+    pub(crate) fn max_step(self, env: &VehicleEnv) -> f64 {
         match self {
             Self::Boat | Self::ChestBoat => {
                 // `on_ice` covers every icy support; the gate uses blue_ice's
@@ -1227,7 +1227,7 @@ impl VehicleKind {
 /// `Boat.Status` (cov$a): the hull's relation to its support, re-evaluated
 /// every tick before `floatBoat` picks friction and buoyancy terms.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WmBoatStatus {
+pub(crate) enum WmBoatStatus {
     InWater,
     UnderFlowingWater,
     /// Only the physics oracles construct a fully submerged hull: the live
@@ -1242,7 +1242,7 @@ const WM_BOAT_FRICTION_SURFACE: f64 = 0.9;
 #[cfg(all(test, megu_vanilla_data))] // read by the `UnderWater` oracle arm
 const WM_BOAT_FRICTION_SUBMERGED: f64 = 0.45;
 /// `getDefaultGravity` for boats (cov.aZ); the buoyancy rise scales by it/0.65.
-const WM_BOAT_GRAVITY: f64 = 0.04;
+pub(crate) const WM_BOAT_GRAVITY: f64 = 0.04;
 const WM_BOAT_FLOWING_SINK: f64 = -7.0e-4;
 #[cfg(all(test, megu_vanilla_data))] // read by the `UnderWater` oracle arm
 const WM_BOAT_SUBMERGED_LIFT: f64 = 0.01;
@@ -1254,7 +1254,7 @@ const WM_BOAT_REST_D1: f64 = 0.65;
 /// Vanilla block `getFriction` (`BlockBehaviour.Properties#friction`): the
 /// support-block value an ON_LAND boat slides on, loaded from the extracted
 /// `block_behaviour_facts_1211.json` column (vanilla default `0.6F`).
-fn wm_support_friction(block: &str) -> f64 {
+pub(crate) fn wm_support_friction(block: &str) -> f64 {
     block_behaviour_facts()
         .map(|facts| f64::from(facts.friction_of(block)))
         .unwrap_or(f64::from(
@@ -1289,7 +1289,7 @@ fn wm_boat_terminal_speed(friction: f64) -> f64 {
 /// — a binary fluid probe reporting anything lower would otherwise integrate a
 /// constant `-0.0277` blocks/tick instead of resting. A hull under the surface
 /// takes the fixed `0.01`; every other status adds no buoyancy.
-fn wm_boat_lift(status: WmBoatStatus, submerged_fraction: f64) -> f64 {
+pub(crate) fn wm_boat_lift(status: WmBoatStatus, submerged_fraction: f64) -> f64 {
     match status {
         WmBoatStatus::InWater => submerged_fraction.clamp(WM_BOAT_REST_D1, 1.0),
         #[cfg(all(test, megu_vanilla_data))]
@@ -1302,7 +1302,7 @@ fn wm_boat_lift(status: WmBoatStatus, submerged_fraction: f64) -> f64 {
 /// buoyancy term: `v = (vx*f, vy + buoyTerm, vz*f)` and `deltaRotation *= f`;
 /// when `lift > 0` the y term is rescaled by 0.75 after the buoyancy kick.
 /// Returns `(velocity, damped_delta_rotation)`.
-fn wm_boat_float_tick(
+pub(crate) fn wm_boat_float_tick(
     status: WmBoatStatus,
     land_friction: f64,
     gravity: f64,
@@ -1321,11 +1321,11 @@ fn wm_boat_float_tick(
 
 /// Paddle flags from `ServerboundPaddleBoatPacket` / steering input.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct WmBoatInput {
-    left: bool,
-    right: bool,
-    up: bool,
-    down: bool,
+pub(crate) struct WmBoatInput {
+    pub(crate) left: bool,
+    pub(crate) right: bool,
+    pub(crate) up: bool,
+    pub(crate) down: bool,
 }
 
 const WM_BOAT_PADDLE_YAW: f64 = 1.0;
@@ -1351,7 +1351,7 @@ impl WmBoatMotion {
     /// 0.005. The hull yaw advances first and the thrust follows the *new* yaw.
     /// Vanilla returns early without a controlling passenger, which the caller
     /// models by not steering an empty hull.
-    fn control(&mut self, input: WmBoatInput) {
+    pub(crate) fn control(&mut self, input: WmBoatInput) {
         let mut thrust = 0.0;
         if input.left {
             self.delta_rot -= WM_BOAT_PADDLE_YAW;
@@ -1379,7 +1379,7 @@ impl WmBoatMotion {
     /// (`-7.0E-4` in flowing water, `-gravity` otherwise), and a positive
     /// buoyancy term `lift` adds `lift * (g / 0.65)` before the whole y term is
     /// scaled by 0.75.
-    fn float(&mut self, status: WmBoatStatus, land_friction: f64, gravity: f64, lift: f64) {
+    pub(crate) fn float(&mut self, status: WmBoatStatus, land_friction: f64, gravity: f64, lift: f64) {
         let friction = wm_boat_friction(status, land_friction);
         let buoy_term = if status == WmBoatStatus::UnderFlowingWater {
             WM_BOAT_FLOWING_SINK
@@ -1400,7 +1400,7 @@ impl WmBoatMotion {
 
 /// One `controlBoat` step over a hull whose yaw is already its own (not the
 /// driver's look). Returns `(yaw, delta_rot, vel)`.
-fn wm_boat_control_tick(
+pub(crate) fn wm_boat_control_tick(
     input: WmBoatInput,
     yaw: f64,
     delta_rot: f64,
@@ -1423,7 +1423,7 @@ fn wm_minecart_max_speed(in_water: bool) -> f64 {
 
 /// `applyNaturalSlowdown` (cot.t): `v *= (d, 0, d)` with `d = 0.997` when a
 /// passenger rides, else `0.96`; under water every axis takes a further 0.95.
-fn wm_minecart_slowdown(has_passenger: bool, in_water: bool, vel: [f64; 3]) -> [f64; 3] {
+pub(crate) fn wm_minecart_slowdown(has_passenger: bool, in_water: bool, vel: [f64; 3]) -> [f64; 3] {
     let damp = if has_passenger { 0.997 } else { 0.96 };
     let mut next = [vel[0] * damp, 0.0, vel[2] * damp];
     if in_water {
@@ -1443,7 +1443,7 @@ fn wm_minecart_slope_boost(in_water: bool) -> f64 {
 
 /// The straight `RailShape`s that can give the powered-rail static kick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WmRailShape {
+pub(crate) enum WmRailShape {
     NorthSouth,
     EastWest,
     Other,
@@ -1452,7 +1452,7 @@ enum WmRailShape {
 /// Powered-rail tail of `moveAlongTrack` (cot.c): at speed above 0.01 the cart
 /// gains 0.06 along its own direction; a standing cart is kicked 0.02 away
 /// from a redstone-conductor wall along the rail axis.
-fn wm_minecart_powered_boost(
+pub(crate) fn wm_minecart_powered_boost(
     vx: f64,
     vz: f64,
     shape: WmRailShape,
@@ -1491,7 +1491,7 @@ fn wm_minecart_powered_boost(
 
 /// An unpowered powered-rail brakes the cart (`$$7` in cot.c): below 0.03
 /// blocks/tick it stops dead, otherwise half the horizontal speed is shed.
-fn wm_minecart_rail_brake(vx: f64, vz: f64) -> (f64, f64) {
+pub(crate) fn wm_minecart_rail_brake(vx: f64, vz: f64) -> (f64, f64) {
     if vx.hypot(vz) < 0.03 {
         (0.0, 0.0)
     } else {
@@ -1501,7 +1501,7 @@ fn wm_minecart_rail_brake(vx: f64, vz: f64) -> (f64, f64) {
 
 /// `moveAlongTrack`'s move call: horizontal velocity (0.75x while ridden) is
 /// clamped to the per-tick max speed; y is carried by the rail, not velocity.
-fn wm_minecart_rail_move(
+pub(crate) fn wm_minecart_rail_move(
     vx: f64,
     vz: f64,
     has_passenger: bool,
@@ -1516,7 +1516,7 @@ fn wm_minecart_rail_move(
 }
 
 /// `DetectorRailBlock`: emits 15 while a minecart stands on it.
-fn wm_detector_rail_signal(occupied: bool) -> u8 {
+pub(crate) fn wm_detector_rail_signal(occupied: bool) -> u8 {
     if occupied {
         15
     } else {
@@ -1534,7 +1534,7 @@ fn wm_boost_total_ticks(roll_0_840: u32) -> u32 {
 
 const WM_BOOST_MAX: f64 = 1.0 + 1.15;
 
-fn wm_boost_multiplier(elapsed: u32, total: u32) -> f64 {
+pub(crate) fn wm_boost_multiplier(elapsed: u32, total: u32) -> f64 {
     if total == 0 {
         return 0.0;
     }
@@ -1546,7 +1546,7 @@ fn wm_boost_multiplier(elapsed: u32, total: u32) -> f64 {
 const WM_PIG_BASE_SPEED: f64 = 0.25;
 const WM_PIG_RIDE_FACTOR: f64 = 0.225;
 
-fn wm_pig_ride_speed(movement_speed: f64, boost_multiplier: f64) -> f64 {
+pub(crate) fn wm_pig_ride_speed(movement_speed: f64, boost_multiplier: f64) -> f64 {
     movement_speed * WM_PIG_RIDE_FACTOR * boost_multiplier
 }
 
@@ -1557,20 +1557,20 @@ const WM_STRIDER_BASE_SPEED: f64 = 0.175;
 const WM_STRIDER_COLD_FACTOR: f64 = 0.35;
 const WM_STRIDER_WARM_FACTOR: f64 = 0.55;
 
-fn wm_strider_ride_speed(movement_speed: f64, cold: bool, boost_multiplier: f64) -> f64 {
+pub(crate) fn wm_strider_ride_speed(movement_speed: f64, cold: bool, boost_multiplier: f64) -> f64 {
     movement_speed * if cold { WM_STRIDER_COLD_FACTOR } else { WM_STRIDER_WARM_FACTOR }
         * boost_multiplier
 }
 
 /// Strider lava buoyancy (ckq): inside lava `v *= 0.5` then +0.05 to y.
-fn wm_strider_lava_buoyancy(vel: [f64; 3]) -> [f64; 3] {
+pub(crate) fn wm_strider_lava_buoyancy(vel: [f64; 3]) -> [f64; 3] {
     [vel[0] * 0.5, vel[1] * 0.5 + 0.05, vel[2] * 0.5]
 }
 
 /// `AbstractHorse.handleStartJump` (chi.b(int)): the client's 0..=100 jump
 /// meter clamps negatives to 0, maps <90 onto 0.4..0.8 and >=90 to 1.0.
 /// Shared by every AbstractHorse descendant (horses, donkeys, mules, camels).
-fn wm_horse_jump_scale(charge: i32) -> f64 {
+pub(crate) fn wm_horse_jump_scale(charge: i32) -> f64 {
     let charge = charge.max(0);
     if charge >= 90 {
         1.0
@@ -1581,7 +1581,7 @@ fn wm_horse_jump_scale(charge: i32) -> f64 {
 
 /// `executeRidersJump` vertical term: `getCustomJump() * scale *
 /// getBlockJumpFactor() + getJumpBoostPower()`.
-fn wm_horse_jump_velocity(
+pub(crate) fn wm_horse_jump_velocity(
     jump_strength: f64,
     scale: f64,
     block_jump_factor: f64,
@@ -1592,13 +1592,13 @@ fn wm_horse_jump_velocity(
 
 /// `LivingEntity.getJumpBoostPower`: `0.1 * (amplifier + 1)` while the jump
 /// boost effect is active.
-fn wm_jump_boost_power(amplifier: Option<i32>) -> f64 {
+pub(crate) fn wm_jump_boost_power(amplifier: Option<i32>) -> f64 {
     amplifier.map_or(0.0, |amp| 0.1 * (amp as f64 + 1.0))
 }
 
 /// The horizontal kick `executeRidersJump` adds while the rider steers forward
 /// (`vec3.z > 0`): `(-0.4 * sin(yaw) * scale, 0, 0.4 * cos(yaw) * scale)`.
-fn wm_horse_jump_horizontal(yaw: f64, scale: f64) -> (f64, f64) {
+pub(crate) fn wm_horse_jump_horizontal(yaw: f64, scale: f64) -> (f64, f64) {
     let rad = yaw.to_radians();
     (-0.4 * rad.sin() * scale, 0.4 * rad.cos() * scale)
 }
@@ -1616,24 +1616,24 @@ fn wm_horse_spawn_movement_speed(rolls: [f64; 3]) -> f64 {
 }
 
 #[derive(Default)]
-struct MountRegistry {
-    kinds: HashMap<i32, VehicleKind>,
-    positions: HashMap<i32, [f64; 3]>,
-    passengers: HashMap<i32, Vec<i32>>, // vehicle eid -> seat order
-    vehicle_of: HashMap<i32, i32>,      // passenger eid -> vehicle eid
+pub(crate) struct MountRegistry {
+    pub(crate) kinds: HashMap<i32, VehicleKind>,
+    pub(crate) positions: HashMap<i32, [f64; 3]>,
+    pub(crate) passengers: HashMap<i32, Vec<i32>>, // vehicle eid -> seat order
+    pub(crate) vehicle_of: HashMap<i32, i32>,      // passenger eid -> vehicle eid
 }
 
 impl MountRegistry {
-    fn register_vehicle(&mut self, eid: i32, kind: VehicleKind, pos: [f64; 3]) {
+    pub(crate) fn register_vehicle(&mut self, eid: i32, kind: VehicleKind, pos: [f64; 3]) {
         self.kinds.insert(eid, kind);
         self.positions.insert(eid, pos);
     }
 
-    fn register_rider(&mut self, eid: i32, pos: [f64; 3]) {
+    pub(crate) fn register_rider(&mut self, eid: i32, pos: [f64; 3]) {
         self.positions.insert(eid, pos);
     }
 
-    fn mount(&mut self, vehicle: i32, passenger: i32) -> Result<(), MountError> {
+    pub(crate) fn mount(&mut self, vehicle: i32, passenger: i32) -> Result<(), MountError> {
         if vehicle == passenger {
             return Err(MountError::SelfMount);
         }
@@ -1666,7 +1666,7 @@ impl MountRegistry {
     }
 
     // Returns the safe dismount position (vehicle pos + lateral offset).
-    fn dismount(&mut self, passenger: i32) -> Option<[f64; 3]> {
+    pub(crate) fn dismount(&mut self, passenger: i32) -> Option<[f64; 3]> {
         let vehicle = self.vehicle_of.remove(&passenger)?;
         if let Some(seats) = self.passengers.get_mut(&vehicle) {
             seats.retain(|&e| e != passenger);
@@ -1678,12 +1678,12 @@ impl MountRegistry {
         Some(at)
     }
 
-    fn passengers_of(&self, vehicle: i32) -> &[i32] {
+    pub(crate) fn passengers_of(&self, vehicle: i32) -> &[i32] {
         self.passengers.get(&vehicle).map(Vec::as_slice).unwrap_or(&[])
     }
 
     // `ClientboundSetPassengersPacket` body: VarInt vehicle, VarInt count, ids.
-    fn encode_set_passengers(&self, vehicle: i32) -> Vec<u8> {
+    pub(crate) fn encode_set_passengers(&self, vehicle: i32) -> Vec<u8> {
         let seats = self.passengers_of(vehicle);
         let mut p = Vec::new();
         write_varint(&mut p, i64::from(vehicle));
@@ -1700,7 +1700,7 @@ impl MountRegistry {
     // vehicle moves and every seated passenger is re-seated at its attachment
     // offset; the returned carry_delta feeds ac_note_carried_motion for the
     // controlling passenger so vehicle motion never trips the mover check.
-    fn step_vehicle_move(
+    pub(crate) fn step_vehicle_move(
         &mut self,
         vehicle: i32,
         pkt: &MoveVehiclePacket,
@@ -1745,30 +1745,30 @@ impl MountRegistry {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum VehicleReject {
+pub(crate) enum VehicleReject {
     UnknownVehicle,
     TooQuickly,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct VehicleMoveStep {
-    carry_delta: (f64, f64, f64),
-    passengers_moved: usize,
-    pos: [f64; 3],
+pub(crate) struct VehicleMoveStep {
+    pub(crate) carry_delta: (f64, f64, f64),
+    pub(crate) passengers_moved: usize,
+    pub(crate) pos: [f64; 3],
 }
 
 // `ServerboundMoveVehiclePacket` (C2S 0x1e): x,y,z f64 + yaw,pitch f32.
 // Non-finite coordinates are the vanilla invalid_vehicle_movement disconnect.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct MoveVehiclePacket {
-    x: f64,
-    y: f64,
-    z: f64,
-    yaw: f32,
-    pitch: f32,
+pub(crate) struct MoveVehiclePacket {
+    pub(crate) x: f64,
+    pub(crate) y: f64,
+    pub(crate) z: f64,
+    pub(crate) yaw: f32,
+    pub(crate) pitch: f32,
 }
 
-fn decode_move_vehicle(b: &[u8]) -> Option<MoveVehiclePacket> {
+pub(crate) fn decode_move_vehicle(b: &[u8]) -> Option<MoveVehiclePacket> {
     if b.len() != 32 {
         return None;
     }
@@ -1785,12 +1785,12 @@ fn decode_move_vehicle(b: &[u8]) -> Option<MoveVehiclePacket> {
 
 // `ServerboundPaddleBoatPacket` (C2S 0x1f): two bools.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct PaddleBoatPacket {
-    left: bool,
-    right: bool,
+pub(crate) struct PaddleBoatPacket {
+    pub(crate) left: bool,
+    pub(crate) right: bool,
 }
 
-fn decode_paddle_boat(b: &[u8]) -> Option<PaddleBoatPacket> {
+pub(crate) fn decode_paddle_boat(b: &[u8]) -> Option<PaddleBoatPacket> {
     (b.len() == 2).then(|| PaddleBoatPacket {
         left: b[0] != 0,
         right: b[1] != 0,
@@ -1800,14 +1800,14 @@ fn decode_paddle_boat(b: &[u8]) -> Option<PaddleBoatPacket> {
 // `ServerboundPlayerInputPacket` (C2S 0x26): f32 sideways, f32 forward, u8
 // flags — bit0 jump, bit1 unmount/shift.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct PlayerInputPacket {
-    sideways: f32,
-    forward: f32,
-    jump: bool,
-    unmount: bool,
+pub(crate) struct PlayerInputPacket {
+    pub(crate) sideways: f32,
+    pub(crate) forward: f32,
+    pub(crate) jump: bool,
+    pub(crate) unmount: bool,
 }
 
-fn decode_player_input(b: &[u8]) -> Option<PlayerInputPacket> {
+pub(crate) fn decode_player_input(b: &[u8]) -> Option<PlayerInputPacket> {
     (b.len() == 9).then(|| {
         let sideways = f32::from_be_bytes(b[0..4].try_into().unwrap_or_default());
         let forward = f32::from_be_bytes(b[4..8].try_into().unwrap_or_default());
@@ -1822,7 +1822,7 @@ fn decode_player_input(b: &[u8]) -> Option<PlayerInputPacket> {
 }
 
 #[cfg(test)]
-fn decode_set_passengers(b: &[u8]) -> Option<(i32, Vec<i32>)> {
+pub(crate) fn decode_set_passengers(b: &[u8]) -> Option<(i32, Vec<i32>)> {
     let mut rest = b;
     let vehicle = read_protocol_i32(&mut rest)?;
     let count = read_protocol_i32(&mut rest)?;

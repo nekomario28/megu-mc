@@ -1779,7 +1779,7 @@ fn apply_fishing_enchants(c: &Client) {
 
 /// Protocol 767 play clientbound packet 0x04 `award_stats` payload.
 /// The network layer supplies the packet id and length framing.
-fn encode_award_stats_0x04(entries: &[(u8, i32, i32)]) -> Vec<u8> {
+pub(crate) fn encode_award_stats_0x04(entries: &[(u8, i32, i32)]) -> Vec<u8> {
     let mut payload = Vec::new();
     write_varint(&mut payload, entries.len() as i64);
     for &(category, stat_id, value) in entries {

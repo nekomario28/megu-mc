@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 // Thin root host shim for the extracted pure `megu-redstone` crate: the live
 // process-global moving-piston records and the live output-signal wake-up.
-
-use crate::block_registry::{BReg, Support};
-use std::cmp::Reverse;
-use std::collections::{BTreeSet as RsBTreeSet, VecDeque};
+use super::*;
+pub(crate) use crate::block_registry::{BReg, Support};
+pub(crate) use std::collections::{BTreeSet as RsBTreeSet, VecDeque};
 
 pub(crate) use megu_redstone::*;
 
@@ -29,10 +28,10 @@ impl RsWorldDim for LiveRedstoneWorld<'_> {
 /// behaviour.
 #[derive(Default)]
 pub(crate) struct LivePistonMarks {
-    moving: BTreeMap<(Option<crate::worldgen::DimId>, RsPos), RsMovingPistonBe>,
+    pub(crate) moving: BTreeMap<(Option<crate::worldgen::DimId>, RsPos), RsMovingPistonBe>,
 }
 
-fn live_piston_marks() -> &'static Mutex<LivePistonMarks> {
+pub(crate) fn live_piston_marks() -> &'static Mutex<LivePistonMarks> {
     &server_stores_root().live_piston_marks
 }
 
@@ -41,7 +40,7 @@ impl LivePistonMarks {
     /// game tick; the entity is gone once progress reaches 1.0. `now` is the
     /// host's server-tick index — each server tick advances game time by
     /// `GAME_TICKS_PER_TICK` game ticks.
-    fn moving_at(
+    pub(crate) fn moving_at(
         &mut self,
         dim: Option<crate::worldgen::DimId>,
         pos: RsPos,
@@ -67,7 +66,7 @@ impl LivePistonMarks {
         Some(be.projection())
     }
 
-    fn mark(&mut self, dim: Option<crate::worldgen::DimId>, pos: RsPos, be: RsMovingPistonBe) {
+    pub(crate) fn mark(&mut self, dim: Option<crate::worldgen::DimId>, pos: RsPos, be: RsMovingPistonBe) {
         // Stale-record sweep: a flight lasts ~3 game ticks, so anything stamped
         // more than ~4 game ticks (in the host's server ticks) before this mark
         // is a leak, not a flight.
@@ -77,20 +76,20 @@ impl LivePistonMarks {
         self.moving.insert((dim, pos), be);
     }
 
-    fn take(&mut self, dim: Option<crate::worldgen::DimId>, pos: RsPos) -> Option<RsMovingPistonBe> {
+    pub(crate) fn take(&mut self, dim: Option<crate::worldgen::DimId>, pos: RsPos) -> Option<RsMovingPistonBe> {
         self.moving.remove(&(dim, pos))
     }
 
     /// Whether a `moving_piston` block entity record exists at `pos` —
     /// `MovingPistonBlock.useWithoutItem`'s `getBlockEntity(pos) == null`
     /// check: only a cell whose entity is gone is removed on click.
-    fn present(&self, dim: Option<crate::worldgen::DimId>, pos: RsPos) -> bool {
+    pub(crate) fn present(&self, dim: Option<crate::worldgen::DimId>, pos: RsPos) -> bool {
         self.moving.contains_key(&(dim, pos))
     }
 
     /// Forget any record at `pos` without landing it — `MovingPistonBlock`'s
     /// block-entity dies with a genuine block-identity replacement.
-    fn clear(&mut self, dim: Option<crate::worldgen::DimId>, pos: RsPos) {
+    pub(crate) fn clear(&mut self, dim: Option<crate::worldgen::DimId>, pos: RsPos) {
         self.moving.remove(&(dim, pos));
     }
 }
@@ -226,11 +225,11 @@ pub(crate) fn update_neighbour_for_output_signal(dim: crate::worldgen::DimId, po
 }
 
 
-fn redstone_component(reg: &BReg, state: u32) -> bool {
+pub(crate) fn redstone_component(reg: &BReg, state: u32) -> bool {
     block_behaviour_facts().is_some_and(|facts| facts.is_redstone_component(reg.name_of(state)))
 }
 
-fn nearby_redstone(reg: &BReg, dim: DimId, RsPos(x, y, z): RsPos) -> bool {
+pub(crate) fn nearby_redstone(reg: &BReg, dim: DimId, RsPos(x, y, z): RsPos) -> bool {
     // Live devices are usually in the edit overlay; check that small
     // neighborhood first and fall back to `block_at_dim` when the overlay
     // chunk is missing (e.g., worldgen-placed temple/city/chamber redstone).

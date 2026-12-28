@@ -5,7 +5,7 @@
 // item here lives in the same crate module as commands_core.rs. The single
 // dispatch entry point is `exec_p3b_command`: wiring the five commands into the
 // command match is a five-line drop-in once the parallel lanes land.
-
+pub(crate) use super::*;
 // ---------------------------------------------------------------------------
 // Teams (Vanilla 1.21.1 PlayerTeam) + protocol-767 S2C 0x60 SetPlayerTeam.
 // ---------------------------------------------------------------------------
@@ -24,52 +24,52 @@ fn chat_formatting_id(name: &str) -> Option<i32> {
 
 /// The serialized `ChatFormatting` spelling of an id, the string `scoreboard.dat`'s `TeamColor`
 /// carries, or `None` for an id the artifact does not name.
-fn team_formatting_name(id: usize) -> Option<&'static str> {
+pub(crate) fn team_formatting_name(id: usize) -> Option<&'static str> {
     crate::block_behaviour_facts().and_then(|facts| facts.chat_formatting_name(id))
 }
 
 /// A named colour or `reset`. Formatting codes 16..=20 are not team colours.
-fn team_color_id(name: &str) -> Option<i32> {
+pub(crate) fn team_color_id(name: &str) -> Option<i32> {
     let id = chat_formatting_id(name)?;
     ((0..=15).contains(&id) || id == 21).then_some(id)
 }
 
 /// Whether `name` is one of vanilla's 16 named `ChatFormatting` colours — the set the
 /// `teamkill.<color>` and `killedByTeam.<color>` criteria iterate.
-fn is_team_color_name(name: &str) -> bool {
+pub(crate) fn is_team_color_name(name: &str) -> bool {
     team_color_id(name).is_some_and(|id| id != 21)
 }
 
 /// `Team.Visibility` serialised names, enum order.
-const TEAM_NAMETAG_VISIBILITIES: [&str; 4] =
+pub(crate) const TEAM_NAMETAG_VISIBILITIES: [&str; 4] =
     ["always", "never", "hideForOtherTeams", "hideForOwnTeam"];
 /// `Team.Visibility` serialised names for `deathMessageVisibility` — the same
 /// four values as `nametagVisibility`, a separate team setting.
-const TEAM_DEATH_MESSAGE_VISIBILITIES: [&str; 4] =
+pub(crate) const TEAM_DEATH_MESSAGE_VISIBILITIES: [&str; 4] =
     ["always", "never", "hideForOtherTeams", "hideForOwnTeam"];
 /// `Team.CollisionRule` serialised names, enum order.
-const TEAM_COLLISION_RULES: [&str; 4] =
+pub(crate) const TEAM_COLLISION_RULES: [&str; 4] =
     ["always", "never", "pushOtherTeams", "pushOwnTeam"];
 
 /// One vanilla `PlayerTeam`. `display_name`/`prefix`/`suffix` are kept as plain
 /// text and serialised as `{"text": ...}` NBT components on the wire.
 #[derive(Clone, Debug, PartialEq)]
-struct Team {
-    name: String,
-    display_name: String,
+pub(crate) struct Team {
+    pub(crate) name: String,
+    pub(crate) display_name: String,
     /// `ChatFormatting` id 0..=21; `team add` starts at 21 (`reset`).
-    color: i32,
-    friendly_fire: bool,
-    see_friendly_invisibles: bool,
-    nametag_visibility: String,
-    collision_rule: String,
-    prefix: String,
-    suffix: String,
-    members: BTreeSet<String>,
+    pub(crate) color: i32,
+    pub(crate) friendly_fire: bool,
+    pub(crate) see_friendly_invisibles: bool,
+    pub(crate) nametag_visibility: String,
+    pub(crate) collision_rule: String,
+    pub(crate) prefix: String,
+    pub(crate) suffix: String,
+    pub(crate) members: BTreeSet<String>,
 }
 
 impl Team {
-    fn new(name: &str, display_name: Option<&str>) -> Team {
+    pub(crate) fn new(name: &str, display_name: Option<&str>) -> Team {
         Team {
             name: name.to_owned(),
             display_name: display_name.unwrap_or(name).to_owned(),
@@ -94,20 +94,20 @@ impl Team {
 /// allows a score holder to sit on at most one team at a time: `join` removes
 /// the member from any prior team first.
 #[derive(Default)]
-struct TeamRegistry {
-    teams: BTreeMap<String, Team>,
-    member_team: HashMap<String, String>,
+pub(crate) struct TeamRegistry {
+    pub(crate) teams: BTreeMap<String, Team>,
+    pub(crate) member_team: HashMap<String, String>,
 }
 
 impl TeamRegistry {
-    fn add(&mut self, name: &str, display_name: Option<&str>) -> Result<(), String> {
+    pub(crate) fn add(&mut self, name: &str, display_name: Option<&str>) -> Result<(), String> {
         if self.teams.contains_key(name) {
             return Err(format!("A team already exists with the name '{name}'"));
         }
         self.teams.insert(name.to_owned(), Team::new(name, display_name));
         Ok(())
     }
-    fn remove(&mut self, name: &str) -> Result<Team, String> {
+    pub(crate) fn remove(&mut self, name: &str) -> Result<Team, String> {
         let team = self
             .teams
             .remove(name)
@@ -117,7 +117,7 @@ impl TeamRegistry {
         }
         Ok(team)
     }
-    fn empty(&mut self, name: &str) -> Result<Vec<String>, String> {
+    pub(crate) fn empty(&mut self, name: &str) -> Result<Vec<String>, String> {
         let team = self
             .teams
             .get_mut(name)
@@ -133,7 +133,7 @@ impl TeamRegistry {
         Ok(members)
     }
     /// Returns the team the member was removed from, if any.
-    fn join(&mut self, name: &str, member: &str) -> Result<Option<String>, String> {
+    pub(crate) fn join(&mut self, name: &str, member: &str) -> Result<Option<String>, String> {
         if member.is_empty() || member.chars().count() > 40 {
             return Err(format!("'{member}' is not a valid member name"));
         }
@@ -156,7 +156,7 @@ impl TeamRegistry {
         Ok(previous)
     }
     /// Returns the team left, or an error when the member was on no team.
-    fn leave(&mut self, member: &str) -> Result<String, String> {
+    pub(crate) fn leave(&mut self, member: &str) -> Result<String, String> {
         let Some(old) = self.member_team.remove(member) else {
             return Err(format!("{member} is not on a team"));
         };
@@ -165,22 +165,22 @@ impl TeamRegistry {
         }
         Ok(old)
     }
-    fn list(&self) -> Vec<&Team> {
+    pub(crate) fn list(&self) -> Vec<&Team> {
         self.teams.values().collect()
     }
-    fn get(&self, name: &str) -> Option<&Team> {
+    pub(crate) fn get(&self, name: &str) -> Option<&Team> {
         self.teams.get(name)
     }
-    fn get_mut(&mut self, name: &str) -> Option<&mut Team> {
+    pub(crate) fn get_mut(&mut self, name: &str) -> Option<&mut Team> {
         self.teams.get_mut(name)
     }
-    fn team_of(&self, member: &str) -> Option<&str> {
+    pub(crate) fn team_of(&self, member: &str) -> Option<&str> {
         self.member_team.get(member).map(String::as_str)
     }
     /// A `TeamMessage`: the sender must be on a team; every member (including
     /// the sender) gets the `[team] <sender> message` line. Returned as
     /// (recipient, text) pairs so the caller decides how to deliver them.
-    fn teammsg(&self, sender: &str, message: &str) -> Result<Vec<(String, String)>, String> {
+    pub(crate) fn teammsg(&self, sender: &str, message: &str) -> Result<Vec<(String, String)>, String> {
         let Some(team_name) = self.team_of(sender) else {
             return Err("You are not in a team".to_owned());
         };
@@ -200,7 +200,7 @@ impl TeamRegistry {
     }
 }
 
-fn team_death_message_visibility(team: &str) -> String {
+pub(crate) fn team_death_message_visibility(team: &str) -> String {
     team_death_message_visibilities()
         .get(team)
         .cloned()
@@ -209,7 +209,7 @@ fn team_death_message_visibility(team: &str) -> String {
 
 /// `@a[team=...]` / `spreadplayers respectTeams` hook: the single team a member
 /// belongs to. Selector lanes read this when wiring `candidate.team`.
-fn p3b_team_of(member: &str) -> Option<String> {
+pub(crate) fn p3b_team_of(member: &str) -> Option<String> {
     teams()
         .team_of(member)
         .map(str::to_owned)
@@ -291,24 +291,24 @@ struct P3bReader<'a> {
 }
 
 impl<'a> P3bReader<'a> {
-    fn new(data: &'a [u8]) -> Self {
+    pub(crate) fn new(data: &'a [u8]) -> Self {
         P3bReader { data, p: 0 }
     }
-    fn done(&self) -> bool {
+    pub(crate) fn done(&self) -> bool {
         self.p == self.data.len()
     }
-    fn byte(&mut self) -> Option<u8> {
+    pub(crate) fn byte(&mut self) -> Option<u8> {
         let b = *self.data.get(self.p)?;
         self.p += 1;
         Some(b)
     }
-    fn varint(&mut self) -> Option<i64> {
+    pub(crate) fn varint(&mut self) -> Option<i64> {
         let (v, used) = megu_core::varint::read_varint_i32(&self.data[self.p..]).ok()?;
         self.p += used;
         Some(i64::from(v as u32))
     }
     #[cfg(all(test, megu_vanilla_data))]
-    fn utf(&mut self) -> Option<String> {
+    pub(crate) fn utf(&mut self) -> Option<String> {
         let data = self.data;
         let (s, used) = megu_core::varint::read_mc_string(&data[self.p..], 1 << 20).ok()?;
         self.p += used;
@@ -318,7 +318,7 @@ impl<'a> P3bReader<'a> {
     /// holding `{"text": s}` (what the encoder emits) or a bare TAG_String.
     /// Other members are skipped through the shared wire skip so extras decode.
     #[cfg(all(test, megu_vanilla_data))]
-    fn nbt_text(&mut self) -> Option<String> {
+    pub(crate) fn nbt_text(&mut self) -> Option<String> {
         let tag = self.byte()?;
         match tag {
             8 => {
@@ -433,7 +433,7 @@ fn p3b_broadcast_team_packet(payload: Vec<u8>) {
 /// The `board` reference comes from the caller's existing `scoreboard()`
 /// guard — this function must not re-lock it (the session holds it across the
 /// send).
-fn encode_join_scoreboard_and_teams_packets(
+pub(crate) fn encode_join_scoreboard_and_teams_packets(
     player_uuid: &[u8; 16],
     board: &ScoreboardEngine,
 ) -> Vec<WorldMechanismsPacket> {
@@ -482,21 +482,21 @@ fn encode_join_scoreboard_and_teams_packets(
 /// sprint override state. No wall clock is read anywhere in the controller —
 /// `should_run_game_tick` consumes the queued step/sprint counters and the
 /// caller paces the loop by `tick_interval_nanos`.
-struct TickController {
+pub(crate) struct TickController {
     /// Ticks per second; vanilla clamps `setTickRate` to >= 1.0 and the command
     /// argument caps it at 10000.0.
-    tick_rate: f32,
-    frozen: bool,
+    pub(crate) tick_rate: f32,
+    pub(crate) frozen: bool,
     /// Ticks queued by `/tick step`; consumed only while frozen.
-    step_remaining: i32,
+    pub(crate) step_remaining: i32,
     /// Ticks queued by `/tick sprint`; consumed regardless of frozen.
-    sprint_remaining: i32,
+    pub(crate) sprint_remaining: i32,
     /// Vanilla `finishTickSprint`: stop the sprint on the next tick boundary.
-    sprint_stop: bool,
+    pub(crate) sprint_stop: bool,
     /// Rolling tick-time statistics for `/tick query`: bounded reservoir so the
     /// report tracks recent history instead of the server's whole lifetime.
-    mspt_count: u64,
-    mspt_sum_ns: u128,
+    pub(crate) mspt_count: u64,
+    pub(crate) mspt_sum_ns: u128,
 }
 
 impl TickController {
@@ -507,7 +507,7 @@ impl TickController {
     #[cfg(all(test, megu_vanilla_data))]
     const MSPT_WINDOW: u64 = 128;
 
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         TickController {
             tick_rate: 20.0,
             frozen: false,
@@ -532,7 +532,7 @@ impl TickController {
     /// `runsNormally` && sprint/step overrides, in vanilla's order: an active
     /// sprint wins over everything (frozen included), a normally-running game
     /// ticks, and a frozen game ticks only by consuming queued step ticks.
-    fn should_run_game_tick(&mut self) -> bool {
+    pub(crate) fn should_run_game_tick(&mut self) -> bool {
         if self.sprint_remaining > 0 {
             self.sprint_remaining -= 1;
             if self.sprint_stop {
@@ -593,12 +593,12 @@ impl TickController {
     }
 }
 
-fn tick_controller() -> &'static Mutex<TickController> {
+pub(crate) fn tick_controller() -> &'static Mutex<TickController> {
     &server_admin_store().tick_controller
 }
 
 /// `ClientboundTickingStatePacket` (S2C 0x71): BE f32 tick rate + frozen bool.
-fn ticking_state_packet(tick_rate: f32, is_frozen: bool) -> Vec<u8> {
+pub(crate) fn ticking_state_packet(tick_rate: f32, is_frozen: bool) -> Vec<u8> {
     let mut p = Vec::with_capacity(5);
     p.extend_from_slice(&tick_rate.to_be_bytes());
     p.push(u8::from(is_frozen));
@@ -617,7 +617,7 @@ fn decode_ticking_state(data: &[u8]) -> Option<(f32, bool)> {
 }
 
 /// `ClientboundTickingStepPacket` (S2C 0x72): VarInt tick steps.
-fn ticking_step_packet(tick_steps: i32) -> Vec<u8> {
+pub(crate) fn ticking_step_packet(tick_steps: i32) -> Vec<u8> {
     let mut p = Vec::new();
     write_varint(&mut p, i64::from(tick_steps));
     p
@@ -660,10 +660,10 @@ fn parse_tick_time_arg(arg: &str) -> Option<i32> {
 /// A hit from any `/locate` engine: block position plus the horizontal (or 3D,
 /// for biomes) distance that feeds the vanilla "… blocks away" suffix.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct LocateHit {
-    x: i32,
+pub(crate) struct LocateHit {
+    pub(crate) x: i32,
     y: i32,
-    z: i32,
+    pub(crate) z: i32,
     distance: i32,
 }
 
@@ -914,7 +914,7 @@ impl RegionCell {
         RegionCell(cx.div_euclid(spacing), cz.div_euclid(spacing))
     }
 
-    fn offset(self, dx: i32, dz: i32) -> RegionCell {
+    pub(crate) fn offset(self, dx: i32, dz: i32) -> RegionCell {
         RegionCell(self.0 + dx, self.1 + dz)
     }
 
@@ -926,7 +926,7 @@ impl RegionCell {
 
     /// `getPotentialStructureChunk(seed, probeX, probeZ)`: the set's candidate
     /// start chunk inside this cell.
-    fn candidate(
+    pub(crate) fn candidate(
         self,
         spread: structure_placement::RandomSpread,
         seed: u64,
@@ -985,7 +985,7 @@ impl P3bRingPositions {
     }
 
     /// The relocated ring chunks, relocating on first use.
-    fn chunks(
+    pub(crate) fn chunks(
         &mut self,
         g: &mut worldgen::Gen,
         set: &P3bStructureSet,
@@ -1306,7 +1306,7 @@ fn p3b_locate_distance(dist_sqr: f64) -> i32 {
 /// ender-eye toss read the reported block position and never the distance, and
 /// neither has a meaningful height, so the nearest-hit comparison runs at y 0.
 /// `/locate` uses [`locate_structure_spiral_at`] with the source's real height.
-fn locate_structure_spiral(
+pub(crate) fn locate_structure_spiral(
     dim: DimId,
     structure_or_tag: &str,
     x: i32,
@@ -1579,9 +1579,9 @@ fn locate_poi_nearest(
 /// and a `minecraft:default` sequence for bare `value`/`roll`; each is seeded
 /// from the world seed so the draws replay across restarts.
 #[derive(Default)]
-struct RandomSequenceStore {
+pub(crate) struct RandomSequenceStore {
     /// Sequence id -> xorshift64* state (same generator as `world_rng`).
-    sequences: BTreeMap<String, u64>,
+    pub(crate) sequences: BTreeMap<String, u64>,
 }
 
 /// One xorshift64* step — bit-identical to `world_rng::next_u64`, so a sequence
@@ -1617,7 +1617,7 @@ fn p3b_sequence_seed(base_seed: u64, name: &str, mix_name: bool) -> u64 {
 }
 
 impl RandomSequenceStore {
-    fn draw(&mut self, sequence: &str, world_seed: u64) -> u64 {
+    pub(crate) fn draw(&mut self, sequence: &str, world_seed: u64) -> u64 {
         let state = self
             .sequences
             .entry(sequence.to_owned())
@@ -1625,7 +1625,7 @@ impl RandomSequenceStore {
         p3b_xorshift64s(state)
     }
     /// `random reset <sequence|*>`; returns the human-readable reply.
-    fn reset(
+    pub(crate) fn reset(
         &mut self,
         sequence: &str,
         world_seed: u64,
@@ -1784,14 +1784,14 @@ fn p3b_world_seed() -> u64 {
 
 /// What a function's `return` produces in Vanilla 1.21.1.
 #[derive(Clone, Debug, PartialEq)]
-enum FunctionReturn {
+pub(crate) enum FunctionReturn {
     Value(i32),
     Fail,
     Run(String),
 }
 
 /// `/return <value>` | `/return fail` | `/return run <command>`.
-fn parse_return_command(args: &[&str]) -> Result<FunctionReturn, String> {
+pub(crate) fn parse_return_command(args: &[&str]) -> Result<FunctionReturn, String> {
     match args {
         [] => Err("usage: /return <value> | /return fail | /return run <command>".to_owned()),
         ["fail"] => Ok(FunctionReturn::Fail),
@@ -1812,7 +1812,7 @@ fn parse_return_command(args: &[&str]) -> Result<FunctionReturn, String> {
 /// args. Vanilla rejects the whole line when a variable is unbound or its name
 /// is not a legal macro variable — names are unquoted strings of
 /// `[A-Za-z0-9_.-]` (the charset datapack arguments use).
-fn expand_mcfunction_macro(
+pub(crate) fn expand_mcfunction_macro(
     line: &str,
     args: &BTreeMap<String, String>,
 ) -> Result<String, String> {
@@ -2644,7 +2644,7 @@ fn ride_command(ctx: &CmdCtx, args: &[&str]) -> String {
 // 0x52, verified against `proto/src/data_v767.rs` — payload VarInt eid.
 // ---------------------------------------------------------------------------
 
-const SET_CAMERA_PACKET_767: i64 = 0x52;
+pub(crate) const SET_CAMERA_PACKET_767: i64 = 0x52;
 
 fn spectate_command(ctx: &CmdCtx, args: &[&str]) -> String {
     const USAGE: &str = "usage: /spectate [<target>] [<player>]";
@@ -3039,7 +3039,7 @@ fn place_template_args(tail: &[&str]) -> Result<TemplatePlacement, Option<String
 
 /// The one entry point the command match in `commands_core.rs` calls for every
 /// P3-B command name. Kept narrow on purpose: a drop-in arm per command.
-fn exec_p3b_command(ctx: &CmdCtx, cmd: &str, args: &[&str], s: &mut Option<&Client>) -> String {
+pub(crate) fn exec_p3b_command(ctx: &CmdCtx, cmd: &str, args: &[&str], s: &mut Option<&Client>) -> String {
     match cmd {
         "team" => team_command(ctx, args),
         "teammsg" | "tm" => teammsg_command(ctx, args),
@@ -3064,7 +3064,7 @@ fn exec_p3b_command(ctx: &CmdCtx, cmd: &str, args: &[&str], s: &mut Option<&Clie
 /// pipeline records tick durations and per-chunk subsystem work into this one
 /// store; `/profile` renders the same live instance, so the report a level-4
 /// operator reads always reflects real server state.
-fn live_hotspot_profiler() -> &'static Mutex<ServerHotspotProfiler> {
+pub(crate) fn live_hotspot_profiler() -> &'static Mutex<ServerHotspotProfiler> {
     &server_diagnostics_store().hotspot_profiler
 }
 
@@ -3072,7 +3072,7 @@ fn live_hotspot_profiler() -> &'static Mutex<ServerHotspotProfiler> {
 /// lives outside this lane's files, so the gate is re-checked inside the
 /// handler: a level-2/3 operator — and therefore a level-2 `.mcfunction` frame
 /// too — is refused with the same reply the outer permission gate produces.
-fn run_profile_command(level: u8, args: &[&str]) -> String {
+pub(crate) fn run_profile_command(level: u8, args: &[&str]) -> String {
     if level < 4 {
         return "You do not have permission to run that command".into();
     }
@@ -3096,7 +3096,7 @@ fn run_profile_command(level: u8, args: &[&str]) -> String {
 
 /// Protocol 767 clientbound `transfer` — `proto/src/data_v767.rs` lists it as
 /// `(Play, Clientbound, "transfer", 0x73)`.
-const TRANSFER_PACKET_ID: i64 = 0x73;
+pub(crate) const TRANSFER_PACKET_ID: i64 = 0x73;
 
 /// A `String` field on the wire must be non-empty and bounded; control
 /// characters, whitespace and NUL have no business in a hostname either, so
@@ -3106,7 +3106,7 @@ fn transfer_hostname_valid(host: &str) -> bool {
 }
 
 /// `[String host][VarInt port]` — the full clientbound `transfer` body.
-fn transfer_packet(host: &str, port: u16) -> Vec<u8> {
+pub(crate) fn transfer_packet(host: &str, port: u16) -> Vec<u8> {
     let mut payload = Vec::with_capacity(host.len() + 6);
     write_str(&mut payload, host);
     write_varint(&mut payload, i64::from(port));
@@ -3116,7 +3116,7 @@ fn transfer_packet(host: &str, port: u16) -> Vec<u8> {
 /// Vanilla `/transfer` is a level-3 literal (`requires(source.hasPermission(3))`).
 /// Like `/profile` the level is re-checked here: a level-2 operator or
 /// `.mcfunction` frame must never reach the packet write.
-fn run_transfer_command(ctx: &CmdCtx, level: u8, args: &[&str]) -> String {
+pub(crate) fn run_transfer_command(ctx: &CmdCtx, level: u8, args: &[&str]) -> String {
     if level < 3 {
         return "You do not have permission to run that command".into();
     }
@@ -3161,13 +3161,13 @@ fn run_transfer_command(ctx: &CmdCtx, level: u8, args: &[&str]) -> String {
 
 /// One `/data` verb target: a live block entity, a single entity, or a named
 /// storage id. Block positions resolve `~` against the source like Vanilla.
-enum DataTarget {
+pub(crate) enum DataTarget {
     Block(DimId, BlockPos),
     Entity(String),
     Storage(String),
 }
 
-fn data_parse_target<'a>(
+pub(crate) fn data_parse_target<'a>(
     source: &ExecuteSource,
     args: &'a [&'a str],
 ) -> Result<(DataTarget, &'a [&'a str]), String> {
@@ -3192,7 +3192,7 @@ fn data_parse_target<'a>(
 /// Loads an optional pinned JSON asset, honoring `MEGU_ASSETS_DIR` when set
 /// (so clean-checkout CI can point at an empty directory and verify graceful
 /// empty-map degradation) before falling back to `pinned_data_bytes`.
-fn load_vanilla_defaults_bytes(filename: &str) -> Option<Vec<u8>> {
+pub(crate) fn load_vanilla_defaults_bytes(filename: &str) -> Option<Vec<u8>> {
     if let Some(dir) = std::env::var_os("MEGU_ASSETS_DIR") {
         if !dir.is_empty() {
             return std::fs::read(std::path::PathBuf::from(dir).join(filename)).ok();
@@ -3201,12 +3201,12 @@ fn load_vanilla_defaults_bytes(filename: &str) -> Option<Vec<u8>> {
     crate::structure_transform::pinned_data_bytes(&format!("assets/{filename}"))
 }
 
-struct VanillaEntityDefaults {
-    by_id: HashMap<String, BTreeMap<NbtString, ExecTag>>,
-    default_health: HashMap<String, f32>,
+pub(crate) struct VanillaEntityDefaults {
+    pub(crate) by_id: HashMap<String, BTreeMap<NbtString, ExecTag>>,
+    pub(crate) default_health: HashMap<String, f32>,
 }
 
-fn vanilla_entity_defaults() -> &'static VanillaEntityDefaults {
+pub(crate) fn vanilla_entity_defaults() -> &'static VanillaEntityDefaults {
     static DEFAULTS: OnceLock<VanillaEntityDefaults> = OnceLock::new();
     DEFAULTS.get_or_init(|| {
         let mut by_id = HashMap::new();
@@ -3250,7 +3250,7 @@ fn vanilla_entity_defaults() -> &'static VanillaEntityDefaults {
     })
 }
 
-fn vanilla_entity_default_health(raw_name: &str) -> Option<f32> {
+pub(crate) fn vanilla_entity_default_health(raw_name: &str) -> Option<f32> {
     let trimmed = raw_name.trim();
     let full = if trimmed.contains(':') {
         trimmed.to_string()
@@ -3263,7 +3263,7 @@ fn vanilla_entity_default_health(raw_name: &str) -> Option<f32> {
 /// One entity's NBT root: the `execute` read model plus the fields `/data`
 /// needs (`Motion`, `Air`, `Fire`, `Tags`, `SelectedItem`, `ArmorItems`,
 /// `HandItems`) and any extras earlier writes recorded in `data_entity_extras`.
-fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
+pub(crate) fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
     let mut root = execute_entity_data(entity);
     let ExecTag::Compound(fields) = &mut root else {
         return root;
@@ -4348,7 +4348,7 @@ fn data_empty_item() -> ExecTag {
 
 /// A live stack rendered the way vanilla writes it inside `SelectedItem` /
 /// `ArmorItems`/`HandItems`: the compound without the `Slot` index.
-fn data_item_nbt(stack: Option<&Stack>) -> Option<ExecTag> {
+pub(crate) fn data_item_nbt(stack: Option<&Stack>) -> Option<ExecTag> {
     let mut tag = stack_to_nbt(0, stack?)?;
     if let ExecTag::Compound(fields) = &mut tag {
         fields.remove(&NbtString::text("Slot"));
@@ -4388,7 +4388,7 @@ fn data_hand_items(inv: &SlotMap, held: i16) -> ExecTag {
 
 /// Parse one vanilla item-stack compound (`{id:"minecraft:x",count:n}`) into a
 /// live `Stack`; an empty compound is vanilla's empty-slot marker.
-fn data_item_stack(tag: &ExecTag) -> Option<Stack> {
+pub(crate) fn data_item_stack(tag: &ExecTag) -> Option<Stack> {
     let ExecTag::Compound(fields) = tag else {
         return None;
     };
@@ -4425,7 +4425,7 @@ fn data_actor_root(actor: &Actor) -> ExecTag {
 /// The compound a `/data` verb reads for `target`, plus the subject name the
 /// reply interpolates. Vanilla's "is not a block entity" and "no entity"
 /// failures come back as `Err`.
-fn data_read_root(source: &ExecuteSource, target: &DataTarget) -> Result<(String, ExecTag), String> {
+pub(crate) fn data_read_root(source: &ExecuteSource, target: &DataTarget) -> Result<(String, ExecTag), String> {
     match target {
         DataTarget::Block(dim, pos @ (x, y, z)) => {
             let key = (*dim, *x, *y, *z);
@@ -4479,7 +4479,7 @@ fn data_read_root(source: &ExecuteSource, target: &DataTarget) -> Result<(String
 
 /// `data_entity_root`'s write half: land one top-level field where the live
 /// model keeps it, file it under `data_entity_extras` otherwise.
-fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) {
+pub(crate) fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) {
     let extra = |entity: &ExecuteEntity, name: &str, value: &ExecTag| {
         let mut extras = data_entity_extras();
         let entry = extras
@@ -5163,7 +5163,7 @@ fn data_move_other_entity(id: i32, kind: &str, [x, y, z]: [f64; 3]) {
     }
 }
 
-fn data_nbt_f64(tag: &ExecTag) -> Option<f64> {
+pub(crate) fn data_nbt_f64(tag: &ExecTag) -> Option<f64> {
     match tag {
         ExecTag::Byte(v) => Some(f64::from(*v)),
         ExecTag::Short(v) => Some(f64::from(*v)),
@@ -5175,7 +5175,7 @@ fn data_nbt_f64(tag: &ExecTag) -> Option<f64> {
     }
 }
 
-fn data_nbt_vec3(tag: &ExecTag) -> Option<[f64; 3]> {
+pub(crate) fn data_nbt_vec3(tag: &ExecTag) -> Option<[f64; 3]> {
     let ExecTag::List(_, values) = tag else {
         return None;
     };
@@ -5297,7 +5297,7 @@ fn data_nbt_resolve_mut<'a>(
     root: &'a mut ExecTag,
     nodes: &[ExecuteNbtNode],
 ) -> Vec<&'a mut ExecTag> {
-    use ExecuteNbtNode::*;
+    pub(crate) use ExecuteNbtNode::*;
     let mut values = vec![root];
     for node in nodes {
         let mut next = Vec::new();
@@ -5526,7 +5526,7 @@ fn data_get(
 /// Reconcile a written block-entity root with the live container store:
 /// `Items` lands in `chests()` (or the furnace slots) so the opened container
 /// shows exactly what `/data` reports; its removal empties the container.
-fn data_sync_block_items(dim: DimId, (x, y, z): BlockPos, root: &ExecTag) {
+pub(crate) fn data_sync_block_items(dim: DimId, (x, y, z): BlockPos, root: &ExecTag) {
     let key = (dim, x, y, z);
     let state = block_at_dim(dim, x, y, z);
     if breg().is_some_and(|reg| reg.name_of(state) == "minecraft:brewing_stand") {
@@ -5588,7 +5588,7 @@ fn data_sync_block_items(dim: DimId, (x, y, z): BlockPos, root: &ExecTag) {
 /// store (`LiveBlockEntityStore`, signs) so `/data merge block` and `/data
 /// modify block` immediately update live lectern `Page`/`Book`, jukebox,
 /// chiseled bookshelf, decorated pot, crafter, etc.
-fn data_sync_live_block_entity(dim: DimId, (x, y, z): BlockPos, root: &ExecTag) {
+pub(crate) fn data_sync_live_block_entity(dim: DimId, (x, y, z): BlockPos, root: &ExecTag) {
     let ExecTag::Compound(fields) = root else {
         return;
     };
@@ -5803,12 +5803,12 @@ fn data_modify_source(
     }
 }
 
-fn run_data_command(ctx: &CmdCtx, args: &[&str]) -> String {
+pub(crate) fn run_data_command(ctx: &CmdCtx, args: &[&str]) -> String {
     let source = ExecuteSource::new(ctx);
     run_data_command_with_source(&source, args).unwrap_or_else(|error| error)
 }
 
-fn run_data_command_with_source(source: &ExecuteSource, args: &[&str]) -> Result<String, String> {
+pub(crate) fn run_data_command_with_source(source: &ExecuteSource, args: &[&str]) -> Result<String, String> {
     match args {
         ["get", rest @ ..] => {
             data_parse_target(source, rest)
@@ -6019,7 +6019,7 @@ fn advancement_query_done(tracker: &AdvancementTracker, done: &HashMap<String, H
     }
 }
 
-fn run_advancement_query(tracker: &AdvancementTracker, done: &HashMap<String, HashSet<String>>, targets: &[Arc<Client>], scope: &[&str]) -> String {
+pub(crate) fn run_advancement_query(tracker: &AdvancementTracker, done: &HashMap<String, HashSet<String>>, targets: &[Arc<Client>], scope: &[&str]) -> String {
     let ids = match advancement_query_scope(tracker, scope) {
         Ok(ids) => ids,
         Err(error) => return error,
@@ -6081,17 +6081,17 @@ fn run_advancement_query(tracker: &AdvancementTracker, done: &HashMap<String, Ha
 // way `/profile` does so a level-2 `.mcfunction` frame can never reach them.
 // ---------------------------------------------------------------------------
 
-const P8C_DENIED: &str = "You do not have permission to run that command";
+pub(crate) const P8C_DENIED: &str = "You do not have permission to run that command";
 
 /// `/debug`'s profiling session: the `Instant` measures the wall-clock leg of
 /// the Vanilla `commands.debug.stopped` report and `tick_start` bounds the
 /// game-tick count to the session window.
-struct DebugSession {
-    started: Instant,
-    tick_start: u64,
+pub(crate) struct DebugSession {
+    pub(crate) started: Instant,
+    pub(crate) tick_start: u64,
 }
 
-fn debug_session() -> &'static Mutex<Option<DebugSession>> {
+pub(crate) fn debug_session() -> &'static Mutex<Option<DebugSession>> {
     &server_diagnostics_store().debug_session
 }
 
@@ -6103,12 +6103,12 @@ static DEBUG_TRACING: AtomicBool = AtomicBool::new(false);
 /// `/jfr`'s native telemetry window: the `Instant` records the session start;
 /// the bounded ring inside `live_hotspot_profiler` is reset on `start` so the
 /// stop summary covers exactly this session's recorded ticks.
-fn jfr_session() -> &'static Mutex<Option<Instant>> {
+pub(crate) fn jfr_session() -> &'static Mutex<Option<Instant>> {
     &server_diagnostics_store().jfr_session
 }
 
 /// `/perf`'s bounded capture session — same story as `/jfr`.
-fn perf_session() -> &'static Mutex<Option<Instant>> {
+pub(crate) fn perf_session() -> &'static Mutex<Option<Instant>> {
     &server_diagnostics_store().perf_session
 }
 
@@ -6116,13 +6116,13 @@ fn perf_session() -> &'static Mutex<Option<Instant>> {
 /// the record mirrors what Vanilla's `publishServer` would publish so the
 /// command stays metadata-only until a listener lane owns the bind.
 #[derive(Clone, Copy)]
-struct PublishState {
-    port: u16,
+pub(crate) struct PublishState {
+    pub(crate) port: u16,
     /// `allowCommands` as the argument parse validated it.
-    allow_commands: bool,
+    pub(crate) allow_commands: bool,
     /// `DEFAULT_GAME_MODE` value: 0 survival, 1 creative, 2 adventure,
     /// 3 spectator.
-    gamemode: u8,
+    pub(crate) gamemode: u8,
 }
 
 /// The one reader of the whole record: `/publish` logs what it stored, so the
@@ -6138,7 +6138,7 @@ impl std::fmt::Debug for PublishState {
     }
 }
 
-fn publish_state() -> &'static Mutex<Option<PublishState>> {
+pub(crate) fn publish_state() -> &'static Mutex<Option<PublishState>> {
     &server_diagnostics_store().publish_state
 }
 
@@ -6182,16 +6182,16 @@ fn format_lan_publish_packet(motd: &str, port: u16) -> String {
 }
 
 /// Lifecycle handle for the `/publish` LAN UDP multicast broadcaster.
-struct PublishLanBroadcaster {
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    thread: Option<thread::JoinHandle<()>>,
-    packet: String,
+pub(crate) struct PublishLanBroadcaster {
+    pub(crate) stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) thread: Option<thread::JoinHandle<()>>,
+    pub(crate) packet: String,
 }
 
 impl PublishLanBroadcaster {
     /// Start advertising `[MOTD]<motd>[/MOTD][AD]<port>[/AD]` to
     /// `224.0.2.60:4445` every 1.5 seconds.
-    fn start(motd: &str, port: u16) -> Self {
+    pub(crate) fn start(motd: &str, port: u16) -> Self {
         let packet = format_lan_publish_packet(motd, port);
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let thread = {
@@ -6237,11 +6237,11 @@ impl PublishLanBroadcaster {
         }
     }
 
-    fn packet(&self) -> &str {
+    pub(crate) fn packet(&self) -> &str {
         &self.packet
     }
 
-    fn shutdown(mut self) {
+    pub(crate) fn shutdown(mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
@@ -6249,7 +6249,7 @@ impl PublishLanBroadcaster {
     }
 }
 
-fn publish_lan_broadcaster() -> &'static Mutex<Option<PublishLanBroadcaster>> {
+pub(crate) fn publish_lan_broadcaster() -> &'static Mutex<Option<PublishLanBroadcaster>> {
     &server_diagnostics_store().publish_lan_broadcaster
 }
 
@@ -6266,7 +6266,7 @@ fn stop_publish_lan_broadcaster() {
 /// hotspot ring. `start` zeroes the window so `stop`'s summary is exactly the
 /// session; `function` replays the function line-walk counting per-line
 /// results like Vanilla's trace.
-fn run_debug_command(
+pub(crate) fn run_debug_command(
     ctx: &CmdCtx,
     level: u8,
     args: &[&str],
@@ -6405,7 +6405,7 @@ fn trace_function_lines(
 
 /// `/jfr start|stop` — the native telemetry recording Vanilla's JFR command
 /// wraps; backed by the same bounded tick ring as `/profile`.
-fn run_jfr_command(level: u8, args: &[&str]) -> String {
+pub(crate) fn run_jfr_command(level: u8, args: &[&str]) -> String {
     if level < 4 {
         return P8C_DENIED.into();
     }
@@ -6446,7 +6446,7 @@ fn run_jfr_command(level: u8, args: &[&str]) -> String {
 /// `/perf start|stop` — a bounded capture over the same ring: `start` resets
 /// the window, `stop` prints the `format_human` report (TPS, MSPT
 /// mean/p50/p95/p99/max, top chunk hotspots).
-fn run_perf_command(level: u8, args: &[&str]) -> String {
+pub(crate) fn run_perf_command(level: u8, args: &[&str]) -> String {
     if level < 4 {
         return P8C_DENIED.into();
     }
@@ -6484,7 +6484,7 @@ fn run_perf_command(level: u8, args: &[&str]) -> String {
 /// `/publish [<allowCommands>] [<gamemode>] [<port>]` — Vanilla 1.21.1
 /// `PublishCommand`: validates arguments, records the live publish state, and
 /// starts the `224.0.2.60:4445` LAN multicast broadcaster (1.5s interval).
-fn run_publish_command(level: u8, args: &[&str]) -> String {
+pub(crate) fn run_publish_command(level: u8, args: &[&str]) -> String {
     if level < 4 {
         return P8C_DENIED.into();
     }
@@ -6557,7 +6557,7 @@ enum MinimapPolicyMode {
 
 impl MinimapPolicyMode {
     /// The canonical `server.properties` spelling this mode stores as.
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Unrestricted => "unrestricted",
             Self::FairPlay => "fair_play",
@@ -6569,7 +6569,7 @@ impl MinimapPolicyMode {
     /// the `server.properties` `fair_play` spelling and the `fair-play`
     /// alias. Anything else is `None` — an unrecognized restriction is never
     /// silently accepted.
-    fn parse(raw: &str) -> Option<Self> {
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
         Some(match raw.trim().to_ascii_lowercase().as_str() {
             "unrestricted" => Self::Unrestricted,
             "fair_play" | "fair-play" => Self::FairPlay,
@@ -6580,16 +6580,16 @@ impl MinimapPolicyMode {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-struct LiveServerPolicy {
-    minimap_mode: String,
-    allow_cave_map: bool,
-    allow_mob_radar: bool,
-    player_radar_scope: String,
-    allow_waypoint_teleport: bool,
-    mine_all: String,
-    cut_all: String,
-    xp_merge_mode: String,
-    max_frame_mib: u32,
+pub(crate) struct LiveServerPolicy {
+    pub(crate) minimap_mode: String,
+    pub(crate) allow_cave_map: bool,
+    pub(crate) allow_mob_radar: bool,
+    pub(crate) player_radar_scope: String,
+    pub(crate) allow_waypoint_teleport: bool,
+    pub(crate) mine_all: String,
+    pub(crate) cut_all: String,
+    pub(crate) xp_merge_mode: String,
+    pub(crate) max_frame_mib: u32,
     /// OPS-SRE: Vanilla lets every hit land, so both friendly-fire switches
     /// default `true`; `false` is the strict opt-in that protects a pet's
     /// owner/party allies and party-vs-party damage respectively.
@@ -6640,7 +6640,7 @@ fn policy_choice<'a>(key: &str, value: &'a str, allowed: &[&str]) -> Result<&'a 
 }
 
 impl LiveServerPolicy {
-    fn get(&self, key: &str) -> Result<String, String> {
+    pub(crate) fn get(&self, key: &str) -> Result<String, String> {
         match key {
             "minimap_mode" => Ok(self.minimap_mode.clone()),
             "allow_cave_map" => Ok(self.allow_cave_map.to_string()),
@@ -6658,7 +6658,7 @@ impl LiveServerPolicy {
         }
     }
 
-    fn list(&self) -> Vec<(&'static str, String)> {
+    pub(crate) fn list(&self) -> Vec<(&'static str, String)> {
         vec![
             ("minimap_mode", self.minimap_mode.clone()),
             ("allow_cave_map", self.allow_cave_map.to_string()),
@@ -6675,7 +6675,7 @@ impl LiveServerPolicy {
         ]
     }
 
-    fn set(&mut self, key: &str, value: &str) -> Result<(), String> {
+    pub(crate) fn set(&mut self, key: &str, value: &str) -> Result<(), String> {
         match key {
             "minimap_mode" => {
                 self.minimap_mode = MinimapPolicyMode::parse(value)
@@ -6733,12 +6733,12 @@ impl LiveServerPolicy {
         Ok(())
     }
 
-    fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         *self = Self::default();
     }
 }
 
-fn live_server_policy() -> &'static Mutex<LiveServerPolicy> {
+pub(crate) fn live_server_policy() -> &'static Mutex<LiveServerPolicy> {
     &server_admin_store().live_server_policy
 }
 
@@ -6747,7 +6747,7 @@ fn live_server_policy() -> &'static Mutex<LiveServerPolicy> {
 /// `"off"`; values were validated by `/megu policy set` (or the `server.toml`
 /// load path) to `off`/`sneak_only`/`while_not_sneaking`/`always`.
 #[cfg(feature = "mod-suite")]
-fn live_mine_cut_all_modes() -> (String, String) {
+pub(crate) fn live_mine_cut_all_modes() -> (String, String) {
     let policy = live_server_policy()
         .lock_unpoison();
     (policy.mine_all.clone(), policy.cut_all.clone())
@@ -6848,7 +6848,7 @@ const MEGU_USAGE: &str = "usage: /megu policy list|get <key>|set <key> <value>|r
 
 /// `/megu <sub> ...` dispatch. `policy` keeps its own usage/handler; every
 /// other subcommand is owned by this lane.
-fn run_megu_command(ctx: &CmdCtx, level: u8, args: &[&str]) -> String {
+pub(crate) fn run_megu_command(ctx: &CmdCtx, level: u8, args: &[&str]) -> String {
     match args.first().copied().unwrap_or("") {
         // Bare `/megu` keeps the policy usage line — the pre-existing
         // POLICY-CMD contract — while unknown subcommands get the full map.
@@ -6888,7 +6888,7 @@ fn audit_entry_line(entry: &LiveBlockAuditEntry) -> String {
 /// `/megu audit [player] [radius]` — OP-4. Queries the bounded live audit
 /// ring around the executor (dimension, position, radius) for one actor, or
 /// every actor when `player` is omitted/`all`. Newest first, capped display.
-fn run_megu_audit(ctx: &CmdCtx, level: u8, args: &[&str]) -> String {
+pub(crate) fn run_megu_audit(ctx: &CmdCtx, level: u8, args: &[&str]) -> String {
     if level < 4 {
         return P8C_DENIED.into();
     }
@@ -7059,7 +7059,7 @@ fn run_megu_rollback(ctx: &CmdCtx, level: u8, args: &[&str]) -> String {
 /// outer permission gate (`command_allowed_for_player`) consults this list so
 /// `/megu claim here` parses for level-0 players while every admin override
 /// stays behind the OP-4 `megu` root gate — fail closed either way.
-fn megu_claim_player_subcommand(args: &[&str]) -> bool {
+pub(crate) fn megu_claim_player_subcommand(args: &[&str]) -> bool {
     args.first().copied() == Some("claim")
         && matches!(
             args.get(1).copied(),
@@ -7266,7 +7266,7 @@ fn run_megu_metrics(level: u8, args: &[&str]) -> String {
 /// visibility: the shared `entity_effect_pkt` always emits a finite duration
 /// with particles+icon, so `infinite` (Vanilla wire `-1`) and
 /// `hideParticles` need this variant.
-fn entity_effect_pkt_flags(
+pub(crate) fn entity_effect_pkt_flags(
     eid: i32,
     id: i32,
     amp: i32,
@@ -7287,7 +7287,7 @@ fn entity_effect_pkt_flags(
 /// [<hideParticles>]` and `/effect clear [<targets>] [<effect>]`. `infinite`
 /// stores a never-expiring `left` (the tick loop only ends an effect when it
 /// counts to zero) and reports Vanilla's wire duration of `-1`.
-fn effect_set_particles_hidden(eid: i32, eff_id: i32, hide: bool) {
+pub(crate) fn effect_set_particles_hidden(eid: i32, eff_id: i32, hide: bool) {
     let mut set = effect_hidden_particles();
     if hide {
         set.insert((eid, eff_id));
@@ -7296,12 +7296,12 @@ fn effect_set_particles_hidden(eid: i32, eff_id: i32, hide: bool) {
     }
 }
 
-fn effect_particles_hidden(eid: i32, eff_id: i32) -> bool {
+pub(crate) fn effect_particles_hidden(eid: i32, eff_id: i32) -> bool {
     effect_hidden_particles()
         .contains(&(eid, eff_id))
 }
 
-fn effect_clear_particles_hidden(eid: i32, want: Option<i32>) {
+pub(crate) fn effect_clear_particles_hidden(eid: i32, want: Option<i32>) {
     let mut set = effect_hidden_particles();
     match want {
         Some(id) => {
@@ -7313,7 +7313,7 @@ fn effect_clear_particles_hidden(eid: i32, want: Option<i32>) {
     }
 }
 
-fn run_effect_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
+pub(crate) fn run_effect_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
     let sub = args.first().copied().unwrap_or("");
     let sel = args.get(1).copied().unwrap_or("@s");
     let targets = if sel.starts_with('@') {
@@ -7583,7 +7583,7 @@ fn run_effect_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
 /// `/clear [<targets>] [<item>] [<maxCount>]` — `maxCount = 0` is Vanilla's
 /// dry-run: it counts matching items without removing any (pinned by
 /// `clear_max_count_applies_per_player_and_zero_only_counts`).
-fn run_clear_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
+pub(crate) fn run_clear_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
     let targets = match args.first() {
         Some(sel) if sel.starts_with('@') => resolve_selector(sel, me),
         Some(n) if name_to_item(n).is_none() => {
@@ -7889,7 +7889,7 @@ struct DamageTypeFacts {
 }
 
 impl DamageTypeFacts {
-    fn absorb(&mut self, id: &str, entry: &DatapackDamageType) {
+    pub(crate) fn absorb(&mut self, id: &str, entry: &DatapackDamageType) {
         let id = id.strip_prefix("minecraft:").unwrap_or(id);
         let profile = DamageTypeProfile {
             scaling: DamageScaling::parse(&entry.scaling),
@@ -7978,7 +7978,7 @@ fn load_damage_type_facts() -> DamageTypeFacts {
 /// pack data defines it, else the entry the vanilla JAR base pack carries. The
 /// pre-1.21 `ender_pearl` alias resolves through `dt_legacy_id` first, exactly
 /// like the pinned tag tables.
-fn damage_type_profile(damage_type: &str) -> Option<DamageTypeProfile> {
+pub(crate) fn damage_type_profile(damage_type: &str) -> Option<DamageTypeProfile> {
     let ty = dt_legacy_id(damage_type.trim_start_matches("minecraft:"));
     datapack_damage_type(ty).or_else(|| damage_type_facts().profiles.get(ty).cloned())
 }
@@ -7987,7 +7987,7 @@ fn damage_type_profile(damage_type: &str) -> Option<DamageTypeProfile> {
 /// travel damage is `minecraft:fall`, thrown by `ThrownEnderpearl.onHit`), but
 /// older callers — `live_env_damage(c, 5.0, "ender_pearl")` — still name it.
 /// It reads as `fall`, which is the source vanilla throws for the same event.
-fn dt_legacy_id(damage_type: &str) -> &str {
+pub(crate) fn dt_legacy_id(damage_type: &str) -> &str {
     match damage_type {
         "ender_pearl" => "fall",
         other => other,
@@ -8041,14 +8041,14 @@ pub(crate) fn damage_type_flags(damage_type: &str) -> DamageTypeFlags {
 /// Vanilla `EnchantmentHelper.getDamageProtection` for a typed hit: the base
 /// `protection` EPF plus every specialised family whose tag the source is in
 /// (feather falling / blast / projectile / fire protection), capped at 20.
-fn damage_type_epf(c: &Client, flags: &DamageTypeFlags) -> i64 {
+pub(crate) fn damage_type_epf(c: &Client, flags: &DamageTypeFlags) -> i64 {
     armor_comps_epf_for_flags(|kind| enchant_epf(c, kind), flags)
 }
 
 /// The display name a death message credits as `%2$s`: players keep their
 /// name, mobs are named by entity type the way Vanilla's translated
 /// `entity.minecraft.<type>` component would read.
-fn damage_attacker_name(eid: &str, cls_snap: &[Arc<Client>]) -> Option<String> {
+pub(crate) fn damage_attacker_name(eid: &str, cls_snap: &[Arc<Client>]) -> Option<String> {
     if let Some(raw) = eid.strip_prefix("m:") {
         let e = raw.parse::<i32>().ok()?;
         let etype = mobs()
@@ -8240,7 +8240,7 @@ const DT_SCALING_TEST_SEED: &[&str] = &["bad_respawn_point", "explosion"];
 
 /// The `scaling` a registry id declares: the entry the caller already read, the
 /// entry the loaded `damage_type` registry defines, then the seed above.
-fn damage_scaling_of(dtype: &str, profile: Option<&DamageTypeProfile>) -> DamageScaling {
+pub(crate) fn damage_scaling_of(dtype: &str, profile: Option<&DamageTypeProfile>) -> DamageScaling {
     if let Some(profile) = profile {
         return profile.scaling;
     }
@@ -8257,7 +8257,7 @@ fn damage_scaling_of(dtype: &str, profile: Option<&DamageTypeProfile>) -> Damage
 /// Vanilla `DamageEffects.sound()` — the hurt sound family the client plays
 /// for the entry's `effects` value. `thorns` and every entry without an
 /// `effects` field play the plain `hurt` family.
-fn damage_effects_sound(effects: Option<&str>) -> &'static str {
+pub(crate) fn damage_effects_sound(effects: Option<&str>) -> &'static str {
     match effects {
         Some("burning") => "minecraft:entity.player.hurt_on_fire",
         Some("drowning") => "minecraft:entity.player.hurt_drown",
@@ -8305,7 +8305,7 @@ fn broadcast_death_message(victim: &str, line: &[u8]) {
 /// <cause>]]`. The type, position and attacker clauses are validated like
 /// Vanilla's registry/entity arguments; the physical model (armor, totem,
 /// hurt animation) is the same whatever the declared source is.
-fn damage_target_accepts_hurt(etype: i64) -> bool {
+pub(crate) fn damage_target_accepts_hurt(etype: i64) -> bool {
     entity_spec_by_id(etype).is_some_and(|s| {
         if s.max_health > 0.0 {
             return true;
@@ -8327,7 +8327,7 @@ fn damage_target_accepts_hurt(etype: i64) -> bool {
     })
 }
 
-fn run_damage_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> String {
+pub(crate) fn run_damage_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> String {
     const USAGE: &str =
         "usage: /damage <target> <amount> [<damageType>] [at <pos>|by <entity> [from <cause>]]";
     let sel = args.first().copied().unwrap_or("");
@@ -8566,7 +8566,7 @@ fn run_damage_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> 
 /// `/tag <targets> add <name> | remove <name> | list` — Vanilla's score-holder
 /// tag verbs over the shared `tags()` store; one report per matched target on
 /// `list` (pinned by `tag_list_reports_every_matched_target`).
-fn run_tag_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
+pub(crate) fn run_tag_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
     let sel = args.first().copied().unwrap_or("");
     let sub = args.get(1).copied().unwrap_or("");
     let tg = args.get(2).copied().unwrap_or("");
@@ -8731,7 +8731,7 @@ fn run_tag_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
 /// Vanilla `AttributeModifier.Operation` — `add` applies to the base,
 /// `multiply_base` scales the post-add base, `multiply` scales the total.
 #[derive(Clone, Copy)]
-enum AttrModOp {
+pub(crate) enum AttrModOp {
     Add,
     MultiplyBase,
     MultiplyTotal,
@@ -8740,7 +8740,7 @@ enum AttrModOp {
 /// `/attribute`'s command-side modifier store, keyed the way `attrs()` is:
 /// `p:<name>` for players and `e:<eid>` for transient entities, then the bare
 /// attribute name, then the modifier id.
-type AttributeModifiers = HashMap<String, HashMap<String, BTreeMap<String, (f64, AttrModOp)>>>;
+pub(crate) type AttributeModifiers = HashMap<String, HashMap<String, BTreeMap<String, (f64, AttrModOp)>>>;
 
 /// A modifier id is a Vanilla `ResourceLocation`: lowercase namespace + path
 /// of `[a-z0-9_.-/]` (path may also contain `/`).
@@ -8768,7 +8768,7 @@ fn attr_base_of(key: &str, name: &str) -> f64 {
 /// Vanilla `AttributeInstance.calculateValue` over the command modifier set,
 /// on top of `attr_of`'s base-plus-equipment value:
 /// `(base + Σadd) → + that × Σmultiply_base → × Π(1 + multiply)`.
-fn attr_effective_of(key: &str, name: &str) -> f64 {
+pub(crate) fn attr_effective_of(key: &str, name: &str) -> f64 {
     let base = attr_of(key, name);
     let (mut add, mut mb, mut mt) = (0.0, 0.0, 1.0);
     if let Some(mods) = attr_modifiers()
@@ -8865,7 +8865,7 @@ fn attr_effective_of(key: &str, name: &str) -> f64 {
 /// `/attribute <target> <attr> get [<scale>] | base get [<scale>] | base set
 /// <v> | modifier add <id> <v> <op> | modifier remove <id> | modifier value
 /// get <id> [<scale>]` — Vanilla 1.21.1's single-entity attribute command.
-fn run_attribute_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
+pub(crate) fn run_attribute_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
     const USAGE: &str = "usage: /attribute <target> <attribute> get [<scale>] | \
         base get [<scale>] | base set <value> | modifier add <id> <value> \
         add|multiply|multiply_base | modifier remove <id> | modifier value get <id> [<scale>]";
@@ -9171,7 +9171,7 @@ fn run_attribute_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
 /// `minecraft:command_block`/`repeating`/`chain` — the wire enum order of the
 /// 767 `set_command_block` mode VarInt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CommandBlockMode {
+pub(crate) enum CommandBlockMode {
     /// Chain command block: runs immediately when the block facing into it
     /// executed (and its own `powered || automatic` holds).
     Sequence,
@@ -9185,7 +9185,7 @@ enum CommandBlockMode {
 /// `minecraft:command_block[facing=*]` — the direction a finished block
 /// triggers next; also where the comparator-side of the block reads from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CommandBlockFacing {
+pub(crate) enum CommandBlockFacing {
     Down,
     Up,
     North,
@@ -9195,7 +9195,7 @@ enum CommandBlockFacing {
 }
 
 impl CommandBlockFacing {
-    fn delta(self) -> (i32, i32, i32) {
+    pub(crate) fn delta(self) -> (i32, i32, i32) {
         match self {
             CommandBlockFacing::Down => (0, -1, 0),
             CommandBlockFacing::Up => (0, 1, 0),
@@ -9210,47 +9210,47 @@ impl CommandBlockFacing {
 /// One placed command block — the fields the `set_command_block` packet writes
 /// plus the runtime state vanilla keeps on the block entity.
 #[derive(Clone, Debug)]
-struct CommandBlockRecord {
-    dim: DimId,
-    pos: (i32, i32, i32),
-    mode: CommandBlockMode,
-    facing: CommandBlockFacing,
-    command: String,
+pub(crate) struct CommandBlockRecord {
+    pub(crate) dim: DimId,
+    pub(crate) pos: (i32, i32, i32),
+    pub(crate) mode: CommandBlockMode,
+    pub(crate) facing: CommandBlockFacing,
+    pub(crate) command: String,
     /// Wire `trackOutput` — whether `last_output` is refreshed per run.
-    track_output: bool,
-    last_output: String,
+    pub(crate) track_output: bool,
+    pub(crate) last_output: String,
     /// Conditional chain blocks run only when the block facing into them left
     /// `success_count > 0`.
-    conditional: bool,
+    pub(crate) conditional: bool,
     /// Vanilla `auto` flag ("Always Active"): no redstone power needed.
-    automatic: bool,
+    pub(crate) automatic: bool,
     /// `CommandBlockEntity.powered`: the `hasNeighborSignal` latch
     /// `neighborChanged` rewrites on every neighbor change. The impulse edge
     /// is the transition *into* this flag, not a separate record.
-    powered: bool,
+    pub(crate) powered: bool,
     /// `powered` as of the previous tick's trigger scan — the poll latches
     /// `powered` first, then the scan diffs the two to find vanilla's
     /// `!wasPowered && signal` rising edge.
-    prev_powered: bool,
+    pub(crate) prev_powered: bool,
     /// Vanilla `lastExecution` (`BaseCommandBlock.d`): the game tick the
     /// command last ran. `performCommand` refuses a second run in the same
     /// tick; `update_last_execution` resets it to -1 afterwards instead of
     /// stamping, which is what lets the run repeat within one tick.
-    last_execution: i64,
+    pub(crate) last_execution: i64,
     /// Vanilla `successCount`: `1` when the last run did not produce an error
     /// reply, `0` otherwise; drives conditionals and the comparator signal.
-    success_count: i32,
+    pub(crate) success_count: i32,
     /// `CommandBlockEntity.conditionMet`: the `markConditionMet` result —
     /// whether the conditional check passed at the last trigger.
-    condition_met: bool,
+    pub(crate) condition_met: bool,
     /// Vanilla `updateLastExecution` (`BaseCommandBlock.e`): when false,
     /// `performCommand` writes `lastExecution = -1` after running instead of
     /// the game tick, so the same-tick re-run guard never engages.
-    update_last_execution: bool,
+    pub(crate) update_last_execution: bool,
 }
 
 impl CommandBlockRecord {
-    fn new(dim: DimId, pos: (i32, i32, i32)) -> Self {
+    pub(crate) fn new(dim: DimId, pos: (i32, i32, i32)) -> Self {
         CommandBlockRecord {
             dim,
             pos,
@@ -9274,24 +9274,24 @@ impl CommandBlockRecord {
 /// One `minecraft:command_block_minecart` — its command runs at OP level 2
 /// every 4 ticks while the cart sits on a powered activator rail.
 #[derive(Clone, Debug)]
-struct CommandMinecartRecord {
-    entity_id: i32,
-    dim: DimId,
-    x: f64,
-    y: f64,
-    z: f64,
-    command: String,
-    track_output: bool,
-    last_output: String,
-    success_count: i32,
+pub(crate) struct CommandMinecartRecord {
+    pub(crate) entity_id: i32,
+    pub(crate) dim: DimId,
+    pub(crate) x: f64,
+    pub(crate) y: f64,
+    pub(crate) z: f64,
+    pub(crate) command: String,
+    pub(crate) track_output: bool,
+    pub(crate) last_output: String,
+    pub(crate) success_count: i32,
     /// Set by the activator-rail logic; execution cadence is counted only
     /// while this holds.
-    activated: bool,
-    powered_ticks: u32,
+    pub(crate) activated: bool,
+    pub(crate) powered_ticks: u32,
 }
 
 /// Live command-minecart state (command blocks live in `unified_block_entities()`).
-fn get_command_block_cloned(key: DimBlockPos) -> Option<CommandBlockRecord> {
+pub(crate) fn get_command_block_cloned(key: DimBlockPos) -> Option<CommandBlockRecord> {
     unified_block_entities().lock_unpoison().command_block(key).cloned()
 }
 
@@ -9299,7 +9299,7 @@ fn get_command_block_cloned(key: DimBlockPos) -> Option<CommandBlockRecord> {
 /// `enable-command-block` policy: `MEGU_ENABLE_COMMAND_BLOCK` in the
 /// environment (server policy may layer the same switch). Anything but an
 /// explicit false-y value keeps the vanilla default `true`.
-fn command_blocks_enabled() -> bool {
+pub(crate) fn command_blocks_enabled() -> bool {
     std::env::var("MEGU_ENABLE_COMMAND_BLOCK")
         .map(|value| {
             !matches!(
@@ -9535,7 +9535,7 @@ fn command_block_execute_trigger(
 /// rising edge of `powered || automatic`, repeating blocks every tick while
 /// it holds; chain blocks never fire here — they only propagate off a block
 /// that just ran.
-fn command_block_tick() {
+pub(crate) fn command_block_tick() {
     if !command_blocks_enabled() {
         return;
     }
@@ -9601,7 +9601,7 @@ fn command_block_tick() {
 
 /// The comparator read-out vanilla exposes from a command block's
 /// `successCount` (clamped to the 0..15 signal range).
-fn command_block_comparator_signal(dim: DimId, pos: (i32, i32, i32)) -> u8 {
+pub(crate) fn command_block_comparator_signal(dim: DimId, pos: (i32, i32, i32)) -> u8 {
     unified_block_entities().lock_unpoison()
         .command_block((dim, pos.0, pos.1, pos.2))
         .map_or(0, |rec| rec.success_count.clamp(0, 15) as u8)
@@ -9609,7 +9609,7 @@ fn command_block_comparator_signal(dim: DimId, pos: (i32, i32, i32)) -> u8 {
 
 /// Insert or update a live command block record (world layer's place/edit
 /// path) — replaces the whole record except `dim`/`pos` which key it.
-fn upsert_command_block(rec: CommandBlockRecord) {
+pub(crate) fn upsert_command_block(rec: CommandBlockRecord) {
     let key = (rec.dim, rec.pos.0, rec.pos.1, rec.pos.2);
     unified_block_entities().lock_unpoison().insert(key, BlockEntity::CommandBlock(rec));
 }
@@ -9623,7 +9623,7 @@ fn set_command_block_powered(dim: DimId, pos: (i32, i32, i32), powered: bool) {
 }
 
 /// Drop the record when the world block is broken.
-fn remove_command_block(dim: DimId, pos: (i32, i32, i32)) -> Option<CommandBlockRecord> {
+pub(crate) fn remove_command_block(dim: DimId, pos: (i32, i32, i32)) -> Option<CommandBlockRecord> {
     unified_block_entities().lock_unpoison().remove_command_block((dim, pos.0, pos.1, pos.2))
 }
 
@@ -9670,7 +9670,7 @@ pub(crate) fn command_block_save_apply(
 }
 
 /// Register a live command minecart (spawn or `set_command_minecart` edit).
-fn upsert_command_minecart(rec: CommandMinecartRecord) {
+pub(crate) fn upsert_command_minecart(rec: CommandMinecartRecord) {
     command_minecarts()
         .insert(rec.entity_id, rec);
 }
@@ -9690,7 +9690,7 @@ fn set_command_minecart_activated(entity_id: i32, activated: bool) {
 /// Drop the minecart record when the entity dies.
 
 /// `minecraft:(chain_|repeating_)?command_block` — the three placed forms.
-fn command_block_name(name: &str) -> bool {
+pub(crate) fn command_block_name(name: &str) -> bool {
     matches!(
         name,
         "minecraft:command_block"
@@ -9702,7 +9702,7 @@ fn command_block_name(name: &str) -> bool {
 /// The record a freshly placed command-block state starts: mode from the block
 /// name, facing and conditional from the block-state properties the placer
 /// oriented — the vanilla `CommandBlockEntity` defaults otherwise.
-fn command_block_record_of(
+pub(crate) fn command_block_record_of(
     reg: &crate::block_registry::BReg,
     state: u32,
     dim: DimId,
@@ -9731,7 +9731,7 @@ fn command_block_record_of(
 /// One server tick of the command-minecart engine: an activated cart runs its
 /// command every 4 ticks (vanilla's `tickCount % 4 == 0` cadence) at OP level
 /// 2, positioned at the cart.
-fn command_minecart_tick() {
+pub(crate) fn command_minecart_tick() {
     if !command_blocks_enabled() {
         return;
     }
@@ -9812,19 +9812,19 @@ fn command_minecart_tick() {
 /// 767 `set_command_block` (C2S 0x30) decoded: packed BlockPos, command
 /// string, mode VarInt, flags byte — exactly the vanilla field order.
 #[derive(Clone, Debug, PartialEq)]
-struct SetCommandBlockUpdate {
-    pos: (i32, i32, i32),
+pub(crate) struct SetCommandBlockUpdate {
+    pub(crate) pos: (i32, i32, i32),
     command: String,
     mode: CommandBlockMode,
-    track_output: bool,
-    conditional: bool,
-    automatic: bool,
+    pub(crate) track_output: bool,
+    pub(crate) conditional: bool,
+    pub(crate) automatic: bool,
 }
 
 /// 767 `set_command_minecart` (C2S 0x31) decoded: entity VarInt, command
 /// string, track-output bool.
 #[derive(Clone, Debug, PartialEq)]
-struct SetCommandMinecartUpdate {
+pub(crate) struct SetCommandMinecartUpdate {
     entity_id: i32,
     command: String,
     track_output: bool,
@@ -9853,7 +9853,7 @@ fn command_block_unpack_pos(packed: i64) -> (i32, i32, i32) {
 /// Decode the protocol-767 serverbound `set_command_block` body. Truncation,
 /// an oversized command, a mode outside `0..=2` or trailing garbage all fail
 /// closed with `None`.
-fn decode_set_command_block_c2s(body: &[u8]) -> Option<SetCommandBlockUpdate> {
+pub(crate) fn decode_set_command_block_c2s(body: &[u8]) -> Option<SetCommandBlockUpdate> {
     let packed = i64::from_be_bytes(body.get(..8)?.try_into().ok()?);
     let mut r = P3bReader::new(body.get(8..)?);
     let command = command_block_wire_string(&mut r)?;
@@ -9879,7 +9879,7 @@ fn decode_set_command_block_c2s(body: &[u8]) -> Option<SetCommandBlockUpdate> {
 
 /// Decode the protocol-767 serverbound `set_command_minecart` body — VarInt
 /// entity id, capped command string, single boolean byte — fail closed.
-fn decode_set_command_minecart_c2s(body: &[u8]) -> Option<SetCommandMinecartUpdate> {
+pub(crate) fn decode_set_command_minecart_c2s(body: &[u8]) -> Option<SetCommandMinecartUpdate> {
     let mut r = P3bReader::new(body);
     let entity_id = i32::try_from(r.varint()?).ok()?;
     let command = command_block_wire_string(&mut r)?;
@@ -9921,7 +9921,7 @@ fn command_block_edit_permitted(
 /// packet does not carry (`powered`, `last_execution`, `success_count`,
 /// `facing`, `condition_met`, `update_last_execution`) survives an edit;
 /// a fresh position starts a default record.
-fn apply_set_command_block(
+pub(crate) fn apply_set_command_block(
     caller_op_level: u8,
     caller_gamemode: u8,
     enable_cmd_block: bool,
@@ -9942,7 +9942,7 @@ fn apply_set_command_block(
 }
 
 /// Apply a decoded `set_command_minecart` update under the same edit gate.
-fn apply_set_command_minecart(
+pub(crate) fn apply_set_command_minecart(
     caller_op_level: u8,
     caller_gamemode: u8,
     enable_cmd_block: bool,

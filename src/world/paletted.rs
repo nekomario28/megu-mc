@@ -5,7 +5,7 @@
 // `megu_core::paletted`; this module only adds the server-side `write_wire`
 // extension (non-air count + container + biome palette) plus the server's
 // worldgen/registry differential tests and bench.
-
+use super::*;
 #[cfg(all(test, megu_vanilla_data))]
 pub(crate) use megu_core::paletted::is_air_state;
 pub(crate) use megu_core::paletted::{MappedSection, PalettedSection, SectionLightClass};

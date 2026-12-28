@@ -13,7 +13,7 @@
 // granularity and zero deadlock risk while guaranteeing via struct
 // destructuring that adding a field without wiring `clear_all()` is a compile
 // error.
-
+use super::*;
 #[derive(Default)]
 pub(crate) struct WorldEntityPools {
     pub(crate) falling: Mutex<Vec<Fall>>,
@@ -68,16 +68,16 @@ pub(crate) fn world_entities() -> &'static WorldEntityPools {
 
 #[derive(Default)]
 pub(crate) struct DerivedChunkCaches {
-    world_surface: Mutex<WorldSurfaceCache>,
-    sky_floors: Mutex<SkyFloorsCache>,
-    biome_columns: Mutex<BiomeColumnCache>,
-    chunk_versions: LockedMap<DimChunkKey, u64>,
-    chunk_opacity_versions: LockedMap<DimChunkKey, u64>,
-    pending_light_edits: Mutex<PendingLightEdits>,
-    live_light: Mutex<LiveLightCache>,
-    gen_light: Mutex<GenLightCache>,
-    live_light_engines: Mutex<HashMap<DimId, LiveLightEngine>>,
-    scheduled_tick_chunks: Mutex<Option<ScheduledChunkCache>>,
+    pub(crate) world_surface: Mutex<WorldSurfaceCache>,
+    pub(crate) sky_floors: Mutex<SkyFloorsCache>,
+    pub(crate) biome_columns: Mutex<BiomeColumnCache>,
+    pub(crate) chunk_versions: LockedMap<DimChunkKey, u64>,
+    pub(crate) chunk_opacity_versions: LockedMap<DimChunkKey, u64>,
+    pub(crate) pending_light_edits: Mutex<PendingLightEdits>,
+    pub(crate) live_light: Mutex<LiveLightCache>,
+    pub(crate) gen_light: Mutex<GenLightCache>,
+    pub(crate) live_light_engines: Mutex<HashMap<DimId, LiveLightEngine>>,
+    pub(crate) scheduled_tick_chunks: Mutex<Option<ScheduledChunkCache>>,
 }
 
 impl DerivedChunkCaches {
@@ -122,11 +122,11 @@ pub(crate) fn derived_chunk_caches() -> &'static DerivedChunkCaches {
 
 #[derive(Default)]
 pub(crate) struct AnvilImportStore {
-    block_entities: LockedMap<DimBlockPos, AnvilNbt>,
-    entities: LockedMap<AnvilEntityKey, AnvilNbt>,
-    entity_chunks: Mutex<HashSet<DimChunkKey>>,
-    entity_tombstones: Mutex<HashSet<[u8; 16]>>,
-    entity_spawns: Mutex<HashSet<AnvilEntityKey>>,
+    pub(crate) block_entities: LockedMap<DimBlockPos, AnvilNbt>,
+    pub(crate) entities: LockedMap<AnvilEntityKey, AnvilNbt>,
+    pub(crate) entity_chunks: Mutex<HashSet<DimChunkKey>>,
+    pub(crate) entity_tombstones: Mutex<HashSet<[u8; 16]>>,
+    pub(crate) entity_spawns: Mutex<HashSet<AnvilEntityKey>>,
 }
 
 impl AnvilImportStore {
@@ -156,21 +156,21 @@ pub(crate) fn anvil_imports() -> &'static AnvilImportStore {
 /// while unifying 15 standalone `OnceLock` statics under one domain root.
 #[derive(Default)]
 pub(crate) struct DatapackReloadStore {
-    packs: Mutex<Vec<Datapack>>,
-    json_recipes: Mutex<Vec<JsonRecipe>>,
-    json_smelts: Mutex<Vec<SmeltRecipe>>,
-    recipe_ids: Mutex<std::collections::BTreeSet<String>>,
-    loot_tables: Mutex<HashMap<String, Vec<LootPool>>>,
-    raw_loot_tables: Mutex<HashMap<String, String>>,
-    mob_loot_tables: Mutex<HashMap<i64, Vec<LootPool>>>,
-    advancements: Mutex<HashMap<String, Advancement>>,
-    advancement_extras: Mutex<HashMap<String, AdvancementExtras>>,
-    registry: Mutex<DatapackRegistry>,
-    custom_recipes: Mutex<Vec<CustomRecipeEntry>>,
-    biome_overrides: Mutex<BiomeOverrideMap>,
-    place_dispatches: Mutex<Vec<PlaceDispatch>>,
-    dynamic_registries: Mutex<DynamicDataRegistries>,
-    worldgen_registries: Mutex<DatapackWorldgenRegistries>,
+    pub(crate) packs: Mutex<Vec<Datapack>>,
+    pub(crate) json_recipes: Mutex<Vec<JsonRecipe>>,
+    pub(crate) json_smelts: Mutex<Vec<SmeltRecipe>>,
+    pub(crate) recipe_ids: Mutex<std::collections::BTreeSet<String>>,
+    pub(crate) loot_tables: Mutex<HashMap<String, Vec<LootPool>>>,
+    pub(crate) raw_loot_tables: Mutex<HashMap<String, String>>,
+    pub(crate) mob_loot_tables: Mutex<HashMap<i64, Vec<LootPool>>>,
+    pub(crate) advancements: Mutex<HashMap<String, Advancement>>,
+    pub(crate) advancement_extras: Mutex<HashMap<String, AdvancementExtras>>,
+    pub(crate) registry: Mutex<DatapackRegistry>,
+    pub(crate) custom_recipes: Mutex<Vec<CustomRecipeEntry>>,
+    pub(crate) biome_overrides: Mutex<BiomeOverrideMap>,
+    pub(crate) place_dispatches: Mutex<Vec<PlaceDispatch>>,
+    pub(crate) dynamic_registries: Mutex<DynamicDataRegistries>,
+    pub(crate) worldgen_registries: Mutex<DatapackWorldgenRegistries>,
 }
 
 pub(crate) fn datapack_reload_store() -> &'static DatapackReloadStore {
@@ -181,16 +181,16 @@ pub(crate) fn datapack_reload_store() -> &'static DatapackReloadStore {
 /// Server-wide operator, policy, tick-rate, and multi-world administration
 /// stores. Each field keeps its own `Mutex` to preserve lock independence.
 pub(crate) struct ServerAdminStore {
-    ops: Mutex<OpsRegistry>,
-    bans: Mutex<BanRegistry>,
-    whitelist: Mutex<WhitelistRegistry>,
-    admin_command_log: Mutex<std::collections::VecDeque<String>>,
-    mod_commands: Mutex<CustomModCommandRegistry>,
-    hub_directory: Mutex<HubServerDirectory>,
-    managed_worlds: Mutex<MultiWorldRegistry>,
-    managed_world_seeds: Mutex<HashMap<String, u64>>,
-    live_server_policy: Mutex<LiveServerPolicy>,
-    tick_controller: Mutex<TickController>,
+    pub(crate) ops: Mutex<OpsRegistry>,
+    pub(crate) bans: Mutex<BanRegistry>,
+    pub(crate) whitelist: Mutex<WhitelistRegistry>,
+    pub(crate) admin_command_log: Mutex<std::collections::VecDeque<String>>,
+    pub(crate) mod_commands: Mutex<CustomModCommandRegistry>,
+    pub(crate) hub_directory: Mutex<HubServerDirectory>,
+    pub(crate) managed_worlds: Mutex<MultiWorldRegistry>,
+    pub(crate) managed_world_seeds: Mutex<HashMap<String, u64>>,
+    pub(crate) live_server_policy: Mutex<LiveServerPolicy>,
+    pub(crate) tick_controller: Mutex<TickController>,
 }
 
 impl Default for ServerAdminStore {
@@ -218,12 +218,12 @@ pub(crate) fn server_admin_store() -> &'static ServerAdminStore {
 /// Profiling, debug-trace, and LAN-publish session state.
 #[derive(Default)]
 pub(crate) struct ServerDiagnosticsStore {
-    hotspot_profiler: Mutex<ServerHotspotProfiler>,
-    debug_session: Mutex<Option<DebugSession>>,
-    jfr_session: Mutex<Option<Instant>>,
-    perf_session: Mutex<Option<Instant>>,
-    publish_state: Mutex<Option<PublishState>>,
-    publish_lan_broadcaster: Mutex<Option<PublishLanBroadcaster>>,
+    pub(crate) hotspot_profiler: Mutex<ServerHotspotProfiler>,
+    pub(crate) debug_session: Mutex<Option<DebugSession>>,
+    pub(crate) jfr_session: Mutex<Option<Instant>>,
+    pub(crate) perf_session: Mutex<Option<Instant>>,
+    pub(crate) publish_state: Mutex<Option<PublishState>>,
+    pub(crate) publish_lan_broadcaster: Mutex<Option<PublishLanBroadcaster>>,
 }
 
 pub(crate) fn server_diagnostics_store() -> &'static ServerDiagnosticsStore {

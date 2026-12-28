@@ -1,19 +1,19 @@
 // Persistent world metadata, player save state, and shared serialization helpers
 // used by the Vanilla 1.21.1 Anvil codec (`src/anvil_io.rs`) and live runtime.
-
+use super::*;
 /// A saved player position with its look direction *and* the dimension they logged out in.
-type DimPosRot = (DimId, f64, f64, f64, f32, f32);
+pub(crate) type DimPosRot = (DimId, f64, f64, f64, f32, f32);
 
-static WORLD_SEED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static WORLD_SEED: AtomicU64 = AtomicU64::new(0);
 
 /// `level.dat` `hardcore`: vanilla fixes a hardcore world's difficulty at hard,
 /// refuses changes to it, and marks the world hardcore wherever it is listed.
-static HARDCORE: AtomicBool = AtomicBool::new(false);
+pub(crate) static HARDCORE: AtomicBool = AtomicBool::new(false);
 
 /// `level.dat` `allowCommands`: whether the world was created with cheats on.
-static ALLOW_COMMANDS: AtomicBool = AtomicBool::new(true);
+pub(crate) static ALLOW_COMMANDS: AtomicBool = AtomicBool::new(true);
 
-fn inv_store() -> &'static Mutex<HashMap<String, SlotMap>> {
+pub(crate) fn inv_store() -> &'static Mutex<HashMap<String, SlotMap>> {
     &server_stores_root().inv_store
 }
 
@@ -21,18 +21,18 @@ fn inv_store() -> &'static Mutex<HashMap<String, SlotMap>> {
 static POS_STORE: Registry<String, DimPosRot> = OnceLock::new();
 
 /// The position record a client leaves behind: its live dimension plus coordinates/look.
-fn client_dim_pos(c: &Client) -> DimPosRot {
+pub(crate) fn client_dim_pos(c: &Client) -> DimPosRot {
     let t = *c.transform.lock_unpoison();
     (t.dim, t.pos.0, t.pos.1, t.pos.2, t.pos.3, t.pos.4)
 }
 
-fn pos_store() -> &'static LockedMap<String, DimPosRot> {
+pub(crate) fn pos_store() -> &'static LockedMap<String, DimPosRot> {
     POS_STORE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// Respawn block role for bed or respawn anchor records.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SpawnBlockRole {
+pub(crate) enum SpawnBlockRole {
     Bed,
     Anchor,
 }
@@ -40,7 +40,7 @@ enum SpawnBlockRole {
 /// What a saved respawn point points at, and how much of vanilla's record it
 /// remembers.
 #[derive(Clone, Copy, Debug)]
-enum SpawnTargetKind {
+pub(crate) enum SpawnTargetKind {
     /// A destination with no vanilla block role behind it.
     Legacy,
     /// A bed's stand position, tracked before the block position was.
@@ -58,7 +58,7 @@ enum SpawnTargetKind {
 
 impl SpawnTargetKind {
     /// The bed/anchor role this kind names, `None` for a plain destination.
-    fn role(self) -> Option<SpawnBlockRole> {
+    pub(crate) fn role(self) -> Option<SpawnBlockRole> {
         match self {
             Self::Legacy => None,
             Self::Bed => Some(SpawnBlockRole::Bed),
@@ -75,18 +75,18 @@ impl PartialEq for SpawnTargetKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct SpawnTarget {
-    kind: SpawnTargetKind,
-    dim: DimId,
-    position: (f64, f64, f64),
-    angle: f32,
-    forced: bool,
+pub(crate) struct SpawnTarget {
+    pub(crate) kind: SpawnTargetKind,
+    pub(crate) dim: DimId,
+    pub(crate) position: (f64, f64, f64),
+    pub(crate) angle: f32,
+    pub(crate) forced: bool,
 }
 
 impl SpawnTarget {
     /// A vanilla `Spawn*` record: the block position it stores, and the stand
     /// position the live server teleports to.
-    fn from_block(
+    pub(crate) fn from_block(
         role: Option<SpawnBlockRole>,
         pos: BlockPos,
         dim: DimId,
@@ -108,7 +108,7 @@ impl SpawnTarget {
 
     /// The block position vanilla's `SpawnX`/`SpawnY`/`SpawnZ` hold: the bed head
     /// or anchor block itself, never the stand position the live point tracks.
-    fn block_pos(&self) -> BlockPos {
+    pub(crate) fn block_pos(&self) -> BlockPos {
         match self.kind {
             SpawnTargetKind::Block { pos, .. } => pos,
             SpawnTargetKind::Bed | SpawnTargetKind::Anchor => (
@@ -126,34 +126,34 @@ impl SpawnTarget {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-struct PlayerSave {
-    position: DimPosRot,
-    inventory: SlotMap,
-    ender_chest: SlotMap,
-    held: i16,
-    health: f32,
-    absorption: f32,
-    food: i32,
-    saturation: f32,
-    exhaustion: f64,
-    xp_level: i32,
-    xp_progress: f32,
-    xp_total: i64,
-    gamemode: u8,
-    effects: Vec<(i32, i32, i32)>,
-    respawn: Option<SpawnTarget>,
+pub(crate) struct PlayerSave {
+    pub(crate) position: DimPosRot,
+    pub(crate) inventory: SlotMap,
+    pub(crate) ender_chest: SlotMap,
+    pub(crate) held: i16,
+    pub(crate) health: f32,
+    pub(crate) absorption: f32,
+    pub(crate) food: i32,
+    pub(crate) saturation: f32,
+    pub(crate) exhaustion: f64,
+    pub(crate) xp_level: i32,
+    pub(crate) xp_progress: f32,
+    pub(crate) xp_total: i64,
+    pub(crate) gamemode: u8,
+    pub(crate) effects: Vec<(i32, i32, i32)>,
+    pub(crate) respawn: Option<SpawnTarget>,
 }
 
 /// Player fields whose live owners are outside the save module.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct PlayerExtraSave {
+pub(crate) struct PlayerExtraSave {
     seen_credits: bool,
     enchantment_seed: Option<i32>,
 }
 
 const MAX_SAVED_PLAYER_EXTRAS: usize = 1024;
 
-fn player_extra_saves() -> &'static LockedMap<[u8; 16], PlayerExtraSave> {
+pub(crate) fn player_extra_saves() -> &'static LockedMap<[u8; 16], PlayerExtraSave> {
     static EXTRAS: Registry<[u8; 16], PlayerExtraSave> = OnceLock::new();
     EXTRAS.get_or_init(Mutex::default)
 }
@@ -168,54 +168,54 @@ fn mutate_player_extra_save(uuid: [u8; 16], mutate: impl FnOnce(&mut PlayerExtra
     mutate(extras.entry(uuid).or_default());
 }
 
-fn saved_player_seen_credits(uuid: &[u8; 16]) -> bool {
+pub(crate) fn saved_player_seen_credits(uuid: &[u8; 16]) -> bool {
     player_extra_saves()
         .lock_unpoison()
         .get(uuid)
         .is_some_and(|extra| extra.seen_credits)
 }
 
-fn set_saved_player_seen_credits(uuid: [u8; 16], seen: bool) {
+pub(crate) fn set_saved_player_seen_credits(uuid: [u8; 16], seen: bool) {
     mutate_player_extra_save(uuid, |extra| extra.seen_credits = seen);
 }
 
-fn saved_player_enchantment_seed(uuid: &[u8; 16]) -> Option<i32> {
+pub(crate) fn saved_player_enchantment_seed(uuid: &[u8; 16]) -> Option<i32> {
     player_extra_saves()
         .lock_unpoison()
         .get(uuid)
         .and_then(|extra| extra.enchantment_seed)
 }
 
-fn set_saved_player_enchantment_seed(uuid: [u8; 16], seed: Option<i32>) {
+pub(crate) fn set_saved_player_enchantment_seed(uuid: [u8; 16], seed: Option<i32>) {
     mutate_player_extra_save(uuid, |extra| extra.enchantment_seed = seed);
 }
 
 /// Durable End-dragon fight state.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct EndDragonFightSave {
-    dragon_killed: bool,
-    previously_killed: bool,
-    dragon_uuid: Option<[u8; 16]>,
-    exit_portal_origin: Option<BlockPos>,
-    crystals_alive: u8,
+pub(crate) struct EndDragonFightSave {
+    pub(crate) dragon_killed: bool,
+    pub(crate) previously_killed: bool,
+    pub(crate) dragon_uuid: Option<[u8; 16]>,
+    pub(crate) exit_portal_origin: Option<BlockPos>,
+    pub(crate) crystals_alive: u8,
 }
 
-fn end_dragon_fight_slot() -> &'static Mutex<Option<EndDragonFightSave>> {
+pub(crate) fn end_dragon_fight_slot() -> &'static Mutex<Option<EndDragonFightSave>> {
     &server_stores_root().end_dragon_fight_slot
 }
 
-fn end_dragon_fight_save() -> Option<EndDragonFightSave> {
+pub(crate) fn end_dragon_fight_save() -> Option<EndDragonFightSave> {
     end_dragon_fight_slot()
         .lock_unpoison()
         .clone()
 }
 
-fn set_end_dragon_fight_save(save: Option<EndDragonFightSave>) {
+pub(crate) fn set_end_dragon_fight_save(save: Option<EndDragonFightSave>) {
     *end_dragon_fight_slot()
         .lock_unpoison() = save;
 }
 
-fn saved_players() -> &'static LockedMap<[u8; 16], PlayerSave> {
+pub(crate) fn saved_players() -> &'static LockedMap<[u8; 16], PlayerSave> {
     static PLAYERS: Registry<[u8; 16], PlayerSave> = OnceLock::new();
     PLAYERS.get_or_init(Mutex::default)
 }
@@ -232,7 +232,7 @@ fn saved_slots(slots: &SlotMap, range: std::ops::Range<i16>) -> SlotMap {
 }
 
 impl PlayerSave {
-    fn capture(client: &Client, position: DimPosRot, inventory: &SlotMap) -> Self {
+    pub(crate) fn capture(client: &Client, position: DimPosRot, inventory: &SlotMap) -> Self {
         let (xp_total, (xp_level, xp_progress)) = {
             let total = client.xp_guard();
             let sessions = player_mechanism_sessions();
@@ -306,11 +306,11 @@ impl PlayerSave {
     }
 }
 
-fn saved_raids() -> &'static Mutex<Vec<(DimId, Raid)>> {
+pub(crate) fn saved_raids() -> &'static Mutex<Vec<(DimId, Raid)>> {
     &raid_stores().saved_raids
 }
 
-fn gamerule_value(name: &str, rules: &HashMap<&'static str, i32>) -> i32 {
+pub(crate) fn gamerule_value(name: &str, rules: &HashMap<&'static str, i32>) -> i32 {
     let value = gamerule_atomic_value(name).unwrap_or(rules[name]);
     if COMMAND_GAMERULE_DEFAULTS
         .iter()
@@ -323,7 +323,7 @@ fn gamerule_value(name: &str, rules: &HashMap<&'static str, i32>) -> i32 {
 }
 
 /// A dimension's canonical `"namespace:path"`.
-fn dim_key(dim: DimId) -> String {
+pub(crate) fn dim_key(dim: DimId) -> String {
     dim.dimension_id().to_string()
 }
 
@@ -331,14 +331,14 @@ fn sign_side_is_default(side: &SignSideMeta) -> bool {
     side.color == "black" && !side.has_glowing_text
 }
 
-fn sign_meta_is_default(meta: &SignBlockMeta) -> bool {
+pub(crate) fn sign_meta_is_default(meta: &SignBlockMeta) -> bool {
     sign_side_is_default(&meta.front)
         && sign_side_is_default(&meta.back)
         && !meta.is_waxed
 }
 
 #[cfg(feature = "mod-suite")]
-fn write_comps(f: &mut Vec<u8>, c: &Comps) {
+pub(crate) fn write_comps(f: &mut Vec<u8>, c: &Comps) {
     megu_core::varint::write_varlong_i64(c.len() as i64, f);
     for (ty, d) in c {
         megu_core::varint::write_varlong_i64(*ty, f);
@@ -348,7 +348,7 @@ fn write_comps(f: &mut Vec<u8>, c: &Comps) {
 }
 
 #[cfg(feature = "mod-suite")]
-fn read_comps(b: &[u8], p: &mut usize) -> Comps {
+pub(crate) fn read_comps(b: &[u8], p: &mut usize) -> Comps {
     let n = rv_varint(b, p);
     let mut c = Vec::new();
     for _ in 0..n {

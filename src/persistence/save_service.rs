@@ -4,8 +4,8 @@
 // world directory resolution (`world_save_dir`), session locking, derived
 // index rebuild, entity-pool parking, and the unified `save_world*` /
 // `load_world*` entry points backed directly by `src/anvil_io.rs`.
-
-const OVERLAY_DIR_ENV: &str = "MEGU_OVERLAY_DIR";
+pub(crate) use super::*;
+pub(crate) const OVERLAY_DIR_ENV: &str = "MEGU_OVERLAY_DIR";
 const WORLD_DIR_ENV: &str = "MEGU_WORLD_DIR";
 
 fn env_dir_opt(var: &str) -> Option<std::path::PathBuf> {
@@ -22,7 +22,7 @@ fn env_dir_opt(var: &str) -> Option<std::path::PathBuf> {
 ///
 /// Precedence: `MEGU_ANVIL_WORLD_DIR` > `MEGU_WORLD_DIR` > `MEGU_OVERLAY_DIR`
 /// > `default_world_save_dir()`.
-fn world_save_dir() -> std::path::PathBuf {
+pub(crate) fn world_save_dir() -> std::path::PathBuf {
     anvil_world_dir_from_env()
         .or_else(|| env_dir_opt(WORLD_DIR_ENV))
         .or_else(|| env_dir_opt(OVERLAY_DIR_ENV))
@@ -54,9 +54,10 @@ fn default_world_save_dir() -> std::path::PathBuf {
 
 // Separate ownership transitions from file writers. Writers serialize before
 // taking their snapshots so an older snapshot cannot overtake a newer one.
-static SAVE_LOCK: Mutex<()> = Mutex::new(());
-static SAVE_WRITER: Mutex<()> = Mutex::new(());
+pub(crate) static SAVE_LOCK: Mutex<()> = Mutex::new(());
+pub(crate) static SAVE_WRITER: Mutex<()> = Mutex::new(());
 thread_local! { static SAVE_GUARD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) } }
+pub(crate) fn in_save_guard() -> bool { SAVE_GUARD.with(|g| g.get()) }
 
 fn save_lock_prof() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -65,7 +66,7 @@ fn save_lock_prof() -> bool {
 
 /// Run a world/entity ownership transition under `SAVE_LOCK`, re-entrant per thread.
 #[track_caller]
-fn with_save_guard<R>(f: impl FnOnce() -> R) -> R {
+pub(crate) fn with_save_guard<R>(f: impl FnOnce() -> R) -> R {
     if SAVE_GUARD.with(|g| g.get()) {
         return f();
     }
@@ -130,7 +131,7 @@ fn sync_directory(path: &std::path::Path) -> Result<(), String> {
         .map_err(|error| format!("cannot sync save directory {}: {error}", dir.display()))
 }
 
-fn sibling_path(path: &std::path::Path, suffix: &str) -> std::path::PathBuf {
+pub(crate) fn sibling_path(path: &std::path::Path, suffix: &str) -> std::path::PathBuf {
     if suffix.is_empty() {
         return path.to_path_buf();
     }
@@ -139,7 +140,7 @@ fn sibling_path(path: &std::path::Path, suffix: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(name)
 }
 
-fn write_atomic_file(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_atomic_file(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
     let tmp = sibling_path(path, ".tmp");
     {
         let mut file = std::fs::File::create(&tmp)
@@ -164,14 +165,14 @@ fn write_atomic_file(path: &std::path::Path, bytes: &[u8]) -> Result<(), String>
 }
 
 /// The advisory lock file a save transaction in `dir` holds.
-const WORLD_SESSION_LOCK_FILE: &str = "world_session.lock";
+pub(crate) const WORLD_SESSION_LOCK_FILE: &str = "world_session.lock";
 
 fn world_session_lock_path(dir: &std::path::Path) -> std::path::PathBuf {
     dir.join(WORLD_SESSION_LOCK_FILE)
 }
 
 /// Exclusively lock `dir`'s session file for one save transaction.
-fn lock_world_save_dir(dir: &std::path::Path) -> Result<std::fs::File, String> {
+pub(crate) fn lock_world_save_dir(dir: &std::path::Path) -> Result<std::fs::File, String> {
     let dir = if dir.as_os_str().is_empty() {
         std::path::Path::new(".")
     } else {
@@ -192,7 +193,7 @@ fn lock_world_save_dir(dir: &std::path::Path) -> Result<std::fs::File, String> {
     Ok(file)
 }
 
-fn resolve_world_seed(requested: Option<u64>, saved: Option<u64>) -> Result<u64, &'static str> {
+pub(crate) fn resolve_world_seed(requested: Option<u64>, saved: Option<u64>) -> Result<u64, &'static str> {
     match (requested, saved) {
         (Some(requested), Some(saved)) if requested != saved => {
             Err("MEGU_SEED does not match the saved world seed")
@@ -331,7 +332,7 @@ fn clear_live_world_state_for_load() {
 }
 
 /// Save the live world into `dir` using pure Vanilla 1.21.1 Anvil persistence.
-fn save_world_in(dir: &std::path::Path) -> std::io::Result<()> {
+pub(crate) fn save_world_in(dir: &std::path::Path) -> std::io::Result<()> {
     save_world_in_guarded(dir, None, false).map(|_| ())
 }
 
@@ -339,7 +340,7 @@ fn save_world_in(dir: &std::path::Path) -> std::io::Result<()> {
 /// dirty (or when `require_level_dat` sees no `level.dat`), and advance
 /// `LAST_SAVED_EPOCH` before releasing `SAVE_WRITER`. Prevents TOCTOU duplicate
 /// saves when disconnect autosave and `SIGTERM` shutdown overlap.
-fn save_world_in_if_dirty(
+pub(crate) fn save_world_in_if_dirty(
     dir: &std::path::Path,
     min_epoch: u64,
     require_level_dat: bool,
@@ -383,7 +384,7 @@ fn save_world_in_guarded(
 }
 
 /// Save the live world into [`world_save_dir`], logging any error.
-fn save_world() {
+pub(crate) fn save_world() {
     let dir = world_save_dir();
     if let Err(error) = save_world_in(&dir) {
         eprintln!("[spine] WORLD SAVE FAILED ({}): {error}", dir.display());
@@ -391,7 +392,7 @@ fn save_world() {
 }
 
 /// Load a Vanilla 1.21.1 Anvil world from `dir` into the live stores.
-fn load_world_in(dir: &std::path::Path) -> std::io::Result<()> {
+pub(crate) fn load_world_in(dir: &std::path::Path) -> std::io::Result<()> {
     let _writer = SAVE_WRITER
         .lock_unpoison();
     let _session_lock = lock_world_save_dir(dir).map_err(std::io::Error::other)?;
@@ -411,7 +412,7 @@ fn load_world_in(dir: &std::path::Path) -> std::io::Result<()> {
 /// Collect every chunk that holds any live or imported block entity so
 /// `live_anvil_save_dir` persists block entities even when the chunk has no
 /// block-state edits in `world()`.
-fn collect_block_entity_chunks() -> Vec<DimChunkKey> {
+pub(crate) fn collect_block_entity_chunks() -> Vec<DimChunkKey> {
     let mut out = Vec::new();
     for &(dim, x, _, z) in anvil_block_entities().lock_unpoison().keys() {
         out.push((dim, x >> 4, z >> 4));
@@ -492,6 +493,6 @@ fn materialize_imported_mobs_for_load() {
 }
 
 /// Load the Vanilla 1.21.1 Anvil world from [`world_save_dir`].
-fn load_world() -> std::io::Result<()> {
+pub(crate) fn load_world() -> std::io::Result<()> {
     load_world_in(&world_save_dir())
 }

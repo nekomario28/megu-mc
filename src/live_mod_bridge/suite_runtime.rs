@@ -1260,7 +1260,7 @@ fn live_mod_suite() -> &'static Mutex<LiveModSuite> {
 }
 
 #[cfg(feature = "mod-suite")]
-use crate::block_registry::{
+pub(crate) use crate::block_registry::{
     live_mod_block_registry, live_mod_block_registry_provenance,
     live_mod_log_catalog_name_fallback, live_mod_publish_block_registry,
 };

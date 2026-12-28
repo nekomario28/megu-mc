@@ -1,3 +1,4 @@
+use super::*;
 use crate::brigadier::{
     ExecuteAnchor, ExecuteBlocksMode, ExecuteBossbarField, ExecuteCheck, ExecuteClause,
     ExecuteCommand, ExecuteConditionKind, ExecuteConditional, ExecuteCoordinate, ExecuteDataTarget,
@@ -5,8 +6,7 @@ use crate::brigadier::{
     ExecuteRelation, ExecuteScoreComparison, ExecuteScoreTest, ExecuteStore, ExecuteStoreKind,
     ExecuteStoreTarget,
 };
-use crate::nbt::{NbtString, Tag as ExecTag};
-
+pub(crate) use crate::nbt::{NbtString, Tag as ExecTag};
 // Legacy command handlers read the branch dimension and anchor through
 // `cmd_dim` / `cmd_anchor`. Both overrides live only for the duration of
 // their dispatch.
@@ -14,13 +14,13 @@ thread_local! {
     static EXEC_DIM: std::cell::Cell<Option<DimId>> = const { std::cell::Cell::new(None) };
     static EXEC_ANCHOR: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
 }
-fn cmd_dim(ctx: &CmdCtx) -> DimId {
+pub(crate) fn cmd_dim(ctx: &CmdCtx) -> DimId {
     EXEC_DIM
         .with(|d| d.get())
         .or_else(|| ctx.me.as_ref().map(|c| *c.dim_guard()))
         .unwrap_or(DimId::Overworld)
 }
-fn cmd_anchor() -> u8 {
+pub(crate) fn cmd_anchor() -> u8 {
     EXEC_ANCHOR
         .with(std::cell::Cell::get)
         .unwrap_or(TP_ANCHOR_FEET)
@@ -234,7 +234,7 @@ thread_local! {
 }
 
 #[derive(Clone)]
-enum ExecuteEntity {
+pub(crate) enum ExecuteEntity {
     Player(Arc<Client>),
     Mob(Arc<Mob>),
     Other {
@@ -247,7 +247,7 @@ enum ExecuteEntity {
 }
 
 impl ExecuteEntity {
-    fn id(&self) -> i32 {
+    pub(crate) fn id(&self) -> i32 {
         match self {
             Self::Player(player) => player.eid,
             Self::Mob(mob) => mob.eid,
@@ -255,7 +255,7 @@ impl ExecuteEntity {
         }
     }
 
-    fn kind(&self) -> &'static str {
+    pub(crate) fn kind(&self) -> &'static str {
         match self {
             Self::Player(_) => "minecraft:player",
             Self::Mob(mob) => {
@@ -265,7 +265,7 @@ impl ExecuteEntity {
         }
     }
 
-    fn dimension(&self) -> DimId {
+    pub(crate) fn dimension(&self) -> DimId {
         match self {
             Self::Player(player) => *player.dim_guard(),
             Self::Mob(mob) => mob.dim,
@@ -273,7 +273,7 @@ impl ExecuteEntity {
         }
     }
 
-    fn location(&self) -> ([f64; 3], [f64; 2]) {
+    pub(crate) fn location(&self) -> ([f64; 3], [f64; 2]) {
         let (x, y, z, yaw, pitch) = match self {
             Self::Player(player) => {
                 let (x, y, z, yaw, pitch, _) = *player.pos_guard();
@@ -285,7 +285,7 @@ impl ExecuteEntity {
         ([x, y, z], [f64::from(yaw), f64::from(pitch)])
     }
 
-    fn eye_height(&self) -> f64 {
+    pub(crate) fn eye_height(&self) -> f64 {
         f64::from(match self {
             Self::Player(player) => {
                 let sneaking = player.sneaking.get();
@@ -299,7 +299,7 @@ impl ExecuteEntity {
         })
     }
 
-    fn health(&self) -> Option<f32> {
+    pub(crate) fn health(&self) -> Option<f32> {
         match self {
             Self::Player(player) => Some(*player.hp_guard()),
             Self::Mob(mob) => entity_spec_by_id(mob.etype)
@@ -309,7 +309,7 @@ impl ExecuteEntity {
         }
     }
 
-    fn tag_key(&self) -> String {
+    pub(crate) fn tag_key(&self) -> String {
         match self {
             Self::Player(player) => format!("p:{}", player.name),
             Self::Mob(mob) => format!("e:{}", mob.eid),
@@ -338,7 +338,7 @@ impl ExecuteEntity {
         }
     }
 
-    fn score_holder(&self) -> String {
+    pub(crate) fn score_holder(&self) -> String {
         let uuid = match self {
             Self::Player(player) => return player.name.clone(),
             Self::Mob(mob) => u128::from_be_bytes(mob.uuid),
@@ -424,7 +424,7 @@ impl ExecuteEntity {
 
     /// `OwnableEntity#getOwner` — the tamed pet whose live behavior state
     /// carries an owner (wolf, cat, parrot).
-    fn pet_owner(&self) -> Option<i32> {
+    pub(crate) fn pet_owner(&self) -> Option<i32> {
         let Self::Mob(mob) = self else {
             return None;
         };
@@ -445,7 +445,7 @@ impl ExecuteEntity {
 
     /// `Mob#getTarget` — the warden is the only mob whose target is tracked as
     /// live state here.
-    fn mob_target(&self) -> Option<i32> {
+    pub(crate) fn mob_target(&self) -> Option<i32> {
         let Self::Mob(mob) = self else {
             return None;
         };
@@ -640,17 +640,17 @@ fn execute_entities() -> Vec<ExecuteEntity> {
 }
 
 #[derive(Clone)]
-struct ExecuteSource {
-    ctx: CmdCtx,
-    entity: Option<ExecuteEntity>,
-    dimension: DimId,
-    rotation: [f64; 2],
-    anchor: ExecuteAnchor,
-    permission_level: u8,
+pub(crate) struct ExecuteSource {
+    pub(crate) ctx: CmdCtx,
+    pub(crate) entity: Option<ExecuteEntity>,
+    pub(crate) dimension: DimId,
+    pub(crate) rotation: [f64; 2],
+    pub(crate) anchor: ExecuteAnchor,
+    pub(crate) permission_level: u8,
 }
 
 impl ExecuteSource {
-    fn new(ctx: &CmdCtx) -> Self {
+    pub(crate) fn new(ctx: &CmdCtx) -> Self {
         let entity = ctx.me.clone().map(ExecuteEntity::Player);
         let rotation = entity
             .as_ref()
@@ -665,7 +665,7 @@ impl ExecuteSource {
         }
     }
 
-    fn position(&self) -> [f64; 3] {
+    pub(crate) fn position(&self) -> [f64; 3] {
         [self.ctx.x, self.ctx.y, self.ctx.z]
     }
 
@@ -725,7 +725,7 @@ impl ExecuteSource {
         Ok(execute_block_pos(self.resolve_position(pos)?))
     }
 
-    fn face(&mut self, target: [f64; 3]) {
+    pub(crate) fn face(&mut self, target: [f64; 3]) {
         let [x, y, z] = self.anchor_position();
         let [dx, dy, dz] = [target[0] - x, target[1] - y, target[2] - z];
         self.rotation = [
@@ -734,7 +734,7 @@ impl ExecuteSource {
         ];
     }
 
-    fn select(&self, target: &str) -> Result<Vec<ExecuteEntity>, String> {
+    pub(crate) fn select(&self, target: &str) -> Result<Vec<ExecuteEntity>, String> {
         if target == "@s" {
             return Ok(self.entity.iter().cloned().collect());
         }
@@ -1036,7 +1036,7 @@ impl ExecuteSource {
         Ok(scoreboard_holders(target, self.ctx.me.as_ref()))
     }
 
-    fn modify(mut self, modifier: &ExecuteModifier) -> Result<Vec<Self>, String> {
+    pub(crate) fn modify(mut self, modifier: &ExecuteModifier) -> Result<Vec<Self>, String> {
         use ExecuteModifier::*;
         match modifier {
             As { targets }
@@ -1077,7 +1077,7 @@ impl ExecuteSource {
                 self.anchor = ExecuteAnchor::Feet;
             }
             PositionedOver { heightmap } => {
-                use crate::block_registry::HeightmapKind;
+                pub(crate) use crate::block_registry::HeightmapKind;
                 let kind = match heightmap {
                     ExecuteHeightmap::WorldSurface => HeightmapKind::WorldSurface,
                     ExecuteHeightmap::OceanFloor => HeightmapKind::OceanFloor,
@@ -1204,7 +1204,7 @@ fn execute_world_coordinate(value: ExecuteCoordinate, base: f64) -> Result<f64, 
     }
 }
 
-fn execute_block_pos([x, y, z]: [f64; 3]) -> BlockPos {
+pub(crate) fn execute_block_pos([x, y, z]: [f64; 3]) -> BlockPos {
     (x.floor() as i32, y.floor() as i32, z.floor() as i32)
 }
 
@@ -1439,7 +1439,7 @@ fn execute_function_run(
 /// pinned `tags/worldgen/biome` bodies otherwise — so this condition carries no
 /// transcribed member list. A tag no source registers answers `false`, which is
 /// what vanilla's `Holder.is` says for a tag no holder carries.
-fn execute_biome_condition(actual: Option<String>, biome: &str) -> Option<i32> {
+pub(crate) fn execute_biome_condition(actual: Option<String>, biome: &str) -> Option<i32> {
     actual
         .is_some_and(|actual| match biome.strip_prefix('#') {
             Some(tag) => biome_tag_contains(tag, &actual),
@@ -1453,7 +1453,7 @@ fn execute_condition(
     condition: &ExecuteConditional,
     s: &mut Option<&Client>,
 ) -> Result<Option<i32>, String> {
-    use ExecuteConditionKind::*;
+    pub(crate) use ExecuteConditionKind::*;
     let count = match &condition.kind {
         Block { pos, predicate } => {
             let (x, y, z) = source.block_position(*pos)?;
@@ -2004,7 +2004,7 @@ fn execute_compare_blocks(
 }
 
 #[derive(Clone)]
-enum ExecuteNbtNode {
+pub(crate) enum ExecuteNbtNode {
     Key(NbtString),
     Index(i32),
     All,
@@ -2012,10 +2012,10 @@ enum ExecuteNbtNode {
 }
 
 #[derive(Clone)]
-struct ExecuteNbtPath(Vec<ExecuteNbtNode>);
+pub(crate) struct ExecuteNbtPath(pub(crate) Vec<ExecuteNbtNode>);
 
 impl ExecuteNbtPath {
-    fn parse(path: &str) -> Result<Self, String> {
+    pub(crate) fn parse(path: &str) -> Result<Self, String> {
         use ExecuteNbtNode::*;
         let bad_path = || format!("Invalid NBT path '{path}'");
         let mut reader = brigadier::StringReader::new(path);
@@ -2077,7 +2077,7 @@ impl ExecuteNbtPath {
         Ok(Self(nodes))
     }
 
-    fn get<'a>(&self, root: &'a ExecTag) -> Vec<std::borrow::Cow<'a, ExecTag>> {
+    pub(crate) fn get<'a>(&self, root: &'a ExecTag) -> Vec<std::borrow::Cow<'a, ExecTag>> {
         use std::borrow::Cow;
         use ExecuteNbtNode::*;
         let mut values = vec![Cow::Borrowed(root)];
@@ -2151,7 +2151,7 @@ impl ExecuteNbtPath {
         self.set_count(root, value) > 0
     }
 
-    fn set_count(&self, root: &mut ExecTag, value: &ExecTag) -> usize {
+    pub(crate) fn set_count(&self, root: &mut ExecTag, value: &ExecTag) -> usize {
         fn set_at(root: &mut ExecTag, path: &[ExecuteNbtNode], value: &ExecTag) -> usize {
             use ExecuteNbtNode::*;
             let Some((node, rest)) = path.split_first() else {
@@ -2256,7 +2256,7 @@ impl ExecuteNbtPath {
     }
 }
 
-fn execute_nbt_index(index: i32, len: usize) -> Option<usize> {
+pub(crate) fn execute_nbt_index(index: i32, len: usize) -> Option<usize> {
     let index = if index < 0 {
         len.checked_sub(index.unsigned_abs() as usize)?
     } else {
@@ -2265,7 +2265,7 @@ fn execute_nbt_index(index: i32, len: usize) -> Option<usize> {
     (index < len).then_some(index)
 }
 
-fn execute_nbt_compound(values: impl IntoIterator<Item = (&'static str, ExecTag)>) -> ExecTag {
+pub(crate) fn execute_nbt_compound(values: impl IntoIterator<Item = (&'static str, ExecTag)>) -> ExecTag {
     ExecTag::Compound(
         values
             .into_iter()
@@ -2285,7 +2285,7 @@ fn execute_nbt_matcher(input: &str) -> Result<(bool, ExecTag), String> {
         .ok_or_else(|| format!("Invalid NBT predicate '{input}'"))
 }
 
-fn execute_read_snbt(reader: &mut brigadier::StringReader, depth: u32) -> Option<ExecTag> {
+pub(crate) fn execute_read_snbt(reader: &mut brigadier::StringReader, depth: u32) -> Option<ExecTag> {
     if depth >= 64 {
         return None;
     }
@@ -2415,7 +2415,7 @@ fn execute_read_snbt(reader: &mut brigadier::StringReader, depth: u32) -> Option
     }
 }
 
-fn execute_tag_snbt(tag: &ExecTag) -> String {
+pub(crate) fn execute_tag_snbt(tag: &ExecTag) -> String {
     fn quoted(text: &NbtString) -> String {
         let text = String::from_utf16_lossy(&text.0);
         let mut quote = '\0';
@@ -2549,7 +2549,7 @@ fn execute_tag_snbt(tag: &ExecTag) -> String {
     }
 }
 
-fn execute_nbt_matches(pattern: &ExecTag, value: &ExecTag) -> bool {
+pub(crate) fn execute_nbt_matches(pattern: &ExecTag, value: &ExecTag) -> bool {
     match (pattern, value) {
         (ExecTag::Compound(pattern), ExecTag::Compound(value)) => {
             pattern.iter().all(|(key, pattern)| {
@@ -2570,7 +2570,7 @@ fn execute_nbt_matches(pattern: &ExecTag, value: &ExecTag) -> bool {
     }
 }
 
-fn execute_storage() -> &'static LockedMap<String, ExecTag> {
+pub(crate) fn execute_storage() -> &'static LockedMap<String, ExecTag> {
     static STORAGE: Registry<String, ExecTag> = OnceLock::new();
     STORAGE.get_or_init(Mutex::default)
 }
@@ -2581,7 +2581,7 @@ struct VanillaBlockEntityDefaults {
     by_block: HashMap<String, BTreeMap<NbtString, ExecTag>>,
 }
 
-fn vanilla_block_entity_defaults() -> &'static HashMap<String, BTreeMap<NbtString, ExecTag>> {
+pub(crate) fn vanilla_block_entity_defaults() -> &'static HashMap<String, BTreeMap<NbtString, ExecTag>> {
     static DEFAULTS: OnceLock<VanillaBlockEntityDefaults> = OnceLock::new();
     &DEFAULTS
         .get_or_init(|| {
@@ -2641,7 +2641,7 @@ fn vanilla_block_entity_defaults() -> &'static HashMap<String, BTreeMap<NbtStrin
         .by_block
 }
 
-fn execute_block_data(dim: DimId, pos @ (x, y, z): BlockPos) -> Option<ExecTag> {
+pub(crate) fn execute_block_data(dim: DimId, pos @ (x, y, z): BlockPos) -> Option<ExecTag> {
     let ov = data_block_overrides()
         .get(&(dim, x, y, z))
         .cloned();
@@ -2935,7 +2935,7 @@ fn execute_slot_item_nbt(stack: Option<&Stack>) -> ExecTag {
         .unwrap_or_else(|| ExecTag::Compound(BTreeMap::new()))
 }
 
-fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
+pub(crate) fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
     let (pos, rotation) = entity.location();
     let mut fields: BTreeMap<NbtString, ExecTag> = BTreeMap::new();
     fields.insert(
@@ -3928,7 +3928,7 @@ struct ExecuteReport {
     feedback: String,
 }
 
-fn run_execute(ctx: &CmdCtx, args: &[&str], s: &mut Option<&Client>) -> String {
+pub(crate) fn run_execute(ctx: &CmdCtx, args: &[&str], s: &mut Option<&Client>) -> String {
     run_execute_inner(ExecuteSource::new(ctx), &args.join(" "), s).feedback
 }
 
@@ -4507,7 +4507,7 @@ fn execute_data_result(
 /// `minecraft:reference` resolves a predicate id from the very evaluator that
 /// tests it; this accessor is only the datapack loader's handle on it, so both
 /// consumers read one map instead of two that can drift.
-fn predicates() -> &'static Mutex<HashMap<String, String>> {
+pub(crate) fn predicates() -> &'static Mutex<HashMap<String, String>> {
     crate::chest_loot::predicate_bodies()
 }
 
@@ -4589,7 +4589,7 @@ fn builtin_entity_type_tag_members(tag: &str) -> Vec<String> {
     raw.iter().map(|s| (*s).to_owned()).collect()
 }
 
-fn block_tag_has(tag: &str, st: u32, depth: usize) -> bool {
+pub(crate) fn block_tag_has(tag: &str, st: u32, depth: usize) -> bool {
     if depth > 8 {
         return false;
     }

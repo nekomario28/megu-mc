@@ -7,19 +7,19 @@
 //   net.minecraft.world.phys.shapes.VoxelShape     -> exv
 //   net.minecraft.world.phys.AABB                  -> ewx
 //   net.minecraft.util.Mth                         -> ayo
-
+use super::*;
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct CollideResult {
-    delta: [f64; 3],
-    horizontal_collision: bool,
+pub(crate) struct CollideResult {
+    pub(crate) delta: [f64; 3],
+    pub(crate) horizontal_collision: bool,
     vertical_collision: bool,
-    vertical_collision_below: bool,
-    stepped_up: bool,
+    pub(crate) vertical_collision_below: bool,
+    pub(crate) stepped_up: bool,
 }
 
 impl EntityAabb {
     #[cfg(test)]
-    fn from_min_max(min: [f64; 3], max: [f64; 3]) -> Self {
+    pub(crate) fn from_min_max(min: [f64; 3], max: [f64; 3]) -> Self {
         Self {
             min_x: min[0],
             min_y: min[1],
@@ -31,18 +31,18 @@ impl EntityAabb {
     }
 
     #[inline]
-    fn min(self) -> [f64; 3] {
+    pub(crate) fn min(self) -> [f64; 3] {
         [self.min_x, self.min_y, self.min_z]
     }
 
     #[inline]
-    fn max(self) -> [f64; 3] {
+    pub(crate) fn max(self) -> [f64; 3] {
         [self.max_x, self.max_y, self.max_z]
     }
 
     /// 1.21.1 `AABB.move(double, double, double)` (`ewx.d(DDD)`).
     #[inline]
-    fn offset(self, dx: f64, dy: f64, dz: f64) -> Self {
+    pub(crate) fn offset(self, dx: f64, dy: f64, dz: f64) -> Self {
         Self {
             min_x: self.min_x + dx,
             min_y: self.min_y + dy,
@@ -73,7 +73,7 @@ impl EntityAabb {
 /// outside `[0, 1]^3` (such as 1.5-block fences/walls/gates) are visited even
 /// when `min[1]` sits above `by` (e.g. after step-up).
 #[inline]
-fn block_collision_window(min: [f64; 3], max: [f64; 3]) -> (i32, i32, i32, i32, i32, i32) {
+pub(crate) fn block_collision_window(min: [f64; 3], max: [f64; 3]) -> (i32, i32, i32, i32, i32, i32) {
     let bx0 = (min[0] - 1e-7).floor() as i32 - 1;
     let bx1 = (max[0] + 1e-7).floor() as i32 + 1;
     let by0 = (min[1] - 1e-7).floor() as i32 - 1;
@@ -101,7 +101,7 @@ fn collect_block_collision_boxes_into(
 /// block view without materializing the list: stops at the first overlapping
 /// block box. Same window, same `aabb_overlaps` filter — the emptiness answer
 /// is identical.
-fn any_block_collision_box_dim(dim: DimId, min: [f64; 3], max: [f64; 3]) -> bool {
+pub(crate) fn any_block_collision_box_dim(dim: DimId, min: [f64; 3], max: [f64; 3]) -> bool {
     let Some(reg) = crate::block_registry::breg() else {
         return false;
     };
@@ -135,7 +135,7 @@ fn any_block_collision_box_dim(dim: DimId, min: [f64; 3], max: [f64; 3]) -> bool
 /// Scans `[floor(min - 1e-7) - 1 ..= floor(max + 1e-7) + 1]` on all three axes so blocks
 /// with shapes extending outside `[0, 1]^3` (such as 1.5-block fences/walls/gates) are visited
 /// even when `min[1]` sits above `by` (e.g. after step-up), then filters by `aabb_overlaps`.
-fn collect_block_collision_boxes(min: [f64; 3], max: [f64; 3]) -> Vec<([f64; 3], [f64; 3])> {
+pub(crate) fn collect_block_collision_boxes(min: [f64; 3], max: [f64; 3]) -> Vec<([f64; 3], [f64; 3])> {
     let mut boxes = Vec::new();
     collect_block_collision_boxes_into(min, max, &mut boxes);
     boxes
@@ -373,7 +373,7 @@ fn collect_candidate_step_up_heights(
 /// Kept per-thread because the tick loop's collide calls are strictly
 /// sequential.
 #[derive(Default)]
-struct CollideScratch {
+pub(crate) struct CollideScratch {
     shapes: Vec<([f64; 3], [f64; 3])>,
     step_shapes: Vec<([f64; 3], [f64; 3])>,
     step_heights: Vec<f32>,
@@ -411,7 +411,7 @@ thread_local! {
 /// Borrow the per-thread collide scratch for `f`. The collector only reads
 /// world blocks and never reaches back into this scratch, but a reentrant
 /// caller still falls back to fresh buffers with identical math.
-fn with_collide_scratch<R>(f: impl FnOnce(&mut CollideScratch) -> R) -> R {
+pub(crate) fn with_collide_scratch<R>(f: impl FnOnce(&mut CollideScratch) -> R) -> R {
     COLLIDE_SCRATCH.with(|cell| match cell.try_borrow_mut() {
         Ok(mut scratch) => {
             let result = f(&mut scratch);
@@ -424,7 +424,7 @@ fn with_collide_scratch<R>(f: impl FnOnce(&mut CollideScratch) -> R) -> R {
 
 /// `entity_collide` with caller-owned `scratch` and a `collect_world_boxes`
 /// that appends into a supplied `Vec` instead of allocating one per sweep.
-fn entity_collide_scratch(
+pub(crate) fn entity_collide_scratch(
     aabb: EntityAabb,
     delta: [f64; 3],
     on_ground: bool,
@@ -522,7 +522,7 @@ fn entity_collide_scratch(
 }
 
 /// 1.21.1 `Entity.collide(Vec3)` (`bsr.a(exc)`) + `Entity.move` collision flags (`bsr.a(bts, exc)`).
-fn entity_collide(
+pub(crate) fn entity_collide(
     aabb: EntityAabb,
     delta: [f64; 3],
     on_ground: bool,
@@ -543,7 +543,7 @@ fn entity_collide(
 
 /// Registry bounds for the mob types with explicit collision support.
 #[inline]
-fn mob_dimensions(etype: i64) -> (f32, f32) {
+pub(crate) fn mob_dimensions(etype: i64) -> (f32, f32) {
     match etype {
         3 | 6 | 16 | 19 | 22 | 23 | 77 | 87 | 91 | 100 | 124 => {
             crate::entity_dimensions_1211(etype)
@@ -552,7 +552,7 @@ fn mob_dimensions(etype: i64) -> (f32, f32) {
     }
 }
 
-fn mob_collide_move(m: &Arc<Mob>, mp: &mut (f64, f64, f64, f32, f32), dx: f64, dz: f64) {
+pub(crate) fn mob_collide_move(m: &Arc<Mob>, mp: &mut (f64, f64, f64, f32, f32), dx: f64, dz: f64) {
     mob_collide_move_dim(m.dim, m, mp, dx, dz);
 }
 

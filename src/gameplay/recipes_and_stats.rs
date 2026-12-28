@@ -24,7 +24,7 @@
 // non-empty stacks the item id VarInt followed by the component patch (added
 // count, removed count, entries). Component values are type-keyed blobs; the
 // decoder only accepts the empty patch form vanilla ingredients/results use.
-
+pub(crate) use super::*;
 // ---------------------------------------------------------------------------
 // small wire helpers (rbs_-prefixed to stay out of the other lanes' namespace)
 // ---------------------------------------------------------------------------
@@ -33,7 +33,7 @@
 /// worst UTF-8 expansion so a malformed length prefix cannot force a big Vec.
 const RBS_MAX_STRING_BYTES: usize = 0x20000;
 
-fn rbs_read_str(b: &mut &[u8]) -> Option<String> {
+pub(crate) fn rbs_read_str(b: &mut &[u8]) -> Option<String> {
     let n = read_varint(b)?;
     if n < 0 || n as usize > RBS_MAX_STRING_BYTES || n as usize > b.len() {
         return None;
@@ -76,7 +76,7 @@ fn rbs_read_bool(b: &mut &[u8]) -> Option<bool> {
 /// `crj` RecipeBookType order on the wire (C2S 0x28 `bookId` and the 0x41
 /// settings block iterate this order).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum RecipeBookCategory {
+pub(crate) enum RecipeBookCategory {
     Crafting = 0,
     Furnace = 1,
     BlastFurnace = 2,
@@ -84,18 +84,18 @@ enum RecipeBookCategory {
 }
 
 impl RecipeBookCategory {
-    const ALL: [Self; 4] = [
+    pub(crate) const ALL: [Self; 4] = [
         Self::Crafting,
         Self::Furnace,
         Self::BlastFurnace,
         Self::Smoker,
     ];
 
-    fn id(self) -> i32 {
+    pub(crate) fn id(self) -> i32 {
         self as i32
     }
 
-    fn from_id(v: i32) -> Option<Self> {
+    pub(crate) fn from_id(v: i32) -> Option<Self> {
         match v {
             0 => Some(Self::Crafting),
             1 => Some(Self::Furnace),
@@ -108,32 +108,32 @@ impl RecipeBookCategory {
 
 /// `avt$a` — per-page recipe-book toggles.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct RecipeBookPageSettings {
-    gui_open: bool,
-    filtering_craftable: bool,
+pub(crate) struct RecipeBookPageSettings {
+    pub(crate) gui_open: bool,
+    pub(crate) filtering_craftable: bool,
 }
 
 /// `avt` RecipeBookSettings: one (open, filter) pair per book page, written as
 /// eight booleans in `RecipeBookCategory::ALL` order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct RecipeBookSettings {
-    pages: [RecipeBookPageSettings; 4],
+pub(crate) struct RecipeBookSettings {
+    pub(crate) pages: [RecipeBookPageSettings; 4],
 }
 
 impl RecipeBookSettings {
     #[cfg(test)]
-    fn page(&self, cat: RecipeBookCategory) -> RecipeBookPageSettings {
+    pub(crate) fn page(&self, cat: RecipeBookCategory) -> RecipeBookPageSettings {
         self.pages[cat.id() as usize]
     }
 
-    fn set(&mut self, cat: RecipeBookCategory, gui_open: bool, filtering_craftable: bool) {
+    pub(crate) fn set(&mut self, cat: RecipeBookCategory, gui_open: bool, filtering_craftable: bool) {
         self.pages[cat.id() as usize] = RecipeBookPageSettings {
             gui_open,
             filtering_craftable,
         };
     }
 
-    fn encode(&self, out: &mut Vec<u8>) {
+    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
         for p in &self.pages {
             out.push(p.gui_open as u8);
             out.push(p.filtering_craftable as u8);
@@ -141,7 +141,7 @@ impl RecipeBookSettings {
     }
 
     #[cfg(test)]
-    fn decode(b: &mut &[u8]) -> Option<Self> {
+    pub(crate) fn decode(b: &mut &[u8]) -> Option<Self> {
         let mut s = Self::default();
         for page in &mut s.pages {
             page.gui_open = rbs_read_bool(b)?;
@@ -155,19 +155,19 @@ impl RecipeBookSettings {
 /// `displayed` is the set the client highlights as new (INIT `to_highlight`),
 /// cleared when the book sees the recipe.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct PlayerRecipeBook {
-    unlocked: std::collections::BTreeSet<String>,
-    displayed: std::collections::BTreeSet<String>,
-    settings: RecipeBookSettings,
+pub(crate) struct PlayerRecipeBook {
+    pub(crate) unlocked: std::collections::BTreeSet<String>,
+    pub(crate) displayed: std::collections::BTreeSet<String>,
+    pub(crate) settings: RecipeBookSettings,
 }
 
 impl PlayerRecipeBook {
     #[cfg(test)]
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
-    fn is_unlocked(&self, recipe_id: &str) -> bool {
+    pub(crate) fn is_unlocked(&self, recipe_id: &str) -> bool {
         self.unlocked.contains(recipe_id)
     }
 
@@ -181,19 +181,19 @@ impl PlayerRecipeBook {
         true
     }
 
-    fn revoke(&mut self, recipe_id: &str) -> bool {
+    pub(crate) fn revoke(&mut self, recipe_id: &str) -> bool {
         self.displayed.remove(recipe_id);
         self.unlocked.remove(recipe_id)
     }
 
     /// C2S 0x29 (`ServerboundRecipeBookSeenRecipePacket`): the client opened the
     /// recipe in a book, so it stops being highlighted.
-    fn seen_recipe(&mut self, recipe_id: &str) {
+    pub(crate) fn seen_recipe(&mut self, recipe_id: &str) {
         self.displayed.remove(recipe_id);
     }
 
     /// C2S 0x28 (`ServerboundRecipeBookChangeSettingsPacket`): per-page toggles.
-    fn apply_book_settings(
+    pub(crate) fn apply_book_settings(
         &mut self,
         category: RecipeBookCategory,
         book_open: bool,
@@ -202,26 +202,26 @@ impl PlayerRecipeBook {
         self.settings.set(category, book_open, filter_active);
     }
 
-    fn to_highlight(&self) -> Vec<String> {
+    pub(crate) fn to_highlight(&self) -> Vec<String> {
         self.displayed.iter().cloned().collect()
     }
 }
 
 /// `aee$a` ClientboundRecipePacket.State.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RecipeBookAction {
+pub(crate) enum RecipeBookAction {
     Init = 0,
     Add = 1,
     Remove = 2,
 }
 
 impl RecipeBookAction {
-    fn id(self) -> i32 {
+    pub(crate) fn id(self) -> i32 {
         self as i32
     }
 
     #[cfg(test)]
-    fn from_id(v: i32) -> Option<Self> {
+    pub(crate) fn from_id(v: i32) -> Option<Self> {
         match v {
             0 => Some(Self::Init),
             1 => Some(Self::Add),
@@ -234,15 +234,15 @@ impl RecipeBookAction {
 /// S2C 0x41 `ClientboundRecipePacket` payload (packet id prefix not included;
 /// the send path wraps it as usual).
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct UpdateRecipesBook {
-    action: RecipeBookAction,
-    settings: RecipeBookSettings,
-    recipes: Vec<String>,
+pub(crate) struct UpdateRecipesBook {
+    pub(crate) action: RecipeBookAction,
+    pub(crate) settings: RecipeBookSettings,
+    pub(crate) recipes: Vec<String>,
     /// Wire-valid only for `Init` — vanilla reads the field for no other state.
-    to_highlight: Vec<String>,
+    pub(crate) to_highlight: Vec<String>,
 }
 
-fn encode_update_recipes_book(p: &UpdateRecipesBook) -> Vec<u8> {
+pub(crate) fn encode_update_recipes_book(p: &UpdateRecipesBook) -> Vec<u8> {
     let mut out = Vec::new();
     write_varint(&mut out, p.action.id() as i64);
     p.settings.encode(&mut out);
@@ -277,13 +277,13 @@ fn decode_update_recipes_book(b: &mut &[u8]) -> Option<UpdateRecipesBook> {
 
 /// C2S 0x28 `ServerboundRecipeBookChangeSettingsPacket`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct RecipeBookChangeSettings {
-    book_type: RecipeBookCategory,
-    book_open: bool,
-    filter_active: bool,
+pub(crate) struct RecipeBookChangeSettings {
+    pub(crate) book_type: RecipeBookCategory,
+    pub(crate) book_open: bool,
+    pub(crate) filter_active: bool,
 }
 
-fn decode_recipe_book_change_settings(b: &mut &[u8]) -> Option<RecipeBookChangeSettings> {
+pub(crate) fn decode_recipe_book_change_settings(b: &mut &[u8]) -> Option<RecipeBookChangeSettings> {
     let s = RecipeBookChangeSettings {
         book_type: RecipeBookCategory::from_id(read_protocol_i32(b)?)?,
         book_open: rbs_read_bool(b)?,
@@ -305,7 +305,7 @@ fn encode_recipe_book_change_settings(s: &RecipeBookChangeSettings) -> Vec<u8> {
 }
 
 /// C2S 0x29 `ServerboundRecipeBookSeenRecipePacket`: a single ResourceLocation.
-fn decode_recipe_book_seen_recipe(b: &mut &[u8]) -> Option<String> {
+pub(crate) fn decode_recipe_book_seen_recipe(b: &mut &[u8]) -> Option<String> {
     let id = rbs_read_str(b)?;
     if !b.is_empty() {
         return None;
@@ -322,13 +322,13 @@ fn encode_recipe_book_seen_recipe(recipe_id: &str) -> Vec<u8> {
 
 /// C2S 0x22 `ServerboundPlaceRecipePacket`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct PlaceRecipe {
-    window_id: i8,
-    recipe_id: String,
-    make_all: bool,
+pub(crate) struct PlaceRecipe {
+    pub(crate) window_id: i8,
+    pub(crate) recipe_id: String,
+    pub(crate) make_all: bool,
 }
 
-fn decode_place_recipe(b: &mut &[u8]) -> Option<PlaceRecipe> {
+pub(crate) fn decode_place_recipe(b: &mut &[u8]) -> Option<PlaceRecipe> {
     let (&w, tail) = b.split_first()?;
     *b = tail;
     let p = PlaceRecipe {
@@ -347,7 +347,7 @@ fn decode_place_recipe(b: &mut &[u8]) -> Option<PlaceRecipe> {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RecipeCommandVerb {
+pub(crate) enum RecipeCommandVerb {
     Give,
     Take,
 }
@@ -355,16 +355,16 @@ enum RecipeCommandVerb {
 /// The applied delta and the `0x41` payloads to send to the target player(s).
 /// `changed` is the exact set of recipe ids whose state flipped (sorted).
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct RecipeCommandOutcome {
-    changed: Vec<String>,
-    packets: Vec<Vec<u8>>,
+pub(crate) struct RecipeCommandOutcome {
+    pub(crate) changed: Vec<String>,
+    pub(crate) packets: Vec<Vec<u8>>,
 }
 
 /// `/recipe <give|take> <targets> <recipe|*>` applied to one target's book.
 /// `universe` is every recipe id the server's recipe manager knows; `target` is
 /// a single recipe id or `*`. Returns `None` when a single recipe id is not in
 /// `universe` — vanilla's `/recipe` fails with `commands.recipe.failed` there.
-fn exec_recipe_command(
+pub(crate) fn exec_recipe_command(
     book: &mut PlayerRecipeBook,
     verb: RecipeCommandVerb,
     universe: &[String],
@@ -446,16 +446,16 @@ const RBS_RECIPE_SERIALIZERS: &[&str] = &[
 /// their component type id plus the already-encoded value bytes — the value
 /// codec is per component type, so the wire keeps it opaque.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct RbsSlot {
-    count: i32,
-    item_id: i32,
-    added: Vec<(i32, Vec<u8>)>,
-    removed: Vec<i32>,
+pub(crate) struct RbsSlot {
+    pub(crate) count: i32,
+    pub(crate) item_id: i32,
+    pub(crate) added: Vec<(i32, Vec<u8>)>,
+    pub(crate) removed: Vec<i32>,
 }
 
 impl RbsSlot {
     #[cfg(test)]
-    fn empty() -> Self {
+    pub(crate) fn empty() -> Self {
         Self {
             count: 0,
             item_id: 0,
@@ -466,7 +466,7 @@ impl RbsSlot {
 
     /// A bare stack with no component patch — the only form an `Ingredient`
     /// entry or a plain recipe result carries.
-    fn simple(item_id: i32, count: i32) -> Self {
+    pub(crate) fn simple(item_id: i32, count: i32) -> Self {
         Self {
             count,
             item_id,
@@ -477,9 +477,9 @@ impl RbsSlot {
 }
 
 /// `cyw` Ingredient on the wire: a VarInt-prefixed list of ItemStacks.
-type RbsIngredient = Vec<RbsSlot>;
+pub(crate) type RbsIngredient = Vec<RbsSlot>;
 
-fn rbs_write_slot(out: &mut Vec<u8>, slot: &RbsSlot) {
+pub(crate) fn rbs_write_slot(out: &mut Vec<u8>, slot: &RbsSlot) {
     write_varint(out, slot.count as i64);
     if slot.count <= 0 {
         return;
@@ -519,7 +519,7 @@ fn rbs_read_slot(b: &mut &[u8]) -> Option<RbsSlot> {
     })
 }
 
-fn rbs_write_ingredient(out: &mut Vec<u8>, ingredient: &RbsIngredient) {
+pub(crate) fn rbs_write_ingredient(out: &mut Vec<u8>, ingredient: &RbsIngredient) {
     write_varint(out, ingredient.len() as i64);
     for slot in ingredient {
         rbs_write_slot(out, slot);
@@ -554,14 +554,14 @@ fn rbs_read_ingredient(b: &mut &[u8]) -> Option<RbsIngredient> {
 /// blasting, smoking and campfire_cooking.
 #[cfg(test)]
 #[derive(Clone, Debug, PartialEq)]
-struct RbsCookingRecipe {
+pub(crate) struct RbsCookingRecipe {
     group: String,
     /// `cyn` CookingBookCategory ordinal: 0 food, 1 blocks, 2 misc.
-    category: i32,
+    pub(crate) category: i32,
     ingredient: RbsIngredient,
     result: RbsSlot,
-    experience: f32,
-    cooking_time: i32,
+    pub(crate) experience: f32,
+    pub(crate) cooking_time: i32,
 }
 
 /// The `type`-keyed recipe payload of a 0x77 entry. `Special` covers every
@@ -577,7 +577,7 @@ struct RbsCookingRecipe {
 /// production variant when no caller ever constructed it.
 #[cfg(test)]
 #[derive(Clone, Debug, PartialEq)]
-enum RbsRecipe {
+pub(crate) enum RbsRecipe {
     Shaped {
         group: String,
         /// `cyo` CraftingBookCategory ordinal: 0 building, 1 redstone,
@@ -625,7 +625,7 @@ enum RbsRecipe {
 #[cfg(test)]
 impl RbsRecipe {
     /// `czo` Special by serializer name, e.g. `crafting_special_bookcloning`.
-    fn special(serializer_name: &str, category: i32) -> Option<Self> {
+    pub(crate) fn special(serializer_name: &str, category: i32) -> Option<Self> {
         let serializer_id = RBS_RECIPE_SERIALIZERS
             .iter()
             .position(|&n| n == serializer_name)? as i32;
@@ -635,7 +635,7 @@ impl RbsRecipe {
         })
     }
 
-    fn serializer_id(&self) -> i32 {
+    pub(crate) fn serializer_id(&self) -> i32 {
         match self {
             Self::Shaped { .. } => 0,
             Self::Shapeless { .. } => 1,
@@ -655,9 +655,9 @@ impl RbsRecipe {
 /// registry id VarInt, then that serializer's payload.
 #[cfg(test)]
 #[derive(Clone, Debug, PartialEq)]
-struct RbsRecipeEntry {
+pub(crate) struct RbsRecipeEntry {
     id: String,
-    recipe: RbsRecipe,
+    pub(crate) recipe: RbsRecipe,
 }
 
 #[cfg(test)]
@@ -770,7 +770,7 @@ fn rbs_write_recipe_entry(out: &mut Vec<u8>, entry: &RbsRecipeEntry) {
 }
 
 #[cfg(test)]
-fn rbs_read_recipe_entry(b: &mut &[u8]) -> Option<RbsRecipeEntry> {
+pub(crate) fn rbs_read_recipe_entry(b: &mut &[u8]) -> Option<RbsRecipeEntry> {
     let id = rbs_read_str(b)?;
     let serializer_id = read_protocol_i32(b)?;
     let recipe = match serializer_id {
@@ -919,7 +919,7 @@ fn decode_update_recipes(b: &mut &[u8]) -> Option<Vec<RbsRecipeEntry>> {
 /// `minecraft:stat_type` registry order for 1.21.1 (`avz` Stats.<clinit>) — the
 /// `categoryId` of each 0x04 entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum StatCategory {
+pub(crate) enum StatCategory {
     Mined = 0,
     Crafted = 1,
     Used = 2,
@@ -932,11 +932,11 @@ enum StatCategory {
 }
 
 impl StatCategory {
-    fn id(self) -> i32 {
+    pub(crate) fn id(self) -> i32 {
         self as i32
     }
 
-    fn from_id(v: i32) -> Option<Self> {
+    pub(crate) fn from_id(v: i32) -> Option<Self> {
         match v {
             0 => Some(Self::Mined),
             1 => Some(Self::Crafted),
@@ -955,34 +955,34 @@ impl StatCategory {
 /// `awa` StatsCounter, keyed by `(stat_type, stat_id)` registry ids. BTreeMap
 /// keeps iteration deterministic for both the wire codec and persistence.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct PlayerStats {
-    counts: std::collections::BTreeMap<(StatCategory, i32), i32>,
+pub(crate) struct PlayerStats {
+    pub(crate) counts: std::collections::BTreeMap<(StatCategory, i32), i32>,
 }
 
 impl PlayerStats {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
     /// `StatsCounter.increment`/`setValue` semantics: the counters saturate at
     /// i32 bounds rather than wrapping.
-    fn increment(&mut self, category: StatCategory, stat_id: i32, delta: i32) {
+    pub(crate) fn increment(&mut self, category: StatCategory, stat_id: i32, delta: i32) {
         let e = self.counts.entry((category, stat_id)).or_insert(0);
         *e = e.saturating_add(delta);
     }
 
     #[cfg(test)]
-    fn get(&self, category: StatCategory, stat_id: i32) -> i32 {
+    pub(crate) fn get(&self, category: StatCategory, stat_id: i32) -> i32 {
         self.counts.get(&(category, stat_id)).copied().unwrap_or(0)
     }
 
     #[cfg(test)]
-    fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.counts.clear();
     }
 
     #[cfg(test)]
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.counts.len()
     }
 }
@@ -1022,12 +1022,12 @@ fn decode_stats(b: &mut &[u8]) -> Option<PlayerStats> {
 
 /// S2C 0x04 `ClientboundAwardStatsPacket` payload.
 #[cfg(test)]
-fn encode_award_stats(stats: &PlayerStats) -> Vec<u8> {
+pub(crate) fn encode_award_stats(stats: &PlayerStats) -> Vec<u8> {
     encode_stats(stats)
 }
 
 #[cfg(test)]
-fn decode_award_stats(b: &mut &[u8]) -> Option<PlayerStats> {
+pub(crate) fn decode_award_stats(b: &mut &[u8]) -> Option<PlayerStats> {
     decode_stats(b)
 }
 
@@ -1044,7 +1044,7 @@ fn handle_client_stats_request(stats: &PlayerStats) -> Vec<u8> {
 
 /// Header and footer as anonymous NBT text components (`{"text":"..."}` via
 /// `chat_nbt`, matching `xb.d` ComponentSerialization on the wire).
-fn encode_tab_list(header_text: &str, footer_text: &str) -> Vec<u8> {
+pub(crate) fn encode_tab_list(header_text: &str, footer_text: &str) -> Vec<u8> {
     let mut out = chat_nbt(header_text);
     out.extend_from_slice(&chat_nbt(footer_text));
     out
@@ -1059,7 +1059,7 @@ const RBS_CUSTOM_STAT_REGISTRY: &str = "minecraft:custom_stat";
 
 /// The pinned 767 table, built once. `registry_id` is the only id source the
 /// custom-statistic path reads, so no call site can carry its own number.
-fn rbs_protocol_table() -> &'static megu_proto::ProtocolTable {
+pub(crate) fn rbs_protocol_table() -> &'static megu_proto::ProtocolTable {
     static TABLE: OnceLock<megu_proto::ProtocolTable> = OnceLock::new();
     TABLE.get_or_init(megu_proto::ProtocolTable::v767_builtin)
 }
@@ -1077,7 +1077,7 @@ fn custom_stat_id_in(table: &megu_proto::ProtocolTable, name: &str) -> Option<i3
 
 /// Id of a vanilla custom statistic (`minecraft:play_time`, `play_time`) in the
 /// pinned 767 table, or `None` when the name is not a registered custom stat.
-fn custom_stat_id(name: &str) -> Option<i32> {
+pub(crate) fn custom_stat_id(name: &str) -> Option<i32> {
     custom_stat_id_in(rbs_protocol_table(), name)
 }
 
@@ -1104,7 +1104,7 @@ fn note_custom_stat_miss(name: &str) {
 
 /// `Stats.CUSTOM.get(name)` for a live client: the resolved registry id, or an
 /// observed miss.
-fn stat_increment_custom(c: &Client, name: &str, delta: i32) {
+pub(crate) fn stat_increment_custom(c: &Client, name: &str, delta: i32) {
     match custom_stat_id(name) {
         Some(id) => stat_increment(c, StatCategory::Custom, id, delta),
         None => note_custom_stat_miss(name),
@@ -1139,7 +1139,7 @@ fn custom_stat_id_for_block(prefix: &str, block_name: &str) -> Option<i32> {
 }
 
 /// `Stats.INTERACT_WITH_*` for a workstation the player just opened.
-fn stat_increment_block_interact(c: &Client, block_name: &str) {
+pub(crate) fn stat_increment_block_interact(c: &Client, block_name: &str) {
     if let Some(id) = custom_stat_id_for_block("interact_with", block_name) {
         stat_increment(c, StatCategory::Custom, id, 1);
     }
@@ -1147,7 +1147,7 @@ fn stat_increment_block_interact(c: &Client, block_name: &str) {
 
 /// `ServerPlayerGameMode.useItem`: `Stats.ITEM_USED` for the item whose own
 /// `use` ran to completion, keyed by the item registry id.
-fn stat_increment_used(c: &Client, item: i64) {
+pub(crate) fn stat_increment_used(c: &Client, item: i64) {
     if let Ok(stat_id) = i32::try_from(item) {
         stat_increment(c, StatCategory::Used, stat_id, 1);
     }
@@ -1155,7 +1155,7 @@ fn stat_increment_used(c: &Client, item: i64) {
 
 /// `Stats.OPEN_CHEST`/`OPEN_BARREL`/`OPEN_SHULKER_BOX`/`OPEN_ENDERCHEST` for a
 /// storage window the player just opened.
-fn stat_increment_container_open(c: &Client, block_name: &str) {
+pub(crate) fn stat_increment_container_open(c: &Client, block_name: &str) {
     if let Some(id) = custom_stat_id_for_block("open", block_name) {
         stat_increment(c, StatCategory::Custom, id, 1);
     }
@@ -1286,9 +1286,9 @@ fn rbs_recipe_unlock_index_build() -> HashMap<String, Vec<String>> {
     index
 }
 
-type RecipeUnlockIndexCache = (u64, HashMap<String, Vec<String>>);
+pub(crate) type RecipeUnlockIndexCache = (u64, HashMap<String, Vec<String>>);
 
-fn rbs_recipe_unlock_index() -> &'static Mutex<RecipeUnlockIndexCache> {
+pub(crate) fn rbs_recipe_unlock_index() -> &'static Mutex<RecipeUnlockIndexCache> {
     &server_stores_root().rbs_recipe_unlock_index
 }
 
@@ -1328,7 +1328,7 @@ fn recipes_unlocked_by_item(item_name: &str) -> Vec<String> {
 /// server actually knows and report the ones that flipped. Recipes already in
 /// the book — and ids no loaded datapack declares — are skipped in silence,
 /// matching vanilla's `byKey` miss.
-fn unlock_named_recipes_and_sync(c: &Client, ids: &[String]) -> Vec<String> {
+pub(crate) fn unlock_named_recipes_and_sync(c: &Client, ids: &[String]) -> Vec<String> {
     let universe: std::collections::BTreeSet<String> = recipe_ids()
         .lock_unpoison()
         .iter()
@@ -1368,7 +1368,7 @@ fn unlock_named_recipes_and_sync(c: &Client, ids: &[String]) -> Vec<String> {
 /// Unlock every recipe `item_name` is an ingredient of and push the `0x41` ADD
 /// the client's Recipe Book needs to populate organically. Returns the ids that
 /// flipped.
-fn unlock_recipes_for_item_and_sync(c: &Client, item_name: &str) -> Vec<String> {
+pub(crate) fn unlock_recipes_for_item_and_sync(c: &Client, item_name: &str) -> Vec<String> {
     let ids = recipes_unlocked_by_item(item_name);
     if ids.is_empty() {
         return Vec::new();
@@ -1383,7 +1383,7 @@ fn unlock_recipes_for_item_and_sync(c: &Client, item_name: &str) -> Vec<String> 
 ///
 /// Callers must hold no inventory or cursor guard: the unlock path re-reads the
 /// recipe book and the socket.
-fn crafted_take_stats_and_unlock(c: &Client, item: i64, count: u8) {
+pub(crate) fn crafted_take_stats_and_unlock(c: &Client, item: i64, count: u8) {
     if item <= 0 || count == 0 {
         return;
     }
@@ -1401,7 +1401,7 @@ fn crafted_take_stats_and_unlock(c: &Client, item: i64, count: u8) {
 ///
 /// Callers must hold no inventory guard — the `inventory_changed` predicate
 /// reads the inventory.
-fn crafted_take_triggers(c: &Client) {
+pub(crate) fn crafted_take_triggers(c: &Client) {
     adv_event(&c.name, "inventory_changed", None);
     adv_event(&c.name, "recipe_crafted", None);
 }

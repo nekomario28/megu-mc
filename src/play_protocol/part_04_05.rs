@@ -2037,7 +2037,7 @@ fn damage_type_wire_ids() -> &'static HashMap<String, i32> {
 }
 
 /// Wire id for a bare or `minecraft:`-prefixed damage type id.
-fn damage_type_wire_id(damage_type: &str) -> Option<i32> {
+pub(crate) fn damage_type_wire_id(damage_type: &str) -> Option<i32> {
     let bare = damage_type.trim_start_matches("minecraft:");
     damage_type_wire_ids()
         .get(&format!("minecraft:{bare}"))

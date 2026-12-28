@@ -1,12 +1,12 @@
 // Chunk residency, eviction tickets, and parked chunk archives.
-
+use super::*;
 /// One sweep's eviction bounds: the most unticketed chunks it may unload and
 /// how many ticks a chunk keeps its residency after it was last covered by a
 /// player view window, the spawn ring, or a `/forceload` ticket.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct LiveChunkUnloadPolicy {
-    max_unticketed_chunks: usize,
-    grace_ticks: u64,
+pub(crate) struct LiveChunkUnloadPolicy {
+    pub(crate) max_unticketed_chunks: usize,
+    pub(crate) grace_ticks: u64,
 }
 
 /// What one unload or sweep did. `blocks_flushed` counts overlay cells
@@ -14,8 +14,8 @@ struct LiveChunkUnloadPolicy {
 /// `block_entities_unloaded` counts reclaimed container/sign/store records;
 /// `entities_unloaded` counts the non-player mobs and item drops reclaimed.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct LiveUnloadSummary {
-    chunks_unloaded: usize,
+pub(crate) struct LiveUnloadSummary {
+    pub(crate) chunks_unloaded: usize,
     blocks_flushed: usize,
     block_entities_unloaded: usize,
     entities_unloaded: usize,
@@ -25,7 +25,7 @@ struct LiveUnloadSummary {
 /// connected client's view, the spawn ring, or the forceload set. The sweep
 /// stamps the covered chunks it sees; a resident chunk whose stamp is more
 /// than `grace_ticks` old has lost its ticket and may be evicted.
-fn live_chunk_tickets() -> &'static LockedMap<DimChunkKey, u64> {
+pub(crate) fn live_chunk_tickets() -> &'static LockedMap<DimChunkKey, u64> {
     chunk_residency()
         .tickets
         .get_or_init(|| Mutex::new(HashMap::new()))
@@ -35,7 +35,7 @@ fn live_chunk_tickets() -> &'static LockedMap<DimChunkKey, u64> {
 /// plus every eid-keyed side record, so `rehydrate_evicted_chunk` puts a tamed
 /// pet's owner, sitting flag, collar color and behavior back exactly as the
 /// unload left them.
-struct ParkedMob {
+pub(crate) struct ParkedMob {
     mob: Arc<Mob>,
     sides: Option<Box<ParkedMobSides>>,
     villager: Option<Villager>,
@@ -49,13 +49,13 @@ struct ParkedMob {
 /// block, container, block entity and parked entity back exactly as the unload
 /// left it.
 #[derive(Default)]
-struct EvictedChunkArchive {
-    edits: HashMap<u32, u32>,
-    unified_entities: Vec<(DimBlockPos, BlockEntity)>,
-    anvil_records: Vec<(DimBlockPos, AnvilNbt)>,
-    crops: Vec<(DimBlockPos, u8)>,
-    mobs: Vec<ParkedMob>,
-    drops: Vec<Drop>,
+pub(crate) struct EvictedChunkArchive {
+    pub(crate) edits: HashMap<u32, u32>,
+    pub(crate) unified_entities: Vec<(DimBlockPos, BlockEntity)>,
+    pub(crate) anvil_records: Vec<(DimBlockPos, AnvilNbt)>,
+    pub(crate) crops: Vec<(DimBlockPos, u8)>,
+    pub(crate) mobs: Vec<ParkedMob>,
+    pub(crate) drops: Vec<Drop>,
 }
 
 impl EvictedChunkArchive {
@@ -102,7 +102,7 @@ fn chunk_residency() -> &'static ChunkResidency {
     })
 }
 
-fn evicted_regions() -> &'static LockedMap<DimChunkKey, EvictedRegionArchive> {
+pub(crate) fn evicted_regions() -> &'static LockedMap<DimChunkKey, EvictedRegionArchive> {
     chunk_residency()
         .evicted
         .get_or_init(|| Mutex::new(HashMap::new()))
@@ -136,7 +136,7 @@ fn live_spawn_ticket_chunks() -> HashSet<DimChunkKey> {
 /// The union of every connected client's held chunk window, tagged with the
 /// dimension that client is in — the live answer to "which chunks is a player
 /// looking at right now".
-fn live_client_view_chunks() -> HashSet<DimChunkKey> {
+pub(crate) fn live_client_view_chunks() -> HashSet<DimChunkKey> {
     clients()
         .lock_unpoison()
         .iter()
@@ -154,7 +154,7 @@ fn live_client_view_chunks() -> HashSet<DimChunkKey> {
 /// connected client's held window, the spawn ring, or the forceload set —
 /// must never reach eviction, so `unload_unticketed_chunk_overlays` verifies
 /// it itself rather than trusting every caller's covered set to be complete.
-fn live_chunk_is_ticketed(dim: DimId, cx: i32, cz: i32) -> bool {
+pub(crate) fn live_chunk_is_ticketed(dim: DimId, cx: i32, cz: i32) -> bool {
     live_spawn_ticket_chunks().contains(&(dim, cx, cz))
         || forceloaded()
             .contains(&(cx, cz))
@@ -179,7 +179,7 @@ fn live_chunk_has_records(dim: DimId, cx: i32, cz: i32) -> bool {
 
 /// Every chunk holding unloadable live state: overlay edits, any block-entity
 /// store record, and the entities parked in it.
-fn live_resident_chunks() -> HashSet<DimChunkKey> {
+pub(crate) fn live_resident_chunks() -> HashSet<DimChunkKey> {
     let mut out: HashSet<DimChunkKey> = world().keys().into_iter().collect();
     let block_chunk = |&(d, x, _, z): &DimBlockPos| (d, x >> 4, z >> 4);
     // One store per statement: an array literal of `keys()` copies would keep
@@ -290,7 +290,7 @@ fn park_evicted_chunk(dim: DimId, cx: i32, cz: i32) -> EvictedChunkArchive {
 /// caller so a park keeps them instead of losing them outright; each mob's
 /// eid-keyed side records (behavior state, sitting flag, villager data,
 /// shearing, tags, attributes) travel with it.
-fn drain_chunk_entities(dim: DimId, cx: i32, cz: i32) -> (usize, Vec<ParkedMob>, Vec<Drop>) {
+pub(crate) fn drain_chunk_entities(dim: DimId, cx: i32, cz: i32) -> (usize, Vec<ParkedMob>, Vec<Drop>) {
     let mut parked_mobs = Vec::new();
     {
         let mut ms = mobs().lock_unpoison();
@@ -436,7 +436,7 @@ fn unload_unticketed_chunk_overlays(
 /// unloaded up to `max_unticketed_chunks` per call. Each unload preserves its
 /// blocks to `flush_dir` (or `evicted_regions`) before reclaiming, so a failed
 /// write aborts that chunk's eviction rather than losing an edit.
-fn sweep_unticketed_regions(
+pub(crate) fn sweep_unticketed_regions(
     active_player_chunks: &HashSet<DimChunkKey>,
     forceloaded_chunks: &HashSet<(i32, i32)>,
     policy: LiveChunkUnloadPolicy,
@@ -492,7 +492,7 @@ fn sweep_unticketed_regions(
 /// Re-hydrate a chunk parked in `evicted_regions`: the parked overlay and
 /// every drained store record returns to the live world exactly as the unload
 /// left it, with the derived caches left to rebuild on demand.
-fn rehydrate_evicted_chunk(dim: DimId, cx: i32, cz: i32) -> bool {
+pub(crate) fn rehydrate_evicted_chunk(dim: DimId, cx: i32, cz: i32) -> bool {
     let archive = {
         let mut regions = evicted_regions()
             .lock_unpoison();

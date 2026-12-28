@@ -3680,7 +3680,7 @@ fn claims_ui_metadata(
     dim: DimId,
     online: &[std::sync::Arc<Client>],
 ) -> megu_proto::claims_wire::ClaimsUiMetadata {
-    use megu_proto::claims_wire::{ClaimsUiMetadata, WireCostPreview, WireRosterEntry};
+    pub(crate) use megu_proto::claims_wire::{ClaimsUiMetadata, WireCostPreview, WireRosterEntry};
 
     let dimension = dim.dimension_id();
     let claims_used = store

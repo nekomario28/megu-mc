@@ -30,7 +30,7 @@
 // runtime a mod got and why. The boot path asks `mod_runtime_wants_jvm` /
 // `mod_runtime_wants_wasm` instead of re-testing the individual
 // preconditions, which is what keeps the two arms from drifting apart again.
-
+pub(crate) use super::*;
 /// `MEGU_MOD_RUNTIME` as the operator spelled it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ModRuntimeChoice {
@@ -41,7 +41,7 @@ enum ModRuntimeChoice {
 
 impl ModRuntimeChoice {
     /// The spelling this choice was requested with, for the boot log.
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Auto => "auto",
             Self::Jvm => "jvm",
@@ -60,7 +60,7 @@ enum ModRuntime {
 }
 
 impl ModRuntime {
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Jvm => "jvm",
             Self::Wasm => "wasm",
@@ -178,12 +178,12 @@ fn mod_runtime_selection() -> Result<ModRuntime, String> {
 }
 
 /// Resolve, log and cache the decision; `Err` is a refused boot.
-fn announce_mod_runtime() -> Result<(), String> {
+pub(crate) fn announce_mod_runtime() -> Result<(), String> {
     mod_runtime_selection().map(|_| ())
 }
 
 /// Whether this boot runs the embedded Java mod runtime.
-fn mod_runtime_wants_jvm() -> bool {
+pub(crate) fn mod_runtime_wants_jvm() -> bool {
     matches!(mod_runtime_selection(), Ok(ModRuntime::Jvm))
 }
 
@@ -201,7 +201,7 @@ fn mod_runtime_wasm_owns_mods(runtime: ModRuntime) -> bool {
 
 /// Whether this boot runs the zero-JVM Tier-2 bridge.
 #[cfg(feature = "mod-suite")]
-fn mod_runtime_wants_wasm() -> bool {
+pub(crate) fn mod_runtime_wants_wasm() -> bool {
     matches!(mod_runtime_selection(), Ok(runtime) if mod_runtime_wasm_owns_mods(runtime))
 }
 

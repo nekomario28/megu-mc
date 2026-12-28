@@ -1,7 +1,7 @@
 // R7 GP-6 specialized behaviors. The caller owns entity state, supplies one game
 // tick at a time, and applies the returned combat, movement, and world actions.
 // Random draws accept the world's next_below stream so tests can script rolls.
-
+pub(crate) use super::*;
 fn mob_behavior_id(id: &str) -> &str {
     id.strip_prefix("minecraft:").unwrap_or(id)
 }
@@ -24,15 +24,15 @@ const PARROT_FOOD_ITEMS: &[&str] = &[
     "pitcher_pod",
 ];
 
-fn mob_behavior_delta(from: [f64; 3], to: [f64; 3]) -> [f64; 3] {
+pub(crate) fn mob_behavior_delta(from: [f64; 3], to: [f64; 3]) -> [f64; 3] {
     std::array::from_fn(|axis| to[axis] - from[axis])
 }
 
-fn mob_behavior_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+pub(crate) fn mob_behavior_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a.into_iter().zip(b).map(|(a, b)| a * b).sum()
 }
 
-fn mob_behavior_unit(vector: [f64; 3]) -> [f64; 3] {
+pub(crate) fn mob_behavior_unit(vector: [f64; 3]) -> [f64; 3] {
     let length = mob_behavior_dot(vector, vector).sqrt();
     if length > 0.0 {
         vector.map(|component| component / length)
@@ -47,7 +47,7 @@ fn mob_behavior_random_unit(draw: &mut impl FnMut(u32) -> u32) -> f64 {
 }
 
 #[derive(Debug, PartialEq)]
-enum BlazeAttack {
+pub(crate) enum BlazeAttack {
     Melee { target: i32, damage: f32 },
     SmallFireball { target: i32 },
 }
@@ -60,27 +60,27 @@ enum BlazePhase {
     Cooldown(u8),
 }
 
-struct BlazeBehavior {
+pub(crate) struct BlazeBehavior {
     phase: BlazePhase,
     melee_cooldown: u8,
 }
 
 impl BlazeBehavior {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             phase: BlazePhase::Idle(60),
             melee_cooldown: 0,
         }
     }
 
-    fn on_fire(&self) -> bool {
+    pub(crate) fn on_fire(&self) -> bool {
         matches!(
             self.phase,
             BlazePhase::Charging(_) | BlazePhase::Burst { .. }
         )
     }
 
-    fn tick(&mut self, target: Option<(i32, f64)>) -> Option<BlazeAttack> {
+    pub(crate) fn tick(&mut self, target: Option<(i32, f64)>) -> Option<BlazeAttack> {
         self.melee_cooldown = self.melee_cooldown.saturating_sub(1);
         let cooling_down = if let BlazePhase::Cooldown(ticks) = self.phase {
             self.phase = if ticks == 1 {
@@ -158,11 +158,11 @@ fn blaze_hazard_damage(hazard: BlazeHazard) -> f32 {
 }
 
 #[derive(Debug, PartialEq)]
-struct GhastFireball {
-    fired_by: i32,
-    owner: i32,
-    velocity: [f64; 3],
-    explosion_power: u8,
+pub(crate) struct GhastFireball {
+    pub(crate) fired_by: i32,
+    pub(crate) owner: i32,
+    pub(crate) velocity: [f64; 3],
+    pub(crate) explosion_power: u8,
 }
 
 #[cfg(test)]
@@ -178,18 +178,18 @@ impl GhastFireball {
 }
 
 #[derive(Debug, PartialEq)]
-enum GhastAttack {
+pub(crate) enum GhastAttack {
     Warning,
     Fire(GhastFireball),
 }
 
-struct GhastBehavior {
+pub(crate) struct GhastBehavior {
     entity: i32,
     attack_tick: i8,
 }
 
 impl GhastBehavior {
-    fn new(entity: i32) -> Self {
+    pub(crate) fn new(entity: i32) -> Self {
         Self {
             entity,
             attack_tick: 0,
@@ -202,11 +202,11 @@ impl GhastBehavior {
     }
 
     #[cfg(test)]
-    fn charging(&self) -> bool {
+    pub(crate) fn charging(&self) -> bool {
         self.attack_tick > 10
     }
 
-    fn tick(
+    pub(crate) fn tick(
         &mut self,
         target_delta: Option<[f64; 3]>,
         target_in_range_and_visible: bool,
@@ -245,13 +245,13 @@ fn dimension_piglin_safe(dim: DimId) -> bool {
 }
 
 #[derive(Default)]
-struct NetherConversion {
+pub(crate) struct NetherConversion {
     unsafe_ticks: u16,
     immune: bool,
 }
 
 impl NetherConversion {
-    fn tick(&mut self, dimension_piglin_safe: bool) -> bool {
+    pub(crate) fn tick(&mut self, dimension_piglin_safe: bool) -> bool {
         if self.immune || self.converted() {
             return false;
         }
@@ -271,7 +271,7 @@ impl NetherConversion {
         self.immune = immune;
     }
 
-    fn converted(&self) -> bool {
+    pub(crate) fn converted(&self) -> bool {
         self.unsafe_ticks > 300
     }
 }
@@ -307,7 +307,7 @@ impl PiglinProvocation<'_> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum PiglinEvent {
+pub(crate) enum PiglinEvent {
     /// The offer's 119-tick admire timer elapsed. The barter *loot* is rolled by
     /// the effect consumer (`PiglinAi` rolls
     /// `minecraft:gameplay/piglin_bartering` at that point), so the behavior
@@ -318,13 +318,13 @@ enum PiglinEvent {
 
 #[derive(Default)]
 pub struct PiglinBehavior {
-    anger: Option<(i32, u16)>,
+    pub(crate) anger: Option<(i32, u16)>,
     /// `universalAnger`: the last provocation angers at every nearby player
     /// and holds while the rule stays on, instead of ticking down at one
     /// target.
-    universal: bool,
-    barter: Option<(i32, u8)>,
-    conversion: NetherConversion,
+    pub(crate) universal: bool,
+    pub(crate) barter: Option<(i32, u8)>,
+    pub(crate) conversion: NetherConversion,
 }
 
 impl PiglinBehavior {
@@ -384,7 +384,7 @@ impl PiglinBehavior {
     // A successful offer transfers one item from the caller to the piglin.
     // `mobGriefing` gates the item pickup itself, so a piglin that cannot take
     // the ingot never starts a barter.
-    fn offer(&mut self, player: i32, item: &str) -> bool {
+    pub(crate) fn offer(&mut self, player: i32, item: &str) -> bool {
         if self.conversion.converted()
             || self.barter.is_some()
             || !mob_griefing_enabled()
@@ -397,7 +397,7 @@ impl PiglinBehavior {
         true
     }
 
-    fn tick(
+    pub(crate) fn tick(
         &mut self,
         dimension_piglin_safe: bool,
         _draw: &mut impl FnMut(u32) -> u32,
@@ -420,17 +420,17 @@ impl PiglinBehavior {
 }
 
 #[derive(Default)]
-struct HoglinBehavior {
+pub(crate) struct HoglinBehavior {
     conversion: NetherConversion,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum HoglinEvent {
+pub(crate) enum HoglinEvent {
     ConvertToZoglin,
 }
 
 impl HoglinBehavior {
-    fn tick(&mut self, dimension_piglin_safe: bool) -> Option<HoglinEvent> {
+    pub(crate) fn tick(&mut self, dimension_piglin_safe: bool) -> Option<HoglinEvent> {
         self.conversion
             .tick(dimension_piglin_safe)
             .then_some(HoglinEvent::ConvertToZoglin)
@@ -459,7 +459,7 @@ impl HoglinBehavior {
     }
 
     #[cfg(test)]
-    fn fling(
+    pub(crate) fn fling(
         &self,
         direction: [f64; 3],
         attack_knockback: f64,
@@ -483,12 +483,12 @@ impl HoglinBehavior {
 
     // Hoglin's own knockback resistance, separate from the victim's resistance.
     #[cfg(test)]
-    fn knockback_resistance(&self) -> f64 {
+    pub(crate) fn knockback_resistance(&self) -> f64 {
         0.6
     }
 }
 
-fn enderman_stared_at(
+pub(crate) fn enderman_stared_at(
     player_eye: [f64; 3],
     player_look: [f64; 3],
     enderman_eye: [f64; 3],
@@ -508,9 +508,9 @@ fn enderman_stared_at(
 }
 
 #[derive(Clone, Copy, Default)]
-struct EndermanTeleportBlock {
-    blocks_motion: bool,
-    liquid: bool,
+pub(crate) struct EndermanTeleportBlock {
+    pub(crate) blocks_motion: bool,
+    pub(crate) liquid: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -581,23 +581,23 @@ fn enderman_escape(
 }
 
 #[derive(Debug, PartialEq)]
-struct ShulkerBullet {
-    owner: i32,
-    target: i32,
-    position: [f64; 3],
-    velocity: [f64; 3],
+pub(crate) struct ShulkerBullet {
+    pub(crate) owner: i32,
+    pub(crate) target: i32,
+    pub(crate) position: [f64; 3],
+    pub(crate) velocity: [f64; 3],
 }
 
 #[derive(Debug, PartialEq, Eq)]
 #[cfg(test)]
-struct ShulkerBulletHit {
+pub(crate) struct ShulkerBulletHit {
     victim: i32,
     levitation_ticks: u16,
 }
 
 #[cfg(test)]
 impl ShulkerBullet {
-    fn tick(&mut self, target_position: Option<[f64; 3]>) {
+    pub(crate) fn tick(&mut self, target_position: Option<[f64; 3]>) {
         if let Some(target_position) = target_position {
             let direction = mob_behavior_unit(mob_behavior_delta(self.position, target_position));
             for (velocity, direction) in self.velocity.iter_mut().zip(direction) {
@@ -611,7 +611,7 @@ impl ShulkerBullet {
         }
     }
 
-    fn hit(self, victim: i32) -> ShulkerBulletHit {
+    pub(crate) fn hit(self, victim: i32) -> ShulkerBulletHit {
         ShulkerBulletHit {
             victim,
             levitation_ticks: 200,
@@ -619,14 +619,14 @@ impl ShulkerBullet {
     }
 }
 
-struct ShulkerBehavior {
+pub(crate) struct ShulkerBehavior {
     entity: i32,
     open_ticks: u8,
     shot_ticks: u8,
 }
 
 impl ShulkerBehavior {
-    fn new(entity: i32) -> Self {
+    pub(crate) fn new(entity: i32) -> Self {
         Self {
             entity,
             open_ticks: 0,
@@ -634,7 +634,7 @@ impl ShulkerBehavior {
         }
     }
 
-    fn peek(&self) -> u8 {
+    pub(crate) fn peek(&self) -> u8 {
         if self.open_ticks > 0 {
             100
         } else {
@@ -651,18 +651,18 @@ impl ShulkerBehavior {
         }
     }
 
-    fn rejects_projectile(&self) -> bool {
+    pub(crate) fn rejects_projectile(&self) -> bool {
         self.peek() == 0
     }
 
-    fn open(&mut self, draw: &mut impl FnMut(u32) -> u32) {
+    pub(crate) fn open(&mut self, draw: &mut impl FnMut(u32) -> u32) {
         if self.peek() == 0 {
             self.open_ticks = 20 + draw(41) as u8;
             self.shot_ticks = 20;
         }
     }
 
-    fn tick(
+    pub(crate) fn tick(
         &mut self,
         position: [f64; 3],
         target: Option<i32>,
@@ -714,13 +714,13 @@ fn end_crystal_spawn_position(pillar: &feature::EndSpike) -> [f64; 3] {
 }
 
 #[derive(Clone, Copy)]
-struct DragonCrystal {
-    entity: i32,
-    position: [f64; 3],
+pub(crate) struct DragonCrystal {
+    pub(crate) entity: i32,
+    pub(crate) position: [f64; 3],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DragonPhase {
+pub(crate) enum DragonPhase {
     HoldingPattern,
     StrafePlayer,
     LandingApproach,
@@ -744,7 +744,7 @@ pub enum BossHit {
     Other,
 }
 
-struct DragonTick<'a> {
+pub(crate) struct DragonTick<'a> {
     position: [f64; 3],
     portal_y: i32,
     path_complete: bool,
@@ -755,7 +755,7 @@ struct DragonTick<'a> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum DragonEvent {
+pub(crate) enum DragonEvent {
     StrafeFireball { target: i32 },
     FlameBreath,
     PerchAttack,
@@ -763,15 +763,15 @@ enum DragonEvent {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct DragonFightRewards {
-    exit_portal_base: [i32; 3],
-    dragon_egg: Option<[i32; 3]>,
-    xp: u32,
+pub(crate) struct DragonFightRewards {
+    pub(crate) exit_portal_base: [i32; 3],
+    pub(crate) dragon_egg: Option<[i32; 3]>,
+    pub(crate) xp: u32,
 }
 
 impl DragonFightRewards {
     // The active podium uses the same foundation and central post as the closed one.
-    fn place_bedrock_exit_portal(&self, mut place: impl FnMut([i32; 3], &'static str)) {
+    pub(crate) fn place_bedrock_exit_portal(&self, mut place: impl FnMut([i32; 3], &'static str)) {
         let [x, y, z] = self.exit_portal_base;
         for dz in -3..=3 {
             for dx in -3..=3 {
@@ -805,10 +805,10 @@ impl DragonFightRewards {
     }
 }
 
-struct EnderDragonBehavior {
+pub(crate) struct EnderDragonBehavior {
     hp: f32,
-    phase: DragonPhase,
-    phase_ticks: u16,
+    pub(crate) phase: DragonPhase,
+    pub(crate) phase_ticks: u16,
     fight_ticks: u64,
     strafe_charge: u8,
     strafe_target: Option<i32>,
@@ -845,7 +845,7 @@ struct EnderDragonBehavior {
 }
 
 impl EnderDragonBehavior {
-    fn new(previously_killed: bool) -> Self {
+    pub(crate) fn new(previously_killed: bool) -> Self {
         Self {
             hp: 200.0,
             phase: DragonPhase::HoldingPattern,
@@ -890,7 +890,7 @@ impl EnderDragonBehavior {
         }
     }
 
-    fn is_sitting(&self) -> bool {
+    pub(crate) fn is_sitting(&self) -> bool {
         matches!(
             self.phase,
             DragonPhase::SittingFlaming
@@ -899,7 +899,7 @@ impl EnderDragonBehavior {
         )
     }
 
-    fn hurt(&mut self, hit: BossHit, damage: f32) -> bool {
+    pub(crate) fn hurt(&mut self, hit: BossHit, damage: f32) -> bool {
         if self.hp == 0.0 || damage <= 0.0 || (matches!(hit, BossHit::Arrow | BossHit::Trident) && self.is_sitting()) {
             return false;
         }
@@ -931,7 +931,7 @@ impl EnderDragonBehavior {
         }
     }
 
-    fn tick(&mut self, input: DragonTick<'_>) -> Option<DragonEvent> {
+    pub(crate) fn tick(&mut self, input: DragonTick<'_>) -> Option<DragonEvent> {
         if self.phase == DragonPhase::Dead {
             return None;
         }
@@ -1132,7 +1132,7 @@ impl DragonFlightGraph {
     /// node; the Megu seam carries one island surface, so every node shares it.
     /// The knob is named `surface_y` rather than folded in so a caller that
     /// later carries a per-node heightmap only has to pass the samples.
-    fn vanilla(surface_y: i32) -> Self {
+    pub(crate) fn vanilla(surface_y: i32) -> Self {
         let nodes = std::array::from_fn(|index| {
             let (radius, step, ring_index, height_offset) = match index {
                 0..=11 => (60.0_f32, std::f32::consts::PI / 12.0, index as f32, 5),
@@ -1152,7 +1152,7 @@ impl DragonFlightGraph {
         }
     }
 
-    fn edge(&self, from: usize, to: usize) -> bool {
+    pub(crate) fn edge(&self, from: usize, to: usize) -> bool {
         self.adjacency[from] & (1 << to) != 0
     }
 
@@ -1181,7 +1181,7 @@ impl DragonFlightGraph {
     /// the phase's steering point when it is not a node (the landing approach
     /// steers at the podium), appended past the target node exactly as
     /// `end.cameFrom = node; end = node` does.
-    fn find_path(
+    pub(crate) fn find_path(
         &self,
         start: usize,
         target: usize,
@@ -1508,27 +1508,27 @@ enum SlimeKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SlimeSize {
+pub(crate) enum SlimeSize {
     Small = 1,
     Medium = 2,
     Large = 4,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SlimeBehavior {
+pub(crate) struct SlimeBehavior {
     kind: SlimeKind,
-    size: SlimeSize,
+    pub(crate) size: SlimeSize,
 }
 
 impl SlimeBehavior {
     #[cfg(test)]
-    fn max_hp(self) -> f32 {
+    pub(crate) fn max_hp(self) -> f32 {
         let size = self.size as u8;
         f32::from(size * size)
     }
 
     #[cfg(test)]
-    fn attack_damage(self) -> f32 {
+    pub(crate) fn attack_damage(self) -> f32 {
         f32::from(self.size as u8)
     }
 
@@ -1548,11 +1548,11 @@ impl SlimeBehavior {
     }
 }
 
-fn spider_is_hostile(daytime: bool, brightness: u8, provoked: bool) -> bool {
+pub(crate) fn spider_is_hostile(daytime: bool, brightness: u8, provoked: bool) -> bool {
     provoked || !daytime || brightness < 12
 }
 
-fn spider_leap_velocity(from: [f64; 3], target: [f64; 3]) -> [f64; 3] {
+pub(crate) fn spider_leap_velocity(from: [f64; 3], target: [f64; 3]) -> [f64; 3] {
     let horizontal = mob_behavior_unit([target[0] - from[0], 0.0, target[2] - from[2]]);
     [horizontal[0] * 0.4, 0.4, horizontal[2] * 0.4]
 }
@@ -1567,7 +1567,7 @@ struct CreeperBehavior {
 
 #[cfg(test)]
 impl CreeperBehavior {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             fuse: -1,
             ignited: false,
@@ -1575,7 +1575,7 @@ impl CreeperBehavior {
         }
     }
 
-    fn tick(&mut self, target_distance: Option<f64>) -> Option<f32> {
+    pub(crate) fn tick(&mut self, target_distance: Option<f64>) -> Option<f32> {
         if self.ignited || target_distance.is_some_and(|distance| distance <= 3.0) {
             self.fuse = (self.fuse + 1).max(0);
             if self.fuse >= 30 {
@@ -1587,7 +1587,7 @@ impl CreeperBehavior {
         None
     }
 
-    fn ignite(&mut self, ignited: bool) {
+    pub(crate) fn ignite(&mut self, ignited: bool) {
         self.ignited = ignited;
         if ignited && self.fuse < 0 {
             self.fuse = 0;
@@ -1605,7 +1605,7 @@ impl CreeperBehavior {
     }
 }
 
-fn skeleton_bow_charge_interval(hard_difficulty: bool) -> u8 {
+pub(crate) fn skeleton_bow_charge_interval(hard_difficulty: bool) -> u8 {
     if hard_difficulty {
         20
     } else {
@@ -1613,7 +1613,7 @@ fn skeleton_bow_charge_interval(hard_difficulty: bool) -> u8 {
     }
 }
 
-fn skeleton_strafe_velocity(distance: f64, clockwise: bool, forward: bool) -> [f64; 3] {
+pub(crate) fn skeleton_strafe_velocity(distance: f64, clockwise: bool, forward: bool) -> [f64; 3] {
     if distance < 5.0 || distance > 15.0 {
         return [0.0; 3];
     }
@@ -1649,19 +1649,19 @@ fn phantom_burns_in_sun(daytime: bool, sky_visible: bool, brightness: f32) -> bo
 
 
 
-fn drowned_should_hide_in_water(daytime: bool, in_water: bool) -> bool {
+pub(crate) fn drowned_should_hide_in_water(daytime: bool, in_water: bool) -> bool {
     daytime && in_water
 }
 
-fn drowned_swim_chase_velocity(pos: [f64; 3], target: [f64; 3]) -> [f64; 3] {
+pub(crate) fn drowned_swim_chase_velocity(pos: [f64; 3], target: [f64; 3]) -> [f64; 3] {
     mob_behavior_unit(mob_behavior_delta(pos, target)).map(|component| component * 0.1)
 }
 
-fn iron_golem_provoked(village_threat: bool, player_attack: bool) -> bool {
+pub(crate) fn iron_golem_provoked(village_threat: bool, player_attack: bool) -> bool {
     village_threat || player_attack
 }
 
-fn iron_golem_fling_velocity(target_pos: [f64; 3], golem_pos: [f64; 3]) -> [f64; 3] {
+pub(crate) fn iron_golem_fling_velocity(target_pos: [f64; 3], golem_pos: [f64; 3]) -> [f64; 3] {
     let horizontal = mob_behavior_unit([
         target_pos[0] - golem_pos[0],
         0.0,
@@ -1674,7 +1674,7 @@ fn iron_golem_fling_velocity(target_pos: [f64; 3], golem_pos: [f64; 3]) -> [f64;
 /// line minus the 1.1 projectile spawn offset, adds the 0.2-per-block arc
 /// compensation, and throws at 1.6 speed (the 12.0 inaccuracy stays with the
 /// launcher's spread, so this vector is deterministic).
-fn snow_golem_snowball_velocity(
+pub(crate) fn snow_golem_snowball_velocity(
     golem_pos: [f64; 3],
     target_pos: [f64; 3],
     target_eye_height: f64,
@@ -1692,7 +1692,7 @@ fn snow_golem_snowball_velocity(
 /// at `getEyeY() - 0.1`, aims at the target's `getY(1/3)` aim line, adds the
 /// 0.2-per-block arc compensation, and shoots at 1.6 speed. Inaccuracy stays
 /// with the launcher's spread, so this vector is deterministic.
-fn skeleton_arrow_velocity(
+pub(crate) fn skeleton_arrow_velocity(
     skeleton_pos: [f64; 3],
     target_pos: [f64; 3],
     target_third_height: f64,
@@ -1709,7 +1709,7 @@ fn skeleton_arrow_velocity(
 /// Vanilla `Snowball.onHitEntity`: a thrown snowball deals 3 damage only to
 /// Blazes; every other entity takes a 0-damage hurt that still applies the
 /// standard projectile knockback.
-fn snowball_hit_effect(target: &str) -> (f32, bool) {
+pub(crate) fn snowball_hit_effect(target: &str) -> (f32, bool) {
     let damage = if mob_behavior_id(target) == "blaze" {
         3.0
     } else {
@@ -1719,7 +1719,7 @@ fn snowball_hit_effect(target: &str) -> (f32, bool) {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WitchPotion {
+pub(crate) enum WitchPotion {
     WaterBreathing,
     FireResistance,
     Healing,
@@ -1738,7 +1738,7 @@ struct WitchNeeds {
     chase_distance: Option<f64>,
 }
 
-struct WitchTarget<'a> {
+pub(crate) struct WitchTarget<'a> {
     entity: i32,
     horizontal_distance: f64,
     hp: f32,
@@ -1746,14 +1746,14 @@ struct WitchTarget<'a> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum WitchAction {
+pub(crate) enum WitchAction {
     StartDrinking(WitchPotion),
     FinishDrinking(WitchPotion),
     Splash { target: i32, potion: WitchPotion },
 }
 
 #[derive(Default)]
-struct WitchBehavior {
+pub(crate) struct WitchBehavior {
     drinking: Option<(u8, WitchPotion)>,
 }
 
@@ -1785,7 +1785,7 @@ impl WitchBehavior {
         Some(WitchAction::StartDrinking(potion))
     }
 
-    fn splash(
+    pub(crate) fn splash(
         &self,
         target: WitchTarget<'_>,
         draw: &mut impl FnMut(u32) -> u32,
@@ -1826,11 +1826,11 @@ pub enum PetTameResult {
 }
 
 pub struct PetBehavior {
-    kind: PetKind,
-    owner: Option<[u8; 16]>,
-    hp: f32,
-    sitting: bool,
-    collar_color: u8,
+    pub(crate) kind: PetKind,
+    pub(crate) owner: Option<[u8; 16]>,
+    pub(crate) hp: f32,
+    pub(crate) sitting: bool,
+    pub(crate) collar_color: u8,
 }
 
 impl PetBehavior {
@@ -1846,7 +1846,7 @@ impl PetBehavior {
         pet
     }
 
-    fn max_hp(&self) -> f32 {
+    pub(crate) fn max_hp(&self) -> f32 {
         match (self.kind, self.owner) {
             (PetKind::Wolf, None) => 8.0,
             (PetKind::Wolf, Some(_)) => 40.0,
@@ -1880,7 +1880,7 @@ impl PetBehavior {
         PetTameResult::Tamed
     }
 
-    fn toggle_sitting(&mut self, player: [u8; 16]) -> Option<bool> {
+    pub(crate) fn toggle_sitting(&mut self, player: [u8; 16]) -> Option<bool> {
         if self.owner != Some(player) {
             return None;
         }
@@ -1888,7 +1888,7 @@ impl PetBehavior {
         Some(self.sitting)
     }
 
-    fn dye_collar(&mut self, player: [u8; 16], color: u8) -> bool {
+    pub(crate) fn dye_collar(&mut self, player: [u8; 16], color: u8) -> bool {
         if self.owner != Some(player) || color > 15 || color == self.collar_color {
             return false;
         }
@@ -2113,29 +2113,29 @@ impl PetBehavior {
 }
 
 #[derive(Debug, PartialEq)]
-enum WitherEvent {
+pub(crate) enum WitherEvent {
     SpawnExplosion { power: f32 },
     #[cfg(test)]
     Drop { item: &'static str },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WitherSkull {
+pub(crate) enum WitherSkull {
     Black { target: i32 },
     Blue { target: i32 },
 }
 
-struct WitherBehavior {
-    hp: f32,
-    spawn_ticks: u16,
+pub(crate) struct WitherBehavior {
+    pub(crate) hp: f32,
+    pub(crate) spawn_ticks: u16,
     cage_clear_ticks: u8,
 }
 
 impl WitherBehavior {
-    const MAX_HP: f32 = 300.0;
+    pub(crate) const MAX_HP: f32 = 300.0;
     const DEATH_DROP: &'static str = "nether_star";
 
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             hp: Self::MAX_HP / 3.0,
             spawn_ticks: 220,
@@ -2170,7 +2170,7 @@ impl WitherBehavior {
         self.hp > 0.0 && self.hp <= Self::MAX_HP / 2.0
     }
 
-    fn immune_to(&self, hit: BossHit) -> bool {
+    pub(crate) fn immune_to(&self, hit: BossHit) -> bool {
         self.spawn_ticks > 0
             || (self.has_wither_armor()
                 && matches!(
@@ -2179,7 +2179,7 @@ impl WitherBehavior {
                 ))
     }
 
-    fn tick(&mut self) -> Option<WitherEvent> {
+    pub(crate) fn tick(&mut self) -> Option<WitherEvent> {
         if self.spawn_ticks == 0 {
             return None;
         }
@@ -2207,7 +2207,7 @@ impl WitherBehavior {
     }
 
     #[cfg(test)]
-    fn hurt(&mut self, hit: BossHit, damage: f32) -> Option<WitherEvent> {
+    pub(crate) fn hurt(&mut self, hit: BossHit, damage: f32) -> Option<WitherEvent> {
         if self.hp == 0.0 || damage <= 0.0 || self.immune_to(hit) {
             return None;
         }
@@ -2219,8 +2219,8 @@ impl WitherBehavior {
 }
 
 #[derive(Default)]
-struct WardenAngerManagement {
-    entities: HashMap<i32, u16>,
+pub(crate) struct WardenAngerManagement {
+    pub(crate) entities: HashMap<i32, u16>,
     decay_ticks: u8,
 }
 
@@ -2244,13 +2244,13 @@ impl WardenAngerManagement {
     /// A direct hit angers the warden more than a vibration but far less
     /// than the stored ceiling: vanilla `ON_HURT_ANGER_BOOST` is 20 against
     /// `DEFAULT_ANGER` 35 for vibrations.
-    fn add_direct_hit(&mut self, entity: i32) -> u16 {
+    pub(crate) fn add_direct_hit(&mut self, entity: i32) -> u16 {
         let anger = self.entities.entry(entity).or_default();
         *anger = (*anger + 20).min(Self::ROAR);
         *anger
     }
 
-    fn anger(&self, entity: i32) -> u16 {
+    pub(crate) fn anger(&self, entity: i32) -> u16 {
         self.entities.get(&entity).copied().unwrap_or(0)
     }
 
@@ -2258,7 +2258,7 @@ impl WardenAngerManagement {
         self.anger(entity) >= Self::AGITATED
     }
 
-    fn roar_target(&self) -> Option<i32> {
+    pub(crate) fn roar_target(&self) -> Option<i32> {
         // Vanilla converts anger into a target lock at 80; 150 is only the
         // stored anger ceiling, not the acquisition threshold.
         self.entities
@@ -2268,7 +2268,7 @@ impl WardenAngerManagement {
             .min()
     }
 
-    fn tick(&mut self) {
+    pub(crate) fn tick(&mut self) {
         self.decay_ticks += 1;
         if self.decay_ticks == 20 {
             self.decay_ticks = 0;
@@ -2281,13 +2281,13 @@ impl WardenAngerManagement {
 }
 
 #[derive(Clone, Copy)]
-struct WardenTarget {
+pub(crate) struct WardenTarget {
     entity: i32,
     offset: [f64; 3],
 }
 
 #[derive(Debug, PartialEq)]
-enum WardenEvent {
+pub(crate) enum WardenEvent {
     Roar {
         target: i32,
     },
@@ -2308,16 +2308,16 @@ enum WardenEvent {
     },
 }
 
-struct WardenBehavior {
+pub(crate) struct WardenBehavior {
     hp: f32,
-    anger: WardenAngerManagement,
-    target: Option<i32>,
+    pub(crate) anger: WardenAngerManagement,
+    pub(crate) target: Option<i32>,
     sonic_charge: u8,
     sonic_cooldown: u8,
 }
 
 impl WardenBehavior {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             hp: 500.0,
             anger: WardenAngerManagement::default(),
@@ -2328,11 +2328,11 @@ impl WardenBehavior {
     }
 
     #[cfg(test)]
-    fn hurt(&mut self, damage: f32) {
+    pub(crate) fn hurt(&mut self, damage: f32) {
         self.hp = (self.hp - damage.max(0.0)).max(0.0);
     }
 
-    fn forget(&mut self, entity: i32) {
+    pub(crate) fn forget(&mut self, entity: i32) {
         self.anger.entities.remove(&entity);
         if self.target == Some(entity) {
             self.target = None;
@@ -2340,7 +2340,7 @@ impl WardenBehavior {
         }
     }
 
-    fn tick(&mut self, observed_target: Option<WardenTarget>) -> Option<WardenEvent> {
+    pub(crate) fn tick(&mut self, observed_target: Option<WardenTarget>) -> Option<WardenEvent> {
         if self.hp == 0.0 {
             return None;
         }
@@ -2384,29 +2384,29 @@ impl WardenBehavior {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct MobTargetSnapshot {
-    eid: i32,
-    pos: [f64; 3],
-    hp: f32,
-    visible: bool,
+pub(crate) struct MobTargetSnapshot {
+    pub(crate) eid: i32,
+    pub(crate) pos: [f64; 3],
+    pub(crate) hp: f32,
+    pub(crate) visible: bool,
 }
 
 /// One game tick of observations and one draw from the caller's world RNG.
-struct MobBehaviorTickCtx {
-    dim: DimId,
-    pos: [f64; 3],
-    hp: f32,
-    max_hp: f32,
-    in_water: bool,
-    in_rain: bool,
+pub(crate) struct MobBehaviorTickCtx {
+    pub(crate) dim: DimId,
+    pub(crate) pos: [f64; 3],
+    pub(crate) hp: f32,
+    pub(crate) max_hp: f32,
+    pub(crate) in_water: bool,
+    pub(crate) in_rain: bool,
     // For Blazes this is the currently applied attack-charge flag.
-    on_fire: bool,
-    nearest_target: Option<MobTargetSnapshot>,
-    rng_u64: u64,
+    pub(crate) on_fire: bool,
+    pub(crate) nearest_target: Option<MobTargetSnapshot>,
+    pub(crate) rng_u64: u64,
 }
 
 /// World observations needed by behaviors that cannot decide from the basic snapshot.
-enum MobBehaviorWorldTick<'a> {
+pub(crate) enum MobBehaviorWorldTick<'a> {
     Basic,
     Enderman {
         block_at: &'a mut dyn FnMut([i32; 3]) -> EndermanTeleportBlock,
@@ -2442,7 +2442,7 @@ enum MobBehaviorWorldTick<'a> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MobProjectileKind {
+pub(crate) enum MobProjectileKind {
     SmallFireball,
     GhastFireball,
     ShulkerBullet { target_eid: i32 },
@@ -2452,7 +2452,7 @@ enum MobProjectileKind {
 }
 
 #[derive(Debug, PartialEq)]
-enum MobBehaviorEffect {
+pub(crate) enum MobBehaviorEffect {
     SetOnFire(bool),
     /// Direction is a unit vector (or zero at coincident positions). Power is explosive strength.
     LaunchProjectile {
@@ -2559,7 +2559,7 @@ impl ArmadilloBehavior {
     }
 }
 
-enum MobBehaviorState {
+pub(crate) enum MobBehaviorState {
     Blaze(BlazeBehavior),
     Ghast(GhastBehavior),
     Piglin(PiglinBehavior),
@@ -2588,7 +2588,7 @@ impl MobBehaviorState {
     /// Whether this special behavior delegates ground melee pursuit to
     /// `GoalSelector` (`MeleeAttackGoal`), rather than owning ranged, flying,
     /// stationary, or non-hostile pet combat itself.
-    fn uses_goal_melee(&self) -> bool {
+    pub(crate) fn uses_goal_melee(&self) -> bool {
         matches!(
             self,
             Self::Piglin(_)
@@ -2598,7 +2598,7 @@ impl MobBehaviorState {
                 | Self::Warden(_)
         )
     }
-    fn set_time_in_overworld(&mut self, ticks: u16) {
+    pub(crate) fn set_time_in_overworld(&mut self, ticks: u16) {
         match self {
             Self::Piglin(piglin) => piglin.conversion.set_unsafe_ticks(ticks),
             Self::Hoglin(hoglin) => hoglin.conversion.set_unsafe_ticks(ticks),
@@ -2606,7 +2606,7 @@ impl MobBehaviorState {
         }
     }
 
-    fn set_immune_to_zombification(&mut self, immune: bool) {
+    pub(crate) fn set_immune_to_zombification(&mut self, immune: bool) {
         match self {
             Self::Piglin(piglin) => piglin.conversion.set_immune(immune),
             Self::Hoglin(hoglin) => hoglin.conversion.set_immune(immune),
@@ -2614,7 +2614,7 @@ impl MobBehaviorState {
         }
     }
 
-    fn for_etype(etype: i64) -> Option<Self> {
+    pub(crate) fn for_etype(etype: i64) -> Option<Self> {
         let name = entity_spec_by_id(etype)?.name;
         let bare = name.strip_prefix("minecraft:").unwrap_or(name);
         Some(match bare {
@@ -2652,7 +2652,7 @@ impl MobBehaviorState {
     }
 
     #[cfg(test)]
-    fn step(&mut self, ctx: &MobBehaviorTickCtx) -> Vec<MobBehaviorEffect> {
+    pub(crate) fn step(&mut self, ctx: &MobBehaviorTickCtx) -> Vec<MobBehaviorEffect> {
         self.step_with_world(ctx, MobBehaviorWorldTick::Basic)
     }
 
@@ -2749,7 +2749,7 @@ impl MobBehaviorState {
         }
     }
 
-    fn step_with_world(
+    pub(crate) fn step_with_world(
         &mut self,
         ctx: &MobBehaviorTickCtx,
         world: MobBehaviorWorldTick<'_>,
@@ -3029,8 +3029,8 @@ impl MobBehaviorState {
 
     /// Call once when removing the dead entity. A Dragon fight completed by the
     /// world-aware tick already emitted its portal and rewards.
-    fn on_death(&self) -> Vec<MobBehaviorEffect> {
-        use MobBehaviorEffect::*;
+    pub(crate) fn on_death(&self) -> Vec<MobBehaviorEffect> {
+        pub(crate) use MobBehaviorEffect::*;
 
         let effect = match self {
             Self::Slime {
@@ -3251,26 +3251,26 @@ pub enum EndDragonFightEvent {
 /// integer block position; the values are deterministic fight-local crystal
 /// entity ids used only for healing-link identity inside the controller.
 pub struct EndDragonFightController {
-    world_seed: u64,
-    portal_y: i32,
-    dragon: EnderDragonBehavior,
-    initialized: bool,
-    dragon_alive: bool,
-    kills: u32,
-    ticks: u64,
-    pillar_crystals: std::collections::BTreeMap<[i32; 3], i32>,
+    pub(crate) world_seed: u64,
+    pub(crate) portal_y: i32,
+    pub(crate) dragon: EnderDragonBehavior,
+    pub(crate) initialized: bool,
+    pub(crate) dragon_alive: bool,
+    pub(crate) kills: u32,
+    pub(crate) ticks: u64,
+    pub(crate) pillar_crystals: std::collections::BTreeMap<[i32; 3], i32>,
     /// Live crystals that are not fight pillars — player placements and any
     /// other `EndCrystal` entities. Vanilla's healing scan sees every live
     /// crystal inside the dragon's inflated bounding box, not just the ten
     /// spike-top pillars (`EnderDragon.checkCrystals`).
-    extra_crystals: std::collections::BTreeMap<[i32; 3], i32>,
-    ritual_placed: std::collections::BTreeSet<[i32; 3]>,
-    respawn_ticks: Option<u16>,
-    next_crystal_entity: i32,
-    linked_crystal: Option<i32>,
+    pub(crate) extra_crystals: std::collections::BTreeMap<[i32; 3], i32>,
+    pub(crate) ritual_placed: std::collections::BTreeSet<[i32; 3]>,
+    pub(crate) respawn_ticks: Option<u16>,
+    pub(crate) next_crystal_entity: i32,
+    pub(crate) linked_crystal: Option<i32>,
     /// Deterministic per-fight stream for the vanilla
     /// `random.nextInt(10) == 0` crystal re-pick draw.
-    rng_state: u64,
+    pub(crate) rng_state: u64,
 }
 
 impl EndDragonFightController {
@@ -3295,7 +3295,7 @@ impl EndDragonFightController {
 
     /// xorshift64* — the fight-local stream behind the vanilla
     /// `random.nextInt(10)` crystal re-pick.
-    fn next_u64(&mut self) -> u64 {
+    pub(crate) fn next_u64(&mut self) -> u64 {
         let mut x = self.rng_state;
         x ^= x >> 12;
         x ^= x << 25;
@@ -3989,7 +3989,7 @@ pub(crate) fn shear_bogged(mob: &Mob) -> Option<Vec<Stack>> {
 /// `mobGriefing`: whether mobs may modify the world — pick up items (the
 /// piglin barter gate above), carry or break blocks, trample crops, and
 /// destroy blocks in explosions.
-fn mob_griefing_enabled() -> bool {
+pub(crate) fn mob_griefing_enabled() -> bool {
     gamerule_live_value("mobGriefing") != 0
 }
 
@@ -4007,7 +4007,7 @@ fn universal_anger_enabled() -> bool {
 
 /// `maxEntityCramming`: the live push engine reads the same atomic; `0`
 /// disables cramming damage entirely.
-fn max_entity_cramming_limit() -> i32 {
+pub(crate) fn max_entity_cramming_limit() -> i32 {
     gamerule_live_value("maxEntityCramming")
 }
 
@@ -4015,7 +4015,7 @@ fn max_entity_cramming_limit() -> i32 {
 /// engine: more than `limit - 1` pushable entities sharing the cell, at least
 /// that many not riding anything, and a one-in-four roll — a limit of `0`
 /// (or lower) disables the damage.
-fn eval_entity_cramming_damage(
+pub(crate) fn eval_entity_cramming_damage(
     limit: i32,
     pushable: usize,
     non_passengers: usize,
@@ -4070,14 +4070,14 @@ enum PhantomPhase {
 /// One tick of phantom intent: the steering velocity the caller applies and
 /// the melee connect the swoop produces.
 #[derive(Debug, PartialEq)]
-struct PhantomTick {
-    velocity: [f64; 3],
-    attack: Option<i32>,
+pub(crate) struct PhantomTick {
+    pub(crate) velocity: [f64; 3],
+    pub(crate) attack: Option<i32>,
 }
 
-const PHANTOM_ATTACK_DAMAGE: f32 = 2.0;
+pub(crate) const PHANTOM_ATTACK_DAMAGE: f32 = 2.0;
 
-struct PhantomBehavior {
+pub(crate) struct PhantomBehavior {
     phase: PhantomPhase,
     anchor: Option<[f64; 3]>,
     clockwise: bool,
@@ -4092,7 +4092,7 @@ impl PhantomBehavior {
     const SWOOP_SPEED: f64 = 1.0;
     const CLIMB_SPEED: f64 = 0.7;
 
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             phase: PhantomPhase::Circle,
             anchor: None,
@@ -4107,7 +4107,7 @@ impl PhantomBehavior {
     }
 
     /// `target` is `(eid, position)` of the tracked victim.
-    fn tick(
+    pub(crate) fn tick(
         &mut self,
         pos: [f64; 3],
         target: Option<(i32, [f64; 3])>,
@@ -4190,14 +4190,14 @@ impl PhantomBehavior {
 // --- Pillager: crossbow charge + strafe ---
 
 #[derive(Debug, PartialEq, Eq)]
-enum PillagerAction {
+pub(crate) enum PillagerAction {
     Shoot { target: i32 },
 }
 
 /// Vanilla `CrossbowItem.getChargeDuration` is 1.25 s = 25 ticks.
 const PILLAGER_CROSSBOW_CHARGE_TICKS: u8 = 25;
 
-struct PillagerBehavior {
+pub(crate) struct PillagerBehavior {
     charge_ticks: u8,
     strafe_clockwise: bool,
     strafe_time: u8,
@@ -4209,7 +4209,7 @@ impl PillagerBehavior {
     const STRAFE_MIN: f64 = 4.0;
     const STRAFE_SPEED: f64 = 0.5;
 
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             charge_ticks: 0,
             strafe_clockwise: true,
@@ -4237,7 +4237,7 @@ impl PillagerBehavior {
     /// `cbn`): closes in from outside `STRAFE_RANGE`, strafes inside the
     /// `STRAFE_MIN..=STRAFE_RANGE` ring while charging, and backs off when the
     /// target crowds inside `STRAFE_MIN`.
-    fn combat_move(&mut self, from: [f64; 3], target: [f64; 3]) -> ([f64; 2], f32, f32) {
+    pub(crate) fn combat_move(&mut self, from: [f64; 3], target: [f64; 3]) -> ([f64; 2], f32, f32) {
         let vx = target[0] - from[0];
         let vy = target[1] - from[1];
         let vz = target[2] - from[2];
@@ -4275,7 +4275,7 @@ impl PillagerBehavior {
 
     /// `Some(eid)` while a target is visible. A charge started stays latched
     /// while the crossbow loads, then releases the bolt on the 25th tick.
-    fn tick(&mut self, target: Option<i32>) -> Option<PillagerAction> {
+    pub(crate) fn tick(&mut self, target: Option<i32>) -> Option<PillagerAction> {
         let Some(target) = target else {
             self.charge_ticks = 0;
             return None;
@@ -4303,7 +4303,7 @@ enum EvokerSpell {
 }
 
 #[derive(Debug, PartialEq)]
-enum EvokerEvent {
+pub(crate) enum EvokerEvent {
     FangAttack { positions: Vec<[i32; 3]> },
     SummonVex { count: u8 },
     Wololo { target: i32 },
@@ -4352,7 +4352,7 @@ fn evoker_fang_circle(center: [f64; 3]) -> Vec<[i32; 3]> {
     positions
 }
 
-struct EvokerBehavior {
+pub(crate) struct EvokerBehavior {
     cast: Option<(EvokerSpell, u8)>,
     /// Fang-line direction source or the wololo victim position, taken at cast.
     cast_anchor: Option<[f64; 3]>,
@@ -4366,7 +4366,7 @@ impl EvokerBehavior {
     const FANG_CIRCLE_RANGE: f64 = 3.0;
     const FANG_LINE_RANGE: f64 = 15.0;
 
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             cast: None,
             cast_anchor: None,
@@ -4383,7 +4383,7 @@ impl EvokerBehavior {
 
     /// `target` is `(eid, position)`; `blue_sheep` is `(eid, position)` of
     /// blue-wool sheep the world noticed this tick.
-    fn tick(
+    pub(crate) fn tick(
         &mut self,
         pos: [f64; 3],
         target: Option<(i32, [f64; 3])>,
@@ -4471,8 +4471,8 @@ const ELDER_GUARDIAN_LASER_DAMAGE: f32 = 8.0;
 const ELDER_FATIGUE_RADIUS: f64 = 50.0;
 const ELDER_FATIGUE_PERIOD: u16 = 1200;
 /// Mining Fatigue III: amplifier 2, applied for 5 minutes = 6000 ticks.
-const ELDER_FATIGUE_AMPLIFIER: u8 = 2;
-const ELDER_FATIGUE_DURATION: i32 = 6000;
+pub(crate) const ELDER_FATIGUE_AMPLIFIER: u8 = 2;
+pub(crate) const ELDER_FATIGUE_DURATION: i32 = 6000;
 
 #[derive(Debug, PartialEq)]
 pub enum GuardianEvent {
@@ -4493,7 +4493,7 @@ pub struct GuardianBehavior {
 }
 
 impl GuardianBehavior {
-    fn new(elder: bool) -> Self {
+    pub(crate) fn new(elder: bool) -> Self {
         Self {
             elder,
             attack_ticks: 0,
@@ -4503,7 +4503,7 @@ impl GuardianBehavior {
         }
     }
 
-    fn damage(&self) -> f32 {
+    pub(crate) fn damage(&self) -> f32 {
         if self.elder {
             ELDER_GUARDIAN_LASER_DAMAGE
         } else {
@@ -4604,7 +4604,7 @@ struct WardenCombatPlan {
 #[cfg(test)]
 impl WardenCombatPlan {
     /// `reachable` is the caller's melee-reach verdict for this tick.
-    fn tick(&mut self, target: Option<i32>, reachable: bool) -> Option<WardenEvent> {
+    pub(crate) fn tick(&mut self, target: Option<i32>, reachable: bool) -> Option<WardenEvent> {
         let target = target?;
         if reachable {
             self.unreachable_ticks = 0;
@@ -4647,10 +4647,10 @@ impl WardenCombatPlan {
 /// Out-of-bounds: `Y < min_y - 64` discards regardless of family.
 const PROJECTILE_VOID_MARGIN: i32 = 64;
 /// `AbstractArrow` ground-life budget in ticks (60 s).
-const ARROW_GROUND_LIFE_TICKS: u32 = 1200;
+pub(crate) const ARROW_GROUND_LIFE_TICKS: u32 = 1200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ProjectileFamily {
+pub(crate) enum ProjectileFamily {
     Arrow,
     SpectralArrow,
     Trident,
@@ -4672,33 +4672,33 @@ impl ProjectileFamily {
 
 /// One tick of the observations the despawn rule reads.
 #[derive(Clone, Copy, Debug)]
-struct ProjectileTick {
-    family: ProjectileFamily,
-    in_ground: bool,
+pub(crate) struct ProjectileTick {
+    pub(crate) family: ProjectileFamily,
+    pub(crate) in_ground: bool,
     /// A Loyalty trident on the way back to its owner.
-    returning_to_owner: bool,
-    y: f64,
-    min_y: i32,
-    chunk_loaded: bool,
+    pub(crate) returning_to_owner: bool,
+    pub(crate) y: f64,
+    pub(crate) min_y: i32,
+    pub(crate) chunk_loaded: bool,
 }
 
 #[derive(Default)]
-struct ProjectileDespawnPolicy {
+pub(crate) struct ProjectileDespawnPolicy {
     /// `AbstractArrow.inGroundTime`.
-    ground_life: u32,
+    pub(crate) ground_life: u32,
 }
 
 impl ProjectileDespawnPolicy {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self { ground_life: 0 }
     }
 
-    fn grounded_ticks(&self) -> u32 {
+    pub(crate) fn grounded_ticks(&self) -> u32 {
         self.ground_life
     }
 
     /// Returns true when the projectile must be discarded this tick.
-    fn tick(&mut self, tick: ProjectileTick) -> bool {
+    pub(crate) fn tick(&mut self, tick: ProjectileTick) -> bool {
         // A returning Loyalty trident can cross the void and still lives.
         if tick.returning_to_owner {
             return false;
@@ -4733,7 +4733,7 @@ impl ProjectileDespawnPolicy {
 
 /// The four tamable `AbstractHorse` descendants this lane models.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EquineKind {
+pub(crate) enum EquineKind {
     Horse,
     Donkey,
     Mule,
@@ -4743,7 +4743,7 @@ enum EquineKind {
 impl EquineKind {
     /// `getMaxTemper`: 100 for every `AbstractHorse` descendant except the
     /// llama, which caps temper at 30.
-    fn max_temper(self) -> i32 {
+    pub(crate) fn max_temper(self) -> i32 {
         match self {
             Self::Llama => 30,
             _ => 100,
@@ -4752,7 +4752,7 @@ impl EquineKind {
 
     /// `AbstractChestedHorse`: donkeys, mules and llamas take a chest; horses
     /// take body armor instead.
-    fn can_carry_chest(self) -> bool {
+    pub(crate) fn can_carry_chest(self) -> bool {
         matches!(self, Self::Donkey | Self::Mule | Self::Llama)
     }
 
@@ -4816,7 +4816,7 @@ struct EquineFoodEffect {
 
 #[cfg(test)]
 impl EquineFoodEffect {
-    const fn new(heal: f32, age_up_ticks: i32, temper: i32, love_food: bool) -> Self { Self { heal, age_up_ticks, temper, love_food } }
+    pub(crate) const fn new(heal: f32, age_up_ticks: i32, temper: i32, love_food: bool) -> Self { Self { heal, age_up_ticks, temper, love_food } }
 }
 
 #[cfg(test)]
@@ -4849,7 +4849,7 @@ const EQUINE_MAX_HEALTH_RANGE: (f64, f64) = (15.0, 30.0);
 
 /// Result of one mount-bucking tame check (`RunAroundLikeCrazyGoal.tick`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EquineTameOutcome {
+pub(crate) enum EquineTameOutcome {
     /// `nextInt(maxTemper) < temper`: the horse tames to its rider.
     Tamed,
     /// The roll failed: temper rises by 5 (clamped) and the rider is thrown.
@@ -4873,54 +4873,54 @@ enum EquineFeedOutcome {
 
 /// Per-entity equine state: taming, temper, equipment and attributes.
 #[derive(Clone, Debug)]
-struct EquineState {
-    kind: EquineKind,
-    tamed: bool,
-    owner: Option<[u8; 16]>,
+pub(crate) struct EquineState {
+    pub(crate) kind: EquineKind,
+    pub(crate) tamed: bool,
+    pub(crate) owner: Option<[u8; 16]>,
     /// Vanilla `temper`; `modify_temper` clamps to `0..=kind.max_temper()`.
-    temper: i32,
-    saddled: bool,
-    chested: bool,
+    pub(crate) temper: i32,
+    pub(crate) saddled: bool,
+    pub(crate) chested: bool,
     /// Horse body armor: 0 none, 1 leather, 2 iron, 3 gold, 4 diamond.
     #[cfg(test)]
-    armor_tier: u8,
+    pub(crate) armor_tier: u8,
     /// Vanilla `Llama.strength` clamped to `1..=5` (`Llama.setStrength`); the
     /// chest inventory is `3 * strength` columns. Always `0` on non-llamas.
-    llama_strength: u8,
+    pub(crate) llama_strength: u8,
     /// Wool carpet on a llama's body slot (`0..=15` dye index). Vanilla has
     /// no carpet slot on Horse/Donkey/Mule, so it is always `None` there.
     #[cfg(test)]
-    carpet_color: Option<u8>,
+    pub(crate) carpet_color: Option<u8>,
     /// `AbstractChestedHorse.inventory`: the chest contents, allocated only
     /// while `chested` — 15 slots on donkey/mule, `3 * llama_strength` on a
     /// llama, always empty on a horse (which cannot carry a chest).
-    chest_slots: Vec<Option<(String, u8)>>,
-    jump_strength: f64,
-    move_speed: f64,
-    health: f32,
-    max_health: f32,
+    pub(crate) chest_slots: Vec<Option<(String, u8)>>,
+    pub(crate) jump_strength: f64,
+    pub(crate) move_speed: f64,
+    pub(crate) health: f32,
+    pub(crate) max_health: f32,
     /// Vanilla age in ticks: negative while a baby (`ageUp` adds toward 0).
-    age_ticks: i32,
+    pub(crate) age_ticks: i32,
     #[cfg(test)]
-    in_love: bool,
+    pub(crate) in_love: bool,
     /// Set when this record was claimed by the live breed-stat path: the
     /// animal spawned as a foal from two in-love parents rather than from
     /// spawn dice, so `age_ticks` counts the vanilla 24000-tick grow-up.
-    bred_foal: bool,
+    pub(crate) bred_foal: bool,
 }
 
 /// Vanilla `CriteriaTriggers.TAME_ANIMAL` trigger fired when
 /// `EquineState::tame_with_name` transitions an equine from untamed to tamed.
 const TRIGGER_TAME_ANIMAL: &str = "tame_animal";
 
-fn equine_tame_advancement_trigger() -> &'static str {
+pub(crate) fn equine_tame_advancement_trigger() -> &'static str {
     TRIGGER_TAME_ANIMAL
 }
 
 impl EquineState {
     /// Base-attribute defaults (`JUMP_STRENGTH` 0.7, `MOVEMENT_SPEED` 0.225)
     /// before spawn rolls; `spawned` applies the rolled ranges instead.
-    fn new(kind: EquineKind) -> Self {
+    pub(crate) fn new(kind: EquineKind) -> Self {
         Self {
             kind,
             tamed: false,
@@ -4948,7 +4948,7 @@ impl EquineState {
     /// A fresh spawn: attributes rolled via `generateJumpStrength`/
     /// `generateSpeed` from six unit rolls, health from the vanilla
     /// `generateMaxHealth` range midpoint.
-    fn spawned(
+    pub(crate) fn spawned(
         kind: EquineKind,
         jump_rolls: [f64; 3],
         speed_rolls: [f64; 3],
@@ -4964,12 +4964,12 @@ impl EquineState {
         state
     }
 
-    fn is_baby(&self) -> bool {
+    pub(crate) fn is_baby(&self) -> bool {
         self.age_ticks < 0
     }
 
     /// `modifyTemper`: clamp `temper + delta` into `0..=getMaxTemper()`.
-    fn modify_temper(&mut self, delta: i32) -> i32 {
+    pub(crate) fn modify_temper(&mut self, delta: i32) -> i32 {
         self.temper = (self.temper + delta).clamp(0, self.kind.max_temper());
         self.temper
     }
@@ -4978,7 +4978,7 @@ impl EquineState {
     /// name-tag taming and the successful `RunAroundLikeCrazyGoal` roll both
     /// land here. Returns whether the animal was untamed before; callers grant
     /// `tame_animal` (`CriteriaTriggers.TAME_ANIMAL`) when this returns `true`.
-    fn tame_with_name(&mut self, player: [u8; 16]) -> bool {
+    pub(crate) fn tame_with_name(&mut self, player: [u8; 16]) -> bool {
         let was_tamed = self.tamed;
         self.tamed = true;
         self.owner = Some(player);
@@ -4994,7 +4994,7 @@ impl EquineState {
     /// `roll` is that draw; for the common 100-temper kinds it is a 0..=99
     /// value. Llamas draw `nextInt(30)`, so callers should pass 0..=29 there.
     /// Returns `None` once tamed — the goal only runs while `!isTamed`.
-    fn try_equine_tame_tick(&mut self, roll: u32) -> Option<EquineTameOutcome> {
+    pub(crate) fn try_equine_tame_tick(&mut self, roll: u32) -> Option<EquineTameOutcome> {
         if self.tamed {
             return None;
         }
@@ -5085,7 +5085,7 @@ impl EquineState {
     /// `isSaddleable` + `equipSaddle`: tamed adult of a saddle-wearing kind
     /// without a saddle already. Llamas have no saddle slot — a tamed llama
     /// still refuses a saddle exactly like vanilla.
-    fn equip_saddle(&mut self) -> bool {
+    pub(crate) fn equip_saddle(&mut self) -> bool {
         if !(self.kind.can_wear_saddle() && self.tamed && !self.is_baby() && !self.saddled) {
             return false;
         }
@@ -5097,7 +5097,7 @@ impl EquineState {
     /// a chested kind only. Success allocates the exact vanilla slot count —
     /// a second chest is refused before anything is allocated, so the chest
     /// inventory can never be duplicated or re-created over live contents.
-    fn equip_chest(&mut self) -> bool {
+    pub(crate) fn equip_chest(&mut self) -> bool {
         if !(self.kind.can_carry_chest()
             && self.tamed
             && !self.is_baby()
@@ -5234,7 +5234,7 @@ fn equine_jump_scale(charge_0_to_100: i32) -> f64 {
 /// (block jump factor 1.0, no jump-boost effect): `jump_strength * scale`.
 /// Callers apply `getBlockJumpFactor`/`getJumpBoostPower` corrections for
 /// special blocks or effects — see `wm_horse_jump_velocity`.
-fn equine_jump_velocity(jump_strength: f64, charge_0_to_100: i32) -> f64 {
+pub(crate) fn equine_jump_velocity(jump_strength: f64, charge_0_to_100: i32) -> f64 {
     jump_strength * equine_jump_scale(charge_0_to_100)
 }
 
@@ -5268,17 +5268,17 @@ fn equine_offspring_attribute(
 
 /// The attributes `setOffspringAttributes` rolls for a foal.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct EquineOffspringStats {
-    max_health: f64,
-    jump_strength: f64,
-    move_speed: f64,
+pub(crate) struct EquineOffspringStats {
+    pub(crate) max_health: f64,
+    pub(crate) jump_strength: f64,
+    pub(crate) move_speed: f64,
 }
 
 /// `breed_equine_stats`: average both parents plus the vanilla random third
 /// draw per attribute. One `rand_unit` in [0,1) drives all three rolls —
 /// vanilla draws independently, so callers wanting per-attribute draws can
 /// call `equine_offspring_attribute` directly.
-fn breed_equine_stats(a: &EquineState, b: &EquineState, rand_unit: f64) -> EquineOffspringStats {
+pub(crate) fn breed_equine_stats(a: &EquineState, b: &EquineState, rand_unit: f64) -> EquineOffspringStats {
     EquineOffspringStats {
         max_health: equine_offspring_attribute(
             a.max_health as f64,
@@ -5320,27 +5320,27 @@ const SHOULDER_MIN_PERCH_TICKS: u32 = 20;
 /// Per-entity parrot state.
 #[derive(Clone, Debug)]
 pub struct ParrotState {
-    tamed: bool,
-    owner: Option<[u8; 16]>,
+    pub(crate) tamed: bool,
+    pub(crate) owner: Option<[u8; 16]>,
     /// `Parrot.Variant` id (cosmetic; 0..=4 vanilla variants plus the rare 5th).
     #[cfg(test)]
-    variant: u8,
+    pub(crate) variant: u8,
     /// `isOrderedToSit`: right-click toggles it for the owning player.
-    sitting_ordered: bool,
+    pub(crate) sitting_ordered: bool,
     /// `isFlying`: grounded parrots only attempt the shoulder goal.
-    flying: bool,
-    leashed: bool,
+    pub(crate) flying: bool,
+    pub(crate) leashed: bool,
     /// Currently consumed into the owner's shoulder NBT slot.
-    on_shoulder: bool,
+    pub(crate) on_shoulder: bool,
     /// `rideCooldownCounter` equivalent: ticks since the last perch ended.
-    shoulder_ticks: u16,
+    pub(crate) shoulder_ticks: u16,
     /// Ticks spent on the owner's shoulder since the last perch — the
     /// `timeEntitySatOnShoulder` counter `removeEntitiesOnShoulder` reads.
-    perched_ticks: u32,
+    pub(crate) perched_ticks: u32,
 }
 
 impl ParrotState {
-    fn new(_variant: u8) -> Self {
+    pub(crate) fn new(_variant: u8) -> Self {
         Self {
             tamed: false,
             owner: None,
@@ -5357,7 +5357,7 @@ impl ParrotState {
 
     /// `ShoulderRidingEntity.tick`: the re-perch cooldown only counts while
     /// the parrot exists as a world entity (not while perched as NBT).
-    fn tick(&mut self) {
+    pub(crate) fn tick(&mut self) {
         if !self.on_shoulder {
             self.shoulder_ticks = self.shoulder_ticks.saturating_add(1);
         }
@@ -5411,7 +5411,7 @@ impl ParrotState {
     /// the player must be on the ground, unmounted, dry and out of powder
     /// snow with a free shoulder slot. On success the entity is consumed
     /// into the player's shoulder NBT (`on_shoulder = true`).
-    fn try_perch_on_shoulder(&mut self, ctx: &ShoulderPerchContext) -> bool {
+    pub(crate) fn try_perch_on_shoulder(&mut self, ctx: &ShoulderPerchContext) -> bool {
         let player_ready = ctx.player_on_ground
             && !ctx.player_mounted
             && !ctx.player_in_water
@@ -5439,7 +5439,7 @@ impl ParrotState {
     /// after the parrot has perched for more than 20 ticks. On a forced
     /// dismount the entity respawns in the world and the 100-tick re-perch
     /// cooldown restarts.
-    fn shoulder_dismount(
+    pub(crate) fn shoulder_dismount(
         &mut self,
         hazards: &ShoulderDropConditions,
         ticks_on_shoulder: u32,
@@ -5478,26 +5478,26 @@ pub enum ParrotInteract {
 
 /// Player-side facts `try_perch_on_shoulder` reads.
 #[derive(Clone, Copy, Debug)]
-struct ShoulderPerchContext {
-    player: [u8; 16],
-    bounding_boxes_intersect: bool,
-    player_on_ground: bool,
-    player_mounted: bool,
-    player_in_water: bool,
-    player_in_powder_snow: bool,
-    shoulder_slot_free: bool,
+pub(crate) struct ShoulderPerchContext {
+    pub(crate) player: [u8; 16],
+    pub(crate) bounding_boxes_intersect: bool,
+    pub(crate) player_on_ground: bool,
+    pub(crate) player_mounted: bool,
+    pub(crate) player_in_water: bool,
+    pub(crate) player_in_powder_snow: bool,
+    pub(crate) shoulder_slot_free: bool,
 }
 
 /// Player-side hazards that force `removeEntitiesOnShoulder`.
 #[derive(Clone, Copy, Debug, Default)]
-struct ShoulderDropConditions {
-    fall_distance: f32,
-    in_water: bool,
-    player_flying: bool,
-    player_sleeping: bool,
-    in_powder_snow: bool,
-    player_damaged: bool,
-    spin_attack: bool,
+pub(crate) struct ShoulderDropConditions {
+    pub(crate) fall_distance: f32,
+    pub(crate) in_water: bool,
+    pub(crate) player_flying: bool,
+    pub(crate) player_sleeping: bool,
+    pub(crate) in_powder_snow: bool,
+    pub(crate) player_damaged: bool,
+    pub(crate) spin_attack: bool,
 }
 
 // ---------- Generic environmental egg incubator ----------
@@ -5546,7 +5546,7 @@ enum IncubationEnv {
 }
 
 /// Declarative hatch recipe for one egg block.
-struct EggSpec {
+pub(crate) struct EggSpec {
     /// Stable spec id, conventionally the egg block id.
     #[cfg(test)]
     id: String,
@@ -5566,7 +5566,7 @@ struct EggSpec {
 impl EggSpec {
     /// Vanilla `TurtleEggBlock`: sand substrate only, hatches a turtle; the
     /// night window accelerates via `NIGHT_HATCH_CREDIT`.
-    fn turtle_egg() -> Self {
+    pub(crate) fn turtle_egg() -> Self {
         Self {
             #[cfg(test)]
             id: "minecraft:turtle_egg".into(),
@@ -5580,7 +5580,7 @@ impl EggSpec {
 
     /// Vanilla `SnifferEggBlock`: hatches on any block — 24000 ticks normally,
     /// halved on moss blocks through `MOSS_HATCH_CREDIT`.
-    fn sniffer_egg() -> Self {
+    pub(crate) fn sniffer_egg() -> Self {
         Self {
             #[cfg(test)]
             id: "minecraft:sniffer_egg".into(),
@@ -5594,18 +5594,18 @@ impl EggSpec {
 }
 
 /// Live incubation progress for one placed egg.
-struct IncubationState {
-    spec: EggSpec,
+pub(crate) struct IncubationState {
+    pub(crate) spec: EggSpec,
     /// Completed stage boundaries, `0..spec.stages`.
-    stage: u8,
+    pub(crate) stage: u8,
     /// Accumulated credit inside the current stage.
-    ticks_in_stage: u32,
+    pub(crate) ticks_in_stage: u32,
     /// Planter id, emitted on hatch only when `spec.inherit_owner`.
-    owner: Option<[u8; 16]>,
+    pub(crate) owner: Option<[u8; 16]>,
 }
 
 impl IncubationState {
-    fn new(spec: EggSpec, owner: Option<[u8; 16]>) -> Self {
+    pub(crate) fn new(spec: EggSpec, owner: Option<[u8; 16]>) -> Self {
         Self {
             spec,
             stage: 0,
@@ -5615,7 +5615,7 @@ impl IncubationState {
     }
 
     #[cfg(test)]
-    fn stage(&self) -> u8 {
+    pub(crate) fn stage(&self) -> u8 {
         self.stage
     }
 
@@ -5718,7 +5718,7 @@ fn incubation_env_below(
 
 /// `randomTick` for `turtle_egg` and `sniffer_egg` blocks. Returns `true`
 /// once the block name is claimed (even when the egg simply accrues credit).
-fn egg_random_tick(
+pub(crate) fn egg_random_tick(
     reg: &crate::block_registry::BReg,
     dim: DimId,
     x: i32,
@@ -5794,12 +5794,12 @@ const ANIMAL_BREED_BABY_RADIUS_SQ: f64 = 6.0 * 6.0;
 
 
 #[derive(Default)]
-struct AnimalBreedState {
+pub(crate) struct AnimalBreedState {
     /// `love` observed on the previous pass; a `>0 -> 0` edge is the
     /// `live_mob_breed` consumption signature.
-    last_love: i32,
+    pub(crate) last_love: i32,
     /// Ticks left of the vanilla parental breeding cooldown.
-    cooldown: i32,
+    pub(crate) cooldown: i32,
 }
 
 /// Parental breeding cooldown for the generic `Animal` family. The live
@@ -5866,7 +5866,7 @@ pub(crate) fn live_animal_breed_cooldown_tick() {
 /// layers (`Frog.spawnChildFromBreeding`/`Sniffer.spawnChildFromBreeding`
 /// pass `null`; `TurtleBreedGoal.breed` creates nothing) and the horse×donkey
 /// pair, whose `EntityType.MULE` newborn never matches either parent's etype.
-fn note_bred_parent_cooldown(mob: &Mob, mate: &Mob) {
+pub(crate) fn note_bred_parent_cooldown(mob: &Mob, mate: &Mob) {
     let mut states = live_animal_breed_states();
     for eid in [mob.eid, mate.eid] {
         states.entry(eid).or_default().cooldown = ANIMAL_BREED_COOLDOWN_TICKS;
@@ -5878,7 +5878,7 @@ fn note_bred_parent_cooldown(mob: &Mob, mate: &Mob) {
 /// `tame(getOwner(), true)` — owner copied, a `nextBoolean` collar pick, and
 /// the taming side-effect health. An untamed breeding parent (wild cats can
 /// still enter love) leaves the newborn's `PetBehavior` at its own defaults.
-fn note_bred_pet_fields(mob: &Mob, mate: &Mob, baby: &Mob) {
+pub(crate) fn note_bred_pet_fields(mob: &Mob, mate: &Mob, baby: &Mob) {
     let mut states = live_mob_states();
     let pet_of = |eid: i32| -> Option<(Option<[u8; 16]>, u8)> {
         states.get(&eid).and_then(|state| match &state.behavior {
@@ -5917,7 +5917,7 @@ fn note_bred_pet_fields(mob: &Mob, mate: &Mob, baby: &Mob) {
 /// and [`forget_mob_meta`] drops the row when the frog leaves the world, so
 /// this is the defensive backstop for an eid one removal path missed; an
 /// evicted pregnancy simply never lays its `frogspawn`.
-const MAX_FROG_PREGNANCY_ROWS: usize = 65_536;
+pub(crate) const MAX_FROG_PREGNANCY_ROWS: usize = 65_536;
 
 /// `Frog`'s `IS_PREGNANT` (`ccs.Y`) brain memory as an eid set — written by
 /// `Frog.spawnChildFromBreeding`, erased by [`live_frog_lay_step`].
@@ -5927,7 +5927,7 @@ const MAX_FROG_PREGNANCY_ROWS: usize = 65_536;
 /// for a water cell whose top face is empty, writes `FROGSPAWN` into the air
 /// cell above it, plays `FROG_LAY_SPAWN` and erases `IS_PREGNANT`. The egg
 /// block then hatches through `egg_random_tick`.
-fn live_frog_lay_step(mob: &Mob, dim: DimId, on_ground: bool, in_water: bool) {
+pub(crate) fn live_frog_lay_step(mob: &Mob, dim: DimId, on_ground: bool, in_water: bool) {
     if in_water || !on_ground {
         return;
     }
@@ -5970,25 +5970,25 @@ fn live_frog_lay_step(mob: &Mob, dim: DimId, on_ground: bool, in_water: bool) {
 
 /// `Turtle`'s `hasEgg`/`homePos`/`layEggCounter` trio, one record per eid.
 #[derive(Default)]
-struct TurtleEggState {
+pub(crate) struct TurtleEggState {
     /// `setHasEgg` (`cgf.x(Z)`), written by `TurtleBreedGoal.breed`.
-    has_egg: bool,
+    pub(crate) has_egg: bool,
     /// `setHomePos` — `Turtle.finalizeSpawn` anchors it at the spawn site.
-    home: Option<(i32, i32, i32)>,
+    pub(crate) home: Option<(i32, i32, i32)>,
     /// `layEggCounter` (`cgf.cm`): digging ticks at the sand target.
-    dig_ticks: u16,
+    pub(crate) dig_ticks: u16,
 }
 
 /// Ceiling on the per-turtle nest records — the same lifecycle as
 /// [`MAX_FROG_PREGNANCY_ROWS`]: `forget_mob_meta` drops the row when the
 /// turtle leaves the world and this bound only catches an eid a removal path
 /// missed.
-const MAX_TURTLE_NEST_ROWS: usize = 65_536;
+pub(crate) const MAX_TURTLE_NEST_ROWS: usize = 65_536;
 
 
 /// `Turtle.finalizeSpawn`'s `setHomePos(blockPosition())` — recorded when the
 /// entity materializes so the `TurtleLayEggGoal` range test has its anchor.
-fn note_turtle_spawn(eid: i32, pos: (f64, f64, f64)) {
+pub(crate) fn note_turtle_spawn(eid: i32, pos: (f64, f64, f64)) {
     live_turtle_nests()
         .entry(eid)
         .or_default()
@@ -6001,14 +6001,14 @@ fn note_turtle_spawn(eid: i32, pos: (f64, f64, f64)) {
 
 /// `Turtle.canFallInLove` (`cgf`): `super.canFallInLove() && !hasEgg()` — an
 /// egg-carrying turtle refuses a new love window until it lays.
-fn turtle_can_fall_in_love(eid: i32) -> bool {
+pub(crate) fn turtle_can_fall_in_love(eid: i32) -> bool {
     !live_turtle_nests()
         .get(&eid)
         .is_some_and(|nest| nest.has_egg)
 }
 
 /// `Turtle.setHasEgg` on the `TurtleBreedGoal.breed` goal owner.
-fn note_turtle_bred(eid: i32) {
+pub(crate) fn note_turtle_bred(eid: i32) {
     live_turtle_nests()
         .entry(eid)
         .or_default()
@@ -6021,7 +6021,7 @@ fn note_turtle_bred(eid: i32) {
 /// `adjustedTickDelay(200)` then places `TURTLE_EGG` with `eggs =
 /// 1 + nextInt(4)`, plays `TURTLE_LAY_EGG`, clears `hasEgg` and re-arms
 /// `inLoveTime` at 600. The block hatches through `egg_random_tick`.
-fn live_turtle_lay_step(mob: &Mob, dim: DimId, on_ground: bool, in_water: bool) {
+pub(crate) fn live_turtle_lay_step(mob: &Mob, dim: DimId, on_ground: bool, in_water: bool) {
     let Some(reg) = crate::block_registry::breg() else {
         return;
     };
@@ -6091,9 +6091,9 @@ fn live_turtle_lay_step(mob: &Mob, dim: DimId, on_ground: bool, in_water: bool) 
 const ZOMBIE_DROWN_SUBMERGED_TICKS: u64 = 600;
 const ZOMBIE_DROWN_CONVERSION_TICKS: u32 = 300;
 
-struct ZombieDrownState {
-    submerged: u64,
-    converting: u32,
+pub(crate) struct ZombieDrownState {
+    pub(crate) submerged: u64,
+    pub(crate) converting: u32,
 }
 
 const MAX_MOB_CONVERSION_STATES: usize = 8192;

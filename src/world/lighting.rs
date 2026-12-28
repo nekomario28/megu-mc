@@ -6,7 +6,7 @@
 // boundaries. The window owner supplies complete chunks before applying edits.
 
 use std::collections::{HashMap as LightingStdHashMap, VecDeque as LightingVecDeque};
-use std::hash::{BuildHasherDefault, Hasher};
+pub(crate) use std::hash::{BuildHasherDefault, Hasher};
 
 /// Multiplicative hasher for the small integer chunk keys; SipHash dominates
 /// neighbor lookups in the lighting BFS otherwise.
@@ -36,7 +36,7 @@ impl Hasher for ChunkHasher {
 type LightingHashMap<K, V> = LightingStdHashMap<K, V, BuildHasherDefault<ChunkHasher>>;
 type LightingHashSet<T> = std::collections::HashSet<T, BuildHasherDefault<ChunkHasher>>;
 
-type Chunk = (i32, i32);
+pub(crate) type Chunk = (i32, i32);
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Position {
@@ -51,11 +51,11 @@ impl Position {
     }
 
     #[inline]
-    fn chunk(self) -> Chunk {
+    pub(crate) fn chunk(self) -> Chunk {
         (self.x.div_euclid(16), self.z.div_euclid(16))
     }
 
-    fn adjacent(self) -> impl Iterator<Item = (Face, Self)> {
+    pub(crate) fn adjacent(self) -> impl Iterator<Item = (Face, Self)> {
         Face::ALL.into_iter().map(move |face| {
             let (dx, dy, dz) = face.offset();
             (face, Self::new(self.x + dx, self.y + dy, self.z + dz))
@@ -75,7 +75,7 @@ pub enum Face {
 }
 
 impl Face {
-    const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 6] = [
         Self::West,
         Self::East,
         Self::North,
@@ -84,11 +84,11 @@ impl Face {
         Self::Up,
     ];
 
-    fn opposite(self) -> Self {
+    pub(crate) fn opposite(self) -> Self {
         Self::ALL[self as usize ^ 1]
     }
 
-    fn offset(self) -> (i32, i32, i32) {
+    pub(crate) fn offset(self) -> (i32, i32, i32) {
         match self {
             Self::West => (-1, 0, 0),
             Self::East => (1, 0, 0),
@@ -150,7 +150,7 @@ pub enum StairShape {
 pub struct FaceOcclusion([u8; 6]);
 
 impl FaceOcclusion {
-    const EMPTY: Self = Self([0; 6]);
+    pub(crate) const EMPTY: Self = Self([0; 6]);
     pub const FULL: Self = Self([0xf; 6]);
 
     /// Project occupied half-block octants onto the six outer faces. Octant
@@ -299,21 +299,21 @@ pub struct IncrementalLighting {
 }
 
 #[derive(Clone, Debug, Default)]
-struct Scratch {
-    patch: Vec<Position>,
+pub(crate) struct Scratch {
+    pub(crate) patch: Vec<Position>,
     // Patch membership lives in the shared scratch, not per chunk: a u32 stamp
     // per cell cost 384 KiB per Overworld chunk for data that only exists
     // while a relight patch runs. The set is cleared per patch and its
     // capacity rides the same retention bound as the other buffers.
     patch_set: LightingHashSet<Position>,
-    frontier: LightingVecDeque<(Position, u8)>,
-    queue: LightingVecDeque<(Position, u8)>,
+    pub(crate) frontier: LightingVecDeque<(Position, u8)>,
+    pub(crate) queue: LightingVecDeque<(Position, u8)>,
     // `edit_batch` change lists, kept with the BFS buffers so a tick of edits
     // allocates nothing: `block_changes`/`sky_changes` feed `relight_patch`,
     // `columns` dedups the vertical sky refreshes between them.
-    block_changes: Vec<Position>,
-    sky_changes: Vec<Position>,
-    columns: Vec<(i32, i32)>,
+    pub(crate) block_changes: Vec<Position>,
+    pub(crate) sky_changes: Vec<Position>,
+    pub(crate) columns: Vec<(i32, i32)>,
 }
 
 /// Retained-capacity bound for each reused lighting buffer. A pathological
@@ -322,7 +322,7 @@ struct Scratch {
 /// than pinning its peak forever.
 const SCRATCH_KEEP_BYTES: usize = 256 * 1024;
 
-fn bound_vec_scratch<T>(v: &mut Vec<T>) {
+pub(crate) fn bound_vec_scratch<T>(v: &mut Vec<T>) {
     let keep = SCRATCH_KEEP_BYTES / std::mem::size_of::<T>().max(1);
     if v.capacity() > keep {
         v.shrink_to(keep);
@@ -362,7 +362,7 @@ impl PartialEq for Stamps {
 impl Eq for Stamps {}
 
 /// Cells in one 16x16x16 chunk section.
-const SECTION_CELLS: usize = 4096;
+pub(crate) const SECTION_CELLS: usize = 4096;
 /// Nibble-packed bytes in one 16x16x16 chunk section (2 cells per byte).
 const SECTION_NIBBLE_BYTES: usize = SECTION_CELLS / 2;
 
@@ -533,12 +533,12 @@ impl SectionBytePlane {
     }
 
     #[inline]
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.sections.len() << 12
     }
 
     #[inline]
-    fn get(&self, index: usize) -> u8 {
+    pub(crate) fn get(&self, index: usize) -> u8 {
         match &self.sections[index >> 12] {
             ByteSection::Uniform(v) => *v,
             ByteSection::Dense(arr) => arr[index & (SECTION_CELLS - 1)],
@@ -546,7 +546,7 @@ impl SectionBytePlane {
     }
 
     #[inline]
-    fn set(&mut self, index: usize, value: u8) {
+    pub(crate) fn set(&mut self, index: usize, value: u8) {
         let sec = &mut self.sections[index >> 12];
         match sec {
             ByteSection::Uniform(v) => {
@@ -562,7 +562,7 @@ impl SectionBytePlane {
         }
     }
 
-    fn fill(&mut self, value: u8) {
+    pub(crate) fn fill(&mut self, value: u8) {
         self.sections.fill(ByteSection::Uniform(value));
     }
 
@@ -575,7 +575,7 @@ impl SectionBytePlane {
         }
     }
 
-    fn compact(&mut self) {
+    pub(crate) fn compact(&mut self) {
         for section in 0..self.sections.len() {
             self.compact_section(section);
         }
@@ -645,7 +645,7 @@ impl SectionNibblePlane {
     }
 
     #[inline]
-    fn get(&self, index: usize) -> u8 {
+    pub(crate) fn get(&self, index: usize) -> u8 {
         match &self.sections[index >> 12] {
             NibbleSection::Uniform(v) => *v,
             NibbleSection::Dense(arr) => {
@@ -655,7 +655,7 @@ impl SectionNibblePlane {
     }
 
     #[inline]
-    fn set(&mut self, index: usize, level: u8) {
+    pub(crate) fn set(&mut self, index: usize, level: u8) {
         let level = level & 15;
         let sec = &mut self.sections[index >> 12];
         match sec {
@@ -677,12 +677,12 @@ impl SectionNibblePlane {
         }
     }
 
-    fn fill(&mut self, level: u8) {
+    pub(crate) fn fill(&mut self, level: u8) {
         let level = level & 15;
         self.sections.fill(NibbleSection::Uniform(level));
     }
 
-    fn compact(&mut self) {
+    pub(crate) fn compact(&mut self) {
         for sec in &mut self.sections {
             if let NibbleSection::Dense(arr) = sec {
                 let first = arr[0];
@@ -761,7 +761,7 @@ impl LightingChunk {
     /// The `Vec<LightBlock>` entry point: sections a flat plane, then builds the
     /// stored planes from it. The live path skips the flat plane entirely
     /// (`from_planes` with the world's own palette/terrain rows).
-    fn new(min_y: i32, height: i32, blocks: Vec<LightBlock>) -> Self {
+    pub(crate) fn new(min_y: i32, height: i32, blocks: Vec<LightBlock>) -> Self {
         Self::from_planes(min_y, height, ChunkLightInput::from_flat(height, blocks))
     }
 
@@ -900,7 +900,7 @@ impl LightingChunk {
         u8::MAX
     }
 
-    fn light_block(&self, index: usize) -> LightBlock {
+    pub(crate) fn light_block(&self, index: usize) -> LightBlock {
         let pe = self.states.get(index);
         let occlusion = match self.occlusion_idx.get(index) {
             u8::MAX => self
@@ -913,7 +913,7 @@ impl LightingChunk {
         LightBlock::with_occlusion(pe & 15, pe >> 4, occlusion)
     }
 
-    fn set_block(&mut self, index: usize, block: LightBlock) -> LightBlock {
+    pub(crate) fn set_block(&mut self, index: usize, block: LightBlock) -> LightBlock {
         let old = self.light_block(index);
         self.states
             .set(index, block.opacity | (block.emission << 4));
@@ -1062,7 +1062,7 @@ impl LightingChunk {
     /// One section of one light kind, packed low-nibble-first exactly as the
     /// wire carries it — the canonical [`megu_core::bits::LightArray`]
     /// layout. Snapshot entries and update payloads share this form.
-    fn pack_section(&self, kind: LightKind, section: usize) -> [u8; 2048] {
+    pub(crate) fn pack_section(&self, kind: LightKind, section: usize) -> [u8; 2048] {
         match &self.light_nibbles.sections[section] {
             ByteSection::Uniform(packed) => {
                 let level = match kind {
@@ -1090,7 +1090,7 @@ impl LightingChunk {
         }
     }
 
-    fn store(&mut self, kind: LightKind, index: usize, level: u8, key: Chunk, snap: &mut SnapLog) {
+    pub(crate) fn store(&mut self, kind: LightKind, index: usize, level: u8, key: Chunk, snap: &mut SnapLog) {
         if self.light_at(kind, index) == level {
             return;
         }
@@ -1152,14 +1152,14 @@ struct ChunkSlot {
 
 impl ChunkSlab {
     /// Face-table sentinel: no chunk beyond this face.
-    const NONE: u32 = u32::MAX;
+    pub(crate) const NONE: u32 = u32::MAX;
 
-    fn get(&self, key: &Chunk) -> Option<&LightingChunk> {
+    pub(crate) fn get(&self, key: &Chunk) -> Option<&LightingChunk> {
         let slot = *self.index.get(key)?;
         self.slots.get(slot as usize)?.as_ref().map(|slot| &slot.chunk)
     }
 
-    fn get_mut(&mut self, key: &Chunk) -> Option<&mut LightingChunk> {
+    pub(crate) fn get_mut(&mut self, key: &Chunk) -> Option<&mut LightingChunk> {
         let slot = *self.index.get(key)?;
         self.slots
             .get_mut(slot as usize)?
@@ -1167,18 +1167,18 @@ impl ChunkSlab {
             .map(|slot| &mut slot.chunk)
     }
 
-    fn contains_key(&self, key: &Chunk) -> bool {
+    pub(crate) fn contains_key(&self, key: &Chunk) -> bool {
         self.index.contains_key(key)
     }
 
-    fn values_mut(&mut self) -> impl Iterator<Item = &mut LightingChunk> {
+    pub(crate) fn values_mut(&mut self) -> impl Iterator<Item = &mut LightingChunk> {
         self.slots
             .iter_mut()
             .filter_map(|slot| slot.as_mut())
             .map(|slot| &mut slot.chunk)
     }
 
-    fn slot_of(&self, key: Chunk) -> Option<u32> {
+    pub(crate) fn slot_of(&self, key: Chunk) -> Option<u32> {
         self.index.get(&key).copied()
     }
 
@@ -1186,7 +1186,7 @@ impl ChunkSlab {
         self.slots.get_mut(slot as usize)?.as_mut()
     }
 
-    fn chunk(&self, slot: u32) -> Option<&LightingChunk> {
+    pub(crate) fn chunk(&self, slot: u32) -> Option<&LightingChunk> {
         self.slots
             .get(slot as usize)
             .and_then(|slot| slot.as_ref())
@@ -1197,14 +1197,14 @@ impl ChunkSlab {
         self.slot_mut(slot).map(|slot| &mut slot.chunk)
     }
 
-    fn links(&self, slot: u32) -> [u32; 6] {
+    pub(crate) fn links(&self, slot: u32) -> [u32; 6] {
         self.slots
             .get(slot as usize)
             .and_then(|slot| slot.as_ref())
             .map_or([Self::NONE; 6], |slot| slot.links)
     }
 
-    fn insert(&mut self, key: Chunk, chunk: LightingChunk) {
+    pub(crate) fn insert(&mut self, key: Chunk, chunk: LightingChunk) {
         if let Some(slot) = self.slot_of(key) {
             if let Some(existing) = self.slot_mut(slot) {
                 existing.chunk = chunk;
@@ -1248,7 +1248,7 @@ impl ChunkSlab {
         }
     }
 
-    fn remove(&mut self, key: &Chunk) -> Option<LightingChunk> {
+    pub(crate) fn remove(&mut self, key: &Chunk) -> Option<LightingChunk> {
         let slot = self.index.remove(key)?;
         let removed = self.slots.get_mut(slot as usize)?.take()?;
         for other in removed.links {
@@ -1267,7 +1267,7 @@ impl ChunkSlab {
         Some(removed.chunk)
     }
 
-    fn retain(&mut self, mut keep: impl FnMut(&Chunk, &LightingChunk) -> bool) {
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&Chunk, &LightingChunk) -> bool) {
         let mut unloaded: Vec<Chunk> = Vec::new();
         for slot in self.slots.iter().flatten() {
             if !keep(&slot.key, &slot.chunk) {
@@ -1389,7 +1389,7 @@ impl IncrementalLighting {
     }
 
     #[inline]
-    fn flat(min_y: i32, height: i32, p: Position) -> Option<usize> {
+    pub(crate) fn flat(min_y: i32, height: i32, p: Position) -> Option<usize> {
         let dy = p.y - min_y;
         (0..height)
             .contains(&dy)
@@ -1397,7 +1397,7 @@ impl IncrementalLighting {
     }
 
     #[inline]
-    fn index(&self, p: Position) -> Option<usize> {
+    pub(crate) fn index(&self, p: Position) -> Option<usize> {
         Self::flat(self.min_y, self.height, p)
     }
 
@@ -1406,7 +1406,7 @@ impl IncrementalLighting {
         Some((self.chunks.get(&p.chunk())?, self.index(p)?))
     }
 
-    fn source(&self, kind: LightKind, p: Position) -> u8 {
+    pub(crate) fn source(&self, kind: LightKind, p: Position) -> u8 {
         self.cell(p).map_or(0, |(chunk, index)| match kind {
             LightKind::Sky => chunk.direct_sky_at(index),
             LightKind::Block => chunk.states[index] >> 4,
@@ -1496,7 +1496,7 @@ impl IncrementalLighting {
         }
     }
 
-    fn rebuild(&mut self) {
+    pub(crate) fn rebuild(&mut self) {
         // The block and sky BFS queues ride the engine scratch: `load_chunk`
         // and the coverage-miss path in the game layer rebuild often, and two
         // fresh multi-kilobyte `VecDeque`s per rebuild were pure heap churn.

@@ -2027,7 +2027,7 @@ fn live_mine_cut_all_trigger(mode: &str) -> mod_adapter_core::mine_cut_all::Trig
 /// tags. Durability is `max_damage - damage`; unbreakable and non-damageable
 /// stacks carry no budget at all.
 #[cfg(feature = "mod-suite")]
-fn live_mine_cut_all_tool(held: &Stack) -> mod_adapter_core::mine_cut_all::ToolDescriptor {
+pub(crate) fn live_mine_cut_all_tool(held: &Stack) -> mod_adapter_core::mine_cut_all::ToolDescriptor {
     use mod_adapter_core::mine_cut_all as mca;
     let item_id = item_to_name(held.0).unwrap_or("minecraft:air");
     let mut tags = std::collections::BTreeSet::new();

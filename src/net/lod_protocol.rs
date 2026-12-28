@@ -7,10 +7,10 @@
 // A vanilla client never registers the channel and therefore never sees a
 // `lod_v1` packet. The `LOD1` frame layout is byte-for-byte the codec in
 // `client-app/src/lod.rs` (`encode_lod_v1` / `decode_lod_v1`).
-
+use super::*;
 /// Shared `megu:lod_v1` wire constants from `megu_proto::lod_v1`.
 pub(crate) use megu_proto::lod_v1::LOD_V1_CHANNEL;
-use megu_proto::lod_v1::{
+pub(crate) use megu_proto::lod_v1::{
     LOD_RES_COARSE, LOD_RES_FINE, LOD_V1_CELL_BYTES, LOD_V1_HEADER, LOD_V1_MAGIC,
     LOD_V1_REQ_BYTES, LOD_V1_REQ_MAGIC, LOD_V1_VERSION,
 };
@@ -25,7 +25,7 @@ const LOD_V1_MAX_PAYLOAD: usize = 32 * 1024;
 /// its own chunk: distant requests force worldgen, and each in-range request
 /// runs up to 256 heightmap scans. 64 chunks already covers every sane LOD
 /// horizon; the original 128 multiplied the worst-case fan-out fourfold.
-const LOD_V1_MAX_RANGE_CHUNKS: i32 = 64;
+pub(crate) const LOD_V1_MAX_RANGE_CHUNKS: i32 = 64;
 
 /// One `LOD1` answer costs up to 256 `lod_top_cell` scans (each possibly
 /// generating a chunk), so encoded frames are cached per
@@ -37,12 +37,12 @@ const LOD_V1_CACHE_CAP: usize = 2048;
 /// then the bucket refills at `LOD_V1_REQ_PER_SEC` per second. Requests over
 /// budget are dropped the same way malformed ones are — silently, and before
 /// any world scan runs.
-const LOD_V1_REQ_BURST: u32 = 16;
+pub(crate) const LOD_V1_REQ_BURST: u32 = 16;
 const LOD_V1_REQ_PER_SEC: u32 = 8;
 
 /// How many column scans ran (cache misses): the counter tests read to prove
 /// a cache hit skipped `encode_lod_v1_column`.
-static LOD_V1_COLUMN_SCANS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static LOD_V1_COLUMN_SCANS: AtomicU64 = AtomicU64::new(0);
 
 /// How far above the reported surface the top scan reaches for trees and other
 /// above-ground generated blocks before it gives up.
@@ -51,11 +51,11 @@ const LOD_SCAN_ABOVE_SURFACE: i32 = 32;
 /// One wire cell of a `LOD1` frame. `top_y` is `i16::MIN` when the footprint
 /// holds no non-air block; `light` packs `(sky << 4) | block` nibbles.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct LodCellV1 {
-    state_id: u32,
-    tint: u32,
-    top_y: i16,
-    light: u8,
+pub(crate) struct LodCellV1 {
+    pub(crate) state_id: u32,
+    pub(crate) tint: u32,
+    pub(crate) top_y: i16,
+    pub(crate) light: u8,
 }
 
 const LOD_CELL_EMPTY: LodCellV1 = LodCellV1 {
@@ -68,7 +68,7 @@ const LOD_CELL_EMPTY: LodCellV1 = LodCellV1 {
 /// Encode one column summary as a `LOD1` frame; `cells` must hold exactly
 /// `resolution * resolution` entries in x-fastest, z-major order, matching
 /// `client-app/src/lod.rs::encode_lod_v1` byte for byte.
-fn encode_lod_v1(cx: i32, cz: i32, resolution: u8, cells: &[LodCellV1]) -> Option<Vec<u8>> {
+pub(crate) fn encode_lod_v1(cx: i32, cz: i32, resolution: u8, cells: &[LodCellV1]) -> Option<Vec<u8>> {
     if !matches!(resolution, LOD_RES_COARSE | LOD_RES_FINE) {
         return None;
     }
@@ -94,7 +94,7 @@ fn encode_lod_v1(cx: i32, cz: i32, resolution: u8, cells: &[LodCellV1]) -> Optio
 /// The decode direction of `LOD1`, for round-trip verification against the
 /// client codec's layout. Only the round-trip tests drive it.
 #[cfg(test)]
-mod lod_protocol_test_support {
+pub(crate) mod lod_protocol_test_support {
     use super::*;
 
     /// A decoded `LOD1` frame.
@@ -254,20 +254,20 @@ fn lod_column_cells(dim: DimId, cx: i32, cz: i32, resolution: u8) -> Option<Vec<
 /// The `LOD1` frame a client asking for `(cx, cz)` in `dim` at `resolution`
 /// receives, or `None` for an unsupported resolution or unrepresentable
 /// coordinate.
-fn encode_lod_v1_column(dim: DimId, cx: i32, cz: i32, resolution: u8) -> Option<Vec<u8>> {
+pub(crate) fn encode_lod_v1_column(dim: DimId, cx: i32, cz: i32, resolution: u8) -> Option<Vec<u8>> {
     let cells = lod_column_cells(dim, cx, cz, resolution)?;
     encode_lod_v1(cx, cz, resolution, &cells)
 }
 
 /// One connection's `REQ1` budget. `last` advances only by whole granted
 /// tokens, so a sub-token remainder keeps accruing between requests.
-struct LodV1Bucket {
+pub(crate) struct LodV1Bucket {
     tokens: u32,
     last: Instant,
 }
 
 impl LodV1Bucket {
-    fn take(&mut self, now: Instant) -> bool {
+    pub(crate) fn take(&mut self, now: Instant) -> bool {
         let elapsed_ms = now.saturating_duration_since(self.last).as_millis() as u64;
         let refill = (elapsed_ms * u64::from(LOD_V1_REQ_PER_SEC) / 1000) as u32;
         if refill > 0 {
@@ -294,20 +294,20 @@ impl LodV1Bucket {
 type LodV1FrameCache = HashMap<(DimId, i32, i32, u8), (u64, Instant, Vec<u8>)>;
 
 #[derive(Default)]
-struct LodV1Shared {
-    frames: LodV1FrameCache,
+pub(crate) struct LodV1Shared {
+    pub(crate) frames: LodV1FrameCache,
     /// Per-connection `REQ1` buckets keyed by entity id; swept with the rest
     /// of the per-eid session state on disconnect.
-    buckets: HashMap<i32, LodV1Bucket>,
+    pub(crate) buckets: HashMap<i32, LodV1Bucket>,
 }
 
-fn lod_v1_shared() -> &'static Mutex<LodV1Shared> {
+pub(crate) fn lod_v1_shared() -> &'static Mutex<LodV1Shared> {
     &server_stores_root().lod_v1_shared
 }
 
 /// Drop a disconnected connection's request bucket with the rest of its
 /// per-eid state (`forget_per_eid_state` calls this).
-fn lod_v1_forget(eid: i32) {
+pub(crate) fn lod_v1_forget(eid: i32) {
     lod_v1_shared()
         .lock_unpoison()
         .buckets
@@ -317,7 +317,7 @@ fn lod_v1_forget(eid: i32) {
 /// Retire every cached frame for chunk `(cx, cz)` in `dim`; called from
 /// `bump_world_epoch_dim` so block writes drop stale columns promptly rather
 /// than only on the next epoch-miss.
-fn invalidate_lod_v1_chunk(dim: DimId, cx: i32, cz: i32) {
+pub(crate) fn invalidate_lod_v1_chunk(dim: DimId, cx: i32, cz: i32) {
     lod_v1_shared()
         .lock_unpoison()
         .frames
@@ -334,7 +334,7 @@ fn lod_v1_cached(key: (DimId, i32, i32, u8), epoch: u64) -> Option<Vec<u8>> {
 }
 
 /// Whether `eid`'s bucket can spend a token now.
-fn lod_v1_rate_take(eid: i32, now: Instant) -> bool {
+pub(crate) fn lod_v1_rate_take(eid: i32, now: Instant) -> bool {
     let mut shared = lod_v1_shared().lock_unpoison();
     shared
         .buckets
@@ -388,14 +388,14 @@ const CLIENT_MEGU_CHANNELS_MAX: usize = 64;
 /// keyed by entity id. This is the capability table the server-side Megu
 /// features gate on (`client_supports_megu_channel`): a vanilla client
 /// registers nothing, so it can never receive a `megu:*` frame it cannot read.
-type ClientMeguChannels = HashMap<i32, std::collections::BTreeSet<String>>;
+pub(crate) type ClientMeguChannels = HashMap<i32, std::collections::BTreeSet<String>>;
 
-fn client_megu_channels() -> &'static Mutex<ClientMeguChannels> {
+pub(crate) fn client_megu_channels() -> &'static Mutex<ClientMeguChannels> {
     &server_stores_root().client_megu_channels
 }
 
 /// Whether `eid` advertised `channel` on `minecraft:register`.
-fn client_supports_megu_channel(eid: i32, channel: &str) -> bool {
+pub(crate) fn client_supports_megu_channel(eid: i32, channel: &str) -> bool {
     client_megu_channels()
         .lock_unpoison()
         .get(&eid)
@@ -404,7 +404,7 @@ fn client_supports_megu_channel(eid: i32, channel: &str) -> bool {
 
 /// Drop a disconnected connection's registration set with the rest of its
 /// per-eid state (`forget_per_eid_state` calls this).
-fn client_megu_channels_forget(eid: i32) {
+pub(crate) fn client_megu_channels_forget(eid: i32) {
     client_megu_channels()
         .lock_unpoison()
         .remove(&eid);
@@ -496,7 +496,7 @@ fn lod_v1_unregister(client: &Client, payload: &[u8]) {
 /// (`b"REQ1"`, resolution u8, `cx`/`cz` i32 LE). Anything malformed, out of
 /// range, or from a client that never opted in is silently dropped — the
 /// channel is opt-in, so dropping is the whole contract.
-fn lod_v1_request(client: &Client, payload: &[u8]) {
+pub(crate) fn lod_v1_request(client: &Client, payload: &[u8]) {
     if !client.lod_v1_enabled.load(Ordering::Relaxed) {
         return;
     }
@@ -555,7 +555,7 @@ fn lod_v1_request(client: &Client, payload: &[u8]) {
 /// channel keeps flowing to the mod runtime when the `neoforge-events` feature
 /// is built. A `megu:*` channel nothing consumes is counted and reported
 /// instead of vanishing.
-fn custom_payload_c2s(client: &Client, body: &[u8]) {
+pub(crate) fn custom_payload_c2s(client: &Client, body: &[u8]) {
     let mut sl = body;
     let Some(len) = read_protocol_i32(&mut sl).and_then(|n| usize::try_from(n).ok()) else {
         return;

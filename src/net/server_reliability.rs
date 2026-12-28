@@ -21,7 +21,7 @@
 //
 // Nothing here reads a wall clock: save/backup naming comes from a monotonic
 // sequence drawn from the directory itself, which survives restarts.
-
+use super::*;
 // ================= AES-128 (FIPS-197) in CFB8 mode =================
 // Canonical implementation lives in `megu_core::crypto`.
 pub(crate) use megu_core::crypto::{ct_eq as ct_tag_eq, hmac_sha256, Aes128Cfb8};
@@ -68,7 +68,7 @@ fn read_byte_array(b: &mut &[u8], max: usize) -> Option<Vec<u8>> {
 }
 
 /// Bounded read of a protocol string (VarInt length + UTF-8).
-fn read_string_bounded(b: &mut &[u8], max: usize) -> Option<String> {
+pub(crate) fn read_string_bounded(b: &mut &[u8], max: usize) -> Option<String> {
     let bytes = read_byte_array(b, max)?;
     String::from_utf8(bytes).ok()
 }
@@ -619,7 +619,7 @@ mod rsa_online_auth_tests {
     }
 }
 
-fn online_auth_slot() -> &'static Mutex<Option<Arc<dyn OnlineAuth>>> {
+pub(crate) fn online_auth_slot() -> &'static Mutex<Option<Arc<dyn OnlineAuth>>> {
     &server_stores_root().online_auth_slot
 }
 
@@ -734,7 +734,7 @@ fn crc32_ieee_parts(parts: &[&[u8]]) -> u32 {
 /// Reject `..`, NUL and control characters in operator-controlled data paths so
 /// a crafted name can never walk out of the data directory or smuggle control
 /// bytes into operator logs.
-fn ops_data_path_checked(path: &std::path::Path, what: &str) -> Result<(), String> {
+pub(crate) fn ops_data_path_checked(path: &std::path::Path, what: &str) -> Result<(), String> {
     for component in path.components() {
         if matches!(component, std::path::Component::ParentDir) {
             return Err(format!("{what}: '..' not allowed in {}", path.display()));
@@ -795,7 +795,7 @@ struct DwalReader<'a> {
 }
 
 impl<'a> DwalReader<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+    pub(crate) fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
         if self.b.len() < n {
             return Err("truncated record payload".into());
         }
@@ -803,29 +803,29 @@ impl<'a> DwalReader<'a> {
         self.b = tail;
         Ok(head)
     }
-    fn u32(&mut self) -> Result<u32, String> {
+    pub(crate) fn u32(&mut self) -> Result<u32, String> {
         Ok(u32::from_be_bytes(self.take(4)?.try_into().map_err(|_| "invalid u32 in journal frame")?))
     }
-    fn i32(&mut self) -> Result<i32, String> {
+    pub(crate) fn i32(&mut self) -> Result<i32, String> {
         Ok(i32::from_be_bytes(self.take(4)?.try_into().map_err(|_| "invalid i32 in journal frame")?))
     }
-    fn u64(&mut self) -> Result<u64, String> {
+    pub(crate) fn u64(&mut self) -> Result<u64, String> {
         Ok(u64::from_be_bytes(self.take(8)?.try_into().map_err(|_| "invalid u64 in journal frame")?))
     }
-    fn i64(&mut self) -> Result<i64, String> {
+    pub(crate) fn i64(&mut self) -> Result<i64, String> {
         Ok(i64::from_be_bytes(self.take(8)?.try_into().map_err(|_| "invalid i64 in journal frame")?))
     }
-    fn f32(&mut self) -> Result<f32, String> {
+    pub(crate) fn f32(&mut self) -> Result<f32, String> {
         Ok(f32::from_be_bytes(self.take(4)?.try_into().map_err(|_| "invalid f32 in journal frame")?))
     }
-    fn f64(&mut self) -> Result<f64, String> {
+    pub(crate) fn f64(&mut self) -> Result<f64, String> {
         Ok(f64::from_be_bytes(self.take(8)?.try_into().map_err(|_| "invalid f64 in journal frame")?))
     }
-    fn dim(&mut self) -> Result<DimId, String> {
+    pub(crate) fn dim(&mut self) -> Result<DimId, String> {
         Ok(DimId::from_raw(self.u32()?))
     }
     /// Nothing may follow a record: trailing bytes mean a corrupt payload.
-    fn done(&self) -> Result<(), String> {
+    pub(crate) fn done(&self) -> Result<(), String> {
         if self.b.is_empty() {
             Ok(())
         } else {
@@ -835,7 +835,7 @@ impl<'a> DwalReader<'a> {
 }
 
 impl DeltaWalRecord {
-    fn encode(&self) -> Vec<u8> {
+    pub(crate) fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(64);
         match *self {
             DeltaWalRecord::BlockSet {
@@ -896,7 +896,7 @@ impl DeltaWalRecord {
         out
     }
 
-    fn decode(payload: &[u8]) -> Result<DeltaWalRecord, String> {
+    pub(crate) fn decode(payload: &[u8]) -> Result<DeltaWalRecord, String> {
         let mut r = DwalReader { b: payload };
         let record = match r.take(1)?[0] {
             DWAL_TAG_BLOCK_SET => DeltaWalRecord::BlockSet {
@@ -939,7 +939,7 @@ impl DeltaWalRecord {
 }
 
 /// Serialize one frame: magic, seq, len, payload, crc32(seq||len||payload).
-fn dwal_frame_bytes(seq: u64, payload: &[u8]) -> Vec<u8> {
+pub(crate) fn dwal_frame_bytes(seq: u64, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(DWAL_FRAME_MIN + payload.len());
     out.extend_from_slice(&DWAL_MAGIC);
     out.extend_from_slice(&seq.to_be_bytes());
@@ -1081,9 +1081,9 @@ pub(crate) fn recover_after_checkpoint(
 /// resets inside one journal (and `open` continues past the highest sequence on
 /// disk), so a sequence number always orders frames on the same timeline.
 pub(crate) struct DeltaWalJournal {
-    path: std::path::PathBuf,
-    file: std::fs::File,
-    next_seq: u64,
+    pub(crate) path: std::path::PathBuf,
+    pub(crate) file: std::fs::File,
+    pub(crate) next_seq: u64,
 }
 
 impl DeltaWalJournal {
@@ -1582,14 +1582,14 @@ pub(crate) enum ChunkCostKind {
 }
 
 impl ChunkCostKind {
-    const ALL: [ChunkCostKind; 4] = [
+    pub(crate) const ALL: [ChunkCostKind; 4] = [
         Self::BlockEntity,
         Self::Entities,
         Self::Redstone,
         Self::ModMachine,
     ];
 
-    fn index(self) -> usize {
+    pub(crate) fn index(self) -> usize {
         self as usize
     }
 

@@ -8915,7 +8915,7 @@ fn cat_valid_empty_spawn_block(reg: &crate::block_registry::BReg, pos: BlockPos)
 /// The one entity `CatSpawner` is defined for. Keeping the registry lookup
 /// outside the world seam makes the adapter read the configured type rather
 /// than re-dispatching a literal at every scan.
-fn cat_entity_type() -> Option<i64> {
+pub(crate) fn cat_entity_type() -> Option<i64> {
     entity_spec_by_name("cat").map(|spec| spec.id)
 }
 

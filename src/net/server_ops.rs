@@ -6,7 +6,7 @@
 // `play_protocol` stays a drop-in: the dispatcher returns the reply text and the
 // player names to kick, and the console loop runs on any `BufRead`. The JSON files
 // keep the exact Vanilla schemas so saves are interchangeable with a real server.
-
+use super::*;
 /// `banned-players.json` / `banned-ips.json` / `whitelist.json` file names and
 /// canonical entry schemas shared with `megu_server_files::lists`.
 pub(crate) use megu_server_files::lists::{
@@ -34,8 +34,8 @@ pub(crate) fn set_whitelist_enforced(enabled: bool) {
 /// which is itself a state a later create can move out of.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct OpsFileStamp {
-    modified_nanos: Option<u128>,
-    len: u64,
+    pub(crate) modified_nanos: Option<u128>,
+    pub(crate) len: u64,
 }
 
 /// The stamp of `path` right now, or `None` when it cannot be stat'ed (a
@@ -88,7 +88,7 @@ impl OpsRegistry {
         .save_to(path)
     }
 
-    fn find(&self, name: &str) -> Option<&OpEntry> {
+    pub(crate) fn find(&self, name: &str) -> Option<&OpEntry> {
         self.entries
             .iter()
             .find(|e| e.name.eq_ignore_ascii_case(name))
@@ -253,7 +253,7 @@ impl OpsRegistry {
     }
 }
 
-fn ops_registry_json(registry: &OpsRegistry) -> String {
+pub(crate) fn ops_registry_json(registry: &OpsRegistry) -> String {
     megu_server_files::lists::OpsList {
         entries: registry.entries.clone(),
     }

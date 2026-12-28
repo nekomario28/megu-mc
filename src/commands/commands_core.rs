@@ -4009,7 +4009,7 @@ fn gr_max_command_fork_count() -> u32 {
 /// `commandBlockOutput` — whether a command block's reply is echoed to online
 /// operators on the "@" admin channel (vanilla default true). The block's own
 /// `last_output`/`track_output` bookkeeping is unaffected by the rule.
-fn gr_command_block_output() -> bool {
+pub(crate) fn gr_command_block_output() -> bool {
     command_gamerules()
         .get("commandBlockOutput")
         .copied()
@@ -5046,7 +5046,7 @@ fn run_scoreboard_command(args: &[&str], source: Option<&Arc<Client>>) -> String
     replies.join("; ")
 }
 
-fn run_trigger_command(args: &[&str], source: Option<&Arc<Client>>) -> String {
+pub(crate) fn run_trigger_command(args: &[&str], source: Option<&Arc<Client>>) -> String {
     let Some(player) = source else {
         return "trigger: player only".into();
     };
@@ -5094,7 +5094,7 @@ fn state_is_block(reg: &crate::block_registry::BReg, st: u32, name: &str) -> boo
 // authority (vanilla `TagLoader`); `builtin_block_tags` is the fallback used
 // only for tags no pack defines, and its members are the 1.21.1 jar data —
 // drop them for a tag a pack resolves.
-fn block_tags() -> &'static Mutex<HashMap<String, Vec<String>>> {
+pub(crate) fn block_tags() -> &'static Mutex<HashMap<String, Vec<String>>> {
     static T: OnceLock<Mutex<HashMap<String, Vec<String>>>> = OnceLock::new();
     T.get_or_init(|| Mutex::new(builtin_block_tags()))
 }
@@ -16528,7 +16528,7 @@ fn parse_clear_predicate_tests(predicate: Option<&str>) -> Result<Vec<ClearCompT
 /// `/clear` wrapper adding 1.21.1 `#item_tag` (+ optional `[component=...]`)
 /// predicate matching and `max_count = 0` dry-run counting without touching
 /// `run_clear_command_parity`.
-fn run_clear_command_v26(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> String {
+pub(crate) fn run_clear_command_v26(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> String {
     let has_tag = args.iter().any(|a| a.starts_with('#'));
     if !has_tag {
         return run_clear_command_parity(args, me);

@@ -1833,7 +1833,7 @@ fn rbs_ingredient_spec_into(j: &J, out: &mut RbsIngredient) {
 
 /// One JSON `Ingredient` (single spec or array of alternatives) → the wire's
 /// stack list.
-fn rbs_json_ingredient(j: &J) -> RbsIngredient {
+pub(crate) fn rbs_json_ingredient(j: &J) -> RbsIngredient {
     let mut out = Vec::new();
     rbs_ingredient_spec_into(j, &mut out);
     out

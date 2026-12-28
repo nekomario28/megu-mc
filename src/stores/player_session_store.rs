@@ -7,7 +7,7 @@
 // and runs automatically from `ClientInformationLease`'s `Drop`, making it a
 // compile error to add a per-player session table without cleaning it on
 // disconnect, panic unwind, or world reload.
-
+use super::*;
 /// Authoritative per-player inventory and carried cursor stack behind one lock.
 /// Eliminates `inv <-> cursor` AB-BA deadlocks and half-moved item duplication.
 #[derive(Default)]

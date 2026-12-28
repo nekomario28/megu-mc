@@ -583,7 +583,7 @@ const ENCHANT_SPECS: &[EnchantSpec] = &[
     EnchantSpec { id: 41, name: "minecraft:wind_burst", max_level: 3, exclusive_group: 0 },
 ];
 
-fn enchant_id(name: &str) -> Option<i64> {
+pub(crate) fn enchant_id(name: &str) -> Option<i64> {
     let bare = name.trim_start_matches("minecraft:");
     // Keep the source audit's supported-name roster explicit; IDs and all
     // other enchantment metadata still come from ENCHANT_SPECS below.
@@ -16509,7 +16509,7 @@ fn live_bookshelf_slot(reg: &BReg, state: u32, hit: (RsDir, [f64; 3])) -> Option
     Some(usize::from(y < 0.5) * 3 + ((horizontal * 3.0) as usize).min(2))
 }
 
-fn use_live_block_entity(
+pub(crate) fn use_live_block_entity(
     c: &Client,
     key @ (dim, x, y, z): DimBlockPos,
     state: u32,
@@ -30271,7 +30271,7 @@ fn container_loot_entry(data: &[u8]) -> Option<(String, i64)> {
 /// `minecraft:entity_data` / `minecraft:bucket_entity_data`: opaque entity NBT
 /// merged into the spawn/savegame tag when an egg, armor stand, or mob bucket
 /// releases its entity.
-fn item_entity_data(st: &Stack, ty: i64) -> Option<crate::nbt::Tag> {
+pub(crate) fn item_entity_data(st: &Stack, ty: i64) -> Option<crate::nbt::Tag> {
     let raw = comp_get(&st.2, ty)?;
     let mut rest = raw;
     crate::nbt::read_network_nbt(&mut rest).ok()
@@ -30359,7 +30359,7 @@ fn apply_live_entity_age(mob: &Arc<Mob>, tag: &crate::nbt::Tag) {
 /// reads) for a mob spawned from an item. `or_default` avoids the lazy
 /// `roll_mob_meta` draw: vanilla `loadFromBucketTag` assigns the variant the
 /// bucket carried instead of rolling a fresh one.
-fn set_mob_variant(mob: &Arc<Mob>, update: impl FnOnce(&mut MobMetaRolls)) {
+pub(crate) fn set_mob_variant(mob: &Arc<Mob>, update: impl FnOnce(&mut MobMetaRolls)) {
     let mut rolls = mob_meta_rolls();
     update(rolls.entry(mob.eid).or_default());
 }

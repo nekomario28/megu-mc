@@ -1,29 +1,29 @@
 // M3 P5 Spatial Grid: Chunk-Cell Entity Spatial Grid Index (`EntitySpatialGrid`)
 // Eliminates O(N^2) neighborhood scans in `mob_tick` (`pushEntities` AABB overlap + breeding radius).
-
-use megu_core::coords::CoordMap;
+use super::*;
+pub(crate) use megu_core::coords::CoordMap;
 
 #[derive(Clone, Copy, Debug)]
-struct SpatialEntity {
-    idx: usize,
-    eid: i32,
-    is_mob: bool,
-    is_spectator: bool,
-    is_pushable: bool,
-    is_passenger: bool,
-    is_vehicle: bool,
-    no_physics: bool,
-    etype: i64,
-    aabb: EntityAabb,
-    x: f64,
-    z: f64,
+pub(crate) struct SpatialEntity {
+    pub(crate) idx: usize,
+    pub(crate) eid: i32,
+    pub(crate) is_mob: bool,
+    pub(crate) is_spectator: bool,
+    pub(crate) is_pushable: bool,
+    pub(crate) is_passenger: bool,
+    pub(crate) is_vehicle: bool,
+    pub(crate) no_physics: bool,
+    pub(crate) etype: i64,
+    pub(crate) aabb: EntityAabb,
+    pub(crate) x: f64,
+    pub(crate) z: f64,
 }
 
 #[derive(Default)]
-struct SpatialScratch {
-    seen: Vec<u32>,
-    cells_order: Vec<(i32, i32)>,
-    stamp: u32,
+pub(crate) struct SpatialScratch {
+    pub(crate) seen: Vec<u32>,
+    pub(crate) cells_order: Vec<(i32, i32)>,
+    pub(crate) stamp: u32,
 }
 
 impl SpatialScratch {
@@ -49,10 +49,10 @@ type SpatialCellRanges = CoordMap<(i32, i32), (u32, u32)>;
 #[cfg(test)]
 type ChunkViewDelta = (Vec<(i32, i32)>, Vec<(i32, i32)>);
 
-struct EntitySpatialGrid {
-    entities: Vec<SpatialEntity>,
-    cells: SpatialCellRanges,
-    cell_entries: Vec<u32>,
+pub(crate) struct EntitySpatialGrid {
+    pub(crate) entities: Vec<SpatialEntity>,
+    pub(crate) cells: SpatialCellRanges,
+    pub(crate) cell_entries: Vec<u32>,
 }
 
 /// Retained-capacity bound for each reused spatial buffer. A burst of entities
@@ -177,7 +177,7 @@ fn with_spatial_query_scratch<R>(
 }
 
 #[inline]
-fn spatial_chunk_coord(v: f64) -> i32 {
+pub(crate) fn spatial_chunk_coord(v: f64) -> i32 {
     (v.floor() as i32) >> 4
 }
 
@@ -211,7 +211,7 @@ impl std::ops::Drop for EntitySpatialGrid {
 }
 
 impl EntitySpatialGrid {
-    fn from_entities(entities: Vec<SpatialEntity>) -> Self {
+    pub(crate) fn from_entities(entities: Vec<SpatialEntity>) -> Self {
         // Pass 1: per-chunk entity counts. The single `cells` map holds
         // `(0, count)` — range start in the first field, write cursor in the
         // second — so the separate `counts` map disappears. The canonical
@@ -310,7 +310,7 @@ impl EntitySpatialGrid {
         }
     }
 
-    fn build_mobs_and_clients(mobs_snap: &[Arc<Mob>], cls_snap: &[Arc<Client>]) -> Self {
+    pub(crate) fn build_mobs_and_clients(mobs_snap: &[Arc<Mob>], cls_snap: &[Arc<Client>]) -> Self {
         let mut entities = spatial_pool_take_entities();
         entities.clear();
         entities.reserve(mobs_snap.len() + cls_snap.len());
@@ -364,7 +364,7 @@ impl EntitySpatialGrid {
         Self::from_entities(entities)
     }
 
-    fn query_aabb_into(
+    pub(crate) fn query_aabb_into(
         &self,
         aabb: EntityAabb,
         exclude_eid: i32,
@@ -434,7 +434,7 @@ impl EntitySpatialGrid {
         out
     }
 
-    fn query_radius_xz_into(
+    pub(crate) fn query_radius_xz_into(
         &self,
         x: f64,
         z: f64,
@@ -503,7 +503,7 @@ impl EntitySpatialGrid {
 // Vanilla 1.21.1 bsx.<clinit> / bsx$a.a(int), verified against the
 // bundled server jar. Unknown IDs use the builder's default of five chunks;
 // callers must validate modded or otherwise unknown IDs before using it for culling.
-fn client_tracking_range_chunks(entity_id: &str) -> u32 {
+pub(crate) fn client_tracking_range_chunks(entity_id: &str) -> u32 {
     let name = entity_id.strip_prefix("minecraft:").unwrap_or(entity_id);
     entity_registry_1211()
         .iter()
@@ -513,7 +513,7 @@ fn client_tracking_range_chunks(entity_id: &str) -> u32 {
 
 // The registry is extracted from the 1.21.1 EntityType registrations. The
 // builder default is three; unknown IDs must be validated before use.
-fn entity_update_interval_ticks(entity_id: &str) -> u32 {
+pub(crate) fn entity_update_interval_ticks(entity_id: &str) -> u32 {
     let name = entity_id.strip_prefix("minecraft:").unwrap_or(entity_id);
     entity_registry_1211()
         .iter()
@@ -533,11 +533,11 @@ struct ChunkSendBudget {
 
 #[cfg(test)]
 impl ChunkSendBudget {
-    fn new(max_chunks_per_tick: usize) -> Self {
+    pub(crate) fn new(max_chunks_per_tick: usize) -> Self {
         Self { queued: Vec::new(), max_chunks_per_tick }
     }
 
-    fn enqueue(&mut self, chunk: (i32, i32)) {
+    pub(crate) fn enqueue(&mut self, chunk: (i32, i32)) {
         if !self.queued.contains(&chunk) { self.queued.push(chunk); }
     }
 
@@ -558,14 +558,14 @@ impl ChunkSendBudget {
 
 /// Uniform sections can use a single palette entry; air and light remain
 /// independent and neither permits omitting a section from the chunk format.
-fn uniform_section<T: Eq + Copy>(states: &[T]) -> Option<T> {
+pub(crate) fn uniform_section<T: Eq + Copy>(states: &[T]) -> Option<T> {
     let (&first, rest) = states.split_first()?;
     rest.iter().all(|state| *state == first).then_some(first)
 }
 
 /// Select light arrays already known to be needed within an inclusive band.
 /// Outside entries are not asserted empty and must not be encoded as zero.
-fn light_sections_in_band(nonempty: &[bool], first: usize, last: usize) -> Vec<usize> {
+pub(crate) fn light_sections_in_band(nonempty: &[bool], first: usize, last: usize) -> Vec<usize> {
     nonempty.iter().enumerate().filter_map(|(i, &present)|
         (present && first <= i && i <= last).then_some(i)).collect()
 }
