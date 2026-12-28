@@ -505,7 +505,7 @@ fn play_c2s_window_click_mode0(
         }
         // chest window: single 0-26 chest,27-62 inv | double 0-26 A,27-53 B,54-89 inv
         let rows = if cp2.is_some() { 54i16 } else { 27i16 };
-        let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = ContainerWindowLock::lock(cp);
         let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
         let mut cur = me.cursor.lock().unwrap_or_else(|e| e.into_inner());
         if slot == -999 {
@@ -545,12 +545,14 @@ fn play_c2s_window_click_mode0(
             }
         } else if slot >= 0 && slot < rows + 36 {
             let (gslot, gmap): (i16, &mut HashMap<i16, Stack>) = if slot < 27 {
-                (slot, all.entry(cp).or_default())
+                let Some(m) = all.or_default(cp) else { return PlayPacketControl::Skip; };
+                (slot, m)
             } else if slot < rows {
                 let Some(partner) = cp2 else {
                     return PlayPacketControl::Skip;
                 };
-                (slot - 27, all.entry(partner).or_default())
+                let Some(m) = all.or_default(partner) else { return PlayPacketControl::Skip; };
+                (slot - 27, m)
             } else {
                 (slot - rows + 9, &mut inv)
             };
@@ -1190,7 +1192,7 @@ fn play_c2s_window_click_mode2(me: &Arc<Client>, slot: i16, btn: u8) -> PlayPack
         if !(0..rows + 36).contains(&slot) {
             return PlayPacketControl::Skip;
         }
-        let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = ContainerWindowLock::lock(first);
         let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
         // `AbstractContainerMenu.swapSlot`: a destination slot that refuses the
         // carried stack leaves both sides alone, which is what a shulker box
@@ -1209,9 +1211,8 @@ fn play_c2s_window_click_mode2(me: &Arc<Client>, slot: i16, btn: u8) -> PlayPack
                 )
             };
             let clicked = all
-                .entry(pos)
-                .or_default()
-                .get(&index)
+                .get(pos)
+                .and_then(|m| m.get(&index))
                 .cloned()
                 .unwrap_or_default();
             let hand = inv.get(&hand_slot).cloned().unwrap_or_default();
@@ -1231,7 +1232,9 @@ fn play_c2s_window_click_mode2(me: &Arc<Client>, slot: i16, btn: u8) -> PlayPack
             } else {
                 (second.expect("double chest's second half"), slot - 27)
             };
-            let chest = all.entry(pos).or_default();
+            let Some(chest) = all.or_default(pos) else {
+                return PlayPacketControl::Skip;
+            };
             let hand = inv.remove(&hand_slot).unwrap_or_default();
             if let Some(stack) = chest.remove(&index).filter(|s| s.1 > 0) {
                 inv.insert(hand_slot, stack);
@@ -1599,12 +1602,9 @@ fn play_c2s_window_click_mode6(
                 } else {
                     return PlayPacketControl::Skip;
                 };
-                chests()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&key)
-                    .and_then(|m| m.get(&index))
-                    .is_some_and(|st| st.1 > 0)
+                container_read(key, |m| {
+                    m.and_then(|m| m.get(&index)).is_some_and(|st| st.1 > 0)
+                })
             } else {
                 inv.get(&(slot - rows + 9)).is_some_and(|st| st.1 > 0)
             }
@@ -1660,12 +1660,12 @@ fn play_c2s_window_click_mode6(
             }
             let full_pass = pass == 1;
             if let Some((cp, cp2)) = chest_pos {
-                let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
+                let mut all = ContainerWindowLock::lock(cp);
                 let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
                 let positions: Vec<_> = [cp].into_iter().chain(cp2).collect();
                 if forward {
                     for pos in &positions {
-                        let m = all.entry(*pos).or_default();
+                        let Some(m) = all.or_default(*pos) else { continue; };
                         // `doClick` walks `menu.slots` in index order; the
                         // chest map is a HashMap, so sort the keys back into
                         // slot order or the gather order is arbitrary.
@@ -1681,7 +1681,7 @@ fn play_c2s_window_click_mode6(
                     let keys: Vec<i16> = (9..=44).rev().collect();
                     pickup_all_pass_map(&mut inv, &keys, cur, cap, full_pass);
                     for pos in positions.iter().rev() {
-                        let m = all.entry(*pos).or_default();
+                        let Some(m) = all.or_default(*pos) else { continue; };
                         let mut keys: Vec<i16> = m.keys().copied().collect();
                         keys.sort_unstable_by(|a, b| b.cmp(a));
                         pickup_all_pass_map(m, &keys, cur, cap, full_pass);
@@ -1853,7 +1853,7 @@ fn play_c2s_window_click_mode14(
     if let Some((cp, cp2)) = chest_pos {
         // window slots: 0..rows chest | rows..rows+36 inv(key=slot-rows+9)
         let rows = if cp2.is_some() { 54i16 } else { 27i16 };
-        let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = ContainerWindowLock::lock(cp);
         let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
         // `doClick`'s THROW arm requires an empty carried stack; a cursor-held
         // stack makes the whole click a no-op.
@@ -1871,7 +1871,7 @@ fn play_c2s_window_click_mode14(
                     } else {
                         return PlayPacketControl::Skip;
                     };
-                    map_take(all.entry(pos).or_default(), gslot, n)
+                    all.or_default(pos).and_then(|m| map_take(m, gslot, n))
                 } else {
                     map_take(&mut inv, slot - rows + 9, n)
                 };
@@ -1880,7 +1880,7 @@ fn play_c2s_window_click_mode14(
                 }
             } else {
                 let get_slot = |index,
-                                all: &HashMap<ContainerKey, HashMap<i16, Stack>>,
+                                all: &ContainerWindowLock<'_>,
                                 inv: &HashMap<i16, Stack>| {
                     if index >= rows {
                         inv.get(&(index - rows + 9)).cloned().unwrap_or_default()
@@ -1892,7 +1892,7 @@ fn play_c2s_window_click_mode14(
                         } else {
                             return Stack::default();
                         };
-                        all.get(&key)
+                        all.get(key)
                             .and_then(|map| map.get(&index))
                             .cloned()
                             .unwrap_or_default()
@@ -1938,7 +1938,7 @@ fn play_c2s_window_click_mode14(
                 } else {
                     return PlayPacketControl::Skip;
                 };
-                all.get(&pos)
+                all.get(pos)
                     .and_then(|m| m.get(&gslot))
                     .cloned()
                     .unwrap_or((0, 0, Vec::new()))
@@ -2462,15 +2462,12 @@ fn open_window_slot_stack(me: &Client, slot: i16) -> Option<Stack> {
         } else {
             (second?, slot - 27)
         };
-        return Some(
-            chests()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&key)
+        return Some(container_read(key, |slots| {
+            slots
                 .and_then(|slots| slots.get(&index))
                 .cloned()
-                .unwrap_or_else(empty),
-        );
+                .unwrap_or_else(empty)
+        }));
     }
     if let Some(fp) = *me.open_furnace.lock().unwrap_or_else(|e| e.into_inner()) {
         if !(0..39).contains(&slot) {
@@ -2764,12 +2761,7 @@ mod shulker_nesting_click_tests {
         );
         let stone = (name_to_item("stone").expect("stone item"), 5, Vec::new());
         let stored = |slot: i16| {
-            chests()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&key)
-                .and_then(|slots| slots.get(&slot))
-                .cloned()
+            container_read(key, |slots| slots.and_then(|slots| slots.get(&slot)).cloned())
         };
 
         // Slot put: the cursor carries the shulker box into an empty container slot.
@@ -2824,7 +2816,10 @@ mod shulker_nesting_click_tests {
             "a non-shulker item still moves into the container"
         );
 
-        chests().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        unified_block_entities()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove_container_items((dim, x, y, z));
         set_block_dim(dim, x, y, z, 0);
     }
 }

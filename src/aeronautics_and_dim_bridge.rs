@@ -2556,10 +2556,10 @@ fn adb_capture_block_entity(dim: DimId, pos: [i32; 3]) -> Option<Vec<u8>> {
         let body = nbt::write_network_nbt(&tag).ok()?;
         records.push((ADB_BE_NBT, body));
     }
-    if let Some(slots) = chests()
+    if let Some(slots) = unified_block_entities()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get(&ContainerKey::at(dim, (pos[0], pos[1], pos[2])))
+        .container_items(key)
         .cloned()
     {
         let mut body = Vec::new();
@@ -2715,10 +2715,10 @@ fn adb_restore_block_entity(dim: DimId, pos: [i32; 3], payload: &[u8]) -> bool {
                 }
             }
             AdbCapturedBlockEntity::Container(slots) => {
-                chests()
+                unified_block_entities()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .insert(ContainerKey::at(dim, (pos[0], pos[1], pos[2])), slots);
+                    .insert_container_items(key, slots);
             }
             AdbCapturedBlockEntity::Furnace {
                 input,
@@ -2774,10 +2774,6 @@ fn adb_restore_block_entity(dim: DimId, pos: [i32; 3], payload: &[u8]) -> bool {
 /// hooks from spilling chest/furnace contents that now belong to the ship.
 fn adb_remove_block_entity_records(dim: DimId, pos: [i32; 3]) {
     let key = (dim, pos[0], pos[1], pos[2]);
-    chests()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&ContainerKey::at(dim, (pos[0], pos[1], pos[2])));
     unified_block_entities()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -4160,11 +4156,11 @@ mod aeronautics_and_dim_bridge_tests {
         set_block(shaft_pos[0], shaft_pos[1], shaft_pos[2], shaft_state);
         set_block(sign_pos[0], sign_pos[1], sign_pos[2], sign_state);
         let stack: Stack = (1, 3, vec![(7, b"component".to_vec())]);
-        chests()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                ContainerKey::at(DimId::Overworld, (chest_pos[0], chest_pos[1], chest_pos[2])),
+            .insert_container_items(
+                (DimId::Overworld, chest_pos[0], chest_pos[1], chest_pos[2]),
                 HashMap::from([(4i16, stack.clone())]),
             );
         let lines: SignLines = [
@@ -4232,10 +4228,10 @@ mod aeronautics_and_dim_bridge_tests {
         for pos in [base, shaft_pos, sign_pos] {
             assert_eq!(block_at(pos[0], pos[1], pos[2]), 0, "source cell must be removed");
         }
-        assert!(chests()
+        assert!(unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&ContainerKey::at(DimId::Overworld, (base[0], base[1], base[2])))
+            .container_items((DimId::Overworld, base[0], base[1], base[2]))
             .is_none());
         {
             let bridge = adb_lock();
@@ -4259,10 +4255,10 @@ mod aeronautics_and_dim_bridge_tests {
         assert_eq!(block_at(sign_pos[0], sign_pos[1], sign_pos[2]), sign_state);
         assert_eq!(block_at(shaft_pos[0], shaft_pos[1], shaft_pos[2]), shaft_state);
         assert_eq!(
-            chests()
+            unified_block_entities()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .get(&ContainerKey::at(DimId::Overworld, (base[0], base[1], base[2])))
+                .container_items((DimId::Overworld, base[0], base[1], base[2]))
                 .and_then(|slots| slots.get(&4)),
             Some(&stack)
         );

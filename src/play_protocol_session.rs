@@ -1796,10 +1796,10 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
             );
     }
     if let Some(save) = saved_player.as_ref() {
-        chests()
+        entity_containers()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(ender_container_key(&me.uuid), save.ender_chest.clone());
+            .insert(EntityContainerKey::EnderChest(me.uuid), save.ender_chest.clone());
         for &(id, amp, left) in &save.effects {
             let _ = send_packet(
                 &mut me.sock.lock().unwrap_or_else(|e| e.into_inner()),

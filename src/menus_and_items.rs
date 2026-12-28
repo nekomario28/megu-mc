@@ -1,14 +1,15 @@
-/// Unified key for chests/barrels/hoppers/dispensers and chest-minecarts.
+/// Unified key for block containers (chests/barrels/hoppers/dispensers/shulkers),
+/// container minecarts/vehicles, and per-player ender chests.
 ///
-/// A block container names its dimension: a Nether chest and an Overworld chest at the same
-/// coordinates are different block entities. A minecart keeps its UUID (the same cart is the
-/// same cart in every dimension). Ender-chest storage is the one exception to the block rule:
-/// it is per-player and cross-dimension in vanilla, so `ender_container_key` always files it
-/// under the Overworld even when the chest was opened in the Nether or the End.
+/// Block containers live in `unified_block_entities()` as `BlockEntity::Container`;
+/// carts and ender chests live in `entity_containers()` keyed by `EntityContainerKey`.
+/// Distinguishing `EnderChest` in the type eliminates synthetic out-of-world
+/// coordinates and UUID truncation collisions by construction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ContainerKey {
     Block(DimBlockPos),
     Cart([u8; 16]),
+    EnderChest([u8; 16]),
 }
 
 #[cfg(test)]
@@ -234,11 +235,6 @@ impl ContainerKey {
     /// through it.
     fn ow(pos: BlockPos) -> Self {
         ContainerKey::Block(ow_block(pos))
-    }
-    /// The block key for `pos` in `dim` — the shape `ContainerKey::Block` carries natively, so a
-    /// Nether chest and an Overworld chest at the same coordinates stay separate containers.
-    fn at(dim: DimId, pos: BlockPos) -> Self {
-        ContainerKey::Block((dim, pos.0, pos.1, pos.2))
     }
 }
 
@@ -2082,31 +2078,10 @@ static HOPPERS: OnceLock<Mutex<std::collections::HashSet<(i32, i32, i32)>>> = On
 fn hoppers() -> &'static Mutex<std::collections::HashSet<(i32, i32, i32)>> {
     HOPPERS.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
 }
-/// Where the synthetic per-player ender-chest key starts: far outside the world, so
-/// `ContainerKey::Block` can carry it like any container without colliding with a
-/// real block position.
-const ENDER_KEY_X: i32 = 20_000_000;
-const ENDER_KEY_Y: i32 = 310;
-fn ender_key(uuid: &[u8; 16]) -> (i32, i32, i32) {
-    (
-        ENDER_KEY_X + (u32::from_be_bytes([uuid[0], uuid[1], uuid[2], uuid[3]]) & 0xfffff) as i32,
-        ENDER_KEY_Y,
-        (u32::from_be_bytes([uuid[4], uuid[5], uuid[6], uuid[7]]) & 0xfffff) as i32,
-    )
-}
-/// Is this the synthetic ender-chest key rather than a world block? The key has to be
-/// distinguishable, because "the world still holds this container" is false for it by
-/// construction: there is no block entity behind an ender chest's per-player storage.
-fn is_ender_key(pos: (i32, i32, i32)) -> bool {
-    pos.0 >= ENDER_KEY_X && pos.1 == ENDER_KEY_Y
-}
-/// The storage key for one player's Ender chest. Vanilla Ender chests are per-player and shared
-/// across every dimension, so the synthetic position is always filed under the Overworld: opening
-/// one from the Nether or the End reaches this exact entry, and its bytes stay in the legacy
-/// section where an old build expects them.
+/// The storage key for one player's Ender chest: per-player and cross-dimension
+/// in vanilla, keyed directly by full 128-bit UUID.
 fn ender_container_key(uuid: &[u8; 16]) -> ContainerKey {
-    let ek = ender_key(uuid);
-    ContainerKey::Block((DimId::Overworld, ek.0, ek.1, ek.2))
+    ContainerKey::EnderChest(*uuid)
 }
 
 // ---------- idle-hopper sleep probe ----------
@@ -2381,27 +2356,23 @@ fn hopper_probe_epoch_in_dim(dim: DimId, hx: i32, hy: i32, hz: i32, dst: (i32, i
     acc = mix_pos(acc, ap);
     acc = mix_pos(acc, dp);
     {
-        let all = chests().lock().unwrap_or_else(|e| e.into_inner());
-        acc = mix_container_map(acc, all.get(&ContainerKey::at(dim, own)));
-        acc = mix_container_map(acc, all.get(&ContainerKey::at(dim, above)));
-        if let Some(p) = ap {
-            acc = mix_container_map(acc, all.get(&ContainerKey::at(dim, p)));
-        }
-        acc = mix_container_map(acc, all.get(&ContainerKey::at(dim, dst)));
-        if let Some(p) = dp {
-            acc = mix_container_map(acc, all.get(&ContainerKey::at(dim, p)));
-        }
-        for (uuid, _) in hopper_carts_above_dim(dim, hx, hy, hz) {
-            acc = mix_container_map(acc, all.get(&ContainerKey::Cart(uuid)));
-        }
-    }
-    {
-        let pend = pending_block_loot().lock().unwrap_or_else(|e| e.into_inner());
+        let store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
         for pos in [Some(own), Some(above), ap, Some(dst), dp]
             .into_iter()
             .flatten()
         {
-            acc = mixv(acc, u64::from(pend.contains_key(&(dim, pos.0, pos.1, pos.2))));
+            let key = (dim, pos.0, pos.1, pos.2);
+            acc = mix_container_map(acc, store.container_items(key));
+            acc = mixv(acc, u64::from(store.has_pending_loot(key)));
+        }
+    }
+    {
+        let carts = hopper_carts_above_dim(dim, hx, hy, hz);
+        if !carts.is_empty() {
+            let entities = entity_containers().lock().unwrap_or_else(|e| e.into_inner());
+            for (uuid, _) in carts {
+                acc = mix_container_map(acc, entities.get(&EntityContainerKey::Cart(uuid)));
+            }
         }
     }
     for pos in [above, dst] {
@@ -2861,10 +2832,11 @@ fn hopper_dest_slot(
 }
 fn hopper_container_slots(dim: DimId, pos: BlockPos) -> Option<i16> {
     let state = block_at_dim(dim, pos.0, pos.1, pos.2);
-    let store_backed = chests()
+    let store_backed = unified_block_entities()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .contains_key(&ContainerKey::Block((dim, pos.0, pos.1, pos.2)));
+        .container_items((dim, pos.0, pos.1, pos.2))
+        .is_some();
     let Some(reg) = breg() else {
         // No blockstate table: only the store that already tracks the cell can
         // call it a container. The hopper's own slot count needs the registered
@@ -3221,11 +3193,11 @@ fn hopper_cap_comps_decode(raw: &[u8]) -> Comps {
 /// for every slot and the whole probe costs the bus lookup alone.
 #[cfg(feature = "mod-suite")]
 fn hopper_push_mod_target(dim: DimId, hx: i32, hy: i32, hz: i32, dst: BlockPos) -> bool {
-    let source_pos = ContainerKey::Block((dim, hx, hy, hz));
-    let mut candidates: Vec<(i16, Stack)> = chests()
+    let source_pos = (dim, hx, hy, hz);
+    let mut candidates: Vec<(i16, Stack)> = unified_block_entities()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get(&source_pos)
+        .container_items(source_pos)
         .into_iter()
         .flat_map(|slots| slots.iter())
         .filter(|(_, stack)| stack.1 > 0)
@@ -3251,10 +3223,10 @@ fn hopper_push_mod_target(dim: DimId, hx: i32, hy: i32, hz: i32, dst: BlockPos) 
         {
             continue;
         }
-        let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
+        let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
         let mut remove_source = false;
-        if let Some(source) = all
-            .get_mut(&source_pos)
+        if let Some(source) = store
+            .container_items_mut(source_pos)
             .and_then(|slots| slots.get_mut(&source_slot))
         {
             // Re-check the slot identity before decrementing: a concurrent
@@ -3266,7 +3238,7 @@ fn hopper_push_mod_target(dim: DimId, hx: i32, hy: i32, hz: i32, dst: BlockPos) 
             }
         }
         if remove_source {
-            if let Some(slots) = all.get_mut(&source_pos) {
+            if let Some(slots) = store.container_items_mut(source_pos) {
                 slots.remove(&source_slot);
             }
         }
@@ -3333,12 +3305,12 @@ fn hopper_pull_mod_source(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
         return false;
     };
     let probe_comps = hopper_cap_comps_decode(&probe.raw_components);
-    let own_pos = ContainerKey::Block((dim, hx, hy, hz));
+    let own_pos = (dim, hx, hy, hz);
     // Capacity check mirrors the container path exactly: merge onto a
     // partial matching stack first, else the first empty of the five slots.
     let fits = {
-        let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
-        let own = all.entry(own_pos).or_default();
+        let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        let own = store.container_items_or_insert(own_pos);
         let max = item_stack_max(probe_item, &probe_comps) as u8;
         own.iter()
             .filter(|(slot, stack)| {
@@ -3366,8 +3338,8 @@ fn hopper_pull_mod_source(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
     if let Some(item) = name_to_item(&stack.item_id) {
         let comps = hopper_cap_comps_decode(&stack.raw_components);
         let max = item_stack_max(item, &comps) as u8;
-        let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
-        let own = all.entry(own_pos).or_default();
+        let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        let own = store.container_items_or_insert(own_pos);
         let mut remaining = stack.count.min(u8::MAX as u32) as u8;
         while remaining > 0 {
             let slot = own
@@ -3533,29 +3505,27 @@ fn hopper_push_from_own_slots(
     source_pos: ContainerKey,
     mut try_push: impl FnMut(&Stack) -> bool,
 ) -> bool {
-    let mut candidates: Vec<(i16, Stack)> = chests()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&source_pos)
-        .into_iter()
-        .flat_map(|slots| slots.iter())
-        .filter(|(_, stack)| stack.1 > 0)
-        .map(|(slot, stack)| (*slot, stack.clone()))
-        .collect();
+    let mut candidates: Vec<(i16, Stack)> = container_read(source_pos, |slots| {
+        slots
+            .into_iter()
+            .flat_map(|slots| slots.iter())
+            .filter(|(_, stack)| stack.1 > 0)
+            .map(|(slot, stack)| (*slot, stack.clone()))
+            .collect()
+    });
     candidates.sort_by_key(|(slot, _)| *slot);
     for (source_slot, stack) in candidates {
         if !try_push(&stack) {
             continue;
         }
-        let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(slots) = all.get_mut(&source_pos) {
+        container_write(source_pos, |slots| {
             if let Some(source) = slots.get_mut(&source_slot) {
                 source.1 -= 1;
                 if source.1 == 0 {
                     slots.remove(&source_slot);
                 }
             }
-        }
+        });
         return true;
     }
     false
@@ -3565,25 +3535,24 @@ fn hopper_push_from_own_slots(
 /// more `(item, comps)` unit in vanilla `addItem` slot order.
 fn hopper_can_accept_own(own_pos: ContainerKey, item: i64, comps: &Comps) -> bool {
     let max = item_stack_max(item, comps) as u8;
-    let all = chests().lock().unwrap_or_else(|e| e.into_inner());
-    match all.get(&own_pos) {
+    container_read(own_pos, |own| match own {
         Some(own) => hopper_dest_slot(own, HOPPER_SLOTS, item, comps, max).is_some(),
         None => true,
-    }
+    })
 }
 
 /// Insert one `(item, comps)` unit into the hopper's own 5 slots in vanilla
 /// `addItem` slot order. Returns `false` if all 5 slots are full/incompatible.
 fn hopper_insert_own_one(own_pos: ContainerKey, item: i64, comps: Comps) -> bool {
     let max = item_stack_max(item, &comps) as u8;
-    let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
-    let own = all.entry(own_pos).or_default();
-    let Some(slot) = hopper_dest_slot(own, HOPPER_SLOTS, item, &comps, max) else {
-        return false;
-    };
-    let count = own.get(&slot).map(|stack| stack.1).unwrap_or(0);
-    own.insert(slot, (item, count + 1, comps));
-    true
+    container_write(own_pos, |own| {
+        let Some(slot) = hopper_dest_slot(own, HOPPER_SLOTS, item, &comps, max) else {
+            return false;
+        };
+        let count = own.get(&slot).map(|stack| stack.1).unwrap_or(0);
+        own.insert(slot, (item, count + 1, comps));
+        true
+    })
 }
 
 fn hopper_push_dim(dim: DimId, hx: i32, hy: i32, hz: i32, dst: BlockPos) -> bool {
@@ -3816,10 +3785,11 @@ fn hopper_push_dim(dim: DimId, hx: i32, hy: i32, hz: i32, dst: BlockPos) -> bool
     // Vanilla `ejectItems` scans the hopper's slots in order and moves the
     // first item the destination accepts — a full or mismatched stack never
     // blocks a later slot's transfer.
-    let mut candidates: Vec<(i16, Stack)> = chests()
+    let source_key = (dim, hx, hy, hz);
+    let mut candidates: Vec<(i16, Stack)> = unified_block_entities()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get(&source_pos)
+        .container_items(source_key)
         .into_iter()
         .flat_map(|slots| slots.iter())
         .filter(|(_, stack)| stack.1 > 0)
@@ -3829,7 +3799,6 @@ fn hopper_push_dim(dim: DimId, hx: i32, hy: i32, hz: i32, dst: BlockPos) -> bool
     if candidates.is_empty() {
         return false;
     }
-    let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
     let mut destinations = vec![(dst, dst_slots)];
     if let Some(partner) = partner {
         destinations.push((partner, 27));
@@ -3845,6 +3814,7 @@ fn hopper_push_dim(dim: DimId, hx: i32, hy: i32, hz: i32, dst: BlockPos) -> bool
     let dst_is_hopper = dst_names[0]
         .as_deref()
         .is_some_and(|name| name == "minecraft:hopper");
+    let mut all = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
     for (source_slot, (item, _, comps)) in candidates {
         let item_is_shulker = item_to_name(item).is_some_and(shulker_box_item_named);
         let stack_max = item_stack_max(item, &comps) as u8;
@@ -3856,13 +3826,13 @@ fn hopper_push_dim(dim: DimId, hx: i32, hy: i32, hz: i32, dst: BlockPos) -> bool
             {
                 continue;
             }
-            let target_pos = ContainerKey::Block((dim, pos.0, pos.1, pos.2));
+            let target_pos = (dim, pos.0, pos.1, pos.2);
             let receiver_empty_hopper = index == 0
                 && dst_is_hopper
                 && all
-                    .get(&target_pos)
+                    .container_items(target_pos)
                     .is_none_or(|slots| slots.values().all(|stack| stack.1 == 0));
-            let target = all.entry(target_pos).or_default();
+            let target = all.container_items_or_insert(target_pos);
             let Some(slot) = hopper_dest_slot(target, *limit, item, &comps, stack_max)
             else {
                 continue;
@@ -3871,21 +3841,23 @@ fn hopper_push_dim(dim: DimId, hx: i32, hy: i32, hz: i32, dst: BlockPos) -> bool
             target.insert(slot, (item, count + 1, comps.clone()));
             let mut remove_source = false;
             if let Some(source) = all
-                .get_mut(&source_pos)
+                .container_items_mut(source_key)
                 .and_then(|slots| slots.get_mut(&source_slot))
             {
                 source.1 -= 1;
                 remove_source = source.1 == 0;
             }
             if remove_source {
-                all.get_mut(&source_pos).map(|slots| slots.remove(&source_slot));
+                if let Some(slots) = all.container_items_mut(source_key) {
+                    slots.remove(&source_slot);
+                }
             }
             drop(all);
             // `drh.b(bqk,bqk,cuq,int,ji)`: the insert landed in a hopper
             // whose inventory was empty beforehand, so the *receiver* takes
             // the cooldown — `8`, or `7` when it already ticked this game
             // tick. The mover's own delay stays the full `HOPPER_TRANSFER_COOLDOWN`.
-            // The marks/backoff locks are taken only after `chests()` is
+            // The marks/backoff locks are taken only after the store lock is
             // released so no new lock edge reaches the scheduler maps.
             if receiver_empty_hopper {
                 hopper_note_receiver_cooldown(dim, *pos, (hx, hy, hz));
@@ -4170,10 +4142,12 @@ fn hopper_pull_dim(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
     let Some(src_slots) = hopper_container_slots(dim, src) else {
         let carts = hopper_carts_above_dim(dim, hx, hy, hz);
         if !carts.is_empty() {
-            let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
+            // Canonical lock order: `unified_block_entities()` before `entity_containers()`.
+            let mut blocks = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let mut entities = entity_containers().lock().unwrap_or_else(|e| e.into_inner());
             for (uuid, limit) in carts {
-                let key = ContainerKey::Cart(uuid);
-                let stacks: std::collections::BTreeMap<i16, Stack> = all
+                let key = EntityContainerKey::Cart(uuid);
+                let stacks: std::collections::BTreeMap<i16, Stack> = entities
                     .get(&key)
                     .map(|slots| {
                         slots
@@ -4185,15 +4159,14 @@ fn hopper_pull_dim(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
                     .unwrap_or_default();
                 for (source_slot, (item, count, comps)) in stacks {
                     let max = item_stack_max(item, &comps) as u8;
-                    let own_key = ContainerKey::Block((dim, hx, hy, hz));
-                    let own = all.entry(own_key).or_default();
+                    let own = blocks.container_items_or_insert((dim, hx, hy, hz));
                     let Some(slot) = hopper_dest_slot(own, HOPPER_SLOTS, item, &comps, max) else {
                         continue;
                     };
                     let current = own.get(&slot).map(|stack| stack.1).unwrap_or(0);
                     own.insert(slot, (item, current + 1, comps.clone()));
                     let mut remove_source = false;
-                    if let Some(source) = all
+                    if let Some(source) = entities
                         .get_mut(&key)
                         .and_then(|slots| slots.get_mut(&source_slot))
                     {
@@ -4204,7 +4177,9 @@ fn hopper_pull_dim(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
                         }
                     }
                     if remove_source {
-                        all.get_mut(&key).map(|slots| slots.remove(&source_slot));
+                        if let Some(slots) = entities.get_mut(&key) {
+                            slots.remove(&source_slot);
+                        }
                     }
                     return true;
                 }
@@ -4218,15 +4193,15 @@ fn hopper_pull_dim(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
     if let Some(partner) = partner {
         unpack_block_loot_if_needed((dim, partner.0, partner.1, partner.2));
     }
-    let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
     let mut sources = vec![(src, src_slots)];
     if let Some(partner) = partner {
         sources.push((partner, 27));
     }
     for (src_pos, limit) in sources {
-        let key = ContainerKey::Block((dim, src_pos.0, src_pos.1, src_pos.2));
+        let key = (dim, src_pos.0, src_pos.1, src_pos.2);
         let stacks: std::collections::BTreeMap<i16, Stack> = all
-            .get(&key)
+            .container_items(key)
             .map(|slots| {
                 slots.iter()
                     .filter(|(slot, stack)| **slot < limit && stack.1 > 0)
@@ -4236,17 +4211,15 @@ fn hopper_pull_dim(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
             .unwrap_or_default();
         for (source_slot, (item, count, comps)) in stacks {
             let max = item_stack_max(item, &comps) as u8;
-            let own_key = ContainerKey::Block((dim, hx, hy, hz));
-            let own = all.entry(own_key).or_default();
+            let own = all.container_items_or_insert((dim, hx, hy, hz));
             let Some(slot) = hopper_dest_slot(own, HOPPER_SLOTS, item, &comps, max) else {
                 continue;
             };
             let current = own.get(&slot).map(|stack| stack.1).unwrap_or(0);
             own.insert(slot, (item, current + 1, comps.clone()));
-            let source_key = ContainerKey::Block((dim, src_pos.0, src_pos.1, src_pos.2));
             let mut remove_source = false;
             if let Some(source) = all
-                .get_mut(&source_key)
+                .container_items_mut(key)
                 .and_then(|slots| slots.get_mut(&source_slot))
             {
                 if count <= 1 {
@@ -4256,7 +4229,9 @@ fn hopper_pull_dim(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
                 }
             }
             if remove_source {
-                all.get_mut(&source_key).map(|slots| slots.remove(&source_slot));
+                if let Some(slots) = all.container_items_mut(key) {
+                    slots.remove(&source_slot);
+                }
             }
             return true;
         }
@@ -4339,8 +4314,8 @@ fn hopper_suck_in_dim(dim: DimId, hx: i32, hy: i32, hz: i32) -> bool {
         let smax = item_stack_max(item, &dcp) as u8;
         let mut remaining = cnt;
         {
-            let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
-            let own = all.entry(ContainerKey::at(dim, (hx, hy, hz))).or_default();
+            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let own = store.container_items_or_insert((dim, hx, hy, hz));
             // `Hopper.addItem` fills the five slots in order: each takes
             // `min(remaining, space)` where space is `smax` for an empty
             // slot or `smax - count` for a mergeable partial.
@@ -4577,8 +4552,8 @@ fn dispense_spawn_primed_tnt(dim: DimId, x: f64, y: f64, z: f64) {
 /// redstone and world code that can re-enter the container store.
 fn dispense_slot_write(key: ContainerKey, slot: i16, remaining: Option<Stack>) {
     let wrote = {
-        let mut ch = chests().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(map) = ch.get_mut(&key) {
+        let mut guard = ContainerWindowLock::lock(key);
+        if let Some(map) = guard.get_mut(key) {
             match remaining {
                 Some(stack) if stack.1 > 0 => {
                     map.insert(slot, stack);
@@ -4645,24 +4620,20 @@ fn dispense_container_insert(dim: DimId, pos: BlockPos, stack: &Stack) -> bool {
     if let Some(partner) = partner {
         unpack_block_loot_if_needed((dim, partner.0, partner.1, partner.2));
     }
-    let key = ContainerKey::Block((dim, pos.0, pos.1, pos.2));
+    let key = (dim, pos.0, pos.1, pos.2);
     // Each destination records its world position so the wakeup below can
     // name the changed half (a double chest's two halves share the signal).
     let mut changed: Vec<BlockPos> = Vec::with_capacity(2);
     let inserted = {
-        let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
         let mut destinations = vec![(key, pos, limit)];
         if let Some(partner) = partner {
-            destinations.push((
-                ContainerKey::Block((dim, partner.0, partner.1, partner.2)),
-                partner,
-                27,
-            ));
+            destinations.push(((dim, partner.0, partner.1, partner.2), partner, 27));
         }
         let stack_max = item_stack_max(*item, comps) as u8;
         let mut done = false;
         'outer: for (target_key, target_pos, target_limit) in destinations {
-            let target = all.entry(target_key).or_default();
+            let target = all.container_items_or_insert(target_key);
             // Merge pass first, in slot order — vanilla `addItem` prefers an
             // existing partial stack over opening a new slot.
             for slot in 0..target_limit {
@@ -5154,9 +5125,9 @@ fn place_item_container_contents(dim: DimId, pos: BlockPos, stack: &Stack, slots
     let Some(contents) = container_slots(stack) else {
         return false;
     };
-    let key = ContainerKey::Block((dim, pos.0, pos.1, pos.2));
-    let mut ch = chests().lock().unwrap_or_else(|e| e.into_inner());
-    let map = ch.entry(key).or_default();
+    let key = (dim, pos.0, pos.1, pos.2);
+    let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+    let map = store.container_items_or_insert(key);
     map.clear();
     for (slot, entry) in contents.into_iter().take(slots.max(0) as usize).enumerate() {
         if entry.1 > 0 {
@@ -6067,8 +6038,8 @@ fn live_dispense_dim(dim: DimId, dx: i32, dy: i32, dz: i32) -> bool {
         return false;
     };
     let (slot, stack) = {
-        let ch = chests().lock().unwrap_or_else(|e| e.into_inner());
-        let Some(map) = ch.get(&key) else { return false };
+        let store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = store.container_items((dim, dx, dy, dz)) else { return false };
         let start = world_rng::next_below(size.max(1) as u32) as i16;
         let mut found = None;
         for k in 0..size {
@@ -7245,8 +7216,6 @@ fn fuel_ticks(item: i64) -> i32 {
         server_ticks(ticks as u64) as i32
     }
 }
-static CHESTS: Registry<ContainerKey, HashMap<i16, Stack>> = OnceLock::new();
-
 pub(crate) fn fishing_category_weights(luck: i32, open_water: bool) -> (i32, i32, i32) {
     (
         (85 - luck).max(0),
@@ -7455,13 +7424,16 @@ fn unpack_block_loot_if_needed(pos: DimBlockPos) -> bool {
         if let Some((block, payload)) = retired {
             park_destroyed_block_entity(pos, block, payload);
         }
-        let pending = pending_block_loot().lock().unwrap_or_else(|e| e.into_inner()).remove(&pos);
-        let Some(entry) = pending else {
+        let pending = unified_block_entities()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take_pending_loot(pos);
+        let Some((kind, loot_table, loot_seed)) = pending else {
             return false;
         };
-        let rolled = roll_loot_container_slots_at(entry.kind, &entry.loot_table, entry.loot_seed, Some(pos));
-        let mut store = chests().lock().unwrap_or_else(|e| e.into_inner());
-        let slots = store.entry(ContainerKey::Block(pos)).or_default();
+        let rolled = roll_loot_container_slots_at(kind, &loot_table, loot_seed, Some(pos));
+        let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        let slots = store.container_items_or_insert(pos);
         for (slot, stack) in rolled {
             slots.insert(slot, stack);
         }
@@ -7632,8 +7604,8 @@ fn loot_block_entity_source(key: DimBlockPos, state: u32) -> LootBlockEntitySour
 /// and encoded after it is released, so no other registry guard nests inside it.
 fn loot_container_component(key: DimBlockPos) -> Option<Vec<u8>> {
     let slots = {
-        let store = chests().lock().unwrap_or_else(|e| e.into_inner());
-        let slots = store.get(&ContainerKey::Block(key))?;
+        let store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        let slots = store.container_items(key)?;
         if !slots.values().any(|stack| stack.1 > 0) {
             return None;
         }
@@ -7723,11 +7695,11 @@ fn container_loot_component_payload(loot: &BlockLootTable) -> Option<Vec<u8>> {
     crate::nbt::write_network_nbt(&Tag::Compound(fields)).ok()
 }
 fn window_has_pending_loot(window: (ContainerKey, Option<ContainerKey>)) -> bool {
-    let map = pending_block_loot().lock().unwrap_or_else(|e| e.into_inner());
+    let store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
     [Some(window.0), window.1]
         .into_iter()
         .flatten()
-        .any(|key| matches!(key, ContainerKey::Block(pos) if !is_ender_key((pos.1, pos.2, pos.3)) && map.contains_key(&pos)))
+        .any(|key| matches!(key, ContainerKey::Block(pos) if store.has_pending_loot(pos)))
 }
 /// Vanilla `CriteriaTriggers.GENERATE_LOOT` advancement trigger fired when a
 /// non-spectator player unpacks a container loot table.
@@ -7737,9 +7709,7 @@ fn unpack_window_loot_if_needed(window: (ContainerKey, Option<ContainerKey>)) ->
     let mut unpacked = false;
     for key in [Some(window.0), window.1].into_iter().flatten() {
         if let ContainerKey::Block(pos) = key {
-            if !is_ender_key((pos.1, pos.2, pos.3)) {
-                unpacked |= unpack_block_loot_if_needed(pos);
-            }
+            unpacked |= unpack_block_loot_if_needed(pos);
         }
     }
     unpacked
@@ -10129,18 +10099,125 @@ fn unpack_loot_table_json_at(
     out
 }
 
-fn chests() -> &'static LockedMap<ContainerKey, HashMap<i16, Stack>> {
-    CHESTS.get_or_init(|| Mutex::new(HashMap::new()))
+/// Non-block container key: minecart/vehicle inventories and per-player ender
+/// chests. Block containers live exclusively in `unified_block_entities()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum EntityContainerKey {
+    Cart([u8; 16]),
+    EnderChest([u8; 16]),
 }
+
+fn entity_containers() -> &'static LockedMap<EntityContainerKey, HashMap<i16, Stack>> {
+    static STORE: Registry<EntityContainerKey, HashMap<i16, Stack>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+enum ContainerWindowLock<'a> {
+    Blocks(std::sync::MutexGuard<'a, BlockEntityStore>),
+    Entities(std::sync::MutexGuard<'a, HashMap<EntityContainerKey, HashMap<i16, Stack>>>),
+}
+
+impl ContainerWindowLock<'static> {
+    fn lock(key: ContainerKey) -> Self {
+        match key {
+            ContainerKey::Block(_) => Self::Blocks(
+                unified_block_entities()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+            ),
+            ContainerKey::Cart(_) | ContainerKey::EnderChest(_) => Self::Entities(
+                entity_containers()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+            ),
+        }
+    }
+}
+
+impl ContainerWindowLock<'_> {
+    fn get(&self, key: ContainerKey) -> Option<&HashMap<i16, Stack>> {
+        match (self, key) {
+            (Self::Blocks(store), ContainerKey::Block(pos)) => store.container_items(pos),
+            (Self::Entities(map), ContainerKey::Cart(u)) => map.get(&EntityContainerKey::Cart(u)),
+            (Self::Entities(map), ContainerKey::EnderChest(u)) => {
+                map.get(&EntityContainerKey::EnderChest(u))
+            }
+            _ => None,
+        }
+    }
+
+    fn get_mut(&mut self, key: ContainerKey) -> Option<&mut HashMap<i16, Stack>> {
+        match (self, key) {
+            (Self::Blocks(store), ContainerKey::Block(pos)) => store.container_items_mut(pos),
+            (Self::Entities(map), ContainerKey::Cart(u)) => {
+                map.get_mut(&EntityContainerKey::Cart(u))
+            }
+            (Self::Entities(map), ContainerKey::EnderChest(u)) => {
+                map.get_mut(&EntityContainerKey::EnderChest(u))
+            }
+            _ => None,
+        }
+    }
+
+    fn or_default(&mut self, key: ContainerKey) -> Option<&mut HashMap<i16, Stack>> {
+        match (self, key) {
+            (Self::Blocks(store), ContainerKey::Block(pos)) => {
+                Some(store.container_items_or_insert(pos))
+            }
+            (Self::Entities(map), ContainerKey::Cart(u)) => {
+                Some(map.entry(EntityContainerKey::Cart(u)).or_default())
+            }
+            (Self::Entities(map), ContainerKey::EnderChest(u)) => {
+                Some(map.entry(EntityContainerKey::EnderChest(u)).or_default())
+            }
+            _ => None,
+        }
+    }
+}
+
+fn container_read<R>(key: ContainerKey, f: impl FnOnce(Option<&HashMap<i16, Stack>>) -> R) -> R {
+    let guard = ContainerWindowLock::lock(key);
+    f(guard.get(key))
+}
+
+fn container_write<R>(key: ContainerKey, f: impl FnOnce(&mut HashMap<i16, Stack>) -> R) -> R {
+    match key {
+        ContainerKey::Block(pos) => {
+            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            f(store.container_items_or_insert(pos))
+        }
+        ContainerKey::Cart(u) => {
+            let mut map = entity_containers().lock().unwrap_or_else(|e| e.into_inner());
+            f(map.entry(EntityContainerKey::Cart(u)).or_default())
+        }
+        ContainerKey::EnderChest(u) => {
+            let mut map = entity_containers().lock().unwrap_or_else(|e| e.into_inner());
+            f(map.entry(EntityContainerKey::EnderChest(u)).or_default())
+        }
+    }
+}
+
+fn container_total_count() -> usize {
+    let blocks = unified_block_entities()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .container_count();
+    let entities = entity_containers()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .len();
+    blocks + entities
+}
+
 /// Is the container a menu was opened on still there? A block container is gone the
 /// moment the world block it was built on is gone: vanilla's chunk stops holding the
 /// block entity, so there is nothing left for a click to reach.
 fn container_exists(key: ContainerKey) -> bool {
     match key {
         ContainerKey::Block(pos) => {
-            is_ender_key((pos.1, pos.2, pos.3))
-                || container_kind(block_at_dim(pos.0, pos.1, pos.2, pos.3)).is_some()
+            container_kind(block_at_dim(pos.0, pos.1, pos.2, pos.3)).is_some()
         }
+        ContainerKey::EnderChest(_) => true,
         ContainerKey::Cart(uuid) => {
             generated_content()
                 .lock()
@@ -10299,7 +10376,7 @@ fn window_live_for(
     if !window_live(open) {
         return false;
     }
-    if matches!(open, (ContainerKey::Block(ek), None) if is_ender_key((ek.1, ek.2, ek.3))) {
+    if matches!(open, (ContainerKey::EnderChest(_), None)) {
         let anchor = c
             .chest_sync
             .lock()
@@ -10307,9 +10384,6 @@ fn window_live_for(
             .as_ref()
             .filter(|s| s.window == open)
             .and_then(|s| s.anchor);
-        // The anchor lives in the clicking client's dimension: the ender key
-        // is always filed under Overworld, so its block must be read where
-        // the window was actually opened.
         let client_dim = *c.dim.lock().unwrap_or_else(|e| e.into_inner());
         return anchor
             .is_some_and(|pos| ender_chest_named(block_at_dim(client_dim, pos.0, pos.1, pos.2)));
@@ -10401,7 +10475,7 @@ fn invalidate_ender_chest_windows_dim(
             let mut open = c.open_chest.lock().unwrap_or_else(|e| e.into_inner());
             let mut sync = c.chest_sync.lock().unwrap_or_else(|e| e.into_inner());
             let matches_anchor = open.is_some_and(|(a, b)| {
-                matches!(a, ContainerKey::Block(ek) if is_ender_key((ek.1, ek.2, ek.3))) && b.is_none()
+                matches!(a, ContainerKey::EnderChest(_)) && b.is_none()
             }) && sync.as_ref().and_then(|s| s.anchor) == Some(pos);
             if matches_anchor {
                 *open = None;
@@ -10425,7 +10499,7 @@ fn invalidate_client_chest_window(
     me: &Client,
     open: (ContainerKey, Option<ContainerKey>),
 ) {
-    if matches!(open, (ContainerKey::Block(ek), None) if is_ender_key((ek.1, ek.2, ek.3))) {
+    if matches!(open, (ContainerKey::EnderChest(_), None)) {
         if let Some((_, Some(pos))) = client_open_window_and_anchor(me) {
             let dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
             invalidate_ender_chest_windows_dim(audience, dim, pos);
@@ -10649,6 +10723,7 @@ fn chest_window_menu(open: (ContainerKey, Option<ContainerKey>)) -> BlockMenu {
             Some(BlockMenu::ShulkerBox) => BlockMenu::ShulkerBox,
             _ => BlockMenu::Chest { wide: false },
         },
+        ContainerKey::EnderChest(_) => BlockMenu::Chest { wide: false },
         ContainerKey::Cart(uuid) => mobs()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -10692,10 +10767,10 @@ fn block_menu_for_key(key: ContainerKey) -> Option<BlockMenu> {
 /// a dispenser window nine.
 fn container_menu_slots(dim: DimId, pos: BlockPos, menu: BlockMenu) -> Option<Vec<Stack>> {
     let slots = menu.container_slots()?;
-    let key = ContainerKey::Block((dim, pos.0, pos.1, pos.2));
+    let key = (dim, pos.0, pos.1, pos.2);
     let mut out = vec![(0, 0, Vec::new()); slots as usize];
-    let stores = chests().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(store) = stores.get(&key) {
+    let stores = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(store) = stores.container_items(key) {
         for (index, stack) in out.iter_mut().enumerate() {
             let slot = index as i16;
             if let Some(stored) = store.get(&slot) {
@@ -10709,7 +10784,7 @@ fn container_menu_slots(dim: DimId, pos: BlockPos, menu: BlockMenu) -> Option<Ve
 }
 
 /// Atomically read, mutate, and write back all slots of a store-backed
-/// `LiveMenu::Container` under a single `chests()` lock acquisition. Prevents
+/// `LiveMenu::Container` under a single store lock acquisition. Prevents
 /// multi-viewer TOCTOU duplication where two clients concurrently read the same
 /// container stack before either writes its update back.
 fn container_menu_with_slots_mut<R>(
@@ -10719,10 +10794,10 @@ fn container_menu_with_slots_mut<R>(
     f: impl FnOnce(&mut [Stack]) -> R,
 ) -> Option<R> {
     let slots = menu.container_slots()?;
-    let key = ContainerKey::Block((dim, pos.0, pos.1, pos.2));
-    let mut stores = chests().lock().unwrap_or_else(|e| e.into_inner());
+    let key = (dim, pos.0, pos.1, pos.2);
+    let mut stores = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
     let mut stacks = vec![(0, 0, Vec::new()); slots as usize];
-    if let Some(store) = stores.get(&key) {
+    if let Some(store) = stores.container_items(key) {
         for (index, stack) in stacks.iter_mut().enumerate() {
             let slot = index as i16;
             if let Some(stored) = store.get(&slot) {
@@ -10733,7 +10808,7 @@ fn container_menu_with_slots_mut<R>(
         }
     }
     let result = f(&mut stacks);
-    let store = stores.entry(key).or_default();
+    let store = stores.container_items_or_insert(key);
     for (index, stack) in stacks.into_iter().enumerate() {
         let slot = index as i16;
         if stack.1 == 0 {
@@ -10961,7 +11036,7 @@ fn chest_window_halves(open: (ContainerKey, Option<ContainerKey>)) -> Vec<BlockP
     for key in [Some(open.0), open.1].into_iter().flatten() {
         if let ContainerKey::Block((_dim, x, y, z)) = key {
             let pos = (x, y, z);
-            if !is_ender_key(pos) && !out.contains(&pos) {
+            if !out.contains(&pos) {
                 out.push(pos);
             }
         }
@@ -11098,21 +11173,15 @@ fn chest_still_valid(
         return false;
     }
     match open {
+        (ContainerKey::EnderChest(_), _) => {
+            let client_dim = *c.dim.lock().unwrap_or_else(|e| e.into_inner());
+            anchor.is_some_and(|pos| {
+                ender_chest_named(block_at_dim(client_dim, pos.0, pos.1, pos.2))
+                    && can_interact_with_block(c, pos, 4.0)
+            })
+        }
         (ContainerKey::Block((_dim, x, y, z)), second) => {
-            let first = (x, y, z);
-            let first_ok = if is_ender_key(first) {
-                // The anchor lives in the clicking client's dimension: the
-                // ender key is filed under Overworld, so the block check must
-                // read the dimension the window was opened in.
-                let client_dim = *c.dim.lock().unwrap_or_else(|e| e.into_inner());
-                anchor.is_some_and(|pos| {
-                    ender_chest_named(block_at_dim(client_dim, pos.0, pos.1, pos.2))
-                        && can_interact_with_block(c, pos, 4.0)
-                })
-            } else {
-                can_interact_with_block(c, first, 4.0)
-            };
-            if !first_ok {
+            if !can_interact_with_block(c, (x, y, z), 4.0) {
                 return false;
             }
             match second {
@@ -11167,17 +11236,18 @@ fn chest_window_slots(window: (ContainerKey, Option<ContainerKey>)) -> Vec<Stack
     let rows = chest_window_slot_count(window) as usize;
     let first_slots = rows.min(27) as i16;
     let mut out = vec![(0, 0, Vec::new()); rows];
-    let all = chests().lock().unwrap_or_else(|e| e.into_inner());
-    let ch = all.get(&first).cloned().unwrap_or_default();
-    for i in 0..first_slots {
-        if let Some(st) = ch.get(&i) {
-            if st.1 > 0 {
-                out[i as usize] = st.clone();
+    let all = ContainerWindowLock::lock(first);
+    if let Some(ch) = all.get(first) {
+        for i in 0..first_slots {
+            if let Some(st) = ch.get(&i) {
+                if st.1 > 0 {
+                    out[i as usize] = st.clone();
+                }
             }
         }
     }
     if let Some(second) = window.1 {
-        if let Some(ch2) = all.get(&second) {
+        if let Some(ch2) = all.get(second) {
             for i in 0..27i16 {
                 if let Some(st) = ch2.get(&i) {
                     if st.1 > 0 {
@@ -11233,7 +11303,7 @@ fn chest_viewer_tick_on(audience: &[Arc<Client>]) {
         let rows = chest_window_slot_count(win) as usize;
         updates.clear();
         {
-            let all = chests().lock().unwrap_or_else(|e| e.into_inner());
+            let all = ContainerWindowLock::lock(win.0);
             let mut sync_guard = c.chest_sync.lock().unwrap_or_else(|e| e.into_inner());
             let sync = sync_guard.get_or_insert_with(|| ChestSyncState {
                 window: win,
@@ -11259,7 +11329,7 @@ fn chest_viewer_tick_on(audience: &[Arc<Client>]) {
                     },
                 };
                 let stack = all
-                    .get(&key)
+                    .get(key)
                     .and_then(|m| m.get(&slot))
                     .filter(|st| st.1 > 0);
                 let unchanged = match stack {
@@ -18318,14 +18388,14 @@ fn open_chest_window(
 /// stands). An empty cell — a window whose container was replaced — answers
 /// nothing rather than a statistic for air.
 fn container_open_stat_block(window: (ContainerKey, Option<ContainerKey>)) -> Option<&'static str> {
-    let ContainerKey::Block((dim, x, y, z)) = window.0 else {
-        return None;
-    };
-    if is_ender_key((x, y, z)) {
-        return Some("ender_chest");
+    match window.0 {
+        ContainerKey::EnderChest(_) => Some("ender_chest"),
+        ContainerKey::Block((dim, x, y, z)) => {
+            let name = breg()?.name_of(block_at_dim(dim, x, y, z));
+            (name != "minecraft:air").then_some(name)
+        }
+        ContainerKey::Cart(_) => None,
     }
-    let name = breg()?.name_of(block_at_dim(dim, x, y, z));
-    (name != "minecraft:air").then_some(name)
 }
 
 fn open_chest_for_client(
@@ -18780,9 +18850,25 @@ fn spawn_death_drop(
     death_slot_hint_record(eid, owner_name, original_slot);
     eid
 }
+trait ContainerWindowSlots {
+    fn or_default(&mut self, key: ContainerKey) -> Option<&mut HashMap<i16, Stack>>;
+}
+
+impl ContainerWindowSlots for ContainerWindowLock<'_> {
+    fn or_default(&mut self, key: ContainerKey) -> Option<&mut HashMap<i16, Stack>> {
+        ContainerWindowLock::or_default(self, key)
+    }
+}
+
+impl ContainerWindowSlots for HashMap<ContainerKey, HashMap<i16, Stack>> {
+    fn or_default(&mut self, key: ContainerKey) -> Option<&mut HashMap<i16, Stack>> {
+        Some(self.entry(key).or_default())
+    }
+}
+
 // The single/double chest menu shares one transfer owner; storage remains per container.
-fn quick_move_chest(
-    all: &mut HashMap<ContainerKey, HashMap<i16, Stack>>,
+fn quick_move_chest<S: ContainerWindowSlots>(
+    all: &mut S,
     inv: &mut HashMap<i16, Stack>,
     cp: ContainerKey,
     cp2: Option<ContainerKey>,
@@ -18798,13 +18884,15 @@ fn quick_move_chest(
             Some(second) if slot >= 27 => (second, slot - 27),
             _ => (cp, slot),
         };
-        if let Some(st) = map_take(all.entry(pos).or_default(), key, u8::MAX) {
+        if let Some(st) = all.or_default(pos).and_then(|m| map_take(m, key, u8::MAX)) {
             // `ChestMenu.quickMoveStack`: container -> player is
             // `moveItemStackTo(stack, rows * 9, size, true)` — the player
             // slots scanned in reverse, hotbar first — retried by `doClick`.
             let rem = move_to_slots_retry(inv, (9..=44).rev(), st);
             if rem.1 > 0 {
-                all.entry(pos).or_default().insert(key, rem);
+                if let Some(m) = all.or_default(pos) {
+                    m.insert(key, rem);
+                }
             }
         }
     } else if let Some(mut rem) = map_take(inv, slot - rows + 9, u8::MAX) {
@@ -18812,14 +18900,18 @@ fn quick_move_chest(
             let before = rem.1;
             // Merge across BOTH halves before considering any empty slot.
             for pos in [cp].into_iter().chain(cp2) {
-                merge_into_slots(all.entry(pos).or_default(), 0..27, &mut rem);
+                if let Some(m) = all.or_default(pos) {
+                    merge_into_slots(m, 0..27, &mut rem);
+                }
             }
             if rem.1 > 0 {
                 'empty: for pos in [cp].into_iter().chain(cp2) {
                     if rem.1 == 0 {
                         break;
                     }
-                    let map = all.entry(pos).or_default();
+                    let Some(map) = all.or_default(pos) else {
+                        continue;
+                    };
                     for key in 0..27 {
                         if map.get(&key).is_none_or(|st| st.1 == 0) {
                             let amount = rem.1;
@@ -18874,18 +18966,20 @@ fn paint_slot(me: &Client, wsl: i16, per: u8, cur: &mut Stack) {
             return;
         }
         let rows = chest_window_slot_count((cp, cp2));
-        let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = ContainerWindowLock::lock(cp);
         let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
         if wsl < 0 || wsl >= rows + 36 {
             return;
         }
         let (m, gslot) = if wsl < 27 {
-            (all.entry(cp).or_default(), wsl)
+            let Some(m) = all.or_default(cp) else { return; };
+            (m, wsl)
         } else if wsl < rows {
             let Some(second) = cp2 else {
                 return;
             };
-            (all.entry(second).or_default(), wsl - 27)
+            let Some(m) = all.or_default(second) else { return; };
+            (m, wsl - 27)
         } else {
             (&mut *inv, wsl - rows + 9)
         };
@@ -18974,18 +19068,17 @@ fn send_chest_slot(me: &Client, wslot: i16, st: &Stack) {
             let chest_rows = if second.is_some() { 54 } else { 27 };
             if (0..chest_rows).contains(&wslot) {
                 let key = if wslot < 27 { first } else { second.unwrap_or(first) };
-                if let ContainerKey::Block((dim, x, y, z)) = key {
-                    if is_ender_key((x, y, z)) {
-                        // Ender-chest contents file under a synthetic key;
-                        // the block entity sits at the window's anchor in the
-                        // clicking client's dimension.
+                match key {
+                    ContainerKey::EnderChest(_) => {
                         if let Some((ax, ay, az)) = anchor {
                             let client_dim = *me.dim.lock().unwrap_or_else(|e| e.into_inner());
                             wake_comparator_output_signal(client_dim, (ax, ay, az));
                         }
-                    } else {
+                    }
+                    ContainerKey::Block((dim, x, y, z)) => {
                         wake_comparator_output_signal(dim, (x, y, z));
                     }
+                    ContainerKey::Cart(_) => {}
                 }
             }
         }
@@ -19000,9 +19093,7 @@ fn resync_slot(me: &Client, wid: u8, wslot: i16, st: &Stack) {
             if (0..chest_rows).contains(&wslot) {
                 let key = if wslot < 27 { first } else { second.unwrap_or(first) };
                 if let ContainerKey::Block((dim, x, y, z)) = key {
-                    if !is_ender_key((x, y, z)) {
-                        wake_hoppers_around((dim, x, y, z));
-                    }
+                    wake_hoppers_around((dim, x, y, z));
                 }
             }
         }
@@ -20131,8 +20222,8 @@ pub(crate) fn comparator_analog_output_dim(dim: DimId, pos @ (x, y, z): BlockPos
             }));
         };
         let slots: Vec<(u32, u32)> = {
-            let all = chests().lock().unwrap_or_else(|e| e.into_inner());
-            all.get(&ContainerKey::Cart(uuid))
+            let all = entity_containers().lock().unwrap_or_else(|e| e.into_inner());
+            all.get(&EntityContainerKey::Cart(uuid))
                 .map(|m| m.values().map(fullness).collect())
                 .unwrap_or_default()
         };
@@ -20201,18 +20292,17 @@ pub(crate) fn comparator_analog_output_dim(dim: DimId, pos @ (x, y, z): BlockPos
     if size == 0 {
         return None;
     }
-    let chests = chests().lock().unwrap_or_else(|e| e.into_inner());
+    let store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
     let window = chest_window_dim(dim, x, y, z);
     let containers = [Some(window.0), window.1];
     let slots = containers
         .into_iter()
         .flatten()
-        .flat_map(|key| {
-            chests
-                .get(&key)
-                .into_iter()
-                .flat_map(|slots| slots.values())
+        .flat_map(|key| match key {
+            ContainerKey::Block(pos) => store.container_items(pos),
+            _ => None,
         })
+        .flat_map(|slots| slots.values())
         .map(fullness)
         .collect::<Vec<_>>();
     Some(rs_comparator_signal(&RsAnalogSource::Container {
@@ -22756,9 +22846,8 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
                 // into a matching container stack first, then the first empty slot.
                 if let Some(slots_len) = menu.container_slots() {
                     if let Some((dim, x, y, z)) = session.anchor {
-                        let key = ContainerKey::Block((dim, x, y, z));
-                        let mut stores = chests().lock().unwrap_or_else(|e| e.into_inner());
-                        let store = stores.entry(key).or_default();
+                        let mut stores = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+                        let store = stores.container_items_or_insert((dim, x, y, z));
                         if move_item_stack_to(store, &mut source, 0..slots_len, false) {
                             container_changed = true;
                         }
@@ -27039,7 +27128,7 @@ mod p6c_hopper_parity_tests {
 
     struct SavedWorld {
         hoppers: HashSet<(i32, i32, i32)>,
-        chests: HashMap<ContainerKey, HashMap<i16, Stack>>,
+        unified: BlockEntityStore,
         drops: Vec<Drop>,
         forced: HashSet<(i32, i32)>,
         backoff: HashMap<DimBlockPos, (u64, u32)>,
@@ -27054,7 +27143,9 @@ mod p6c_hopper_parity_tests {
     fn save_world() -> SavedWorld {
         SavedWorld {
             hoppers: std::mem::take(&mut *hoppers().lock().unwrap_or_else(|e| e.into_inner())),
-            chests: std::mem::take(&mut *chests().lock().unwrap_or_else(|e| e.into_inner())),
+            unified: std::mem::take(
+                &mut *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()),
+            ),
             drops: std::mem::take(&mut *drops().lock().unwrap_or_else(|e| e.into_inner())),
             forced: std::mem::take(&mut *forceloaded().lock().unwrap_or_else(|e| e.into_inner())),
             backoff: std::mem::take(&mut *backoff().lock().unwrap_or_else(|e| e.into_inner())),
@@ -27074,7 +27165,7 @@ mod p6c_hopper_parity_tests {
         set_block(1, HY, 0, 0);
         hopper_queue().lock().unwrap_or_else(|e| e.into_inner()).cancel(HPOS);
         *hoppers().lock().unwrap_or_else(|e| e.into_inner()) = saved.hoppers;
-        *chests().lock().unwrap_or_else(|e| e.into_inner()) = saved.chests;
+        *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()) = saved.unified;
         *drops().lock().unwrap_or_else(|e| e.into_inner()) = saved.drops;
         *forceloaded().lock().unwrap_or_else(|e| e.into_inner()) = saved.forced;
         *backoff().lock().unwrap_or_else(|e| e.into_inner()) = saved.backoff;
@@ -27093,19 +27184,18 @@ mod p6c_hopper_parity_tests {
     }
 
     fn put(pos: (i32, i32, i32), slot: i16, stack: Stack) {
-        chests()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .entry(ContainerKey::ow(pos))
-            .or_default()
+            .container_items_or_insert(ow_block(pos))
             .insert(slot, stack);
     }
 
     fn stacks_at(pos: (i32, i32, i32)) -> Vec<(i64, u8)> {
-        let mut v: Vec<(i64, u8)> = chests()
+        let mut v: Vec<(i64, u8)> = unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&ContainerKey::ow(pos))
+            .container_items(ow_block(pos))
             .map(|m| m.values().map(|(i, c, _)| (*i, *c)).collect())
             .unwrap_or_default();
         v.sort();
@@ -28387,7 +28477,7 @@ mod bot_hopper_tests {
     /// read — including the sleep cache and the drop-cell index this lane adds.
     struct SavedWorld {
         hoppers: HashSet<(i32, i32, i32)>,
-        chests: HashMap<ContainerKey, HashMap<i16, Stack>>,
+        unified: BlockEntityStore,
         drops: Vec<Drop>,
         forced: HashSet<(i32, i32)>,
         backoff: HashMap<DimBlockPos, (u64, u32)>,
@@ -28406,7 +28496,9 @@ mod bot_hopper_tests {
     fn save_world() -> SavedWorld {
         SavedWorld {
             hoppers: std::mem::take(&mut *hoppers().lock().unwrap_or_else(|e| e.into_inner())),
-            chests: std::mem::take(&mut *chests().lock().unwrap_or_else(|e| e.into_inner())),
+            unified: std::mem::take(
+                &mut *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()),
+            ),
             drops: std::mem::take(&mut *drops().lock().unwrap_or_else(|e| e.into_inner())),
             forced: std::mem::take(&mut *forceloaded().lock().unwrap_or_else(|e| e.into_inner())),
             backoff: std::mem::take(&mut *backoff().lock().unwrap_or_else(|e| e.into_inner())),
@@ -28442,7 +28534,7 @@ mod bot_hopper_tests {
                 .cancel(*pos);
         }
         *hoppers().lock().unwrap_or_else(|e| e.into_inner()) = saved.hoppers;
-        *chests().lock().unwrap_or_else(|e| e.into_inner()) = saved.chests;
+        *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()) = saved.unified;
         *drops().lock().unwrap_or_else(|e| e.into_inner()) = saved.drops;
         *forceloaded().lock().unwrap_or_else(|e| e.into_inner()) = saved.forced;
         *backoff().lock().unwrap_or_else(|e| e.into_inner()) = saved.backoff;
@@ -28469,19 +28561,18 @@ mod bot_hopper_tests {
     }
 
     fn put(pos: (i32, i32, i32), slot: i16, stack: Stack) {
-        chests()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .entry(ContainerKey::ow(pos))
-            .or_default()
+            .container_items_or_insert(ow_block(pos))
             .insert(slot, stack);
     }
 
     fn stacks_at(pos: (i32, i32, i32)) -> Vec<(i64, u8)> {
-        let mut v: Vec<(i64, u8)> = chests()
+        let mut v: Vec<(i64, u8)> = unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&ContainerKey::ow(pos))
+            .container_items(ow_block(pos))
             .map(|m| m.values().map(|(i, c, _)| (*i, *c)).collect())
             .unwrap_or_default();
         v.sort();
@@ -28804,8 +28895,7 @@ mod f2_hopper_furnace_tests {
 
     struct SavedWorld {
         blocks: Vec<(DimBlockPos, u32)>,
-        containers: HashMap<ContainerKey, HashMap<i16, Stack>>,
-        furnaces: Vec<(DimBlockPos, UnifiedFurnaceBe)>,
+        unified: BlockEntityStore,
         furnace_due: tick_queue::DueMachineQueue<DimBlockPos>,
         recipes: Vec<SmeltRecipe>,
         furnace_seq: u64,
@@ -28826,21 +28916,9 @@ mod f2_hopper_furnace_tests {
                 .iter()
                 .map(|&(dim, x, y, z)| ((dim, x, y, z), block_at_dim(dim, x, y, z)))
                 .collect();
-            let containers =
-                std::mem::take(&mut *chests().lock().unwrap_or_else(|e| e.into_inner()));
-            let furnaces = {
-                let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
-                let keys: Vec<DimBlockPos> = store
-                    .iter()
-                    .filter_map(|(&k, e)| matches!(e, BlockEntity::Furnace(_)).then_some(k))
-                    .collect();
-                keys.into_iter()
-                    .filter_map(|k| match store.remove(k) {
-                        Some(BlockEntity::Furnace(f)) => Some((k, f)),
-                        _ => None,
-                    })
-                    .collect()
-            };
+            let unified = std::mem::take(
+                &mut *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()),
+            );
             let furnace_due = std::mem::replace(
                 &mut *furnace_due_queue()
                     .lock()
@@ -28872,8 +28950,7 @@ mod f2_hopper_furnace_tests {
                 std::mem::take(&mut *hopper_sleep().lock().unwrap_or_else(|e| e.into_inner()));
             let saved = Self {
                 blocks: old_blocks,
-                containers,
-                furnaces,
+                unified,
                 furnace_due,
                 recipes,
                 furnace_seq,
@@ -28898,15 +28975,8 @@ mod f2_hopper_furnace_tests {
             for &((dim, x, y, z), state) in &self.blocks {
                 set_block_dim(dim, x, y, z, state);
             }
-            *chests().lock().unwrap_or_else(|e| e.into_inner()) =
-                std::mem::take(&mut self.containers);
-            {
-                let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
-                store.retain(|_, e| !matches!(e, BlockEntity::Furnace(_)));
-                for (k, f) in std::mem::take(&mut self.furnaces) {
-                    store.insert(k, BlockEntity::Furnace(f));
-                }
-            }
+            *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()) =
+                std::mem::take(&mut self.unified);
             *furnace_due_queue().lock().unwrap_or_else(|e| e.into_inner()) =
                 std::mem::replace(&mut self.furnace_due, tick_queue::DueMachineQueue::new());
             *json_smelts().lock().unwrap_or_else(|e| e.into_inner()) =
@@ -28971,19 +29041,18 @@ mod f2_hopper_furnace_tests {
     }
 
     fn put(dim: DimId, pos: BlockPos, slot: i16, stack: Stack) {
-        chests()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .entry(ContainerKey::Block((dim, pos.0, pos.1, pos.2)))
-            .or_default()
+            .container_items_or_insert((dim, pos.0, pos.1, pos.2))
             .insert(slot, stack);
     }
 
     fn items(dim: DimId, pos: BlockPos) -> Vec<(i64, u8)> {
-        let mut stacks: Vec<_> = chests()
+        let mut stacks: Vec<_> = unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&ContainerKey::Block((dim, pos.0, pos.1, pos.2)))
+            .container_items((dim, pos.0, pos.1, pos.2))
             .into_iter()
             .flat_map(|slots| slots.values())
             .filter(|stack| stack.1 > 0)
@@ -33938,32 +34007,29 @@ mod s5_multidim_tests {
         let pos = (8_700_001, 64, -8_700_001);
         let stack: Stack = (803, 7, Vec::new());
         {
-            let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
-            all.insert(
-                ContainerKey::at(DimId::Nether, pos),
+            let mut all = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            all.insert_container_items(
+                (DimId::Nether, pos.0, pos.1, pos.2),
                 HashMap::from([(0i16, stack.clone())]),
             );
-            all.insert(
-                ContainerKey::ow(pos),
-                HashMap::from([(1i16, stack.clone())]),
-            );
+            all.insert_container_items(ow_block(pos), HashMap::from([(1i16, stack.clone())]));
         }
         {
-            let all = chests().lock().unwrap_or_else(|e| e.into_inner());
-            let nether = all.get(&ContainerKey::at(DimId::Nether, pos)).unwrap();
+            let all = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let nether = all.container_items((DimId::Nether, pos.0, pos.1, pos.2)).unwrap();
             assert_eq!(nether.get(&0).map(|s| s.1), Some(7));
             assert!(nether.get(&1).is_none(), "the Overworld slot leaked into the Nether key");
-            let ow = all.get(&ContainerKey::ow(pos)).unwrap();
+            let ow = all.container_items(ow_block(pos)).unwrap();
             assert_eq!(ow.get(&1).map(|s| s.1), Some(7));
             assert!(ow.get(&0).is_none(), "the Nether slot leaked into the Overworld key");
             assert!(
-                all.get(&ContainerKey::at(DimId::End, pos)).is_none(),
+                all.container_items((DimId::End, pos.0, pos.1, pos.2)).is_none(),
                 "a dimension with no container must not read the Overworld's"
             );
         }
-        let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
-        all.remove(&ContainerKey::at(DimId::Nether, pos));
-        all.remove(&ContainerKey::ow(pos));
+        let mut all = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        all.remove_container_items((DimId::Nether, pos.0, pos.1, pos.2));
+        all.remove_container_items(ow_block(pos));
     }
 
     /// `window_live` resolves `container_exists` against the key's own
@@ -33976,13 +34042,13 @@ mod s5_multidim_tests {
         let pos = (8_700_003, 64, -8_700_003);
         let mut cells = OverlayCells::new();
         cells.set(DimId::Overworld, pos.0, pos.1, pos.2, 2954); // chest, no-registry fallback
-        assert!(window_live((ContainerKey::at(DimId::Overworld, pos), None)));
+        assert!(window_live((ContainerKey::Block((DimId::Overworld, pos.0, pos.1, pos.2)), None)));
         assert!(
-            !window_live((ContainerKey::at(DimId::Nether, pos), None)),
+            !window_live((ContainerKey::Block((DimId::Nether, pos.0, pos.1, pos.2)), None)),
             "the Nether must not see the Overworld chest at the same coords"
         );
         assert!(
-            !window_live((ContainerKey::at(DimId::End, pos), None)),
+            !window_live((ContainerKey::Block((DimId::End, pos.0, pos.1, pos.2)), None)),
             "the End must not see the Overworld chest at the same coords"
         );
     }
@@ -33999,24 +34065,24 @@ mod s5_multidim_tests {
         let mut cells = OverlayCells::new();
         cells.set(DimId::Nether, dst.0, dst.1, dst.2, 2954); // chest fallback range
         {
-            let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
-            all.insert(
-                ContainerKey::at(DimId::Nether, (hx, hy, hz)),
+            let mut all = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            all.insert_container_items(
+                (DimId::Nether, hx, hy, hz),
                 HashMap::from([(0i16, (803i64, 5u8, Vec::new()) as Stack)]),
             );
         }
         assert!(hopper_push_dim(DimId::Nether, hx, hy, hz, dst));
-        let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
-        let own = all.get(&ContainerKey::at(DimId::Nether, (hx, hy, hz))).unwrap();
+        let mut all = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        let own = all.container_items((DimId::Nether, hx, hy, hz)).unwrap();
         assert_eq!(own.get(&0).map(|s| s.1), Some(4), "one item per activation");
-        let into = all.get(&ContainerKey::at(DimId::Nether, dst)).unwrap();
+        let into = all.container_items((DimId::Nether, dst.0, dst.1, dst.2)).unwrap();
         assert_eq!(into.get(&0).map(|s| s.1), Some(1));
         assert!(
-            all.get(&ContainerKey::ow((hx, hy, hz))).is_none(),
+            all.container_items(ow_block((hx, hy, hz))).is_none(),
             "the Nether push must not create an Overworld hopper map"
         );
-        all.remove(&ContainerKey::at(DimId::Nether, (hx, hy, hz)));
-        all.remove(&ContainerKey::at(DimId::Nether, dst));
+        all.remove_container_items((DimId::Nether, hx, hy, hz));
+        all.remove_container_items((DimId::Nether, dst.0, dst.1, dst.2));
     }
 
     /// The drop side index scopes suction to the spawn dimension: a drop
@@ -34052,14 +34118,14 @@ mod s5_multidim_tests {
         );
         assert!(hopper_suck_in_dim(DimId::Nether, hx, hy, hz));
         {
-            let all = chests().lock().unwrap_or_else(|e| e.into_inner());
-            let own = all.get(&ContainerKey::at(DimId::Nether, (hx, hy, hz))).unwrap();
+            let all = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let own = all.container_items((DimId::Nether, hx, hy, hz)).unwrap();
             assert_eq!(own.get(&0).map(|s| s.1), Some(3));
-            assert!(all.get(&ContainerKey::ow((hx, hy, hz))).is_none());
+            assert!(all.container_items(ow_block((hx, hy, hz))).is_none());
         }
         assert!(drops().lock().unwrap_or_else(|e| e.into_inner()).iter().all(|d| d.eid != eid));
-        let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
-        all.remove(&ContainerKey::at(DimId::Nether, (hx, hy, hz)));
+        let mut all = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        all.remove_container_items((DimId::Nether, hx, hy, hz));
         drop_dims().lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);
         drop_pending().lock().unwrap_or_else(|e| e.into_inner()).remove(&eid);
     }
@@ -34073,26 +34139,26 @@ mod s5_multidim_tests {
         let dst = (hx + 1, hy, hz);
         let e1 = hopper_probe_epoch_in_dim(DimId::Overworld, hx, hy, hz, dst);
         {
-            let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
-            all.insert(
-                ContainerKey::at(DimId::Nether, (hx, hy, hz)),
+            let mut all = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            all.insert_container_items(
+                (DimId::Nether, hx, hy, hz),
                 HashMap::from([(0i16, (803i64, 5u8, Vec::new()) as Stack)]),
             );
         }
         let e2 = hopper_probe_epoch_in_dim(DimId::Overworld, hx, hy, hz, dst);
         assert_eq!(e1, e2, "a Nether write must not move the Overworld probe");
         {
-            let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
-            all.insert(
-                ContainerKey::ow((hx, hy, hz)),
+            let mut all = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            all.insert_container_items(
+                ow_block((hx, hy, hz)),
                 HashMap::from([(0i16, (803i64, 5u8, Vec::new()) as Stack)]),
             );
         }
         let e3 = hopper_probe_epoch_in_dim(DimId::Overworld, hx, hy, hz, dst);
         assert_ne!(e2, e3, "an Overworld write must move the Overworld probe");
-        let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
-        all.remove(&ContainerKey::at(DimId::Nether, (hx, hy, hz)));
-        all.remove(&ContainerKey::ow((hx, hy, hz)));
+        let mut all = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        all.remove_container_items((DimId::Nether, hx, hy, hz));
+        all.remove_container_items(ow_block((hx, hy, hz)));
     }
 
     /// `BlockEntityStore::iter_in_chunk`: insert, update, remove and clear
@@ -34150,11 +34216,14 @@ mod s5_multidim_tests {
             true,
         );
         let c = Arc::new(client);
-        let win = (ContainerKey::at(DimId::Overworld, pos), None);
+        let win = (ContainerKey::ow(pos), None);
         *c.open_chest.lock().unwrap_or_else(|e| e.into_inner()) = Some(win);
         {
-            let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
-            all.insert(win.0, HashMap::from([(0i16, (803i64, 3u8, Vec::new()) as Stack)]));
+            let mut all = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            all.insert_container_items(
+                ow_block(pos),
+                HashMap::from([(0i16, (803i64, 3u8, Vec::new()) as Stack)]),
+            );
         }
         // First visit surfaces the seeded slot: one SetSlot frame.
         chest_viewer_tick_on(std::slice::from_ref(&c));
@@ -34172,8 +34241,8 @@ mod s5_multidim_tests {
         assert!(read_frames(&mut rx).is_empty(), "an unchanged window must send nothing");
         // One slot changed: exactly one frame.
         {
-            let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
-            all.get_mut(&win.0)
+            let mut all = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            all.container_items_mut(ow_block(pos))
                 .unwrap()
                 .insert(5i16, (804i64, 2u8, Vec::new()));
         }
@@ -34183,8 +34252,8 @@ mod s5_multidim_tests {
         assert_eq!(changed[0].0, 0x15);
         // Slot removed: one frame carrying the empty slot.
         {
-            let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
-            all.get_mut(&win.0).unwrap().remove(&0i16);
+            let mut all = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            all.container_items_mut(ow_block(pos)).unwrap().remove(&0i16);
         }
         chest_viewer_tick_on(std::slice::from_ref(&c));
         let removed = read_frames(&mut rx);
@@ -34194,8 +34263,8 @@ mod s5_multidim_tests {
         chest_viewer_tick_on(std::slice::from_ref(&c));
         assert!(read_frames(&mut rx).is_empty());
         *c.open_chest.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
-        all.remove(&win.0);
+        let mut all = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        all.remove_container_items(ow_block(pos));
     }
 }
 
@@ -34210,19 +34279,18 @@ mod xmod1_hopper_cap_tests {
     use super::*;
 
     fn hopper_put(dim: DimId, pos: BlockPos, slot: i16, stack: Stack) {
-        chests()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .entry(ContainerKey::at(dim, pos))
-            .or_default()
+            .container_items_or_insert((dim, pos.0, pos.1, pos.2))
             .insert(slot, stack);
     }
 
     fn hopper_stacks(dim: DimId, pos: BlockPos) -> Vec<(i16, Stack)> {
-        let mut stacks: Vec<_> = chests()
+        let mut stacks: Vec<_> = unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&ContainerKey::at(dim, pos))
+            .container_items((dim, pos.0, pos.1, pos.2))
             .into_iter()
             .flat_map(|slots| slots.iter())
             .filter(|(_, stack)| stack.1 > 0)
@@ -34233,10 +34301,10 @@ mod xmod1_hopper_cap_tests {
     }
 
     fn hopper_clear(dim: DimId, pos: BlockPos) {
-        chests()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&ContainerKey::at(dim, pos));
+            .remove_container_items((dim, pos.0, pos.1, pos.2));
     }
 
     /// One vanilla hopper ejects a single item into a registered bus
@@ -37279,7 +37347,6 @@ mod p0_farm_world_parity_tests {
     }
 
     struct Saved {
-        chests: HashMap<ContainerKey, HashMap<i16, Stack>>,
         drops: Vec<Drop>,
         drop_dims: HashMap<i32, DimId>,
         pending: HashSet<i32>,
@@ -37288,7 +37355,6 @@ mod p0_farm_world_parity_tests {
         entities: BlockEntityStore,
     }
     fn save() -> Saved {
-        let chests = std::mem::take(&mut *chests().lock().unwrap_or_else(|e| e.into_inner()));
         let drops = std::mem::take(&mut *drops().lock().unwrap_or_else(|e| e.into_inner()));
         let drop_dims = std::mem::take(&mut *drop_dims().lock().unwrap_or_else(|e| e.into_inner()));
         let pending = std::mem::take(&mut *drop_pending().lock().unwrap_or_else(|e| e.into_inner()));
@@ -37297,7 +37363,6 @@ mod p0_farm_world_parity_tests {
         let entities =
             std::mem::take(&mut *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()));
         Saved {
-            chests,
             drops,
             drop_dims,
             pending,
@@ -37307,7 +37372,6 @@ mod p0_farm_world_parity_tests {
         }
     }
     fn restore(saved: Saved) {
-        *chests().lock().unwrap_or_else(|e| e.into_inner()) = saved.chests;
         *drops().lock().unwrap_or_else(|e| e.into_inner()) = saved.drops;
         *drop_dims().lock().unwrap_or_else(|e| e.into_inner()) = saved.drop_dims;
         *drop_pending().lock().unwrap_or_else(|e| e.into_inner()) = saved.pending;
@@ -37331,19 +37395,18 @@ mod p0_farm_world_parity_tests {
     }
 
     fn put_container(dim: DimId, pos: (i32, i32, i32), slot: i16, stack: Stack) {
-        chests()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .entry(ContainerKey::at(dim, pos))
-            .or_default()
+            .container_items_or_insert((dim, pos.0, pos.1, pos.2))
             .insert(slot, stack);
     }
 
     fn container_at(dim: DimId, pos: (i32, i32, i32)) -> Vec<(i16, i64, u8)> {
-        let mut v: Vec<(i16, i64, u8)> = chests()
+        let mut v: Vec<(i16, i64, u8)> = unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&ContainerKey::at(dim, pos))
+            .container_items((dim, pos.0, pos.1, pos.2))
             .map(|m| {
                 m.iter()
                     .map(|(s, (i, c, _))| (*s, *i, *c))
@@ -37515,10 +37578,10 @@ mod p0_farm_world_parity_tests {
     }
 
     fn container_slot(dim: DimId, pos: (i32, i32, i32), slot: i16) -> Option<Stack> {
-        chests()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&ContainerKey::at(dim, pos))
+            .container_items((dim, pos.0, pos.1, pos.2))
             .and_then(|m| m.get(&slot).cloned())
     }
 
@@ -37775,9 +37838,7 @@ mod stage12_lane2_wiring_tests {
     }
 
     struct Saved {
-        chests: HashMap<ContainerKey, HashMap<i16, Stack>>,
         redstone: HashMap<DimId, LiveRedstoneState>,
-        loot: HashMap<DimBlockPos, PendingBlockLoot>,
         entities: BlockEntityStore,
         drops: Vec<Drop>,
         drop_dims: HashMap<i32, DimId>,
@@ -37788,11 +37849,8 @@ mod stage12_lane2_wiring_tests {
     fn save() -> Saved {
         // One let binding per store: each guard drops at its own statement,
         // so the audit never sees two global locks held at once.
-        let chests = std::mem::take(&mut *chests().lock().unwrap_or_else(|e| e.into_inner()));
         let redstone =
             std::mem::take(&mut *live_redstone().lock().unwrap_or_else(|e| e.into_inner()));
-        let loot =
-            std::mem::take(&mut *pending_block_loot().lock().unwrap_or_else(|e| e.into_inner()));
         let entities =
             std::mem::take(&mut *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()));
         let drops = std::mem::take(&mut *drops().lock().unwrap_or_else(|e| e.into_inner()));
@@ -37801,9 +37859,7 @@ mod stage12_lane2_wiring_tests {
         let tnts = std::mem::take(&mut *primed().lock().unwrap_or_else(|e| e.into_inner()));
         let tick_idx = TICK_IDX.swap(2_000_000, Ordering::Relaxed);
         Saved {
-            chests,
             redstone,
-            loot,
             entities,
             drops,
             drop_dims,
@@ -37813,9 +37869,7 @@ mod stage12_lane2_wiring_tests {
         }
     }
     fn restore(saved: Saved) {
-        *chests().lock().unwrap_or_else(|e| e.into_inner()) = saved.chests;
         *live_redstone().lock().unwrap_or_else(|e| e.into_inner()) = saved.redstone;
-        *pending_block_loot().lock().unwrap_or_else(|e| e.into_inner()) = saved.loot;
         let spawned: Vec<i32> = primed()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -37846,19 +37900,18 @@ mod stage12_lane2_wiring_tests {
     }
 
     fn put_container(dim: DimId, pos: (i32, i32, i32), slot: i16, stack: Stack) {
-        chests()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .entry(ContainerKey::at(dim, pos))
-            .or_default()
+            .container_items_or_insert((dim, pos.0, pos.1, pos.2))
             .insert(slot, stack);
     }
 
     fn container_at(dim: DimId, pos: (i32, i32, i32)) -> Vec<(i16, i64, u8)> {
-        let mut v: Vec<(i16, i64, u8)> = chests()
+        let mut v: Vec<(i16, i64, u8)> = unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&ContainerKey::at(dim, pos))
+            .container_items((dim, pos.0, pos.1, pos.2))
             .map(|m| m.iter().map(|(s, (i, c, _))| (*s, *i, *c)).collect())
             .unwrap_or_default();
         v.sort();
@@ -38502,19 +38555,18 @@ mod stage12_lane2_cap_preferred_tests {
     use super::*;
 
     fn hopper_put(dim: DimId, pos: BlockPos, slot: i16, stack: Stack) {
-        chests()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .entry(ContainerKey::at(dim, pos))
-            .or_default()
+            .container_items_or_insert((dim, pos.0, pos.1, pos.2))
             .insert(slot, stack);
     }
 
     fn hopper_stacks(dim: DimId, pos: BlockPos) -> Vec<(i16, Stack)> {
-        let mut stacks: Vec<_> = chests()
+        let mut stacks: Vec<_> = unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&ContainerKey::at(dim, pos))
+            .container_items((dim, pos.0, pos.1, pos.2))
             .into_iter()
             .flat_map(|slots| slots.iter())
             .filter(|(_, stack)| stack.1 > 0)
@@ -38525,10 +38577,10 @@ mod stage12_lane2_cap_preferred_tests {
     }
 
     fn hopper_clear(dim: DimId, pos: BlockPos) {
-        chests()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&ContainerKey::at(dim, pos));
+            .remove_container_items((dim, pos.0, pos.1, pos.2));
     }
 
     /// With both a `chests()` store entry and a bus endpoint at the
@@ -40803,8 +40855,7 @@ mod hopper_dimension_invariance_tests {
         sleep: HopperSleepMap,
         marks: HashMap<(DimId, BlockPos), HopperMark>,
         backoff: HashMap<DimBlockPos, (u64, u32)>,
-        chests: HashMap<ContainerKey, HashMap<i16, Stack>>,
-        furnaces: Vec<(DimBlockPos, UnifiedFurnaceBe)>,
+        unified: BlockEntityStore,
         furnace_due: tick_queue::DueMachineQueue<DimBlockPos>,
         drops: Vec<Drop>,
         drop_dims: HashMap<i32, DimId>,
@@ -40832,20 +40883,9 @@ mod hopper_dimension_invariance_tests {
         let sleep = std::mem::take(&mut *hopper_sleep().lock().unwrap_or_else(|e| e.into_inner()));
         let marks = std::mem::take(&mut *hopper_marks().lock().unwrap_or_else(|e| e.into_inner()));
         let backoff = std::mem::take(&mut *backoff().lock().unwrap_or_else(|e| e.into_inner()));
-        let chests = std::mem::take(&mut *chests().lock().unwrap_or_else(|e| e.into_inner()));
-        let furnaces = {
-            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
-            let keys: Vec<DimBlockPos> = store
-                .iter()
-                .filter_map(|(&k, e)| matches!(e, BlockEntity::Furnace(_)).then_some(k))
-                .collect();
-            keys.into_iter()
-                .filter_map(|k| match store.remove(k) {
-                    Some(BlockEntity::Furnace(f)) => Some((k, f)),
-                    _ => None,
-                })
-                .collect()
-        };
+        let unified = std::mem::take(
+            &mut *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()),
+        );
         let furnace_due = std::mem::replace(
             &mut *furnace_due_queue()
                 .lock()
@@ -40878,8 +40918,7 @@ mod hopper_dimension_invariance_tests {
             sleep,
             marks,
             backoff,
-            chests,
-            furnaces,
+            unified,
             furnace_due,
             drops,
             drop_dims,
@@ -40900,14 +40939,7 @@ mod hopper_dimension_invariance_tests {
         *hopper_sleep().lock().unwrap_or_else(|e| e.into_inner()) = saved.sleep;
         *hopper_marks().lock().unwrap_or_else(|e| e.into_inner()) = saved.marks;
         *backoff().lock().unwrap_or_else(|e| e.into_inner()) = saved.backoff;
-        *chests().lock().unwrap_or_else(|e| e.into_inner()) = saved.chests;
-        {
-            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
-            store.retain(|_, e| !matches!(e, BlockEntity::Furnace(_)));
-            for (k, f) in saved.furnaces {
-                store.insert(k, BlockEntity::Furnace(f));
-            }
-        }
+        *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()) = saved.unified;
         *furnace_due_queue().lock().unwrap_or_else(|e| e.into_inner()) = saved.furnace_due;
         *drops().lock().unwrap_or_else(|e| e.into_inner()) = saved.drops;
         *drop_dims().lock().unwrap_or_else(|e| e.into_inner()) = saved.drop_dims;
@@ -40949,19 +40981,18 @@ mod hopper_dimension_invariance_tests {
     }
 
     fn put(dim: DimId, pos: BlockPos, slot: i16, stack: Stack) {
-        chests()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .entry(ContainerKey::at(dim, pos))
-            .or_default()
+            .container_items_or_insert((dim, pos.0, pos.1, pos.2))
             .insert(slot, stack);
     }
 
     fn contents(dim: DimId, pos: BlockPos) -> Vec<(i64, u8)> {
-        let mut v: Vec<(i64, u8)> = chests()
+        let mut v: Vec<(i64, u8)> = unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&ContainerKey::at(dim, pos))
+            .container_items((dim, pos.0, pos.1, pos.2))
             .map(|m| m.values().map(|(item, cnt, _)| (*item, *cnt)).collect())
             .unwrap_or_default();
         v.sort();
@@ -41717,19 +41748,19 @@ mod w12_enchant_beacon_parity_tests {
         let chest_state = reg.state_of("minecraft:chest", None);
         set_block_dim(dim, cx, cy, cz, crafter_east);
         set_block_dim(dim, cx + 1, cy, cz, chest_state);
-        let chest_key = ContainerKey::Block((dim, cx + 1, cy, cz));
-        chests()
+        let chest_pos = (dim, cx + 1, cy, cz);
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&chest_key);
+            .remove_container_items(chest_pos);
 
         let planks_item = BlockEntityItem::new("oak_planks", 4).expect("oak_planks");
         crafter_dispense_item(reg, (dim, cx, cy, cz), crafter_east, planks_item);
 
-        let slot0 = chests()
+        let slot0 = unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&chest_key)
+            .container_items(chest_pos)
             .and_then(|slots| slots.get(&0))
             .cloned();
         assert_eq!(
@@ -41738,10 +41769,10 @@ mod w12_enchant_beacon_parity_tests {
             "crafter[orientation=east_up] must insert 4x oak_planks into east chest slot 0"
         );
 
-        chests()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&chest_key);
+            .remove_container_items(chest_pos);
         set_block_dim(dim, cx, cy, cz, 0);
         set_block_dim(dim, cx + 1, cy, cz, 0);
     }

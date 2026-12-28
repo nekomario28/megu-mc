@@ -304,7 +304,8 @@ pub(crate) struct WorldStateSnapshot {
     generated_fluids: Option<crate::GeneratedFluidOwner>,
     dim_generated_fluids:
         Option<std::collections::HashMap<crate::worldgen::DimId, crate::GeneratedFluidOwner>>,
-    pending_block_loot: std::collections::HashMap<crate::DimBlockPos, crate::PendingBlockLoot>,
+    unified_block_entities: crate::BlockEntityStore,
+    entity_containers: std::collections::HashMap<crate::EntityContainerKey, std::collections::HashMap<i16, crate::Stack>>,
     generated_content: crate::generated_content::Content,
     generated_leaves: Vec<crate::worldgen::GeneratedTick>,
     generation_effects: crate::worldgen::GenerationEffectsIsolationSnapshot,
@@ -362,8 +363,13 @@ impl WorldStateSnapshot {
         let dim_generated_fluids = crate::DIM_GENERATED_FLUID_OWNERS.get().map(|owners| {
             std::mem::take(&mut *owners.lock().unwrap_or_else(|e| e.into_inner()))
         });
-        let pending_block_loot = std::mem::take(
-            &mut *crate::pending_block_loot()
+        let unified_block_entities = std::mem::take(
+            &mut *crate::unified_block_entities()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        let entity_containers = std::mem::take(
+            &mut *crate::entity_containers()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()),
         );
@@ -390,7 +396,8 @@ impl WorldStateSnapshot {
             block_tick_order,
             generated_fluids,
             dim_generated_fluids,
-            pending_block_loot,
+            unified_block_entities,
+            entity_containers,
             generated_content,
             generated_leaves,
             generation_effects,
@@ -465,9 +472,12 @@ impl std::ops::Drop for WorldStateSnapshot {
             *owners.lock().unwrap_or_else(|e| e.into_inner()) =
                 self.dim_generated_fluids.take().unwrap_or_default();
         }
-        *crate::pending_block_loot()
+        *crate::unified_block_entities()
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.pending_block_loot);
+            .unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.unified_block_entities);
+        *crate::entity_containers()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.entity_containers);
         *crate::generated_content()
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.generated_content);

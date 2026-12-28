@@ -533,7 +533,7 @@ fn chest_window_halves_dim(open: (ContainerKey, Option<ContainerKey>)) -> Vec<Di
     let mut out: Vec<DimBlockPos> = Vec::new();
     for key in [Some(open.0), open.1].into_iter().flatten() {
         if let ContainerKey::Block((dim, x, y, z)) = key {
-            if !is_ender_key((x, y, z)) && !out.contains(&(dim, x, y, z)) {
+            if !out.contains(&(dim, x, y, z)) {
                 out.push((dim, x, y, z));
             }
         }
@@ -547,7 +547,7 @@ fn client_window_halves_dim(
     anchor: Option<BlockPos>,
     client_dim: DimId,
 ) -> Vec<DimBlockPos> {
-    if matches!(open, (ContainerKey::Block(ek), None) if is_ender_key((ek.1, ek.2, ek.3))) {
+    if matches!(open, (ContainerKey::EnderChest(_), None)) {
         return anchor
             .into_iter()
             .map(|p| (client_dim, p.0, p.1, p.2))
@@ -598,7 +598,7 @@ fn half_openers_dim(dim: DimId, audience: &[Arc<Client>], pos: BlockPos) -> u32 
             if a == key || b == Some(key) {
                 return true;
             }
-            if matches!(a, ContainerKey::Block(ek) if is_ender_key((ek.1, ek.2, ek.3))) && b.is_none() {
+            if matches!(a, ContainerKey::EnderChest(_)) && b.is_none() {
                 // An ender window only opens the block in the client's own
                 // dimension: same coordinates elsewhere are a different chest.
                 if *c.dim.lock().unwrap_or_else(|e| e.into_inner()) != dim {

@@ -1773,10 +1773,10 @@ fn anvil_live_nonmob_entities() -> Vec<(DimId, [u8; 16], AnvilNbt)> {
                 ])
             });
             if !cart.has_loot_table() {
-                let slots = chests()
+                let slots = entity_containers()
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
-                    .get(&ContainerKey::Cart(uuid))
+                    .get(&EntityContainerKey::Cart(uuid))
                     .cloned()
                     .unwrap_or_default();
                 fields.insert(crate::nbt::NbtString::text("Items"), stacks_to_items_nbt(&slots));
@@ -1871,10 +1871,10 @@ fn anvil_restore_live_entity(dim: DimId, tag: &AnvilNbt) -> bool {
                 .remove(&crate::nbt::NbtString::text("Items"))
                 .and_then(|items| items_nbt_to_stacks(&items).ok())
                 .unwrap_or_default();
-            chests()
+            entity_containers()
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
-                .insert(ContainerKey::Cart(uuid), slots);
+                .insert(EntityContainerKey::Cart(uuid), slots);
         }
         fields.insert(
             crate::nbt::NbtString::text("MeguDimension"),

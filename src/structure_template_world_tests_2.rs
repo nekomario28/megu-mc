@@ -118,20 +118,22 @@ fn loot_table_chest_and_decorative_block_entities_place_and_materialize() {
     }
     crate::materialize_generation_payloads(g.take_staged_payloads());
     assert!(
-        !crate::chests().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&crate::ContainerKey::ow((4, 70, 4))),
+        crate::unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).container_items(crate::ow_block((4, 70, 4))).is_none(),
         "placed loot chest remains unexpanded until first open/unpack"
     );
     assert!(crate::unpack_block_loot_if_needed(crate::ow_block((4, 70, 4))));
     let expected_loot = crate::roll_cart_loot(424242);
     assert_eq!(
-        crate::chests().lock().unwrap_or_else(|e| e.into_inner()).get(&crate::ContainerKey::ow((4, 70, 4))).cloned(),
+        crate::unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).container_items(crate::ow_block((4, 70, 4))).cloned(),
         Some(expected_loot)
     );
     assert!(crate::unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).furnace(crate::ow_block((5, 70, 4))).is_some());
-    crate::chests().lock().unwrap_or_else(|e| e.into_inner()).remove(&crate::ContainerKey::ow((4, 70, 4)));
-    crate::pending_block_loot().lock().unwrap_or_else(|e| e.into_inner()).remove(&crate::ow_block((4, 70, 4)));
-    crate::pending_block_loot().lock().unwrap_or_else(|e| e.into_inner()).remove(&crate::ow_block((7, 70, 4)));
-    crate::unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).remove_furnace(crate::ow_block((5, 70, 4)));
+    {
+        let mut store = crate::unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        store.remove(crate::ow_block((4, 70, 4)));
+        store.remove(crate::ow_block((7, 70, 4)));
+        store.remove_furnace(crate::ow_block((5, 70, 4)));
+    }
 }
 
 #[test]

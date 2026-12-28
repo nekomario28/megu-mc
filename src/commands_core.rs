@@ -2709,10 +2709,10 @@ fn summon_apply_mob_nbt(mob: &Arc<Mob>, tag: &ExecTag) {
             "Items" if container_vehicle_menu_of(mob.etype).is_some() => {
                 if let Ok(slots) = items_nbt_to_stacks(value) {
                     if !slots.is_empty() {
-                        chests()
+                        entity_containers()
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .insert(ContainerKey::Cart(mob.uuid), slots);
+                            .insert(EntityContainerKey::Cart(mob.uuid), slots);
                     }
                 }
             }
@@ -8125,10 +8125,10 @@ fn setblock_attach_nbt(dim: DimId, x: i32, y: i32, z: i32, tag: ExecTag) {
     if let Some(items) = fields.remove(&NbtString::text("Items")) {
         if let Ok(slots) = items_nbt_to_stacks(&items) {
             if !slots.is_empty() {
-                chests()
+                unified_block_entities()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .insert(ContainerKey::Block(key), slots);
+                    .insert_container_items(key, slots);
                 update_neighbour_for_output_signal(dim, (x, y, z));
             }
         }
@@ -12337,9 +12337,9 @@ fn run_loot_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> St
                 Ok(items) => items,
                 Err(e) => return e,
             };
-            let key = ContainerKey::Block((dim, bx, by, bz));
-            let mut chests = chests().lock().unwrap_or_else(|e| e.into_inner());
-            let slots = chests.entry(key).or_default();
+            let key = (dim, bx, by, bz);
+            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let slots = store.container_items_or_insert(key);
             let mut n = 0usize;
             for st in &items {
                 // vanilla `insert` merges partials first, then the first free
@@ -12395,8 +12395,8 @@ fn run_loot_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> St
                     };
                     let limit = count.unwrap_or(1).min(items.len());
                     let mut n = 0usize;
-                    let mut chests = chests().lock().unwrap_or_else(|e| e.into_inner());
-                    let slots = chests.entry(ContainerKey::Block((dim, bx, by, bz))).or_default();
+                    let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+                    let slots = store.container_items_or_insert((dim, bx, by, bz));
                     for (i, st) in items.iter().take(limit).enumerate() {
                         let s = slot + i as i16;
                         if s < 0 || s >= capacity {
@@ -15404,10 +15404,10 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                                     return format!("Target block has no slot container.{s_slot}");
                                 }
                                 unpack_block_loot_if_needed((dim, bx, by, bz));
-                                chests()
+                                unified_block_entities()
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
-                                    .get(&ContainerKey::at(dim, (bx, by, bz)))
+                                    .container_items((dim, bx, by, bz))
                                     .and_then(|m| m.get(&s_slot).cloned())
                             }
                         } else if args.get(5) == Some(&"entity") && args.len() >= 8 {
@@ -15612,10 +15612,12 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                                                 | "minecraft:zombie_horse"
                                         )
                                     {
-                                        let mut map =
-                                            chests().lock().unwrap_or_else(|e| e.into_inner());
-                                        let entry =
-                                            map.entry(ContainerKey::Cart(mob.uuid)).or_default();
+                                        let mut map = entity_containers()
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        let entry = map
+                                            .entry(EntityContainerKey::Cart(mob.uuid))
+                                            .or_default();
                                         if item == 0 || cnt == 0 {
                                             entry.remove(&400);
                                         } else {
@@ -15630,10 +15632,12 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                                             "minecraft:item_frame" | "minecraft:glow_item_frame"
                                         )
                                     {
-                                        let mut map =
-                                            chests().lock().unwrap_or_else(|e| e.into_inner());
-                                        let entry =
-                                            map.entry(ContainerKey::Cart(mob.uuid)).or_default();
+                                        let mut map = entity_containers()
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        let entry = map
+                                            .entry(EntityContainerKey::Cart(mob.uuid))
+                                            .or_default();
                                         if item == 0 || cnt == 0 {
                                             entry.remove(&499);
                                         } else {
@@ -15647,10 +15651,11 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                                         .and_then(|s| s.parse::<i16>().ok())
                                     {
                                         if spec_name == "minecraft:villager" && (0..8).contains(&v_slot) {
-                                            let mut map =
-                                                chests().lock().unwrap_or_else(|e| e.into_inner());
+                                            let mut map = entity_containers()
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner());
                                             let entry = map
-                                                .entry(ContainerKey::Cart(mob.uuid))
+                                                .entry(EntityContainerKey::Cart(mob.uuid))
                                                 .or_default();
                                             if item == 0 || cnt == 0 {
                                                 entry.remove(&(300 + v_slot));
@@ -15673,10 +15678,11 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                                                 | "minecraft:trader_llama"
                                         ) && (0..15).contains(&h_slot)
                                         {
-                                            let mut map =
-                                                chests().lock().unwrap_or_else(|e| e.into_inner());
+                                            let mut map = entity_containers()
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner());
                                             let entry = map
-                                                .entry(ContainerKey::Cart(mob.uuid))
+                                                .entry(EntityContainerKey::Cart(mob.uuid))
                                                 .or_default();
                                             if item == 0 || cnt == 0 {
                                                 entry.remove(&(500 + h_slot));
@@ -15697,10 +15703,11 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                                             _ => 0,
                                         };
                                         if c_slot >= 0 && c_slot < max_c {
-                                            let mut map =
-                                                chests().lock().unwrap_or_else(|e| e.into_inner());
+                                            let mut map = entity_containers()
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner());
                                             let entry = map
-                                                .entry(ContainerKey::Cart(mob.uuid))
+                                                .entry(EntityContainerKey::Cart(mob.uuid))
                                                 .or_default();
                                             if item == 0 || cnt == 0 {
                                                 entry.remove(&c_slot);
@@ -15741,8 +15748,8 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                                     .and_then(|s| s.parse::<i16>().ok())
                                     .filter(|s| (0..27).contains(s))
                                 {
-                                    let mut map = chests().lock().unwrap_or_else(|e| e.into_inner());
-                                    let entry = map.entry(ender_container_key(&c.uuid)).or_default();
+                                    let mut map = entity_containers().lock().unwrap_or_else(|e| e.into_inner());
+                                    let entry = map.entry(EntityContainerKey::EnderChest(c.uuid)).or_default();
                                     if item == 0 || cnt == 0 {
                                         entry.remove(&ec_slot);
                                     } else {
@@ -15845,7 +15852,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                                     }
                                 })
                             } else {
-                                chests().lock().unwrap_or_else(|e| e.into_inner()).get(&ContainerKey::at(dim, (sx, sy, sz))).and_then(|m| m.get(&s_slot)).cloned()
+                                unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).container_items((dim, sx, sy, sz)).and_then(|m| m.get(&s_slot)).cloned()
                             }
                         } else if args.get(7) == Some(&"entity") && args.len() >= 10 {
                             let s_tgts = resolve_selector_in(ctx, args[8]);
@@ -15934,8 +15941,8 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                                 }
                             }
                         } else {
-                            let mut ch = chests().lock().unwrap_or_else(|e| e.into_inner());
-                            let map = ch.entry(ContainerKey::at(dim, (bx, by, bz))).or_default();
+                            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+                            let map = store.container_items_or_insert((dim, bx, by, bz));
                             if stack.0 == 0 || stack.1 == 0 {
                                 map.remove(&dst_slot);
                             } else {
@@ -16073,8 +16080,8 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                             }
                             unpack_block_loot_if_needed((dim, bx, by, bz));
                             {
-                                let mut ch = chests().lock().unwrap_or_else(|e| e.into_inner());
-                                let m = ch.entry(ContainerKey::at(dim, key)).or_default();
+                                let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+                                let m = store.container_items_or_insert((dim, key.0, key.1, key.2));
                                 if item == 0 { m.remove(&slot); } else { m.insert(slot, (item, cnt, comps)); }
                             }
                             wake_comparator_output_signal(dim, (bx, by, bz));
@@ -16141,16 +16148,16 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                         let cslot: i16 = args[5].trim_start_matches("container.").parse().unwrap_or(-1);
                         let context = item_modifier_loot_context(ctx, me);
                         unpack_block_loot_if_needed((dim, bx, by, bz));
-                        let key = ContainerKey::at(dim, (bx, by, bz));
-                        let mut ch = chests().lock().unwrap_or_else(|e| e.into_inner());
-                        let current = ch.get(&key).and_then(|slots| slots.get(&cslot)).cloned();
+                        let key = (dim, bx, by, bz);
+                        let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+                        let current = store.container_items(key).and_then(|slots| slots.get(&cslot)).cloned();
                         let Some(current) = current else { return "No item in slot".to_string() };
                         let next = match apply_item_modifier_to_stack(&current, mod_id, &context) {
                             Ok(Some(stack)) => stack,
                             Ok(None) => (0, 0, Vec::new()),
                             Err(message) => return message,
                         };
-                        if let Some(slots) = ch.get_mut(&key) {
+                        if let Some(slots) = store.container_items_mut(key) {
                             if next.0 == 0 { slots.remove(&cslot); } else { slots.insert(cslot, next); }
                         }
                         "Modified item".to_string()
@@ -16610,7 +16617,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
             let bobber_n = bobbers().lock().unwrap_or_else(|e| e.into_inner()).len();
             let pearl_n = pearls().lock().unwrap_or_else(|e| e.into_inner()).len();
             let primed_n = primed().lock().unwrap_or_else(|e| e.into_inner()).len();
-            let chest_n = chests().lock().unwrap_or_else(|e| e.into_inner()).len();
+            let chest_n = container_total_count();
             let furnace_n = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).furnace_count();
             let sign_n = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).sign_count();
             let recipe_n = json_recipes().lock().unwrap_or_else(|e| e.into_inner()).len();
@@ -18114,10 +18121,10 @@ mod p5f_parity_tests {
             r#"/setblock 32 80 30 minecraft:chest{Items:[{id:"minecraft:stone",Count:3b,Slot:2b}]}"#,
         );
         assert!(reply.starts_with("Set block"), "{reply}");
-        let slots = chests()
+        let slots = unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&ContainerKey::Block((DimId::Overworld, 32, 80, 30)))
+            .container_items((DimId::Overworld, 32, 80, 30))
             .cloned()
             .unwrap_or_default();
         let stone_item = name_to_item("stone").unwrap();
@@ -18128,10 +18135,10 @@ mod p5f_parity_tests {
             r#"/setblock 33 80 30 minecraft:chest {Items:[{id:"minecraft:diamond",Count:1b,Slot:0b}]} keep"#,
         );
         assert!(reply.starts_with("Set block"), "{reply}");
-        let slots = chests()
+        let slots = unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&ContainerKey::Block((DimId::Overworld, 33, 80, 30)))
+            .container_items((DimId::Overworld, 33, 80, 30))
             .cloned()
             .unwrap_or_default();
         assert_eq!(
@@ -18728,10 +18735,10 @@ mod p5f_parity_tests {
             p5f_run(&ctx, "/loot insert 40 80 40 loot p5f:chest"),
             "Inserted 1 item stack(s)"
         );
-        let slots = chests()
+        let slots = unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&ContainerKey::Block((DimId::Overworld, 40, 80, 40)))
+            .container_items((DimId::Overworld, 40, 80, 40))
             .cloned()
             .unwrap_or_default();
         assert_eq!(slots.get(&0).map(|s| (s.0, s.1)), Some((diamond, 1)));
@@ -18741,10 +18748,10 @@ mod p5f_parity_tests {
             p5f_run(&ctx, "/loot replace block 40 80 40 container.5 loot p5f:chest"),
             "Replaced 1 slot(s)"
         );
-        let slots = chests()
+        let slots = unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&ContainerKey::Block((DimId::Overworld, 40, 80, 40)))
+            .container_items((DimId::Overworld, 40, 80, 40))
             .cloned()
             .unwrap_or_default();
         assert_eq!(slots.get(&5).map(|s| (s.0, s.1)), Some((diamond, 1)));
@@ -21524,31 +21531,31 @@ mod item_replace_dimension_tests {
         let chest_state = breg().expect("block registry").state_of("minecraft:chest", None);
         let old_nether_block = block_at_dim(DimId::Nether, pos.0, pos.1, pos.2);
         set_block_dim(DimId::Nether, pos.0, pos.1, pos.2, chest_state);
-        chests()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(ContainerKey::at(DimId::Nether, pos), HashMap::new());
+            .insert_container_items((DimId::Nether, pos.0, pos.1, pos.2), HashMap::new());
         assert_eq!(
             console("/execute in minecraft:the_nether run item replace block 1270 70 1270 container.3 with stone 7"),
             "executed 1 command(s)"
         );
-        let nether = chests()
+        let nether = unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&ContainerKey::at(DimId::Nether, pos))
+            .container_items((DimId::Nether, pos.0, pos.1, pos.2))
             .and_then(|slots| slots.get(&3).cloned());
         assert_eq!(nether, Some((stone, 7, Vec::new())));
         // The Overworld entry at the same coordinates is a different container
         // and must not have been created by the Nether write.
-        assert!(chests()
+        assert!(unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&ContainerKey::ow(pos))
+            .container_items(ow_block(pos))
             .is_none());
-        chests()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&ContainerKey::at(DimId::Nether, pos));
+            .remove((DimId::Nether, pos.0, pos.1, pos.2));
         set_block_dim(DimId::Nether, pos.0, pos.1, pos.2, old_nether_block);
     }
 }
@@ -22714,10 +22721,10 @@ mod gcmd2c_tests {
 
         let pos = (1271, 70, 1271);
         let stone = name_to_item("stone").expect("stone is a registry item");
-        chests()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(ContainerKey::ow(pos), HashMap::from([(0, (stone, 3, Vec::new()))]));
+            .insert_container_items(ow_block(pos), HashMap::from([(0, (stone, 3, Vec::new()))]));
         let ctx = CmdCtx {
             me: None,
             x: 0.5,
@@ -22733,10 +22740,10 @@ mod gcmd2c_tests {
             "Modified item"
         );
 
-        let stack = chests()
+        let stack = unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&ContainerKey::ow(pos))
+            .container_items(ow_block(pos))
             .and_then(|slots| slots.get(&0).cloned())
             .expect("the modified stack stays in its slot");
         assert_eq!(stack.0, stone, "the modifier only wrote components");
@@ -22769,10 +22776,10 @@ mod gcmd2c_tests {
             ),
             "Unknown item modifier: gcmd2c:missing"
         );
-        chests()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&ContainerKey::ow(pos));
+            .remove(ow_block(pos));
     }
 
     /// The live DPC1 path folds each pack through `read_pack_entries`, so its

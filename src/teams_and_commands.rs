@@ -3485,10 +3485,10 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
                 );
                 put("SpawnForced", ExecTag::Byte(1));
             }
-            let ender_items = chests()
+            let ender_items = entity_containers()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .get(&ender_container_key(&player.uuid))
+                .get(&EntityContainerKey::EnderChest(player.uuid))
                 .map(stacks_to_items_nbt)
                 .unwrap_or_else(|| ExecTag::List(10, Vec::new()));
             put("EnderItems", ender_items);
@@ -4919,10 +4919,10 @@ fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) 
                     "minecraft:chest_minecart" | "minecraft:hopper_minecart"
                 ) {
                     if let Ok(slots) = items_nbt_to_stacks(value) {
-                        chests()
+                        entity_containers()
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .insert(ContainerKey::Cart(mob.uuid), slots);
+                            .insert(EntityContainerKey::Cart(mob.uuid), slots);
                     }
                 }
             }
@@ -5676,15 +5676,18 @@ fn data_sync_block_items(dim: DimId, (x, y, z): BlockPos, root: &ExecTag) {
                         wake_furnace_at(dim, x, y, z);
                     }
                 } else {
-                    chests()
+                    unified_block_entities()
                         .lock()
                         .unwrap_or_else(|error| error.into_inner())
-                        .insert(ContainerKey::Block(key), slots);
+                        .insert_container_items(key, slots);
                 }
             }
         }
         None => {
-            chests().lock().unwrap_or_else(|e| e.into_inner()).remove(&ContainerKey::Block(key));
+            unified_block_entities()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove_container_items(key);
             // A removed `Items` empties a live furnace only when it held
             // anything; `furnace_slots` reports the non-empty slots.
             if furnace && !furnace_slots((x, y, z)).is_empty() {
@@ -9865,41 +9868,6 @@ pub(crate) struct CommandBlockSave {
     pub update_last_execution: bool,
 }
 
-/// Every live command block as `(key, save fields)`, sorted for a stable wire.
-pub(crate) fn command_block_save_records() -> Vec<((DimId, i32, i32, i32), CommandBlockSave)> {
-    let mut records: Vec<_> = unified_block_entities()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .filter_map(|(&key, entity)| {
-            let BlockEntity::CommandBlock(rec) = entity else {
-                return None;
-            };
-            Some((
-                key,
-                CommandBlockSave {
-                    command: rec.command.clone(),
-                    track_output: rec.track_output,
-                    last_output: rec.last_output.clone(),
-                    automatic: rec.automatic,
-                    success_count: rec.success_count,
-                    condition_met: rec.condition_met,
-                    update_last_execution: rec.update_last_execution,
-                },
-            ))
-        })
-        .collect();
-    records.sort_by_key(|(key, _)| {
-        (
-            key.0.dimension_id().to_string(),
-            key.1,
-            key.2,
-            key.3,
-        )
-    });
-    records
-}
-
 /// Install one saved record over the block state at `pos`; `false` when the
 /// position no longer holds a command block (the record is then stale and the
 /// caller drops it, matching `retire_block_entity_dim` cleanup).
@@ -12354,12 +12322,12 @@ mod p6d_parity_tests {
     fn p6d_parity_data_block_roundtrip() {
         let _world = world_guard();
         let ctx = p6d_ctx(None);
-        let key = ContainerKey::Block((DimId::Overworld, 40, 90, 40));
+        let key = (DimId::Overworld, 40, 90, 40);
         let stone = name_to_item("stone").unwrap();
-        chests()
+        unified_block_entities()
             .lock()
             .unwrap()
-            .insert(key, HashMap::from([(0i16, (stone, 3u8, Vec::new()))]));
+            .insert_container_items(key, HashMap::from([(0i16, (stone, 3u8, Vec::new()))]));
         let got = p6d_run(&ctx, "/data get block 40 90 40 Items");
         assert!(got.starts_with("40, 90, 40 has the following block data"), "{got}");
         assert!(got.contains("\"minecraft:stone\""), "{got}");
@@ -12374,8 +12342,8 @@ mod p6d_parity_tests {
             "Modified data"
         );
         {
-            let live = chests().lock().unwrap_or_else(|e| e.into_inner());
-            let slots = live.get(&key).unwrap();
+            let live = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let slots = live.container_items(key).unwrap();
             assert_eq!(slots.get(&2).map(|s| s.1), Some(1));
             assert_eq!(slots.len(), 1);
         }
@@ -12389,7 +12357,7 @@ mod p6d_parity_tests {
             "40, 90, 40 has the following block data: 7"
         );
         assert_eq!(
-            chests().lock().unwrap_or_else(|e| e.into_inner()).get(&key).and_then(|s| s.get(&2)).map(|s| s.1),
+            unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).container_items(key).and_then(|s| s.get(&2)).map(|s| s.1),
             Some(7)
         );
         // remove Items empties the live container.
@@ -12397,14 +12365,13 @@ mod p6d_parity_tests {
             p6d_run(&ctx, "/data remove block 40 90 40 Items"),
             "Removed data"
         );
-        assert!(chests().lock().unwrap_or_else(|e| e.into_inner()).get(&key).is_none()
-            || chests().lock().unwrap_or_else(|e| e.into_inner()).get(&key).is_some_and(|s| s.is_empty()));
+        assert!(unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).container_items(key).is_none_or(|s| s.is_empty()));
         // A block position with no block entity fails closed.
         assert_eq!(
             p6d_run(&ctx, "/data get block 60 90 60"),
             "The target block is not a block entity"
         );
-        chests().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).remove_container_items(key);
         data_block_overrides()
             .lock()
             .unwrap()

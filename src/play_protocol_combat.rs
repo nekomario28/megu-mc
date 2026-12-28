@@ -2476,10 +2476,10 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                 )
             })
         {
-            let spilled: Vec<Stack> = chests()
+            let spilled: Vec<Stack> = entity_containers()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .remove(&ContainerKey::Cart(mob.uuid))
+                .remove(&EntityContainerKey::Cart(mob.uuid))
                 .map(|slots| {
                     slots
                         .into_values()
@@ -3259,7 +3259,7 @@ mod melee_dimension_tests {
         assert!(chest_still_valid(&me, (key, None), None));
 
         close_live_menu(&me, false, true);
-        lk(chests()).remove(&key);
+        lk(entity_containers()).remove(&EntityContainerKey::Cart(cart_uuid));
         lk(mobs()).retain(|m| m.eid != cart_eid);
     }
 }

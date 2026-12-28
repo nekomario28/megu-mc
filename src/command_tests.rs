@@ -1875,11 +1875,11 @@ fn multidim_destroy_and_container_drops_preserve_dimension_identity() {
 
     // 2. Breaking a chest in the Nether must spill its contents in `DimId::Nether`.
     set_block_dim(DimId::Nether, 312, 70, 310, chest);
-    chests()
+    unified_block_entities()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(
-            ContainerKey::at(DimId::Nether, (312, 70, 310)),
+        .insert_container_items(
+            (DimId::Nether, 312, 70, 310),
             HashMap::from([(0i16, (diamond, 3u8, Vec::new()))]),
         );
     set_block_dim(DimId::Nether, 312, 70, 310, COMMAND_AIR_STATE);

@@ -198,7 +198,7 @@ let _guard = crate::world_guard();
     crate::materialize_generation_payloads(staged);
     let redstone = megu_proto::item_id_by_name("minecraft:redstone").map(i64::from).unwrap();
     assert_eq!(
-        crate::chests().lock().unwrap_or_else(|e| e.into_inner()).get(&crate::ContainerKey::ow((2, 70, 2))).cloned(),
+        crate::unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).container_items(crate::ow_block((2, 70, 2))).cloned(),
         Some([(0i16, (redstone, 3u8, Vec::new()))].into_iter().collect()),
         "the live store holds what the template staged"
     );
@@ -210,15 +210,15 @@ let _guard = crate::world_guard();
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     crate::save_world_in(&dir).unwrap();
-    crate::chests().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    crate::unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).clear();
     crate::load_world_in(&dir).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(
-        crate::chests().lock().unwrap_or_else(|e| e.into_inner()).get(&crate::ContainerKey::ow((2, 70, 2))).cloned(),
+        crate::unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).container_items(crate::ow_block((2, 70, 2))).cloned(),
         Some([(0i16, (redstone, 3u8, Vec::new()))].into_iter().collect()),
         "a saved container comes back with its contents"
     );
-    crate::chests().lock().unwrap_or_else(|e| e.into_inner()).remove(&crate::ContainerKey::ow((2, 70, 2)));
+    crate::unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).remove(crate::ow_block((2, 70, 2)));
 }
 
 /// The window a player opens reads the same store the handoff writes, so the packet
@@ -230,10 +230,13 @@ fn a_placed_chest_shows_its_staged_contents_in_the_open_window() {
     let reg = crate::block_registry::breg().unwrap();
     let redstone = megu_proto::item_id_by_name("minecraft:redstone").map(i64::from).unwrap();
     let pos = crate::ContainerKey::ow((2, 70, 2));
-    crate::chests().lock().unwrap_or_else(|e| e.into_inner()).insert(
-        pos,
-        [(0i16, (redstone, 3u8, Vec::new()))].into_iter().collect(),
-    );
+    crate::unified_block_entities()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert_container_items(
+            crate::ow_block((2, 70, 2)),
+            [(0i16, (redstone, 3u8, Vec::new()))].into_iter().collect(),
+        );
     let (client, mut receiver) = client_pair();
     let inv = client.inv.lock().unwrap_or_else(|e| e.into_inner()).clone();
     crate::open_chest_window(
@@ -273,7 +276,10 @@ fn a_placed_chest_shows_its_staged_contents_in_the_open_window() {
     assert_eq!(varint(), 0, "the staged stack carries no components");
 
     // The same window over an empty store: the packet follows the store, not a copy.
-    crate::chests().lock().unwrap_or_else(|e| e.into_inner()).remove(&pos);
+    crate::unified_block_entities()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove_container_items(crate::ow_block((2, 70, 2)));
     crate::open_chest_window(
         &mut client.sock.lock().unwrap_or_else(|e| e.into_inner()),
         pos,
@@ -495,8 +501,8 @@ fn template_furnace_contents_reach_the_furnace_store() {
         assert!(f.dirty, "a placed furnace needs a resync");
     }
     assert!(
-        crate::chests().lock().unwrap_or_else(|e| e.into_inner()).get(&crate::ContainerKey::ow(cell)).is_none(),
-        "a furnace must not be staged into the chest store"
+        crate::unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).container_items(crate::ow_block(cell)).is_none(),
+        "a furnace must not be staged as a container"
     );
     crate::unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).remove_furnace(crate::ow_block(cell));
 }

@@ -123,34 +123,21 @@ mod lane3_fix8_hopper_parity_tests {
     }
 
     struct Saved {
-        chests: HashMap<ContainerKey, HashMap<i16, Stack>>,
-        furnaces: Vec<(DimBlockPos, UnifiedFurnaceBe)>,
+        entity_containers: HashMap<EntityContainerKey, HashMap<i16, Stack>>,
+        unified: BlockEntityStore,
         furnace_due: tick_queue::DueMachineQueue<DimBlockPos>,
         drops: Vec<Drop>,
         drop_dims: HashMap<i32, DimId>,
         pending: HashSet<i32>,
         cells: DropCells,
         redstone: HashMap<DimId, LiveRedstoneState>,
-        loot: HashMap<DimBlockPos, PendingBlockLoot>,
         tick_idx: u64,
     }
 
     fn save() -> Saved {
         // One let binding per store so no two global locks are held at once.
-        let chests = std::mem::take(&mut *chests().lock().unwrap_or_else(|e| e.into_inner()));
-        let furnaces = {
-            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
-            let keys: Vec<DimBlockPos> = store
-                .iter()
-                .filter_map(|(&k, e)| matches!(e, BlockEntity::Furnace(_)).then_some(k))
-                .collect();
-            keys.into_iter()
-                .filter_map(|k| match store.remove(k) {
-                    Some(BlockEntity::Furnace(f)) => Some((k, f)),
-                    _ => None,
-                })
-                .collect()
-        };
+        let entity_containers = std::mem::take(&mut *entity_containers().lock().unwrap_or_else(|e| e.into_inner()));
+        let unified = std::mem::take(&mut *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()));
         let furnace_due = std::mem::replace(
             &mut *furnace_due_queue()
                 .lock()
@@ -173,56 +160,45 @@ mod lane3_fix8_hopper_parity_tests {
         );
         let redstone =
             std::mem::take(&mut *live_redstone().lock().unwrap_or_else(|e| e.into_inner()));
-        let loot =
-            std::mem::take(&mut *pending_block_loot().lock().unwrap_or_else(|e| e.into_inner()));
         let tick_idx = TICK_IDX.swap(3_000_000, Ordering::Relaxed);
         Saved {
-            chests,
-            furnaces,
+            entity_containers,
+            unified,
             furnace_due,
             drops,
             drop_dims,
             pending,
             cells,
             redstone,
-            loot,
             tick_idx,
         }
     }
 
     fn restore(saved: Saved) {
-        *chests().lock().unwrap_or_else(|e| e.into_inner()) = saved.chests;
-        {
-            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
-            store.retain(|_, e| !matches!(e, BlockEntity::Furnace(_)));
-            for (k, f) in saved.furnaces {
-                store.insert(k, BlockEntity::Furnace(f));
-            }
-        }
+        *entity_containers().lock().unwrap_or_else(|e| e.into_inner()) = saved.entity_containers;
+        *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()) = saved.unified;
         *furnace_due_queue().lock().unwrap_or_else(|e| e.into_inner()) = saved.furnace_due;
         *drops().lock().unwrap_or_else(|e| e.into_inner()) = saved.drops;
         *drop_dims().lock().unwrap_or_else(|e| e.into_inner()) = saved.drop_dims;
         *drop_pending().lock().unwrap_or_else(|e| e.into_inner()) = saved.pending;
         *drop_cells().lock().unwrap_or_else(|e| e.into_inner()) = saved.cells;
         *live_redstone().lock().unwrap_or_else(|e| e.into_inner()) = saved.redstone;
-        *pending_block_loot().lock().unwrap_or_else(|e| e.into_inner()) = saved.loot;
         TICK_IDX.store(saved.tick_idx, Ordering::Relaxed);
     }
 
     fn put_container(dim: DimId, pos: BlockPos, slot: i16, stack: Stack) {
-        chests()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .entry(ContainerKey::at(dim, pos))
-            .or_default()
+            .container_items_or_insert((dim, pos.0, pos.1, pos.2))
             .insert(slot, stack);
     }
 
     fn container_row(dim: DimId, pos: BlockPos) -> Vec<(i16, i64, u8)> {
-        let mut rows: Vec<_> = chests()
+        let mut rows: Vec<_> = unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&ContainerKey::at(dim, pos))
+            .container_items((dim, pos.0, pos.1, pos.2))
             .map(|slots| {
                 slots
                     .iter()

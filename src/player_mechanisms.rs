@@ -6429,95 +6429,10 @@ mod p8b2_parity_enchantment_and_stats_tests {
 }
 
 // ============================================================================
-// Lane VANILLA-TRIALS: 1.21.1 brush archaeology, and copper oxidation /
-// waxing / scraping / lightning de-oxidation mechanics. (Trial spawners and
-// vaults live directly in `menus_and_items::TrialSpawner` / `Vault` inside
-// `unified_block_entities()`.)
+// Lane VANILLA-TRIALS: 1.21.1 copper oxidation / waxing / scraping / lightning
+// de-oxidation mechanics. (Trial spawners, vaults, and brushable blocks live
+// canonically in `menus_and_items` inside `unified_block_entities()`.)
 // ============================================================================
-
-/// Suspicious sand/gravel produced by brush archaeology. `brush_progress`
-/// runs 0..=10; reaching 10 converts the block to normal sand/gravel and
-/// ejects the hidden loot. Progress decays one stage per
-/// `BRUSH_DECAY_INTERVAL_TICKS` ticks without a successful brush.
-#[cfg(test)]
-const BRUSH_PROGRESS_MAX: u8 = 10;
-const BRUSH_DECAY_INTERVAL_TICKS: u32 = 20;
-#[cfg(test)]
-const BRUSH_SAND_LOOT: &[&str] = &[
-    "pottery_sherd",
-    "sniffer_egg",
-    "disc_fragment_5",
-    "bone",
-    "emerald",
-];
-#[cfg(test)]
-const BRUSH_GRAVEL_LOOT: &[&str] = &[
-    "flint",
-    "string",
-    "leather",
-    "disc_fragment_5",
-    "emerald",
-];
-
-struct BrushableBlockState {
-    /// Sand or gravel: only the brush oracle's loot table reads it, so the
-    /// flag is carried in test builds alone.
-    #[cfg(test)]
-    gravel: bool,
-    suspicious: bool,
-    brush_progress: u8,
-    idle_ticks: u32,
-}
-
-impl BrushableBlockState {
-    fn new(_gravel: bool) -> Self {
-        Self {
-            #[cfg(test)]
-            gravel: _gravel,
-            suspicious: true,
-            brush_progress: 0,
-            idle_ticks: 0,
-        }
-    }
-
-    /// One successful brush use. Returns the hidden loot item name when the
-    /// tenth stage completes the block, converting it to normal sand/gravel.
-    #[cfg(test)]
-    fn brush(&mut self, loot_roll: f32) -> Option<&'static str> {
-        if !self.suspicious {
-            return None;
-        }
-        self.idle_ticks = 0;
-        self.brush_progress = (self.brush_progress + 1).min(BRUSH_PROGRESS_MAX);
-        if self.brush_progress < BRUSH_PROGRESS_MAX {
-            return None;
-        }
-        self.suspicious = false;
-        self.brush_progress = 0;
-        Some(brush_loot_item(self.gravel, loot_roll))
-    }
-
-    /// Advance one tick of decay: every `BRUSH_DECAY_INTERVAL_TICKS` ticks
-    /// without brushing removes one stage of progress.
-    fn tick_decay(&mut self) {
-        if !self.suspicious || self.brush_progress == 0 {
-            self.idle_ticks = 0;
-            return;
-        }
-        self.idle_ticks += 1;
-        if self.idle_ticks >= BRUSH_DECAY_INTERVAL_TICKS {
-            self.idle_ticks = 0;
-            self.brush_progress -= 1;
-        }
-    }
-}
-
-#[cfg(test)]
-fn brush_loot_item(gravel: bool, roll: f32) -> &'static str {
-    let table = if gravel { BRUSH_GRAVEL_LOOT } else { BRUSH_SAND_LOOT };
-    let roll = roll.clamp(0.0, 1.0 - f32::EPSILON);
-    table[((roll * table.len() as f32) as usize).min(table.len() - 1)]
-}
 
 /// Copper oxidation stages, ordered Unaffected -> Exposed -> Weathered ->
 /// Oxidized as weather exposure progresses.
@@ -6881,17 +6796,6 @@ fn coral_is_hydrated(
         })
 }
 
-/// Suspicious-block brush state per position, keyed by dimension so a Nether
-/// dig site's progress can never alias the Overworld's. Entries live only
-/// while a brush left progress on the block; a settled or untouched block
-/// drops its entry rather than growing the map.
-type BrushableStates = Mutex<HashMap<(DimId, i32, i32, i32), BrushableBlockState>>;
-
-fn brushable_tick_states() -> &'static BrushableStates {
-    static STATES: OnceLock<BrushableStates> = OnceLock::new();
-    STATES.get_or_init(Mutex::default)
-}
-
 /// What `player_mechanisms_random_block_tick` did with the sampled block.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum RandomBlockTickOutcome {
@@ -6906,11 +6810,8 @@ pub(crate) enum RandomBlockTickOutcome {
     LeafDecayed { dropped_item: bool },
     /// A living coral found no water and became its dead variant.
     CoralDied,
-    /// Idle suspicious sand/gravel shed one brush-progress stage.
-    BrushProgressDecayed { remaining: u8 },
     /// The block belongs to a handled family but stayed unchanged this tick —
-    /// waxed or fully oxidized copper, a surviving leaf or hydrated coral, an
-    /// untouched or still-idle brushable.
+    /// waxed or fully oxidized copper, a surviving leaf or hydrated coral.
     NoChange,
 }
 
@@ -6922,10 +6823,9 @@ pub(crate) enum RandomBlockTickOutcome {
 /// hardcoded to the Overworld.
 ///
 /// Handled: `*_leaves` (delegates to `leaf_random_tick`), the 20 living coral
-/// names (`CoralBlock`/`BaseCoralPlantTypeBlock` water scans), the
-/// weathering-copper families (`WeatheringCopper.randomTick`), and
-/// `suspicious_sand`/`suspicious_gravel` idle brush decay. Returns `None` for
-/// every other block so the caller's own table keeps it.
+/// names (`CoralBlock`/`BaseCoralPlantTypeBlock` water scans), and the
+/// weathering-copper families (`WeatheringCopper.randomTick`). Returns `None`
+/// for every other block so the caller's own table keeps it.
 pub(crate) fn player_mechanisms_random_block_tick(
     dim: DimId,
     x: i32,
@@ -6935,26 +6835,6 @@ pub(crate) fn player_mechanisms_random_block_tick(
     rng: &mut impl FnMut() -> f32,
 ) -> Option<RandomBlockTickOutcome> {
     let name = block_name.strip_prefix("minecraft:").unwrap_or(block_name);
-    if name == "suspicious_sand" || name == "suspicious_gravel" {
-        let key = (dim, x, y, z);
-        let mut states = brushable_tick_states()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let state = states
-            .entry(key)
-            .or_insert_with(|| BrushableBlockState::new(name == "suspicious_gravel"));
-        let before = state.brush_progress;
-        state.tick_decay();
-        let progress = state.brush_progress;
-        if progress == 0 && state.idle_ticks == 0 {
-            states.remove(&key);
-        }
-        return Some(if progress < before {
-            RandomBlockTickOutcome::BrushProgressDecayed { remaining: progress }
-        } else {
-            RandomBlockTickOutcome::NoChange
-        });
-    }
     if name.ends_with("_leaves") {
         let reg = crate::block_registry::breg()?;
         let st = block_at_cached_dim(dim, x, y, z);
@@ -7025,58 +6905,6 @@ pub(crate) fn player_mechanisms_random_block_tick(
 #[cfg(test)]
 mod vanilla_trials_tests {
     use super::*;
-
-    #[test]
-    fn vanilla_trials_brush_archaeology_progress_decay_and_completion() {
-        let mut sand = BrushableBlockState::new(false);
-        for _ in 0..BRUSH_PROGRESS_MAX - 1 {
-            assert_eq!(sand.brush(0.0), None);
-        }
-        assert_eq!(sand.brush_progress, 9);
-        let drop = sand.brush(0.0).expect("tenth brush completes");
-        assert_eq!(drop, BRUSH_SAND_LOOT[0]);
-        assert!(!sand.suspicious);
-        assert_eq!(sand.brush_progress, 0);
-        // A completed block brushes to nothing.
-        assert_eq!(sand.brush(0.0), None);
-
-        // Gravel uses its own table.
-        let mut gravel = BrushableBlockState::new(true);
-        for _ in 0..BRUSH_PROGRESS_MAX {
-            if let Some(item) = gravel.brush(0.99) {
-                assert_eq!(item, "emerald");
-            }
-        }
-        assert!(!gravel.suspicious);
-
-        // Progress decays one stage per interval of idle ticks.
-        let mut decaying = BrushableBlockState::new(false);
-        for _ in 0..5 {
-            decaying.brush(0.0);
-        }
-        assert_eq!(decaying.brush_progress, 5);
-        for _ in 0..BRUSH_DECAY_INTERVAL_TICKS {
-            decaying.tick_decay();
-        }
-        assert_eq!(decaying.brush_progress, 4);
-        // Brushing resets the idle counter.
-        decaying.brush(0.0);
-        for _ in 0..BRUSH_DECAY_INTERVAL_TICKS - 1 {
-            decaying.tick_decay();
-        }
-        assert_eq!(decaying.brush_progress, 5);
-        // And a full decay never goes below zero.
-        while decaying.brush_progress > 0 {
-            for _ in 0..BRUSH_DECAY_INTERVAL_TICKS {
-                decaying.tick_decay();
-            }
-        }
-        assert_eq!(decaying.brush_progress, 0);
-        for _ in 0..BRUSH_DECAY_INTERVAL_TICKS * 3 {
-            decaying.tick_decay();
-        }
-        assert_eq!(decaying.brush_progress, 0);
-    }
 
     #[test]
     fn vanilla_trials_copper_wax_scrape_oxidize_and_lightning() {
@@ -7235,70 +7063,5 @@ mod player_mechanisms_random_tick_tests {
         for name in ["coral", "coral_block", "dead_tube_coral_block", "sea_pickle", "stone", ""] {
             assert_eq!(living_coral_dead_name(name), None, "{name}");
         }
-    }
-
-    #[test]
-    fn brushable_dispatch_ticks_decay_and_keeps_the_map_to_live_entries() {
-        if crate::test_support::isolated_world_test() {
-            return;
-        }
-    let _guard = crate::world_guard();
-
-        let key = (DimId::Nether, 8, 40, -3);
-        {
-            let mut states = brushable_tick_states()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let mut state = BrushableBlockState::new(true);
-            for _ in 0..3 {
-                state.brush(0.0);
-            }
-            states.insert(key, state);
-        }
-        let mut rng = || 0.5f32;
-        // Before the interval completes the arm runs the tick but changes
-        // nothing observable.
-        for _ in 0..BRUSH_DECAY_INTERVAL_TICKS - 1 {
-            assert_eq!(
-                player_mechanisms_random_block_tick(
-                    DimId::Nether, 8, 40, -3, "suspicious_gravel", &mut rng
-                ),
-                Some(RandomBlockTickOutcome::NoChange)
-            );
-        }
-        assert_eq!(
-            player_mechanisms_random_block_tick(
-                DimId::Nether, 8, 40, -3, "suspicious_gravel", &mut rng
-            ),
-            Some(RandomBlockTickOutcome::BrushProgressDecayed { remaining: 2 }),
-            "the dispatched tick_decay sheds one stage per interval"
-        );
-        // The entry is dimension-keyed: the same cell in another dimension is
-        // a fresh, unsettled block.
-        assert_eq!(
-            player_mechanisms_random_block_tick(
-                DimId::Overworld, 8, 40, -3, "suspicious_gravel", &mut rng
-            ),
-            Some(RandomBlockTickOutcome::NoChange)
-        );
-        // Drain the remaining progress; the map entry frees itself at zero.
-        for _ in 0..BRUSH_DECAY_INTERVAL_TICKS * 2 {
-            player_mechanisms_random_block_tick(
-                DimId::Nether, 8, 40, -3, "suspicious_gravel", &mut rng,
-            );
-        }
-        assert!(!brushable_tick_states()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(&key));
-        assert!(!brushable_tick_states()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(&(DimId::Overworld, 8, 40, -3)));
-        // Unhandled block names pass through to the caller's table.
-        assert_eq!(
-            player_mechanisms_random_block_tick(DimId::Nether, 0, 0, 0, "stone", &mut rng),
-            None
-        );
     }
 }

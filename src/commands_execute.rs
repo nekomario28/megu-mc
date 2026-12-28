@@ -1811,8 +1811,8 @@ fn execute_items_condition(
                 }
             }
             if !checked_special {
-                let store = chests().lock().unwrap_or_else(|e| e.into_inner());
-                let Some(slots) = store.get(&ContainerKey::at(source.dimension, (x, y, z))) else {
+                let store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+                let Some(slots) = store.container_items((source.dimension, x, y, z)) else {
                     return Ok(None);
                 };
                 if want_all {
@@ -1836,8 +1836,8 @@ fn execute_items_condition(
                 match entity {
                     ExecuteEntity::Player(player) => {
                         if slot == "enderchest.*" || slot.starts_with("enderchest.") {
-                            let store = chests().lock().unwrap_or_else(|e| e.into_inner());
-                            if let Some(ec) = store.get(&ender_container_key(&player.uuid)) {
+                            let store = entity_containers().lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(ec) = store.get(&EntityContainerKey::EnderChest(player.uuid)) {
                                 if slot == "enderchest.*" {
                                     for stack in ec.values() {
                                         if execute_item_matches_predicate(stack, &item_target, &tests) {
@@ -1870,9 +1870,9 @@ fn execute_items_condition(
                     }
                     ExecuteEntity::Mob(mob) => {
                         if slot == "horse.saddle" {
-                            let store = chests().lock().unwrap_or_else(|e| e.into_inner());
+                            let store = entity_containers().lock().unwrap_or_else(|e| e.into_inner());
                             if let Some(stack) = store
-                                .get(&ContainerKey::Cart(mob.uuid))
+                                .get(&EntityContainerKey::Cart(mob.uuid))
                                 .and_then(|m| m.get(&400))
                             {
                                 if execute_item_matches_predicate(stack, &item_target, &tests) {
@@ -1882,9 +1882,9 @@ fn execute_items_condition(
                             continue;
                         }
                         if slot == "contents" {
-                            let store = chests().lock().unwrap_or_else(|e| e.into_inner());
+                            let store = entity_containers().lock().unwrap_or_else(|e| e.into_inner());
                             if let Some(stack) = store
-                                .get(&ContainerKey::Cart(mob.uuid))
+                                .get(&EntityContainerKey::Cart(mob.uuid))
                                 .and_then(|m| m.get(&499))
                             {
                                 if execute_item_matches_predicate(stack, &item_target, &tests) {
@@ -1894,8 +1894,8 @@ fn execute_items_condition(
                             continue;
                         }
                         if slot == "villager.*" || slot.starts_with("villager.") {
-                            let store = chests().lock().unwrap_or_else(|e| e.into_inner());
-                            if let Some(m) = store.get(&ContainerKey::Cart(mob.uuid)) {
+                            let store = entity_containers().lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(m) = store.get(&EntityContainerKey::Cart(mob.uuid)) {
                                 if slot == "villager.*" {
                                     for idx in 300..308i16 {
                                         if let Some(stack) = m.get(&idx) {
@@ -1918,8 +1918,8 @@ fn execute_items_condition(
                             continue;
                         }
                         if slot == "horse.*" || slot.starts_with("horse.") {
-                            let store = chests().lock().unwrap_or_else(|e| e.into_inner());
-                            if let Some(m) = store.get(&ContainerKey::Cart(mob.uuid)) {
+                            let store = entity_containers().lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(m) = store.get(&EntityContainerKey::Cart(mob.uuid)) {
                                 if slot == "horse.*" {
                                     for idx in 500..515i16 {
                                         if let Some(stack) = m.get(&idx) {
@@ -1945,9 +1945,9 @@ fn execute_items_condition(
                             .strip_prefix("container.")
                             .and_then(|n| n.parse::<i16>().ok())
                         {
-                            let store = chests().lock().unwrap_or_else(|e| e.into_inner());
+                            let store = entity_containers().lock().unwrap_or_else(|e| e.into_inner());
                             if let Some(stack) = store
-                                .get(&ContainerKey::Cart(mob.uuid))
+                                .get(&EntityContainerKey::Cart(mob.uuid))
                                 .and_then(|m| m.get(&c_idx))
                             {
                                 if execute_item_matches_predicate(stack, &item_target, &tests) {
@@ -2804,7 +2804,7 @@ fn execute_block_data_live(dim: DimId, (x, y, z): BlockPos) -> Option<ExecTag> {
             return Some(ExecTag::Compound(fields));
         }
     }
-    if let Some(slots) = chests().lock().unwrap_or_else(|e| e.into_inner()).get(&ContainerKey::Block(key)) {
+    if let Some(slots) = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).container_items(key) {
         let mut fields = block_full_name
             .as_deref()
             .and_then(|full| vanilla_block_entity_defaults().get(full))
@@ -3101,10 +3101,10 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
             fields.insert(NbtString::text("ArmorItems"), ExecTag::List(10, armor_list));
             drop(inv);
             let mut ender_items: Vec<ExecTag> = Vec::new();
-            if let Some(slots) = chests()
+            if let Some(slots) = entity_containers()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .get(&ender_container_key(&player.uuid))
+                .get(&EntityContainerKey::EnderChest(player.uuid))
             {
                 let mut ordered: Vec<(i16, Stack)> =
                     slots.iter().map(|(&s, st)| (s, st.clone())).collect();
@@ -3258,10 +3258,10 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
             }
             if matches!(kind, "minecraft:hopper_minecart" | "minecraft:chest_minecart") {
                 let mut cart_items: Vec<ExecTag> = Vec::new();
-                if let Some(slots) = chests()
+                if let Some(slots) = entity_containers()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .get(&ContainerKey::Cart(mob.uuid))
+                    .get(&EntityContainerKey::Cart(mob.uuid))
                 {
                     let mut ordered: Vec<(i16, Stack)> =
                         slots.iter().map(|(&s, st)| (s, st.clone())).collect();
@@ -3932,8 +3932,8 @@ fn execute_write_block_data(
             return Ok(());
         }
         if key == "Items" {
-            let mut containers = chests().lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(slots) = containers.get_mut(&ContainerKey::Block((dim, x, y, z))) {
+            let mut containers = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(slots) = containers.container_items_mut((dim, x, y, z)) {
                 return execute_write_items(slots, path, value);
             }
         }
@@ -5742,13 +5742,13 @@ mod execute_predicate_owner_tests {
         assert!(execute_item_matches_predicate(&stack, &any_target, &any_tests));
 
         // Block container wildcard match.
-        let key = ContainerKey::at(DimId::Overworld, (710, 64, 710));
+        let key = (DimId::Overworld, 710, 64, 710);
         {
-            let mut store = chests().lock().unwrap_or_else(|e| e.into_inner());
+            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
             let mut map = HashMap::new();
             map.insert(0i16, (diamond, 3, Vec::new()));
             map.insert(4i16, (diamond, 4, Vec::new()));
-            store.insert(key, map);
+            store.insert_container_items(key, map);
         }
         let ctx = CmdCtx {
             me: None,
@@ -5765,7 +5765,7 @@ mod execute_predicate_owner_tests {
         let count = execute_items_condition(&source, &ExecuteItemsTarget::Block(pos), "container.*", "*")
             .expect("container.* succeeds");
         assert_eq!(count, Some(7));
-        chests().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).remove(key);
     }
 
     #[test]

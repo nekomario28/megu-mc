@@ -285,10 +285,10 @@ impl PlayerSave {
                     .unwrap_or(live)
             })
         };
-        let ender_chest = chests()
+        let ender_chest = entity_containers()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&ender_container_key(&client.uuid))
+            .get(&EntityContainerKey::EnderChest(client.uuid))
             .map(|slots| saved_slots(slots, 0..27))
             .unwrap_or_default();
         let effects = client

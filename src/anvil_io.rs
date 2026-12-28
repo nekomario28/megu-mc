@@ -5031,44 +5031,6 @@ fn live_anvil_save_tick(dir: &std::path::Path) -> Result<AnvilIncrementalSaveSum
 
 // ---------- single-chunk flush / reload (live region-scoped unloader) ----------
 
-/// The `{id, x, y, z}` compound fields at `(x, y, z)` in `by_pos`, inserting a
-/// fresh record when the position has none yet. A record this same position
-/// already carried survives — under the live values, so a save never loses a key
-/// the codec does not model — unless it names another block entity. Every tag
-/// the block-entity writers produce is a compound, so a non-compound here can
-/// only be a foreign record and is replaced rather than patched.
-fn anvil_be_fields<'a>(
-    by_pos: &'a mut std::collections::BTreeMap<(i32, i32, i32), AnvilNbt>,
-    x: i32,
-    y: i32,
-    z: i32,
-    id: &str,
-) -> Option<&'a mut std::collections::BTreeMap<crate::nbt::NbtString, AnvilNbt>> {
-    // A tag an import parked here is kept only while it names the block entity
-    // the live store writes: its unmodeled keys (`CustomName`, a mod's own
-    // payload) then still belong to this block, while a tag for a block the
-    // runtime replaced would relabel the live contents (`chest` -> `hopper`) or
-    // resurrect dead state.
-    let same_entity = by_pos
-        .get(&(x, y, z))
-        .is_some_and(|entity| anvil_str(entity, "id").as_deref() == Some(id));
-    if !same_entity {
-        by_pos.remove(&(x, y, z));
-    }
-    let entity = by_pos.entry((x, y, z)).or_insert_with(|| {
-        anvil_obj(&[
-            ("id", anvil_s(id)),
-            ("x", AnvilNbt::Int(x)),
-            ("y", AnvilNbt::Int(y)),
-            ("z", AnvilNbt::Int(z)),
-        ])
-    });
-    match entity {
-        AnvilNbt::Compound(fields) => Some(fields),
-        _ => None,
-    }
-}
-
 /// The block-entity `id` a live store writes for the block at `(x, y, z)`: the
 /// block's own registry name when a store kind owns it (a hopper keeps
 /// `minecraft:hopper`, a trapped chest keeps `minecraft:trapped_chest`), else
@@ -5113,17 +5075,14 @@ fn snapshot_chunk_block_entities(dim: DimId, cx: i32, cz: i32) -> Vec<AnvilNbt> 
     // real contents.
     let mut items_at = HashSet::new();
     snapshot_unified_block_entities(dim, cx, cz, &mut by_pos, &mut items_at);
-    snapshot_chest_records(dim, cx, cz, &mut by_pos, &mut items_at);
-    snapshot_command_block_records(dim, cx, cz, &mut by_pos);
-    // The pending pass skips those positions, so an imported tag that still
-    // named a table loses it here instead of shipping both.
+    // Any imported tag that still named a `LootTable` alongside materialized
+    // `Items` drops the table here instead of shipping both.
     for pos in &items_at {
         if let Some(AnvilNbt::Compound(fields)) = by_pos.get_mut(pos) {
             fields.remove(&crate::nbt::NbtString::text("LootTable"));
             fields.remove(&crate::nbt::NbtString::text("LootTableSeed"));
         }
     }
-    snapshot_pending_loot_records(dim, cx, cz, &mut by_pos, &items_at);
     by_pos.into_values().collect()
 }
 
@@ -5136,29 +5095,49 @@ fn snapshot_unified_block_entities(
     by_pos: &mut std::collections::BTreeMap<(i32, i32, i32), AnvilNbt>,
     items_at: &mut HashSet<(i32, i32, i32)>,
 ) {
-    let records: Vec<((i32, i32, i32), AnvilNbt, bool, bool, bool)> = anvil_lock(unified_block_entities())
-        .iter_in_chunk(dim, cx, cz)
-        .filter(|(_, entity)| {
-            !matches!(
-                entity,
-                BlockEntity::Container(_)
-                    | BlockEntity::MobSpawner(_)
-                    | BlockEntity::CommandBlock(_)
-            )
-        })
-        .map(|((_, x, y, z), entity)| {
-            (
+    let records: Vec<((i32, i32, i32), AnvilNbt, bool, bool, Option<&'static str>)> = {
+        let store = anvil_lock(unified_block_entities());
+        let mut out: Vec<_> = store
+            .iter_in_chunk(dim, cx, cz)
+            .filter(|(_, entity)| !matches!(entity, BlockEntity::MobSpawner(_)))
+            .map(|((_, x, y, z), entity)| {
+                let has_items =
+                    matches!(entity, BlockEntity::BrewingStand(_) | BlockEntity::Furnace(_));
+                let live_id_fallback = match entity {
+                    BlockEntity::Furnace(_) => Some("minecraft:furnace"),
+                    BlockEntity::Container(_) => Some("minecraft:chest"),
+                    _ => None,
+                };
+                (
+                    (x, y, z),
+                    entity.to_anvil_nbt(x, y, z),
+                    matches!(entity, BlockEntity::Sign(_)),
+                    has_items,
+                    live_id_fallback,
+                )
+            })
+            .collect();
+        for ((_, x, y, z), kind, items) in store.iter_containers_in_chunk(dim, cx, cz) {
+            let mut fields = BlockEntityNbtFields::new();
+            anvil_put(&mut fields, "id", anvil_s(kind.vanilla_id()));
+            anvil_put(&mut fields, "x", AnvilNbt::Int(x));
+            anvil_put(&mut fields, "y", AnvilNbt::Int(y));
+            anvil_put(&mut fields, "z", AnvilNbt::Int(z));
+            anvil_put(&mut fields, "keepPacked", AnvilNbt::Byte(0));
+            anvil_put(&mut fields, "Items", stacks_to_items_nbt(items));
+            out.push((
                 (x, y, z),
-                entity.to_anvil_nbt(x, y, z),
-                matches!(entity, BlockEntity::Sign(_)),
-                matches!(entity, BlockEntity::BrewingStand(_) | BlockEntity::Furnace(_)),
-                matches!(entity, BlockEntity::Furnace(_)),
-            )
-        })
-        .collect();
-    for (pos, mut tag, is_sign, has_items, is_furnace) in records {
-        if is_furnace {
-            let live_id = live_chunk_be_id(dim, pos.0, pos.1, pos.2, "minecraft:furnace");
+                AnvilNbt::Compound(fields),
+                false,
+                true,
+                Some("minecraft:chest"),
+            ));
+        }
+        out
+    };
+    for (pos, mut tag, is_sign, has_items, live_id_fallback) in records {
+        if let Some(fallback) = live_id_fallback {
+            let live_id = live_chunk_be_id(dim, pos.0, pos.1, pos.2, fallback);
             if let AnvilNbt::Compound(fields) = &mut tag {
                 anvil_put(fields, "id", anvil_s(&live_id));
             }
@@ -5200,94 +5179,6 @@ fn snapshot_put_live_record(
         (_, _, live) => live,
     };
     by_pos.insert(pos, live);
-}
-
-/// Merge the chest/barrel/hopper stores' `Items` for one chunk, recording the
-/// positions whose contents are real.
-fn snapshot_chest_records(
-    dim: DimId,
-    cx: i32,
-    cz: i32,
-    by_pos: &mut std::collections::BTreeMap<(i32, i32, i32), AnvilNbt>,
-    items_at: &mut HashSet<(i32, i32, i32)>,
-) {
-    let entries: Vec<(DimBlockPos, HashMap<i16, Stack>)> = anvil_lock(chests())
-        .iter()
-        .filter_map(|(key, slots)| match key {
-            ContainerKey::Block(pos) if pos.0 == dim && anvil_in_chunk(cx, cz, pos.1, pos.3) => {
-                Some((*pos, slots.clone()))
-            }
-            _ => None,
-        })
-        .collect();
-    for ((_, x, y, z), slots) in entries {
-        let id = live_chunk_be_id(dim, x, y, z, "minecraft:chest");
-        if let Some(fields) = anvil_be_fields(by_pos, x, y, z, &id) {
-            anvil_put(fields, "Items", stacks_to_items_nbt(&slots));
-            items_at.insert((x, y, z));
-        }
-    }
-}
-
-/// Merge live command-block records as `minecraft:command_block` entities with
-/// the `CommandBlockEntity` NBT fields vanilla writes (`Command`,
-/// `SuccessCount`, `TrackOutput`, `LastOutput`, `conditionMet`, `auto`,
-/// `UpdateLastExecution`). Mode/facing/conditional stay on the block state.
-fn snapshot_command_block_records(
-    dim: DimId,
-    cx: i32,
-    cz: i32,
-    by_pos: &mut std::collections::BTreeMap<(i32, i32, i32), AnvilNbt>,
-) {
-    let records = command_block_save_records();
-    for ((d, x, y, z), save) in records {
-        if d != dim || !anvil_in_chunk(cx, cz, x, z) {
-            continue;
-        }
-        let Some(fields) = anvil_be_fields(by_pos, x, y, z, "minecraft:command_block") else {
-            continue;
-        };
-        anvil_put(fields, "Command", anvil_s(&save.command));
-        anvil_put(fields, "SuccessCount", AnvilNbt::Int(save.success_count));
-        anvil_put(fields, "TrackOutput", AnvilNbt::Byte(i8::from(save.track_output)));
-        anvil_put(fields, "LastOutput", anvil_s(&save.last_output));
-        anvil_put(fields, "conditionMet", AnvilNbt::Byte(i8::from(save.condition_met)));
-        anvil_put(fields, "auto", AnvilNbt::Byte(i8::from(save.automatic)));
-        anvil_put(
-            fields,
-            "UpdateLastExecution",
-            AnvilNbt::Byte(i8::from(save.update_last_execution)),
-        );
-    }
-}
-
-/// Merge pending `LootTable`s for positions whose contents never materialized:
-/// writing one beside live `Items` would roll the table over real contents.
-fn snapshot_pending_loot_records(
-    dim: DimId,
-    cx: i32,
-    cz: i32,
-    by_pos: &mut std::collections::BTreeMap<(i32, i32, i32), AnvilNbt>,
-    items_at: &HashSet<(i32, i32, i32)>,
-) {
-    let entries: Vec<(DimBlockPos, PendingBlockLoot)> = anvil_lock(pending_block_loot())
-        .iter()
-        .filter(|&(&(d, x, _, z), _)| d == dim && anvil_in_chunk(cx, cz, x, z))
-        .map(|(key, loot)| (*key, loot.clone()))
-        .collect();
-    for ((_, x, y, z), loot) in entries {
-        if items_at.contains(&(x, y, z)) {
-            continue;
-        }
-        let id = live_chunk_be_id(dim, x, y, z, "minecraft:chest");
-        let Some(fields) = anvil_be_fields(by_pos, x, y, z, &id) else {
-            continue;
-        };
-        anvil_put(fields, "LootTable", anvil_s(&loot.loot_table));
-        if let Some(seed) = loot.loot_seed {
-            anvil_put(fields, "LootTableSeed", AnvilNbt::Long(seed));
-        }
-    }
 }
 
 /// Flush exactly one chunk's live state into `dir`'s vanilla region file: the
@@ -5420,11 +5311,7 @@ fn flush_single_chunk_to_anvil_dir_outcome(
                     anvil_lock(unified_block_entities()).insert(key, be);
                 }
             }
-            let _ = restore_live_block_entity(key, entity);
-            // A `LootTable` next to materialized `Items` was already rolled: the
-            // live container owns the cell, so only an Items-less record restores
-            // a pending roll.
-            if !apply_chunk_container(key, &id, entity) {
+            if !restore_live_block_entity(key, entity) && !apply_chunk_container(key, &id, entity) {
                 apply_chunk_loot(key, &id, entity);
             }
         }
@@ -5472,7 +5359,9 @@ fn flush_single_chunk_to_anvil_dir_outcome(
         let save = CommandBlockSave {
             command: anvil_str(entity, "Command").unwrap_or_default(),
             track_output: anvil_num(entity, "TrackOutput", 0) != 0,
-            last_output: anvil_str(entity, "LastOutput").unwrap_or_default(),
+            last_output: anvil_str(entity, "LastOutput")
+                .map(|raw| sign_message_text(&raw))
+                .unwrap_or_default(),
             automatic: anvil_num(entity, "auto", 0) != 0,
             success_count: anvil_num(entity, "SuccessCount", 0) as i32,
             condition_met: anvil_num(entity, "conditionMet", 0) != 0,
@@ -5481,7 +5370,7 @@ fn flush_single_chunk_to_anvil_dir_outcome(
         command_block_save_apply(dim, (x, y, z), &save);
     }
 
-    /// Hand one record's `Items` to the store its container kind owns; `false` when
+    /// Hand one record's `Items` to `unified_block_entities()`; `false` when
     /// no store took them (an unknown kind or no parseable `Items`).
     fn apply_chunk_container(key: DimBlockPos, id: &str, entity: &AnvilNbt) -> bool {
         use crate::generation_payload::ContainerKind;
@@ -5502,7 +5391,13 @@ fn flush_single_chunk_to_anvil_dir_outcome(
                 }
             }
             Some(_) => {
-                anvil_lock(chests()).insert(ContainerKey::Block(key), slots);
+                anvil_lock(unified_block_entities()).insert(
+                    key,
+                    BlockEntity::Container(UnifiedContainerBe {
+                        kind: ContainerBeKind::from_block_name(id),
+                        contents: ContainerContents::Items(slots),
+                    }),
+                );
                 true
             }
             None if id == "minecraft:brewing_stand" => {
@@ -5517,19 +5412,26 @@ fn flush_single_chunk_to_anvil_dir_outcome(
         }
     }
 
-    /// Restore one unspent `LootTable` for a position no live container owns.
+    /// Restore one unspent `LootTable` for a container block entity no live
+    /// store claimed (never overwriting `brushable_block` / `decorated_pot`).
     fn apply_chunk_loot(key: DimBlockPos, id: &str, entity: &AnvilNbt) {
         use crate::generation_payload::ContainerKind;
+        let Some(kind) = ContainerKind::for_block(id) else {
+            return;
+        };
         let Some(table) = anvil_str(entity, "LootTable") else {
             return;
         };
-        anvil_lock(pending_block_loot()).insert(
+        anvil_lock(unified_block_entities()).insert(
             key,
-            PendingBlockLoot {
-                kind: ContainerKind::for_block(id).unwrap_or(ContainerKind::Chest),
-                loot_table: table,
-                loot_seed: anvil_i64(entity, "LootTableSeed"),
-            },
+            BlockEntity::Container(UnifiedContainerBe {
+                kind: ContainerBeKind::from_block_name(id),
+                contents: ContainerContents::PendingLoot {
+                    kind,
+                    table,
+                    seed: anvil_i64(entity, "LootTableSeed"),
+                },
+            }),
         );
     }
 
@@ -8813,9 +8715,8 @@ mod anvil_container_save_tests {
     struct ContainerSaveFixture {
         world: HashMap<DimChunkKey, HashMap<u32, u32>>,
         block_entities: HashMap<DimBlockPos, AnvilNbt>,
-        chests: HashMap<ContainerKey, HashMap<i16, Stack>>,
-        furnaces: Vec<(DimBlockPos, UnifiedFurnaceBe)>,
-        pending_loot: HashMap<DimBlockPos, PendingBlockLoot>,
+        entity_containers: HashMap<EntityContainerKey, HashMap<i16, Stack>>,
+        unified: BlockEntityStore,
         persisted: HashMap<AnvilPersistedKey, u64>,
         _world: std::sync::MutexGuard<'static, ()>,
         _gen: std::sync::MutexGuard<'static, ()>,
@@ -8825,36 +8726,24 @@ mod anvil_container_save_tests {
         fn new() -> Self {
             let _world = crate::world_guard();
             let _gen = worldgen::lock_gen_for_tests();
-            // One statement per store: a guard captured inside a struct literal
-            // would live until the end of the enclosing statement, holding every
-            // store at once.
             let world_cells = world().snapshot();
             let block_entities = anvil_lock(anvil_block_entities()).clone();
-            let saved_chests = anvil_lock(chests()).clone();
-            let saved_furnaces: Vec<(DimBlockPos, UnifiedFurnaceBe)> = anvil_lock(unified_block_entities())
-                .iter()
-                .filter_map(|(&key, entity)| match entity {
-                    BlockEntity::Furnace(entry) => Some((key, entry.clone())),
-                    _ => None,
-                })
-                .collect();
-            let pending_loot = anvil_lock(pending_block_loot()).clone();
+            let saved_entity_containers = anvil_lock(entity_containers()).clone();
+            let unified = anvil_lock(unified_block_entities()).clone();
             let persisted = anvil_lock(anvil_persisted_hashes()).clone();
             let fixture = ContainerSaveFixture {
                 world: world_cells,
                 block_entities,
-                chests: saved_chests,
-                furnaces: saved_furnaces,
-                pending_loot,
+                entity_containers: saved_entity_containers,
+                unified,
                 persisted,
                 _world,
                 _gen,
             };
             world().clear();
             anvil_lock(anvil_block_entities()).clear();
-            anvil_lock(chests()).clear();
-            anvil_lock(unified_block_entities()).retain(|_, e| !matches!(e, BlockEntity::Furnace(_)));
-            anvil_lock(pending_block_loot()).clear();
+            anvil_lock(entity_containers()).clear();
+            anvil_lock(unified_block_entities()).clear();
             anvil_lock(anvil_persisted_hashes()).clear();
             fixture
         }
@@ -8864,15 +8753,8 @@ mod anvil_container_save_tests {
         fn drop(&mut self) {
             world().restore_all(std::mem::take(&mut self.world));
             *anvil_lock(anvil_block_entities()) = std::mem::take(&mut self.block_entities);
-            *anvil_lock(chests()) = std::mem::take(&mut self.chests);
-            {
-                let mut store = anvil_lock(unified_block_entities());
-                store.retain(|_, e| !matches!(e, BlockEntity::Furnace(_)));
-                for (key, entry) in std::mem::take(&mut self.furnaces) {
-                    store.insert(key, BlockEntity::Furnace(entry));
-                }
-            }
-            *anvil_lock(pending_block_loot()) = std::mem::take(&mut self.pending_loot);
+            *anvil_lock(entity_containers()) = std::mem::take(&mut self.entity_containers);
+            *anvil_lock(unified_block_entities()) = std::mem::take(&mut self.unified);
             *anvil_lock(anvil_persisted_hashes()) = std::mem::take(&mut self.persisted);
         }
     }
@@ -8982,8 +8864,8 @@ mod anvil_container_save_tests {
             (1, coal_id.clone()),
             (2, ingot_id.clone()),
         ]);
-        anvil_lock(chests()).insert(ContainerKey::Block(chest_pos), chest_slots.clone());
-        anvil_lock(chests()).insert(ContainerKey::Block(shulker_pos), shulker_slots.clone());
+        anvil_lock(unified_block_entities()).insert_container_items(chest_pos, chest_slots.clone());
+        anvil_lock(unified_block_entities()).insert_container_items(shulker_pos, shulker_slots.clone());
         anvil_lock(unified_block_entities()).insert_furnace(furnace_pos, furnace);
 
         let summary = live_anvil_save_dir(&dir).expect("full save succeeds");
@@ -8991,12 +8873,12 @@ mod anvil_container_save_tests {
 
         // Non-evicting: every live container is still in its own store.
         assert_eq!(
-            anvil_lock(chests()).get(&ContainerKey::Block(chest_pos)),
+            anvil_lock(unified_block_entities()).container_items(chest_pos),
             Some(&chest_slots),
             "a save must not consume the live chest"
         );
         assert_eq!(
-            anvil_lock(chests()).get(&ContainerKey::Block(shulker_pos)),
+            anvil_lock(unified_block_entities()).container_items(shulker_pos),
             Some(&shulker_slots),
             "a save must not consume the live shulker box"
         );
@@ -9062,7 +8944,7 @@ mod anvil_container_save_tests {
         let apple = name_to_item("minecraft:golden_apple").expect("golden apple item");
         let mut slots: HashMap<i16, Stack> = HashMap::new();
         slots.insert(0, (apple, 2, Vec::new()));
-        anvil_lock(chests()).insert(ContainerKey::Block(chest_pos), slots.clone());
+        anvil_lock(unified_block_entities()).insert_container_items(chest_pos, slots.clone());
 
         live_anvil_save_dir(&dir).expect("full save succeeds");
 
@@ -9109,7 +8991,7 @@ mod anvil_container_save_tests {
         let coal = name_to_item("minecraft:coal").expect("coal item");
         let mut chest_slots: HashMap<i16, Stack> = HashMap::new();
         chest_slots.insert(0, (diamond, 5, Vec::new()));
-        anvil_lock(chests()).insert(ContainerKey::Block(chest_pos), chest_slots.clone());
+        anvil_lock(unified_block_entities()).insert_container_items(chest_pos, chest_slots.clone());
         let mut furnace = Furnace::empty();
         furnace.input = (diamond, 3, Vec::new());
         furnace.fuel = (coal, 2, Vec::new());

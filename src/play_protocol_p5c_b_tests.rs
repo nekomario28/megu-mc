@@ -227,8 +227,8 @@
         };
         let mut cells = Cells::new();
         cells.set(4, 64, 0, reg.state_of("minecraft:chest", None));
-        chests().lock().unwrap_or_else(|e| e.into_inner()).insert(
-            ContainerKey::ow((4, 64, 0)),
+        unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).insert_container_items(
+            ow_block((4, 64, 0)),
             HashMap::from([(0i16, (1i64, 3u8, Vec::new()))]),
         );
         _rules.set("tntExplosionDropDecay", 0);
@@ -257,7 +257,7 @@
                 .any(|d| d.item == 1 && d.cnt == 3),
             "decay-off chest spill must drop its stack"
         );
-        chests().lock().unwrap_or_else(|e| e.into_inner()).remove(&ContainerKey::ow((4, 64, 0)));
+        unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).remove(ow_block((4, 64, 0)));
     }
 
     #[test]

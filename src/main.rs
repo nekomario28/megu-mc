@@ -168,12 +168,8 @@ mod main_wire_subsystem_tests {
             key.1,
             key.2,
             key.3,
-            "minecraft:suspicious_sand"
+            "minecraft:copper_block"
         ));
-        brushable_tick_states()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&key);
     }
 
     #[test]
@@ -1708,7 +1704,7 @@ fn environment_time_tick() {
         let bobbers_len = { bobbers().lock().unwrap_or_else(|e| e.into_inner()).len() };
         let pearls_len = { pearls().lock().unwrap_or_else(|e| e.into_inner()).len() };
         let primed_len = { primed().lock().unwrap_or_else(|e| e.into_inner()).len() };
-        let chests_len = { chests().lock().unwrap_or_else(|e| e.into_inner()).len() };
+        let chests_len = container_total_count();
         let furnaces_len = {
             unified_block_entities()
                 .lock()
@@ -14240,16 +14236,6 @@ static CROPS: Registry<DimBlockPos, u8> = OnceLock::new();
 fn crops() -> &'static LockedMap<DimBlockPos, u8> {
     CROPS.get_or_init(|| Mutex::new(HashMap::new()))
 }
-#[derive(Clone, Debug, PartialEq)]
-struct PendingBlockLoot {
-    kind: crate::generation_payload::ContainerKind,
-    loot_table: String,
-    loot_seed: Option<i64>,
-}
-static PENDING_BLOCK_LOOT: Registry<DimBlockPos, PendingBlockLoot> = OnceLock::new();
-fn pending_block_loot() -> &'static LockedMap<DimBlockPos, PendingBlockLoot> {
-    PENDING_BLOCK_LOOT.get_or_init(|| Mutex::new(HashMap::new()))
-}
 /// Chest-minecart spawn packet; the tracker owns visibility, not mob AI.
 fn spawn_generated_cart(cart: &generated_content::Cart) -> Vec<u8> {
     let [x, y, z] = cart.pos().expect("validated generated cart");
@@ -14776,17 +14762,10 @@ fn materialize_generation_payloads_for_dim(
                 // `RandomizableContainerBlockEntity` preserves `LootTable`/`LootTableSeed`
                 // on placed chests/barrels/pots/dispensers/hoppers until first non-spectator
                 // open, automation access, or destruction.
-                pending_block_loot()
+                unified_block_entities()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .insert(
-                        (dim, pos.0, pos.1, pos.2),
-                        PendingBlockLoot {
-                            kind,
-                            loot_table,
-                            loot_seed,
-                        },
-                    );
+                    .set_pending_loot((dim, pos.0, pos.1, pos.2), kind, loot_table, loot_seed);
             }
             crate::generation_payload::GenerationPayload::Container { .. }
             | crate::generation_payload::GenerationPayload::LootContainer { .. } => {
@@ -14814,8 +14793,8 @@ fn materialize_generation_payloads_for_dim(
                 };
                 match kind {
                     ContainerKind::Chest | ContainerKind::BlockContainer(_) => {
-                        let mut store = chests().lock().unwrap_or_else(|e| e.into_inner());
-                        let entry = store.entry(ContainerKey::at(dim, pos)).or_default();
+                        let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+                        let entry = store.container_items_or_insert((dim, pos.0, pos.1, pos.2));
                         for (slot, stack) in container_slots {
                             entry.insert(slot, stack);
                         }
@@ -15025,10 +15004,10 @@ fn unpack_cart_loot_if_needed(uuid: [u8; 16]) {
         if let Some((table, seed)) = taken {
             if table == "minecraft:chests/abandoned_mineshaft" {
                 let slots = roll_cart_loot(seed);
-                chests()
+                entity_containers()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .entry(ContainerKey::Cart(uuid))
+                    .entry(EntityContainerKey::Cart(uuid))
                     .or_insert(slots);
             }
         }
@@ -15047,10 +15026,10 @@ fn break_generated_cart(target_eid: i32, drop_loot: bool) -> bool {
         drop(gen);
         let mut spilled = Vec::new();
         if let Some(uuid) = uuid {
-            if let Some(slots) = chests()
+            if let Some(slots) = entity_containers()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .remove(&ContainerKey::Cart(uuid))
+                .remove(&EntityContainerKey::Cart(uuid))
             {
                 spilled.extend(
                     slots
@@ -15241,8 +15220,8 @@ fn hopper_cart_disabled_by_rail(dim: DimId, pos: [f64; 3]) -> bool {
 fn hopper_cart_insert(uuid: [u8; 16], item: i64, cnt: u8, comps: &Comps) -> u8 {
     let smax = item_stack_max(item, comps) as u8;
     let mut remaining = cnt;
-    let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
-    let own = all.entry(ContainerKey::Cart(uuid)).or_default();
+    let mut all = entity_containers().lock().unwrap_or_else(|e| e.into_inner());
+    let own = all.entry(EntityContainerKey::Cart(uuid)).or_default();
     let mut moved = 0u8;
     while remaining > 0 {
         let slot = own
@@ -15280,11 +15259,13 @@ fn hopper_minecart_suck(dim: DimId, uuid: [u8; 16], pos: [f64; 3]) -> bool {
     );
     if let Some(src_slots) = hopper_container_slots(dim, above) {
         unpack_block_loot_if_needed((dim, above.0, above.1, above.2));
-        let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
-        let src_key = ContainerKey::Block((dim, above.0, above.1, above.2));
-        let cart_key = ContainerKey::Cart(uuid);
-        let picked = all.get(&src_key).and_then(|src| {
-            let cart = all.get(&cart_key);
+        // Canonical lock order: `unified_block_entities()` before `entity_containers()`.
+        let mut blocks = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        let mut entities = entity_containers().lock().unwrap_or_else(|e| e.into_inner());
+        let src_key = (dim, above.0, above.1, above.2);
+        let cart_key = EntityContainerKey::Cart(uuid);
+        let picked = blocks.container_items(src_key).and_then(|src| {
+            let cart = entities.get(&cart_key);
             (0..src_slots).find_map(|s| {
                 let st = src.get(&s)?;
                 if st.1 == 0 {
@@ -15303,7 +15284,7 @@ fn hopper_minecart_suck(dim: DimId, uuid: [u8; 16], pos: [f64; 3]) -> bool {
             })
         });
         if let Some((src_slot, dst_slot, item, comps)) = picked {
-            if let Some(src) = all.get_mut(&src_key) {
+            if let Some(src) = blocks.container_items_mut(src_key) {
                 if let Some(entry) = src.get_mut(&src_slot) {
                     if entry.1 <= 1 {
                         src.remove(&src_slot);
@@ -15312,7 +15293,7 @@ fn hopper_minecart_suck(dim: DimId, uuid: [u8; 16], pos: [f64; 3]) -> bool {
                     }
                 }
             }
-            let cart = all.entry(cart_key).or_default();
+            let cart = entities.entry(cart_key).or_default();
             match cart.get_mut(&dst_slot) {
                 Some(existing) => existing.1 = existing.1.saturating_add(1),
                 None => {
@@ -15410,13 +15391,13 @@ fn cart_tick() {
         return;
     }
     let signals: HashMap<[u8; 16], i32> = {
-        let ch = chests().lock().unwrap_or_else(|e| e.into_inner());
+        let ch = entity_containers().lock().unwrap_or_else(|e| e.into_inner());
         carts_snap
             .iter()
             .filter(|(_, _, _, loot_pending, _)| !*loot_pending)
             .map(|(uuid, _, _, _, _)| {
                 let sig = ch
-                    .get(&ContainerKey::Cart(*uuid))
+                    .get(&EntityContainerKey::Cart(*uuid))
                     .map(cart_comparator_signal)
                     .unwrap_or(0);
                 (*uuid, sig)
@@ -20804,10 +20785,10 @@ fn retire_block_entity_dim(dim: DimId, x: i32, y: i32, z: i32, old: u32, new: u3
         }
     }
     let key = ContainerKey::Block(dbp);
-    let removed = chests()
+    let removed = unified_block_entities()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .remove(&key);
+        .remove_container_items(dbp);
     if shulker_box_named(old) {
         // `DropSelfWithComponents`: the box drops as exactly ONE item. Its
         // `minecraft:container` component carries the stored contents when the
@@ -37854,8 +37835,8 @@ fn place_spawn_bonus_chest(spawn: (f64, f64, f64)) -> bool {
         None,
     );
     {
-        let mut store = chests().lock().unwrap_or_else(|e| e.into_inner());
-        let entry = store.entry(ContainerKey::at(dim, pos)).or_default();
+        let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        let entry = store.container_items_or_insert((dim, pos.0, pos.1, pos.2));
         for (slot, stack) in slots {
             entry.insert(slot, stack);
         }
@@ -37889,10 +37870,10 @@ fn place_spawn_bonus_chest(spawn: (f64, f64, f64)) -> bool {
         pos.0,
         pos.1,
         pos.2,
-        chests()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&ContainerKey::at(dim, pos))
+            .container_items((dim, pos.0, pos.1, pos.2))
             .map_or(0, std::collections::HashMap::len)
     );
     true
@@ -40157,7 +40138,8 @@ mod sky_tower_parity_tests {
 
     struct SkyFixture {
         world: HashMap<DimChunkKey, HashMap<u32, u32>>,
-        chests: HashMap<ContainerKey, HashMap<i16, Stack>>,
+        unified: BlockEntityStore,
+        entity_containers: HashMap<EntityContainerKey, HashMap<i16, Stack>>,
         drops: Vec<Drop>,
         drop_dims: HashMap<i32, DimId>,
         mobs: Vec<Arc<Mob>>,
@@ -40175,7 +40157,8 @@ mod sky_tower_parity_tests {
                 WorldSurfaceCache::default();
             Self {
                 world: world().take_all(),
-                chests: std::mem::take(&mut *chests().lock().unwrap_or_else(|e| e.into_inner())),
+                unified: std::mem::take(&mut *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner())),
+                entity_containers: std::mem::take(&mut *entity_containers().lock().unwrap_or_else(|e| e.into_inner())),
                 drops: std::mem::take(&mut *drops().lock().unwrap_or_else(|e| e.into_inner())),
                 drop_dims: std::mem::take(
                     &mut *drop_dims().lock().unwrap_or_else(|e| e.into_inner()),
@@ -40198,7 +40181,8 @@ mod sky_tower_parity_tests {
     impl std::ops::Drop for SkyFixture {
         fn drop(&mut self) {
             world().restore_all(std::mem::take(&mut self.world));
-            *chests().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.chests);
+            *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.unified);
+            *entity_containers().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.entity_containers);
             *drops().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.drops);
             *drop_dims().lock().unwrap_or_else(|e| e.into_inner()) =
                 std::mem::take(&mut self.drop_dims);
@@ -40308,23 +40292,23 @@ mod sky_tower_parity_tests {
         // `live_dispense_dim` reads the dispenser's facing from the world block,
         // so the block itself must be placed, not just its inventory.
         set_block_dim(DimId::Overworld, 10, 70, 0, dispenser);
-        let key = ContainerKey::Block((DimId::Overworld, 10, 70, 0));
+        let key = (DimId::Overworld, 10, 70, 0);
         let water_bucket = name_to_item("water_bucket").expect("water bucket item");
         let empty_bucket = name_to_item("bucket").expect("empty bucket item");
-        chests()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(key, HashMap::from([(0i16, (water_bucket, 1, Vec::new()))]));
+            .insert_container_items(key, HashMap::from([(0i16, (water_bucket, 1, Vec::new()))]));
         fire_dispenser_dim(DimId::Overworld, 10, 70, 0, dispenser);
         assert_eq!(block_at(11, 70, 0), water);
         assert_eq!(
-            chests().lock().unwrap_or_else(|e| e.into_inner()).get(&key).and_then(|m| m.get(&0)).map(|s| s.0),
+            unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).container_items(key).and_then(|m| m.get(&0)).map(|s| s.0),
             Some(empty_bucket)
         );
         fire_dispenser_dim(DimId::Overworld, 10, 70, 0, dispenser);
         assert_eq!(block_at(11, 70, 0), 0);
         assert_eq!(
-            chests().lock().unwrap_or_else(|e| e.into_inner()).get(&key).and_then(|m| m.get(&0)).map(|s| s.0),
+            unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).container_items(key).and_then(|m| m.get(&0)).map(|s| s.0),
             Some(water_bucket)
         );
     }
@@ -40491,9 +40475,9 @@ mod sky_tower_parity_tests {
             .unwrap_or_else(|e| e.into_inner())
             .insert(deid, DimId::Overworld);
         assert!(hopper_minecart_suck(DimId::Overworld, uuid, pos));
-        let key = ContainerKey::Cart(uuid);
+        let key = EntityContainerKey::Cart(uuid);
         assert_eq!(
-            chests().lock().unwrap_or_else(|e| e.into_inner()).get(&key).and_then(|m| m.get(&0)).map(|s| (s.0, s.1)),
+            entity_containers().lock().unwrap_or_else(|e| e.into_inner()).get(&key).and_then(|m| m.get(&0)).map(|s| (s.0, s.1)),
             Some((item, 3))
         );
         assert!(drops().lock().unwrap_or_else(|e| e.into_inner()).is_empty());
@@ -40527,10 +40511,10 @@ mod sky_tower_parity_tests {
             .unwrap_or_else(|e| e.into_inner())
             .insert(deid2, DimId::Overworld);
         assert!(!hopper_minecart_suck(DimId::Overworld, uuid2, pos));
-        assert!(chests()
+        assert!(entity_containers()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&ContainerKey::Cart(uuid2))
+            .get(&EntityContainerKey::Cart(uuid2))
             .is_none_or(|m| m.is_empty()));
     }
 
@@ -40726,10 +40710,10 @@ mod sky_tower_parity_tests {
         cart_tick();
 
         assert_eq!(
-            chests()
+            entity_containers()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .get(&ContainerKey::Cart(uuid))
+                .get(&EntityContainerKey::Cart(uuid))
                 .and_then(|slots| slots.get(&0))
                 .map(|stack| (stack.0, stack.1)),
             Some((nether_item, 2)),
@@ -40822,8 +40806,8 @@ mod mineshaft_runtime_tests {
 
     struct RuntimeSnapshot {
         world: HashMap<DimChunkKey, HashMap<u32, u32>>,
-        chests: HashMap<ContainerKey, HashMap<i16, Stack>>,
-        pending_block_loot: HashMap<DimBlockPos, PendingBlockLoot>,
+        unified: BlockEntityStore,
+        entity_containers: HashMap<EntityContainerKey, HashMap<i16, Stack>>,
         drops: Vec<Drop>,
         mobs: Vec<Arc<Mob>>,
         clients: Vec<Arc<Client>>,
@@ -40843,12 +40827,8 @@ mod mineshaft_runtime_tests {
             // One store per statement: a guard written into the struct literal below would
             // live until the whole snapshot is built, parking every store at once.
             let world = world().take_all();
-            let chests = std::mem::take(&mut *chests().lock().unwrap_or_else(|e| e.into_inner()));
-            let pending_block_loot = std::mem::take(
-                &mut *pending_block_loot()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()),
-            );
+            let unified = std::mem::take(&mut *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()));
+            let entity_containers = std::mem::take(&mut *entity_containers().lock().unwrap_or_else(|e| e.into_inner()));
             let drops = std::mem::take(&mut *drops().lock().unwrap_or_else(|e| e.into_inner()));
             let mobs = std::mem::take(&mut *mobs().lock().unwrap_or_else(|e| e.into_inner()));
             let clients = std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner()));
@@ -40884,8 +40864,8 @@ mod mineshaft_runtime_tests {
             };
             Self {
                 world,
-                chests,
-                pending_block_loot,
+                unified,
+                entity_containers,
                 drops,
                 mobs,
                 clients,
@@ -40905,10 +40885,8 @@ mod mineshaft_runtime_tests {
     impl std::ops::Drop for RuntimeSnapshot {
         fn drop(&mut self) {
             world().restore_all(std::mem::take(&mut self.world));
-            *chests().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.chests);
-            *pending_block_loot()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.pending_block_loot);
+            *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.unified);
+            *entity_containers().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.entity_containers);
             *drops().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.drops);
             *mobs().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.mobs);
             *clients().lock().unwrap_or_else(|e| e.into_inner()) =
@@ -41152,10 +41130,10 @@ mod mineshaft_runtime_tests {
             assert!(gen.carts[0].data.get("Items").is_none());
             (gen.carts[0].eid, gen.carts[0].uuid().unwrap())
         };
-        assert!(!chests()
+        assert!(!entity_containers()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains_key(&ContainerKey::Cart(cart_uuid)));
+            .contains_key(&EntityContainerKey::Cart(cart_uuid)));
 
         // Save before any interaction: cart keeps LootTable and no Items.
         let pre_open_dir = std::env::temp_dir().join(format!("megu-cart-pre-{}", std::process::id()));
@@ -41254,15 +41232,15 @@ mod mineshaft_runtime_tests {
         let mid_save_dir = std::env::temp_dir().join(format!("megu-cart-mid-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&mid_save_dir);
         save_world_in(&mid_save_dir).unwrap();
-        let expected_after_take = chests()
+        let expected_after_take = entity_containers()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&ContainerKey::Cart(cart_uuid))
+            .get(&EntityContainerKey::Cart(cart_uuid))
             .cloned()
             .unwrap();
         assert!(!expected_after_take.contains_key(&book_entry.slot));
 
-        chests().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        entity_containers().lock().unwrap_or_else(|e| e.into_inner()).clear();
         generated_content()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -41280,10 +41258,10 @@ mod mineshaft_runtime_tests {
             gen.carts[0].eid
         };
         assert_eq!(
-            chests()
+            entity_containers()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .get(&ContainerKey::Cart(cart_uuid)),
+                .get(&EntityContainerKey::Cart(cart_uuid)),
             Some(&expected_after_take)
         );
 
@@ -41299,16 +41277,16 @@ mod mineshaft_runtime_tests {
         assert_eq!(reopened_items[book_entry.slot as usize], (0, 0, Vec::new()));
 
         // Empty the cart completely -> save -> reload -> remains empty and does not re-roll.
-        chests()
+        entity_containers()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get_mut(&ContainerKey::Cart(cart_uuid))
+            .get_mut(&EntityContainerKey::Cart(cart_uuid))
             .unwrap()
             .clear();
         let empty_save_dir = std::env::temp_dir().join(format!("megu-cart-empty-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&empty_save_dir);
         save_world_in(&empty_save_dir).unwrap();
-        chests().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        entity_containers().lock().unwrap_or_else(|e| e.into_inner()).clear();
         generated_content()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -41323,18 +41301,18 @@ mod mineshaft_runtime_tests {
             assert!(!gen.carts[0].has_loot_table());
             gen.carts[0].eid
         };
-        assert!(chests()
+        assert!(entity_containers()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&ContainerKey::Cart(cart_uuid))
+            .get(&EntityContainerKey::Cart(cart_uuid))
             .is_some_and(HashMap::is_empty));
 
         // Put a diamond inside, open it, and break the cart in survival (0x16 mouse=1).
         let diamond = name_to_item("diamond").unwrap();
-        chests()
+        entity_containers()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get_mut(&ContainerKey::Cart(cart_uuid))
+            .get_mut(&EntityContainerKey::Cart(cart_uuid))
             .unwrap()
             .insert(0, (diamond, 2, Vec::new()));
         let mut open_again = Vec::new();
@@ -41369,10 +41347,10 @@ mod mineshaft_runtime_tests {
             .unwrap_or_else(|e| e.into_inner())
             .carts
             .is_empty());
-        assert!(!chests()
+        assert!(!entity_containers()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains_key(&ContainerKey::Cart(cart_uuid)));
+            .contains_key(&EntityContainerKey::Cart(cart_uuid)));
         assert!(me
             .open_chest
             .lock()
@@ -42099,27 +42077,28 @@ mod mineshaft_runtime_tests {
             !spec_pkts.iter().any(|(pid, _)| matches!(*pid, 0x33 | 0x13)),
             "spectator must not open unopened loot chest"
         );
-        assert!(pending_block_loot()
+        assert!(unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains_key(&ow_block(loot_chest)));
-        assert!(!chests()
+            .has_pending_loot(ow_block(loot_chest)));
+        assert!(unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains_key(&ContainerKey::ow(loot_chest)));
+            .container_items(ow_block(loot_chest))
+            .is_none());
 
         *alice.gm.lock().unwrap_or_else(|e| e.into_inner()) = 0;
         let surv_pkts = use_until_ack(&mut sock_a, loot_chest, 2);
         assert!(surv_pkts.iter().any(|(pid, _)| *pid == 0x33));
-        assert!(!pending_block_loot()
+        assert!(!unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains_key(&ow_block(loot_chest)));
+            .has_pending_loot(ow_block(loot_chest)));
         assert_eq!(
-            chests()
+            unified_block_entities()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .get(&ContainerKey::ow(loot_chest))
+                .container_items(ow_block(loot_chest))
                 .cloned(),
             Some(roll_cart_loot(77777))
         );
@@ -42165,10 +42144,10 @@ mod mineshaft_runtime_tests {
 
         // 3. Ender chest 0x38 open emits 0x08 (action=1, count=1), and break closes with 0x12.
         let emerald = name_to_item("emerald").unwrap();
-        chests()
+        entity_containers()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .entry(ender_container_key(&alice.uuid))
+            .entry(EntityContainerKey::EnderChest(alice.uuid))
             .or_default()
             .insert(0, (emerald, 2, Vec::new()));
         *alice.pos.lock().unwrap_or_else(|e| e.into_inner()) = (2.5, 70.0, 7.5, 0.0, 0.0, true);
@@ -42187,10 +42166,10 @@ mod mineshaft_runtime_tests {
             .unwrap_or_else(|e| e.into_inner())
             .is_none());
         assert_eq!(
-            chests()
+            entity_containers()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .get(&ender_container_key(&alice.uuid))
+                .get(&EntityContainerKey::EnderChest(alice.uuid))
                 .and_then(|m| m.get(&0))
                 .map(|s| (s.0, s.1)),
             Some((emerald, 2))
@@ -42837,10 +42816,10 @@ mod mineshaft_runtime_tests {
             for s in 0..27i16 {
                 full_slots.insert(s, (stone_item, 64, Vec::new()));
             }
-            chests()
+            entity_containers()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(ContainerKey::Cart(uuid_c), full_slots);
+                .insert(EntityContainerKey::Cart(uuid_c), full_slots);
 
             let mut gen = generated_content()
                 .lock()
@@ -43188,19 +43167,19 @@ mod mineshaft_runtime_tests {
         ];
         materialize_generation_payloads_for_dim(DimId::End, end_payloads);
 
-        let loot = pending_block_loot().lock().unwrap_or_else(|e| e.into_inner());
-        assert!(loot.contains_key(&(DimId::Nether, 0, 64, 0)));
-        assert!(loot.contains_key(&(DimId::End, 0, 64, 0)));
-        assert!(!loot.contains_key(&(DimId::Overworld, 0, 64, 0)));
-        drop(loot);
+        let store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        assert!(store.has_pending_loot((DimId::Nether, 0, 64, 0)));
+        assert!(store.has_pending_loot((DimId::End, 0, 64, 0)));
+        assert!(!store.has_pending_loot((DimId::Overworld, 0, 64, 0)));
+        drop(store);
         // Deferred loot chests materialize lazily on first open/unpack, not eagerly at generation.
         assert!(unpack_block_loot_if_needed((DimId::Nether, 0, 64, 0)));
         assert!(unpack_block_loot_if_needed((DimId::End, 0, 64, 0)));
-        let inventories = chests().lock().unwrap_or_else(|e| e.into_inner());
-        assert!(inventories.contains_key(&ContainerKey::at(DimId::Nether, (0, 64, 0))));
-        assert!(inventories.contains_key(&ContainerKey::at(DimId::End, (0, 64, 0))));
-        assert!(!inventories.contains_key(&ContainerKey::ow((0, 64, 0))));
-        drop(inventories);
+        let store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        assert!(store.container_items((DimId::Nether, 0, 64, 0)).is_some());
+        assert!(store.container_items((DimId::End, 0, 64, 0)).is_some());
+        assert!(store.container_items(ow_block((0, 64, 0))).is_none());
+        drop(store);
         let generated = generated_content().lock().unwrap_or_else(|e| e.into_inner());
         assert!(generated.spawners.contains_key(&(DimId::Nether, (1, 64, 0))));
         assert!(generated.spawners.contains_key(&(DimId::Overworld, (3, 64, 0))));
@@ -43284,10 +43263,10 @@ mod mineshaft_runtime_tests {
             generated_brushable_loot_table(DimId::End, pos).as_deref(),
             Some("minecraft:archaeology/ocean_ruin_cold")
         );
-        assert!(!chests().lock().unwrap_or_else(|e| e.into_inner())
-            .contains_key(&ContainerKey::at(DimId::End, pos)));
-        assert!(!pending_block_loot().lock().unwrap_or_else(|e| e.into_inner())
-            .contains_key(&(DimId::End, pos.0, pos.1, pos.2)));
+        assert!(unified_block_entities().lock().unwrap_or_else(|e| e.into_inner())
+            .container_items((DimId::End, pos.0, pos.1, pos.2)).is_none());
+        assert!(!unified_block_entities().lock().unwrap_or_else(|e| e.into_inner())
+            .has_pending_loot((DimId::End, pos.0, pos.1, pos.2)));
     }
 
     #[test]
@@ -46741,19 +46720,19 @@ mod p0_vanilla_parity_tests {
         let diamond = name_to_item("diamond").expect("diamond item");
         for dim in [DimId::Nether, DimId::End] {
             let (x, y, z) = (900 + dim.raw() as i32, 60, 900);
-            let key = ContainerKey::Block((dim, x, y, z));
+            let key = (dim, x, y, z);
             set_block_dim(dim, x, y, z, chest);
-            chests()
+            unified_block_entities()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(key, HashMap::from([(0i16, occupied_stack(diamond, 3))]));
+                .insert_container_items(key, HashMap::from([(0i16, occupied_stack(diamond, 3))]));
             let before = drops().lock().unwrap_or_else(|e| e.into_inner()).len();
             set_block_dim(dim, x, y, z, air);
             assert!(
-                chests()
+                unified_block_entities()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .get(&key)
+                    .container_items(key)
                     .is_none(),
                 "{dim:?} chest entry must not survive its block"
             );
@@ -46786,21 +46765,24 @@ mod p0_vanilla_parity_tests {
         let air = name_to_state("air").unwrap_or(0);
         let dim = DimId::Nether;
         let (x, y, z) = (950, 60, 950);
-        let key = ContainerKey::Block((dim, x, y, z));
-        chests().lock().unwrap_or_else(|e| e.into_inner()).insert(
-            key,
-            HashMap::from([
-                (0i16, occupied_stack(dirt, 7)),
-                (4i16, occupied_stack(item, 1)),
-            ]),
-        );
+        let key = (dim, x, y, z);
+        unified_block_entities()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert_container_items(
+                key,
+                HashMap::from([
+                    (0i16, occupied_stack(dirt, 7)),
+                    (4i16, occupied_stack(item, 1)),
+                ]),
+            );
         let before = drops().lock().unwrap_or_else(|e| e.into_inner()).len();
         retire_block_entity_dim(dim, x, y, z, shulker, air);
         assert!(
-            chests()
+            unified_block_entities()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .get(&key)
+                .container_items(key)
                 .is_none()
         );
         let ds = drops().lock().unwrap_or_else(|e| e.into_inner());
@@ -47165,10 +47147,10 @@ mod placed_item_block_entity_component_tests {
                 set_block_dim(key.0, key.1, key.2, key.3, state);
             }
             for &key in &self.containers {
-                chests()
+                unified_block_entities()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .remove(&ContainerKey::Block(key));
+                    .remove(key);
             }
             for &(dim, pos) in &self.entities {
                 remove_world_block_entity(dim, pos);
@@ -47177,10 +47159,10 @@ mod placed_item_block_entity_component_tests {
     }
 
     fn placed_contents(dim: DimId, pos: (i32, i32, i32)) -> HashMap<i16, Stack> {
-        chests()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&ContainerKey::Block((dim, pos.0, pos.1, pos.2)))
+            .container_items((dim, pos.0, pos.1, pos.2))
             .cloned()
             .unwrap_or_default()
     }
@@ -47550,10 +47532,10 @@ mod loot_source_break_tests {
             let (dim, x, y, z) = self.key;
             set_block_dim(dim, x, y, z, self.previous);
             note_block_update_dim(dim, x, y, z, self.previous);
-            chests()
+            unified_block_entities()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .remove(&ContainerKey::Block(self.key));
+                .remove(self.key);
             world_rng::restore(self.rng);
         }
     }
@@ -47827,8 +47809,8 @@ mod loot_source_break_tests {
         let shulker = cell.place("shulker_box");
         // `BaseContainerBlockEntity.collectImplicitComponents` serializes the
         // container's slots as `minecraft:container`; `chests()` owns them here.
-        chests().lock().unwrap_or_else(|e| e.into_inner()).insert(
-            ContainerKey::Block(cell.key),
+        unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).insert_container_items(
+            cell.key,
             HashMap::from([
                 (0i16, (item("apple"), 2u8, Vec::new())),
                 (9i16, (item("dirt"), 5u8, Vec::new())),
@@ -49815,16 +49797,16 @@ mod wave49_phase7_parity_tests {
         hopper_cart_insert(uuid, diamond, 1, &Vec::new());
 
         let pulled = hopper_pull_dim(dim, bx, by, bz);
-        let in_hopper = chests()
+        let in_hopper = unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&ContainerKey::Block((dim, bx, by, bz)))
+            .container_items((dim, bx, by, bz))
             .and_then(|m| m.get(&0))
             .map(|s| (s.0, s.1));
 
         mobs().lock().unwrap_or_else(|e| e.into_inner()).retain(|m| m.uuid != uuid);
-        chests().lock().unwrap_or_else(|e| e.into_inner()).remove(&ContainerKey::Block((dim, bx, by, bz)));
-        chests().lock().unwrap_or_else(|e| e.into_inner()).remove(&ContainerKey::Cart(uuid));
+        unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).remove((dim, bx, by, bz));
+        entity_containers().lock().unwrap_or_else(|e| e.into_inner()).remove(&EntityContainerKey::Cart(uuid));
         set_block_dim(dim, bx, by, bz, air);
         set_block_dim(dim, bx, by + 1, bz, air);
 
@@ -50117,13 +50099,13 @@ mod wave49_phase7_parity_tests {
             Some("true")
         );
         {
-            let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
-            all.insert(
-                ContainerKey::Block((dim, bx + 8, by + 1, bz)),
+            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            store.insert_container_items(
+                (dim, bx + 8, by + 1, bz),
                 HashMap::from([(0, (diamond, 3, Vec::new()))]),
             );
-            all.insert(
-                ContainerKey::Block((dim, bx + 10, by + 1, bz)),
+            store.insert_container_items(
+                (dim, bx + 10, by + 1, bz),
                 HashMap::from([(0, (diamond, 3, Vec::new()))]),
             );
         }
@@ -50140,23 +50122,26 @@ mod wave49_phase7_parity_tests {
             [f64::from(bx + 10) + 0.5, f64::from(by) + 0.1, f64::from(bz) + 0.5]
         ));
         {
-            let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
+            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
             assert_eq!(
-                all.get(&ContainerKey::Block((dim, bx + 8, by + 1, bz)))
+                store.container_items((dim, bx + 8, by + 1, bz))
                     .and_then(|m| m.get(&0))
                     .map(|s| s.1),
                 Some(2)
             );
             assert_eq!(
-                all.get(&ContainerKey::Block((dim, bx + 10, by + 1, bz)))
+                store.container_items((dim, bx + 10, by + 1, bz))
                     .and_then(|m| m.get(&0))
                     .map(|s| s.1),
                 Some(3)
             );
-            all.remove(&ContainerKey::Block((dim, bx + 8, by + 1, bz)));
-            all.remove(&ContainerKey::Block((dim, bx + 10, by + 1, bz)));
-            all.remove(&ContainerKey::Cart(u1));
-            all.remove(&ContainerKey::Cart(u2));
+            store.remove((dim, bx + 8, by + 1, bz));
+            store.remove((dim, bx + 10, by + 1, bz));
+        }
+        {
+            let mut entities = entity_containers().lock().unwrap_or_else(|e| e.into_inner());
+            entities.remove(&EntityContainerKey::Cart(u1));
+            entities.remove(&EntityContainerKey::Cart(u2));
         }
 
         // 6) Scaffolding BFS cascade collapses pillar + overhang when base breaks.
@@ -51019,16 +51004,16 @@ mod spawn_bonus_chest_tests {
         let reg = breg().expect("vanilla block registry");
         let stone = reg.state_of("minecraft:stone", None);
         let (x, y, z) = (2_700_501, 70, -2_700_501);
-        let key = ContainerKey::at(DimId::Overworld, (x, y, z));
+        let key = (DimId::Overworld, x, y, z);
         // Solid ground under the chest and its four sides, open air above it.
         for (dx, dz) in [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)] {
             set_block_dim(DimId::Overworld, x + dx, y - 1, z + dz, stone);
             set_block_dim(DimId::Overworld, x + dx, y, z + dz, 0);
         }
-        chests()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&key);
+            .remove(key);
 
         assert!(place_spawn_bonus_chest((
             f64::from(x) + 0.5,
@@ -51054,16 +51039,16 @@ mod spawn_bonus_chest_tests {
         // The contents are the datapack table's, so only assert them where the
         // install actually mounts `minecraft:chests/spawn_bonus_chest`.
         if crate::chest_loot::loot_table_available("minecraft:chests/spawn_bonus_chest") {
-            let store = chests().lock().unwrap_or_else(|e| e.into_inner());
+            let store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
             assert!(
-                store.get(&key).is_some_and(|slots| !slots.is_empty()),
+                store.container_items(key).is_some_and(|slots| !slots.is_empty()),
                 "the spawn chest must be filled from its loot table"
             );
         }
-        chests()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&key);
+            .remove(key);
     }
 
     /// The chest is a `RandomizableContainer` in vanilla, so it must stay
@@ -51082,10 +51067,10 @@ mod spawn_bonus_chest_tests {
             container_kind(block_at_dim(DimId::Overworld, x, y, z)).is_some(),
             "the placed cell must answer as a container"
         );
-        chests()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&ContainerKey::at(DimId::Overworld, (x, y, z)));
+            .remove((DimId::Overworld, x, y, z));
     }
 }
 

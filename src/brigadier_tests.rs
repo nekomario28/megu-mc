@@ -236,8 +236,8 @@ fn execute_pipeline_summons_and_stores_in_live_entity_and_block_data() {
     crate::set_block(pos.0, pos.1, pos.2, crate::name_to_state("chest").unwrap());
     let item = crate::name_to_item("stone").unwrap();
     let components = vec![(crate::COMP_CUSTOM_DATA, vec![10, 0])];
-    crate::chests().lock().unwrap_or_else(|e| e.into_inner()).insert(
-        crate::ContainerKey::ow(pos),
+    crate::unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).insert_container_items(
+        crate::ow_block(pos),
         [(0, (item, 1, components.clone()))].into(),
     );
     assert_eq!(
@@ -251,7 +251,7 @@ fn execute_pipeline_summons_and_stores_in_live_entity_and_block_data() {
         "Test passed"
     );
     assert_eq!(
-        crate::chests().lock().unwrap_or_else(|e| e.into_inner())[&crate::ContainerKey::ow(pos)][&0],
+        crate::unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).container_items(crate::ow_block(pos)).unwrap()[&0],
         (item, 8, components)
     );
 }

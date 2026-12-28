@@ -344,7 +344,7 @@ fn clear_live_world_state_for_load() {
     live_raid_mobs().lock().unwrap_or_else(|e| e.into_inner()).clear();
     live_raid_captains().lock().unwrap_or_else(|e| e.into_inner()).clear();
     live_raid_wave_totals().lock().unwrap_or_else(|e| e.into_inner()).clear();
-    chests().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    entity_containers().lock().unwrap_or_else(|e| e.into_inner()).clear();
     unified_block_entities()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -357,10 +357,6 @@ fn clear_live_world_state_for_load() {
     anvil_lock(anvil_entity_chunks()).clear();
     anvil_lock(anvil_entity_tombstones()).clear();
     anvil_lock(anvil_entity_spawns()).clear();
-    pending_block_loot()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clear();
     crops().lock().unwrap_or_else(|e| e.into_inner()).clear();
     *generated_content().lock().unwrap_or_else(|e| e.into_inner()) =
         generated_content::Content::default();
@@ -436,14 +432,6 @@ fn collect_block_entity_chunks() -> Vec<DimChunkKey> {
         out.push((dim, x >> 4, z >> 4));
     }
     out.extend(anvil_lock(unified_block_entities()).chunk_keys());
-    for key in anvil_lock(chests()).keys() {
-        if let ContainerKey::Block((dim, x, _, z)) = *key {
-            out.push((dim, x >> 4, z >> 4));
-        }
-    }
-    for &(dim, x, _, z) in anvil_lock(pending_block_loot()).keys() {
-        out.push((dim, x >> 4, z >> 4));
-    }
     out
 }
 

@@ -826,7 +826,8 @@ struct WorldSnapshot {
     region: crate::RegionSets,
     scheduled_blocks: scheduled_ticks::ScheduledTicks,
     generated_fluids: Option<GeneratedFluidOwner>,
-    pending_block_loot: HashMap<DimBlockPos, PendingBlockLoot>,
+    unified_block_entities: BlockEntityStore,
+    entity_containers: HashMap<EntityContainerKey, HashMap<i16, Stack>>,
     generated_leaves: Vec<worldgen::GeneratedTick>,
     generation_effects: worldgen::GenerationEffectsIsolationSnapshot,
     gen_seq: u64,
@@ -852,7 +853,8 @@ impl WorldSnapshot {
         let generated_fluids = GENERATED_FLUID_OWNER.get().map(|owner| {
             std::mem::replace(&mut *owner.lock().unwrap_or_else(|e| e.into_inner()), GeneratedFluidOwner::new())
         });
-        let pending_block_loot = std::mem::take(&mut *pending_block_loot().lock().unwrap_or_else(|e| e.into_inner()));
+        let unified_block_entities = std::mem::take(&mut *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()));
+        let entity_containers = std::mem::take(&mut *entity_containers().lock().unwrap_or_else(|e| e.into_inner()));
         // Park the worldgen leaf backlog alongside `block_ticks`: the next
         // `scheduled_block_tick` unpacks every pending generated tick, and a backlog
         // accumulated by earlier tests turns an ordinary falling-booking drain into a
@@ -870,7 +872,8 @@ impl WorldSnapshot {
             region,
             scheduled_blocks,
             generated_fluids,
-            pending_block_loot,
+            unified_block_entities,
+            entity_containers,
             generated_leaves,
             generation_effects,
             gen_seq,
@@ -898,8 +901,10 @@ impl std::ops::Drop for WorldSnapshot {
                 .take()
                 .unwrap_or_else(GeneratedFluidOwner::new);
         }
-        *pending_block_loot().lock().unwrap_or_else(|e| e.into_inner()) =
-            std::mem::take(&mut self.pending_block_loot);
+        *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()) =
+            std::mem::take(&mut self.unified_block_entities);
+        *entity_containers().lock().unwrap_or_else(|e| e.into_inner()) =
+            std::mem::take(&mut self.entity_containers);
         // Return the parked leaf backlog to the generator it was drained from. A re-`init`
         // bumps `generation_seq` and swaps the published queues, so leaves parked under a
         // different generator are dropped rather than queued into a world they never
@@ -3679,7 +3684,7 @@ fn water_spread_trace_is_stable_across_the_scheduler_migration() {
 fn hopper_transfer_trace_is_stable_across_the_scheduler_migration() {
     let _world_guard = world_guard();
     let old_hoppers = std::mem::take(&mut *hoppers().lock().unwrap_or_else(|e| e.into_inner()));
-    let old_chests = std::mem::take(&mut *chests().lock().unwrap_or_else(|e| e.into_inner()));
+    let old_unified = std::mem::take(&mut *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()));
     let old_forced = std::mem::take(&mut *forceloaded().lock().unwrap_or_else(|e| e.into_inner()));
     let old_tick = TICK.swap(1, Ordering::Relaxed);
     let old_index = TICK_IDX.swap(0, Ordering::Relaxed);
@@ -3693,25 +3698,23 @@ fn hopper_transfer_trace_is_stable_across_the_scheduler_migration() {
     set_block(0, hy - 1, 0, chest_st);
     hoppers().lock().unwrap_or_else(|e| e.into_inner()).insert((0, hy, 0));
     let item = name_to_item("raw_iron").unwrap_or(1);
-    chests()
+    unified_block_entities()
         .lock()
         .unwrap()
-        .entry(ContainerKey::ow((0, hy, 0)))
-        .or_default()
+        .container_items_or_insert(ow_block((0, hy, 0)))
         .insert(0, (item, 3, Vec::new()));
     let mut trace: Vec<(u8, u8)> = Vec::new();
     for _ in 0..24 {
         game_tick(|_, tick| tick());
-        let own = chests()
+        let store = unified_block_entities()
             .lock()
-            .unwrap()
-            .get(&ContainerKey::ow((0, hy, 0)))
+            .unwrap_or_else(|e| e.into_inner());
+        let own = store
+            .container_items(ow_block((0, hy, 0)))
             .map(|m| m.values().map(|v| v.1).sum::<u8>())
             .unwrap_or(0);
-        let dst = chests()
-            .lock()
-            .unwrap()
-            .get(&ContainerKey::ow((0, hy - 1, 0)))
+        let dst = store
+            .container_items(ow_block((0, hy - 1, 0)))
             .map(|m| m.values().map(|v| v.1).sum::<u8>())
             .unwrap_or(0);
         trace.push((own, dst));
@@ -3720,7 +3723,7 @@ fn hopper_transfer_trace_is_stable_across_the_scheduler_migration() {
     set_block(0, hy, 0, 0);
     set_block(0, hy - 1, 0, 0);
     *hoppers().lock().unwrap_or_else(|e| e.into_inner()) = old_hoppers;
-    *chests().lock().unwrap_or_else(|e| e.into_inner()) = old_chests;
+    *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()) = old_unified;
     *forceloaded().lock().unwrap_or_else(|e| e.into_inner()) = old_forced;
     TICK.store(old_tick, Ordering::Relaxed);
     TICK_IDX.store(old_index, Ordering::Relaxed);
@@ -5406,41 +5409,41 @@ fn a_broken_chest_leaves_no_orphan_entry_across_a_save_and_load() {
     let stack = (name_to_item("iron_ingot").unwrap(), 5, vec![(2, vec![0])]);
     for (pos, name) in [(broken, "chest"), (live, "chest"), (barrel, "barrel")] {
         set_block(pos.0, pos.1, pos.2, name_to_state(name).unwrap());
-        chests()
+        unified_block_entities()
             .lock()
             .unwrap()
-            .entry(ContainerKey::ow(pos))
-            .or_default()
+            .container_items_or_insert(ow_block(pos))
             .insert(0, stack.clone());
     }
     set_block(broken.0, broken.1, broken.2, 0);
     assert!(
-        !chests().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&ContainerKey::ow(broken)),
+        unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).container_items(ow_block(broken)).is_none(),
         "cleanup on break"
     );
     let dir = temp_world_dir("broken-chest");
     save_world_in(&dir.0).unwrap();
     world().clear();
-    chests().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).clear();
     drops().lock().unwrap_or_else(|e| e.into_inner()).clear();
     load_world_in(&dir.0).unwrap();
     assert_eq!(
         block_at(live.0, live.1, live.2),
         name_to_state("chest").unwrap()
     );
-    let containers = chests().lock().unwrap_or_else(|e| e.into_inner()).clone();
-    assert_eq!(containers.len(), 2);
+    let store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(store.container_count(), 2);
     assert!(
-        !containers.contains_key(&ContainerKey::ow(broken)),
+        store.container_items(ow_block(broken)).is_none(),
         "broken contents must not resurrect"
     );
     for pos in [live, barrel] {
         assert_eq!(
-            containers.get(&ContainerKey::ow(pos)).and_then(|slots| slots.get(&0)),
+            store.container_items(ow_block(pos)).and_then(|slots| slots.get(&0)),
             Some(&stack)
         );
         assert!(container_kind(block_at(pos.0, pos.1, pos.2)).is_some());
     }
+    drop(store);
     let ground = drops().lock().unwrap_or_else(|e| e.into_inner());
     assert_eq!(
         ground.len(),
@@ -8091,11 +8094,10 @@ fn a_chest_state_change_keeps_its_contents() {
     let pos: BlockPos = (40, 160, 40);
     set_block(pos.0, pos.1, pos.2, chest_state("chest"));
     let stack: Stack = (name_to_item("iron_ingot").expect("iron"), 7, Vec::new());
-    chests()
+    unified_block_entities()
         .lock()
         .unwrap()
-        .entry(ContainerKey::ow(pos))
-        .or_default()
+        .container_items_or_insert(ow_block(pos))
         .insert(0, stack.clone());
     let dropped = drops().lock().unwrap_or_else(|e| e.into_inner()).len();
     for (prop, value) in [("waterlogged", "true"), ("facing", "east"), ("type", "left")] {
@@ -8104,10 +8106,10 @@ fn a_chest_state_change_keeps_its_contents() {
         assert_ne!(next, current, "{prop} must move the chest's state");
         set_block(pos.0, pos.1, pos.2, next);
         assert_eq!(
-            chests()
+            unified_block_entities()
                 .lock()
                 .unwrap()
-                .get(&ContainerKey::ow(pos))
+                .container_items(ow_block(pos))
                 .and_then(|slots| slots.get(&0)),
             Some(&stack),
             "{prop} changed the state, not the block, so the contents must stay"
@@ -8119,7 +8121,7 @@ fn a_chest_state_change_keeps_its_contents() {
         "no state change may drop the contents"
     );
     // The break itself does drop, so take the map entry out before clearing the block.
-    chests().lock().unwrap_or_else(|e| e.into_inner()).remove(&ContainerKey::ow(pos));
+    unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).remove(ow_block(pos));
     set_block(pos.0, pos.1, pos.2, 0);
 }
 
@@ -8426,14 +8428,14 @@ fn breaking_a_chest_drops_each_stack_once_and_leaves_no_entry() {
     slots.insert(0, (iron, 5, Vec::new()));
     slots.insert(7, (gold, 2, Vec::new()));
     slots.insert(9, (0, 0, Vec::new()));
-    chests()
+    unified_block_entities()
         .lock()
         .unwrap()
-        .insert(ContainerKey::ow(pos), slots);
+        .insert_container_items(ow_block(pos), slots);
     let before = drops().lock().unwrap_or_else(|e| e.into_inner()).len();
     set_block(pos.0, pos.1, pos.2, 0);
     assert!(
-        !chests().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&ContainerKey::ow(pos)),
+        unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).container_items(ow_block(pos)).is_none(),
         "no container entry may outlive the block"
     );
     assert!(
@@ -8488,17 +8490,16 @@ fn chest_pairing_states_and_contents_survive_a_save_and_load() {
         (right, (gold, 1, Vec::new())),
         (lone, (diamond, 3, Vec::new())),
     ] {
-        chests()
+        unified_block_entities()
             .lock()
             .unwrap()
-            .entry(ContainerKey::ow(pos))
-            .or_default()
+            .container_items_or_insert(ow_block(pos))
             .insert(0, stack);
     }
     let dir = temp_world_dir("chest-pairing");
     save_world_in(&dir.0).unwrap();
     world().clear();
-    chests().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).clear();
     drops().lock().unwrap_or_else(|e| e.into_inner()).clear();
     load_world_in(&dir.0).unwrap();
     assert_eq!(
@@ -8512,31 +8513,27 @@ fn chest_pairing_states_and_contents_survive_a_save_and_load() {
         Some((right, left)),
         "the pair is re-derived from the reloaded states"
     );
-    let containers = chests().lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let keys: HashSet<ContainerKey> = containers.keys().copied().collect();
+    let containers: HashMap<DimBlockPos, HashMap<i16, Stack>> = {
+        let store = unified_block_entities()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        store
+            .chunk_keys()
+            .flat_map(|(d, cx, cz)| store.iter_containers_in_chunk(d, cx, cz))
+            .map(|(k, _, items)| (k, items.clone()))
+            .collect()
+    };
+    let keys: HashSet<DimBlockPos> = containers.keys().copied().collect();
     assert_eq!(
         keys,
-        HashSet::from([
-            ContainerKey::ow(left),
-            ContainerKey::ow(right),
-            ContainerKey::ow(lone),
-        ]),
+        HashSet::from([ow_block(left), ow_block(right), ow_block(lone)]),
         "exactly the three chests: no phantom key and no persisted viewer count"
     );
-    assert_eq!(
-        containers[&ContainerKey::ow(left)].get(&0),
-        Some(&(iron, 4, Vec::new()))
-    );
-    assert_eq!(
-        containers[&ContainerKey::ow(right)].get(&0),
-        Some(&(gold, 1, Vec::new()))
-    );
-    assert_eq!(
-        containers[&ContainerKey::ow(lone)].get(&0),
-        Some(&(diamond, 3, Vec::new()))
-    );
+    assert_eq!(containers[&ow_block(left)].get(&0), Some(&(iron, 4, Vec::new())));
+    assert_eq!(containers[&ow_block(right)].get(&0), Some(&(gold, 1, Vec::new())));
+    assert_eq!(containers[&ow_block(lone)].get(&0), Some(&(diamond, 3, Vec::new())));
     for cell in [left, right, lone] {
-        chests().lock().unwrap_or_else(|e| e.into_inner()).remove(&ContainerKey::ow(cell));
+        unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).remove(ow_block(cell));
         set_block(cell.0, cell.1, cell.2, 0);
     }
     drops().lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -8809,13 +8806,9 @@ fn chest_contract_multi_viewer_broadcast_changes() {
     let s_iron: Stack = (iron, 7, Vec::new());
     let s_gold: Stack = (gold, 4, Vec::new());
     {
-        let mut all = chests().lock().unwrap_or_else(|e| e.into_inner());
-        all.entry(ContainerKey::ow(right))
-            .or_default()
-            .insert(3, s_iron.clone());
-        all.entry(ContainerKey::ow(left))
-            .or_default()
-            .insert(5, s_gold.clone());
+        let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        store.container_items_or_insert(ow_block(right)).insert(3, s_iron.clone());
+        store.container_items_or_insert(ow_block(left)).insert(5, s_gold.clone());
     }
     chest_viewer_tick_on(&audience);
     // The open 0x13 consumed stateId 1 (`sendInitial` -> incrementStateId),
@@ -8832,11 +8825,10 @@ fn chest_contract_multi_viewer_broadcast_changes() {
     );
 
     // Viewer 1 takes slot 32 via click (`send_chest_slot`), so only viewer 2 gets tick diff.
-    chests()
+    unified_block_entities()
         .lock()
         .unwrap()
-        .entry(ContainerKey::ow(left))
-        .or_default()
+        .container_items_or_insert(ow_block(left))
         .remove(&5);
     let empty: Stack = (0, 0, Vec::new());
     send_chest_slot(&v1, 32, &empty);
@@ -8855,7 +8847,7 @@ fn chest_contract_multi_viewer_broadcast_changes() {
     );
 
     for cell in [right, left, other] {
-        chests().lock().unwrap_or_else(|e| e.into_inner()).remove(&ContainerKey::ow(cell));
+        unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).remove(ow_block(cell));
         set_block(cell.0, cell.1, cell.2, 0);
     }
 }
@@ -9060,21 +9052,21 @@ fn chest_contract_3d_block_loot_stays_lazy_until_first_open() {
     materialize_generation_payloads(payloads);
 
     assert!(
-        !chests().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&ContainerKey::ow(chest_pos)),
+        unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).container_items(ow_block(chest_pos)).is_none(),
         "placed chest with LootTable must remain unmaterialized before first open"
     );
     assert!(
-        !chests().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&ContainerKey::ow(save_pos)),
+        unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).container_items(ow_block(save_pos)).is_none(),
         "placed barrel with LootTable must remain unmaterialized before first open"
     );
 
     // Save and reload before opening preserves unexpanded LootTable+LootTableSeed.
     let dir = temp_world_dir("lazy-loot");
     save_world_in(&dir.0).unwrap();
-    chests().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).clear();
     load_world_in(&dir.0).unwrap();
     assert!(
-        !chests().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&ContainerKey::ow(save_pos)),
+        unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).container_items(ow_block(save_pos)).is_none(),
         "save/reload before opening must not expand LootTable early"
     );
 
@@ -9090,15 +9082,14 @@ fn chest_contract_3d_block_loot_stays_lazy_until_first_open() {
     );
     let expected_chest = roll_cart_loot(424242);
     assert_eq!(
-        chests().lock().unwrap_or_else(|e| e.into_inner()).get(&ContainerKey::ow(chest_pos)).cloned(),
+        unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).container_items(ow_block(chest_pos)).cloned(),
         Some(expected_chest.clone())
     );
     // Clearing slot 0 and re-opening must NOT re-roll the loot table.
-    chests()
+    unified_block_entities()
         .lock()
         .unwrap()
-        .entry(ContainerKey::ow(chest_pos))
-        .or_default()
+        .container_items_or_insert(ow_block(chest_pos))
         .clear();
     open_chest_for_client(
         &viewer,
@@ -9108,10 +9099,10 @@ fn chest_contract_3d_block_loot_stays_lazy_until_first_open() {
         "Chest",
     );
     assert!(
-        chests()
+        unified_block_entities()
             .lock()
             .unwrap()
-            .get(&ContainerKey::ow(chest_pos))
+            .container_items(ow_block(chest_pos))
             .unwrap()
             .is_empty(),
         "loot table must clear after first unpack and not refill on second open"
@@ -9126,7 +9117,7 @@ fn chest_contract_3d_block_loot_stays_lazy_until_first_open() {
         "Barrel",
     );
     assert_eq!(
-        chests().lock().unwrap_or_else(|e| e.into_inner()).get(&ContainerKey::ow(save_pos)).cloned(),
+        unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).container_items(ow_block(save_pos)).cloned(),
         Some(roll_cart_loot(13579))
     );
 
@@ -9196,8 +9187,8 @@ fn chest_contract_3d_block_loot_stays_lazy_until_first_open() {
         &HashMap::new(),
         "Chest",
     );
-    let rolled_a = chests().lock().unwrap_or_else(|e| e.into_inner()).get(&ContainerKey::ow(seed_a)).cloned();
-    let rolled_b = chests().lock().unwrap_or_else(|e| e.into_inner()).get(&ContainerKey::ow(seed_b)).cloned();
+    let rolled_a = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).container_items(ow_block(seed_a)).cloned();
+    let rolled_b = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).container_items(ow_block(seed_b)).cloned();
     assert!(rolled_a.as_ref().is_some_and(|m| !m.is_empty()));
     assert_eq!(
         rolled_a, rolled_b,
@@ -9206,7 +9197,7 @@ fn chest_contract_3d_block_loot_stays_lazy_until_first_open() {
     loot_tables().lock().unwrap_or_else(|e| e.into_inner()).remove(custom_table);
 
     for pos in [chest_pos, save_pos, break_pos, seed_a, seed_b] {
-        chests().lock().unwrap_or_else(|e| e.into_inner()).remove(&ContainerKey::ow(pos));
+        unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).remove(ow_block(pos));
         set_block(pos.0, pos.1, pos.2, 0);
     }
 }
@@ -9469,10 +9460,10 @@ fn chest_contract_3d_ender_chest_emits_block_event_and_invalidates_on_break() {
 
     // Personal ender chest contents survive breaking ender_a, while open windows on ender_a close.
     let diamond = name_to_item("diamond").unwrap();
-    chests()
+    entity_containers()
         .lock()
         .unwrap()
-        .entry(ender_container_key(&v1.uuid))
+        .entry(EntityContainerKey::EnderChest(v1.uuid))
         .or_default()
         .insert(0, (diamond, 3, Vec::new()));
     let _ = frames_on(&mut r1);
@@ -9494,17 +9485,17 @@ fn chest_contract_3d_ender_chest_emits_block_event_and_invalidates_on_break() {
         "v1 receives ClientboundContainerClosePacket"
     );
     assert_eq!(
-        chests()
+        entity_containers()
             .lock()
             .unwrap()
-            .get(&ender_container_key(&v1.uuid))
+            .get(&EntityContainerKey::EnderChest(v1.uuid))
             .and_then(|m| m.get(&0))
             .cloned(),
         Some((diamond, 3, Vec::new())),
         "breaking an ender chest must preserve player's personal ender inventory"
     );
 
-    chests().lock().unwrap_or_else(|e| e.into_inner()).remove(&ender_container_key(&v1.uuid));
+    entity_containers().lock().unwrap_or_else(|e| e.into_inner()).remove(&EntityContainerKey::EnderChest(v1.uuid));
     set_block(ender_b.0, ender_b.1, ender_b.2, 0);
 }
 

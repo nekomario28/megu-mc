@@ -53,11 +53,9 @@ struct ParkedMob {
 #[derive(Default)]
 struct EvictedChunkArchive {
     edits: HashMap<u32, u32>,
-    chests: Vec<(DimBlockPos, HashMap<i16, Stack>)>,
     unified_entities: Vec<(DimBlockPos, BlockEntity)>,
     anvil_records: Vec<(DimBlockPos, AnvilNbt)>,
     crops: Vec<(DimBlockPos, u8)>,
-    pending_loot: Vec<(DimBlockPos, PendingBlockLoot)>,
     mobs: Vec<ParkedMob>,
     drops: Vec<Drop>,
 }
@@ -67,11 +65,9 @@ impl EvictedChunkArchive {
     /// is not parked.
     fn has_records(&self) -> bool {
         !(self.edits.is_empty()
-            && self.chests.is_empty()
             && self.unified_entities.is_empty()
             && self.anvil_records.is_empty()
             && self.crops.is_empty()
-            && self.pending_loot.is_empty()
             && self.mobs.is_empty()
             && self.drops.is_empty())
     }
@@ -80,10 +76,7 @@ impl EvictedChunkArchive {
     /// record, so `block_entities_unloaded` counts the same cells a later
     /// flush would write.
     fn block_entity_records(&self) -> usize {
-        self.chests.len()
-            + self.unified_entities.len()
-            + self.anvil_records.len()
-            + self.pending_loot.len()
+        self.unified_entities.len() + self.anvil_records.len()
     }
 }
 
@@ -185,21 +178,11 @@ fn live_chunk_is_ticketed(dim: DimId, cx: i32, cz: i32) -> bool {
 fn live_chunk_has_records(dim: DimId, cx: i32, cz: i32) -> bool {
     let in_chunk = |x: i32, z: i32| x >> 4 == cx && z >> 4 == cz;
     let block_in_chunk = |&(d, x, _, z): &DimBlockPos| d == dim && in_chunk(x, z);
-    chests()
+    unified_block_entities()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .keys()
-        .any(|key| matches!(key, ContainerKey::Block(pos) if block_in_chunk(pos)))
-        || unified_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .has_in_chunk(dim, cx, cz)
+        .has_in_chunk(dim, cx, cz)
         || anvil_block_entities()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .keys()
-            .any(block_in_chunk)
-        || pending_block_loot()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .keys()
@@ -211,16 +194,6 @@ fn live_chunk_has_records(dim: DimId, cx: i32, cz: i32) -> bool {
 fn live_resident_chunks() -> HashSet<DimChunkKey> {
     let mut out: HashSet<DimChunkKey> = world().keys().into_iter().collect();
     let block_chunk = |&(d, x, _, z): &DimBlockPos| (d, x >> 4, z >> 4);
-    out.extend(
-        chests()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .keys()
-            .filter_map(|key| match key {
-                ContainerKey::Block(pos) => Some(block_chunk(pos)),
-                ContainerKey::Cart(_) => None,
-            }),
-    );
     // One store per statement: an array literal of `keys()` copies would keep
     // every block-entity store locked until the whole `for` finished.
     out.extend(
@@ -238,13 +211,6 @@ fn live_resident_chunks() -> HashSet<DimChunkKey> {
     );
     out.extend(
         crops()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .keys()
-            .map(block_chunk),
-    );
-    out.extend(
-        pending_block_loot()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .keys()
@@ -289,21 +255,6 @@ fn park_evicted_chunk(dim: DimId, cx: i32, cz: i32) -> EvictedChunkArchive {
             .unwrap_or_default(),
         ..EvictedChunkArchive::default()
     };
-    {
-        let mut store = chests().lock().unwrap_or_else(|e| e.into_inner());
-        let keys: Vec<ContainerKey> = store
-            .keys()
-            .copied()
-            .filter(|key| {
-                matches!(key, ContainerKey::Block((d, x, _, z)) if *d == dim && in_chunk(*x, *z))
-            })
-            .collect();
-        for key in keys {
-            if let (ContainerKey::Block(pos), Some(slots)) = (key, store.remove(&key)) {
-                archive.chests.push((pos, slots));
-            }
-        }
-    }
     archive.unified_entities = {
         let mut store = unified_block_entities()
             .lock()
@@ -341,21 +292,6 @@ fn park_evicted_chunk(dim: DimId, cx: i32, cz: i32) -> EvictedChunkArchive {
         for key in keys {
             if let Some(age) = store.remove(&key) {
                 archive.crops.push((key, age));
-            }
-        }
-    }
-    {
-        let mut store = pending_block_loot()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let keys: Vec<DimBlockPos> = store
-            .keys()
-            .copied()
-            .filter(|&(d, x, _, z)| d == dim && in_chunk(x, z))
-            .collect();
-        for key in keys {
-            if let Some(loot) = store.remove(&key) {
-                archive.pending_loot.push((key, loot));
             }
         }
     }
@@ -629,12 +565,6 @@ fn rehydrate_evicted_chunk(dim: DimId, cx: i32, cz: i32) -> bool {
         if !archive.edits.is_empty() {
             world().insert((dim, cx, cz), archive.edits);
         }
-        for (pos, slots) in archive.chests {
-            chests()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(ContainerKey::Block(pos), slots);
-        }
         if !archive.unified_entities.is_empty() {
             let mut wake_furnaces = Vec::new();
             {
@@ -663,12 +593,6 @@ fn rehydrate_evicted_chunk(dim: DimId, cx: i32, cz: i32) -> bool {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(pos, age);
-        }
-        for (pos, loot) in archive.pending_loot {
-            pending_block_loot()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(pos, loot);
         }
         for parked in archive.mobs {
             let eid = parked.mob.eid;

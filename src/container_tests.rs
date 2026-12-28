@@ -503,18 +503,18 @@ fn container_loot_roll_stays_inside_the_block_its_table_came_from() {
             },
         )]);
         assert!(
-            !chests().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&ContainerKey::ow(pos)),
+            unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).container_items(ow_block(pos)).is_none(),
             "{kind:?} LootTable stays unmaterialized before unpack"
         );
         assert!(
-            pending_block_loot().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&ow_block(pos)),
-            "{kind:?} LootTable staged in pending_block_loot"
+            unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).has_pending_loot(ow_block(pos)),
+            "{kind:?} LootTable staged as pending loot"
         );
         assert!(unpack_block_loot_if_needed(ow_block(pos)));
-        let slots = chests()
+        let slots = unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&ContainerKey::ow(pos))
+            .container_items(ow_block(pos))
             .cloned()
             .expect("a container entry is created on unpack");
         assert!(!slots.is_empty(), "{kind:?} wrote its roll");
@@ -524,8 +524,7 @@ fn container_loot_roll_stays_inside_the_block_its_table_came_from() {
                 "{kind:?} cannot hold slot {slot} (highest is {highest})"
             );
         }
-        chests().lock().unwrap_or_else(|e| e.into_inner()).remove(&ContainerKey::ow(pos));
-        pending_block_loot().lock().unwrap_or_else(|e| e.into_inner()).remove(&ow_block(pos));
+        unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).remove(ow_block(pos));
     }
     // A furnace's table names the furnace store, never the chest store.
     let furnace_pos = (6, 70, 6);
@@ -539,11 +538,12 @@ fn container_loot_roll_stays_inside_the_block_its_table_came_from() {
         },
     )]);
     assert!(
-        !chests()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains_key(&ContainerKey::ow(furnace_pos)),
-        "a furnace's loot belongs in unified_block_entities(), not chests()"
+            .container_items(ow_block(furnace_pos))
+            .is_none(),
+        "a furnace's loot belongs in BlockEntity::Furnace, not BlockEntity::Container"
     );
     assert!(unified_block_entities()
         .lock()

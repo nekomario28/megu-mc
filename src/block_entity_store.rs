@@ -239,46 +239,107 @@ pub(crate) enum ContainerBeKind {
     ShulkerBox,
 }
 
+impl ContainerBeKind {
+    pub(crate) fn from_block_name(name: &str) -> Self {
+        match name.strip_prefix("minecraft:").unwrap_or(name) {
+            "trapped_chest" => Self::TrappedChest,
+            "barrel" => Self::Barrel,
+            "dispenser" => Self::Dispenser,
+            "dropper" => Self::Dropper,
+            "hopper" => Self::Hopper,
+            n if n == "shulker_box" || n.ends_with("_shulker_box") => Self::ShulkerBox,
+            _ => Self::Chest,
+        }
+    }
+
+    pub(crate) fn from_live_block(pos: DimBlockPos) -> Self {
+        breg()
+            .map(|reg| Self::from_block_name(reg.name_of(block_at_cached_dim(pos.0, pos.1, pos.2, pos.3))))
+            .unwrap_or(Self::Chest)
+    }
+
+    pub(crate) fn vanilla_id(self) -> &'static str {
+        match self {
+            Self::Chest => "minecraft:chest",
+            Self::TrappedChest => "minecraft:trapped_chest",
+            Self::Barrel => "minecraft:barrel",
+            Self::Dispenser => "minecraft:dispenser",
+            Self::Dropper => "minecraft:dropper",
+            Self::Hopper => "minecraft:hopper",
+            Self::ShulkerBox => "minecraft:shulker_box",
+        }
+    }
+
+    fn to_gen_kind(self) -> crate::generation_payload::ContainerKind {
+        use crate::generation_payload::ContainerKind;
+        match self {
+            Self::Chest | Self::TrappedChest => ContainerKind::Chest,
+            Self::Barrel | Self::ShulkerBox => ContainerKind::BlockContainer(27),
+            Self::Dispenser | Self::Dropper => ContainerKind::BlockContainer(9),
+            Self::Hopper => ContainerKind::BlockContainer(5),
+        }
+    }
+}
+
+/// Container payload state: either materialized live `Items` or an unrolled
+/// `LootTable` + optional `LootTableSeed`. Carrying both at once is
+/// unrepresentable by construction.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ContainerContents {
+    Items(HashMap<i16, Stack>),
+    PendingLoot {
+        kind: crate::generation_payload::ContainerKind,
+        table: String,
+        seed: Option<i64>,
+    },
+}
+
+impl Default for ContainerContents {
+    fn default() -> Self {
+        Self::Items(HashMap::new())
+    }
+}
+
 /// One container block entity: chest/trapped chest/barrel/dispenser/dropper/
-/// hopper/shulker box. The legacy `CHESTS` map keyed these only by position and
-/// derived the concrete Vanilla id from the block; the unified store carries the
-/// id structurally so Anvil NBT round-trips without a block lookup.
+/// hopper/shulker box.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct UnifiedContainerBe {
     pub(crate) kind: ContainerBeKind,
-    pub(crate) items: HashMap<i16, Stack>,
-    pub(crate) loot_table: Option<String>,
-    pub(crate) loot_seed: i64,
+    pub(crate) contents: ContainerContents,
 }
 
 impl UnifiedContainerBe {
     fn decode_payload(tag: &Tag, kind: ContainerBeKind) -> Option<Self> {
-        let items = match tag.get("Items") {
-            None => HashMap::new(),
-            Some(items) => items_nbt_to_stacks(items).ok()?,
+        let contents = if let Some(items) = tag.get("Items") {
+            ContainerContents::Items(items_nbt_to_stacks(items).ok()?)
+        } else if let Some(Tag::String(value)) = tag.get("LootTable") {
+            let table = value.to_utf8().ok()?.to_string();
+            let seed = tag.get("LootTableSeed").and_then(nbt_int_val);
+            ContainerContents::PendingLoot {
+                kind: kind.to_gen_kind(),
+                table,
+                seed,
+            }
+        } else if tag.get("LootTable").is_some() {
+            return None;
+        } else {
+            ContainerContents::Items(HashMap::new())
         };
-        let loot_table = match tag.get("LootTable") {
-            None => None,
-            Some(Tag::String(value)) => Some(value.to_utf8().ok()?.to_string()),
-            Some(_) => return None,
-        };
-        let loot_seed = be_num(tag, "LootTableSeed", 0)?;
-        Some(Self {
-            kind,
-            items,
-            loot_table,
-            loot_seed,
-        })
+        Some(Self { kind, contents })
     }
 
     fn encode_payload(&self) -> Tag {
         let mut fields = BlockEntityNbtFields::new();
-        block_entity_put(&mut fields, "Items", stacks_to_items_nbt(&self.items));
-        if let Some(table) = &self.loot_table {
-            block_entity_put(&mut fields, "LootTable", block_entity_string(table));
-        }
-        if self.loot_seed != 0 {
-            block_entity_put(&mut fields, "LootTableSeed", Tag::Long(self.loot_seed));
+        match &self.contents {
+            ContainerContents::Items(items) => {
+                block_entity_put(&mut fields, "Items", stacks_to_items_nbt(items));
+            }
+            ContainerContents::PendingLoot { table, seed, .. } => {
+                block_entity_put(&mut fields, "LootTable", block_entity_string(table));
+                if let Some(seed) = seed {
+                    block_entity_put(&mut fields, "LootTableSeed", Tag::Long(*seed));
+                }
+            }
         }
         Tag::Compound(fields)
     }
@@ -646,15 +707,7 @@ pub(crate) enum BlockEntity {
 impl BlockEntity {
     pub(crate) fn vanilla_id(&self) -> &'static str {
         match self {
-            Self::Container(container) => match container.kind {
-                ContainerBeKind::Chest => "minecraft:chest",
-                ContainerBeKind::TrappedChest => "minecraft:trapped_chest",
-                ContainerBeKind::Barrel => "minecraft:barrel",
-                ContainerBeKind::Dispenser => "minecraft:dispenser",
-                ContainerBeKind::Dropper => "minecraft:dropper",
-                ContainerBeKind::Hopper => "minecraft:hopper",
-                ContainerBeKind::ShulkerBox => "minecraft:shulker_box",
-            },
+            Self::Container(container) => container.kind.vanilla_id(),
             Self::Furnace(furnace) => match furnace.kind {
                 FurnaceBeKind::Furnace => "minecraft:furnace",
                 FurnaceBeKind::BlastFurnace => "minecraft:blast_furnace",
@@ -908,8 +961,10 @@ impl BlockEntity {
     pub(crate) fn break_spill_items(&self) -> Vec<Stack> {
         match self {
             Self::Container(container) => {
-                let mut slots: Vec<(i16, Stack)> = container
-                    .items
+                let ContainerContents::Items(items) = &container.contents else {
+                    return Vec::new();
+                };
+                let mut slots: Vec<(i16, Stack)> = items
                     .iter()
                     .filter(|(_, stack)| stack.1 > 0)
                     .map(|(&slot, stack)| (slot, stack.clone()))
@@ -1335,13 +1390,17 @@ pub(crate) struct RetiredBlockEntity {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct BlockEntityStore {
     entries: HashMap<DimBlockPos, BlockEntity>,
+    /// Live block-container inventories stored out-of-line from `BlockEntity`
+    /// so every chest/barrel/hopper avoids giant-enum padding and hot tick
+    /// loops skip static storage. Mutually exclusive with `entries` at any
+    /// `pos` (including `ContainerContents::PendingLoot`), indexed together in
+    /// `chunk_index`.
+    containers: HashMap<DimBlockPos, (ContainerBeKind, HashMap<i16, Stack>)>,
     /// Optional owning block id for entries materialized through `at()` /
     /// `insert_with_block()`. Same-block property writes preserve the entry;
     /// block-identity changes evict it on sight or during `discover()`.
     block_ids: HashMap<DimBlockPos, i32>,
-    /// `entries` positions bucketed by chunk. Every mutator keeps this index
-    /// exact: `insert` adds once, `remove` drops the position and prunes an
-    /// empty bucket, `remove_chunk` removes the bucket, `clear` clears both.
+    /// `entries` + `containers` positions bucketed by chunk.
     chunk_index: HashMap<DimChunkKey, Vec<DimBlockPos>>,
     chunk_versions: HashMap<DimChunkKey, u64>,
     scanned_at: u64,
@@ -1358,11 +1417,11 @@ impl BlockEntityStore {
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.entries.len()
+        self.entries.len() + self.containers.len()
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.is_empty() && self.containers.is_empty()
     }
 
     pub(crate) fn get(&self, pos: DimBlockPos) -> Option<&BlockEntity> {
@@ -1382,14 +1441,32 @@ impl BlockEntityStore {
         }
     }
 
+    fn take_any(&mut self, pos: DimBlockPos) -> Option<BlockEntity> {
+        self.entries.remove(&pos).or_else(|| {
+            self.containers.remove(&pos).map(|(kind, items)| {
+                BlockEntity::Container(UnifiedContainerBe {
+                    kind,
+                    contents: ContainerContents::Items(items),
+                })
+            })
+        })
+    }
+
     pub(crate) fn insert(&mut self, pos: DimBlockPos, entity: BlockEntity) -> Option<BlockEntity> {
         self.block_ids.remove(&pos);
-        let previous = self.entries.insert(pos, entity);
-        let chunk = Self::chunk_of(pos);
-        let bucket = self.chunk_index.entry(chunk).or_default();
-        if !bucket.contains(&pos) {
-            bucket.push(pos);
+        let previous = self.take_any(pos);
+        match entity {
+            BlockEntity::Container(UnifiedContainerBe {
+                kind,
+                contents: ContainerContents::Items(items),
+            }) => {
+                self.containers.insert(pos, (kind, items));
+            }
+            other => {
+                self.entries.insert(pos, other);
+            }
         }
+        self.index_add(pos);
         self.version = self.version.wrapping_add(1);
         previous
     }
@@ -1408,7 +1485,7 @@ impl BlockEntityStore {
     }
 
     pub(crate) fn remove(&mut self, pos: DimBlockPos) -> Option<BlockEntity> {
-        let removed = self.entries.remove(&pos)?;
+        let removed = self.take_any(pos)?;
         self.block_ids.remove(&pos);
         self.index_drop(pos);
         self.version = self.version.wrapping_add(1);
@@ -1553,6 +1630,23 @@ impl BlockEntityStore {
             .filter_map(move |&pos| self.entries.get(&pos).map(|entity| (pos, entity)))
     }
 
+    pub(crate) fn iter_containers_in_chunk(
+        &self,
+        dim: DimId,
+        cx: i32,
+        cz: i32,
+    ) -> impl Iterator<Item = (DimBlockPos, ContainerBeKind, &HashMap<i16, Stack>)> + '_ {
+        self.chunk_index
+            .get(&(dim, cx, cz))
+            .into_iter()
+            .flatten()
+            .filter_map(move |&pos| {
+                self.containers
+                    .get(&pos)
+                    .map(|(kind, items)| (pos, *kind, items))
+            })
+    }
+
     pub(crate) fn remove_chunk(
         &mut self,
         dim: DimId,
@@ -1565,7 +1659,7 @@ impl BlockEntityStore {
         let mut removed = Vec::with_capacity(positions.len());
         for pos in positions {
             self.block_ids.remove(&pos);
-            if let Some(entity) = self.entries.remove(&pos) {
+            if let Some(entity) = self.take_any(pos) {
                 removed.push((pos, entity));
             }
         }
@@ -1576,8 +1670,13 @@ impl BlockEntityStore {
     }
 
     pub(crate) fn clear(&mut self) {
-        if !self.entries.is_empty() || !self.chunk_index.is_empty() || !self.block_ids.is_empty() {
+        if !self.entries.is_empty()
+            || !self.containers.is_empty()
+            || !self.chunk_index.is_empty()
+            || !self.block_ids.is_empty()
+        {
             self.entries.clear();
+            self.containers.clear();
             self.block_ids.clear();
             self.chunk_index.clear();
             self.chunk_versions.clear();
@@ -1608,78 +1707,45 @@ impl BlockEntityStore {
     }
 
     pub(crate) fn reconcile_bell(&mut self, pos: DimBlockPos, present: bool) {
-        if present {
-            if !matches!(self.entries.get(&pos), Some(BlockEntity::Bell(_))) {
-                self.insert(pos, BlockEntity::Bell(BellBlockEntity::default()));
-            }
-        } else if matches!(self.entries.get(&pos), Some(BlockEntity::Bell(_))) {
-            self.remove(pos);
-        }
+        let is_bell = matches!(self.entries.get(&pos), Some(BlockEntity::Bell(_)));
+        if present && !is_bell { self.insert(pos, BlockEntity::Bell(BellBlockEntity::default())); }
+        else if !present && is_bell { self.remove(pos); }
     }
 
     pub(crate) fn with_bell_mut(&mut self, pos: DimBlockPos, f: impl FnOnce(&mut BellBlockEntity)) {
         self.reconcile_bell(pos, true);
-        if let Some(BlockEntity::Bell(bell)) = self.entries.get_mut(&pos) {
-            f(bell);
-        }
+        if let Some(BlockEntity::Bell(bell)) = self.entries.get_mut(&pos) { f(bell); }
     }
 
     pub(crate) fn reconcile_sculk_catalyst(&mut self, pos: DimBlockPos, present: bool) {
-        if present {
-            if !matches!(self.entries.get(&pos), Some(BlockEntity::SculkCatalyst(_))) {
-                self.insert(pos, BlockEntity::SculkCatalyst(SculkCatalystBlockEntity::default()));
-            }
-        } else if matches!(self.entries.get(&pos), Some(BlockEntity::SculkCatalyst(_))) {
-            self.remove(pos);
-        }
+        let is_cat = matches!(self.entries.get(&pos), Some(BlockEntity::SculkCatalyst(_)));
+        if present && !is_cat { self.insert(pos, BlockEntity::SculkCatalyst(SculkCatalystBlockEntity::default())); }
+        else if !present && is_cat { self.remove(pos); }
     }
 
-    pub(crate) fn with_sculk_catalyst_mut(
-        &mut self,
-        pos: DimBlockPos,
-        f: impl FnOnce(&mut SculkCatalystBlockEntity),
-    ) {
+    pub(crate) fn with_sculk_catalyst_mut(&mut self, pos: DimBlockPos, f: impl FnOnce(&mut SculkCatalystBlockEntity)) {
         self.reconcile_sculk_catalyst(pos, true);
-        if let Some(BlockEntity::SculkCatalyst(catalyst)) = self.entries.get_mut(&pos) {
-            f(catalyst);
-        }
+        if let Some(BlockEntity::SculkCatalyst(catalyst)) = self.entries.get_mut(&pos) { f(catalyst); }
     }
 
     pub(crate) fn command_block(&self, pos: DimBlockPos) -> Option<&CommandBlockRecord> {
-        match self.entries.get(&pos) {
-            Some(BlockEntity::CommandBlock(rec)) => Some(rec),
-            _ => None,
-        }
+        match self.entries.get(&pos) { Some(BlockEntity::CommandBlock(rec)) => Some(rec), _ => None }
     }
 
     pub(crate) fn command_block_mut(&mut self, pos: DimBlockPos) -> Option<&mut CommandBlockRecord> {
-        match self.entries.get_mut(&pos) {
-            Some(BlockEntity::CommandBlock(rec)) => Some(rec),
-            _ => None,
-        }
+        match self.entries.get_mut(&pos) { Some(BlockEntity::CommandBlock(rec)) => Some(rec), _ => None }
     }
 
-    pub(crate) fn with_command_block_mut(
-        &mut self,
-        pos: DimBlockPos,
-        f: impl FnOnce(&mut CommandBlockRecord),
-    ) {
+    pub(crate) fn with_command_block_mut(&mut self, pos: DimBlockPos, f: impl FnOnce(&mut CommandBlockRecord)) {
         if !matches!(self.entries.get(&pos), Some(BlockEntity::CommandBlock(_))) {
             self.insert(pos, BlockEntity::CommandBlock(CommandBlockRecord::new(pos.0, (pos.1, pos.2, pos.3))));
         }
-        if let Some(BlockEntity::CommandBlock(rec)) = self.entries.get_mut(&pos) {
-            f(rec);
-        }
+        if let Some(BlockEntity::CommandBlock(rec)) = self.entries.get_mut(&pos) { f(rec); }
     }
 
     pub(crate) fn remove_command_block(&mut self, pos: DimBlockPos) -> Option<CommandBlockRecord> {
-        if !matches!(self.entries.get(&pos), Some(BlockEntity::CommandBlock(_))) {
-            return None;
-        }
-        match self.remove(pos) {
-            Some(BlockEntity::CommandBlock(rec)) => Some(rec),
-            _ => None,
-        }
+        if !matches!(self.entries.get(&pos), Some(BlockEntity::CommandBlock(_))) { return None; }
+        match self.remove(pos) { Some(BlockEntity::CommandBlock(rec)) => Some(rec), _ => None }
     }
 
     pub(crate) fn sign(&self, pos: DimBlockPos) -> Option<&UnifiedSignBe> {
@@ -1847,26 +1913,91 @@ impl BlockEntityStore {
             .count()
     }
 
+    pub(crate) fn container_items(&self, pos: DimBlockPos) -> Option<&HashMap<i16, Stack>> {
+        self.containers.get(&pos).map(|(_, items)| items)
+    }
+
+    pub(crate) fn container_items_mut(&mut self, pos: DimBlockPos) -> Option<&mut HashMap<i16, Stack>> {
+        let (_, items) = self.containers.get_mut(&pos)?;
+        self.version = self.version.wrapping_add(1);
+        Some(items)
+    }
+
+    pub(crate) fn container_items_or_insert(&mut self, pos: DimBlockPos) -> &mut HashMap<i16, Stack> {
+        self.version = self.version.wrapping_add(1);
+        let prev_kind = match self.entries.remove(&pos) {
+            Some(BlockEntity::Container(existing)) => Some(existing.kind),
+            _ => None,
+        };
+        if !self.containers.contains_key(&pos) {
+            self.block_ids.remove(&pos);
+            self.index_add(pos);
+        }
+        &mut self
+            .containers
+            .entry(pos)
+            .or_insert_with(|| (prev_kind.unwrap_or_else(|| ContainerBeKind::from_live_block(pos)), HashMap::new()))
+            .1
+    }
+
+    pub(crate) fn insert_container_items(&mut self, pos: DimBlockPos, items: HashMap<i16, Stack>) -> Option<HashMap<i16, Stack>> {
+        let kind = ContainerBeKind::from_live_block(pos);
+        match self.insert(pos, BlockEntity::Container(UnifiedContainerBe { kind, contents: ContainerContents::Items(items) })) {
+            Some(BlockEntity::Container(UnifiedContainerBe { contents: ContainerContents::Items(prev), .. })) => Some(prev),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn remove_container_items(&mut self, pos: DimBlockPos) -> Option<HashMap<i16, Stack>> {
+        let (_, items) = self.containers.remove(&pos)?;
+        self.block_ids.remove(&pos);
+        self.index_drop(pos);
+        self.version = self.version.wrapping_add(1);
+        Some(items)
+    }
+
+    pub(crate) fn set_pending_loot(&mut self, pos: DimBlockPos, kind: crate::generation_payload::ContainerKind, table: String, seed: Option<i64>) {
+        let be_kind = ContainerBeKind::from_live_block(pos);
+        self.insert(pos, BlockEntity::Container(UnifiedContainerBe { kind: be_kind, contents: ContainerContents::PendingLoot { kind, table, seed } }));
+    }
+
+    pub(crate) fn has_pending_loot(&self, pos: DimBlockPos) -> bool {
+        matches!(self.entries.get(&pos), Some(BlockEntity::Container(UnifiedContainerBe { contents: ContainerContents::PendingLoot { .. }, .. })))
+    }
+
+    pub(crate) fn take_pending_loot(&mut self, pos: DimBlockPos) -> Option<(crate::generation_payload::ContainerKind, String, Option<i64>)> {
+        if !self.has_pending_loot(pos) { return None; }
+        match self.remove(pos) {
+            Some(BlockEntity::Container(UnifiedContainerBe { contents: ContainerContents::PendingLoot { kind, table, seed }, .. })) => Some((kind, table, seed)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn container_count(&self) -> usize {
+        self.containers.len()
+    }
+
     pub(crate) fn retire_at(&mut self, pos: DimBlockPos) -> Option<RetiredBlockEntity> {
         let entity = self.remove(pos)?;
         let spill_items = entity.break_spill_items();
         let stored_xp = entity.break_stored_xp();
-        Some(RetiredBlockEntity {
-            entity,
-            spill_items,
-            stored_xp,
-        })
+        Some(RetiredBlockEntity { entity, spill_items, stored_xp })
     }
 
     fn chunk_of(pos: DimBlockPos) -> DimChunkKey {
         (pos.0, pos.1.div_euclid(16), pos.3.div_euclid(16))
     }
 
+    fn index_add(&mut self, pos: DimBlockPos) {
+        let bucket = self.chunk_index.entry(Self::chunk_of(pos)).or_default();
+        if !bucket.contains(&pos) {
+            bucket.push(pos);
+        }
+    }
+
     fn index_drop(&mut self, pos: DimBlockPos) {
         let chunk = Self::chunk_of(pos);
-        let Some(bucket) = self.chunk_index.get_mut(&chunk) else {
-            return;
-        };
+        let Some(bucket) = self.chunk_index.get_mut(&chunk) else { return; };
         bucket.retain(|&indexed| indexed != pos);
         if bucket.is_empty() {
             self.chunk_index.remove(&chunk);
@@ -1882,35 +2013,16 @@ pub(crate) fn unified_block_entities() -> &'static std::sync::Mutex<BlockEntityS
 
 // Compile-time production reachability for the unified store surface.
 fn block_entity_store_production_surface(store: &mut BlockEntityStore, pos: DimBlockPos) {
-    let _ = store.version();
-    let _ = store.len();
-    let _ = store.is_empty();
-    let _ = store.get(pos);
+    let _ = (store.version(), store.len(), store.is_empty(), store.get(pos));
     let _ = store.get_mut(pos);
-    let _ = store.insert(pos, BlockEntity::Beacon(Beacon::default()));
-    let _ = store.remove(pos);
-    let _ = store.iter().count();
-    let _ = store.iter_mut().count();
-    let _ = store.chunk_keys().count();
-    let _ = store.has_in_chunk(pos.0, 0, 0);
+    let _ = (store.insert(pos, BlockEntity::Beacon(Beacon::default())), store.remove(pos));
+    let _ = (store.iter().count(), store.iter_mut().count(), store.chunk_keys().count());
+    let _ = (store.has_in_chunk(pos.0, 0, 0), store.iter_in_chunk(pos.0, 0, 0).count(), store.remove_chunk(pos.0, 0, 0));
     store.retain(|_, _| true);
-    let _ = store.iter_in_chunk(pos.0, 0, 0).count();
-    let _ = store.remove_chunk(pos.0, 0, 0);
-    let _ = store.retire_at(pos).map(|retired| {
-        let RetiredBlockEntity {
-            entity,
-            spill_items,
-            stored_xp,
-        } = retired;
-        (entity, spill_items, stored_xp)
-    });
+    let _ = store.retire_at(pos).map(|RetiredBlockEntity { entity, spill_items, stored_xp }| (entity, spill_items, stored_xp));
     store.clear();
-    let entity = BlockEntity::Beacon(Beacon::default());
-    let _ = entity.vanilla_id();
-    let _ = entity.to_anvil_nbt(0, 0, 0);
-    let _ = BlockEntity::from_anvil_nbt(&Tag::End);
-    let _ = entity.break_spill_items();
-    let _ = entity.break_stored_xp();
+    let e = BlockEntity::Beacon(Beacon::default());
+    let _ = (e.vanilla_id(), e.to_anvil_nbt(0, 0, 0), BlockEntity::from_anvil_nbt(&Tag::End), e.break_spill_items(), e.break_stored_xp());
 }
 const _: fn(&mut BlockEntityStore, DimBlockPos) = block_entity_store_production_surface;
 
@@ -2003,15 +2115,19 @@ mod block_entity_store_tests {
         vec![
             BlockEntity::Container(UnifiedContainerBe {
                 kind: ContainerBeKind::Chest,
-                items: container_items,
-                loot_table: Some("minecraft:chests/simple_dungeon".to_string()),
-                loot_seed: 77,
+                contents: ContainerContents::Items(container_items),
+            }),
+            BlockEntity::Container(UnifiedContainerBe {
+                kind: ContainerBeKind::Chest,
+                contents: ContainerContents::PendingLoot {
+                    kind: crate::generation_payload::ContainerKind::Chest,
+                    table: "minecraft:chests/simple_dungeon".to_string(),
+                    seed: Some(77),
+                },
             }),
             BlockEntity::Container(UnifiedContainerBe {
                 kind: ContainerBeKind::ShulkerBox,
-                items: HashMap::new(),
-                loot_table: None,
-                loot_seed: 0,
+                contents: ContainerContents::Items(HashMap::new()),
             }),
             BlockEntity::Furnace(UnifiedFurnaceBe {
                 kind: FurnaceBeKind::Furnace,
@@ -2234,9 +2350,7 @@ mod block_entity_store_tests {
             container_pos,
             BlockEntity::Container(UnifiedContainerBe {
                 kind: ContainerBeKind::Barrel,
-                items,
-                loot_table: None,
-                loot_seed: 0,
+                contents: ContainerContents::Items(items),
             }),
         );
         let mut furnace = Furnace::empty();
