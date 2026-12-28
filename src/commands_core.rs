@@ -7528,7 +7528,7 @@ fn setblock_update_from_neighbour_shapes(
     }
     if name == "minecraft:tripwire_hook" && reg.has_prop(name, "facing") {
         if let Some(facing) = reg.get_prop(st, "facing") {
-            let (dir, dx, dz) = match facing.as_str() {
+            let (dir, dx, dz) = match facing {
                 "north" => (2u8, 0, 1),
                 "south" => (3u8, 0, -1),
                 "west" => (4u8, 1, 0),
@@ -7655,7 +7655,7 @@ fn setblock_update_from_neighbour_shapes(
     }
     if reg.has_prop(name, "in_wall") && reg.has_prop(name, "facing") {
         if let Some(facing) = reg.get_prop(adjusted, "facing") {
-            let perp = match facing.as_str() {
+            let perp = match facing {
                 "north" | "south" => [(-1, 0), (1, 0)],
                 "east" | "west" => [(0, -1), (0, 1)],
                 _ => [(0, 0), (0, 0)],
@@ -7689,11 +7689,11 @@ fn setblock_update_from_neighbour_shapes(
             let base_nb = block_at_dim(dim, x, y - tip_dy, z);
             let is_same = |st: u32| {
                 reg.name_of(st) == "minecraft:pointed_dripstone"
-                    && reg.get_prop(st, "vertical_direction").as_deref() == Some(vdir.as_str())
+                    && reg.get_prop(st, "vertical_direction") == Some(vdir)
             };
             let is_opposite = |st: u32| {
                 reg.name_of(st) == "minecraft:pointed_dripstone"
-                    && reg.get_prop(st, "vertical_direction").as_deref() != Some(vdir.as_str())
+                    && reg.get_prop(st, "vertical_direction") != Some(vdir)
             };
             let thickness = if is_opposite(tip_nb) {
                 "tip_merge"

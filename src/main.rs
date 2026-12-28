@@ -14402,7 +14402,7 @@ impl crate::minecart::World for CartRuntimeWorld {
         } else {
             return None;
         };
-        let shape = match reg.get_prop(st, "shape")?.as_str() {
+        let shape = match reg.get_prop(st, "shape")? {
             "north_south" => crate::minecart::Shape::NorthSouth,
             "east_west" => crate::minecart::Shape::EastWest,
             "ascending_east" => crate::minecart::Shape::AscendingEast,
@@ -16834,9 +16834,7 @@ fn scheduled_block_tick_inner(prelude: ScheduledBlockReadPrelude) {
         if reg.name_of(tick.block) == "minecraft:big_dripleaf" {
             if reg.name_of(st) == "minecraft:big_dripleaf" {
                 let powered = placement_powered(&placement_world(reg, DimId::Overworld), (x, y, z));
-                let cur_tilt = reg
-                    .get_prop(st, "tilt")
-                    .unwrap_or_else(|| "none".to_owned());
+                let cur_tilt = reg.get_prop(st, "tilt").unwrap_or("none");
                 if powered {
                     if cur_tilt != "none" {
                         let reset = reg.with_prop(st, "tilt", "none");
@@ -23707,40 +23705,30 @@ fn placement_states(reg: &BReg, item_name: &str, ctx: &PlacementCtx) -> Option<P
                 .get_prop(ctx.target_old, "candles")
                 .and_then(|v| v.parse::<u8>().ok())
                 .unwrap_or(1);
-            let lit = reg
-                .get_prop(ctx.target_old, "lit")
-                .unwrap_or_else(|| "false".to_string());
-            let wl = reg
-                .get_prop(ctx.target_old, "waterlogged")
-                .unwrap_or_else(|| "false".to_string());
+            let lit = reg.get_prop(ctx.target_old, "lit").unwrap_or("false");
+            let wl = reg.get_prop(ctx.target_old, "waterlogged").unwrap_or("false");
             ((cur + 1).min(4), lit, wl)
         } else {
-            let wl = reg
-                .get_prop(st, "waterlogged")
-                .unwrap_or_else(|| "false".to_string());
-            (1, "false".to_string(), wl)
+            let wl = reg.get_prop(st, "waterlogged").unwrap_or("false");
+            (1, "false", wl)
         };
         st = reg.with_prop(st, "candles", &candles.to_string());
-        st = reg.with_prop(st, "lit", &lit);
-        st = reg.with_prop(st, "waterlogged", &waterlogged);
+        st = reg.with_prop(st, "lit", lit);
+        st = reg.with_prop(st, "waterlogged", waterlogged);
     } else if n == "sea_pickle" {
         let (pickles, waterlogged) = if reg.name_of(ctx.target_old) == "minecraft:sea_pickle" {
             let cur = reg
                 .get_prop(ctx.target_old, "pickles")
                 .and_then(|v| v.parse::<u8>().ok())
                 .unwrap_or(1);
-            let wl = reg
-                .get_prop(ctx.target_old, "waterlogged")
-                .unwrap_or_else(|| "false".to_string());
+            let wl = reg.get_prop(ctx.target_old, "waterlogged").unwrap_or("false");
             ((cur + 1).min(4), wl)
         } else {
-            let wl = reg
-                .get_prop(st, "waterlogged")
-                .unwrap_or_else(|| "false".to_string());
+            let wl = reg.get_prop(st, "waterlogged").unwrap_or("false");
             (1, wl)
         };
         st = reg.with_prop(st, "pickles", &pickles.to_string());
-        st = reg.with_prop(st, "waterlogged", &waterlogged);
+        st = reg.with_prop(st, "waterlogged", waterlogged);
     } else if n == "pink_petals" {
         if reg.name_of(ctx.target_old) == "minecraft:pink_petals" {
             let cur = reg
@@ -23757,15 +23745,13 @@ fn placement_states(reg: &BReg, item_name: &str, ctx: &PlacementCtx) -> Option<P
                 .get_prop(ctx.target_old, "eggs")
                 .and_then(|v| v.parse::<u8>().ok())
                 .unwrap_or(1);
-            let hatch = reg
-                .get_prop(ctx.target_old, "hatch")
-                .unwrap_or_else(|| "0".to_string());
+            let hatch = reg.get_prop(ctx.target_old, "hatch").unwrap_or("0");
             ((cur + 1).min(4), hatch)
         } else {
-            (1, "0".to_string())
+            (1, "0")
         };
         st = reg.with_prop(st, "eggs", &eggs.to_string());
-        st = reg.with_prop(st, "hatch", &hatch);
+        st = reg.with_prop(st, "hatch", hatch);
     } else if n == "snow" {
         let layers = if reg.name_of(ctx.target_old) == "minecraft:snow" {
             let cur = reg
@@ -25767,14 +25753,14 @@ fn note_beds_dim(dim: DimId, x: i32, y: i32, z: i32) {
             continue;
         };
         // In vanilla, `facing` points from foot toward head.
-        let (fx, fz) = match facing.as_str() {
+        let (fx, fz) = match facing {
             "north" => (0, -1),
             "south" => (0, 1),
             "west" => (-1, 0),
             "east" => (1, 0),
             _ => continue,
         };
-        let (px, pz, want_part) = match part.as_str() {
+        let (px, pz, want_part) = match part {
             "foot" => (qx + fx, qz + fz, "head"),
             "head" => (qx - fx, qz - fz, "foot"),
             _ => continue,
@@ -30812,7 +30798,7 @@ fn light_properties(reg: &BReg, state: u32) -> LightBlock {
     let opacity = reg.opacity_of(state);
     let emission = reg.luminance_of(state);
     let name = reg.name_of(state);
-    let half = |value: Option<String>| match value.as_deref() {
+    let half = |value: Option<&str>| match value {
         Some("top") => Some(Half::Top),
         Some("bottom") => Some(Half::Bottom),
         _ => None,

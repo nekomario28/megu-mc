@@ -10790,11 +10790,11 @@ fn chest_named(st: u32) -> bool {
     chest_kind(st).is_some()
 }
 fn chest_facing(st: u32) -> Option<HFace> {
-    HFace::parse(&breg()?.get_prop(st, "facing")?)
+    HFace::parse(breg()?.get_prop(st, "facing")?)
 }
 /// `ChestType`: `single`, `left`, `right` (dtu field order a/b/c).
 fn chest_type(st: u32) -> Option<&'static str> {
-    match breg()?.get_prop(st, "type")?.as_str() {
+    match breg()?.get_prop(st, "type")? {
         "single" => Some("single"),
         "left" => Some("left"),
         "right" => Some("right"),

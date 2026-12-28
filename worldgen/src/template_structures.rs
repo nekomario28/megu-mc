@@ -595,10 +595,10 @@ fn mossify_stairs(
     if rng.next_f32() >= 0.5 {
         return None;
     }
-    let stairs = match (&facing, &half) {
+    let stairs = match (facing, half) {
         (Some(facing), Some(half)) => reg.checked_state(
             "minecraft:mossy_stone_brick_stairs",
-            &[("facing".to_string(), facing.clone()), ("half".to_string(), half.clone())],
+            &[("facing".to_string(), facing.to_owned()), ("half".to_string(), half.to_owned())],
         ),
         _ => None,
     };
@@ -1302,7 +1302,7 @@ fn update_shape<W: TemplateWorld>(
         .ends_with("_wall_banner")
     {
         if let Some(facing) = reg.get_prop(state, "facing") {
-            let facing = match facing.as_str() {
+            let facing = match facing {
                 "down" => Some(0u8),
                 "up" => Some(1),
                 "north" => Some(2),

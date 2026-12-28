@@ -455,10 +455,8 @@ fn bed_use_preflight(dim: DimId, x: i32, y: i32, z: i32) -> BedUseDecision {
     if reg.name_of(head_state) != name {
         return BedUseDecision::Handled;
     }
-    let head_facing = reg
-        .get_prop(head_state, "facing")
-        .unwrap_or_else(|| facing.clone());
-    let Some((fdx, fdz)) = horizontal_step(&head_facing) else {
+    let head_facing = reg.get_prop(head_state, "facing").unwrap_or(facing);
+    let Some((fdx, fdz)) = horizontal_step(head_facing) else {
         return BedUseDecision::Handled;
     };
     let foot = (head.0 - fdx, head.1, head.2 - fdz);

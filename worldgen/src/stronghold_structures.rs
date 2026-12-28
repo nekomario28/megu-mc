@@ -2646,7 +2646,7 @@ mod stronghold_tests {
                             "{dir:?}: the whole ring shares one y"
                         );
                         y = Some(cell_y);
-                        frames.push((x, z, facing));
+                        frames.push((x, z, facing.to_owned()));
                     }
                 }
             }

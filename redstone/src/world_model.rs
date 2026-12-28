@@ -73,7 +73,7 @@ pub fn rs_sculk_sensor_state(reg: &BReg, state: u32) -> Option<RsSculkSensorStat
     };
     Some(RsSculkSensorState {
         calibrated,
-        phase: match reg.get_prop(state, "sculk_sensor_phase")?.as_str() {
+        phase: match reg.get_prop(state, "sculk_sensor_phase")? {
             "inactive" => RsSculkPhase::Inactive,
             "active" => RsSculkPhase::Active,
             "cooldown" => RsSculkPhase::Cooldown,
@@ -87,8 +87,8 @@ pub fn rs_sculk_sensor_state(reg: &BReg, state: u32) -> Option<RsSculkSensorStat
 // its analog value lives in a block entity and cannot be recovered from a state ID.
 pub fn rs_block_from_state(reg: &BReg, state: u32) -> RsBlock {
     let read = |key: &str| reg.get_prop(state, key);
-    let facing = || read("facing").and_then(|v| RsDir::from_property(&v));
-    let powered = || read("powered").as_deref() == Some("true");
+    let facing = || read("facing").and_then(RsDir::from_property);
+    let powered = || read("powered") == Some("true");
     let path = {
         let name = reg.name_of(state);
         name.rsplit_once(':').map_or(name, |(_, path)| path)
@@ -101,28 +101,28 @@ pub fn rs_block_from_state(reg: &BReg, state: u32) -> RsBlock {
                 connections: {
                     let mut connections = [RsWireConnection::None; 4];
                     for (connection, dir) in connections.iter_mut().zip(RsDir::HORIZONTAL) {
-                        *connection = RsWireConnection::from_property(&read(dir.property())?)?;
+                        *connection = RsWireConnection::from_property(read(dir.property())?)?;
                     }
                     connections
                 },
             })),
             "minecraft:redstone_torch" => Some(RsBlock::Torch(RedstoneTorchBlock {
-                lit: read("lit")?.as_str() == "true",
+                lit: read("lit")? == "true",
             })),
             "minecraft:redstone_wall_torch" => Some(RsBlock::WallTorch(RedstoneWallTorchBlock {
                 facing: facing()?,
-                lit: read("lit")?.as_str() == "true",
+                lit: read("lit")? == "true",
             })),
             "minecraft:repeater" => Some(RsBlock::Repeater(RepeaterBlock {
                 // Vanilla FACING points towards the rear input.
                 facing: facing()?.opposite(),
                 delay: read("delay")?.parse().ok()?,
                 powered: powered(),
-                locked: read("locked")?.as_str() == "true",
+                locked: read("locked")? == "true",
             })),
             "minecraft:comparator" => Some(RsBlock::Comparator(ComparatorBlock {
                 facing: facing()?.opposite(),
-                mode: match read("mode")?.as_str() {
+                mode: match read("mode")? {
                     "compare" => RsComparatorMode::Compare,
                     "subtract" => RsComparatorMode::Subtract,
                     _ => return None,
@@ -132,7 +132,7 @@ pub fn rs_block_from_state(reg: &BReg, state: u32) -> RsBlock {
             })),
             "minecraft:redstone_block" => Some(RsBlock::RedstoneBlock),
             "minecraft:lever" => Some(RsBlock::Lever {
-                face: RsMountFace::from_property(&read("face")?)?,
+                face: RsMountFace::from_property(read("face")?)?,
                 facing: facing()?,
                 powered: powered(),
             }),
@@ -144,19 +144,19 @@ pub fn rs_block_from_state(reg: &BReg, state: u32) -> RsBlock {
                 power: read("power")?.parse().ok()?,
             }),
             "minecraft:redstone_lamp" => Some(RsBlock::Lamp {
-                lit: read("lit")?.as_str() == "true",
+                lit: read("lit")? == "true",
             }),
             "minecraft:hopper" => Some(RsBlock::Hopper {
-                enabled: read("enabled")?.as_str() == "true",
+                enabled: read("enabled")? == "true",
                 facing: facing()?,
             }),
             "minecraft:piston" | "minecraft:sticky_piston" => Some(RsBlock::Piston {
                 sticky: reg.name_of(state) == "minecraft:sticky_piston",
                 facing: facing()?,
-                extended: read("extended")?.as_str() == "true",
+                extended: read("extended")? == "true",
             }),
             "minecraft:daylight_detector" => Some(RsBlock::DaylightDetector {
-                inverted: read("inverted")?.as_str() == "true",
+                inverted: read("inverted")? == "true",
                 power: read("power")?.parse().ok()?,
             }),
             "minecraft:tripwire_hook" => {
@@ -174,26 +174,26 @@ pub fn rs_block_from_state(reg: &BReg, state: u32) -> RsBlock {
                     facing: facing().unwrap_or(RsDir::North),
                     phase: sensor.phase,
                     power: sensor.power,
-                    waterlogged: read("waterlogged")?.as_str() == "true",
+                    waterlogged: read("waterlogged")? == "true",
                 })
             }
             "minecraft:jukebox" => Some(RsBlock::Jukebox {
-                playing: read("has_record").as_deref() == Some("true"),
+                playing: read("has_record") == Some("true"),
             }),
             "minecraft:trapped_chest" => Some(RsBlock::TrappedChest { power: 0 }),
             "minecraft:dispenser" => Some(RsBlock::Dispenser {
                 facing: facing()?,
-                triggered: read("triggered")?.as_str() == "true",
+                triggered: read("triggered")? == "true",
             }),
             "minecraft:dropper" => Some(RsBlock::Dropper {
                 facing: facing()?,
-                triggered: read("triggered")?.as_str() == "true",
+                triggered: read("triggered")? == "true",
             }),
             "minecraft:tnt" => Some(RsBlock::Tnt {
-                unstable: read("unstable").as_deref() == Some("true"),
+                unstable: read("unstable") == Some("true"),
             }),
             "minecraft:note_block" => Some(RsBlock::NoteBlock {
-                instrument: NoteBlockInstrument::from_state_name(&read("instrument")?)?,
+                instrument: NoteBlockInstrument::from_state_name(read("instrument")?)?,
                 note: read("note")?.parse().ok()?,
                 powered: powered(),
             }),

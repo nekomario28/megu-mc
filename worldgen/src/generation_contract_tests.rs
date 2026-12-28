@@ -6180,9 +6180,9 @@ fn dripstone_cluster_hangs_stalactites_below_and_stands_stalagmites_above() {
     for ((px, pz), cells) in &cols {
         for up in [false, true] {
             let want = if up { "up" } else { "down" };
-            let mut run: Vec<(i32, String)> = cells
+            let mut run: Vec<(i32, &str)> = cells
                 .iter()
-                .filter(|(_, st)| reg.get_prop(*st, "vertical_direction").as_deref() == Some(want))
+                .filter(|(_, st)| reg.get_prop(*st, "vertical_direction") == Some(want))
                 .map(|(y, st)| (*y, reg.get_prop(*st, "thickness").unwrap_or_default()))
                 .collect();
             if run.is_empty() {
@@ -6214,14 +6214,14 @@ fn dripstone_cluster_hangs_stalactites_below_and_stands_stalagmites_above() {
                 expect.push("frustum");
             }
             expect.push("tip");
-            let last = run.last().unwrap().1.as_str();
+            let last = run.last().unwrap().1;
             assert!(
                 last == "tip" || last == "tip_merge",
                 "the tip of a {want} run at {px},{pz} is {last}"
             );
             let got: Vec<&str> = run[..run.len() - 1]
                 .iter()
-                .map(|(_, t)| t.as_str())
+                .map(|(_, t)| *t)
                 .collect();
             assert_eq!(
                 got,

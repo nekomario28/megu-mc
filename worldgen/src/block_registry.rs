@@ -469,6 +469,21 @@ pub fn ns_name(s: &str) -> String {
         format!("minecraft:{}", s)
     }
 }
+
+/// Pass `s` normalized to `minecraft:<name>` without heap allocation (`<= 128` B).
+#[inline]
+fn with_ns_name<R>(s: &str, f: impl FnOnce(&str) -> R) -> R {
+    if s.contains(':') { return f(s); }
+    const P: &[u8] = b"minecraft:";
+    let n = P.len() + s.len();
+    if n <= 128 {
+        let mut buf = [0u8; 128];
+        buf[..P.len()].copy_from_slice(P);
+        buf[P.len()..n].copy_from_slice(s.as_bytes());
+        if let Ok(ns) = std::str::from_utf8(&buf[..n]) { return f(ns); }
+    }
+    f(&format!("minecraft:{s}"))
+}
 // blockstate json (string or {id,properties}) -> (name, props)
 pub fn bs_parts(j: &J) -> Option<(String, Option<&J>)> {
     match j {
@@ -489,6 +504,16 @@ pub fn bs_parts(j: &J) -> Option<(String, Option<&J>)> {
 struct Prop {
     name: String,
     vals: Vec<String>,
+    stride: u64,
+}
+
+fn build_props(mut props: Vec<Prop>) -> Box<[Prop]> {
+    let mut stride = 1u64;
+    for p in props.iter_mut().rev() {
+        p.stride = stride;
+        stride = stride.saturating_mul(p.vals.len().max(1) as u64);
+    }
+    props.into_boxed_slice()
 }
 
 /// What a block does when a random tick lands on it. Zero is the common case and the
@@ -1425,7 +1450,7 @@ impl BReg {
                         None if ty == "bool" => vec!["true".into(), "false".into()],
                         None => vec![],
                     };
-                    props.push(Prop { name: pn, vals });
+                    props.push(Prop { name: pn, vals, stride: 1 });
                 }
             }
             if synthesize {
@@ -1564,7 +1589,7 @@ impl BReg {
                     _ => reg.unpaired.push(format!("{name} state {st}")),
                 }
             }
-            reg.props.push(props.into_boxed_slice());
+            reg.props.push(build_props(props));
         }
         // Copy the per-state fact bytes into dense tables once, so the hot
         // predicates are a single indexed load regardless of runtime mode.
@@ -1880,16 +1905,9 @@ impl BReg {
             mod_block_ids.push(bi);
             self.idx.insert(def.id.clone(), bi);
             self.bname.push(def.id.clone());
-            self.props.push(
-                def.properties
-                    .iter()
-                    .map(|p| Prop {
-                        name: p.name.clone(),
-                        vals: p.values.clone(),
-                    })
-                    .collect::<Vec<_>>()
-                    .into_boxed_slice(),
-            );
+            self.props.push(build_props(
+                def.properties.iter().map(|p| Prop { name: p.name.clone(), vals: p.values.clone(), stride: 1 }).collect(),
+            ));
             let first = create.default_state(&def.id).unwrap_or(0);
             self.dfl.push(first);
             self.st_lo.push(first);
@@ -2100,17 +2118,9 @@ impl BReg {
             }
             self.idx.insert(entry.name.clone(), bi);
             self.bname.push(entry.name.clone());
-            self.props.push(
-                entry
-                    .properties
-                    .iter()
-                    .map(|(name, values)| Prop {
-                        name: name.clone(),
-                        vals: values.clone(),
-                    })
-                    .collect::<Vec<_>>()
-                    .into_boxed_slice(),
-            );
+            self.props.push(build_props(
+                entry.properties.iter().map(|(n, v)| Prop { name: n.clone(), vals: v.clone(), stride: 1 }).collect(),
+            ));
             self.dfl.push(base as u32);
             self.st_lo.push(base as u32);
             self.n_states.push(states as u32);
@@ -2136,9 +2146,8 @@ impl BReg {
     }
     /// resolve (name, props) to a 1.21.1 state id
     pub fn state_of(&self, name: &str, props: Option<&J>) -> u32 {
-        let name = ns_name(name);
-        let bi = match self.idx.get(&name) {
-            Some(&b) => b,
+        let bi = match with_ns_name(name, |ns| self.idx.get(ns).copied()) {
+            Some(b) => b,
             None => return 0,
         };
         let base = match props {
@@ -2147,18 +2156,11 @@ impl BReg {
         };
         let ps = &self.props[bi as usize];
         let mut off = 0u64;
-        for (i, p) in ps.iter().enumerate() {
-            let want = base
-                .iter()
-                .find(|(kk, _)| kk == &p.name)
-                .map(|(_, v)| v.str().to_string());
-            let mult: u64 = ps[i + 1..]
-                .iter()
-                .map(|q| q.vals.len().max(1) as u64)
-                .product();
+        for p in ps {
+            let want = base.iter().find(|(kk, _)| kk == &p.name).map(|(_, v)| v.str());
             if let Some(w) = want {
-                match p.vals.iter().position(|v| *v == w) {
-                    Some(d) => off += d as u64 * mult,
+                match p.vals.iter().position(|v| v == w) {
+                    Some(d) => off += d as u64 * p.stride,
                     None => return self.dfl[bi as usize], // bad value -> default
                 }
             }
@@ -2186,7 +2188,7 @@ impl BReg {
     /// Structure palettes start from the block's default state. Invalid names
     /// or properties are errors for the template loader, not air substitutes.
     pub fn checked_state(&self, name: &str, properties: &[(String, String)]) -> Option<u32> {
-        let bi = *self.idx.get(&ns_name(name))? as usize;
+        let bi = with_ns_name(name, |ns| self.idx.get(ns).copied())? as usize;
         let mut state = self.dfl[bi];
         for (key, value) in properties {
             let property = self.props[bi].iter().find(|p| p.name == *key)?;
@@ -2202,7 +2204,7 @@ impl BReg {
         let bi = *self.st_blk.get(state as usize)? as usize;
         self.props[bi]
             .iter()
-            .map(|p| Some((p.name.clone(), self.get_prop(state, &p.name)?)))
+            .map(|p| Some((p.name.clone(), self.get_prop(state, &p.name)?.to_owned())))
             .collect()
     }
 
@@ -2770,20 +2772,19 @@ impl BReg {
         let at = |(dx, dy, dz): (i32, i32, i32)| {
             (pos.0.wrapping_add(dx), pos.1.wrapping_add(dy), pos.2.wrapping_add(dz))
         };
-        let (dx, _, dz) = offset(&facing)?;
+        let (dx, _, dz) = offset(facing)?;
         let front = get(at((dx, 0, dz)));
-        let stair_face = |other: u32| -> Option<String> {
-            (self.name_of(other).ends_with("_stairs")
-                && self.get_prop(other, "half").as_deref() == Some(half.as_str()))
+        let stair_face = |other: u32| -> Option<&str> {
+            (self.name_of(other).ends_with("_stairs") && self.get_prop(other, "half") == Some(half))
                 .then(|| self.get_prop(other, "facing"))
                 .flatten()
         };
-        let perpendicular = |direction: &str| match facing.as_str() {
+        let perpendicular = |direction: &str| match facing {
             "north" | "south" => matches!(direction, "east" | "west"),
             "east" | "west" => matches!(direction, "north" | "south"),
             _ => false,
         };
-        let ccw = match facing.as_str() {
+        let ccw = match facing {
             "north" => "west",
             "south" => "east",
             "west" => "south",
@@ -2797,13 +2798,13 @@ impl BReg {
             let Some(o) = offset(side) else { return false };
             let s = get(at(o));
             !self.name_of(s).ends_with("_stairs")
-                || self.get_prop(s, "half").as_deref() != Some(half.as_str())
-                || self.get_prop(s, "facing").as_deref() != Some(facing.as_str())
+                || self.get_prop(s, "half") != Some(half)
+                || self.get_prop(s, "facing") != Some(facing)
         };
         let mut shape = "straight";
         if let Some(dir) = stair_face(front) {
-            if perpendicular(&dir) {
-                let opposite = match dir.as_str() {
+            if perpendicular(dir) {
+                let opposite = match dir {
                     "north" => "south",
                     "south" => "north",
                     "west" => "east",
@@ -2820,7 +2821,7 @@ impl BReg {
             // establish an outer corner; keep scripted-world reads bounded.
             let back = get(at((-dx, 0, -dz)));
             if let Some(dir) = stair_face(back) {
-                if perpendicular(&dir) && can_take(&dir, &mut get) {
+                if perpendicular(dir) && can_take(dir, &mut get) {
                     shape = if dir == ccw { "inner_left" } else { "inner_right" };
                 }
             }
@@ -3084,14 +3085,11 @@ impl BReg {
         };
         let ps = &self.props[bi as usize];
         let off = st.saturating_sub(self.st_lo[bi as usize]);
-        for (i, p) in ps.iter().enumerate() {
+        for p in ps {
             if p.name != prop {
                 continue;
             }
-            let mult: u64 = ps[i + 1..]
-                .iter()
-                .map(|q| q.vals.len().max(1) as u64)
-                .product();
+            let mult = p.stride;
             let len = p.vals.len().max(1) as u64;
             let digit = (off as u64).checked_div(mult).map_or(0, |q| q % len);
             if let Some(nd) = p.vals.iter().position(|v| v == val) {
@@ -3156,21 +3154,18 @@ impl BReg {
         }
     }
 
-    pub fn get_prop(&self, st: u32, prop: &str) -> Option<String> {
+    #[inline]
+    pub fn get_prop(&self, st: u32, prop: &str) -> Option<&str> {
         let bi = *self.st_blk.get(st as usize)?;
         let ps = &self.props[bi as usize];
-        let off = st.saturating_sub(self.st_lo[bi as usize]);
-        for (i, p) in ps.iter().enumerate() {
+        let off = u64::from(st.saturating_sub(self.st_lo[bi as usize]));
+        for p in ps {
             if p.name != prop {
                 continue;
             }
-            let mult: u64 = ps[i + 1..]
-                .iter()
-                .map(|q| q.vals.len().max(1) as u64)
-                .product();
             let len = p.vals.len().max(1) as u64;
-            let d = (off as u64).checked_div(mult).map_or(0, |q| q % len);
-            return p.vals.get(d as usize).cloned();
+            let d = off.checked_div(p.stride).map_or(0, |q| q % len);
+            return p.vals.get(d as usize).map(String::as_str);
         }
         None
     }
@@ -3187,15 +3182,13 @@ impl BReg {
             .max()
     }
     pub fn has_prop(&self, name: &str, prop: &str) -> bool {
-        self.idx
-            .get(&ns_name(name))
-            .map(|&bi| self.props[bi as usize].iter().any(|p| p.name == prop))
+        with_ns_name(name, |ns| self.idx.get(ns).copied())
+            .map(|bi| self.props[bi as usize].iter().any(|p| p.name == prop))
             .unwrap_or(false)
     }
     /// Ordered members of a block tag, as `getRandomElement(tag, random)` sees them.
     pub fn tag_members(&self, tag: &str) -> &[u32] {
-        self.tag_order
-            .get(&ns_name(tag))
+        with_ns_name(tag, |ns| self.tag_order.get(ns))
             .map(|v| v.as_slice())
             .unwrap_or(&[])
     }

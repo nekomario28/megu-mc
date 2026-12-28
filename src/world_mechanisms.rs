@@ -11528,7 +11528,7 @@ mod p2_parity_world_tests {
         }
     }
 
-    fn prop(reg: &crate::block_registry::BReg, st: u32, key: &str) -> Option<String> {
+    fn prop<'a>(reg: &'a crate::block_registry::BReg, st: u32, key: &str) -> Option<&'a str> {
         reg.get_prop(st, key)
     }
 

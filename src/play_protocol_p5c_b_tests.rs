@@ -1544,7 +1544,7 @@
             );
             assert_eq!(
                 registry.get_prop(block_at_dim(DimId::Nether, x, y, z), "charges"),
-                Some("3".to_string()),
+                Some("3"),
                 "the keepAllPlayerData respawn spends no anchor charge"
             );
             saved_players()

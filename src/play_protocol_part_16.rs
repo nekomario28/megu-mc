@@ -669,7 +669,7 @@ fn bell_hit_is_proper(state: u32, face: usize, y_offset: f64) -> bool {
     // NORTH/SOUTH are the Z axis and WEST/EAST the X axis, so the pair index is
     // the 3D data value halved.
     let axis = |index: usize| index / 2;
-    match reg.get_prop(state, "attachment").unwrap_or_default().as_str() {
+    match reg.get_prop(state, "attachment").unwrap_or_default() {
         "floor" => axis(facing) == axis(face),
         "single_wall" | "double_wall" => axis(facing) != axis(face),
         "ceiling" => true,
