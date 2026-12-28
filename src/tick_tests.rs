@@ -3559,10 +3559,7 @@ fn the_production_arrow_loop_decays_horizontal_velocity() {
 fn water_spread_trace_is_stable_across_the_scheduler_migration() {
     let _world_guard = world_guard();
     let old_waters = std::mem::take(&mut *waters());
-    let old_water_queue = std::mem::replace(
-        &mut *water_queue().lock_unpoison(),
-        tick_queue::TickQueue::new(),
-    );
+    let old_water_queue = water_queues().take_dim(DimId::Overworld);
     let old_backoff = std::mem::take(&mut *backoff().lock_unpoison());
     let old_forced = std::mem::take(&mut *forceloaded().lock_unpoison());
     let old_block_ticks = std::mem::replace(
@@ -3629,7 +3626,7 @@ fn water_spread_trace_is_stable_across_the_scheduler_migration() {
         set_block(0, y, 0, st);
     }
     *waters() = old_waters;
-    *water_queue().lock_unpoison() = old_water_queue;
+    water_queues().restore_dim(DimId::Overworld, old_water_queue);
     *backoff().lock_unpoison() = old_backoff;
     *forceloaded().lock_unpoison() = old_forced;
     *block_ticks().lock_unpoison() = old_block_ticks;
@@ -3741,10 +3738,7 @@ fn hopper_transfer_trace_is_stable_across_the_scheduler_migration() {
 fn lava_spread_trace_is_stable_across_the_scheduler_migration() {
     let _world_guard = world_guard();
     let old_lavas = std::mem::take(&mut *lavas());
-    let old_lava_queue = std::mem::replace(
-        &mut *lava_queue().lock_unpoison(),
-        tick_queue::TickQueue::new(),
-    );
+    let old_lava_queue = lava_queues().take_dim(DimId::Overworld);
     let old_backoff = std::mem::take(&mut *backoff().lock_unpoison());
     let old_fluid_owner = std::mem::replace(
         &mut *generated_fluid_owner().lock_unpoison(),
@@ -3792,7 +3786,7 @@ fn lava_spread_trace_is_stable_across_the_scheduler_migration() {
         }
     }
     *lavas() = old_lavas;
-    *lava_queue().lock_unpoison() = old_lava_queue;
+    lava_queues().restore_dim(DimId::Overworld, old_lava_queue);
     *backoff().lock_unpoison() = old_backoff;
     *generated_fluid_owner().lock_unpoison() = old_fluid_owner;
     *forceloaded().lock_unpoison() = old_forced;
@@ -3820,12 +3814,9 @@ fn a_neighbour_change_promotes_a_waiting_fluid_cell() {
     let _world_guard = world_guard();
     let pos = (3, 70, 3);
     // Park the cell far out in the queue, as a backed-off cell would be.
-    water_queue()
-        .lock()
-        .unwrap()
-        .schedule(pos, tick_queue::MAX_DELAY);
+    water_queues().schedule(DimId::Overworld, pos, tick_queue::MAX_DELAY);
     assert!(
-        !water_queue().lock_unpoison().is_empty(),
+        !water_queues().is_empty(DimId::Overworld),
         "the cell must be waiting"
     );
     // A block change next to it must pull it forward.
@@ -3833,17 +3824,14 @@ fn a_neighbour_change_promotes_a_waiting_fluid_cell() {
     // drain one tick's worth: the promoted cell must be in it
     let mut found = false;
     for _ in 0..2 {
-        let due = {
-            let mut q = water_queue().lock_unpoison();
-            q.due()
-        };
+        let due = water_queues().due(DimId::Overworld);
         if due.contains(&pos) {
             found = true;
             break;
         }
     }
     // clean up whatever is left
-    water_queue().lock_unpoison().cancel(pos);
+    water_queues().cancel(DimId::Overworld, pos);
     assert!(
         found,
         "a neighbour change must wake a waiting cell within two ticks"
@@ -3869,13 +3857,10 @@ fn a_periodic_system_expresses_its_backoff_in_invocations() {
                 (DimId::Overworld, pos.0, pos.1, pos.2),
                 (TICK_IDX.load(Ordering::Relaxed) + ahead, 1),
             );
-        lava_queue().lock_unpoison().cancel(pos);
-        requeue_lava(pos.0, pos.1, pos.2);
+        lava_queues().cancel(DimId::Overworld, pos);
+        requeue_lava_dim(DimId::Overworld, pos.0, pos.1, pos.2);
         for n in 1..=12 {
-            let due = {
-                let mut q = lava_queue().lock_unpoison();
-                q.due()
-            };
+            let due = lava_queues().due(DimId::Overworld);
             if due.contains(&pos) {
                 return n;
             }
@@ -3899,7 +3884,7 @@ fn a_periodic_system_expresses_its_backoff_in_invocations() {
         invocations(period + 1) > invocations(period),
         "crossing a period boundary must cost an invocation"
     );
-    lava_queue().lock_unpoison().cancel(pos);
+    lava_queues().cancel(DimId::Overworld, pos);
     backoff()
         .lock()
         .unwrap()
@@ -3928,10 +3913,7 @@ fn a_backoff_past_the_queue_cap_waits_for_its_real_deadline() {
     // when an assertion fails.
     let _snapshot = WorldSnapshot::take();
     let old_waters = std::mem::take(&mut *waters());
-    let old_queue = std::mem::replace(
-        &mut *water_queue().lock_unpoison(),
-        tick_queue::TickQueue::new(),
-    );
+    let old_queue = water_queues().take_dim(DimId::Overworld);
     let old_backoff = std::mem::take(&mut *backoff().lock_unpoison());
     let old_forced = std::mem::take(&mut *forceloaded().lock_unpoison());
     let old_tick = TICK.swap(1, Ordering::Relaxed);
@@ -3986,7 +3968,7 @@ fn a_backoff_past_the_queue_cap_waits_for_its_real_deadline() {
         set_block(x, y, z, st);
     }
     *waters() = old_waters;
-    *water_queue().lock_unpoison() = old_queue;
+    water_queues().restore_dim(DimId::Overworld, old_queue);
     *backoff().lock_unpoison() = old_backoff;
     *forceloaded().lock_unpoison() = old_forced;
     TICK.store(old_tick, Ordering::Relaxed);

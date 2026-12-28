@@ -123,8 +123,70 @@ macro_rules! store_accessors {
     };
 }
 
-/// Single authoritative owner of 28 world-scoped transient entity lists and
-/// dimension-agnostic coordinate-indexed tick registries.
+/// Dimension-keyed wrapper over [`tick_queue::TickQueue`] so Overworld, Nether,
+/// End, and datapack dimensions share one uniform scheduler surface and reset
+/// atomically with [`WorldRuntimeStore::clear_all`].
+#[derive(Default)]
+pub(crate) struct DimTickQueues {
+    by_dim: HashMap<DimId, tick_queue::TickQueue>,
+}
+
+impl DimTickQueues {
+    #[inline]
+    pub(crate) fn queue_mut(&mut self, dim: DimId) -> &mut tick_queue::TickQueue {
+        self.by_dim.entry(dim).or_insert_with(tick_queue::TickQueue::new)
+    }
+
+    #[inline]
+    pub(crate) fn schedule(&mut self, dim: DimId, pos: BlockPos, delay: usize) {
+        self.queue_mut(dim).schedule(pos, delay);
+    }
+
+    #[inline]
+    pub(crate) fn cancel(&mut self, dim: DimId, pos: BlockPos) {
+        if let Some(q) = self.by_dim.get_mut(&dim) {
+            q.cancel(pos);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn promote(&mut self, dim: DimId, pos: BlockPos) {
+        if let Some(q) = self.by_dim.get_mut(&dim) {
+            q.promote(pos);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn due(&mut self, dim: DimId) -> Vec<BlockPos> {
+        self.by_dim.get_mut(&dim).map(|q| q.due()).unwrap_or_default()
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self, dim: DimId) -> bool {
+        self.by_dim.get(&dim).is_none_or(|q| q.is_empty())
+    }
+}
+
+#[cfg(test)]
+mod dim_tick_queues_test_ext {
+    use super::*;
+
+    impl DimTickQueues {
+        pub(crate) fn take_dim(&mut self, dim: DimId) -> tick_queue::TickQueue {
+            self.by_dim
+                .remove(&dim)
+                .unwrap_or_else(tick_queue::TickQueue::new)
+        }
+
+        pub(crate) fn restore_dim(&mut self, dim: DimId, q: tick_queue::TickQueue) {
+            self.by_dim.insert(dim, q);
+        }
+    }
+}
+
+/// Single authoritative owner of 31 world-scoped transient entity lists,
+/// dimension-agnostic coordinate-indexed tick registries, and per-dimension
+/// fluid/hopper tick queues.
 #[derive(Default)]
 pub(crate) struct WorldRuntimeStore {
     pub(crate) lightning_rods: HashSet<DimBlockPos>,
@@ -153,6 +215,9 @@ pub(crate) struct WorldRuntimeStore {
     pub(crate) hoppers: HashSet<DimBlockPos>,
     pub(crate) waters: HashSet<DimBlockPos>,
     pub(crate) lavas: HashSet<DimBlockPos>,
+    pub(crate) hopper_queues: DimTickQueues,
+    pub(crate) water_queues: DimTickQueues,
+    pub(crate) lava_queues: DimTickQueues,
     pub(crate) trapped_chest_power: HashMap<DimBlockPos, u8>,
     pub(crate) light_reveals: HashMap<DimId, Vec<Position>>,
 }
@@ -202,6 +267,9 @@ store_accessors! {
     pub(crate) fn hoppers -> hoppers: HashSet<DimBlockPos>;
     pub(crate) fn waters -> waters: HashSet<DimBlockPos>;
     pub(crate) fn lavas -> lavas: HashSet<DimBlockPos>;
+    pub(crate) fn hopper_queues -> hopper_queues: DimTickQueues;
+    pub(crate) fn water_queues -> water_queues: DimTickQueues;
+    pub(crate) fn lava_queues -> lava_queues: DimTickQueues;
     pub(crate) fn trapped_chest_power_map -> trapped_chest_power: HashMap<DimBlockPos, u8>;
     pub(crate) fn light_reveals -> light_reveals: HashMap<DimId, Vec<Position>>;
 }
@@ -227,6 +295,9 @@ mod world_runtime_store_tests {
         store.hoppers.insert(pos);
         store.waters.insert(pos);
         store.lavas.insert(pos);
+        store.hopper_queues.schedule(DimId::Overworld, (10, 64, -5), 1);
+        store.water_queues.schedule(DimId::Nether, (10, 64, -5), 1);
+        store.lava_queues.schedule(DimId::End, (10, 64, -5), 1);
         store.trapped_chest_power.insert(pos, 5);
         store.light_reveals.entry(DimId::Overworld).or_default().push(Position { x: 10, y: 64, z: -5 });
 
@@ -244,6 +315,9 @@ mod world_runtime_store_tests {
         assert!(store.hoppers.is_empty());
         assert!(store.waters.is_empty());
         assert!(store.lavas.is_empty());
+        assert!(store.hopper_queues.is_empty(DimId::Overworld));
+        assert!(store.water_queues.is_empty(DimId::Nether));
+        assert!(store.lava_queues.is_empty(DimId::End));
         assert!(store.trapped_chest_power.is_empty());
         assert!(store.light_reveals.is_empty());
     }

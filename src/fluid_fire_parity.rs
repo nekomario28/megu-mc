@@ -1231,10 +1231,7 @@ mod fluid_fire_parity_world_tests {
         let _guard = crate::world_guard();
         let reg = breg().expect("registry");
         let old_waters = std::mem::take(&mut *waters());
-        let old_queue = std::mem::replace(
-            &mut *water_queue().lock_unpoison(),
-            tick_queue::TickQueue::new(),
-        );
+        let old_queue = water_queues().take_dim(DimId::Overworld);
         let old_backoff = std::mem::take(&mut *backoff().lock_unpoison());
         let old_forced =
             std::mem::take(&mut *forceloaded().lock_unpoison());
@@ -1284,7 +1281,7 @@ mod fluid_fire_parity_world_tests {
             }
         }
         *waters() = old_waters;
-        *water_queue().lock_unpoison() = old_queue;
+        water_queues().restore_dim(DimId::Overworld, old_queue);
         *backoff().lock_unpoison() = old_backoff;
         *forceloaded().lock_unpoison() = old_forced;
         *generated_fluid_owner().lock_unpoison() = old_owner;
@@ -1300,10 +1297,7 @@ mod fluid_fire_parity_world_tests {
         let _guard = crate::world_guard();
         let reg = breg().expect("registry");
         let old_lavas = std::mem::take(&mut *lavas());
-        let old_queue = std::mem::replace(
-            &mut *lava_queue().lock_unpoison(),
-            tick_queue::TickQueue::new(),
-        );
+        let old_queue = lava_queues().take_dim(DimId::Overworld);
         let old_backoff = std::mem::take(&mut *backoff().lock_unpoison());
         let old_forced =
             std::mem::take(&mut *forceloaded().lock_unpoison());
@@ -1372,7 +1366,7 @@ mod fluid_fire_parity_world_tests {
             }
         }
         *lavas() = old_lavas;
-        *lava_queue().lock_unpoison() = old_queue;
+        lava_queues().restore_dim(DimId::Overworld, old_queue);
         *backoff().lock_unpoison() = old_backoff;
         *forceloaded().lock_unpoison() = old_forced;
         *generated_fluid_owner().lock_unpoison() = old_owner;

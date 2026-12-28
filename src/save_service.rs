@@ -267,35 +267,26 @@ fn rebuild_derived_indexes() {
         for (x, y, z) in waters_new {
             rt.waters.insert((DimId::Overworld, x, y, z));
         }
+        for pos in water_sched {
+            rt.water_queues.schedule(DimId::Overworld, pos, 1);
+        }
         for (x, y, z) in lavas_new {
             rt.lavas.insert((DimId::Overworld, x, y, z));
         }
+        for pos in lava_sched {
+            rt.lava_queues.schedule(DimId::Overworld, pos, 1);
+        }
         for (x, y, z) in hoppers_new {
             rt.hoppers.insert((DimId::Overworld, x, y, z));
+        }
+        for pos in hopper_sched {
+            rt.hopper_queues.schedule(DimId::Overworld, pos, 1);
         }
         for (key, age) in crops_new {
             rt.crops.insert(key, age);
         }
         (rt.waters.len(), rt.hoppers.len(), rt.crops.len())
     };
-    {
-        let mut queue = water_queue().lock_unpoison();
-        for pos in water_sched {
-            queue.schedule(pos, 1);
-        }
-    }
-    {
-        let mut queue = lava_queue().lock_unpoison();
-        for pos in lava_sched {
-            queue.schedule(pos, 1);
-        }
-    }
-    {
-        let mut queue = hopper_queue().lock_unpoison();
-        for pos in hopper_sched {
-            queue.schedule(pos, 1);
-        }
-    }
     let cell_len = {
         let mut cells = plugin_cells().lock_unpoison();
         for (key, cell) in cells_new {

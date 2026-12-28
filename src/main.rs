@@ -5069,12 +5069,7 @@ fn lava_tick() {
 /// Unified lava ticker for every dimension: drains the dimension's queue at
 /// its own cadence and delegates each due cell to [`step_lava_cell`].
 fn lava_tick_dim(dim: DimId) {
-    let due = if dim == DimId::Overworld {
-        let mut q = lava_queue().lock_unpoison();
-        q.due()
-    } else {
-        dim_queue_due(dim_lava_queues(), dim)
-    };
+    let due = lava_queues().due(dim);
     if due.is_empty() {
         return;
     }
@@ -5232,12 +5227,7 @@ fn water_tick() {
 /// Unified water ticker for every dimension: drains the dimension's queue and
 /// delegates each due cell to [`step_water_cell`].
 fn water_tick_dim(dim: DimId) {
-    let due = if dim == DimId::Overworld {
-        let mut q = water_queue().lock_unpoison();
-        q.due()
-    } else {
-        dim_queue_due(dim_water_queues(), dim)
-    };
+    let due = water_queues().due(dim);
     if due.is_empty() {
         return;
     }
@@ -17756,59 +17746,24 @@ impl flowing_fluid::Reader for DimFluidReader {
         format!("unsupported fluid contact at {pos:?}")
     }
 }
-static LAVA_QUEUE: OnceLock<Mutex<tick_queue::TickQueue>> = OnceLock::new();
-fn lava_queue() -> &'static Mutex<tick_queue::TickQueue> {
-    LAVA_QUEUE.get_or_init(|| Mutex::new(tick_queue::TickQueue::new()))
-}
-/// Re-queue a due cell for its next visit. The delay comes from the backoff map,
-/// so the ladder is unchanged, and a cell with no pending backoff is due next
-/// invocation.
-///
-/// `period` is the number of ticks between this system's invocations: 1 for water
-/// and hoppers, which run every tick, and `server_ticks(FLUID_TICK_GT)` for lava.
-/// A cell can only ever be visited on those boundaries, so "due at tick T" and
-/// "first visit at or after T" are the same statement and the rounding is exact
-/// rather than an approximation. Getting this wrong for lava once made its delays
-/// thirty times too long.
-fn requeue_fluid(queue: &Mutex<tick_queue::TickQueue>, pos: (i32, i32, i32), period: u64) {
+// Fluid & hopper per-dimension `DimTickQueues` live inside `WorldRuntimeStore`.
+/// Compute the next activation delay (in invocations of `period` ticks) from
+/// the shared backoff table, falling back to `default_delay` when no backoff
+/// is pending.
+fn backoff_requeue_delay(dim: DimId, pos: BlockPos, period: u64, default_delay: usize) -> usize {
     let now = TICK_IDX.load(Ordering::Relaxed);
-    let delay = match backoff()
+    match backoff()
         .lock_unpoison()
-        .get(&(DimId::Overworld, pos.0, pos.1, pos.2))
+        .get(&(dim, pos.0, pos.1, pos.2))
     {
         Some((due, _)) if *due > now => (*due - now).div_ceil(period) as usize,
-        _ => 1,
-    };
-    queue
-        .lock_unpoison()
-        .schedule(pos, delay);
+        _ => default_delay,
+    }
 }
-fn requeue_lava(x: i32, y: i32, z: i32) {
-    requeue_fluid(lava_queue(), (x, y, z), server_ticks(FLUID_TICK_GT))
-}
-static HOPPER_QUEUE: OnceLock<Mutex<tick_queue::TickQueue>> = OnceLock::new();
-fn hopper_queue() -> &'static Mutex<tick_queue::TickQueue> {
-    HOPPER_QUEUE.get_or_init(|| Mutex::new(tick_queue::TickQueue::new()))
-}
-fn requeue_hopper(x: i32, y: i32, z: i32) {
-    requeue_fluid(hopper_queue(), (x, y, z), 1)
-}
-static WATER_QUEUE: OnceLock<Mutex<tick_queue::TickQueue>> = OnceLock::new();
-fn water_queue() -> &'static Mutex<tick_queue::TickQueue> {
-    WATER_QUEUE.get_or_init(|| Mutex::new(tick_queue::TickQueue::new()))
-}
-fn requeue_water(x: i32, y: i32, z: i32) {
-    let now = TICK_IDX.load(Ordering::Relaxed);
-    let delay = match backoff()
-        .lock_unpoison()
-        .get(&(DimId::Overworld, x, y, z))
-    {
-        Some((due, _)) if *due > now => (*due - now) as usize,
-        _ => server_ticks(WATER_TICK_GT) as usize,
-    };
-    water_queue()
-        .lock_unpoison()
-        .schedule((x, y, z), delay);
+
+fn requeue_hopper_dim(dim: DimId, pos: BlockPos) {
+    let delay = backoff_requeue_delay(dim, pos, 1, 1);
+    hopper_queues().schedule(dim, pos, delay);
 }
 /// any world mutation resets backoff for the cell and its 6 neighbors —
 /// the event-driven wake that makes lazy intervals safe.
@@ -19165,34 +19120,23 @@ fn sched_invalidate(x: i32, y: i32, z: i32) {
             b.remove(&(DimId::Overworld, c.0, c.1, c.2));
         }
     }
-    if !water_queue()
-        .lock_unpoison()
-        .is_empty()
-    {
-        let mut q = water_queue().lock_unpoison();
+    let mut rt = world_runtime();
+    if !rt.water_queues.is_empty(DimId::Overworld) {
         // Only promote neighbors (`cells[1..]`), not `(x, y, z)` itself, so a
         // freshly scheduled water cell keeps its Vanilla 5-GT `WATER_TICK_GT`
         // delay instead of immediately collapsing to 1 tick on placement.
         for &c in &cells[1..] {
-            q.promote(c);
+            rt.water_queues.promote(DimId::Overworld, c);
         }
     }
-    if !lava_queue()
-        .lock_unpoison()
-        .is_empty()
-    {
-        let mut q = lava_queue().lock_unpoison();
+    if !rt.lava_queues.is_empty(DimId::Overworld) {
         for c in cells {
-            q.promote(c);
+            rt.lava_queues.promote(DimId::Overworld, c);
         }
     }
-    if !hopper_queue()
-        .lock_unpoison()
-        .is_empty()
-    {
-        let mut q = hopper_queue().lock_unpoison();
+    if !rt.hopper_queues.is_empty(DimId::Overworld) {
         for c in cells {
-            q.promote(c);
+            rt.hopper_queues.promote(DimId::Overworld, c);
         }
     }
 }
@@ -20533,8 +20477,7 @@ fn commit_redstone_writes(
 /// The sets are capped at `DIM_SCHEDULED_CAP`: a sleeping hopper must never
 /// starve, but an edit flood must not grow the index into an OOM surface —
 /// Unified dimension-agnostic registration of hoppers, water, and lava cells
-/// into `WorldRuntimeStore` (one lock for all three registries) and their
-/// per-dimension tick queues.
+/// and their tick queues inside `WorldRuntimeStore` (one lock for all six).
 fn register_scheduled_dim(
     dim: DimId,
     x: i32,
@@ -20544,140 +20487,42 @@ fn register_scheduled_dim(
     native_fluid_controlled: bool,
 ) {
     let key = (dim, x, y, z);
+    let pos = (x, y, z);
     let is_hopper = hopper_state_facing(st).is_some();
     let fluid = fluid_from_block(st);
     let is_water = fluid.is_some_and(|f| f.kind == flowing_fluid::Kind::Water);
     let is_lava = fluid.is_some_and(|f| f.kind == flowing_fluid::Kind::Lava);
-    let (sched_hopper, sched_water, sched_lava) = {
-        let mut rt = world_runtime();
-        let sh = if is_hopper {
-            if rt.hoppers.len() < DIM_SCHEDULED_CAP || rt.hoppers.contains(&key) {
-                rt.hoppers.insert(key);
-                true
-            } else {
-                false
-            }
-        } else {
-            rt.hoppers.remove(&key);
-            false
-        };
-        let sw = if is_water {
-            if rt.waters.len() < DIM_SCHEDULED_CAP || rt.waters.contains(&key) {
-                rt.waters.insert(key);
-                !native_fluid_controlled
-            } else {
-                false
-            }
-        } else {
-            rt.waters.remove(&key);
-            false
-        };
-        let sl = if is_lava {
-            if rt.lavas.len() < DIM_SCHEDULED_CAP || rt.lavas.contains(&key) {
-                rt.lavas.insert(key);
-                !native_fluid_controlled
-            } else {
-                false
-            }
-        } else {
-            rt.lavas.remove(&key);
-            false
-        };
-        (sh, sw, sl)
-    };
-    if dim == DimId::Overworld {
-        if sched_hopper {
-            hopper_queue().lock_unpoison().schedule((x, y, z), 1);
-        }
-        if is_water {
-            if sched_water {
-                water_queue()
-                    .lock_unpoison()
-                    .schedule((x, y, z), server_ticks(WATER_TICK_GT) as usize);
-            }
-        } else {
-            water_queue().lock_unpoison().cancel((x, y, z));
-        }
-        if is_lava {
-            if sched_lava {
-                lava_queue().lock_unpoison().schedule((x, y, z), 1);
-            }
-        } else {
-            lava_queue().lock_unpoison().cancel((x, y, z));
+    let mut rt = world_runtime();
+    if is_hopper {
+        if rt.hoppers.len() < DIM_SCHEDULED_CAP || rt.hoppers.contains(&key) {
+            rt.hoppers.insert(key);
+            rt.hopper_queues.schedule(dim, pos, 1);
         }
     } else {
-        if sched_hopper {
-            dim_queue_schedule(dim_hopper_queues(), dim, (x, y, z), 1);
-        }
-        if is_water {
-            if sched_water {
-                dim_queue_schedule(
-                    dim_water_queues(),
-                    dim,
-                    (x, y, z),
-                    server_ticks(WATER_TICK_GT) as usize,
-                );
-            }
-        } else {
-            dim_queue_cancel(dim_water_queues(), dim, (x, y, z));
-        }
-        if is_lava {
-            if sched_lava {
-                dim_queue_schedule(dim_lava_queues(), dim, (x, y, z), 1);
-            }
-        } else {
-            dim_queue_cancel(dim_lava_queues(), dim, (x, y, z));
-        }
+        rt.hoppers.remove(&key);
     }
-}
-
-fn dim_hopper_queues() -> &'static Mutex<HashMap<DimId, tick_queue::TickQueue>> {
-    static QUEUES: OnceLock<Mutex<HashMap<DimId, tick_queue::TickQueue>>> = OnceLock::new();
-    QUEUES.get_or_init(|| Mutex::new(HashMap::new()))
-}
-fn dim_water_queues() -> &'static Mutex<HashMap<DimId, tick_queue::TickQueue>> {
-    static QUEUES: OnceLock<Mutex<HashMap<DimId, tick_queue::TickQueue>>> = OnceLock::new();
-    QUEUES.get_or_init(|| Mutex::new(HashMap::new()))
-}
-fn dim_lava_queues() -> &'static Mutex<HashMap<DimId, tick_queue::TickQueue>> {
-    static QUEUES: OnceLock<Mutex<HashMap<DimId, tick_queue::TickQueue>>> = OnceLock::new();
-    QUEUES.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn dim_queue_schedule(
-    queues: &Mutex<HashMap<DimId, tick_queue::TickQueue>>,
-    dim: DimId,
-    pos: (i32, i32, i32),
-    delay: usize,
-) {
-    queues
-        .lock_unpoison()
-        .entry(dim)
-        .or_insert_with(tick_queue::TickQueue::new)
-        .schedule(pos, delay);
-}
-
-fn dim_queue_due(
-    queues: &Mutex<HashMap<DimId, tick_queue::TickQueue>>,
-    dim: DimId,
-) -> Vec<(i32, i32, i32)> {
-    queues
-        .lock_unpoison()
-        .get_mut(&dim)
-        .map(|q| q.due())
-        .unwrap_or_default()
-}
-
-fn dim_queue_cancel(
-    queues: &Mutex<HashMap<DimId, tick_queue::TickQueue>>,
-    dim: DimId,
-    pos: (i32, i32, i32),
-) {
-    if let Some(q) = queues
-        .lock_unpoison()
-        .get_mut(&dim)
-    {
-        q.cancel(pos);
+    if is_water {
+        if rt.waters.len() < DIM_SCHEDULED_CAP || rt.waters.contains(&key) {
+            rt.waters.insert(key);
+            if !native_fluid_controlled {
+                rt.water_queues
+                    .schedule(dim, pos, server_ticks(WATER_TICK_GT) as usize);
+            }
+        }
+    } else {
+        rt.waters.remove(&key);
+        rt.water_queues.cancel(dim, pos);
+    }
+    if is_lava {
+        if rt.lavas.len() < DIM_SCHEDULED_CAP || rt.lavas.contains(&key) {
+            rt.lavas.insert(key);
+            if !native_fluid_controlled {
+                rt.lava_queues.schedule(dim, pos, 1);
+            }
+        }
+    } else {
+        rt.lavas.remove(&key);
+        rt.lava_queues.cancel(dim, pos);
     }
 }
 
@@ -20715,15 +20560,11 @@ fn wake_hoppers_around((dim, x, y, z): DimBlockPos) {
             promotable.push(pos);
         }
     }
-    for pos in promotable {
-        if hoppers().contains(&(dim, pos.0, pos.1, pos.2)) {
-            if dim == DimId::Overworld {
-                hopper_queue().lock_unpoison().promote(pos);
-            } else {
-                let mut queues = dim_hopper_queues().lock_unpoison();
-                if let Some(queue) = queues.get_mut(&dim) {
-                    queue.promote(pos);
-                }
+    if !promotable.is_empty() {
+        let mut rt = world_runtime();
+        for pos in promotable {
+            if rt.hoppers.contains(&(dim, pos.0, pos.1, pos.2)) {
+                rt.hopper_queues.promote(dim, pos);
             }
         }
     }
@@ -20756,61 +20597,22 @@ fn sched_result_dim(dim: DimId, x: i32, y: i32, z: i32, did_work: bool) {
     }
 }
 
-fn requeue_fluid_dim(
-    queues: &Mutex<HashMap<DimId, tick_queue::TickQueue>>,
-    dim: DimId,
-    pos: (i32, i32, i32),
-    period: u64,
-) {
-    requeue_fluid_dim_delay(queues, dim, pos, period, 1);
-}
-
-fn requeue_fluid_dim_delay(
-    queues: &Mutex<HashMap<DimId, tick_queue::TickQueue>>,
-    dim: DimId,
-    pos: (i32, i32, i32),
-    period: u64,
-    default_delay: usize,
-) {
-    let now = TICK_IDX.load(Ordering::Relaxed);
-    let delay = match backoff()
-        .lock_unpoison()
-        .get(&(dim, pos.0, pos.1, pos.2))
-    {
-        Some((due, _)) if *due > now => (*due - now).div_ceil(period) as usize,
-        _ => default_delay,
-    };
-    dim_queue_schedule(queues, dim, pos, delay);
-}
-
-/// Re-queue one water cell in whichever queue owns its dimension. Water runs
+/// Re-queue one water cell in `WorldRuntimeStore::water_queues`. Water runs
 /// every server tick, so the backoff span is already in invocations; the
 /// default is Vanilla's 5-GT `WATER_TICK_GT`.
 fn requeue_water_dim(dim: DimId, x: i32, y: i32, z: i32) {
-    if dim == DimId::Overworld {
-        requeue_water(x, y, z);
-    } else {
-        requeue_fluid_dim_delay(
-            dim_water_queues(),
-            dim,
-            (x, y, z),
-            1,
-            server_ticks(WATER_TICK_GT) as usize,
-        );
-    }
+    let delay = backoff_requeue_delay(dim, (x, y, z), 1, server_ticks(WATER_TICK_GT) as usize);
+    water_queues().schedule(dim, (x, y, z), delay);
 }
 
-/// Re-queue one lava cell in whichever queue owns its dimension, using that
+/// Re-queue one lava cell in `WorldRuntimeStore::lava_queues`, using that
 /// dimension's ultrawarm tick delay as the invocation period.
 fn requeue_lava_dim(dim: DimId, x: i32, y: i32, z: i32) {
-    if dim == DimId::Overworld {
-        requeue_lava(x, y, z);
-    } else {
-        let period = server_ticks(u64::from(flowing_fluid::lava_tick_delay(
-            dim_ultrawarm(dim),
-        )));
-        requeue_fluid_dim(dim_lava_queues(), dim, (x, y, z), period);
-    }
+    let period = server_ticks(u64::from(flowing_fluid::lava_tick_delay(
+        dim_ultrawarm(dim),
+    )));
+    let delay = backoff_requeue_delay(dim, (x, y, z), period, 1);
+    lava_queues().schedule(dim, (x, y, z), delay);
 }
 
 /// Drop one non-fluid cell from the active index that owns its dimension.

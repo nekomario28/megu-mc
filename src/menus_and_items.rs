@@ -2620,25 +2620,15 @@ fn brewing_epoch(entry: &UnifiedBrewingBe, rev: u64) -> u128 {
 // dimension-complete owner takes the dimension as an argument instead of
 // sweeping the registry itself.
 
-/// The hoppers due for a visit in `dim`, taken from that dimension's queue.
+/// The hoppers due for a visit in `dim`, taken from the unified queue table.
 fn hopper_due_in_dim(dim: DimId) -> Vec<BlockPos> {
-    if dim == DimId::Overworld {
-        hopper_queue()
-            .lock_unpoison()
-            .due()
-    } else {
-        dim_queue_due(dim_hopper_queues(), dim)
-    }
+    hopper_queues().due(dim)
 }
 
 /// Re-queue a visited hopper for its next activation in `dim`. The delay comes
 /// from the shared backoff map, so the ladder is the same in every dimension.
 fn hopper_requeue_in_dim(dim: DimId, pos: BlockPos) {
-    if dim == DimId::Overworld {
-        requeue_hopper(pos.0, pos.1, pos.2);
-    } else {
-        requeue_fluid_dim(dim_hopper_queues(), dim, pos, 1);
-    }
+    requeue_hopper_dim(dim, pos);
 }
 
 /// Drop `pos` from the unified hopper registry — the one exit that does not
@@ -26923,7 +26913,7 @@ mod p6c_hopper_parity_tests {
             set_block(0, y, 0, 0);
         }
         set_block(1, HY, 0, 0);
-        hopper_queue().lock_unpoison().cancel(HPOS);
+        hopper_queues().cancel(DimId::Overworld, HPOS);
         {
             let mut rt = world_runtime();
             rt.hoppers = saved.hoppers;
@@ -26943,7 +26933,7 @@ mod p6c_hopper_parity_tests {
     /// queue slot so `set_block`'s schedule call cannot lose to a leftover.
     fn begin_hopper_world() {
         set_test_region(HashSet::from([(0, 0)]), HashSet::from([(0, 0)]));
-        hopper_queue().lock_unpoison().cancel(HPOS);
+        hopper_queues().cancel(DimId::Overworld, HPOS);
     }
 
     fn put(pos: (i32, i32, i32), slot: i16, stack: Stack) {
@@ -28294,9 +28284,7 @@ mod bot_hopper_tests {
     fn restore_world(saved: SavedWorld) {
         for pos in &saved.placed {
             set_block(pos.0, pos.1, pos.2, 0);
-            hopper_queue()
-                .lock_unpoison()
-                .cancel(*pos);
+            hopper_queues().cancel(DimId::Overworld, *pos);
         }
         *hoppers() = saved.hoppers;
         *unified_block_entities().lock_unpoison() = saved.unified;
@@ -28346,7 +28334,8 @@ mod bot_hopper_tests {
     /// cadence vanilla gives a hopper: one activation per game tick.
     fn make_all_due(placed: &[(i32, i32, i32)]) {
         let mut b = backoff().lock_unpoison();
-        let mut q = hopper_queue().lock_unpoison();
+        let mut qs = hopper_queues();
+        let q = qs.queue_mut(DimId::Overworld);
         for pos in placed {
             b.remove(&(DimId::Overworld, pos.0, pos.1, pos.2));
             q.requeue(*pos, 1);
@@ -28666,8 +28655,7 @@ mod f2_hopper_furnace_tests {
         content_revision: u64,
         region: TestChunkRegion,
         hoppers: HashSet<DimBlockPos>,
-        hopper_queue: tick_queue::TickQueue,
-        dim_hopper_queues: HashMap<DimId, tick_queue::TickQueue>,
+        hopper_queues: DimTickQueues,
         backoff: HashMap<DimBlockPos, (u64, u32)>,
         hopper_sleep: HopperSleepMap,
     }
@@ -28692,15 +28680,13 @@ mod f2_hopper_furnace_tests {
             let furnace_visits = FURNACE_TICK_VISITS.swap(0, Ordering::Relaxed);
             let content_revision = CONTENT_REVISION.swap(0, Ordering::Relaxed);
             let region = test_region();
-            let hoppers = std::mem::take(&mut *hoppers());
-            let hopper_queue = std::mem::replace(
-                &mut *hopper_queue().lock_unpoison(),
-                tick_queue::TickQueue::new(),
-            );
-            let dim_hopper_queues = std::mem::take(
-                &mut *dim_hopper_queues()
-                    .lock_unpoison(),
-            );
+            let (hoppers, hopper_queues) = {
+                let mut rt = world_runtime();
+                (
+                    std::mem::take(&mut rt.hoppers),
+                    std::mem::take(&mut rt.hopper_queues),
+                )
+            };
             let backoff =
                 std::mem::take(&mut *backoff().lock_unpoison());
             let hopper_sleep =
@@ -28715,8 +28701,7 @@ mod f2_hopper_furnace_tests {
                 content_revision,
                 region,
                 hoppers,
-                hopper_queue,
-                dim_hopper_queues,
+                hopper_queues,
                 backoff,
                 hopper_sleep,
             };
@@ -28737,11 +28722,11 @@ mod f2_hopper_furnace_tests {
                 std::mem::replace(&mut self.furnace_due, tick_queue::DueMachineQueue::new());
             *json_smelts().lock_unpoison() =
                 std::mem::take(&mut self.recipes);
-            *hoppers() = std::mem::take(&mut self.hoppers);
-            *hopper_queue().lock_unpoison() =
-                std::mem::replace(&mut self.hopper_queue, tick_queue::TickQueue::new());
-            *dim_hopper_queues().lock_unpoison() =
-                std::mem::take(&mut self.dim_hopper_queues);
+            {
+                let mut rt = world_runtime();
+                rt.hoppers = std::mem::take(&mut self.hoppers);
+                rt.hopper_queues = std::mem::take(&mut self.hopper_queues);
+            }
             *backoff().lock_unpoison() =
                 std::mem::take(&mut self.backoff);
             *hopper_sleep().lock_unpoison() =
@@ -40466,8 +40451,7 @@ mod hopper_dimension_invariance_tests {
     /// Every shared store `hopper_tick_dim` reads or writes.
     struct Saved {
         hoppers: HashSet<DimBlockPos>,
-        hopper_queue: tick_queue::TickQueue,
-        dim_hopper_queues: HashMap<DimId, tick_queue::TickQueue>,
+        hopper_queues: DimTickQueues,
         sleep: HopperSleepMap,
         marks: HashMap<(DimId, BlockPos), HopperMark>,
         backoff: HashMap<DimBlockPos, (u64, u32)>,
@@ -40484,21 +40468,14 @@ mod hopper_dimension_invariance_tests {
     }
 
     fn save() -> Saved {
-        let (hoppers, marks) = {
+        let (hoppers, hopper_queues, marks) = {
             let mut rt = world_runtime();
             (
                 std::mem::take(&mut rt.hoppers),
+                std::mem::take(&mut rt.hopper_queues),
                 std::mem::take(&mut rt.hopper_marks),
             )
         };
-        let hopper_queue = std::mem::replace(
-            &mut *hopper_queue().lock_unpoison(),
-            tick_queue::TickQueue::new(),
-        );
-        let dim_hopper_queues = std::mem::take(
-            &mut *dim_hopper_queues()
-                .lock_unpoison(),
-        );
         let sleep = std::mem::take(&mut *hopper_sleep().lock_unpoison());
         let backoff = std::mem::take(&mut *backoff().lock_unpoison());
         let unified = std::mem::take(
@@ -40528,8 +40505,7 @@ mod hopper_dimension_invariance_tests {
         );
         Saved {
             hoppers,
-            hopper_queue,
-            dim_hopper_queues,
+            hopper_queues,
             sleep,
             marks,
             backoff,
@@ -40550,10 +40526,9 @@ mod hopper_dimension_invariance_tests {
         {
             let mut rt = world_runtime();
             rt.hoppers = saved.hoppers;
+            rt.hopper_queues = saved.hopper_queues;
             rt.hopper_marks = saved.marks;
         }
-        *hopper_queue().lock_unpoison() = saved.hopper_queue;
-        *dim_hopper_queues().lock_unpoison() = saved.dim_hopper_queues;
         *hopper_sleep().lock_unpoison() = saved.sleep;
         *backoff().lock_unpoison() = saved.backoff;
         *unified_block_entities().lock_unpoison() = saved.unified;
