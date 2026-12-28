@@ -9,3 +9,6 @@ publish = false
 [lib]
 crate-type = ["rlib", "cdylib"]
 
+[dependencies]
+megu_core = { package = "megu-core", path = "../core" }
+

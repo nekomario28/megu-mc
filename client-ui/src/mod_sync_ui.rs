@@ -1361,23 +1361,7 @@ impl Lay {
 /// widget. Control characters are flattened first — a hostile string
 /// must not wrap its widget into a second line.
 fn fit_text(label: &str, cells: usize) -> String {
-    let label = if label.chars().any(|c| c.is_control()) {
-        label
-            .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .collect::<String>()
-    } else {
-        label.to_owned()
-    };
-    if text_cells(&label) <= cells {
-        return label;
-    }
-    if cells <= 3 {
-        return ".".repeat(cells);
-    }
-    let mut clipped = first_cells(&label, cells - 3).to_owned();
-    clipped.push_str("...");
-    clipped
+    crate::layout::fit_text(label, cells)
 }
 
 /// Word-wrap `text` to `cells` glyph cells per line; overlong words are

@@ -315,13 +315,9 @@ ratchet_ws "duplicate JsonParser/parse_json impls outside core" \
 # column-0 anchor and the */tests/* path filter.
 # 3 -> 2: Wave 3 routed root CRC32 loops to megu_core::hash::crc32.
 # 2 -> 1: offload_ffi_probe calls megu_core::hash::crc32_ieee directly.
-# The one remaining copy is mod-offload's `PRTY` codec table: that crate carries no
-# dependencies at all by design (`Cargo.toml` has no `[dependencies]`), so it cannot
-# route through megu-core. client-gpu's duplicate went to `megu_core::hash::crc32_ieee`
-# in the same pass; this ceiling stays at 1 until mod-offload's zero-dependency
-# contract is revisited, and it is not lowered to 0 because that would be a lie.
+# 1 -> 0: Wave F2 routed mod-offload/src/party_storage.rs through megu_core::hash::crc32_ieee.
 ratchet_ws "duplicate crc32 impls outside core/src/hash.rs" \
-  '^(pub(\(crate\)|\(super\))? )?(const )?fn crc32\(' 1 \
+  '^(pub(\(crate\)|\(super\))? )?(const )?fn crc32\(' 0 \
   "CRC32 belongs in core/src/hash.rs; a new copy is a new table to keep correct." \
   -not -path '*/tests/*' -not -path './core/src/hash.rs'
 

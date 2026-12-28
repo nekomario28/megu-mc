@@ -1230,34 +1230,8 @@ fn parse_query(search: &str) -> Vec<QueryToken> {
         .collect()
 }
 
-/// `true` when `needle`'s chars appear in `hay` in order (both lowercase).
-fn is_subsequence(needle: &str, hay: &str) -> bool {
-    let mut chars = hay.chars();
-    for n in needle.chars() {
-        if !chars.by_ref().any(|h| h == n) {
-            return false;
-        }
-    }
-    !needle.is_empty()
-}
-
-/// Match rank of a lowercase token against a lowercase field: exact >
-/// prefix > substring > subsequence. `None` = no match.
 fn field_rank(token: &str, field: &str) -> Option<u32> {
-    if token.is_empty() {
-        return Some(0);
-    }
-    if field == token {
-        Some(4)
-    } else if field.starts_with(token) {
-        Some(3)
-    } else if field.contains(token) {
-        Some(2)
-    } else if is_subsequence(token, field) {
-        Some(1)
-    } else {
-        None
-    }
+    crate::layout::field_rank(token, field)
 }
 
 /// Best score a free-text token gets across an entry's searchable fields;
@@ -3927,16 +3901,7 @@ fn pills_to_buttons(
 /// widget. Control characters are flattened first — a hostile string
 /// must not wrap its widget into a second line.
 fn fit_text(label: &str, cells: usize) -> String {
-    let label = single_line_text(label);
-    if crate::draw::text_cells(&label) <= cells {
-        return label.into_owned();
-    }
-    if cells <= 3 {
-        return ".".repeat(cells);
-    }
-    let mut clipped = crate::draw::first_cells(&label, cells - 3).to_owned();
-    clipped.push_str("...");
-    clipped
+    crate::layout::fit_text(label, cells)
 }
 
 fn single_line_text(label: &str) -> Cow<'_, str> {

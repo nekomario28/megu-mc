@@ -156,25 +156,7 @@ impl RecipeIngredient {
 /// `"some_mod:my_item/thing"` → `"Thing"` (title case) — the name a
 /// lang-less catalog row shows. Mirror of the host's `humanize_id`.
 fn humanize_item_id(id: &str) -> String {
-    let path = id.rsplit([':', '/']).next().unwrap_or(id);
-    let mut out = String::with_capacity(path.len());
-    let mut cap = true;
-    for ch in path.chars() {
-        if ch == '_' || ch == '-' {
-            out.push(' ');
-            cap = true;
-        } else if cap {
-            out.extend(ch.to_uppercase());
-            cap = false;
-        } else {
-            out.push(ch);
-        }
-    }
-    if out.is_empty() {
-        id.to_owned()
-    } else {
-        out
-    }
+    crate::layout::humanize_id(id)
 }
 
 /// Deterministic swatch color for an item id (no item textures exist in this crate, so the grid
@@ -2757,34 +2739,8 @@ fn parse_query(search: &str) -> Vec<Vec<QueryToken>> {
     clauses
 }
 
-/// `true` when `needle`'s chars appear in `hay` in order (both lowercase).
-fn is_subsequence(needle: &str, hay: &str) -> bool {
-    let mut chars = hay.chars();
-    for n in needle.chars() {
-        if !chars.by_ref().any(|h| h == n) {
-            return false;
-        }
-    }
-    !needle.is_empty()
-}
-
-/// Match rank of a lowercase token against a lowercase field: exact > prefix > substring >
-/// subsequence.
 fn field_rank(token: &str, field: &str) -> Option<u32> {
-    if token.is_empty() {
-        return Some(0);
-    }
-    if field == token {
-        Some(4)
-    } else if field.starts_with(token) {
-        Some(3)
-    } else if field.contains(token) {
-        Some(2)
-    } else if is_subsequence(token, field) {
-        Some(1)
-    } else {
-        None
-    }
+    crate::layout::field_rank(token, field)
 }
 
 /// Interactive state of the recipe & resource browser.
@@ -6022,23 +5978,7 @@ fn world_info_row(lay: &mut Lay, main: UiRect, y: i32, item_id: &str, line: &str
 /// Elide a label to `cells` glyph cells so text never overflows. Control characters are flattened
 /// first — a hostile name must not wrap its widget into a second line.
 fn fit_text(label: &str, cells: usize) -> String {
-    let label = if label.chars().any(|c| c.is_control()) {
-        label
-            .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .collect::<String>()
-    } else {
-        label.to_owned()
-    };
-    if crate::draw::text_cells(&label) <= cells {
-        return label;
-    }
-    if cells <= 3 {
-        return ".".repeat(cells);
-    }
-    let mut clipped = crate::draw::first_cells(&label, cells - 3).to_owned();
-    clipped.push_str("...");
-    clipped
+    crate::layout::fit_text(label, cells)
 }
 
 #[cfg(test)]

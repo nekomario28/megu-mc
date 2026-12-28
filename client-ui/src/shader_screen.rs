@@ -809,15 +809,7 @@ impl ShaderPackScreenState {
 // Built-in bitmap font uses fixed 8px cells. Elide overlong labels rather
 // than painting text over an adjacent control or outside a panel.
 fn fit_text(label: &str, cells: usize) -> String {
-    if crate::draw::text_cells(label) <= cells {
-        return label.to_owned();
-    }
-    if cells <= 3 {
-        return ".".repeat(cells);
-    }
-    let mut clipped = crate::draw::first_cells(label, cells - 3).to_owned();
-    clipped.push_str("...");
-    clipped
+    crate::layout::fit_text(label, cells)
 }
 
 #[cfg(test)]

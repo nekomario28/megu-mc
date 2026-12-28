@@ -2129,33 +2129,10 @@ fn adb_is_dimension_json(path: &str) -> bool {
 }
 
 /// Addon namespaces a JAR scan should try `discover_create_addon_profile` on:
-/// every namespace owning blockstates, tag files, tag members, or recipe
-/// types, minus the conventional shared namespaces (`c`, `forge`, ...) that
-/// hold tag registries rather than block inventories, and `create` itself
-/// (already in the core registry — re-deriving it would collide).
+/// delegates to the canonical `create_adapter::addon_profile::discover_addon_namespaces`.
+#[inline]
 fn adb_addon_namespaces(data: &mod_data::LoadedModData) -> BTreeSet<String> {
-    const SHARED: [&str; 6] = ["minecraft", "c", "forge", "neoforge", "fabric", "create"];
-    let mut out = BTreeSet::new();
-    let mut push_ns = |id: &str| {
-        if let Some(ns) = id.split(':').next() {
-            if !SHARED.contains(&ns) {
-                out.insert(ns.to_string());
-            }
-        }
-    };
-    for id in data.blockstates.keys() {
-        push_ns(id);
-    }
-    for (tag, members) in &data.tags {
-        push_ns(tag);
-        for member in members {
-            push_ns(member.strip_prefix('#').unwrap_or(member));
-        }
-    }
-    for recipe in &data.recipes {
-        push_ns(&recipe.recipe_type);
-    }
-    out
+    create_adapter::addon_profile::discover_addon_namespaces(data)
 }
 
 /// Wrap `(path, bytes)` JAR entries as a complete stored (uncompressed) ZIP.

@@ -803,38 +803,7 @@ pub fn eligible_evolutions(
 }
 
 // ------------------------------------------------------------------ CRC32
-
-/// IEEE 802.3 reflected CRC32 (the Ethernet/`zlib` polynomial), built at
-/// compile time — pure `std`, no table crate.
-const fn crc32_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
-    let mut i = 0;
-    while i < 256 {
-        let mut c = i as u32;
-        let mut k = 0;
-        while k < 8 {
-            c = if c & 1 != 0 {
-                0xEDB8_8320 ^ (c >> 1)
-            } else {
-                c >> 1
-            };
-            k += 1;
-        }
-        table[i] = c;
-        i += 1;
-    }
-    table
-}
-
-static CRC32_TABLE: [u32; 256] = crc32_table();
-
-fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = !0u32;
-    for &b in bytes {
-        crc = CRC32_TABLE[((crc ^ u32::from(b)) & 0xff) as usize] ^ (crc >> 8);
-    }
-    !crc
-}
+// Canonical IEEE 802.3 CRC32 lives in `megu_core::hash::crc32_ieee`.
 
 // --------------------------------------------------------- PRTY encoding
 
@@ -998,7 +967,7 @@ pub fn encode_storage(storage: &PlayerCompanionStorage) -> Vec<u8> {
             put_slot(&mut out, slot);
         }
     }
-    let crc = crc32(&out);
+    let crc = megu_core::hash::crc32_ieee(&out);
     put_u32(&mut out, crc);
     out
 }
@@ -1173,7 +1142,7 @@ pub fn decode_storage(bytes: &[u8]) -> Result<PlayerCompanionStorage, StorageDec
             .try_into()
             .map_err(|_| StorageDecodeError::Truncated)?,
     );
-    let actual = crc32(body);
+    let actual = megu_core::hash::crc32_ieee(body);
     if actual != expected {
         return Err(StorageDecodeError::CrcMismatch { expected, actual });
     }

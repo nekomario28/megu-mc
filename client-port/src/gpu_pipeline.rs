@@ -1518,23 +1518,11 @@ pub const BER_KIND_MESH_STRIDE: u32 = 256;
 pub const BER_INSTANCE_RECORD_GPU_BYTES: u32 =
     std::mem::size_of::<BerInstanceGpu>() as u32;
 
-/// Stable mesh-kind base for each [`VanillaBerKind`] — the real 12-arm
-/// dispatch every BER batch key derives from.
+/// Stable mesh-kind base for each [`VanillaBerKind`] — delegates to
+/// [`crate::mesher::ber_kind_slot`] so all BER batch keys share one owner.
+#[inline]
 fn vanilla_ber_kind_base(kind: VanillaBerKind) -> u32 {
-    match kind {
-        VanillaBerKind::Chest => 0,
-        VanillaBerKind::Sign => 1,
-        VanillaBerKind::Banner => 2,
-        VanillaBerKind::Beacon => 3,
-        VanillaBerKind::Bed => 4,
-        VanillaBerKind::Skull => 5,
-        VanillaBerKind::ItemFrame => 6,
-        VanillaBerKind::Campfire => 7,
-        VanillaBerKind::BrewingStand => 8,
-        VanillaBerKind::Lectern => 9,
-        VanillaBerKind::DecoratedPot => 10,
-        VanillaBerKind::ShulkerBox => 11,
-    }
+    crate::mesher::ber_kind_slot(kind) as u32
 }
 
 /// Dense GPU instance record for one placed vanilla block entity. Exactly

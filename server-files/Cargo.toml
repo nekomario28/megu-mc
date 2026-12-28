@@ -12,6 +12,7 @@ description = "Standalone Vanilla server files for megu: server.properties, eula
 # TargetVersion registry), not a crates.io dependency.
 [dependencies]
 megu_core = { package = "megu-core", path = "../core" }
+megu_proto = { package = "megu-proto", path = "../proto" }
 
 [[bin]]
 name = "megu-admin"

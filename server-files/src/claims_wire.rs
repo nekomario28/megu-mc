@@ -39,614 +39,79 @@
 //! entry list, and an inverted revision range are all
 //! [`ClaimsWireError`]s. Nothing in this module panics on hostile input.
 
-use crate::claims::{ClaimOwner, ClaimsSyncDelta, ClaimsWorld, ChunkClaim, SubClaimId};
+use crate::claims::{ClaimOwner, ClaimsSyncDelta, ClaimsWorld, ChunkClaim};
 use megu_core::id::ResourceLocation;
 use std::collections::BTreeMap;
-use std::fmt;
 
 /// OpenPAC's claims sync channel name.
 pub const CHANNEL_OPENPAC_CLAIMS_SYNC: &str = "openpartiesandclaims:claims_sync";
 /// FTB Chunks' claims sync channel name.
 pub const CHANNEL_FTBCHUNKS_CLAIMS_SYNC: &str = "ftbchunks:claims_sync";
-/// megu's own claims sync channel name.
-pub const CHANNEL_MEGU_CLAIMS_V1: &str = "megu:claims_v1";
 
-/// The only `protocol_tag` this codec reads or writes. A bump is a format
-/// change; unknown tags are rejected, never guessed at.
-pub const WIRE_PROTOCOL_TAG: u8 = 1;
-/// The most chunk entries one batch may carry (checked before allocation).
-pub const MAX_WIRE_CLAIMS_PER_BATCH: usize = 4096;
-/// The longest length-prefixed string field, in bytes (checked before
-/// allocation). Covers dimensions, channel names, owner ids and sub-claims.
-pub const MAX_WIRE_STRING_BYTES: usize = 256;
+// Canonical wire types, limits, channel name, and tag-1 batch codec live in
+// `megu_proto::claims_wire` so server, server-files, and client share one
+// representation and one fail-closed binary decoder.
+pub use megu_proto::claims_wire::{
+    decode_claims_batch, encode_claims_batch, ClaimsWireBatch, ClaimsWireCell, ClaimsWireEntry,
+    ClaimsWireError, WireOwnerKind, CHANNEL_MEGU_CLAIMS_V1, MAX_WIRE_CLAIMS_PER_BATCH,
+    MAX_WIRE_STRING_BYTES,
+};
 
-const OWNER_KIND_PLAYER: u8 = 1;
-const OWNER_KIND_SERVER: u8 = 2;
-const OWNER_KIND_EXPIRED: u8 = 3;
+/// The tag-1 chunk-batch protocol tag (`megu_proto::claims_wire::WIRE_TAG_CHUNK_BATCH`).
+pub const WIRE_PROTOCOL_TAG: u8 = megu_proto::claims_wire::WIRE_TAG_CHUNK_BATCH;
 
-// ------------------------------------------------------------------ model
-
-/// The `owner_kind` field of a [`ClaimsWireCell`], mirroring
-/// [`ClaimOwner`]'s three cases.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WireOwnerKind {
-    /// A player's claim; `owner_id` is their UUID.
-    Player,
-    /// An admin/server claim; `owner_id` is empty on the wire.
-    Server,
-    /// A claim whose owner expired; `owner_id` is the expired UUID.
-    Expired,
-}
-
-impl WireOwnerKind {
-    fn from_tag(tag: u8) -> Result<Self, ClaimsWireError> {
-        match tag {
-            OWNER_KIND_PLAYER => Ok(Self::Player),
-            OWNER_KIND_SERVER => Ok(Self::Server),
-            OWNER_KIND_EXPIRED => Ok(Self::Expired),
-            other => Err(ClaimsWireError::InvalidOwnerKind(other)),
-        }
-    }
-
-    fn tag(self) -> u8 {
-        match self {
-            Self::Player => OWNER_KIND_PLAYER,
-            Self::Server => OWNER_KIND_SERVER,
-            Self::Expired => OWNER_KIND_EXPIRED,
-        }
-    }
-}
-
-/// What a client overlay needs to paint one claimed chunk: the owner, the
-/// sub-claim it belongs to, the forceload ticket and the overlay color.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ClaimsWireCell {
-    pub owner_kind: WireOwnerKind,
-    /// The owner's UUID for player/expired claims, empty for server claims.
-    pub owner_id: String,
-    pub sub_claim: String,
-    pub forceloaded: bool,
-    /// Overlay color `0xRRGGBB`.
-    pub color_rgb: u32,
-}
-
-impl ClaimsWireCell {
-    /// The wire view of an engine [`ChunkClaim`].
-    pub fn from_claim(claim: &ChunkClaim) -> Self {
-        let (owner_kind, owner_id) = match &claim.owner {
-            ClaimOwner::Player(u) => (WireOwnerKind::Player, u.clone()),
-            ClaimOwner::Server => (WireOwnerKind::Server, String::new()),
-            ClaimOwner::Expired(u) => (WireOwnerKind::Expired, u.clone()),
-        };
-        Self {
-            owner_kind,
-            owner_id,
-            sub_claim: claim.sub_claim.clone(),
-            forceloaded: claim.forceloaded,
-            color_rgb: claim.color_rgb,
-        }
-    }
-
-    /// Back to the engine's shape: `player`/`expired` ids become the owner
-    /// UUID, a server cell has none.
-    pub fn to_claim(&self) -> ChunkClaim {
-        let owner = match self.owner_kind {
-            WireOwnerKind::Player => ClaimOwner::Player(self.owner_id.clone()),
-            WireOwnerKind::Server => ClaimOwner::Server,
-            WireOwnerKind::Expired => ClaimOwner::Expired(self.owner_id.clone()),
-        };
-        ChunkClaim {
-            owner,
-            sub_claim: self.sub_claim.clone(),
-            forceloaded: self.forceloaded,
-            color_rgb: self.color_rgb,
-        }
-    }
-}
-
-/// One chunk in a batch: `state` is the claim to paint, or `None` when the
-/// delta removed the claim (paint wilderness).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ClaimsWireEntry {
-    pub cx: i32,
-    pub cz: i32,
-    pub state: Option<ClaimsWireCell>,
-}
-
-/// A `claims_sync` payload for one dimension: every chunk that changed
-/// between `revision_from` and `revision_to` (a delta batch), or the full
-/// claim set at `revision_to` with `revision_from == 0` (a snapshot batch).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ClaimsWireBatch {
-    /// Always [`WIRE_PROTOCOL_TAG`] for this codec.
-    pub protocol_tag: u8,
-    pub revision_from: u64,
-    pub revision_to: u64,
-    /// Canonical `namespace:path` dimension id.
-    pub dimension: String,
-    pub entries: Vec<ClaimsWireEntry>,
-}
-
-impl ClaimsWireBatch {
-    /// A batch under the current protocol tag.
-    pub fn new(
-        revision_from: u64,
-        revision_to: u64,
-        dimension: impl Into<String>,
-        entries: Vec<ClaimsWireEntry>,
-    ) -> Self {
-        Self {
-            protocol_tag: WIRE_PROTOCOL_TAG,
-            revision_from,
-            revision_to,
-            dimension: dimension.into(),
-            entries,
-        }
-    }
-}
-
-// ------------------------------------------------------------------ errors
-
-/// Every way a wire batch or frame can fail to encode or decode.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ClaimsWireError {
-    /// `protocol_tag` was not [`WIRE_PROTOCOL_TAG`].
-    UnsupportedProtocolTag(u8),
-    /// The buffer ended inside a field.
-    Truncated { needed: usize, remaining: usize },
-    /// Bytes remained after the last field.
-    TrailingBytes { remaining: usize },
-    /// The entry count exceeds [`MAX_WIRE_CLAIMS_PER_BATCH`].
-    TooManyEntries { count: usize },
-    /// A length-prefixed string exceeds [`MAX_WIRE_STRING_BYTES`].
-    StringTooLong { field: &'static str, length: usize },
-    /// A VarInt ran past five bytes or a frame length was negative.
-    VarIntTooLong,
-    /// A length-prefixed field's bytes are not UTF-8.
-    InvalidUtf8 { field: &'static str },
-    /// The `owner_kind` byte was not 1, 2 or 3.
-    InvalidOwnerKind(u8),
-    /// A flag byte carried a value other than 0 or 1.
-    InvalidFlag { field: &'static str, value: u8 },
-    /// `owner_id` is empty for a player/expired cell or non-empty for a
-    /// server cell.
-    InvalidOwnerId { kind: WireOwnerKind, owner_id: String },
-    /// The sub-claim id fails [`SubClaimId`] validation.
-    InvalidSubClaim(String),
-    /// `color_rgb` does not fit `0xRRGGBB`.
-    ColorOutOfRange(u32),
-    /// A dimension or channel name fails [`ResourceLocation`] validation.
-    InvalidIdentifier { field: &'static str, value: String },
-    /// `revision_from > revision_to`.
-    RevisionRangeInverted,
-    /// Two entries name the same chunk.
-    DuplicateChunk { cx: i32, cz: i32 },
-    /// Wire entries must be strictly ascending by `(cx, cz)`.
-    EntriesOutOfOrder,
-}
-
-impl fmt::Display for ClaimsWireError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::UnsupportedProtocolTag(t) => {
-                write!(f, "unsupported claims wire protocol tag {t}")
-            }
-            Self::Truncated { needed, remaining } => {
-                write!(f, "needed {needed} bytes, {remaining} left")
-            }
-            Self::TrailingBytes { remaining } => {
-                write!(f, "{remaining} bytes left after the last field")
-            }
-            Self::TooManyEntries { count } => write!(
-                f,
-                "batch declares {count} entries, more than {MAX_WIRE_CLAIMS_PER_BATCH}"
-            ),
-            Self::StringTooLong { field, length } => write!(
-                f,
-                "{field} is {length} bytes, more than {MAX_WIRE_STRING_BYTES}"
-            ),
-            Self::VarIntTooLong => write!(f, "variable integer longer than five bytes"),
-            Self::InvalidUtf8 { field } => write!(f, "{field} is not valid UTF-8"),
-            Self::InvalidOwnerKind(k) => write!(f, "invalid owner_kind {k}"),
-            Self::InvalidFlag { field, value } => {
-                write!(f, "{field} flag must be 0 or 1, got {value}")
-            }
-            Self::InvalidOwnerId { kind, owner_id } => {
-                write!(f, "owner_id {owner_id:?} is invalid for {kind:?} claims")
-            }
-            Self::InvalidSubClaim(s) => write!(f, "invalid sub-claim id {s:?}"),
-            Self::ColorOutOfRange(c) => write!(f, "color {c:#x} does not fit 0xRRGGBB"),
-            Self::InvalidIdentifier { field, value } => {
-                write!(f, "{field} {value:?} is not a resource location")
-            }
-            Self::RevisionRangeInverted => {
-                write!(f, "revision_from exceeds revision_to")
-            }
-            Self::DuplicateChunk { cx, cz } => {
-                write!(f, "chunk ({cx}, {cz}) appears twice in one batch")
-            }
-            Self::EntriesOutOfOrder => {
-                write!(f, "entries are not sorted by (cx, cz)")
-            }
-        }
-    }
-}
-
-impl std::error::Error for ClaimsWireError {}
-
-// ---------------------------------------------------------------- encoding
-
-fn put_u16(out: &mut Vec<u8>, n: usize) {
-    out.extend_from_slice(&(n as u16).to_be_bytes());
-}
-
-fn put_u32(out: &mut Vec<u8>, n: u32) {
-    out.extend_from_slice(&n.to_be_bytes());
-}
-
-fn put_u64(out: &mut Vec<u8>, n: u64) {
-    out.extend_from_slice(&n.to_be_bytes());
-}
-
-fn put_i32(out: &mut Vec<u8>, n: i32) {
-    out.extend_from_slice(&n.to_be_bytes());
-}
-
-/// Length-prefixed UTF-8 with the cap enforced *before* the write.
-fn put_str(out: &mut Vec<u8>, field: &'static str, s: &str) -> Result<(), ClaimsWireError> {
-    if s.len() > MAX_WIRE_STRING_BYTES {
-        return Err(ClaimsWireError::StringTooLong {
-            field,
-            length: s.len(),
-        });
-    }
-    put_u16(out, s.len());
-    out.extend_from_slice(s.as_bytes());
-    Ok(())
-}
-
-/// Protocol VarInt: unsigned LEB128 of the 32-bit two's-complement form —
-/// the same framing `FriendlyByteBuf` writes.
-fn put_varint(out: &mut Vec<u8>, value: i32) {
-    megu_core::varint::write_varint_i32(value, out);
-}
-
-fn check_identifier(field: &'static str, value: &str) -> Result<(), ClaimsWireError> {
-    if value.len() > MAX_WIRE_STRING_BYTES {
-        return Err(ClaimsWireError::StringTooLong {
-            field,
-            length: value.len(),
-        });
-    }
-    ResourceLocation::parse(value).map_err(|_| ClaimsWireError::InvalidIdentifier {
-        field,
-        value: value.to_owned(),
-    })?;
-    Ok(())
-}
-
-fn validate_cell(cell: &ClaimsWireCell) -> Result<(), ClaimsWireError> {
-    let consistent = match cell.owner_kind {
-        WireOwnerKind::Player | WireOwnerKind::Expired => !cell.owner_id.is_empty(),
-        WireOwnerKind::Server => cell.owner_id.is_empty(),
+/// Convert an engine [`ChunkClaim`] to its canonical [`ClaimsWireCell`].
+pub fn claim_to_wire_cell(claim: &ChunkClaim) -> ClaimsWireCell {
+    let (owner_kind, owner_id) = match &claim.owner {
+        ClaimOwner::Player(u) => (WireOwnerKind::Player, u.clone()),
+        ClaimOwner::Server => (WireOwnerKind::Server, String::new()),
+        ClaimOwner::Expired(u) => (WireOwnerKind::Expired, u.clone()),
     };
-    if !consistent {
-        return Err(ClaimsWireError::InvalidOwnerId {
-            kind: cell.owner_kind,
-            owner_id: cell.owner_id.clone(),
-        });
+    ClaimsWireCell {
+        owner_kind,
+        owner_id,
+        sub_claim: claim.sub_claim.clone(),
+        forceloaded: claim.forceloaded,
+        color_rgb: claim.color_rgb,
     }
-    if cell.owner_id.len() > MAX_WIRE_STRING_BYTES {
-        return Err(ClaimsWireError::StringTooLong {
-            field: "owner_id",
-            length: cell.owner_id.len(),
-        });
-    }
-    SubClaimId::parse(&cell.sub_claim).map_err(|_| {
-        ClaimsWireError::InvalidSubClaim(cell.sub_claim.clone())
-    })?;
-    if cell.color_rgb > 0x00ff_ffff {
-        return Err(ClaimsWireError::ColorOutOfRange(cell.color_rgb));
-    }
-    Ok(())
 }
 
-/// Everything the format requires, checked once up front so a bad batch
-/// produces no bytes at all.
-fn validate_batch(batch: &ClaimsWireBatch) -> Result<(), ClaimsWireError> {
-    if batch.protocol_tag != WIRE_PROTOCOL_TAG {
-        return Err(ClaimsWireError::UnsupportedProtocolTag(batch.protocol_tag));
+/// Convert a [`ClaimsWireCell`] back to an engine [`ChunkClaim`].
+pub fn wire_cell_to_claim(cell: &ClaimsWireCell) -> ChunkClaim {
+    let owner = match cell.owner_kind {
+        WireOwnerKind::Player => ClaimOwner::Player(cell.owner_id.clone()),
+        WireOwnerKind::Server => ClaimOwner::Server,
+        WireOwnerKind::Expired => ClaimOwner::Expired(cell.owner_id.clone()),
+    };
+    ChunkClaim {
+        owner,
+        sub_claim: cell.sub_claim.clone(),
+        forceloaded: cell.forceloaded,
+        color_rgb: cell.color_rgb,
     }
-    if batch.revision_from > batch.revision_to {
-        return Err(ClaimsWireError::RevisionRangeInverted);
-    }
-    check_identifier("dimension", &batch.dimension)?;
-    if batch.entries.len() > MAX_WIRE_CLAIMS_PER_BATCH {
-        return Err(ClaimsWireError::TooManyEntries {
-            count: batch.entries.len(),
-        });
-    }
-    for entry in &batch.entries {
-        if let Some(cell) = &entry.state {
-            validate_cell(cell)?;
-        }
-    }
-    Ok(())
 }
 
-/// Serialize `batch` into the deterministic `claims_sync` payload bytes.
-///
-/// The caller's `entries` need not be ordered — they are sorted by
-/// `(cx, cz)` here — but duplicate chunks are rejected, because two states
-/// for one chunk in a single batch is ambiguous.
-pub fn encode_claims_batch(batch: &ClaimsWireBatch) -> Result<Vec<u8>, ClaimsWireError> {
-    validate_batch(batch)?;
-
-    let mut entries = batch.entries.clone();
-    entries.sort_by_key(|e| (e.cx, e.cz));
-    for pair in entries.windows(2) {
-        if (pair[0].cx, pair[0].cz) == (pair[1].cx, pair[1].cz) {
-            return Err(ClaimsWireError::DuplicateChunk {
-                cx: pair[0].cx,
-                cz: pair[0].cz,
-            });
-        }
-    }
-
-    let mut out = Vec::new();
-    out.push(batch.protocol_tag);
-    put_u64(&mut out, batch.revision_from);
-    put_u64(&mut out, batch.revision_to);
-    put_str(&mut out, "dimension", &batch.dimension)?;
-    put_u32(&mut out, entries.len() as u32);
-    for entry in &entries {
-        put_i32(&mut out, entry.cx);
-        put_i32(&mut out, entry.cz);
-        match &entry.state {
-            None => out.push(0),
-            Some(cell) => {
-                out.push(1);
-                out.push(cell.owner_kind.tag());
-                put_str(&mut out, "owner_id", &cell.owner_id)?;
-                put_str(&mut out, "sub_claim", &cell.sub_claim)?;
-                out.push(u8::from(cell.forceloaded));
-                put_u32(&mut out, cell.color_rgb);
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// Wrap a batch in the custom-payload frame the channel rides on:
-/// `VarInt(channel_len) + channel + payload`.
+/// Frame an encoded batch as a Minecraft `CustomPacketPayload`:
+/// `varint(channel.len) | channel_bytes | batch_payload`. `channel` is
+/// validated as a canonical `namespace:path` resource location.
 pub fn encode_custom_payload_frame(
     channel: &str,
     batch: &ClaimsWireBatch,
 ) -> Result<Vec<u8>, ClaimsWireError> {
-    check_identifier("channel", channel)?;
     let payload = encode_claims_batch(batch)?;
-    let mut out = Vec::with_capacity(channel.len() + payload.len() + 8);
-    put_varint(&mut out, channel.len() as i32);
-    out.extend_from_slice(channel.as_bytes());
-    out.extend_from_slice(&payload);
-    Ok(out)
+    megu_proto::claims_wire::encode_custom_payload_frame(channel, &payload)
 }
 
-// ---------------------------------------------------------------- decoding
-
-struct Reader<'a> {
-    bytes: &'a [u8],
-    cursor: usize,
-}
-
-fn fixed_bytes<const N: usize>(bytes: &[u8]) -> Result<[u8; N], ClaimsWireError> {
-    bytes.try_into().map_err(|_| ClaimsWireError::Truncated {
-        needed: N,
-        remaining: bytes.len(),
-    })
-}
-
-impl<'a> Reader<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, cursor: 0 }
-    }
-
-    fn remaining(&self) -> usize {
-        self.bytes.len() - self.cursor
-    }
-
-    fn rest(&self) -> &'a [u8] {
-        &self.bytes[self.cursor..]
-    }
-
-    fn take(&mut self, count: usize) -> Result<&'a [u8], ClaimsWireError> {
-        if count > self.remaining() {
-            return Err(ClaimsWireError::Truncated {
-                needed: count,
-                remaining: self.remaining(),
-            });
-        }
-        let part = &self.bytes[self.cursor..self.cursor + count];
-        self.cursor += count;
-        Ok(part)
-    }
-
-    fn u8(&mut self) -> Result<u8, ClaimsWireError> {
-        Ok(self.take(1)?[0])
-    }
-
-    fn u16(&mut self) -> Result<u16, ClaimsWireError> {
-        Ok(u16::from_be_bytes(fixed_bytes(self.take(2)?)?))
-    }
-
-    fn u32(&mut self) -> Result<u32, ClaimsWireError> {
-        Ok(u32::from_be_bytes(fixed_bytes(self.take(4)?)?))
-    }
-
-    fn u64(&mut self) -> Result<u64, ClaimsWireError> {
-        Ok(u64::from_be_bytes(fixed_bytes(self.take(8)?)?))
-    }
-
-    fn i32(&mut self) -> Result<i32, ClaimsWireError> {
-        Ok(i32::from_be_bytes(fixed_bytes(self.take(4)?)?))
-    }
-
-    /// Protocol VarInt: at most five bytes, the last carrying ≤4 payload
-    /// bits.
-    fn varint(&mut self) -> Result<i32, ClaimsWireError> {
-        let tail = self
-            .bytes
-            .get(self.cursor..)
-            .ok_or(ClaimsWireError::VarIntTooLong)?;
-        match megu_core::varint::read_varint_i32(tail) {
-            Ok((value, consumed)) => {
-                self.cursor += consumed;
-                Ok(value)
-            }
-            Err(megu_core::varint::VarIntError::UnexpectedEof) => {
-                Err(ClaimsWireError::Truncated {
-                    needed: 1,
-                    remaining: 0,
-                })
-            }
-            Err(_) => Err(ClaimsWireError::VarIntTooLong),
-        }
-}
-
-    /// A `u16be` length-prefixed UTF-8 string. The cap is checked *before*
-    /// the body is touched, so a hostile length yields `StringTooLong`
-    /// rather than a `Truncated` wild goose chase or an oversized read.
-    fn read_str(&mut self, field: &'static str) -> Result<String, ClaimsWireError> {
-        let len = usize::from(self.u16()?);
-        if len > MAX_WIRE_STRING_BYTES {
-            return Err(ClaimsWireError::StringTooLong { field, length: len });
-        }
-        let bytes = self.take(len)?;
-        String::from_utf8(bytes.to_vec())
-            .map_err(|_| ClaimsWireError::InvalidUtf8 { field })
-    }
-
-    fn read_cell(&mut self) -> Result<ClaimsWireCell, ClaimsWireError> {
-        let owner_kind = WireOwnerKind::from_tag(self.u8()?)?;
-        let owner_id = self.read_str("owner_id")?;
-        let consistent = match owner_kind {
-            WireOwnerKind::Player | WireOwnerKind::Expired => !owner_id.is_empty(),
-            WireOwnerKind::Server => owner_id.is_empty(),
-        };
-        if !consistent {
-            return Err(ClaimsWireError::InvalidOwnerId { kind: owner_kind, owner_id });
-        }
-        let sub_claim = self.read_str("sub_claim")?;
-        SubClaimId::parse(&sub_claim)
-            .map_err(|_| ClaimsWireError::InvalidSubClaim(sub_claim.clone()))?;
-        let forceloaded = match self.u8()? {
-            0 => false,
-            1 => true,
-            value => return Err(ClaimsWireError::InvalidFlag { field: "forceloaded", value }),
-        };
-        let color_rgb = self.u32()?;
-        if color_rgb > 0x00ff_ffff {
-            return Err(ClaimsWireError::ColorOutOfRange(color_rgb));
-        }
-        Ok(ClaimsWireCell {
-            owner_kind,
-            owner_id,
-            sub_claim,
-            forceloaded,
-            color_rgb,
-        })
-    }
-}
-
-/// Parse one `claims_sync` payload back into a [`ClaimsWireBatch`].
-/// Fail-closed on every deviation from the format documented at the top of
-/// this module.
-pub fn decode_claims_batch(bytes: &[u8]) -> Result<ClaimsWireBatch, ClaimsWireError> {
-    let mut r = Reader::new(bytes);
-    let protocol_tag = r.u8()?;
-    if protocol_tag != WIRE_PROTOCOL_TAG {
-        return Err(ClaimsWireError::UnsupportedProtocolTag(protocol_tag));
-    }
-    let revision_from = r.u64()?;
-    let revision_to = r.u64()?;
-    if revision_from > revision_to {
-        return Err(ClaimsWireError::RevisionRangeInverted);
-    }
-    let dimension = r.read_str("dimension")?;
-    check_identifier("dimension", &dimension)?;
-    let count = r.u32()? as usize;
-    if count > MAX_WIRE_CLAIMS_PER_BATCH {
-        return Err(ClaimsWireError::TooManyEntries { count });
-    }
-    let mut entries = Vec::with_capacity(count);
-    let mut previous: Option<(i32, i32)> = None;
-    for _ in 0..count {
-        let (cx, cz) = (r.i32()?, r.i32()?);
-        if let Some(prev) = previous {
-            match (cx, cz).cmp(&prev) {
-                std::cmp::Ordering::Less => return Err(ClaimsWireError::EntriesOutOfOrder),
-                std::cmp::Ordering::Equal => {
-                    return Err(ClaimsWireError::DuplicateChunk { cx, cz })
-                }
-                std::cmp::Ordering::Greater => {}
-            }
-        }
-        previous = Some((cx, cz));
-        let state = match r.u8()? {
-            0 => None,
-            1 => Some(r.read_cell()?),
-            value => {
-                return Err(ClaimsWireError::InvalidFlag {
-                    field: "present",
-                    value,
-                })
-            }
-        };
-        entries.push(ClaimsWireEntry { cx, cz, state });
-    }
-    if r.remaining() != 0 {
-        return Err(ClaimsWireError::TrailingBytes {
-            remaining: r.remaining(),
-        });
-    }
-    Ok(ClaimsWireBatch {
-        protocol_tag,
-        revision_from,
-        revision_to,
-        dimension,
-        entries,
-    })
-}
-
-/// Unwrap a custom-payload frame into its `(channel, batch)` pair; the
-/// channel is returned in canonical `namespace:path` spelling.
+/// Decode a `CustomPacketPayload` frame into `(channel, batch)`.
 pub fn decode_custom_payload_frame(
-    frame: &[u8],
+    bytes: &[u8],
 ) -> Result<(String, ClaimsWireBatch), ClaimsWireError> {
-    let mut r = Reader::new(frame);
-    let len = r.varint()?;
-    if len < 0 || len as usize > MAX_WIRE_STRING_BYTES {
-        // Read as unsigned bits: a negative i32 is a five-byte VarInt that
-        // decodes to a huge length — StringTooLong names it better than the
-        // raw sign bit.
-        return Err(ClaimsWireError::StringTooLong {
-            field: "channel",
-            length: if len < 0 { len as u32 as usize } else { len as usize },
-        });
-    }
-    let bytes = r.take(len as usize)?;
-    let channel = String::from_utf8(bytes.to_vec())
-        .map_err(|_| ClaimsWireError::InvalidUtf8 { field: "channel" })?;
-    let parsed =
-        ResourceLocation::parse(&channel).map_err(|_| ClaimsWireError::InvalidIdentifier {
-            field: "channel",
-            value: channel.clone(),
-        })?;
-    let batch = decode_claims_batch(r.rest())?;
-    Ok((parsed.to_string(), batch))
+    let (channel, payload) = megu_proto::claims_wire::decode_custom_payload_frame(bytes)?;
+    let batch = decode_claims_batch(&payload)?;
+    Ok((channel, batch))
 }
 
-// ------------------------------------------------------------ batch builds
+// -------------------------------------------------- ClaimsWorld adapters
 
 /// Split a dimension's full claim set into snapshot batches of at most
 /// `max_per_batch` entries (clamped to `1..=MAX_WIRE_CLAIMS_PER_BATCH`),
@@ -683,7 +148,7 @@ pub fn build_dimension_sync_batches(
         entries.push(ClaimsWireEntry {
             cx: key.cx,
             cz: key.cz,
-            state: Some(ClaimsWireCell::from_claim(claim)),
+            state: Some(claim_to_wire_cell(claim)),
         });
     }
     if !entries.is_empty() {
@@ -711,13 +176,12 @@ pub fn build_delta_batches(deltas: &[ClaimsSyncDelta]) -> Vec<ClaimsWireBatch> {
     let mut batches = Vec::new();
     for (dimension, group) in by_dimension {
         for window in group.chunks(MAX_WIRE_CLAIMS_PER_BATCH) {
-            let (revision_from, revision_to) = (window[0].revision(), window[window.len() - 1].revision());
-            // BTreeMap<(i32,i32)> gives the wire's ascending (cx, cz) order
-            // and keeps only each chunk's last state.
+            let (revision_from, revision_to) =
+                (window[0].revision(), window[window.len() - 1].revision());
             let mut latest: BTreeMap<(i32, i32), Option<ClaimsWireCell>> = BTreeMap::new();
             for delta in window {
                 let ClaimsSyncDelta::ClaimUpdated { key, claim, .. } = delta;
-                latest.insert((key.cx, key.cz), claim.as_ref().map(ClaimsWireCell::from_claim));
+                latest.insert((key.cx, key.cz), claim.as_ref().map(claim_to_wire_cell));
             }
             let entries = latest
                 .into_iter()
@@ -739,7 +203,7 @@ pub fn build_delta_batches(deltas: &[ClaimsSyncDelta]) -> Vec<ClaimsWireBatch> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::claims::{ClaimChunkKey, ClaimsWorld};
+    use crate::claims::{ClaimChunkKey, ClaimsWorld, SubClaimId};
 
     fn uuid(n: u8) -> String {
         format!("00000000-0000-0000-0000-0000000000{n:02}")
@@ -803,7 +267,7 @@ mod tests {
         assert_eq!(decoded.dimension, "minecraft:overworld");
         // ChunkClaim conversion preserves the engine's shape exactly.
         let cell = decoded.entries[1].state.as_ref().unwrap();
-        let claim = cell.to_claim();
+        let claim = wire_cell_to_claim(cell);
         assert_eq!(claim.owner, ClaimOwner::Server);
         assert_eq!(claim.sub_claim, "spawn");
         // Encoding twice is bit-identical.

@@ -893,7 +893,7 @@ pub const VANILLA_BER_KINDS: [VanillaBerKind; 12] = [
 
 /// Stable dispatch slot for one [`VanillaBerKind`] — the real 12-arm match
 /// every BER batch key derives from.
-fn ber_kind_slot(kind: VanillaBerKind) -> usize {
+pub(crate) fn ber_kind_slot(kind: VanillaBerKind) -> usize {
     match kind {
         VanillaBerKind::Chest => 0,
         VanillaBerKind::Sign => 1,

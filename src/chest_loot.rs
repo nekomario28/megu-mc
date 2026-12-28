@@ -134,18 +134,7 @@ fn json_number_text(n: f64) -> String {
 }
 
 fn push_json_string(out: &mut String, text: &str) {
-    out.push('"');
-    for c in text.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
+    megu_core::json::write_json_string(out, text);
 }
 
 /// Render one parsed value back to compact JSON. Component payloads stay JSON

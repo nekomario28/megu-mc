@@ -995,6 +995,7 @@ name = "megu-server-files"
 version = "0.1.0"
 dependencies = [
  "megu-core",
+ "megu-proto",
 ]
 
 [[package]]
@@ -1073,6 +1074,9 @@ dependencies = [
 [[package]]
 name = "mod-offload"
 version = "0.1.0"
+dependencies = [
+ "megu-core",
+]
 
 [[package]]
 name = "multiversion_no_op"

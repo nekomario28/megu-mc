@@ -2115,23 +2115,5 @@ fn push_hit(
 /// `"some_mod:my_item/thing"` → `"Thing"` (title case) for catalog-less
 /// ids in the craft tree.
 fn humanize_id(id: &str) -> String {
-    let path = id.rsplit([':', '/']).next().unwrap_or(id);
-    let mut out = String::with_capacity(path.len());
-    let mut cap = true;
-    for ch in path.chars() {
-        if ch == '_' || ch == '-' {
-            out.push(' ');
-            cap = true;
-        } else if cap {
-            out.extend(ch.to_uppercase());
-            cap = false;
-        } else {
-            out.push(ch);
-        }
-    }
-    if out.is_empty() {
-        id.to_owned()
-    } else {
-        out
-    }
+    crate::layout::humanize_id(id)
 }

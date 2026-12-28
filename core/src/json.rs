@@ -259,12 +259,10 @@ impl JsonValue {
     }
 }
 
-/// Append `s` to `out` as a quoted JSON string literal. The mandatory escapes
-/// plus the RFC 8259 short forms (`\b \f \n \r \t`) are used; the remaining
-/// control characters go out as `\u00XX`. Non-ASCII stays UTF-8.
-pub fn write_json_string(out: &mut String, s: &str) {
-    out.reserve(s.len() + 2);
-    out.push('"');
+/// Append `s` to `out` as an unquoted escaped JSON string body (UTF-8 kept
+/// verbatim; control characters `< 0x20` escaped as `\u00XX`).
+pub fn write_json_str_body(out: &mut String, s: &str) {
+    out.reserve(s.len());
     for c in s.chars() {
         match c {
             '"' => out.push_str("\\\""),
@@ -274,11 +272,59 @@ pub fn write_json_string(out: &mut String, s: &str) {
             '\t' => out.push_str("\\t"),
             '\u{08}' => out.push_str("\\b"),
             '\u{0c}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
             c => out.push(c),
         }
     }
+}
+
+/// Append `s` to `out` as a quoted JSON string literal. The mandatory escapes
+/// plus the RFC 8259 short forms (`\b \f \n \r \t`) are used; the remaining
+/// control characters go out as `\u00XX`. Non-ASCII stays UTF-8.
+pub fn write_json_string(out: &mut String, s: &str) {
+    out.reserve(s.len() + 2);
     out.push('"');
+    write_json_str_body(out, s);
+    out.push('"');
+}
+
+/// Append `s` to `out` as a strictly-ASCII quoted JSON string literal:
+/// printable ASCII (`0x20..=0x7e`) passes through verbatim and non-ASCII
+/// codepoints are emitted as `\uXXXX` UTF-16 escape sequences (including
+/// surrogate pairs).
+pub fn write_json_string_ascii(out: &mut String, s: &str) {
+    use std::fmt::Write as _;
+    out.reserve(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (' '..='~').contains(&c) => out.push(c),
+            c => {
+                let mut buf = [0u16; 2];
+                for u in c.encode_utf16(&mut buf) {
+                    let _ = write!(out, "\\u{u:04x}");
+                }
+            }
+        }
+    }
+    out.push('"');
+}
+
+/// [`write_json_str_body`] returned as an owned `String` (without outer quotes).
+pub fn escape_json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    write_json_str_body(&mut out, s);
+    out
 }
 
 /// [`write_json_string`] returned as an owned `String`.

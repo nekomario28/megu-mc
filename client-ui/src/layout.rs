@@ -251,3 +251,82 @@ pub(crate) fn layout_scale(state: &UiState, width: u32, height: u32) -> i32 {
         requested
     }
 }
+
+/// Elide a label to `cells` glyph cells so text never overflows its widget.
+/// Control characters are flattened first so hostile strings cannot wrap a
+/// single-line control onto a second line.
+pub(crate) fn fit_text(label: &str, cells: usize) -> String {
+    let flat: std::borrow::Cow<'_, str> = if label.chars().any(char::is_control) {
+        std::borrow::Cow::Owned(
+            label
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect(),
+        )
+    } else {
+        std::borrow::Cow::Borrowed(label)
+    };
+    if crate::draw::text_cells(&flat) <= cells {
+        return flat.into_owned();
+    }
+    if cells <= 3 {
+        return ".".repeat(cells);
+    }
+    let mut clipped = crate::draw::first_cells(&flat, cells - 3).to_owned();
+    clipped.push_str("...");
+    clipped
+}
+
+/// `"some_mod:my_item/thing"` -> `"Thing"` (title case), shared across recipe
+/// browser, craft overlay, and creative catalog views.
+pub(crate) fn humanize_id(id: &str) -> String {
+    let path = id.rsplit([':', '/']).next().unwrap_or(id);
+    let mut out = String::with_capacity(path.len());
+    let mut cap = true;
+    for ch in path.chars() {
+        if ch == '_' || ch == '-' {
+            out.push(' ');
+            cap = true;
+        } else if cap {
+            out.extend(ch.to_uppercase());
+            cap = false;
+        } else {
+            out.push(ch);
+        }
+    }
+    if out.is_empty() {
+        id.to_owned()
+    } else {
+        out
+    }
+}
+
+/// True when every char of `needle` appears in `hay` in order (both lowercase).
+pub(crate) fn is_subsequence(needle: &str, hay: &str) -> bool {
+    let mut hay_chars = hay.chars();
+    for ch in needle.chars() {
+        if !hay_chars.by_ref().any(|h| h == ch) {
+            return false;
+        }
+    }
+    !needle.is_empty()
+}
+
+/// Match rank of a lowercase token against a lowercase field:
+/// exact (4) > prefix (3) > substring (2) > subsequence (1).
+pub(crate) fn field_rank(token: &str, field: &str) -> Option<u32> {
+    if token.is_empty() {
+        return Some(0);
+    }
+    if field == token {
+        Some(4)
+    } else if field.starts_with(token) {
+        Some(3)
+    } else if field.contains(token) {
+        Some(2)
+    } else if is_subsequence(token, field) {
+        Some(1)
+    } else {
+        None
+    }
+}
