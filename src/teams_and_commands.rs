@@ -4147,7 +4147,6 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
                     }
                     "minecraft:wolf" | "minecraft:cat" | "minecraft:parrot" => {
                         let pet_info = live_mob_states()
-                            .lock_unpoison()
                             .get(&mob.eid)
                             .and_then(|state| match &state.behavior {
                                 Some(
@@ -4944,7 +4943,6 @@ fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) 
                     if let Some(v) = data_nbt_f64(value) {
                         let col = (v as i32).clamp(0, 15) as u8;
                         if let Some(state) = live_mob_states()
-                            .lock_unpoison()
                             .get_mut(&mob.eid)
                         {
                             if let Some(MobBehaviorState::Wolf(pet) | MobBehaviorState::Cat(pet)) =
@@ -8585,7 +8583,6 @@ fn run_damage_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> 
             // command-block sources (`me == None`) deal normal damage.
             if let Some(attacker) = me {
                 let owner = live_mob_states()
-                    .lock_unpoison()
                     .get(&m.eid)
                     .and_then(|state| match &state.behavior {
                         Some(MobBehaviorState::Wolf(pet) | MobBehaviorState::Cat(pet)) => {

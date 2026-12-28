@@ -2921,7 +2921,6 @@ pub(crate) fn live_despawns_in_peaceful(mob: &Mob, policy: DespawnPolicy) -> boo
         // spawned yet) from inheriting the type-level answer.
         PeacefulDespawn::SizedSlime => {
             let size = live_mob_states()
-                .lock_unpoison()
                 .get(&mob.eid)
                 .and_then(|state| match state.behavior.as_ref() {
                     Some(MobBehaviorState::Slime { behavior, .. }) => Some(behavior.size as i32),

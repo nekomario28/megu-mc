@@ -430,7 +430,7 @@ impl ExecuteEntity {
             return None;
         };
         let owner = {
-            let states = live_mob_states().lock_unpoison();
+            let states = live_mob_states();
             match states.get(&mob.eid)?.behavior.as_ref()? {
                 MobBehaviorState::Wolf(pet)
                 | MobBehaviorState::Cat(pet)
@@ -450,7 +450,7 @@ impl ExecuteEntity {
         let Self::Mob(mob) = self else {
             return None;
         };
-        let states = live_mob_states().lock_unpoison();
+        let states = live_mob_states();
         match states.get(&mob.eid)?.behavior.as_ref()? {
             MobBehaviorState::Warden(warden) => warden.target,
             _ => None,
@@ -3346,7 +3346,6 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
                 }
                 "minecraft:slime" | "minecraft:magma_cube" => {
                     if let Some(edge) = live_mob_states()
-                        .lock_unpoison()
                         .get(&mob.eid)
                         .and_then(|st| match st.behavior.as_ref() {
                             Some(MobBehaviorState::Slime { behavior, .. }) => {
@@ -5163,7 +5162,6 @@ mod execute_on_relation_tests {
         // `owner` is the tamed pet's owner uuid resolved to the live client.
         let wolf = spawn_test_mob(122);
         if let Some(MobBehaviorState::Wolf(pet)) = live_mob_states()
-            .lock_unpoison()
             .get_mut(&wolf.eid)
             .and_then(|state| state.behavior.as_mut())
         {
@@ -5184,7 +5182,6 @@ mod execute_on_relation_tests {
             .related(ExecuteRelation::Target)
             .is_empty());
         if let Some(MobBehaviorState::Warden(behavior)) = live_mob_states()
-            .lock_unpoison()
             .get_mut(&warden.eid)
             .and_then(|state| state.behavior.as_mut())
         {

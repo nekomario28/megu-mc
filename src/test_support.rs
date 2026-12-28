@@ -549,7 +549,6 @@ pub(crate) struct WorldOwnedEntityState {
     player_sessions: crate::PlayerSessionStore,
     tags: std::collections::HashMap<String, std::collections::HashSet<String>>,
     attributes: std::collections::HashMap<String, std::collections::HashMap<String, f64>>,
-    mob_states: crate::EntityIntMap<crate::LiveMobState>,
     villagers: std::collections::HashMap<i32, crate::Villager>,
     saved_raids: Vec<(crate::DimId, crate::Raid)>,
     live_raid_mobs: std::collections::HashMap<i32, (crate::DimId, crate::BlockPos, crate::RaidRaiderId)>,
@@ -578,8 +577,6 @@ impl WorldOwnedEntityState {
         let player_sessions = std::mem::take(&mut *crate::player_sessions());
         let tags = std::mem::take(&mut *crate::tags().lock_unpoison());
         let attributes = std::mem::take(&mut *crate::attrs().lock_unpoison());
-        let mob_states =
-            std::mem::take(&mut *crate::live_mob_states().lock_unpoison());
         let villagers =
             std::mem::take(&mut *crate::live_villagers().lock_unpoison());
         let saved_raids =
@@ -613,7 +610,6 @@ impl WorldOwnedEntityState {
             player_sessions,
             tags,
             attributes,
-            mob_states,
             villagers,
             saved_raids,
             live_raid_mobs,
@@ -641,7 +637,6 @@ impl WorldOwnedEntityState {
         *crate::player_sessions() = self.player_sessions;
         *crate::tags().lock_unpoison() = self.tags;
         *crate::attrs().lock_unpoison() = self.attributes;
-        *crate::live_mob_states().lock_unpoison() = self.mob_states;
         *crate::live_villagers().lock_unpoison() = self.villagers;
         *crate::saved_raids().lock_unpoison() = self.saved_raids;
         *crate::live_raid_mobs().lock_unpoison() = self.live_raid_mobs;

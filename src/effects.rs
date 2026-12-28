@@ -2153,7 +2153,7 @@ let (client, _receiver) = crate::effect_tests::client_pair();
             "oozing releases up to two medium slimes, got {spawned:?}"
         );
         for eid in &spawned {
-            let states = live_mob_states().lock_unpoison();
+            let states = live_mob_states();
             let state = states.get(eid).expect("slime state");
             assert!(
                 matches!(

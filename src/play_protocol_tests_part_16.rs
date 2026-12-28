@@ -1573,7 +1573,6 @@ mod admin_wire_play_tests {
             .lock_unpoison()
             .retain(|m| m.eid != mob.eid);
         live_mob_states()
-            .lock_unpoison()
             .remove(&mob.eid);
     }
 

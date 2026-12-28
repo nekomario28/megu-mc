@@ -5879,7 +5879,7 @@ fn note_bred_parent_cooldown(mob: &Mob, mate: &Mob) {
 /// the taming side-effect health. An untamed breeding parent (wild cats can
 /// still enter love) leaves the newborn's `PetBehavior` at its own defaults.
 fn note_bred_pet_fields(mob: &Mob, mate: &Mob, baby: &Mob) {
-    let mut states = live_mob_states().lock_unpoison();
+    let mut states = live_mob_states();
     let pet_of = |eid: i32| -> Option<(Option<[u8; 16]>, u8)> {
         states.get(&eid).and_then(|state| match &state.behavior {
             Some(MobBehaviorState::Wolf(p) | MobBehaviorState::Cat(p)) => {

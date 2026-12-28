@@ -3216,7 +3216,6 @@ pub(crate) fn villager_raid_interact_mob(
             let now = TICK.load(Ordering::Relaxed);
             let weakness_id = live_effect_id("weakness");
             let weakened_potion = live_mob_states()
-                .lock_unpoison()
                 .get(&mob_eid)
                 .is_some_and(|state| {
                     state.potions.iter().any(|(effect, until)| {
@@ -3251,7 +3250,7 @@ pub(crate) fn villager_raid_interact_mob(
                 )
                 .with_age_ticks(age_ticks),
             );
-            if let Some(state) = live_mob_states().lock_unpoison().get_mut(&mob_eid) {
+            if let Some(state) = live_mob_states().get_mut(&mob_eid) {
                 state.potions.retain(|(effect, _)| *effect != WitchPotion::Weakness);
             }
             if let Some(wid) = weakness_id {
@@ -3926,7 +3925,6 @@ fn live_parrot_utility_step(mob: &Arc<Mob>, at: [f64; 3], tick: u64) {
     };
     let (owner, on_shoulder, perched_ticks) = {
         let pet = live_mob_states()
-            .lock_unpoison()
             .get(&mob.eid)
             .and_then(|state| match &state.behavior {
                 Some(MobBehaviorState::Parrot(pet)) => Some((pet.owner, pet.sitting)),
@@ -7278,7 +7276,7 @@ fn live_wither_bossbar_tick() {
     let mut live: Vec<(i32, i64, DimId, BlockPos, f32)> = Vec::new();
     {
         let mob_list = mobs().lock_unpoison();
-        let states = live_mob_states().lock_unpoison();
+        let states = live_mob_states();
         for mob in mob_list.iter() {
             if Some(mob.etype) != wither_etype {
                 continue;

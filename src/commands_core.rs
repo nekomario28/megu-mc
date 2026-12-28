@@ -2743,7 +2743,7 @@ fn summon_apply_mob_nbt(mob: &Arc<Mob>, tag: &ExecTag) {
             "TimeInOverworld" if etype_any(mob.etype, &["piglin", "piglin_brute", "hoglin"]) => {
                 if let Some(ticks) = data_nbt_f64(value) {
                     let ticks = (ticks.round() as i64).clamp(0, u16::MAX as i64) as u16;
-                    let mut states = live_mob_states().lock_unpoison();
+                    let mut states = live_mob_states();
                     let entry = states
                         .entry(mob.eid)
                         .or_insert_with(|| LiveMobState::new(mob.etype));
@@ -2756,7 +2756,7 @@ fn summon_apply_mob_nbt(mob: &Arc<Mob>, tag: &ExecTag) {
                 if etype_any(mob.etype, &["piglin", "piglin_brute", "hoglin"]) =>
             {
                 if let Some(flag) = data_nbt_f64(value) {
-                    let mut states = live_mob_states().lock_unpoison();
+                    let mut states = live_mob_states();
                     let entry = states
                         .entry(mob.eid)
                         .or_insert_with(|| LiveMobState::new(mob.etype));
@@ -2803,7 +2803,7 @@ fn summon_apply_mob_nbt(mob: &Arc<Mob>, tag: &ExecTag) {
                 if let Some(uuid) = resolved_uuid {
                     if etype_any(mob.etype, &["wolf", "cat", "parrot"]) {
                         let mut states =
-                            live_mob_states().lock_unpoison();
+                            live_mob_states();
                         let state = states
                             .entry(mob.eid)
                             .or_insert_with(|| LiveMobState::new(mob.etype));
@@ -2822,7 +2822,7 @@ fn summon_apply_mob_nbt(mob: &Arc<Mob>, tag: &ExecTag) {
                 if let Some(val) = data_nbt_f64(value) {
                     if etype_any(mob.etype, &["wolf", "cat", "parrot"]) {
                         let mut states =
-                            live_mob_states().lock_unpoison();
+                            live_mob_states();
                         let state = states
                             .entry(mob.eid)
                             .or_insert_with(|| LiveMobState::new(mob.etype));
@@ -2849,7 +2849,7 @@ fn summon_apply_mob_nbt(mob: &Arc<Mob>, tag: &ExecTag) {
             .and_then(data_nbt_f64)
             .map(|v| (v.round() as i64).clamp(0, i64::from(u16::MAX)) as u16)
             .unwrap_or(0);
-        let mut states = live_mob_states().lock_unpoison();
+        let mut states = live_mob_states();
         let entry = states
             .entry(mob.eid)
             .or_insert_with(|| LiveMobState::new(mob.etype));

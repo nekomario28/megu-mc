@@ -2056,10 +2056,7 @@ fn furnace_tick() {
     FURNACE_DIRTY_SCRATCH.with(|s| scratch_return(s, dirty_pos));
 }
 
-static HOPPERS: OnceLock<Mutex<std::collections::HashSet<(i32, i32, i32)>>> = OnceLock::new();
-fn hoppers() -> &'static Mutex<std::collections::HashSet<(i32, i32, i32)>> {
-    HOPPERS.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
-}
+// `hoppers()` now lives in `WorldRuntimeStore` (`src/world_runtime_store.rs`).
 /// The storage key for one player's Ender chest: per-player and cross-dimension
 /// in vanilla, keyed directly by full 128-bit UUID.
 fn ender_container_key(uuid: &[u8; 16]) -> ContainerKey {
@@ -2644,32 +2641,17 @@ fn hopper_requeue_in_dim(dim: DimId, pos: BlockPos) {
     }
 }
 
-/// Drop `pos` from `dim`'s hopper registry — the one exit that does not
+/// Drop `pos` from the unified hopper registry — the one exit that does not
 /// re-queue, because the block at that position is no longer a hopper.
 fn hopper_unregister_in_dim(dim: DimId, pos: BlockPos) {
-    if dim == DimId::Overworld {
-        hoppers()
-            .lock_unpoison()
-            .remove(&pos);
-    } else {
-        dim_hoppers()
-            .lock_unpoison()
-            .remove(&(dim, pos.0, pos.1, pos.2));
-    }
+    hoppers().remove(&(dim, pos.0, pos.1, pos.2));
 }
 
-/// Whether `dim`'s registry still holds `pos`, read while sweeping the sleep
-/// cache: a hopper removed outside the tick path leaves its entry behind.
+/// Whether the unified hopper registry still holds `(dim, pos)`, read while
+/// sweeping the sleep cache: a hopper removed outside the tick path leaves its
+/// entry behind.
 fn hopper_registered_in_dim(dim: DimId, pos: BlockPos) -> bool {
-    if dim == DimId::Overworld {
-        hoppers()
-            .lock_unpoison()
-            .contains(&pos)
-    } else {
-        dim_hoppers()
-            .lock_unpoison()
-            .contains(&(dim, pos.0, pos.1, pos.2))
-    }
+    hoppers().contains(&(dim, pos.0, pos.1, pos.2))
 }
 
 /// `HopperBlockEntity.tick` for every hopper due in `dim`: facing and powered
@@ -26898,7 +26880,7 @@ mod p6c_hopper_parity_tests {
     const HPOS: (i32, i32, i32) = (0, HY, 0);
 
     struct SavedWorld {
-        hoppers: HashSet<(i32, i32, i32)>,
+        hoppers: HashSet<DimBlockPos>,
         unified: BlockEntityStore,
         drops: Vec<Drop>,
         forced: HashSet<(i32, i32)>,
@@ -26912,15 +26894,22 @@ mod p6c_hopper_parity_tests {
     }
 
     fn save_world() -> SavedWorld {
+        let (hoppers, marks) = {
+            let mut rt = world_runtime();
+            (
+                std::mem::take(&mut rt.hoppers),
+                std::mem::take(&mut rt.hopper_marks),
+            )
+        };
         SavedWorld {
-            hoppers: std::mem::take(&mut *hoppers().lock_unpoison()),
+            hoppers,
             unified: std::mem::take(
                 &mut *unified_block_entities().lock_unpoison(),
             ),
             drops: std::mem::take(&mut *drops().lock_unpoison()),
             forced: std::mem::take(&mut *forceloaded().lock_unpoison()),
             backoff: std::mem::take(&mut *backoff().lock_unpoison()),
-            marks: std::mem::take(&mut *hopper_marks()),
+            marks,
             sleep: std::mem::take(&mut *hopper_sleep().lock_unpoison()),
             tick: TICK.swap(1, Ordering::Relaxed),
             index: TICK_IDX.swap(0, Ordering::Relaxed),
@@ -26935,12 +26924,15 @@ mod p6c_hopper_parity_tests {
         }
         set_block(1, HY, 0, 0);
         hopper_queue().lock_unpoison().cancel(HPOS);
-        *hoppers().lock_unpoison() = saved.hoppers;
+        {
+            let mut rt = world_runtime();
+            rt.hoppers = saved.hoppers;
+            rt.hopper_marks = saved.marks;
+        }
         *unified_block_entities().lock_unpoison() = saved.unified;
         *drops().lock_unpoison() = saved.drops;
         *forceloaded().lock_unpoison() = saved.forced;
         *backoff().lock_unpoison() = saved.backoff;
-        *hopper_marks() = saved.marks;
         *hopper_sleep().lock_unpoison() = saved.sleep;
         TICK.store(saved.tick, Ordering::Relaxed);
         TICK_IDX.store(saved.index, Ordering::Relaxed);
@@ -28243,7 +28235,7 @@ mod bot_hopper_tests {
     /// Save/restore for every shared fixture the live hopper and drop paths
     /// read — including the sleep cache and the drop-cell index this lane adds.
     struct SavedWorld {
-        hoppers: HashSet<(i32, i32, i32)>,
+        hoppers: HashSet<DimBlockPos>,
         unified: BlockEntityStore,
         drops: Vec<Drop>,
         forced: HashSet<(i32, i32)>,
@@ -28261,15 +28253,22 @@ mod bot_hopper_tests {
     }
 
     fn save_world() -> SavedWorld {
+        let (hoppers, marks) = {
+            let mut rt = world_runtime();
+            (
+                std::mem::take(&mut rt.hoppers),
+                std::mem::take(&mut rt.hopper_marks),
+            )
+        };
         SavedWorld {
-            hoppers: std::mem::take(&mut *hoppers().lock_unpoison()),
+            hoppers,
             unified: std::mem::take(
                 &mut *unified_block_entities().lock_unpoison(),
             ),
             drops: std::mem::take(&mut *drops().lock_unpoison()),
             forced: std::mem::take(&mut *forceloaded().lock_unpoison()),
             backoff: std::mem::take(&mut *backoff().lock_unpoison()),
-            marks: std::mem::take(&mut *hopper_marks()),
+            marks,
             sleep: std::mem::take(&mut *hopper_sleep().lock_unpoison()),
             cells: std::mem::replace(
                 &mut *drop_cells().lock_unpoison(),
@@ -28299,7 +28298,7 @@ mod bot_hopper_tests {
                 .lock_unpoison()
                 .cancel(*pos);
         }
-        *hoppers().lock_unpoison() = saved.hoppers;
+        *hoppers() = saved.hoppers;
         *unified_block_entities().lock_unpoison() = saved.unified;
         *drops().lock_unpoison() = saved.drops;
         *forceloaded().lock_unpoison() = saved.forced;
@@ -28666,8 +28665,7 @@ mod f2_hopper_furnace_tests {
         furnace_visits: u64,
         content_revision: u64,
         region: TestChunkRegion,
-        hoppers: HashSet<BlockPos>,
-        dim_hoppers: HashSet<DimBlockPos>,
+        hoppers: HashSet<DimBlockPos>,
         hopper_queue: tick_queue::TickQueue,
         dim_hopper_queues: HashMap<DimId, tick_queue::TickQueue>,
         backoff: HashMap<DimBlockPos, (u64, u32)>,
@@ -28694,10 +28692,7 @@ mod f2_hopper_furnace_tests {
             let furnace_visits = FURNACE_TICK_VISITS.swap(0, Ordering::Relaxed);
             let content_revision = CONTENT_REVISION.swap(0, Ordering::Relaxed);
             let region = test_region();
-            let hoppers =
-                std::mem::take(&mut *hoppers().lock_unpoison());
-            let dim_hoppers =
-                std::mem::take(&mut *dim_hoppers().lock_unpoison());
+            let hoppers = std::mem::take(&mut *hoppers());
             let hopper_queue = std::mem::replace(
                 &mut *hopper_queue().lock_unpoison(),
                 tick_queue::TickQueue::new(),
@@ -28720,7 +28715,6 @@ mod f2_hopper_furnace_tests {
                 content_revision,
                 region,
                 hoppers,
-                dim_hoppers,
                 hopper_queue,
                 dim_hopper_queues,
                 backoff,
@@ -28743,10 +28737,7 @@ mod f2_hopper_furnace_tests {
                 std::mem::replace(&mut self.furnace_due, tick_queue::DueMachineQueue::new());
             *json_smelts().lock_unpoison() =
                 std::mem::take(&mut self.recipes);
-            *hoppers().lock_unpoison() =
-                std::mem::take(&mut self.hoppers);
-            *dim_hoppers().lock_unpoison() =
-                std::mem::take(&mut self.dim_hoppers);
+            *hoppers() = std::mem::take(&mut self.hoppers);
             *hopper_queue().lock_unpoison() =
                 std::mem::replace(&mut self.hopper_queue, tick_queue::TickQueue::new());
             *dim_hopper_queues().lock_unpoison() =
@@ -40474,9 +40465,8 @@ mod hopper_dimension_invariance_tests {
 
     /// Every shared store `hopper_tick_dim` reads or writes.
     struct Saved {
-        hoppers: HashSet<(i32, i32, i32)>,
+        hoppers: HashSet<DimBlockPos>,
         hopper_queue: tick_queue::TickQueue,
-        dim_hoppers: HashSet<DimBlockPos>,
         dim_hopper_queues: HashMap<DimId, tick_queue::TickQueue>,
         sleep: HopperSleepMap,
         marks: HashMap<(DimId, BlockPos), HopperMark>,
@@ -40494,19 +40484,22 @@ mod hopper_dimension_invariance_tests {
     }
 
     fn save() -> Saved {
-        let hoppers = std::mem::take(&mut *hoppers().lock_unpoison());
+        let (hoppers, marks) = {
+            let mut rt = world_runtime();
+            (
+                std::mem::take(&mut rt.hoppers),
+                std::mem::take(&mut rt.hopper_marks),
+            )
+        };
         let hopper_queue = std::mem::replace(
             &mut *hopper_queue().lock_unpoison(),
             tick_queue::TickQueue::new(),
         );
-        let dim_hoppers =
-            std::mem::take(&mut *dim_hoppers().lock_unpoison());
         let dim_hopper_queues = std::mem::take(
             &mut *dim_hopper_queues()
                 .lock_unpoison(),
         );
         let sleep = std::mem::take(&mut *hopper_sleep().lock_unpoison());
-        let marks = std::mem::take(&mut *hopper_marks());
         let backoff = std::mem::take(&mut *backoff().lock_unpoison());
         let unified = std::mem::take(
             &mut *unified_block_entities().lock_unpoison(),
@@ -40536,7 +40529,6 @@ mod hopper_dimension_invariance_tests {
         Saved {
             hoppers,
             hopper_queue,
-            dim_hoppers,
             dim_hopper_queues,
             sleep,
             marks,
@@ -40555,12 +40547,14 @@ mod hopper_dimension_invariance_tests {
     }
 
     fn restore(saved: Saved) {
-        *hoppers().lock_unpoison() = saved.hoppers;
+        {
+            let mut rt = world_runtime();
+            rt.hoppers = saved.hoppers;
+            rt.hopper_marks = saved.marks;
+        }
         *hopper_queue().lock_unpoison() = saved.hopper_queue;
-        *dim_hoppers().lock_unpoison() = saved.dim_hoppers;
         *dim_hopper_queues().lock_unpoison() = saved.dim_hopper_queues;
         *hopper_sleep().lock_unpoison() = saved.sleep;
-        *hopper_marks() = saved.marks;
         *backoff().lock_unpoison() = saved.backoff;
         *unified_block_entities().lock_unpoison() = saved.unified;
         *furnace_due_queue().lock_unpoison() = saved.furnace_due;
@@ -40624,15 +40618,7 @@ mod hopper_dimension_invariance_tests {
     /// registry and queue hold it exactly as a player placing one would.
     fn place_hopper(cells: &mut Cells, dim: DimId, pos: BlockPos, facing: &str) {
         cells.set(dim, pos.0, pos.1, pos.2, hopper_state(facing));
-        let registered = if dim == DimId::Overworld {
-            hoppers()
-                .lock_unpoison()
-                .contains(&pos)
-        } else {
-            dim_hoppers()
-                .lock_unpoison()
-                .contains(&(dim, pos.0, pos.1, pos.2))
-        };
+        let registered = hoppers().contains(&(dim, pos.0, pos.1, pos.2));
         assert!(registered, "placing a hopper in {dim:?} must register it");
     }
 
@@ -40792,9 +40778,7 @@ mod hopper_dimension_invariance_tests {
         cells.set(dim, hx + 1, PY, 0, container_state("chest"));
         put(dim, hopper_pos, 0, (item, 2, Vec::new()));
         assert!(
-            !hoppers()
-                .lock_unpoison()
-                .contains(&hopper_pos),
+            !hoppers().contains(&(DimId::Overworld, hopper_pos.0, hopper_pos.1, hopper_pos.2)),
             "a Nether hopper must not register in the Overworld section"
         );
         hopper_tick();

@@ -549,8 +549,7 @@ mod bot_net2_tests {
                 ),
                 mobs: std::mem::take(&mut *mobs().lock_unpoison()),
                 states: std::mem::take(
-                    &mut *live_mob_states()
-                        .lock_unpoison(),
+                    &mut *live_mob_states(),
                 ),
                 world: world().take_all(),
                 region: std::mem::take(
@@ -583,8 +582,7 @@ mod bot_net2_tests {
                 std::mem::take(&mut self.clients);
             *mobs().lock_unpoison() =
                 std::mem::take(&mut self.mobs);
-            *live_mob_states()
-                .lock_unpoison() = std::mem::take(&mut self.states);
+            *live_mob_states() = std::mem::take(&mut self.states);
             world().restore_all(std::mem::take(&mut self.world));
             *region().lock_unpoison() =
                 std::mem::take(&mut self.region);
@@ -628,8 +626,7 @@ mod bot_net2_tests {
             .expect("inserted")
             .clone();
         {
-            let mut states = live_mob_states()
-                .lock_unpoison();
+            let mut states = live_mob_states();
             let state = states.get_mut(&wolf.eid).expect("wolf behavior state");
             let Some(MobBehaviorState::Wolf(pet)) = &mut state.behavior else {
                 panic!("insert_live_mob(122) must produce a wolf pet");

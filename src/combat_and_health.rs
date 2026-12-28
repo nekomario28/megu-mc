@@ -2180,7 +2180,7 @@ fn mob_apply_knockback_impulse(m: &Arc<Mob>, impulse: [f64; 3]) {
 }
 
 fn mace_smash_pet_exempt(mob: &Arc<Mob>, attacker_uuid: [u8; 16]) -> bool {
-    live_mob_states().lock_unpoison()
+    live_mob_states()
         .get(&mob.eid)
         .and_then(|state| state.behavior.as_ref())
         .is_some_and(|behavior| match behavior {
@@ -5954,7 +5954,7 @@ fn arrow_strike_mob(a: &Arrow, m: &Mob, mob_dead: &mut Vec<(i32, i64, f64, f64, 
     // Vanilla `Shulker.hurt`: a closed shulker (`peek == 0`) rejects any
     // `AbstractArrow` projectile and takes the deflect branch (`hurt == false`).
     if etype_is(m.etype, "shulker") {
-        let closed = live_mob_states().lock_unpoison()
+        let closed = live_mob_states()
             .get(&m.eid)
             .and_then(|st| match &st.behavior {
                 Some(MobBehaviorState::Shulker(shulker)) => Some(shulker.rejects_projectile()),
@@ -8400,7 +8400,7 @@ fn live_mob_hit_allowed(mob: &Mob, source: i32, hit: BossHit, direct: MobLootDir
     } else if !etype_any(mob.etype, &["ender_dragon", "shulker", "warden", "wither"]) {
         true
     } else {
-        let mut states = live_mob_states().lock_unpoison();
+        let mut states = live_mob_states();
         let state = states
             .entry(mob.eid)
             .or_insert_with(|| LiveMobState::new(mob.etype));
@@ -8528,7 +8528,7 @@ fn live_wolf_armor_absorb(mob: &Mob, damage_type: &str, amount: f32) -> f32 {
     let Some(stack) = worn else { return amount };
     let remaining = wolf_armor_remaining(&stack);
     let absorbs = {
-        let mut states = live_mob_states().lock_unpoison();
+        let mut states = live_mob_states();
         let state = states
             .entry(mob.eid)
             .or_insert_with(|| LiveMobState::new(mob.etype));
@@ -11710,11 +11710,11 @@ mod p1_combat_tests {
         let _g = CombatGuard::new();
         let mob = test_mob_etype(9200, 116);
         mobs().lock_unpoison().push(mob.clone());
-        let mut states = live_mob_states().lock_unpoison();
+        let mut states = live_mob_states();
         states.insert(9200, LiveMobState::new(116));
         drop(states);
         assert!(live_mob_hit_allowed(&mob, 33, BossHit::Other, MobLootDirect::Attacker));
-        let states = live_mob_states().lock_unpoison();
+        let states = live_mob_states();
         let Some(LiveMobState {
             behavior: Some(MobBehaviorState::Warden(warden)),
             ..
@@ -11821,7 +11821,7 @@ mod p1_combat_tests {
         let warden_id = entity_spec_by_name("warden").expect("warden").id;
         let warden = test_mob_etype(9220, warden_id);
         *warden.pos.lock_unpoison() = (12.0, 80.0, 10.0, 0.0, 0.0);
-        live_mob_states().lock_unpoison().insert(warden.eid, LiveMobState::new(warden_id));
+        live_mob_states().insert(warden.eid, LiveMobState::new(warden_id));
 
         // 1. Warden darkness pulse at tick 120 grants darkness inside 20-block sphere.
         let prev_tick = TICK.swap(120, Ordering::Relaxed);
@@ -14254,7 +14254,7 @@ mod dim_entity_tests {
             let mob_loot = GR_MOB_LOOT.swap(1, Ordering::Relaxed);
             let world = world().take_all();
             let mobs = std::mem::take(&mut *mobs().lock_unpoison());
-            let live_mob_states = std::mem::take(&mut *live_mob_states().lock_unpoison());
+            let live_mob_states = std::mem::take(&mut *live_mob_states());
             let arrows = std::mem::take(&mut *arrows().lock_unpoison());
             let primed = std::mem::take(&mut *primed().lock_unpoison());
             let fireworks = std::mem::take(&mut *fireworks());
@@ -14308,7 +14308,7 @@ mod dim_entity_tests {
         fn drop(&mut self) {
             world().restore_all(std::mem::take(&mut self.world));
             *mobs().lock_unpoison() = std::mem::take(&mut self.mobs);
-            *live_mob_states().lock_unpoison() =
+            *live_mob_states() =
                 std::mem::take(&mut self.live_mob_states);
             *arrows().lock_unpoison() = std::mem::take(&mut self.arrows);
             *primed().lock_unpoison() = std::mem::take(&mut self.primed);

@@ -378,7 +378,6 @@ fn live_persistence_flags(mob: &Mob) -> MobPersistenceFlags {
         .copied()
         .unwrap_or_default();
     flags.tamed |= live_mob_states()
-        .lock_unpoison()
         .get(&mob.eid)
         .and_then(|state| match state.behavior.as_ref() {
             Some(MobBehaviorState::Wolf(pet) | MobBehaviorState::Cat(pet)) => pet.owner,
@@ -772,7 +771,6 @@ fn discard_natural_hostiles(discarded: &HashMap<i32, Arc<Mob>>) {
     }
     for (eid, etype) in removed {
         live_mob_states()
-            .lock_unpoison()
             .remove(&eid);
         retire_mob_side_tables(eid, etype, false);
         broadcast_seen_destroy(eid);

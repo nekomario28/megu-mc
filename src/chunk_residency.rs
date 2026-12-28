@@ -37,7 +37,6 @@ fn live_chunk_tickets() -> &'static LockedMap<DimChunkKey, u64> {
 /// unload left them.
 struct ParkedMob {
     mob: Arc<Mob>,
-    live_state: Option<LiveMobState>,
     sides: Option<Box<ParkedMobSides>>,
     villager: Option<Villager>,
     tags: Option<HashSet<String>>,
@@ -324,9 +323,6 @@ fn drain_chunk_entities(dim: DimId, cx: i32, cz: i32) -> (usize, Vec<ParkedMob>,
     let mut parked: Vec<ParkedMob> = Vec::with_capacity(parked_mobs.len());
     for mob in parked_mobs {
         let eid = mob.eid;
-        let live_state = live_mob_states()
-            .lock_unpoison()
-            .remove(&eid);
         let sides = entity_sides().park_mob(eid);
         let villager = live_villagers()
             .lock_unpoison()
@@ -343,7 +339,6 @@ fn drain_chunk_entities(dim: DimId, cx: i32, cz: i32) -> (usize, Vec<ParkedMob>,
         };
         parked.push(ParkedMob {
             mob,
-            live_state,
             sides,
             villager,
             tags,
@@ -558,11 +553,6 @@ fn rehydrate_evicted_chunk(dim: DimId, cx: i32, cz: i32) -> bool {
         }
         for parked in archive.mobs {
             let eid = parked.mob.eid;
-            if let Some(state) = parked.live_state {
-                live_mob_states()
-                    .lock_unpoison()
-                    .insert(eid, state);
-            }
             if let Some(sides) = parked.sides {
                 entity_sides().unpark_mob(eid, sides);
             }

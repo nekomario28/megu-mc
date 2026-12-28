@@ -5282,10 +5282,7 @@ impl LiveMobState {
     }
 }
 
-fn live_mob_states() -> &'static Mutex<EntityIntMap<LiveMobState>> {
-    static STATES: OnceLock<Mutex<EntityIntMap<LiveMobState>>> = OnceLock::new();
-    STATES.get_or_init(Mutex::default)
-}
+// `live_mob_states()` now lives in `EntitySideStore` (`src/entity_side_store.rs`).
 
 /// Vanilla `AgeableMob.age`: negative while the mob is a baby counting up to
 /// adult (`setBaby` writes -24000, `ageUp` adds 1 per tick). Only mobs that
@@ -5480,7 +5477,6 @@ fn new_live_mob(
     }
     if state.behavior.is_some() {
         live_mob_states()
-            .lock_unpoison()
             .insert(eid, state);
     }
     let mut uuid = [0u8; 16];
@@ -5537,7 +5533,6 @@ fn remove_live_mob(eid: i32) -> Option<(Arc<Mob>, Option<LiveMobState>)> {
     let mut mobs = mobs().lock_unpoison();
     let index = mobs.iter().position(|mob| mob.eid == eid)?;
     let state = live_mob_states()
-        .lock_unpoison()
         .remove(&eid);
     let mob = mobs.remove(index);
     shrink_if_sparse(&mut mobs);
@@ -5580,7 +5575,6 @@ fn convert_live_mob(mob: &Mob, dim: DimId, etype: i64) -> Option<Arc<Mob>> {
     // set even though the slot is reused, so the prune has to run again.
     bump_mob_death_epoch();
     live_mob_states()
-        .lock_unpoison()
         .remove(&mob.eid);
     drop(mobs);
     retire_mob_side_tables(mob.eid, mob.etype, false);
@@ -6000,7 +5994,7 @@ fn live_mob_interact(client: &Client, target: i32, slot: i16) -> bool {
     let mut tame_status = None;
     let mut pet_hp = None;
     let consumed = {
-        let mut states = live_mob_states().lock_unpoison();
+        let mut states = live_mob_states();
         let state = states
             .entry(target)
             .or_insert_with(|| LiveMobState::new(mob.etype));
@@ -7103,7 +7097,6 @@ fn mob_has_no_ai(eid: i32) -> bool {
 /// state; 0 for every other mob (`MagmaCube` scales its hop by this).
 fn live_mob_slime_size(eid: i32) -> i32 {
     let states = live_mob_states();
-    let states = states.lock_unpoison();
     match states.get(&eid).map(|state| &state.behavior) {
         Some(Some(MobBehaviorState::Slime { behavior, .. })) => behavior.size as i32,
         _ => 0,
@@ -7372,7 +7365,6 @@ fn live_mob_spawn_packets(mob: &Mob) -> Vec<(i64, Vec<u8>)> {
         packets.push((0x59, set_entity_link_pkt(mob.eid, holding)));
     }
     if let Some(state) = live_mob_states()
-        .lock_unpoison()
         .get(&mob.eid)
     {
         let now = TICK.load(Ordering::Relaxed);
@@ -7841,7 +7833,7 @@ fn live_mob_behavior_step(
     crystals: &[DragonCrystal],
     players: &[LiveMobPlayer<'_>],
 ) -> Vec<MobBehaviorEffect> {
-    let mut states = live_mob_states().lock_unpoison();
+    let mut states = live_mob_states();
     let state = states
         .entry(mob.eid)
         .or_insert_with(|| LiveMobState::new(mob.etype));
@@ -8089,7 +8081,7 @@ fn tick_armadillo_roll_up(
         movement_suppressed,
     );
     let new_state = {
-        let mut states = live_mob_states().lock_unpoison();
+        let mut states = live_mob_states();
         let entry = states
             .entry(mob.eid)
             .or_insert_with(|| LiveMobState::new(mob.etype));
@@ -8204,7 +8196,6 @@ fn apply_live_mob_effects(
         match effect {
             SetOnFire(charged) => {
                 if let Some(state) = live_mob_states()
-                    .lock_unpoison()
                     .get_mut(&mob.eid)
                 {
                     state.blaze_charged = charged;
@@ -8344,7 +8335,6 @@ fn apply_live_mob_effects(
                 if target_eid == mob.eid {
                     let ticks = server_ticks(u64::from(duration_ticks));
                     if let Some(state) = live_mob_states()
-                        .lock_unpoison()
                         .get_mut(&mob.eid)
                     {
                         state.potions.retain(|&(old, _)| old != effect);
@@ -10400,7 +10390,6 @@ fn prune_dead_mob_registries(
         .retain(|eid, _| alive.contains(eid));
     LIVE_MOB_AI.with(|ai| ai.borrow_mut().retain(|eid, _| alive.contains(eid)));
     live_mob_states()
-        .lock_unpoison()
         .retain(|eid, _| alive.contains(eid));
     w1_live_mob_ai()
         .retain(|eid, _| alive.contains(eid));
@@ -11537,7 +11526,6 @@ fn commit_live_mob_dimension(
         // the tick.
         if etype_any(m.etype, &["cat", "wolf"]) {
             let pet_state = live_mob_states()
-                .lock_unpoison()
                 .get(&m.eid)
                 .and_then(|state| match &state.behavior {
                     Some(MobBehaviorState::Wolf(pet) | MobBehaviorState::Cat(pet)) => {
@@ -12225,7 +12213,6 @@ fn commit_live_mob_dimension(
                 let (ox, oy, oz, ..) = *other.pos.lock_unpoison();
                 let scared = etype_is(other.etype, "armadillo")
                     && live_mob_states()
-                        .lock_unpoison()
                         .get(&other.eid)
                         .is_some_and(|st| {
                             matches!(
@@ -12296,7 +12283,7 @@ fn commit_live_mob_dimension(
             }
         }
         let sitting = etype_any(m.etype, &["cat", "wolf"])
-            && live_mob_states().lock_unpoison().get(&m.eid).is_some_and(|state| {
+            && live_mob_states().get(&m.eid).is_some_and(|state| {
                 matches!(&state.behavior, Some(MobBehaviorState::Cat(pet) | MobBehaviorState::Wolf(pet)) if pet.sitting)
             });
         // The fox pounce's prey: whichever entity this tick's attack target is.
@@ -12595,7 +12582,6 @@ mod finalize_spawn_and_breeding_tests {
         live_mob_ages()
             .remove(&mob.eid);
         live_mob_states()
-            .lock_unpoison()
             .remove(&mob.eid);
     }
 
@@ -18451,23 +18437,26 @@ fn snowball_hit_mob(dim: DimId, eid: i32, dx: f64, dz: f64) -> bool {
 /// Fox pickup is owned by the utility-mob lane. This post-mob-tick bridge
 /// publishes the mouth item through the existing SetEquipment codec.
 fn fox_mouth_equipment_tick() {
-    static LAST_MOUTHS: OnceLock<Mutex<HashMap<i32, Stack>>> = OnceLock::new();
-    let mouths: HashMap<i32, Stack> = live_native_utility_states()
-        .iter()
-        .filter_map(|(&eid, state)| match state {
-            NativeUtilityState::Fox(fox) => fox.held.clone().map(|stack| (eid, stack)),
-            _ => None,
-        })
-        .collect();
-    let last = LAST_MOUTHS.get_or_init(|| Mutex::new(HashMap::new()));
     let changed: Vec<(i32, Stack)> = {
-        let mut last = last.lock_unpoison();
+        let mut sides = entity_sides();
+        let EntitySideStore {
+            native_utility_states,
+            fox_last_mouths,
+            ..
+        } = &mut *sides;
+        let mouths: HashMap<i32, Stack> = native_utility_states
+            .iter()
+            .filter_map(|(&eid, state)| match state {
+                NativeUtilityState::Fox(fox) => fox.held.clone().map(|stack| (eid, stack)),
+                _ => None,
+            })
+            .collect();
         let changed = mouths
             .iter()
-            .filter(|(eid, stack)| last.get(eid) != Some(*stack))
+            .filter(|(eid, stack)| fox_last_mouths.get(eid) != Some(*stack))
             .map(|(&eid, stack)| (eid, stack.clone()))
             .collect();
-        *last = mouths;
+        *fox_last_mouths = mouths;
         changed
     };
     for (eid, stack) in changed {
@@ -19875,17 +19864,11 @@ fn container_contents_component(slots: &HashMap<i16, Stack>, limit: i16) -> Vec<
 /// this, so a Nether/End break cannot leave a live `chests()`/`furnaces()`
 /// entry behind (the place-break-replace item dupe).
 const MAX_TRAPPED_CHEST_POWER_ENTRIES: usize = 4096;
-static TRAPPED_CHEST_POWER: OnceLock<Mutex<HashMap<DimBlockPos, u8>>> = OnceLock::new();
-
-fn trapped_chest_power_map() -> &'static Mutex<HashMap<DimBlockPos, u8>> {
-    TRAPPED_CHEST_POWER.get_or_init(|| Mutex::new(HashMap::new()))
-}
 
 fn set_trapped_chest_power_dim(dim: DimId, pos: BlockPos, power: u8) {
     let clamped = power.min(15);
     let changed = {
-        let mut map = trapped_chest_power_map()
-            .lock_unpoison();
+        let mut map = trapped_chest_power_map();
         let key = (dim, pos.0, pos.1, pos.2);
         let prev = map.get(&key).copied().unwrap_or(0);
         if clamped == 0 {
@@ -19907,7 +19890,6 @@ fn set_trapped_chest_power_dim(dim: DimId, pos: BlockPos, power: u8) {
 
 fn trapped_chest_power_dim(dim: DimId, pos: BlockPos) -> u8 {
     trapped_chest_power_map()
-        .lock_unpoison()
         .get(&(dim, pos.0, pos.1, pos.2))
         .copied()
         .unwrap_or(0)
@@ -20382,8 +20364,8 @@ fn register_scheduled_block_dim(
     st: u32,
     native_fluid_controlled: bool,
 ) {
+    register_scheduled_dim(dim, x, y, z, st, native_fluid_controlled);
     if dim == DimId::Overworld {
-        register_overworld_scheduled(x, y, z, st, native_fluid_controlled);
         plugin_sched_remove_dim(dim, x, y, z);
         if st == ST_GROWTH_LAMP {
             plugin_cells()
@@ -20399,8 +20381,6 @@ fn register_scheduled_block_dim(
                     warm_ok: true,
                 });
         }
-    } else {
-        register_dim_scheduled(dim, x, y, z, st, native_fluid_controlled);
     }
 }
 
@@ -20552,79 +20532,105 @@ fn commit_redstone_writes(
 /// keeps the hopper/water/lava sets and queues matching the stored state.
 /// The sets are capped at `DIM_SCHEDULED_CAP`: a sleeping hopper must never
 /// starve, but an edit flood must not grow the index into an OOM surface —
-/// past the bound the block still lands, it just is not tick-scheduled.
-fn register_overworld_scheduled(x: i32, y: i32, z: i32, st: u32, native_fluid_controlled: bool) {
-    let mut hh = hoppers().lock_unpoison();
-    if hopper_state_facing(st).is_some() {
-        if hh.len() < DIM_SCHEDULED_CAP || hh.contains(&(x, y, z)) {
-            hh.insert((x, y, z));
-            hopper_queue()
-                .lock_unpoison()
-                .schedule((x, y, z), 1);
-        }
-    } else {
-        hh.remove(&(x, y, z));
-    }
-    drop(hh);
-    // `fluid_from_block` is this tree's single answer for "which fluid is this
-    // cell", so the scheduler asks it instead of repeating a state range: a
-    // regenerated table then cannot leave a scheduled liquid with no ticker.
+/// Unified dimension-agnostic registration of hoppers, water, and lava cells
+/// into `WorldRuntimeStore` (one lock for all three registries) and their
+/// per-dimension tick queues.
+fn register_scheduled_dim(
+    dim: DimId,
+    x: i32,
+    y: i32,
+    z: i32,
+    st: u32,
+    native_fluid_controlled: bool,
+) {
+    let key = (dim, x, y, z);
+    let is_hopper = hopper_state_facing(st).is_some();
     let fluid = fluid_from_block(st);
-    let mut wtr = waters();
-    if fluid.is_some_and(|f| f.kind == flowing_fluid::Kind::Water) {
-        if wtr.len() < DIM_SCHEDULED_CAP || wtr.contains(&(x, y, z)) {
-            wtr.insert((x, y, z));
-            if !native_fluid_controlled {
+    let is_water = fluid.is_some_and(|f| f.kind == flowing_fluid::Kind::Water);
+    let is_lava = fluid.is_some_and(|f| f.kind == flowing_fluid::Kind::Lava);
+    let (sched_hopper, sched_water, sched_lava) = {
+        let mut rt = world_runtime();
+        let sh = if is_hopper {
+            if rt.hoppers.len() < DIM_SCHEDULED_CAP || rt.hoppers.contains(&key) {
+                rt.hoppers.insert(key);
+                true
+            } else {
+                false
+            }
+        } else {
+            rt.hoppers.remove(&key);
+            false
+        };
+        let sw = if is_water {
+            if rt.waters.len() < DIM_SCHEDULED_CAP || rt.waters.contains(&key) {
+                rt.waters.insert(key);
+                !native_fluid_controlled
+            } else {
+                false
+            }
+        } else {
+            rt.waters.remove(&key);
+            false
+        };
+        let sl = if is_lava {
+            if rt.lavas.len() < DIM_SCHEDULED_CAP || rt.lavas.contains(&key) {
+                rt.lavas.insert(key);
+                !native_fluid_controlled
+            } else {
+                false
+            }
+        } else {
+            rt.lavas.remove(&key);
+            false
+        };
+        (sh, sw, sl)
+    };
+    if dim == DimId::Overworld {
+        if sched_hopper {
+            hopper_queue().lock_unpoison().schedule((x, y, z), 1);
+        }
+        if is_water {
+            if sched_water {
                 water_queue()
                     .lock_unpoison()
                     .schedule((x, y, z), server_ticks(WATER_TICK_GT) as usize);
             }
+        } else {
+            water_queue().lock_unpoison().cancel((x, y, z));
         }
-    } else {
-        wtr.remove(&(x, y, z));
-        water_queue()
-            .lock_unpoison()
-            .cancel((x, y, z));
-    }
-    drop(wtr);
-    let mut lv = lavas();
-    if fluid.is_some_and(|f| f.kind == flowing_fluid::Kind::Lava) {
-        if lv.len() < DIM_SCHEDULED_CAP || lv.contains(&(x, y, z)) {
-            lv.insert((x, y, z));
-            if !native_fluid_controlled {
-                lava_queue()
-                    .lock_unpoison()
-                    .schedule((x, y, z), 1);
+        if is_lava {
+            if sched_lava {
+                lava_queue().lock_unpoison().schedule((x, y, z), 1);
             }
+        } else {
+            lava_queue().lock_unpoison().cancel((x, y, z));
         }
     } else {
-        lv.remove(&(x, y, z));
-        lava_queue()
-            .lock_unpoison()
-            .cancel((x, y, z));
+        if sched_hopper {
+            dim_queue_schedule(dim_hopper_queues(), dim, (x, y, z), 1);
+        }
+        if is_water {
+            if sched_water {
+                dim_queue_schedule(
+                    dim_water_queues(),
+                    dim,
+                    (x, y, z),
+                    server_ticks(WATER_TICK_GT) as usize,
+                );
+            }
+        } else {
+            dim_queue_cancel(dim_water_queues(), dim, (x, y, z));
+        }
+        if is_lava {
+            if sched_lava {
+                dim_queue_schedule(dim_lava_queues(), dim, (x, y, z), 1);
+            }
+        } else {
+            dim_queue_cancel(dim_lava_queues(), dim, (x, y, z));
+        }
     }
-    drop(lv);
 }
 
-// Non-Overworld single-block writes now share `set_block_if_inner_dim_opts`
-// and `commit_block_cell_hooks_dim` directly (Wave 94 Axis-1 unification).
-
-// ---------------------------------------------------------------------------
-// MEGA-W2 §3.3 — dimension-keyed event registration and ticking for
-// non-Overworld hoppers / water / lava.
-//
-// The Overworld sets and queues are `(x, y, z)`-keyed for save compatibility,
-// so Nether/End cells register into parallel dimension-keyed structures: a
-// Nether hopper at a column can never collide with an Overworld one at the
-// same `(x, y, z)`, and registration is uncapped in every dimension — a
-// sleeping cell costs nothing between probes, so nothing is ever starved out
-// of the registry.
-// ---------------------------------------------------------------------------
-
-fn dim_hoppers() -> &'static Mutex<HashSet<DimBlockPos>> {
-    static SET: OnceLock<Mutex<HashSet<DimBlockPos>>> = OnceLock::new();
-    SET.get_or_init(|| Mutex::new(HashSet::new()))
-}
 fn dim_hopper_queues() -> &'static Mutex<HashMap<DimId, tick_queue::TickQueue>> {
     static QUEUES: OnceLock<Mutex<HashMap<DimId, tick_queue::TickQueue>>> = OnceLock::new();
     QUEUES.get_or_init(|| Mutex::new(HashMap::new()))
@@ -20710,93 +20716,22 @@ fn wake_hoppers_around((dim, x, y, z): DimBlockPos) {
         }
     }
     for pos in promotable {
-        if dim == DimId::Overworld {
-            if hoppers()
-                .lock_unpoison()
-                .contains(&pos)
-            {
-                hopper_queue()
-                    .lock_unpoison()
-                    .promote(pos);
-            }
-        } else if dim_hoppers()
-            .lock_unpoison()
-            .contains(&(dim, pos.0, pos.1, pos.2))
-        {
-            let mut queues = dim_hopper_queues()
-                .lock_unpoison();
-            if let Some(queue) = queues.get_mut(&dim) {
-                queue.promote(pos);
+        if hoppers().contains(&(dim, pos.0, pos.1, pos.2)) {
+            if dim == DimId::Overworld {
+                hopper_queue().lock_unpoison().promote(pos);
+            } else {
+                let mut queues = dim_hopper_queues().lock_unpoison();
+                if let Some(queue) = queues.get_mut(&dim) {
+                    queue.promote(pos);
+                }
             }
         }
     }
 }
 
-/// Register or drop one non-Overworld write with the event-driven tick
-/// registries — the `set_block_if_dim_edit` twin of the Overworld
-/// registration inside `set_block_if_inner_dim`.
-/// Each registry is capped: every unique coordinate costs a HashSet entry
-/// forever, so an edit flood must not turn the index into an OOM surface.
-/// At the cap the block still lands — it just is not tick-scheduled.
+/// Maximum entries tracked per scheduled fluid/hopper registry. At the cap the
+/// block still lands — it just is not tick-scheduled.
 const DIM_SCHEDULED_CAP: usize = 1 << 18;
-
-fn register_dim_scheduled(
-    dim: DimId,
-    x: i32,
-    y: i32,
-    z: i32,
-    st: u32,
-    native_fluid_controlled: bool,
-) {
-    {
-        let mut hh = dim_hoppers().lock_unpoison();
-        if hopper_state_facing(st).is_some() {
-            if hh.len() < DIM_SCHEDULED_CAP || hh.contains(&(dim, x, y, z)) {
-                hh.insert((dim, x, y, z));
-                dim_queue_schedule(dim_hopper_queues(), dim, (x, y, z), 1);
-            }
-        } else {
-            hh.remove(&(dim, x, y, z));
-        }
-    }
-    {
-        // Same single answer as the Overworld scheduler: the fluid identity
-        // comes from `fluid_from_block`, not from a repeated state range.
-        let fluid = fluid_from_block(st);
-        let mut wtr = dim_waters();
-        if fluid.is_some_and(|f| f.kind == flowing_fluid::Kind::Water) {
-            if wtr.len() < DIM_SCHEDULED_CAP || wtr.contains(&(dim, x, y, z)) {
-                wtr.insert((dim, x, y, z));
-                if !native_fluid_controlled {
-                    dim_queue_schedule(
-                        dim_water_queues(),
-                        dim,
-                        (x, y, z),
-                        server_ticks(WATER_TICK_GT) as usize,
-                    );
-                }
-            }
-        } else {
-            wtr.remove(&(dim, x, y, z));
-            dim_queue_cancel(dim_water_queues(), dim, (x, y, z));
-        }
-    }
-    {
-        let fluid = fluid_from_block(st);
-        let mut lv = dim_lavas();
-        if fluid.is_some_and(|f| f.kind == flowing_fluid::Kind::Lava) {
-            if lv.len() < DIM_SCHEDULED_CAP || lv.contains(&(dim, x, y, z)) {
-                lv.insert((dim, x, y, z));
-                if !native_fluid_controlled {
-                    dim_queue_schedule(dim_lava_queues(), dim, (x, y, z), 1);
-                }
-            }
-        } else {
-            lv.remove(&(dim, x, y, z));
-            dim_queue_cancel(dim_lava_queues(), dim, (x, y, z));
-        }
-    }
-}
 
 /// `sched_ready`/`sched_result`/`requeue_fluid` are Overworld-keyed; the dim
 /// variants share the same backoff map through its `DimBlockPos` key.
@@ -20888,22 +20823,10 @@ fn unregister_fluid_cell(
 ) {
     match kind {
         flowing_fluid::Kind::Water => {
-            if dim == DimId::Overworld {
-                waters()
-                    .remove(&(x, y, z));
-            } else {
-                dim_waters()
-                    .remove(&(dim, x, y, z));
-            }
+            waters().remove(&(dim, x, y, z));
         }
         flowing_fluid::Kind::Lava => {
-            if dim == DimId::Overworld {
-                lavas()
-                    .remove(&(x, y, z));
-            } else {
-                dim_lavas()
-                    .remove(&(dim, x, y, z));
-            }
+            lavas().remove(&(dim, x, y, z));
         }
     }
 }
@@ -20948,67 +20871,18 @@ fn chest_partner_dim(dim: DimId, x: i32, y: i32, z: i32) -> Option<BlockPos> {
     })
 }
 
-fn dim_hopper_tick(dim: DimId) {
-    // `hopper_tick` with dimension-aware reads — the powered-hold, facing and
-    // push-then-pull order are the same. The sleep probe and the item-entity
-    // suction half are Overworld-keyed structures, so the dim path evaluates
-    // its push/pull every visit; the backoff ladder still bounds idle cost.
-    let due = dim_queue_due(dim_hopper_queues(), dim);
-    if due.is_empty() {
-        return;
-    }
-    let region = region_guard();
-    for (hx, hy, hz) in due {
-        if !region.is_warm(hx, hz) || !sched_ready_dim(dim, hx, hy, hz) {
-            requeue_fluid_dim(dim_hopper_queues(), dim, (hx, hy, hz), 1);
-            continue;
-        }
-        let st = block_at_dim(dim, hx, hy, hz);
-        let Some((facing, enabled)) = hopper_state_facing(st) else {
-            dim_hoppers()
-                .lock_unpoison()
-                .remove(&(dim, hx, hy, hz));
-            continue;
-        };
-        hopper_note_visit(dim, (hx, hy, hz));
-        if !enabled {
-            sched_result_dim(dim, hx, hy, hz, false);
-            requeue_fluid_dim(dim_hopper_queues(), dim, (hx, hy, hz), 1);
-            continue;
-        } // powered(disabled) hopper holds items
-        if hopper_on_cooldown(dim, (hx, hy, hz)) {
-            requeue_fluid_dim(dim_hopper_queues(), dim, (hx, hy, hz), 1);
-            continue;
-        }
-        let (dx, dy, dz) = facing.offset();
-        let dst = (hx + dx, hy + dy, hz + dz);
-        unpack_block_loot_if_needed((dim, hx, hy, hz));
-        let (_, did) = hopper_transfer_dim(dim, (hx, hy, hz), st).unwrap_or((dst, false));
-        hopper_sched_result(dim, (hx, hy, hz), did);
-        requeue_fluid_dim(dim_hopper_queues(), dim, (hx, hy, hz), 1);
-    }
-}
-
-/// The dimensions the `DimId`-keyed fluid/hopper registries serve.
-///
-/// Vanilla ticks water, lava and hoppers per `ServerLevel`
-/// (`Level.tickBlockEntities` / `FlowingFluid.tick` on that level's scheduled
-/// ticks). Megu splits the same work by owner: the Overworld's cells live in the
-/// legacy `water_queue`/`lava_queue`/`hopper_queue` registries that `water_tick`,
-/// `lava_tick` and `hopper_tick` drain earlier in the tick stage list, and every
-/// other registered dimension — Nether, End and datapack dimensions alike — is
-/// registered by `register_dim_scheduled` into `dim_water_queues`,
-/// `dim_lava_queues` and `dim_hopper_queues`. This pass owns that second set, so
-/// the split is stated once here instead of as a `continue` in the loop.
+/// The dimensions the `DimId`-keyed fluid/hopper queues serve.
 fn dim_fluid_hopper_dims() -> impl Iterator<Item = DimId> {
     DimId::all_registered()
         .into_iter()
         .filter(|dim| *dim != DimId::Overworld)
 }
 
-/// Water + hoppers for every dimension whose cells live in the dim-keyed
-/// registries; lava joins on its dimension-specific cadence
-/// (`lava_tick_delay(ultrawarm)`: 10 GT in the Nether, 30 GT otherwise).
+/// Water + hoppers for every non-Overworld dimension; lava joins on its
+/// dimension-specific cadence (`lava_tick_delay(ultrawarm)`: 10 GT in the
+/// Nether, 30 GT otherwise). Hoppers use the unified `hopper_tick_dim` so
+/// Nether, End, and datapack dimensions get full item-entity suction and sleep
+/// probing identically to Overworld.
 fn dim_fluid_hopper_tick() {
     let tick_idx = TICK_IDX.load(Ordering::Relaxed);
     for dim in dim_fluid_hopper_dims() {
@@ -21019,7 +20893,7 @@ fn dim_fluid_hopper_tick() {
         if tick_idx.is_multiple_of(lava_period) {
             dim_lava_tick(dim);
         }
-        dim_hopper_tick(dim);
+        hopper_tick_dim(dim);
     }
 }
 
@@ -26391,20 +26265,14 @@ fn gc_backoff() {
     //
     // The census is taken one index at a time: the retain below runs under the
     // backoff guard, and an index guard held with it would be a fourth store.
-    let wtr = {
-        let index = waters();
-        index.iter().copied().collect::<std::collections::HashSet<_>>()
-    };
-    let hh = {
-        let index = hoppers().lock_unpoison();
-        index.iter().copied().collect::<std::collections::HashSet<_>>()
+    let (wtr, hh) = {
+        let rt = world_runtime();
+        (rt.waters.clone(), rt.hoppers.clone())
     };
     let cells = {
         let index = plugin_cells().lock_unpoison();
         index.clone()
     };
-    // waters/hoppers are Overworld-only indexes. A non-Overworld backoff stays live only while a
-    // plugin cell in that same dimension names its position; neither may answer for another dim.
     backoff()
         .lock_unpoison()
         .retain(|k, _| {
@@ -26412,8 +26280,7 @@ fn gc_backoff() {
             let plugin_live = cells.iter().any(|((cdim, _, _), bucket)| {
                 *cdim == dim && bucket.iter().any(|c| c.x == x && c.y == y && c.z == z)
             });
-            (dim == DimId::Overworld && (wtr.contains(&(x, y, z)) || hh.contains(&(x, y, z))))
-                || plugin_live
+            wtr.contains(k) || hh.contains(k) || plugin_live
         });
     let mut pb = plugin_backoff().lock_unpoison();
     let live: std::collections::HashSet<CellKey> = cells
@@ -27159,18 +27026,13 @@ fn block_light_sections_dim(dim: DimId, cx: i32, cz: i32, gen: &GenSources) -> V
     let Some(reg) = crate::block_registry::breg() else {
         return vec![[0u8; 2048]; light_sections];
     };
-    // The lava set is server-tracked for the Overworld only. It is deliberately not read for
-    // the Nether/End: a lava block a player placed in the Overworld must not phantom-light a
-    // Nether chunk at the same coordinate. Generated Nether lava oceans are in `gen` instead.
-    // It is still taken first and released before the world lock, so the lock order holds.
-    let lava: Vec<(i32, i32, i32)> = if dim == DimId::Overworld {
-        lavas()
-            .iter()
-            .copied()
-            .collect()
-    } else {
-        Vec::new()
-    };
+    // Tracked live lava cells in `dim` only — `lavas()` is keyed by `DimBlockPos`,
+    // so player-placed lava in one dimension can never phantom-light another.
+    let lava: Vec<(i32, i32, i32)> = lavas()
+        .iter()
+        .filter(|(d, ..)| *d == dim)
+        .map(|&(_, x, y, z)| (x, y, z))
+        .collect();
     // Sources are collected under one short lock, **by reference**: the 3x3 window's edit maps
     // are copied only once something has to be lit.
     //
@@ -30851,12 +30713,7 @@ fn hide_sealed_block_light<'a>(
     cleared
 }
 
-/// Cells where an edit turned an opaque block into a light-passing one: a sealed pocket
-/// next to them may have just been opened. Drained by `apply_queued_light_updates`.
-fn light_reveals() -> &'static Mutex<HashMap<DimId, Vec<Position>>> {
-    static REVEALS: OnceLock<Mutex<HashMap<DimId, Vec<Position>>>> = OnceLock::new();
-    REVEALS.get_or_init(Mutex::default)
-}
+// `light_reveals()` now lives in `WorldRuntimeStore` (`src/world_runtime_store.rs`).
 
 /// The block-light half of a light update for a whole chunk: lit sections in the mask,
 /// all-zero ones in the empty mask (vanilla's encoding for them).
@@ -31239,7 +31096,6 @@ fn note_light_edit(dim: DimId, pos: Position, old: u32, new: u32) {
     let Some(reg) = breg() else { return };
     if reg.opacity_of(old) == 15 && reg.opacity_of(new) < 15 && ac_anti_fullbright_enabled() {
         light_reveals()
-            .lock_unpoison()
             .entry(dim)
             .or_default()
             .push(pos);
@@ -32077,7 +31933,6 @@ fn light_pass_once() {
             Vec::new()
         } else {
             light_reveals()
-                .lock_unpoison()
                 .remove(&dim)
                 .unwrap_or_default()
         };
@@ -43858,7 +43713,6 @@ mod vanilla_leash_tests {
                     .lock_unpoison()
                     .retain(|m| m.eid != eid);
                 live_mob_states()
-                    .lock_unpoison()
                     .remove(&eid);
                 mob_custom_names()
                     .remove(&eid);
@@ -44420,7 +44274,6 @@ mod mega_w2_tests {
             );
             assert!(
                 !live_mob_states()
-                    .lock_unpoison()
                     .contains_key(&eid),
                 "{ctx}: live_mob_states leaked"
             );
@@ -44462,7 +44315,7 @@ mod mega_w2_tests {
         mobs().lock_unpoison().push(parrot.clone());
         let owner_uuid = [0x11u8; 16];
         {
-            let mut states = live_mob_states().lock_unpoison();
+            let mut states = live_mob_states();
             let state = states
                 .entry(parrot.eid)
                 .or_insert_with(|| LiveMobState::new(parrot.etype));

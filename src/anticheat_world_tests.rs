@@ -400,11 +400,10 @@ fn sealed_pocket_light_is_hidden_until_the_pocket_is_opened() {
         .find(|&(x, y, z)| reg.opacity_of(block_at_dim(dim, x, y, z)) == 15)
         .expect("a pocket has a wall");
     let before = block_at_dim(dim, wx, wy, wz);
-    light_reveals().lock_unpoison().clear();
+    light_reveals().clear();
     set_block(wx, wy, wz, 0);
     assert!(
         light_reveals()
-            .lock_unpoison()
             .get(&dim)
             .is_some_and(|v| v.contains(&Position::new(wx, wy, wz))),
         "opening the pocket queues a light re-send"
@@ -421,7 +420,7 @@ fn sealed_pocket_light_is_hidden_until_the_pocket_is_opened() {
         "opened pocket keeps its light"
     );
     set_block(wx, wy, wz, before);
-    light_reveals().lock_unpoison().clear();
+    light_reveals().clear();
     ac_test_set_anti_fullbright(None);
     println!("antifullbright: {hidden_total} of {lit_total} lit light bytes cleared before the first pocket");
 }

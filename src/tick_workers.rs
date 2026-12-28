@@ -568,7 +568,6 @@ fn pet_probe(
     players: &[TargetPlayer],
 ) -> PetPlan {
     let state = live_mob_states()
-        .lock_unpoison()
         .get(&eid)
         .and_then(|state| match &state.behavior {
             Some(MobBehaviorState::Cat(pet) | MobBehaviorState::Wolf(pet)) => {

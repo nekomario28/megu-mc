@@ -3676,7 +3676,7 @@ fn water_spread_trace_is_stable_across_the_scheduler_migration() {
 #[test]
 fn hopper_transfer_trace_is_stable_across_the_scheduler_migration() {
     let _world_guard = world_guard();
-    let old_hoppers = std::mem::take(&mut *hoppers().lock_unpoison());
+    let old_hoppers = std::mem::take(&mut *hoppers());
     let old_unified = std::mem::take(&mut *unified_block_entities().lock_unpoison());
     let old_forced = std::mem::take(&mut *forceloaded().lock_unpoison());
     let old_tick = TICK.swap(1, Ordering::Relaxed);
@@ -3689,7 +3689,7 @@ fn hopper_transfer_trace_is_stable_across_the_scheduler_migration() {
     let chest_st = name_to_state("chest").unwrap_or(9225);
     set_block(0, hy, 0, hopper_st);
     set_block(0, hy - 1, 0, chest_st);
-    hoppers().lock_unpoison().insert((0, hy, 0));
+    hoppers().insert((DimId::Overworld, 0, hy, 0));
     let item = name_to_item("raw_iron").unwrap_or(1);
     unified_block_entities()
         .lock()
@@ -3714,7 +3714,7 @@ fn hopper_transfer_trace_is_stable_across_the_scheduler_migration() {
     // restore
     set_block(0, hy, 0, 0);
     set_block(0, hy - 1, 0, 0);
-    *hoppers().lock_unpoison() = old_hoppers;
+    *hoppers() = old_hoppers;
     *unified_block_entities().lock_unpoison() = old_unified;
     *forceloaded().lock_unpoison() = old_forced;
     TICK.store(old_tick, Ordering::Relaxed);
@@ -11317,7 +11317,6 @@ fn tick_parallel_mob_tick_matches_serial_observably() {
         // reset here is either untouched by mob_tick or covered by the fixture.
         LIVE_MOB_AI.with(|ai| ai.borrow_mut().clear());
         live_mob_states()
-            .lock_unpoison()
             .clear();
         w1_live_mob_ai()
             .clear();
@@ -11392,7 +11391,6 @@ fn tick_parallel_mob_tick_matches_serial_observably() {
             pet.sitting = false;
         }
         live_mob_states()
-            .lock_unpoison()
             .insert(9_106, wolf_state);
         sheared()
             .insert(9_102);
@@ -11411,7 +11409,6 @@ fn tick_parallel_mob_tick_matches_serial_observably() {
             .collect();
         let state_keys: Vec<i32> = {
             let mut keys: Vec<i32> = live_mob_states()
-                .lock_unpoison()
                 .keys()
                 .copied()
                 .collect();
@@ -12442,49 +12439,6 @@ mod m54_entity_proto_perf_tests {
     /// them would hand one mob another's state.
     const PROBE_EIDS: [i32; 6] = [-1, i32::MIN, 0, 1, 9_001, i32::MAX];
 
-    /// Park one shared eid map for the duration of a test and put it back on
-    /// `Drop`, so a failed assertion cannot leak a row into the next test.
-    struct ParkedMap<V: 'static> {
-        table: &'static Mutex<EntityIntMap<V>>,
-        saved: EntityIntMap<V>,
-    }
-
-    impl<V: 'static> ParkedMap<V> {
-        fn take(table: &'static Mutex<EntityIntMap<V>>) -> Self {
-            let saved = std::mem::take(&mut *table.lock_unpoison());
-            Self { table, saved }
-        }
-    }
-
-    impl<V: 'static> std::ops::Drop for ParkedMap<V> {
-        fn drop(&mut self) {
-            *self.table.lock_unpoison() =
-                std::mem::take(&mut self.saved);
-        }
-    }
-
-    /// The [`EntityIntSet`] half of [`ParkedMap`].
-
-    /// Every probe id inserts, reads back, and removes, and the table is empty
-    /// again — the round trip a per-tick lookup does.
-    fn roundtrip_map<V>(table: &Mutex<EntityIntMap<V>>, make: impl Fn(i32) -> V) {
-        let mut rows = table.lock_unpoison();
-        for eid in PROBE_EIDS {
-            assert!(
-                rows.insert(eid, make(eid)).is_none(),
-                "each probe id occupies its own row"
-            );
-        }
-        assert_eq!(rows.len(), PROBE_EIDS.len(), "no two probe ids collide");
-        for eid in PROBE_EIDS {
-            assert!(rows.contains_key(&eid), "id {eid} reads back");
-        }
-        for eid in PROBE_EIDS {
-            assert!(rows.remove(&eid).is_some(), "id {eid} removes");
-        }
-        assert!(rows.is_empty(), "the table drains");
-    }
-
     fn roundtrip_map_mut<V>(rows: &mut EntityIntMap<V>, make: impl Fn(i32) -> V) {
         for eid in PROBE_EIDS {
             assert!(
@@ -12548,11 +12502,10 @@ mod m54_entity_proto_perf_tests {
 
         let _sides = ParkedEntitySides::take();
         let _sessions = ParkedPlayerSessions::take();
-        let _states = ParkedMap::take(live_mob_states());
 
         roundtrip_set_mut(&mut sheared());
         roundtrip_set_mut(&mut sitting_cats());
-        roundtrip_map(live_mob_states(), |_| LiveMobState::new(0));
+        roundtrip_map_mut(&mut live_mob_states(), |_| LiveMobState::new(0));
         roundtrip_map_mut(&mut mob_last_hurt_amount(), |_| 1.0f32);
 
         roundtrip_map_mut(&mut mob_meta_rolls(), |_| MobMetaRolls::default());

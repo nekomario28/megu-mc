@@ -1074,13 +1074,12 @@ mod fix_tame_rejoin_tests {
         });
         mobs().lock_unpoison().push(mob.clone());
         live_mob_states()
-            .lock_unpoison()
             .insert(eid, LiveMobState::new(etype));
         mob
     }
 
     fn fx_pet(eid: i32) -> Option<(Option<[u8; 16]>, bool, f32, u8)> {
-        let states = live_mob_states().lock_unpoison();
+        let states = live_mob_states();
         match &states.get(&eid)?.behavior {
             Some(MobBehaviorState::Wolf(pet) | MobBehaviorState::Cat(pet)) => {
                 Some((pet.owner, pet.sitting, pet.hp, pet.collar_color))
@@ -1286,7 +1285,6 @@ let (mut owner, _os) = effect_tests::client_pair();
             .lock_unpoison()
             .retain(|m| m.eid != wolf.eid);
         live_mob_states()
-            .lock_unpoison()
             .remove(&wolf.eid);
     }
 
@@ -1320,7 +1318,6 @@ let (mut owner, _os) = effect_tests::client_pair();
         );
         let parrot_pet = |eid: i32| -> Option<(Option<[u8; 16]>, bool)> {
             live_mob_states()
-                .lock_unpoison()
                 .get(&eid)
                 .and_then(|state| match &state.behavior {
                     Some(MobBehaviorState::Parrot(pet)) => Some((pet.owner, pet.sitting)),
@@ -1407,7 +1404,6 @@ let (mut owner, _os) = effect_tests::client_pair();
             .lock_unpoison()
             .retain(|m| m.eid != eid);
         live_mob_states()
-            .lock_unpoison()
             .remove(&eid);
         mob_effects()
             .remove(&eid);
@@ -1528,7 +1524,7 @@ let (mut owner, _os) = effect_tests::client_pair();
             .lock_unpoison()
             .insert(wolf.eid);
         {
-            let mut states = live_mob_states().lock_unpoison();
+            let mut states = live_mob_states();
             let state = states
                 .entry(wolf.eid)
                 .or_insert_with(|| LiveMobState::new(122));

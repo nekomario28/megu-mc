@@ -62,6 +62,7 @@ pub(crate) struct ParkedMobSides {
     last_hurt_by: Option<i32>,
     execute_entity_extra_nbt: Option<BTreeMap<NbtString, ExecTag>>,
     converted_villagers: bool,
+    live_mob_states: Option<LiveMobState>,
 }
 
 impl ParkedMobSides {
@@ -118,6 +119,7 @@ impl ParkedMobSides {
             last_hurt_by,
             execute_entity_extra_nbt,
             converted_villagers,
+            live_mob_states,
         } = self;
         ages.is_none()
             && !*sheared
@@ -170,10 +172,11 @@ impl ParkedMobSides {
             && last_hurt_by.is_none()
             && execute_entity_extra_nbt.is_none()
             && !*converted_villagers
+            && live_mob_states.is_none()
     }
 }
 
-/// Single authoritative store for all 60 `i32`-eid-keyed mob/entity side tables.
+/// Single authoritative store for all 62 `i32`-eid-keyed mob/entity side tables.
 #[derive(Default)]
 pub(crate) struct EntitySideStore {
     pub(crate) ages: EntityIntMap<i32>,
@@ -235,6 +238,8 @@ pub(crate) struct EntitySideStore {
     pub(crate) execute_entity_extra_nbt: HashMap<i32, BTreeMap<NbtString, ExecTag>>,
     pub(crate) converted_villagers: HashSet<i32>,
     pub(crate) xp_orb_model: HashMap<i32, xp_orbs::XpOrb>,
+    pub(crate) live_mob_states: EntityIntMap<LiveMobState>,
+    pub(crate) fox_last_mouths: HashMap<i32, Stack>,
 }
 
 static ENTITY_SIDES: OnceLock<Mutex<EntitySideStore>> = OnceLock::new();
@@ -317,6 +322,8 @@ impl EntitySideStore {
             execute_entity_extra_nbt,
             converted_villagers,
             xp_orb_model,
+            live_mob_states,
+            fox_last_mouths,
         } = self;
 
         ages.remove(&eid);
@@ -372,6 +379,8 @@ impl EntitySideStore {
         last_hurt_by.remove(&eid);
         execute_entity_extra_nbt.remove(&eid);
         converted_villagers.remove(&eid);
+        live_mob_states.remove(&eid);
+        fox_last_mouths.remove(&eid);
         // Leash tethers/knots emit lead drops via `detach_entity_tethers`/`break_leash_knot`,
         // bossbars emit removal packets via `retire_entity_bossbar`, and projectile/XP maps
         // belong to non-mob entity lifecycles (all cleared together on `clear_all`).
@@ -474,6 +483,8 @@ impl EntitySideStore {
             execute_entity_extra_nbt,
             converted_villagers,
             xp_orb_model,
+            live_mob_states,
+            fox_last_mouths,
         } = self;
         let _ = (
             entity_tethers,
@@ -484,6 +495,7 @@ impl EntitySideStore {
             trident_seen,
             trident_returning,
             xp_orb_model,
+            fox_last_mouths,
         );
         let bundle = ParkedMobSides {
             ages: ages.remove(&eid),
@@ -537,6 +549,7 @@ impl EntitySideStore {
             last_hurt_by: last_hurt_by.remove(&eid),
             execute_entity_extra_nbt: execute_entity_extra_nbt.remove(&eid),
             converted_villagers: converted_villagers.remove(&eid),
+            live_mob_states: live_mob_states.remove(&eid),
         };
         if bundle.is_empty() {
             None
@@ -599,6 +612,7 @@ impl EntitySideStore {
             last_hurt_by,
             execute_entity_extra_nbt,
             converted_villagers,
+            live_mob_states,
         } = *sides;
         if let Some(v) = ages { self.ages.insert(eid, v); }
         if sheared { self.sheared.insert(eid); }
@@ -651,6 +665,7 @@ impl EntitySideStore {
         if let Some(v) = last_hurt_by { self.last_hurt_by.insert(eid, v); }
         if let Some(v) = execute_entity_extra_nbt { self.execute_entity_extra_nbt.insert(eid, v); }
         if converted_villagers { self.converted_villagers.insert(eid); }
+        if let Some(v) = live_mob_states { self.live_mob_states.insert(eid, v); }
     }
 }
 
@@ -715,6 +730,7 @@ store_accessors! {
     pub(crate) fn execute_entity_extra_nbt -> execute_entity_extra_nbt: HashMap<i32, BTreeMap<NbtString, ExecTag>>;
     pub(crate) fn live_converted_villagers -> converted_villagers: HashSet<i32>;
     pub(crate) fn xp_orb_model -> xp_orb_model: HashMap<i32, xp_orbs::XpOrb>;
+    pub(crate) fn live_mob_states -> live_mob_states: EntityIntMap<LiveMobState>;
 }
 
 #[cfg(test)]

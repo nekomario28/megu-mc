@@ -1593,7 +1593,6 @@ fn pick_bred_parent_variant<T: Copy>(self_v: T, mate_v: T) -> T {
 /// is held (the guard cannot outlive the expression).
 fn pet_meta_fields(eid: i32) -> Option<(bool, Option<[u8; 16]>, u8)> {
     live_mob_states()
-        .lock_unpoison()
         .get(&eid)
         .and_then(|state| match &state.behavior {
             Some(MobBehaviorState::Wolf(pet))
@@ -1695,7 +1694,6 @@ fn mob_metadata_entries(mob: &Mob) -> Vec<MetaEntry> {
 
     // `Blaze.DATA_FLAGS` (16, byte): bit 0 is the charged state.
     let blaze_charged = live_mob_states()
-        .lock_unpoison()
         .get(&mob.eid)
         .is_some_and(|state| state.blaze_charged);
     if blaze_charged {
@@ -1878,7 +1876,6 @@ fn mob_metadata_entries(mob: &Mob) -> Vec<MetaEntry> {
         }
         "slime" | "magma_cube" => {
             if let Some(MobBehaviorState::Slime { behavior, .. }) = live_mob_states()
-                .lock_unpoison()
                 .get(&mob.eid)
                 .and_then(|state| state.behavior.as_ref())
             {
@@ -1888,7 +1885,6 @@ fn mob_metadata_entries(mob: &Mob) -> Vec<MetaEntry> {
         }
         "shulker" => {
             let peek = live_mob_states()
-                .lock_unpoison()
                 .get(&mob.eid)
                 .and_then(|state| match &state.behavior {
                     Some(MobBehaviorState::Shulker(behavior)) => Some(behavior.peek()),
@@ -1905,7 +1901,6 @@ fn mob_metadata_entries(mob: &Mob) -> Vec<MetaEntry> {
         }
         "armadillo" => {
             let state = live_mob_states()
-                .lock_unpoison()
                 .get(&mob.eid)
                 .and_then(|s| match &s.behavior {
                     Some(MobBehaviorState::Armadillo(behavior)) => Some(behavior.state),

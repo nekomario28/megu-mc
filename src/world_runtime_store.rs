@@ -123,8 +123,8 @@ macro_rules! store_accessors {
     };
 }
 
-/// Single authoritative owner of 27 world-scoped transient entity lists and
-/// coordinate-indexed tick registries.
+/// Single authoritative owner of 28 world-scoped transient entity lists and
+/// dimension-agnostic coordinate-indexed tick registries.
 #[derive(Default)]
 pub(crate) struct WorldRuntimeStore {
     pub(crate) lightning_rods: HashSet<DimBlockPos>,
@@ -150,10 +150,11 @@ pub(crate) struct WorldRuntimeStore {
     pub(crate) destroyed_block_entity_payloads: DestroyedBlockEntityPayloads,
     pub(crate) death_slot_hints: DeathSlotHintTable,
     pub(crate) live_map_states: HashMap<i64, MapState>,
-    pub(crate) waters: std::collections::HashSet<(i32, i32, i32)>,
-    pub(crate) dim_waters: HashSet<DimBlockPos>,
-    pub(crate) lavas: std::collections::HashSet<(i32, i32, i32)>,
-    pub(crate) dim_lavas: HashSet<DimBlockPos>,
+    pub(crate) hoppers: HashSet<DimBlockPos>,
+    pub(crate) waters: HashSet<DimBlockPos>,
+    pub(crate) lavas: HashSet<DimBlockPos>,
+    pub(crate) trapped_chest_power: HashMap<DimBlockPos, u8>,
+    pub(crate) light_reveals: HashMap<DimId, Vec<Position>>,
 }
 
 static WORLD_RUNTIME: OnceLock<Mutex<WorldRuntimeStore>> = OnceLock::new();
@@ -198,10 +199,11 @@ store_accessors! {
     pub(crate) fn destroyed_block_entity_payloads -> destroyed_block_entity_payloads: DestroyedBlockEntityPayloads;
     pub(crate) fn death_slot_hints -> death_slot_hints: DeathSlotHintTable;
     pub(crate) fn live_map_states -> live_map_states: HashMap<i64, MapState>;
-    pub(crate) fn waters -> waters: std::collections::HashSet<(i32, i32, i32)>;
-    pub(crate) fn dim_waters -> dim_waters: HashSet<DimBlockPos>;
-    pub(crate) fn lavas -> lavas: std::collections::HashSet<(i32, i32, i32)>;
-    pub(crate) fn dim_lavas -> dim_lavas: HashSet<DimBlockPos>;
+    pub(crate) fn hoppers -> hoppers: HashSet<DimBlockPos>;
+    pub(crate) fn waters -> waters: HashSet<DimBlockPos>;
+    pub(crate) fn lavas -> lavas: HashSet<DimBlockPos>;
+    pub(crate) fn trapped_chest_power_map -> trapped_chest_power: HashMap<DimBlockPos, u8>;
+    pub(crate) fn light_reveals -> light_reveals: HashMap<DimId, Vec<Position>>;
 }
 
 #[cfg(test)]
@@ -222,10 +224,11 @@ mod world_runtime_store_tests {
         store.evoker_fangs.push((2, 5));
         store.anvil_block_ticks_authoritative.insert((DimId::Overworld, 0, 0));
         store.anvil_fluid_ticks_authoritative.insert((DimId::Nether, 0, 0));
-        store.waters.insert((10, 64, -5));
-        store.dim_waters.insert(pos);
-        store.lavas.insert((10, 64, -5));
-        store.dim_lavas.insert(pos);
+        store.hoppers.insert(pos);
+        store.waters.insert(pos);
+        store.lavas.insert(pos);
+        store.trapped_chest_power.insert(pos, 5);
+        store.light_reveals.entry(DimId::Overworld).or_default().push(Position { x: 10, y: 64, z: -5 });
 
         store.clear_all();
         assert!(store.lightning_rods.is_empty());
@@ -238,9 +241,10 @@ mod world_runtime_store_tests {
         assert!(store.evoker_fangs.is_empty());
         assert!(store.anvil_block_ticks_authoritative.is_empty());
         assert!(store.anvil_fluid_ticks_authoritative.is_empty());
+        assert!(store.hoppers.is_empty());
         assert!(store.waters.is_empty());
-        assert!(store.dim_waters.is_empty());
         assert!(store.lavas.is_empty());
-        assert!(store.dim_lavas.is_empty());
+        assert!(store.trapped_chest_power.is_empty());
+        assert!(store.light_reveals.is_empty());
     }
 }

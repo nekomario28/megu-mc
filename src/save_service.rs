@@ -262,12 +262,21 @@ fn rebuild_derived_indexes() {
             }
         }
     }
-    let water_len = {
-        let mut wtr = waters();
-        for pos in waters_new {
-            wtr.insert(pos);
+    let (water_len, hopper_len, crop_len) = {
+        let mut rt = world_runtime();
+        for (x, y, z) in waters_new {
+            rt.waters.insert((DimId::Overworld, x, y, z));
         }
-        wtr.len()
+        for (x, y, z) in lavas_new {
+            rt.lavas.insert((DimId::Overworld, x, y, z));
+        }
+        for (x, y, z) in hoppers_new {
+            rt.hoppers.insert((DimId::Overworld, x, y, z));
+        }
+        for (key, age) in crops_new {
+            rt.crops.insert(key, age);
+        }
+        (rt.waters.len(), rt.hoppers.len(), rt.crops.len())
     };
     {
         let mut queue = water_queue().lock_unpoison();
@@ -276,37 +285,17 @@ fn rebuild_derived_indexes() {
         }
     }
     {
-        let mut lavas = lavas();
-        for pos in lavas_new {
-            lavas.insert(pos);
-        }
-    }
-    {
         let mut queue = lava_queue().lock_unpoison();
         for pos in lava_sched {
             queue.schedule(pos, 1);
         }
     }
-    let hopper_len = {
-        let mut hh = hoppers().lock_unpoison();
-        for pos in hoppers_new {
-            hh.insert(pos);
-        }
-        hh.len()
-    };
     {
         let mut queue = hopper_queue().lock_unpoison();
         for pos in hopper_sched {
             queue.schedule(pos, 1);
         }
     }
-    let crop_len = {
-        let mut cg = crops();
-        for (key, age) in crops_new {
-            cg.insert(key, age);
-        }
-        cg.len()
-    };
     let cell_len = {
         let mut cells = plugin_cells().lock_unpoison();
         for (key, cell) in cells_new {
@@ -340,7 +329,6 @@ fn clear_live_world_state_for_load() {
     player_sessions().clear_all();
     tags().lock_unpoison().clear();
     attrs().lock_unpoison().clear();
-    live_mob_states().lock_unpoison().clear();
     live_villagers().lock_unpoison().clear();
     saved_raids().lock_unpoison().clear();
     live_raid_mobs().lock_unpoison().clear();
@@ -467,7 +455,6 @@ fn materialize_imported_mobs_for_load() {
         let state = LiveMobState::new(spec.id);
         if state.behavior.is_some() {
             live_mob_states()
-                .lock_unpoison()
                 .insert(eid, state);
         }
         restored_mobs.push(Arc::new(Mob {

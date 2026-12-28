@@ -65,7 +65,7 @@ fn pet_collar_or_parrot_interact(client: &Client, target: i32, slot: i16) -> boo
         // order. Matching by item name — not by registry id — is what keeps a
         // mod's own item from impersonating vanilla seed ids.
         let held_name = item_to_name(item).unwrap_or("air");
-        let mut states = live_mob_states().lock_unpoison();
+        let mut states = live_mob_states();
         let state = states
             .entry(target)
             .or_insert_with(|| LiveMobState::new(mob.etype));
@@ -104,7 +104,7 @@ fn pet_collar_or_parrot_interact(client: &Client, target: i32, slot: i16) -> boo
         // clicker, wearing no body armor and not a baby, takes one
         // `wolf_armor` into `EquipmentSlot.BODY`.
         let owns = {
-            let mut states = live_mob_states().lock_unpoison();
+            let mut states = live_mob_states();
             let state = states
                 .entry(target)
                 .or_insert_with(|| LiveMobState::new(mob.etype));
@@ -126,7 +126,7 @@ fn pet_collar_or_parrot_interact(client: &Client, target: i32, slot: i16) -> boo
         }
     } else if mob.etype == WOLF_ENTITY_TYPE && is_shear_tool(item) {
         let owns = {
-            let states = live_mob_states().lock_unpoison();
+            let states = live_mob_states();
             states.get(&target).is_some_and(|state| {
                 matches!(
                     &state.behavior,
@@ -185,7 +185,7 @@ fn pet_collar_or_parrot_interact(client: &Client, target: i32, slot: i16) -> boo
             }
         }
     } else if let Some(color) = pet_dye_color(item) {
-        let mut states = live_mob_states().lock_unpoison();
+        let mut states = live_mob_states();
         let state = states
             .entry(target)
             .or_insert_with(|| LiveMobState::new(mob.etype));
