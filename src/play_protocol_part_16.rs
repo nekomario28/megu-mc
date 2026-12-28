@@ -20,8 +20,7 @@ fn try_use_block_family(
     };
     let name = reg.name_of(clicked);
     let held_item = me
-        .inv
-        .lock_unpoison()
+        .inv_guard()
         .get(&held_player_menu_slot(held_slot))
         .map(|stack| stack.0)
         .unwrap_or(0);
@@ -301,7 +300,7 @@ fn try_use_block_family(
                         let slot = held_player_menu_slot(held_slot);
                         let mut overflow: Option<Stack> = None;
                         {
-                            let mut inv = me.inv.lock_unpoison();
+                            let mut inv = me.inv_guard();
                             let cur = inv.get(&slot).cloned().unwrap_or_default();
                             if cur.1 <= 1 {
                                 inv.insert(slot, (honey_bottle, 1, Vec::new()));
@@ -760,7 +759,7 @@ fn try_open_storage(me: &Client, (dim, x, y, z): DimBlockPos, clicked: u32) -> b
     }
     let before = chest_opener_snapshot_dim(&audience, &halves);
     close_live_menu(me, false, true);
-    let inv = me.inv.lock_unpoison().clone();
+    let inv = me.inv_guard().clone();
     open_chest_for_client(me, window, anchor, &inv, title);
     sync_chest_openers_dim(&audience, &before);
     // `ChestBlock`/`BarrelBlock`/`ShulkerBoxBlock.useWithoutItem` ->

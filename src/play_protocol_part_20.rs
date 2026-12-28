@@ -49,8 +49,7 @@ fn pet_collar_or_parrot_interact(client: &Client, target: i32, slot: i16) -> boo
         .cloned();
     let Some(mob) = mob else { return false };
     let item = client
-        .inv
-        .lock_unpoison()
+        .inv_guard()
         .get(&slot)
         .map(|stack| stack.0)
         .unwrap_or(0);
@@ -288,8 +287,7 @@ fn mob_bucket_capture_interact(client: &Client, target: i32, slot: i16) -> bool 
         return false;
     }
     let held = client
-        .inv
-        .lock_unpoison()
+        .inv_guard()
         .get(&slot)
         .map(|stack| stack.0);
     if held != name_to_item("water_bucket") {
@@ -403,8 +401,7 @@ fn leash_name_tag_interact(client: &Client, target: i32, slot: i16) -> bool {
         return true;
     }
     let (item, comps) = client
-        .inv
-        .lock_unpoison()
+        .inv_guard()
         .get(&slot)
         .map(|stack| (stack.0, stack.2.clone()))
         .unwrap_or((0, Vec::new()));

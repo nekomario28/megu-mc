@@ -547,7 +547,7 @@ fn use_bed(me: &Arc<Client>, dim: DimId, clicked: (i32, i32, i32)) {
             me.respawn.lock_unpoison().pt =
                 Some((position.0, position.1, position.2, angle));
             me.respawn.lock_unpoison().dim = dim;
-            let inventory = me.inv.lock_unpoison().clone();
+            let inventory = me.inv_guard().clone();
             let mut snapshot = PlayerSave::capture(me, client_dim_pos(me), &inventory);
             snapshot.respawn = Some(SpawnTarget {
                 kind: SpawnTargetKind::Bed,

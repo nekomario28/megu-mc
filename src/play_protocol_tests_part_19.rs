@@ -519,16 +519,14 @@ mod w50_p8_parity_tests {
         let client = Arc::new(client);
         client.gm.set(0);
         client
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .insert(36, (flint, 1, Vec::new()));
         let primed_before = primed().lock_unpoison().len();
 
         let handled = try_use_block_family(&client, DimId::Overworld, (x, y, z), clicked, 0, 3);
         let after_block = block_at_dim(DimId::Overworld, x, y, z);
         let slot_after = client
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .get(&36)
             .cloned();
         let primed_after = primed().lock_unpoison().len();
@@ -570,8 +568,7 @@ mod w50_p8_parity_tests {
         client.gm.set(0);
         *client.pos_guard() = (10.5, 65.0, 12.5, 180.0, 0.0, true);
         client
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .insert(36, (rocket, 4, Vec::new()));
         clients()
             .lock_unpoison()
@@ -588,8 +585,7 @@ mod w50_p8_parity_tests {
         fireworks()
             .retain(|fw| fw.owner != client.eid);
         let remaining = client
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .get(&36)
             .map(|st| st.1);
 

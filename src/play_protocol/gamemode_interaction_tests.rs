@@ -61,14 +61,14 @@ fn creative_cannot_attack_block_items_start_no_destroy() {
     let previous = block_at(x, y, z);
     let now = Instant::now();
     let held_slot = held_player_menu_slot(0);
-    let mut inventory = me.inv.lock_unpoison();
+    let mut inventory = me.inv_guard();
     let default = name_to_item("stone").unwrap();
     *inventory.entry(held_slot).or_insert((default, 1, Vec::new())) = (default, 1, Vec::new());
     drop(inventory);
 
     let dig = |item: Option<&str>| {
         {
-            let mut inventory = me.inv.lock_unpoison();
+            let mut inventory = me.inv_guard();
             match item {
                 Some(name) => {
                     let id = name_to_item(name).expect("held item exists");
@@ -120,7 +120,7 @@ fn creative_cannot_attack_block_items_start_no_destroy() {
     }
     assert!(!dig(None), "the bare hand still breaks a block");
     set_block(x, y, z, previous);
-    me.inv.lock_unpoison().remove(&held_slot);
+    me.inv_guard().remove(&held_slot);
 }
 
 /// The gate is creative-only: a survival player holding the same sword
@@ -141,8 +141,7 @@ fn survival_sword_still_starts_a_destroy() {
     set_block(x, y, z, stone);
     let held_slot = held_player_menu_slot(0);
     let sword = name_to_item("diamond_sword").unwrap();
-    me.inv
-        .lock_unpoison()
+    me.inv_guard()
         .insert(held_slot, (sword, 1, Vec::new()));
     let now = Instant::now();
     let mut cx = PlayPacketContext {
@@ -164,8 +163,7 @@ fn survival_sword_still_starts_a_destroy() {
     let pending = me.actions.lock_unpoison().dig.is_some();
     me.actions.lock_unpoison().dig = None;
     set_block(x, y, z, previous);
-    me.inv
-        .lock_unpoison()
+    me.inv_guard()
         .remove(&held_slot);
     assert!(pending, "a survival sword records a pending dig");
 }
@@ -192,7 +190,7 @@ fn survival_start_then_stop_breaks_the_block() {
     let previous = block_at(x, y, z);
     set_block(x, y, z, stone);
     let held_slot = held_player_menu_slot(0);
-    me.inv.lock_unpoison().insert(
+    me.inv_guard().insert(
         held_slot,
         (name_to_item("diamond_pickaxe").unwrap(), 1, Vec::new()),
     );
@@ -209,8 +207,7 @@ fn survival_start_then_stop_breaks_the_block() {
     let pending = me.actions.lock_unpoison().dig.is_some();
 
     set_block(x, y, z, previous);
-    me.inv
-        .lock_unpoison()
+    me.inv_guard()
         .remove(&held_slot);
     assert!(started, "a survival START records a pending dig");
     assert_eq!(
@@ -329,9 +326,9 @@ fn sneaking_skips_block_use_only_if_either_hand_has_an_item() {
     me.sneaking.set(true);
     assert!(!skip_block_use(&me, 0));
     for slot in [36, OFFHAND_MENU_SLOT] {
-        me.inv.lock_unpoison().insert(slot, stack.clone());
+        me.inv_guard().insert(slot, stack.clone());
         assert!(skip_block_use(&me, 0));
-        me.inv.lock_unpoison().remove(&slot);
+        me.inv_guard().remove(&slot);
     }
     assert!(!skip_block_use(&me, 0));
 }

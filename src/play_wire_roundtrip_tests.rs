@@ -693,7 +693,7 @@ fn c2s_container_click_moves_stack_through_menu() {
     let mut cx = st.context(&me);
     let _ = play_c2s_window_click(&mut cx, &body);
 
-    let cursor = me.cursor.lock_unpoison();
+    let cursor = me.cursor_guard();
     assert_eq!(cursor.0, item, "cursor picked up the input stack");
     assert_eq!(cursor.1, 3);
     drop(cursor);

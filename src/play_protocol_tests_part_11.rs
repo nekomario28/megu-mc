@@ -59,8 +59,7 @@ mod bogged_shear_interact_tests {
             assert_eq!(*cnt, 1);
         }
         let hand = me
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .get(&slot)
             .cloned()
             .unwrap_or((0, 0, Vec::new()));
@@ -81,8 +80,7 @@ mod bogged_shear_interact_tests {
         let creative = play_c2s_use_entity_interact(&me, eid, slot);
         assert!(matches!(creative, PlayPacketControl::Skip));
         let creative_hand = me
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .get(&slot)
             .cloned()
             .unwrap_or((0, 0, Vec::new()));
@@ -170,8 +168,7 @@ mod w24_block_use_and_snow_golem_shear_tests {
             .collect();
         assert!(spawned.contains(&carved_pumpkin));
         let survival_hand = me
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .get(&slot)
             .cloned()
             .unwrap_or((0, 0, Vec::new()));
@@ -187,8 +184,7 @@ mod w24_block_use_and_snow_golem_shear_tests {
             .push(golem2);
         assert!(utility_mob_interact(&me, eid2, slot));
         let creative_hand = me
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .get(&slot)
             .cloned()
             .unwrap_or((0, 0, Vec::new()));

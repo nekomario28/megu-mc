@@ -168,10 +168,9 @@ mod p8a_parity_protocol_tests {
             name: name.to_string(),
             transform: Mutex::new(ClientTransform { dim: DimId::Nether, pos: (0.5, 65.0, 0.5, 0.0, 0.0, true), fall_from: 65.0, lastp: (0.5, 65.0, 0.5) }),
             teleport: Mutex::new(Default::default()),
-            hp: Mutex::new(20.0),
+            vitals: Mutex::new(ClientVitals { hp: 20.0, absorb: 0.0, xp: 0, hurt: ClientHurt { invulnerable: 0, last_hurt: 0.0 }, hunger: ClientHunger { food: 20, sat: 5.0, walk_acc: 0.0 } }),
             sock: Mutex::new(stream),
-            inv: Mutex::new(SlotMap::default()),
-            cursor: Mutex::new((0, 0, Vec::new())),
+            inventory: Mutex::new(ClientInventory { inv: SlotMap::default(), cursor: (0, 0, Vec::new()) }),
             menus: Mutex::new(ClientMenus { drag: (0, Vec::new()), open_chest: None, chest_sync: None, open_furnace: None, craft: SlotMap::default(), craft9: SlotMap::default(), use_on_resend: None }),
             open_table: std::sync::atomic::AtomicBool::new(false),
             actions: Mutex::new(ClientActions { bow_draw: None, dig: None, eat_start: None, last_melee: Instant::now() - Duration::from_secs(10), shield_cd: Instant::now() - Duration::from_secs(10), pearl_cd: Instant::now() - Duration::from_secs(10), portal_at: None, sleeping: None }),
@@ -179,16 +178,12 @@ mod p8a_parity_protocol_tests {
             sprinting: std::sync::atomic::AtomicBool::new(false),
             sneaking: std::sync::atomic::AtomicBool::new(false),
             fall_fly: std::sync::atomic::AtomicBool::new(false),
-            hurt: Mutex::new(ClientHurt { invulnerable: 0, last_hurt: 0.0 }),
             spawn_invulnerable: AtomicI32::new(0),
-            absorb: Mutex::new(0.0),
-            xp: Mutex::new(0),
             skin: Mutex::new(None),
             seen: Mutex::new(EntityIntSet::default()),
             chunks_state: Mutex::new(ClientChunks { chunks: HashSet::from([(-1, -1), (-1, 0), (0, -1), (0, 0)]), gen_sources: GenSources::default(), chunk_warm: HashMap::new() }),
             chunk_ack: Mutex::new(ChunkFeedback::new(1)),
             gm: std::sync::atomic::AtomicU8::new(0),
-            hunger: Mutex::new(ClientHunger { food: 20, sat: 5.0, walk_acc: 0.0 }),
             air: std::sync::atomic::AtomicI32::new(server_ticks(AIR_SUPPLY_GT) as i32),
             armor_pts: std::sync::atomic::AtomicI32::new(0),
             respawn: Mutex::new(ClientRespawn { dim: DimId::Overworld, pt: None }),
@@ -793,10 +788,9 @@ mod parity_58_c2s_tests {
             name: name.to_string(),
             transform: Mutex::new(ClientTransform { dim: DimId::Overworld, pos: (0.5, 65.0, 0.5, 0.0, 0.0, true), fall_from: 65.0, lastp: (0.5, 65.0, 0.5) }),
             teleport: Mutex::new(Default::default()),
-            hp: Mutex::new(20.0),
+            vitals: Mutex::new(ClientVitals { hp: 20.0, absorb: 0.0, xp: 0, hurt: ClientHurt { invulnerable: 0, last_hurt: 0.0 }, hunger: ClientHunger { food: 20, sat: 5.0, walk_acc: 0.0 } }),
             sock: Mutex::new(stream),
-            inv: Mutex::new(SlotMap::default()),
-            cursor: Mutex::new((0, 0, Vec::new())),
+            inventory: Mutex::new(ClientInventory { inv: SlotMap::default(), cursor: (0, 0, Vec::new()) }),
             menus: Mutex::new(ClientMenus { drag: (0, Vec::new()), open_chest: None, chest_sync: None, open_furnace: None, craft: SlotMap::default(), craft9: SlotMap::default(), use_on_resend: None }),
             open_table: std::sync::atomic::AtomicBool::new(false),
             actions: Mutex::new(ClientActions { bow_draw: None, dig: None, eat_start: None, last_melee: Instant::now() - Duration::from_secs(10), shield_cd: Instant::now() - Duration::from_secs(10), pearl_cd: Instant::now() - Duration::from_secs(10), portal_at: None, sleeping: None }),
@@ -804,16 +798,12 @@ mod parity_58_c2s_tests {
             sprinting: std::sync::atomic::AtomicBool::new(false),
             sneaking: std::sync::atomic::AtomicBool::new(false),
             fall_fly: std::sync::atomic::AtomicBool::new(false),
-            hurt: Mutex::new(ClientHurt { invulnerable: 0, last_hurt: 0.0 }),
             spawn_invulnerable: AtomicI32::new(0),
-            absorb: Mutex::new(0.0),
-            xp: Mutex::new(0),
             skin: Mutex::new(None),
             seen: Mutex::new(EntityIntSet::default()),
             chunks_state: Mutex::new(ClientChunks { chunks: HashSet::from([(0, 0)]), gen_sources: GenSources::default(), chunk_warm: HashMap::new() }),
             chunk_ack: Mutex::new(ChunkFeedback::new(1)),
             gm: std::sync::atomic::AtomicU8::new(0),
-            hunger: Mutex::new(ClientHunger { food: 20, sat: 5.0, walk_acc: 0.0 }),
             air: std::sync::atomic::AtomicI32::new(server_ticks(AIR_SUPPLY_GT) as i32),
             armor_pts: std::sync::atomic::AtomicI32::new(0),
             respawn: Mutex::new(ClientRespawn { dim: DimId::Overworld, pt: None }),
@@ -1217,7 +1207,7 @@ mod parity_58_c2s_tests {
         let _guard = world_guard();
         let (me, _peer) = p58_client("P58Book", 58005);
         // Raw slot 0 -> window slot 36.
-        me.inv.lock_unpoison().insert(36, (1091, 1, Vec::new()));
+        me.inv_guard().insert(36, (1091, 1, Vec::new()));
         let book = EditBookUpdate {
             slot: 0,
             pages: vec!["p1".to_string(), "p2".to_string()],
@@ -1225,7 +1215,7 @@ mod parity_58_c2s_tests {
         };
         c2s_apply_edit_book(&me, &book);
         {
-            let inv = me.inv.lock_unpoison();
+            let inv = me.inv_guard();
             let (item, _count, comps) = inv.get(&36).expect("book still there");
             assert_eq!(*item, 1091, "unsigned stays writable_book");
             assert_eq!(comps.len(), 1);
@@ -1238,20 +1228,20 @@ mod parity_58_c2s_tests {
         };
         c2s_apply_edit_book(&me, &sign);
         {
-            let inv = me.inv.lock_unpoison();
+            let inv = me.inv_guard();
             let (item, _count, comps) = inv.get(&36).expect("signed book");
             assert_eq!(*item, 1092, "title signs into written_book");
             assert_eq!(comps[0].0, 34, "written_book_content");
         }
         // A written book is immutable: a further edit must not rewrite it.
-        let before = me.inv.lock_unpoison().get(&36).cloned();
+        let before = me.inv_guard().get(&36).cloned();
         let again = EditBookUpdate {
             slot: 0,
             pages: vec!["hack".to_string()],
             title: None,
         };
         c2s_apply_edit_book(&me, &again);
-        assert_eq!(me.inv.lock_unpoison().get(&36).cloned(), before);
+        assert_eq!(me.inv_guard().get(&36).cloned(), before);
     }
 
     /// `teleport_to_entity` (0x37) resolves a target player to a same-dimension
@@ -1338,7 +1328,7 @@ mod parity_58_c2s_tests {
         let _keep = P58Guard::take(&["enderPearlsVanishOnDeath"]);
         let (me, _peer) = p58_client("P58Pearl", 58010);
         me.gm.set(3); // spectator: early return after pearl cleanup
-        *me.hp.lock_unpoison() = 0.0;
+        *me.hp_guard() = 0.0;
         pearls().lock_unpoison().push(Pearl {
             eid: 99001,
             owner: me.eid,

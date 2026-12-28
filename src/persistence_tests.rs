@@ -951,14 +951,13 @@ fn playerdata_export_writes_the_live_online_state_over_the_stale_snapshot() {
     live.uuid = uuid;
     *live.pos_guard() = (100.5, 70.0, -200.5, 90.0, -5.0, true);
     *live.dim_guard() = DimId::Nether;
-    *live.hp.lock_unpoison() = 17.0;
-    live.hunger.lock_unpoison().food = 11;
-    *live.absorb.lock_unpoison() = 6.0;
+    *live.hp_guard() = 17.0;
+    live.hunger_guard().food = 11;
+    *live.absorb_guard() = 6.0;
     live.gm.set(1);
-    *live.xp.lock_unpoison() = 55;
-    live.hunger.lock_unpoison().sat = 3.5;
-    live.inv
-        .lock_unpoison()
+    *live.xp_guard() = 55;
+    live.hunger_guard().sat = 3.5;
+    live.inv_guard()
         .insert(36i16, (sword, 1u8, Vec::new()));
     let live = std::sync::Arc::new(live);
     clients()

@@ -204,8 +204,7 @@ fn player_has_levitation(me: &Client) -> bool {
 /// a glide that is already up.
 fn can_glide(me: &Client) -> bool {
     let chest = me
-        .inv
-        .lock_unpoison()
+        .inv_guard()
         .get(&6)
         .cloned()
         .unwrap_or((0, 0, Vec::new()));
@@ -1046,7 +1045,7 @@ fn consume_one_held_item(me: &Client, held_slot: i16) -> bool {
         return true;
     }
     let key = held_player_menu_slot(held_slot);
-    let mut inv = me.inv.lock_unpoison();
+    let mut inv = me.inv_guard();
     let Some((item, count, comps)) = inv.get(&key).cloned() else { return false };
     if count == 0 { return false; }
     if count == 1 {
@@ -1085,7 +1084,7 @@ fn with_inventory_resync<R>(me: &Client, f: impl FnOnce() -> R) -> R {
             });
         }
     }
-    let before = me.inv.lock_unpoison().clone();
+    let before = me.inv_guard().clone();
     let prev = WINDOW0_SYNCED.with(|cell| cell.borrow_mut().replace((me.eid, Vec::new())));
     let guard = SyncGuard(prev);
     let out = f();
@@ -1096,7 +1095,7 @@ fn with_inventory_resync<R>(me: &Client, f: impl FnOnce() -> R) -> R {
             .unwrap_or_default()
     });
     drop(guard);
-    let after = me.inv.lock_unpoison().clone();
+    let after = me.inv_guard().clone();
     let slots: std::collections::BTreeSet<i16> = before.keys().chain(after.keys()).copied().collect();
     for slot in slots {
         if before.get(&slot) == after.get(&slot) {
@@ -1121,12 +1120,12 @@ fn player_give_or_drop_dim(me: &Client, mut stack: Stack) {
     let dim = *me.dim_guard();
     let selected = me.held.get();
     let creative = me.gm.get() == 1;
-    let before = me.inv.lock_unpoison().clone();
+    let before = me.inv_guard().clone();
     {
-        let mut inv = me.inv.lock_unpoison();
+        let mut inv = me.inv_guard();
         pickup_into_inventory(&mut inv, held_player_menu_slot(selected), creative, &mut stack);
     }
-    let after = me.inv.lock_unpoison().clone();
+    let after = me.inv_guard().clone();
     sync_inventory_changes(me, &before, &after);
     if stack.1 > 0 {
         let (x, y, z, ..) = *me.pos_guard();
@@ -1303,8 +1302,7 @@ fn try_tool_block_use(
     use megu_core::dye_and_items::{tool_block_transform, ToolAction};
     let menu_slot = held_player_menu_slot(held_slot);
     let stack = me
-        .inv
-        .lock_unpoison()
+        .inv_guard()
         .get(&menu_slot)
         .cloned();
     let Some((item, _, _)) = stack else {
@@ -1461,8 +1459,7 @@ fn play_c2s_use_item_for_hand_inner(
         let slot = if hand == 1 { OFFHAND_MENU_SLOT } else { held_player_menu_slot(*cx.held_slot) };
         let held_item = cx
             .me
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .get(&slot)
             .map_or(0, |stack| stack.0);
         if live_mod_dispatch_item_use_pre(dim, held_item, u8::try_from(hand).unwrap_or(0), cx.me.eid)
@@ -1476,7 +1473,7 @@ fn play_c2s_use_item_for_hand_inner(
         return play_c2s_use_item(cx, body);
     }
     if !cx.me.is_spectator() {
-        let item = cx.me.inv.lock_unpoison()
+        let item = cx.me.inv_guard()
             .get(&OFFHAND_MENU_SLOT).map(|stack| stack.0);
         if item.is_some_and(|item| item_to_name(item) == Some("written_book")) {
             if let Some((id, payload)) = encode_play_open_book(hand as u8) {
@@ -1492,7 +1489,7 @@ fn skip_block_use(me: &Client, hotbar: i16) -> bool {
     if !me.sneaking.get() {
         return false;
     }
-    let inv = me.inv.lock_unpoison();
+    let inv = me.inv_guard();
     [held_player_menu_slot(hotbar), OFFHAND_MENU_SLOT]
         .iter()
         .any(|slot| inv.get(slot).is_some_and(|stack| stack.0 != 0 && stack.1 > 0))
@@ -1633,7 +1630,7 @@ const CAKE_SLICE_SATURATION: f32 = 0.4;
 /// never gets past the interaction gate above — and `needsFood` is `food < 20`.
 fn player_can_eat(me: &Client) -> bool {
     me.gm.get() == 1
-        || me.hunger.lock_unpoison().food < 20
+        || me.hunger_guard().food < 20
 }
 
 /// The `minecraft:cake` state carrying `bites`. `CandleCakeBlock.useWithoutItem`
@@ -1669,8 +1666,7 @@ fn try_place_candle_on_cake(
         return false;
     }
     let held_item = me
-        .inv
-        .lock_unpoison()
+        .inv_guard()
         .get(&held_player_menu_slot(held_slot))
         .map(|stack| stack.0)
         .unwrap_or(0);
@@ -1741,14 +1737,14 @@ fn try_eat_cake(me: &Arc<Client>, dim: DimId, pos: BlockPos, state: u32) -> bool
     // resulting food level. Food is locked before saturation everywhere else in
     // the tick, and this path keeps that order.
     {
-        let mut hunger = me.hunger.lock_unpoison();
+        let mut hunger = me.hunger_guard();
         hunger.food = (hunger.food + CAKE_SLICE_FOOD).min(20);
         hunger.sat = (hunger.sat + CAKE_SLICE_SATURATION).min(hunger.food as f32);
     }
-    let hp = *me.hp.lock_unpoison();
+    let pkt = me.health_pkt();
     {
         let mut sock = me.sock.lock_unpoison();
-        let _ = send_packet(&mut sock, 0x5d, health_pkt_c(hp, me));
+        let _ = send_packet(&mut sock, 0x5d, pkt);
     }
     let next = if bites < CAKE_MAX_BITES {
         cake_state_with_bites(reg, bites + 1)

@@ -3673,7 +3673,7 @@ fn run_clear_command_parity(args: &[&str], me: Option<&Arc<Client>>) -> String {
     for t in &targets {
         if let Some(c) = cls.iter().find(|c| c.eid.to_string() == *t) {
             matched_players.push(c.name.clone());
-            let mut inv = c.inv.lock_unpoison();
+            let mut inv = c.inv_guard();
             let keys: Vec<i16> = inv
                 .iter()
                 .filter(|(_, stack)| {
@@ -6404,8 +6404,7 @@ impl AdvPlayerFacts {
         let (x, y, z, ..) = *client.pos_guard();
         let mut items: HashMap<i64, i32> = HashMap::new();
         for stack in client
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .values()
         {
             if stack.1 > 0 {
@@ -11584,8 +11583,7 @@ fn loot_source_tool(tool: Option<&str>, me: Option<&Arc<Client>>) -> Option<Stac
                 held_player_menu_slot(client.held.get())
             };
             let stack = client
-                .inv
-                .lock_unpoison()
+                .inv_guard()
                 .get(&slot)
                 .cloned();
             // A bare hand is an empty stack, which is still an *absent* TOOL
@@ -11979,7 +11977,7 @@ fn loot_roll_source(
 /// partial stack first, then hotbar (36-44) before the main inventory (9-35).
 fn loot_give_stack(client: &Arc<Client>, stack: &Stack) {
     let (item, cnt, comps) = stack;
-    let mut inv = client.inv.lock_unpoison();
+    let mut inv = client.inv_guard();
     let slot: i16 = (36..=44i16)
         .chain(9..=35)
         .find(|sl| {
@@ -12238,7 +12236,7 @@ fn run_loot_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> St
                             let Some(slot) = loot_slot_of(&spec, c.held.get()) else { continue };
                             let clamped = make_clamped_stack(st.0, u32::from(st.1), st.2.clone());
                             {
-                                let mut inv = c.inv.lock_unpoison();
+                                let mut inv = c.inv_guard();
                                 inv.insert(slot, clamped.clone());
                                 c.armor_pts.set(armor_pts_of(&inv));
                             }
@@ -13751,7 +13749,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     c.respawn.lock_unpoison().pt = Some((x, y, z, yaw));
                     c.respawn.lock_unpoison().dim = dim;
                     {
-                        let inventory = c.inv.lock_unpoison().clone();
+                        let inventory = c.inv_guard().clone();
                         let mut snapshot = PlayerSave::capture(c, client_dim_pos(c), &inventory);
                         snapshot.respawn = Some(SpawnTarget {
                             kind: SpawnTargetKind::Legacy,
@@ -14847,11 +14845,11 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     let max_stack = item_stack_max(item, &comps).clamp(1, i64::from(u8::MAX)) as u8;
                     let dim = *c.dim_guard();
                     let selected = held_player_menu_slot(c.held.get());
-                    let before = c.inv.lock_unpoison().clone();
+                    let before = c.inv_guard().clone();
                     let mut remaining = cnt;
                     let mut overflow: Vec<Stack> = Vec::new();
                     {
-                        let mut inv = c.inv.lock_unpoison();
+                        let mut inv = c.inv_guard();
                         while remaining > 0 {
                             let piece = remaining.min(u32::from(max_stack)) as u8;
                             remaining -= u32::from(piece);
@@ -14862,7 +14860,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                             }
                         }
                     }
-                    let after = c.inv.lock_unpoison().clone();
+                    let after = c.inv_guard().clone();
                     sync_inventory_changes(c, &before, &after);
                     if !overflow.is_empty() {
                         let (px, py, pz, ..) = *c.pos_guard();
@@ -14949,7 +14947,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                 for t in &targets {
                     let Some(c) = cls.iter().find(|c| c.eid.to_string() == *t) else { continue };
                     let slot = 36 + c.held.get();
-                    let mut inv = c.inv.lock_unpoison();
+                    let mut inv = c.inv_guard();
                     let Some(st) = inv.get_mut(&slot) else { continue };
                     if !enchant_applicable(st.0, eid) { continue }
                     let cur = enchantments_get(&st.2);
@@ -15145,8 +15143,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                                             s_slot_sp,
                                             c.held.get(),
                                         )?;
-                                        c.inv
-                                            .lock_unpoison()
+                                        c.inv_guard()
                                             .get(&sl)
                                             .cloned()
                                     })
@@ -15221,7 +15218,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                                 continue;
                             }
                             {
-                                let mut inv = c.inv.lock_unpoison();
+                                let mut inv = c.inv_guard();
                                 if item == 0 || cnt == 0 {
                                     inv.remove(&slot);
                                 } else {
@@ -15455,7 +15452,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                                     continue;
                                 }
                                 {
-                                    let mut inv = c.inv.lock_unpoison();
+                                    let mut inv = c.inv_guard();
                                     if item == 0 || cnt == 0 {
                                         inv.remove(&slot);
                                     } else {
@@ -15560,7 +15557,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                                 }
                                 client_snapshot().into_iter().find(|c| c.eid.to_string() == *t).and_then(|c| {
                                     let slot = slot_of(s_slot_sp, c.held.get())?;
-                                    c.inv.lock_unpoison().get(&slot).cloned()
+                                    c.inv_guard().get(&slot).cloned()
                                 })
                             })
                         } else {
@@ -15780,8 +15777,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                                 let Some(c) = cls.iter().find(|c| c.eid.to_string() == *t) else { continue };
                                 let Some(slot) = slot_of(slot_sp, c.held.get()) else { continue };
                                 let current = c
-                                    .inv
-                                    .lock_unpoison()
+                                    .inv_guard()
                                     .get(&slot)
                                     .cloned();
                                 let Some(current) = current else { continue };
@@ -15793,7 +15789,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                                     Err(message) => return message,
                                 };
                                 {
-                                    let mut inv = c.inv.lock_unpoison();
+                                    let mut inv = c.inv_guard();
                                     if next.0 == 0 {
                                         inv.remove(&slot);
                                     } else {
@@ -16597,7 +16593,7 @@ fn run_clear_command_v26(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) 
             continue;
         };
         matched_players.push(c.name.clone());
-        let mut inv = c.inv.lock_unpoison();
+        let mut inv = c.inv_guard();
         let keys: Vec<i16> = inv
             .iter()
             .filter(|(_, stack)| {
@@ -18231,8 +18227,7 @@ mod p5f_parity_tests {
             "Gave 1 item stack(s)"
         );
         assert!(c
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .values()
             .any(|(it, cnt, _)| *it == diamond && *cnt == 1));
 
@@ -18247,7 +18242,7 @@ mod p5f_parity_tests {
         );
         let held = 36 + c.held.get();
         assert_eq!(
-            c.inv.lock_unpoison().get(&held).map(|s| (s.0, s.1)),
+            c.inv_guard().get(&held).map(|s| (s.0, s.1)),
             Some((emerald, 1))
         );
         clients().lock_unpoison().remove_by_eid(c.eid);
@@ -19182,7 +19177,7 @@ mod issue225_parity_tests {
             "Replaced item on 1 target(s)"
         );
         {
-            let inv = client.inv.lock_unpoison();
+            let inv = client.inv_guard();
             assert_eq!(inv.get(&36).map(|s| (s.0, s.1)), Some((stone, 1)));
             assert_eq!(inv.get(&9).map(|s| (s.0, s.1)), Some((dirt, 1)));
             assert_eq!(inv.get(&10).map(|s| (s.0, s.1)), Some((stone, 2)));
@@ -19733,7 +19728,7 @@ mod issue225_parity_tests {
             .push(client.clone());
         let stone = name_to_item("stone").unwrap();
         {
-            let mut inv = client.inv.lock_unpoison();
+            let mut inv = client.inv_guard();
             inv.insert(
                 10,
                 (
@@ -19754,7 +19749,7 @@ mod issue225_parity_tests {
             "Cleared 4 item(s)"
         );
         {
-            let inv = client.inv.lock_unpoison();
+            let inv = client.inv_guard();
             assert_eq!(inv.get(&10).map(|s| s.1), Some(4), "dry count kept the stack");
             assert_eq!(inv.get(&11).map(|s| s.1), Some(2));
         }
@@ -19774,7 +19769,7 @@ mod issue225_parity_tests {
             "Cleared 4 item(s)"
         );
         {
-            let inv = client.inv.lock_unpoison();
+            let inv = client.inv_guard();
             assert!(!inv.contains_key(&10));
             assert_eq!(inv.get(&11).map(|s| s.1), Some(2));
         }
@@ -19796,14 +19791,14 @@ mod issue225_parity_tests {
         clients()
             .lock_unpoison()
             .push(client.clone());
-        *client.hp.lock_unpoison() = 20.0;
+        *client.hp_guard() = 20.0;
 
         assert_eq!(
             c225_run(&ctx, "/damage c225-dmg 5 generic at 0 64 0"),
             "Applied 5 damage to 1 target(s)"
         );
-        assert!(*client.hp.lock_unpoison() < 20.0);
-        *client.hp.lock_unpoison() = 20.0;
+        assert!(*client.hp_guard() < 20.0);
+        *client.hp_guard() = 20.0;
         assert_eq!(
             c225_run(&ctx, "/damage c225-dmg 5 generic by c225-dmg"),
             "Applied 5 damage to 1 target(s)"
@@ -20724,7 +20719,7 @@ mod audit1_advancement_tests {
             "an item predicate cannot be satisfied without the item in inventory"
         );
         let (client, _rx) = client_pair();
-        client.inv.lock_unpoison().insert(
+        client.inv_guard().insert(
             36,
             (name_to_item("stone").unwrap(), 1, Vec::new()),
         );
@@ -20823,8 +20818,7 @@ mod audit1_advancement_tests {
                 .cloned();
             let Some(client) = client else { return };
             client
-                .inv
-                .lock_unpoison()
+                .inv_guard()
                 .insert(36, (dirt, 64, Vec::new()));
             adv_event(pname, "inventory_changed", None);
             assert!(
@@ -20832,8 +20826,7 @@ mod audit1_advancement_tests {
                 "the criterion names the crafting table, not any item"
             );
             client
-                .inv
-                .lock_unpoison()
+                .inv_guard()
                 .insert(37, (table, 1, Vec::new()));
             adv_event(pname, "inventory_changed", None);
             assert!(

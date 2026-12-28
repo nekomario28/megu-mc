@@ -414,7 +414,7 @@
             let reg = crate::block_registry::breg().unwrap();
             let (me, _peer) = loopback_client("vanillaend1", 0x7a01);
             me.gm.set(0);
-            me.inv.lock_unpoison().insert(36, (1006, 1, Vec::new()));
+            me.inv_guard().insert(36, (1006, 1, Vec::new()));
             let mut cells = DimCells::new();
 
             // A complete 12th-eye ring: every edge frame eyed but one.
@@ -445,7 +445,7 @@
                 "the clicked frame gained its eye"
             );
             assert!(
-                !me.inv.lock_unpoison().contains_key(&36),
+                !me.inv_guard().contains_key(&36),
                 "survival consumes the placed eye"
             );
 
@@ -460,7 +460,7 @@
                 &[(1, 0), (2, 0)],
                 false,
             );
-            me.inv.lock_unpoison().insert(36, (1006, 1, Vec::new()));
+            me.inv_guard().insert(36, (1006, 1, Vec::new()));
             assert!(try_insert_ender_eye(
                 &me,
                 DimId::Overworld,
@@ -485,7 +485,7 @@
             // frame still cannot light it.
             let mut cells = DimCells::new();
             end_portal_ring(&mut cells, DimId::Overworld, 300, 60, 300, &[(1, 0)], true);
-            me.inv.lock_unpoison().insert(36, (1006, 1, Vec::new()));
+            me.inv_guard().insert(36, (1006, 1, Vec::new()));
             assert!(try_insert_ender_eye(
                 &me,
                 DimId::Overworld,
@@ -595,15 +595,15 @@
             let _guard = world_guard();
             let (me, _peer) = loopback_client("vanillaend3", 0x7a03);
             assert!(!try_use_ender_eye(&me, 0, 9), "empty hand is not an eye use");
-            me.inv.lock_unpoison().insert(36, (993, 3, Vec::new()));
+            me.inv_guard().insert(36, (993, 3, Vec::new()));
             assert!(!try_use_ender_eye(&me, 0, 9), "a pearl stack is not an eye use");
-            me.inv.lock_unpoison().insert(36, (1006, 3, Vec::new()));
+            me.inv_guard().insert(36, (1006, 3, Vec::new()));
             *me.dim_guard() = DimId::Nether;
             let eyes0 = eyes().lock_unpoison().len();
             assert!(try_use_ender_eye(&me, 0, 9), "the eye use is still handled");
             assert_eq!(eyes().lock_unpoison().len(), eyes0, "no eye spawns in the Nether");
             assert_eq!(
-                me.inv.lock_unpoison().get(&36).map(|s| s.1),
+                me.inv_guard().get(&36).map(|s| s.1),
                 Some(3),
                 "a dim-gated use keeps its item"
             );
@@ -987,8 +987,7 @@
             let _guard = world_guard();
             let (me, mut peer) = loopback_client("vanillachorus1", 0x7a12);
             let fruit = name_to_item("chorus_fruit").unwrap();
-            me.inv
-                .lock_unpoison()
+            me.inv_guard()
                 .insert(36, (fruit, 1, Vec::new()));
             *me.dim_guard() = DimId::End;
             *me.pos_guard() =
@@ -1031,8 +1030,7 @@
             });
             assert!(cooldown, "the 20-tick cooldown packet rides the wire");
             // Inside the cooldown a second fruit does nothing.
-            me.inv
-                .lock_unpoison()
+            me.inv_guard()
                 .insert(36, (fruit, 1, Vec::new()));
             let before = *me.pos_guard();
             air_use_item(&me, 0, 0, None, true);
@@ -1043,8 +1041,7 @@
                 "a cooling-down fruit cannot teleport"
             );
             assert_eq!(
-                me.inv
-                    .lock_unpoison()
+                me.inv_guard()
                     .get(&36)
                     .map(|s| s.1),
                 Some(1),
@@ -1409,7 +1406,7 @@
                 .lock_unpoison()
                 .remove(&me.uuid);
             me.respawn.lock_unpoison().pt = None;
-            *me.hp.lock_unpoison() = 0.0;
+            *me.hp_guard() = 0.0;
             // An unforced target on a solid block: no bed, no anchor, no fallback.
             let stone = SpawnTarget {
                 kind: SpawnTargetKind::Legacy,
@@ -1418,7 +1415,7 @@
                 angle: 0.0,
                 forced: false,
             };
-            let inventory = me.inv.lock_unpoison().clone();
+            let inventory = me.inv_guard().clone();
             let mut snapshot = PlayerSave::capture(&me, client_dim_pos(&me), &inventory);
             snapshot.respawn = Some(stone);
             saved_players()
@@ -1508,7 +1505,7 @@
                     "3",
                 ),
             );
-            let inventory = me.inv.lock_unpoison().clone();
+            let inventory = me.inv_guard().clone();
             let mut snapshot = PlayerSave::capture(&me, client_dim_pos(&me), &inventory);
             snapshot.respawn = Some(SpawnTarget {
                 kind: SpawnTargetKind::Anchor,
@@ -1813,16 +1810,14 @@
             let (me, peer) = loopback_client(name, eid);
             me.gm.set(gm);
             let held_slot = me.held.get();
-            me.inv
-                .lock_unpoison()
+            me.inv_guard()
                 .insert(held_player_menu_slot(held_slot), (item, 1, comps));
             (me, peer)
         }
 
         fn held_damage(me: &Client) -> Option<i64> {
             let held_slot = me.held.get();
-            me.inv
-                .lock_unpoison()
+            me.inv_guard()
                 .get(&held_player_menu_slot(held_slot))
                 .and_then(|s| comp_varint(&s.2, COMP_DAMAGE))
         }
@@ -1868,7 +1863,7 @@
                 840,
                 vec![(COMP_MAX_DAMAGE, varint(100)), (COMP_DAMAGE, varint(0))],
             );
-            let walk_before = me.hunger.lock_unpoison().walk_acc;
+            let walk_before = me.hunger_guard().walk_acc;
             let stat_before = mined_stat(&me, reg.block_id_of(stone).unwrap_or(-1));
             finish_block_break(&me, DimId::Overworld, x, y, z, stone);
             assert_eq!(block_at(x, y, z), reg.state_of("minecraft:air", None));
@@ -1882,7 +1877,7 @@
                 "Stats.BLOCK_MINED increments once"
             );
             assert!(
-                (me.hunger.lock_unpoison().walk_acc - walk_before
+                (me.hunger_guard().walk_acc - walk_before
                     - 0.005)
                     .abs()
                     < 1e-6,
@@ -1920,7 +1915,7 @@
                 "creative break spawns no drops"
             );
             assert_eq!(
-                me.hunger.lock_unpoison().walk_acc,
+                me.hunger_guard().walk_acc,
                 0.0,
                 "creative break adds no exhaustion"
             );
@@ -2026,8 +2021,7 @@
             .enumerate()
         {
             let item = name_to_item(name).unwrap();
-            me.inv
-                .lock_unpoison()
+            me.inv_guard()
                 .insert(held_player_menu_slot(slot as i16), (item, 1, Vec::new()));
         }
         me.gm.set(0);

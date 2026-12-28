@@ -127,10 +127,9 @@
             name: name.to_string(),
             transform: Mutex::new(ClientTransform { dim: DimId::Overworld, pos: (0.5, 65.0, 0.5, 0.0, 0.0, true), fall_from: 65.0, lastp: (0.5, 65.0, 0.5) }),
             teleport: Mutex::new(Default::default()),
-            hp: Mutex::new(20.0),
+            vitals: Mutex::new(ClientVitals { hp: 20.0, absorb: 0.0, xp: 0, hurt: ClientHurt { invulnerable: 0, last_hurt: 0.0 }, hunger: ClientHunger { food: 20, sat: 5.0, walk_acc: 0.0 } }),
             sock: Mutex::new(stream),
-            inv: Mutex::new(SlotMap::default()),
-            cursor: Mutex::new((0, 0, Vec::new())),
+            inventory: Mutex::new(ClientInventory { inv: SlotMap::default(), cursor: (0, 0, Vec::new()) }),
             menus: Mutex::new(ClientMenus { drag: (0, Vec::new()), open_chest: None, chest_sync: None, open_furnace: None, craft: SlotMap::default(), craft9: SlotMap::default(), use_on_resend: None }),
             open_table: std::sync::atomic::AtomicBool::new(false),
             actions: Mutex::new(ClientActions { bow_draw: None, dig: None, eat_start: None, last_melee: Instant::now() - Duration::from_secs(10), shield_cd: Instant::now() - Duration::from_secs(10), pearl_cd: Instant::now() - Duration::from_secs(10), portal_at: None, sleeping: None }),
@@ -138,16 +137,12 @@
             sprinting: std::sync::atomic::AtomicBool::new(false),
             sneaking: std::sync::atomic::AtomicBool::new(false),
             fall_fly: std::sync::atomic::AtomicBool::new(false),
-            hurt: Mutex::new(ClientHurt { invulnerable: 0, last_hurt: 0.0 }),
             spawn_invulnerable: AtomicI32::new(0),
-            absorb: Mutex::new(0.0),
-            xp: Mutex::new(0),
             skin: Mutex::new(None),
             seen: Mutex::new(EntityIntSet::default()),
             chunks_state: Mutex::new(ClientChunks { chunks: HashSet::from([(-1, -1), (-1, 0), (0, -1), (0, 0)]), gen_sources: GenSources::default(), chunk_warm: HashMap::new() }),
             chunk_ack: Mutex::new(ChunkFeedback::new(1)),
             gm: std::sync::atomic::AtomicU8::new(0),
-            hunger: Mutex::new(ClientHunger { food: 20, sat: 5.0, walk_acc: 0.0 }),
             air: std::sync::atomic::AtomicI32::new(server_ticks(AIR_SUPPLY_GT) as i32),
             armor_pts: std::sync::atomic::AtomicI32::new(0),
             respawn: Mutex::new(ClientRespawn { dim: DimId::Overworld, pt: None }),
@@ -278,7 +273,7 @@
             name_to_item("iron_helmet").unwrap(),
         );
         {
-            let mut inv = me.inv.lock_unpoison();
+            let mut inv = me.inv_guard();
             inv.insert(36, (sword, 1, Vec::new())); // selected hotbar
             inv.insert(45, (shield, 1, Vec::new())); // offhand
             inv.insert(5, (helm, 1, Vec::new()));
@@ -1129,14 +1124,13 @@
             .push(me.clone());
         let dirt = name_to_item("dirt").unwrap();
         // items index 20 == menu slot 20 (main inventory); hotbar is empty.
-        me.inv
-            .lock_unpoison()
+        me.inv_guard()
             .insert(20, (dirt, 7, Vec::new()));
         let mut held = 0i16;
         pick_item(&me, &mut held, 20);
         assert_eq!(held, 0, "empty hotbar keeps the held slot");
         {
-            let inv = me.inv.lock_unpoison();
+            let inv = me.inv_guard();
             assert_eq!(inv.get(&36), Some(&(dirt, 7, Vec::new())));
             assert!(
                 inv.get(&20).is_none_or(|st| st.1 == 0),
@@ -1173,7 +1167,7 @@
         let dirt = name_to_item("dirt").unwrap();
         let stone = 1;
         {
-            let mut inv = me.inv.lock_unpoison();
+            let mut inv = me.inv_guard();
             for i in 0..9i16 {
                 inv.insert(held_player_menu_slot(i), (dirt, 1, Vec::new()));
             }
@@ -1183,7 +1177,7 @@
         pick_item(&me, &mut held, 15);
         assert_eq!(held, 2, "full plain hotbar falls back to held");
         {
-            let inv = me.inv.lock_unpoison();
+            let inv = me.inv_guard();
             assert_eq!(inv.get(&38), Some(&(stone, 4, Vec::new())));
             assert_eq!(inv.get(&15), Some(&(dirt, 1, Vec::new())));
         }
@@ -1223,7 +1217,7 @@
             pick_item(&me, &mut held, bad);
         }
         assert_eq!(held, 6);
-        assert!(me.inv.lock_unpoison().is_empty());
+        assert!(me.inv_guard().is_empty());
         assert!(fr.next().is_none(), "no resync for bad slots");
     }
 
@@ -1288,8 +1282,7 @@
         let inv_slot = 38;
         let mut fr = FrameReader::new(&mut peer);
         let give = |item, count| {
-            me.inv
-                .lock_unpoison()
+            me.inv_guard()
                 .insert(inv_slot, (item, count, Vec::new()));
         };
         let empty = (0, 0, Vec::new());
@@ -1299,7 +1292,7 @@
         assert!(use_sign_item(&me, DimId::Overworld, sx, sy, sz, held_slot, 1));
         let remaining = (red, 1, Vec::new());
         assert_eq!(
-            me.inv.lock_unpoison().get(&inv_slot),
+            me.inv_guard().get(&inv_slot),
             Some(&remaining)
         );
         assert_sign_slot(&mut fr, inv_slot, &remaining);
@@ -1349,7 +1342,7 @@
         give(1221, 1);
         assert!(use_sign_item(&me, DimId::Overworld, sx, sy, sz, held_slot, 5));
         assert_sign_slot(&mut fr, inv_slot, &empty);
-        assert!(!me.inv.lock_unpoison().contains_key(&inv_slot));
+        assert!(!me.inv_guard().contains_key(&inv_slot));
         assert!(sign_meta_at(DimId::Overworld, sx, sy, sz).is_waxed);
         let (id, body) = fr.next().expect("0x07 after wax");
         assert_eq!(id, 0x07);
@@ -1399,14 +1392,12 @@
         *me.pos_guard() =
             (12.5, 71.0, 15.5, 0.0, 0.0, true);
         let red = name_to_item("red_dye").unwrap();
-        me.inv
-            .lock_unpoison()
+        me.inv_guard()
             .insert(36, (red, 1, Vec::new()));
         assert!(!use_sign_item(&me, DimId::Overworld, sx, sy, sz, 0, 1));
         // A non-applicator item also falls through.
         let dirt = name_to_item("dirt").unwrap();
-        me.inv
-            .lock_unpoison()
+        me.inv_guard()
             .insert(36, (dirt, 1, Vec::new()));
         assert!(!use_sign_item(&me, DimId::Overworld, sx, sy, sz, 0, 2));
         // With text present, re-dyeing the same color is a no-op -> false.
@@ -1416,12 +1407,10 @@
                 sign.front_lines = ["hi".to_string(), String::new(), String::new(), String::new()];
             });
         let red = name_to_item("red_dye").unwrap();
-        me.inv
-            .lock_unpoison()
+        me.inv_guard()
             .insert(36, (red, 1, Vec::new()));
         assert!(use_sign_item(&me, DimId::Overworld, sx, sy, sz, 0, 3));
-        me.inv
-            .lock_unpoison()
+        me.inv_guard()
             .insert(36, (red, 1, Vec::new()));
         assert!(!use_sign_item(&me, DimId::Overworld, sx, sy, sz, 0, 4));
         set_block_dim(DimId::Overworld, sx, sy, sz, 0);
@@ -1533,7 +1522,7 @@
         let item = name_to_item("oak_sign").expect("oak_sign item");
         let (me, _peer) = crate::effect_tests::client_pair();
         let me = Arc::new(me);
-        me.inv.lock_unpoison().insert(
+        me.inv_guard().insert(
             held_player_menu_slot(0),
             (item, 1, vec![(COMP_BLOCK_ENTITY_DATA, payload)]),
         );
@@ -1672,16 +1661,14 @@
                 sign_meta_update(DimId::Overworld, sx, sy, sz, |meta| {
                     meta.front.has_glowing_text = glowing;
                 });
-                me.inv
-                    .lock_unpoison()
+                me.inv_guard()
                     .insert(36, (item, 3, Vec::new()));
                 assert!(
                     !use_sign_item(&me, DimId::Overworld, sx, sy, sz, 0, 1),
                     "gm={gm} must not apply item {item} to sign"
                 );
                 assert_eq!(
-                    me.inv
-                        .lock_unpoison()
+                    me.inv_guard()
                         .get(&36)
                         .map(|&(id, count, _)| (id, count)),
                     Some((item, 3))
@@ -1695,14 +1682,12 @@
 
         // Creative (gm=1) applies honeycomb without consuming the stack.
         me.gm.set(1);
-        me.inv
-            .lock_unpoison()
+        me.inv_guard()
             .insert(36, (1221, 2, Vec::new()));
         assert!(use_sign_item(&me, DimId::Overworld, sx, sy, sz, 0, 2));
         assert!(sign_meta_at(DimId::Overworld, sx, sy, sz).is_waxed);
         assert_eq!(
-            me.inv
-                .lock_unpoison()
+            me.inv_guard()
                 .get(&36)
                 .map(|&(id, count, _)| (id, count)),
             Some((1221, 2))

@@ -467,11 +467,11 @@ fn play_c2s_client_command(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPack
     } else if action == Some(0) && sl.is_empty() {
         // `ServerGamePacketListenerImpl.handleClientCommand`: PERFORM_RESPAWN is
         // ignored while the player is alive, before any death handling runs.
-        if *me.hp.lock_unpoison() > 0.0 {
+        if *me.hp_guard() > 0.0 {
             return PlayPacketControl::Skip;
         }
         drop_player_items_on_death(&me);
-        *me.hp.lock_unpoison() = max_hp_of(&me.name);
+        *me.hp_guard() = max_hp_of(&me.name);
         // `ServerPlayer.stopRiding` on death: the respawn starts
         // unmounted wherever the death happened.
         player_dismount(&me, false);
@@ -557,14 +557,11 @@ fn play_c2s_client_command(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPack
         }
         let _ = send_player_xp(&me, |_| Ok(()));
         {
-            let iv = me.inv.lock_unpoison();
+            let iv = me.inv_guard();
             me.armor_pts.set(armor_pts_of(&iv));
         }
-        let _ = send_packet(
-            &mut me.sock.lock_unpoison(),
-            0x5d,
-            health_pkt_c(max_hp_of(&me.name), &me),
-        );
+        let hp_pkt = health_pkt_c(max_hp_of(&me.name), &me);
+        let _ = send_packet(&mut me.sock.lock_unpoison(), 0x5d, hp_pkt);
         send_attrs(&me);
         // vanilla resyncs window 0 after respawn — without it
         // the client keeps showing the pre-death inventory.
@@ -575,7 +572,7 @@ fn play_c2s_client_command(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPack
         write_varint(&mut q, i64::from(inv_state_next(&me)));
         write_varint(&mut q, 46);
         {
-            let iv = me.inv.lock_unpoison();
+            let iv = me.inv_guard();
             for i in 0..46i16 {
                 let (it, c, _cc) = iv.get(&i).cloned().unwrap_or((0, 0, Vec::new()));
                 q.extend_from_slice(&slot_wire(&(it, c, _cc)));
@@ -587,7 +584,7 @@ fn play_c2s_client_command(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPack
             0x13,
             q,
         );
-        let inventory = me.inv.lock_unpoison().clone();
+        let inventory = me.inv_guard().clone();
         save_live_player_snapshot(&me, client_dim_pos(&me), &inventory);
     }
     PlayPacketControl::Handled

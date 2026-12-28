@@ -261,8 +261,7 @@ fn sheep_dye_interact(me: &Arc<Client>, target: i32, slot: i16) -> bool {
         return false;
     }
     let item = me
-        .inv
-        .lock_unpoison()
+        .inv_guard()
         .get(&slot)
         .map(|stack| stack.0)
         .unwrap_or(0);
@@ -296,8 +295,7 @@ fn creeper_flint_ignite_interact(me: &Arc<Client>, target: i32, slot: i16) -> bo
         return false;
     }
     let held_flint = me
-        .inv
-        .lock_unpoison()
+        .inv_guard()
         .get(&slot)
         .is_some_and(|stack| item_to_name(stack.0) == Some("flint_and_steel"));
     if !held_flint {
@@ -342,8 +340,7 @@ fn frame_interact(me: &Arc<Client>, target: i32, hand_slot: i16) -> bool {
         return summoned_frame_interact(me, target, hand_slot);
     };
     let held = me
-        .inv
-        .lock_unpoison()
+        .inv_guard()
         .get(&hand_slot)
         .cloned();
     let held_empty = held.as_ref().is_none_or(|s| s.0 <= 0 || s.1 == 0);
@@ -440,8 +437,7 @@ fn summoned_frame_interact(me: &Arc<Client>, target: i32, hand_slot: i16) -> boo
     let dim = mob.dim;
     let (px, py, pz, ..) = *mob.pos.lock_unpoison();
     let held = me
-        .inv
-        .lock_unpoison()
+        .inv_guard()
         .get(&hand_slot)
         .cloned();
     let held_empty = held.as_ref().is_none_or(|s| s.0 <= 0 || s.1 == 0);
@@ -689,7 +685,7 @@ fn play_c2s_use_item(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacketCont
     // vanilla `WrittenBookItem.use` → `openItemGui` sends
     // `ClientboundOpenBookPacket` for the used hand.
     let held_item = {
-        let inv = me.inv.lock_unpoison();
+        let inv = me.inv_guard();
         let slot = if _h == Some(1) {
             45
         } else {
@@ -756,7 +752,7 @@ fn try_feed_equine(me: &Arc<Client>, target: i32, hand_slot: i16) -> bool {
         return false;
     };
     let held_item = {
-        let inv = me.inv.lock_unpoison();
+        let inv = me.inv_guard();
         inv.get(&hand_slot).map_or(0, |st| st.0)
     };
     if held_item <= 0 {
@@ -826,7 +822,7 @@ fn try_feed_equine(me: &Arc<Client>, target: i32, hand_slot: i16) -> bool {
     }
     if me.gm.get() != 1 {
         {
-            let mut inv = me.inv.lock_unpoison();
+            let mut inv = me.inv_guard();
             if let Some((item, count, comps)) = inv.get(&hand_slot).cloned() {
                 if count > 1 {
                     inv.insert(hand_slot, (item, count - 1, comps));
@@ -895,7 +891,7 @@ fn play_c2s_use_entity_interact(
                     (Vec::new(), Vec::new())
                 };
             close_live_menu(me, false, true);
-            let inv = me.inv.lock_unpoison().clone();
+            let inv = me.inv_guard().clone();
             open_chest_for_client(me, (key, None), None, &inv, title);
             if !before.is_empty() {
                 sync_chest_openers_dim(&audience, &before);
@@ -984,8 +980,7 @@ fn play_c2s_use_entity_interact(
         .cloned();
     let is_merchant = merchant.is_some();
     let held_it = me
-        .inv
-        .lock_unpoison()
+        .inv_guard()
         .get(&hand_slot)
         .cloned()
         .unwrap_or((0, 0, Vec::new()))
@@ -1088,7 +1083,7 @@ fn play_c2s_use_entity_interact(
             );
             let k = hand_slot;
             let count = {
-                let mut inv = me.inv.lock_unpoison();
+                let mut inv = me.inv_guard();
                 let count = inv.get(&k).map(|v| v.1).unwrap_or(0);
                 if count <= 1 {
                     inv.insert(k, (animal_items().mushroom_stew, 1, Vec::new()));
@@ -1113,7 +1108,7 @@ fn play_c2s_use_entity_interact(
         if milkable {
             let k = hand_slot;
             let c = {
-                let mut inv = me.inv.lock_unpoison();
+                let mut inv = me.inv_guard();
                 let c = inv.get(&k).map(|v| v.1).unwrap_or(0);
                 if c <= 1 {
                     inv.insert(k, (animal_items().milk_bucket, 1, Vec::new()));
@@ -1620,7 +1615,7 @@ fn sweep_players_for_melee(
             || other.eid == primary_eid
             || *other.dim_guard() != dim
             || !matches!(other.gm.get(), 0 | 2)
-            || *other.hp.lock_unpoison() <= 0.0
+            || *other.hp_guard() <= 0.0
             || (attacker_team.is_some() && attacker_team == p3b_team_of(&other.name))
         {
             continue;
@@ -1681,7 +1676,7 @@ fn player_melee_shield_block(
 }
 
 fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> PlayPacketControl {
-    if me.is_spectator() || *me.hp.lock_unpoison() <= 0.0 || target == me.eid {
+    if me.is_spectator() || *me.hp_guard() <= 0.0 || target == me.eid {
         return PlayPacketControl::Skip;
     }
     // `Player.attack(Entity)` owns no item-use state: a swing leaves a raised
@@ -1775,7 +1770,7 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
             };
             if let Some(v) = vic.as_ref() {
                 let victim_dim = *v.dim_guard();
-                if attacker_dim != victim_dim || *v.hp.lock_unpoison() <= 0.0 {
+                if attacker_dim != victim_dim || *v.hp_guard() <= 0.0 {
                     return PlayPacketControl::Skip;
                 }
                 if matches!(v.gm.get(), 1 | 3) {
@@ -1794,7 +1789,7 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                     // attribute into the base, keep enchantment damage separate,
                     // scale/crit the base only, then add the scaled enchantment bonus.
                     let held = {
-                        let i2 = me.inv.lock_unpoison();
+                        let i2 = me.inv_guard();
                         i2.get(&held_player_menu_slot(held_slot))
                             .cloned()
                             .unwrap_or((0, 0, Vec::new()))
@@ -1845,12 +1840,12 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                     if !vb {
                         combat_note_damage(v);
                     }
-                    me.hunger.lock_unpoison().walk_acc += 0.1;
-                    if *v.hp.lock_unpoison() <= 0.0 {
+                    me.hunger_guard().walk_acc += 0.1;
+                    if *v.hp_guard() <= 0.0 {
                         return PlayPacketControl::Skip;
                     }
                     let hh = if vb {
-                        *v.hp.lock_unpoison()
+                        *v.hp_guard()
                     } else {
                         let taken = dmg_after_breach(v, dmg, 0, enchant_level(&held.2, 4));
                         let source = DamageSource::new("player_attack")
@@ -1997,7 +1992,7 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                     // variant only when the killer's held
                     // item carries a custom name.
                     let weapon = {
-                        let i2 = me.inv.lock_unpoison();
+                        let i2 = me.inv_guard();
                         i2.get(&held_player_menu_slot(held_slot))
                             .and_then(|st| renamed_custom_name(&st.2))
                     };
@@ -2048,9 +2043,9 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                 return PlayPacketControl::Skip;
             }
             if fresh {
-                me.hunger.lock_unpoison().walk_acc += 0.1;
+                me.hunger_guard().walk_acc += 0.1;
                 let held = {
-                    let i2 = me.inv.lock_unpoison();
+                    let i2 = me.inv_guard();
                     i2.get(&held_player_menu_slot(held_slot))
                         .cloned()
                         .unwrap_or((0, 0, Vec::new()))
@@ -2559,7 +2554,7 @@ fn play_c2s_use_entity_action(
 ) -> PlayPacketControl {
     let me = Arc::clone(me);
     let target = interact.target();
-    if me.is_spectator() || *me.hp.lock_unpoison() <= 0.0 || target == me.eid {
+    if me.is_spectator() || *me.hp_guard() <= 0.0 || target == me.eid {
         return PlayPacketControl::Skip;
     }
     let at = interact.hit_offset();
@@ -2736,8 +2731,7 @@ fn armor_stand_interact(
     }
     let creative = me.gm.get() == 1;
     let held = me
-        .inv
-        .lock_unpoison()
+        .inv_guard()
         .get(&hand_slot)
         .cloned()
         .unwrap_or_default();
@@ -2793,7 +2787,7 @@ fn armor_stand_interact(
         if !creative {
             let mut leftover_prev = None;
             {
-                let mut inv = me.inv.lock_unpoison();
+                let mut inv = me.inv_guard();
                 if held.1 <= 1 {
                     if prev_item.1 > 0 {
                         inv.insert(hand_slot, prev_item);
@@ -2814,7 +2808,7 @@ fn armor_stand_interact(
         }
     } else if prev_item.1 > 0 {
         {
-            let mut inv = me.inv.lock_unpoison();
+            let mut inv = me.inv_guard();
             inv.insert(hand_slot, prev_item);
         }
         inventory_slot_resync(me, hand_slot);
@@ -2840,14 +2834,17 @@ mod melee_dimension_tests {
         let victim = Arc::new(victim);
         *attacker.dim_guard() = DimId::Nether;
         clients().lock_unpoison().push(Arc::clone(&victim));
-        let hp = *victim.hp.lock_unpoison();
+        let hp = *victim.hp_guard();
         play_c2s_use_entity_attack(&attacker, victim.eid, 0);
-        let cross_dim = (*victim.hp.lock_unpoison(), victim.hurt.lock_unpoison().invulnerable);
+        let cross_dim = {
+            let v = victim.vitals.lock_unpoison();
+            (v.hp, v.hurt.invulnerable)
+        };
         *attacker.dim_guard() = DimId::Overworld;
         play_c2s_use_entity_attack(&attacker, victim.eid, 0);
         clients().lock_unpoison().remove_by_eid(victim.eid);
         assert_eq!(cross_dim, (hp, 0));
-        assert!(*victim.hp.lock_unpoison() < hp);
+        assert!(*victim.hp_guard() < hp);
     }
 
     #[test]
@@ -2879,7 +2876,7 @@ mod melee_dimension_tests {
         let attacker = Arc::new(attacker);
         let victim = Arc::new(victim);
         clients().lock_unpoison().push(Arc::clone(&victim));
-        let hp = *victim.hp.lock_unpoison();
+        let hp = *victim.hp_guard();
 
         // Spectator attacker cannot damage victim.
         attacker.gm.set(3);
@@ -2891,11 +2888,11 @@ mod melee_dimension_tests {
                 using_secondary_action: false,
             },
         );
-        assert_eq!(*victim.hp.lock_unpoison(), hp);
+        assert_eq!(*victim.hp_guard(), hp);
 
         // Dead attacker cannot damage victim.
         attacker.gm.set(0);
-        *attacker.hp.lock_unpoison() = 0.0;
+        *attacker.hp_guard() = 0.0;
         play_c2s_use_entity_action(
             &attacker,
             0,
@@ -2904,10 +2901,10 @@ mod melee_dimension_tests {
                 using_secondary_action: false,
             },
         );
-        assert_eq!(*victim.hp.lock_unpoison(), hp);
+        assert_eq!(*victim.hp_guard(), hp);
 
         // Self-target cannot damage self.
-        *attacker.hp.lock_unpoison() = 20.0;
+        *attacker.hp_guard() = 20.0;
         play_c2s_use_entity_action(
             &attacker,
             0,
@@ -2916,14 +2913,14 @@ mod melee_dimension_tests {
                 using_secondary_action: false,
             },
         );
-        assert_eq!(*attacker.hp.lock_unpoison(), 20.0);
+        assert_eq!(*attacker.hp_guard(), 20.0);
 
         // Dead PvP victim is skipped before applying damage or invulnerability.
-        *victim.hp.lock_unpoison() = 0.0;
-        victim.hurt.lock_unpoison().invulnerable = 0;
+        *victim.hp_guard() = 0.0;
+        victim.hurt_guard().invulnerable = 0;
         play_c2s_use_entity_attack(&attacker, victim.eid, 0);
-        assert_eq!(*victim.hp.lock_unpoison(), 0.0);
-        assert_eq!(victim.hurt.lock_unpoison().invulnerable, 0);
+        assert_eq!(*victim.hp_guard(), 0.0);
+        assert_eq!(victim.hurt_guard().invulnerable, 0);
 
         clients().lock_unpoison().remove_by_eid(victim.eid);
     }
@@ -3005,11 +3002,11 @@ mod melee_dimension_tests {
             COMP_ENCHANTMENTS,
             enchantments_data(&[(10, 1)], true),
         );
-        attacker.inv.lock_unpoison().insert(
+        attacker.inv_guard().insert(
             36,
             (name_to_item("diamond_sword").unwrap(), 1, sword_comps),
         );
-        victim.inv.lock_unpoison().insert(
+        victim.inv_guard().insert(
             45,
             (name_to_item("shield").unwrap(), 1, Vec::new()),
         );
@@ -3019,40 +3016,40 @@ mod melee_dimension_tests {
 
         // 1) Shield-blocked hit: no HP loss, no Fire Aspect ignition, no Sweeping Edge.
         play_c2s_use_entity_attack(&attacker, victim.eid, 0);
-        assert_eq!(*victim.hp.lock_unpoison(), 20.0, "shield block must negate damage");
+        assert_eq!(*victim.hp_guard(), 20.0, "shield block must negate damage");
         assert_eq!(
             player_fire_ticks().get(&victim.eid).copied().unwrap_or(0),
             0,
             "shield-blocked PvP hit must not ignite victim"
         );
         assert_eq!(
-            *bystander.hp.lock_unpoison(),
+            *bystander.hp_guard(),
             20.0,
             "shield-blocked PvP hit must not trigger Sweeping Edge"
         );
 
         // 2) Unblocked hit: ignites victim with Fire Aspect I and sweeps bystander.
         victim.blocking.set(false);
-        victim.hurt.lock_unpoison().invulnerable = 0;
+        victim.hurt_guard().invulnerable = 0;
         attacker.actions.lock_unpoison().last_melee = Instant::now() - Duration::from_secs(10);
         attack_tickers().remove(&attacker.eid);
         play_c2s_use_entity_attack(&attacker, victim.eid, 0);
-        assert!(*victim.hp.lock_unpoison() < 20.0, "unblocked hit must damage victim");
+        assert!(*victim.hp_guard() < 20.0, "unblocked hit must damage victim");
         assert_eq!(
             player_fire_ticks().get(&victim.eid).copied().unwrap_or(0),
             fire_aspect_duration_ticks(1),
             "unblocked PvP Fire Aspect I must ignite victim"
         );
         assert!(
-            *bystander.hp.lock_unpoison() < 20.0,
+            *bystander.hp_guard() < 20.0,
             "unblocked PvP sword hit must sweep nearby player"
         );
 
         // 3) Monotonic burn: a Fire Aspect I hit must not shorten an existing longer burn.
         let longer_burn = fire_aspect_duration_ticks(2);
         player_fire_ticks().insert(victim.eid, longer_burn);
-        *victim.hp.lock_unpoison() = 20.0;
-        victim.hurt.lock_unpoison().invulnerable = 0;
+        *victim.hp_guard() = 20.0;
+        victim.hurt_guard().invulnerable = 0;
         attacker.actions.lock_unpoison().last_melee = Instant::now() - Duration::from_secs(10);
         attack_tickers().remove(&attacker.eid);
         play_c2s_use_entity_attack(&attacker, victim.eid, 0);
@@ -3214,7 +3211,7 @@ mod animal_interaction_tests {
         let (mut client, _sock) = crate::effect_tests::client_pair();
         client.eid = eid;
         let client = Arc::new(client);
-        client.inv.lock_unpoison().insert(slot, (item, count, Vec::new()));
+        client.inv_guard().insert(slot, (item, count, Vec::new()));
         client.held.set(0);
         client
     }
@@ -3337,8 +3334,7 @@ mod animal_interaction_tests {
         let control = play_c2s_use_entity_interact(&me, sheep.eid, slot);
         assert!(matches!(control, PlayPacketControl::Skip));
         let survival_damage = me
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .get(&slot)
             .and_then(|st| comp_varint(&st.2, COMP_DAMAGE))
             .unwrap_or(0);
@@ -3354,8 +3350,7 @@ mod animal_interaction_tests {
         let control_creative = play_c2s_use_entity_interact(&me, sheep.eid, slot);
         assert!(matches!(control_creative, PlayPacketControl::Skip));
         let creative_damage = me
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .get(&slot)
             .and_then(|st| comp_varint(&st.2, COMP_DAMAGE))
             .unwrap_or(0);
@@ -3390,7 +3385,7 @@ mod animal_interaction_tests {
                 .lock_unpoison()
                 .push(mob.clone());
             let control = play_c2s_use_entity_interact(&me, mob.eid, slot);
-            let hand = me.inv.lock_unpoison()
+            let hand = me.inv_guard()
                 .get(&slot)
                 .cloned()
                 .unwrap_or((0, 0, Vec::new()));
@@ -3407,7 +3402,7 @@ mod animal_interaction_tests {
             .lock_unpoison()
             .push(pig.clone());
         let control = play_c2s_use_entity_interact(&me, pig.eid, slot);
-        let hand = me.inv.lock_unpoison()
+        let hand = me.inv_guard()
             .get(&slot)
             .cloned()
             .unwrap_or((0, 0, Vec::new()));
@@ -3438,7 +3433,7 @@ mod animal_interaction_tests {
             .lock_unpoison()
             .push(mooshroom.clone());
         let control = play_c2s_use_entity_interact(&me, mooshroom.eid, slot);
-        let hand = me.inv.lock_unpoison()
+        let hand = me.inv_guard()
             .get(&slot)
             .cloned()
             .unwrap_or((0, 0, Vec::new()));
@@ -3463,7 +3458,7 @@ mod animal_interaction_tests {
         for eid in &mushrooms {
             assert_eq!(drop_dim_of(*eid), DimId::End, "mushrooms stay in its dim");
         }
-        let damage = me.inv.lock_unpoison()
+        let damage = me.inv_guard()
             .get(&slot)
             .and_then(|stack| comp_varint(&stack.2, COMP_DAMAGE))
             .unwrap_or(0);
@@ -3734,7 +3729,7 @@ mod animal_interaction_tests {
             .lock_unpoison()
             .push(llama.clone());
         let control = play_c2s_use_entity_interact(&me, llama.eid, slot);
-        let hand = me.inv.lock_unpoison()
+        let hand = me.inv_guard()
             .get(&slot)
             .cloned()
             .unwrap_or((0, 0, Vec::new()));
@@ -3748,7 +3743,7 @@ mod animal_interaction_tests {
             .lock_unpoison()
             .push(pig.clone());
         play_c2s_use_entity_interact(&pig_me, pig.eid, slot);
-        let hand = pig_me.inv.lock_unpoison()
+        let hand = pig_me.inv_guard()
             .get(&slot)
             .cloned()
             .unwrap_or((0, 0, Vec::new()));
@@ -3792,7 +3787,7 @@ mod animal_interaction_tests {
                 .contains(&sheep.eid),
             "the mob was not modified"
         );
-        let hand = me.inv.lock_unpoison()
+        let hand = me.inv_guard()
             .get(&slot)
             .cloned()
             .unwrap_or((0, 0, Vec::new()));
@@ -3884,7 +3879,7 @@ mod animal_interaction_tests {
         assert!(matches!(control, PlayPacketControl::Skip));
         assert_eq!(cow.love.get(), ANIMAL_LOVE_TICKS, "600 game ticks of love");
         assert_eq!(
-            me.inv.lock_unpoison().get(&slot).map(|hand| hand.1),
+            me.inv_guard().get(&slot).map(|hand| hand.1),
             Some(1),
             "the feed consumes exactly one item"
         );
@@ -3892,7 +3887,7 @@ mod animal_interaction_tests {
         // hand moves — the client's INTERACT_AT + INTERACT pair stays idempotent.
         play_c2s_use_entity_interact(&me, cow.eid, slot);
         assert_eq!(cow.love.get(), ANIMAL_LOVE_TICKS);
-        assert_eq!(me.inv.lock_unpoison().get(&slot).map(|hand| hand.1), Some(1));
+        assert_eq!(me.inv_guard().get(&slot).map(|hand| hand.1), Some(1));
         mobs()
             .lock_unpoison().remove_by_eid(cow.eid);
         restore_tag(item_tags(), "minecraft:cow_food", previous_food);
@@ -3932,7 +3927,7 @@ mod animal_interaction_tests {
         );
         assert_eq!(calf.love.get(), 0, "a baby does not enter love");
         assert_eq!(
-            me.inv.lock_unpoison().get(&slot).map(|hand| hand.1),
+            me.inv_guard().get(&slot).map(|hand| hand.1),
             Some(3),
             "one item per feed"
         );
@@ -4008,12 +4003,12 @@ mod animal_interaction_tests {
             "non-food passes through to Mob.mobInteract"
         );
         assert_eq!(hoglin.love.get(), 0);
-        assert_eq!(me.inv.lock_unpoison().get(&slot).map(|hand| hand.1), Some(2));
-        me.inv.lock_unpoison().insert(slot, (fungus, 2, Vec::new()));
+        assert_eq!(me.inv_guard().get(&slot).map(|hand| hand.1), Some(2));
+        me.inv_guard().insert(slot, (fungus, 2, Vec::new()));
         let control = play_c2s_use_entity_interact(&me, hoglin.eid, slot);
         assert!(matches!(control, PlayPacketControl::Skip));
         assert_eq!(hoglin.love.get(), ANIMAL_LOVE_TICKS);
-        assert_eq!(me.inv.lock_unpoison().get(&slot).map(|hand| hand.1), Some(1));
+        assert_eq!(me.inv_guard().get(&slot).map(|hand| hand.1), Some(1));
         assert!(
             mob_persistence_flags()
                 .get(&hoglin.eid)
@@ -4048,7 +4043,7 @@ mod animal_interaction_tests {
         let control = play_c2s_use_entity_interact(&me, strider.eid, slot);
         assert!(matches!(control, PlayPacketControl::Skip));
         assert_eq!(strider.love.get(), ANIMAL_LOVE_TICKS);
-        assert_eq!(me.inv.lock_unpoison().get(&slot).map(|hand| hand.1), Some(1));
+        assert_eq!(me.inv_guard().get(&slot).map(|hand| hand.1), Some(1));
         mobs()
             .lock_unpoison().remove_by_eid(strider.eid);
         restore_tag(item_tags(), "minecraft:strider_food", previous);
@@ -4078,7 +4073,7 @@ mod animal_interaction_tests {
         // through still feeds.
         let control = play_c2s_use_entity_interact(&me, ocelot.eid, slot);
         assert!(matches!(control, PlayPacketControl::Skip));
-        assert_eq!(me.inv.lock_unpoison().get(&slot).map(|hand| hand.1), Some(1));
+        assert_eq!(me.inv_guard().get(&slot).map(|hand| hand.1), Some(1));
         assert!(!live_ocelot_trusting(ocelot.eid), "no trust roll past 9.0");
         assert_eq!(ocelot.love.get(), ANIMAL_LOVE_TICKS);
         mobs()
@@ -4093,7 +4088,7 @@ mod animal_interaction_tests {
         let control = play_c2s_use_entity_interact(&me, near.eid, slot);
         assert!(matches!(control, PlayPacketControl::Skip));
         assert!(
-            me.inv.lock_unpoison().get(&slot).is_none(),
+            me.inv_guard().get(&slot).is_none(),
             "the second stack slot emptied"
         );
         assert_eq!(near.love.get(), 0, "the trust roll never enters love");
@@ -4121,7 +4116,7 @@ mod animal_interaction_tests {
             .push(dolphin.clone());
         let control = play_c2s_use_entity_interact(&me, dolphin.eid, slot);
         assert!(matches!(control, PlayPacketControl::Skip));
-        assert_eq!(me.inv.lock_unpoison().get(&slot).map(|hand| hand.1), Some(1));
+        assert_eq!(me.inv_guard().get(&slot).map(|hand| hand.1), Some(1));
         assert!(
             dolphin_got_fish_eids()
                 .contains(&dolphin.eid),
@@ -4158,7 +4153,7 @@ mod animal_interaction_tests {
         let scutes = new_drops_of_item(&before, scute);
         assert_eq!(scutes.len(), 1, "`brushOffScute` spawns exactly one scute");
         // `hurtAndBreak(16)`: a plain brush takes the full sixteen points.
-        let damage = me.inv.lock_unpoison()
+        let damage = me.inv_guard()
             .get(&slot)
             .and_then(|stack| comp_varint(&stack.2, COMP_DAMAGE))
             .unwrap_or(0);
@@ -4202,7 +4197,7 @@ mod animal_interaction_tests {
             .push(panda.clone());
         let control = play_c2s_use_entity_interact(&me, panda.eid, slot);
         assert!(matches!(control, PlayPacketControl::Skip));
-        assert_eq!(me.inv.lock_unpoison().get(&slot).map(|hand| hand.1), Some(2));
+        assert_eq!(me.inv_guard().get(&slot).map(|hand| hand.1), Some(2));
         let (sitting, eating) = {
             let states = live_native_utility_states();
             match states.get(&panda.eid) {
@@ -4366,8 +4361,7 @@ mod animal_interaction_tests {
             "minecraft:powder_snow"
         );
         let held_after = me
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .get(&slot)
             .cloned();
         assert_eq!(

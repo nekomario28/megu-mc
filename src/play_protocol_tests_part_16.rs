@@ -83,14 +83,14 @@ mod security_hardening_tests {
         *client.dim_guard() = DimId::Nether;
         let stone = 1;
         for slot in 9..=44 {
-            client.inv.lock_unpoison().insert(slot, (stone, 64, Vec::new()));
+            client.inv_guard().insert(slot, (stone, 64, Vec::new()));
         }
-        let before_slot_9 = client.inv.lock_unpoison().get(&9).cloned();
+        let before_slot_9 = client.inv_guard().get(&9).cloned();
         let water_bucket = 909;
         let drops_before: HashSet<i32> = drops().lock_unpoison().iter().map(|drop| drop.eid).collect();
         player_give_or_drop_dim(&client, (water_bucket, 1, Vec::new()));
         assert_eq!(
-            client.inv.lock_unpoison().get(&9).cloned(),
+            client.inv_guard().get(&9).cloned(),
             before_slot_9,
             "a full inventory must overflow to the world, never overwrite slot 9"
         );
@@ -584,9 +584,8 @@ mod play_protocol_drag_paint_tests {
 
     /// Every item unit the client holds: cursor stack plus all inventory cells.
     fn held_units(client: &Client) -> u64 {
-        let cur = client.cursor.lock_unpoison();
-        let inv = client.inv.lock_unpoison();
-        u64::from(cur.1) + inv.values().map(|st| u64::from(st.1)).sum::<u64>()
+        let bag = client.inventory.lock_unpoison();
+        u64::from(bag.cursor.1) + bag.inv.values().map(|st| u64::from(st.1)).sum::<u64>()
     }
 
     /// P0-2 regression: right-drag (click-mode 5, buttons 4/5/6) paints exactly
@@ -601,7 +600,7 @@ mod play_protocol_drag_paint_tests {
 
         let (client, _peer) = client_pair();
         let dirt = name_to_item("dirt").unwrap();
-        *client.cursor.lock_unpoison() = (dirt, 1, Vec::new());
+        *client.cursor_guard() = (dirt, 1, Vec::new());
 
         drag_paint_click(&client, 9, 4); // right-drag start (slot not painted)
         for wsl in [9i16, 10, 11, 12, 13, 14, 15, 10] {
@@ -609,7 +608,7 @@ mod play_protocol_drag_paint_tests {
         }
         drag_paint_click(&client, 15, 6); // right-drag end
 
-        let inv = client.inv.lock_unpoison();
+        let inv = client.inv_guard();
         let mut painted: Vec<(i16, u8)> = inv
             .iter()
             .filter(|(_, st)| st.1 > 0)
@@ -622,7 +621,7 @@ mod play_protocol_drag_paint_tests {
             "only the first painted slot receives the single item"
         );
         drop(inv);
-        let cur = client.cursor.lock_unpoison();
+        let cur = client.cursor_guard();
         assert_eq!(
             *cur,
             (0, 0, Vec::new()),
@@ -646,19 +645,19 @@ mod play_protocol_drag_paint_tests {
 
         // Right-drag 3 items over [9, 10, 9]: unique slots 9 and 10 take one
         // each; without dedup slot 9 would be painted twice and take two.
-        *client.cursor.lock_unpoison() = (dirt, 3, Vec::new());
+        *client.cursor_guard() = (dirt, 3, Vec::new());
         drag_paint_click(&client, 9, 4);
         for wsl in [9i16, 10, 9] {
             drag_paint_click(&client, wsl, 5);
         }
         drag_paint_click(&client, 9, 6);
         {
-            let inv = client.inv.lock_unpoison();
+            let inv = client.inv_guard();
             assert_eq!(inv.get(&9).map(|st| st.1), Some(1), "slot 9 painted once");
             assert_eq!(inv.get(&10).map(|st| st.1), Some(1), "slot 10 painted once");
         }
         assert_eq!(
-            client.cursor.lock_unpoison().1,
+            client.cursor_guard().1,
             1,
             "the third item stays on the cursor"
         );
@@ -666,19 +665,19 @@ mod play_protocol_drag_paint_tests {
 
         // Left-drag 4 items over [20, 21, 20]: two unique slots -> 2 each.
         let (client, _peer) = client_pair();
-        *client.cursor.lock_unpoison() = (dirt, 4, Vec::new());
+        *client.cursor_guard() = (dirt, 4, Vec::new());
         drag_paint_click(&client, 20, 0);
         for wsl in [20i16, 21, 20] {
             drag_paint_click(&client, wsl, 1);
         }
         drag_paint_click(&client, 20, 2);
         {
-            let inv = client.inv.lock_unpoison();
+            let inv = client.inv_guard();
             assert_eq!(inv.get(&20).map(|st| st.1), Some(2), "slot 20 gets the even share");
             assert_eq!(inv.get(&21).map(|st| st.1), Some(2), "slot 21 gets the even share");
         }
         assert_eq!(
-            client.cursor.lock_unpoison().1,
+            client.cursor_guard().1,
             0,
             "left-drag empties the cursor exactly"
         );
@@ -1539,20 +1538,18 @@ mod admin_wire_play_tests {
         *mob.hp.lock_unpoison() = 10.0;
         let (me, _peer) = parity_58_c2s_tests::p58_client("aw_golem", 991002);
         let ingot = name_to_item("iron_ingot").expect("iron_ingot");
-        me.inv
-            .lock_unpoison()
+        me.inv_guard()
             .insert(36, (ingot, 2, Vec::new()));
 
         assert!(utility_mob_interact(&me, mob.eid, 36));
         let hp = *mob.hp.lock_unpoison();
         assert!((hp - 35.0).abs() < 1e-6, "hp {hp}");
-        let left = me.inv.lock_unpoison().get(&36).cloned();
+        let left = me.inv_guard().get(&36).cloned();
         assert_eq!(left.map(|st| st.1), Some(1), "one ingot consumed");
 
         // A full-health golem takes no repair — the click is not consumed.
         *mob.hp.lock_unpoison() = 100.0;
-        me.inv
-            .lock_unpoison()
+        me.inv_guard()
             .insert(36, (ingot, 1, Vec::new()));
         assert!(!utility_mob_interact(&me, mob.eid, 36));
 

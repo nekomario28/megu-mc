@@ -1218,7 +1218,7 @@ fn flight_kick_tick(cls: &[Arc<Client>]) {
     let air_supply = server_ticks(AIR_SUPPLY_GT) as i32;
     for c in cls {
         let exempt = matches!(c.gm.get(), 1 | 3)
-            || *c.hp.lock_unpoison() <= 0.0
+            || *c.hp_guard() <= 0.0
             || c.actions.lock_unpoison().sleeping.is_some()
             || c.fall_fly.get()
             || vehicle_of(c.eid).is_some()
@@ -1255,7 +1255,7 @@ fn flight_kick_tick(cls: &[Arc<Client>]) {
 /// carries the death instead.
 fn combat_tick(cls: &[Arc<Client>]) {
     for c in cls {
-        let alive = *c.hp.lock_unpoison() > 0.0;
+        let alive = *c.hp_guard() > 0.0;
         let ended = {
             let mut sessions = combat_sessions();
             match sessions.get(&c.eid) {
@@ -1394,7 +1394,7 @@ fn pick_item(me: &Arc<Client>, held_slot: &mut i16, slot: i64) {
         return;
     }
     let hslot = {
-        let inv = me.inv.lock_unpoison();
+        let inv = me.inv_guard();
         suitable_hotbar_slot(&inv, *held_slot)
     };
     // items index -> menu slot: hotbar i -> 36+i, main i -> i
@@ -1402,7 +1402,7 @@ fn pick_item(me: &Arc<Client>, held_slot: &mut i16, slot: i64) {
         .expect("selected hotbar slot is valid");
     let hot_menu = i16::from(player_menu_hotbar_slot(hotbar).index());
     let (st_hot, st_main) = {
-        let mut inv = me.inv.lock_unpoison();
+        let mut inv = me.inv_guard();
         let displaced = inv.get(&hot_menu).cloned().unwrap_or((0, 0, Vec::new()));
         let picked = inv.get(&slot).cloned().unwrap_or((0, 0, Vec::new()));
         if picked.0 != 0 && picked.1 > 0 {
@@ -1756,7 +1756,7 @@ fn finish_block_break_one(me: &Arc<Client>, dim: DimId, x: i32, y: i32, z: i32, 
     }
     let held = {
         let held_slot = me.held.get();
-        let inv = me.inv.lock_unpoison();
+        let inv = me.inv_guard();
         inv.get(&held_player_menu_slot(held_slot)).cloned().unwrap_or((0, 0, Vec::new()))
     };
     // Vanilla rechecks mayDestroy in `destroyAndAck`: an adventure-mode dig
@@ -1862,7 +1862,7 @@ fn finish_block_break_one(me: &Arc<Client>, dim: DimId, x: i32, y: i32, z: i32, 
     }
     dispatch_player_shrieker_vibration(me, (x as f64 + 0.5, y as f64 + 0.5, z as f64 + 0.5));
     if me.gm.get() != 1 {
-        me.hunger.lock_unpoison().walk_acc += 0.005; // block-break exhaustion
+        me.hunger_guard().walk_acc += 0.005; // block-break exhaustion
         // `Stats.BLOCK_MINED` for the block that was there — keyed by the
         // block item registry id like every other mined stat entry.
         if let Some(reg) = crate::block_registry::breg() {

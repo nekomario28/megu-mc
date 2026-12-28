@@ -904,16 +904,14 @@ mod vp2_item_use_entity_component_tests {
     }
 
     fn held(me: &Arc<Client>, slot: i16) -> Stack {
-        me.inv
-            .lock_unpoison()
+        me.inv_guard()
             .get(&slot)
             .cloned()
             .unwrap_or((0, 0, Vec::new()))
     }
 
     fn inventory_stacks(me: &Arc<Client>) -> Vec<Stack> {
-        me.inv
-            .lock_unpoison()
+        me.inv_guard()
             .values()
             .cloned()
             .collect()
@@ -933,7 +931,7 @@ mod vp2_item_use_entity_component_tests {
         let previous = block_at(CELL.0, CELL.1, CELL.2);
         set_block(CELL.0, CELL.1, CELL.2, water);
 
-        me.inv.lock_unpoison().insert(
+        me.inv_guard().insert(
             slot,
             (
                 name_to_item("glass_bottle").expect("glass bottle"),
@@ -986,7 +984,7 @@ mod vp2_item_use_entity_component_tests {
         );
 
         set_block(CELL.0, CELL.1, CELL.2, previous);
-        me.inv.lock_unpoison().clear();
+        me.inv_guard().clear();
     }
 
     /// With infinite materials the empty bottle stays in the hand and the
@@ -1002,8 +1000,7 @@ mod vp2_item_use_entity_component_tests {
         let previous = block_at(CELL.0, CELL.1, CELL.2);
         set_block(CELL.0, CELL.1, CELL.2, water);
         let bottle = name_to_item("glass_bottle").expect("glass bottle");
-        me.inv
-            .lock_unpoison()
+        me.inv_guard()
             .insert(slot, (bottle, 1, Vec::new()));
 
         use_on(&me, 0, CELL, 1);
@@ -1016,7 +1013,7 @@ mod vp2_item_use_entity_component_tests {
         );
 
         set_block(CELL.0, CELL.1, CELL.2, previous);
-        me.inv.lock_unpoison().clear();
+        me.inv_guard().clear();
     }
 
     /// `SpawnEggItem.useOn` + `EntityType.spawn(level, stack, ...)`: the egg's
@@ -1050,7 +1047,7 @@ mod vp2_item_use_entity_component_tests {
         let custom_name = nbt_string("Egg Name");
 
         let egg = name_to_item("cow_spawn_egg").expect("cow spawn egg");
-        me.inv.lock_unpoison().insert(
+        me.inv_guard().insert(
             slot,
             (
                 egg,
@@ -1104,7 +1101,7 @@ mod vp2_item_use_entity_component_tests {
         );
 
         set_block(CELL.0, CELL.1, CELL.2, previous);
-        me.inv.lock_unpoison().clear();
+        me.inv_guard().clear();
         remove_live_mob(spawned.eid);
     }
 
@@ -1141,7 +1138,7 @@ mod vp2_item_use_entity_component_tests {
             .insert(mob.eid, -12_000);
         set_mob_variant(&mob, |rolls| rolls.axolotl_variant = Some(2));
 
-        me.inv.lock_unpoison().insert(
+        me.inv_guard().insert(
             slot,
             (
                 name_to_item("water_bucket").expect("water bucket"),
@@ -1227,7 +1224,7 @@ mod vp2_item_use_entity_component_tests {
 
         set_block(CELL.0, CELL.1, CELL.2, previous);
         set_block(CELL.0, CELL.1 - 1, CELL.2, floor_below);
-        me.inv.lock_unpoison().clear();
+        me.inv_guard().clear();
         { let mut s = entity_sides(); s.persistence_flags.remove(&(released.eid)); s.picked_up_items.remove(&(released.eid)); }
         remove_live_mob(released.eid);
     }

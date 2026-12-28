@@ -2532,7 +2532,7 @@ fn tick_environment_players(
         let cls: &[Arc<Client>] = env_clients;
         for c in cls.iter() {
             let gm = c.gm.get();
-            if *c.hp.lock_unpoison() <= 0.0 {
+            if *c.hp_guard() <= 0.0 {
                 continue;
             }
             refresh_equip_attrs(c);
@@ -2611,8 +2611,7 @@ fn tick_environment_players(
                 if glide_tick.is_some_and(|n| n % 20 == 0) {
                     damage_inv_slot(c, 6);
                     let st =
-                        c.inv
-                            .lock_unpoison()
+                        c.inv_guard()
                             .get(&6i16)
                             .cloned()
                             .unwrap_or((0, 0, Vec::new()));
@@ -2653,7 +2652,7 @@ fn tick_environment_players(
             // ServerPlayer decrements the damage cooldown on its own tick, in
             // every mode.
             {
-                let mut hurt = c.hurt.lock_unpoison();
+                let mut hurt = c.hurt_guard();
                 hurt.invulnerable = (hurt.invulnerable - 1).max(0);
             }
             // Hunger is the other survival-only pass: vanilla `Player.tick`
@@ -2661,19 +2660,16 @@ fn tick_environment_players(
             // (creative) player, so a creative player's food never moves — and
             // `FoodData.starve` can therefore never reach them either.
             let horiz_moved = { let (lx, _, lz) = *c.lastp_guard(); (px - lx).abs() >= 0.003 || (pz - lz).abs() >= 0.003 };
-            let (mut h, mut dirty) = if is_creative {
-                (c.hp.lock_unpoison(), false)
+            let mut dirty = if is_creative {
+                false
             } else {
                 tick_player_item_use(c);
                 let exhaustion = player_movement_exhaustion(c, (px, py, pz));
-                let mut h = c.hp.lock_unpoison();
-                let dirty = tick_player_food(c, &mut h, max_hp_of(&c.name), exhaustion, t);
-                if *h <= 0.0 {
-                    drop(h);
+                let dirty = tick_player_food(c, max_hp_of(&c.name), exhaustion, t);
+                if *c.hp_guard() <= 0.0 {
                     totem_check(c);
-                    h = c.hp.lock_unpoison();
                 }
-                (h, dirty)
+                dirty
             };
             let mut lethal_damage_type: Option<&str> = None;
             let player_dim = *c.dim_guard();
@@ -2705,7 +2701,7 @@ fn tick_environment_players(
                 } else if !can_breathe_underwater {
                     if prev_air > 0 {
                         let resp: i64 = {
-                            let iv = c.inv.lock_unpoison();
+                            let iv = c.inv_guard();
                             enchant_level(&iv.get(&5i16).map(|v| v.2.clone()).unwrap_or_default(), 30)
                         };
                         if resp == 0 || t.is_multiple_of((resp + 1) as u64) {
@@ -2715,12 +2711,10 @@ fn tick_environment_players(
                         && t.is_multiple_of(server_ticks(20))
                         && GR_DROWNING_DAMAGE.load(Ordering::Relaxed) != 0
                     {
-                        drop(h);
                         if live_env_damage(c, 2.0, "drown").is_some() {
                             lethal_damage_type = Some("drown");
                             dirty = true;
                         }
-                        h = c.hp.lock_unpoison();
                     }
                 }
                 let cur_air = c.air.get();
@@ -2736,12 +2730,10 @@ fn tick_environment_players(
                     && GR_FIRE_DAMAGE.load(Ordering::Relaxed) != 0
                     && raw_in_lava;
                 if in_lava && t.is_multiple_of(server_ticks(10)) {
-                    drop(h);
                     if live_env_damage(c, 4.0, "lava").is_some() {
                         lethal_damage_type = Some("lava");
                         dirty = true;
                     }
-                    h = c.hp.lock_unpoison();
                 }
                 // standing in fire / soul_fire: 1hp/s (fire) or 2hp/s (soul_fire),
                 // fire_resist immune, matches all fire blockstate variants
@@ -2753,12 +2745,10 @@ fn tick_environment_players(
                     && raw_in_fire;
                 if in_fire && t.is_multiple_of(server_ticks(20)) {
                     let fire_dmg = if in_soul_fire { 2.0 } else { 1.0 };
-                    drop(h);
                     if live_env_damage(c, fire_dmg, "in_fire").is_some() {
                         lethal_damage_type = Some("in_fire");
                         dirty = true;
                     }
-                    h = c.hp.lock_unpoison();
                 }
                 // player remainingFireTicks: ignited by lava (15s) or fire/soul_fire (8s),
                 // extinguished in water, ticks down and deals 1hp/s on_fire damage.
@@ -2802,18 +2792,14 @@ fn tick_environment_players(
                     // family is locked without the `hp` guard held — the same
                     // order the damage arms below use.
                     if was_burning != is_burning {
-                        drop(h);
                         sync_entity_fire_flag(c.eid, is_burning);
-                        h = c.hp.lock_unpoison();
                     }
                     if fire_dmg_tick && !is_creative && GR_FIRE_DAMAGE.load(Ordering::Relaxed) != 0
                     {
-                        drop(h);
                         if live_env_damage(c, 1.0, "on_fire").is_some() {
                             lethal_damage_type = Some("on_fire");
                             dirty = true;
                         }
-                        h = c.hp.lock_unpoison();
                     }
                 }
                 // powder snow: vanilla LivingEntity freezes for 7s, thaws at -2/tick
@@ -2822,7 +2808,7 @@ fn tick_environment_players(
                     let in_powder = block_name_is(feet_st, "minecraft:powder_snow")
                         || block_name_is(head_st, "minecraft:powder_snow");
                     let has_leather_armor = {
-                        let iv = c.inv.lock_unpoison();
+                        let iv = c.inv_guard();
                         (5i16..=8).any(|slot| {
                             iv.get(&slot)
                                 .is_some_and(|v| item_in_tag(v.0, "minecraft:freeze_immune_wearables"))
@@ -2856,31 +2842,25 @@ fn tick_environment_players(
                         && t.is_multiple_of(server_ticks(40))
                         && gr_freeze_damage()
                     {
-                        drop(h);
                         if live_env_damage(c, 1.0, "freeze").is_some() {
                             lethal_damage_type = Some("freeze");
                             dirty = true;
                         }
-                        h = c.hp.lock_unpoison();
                     }
                 }
                 // void: 4hp per 0.5s below `dim.min_y() - 64` (vanilla -128 in Overworld).
                 if py < f64::from(player_dim.min_y() - 64) && t.is_multiple_of(server_ticks(10)) {
-                    drop(h);
                     if live_env_damage(c, 4.0, "out_of_world").is_some() {
                         lethal_damage_type = Some("out_of_world");
                         dirty = true;
                     }
-                    h = c.hp.lock_unpoison();
                 }
                 // suffocation: Vanilla `Entity.isInWall` (`bsr.bF`: 0.48×1e-6×0.48 eye AABB).
                 if !is_creative && t.is_multiple_of(server_ticks(10)) && head_st != u32::MAX && [(-0.24, -0.24), (0.24, -0.24), (-0.24, 0.24), (0.24, 0.24)].iter().any(|&(ox, oz)| mob_cell_solid_dim(player_dim, px + ox, py + 1.62, pz + oz)) {
-                    drop(h);
                     if live_env_damage(c, 1.0, "in_wall").is_some() {
                         lethal_damage_type = Some("in_wall");
                         dirty = true;
                     }
-                    h = c.hp.lock_unpoison();
                 }
                 // contact damage: cactus AABB overlap, magma underfoot, berry bush
                 if !is_creative && t.is_multiple_of(server_ticks(10)) {
@@ -2896,15 +2876,13 @@ fn tick_environment_players(
                             (px + 0.305) > min_x && (px - 0.305) < max_x && (pz + 0.305) > min_z && (pz - 0.305) < max_z
                         });
                     if near_cactus {
-                        drop(h);
                         if live_env_damage(c, 1.0, "cactus").is_some() {
                             lethal_damage_type = Some("cactus");
                             dirty = true;
                         }
-                        h = c.hp.lock_unpoison();
                     }
                     let has_frost_walker = {
-                        let iv = c.inv.lock_unpoison();
+                        let iv = c.inv_guard();
                         iv.get(&8i16).is_some_and(|v| enchant_level(&v.2, 14) > 0)
                     };
                     let underfoot_st = block_at_loaded_dim(player_dim, bx, (py - 0.5).floor() as i32, bz).unwrap_or(0);
@@ -2914,21 +2892,17 @@ fn tick_environment_players(
                         && !has_frost_walker
                         && block_name_is(underfoot_st, "minecraft:magma_block");
                     if on_magma {
-                        drop(h);
                         if live_env_damage(c, 1.0, "hot_floor").is_some() {
                             lethal_damage_type = Some("hot_floor");
                             dirty = true;
                         }
-                        h = c.hp.lock_unpoison();
                     }
                     // Vanilla `SweetBerryBushBlock.entityInside` (`doc.a`): age > 0 and horizontal movement >= 0.003.
                     if horiz_moved && block_name_is(feet_st, "minecraft:sweet_berry_bush") && breg().and_then(|r| r.get_prop(feet_st, "age")).is_some_and(|a| a != "0") {
-                        drop(h);
                         if live_env_damage(c, 1.0, "sweet_berry_bush").is_some() {
                             lethal_damage_type = Some("sweet_berry_bush");
                             dirty = true;
                         }
-                        h = c.hp.lock_unpoison();
                     }
                     // Vanilla 1.21.1 `LivingEntity.baseTick` world-border damage:
                     // survival/adventure players outside `border + damage_safe_zone`
@@ -2937,18 +2911,18 @@ fn tick_environment_players(
                     let wb_dmg = world_border()
                         .border_damage_for_pos(px, pz, border_now_ms());
                     if wb_dmg > 0.0 {
-                        drop(h);
                         if live_env_damage(c, wb_dmg, "outside_border").is_some() {
                             lethal_damage_type = Some("outside_border");
                             dirty = true;
                         }
-                        h = c.hp.lock_unpoison();
                     }
                 }
             }
             if dirty {
-                let health = *h;
-                drop(h);
+                let (health, packet) = {
+                    let vitals = c.vitals.lock_unpoison();
+                    (vitals.hp, vitals.health_pkt())
+                };
                 if health <= 0.0 {
                     let was_on_fire = player_fire_ticks()
                         .remove(&c.eid)
@@ -2961,7 +2935,6 @@ fn tick_environment_players(
                     drop_player_items_on_death(c);
                     player_death_broadcast(c.name.as_str(), lethal_damage_type.unwrap_or("starve"));
                 }
-                let packet = health_pkt_c(health, c);
                 if let Ok(mut w) = c.sock.lock() {
                     let _ = send_packet(&mut w, 0x5d, packet);
                 }
@@ -4150,8 +4123,7 @@ fn dynamic_gameplay_lights(
         }
         let slot = 36 + client.held.get();
         let level = client
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .get(&slot)
             .and_then(|stack| item_to_state(stack.0))
             .map_or(0, |st| reg.luminance_of(st));
@@ -5972,7 +5944,7 @@ fn live_mob_interact(client: &Client, target: i32, slot: i16) -> bool {
         .find(|mob| mob.eid == target && etype_any(mob.etype, &["cat", "piglin", "wolf"]))
         .cloned();
     let Some(mob) = mob else { return false };
-    let mut inv = client.inv.lock_unpoison();
+    let mut inv = client.inv_guard();
     let item_id = inv.get(&slot).map(|stack| stack.0).unwrap_or(0);
     let item = item_to_name(item_id).unwrap_or("");
     let mut pet_update = None;
@@ -6099,8 +6071,7 @@ impl<'a> LiveMobPlayer<'a> {
         let (x, y, z, ..) = *client.pos_guard();
         let slot = 36 + client.held.get();
         let held_item = client
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .get(&slot)
             .map(|stack| stack.0 as u32);
         let gm = client.gm.get();
@@ -6110,7 +6081,7 @@ impl<'a> LiveMobPlayer<'a> {
             dim: *client.dim_guard(),
             held_item,
             attackable: matches!(gm, 0 | 2)
-                && *client.hp.lock_unpoison() > 0.0,
+                && *client.hp_guard() > 0.0,
             creative_or_spectator: matches!(gm, 1 | 3),
         }
     }
@@ -7826,7 +7797,7 @@ fn live_mob_behavior_step(
             Some(MobTargetSnapshot {
                 eid,
                 pos: [player.pos.0, player.pos.1, player.pos.2],
-                hp: *player.client.hp.lock_unpoison(),
+                hp: *player.client.hp_guard(),
                 visible: true,
             })
         });
@@ -9147,8 +9118,7 @@ fn furnace_minecart_interact(client: &Client, target: i32, slot: i16) -> bool {
         .cloned();
     let Some(mob) = mob else { return false };
     let held_id = client
-        .inv
-        .lock_unpoison()
+        .inv_guard()
         .get(&slot)
         .map(|st| st.0)
         .unwrap_or(0);
@@ -9199,8 +9169,7 @@ fn saddle_mob_interact(client: &Client, target: i32, slot: i16) -> bool {
         return false;
     }
     let held_id = client
-        .inv
-        .lock_unpoison()
+        .inv_guard()
         .get(&slot)
         .map(|st| st.0)
         .unwrap_or(0);
@@ -11154,7 +11123,7 @@ fn prepare_live_mob_dimension(
             .map(|player| ObservedPlayer {
                 entity_id: player.client.eid,
                 game_mode: player.client.gm.get(),
-                alive: *player.client.hp.lock_unpoison() > 0.0,
+                alive: *player.client.hp_guard() > 0.0,
             }),
     );
     // H9/H10/H11: the pure per-mob probes (block/fluid/env reads, the pet
@@ -11976,7 +11945,7 @@ fn commit_live_mob_dimension(
                         MobTargetSnapshot {
                             eid: seen.entity_id,
                             pos: [target.pos.0, target.pos.1, target.pos.2],
-                            hp: *target.client.hp.lock_unpoison(),
+                            hp: *target.client.hp_guard(),
                             visible: seen.line_of_sight,
                         }
                     }),
@@ -17875,7 +17844,7 @@ struct ElytraMotionSample {
 fn elytra_wall_collision_tick(client: &Arc<Client>, dim: DimId, x: f64, y: f64, z: f64) {
     let fall_flying = client.fall_fly.get();
     let gm = client.gm.get();
-    let alive = *client.hp.lock_unpoison() > 0.0;
+    let alive = *client.hp_guard() > 0.0;
     let mut samples = elytra_motion_samples();
     let previous = samples.get(&client.eid).copied();
     let current_speed = previous
@@ -17924,7 +17893,7 @@ fn elytra_wall_collision_tick(client: &Arc<Client>, dim: DimId, x: f64, y: f64, 
                     .and_then(|p| p.effects.as_deref()),
             );
             broadcast_entity_sound(client.eid, hurt_sound, 7);
-            if *client.hp.lock_unpoison() <= 0.0 {
+            if *client.hp_guard() <= 0.0 {
                 drop_player_items_on_death(client);
                 player_death_broadcast(&client.name, "fly_into_wall");
             }
@@ -22580,8 +22549,7 @@ fn use_redstone_component(c: &Client, (dim, x, y, z): DimBlockPos, state: u32) -
             };
             let held_slot = 36 + c.held.get();
             let held_stack = c
-                .inv
-                .lock_unpoison()
+                .inv_guard()
                 .get(&held_slot)
                 .cloned();
             let held_name = held_stack
@@ -22625,10 +22593,10 @@ fn use_redstone_component(c: &Client, (dim, x, y, z): DimBlockPos, state: u32) -
                 // for a single held item; a stacked one shrinks and the filled
                 // item drops back into the inventory.
                 if c.gm.get() != 1 {
-                    let before = c.inv.lock_unpoison().clone();
+                    let before = c.inv_guard().clone();
                     let mut overflow: Option<Stack> = None;
                     {
-                        let mut inv = c.inv.lock_unpoison();
+                        let mut inv = c.inv_guard();
                         let filled = outcome.returns.as_deref().and_then(name_to_item);
                         let held = inv.get(&held_slot).cloned().unwrap_or_default();
                         if held.1 > 0 {
@@ -22689,7 +22657,7 @@ fn use_redstone_component(c: &Client, (dim, x, y, z): DimBlockPos, state: u32) -
                             }
                         }
                     }
-                    let after = c.inv.lock_unpoison().clone();
+                    let after = c.inv_guard().clone();
                     inventory_slot_resync(c, held_slot);
                     for slot in before
                         .keys()
@@ -22721,8 +22689,7 @@ fn use_redstone_component(c: &Client, (dim, x, y, z): DimBlockPos, state: u32) -
         {
             let held_slot = 36 + c.held.get();
             let held_stack = c
-                .inv
-                .lock_unpoison()
+                .inv_guard()
                 .get(&held_slot)
                 .cloned();
             let is_water_bottle = held_stack.as_ref().is_some_and(|st| {
@@ -22754,10 +22721,10 @@ fn use_redstone_component(c: &Client, (dim, x, y, z): DimBlockPos, state: u32) -
                     1.0,
                 );
                 if c.gm.get() != 1 {
-                    let before = c.inv.lock_unpoison().clone();
+                    let before = c.inv_guard().clone();
                     let mut overflow: Option<Stack> = None;
                     {
-                        let mut inv = c.inv.lock_unpoison();
+                        let mut inv = c.inv_guard();
                         let bottle_id = name_to_item("minecraft:glass_bottle");
                         let held = inv.get(&held_slot).cloned().unwrap_or_default();
                         if held.1 > 0 {
@@ -22784,7 +22751,7 @@ fn use_redstone_component(c: &Client, (dim, x, y, z): DimBlockPos, state: u32) -
                             }
                         }
                     }
-                    let after = c.inv.lock_unpoison().clone();
+                    let after = c.inv_guard().clone();
                     inventory_slot_resync(c, held_slot);
                     for slot in before
                         .keys()
@@ -22815,8 +22782,7 @@ fn use_redstone_component(c: &Client, (dim, x, y, z): DimBlockPos, state: u32) -
                 .unwrap_or(0);
             let held_slot = 36 + c.held.get();
             let held_name = c
-                .inv
-                .lock_unpoison()
+                .inv_guard()
                 .get(&held_slot)
                 .and_then(|stack| item_to_name(stack.0).map(str::to_owned));
             let anchors_work = worldgen::dim_respawn_anchor_works(dim);
@@ -22829,7 +22795,7 @@ fn use_redstone_component(c: &Client, (dim, x, y, z): DimBlockPos, state: u32) -
                             note_block_update_dim(dim, x, y, z, updated);
                         }
                         if c.gm.get() != 1 {
-                            let mut inv = c.inv.lock_unpoison();
+                            let mut inv = c.inv_guard();
                             if let Some(held) = inv.get(&held_slot).cloned() {
                                 if held.1 <= 1 {
                                     inv.remove(&held_slot);
@@ -22848,7 +22814,7 @@ fn use_redstone_component(c: &Client, (dim, x, y, z): DimBlockPos, state: u32) -
                         c.respawn.lock_unpoison().pt =
                             Some((position.0, position.1, position.2, angle));
                         c.respawn.lock_unpoison().dim = dim;
-                        let inventory = c.inv.lock_unpoison().clone();
+                        let inventory = c.inv_guard().clone();
                         let mut snapshot = PlayerSave::capture(c, client_dim_pos(c), &inventory);
                         snapshot.respawn = Some(SpawnTarget {
                             kind: SpawnTargetKind::Anchor,
@@ -24015,8 +23981,7 @@ fn try_live_block_placement(
     }
     if game_mode == 2 {
         let held_stack = c
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .get(&held_player_menu_slot(held))
             .cloned()
             .unwrap_or((0, 0, Vec::new()));
@@ -24087,7 +24052,7 @@ fn try_live_block_placement(
     // `getStateForPlacement` gave them, or the derived half would collapse onto
     // the primary one.
     let placed_stack = {
-        let inv = c.inv.lock_unpoison();
+        let inv = c.inv_guard();
         inv.get(&(36 + held))
             .filter(|stack| stack.0 == item && stack.1 > 0)
             .cloned()
@@ -24133,8 +24098,7 @@ fn try_live_block_placement(
         }
         let slot_idx = held_player_menu_slot(held);
         let stack = c
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .get(&slot_idx)
             .cloned()
             .unwrap_or((0, 0, Vec::new()));
@@ -24227,8 +24191,7 @@ fn try_live_block_placement(
                 if !ac_has_infinite_materials(c.gm.get()) {
                     if let Some(empty_bucket) = name_to_item("minecraft:bucket") {
                         let slot = 36 + held;
-                        c.inv
-                            .lock_unpoison()
+                        c.inv_guard()
                             .insert(slot, (empty_bucket, 1, Vec::new()));
                         inventory_slot_resync(c, slot);
                     } else {
@@ -32981,7 +32944,7 @@ fn compute_safe_initial_world_spawn() -> (f64, f64, f64) {
 /// their trackers — the same wire shape `live_mob_player_effect` sends.
 fn w_be_grant_effect(client: &Client, id: i32, amp: i32, game_ticks: i32) {
     if !matches!(client.gm.get(), 0 | 2)
-        || *client.hp.lock_unpoison() <= 0.0
+        || *client.hp_guard() <= 0.0
     {
         return;
     }
@@ -39769,8 +39732,7 @@ mod mineshaft_runtime_tests {
             Some((book_entry.slot, (0, 0, Vec::new())))
         );
         assert!(me
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .values()
             .any(|st| {
                 st.0 == name_to_item("enchanted_book").unwrap()
@@ -40027,7 +39989,7 @@ mod mineshaft_runtime_tests {
         let (mut sock, server_thread, me) = connect_play_client(name, uuid);
         me.gm.set(0);
         {
-            let mut inv = me.inv.lock_unpoison();
+            let mut inv = me.inv_guard();
             inv.insert(36, (name_to_item("stone").unwrap(), 1, Vec::new()));
             // Two placements share the dirt stack (into stone, then into air);
             // a successful place consumes one, so the stack needs two.
@@ -40042,8 +40004,7 @@ mod mineshaft_runtime_tests {
             "{name}: an honest placement must succeed"
         );
         let first_place_consumed = me
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .get(&36)
             .is_none();
         ac_place(&mut sock, (1, 71, 0), 1, 2);
@@ -40071,7 +40032,7 @@ mod mineshaft_runtime_tests {
         // Expire the 60-tick login spawn-invulnerability window so vanilla fall
         // damage reaches the player immediately.
         me.spawn_invulnerable.store(0, Ordering::Relaxed);
-        *me.hp.lock_unpoison() = 20.0;
+        *me.hp_guard() = 20.0;
         *me.pos_guard() = (0.5, 100.0, 0.5, 0.0, 0.0, true);
         *me.fall_from_guard() = 100.0;
         let mut y = 100.0;
@@ -40080,7 +40041,7 @@ mod mineshaft_runtime_tests {
             ac_move(&mut sock, (0.5, y, 0.5), true);
         }
         std::thread::sleep(Duration::from_millis(100));
-        let nofall_hp = *me.hp.lock_unpoison();
+        let nofall_hp = *me.hp_guard();
         let _ = sock.shutdown(Shutdown::Both);
         drop(sock);
         let _ = server_thread.join();
@@ -40201,8 +40162,7 @@ mod mineshaft_runtime_tests {
         let (mut sock, server_thread, me) = connect_play_client("AcBuilder", [0x45u8; 16]);
         me.gm.set(1);
         *me.pos_guard() = (0.5, 71.0, 0.5, 0.0, 0.0, true);
-        me.inv
-            .lock_unpoison()
+        me.inv_guard()
             .insert(36, (name_to_item("dirt").unwrap(), 1, Vec::new()));
         // Creative: a 40-block flight in one packet and an air-placement are fine.
         ac_move(&mut sock, (40.5, 90.0, 0.5), false);
@@ -40436,8 +40396,7 @@ mod mineshaft_runtime_tests {
 
         let diamond = name_to_item("diamond").unwrap();
         alice
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .insert(9, (diamond, 1, Vec::new()));
         let mut click1 = vec![1u8];
         write_varint(&mut click1, 0);
@@ -43437,8 +43396,7 @@ mod vanilla_leash_tests {
         };
         let lead = name_to_item("lead").unwrap();
         client
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .insert(36, (lead, 2, Vec::new()));
 
         // Right-click with a lead: tether to the player, wire 0x59(mob, player),
@@ -43452,8 +43410,7 @@ mod vanilla_leash_tests {
         assert_eq!(id, 0x15);
         assert_eq!(
             client
-                .inv
-                .lock_unpoison()
+                .inv_guard()
                 .get(&36)
                 .map(|s| s.1),
             Some(1)
@@ -43689,14 +43646,12 @@ mod vanilla_leash_tests {
         let tag = name_to_item("name_tag").unwrap();
         // An unrenamed tag does nothing.
         client
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .insert(36, (tag, 1, Vec::new()));
         assert!(!leash_name_tag_interact(&client, mob.eid, 36));
         // A renamed tag applies the custom name and is consumed in survival.
         client
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .insert(36, (tag, 1, vec![(COMP_CUSTOM_NAME, nbt_string("Bessie"))]));
         assert!(leash_name_tag_interact(&client, mob.eid, 36));
         assert_eq!(
@@ -43733,8 +43688,7 @@ mod vanilla_leash_tests {
         data_entity_extras()
             .remove(&format!("e:{}", mob.eid));
         assert!(client
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .get(&36)
             .is_none());
     }
@@ -45494,8 +45448,7 @@ mod placed_item_block_entity_component_tests {
         );
         let stack = stack_of(item, vec![(COMP_CONTAINER, payload)]);
         client
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .insert(36, stack);
         assert!(
             place_on_top(&client, dim, clicked, 0, item),
@@ -45584,8 +45537,7 @@ mod placed_item_block_entity_component_tests {
         ];
         let comps = beehive_bees_component(&occupants).expect("bees component");
         client
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .insert(36, stack_of(item, comps));
         assert!(
             place_on_top(&client, dim, clicked, 0, item),
@@ -45636,8 +45588,7 @@ mod placed_item_block_entity_component_tests {
         ]);
         let payload = crate::nbt::write_network_nbt(&tag).expect("network NBT");
         client
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .insert(36, stack_of(item, vec![(COMP_BLOCK_ENTITY_DATA, payload)]));
         assert!(
             place_on_top(&client, dim, clicked, 0, item),
@@ -45710,7 +45661,7 @@ mod placed_item_block_entity_component_tests {
         for slot in 0..13i16 {
             slots.insert(slot, (apples, 64, Vec::new()));
         }
-        client.inv.lock_unpoison().insert(
+        client.inv_guard().insert(
             36,
             stack_of(
                 item,
@@ -47312,8 +47263,7 @@ mod w10_root_parity_main_tests {
         // Look direction deliberately misses the block so only packet_hit resolves the slot.
         *c.pos_guard() =
             (f64::from(bx) + 0.5, f64::from(by), f64::from(bz) + 1.5, 180.0, 10.0, true);
-        c.inv
-            .lock_unpoison()
+        c.inv_guard()
             .insert(36, (book_item, 4, Vec::new()));
 
         let ok0 = open_live_block_menu_for_hit(
@@ -47327,8 +47277,7 @@ mod w10_root_parity_main_tests {
         let st1 = block_at_dim(dim, bx, by, bz);
         let sig1 = comparator_analog_output_dim(dim, (bx, by, bz));
         let count1 = c
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .get(&36)
             .map_or(0, |s| s.1);
 
@@ -47624,7 +47573,7 @@ mod wave49_phase7_parity_tests {
         let (c, _rx) = effect_tests::client_pair();
         *c.dim_guard() = dim;
         c.gm.set(0);
-        c.inv.lock_unpoison().insert(36, (disc_item, 1, Vec::new()));
+        c.inv_guard().insert(36, (disc_item, 1, Vec::new()));
 
         let inserted = open_live_block_menu_for_hit(
             &c,
@@ -47673,14 +47622,14 @@ mod wave49_phase7_parity_tests {
         let c = Arc::new(c);
         *c.dim_guard() = dim;
         c.gm.set(0);
-        c.inv.lock_unpoison().insert(36, (honeycomb, 4, Vec::new()));
+        c.inv_guard().insert(36, (honeycomb, 4, Vec::new()));
 
         let ok = try_tool_block_use(&c, dim, (bx, by, bz), 1, 0, 1, &|pos, st| {
             set_block_dim(dim, pos.0, pos.1, pos.2, st);
             true
         });
         let block_after = reg.name_of(block_at_dim(dim, bx, by, bz)).to_string();
-        let count_after = c.inv.lock_unpoison().get(&36).map_or(0, |s| s.1);
+        let count_after = c.inv_guard().get(&36).map_or(0, |s| s.1);
 
         set_block_dim(dim, bx, by, bz, air);
 
@@ -47779,7 +47728,7 @@ mod wave49_phase7_parity_tests {
         c.gm.set(0);
         *c.pos_guard() =
             (f64::from(bx) + 0.5, f64::from(by), f64::from(bz + 2) + 0.5, 180.0, 0.0, true);
-        c.inv.lock_unpoison().insert(36, (diamond, 1, Vec::new()));
+        c.inv_guard().insert(36, (diamond, 1, Vec::new()));
 
         let mut ins_ok = false;
         let mut count_after_ins = 99u8;
@@ -47787,7 +47736,7 @@ mod wave49_phase7_parity_tests {
         let mut wire_after_rot = None;
         if let Some(eid) = frame_eid {
             ins_ok = frame_interact(&c, eid, 36);
-            count_after_ins = c.inv.lock_unpoison().get(&36).map_or(0, |s| s.1);
+            count_after_ins = c.inv_guard().get(&36).map_or(0, |s| s.1);
             // Advance 2 game ticks for the comparator scheduled tick.
             for _ in 0..3 {
                 TICK_IDX.fetch_add(1, Ordering::Relaxed);
@@ -47896,7 +47845,7 @@ mod wave49_phase7_parity_tests {
         let c = Arc::new(c);
         *c.dim_guard() = dim;
         c.gm.set(0);
-        c.inv.lock_unpoison().insert(36, (snow_item, 4, Vec::new()));
+        c.inv_guard().insert(36, (snow_item, 4, Vec::new()));
 
         let ok1 = try_live_block_placement(&c, (dim, bx, by, bz), 1, (0.5, 0.125, 0.5), 0, snow_item, snow1);
         let l1 = reg.get_prop(block_at_dim(dim, bx, by, bz), "layers");
@@ -47932,7 +47881,7 @@ mod wave49_phase7_parity_tests {
         let c = Arc::new(c);
         *c.dim_guard() = dim;
         c.gm.set(0);
-        c.inv.lock_unpoison().insert(36, (cane_item, 4, Vec::new()));
+        c.inv_guard().insert(36, (cane_item, 4, Vec::new()));
 
         let ok_dry = try_live_block_placement(&c, (dim, bx, by - 1, bz), 1, (0.5, 1.0, 0.5), 0, cane_item, sand);
         let dry_after = reg.name_of(block_at_dim(dim, bx, by, bz)).to_string();
@@ -47978,16 +47927,16 @@ mod wave49_phase7_parity_tests {
         let c = Arc::new(c);
         *c.dim_guard() = dim;
         c.gm.set(0);
-        c.inv.lock_unpoison().insert(36, (bottle, 1, Vec::new()));
+        c.inv_guard().insert(36, (bottle, 1, Vec::new()));
 
         let ok_bot = try_use_block_family(&c, dim, (bx, by, bz), hive, 0, 3);
         let lvl1 = reg.get_prop(block_at_dim(dim, bx, by, bz), "honey_level");
-        let got_item = c.inv.lock_unpoison().get(&36).map(|s| (s.0, s.1));
+        let got_item = c.inv_guard().get(&36).map(|s| (s.0, s.1));
 
-        c.inv.lock_unpoison().insert(36, (shears, 1, Vec::new()));
+        c.inv_guard().insert(36, (shears, 1, Vec::new()));
         let ok_shr = try_use_block_family(&c, dim, (bx + 2, by, bz), hive, 0, 3);
         let lvl2 = reg.get_prop(block_at_dim(dim, bx + 2, by, bz), "honey_level");
-        let shr_comps = c.inv.lock_unpoison().get(&36).map(|s| s.2.len()).unwrap_or(0);
+        let shr_comps = c.inv_guard().get(&36).map(|s| s.2.len()).unwrap_or(0);
 
         set_block_dim(dim, bx, by, bz, air);
         set_block_dim(dim, bx + 2, by, bz, air);
@@ -48081,8 +48030,7 @@ mod wave49_phase7_parity_tests {
         let (c, _rx) = crate::effect_tests::client_pair();
         let c = Arc::new(c);
         c.gm.set(0);
-        c.inv
-            .lock_unpoison()
+        c.inv_guard()
             .insert(36, (helmet, 1, Vec::new()));
 
         let handled = armor_stand_interact(&c, stand_eid, 36, Some([0.0, 1.5, 0.0]));
@@ -48090,8 +48038,7 @@ mod wave49_phase7_parity_tests {
             .remove(&stand_eid)
             .map(|eq| (eq.get(EquipmentSlot::Head).0, eq.get(EquipmentSlot::Head).1));
         let remaining = c
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .get(&36)
             .map(|s| s.1)
             .unwrap_or(0);
@@ -48972,7 +48919,7 @@ mod creative_environment_state_tests {
         let water = reg.state_of("minecraft:water", None);
 
         let (creative, mut peer) = player_at(970_101, 1, (x, y, z));
-        let before = *creative.hp.lock_unpoison();
+        let before = *creative.hp_guard();
 
         set_block_dim(DimId::Overworld, x, y, z, lava);
         tick_once(&creative, 20);
@@ -48985,7 +48932,7 @@ mod creative_environment_state_tests {
             "the burning creative player must be told so on the wire"
         );
         assert_eq!(
-            *creative.hp.lock_unpoison(),
+            *creative.hp_guard(),
             before,
             "creative lava damage must be refused"
         );
@@ -49003,7 +48950,7 @@ mod creative_environment_state_tests {
             "the extinguished player's on_fire bit must go back down: {extinguished:?}"
         );
         assert_eq!(
-            *creative.hp.lock_unpoison(),
+            *creative.hp_guard(),
             before,
             "the water cell deals no damage either"
         );
@@ -49042,7 +48989,7 @@ mod creative_environment_state_tests {
             "the freeze ramp is cleared with the burn"
         );
         assert_eq!(
-            *spectator.hp.lock_unpoison(),
+            *spectator.hp_guard(),
             20.0,
             "environmental damage never reaches a spectator"
         );
@@ -49064,10 +49011,10 @@ mod creative_environment_state_tests {
         // `ServerPlayer.doTick` zeroes the hurt window, so the first sample is
         // not rejected by an inherited invulnerability cooldown.
         survival
-            .hurt.lock_unpoison().invulnerable = 0;
+            .hurt_guard().invulnerable = 0;
         tick_once(&survival, 20);
         assert!(
-            *survival.hp.lock_unpoison() < 20.0,
+            *survival.hp_guard() < 20.0,
             "the survival arm must still take lava damage in the same cell"
         );
         player_fire_ticks()
@@ -49302,8 +49249,7 @@ mod block_state_placement_tests {
             true,
         );
         client
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .insert(36, stack.clone());
         // Up-face click on the stone below: the light lands at (x, y+1, z).
         assert!(try_live_block_placement(

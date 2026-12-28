@@ -1588,7 +1588,7 @@ fn pickup_tick_drains_across_selected_offhand_then_hotbar() {
     let (client, _receiver) = client_pair();
     client.held.set(4);
     let stone = name_to_item("stone").unwrap();
-    *client.inv.lock_unpoison() = [9, 36, 40, 45]
+    *client.inv_guard() = [9, 36, 40, 45]
         .into_iter()
         .map(|key| (key, (stone, 60, vec![])))
         .collect();
@@ -1608,7 +1608,7 @@ fn pickup_tick_drains_across_selected_offhand_then_hotbar() {
     });
     drop_tick();
     let remaining: Vec<_> = drops().lock_unpoison().iter().map(|d| d.cnt).collect();
-    let actual = client.inv.lock_unpoison().clone();
+    let actual = client.inv_guard().clone();
     assert!(
         remaining.is_empty(),
         "pickup left entity counts {remaining:?}"
@@ -1632,8 +1632,8 @@ fn pickup_tick_keeps_the_partial_entity_without_a_take_event() {
     let (client, mut receiver) = client_pair();
     let stone = name_to_item("stone").unwrap();
     let dirt = name_to_item("dirt").unwrap();
-    *client.inv.lock_unpoison() = (9..=44).map(|key| (key, (dirt, 64, vec![]))).collect();
-    client.inv.lock_unpoison().insert(45, (stone, 60, vec![]));
+    *client.inv_guard() = (9..=44).map(|key| (key, (dirt, 64, vec![]))).collect();
+    client.inv_guard().insert(45, (stone, 60, vec![]));
     client.seen.lock_unpoison().insert(9999);
     let client = Arc::new(client);
     clients().lock_unpoison().push(client.clone());
@@ -1651,7 +1651,7 @@ fn pickup_tick_keeps_the_partial_entity_without_a_take_event() {
     });
     drop_tick();
     let remaining: Vec<_> = drops().lock_unpoison().iter().map(|d| d.cnt).collect();
-    let offhand = client.inv.lock_unpoison().get(&45).cloned();
+    let offhand = client.inv_guard().get(&45).cloned();
     client
         .sock
         .lock()
@@ -1689,10 +1689,10 @@ fn pickup_tick_tries_the_next_player_but_never_inserts_a_stale_stack() {
     // With two eligible players, the live drop is consumed only once.
     for (full, creative) in [(false, false), (true, false), (true, true)] {
         first.gm.set(u8::from(creative));
-        first.inv.lock_unpoison().clear();
-        second.inv.lock_unpoison().clear();
+        first.inv_guard().clear();
+        second.inv_guard().clear();
         if full {
-            *first.inv.lock_unpoison() = (9..=44).map(|key| (key, (stone, 64, vec![]))).collect();
+            *first.inv_guard() = (9..=44).map(|key| (key, (stone, 64, vec![]))).collect();
         }
         drops().lock_unpoison().push(Drop {
             eid: 9999,
@@ -1708,8 +1708,8 @@ fn pickup_tick_tries_the_next_player_but_never_inserts_a_stale_stack() {
         });
         drop_tick();
         let remaining = drops().lock_unpoison().len();
-        let a = first.inv.lock_unpoison().clone();
-        let b = second.inv.lock_unpoison().clone();
+        let a = first.inv_guard().clone();
+        let b = second.inv_guard().clone();
         assert_eq!(remaining, 0);
         if full {
             assert_eq!(a[&36].1, 64);
@@ -1780,7 +1780,7 @@ fn pickup_tick_refuses_a_drop_inside_its_pickup_delay() {
         Some((1, 10)),
         "a refused take must leave the entity's count and its aging stage alone"
     );
-    let young = client.inv.lock_unpoison().clone();
+    let young = client.inv_guard().clone();
     assert!(
         young.is_empty(),
         "a fresh drop was collected: {young:?}"
@@ -1806,7 +1806,7 @@ fn pickup_tick_refuses_a_drop_inside_its_pickup_delay() {
         "age {} is inside the delay and must refuse the take",
         delay - 1
     );
-    let edge = client.inv.lock_unpoison().clone();
+    let edge = client.inv_guard().clone();
     assert!(
         edge.is_empty(),
         "the tick before the threshold collected: {edge:?}"
@@ -1833,7 +1833,7 @@ fn pickup_tick_refuses_a_drop_inside_its_pickup_delay() {
         "the drop that reached the delay was never collected"
     );
     assert_eq!(
-        client.inv.lock_unpoison().get(&36),
+        client.inv_guard().get(&36),
         Some(&(stone, 10, vec![])),
         "the aged drop must reach the selected slot, collector {eid}"
     );
@@ -1853,7 +1853,7 @@ fn pickup_tick_collects_at_the_delay_and_reports_the_original_count() {
     client.seen.lock_unpoison().insert(9130);
     // The offhand holds 60, so the ten items spill from it into the selected slot: two slots
     // must change, and the entity is still consumed whole.
-    client.inv.lock_unpoison().insert(45, (stone, 60, vec![]));
+    client.inv_guard().insert(45, (stone, 60, vec![]));
     let client = Arc::new(client);
     *clients().lock_unpoison() = vec![client.clone()].into();
     drops().lock_unpoison().push(Drop {
@@ -1874,12 +1874,12 @@ fn pickup_tick_collects_at_the_delay_and_reports_the_original_count() {
         "a drop at its delay must be consumed whole"
     );
     assert_eq!(
-        client.inv.lock_unpoison().get(&45),
+        client.inv_guard().get(&45),
         Some(&(stone, 64, vec![])),
         "the offhand must be filled from the aged drop"
     );
     assert_eq!(
-        client.inv.lock_unpoison().get(&36),
+        client.inv_guard().get(&36),
         Some(&(stone, 6, vec![])),
         "the spill must reach the selected slot"
     );
@@ -1929,8 +1929,8 @@ fn pickup_tick_delay_boundary_keeps_the_partial_insert_and_leftover() {
     let stone = name_to_item("stone").unwrap();
     let dirt = name_to_item("dirt").unwrap();
     client.seen.lock_unpoison().insert(9140);
-    *client.inv.lock_unpoison() = (9..=44).map(|key| (key, (dirt, 64, vec![]))).collect();
-    client.inv.lock_unpoison().insert(45, (stone, 60, vec![]));
+    *client.inv_guard() = (9..=44).map(|key| (key, (dirt, 64, vec![]))).collect();
+    client.inv_guard().insert(45, (stone, 60, vec![]));
     let client = Arc::new(client);
     *clients().lock_unpoison() = vec![client.clone()].into();
     let delay = server_ticks(PICKUP_DELAY_GT) as i32;
@@ -1948,12 +1948,12 @@ fn pickup_tick_delay_boundary_keeps_the_partial_insert_and_leftover() {
     });
     drop_tick();
     assert_eq!(
-        client.inv.lock_unpoison().get(&45),
+        client.inv_guard().get(&45),
         Some(&(stone, 60, vec![])),
         "the tick before the threshold merged into the offhand"
     );
     assert_eq!(
-        client.inv.lock_unpoison().get(&9),
+        client.inv_guard().get(&9),
         Some(&(dirt, 64, vec![])),
         "the tick before the threshold rewrote another slot"
     );
@@ -1968,7 +1968,7 @@ fn pickup_tick_delay_boundary_keeps_the_partial_insert_and_leftover() {
     // result is different for having waited.
     drop_tick();
     let remaining: Vec<u8> = drops().lock_unpoison().iter().map(|d| d.cnt).collect();
-    let offhand = client.inv.lock_unpoison().get(&45).cloned();
+    let offhand = client.inv_guard().get(&45).cloned();
     assert_eq!(remaining, [6], "the leftover must stay on the entity");
     assert_eq!(offhand, Some((stone, 64, vec![])));
     client
@@ -2010,8 +2010,8 @@ fn pickup_tick_delay_keeps_the_next_player_eligible() {
     *clients().lock_unpoison() = vec![first.clone(), second.clone()].into();
     let stone = name_to_item("stone").unwrap();
     let dirt = name_to_item("dirt").unwrap();
-    *first.inv.lock_unpoison() = (9..=44).map(|key| (key, (dirt, 64, vec![]))).collect();
-    let full = first.inv.lock_unpoison().clone();
+    *first.inv_guard() = (9..=44).map(|key| (key, (dirt, 64, vec![]))).collect();
+    let full = first.inv_guard().clone();
     let delay = server_ticks(PICKUP_DELAY_GT) as i32;
     drops().lock_unpoison().push(Drop {
         eid: 9150,
@@ -2027,7 +2027,7 @@ fn pickup_tick_delay_keeps_the_next_player_eligible() {
     });
     drop_tick();
     assert!(
-        second.inv.lock_unpoison().is_empty(),
+        second.inv_guard().is_empty(),
         "the second player collected a drop inside its delay"
     );
     assert_eq!(
@@ -2041,12 +2041,12 @@ fn pickup_tick_delay_keeps_the_next_player_eligible() {
         "the full player monopolized the drop instead of letting the next one take it"
     );
     assert_eq!(
-        *second.inv.lock_unpoison(),
+        *second.inv_guard(),
         SlotMap::from_iter([(36, (stone, 10, vec![]))]),
         "the next eligible player must receive the aged drop"
     );
     assert_eq!(
-        *first.inv.lock_unpoison(),
+        *first.inv_guard(),
         full,
         "the full player's inventory must not change"
     );
@@ -2064,7 +2064,7 @@ fn pickup_tick_excludes_spectator_and_dead_players() {
 
     let (mut dead, mut dead_rx) = client_pair();
     dead.eid += 1;
-    *dead.hp.lock_unpoison() = 0.0;
+    *dead.hp_guard() = 0.0;
     dead.seen.lock_unpoison().insert(9201);
     let dead = Arc::new(dead);
 
@@ -2084,11 +2084,11 @@ fn pickup_tick_excludes_spectator_and_dead_players() {
     });
     drop_tick();
     assert!(
-        spectator.inv.lock_unpoison().is_empty(),
+        spectator.inv_guard().is_empty(),
         "spectator player must never pick up drops"
     );
     assert!(
-        dead.inv.lock_unpoison().is_empty(),
+        dead.inv_guard().is_empty(),
         "dead player (hp <= 0) must never pick up drops"
     );
     assert_eq!(
@@ -2116,7 +2116,7 @@ fn pickup_tick_excludes_spectator_and_dead_players() {
     drop_tick();
     assert!(drops().lock_unpoison().is_empty());
     assert_eq!(
-        spectator.inv.lock_unpoison().get(&36),
+        spectator.inv_guard().get(&36),
         Some(&(stone, 8, vec![]))
     );
 }
@@ -2161,7 +2161,7 @@ fn pickup_tick_matches_1_21_1_player_touch_aabb_boundaries() {
     ];
 
     for (eid, x, y, z, sneaking, fall_fly, expect_pickup, reason) in cases {
-        client.inv.lock_unpoison().clear();
+        client.inv_guard().clear();
         drops().lock_unpoison().clear();
         client.sneaking.set(sneaking);
         client.fall_fly.set(fall_fly);
@@ -2221,16 +2221,16 @@ fn pickup_tick_enforces_target_uuid_over_closer_non_target() {
     });
     drop_tick();
     assert!(drops().lock_unpoison().is_empty());
-    assert!(closer.inv.lock_unpoison().is_empty(), "non-target closer player must not pick up targeted drop");
+    assert!(closer.inv_guard().is_empty(), "non-target closer player must not pick up targeted drop");
     assert_eq!(
-        owner.inv.lock_unpoison().get(&36),
+        owner.inv_guard().get(&36),
         Some(&(stone, 5, vec![])),
         "target owner must pick up targeted drop"
     );
 
     // 2. Target = None, Thrower = uuid_owner: thrower alone does NOT restrict pickup in 1.21.1 ItemEntity.playerTouch.
-    closer.inv.lock_unpoison().clear();
-    owner.inv.lock_unpoison().clear();
+    closer.inv_guard().clear();
+    owner.inv_guard().clear();
     drops().lock_unpoison().push(Drop {
         eid: 9231,
         x: 0.0,
@@ -2246,13 +2246,13 @@ fn pickup_tick_enforces_target_uuid_over_closer_non_target() {
     drop_tick();
     assert!(drops().lock_unpoison().is_empty());
     assert_eq!(
-        closer.inv.lock_unpoison().get(&36),
+        closer.inv_guard().get(&36),
         Some(&(stone, 3, vec![])),
         "thrower alone must not block another player from picking up an untargeted drop"
     );
 
     // 3. Targeted drop with non-present owner stays on the ground even when closer non-target or an Actor is on top.
-    closer.inv.lock_unpoison().clear();
+    closer.inv_guard().clear();
     let old_actors = std::mem::take(&mut *actors().lock_unpoison());
     let actor = Arc::new(Actor {
         name: "bot".into(),
@@ -2279,7 +2279,7 @@ fn pickup_tick_enforces_target_uuid_over_closer_non_target() {
     });
     drop_tick();
     actor_tick();
-    assert!(closer.inv.lock_unpoison().is_empty());
+    assert!(closer.inv_guard().is_empty());
     assert!(actor.inv.lock_unpoison().is_empty(), "actor without matching UUID must not absorb targeted drop");
     assert_eq!(drops().lock_unpoison().len(), 1);
     *actors().lock_unpoison() = old_actors;
@@ -11348,8 +11348,7 @@ fn tick_parallel_mob_tick_matches_serial_observably() {
         *dummy.pos_guard() =
             (8.5, 64.0, 8.5, -90.0, 0.0, true);
         dummy
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .insert(36, (name_to_item("wheat").unwrap(), 1, Vec::new()));
         let client = Arc::new(dummy);
         *clients().lock_unpoison() = vec![client.clone()].into();

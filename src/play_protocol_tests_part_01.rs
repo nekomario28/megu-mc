@@ -271,7 +271,7 @@ mod mod_lifecycle_wire_tests {
     }
 
     fn hold(me: &Client, slot: i16, item: &str, comps: Comps) {
-        *me.inv.lock_unpoison() = SlotMap::from_iter([(
+        *me.inv_guard() = SlotMap::from_iter([(
             held_player_menu_slot(slot),
             (name_to_item(item).unwrap(), 2, comps),
         )]);
@@ -299,8 +299,7 @@ mod mod_lifecycle_wire_tests {
     }
 
     fn held_count(me: &Client, slot: i16) -> Option<u8> {
-        me.inv
-            .lock_unpoison()
+        me.inv_guard()
             .get(&held_player_menu_slot(slot))
             .map(|stack| stack.1)
     }

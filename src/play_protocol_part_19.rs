@@ -10,8 +10,7 @@ fn disconnect_cleanup_with_login(
     // cleanup, but a shutdown capture that fits between removal and that later
     // refinement must never fall back to the previous login's stale state.
     let preliminary_inventory = me_cleanup
-        .inv
-        .lock_unpoison()
+        .inv_guard()
         .clone();
     save_live_player_snapshot(me_cleanup, client_dim_pos(me_cleanup), &preliminary_inventory);
     // EOF ends the live session immediately. Do this before item, menu and
@@ -57,7 +56,7 @@ fn disconnect_cleanup_with_login(
             // are placed back into the inventory (the
             // overflow falls on the ground as item entities)
             let mut back: Vec<Stack> = Vec::new();
-            let cur = std::mem::take(&mut *me_cleanup.cursor.lock_unpoison());
+            let cur = std::mem::take(&mut *me_cleanup.cursor_guard());
             if cur.1 > 0 {
                 back.push(cur);
             }
@@ -72,7 +71,7 @@ fn disconnect_cleanup_with_login(
                     }
                 }
             }
-            let mut inv = me_cleanup.inv.lock_unpoison();
+            let mut inv = me_cleanup.inv_guard();
             let mut to_drop: Vec<Stack> = Vec::new();
             for st in back {
                 // merge into matching stacks first, then first empty slot
@@ -278,7 +277,7 @@ fn consume_one_item(client: &Client, slot: i16) {
     if client.gm.get() == 1 {
         return;
     }
-    let mut inv = client.inv.lock_unpoison();
+    let mut inv = client.inv_guard();
     if let Some(stack) = inv.get_mut(&slot) {
         stack.1 -= 1;
         if stack.1 == 0 {
@@ -345,7 +344,7 @@ fn mob_health_metadata(eid: i32, hp: f32) -> Vec<u8> {
 /// to the owner — the same container 0x15 resync the bucket path uses.
 fn consume_held_one(me: &Arc<Client>, slot: i16) {
     {
-        let mut inv = me.inv.lock_unpoison();
+        let mut inv = me.inv_guard();
         if let Some((item, count, comps)) = inv.get(&slot).cloned() {
             if count > 1 {
                 inv.insert(slot, (item, count - 1, comps));
@@ -369,7 +368,7 @@ fn fill_held_result(me: &Client, menu_slot: i16, result: Stack) {
     }
     let mut emptied = false;
     {
-        let mut inv = me.inv.lock_unpoison();
+        let mut inv = me.inv_guard();
         if let Some((item, count, comps)) = inv.get(&menu_slot).cloned() {
             if count > 1 {
                 inv.insert(menu_slot, (item, count - 1, comps));
@@ -400,8 +399,7 @@ fn try_fill_water_bottle(me: &Arc<Client>, dim: DimId, pos: BlockPos, held_slot:
     }
     let menu_slot = held_player_menu_slot(held_slot);
     let Some((item, _, _)) = me
-        .inv
-        .lock_unpoison()
+        .inv_guard()
         .get(&menu_slot)
         .cloned()
     else {
@@ -463,8 +461,7 @@ fn utility_mob_interact(me: &Arc<Client>, target: i32, slot: i16) -> bool {
         return false;
     }
     let held: Option<Stack> = me
-        .inv
-        .lock_unpoison()
+        .inv_guard()
         .get(&slot)
         .cloned();
     let held_name = held
@@ -537,8 +534,7 @@ fn utility_mob_interact(me: &Arc<Client>, target: i32, slot: i16) -> bool {
             sync_allay_equipment(target, sample);
         }
         MobInteractOutcome::AllayItemTaken(stack) => {
-            me.inv
-                .lock_unpoison()
+            me.inv_guard()
                 .insert(slot, stack);
             held_slot_resync(me);
             broadcast_entity_sound(target, "minecraft:entity.allay.item_taken", 6);

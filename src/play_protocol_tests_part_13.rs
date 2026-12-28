@@ -378,7 +378,7 @@ mod w3_tests {
         let (mut atk_cli, atk_server, atk) = w3_connect("W3PvpAtk", [0x3au8; 16]);
         let (vic_cli, vic_server, vic) = w3_connect("W3PvpVic", [0x3bu8; 16]);
         vic.spawn_invulnerable.store(0, Ordering::Relaxed);
-        let hp0 = *vic.hp.lock_unpoison();
+        let hp0 = *vic.hp_guard();
         // Victim stands one block east of the attacker, who faces east.
         {
             let (px, py, pz, ..) = *atk.pos_guard();
@@ -396,12 +396,12 @@ mod w3_tests {
         send_packet(&mut atk_cli, 0x16, attack.clone()).unwrap();
         std::thread::sleep(Duration::from_millis(400));
         assert_eq!(
-            vic.hurt.lock_unpoison().last_hurt,
+            vic.hurt_guard().last_hurt,
             0.0,
             "pvp=false must cancel the hit before any damage is recorded"
         );
         assert_eq!(
-            vic.hurt.lock_unpoison().invulnerable,
+            vic.hurt_guard().invulnerable,
             0,
             "a cancelled hit must not open the victim's hurt window"
         );
@@ -409,12 +409,12 @@ mod w3_tests {
         apply_runtime_server_config(None, None, None, Some(true), None, None);
         send_packet(&mut atk_cli, 0x16, attack).unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
-        while vic.hurt.lock_unpoison().last_hurt == 0.0 {
+        while vic.hurt_guard().last_hurt == 0.0 {
             assert!(Instant::now() < deadline, "pvp=true hit never landed");
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(
-            *vic.hp.lock_unpoison() < hp0,
+            *vic.hp_guard() < hp0,
             "pvp=true must let the melee reach the victim's health"
         );
         apply_runtime_server_config(None, None, None, None, None, None);
@@ -458,7 +458,7 @@ mod w3_tests {
         // never asks about pvp either.
         let (victim, _sock) = effect_tests::client_pair();
         let victim = Arc::new(victim);
-        let hp = *victim.hp.lock_unpoison();
+        let hp = *victim.hp_guard();
         assert!(
             live_mob_damage_player_typed(
                 &victim,
@@ -470,7 +470,7 @@ mod w3_tests {
             "a mob hit on a player still lands while pvp is off"
         );
         assert!(
-            *victim.hp.lock_unpoison() < hp,
+            *victim.hp_guard() < hp,
             "mob-vs-player damage ignores the pvp switch"
         );
 
@@ -1199,14 +1199,12 @@ let (mut owner, _os) = effect_tests::client_pair();
         }
         // A fed bone is eaten every try, tame or not (survival consumption).
         owner
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .insert(36, (961, 8, Vec::new()));
         live_mob_interact(&owner, wolf.eid, 36);
         assert_eq!(
             owner
-                .inv
-                .lock_unpoison()
+                .inv_guard()
                 .get(&36)
                 .map(|stack| stack.1),
             Some(7),
@@ -1221,14 +1219,12 @@ let (mut owner, _os) = effect_tests::client_pair();
                 break;
             }
             if owner
-                .inv
-                .lock_unpoison()
+                .inv_guard()
                 .get(&36)
                 .is_none()
             {
                 owner
-                    .inv
-                    .lock_unpoison()
+                    .inv_guard()
                     .insert(36, (961, 8, Vec::new()));
             }
             live_mob_interact(&owner, wolf.eid, 36);
@@ -1244,8 +1240,7 @@ let (mut owner, _os) = effect_tests::client_pair();
 
         // Strangers cannot sit or dye someone else's pet.
         stranger
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .insert(36, (955, 1, Vec::new()));
         assert!(!pet_collar_or_parrot_interact(&stranger, wolf.eid, 36));
         assert!(!live_mob_interact(&stranger, wolf.eid, 36));
@@ -1254,8 +1249,7 @@ let (mut owner, _os) = effect_tests::client_pair();
 
         // Owner empty hand toggles sitting.
         owner
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .remove(&36);
         assert!(live_mob_interact(&owner, wolf.eid, 36));
         assert_eq!(fx_pet(wolf.eid).map(|p| p.1), Some(false));
@@ -1264,15 +1258,13 @@ let (mut owner, _os) = effect_tests::client_pair();
 
         // Owner dye colors the collar and consumes one dye in survival.
         owner
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .insert(36, (955, 1, Vec::new()));
         assert!(pet_collar_or_parrot_interact(&owner, wolf.eid, 36));
         assert_eq!(fx_pet(wolf.eid).map(|p| p.3), Some(11));
         assert!(
             owner
-                .inv
-                .lock_unpoison()
+                .inv_guard()
                 .get(&36)
                 .is_none(),
             "the dye used on the collar is consumed"
@@ -1299,14 +1291,12 @@ let (mut owner, _os) = effect_tests::client_pair();
                 .insert(parrot.eid);
         }
         owner
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .insert(36, (853, 8, Vec::new()));
         assert!(pet_collar_or_parrot_interact(&owner, parrot.eid, 36));
         assert_eq!(
             owner
-                .inv
-                .lock_unpoison()
+                .inv_guard()
                 .get(&36)
                 .map(|stack| stack.1),
             Some(7),
@@ -1329,14 +1319,12 @@ let (mut owner, _os) = effect_tests::client_pair();
                 break;
             }
             if owner
-                .inv
-                .lock_unpoison()
+                .inv_guard()
                 .get(&36)
                 .is_none()
             {
                 owner
-                    .inv
-                    .lock_unpoison()
+                    .inv_guard()
                     .insert(36, (853, 8, Vec::new()));
             }
             pet_collar_or_parrot_interact(&owner, parrot.eid, 36);
@@ -1437,8 +1425,7 @@ let (mut owner, _os) = effect_tests::client_pair();
                 .lock_unpoison()
                 .insert(parrot.eid);
             owner
-                .inv
-                .lock_unpoison()
+                .inv_guard()
                 .insert(36, (item, 4, Vec::new()));
             assert!(
                 pet_collar_or_parrot_interact(&owner, parrot.eid, 36),
@@ -1446,8 +1433,7 @@ let (mut owner, _os) = effect_tests::client_pair();
             );
             assert_eq!(
                 owner
-                    .inv
-                    .lock_unpoison()
+                    .inv_guard()
                     .get(&36)
                     .map(|stack| stack.1),
                 Some(3),
@@ -1472,8 +1458,7 @@ let (mut owner, _os) = effect_tests::client_pair();
             .insert(parrot.eid);
         let cookie = name_to_item("cookie").expect("cookie item id");
         owner
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .insert(36, (cookie, 3, Vec::new()));
         assert!(pet_collar_or_parrot_interact(&owner, parrot.eid, 36));
         assert!(
@@ -1485,8 +1470,7 @@ let (mut owner, _os) = effect_tests::client_pair();
         );
         assert_eq!(
             owner
-                .inv
-                .lock_unpoison()
+                .inv_guard()
                 .get(&36)
                 .map(|stack| stack.1),
             Some(2),
@@ -1529,8 +1513,7 @@ let (mut owner, _os) = effect_tests::client_pair();
         }
         let armor = name_to_item("wolf_armor").expect("wolf_armor item id");
         owner
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .insert(36, (armor, 1, Vec::new()));
         assert!(
             pet_collar_or_parrot_interact(&owner, wolf.eid, 36),
@@ -1538,8 +1521,7 @@ let (mut owner, _os) = effect_tests::client_pair();
         );
         assert!(
             owner
-                .inv
-                .lock_unpoison()
+                .inv_guard()
                 .get(&36)
                 .is_none(),
             "the armor stack is consumed into the body slot"

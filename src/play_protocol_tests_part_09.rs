@@ -28,7 +28,7 @@ mod lodestone_compass_wire_tests {
     }
 
     fn tracker_of(me: &Arc<Client>, slot: i16) -> Option<LodestoneTracker> {
-        let inv = me.inv.lock_unpoison();
+        let inv = me.inv_guard();
         let stack = inv.get(&slot)?;
         LodestoneTracker::from_component(comp_get(&stack.2, COMP_LODESTONE_TRACKER)?)
     }
@@ -47,7 +47,7 @@ mod lodestone_compass_wire_tests {
         let previous = block_at(pos.0, pos.1, pos.2);
         set_block(pos.0, pos.1, pos.2, lodestone);
         let slot = held_player_menu_slot(0);
-        me.inv.lock_unpoison().insert(
+        me.inv_guard().insert(
             slot,
             (name_to_item("compass").expect("compass item"), 1, Vec::new()),
         );
@@ -89,7 +89,7 @@ mod lodestone_compass_wire_tests {
         forceloaded()
             .remove(&(pos.0 >> 4, pos.2 >> 4));
         set_block(pos.0, pos.1, pos.2, previous);
-        me.inv.lock_unpoison().remove(&slot);
+        me.inv_guard().remove(&slot);
     }
 }
 
@@ -152,14 +152,13 @@ mod decoration_placement_tests {
 
     #[cfg(megu_vanilla_data)]
     fn hold(me: &Client, slot: i16, item: &str) {
-        *me.inv.lock_unpoison() =
+        *me.inv_guard() =
             SlotMap::from_iter([(held_player_menu_slot(slot), (name_to_item(item).unwrap(), 2, Vec::new()))]);
     }
 
     #[cfg(megu_vanilla_data)]
     fn held_count(me: &Client, slot: i16) -> Option<u8> {
-        me.inv
-            .lock_unpoison()
+        me.inv_guard()
             .get(&held_player_menu_slot(slot))
             .map(|stack| stack.1)
     }

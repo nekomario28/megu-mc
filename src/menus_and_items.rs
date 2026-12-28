@@ -903,7 +903,7 @@ fn damage_held(me: &Arc<Client>) -> bool {
     damage_inv_slot(me, slot)
 }
 fn damage_inv_slot(me: &Client, slot: i16) -> bool {
-    let mut inv = me.inv.lock_unpoison();
+    let mut inv = me.inv_guard();
     let Some(st) = inv.get_mut(&slot) else {
         return false;
     };
@@ -924,8 +924,7 @@ fn damage_inv_slot(me: &Client, slot: i16) -> bool {
 
 fn inventory_slot_resync(me: &Client, slot: i16) {
     let st = me
-        .inv
-        .lock_unpoison()
+        .inv_guard()
         .get(&slot)
         .cloned()
         .unwrap_or((0, 0, Vec::new()));
@@ -2947,8 +2946,9 @@ fn hopper_sched_result(dim: DimId, pos: BlockPos, did_work: bool) {
 fn hopper_furnace_sync(pos: DimBlockPos) {
     let slots = furnace_slot_snapshot_dim(pos.0, (pos.1, pos.2, pos.3));
     for client in client_snapshot() {
-        if client.menus.lock_unpoison().open_furnace == Some(pos) {
-            let inv = client.inv.lock_unpoison().clone();
+        let is_open = client.menus.lock_unpoison().open_furnace == Some(pos);
+        if is_open {
+            let inv = client.inv_guard().clone();
             furnace_push_items_snap(&client, &inv, &slots);
         }
     }
@@ -5308,13 +5308,13 @@ fn dispense_armor(dim: DimId, front: BlockPos, stack: &Stack) -> bool {
         let (cdim, px, py, pz, ..) = client_dim_pos(&client);
         if cdim != dim
             || client.is_spectator()
-            || *client.hp.lock_unpoison() <= 0.0
+            || *client.hp_guard() <= 0.0
             || !overlaps(px, py, pz, 0.3, 1.8)
         {
             continue;
         }
         let installed_pts = {
-            let mut inv = client.inv.lock_unpoison();
+            let mut inv = client.inv_guard();
             if inv.get(&player_slot).is_some_and(|st| st.1 > 0) {
                 None
             } else {
@@ -6228,8 +6228,7 @@ fn xp_mending_candidates(c: &Client) -> Vec<(i16, i32)> {
     let held = c.held.get();
     let equip_slots = [36 + held, 45, 5, 6, 7, 8];
     let mut cands: Vec<(i16, i32)> = c
-        .inv
-        .lock_unpoison()
+        .inv_guard()
         .iter()
         .filter(|(&slot, (it, _, cc))| {
             equip_slots.contains(&slot) && *it > 0 && enchant_level(cc, 22) > 0
@@ -6276,7 +6275,7 @@ fn xp_mending_apply(c: &Client, repairs: &[(i16, i32)]) {
         return;
     }
     {
-        let mut inv = c.inv.lock_unpoison();
+        let mut inv = c.inv_guard();
         for &(slot, damage) in repairs {
             if let Some((it, cnt, mut cc)) = inv.remove(&slot) {
                 comp_set_varint(&mut cc, COMP_DAMAGE, i64::from(damage));
@@ -6366,7 +6365,7 @@ fn drop_tick() {
         let touches: Vec<(bool, bool, DimId, EntityAabb)> = cls
             .iter()
             .map(|c| {
-                let alive = *c.hp.lock_unpoison() > 0.0;
+                let alive = *c.hp_guard() > 0.0;
                 let pdim = *c.dim_guard();
                 (c.is_spectator(), alive, pdim, c.touch_aabb())
             })
@@ -6420,7 +6419,7 @@ fn drop_tick() {
                 let (pdim, alive, spectator, [px, py, pz]) = {
                     let p = *c.pos_guard();
                     let dim = *c.dim_guard();
-                    let alive = *c.hp.lock_unpoison() > 0.0;
+                    let alive = *c.hp_guard() > 0.0;
                     (dim, alive, c.is_spectator(), [p.0, p.1, p.2])
                 };
                 if !alive || spectator || !ready.contains(&c.eid) {
@@ -6486,12 +6485,12 @@ fn drop_tick() {
         let selected = c.held.get();
         let creative = c.gm.get() == 1;
         let spectator = c.is_spectator();
-        let alive = *c.hp.lock_unpoison() > 0.0;
+        let alive = *c.hp_guard() > 0.0;
         let player_aabb = c.touch_aabb();
         let (accepted, original, picked_item, picked_count, changed, remaining) = {
             // Same inventory -> drops lock order as actor_tick. Read the live
             // entity, not a stack snapshot another collector may have consumed.
-            let mut inv = c.inv.lock_unpoison();
+            let mut inv = c.inv_guard();
             let mut ds = drops().lock_unpoison();
             let Some(d) = ds.iter_mut().find(|d| d.eid == deid) else {
                 continue;
@@ -7138,7 +7137,7 @@ fn fishing_catch(rod: &Stack, owner_eid: i32, open_water: bool) -> Vec<Stack> {
 
 pub(crate) fn fishing_enchant_levels(client: &Client) -> (i32, i32) {
     let selected = client.held.get();
-    let inventory = client.inv.lock_unpoison();
+    let inventory = client.inv_guard();
     let components = inventory
         .get(&(36 + selected))
         .map(|stack| &stack.2);
@@ -16573,7 +16572,7 @@ fn use_live_block_entity(
         let creative = c.gm.get() == 1;
         let held_index = c.held.get();
         let hit = || packet_hit.or_else(|| live_entity_hit(c, (x, y, z)));
-        let mut inv = c.inv.lock_unpoison();
+        let mut inv = c.inv_guard();
         let inv_before = inv.clone();
         let stack = inv.get(&selected).cloned().unwrap_or_default();
         let mut held = BlockEntityItem::from_stack(&stack);
@@ -16862,7 +16861,7 @@ fn nearby_block_entity_players(
         .filter_map(|player| {
             if *player.dim_guard() != dim
                 || player.is_spectator()
-                || *player.hp.lock_unpoison() <= 0.0
+                || *player.hp_guard() <= 0.0
             {
                 return None;
             }
@@ -18770,7 +18769,7 @@ fn paint_slot(me: &Client, wsl: i16, per: u8, cur: &mut Stack) {
         }
         let rows = chest_window_slot_count((cp, cp2));
         let mut all = ContainerWindowLock::lock(cp);
-        let mut inv = me.inv.lock_unpoison();
+        let mut inv = me.inv_guard();
         if wsl < 0 || wsl >= rows + 36 {
             return;
         }
@@ -18794,7 +18793,7 @@ fn paint_slot(me: &Client, wsl: i16, per: u8, cur: &mut Stack) {
         // vanilla doesn't allow painting into furnace input/fuel/output;
         // only inventory slots 3..38 (key = wsl+6)
         if (3..39).contains(&wsl) {
-            let mut inv = me.inv.lock_unpoison();
+            let mut inv = me.inv_guard();
             let k = wsl + 6;
             let st = inv.entry(k).or_insert((0, 0, Vec::new()));
             if paint_stack_into_slot(st, cur, per) {
@@ -18803,7 +18802,7 @@ fn paint_slot(me: &Client, wsl: i16, per: u8, cur: &mut Stack) {
         }
     } else if me.open_table.get() {
         if (10..=45).contains(&wsl) {
-            let mut inv = me.inv.lock_unpoison();
+            let mut inv = me.inv_guard();
             let index = wsl - 1;
             let stack = inv.entry(index).or_default();
             if paint_stack_into_slot(stack, cur, per) {
@@ -18821,7 +18820,7 @@ fn paint_slot(me: &Client, wsl: i16, per: u8, cur: &mut Stack) {
         // inventory window: storage/offhand (inv keys) + matching armor + craft 1-4
         if (9..=44).contains(&wsl) || wsl == 45
             || ((5..=8).contains(&wsl) && armor_slot_for(cur.0) == wsl) {
-            let mut inv = me.inv.lock_unpoison();
+            let mut inv = me.inv_guard();
             let st = inv.entry(wsl).or_insert((0, 0, Vec::new()));
             if paint_stack_into_slot(st, cur, per) {
                 resync_slot(me, 0, wsl, st);
@@ -20818,7 +20817,7 @@ fn open_live_block_menu_for_hit(
             }
             close_live_menu(c, false, true);
             c.menus.lock_unpoison().open_furnace = Some(key);
-            let inv = c.inv.lock_unpoison().clone();
+            let inv = c.inv_guard().clone();
             let slots = furnace_slot_snapshot_dim(dim, (x, y, z));
             open_furnace_window_kind(c, &inv, &slots, kind);
         });
@@ -21553,8 +21552,8 @@ fn sync_live_menu_mode(
         LiveMenuSyncMode::Full => {
             let prev_container = std::mem::replace(&mut session.sent_container, slots.clone());
             session.state_id = (session.state_id + 1) & 0x7fff;
-            let inventory = c.inv.lock_unpoison();
-            let cursor = c.cursor.lock_unpoison();
+            let bag = c.inventory.lock_unpoison();
+            let ClientInventory { inv: inventory, cursor } = &*bag;
             let mut sock = c.sock.lock_unpoison();
             if let Some(payload) = offers {
                 let _ = send_packet(&mut sock, 0x2d, payload);
@@ -21569,13 +21568,13 @@ fn sync_live_menu_mode(
                 session.id,
                 session.state_id,
                 split,
-                &inventory,
+                inventory,
                 if matches!(session.menu, LiveMenu::Lectern) {
                     0..0
                 } else {
                     9..45
                 },
-                &cursor,
+                cursor,
             );
             // Vanilla `AbstractContainerMenu.broadcastChanges()` emits
             // `S2C_CONTAINER_SET_SLOT` (`0x15`) for computed workstation result
@@ -21694,7 +21693,7 @@ fn return_live_inputs(c: &Client, stacks: impl IntoIterator<Item = Stack>) {
     let (x, y, z, ..) = *c.pos_guard();
     let dim = *c.dim_guard();
     let selected = c.held.get();
-    let mut inventory = c.inv.lock_unpoison();
+    let mut inventory = c.inv_guard();
     for mut stack in stacks {
         pickup_into_inventory(&mut inventory, selected, false, &mut stack);
         drop_live_stack_dim(dim, (x, y + 1.3, z), stack);
@@ -21729,11 +21728,11 @@ fn close_live_menu_id(c: &Client, id: Option<u8>, send_close: bool, sync: bool) 
         }
     }
     let before_inv = if sync && !send_close {
-        Some(c.inv.lock_unpoison().clone())
+        Some(c.inv_guard().clone())
     } else {
         None
     };
-    let cursor = std::mem::take(&mut *c.cursor.lock_unpoison());
+    let cursor = std::mem::take(&mut *c.cursor_guard());
     return_live_inputs(
         c,
         session
@@ -21744,7 +21743,7 @@ fn close_live_menu_id(c: &Client, id: Option<u8>, send_close: bool, sync: bool) 
             .chain([cursor]),
     );
     if sync {
-        let inventory = c.inv.lock_unpoison();
+        let inventory = c.inv_guard();
         let mut sock = c.sock.lock_unpoison();
         if send_close {
             let _ = send_packet(&mut sock, 0x12, vec![session.id]);
@@ -21921,7 +21920,7 @@ fn live_select_trade(c: &Client, index: i32) {
                 menu.select_trade(
                     index,
                     &merchant.offers,
-                    &mut c.inv.lock_unpoison(),
+                    &mut c.inv_guard(),
                     &MerchantItems(&merchant_item_comps),
                 );
             }
@@ -22328,8 +22327,11 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
         | LiveMenu::Cartography(_) => slots - 1,
         _ => -1,
     };
-    let mut inventory = c.inv.lock_unpoison();
-    let mut cursor = c.cursor.lock_unpoison();
+    let mut bag = c.inventory.lock_unpoison();
+    let (mut inventory, mut cursor) = {
+        let ClientInventory { inv, cursor } = &mut *bag;
+        (inv, cursor)
+    };
     let mut offer_changed = false;
     let mut wear_anvil = false;
     let mut anvil_used = false;
@@ -22347,7 +22349,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
 
     if click == ClickType::QuickCraft {
         let stonecut_before = match &session.menu { LiveMenu::Stonecutter(menu) => Some(menu.input.0), _ => None };
-        let fx = live_quick_craft(c, session, &mut inventory, &mut cursor, slot, button, slots, output_slot);
+        let fx = live_quick_craft(c, session, inventory, cursor, slot, button, slots, output_slot);
         if let (LiveMenu::Stonecutter(menu), Some(before)) = (&mut session.menu, stonecut_before) {
             if menu.input.0 != before { menu.selected_recipe = None; }
         }
@@ -22706,8 +22708,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
         consume_menu_stack(&mut cursor, count);
     }
 
-    drop(cursor);
-    drop(inventory);
+    drop(bag);
     if (0..2).contains(&slot) || matches!(click, ClickType::QuickMove | ClickType::QuickCraft) {
         refresh_live_enchanting(&connection, session);
     }
@@ -23511,7 +23512,7 @@ fn potion_id_of_kind(kind: PotionKind) -> Option<usize> {
 /// enchanted apple or a totem already left behind.
 fn grant_absorption_floor(c: &Client, amp: i32) {
     let grant = (amp + 1) as f32 * 4.0;
-    let mut absorb = c.absorb.lock_unpoison();
+    let mut absorb = c.absorb_guard();
     *absorb = (*absorb).max(grant);
 }
 
@@ -23561,7 +23562,7 @@ fn apply_instant_potion_effect(
 fn apply_instant_saturation(c: &Client, amplifier: i32) {
     let food_gain = amplifier.saturating_add(1).max(0);
     let changed = {
-        let mut hunger = c.hunger.lock_unpoison();
+        let mut hunger = c.hunger_guard();
         let (next_food, next_sat) = FoodData::values_after_eating(
             hunger.food,
             hunger.sat,
@@ -23577,7 +23578,7 @@ fn apply_instant_saturation(c: &Client, amplifier: i32) {
         // `ServerPlayer` syncs food and saturation through the health packet, the
         // same one the eat path in this file sends after a `values_after_eating`.
         // The payload is built before the socket lock, as in that path.
-        let hp = *c.hp.lock_unpoison();
+        let hp = *c.hp_guard();
         let packet = health_pkt_c(hp, c);
         let _ = send_packet(
             &mut c.sock.lock_unpoison(),
@@ -23708,7 +23709,7 @@ fn consume_with_remainder(
     let rem = remainder.filter(|r| r.0 > 0 && r.1 > 0);
     let mut extra_remainder = None;
     {
-        let mut inv = me.inv.lock_unpoison();
+        let mut inv = me.inv_guard();
         let Some(cur) = inv.get(&use_slot).cloned() else {
             return;
         };
@@ -23736,7 +23737,7 @@ fn consume_exact_hand_stack(me: &Client, slot: i16, item: i64) {
     if me.gm.get() == 1 {
         return;
     }
-    let mut inv = me.inv.lock_unpoison();
+    let mut inv = me.inv_guard();
     if let Some(mut stack) = inv.get(&slot).cloned() {
         if stack.0 == item {
             stack.1 = stack.1.saturating_sub(1);
@@ -23759,7 +23760,7 @@ fn give_stack_or_drop(me: &Arc<Client>, stack: Stack) {
         return;
     }
     let held_index = me.held.get();
-    let mut inv = me.inv.lock_unpoison();
+    let mut inv = me.inv_guard();
     let before = inv.clone();
     let mut candidate = inv.clone();
     let mut remaining = stack;
@@ -23831,7 +23832,7 @@ fn tick_player_item_use(me: &Arc<Client>) {
         held_slot
     });
     let req_gt = {
-        let inv = me.inv.lock_unpoison();
+        let inv = me.inv_guard();
         inv.get(&eat_slot)
             .and_then(stack_food)
             .map(|fc| ((fc.eat_seconds.max(0.0) * 20.0) as u64).max(1))
@@ -24992,8 +24993,7 @@ fn try_use_bucket_air(me: &Arc<Client>, use_slot: i16, used_item: i64) -> bool {
         return true;
     };
     let used_stack = {
-        me.inv
-            .lock_unpoison()
+        me.inv_guard()
             .get(&use_slot)
             .cloned()
             .unwrap_or((used_item, 1, Vec::new()))
@@ -25171,7 +25171,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
     let hand_index = if use_hand == 1 { OFFHAND_USE_INDEX } else { held_slot };
     let use_slot = held_player_menu_slot(hand_index);
     {
-        let inv = me.inv.lock_unpoison();
+        let inv = me.inv_guard();
         let used_stack = inv.get(&use_slot).cloned().unwrap_or_default();
         let used_item = used_stack.0;
         if item_to_name(used_item) == Some("fishing_rod") {
@@ -25197,12 +25197,12 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                     let creative = me.gm.get() == 1;
                     for (fish, fcnt, fcomps) in catch {
                         let mut stack: Stack = (fish, fcnt, fcomps);
-                        let before = me.inv.lock_unpoison().clone();
+                        let before = me.inv_guard().clone();
                         {
-                            let mut inv = me.inv.lock_unpoison();
+                            let mut inv = me.inv_guard();
                             pickup_into_inventory(&mut inv, selected, creative, &mut stack);
                         }
-                        let after = me.inv.lock_unpoison().clone();
+                        let after = me.inv_guard().clone();
                         sync_inventory_changes(me, &before, &after);
                         if stack.1 > 0 {
                             let (px, py, pz, ..) =
@@ -25390,7 +25390,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             // play `item.bundle.drop_contents`.
             drop(inv);
             let dropped = {
-                let mut inv2 = me.inv.lock_unpoison();
+                let mut inv2 = me.inv_guard();
                 inv2.get_mut(&use_slot)
                     .map(bundle_air_drop_contents)
                     .unwrap_or_default()
@@ -25514,7 +25514,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                         }
                         let creative = me.gm.get() == 1;
                         if !creative {
-                            let mut inv2 = me.inv.lock_unpoison();
+                            let mut inv2 = me.inv_guard();
                             if let Some(st) = inv2.get_mut(&use_slot) {
                                 let _ = damage_food_on_a_stick(st, cost);
                             }
@@ -25762,7 +25762,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             drop(inv);
             let hs = use_slot;
             let creative = me.gm.get() == 1;
-            let mut inv2 = me.inv.lock_unpoison();
+            let mut inv2 = me.inv_guard();
             if armor_removal_blocked(asl, inv2.get(&asl), creative) {
                 drop(inv2);
                 inventory_slot_resync(me, use_slot);
@@ -25790,8 +25790,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             inventory_slot_resync(me, use_slot);
             {
                 let st = me
-                    .inv
-                    .lock_unpoison()
+                    .inv_guard()
                     .get(&asl)
                     .cloned()
                     .unwrap_or((0, 0, Vec::new()));
@@ -25873,7 +25872,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
         // Only the exact hand that started the use may feed the player. An
         // empty hand is a pass, never a search through arbitrary inventory slots.
         let (slot, it, fc, eaten) = {
-            let inv = me.inv.lock_unpoison();
+            let inv = me.inv_guard();
             match inv.get(&use_slot) {
                 Some(st) if stack_food(st).is_some() => {
                     (use_slot, st.0, stack_food(st), st.clone())
@@ -25881,7 +25880,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                 _ => (use_slot, 0, None, (0, 0, Vec::new())),
             }
         };
-        let cur_food = me.hunger.lock_unpoison().food;
+        let cur_food = me.hunger_guard().food;
         // `ItemCooldowns.isOnCooldown` fails the use outright: a cooling-down
         // chorus fruit never starts the eat.
         let chorus_cd_hit =
@@ -25906,7 +25905,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                 effects: Vec::new(),
             });
             {
-                let mut hunger = me.hunger.lock_unpoison();
+                let mut hunger = me.hunger_guard();
                 (hunger.food, hunger.sat) = FoodData::values_after_eating(
                     hunger.food,
                     hunger.sat,
@@ -25918,8 +25917,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                 .then(|| fc.converts_to.clone());
             consume_with_remainder(me, slot, it, remainder);
             let st_now = me
-                .inv
-                .lock_unpoison()
+                .inv_guard()
                 .get(&slot)
                 .cloned()
                 .unwrap_or((0, 0, Vec::new()));
@@ -25928,8 +25926,8 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             p.extend_from_slice(&slot.to_be_bytes());
             p.extend_from_slice(&slot_wire(&st_now));
             let _ = send_packet(&mut me.sock.lock_unpoison(), 0x15, p);
-            let hh = *me.hp.lock_unpoison();
-            let _ = send_packet(&mut me.sock.lock_unpoison(), 0x5d, health_pkt_c(hh, me));
+            let pkt = me.health_pkt();
+            let _ = send_packet(&mut me.sock.lock_unpoison(), 0x5d, pkt);
             // vanilla food side-effects: component `effects`, suspicious stew
             // rolls, and the item defaults table.
             for &(ch, eid2, amp, ticks) in &stack_food_effects(&eaten) {
@@ -26587,7 +26585,7 @@ mod p5a_beacon_tests {
         let window = live_menu_id(&c).unwrap();
         // Cursor with 3 iron ingots: a click pays exactly one into slot 0.
         let iron = name_to_item("iron_ingot").unwrap();
-        *c.cursor.lock_unpoison() = (iron, 3, Vec::new());
+        *c.cursor_guard() = (iron, 3, Vec::new());
         live_menu_click(&c, window, 0, 0, 0);
         {
             let conn = live_menu_connection(&c).unwrap();
@@ -26597,10 +26595,10 @@ mod p5a_beacon_tests {
             };
             assert_eq!(menu.payment, (iron, 1, Vec::new()));
         }
-        assert_eq!(c.cursor.lock_unpoison().1, 2);
+        assert_eq!(c.cursor_guard().1, 2);
         // A sword on the cursor cannot displace the payment or enter the slot.
         let sword = name_to_item("iron_sword").unwrap();
-        *c.cursor.lock_unpoison() = (sword, 1, Vec::new());
+        *c.cursor_guard() = (sword, 1, Vec::new());
         live_menu_click(&c, window, 0, 0, 0);
         {
             let conn = live_menu_connection(&c).unwrap();
@@ -26610,9 +26608,9 @@ mod p5a_beacon_tests {
             };
             assert_eq!(menu.payment, (iron, 1, Vec::new()));
         }
-        assert_eq!(*c.cursor.lock_unpoison(), (sword, 1, Vec::new()));
+        assert_eq!(*c.cursor_guard(), (sword, 1, Vec::new()));
         // With an empty cursor the payment comes back out of slot 0.
-        *c.cursor.lock_unpoison() = Stack::default();
+        *c.cursor_guard() = Stack::default();
         live_menu_click(&c, window, 0, 0, 0);
         let conn = live_menu_connection(&c).unwrap();
         let active = conn.active.lock_unpoison();
@@ -26703,7 +26701,7 @@ mod p5a_beacon_tests {
 
         // Place iron_ingot into slot 0 and confirm Speed via live_confirm_beacon_menu.
         let iron = name_to_item("iron_ingot").unwrap();
-        *client_arc.cursor.lock_unpoison() = (iron, 1, Vec::new());
+        *client_arc.cursor_guard() = (iron, 1, Vec::new());
         live_menu_click(&client_arc, window, 0, 0, 0);
         let _ = read_frames(&mut rx);
         assert_eq!(
@@ -26740,8 +26738,7 @@ mod p5a_beacon_tests {
             0.0,
             true,
         );
-        c.inv
-            .lock_unpoison()
+        c.inv_guard()
             .insert(36, (stone, 2, Vec::new()));
         attach(&c);
         assert!(open_live_block_menu(&c, key, state));
@@ -26761,8 +26758,7 @@ mod p5a_beacon_tests {
         assert_eq!(menu.input.1, 0, "shift-click must consume full stone input stack");
         drop(active);
         let crafted_total: u32 = c
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .values()
             .filter(|st| st.0 == chiseled)
             .map(|st| u32::from(st.1))
@@ -26792,8 +26788,7 @@ mod p5a_beacon_tests {
             0.0,
             true,
         );
-        c.inv
-            .lock_unpoison()
+        c.inv_guard()
             .insert(36, (sword, 1, comps));
         attach(&c);
         assert!(open_live_block_menu(&c, key, state));
@@ -28029,8 +28024,7 @@ mod qol_death_restore_tests {
         let cobble = item("cobblestone");
         let client = live_client("alice");
         client
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .insert(36, stack(cobble, 32));
         // The death-path entry point: a real entity plus its slot hint. Age it
         // past the pickup delay the way 30+ live ticks of `drop_tick` would.
@@ -28040,7 +28034,7 @@ mod qol_death_restore_tests {
             ds.iter_mut().find(|d| d.eid == deid).unwrap().age = 100;
         }
         drop_tick();
-        let inv = client.inv.lock_unpoison().clone();
+        let inv = client.inv_guard().clone();
         assert_eq!(inv.get(&36), Some(&stack(sword, 1)), "sword did not come home");
         assert_eq!(inv.get(&37), Some(&stack(cobble, 32)), "collider was lost or overwritten");
         assert!(drops().lock_unpoison().is_empty());
@@ -28060,7 +28054,7 @@ mod qol_death_restore_tests {
         let client = live_client("alice");
         push_death_drop(7778, netherite, 1, "alice", 8);
         drop_tick();
-        let inv = client.inv.lock_unpoison().clone();
+        let inv = client.inv_guard().clone();
         assert_eq!(inv.get(&8), Some(&stack(netherite, 1)));
         assert_eq!(client.armor_pts.get(), armor_pts_of(&inv));
         assert_eq!(client.armor_pts.get(), 3);
@@ -28078,7 +28072,7 @@ mod qol_death_restore_tests {
         push_death_drop(7779, sword, 1, "alice", 20);
         assert!(!death_slot_restore_enabled());
         drop_tick();
-        let inv = client.inv.lock_unpoison().clone();
+        let inv = client.inv_guard().clone();
         assert_eq!(inv, SlotMap::from_iter([(36i16, stack(sword, 1))]), "hint applied while disabled");
     }
 
@@ -28094,7 +28088,7 @@ mod qol_death_restore_tests {
         let client = live_client("bob");
         push_death_drop(7780, sword, 1, "alice", 20);
         drop_tick();
-        let inv = client.inv.lock_unpoison().clone();
+        let inv = client.inv_guard().clone();
         assert_eq!(inv, SlotMap::from_iter([(36i16, stack(sword, 1))]), "foreign pickup used the hint");
         // The hint outlives the pickup attempt: the entity is gone but the
         // table retired it with the drop.
@@ -30433,8 +30427,7 @@ fn container_lock_gate(c: &Client, key: DimBlockPos) -> bool {
     let Some(pred) = block_entity_lock(key) else { return true };
     let held_index = c.held.get();
     let held = c
-        .inv
-        .lock_unpoison()
+        .inv_guard()
         .get(&(36 + held_index))
         .cloned()
         .unwrap_or_default();
@@ -30638,8 +30631,7 @@ fn try_spawn_egg_use(
     let Some(reg) = breg() else { return false };
     let menu_slot = held_player_menu_slot(held_slot);
     let Some(stack) = me
-        .inv
-        .lock_unpoison()
+        .inv_guard()
         .get(&menu_slot)
         .cloned()
     else {
@@ -31679,7 +31671,7 @@ fn use_item_component_on_block(
     let Some(reg) = breg() else { return false };
     let block_name = reg.name_of(state);
     let held = {
-        let inv = c.inv.lock_unpoison();
+        let inv = c.inv_guard();
         inv.get(&selected).cloned().unwrap_or_default()
     };
     if held.1 == 0 {
@@ -31701,7 +31693,7 @@ fn use_item_component_on_block(
         data.push(1);
         let mut st = held;
         comp_set(&mut st.2, COMP_LODESTONE_TRACKER, data);
-        c.inv.lock_unpoison()
+        c.inv_guard()
             .insert(selected, st);
         inventory_slot_resync(c, selected);
         return true;
@@ -31867,7 +31859,7 @@ fn cauldron_item_interact(
     }
     // Creative still transforms the cauldron but keeps the held stack.
     if c.gm.get() != 1 {
-        let mut inv = c.inv.lock_unpoison();
+        let mut inv = c.inv_guard();
         let cur = inv.get(&selected).cloned().unwrap_or_default();
         if cur.1 > 0 {
             if cur.1 <= 1 {
@@ -31899,8 +31891,7 @@ fn cauldron_item_interact(
 fn crossbow_fire_loaded(me: &Arc<Client>, held_slot: i16) {
     let selected = held_player_menu_slot(held_slot);
     let held = me
-        .inv
-        .lock_unpoison()
+        .inv_guard()
         .get(&selected)
         .cloned()
         .unwrap_or_default();
@@ -31911,7 +31902,7 @@ fn crossbow_fire_loaded(me: &Arc<Client>, held_slot: i16) {
         return;
     }
     {
-        let mut inv = me.inv.lock_unpoison();
+        let mut inv = me.inv_guard();
         if let Some(st) = inv.get_mut(&selected) {
             st.2.retain(|(ty, _)| *ty != COMP_CHARGED_PROJECTILES);
         }
@@ -32055,8 +32046,7 @@ fn goat_horn_use(me: &Arc<Client>, held_slot: i16) {
     }
     let selected = 36 + held_slot;
     let held = me
-        .inv
-        .lock_unpoison()
+        .inv_guard()
         .get(&selected)
         .cloned()
         .unwrap_or_default();
@@ -32090,8 +32080,7 @@ fn goat_horn_use(me: &Arc<Client>, held_slot: i16) {
 fn knowledge_book_use(me: &Arc<Client>, held_slot: i16) {
     let selected = 36 + held_slot;
     let held = me
-        .inv
-        .lock_unpoison()
+        .inv_guard()
         .get(&selected)
         .cloned()
         .unwrap_or_default();
@@ -32103,7 +32092,7 @@ fn knowledge_book_use(me: &Arc<Client>, held_slot: i16) {
         unlock_named_recipes_and_sync(me, &recipes);
     }
     if me.gm.get() != 1 {
-        let mut inv = me.inv.lock_unpoison();
+        let mut inv = me.inv_guard();
         if let Some(st) = inv.get_mut(&selected) {
             st.1 = st.1.saturating_sub(1);
             if st.1 == 0 {
@@ -32208,8 +32197,7 @@ fn tick_elytra_firework_boosts(players: &[Arc<Client>]) {
 /// and explosions come from the component.
 fn firework_rocket_use(me: &Arc<Client>, selected: i16) {
     let held = me
-        .inv
-        .lock_unpoison()
+        .inv_guard()
         .get(&selected)
         .cloned()
         .unwrap_or_default();
@@ -32293,7 +32281,7 @@ fn firework_rocket_use(me: &Arc<Client>, selected: i16) {
         }
     }
     if me.gm.get() != 1 {
-        let mut inv = me.inv.lock_unpoison();
+        let mut inv = me.inv_guard();
         if let Some(st) = inv.get_mut(&selected) {
             st.1 = st.1.saturating_sub(1);
             if st.1 == 0 {
@@ -32318,8 +32306,7 @@ fn firework_rocket_use_on(
     selected: i16,
 ) {
     let held = me
-        .inv
-        .lock_unpoison()
+        .inv_guard()
         .get(&selected)
         .cloned()
         .unwrap_or_default();
@@ -32391,7 +32378,7 @@ fn firework_rocket_use_on(
         -1,
     );
     if me.gm.get() != 1 {
-        let mut inv = me.inv.lock_unpoison();
+        let mut inv = me.inv_guard();
         if let Some(st) = inv.get_mut(&selected) {
             st.1 = st.1.saturating_sub(1);
             if st.1 == 0 {
@@ -33380,7 +33367,7 @@ mod mega_scale_xp_tests {
             "one take per two ticks, so the batch cannot land in a single pass"
         );
         assert_eq!(
-            *client.xp.lock_unpoison(),
+            *client.xp_guard(),
             total_expected as i64,
             "the player must receive the exact conserved XP total"
         );
@@ -33403,7 +33390,7 @@ mod mega_scale_xp_tests {
         *client.pos_guard() =
             (pos.0, pos.1, pos.2, 0.0, 0.0, true);
         client.gm.set(gm);
-        *client.hp.lock_unpoison() = hp;
+        *client.hp_guard() = hp;
         *client.dim_guard() = dim;
         let client = Arc::new(client);
         player_mechanism_sessions()
@@ -33441,7 +33428,7 @@ mod mega_scale_xp_tests {
             1,
             "one touch per tick, not the whole pile"
         );
-        assert_eq!(*client.xp.lock_unpoison(), 3);
+        assert_eq!(*client.xp_guard(), 3);
         drop_tick();
         assert_eq!(
             xps().lock_unpoison().len(),
@@ -33453,7 +33440,7 @@ mod mega_scale_xp_tests {
             xps().lock_unpoison().is_empty(),
             "two ticks after the first take the second orb is admitted"
         );
-        assert_eq!(*client.xp.lock_unpoison(), 6);
+        assert_eq!(*client.xp_guard(), 6);
     }
 
     /// The three ways the orb-major scan handed a player an orb they cannot touch
@@ -33483,7 +33470,7 @@ mod mega_scale_xp_tests {
         );
         for client in &refused {
             assert_eq!(
-                *client.xp.lock_unpoison(),
+                *client.xp_guard(),
                 0,
                 "player {} must not collect XP it cannot touch in vanilla",
                 client.eid
@@ -33496,7 +33483,7 @@ mod mega_scale_xp_tests {
             xps().lock_unpoison().is_empty(),
             "the live player in the orb's dimension must take it"
         );
-        assert_eq!(*live.xp.lock_unpoison(), 7);
+        assert_eq!(*live.xp_guard(), 7);
     }
 
     /// `repairPlayerItems` charges the repaired durability's integer half, not a
@@ -33512,8 +33499,7 @@ mod mega_scale_xp_tests {
         comp_set(&mut comps, COMP_ENCHANTMENTS, enchantments_data(&[(22, 1)], true));
         comp_set_varint(&mut comps, COMP_DAMAGE, 7);
         client
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .insert(36, (name_to_item("diamond_pickaxe").unwrap(), 1, comps));
         // One orb worth exactly the seven points the take spends.
         xp_spawn(at.0, at.1, at.2, 7);
@@ -33523,7 +33509,7 @@ mod mega_scale_xp_tests {
             xps().lock_unpoison().is_empty(),
             "the whole take was either repaired or granted"
         );
-        let inv = client.inv.lock_unpoison();
+        let inv = client.inv_guard();
         let (_, _, repaired) = inv.get(&36).expect("the item stays in its slot");
         assert_eq!(
             comp_varint(repaired, COMP_DAMAGE).unwrap_or(0),
@@ -33532,7 +33518,7 @@ mod mega_scale_xp_tests {
         );
         drop(inv);
         assert_eq!(
-            *client.xp.lock_unpoison(),
+            *client.xp_guard(),
             4,
             "seven points less the three the repair charged"
         );
@@ -33556,7 +33542,7 @@ mod mega_scale_xp_tests {
             "a refused grant must leave the orb where it was"
         );
         assert_eq!(
-            *client.xp.lock_unpoison(),
+            *client.xp_guard(),
             0,
             "the refused grant must not move the stored total"
         );
@@ -34627,7 +34613,7 @@ mod audit1_s3_tests {
         *client.pos_guard() = (x, y, z, 0.0, 0.0, false);
         *client.dim_guard() = DimId::Nether;
         {
-            let mut inv = client.inv.lock_unpoison();
+            let mut inv = client.inv_guard();
             for slot in 9..=44 {
                 inv.insert(slot, (name_to_item("stone").unwrap(), 64, Vec::new()));
             }
@@ -34932,15 +34918,15 @@ mod surv2_trials_furnaces_potions_tests {
         let (client, _rx) = client_pair();
         let client = Arc::new(client);
         let bread = name_to_item("bread").unwrap();
-        client.inv.lock_unpoison().insert(9, (bread, 1, Vec::new()));
-        client.hunger.lock_unpoison().food = 10;
+        client.inv_guard().insert(9, (bread, 1, Vec::new()));
+        client.hunger_guard().food = 10;
         air_use_item(&client, 0, 0, Some(0), true);
         assert_eq!(
-            client.inv.lock_unpoison().get(&9).map(|stack| stack.1),
+            client.inv_guard().get(&9).map(|stack| stack.1),
             Some(1),
             "empty mainhand must not consume inventory food"
         );
-        assert_eq!(client.hunger.lock_unpoison().food, 10);
+        assert_eq!(client.hunger_guard().food, 10);
 
         // The drink/splash/lingering uses below need the pinned potion registry
         // (a holder id has no meaning without it), so a checkout that carries no
@@ -34953,7 +34939,7 @@ mod surv2_trials_furnaces_potions_tests {
             .iter()
             .position(|&(_, kind)| kind == PotionKind::Swiftness)
             .unwrap();
-        client.inv.lock_unpoison().insert(
+        client.inv_guard().insert(
             45,
             (
                 potion_item,
@@ -34972,13 +34958,12 @@ mod surv2_trials_furnaces_potions_tests {
             .iter()
             .any(|eff| eff.id == speed));
         assert!(client
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .values()
             .any(|stack| stack.0 == name_to_item("glass_bottle").unwrap()));
 
         let splash_item = name_to_item("splash_potion").unwrap();
-        client.inv.lock_unpoison().insert(
+        client.inv_guard().insert(
             45,
             (
                 splash_item,
@@ -34996,10 +34981,10 @@ mod surv2_trials_furnaces_potions_tests {
             before + 1,
             "splash potion use dispatches a tracked projectile"
         );
-        assert!(!client.inv.lock_unpoison().contains_key(&45));
+        assert!(!client.inv_guard().contains_key(&45));
 
         let lingering_item = name_to_item("lingering_potion").unwrap();
-        client.inv.lock_unpoison().insert(
+        client.inv_guard().insert(
             45,
             (
                 lingering_item,
@@ -35014,13 +34999,13 @@ mod surv2_trials_furnaces_potions_tests {
         assert!(live_potion_projectiles()
             .iter()
             .any(|projectile| projectile.owner == client.eid && projectile.lingering));
-        assert!(!client.inv.lock_unpoison().contains_key(&45));
+        assert!(!client.inv_guard().contains_key(&45));
 
-        client.inv.lock_unpoison().insert(
+        client.inv_guard().insert(
             36,
             (name_to_item("iron_sword").unwrap(), 1, Vec::new()),
         );
-        client.inv.lock_unpoison().insert(
+        client.inv_guard().insert(
             45,
             (name_to_item("shield").unwrap(), 1, Vec::new()),
         );
@@ -35036,7 +35021,7 @@ mod surv2_trials_furnaces_potions_tests {
             amp: 0,
             left: server_ticks(u64::from(RAID_OMEN_TICKS)) as i32,
         });
-        client.inv.lock_unpoison().insert(
+        client.inv_guard().insert(
             45,
             (name_to_item("milk_bucket").unwrap(), 1, Vec::new()),
         );
@@ -35048,10 +35033,10 @@ mod surv2_trials_furnaces_potions_tests {
             .any(|eff| eff.id == raid_omen));
 
         let rocket = name_to_item("firework_rocket").unwrap();
-        client.inv.lock_unpoison().insert(45, (rocket, 1, Vec::new()));
+        client.inv_guard().insert(45, (rocket, 1, Vec::new()));
         client.fall_fly.set(true);
         firework_rocket_use(&client, 45);
-        assert!(!client.inv.lock_unpoison().contains_key(&45));
+        assert!(!client.inv_guard().contains_key(&45));
         assert!(elytra_firework_boosts()
             .values()
             .any(|boost| boost.owner == client.eid));
@@ -35066,7 +35051,7 @@ mod surv2_trials_furnaces_potions_tests {
         client.fall_fly.set(false);
 
         let minecart = name_to_item("minecart").unwrap();
-        client.inv.lock_unpoison().insert(36, (minecart, 1, Vec::new()));
+        client.inv_guard().insert(36, (minecart, 1, Vec::new()));
         let mob_before = mobs().lock_unpoison().len();
         assert!(spawn_vehicle_placement(
             &client,
@@ -35078,11 +35063,11 @@ mod surv2_trials_furnaces_potions_tests {
             minecart,
         ));
         assert_eq!(mobs().lock_unpoison().len(), mob_before + 1);
-        assert!(!client.inv.lock_unpoison().contains_key(&36));
+        assert!(!client.inv_guard().contains_key(&36));
         if let Some(reg) = breg() {
             let water = reg.state_of("minecraft:water", None);
             let boat = name_to_item("oak_boat").unwrap();
-            client.inv.lock_unpoison().insert(36, (boat, 1, Vec::new()));
+            client.inv_guard().insert(36, (boat, 1, Vec::new()));
             let before_boats = mobs().lock_unpoison().len();
             assert!(place_vehicle_item(
                 &client,
@@ -35092,10 +35077,10 @@ mod surv2_trials_furnaces_potions_tests {
                 &(boat, 1, Vec::new()),
             ));
             assert_eq!(mobs().lock_unpoison().len(), before_boats + 1);
-            assert!(!client.inv.lock_unpoison().contains_key(&36));
+            assert!(!client.inv_guard().contains_key(&36));
 
             let rail = reg.state_of("minecraft:rail", None);
-            client.inv.lock_unpoison().insert(36, (minecart, 1, Vec::new()));
+            client.inv_guard().insert(36, (minecart, 1, Vec::new()));
             assert!(place_vehicle_item(
                 &client,
                 (DimId::Nether, 10, 70, 10),
@@ -35301,18 +35286,18 @@ mod jukebox_song_table_and_potion_anvil_wiring_tests {
             );
             live_potion_contents(&stack).expect("the component decodes")
         };
-        let hp = || *client.hp.lock_unpoison();
+        let hp = || *client.hp_guard();
         // Instant damage goes through `hurt`, so each application must clear
         // the invulnerability window the previous one opened — the same
         // `invulnerableTime`/`lastHurt` pair vanilla ticks down.
         let fresh_window = || {
             client
-                .hurt.lock_unpoison().invulnerable = 0;
-            client.hurt.lock_unpoison().last_hurt = 0.0;
+                .hurt_guard().invulnerable = 0;
+            client.hurt_guard().last_hurt = 0.0;
         };
         potion_apply_to_player(&client, &contents(PotionKind::Healing), 1.0, 1.0);
         assert_eq!(hp(), 20.0, "a full bar clamps instant health");
-        *client.hp.lock_unpoison() = 10.0;
+        *client.hp_guard() = 10.0;
         potion_apply_to_player(&client, &contents(PotionKind::Healing), 1.0, 1.0);
         assert_eq!(hp(), 14.0);
         fresh_window();
@@ -35325,7 +35310,7 @@ mod jukebox_song_table_and_potion_anvil_wiring_tests {
         // come back from a splash of healing.
         potion_apply_to_player(&client, &contents(PotionKind::StrongHealing), 1.0, 1.0);
         assert_eq!(hp(), 0.0, "a dead player cannot be healed back");
-        *client.hp.lock_unpoison() = 4.0;
+        *client.hp_guard() = 4.0;
         fresh_window();
         potion_apply_to_player(&client, &contents(PotionKind::StrongHealing), 1.0, 1.0);
         assert_eq!(hp(), 12.0, "strong healing restores 4 << 1 = 8");
@@ -35342,7 +35327,7 @@ mod jukebox_song_table_and_potion_anvil_wiring_tests {
         let _guard = crate::world_guard();
         let (client, _receiver) = crate::effect_tests::client_pair();
         set_effect_max_health_bonus(&client.name, 8.0);
-        *client.hp.lock_unpoison() = 18.0;
+        *client.hp_guard() = 18.0;
         let id = potion_id_of_kind(PotionKind::Healing).expect("healing registry row");
         let stack = (
             name_to_item("potion").expect("potion item"),
@@ -35355,7 +35340,7 @@ mod jukebox_song_table_and_potion_anvil_wiring_tests {
         let contents = live_potion_contents(&stack).expect("the component decodes");
         potion_apply_to_player(&client, &contents, 1.0, 1.0);
         assert_eq!(
-            *client.hp.lock_unpoison(),
+            *client.hp_guard(),
             22.0,
             "18 + 4 under a boosted max of 28"
         );
@@ -35368,22 +35353,22 @@ mod jukebox_song_table_and_potion_anvil_wiring_tests {
     fn golden_apple_absorption_grant_never_shrinks_the_pool() {
         let _guard = crate::world_guard();
         let (client, _receiver) = crate::effect_tests::client_pair();
-        *client.absorb.lock_unpoison() = 12.0;
+        *client.absorb_guard() = 12.0;
         grant_absorption_floor(&client, 0);
         assert_eq!(
-            *client.absorb.lock_unpoison(),
+            *client.absorb_guard(),
             12.0,
             "a 4-heart apple cannot shrink a 12-heart pool"
         );
         grant_absorption_floor(&client, 2);
         assert_eq!(
-            *client.absorb.lock_unpoison(),
+            *client.absorb_guard(),
             12.0,
             "an equal grant changes nothing"
         );
         grant_absorption_floor(&client, 3);
         assert_eq!(
-            *client.absorb.lock_unpoison(),
+            *client.absorb_guard(),
             16.0,
             "a stronger apple still raises the pool"
         );
@@ -35400,8 +35385,7 @@ mod jukebox_song_table_and_potion_anvil_wiring_tests {
         client.held.set(0);
         let apple = name_to_item("golden_apple").expect("golden_apple item id");
         client
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .insert(36, (apple, 1, Vec::new()));
 
         note_item_use_start(&client);
@@ -35417,8 +35401,7 @@ mod jukebox_song_table_and_potion_anvil_wiring_tests {
         tick_player_item_use(&client);
         assert!(
             client
-                .inv
-                .lock_unpoison()
+                .inv_guard()
                 .contains_key(&36),
             "golden apple must not be consumed before 32 ticks"
         );
@@ -35428,8 +35411,7 @@ mod jukebox_song_table_and_potion_anvil_wiring_tests {
         tick_player_item_use(&client);
 
         let consumed = !client
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .contains_key(&36);
         let mut eff_ids: Vec<i32> = client
             .effs
@@ -36122,8 +36104,7 @@ mod vanilla_1211_parity_tests {
     ) -> (bool, CauldronState) {
         let reg = breg().unwrap();
         client
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .insert(slot, held.clone());
         let cauldron = cauldron_state_of(reg, state).unwrap();
         let used = cauldron_item_interact(client, (DimId::Overworld, 5, 140, 5), state, slot, &held, cauldron, reg);
@@ -36134,8 +36115,7 @@ mod vanilla_1211_parity_tests {
     #[cfg(megu_vanilla_data)]
     fn held_at(client: &Client, slot: i16) -> Stack {
         client
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .get(&slot)
             .cloned()
             .unwrap_or_default()
@@ -37620,8 +37600,7 @@ mod stage12_lane2_wiring_tests {
         let water_bucket = name_to_item("water_bucket").unwrap();
         let held = (water_bucket, 1, Vec::new());
         client
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .insert(36, held.clone());
         clear_redstone(dim);
         let used = cauldron_item_interact(
@@ -38946,7 +38925,7 @@ mod vp2_potion_and_entity_item_tests {
         }
         let _guard = crate::world_guard();
         let (client, _peer) = crate::effect_tests::client_pair_with_eid(42_903);
-        *client.hp.lock_unpoison() = 4.0;
+        *client.hp_guard() = 4.0;
         let item = with_component(
             loot_item("minecraft:potion", 1),
             "minecraft:potion_contents",
@@ -38956,7 +38935,7 @@ mod vp2_potion_and_entity_item_tests {
         let contents = live_potion_contents(&(item_id, 1, comps)).expect("decodes");
         potion_apply_to_player(&client, &contents, 1.0, 1.0);
         assert_eq!(
-            *client.hp.lock_unpoison(),
+            *client.hp_guard(),
             12.0,
             "instant health amplifier 1 restores 4 << 1 = 8 of the missing 16"
         );
@@ -38975,8 +38954,8 @@ mod vp2_potion_and_entity_item_tests {
         }
         let _guard = crate::world_guard();
         let (client, _peer) = crate::effect_tests::client_pair_with_eid(42_905);
-        client.hunger.lock_unpoison().food = 10;
-        client.hunger.lock_unpoison().sat = 2.0;
+        client.hunger_guard().food = 10;
+        client.hunger_guard().sat = 2.0;
         let item = with_component(
             loot_item("minecraft:potion", 1),
             "minecraft:potion_contents",
@@ -38989,11 +38968,11 @@ mod vp2_potion_and_entity_item_tests {
         // distance scaling that used to drop the 1-tick row applies nothing here.
         potion_apply_to_player(&client, &contents, 0.0, 0.0);
         assert_eq!(
-            client.hunger.lock_unpoison().food,
+            client.hunger_guard().food,
             12,
             "FoodData.eat(amplifier + 1 = 2, 1.0) on 10 food"
         );
-        let sat = client.hunger.lock_unpoison().sat;
+        let sat = client.hunger_guard().sat;
         assert!((sat - 6.0).abs() < 1e-6, "2.0 + 2 * 2.0 saturation, got {sat}");
         assert!(
             client
@@ -39030,8 +39009,8 @@ mod vp2_potion_and_entity_item_tests {
         *target.dim_guard() = DimId::Overworld;
         *thrower.pos_guard() = (pos[0], pos[1], pos[2], 0.0, 0.0, true);
         *target.pos_guard() = (pos[0], pos[1], pos[2], 0.0, 0.0, true);
-        *thrower.hp.lock_unpoison() = 20.0;
-        *target.hp.lock_unpoison() = 20.0;
+        *thrower.hp_guard() = 20.0;
+        *target.hp_guard() = 20.0;
 
         let make_contents = |item_id_str: &str, json: &str| {
             let item = with_component(loot_item(item_id_str, 1), "minecraft:potion_contents", json);
@@ -39057,12 +39036,12 @@ mod vp2_potion_and_entity_item_tests {
         // Harmful instant damage: target spared, self-throw still hurts thrower.
         potion_effect_area_apply(DimId::Overworld, Some(thrower.eid), pos, &harming, false, &players);
         assert_eq!(
-            *target.hp.lock_unpoison(),
+            *target.hp_guard(),
             20.0,
             "harmful splash potion must not damage another player when PvP is disabled"
         );
         assert!(
-            *thrower.hp.lock_unpoison() < 20.0,
+            *thrower.hp_guard() < 20.0,
             "self-thrown harmful splash potion still damages the thrower when PvP is disabled"
         );
 
@@ -39101,19 +39080,19 @@ mod vp2_potion_and_entity_item_tests {
         }
 
         // Beneficial instant healing still heals another player when PvP is disabled.
-        *target.hp.lock_unpoison() = 10.0;
+        *target.hp_guard() = 10.0;
         potion_effect_area_apply(DimId::Overworld, Some(thrower.eid), pos, &healing, false, &players);
         assert!(
-            *target.hp.lock_unpoison() > 10.0,
+            *target.hp_guard() > 10.0,
             "beneficial splash healing still heals another player when PvP is disabled"
         );
 
         // Re-enable PvP: harmful splash now damages target.
         apply_runtime_server_config(None, None, None, Some(true), None, None);
-        *target.hp.lock_unpoison() = 20.0;
+        *target.hp_guard() = 20.0;
         potion_effect_area_apply(DimId::Overworld, Some(thrower.eid), pos, &harming, false, &players);
         assert!(
-            *target.hp.lock_unpoison() < 20.0,
+            *target.hp_guard() < 20.0,
             "harmful splash damages another player once PvP is enabled"
         );
     }
@@ -39558,8 +39537,7 @@ mod vp5b_component_wire_tests {
         let (client, mut rx) = client_pair_with_eid(42_951);
         let stack = component_bearing_stack();
         client
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .insert(9, stack.clone());
         inventory_slot_resync(&client, 9);
 
@@ -41021,13 +40999,13 @@ mod w12_enchant_beacon_parity_tests {
         let me = Arc::new(me);
         *me.pos_guard() = (1020.0, 64.0, -500.0, 0.0, 88.0, true);
         let bottle_item = name_to_item("experience_bottle").expect("experience_bottle item");
-        me.inv.lock_unpoison().insert(36, (bottle_item, 2, Vec::new()));
+        me.inv_guard().insert(36, (bottle_item, 2, Vec::new()));
         let before_len = snowballs().len();
 
         air_use_item(&me, 0, 1, Some(0), false);
 
         assert_eq!(
-            me.inv.lock_unpoison().get(&36).map(|st| st.1),
+            me.inv_guard().get(&36).map(|st| st.1),
             Some(1),
             "throwing an experience_bottle must consume 1 from survival hand"
         );
@@ -41094,8 +41072,7 @@ mod w12_enchant_beacon_parity_tests {
         *client.pos_guard() =
             (f64::from(ax) + 4.5, f64::from(ay), f64::from(az) + 5.5, 180.0, 39.0, true);
         client
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .insert(slot0, (water_bucket, 1, Vec::new()));
         air_use_item(&client, 0, 1, Some(0), false);
         assert_eq!(reg.name_of(block_at_dim(dim, ax + 4, ay, az + 3)), "minecraft:water");
@@ -41105,8 +41082,7 @@ mod w12_enchant_beacon_parity_tests {
         );
         assert_eq!(
             client
-                .inv
-                .lock_unpoison()
+                .inv_guard()
                 .get(&slot0)
                 .map(|s| s.0),
             Some(bucket)
@@ -41119,8 +41095,7 @@ mod w12_enchant_beacon_parity_tests {
         assert_eq!(block_at_dim(dim, ax + 4, ay, az + 3), 0);
         assert_eq!(
             client
-                .inv
-                .lock_unpoison()
+                .inv_guard()
                 .get(&slot0)
                 .map(|s| s.0),
             Some(water_bucket)
@@ -41130,15 +41105,13 @@ mod w12_enchant_beacon_parity_tests {
         let flowing_water = reg.with_prop(reg.state_of("minecraft:water", None), "level", "4");
         set_block_dim(dim, ax + 4, ay, az + 3, flowing_water);
         client
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .insert(slot0, (bucket, 1, Vec::new()));
         air_use_item(&client, 0, 3, Some(0), false);
         assert_eq!(block_at_dim(dim, ax + 4, ay, az + 3), flowing_water);
         assert_eq!(
             client
-                .inv
-                .lock_unpoison()
+                .inv_guard()
                 .get(&slot0)
                 .map(|s| s.0),
             Some(bucket)
@@ -41149,15 +41122,13 @@ mod w12_enchant_beacon_parity_tests {
         *client.pos_guard() =
             (f64::from(ax) + 4.5, f64::from(ay), f64::from(az) + 5.5, 180.0, 39.0, true);
         client
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .insert(slot0, (lava_bucket, 1, Vec::new()));
         air_use_item(&client, 0, 4, Some(0), false);
         assert_eq!(reg.name_of(block_at_dim(dim, ax + 4, ay, az + 3)), "minecraft:lava");
         assert_eq!(
             client
-                .inv
-                .lock_unpoison()
+                .inv_guard()
                 .get(&slot0)
                 .map(|s| s.0),
             Some(bucket)
@@ -41168,8 +41139,7 @@ mod w12_enchant_beacon_parity_tests {
         assert_eq!(block_at_dim(dim, ax + 4, ay, az + 3), 0);
         assert_eq!(
             client
-                .inv
-                .lock_unpoison()
+                .inv_guard()
                 .get(&slot0)
                 .map(|s| s.0),
             Some(lava_bucket)
@@ -41222,8 +41192,7 @@ mod w12_enchant_beacon_parity_tests {
         *client.pos_guard() =
             (f64::from(ax) + 2.5, f64::from(ay), f64::from(az) + 3.0, 180.0, 35.0, true);
         client
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .insert(slot0, (water_bucket, 1, Vec::new()));
         air_use_item(&client, 0, 1, Some(0), false);
         let after = block_at_dim(dim, ax + 2, ay, az + 1);
@@ -41231,8 +41200,7 @@ mod w12_enchant_beacon_parity_tests {
         assert_eq!(reg.get_prop(after, "lit").as_deref(), Some("false"));
         assert_eq!(
             client
-                .inv
-                .lock_unpoison()
+                .inv_guard()
                 .get(&slot0)
                 .map(|s| s.0),
             Some(bucket)
@@ -41500,7 +41468,7 @@ fn sleep_tick() {
         let Some(mut state) = actions.sleeping else {
             continue;
         };
-        let last_hurt = c.hurt.lock_unpoison().last_hurt;
+        let last_hurt = c.hurt_guard().last_hurt;
         let bed = state.bed;
         let bed_broken = state.had_bed && !is_bed_state(block_at_dim(dim, bed.0, bed.1, bed.2));
         if last_hurt > state.last_hurt || bed_broken {

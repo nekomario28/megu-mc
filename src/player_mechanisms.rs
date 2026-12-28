@@ -1657,7 +1657,7 @@ fn channeling_strikes_lightning(
 /// Returns the number of cells frozen this tick.
 fn frost_walker_freeze(c: &Client) -> usize {
     let level = {
-        let inv = c.inv.lock_unpoison();
+        let inv = c.inv_guard();
         let held = c.held.get();
         enchant_effect_inv_slots(14, held, &[8])
             .iter()
@@ -1738,7 +1738,7 @@ const FISHING_BASE_WEIGHTS: FishingLootWeights = FishingLootWeights {
 /// `junk -2` per level).
 fn apply_fishing_enchants(c: &Client) {
     let (luck, lure) = {
-        let inv = c.inv.lock_unpoison();
+        let inv = c.inv_guard();
         let held = c.held.get();
         let rod = name_to_item("fishing_rod").unwrap_or(931);
         [36 + held, 45]
@@ -2449,8 +2449,7 @@ mod player_mechanisms_combat_mining_durability_tests {
         assert!(enchantment_attribute_effects(swift_sneak, 3, ItemAttrSlotGroup::Head).is_empty());
         for (level, want) in [(1, 0.45), (2, 0.60), (3, 0.75)] {
             client
-                .inv
-                .lock_unpoison()
+                .inv_guard()
                 .insert(7, enchanted_item("iron_leggings", &[(swift_sneak, level)]));
             // The production hook refreshes the equipment attribute layer.
             refresh_equip_attrs(&client);
@@ -2463,15 +2462,13 @@ mod player_mechanisms_combat_mining_durability_tests {
         // The attribute's own registry range caps it at 1.0 no matter how high
         // the level is (level 5 is 0.3 + 0.75 = 1.05 before the clamp).
         client
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .insert(7, enchanted_item("iron_leggings", &[(swift_sneak, 5)]));
         refresh_equip_attrs(&client);
         assert_eq!(attr_of(&key, "player.sneaking_speed"), 1.0);
         // Taking the leggings off restores the base sneak speed.
         client
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .remove(&7);
         refresh_equip_attrs(&client);
         assert_eq!(attr_of(&key, "player.sneaking_speed"), 0.3);
@@ -2481,8 +2478,7 @@ mod player_mechanisms_combat_mining_durability_tests {
         let ex = player_movement_exhaustion(&client, (1.0, 70.0, 0.0));
         assert_eq!(ex, 0.0, "enchanted crouching charges no exhaustion");
         client
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .remove(&7);
         let ex = player_movement_exhaustion(&client, (2.0, 70.0, 0.0));
         assert_eq!(ex, 0.0, "bare crouching charges no exhaustion");
@@ -2493,8 +2489,7 @@ mod player_mechanisms_combat_mining_durability_tests {
         let _guard = crate::world_guard();
         let (client, _rx) = crate::effect_tests::client_pair();
         client
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .insert(36, enchanted_item("fishing_rod", &[(20, 2), (21, 2)]));
         bobbers()
             .lock_unpoison()
@@ -6359,8 +6354,7 @@ mod p8b2_parity_enchantment_and_stats_tests {
             *p = (0.0, 70.0, 0.0, 0.0, 0.0, true);
         }
         client
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .insert(8, enchanted_item("leather_boots", &[(14, 1)]));
 
         // Live wiring: the movement-exhaustion tick hook runs the freeze.
@@ -6381,8 +6375,7 @@ mod p8b2_parity_enchantment_and_stats_tests {
         assert_eq!(reg.name_of(block_at_dim(dim, 0, 69, 0)), "minecraft:water");
         client.pos_guard().5 = true;
         client
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .remove(&8);
         assert_eq!(frost_walker_freeze(&client), 0);
         for (x, y, z, st) in saved {

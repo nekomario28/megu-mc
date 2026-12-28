@@ -1096,8 +1096,7 @@ fn try_insert_ender_eye(
         return false;
     }
     let held = me
-        .inv
-        .lock_unpoison()
+        .inv_guard()
         .get(&held_player_menu_slot(held_slot))
         .map(|s| s.0)
         .unwrap_or(0);
@@ -1109,7 +1108,7 @@ fn try_insert_ender_eye(
     set_block_dim(dim, x, y, z, eyed);
     note_block_update_dim(dim, x, y, z, eyed);
     if me.gm.get() != 1 {
-        let mut inv = me.inv.lock_unpoison();
+        let mut inv = me.inv_guard();
         let hs = held_player_menu_slot(held_slot);
         if let Some((it, c, cc)) = inv.get(&hs).cloned() {
             if it == 1006 {
@@ -1152,8 +1151,7 @@ fn try_bind_lodestone_compass(
     }
     let slot = held_player_menu_slot(held_slot);
     let held = me
-        .inv
-        .lock_unpoison()
+        .inv_guard()
         .get(&slot)
         .cloned()
         .unwrap_or_default();
@@ -1182,8 +1180,7 @@ fn try_bind_lodestone_compass(
     if creative || held.1 == 1 {
         let mut bound = held;
         comp_set(&mut bound.2, COMP_LODESTONE_TRACKER, data);
-        me.inv
-            .lock_unpoison()
+        me.inv_guard()
             .insert(slot, bound);
         inventory_slot_resync(me, slot);
     } else {
@@ -1193,8 +1190,7 @@ fn try_bind_lodestone_compass(
         comp_set(&mut single.2, COMP_LODESTONE_TRACKER, data);
         let mut stack = held;
         stack.1 -= 1;
-        me.inv
-            .lock_unpoison()
+        me.inv_guard()
             .insert(slot, stack);
         inventory_slot_resync(me, slot);
         give_stack_or_drop(me, single);
@@ -1216,7 +1212,7 @@ fn lodestone_compass_tick(cls: &[Arc<Client>]) {
     for c in cls {
         let dim = *c.dim_guard();
         let bound: Vec<(i16, LodestoneTracker)> = {
-            let inv = c.inv.lock_unpoison();
+            let inv = c.inv_guard();
             inv.iter()
                 .filter(|(_, stack)| stack.1 > 0)
                 .filter_map(|(slot, stack)| {
@@ -1251,7 +1247,7 @@ fn lodestone_compass_tick(cls: &[Arc<Client>]) {
 /// holds the compass the pass read, then resync just that slot to its owner.
 fn rewrite_lodestone_component(c: &Arc<Client>, slot: i16, data: &[u8]) {
     let updated = {
-        let mut inv = c.inv.lock_unpoison();
+        let mut inv = c.inv_guard();
         match inv.get_mut(&slot) {
             Some(stack) if comp_get(&stack.2, COMP_LODESTONE_TRACKER).is_some() => {
                 comp_set(&mut stack.2, COMP_LODESTONE_TRACKER, data.to_vec());
@@ -1310,8 +1306,7 @@ fn spawn_eye_of_ender(me: &Arc<Client>, tx: f64, tz: f64) -> i32 {
 /// whether the swing was an `ender_eye` use (already acked).
 fn try_use_ender_eye(me: &Arc<Client>, held_slot: i16, seq: i64) -> bool {
     let held = me
-        .inv
-        .lock_unpoison()
+        .inv_guard()
         .get(&held_player_menu_slot(held_slot))
         .map(|s| s.0)
         .unwrap_or(0);
@@ -1339,7 +1334,7 @@ fn try_use_ender_eye(me: &Arc<Client>, held_slot: i16, seq: i64) -> bool {
     };
     spawn_eye_of_ender(me, tx, tz);
     if me.gm.get() != 1 {
-        let mut inv = me.inv.lock_unpoison();
+        let mut inv = me.inv_guard();
         let hs = held_player_menu_slot(held_slot);
         if let Some((it, c, cc)) = inv.get(&hs).cloned() {
             if it == held {
@@ -2000,7 +1995,7 @@ fn use_sign_item(
         return false;
     }
     let inv_slot = held_player_menu_slot(held_slot);
-    let mut inv = me.inv.lock_unpoison();
+    let mut inv = me.inv_guard();
     let Some(held) = inv.get_mut(&inv_slot).filter(|stack| stack.1 > 0) else {
         return false;
     };

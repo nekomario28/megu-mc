@@ -65,7 +65,7 @@ fn play_c2s_world_interaction_inner(
                         held_slot
                     });
                     let req_gt = {
-                        let inv = me.inv.lock_unpoison();
+                        let inv = me.inv_guard();
                         inv.get(&eat_slot)
                             .and_then(stack_food)
                             .map(|fc| ((fc.eat_seconds.max(0.0) * 20.0) as u64).max(1))
@@ -77,7 +77,7 @@ fn play_c2s_world_interaction_inner(
                         // instead. Both rows are frequency 8 in the pinned
                         // sound facts.
                         let (event, eaten_item) = {
-                            let inv = me.inv.lock_unpoison();
+                            let inv = me.inv_guard();
                             let st = inv.get(&eat_slot);
                             let item = st.map(|s| s.0).unwrap_or(0);
                             let ev = match st.and_then(stack_food) {
@@ -108,7 +108,7 @@ fn play_c2s_world_interaction_inner(
                 };
                 if draw_t > 0 {
                     let arrow_slot = {
-                        let inv = me.inv.lock_unpoison();
+                        let inv = me.inv_guard();
                         let is_arrow = |i: i64| {
                             matches!(
                                 item_to_name(i),
@@ -123,7 +123,7 @@ fn play_c2s_world_interaction_inner(
                             .find(|sl| inv.get(sl).is_some_and(|(i, c, _)| *c > 0 && is_arrow(*i)))
                     };
                     let (hit, _) = {
-                        let inv = me.inv.lock_unpoison();
+                        let inv = me.inv_guard();
                         (inv.get(&held_player_menu_slot(held_slot)).map(|v| v.0).unwrap_or(0), 0)
                     };
                     let bow_full_ticks = server_ticks(20).max(1);
@@ -132,7 +132,7 @@ fn play_c2s_world_interaction_inner(
                     // release fires only when that power reaches 0.1.
                     let pow_f = (charge_t * charge_t + 2.0 * charge_t) / 3.0;
                     let qc = {
-                        let i2 = me.inv.lock_unpoison();
+                        let i2 = me.inv_guard();
                         enchant_level(
                             &i2.get(&held_player_menu_slot(held_slot))
                                 .map(|v| v.2.clone())
@@ -162,7 +162,7 @@ fn play_c2s_world_interaction_inner(
                         let selected = held_player_menu_slot(held_slot);
                         let creative = me.gm.get() == 1;
                         let ammo = arrow_slot.and_then(|slot| {
-                            me.inv.lock_unpoison().get(&slot).cloned().map(|stack| (slot, stack))
+                            me.inv_guard().get(&slot).cloned().map(|stack| (slot, stack))
                         });
                         if creative || ammo.is_some() {
                             let projectile = ammo
@@ -172,7 +172,7 @@ fn play_c2s_world_interaction_inner(
                             if !creative {
                                 if let Some((slot, _)) = ammo {
                                     let consumed = {
-                                        let mut inv = me.inv.lock_unpoison();
+                                        let mut inv = me.inv_guard();
                                         if let Some(stack) = inv.get_mut(&slot) {
                                             stack.1 = stack.1.saturating_sub(1);
                                             if stack.1 == 0 {
@@ -189,7 +189,7 @@ fn play_c2s_world_interaction_inner(
                                 }
                             }
                             let multishot = {
-                                let inv = me.inv.lock_unpoison();
+                                let inv = me.inv_guard();
                                 enchant_level(&inv.get(&selected).map(|v| v.2.clone()).unwrap_or_default(), 23) > 0
                             };
                             let projectiles = if multishot {
@@ -197,7 +197,7 @@ fn play_c2s_world_interaction_inner(
                             } else {
                                 vec![projectile]
                             };
-                            let mut inv = me.inv.lock_unpoison();
+                            let mut inv = me.inv_guard();
                             if let Some(crossbow) = inv.get_mut(&selected) {
                                 comp_set(
                                     &mut crossbow.2,
@@ -215,8 +215,7 @@ fn play_c2s_world_interaction_inner(
                     if holds_launcher && can_fire && (creative || arrow_slot.is_some()) {
                         let ammo_stack = arrow_slot
                             .and_then(|asl| {
-                                me.inv
-                                    .lock_unpoison()
+                                me.inv_guard()
                                     .get(&asl)
                                     .cloned()
                             })
@@ -229,7 +228,7 @@ fn play_c2s_world_interaction_inner(
                             Vec::new()
                         };
                         let inf = {
-                            let i2 = me.inv.lock_unpoison();
+                            let i2 = me.inv_guard();
                             enchant_level(
                                 &i2.get(&held_player_menu_slot(held_slot))
                                     .map(|v| v.2.clone())
@@ -241,7 +240,7 @@ fn play_c2s_world_interaction_inner(
                         if !creative && !(inf && ammo_name == "arrow") {
                             if let Some(asl) = arrow_slot {
                                 let consumed = {
-                                    let mut inv = me.inv.lock_unpoison();
+                                    let mut inv = me.inv_guard();
                                     if let Some(stack) = inv.get_mut(&asl) {
                                         stack.1 = stack.1.saturating_sub(1);
                                         if stack.1 == 0 {
@@ -262,7 +261,7 @@ fn play_c2s_world_interaction_inner(
                         let pr = (pitch as f64).to_radians();
                         // bow enchants: power scales arrow dmg, flame ignites, punch knocks
                         let held_c = {
-                            let i2 = me.inv.lock_unpoison();
+                            let i2 = me.inv_guard();
                             i2.get(&held_player_menu_slot(held_slot))
                                 .map(|v| v.2.clone())
                                 .unwrap_or_default()
@@ -409,7 +408,7 @@ fn play_c2s_world_interaction_inner(
                         // trident throw / riptide launch
                         let hs = held_player_menu_slot(held_slot);
                         let held_st = {
-                            let i2 = me.inv.lock_unpoison();
+                            let i2 = me.inv_guard();
                             i2.get(&hs).cloned().unwrap_or((0, 0, Vec::new()))
                         };
                         let riptide = enchant_level(&held_st.2, 31);
@@ -468,7 +467,7 @@ fn play_c2s_world_interaction_inner(
                             // survival consumes the thrown trident; it lands as a
                             // pickupable drop (or returns at owner's feet w/ loyalty)
                             if me.gm.get() != 1 {
-                                let mut inv = me.inv.lock_unpoison();
+                                let mut inv = me.inv_guard();
                                 if let Some(st) = inv.get_mut(&hs) {
                                     if st.1 <= 1 {
                                         inv.remove(&hs);
@@ -526,7 +525,7 @@ fn play_c2s_world_interaction_inner(
             if status == 6 {
                 // swap_item_in_hand: held <-> offhand (F key)
                 let hs = held_player_menu_slot(held_slot);
-                let mut inv = me.inv.lock_unpoison();
+                let mut inv = me.inv_guard();
                 let a = inv.remove(&hs).unwrap_or((0, 0, Vec::new()));
                 let offhand_stack = inv.remove(&45i16).unwrap_or((0, 0, Vec::new()));
                 if offhand_stack.1 > 0 {
@@ -545,7 +544,7 @@ fn play_c2s_world_interaction_inner(
                     // vanilla: Q-drop works in creative too
                     let hs = held_player_menu_slot(held_slot);
                     let it = {
-                        let mut inv = me.inv.lock_unpoison();
+                        let mut inv = me.inv_guard();
                         if let std::collections::hash_map::Entry::Occupied(mut entry) = inv.entry(hs) {
                             let (item, held_count, comps) = entry.get();
                             let count = if status == 3 { *held_count } else { 1 };
@@ -665,7 +664,7 @@ fn play_c2s_world_interaction_inner(
                 let in_range = can_interact_with_block(&me, (x, y, z), 1.0);
                 let old = block_at_dim(dim, x, y, z);
                 let held = {
-                    let inv = me.inv.lock_unpoison();
+                    let inv = me.inv_guard();
                     inv.get(&held_player_menu_slot(held_slot))
                         .cloned()
                         .unwrap_or((0, 0, Vec::new()))
@@ -692,7 +691,7 @@ fn play_c2s_world_interaction_inner(
                         );
                         registry.has_water(block_at_dim(dim, bx, by, bz))
                     });
-                    let aqua_affinity = me.inv.lock_unpoison().get(&5)
+                    let aqua_affinity = me.inv_guard().get(&5)
                         .is_some_and(|helmet| enchant_level(&helmet.2, 0) > 0);
                     let base_speed = tool_dig_speed(&held, old as i64);
                     let modified_speed = mining_speed_with_modifiers(
@@ -965,8 +964,7 @@ fn play_c2s_world_interaction_inner(
             // block/placement family below out of it, and a cancel resyncs the
             // clicked cell before the ack so the client keeps no phantom state.
             let held_hook_item = me
-                .inv
-                .lock_unpoison()
+                .inv_guard()
                 .get(&held_player_menu_slot(held_slot))
                 .map_or(0, |stack| stack.0);
             match live_mod_dispatch_block_use_pre(
@@ -1081,8 +1079,7 @@ fn play_c2s_world_interaction_inner(
                 // cell and lets the caller ack the sequence without a write.
                 if check_hook {
                     let placed_hook_item = me
-                        .inv
-                        .lock_unpoison()
+                        .inv_guard()
                         .get(&held_player_menu_slot(held_slot))
                         .map_or(0, |stack| stack.0);
                     if live_mod_dispatch_block_place_pre(
@@ -1117,8 +1114,7 @@ fn play_c2s_world_interaction_inner(
                     // Adventure `mayPlace`: the held stack's can_place_on
                     // predicates must match the clicked block.
                     let held = me
-                        .inv
-                        .lock_unpoison()
+                        .inv_guard()
                         .get(&held_player_menu_slot(held_slot))
                         .cloned()
                         .unwrap_or((0, 0, Vec::new()));
@@ -1176,7 +1172,7 @@ fn play_c2s_world_interaction_inner(
             if crate::block_registry::breg().is_some_and(|reg| {
                     matches!(reg.name_of(clicked), "minecraft:bedrock" | "minecraft:obsidian")
                 })
-                && me.inv.lock_unpoison()
+                && me.inv_guard()
                     .get(&held_player_menu_slot(held_slot))
                     .and_then(|stack| item_to_name(stack.0))
                     == Some("end_crystal")
@@ -1235,8 +1231,7 @@ fn play_c2s_world_interaction_inner(
                         handled = true;
                     } else {
                         let held_item = me
-                            .inv
-                            .lock_unpoison()
+                            .inv_guard()
                             .get(&held_player_menu_slot(held_slot))
                             .and_then(|stack| item_to_name(stack.0).map(str::to_owned));
                         if let Some(item) = held_item {
@@ -1283,8 +1278,7 @@ fn play_c2s_world_interaction_inner(
                         .and_then(|value| value.parse::<u8>().ok())
                         .unwrap_or(0);
                     let held_item = me
-                        .inv
-                        .lock_unpoison()
+                        .inv_guard()
                         .get(&held_player_menu_slot(held_slot))
                         .and_then(|stack| item_to_name(stack.0).map(str::to_owned));
                     let anchors_work = crate::worldgen::dim_respawn_anchor_works(dim);
@@ -1301,7 +1295,7 @@ fn play_c2s_world_interaction_inner(
                             let position = (x as f64 + 0.5, y as f64 + 1.0, z as f64 + 0.5);
                             me.respawn.lock_unpoison().pt = Some((position.0, position.1, position.2, angle));
                             me.respawn.lock_unpoison().dim = dim;
-                            let inventory = me.inv.lock_unpoison().clone();
+                            let inventory = me.inv_guard().clone();
                             let mut snapshot = PlayerSave::capture(&me, client_dim_pos(&me), &inventory);
                             snapshot.respawn = Some(SpawnTarget { kind: SpawnTargetKind::Anchor, dim, position, angle, forced: false });
                             saved_players().lock_unpoison().insert(me.uuid, snapshot);
@@ -1349,8 +1343,7 @@ fn play_c2s_world_interaction_inner(
             // instead of eating the cake when the player is hungry.
             let lighting_candle_cake = breg().is_some_and(|reg| candle_cake_named(reg.name_of(clicked)))
                 && me
-                    .inv
-                    .lock_unpoison()
+                    .inv_guard()
                     .get(&held_player_menu_slot(held_slot))
                     .and_then(|stack| item_to_name(stack.0))
                     .is_some_and(|n| matches!(n, "flint_and_steel" | "fire_charge"));
@@ -1372,8 +1365,7 @@ fn play_c2s_world_interaction_inner(
                 })
             {
                 let held_item = me
-                    .inv
-                    .lock_unpoison()
+                    .inv_guard()
                     .get(&held_player_menu_slot(held_slot))
                     .map(|stack| stack.0)
                     .unwrap_or(0);
@@ -1490,7 +1482,7 @@ fn play_c2s_world_interaction_inner(
             // The older right-click handlers use Overworld-only block state.
             // In another dimension, route the newly supported items before them.
             if dim != DimId::Overworld {
-                let held = me.inv.lock_unpoison().get(&held_player_menu_slot(held_slot)).map(|s| s.0);
+                let held = me.inv_guard().get(&held_player_menu_slot(held_slot)).map(|s| s.0);
                 if let Some(item) = held {
                     if try_live_block_placement(
                         &me,
@@ -1520,7 +1512,7 @@ fn play_c2s_world_interaction_inner(
                 // Vanilla `ServerPlayer.openMenu` -> `initMenu` -> `sendAllDataToRemote`:
                 // send a single `S2C_CONTAINER_SET_CONTENT` (0x13) with the empty 3x3
                 // grid (slots 0..10) and the player's live inventory (slots 10..46).
-                let inv = me.inv.lock_unpoison().clone();
+                let inv = me.inv_guard().clone();
                 let mut r = vec![3u8];
                 write_varint(&mut r, i64::from(menu_state_next(&me, 3)));
                 write_varint(&mut r, 46);
@@ -1553,7 +1545,7 @@ fn play_c2s_world_interaction_inner(
                 }
                 close_live_menu(&me, false, true);
                 me.menus.lock_unpoison().open_furnace = Some((dim, x, y, z));
-                let inv = me.inv.lock_unpoison().clone();
+                let inv = me.inv_guard().clone();
                 let slots = furnace_slot_snapshot_dim(dim, (x, y, z));
                 open_furnace_window(&me, &inv, &slots);
                 let _ = send_packet(&mut me.sock.lock_unpoison(), 0x05, ack(seq));
@@ -1636,7 +1628,7 @@ fn play_c2s_world_interaction_inner(
             }
             // hotbar slots are window slots 36..=44
             let held = {
-                let inv = me.inv.lock_unpoison();
+                let inv = me.inv_guard();
                 inv.get(&held_player_menu_slot(held_slot)).cloned()
             };
             // `BoneMealItem.useOn`: growCrop first, then a sturdy face's adjacent
@@ -2141,7 +2133,7 @@ fn clear_dig_record_and_cracks(me: &Arc<Client>) {
 fn finish_delayed_block_break(me: &Arc<Client>, dim: DimId, (x, y, z): (i32, i32, i32), old: u32) {
     let held = {
         let held_slot = me.held.get();
-        let inv = me.inv.lock_unpoison();
+        let inv = me.inv_guard();
         inv.get(&held_player_menu_slot(held_slot)).cloned().unwrap_or((0, 0, Vec::new()))
     };
     if live_mod_dispatch_block_break_pre(dim, x, y, z, old, held.0, me.eid) == LIVE_HOOK_CANCEL {

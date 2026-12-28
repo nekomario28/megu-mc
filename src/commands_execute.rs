@@ -301,7 +301,7 @@ impl ExecuteEntity {
 
     fn health(&self) -> Option<f32> {
         match self {
-            Self::Player(player) => Some(*player.hp.lock_unpoison()),
+            Self::Player(player) => Some(*player.hp_guard()),
             Self::Mob(mob) => entity_spec_by_id(mob.etype)
                 .is_some_and(|spec| spec.max_health > 0.0)
                 .then(|| *mob.hp.lock_unpoison()),
@@ -1817,7 +1817,7 @@ fn execute_items_condition(
                         }
                         let held = player.held.get();
                         let indices = execute_player_slot_indices(slot, held);
-                        let inv = player.inv.lock_unpoison();
+                        let inv = player.inv_guard();
                         for idx in indices {
                             if let Some(stack) = inv.get(&idx) {
                                 if execute_item_matches_predicate(stack, &item_target, &tests) {
@@ -2983,7 +2983,7 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
         ExecuteEntity::Player(player) => {
             fields.insert(
                 NbtString::text("AbsorptionAmount"),
-                ExecTag::Float((*player.absorb.lock_unpoison()).to_bits()),
+                ExecTag::Float((*player.absorb_guard()).to_bits()),
             );
             let on_ground = player.pos_guard().5;
             fields.insert(
@@ -3025,7 +3025,7 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
                 NbtString::text("SelectedItemSlot"),
                 ExecTag::Int(i32::from(held)),
             );
-            let inv = player.inv.lock_unpoison();
+            let inv = player.inv_guard();
             fields.insert(
                 NbtString::text("Inventory"),
                 stacks_to_items_nbt(&playerdata_slots_to_vanilla(&inv)),

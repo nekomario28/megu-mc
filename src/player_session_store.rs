@@ -8,6 +8,33 @@
 // compile error to add a per-player session table without cleaning it on
 // disconnect, panic unwind, or world reload.
 
+/// Authoritative per-player inventory and carried cursor stack behind one lock.
+/// Eliminates `inv <-> cursor` AB-BA deadlocks and half-moved item duplication.
+#[derive(Default)]
+pub(crate) struct ClientInventory {
+    pub(crate) inv: SlotMap,
+    pub(crate) cursor: Stack,
+}
+
+/// Cohesive player vital statistics (`hp`, `absorb`, `xp`, `hurt`, `hunger`)
+/// behind one lock. Collapses 5 mutexes into 1 and makes damage, absorption,
+/// invulnerability, and food/starvation updates atomic.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ClientVitals {
+    pub(crate) hp: f32,
+    pub(crate) absorb: f32,
+    pub(crate) xp: i64,
+    pub(crate) hurt: ClientHurt,
+    pub(crate) hunger: ClientHunger,
+}
+
+impl ClientVitals {
+    #[inline]
+    pub(crate) fn health_pkt(&self) -> Vec<u8> {
+        health_pkt(self.hp, self.hunger.food, self.hunger.sat)
+    }
+}
+
 /// Cohesive hunger state (`FoodData` fields) protected by one lock so
 /// `food`, `sat` (`<= food`), and `walk_acc` can never tear across threads.
 #[derive(Clone, Copy, Debug)]
@@ -88,6 +115,38 @@ pub(crate) struct ClientMenus {
 }
 
 impl Client {
+    #[inline]
+    pub(crate) fn inv_guard(&self) -> StoreGuard<'_, ClientInventory, SlotMap> {
+        StoreGuard::new(self.inventory.lock_unpoison(), |s| &s.inv, |s| &mut s.inv)
+    }
+    #[inline]
+    pub(crate) fn cursor_guard(&self) -> StoreGuard<'_, ClientInventory, Stack> {
+        StoreGuard::new(self.inventory.lock_unpoison(), |s| &s.cursor, |s| &mut s.cursor)
+    }
+    #[inline]
+    pub(crate) fn hp_guard(&self) -> StoreGuard<'_, ClientVitals, f32> {
+        StoreGuard::new(self.vitals.lock_unpoison(), |s| &s.hp, |s| &mut s.hp)
+    }
+    #[inline]
+    pub(crate) fn absorb_guard(&self) -> StoreGuard<'_, ClientVitals, f32> {
+        StoreGuard::new(self.vitals.lock_unpoison(), |s| &s.absorb, |s| &mut s.absorb)
+    }
+    #[inline]
+    pub(crate) fn xp_guard(&self) -> StoreGuard<'_, ClientVitals, i64> {
+        StoreGuard::new(self.vitals.lock_unpoison(), |s| &s.xp, |s| &mut s.xp)
+    }
+    #[inline]
+    pub(crate) fn hurt_guard(&self) -> StoreGuard<'_, ClientVitals, ClientHurt> {
+        StoreGuard::new(self.vitals.lock_unpoison(), |s| &s.hurt, |s| &mut s.hurt)
+    }
+    #[inline]
+    pub(crate) fn hunger_guard(&self) -> StoreGuard<'_, ClientVitals, ClientHunger> {
+        StoreGuard::new(self.vitals.lock_unpoison(), |s| &s.hunger, |s| &mut s.hunger)
+    }
+    #[inline]
+    pub(crate) fn health_pkt(&self) -> Vec<u8> {
+        self.vitals.lock_unpoison().health_pkt()
+    }
     #[inline]
     pub(crate) fn dim_guard(&self) -> StoreGuard<'_, ClientTransform, DimId> {
         StoreGuard::new(self.transform.lock_unpoison(), |s| &s.dim, |s| &mut s.dim)

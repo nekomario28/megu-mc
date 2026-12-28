@@ -237,7 +237,7 @@ fn a_placed_chest_shows_its_staged_contents_in_the_open_window() {
             [(0i16, (redstone, 3u8, Vec::new()))].into_iter().collect(),
         );
     let (client, mut receiver) = client_pair();
-    let inv = client.inv.lock_unpoison().clone();
+    let inv = client.inv_guard().clone();
     crate::open_chest_window(
         &mut client.sock.lock_unpoison(),
         pos,

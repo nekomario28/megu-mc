@@ -1670,10 +1670,9 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
         name: name.clone(),
         transform: Mutex::new(ClientTransform { dim: saved_dim, pos: (sx, sy, sz, syaw, spitch, true), fall_from: sy, lastp: (sx, sy, sz) }),
         teleport: Mutex::new(teleport),
-        hp: Mutex::new(saved_player.as_ref().map_or(20.0, |save| save.health)),
+        vitals: Mutex::new(ClientVitals { hp: saved_player.as_ref().map_or(20.0, |save| save.health), absorb: saved_player.as_ref().map_or(0.0, |save| save.absorption), xp: saved_player.as_ref().map_or(0, |save| save.xp_total), hurt: ClientHurt { invulnerable: 0, last_hurt: 0.0 }, hunger: ClientHunger { food: saved_player.as_ref().map_or(20, |save| save.food), sat: saved_player.as_ref().map_or(5.0, |save| save.saturation), walk_acc: saved_player.as_ref().map_or(0.0, |save| save.exhaustion) } }),
         sock: Mutex::new(writer),
-        inv: Mutex::new(saved_inv.unwrap_or_default()),
-        cursor: Mutex::new((0, 0, Vec::new())),
+        inventory: Mutex::new(ClientInventory { inv: saved_inv.unwrap_or_default(), cursor: (0, 0, Vec::new()) }),
         menus: Mutex::new(ClientMenus { drag: (-1, Vec::new()), open_chest: None, chest_sync: None, open_furnace: None, craft: SlotMap::default(), craft9: SlotMap::default(), use_on_resend: None }),
         open_table: std::sync::atomic::AtomicBool::new(false),
         actions: Mutex::new(ClientActions { bow_draw: None, dig: None, eat_start: None, last_melee: Instant::now() - Duration::from_secs(10), shield_cd: Instant::now() - Duration::from_secs(10), pearl_cd: Instant::now() - Duration::from_secs(10), portal_at: None, sleeping: None }),
@@ -1681,15 +1680,11 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
         sprinting: std::sync::atomic::AtomicBool::new(false),
         sneaking: std::sync::atomic::AtomicBool::new(false),
         fall_fly: std::sync::atomic::AtomicBool::new(false),
-        hurt: Mutex::new(ClientHurt { invulnerable: 0, last_hurt: 0.0 }),
         spawn_invulnerable: AtomicI32::new(server_ticks(60) as i32),
-        absorb: Mutex::new(saved_player.as_ref().map_or(0.0, |save| save.absorption)),
         seen: Mutex::new(EntityIntSet::default()),
         chunks_state: Mutex::new(ClientChunks { chunks: sent, gen_sources: gen, chunk_warm: HashMap::new() }),
         chunk_ack: Mutex::new(chunk_ack),
-        xp: Mutex::new(saved_player.as_ref().map_or(0, |save| save.xp_total)),
         gm: std::sync::atomic::AtomicU8::new(initial_gm),
-        hunger: Mutex::new(ClientHunger { food: saved_player.as_ref().map_or(20, |save| save.food), sat: saved_player.as_ref().map_or(5.0, |save| save.saturation), walk_acc: saved_player.as_ref().map_or(0.0, |save| save.exhaustion) }),
         air: std::sync::atomic::AtomicI32::new(server_ticks(AIR_SUPPLY_GT) as i32),
         armor_pts: std::sync::atomic::AtomicI32::new(0),
         respawn: Mutex::new(ClientRespawn { dim: saved_player
@@ -1863,7 +1858,7 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
     }
     // refresh armor points from restored inventory
     {
-        let iv = me.inv.lock_unpoison();
+        let iv = me.inv_guard();
         me.armor_pts.set(armor_pts_of(&iv));
     }
     // Answers that landed during the configuration phase carry over: a
@@ -1892,7 +1887,7 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
     send_attrs(&me);
     // echo restored inventory slots so the client sees them
     {
-        let inv = me.inv.lock_unpoison();
+        let inv = me.inv_guard();
         for (&slot, st) in inv.iter() {
             let mut p = vec![0u8];
             write_varint(&mut p, i64::from(inv_state_next(&me)));

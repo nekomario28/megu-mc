@@ -132,7 +132,7 @@ fn reference_tick() {
         if let Some((DimId::Overworld, x, y, z)) = fp {
             let fp = (x, y, z);
             if dirty_pos.contains(&fp) {
-                let inv = c.inv.lock_unpoison().clone();
+                let inv = c.inv_guard().clone();
                 furnace_push_items(&c, fp, &inv);
             }
         }

@@ -364,7 +364,7 @@ fn place_live_recipe(me: &Arc<Client>, place: &PlaceRecipe) {
     let repeats = if place.make_all { 64 } else { 1 };
     let mut placed = false;
     {
-        let mut inv = me.inv.lock_unpoison();
+        let mut inv = me.inv_guard();
         let mut menus = me.menus.lock_unpoison();
         let grid = if grid_is_3x3 {
             &mut menus.craft9
@@ -425,7 +425,7 @@ fn place_live_recipe(me: &Arc<Client>, place: &PlaceRecipe) {
                 menus.craft.clone()
             }
         },
-        me.inv.lock_unpoison().clone(),
+        me.inv_guard().clone(),
     );
     let result = if grid_is_3x3 {
         craft3_result(&grid)

@@ -808,10 +808,9 @@ struct Client {
     name: String,
     transform: Mutex<ClientTransform>,
     teleport: Mutex<connection_limits::TeleportSync>,
-    hp: Mutex<f32>,
+    vitals: Mutex<ClientVitals>,
     sock: Mutex<TcpStream>,
-    inv: Mutex<SlotMap>,
-    cursor: Mutex<Stack>,
+    inventory: Mutex<ClientInventory>,
     menus: Mutex<ClientMenus>,
     open_table: std::sync::atomic::AtomicBool,
     actions: Mutex<ClientActions>,
@@ -819,16 +818,12 @@ struct Client {
     sprinting: std::sync::atomic::AtomicBool,
     sneaking: std::sync::atomic::AtomicBool,
     fall_fly: std::sync::atomic::AtomicBool,
-    hurt: Mutex<ClientHurt>,
     spawn_invulnerable: AtomicI32, // vanilla ServerPlayer.spawnInvulnerableTime (60 ticks on login/respawn)
-    absorb: Mutex<f32>,
-    xp: Mutex<i64>,
     skin: Mutex<Option<(String, String)>>, // textures (value, signature) resolved from Mojang
     seen: Mutex<EntityIntSet>,             // entity ids currently spawned for this client
     chunk_ack: Mutex<ChunkFeedback>,       // chunk batch pacing: the client's requested rate
     chunks_state: Mutex<ClientChunks>,     // held chunks, gen light sources, and warm-pass tickets
     gm: std::sync::atomic::AtomicU8, // 0=survival 1=creative 3=spectator
-    hunger: Mutex<ClientHunger>,
     air: std::sync::atomic::AtomicI32,
     armor_pts: std::sync::atomic::AtomicI32,
     respawn: Mutex<ClientRespawn>,
@@ -1549,8 +1544,8 @@ fn container_content_body_zero(
 /// authoritative counter advances and every slot is resent, so the client and
 /// server re-agree instead of drifting apart.
 fn resend_container_content(me: &Client, wid: u8) {
-    let inv = me.inv.lock_unpoison().clone();
-    let cursor = me.cursor.lock_unpoison().clone();
+    let inv = me.inv_guard().clone();
+    let cursor = me.cursor_guard().clone();
     let empty = Stack::default();
     let mut q = vec![wid];
     match wid {
@@ -1666,7 +1661,7 @@ fn legacy_slot_may_place(me: &Client, wsl: i16, stack: &Stack) -> bool {
 }
 fn drag_paint_click(me: &Client, slot: i16, button: i32) {
     let (header, kind) = (quickcraft_header(button), quickcraft_type(button));
-    let carried = me.cursor.lock_unpoison().clone();
+    let carried = me.cursor_guard().clone();
     match header {
         0 => {
             let mut dr = me.drag_guard();
@@ -1704,19 +1699,25 @@ fn drag_paint_click(me: &Client, slot: i16, button: i32) {
                 (active, painted)
             };
             if !active || carried.1 == 0 || painted.is_empty() { return; }
-            let mut cur = me.cursor.lock_unpoison();
+            let mut cur = std::mem::take(&mut *me.cursor_guard());
             if cur.1 == 0 { return; }
             let painted_len = painted.len();
-            if kind != 2 && i64::from(cur.1) < painted_len as i64 { return; }
+            if kind != 2 && i64::from(cur.1) < painted_len as i64 {
+                *me.cursor_guard() = cur;
+                return;
+            }
             let per = quickcraft_place_count(painted_len, kind, &cur).clamp(0, 255) as u8;
-            if per == 0 { return; }
+            if per == 0 {
+                *me.cursor_guard() = cur;
+                return;
+            }
             for wsl in painted {
                 if cur.1 == 0 { break; }
                 let Some(existing) = open_window_slot_stack(me, wsl) else { continue; };
                 if !can_item_quick_replace(Some(&existing), &cur, true) || !legacy_slot_may_place(me, wsl, &cur) { continue; }
                 paint_slot(me, wsl, per, &mut cur);
             }
-            if cur.1 == 0 { *cur = (0, 0, Vec::new()); }
+            *me.cursor_guard() = if cur.1 == 0 { (0, 0, Vec::new()) } else { cur };
         }
         _ => {}
     }
@@ -2228,7 +2229,7 @@ fn window0_swap_click(me: &Arc<Client>, slot: i16, hand_slot: i16) -> bool {
     if slot == hand_slot || !(0..=45).contains(&slot) { return false; }
     let creative = me.gm.get() == 1;
     let selected = me.held.get();
-    let mut inv = me.inv.lock_unpoison();
+    let mut inv = me.inv_guard();
     let mut grid = me.craft_guard();
     let (result_slot, armor_slot, grid_slot) = (slot == 0, (5..=8).contains(&slot), (1..=4).contains(&slot));
     let mut target = if result_slot { craft_result(&grid).unwrap_or_default() }
@@ -2288,10 +2289,10 @@ fn window0_swap_click(me: &Arc<Client>, slot: i16, hand_slot: i16) -> bool {
             resync_slot(me, 0, 0, &craft_result(&grid).unwrap_or_default());
             for index in 1..=4i16 { resync_slot(me, 0, index, &grid.get(&index).cloned().unwrap_or_default()); }
         } else {
-            let inv = me.inv.lock_unpoison().clone();
+            let inv = me.inv_guard().clone();
             resync_slot(me, 0, slot, &inv.get(&slot).cloned().unwrap_or_default());
         }
-        let inv = me.inv.lock_unpoison().clone();
+        let inv = me.inv_guard().clone();
         resync_slot(me, 0, hand_slot, &inv.get(&hand_slot).cloned().unwrap_or_default());
         for asl in 5..=8i16 { resync_slot(me, 0, asl, &inv.get(&asl).cloned().unwrap_or_default()); }
     }
@@ -2414,14 +2415,14 @@ mod lane_3_fix_6_tests {
         let LiveMenu::Anvil(menu) = &session.menu else { panic!("anvil") };
         assert_eq!((menu.left.1, menu.right.1, cursor.1), (3, 3, 1));
         let (dirt, _peer) = crate::effect_tests::client_pair();
-        *dirt.cursor.lock_unpoison() = stack("stone", 2);
+        *dirt.cursor_guard() = stack("stone", 2);
         drag_paint_click(&dirt, -999, 0);
         for slot in [9i16, 10, 11] { drag_paint_click(&dirt, slot, 1); }
         drag_paint_click(&dirt, -999, 2);
-        let inv = dirt.inv.lock_unpoison();
+        let inv = dirt.inv_guard();
         assert_eq!((inv.get(&9).map(|s| s.1), inv.get(&10).map(|s| s.1), inv.get(&11).map(|s| s.1)), (Some(1), Some(1), None));
         drop(inv);
-        assert_eq!(dirt.cursor.lock_unpoison().1, 0);
+        assert_eq!(dirt.cursor_guard().1, 0);
     }
     #[test]
     fn window0_swap_and_quick_move_cover_armor_offhand_and_result() {
@@ -2429,25 +2430,25 @@ mod lane_3_fix_6_tests {
         let (me, _peer) = crate::effect_tests::client_pair();
         let me = Arc::new(me);
         {
-            let mut inv = me.inv.lock_unpoison();
+            let mut inv = me.inv_guard();
             inv.insert(36, stack("diamond_helmet", 1));
             inv.insert(9, stack("shield", 1));
         }
         assert!(window0_swap_click(&me, 5, 36));
-        assert_eq!(me.inv.lock_unpoison().get(&5).map(|s| s.0), Some(item("diamond_helmet")));
+        assert_eq!(me.inv_guard().get(&5).map(|s| s.0), Some(item("diamond_helmet")));
         {
-            let mut inv = me.inv.lock_unpoison();
+            let mut inv = me.inv_guard();
             let mut grid = me.craft_guard();
             window0_quick_move_slot(&mut inv, &mut grid, 9);
         }
         {
-            let inv = me.inv.lock_unpoison();
+            let inv = me.inv_guard();
             assert_eq!(inv.get(&45).map(|s| s.0), Some(item("shield")));
             assert!(!inv.contains_key(&9));
         }
         me.menus.lock_unpoison().craft.insert(1, stack("oak_log", 1));
         assert!(window0_swap_click(&me, 0, 36));
-        assert_eq!(me.inv.lock_unpoison().get(&36).map(|s| s.0), Some(item("oak_planks")));
+        assert_eq!(me.inv_guard().get(&36).map(|s| s.0), Some(item("oak_planks")));
         assert!(me.menus.lock_unpoison().craft.is_empty());
     }
     #[test]

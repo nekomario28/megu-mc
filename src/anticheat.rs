@@ -775,7 +775,7 @@ fn ac_capture(me: &Client, (x, y, z): (f64, f64, f64)) -> AcMoverState {
         }
     }
     let (soul_speed_lvl, has_riptide) = {
-        let inv = me.inv.lock_unpoison();
+        let inv = me.inv_guard();
         let held = me.held.get();
         let mut soul_lvl = 0;
         if let Some((_, _, comps)) = inv.get(&8) {
@@ -1821,7 +1821,7 @@ fn ac_consume_placed_item(me: &Client, held_slot: i16) {
     }
     let slot = 36 + held_slot;
     let stack = {
-        let mut inv = me.inv.lock_unpoison();
+        let mut inv = me.inv_guard();
         map_take(&mut inv, slot, 1);
         inv.get(&slot).cloned().unwrap_or_default()
     };
@@ -3493,13 +3493,11 @@ mod anticheat_unit_tests {
             let (client, _rx) = crate::effect_tests::client_pair_with_eid(941_000 + i32::from(gm));
             client.gm.set(gm);
             client
-                .inv
-                .lock_unpoison()
+                .inv_guard()
                 .insert(36, (stone, 5, Vec::new()));
             ac_consume_placed_item(&client, 0);
             let remaining = client
-                .inv
-                .lock_unpoison()
+                .inv_guard()
                 .get(&36)
                 .map_or(0, |stack| stack.1);
             left.push((gm, remaining));

@@ -304,8 +304,7 @@ fn live_mod_entity_mob(eid: i32) -> Option<Arc<Mob>> {
 
 /// The held stack's item id on `hand_slot`, `0` when the slot is empty.
 fn mod_entity_held_item(me: &Client, hand_slot: i16) -> i64 {
-    me.inv
-        .lock_unpoison()
+    me.inv_guard()
         .get(&hand_slot)
         .map(|stack| stack.0)
         .unwrap_or(0)
@@ -436,7 +435,7 @@ pub fn clear_mod_entity_interact_registry() {
 /// consumed go to the player's inventory.
 fn mod_entity_exchange_held_item(me: &Client, hand_slot: i16, output: i64) {
     let count = {
-        let mut inv = me.inv.lock_unpoison();
+        let mut inv = me.inv_guard();
         let Some((held, count, _)) = inv.get(&hand_slot).cloned() else {
             return;
         };
@@ -459,7 +458,7 @@ fn mod_entity_exchange_held_item(me: &Client, hand_slot: i16, output: i64) {
 /// Take one stack out of the hand — a `CustomEvent` rule's `consume_item`.
 fn mod_entity_consume_held_item(me: &Client, hand_slot: i16) {
     {
-        let mut inv = me.inv.lock_unpoison();
+        let mut inv = me.inv_guard();
         let Some((held, count, comps)) = inv.get(&hand_slot).cloned() else {
             return;
         };

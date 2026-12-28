@@ -407,7 +407,7 @@ fn container_drag_paint_splits_evenly_or_places_one_each() {
     let _guard = world_guard();
     let (client, _receiver) = effect_tests::client_pair();
     let stone = name_to_item("stone").unwrap();
-    *client.cursor.lock_unpoison() = (stone, 10, vec![]);
+    *client.cursor_guard() = (stone, 10, vec![]);
     let before = container_item_totals([(stone, 10, vec![])]);
 
     drag_paint_click(&client, -1, 0);
@@ -416,10 +416,9 @@ fn container_drag_paint_splits_evenly_or_places_one_each() {
     }
     drag_paint_click(&client, -1, 2);
 
-    let inv = client.inv.lock_unpoison().clone();
+    let inv = client.inv_guard().clone();
     let cursor = client
-        .cursor
-        .lock_unpoison()
+        .cursor_guard()
         .clone();
     assert_eq!(inv[&9].1, 3);
     assert_eq!(inv[&10].1, 3);
@@ -430,11 +429,10 @@ fn container_drag_paint_splits_evenly_or_places_one_each() {
         before
     );
 
-    *client.cursor.lock_unpoison() = (stone, 2, vec![]);
+    *client.cursor_guard() = (stone, 2, vec![]);
     let before_right = container_item_totals(
         client
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .values()
             .cloned()
             .chain([(stone, 2, vec![])]),
@@ -444,10 +442,9 @@ fn container_drag_paint_splits_evenly_or_places_one_each() {
         drag_paint_click(&client, slot, 5);
     }
     drag_paint_click(&client, -1, 6);
-    let inv = client.inv.lock_unpoison().clone();
+    let inv = client.inv_guard().clone();
     let cursor = client
-        .cursor
-        .lock_unpoison()
+        .cursor_guard()
         .clone();
     assert_eq!(inv[&12].1, 1);
     assert_eq!(inv[&13].1, 1);
@@ -1580,8 +1577,7 @@ mod block_entity_helpers {
     }
 
     fn put_hand(c: &Client, item: &str, count: u8) {
-        c.inv
-            .lock_unpoison()
+        c.inv_guard()
             .insert(36, (name_to_item(item).unwrap(), count, vec![]));
     }
 
@@ -1703,7 +1699,7 @@ mod block_entity_helpers {
         set_block_dim(dim, x, y, z, reg.with_prop(shelf_state, "facing", "north"));
         put_hand(&client, "book", 2);
         assert!(click_block(&client, shelf));
-        assert_eq!(client.inv.lock_unpoison()[&36].1, 1);
+        assert_eq!(client.inv_guard()[&36].1, 1);
         assert_eq!(
             reg.get_prop(block_at_dim(dim, x, y, z), "slot_1_occupied")
                 .as_deref(),
@@ -1712,7 +1708,7 @@ mod block_entity_helpers {
         let shelf_tag = reload_at(shelf);
         assert_eq!(block_entity_int(&shelf_tag, "last_interacted_slot"), 1);
         assert!(click_block(&client, shelf));
-        assert_eq!(client.inv.lock_unpoison()[&36].1, 2);
+        assert_eq!(client.inv_guard()[&36].1, 2);
 
         let pot = (dim, x + 1, y, z);
         world.place(pot, "decorated_pot");
@@ -1720,7 +1716,7 @@ mod block_entity_helpers {
         assert!(click_block(&client, pot));
         put_hand(&client, "emerald", 1);
         assert!(!click_block(&client, pot));
-        assert_eq!(client.inv.lock_unpoison()[&36].1, 1);
+        assert_eq!(client.inv_guard()[&36].1, 1);
         assert_eq!(
             reload_at(pot).get("item"),
             Some(&item_nbt("minecraft:brick", 1))
@@ -1730,7 +1726,7 @@ mod block_entity_helpers {
         world.place(lectern, "lectern");
         put_hand(&client, "writable_book", 1);
         assert!(click_block(&client, lectern));
-        assert!(!client.inv.lock_unpoison().contains_key(&36));
+        assert!(!client.inv_guard().contains_key(&36));
         let (_, inserted) = live_block_entity_snapshot(lectern).unwrap();
         assert_eq!(
             inserted.get("Book"),
@@ -1823,7 +1819,7 @@ mod block_entity_helpers {
         world.place(campfire, "campfire");
         put_hand(&client, "beef", 2);
         assert!(click_block(&client, campfire));
-        assert_eq!(client.inv.lock_unpoison()[&36].1, 1);
+        assert_eq!(client.inv_guard()[&36].1, 1);
         for now in (0..600).step_by(GAME_TICKS_PER_TICK as usize) {
             world.tick_at(now);
             if now == 200 {
@@ -1849,7 +1845,7 @@ mod block_entity_helpers {
         world.place(crafter, "crafter");
         assert!(click_block(&client, crafter));
         let window = live_menu_id(&client).unwrap();
-        *client.cursor.lock_unpoison() = (name_to_item("oak_log").unwrap(), 2, vec![]);
+        *client.cursor_guard() = (name_to_item("oak_log").unwrap(), 2, vec![]);
         with_save_guard(|| live_menu_click(&client, window, 0, 0, 0));
         assert_eq!(block_entity_entries(&reload_at(crafter), "Items").len(), 1);
         let power = (dim, x + 3, y, z);
@@ -1968,7 +1964,7 @@ mod block_entity_helpers {
             }
         }
         assert!(unlocked);
-        assert_eq!(client.inv.lock_unpoison()[&36].1, 1);
+        assert_eq!(client.inv_guard()[&36].1, 1);
         assert!(!click_block(&client, vault));
         let pending = reload_at(vault);
         assert_eq!(
@@ -2046,7 +2042,7 @@ mod block_entity_helpers {
         }
 
         // Four stone into input slot 0 -> the deterministic recipe list appears.
-        *client.cursor.lock_unpoison() = (name_to_item("stone").unwrap(), 4, vec![]);
+        *client.cursor_guard() = (name_to_item("stone").unwrap(), 4, vec![]);
         with_save_guard(|| live_menu_click(&client, window, 0, 0, 0));
         let recipes = {
             let connection = live_menu_connection(&client).unwrap();
@@ -2062,7 +2058,7 @@ mod block_entity_helpers {
         // ContainerButtonClick selects recipe index 0; the result slot fills.
         with_save_guard(|| live_enchant_button(&client, i32::from(window), 0));
         with_save_guard(|| live_menu_click(&client, window, 1, 0, 0));
-        let taken = client.cursor.lock_unpoison().clone();
+        let taken = client.cursor_guard().clone();
         assert_eq!(taken, (recipes[0].0, recipes[0].1, vec![]));
         {
             let connection = live_menu_connection(&client).unwrap();
@@ -2076,9 +2072,9 @@ mod block_entity_helpers {
         }
 
         // Emptying the input clears the selection; the menu stays live.
-        *client.cursor.lock_unpoison() = Stack::default();
+        *client.cursor_guard() = Stack::default();
         with_save_guard(|| live_menu_click(&client, window, 0, 0, 0));
-        assert_eq!(client.cursor.lock_unpoison().1, 3);
+        assert_eq!(client.cursor_guard().1, 3);
         {
             let connection = live_menu_connection(&client).unwrap();
             let active = connection.active.lock_unpoison();
@@ -2153,11 +2149,11 @@ mod block_entity_helpers {
         );
         comp_set_varint(&mut comps, COMP_MAX_DAMAGE, 1561);
         comp_set_varint(&mut comps, COMP_DAMAGE, 40);
-        *client.cursor.lock_unpoison() = (sword, 1, comps);
+        *client.cursor_guard() = (sword, 1, comps);
         with_save_guard(|| live_menu_click(&client, window, 0, 0, 0));
         let xp_before = grindstone_xp_at();
         with_save_guard(|| live_menu_click(&client, window, 2, 0, 0));
-        let taken = client.cursor.lock_unpoison().clone();
+        let taken = client.cursor_guard().clone();
         assert_eq!(taken.0, sword);
         assert_eq!(taken.1, 1);
         assert_eq!(enchantments_get(&taken.2), vec![(2, 1)]);
@@ -2185,13 +2181,13 @@ mod block_entity_helpers {
         comp_set(&mut damaged_b, COMP_ENCHANTMENTS, enchantments_data(&[(34, 3)], true));
         comp_set_varint(&mut damaged_b, COMP_MAX_DAMAGE, 1561);
         comp_set_varint(&mut damaged_b, COMP_DAMAGE, 1200);
-        *client.cursor.lock_unpoison() = (sword, 1, damaged);
+        *client.cursor_guard() = (sword, 1, damaged);
         with_save_guard(|| live_menu_click(&client, window, 0, 0, 0));
-        *client.cursor.lock_unpoison() = (sword, 1, damaged_b);
+        *client.cursor_guard() = (sword, 1, damaged_b);
         with_save_guard(|| live_menu_click(&client, window, 1, 0, 0));
         let xp_before = grindstone_xp_at();
         with_save_guard(|| live_menu_click(&client, window, 2, 0, 0));
-        let repaired = client.cursor.lock_unpoison().clone();
+        let repaired = client.cursor_guard().clone();
         assert_eq!(repaired.0, sword);
         assert_eq!(repaired.1, 1);
         assert!(enchantments_get(&repaired.2).is_empty());
@@ -2235,14 +2231,14 @@ mod block_entity_helpers {
             assert_eq!(active.as_ref().unwrap().menu.screen(), (18, "Loom"));
         }
         let banner = name_to_item("white_banner").unwrap();
-        *client.cursor.lock_unpoison() = (banner, 1, vec![]);
+        *client.cursor_guard() = (banner, 1, vec![]);
         with_save_guard(|| live_menu_click(&client, window, 0, 0, 0));
-        *client.cursor.lock_unpoison() = (name_to_item("red_dye").unwrap(), 3, vec![]);
+        *client.cursor_guard() = (name_to_item("red_dye").unwrap(), 3, vec![]);
         with_save_guard(|| live_menu_click(&client, window, 1, 0, 0));
         // Button 13 is "cross" in the no-item-required pattern list.
         with_save_guard(|| live_enchant_button(&client, i32::from(window), 13));
         with_save_guard(|| live_menu_click(&client, window, 3, 0, 0));
-        let taken = client.cursor.lock_unpoison().clone();
+        let taken = client.cursor_guard().clone();
         assert_eq!(taken.0, banner);
         assert_eq!(
             live_banner_layers(&taken),
@@ -2262,18 +2258,19 @@ mod block_entity_helpers {
         }
 
         // A banner-pattern item narrows the selectable list and survives takes.
-        client
-            .inv
-            .lock_unpoison()
-            .insert(10, std::mem::take(&mut *client.cursor.lock_unpoison()));
-        *client.cursor.lock_unpoison() = (banner, 1, vec![]);
+        {
+            let mut bag = client.inventory.lock_unpoison();
+            let cur = std::mem::take(&mut bag.cursor);
+            bag.inv.insert(10, cur);
+        }
+        *client.cursor_guard() = (banner, 1, vec![]);
         with_save_guard(|| live_menu_click(&client, window, 0, 0, 0));
-        *client.cursor.lock_unpoison() =
+        *client.cursor_guard() =
             (name_to_item("creeper_banner_pattern").unwrap(), 1, vec![]);
         with_save_guard(|| live_menu_click(&client, window, 2, 0, 0));
         with_save_guard(|| live_enchant_button(&client, i32::from(window), 0));
         with_save_guard(|| live_menu_click(&client, window, 3, 0, 0));
-        let taken = client.cursor.lock_unpoison().clone();
+        let taken = client.cursor_guard().clone();
         assert_eq!(
             live_banner_layers(&taken),
             vec![BannerLayer {
@@ -2293,7 +2290,7 @@ mod block_entity_helpers {
         // Closing returns the remaining dye and the (preserved) pattern item.
         with_save_guard(|| close_live_menu(&client, true, true));
         {
-            let inventory = client.inv.lock_unpoison();
+            let inventory = client.inv_guard();
             assert!(inventory
                 .values()
                 .any(|s| item_to_name(s.0) == Some("red_dye") && s.1 == 1));
@@ -2326,12 +2323,12 @@ mod block_entity_helpers {
         comp_set_varint(&mut map_comps, WM_COMP_MAP_ID, 7);
 
         // Zoom out: map + paper -> fresh map id at scale 1.
-        *client.cursor.lock_unpoison() = (filled, 1, map_comps.clone());
+        *client.cursor_guard() = (filled, 1, map_comps.clone());
         with_save_guard(|| live_menu_click(&client, window, 0, 0, 0));
-        *client.cursor.lock_unpoison() = (name_to_item("paper").unwrap(), 1, vec![]);
+        *client.cursor_guard() = (name_to_item("paper").unwrap(), 1, vec![]);
         with_save_guard(|| live_menu_click(&client, window, 1, 0, 0));
         with_save_guard(|| live_menu_click(&client, window, 2, 0, 0));
-        let zoomed = client.cursor.lock_unpoison().clone();
+        let zoomed = client.cursor_guard().clone();
         assert_eq!((zoomed.0, zoomed.1), (filled, 1));
         let zoomed_id = comp_varint(&zoomed.2, WM_COMP_MAP_ID).unwrap();
         assert_ne!(zoomed_id, 7);
@@ -2346,24 +2343,25 @@ mod block_entity_helpers {
         // Clone: the zoomed map (already on the cursor) + an empty map yields
         // two copies sharing the same id.
         with_save_guard(|| live_menu_click(&client, window, 0, 0, 0));
-        *client.cursor.lock_unpoison() = (name_to_item("map").unwrap(), 1, vec![]);
+        *client.cursor_guard() = (name_to_item("map").unwrap(), 1, vec![]);
         with_save_guard(|| live_menu_click(&client, window, 1, 0, 0));
         with_save_guard(|| live_menu_click(&client, window, 2, 0, 0));
-        let cloned = client.cursor.lock_unpoison().clone();
+        let cloned = client.cursor_guard().clone();
         assert_eq!((cloned.0, cloned.1), (filled, 2));
         assert_eq!(comp_varint(&cloned.2, WM_COMP_MAP_ID), Some(zoomed_id));
 
         // Lock: map + glass pane -> same id, locked flag recorded server-side.
-        client
-            .inv
-            .lock_unpoison()
-            .insert(11, std::mem::take(&mut *client.cursor.lock_unpoison()));
-        *client.cursor.lock_unpoison() = (filled, 1, map_comps);
+        {
+            let mut bag = client.inventory.lock_unpoison();
+            let cur = std::mem::take(&mut bag.cursor);
+            bag.inv.insert(11, cur);
+        }
+        *client.cursor_guard() = (filled, 1, map_comps);
         with_save_guard(|| live_menu_click(&client, window, 0, 0, 0));
-        *client.cursor.lock_unpoison() = (name_to_item("glass_pane").unwrap(), 2, vec![]);
+        *client.cursor_guard() = (name_to_item("glass_pane").unwrap(), 2, vec![]);
         with_save_guard(|| live_menu_click(&client, window, 1, 0, 0));
         with_save_guard(|| live_menu_click(&client, window, 2, 0, 0));
-        let locked = client.cursor.lock_unpoison().clone();
+        let locked = client.cursor_guard().clone();
         assert_eq!((locked.0, locked.1), (filled, 1));
         assert_eq!(comp_varint(&locked.2, WM_COMP_MAP_ID), Some(7));
         assert_eq!(
@@ -2376,7 +2374,7 @@ mod block_entity_helpers {
 
         // One glass pane remains in the addition slot; closing returns it.
         with_save_guard(|| close_live_menu(&client, true, true));
-        let inventory = client.inv.lock_unpoison();
+        let inventory = client.inv_guard();
         assert!(inventory
             .values()
             .any(|s| item_to_name(s.0) == Some("glass_pane") && s.1 == 1));

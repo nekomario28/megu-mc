@@ -568,7 +568,7 @@ fn c2s_apply_edit_book(me: &Client, book: &EditBookUpdate) {
     };
     let Some(wslot) = wslot else { return };
     let st = {
-        let mut inv = me.inv.lock_unpoison();
+        let mut inv = me.inv_guard();
         let Some((item, count, _)) = inv.get(&wslot).cloned() else {
             return;
         };

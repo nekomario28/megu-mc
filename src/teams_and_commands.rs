@@ -3325,8 +3325,8 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
     );
     match entity {
         ExecuteEntity::Player(player) => {
-            let food = player.hunger.lock_unpoison().food;
-            let sat = player.hunger.lock_unpoison().sat;
+            let food = player.hunger_guard().food;
+            let sat = player.hunger_guard().sat;
             put("foodLevel", ExecTag::Int(food));
             put("foodSaturationLevel", ExecTag::Float(sat.to_bits()));
             put(
@@ -3363,7 +3363,7 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
                     player.fall_fly.get(),
                 )),
             );
-            let inv = player.inv.lock_unpoison();
+            let inv = player.inv_guard();
             let held = player.held.get();
             put("SelectedItemSlot", ExecTag::Int(i32::from(held)));
             if let Some(selected) = data_item_nbt(inv.get(&(36 + held))) {
@@ -4564,7 +4564,7 @@ fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) 
             if let Some(hp) = data_nbt_f64(value) {
                 match entity {
                     ExecuteEntity::Player(player) => {
-                        *player.hp.lock_unpoison() = hp as f32;
+                        *player.hp_guard() = hp as f32;
                     }
                     ExecuteEntity::Mob(mob) => {
                         let hp = if etype_is(mob.etype, "magma_cube") || etype_is(mob.etype, "slime")
@@ -4636,7 +4636,7 @@ fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) 
         "Invulnerable" => {
             if let ExecuteEntity::Player(player) = entity {
                 let flag = data_nbt_f64(value).is_some_and(|n| n != 0.0);
-                player.hurt.lock_unpoison().invulnerable = if flag { i32::MAX } else { 0 };
+                player.hurt_guard().invulnerable = if flag { i32::MAX } else { 0 };
             }
             extra(entity, name, value);
         }
@@ -4670,7 +4670,7 @@ fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) 
                 match entity {
                     ExecuteEntity::Player(player) => {
                         if let Ok(slots) = items_nbt_to_stacks(value) {
-                            *player.inv.lock_unpoison() = slots;
+                            *player.inv_guard() = slots;
                         }
                     }
                     _ => extra(entity, name, value),
@@ -4682,7 +4682,7 @@ fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) 
                 match entity {
                     ExecuteEntity::Player(player) => {
                         let slot = 36 + player.held.get();
-                        let mut inv = player.inv.lock_unpoison();
+                        let mut inv = player.inv_guard();
                         match data_item_stack(value) {
                             Some(stack) => {
                                 inv.insert(slot, stack);
@@ -4700,7 +4700,7 @@ fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) 
             if let ExecTag::List(_, entries) = value {
                 match entity {
                     ExecuteEntity::Player(player) => {
-                        let mut inv = player.inv.lock_unpoison();
+                        let mut inv = player.inv_guard();
                         for (idx, slot) in [8, 7, 6, 5].into_iter().enumerate() {
                             match entries.get(idx).and_then(data_item_stack) {
                                 Some(stack) => {
@@ -4760,7 +4760,7 @@ fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) 
                 match entity {
                     ExecuteEntity::Player(player) => {
                         let held = player.held.get();
-                        let mut inv = player.inv.lock_unpoison();
+                        let mut inv = player.inv_guard();
                         for (idx, slot) in [36 + held, 45].into_iter().enumerate() {
                             match entries.get(idx).and_then(data_item_stack) {
                                 Some(stack) => {
@@ -5048,7 +5048,7 @@ fn data_remove_entity_field(entity: &ExecuteEntity, name: &str) {
     match name {
         "id" | "x" | "y" | "z" | "UUID" | "Pos" | "Rotation" | "Motion" | "Item" => {}
         "Health" => match entity {
-            ExecuteEntity::Player(player) => *player.hp.lock_unpoison() = 20.0,
+            ExecuteEntity::Player(player) => *player.hp_guard() = 20.0,
             ExecuteEntity::Mob(mob) => {
                 *mob.hp.lock_unpoison() = entity_max_health_1211(mob.etype);
             }
@@ -5065,7 +5065,7 @@ fn data_remove_entity_field(entity: &ExecuteEntity, name: &str) {
         },
         "Invulnerable" => {
             if let ExecuteEntity::Player(player) = entity {
-                player.hurt.lock_unpoison().invulnerable = 0;
+                player.hurt_guard().invulnerable = 0;
             }
             drop_extra(entity, name);
         }
@@ -5076,21 +5076,21 @@ fn data_remove_entity_field(entity: &ExecuteEntity, name: &str) {
         }
         "Inventory" => {
             if let ExecuteEntity::Player(player) = entity {
-                player.inv.lock_unpoison().clear();
+                player.inv_guard().clear();
             }
             drop_extra(entity, name);
         }
         "SelectedItem" => {
             if let ExecuteEntity::Player(player) = entity {
                 let slot = 36 + player.held.get();
-                player.inv.lock_unpoison().remove(&slot);
+                player.inv_guard().remove(&slot);
             }
             drop_extra(entity, name);
         }
         "ArmorItems" => {
             match entity {
                 ExecuteEntity::Player(player) => {
-                    let mut inv = player.inv.lock_unpoison();
+                    let mut inv = player.inv_guard();
                     for slot in [8, 7, 6, 5] {
                         inv.remove(&slot);
                     }
@@ -5125,7 +5125,7 @@ fn data_remove_entity_field(entity: &ExecuteEntity, name: &str) {
             match entity {
                 ExecuteEntity::Player(player) => {
                     let held = player.held.get();
-                    let mut inv = player.inv.lock_unpoison();
+                    let mut inv = player.inv_guard();
                     for slot in [36 + held, 45] {
                         inv.remove(&slot);
                     }
@@ -7373,10 +7373,13 @@ fn run_effect_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
                     match eid2 {
                         // instant effects apply once, not stored
                         5 => {
-                            let mut h = c.hp.lock_unpoison();
-                            *h = (*h + 4.0 * (amp + 1) as f32).min(20.0);
+                            let pkt = {
+                                let mut vitals = c.vitals.lock_unpoison();
+                                vitals.hp = (vitals.hp + 4.0 * (amp + 1) as f32).min(20.0);
+                                vitals.health_pkt()
+                            };
                             if let Ok(mut w) = c.sock.lock() {
-                                let _ = send_packet(&mut w, 0x5d, health_pkt_c(*h, c));
+                                let _ = send_packet(&mut w, 0x5d, pkt);
                             }
                         }
                         6 => {
@@ -7411,16 +7414,13 @@ fn run_effect_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
                                     hide,
                                 ),
                             ));
-                            {
-                                let mut hunger = c.hunger.lock_unpoison();
-                                hunger.food = (hunger.food + amp + 1).min(20);
-                            }
+                            let pkt = {
+                                let mut vitals = c.vitals.lock_unpoison();
+                                vitals.hunger.food = (vitals.hunger.food + amp + 1).min(20);
+                                vitals.health_pkt()
+                            };
                             if let Ok(mut w) = c.sock.lock() {
-                                let _ = send_packet(
-                                    &mut w,
-                                    0x5d,
-                                    health_pkt_c(*c.hp.lock_unpoison(), c),
-                                );
+                                let _ = send_packet(&mut w, 0x5d, pkt);
                             }
                         }
                         _ => {
@@ -7625,7 +7625,7 @@ fn run_clear_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
     for t in &targets {
         if let Some(c) = cls.iter().find(|c| c.eid.to_string() == *t) {
             matched_players.push(c.name.clone());
-            let mut inv = c.inv.lock_unpoison();
+            let mut inv = c.inv_guard();
             let keys: Vec<i16> = inv
                 .iter()
                 .filter(|(_, (it, _, _))| want.map(|w| w == *it).unwrap_or(true))
@@ -12033,7 +12033,7 @@ mod p6d_parity_tests {
             p6d_run(&ctx, "/data remove entity p6d_data Health"),
             "Unable to modify player data"
         );
-        assert_eq!(*player.hp.lock_unpoison(), 20.0);
+        assert_eq!(*player.hp_guard(), 20.0);
         // Non-player entity merge/modify/remove roundtrip reaches the live mob model.
         let zombie_etype = name_to_etype("zombie").unwrap();
         assert!(insert_live_mob(zombie_etype, DimId::Overworld, (2.5, 64.0, -2.5, 0.0, 0.0), 20.0, None));
@@ -12778,26 +12778,26 @@ mod p8c_parity_tests {
             .lock_unpoison()
             .set("p8c_dmg", 4, false);
         let ctx = p8c_ctx(Some(player.clone()));
-        let hp0 = *player.hp.lock_unpoison();
+        let hp0 = *player.hp_guard();
         // Bare and typed forms apply the same physical damage.
         assert_eq!(
             p8c_run(&ctx, "/damage @s 5"),
             "Applied 5 damage to 1 target(s)"
         );
-        let hp1 = *player.hp.lock_unpoison();
+        let hp1 = *player.hp_guard();
         assert!(hp1 < hp0, "bare damage must land: {hp0} -> {hp1}");
         assert_eq!(
             p8c_run(&ctx, "/damage @s 3 minecraft:generic"),
             "Applied 3 damage to 1 target(s)"
         );
         // Registry lookup: unknown types refuse before any damage lands.
-        let hp2 = *player.hp.lock_unpoison();
+        let hp2 = *player.hp_guard();
         assert_eq!(
             p8c_run(&ctx, "/damage @s 9 not_a_type"),
             "Invalid damage type 'not_a_type'"
         );
         assert_eq!(
-            *player.hp.lock_unpoison(),
+            *player.hp_guard(),
             hp2,
             "invalid type must not damage"
         );
@@ -12974,8 +12974,7 @@ mod p8c_parity_tests {
         let (player, _recv) = p8c_client(98_400, "p8c_tag", 0.5, 16.0, 0.5);
         let stone = name_to_item("stone").unwrap();
         player
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .insert(0, (stone, 8, Vec::new()));
         clients().lock_unpoison().push(player.clone());
         let ctx = p8c_ctx(None);
@@ -12992,13 +12991,13 @@ mod p8c_parity_tests {
         // clear maxCount=0 counts without removing; a real clear removes.
         assert_eq!(p8c_run(&ctx, "/clear p8c_tag stone 0"), "Cleared 8 item(s)");
         assert_eq!(
-            player.inv.lock_unpoison().get(&0).map(|s| s.1),
+            player.inv_guard().get(&0).map(|s| s.1),
             Some(8),
             "maxCount=0 must not remove items"
         );
         assert_eq!(p8c_run(&ctx, "/clear p8c_tag stone 3"), "Cleared 3 item(s)");
         assert_eq!(
-            player.inv.lock_unpoison().get(&0).map(|s| s.1),
+            player.inv_guard().get(&0).map(|s| s.1),
             Some(5)
         );
         clients()
@@ -13687,14 +13686,12 @@ mod policy_cmd_tests {
         let cobble = name_to_item("cobblestone").unwrap();
         let client = gap_live_client("gap_alice");
         client
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .insert(36, (cobble, 32, Vec::new()));
         gap_death_drop(sword, 1, "gap_alice", 36);
         drop_tick();
         let inv = client
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .clone();
         assert_eq!(
             inv.get(&36),
@@ -13749,8 +13746,7 @@ mod policy_cmd_tests {
         gap_death_drop(sword, 1, "gap_bob", 20);
         drop_tick();
         let inv = client
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .clone();
         assert_eq!(
             inv,
@@ -15586,12 +15582,12 @@ mod damage_type_tests {
             dt_run(&ctx, "/damage dt_creative 3 generic"),
             "Could not apply damage to target (entity is invulnerable)"
         );
-        assert_eq!(*victim.hp.lock_unpoison(), 20.0);
+        assert_eq!(*victim.hp_guard(), 20.0);
         assert_eq!(
             dt_run(&ctx, "/damage dt_creative 5 generic_kill"),
             "Applied 5 damage to 1 target(s)"
         );
-        assert_eq!(*victim.hp.lock_unpoison(), 15.0);
+        assert_eq!(*victim.hp_guard(), 15.0);
         dt_remove(99_700);
 
         // `bypasses_shield`: a raised shield negates `arrow` but not `magic`
@@ -15606,12 +15602,12 @@ mod damage_type_tests {
             dt_run(&ctx, "/damage dt_shield 5 arrow"),
             "Could not apply damage to target (entity is invulnerable)"
         );
-        assert_eq!(*shield.hp.lock_unpoison(), 20.0);
+        assert_eq!(*shield.hp_guard(), 20.0);
         assert_eq!(
             dt_run(&ctx, "/damage dt_shield 4 magic"),
             "Applied 4 damage to 1 target(s)"
         );
-        assert_eq!(*shield.hp.lock_unpoison(), 16.0);
+        assert_eq!(*shield.hp_guard(), 16.0);
         dt_remove(99_701);
 
         // `bypasses_armor`: `drown` ignores 20 armor points that cut
@@ -15625,7 +15621,7 @@ mod damage_type_tests {
             dt_run(&ctx, "/damage dt_armored 10 mob_attack"),
             "Applied 10 damage to 1 target(s)"
         );
-        let after_melee = *armored.hp.lock_unpoison();
+        let after_melee = *armored.hp_guard();
         assert!(
             after_melee > 10.0 && after_melee < 20.0,
             "armor should mitigate melee: {after_melee}"
@@ -15635,7 +15631,7 @@ mod damage_type_tests {
             "Applied 10 damage to 1 target(s)"
         );
         assert_eq!(
-            *armored.hp.lock_unpoison(),
+            *armored.hp_guard(),
             after_melee - 10.0,
             "drown must bypass the armor factor"
         );
@@ -15659,7 +15655,7 @@ mod damage_type_tests {
             "Applied 10 damage to 1 target(s)"
         );
         assert_eq!(
-            *resisted.hp.lock_unpoison(),
+            *resisted.hp_guard(),
             16.0,
             "Resistance III must leave 40% of the hit"
         );
@@ -15668,7 +15664,7 @@ mod damage_type_tests {
             "Applied 2 damage to 1 target(s)"
         );
         assert_eq!(
-            *resisted.hp.lock_unpoison(),
+            *resisted.hp_guard(),
             14.0,
             "generic_kill is in #bypasses_resistance"
         );
@@ -15678,7 +15674,7 @@ mod damage_type_tests {
         // death is broadcast as a 0x6c system chat line crediting `by`.
         let (dead, mut rdead) = dt_client(99_703, "dt_victim");
         let (killer, _rk) = dt_client(99_704, "dt_killer");
-        *dead.hp.lock_unpoison() = 5.0;
+        *dead.hp_guard() = 5.0;
         clients()
             .lock_unpoison()
             .push(dead.clone());
@@ -15689,7 +15685,7 @@ mod damage_type_tests {
             dt_run(&ctx, "/damage dt_victim 100 mob_attack by dt_killer"),
             "Applied 100 damage to 1 target(s)"
         );
-        assert_eq!(*dead.hp.lock_unpoison(), 0.0);
+        assert_eq!(*dead.hp_guard(), 0.0);
         let deadline = Instant::now() + Duration::from_millis(300);
         let mut saw = false;
         while let Some((id, payload)) = read_packet(&mut rdead, deadline) {
@@ -15800,17 +15796,17 @@ mod damage_type_tests {
         clients()
             .lock_unpoison()
             .push(victim.clone());
-        victim.hunger.lock_unpoison().walk_acc = 0.0;
-        let before = *victim.hp.lock_unpoison();
+        victim.hunger_guard().walk_acc = 0.0;
+        let before = *victim.hp_guard();
         assert_eq!(
             dt_run(&ctx, "/damage dt_exhaustion 2 in_fire"),
             "Applied 2 damage to 1 target(s)"
         );
         assert!(
-            *victim.hp.lock_unpoison() < before,
+            *victim.hp_guard() < before,
             "the hit must land"
         );
-        let exhausted = victim.hunger.lock_unpoison().walk_acc;
+        let exhausted = victim.hunger_guard().walk_acc;
         // `in_fire` declares 0.1 in its registry file; a tree without the entry
         // adds nothing rather than guessing.
         assert!(

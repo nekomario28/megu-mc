@@ -583,7 +583,7 @@ pub(crate) fn map_inventory_tick(c: &Client) {
     };
     let held = c.held.get();
     let (main, off) = {
-        let inv = c.inv.lock_unpoison();
+        let inv = c.inv_guard();
         (
             inv.get(&held_player_menu_slot(held))
                 .cloned()
@@ -683,8 +683,7 @@ fn map_scans(locked: bool, carried: bool, same_dimension: bool) -> bool {
 
 /// `player.getOffhandItem() == stack`: the offhand half of the `inventoryTick` gate.
 fn offhand_holds(c: &Client, stack: &Stack) -> bool {
-    c.inv
-        .lock_unpoison()
+    c.inv_guard()
         .get(&OFFHAND_MENU_SLOT)
         .is_some_and(|off| off == stack)
 }

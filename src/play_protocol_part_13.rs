@@ -414,7 +414,7 @@ type WaterTouchState = (bool, f64, f64, f64);
 
 
 fn drop_player_items_on_death(player: &Client) {
-    if *player.hp.lock_unpoison() > 0.0 {
+    if *player.hp_guard() > 0.0 {
         return;
     }
     if !death_drop_marks().insert(player.eid) {
@@ -482,13 +482,13 @@ fn drop_player_items_on_death(player: &Client) {
     // leave its gear standing at the same coordinates in the Overworld.
     let death_dim = *player.dim_guard();
     let mut spill: Vec<Stack> = {
-        let mut inventory = player.inv.lock_unpoison();
+        let mut inventory = player.inv_guard();
         let items = inventory.values().cloned().collect();
         inventory.clear();
         items
     };
     player.armor_pts.set(0);
-    let cursor = std::mem::take(&mut *player.cursor.lock_unpoison());
+    let cursor = std::mem::take(&mut *player.cursor_guard());
     if cursor.1 > 0 {
         spill.push(cursor);
     }
@@ -948,7 +948,7 @@ fn mob_equipment_packet(mob: &Mob) -> Option<Vec<u8>> {
 /// hand is the selected hotbar slot (36..=44), the off hand is menu slot 45,
 /// and armor is menu slots 5..=8 in vanilla order head→feet.
 fn player_equipment(me: &Client) -> EntityEquipment {
-    let inv = me.inv.lock_unpoison();
+    let inv = me.inv_guard();
     let held = me.held.get();
     let stack = |slot: i16| inv.get(&slot).cloned().unwrap_or((0, 0, Vec::new()));
     let mut eq = EntityEquipment::default();
@@ -1059,7 +1059,7 @@ fn try_mount_vehicle(me: &Arc<Client>, target: i32, hand_slot: i16) -> bool {
             return false;
         }
         let held = {
-            let inv = me.inv.lock_unpoison();
+            let inv = me.inv_guard();
             inv.get(&hand_slot).map(|st| st.0).unwrap_or(0)
         };
         if animal_food_tag(mob.etype).is_some_and(|tag| item_in_tag(held, &tag)) {

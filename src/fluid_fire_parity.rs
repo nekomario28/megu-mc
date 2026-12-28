@@ -938,7 +938,7 @@ pub(crate) fn bubble_column_player_tick(c: &Client, reg: &BReg) {
             .remove(&eid);
         return;
     }
-    if *c.hp.lock_unpoison() <= 0.0 {
+    if *c.hp_guard() <= 0.0 {
         return;
     }
     let dim = *c.dim_guard();
@@ -1572,7 +1572,7 @@ mod fluid_fire_parity_world_tests {
         *client.dim_guard() = dim;
         *client.pos_guard() =
             (f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5, 0.0, 0.0, false);
-        *client.hp.lock_unpoison() = 20.0;
+        *client.hp_guard() = 20.0;
         client.air.set(100);
         bubble_column_player_tick(&client, reg);
         assert_eq!(client.air.get(), 104);

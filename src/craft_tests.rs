@@ -333,17 +333,17 @@ fn furnace_output_number_key_preserves_occupied_hotbar() {
     me.menus.lock_unpoison().open_furnace = Some(pos);
     let held = (name_to_item("stone").unwrap(), 4, Vec::new());
     let ingot = (name_to_item("iron_ingot").unwrap(), 1, Vec::new());
-    me.inv.lock_unpoison().insert(36, held.clone());
+    me.inv_guard().insert(36, held.clone());
 
     play_c2s_window_click_mode2(&me, 2, 0);
-    assert_eq!(me.inv.lock_unpoison().get(&36), Some(&held));
+    assert_eq!(me.inv_guard().get(&36), Some(&held));
     unified_block_entities().lock_unpoison().furnace_mut(pos).unwrap().output = ingot.clone();
     play_c2s_window_click_mode2(&me, 2, 0);
-    assert_eq!(me.inv.lock_unpoison().get(&36), Some(&held));
+    assert_eq!(me.inv_guard().get(&36), Some(&held));
     assert_eq!(furnace_slot_snapshot_dim(pos.0, (pos.1, pos.2, pos.3))[2], ingot);
 
     play_c2s_window_click_mode2(&me, 2, 1);
-    assert_eq!(me.inv.lock_unpoison().get(&37), Some(&ingot));
+    assert_eq!(me.inv_guard().get(&37), Some(&ingot));
     assert_eq!(furnace_slot_snapshot_dim(pos.0, (pos.1, pos.2, pos.3))[2], Stack::default());
     unified_block_entities().lock_unpoison().remove_furnace(pos);
     remove_furnace_at(pos.0, pos.1, pos.2, pos.3);
@@ -357,12 +357,12 @@ fn crafting_table_clicks_address_table_grid_and_player_slots() {
     me.open_table.set(true);
     let stone = (name_to_item("stone").unwrap(), 2, Vec::new());
     let dirt = (name_to_item("dirt").unwrap(), 3, Vec::new());
-    me.inv.lock_unpoison().insert(44, stone.clone());
-    me.inv.lock_unpoison().insert(45, dirt.clone());
+    me.inv_guard().insert(44, stone.clone());
+    me.inv_guard().insert(45, dirt.clone());
 
     play_c2s_crafting_table_click(&me, 45, 40, 2);
-    assert_eq!(me.inv.lock_unpoison().get(&44), Some(&dirt));
-    assert_eq!(me.inv.lock_unpoison().get(&45), Some(&stone));
+    assert_eq!(me.inv_guard().get(&44), Some(&dirt));
+    assert_eq!(me.inv_guard().get(&45), Some(&stone));
     play_c2s_crafting_table_click(&me, 8, 40, 2);
     assert_eq!(me.menus.lock_unpoison().craft9.get(&8), Some(&stone));
     assert!(me.menus.lock_unpoison().craft.is_empty());
@@ -371,7 +371,7 @@ fn crafting_table_clicks_address_table_grid_and_player_slots() {
     assert!(me.menus.lock_unpoison().craft9.is_empty());
     let before = drops().lock_unpoison().len();
     play_c2s_crafting_table_click(&me, 10, 0, 4);
-    assert_eq!(me.inv.lock_unpoison().get(&9).map(|s| s.1), Some(1));
+    assert_eq!(me.inv_guard().get(&9).map(|s| s.1), Some(1));
     let mut drops = drops().lock_unpoison();
     assert_eq!(drops.len(), before + 1);
     assert_eq!(drops.pop().unwrap().item, stone.0);
@@ -380,7 +380,7 @@ fn crafting_table_clicks_address_table_grid_and_player_slots() {
     let mut carried = stone.clone();
     paint_slot(&me, 9, 1, &mut carried);
     assert_eq!(me.menus.lock_unpoison().craft9.get(&9).map(|s| s.1), Some(1));
-    assert_eq!(me.inv.lock_unpoison().get(&9).map(|s| s.1), Some(1));
+    assert_eq!(me.inv_guard().get(&9).map(|s| s.1), Some(1));
 }
 
 #[test]
@@ -558,12 +558,11 @@ mod container_click_wire_tests {
     }
 
     fn cursor(me: &Client) -> Stack {
-        me.cursor.lock_unpoison().clone()
+        me.cursor_guard().clone()
     }
 
     fn inv_stack(me: &Client, key: i16) -> Option<Stack> {
-        me.inv
-            .lock_unpoison()
+        me.inv_guard()
             .get(&key)
             .cloned()
     }
@@ -621,7 +620,7 @@ mod container_click_wire_tests {
 
         // `FurnaceFuelSlot.mayPlace` = isFuel || Items.BUCKET: dirt is refused
         // outright — slot and cursor both stay put.
-        *me.cursor.lock_unpoison() = (dirt, 5, Vec::new());
+        *me.cursor_guard() = (dirt, 5, Vec::new());
         window_click(&me, 2, 1, 0, 0);
         assert_eq!(cursor(&me), (dirt, 5, Vec::new()));
         {
@@ -630,7 +629,7 @@ mod container_click_wire_tests {
         }
 
         // The empty bucket is placeable but `getMaxStackSize` caps it at one.
-        *me.cursor.lock_unpoison() = (bucket, 2, Vec::new());
+        *me.cursor_guard() = (bucket, 2, Vec::new());
         window_click(&me, 2, 1, 0, 0);
         {
             let fs = unified_block_entities().lock_unpoison();
@@ -639,7 +638,7 @@ mod container_click_wire_tests {
         assert_eq!(cursor(&me), (bucket, 1, Vec::new()));
 
         // A real fuel stack merges up to the slot/item max.
-        *me.cursor.lock_unpoison() = (lava_bucket, 1, Vec::new());
+        *me.cursor_guard() = (lava_bucket, 1, Vec::new());
         window_click(&me, 2, 1, 0, 0);
         {
             let fs = unified_block_entities().lock_unpoison();
@@ -658,10 +657,9 @@ mod container_click_wire_tests {
         let me = Arc::new(me);
         let stone = name_to_item("stone").unwrap();
         let coal = name_to_item("coal").unwrap();
-        me.inv
-            .lock_unpoison()
+        me.inv_guard()
             .insert(9, (stone, 3, Vec::new()));
-        *me.cursor.lock_unpoison() = (coal, 1, Vec::new());
+        *me.cursor_guard() = (coal, 1, Vec::new());
         let drops_before = drops().lock_unpoison().len();
 
         // `doClick`'s THROW arm starts with `carried.isEmpty()`: a cursor-held
@@ -676,7 +674,7 @@ mod container_click_wire_tests {
 
         // With an empty cursor, button 0 throws one and any other button the
         // whole stack.
-        *me.cursor.lock_unpoison() = (0, 0, Vec::new());
+        *me.cursor_guard() = (0, 0, Vec::new());
         window_click(&me, 0, 9, 0, 4);
         assert_eq!(inv_stack(&me, 9), Some((stone, 2, Vec::new())));
         window_click(&me, 0, 9, 2, 4);
@@ -749,8 +747,7 @@ mod container_click_wire_tests {
         let me = Arc::new(me);
         me.open_table.set(true);
         let stone = name_to_item("stone").unwrap();
-        me.inv
-            .lock_unpoison()
+        me.inv_guard()
             .insert(9, (stone, 5, Vec::new()));
 
         // Window slot 10 is inventory key 9. `CraftingMenu.quickMoveStack`
@@ -770,13 +767,11 @@ mod container_click_wire_tests {
         let (me, _peer) = crate::effect_tests::client_pair();
         let me = Arc::new(me);
         let stone = name_to_item("stone").unwrap();
-        me.inv
-            .lock_unpoison()
+        me.inv_guard()
             .insert(9, (stone, 64, Vec::new()));
-        me.inv
-            .lock_unpoison()
+        me.inv_guard()
             .insert(10, (stone, 3, Vec::new()));
-        *me.cursor.lock_unpoison() = (stone, 1, Vec::new());
+        *me.cursor_guard() = (stone, 1, Vec::new());
 
         // Double-click on an occupied pickable slot is a vanilla no-op.
         window_click(&me, 0, 9, 0, 6);

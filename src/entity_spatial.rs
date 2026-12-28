@@ -336,7 +336,7 @@ impl EntitySpatialGrid {
         }
         for (idx, c) in cls_snap.iter().enumerate() {
             let (x, y, z, _, _, _) = *c.pos_guard();
-            let alive = *c.hp.lock_unpoison() > 0.0;
+            let alive = *c.hp_guard() > 0.0;
             let no_physics = c.is_spectator();
             let sneaking = c.sneaking.get();
             let fall_fly = c.fall_fly.get();

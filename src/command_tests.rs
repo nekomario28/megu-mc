@@ -855,16 +855,16 @@ fn clear_max_count_applies_per_player_and_zero_only_counts() {
     first.eid = 76301;
     second.eid = 76302;
     let stone = name_to_item("stone").unwrap();
-    first.inv.lock_unpoison().insert(0, (stone, 10, Vec::new()));
-    second.inv.lock_unpoison().insert(0, (stone, 10, Vec::new()));
+    first.inv_guard().insert(0, (stone, 10, Vec::new()));
+    second.inv_guard().insert(0, (stone, 10, Vec::new()));
     let first = Arc::new(first);
     let second = Arc::new(second);
     clients().lock_unpoison().extend([first.clone(), second.clone()]);
     let ctx = command_context(None);
     let counted = run_command_ctx(&ctx, "/clear @a stone 0", &mut None);
-    let unchanged = (first.inv.lock_unpoison()[&0].1, second.inv.lock_unpoison()[&0].1);
+    let unchanged = (first.inv_guard()[&0].1, second.inv_guard()[&0].1);
     let cleared = run_command_ctx(&ctx, "/clear @a stone 3", &mut None);
-    let remaining = (first.inv.lock_unpoison()[&0].1, second.inv.lock_unpoison()[&0].1);
+    let remaining = (first.inv_guard()[&0].1, second.inv_guard()[&0].1);
     clients().lock_unpoison().retain(|c| c.eid != first.eid && c.eid != second.eid);
     assert_eq!(counted, "Cleared 20 item(s)");
     assert_eq!(unchanged, (10, 10));
@@ -1857,7 +1857,7 @@ fn multidim_destroy_and_container_drops_preserve_dimension_identity() {
     spawn_frame_drop(DimId::End, [315.5, 70.5, 310.5], &(diamond, 1u8, Vec::new()));
 
     // 4. Closing a container with a carried cursor stack in the Nether drops in `DimId::Nether`.
-    *me.cursor.lock_unpoison() = (diamond, 2u8, Vec::new());
+    *me.cursor_guard() = (diamond, 2u8, Vec::new());
     let mut keepalive = connection_limits::KeepaliveState::new(Instant::now());
     let mut keepalive_sent_at = None;
     let mut retry_chunks = false;

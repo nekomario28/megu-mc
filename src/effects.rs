@@ -1088,9 +1088,9 @@ fn spawn_infested_silverfish(c: &Client, count: u8) {
 /// Chambers carriers.
 fn apply_effect_runtime(c: &Client, summary: &EffectRuntimeSummary) {
     let flags = effect_shared_flags(c, summary);
-    let last_hurt = c.hurt.lock_unpoison().last_hurt;
-    let invulnerable = c.hurt.lock_unpoison().invulnerable;
-    let dead = *c.hp.lock_unpoison() <= 0.0;
+    let last_hurt = c.hurt_guard().last_hurt;
+    let invulnerable = c.hurt_guard().invulnerable;
+    let dead = *c.hp_guard() <= 0.0;
     let (flag_change, hurt_edge, death_edge) = {
         let mut states = effect_runtime_states()
             .lock_unpoison();
@@ -1227,7 +1227,7 @@ fn sync_effect_attribute_bonuses(c: &Client, ef: &[Eff], started_absorption: f32
     // Only a shrinking bonus can push current health over the new maximum.
     if health < previous {
         let mh = max_hp_of(&c.name);
-        let mut h = c.hp.lock_unpoison();
+        let mut h = c.hp_guard();
         if *h > mh {
             *h = mh;
             changed = true;
@@ -1235,7 +1235,7 @@ fn sync_effect_attribute_bonuses(c: &Client, ef: &[Eff], started_absorption: f32
     }
     let absorption = effect_attribute_bonus(&pairs, "absorption");
     {
-        let mut a = c.absorb.lock_unpoison();
+        let mut a = c.absorb_guard();
         let next = if absorption <= 0.0 {
             0.0
         } else {
@@ -1247,9 +1247,9 @@ fn sync_effect_attribute_bonuses(c: &Client, ef: &[Eff], started_absorption: f32
         }
     }
     if changed {
-        let hp = *c.hp.lock_unpoison();
+        let pkt = c.health_pkt();
         if let Ok(mut w) = c.sock.lock() {
-            let _ = send_packet(&mut w, 0x5d, health_pkt_c(hp, c));
+            let _ = send_packet(&mut w, 0x5d, pkt);
         }
     }
 }
@@ -1377,7 +1377,7 @@ pub(super) fn tick_effects(c: &Client) {
         ef.iter().find(|e| e.id == 21).map(|e| e.amp),
     );
     if started_absorption > 0.0 {
-        let mut a = c.absorb.lock_unpoison();
+        let mut a = c.absorb_guard();
         *a = (*a).max(started_absorption);
     }
     let mut dirty2 = false;
@@ -1406,27 +1406,17 @@ pub(super) fn tick_effects(c: &Client) {
         if e.left != i32::MAX {
             e.left -= 1;
         }
-        let mut h = c.hp.lock_unpoison();
+        let mut vitals = c.vitals.lock_unpoison();
         match e.id {
-            // Instant Health (5) and Instant Damage (6). Vanilla
-            // `InstantenousMobEffect` applies on grant and stores no instance,
-            // so a stored one (mod- or save-supplied) acts exactly once on
-            // its first tick: `HealOrHarmMobEffect#applyEffectTick` heals
-            // `4 << amplifier` or hurts `6 << amplifier`, and an undead
-            // target swaps the pair. Players are never undead, so the local
-            // view is the non-inverted half; the mob grant paths own theirs.
-            // Death protection stays with `totem_check` (the effect guard is
-            // held here), which is where the instant grant paths already call
-            // it.
             5 | 6 => {
                 let delta = instant_effect_health_delta(e.id == 6, e.amp, false, 1.0);
                 // A creative player's instant damage lands on the invulnerability
                 // wall, so only the healing half can move health.
                 if delta > 0.0 {
                     let mh = max_hp_of(&c.name);
-                    let next = (*h + delta).clamp(0.0, mh);
-                    dirty2 |= next != *h;
-                    *h = next;
+                    let next = (vitals.hp + delta).clamp(0.0, mh);
+                    dirty2 |= next != vitals.hp;
+                    vitals.hp = next;
                 } else if delta < 0.0 && !damage_blocked {
                     pending_damage.push((-delta, "magic"));
                 }
@@ -1436,14 +1426,14 @@ pub(super) fn tick_effects(c: &Client) {
                 let iv = server_ticks(periodic_effect_interval(50, e.amp) as u64) as i32;
                 if duration % iv == 0 {
                     let mh = max_hp_of(&c.name);
-                    let healed = (*h + regeneration_heal(e.amp)).min(mh);
-                    dirty2 |= healed != *h;
-                    *h = healed;
+                    let healed = (vitals.hp + regeneration_heal(e.amp)).min(mh);
+                    dirty2 |= healed != vitals.hp;
+                    vitals.hp = healed;
                 }
             }
             18 => {
                 let iv = server_ticks(periodic_effect_interval(25, e.amp) as u64) as i32;
-                if duration % iv == 0 && *h > 1.0 && !damage_blocked {
+                if duration % iv == 0 && vitals.hp > 1.0 && !damage_blocked {
                     pending_damage.push((poison_damage(e.amp), "magic"));
                 }
             }
@@ -1455,8 +1445,9 @@ pub(super) fn tick_effects(c: &Client) {
                 // A creative player is not knocked down by wither damage, so the
                 // death-protection arm below cannot fire for one either. The
                 // effect guard is held here; do not re-lock it through totem_check.
-                if !damage_blocked && *h <= 0.0 {
-                    let mut inv2 = c.inv.lock_unpoison();
+                if !damage_blocked && vitals.hp <= 0.0 {
+                    drop(vitals);
+                    let mut inv2 = c.inv_guard();
                     let hk = 36i16 + (c.held.get());
                     let mut saved = false;
                     let mut saved_k = -1i16;
@@ -1477,7 +1468,7 @@ pub(super) fn tick_effects(c: &Client) {
                     }
                     drop(inv2);
                     if saved {
-                        *h = 1.0;
+                        *c.hp_guard() = 1.0;
                         grant_totem = true;
                         resync_slot(c, 0, saved_k, &saved_now);
                         let mut st_pkt = Vec::new();
@@ -1493,6 +1484,7 @@ pub(super) fn tick_effects(c: &Client) {
                             sound_pkt_named_src("item.totem.use", SOUND_SOURCE_PLAYERS, px, py, pz);
                         broadcast_seen(c.eid, |_c| (0x68, snd.clone()));
                     }
+                    vitals = c.vitals.lock_unpoison();
                 }
             }
             // Absorption (21). `AbsorptionMobEffect#applyEffectTick` answers
@@ -1501,7 +1493,7 @@ pub(super) fn tick_effects(c: &Client) {
             // spent pool ends the effect on the server instead of refilling
             // it. The grant itself already happened in `onEffectStarted`.
             21 => {
-                if *c.absorb.lock_unpoison() <= 0.0 {
+                if vitals.absorb <= 0.0 {
                     e.left = 0;
                 }
             }
@@ -1509,23 +1501,16 @@ pub(super) fn tick_effects(c: &Client) {
             // Saturation is a per-tick effect and restores food before adding
             // two saturation points, capped at the resulting food level.
             22 => {
-                drop(h);
-                {
-                    let mut hunger = c.hunger.lock_unpoison();
-                    let (next_food, next_sat) =
-                        saturation_tick_for(hunger.food, hunger.sat, e.amp);
-                    dirty2 |= next_food != hunger.food || next_sat != hunger.sat;
-                    hunger.food = next_food;
-                    hunger.sat = next_sat;
-                }
-                h = c.hp.lock_unpoison();
+                let (next_food, next_sat) =
+                    saturation_tick_for(vitals.hunger.food, vitals.hunger.sat, e.amp);
+                dirty2 |= next_food != vitals.hunger.food || next_sat != vitals.hunger.sat;
+                vitals.hunger.food = next_food;
+                vitals.hunger.sat = next_sat;
             }
             12 | 28 => {
                 // Water Breathing and Conduit Power prevent the ordinary air
                 // supply from reaching the drowning threshold.
-                drop(h);
                 c.air.set(server_ticks(AIR_SUPPLY_GT) as i32);
-                h = c.hp.lock_unpoison();
             }
             // `BadOmenMobEffect.isDurationEffectTick` answers true, so the
             // village-entry check runs on every tick the instance lives; a
@@ -1545,7 +1530,7 @@ pub(super) fn tick_effects(c: &Client) {
             }
             _ => {}
         }
-        drop(h);
+        drop(vitals);
         if e.left <= 0 {
             expired.push(e.id);
         }
@@ -1555,8 +1540,9 @@ pub(super) fn tick_effects(c: &Client) {
         }
     }
     if dirty2 {
+        let pkt = c.health_pkt();
         if let Ok(mut w) = c.sock.lock() {
-            let _ = send_packet(&mut w, 0x5d, health_pkt_c(*c.hp.lock_unpoison(), c));
+            let _ = send_packet(&mut w, 0x5d, pkt);
         }
     }
     for id in &expired {
@@ -1689,17 +1675,17 @@ mod tests {
     #[test]
     fn p5b_parity_poison_stops_at_one_hp_and_wither_is_lethal_live() {
         let (client, _receiver) = crate::effect_tests::client_pair();
-        *client.hp.lock_unpoison() = 1.0;
+        *client.hp_guard() = 1.0;
         client.effs.lock_unpoison().push(Eff {
             id: 18,
             amp: 0,
             left: 26,
         });
         tick_effects(&client);
-        assert_eq!(*client.hp.lock_unpoison(), 1.0);
+        assert_eq!(*client.hp_guard(), 1.0);
 
         client.effs.lock_unpoison().clear();
-        *client.hp.lock_unpoison() = 1.0;
+        *client.hp_guard() = 1.0;
         // `MobEffectInstance#tick` samples the wither's 40-tick period with the
         // remaining duration *before* the decrement, so the damage tick is the
         // one that starts at 40.
@@ -1709,7 +1695,7 @@ mod tests {
             left: 40,
         });
         tick_effects(&client);
-        assert_eq!(*client.hp.lock_unpoison(), 0.0);
+        assert_eq!(*client.hp_guard(), 0.0);
     }
 
     #[test]
@@ -1725,11 +1711,11 @@ mod tests {
         let _diff_guard = DiffRestore(prev_diff);
         let (client, _receiver) = crate::effect_tests::client_pair();
         // Poison drains Absorption before real health.
-        *client.hp.lock_unpoison() = 20.0;
+        *client.hp_guard() = 20.0;
         live_grant_effect(&client, 21, 0, 100);
         tick_effects(&client);
         assert_eq!(
-            *client.absorb.lock_unpoison(),
+            *client.absorb_guard(),
             4.0
         );
         client
@@ -1741,15 +1727,15 @@ mod tests {
                 left: 25,
             });
         tick_effects(&client);
-        assert_eq!(*client.hp.lock_unpoison(), 20.0);
+        assert_eq!(*client.hp_guard(), 20.0);
         assert_eq!(
-            *client.absorb.lock_unpoison(),
+            *client.absorb_guard(),
             3.0
         );
 
         // Wither is reduced 20% by Resistance I (id 10, amp 0).
-        *client.hp.lock_unpoison() = 20.0;
-        *client.absorb.lock_unpoison() = 0.0;
+        *client.hp_guard() = 20.0;
+        *client.absorb_guard() = 0.0;
         *client.effs.lock_unpoison() = vec![
             Eff {
                 id: 19,
@@ -1763,7 +1749,7 @@ mod tests {
             },
         ];
         tick_effects(&client);
-        let hp_after = *client.hp.lock_unpoison();
+        let hp_after = *client.hp_guard();
         assert!(
             (hp_after - 19.2).abs() < 1e-5,
             "Resistance I must reduce 1.0 Wither damage to 0.8 (got hp={hp_after})"
@@ -1773,8 +1759,8 @@ mod tests {
     #[test]
     fn v1211_stored_instant_damage_respects_resistance_epf_and_absorption() {
         let (client, _receiver) = crate::effect_tests::client_pair();
-        *client.hp.lock_unpoison() = 20.0;
-        *client.absorb.lock_unpoison() = 2.0;
+        *client.hp_guard() = 20.0;
+        *client.absorb_guard() = 2.0;
         // Protection IV on chestplate (slot 6, enchant id 27 -> EPF 4 -> 16% off).
         let mut chest_comps = Vec::new();
         comp_set(
@@ -1783,8 +1769,7 @@ mod tests {
             enchantments_data(&[(27, 4)], true),
         );
         client
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .insert(6, (1, 1, chest_comps));
         // Stored Instant Damage I (id 6, amp 0 -> raw 6.0) + Resistance I (id 10, amp 0 -> 20% off).
         *client.effs.lock_unpoison() = vec![
@@ -1802,8 +1787,8 @@ mod tests {
         tick_effects(&client);
         // 6.0 * 0.8 (Resistance I) * 0.84 (Protection IV) = 4.032; Absorption absorbs 2.0 -> 2.032 HP loss.
         let want_hp = 20.0 - (6.0 * 0.8 * 0.84 - 2.0) as f32;
-        let hp_after = *client.hp.lock_unpoison();
-        let absorb_after = *client.absorb.lock_unpoison();
+        let hp_after = *client.hp_guard();
+        let absorb_after = *client.absorb_guard();
         assert_eq!(absorb_after, 0.0, "Absorption pool must drain before HP");
         assert!(
             (hp_after - want_hp).abs() < 1e-4,
@@ -1822,14 +1807,14 @@ mod tests {
     #[test]
     fn v1211_poison_drops_fractional_health_below_one_non_lethally() {
         let (client, _receiver) = crate::effect_tests::client_pair();
-        *client.hp.lock_unpoison() = 1.5;
+        *client.hp_guard() = 1.5;
         *client.effs.lock_unpoison() = vec![Eff {
             id: 18,
             amp: 0,
             left: 25,
         }];
         tick_effects(&client);
-        let hp_after = *client.hp.lock_unpoison();
+        let hp_after = *client.hp_guard();
         assert!(
             (hp_after - 0.5).abs() < 1e-5,
             "Vanilla PoisonMobEffect drops 1.5 HP to 0.5 HP (got {hp_after})"
@@ -1843,7 +1828,7 @@ mod tests {
         }];
         tick_effects(&client);
         assert!(
-            (*client.hp.lock_unpoison() - 0.5).abs() < 1e-5,
+            (*client.hp_guard() - 0.5).abs() < 1e-5,
             "Poison must not damage once HP is <= 1.0"
         );
     }
@@ -1855,22 +1840,22 @@ mod tests {
         // a 25-tick poison first bites on the tick that starts at 25 and a
         // 1-tick wither never bites at all.
         let (client, _receiver) = crate::effect_tests::client_pair();
-        *client.hp.lock_unpoison() = 10.0;
+        *client.hp_guard() = 10.0;
         *client.effs.lock_unpoison() =
             vec![Eff { id: 18, amp: 0, left: 25 }];
         tick_effects(&client);
         assert_eq!(
-            *client.hp.lock_unpoison(),
+            *client.hp_guard(),
             9.0,
             "the 25th remaining tick is the first poison tick"
         );
 
-        *client.hp.lock_unpoison() = 10.0;
+        *client.hp_guard() = 10.0;
         *client.effs.lock_unpoison() =
             vec![Eff { id: 18, amp: 0, left: 26 }];
         tick_effects(&client);
         assert_eq!(
-            *client.hp.lock_unpoison(),
+            *client.hp_guard(),
             10.0,
             "one tick early is not a poison tick"
         );
@@ -1880,12 +1865,12 @@ mod tests {
             "the instance only counts down"
         );
 
-        *client.hp.lock_unpoison() = 10.0;
+        *client.hp_guard() = 10.0;
         *client.effs.lock_unpoison() =
             vec![Eff { id: 19, amp: 0, left: 1 }];
         tick_effects(&client);
         assert_eq!(
-            *client.hp.lock_unpoison(),
+            *client.hp_guard(),
             10.0,
             "a one-tick wither expires without dealing damage"
         );
@@ -1914,23 +1899,23 @@ mod tests {
         // A stored instant instance acts once on its first tick and is dropped:
         // vanilla never keeps one, so this is the only observable path here.
         let (client, _receiver) = crate::effect_tests::client_pair();
-        *client.hp.lock_unpoison() = 10.0;
+        *client.hp_guard() = 10.0;
         *client.effs.lock_unpoison() =
             vec![Eff { id: 5, amp: 1, left: 600 }];
         tick_effects(&client);
         assert_eq!(
-            *client.hp.lock_unpoison(),
+            *client.hp_guard(),
             18.0,
             "instant health II heals 8 and expires"
         );
         assert!(client.effs.lock_unpoison().is_empty());
 
-        *client.hp.lock_unpoison() = 20.0;
+        *client.hp_guard() = 20.0;
         *client.effs.lock_unpoison() =
             vec![Eff { id: 5, amp: 3, left: 600 }];
         tick_effects(&client);
         assert_eq!(
-            *client.hp.lock_unpoison(),
+            *client.hp_guard(),
             20.0,
             "instant health never heals past the max health"
         );
@@ -1939,7 +1924,7 @@ mod tests {
             vec![Eff { id: 6, amp: 0, left: 600 }];
         tick_effects(&client);
         assert_eq!(
-            *client.hp.lock_unpoison(),
+            *client.hp_guard(),
             14.0,
             "instant damage deals 6 and expires"
         );
@@ -1972,16 +1957,16 @@ mod tests {
     #[test]
     fn p5b_parity_tick_effects_apply_amplified_saturation_live() {
         let (client, _receiver) = crate::effect_tests::client_pair();
-        client.hunger.lock_unpoison().food = 10;
-        client.hunger.lock_unpoison().sat = 0.0;
+        client.hunger_guard().food = 10;
+        client.hunger_guard().sat = 0.0;
         client.effs.lock_unpoison().push(Eff {
             id: 22,
             amp: 1,
             left: 20,
         });
         tick_effects(&client);
-        assert_eq!(client.hunger.lock_unpoison().food, 12);
-        assert_eq!(client.hunger.lock_unpoison().sat, 4.0);
+        assert_eq!(client.hunger_guard().food, 12);
+        assert_eq!(client.hunger_guard().sat, 4.0);
     }
 
     #[test]
@@ -2136,7 +2121,7 @@ let (client, _receiver) = crate::effect_tests::client_pair();
             .lock_unpoison()
             .push(Eff { id: 36, amp: 0, left: 600 });
         tick_effects(&client);
-        *client.hp.lock_unpoison() = 0.0;
+        *client.hp_guard() = 0.0;
         tick_effects(&client);
 
         let spawned: Vec<i32> = mobs()
@@ -2327,7 +2312,7 @@ let mob = new_live_mob(
         let (client, _receiver) = crate::effect_tests::client_pair_with_eid(5105);
         equip_attrs().remove(&client.name);
         set_effect_max_health_bonus(&client.name, 0.0);
-        *client.absorb.lock_unpoison() = 0.0;
+        *client.absorb_guard() = 0.0;
         let base = max_hp_of(&client.name);
 
         // Health Boost II is +8.0 max health (4.0 per level).
@@ -2339,13 +2324,13 @@ let mob = new_live_mob(
         assert_eq!(max_hp_of(&client.name), base + 8.0);
 
         // Health above the new maximum clamps when the bonus shrinks.
-        *client.hp.lock_unpoison() = base + 10.0;
+        *client.hp_guard() = base + 10.0;
         *client.effs.lock_unpoison() =
             vec![Eff { id: 20, amp: 0, left: 600 }];
         tick_effects(&client);
         assert_eq!(max_hp_of(&client.name), base + 4.0);
         assert_eq!(
-            *client.hp.lock_unpoison(),
+            *client.hp_guard(),
             base + 4.0
         );
 
@@ -2353,7 +2338,7 @@ let mob = new_live_mob(
         *client.effs.lock_unpoison() = vec![];
         tick_effects(&client);
         assert_eq!(max_hp_of(&client.name), base);
-        assert_eq!(*client.hp.lock_unpoison(), base);
+        assert_eq!(*client.hp_guard(), base);
 
         // Absorption I hands out 4.0 once, when the instance starts. A tick
         // never refills the pool: a partial pool keeps its value and a fully
@@ -2361,13 +2346,13 @@ let mob = new_live_mob(
         *client.effs.lock_unpoison() =
             vec![Eff { id: 21, amp: 0, left: 600 }];
         tick_effects(&client);
-        assert_eq!(*client.absorb.lock_unpoison(), 4.0);
-        *client.absorb.lock_unpoison() = 2.0;
+        assert_eq!(*client.absorb_guard(), 4.0);
+        *client.absorb_guard() = 2.0;
         tick_effects(&client);
-        assert_eq!(*client.absorb.lock_unpoison(), 2.0);
-        *client.absorb.lock_unpoison() = 0.0;
+        assert_eq!(*client.absorb_guard(), 2.0);
+        *client.absorb_guard() = 0.0;
         tick_effects(&client);
-        assert_eq!(*client.absorb.lock_unpoison(), 0.0);
+        assert_eq!(*client.absorb_guard(), 0.0);
         assert!(
             client
                 .effs
@@ -2379,12 +2364,12 @@ let mob = new_live_mob(
         // Amplifier I doubles the pool, and natural expiry clears it.
         *client.effs.lock_unpoison() =
             vec![Eff { id: 21, amp: 1, left: 2 }];
-        *client.absorb.lock_unpoison() = 0.0;
+        *client.absorb_guard() = 0.0;
         tick_effects(&client);
-        assert_eq!(*client.absorb.lock_unpoison(), 8.0);
+        assert_eq!(*client.absorb_guard(), 8.0);
         tick_effects(&client);
         assert!(client.effs.lock_unpoison().is_empty());
-        assert_eq!(*client.absorb.lock_unpoison(), 0.0);
+        assert_eq!(*client.absorb_guard(), 0.0);
         set_effect_max_health_bonus(&client.name, 0.0);
     }
 

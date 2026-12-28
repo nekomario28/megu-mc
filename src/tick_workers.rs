@@ -442,7 +442,7 @@ pub(crate) struct MobTargeting {
 /// tag (falling back to `PiglinBehavior::hostile_to` when datapack tags are
 /// not mounted).
 fn player_wearing_gold_armor(client: &Client) -> bool {
-    let inv = client.inv.lock_unpoison();
+    let inv = client.inv_guard();
     let mut names: Vec<&str> = Vec::with_capacity(4);
     for slot in 5i16..=8 {
         let Some(stack) = inv.get(&slot) else {
@@ -485,8 +485,7 @@ impl MobTargeting {
             }
             if let Some(recorded_head) = &r.helmet {
                 let live_head = client
-                    .inv
-                    .lock_unpoison()
+                    .inv_guard()
                     .get(&5)
                     .and_then(|stack| item_to_name(stack.0).map(str::to_owned))
                     .unwrap_or_default();
@@ -696,8 +695,7 @@ fn compute_targeting(
                     ];
                     let head = p
                         .client
-                        .inv
-                        .lock_unpoison()
+                        .inv_guard()
                         .get(&5)
                         .and_then(|stack| item_to_name(stack.0).map(str::to_owned))
                         .unwrap_or_default();
@@ -2080,8 +2078,7 @@ mod tests {
         t.stare[0].helmet = Some(String::new());
         assert!(t.inputs_live(&players));
         client
-            .inv
-            .lock_unpoison()
+            .inv_guard()
             .insert(5, (crate::name_to_item("minecraft:carved_pumpkin").unwrap(), 1, Vec::new()));
         assert!(!t.inputs_live(&players));
     }

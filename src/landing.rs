@@ -793,7 +793,7 @@ pub(crate) fn send_player_velocity(me: &Client, vx: f64, vy: f64, vz: f64) {
 }
 
 fn apply_hook_damage(me: &Client, amount: f32, damage_type: &str) {
-    let was_alive = *me.hp.lock_unpoison() > 0.0;
+    let was_alive = *me.hp_guard() > 0.0;
     if let Some(current) = live_env_damage(me, amount, damage_type) {
         if was_alive && current <= 0.0 {
             drop_player_items_on_death(me);
@@ -1266,7 +1266,7 @@ fn dispatch_step_on(me: &Client, step: &MoveStep, pos: (i32, i32, i32), state: u
             if !invulnerable && GR_FIRE_DAMAGE.load(Ordering::Relaxed) != 0 {
                 let (fire_immune, _) = player_effect_flags(me);
                 let has_frost_walker = {
-                    let iv = me.inv.lock_unpoison();
+                    let iv = me.inv_guard();
                     iv.get(&8i16)
                         .is_some_and(|v| enchant_level(&v.2, 14) > 0)
                 };
@@ -1444,7 +1444,7 @@ pub fn player_move(me: &Arc<Client>, previous_y: f64, previous_ground: bool) {
     } else {
         1.8
     };
-    if (4286..=4293).contains(&state) && !wet && *me.hp.lock_unpoison() > 0.0 {
+    if (4286..=4293).contains(&state) && !wet && *me.hp_guard() > 0.0 {
         let random = (crate::world_rng::next_u64() >> 40) as f32 / 16777216.0;
         if eligible(distance as f32, random, true, true, true, 0.6, height) {
             match commit(Trample {
@@ -1536,13 +1536,13 @@ pub fn player_move(me: &Arc<Client>, previous_y: f64, previous_ground: bool) {
                 );
             }
         }
-        let was_alive = *me.hp.lock_unpoison() > 0.0;
+        let was_alive = *me.hp_guard() > 0.0;
         // Typed source: `stalagmite` for an upward dripstone tip and `fall` for
         // every other landing, so armor is bypassed, the source's own tag set
         // drives EPF, and the hurt/health packets plus Damage Event go out
         // through the shared pipeline.
         let current = live_env_damage(me, impact.damage, impact.source.damage_type())
-            .unwrap_or_else(|| *me.hp.lock_unpoison());
+            .unwrap_or_else(|| *me.hp_guard());
         // Vanilla `die` on a lethal landing: the death sweep's
         // `lethal_damage_type` never sees this hit (it lands between ticks),
         // so the landing path broadcasts the vanilla message itself — once,
@@ -1631,8 +1631,8 @@ mod tests {
         place_block_dim(dim, 0, 69, 0, stone);
 
         client.gm.set(0);
-        *client.hp.lock_unpoison() = 20.0;
-        client.hurt.lock_unpoison().invulnerable = 0;
+        *client.hp_guard() = 20.0;
+        client.hurt_guard().invulnerable = 0;
         *client.fall_from_guard() = 80.0;
         *client.pos_guard() = (0.5, 80.0, 0.5, 0.0, 0.0, false);
 
@@ -1646,7 +1646,7 @@ mod tests {
         *client.pos_guard() = (0.5, 70.0, 0.5, 0.0, 0.0, true);
         player_move(&client, prev_y, false);
 
-        let hp = *client.hp.lock_unpoison();
+        let hp = *client.hp_guard();
         let peak = *client.fall_from_guard();
         place_block_dim(dim, 0, 69, 0, saved_floor);
         GR_FALL_DAMAGE.store(saved_gr, Ordering::Relaxed);

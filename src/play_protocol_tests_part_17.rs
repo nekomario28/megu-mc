@@ -1151,7 +1151,7 @@ mod entity_metadata_parity_tests {
             pos.2 = z;
             pos.5 = false;
         }
-        client.inv.lock_unpoison().insert(
+        client.inv_guard().insert(
             6,
             (name_to_item("elytra").expect("elytra item"), 1, Vec::new()),
         );
@@ -1159,7 +1159,7 @@ mod entity_metadata_parity_tests {
     }
 
     fn set_elytra_damage(client: &Client, damage: i64) {
-        let mut inv = client.inv.lock_unpoison();
+        let mut inv = client.inv_guard();
         let chest = inv.get_mut(&6).expect("the fixture wears an Elytra");
         comp_set_varint(&mut chest.2, COMP_DAMAGE, damage);
     }
@@ -1539,11 +1539,11 @@ mod block_use_parity_tests {
         for bites in 0..CAKE_MAX_BITES {
             let state = cake_state_with_bites(reg, bites);
             set_block_dim(dim, pos.0, pos.1, pos.2, state);
-            me.hunger.lock_unpoison().food = 19;
-            me.hunger.lock_unpoison().sat = 0.0;
+            me.hunger_guard().food = 19;
+            me.hunger_guard().sat = 0.0;
             assert!(try_eat_cake(&me, dim, pos, state), "slice {bites} must be eaten");
-            assert_eq!(me.hunger.lock_unpoison().food, 20);
-            let sat = me.hunger.lock_unpoison().sat;
+            assert_eq!(me.hunger_guard().food, 20);
+            let sat = me.hunger_guard().sat;
             assert!((sat - CAKE_SLICE_SATURATION).abs() < 1e-6, "saturation {sat}");
             let advanced = (bites + 1).to_string();
             assert_eq!(
@@ -1555,14 +1555,14 @@ mod block_use_parity_tests {
         }
         let last = cake_state_with_bites(reg, CAKE_MAX_BITES);
         set_block_dim(dim, pos.0, pos.1, pos.2, last);
-        me.hunger.lock_unpoison().food = 19;
+        me.hunger_guard().food = 19;
         assert!(try_eat_cake(&me, dim, pos, last), "the last slice is eaten");
         assert_eq!(block_at_dim(dim, pos.0, pos.1, pos.2), 0, "cake leaves air");
         // A full hunger bar refuses the slice and reports the click as unhandled
         // so the caller can fall through, exactly like `InteractionResult.PASS`.
         let again = cake_state_with_bites(reg, 0);
         set_block_dim(dim, pos.0, pos.1, pos.2, again);
-        me.hunger.lock_unpoison().food = 20;
+        me.hunger_guard().food = 20;
         assert!(!try_eat_cake(&me, dim, pos, again), "full hunger cannot eat");
         assert_eq!(block_at_dim(dim, pos.0, pos.1, pos.2), again);
         set_block_dim(dim, pos.0, pos.1, pos.2, 0);
@@ -1582,10 +1582,10 @@ mod block_use_parity_tests {
         let state = reg.state_of("minecraft:red_candle_cake", None);
         assert_ne!(state, 0);
         set_block_dim(dim, pos.0, pos.1, pos.2, state);
-        me.hunger.lock_unpoison().food = 18;
-        me.hunger.lock_unpoison().sat = 0.0;
+        me.hunger_guard().food = 18;
+        me.hunger_guard().sat = 0.0;
         assert!(try_eat_cake(&me, dim, pos, state));
-        assert_eq!(me.hunger.lock_unpoison().food, 20);
+        assert_eq!(me.hunger_guard().food, 20);
         let after = block_at_dim(dim, pos.0, pos.1, pos.2);
         assert_eq!(reg.name_of(after), "minecraft:cake");
         assert_eq!(reg.get_prop(after, "bites").as_deref(), Some("1"));
@@ -1716,16 +1716,14 @@ mod block_use_parity_tests {
             let me = Arc::new(client);
             me.gm.set(gm);
             let dandelion = name_to_item("dandelion").unwrap();
-            me.inv
-                .lock_unpoison()
+            me.inv_guard()
                 .insert(held_player_menu_slot(0), (dandelion, 2, Vec::new()));
             let empty = reg.state_of("minecraft:flower_pot", None);
             set_block_dim(dim, x, 250, 32_300, empty);
             assert!(try_use_flower_pot(&me, dim, (x, 250, 32_300), empty, 0, dandelion));
             assert_eq!(reg.name_of(block_at_dim(dim, x, 250, 32_300)), "minecraft:potted_dandelion");
             let left = me
-                .inv
-                .lock_unpoison()
+                .inv_guard()
                 .get(&held_player_menu_slot(0))
                 .map_or(0, |stack| stack.1);
             assert_eq!(left, want_count, "gm {gm} keeps {want_count} dandelions");
@@ -1797,8 +1795,7 @@ let reg = breg().unwrap();
         assert!(is_sign_block_state(sign));
         set_block_dim(dim, pos.0, pos.1, pos.2, sign);
         let honeycomb = name_to_item("honeycomb").expect("honeycomb item");
-        me.inv
-            .lock_unpoison()
+        me.inv_guard()
             .insert(held_player_menu_slot(0), (honeycomb, 1, Vec::new()));
         assert!(
             use_sign_item(&me, dim, pos.0, pos.1, pos.2, 0, 1),
@@ -1806,8 +1803,7 @@ let reg = breg().unwrap();
         );
         assert!(sign_meta_at(dim, pos.0, pos.1, pos.2).is_waxed);
         assert!(
-            !me.inv
-                .lock_unpoison()
+            !me.inv_guard()
                 .contains_key(&held_player_menu_slot(0)),
             "the only honeycomb is consumed"
         );

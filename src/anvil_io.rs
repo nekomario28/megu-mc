@@ -4583,7 +4583,7 @@ fn anvil_playerdata_records() -> Vec<([u8; 16], PlayerSave)> {
     // Snapshot the client list before touching any per-client lock, so no
     // other holder of `clients()` waits on `saved_players` behind us.
     for client in client_snapshot() {
-        let inventory = client.inv.lock_unpoison().clone();
+        let inventory = client.inv_guard().clone();
         let mut live = PlayerSave::capture(&client, client_dim_pos(&client), &inventory);
         // A typed bed/anchor record only exists in the persisted snapshot: the
         // live client tracks the stand point alone, so an equal point keeps the

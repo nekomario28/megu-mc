@@ -1223,20 +1223,22 @@ fn open_horse_screen_for_entity(me: &Client, vehicle: i32) {
         });
     }
     let (_, payload) = encode_play_horse_screen_open(window_id, slots, vehicle);
-    let mut w = me.sock.lock_unpoison();
-    if send_packet(&mut w, 0x23, payload).is_err() {
-        return;
-    }
-    let inv = me.inv.lock_unpoison();
     let mut content = vec![window_id];
     write_varint(&mut content, 0);
     write_varint(&mut content, i64::from(slots) + 36);
     content.extend_from_slice(&slot_wire(&saddle));
     content.extend_from_slice(&slot_wire(&armor));
-    for islot in 9..=44i16 {
-        content.extend_from_slice(&slot_wire(inv.get(&islot).unwrap_or(&empty)));
+    {
+        let inv = me.inv_guard();
+        for islot in 9..=44i16 {
+            content.extend_from_slice(&slot_wire(inv.get(&islot).unwrap_or(&empty)));
+        }
     }
     content.extend_from_slice(&slot_wire(&empty));
+    let mut w = me.sock.lock_unpoison();
+    if send_packet(&mut w, 0x23, payload).is_err() {
+        return;
+    }
     let _ = send_packet(&mut w, 0x13, content);
 }
 

@@ -3976,7 +3976,7 @@ fn live_parrot_utility_step(mob: &Arc<Mob>, at: [f64; 3], tick: u64) {
             player_sleeping: client
                 .actions.lock_unpoison().sleeping.is_some(),
             in_powder_snow,
-            player_damaged: client.hurt.lock_unpoison().invulnerable > 0,
+            player_damaged: client.hurt_guard().invulnerable > 0,
             // Riptide launches are not modeled in this build.
             spin_attack: false,
         };

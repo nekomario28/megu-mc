@@ -222,10 +222,6 @@ fn saved_players() -> &'static LockedMap<[u8; 16], PlayerSave> {
     PLAYERS.get_or_init(Mutex::default)
 }
 
-fn saved_value<T: Copy>(value: &Mutex<T>) -> T {
-    *value.lock_unpoison()
-}
-
 fn saved_slots(slots: &SlotMap, range: std::ops::Range<i16>) -> SlotMap {
     range
         .filter_map(|slot| {
@@ -240,7 +236,7 @@ fn saved_slots(slots: &SlotMap, range: std::ops::Range<i16>) -> SlotMap {
 impl PlayerSave {
     fn capture(client: &Client, position: DimPosRot, inventory: &SlotMap) -> Self {
         let (xp_total, (xp_level, xp_progress)) = {
-            let total = client.xp.lock_unpoison();
+            let total = client.xp_guard();
             let sessions = player_mechanism_sessions();
             (
                 *total,
@@ -290,18 +286,18 @@ impl PlayerSave {
             .iter()
             .map(|effect| (effect.id, effect.amp, effect.left))
             .collect();
-        let hunger = *client.hunger.lock_unpoison();
+        let vitals = *client.vitals.lock_unpoison();
         Self {
             position,
             // Window 0 slots 5–8 are armor, 9–44 inventory, and 45 offhand.
             inventory: saved_slots(inventory, 5..46),
             ender_chest,
             held: client.held.get(),
-            health: saved_value(&client.hp),
-            absorption: saved_value(&client.absorb),
-            food: hunger.food,
-            saturation: hunger.sat,
-            exhaustion: hunger.walk_acc,
+            health: vitals.hp,
+            absorption: vitals.absorb,
+            food: vitals.hunger.food,
+            saturation: vitals.hunger.sat,
+            exhaustion: vitals.hunger.walk_acc,
             xp_level,
             xp_progress,
             xp_total,
