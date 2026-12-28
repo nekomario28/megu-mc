@@ -144,55 +144,6 @@ impl Error for JsonError {}
 // Clean-room JSON value + parser
 // ---------------------------------------------------------------------------
 
-/// Parsed JSON value. Numbers keep `f64`: model files only need finite
-/// doubles, and integer fields validate their range when they are read.
-#[derive(Clone, Debug, PartialEq)]
-enum Json {
-    Null,
-    Bool(bool),
-    Num(f64),
-    Str(String),
-    Arr(Vec<Json>),
-    Obj(BTreeMap<String, Json>),
-}
-
-impl Json {
-    fn as_object(&self) -> Option<&BTreeMap<String, Json>> {
-        match self {
-            Self::Obj(m) => Some(m),
-            _ => None,
-        }
-    }
-
-    fn as_array(&self) -> Option<&[Json]> {
-        match self {
-            Self::Arr(v) => Some(v),
-            _ => None,
-        }
-    }
-
-    fn as_str(&self) -> Option<&str> {
-        match self {
-            Self::Str(s) => Some(s),
-            _ => None,
-        }
-    }
-
-    fn as_f64(&self) -> Option<f64> {
-        match self {
-            Self::Num(n) => Some(*n),
-            _ => None,
-        }
-    }
-
-    fn as_bool(&self) -> Option<bool> {
-        match self {
-            Self::Bool(b) => Some(*b),
-            _ => None,
-        }
-    }
-}
-
 /// Bounds for [`decode_model_json`]. `max_depth` is one past [`MAX_JSON_DEPTH`]:
 /// the canonical reader counts the root value at depth 0 and rejects any
 /// value *at* `max_depth`, matching the retired parser's "64 containers,
@@ -204,48 +155,20 @@ const JSON_LIMITS: JsonLimits = JsonLimits {
     max_bytes: usize::MAX,
 };
 
-fn decode_model_json(text: &str) -> Result<Json, JsonError> {
+fn decode_model_json(text: &str) -> Result<JsonValue, JsonError> {
     let value = megu_core::json::parse_json_with_limits(text, JSON_LIMITS, false).map_err(|e| {
         JsonError {
             offset: e.offset,
             message: e.message,
         }
     })?;
-    json_value_to_json(&value)
-}
-
-/// Adapt the canonical [`JsonValue`] tree into this module's [`Json`]:
-/// objects fold document-ordered members into a `BTreeMap` (last duplicate
-/// key wins, as before), and non-finite numbers fail closed — the retired
-/// parser rejected `1e999` at parse time and the baker relies on that.
-fn json_value_to_json(value: &JsonValue) -> Result<Json, JsonError> {
-    Ok(match value {
-        JsonValue::Null => Json::Null,
-        JsonValue::Bool(b) => Json::Bool(*b),
-        JsonValue::Number(n) => {
-            if !n.is_finite() {
-                return Err(JsonError {
-                    offset: 0,
-                    message: "number is out of range".to_string(),
-                });
-            }
-            Json::Num(*n)
-        }
-        JsonValue::String(s) => Json::Str(s.clone()),
-        JsonValue::Array(items) => Json::Arr(
-            items
-                .iter()
-                .map(json_value_to_json)
-                .collect::<Result<_, JsonError>>()?,
-        ),
-        JsonValue::Object(members) => {
-            let mut map = BTreeMap::new();
-            for (key, member) in members {
-                map.insert(key.clone(), json_value_to_json(member)?);
-            }
-            Json::Obj(map)
-        }
-    })
+    if !value.all_numbers_finite() {
+        return Err(JsonError {
+            offset: 0,
+            message: "number is out of range".to_string(),
+        });
+    }
+    Ok(value)
 }
 
 // ---------------------------------------------------------------------------
@@ -351,7 +274,7 @@ fn schema_err(message: impl Into<String>) -> ModelError {
 /// Reads `value` as `f32`, requiring the result to stay finite. An `f64`
 /// literal such as `1e40` parses fine but overflows `f32` to infinity —
 /// caught here instead of baking an infinite vertex.
-fn finite_f32(value: &Json, field: &str) -> Result<f32, ModelError> {
+fn finite_f32(value: &JsonValue, field: &str) -> Result<f32, ModelError> {
     let n = value
         .as_f64()
         .ok_or_else(|| schema_err(format!("{field} must be a number")))?;
@@ -362,7 +285,7 @@ fn finite_f32(value: &Json, field: &str) -> Result<f32, ModelError> {
     Ok(f)
 }
 
-fn bounded_f32(value: &Json, field: &str) -> Result<f32, ModelError> {
+fn bounded_f32(value: &JsonValue, field: &str) -> Result<f32, ModelError> {
     let f = finite_f32(value, field)?;
     if !(MIN_MODEL_COORD..=MAX_MODEL_COORD).contains(&f) {
         return Err(ModelError::OutOfRangeCoordinate(format!(
@@ -374,9 +297,9 @@ fn bounded_f32(value: &Json, field: &str) -> Result<f32, ModelError> {
 
 /// Reads a JSON array of `N` numbers as `[f32; N]` via `read`.
 fn f32_array<const N: usize>(
-    value: &Json,
+    value: &JsonValue,
     field: &str,
-    read: fn(&Json, &str) -> Result<f32, ModelError>,
+    read: fn(&JsonValue, &str) -> Result<f32, ModelError>,
 ) -> Result<[f32; N], ModelError> {
     let items = value
         .as_array()
@@ -401,35 +324,35 @@ fn face_index(name: &str) -> Option<usize> {
     FACE_NAMES.iter().position(|n| *n == name)
 }
 
-fn parse_element_face(value: &Json, field: &str) -> Result<ElementFace, ModelError> {
-    let obj = value
-        .as_object()
-        .ok_or_else(|| schema_err(format!("{field} must be an object")))?;
-    let texture = obj
-        .get("texture")
-        .and_then(Json::as_str)
+fn parse_element_face(value: &JsonValue, field: &str) -> Result<ElementFace, ModelError> {
+    if value.as_object().is_none() {
+        return Err(schema_err(format!("{field} must be an object")));
+    }
+    let texture = value
+        .get_last("texture")
+        .and_then(JsonValue::as_str)
         .ok_or_else(|| schema_err(format!("{field}.texture must be a string")))?
         .to_owned();
     if texture.is_empty() {
         return Err(schema_err(format!("{field}.texture is empty")));
     }
-    let uv = match obj.get("uv") {
-        None | Some(Json::Null) => None,
+    let uv = match value.get_last("uv") {
+        None | Some(JsonValue::Null) => None,
         Some(v) => Some(f32_array(v, &format!("{field}.uv"), finite_f32)?),
     };
-    let cullface = match obj.get("cullface") {
-        None | Some(Json::Null) => None,
+    let cullface = match value.get_last("cullface") {
+        None | Some(JsonValue::Null) => None,
         // Vanilla `BlockElementFace.Deserializer` reads the name and resolves
         // it through `Direction`'s `EnumLookup`, whose `Function` returns
         // `null` for an unknown value instead of throwing. The face then
         // simply never culls — `models/block/scaffolding_unstable.json` ships
         // `"cullface": "bottom"` on its four bottom-slab faces. A non-string
         // stays a schema error.
-        Some(Json::Str(name)) => face_index(name).map(|index| index as u8),
+        Some(JsonValue::String(name)) => face_index(name).map(|index| index as u8),
         Some(_) => return Err(schema_err(format!("{field}.cullface must be a string"))),
     };
-    let rotation_deg = match obj.get("rotation") {
-        None | Some(Json::Null) => 0,
+    let rotation_deg = match value.get_last("rotation") {
+        None | Some(JsonValue::Null) => 0,
         Some(v) => {
             let n = v
                 .as_f64()
@@ -442,8 +365,8 @@ fn parse_element_face(value: &Json, field: &str) -> Result<ElementFace, ModelErr
             n as u16
         }
     };
-    let tintindex = match obj.get("tintindex") {
-        None | Some(Json::Null) => -1,
+    let tintindex = match value.get_last("tintindex") {
+        None | Some(JsonValue::Null) => -1,
         Some(v) => {
             let n = v
                 .as_f64()
@@ -463,48 +386,50 @@ fn parse_element_face(value: &Json, field: &str) -> Result<ElementFace, ModelErr
     })
 }
 
-fn parse_element(value: &Json, index: usize) -> Result<ModelElement, ModelError> {
+fn parse_element(value: &JsonValue, index: usize) -> Result<ModelElement, ModelError> {
     let field = format!("elements[{index}]");
-    let obj = value
-        .as_object()
-        .ok_or_else(|| schema_err(format!("{field} must be an object")))?;
+    if value.as_object().is_none() {
+        return Err(schema_err(format!("{field} must be an object")));
+    }
     let from = f32_array(
-        obj.get("from")
+        value
+            .get_last("from")
             .ok_or_else(|| schema_err(format!("{field}.from is required")))?,
         &format!("{field}.from"),
         bounded_f32,
     )?;
     let to = f32_array(
-        obj.get("to")
+        value
+            .get_last("to")
             .ok_or_else(|| schema_err(format!("{field}.to is required")))?,
         &format!("{field}.to"),
         bounded_f32,
     )?;
-    let rotation = match obj.get("rotation") {
-        None | Some(Json::Null) => None,
+    let rotation = match value.get_last("rotation") {
+        None | Some(JsonValue::Null) => None,
         Some(v) => {
-            let robj = v
-                .as_object()
-                .ok_or_else(|| schema_err(format!("{field}.rotation must be an object")))?;
+            if v.as_object().is_none() {
+                return Err(schema_err(format!("{field}.rotation must be an object")));
+            }
             let rfield = format!("{field}.rotation");
             let origin = f32_array(
-                robj.get("origin")
+                v.get_last("origin")
                     .ok_or_else(|| schema_err(format!("{rfield}.origin is required")))?,
                 &format!("{rfield}.origin"),
                 bounded_f32,
             )?;
-            let axis = match robj.get("axis").and_then(Json::as_str) {
+            let axis = match v.get_last("axis").and_then(JsonValue::as_str) {
                 Some("x") => Axis::X,
                 Some("y") => Axis::Y,
                 Some("z") => Axis::Z,
                 _ => return Err(schema_err(format!("{rfield}.axis must be x, y or z"))),
             };
             let angle_deg = finite_f32(
-                robj.get("angle")
+                v.get_last("angle")
                     .ok_or_else(|| schema_err(format!("{rfield}.angle is required")))?,
                 &format!("{rfield}.angle"),
             )?;
-            let rescale = robj.get("rescale").and_then(Json::as_bool).unwrap_or(false);
+            let rescale = v.get_last("rescale").and_then(JsonValue::as_bool).unwrap_or(false);
             Some(ElementRotation {
                 origin,
                 axis,
@@ -513,10 +438,10 @@ fn parse_element(value: &Json, index: usize) -> Result<ModelElement, ModelError>
             })
         }
     };
-    let shade = obj.get("shade").and_then(Json::as_bool).unwrap_or(true);
-    let faces_obj = obj
-        .get("faces")
-        .and_then(Json::as_object)
+    let shade = value.get_last("shade").and_then(JsonValue::as_bool).unwrap_or(true);
+    let faces_obj = value
+        .get_last("faces")
+        .and_then(JsonValue::as_object)
         .ok_or_else(|| schema_err(format!("{field}.faces must be an object")))?;
     let mut faces: [Option<ElementFace>; 6] = Default::default();
     for (name, face_value) in faces_obj {
@@ -537,21 +462,20 @@ fn parse_element(value: &Json, index: usize) -> Result<ModelElement, ModelError>
     })
 }
 
-fn parse_override(value: &Json, index: usize) -> Result<ItemModelOverride, ModelError> {
+fn parse_override(value: &JsonValue, index: usize) -> Result<ItemModelOverride, ModelError> {
     let field = format!("overrides[{index}]");
-    let obj = value
-        .as_object()
-        .ok_or_else(|| schema_err(format!("{field} must be an object")))?;
-    let model = obj
-        .get("model")
-        .and_then(Json::as_str)
+    if value.as_object().is_none() {
+        return Err(schema_err(format!("{field} must be an object")));
+    }
+    let model = value
+        .get_last("model")
+        .and_then(JsonValue::as_str)
         .ok_or_else(|| schema_err(format!("{field}.model must be a string")))?
         .to_owned();
-    let custom_model_data = obj
-        .get("predicate")
-        .and_then(Json::as_object)
-        .and_then(|p| p.get("custom_model_data"))
-        .and_then(Json::as_f64);
+    let custom_model_data = value
+        .get_last("predicate")
+        .and_then(|p| p.get_last("custom_model_data"))
+        .and_then(JsonValue::as_f64);
     Ok(ItemModelOverride {
         custom_model_data,
         model,
@@ -564,26 +488,26 @@ impl RawModelJson {
     /// [`ResourcePackModelStack`].
     pub fn parse(text: &str) -> Result<Self, ModelError> {
         let root = decode_model_json(text).map_err(ModelError::Json)?;
-        let obj = root
-            .as_object()
-            .ok_or_else(|| schema_err("model root must be a JSON object"))?;
-        let parent = match obj.get("parent") {
-            None | Some(Json::Null) => None,
+        if root.as_object().is_none() {
+            return Err(schema_err("model root must be a JSON object"));
+        }
+        let parent = match root.get_last("parent") {
+            None | Some(JsonValue::Null) => None,
             Some(v) => Some(
                 v.as_str()
                     .ok_or_else(|| schema_err("parent must be a string"))?
                     .to_owned(),
             ),
         };
-        let ambientocclusion = match obj.get("ambientocclusion") {
-            None | Some(Json::Null) => None,
+        let ambientocclusion = match root.get_last("ambientocclusion") {
+            None | Some(JsonValue::Null) => None,
             Some(v) => Some(
                 v.as_bool()
                     .ok_or_else(|| schema_err("ambientocclusion must be a boolean"))?,
             ),
         };
         let mut textures = BTreeMap::new();
-        if let Some(value) = obj.get("textures") {
+        if let Some(value) = root.get_last("textures") {
             let map = value
                 .as_object()
                 .ok_or_else(|| schema_err("textures must be an object"))?;
@@ -597,8 +521,8 @@ impl RawModelJson {
                 );
             }
         }
-        let elements = match obj.get("elements") {
-            None | Some(Json::Null) => None,
+        let elements = match root.get_last("elements") {
+            None | Some(JsonValue::Null) => None,
             Some(v) => {
                 let items = v
                     .as_array()
@@ -614,7 +538,7 @@ impl RawModelJson {
             }
         };
         let mut overrides = Vec::new();
-        if let Some(value) = obj.get("overrides") {
+        if let Some(value) = root.get_last("overrides") {
             let items = value
                 .as_array()
                 .ok_or_else(|| schema_err("overrides must be an array"))?;
@@ -1549,11 +1473,11 @@ pub mod blockstate {
         /// parser (`MAX_JSON_DEPTH`, finite numbers, no trailing bytes).
         pub fn parse(text: &str) -> Result<Self, ModelError> {
             let root = decode_model_json(text).map_err(ModelError::Json)?;
-            let obj = root
-                .as_object()
-                .ok_or_else(|| schema_err("blockstate root must be a JSON object"))?;
+            if root.as_object().is_none() {
+                return Err(schema_err("blockstate root must be a JSON object"));
+            }
             let mut variants = Vec::new();
-            if let Some(value) = obj.get("variants") {
+            if let Some(value) = root.get_last("variants") {
                 let map = value
                     .as_object()
                     .ok_or_else(|| schema_err("blockstates.variants must be an object"))?;
@@ -1565,7 +1489,7 @@ pub mod blockstate {
                 }
             }
             let mut multipart = Vec::new();
-            if let Some(value) = obj.get("multipart") {
+            if let Some(value) = root.get_last("multipart") {
                 let items = value
                     .as_array()
                     .ok_or_else(|| schema_err("blockstates.multipart must be an array"))?;
@@ -1809,10 +1733,10 @@ pub mod blockstate {
 
     /// A `"variants"`/`"apply"` value: a single variant object, or a
     /// non-empty array of them (Vanilla rejects empty arrays).
-    fn parse_multivariant(value: &Json, field: &str) -> Result<Vec<VariantSpec>, ModelError> {
+    fn parse_multivariant(value: &JsonValue, field: &str) -> Result<Vec<VariantSpec>, ModelError> {
         match value {
-            Json::Obj(_) => Ok(vec![parse_variant(value, field)?]),
-            Json::Arr(items) => {
+            JsonValue::Object(_) => Ok(vec![parse_variant(value, field)?]),
+            JsonValue::Array(items) => {
                 if items.is_empty() {
                     return Err(schema_err(format!("{field}: empty variant array")));
                 }
@@ -1828,26 +1752,26 @@ pub mod blockstate {
         }
     }
 
-    fn parse_variant(value: &Json, field: &str) -> Result<VariantSpec, ModelError> {
-        let obj = value
-            .as_object()
-            .ok_or_else(|| schema_err(format!("{field} must be an object")))?;
-        let model = obj
-            .get("model")
-            .and_then(Json::as_str)
+    fn parse_variant(value: &JsonValue, field: &str) -> Result<VariantSpec, ModelError> {
+        if value.as_object().is_none() {
+            return Err(schema_err(format!("{field} must be an object")));
+        }
+        let model = value
+            .get_last("model")
+            .and_then(JsonValue::as_str)
             .ok_or_else(|| schema_err(format!("{field}.model must be a string")))?
             .to_owned();
-        let x_deg = parse_rotation(obj.get("x"), field, "x")?;
-        let y_deg = parse_rotation(obj.get("y"), field, "y")?;
-        let uvlock = match obj.get("uvlock") {
-            None | Some(Json::Null) => false,
-            Some(Json::Bool(b)) => *b,
+        let x_deg = parse_rotation(value.get_last("x"), field, "x")?;
+        let y_deg = parse_rotation(value.get_last("y"), field, "y")?;
+        let uvlock = match value.get_last("uvlock") {
+            None | Some(JsonValue::Null) => false,
+            Some(JsonValue::Bool(b)) => *b,
             Some(_) => {
                 return Err(schema_err(format!("{field}.uvlock must be a boolean")));
             }
         };
-        let weight = match obj.get("weight") {
-            None | Some(Json::Null) => 1,
+        let weight = match value.get_last("weight") {
+            None | Some(JsonValue::Null) => 1,
             Some(value) => {
                 let weight = parse_int(value, &format!("{field}.weight"))?;
                 if weight < 1 {
@@ -1867,11 +1791,15 @@ pub mod blockstate {
 
     /// Variant `"x"`/`"y"`: an integer that, after `rem_euclid(360)`, is a
     /// multiple of 90 — the sixteen `BlockModelRotation` combos of Vanilla.
-    fn parse_rotation(value: Option<&Json>, field: &str, axis: &str) -> Result<i32, ModelError> {
+    fn parse_rotation(
+        value: Option<&JsonValue>,
+        field: &str,
+        axis: &str,
+    ) -> Result<i32, ModelError> {
         let Some(value) = value else {
             return Ok(0);
         };
-        if matches!(value, Json::Null) {
+        if matches!(value, JsonValue::Null) {
             return Ok(0);
         }
         let raw = parse_int(value, &format!("{field}.{axis}"))?;
@@ -1886,7 +1814,7 @@ pub mod blockstate {
 
     /// Strict integer read for blockstate fields (Vanilla reads them via
     /// Gson `getAsInt`): integral `f64` inside `i32` range.
-    fn parse_int(value: &Json, field: &str) -> Result<i32, ModelError> {
+    fn parse_int(value: &JsonValue, field: &str) -> Result<i32, ModelError> {
         let number = value
             .as_f64()
             .ok_or_else(|| schema_err(format!("{field} must be an integer")))?;
@@ -1898,17 +1826,17 @@ pub mod blockstate {
 
     /// One `"multipart"` selector: optional `"when"` condition plus required
     /// `"apply"` variant(s).
-    fn parse_selector(value: &Json, index: usize) -> Result<Selector, ModelError> {
+    fn parse_selector(value: &JsonValue, index: usize) -> Result<Selector, ModelError> {
         let field = format!("multipart[{index}]");
-        let obj = value
-            .as_object()
-            .ok_or_else(|| schema_err(format!("{field} must be an object")))?;
-        let condition = match obj.get("when") {
-            None | Some(Json::Null) => Condition::Any,
+        if value.as_object().is_none() {
+            return Err(schema_err(format!("{field} must be an object")));
+        }
+        let condition = match value.get_last("when") {
+            None | Some(JsonValue::Null) => Condition::Any,
             Some(value) => parse_condition(value, &format!("{field}.when"))?,
         };
-        let apply = obj
-            .get("apply")
+        let apply = value
+            .get_last("apply")
             .ok_or_else(|| schema_err(format!("{field}.apply is required")))?;
         Ok(Selector {
             condition,
@@ -1919,7 +1847,7 @@ pub mod blockstate {
     /// `Selector.Deserializer.getCondition`: `{"OR": [...]}` /
     /// `{"AND": [...]}` combinators, a single `prop=value` object, or an
     /// implicit `AND` over several `prop=value` entries.
-    fn parse_condition(value: &Json, field: &str) -> Result<Condition, ModelError> {
+    fn parse_condition(value: &JsonValue, field: &str) -> Result<Condition, ModelError> {
         let obj = value
             .as_object()
             .ok_or_else(|| schema_err(format!("{field} must be an object")))?;
@@ -1929,10 +1857,10 @@ pub mod blockstate {
             )));
         }
         if obj.len() == 1 {
-            if let Some(items) = obj.get("OR") {
+            if let Some(items) = value.get_last("OR") {
                 return Ok(Condition::AnyOf(parse_condition_list(items, field, "OR")?));
             }
-            if let Some(items) = obj.get("AND") {
+            if let Some(items) = value.get_last("AND") {
                 return Ok(Condition::All(parse_condition_list(items, field, "AND")?));
             }
         }
@@ -1948,7 +1876,7 @@ pub mod blockstate {
     }
 
     fn parse_condition_list(
-        value: &Json,
+        value: &JsonValue,
         field: &str,
         token: &str,
     ) -> Result<Vec<Condition>, ModelError> {
@@ -1964,7 +1892,7 @@ pub mod blockstate {
 
     /// `KeyValueCondition`: `"value"` is `prop`'s value, optionally `!`-
     /// negated, with `|`-separated alternatives (`"low|tall"`).
-    fn parse_key_value(key: &str, value: &Json, field: &str) -> Result<Condition, ModelError> {
+    fn parse_key_value(key: &str, value: &JsonValue, field: &str) -> Result<Condition, ModelError> {
         let raw = value
             .as_str()
             .ok_or_else(|| schema_err(format!("{field}.{key} must be a string")))?;

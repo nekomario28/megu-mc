@@ -664,9 +664,8 @@ impl CompiledAssetBundle {
                             && parse_meta_json(text)
                                 .ok()
                                 .and_then(|json| {
-                                    json.as_object().map(|map| {
-                                        matches!(map.get("loader"), Some(MetaJson::Str(_)))
-                                    })
+                                    json.get_last("loader")
+                                        .map(|v| matches!(v, megu_core::json::JsonValue::String(_)))
                                 })
                                 .unwrap_or(false);
                         if loader {
@@ -920,48 +919,8 @@ fn sprite_padding_mode(rgba: &[u8]) -> PaddingMode {
 }
 
 // ---------------------------------------------------------------------------
-// `.mcmeta` animation parsing (minimal clean-room JSON + animation section)
+// `.mcmeta` animation parsing (directly over `megu_core::json::JsonValue`)
 // ---------------------------------------------------------------------------
-
-/// Parsed JSON value for `.mcmeta` documents. Numbers keep `f64`; the
-/// animation schema only needs objects, arrays, strings, numbers, booleans
-/// and null.
-#[derive(Debug)]
-enum MetaJson {
-    Null,
-    Bool(bool),
-    Num(f64),
-    Str(String),
-    Arr(Vec<MetaJson>),
-    Obj(BTreeMap<String, MetaJson>),
-}
-
-impl MetaJson {
-    fn as_object(&self) -> Option<&BTreeMap<String, MetaJson>> {
-        match self {
-            Self::Obj(map) => Some(map),
-            _ => None,
-        }
-    }
-
-    fn as_f64(&self) -> Option<f64> {
-        match self {
-            Self::Num(n) => Some(*n),
-            _ => None,
-        }
-    }
-
-    fn as_bool(&self) -> Option<bool> {
-        match self {
-            Self::Bool(b) => Some(*b),
-            _ => None,
-        }
-    }
-
-    fn is_null(&self) -> bool {
-        matches!(self, Self::Null)
-    }
-}
 
 /// Bounds for [`parse_meta_json`]: the historical [`MAX_META_JSON_DEPTH`]
 /// cap. The canonical reader counts the root value at depth 0 and rejects
@@ -972,44 +931,17 @@ const META_JSON_LIMITS: megu_core::json::JsonLimits = megu_core::json::JsonLimit
     max_bytes: usize::MAX,
 };
 
-fn parse_meta_json(text: &str) -> Result<MetaJson, String> {
+fn parse_meta_json(text: &str) -> Result<megu_core::json::JsonValue, String> {
     let value = megu_core::json::parse_json_with_limits(text, META_JSON_LIMITS, false)
         .map_err(|e| format!("{} at byte {}", e.message, e.offset))?;
-    meta_json_from_json(&value)
-}
-
-/// Adapt the canonical [`megu_core::json::JsonValue`] tree into
-/// [`MetaJson`]: document-ordered members fold into a `BTreeMap` (last
-/// duplicate key wins, as before) and non-finite numbers fail closed.
-fn meta_json_from_json(value: &megu_core::json::JsonValue) -> Result<MetaJson, String> {
-    Ok(match value {
-        megu_core::json::JsonValue::Null => MetaJson::Null,
-        megu_core::json::JsonValue::Bool(b) => MetaJson::Bool(*b),
-        megu_core::json::JsonValue::Number(n) => {
-            if !n.is_finite() {
-                return Err("number is out of range at byte 0".to_string());
-            }
-            MetaJson::Num(*n)
-        }
-        megu_core::json::JsonValue::String(s) => MetaJson::Str(s.clone()),
-        megu_core::json::JsonValue::Array(items) => MetaJson::Arr(
-            items
-                .iter()
-                .map(meta_json_from_json)
-                .collect::<Result<_, String>>()?,
-        ),
-        megu_core::json::JsonValue::Object(members) => {
-            let mut map = BTreeMap::new();
-            for (key, member) in members {
-                map.insert(key.clone(), meta_json_from_json(member)?);
-            }
-            MetaJson::Obj(map)
-        }
-    })
+    if !value.all_numbers_finite() {
+        return Err("number is out of range at byte 0".to_string());
+    }
+    Ok(value)
 }
 
 /// Reads a strict non-negative `u32` integer field.
-fn meta_u32(value: &MetaJson, field: &str) -> Result<u32, String> {
+fn meta_u32(value: &megu_core::json::JsonValue, field: &str) -> Result<u32, String> {
     let n = value
         .as_f64()
         .ok_or_else(|| format!("{field} must be an integer"))?;
@@ -1022,19 +954,23 @@ fn meta_u32(value: &MetaJson, field: &str) -> Result<u32, String> {
 /// Maps one `frames[]` entry — either a bare strip index (duration =
 /// `frametime`) or `{"index": n, "time": t}` (duration `t` ticks, default
 /// `frametime`) — to an [`AnimFrame`].
-fn meta_anim_frame(item: &MetaJson, frametime: u32) -> Result<AnimFrame, String> {
+fn meta_anim_frame(
+    item: &megu_core::json::JsonValue,
+    frametime: u32,
+) -> Result<AnimFrame, String> {
+    use megu_core::json::JsonValue;
     match item {
-        MetaJson::Num(_) => Ok(AnimFrame {
+        JsonValue::Number(_) => Ok(AnimFrame {
             index: meta_u32(item, "frame index")?,
             ticks: frametime,
         }),
-        MetaJson::Obj(map) => {
-            let index_value = map
-                .get("index")
+        JsonValue::Object(_) => {
+            let index_value = item
+                .get_last("index")
                 .ok_or_else(|| "frame object requires an 'index'".to_owned())?;
             let index = meta_u32(index_value, "frame index")?;
-            let ticks = match map.get("time") {
-                None | Some(MetaJson::Null) => frametime,
+            let ticks = match item.get_last("time") {
+                None | Some(JsonValue::Null) => frametime,
                 Some(value) => {
                     let ticks = meta_u32(value, "frame time")?;
                     if ticks == 0 {
@@ -1069,19 +1005,23 @@ pub fn animation_from_mcmeta(
     sprite_w: u32,
     sprite_h: u32,
 ) -> Result<Option<SpriteAnimation>, String> {
+    use megu_core::json::JsonValue;
     let root = parse_meta_json(text)?;
-    let Some(section) = root.as_object().and_then(|obj| obj.get("animation")) else {
+    let Some(section) = root.get_last("animation") else {
         return Ok(None);
     };
-    if section.is_null() {
+    if matches!(section, JsonValue::Null) {
         return Ok(None);
     }
-    let section = section
-        .as_object()
-        .ok_or_else(|| format!("animation must be an object, got {}", describe_json(section)))?;
+    if section.as_object().is_none() {
+        return Err(format!(
+            "animation must be an object, got {}",
+            describe_json(section)
+        ));
+    }
     let declared = |key: &str| -> Result<Option<u32>, String> {
-        match section.get(key) {
-            None | Some(MetaJson::Null) => Ok(None),
+        match section.get_last(key) {
+            None | Some(JsonValue::Null) => Ok(None),
             Some(value) => meta_u32(value, &format!("animation.{key}")).map(Some),
         }
     };
@@ -1091,8 +1031,8 @@ pub fn animation_from_mcmeta(
         declared("width")?,
         declared("height")?,
     );
-    let frametime = match section.get("frametime") {
-        None | Some(MetaJson::Null) => 1,
+    let frametime = match section.get_last("frametime") {
+        None | Some(JsonValue::Null) => 1,
         Some(value) => {
             let ticks = meta_u32(value, "animation.frametime")?;
             if ticks == 0 {
@@ -1101,14 +1041,14 @@ pub fn animation_from_mcmeta(
             ticks
         }
     };
-    let interpolate = match section.get("interpolate") {
-        None | Some(MetaJson::Null) => false,
+    let interpolate = match section.get_last("interpolate") {
+        None | Some(JsonValue::Null) => false,
         Some(value) => value
             .as_bool()
             .ok_or_else(|| "animation.interpolate must be a boolean".to_owned())?,
     };
-    let animation = match section.get("frames") {
-        None | Some(MetaJson::Null) => SpriteAnimation::grid(
+    let animation = match section.get_last("frames") {
+        None | Some(JsonValue::Null) => SpriteAnimation::grid(
             sprite_w,
             sprite_h,
             frame_w,
@@ -1116,7 +1056,7 @@ pub fn animation_from_mcmeta(
             frametime,
             interpolate,
         ),
-        Some(MetaJson::Arr(items)) => {
+        Some(JsonValue::Array(items)) => {
             let mut frames = Vec::with_capacity(items.len());
             for (index, item) in items.iter().enumerate() {
                 frames.push(
@@ -1143,15 +1083,16 @@ pub fn animation_from_mcmeta(
     animation.map(Some).map_err(|err| err.to_string())
 }
 
-/// Short human description of a [`MetaJson`] value for type-error
+/// Short human description of a [`megu_core::json::JsonValue`] for type-error
 /// diagnostics.
-fn describe_json(value: &MetaJson) -> String {
+fn describe_json(value: &megu_core::json::JsonValue) -> String {
+    use megu_core::json::JsonValue;
     match value {
-        MetaJson::Null => "null".to_owned(),
-        MetaJson::Bool(b) => format!("boolean {b}"),
-        MetaJson::Num(n) => format!("number {n}"),
-        MetaJson::Str(s) => format!("string {s:?}"),
-        MetaJson::Arr(_) => "array".to_owned(),
-        MetaJson::Obj(_) => "object".to_owned(),
+        JsonValue::Null => "null".to_owned(),
+        JsonValue::Bool(b) => format!("boolean {b}"),
+        JsonValue::Number(n) => format!("number {n}"),
+        JsonValue::String(s) => format!("string {s:?}"),
+        JsonValue::Array(_) => "array".to_owned(),
+        JsonValue::Object(_) => "object".to_owned(),
     }
 }

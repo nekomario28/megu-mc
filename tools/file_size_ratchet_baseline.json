@@ -39,7 +39,7 @@
     "client-ui/src/font_cjk.rs": 7555,
     "client-ui/src/hud_widgets.rs": 3695,
     "client-ui/src/mod_manager.rs": 4438,
-    "client-ui/src/recipe_browser.rs": 6735,
+    "client-ui/src/recipe_browser.rs": 6667,
     "command/src/brigadier.rs": 5592,
     "core/src/world_cycle.rs": 2621,
     "create-adapter/src/addon_profile.rs": 3494,

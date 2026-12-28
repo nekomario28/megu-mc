@@ -913,68 +913,8 @@ pub fn format_loot_chance_compact(chance: f32, lang: UiLang) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Fail-closed JSON parsing — canonical `megu_core::json` reader adapted to
-// this module's `Json` tree (recipe datapack ingestion)
+// Fail-closed JSON parsing — directly over canonical `megu_core::json::JsonValue`
 // ---------------------------------------------------------------------------
-
-/// Parsed JSON value. Numbers are `f64` — recipe files only carry small ints and unit chances, so
-/// precision is a non-issue.
-#[derive(Clone, Debug, PartialEq)]
-enum Json {
-    Null,
-    Bool(bool),
-    Num(f64),
-    Str(String),
-    Arr(Vec<Json>),
-    Obj(BTreeMap<String, Json>),
-}
-
-impl Json {
-    fn as_object(&self) -> Option<&BTreeMap<String, Json>> {
-        match self {
-            Self::Obj(m) => Some(m),
-            _ => None,
-        }
-    }
-
-    fn as_array(&self) -> Option<&[Json]> {
-        match self {
-            Self::Arr(a) => Some(a),
-            _ => None,
-        }
-    }
-
-    fn as_str(&self) -> Option<&str> {
-        match self {
-            Self::Str(s) => Some(s),
-            _ => None,
-        }
-    }
-
-    fn as_f64(&self) -> Option<f64> {
-        match self {
-            Self::Num(n) => Some(*n),
-            _ => None,
-        }
-    }
-
-    fn as_u64(&self) -> Option<u64> {
-        self.as_f64()
-            .and_then(|n| (n.is_finite() && n >= 0.0).then_some(n as u64))
-    }
-
-    fn as_bool(&self) -> Option<bool> {
-        match self {
-            Self::Bool(b) => Some(*b),
-            _ => None,
-        }
-    }
-
-    /// Object member lookup (no-op on non-objects).
-    fn get(&self, key: &str) -> Option<&Json> {
-        self.as_object()?.get(key)
-    }
-}
 
 /// Deepest accepted nesting — recipe JSONs are flat, so anything beyond this is hostile/cyclic
 /// input and rejected instead of overflowing.
@@ -989,30 +929,14 @@ const JSON_LIMITS: JsonLimits = JsonLimits {
     max_bytes: usize::MAX,
 };
 
-/// Parse `src` into a [`Json`] value; `None` on any malformed input.
-fn decode_recipe_json(src: &str) -> Option<Json> {
-    let value = parse_json_with_limits(src, JSON_LIMITS, false).ok()?;
-    Some(json_value_to_json(&value))
+/// Parse `src` directly into a canonical [`JsonValue`]; `None` on any malformed input.
+fn decode_recipe_json(src: &str) -> Option<JsonValue> {
+    parse_json_with_limits(src, JSON_LIMITS, false).ok()
 }
 
-/// Fold the canonical [`JsonValue`] tree into this module's [`Json`]: document-ordered members
-/// collapse into a `BTreeMap` with last-duplicate-key wins, exactly like the retired parser's
-/// `insert`.
-fn json_value_to_json(value: &JsonValue) -> Json {
-    match value {
-        JsonValue::Null => Json::Null,
-        JsonValue::Bool(b) => Json::Bool(*b),
-        JsonValue::Number(n) => Json::Num(*n),
-        JsonValue::String(s) => Json::Str(s.clone()),
-        JsonValue::Array(items) => Json::Arr(items.iter().map(json_value_to_json).collect()),
-        JsonValue::Object(members) => {
-            let mut map = BTreeMap::new();
-            for (key, member) in members {
-                map.insert(key.clone(), json_value_to_json(member));
-            }
-            Json::Obj(map)
-        }
-    }
+fn json_u64(v: &JsonValue) -> Option<u64> {
+    v.as_f64()
+        .and_then(|n| (n.is_finite() && n >= 0.0).then_some(n as u64))
 }
 
 // ---------------------------------------------------------------------------
@@ -1569,8 +1493,8 @@ impl RecipeIndex {
     /// `sequence` steps of sequenced assembly so they never land in the index themselves.
     fn parse_recipe_json(&self, recipe_id: &str, json_str: &str) -> Option<Recipe> {
         let root = decode_recipe_json(json_str)?;
-        let obj = root.as_object()?;
-        let ty = obj.get("type").and_then(Json::as_str)?;
+        root.as_object()?;
+        let ty = root.get_last("type").and_then(JsonValue::as_str)?;
         let category = self.category_for_type(ty)?;
         let mut r = Recipe::new(recipe_id, category.clone());
         // The vanilla book tab the document declares. The JSON is the only
@@ -1578,62 +1502,68 @@ impl RecipeIndex {
         // / `CookingBookCategory`, every other serializer has no such field, so
         // `None` means "this type carries no book category" — the codec's own
         // `misc` default is never substituted here.
-        r.book_category = obj
-            .get("category")
-            .and_then(Json::as_str)
+        r.book_category = root
+            .get_last("category")
+            .and_then(JsonValue::as_str)
             .and_then(BookCategory::from_name);
-        r.heat = obj
-            .get("heatRequirement")
-            .and_then(Json::as_str)
+        r.heat = root
+            .get_last("heatRequirement")
+            .and_then(JsonValue::as_str)
             .map(HeatRequirement::from_json_str)
             .unwrap_or_default();
-        r.processing_ticks = obj
-            .get("processingTime")
-            .or_else(|| obj.get("processingDuration"))
-            .or_else(|| obj.get("cookingtime"))
-            .and_then(Json::as_u64)
+        r.processing_ticks = root
+            .get_last("processingTime")
+            .or_else(|| root.get_last("processingDuration"))
+            .or_else(|| root.get_last("cookingtime"))
+            .and_then(json_u64)
             .unwrap_or(0)
             .min(u64::from(u32::MAX)) as u32;
-        r.rpm_min = obj
-            .get("rpm_min")
-            .or_else(|| obj.get("rpmMin"))
-            .or_else(|| obj.get("rpm"))
-            .and_then(Json::as_u64)
+        r.rpm_min = root
+            .get_last("rpm_min")
+            .or_else(|| root.get_last("rpmMin"))
+            .or_else(|| root.get_last("rpm"))
+            .and_then(json_u64)
             .map(|v| v.min(u64::from(u32::MAX)) as u32);
-        r.su_cost = obj
-            .get("su_cost")
-            .or_else(|| obj.get("suCost"))
-            .and_then(Json::as_u64);
+        r.su_cost = root
+            .get_last("su_cost")
+            .or_else(|| root.get_last("suCost"))
+            .and_then(json_u64);
         match category {
             RecipeCategory::CraftingShaped | RecipeCategory::CreateMechanicalCrafting => {
-                self.parse_shaped(obj, &mut r)?;
+                self.parse_shaped(&root, &mut r)?;
             }
             RecipeCategory::CreateSequencedAssembly => {
-                self.parse_sequenced(obj, &mut r)?;
+                self.parse_sequenced(&root, &mut r)?;
             }
             // Any mod's shaped serializer: `pattern` + `key` is the data.
-            _ if obj.contains_key("pattern") && obj.contains_key("key") => {
-                self.parse_shaped(obj, &mut r)?;
+            _ if root.get_last("pattern").is_some() && root.get_last("key").is_some() => {
+                self.parse_shaped(&root, &mut r)?;
             }
             // Any mod may ship a sequenced-assembly serializer of its own: the
             // nested `sequence` array is the data, not the namespace.
-            _ if obj.contains_key("sequence") => {
-                self.parse_sequenced(obj, &mut r)?;
+            _ if root.get_last("sequence").is_some() => {
+                self.parse_sequenced(&root, &mut r)?;
             }
             _ => {
-                if let Some(f) = obj.get("ingredient").or_else(|| obj.get("ingredients")) {
+                if let Some(f) = root
+                    .get_last("ingredient")
+                    .or_else(|| root.get_last("ingredients"))
+                {
                     self.parse_ingredients_field(Some(f), &mut r)?;
                 }
                 // Smithing: template/base/addition are all inputs.
                 for key in ["template", "base", "addition"] {
-                    if let Some(v) = obj.get(key) {
+                    if let Some(v) = root.get_last(key) {
                         self.parse_ingredients_field(Some(v), &mut r)?;
                     }
                 }
                 if r.inputs.is_empty() && r.fluid_inputs.is_empty() {
                     return None; // a recipe with no inputs is malformed
                 }
-                self.parse_results_field(obj.get("result").or_else(|| obj.get("results")), &mut r)?;
+                self.parse_results_field(
+                    root.get_last("result").or_else(|| root.get_last("results")),
+                    &mut r,
+                )?;
             }
         }
         if r.outputs.is_empty()
@@ -1648,9 +1578,9 @@ impl RecipeIndex {
 
     /// `pattern` + `key` shaped parse (vanilla crafting / Create
     /// mechanical crafting). Builds the 3×3-ish grid of `inputs` indices.
-    fn parse_shaped(&self, obj: &BTreeMap<String, Json>, r: &mut Recipe) -> Option<()> {
-        let pattern = obj.get("pattern").and_then(Json::as_array)?;
-        let key = obj.get("key").and_then(Json::as_object)?;
+    fn parse_shaped(&self, obj: &JsonValue, r: &mut Recipe) -> Option<()> {
+        let pattern = obj.get_last("pattern").and_then(JsonValue::as_array)?;
+        let key = obj.get_last("key").filter(|v| v.as_object().is_some())?;
         let mut rows: Vec<String> = Vec::with_capacity(pattern.len());
         for row in pattern {
             rows.push(row.as_str()?.to_owned());
@@ -1664,6 +1594,7 @@ impl RecipeIndex {
         }
         let mut grid: Vec<Option<usize>> = Vec::with_capacity(rows.len() * width);
         let mut char_slot: BTreeMap<char, usize> = BTreeMap::new();
+        let mut key_buf = [0u8; 4];
         for row in &rows {
             let mut count = 0usize;
             for ch in row.chars() {
@@ -1675,7 +1606,7 @@ impl RecipeIndex {
                 let slot = if let Some(&s) = char_slot.get(&ch) {
                     s
                 } else {
-                    let spec = key.get(&ch.to_string())?;
+                    let spec = key.get_last(ch.encode_utf8(&mut key_buf))?;
                     self.parse_ingredients_field(Some(spec), r)?;
                     let s = r.inputs.len() - 1;
                     char_slot.insert(ch, s);
@@ -1689,56 +1620,57 @@ impl RecipeIndex {
             }
         }
         r.grid = Some(grid);
-        self.parse_results_field(obj.get("result"), r)
+        self.parse_results_field(obj.get_last("result"), r)
     }
 
     /// Sequenced assembly: base `ingredient`, `transitionalItem`, the nested `sequence` recipes,
     /// `loops` and `results`.
-    fn parse_sequenced(&self, obj: &BTreeMap<String, Json>, r: &mut Recipe) -> Option<()> {
-        self.parse_ingredients_field(obj.get("ingredient"), r)?;
+    fn parse_sequenced(&self, obj: &JsonValue, r: &mut Recipe) -> Option<()> {
+        self.parse_ingredients_field(obj.get_last("ingredient"), r)?;
         r.transitional_item = obj
-            .get("transitionalItem")
-            .and_then(|v| v.get("item").or_else(|| v.get("id")))
-            .and_then(Json::as_str)
+            .get_last("transitionalItem")
+            .and_then(|v| v.get_last("item").or_else(|| v.get_last("id")))
+            .and_then(JsonValue::as_str)
             .unwrap_or("")
             .to_owned();
-        let seq = obj.get("sequence").and_then(Json::as_array)?;
+        let seq = obj.get_last("sequence").and_then(JsonValue::as_array)?;
         for step_json in seq {
-            let step_obj = step_json.as_object()?;
-            let ty = step_obj.get("type").and_then(Json::as_str)?;
+            step_json.as_object()?;
+            let ty = step_json.get_last("type").and_then(JsonValue::as_str)?;
             let cat = self
                 .category_for_type(ty)
                 .unwrap_or_else(|| self.modded_category(ty));
             let mut step = SequenceStep {
                 category: cat,
                 inputs: Vec::new(),
-                keep_held_item: step_obj
-                    .get("keepHeldItem")
-                    .and_then(Json::as_bool)
+                keep_held_item: step_json
+                    .get_last("keepHeldItem")
+                    .and_then(JsonValue::as_bool)
                     .unwrap_or(false),
             };
-            self.parse_step_ingredients(step_obj, &mut step)?;
+            self.parse_step_ingredients(step_json, &mut step)?;
             r.sequence_steps.push(step);
         }
         r.loops = obj
-            .get("loops")
-            .and_then(Json::as_u64)
+            .get_last("loops")
+            .and_then(json_u64)
             .unwrap_or(1)
             .clamp(1, 64) as u32;
-        self.parse_results_field(obj.get("results").or_else(|| obj.get("result")), r)
+        self.parse_results_field(
+            obj.get_last("results").or_else(|| obj.get_last("result")),
+            r,
+        )
     }
 
     /// Step ingredient list: same grammar as a recipe's `ingredients`, but fluids inside a sequence
     /// stay ignored for material accounting (they surface through `fluid_inputs` on real recipe
     /// types).
-    fn parse_step_ingredients(
-        &self,
-        obj: &BTreeMap<String, Json>,
-        step: &mut SequenceStep,
-    ) -> Option<()> {
-        let field = obj.get("ingredients").or_else(|| obj.get("ingredient"))?;
-        let values: Vec<&Json> = match field {
-            Json::Arr(a) => a.iter().collect(),
+    fn parse_step_ingredients(&self, obj: &JsonValue, step: &mut SequenceStep) -> Option<()> {
+        let field = obj
+            .get_last("ingredients")
+            .or_else(|| obj.get_last("ingredient"))?;
+        let values: Vec<&JsonValue> = match field {
+            JsonValue::Array(a) => a.iter().collect(),
             other => vec![other],
         };
         for v in values {
@@ -1751,14 +1683,10 @@ impl RecipeIndex {
 
     /// `ingredient`/`ingredients`: accepts the single-or-array grammar
     /// and routes fluid objects into `fluid_inputs`.
-    fn parse_ingredients_field(
-        &self,
-        field: Option<&Json>,
-        r: &mut Recipe,
-    ) -> Option<()> {
+    fn parse_ingredients_field(&self, field: Option<&JsonValue>, r: &mut Recipe) -> Option<()> {
         let field = field?;
-        let values: Vec<&Json> = match field {
-            Json::Arr(a) => a.iter().collect(),
+        let values: Vec<&JsonValue> = match field {
+            JsonValue::Array(a) => a.iter().collect(),
             other => vec![other],
         };
         for v in values {
@@ -1776,38 +1704,38 @@ impl RecipeIndex {
     /// `result`/`results`: item objects land in `outputs` (or
     /// `chanced_outputs` when a `chance` key is present), fluid objects in
     /// `fluid_outputs`.
-    fn parse_results_field(&self, field: Option<&Json>, r: &mut Recipe) -> Option<()> {
+    fn parse_results_field(&self, field: Option<&JsonValue>, r: &mut Recipe) -> Option<()> {
         let field = field?;
-        let values: Vec<&Json> = match field {
-            Json::Arr(a) => a.iter().collect(),
+        let values: Vec<&JsonValue> = match field {
+            JsonValue::Array(a) => a.iter().collect(),
             other => vec![other],
         };
         for v in values {
             match v {
-                Json::Str(s) => {
+                JsonValue::String(s) => {
                     r.outputs.push(ItemStack {
                         item: s.clone(),
                         count: 1,
                     });
                 }
-                Json::Obj(m) => {
-                    if m.contains_key("fluid") || m.contains_key("fluidTag") {
+                JsonValue::Object(_) => {
+                    if v.get_last("fluid").is_some() || v.get_last("fluidTag").is_some() {
                         if let Some(fl) = parse_fluid_value(v) {
                             r.fluid_outputs.push(fl);
                             continue;
                         }
                         return None;
                     }
-                    let item = m
-                        .get("item")
-                        .or_else(|| m.get("id"))
-                        .and_then(Json::as_str)?;
-                    let count = m
-                        .get("count")
-                        .and_then(Json::as_u64)
+                    let item = v
+                        .get_last("item")
+                        .or_else(|| v.get_last("id"))
+                        .and_then(JsonValue::as_str)?;
+                    let count = v
+                        .get_last("count")
+                        .and_then(json_u64)
                         .unwrap_or(1)
                         .clamp(1, u64::from(u32::MAX)) as u32;
-                    if let Some(chance) = m.get("chance").and_then(Json::as_f64) {
+                    if let Some(chance) = v.get_last("chance").and_then(JsonValue::as_f64) {
                         if !(0.0..=1.0).contains(&chance) {
                             return None;
                         }
@@ -1829,43 +1757,47 @@ impl RecipeIndex {
 
 /// One parsed input value: item/tag slot or `None` when the value is a fluid object (handled by
 /// `parse_fluid_value`).
-fn parse_ingredient_value(v: &Json) -> Option<RecipeIngredient> {
+fn parse_ingredient_value(v: &JsonValue) -> Option<RecipeIngredient> {
     match v {
-        Json::Str(s) => Some(RecipeIngredient::item(s, 1)),
-        Json::Obj(m) => {
-            if m.contains_key("fluid") || m.contains_key("fluidTag") {
+        JsonValue::String(s) => Some(RecipeIngredient::item(s, 1)),
+        JsonValue::Object(_) => {
+            if v.get_last("fluid").is_some() || v.get_last("fluidTag").is_some() {
                 return None;
             }
-            let count = m
-                .get("count")
-                .and_then(Json::as_u64)
+            let count = v
+                .get_last("count")
+                .and_then(json_u64)
                 .unwrap_or(1)
                 .clamp(1, u64::from(u32::MAX)) as u32;
-            if let Some(id) = m.get("item").or_else(|| m.get("id")).and_then(Json::as_str) {
+            if let Some(id) = v
+                .get_last("item")
+                .or_else(|| v.get_last("id"))
+                .and_then(JsonValue::as_str)
+            {
                 return Some(RecipeIngredient::item(id, count));
             }
-            if let Some(tag) = m.get("tag").and_then(Json::as_str) {
+            if let Some(tag) = v.get_last("tag").and_then(JsonValue::as_str) {
                 return Some(RecipeIngredient::tag(tag, count));
             }
             None
         }
         // Vanilla allows an array of alternatives; the deterministic
         // pick is the first one (matching recipe browser's default slot cycling).
-        Json::Arr(a) => a.first().and_then(parse_ingredient_value),
+        JsonValue::Array(a) => a.first().and_then(parse_ingredient_value),
         _ => None,
     }
 }
 
 /// `{"fluid": "id", "amount": mb}` / `{"fluidTag": ...}` → [`FluidStack`].
-fn parse_fluid_value(v: &Json) -> Option<FluidStack> {
-    let m = v.as_object()?;
-    let fluid = m
-        .get("fluid")
-        .or_else(|| m.get("fluidTag"))
-        .and_then(Json::as_str)?;
-    let amount_mb = m
-        .get("amount")
-        .and_then(Json::as_u64)
+fn parse_fluid_value(v: &JsonValue) -> Option<FluidStack> {
+    v.as_object()?;
+    let fluid = v
+        .get_last("fluid")
+        .or_else(|| v.get_last("fluidTag"))
+        .and_then(JsonValue::as_str)?;
+    let amount_mb = v
+        .get_last("amount")
+        .and_then(json_u64)
         .unwrap_or(1000)
         .clamp(1, u64::from(u32::MAX)) as u32;
     Some(FluidStack {

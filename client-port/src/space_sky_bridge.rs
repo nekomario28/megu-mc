@@ -37,7 +37,6 @@
 //! Ad Astra `gravity` JSON key is accepted as m/s² and normalised by
 //! [`SURFACE_GRAVITY_MS2`].
 
-use std::collections::BTreeMap;
 use std::f32::consts::PI;
 
 use crate::model_baker::MAX_JSON_DEPTH;
@@ -763,50 +762,10 @@ pub fn build_3d_planet_mesh(body: &PlanetSkyBody) -> ExtrudedMesh {
 }
 
 // ---------------------------------------------------------------------------
-// Fail-closed JSON loader
+// Fail-closed JSON loader (directly over `megu_core::json::JsonValue`)
 // ---------------------------------------------------------------------------
 
-/// Minimal JSON value adapted from the canonical `megu_core::json` tree by
-/// [`decode_planet_json`], kept local so this module's accessors stay unchanged.
-#[derive(Clone, Debug, PartialEq)]
-enum JVal {
-    Null,
-    Bool(bool),
-    Num(f64),
-    Str(String),
-    Arr(Vec<JVal>),
-    Obj(BTreeMap<String, JVal>),
-}
-
-impl JVal {
-    fn as_obj(&self) -> Option<&BTreeMap<String, JVal>> {
-        match self {
-            Self::Obj(m) => Some(m),
-            _ => None,
-        }
-    }
-
-    fn as_arr(&self) -> Option<&[JVal]> {
-        match self {
-            Self::Arr(v) => Some(v),
-            _ => None,
-        }
-    }
-
-    fn as_f64(&self) -> Option<f64> {
-        match self {
-            Self::Num(n) => Some(*n),
-            _ => None,
-        }
-    }
-
-    fn as_bool(&self) -> Option<bool> {
-        match self {
-            Self::Bool(b) => Some(*b),
-            _ => None,
-        }
-    }
-}
+use megu_core::json::JsonValue;
 
 /// Bounds for [`decode_planet_json`]: the historical [`MAX_JSON_DEPTH`] cap. The
 /// canonical reader counts the root value at depth 0 and rejects any value
@@ -817,65 +776,34 @@ const JSON_LIMITS: megu_core::json::JsonLimits = megu_core::json::JsonLimits {
     max_bytes: usize::MAX,
 };
 
-fn decode_planet_json(text: &str) -> Result<JVal, String> {
+fn decode_planet_json(text: &str) -> Result<JsonValue, String> {
     let value = megu_core::json::parse_json_with_limits(text, JSON_LIMITS, false)
         .map_err(|e| format!("JSON error at byte {}: {}", e.offset, e.message))?;
-    jval_from_json(&value)
-}
-
-/// Adapt the canonical [`megu_core::json::JsonValue`] tree into [`JVal`]:
-/// document-ordered members fold into a `BTreeMap` (last duplicate key
-/// wins, as before) and non-finite numbers fail closed.
-fn jval_from_json(value: &megu_core::json::JsonValue) -> Result<JVal, String> {
-    Ok(match value {
-        megu_core::json::JsonValue::Null => JVal::Null,
-        megu_core::json::JsonValue::Bool(b) => JVal::Bool(*b),
-        megu_core::json::JsonValue::Number(n) => {
-            if !n.is_finite() {
-                return Err("JSON error at byte 0: number is out of range".to_string());
-            }
-            JVal::Num(*n)
-        }
-        megu_core::json::JsonValue::String(s) => JVal::Str(s.clone()),
-        megu_core::json::JsonValue::Array(items) => JVal::Arr(
-            items
-                .iter()
-                .map(jval_from_json)
-                .collect::<Result<_, String>>()?,
-        ),
-        megu_core::json::JsonValue::Object(members) => {
-            let mut map = BTreeMap::new();
-            for (key, member) in members {
-                map.insert(key.clone(), jval_from_json(member)?);
-            }
-            JVal::Obj(map)
-        }
-    })
+    if !value.all_numbers_finite() {
+        return Err("JSON error at byte 0: number is out of range".to_string());
+    }
+    Ok(value)
 }
 
 // ---- field extraction helpers: present-but-wrong-type is an error --------
 
-fn get<'a>(obj: &'a BTreeMap<String, JVal>, keys: &[&str]) -> Option<&'a JVal> {
-    keys.iter().find_map(|k| obj.get(*k))
+fn get<'a>(obj: &'a JsonValue, keys: &[&str]) -> Option<&'a JsonValue> {
+    keys.iter().find_map(|k| obj.get_last(k))
 }
 
 /// Required string field: missing *or* non-string/empty is an error.
-fn req_str(obj: &BTreeMap<String, JVal>, keys: &[&str], field: &str) -> Result<String, String> {
+fn req_str(obj: &JsonValue, keys: &[&str], field: &str) -> Result<String, String> {
     match get(obj, keys) {
-        Some(JVal::Str(s)) if !s.is_empty() => Ok(s.clone()),
+        Some(JsonValue::String(s)) if !s.is_empty() => Ok(s.clone()),
         Some(_) => Err(format!("field `{field}` must be a non-empty string")),
         None => Err(format!("missing required field `{field}`")),
     }
 }
 
 /// Optional number: absent → `None`; present-but-not-a-number → `Err`.
-fn opt_num(
-    obj: &BTreeMap<String, JVal>,
-    keys: &[&str],
-    field: &str,
-) -> Result<Option<f64>, String> {
+fn opt_num(obj: &JsonValue, keys: &[&str], field: &str) -> Result<Option<f64>, String> {
     match get(obj, keys) {
-        None | Some(JVal::Null) => Ok(None),
+        None | Some(JsonValue::Null) => Ok(None),
         Some(v) => v
             .as_f64()
             .map(Some)
@@ -884,13 +812,9 @@ fn opt_num(
 }
 
 /// Optional bool: absent → `None`; present-but-not-a-bool → `Err`.
-fn opt_bool(
-    obj: &BTreeMap<String, JVal>,
-    keys: &[&str],
-    field: &str,
-) -> Result<Option<bool>, String> {
+fn opt_bool(obj: &JsonValue, keys: &[&str], field: &str) -> Result<Option<bool>, String> {
     match get(obj, keys) {
-        None | Some(JVal::Null) => Ok(None),
+        None | Some(JsonValue::Null) => Ok(None),
         Some(v) => v
             .as_bool()
             .map(Some)
@@ -900,15 +824,11 @@ fn opt_bool(
 
 /// Parse an RGB field given as `[r,g,b]` (0..=1 or 0..=255 scale) or a
 /// `"#rrggbb"` string; absent → `Ok(None)`, wrong type → `Err`.
-fn opt_rgb(
-    obj: &BTreeMap<String, JVal>,
-    keys: &[&str],
-    field: &str,
-) -> Result<Option<[f32; 3]>, String> {
+fn opt_rgb(obj: &JsonValue, keys: &[&str], field: &str) -> Result<Option<[f32; 3]>, String> {
     let Some(v) = get(obj, keys) else {
         return Ok(None);
     };
-    if let JVal::Str(s) = v {
+    if let JsonValue::String(s) = v {
         let h = s.strip_prefix('#').unwrap_or(s);
         if h.len() == 6 {
             let n = u32::from_str_radix(h, 16)
@@ -922,7 +842,7 @@ fn opt_rgb(
         return Err(format!("field `{field}` must be [r,g,b] or \"#rrggbb\""));
     }
     let arr = v
-        .as_arr()
+        .as_array()
         .ok_or_else(|| format!("field `{field}` must be [r,g,b] or \"#rrggbb\""))?;
     if arr.len() != 3 {
         return Err(format!("field `{field}` must have exactly 3 channels"));
@@ -945,21 +865,21 @@ fn opt_rgb(
     Ok(Some(rgb))
 }
 
-fn parse_ring(v: &JVal) -> Result<PlanetaryRingSpec, String> {
-    let obj = v
-        .as_obj()
-        .ok_or_else(|| "field `ring` must be an object".to_string())?;
-    let inner = opt_num(obj, &["inner_scale", "inner"], "ring.inner_scale")?.unwrap_or(1.35) as f32;
-    let outer = opt_num(obj, &["outer_scale", "outer"], "ring.outer_scale")?.unwrap_or(2.0) as f32;
+fn parse_ring(v: &JsonValue) -> Result<PlanetaryRingSpec, String> {
+    if v.as_object().is_none() {
+        return Err("field `ring` must be an object".to_string());
+    }
+    let inner = opt_num(v, &["inner_scale", "inner"], "ring.inner_scale")?.unwrap_or(1.35) as f32;
+    let outer = opt_num(v, &["outer_scale", "outer"], "ring.outer_scale")?.unwrap_or(2.0) as f32;
     if inner <= 0.0 {
         return Err("field `ring.inner_scale` must be positive".to_string());
     }
     if outer <= inner {
         return Err("field `ring.outer_scale` must exceed `ring.inner_scale`".to_string());
     }
-    let tilt = opt_num(obj, &["tilt_deg", "tilt"], "ring.tilt_deg")?.unwrap_or(18.0) as f32;
-    let rgb = opt_rgb(obj, &["rgb", "color", "colour"], "ring.rgb")?.unwrap_or([0.82, 0.78, 0.62]);
-    let alpha = opt_num(obj, &["alpha"], "ring.alpha")?.unwrap_or(0.7) as f32;
+    let tilt = opt_num(v, &["tilt_deg", "tilt"], "ring.tilt_deg")?.unwrap_or(18.0) as f32;
+    let rgb = opt_rgb(v, &["rgb", "color", "colour"], "ring.rgb")?.unwrap_or([0.82, 0.78, 0.62]);
+    let alpha = opt_num(v, &["alpha"], "ring.alpha")?.unwrap_or(0.7) as f32;
     Ok(PlanetaryRingSpec {
         inner_scale: inner,
         outer_scale: outer,
@@ -969,19 +889,19 @@ fn parse_ring(v: &JVal) -> Result<PlanetaryRingSpec, String> {
     })
 }
 
-fn parse_body(v: &JVal, force_below_horizon: bool) -> Result<PlanetSkyBody, String> {
-    let obj = v
-        .as_obj()
-        .ok_or_else(|| "each sky body must be an object".to_string())?;
-    let id = req_str(obj, &["id", "name"], "sky_bodies[].id")?;
+fn parse_body(v: &JsonValue, force_below_horizon: bool) -> Result<PlanetSkyBody, String> {
+    if v.as_object().is_none() {
+        return Err("each sky body must be an object".to_string());
+    }
+    let id = req_str(v, &["id", "name"], "sky_bodies[].id")?;
     let radius = opt_num(
-        obj,
+        v,
         &["angular_radius_deg", "angular_radius", "radius_deg"],
         "angular_radius_deg",
     )?
     .unwrap_or(8.0) as f32;
     let period = opt_num(
-        obj,
+        v,
         &["orbit_period_ticks", "orbit_period", "period_ticks"],
         "orbit_period_ticks",
     )?;
@@ -996,34 +916,34 @@ fn parse_body(v: &JVal, force_below_horizon: bool) -> Result<PlanetSkyBody, Stri
         Some(n) => n.round() as u64,
     };
     let phase = opt_num(
-        obj,
+        v,
         &["orbit_phase_offset", "phase_offset", "phase"],
         "orbit_phase_offset",
     )?
     .unwrap_or(0.0) as f32;
     let incl = opt_num(
-        obj,
+        v,
         &["orbit_inclination_deg", "inclination_deg", "inclination"],
         "orbit_inclination_deg",
     )?
     .unwrap_or(0.0) as f32;
     let surface = opt_rgb(
-        obj,
+        v,
         &["surface_rgb", "rgb", "color", "colour"],
         "surface_rgb",
     )?
     .unwrap_or([0.62, 0.62, 0.66]);
     let rim = opt_rgb(
-        obj,
+        v,
         &["atmosphere_rim_rgb", "rim_rgb", "atmosphere_rgb"],
         "atmosphere_rim_rgb",
     )?;
-    let ring = match get(obj, &["ring", "rings"]) {
-        None | Some(JVal::Null) => None,
+    let ring = match get(v, &["ring", "rings"]) {
+        None | Some(JsonValue::Null) => None,
         Some(r) => Some(parse_ring(r)?),
     };
     let below = opt_bool(
-        obj,
+        v,
         &["is_below_horizon_parent", "below_horizon_parent"],
         "is_below_horizon_parent",
     )?
@@ -1053,22 +973,22 @@ fn parse_body(v: &JVal, force_below_horizon: bool) -> Result<PlanetSkyBody, Stri
 /// present-but-wrong-typed field all return `Err` rather than a guess.
 pub fn load_planet_meta_json(json_str: &str) -> Result<PlanetDimensionMeta, String> {
     let v = decode_planet_json(json_str)?;
-    let obj = v
-        .as_obj()
-        .ok_or_else(|| "planet metadata must be a JSON object".to_string())?;
+    if v.as_object().is_none() {
+        return Err("planet metadata must be a JSON object".to_string());
+    }
 
-    let dimension_id = req_str(obj, &["dimension_id", "dimension"], "dimension_id")?;
+    let dimension_id = req_str(&v, &["dimension_id", "dimension"], "dimension_id")?;
 
     // `gravity_scale`/`gravity_multiplier` arrive as multipliers; Ad Astra's
     // `gravity` is m/s² and normalises by SURFACE_GRAVITY_MS2 (Moon 1.62 →
     // 0.165, Mars 3.72 → 0.38, orbit 0 → 0).
     let gravity_scale = if let Some(g) = opt_num(
-        obj,
+        &v,
         &["gravity_scale", "gravity_multiplier"],
         "gravity_scale",
     )? {
         g as f32
-    } else if let Some(g) = opt_num(obj, &["gravity"], "gravity")? {
+    } else if let Some(g) = opt_num(&v, &["gravity"], "gravity")? {
         (g as f32) / SURFACE_GRAVITY_MS2
     } else {
         1.0
@@ -1077,9 +997,9 @@ pub fn load_planet_meta_json(json_str: &str) -> Result<PlanetDimensionMeta, Stri
         return Err("field `gravity_scale` must not be negative".to_string());
     }
 
-    let has_oxygen = opt_bool(obj, &["has_oxygen", "oxygen"], "has_oxygen")?.unwrap_or(false);
-    let is_orbit_decl = opt_bool(obj, &["is_orbit"], "is_orbit")?.unwrap_or(false)
-        || matches!(get(obj, &["orbit"]), Some(JVal::Bool(true)));
+    let has_oxygen = opt_bool(&v, &["has_oxygen", "oxygen"], "has_oxygen")?.unwrap_or(false);
+    let is_orbit_decl = opt_bool(&v, &["is_orbit"], "is_orbit")?.unwrap_or(false)
+        || matches!(get(&v, &["orbit"]), Some(JsonValue::Bool(true)));
     let is_orbit = is_orbit_decl
         || gravity_scale <= ORBIT_GRAVITY_SCALE_MAX
         || dimension_id.ends_with("_orbit");
@@ -1087,11 +1007,11 @@ pub fn load_planet_meta_json(json_str: &str) -> Result<PlanetDimensionMeta, Stri
     // Explicit `atmosphere_density` (or `atmosphere` as number/bool) wins;
     // otherwise derive conservatively: breathable oxygen → Earth-like, too
     // little gravity to hold air → vacuum, otherwise thin/Mars-like.
-    let atmosphere_density = match opt_num(obj, &["atmosphere_density"], "atmosphere_density")? {
+    let atmosphere_density = match opt_num(&v, &["atmosphere_density"], "atmosphere_density")? {
         Some(d) => d as f32,
-        None => match get(obj, &["atmosphere"]) {
-            Some(JVal::Num(d)) => *d as f32,
-            Some(JVal::Bool(b)) => {
+        None => match get(&v, &["atmosphere"]) {
+            Some(JsonValue::Number(d)) => *d as f32,
+            Some(JsonValue::Bool(b)) => {
                 if *b {
                     1.0
                 } else {
@@ -1108,30 +1028,30 @@ pub fn load_planet_meta_json(json_str: &str) -> Result<PlanetDimensionMeta, Stri
     };
 
     let has_sky_light =
-        opt_bool(obj, &["has_sky_light", "sky_light"], "has_sky_light")?.unwrap_or(true);
+        opt_bool(&v, &["has_sky_light", "sky_light"], "has_sky_light")?.unwrap_or(true);
     let sky_tint_rgb = opt_rgb(
-        obj,
+        &v,
         &["sky_tint_rgb", "sky_tint", "sky_color"],
         "sky_tint_rgb",
     )?
     .unwrap_or([1.0, 1.0, 1.0]);
     let star_brightness_boost = opt_num(
-        obj,
+        &v,
         &["star_brightness_boost", "star_brightness"],
         "star_brightness_boost",
     )?
     .unwrap_or(1.0) as f32;
 
-    let parent_body = match get(obj, &["parent_body", "parent"]) {
-        None | Some(JVal::Null) => None,
+    let parent_body = match get(&v, &["parent_body", "parent"]) {
+        None | Some(JsonValue::Null) => None,
         Some(b) => Some(parse_body(b, true)?),
     };
 
-    let sky_bodies = match get(obj, &["sky_bodies", "bodies"]) {
-        None | Some(JVal::Null) => Vec::new(),
+    let sky_bodies = match get(&v, &["sky_bodies", "bodies"]) {
+        None | Some(JsonValue::Null) => Vec::new(),
         Some(v) => {
             let arr = v
-                .as_arr()
+                .as_array()
                 .ok_or_else(|| "field `sky_bodies` must be an array".to_string())?;
             if arr.len() > MAX_SKY_BODIES {
                 return Err(format!(
