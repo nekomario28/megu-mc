@@ -487,8 +487,8 @@ fn template_furnace_contents_reach_the_furnace_store() {
     let ore = megu_proto::item_id_by_name("minecraft:iron_ore").map(i64::from).unwrap();
     let coal = megu_proto::item_id_by_name("minecraft:coal").map(i64::from).unwrap();
     {
-        let store = crate::furnaces().lock().unwrap_or_else(|e| e.into_inner());
-        let f = store.get(&crate::ow_block(cell)).expect("the furnace store holds the placed furnace");
+        let store = crate::unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        let f = store.furnace(crate::ow_block(cell)).expect("the unified store holds the placed furnace");
         assert_eq!(f.input, (ore, 2, Vec::new()), "slot 0 is the input");
         assert_eq!(f.fuel, (coal, 5, Vec::new()), "slot 1 is the fuel");
         assert_eq!(f.output, (0, 0, Vec::new()), "slot 2 is empty");
@@ -498,7 +498,7 @@ fn template_furnace_contents_reach_the_furnace_store() {
         crate::chests().lock().unwrap_or_else(|e| e.into_inner()).get(&crate::ContainerKey::ow(cell)).is_none(),
         "a furnace must not be staged into the chest store"
     );
-    crate::furnaces().lock().unwrap_or_else(|e| e.into_inner()).remove(&crate::ow_block(cell));
+    crate::unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).remove_furnace(crate::ow_block(cell));
 }
 
 /// A container the port has no store for is refused rather than staged where nothing

@@ -543,13 +543,14 @@ fn container_loot_roll_stays_inside_the_block_its_table_came_from() {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains_key(&ContainerKey::ow(furnace_pos)),
-        "a furnace's loot belongs in furnaces(), not chests()"
+        "a furnace's loot belongs in unified_block_entities(), not chests()"
     );
-    assert!(furnaces()
+    assert!(unified_block_entities()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .contains_key(&ow_block(furnace_pos)));
-    furnaces().lock().unwrap_or_else(|e| e.into_inner()).remove(&ow_block(furnace_pos));
+        .furnace(ow_block(furnace_pos))
+        .is_some());
+    unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).remove_furnace(ow_block(furnace_pos));
     loot_tables().lock().unwrap_or_else(|e| e.into_inner()).remove(table);
 }
 

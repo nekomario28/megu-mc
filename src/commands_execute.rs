@@ -1746,7 +1746,7 @@ fn execute_items_condition(
             let mut checked_special = false;
             if is_furnace_at_dim(source.dimension, x, y, z) {
                 checked_special = true;
-                if let Some(f) = furnaces().lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+                if let Some(f) = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).furnace(key) {
                     let stacks = [(0i16, &f.input), (1, &f.fuel), (2, &f.output)];
                     for (idx, stack) in stacks {
                         if (want_all || want_idx == Some(idx))
@@ -2719,7 +2719,7 @@ fn execute_block_data_live(dim: DimId, (x, y, z): BlockPos) -> Option<ExecTag> {
     let state = block_at_dim(dim, x, y, z);
     let block_full_name = breg().map(|reg| reg.name_of(state).to_string());
     let key = (dim, x, y, z);
-    if let Some(furnace) = furnaces().lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+    if let Some(furnace) = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).furnace(key) {
         let slots = HashMap::from([
             (0, furnace.input.clone()),
             (1, furnace.fuel.clone()),
@@ -3909,32 +3909,25 @@ fn execute_write_block_data(
         drop(generated);
         let (x, y, z) = pos;
         if is_furnace_at_dim(dim, x, y, z) {
-            let mut fm = furnaces().lock().unwrap_or_else(|e| e.into_inner());
-            let furnace = fm.entry((dim, x, y, z)).or_default();
-            match (key.as_str(), path.0.len()) {
-                ("BurnTime", 1) | ("CookTime", 1) => {
-                    let ticks = execute_nbt_number(value).ok_or_else(unsupported)? as i16;
-                    let field = if key == "BurnTime" {
-                        &mut furnace.burn_left
-                    } else {
-                        &mut furnace.progress
-                    };
-                    *field = i32::from(ticks) / GAME_TICKS_PER_TICK as i32;
+            unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).with_furnace_mut((dim, x, y, z), |furnace| {
+                match (key.as_str(), path.0.len()) {
+                    ("BurnTime", 1) | ("CookTime", 1) => {
+                        let ticks = execute_nbt_number(value).ok_or_else(unsupported)? as i16;
+                        *(if key == "BurnTime" { &mut furnace.burn_left } else { &mut furnace.progress }) =
+                            i32::from(ticks) / GAME_TICKS_PER_TICK as i32;
+                    }
+                    ("Items", _) => {
+                        let mut slots = HashMap::from([(0, furnace.input.clone()), (1, furnace.fuel.clone()), (2, furnace.output.clone())]);
+                        execute_write_items(&mut slots, path, value)?;
+                        furnace.input = slots.remove(&0).unwrap_or_default();
+                        furnace.fuel = slots.remove(&1).unwrap_or_default();
+                        furnace.output = slots.remove(&2).unwrap_or_default();
+                    }
+                    _ => return Err(unsupported()),
                 }
-                ("Items", _) => {
-                    let mut slots = HashMap::from([
-                        (0, furnace.input.clone()),
-                        (1, furnace.fuel.clone()),
-                        (2, furnace.output.clone()),
-                    ]);
-                    execute_write_items(&mut slots, path, value)?;
-                    furnace.input = slots.remove(&0).unwrap_or_default();
-                    furnace.fuel = slots.remove(&1).unwrap_or_default();
-                    furnace.output = slots.remove(&2).unwrap_or_default();
-                }
-                _ => return Err(unsupported()),
-            }
-            furnace.dirty = true;
+                furnace.dirty = true;
+                Ok(())
+            }).unwrap_or_else(|| Err(unsupported()))?;
             wake_furnace_at(dim, x, y, z);
             return Ok(());
         }

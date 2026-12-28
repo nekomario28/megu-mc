@@ -1151,8 +1151,12 @@ fn live_stamp_cold_chunks(left_warm: &HashSet<(i32, i32)>, now_tick: u64) {
 /// Like live smelting, the output must be empty or match the recipe.
 #[cfg(feature = "mod-suite")]
 fn live_catchup_furnaces(cx: i32, cz: i32, delta: u64) {
-    let mut map = furnaces().lock().unwrap_or_else(|e| e.into_inner());
-    for (&(_, x, _, z), furnace) in map.iter_mut() {
+    let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+    for (&(_, x, _, z), entity) in store.iter_mut() {
+        let BlockEntity::Furnace(entry) = entity else {
+            continue;
+        };
+        let furnace = &mut entry.furnace;
         if x.div_euclid(16) != cx || z.div_euclid(16) != cz {
             continue;
         }

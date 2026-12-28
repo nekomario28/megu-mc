@@ -5115,7 +5115,6 @@ fn snapshot_chunk_block_entities(dim: DimId, cx: i32, cz: i32) -> Vec<AnvilNbt> 
     snapshot_unified_block_entities(dim, cx, cz, &mut by_pos, &mut items_at);
     snapshot_live_entity_records(dim, cx, cz, &mut by_pos);
     snapshot_chest_records(dim, cx, cz, &mut by_pos, &mut items_at);
-    snapshot_furnace_records(dim, cx, cz, &mut by_pos, &mut items_at);
     snapshot_command_block_records(dim, cx, cz, &mut by_pos);
     // The pending pass skips those positions, so an imported tag that still
     // named a table loses it here instead of shipping both.
@@ -5163,7 +5162,7 @@ fn snapshot_unified_block_entities(
     by_pos: &mut std::collections::BTreeMap<(i32, i32, i32), AnvilNbt>,
     items_at: &mut HashSet<(i32, i32, i32)>,
 ) {
-    let records: Vec<((i32, i32, i32), AnvilNbt, bool, bool)> = anvil_lock(unified_block_entities())
+    let records: Vec<((i32, i32, i32), AnvilNbt, bool, bool, bool)> = anvil_lock(unified_block_entities())
         .iter_in_chunk(dim, cx, cz)
         .filter(|(_, entity)| {
             matches!(
@@ -5174,6 +5173,7 @@ fn snapshot_unified_block_entities(
                     | BlockEntity::Conduit(_)
                     | BlockEntity::Sign(_)
                     | BlockEntity::BrewingStand(_)
+                    | BlockEntity::Furnace(_)
             )
         })
         .map(|((_, x, y, z), entity)| {
@@ -5181,18 +5181,25 @@ fn snapshot_unified_block_entities(
                 (x, y, z),
                 entity.to_anvil_nbt(x, y, z),
                 matches!(entity, BlockEntity::Sign(_)),
-                matches!(entity, BlockEntity::BrewingStand(_)),
+                matches!(entity, BlockEntity::BrewingStand(_) | BlockEntity::Furnace(_)),
+                matches!(entity, BlockEntity::Furnace(_)),
             )
         })
         .collect();
-    for (pos, tag, is_sign, is_brewing) in records {
+    for (pos, mut tag, is_sign, has_items, is_furnace) in records {
+        if is_furnace {
+            let live_id = live_chunk_be_id(dim, pos.0, pos.1, pos.2, "minecraft:furnace");
+            if let AnvilNbt::Compound(fields) = &mut tag {
+                anvil_put(fields, "id", anvil_s(&live_id));
+            }
+        }
         let tag = if is_sign {
             anvil_merge_block_entity_extras((dim, pos.0, pos.1, pos.2), tag)
         } else {
             tag
         };
         snapshot_put_live_record(by_pos, pos, tag);
-        if is_brewing {
+        if has_items {
             items_at.insert(pos);
         }
     }
@@ -5249,72 +5256,6 @@ fn snapshot_chest_records(
             anvil_put(fields, "Items", stacks_to_items_nbt(&slots));
             items_at.insert((x, y, z));
         }
-    }
-}
-
-/// Merge the three-slot furnace stores, including their burn/cook progress.
-fn snapshot_furnace_records(
-    dim: DimId,
-    cx: i32,
-    cz: i32,
-    by_pos: &mut std::collections::BTreeMap<(i32, i32, i32), AnvilNbt>,
-    items_at: &mut HashSet<(i32, i32, i32)>,
-) {
-    let entries: Vec<(DimBlockPos, Furnace)> = anvil_lock(furnaces())
-        .iter()
-        .filter(|&(&(d, x, _, z), _)| d == dim && anvil_in_chunk(cx, cz, x, z))
-        .map(|(key, fr)| (*key, clone_furnace_for_footer(fr)))
-        .collect();
-    for ((_, x, y, z), fr) in entries {
-        let id = live_chunk_be_id(dim, x, y, z, "minecraft:furnace");
-        let Some(fields) = anvil_be_fields(by_pos, x, y, z, &id) else {
-            continue;
-        };
-        let mut slots = HashMap::new();
-        for (slot, stack) in [(0i16, &fr.input), (1, &fr.fuel), (2, &fr.output)] {
-            if stack.1 > 0 {
-                slots.insert(slot, stack.clone());
-            }
-        }
-        anvil_put(fields, "Items", stacks_to_items_nbt(&slots));
-        anvil_put(
-            fields,
-            "BurnTime",
-            AnvilNbt::Short(fr.burn_left.clamp(0, i32::from(i16::MAX)) as i16),
-        );
-        anvil_put(
-            fields,
-            "CookTime",
-            AnvilNbt::Short(fr.progress.clamp(0, i32::from(i16::MAX)) as i16),
-        );
-        // Vanilla `saveAdditional` keys: `CookTimeTotal`, `Xp`, and the
-        // per-recipe smelt ledger. `RecipesUsed` itself is keyed by recipe id
-        // strings the u64 ledger keys cannot reproduce, so the ledger rides
-        // under a Megu key vanilla ignores rather than writing malformed ids.
-        anvil_put(fields, "CookTimeTotal", AnvilNbt::Int(fr.cook_total));
-        if fr.xp > 0.0 {
-            anvil_put(fields, "Xp", AnvilNbt::Float(fr.xp.to_bits()));
-        }
-        let ledger = furnace_xp_ledger((dim, x, y, z));
-        if !ledger.is_empty() {
-            anvil_put(
-                fields,
-                "MeguXpUsed",
-                anvil_list(
-                    ledger
-                        .iter()
-                        .map(|&(key, count, xp)| {
-                            anvil_obj(&[
-                                ("k", AnvilNbt::Long(key as i64)),
-                                ("count", AnvilNbt::Int(count as i32)),
-                                ("xp", AnvilNbt::Float(xp.to_bits())),
-                            ])
-                        })
-                        .collect(),
-                ),
-            );
-        }
-        items_at.insert((x, y, z));
     }
 }
 
@@ -5582,45 +5523,13 @@ fn flush_single_chunk_to_anvil_dir_outcome(
         };
         match ContainerKind::for_block(id) {
             Some(ContainerKind::Furnace) => {
-                anvil_lock(furnaces()).insert(
-                    key,
-                    Furnace {
-                        input: slots.get(&0).cloned().unwrap_or_default(),
-                        fuel: slots.get(&1).cloned().unwrap_or_default(),
-                        output: slots.get(&2).cloned().unwrap_or_default(),
-                        burn_left: anvil_num(entity, "BurnTime", 0) as i32,
-                        lit_duration: fuel_ticks(slots.get(&1).map_or(0, |s| s.0)),
-                        cook_total: 0,
-                        progress: anvil_num(entity, "CookTime", 0) as i32,
-                        dirty: false,
-                        xp: 0.0,
-                        recipe_cache: CachedLookup::default(),
-                        fuel_cache: CachedLookup::default(),
-                    },
-                );
-                // `CookTimeTotal`, `Xp`, and the `MeguXpUsed` ledger land on the
-                // record just placed; absent keys restore the zero defaults.
-                let ledger = match entity.get("MeguXpUsed") {
-                    Some(AnvilNbt::List(_, items)) => items
-                        .iter()
-                        .filter_map(|item| {
-                            Some((
-                                anvil_i64(item, "k")? as u64,
-                                anvil_num(item, "count", 0) as u32,
-                                anvil_f32(item, "xp")?,
-                            ))
-                        })
-                        .collect(),
-                    _ => Vec::new(),
-                };
-                restore_furnace_extras(
-                    key,
-                    anvil_i32(entity, "CookTimeTotal").unwrap_or(0),
-                    anvil_f32(entity, "Xp").unwrap_or(0.0),
-                    ledger,
-                );
-                wake_furnace_at(key.0, key.1, key.2, key.3);
-                true
+                if let Some(be) = BlockEntity::from_anvil_nbt(entity) {
+                    anvil_lock(unified_block_entities()).insert(key, be);
+                    wake_furnace_at(key.0, key.1, key.2, key.3);
+                    true
+                } else {
+                    false
+                }
             }
             Some(_) => {
                 anvil_lock(chests()).insert(ContainerKey::Block(key), slots);
@@ -8935,7 +8844,7 @@ mod anvil_container_save_tests {
         world: HashMap<DimChunkKey, HashMap<u32, u32>>,
         block_entities: HashMap<DimBlockPos, AnvilNbt>,
         chests: HashMap<ContainerKey, HashMap<i16, Stack>>,
-        furnaces: Vec<(DimBlockPos, Furnace)>,
+        furnaces: Vec<(DimBlockPos, UnifiedFurnaceBe)>,
         pending_loot: HashMap<DimBlockPos, PendingBlockLoot>,
         persisted: HashMap<AnvilPersistedKey, u64>,
         _world: std::sync::MutexGuard<'static, ()>,
@@ -8952,11 +8861,12 @@ mod anvil_container_save_tests {
             let world_cells = world().snapshot();
             let block_entities = anvil_lock(anvil_block_entities()).clone();
             let saved_chests = anvil_lock(chests()).clone();
-            // `Furnace` carries memo tables, not state: rebuild the record
-            // around the three stacks and the two counters on the way back.
-            let saved_furnaces: Vec<(DimBlockPos, Furnace)> = anvil_lock(furnaces())
+            let saved_furnaces: Vec<(DimBlockPos, UnifiedFurnaceBe)> = anvil_lock(unified_block_entities())
                 .iter()
-                .map(|(&key, furnace)| (key, clone_furnace_for_footer(furnace)))
+                .filter_map(|(&key, entity)| match entity {
+                    BlockEntity::Furnace(entry) => Some((key, entry.clone())),
+                    _ => None,
+                })
                 .collect();
             let pending_loot = anvil_lock(pending_block_loot()).clone();
             let persisted = anvil_lock(anvil_persisted_hashes()).clone();
@@ -8973,7 +8883,7 @@ mod anvil_container_save_tests {
             world().clear();
             anvil_lock(anvil_block_entities()).clear();
             anvil_lock(chests()).clear();
-            anvil_lock(furnaces()).clear();
+            anvil_lock(unified_block_entities()).retain(|_, e| !matches!(e, BlockEntity::Furnace(_)));
             anvil_lock(pending_block_loot()).clear();
             anvil_lock(anvil_persisted_hashes()).clear();
             fixture
@@ -8986,10 +8896,11 @@ mod anvil_container_save_tests {
             *anvil_lock(anvil_block_entities()) = std::mem::take(&mut self.block_entities);
             *anvil_lock(chests()) = std::mem::take(&mut self.chests);
             {
-                // Scoped so the furnace guard is gone before the next store.
-                let mut store = anvil_lock(furnaces());
-                store.clear();
-                store.extend(std::mem::take(&mut self.furnaces));
+                let mut store = anvil_lock(unified_block_entities());
+                store.retain(|_, e| !matches!(e, BlockEntity::Furnace(_)));
+                for (key, entry) in std::mem::take(&mut self.furnaces) {
+                    store.insert(key, BlockEntity::Furnace(entry));
+                }
             }
             *anvil_lock(pending_block_loot()) = std::mem::take(&mut self.pending_loot);
             *anvil_lock(anvil_persisted_hashes()) = std::mem::take(&mut self.persisted);
@@ -9103,7 +9014,7 @@ mod anvil_container_save_tests {
         ]);
         anvil_lock(chests()).insert(ContainerKey::Block(chest_pos), chest_slots.clone());
         anvil_lock(chests()).insert(ContainerKey::Block(shulker_pos), shulker_slots.clone());
-        anvil_lock(furnaces()).insert(furnace_pos, furnace);
+        anvil_lock(unified_block_entities()).insert_furnace(furnace_pos, furnace);
 
         let summary = live_anvil_save_dir(&dir).expect("full save succeeds");
         assert!(summary.chunks_written >= 1, "the dirty chunk reached disk");
@@ -9119,11 +9030,10 @@ mod anvil_container_save_tests {
             Some(&shulker_slots),
             "a save must not consume the live shulker box"
         );
-        let kept = clone_furnace_for_footer(
-            anvil_lock(furnaces())
-                .get(&furnace_pos)
-                .expect("a save must not consume the live furnace"),
-        );
+        let kept = anvil_lock(unified_block_entities())
+            .furnace(furnace_pos)
+            .expect("a save must not consume the live furnace")
+            .clone();
         assert_eq!((kept.input, kept.fuel, kept.output), (raw_iron_id, coal_id, ingot_id));
         assert_eq!((kept.burn_left, kept.progress), (120, 45));
 
@@ -9235,7 +9145,7 @@ mod anvil_container_save_tests {
         furnace.fuel = (coal, 2, Vec::new());
         furnace.burn_left = 90;
         furnace.progress = 12;
-        anvil_lock(furnaces()).insert(furnace_pos, furnace);
+        anvil_lock(unified_block_entities()).insert_furnace(furnace_pos, furnace);
 
         let report = export_anvil_world(&dir).expect("export succeeds");
         assert_eq!(report.chunks_written, 1);

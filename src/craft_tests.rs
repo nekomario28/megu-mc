@@ -336,7 +336,7 @@ fn furnace_output_number_key_preserves_occupied_hotbar() {
 
     play_c2s_window_click_mode2(&me, 2, 0);
     assert_eq!(me.inv.lock().unwrap_or_else(|e| e.into_inner()).get(&36), Some(&held));
-    furnaces().lock().unwrap_or_else(|e| e.into_inner()).get_mut(&pos).unwrap().output = ingot.clone();
+    unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).furnace_mut(pos).unwrap().output = ingot.clone();
     play_c2s_window_click_mode2(&me, 2, 0);
     assert_eq!(me.inv.lock().unwrap_or_else(|e| e.into_inner()).get(&36), Some(&held));
     assert_eq!(furnace_slot_snapshot_dim(pos.0, (pos.1, pos.2, pos.3))[2], ingot);
@@ -344,7 +344,7 @@ fn furnace_output_number_key_preserves_occupied_hotbar() {
     play_c2s_window_click_mode2(&me, 2, 1);
     assert_eq!(me.inv.lock().unwrap_or_else(|e| e.into_inner()).get(&37), Some(&ingot));
     assert_eq!(furnace_slot_snapshot_dim(pos.0, (pos.1, pos.2, pos.3))[2], Stack::default());
-    furnaces().lock().unwrap_or_else(|e| e.into_inner()).remove(&pos);
+    unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).remove_furnace(pos);
     remove_furnace_at(pos.0, pos.1, pos.2, pos.3);
 }
 
@@ -576,7 +576,7 @@ mod container_click_wire_tests {
         let fp: DimBlockPos = (DimId::Overworld, 11, 70, 11);
         *me.open_furnace.lock().unwrap_or_else(|e| e.into_inner()) = Some(fp);
         let cooked = name_to_item("cooked_beef").unwrap();
-        furnaces().lock().unwrap_or_else(|e| e.into_inner()).insert(
+        unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).insert_furnace(
             fp,
             Furnace {
                 output: (cooked, 64, Vec::new()),
@@ -596,14 +596,14 @@ mod container_click_wire_tests {
         );
         assert_eq!(inv_stack(&me, 9), None);
         assert!(
-            furnaces()
+            unified_block_entities()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .get(&fp)
+                .furnace(fp)
                 .is_none_or(|f| f.output.1 == 0),
             "the output slot drains once everything fits"
         );
-        furnaces().lock().unwrap_or_else(|e| e.into_inner()).remove(&fp);
+        unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).remove_furnace(fp);
     }
 
     #[test]
@@ -626,16 +626,16 @@ mod container_click_wire_tests {
         window_click(&me, 2, 1, 0, 0);
         assert_eq!(cursor(&me), (dirt, 5, Vec::new()));
         {
-            let fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
-            assert_eq!(fs.get(&fp).map(|f| f.fuel.1).unwrap_or(0), 0);
+            let fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(fs.furnace(fp).map(|f| f.fuel.1).unwrap_or(0), 0);
         }
 
         // The empty bucket is placeable but `getMaxStackSize` caps it at one.
         *me.cursor.lock().unwrap_or_else(|e| e.into_inner()) = (bucket, 2, Vec::new());
         window_click(&me, 2, 1, 0, 0);
         {
-            let fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
-            assert_eq!(fs.get(&fp).map(|f| f.fuel.clone()), Some((bucket, 1, Vec::new())));
+            let fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(fs.furnace(fp).map(|f| f.fuel.clone()), Some((bucket, 1, Vec::new())));
         }
         assert_eq!(cursor(&me), (bucket, 1, Vec::new()));
 
@@ -643,13 +643,13 @@ mod container_click_wire_tests {
         *me.cursor.lock().unwrap_or_else(|e| e.into_inner()) = (lava_bucket, 1, Vec::new());
         window_click(&me, 2, 1, 0, 0);
         {
-            let fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
+            let fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
             // Different item: the carried stack (count 1) fits the slot max,
             // so vanilla swaps — bucket goes to the cursor, lava to the slot.
-            assert_eq!(fs.get(&fp).map(|f| f.fuel.0), Some(lava_bucket));
+            assert_eq!(fs.furnace(fp).map(|f| f.fuel.0), Some(lava_bucket));
         }
         assert_eq!(cursor(&me).0, bucket);
-        furnaces().lock().unwrap_or_else(|e| e.into_inner()).remove(&fp);
+        unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).remove_furnace(fp);
     }
 
     #[test]

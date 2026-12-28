@@ -1610,6 +1610,84 @@ impl BlockEntityStore {
         }
     }
 
+    pub(crate) fn furnace(&self, pos: DimBlockPos) -> Option<&Furnace> {
+        match self.entries.get(&pos) {
+            Some(BlockEntity::Furnace(entry)) => Some(&entry.furnace),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn furnace_mut(&mut self, pos: DimBlockPos) -> Option<&mut Furnace> {
+        match self.entries.get_mut(&pos) {
+            Some(BlockEntity::Furnace(entry)) => Some(&mut entry.furnace),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn furnace_entry(&self, pos: DimBlockPos) -> Option<&UnifiedFurnaceBe> {
+        match self.entries.get(&pos) {
+            Some(BlockEntity::Furnace(entry)) => Some(entry),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn furnace_entry_mut(&mut self, pos: DimBlockPos) -> Option<&mut UnifiedFurnaceBe> {
+        match self.entries.get_mut(&pos) {
+            Some(BlockEntity::Furnace(entry)) => Some(entry),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn with_furnace_entry_mut<R>(
+        &mut self,
+        pos: DimBlockPos,
+        f: impl FnOnce(&mut UnifiedFurnaceBe) -> R,
+    ) -> Option<R> {
+        if !matches!(self.entries.get(&pos), Some(BlockEntity::Furnace(_))) {
+            self.insert(pos, BlockEntity::Furnace(UnifiedFurnaceBe::default()));
+        }
+        match self.entries.get_mut(&pos) {
+            Some(BlockEntity::Furnace(entry)) => Some(f(entry)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn with_furnace_mut<R>(
+        &mut self,
+        pos: DimBlockPos,
+        f: impl FnOnce(&mut Furnace) -> R,
+    ) -> Option<R> {
+        self.with_furnace_entry_mut(pos, |entry| f(&mut entry.furnace))
+    }
+
+    pub(crate) fn insert_furnace(&mut self, pos: DimBlockPos, furnace: Furnace) {
+        self.insert(
+            pos,
+            BlockEntity::Furnace(UnifiedFurnaceBe {
+                kind: FurnaceBeKind::Furnace,
+                furnace,
+                xp_used: Vec::new(),
+            }),
+        );
+    }
+
+    pub(crate) fn remove_furnace(&mut self, pos: DimBlockPos) -> Option<Furnace> {
+        if !matches!(self.entries.get(&pos), Some(BlockEntity::Furnace(_))) {
+            return None;
+        }
+        match self.remove(pos) {
+            Some(BlockEntity::Furnace(entry)) => Some(entry.furnace),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn furnace_count(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|entity| matches!(entity, BlockEntity::Furnace(_)))
+            .count()
+    }
+
     pub(crate) fn retire_at(&mut self, pos: DimBlockPos) -> Option<RetiredBlockEntity> {
         let entity = self.remove(pos)?;
         let spill_items = entity.break_spill_items();

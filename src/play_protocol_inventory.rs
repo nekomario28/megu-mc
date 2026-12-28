@@ -595,8 +595,14 @@ fn play_c2s_window_click_mode0(
             close_furnace_window(me);
             return PlayPacketControl::Skip;
         }
-        let mut fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
-        let f = fs.entry(fp).or_insert_with(Furnace::empty);
+        let mut fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        if fs.furnace_entry(fp).is_none() {
+            fs.insert_furnace(fp, Furnace::empty());
+        }
+        let Some(entry) = fs.furnace_entry_mut(fp) else {
+            return PlayPacketControl::Skip;
+        };
+        let (f, xp_used) = (&mut entry.furnace, &mut entry.xp_used);
         let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
         let mut cur = me.cursor.lock().unwrap_or_else(|e| e.into_inner());
         let mut furnace_taken: Option<(i64, u8)> = None;
@@ -670,7 +676,7 @@ fn play_c2s_window_click_mode0(
                         let p = me.pos.lock().unwrap_or_else(|e| e.into_inner());
                         *p
                     };
-                    furnace_xp_pop(f, px, py, pz);
+                    furnace_xp_pop(fp.0, f, xp_used, px, py, pz);
                     furnace_taken = Some((out_item, take));
                 }
             } else if slot == 0 || slot == 1 {
@@ -1260,7 +1266,7 @@ fn play_c2s_window_click_mode2(me: &Arc<Client>, slot: i16, btn: u8) -> PlayPack
         if !(0..39).contains(&slot) {
             return PlayPacketControl::Skip;
         }
-        let mut fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
+        let mut fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
         let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
         let mut furnace_swap_taken: Option<(i64, u8)> = None;
         let clicked = if slot >= 3 {
@@ -1268,7 +1274,13 @@ fn play_c2s_window_click_mode2(me: &Arc<Client>, slot: i16, btn: u8) -> PlayPack
             swap_inventory_slots(&mut inv, index, hand_slot);
             inv.get(&index).cloned().unwrap_or_default()
         } else {
-            let furnace = fs.entry(fp).or_insert_with(Furnace::empty);
+            if fs.furnace_entry(fp).is_none() {
+                fs.insert_furnace(fp, Furnace::empty());
+            }
+            let Some(entry) = fs.furnace_entry_mut(fp) else {
+                return PlayPacketControl::Skip;
+            };
+            let (furnace, xp_used) = (&mut entry.furnace, &mut entry.xp_used);
             let hand = inv.get(&hand_slot).cloned().unwrap_or_default();
             let target = match slot {
                 0 => &mut furnace.input,
@@ -1291,7 +1303,7 @@ fn play_c2s_window_click_mode2(me: &Arc<Client>, slot: i16, btn: u8) -> PlayPack
                 furnace.dirty = true;
                 if slot == 2 && inv.contains_key(&hand_slot) {
                     let (x, y, z, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
-                    furnace_xp_pop(furnace, x, y, z);
+                    furnace_xp_pop(fp.0, furnace, xp_used, x, y, z);
                     if let Some(st) = inv.get(&hand_slot) {
                         furnace_swap_taken = Some((st.0, st.1));
                     }
@@ -1303,7 +1315,7 @@ fn play_c2s_window_click_mode2(me: &Arc<Client>, slot: i16, btn: u8) -> PlayPack
         };
         let hand = inv.get(&hand_slot).cloned().unwrap_or_default();
         let sync_snap = (slot < 3).then(|| {
-            let f = fs.get(&fp);
+            let f = fs.furnace(fp);
             let slots = [
                 f.map(|f| f.input.clone()).unwrap_or_default(),
                 f.map(|f| f.fuel.clone()).unwrap_or_default(),
@@ -1600,10 +1612,10 @@ fn play_c2s_window_click_mode6(
             if !(0..39).contains(&slot) {
                 true
             } else if slot < 3 {
-                furnaces()
+                unified_block_entities()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .get(&fp)
+                    .furnace(fp)
                     .map(|f| match slot {
                         0 => f.input.1,
                         1 => f.fuel.1,
@@ -1676,17 +1688,18 @@ fn play_c2s_window_click_mode6(
                     }
                 }
             } else if let Some(fp) = furnace_pos {
-                let mut fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
+                let mut fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
                 let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
                 if forward {
-                    if let Some(f) = fs.get_mut(&fp) {
+                    if let Some(entry) = fs.furnace_entry_mut(fp) {
+                        let (f, xp_used) = (&mut entry.furnace, &mut entry.xp_used);
                         let out_before = f.output.1;
                         pickup_all_pass_stack(&mut f.input, cur, cap, full_pass);
                         pickup_all_pass_stack(&mut f.fuel, cur, cap, full_pass);
                         pickup_all_pass_stack(&mut f.output, cur, cap, full_pass);
                         if f.output.1 < out_before {
                             let (px, py, pz, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
-                            furnace_xp_pop(f, px, py, pz);
+                            furnace_xp_pop(fp.0, f, xp_used, px, py, pz);
                         }
                     }
                 }
@@ -1697,14 +1710,15 @@ fn play_c2s_window_click_mode6(
                 };
                 pickup_all_pass_map(&mut inv, &keys, cur, cap, full_pass);
                 if !forward {
-                    if let Some(f) = fs.get_mut(&fp) {
+                    if let Some(entry) = fs.furnace_entry_mut(fp) {
+                        let (f, xp_used) = (&mut entry.furnace, &mut entry.xp_used);
                         let out_before = f.output.1;
                         pickup_all_pass_stack(&mut f.output, cur, cap, full_pass);
                         pickup_all_pass_stack(&mut f.fuel, cur, cap, full_pass);
                         pickup_all_pass_stack(&mut f.input, cur, cap, full_pass);
                         if f.output.1 < out_before {
                             let (px, py, pz, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
-                            furnace_xp_pop(f, px, py, pz);
+                            furnace_xp_pop(fp.0, f, xp_used, px, py, pz);
                         }
                     }
                 }
@@ -1773,8 +1787,8 @@ fn play_c2s_window_click_mode6(
     }
     if let Some(fp) = furnace_pos {
         let (slots, props) = {
-            let fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
-            let f = fs.get(&fp);
+            let fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let f = fs.furnace(fp);
             (
                 [
                     f.map(|f| f.input.clone()).unwrap_or_default(),
@@ -1944,7 +1958,7 @@ fn play_c2s_window_click_mode14(
         }
         // window: 0 input,1 fuel,2 output | 3..38 inv(key=slot+6)
         let mut furnace_taken_shift: Option<(i64, u8)> = None;
-        let mut fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
+        let mut fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
         let mut inv = me.inv.lock().unwrap_or_else(|e| e.into_inner());
         let cursor_empty = me.cursor.lock().unwrap_or_else(|e| e.into_inner()).1 == 0;
         if (0..39).contains(&slot) && (mode != 4 || cursor_empty) {
@@ -1954,118 +1968,82 @@ fn play_c2s_window_click_mode14(
                         throw!(st);
                     }
                 } else {
-                    let f = fs.entry(fp).or_insert(Furnace {
-                        input: (0, 0, Vec::new()),
-                        fuel: (0, 0, Vec::new()),
-                        output: (0, 0, Vec::new()),
-                        burn_left: 0,
-                        lit_duration: 0,
-                        cook_total: 0,
-                        progress: 0,
-                        dirty: false,
-                        xp: 0.0,
-                        recipe_cache: CachedLookup::default(),
-                        fuel_cache: CachedLookup::default(),
-                    });
-                    let m = if slot == 0 {
-                        &mut f.input
-                    } else if slot == 1 {
-                        &mut f.fuel
-                    } else {
-                        &mut f.output
-                    };
-                    let n = if btn == 0 { 1.min(m.1) } else { m.1 };
-                    if n > 0 {
-                        let st = (m.0, n, m.2.clone());
-                        m.1 -= n;
-                        if m.1 == 0 {
-                            *m = (0, 0, Vec::new());
+                    if fs.furnace_entry(fp).is_none() {
+                        fs.insert_furnace(fp, Furnace::empty());
+                    }
+                    if let Some(entry) = fs.furnace_entry_mut(fp) {
+                        let (f, xp_used) = (&mut entry.furnace, &mut entry.xp_used);
+                        let m = if slot == 0 {
+                            &mut f.input
+                        } else if slot == 1 {
+                            &mut f.fuel
+                        } else {
+                            &mut f.output
+                        };
+                        let n = if btn == 0 { 1.min(m.1) } else { m.1 };
+                        if n > 0 {
+                            let st = (m.0, n, m.2.clone());
+                            m.1 -= n;
+                            if m.1 == 0 {
+                                *m = (0, 0, Vec::new());
+                            }
+                            f.dirty = true;
+                            if slot == 2 {
+                                let (px, py, pz, ..) = {
+                                    let p = me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                                    *p
+                                };
+                                furnace_xp_pop(fp.0, f, xp_used, px, py, pz);
+                                furnace_taken_shift = Some((st.0, st.1));
+                            }
+                            throw!(st);
                         }
-                        f.dirty = true;
-                        if slot == 2 {
-                            let (px, py, pz, ..) = {
-                                let p = me.pos.lock().unwrap_or_else(|e| e.into_inner());
-                                *p
-                            };
-                            furnace_xp_pop(f, px, py, pz);
-                            furnace_taken_shift = Some((st.0, st.1));
-                        }
-                        throw!(st);
                     }
                 }
             } else if slot == 2 {
                 // shift-take output into inventory
-                let f = fs.entry(fp).or_insert(Furnace {
-                    input: (0, 0, Vec::new()),
-                    fuel: (0, 0, Vec::new()),
-                    output: (0, 0, Vec::new()),
-                    burn_left: 0,
-                    lit_duration: 0,
-                    cook_total: 0,
-                    progress: 0,
-                    dirty: false,
-                    xp: 0.0,
-                    recipe_cache: CachedLookup::default(),
-                    fuel_cache: CachedLookup::default(),
-                });
-                if f.output.1 > 0 {
-                    let st = std::mem::take(&mut f.output);
-                    f.dirty = true;
-                    // `AbstractFurnaceMenu.quickMoveStack` slot 2:
-                    // `moveItemStackTo(stack, 3, 39, true)` — the player slots
-                    // scanned in reverse, hotbar first — retried by `doClick`.
-                    let out_item = st.0;
-                    let total = st.1;
-                    let rem = move_to_slots_retry(&mut inv, (9..=44).rev(), st);
-                    let rem_count = rem.1;
-                    let moved = rem_count < total;
-                    if rem_count > 0 {
-                        if let Some(f2) = fs.get_mut(&fp) {
-                            f2.output = rem;
+                if fs.furnace_entry(fp).is_none() {
+                    fs.insert_furnace(fp, Furnace::empty());
+                }
+                if let Some(entry) = fs.furnace_entry_mut(fp) {
+                    let (f, xp_used) = (&mut entry.furnace, &mut entry.xp_used);
+                    if f.output.1 > 0 {
+                        let st = std::mem::take(&mut f.output);
+                        f.dirty = true;
+                        let out_item = st.0;
+                        let total = st.1;
+                        let rem = move_to_slots_retry(&mut inv, (9..=44).rev(), st);
+                        let rem_count = rem.1;
+                        let moved = rem_count < total;
+                        if rem_count > 0 {
+                            f.output = rem;
                         }
-                    }
-                    // `FurnaceResultSlot.onTake` pops the stored xp only when
-                    // the move actually took something.
-                    if moved {
-                        let (px, py, pz, ..) = {
-                            let p = me.pos.lock().unwrap_or_else(|e| e.into_inner());
-                            *p
-                        };
-                        if let Some(f2) = fs.get_mut(&fp) {
-                            furnace_xp_pop(f2, px, py, pz);
+                        if moved {
+                            let (px, py, pz, ..) = {
+                                let p = me.pos.lock().unwrap_or_else(|e| e.into_inner());
+                                *p
+                            };
+                            furnace_xp_pop(fp.0, f, xp_used, px, py, pz);
+                            furnace_taken_shift = Some((out_item, total - rem_count));
                         }
-                        furnace_taken_shift = Some((out_item, total - rem_count));
                     }
                 }
             } else if slot <= 1 {
                 // shift input/fuel -> inv
-                let f = fs.entry(fp).or_insert(Furnace {
-                    input: (0, 0, Vec::new()),
-                    fuel: (0, 0, Vec::new()),
-                    output: (0, 0, Vec::new()),
-                    burn_left: 0,
-                    lit_duration: 0,
-                    cook_total: 0,
-                    progress: 0,
-                    dirty: false,
-                    xp: 0.0,
-                    recipe_cache: CachedLookup::default(),
-                    fuel_cache: CachedLookup::default(),
-                });
-                let m = if slot == 0 { &mut f.input } else { &mut f.fuel };
-                if m.1 > 0 {
-                    let st = std::mem::take(m);
-                    f.dirty = true;
-                    // `AbstractFurnaceMenu.quickMoveStack` slots 0/1:
-                    // `moveItemStackTo(stack, 3, 39, false)` — main inventory
-                    // first — retried by `doClick`.
-                    let rem = move_to_slots_retry(&mut inv, 9..=44, st);
-                    if rem.1 > 0 {
-                        if let Some(f2) = fs.get_mut(&fp) {
+                if fs.furnace_entry(fp).is_none() {
+                    fs.insert_furnace(fp, Furnace::empty());
+                }
+                if let Some(f) = fs.furnace_mut(fp) {
+                    let m = if slot == 0 { &mut f.input } else { &mut f.fuel };
+                    if m.1 > 0 {
+                        let st = std::mem::take(m);
+                        f.dirty = true;
+                        let rem = move_to_slots_retry(&mut inv, 9..=44, st);
+                        if rem.1 > 0 {
                             if slot == 0 {
-                                f2.input = rem
+                                f.input = rem;
                             } else {
-                                f2.fuel = rem
+                                f.fuel = rem;
                             }
                         }
                     }
@@ -2076,78 +2054,66 @@ fn play_c2s_window_click_mode14(
                 // `AbstractFurnaceMenu.quickMoveStack`'s trailing arms.
                 if let Some(st) = inv.get(&(slot + 6)).cloned() {
                     let key = slot + 6;
-                    let f = fs.entry(fp).or_insert(Furnace {
-                        input: (0, 0, Vec::new()),
-                        fuel: (0, 0, Vec::new()),
-                        output: (0, 0, Vec::new()),
-                        burn_left: 0,
-                        lit_duration: 0,
-                        cook_total: 0,
-                        progress: 0,
-                        dirty: false,
-                        xp: 0.0,
-                        recipe_cache: CachedLookup::default(),
-                        fuel_cache: CachedLookup::default(),
-                    });
-                    let kind = furnace_kind_at(fp.0, fp.1, fp.2, fp.3);
-                    let dst: i16 = if cooking_result(kind.recipe_kind(), st.0).is_some() {
-                        0
-                    } else if fuel_ticks(st.0) > 0 {
-                        1
-                    } else {
-                        -1
-                    };
-                    if dst >= 0 {
-                        let m = if dst == 0 { &mut f.input } else { &mut f.fuel };
-                        // `FurnaceFuelSlot.getMaxStackSize` caps an empty
-                        // bucket at one even though the item max is 16.
-                        let slot_cap = if dst == 1 && st.0 == name_to_item("bucket").unwrap_or(-1) {
+                    if fs.furnace_entry(fp).is_none() {
+                        fs.insert_furnace(fp, Furnace::empty());
+                    }
+                    if let Some(f) = fs.furnace_mut(fp) {
+                        let kind = furnace_kind_at(fp.0, fp.1, fp.2, fp.3);
+                        let dst: i16 = if cooking_result(kind.recipe_kind(), st.0).is_some() {
+                            0
+                        } else if fuel_ticks(st.0) > 0 {
                             1
                         } else {
-                            item_stack_max(st.0, &st.2).min(255) as u8
+                            -1
                         };
-                        let fits = m.1 == 0
-                            || (m.0 == st.0 && m.2 == st.2 && (m.1 as i64) < i64::from(slot_cap));
-                        if fits {
-                            inv.remove(&key);
-                            let t = if m.1 == 0 {
-                                slot_cap.min(st.1)
+                        if dst >= 0 {
+                            let m = if dst == 0 { &mut f.input } else { &mut f.fuel };
+                            let slot_cap = if dst == 1 && st.0 == name_to_item("bucket").unwrap_or(-1) {
+                                1
                             } else {
-                                (slot_cap - m.1).min(st.1)
+                                item_stack_max(st.0, &st.2).min(255) as u8
                             };
-                            if m.1 == 0 {
-                                *m = (st.0, t, st.2.clone());
-                            } else {
-                                m.1 += t;
+                            let fits = m.1 == 0
+                                || (m.0 == st.0 && m.2 == st.2 && (m.1 as i64) < i64::from(slot_cap));
+                            if fits {
+                                inv.remove(&key);
+                                let t = if m.1 == 0 {
+                                    slot_cap.min(st.1)
+                                } else {
+                                    (slot_cap - m.1).min(st.1)
+                                };
+                                if m.1 == 0 {
+                                    *m = (st.0, t, st.2.clone());
+                                } else {
+                                    m.1 += t;
+                                }
+                                f.dirty = true;
+                                if dst == 0 {
+                                    f.progress = 0;
+                                    f.cook_total = furnace_total_ticks(fp, f.input.0);
+                                }
+                                if t < st.1 {
+                                    inv.insert(key, (st.0, st.1 - t, st.2));
+                                }
                             }
-                            f.dirty = true;
-                            if dst == 0 {
-                                f.progress = 0;
-                                f.cook_total = furnace_total_ticks(fp, f.input.0);
-                            }
-                            if t < st.1 {
-                                inv.insert(key, (st.0, st.1 - t, st.2));
-                            }
-                        }
-                    } else {
-                        inv.remove(&key);
-                        let other: std::ops::RangeInclusive<i16> = if (9..=35).contains(&key) {
-                            36..=44
                         } else {
-                            9..=35
-                        };
-                        // The trailing `moveItemStackTo` arm is retried by
-                        // `doClick` like every other quick-move pass.
-                        let rem = move_to_slots_retry(&mut inv, other, st);
-                        if rem.1 > 0 {
-                            inv.insert(key, rem);
+                            inv.remove(&key);
+                            let other: std::ops::RangeInclusive<i16> = if (9..=35).contains(&key) {
+                                36..=44
+                            } else {
+                                9..=35
+                            };
+                            let rem = move_to_slots_retry(&mut inv, other, st);
+                            if rem.1 > 0 {
+                                inv.insert(key, rem);
+                            }
                         }
                     }
                 }
             }
             let cur_st = if slot >= 3 {
                 inv.get(&(slot + 6)).cloned().unwrap_or((0, 0, Vec::new()))
-            } else if let Some(f2) = fs.get(&fp) {
+            } else if let Some(f2) = fs.furnace(fp) {
                 match slot {
                     0 => f2.input.clone(),
                     1 => f2.fuel.clone(),
@@ -2157,11 +2123,11 @@ fn play_c2s_window_click_mode14(
                 (0, 0, Vec::new())
             };
             let slots = [
-                fs.get(&fp).map(|f| f.input.clone()).unwrap_or_default(),
-                fs.get(&fp).map(|f| f.fuel.clone()).unwrap_or_default(),
-                fs.get(&fp).map(|f| f.output.clone()).unwrap_or_default(),
+                fs.furnace(fp).map(|f| f.input.clone()).unwrap_or_default(),
+                fs.furnace(fp).map(|f| f.fuel.clone()).unwrap_or_default(),
+                fs.furnace(fp).map(|f| f.output.clone()).unwrap_or_default(),
             ];
-            let props = fs.get(&fp).map_or((0, 0, 0, 0), |f| {
+            let props = fs.furnace(fp).map_or((0, 0, 0, 0), |f| {
                 (f.burn_left, f.lit_duration, f.progress, f.cook_total)
             });
             drop(inv);
@@ -2520,8 +2486,8 @@ fn open_window_slot_stack(me: &Client, slot: i16) -> Option<Stack> {
                     .unwrap_or_else(empty),
             );
         }
-        let furnaces = furnaces().lock().unwrap_or_else(|e| e.into_inner());
-        return Some(match furnaces.get(&fp) {
+        let store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        return Some(match store.furnace(fp) {
             Some(furnace) => match slot {
                 0 => furnace.input.clone(),
                 1 => furnace.fuel.clone(),

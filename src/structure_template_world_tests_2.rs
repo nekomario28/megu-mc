@@ -127,11 +127,11 @@ fn loot_table_chest_and_decorative_block_entities_place_and_materialize() {
         crate::chests().lock().unwrap_or_else(|e| e.into_inner()).get(&crate::ContainerKey::ow((4, 70, 4))).cloned(),
         Some(expected_loot)
     );
-    assert!(crate::furnaces().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&crate::ow_block((5, 70, 4))));
+    assert!(crate::unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).furnace(crate::ow_block((5, 70, 4))).is_some());
     crate::chests().lock().unwrap_or_else(|e| e.into_inner()).remove(&crate::ContainerKey::ow((4, 70, 4)));
     crate::pending_block_loot().lock().unwrap_or_else(|e| e.into_inner()).remove(&crate::ow_block((4, 70, 4)));
     crate::pending_block_loot().lock().unwrap_or_else(|e| e.into_inner()).remove(&crate::ow_block((7, 70, 4)));
-    crate::furnaces().lock().unwrap_or_else(|e| e.into_inner()).remove(&crate::ow_block((5, 70, 4)));
+    crate::unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).remove_furnace(crate::ow_block((5, 70, 4)));
 }
 
 #[test]

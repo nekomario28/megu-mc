@@ -13,16 +13,20 @@ use super::*;
 /// furnace due queue so sleeping furnaces re-resolve under the new content. A
 /// test that writes them directly must say so too, or it would be asserting that
 /// a cache observes content it has no way to know changed. Callers must not hold
-/// the `furnaces()` lock: the rebuild reads it.
+/// the `unified_block_entities()` lock: the rebuild reads it.
 fn pack_changed() {
     CONTENT_REVISION.fetch_add(1, Ordering::Relaxed);
     rebuild_furnace_due_queue();
 }
 
 fn reference_tick() {
-    let mut fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
+    let mut fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
     let mut dirty_pos: Vec<(i32, i32, i32)> = Vec::new();
-    for (pos, f) in fs.iter_mut() {
+    for (pos, entity) in fs.iter_mut() {
+        let BlockEntity::Furnace(entry) = entity else {
+            continue;
+        };
+        let f = &mut entry.furnace;
         if !is_warm(pos.1, pos.3) {
             continue;
         }
@@ -170,17 +174,20 @@ fn run(scenario: usize, tick: fn()) -> Vec<Frame> {
     json_smelts().lock().unwrap_or_else(|e| e.into_inner()).clear();
     item_tags().lock().unwrap_or_else(|e| e.into_inner()).remove("test:smelt");
     test_region_warm_insert((0, 0));
-    furnaces().lock().unwrap_or_else(|e| e.into_inner()).clear();
-    furnaces().lock().unwrap_or_else(|e| e.into_inner()).insert(pos, new_furnace());
+    {
+        let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        store.retain(|_, e| !matches!(e, BlockEntity::Furnace(_)));
+        store.insert_furnace(pos, new_furnace());
+    }
     let mut trace = Vec::new();
     // 160 ticks was 40s at 4TPS; the same 40s is 800 ticks at 20TPS.
     for time in 0..server_ticks(2000) as usize {
-        // `pack_changed` re-reads `furnaces()`, so it must run after the lock
+        // `pack_changed` re-reads `unified_block_entities()`, so it must run after the lock
         // is released; at most one pack change fires per iteration.
         let mut pack_dirty = false;
         {
-            let mut fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
-            let f = fs.get_mut(&pos).unwrap();
+            let mut fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let f = fs.furnace_mut(pos).unwrap();
             if time == server_ticks(50) as usize {
                 f.input = (if scenario == 2 { diamond } else { iron }, 3, Vec::new());
                 f.fuel = (coal, 1, Vec::new());
@@ -244,8 +251,8 @@ fn run(scenario: usize, tick: fn()) -> Vec<Frame> {
         // full-scan tick this replaces observed every change unconditionally.
         wake_furnace_at(pos.0, pos.1, pos.2, pos.3);
         tick();
-        let fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
-        let f = fs.get(&pos).unwrap();
+        let fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        let f = fs.furnace(pos).unwrap();
         trace.push(Frame {
             input: f.input.clone(),
             fuel: f.fuel.clone(),
@@ -333,7 +340,10 @@ fn cached_tick_matches_v237_with_input_output_recipe_and_tag_changes() {
             );
         }
     }
-    furnaces().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    unified_block_entities()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|_, e| !matches!(e, BlockEntity::Furnace(_)));
     json_smelts().lock().unwrap_or_else(|e| e.into_inner()).clear();
     item_tags().lock().unwrap_or_else(|e| e.into_inner()).remove("test:smelt");
     test_region_warm_remove(&(0, 0));
@@ -365,22 +375,28 @@ fn nether_furnace_ticks_and_keeps_its_dimension_key() {
     let input = name_to_item("raw_iron").unwrap();
     let coal = name_to_item("coal").unwrap();
     test_region_warm_insert((0, 0));
-    furnaces().lock().unwrap_or_else(|e| e.into_inner()).clear();
-    let mut furnace = new_furnace();
-    furnace.input = (input, 1, Vec::new());
-    furnace.fuel = (coal, 1, Vec::new());
-    furnaces().lock().unwrap_or_else(|e| e.into_inner()).insert(pos, furnace);
+    {
+        let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        store.retain(|_, e| !matches!(e, BlockEntity::Furnace(_)));
+        let mut furnace = new_furnace();
+        furnace.input = (input, 1, Vec::new());
+        furnace.fuel = (coal, 1, Vec::new());
+        store.insert_furnace(pos, furnace);
+    }
     wake_furnace_at(dim, 0, 70, 0);
 
     furnace_tick();
 
-    let guard = furnaces().lock().unwrap_or_else(|e| e.into_inner());
-    let furnace = guard.get(&pos).unwrap();
+    let guard = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+    let furnace = guard.furnace(pos).unwrap();
     assert_eq!(furnace.progress, 1);
     assert_eq!(furnace.output, (0, 0, Vec::new()));
-    assert!(guard.get(&ow_block((0, 70, 0))).is_none());
+    assert!(guard.furnace(ow_block((0, 70, 0))).is_none());
     drop(guard);
-    furnaces().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    unified_block_entities()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|_, e| !matches!(e, BlockEntity::Furnace(_)));
     furnace_due_queue()
         .lock()
         .unwrap_or_else(|e| e.into_inner())

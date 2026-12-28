@@ -2310,7 +2310,19 @@ fn furnace(input_count: u8) -> Furnace {
 fn game_tick_progresses_warm_furnace_and_keeps_cold_furnace_unchanged() {
     let _world_guard = world_guard();
     let _snapshot = WorldSnapshot::take();
-    let old_furnaces = std::mem::take(&mut *furnaces().lock().unwrap_or_else(|e| e.into_inner()));
+    let old_furnaces: Vec<(DimBlockPos, UnifiedFurnaceBe)> = {
+        let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<DimBlockPos> = store
+            .iter()
+            .filter_map(|(&k, e)| matches!(e, BlockEntity::Furnace(_)).then_some(k))
+            .collect();
+        keys.into_iter()
+            .filter_map(|k| match store.remove(k) {
+                Some(BlockEntity::Furnace(f)) => Some((k, f)),
+                _ => None,
+            })
+            .collect()
+    };
     let old_forced = std::mem::take(&mut *forceloaded().lock().unwrap_or_else(|e| e.into_inner()));
     let (old_hot, old_warm) = test_region();
     let old_tick = TICK.swap(1, Ordering::Relaxed);
@@ -2320,14 +2332,17 @@ fn game_tick_progresses_warm_furnace_and_keeps_cold_furnace_unchanged() {
     forceloaded().lock().unwrap_or_else(|e| e.into_inner()).insert((0, 0));
     let warm_pos = (0, 70, 0);
     let cold_pos = (1600, 70, 1600);
-    furnaces().lock().unwrap_or_else(|e| e.into_inner()).insert(ow_block(warm_pos), furnace(2));
-    furnaces().lock().unwrap_or_else(|e| e.into_inner()).insert(ow_block(cold_pos), furnace(2));
+    {
+        let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        store.insert_furnace(ow_block(warm_pos), furnace(2));
+        store.insert_furnace(ow_block(cold_pos), furnace(2));
+    }
     rebuild_furnace_due_queue();
     game_tick(|_, tick| tick());
     let actual = {
-        let fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
-        let hot = &fs[&ow_block(warm_pos)];
-        let cold = &fs[&ow_block(cold_pos)];
+        let fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        let hot = fs.furnace(ow_block(warm_pos)).unwrap();
+        let cold = fs.furnace(ow_block(cold_pos)).unwrap();
         (
             hot.progress,
             hot.burn_left,
@@ -2342,7 +2357,13 @@ fn game_tick_progresses_warm_furnace_and_keeps_cold_furnace_unchanged() {
         TICK_IDX.load(Ordering::Relaxed),
         WORLD_TIME.load(Ordering::Relaxed),
     );
-    *furnaces().lock().unwrap_or_else(|e| e.into_inner()) = old_furnaces;
+    {
+        let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        store.retain(|_, e| !matches!(e, BlockEntity::Furnace(_)));
+        for (k, f) in old_furnaces {
+            store.insert(k, BlockEntity::Furnace(f));
+        }
+    }
     rebuild_furnace_due_queue();
     *forceloaded().lock().unwrap_or_else(|e| e.into_inner()) = old_forced;
     set_test_region(old_hot, old_warm);
@@ -3226,7 +3247,10 @@ fn profile_game_tick() {
         ("drop_pile", 1, 0, false),
     ] {
         actors().lock().unwrap_or_else(|e| e.into_inner()).clear();
-        furnaces().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        unified_block_entities()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, e| !matches!(e, BlockEntity::Furnace(_)));
         forceloaded().lock().unwrap_or_else(|e| e.into_inner()).clear();
         drops().lock().unwrap_or_else(|e| e.into_inner()).clear();
         xps().lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -3353,10 +3377,13 @@ fn profile_game_tick() {
             );
         }
         for i in 0..machines {
-            furnaces().lock().unwrap_or_else(|e| e.into_inner()).insert(
-                ow_block((i % 16, 70 + i / 256, (i / 16) % 16)),
-                furnace(if active { 64 } else { 0 }),
-            );
+            unified_block_entities()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert_furnace(
+                    ow_block((i % 16, 70 + i / 256, (i / 16) % 16)),
+                    furnace(if active { 64 } else { 0 }),
+                );
         }
         rebuild_furnace_due_queue();
         for _ in 0..100 {
@@ -3382,8 +3409,12 @@ fn profile_game_tick() {
             // Assert the machines actually ran, so a faster measurement cannot be
             // a stage that silently stopped doing work. The counts themselves are
             // cadence dependent, so bound them rather than pin them.
-            let fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
-            for f in fs.values() {
+            let fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            for (_, entity) in fs.iter() {
+                let BlockEntity::Furnace(entry) = entity else {
+                    continue;
+                };
+                let f = &entry.furnace;
                 assert_eq!(
                     (
                         f.output.1 > 0,

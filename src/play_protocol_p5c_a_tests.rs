@@ -675,36 +675,45 @@
         let input = name_to_item("raw_iron").unwrap();
         let coal = name_to_item("coal").unwrap();
         test_region_warm_insert((0, 0));
-        furnaces().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        unified_block_entities()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, e| !matches!(e, BlockEntity::Furnace(_)));
         for dim in [DimId::Nether, DimId::End] {
-            furnaces().lock().unwrap_or_else(|e| e.into_inner()).insert(
-                (dim, 0, 70, 0),
-                Furnace {
-                    input: (input, 1, Vec::new()),
-                    fuel: (coal, 1, Vec::new()),
-                    output: (0, 0, Vec::new()),
-                    burn_left: 0,
-                    lit_duration: 0,
-                    cook_total: 0,
-                    progress: 0,
-                    dirty: false,
-                    xp: 0.0,
-                    recipe_cache: CachedLookup::default(),
-                    fuel_cache: CachedLookup::default(),
-                },
-            );
+            unified_block_entities()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert_furnace(
+                    (dim, 0, 70, 0),
+                    Furnace {
+                        input: (input, 1, Vec::new()),
+                        fuel: (coal, 1, Vec::new()),
+                        output: (0, 0, Vec::new()),
+                        burn_left: 0,
+                        lit_duration: 0,
+                        cook_total: 0,
+                        progress: 0,
+                        dirty: false,
+                        xp: 0.0,
+                        recipe_cache: CachedLookup::default(),
+                        fuel_cache: CachedLookup::default(),
+                    },
+                );
             wake_furnace_at(dim, 0, 70, 0);
         }
         furnace_tick();
-        let guard = furnaces().lock().unwrap_or_else(|e| e.into_inner());
+        let guard = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
         for dim in [DimId::Nether, DimId::End] {
             let furnace = guard
-                .get(&(dim, 0, 70, 0))
+                .furnace((dim, 0, 70, 0))
                 .unwrap_or_else(|| panic!("{dim:?} furnace must keep its key"));
             assert_eq!(furnace.progress, 1, "{dim:?} furnace must tick");
         }
         drop(guard);
-        furnaces().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        unified_block_entities()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, e| !matches!(e, BlockEntity::Furnace(_)));
         furnace_due_queue()
             .lock()
             .unwrap_or_else(|e| e.into_inner())

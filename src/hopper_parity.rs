@@ -15,8 +15,8 @@ fn hopper_double_chest_halves(dim: DimId, pos: BlockPos) -> Option<(BlockPos, Bl
 /// `canTakeItemThroughFace` exposes slot 1 to the DOWN face only while it
 /// holds a `bucket` or `water_bucket`.
 fn hopper_furnace_peek_slot(pos: DimBlockPos, slot: u8) -> Option<(i64, Comps)> {
-    let fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
-    let furnace = fs.get(&pos)?;
+    let store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+    let furnace = store.furnace(pos)?;
     match slot {
         2 if furnace.output.1 > 0 => Some((furnace.output.0, furnace.output.2.clone())),
         1 if furnace_fuel_take_ok(&furnace.fuel) => {
@@ -30,8 +30,8 @@ fn hopper_furnace_peek_slot(pos: DimBlockPos, slot: u8) -> Option<(i64, Comps)> 
 /// after the peeked item was accepted by the hopper, so a refused `addItem`
 /// never consumes the furnace slot.
 fn hopper_pull_furnace_slot(pos: DimBlockPos, slot: u8) -> Option<(i64, Comps)> {
-    let mut fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
-    let furnace = fs.get_mut(&pos)?;
+    let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+    let furnace = store.furnace_mut(pos)?;
     let take_output = slot == 2 && furnace.output.1 > 0;
     let take_fuel = slot == 1 && furnace_fuel_take_ok(&furnace.fuel);
     if !take_output && !take_fuel {
@@ -47,7 +47,7 @@ fn hopper_pull_furnace_slot(pos: DimBlockPos, slot: u8) -> Option<(i64, Comps)> 
     if target.1 == 0 {
         *target = (0, 0, Vec::new());
     }
-    drop(fs);
+    drop(store);
     wake_furnace_at(pos.0, pos.1, pos.2, pos.3);
     hopper_furnace_sync(pos);
     Some(result)
@@ -124,7 +124,7 @@ mod lane3_fix8_hopper_parity_tests {
 
     struct Saved {
         chests: HashMap<ContainerKey, HashMap<i16, Stack>>,
-        furnaces: HashMap<DimBlockPos, Furnace>,
+        furnaces: Vec<(DimBlockPos, UnifiedFurnaceBe)>,
         furnace_due: tick_queue::DueMachineQueue<DimBlockPos>,
         drops: Vec<Drop>,
         drop_dims: HashMap<i32, DimId>,
@@ -138,7 +138,19 @@ mod lane3_fix8_hopper_parity_tests {
     fn save() -> Saved {
         // One let binding per store so no two global locks are held at once.
         let chests = std::mem::take(&mut *chests().lock().unwrap_or_else(|e| e.into_inner()));
-        let furnaces = std::mem::take(&mut *furnaces().lock().unwrap_or_else(|e| e.into_inner()));
+        let furnaces = {
+            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let keys: Vec<DimBlockPos> = store
+                .iter()
+                .filter_map(|(&k, e)| matches!(e, BlockEntity::Furnace(_)).then_some(k))
+                .collect();
+            keys.into_iter()
+                .filter_map(|k| match store.remove(k) {
+                    Some(BlockEntity::Furnace(f)) => Some((k, f)),
+                    _ => None,
+                })
+                .collect()
+        };
         let furnace_due = std::mem::replace(
             &mut *furnace_due_queue()
                 .lock()
@@ -180,7 +192,13 @@ mod lane3_fix8_hopper_parity_tests {
 
     fn restore(saved: Saved) {
         *chests().lock().unwrap_or_else(|e| e.into_inner()) = saved.chests;
-        *furnaces().lock().unwrap_or_else(|e| e.into_inner()) = saved.furnaces;
+        {
+            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            store.retain(|_, e| !matches!(e, BlockEntity::Furnace(_)));
+            for (k, f) in saved.furnaces {
+                store.insert(k, BlockEntity::Furnace(f));
+            }
+        }
         *furnace_due_queue().lock().unwrap_or_else(|e| e.into_inner()) = saved.furnace_due;
         *drops().lock().unwrap_or_else(|e| e.into_inner()) = saved.drops;
         *drop_dims().lock().unwrap_or_else(|e| e.into_inner()) = saved.drop_dims;
@@ -375,10 +393,10 @@ mod lane3_fix8_hopper_parity_tests {
             furnace_pos.2,
             name_to_state("furnace").expect("furnace state"),
         );
-        furnaces()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(
+            .insert_furnace(
                 (dim, furnace_pos.0, furnace_pos.1, furnace_pos.2),
                 Furnace {
                     output: (ingot, 1, Vec::new()),
@@ -399,9 +417,9 @@ mod lane3_fix8_hopper_parity_tests {
             "the bucket fuel item lands in the hopper"
         );
         {
-            let fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
-            let furnace = fs
-                .get(&(dim, furnace_pos.0, furnace_pos.1, furnace_pos.2))
+            let store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let furnace = store
+                .furnace((dim, furnace_pos.0, furnace_pos.1, furnace_pos.2))
                 .expect("furnace entry");
             assert_eq!(
                 furnace.output,
@@ -412,10 +430,10 @@ mod lane3_fix8_hopper_parity_tests {
         }
 
         // Now reject both slots: neither output nor fuel may be consumed.
-        furnaces()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(
+            .insert_furnace(
                 (dim, furnace_pos.0, furnace_pos.1, furnace_pos.2),
                 Furnace {
                     output: (ingot, 1, Vec::new()),
@@ -427,13 +445,13 @@ mod lane3_fix8_hopper_parity_tests {
             put_container(dim, hopper_pos, slot, (stone, 64, Vec::new()));
         }
         assert!(!hopper_pull_dim(dim, hx, hy, hz));
-        let fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
-        let furnace = fs
-            .get(&(dim, furnace_pos.0, furnace_pos.1, furnace_pos.2))
+        let store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        let furnace = store
+            .furnace((dim, furnace_pos.0, furnace_pos.1, furnace_pos.2))
             .expect("furnace entry");
         assert_eq!(furnace.output, (ingot, 1, Vec::new()));
         assert_eq!(furnace.fuel, (bucket, 1, Vec::new()));
-        drop(fs);
+        drop(store);
         restore(saved);
     }
 }

@@ -15325,10 +15325,10 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                                 .and_then(|v| v.parse().ok())
                                 .unwrap_or(0);
                             if is_furnace_at_dim(dim, bx, by, bz) && s_slot <= 2 {
-                                furnaces()
+                                unified_block_entities()
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
-                                    .get(&(dim, bx, by, bz))
+                                    .furnace((dim, bx, by, bz))
                                     .map(|f| match s_slot {
                                         0 => f.input.clone(),
                                         1 => f.fuel.clone(),
@@ -15790,7 +15790,11 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                             let (sx, sy, sz) = (coord(args[8], ctx.x) as i32, coord(args[9], ctx.y) as i32, coord(args[10], ctx.z) as i32);
                             let s_slot: i16 = args[11].strip_prefix("container.").and_then(|v| v.parse().ok()).unwrap_or(0);
                             if is_furnace_at_dim(dim, sx, sy, sz) && s_slot <= 2 {
-                                furnaces().lock().unwrap_or_else(|e| e.into_inner()).get(&(dim, sx, sy, sz)).map(|f| match s_slot {
+                                unified_block_entities()
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .furnace((dim, sx, sy, sz))
+                                    .map(|f| match s_slot {
                                     0 => f.input.clone(),
                                     1 => f.fuel.clone(),
                                     _ => f.output.clone(),
@@ -15875,14 +15879,10 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                         };
                         let stack = src_stack.unwrap_or((0, 0, Vec::new()));
                         if is_furnace_at_dim(dim, bx, by, bz) && dst_slot <= 2 {
-                            let mut fm = furnaces().lock().unwrap_or_else(|e| e.into_inner());
-                            let f = fm.entry((dim, bx, by, bz)).or_default();
-                            match dst_slot {
-                                0 => f.input = stack,
-                                1 => f.fuel = stack,
-                                _ => f.output = stack,
-                            }
-                            f.dirty = true;
+                            unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).with_furnace_mut((dim, bx, by, bz), |f| {
+                                match dst_slot { 0 => f.input = stack, 1 => f.fuel = stack, _ => f.output = stack }
+                                f.dirty = true;
+                            });
                         } else if breg().is_some_and(|reg| {
                             reg.name_of(block_at_dim(dim, bx, by, bz)) == "minecraft:crafter"
                         }) && (0..9).contains(&dst_slot)
@@ -15979,15 +15979,13 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                         let cnt = raw_cnt.min(u32::from(u8::MAX)) as u8;
                         let key = (bx, by, bz);
                         if is_furnace_at_dim(dim, bx, by, bz) && slot <= 2 {
-                            let mut fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
-                            let f = fs.entry((dim, bx, by, bz)).or_insert(Furnace { input: (0,0,Vec::new()), fuel: (0,0,Vec::new()), output: (0,0,Vec::new()), burn_left: 0, lit_duration: 0, cook_total: 0, progress: 0, dirty: false, xp: 0.0, recipe_cache: CachedLookup::default(), fuel_cache: CachedLookup::default() });
-                            let old_input = f.input.clone();
-                            let cell = match slot { 0 => &mut f.input, 1 => &mut f.fuel, _ => &mut f.output };
-                            *cell = (item, cnt, comps); f.dirty = true;
-                            if slot == 0 {
-                                furnace_input_settled(f, (dim, bx, by, bz), &old_input);
-                            }
-                            drop(fs);
+                            unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).with_furnace_mut((dim, bx, by, bz), |f| {
+                                let old_input = f.input.clone();
+                                let cell = match slot { 0 => &mut f.input, 1 => &mut f.fuel, _ => &mut f.output };
+                                *cell = (item, cnt, comps);
+                                f.dirty = true;
+                                if slot == 0 { furnace_input_settled(f, (dim, bx, by, bz), &old_input); }
+                            });
                             wake_furnace_at(dim, bx, by, bz);
                             wake_comparator_output_signal(dim, (bx, by, bz));
                         } else if breg().is_some_and(|reg| {
@@ -16613,7 +16611,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
             let pearl_n = pearls().lock().unwrap_or_else(|e| e.into_inner()).len();
             let primed_n = primed().lock().unwrap_or_else(|e| e.into_inner()).len();
             let chest_n = chests().lock().unwrap_or_else(|e| e.into_inner()).len();
-            let furnace_n = furnaces().lock().unwrap_or_else(|e| e.into_inner()).len();
+            let furnace_n = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).furnace_count();
             let sign_n = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).sign_count();
             let recipe_n = json_recipes().lock().unwrap_or_else(|e| e.into_inner()).len();
             let tag_n = block_tags().lock().unwrap_or_else(|e| e.into_inner()).len();

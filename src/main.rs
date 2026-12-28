@@ -1709,7 +1709,12 @@ fn environment_time_tick() {
         let pearls_len = { pearls().lock().unwrap_or_else(|e| e.into_inner()).len() };
         let primed_len = { primed().lock().unwrap_or_else(|e| e.into_inner()).len() };
         let chests_len = { chests().lock().unwrap_or_else(|e| e.into_inner()).len() };
-        let furnaces_len = { furnaces().lock().unwrap_or_else(|e| e.into_inner()).len() };
+        let furnaces_len = {
+            unified_block_entities()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .furnace_count()
+        };
         let crops_len = { crops().lock().unwrap_or_else(|e| e.into_inner()).len() };
         let world_len = world().len();
         let inv_len = { inv_store().lock().unwrap_or_else(|e| e.into_inner()).len() };
@@ -14816,29 +14821,20 @@ fn materialize_generation_payloads_for_dim(
                         }
                     }
                     ContainerKind::Furnace => {
-                        let mut store = furnaces().lock().unwrap_or_else(|e| e.into_inner());
-                        let furnace = store.entry((dim, pos.0, pos.1, pos.2)).or_insert(Furnace {
-                            input: (0, 0, Vec::new()),
-                            fuel: (0, 0, Vec::new()),
-                            output: (0, 0, Vec::new()),
-                            burn_left: 0,
-                            lit_duration: 0,
-                            cook_total: 0,
-                            progress: 0,
-                            dirty: false,
-                            xp: 0.0,
-                            recipe_cache: CachedLookup::default(),
-                            fuel_cache: CachedLookup::default(),
-                        });
-                        for (slot, stack) in container_slots {
-                            match slot {
-                                0 => furnace.input = stack,
-                                1 => furnace.fuel = stack,
-                                2 => furnace.output = stack,
-                                _ => {}
-                            }
-                        }
-                        furnace.dirty = true;
+                        unified_block_entities()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .with_furnace_mut((dim, pos.0, pos.1, pos.2), |furnace| {
+                                for (slot, stack) in container_slots {
+                                    match slot {
+                                        0 => furnace.input = stack,
+                                        1 => furnace.fuel = stack,
+                                        2 => furnace.output = stack,
+                                        _ => {}
+                                    }
+                                }
+                                furnace.dirty = true;
+                            });
                         wake_furnace_at(dim, pos.0, pos.1, pos.2);
                     }
                 }
@@ -20852,10 +20848,10 @@ fn retire_block_entity_dim(dim: DimId, x: i32, y: i32, z: i32, old: u32, new: u3
                 .cloned(),
         );
     }
-    if let Some(f) = furnaces()
+    if let Some(f) = unified_block_entities()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .remove(&dbp)
+        .remove_furnace(dbp)
     {
         // The block entity is gone: cancel its due-queue deadline so no
         // ghost visit can fire for the removed furnace.

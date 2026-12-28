@@ -1828,35 +1828,6 @@ fn furnace_recipe_out(kind: FurnaceKind, item: i64) -> Option<(i64, u8)> {
     cooking_result(kind.recipe_kind(), item).map(|r| (r.item, r.count))
 }
 
-fn furnace_xp_award_dim(px: f64, py: f64, pz: f64) -> DimId {
-    let bx = px.floor() as i32;
-    let by = py.floor() as i32;
-    let bz = pz.floor() as i32;
-    for client in client_snapshot() {
-        let (cx, cy, cz, ..) = *client.pos.lock().unwrap_or_else(|e| e.into_inner());
-        if (cx - px).abs() < 0.001 && (cy - py).abs() < 0.001 && (cz - pz).abs() < 0.001 {
-            if let Some((dim, ..)) = *client.open_furnace.lock().unwrap_or_else(|e| e.into_inner()) {
-                return dim;
-            }
-        }
-        let open = *client.open_furnace.lock().unwrap_or_else(|e| e.into_inner());
-        if open.is_some_and(|(_, x, y, z)| (x, y, z) == (bx, by, bz)) {
-            return *client.dim.lock().unwrap_or_else(|e| e.into_inner());
-        }
-    }
-    let matching: Vec<DimId> = furnaces()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .keys()
-        .filter(|(_, x, y, z)| (*x, *y, *z) == (bx, by, bz))
-        .map(|(dim, ..)| *dim)
-        .collect();
-    if matching.len() == 1 {
-        return matching[0];
-    }
-    DimId::Overworld
-}
-
 fn furnace_tick() {
     // The due queue's clock is the sequence of `furnace_tick` calls rather
     // than `TICK_IDX`: a re-armed deadline must fire on the very next call even
@@ -1872,7 +1843,7 @@ fn furnace_tick() {
     if due.is_empty() {
         return;
     }
-    let mut fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
+    let mut fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
     // One region borrow for the whole batch. Acquiring the mutex per furnace was
     // what dominated this stage, not the set lookup itself.
     let region = region_guard();
@@ -1881,11 +1852,12 @@ fn furnace_tick() {
     let mut progress_updates = HashMap::new();
     let mut lit_changes = Vec::new();
     for pos in due {
-        let Some(f) = fs.get_mut(&pos) else {
+        let Some(entry) = fs.furnace_entry_mut(pos) else {
             // The furnace was removed while queued; the drained heap entry is
             // the last trace of its cancelled deadline.
             continue;
         };
+        let (f, xp_used) = (&mut entry.furnace, &mut entry.xp_used);
         if !region.is_warm(pos.1, pos.3) {
             // A cold furnace keeps a next-tick deadline: no mutation event
             // announces its chunk warming back up, so the deadline itself is
@@ -1989,7 +1961,7 @@ fn furnace_tick() {
                     if f.progress == f.cook_total {
                         f.progress = 0;
                         f.cook_total = total_now;
-                        furnace_xp_bank(pos, rkey, recipe.experience, f.xp);
+                        furnace_xp_bank(xp_used, rkey, recipe.experience, f.xp);
                         f.xp += recipe.experience;
                         // `burn()`: copy-or-grow(1) the result into slot 2,
                         // the wet-sponge/bucket swap, then `input.h(1)`.
@@ -2632,16 +2604,13 @@ fn wake_furnace_at(dim: DimId, x: i32, y: i32, z: i32) {
 }
 
 /// The block entity at `(dim, x, y, z)` is gone: cancel its pending deadline so
-/// a removed furnace can never be visited again.
+/// a removed furnace can never be visited again. Its per-recipe XP ledger lives
+/// inside `BlockEntity::Furnace` and is dropped with the store entry.
 fn remove_furnace_at(dim: DimId, x: i32, y: i32, z: i32) {
     furnace_due_queue()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove((dim, x, y, z));
-    furnace_xp_used()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&(dim, x, y, z));
 }
 
 /// Whole-store refresh after a load, restore or content-revision bump: clear
@@ -2649,11 +2618,11 @@ fn remove_furnace_at(dim: DimId, x: i32, y: i32, z: i32) {
 /// visit, re-arms only if it can still burn, and sleeps afterwards.
 fn rebuild_furnace_due_queue() {
     let now = FURNACE_TICK_SEQ.load(Ordering::Relaxed);
-    let keys: Vec<DimBlockPos> = furnaces()
+    let keys: Vec<DimBlockPos> = unified_block_entities()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .keys()
-        .copied()
+        .iter()
+        .filter_map(|(&pos, entity)| matches!(entity, BlockEntity::Furnace(_)).then_some(pos))
         .collect();
     let mut q = furnace_due_queue().lock().unwrap_or_else(|e| e.into_inner());
     q.clear();
@@ -3099,15 +3068,15 @@ fn hopper_furnace_sync(pos: DimBlockPos) {
 fn hopper_push_furnace(pos: DimBlockPos, face: (i32, i32, i32), stack: &Stack) -> bool {
     let slot = if face == (0, 1, 0) { 0 } else { 1 };
     let (item, _, comps) = stack;
-    let mut fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
-    if let std::collections::hash_map::Entry::Vacant(e) = fs.entry(pos) {
+    let mut fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+    if fs.furnace(pos).is_none() {
         let empty = Furnace::empty();
         if slot == 1 && !furnace_fuel_place_ok(&empty, *item) {
             return false;
         }
-        e.insert(empty);
+        fs.insert_furnace(pos, empty);
     }
-    let Some(furnace) = fs.get_mut(&pos) else { return false };
+    let Some(furnace) = fs.furnace_mut(pos) else { return false };
     if slot == 1 && !furnace_fuel_place_ok(furnace, *item) {
         return false;
     }
@@ -3149,8 +3118,8 @@ fn furnace_fuel_take_ok(fuel: &Stack) -> bool {
 /// consuming an item. `hopper_pull_dim` uses this to check hopper capacity
 /// before mutating the furnace inventory.
 fn hopper_furnace_peek(pos: DimBlockPos) -> Option<(i64, Comps)> {
-    let fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
-    let furnace = fs.get(&pos)?;
+    let fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+    let furnace = fs.furnace(pos)?;
     if furnace.output.1 > 0 {
         Some((furnace.output.0, furnace.output.2.clone()))
     } else if furnace_fuel_take_ok(&furnace.fuel) {
@@ -3164,8 +3133,8 @@ fn hopper_furnace_peek(pos: DimBlockPos) -> Option<(i64, Comps)> {
 /// furnace. The output is always extractable; the fuel slot exposes only a
 /// bucket or water bucket, which is the lava bucket return path.
 fn hopper_pull_furnace(pos: DimBlockPos) -> Option<(i64, Comps)> {
-    let mut fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
-    let furnace = fs.get_mut(&pos)?;
+    let mut fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+    let furnace = fs.furnace_mut(pos)?;
     let slot = if furnace.output.1 > 0 {
         &mut furnace.output
     } else if furnace_fuel_take_ok(&furnace.fuel) {
@@ -7091,14 +7060,9 @@ fn furnace_fuel_place_ok(f: &Furnace, item: i64) -> bool {
     }
 }
 
-static FURNACES: Registry<DimBlockPos, Furnace> = OnceLock::new();
-
-fn furnaces() -> &'static LockedMap<DimBlockPos, Furnace> {
-    FURNACES.get_or_init(|| Mutex::new(HashMap::new()))
-}
 // furnace block states classify by registry name (`minecraft:furnace`); the
-// numeric range remains only as the no-registry fallback. One store for
-// containers regardless of which interface touched them.
+// numeric range remains only as the no-registry fallback. Live furnace records
+// and their per-recipe XP ledgers live together in `unified_block_entities()`.
 fn is_furnace_at(x: i32, y: i32, z: i32) -> bool {
     is_furnace_at_dim(DimId::Overworld, x, y, z)
 }
@@ -7112,8 +7076,8 @@ fn furnace_slots(pos: (i32, i32, i32)) -> HashMap<i16, Stack> {
 /// reads the furnace that lives in `dim`, not whatever shares its coords
 /// elsewhere.
 fn furnace_slots_dim(dim: DimId, pos: (i32, i32, i32)) -> HashMap<i16, Stack> {
-    let fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
-    fs.get(&(dim, pos.0, pos.1, pos.2))
+    let fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+    fs.furnace((dim, pos.0, pos.1, pos.2))
         .map(|f| {
             let mut m = HashMap::new();
             if f.input.1 > 0 {
@@ -7149,79 +7113,19 @@ fn smelt_xp(item: i64) -> f32 {
     cooking_result(CookingKind::Smelting, item).map_or(0.0, |r| r.experience)
 }
 /// `AbstractFurnaceBlockEntity.recipesUsed`: per-recipe smelt counts banked
-/// beside `Furnace.xp` (which stays the serialized float total, so `Furnace`
-/// itself cannot grow a field — its literals live in files this lane does
-/// not own). Entries are `(recipe key, times smelted, xp per item)`; the
-/// legacy `u64::MAX` key holds xp banked before the ledger existed.
-static FURNACE_XP_USED: Registry<DimBlockPos, Vec<(u64, u32, f32)>> = OnceLock::new();
+/// inside `UnifiedFurnaceBe.xp_used` alongside `Furnace.xp`. Entries are
+/// `(recipe key, times smelted, xp per item)`; the legacy `u64::MAX` key holds
+/// xp banked before the ledger existed.
 const FURNACE_XP_LEGACY_KEY: u64 = u64::MAX;
-
-fn furnace_xp_used() -> &'static LockedMap<DimBlockPos, Vec<(u64, u32, f32)>> {
-    FURNACE_XP_USED.get_or_init(|| Mutex::new(HashMap::new()))
-}
 
 /// One furnace `RecipesUsed` entry: `(recipe key, times smelted, xp per item)`.
 type FurnaceLedgerEntry = (u64, u32, f32);
-
-/// The smelt ledger one furnace position banks — `(recipe key, times smelted,
-/// xp per item)` — for persistence paths that carry it beside the furnace.
-pub(crate) fn furnace_xp_ledger(pos: DimBlockPos) -> Vec<FurnaceLedgerEntry> {
-    furnace_xp_used()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&pos)
-        .cloned()
-        .unwrap_or_default()
-}
-
-/// Install saved furnace extras over the record a restore already placed;
-/// positions with no live furnace keep only their ledger (the pop path keys
-/// on the position, and a later placement re-banks against it).
-pub(crate) fn restore_furnace_extras(
-    pos: DimBlockPos,
-    cook_total: i32,
-    xp: f32,
-    ledger: Vec<(u64, u32, f32)>,
-) {
-    if let Some(f) = furnaces()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_mut(&pos)
-    {
-        f.cook_total = cook_total;
-        f.xp = xp;
-    }
-    if !ledger.is_empty() {
-        furnace_xp_used()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(pos, ledger);
-    }
-}
-
-/// The furnace `(px,py,pz)`'s player has open, if any. `furnace_xp_pop` only
-/// runs inside a furnace-menu click, so `open_furnace` names the exact
-/// `DimBlockPos` the smelt ledger was banked under — the same resolution
-/// `furnace_xp_award_dim` uses for the award dimension.
-fn furnace_xp_pos(px: f64, py: f64, pz: f64) -> Option<DimBlockPos> {
-    for client in client_snapshot() {
-        let (cx, cy, cz, ..) = *client.pos.lock().unwrap_or_else(|e| e.into_inner());
-        if (cx - px).abs() < 0.001 && (cy - py).abs() < 0.001 && (cz - pz).abs() < 0.001 {
-            if let Some(pos) = *client.open_furnace.lock().unwrap_or_else(|e| e.into_inner()) {
-                return Some(pos);
-            }
-        }
-    }
-    None
-}
 
 /// Bank one completed smelt against the per-recipe ledger. `banked_xp` is
 /// `f.xp` before this smelt's `experience` was added; if the ledger total
 /// drifted from it (stale entry after an import or reset) the float total is
 /// re-based as one opaque entry so the pop roll stays consistent.
-fn furnace_xp_bank(pos: DimBlockPos, key: u64, experience: f32, banked_xp: f32) {
-    let mut used = furnace_xp_used().lock().unwrap_or_else(|e| e.into_inner());
-    let ledger = used.entry(pos).or_default();
+fn furnace_xp_bank(ledger: &mut Vec<FurnaceLedgerEntry>, key: u64, experience: f32, banked_xp: f32) {
     let banked: f32 = ledger.iter().map(|(_, count, xp)| *count as f32 * *xp).sum();
     if (banked - banked_xp).abs() > 0.01 {
         ledger.clear();
@@ -7238,32 +7142,37 @@ fn furnace_xp_bank(pos: DimBlockPos, key: u64, experience: f32, banked_xp: f32) 
 // grant accumulated smelting xp: vanilla `getRecipesToAwardAndPopExperience`
 // rolls once per recipe entry — floor(count * xp) plus a fractional chance —
 // not once on the accumulated float total.
-fn furnace_xp_pop(f: &mut Furnace, px: f64, py: f64, pz: f64) {
+fn furnace_xp_pop(
+    dim: DimId,
+    f: &mut Furnace,
+    xp_used: &mut Vec<FurnaceLedgerEntry>,
+    px: f64,
+    py: f64,
+    pz: f64,
+) {
     if f.xp <= 0.0 {
         return;
     }
     let mut whole = 0i32;
     let mut per_recipe = false;
-    if let Some(pos) = furnace_xp_pos(px, py, pz) {
-        let mut used = furnace_xp_used().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ledger) = used.remove(&pos) {
-            // A ledger whose implied total drifted from `f.xp` (xp restored
-            // without its counts) is stale: discard it and take the legacy
-            // single-roll path instead of under/over-awarding.
-            let implied: f32 = ledger.iter().map(|(_, count, xp)| *count as f32 * *xp).sum();
-            if !ledger.is_empty() && (implied - f.xp).abs() <= 0.01 {
-                for (_, count, xp) in ledger {
-                    let value = count as f32 * xp;
-                    let floor = value.floor();
-                    let mut award = floor as i32;
-                    let frac = value - floor;
-                    if frac > 0.0 && (world_rng::next_u64() % 1024) as f32 / 1024.0 < frac {
-                        award += 1;
-                    }
-                    whole += award;
+    let ledger = std::mem::take(xp_used);
+    if !ledger.is_empty() {
+        // A ledger whose implied total drifted from `f.xp` (xp restored
+        // without its counts) is stale: discard it and take the legacy
+        // single-roll path instead of under/over-awarding.
+        let implied: f32 = ledger.iter().map(|(_, count, xp)| *count as f32 * *xp).sum();
+        if (implied - f.xp).abs() <= 0.01 {
+            for (_, count, xp) in ledger {
+                let value = count as f32 * xp;
+                let floor = value.floor();
+                let mut award = floor as i32;
+                let frac = value - floor;
+                if frac > 0.0 && (world_rng::next_u64() % 1024) as f32 / 1024.0 < frac {
+                    award += 1;
                 }
-                per_recipe = true;
+                whole += award;
             }
+            per_recipe = true;
         }
     }
     if !per_recipe {
@@ -7280,7 +7189,7 @@ fn furnace_xp_pop(f: &mut Furnace, px: f64, py: f64, pz: f64) {
     f.xp = 0.0;
     if whole > 0 {
         xp_spawn_dim(
-            furnace_xp_award_dim(px, py, pz),
+            dim,
             px,
             py + 1.0,
             pz,
@@ -20058,8 +19967,8 @@ fn send_furnace_progress(
 }
 
 fn furnace_slot_snapshot_dim(dim: DimId, pos: (i32, i32, i32)) -> [Stack; 3] {
-    let fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
-    let f = fs.get(&(dim, pos.0, pos.1, pos.2));
+    let fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+    let f = fs.furnace((dim, pos.0, pos.1, pos.2));
     [
         f.map(|f| f.input.clone()).unwrap_or((0, 0, Vec::new())),
         f.map(|f| f.fuel.clone()).unwrap_or((0, 0, Vec::new())),
@@ -20585,9 +20494,9 @@ pub(crate) fn comparator_analog_output_dim(dim: DimId, pos @ (x, y, z): BlockPos
         "minecraft:furnace" | "minecraft:blast_furnace" | "minecraft:smoker"
     ) {
         let slots: Vec<(u32, u32)> = {
-            let furnaces = furnaces().lock().unwrap_or_else(|e| e.into_inner());
+            let furnaces = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
             furnaces
-                .get(&(dim, x, y, z))
+                .furnace((dim, x, y, z))
                 .map(|f| [&f.input, &f.fuel, &f.output].map(fullness).to_vec())
                 .unwrap_or_default()
         };
@@ -24989,10 +24898,10 @@ fn hydrate_furnace_from_nbt(
     } else {
         f.burn_left
     };
-    furnaces()
+    unified_block_entities()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(key, f);
+        .insert_furnace(key, f);
     wake_furnace_at(dim, x, y, z);
 }
 
@@ -29195,7 +29104,7 @@ mod f2_hopper_furnace_tests {
     struct SavedWorld {
         blocks: Vec<(DimBlockPos, u32)>,
         containers: HashMap<ContainerKey, HashMap<i16, Stack>>,
-        furnaces: HashMap<DimBlockPos, Furnace>,
+        furnaces: Vec<(DimBlockPos, UnifiedFurnaceBe)>,
         furnace_due: tick_queue::DueMachineQueue<DimBlockPos>,
         recipes: Vec<SmeltRecipe>,
         furnace_seq: u64,
@@ -29218,8 +29127,19 @@ mod f2_hopper_furnace_tests {
                 .collect();
             let containers =
                 std::mem::take(&mut *chests().lock().unwrap_or_else(|e| e.into_inner()));
-            let furnaces =
-                std::mem::take(&mut *furnaces().lock().unwrap_or_else(|e| e.into_inner()));
+            let furnaces = {
+                let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+                let keys: Vec<DimBlockPos> = store
+                    .iter()
+                    .filter_map(|(&k, e)| matches!(e, BlockEntity::Furnace(_)).then_some(k))
+                    .collect();
+                keys.into_iter()
+                    .filter_map(|k| match store.remove(k) {
+                        Some(BlockEntity::Furnace(f)) => Some((k, f)),
+                        _ => None,
+                    })
+                    .collect()
+            };
             let furnace_due = std::mem::replace(
                 &mut *furnace_due_queue()
                     .lock()
@@ -29279,8 +29199,13 @@ mod f2_hopper_furnace_tests {
             }
             *chests().lock().unwrap_or_else(|e| e.into_inner()) =
                 std::mem::take(&mut self.containers);
-            *furnaces().lock().unwrap_or_else(|e| e.into_inner()) =
-                std::mem::take(&mut self.furnaces);
+            {
+                let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+                store.retain(|_, e| !matches!(e, BlockEntity::Furnace(_)));
+                for (k, f) in std::mem::take(&mut self.furnaces) {
+                    store.insert(k, BlockEntity::Furnace(f));
+                }
+            }
             *furnace_due_queue().lock().unwrap_or_else(|e| e.into_inner()) =
                 std::mem::replace(&mut self.furnace_due, tick_queue::DueMachineQueue::new());
             *json_smelts().lock().unwrap_or_else(|e| e.into_inner()) =
@@ -29399,10 +29324,10 @@ mod f2_hopper_furnace_tests {
             .unwrap_or_else(|e| e.into_inner())
             .push((Ingr::Item(ore), ingot, 1, 0.7));
         CONTENT_REVISION.fetch_add(1, Ordering::Relaxed);
-        furnaces()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert((dim, furnace.0, furnace.1, furnace.2), blank_furnace());
+            .insert_furnace((dim, furnace.0, furnace.1, furnace.2), blank_furnace());
         wake_furnace_at(dim, furnace.0, furnace.1, furnace.2);
         furnace_tick();
         assert_eq!(
@@ -29430,8 +29355,8 @@ mod f2_hopper_furnace_tests {
             furnace_tick();
         }
         assert_eq!(
-            furnaces().lock().unwrap_or_else(|e| e.into_inner())
-                .get(&(dim, furnace.0, furnace.1, furnace.2)).unwrap().output,
+            unified_block_entities().lock().unwrap_or_else(|e| e.into_inner())
+                .furnace((dim, furnace.0, furnace.1, furnace.2)).unwrap().output,
             (ingot, 1, Vec::new()),
             "the slot wake must cook iron ore to an ingot over 200 ticks"
         );
@@ -29460,32 +29385,32 @@ mod f2_hopper_furnace_tests {
         let mut f = blank_furnace();
         f.input = (ore, 2, Vec::new());
         f.fuel = (coal, 2, Vec::new());
-        furnaces()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert((dim, furnace.0, furnace.1, furnace.2), f);
+            .insert_furnace((dim, furnace.0, furnace.1, furnace.2), f);
         put(dim, side, 0, (stone, 1, Vec::new()));
 
         assert!(!hopper_transfer_dim(dim, side, hopper_state(reg, hopper, "east", true)).unwrap().1);
         assert!(!hopper_transfer_dim(dim, bottom, hopper_state(reg, hopper, "down", true)).unwrap().1);
         {
-            let fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
-            let f = fs.get(&(dim, furnace.0, furnace.1, furnace.2)).unwrap();
+            let fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let f = fs.furnace((dim, furnace.0, furnace.1, furnace.2)).unwrap();
             assert_eq!(f.input, (ore, 2, Vec::new()));
             assert_eq!(f.fuel, (coal, 2, Vec::new()));
         }
 
-        furnaces()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get_mut(&(dim, furnace.0, furnace.1, furnace.2)).unwrap().output =
+            .furnace_mut((dim, furnace.0, furnace.1, furnace.2)).unwrap().output =
             (ingot, 1, Vec::new());
         assert!(hopper_transfer_dim(dim, bottom, hopper_state(reg, hopper, "down", true)).unwrap().1);
         assert_eq!(items(dim, bottom), vec![(ingot, 1)]);
-        furnaces()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get_mut(&(dim, furnace.0, furnace.1, furnace.2)).unwrap().fuel =
+            .furnace_mut((dim, furnace.0, furnace.1, furnace.2)).unwrap().fuel =
             (bucket, 1, Vec::new());
         assert!(hopper_transfer_dim(dim, bottom, hopper_state(reg, hopper, "down", true)).unwrap().1);
         assert_eq!(items(dim, bottom), vec![(ingot, 1), (bucket, 1)]);
@@ -29516,10 +29441,10 @@ mod f2_hopper_furnace_tests {
         ];
         for (dim, state) in [a, b, c].into_iter().zip(station_states) {
             place(dim, furnace, state);
-            furnaces()
+            unified_block_entities()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert((dim, furnace.0, furnace.1, furnace.2), blank_furnace());
+                .insert_furnace((dim, furnace.0, furnace.1, furnace.2), blank_furnace());
         }
         let ore = name_to_item("raw_iron").expect("raw iron item");
         let coal = name_to_item("coal").expect("coal item");
@@ -29536,10 +29461,10 @@ mod f2_hopper_furnace_tests {
         assert_eq!(items(a, top), vec![(ore, 1)], "locked hopper retains its item");
         assert_eq!(items(b, top), Vec::<(i64, u8)>::new());
         assert_eq!(items(c, side), Vec::<(i64, u8)>::new());
-        let fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
-        assert_eq!(fs.get(&(a, furnace.0, furnace.1, furnace.2)).unwrap().input.1, 0);
-        assert_eq!(fs.get(&(b, furnace.0, furnace.1, furnace.2)).unwrap().input, (ore, 1, Vec::new()));
-        assert_eq!(fs.get(&(c, furnace.0, furnace.1, furnace.2)).unwrap().fuel, (coal, 1, Vec::new()));
+        let fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(fs.furnace((a, furnace.0, furnace.1, furnace.2)).unwrap().input.1, 0);
+        assert_eq!(fs.furnace((b, furnace.0, furnace.1, furnace.2)).unwrap().input, (ore, 1, Vec::new()));
+        assert_eq!(fs.furnace((c, furnace.0, furnace.1, furnace.2)).unwrap().fuel, (coal, 1, Vec::new()));
     }
 
     #[cfg(megu_vanilla_data)]
@@ -29554,14 +29479,15 @@ mod f2_hopper_furnace_tests {
         let block_positions = [(dim, furnace.0, furnace.1, furnace.2)];
         let _saved = SavedWorld::take(&block_positions, warm_for(&block_positions));
 
-        // Freshly placed furnace block: no pre-existing entry in `furnaces()`.
+        // Freshly placed furnace block: no pre-existing entry in `unified_block_entities()`.
         place(dim, furnace, furnace_state);
         assert!(
-            !furnaces()
+            unified_block_entities()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .contains_key(&(dim, furnace.0, furnace.1, furnace.2)),
-            "fresh furnace starts without a furnaces() map entry"
+                .furnace((dim, furnace.0, furnace.1, furnace.2))
+                .is_none(),
+            "fresh furnace starts without a unified store entry"
         );
 
         let raw_iron = name_to_item("raw_iron").expect("raw_iron item");
@@ -29581,10 +29507,11 @@ mod f2_hopper_furnace_tests {
         put(dim, side, 0, (cobble, 1, Vec::new()));
         assert!(!hopper_transfer_dim(dim, side, side_state).unwrap().1);
         assert!(
-            !furnaces()
+            unified_block_entities()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .contains_key(&(dim, furnace.0, furnace.1, furnace.2)),
+                .furnace((dim, furnace.0, furnace.1, furnace.2))
+                .is_none(),
             "rejected side push must not create an empty furnace entry"
         );
 
@@ -29592,9 +29519,9 @@ mod f2_hopper_furnace_tests {
         put(dim, side, 0, (coal, 2, Vec::new()));
         assert!(hopper_transfer_dim(dim, side, side_state).unwrap().1);
         {
-            let fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
+            let fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
             let f = fs
-                .get(&(dim, furnace.0, furnace.1, furnace.2))
+                .furnace((dim, furnace.0, furnace.1, furnace.2))
                 .expect("side hopper fuel push materializes furnace");
             assert_eq!(f.fuel, (coal, 1, Vec::new()));
         }
@@ -29604,9 +29531,9 @@ mod f2_hopper_furnace_tests {
         assert!(hopper_transfer_dim(dim, top, top_state).unwrap().1);
         furnace_tick();
         {
-            let fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
+            let fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
             let f = fs
-                .get(&(dim, furnace.0, furnace.1, furnace.2))
+                .furnace((dim, furnace.0, furnace.1, furnace.2))
                 .expect("furnace present after top push");
             assert_eq!(f.input, (raw_iron, 1, Vec::new()));
             assert!(f.burn_left > 0, "furnace must ignite once both fuel and input arrive");
@@ -29628,7 +29555,7 @@ mod xpoll_be_sleep_tests {
     /// this lane adds.
     #[cfg(megu_vanilla_data)]
     struct SavedBe {
-        furnaces: HashMap<DimBlockPos, Furnace>,
+        furnaces: Vec<(DimBlockPos, UnifiedFurnaceBe)>,
         stands: Vec<(DimBlockPos, UnifiedBrewingBe)>,
         bsleep: HashMap<DimBlockPos, u128>,
         fvisits: u64,
@@ -29643,21 +29570,27 @@ mod xpoll_be_sleep_tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        let stands = {
+        let (furnaces, stands) = {
             let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
             let keys: Vec<DimBlockPos> = store
                 .iter()
-                .filter_map(|(&k, e)| matches!(e, BlockEntity::BrewingStand(_)).then_some(k))
-                .collect();
-            keys.into_iter()
-                .filter_map(|k| match store.remove(k) {
-                    Some(BlockEntity::BrewingStand(s)) => Some((k, s)),
-                    _ => None,
+                .filter_map(|(&k, e)| {
+                    matches!(e, BlockEntity::Furnace(_) | BlockEntity::BrewingStand(_)).then_some(k)
                 })
-                .collect()
+                .collect();
+            let mut saved_furnaces = Vec::new();
+            let mut saved_stands = Vec::new();
+            for k in keys {
+                match store.remove(k) {
+                    Some(BlockEntity::Furnace(f)) => saved_furnaces.push((k, f)),
+                    Some(BlockEntity::BrewingStand(s)) => saved_stands.push((k, s)),
+                    _ => {}
+                }
+            }
+            (saved_furnaces, saved_stands)
         };
         SavedBe {
-            furnaces: std::mem::take(&mut *furnaces().lock().unwrap_or_else(|e| e.into_inner())),
+            furnaces,
             stands,
             bsleep: std::mem::take(&mut *brewing_sleep().lock().unwrap_or_else(|e| e.into_inner())),
             fvisits: FURNACE_TICK_VISITS.swap(0, Ordering::Relaxed),
@@ -29669,18 +29602,20 @@ mod xpoll_be_sleep_tests {
 
     #[cfg(megu_vanilla_data)]
     fn restore_be(saved: SavedBe) {
-        *furnaces().lock().unwrap_or_else(|e| e.into_inner()) = saved.furnaces;
-        // The restored store is authoritative: deadlines the test's removed
-        // furnaces left behind are dropped and the surviving entries get a
-        // fresh settle pass.
-        rebuild_furnace_due_queue();
         {
             let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
-            store.retain(|_, e| !matches!(e, BlockEntity::BrewingStand(_)));
+            store.retain(|_, e| !matches!(e, BlockEntity::Furnace(_) | BlockEntity::BrewingStand(_)));
+            for (k, f) in saved.furnaces {
+                store.insert(k, BlockEntity::Furnace(f));
+            }
             for (k, s) in saved.stands {
                 store.insert(k, BlockEntity::BrewingStand(s));
             }
         }
+        // The restored store is authoritative: deadlines the test's removed
+        // furnaces left behind are dropped and the surviving entries get a
+        // fresh settle pass.
+        rebuild_furnace_due_queue();
         *brewing_sleep().lock().unwrap_or_else(|e| e.into_inner()) = saved.bsleep;
         FURNACE_TICK_VISITS.store(saved.fvisits, Ordering::Relaxed);
         BREWING_SLEEP_SKIPS.store(saved.bskips, Ordering::Relaxed);
@@ -29804,16 +29739,17 @@ mod xpoll_be_sleep_tests {
         let mut furnace = blank_furnace();
         furnace.input = (item("raw_iron"), 1, Vec::new());
         furnace.fuel = (item("coal"), 1, Vec::new());
-        furnaces().lock().unwrap_or_else(|e| e.into_inner()).insert(key, furnace);
+        unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).insert_furnace(key, furnace);
         rebuild_furnace_due_queue();
         for _ in 1..server_ticks(6) {
             furnace_tick();
         }
         assert_eq!(furnace_slot_snapshot_dim(DimId::Overworld, (4, 140, 4))[2], Stack::default());
         furnace_tick();
-        let furnaces = furnaces().lock().unwrap_or_else(|e| e.into_inner());
-        assert_eq!(furnaces[&key].output, (item("gold_ingot"), 2, Vec::new()));
-        assert_eq!(furnaces[&key].xp, 1.75);
+        let furnaces = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        let f = furnaces.furnace(key).unwrap();
+        assert_eq!(f.output, (item("gold_ingot"), 2, Vec::new()));
+        assert_eq!(f.xp, 1.75);
     }
 
     #[test]
@@ -29866,18 +29802,18 @@ mod xpoll_be_sleep_tests {
         set_test_region(warm.clone(), warm);
 
         {
-            let mut fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
+            let mut fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
             // 32x32 even grid inside the 64x64 warm range; (62,140,62) is the
             // one grid corner no idle entry can occupy.
             for i in 0..n_idle {
                 let pos = ow_block((((i % 32) * 2) as i32, 140, ((i / 32) * 2) as i32));
-                fs.insert(pos, blank_furnace());
+                fs.insert_furnace(pos, blank_furnace());
             }
             // The one active furnace: iron + coal, cooking from tick one.
             let mut active = blank_furnace();
             active.input = (iron, 1, Vec::new());
             active.fuel = (coal, 1, Vec::new());
-            fs.insert(ow_block((62, 140, 62)), active);
+            fs.insert_furnace(ow_block((62, 140, 62)), active);
         }
         let active_pos = ow_block((62, 140, 62));
         // Model the load/insert event: every registered furnace gets one
@@ -29893,8 +29829,8 @@ mod xpoll_be_sleep_tests {
             "the settle pass steps every furnace exactly once"
         );
         {
-            let fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
-            let f = fs.get(&active_pos).unwrap();
+            let fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let f = fs.furnace(active_pos).unwrap();
             assert_eq!(f.progress, 1, "the cooker ignites on the settle tick");
             // `litTime--` runs before the fuel is taken, so the ignition tick
             // leaves the whole burn banked instead of billing it one tick early.
@@ -29913,8 +29849,8 @@ mod xpoll_be_sleep_tests {
             "only the active furnace may be visited after the settle pass"
         );
         {
-            let fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
-            let f = fs.get(&active_pos).unwrap();
+            let fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let f = fs.furnace(active_pos).unwrap();
             assert_eq!(f.progress, 51, "the cooker advances one step per tick");
             assert_eq!(f.burn_left, server_ticks(1600) as i32 - 50);
             assert_eq!(f.output, (0, 0, Vec::new()));
@@ -29949,8 +29885,8 @@ mod xpoll_be_sleep_tests {
         let pos = ow_block((4, 140, 4));
 
         {
-            let mut fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
-            fs.insert(pos, blank_furnace());
+            let mut fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            fs.insert_furnace(pos, blank_furnace());
         }
         rebuild_furnace_due_queue();
         // The settle pass proves it inert and it leaves the queue.
@@ -29966,8 +29902,8 @@ mod xpoll_be_sleep_tests {
 
         // The mutation event: fuel + input land, the writer wakes it.
         {
-            let mut fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
-            let f = fs.get_mut(&pos).unwrap();
+            let mut fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let f = fs.furnace_mut(pos).unwrap();
             f.input = (iron, 1, Vec::new());
             f.fuel = (coal, 1, Vec::new());
         }
@@ -29976,8 +29912,8 @@ mod xpoll_be_sleep_tests {
         furnace_tick();
         assert_eq!(furnace_visits() - before, 1, "the wake drains exactly once");
         {
-            let fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
-            let f = fs.get(&pos).unwrap();
+            let fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let f = fs.furnace(pos).unwrap();
             assert_eq!(f.progress, 1, "woken furnace cooks on the wake tick");
             assert_eq!(f.burn_left, server_ticks(1600) as i32);
         }
@@ -29988,8 +29924,8 @@ mod xpoll_be_sleep_tests {
             furnace_tick();
         }
         {
-            let fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
-            let f = fs.get(&pos).unwrap();
+            let fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let f = fs.furnace(pos).unwrap();
             assert_eq!(
                 f.output,
                 (name_to_item("iron_ingot").unwrap(), 1, Vec::new()),
@@ -30008,8 +29944,8 @@ mod xpoll_be_sleep_tests {
         // write path wakes it itself); the next pass proves it inert and it
         // falls back asleep for good.
         {
-            let mut fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
-            fs.get_mut(&pos).unwrap().burn_left = 0;
+            let mut fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            fs.furnace_mut(pos).unwrap().burn_left = 0;
         }
         wake_furnace_at(DimId::Overworld, 4, 140, 4);
         furnace_tick();
@@ -30037,11 +29973,11 @@ mod xpoll_be_sleep_tests {
         let pos = ow_block((4, 140, 4));
 
         {
-            let mut fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
+            let mut fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
             let mut active = blank_furnace();
             active.input = (iron, 1, Vec::new());
             active.fuel = (coal, 1, Vec::new());
-            fs.insert(pos, active);
+            fs.insert_furnace(pos, active);
         }
         rebuild_furnace_due_queue();
         furnace_tick();
@@ -30056,10 +29992,10 @@ mod xpoll_be_sleep_tests {
         );
 
         // The break path removes the entry and cancels its deadline together.
-        furnaces()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&pos);
+            .remove_furnace(pos);
         remove_furnace_at(DimId::Overworld, 4, 140, 4);
         assert!(
             furnace_due_queue()
@@ -35536,28 +35472,26 @@ mod surv2_trials_furnaces_potions_tests {
         }
 
         let key = (DimId::Nether, 9_310_000, 70, -9_310_000);
-        furnaces().lock().unwrap_or_else(|e| e.into_inner()).insert(
-            key,
-            Furnace {
-                input: (0, 0, Vec::new()),
-                fuel: (0, 0, Vec::new()),
-                output: (0, 0, Vec::new()),
-                burn_left: 0,
-                lit_duration: 0,
-                cook_total: 0,
-                progress: 0,
-                dirty: false,
-                xp: 0.0,
-                recipe_cache: CachedLookup::default(),
-                fuel_cache: CachedLookup::default(),
-            },
-        );
-        assert_eq!(
-            furnace_xp_award_dim(key.1 as f64, key.2 as f64, key.3 as f64),
-            DimId::Nether,
-            "furnace XP is awarded in the furnace's own dimension"
-        );
-        furnaces().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        let prev_xps = std::mem::take(&mut *xps().lock().unwrap_or_else(|e| e.into_inner()));
+        let mut f = Furnace::empty();
+        f.xp = 3.0;
+        let mut xp_used = vec![(1, 3, 1.0)];
+        furnace_xp_pop(key.0, &mut f, &mut xp_used, key.1 as f64, key.2 as f64, key.3 as f64);
+        let spawned_eids: Vec<i32> = xps()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|orb| orb.eid)
+            .collect();
+        *xps().lock().unwrap_or_else(|e| e.into_inner()) = prev_xps;
+        assert!(!spawned_eids.is_empty(), "popping furnace XP spawns at least one orb");
+        for eid in spawned_eids {
+            assert_eq!(
+                entity_dim_of(eid),
+                DimId::Nether,
+                "furnace XP is awarded in the furnace's own dimension"
+            );
+        }
     }
 
     #[test]
@@ -36571,16 +36505,16 @@ mod vanilla_1211_parity_tests {
         let pos = ow_block((0, 70, 0));
         test_region_warm_insert((0, 0));
         {
-            let mut fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
-            fs.clear();
-            fs.insert(pos, furnace);
+            let mut fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            fs.retain(|_, e| !matches!(e, BlockEntity::Furnace(_)));
+            fs.insert_furnace(pos, furnace);
         }
         rebuild_furnace_due_queue();
         let mut frames = Vec::with_capacity(ticks);
         for _ in 0..ticks {
             furnace_tick();
-            let fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
-            let f = fs.get(&pos).unwrap();
+            let fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let f = fs.furnace(pos).unwrap();
             frames.push(TickFrame {
                 input: f.input.clone(),
                 fuel: f.fuel.clone(),
@@ -36589,12 +36523,15 @@ mod vanilla_1211_parity_tests {
                 progress: f.progress,
             });
         }
-        let last = furnaces()
+        let last = unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&pos)
+            .remove_furnace(pos)
             .expect("the driven furnace must still be registered");
-        furnaces().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        unified_block_entities()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, e| !matches!(e, BlockEntity::Furnace(_)));
         furnace_due_queue()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -36714,7 +36651,6 @@ mod vanilla_1211_parity_tests {
         clients: Vec<Arc<Client>>,
         xps: Vec<Xp>,
         xp_pending: HashSet<i32>,
-        used: HashMap<DimBlockPos, Vec<(u64, u32, f32)>>,
     }
     impl FurnaceXpWorld {
         fn take() -> Self {
@@ -36723,9 +36659,6 @@ mod vanilla_1211_parity_tests {
                 xps: std::mem::take(&mut *xps().lock().unwrap_or_else(|e| e.into_inner())),
                 xp_pending: std::mem::take(
                     &mut *xp_pending().lock().unwrap_or_else(|e| e.into_inner()),
-                ),
-                used: std::mem::take(
-                    &mut *furnace_xp_used().lock().unwrap_or_else(|e| e.into_inner()),
                 ),
             }
         }
@@ -36736,8 +36669,6 @@ mod vanilla_1211_parity_tests {
             *xps().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.xps);
             *xp_pending().lock().unwrap_or_else(|e| e.into_inner()) =
                 std::mem::take(&mut self.xp_pending);
-            *furnace_xp_used().lock().unwrap_or_else(|e| e.into_inner()) =
-                std::mem::take(&mut self.used);
         }
     }
 
@@ -36747,33 +36678,14 @@ mod vanilla_1211_parity_tests {
     fn vanilla_1211_furnace_xp_pop_rolls_per_recipe_entry() {
         let _guard = world_guard();
         let _w = FurnaceXpWorld::take();
-        let pos = (DimId::Overworld, 88_001, 64, 88_001);
-        let (client, _rx) = client_pair();
-        *client.pos.lock().unwrap_or_else(|e| e.into_inner()) =
-            (88_001.0, 64.0, 88_001.0, 0.0, 0.0, true);
-        *client.open_furnace.lock().unwrap_or_else(|e| e.into_inner()) = Some(pos);
-        clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(Arc::new(client));
 
         // Two recipe entries: 2 smelts @ 1.0 xp and 3 smelts @ 2.0 xp → 8.
-        furnace_xp_used()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(pos, vec![(11, 2, 1.0), (22, 3, 2.0)]);
+        let mut ledger = vec![(11, 2, 1.0), (22, 3, 2.0)];
         let mut f = Furnace::empty();
         f.xp = 8.0;
-        furnace_xp_pop(&mut f, 88_001.0, 64.0, 88_001.0);
+        furnace_xp_pop(DimId::Overworld, &mut f, &mut ledger, 88_001.0, 64.0, 88_001.0);
         assert_eq!(f.xp, 0.0);
-        assert!(
-            furnace_xp_used()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&pos)
-                .is_none(),
-            "the ledger drains with the pop"
-        );
+        assert!(ledger.is_empty(), "the ledger drains with the pop");
         let live_orbs = || {
             xps()
                 .lock()
@@ -36791,14 +36703,12 @@ mod vanilla_1211_parity_tests {
 
         // A ledger whose implied total drifted from `f.xp` is stale: the pop
         // falls back to the single float-total roll and still drains it.
-        furnace_xp_used()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(pos, vec![(33, 1, 5.0)]);
+        let mut stale = vec![(33, 1, 5.0)];
         let mut f2 = Furnace::empty();
         f2.xp = 7.0;
-        furnace_xp_pop(&mut f2, 88_001.0, 64.0, 88_001.0);
+        furnace_xp_pop(DimId::Overworld, &mut f2, &mut stale, 88_001.0, 64.0, 88_001.0);
         assert_eq!(f2.xp, 0.0);
+        assert!(stale.is_empty());
         assert_eq!(
             live_orbs().iter().map(|v| i32::from(*v)).sum::<i32>(),
             15,
@@ -36811,26 +36721,15 @@ mod vanilla_1211_parity_tests {
     /// ledger onto the float total when they drift.
     #[test]
     fn vanilla_1211_furnace_xp_bank_tracks_recipe_counts() {
-        let _guard = world_guard();
-        let _w = FurnaceXpWorld::take();
-        let pos = (DimId::Overworld, 88_002, 64, 88_002);
-        furnace_xp_bank(pos, 5, 0.7, 0.0);
-        furnace_xp_bank(pos, 5, 0.7, 0.7);
-        furnace_xp_bank(pos, 9, 1.0, 1.4);
-        {
-            let used = furnace_xp_used().lock().unwrap_or_else(|e| e.into_inner());
-            assert_eq!(used[&pos], vec![(5, 2, 0.7), (9, 1, 1.0)]);
-        }
+        let mut ledger = Vec::new();
+        furnace_xp_bank(&mut ledger, 5, 0.7, 0.0);
+        furnace_xp_bank(&mut ledger, 5, 0.7, 0.7);
+        furnace_xp_bank(&mut ledger, 9, 1.0, 1.4);
+        assert_eq!(ledger, vec![(5, 2, 0.7), (9, 1, 1.0)]);
         // Drift (e.g. xp restored without counts) re-bases to one opaque
         // entry so the pop roll stays consistent with `f.xp`.
-        furnace_xp_bank(pos, 9, 1.0, 99.0);
-        {
-            let used = furnace_xp_used().lock().unwrap_or_else(|e| e.into_inner());
-            assert_eq!(
-                used[&pos],
-                vec![(FURNACE_XP_LEGACY_KEY, 1, 99.0), (9, 1, 1.0)]
-            );
-        }
+        furnace_xp_bank(&mut ledger, 9, 1.0, 99.0);
+        assert_eq!(ledger, vec![(FURNACE_XP_LEGACY_KEY, 1, 99.0), (9, 1, 1.0)]);
     }
 
     #[cfg(megu_vanilla_data)]
@@ -37351,18 +37250,18 @@ mod vanilla_1211_parity_tests {
         let bucket = name_to_item("bucket").expect("bucket");
         let water = name_to_item("water_bucket").expect("water_bucket");
         let reset = |furnace: Furnace| {
-            furnaces()
+            unified_block_entities()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(pos, furnace);
+                .insert_furnace(pos, furnace);
         };
 
         // Top face (hopper above): input only — even fuel goes to slot 0.
         reset(Furnace::empty());
         assert!(hopper_push_furnace(pos, (0, 1, 0), &(coal, 1, Vec::new())));
         {
-            let fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
-            let f = fs.get(&pos).unwrap();
+            let fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let f = fs.furnace(pos).unwrap();
             assert_eq!(f.input, (coal, 1, Vec::new()));
             assert_eq!(f.fuel, (0, 0, Vec::new()));
         }
@@ -37372,8 +37271,8 @@ mod vanilla_1211_parity_tests {
         assert!(!hopper_push_furnace(pos, (1, 0, 0), &(iron, 1, Vec::new())));
         assert!(hopper_push_furnace(pos, (1, 0, 0), &(coal, 1, Vec::new())));
         {
-            let fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
-            let f = fs.get(&pos).unwrap();
+            let fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let f = fs.furnace(pos).unwrap();
             assert_eq!(f.fuel, (coal, 1, Vec::new()));
             assert_eq!(f.input, (0, 0, Vec::new()));
         }
@@ -37382,8 +37281,8 @@ mod vanilla_1211_parity_tests {
         reset(Furnace::empty());
         assert!(hopper_push_furnace(pos, (0, -1, 0), &(coal, 1, Vec::new())));
         {
-            let fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
-            assert_eq!(fs.get(&pos).unwrap().fuel, (coal, 1, Vec::new()));
+            let fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(fs.furnace(pos).unwrap().fuel, (coal, 1, Vec::new()));
         }
 
         // `canPlaceItem` bucket rule: a bucket is accepted while the fuel
@@ -37414,7 +37313,10 @@ mod vanilla_1211_parity_tests {
             ..Furnace::empty()
         });
         assert_eq!(hopper_pull_furnace(pos), None, "coal stays put");
-        furnaces().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        unified_block_entities()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, e| !matches!(e, BlockEntity::Furnace(_)));
         furnace_due_queue()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -37444,9 +37346,9 @@ mod vanilla_1211_parity_tests {
         let iron = name_to_item("raw_iron").expect("raw_iron");
         let coal = name_to_item("coal").expect("coal");
         {
-            let mut fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
-            fs.clear();
-            fs.insert(
+            let mut fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            fs.retain(|_, e| !matches!(e, BlockEntity::Furnace(_)));
+            fs.insert_furnace(
                 pos,
                 probe_furnace(
                     (iron, 4, Vec::new()),
@@ -37467,8 +37369,8 @@ mod vanilla_1211_parity_tests {
         // Bank exactly one burn tick left with nothing to relight from: the
         // next tick drains to zero and vanilla flips the state back.
         {
-            let mut fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
-            let f = fs.get_mut(&pos).unwrap();
+            let mut fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let f = fs.furnace_mut(pos).unwrap();
             f.burn_left = 1;
             f.fuel = (0, 0, Vec::new());
             f.input = (0, 0, Vec::new());
@@ -37480,7 +37382,10 @@ mod vanilla_1211_parity_tests {
         );
 
         set_block_dim(DimId::Overworld, 0, 70, 0, prev);
-        furnaces().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        unified_block_entities()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, e| !matches!(e, BlockEntity::Furnace(_)));
         furnace_due_queue()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -37508,8 +37413,8 @@ mod vanilla_1211_parity_tests {
         let iron = name_to_item("raw_iron").expect("raw_iron");
         let coal = name_to_item("coal").expect("coal");
         {
-            let mut fs = furnaces().lock().unwrap_or_else(|e| e.into_inner());
-            fs.clear();
+            let mut fs = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            fs.retain(|_, e| !matches!(e, BlockEntity::Furnace(_)));
             let mut f = probe_furnace(
                 (iron, 4, Vec::new()),
                 (coal, 1, Vec::new()),
@@ -37521,7 +37426,7 @@ mod vanilla_1211_parity_tests {
             f.lit_duration = server_ticks(1_600) as i32;
             f.cook_total = server_ticks(200) as i32;
             f.progress = 40;
-            fs.insert(pos, f);
+            fs.insert_furnace(pos, f);
         }
         rebuild_furnace_due_queue();
         furnace_tick();
@@ -37558,7 +37463,10 @@ mod vanilla_1211_parity_tests {
             "prop 3 is cookingTotalTime"
         );
 
-        furnaces().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        unified_block_entities()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, e| !matches!(e, BlockEntity::Furnace(_)));
         furnace_due_queue()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -41234,7 +41142,7 @@ mod hopper_dimension_invariance_tests {
         marks: HashMap<(DimId, BlockPos), HopperMark>,
         backoff: HashMap<DimBlockPos, (u64, u32)>,
         chests: HashMap<ContainerKey, HashMap<i16, Stack>>,
-        furnaces: HashMap<DimBlockPos, Furnace>,
+        furnaces: Vec<(DimBlockPos, UnifiedFurnaceBe)>,
         furnace_due: tick_queue::DueMachineQueue<DimBlockPos>,
         drops: Vec<Drop>,
         drop_dims: HashMap<i32, DimId>,
@@ -41263,7 +41171,19 @@ mod hopper_dimension_invariance_tests {
         let marks = std::mem::take(&mut *hopper_marks().lock().unwrap_or_else(|e| e.into_inner()));
         let backoff = std::mem::take(&mut *backoff().lock().unwrap_or_else(|e| e.into_inner()));
         let chests = std::mem::take(&mut *chests().lock().unwrap_or_else(|e| e.into_inner()));
-        let furnaces = std::mem::take(&mut *furnaces().lock().unwrap_or_else(|e| e.into_inner()));
+        let furnaces = {
+            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let keys: Vec<DimBlockPos> = store
+                .iter()
+                .filter_map(|(&k, e)| matches!(e, BlockEntity::Furnace(_)).then_some(k))
+                .collect();
+            keys.into_iter()
+                .filter_map(|k| match store.remove(k) {
+                    Some(BlockEntity::Furnace(f)) => Some((k, f)),
+                    _ => None,
+                })
+                .collect()
+        };
         let furnace_due = std::mem::replace(
             &mut *furnace_due_queue()
                 .lock()
@@ -41319,7 +41239,13 @@ mod hopper_dimension_invariance_tests {
         *hopper_marks().lock().unwrap_or_else(|e| e.into_inner()) = saved.marks;
         *backoff().lock().unwrap_or_else(|e| e.into_inner()) = saved.backoff;
         *chests().lock().unwrap_or_else(|e| e.into_inner()) = saved.chests;
-        *furnaces().lock().unwrap_or_else(|e| e.into_inner()) = saved.furnaces;
+        {
+            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            store.retain(|_, e| !matches!(e, BlockEntity::Furnace(_)));
+            for (k, f) in saved.furnaces {
+                store.insert(k, BlockEntity::Furnace(f));
+            }
+        }
         *furnace_due_queue().lock().unwrap_or_else(|e| e.into_inner()) = saved.furnace_due;
         *drops().lock().unwrap_or_else(|e| e.into_inner()) = saved.drops;
         *drop_dims().lock().unwrap_or_else(|e| e.into_inner()) = saved.drop_dims;
@@ -41484,16 +41410,16 @@ mod hopper_dimension_invariance_tests {
             let mut cells = Cells::new();
             place_hopper(&mut cells, dim, hopper_pos, "down");
             cells.set(dim, hx, PY - 1, 0, container_state("furnace"));
-            furnaces()
+            unified_block_entities()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(furnace_pos, Furnace::empty());
+                .insert_furnace(furnace_pos, Furnace::empty());
             put(dim, hopper_pos, 0, (item, 1, Vec::new()));
             hopper_tick_dim(dim);
-            let input = furnaces()
+            let input = unified_block_entities()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .get(&furnace_pos)
+                .furnace(furnace_pos)
                 .expect("furnace entry")
                 .input
                 .clone();

@@ -54,7 +54,6 @@ struct ParkedMob {
 struct EvictedChunkArchive {
     edits: HashMap<u32, u32>,
     chests: Vec<(DimBlockPos, HashMap<i16, Stack>)>,
-    furnaces: Vec<(DimBlockPos, Furnace)>,
     live_entities: Vec<(DimBlockPos, (i32, LiveBlockEntity))>,
     unified_entities: Vec<(DimBlockPos, BlockEntity)>,
     anvil_records: Vec<(DimBlockPos, AnvilNbt)>,
@@ -70,7 +69,6 @@ impl EvictedChunkArchive {
     fn has_records(&self) -> bool {
         !(self.edits.is_empty()
             && self.chests.is_empty()
-            && self.furnaces.is_empty()
             && self.live_entities.is_empty()
             && self.unified_entities.is_empty()
             && self.anvil_records.is_empty()
@@ -85,7 +83,6 @@ impl EvictedChunkArchive {
     /// flush would write.
     fn block_entity_records(&self) -> usize {
         self.chests.len()
-            + self.furnaces.len()
             + self.live_entities.len()
             + self.unified_entities.len()
             + self.anvil_records.len()
@@ -196,11 +193,6 @@ fn live_chunk_has_records(dim: DimId, cx: i32, cz: i32) -> bool {
         .unwrap_or_else(|e| e.into_inner())
         .keys()
         .any(|key| matches!(key, ContainerKey::Block(pos) if block_in_chunk(pos)))
-        || furnaces()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .keys()
-            .any(block_in_chunk)
         || live_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -240,13 +232,6 @@ fn live_resident_chunks() -> HashSet<DimChunkKey> {
     );
     // One store per statement: an array literal of `keys()` copies would keep
     // every block-entity store locked until the whole `for` finished.
-    out.extend(
-        furnaces()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .keys()
-            .map(block_chunk),
-    );
     out.extend(
         anvil_block_entities()
             .lock()
@@ -337,20 +322,6 @@ fn park_evicted_chunk(dim: DimId, cx: i32, cz: i32) -> EvictedChunkArchive {
         }
     }
     {
-        let mut store = furnaces().lock().unwrap_or_else(|e| e.into_inner());
-        let keys: Vec<DimBlockPos> = store
-            .keys()
-            .copied()
-            .filter(|&(d, x, _, z)| d == dim && in_chunk(x, z))
-            .collect();
-        for key in keys {
-            if let Some(furnace) = store.remove(&key) {
-                remove_furnace_at(key.0, key.1, key.2, key.3);
-                archive.furnaces.push((key, furnace));
-            }
-        }
-    }
-    {
         let mut store = live_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -371,6 +342,11 @@ fn park_evicted_chunk(dim: DimId, cx: i32, cz: i32) -> EvictedChunkArchive {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove_chunk(dim, cx, cz);
+    for (pos, entity) in &archive.unified_entities {
+        if matches!(entity, BlockEntity::Furnace(_)) {
+            remove_furnace_at(pos.0, pos.1, pos.2, pos.3);
+        }
+    }
     {
         let mut store = anvil_block_entities()
             .lock()
@@ -690,13 +666,6 @@ fn rehydrate_evicted_chunk(dim: DimId, cx: i32, cz: i32) -> bool {
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(ContainerKey::Block(pos), slots);
         }
-        for (pos, furnace) in archive.furnaces {
-            furnaces()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(pos, furnace);
-            wake_furnace_at(pos.0, pos.1, pos.2, pos.3);
-        }
         {
             let mut store = live_block_entities()
                 .lock()
@@ -706,11 +675,20 @@ fn rehydrate_evicted_chunk(dim: DimId, cx: i32, cz: i32) -> bool {
             }
         }
         if !archive.unified_entities.is_empty() {
-            let mut store = unified_block_entities()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            for (pos, entity) in archive.unified_entities {
-                store.insert(pos, entity);
+            let mut wake_furnaces = Vec::new();
+            {
+                let mut store = unified_block_entities()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                for (pos, entity) in archive.unified_entities {
+                    if matches!(entity, BlockEntity::Furnace(_)) {
+                        wake_furnaces.push(pos);
+                    }
+                    store.insert(pos, entity);
+                }
+            }
+            for pos in wake_furnaces {
+                wake_furnace_at(pos.0, pos.1, pos.2, pos.3);
             }
         }
         for (pos, tag) in archive.anvil_records {

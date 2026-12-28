@@ -680,10 +680,10 @@ fn c2s_container_click_moves_stack_through_menu() {
     let fp: DimBlockPos = (DimId::Overworld, 11, 70, 11);
     *me.open_furnace.lock().unwrap_or_else(|e| e.into_inner()) = Some(fp);
     let item = name_to_item("cooked_beef").expect("cooked_beef item id");
-    furnaces()
+    unified_block_entities()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(
+        .insert_furnace(
             fp,
             Furnace {
                 input: (item, 3, Vec::new()),
@@ -701,8 +701,8 @@ fn c2s_container_click_moves_stack_through_menu() {
     assert_eq!(cursor.0, item, "cursor picked up the input stack");
     assert_eq!(cursor.1, 3);
     drop(cursor);
-    let furnaces = furnaces().lock().unwrap_or_else(|e| e.into_inner());
-    let furnace = furnaces.get(&fp).expect("furnace still present");
+    let furnaces = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+    let furnace = furnaces.furnace(fp).expect("furnace still present");
     assert_eq!(furnace.input.1, 0, "input slot drained onto cursor");
 }
 

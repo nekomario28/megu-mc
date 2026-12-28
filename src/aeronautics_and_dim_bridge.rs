@@ -2572,10 +2572,10 @@ fn adb_capture_block_entity(dim: DimId, pos: [i32; 3]) -> Option<Vec<u8>> {
         }
         records.push((ADB_BE_CONTAINER, body));
     }
-    if let Some(furnace) = furnaces()
+    if let Some(furnace) = unified_block_entities()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get(&key)
+        .furnace(key)
     {
         let mut body = Vec::new();
         adb_be_w_stack(&mut body, &furnace.input);
@@ -2731,10 +2731,10 @@ fn adb_restore_block_entity(dim: DimId, pos: [i32; 3], payload: &[u8]) -> bool {
                 // Vanilla `b(ub,jo$a)` re-derives litDuration from the fuel
                 // stack on load instead of persisting it.
                 let lit_duration = fuel_ticks(fuel.0);
-                furnaces()
+                unified_block_entities()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .insert(
+                    .insert_furnace(
                         key,
                         Furnace {
                             input,
@@ -2782,10 +2782,6 @@ fn adb_remove_block_entity_records(dim: DimId, pos: [i32; 3]) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&ContainerKey::at(dim, (pos[0], pos[1], pos[2])));
-    furnaces()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&key);
     unified_block_entities()
         .lock()
         .unwrap_or_else(|e| e.into_inner())

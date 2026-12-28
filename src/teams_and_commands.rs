@@ -5660,12 +5660,19 @@ fn data_sync_block_items(dim: DimId, (x, y, z): BlockPos, root: &ExecTag) {
         Some(items) => {
             if let Ok(mut slots) = items_nbt_to_stacks(items) {
                 if furnace {
-                    if let Some(f) = furnaces().lock().unwrap_or_else(|e| e.into_inner()).get_mut(&key) {
-                        let old_input = f.input.clone();
-                        f.input = slots.remove(&0).unwrap_or_default();
-                        f.fuel = slots.remove(&1).unwrap_or_default();
-                        f.output = slots.remove(&2).unwrap_or_default();
-                        furnace_input_settled(f, key, &old_input);
+                    let updated = unified_block_entities()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .furnace_mut(key)
+                        .map(|f| {
+                            let old_input = f.input.clone();
+                            f.input = slots.remove(&0).unwrap_or_default();
+                            f.fuel = slots.remove(&1).unwrap_or_default();
+                            f.output = slots.remove(&2).unwrap_or_default();
+                            furnace_input_settled(f, key, &old_input);
+                        })
+                        .is_some();
+                    if updated {
                         wake_furnace_at(dim, x, y, z);
                     }
                 } else {
@@ -5681,12 +5688,19 @@ fn data_sync_block_items(dim: DimId, (x, y, z): BlockPos, root: &ExecTag) {
             // A removed `Items` empties a live furnace only when it held
             // anything; `furnace_slots` reports the non-empty slots.
             if furnace && !furnace_slots((x, y, z)).is_empty() {
-                if let Some(f) = furnaces().lock().unwrap_or_else(|e| e.into_inner()).get_mut(&key) {
-                    let old_input = f.input.clone();
-                    f.input = (0, 0, Vec::new());
-                    f.fuel = (0, 0, Vec::new());
-                    f.output = (0, 0, Vec::new());
-                    furnace_input_settled(f, key, &old_input);
+                let updated = unified_block_entities()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .furnace_mut(key)
+                    .map(|f| {
+                        let old_input = f.input.clone();
+                        f.input = (0, 0, Vec::new());
+                        f.fuel = (0, 0, Vec::new());
+                        f.output = (0, 0, Vec::new());
+                        furnace_input_settled(f, key, &old_input);
+                    })
+                    .is_some();
+                if updated {
                     wake_furnace_at(dim, x, y, z);
                 }
             }

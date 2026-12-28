@@ -412,21 +412,4 @@ fn rv_varint(b: &[u8], p: &mut usize) -> i64 {
     v
 }
 
-/// Clone a furnace's persisted fields with fresh derived caches.
-fn clone_furnace_for_footer(fr: &Furnace) -> Furnace {
-    Furnace {
-        input: fr.input.clone(),
-        fuel: fr.fuel.clone(),
-        output: fr.output.clone(),
-        burn_left: fr.burn_left,
-        lit_duration: fr.lit_duration,
-        cook_total: fr.cook_total,
-        progress: fr.progress,
-        dirty: false,
-        xp: fr.xp,
-        recipe_cache: CachedLookup::default(),
-        fuel_cache: CachedLookup::default(),
-    }
-}
-
 
