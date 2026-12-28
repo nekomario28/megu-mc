@@ -28,10 +28,6 @@ const CLOUD_FAST_CELL_LOCAL_SIZE: i32 = 32;
 const CLOUD_TICKS_PER_SECOND: f32 = 20.0;
 const CLOUD_SCROLL_PER_TICK: f32 = 0.03;
 const CLOUD_TEXELS_PER_SHEET: f32 = 256.0;
-#[cfg(test)]
-const CLOUD_BLOCKS_PER_TEXEL: f32 = 12.0;
-#[cfg(test)]
-const CLOUD_UV_PER_BLOCK: f32 = 1.0 / (CLOUD_TEXELS_PER_SHEET * CLOUD_BLOCKS_PER_TEXEL);
 /// `buildClouds` quantizes the camera-relative deck into 4-block bands before
 /// deciding which height faces are visible (`f29 > -5.0` / `f29 <= 5.0`).
 const CLOUD_HEIGHT_QUANTUM: f32 = 4.0;
@@ -338,6 +334,9 @@ pub(crate) fn write_cloud_slab(
 mod tests {
     use super::*;
     use crate::world_env_pass::VANILLA_CLOUD_HEIGHT;
+
+    const CLOUD_BLOCKS_PER_TEXEL: f32 = 12.0;
+    const CLOUD_UV_PER_BLOCK: f32 = 1.0 / (CLOUD_TEXELS_PER_SHEET * CLOUD_BLOCKS_PER_TEXEL);
 
     fn collect(camera: [f32; 3], height: f32, time: f32, fancy: bool) -> Vec<CloudQuad> {
         let mut out = Vec::new();

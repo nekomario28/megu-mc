@@ -2187,16 +2187,6 @@ fn live_pickup_all_live(
     }
     fx
 }
-#[cfg(test)]
-fn player_has_correct_tool_for_drops(block: i64, held: &Stack) -> bool {
-    let Some(reg) = block_registry::breg() else { return true; };
-    if reg.can_harvest(block as u32, -1) { return true; }
-    if let Some(tool) = tool_component_for(held) {
-        tool_component_correct(&tool, block as u32, reg)
-    } else {
-        reg.can_harvest(block as u32, held.0)
-    }
-}
 fn emit_enchant_table_use(dim: DimId, x: i32, y: i32, z: i32) {
     let rng = (world_rng::next_u64() >> 40) as f32 / 16_777_216.0;
     play_world_sound(dim, "block.enchantment_table.use", SOUND_SOURCE_BLOCKS,
@@ -2384,12 +2374,22 @@ mod lane_3_fix_6_tests {
         data.extend_from_slice(&1.0f32.to_be_bytes());
         write_varint(&mut data, 1);
         let fast = (item("stick"), 1, vec![(COMP_TOOL, data)]);
-        assert!(player_has_correct_tool_for_drops(stone as i64, &fast));
-        assert!(player_has_correct_tool_for_drops(dirt as i64, &fast));
+        let can_stone = block_has_correct_tool_for_drops(reg, stone, &fast);
+        let can_dirt = block_has_correct_tool_for_drops(reg, dirt, &fast);
+        assert!(can_stone);
+        assert!(can_dirt);
         let expect_stone = block_hardness(stone as i64) * 1.5 / 32.0;
         let expect_dirt = block_hardness(dirt as i64) * 1.5 / 1.0;
-        assert!((dig_seconds(stone as i64, &fast).unwrap() - expect_stone).abs() < 1e-4);
-        assert!((dig_seconds(dirt as i64, &fast).unwrap() - expect_dirt).abs() < 1e-4);
+        assert!(
+            (dig_seconds_for_can_harvest(stone as i64, &fast, can_stone).unwrap() - expect_stone)
+                .abs()
+                < 1e-4
+        );
+        assert!(
+            (dig_seconds_for_can_harvest(dirt as i64, &fast, can_dirt).unwrap() - expect_dirt)
+                .abs()
+                < 1e-4
+        );
     }
     #[test]
     fn quick_craft_live_distributes_and_legacy_caps_painted_slots() {

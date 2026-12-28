@@ -291,12 +291,6 @@ impl<J: StreamJob> Queue<J> {
         self.shared.inner.lock_unpoison()
     }
 
-    /// Enqueue `(dim, cx, cz)` for generation at the default priority.
-    #[cfg(test)]
-    fn request(&self, key: GenKey, generation: u64) -> Option<Ticket> {
-        self.request_priority(key, generation, 0)
-    }
-
     /// Enqueue `(dim, cx, cz)` for generation, or return the live ticket a
     /// racing requester already holds. `None` when the queue is full of
     /// unresolved work — the caller falls back to generating inline.
@@ -1238,6 +1232,12 @@ pub(crate) fn prof_note() {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    impl<J: StreamJob> Queue<J> {
+        fn request(&self, key: GenKey, generation: u64) -> Option<Ticket> {
+            self.request_priority(key, generation, 0)
+        }
+    }
 
     /// A job that records which thread ran which stage and in which order, so
     /// the queue's guarantees are checked without a real generator.

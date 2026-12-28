@@ -1313,24 +1313,6 @@ fn player_hotbar_menu_slots() -> std::ops::RangeInclusive<i16> {
         ..=i16::from(megu_core::slot_coords::PlayerMenuSlot::HOTBAR_LAST)
 }
 
-#[cfg(test)]
-const DIG_REACH_POLICY: megu_core::pose_ray::ReachPolicy =
-    megu_core::pose_ray::ReachPolicy::with_server_acceptance(
-        megu_core::pose_ray::InteractionReach {
-            block_survival: 4.9,
-            block_creative: 5.6,
-            entity_survival: 3.0,
-            entity_creative: 5.0,
-        },
-    );
-
-#[cfg(test)]
-fn hotbar_slot_from_menu(menu: i16) -> Option<megu_core::slot_coords::HotbarSlot> {
-    let index = u8::try_from(menu).ok()?;
-    let menu = megu_core::slot_coords::PlayerMenuSlot::try_from(index).ok()?;
-    megu_core::slot_coords::HotbarSlot::try_from(menu).ok()
-}
-
 fn suitable_hotbar_slot(inv: &SlotMap, held: i16) -> i16 {
     for i in 0..9i16 {
         let cand = (held + i) % 9;

@@ -753,20 +753,6 @@ fn tool_dig_speed(held: &Stack, block: i64) -> f32 {
     )
 }
 
-#[cfg(test)]
-fn dig_seconds(block: i64, held: &Stack) -> Option<f32> {
-    let h = block_hardness(block);
-    if h < 0.0 {
-        return None;
-    }
-    if h == 0.0 {
-        return Some(0.0);
-    }
-    let speed = tool_dig_speed(held, block);
-    let can = player_has_correct_tool_for_drops(block, held);
-    Some(h * if can { 1.5 } else { 5.0 } / speed)
-}
-
 fn enchant_level(c: &Comps, id: i64) -> i64 {
     enchantments_get(c)
         .iter()
@@ -30043,131 +30029,6 @@ fn ominous_bottle_amplifier(st: &Stack) -> Option<i64> {
     comp_varint(&st.2, COMP_OMINOUS_BOTTLE_AMPLIFIER).map(|a| a.clamp(0, 4))
 }
 
-/// Whether a `can_break`/`can_place_on` predicate set permits `state`
-/// (adventure-mode predicates; the server applies them to block-break and
-/// block-place decisions like vanilla's `AdventureModePredicate.test`).
-#[cfg(all(test, megu_vanilla_data))]
-fn block_predicates_allow(data: &[u8], state: u32, reg: &crate::block_registry::BReg) -> bool {
-    let mut p = 0;
-    let Some(n) = slot_read_count(data, &mut p, 256) else {
-        return true;
-    };
-    let mut any = false;
-    for _ in 0..n {
-        let start = p;
-        if slot_read_block_predicate(data, &mut p).is_none() {
-            return false;
-        }
-        if p == start {
-            return false;
-        }
-        let mut q = start;
-        if predicate_matches_state(data, &mut q, state, reg) {
-            any = true;
-        }
-    }
-    n == 0 || any
-}
-
-/// Re-reads one `can_break`/`can_place_on` block predicate
-/// (`{blocks?, properties?, nbt?}`) and tests whether it covers `state`.
-#[cfg(all(test, megu_vanilla_data))]
-fn predicate_matches_state(
-    data: &[u8],
-    p: &mut usize,
-    state: u32,
-    reg: &crate::block_registry::BReg,
-) -> bool {
-    if slot_read_bool(data, p) == Some(true) {
-        // `blocks`: a block holder set (tag name or explicit ids).
-        let kind = match slot_read_varint(data, p) {
-            Some(k) => k,
-            None => return false,
-        };
-        let covered = if kind == 0 {
-            match comp_read_string(data, p) {
-                Some(tag) => reg.in_tag(state, &tag),
-                None => return false,
-            }
-        } else {
-            let count = usize::try_from(kind - 1).ok().filter(|&n| n <= 4096);
-            let Some(count) = count else { return false };
-            let mut covered = false;
-            for _ in 0..count {
-                match slot_read_varint(data, p) {
-                    Some(v) => {
-                        if reg.block_id_of(state) == Some(v as i32) {
-                            covered = true;
-                        }
-                    }
-                    None => return false,
-                }
-            }
-            covered
-        };
-        if !covered {
-            return false;
-        }
-    } else if slot_read_bool(data, p).is_none() {
-        return false;
-    }
-    if slot_read_bool(data, p) == Some(true) {
-        // `properties`: exact `name=value` or numeric `[min,max]` matchers.
-        let Some(n) = slot_read_count(data, p, 256) else {
-            return false;
-        };
-        for _ in 0..n {
-            let Some(name) = comp_read_string(data, p) else {
-                return false;
-            };
-            let current = reg.get_prop(state, &name);
-            if slot_read_bool(data, p) == Some(true) {
-                let Some(want) = comp_read_string(data, p) else {
-                    return false;
-                };
-                if current.as_deref() != Some(want.as_str()) {
-                    return false;
-                }
-            } else {
-                let (Some(min), Some(max)) = (
-                    comp_read_string(data, p),
-                    comp_read_string(data, p),
-                ) else {
-                    return false;
-                };
-                let (Ok(min), Ok(max), Some(cur)) = (
-                    min.parse::<i64>(),
-                    max.parse::<i64>(),
-                    current.as_deref().and_then(|v| v.parse::<i64>().ok()),
-                ) else {
-                    return false;
-                };
-                if !(min..=max).contains(&cur) {
-                    return false;
-                }
-            }
-        }
-    }
-    // Optional `nbt` matcher: block entities are not covered here.
-    slot_read_optional_nbt(data, p).is_some()
-}
-
-#[cfg(all(test, megu_vanilla_data))]
-fn stack_can_break(st: &Stack, state: u32, reg: &crate::block_registry::BReg) -> bool {
-    match comp_get(&st.2, COMP_CAN_BREAK) {
-        Some(data) => block_predicates_allow(data, state, reg),
-        None => true,
-    }
-}
-
-#[cfg(all(test, megu_vanilla_data))]
-fn stack_can_place_on(st: &Stack, state: u32, reg: &crate::block_registry::BReg) -> bool {
-    match comp_get(&st.2, COMP_CAN_PLACE_ON) {
-        Some(data) => block_predicates_allow(data, state, reg),
-        None => true,
-    }
-}
-
 /// `minecraft:dyed_color`: 4-byte RGB float + `show_in_tooltip` flag.
 fn stack_dyed_rgb(st: &Stack) -> Option<i64> {
     comp_get(&st.2, COMP_DYED_COLOR)
@@ -32937,8 +32798,18 @@ mod v1211_comp_tests {
         );
         let plain = (stick, 1, Vec::new());
         // The rule's speed replaces the (absent) vanilla tier speed.
-        let with_tool = dig_seconds(stone_state as i64, &fast).unwrap();
-        let without = dig_seconds(stone_state as i64, &plain).unwrap();
+        let with_tool = dig_seconds_for_can_harvest(
+            stone_state as i64,
+            &fast,
+            block_has_correct_tool_for_drops(reg, stone_state, &fast),
+        )
+        .unwrap();
+        let without = dig_seconds_for_can_harvest(
+            stone_state as i64,
+            &plain,
+            block_has_correct_tool_for_drops(reg, stone_state, &plain),
+        )
+        .unwrap();
         assert!(with_tool < without);
         // correct_for_drops drives the harvestable multiplier path.
         let tool = tool_component_for(&fast).unwrap();
@@ -33097,17 +32968,44 @@ mod v1211_comp_tests {
                 (COMP_CAN_PLACE_ON, predicate_payload(stone_id)),
             ],
         );
-        assert!(stack_can_break(&st, stone_state, reg));
-        assert!(!stack_can_break(&st, dirt_state, reg));
-        assert!(stack_can_place_on(&st, stone_state, reg));
-        assert!(!stack_can_place_on(&st, dirt_state, reg));
-        // Missing components default to "allowed everywhere" (survival rules).
+        assert!(adventure_stack_allows(
+            reg,
+            AdventureTarget::state_only(stone_state),
+            &st,
+            COMP_CAN_BREAK
+        ));
+        assert!(!adventure_stack_allows(
+            reg,
+            AdventureTarget::state_only(dirt_state),
+            &st,
+            COMP_CAN_BREAK
+        ));
+        assert!(adventure_stack_allows(
+            reg,
+            AdventureTarget::state_only(stone_state),
+            &st,
+            COMP_CAN_PLACE_ON
+        ));
+        assert!(!adventure_stack_allows(
+            reg,
+            AdventureTarget::state_only(dirt_state),
+            &st,
+            COMP_CAN_PLACE_ON
+        ));
+        // Missing components deny in adventure mode (vanilla AdventureModePredicate).
         let plain = (item("stick"), 1, Vec::new());
-        assert!(stack_can_break(&plain, dirt_state, reg));
-        assert!(stack_can_place_on(&plain, dirt_state, reg));
-        // The block-level evaluator answers the same question directly.
-        assert!(block_predicates_allow(&predicate_payload(stone_id), stone_state, reg));
-        assert!(!block_predicates_allow(&predicate_payload(stone_id), dirt_state, reg));
+        assert!(!adventure_stack_allows(
+            reg,
+            AdventureTarget::state_only(dirt_state),
+            &plain,
+            COMP_CAN_BREAK
+        ));
+        assert!(!adventure_stack_allows(
+            reg,
+            AdventureTarget::state_only(dirt_state),
+            &plain,
+            COMP_CAN_PLACE_ON
+        ));
     }
 
     /// `minecraft:block_state`: `{property: value}` overrides applied to the

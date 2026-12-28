@@ -20,6 +20,25 @@ mod color_space_boundary_tests;
 mod notice_and_uniform_gating_tests;
 mod lod_terrain_tests;
 
+pub(super) fn append_baked_face(
+    geometry: &mut super::ShapedTerrainGeometry,
+    face: &super::BakedTerrainFace,
+    sprites: &mut super::SpriteLookup<'_>,
+    uv_shrink: f32,
+    constant_ambient_light: bool,
+    cutout_mipped: &[bool],
+) {
+    super::append_baked_face_with_smooth_lighting(
+        geometry,
+        face,
+        sprites,
+        uv_shrink,
+        constant_ambient_light,
+        cutout_mipped,
+        true,
+    );
+}
+
 /// Upload one baked face through a sprite table holding a single
 /// `texture -> index` entry: the shaped-terrain path without a GPU atlas.
 /// `cutout_mipped` is the renderer's per-state vanilla
@@ -39,7 +58,7 @@ pub(super) fn append_face_with_sprite(
         indices: &indices,
         cache: &mut cache,
     };
-    super::append_baked_face(
+    append_baked_face(
         geometry,
         face,
         &mut sprites,

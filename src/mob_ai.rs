@@ -3956,9 +3956,6 @@ pub(crate) struct MobGoalSettings {
 pub(crate) struct MobGoalPlan {
     /// Ordered by priority, preserving vanilla's registration order for ties.
     pub goals: Vec<(i32, MobGoalKind)>,
-    /// Target goals need inputs the current engine does not supply.
-    #[cfg(test)]
-    pub missing_targets: &'static [(i32, &'static str)],
     /// The mob's eye height; look and bow goals place their points on it.
     eye_height: f64,
 }
@@ -4041,37 +4038,6 @@ const VINDICATOR_GOALS: &[(i32, MobGoalKind)] = &[
     (7, MobGoalKind::RandomLookAround),
 ];
 
-// Target goals the current engine cannot build: the vanilla
-// `registerTargetGoals` inventory for the pinned protocol-767 registry.
-const ZOMBIE_MISSING_TARGETS: &[(i32, &str)] = &[
-    (1, "HurtByTargetGoal (alerts allies, including zombified piglins)"),
-    (2, "NearestAttackableTargetGoal<Player>"),
-    (3, "NearestAttackableTargetGoal<AbstractVillager>"),
-    (3, "NearestAttackableTargetGoal<IronGolem>"),
-    (5, "NearestAttackableTargetGoal<Turtle> (baby on land)"),
-];
-
-const SKELETON_MISSING_TARGETS: &[(i32, &str)] = &[
-    (1, "HurtByTargetGoal"),
-    (2, "NearestAttackableTargetGoal<Player>"),
-    (3, "NearestAttackableTargetGoal<IronGolem>"),
-    (3, "NearestAttackableTargetGoal<Turtle> (baby on land)"),
-];
-
-const CREEPER_MISSING_TARGETS: &[(i32, &str)] = &[
-    (1, "NearestAttackableTargetGoal<Player>"),
-    (2, "HurtByTargetGoal"),
-];
-
-const SPIDER_MISSING_TARGETS: &[(i32, &str)] = &[
-    (1, "HurtByTargetGoal"),
-    (2, "SpiderTargetGoal<Player>"),
-    (3, "SpiderTargetGoal<IronGolem>"),
-];
-
-/// The mobs whose every vanilla target goal is already implemented.
-const NO_MISSING_TARGETS: &[(i32, &str)] = &[];
-
 /// Table slots whose goal depends on registration-time equipment state.
 const ZOMBIE_VILLAGE_GOAL: usize = 2;
 const SKELETON_ATTACK_GOAL: usize = 3;
@@ -4102,16 +4068,16 @@ impl MobGoalPlan {
         use MobGoalKind::*;
         let entity = entity_spec_by_id(etype)?;
         let zombie = ZOMBIE_FAMILY.contains(&entity.name);
-        let (base, missing_targets) = match entity.name {
-            _ if zombie => (ZOMBIE_GOALS, ZOMBIE_MISSING_TARGETS),
-            name if is_skeleton_etype(name) => (SKELETON_GOALS, SKELETON_MISSING_TARGETS),
-            "minecraft:creeper" => (CREEPER_GOALS, CREEPER_MISSING_TARGETS),
-            "minecraft:spider" | "minecraft:cave_spider" => (SPIDER_GOALS, SPIDER_MISSING_TARGETS),
+        let base = match entity.name {
+            _ if zombie => ZOMBIE_GOALS,
+            name if is_skeleton_etype(name) => SKELETON_GOALS,
+            "minecraft:creeper" => CREEPER_GOALS,
+            "minecraft:spider" | "minecraft:cave_spider" => SPIDER_GOALS,
             // The Enemy-mob target goal is implemented: it lives in
             // `build_target_selector_for_etype`.
-            "minecraft:snow_golem" => (SNOW_GOLEM_GOALS, NO_MISSING_TARGETS),
-            "minecraft:villager" => (VILLAGER_GOALS, NO_MISSING_TARGETS),
-            "minecraft:vindicator" => (VINDICATOR_GOALS, NO_MISSING_TARGETS),
+            "minecraft:snow_golem" => SNOW_GOLEM_GOALS,
+            "minecraft:villager" => VILLAGER_GOALS,
+            "minecraft:vindicator" => VINDICATOR_GOALS,
             _ => return None,
         };
         let mut goals = base.to_vec();
@@ -4134,11 +4100,8 @@ impl MobGoalPlan {
                 tipped: skeleton_tipped_arrow(entity.name),
             };
         }
-        let _ = missing_targets;
         Some(Self {
             goals,
-            #[cfg(test)]
-            missing_targets,
             eye_height: f64::from(entity.eye_height),
         })
     }
@@ -5444,7 +5407,7 @@ mod mob_ai_tests {
                 &[1, 2, 3, 4, 5, 6, 6],
             ),
         ];
-        for (name, goals, missing_targets, active_priorities) in cases {
+        for (name, goals, _missing_targets, active_priorities) in cases {
             let etype = entity_spec_by_name(name).unwrap().id;
             let plan = MobGoalPlan::for_entity(
                 etype,
@@ -5455,7 +5418,6 @@ mod mob_ai_tests {
             )
             .unwrap();
             assert_eq!(plan.goals, goals, "{name}");
-            assert_eq!(plan.missing_targets, missing_targets, "{name}");
             let selector = plan.build_selector(0);
             let installed: Vec<_> = selector.goals.iter().map(|g| g.goal.priority()).collect();
             assert_eq!(installed, active_priorities, "{name}");

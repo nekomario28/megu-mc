@@ -343,25 +343,7 @@ fn anvil_incremental_saves() -> &'static Mutex<IncrementalSaveQueue> {
     &server_stores_root().anvil_incremental_saves
 }
 
-// ---------- crash-recovery: dir fsync + reopen staging sweep ----------
-
-/// Best-effort `fsync` of the directory holding `path`. A staged write that is
-/// `sync_all`ed and renamed can still be rolled back by a crash if the
-/// directory entry itself never reached disk; on POSIX this pins it, and where
-/// opening a directory as a file fails (Windows) the write already survives
-/// the rename, so failure is a safe no-op.
-#[cfg(test)]
-fn anvil_sync_parent_dir(path: &std::path::Path) {
-    let Some(parent) = path.parent() else {
-        return;
-    };
-    let parent = if parent.as_os_str().is_empty() {
-        std::path::Path::new(".")
-    } else {
-        parent
-    };
-    let _ = std::fs::File::open(parent).and_then(|f| f.sync_all());
-}
+// ---------- crash-recovery: reopen staging sweep ----------
 
 /// Fold an interrupted `level.dat` rotation back into one live file and sweep
 /// orphaned `.tmp` staging files out of the world directory and its region /
@@ -1277,8 +1259,10 @@ mod region_tests {
         assert!(!dir.join("region/r.0.0.mca.tmp").exists());
         assert!(nested_tmp_dir.is_dir(), "directories are never swept");
         // Syncing a parent dir is best-effort and must not fail the caller.
-        anvil_sync_parent_dir(&dir.join("level.dat"));
-        anvil_sync_parent_dir(std::path::Path::new("relative-name-only"));
+        megu_state_store::anvil_codecs::region::anvil_sync_parent_dir_core(&dir.join("level.dat"));
+        megu_state_store::anvil_codecs::region::anvil_sync_parent_dir_core(
+            std::path::Path::new("relative-name-only"),
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

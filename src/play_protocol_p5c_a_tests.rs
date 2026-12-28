@@ -685,7 +685,7 @@
     }
 
     impl AdventureTarget {
-        fn state_only(state: u32) -> Self {
+        pub(crate) fn state_only(state: u32) -> Self {
             Self { state, pos: None }
         }
     }

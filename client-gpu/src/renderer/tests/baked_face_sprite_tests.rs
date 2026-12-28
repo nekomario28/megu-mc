@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
-use super::append_face_with_sprite;
+use super::{append_baked_face, append_face_with_sprite};
 use super::super::*;
 
 /// The dense interned-id slots must answer exactly what [`sprite_index_of`]

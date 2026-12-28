@@ -335,10 +335,6 @@ static ANVIL_PLAYER_NAMES: OnceLock<Mutex<HashMap<[u8; 16], String>>> = OnceLock
 fn anvil_player_names() -> &'static Mutex<HashMap<[u8; 16], String>> {
     ANVIL_PLAYER_NAMES.get_or_init(Mutex::default)
 }
-#[cfg(test)]
-fn anvil_remember_player_name(uuid: [u8; 16], name: &str) {
-    anvil_player_names().lock_unpoison().insert(uuid, name.to_owned());
-}
 fn anvil_player_name_map() -> HashMap<[u8; 16], String> {
     let mut map = anvil_player_names().lock_unpoison().clone();
     for client in client_snapshot() {
@@ -2188,7 +2184,7 @@ mod anvil_parity_gaps_tests {
         ); let old_dp = std::mem::take(&mut *adv_prog());
         let old_stats = std::mem::take(&mut *player_stats().lock_unpoison()); let old_names = anvil_player_names().lock_unpoison().clone();
         let dir = tmp_anvil_dir("aux-json"); let uuid = [0x6bu8; 16];
-        anvil_remember_player_name(uuid, "AdvTester"); let stone_id = rbs_protocol_table()
+        anvil_player_names().lock_unpoison().insert(uuid, "AdvTester".to_owned()); let stone_id = rbs_protocol_table()
             .registry_id("minecraft:block", "minecraft:stone")
             .expect("stone") as i32; let custom_id = custom_stat_id("minecraft:play_time").expect("play_time");
         let mut stats = PlayerStats::new(); stats.increment(StatCategory::Mined, stone_id, 5);

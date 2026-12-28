@@ -696,44 +696,6 @@ impl ChunkPacketCache {
         }
     }
 
-    /// Approximate live heap bytes retained: each entry's frame length, its
-    /// emitter list, and the entry struct itself. Arc slice capacity is not
-    /// observable, so the metric deliberately uses the owned byte length.
-    #[cfg(test)]
-    pub(crate) fn estimated_bytes(&self) -> usize {
-        self.map
-            .values()
-            .map(|entry| {
-                let frame_bytes = match &entry.payload {
-                    CachedPayload::Plain(frame)
-                    | CachedPayload::Compressed { frame, .. } => frame.len(),
-                };
-                frame_bytes
-                    + entry.own_emitters.capacity()
-                        * std::mem::size_of::<((i32, i32, i32), u8)>()
-                    + std::mem::size_of::<CachedChunkPacket>()
-            })
-            .sum()
-    }
-
-    /// Store `payload` (no packet id — the `0x27` prefix is added here) at
-    /// `revision`. Test-only convenience that inserts an uncompressed frame;
-    /// production builds frame/compress off-lock via [`Self::frame_uncached`]
-    /// and store via [`Self::insert_framed`].
-    #[cfg(test)]
-    pub(crate) fn insert(
-        &mut self,
-        generation: u64,
-        key: (crate::DimId, i32, i32, bool),
-        revision: u64,
-        own_emitters: Vec<((i32, i32, i32), u8)>,
-        payload: Vec<u8>,
-    ) {
-        self.sync_generation(generation);
-        let payload = CachedPayload::Plain(Arc::from(plain_frame(&chunk_packet_body(&payload))));
-        self.insert_entry(key, revision, own_emitters, payload);
-    }
-
     /// Store an already-framed (and when `compression.is_some()`, already
     /// deflated) `0x27` wire frame built off-lock via [`Self::frame_uncached`].
     /// Skips both holding the cache mutex during zlib and allocating a
@@ -794,10 +756,49 @@ impl ChunkPacketCache {
         }
     }
 
-    #[cfg(all(test, megu_vanilla_data))]
     pub(crate) fn clear(&mut self) {
         self.map.clear();
         self.lru.clear();
+    }
+}
+
+#[cfg(test)]
+mod chunk_packet_cache_test_ext {
+    use super::*;
+
+    impl ChunkPacketCache {
+        /// Approximate live heap bytes retained: each entry's frame length, its
+        /// emitter list, and the entry struct itself.
+        pub(crate) fn estimated_bytes(&self) -> usize {
+            self.map
+                .values()
+                .map(|entry| {
+                    let frame_bytes = match &entry.payload {
+                        CachedPayload::Plain(frame)
+                        | CachedPayload::Compressed { frame, .. } => frame.len(),
+                    };
+                    frame_bytes
+                        + entry.own_emitters.capacity()
+                            * std::mem::size_of::<((i32, i32, i32), u8)>()
+                        + std::mem::size_of::<CachedChunkPacket>()
+                })
+                .sum()
+        }
+
+        /// Test convenience that inserts an uncompressed `0x27` frame at `revision`.
+        pub(crate) fn insert(
+            &mut self,
+            generation: u64,
+            key: (crate::DimId, i32, i32, bool),
+            revision: u64,
+            own_emitters: Vec<((i32, i32, i32), u8)>,
+            payload: Vec<u8>,
+        ) {
+            self.sync_generation(generation);
+            let payload =
+                CachedPayload::Plain(Arc::from(plain_frame(&chunk_packet_body(&payload))));
+            self.insert_entry(key, revision, own_emitters, payload);
+        }
     }
 }
 

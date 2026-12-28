@@ -354,8 +354,6 @@ use rings::stage_particle_instances;
 use section_geometry::LiveTerrainSection;
 use section_geometry::PendingSectionUpload;
 use section_geometry::ShapedTerrainGeometry;
-#[cfg(test)]
-use section_geometry::append_baked_face;
 use section_geometry::{append_baked_face_with_smooth_lighting, append_unpacked_quad_with_smooth_lighting};
 use section_geometry::build_translucent_tail;
 use section_geometry::decode_packed_local;

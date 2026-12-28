@@ -27583,6 +27583,7 @@ fn clear_derived_chunk_caches() -> usize {
     op_bands().clear();
     let dropped = section_store().clear();
     derived_chunk_caches().clear_all();
+    chunk_packet_cache().lock_unpoison().clear();
     CHUNK_VERSION_SEQ.fetch_add(1, Ordering::Relaxed);
     dropped
 }

@@ -4,6 +4,22 @@
 mod play_protocol_opt_s2_tests {
     use super::*;
 
+    const DIG_REACH_POLICY: megu_core::pose_ray::ReachPolicy =
+        megu_core::pose_ray::ReachPolicy::with_server_acceptance(
+            megu_core::pose_ray::InteractionReach {
+                block_survival: 4.9,
+                block_creative: 5.6,
+                entity_survival: 3.0,
+                entity_creative: 5.0,
+            },
+        );
+
+    fn hotbar_slot_from_menu(menu: i16) -> Option<megu_core::slot_coords::HotbarSlot> {
+        let index = u8::try_from(menu).ok()?;
+        let menu = megu_core::slot_coords::PlayerMenuSlot::try_from(index).ok()?;
+        megu_core::slot_coords::HotbarSlot::try_from(menu).ok()
+    }
+
     #[test]
     fn hotbar_slot_and_player_menu_slot_boundaries_round_trip() {
         // Touches process-global server state; serialized on the world guard.

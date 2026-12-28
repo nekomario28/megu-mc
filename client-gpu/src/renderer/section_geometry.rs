@@ -524,26 +524,6 @@ fn flat_light<'a>(lights: impl Iterator<Item = &'a Light>) -> Light {
     Light::new(block, sky)
 }
 
-#[cfg(test)]
-pub(super) fn append_baked_face(
-    geometry: &mut ShapedTerrainGeometry,
-    face: &BakedTerrainFace,
-    sprites: &mut SpriteLookup<'_>,
-    uv_shrink: f32,
-    constant_ambient_light: bool,
-    cutout_mipped: &[bool],
-) {
-    append_baked_face_with_smooth_lighting(
-        geometry,
-        face,
-        sprites,
-        uv_shrink,
-        constant_ambient_light,
-        cutout_mipped,
-        true,
-    );
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn append_baked_face_with_smooth_lighting(
     geometry: &mut ShapedTerrainGeometry,

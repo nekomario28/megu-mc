@@ -642,7 +642,14 @@ fn mining_efficiency_and_durability_use_shared_mechanics() {
     let enchanted = (pick, 1, vec![(COMP_ENCHANTMENTS, enchantments_data(&[(8, 2)], true))]);
     assert_eq!(tool_dig_speed(&plain, stone), 6.0);
     assert_eq!(tool_dig_speed(&enchanted, stone), 11.0);
-    assert!(dig_seconds(stone, &enchanted).unwrap() < dig_seconds(stone, &plain).unwrap());
+    let can_plain = block_registry::breg()
+        .is_none_or(|reg| block_has_correct_tool_for_drops(reg, stone as u32, &plain));
+    let can_ench = block_registry::breg()
+        .is_none_or(|reg| block_has_correct_tool_for_drops(reg, stone as u32, &enchanted));
+    assert!(
+        dig_seconds_for_can_harvest(stone, &enchanted, can_ench).unwrap()
+            < dig_seconds_for_can_harvest(stone, &plain, can_plain).unwrap()
+    );
     assert_eq!(tool_max_damage(name_to_item("crossbow").unwrap()), Some(465));
     let mut worn = plain;
     comp_set_varint(&mut worn.2, COMP_DAMAGE, 249);
