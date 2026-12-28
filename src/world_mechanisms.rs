@@ -5108,22 +5108,15 @@ mod w_be_integration_tests {
 mod stage12_live_wiring_tests {
     use super::*;
 
-    /// RAII snapshot of the live mob list: a test that spawns entities restores
-    /// the previous contents when it returns, including on a panic.
-    struct LiveMobsGuard(MobStore);
+    struct LiveMobsGuard {
+        _lease: crate::test_support::MutexLease<MobStore>,
+    }
 
     impl LiveMobsGuard {
         fn take() -> Self {
-            Self(std::mem::take(
-                &mut *mobs().lock_unpoison(),
-            ))
-        }
-    }
-
-    impl std::ops::Drop for LiveMobsGuard {
-        fn drop(&mut self) {
-            let saved = std::mem::take(&mut self.0);
-            *mobs().lock_unpoison() = saved;
+            Self {
+                _lease: crate::test_support::MutexLease::take(mobs()),
+            }
         }
     }
 

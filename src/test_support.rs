@@ -531,6 +531,27 @@ pub(crate) fn remove_world_save(dir: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Generic RAII swap-and-restore lease for any global `Mutex<T>`.
+/// Replaces copy-pasted per-test snapshot structs and insulates tests from
+/// backing-store type migrations.
+pub(crate) struct MutexLease<T: Default + 'static> {
+    lock: &'static std::sync::Mutex<T>,
+    saved: T,
+}
+
+impl<T: Default + 'static> MutexLease<T> {
+    pub(crate) fn take(lock: &'static std::sync::Mutex<T>) -> Self {
+        let saved = std::mem::take(&mut *lock.lock_unpoison());
+        Self { lock, saved }
+    }
+}
+
+impl<T: Default + 'static> std::ops::Drop for MutexLease<T> {
+    fn drop(&mut self) {
+        *self.lock.lock_unpoison() = std::mem::take(&mut self.saved);
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct WorldOwnedEntityState {
     falling: Vec<crate::Fall>,
@@ -541,8 +562,8 @@ pub(crate) struct WorldOwnedEntityState {
     pearls: Vec<crate::Pearl>,
     primed: Vec<crate::Primed>,
     mobs: crate::MobStore,
-    drop_dims: std::collections::HashMap<i32, crate::DimId>,
-    entity_dims: std::collections::HashMap<i32, crate::DimId>,
+    drop_dims: crate::EntityIntMap<crate::DimId>,
+    entity_dims: crate::EntityIntMap<crate::DimId>,
     entity_sides: crate::EntitySideStore,
     player_sessions: crate::PlayerSessionStore,
     tags: crate::EntityKeyMap<std::collections::HashSet<String>>,

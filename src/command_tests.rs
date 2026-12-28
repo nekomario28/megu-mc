@@ -2023,21 +2023,22 @@ impl std::ops::Drop for BlockCells {
 /// fallback registry classifies every entity `MISC` (persistent), so the despawn
 /// sweep never clears the leftover.
 #[cfg(megu_vanilla_data)]
-struct LiveMobs(MobStore);
+struct LiveMobs {
+    _lease: crate::test_support::MutexLease<MobStore>,
+}
 
 #[cfg(megu_vanilla_data)]
 impl LiveMobs {
     fn take() -> Self {
-        Self(std::mem::take(
-            &mut *mobs().lock_unpoison(),
-        ))
+        Self {
+            _lease: crate::test_support::MutexLease::take(mobs()),
+        }
     }
 }
 
 #[cfg(megu_vanilla_data)]
 impl std::ops::Drop for LiveMobs {
     fn drop(&mut self) {
-        *mobs().lock_unpoison() = std::mem::take(&mut self.0);
         bump_mob_death_epoch();
     }
 }

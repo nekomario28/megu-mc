@@ -127,8 +127,8 @@ mod lane3_fix8_hopper_parity_tests {
         unified: BlockEntityStore,
         furnace_due: tick_queue::DueMachineQueue<DimBlockPos>,
         drops: Vec<Drop>,
-        drop_dims: HashMap<i32, DimId>,
-        pending: HashSet<i32>,
+        drop_dims: EntityIntMap<DimId>,
+        pending: EntityIntSet,
         cells: DropCells,
         redstone: HashMap<DimId, LiveRedstoneState>,
         tick_idx: u64,
@@ -139,8 +139,7 @@ mod lane3_fix8_hopper_parity_tests {
         let entity_containers = std::mem::take(&mut *entity_containers().lock_unpoison());
         let unified = std::mem::take(&mut *unified_block_entities().lock_unpoison());
         let furnace_due = std::mem::replace(
-            &mut *furnace_due_queue()
-                .lock_unpoison(),
+            &mut *furnace_due_queue(),
             tick_queue::DueMachineQueue::new(),
         );
         let drops = std::mem::take(&mut *drops().lock_unpoison());
@@ -176,7 +175,7 @@ mod lane3_fix8_hopper_parity_tests {
     fn restore(saved: Saved) {
         *entity_containers().lock_unpoison() = saved.entity_containers;
         *unified_block_entities().lock_unpoison() = saved.unified;
-        *furnace_due_queue().lock_unpoison() = saved.furnace_due;
+        *furnace_due_queue() = saved.furnace_due;
         *drops().lock_unpoison() = saved.drops;
         *drop_dims().lock_unpoison() = saved.drop_dims;
         *drop_pending().lock_unpoison() = saved.pending;

@@ -42,6 +42,12 @@ pub(crate) struct DueMachineQueue<K: Eq + Hash + Ord + Copy> {
     due: BinaryHeap<Reverse<(u64, K)>>,
 }
 
+impl<K: Eq + Hash + Ord + Copy> Default for DueMachineQueue<K> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<K: Eq + Hash + Ord + Copy> DueMachineQueue<K> {
     const COMPACTION_SLACK: usize = 64;
 

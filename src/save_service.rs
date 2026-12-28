@@ -315,6 +315,8 @@ fn clear_live_world_state_for_load() {
     primed().lock_unpoison().clear();
     mobs().lock_unpoison().clear();
     drop_dims().lock_unpoison().clear();
+    drop_pending().lock_unpoison().clear();
+    drop_cells().lock_unpoison().invalidate();
     entity_dims().write_unpoison().clear();
     entity_sides().clear_all();
     player_sessions().clear_all();

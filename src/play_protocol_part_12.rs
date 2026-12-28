@@ -848,7 +848,7 @@ fn non_player_portal_step_drops_and_arrows(tick: u64) {
     // The dimension side index holds only the non-Overworld spawns, so a miss is
     // the Overworld. Cloned once instead of held: the pool locks above and this
     // one are never taken together.
-    let item_dims: HashMap<i32, DimId> = drop_dims()
+    let item_dims = drop_dims()
         .lock_unpoison()
         .clone();
     let mut moved_items: Vec<(i32, NonPlayerPortalArrival)> = Vec::new();

@@ -17607,19 +17607,20 @@ mod p5f_parity_tests {
     /// behind would be selected as one of this fixture's targets — and without the
     /// vanilla data every entity is registered `MISC` (persistent), so the
     /// despawn sweep never clears such a leftover.
-    struct LiveMobs(MobStore);
+    struct LiveMobs {
+        _lease: crate::test_support::MutexLease<MobStore>,
+    }
 
     impl LiveMobs {
         fn take() -> Self {
-            Self(std::mem::take(
-                &mut *mobs().lock_unpoison(),
-            ))
+            Self {
+                _lease: crate::test_support::MutexLease::take(mobs()),
+            }
         }
     }
 
     impl std::ops::Drop for LiveMobs {
         fn drop(&mut self) {
-            *mobs().lock_unpoison() = std::mem::take(&mut self.0);
             bump_mob_death_epoch();
         }
     }

@@ -14426,23 +14426,16 @@ mod parity_51_gr_tests {
     /// park the whole pair so fanout assertions measure this fixture rather
     /// than the size of the suite that ran before it.
     struct P51Entities {
-        clients: Vec<Arc<Client>>,
-        mobs: MobStore,
+        _clients: crate::test_support::MutexLease<Vec<Arc<Client>>>,
+        _mobs: crate::test_support::MutexLease<MobStore>,
     }
 
     impl P51Entities {
         fn take() -> Self {
             Self {
-                clients: std::mem::take(&mut *clients().lock_unpoison()),
-                mobs: std::mem::take(&mut *mobs().lock_unpoison()),
+                _clients: crate::test_support::MutexLease::take(clients()),
+                _mobs: crate::test_support::MutexLease::take(mobs()),
             }
-        }
-    }
-
-    impl std::ops::Drop for P51Entities {
-        fn drop(&mut self) {
-            *clients().lock_unpoison() = std::mem::take(&mut self.clients);
-            *mobs().lock_unpoison() = std::mem::take(&mut self.mobs);
         }
     }
 

@@ -2390,8 +2390,8 @@ mod anvil_parity_gaps_tests {
         assert!((anvil_entity_vec3(pearl, "Motion").unwrap()[0] - 0.5).abs() < 1e-6);
         let fall = entity_tag_of(&exported, "minecraft:falling_block").expect("falling_block");
         assert_eq!((fall.get("BlockState").and_then(|s| anvil_str(s, "Name")).as_deref(), anvil_i32(fall, "Time")), (Some("minecraft:sand"), Some(3)));
-        *drops().lock_unpoison() = Vec::new(); *drop_dims().lock_unpoison() = HashMap::new();
-        *drop_pending().lock_unpoison() = HashSet::new(); *xps().lock_unpoison() = Vec::new();
+        *drops().lock_unpoison() = Vec::new(); *drop_dims().lock_unpoison() = EntityIntMap::default();
+        *drop_pending().lock_unpoison() = EntityIntSet::default(); *xps().lock_unpoison() = Vec::new();
         *arrows().lock_unpoison() = Vec::new(); *primed().lock_unpoison() = Vec::new();
         *pearls().lock_unpoison() = Vec::new(); *falling().lock_unpoison() = Vec::new();
         for (_, tag) in &exported {

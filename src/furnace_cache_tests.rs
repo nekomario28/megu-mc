@@ -393,7 +393,6 @@ fn nether_furnace_ticks_and_keeps_its_dimension_key() {
         .lock_unpoison()
         .retain(|_, e| !matches!(e, BlockEntity::Furnace(_)));
     furnace_due_queue()
-        .lock_unpoison()
         .clear();
     super::test_region_warm_remove(&(0, 0));
 }

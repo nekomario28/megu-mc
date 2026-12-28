@@ -443,6 +443,8 @@ pub(crate) struct WorldRuntimeStore {
     pub(crate) lava_queues: DimTickQueues,
     pub(crate) trapped_chest_power: HashMap<DimBlockPos, u8>,
     pub(crate) light_reveals: HashMap<DimId, Vec<Position>>,
+    pub(crate) hopper_sleep: HopperSleepMap,
+    pub(crate) furnace_due_queue: tick_queue::DueMachineQueue<DimBlockPos>,
 }
 
 static WORLD_RUNTIME: OnceLock<Mutex<WorldRuntimeStore>> = OnceLock::new();
@@ -495,6 +497,8 @@ store_accessors! {
     pub(crate) fn lava_queues -> lava_queues: DimTickQueues;
     pub(crate) fn trapped_chest_power_map -> trapped_chest_power: HashMap<DimBlockPos, u8>;
     pub(crate) fn light_reveals -> light_reveals: HashMap<DimId, Vec<Position>>;
+    pub(crate) fn hopper_sleep -> hopper_sleep: HopperSleepMap;
+    pub(crate) fn furnace_due_queue -> furnace_due_queue: tick_queue::DueMachineQueue<DimBlockPos>;
 }
 
 #[cfg(test)]

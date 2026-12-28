@@ -1091,9 +1091,9 @@ fn drops() -> &'static Mutex<Vec<Drop>> {
 /// keyed by eid. Unregistered eids answer `DimId::Overworld` through
 /// `drop_dim_in`, matching the world every pre-dim spawn meant. `drop_tick`
 /// prunes ids as they despawn.
-static DROP_DIMS: OnceLock<Mutex<HashMap<i32, DimId>>> = OnceLock::new();
-fn drop_dims() -> &'static Mutex<HashMap<i32, DimId>> {
-    DROP_DIMS.get_or_init(|| Mutex::new(HashMap::new()))
+static DROP_DIMS: OnceLock<Mutex<EntityIntMap<DimId>>> = OnceLock::new();
+fn drop_dims() -> &'static Mutex<EntityIntMap<DimId>> {
+    DROP_DIMS.get_or_init(Mutex::default)
 }
 /// Record a spawn's dimension. Overworld stays implicit so the index holds
 /// only the exceptions and stays empty on an Overworld-only world.
@@ -1110,7 +1110,7 @@ fn note_drop_dim(eid: i32, dim: DimId) {
 /// for every other entity kind. The convention lives in this one named reader
 /// so a caller that scans a pool never restates it as a literal, and so a
 /// change to it is a change in one place.
-fn drop_dim_in(index: &HashMap<i32, DimId>, eid: i32) -> DimId {
+fn drop_dim_in(index: &EntityIntMap<DimId>, eid: i32) -> DimId {
     index.get(&eid).copied().unwrap_or(DimId::Overworld)
 }
 /// `drop_dim_in` for a single eid, under the index lock.
@@ -1211,9 +1211,9 @@ type DropPickupSnapshot = (i32, DimId, f64, f64, Option<[u8; 16]>, EntityAabb);
 // `drop_spawn` are marked so a spawn burst (a mega-blast's coalesced stacks,
 // a farm's loot stream) collapses inside the tick it lands in, ahead of the
 // per-tick `merge_drops` pass.
-static DROP_PENDING: OnceLock<Mutex<HashSet<i32>>> = OnceLock::new();
-fn drop_pending() -> &'static Mutex<HashSet<i32>> {
-    DROP_PENDING.get_or_init(|| Mutex::new(HashSet::new()))
+static DROP_PENDING: OnceLock<Mutex<EntityIntSet>> = OnceLock::new();
+fn drop_pending() -> &'static Mutex<EntityIntSet> {
+    DROP_PENDING.get_or_init(Mutex::default)
 }
 static DROPS_MERGE_DIRTY: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(true);
@@ -1389,7 +1389,10 @@ fn drop_spawn_scattered(
 /// drops) precede donors in the pool, so a fresh drop feeds the earliest
 /// compatible neighbour within 0.5 up to `item_stack_max`; tombstoned drops
 /// are removed in one `retain` pass. Returns the absorbed eids in merge order.
-fn drop_merge_pending_locked(dp: &mut Vec<Drop>, pending: &HashSet<i32>) -> Vec<i32> {
+fn drop_merge_pending_locked<S: std::hash::BuildHasher>(
+    dp: &mut Vec<Drop>,
+    pending: &HashSet<i32, S>,
+) -> Vec<i32> {
     // `ReusableCellMerger::merge_pending_items` is the same keeper/donor
     // kernel both builds used to pick between — 2.0 cells, the exact
     // same-stack compare, `cnt`/`max` transfer bound, `u8::MAX` clamp on
@@ -1412,7 +1415,7 @@ fn drop_merge_pending_locked(dp: &mut Vec<Drop>, pending: &HashSet<i32>) -> Vec<
 /// once `drops()` outgrows `DROP_MERGE_FLOOR`, so the path cannot fire on the
 /// pinned save-payload fixture (which never spawns through `drop_spawn`).
 fn drop_merge_pending() {
-    let pending: HashSet<i32> = {
+    let pending: EntityIntSet = {
         let mut p = drop_pending().lock_unpoison();
         if p.is_empty() {
             return;
@@ -1816,7 +1819,6 @@ fn furnace_tick() {
     let now = FURNACE_TICK_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut due = Vec::new();
     furnace_due_queue()
-        .lock_unpoison()
         .drain_due_into(now, &mut due);
     if due.is_empty() {
         return;
@@ -2021,7 +2023,7 @@ fn furnace_tick() {
         }
     }
     if !rearm.is_empty() {
-        let mut q = furnace_due_queue().lock_unpoison();
+        let mut q = furnace_due_queue();
         for pos in rearm {
             q.schedule_due(pos, now + 1);
         }
@@ -2120,6 +2122,13 @@ struct DropCells {
     /// under one activation, which is the same freshness a live scan has.
     built_tick: u64,
     map: HashMap<(i32, i32, i32), Vec<DropCellSnap>>,
+}
+impl DropCells {
+    fn invalidate(&mut self) {
+        self.len = usize::MAX;
+        self.built_tick = u64::MAX;
+        self.map.clear();
+    }
 }
 static DROP_CELLS: OnceLock<Mutex<DropCells>> = OnceLock::new();
 fn drop_cells() -> &'static Mutex<DropCells> {
@@ -2397,10 +2406,6 @@ struct HopperSleep {
 /// different machines with different watched state, so one key cannot serve
 /// both.
 type HopperSleepMap = HashMap<DimBlockPos, HopperSleep>;
-static HOPPER_SLEEP: OnceLock<Mutex<HopperSleepMap>> = OnceLock::new();
-fn hopper_sleep() -> &'static Mutex<HopperSleepMap> {
-    HOPPER_SLEEP.get_or_init(|| Mutex::new(HashMap::new()))
-}
 /// Visit accounting the `bot_hopper_*` tests read: real scans versus
 /// fingerprint-proven skips.
 static HOPPER_SCAN_RUNS: AtomicU64 = AtomicU64::new(0);
@@ -2500,13 +2505,6 @@ thread_local! {
 // the fingerprint probe — their watched state is cheap to read live, and a
 // stand's five slots see no external writers the way furnace slots do.
 
-/// Furnace deadlines: a position is visited only when it wakes itself for
-/// burn/cook progress or a mutation event makes it due early.
-static FURNACE_DUE_QUEUE: OnceLock<Mutex<tick_queue::DueMachineQueue<DimBlockPos>>> =
-    OnceLock::new();
-fn furnace_due_queue() -> &'static Mutex<tick_queue::DueMachineQueue<DimBlockPos>> {
-    FURNACE_DUE_QUEUE.get_or_init(|| Mutex::new(tick_queue::DueMachineQueue::new()))
-}
 /// One step of the queue's clock per `furnace_tick` call, so re-armed deadlines
 /// fire on the very next drain even where the world tick index is not moving.
 static FURNACE_TICK_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -2543,7 +2541,7 @@ fn wake_comparator_output_signals(dim: DimId, positions: &[BlockPos]) {
 /// fire it unconditionally after any mutation.
 fn wake_furnace_at(dim: DimId, x: i32, y: i32, z: i32) {
     {
-        let mut queue = furnace_due_queue().lock_unpoison();
+        let mut queue = furnace_due_queue();
         queue.wake((dim, x, y, z), FURNACE_TICK_SEQ.load(Ordering::Relaxed));
     }
     wake_hoppers_around((dim, x, y, z));
@@ -2558,7 +2556,6 @@ fn wake_furnace_at(dim: DimId, x: i32, y: i32, z: i32) {
 /// inside `BlockEntity::Furnace` and is dropped with the store entry.
 fn remove_furnace_at(dim: DimId, x: i32, y: i32, z: i32) {
     furnace_due_queue()
-        .lock_unpoison()
         .remove((dim, x, y, z));
 }
 
@@ -2572,7 +2569,7 @@ fn rebuild_furnace_due_queue() {
         .iter()
         .filter_map(|(&pos, entity)| matches!(entity, BlockEntity::Furnace(_)).then_some(pos))
         .collect();
-    let mut q = furnace_due_queue().lock_unpoison();
+    let mut q = furnace_due_queue();
     q.clear();
     for key in keys {
         q.wake(key, now);
@@ -2637,13 +2634,6 @@ fn hopper_unregister_in_dim(dim: DimId, pos: BlockPos) {
     hoppers().remove(&(dim, pos.0, pos.1, pos.2));
 }
 
-/// Whether the unified hopper registry still holds `(dim, pos)`, read while
-/// sweeping the sleep cache: a hopper removed outside the tick path leaves its
-/// entry behind.
-fn hopper_registered_in_dim(dim: DimId, pos: BlockPos) -> bool {
-    hoppers().contains(&(dim, pos.0, pos.1, pos.2))
-}
-
 /// `HopperBlockEntity.tick` for every hopper due in `dim`: facing and powered
 /// state read from `dim`'s blocks, push/pull through `dim`'s containers and
 /// furnaces, suction from the item entities spawned in `dim`. The Overworld is
@@ -2668,7 +2658,6 @@ fn hopper_tick_dim(dim: DimId) {
         let Some((facing, enabled)) = hopper_state_facing(st) else {
             hopper_unregister_in_dim(dim, pos);
             hopper_sleep()
-                .lock_unpoison()
                 .remove(&(dim, hx, hy, hz));
             continue;
         };
@@ -2692,7 +2681,7 @@ fn hopper_tick_dim(dim: DimId) {
         // probe runs only for cached-idle hoppers, so a working hopper pays
         // nothing extra.
         let idle_epoch = {
-            let sl = hopper_sleep().lock_unpoison();
+            let sl = hopper_sleep();
             sl.get(&(dim, hx, hy, hz))
                 .and_then(|s| s.idle.then_some(s.epoch))
         };
@@ -2714,22 +2703,27 @@ fn hopper_tick_dim(dim: DimId) {
         // live in `hopper_transfer_dim`, so every dimension takes the same
         // order and the returned `did` already covers the suction.
         let (_, did) = hopper_transfer_dim(dim, pos, st).unwrap_or((dst, false));
+        // Compute idle probe epoch BEFORE acquiring `world_runtime()` so the
+        // probe never nests on world-runtime locks.
+        let next_epoch = if did {
+            0
+        } else {
+            epoch.unwrap_or_else(|| hopper_probe_epoch_in_dim(dim, hx, hy, hz, dst))
+        };
         {
-            let mut sl = hopper_sleep().lock_unpoison();
+            let mut wr = world_runtime();
+            let WorldRuntimeStore {
+                hopper_sleep: sl,
+                hoppers: registered,
+                ..
+            } = &mut *wr;
             if sl.len() > HOPPER_SLEEP_MAX {
-                sl.retain(|k, _| hopper_registered_in_dim(k.0, (k.1, k.2, k.3)));
+                sl.retain(|k, _| registered.contains(k));
             }
             sl.insert(
                 (dim, hx, hy, hz),
                 HopperSleep {
-                    // An idle hopper stores the fingerprint it just proved
-                    // empty-handed against; an active one stores none, so a
-                    // working hopper never pays for a probe it cannot use.
-                    epoch: if did {
-                        0
-                    } else {
-                        epoch.unwrap_or_else(|| hopper_probe_epoch_in_dim(dim, hx, hy, hz, dst))
-                    },
+                    epoch: next_epoch,
                     idle: !did,
                 },
             );
@@ -26885,7 +26879,7 @@ mod p6c_hopper_parity_tests {
             forced: std::mem::take(&mut *forceloaded()),
             backoff: std::mem::take(&mut *backoff().lock_unpoison()),
             marks,
-            sleep: std::mem::take(&mut *hopper_sleep().lock_unpoison()),
+            sleep: std::mem::take(&mut *hopper_sleep()),
             tick: TICK.swap(1, Ordering::Relaxed),
             index: TICK_IDX.swap(0, Ordering::Relaxed),
             hot: test_region().0,
@@ -26908,7 +26902,7 @@ mod p6c_hopper_parity_tests {
         *drops().lock_unpoison() = saved.drops;
         *forceloaded() = saved.forced;
         *backoff().lock_unpoison() = saved.backoff;
-        *hopper_sleep().lock_unpoison() = saved.sleep;
+        *hopper_sleep() = saved.sleep;
         TICK.store(saved.tick, Ordering::Relaxed);
         TICK_IDX.store(saved.index, Ordering::Relaxed);
         set_test_region(saved.hot, saved.warm);
@@ -28244,7 +28238,7 @@ mod bot_hopper_tests {
             forced: std::mem::take(&mut *forceloaded()),
             backoff: std::mem::take(&mut *backoff().lock_unpoison()),
             marks,
-            sleep: std::mem::take(&mut *hopper_sleep().lock_unpoison()),
+            sleep: std::mem::take(&mut *hopper_sleep()),
             cells: std::mem::replace(
                 &mut *drop_cells().lock_unpoison(),
                 DropCells {
@@ -28277,7 +28271,7 @@ mod bot_hopper_tests {
         *forceloaded() = saved.forced;
         *backoff().lock_unpoison() = saved.backoff;
         *hopper_marks() = saved.marks;
-        *hopper_sleep().lock_unpoison() = saved.sleep;
+        *hopper_sleep() = saved.sleep;
         *drop_cells().lock_unpoison() = saved.cells;
         TICK.store(saved.tick, Ordering::Relaxed);
         TICK_IDX.store(saved.index, Ordering::Relaxed);
@@ -28655,8 +28649,7 @@ mod f2_hopper_furnace_tests {
                 &mut *unified_block_entities().lock_unpoison(),
             );
             let furnace_due = std::mem::replace(
-                &mut *furnace_due_queue()
-                    .lock_unpoison(),
+                &mut *furnace_due_queue(),
                 tick_queue::DueMachineQueue::new(),
             );
             let recipes =
@@ -28675,7 +28668,7 @@ mod f2_hopper_furnace_tests {
             let backoff =
                 std::mem::take(&mut *backoff().lock_unpoison());
             let hopper_sleep =
-                std::mem::take(&mut *hopper_sleep().lock_unpoison());
+                std::mem::take(&mut *hopper_sleep());
             let saved = Self {
                 blocks: old_blocks,
                 unified,
@@ -28703,7 +28696,7 @@ mod f2_hopper_furnace_tests {
             }
             *unified_block_entities().lock_unpoison() =
                 std::mem::take(&mut self.unified);
-            *furnace_due_queue().lock_unpoison() =
+            *furnace_due_queue() =
                 std::mem::replace(&mut self.furnace_due, tick_queue::DueMachineQueue::new());
             *json_smelts().lock_unpoison() =
                 std::mem::take(&mut self.recipes);
@@ -28714,7 +28707,7 @@ mod f2_hopper_furnace_tests {
             }
             *backoff().lock_unpoison() =
                 std::mem::take(&mut self.backoff);
-            *hopper_sleep().lock_unpoison() =
+            *hopper_sleep() =
                 std::mem::take(&mut self.hopper_sleep);
             FURNACE_TICK_SEQ.store(self.furnace_seq, Ordering::Relaxed);
             FURNACE_TICK_VISITS.store(self.furnace_visits, Ordering::Relaxed);
@@ -28820,7 +28813,7 @@ mod f2_hopper_furnace_tests {
         wake_furnace_at(dim, furnace.0, furnace.1, furnace.2);
         furnace_tick();
         assert_eq!(
-            furnace_due_queue().lock_unpoison().len(),
+            furnace_due_queue().len(),
             0,
             "an idle furnace settles into sleep before hopper insertion"
         );
@@ -28835,7 +28828,7 @@ mod f2_hopper_furnace_tests {
         assert!(items(dim, top).is_empty());
         assert!(items(dim, side).is_empty());
         assert_eq!(
-            furnace_due_queue().lock_unpoison().len(),
+            furnace_due_queue().len(),
             1,
             "hopper slot changes must wake the sleeping furnace"
         );
@@ -29049,7 +29042,6 @@ mod xpoll_be_sleep_tests {
     #[cfg(megu_vanilla_data)]
     fn save_be() -> SavedBe {
         furnace_due_queue()
-            .lock_unpoison()
             .clear();
         let (furnaces, stands) = {
             let mut store = unified_block_entities().lock_unpoison();
@@ -29338,7 +29330,6 @@ mod xpoll_be_sleep_tests {
         }
         assert_eq!(
             furnace_due_queue()
-                .lock_unpoison()
                 .len(),
             1,
             "only the cooker still holds a deadline"
@@ -29374,7 +29365,6 @@ mod xpoll_be_sleep_tests {
         assert_eq!(furnace_visits(), 1);
         assert!(
             furnace_due_queue()
-                .lock_unpoison()
                 .is_empty(),
             "an inert furnace must not stay scheduled"
         );
@@ -29463,7 +29453,6 @@ mod xpoll_be_sleep_tests {
         assert_eq!(furnace_visits(), 1);
         assert_eq!(
             furnace_due_queue()
-                .lock_unpoison()
                 .len(),
             1,
             "a burning furnace re-arms itself"
@@ -29476,7 +29465,6 @@ mod xpoll_be_sleep_tests {
         remove_furnace_at(DimId::Overworld, 4, 140, 4);
         assert!(
             furnace_due_queue()
-                .lock_unpoison()
                 .is_empty(),
             "a broken furnace must not stay scheduled"
         );
@@ -33271,7 +33259,7 @@ mod mega_scale_xp_tests {
     struct MegaXpWorld {
         clients: Vec<Arc<Client>>,
         drops: Vec<Drop>,
-        drop_pending: HashSet<i32>,
+        drop_pending: EntityIntSet,
         xps: Vec<Xp>,
         xp_model: HashMap<i32, xp_orbs::XpOrb>,
         take_delays: HashMap<i32, xp_orbs::PickupCooldown>,
@@ -35899,7 +35887,6 @@ mod vanilla_1211_parity_tests {
             .lock_unpoison()
             .retain(|_, e| !matches!(e, BlockEntity::Furnace(_)));
         furnace_due_queue()
-            .lock_unpoison()
             .clear();
         test_region_warm_remove(&(0, 0));
         (frames, last)
@@ -36671,7 +36658,6 @@ mod vanilla_1211_parity_tests {
             .lock_unpoison()
             .retain(|_, e| !matches!(e, BlockEntity::Furnace(_)));
         furnace_due_queue()
-            .lock_unpoison()
             .clear();
         test_region_warm_remove(&(0, 0));
     }
@@ -36738,7 +36724,6 @@ mod vanilla_1211_parity_tests {
             .lock_unpoison()
             .retain(|_, e| !matches!(e, BlockEntity::Furnace(_)));
         furnace_due_queue()
-            .lock_unpoison()
             .clear();
         test_region_warm_remove(&(0, 0));
     }
@@ -36816,7 +36801,6 @@ mod vanilla_1211_parity_tests {
             .lock_unpoison()
             .retain(|_, e| !matches!(e, BlockEntity::Furnace(_)));
         furnace_due_queue()
-            .lock_unpoison()
             .clear();
         test_region_warm_remove(&(0, 0));
     }
@@ -36963,8 +36947,8 @@ mod p0_farm_world_parity_tests {
 
     struct Saved {
         drops: Vec<Drop>,
-        drop_dims: HashMap<i32, DimId>,
-        pending: HashSet<i32>,
+        drop_dims: EntityIntMap<DimId>,
+        pending: EntityIntSet,
         tnts: Vec<Primed>,
         tick_idx: u64,
         entities: BlockEntityStore,
@@ -37449,8 +37433,8 @@ mod stage12_lane2_wiring_tests {
         redstone: HashMap<DimId, LiveRedstoneState>,
         entities: BlockEntityStore,
         drops: Vec<Drop>,
-        drop_dims: HashMap<i32, DimId>,
-        pending: HashSet<i32>,
+        drop_dims: EntityIntMap<DimId>,
+        pending: EntityIntSet,
         tnts: Vec<Primed>,
         tick_idx: u64,
     }
@@ -40442,8 +40426,8 @@ mod hopper_dimension_invariance_tests {
         unified: BlockEntityStore,
         furnace_due: tick_queue::DueMachineQueue<DimBlockPos>,
         drops: Vec<Drop>,
-        drop_dims: HashMap<i32, DimId>,
-        drop_pending: HashSet<i32>,
+        drop_dims: EntityIntMap<DimId>,
+        drop_pending: EntityIntSet,
         cells: DropCells,
         region: TestChunkRegion,
         tick_idx: u64,
@@ -40460,14 +40444,13 @@ mod hopper_dimension_invariance_tests {
                 std::mem::take(&mut rt.hopper_marks),
             )
         };
-        let sleep = std::mem::take(&mut *hopper_sleep().lock_unpoison());
+        let sleep = std::mem::take(&mut *hopper_sleep());
         let backoff = std::mem::take(&mut *backoff().lock_unpoison());
         let unified = std::mem::take(
             &mut *unified_block_entities().lock_unpoison(),
         );
         let furnace_due = std::mem::replace(
-            &mut *furnace_due_queue()
-                .lock_unpoison(),
+            &mut *furnace_due_queue(),
             tick_queue::DueMachineQueue::new(),
         );
         let drops = std::mem::take(&mut *drops().lock_unpoison());
@@ -40513,10 +40496,10 @@ mod hopper_dimension_invariance_tests {
             rt.hopper_queues = saved.hopper_queues;
             rt.hopper_marks = saved.marks;
         }
-        *hopper_sleep().lock_unpoison() = saved.sleep;
+        *hopper_sleep() = saved.sleep;
         *backoff().lock_unpoison() = saved.backoff;
         *unified_block_entities().lock_unpoison() = saved.unified;
-        *furnace_due_queue().lock_unpoison() = saved.furnace_due;
+        *furnace_due_queue() = saved.furnace_due;
         *drops().lock_unpoison() = saved.drops;
         *drop_dims().lock_unpoison() = saved.drop_dims;
         *drop_pending().lock_unpoison() = saved.drop_pending;

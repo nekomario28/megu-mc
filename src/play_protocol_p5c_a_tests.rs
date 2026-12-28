@@ -686,7 +686,6 @@
             .lock_unpoison()
             .retain(|_, e| !matches!(e, BlockEntity::Furnace(_)));
         furnace_due_queue()
-            .lock_unpoison()
             .clear();
         test_region_warm_remove(&(0, 0));
     }

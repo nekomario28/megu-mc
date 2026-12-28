@@ -276,9 +276,9 @@ fn xps() -> &'static Mutex<Vec<Xp>> {
 // answers `DimId::Overworld` for an eid nobody registered — the dimension those
 // callers always assumed. `clear_entity_dim` retires the entry when the entity
 // despawns so the map cannot grow one row per entity ever spawned.
-static ENTITY_DIMS: OnceLock<RwLock<HashMap<i32, DimId>>> = OnceLock::new();
-fn entity_dims() -> &'static RwLock<HashMap<i32, DimId>> {
-    ENTITY_DIMS.get_or_init(|| RwLock::new(HashMap::new()))
+static ENTITY_DIMS: OnceLock<RwLock<EntityIntMap<DimId>>> = OnceLock::new();
+fn entity_dims() -> &'static RwLock<EntityIntMap<DimId>> {
+    ENTITY_DIMS.get_or_init(RwLock::default)
 }
 
 /// The dimension `eid` was registered under, `DimId::Overworld` when none was.
@@ -13817,7 +13817,7 @@ mod mega_scale_t1t3_tests {
         world: HashMap<DimChunkKey, HashMap<u32, u32>>,
         primed: Vec<Primed>,
         drops: Vec<Drop>,
-        drop_pending: HashSet<i32>,
+        drop_pending: EntityIntSet,
         xps: Vec<Xp>,
         queue: std::collections::VecDeque<MegaBlastJob>,
         clients: Vec<Arc<Client>>,
@@ -14155,9 +14155,9 @@ mod dim_entity_tests {
         primed: Vec<Primed>,
         fireworks: Vec<Firework>,
         drops: Vec<Drop>,
-        drop_pending: HashSet<i32>,
+        drop_pending: EntityIntSet,
         xps: Vec<Xp>,
-        entity_dims: HashMap<i32, DimId>,
+        entity_dims: EntityIntMap<DimId>,
         queue: std::collections::VecDeque<MegaBlastJob>,
         clients: Vec<Arc<Client>>,
         forced: HashSet<(i32, i32)>,
@@ -15331,7 +15331,7 @@ mod dim_entity_pure_tests {
     struct OrbStores {
         xps: Vec<Xp>,
         model: HashMap<i32, xp_orbs::XpOrb>,
-        entity_dims: HashMap<i32, DimId>,
+        entity_dims: EntityIntMap<DimId>,
     }
 
     impl OrbStores {
