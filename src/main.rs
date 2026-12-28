@@ -34127,366 +34127,19 @@ fn block_entity_field_uuid(field: &Tag) -> Option<BlockEntityUuid> {
 // `entity_metadata_parity_tests` applies to the entity-metadata bodies.
 
 /// Custom-payload channel a modded `MenuType` screen opens on.
-const MOD_MENU_OPEN_CHANNEL: &str = "megu:mod_menu_open_v1";
-/// Wire magic of that frame.
-const DMO1_MAGIC: [u8; 4] = *b"DMO1";
-/// The only DMO1 version this producer emits.
-const DMO1_VERSION: u8 = 1;
-/// The GUI ABI crate's `MAX_BRIDGE_STRING`: the longest length-prefixed field.
-const MAX_MOD_MENU_STRING_BYTES: usize = 512;
-/// Most slots one open frame may declare.
-const MAX_DYNAMIC_MENU_SLOTS: usize = 256;
-/// Most `DataSlot` bars one open frame may declare.
-const MAX_DYNAMIC_MENU_BARS: usize = 64;
-/// Largest panel side, in GUI units.
-const MAX_DYNAMIC_MENU_PANEL: u16 = 1024;
-/// Largest bar side, in GUI units.
-const MAX_DYNAMIC_MENU_BAR_SIDE: u16 = 1024;
-/// Largest magnitude of a slot/bar origin, in GUI units.
-const MAX_DYNAMIC_MENU_COORD: i16 = 2048;
-
-/// Semantic role of one menu slot (`SlotKind` in the client codec).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ServerMenuSlotKind {
-    /// A plain `new Slot(container, index, x, y)` slot.
-    Normal,
-    /// A machine input slot.
-    Input,
-    /// A fuel slot.
-    Fuel,
-    /// An output slot the player may only take from.
-    Output,
-    /// An armor slot.
-    Armor,
-    /// The offhand slot.
-    Offhand,
-    /// A locked display slot.
-    Locked,
-}
-
-impl ServerMenuSlotKind {
-    /// Every kind, in wire-tag order — the client codec's `SLOT_KIND_*`
-    /// numbering, append only. A kind's position here is the number the client
-    /// decodes the slot's role from, so the encoder checks its own tag against
-    /// this table before writing it.
-    const WIRE_KINDS: [Self; 7] = [
-        Self::Normal,
-        Self::Input,
-        Self::Fuel,
-        Self::Output,
-        Self::Armor,
-        Self::Offhand,
-        Self::Locked,
-    ];
-
-    /// The stable wire tag (`SLOT_KIND_*`, append only).
-    const fn wire_tag(self) -> u8 {
-        match self {
-            Self::Normal => 0x00,
-            Self::Input => 0x01,
-            Self::Fuel => 0x02,
-            Self::Output => 0x03,
-            Self::Armor => 0x04,
-            Self::Offhand => 0x05,
-            Self::Locked => 0x06,
-        }
-    }
-}
-
-/// Shape of one `DataSlot`-bound bar (`PropertyBarKind` in the client codec).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ServerMenuBarKind {
-    /// Furnace flame.
-    Flame,
-    /// Progress arrow.
-    Arrow,
-    /// Air bubbles.
-    Bubbles,
-    /// Fuel gauge.
-    Fuel,
-    /// Enchantment-level gauge.
-    Levels,
-    /// Cost gauge.
-    Costs,
-    /// Energy cell.
-    Energy,
-    /// Fluid tank.
-    Fluid,
-}
-
-impl ServerMenuBarKind {
-    /// Every bar kind, in wire-tag order — the client codec's `BAR_KIND_*`
-    /// numbering, append only. A kind's position here is the number the client
-    /// decodes the bar's shape from, so the encoder checks its own tag against
-    /// this table before writing it.
-    const WIRE_KINDS: [Self; 8] = [
-        Self::Flame,
-        Self::Arrow,
-        Self::Bubbles,
-        Self::Fuel,
-        Self::Levels,
-        Self::Costs,
-        Self::Energy,
-        Self::Fluid,
-    ];
-
-    /// The stable wire tag (`BAR_KIND_*`, append only).
-    const fn wire_tag(self) -> u8 {
-        match self {
-            Self::Flame => 0x00,
-            Self::Arrow => 0x01,
-            Self::Bubbles => 0x02,
-            Self::Fuel => 0x03,
-            Self::Levels => 0x04,
-            Self::Costs => 0x05,
-            Self::Energy => 0x06,
-            Self::Fluid => 0x07,
-        }
-    }
-}
-
-/// One slot of a mod's own screen, in `AbstractContainerMenu.addSlot` order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ServerMenuSlot {
-    /// Dense `addSlot` position; the wire rejects any other value.
-    index: u16,
-    x: i16,
-    y: i16,
-    kind: ServerMenuSlotKind,
-}
-
-/// One `DataSlot`-bound bar of a mod's own screen.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ServerMenuBar {
-    property: u16,
-    max_property: u16,
-    kind: ServerMenuBarKind,
-    x: i16,
-    y: i16,
-    w: u16,
-    h: u16,
-}
-
-/// A mod's own `MenuType` screen as the server declares it — the `DMO1`
-/// payload's fields in frame order, so encoding is field order rather than a
-/// translation table.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ServerDynamicMenuOpen {
-    /// `ResourceLocation` of the mod `MenuType`.
-    menu_id: String,
-    /// `ClientboundOpenScreenPacket` container id.
-    window_id: u8,
-    /// Localized screen title (`Component.getString()`).
-    title: String,
-    panel_w: u16,
-    panel_h: u16,
-    /// Atlas key of the mod's own panel texture, when it ships one.
-    texture: Option<String>,
-    slots: Vec<ServerMenuSlot>,
-    bars: Vec<ServerMenuBar>,
-}
-
-/// Why the server refused to emit a `DMO1` frame. Every variant names a frame
-/// the client's `decode_dynamic_menu_open` rejects, so a refused descriptor
-/// never reaches a player as a half-built screen.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum ServerMenuOpenError {
-    /// The menu id is not a `namespace:path` `ResourceLocation`.
-    InvalidMenuId(String),
-    /// A string field exceeds the GUI ABI's cap.
-    StringTooLong(&'static str, usize),
-    /// Slot count exceeds [`MAX_DYNAMIC_MENU_SLOTS`].
-    TooManySlots(usize),
-    /// Bar count exceeds [`MAX_DYNAMIC_MENU_BARS`].
-    TooManyBars(usize),
-    /// Panel dimensions were zero or above [`MAX_DYNAMIC_MENU_PANEL`].
-    InvalidPanelSize { w: u16, h: u16 },
-    /// Slot indices must be the dense `0..len` add order.
-    SlotIndexOrder { position: usize, index: u16 },
-    /// A slot or bar origin was outside ±[`MAX_DYNAMIC_MENU_COORD`].
-    CoordinateOutOfRange(i16),
-    /// Bar sides were zero or above [`MAX_DYNAMIC_MENU_BAR_SIDE`].
-    InvalidBarSide { w: u16, h: u16 },
-    /// A `DataSlot` index does not fit the client's `i16` property map.
-    PropertyIndexOutOfRange(u16),
-    /// The frame could not be written to the player's connection.
-    Transport(String),
-}
-
-impl std::fmt::Display for ServerMenuOpenError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::InvalidMenuId(id) => write!(f, "`{id}` is not a namespace:path menu id"),
-            Self::StringTooLong(field, len) => {
-                write!(
-                    f,
-                    "{field} of {len} bytes exceeds {MAX_MOD_MENU_STRING_BYTES}"
-                )
-            }
-            Self::TooManySlots(count) => {
-                write!(f, "slot count {count} exceeds {MAX_DYNAMIC_MENU_SLOTS}")
-            }
-            Self::TooManyBars(count) => {
-                write!(f, "bar count {count} exceeds {MAX_DYNAMIC_MENU_BARS}")
-            }
-            Self::InvalidPanelSize { w, h } => write!(f, "panel {w}x{h} is out of range"),
-            Self::SlotIndexOrder { position, index } => {
-                write!(f, "slot at position {position} carries index {index}")
-            }
-            Self::CoordinateOutOfRange(value) => {
-                write!(f, "coordinate {value} is outside ±{MAX_DYNAMIC_MENU_COORD}")
-            }
-            Self::InvalidBarSide { w, h } => write!(f, "bar {w}x{h} is out of range"),
-            Self::PropertyIndexOutOfRange(value) => {
-                write!(f, "DataSlot index {value} does not fit i16")
-            }
-            Self::Transport(error) => write!(f, "could not send the frame: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for ServerMenuOpenError {}
-
-fn push_menu_u16(out: &mut Vec<u8>, value: u16) {
-    out.extend_from_slice(&value.to_le_bytes());
-}
-
-fn push_menu_i16(out: &mut Vec<u8>, value: i16) {
-    out.extend_from_slice(&value.to_le_bytes());
-}
-
-fn push_menu_str(out: &mut Vec<u8>, text: &str) {
-    push_menu_u16(out, text.len() as u16);
-    out.extend_from_slice(text.as_bytes());
-}
-
-/// The fail-closed structural check shared by the declaration path and the
-/// encoder — the client's `validate_dynamic_menu_open` restated, so the two can
-/// never disagree about what is emittable.
-fn validate_mod_menu_open(open: &ServerDynamicMenuOpen) -> Result<(), ServerMenuOpenError> {
-    if open.slots.len() > MAX_DYNAMIC_MENU_SLOTS {
-        return Err(ServerMenuOpenError::TooManySlots(open.slots.len()));
-    }
-    if open.bars.len() > MAX_DYNAMIC_MENU_BARS {
-        return Err(ServerMenuOpenError::TooManyBars(open.bars.len()));
-    }
-    for (field, text) in [
-        ("menu_id", Some(open.menu_id.as_str())),
-        ("title", Some(open.title.as_str())),
-        ("texture", open.texture.as_deref()),
-    ] {
-        if let Some(text) = text {
-            if text.len() > MAX_MOD_MENU_STRING_BYTES {
-                return Err(ServerMenuOpenError::StringTooLong(field, text.len()));
-            }
-        }
-    }
-    // The id grammar is the shared vanilla `ResourceLocation` rule, not a
-    // second spelling of it.
-    if megu_core::id::ResourceLocation::parse(&open.menu_id).is_err() {
-        return Err(ServerMenuOpenError::InvalidMenuId(open.menu_id.clone()));
-    }
-    if !(1..=MAX_DYNAMIC_MENU_PANEL).contains(&open.panel_w)
-        || !(1..=MAX_DYNAMIC_MENU_PANEL).contains(&open.panel_h)
-    {
-        return Err(ServerMenuOpenError::InvalidPanelSize {
-            w: open.panel_w,
-            h: open.panel_h,
-        });
-    }
-    for (position, slot) in open.slots.iter().enumerate() {
-        if usize::from(slot.index) != position {
-            return Err(ServerMenuOpenError::SlotIndexOrder {
-                position,
-                index: slot.index,
-            });
-        }
-        for coordinate in [slot.x, slot.y] {
-            if !(-MAX_DYNAMIC_MENU_COORD..=MAX_DYNAMIC_MENU_COORD).contains(&coordinate) {
-                return Err(ServerMenuOpenError::CoordinateOutOfRange(coordinate));
-            }
-        }
-    }
-    for bar in &open.bars {
-        if bar.w == 0
-            || bar.h == 0
-            || bar.w > MAX_DYNAMIC_MENU_BAR_SIDE
-            || bar.h > MAX_DYNAMIC_MENU_BAR_SIDE
-        {
-            return Err(ServerMenuOpenError::InvalidBarSide { w: bar.w, h: bar.h });
-        }
-        for coordinate in [bar.x, bar.y] {
-            if !(-MAX_DYNAMIC_MENU_COORD..=MAX_DYNAMIC_MENU_COORD).contains(&coordinate) {
-                return Err(ServerMenuOpenError::CoordinateOutOfRange(coordinate));
-            }
-        }
-        for property in [bar.property, bar.max_property] {
-            if property > i16::MAX as u16 {
-                return Err(ServerMenuOpenError::PropertyIndexOutOfRange(property));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Serialize `open` into the `DMO1` payload. Refuses every frame the client's
-/// decoder would reject, so a producer bug surfaces here rather than as a
-/// screen the player never sees.
-fn encode_mod_menu_open_frame(
-    open: &ServerDynamicMenuOpen,
-) -> Result<Vec<u8>, ServerMenuOpenError> {
-    validate_mod_menu_open(open)?;
-    let mut out =
-        Vec::with_capacity(24 + open.menu_id.len() + open.slots.len() * 7 + open.bars.len() * 13);
-    out.extend_from_slice(&DMO1_MAGIC);
-    out.push(DMO1_VERSION);
-    out.push(0); // reserved flags: the client rejects any other value
-    out.push(open.window_id);
-    push_menu_str(&mut out, &open.menu_id);
-    push_menu_str(&mut out, &open.title);
-    push_menu_u16(&mut out, open.panel_w);
-    push_menu_u16(&mut out, open.panel_h);
-    match &open.texture {
-        Some(texture) => {
-            out.push(1);
-            push_menu_str(&mut out, texture);
-        }
-        None => out.push(0),
-    }
-    push_menu_u16(&mut out, open.slots.len() as u16);
-    for slot in &open.slots {
-        push_menu_u16(&mut out, slot.index);
-        push_menu_i16(&mut out, slot.x);
-        push_menu_i16(&mut out, slot.y);
-        let tag = slot.kind.wire_tag();
-        // The tag and the kind order are one contract: a kind whose tag does not
-        // index back to itself would put a byte on the wire the client decodes as
-        // a different slot role.
-        debug_assert_eq!(
-            ServerMenuSlotKind::WIRE_KINDS[usize::from(tag)],
-            slot.kind,
-            "slot kind tag order drifted from the client codec"
-        );
-        out.push(tag);
-    }
-    push_menu_u16(&mut out, open.bars.len() as u16);
-    for bar in &open.bars {
-        push_menu_u16(&mut out, bar.property);
-        push_menu_u16(&mut out, bar.max_property);
-        let tag = bar.kind.wire_tag();
-        debug_assert_eq!(
-            ServerMenuBarKind::WIRE_KINDS[usize::from(tag)],
-            bar.kind,
-            "bar kind tag order drifted from the client codec"
-        );
-        out.push(tag);
-        push_menu_i16(&mut out, bar.x);
-        push_menu_i16(&mut out, bar.y);
-        push_menu_u16(&mut out, bar.w);
-        push_menu_u16(&mut out, bar.h);
-    }
-    Ok(out)
-}
+// Canonical `DMO1` (`megu:mod_menu_open_v1`) wire codec shared with `client-ui`.
+use megu_core::dynamic_menu_wire::{
+    encode_dmo1_frame as encode_mod_menu_open_frame,
+    validate_dmo1_frame as validate_mod_menu_open, Dmo1Error as ServerMenuOpenError,
+    Dmo1Frame as ServerDynamicMenuOpen, MOD_MENU_OPEN_CHANNEL,
+};
+#[cfg(test)]
+use megu_core::dynamic_menu_wire::{
+    Dmo1Bar as ServerMenuBar, Dmo1BarKind as ServerMenuBarKind, Dmo1Slot as ServerMenuSlot,
+    Dmo1SlotKind as ServerMenuSlotKind, DMO1_VERSION,
+    MAX_DMO1_STRING_BYTES as MAX_MOD_MENU_STRING_BYTES, MAX_DYNAMIC_MENU_COORD,
+    MAX_DYNAMIC_MENU_SLOTS,
+};
 
 /// The `0x19` `ClientboundCustomPayload` body for `open`: the channel
 /// identifier as a length-prefixed UTF-8 string, then the `DMO1` payload.
@@ -34502,11 +34155,8 @@ fn mod_menu_open_payload(open: &ServerDynamicMenuOpen) -> Result<Vec<u8>, Server
 /// Send a mod's own `MenuType` screen to one player on
 /// [`MOD_MENU_OPEN_CHANNEL`]. This is the whole server half of the channel: a
 /// mod's GUI can only appear because this frame exists.
-fn send_dynamic_mod_menu_open(
-    c: &Client,
-    open: &ServerDynamicMenuOpen,
-) -> Result<(), ServerMenuOpenError> {
-    let body = mod_menu_open_payload(open)?;
+fn send_dynamic_mod_menu_open(c: &Client, open: &ServerDynamicMenuOpen) -> Result<(), String> {
+    let body = mod_menu_open_payload(open).map_err(|e| e.to_string())?;
     let mut socket = c.sock.lock_unpoison();
     if let Err(error) = send_packet(&mut socket, 0x19, body) {
         // Observable: a screen that never arrived is not a silent no-op.
@@ -34514,7 +34164,7 @@ fn send_dynamic_mod_menu_open(
             "[mod-menu] '{}' frame for '{}' failed: {error}",
             open.menu_id, c.name
         );
-        return Err(ServerMenuOpenError::Transport(error.to_string()));
+        return Err(error.to_string());
     }
     Ok(())
 }
@@ -34643,46 +34293,6 @@ const _: fn(&Client, &str) -> bool = open_mod_dynamic_menu;
 #[cfg(test)]
 mod mod_menu_open_wire_tests {
     use super::*;
-
-    /// The canonical client codec and the shared channel declaration this
-    /// producer mirrors. Reading them here is what keeps the two from drifting:
-    /// a changed cap, tag byte or channel name breaks this test, not a player's
-    /// screen.
-    const CLIENT_CODEC: &str = include_str!("../client-ui/src/gui_bridge.rs");
-    const PROTO_WIRE: &str = include_str!("../proto/src/mod_wire.rs");
-
-    /// The right-hand side of `const NAME: T = <value>;` in `source`.
-    fn canonical_const(source: &str, name: &str) -> Option<String> {
-        for line in source.lines() {
-            let line = line.trim();
-            let Some(rest) = line
-                .strip_prefix("pub const ")
-                .or_else(|| line.strip_prefix("const "))
-            else {
-                continue;
-            };
-            let Some((declared, value)) = rest.split_once('=') else {
-                continue;
-            };
-            let declared = declared.split(':').next().unwrap_or(declared).trim();
-            if declared == name {
-                return Some(value.trim().trim_end_matches(';').trim().to_string());
-            }
-        }
-        None
-    }
-
-    /// A canonical constant as an integer (decimal or `0x` hex).
-    fn canonical_int(source: &str, name: &str) -> i64 {
-        let raw = canonical_const(source, name).unwrap_or_else(|| panic!("no const {name}"));
-        let raw = raw.trim();
-        if let Some(hex) = raw.strip_prefix("0x") {
-            i64::from_str_radix(hex, 16).unwrap_or_else(|_| panic!("bad hex for {name}: {raw}"))
-        } else {
-            raw.parse()
-                .unwrap_or_else(|_| panic!("bad int for {name}: {raw}"))
-        }
-    }
 
     fn sample_open() -> ServerDynamicMenuOpen {
         ServerDynamicMenuOpen {
@@ -34827,85 +34437,15 @@ mod mod_menu_open_wire_tests {
         );
     }
 
-    /// Every constant and kind tag this producer writes is pinned to the
-    /// canonical client codec and to the shared channel declaration.
+    /// Channel constant and codec round-trip stay pinned to the single canonical
+    /// `megu_core::dynamic_menu_wire` and `megu_proto::mod_wire` definitions.
     #[test]
     fn dmo1_caps_and_kind_tags_match_the_canonical_files() {
-        assert_eq!(
-            canonical_const(CLIENT_CODEC, "DYNAMIC_MENU_OPEN_CHANNEL")
-                .expect("the client codec names the channel")
-                .trim_matches('"'),
-            MOD_MENU_OPEN_CHANNEL
-        );
-        assert_eq!(
-            canonical_const(PROTO_WIRE, "MOD_MENU_OPEN_CHANNEL")
-                .expect("the shared wire module names the channel")
-                .trim_matches('"'),
-            MOD_MENU_OPEN_CHANNEL
-        );
-        assert_eq!(
-            canonical_int(CLIENT_CODEC, "DMO1_VERSION") as u8,
-            DMO1_VERSION
-        );
-        assert!(
-            CLIENT_CODEC.contains("DMO1_MAGIC: [u8; 4] = *b\"DMO1\""),
-            "the magic is the four ASCII bytes DMO1"
-        );
-        assert_eq!(
-            canonical_int(CLIENT_CODEC, "MAX_BRIDGE_STRING") as usize,
-            MAX_MOD_MENU_STRING_BYTES
-        );
-        assert_eq!(
-            canonical_int(CLIENT_CODEC, "MAX_DYNAMIC_MENU_SLOTS") as usize,
-            MAX_DYNAMIC_MENU_SLOTS
-        );
-        assert_eq!(
-            canonical_int(CLIENT_CODEC, "MAX_DYNAMIC_MENU_BARS") as usize,
-            MAX_DYNAMIC_MENU_BARS
-        );
-        assert_eq!(
-            canonical_int(CLIENT_CODEC, "MAX_DYNAMIC_MENU_PANEL") as u16,
-            MAX_DYNAMIC_MENU_PANEL
-        );
-        assert_eq!(
-            canonical_int(CLIENT_CODEC, "MAX_DYNAMIC_MENU_BAR_SIDE") as u16,
-            MAX_DYNAMIC_MENU_BAR_SIDE
-        );
-        assert_eq!(
-            canonical_int(CLIENT_CODEC, "MAX_DYNAMIC_MENU_COORD") as i16,
-            MAX_DYNAMIC_MENU_COORD
-        );
-        for (kind, name) in [
-            (ServerMenuSlotKind::Normal, "SLOT_KIND_NORMAL"),
-            (ServerMenuSlotKind::Input, "SLOT_KIND_INPUT"),
-            (ServerMenuSlotKind::Fuel, "SLOT_KIND_FUEL"),
-            (ServerMenuSlotKind::Output, "SLOT_KIND_OUTPUT"),
-            (ServerMenuSlotKind::Armor, "SLOT_KIND_ARMOR"),
-            (ServerMenuSlotKind::Offhand, "SLOT_KIND_OFFHAND"),
-            (ServerMenuSlotKind::Locked, "SLOT_KIND_LOCKED"),
-        ] {
-            assert_eq!(
-                canonical_int(CLIENT_CODEC, name) as u8,
-                kind.wire_tag(),
-                "{name} is the tag {kind:?} must write"
-            );
-        }
-        for (kind, name) in [
-            (ServerMenuBarKind::Flame, "BAR_KIND_FLAME"),
-            (ServerMenuBarKind::Arrow, "BAR_KIND_ARROW"),
-            (ServerMenuBarKind::Bubbles, "BAR_KIND_BUBBLES"),
-            (ServerMenuBarKind::Fuel, "BAR_KIND_FUEL"),
-            (ServerMenuBarKind::Levels, "BAR_KIND_LEVELS"),
-            (ServerMenuBarKind::Costs, "BAR_KIND_COSTS"),
-            (ServerMenuBarKind::Energy, "BAR_KIND_ENERGY"),
-            (ServerMenuBarKind::Fluid, "BAR_KIND_FLUID"),
-        ] {
-            assert_eq!(
-                canonical_int(CLIENT_CODEC, name) as u8,
-                kind.wire_tag(),
-                "{name} is the tag {kind:?} must write"
-            );
-        }
+        assert_eq!(MOD_MENU_OPEN_CHANNEL, megu_proto::mod_wire::MOD_MENU_OPEN_CHANNEL);
+        let open = sample_open();
+        let encoded = encode_mod_menu_open_frame(&open).unwrap();
+        let decoded = megu_core::dynamic_menu_wire::decode_dmo1_frame(&encoded).unwrap();
+        assert_eq!(decoded, open);
     }
 
     /// A descriptor the client decoder would reject is refused here, at

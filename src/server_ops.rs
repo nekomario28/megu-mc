@@ -7,11 +7,12 @@
 // player names to kick, and the console loop runs on any `BufRead`. The JSON files
 // keep the exact Vanilla schemas so saves are interchangeable with a real server.
 
-/// `banned-players.json` / `banned-ips.json` / `whitelist.json` file names
-/// (`ops.json` is `OPS_FILE` in `commands_core`, which names the same file).
-pub(crate) const BANNED_PLAYERS_FILE: &str = "banned-players.json";
-pub(crate) const BANNED_IPS_FILE: &str = "banned-ips.json";
-pub(crate) const WHITELIST_FILE: &str = "whitelist.json";
+/// `banned-players.json` / `banned-ips.json` / `whitelist.json` file names and
+/// canonical entry schemas shared with `megu_server_files::lists`.
+pub(crate) use megu_server_files::lists::{
+    normalize_ban_ip, offline_uuid as offline_uuid_string, BanEntry, IpBanEntry, OpEntry,
+    WhitelistEntry, BANNED_IPS_FILE, BANNED_PLAYERS_FILE, WHITELIST_FILE,
+};
 
 /// The run-time whitelist enforcement switch (vanilla `white-list` /
 /// `enforce-whitelist`). `apply_runtime_server_config` seeds it from
@@ -51,62 +52,6 @@ pub(crate) fn ops_file_stamp(path: &std::path::Path) -> Option<OpsFileStamp> {
     })
 }
 
-/// Temp-file-then-rename write, same discipline as `set_operator`: a crash leaves
-/// the old or the new file, never a truncated one.
-fn ops_json_write_atomic(path: &std::path::Path, body: &str) -> std::io::Result<()> {
-    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-    let temp = path.with_extension(format!(
-        "json.{}.{}.tmp",
-        std::process::id(),
-        NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
-    ));
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp)?;
-    let written = file
-        .write_all(body.as_bytes())
-        .and_then(|_| file.sync_all());
-    drop(file);
-    if let Err(error) = written.and_then(|_| std::fs::rename(&temp, path)) {
-        let _ = std::fs::remove_file(&temp);
-        return Err(error);
-    }
-    Ok(())
-}
-
-/// A string field of a parsed JSON object; non-string values do not pass for one.
-fn ops_json_str(j: &J, key: &str) -> Option<String> {
-    match json::js(j, key) {
-        Some(J::Str(s)) => Some(s.clone()),
-        _ => None,
-    }
-}
-
-fn ops_json_invalid(path: &std::path::Path) -> std::io::Error {
-    std::io::Error::new(
-        std::io::ErrorKind::InvalidData,
-        format!("could not parse {}", path.display()),
-    )
-}
-
-/// The offline-mode UUID `login_identity` derives (`OfflinePlayer:` + name, MD5
-/// with version-3/variant bits), rendered dashed the way the Vanilla files write it.
-fn offline_uuid_string(name: &str) -> String {
-    let mut uuid = generation_math::md5(format!("OfflinePlayer:{name}").as_bytes());
-    uuid[6] = (uuid[6] & 0x0f) | 0x30;
-    uuid[8] = (uuid[8] & 0x3f) | 0x80;
-    let hex: String = uuid.iter().map(|b| format!("{b:02x}")).collect();
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hex[..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..]
-    )
-}
-
 /// Canonical form for comparing stored UUID strings against an authenticated
 /// one: lowercase hex with the dashes stripped, so `"…-…-…"`, `"…"` and any
 /// case spell the same identity.
@@ -119,16 +64,6 @@ fn normalize_player_uuid(uuid: &str) -> String {
 
 // ------------------------------------------------------------------ ops.json
 
-/// One Vanilla `ops.json` object.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct OpEntry {
-    pub uuid: String,
-    pub name: String,
-    /// Vanilla permission level, clamped to `0..=4` on read and on write.
-    pub level: u8,
-    pub bypasses_player_limit: bool,
-}
-
 /// The operator list: Vanilla `ops.json` objects, plus the legacy flat name array
 /// (`["alice","bob"]`) which reads as level-4 operators like the old schema meant.
 #[derive(Clone, Default)]
@@ -140,16 +75,17 @@ impl OpsRegistry {
     /// Missing file is an empty registry; malformed JSON is an error for the caller
     /// to report (a corrupt operator file must not silently de-op everyone).
     pub(crate) fn load(path: &std::path::Path) -> std::io::Result<Self> {
-        let text = match std::fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(e) => return Err(e),
-        };
-        ops_registry_parse(&text).ok_or_else(|| ops_json_invalid(path))
+        let list = megu_server_files::lists::OpsList::load_from(path)?;
+        Ok(Self {
+            entries: list.entries,
+        })
     }
 
     pub(crate) fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
-        ops_json_write_atomic(path, &ops_registry_json(self))
+        megu_server_files::lists::OpsList {
+            entries: self.entries.clone(),
+        }
+        .save_to(path)
     }
 
     fn find(&self, name: &str) -> Option<&OpEntry> {
@@ -317,56 +253,11 @@ impl OpsRegistry {
     }
 }
 
-fn ops_registry_parse(text: &str) -> Option<OpsRegistry> {
-    let J::Arr(items) = jparse(text.as_bytes())? else {
-        return None;
-    };
-    let mut entries = Vec::new();
-    for item in items {
-        match item {
-            // Legacy flat name array: old `ops.json` meant "operator", which maps to
-            // Vanilla's default `op-permission-level` of 4.
-            J::Str(name) if valid_player_name(&name) => entries.push(OpEntry {
-                uuid: offline_uuid_string(&name),
-                name,
-                level: 4,
-                bypasses_player_limit: false,
-            }),
-            J::Str(_) => return None,
-            obj => {
-                let name = ops_json_str(&obj, "name")?;
-                entries.push(OpEntry {
-                    uuid: ops_json_str(&obj, "uuid")
-                        .unwrap_or_else(|| offline_uuid_string(&name)),
-                    name,
-                    level: json::jint(&obj, "level", 4).clamp(0, 4) as u8,
-                    bypasses_player_limit: json::jbool(&obj, "bypassesPlayerLimit", false),
-                });
-            }
-        }
-    }
-    Some(OpsRegistry { entries })
-}
-
 fn ops_registry_json(registry: &OpsRegistry) -> String {
-    let mut out = String::from("[\n");
-    for (i, e) in registry.entries.iter().enumerate() {
-        out.push_str("  {\n");
-        out.push_str(&format!("    \"uuid\": {},\n", megu_core::json::quote_json_string(&e.uuid)));
-        out.push_str(&format!("    \"name\": {},\n", megu_core::json::quote_json_string(&e.name)));
-        out.push_str(&format!("    \"level\": {},\n", e.level));
-        out.push_str(&format!(
-            "    \"bypassesPlayerLimit\": {}\n",
-            e.bypasses_player_limit
-        ));
-        out.push_str(if i + 1 == registry.entries.len() {
-            "  }\n"
-        } else {
-            "  },\n"
-        });
+    megu_server_files::lists::OpsList {
+        entries: registry.entries.clone(),
     }
-    out.push_str("]\n");
-    out
+    .to_json()
 }
 
 // --------------------------------------------------------- permission levels
@@ -414,28 +305,6 @@ pub(crate) fn live_op_permission_level() -> u8 {
 
 // --------------------------------------------------------------- ban files
 
-/// One `banned-players.json` object.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct BanEntry {
-    pub uuid: String,
-    pub name: String,
-    pub created: String,
-    pub source: String,
-    /// `"forever"` or an ISO date, as Vanilla writes it.
-    pub expires: String,
-    pub reason: String,
-}
-
-/// One `banned-ips.json` object.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct IpBanEntry {
-    pub ip: String,
-    pub created: String,
-    pub source: String,
-    pub expires: String,
-    pub reason: String,
-}
-
 /// The two persistent ban files together; `load`/`save` take the directory both
 /// Vanilla-named files live in (the server working directory).
 #[derive(Clone, Default)]
@@ -444,43 +313,26 @@ pub(crate) struct BanRegistry {
     pub ips: Vec<IpBanEntry>,
 }
 
-/// Canonical IP form for comparison: an `IpAddr` round-trip collapses IPv6
-/// spelling and leading zeros; a stray leading `/` (Java `InetAddress` form) is
-/// dropped; anything else compares case-insensitively, covering Vanilla hostname
-/// bans.
-fn normalize_ban_ip(ip: &str) -> String {
-    let ip = ip.trim().trim_start_matches('/');
-    ip.parse::<std::net::IpAddr>()
-        .map(|a| a.to_string())
-        .unwrap_or_else(|_| ip.to_ascii_lowercase())
-}
-
 impl BanRegistry {
     pub(crate) fn load(dir: &std::path::Path) -> std::io::Result<Self> {
-        let players_path = dir.join(BANNED_PLAYERS_FILE);
-        let ips_path = dir.join(BANNED_IPS_FILE);
-        Ok(Self {
-            players: match std::fs::read_to_string(&players_path) {
-                Ok(text) => {
-                    ban_players_parse(&text).ok_or_else(|| ops_json_invalid(&players_path))?
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-                Err(e) => return Err(e),
-            },
-            ips: match std::fs::read_to_string(&ips_path) {
-                Ok(text) => {
-                    ban_ips_parse(&text).ok_or_else(|| ops_json_invalid(&ips_path))?
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-                Err(e) => return Err(e),
-            },
-        })
+        let players =
+            megu_server_files::lists::BannedPlayers::load_from(&dir.join(BANNED_PLAYERS_FILE))?
+                .entries;
+        let ips =
+            megu_server_files::lists::BannedIps::load_from(&dir.join(BANNED_IPS_FILE))?.entries;
+        Ok(Self { players, ips })
     }
 
     /// Both files, each atomic; a failure reports after the write that failed.
     pub(crate) fn save(&self, dir: &std::path::Path) -> std::io::Result<()> {
-        ops_json_write_atomic(&dir.join(BANNED_PLAYERS_FILE), &ban_players_json(self))?;
-        ops_json_write_atomic(&dir.join(BANNED_IPS_FILE), &ban_ips_json(self))
+        megu_server_files::lists::BannedPlayers {
+            entries: self.players.clone(),
+        }
+        .save_to(&dir.join(BANNED_PLAYERS_FILE))?;
+        megu_server_files::lists::BannedIps {
+            entries: self.ips.clone(),
+        }
+        .save_to(&dir.join(BANNED_IPS_FILE))
     }
 
     /// Player-name lookup is case-insensitive, like the login reservation.
@@ -570,94 +422,7 @@ impl BanRegistry {
     }
 }
 
-fn ban_players_parse(text: &str) -> Option<Vec<BanEntry>> {
-    let J::Arr(items) = jparse(text.as_bytes())? else {
-        return None;
-    };
-    items
-        .iter()
-        .map(|item| {
-            Some(BanEntry {
-                uuid: ops_json_str(item, "uuid").unwrap_or_default(),
-                name: ops_json_str(item, "name")?,
-                created: ops_json_str(item, "created").unwrap_or_default(),
-                source: ops_json_str(item, "source").unwrap_or_else(|| "Server".into()),
-                expires: ops_json_str(item, "expires").unwrap_or_else(|| "forever".into()),
-                reason: ops_json_str(item, "reason").unwrap_or_default(),
-            })
-        })
-        .collect()
-}
-
-fn ban_ips_parse(text: &str) -> Option<Vec<IpBanEntry>> {
-    let J::Arr(items) = jparse(text.as_bytes())? else {
-        return None;
-    };
-    items
-        .iter()
-        .map(|item| {
-            Some(IpBanEntry {
-                ip: ops_json_str(item, "ip").map(|ip| normalize_ban_ip(&ip))?,
-                created: ops_json_str(item, "created").unwrap_or_default(),
-                source: ops_json_str(item, "source").unwrap_or_else(|| "Server".into()),
-                expires: ops_json_str(item, "expires").unwrap_or_else(|| "forever".into()),
-                reason: ops_json_str(item, "reason").unwrap_or_default(),
-            })
-        })
-        .collect()
-}
-
-fn ban_entry_json(e: &BanEntry) -> String {
-    format!(
-        "  {{\n    \"uuid\": {},\n    \"name\": {},\n    \"created\": {},\n    \"source\": {},\n    \"expires\": {},\n    \"reason\": {}\n  }}",
-        megu_core::json::quote_json_string(&e.uuid),
-        megu_core::json::quote_json_string(&e.name),
-        megu_core::json::quote_json_string(&e.created),
-        megu_core::json::quote_json_string(&e.source),
-        megu_core::json::quote_json_string(&e.expires),
-        megu_core::json::quote_json_string(&e.reason)
-    )
-}
-
-fn ban_players_json(registry: &BanRegistry) -> String {
-    let mut out = String::from("[\n");
-    for (i, e) in registry.players.iter().enumerate() {
-        out.push_str(&ban_entry_json(e));
-        out.push_str(if i + 1 == registry.players.len() {
-            "\n"
-        } else {
-            ",\n"
-        });
-    }
-    out.push_str("]\n");
-    out
-}
-
-fn ban_ips_json(registry: &BanRegistry) -> String {
-    let mut out = String::from("[\n");
-    for (i, e) in registry.ips.iter().enumerate() {
-        out.push_str(&format!(
-            "  {{\n    \"ip\": {},\n    \"created\": {},\n    \"source\": {},\n    \"expires\": {},\n    \"reason\": {}\n  }}",
-            megu_core::json::quote_json_string(&e.ip),
-            megu_core::json::quote_json_string(&e.created),
-            megu_core::json::quote_json_string(&e.source),
-            megu_core::json::quote_json_string(&e.expires),
-            megu_core::json::quote_json_string(&e.reason)
-        ));
-        out.push_str(if i + 1 == registry.ips.len() { "\n" } else { ",\n" });
-    }
-    out.push_str("]\n");
-    out
-}
-
 // ---------------------------------------------------------------- whitelist
-
-/// One `whitelist.json` object.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct WhitelistEntry {
-    pub uuid: String,
-    pub name: String,
-}
 
 /// The whitelist file plus its enforcement switch. `enabled` is run time only —
 /// Vanilla keeps it in `server.properties` (`white-list=`), not in the JSON file,
@@ -670,21 +435,18 @@ pub(crate) struct WhitelistRegistry {
 
 impl WhitelistRegistry {
     pub(crate) fn load(path: &std::path::Path) -> std::io::Result<Self> {
-        let text = match std::fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(e) => return Err(e),
-        };
-        whitelist_parse(&text)
-            .map(|entries| Self {
-                enabled: false,
-                entries,
-            })
-            .ok_or_else(|| ops_json_invalid(path))
+        let list = megu_server_files::lists::Whitelist::load_from(path)?;
+        Ok(Self {
+            enabled: false,
+            entries: list.entries,
+        })
     }
 
     pub(crate) fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
-        ops_json_write_atomic(path, &whitelist_json(self))
+        megu_server_files::lists::Whitelist {
+            entries: self.entries.clone(),
+        }
+        .save_to(path)
     }
 
     pub(crate) fn contains(&self, name: &str) -> bool {
@@ -734,39 +496,6 @@ impl WhitelistRegistry {
     pub(crate) fn names(&self) -> Vec<&str> {
         self.entries.iter().map(|e| e.name.as_str()).collect()
     }
-}
-
-fn whitelist_parse(text: &str) -> Option<Vec<WhitelistEntry>> {
-    let J::Arr(items) = jparse(text.as_bytes())? else {
-        return None;
-    };
-    items
-        .iter()
-        .map(|item| {
-            Some(WhitelistEntry {
-                uuid: ops_json_str(item, "uuid").unwrap_or_default(),
-                name: ops_json_str(item, "name")?,
-            })
-        })
-        .collect()
-}
-
-fn whitelist_json(registry: &WhitelistRegistry) -> String {
-    let mut out = String::from("[\n");
-    for (i, e) in registry.entries.iter().enumerate() {
-        out.push_str(&format!(
-            "  {{\n    \"uuid\": {},\n    \"name\": {}\n  }}",
-            megu_core::json::quote_json_string(&e.uuid),
-            megu_core::json::quote_json_string(&e.name)
-        ));
-        out.push_str(if i + 1 == registry.entries.len() {
-            "\n"
-        } else {
-            ",\n"
-        });
-    }
-    out.push_str("]\n");
-    out
 }
 
 // ------------------------------------------------------------ login admission
@@ -2368,7 +2097,10 @@ mod server_ops_tests {
             expires: "forever".into(),
             reason: "line one\nline\ttwo".into(),
         });
-        let body = ban_players_json(&bans);
+        let body = megu_server_files::lists::BannedPlayers {
+            entries: bans.players.clone(),
+        }
+        .to_json();
         assert!(body.contains(&format!("\"name\": {quoted}")), "{body}");
         assert!(
             body.contains("\"reason\": \"line one\\nline\\ttwo\""),
@@ -2381,7 +2113,10 @@ mod server_ops_tests {
             uuid: "u".into(),
             name: tricky.into(),
         });
-        let body = whitelist_json(&whitelist);
+        let body = megu_server_files::lists::Whitelist {
+            entries: whitelist.entries.clone(),
+        }
+        .to_json();
         assert!(body.contains(&format!("\"name\": {quoted}")), "{body}");
 
         // What the files write, the canonical reader parses back.

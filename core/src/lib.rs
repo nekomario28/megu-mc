@@ -495,6 +495,7 @@ pub mod diff_engine;
 pub mod dim_pos;
 pub mod dst_oracle;
 pub mod dye_and_items;
+pub mod dynamic_menu_wire;
 pub mod entity_fluid;
 pub mod entity_sweep;
 pub mod ext_gate;

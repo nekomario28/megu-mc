@@ -660,10 +660,6 @@ impl<'a> Reader<'a> {
         Ok(i32::from_le_bytes(self.take_array()?))
     }
 
-    fn i16(&mut self) -> Result<i16, GuiBridgeCodecError> {
-        Ok(i16::from_le_bytes(self.take_array()?))
-    }
-
     fn f32(&mut self) -> Result<f32, GuiBridgeCodecError> {
         Ok(f32::from_le_bytes(self.take_array()?))
     }
@@ -1088,21 +1084,10 @@ pub fn lower_bridge_batch_to_draw_cmds(
 /// whole frame instead of opening a half-built screen.
 pub const DYNAMIC_MENU_OPEN_CHANNEL: &str = "megu:mod_menu_open_v1";
 
-/// Wire magic: `"DMO1"`.
-pub const DMO1_MAGIC: [u8; 4] = *b"DMO1";
-/// Only accepted wire version.
-pub const DMO1_VERSION: u8 = 1;
-/// Maximum menu slots one open frame may declare.
-pub const MAX_DYNAMIC_MENU_SLOTS: usize = 256;
-/// Maximum `DataSlot` bars one open frame may declare.
-pub const MAX_DYNAMIC_MENU_BARS: usize = 64;
-/// Largest panel side, in GUI units.
-pub const MAX_DYNAMIC_MENU_PANEL: u16 = 1024;
-/// Largest bar side, in GUI units.
-pub const MAX_DYNAMIC_MENU_BAR_SIDE: u16 = 1024;
-/// Largest magnitude of a slot/bar origin, in GUI units. Anything further off
-/// the panel is a malformed frame, not a layout choice.
-pub const MAX_DYNAMIC_MENU_COORD: i16 = 2048;
+pub use megu_core::dynamic_menu_wire::{
+    DMO1_MAGIC, DMO1_VERSION, MAX_DYNAMIC_MENU_BARS, MAX_DYNAMIC_MENU_BAR_SIDE,
+    MAX_DYNAMIC_MENU_COORD, MAX_DYNAMIC_MENU_PANEL, MAX_DYNAMIC_MENU_SLOTS,
+};
 
 /// Every way a `DMO1` frame or its descriptor can be rejected.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1182,75 +1167,58 @@ impl fmt::Display for Dmo1CodecError {
 
 impl std::error::Error for Dmo1CodecError {}
 
-// Stable wire tags (append only).
-const SLOT_KIND_NORMAL: u8 = 0x00;
-const SLOT_KIND_INPUT: u8 = 0x01;
-const SLOT_KIND_FUEL: u8 = 0x02;
-const SLOT_KIND_OUTPUT: u8 = 0x03;
-const SLOT_KIND_ARMOR: u8 = 0x04;
-const SLOT_KIND_OFFHAND: u8 = 0x05;
-const SLOT_KIND_LOCKED: u8 = 0x06;
-
-const BAR_KIND_FLAME: u8 = 0x00;
-const BAR_KIND_ARROW: u8 = 0x01;
-const BAR_KIND_BUBBLES: u8 = 0x02;
-const BAR_KIND_FUEL: u8 = 0x03;
-const BAR_KIND_LEVELS: u8 = 0x04;
-const BAR_KIND_COSTS: u8 = 0x05;
-const BAR_KIND_ENERGY: u8 = 0x06;
-const BAR_KIND_FLUID: u8 = 0x07;
-
-/// Semantic role of one menu slot on the wire.
-const fn slot_kind_tag(kind: SlotKind) -> u8 {
+fn slot_kind_to_wire(kind: SlotKind) -> megu_core::dynamic_menu_wire::Dmo1SlotKind {
+    use megu_core::dynamic_menu_wire::Dmo1SlotKind;
     match kind {
-        SlotKind::Normal => SLOT_KIND_NORMAL,
-        SlotKind::Input => SLOT_KIND_INPUT,
-        SlotKind::Fuel => SLOT_KIND_FUEL,
-        SlotKind::Output => SLOT_KIND_OUTPUT,
-        SlotKind::Armor => SLOT_KIND_ARMOR,
-        SlotKind::Offhand => SLOT_KIND_OFFHAND,
-        SlotKind::Locked => SLOT_KIND_LOCKED,
+        SlotKind::Normal => Dmo1SlotKind::Normal,
+        SlotKind::Input => Dmo1SlotKind::Input,
+        SlotKind::Fuel => Dmo1SlotKind::Fuel,
+        SlotKind::Output => Dmo1SlotKind::Output,
+        SlotKind::Armor => Dmo1SlotKind::Armor,
+        SlotKind::Offhand => Dmo1SlotKind::Offhand,
+        SlotKind::Locked => Dmo1SlotKind::Locked,
     }
 }
 
-fn slot_kind_from_tag(tag: u8) -> Result<SlotKind, Dmo1CodecError> {
-    Ok(match tag {
-        SLOT_KIND_NORMAL => SlotKind::Normal,
-        SLOT_KIND_INPUT => SlotKind::Input,
-        SLOT_KIND_FUEL => SlotKind::Fuel,
-        SLOT_KIND_OUTPUT => SlotKind::Output,
-        SLOT_KIND_ARMOR => SlotKind::Armor,
-        SLOT_KIND_OFFHAND => SlotKind::Offhand,
-        SLOT_KIND_LOCKED => SlotKind::Locked,
-        other => return Err(Dmo1CodecError::UnknownSlotKind(other)),
-    })
-}
-
-const fn bar_kind_tag(kind: PropertyBarKind) -> u8 {
+fn slot_kind_from_wire(kind: megu_core::dynamic_menu_wire::Dmo1SlotKind) -> SlotKind {
+    use megu_core::dynamic_menu_wire::Dmo1SlotKind;
     match kind {
-        PropertyBarKind::Flame => BAR_KIND_FLAME,
-        PropertyBarKind::Arrow => BAR_KIND_ARROW,
-        PropertyBarKind::Bubbles => BAR_KIND_BUBBLES,
-        PropertyBarKind::Fuel => BAR_KIND_FUEL,
-        PropertyBarKind::Levels => BAR_KIND_LEVELS,
-        PropertyBarKind::Costs => BAR_KIND_COSTS,
-        PropertyBarKind::Energy => BAR_KIND_ENERGY,
-        PropertyBarKind::Fluid => BAR_KIND_FLUID,
+        Dmo1SlotKind::Normal => SlotKind::Normal,
+        Dmo1SlotKind::Input => SlotKind::Input,
+        Dmo1SlotKind::Fuel => SlotKind::Fuel,
+        Dmo1SlotKind::Output => SlotKind::Output,
+        Dmo1SlotKind::Armor => SlotKind::Armor,
+        Dmo1SlotKind::Offhand => SlotKind::Offhand,
+        Dmo1SlotKind::Locked => SlotKind::Locked,
     }
 }
 
-fn bar_kind_from_tag(tag: u8) -> Result<PropertyBarKind, Dmo1CodecError> {
-    Ok(match tag {
-        BAR_KIND_FLAME => PropertyBarKind::Flame,
-        BAR_KIND_ARROW => PropertyBarKind::Arrow,
-        BAR_KIND_BUBBLES => PropertyBarKind::Bubbles,
-        BAR_KIND_FUEL => PropertyBarKind::Fuel,
-        BAR_KIND_LEVELS => PropertyBarKind::Levels,
-        BAR_KIND_COSTS => PropertyBarKind::Costs,
-        BAR_KIND_ENERGY => PropertyBarKind::Energy,
-        BAR_KIND_FLUID => PropertyBarKind::Fluid,
-        other => return Err(Dmo1CodecError::UnknownBarKind(other)),
-    })
+fn bar_kind_to_wire(kind: PropertyBarKind) -> megu_core::dynamic_menu_wire::Dmo1BarKind {
+    use megu_core::dynamic_menu_wire::Dmo1BarKind;
+    match kind {
+        PropertyBarKind::Flame => Dmo1BarKind::Flame,
+        PropertyBarKind::Arrow => Dmo1BarKind::Arrow,
+        PropertyBarKind::Bubbles => Dmo1BarKind::Bubbles,
+        PropertyBarKind::Fuel => Dmo1BarKind::Fuel,
+        PropertyBarKind::Levels => Dmo1BarKind::Levels,
+        PropertyBarKind::Costs => Dmo1BarKind::Costs,
+        PropertyBarKind::Energy => Dmo1BarKind::Energy,
+        PropertyBarKind::Fluid => Dmo1BarKind::Fluid,
+    }
+}
+
+fn bar_kind_from_wire(kind: megu_core::dynamic_menu_wire::Dmo1BarKind) -> PropertyBarKind {
+    use megu_core::dynamic_menu_wire::Dmo1BarKind;
+    match kind {
+        Dmo1BarKind::Flame => PropertyBarKind::Flame,
+        Dmo1BarKind::Arrow => PropertyBarKind::Arrow,
+        Dmo1BarKind::Bubbles => PropertyBarKind::Bubbles,
+        Dmo1BarKind::Fuel => PropertyBarKind::Fuel,
+        Dmo1BarKind::Levels => PropertyBarKind::Levels,
+        Dmo1BarKind::Costs => PropertyBarKind::Costs,
+        Dmo1BarKind::Energy => PropertyBarKind::Energy,
+        Dmo1BarKind::Fluid => PropertyBarKind::Fluid,
+    }
 }
 
 /// One menu slot of a runtime menu (`new Slot(container, index, x, y)`).
@@ -1298,196 +1266,112 @@ pub struct DynamicMenuOpen {
     pub bars: Vec<DynamicMenuBar>,
 }
 
-/// Fail-closed structural validation shared by the encoder and the decoder, so
-/// the pair can never produce a frame the other rejects.
-fn validate_dynamic_menu_open(open: &DynamicMenuOpen) -> Result<(), Dmo1CodecError> {
-    if open.slots.len() > MAX_DYNAMIC_MENU_SLOTS {
-        return Err(Dmo1CodecError::TooManySlots(open.slots.len()));
-    }
-    if open.bars.len() > MAX_DYNAMIC_MENU_BARS {
-        return Err(Dmo1CodecError::TooManyBars(open.bars.len()));
-    }
-    for text in std::iter::once(&open.menu_id)
-        .chain(std::iter::once(&open.title))
-        .chain(open.texture.iter())
-    {
-        if text.len() > MAX_BRIDGE_STRING {
-            return Err(Dmo1CodecError::StringTooLong(text.len()));
+fn dmo1_err_to_codec(err: megu_core::dynamic_menu_wire::Dmo1Error) -> Dmo1CodecError {
+    use megu_core::dynamic_menu_wire::Dmo1Error;
+    match err {
+        Dmo1Error::BadMagic => Dmo1CodecError::BadMagic,
+        Dmo1Error::UnsupportedVersion(v) => Dmo1CodecError::UnsupportedVersion(v),
+        Dmo1Error::ReservedFlags(v) => Dmo1CodecError::ReservedFlags(v),
+        Dmo1Error::InvalidTextureFlag(v) => Dmo1CodecError::InvalidTextureFlag(v),
+        Dmo1Error::Truncated => Dmo1CodecError::Truncated,
+        Dmo1Error::InvalidUtf8 => Dmo1CodecError::InvalidUtf8,
+        Dmo1Error::InvalidMenuId(id) => {
+            Dmo1CodecError::InvalidSchema(DynamicMenuSchemaError::InvalidMenuId(id))
         }
+        Dmo1Error::StringTooLong(_, n) => Dmo1CodecError::StringTooLong(n),
+        Dmo1Error::TooManySlots(n) => Dmo1CodecError::TooManySlots(n),
+        Dmo1Error::TooManyBars(n) => Dmo1CodecError::TooManyBars(n),
+        Dmo1Error::UnknownSlotKind(tag) => Dmo1CodecError::UnknownSlotKind(tag),
+        Dmo1Error::UnknownBarKind(tag) => Dmo1CodecError::UnknownBarKind(tag),
+        Dmo1Error::SlotIndexOrder { position, index } => {
+            Dmo1CodecError::SlotIndexOrder { position, index }
+        }
+        Dmo1Error::InvalidPanelSize { w, h } => Dmo1CodecError::InvalidPanelSize { w, h },
+        Dmo1Error::InvalidBarSide { w, h } => Dmo1CodecError::InvalidBarSide { w, h },
+        Dmo1Error::CoordinateOutOfRange(v) => Dmo1CodecError::CoordinateOutOfRange(v),
+        Dmo1Error::PropertyIndexOutOfRange(v) => Dmo1CodecError::PropertyIndexOutOfRange(v),
+        Dmo1Error::TrailingBytes(n) => Dmo1CodecError::TrailingBytes(n),
     }
-    if !(1..=MAX_DYNAMIC_MENU_PANEL).contains(&open.panel_w)
-        || !(1..=MAX_DYNAMIC_MENU_PANEL).contains(&open.panel_h)
-    {
-        return Err(Dmo1CodecError::InvalidPanelSize {
-            w: open.panel_w,
-            h: open.panel_h,
-        });
-    }
-    for (position, slot) in open.slots.iter().enumerate() {
-        if slot.index as usize != position {
-            return Err(Dmo1CodecError::SlotIndexOrder {
-                position,
-                index: slot.index,
-            });
-        }
-        for coordinate in [slot.x, slot.y] {
-            if !(-MAX_DYNAMIC_MENU_COORD..=MAX_DYNAMIC_MENU_COORD).contains(&coordinate) {
-                return Err(Dmo1CodecError::CoordinateOutOfRange(coordinate));
-            }
-        }
-    }
-    for bar in &open.bars {
-        if bar.w == 0
-            || bar.h == 0
-            || bar.w > MAX_DYNAMIC_MENU_BAR_SIDE
-            || bar.h > MAX_DYNAMIC_MENU_BAR_SIDE
-        {
-            return Err(Dmo1CodecError::InvalidBarSide {
-                w: bar.w,
-                h: bar.h,
-            });
-        }
-        for coordinate in [bar.x, bar.y] {
-            if !(-MAX_DYNAMIC_MENU_COORD..=MAX_DYNAMIC_MENU_COORD).contains(&coordinate) {
-                return Err(Dmo1CodecError::CoordinateOutOfRange(coordinate));
-            }
-        }
-        for property in [bar.property, bar.max_property] {
-            if property > i16::MAX as u16 {
-                return Err(Dmo1CodecError::PropertyIndexOutOfRange(property));
-            }
-        }
-    }
-    // The id grammar and the dense slot table are the schema's own invariants.
+}
+
+/// Serialize `open` into its `DMO1` wire form via canonical `megu_core::dynamic_menu_wire`.
+pub fn encode_dynamic_menu_open(open: &DynamicMenuOpen) -> Result<Vec<u8>, Dmo1CodecError> {
+    let frame = megu_core::dynamic_menu_wire::Dmo1Frame {
+        menu_id: open.menu_id.clone(),
+        window_id: open.window_id,
+        title: open.title.clone(),
+        panel_w: open.panel_w,
+        panel_h: open.panel_h,
+        texture: open.texture.clone(),
+        slots: open
+            .slots
+            .iter()
+            .map(|s| megu_core::dynamic_menu_wire::Dmo1Slot {
+                index: s.index,
+                x: s.x,
+                y: s.y,
+                kind: slot_kind_to_wire(s.kind),
+            })
+            .collect(),
+        bars: open
+            .bars
+            .iter()
+            .map(|b| megu_core::dynamic_menu_wire::Dmo1Bar {
+                property: b.property,
+                max_property: b.max_property,
+                kind: bar_kind_to_wire(b.kind),
+                x: b.x,
+                y: b.y,
+                w: b.w,
+                h: b.h,
+            })
+            .collect(),
+    };
+    let wire = megu_core::dynamic_menu_wire::encode_dmo1_frame(&frame).map_err(dmo1_err_to_codec)?;
     open.to_schema()
         .validate()
         .map_err(Dmo1CodecError::InvalidSchema)?;
-    Ok(())
+    Ok(wire)
 }
 
-fn push_i16(out: &mut Vec<u8>, v: i16) {
-    out.extend_from_slice(&v.to_le_bytes());
-}
-
-/// Serialize `open` into its `DMO1` wire form. Refuses to emit a frame the
-/// decoder would reject.
-pub fn encode_dynamic_menu_open(open: &DynamicMenuOpen) -> Result<Vec<u8>, Dmo1CodecError> {
-    validate_dynamic_menu_open(open)?;
-    let mut out = Vec::with_capacity(24 + open.menu_id.len() + open.slots.len() * 7 + open.bars.len() * 11);
-    out.extend_from_slice(&DMO1_MAGIC);
-    out.push(DMO1_VERSION);
-    out.push(0); // flags (reserved, must be 0)
-    out.push(open.window_id);
-    push_str(&mut out, &open.menu_id);
-    push_str(&mut out, &open.title);
-    push_u16(&mut out, open.panel_w);
-    push_u16(&mut out, open.panel_h);
-    match &open.texture {
-        Some(texture) => {
-            out.push(1);
-            push_str(&mut out, texture);
-        }
-        None => out.push(0),
-    }
-    push_u16(&mut out, open.slots.len() as u16);
-    for slot in &open.slots {
-        push_u16(&mut out, slot.index);
-        push_i16(&mut out, slot.x);
-        push_i16(&mut out, slot.y);
-        out.push(slot_kind_tag(slot.kind));
-    }
-    push_u16(&mut out, open.bars.len() as u16);
-    for bar in &open.bars {
-        push_u16(&mut out, bar.property);
-        push_u16(&mut out, bar.max_property);
-        out.push(bar_kind_tag(bar.kind));
-        push_i16(&mut out, bar.x);
-        push_i16(&mut out, bar.y);
-        push_u16(&mut out, bar.w);
-        push_u16(&mut out, bar.h);
-    }
-    Ok(out)
-}
-
-/// Decode a `DMO1` frame into a runtime menu descriptor. Any structural
-/// violation rejects the whole frame.
+/// Decode a `DMO1` frame into a runtime menu descriptor via canonical `megu_core::dynamic_menu_wire`.
 pub fn decode_dynamic_menu_open(bytes: &[u8]) -> Result<DynamicMenuOpen, Dmo1CodecError> {
-    let mut r = Reader::new(bytes);
-    let header = r.take(4).map_err(|_| Dmo1CodecError::Truncated)?;
-    if header != DMO1_MAGIC {
-        return Err(Dmo1CodecError::BadMagic);
-    }
-    let version = r.u8().map_err(|_| Dmo1CodecError::Truncated)?;
-    if version != DMO1_VERSION {
-        return Err(Dmo1CodecError::UnsupportedVersion(version));
-    }
-    let flags = r.u8().map_err(|_| Dmo1CodecError::Truncated)?;
-    if flags != 0 {
-        return Err(Dmo1CodecError::ReservedFlags(flags));
-    }
-    let window_id = r.u8().map_err(|_| Dmo1CodecError::Truncated)?;
-    let menu_id = dmo1_string(&mut r)?;
-    let title = dmo1_string(&mut r)?;
-    let panel_w = r.u16().map_err(|_| Dmo1CodecError::Truncated)?;
-    let panel_h = r.u16().map_err(|_| Dmo1CodecError::Truncated)?;
-    let texture = match r.u8().map_err(|_| Dmo1CodecError::Truncated)? {
-        0 => None,
-        1 => Some(dmo1_string(&mut r)?),
-        other => return Err(Dmo1CodecError::InvalidTextureFlag(other)),
-    };
-    let slot_count = usize::from(r.u16().map_err(|_| Dmo1CodecError::Truncated)?);
-    if slot_count > MAX_DYNAMIC_MENU_SLOTS {
-        return Err(Dmo1CodecError::TooManySlots(slot_count));
-    }
-    let mut slots = Vec::with_capacity(slot_count.min(64));
-    for _ in 0..slot_count {
-        slots.push(DynamicMenuSlot {
-            index: r.u16().map_err(|_| Dmo1CodecError::Truncated)?,
-            x: r.i16().map_err(|_| Dmo1CodecError::Truncated)?,
-            y: r.i16().map_err(|_| Dmo1CodecError::Truncated)?,
-            kind: slot_kind_from_tag(r.u8().map_err(|_| Dmo1CodecError::Truncated)?)?,
-        });
-    }
-    let bar_count = usize::from(r.u16().map_err(|_| Dmo1CodecError::Truncated)?);
-    if bar_count > MAX_DYNAMIC_MENU_BARS {
-        return Err(Dmo1CodecError::TooManyBars(bar_count));
-    }
-    let mut bars = Vec::with_capacity(bar_count.min(16));
-    for _ in 0..bar_count {
-        bars.push(DynamicMenuBar {
-            property: r.u16().map_err(|_| Dmo1CodecError::Truncated)?,
-            max_property: r.u16().map_err(|_| Dmo1CodecError::Truncated)?,
-            kind: bar_kind_from_tag(r.u8().map_err(|_| Dmo1CodecError::Truncated)?)?,
-            x: r.i16().map_err(|_| Dmo1CodecError::Truncated)?,
-            y: r.i16().map_err(|_| Dmo1CodecError::Truncated)?,
-            w: r.u16().map_err(|_| Dmo1CodecError::Truncated)?,
-            h: r.u16().map_err(|_| Dmo1CodecError::Truncated)?,
-        });
-    }
-    if r.remaining() != 0 {
-        return Err(Dmo1CodecError::TrailingBytes(r.remaining()));
-    }
+    let frame = megu_core::dynamic_menu_wire::decode_dmo1_frame(bytes).map_err(dmo1_err_to_codec)?;
     let open = DynamicMenuOpen {
-        menu_id,
-        window_id,
-        title,
-        panel_w,
-        panel_h,
-        texture,
-        slots,
-        bars,
+        menu_id: frame.menu_id,
+        window_id: frame.window_id,
+        title: frame.title,
+        panel_w: frame.panel_w,
+        panel_h: frame.panel_h,
+        texture: frame.texture,
+        slots: frame
+            .slots
+            .into_iter()
+            .map(|s| DynamicMenuSlot {
+                index: s.index,
+                x: s.x,
+                y: s.y,
+                kind: slot_kind_from_wire(s.kind),
+            })
+            .collect(),
+        bars: frame
+            .bars
+            .into_iter()
+            .map(|b| DynamicMenuBar {
+                property: b.property,
+                max_property: b.max_property,
+                kind: bar_kind_from_wire(b.kind),
+                x: b.x,
+                y: b.y,
+                w: b.w,
+                h: b.h,
+            })
+            .collect(),
     };
-    validate_dynamic_menu_open(&open)?;
+    open.to_schema()
+        .validate()
+        .map_err(Dmo1CodecError::InvalidSchema)?;
     Ok(open)
-}
-
-fn dmo1_string(r: &mut Reader<'_>) -> Result<String, Dmo1CodecError> {
-    let len = usize::from(r.u16().map_err(|_| Dmo1CodecError::Truncated)?);
-    if len > MAX_BRIDGE_STRING {
-        return Err(Dmo1CodecError::StringTooLong(len));
-    }
-    let bytes = r.take(len).map_err(|_| Dmo1CodecError::Truncated)?;
-    String::from_utf8(bytes.to_vec()).map_err(|_| Dmo1CodecError::InvalidUtf8)
 }
 
 impl DynamicMenuOpen {
