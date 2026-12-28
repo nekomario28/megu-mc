@@ -1416,9 +1416,20 @@ impl CustomLootHandlers {
     }
 }
 
-static CUSTOM_LOOT_HANDLERS: OnceLock<Mutex<CustomLootHandlers>> = OnceLock::new();
+#[derive(Default)]
+struct ChestLootStoresRoot {
+    custom_handlers: Mutex<CustomLootHandlers>,
+    predicate_bodies: Mutex<HashMap<String, String>>,
+    item_modifier_bodies: Mutex<HashMap<String, String>>,
+    enchantment_facts: Mutex<HashMap<(u64, String), LootEnchantmentFact>>,
+    vanilla_table_bodies: Mutex<HashMap<String, &'static str>>,
+}
+fn chest_loot_stores() -> &'static ChestLootStoresRoot {
+    static ROOT: OnceLock<ChestLootStoresRoot> = OnceLock::new();
+    ROOT.get_or_init(ChestLootStoresRoot::default)
+}
 fn custom_loot_handlers() -> &'static Mutex<CustomLootHandlers> {
-    CUSTOM_LOOT_HANDLERS.get_or_init(|| Mutex::new(CustomLootHandlers::default()))
+    &chest_loot_stores().custom_handlers
 }
 
 /// Live handler count, mirrored outside the registry lock so the vanilla path skips
@@ -1594,8 +1605,7 @@ fn bound_loot_documents(kind: &str, bodies: &mut HashMap<String, String>) {
 /// publishes this map; every `predicate/*` consumer — the command executor's
 /// `execute if predicate`, a loot table's `reference` — reads the one map.
 pub(crate) fn predicate_bodies() -> &'static Mutex<HashMap<String, String>> {
-    static B: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
-    B.get_or_init(|| Mutex::new(HashMap::new()))
+    &chest_loot_stores().predicate_bodies
 }
 
 /// Replace the whole predicate registry. The loader builds a fresh map per pack
@@ -1616,8 +1626,7 @@ pub(crate) fn predicate_body(id: &str) -> Option<String> {
 
 /// `data/<ns>/item_modifier/*.json` bodies keyed `ns:path`.
 fn item_modifier_bodies() -> &'static Mutex<HashMap<String, String>> {
-    static B: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
-    B.get_or_init(|| Mutex::new(HashMap::new()))
+    &chest_loot_stores().item_modifier_bodies
 }
 
 /// Replace the whole item-modifier registry, with the same reload semantics as
@@ -2823,14 +2832,9 @@ fn expand_enchantment_tag_members(members: &[String]) -> Vec<String> {
 /// pinning the first pack set. Misses are not cached: a bare test tree that
 /// loads its pack later must be able to resolve the same id.
 pub(crate) fn loot_enchantment_fact(id: &str) -> Option<LootEnchantmentFact> {
-    static CACHE: OnceLock<Mutex<HashMap<(u64, String), LootEnchantmentFact>>> = OnceLock::new();
-    /// Distinct `(content revision, enchantment id)` facts kept between reloads.
-    /// Truncating a pack set that scales its enchantment count hits the ceiling
-    /// and clears, so the cache follows the published registry instead of
-    /// growing with every revision a `/reload` mints.
     const MAX_LOOT_ENCHANTMENT_FACTS: usize = 4096;
     let key = (crate::content_revision(), loot_id(id));
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache = &chest_loot_stores().enchantment_facts;
     if let Some(hit) = cache
         .lock_unpoison()
         .get(&key)
@@ -3610,8 +3614,7 @@ pub(crate) fn evaluate_loot_table(
 /// interned for the process lifetime. Datapack overrides are deliberately not
 /// cached: `/reload` replaces them, so they are re-read on every lookup.
 fn vanilla_loot_table_bodies() -> &'static Mutex<HashMap<String, &'static str>> {
-    static BODIES: OnceLock<Mutex<HashMap<String, &'static str>>> = OnceLock::new();
-    BODIES.get_or_init(|| Mutex::new(HashMap::new()))
+    &chest_loot_stores().vanilla_table_bodies
 }
 
 /// Whether `path` is a safe `data/minecraft/loot_table/` relative path. Ids

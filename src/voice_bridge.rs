@@ -231,7 +231,6 @@ impl VoiceServerBridge {
 
 /// The process-wide relay. `None` until boot arms it, and back to `None` on a
 /// clean shutdown so a stopped server holds no UDP socket.
-static VOICE_BRIDGE: OnceLock<Mutex<Option<VoiceServerBridge>>> = OnceLock::new();
 /// The tick's fast path: `false` on every pure-vanilla server.
 static VOICE_BRIDGE_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Socket errors the tick swallowed. Logged on the first and then sparsely, so a
@@ -239,7 +238,7 @@ static VOICE_BRIDGE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static VOICE_RELAY_ERRORS: AtomicU64 = AtomicU64::new(0);
 
 fn voice_bridge_cell() -> &'static Mutex<Option<VoiceServerBridge>> {
-    VOICE_BRIDGE.get_or_init(|| Mutex::new(None))
+    &server_stores_root().voice_bridge_cell
 }
 
 /// `true` when this server armed proximity voice. Consulted before the

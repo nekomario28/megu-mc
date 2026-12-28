@@ -1090,9 +1090,8 @@ fn interest_tick() {
     // Publish for chunk pairing: vanilla's `ServerEntity.sendPairingData`
     // fires when the chunk is sent — between interest sweeps — so the chunk
     // sender reads this snapshot instead of waiting for the next sweep.
-    *INTEREST_SNAPSHOT
-        .get_or_init(|| Mutex::new(None))
-        .lock_unpoison() = Some(Arc::new(InterestSnapshot { ents, index }));
+    *server_stores_root().interest_snapshot.lock_unpoison() =
+        Some(Arc::new(InterestSnapshot { ents, index }));
     dig_progress_tick(&cls);
     combat_tick(&cls);
     flight_kick_tick(&cls);

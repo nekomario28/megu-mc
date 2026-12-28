@@ -2760,14 +2760,18 @@ fn wall_clock_boundaries_are_gated_on_elapsed_time_not_tick_count() {
     let old_actors = std::mem::take(&mut *actors().lock_unpoison());
     let old_forced = std::mem::take(&mut *forceloaded());
     let (old_hot, old_warm) = test_region();
-    let old_anchors: Vec<_> = [&TIME_NOTIFY_AT, &SIZE_LOG_AT]
+    let anchor_cells = [
+        &server_stores_root().time_notify_at,
+        &server_stores_root().size_log_at,
+    ];
+    let old_anchors: Vec<_> = anchor_cells
         .iter()
-        .map(|cell| *wall_anchor(cell).lock_unpoison())
+        .map(|cell| *cell.lock_unpoison())
         .collect();
     // Re-anchor every period so this test starts from a known wall clock and
     // cannot inherit an anchor another test initialized long ago.
-    for cell in [&TIME_NOTIFY_AT, &SIZE_LOG_AT] {
-        *wall_anchor(cell).lock_unpoison() = Instant::now();
+    for cell in anchor_cells {
+        *cell.lock_unpoison() = Some(Instant::now());
     }
     clients().lock_unpoison().push(Arc::new(client));
     // Neither packet should originate from the fresh timing anchors.
@@ -2781,8 +2785,8 @@ fn wall_clock_boundaries_are_gated_on_elapsed_time_not_tick_count() {
     }
     // Rewinding an anchor past its period must make the next tick fire it,
     // which is what proves the mechanism is a wall clock and not a counter.
-    *wall_anchor(&TIME_NOTIFY_AT).lock_unpoison() =
-        Instant::now() - Duration::from_millis(TIME_NOTIFY_MS + 1);
+    *server_stores_root().time_notify_at.lock_unpoison() =
+        Some(Instant::now() - Duration::from_millis(TIME_NOTIFY_MS + 1));
     game_tick(|_, tick| tick());
     let mut fired = Vec::new();
     while let Some((packet, _)) =
@@ -2800,8 +2804,8 @@ fn wall_clock_boundaries_are_gated_on_elapsed_time_not_tick_count() {
     *actors().lock_unpoison() = old_actors;
     *forceloaded() = old_forced;
     set_test_region(old_hot, old_warm);
-    for (cell, anchor) in [&TIME_NOTIFY_AT, &SIZE_LOG_AT].iter().zip(old_anchors) {
-        *wall_anchor(cell).lock_unpoison() = anchor;
+    for (cell, anchor) in anchor_cells.iter().zip(old_anchors) {
+        *cell.lock_unpoison() = anchor;
     }
     assert!(
         seen.is_empty(),

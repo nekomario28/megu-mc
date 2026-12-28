@@ -709,8 +709,6 @@ struct ModWeaponSpec {
 /// Registered weapon rows, keyed by canonical item name (a `minecraft:` prefix is
 /// dropped, so the bare names `item_to_name` answers and a pack's namespaced spelling
 /// meet in one slot).
-static MOD_WEAPON_SPECS: OnceLock<Mutex<HashMap<Box<str>, ModWeaponSpec>>> = OnceLock::new();
-
 /// Interned weapon names, one per registered row.
 static MOD_WEAPON_NAMES: ExtensionNameCache = OnceLock::new();
 
@@ -718,7 +716,7 @@ static MOD_WEAPON_NAMES: ExtensionNameCache = OnceLock::new();
 static MOD_WEAPON_SPEC_GATE: ExtGate = ExtGate::new();
 
 fn mod_weapon_specs() -> &'static Mutex<HashMap<Box<str>, ModWeaponSpec>> {
-    MOD_WEAPON_SPECS.get_or_init(|| Mutex::new(HashMap::new()))
+    &server_stores_root().mod_weapon_specs
 }
 
 /// The registry key of an item name: `minecraft:` is dropped, every other namespace is
@@ -5771,8 +5769,8 @@ fn projectile_targets(players: &[Arc<Client>]) -> Vec<(DimId, i32, ProjectileBou
 struct ProjectileFlights(HashMap<i32, (FlightContacts, bool)>);
 
 impl ProjectileFlights {
-    fn begin(store: &OnceLock<Mutex<Self>>) -> std::sync::MutexGuard<'_, Self> {
-        let mut flights = store.get_or_init(Default::default).lock_unpoison();
+    fn begin(store: &Mutex<Self>) -> std::sync::MutexGuard<'_, Self> {
+        let mut flights = store.lock_unpoison();
         flights.0.retain(|_, (_, present)| std::mem::take(present));
         flights
     }
@@ -6236,8 +6234,7 @@ fn arrow_tick() {
     // end. No global store guard is held across worldgen probes, the client
     // registry, the mob store or the trident bookkeeping.
     let mut ar = arrows().lock_unpoison().clone();
-    static FLIGHTS: OnceLock<Mutex<ProjectileFlights>> = OnceLock::new();
-    let mut flights = ProjectileFlights::begin(&FLIGHTS);
+    let mut flights = ProjectileFlights::begin(&server_stores_root().flights_arrows);
     if ar.is_empty() {
         return;
     }
@@ -9458,14 +9455,11 @@ type FoodEffectRow = (u64, i32, i32, i32);
 /// The artifact's `minecraft:food` effects for one item id, converted once and kept: the
 /// artifact is immutable for the process, while the chance is rolled per eat.
 fn food_effects(item: i64) -> &'static [FoodEffectRow] {
-    static ROWS: OnceLock<Mutex<HashMap<i64, &'static [FoodEffectRow]>>> = OnceLock::new();
     /// Distinct item ids whose converted rows are kept. Every entry is a leaked
     /// `'static` slice, so the map holds the whole artifact's effect rows once
     /// and clearing at the ceiling only re-leaks a row the next eat asks for.
     const MAX_FOOD_EFFECT_ROWS: usize = 4096;
-    let mut rows = ROWS
-        .get_or_init(Default::default)
-        .lock_unpoison();
+    let mut rows = server_stores_root().food_effects_cache.lock_unpoison();
     if let Some(cached) = rows.get(&item) {
         return cached;
     }
@@ -10121,8 +10115,6 @@ struct DynamicAttributeRegistry {
     by_key: HashMap<Box<str>, usize>,
 }
 
-static DYNAMIC_ATTRIBUTES: OnceLock<Mutex<DynamicAttributeRegistry>> = OnceLock::new();
-
 /// Interned extension-attribute names, one per registered row.
 static DYNAMIC_ATTRIBUTE_NAMES: ExtensionNameCache = OnceLock::new();
 
@@ -10131,7 +10123,7 @@ static DYNAMIC_ATTRIBUTE_NAMES: ExtensionNameCache = OnceLock::new();
 static DYNAMIC_ATTRIBUTE_GATE: ExtGate = ExtGate::new();
 
 fn dynamic_attributes() -> &'static Mutex<DynamicAttributeRegistry> {
-    DYNAMIC_ATTRIBUTES.get_or_init(|| Mutex::new(DynamicAttributeRegistry::default()))
+    &server_stores_root().dynamic_attributes
 }
 
 /// Register an extension attribute and answer the id `attr_key_id`/`attr_key_name`

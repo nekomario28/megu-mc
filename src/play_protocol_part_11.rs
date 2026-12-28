@@ -1455,8 +1455,6 @@ const OVERWORLD_PORTAL_SEARCH_RADIUS: i32 = 128;
 
 /// Registered portal links: the table a mod or datapack extends at runtime. The vanilla
 /// rows live in [`default_portal_link`], so the registry holds only what data added.
-static PORTAL_LINKS: OnceLock<RwLock<Vec<PortalLinkRule>>> = OnceLock::new();
-
 /// Route a portal of `rule.from` to `rule.to`. Re-registering a `from` slot replaces its
 /// previous link, so a datapack rescan cannot leave two rules competing for one source.
 ///
@@ -1488,7 +1486,7 @@ pub(crate) fn register_portal_link(rule: PortalLinkRule) -> bool {
 /// The registered link table. It starts empty: the vanilla rows live in
 /// [`default_portal_link`], so a read only has to look at what data added.
 fn portal_links() -> &'static RwLock<Vec<PortalLinkRule>> {
-    PORTAL_LINKS.get_or_init(|| RwLock::new(Vec::new()))
+    &server_stores_root().portal_links
 }
 
 /// The link out of `from`: the registered one when a mod or datapack declared it, the

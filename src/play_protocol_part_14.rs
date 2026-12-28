@@ -93,11 +93,8 @@ fn encode_update_recipes_wire(
 /// `CONTENT_REVISION` — the file walk + JSON parse runs once per reload, not
 /// once per join.
 fn update_recipes_body() -> Vec<u8> {
-    static CACHE: OnceLock<Mutex<(u64, Vec<u8>)>> = OnceLock::new();
     let revision = CONTENT_REVISION.load(Ordering::Acquire);
-    let mut cache = CACHE
-        .get_or_init(|| Mutex::new((u64::MAX, Vec::new())))
-        .lock_unpoison();
+    let mut cache = server_stores_root().update_recipes_cache.lock_unpoison();
     if cache.0 != revision {
         cache.1 = encode_update_recipes_wire(&update_recipes_entries());
         cache.0 = revision;
@@ -273,11 +270,8 @@ fn placeable_recipe_from_json(json: &J) -> Option<PlaceableRecipe> {
 /// same cache edge `update_recipes_body` uses.
 fn placeable_recipe(id: &str) -> Option<PlaceableRecipe> {
     const MAX_PLACEABLE_RECIPES: usize = 16_384;
-    static CACHE: OnceLock<Mutex<(u64, HashMap<String, PlaceableRecipe>)>> = OnceLock::new();
     let revision = CONTENT_REVISION.load(Ordering::Acquire);
-    let mut cache = CACHE
-        .get_or_init(|| Mutex::new((u64::MAX, HashMap::new())))
-        .lock_unpoison();
+    let mut cache = server_stores_root().placeable_recipes_cache.lock_unpoison();
     if cache.0 != revision {
         let mut recipes = HashMap::new();
         for (path, body) in update_recipe_files() {

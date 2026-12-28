@@ -886,10 +886,8 @@ struct AnvilDragonFightExtras {
     is_respawning: bool,
     gateways: Option<Vec<i32>>,
 }
-static ANVIL_DRAGON_FIGHT_EXTRAS: OnceLock<Mutex<Option<AnvilDragonFightExtras>>> =
-    OnceLock::new();
 fn anvil_dragon_fight_extras() -> &'static Mutex<Option<AnvilDragonFightExtras>> {
-    ANVIL_DRAGON_FIGHT_EXTRAS.get_or_init(Mutex::default)
+    &server_stores_root().anvil_dragon_fight_extras
 }
 fn anvil_boss_bar_color_names() -> &'static [String] {
     static COLORS: OnceLock<Vec<String>> = OnceLock::new();
@@ -1167,9 +1165,8 @@ fn anvil_apply_level_parity(level: &AnvilLevelDat) {
         anvil_decode_custom_boss_events(data);
     }
 }
-static ANVIL_RAIDS_OWNED: OnceLock<Mutex<HashSet<DimId>>> = OnceLock::new();
 fn anvil_raids_owned() -> &'static Mutex<HashSet<DimId>> {
-    ANVIL_RAIDS_OWNED.get_or_init(Mutex::default)
+    &server_stores_root().anvil_raids_owned
 }
 type AnvilRaidExtras = std::collections::BTreeMap<
     DimId,
@@ -1178,9 +1175,8 @@ type AnvilRaidExtras = std::collections::BTreeMap<
         std::collections::BTreeMap<crate::nbt::NbtString, AnvilNbt>,
     ),
 >;
-static ANVIL_RAIDS_EXTRAS: OnceLock<Mutex<AnvilRaidExtras>> = OnceLock::new();
 fn anvil_raids_extras() -> &'static Mutex<AnvilRaidExtras> {
-    ANVIL_RAIDS_EXTRAS.get_or_init(Mutex::default)
+    &server_stores_root().anvil_raids_extras
 }
 fn anvil_raid_file_stem(dim: DimId) -> &'static str {
     if dim == DimId::End { "raids_end" } else { "raids" }

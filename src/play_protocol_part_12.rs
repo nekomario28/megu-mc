@@ -1273,9 +1273,8 @@ struct EnderEye {
     tz: f64,
     ttl: i32,
 }
-static EYES: OnceLock<Mutex<Vec<EnderEye>>> = OnceLock::new();
 fn eyes() -> &'static Mutex<Vec<EnderEye>> {
-    EYES.get_or_init(|| Mutex::new(Vec::new()))
+    &server_stores_root().eyes
 }
 
 /// Vanilla `EyeOfEnder` resolves its flight after ~80 game ticks.

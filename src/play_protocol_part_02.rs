@@ -443,12 +443,11 @@ impl PlayWireState {
 // Existing packet producers share TcpStream, including the cloned Play writer.
 // Store framing against each owned handle until its owner drops, before the OS
 // can reuse the handle. The registry lock is released before compression or I/O.
-static SOCKET_WIRE: OnceLock<std::sync::RwLock<HashMap<u64, Arc<Mutex<SocketWireState>>>>> = OnceLock::new();
 fn socket_wire() -> &'static std::sync::RwLock<HashMap<u64, Arc<Mutex<SocketWireState>>>> {
-    SOCKET_WIRE.get_or_init(std::sync::RwLock::default)
+    &server_stores_root().socket_wire
 }
 fn wire_state(key: u64) -> Option<Arc<Mutex<SocketWireState>>> {
-    SOCKET_WIRE.get()?.read_unpoison().get(&key).cloned()
+    socket_wire().read_unpoison().get(&key).cloned()
 }
 fn wire_state_or_insert(key: u64) -> Arc<Mutex<SocketWireState>> {
     let mut states = socket_wire().write_unpoison();
@@ -460,11 +459,7 @@ fn with_play_wire<T>(socket: &TcpStream, f: impl FnOnce(&mut PlayWireState) -> T
     state.play.as_mut().map(f)
 }
 fn unregister_socket_wire(key: u64) {
-    if let Some(states) = SOCKET_WIRE.get() {
-        states
-            .write_unpoison()
-            .remove(&key);
-    }
+    socket_wire().write_unpoison().remove(&key);
 }
 struct LoginCompression(u64);
 impl std::ops::Drop for LoginCompression {
@@ -1038,11 +1033,10 @@ impl std::ops::Drop for Client {
         unregister_socket_wire(socket_key(socket));
     }
 }
-static CLIENTS: OnceLock<Mutex<ClientStore>> = OnceLock::new();
 const PLAYER_ENTITY_TYPE: i64 = 128; // minecraft:player in 1.21.1
 static NEXT_EID: AtomicI32 = AtomicI32::new(1000);
 fn clients() -> &'static Mutex<ClientStore> {
-    CLIENTS.get_or_init(|| Mutex::new(ClientStore::default()))
+    &server_stores_root().clients
 }
 /// The entity ids whose login identity the server verified (online-mode session
 /// check or Velocity forwarding). Login stamps the mark; every disconnect path
@@ -1096,9 +1090,8 @@ const SKIN_TTL_MISS: Duration = Duration::from_secs(5 * 60);
 const SKIN_LOOKUPS_MAX: usize = 4;
 static SKIN_INFLIGHT: AtomicUsize = AtomicUsize::new(0);
 type SkinEntry = (Instant, Option<(String, String)>);
-static SKIN_CACHE: OnceLock<Mutex<HashMap<String, SkinEntry>>> = OnceLock::new();
 fn skin_cache() -> &'static Mutex<HashMap<String, SkinEntry>> {
-    SKIN_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    &server_stores_root().skin_cache
 }
 fn skin_entry_fresh(e: &SkinEntry, now: Instant) -> bool {
     let ttl = if e.1.is_some() {

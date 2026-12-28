@@ -1069,9 +1069,6 @@ const fn chain_fuse_left(jitter: u64) -> u64 {
 // they anchor on Instants: changing the simulation cadence must not shift them.
 const TIME_NOTIFY_MS: u64 = 1_000; // day/night display sync
 const SIZE_LOG_MS: u64 = 5_000; // container-count watch (diagnostic)
-static TIME_NOTIFY_AT: OnceLock<Mutex<Instant>> = OnceLock::new();
-static SIZE_LOG_AT: OnceLock<Mutex<Instant>> = OnceLock::new();
-static ANVIL_AUTOSAVE_AT: OnceLock<Mutex<Instant>> = OnceLock::new();
 /// The tick loop's pacing rule, extracted so it can be held to a contract.
 /// Returns the next deadline given the current one and the work that just ran.
 /// `overrun` re-anchors instead of catching up, so an overloaded server cannot
@@ -1083,14 +1080,12 @@ fn next_deadline(deadline: Instant, overrun: bool) -> Instant {
         deadline
     }
 }
-fn wall_anchor(cell: &'static OnceLock<Mutex<Instant>>) -> &'static Mutex<Instant> {
-    cell.get_or_init(|| Mutex::new(Instant::now()))
-}
 /// Run `body` at most once per `period` of wall-clock time. The anchor is the
 /// previous firing, so neither cadence nor tick position can shift the interval.
-fn every_ms(cell: &'static OnceLock<Mutex<Instant>>, period: u64, body: impl FnOnce()) {
+fn every_ms(cell: &'static Mutex<Option<Instant>>, period: u64, body: impl FnOnce()) {
     let fire = {
-        let mut last = wall_anchor(cell).lock_unpoison();
+        let mut slot = cell.lock_unpoison();
+        let last = slot.get_or_insert_with(Instant::now);
         if last.elapsed() >= Duration::from_millis(period) {
             *last = Instant::now();
             true
@@ -1150,9 +1145,8 @@ static THUNDERING: AtomicU64 = AtomicU64::new(0); // ticks of thunder (subset of
 /// the login path reads them — so the tick writes them after every transition
 /// and imports them back when an external writer (level.dat load, `skip_night`)
 /// changed them directly.
-static WEATHER: OnceLock<Mutex<megu_core::world_cycle::VanillaWeatherState>> = OnceLock::new();
 fn weather_state() -> &'static Mutex<megu_core::world_cycle::VanillaWeatherState> {
-    WEATHER.get_or_init(|| Mutex::new(megu_core::world_cycle::VanillaWeatherState::new()))
+    &server_stores_root().weather_state
 }
 /// The ramped `rainLevel`/`thunderLevel` as f32 bits, mirrored for the lock-free
 /// readers (`current_sky_darken`, the sun-burn gate) — vanilla does not persist
@@ -1713,7 +1707,7 @@ fn environment_time_tick() {
         __t = __prof.then(std::time::Instant::now);
     }
     tick_environment_daylight(t);
-    every_ms(&SIZE_LOG_AT, SIZE_LOG_MS, || {
+    every_ms(&server_stores_root().size_log_at, SIZE_LOG_MS, || {
         #[cfg(target_os = "linux")]
         let rss = std::fs::read_to_string("/proc/self/status")
             .unwrap_or_default()
@@ -1765,7 +1759,7 @@ fn tick_environment_daylight(t: u64) {
     } else {
         WORLD_TIME.load(Ordering::Relaxed) % 24000
     };
-    every_ms(&TIME_NOTIFY_AT, TIME_NOTIFY_MS, || {
+    every_ms(&server_stores_root().time_notify_at, TIME_NOTIFY_MS, || {
         broadcast(0, |_c| {
             let mut p = Vec::new();
             p.extend_from_slice(&t.to_be_bytes()); // world age (i64)
@@ -3177,8 +3171,7 @@ fn tick_environment_bobbers(region: &Region, env_clients: &[Arc<Client>]) {
     {
         // fishing bobbers: fly, land on water, bite after 3-7 s
         let mut fb = bobbers().lock_unpoison();
-        static FLIGHTS: OnceLock<Mutex<ProjectileFlights>> = OnceLock::new();
-        let mut flights = ProjectileFlights::begin(&FLIGHTS);
+        let mut flights = ProjectileFlights::begin(&server_stores_root().flights_bobbers);
         if fb.is_empty() {
             return;
         }
@@ -3320,8 +3313,7 @@ fn tick_environment_pearls(region: &Region, env_clients: &[Arc<Client>]) {
     {
         // thrown pearls: fly, on expiry teleport owner
         let mut pl = pearls().lock_unpoison();
-        static FLIGHTS: OnceLock<Mutex<ProjectileFlights>> = OnceLock::new();
-        let mut flights = ProjectileFlights::begin(&FLIGHTS);
+        let mut flights = ProjectileFlights::begin(&server_stores_root().flights_pearls);
         if pl.is_empty() {
             return;
         }
@@ -3458,8 +3450,7 @@ fn tick_environment_snowballs(region: &Region, env_clients: &[Arc<Client>]) {
     let mut pot_hits: Vec<(DimId, BlockPos)> = Vec::new();
     {
         let mut sl2 = snowballs();
-        static FLIGHTS: OnceLock<Mutex<ProjectileFlights>> = OnceLock::new();
-        let mut flights = ProjectileFlights::begin(&FLIGHTS);
+        let mut flights = ProjectileFlights::begin(&server_stores_root().flights_snowballs);
         if sl2.is_empty() {
             return;
         }
@@ -4890,9 +4881,8 @@ struct Actor {
     held: Mutex<Stack>,
     inv: Mutex<SlotMap>,
 }
-static ACTORS: OnceLock<Mutex<HashMap<String, Arc<Actor>>>> = OnceLock::new();
 fn actors() -> &'static Mutex<HashMap<String, Arc<Actor>>> {
-    ACTORS.get_or_init(|| Mutex::new(HashMap::new()))
+    &server_stores_root().actors
 }
 fn actor_tick() {
     let acts: Vec<Arc<Actor>> = actors()
@@ -11439,8 +11429,7 @@ fn commit_live_mob_dimension(
     // drives. The table is reachable from this pass and nowhere else, so one
     // guard spans the loop instead of one acquisition per mob.
     const MAX_MOB_TICKS_FROZEN: usize = 8192;
-    static MOB_TICKS_FROZEN: OnceLock<Mutex<EntityIntMap<u32>>> = OnceLock::new();
-    let mut mob_ticks_frozen = MOB_TICKS_FROZEN.get_or_init(Mutex::default).lock_unpoison();
+    let mut mob_ticks_frozen = server_stores_root().mob_ticks_frozen.lock_unpoison();
     for (mob_idx, m) in mobs_snap.iter().enumerate() {
         if dead_by_cramming[mob_idx] {
             continue;
@@ -14847,8 +14836,7 @@ impl MonsterLightRules {
 const MAX_MONSTER_LIGHT_RULE_CACHE: usize = 64;
 
 fn monster_light_rules(dim: DimId) -> Option<MonsterLightRules> {
-    static CACHE: OnceLock<Mutex<HashMap<u32, Option<MonsterLightRules>>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache = &server_stores_root().monster_light_rules;
     let cached = {
         let table = cache.lock_unpoison();
         table.get(&dim.raw()).copied()
@@ -16096,9 +16084,8 @@ impl Region {
         self.warm.contains(&(x.div_euclid(16), z.div_euclid(16)))
     }
 }
-static REGION: OnceLock<Mutex<Region>> = OnceLock::new();
 fn region() -> &'static Mutex<Region> {
-    REGION.get_or_init(|| Mutex::new(Region::default()))
+    &server_stores_root().region
 }
 /// Borrow the region for the duration of one loop. This is the shape a per-item
 /// membership test in a hot loop should use.
@@ -16379,10 +16366,9 @@ fn backoff() -> &'static LockedMap<DimBlockPos, (u64, u32)> {
     BACKOFF.get_or_init(|| Mutex::new(HashMap::new()))
 }
 static TICK_IDX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static BLOCK_TICKS: OnceLock<Mutex<scheduled_ticks::ScheduledTicks>> = OnceLock::new();
 static BLOCK_TICK_ORDER: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 fn block_ticks() -> &'static Mutex<scheduled_ticks::ScheduledTicks> {
-    BLOCK_TICKS.get_or_init(|| Mutex::new(scheduled_ticks::ScheduledTicks::new()))
+    &server_stores_root().block_ticks
 }
 
 const LEAF_NEIGHBORS: [(i32, i32, i32); 6] = [
@@ -17747,8 +17733,6 @@ fn requeue_hopper_dim(dim: DimId, pos: BlockPos) {
 /// existing definition of where the world is simulated, and forceload marks chunks
 /// explicitly. No third notion of "loaded" is introduced.
 fn ticked_chunks() -> Vec<(i32, i32)> {
-    type ChunkList = Vec<(i32, i32)>;
-    static CACHE: OnceLock<Mutex<(ChunkList, ChunkList, ChunkList)>> = OnceLock::new();
     let mut hot: Vec<(i32, i32)> = {
         let r = region_guard();
         r.hot.iter().copied().collect()
@@ -17759,8 +17743,7 @@ fn ticked_chunks() -> Vec<(i32, i32)> {
         .collect();
     hot.sort_unstable();
     forced.sort_unstable();
-    let cache = CACHE.get_or_init(|| Mutex::new((Vec::new(), Vec::new(), Vec::new())));
-    let mut cached = cache.lock_unpoison();
+    let mut cached = server_stores_root().ticked_chunks_cache.lock_unpoison();
     if cached.0 != hot || cached.1 != forced {
         let mut chunks = hot.clone();
         chunks.extend(forced.iter().copied());
@@ -19216,13 +19199,12 @@ type CellKey = (DimId, usize, i32, i32, i32, u32);
 /// (4096 cells); it sits beside the store it bounds.
 const PLUGIN_MAX_CELLS: usize = 4096;
 static PLUGIN_CELLS: Registry<DimChunkKey, Vec<PluginCell>> = OnceLock::new();
-static PLUGIN_BACKOFF: OnceLock<Mutex<HashMap<CellKey, (u64, u8)>>> = OnceLock::new();
 static PLUGINS: OnceLock<Mutex<Vec<Box<dyn Plugin>>>> = OnceLock::new();
 fn plugin_cells() -> &'static Mutex<HashMap<DimChunkKey, Vec<PluginCell>>> {
     PLUGIN_CELLS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 fn plugin_backoff() -> &'static Mutex<HashMap<CellKey, (u64, u8)>> {
-    PLUGIN_BACKOFF.get_or_init(|| Mutex::new(HashMap::new()))
+    &server_stores_root().plugin_backoff
 }
 fn plugins() -> &'static Mutex<Vec<Box<dyn Plugin>>> {
     PLUGINS.get_or_init(|| {
@@ -32261,13 +32243,12 @@ pub(crate) mod loopprof {
 // stage 0 means `LoadBudget::FULL`, which is byte-for-byte what the tick did
 // before this block existed.
 
-static LIVE_BALANCER: OnceLock<Mutex<AutoLoadBalancer>> = OnceLock::new();
 /// The stage other threads read without taking the balancer's lock. Written
 /// once per tick by `observe_live_tick`, read by every budget consumer.
 static LIVE_BUDGET_STAGE: AtomicU8 = AtomicU8::new(0);
 
 fn live_balancer() -> &'static Mutex<AutoLoadBalancer> {
-    LIVE_BALANCER.get_or_init(|| Mutex::new(AutoLoadBalancer::new()))
+    &server_stores_root().live_balancer
 }
 
 /// Feed the smoother one measured tick duration and publish the stage it
@@ -35058,7 +35039,7 @@ fn live_anvil_save_tick_if_enabled() {
     let Some(dir) = dir.as_deref() else {
         return;
     };
-    every_ms(&ANVIL_AUTOSAVE_AT, secs.saturating_mul(1000), || {
+    every_ms(&server_stores_root().anvil_autosave_at, secs.saturating_mul(1000), || {
         if let Err(error) = live_anvil_save_tick(dir) {
             eprintln!("[anvil] incremental autosave failed: {error}");
         }
@@ -35554,8 +35535,6 @@ fn megu_startup_banner() {
     print!("{MEGU_BANNER}");
 }
 
-static TUI_SAVED_STTY: OnceLock<Mutex<Option<String>>> = OnceLock::new();
-
 #[cfg(unix)]
 fn tui_enable_cbreak() {
     let saved = std::process::Command::new("stty")
@@ -35568,8 +35547,7 @@ fn tui_enable_cbreak() {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     if let Some(state_str) = saved {
-        let slot = TUI_SAVED_STTY.get_or_init(|| Mutex::new(None));
-        *slot.lock_unpoison() = Some(state_str);
+        *server_stores_root().tui_saved_stty.lock_unpoison() = Some(state_str);
         let _ = std::process::Command::new("stty")
             .args(["-icanon", "-echo", "-isig", "min", "1", "time", "0"])
             .stdin(std::process::Stdio::inherit())
@@ -35582,16 +35560,12 @@ fn tui_enable_cbreak() {}
 
 #[cfg(unix)]
 fn tui_restore_stty() {
-    if let Some(slot) = TUI_SAVED_STTY.get() {
-        let saved = slot
-            .lock_unpoison()
-            .take();
-        if let Some(state_str) = saved {
-            let _ = std::process::Command::new("stty")
-                .arg(state_str)
-                .stdin(std::process::Stdio::inherit())
-                .status();
-        }
+    let saved = server_stores_root().tui_saved_stty.lock_unpoison().take();
+    if let Some(state_str) = saved {
+        let _ = std::process::Command::new("stty")
+            .arg(state_str)
+            .stdin(std::process::Stdio::inherit())
+            .status();
     }
 }
 
@@ -36012,10 +35986,8 @@ fn place_spawn_bonus_chest(spawn: (f64, f64, f64)) -> bool {
 /// which is what makes a checkout with no `megu-modules.toml` — and a file that
 /// fails to parse — run the vanilla server: this table can only ever *enable* a
 /// module whose owning subsystem then acts on it.
-static ACTIVE_MODULES_CONFIG: OnceLock<RwLock<ModulesConfig>> = OnceLock::new();
-
 fn modules_config_cell() -> &'static RwLock<ModulesConfig> {
-    ACTIVE_MODULES_CONFIG.get_or_init(|| RwLock::new(ModulesConfig::default()))
+    &server_stores_root().modules_config_cell
 }
 
 /// Read `megu-modules.toml` from `dir`. A missing file is the default-OFF

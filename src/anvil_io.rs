@@ -715,12 +715,9 @@ fn anvil_playerdata_preserved(
 /// Unknown root-`Data` entries of the loaded `level.dat`. One world per process,
 /// so this is a single bounded slot rather than a keyed registry; the newest
 /// applied load wins, exactly as `anvil_chunk_preserved` does per chunk.
-static ANVIL_LEVEL_PRESERVED: OnceLock<
-    Mutex<std::collections::BTreeMap<crate::nbt::NbtString, AnvilNbt>>,
-> = OnceLock::new();
 fn anvil_level_preserved(
 ) -> &'static Mutex<std::collections::BTreeMap<crate::nbt::NbtString, AnvilNbt>> {
-    ANVIL_LEVEL_PRESERVED.get_or_init(|| Mutex::new(std::collections::BTreeMap::new()))
+    &server_stores_root().anvil_level_preserved
 }
 
 /// Capture the `level.dat` root entries this codec does not model, bounded by

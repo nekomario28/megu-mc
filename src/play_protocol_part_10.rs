@@ -137,10 +137,7 @@ fn chunk_send_pass_locked(
         let player_chunk = (spatial_chunk_coord(player.0), spatial_chunk_coord(player.1));
         // One snapshot read per batch — the interest sweep republishes it
         // every tick, and pairing must not re-lock per chunk.
-        let interest = INTEREST_SNAPSHOT
-            .get_or_init(|| Mutex::new(None))
-            .lock_unpoison()
-            .clone();
+        let interest = server_stores_root().interest_snapshot.lock_unpoison().clone();
         // Chunks delivered with settled light encode it, so their neighbours
         // already had the emitters recorded and the resend would repeat
         // identical bytes; `note_chunk_delivered` still collects dirty
@@ -262,8 +259,6 @@ fn chunk_light_settled(
 /// sent, which is earlier than the next interest sweep. Global, not
 /// thread-local: the tick thread publishes it and both the tick sender and
 /// connection-thread pumps read it.
-static INTEREST_SNAPSHOT: OnceLock<Mutex<Option<Arc<InterestSnapshot>>>> = OnceLock::new();
-
 struct InterestSnapshot {
     ents: Vec<TrackedSpawn>,
     index: InterestChunkIndex,

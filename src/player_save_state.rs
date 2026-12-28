@@ -13,9 +13,8 @@ static HARDCORE: AtomicBool = AtomicBool::new(false);
 /// `level.dat` `allowCommands`: whether the world was created with cheats on.
 static ALLOW_COMMANDS: AtomicBool = AtomicBool::new(true);
 
-static INV_STORE: OnceLock<Mutex<HashMap<String, SlotMap>>> = OnceLock::new();
 fn inv_store() -> &'static Mutex<HashMap<String, SlotMap>> {
-    INV_STORE.get_or_init(|| Mutex::new(HashMap::new()))
+    &server_stores_root().inv_store
 }
 
 // name -> (dim, x, y, z, yaw, pitch): vanilla respawns a player where they left

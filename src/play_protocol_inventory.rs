@@ -102,17 +102,13 @@ fn play_c2s_place_recipe(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacket
 /// tick, so a burst of ten drops is followed by roughly one per twenty ticks.
 /// Vanilla keeps the counter on the listener, so the map is keyed by entity id and the
 /// decay clock is the monotonic server tick index, never wall time.
-static CREATIVE_DROP_STATE: std::sync::OnceLock<Mutex<HashMap<i32, (i32, u64)>>> =
-    std::sync::OnceLock::new();
 const CREATIVE_DROP_PLAYERS: usize = 256;
 /// A stored budget cannot outlive its decay: the largest charge is below 256
 /// ticks, so an entry unseen for longer is already back at zero credit used.
 const CREATIVE_DROP_IDLE_TICKS: u64 = 256;
 fn creative_drop_throttle_allows(eid: i32) -> bool {
     let now = TICK_IDX.load(Ordering::Relaxed);
-    let mut states = CREATIVE_DROP_STATE
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock_unpoison();
+    let mut states = server_stores_root().creative_drop_state.lock_unpoison();
     if states.len() > CREATIVE_DROP_PLAYERS {
         states.retain(|_, (_, last)| now.saturating_sub(*last) <= CREATIVE_DROP_IDLE_TICKS);
     }

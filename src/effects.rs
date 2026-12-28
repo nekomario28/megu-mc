@@ -264,7 +264,17 @@ struct DynamicEffectRegistry {
     by_key: HashMap<Box<str>, usize>,
 }
 
-static DYNAMIC_EFFECTS: OnceLock<Mutex<DynamicEffectRegistry>> = OnceLock::new();
+#[derive(Default)]
+struct EffectsStoresRoot {
+    dynamic_effects: Mutex<DynamicEffectRegistry>,
+    runtime_states: Mutex<HashMap<i32, EffectTickState>>,
+    absorption_levels: Mutex<HashMap<i32, i32>>,
+    adv_effect_edges: Mutex<HashMap<i32, AdvEffectEdge>>,
+}
+fn effects_stores() -> &'static EffectsStoresRoot {
+    static ROOT: OnceLock<EffectsStoresRoot> = OnceLock::new();
+    ROOT.get_or_init(EffectsStoresRoot::default)
+}
 
 /// Interned extension-effect names, one per registered row.
 static DYNAMIC_EFFECT_NAMES: ExtensionNameCache = OnceLock::new();
@@ -274,7 +284,7 @@ static DYNAMIC_EFFECT_NAMES: ExtensionNameCache = OnceLock::new();
 static DYNAMIC_EFFECT_GATE: ExtGate = ExtGate::new();
 
 fn dynamic_effects() -> &'static Mutex<DynamicEffectRegistry> {
-    DYNAMIC_EFFECTS.get_or_init(|| Mutex::new(DynamicEffectRegistry::default()))
+    &effects_stores().dynamic_effects
 }
 
 /// Register an extension status effect and answer its registry id (`>= 40`), or the id the
@@ -923,8 +933,7 @@ struct EffectTickState {
 }
 
 fn effect_runtime_states() -> &'static Mutex<HashMap<i32, EffectTickState>> {
-    static STATES: OnceLock<Mutex<HashMap<i32, EffectTickState>>> = OnceLock::new();
-    STATES.get_or_init(Mutex::default)
+    &effects_stores().runtime_states
 }
 
 /// The `Entity` shared-flags byte (metadata index 0): invisibility `0x20` and
@@ -1162,8 +1171,7 @@ const MAX_ABSORPTION_LEVELS: usize = 4096;
 /// its own, so the last amplifier seen is what turns "the set carries Absorption
 /// II" into "Absorption II just started".
 fn absorption_levels() -> &'static Mutex<HashMap<i32, i32>> {
-    static LEVELS: OnceLock<Mutex<HashMap<i32, i32>>> = OnceLock::new();
-    LEVELS.get_or_init(Mutex::default)
+    &effects_stores().absorption_levels
 }
 
 /// Record `level` as the Absorption amplifier `c` now carries and answer the
@@ -1287,8 +1295,7 @@ struct AdvEffectEdge {
 }
 
 fn adv_effect_edges() -> &'static Mutex<HashMap<i32, AdvEffectEdge>> {
-    static EDGES: OnceLock<Mutex<HashMap<i32, AdvEffectEdge>>> = OnceLock::new();
-    EDGES.get_or_init(|| Mutex::new(HashMap::new()))
+    &effects_stores().adv_effect_edges
 }
 
 /// `minecraft:levitation` registry id, resolved once from the loaded effect
