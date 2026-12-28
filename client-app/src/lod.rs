@@ -111,10 +111,7 @@ pub enum LodError {
     TrailingBytes,
 }
 
-const LOD_V1_MAGIC: &[u8; 4] = b"LOD1";
-const LOD_V1_VERSION: u8 = 1;
-const LOD_V1_HEADER: usize = 16;
-const LOD_V1_CELL_BYTES: usize = 11;
+use megu_proto::lod_v1::{LOD_V1_CELL_BYTES, LOD_V1_HEADER, LOD_V1_MAGIC, LOD_V1_VERSION};
 const LOD_RICH_CELL_BYTES: usize = 33;
 
 /// Cached neighbor border surface height strips for O(1) cross-chunk LOD

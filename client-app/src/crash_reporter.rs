@@ -520,77 +520,17 @@ fn encode_payload(
     }
 }
 
-// --- Minimal JSON parser (receipt decoding) -------------------------------
-
-// `Arr` exists so the parser accepts full JSON even though receipt
-// decoding only reads object members, strings, bools, and numbers.
-#[derive(Debug)]
-enum Json {
-    Null,
-    Bool(bool),
-    Num(f64),
-    Str(String),
-    Arr,
-    Obj(Vec<(String, Json)>),
-}
-
-impl Json {
-    fn get(&self, key: &str) -> Option<&Json> {
-        match self {
-            Json::Obj(fields) => fields.iter().find(|(k, _)| k == key).map(|(_, v)| v),
-            _ => None,
-        }
-    }
-    fn as_str(&self) -> Option<&str> {
-        match self {
-            Json::Str(s) => Some(s),
-            _ => None,
-        }
-    }
-    fn as_bool(&self) -> Option<bool> {
-        match self {
-            Json::Bool(b) => Some(*b),
-            _ => None,
-        }
-    }
-    fn as_f64(&self) -> Option<f64> {
-        match self {
-            Json::Num(n) => Some(*n),
-            _ => None,
-        }
-    }
-}
+// --- Receipt JSON decoding (via canonical `megu_core::json`) --------------
 
 const JSON_MAX_DEPTH: usize = 64;
 
-fn decode_report_json(text: &str) -> Result<Json, String> {
-    // The canonical reader enforces `depth >= max_depth`; the historical
-    // bound here rejected only `depth > JSON_MAX_DEPTH`, so allow one more
-    // level to keep identical acceptance.
+fn decode_report_json(text: &str) -> Result<megu_core::json::JsonValue, String> {
     let limits = megu_core::json::JsonLimits {
         max_depth: JSON_MAX_DEPTH + 1,
         max_nodes: usize::MAX,
         max_bytes: usize::MAX,
     };
-    megu_core::json::parse_json_with_limits(text, limits, false)
-        .map(json_from_core)
-        .map_err(|e| e.to_string())
-}
-
-fn json_from_core(value: megu_core::json::JsonValue) -> Json {
-    match value {
-        megu_core::json::JsonValue::Null => Json::Null,
-        megu_core::json::JsonValue::Bool(b) => Json::Bool(b),
-        megu_core::json::JsonValue::Number(n) => Json::Num(n),
-        megu_core::json::JsonValue::String(s) => Json::Str(s),
-        megu_core::json::JsonValue::Array(_) => Json::Arr,
-        megu_core::json::JsonValue::Object(entries) => Json::Obj(
-            entries
-                .into_iter()
-                .map(|(key, value)| (key, json_from_core(value)))
-                .collect(),
-        ),
-    }
+    megu_core::json::parse_json_with_limits(text, limits, false).map_err(|e| e.to_string())
 }
 
 /// Successful acknowledgement returned by `POST /api/report`.
@@ -612,16 +552,17 @@ pub struct ReportReceipt {
 /// Parse the JSON ack returned by `report.js` (`{"ok":true,...}`). An
 /// `{"ok":false,"error":"..."}` body surfaces the server-provided reason.
 pub fn parse_report_receipt(body: &str) -> Result<ReportReceipt, String> {
+    use megu_core::json::JsonValue;
     let value = decode_report_json(body)?;
-    if !matches!(value, Json::Obj(_)) {
+    if !matches!(value, JsonValue::Object(_)) {
         return Err("receipt is not a JSON object".to_string());
     }
-    match value.get("ok").and_then(Json::as_bool) {
+    match value.get("ok").and_then(JsonValue::as_bool) {
         Some(true) => {}
         Some(false) => {
             let reason = value
                 .get("error")
-                .and_then(Json::as_str)
+                .and_then(JsonValue::as_str)
                 .unwrap_or("relay rejected the report");
             return Err(reason.to_string());
         }
@@ -630,27 +571,27 @@ pub fn parse_report_receipt(body: &str) -> Result<ReportReceipt, String> {
     let deduped = value
         .get("deduped")
         .or_else(|| value.get("duplicate"))
-        .and_then(Json::as_bool)
+        .and_then(JsonValue::as_bool)
         .unwrap_or(false);
     let total_reports = value
         .get("total_reports")
-        .and_then(Json::as_f64)
+        .and_then(JsonValue::as_f64)
         .filter(|n| *n >= 0.0)
         .map(|n| n as u64);
     Ok(ReportReceipt {
         issue_url: value
             .get("issue_url")
-            .and_then(Json::as_str)
+            .and_then(JsonValue::as_str)
             .map(str::to_string),
         receipt_id: value
             .get("receipt_id")
-            .and_then(Json::as_str)
+            .and_then(JsonValue::as_str)
             .map(str::to_string),
         deduped,
         total_reports,
         fingerprint: value
             .get("fingerprint")
-            .and_then(Json::as_str)
+            .and_then(JsonValue::as_str)
             .map(str::to_string),
     })
 }

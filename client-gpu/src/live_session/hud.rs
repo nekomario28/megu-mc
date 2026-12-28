@@ -772,7 +772,7 @@ impl LiveSession {
     }
 
     pub(in crate::live_session) fn held_map_id(&self) -> Option<i32> {
-        const COMP_MAP_ID: i32 = 26;
+        const COMP_MAP_ID: i32 = megu_proto::component_ids::MAP_ID as i32;
         [36 + self.hud.selected_slot.min(8) as i32, 45]
             .into_iter()
             .filter_map(|slot| self.player_inventory.get(&slot))

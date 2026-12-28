@@ -8,23 +8,12 @@
 // `lod_v1` packet. The `LOD1` frame layout is byte-for-byte the codec in
 // `client-app/src/lod.rs` (`encode_lod_v1` / `decode_lod_v1`).
 
-/// The plugin channel a LOD client registers to opt in.
-pub(crate) const LOD_V1_CHANNEL: &str = "megu:lod_v1";
-
-/// `LOD1` frame constants shared with `client-app/src/lod.rs`.
-const LOD_V1_MAGIC: &[u8; 4] = b"LOD1";
-const LOD_V1_VERSION: u8 = 1;
-const LOD_V1_HEADER: usize = 16;
-const LOD_V1_CELL_BYTES: usize = 11;
-
-/// `REQ1` request frame: magic, resolution, `cx`/`cz` i32 little-endian.
-const LOD_V1_REQ_MAGIC: &[u8; 4] = b"REQ1";
-const LOD_V1_REQ_BYTES: usize = 13;
-
-/// The two supported resolutions, matching `LOD_COARSE`/`LOD_FINE` in
-/// `client-port/src/lod.rs`: one cell per 4x4 block footprint, or per column.
-const LOD_RES_COARSE: u8 = 4;
-const LOD_RES_FINE: u8 = 16;
+/// Shared `megu:lod_v1` wire constants from `megu_proto::lod_v1`.
+pub(crate) use megu_proto::lod_v1::LOD_V1_CHANNEL;
+use megu_proto::lod_v1::{
+    LOD_RES_COARSE, LOD_RES_FINE, LOD_V1_CELL_BYTES, LOD_V1_HEADER, LOD_V1_MAGIC,
+    LOD_V1_REQ_BYTES, LOD_V1_REQ_MAGIC, LOD_V1_VERSION,
+};
 
 /// Channel-name and payload caps on the C2S `0x12` body, the same bounds the
 /// mod-runtime path applies (`S4_MAX_CHANNEL`/`S4_MAX_PAYLOAD`), mirrored here

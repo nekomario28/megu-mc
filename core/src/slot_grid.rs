@@ -443,8 +443,20 @@ impl<V> Index<&i16> for SlotGrid<V> {
 
     #[inline]
     fn index(&self, slot: &i16) -> &Self::Output {
-        self.get(slot)
-            .unwrap_or_else(|| panic!("no slot {slot} in SlotGrid"))
+        if let Some(bit) = Self::inline_bit(*slot) {
+            let idx = if (self.mask & bit) != 0 {
+                Self::inline_rank(self.mask, bit)
+            } else {
+                self.inline.len()
+            };
+            &self.inline[idx].1
+        } else {
+            let idx = match self.overflow.binary_search_by_key(slot, |(k, _)| *k) {
+                Ok(i) => i,
+                Err(_) => self.overflow.len(),
+            };
+            &self.overflow[idx].1
+        }
     }
 }
 

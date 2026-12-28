@@ -775,54 +775,36 @@ pub fn decode_animation_trigger(data: &[u8]) -> Result<AnimationTrigger, Animati
     Ok(trigger)
 }
 
-// This deliberately small JSON decoder accepts JSON syntax only. Bedrock
-// Molang expressions, string-valued vector entries and animation controllers
-// must be evaluated by a separate, explicitly bounded interpreter.
-#[derive(Debug)]
-enum JsonValue {
-    Null,
-    Bool(bool),
-    Number(f64),
-    String(String),
-    Array(Vec<JsonValue>),
-    Object(Vec<(String, JsonValue)>),
+use megu_core::json::JsonValue;
+
+trait AnimJsonExt {
+    fn field(&self, name: &str) -> Option<&JsonValue>;
+    fn object(&self) -> Result<&[(String, JsonValue)], AnimationError>;
+    fn array(&self) -> Result<&[JsonValue], AnimationError>;
+    fn string(&self) -> Result<&str, AnimationError>;
+    fn float(&self) -> Result<f32, AnimationError>;
 }
 
-impl JsonValue {
-    fn field(&self, name: &str) -> Option<&Self> {
-        match self {
-            Self::Object(fields) => fields
-                .iter()
-                .find(|(key, _)| key == name)
-                .map(|(_, value)| value),
-            _ => None,
-        }
+impl AnimJsonExt for JsonValue {
+    fn field(&self, name: &str) -> Option<&JsonValue> {
+        self.get(name)
     }
 
-    fn object(&self) -> Result<&[(String, Self)], AnimationError> {
-        match self {
-            Self::Object(fields) => Ok(fields),
-            _ => Err(AnimationError::InvalidJson),
-        }
+    fn object(&self) -> Result<&[(String, JsonValue)], AnimationError> {
+        self.as_object().ok_or(AnimationError::InvalidJson)
     }
 
-    fn array(&self) -> Result<&[Self], AnimationError> {
-        match self {
-            Self::Array(items) => Ok(items),
-            _ => Err(AnimationError::InvalidJson),
-        }
+    fn array(&self) -> Result<&[JsonValue], AnimationError> {
+        self.as_array().ok_or(AnimationError::InvalidJson)
     }
 
     fn string(&self) -> Result<&str, AnimationError> {
-        match self {
-            Self::String(value) => Ok(value),
-            _ => Err(AnimationError::InvalidJson),
-        }
+        self.as_str().ok_or(AnimationError::InvalidJson)
     }
 
     fn float(&self) -> Result<f32, AnimationError> {
         match self {
-            Self::Number(value) if value.is_finite() && value.abs() <= f32::MAX as f64 => {
+            JsonValue::Number(value) if value.is_finite() && value.abs() <= f32::MAX as f64 => {
                 Ok(*value as f32)
             }
             _ => Err(AnimationError::InvalidJson),
@@ -830,74 +812,57 @@ impl JsonValue {
     }
 }
 
-/// Bounds for [`decode_animation_json`]. The canonical reader counts the root value at
-/// depth 0 and rejects a value *at* `max_depth`; `MAX_JSON_DEPTH + 1`
-/// reproduces the retired parser's `depth > MAX_JSON_DEPTH` boundary
-/// exactly. Node and byte ceilings match the historical 100 000 nodes and
-/// [`MAX_JSON_BYTES`]; duplicate keys stay rejected.
 const JSON_LIMITS: megu_core::json::JsonLimits = megu_core::json::JsonLimits {
     max_depth: MAX_JSON_DEPTH + 1,
     max_nodes: 100_000,
     max_bytes: MAX_JSON_BYTES,
 };
 
-/// The retired parser's per-string ceiling, enforced on the decoded value
-/// because [`JsonLimits`] has no string-length axis.
 const MAX_JSON_STRING_BYTES: usize = 65_536;
+
+fn validate_animation_json(value: &JsonValue) -> Result<(), AnimationError> {
+    match value {
+        JsonValue::Null | JsonValue::Bool(_) => Ok(()),
+        JsonValue::Number(n) if n.is_finite() => Ok(()),
+        JsonValue::Number(_) => Err(AnimationError::InvalidJson),
+        JsonValue::String(s) => {
+            if s.len() > MAX_JSON_STRING_BYTES {
+                Err(AnimationError::LimitExceeded)
+            } else {
+                Ok(())
+            }
+        }
+        JsonValue::Array(items) => {
+            for item in items {
+                validate_animation_json(item)?;
+            }
+            Ok(())
+        }
+        JsonValue::Object(fields) => {
+            for (key, member) in fields {
+                if key.len() > MAX_JSON_STRING_BYTES {
+                    return Err(AnimationError::LimitExceeded);
+                }
+                validate_animation_json(member)?;
+            }
+            Ok(())
+        }
+    }
+}
 
 fn decode_animation_json(input: &str) -> Result<JsonValue, AnimationError> {
     if input.len() > MAX_JSON_BYTES {
         return Err(AnimationError::LimitExceeded);
     }
     let value = megu_core::json::parse_json_with_limits(input, JSON_LIMITS, true).map_err(|e| {
-        // `JsonLimits` trips surface as the same LimitExceeded the retired
-        // parser raised; every other rejection is InvalidJson.
         if e.message.contains("nesting too deep") || e.message.contains("too many nodes") {
             AnimationError::LimitExceeded
         } else {
             AnimationError::InvalidJson
         }
     })?;
-    json_value_from_core(value)
-}
-
-/// Consume the canonical [`megu_core::json::JsonValue`] tree into this
-/// module's [`JsonValue`], re-imposing the retired caps the canonical
-/// reader does not model: non-finite numbers and strings (keys included)
-/// past [`MAX_JSON_STRING_BYTES`] fail closed.
-fn json_value_from_core(value: megu_core::json::JsonValue) -> Result<JsonValue, AnimationError> {
-    Ok(match value {
-        megu_core::json::JsonValue::Null => JsonValue::Null,
-        megu_core::json::JsonValue::Bool(b) => JsonValue::Bool(b),
-        megu_core::json::JsonValue::Number(n) => {
-            if !n.is_finite() {
-                return Err(AnimationError::InvalidJson);
-            }
-            JsonValue::Number(n)
-        }
-        megu_core::json::JsonValue::String(s) => {
-            if s.len() > MAX_JSON_STRING_BYTES {
-                return Err(AnimationError::LimitExceeded);
-            }
-            JsonValue::String(s)
-        }
-        megu_core::json::JsonValue::Array(items) => JsonValue::Array(
-            items
-                .into_iter()
-                .map(json_value_from_core)
-                .collect::<Result<_, AnimationError>>()?,
-        ),
-        megu_core::json::JsonValue::Object(fields) => {
-            let mut out = Vec::with_capacity(fields.len());
-            for (key, member) in fields {
-                if key.len() > MAX_JSON_STRING_BYTES {
-                    return Err(AnimationError::LimitExceeded);
-                }
-                out.push((key, json_value_from_core(member)?));
-            }
-            JsonValue::Object(out)
-        }
-    })
+    validate_animation_json(&value)?;
+    Ok(value)
 }
 
 fn vector3(value: &JsonValue, uniform_scalar: bool) -> Result<[f32; 3], AnimationError> {

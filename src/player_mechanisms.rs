@@ -1101,7 +1101,7 @@ fn roll_table_enchantments(
     selected
 }
 
-const COMP_PRIOR_WORK: i64 = 16;
+const COMP_PRIOR_WORK: i64 = megu_proto::component_ids::REPAIR_COST as i64;
 
 fn prior_work_cost(repair_cost_nbt: i32) -> i32 {
     repair_cost_nbt
@@ -3182,7 +3182,7 @@ impl BrewingMenu {
     }
 }
 
-const COMP_ARMOR_TRIM: i64 = 35;
+const COMP_ARMOR_TRIM: i64 = megu_proto::component_ids::TRIM as i64;
 
 // Registry order in the 1.21.1 Configuration packet capture.
 const TRIM_PATTERNS: &[&str] = &[

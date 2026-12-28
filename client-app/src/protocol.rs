@@ -10307,21 +10307,21 @@ fn parse_status_response(text: &str) -> Result<ServerStatusPing, String> {
     let protocol = root
         .get("version")
         .and_then(|v| v.get("protocol"))
-        .and_then(JsonValue::as_i64)
+        .and_then(json_exact_i64)
         .ok_or_else(|| "status response missing numeric version.protocol".to_string())?;
     let players = root.get("players");
     let players_online = players
         .and_then(|p| p.get("online"))
-        .and_then(JsonValue::as_i64)
+        .and_then(json_exact_i64)
         .unwrap_or(0);
     let players_max = players
         .and_then(|p| p.get("max"))
-        .and_then(JsonValue::as_i64)
+        .and_then(json_exact_i64)
         .unwrap_or(0);
     let player_sample = players
         .and_then(|p| p.get("sample"))
         .map(|s| match s {
-            JsonValue::Arr(items) => items
+            JsonValue::Array(items) => items
                 .iter()
                 .filter_map(|e| {
                     e.get("name")
@@ -10334,9 +10334,9 @@ fn parse_status_response(text: &str) -> Result<ServerStatusPing, String> {
         .unwrap_or_default();
     let motd = root
         .get("description")
-        .map(JsonValue::plain_text)
+        .map(json_plain_text)
         .unwrap_or_default();
-    let has_favicon = matches!(root.get("favicon"), Some(JsonValue::Str(s)) if !s.is_empty());
+    let has_favicon = matches!(root.get("favicon"), Some(JsonValue::String(s)) if !s.is_empty());
     Ok(ServerStatusPing {
         host: String::new(),
         port: 0,
@@ -10355,69 +10355,39 @@ fn parse_status_response(text: &str) -> Result<ServerStatusPing, String> {
 }
 
 // ---------------------------------------------------------------------------
-// Minimal bounded JSON parser for the status response (pure std)
+// Bounded JSON decoding (delegates directly to canonical `megu_core::json`)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum JsonValue {
-    Null,
-    Bool(bool),
-    Num(f64),
-    Str(String),
-    Arr(Vec<JsonValue>),
-    Obj(Vec<(String, JsonValue)>),
+pub(crate) use megu_core::json::JsonValue;
+
+pub(crate) fn json_exact_i64(value: &JsonValue) -> Option<i64> {
+    match value {
+        JsonValue::Number(n) if n.is_finite() && n.fract() == 0.0 && n.abs() <= i64::MAX as f64 => {
+            Some(*n as i64)
+        }
+        _ => None,
+    }
 }
 
-impl JsonValue {
-    pub(crate) fn get(&self, key: &str) -> Option<&JsonValue> {
-        match self {
-            Self::Obj(entries) => entries.iter().find(|(k, _)| k == key).map(|(_, v)| v),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn as_str(&self) -> Option<&str> {
-        match self {
-            Self::Str(s) => Some(s),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn as_i64(&self) -> Option<i64> {
-        match self {
-            Self::Num(n) if n.fract() == 0.0 && n.abs() <= i64::MAX as f64 => Some(*n as i64),
-            _ => None,
-        }
-    }
-
-    /// Numeric value as `f64` (fractional values included).
-    pub(crate) fn as_f64(&self) -> Option<f64> {
-        match self {
-            Self::Num(n) => Some(*n),
-            _ => None,
-        }
-    }
-
-    /// Flatten a chat-component-shaped value into plain text: a bare string,
-    /// an array of components, or `{text|translate, extra: [...]}`.
-    fn plain_text(&self) -> String {
-        match self {
-            Self::Str(s) => s.clone(),
-            Self::Arr(items) => items.iter().map(Self::plain_text).collect(),
-            Self::Obj(_) => {
-                let mut out = String::new();
-                if let Some(t) = self.get("text").and_then(JsonValue::as_str) {
-                    out.push_str(t);
-                } else if let Some(t) = self.get("translate").and_then(JsonValue::as_str) {
-                    out.push_str(t);
-                }
-                if let Some(extra) = self.get("extra") {
-                    out.push_str(&extra.plain_text());
-                }
-                out
+/// Flatten a chat-component-shaped value into plain text: a bare string,
+/// an array of components, or `{text|translate, extra: [...]}`.
+fn json_plain_text(value: &JsonValue) -> String {
+    match value {
+        JsonValue::String(s) => s.clone(),
+        JsonValue::Array(items) => items.iter().map(json_plain_text).collect(),
+        JsonValue::Object(_) => {
+            let mut out = String::new();
+            if let Some(t) = value.get("text").and_then(JsonValue::as_str) {
+                out.push_str(t);
+            } else if let Some(t) = value.get("translate").and_then(JsonValue::as_str) {
+                out.push_str(t);
             }
-            _ => String::new(),
+            if let Some(extra) = value.get("extra") {
+                out.push_str(&json_plain_text(extra));
+            }
+            out
         }
+        _ => String::new(),
     }
 }
 
@@ -10425,41 +10395,18 @@ fn parse_status_json(text: &str) -> Result<JsonValue, String> {
     decode_json_document(text, MAX_STATUS_JSON_NODES)
 }
 
-/// Crate-shared minimal JSON parser (status ping, asset indexes,
-/// `sounds.json`). `max_nodes` bounds parser work on hostile input; parsing
-/// itself is delegated to the canonical `megu_core::json` reader and lowered
-/// into this module's [`JsonValue`] so callers keep their shape.
+/// Crate-shared bounded JSON parser (status ping, asset indexes, `sounds.json`).
 pub(crate) fn decode_json_document(text: &str, max_nodes: usize) -> Result<JsonValue, String> {
     let limits = megu_core::json::JsonLimits {
         max_depth: MAX_STATUS_JSON_DEPTH,
         max_nodes,
         max_bytes: usize::MAX,
     };
-    megu_core::json::parse_json_with_limits(text, limits, false)
-        .map(json_value_from_core)
-        .map_err(|e| e.to_string())
+    megu_core::json::parse_json_with_limits(text, limits, false).map_err(|e| e.to_string())
 }
 
 // Keep the crate-shared parser API used by sound asset loading.
 pub(crate) use decode_json_document as parse_json;
-
-fn json_value_from_core(value: megu_core::json::JsonValue) -> JsonValue {
-    match value {
-        megu_core::json::JsonValue::Null => JsonValue::Null,
-        megu_core::json::JsonValue::Bool(b) => JsonValue::Bool(b),
-        megu_core::json::JsonValue::Number(n) => JsonValue::Num(n),
-        megu_core::json::JsonValue::String(s) => JsonValue::Str(s),
-        megu_core::json::JsonValue::Array(items) => {
-            JsonValue::Arr(items.into_iter().map(json_value_from_core).collect())
-        }
-        megu_core::json::JsonValue::Object(entries) => JsonValue::Obj(
-            entries
-                .into_iter()
-                .map(|(key, value)| (key, json_value_from_core(value)))
-                .collect(),
-        ),
-    }
-}
 
 #[cfg(test)]
 mod tests {

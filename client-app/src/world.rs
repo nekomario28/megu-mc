@@ -2890,10 +2890,10 @@ const TNT_FUSE_INDEX: u8 = 8;
 /// `VecDeltaCodec` scale: positions quantize to 1/4096 block on the wire.
 const POS_Q_PER_BLOCK: f64 = 4096.0;
 /// `game_event` ids for the weather family (vanilla `GameEvent` ordinals).
-const GAME_EVENT_START_RAINING: u8 = 1;
-const GAME_EVENT_STOP_RAINING: u8 = 2;
-const GAME_EVENT_RAIN_LEVEL_CHANGE: u8 = 7;
-const GAME_EVENT_THUNDER_LEVEL_CHANGE: u8 = 8;
+use megu_core::world_cycle::{
+    GAME_EVENT_RAIN_LEVEL_CHANGE, GAME_EVENT_START_RAINING, GAME_EVENT_STOP_RAINING,
+    GAME_EVENT_THUNDER_LEVEL_CHANGE,
+};
 /// `respawn` `data_kept` bits (`ClientboundRespawnPacket`): keep attribute
 /// modifiers, keep tracked entity data, or both.
 pub const RESPAWN_KEEP_ATTRIBUTES: u8 = 0x01;

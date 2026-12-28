@@ -255,20 +255,16 @@ fn player_touch_aabb(x: f64, y: f64, z: f64, sneaking: bool, fall_fly: bool) -> 
 type TestChunkRegion = (HashSet<(i32, i32)>, HashSet<(i32, i32)>);
 type Comps = Vec<(i64, Vec<u8>)>;
 type Stack = (i64, u8, Comps);
-// component type ids (SlotComponentType mapper)
-const COMP_CUSTOM_DATA: i64 = 0;
-const COMP_MAX_DAMAGE: i64 = 2;
-const COMP_DAMAGE: i64 = 3;
-const COMP_UNBREAKABLE: i64 = 4;
-const COMP_CUSTOM_NAME: i64 = 5;
-const COMP_LORE: i64 = 7;
-const COMP_ENCHANTMENTS: i64 = 9;
-// `minecraft:attribute_modifiers` is data_component_type id 12 in 1.21.1,
-// verified against proto/src/data_v767.rs `V767_COMPONENTS` (index = protocol
-// id) — the same table the COMP_REPAIR_COST=16 / COMP_MAP_ID=26 /
-// COMP_TRIM=35 / COMP_BANNER_PATTERNS=49 anchors come from.
-const COMP_ATTRIBUTE_MODIFIERS: i64 = 12;
-const COMP_STORED_ENCHANTMENTS: i64 = 23;
+// component type ids (SlotComponentType mapper — canonical source: `megu_proto::component_ids`)
+const COMP_CUSTOM_DATA: i64 = megu_proto::component_ids::CUSTOM_DATA as i64;
+const COMP_MAX_DAMAGE: i64 = megu_proto::component_ids::MAX_DAMAGE as i64;
+const COMP_DAMAGE: i64 = megu_proto::component_ids::DAMAGE as i64;
+const COMP_UNBREAKABLE: i64 = megu_proto::component_ids::UNBREAKABLE as i64;
+const COMP_CUSTOM_NAME: i64 = megu_proto::component_ids::CUSTOM_NAME as i64;
+const COMP_LORE: i64 = megu_proto::component_ids::LORE as i64;
+const COMP_ENCHANTMENTS: i64 = megu_proto::component_ids::ENCHANTMENTS as i64;
+const COMP_ATTRIBUTE_MODIFIERS: i64 = megu_proto::component_ids::ATTRIBUTE_MODIFIERS as i64;
+const COMP_STORED_ENCHANTMENTS: i64 = megu_proto::component_ids::STORED_ENCHANTMENTS as i64;
 
 /// `AttributeModifier.Operation` varint enum (Protocol 767).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21020,7 +21016,7 @@ fn anvil_hover_name(stack: &Stack) -> String {
 // `minecraft:data_component_type` tail is pinned by the codebase's anchors
 // (trim=35); the registry then runs debug_stick_state ..= note_block_sound
 // before banner_patterns at 49.
-const COMP_BANNER_PATTERNS: i64 = 49;
+const COMP_BANNER_PATTERNS: i64 = megu_proto::component_ids::BANNER_PATTERNS as i64;
 
 // Stripped fallback, from 1.21.1 Registry Data: `base` at 0, then alphabetical.
 const BANNER_PATTERN_REGISTRY: &[&str] = &[
@@ -22916,7 +22912,7 @@ fn live_menu_tick() {
     }
 }
 
-const COMP_POTION_CONTENTS: i64 = 31;
+const COMP_POTION_CONTENTS: i64 = megu_proto::component_ids::POTION_CONTENTS as i64;
 
 // `assets/potion_facts_1211.json`, written from the pinned 1.21.1 server jar by
 // `tools/vanilla_data/Extract.java` through `gen_vanilla_data.sh` +
@@ -29559,92 +29555,59 @@ mod xpoll_be_sleep_tests {
 // bundles, containers, block use, or the inventory-NBT codec.
 // ===========================================================================
 
-const COMP_MAX_STACK_SIZE: i64 = 1;
-const COMP_ITEM_NAME: i64 = 6;
-const COMP_RARITY: i64 = 8;
-const COMP_CUSTOM_MODEL_DATA: i64 = 13;
-const COMP_HIDE_ADDITIONAL_TOOLTIP: i64 = 14;
-const COMP_HIDE_TOOLTIP: i64 = 15;
-const COMP_REPAIR_COST: i64 = 16;
-const COMP_CREATIVE_SLOT_LOCK: i64 = 17;
-const COMP_ENCHANTMENT_GLINT_OVERRIDE: i64 = 18;
-const COMP_INTANGIBLE_PROJECTILE: i64 = 19;
-const COMP_FOOD: i64 = 20;
-const COMP_FIRE_RESISTANT: i64 = 21;
-const COMP_TOOL: i64 = 22;
-const COMP_DYED_COLOR: i64 = 24;
-const COMP_MAP_COLOR: i64 = 25;
-const COMP_MAP_ID: i64 = 26;
-const COMP_MAP_DECORATIONS: i64 = 27;
-const COMP_MAP_POST_PROCESSING: i64 = 28;
-const COMP_CHARGED_PROJECTILES: i64 = 29;
-const COMP_BUNDLE_CONTENTS: i64 = 30;
-const COMP_SUSPICIOUS_STEW_EFFECTS: i64 = 32;
-const COMP_WRITABLE_BOOK_CONTENT: i64 = 33;
-const COMP_WRITTEN_BOOK_CONTENT: i64 = 34;
-const COMP_TRIM: i64 = 35;
-const COMP_DEBUG_STICK_STATE: i64 = 36;
-const COMP_ENTITY_DATA: i64 = 37;
-const COMP_BUCKET_ENTITY_DATA: i64 = 38;
-const COMP_BLOCK_ENTITY_DATA: i64 = 39;
-const COMP_INSTRUMENT: i64 = 40;
-const COMP_OMINOUS_BOTTLE_AMPLIFIER: i64 = 41;
-const COMP_JUKEBOX_PLAYABLE: i64 = 42;
-const COMP_RECIPES: i64 = 43;
-const COMP_LODESTONE_TRACKER: i64 = 44;
-const COMP_FIREWORK_EXPLOSION: i64 = 45;
-const COMP_FIREWORKS: i64 = 46;
-const COMP_PROFILE: i64 = 47;
-const COMP_NOTE_BLOCK_SOUND: i64 = 48;
-const COMP_BASE_COLOR: i64 = 50;
-const COMP_POT_DECORATIONS: i64 = 51;
-const COMP_CONTAINER: i64 = 52;
-const COMP_BLOCK_STATE: i64 = 53;
-const COMP_BEES: i64 = 54;
-const COMP_LOCK: i64 = 55;
-const COMP_CONTAINER_LOOT: i64 = 56;
-
-/// Canonical `minecraft:data_component_type` names in registry order. The
-/// inventory-NBT codec uses the table to preserve payloads verbatim for the
-/// components it does not model structurally.
-static COMP_WIRE_NAMES: [&str; 57] = [
-    "minecraft:custom_data", "minecraft:max_stack_size", "minecraft:max_damage",
-    "minecraft:damage", "minecraft:unbreakable", "minecraft:custom_name",
-    "minecraft:item_name", "minecraft:lore", "minecraft:rarity",
-    "minecraft:enchantments", "minecraft:can_place_on", "minecraft:can_break",
-    "minecraft:attribute_modifiers", "minecraft:custom_model_data",
-    "minecraft:hide_additional_tooltip", "minecraft:hide_tooltip",
-    "minecraft:repair_cost", "minecraft:creative_slot_lock",
-    "minecraft:enchantment_glint_override", "minecraft:intangible_projectile",
-    "minecraft:food", "minecraft:fire_resistant", "minecraft:tool",
-    "minecraft:stored_enchantments", "minecraft:dyed_color",
-    "minecraft:map_color", "minecraft:map_id", "minecraft:map_decorations",
-    "minecraft:map_post_processing", "minecraft:charged_projectiles",
-    "minecraft:bundle_contents", "minecraft:potion_contents",
-    "minecraft:suspicious_stew_effects", "minecraft:writable_book_content",
-    "minecraft:written_book_content", "minecraft:trim",
-    "minecraft:debug_stick_state", "minecraft:entity_data",
-    "minecraft:bucket_entity_data", "minecraft:block_entity_data",
-    "minecraft:instrument", "minecraft:ominous_bottle_amplifier",
-    "minecraft:jukebox_playable", "minecraft:recipes",
-    "minecraft:lodestone_tracker", "minecraft:firework_explosion",
-    "minecraft:fireworks", "minecraft:profile", "minecraft:note_block_sound",
-    "minecraft:banner_patterns", "minecraft:base_color",
-    "minecraft:pot_decorations", "minecraft:container", "minecraft:block_state",
-    "minecraft:bees", "minecraft:lock", "minecraft:container_loot",
-];
+const COMP_MAX_STACK_SIZE: i64 = megu_proto::component_ids::MAX_STACK_SIZE as i64;
+const COMP_ITEM_NAME: i64 = megu_proto::component_ids::ITEM_NAME as i64;
+const COMP_RARITY: i64 = megu_proto::component_ids::RARITY as i64;
+const COMP_CUSTOM_MODEL_DATA: i64 = megu_proto::component_ids::CUSTOM_MODEL_DATA as i64;
+const COMP_HIDE_ADDITIONAL_TOOLTIP: i64 = megu_proto::component_ids::HIDE_ADDITIONAL_TOOLTIP as i64;
+const COMP_HIDE_TOOLTIP: i64 = megu_proto::component_ids::HIDE_TOOLTIP as i64;
+const COMP_REPAIR_COST: i64 = megu_proto::component_ids::REPAIR_COST as i64;
+const COMP_CREATIVE_SLOT_LOCK: i64 = megu_proto::component_ids::CREATIVE_SLOT_LOCK as i64;
+const COMP_ENCHANTMENT_GLINT_OVERRIDE: i64 =
+    megu_proto::component_ids::ENCHANTMENT_GLINT_OVERRIDE as i64;
+const COMP_INTANGIBLE_PROJECTILE: i64 = megu_proto::component_ids::INTANGIBLE_PROJECTILE as i64;
+const COMP_FOOD: i64 = megu_proto::component_ids::FOOD as i64;
+const COMP_FIRE_RESISTANT: i64 = megu_proto::component_ids::FIRE_RESISTANT as i64;
+const COMP_TOOL: i64 = megu_proto::component_ids::TOOL as i64;
+const COMP_DYED_COLOR: i64 = megu_proto::component_ids::DYED_COLOR as i64;
+const COMP_MAP_COLOR: i64 = megu_proto::component_ids::MAP_COLOR as i64;
+const COMP_MAP_ID: i64 = megu_proto::component_ids::MAP_ID as i64;
+const COMP_MAP_DECORATIONS: i64 = megu_proto::component_ids::MAP_DECORATIONS as i64;
+const COMP_MAP_POST_PROCESSING: i64 = megu_proto::component_ids::MAP_POST_PROCESSING as i64;
+const COMP_CHARGED_PROJECTILES: i64 = megu_proto::component_ids::CHARGED_PROJECTILES as i64;
+const COMP_BUNDLE_CONTENTS: i64 = megu_proto::component_ids::BUNDLE_CONTENTS as i64;
+const COMP_SUSPICIOUS_STEW_EFFECTS: i64 = megu_proto::component_ids::SUSPICIOUS_STEW_EFFECTS as i64;
+const COMP_WRITABLE_BOOK_CONTENT: i64 = megu_proto::component_ids::WRITABLE_BOOK_CONTENT as i64;
+const COMP_WRITTEN_BOOK_CONTENT: i64 = megu_proto::component_ids::WRITTEN_BOOK_CONTENT as i64;
+const COMP_TRIM: i64 = megu_proto::component_ids::TRIM as i64;
+const COMP_DEBUG_STICK_STATE: i64 = megu_proto::component_ids::DEBUG_STICK_STATE as i64;
+const COMP_ENTITY_DATA: i64 = megu_proto::component_ids::ENTITY_DATA as i64;
+const COMP_BUCKET_ENTITY_DATA: i64 = megu_proto::component_ids::BUCKET_ENTITY_DATA as i64;
+const COMP_BLOCK_ENTITY_DATA: i64 = megu_proto::component_ids::BLOCK_ENTITY_DATA as i64;
+const COMP_INSTRUMENT: i64 = megu_proto::component_ids::INSTRUMENT as i64;
+const COMP_OMINOUS_BOTTLE_AMPLIFIER: i64 =
+    megu_proto::component_ids::OMINOUS_BOTTLE_AMPLIFIER as i64;
+const COMP_JUKEBOX_PLAYABLE: i64 = megu_proto::component_ids::JUKEBOX_PLAYABLE as i64;
+const COMP_RECIPES: i64 = megu_proto::component_ids::RECIPES as i64;
+const COMP_LODESTONE_TRACKER: i64 = megu_proto::component_ids::LODESTONE_TRACKER as i64;
+const COMP_FIREWORK_EXPLOSION: i64 = megu_proto::component_ids::FIREWORK_EXPLOSION as i64;
+const COMP_FIREWORKS: i64 = megu_proto::component_ids::FIREWORKS as i64;
+const COMP_PROFILE: i64 = megu_proto::component_ids::PROFILE as i64;
+const COMP_NOTE_BLOCK_SOUND: i64 = megu_proto::component_ids::NOTE_BLOCK_SOUND as i64;
+const COMP_BASE_COLOR: i64 = megu_proto::component_ids::BASE_COLOR as i64;
+const COMP_POT_DECORATIONS: i64 = megu_proto::component_ids::POT_DECORATIONS as i64;
+const COMP_CONTAINER: i64 = megu_proto::component_ids::CONTAINER as i64;
+const COMP_BLOCK_STATE: i64 = megu_proto::component_ids::BLOCK_STATE as i64;
+const COMP_BEES: i64 = megu_proto::component_ids::BEES as i64;
+const COMP_LOCK: i64 = megu_proto::component_ids::LOCK as i64;
+const COMP_CONTAINER_LOOT: i64 = megu_proto::component_ids::CONTAINER_LOOT as i64;
 
 fn comp_wire_name(ty: i64) -> Option<&'static str> {
-    COMP_WIRE_NAMES.get(usize::try_from(ty).ok()?).copied()
+    megu_proto::component_name_by_id(u32::try_from(ty).ok()?)
 }
 
 fn comp_id_for_name(name: &str) -> Option<i64> {
-    COMP_WIRE_NAMES
-        .iter()
-        .position(|n| {
-            *n == name || n.strip_prefix("minecraft:") == Some(name)
-        })
-        .map(|i| i as i64)
+    megu_proto::component_id_by_name(name).map(i64::from)
 }
 
 fn comp_read_f32(data: &[u8], p: &mut usize) -> Option<f32> {

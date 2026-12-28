@@ -233,143 +233,48 @@ fn encode_record(r: &ResumeRecord) -> String {
     )
 }
 
-#[derive(Debug)]
-enum Json {
-    Null,
-    Number(u64),
-    String(String),
-    Object(BTreeMap<String, Json>),
-}
-struct Parser<'a> {
-    s: &'a [u8],
-    i: usize,
-}
-impl<'a> Parser<'a> {
-    fn ws(&mut self) {
-        while self.i < self.s.len() && self.s[self.i].is_ascii_whitespace() {
-            self.i += 1;
-        }
-    }
-    fn byte(&mut self, b: u8) -> Result<(), String> {
-        self.ws();
-        if self.s.get(self.i) == Some(&b) {
-            self.i += 1;
-            Ok(())
-        } else {
-            Err("malformed resume JSON".into())
-        }
-    }
-    fn string(&mut self) -> Result<String, String> {
-        self.byte(b'"')?;
-        let mut out = String::new();
-        while let Some(&b) = self.s.get(self.i) {
-            self.i += 1;
-            match b {
-                b'"' => return Ok(out),
-                b'\\' => {
-                    let e = *self.s.get(self.i).ok_or("malformed escape")?;
-                    self.i += 1;
-                    match e {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        _ => return Err("unsupported escape".into()),
-                    }
-                }
-                0..=31 => return Err("control character in JSON string".into()),
-                _ if b.is_ascii() => out.push(b as char),
-                _ => {
-                    self.i -= 1;
-                    let tail =
-                        std::str::from_utf8(&self.s[self.i..]).map_err(|_| "invalid UTF-8")?;
-                    let c = tail.chars().next().ok_or("invalid UTF-8")?;
-                    out.push(c);
-                    self.i += c.len_utf8();
-                }
-            }
-        }
-        Err("unterminated JSON string".into())
-    }
-    fn value(&mut self) -> Result<Json, String> {
-        self.ws();
-        match self.s.get(self.i).copied() {
-            Some(b'"') => Ok(Json::String(self.string()?)),
-            Some(b'{') => {
-                self.i += 1;
-                let mut m = BTreeMap::new();
-                self.ws();
-                if self.s.get(self.i) == Some(&b'}') {
-                    self.i += 1;
-                    return Ok(Json::Object(m));
-                }
-                loop {
-                    let k = self.string()?;
-                    self.byte(b':')?;
-                    let v = self.value()?;
-                    if m.insert(k, v).is_some() {
-                        return Err("duplicate JSON key".into());
-                    }
-                    self.ws();
-                    if self.s.get(self.i) == Some(&b'}') {
-                        self.i += 1;
-                        break;
-                    }
-                    self.byte(b',')?;
-                }
-                Ok(Json::Object(m))
-            }
-            Some(b'n') if self.s.get(self.i..self.i + 4) == Some(b"null") => {
-                self.i += 4;
-                Ok(Json::Null)
-            }
-            Some(b'0'..=b'9') => {
-                let start = self.i;
-                while self.s.get(self.i).is_some_and(u8::is_ascii_digit) {
-                    self.i += 1
-                }
-                let n = std::str::from_utf8(&self.s[start..self.i])
-                    .map_err(|_| "bad number")?
-                    .parse()
-                    .map_err(|_| "bad number")?;
-                Ok(Json::Number(n))
-            }
-            _ => Err("malformed resume JSON".into()),
-        }
-    }
-}
-fn take_string(m: &mut BTreeMap<String, Json>, k: &str) -> Result<String, String> {
+fn take_string(
+    m: &mut BTreeMap<String, megu_core::json::JsonValue>,
+    k: &str,
+) -> Result<String, String> {
     match m.remove(k) {
-        Some(Json::String(s)) => Ok(s),
+        Some(megu_core::json::JsonValue::String(s)) => Ok(s),
         _ => Err(format!("missing or invalid {k}")),
     }
 }
+
+fn json_u64(v: megu_core::json::JsonValue) -> Option<u64> {
+    match v {
+        megu_core::json::JsonValue::Number(n)
+            if n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n <= u64::MAX as f64 =>
+        {
+            Some(n as u64)
+        }
+        _ => None,
+    }
+}
+
 fn decode_record(s: &str) -> Result<ResumeRecord, String> {
-    let mut p = Parser {
-        s: s.as_bytes(),
-        i: 0,
-    };
-    let Json::Object(mut root) = p.value()? else {
+    use megu_core::json::{parse_json_with_limits, JsonLimits, JsonValue};
+    let parsed = parse_json_with_limits(s, JsonLimits::default(), true)
+        .map_err(|e| e.to_string())?;
+    let JsonValue::Object(root_entries) = parsed else {
         return Err("resume record must be an object".into());
     };
-    p.ws();
-    if p.i != p.s.len() {
-        return Err("trailing resume data".into());
-    }
-    let last_timestamp = match root.remove("last_timestamp") {
-        Some(Json::Number(n)) => n,
-        _ => return Err("invalid timestamp".into()),
-    };
+    let mut root: BTreeMap<String, JsonValue> = root_entries.into_iter().collect();
+    let last_timestamp = root
+        .remove("last_timestamp")
+        .and_then(json_u64)
+        .ok_or("invalid timestamp")?;
     let mod_profile_id = match root.remove("mod_profile_id") {
-        Some(Json::Null) => None,
-        Some(Json::String(s)) => Some(clean_text(&s).map_err(|e| e.to_string())?),
+        Some(JsonValue::Null) => None,
+        Some(JsonValue::String(s)) => Some(clean_text(&s).map_err(|e| e.to_string())?),
         _ => return Err("invalid profile id".into()),
     };
-    let Json::Object(mut t) = root.remove("target").ok_or("missing target")? else {
+    let JsonValue::Object(target_entries) = root.remove("target").ok_or("missing target")? else {
         return Err("invalid target".into());
     };
+    let mut t: BTreeMap<String, JsonValue> = target_entries.into_iter().collect();
     let kind = take_string(&mut t, "kind")?;
     let target = match kind.as_str() {
         "world" => ResumeTarget::SingleplayerWorld {
@@ -379,10 +284,11 @@ fn decode_record(s: &str) -> Result<ResumeRecord, String> {
         },
         "server" => {
             let host = clean_text(&take_string(&mut t, "host")?).map_err(|e| e.to_string())?;
-            let port = match t.remove("port") {
-                Some(Json::Number(n)) => u16::try_from(n).map_err(|_| "invalid port")?,
-                _ => return Err("invalid port".into()),
-            };
+            let port = t
+                .remove("port")
+                .and_then(json_u64)
+                .and_then(|n| u16::try_from(n).ok())
+                .ok_or("invalid port")?;
             ResumeTarget::MultiplayerServer {
                 host,
                 port,

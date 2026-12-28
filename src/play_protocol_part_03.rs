@@ -1436,8 +1436,8 @@ fn pick_item(me: &Arc<Client>, held_slot: &mut i16, slot: i64) {
 /// VarInt count of `BlockPredicate` entries — optional block holder-set,
 /// optional property-matcher list, optional NBT — where any one matching
 /// predicate allows the interaction.
-const COMP_CAN_PLACE_ON: i64 = 10;
-const COMP_CAN_BREAK: i64 = 11;
+const COMP_CAN_PLACE_ON: i64 = megu_proto::component_ids::CAN_PLACE_ON as i64;
+const COMP_CAN_BREAK: i64 = megu_proto::component_ids::CAN_BREAK as i64;
 
 /// The `BlockInWorld` an `AdventureModePredicate` tests: the state at the
 /// clicked cell plus the position its `nbt` clause reads the block entity

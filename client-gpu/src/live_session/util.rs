@@ -48,25 +48,17 @@ pub(in crate::live_session) fn ground_surface_for_name(name: &str) -> GroundSurf
     }
 }
 
-pub(in crate::live_session) const COMP_MAX_DAMAGE: i32 = 2;
-
-pub(in crate::live_session) const COMP_DAMAGE: i32 = 3;
-
-pub(in crate::live_session) const COMP_CUSTOM_NAME: i32 = 5;
-
-pub(in crate::live_session) const COMP_LORE: i32 = 7;
-
-pub(in crate::live_session) const COMP_ENCHANTMENTS: i32 = 9;
-
-pub(in crate::live_session) const COMP_ENCHANTMENT_GLINT_OVERRIDE: i32 = 18;
-
-/// `minecraft:food` (`megu_proto::component_ids::FOOD`, protocol-767 id 20),
-/// in the `i32` id space a decoded component patch carries.
+pub(in crate::live_session) const COMP_MAX_DAMAGE: i32 = megu_proto::component_ids::MAX_DAMAGE as i32;
+pub(in crate::live_session) const COMP_DAMAGE: i32 = megu_proto::component_ids::DAMAGE as i32;
+pub(in crate::live_session) const COMP_CUSTOM_NAME: i32 = megu_proto::component_ids::CUSTOM_NAME as i32;
+pub(in crate::live_session) const COMP_LORE: i32 = megu_proto::component_ids::LORE as i32;
+pub(in crate::live_session) const COMP_ENCHANTMENTS: i32 = megu_proto::component_ids::ENCHANTMENTS as i32;
+pub(in crate::live_session) const COMP_ENCHANTMENT_GLINT_OVERRIDE: i32 =
+    megu_proto::component_ids::ENCHANTMENT_GLINT_OVERRIDE as i32;
 pub(in crate::live_session) const COMP_FOOD: i32 = megu_proto::component_ids::FOOD as i32;
-
-pub(in crate::live_session) const COMP_STORED_ENCHANTMENTS: i32 = 23;
-
-pub(in crate::live_session) const COMP_DYED_COLOR: i32 = 24;
+pub(in crate::live_session) const COMP_STORED_ENCHANTMENTS: i32 =
+    megu_proto::component_ids::STORED_ENCHANTMENTS as i32;
+pub(in crate::live_session) const COMP_DYED_COLOR: i32 = megu_proto::component_ids::DYED_COLOR as i32;
 
 pub(in crate::live_session) const EFFICIENCY_ENCHANTMENT_ID: i32 = 8;
 

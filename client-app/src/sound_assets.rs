@@ -204,7 +204,7 @@ fn parse_sound_facts(raw: &[u8], path: &Path) -> Result<Vec<String>, String> {
         .map_err(|_| format!("{} is not UTF-8 JSON", path.display()))?;
     let doc = parse_json(text, MAX_ASSET_JSON_NODES)
         .map_err(|e| format!("{}: {e}", path.display()))?;
-    let format = doc.get("format").and_then(JsonValue::as_i64);
+    let format = doc.get("format").and_then(crate::protocol::json_exact_i64);
     if format != Some(SOUND_FACTS_FORMAT) {
         return Err(format!(
             "{}: format {format:?} != {SOUND_FACTS_FORMAT}",
@@ -221,7 +221,7 @@ fn parse_sound_facts(raw: &[u8], path: &Path) -> Result<Vec<String>, String> {
             return Err(format!("{}: {key} {got:?} != {want:?}", path.display()));
         }
     }
-    let Some(JsonValue::Arr(rows)) = doc.get("sound_events") else {
+    let Some(JsonValue::Array(rows)) = doc.get("sound_events") else {
         return Err(format!("{}: no sound_events array", path.display()));
     };
     let mut names: Vec<String> = Vec::with_capacity(rows.len());
@@ -305,16 +305,13 @@ impl SoundEventRegistry {
         let entries = doc
             .get("minecraft:sound_event")
             .and_then(|r| r.get("entries"))
-            .and_then(|e| match e {
-                JsonValue::Obj(m) => Some(m),
-                _ => None,
-            })
+            .and_then(JsonValue::as_object)
             .ok_or_else(|| {
                 format!("{}: no minecraft:sound_event entries", path.display())
             })?;
         let mut pairs: Vec<(u32, &str)> = Vec::with_capacity(entries.len());
         for (name, val) in entries {
-            let Some(id) = val.get("protocol_id").and_then(JsonValue::as_i64) else {
+            let Some(id) = val.get("protocol_id").and_then(crate::protocol::json_exact_i64) else {
                 continue;
             };
             let id = u16::try_from(id).map_err(|_| {
@@ -626,7 +623,7 @@ impl SoundLibrary {
             .map_err(|_| format!("{} is not UTF-8 JSON", index_path.display()))?;
         let doc = parse_json(&text, MAX_ASSET_JSON_NODES)
             .map_err(|e| format!("{}: {e}", index_path.display()))?;
-        let Some(JsonValue::Obj(object_entries)) = doc.get("objects") else {
+        let Some(JsonValue::Object(object_entries)) = doc.get("objects") else {
             return Err(format!("{} has no \"objects\" map", index_path.display()));
         };
         let mut objects = HashMap::with_capacity(object_entries.len());
@@ -1224,11 +1221,11 @@ fn parse_sounds_json_bytes(
     raw: &[u8],
     origin: &Path,
 ) -> Result<Vec<(String, SoundEventDef)>, String> {
-    let text = String::from_utf8(raw.to_vec())
+    let text = std::str::from_utf8(raw)
         .map_err(|_| format!("{} is not UTF-8 JSON", origin.display()))?;
-    let doc = parse_json(&text, MAX_ASSET_JSON_NODES)
+    let doc = parse_json(text, MAX_ASSET_JSON_NODES)
         .map_err(|e| format!("{}: {e}", origin.display()))?;
-    let JsonValue::Obj(top) = doc else {
+    let JsonValue::Object(top) = doc else {
         return Err(format!("{} is not a sounds.json object", origin.display()));
     };
     let mut out = Vec::with_capacity(top.len());
@@ -1304,7 +1301,7 @@ fn parse_sound_event_def(value: &JsonValue) -> Result<SoundEventDef, String> {
         def.subtitle = Some(subtitle.to_string());
     }
     def.replace = matches!(value.get("replace"), Some(JsonValue::Bool(true)));
-    let Some(JsonValue::Arr(sounds)) = value.get("sounds") else {
+    let Some(JsonValue::Array(sounds)) = value.get("sounds") else {
         return Ok(def);
     };
     for entry in sounds {
@@ -1338,7 +1335,7 @@ fn parse_sound_event_def(value: &JsonValue) -> Result<SoundEventDef, String> {
             pitch: parse_sampled_float(entry, "pitch")?,
             weight: entry
                 .get("weight")
-                .and_then(JsonValue::as_i64)
+                .and_then(crate::protocol::json_exact_i64)
                 .and_then(|w| u32::try_from(w).ok())
                 .unwrap_or(1),
             redirect: if is_event {
