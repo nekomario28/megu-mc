@@ -32,12 +32,13 @@ pub struct EndCrystalPlacement {
     pub guarded: bool,
 }
 
-type EndCrystalQueue = (Vec<EndCrystalPlacement>, HashSet<(i32, i32, i32)>);
+type EndCrystalQueue = (Vec<EndCrystalPlacement>, CoordSet<(i32, i32, i32)>);
 static GENERATED_END_CRYSTALS: std::sync::OnceLock<std::sync::Mutex<EndCrystalQueue>> =
     std::sync::OnceLock::new();
 
 fn generated_end_crystals() -> &'static std::sync::Mutex<EndCrystalQueue> {
-    GENERATED_END_CRYSTALS.get_or_init(|| std::sync::Mutex::new((Vec::new(), HashSet::new())))
+    GENERATED_END_CRYSTALS
+        .get_or_init(|| std::sync::Mutex::new((Vec::new(), CoordSet::default())))
 }
 
 fn stage_end_crystal(placement: EndCrystalPlacement) {
@@ -6403,35 +6404,35 @@ struct StepEntry {
 }
 
 pub struct FReg {
-    cfg: HashMap<String, usize>,
+    cfg: megu_core::hash::FastHashMap<String, usize>,
     cfg_vec: Vec<Cf>,
     /// Kept for legacy/test callers (and child placed features) that look a
     /// placed feature up by name. Shares its `Pf` values with `placed_vec`
     /// through `Arc`, so both views are the same object.
-    placed: HashMap<String, Arc<Pf>>,
+    placed: megu_core::hash::FastHashMap<String, Arc<Pf>>,
     /// Direct-index view over the same `Pf` values, used by `populate_body`'s
     /// hot loop. A `StepEntry.placed_idx` points straight into this vector.
     placed_vec: Vec<Arc<Pf>>,
     /// Compact bit index (`0..N`) for every biome name appearing in `bsteps`
     /// or `ball`. Vanilla 1.21.1 has ~64 biomes, comfortably within `u128`.
-    biome_bits: HashMap<String, u8>,
+    biome_bits: megu_core::hash::FastHashMap<String, u8>,
     /// Precomputed `ball_biome_mask` per placed-feature name: the union of
     /// bit(biome) over all biomes whose flattened feature list contains it.
-    ball_masks: HashMap<String, u128>,
+    ball_masks: megu_core::hash::FastHashMap<String, u128>,
     /// Biomes that can ever satisfy `cold_enough_to_snow` at `y <= 320`
     /// (`temperature_modifier == "frozen"` or `temperature < 0.50`).
     possibly_cold_mask: u128,
     /// False only if there were more than 128 distinct feature biomes; in
     /// that defensive case `populate_body` uses the original string path.
     bit_ok: bool,
-    bsteps: HashMap<String, Vec<Vec<String>>>,
-    ball: HashMap<String, HashSet<String>>,
-    btemp: HashMap<String, f32>,
+    bsteps: megu_core::hash::FastHashMap<String, Vec<Vec<String>>>,
+    ball: megu_core::hash::FastHashMap<String, megu_core::hash::FastHashSet<String>>,
+    btemp: megu_core::hash::FastHashMap<String, f32>,
     // 1.21.1 `spawners`: biome -> MobCategory serialized name -> weighted entries.
-    spawners: HashMap<String, HashMap<String, Vec<SpawnerData>>>,
+    spawners: megu_core::hash::FastHashMap<String, megu_core::hash::FastHashMap<String, Vec<SpawnerData>>>,
     // 1.21.1 `spawn_costs`: biome -> entity id -> (energy_budget, charge).
-    spawn_costs: HashMap<String, HashMap<String, SpawnCost>>,
-    spawn_probability: HashMap<String, f32>,
+    spawn_costs: megu_core::hash::FastHashMap<String, megu_core::hash::FastHashMap<String, SpawnCost>>,
+    spawn_probability: megu_core::hash::FastHashMap<String, f32>,
     order: HashMap<NoisePreset, FeatureOrder>,
     /// Pre-resolved hot-path form of `order`, parallel to it element by element.
     step_entries: HashMap<NoisePreset, Vec<Vec<StepEntry>>>,
@@ -6513,9 +6514,9 @@ fn p_spawn_cost(j: &J) -> Option<SpawnCost> {
 
 fn resolve_fref(
     fref: &mut FRef,
-    cfg_idx: &HashMap<String, usize>,
+    cfg_idx: &megu_core::hash::FastHashMap<String, usize>,
     placed_idx: &HashMap<String, usize>,
-    ball_masks: &HashMap<String, u128>,
+    ball_masks: &megu_core::hash::FastHashMap<String, u128>,
 ) {
     match fref {
         FRef::Name(n) => {
@@ -6536,18 +6537,18 @@ fn resolve_fref(
 
 fn resolve_pf(
     pf: &mut Pf,
-    cfg_idx: &HashMap<String, usize>,
+    cfg_idx: &megu_core::hash::FastHashMap<String, usize>,
     placed_idx: &HashMap<String, usize>,
-    ball_masks: &HashMap<String, u128>,
+    ball_masks: &megu_core::hash::FastHashMap<String, u128>,
 ) {
     resolve_fref(&mut pf.feat, cfg_idx, placed_idx, ball_masks);
 }
 
 fn resolve_cf(
     cf: &mut Cf,
-    cfg_idx: &HashMap<String, usize>,
+    cfg_idx: &megu_core::hash::FastHashMap<String, usize>,
     placed_idx: &HashMap<String, usize>,
-    ball_masks: &HashMap<String, u128>,
+    ball_masks: &megu_core::hash::FastHashMap<String, u128>,
 ) {
     match cf {
         Cf::RandomPatch { feature, .. } => resolve_pf(feature, cfg_idx, placed_idx, ball_masks),
@@ -6712,20 +6713,20 @@ fn load_freg_report(
     biome_files: &HashMap<String, Vec<u8>>,
 ) -> Result<FReg, WorldgenParseError> {
     let mut reg = FReg {
-        cfg: HashMap::new(),
+        cfg: megu_core::hash::FastHashMap::default(),
         cfg_vec: Vec::new(),
-        placed: HashMap::new(),
+        placed: megu_core::hash::FastHashMap::default(),
         placed_vec: Vec::new(),
-        biome_bits: HashMap::new(),
-        ball_masks: HashMap::new(),
+        biome_bits: megu_core::hash::FastHashMap::default(),
+        ball_masks: megu_core::hash::FastHashMap::default(),
         possibly_cold_mask: 0,
         bit_ok: true,
-        bsteps: HashMap::new(),
-        ball: HashMap::new(),
-        btemp: HashMap::new(),
-        spawners: HashMap::new(),
-        spawn_costs: HashMap::new(),
-        spawn_probability: HashMap::new(),
+        bsteps: megu_core::hash::FastHashMap::default(),
+        ball: megu_core::hash::FastHashMap::default(),
+        btemp: megu_core::hash::FastHashMap::default(),
+        spawners: megu_core::hash::FastHashMap::default(),
+        spawn_costs: megu_core::hash::FastHashMap::default(),
+        spawn_probability: megu_core::hash::FastHashMap::default(),
         order: HashMap::new(),
         step_entries: HashMap::new(),
     };
@@ -6774,7 +6775,7 @@ fn load_freg_report(
                 J::Obj(_) => Some(v),
                 _ => None,
             }) {
-                let mut by_category = HashMap::new();
+                let mut by_category = megu_core::hash::FastHashMap::default();
                 for (cat, list) in spawners_obj(spawners) {
                     let mut entries = Vec::new();
                     for e in list {
@@ -6790,7 +6791,7 @@ fn load_freg_report(
                 J::Obj(_) => Some(v),
                 _ => None,
             }) {
-                let mut by_entity = HashMap::new();
+                let mut by_entity = megu_core::hash::FastHashMap::default();
                 for (kind, cost) in spawn_costs_obj(costs) {
                     if let Some(c) = p_spawn_cost(cost) {
                         by_entity.insert(ns_name(kind), c);
@@ -6803,15 +6804,13 @@ fn load_freg_report(
             reg.bsteps.insert(name.clone(), steps);
         }
     }
-    // Compact biome -> bit index over every biome that declares features.
-    // Sorted for a deterministic assignment; the only consumer is the integer
-    // mask arithmetic, so the particular bit numbers carry no semantics.
     let mut names: Vec<&String> = reg.bsteps.keys().chain(reg.ball.keys()).collect();
     names.sort();
     names.dedup();
     let bit_ok = names.len() <= 128;
-    let mut biome_bits = HashMap::with_capacity(names.len());
+    let mut biome_bits = megu_core::hash::FastHashMap::default();
     if bit_ok {
+        biome_bits.reserve(names.len());
         for (i, name) in names.into_iter().enumerate() {
             biome_bits.insert(name.clone(), i as u8);
         }
@@ -6820,11 +6819,8 @@ fn load_freg_report(
     reg.bit_ok = bit_ok;
 
     if bit_ok {
-        // `ball_biome_mask` per placed-feature name: the union of bit(biome)
-        // over every biome whose flattened `features` list contains it.
-        // Kept as a registry-level map because `Pf` literals also live in
-        // test modules that this change may not touch.
-        let mut ball_masks: HashMap<String, u128> = HashMap::new();
+        let mut ball_masks: megu_core::hash::FastHashMap<String, u128> =
+            megu_core::hash::FastHashMap::default();
         for (biome, feats) in reg.ball.iter() {
             let Some(&bi) = reg.biome_bits.get(biome) else {
                 continue;
@@ -12402,7 +12398,7 @@ fn build_origin_grid(g: &mut Gen, claims: &[(i32, i32)], jobs: usize) -> OriginG
             None => missing.push((ox, oz)),
         };
         if is_sparse {
-            let mut seen = HashSet::new();
+            let mut seen = CoordSet::default();
             for &(tx, tz) in claims {
                 for ox in tx - 8..=tx + 8 {
                     for oz in tz - 8..=tz + 8 {
@@ -12581,23 +12577,6 @@ fn carve_static_ids(br: Option<&'static BReg>) -> CarveStaticIds {
     }
 }
 
-/// Per-ellipsoid scratch for the two `carveEllipsoid` bodies: the normalised y of every cell
-/// in the ellipsoid's own y window, plus (for the canyon profile) its `ny * ny / 6.0` term.
-/// Both are invariant in `(lx, lz)`, so one table per ellipsoid replaces the division the
-/// innermost loop would otherwise repeat for every visited cell. Each entry is the same
-/// quotient the per-cell form computed — same numerator, same divisor, same evaluation order
-/// — so every comparison downstream reads the same bits and only the repeat count changes.
-#[derive(Default)]
-struct CarveNyScratch {
-    ny: Vec<f64>,
-    ny2_div6: Vec<f64>,
-}
-
-thread_local! {
-    static CARVE_NY: std::cell::RefCell<CarveNyScratch> =
-        std::cell::RefCell::new(CarveNyScratch::default());
-}
-
 thread_local! {
     /// The owner's scratch buffer for the serial carve paths (`apply_carvers`, `carve_claimed`).
     static CARVE_SCRATCH: std::cell::RefCell<CarveScratch> =
@@ -12644,6 +12623,9 @@ struct CarveRun<'s> {
     br: Option<&'static BReg>,
     aq_trace: bool,
     m3_read: bool,
+    /// Deferred uniform-air position whose `aq_sched` refresh is only materialized
+    /// when a subsequent lava/fluid cell observes `g.aq_schedule_fluid_update()`.
+    pending_aq_sched: Option<(i32, i32, i32)>,
     /// First cell the current source chunk wrote, for the `SRC` trace that is
     /// compared against the real server's carve agent.
     mark: Option<(i32, i32, i32)>,
@@ -12701,6 +12683,7 @@ impl<'s> CarveRun<'s> {
             br,
             aq_trace: crate::worldgen::Gen::aq_trace_flag(),
             m3_read: crate::worldgen::Gen::m3_feature_read(),
+            pending_aq_sched: None,
             mark: None,
         }
     }
@@ -14357,6 +14340,9 @@ fn compute_carve_chunk(
             }
         }
     }
+    if let Some((px, py, pz)) = run.pending_aq_sched.take() {
+        g.flush_carve_aq_sched(px, py, pz, run.aq_trace, run.m3_read);
+    }
     if trace {
         eprintln!(
             "[carve] chunk {tx},{tz}: {} starts, {} mask bits, {} cells written",
@@ -14788,21 +14774,28 @@ impl CarveRun<'_> {
         let repl_bits = self.br.map(|br| replaceable_bits(c, br));
         let clamp_top = !self.probe && !debug_on && !self.trace && self.ext_top != i32::MAX;
         let vr_pos = vr > 0.0;
-        // `ny` and its `ny * ny / 6.0` profile depend only on `yy`, `y` and `vr`, so the whole
-        // ellipsoid shares one table: every `yy` the per-column loops below can reach lies in
-        // `[y0, y1]` (`col_y0` is `y0.max(..)` and the top is `y1.min(..)`, and `clamp_top`
-        // only lowers it).
-        let (mut ny_tab, mut ny2_div6_tab) = CARVE_NY.with(|s| {
-            let mut s = s.borrow_mut();
-            (std::mem::take(&mut s.ny), std::mem::take(&mut s.ny2_div6))
-        });
-        ny_tab.clear();
-        ny2_div6_tab.clear();
-        for yy in y0..=y1 {
-            let ny = (yy as f64 - 0.5 - y) / vr;
-            ny_tab.push(ny);
-            ny2_div6_tab.push(ny * ny / 6.0);
-        }
+        let ny_len = (y1 - y0 + 1) as usize;
+        let mut ny_stack = [0.0f64; 64];
+        let mut ny2_stack = [0.0f64; 64];
+        let mut ny_heap = Vec::new();
+        let mut ny2_heap = Vec::new();
+        let (ny_tab, ny2_div6_tab): (&[f64], &[f64]) = if ny_len <= 64 {
+            for (k, yy) in (y0..=y1).enumerate() {
+                let ny = (yy as f64 - 0.5 - y) / vr;
+                ny_stack[k] = ny;
+                ny2_stack[k] = ny * ny / 6.0;
+            }
+            (&ny_stack[..ny_len], &ny2_stack[..ny_len])
+        } else {
+            ny_heap.reserve(ny_len);
+            ny2_heap.reserve(ny_len);
+            for yy in y0..=y1 {
+                let ny = (yy as f64 - 0.5 - y) / vr;
+                ny_heap.push(ny);
+                ny2_heap.push(ny * ny / 6.0);
+            }
+            (&ny_heap, &ny2_heap)
+        };
         let mut carved = false;
         for lx in x0..=x1 {
             let bx = min_x + lx;
@@ -14883,11 +14876,6 @@ impl CarveRun<'_> {
                 }
             }
         }
-        CARVE_NY.with(|s| {
-            let mut s = s.borrow_mut();
-            s.ny = ny_tab;
-            s.ny2_div6 = ny2_div6_tab;
-        });
         carved
     }
 
@@ -15031,15 +15019,18 @@ impl CarveRun<'_> {
         let debug_on = c.debug.on();
         let repl_bits = self.br.map(|br| replaceable_bits(c, br));
         let clamp_top = !self.probe && !debug_on && !self.trace && self.ext_top != i32::MAX;
-        // `ny` depends only on `yy`, `y` and `vr`, so the whole ellipsoid shares one table:
-        // every `yy` the per-column loops below can reach lies in `[y0, y1]` (`col_y0` is
-        // `y0.max(..)` and `col_y1` is `y1.min(..)`, and `clamp_top` only lowers it).
-        let mut ny_tab = CARVE_NY.with(|s| {
-            let mut s = s.borrow_mut();
-            std::mem::take(&mut s.ny)
-        });
-        ny_tab.clear();
-        ny_tab.extend((y0..=y1).map(|yy| (yy as f64 - 0.5 - y) / vr));
+        let ny_len = (y1 - y0 + 1) as usize;
+        let mut ny_stack = [0.0f64; 64];
+        let mut ny_heap = Vec::new();
+        let ny_tab: &[f64] = if ny_len <= 64 {
+            for (k, yy) in (y0..=y1).enumerate() {
+                ny_stack[k] = (yy as f64 - 0.5 - y) / vr;
+            }
+            &ny_stack[..ny_len]
+        } else {
+            ny_heap.extend((y0..=y1).map(|yy| (yy as f64 - 0.5 - y) / vr));
+            &ny_heap
+        };
         let mut carved = false;
         for lx in x0..=x1 {
             let bx = min_x + lx;
@@ -15117,10 +15108,6 @@ impl CarveRun<'_> {
                 }
             }
         }
-        CARVE_NY.with(|s| {
-            let mut s = s.borrow_mut();
-            s.ny = ny_tab;
-        });
         carved
     }
 
@@ -15183,7 +15170,16 @@ impl CarveRun<'_> {
             } else {
                 self.probe_air
             })
+        } else if y > lava_level && !self.aq_trace {
+            if let Some(u_st) = g.carve_state_try_uniform(cc, self.tx, self.tz, x, y, z) {
+                self.pending_aq_sched = (u_st == 0).then_some((x, y, z));
+                Some(u_st)
+            } else {
+                self.pending_aq_sched = None;
+                g.carve_state_fast(x, y, z, lava_level, self.aq_trace, self.m3_read)
+            }
         } else {
+            if y > lava_level { self.pending_aq_sched = None; }
             g.carve_state_fast(x, y, z, lava_level, self.aq_trace, self.m3_read)
         };
         // `WorldCarver#getCarveState`'s debug half: a state the aquifer produced is mapped
@@ -15210,12 +15206,15 @@ impl CarveRun<'_> {
         // !state.getFluidState().isEmpty()) chunk.markPosForPostprocessing(pos)`. The gate is
         // the aquifer's flag from the `getCarveState` call above and the state *it* returned,
         // not the state the write folded onto.
-        if !self.probe && g.aq_schedule_fluid_update() && has_fluid_state(br, st) {
-            // Folded onto the chunk being carved: vanilla stores the mark as the packed local
-            // offset on `chunk` (the target), so a far-chunk carve marks the cell it folds to.
-            self.scratch
-                .shape_marks
-                .push((self.tx * 16 + (x & 15), y, self.tz * 16 + (z & 15)));
+        if !self.probe && st != 0 && has_fluid_state(br, st) {
+            if let Some((px, py, pz)) = self.pending_aq_sched.take() {
+                g.flush_carve_aq_sched(px, py, pz, self.aq_trace, self.m3_read);
+            }
+            if g.aq_schedule_fluid_update() {
+                self.scratch
+                    .shape_marks
+                    .push((self.tx * 16 + (x & 15), y, self.tz * 16 + (z & 15)));
+            }
         }
         // `chunk.getBlockState(pos.below()).is(Blocks.j)`: a block comparison, so every state of
         // `dirt` restores the top material under the cave mouth.
@@ -16919,20 +16918,20 @@ mod p8b1_issue199_tests {
 
     fn empty_freg() -> FReg {
         FReg {
-            cfg: HashMap::new(),
+            cfg: megu_core::hash::FastHashMap::default(),
             cfg_vec: Vec::new(),
-            placed: HashMap::new(),
+            placed: megu_core::hash::FastHashMap::default(),
             placed_vec: Vec::new(),
-            biome_bits: HashMap::new(),
-            ball_masks: HashMap::new(),
+            biome_bits: megu_core::hash::FastHashMap::default(),
+            ball_masks: megu_core::hash::FastHashMap::default(),
             possibly_cold_mask: 0,
             bit_ok: true,
-            bsteps: HashMap::new(),
-            ball: HashMap::new(),
-            btemp: HashMap::new(),
-            spawners: HashMap::new(),
-            spawn_costs: HashMap::new(),
-            spawn_probability: HashMap::new(),
+            bsteps: megu_core::hash::FastHashMap::default(),
+            ball: megu_core::hash::FastHashMap::default(),
+            btemp: megu_core::hash::FastHashMap::default(),
+            spawners: megu_core::hash::FastHashMap::default(),
+            spawn_costs: megu_core::hash::FastHashMap::default(),
+            spawn_probability: megu_core::hash::FastHashMap::default(),
             order: HashMap::new(),
             step_entries: HashMap::new(),
         }

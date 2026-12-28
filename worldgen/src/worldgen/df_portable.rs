@@ -90,6 +90,63 @@ impl Gen {
         }
         self.aq_section_uniform_halves(cx, sec_y, cz)[half & 1]
     }
+
+    /// Lock-free uniform-half-section fast path for `WorldCarver.carveBlock`:
+    /// returns `Some(0)` when the 8-block half-section containing `(x, y, z)` is
+    /// guaranteed air (`y >= -53`, inside `(cx, cz)`), allowing the carver to
+    /// skip `aq_state_fast` and defer `aq_sched` lazily. When `y >= -52` and the
+    /// half-section is uniform water/lava, returns `Some(state)` while setting
+    /// `self.aq_sched = self.aq_near2_diff_le44(x, y, z)` with zero barrier/level
+    /// evaluation. Returns `None` when the full `carve_state_fast` must run.
+    #[inline]
+    pub fn carve_state_try_uniform(
+        &mut self,
+        cc: &ChunkCols,
+        cx: i32,
+        cz: i32,
+        x: i32,
+        y: i32,
+        z: i32,
+    ) -> Option<u32> {
+        let water_st = self.aq.as_ref()?.water;
+        if y < -53 || y < self.min_y || (x >> 4) != cx || (z >> 4) != cz {
+            return None;
+        }
+        let sec_y = y & !15;
+        if sec_y + 15 >= self.min_y + self.height {
+            return None;
+        }
+        let half = ((y & 15) >> 3) as usize;
+        match self.aq_section_uniform_half_cached(cc, cx, sec_y, cz, half) {
+            AqSecUniform::Uniform((lvl_y, lvl_kind)) => {
+                let blk = Gen::lvl_block(lvl_y, lvl_kind, y);
+                if blk == 0 {
+                    Some(0)
+                } else if y >= -52 {
+                    self.aq_sched = self.aq_near2_diff_le44(x, y, z);
+                    Some(if blk == 1 { water_st } else { self.lava_st })
+                } else {
+                    None
+                }
+            }
+            AqSecUniform::MixedMaxY(max_lvl_y) if y >= max_lvl_y.saturating_add(5) => Some(0),
+            _ => None,
+        }
+    }
+
+    /// Replay a deferred uniform-air `aq_state_fast` solely to materialize the
+    /// exact `self.aq_sched` flag when a subsequent fluid write observes it.
+    #[inline]
+    pub fn flush_carve_aq_sched(
+        &mut self,
+        x: i32,
+        y: i32,
+        z: i32,
+        aq_trace: bool,
+        m3_read: bool,
+    ) {
+        let _ = self.aq_state_fast(x, y, z, 0.0, aq_trace, m3_read);
+    }
 }
 
 /// Safe portable 4-lane trilinear interpolation sharing one 8-corner fetch across `x..x+4`.

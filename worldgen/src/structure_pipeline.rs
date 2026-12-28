@@ -316,8 +316,8 @@ struct Defs {
     sets: Vec<SetDef>,
     set_meta: Vec<SetMeta>,
     #[cfg(all(test, megu_vanilla_data))]
-    by_id: HashMap<String, usize>,
-    structures: HashMap<String, StructureDef>,
+    by_id: megu_core::hash::FastHashMap<String, usize>,
+    structures: megu_core::hash::FastHashMap<String, StructureDef>,
     struct_ids: Vec<String>,
     /// Structures of each step, in registry (slot) order.
     by_step: Vec<Vec<String>>,
@@ -592,7 +592,7 @@ fn load_defs_from_files(
     set_files: &[(String, Vec<u8>)],
 ) -> Option<Defs> {
     let mut counts = [0usize; STRUCTURE_STEPS.len()];
-    let mut structures = HashMap::new();
+    let mut structures = megu_core::hash::FastHashMap::default();
     let mut struct_ids = Vec::new();
     let mut by_step: Vec<Vec<String>> = vec![Vec::new(); STRUCTURE_STEPS.len()];
     for (id, bytes) in structure_files {
@@ -711,7 +711,7 @@ fn load_defs_from_files(
         }
     }
     let mut sets = Vec::new();
-    let mut by_id = HashMap::new();
+    let mut by_id = megu_core::hash::FastHashMap::default();
     for (id, set) in parsed {
         by_id.insert(id, sets.len());
         sets.push(set);
@@ -2591,7 +2591,7 @@ static SCATTERED_RE_RESOLUTIONS: std::sync::atomic::AtomicU64 =
 
 #[derive(Default)]
 struct ScatteredCache {
-    map: HashMap<ScatteredKey, ScatteredResolution>,
+    map: crate::worldgen::CoordMap<ScatteredKey, ScatteredResolution>,
     ord: std::collections::VecDeque<ScatteredKey>,
 }
 
@@ -2769,7 +2769,7 @@ pub struct References {
 }
 
 type ReferenceItems = Vec<(usize, String, Vec<(u64, Start)>)>;
-type FoundStarts = HashMap<String, (usize, Vec<u64>, HashMap<u64, Start>)>;
+type FoundStarts = megu_core::hash::FastHashMap<String, (usize, Vec<u64>, crate::worldgen::CoordMap<u64, Start>)>;
 type OrderedStarts = Vec<(usize, usize, String, Vec<(u64, Start)>)>;
 
 /// The structure and piece boxes of each fortress referenced by this chunk.
@@ -2937,7 +2937,7 @@ thread_local! {
         std::cell::RefCell::new(SpawnOverrideCache {
             seed: 0,
             preset: 0,
-            map: HashMap::new(),
+            map: crate::worldgen::CoordMap::default(),
             ord: std::collections::VecDeque::new(),
         });
 }
@@ -2945,7 +2945,7 @@ thread_local! {
 struct SpawnOverrideCache {
     seed: u64,
     preset: u8,
-    map: HashMap<(i32, i32), std::sync::Arc<Vec<SpawnOverrideEntry>>>,
+    map: crate::worldgen::CoordMap<(i32, i32), std::sync::Arc<Vec<SpawnOverrideEntry>>>,
     ord: std::collections::VecDeque<(i32, i32)>,
 }
 
@@ -3091,7 +3091,7 @@ impl References {
         // `ScatteredStore`), resolved before the window scan below borrows the generator.
         let scattered = ScatteredStore::of(g);
         // key -> starts, per structure id, in the encounter order of the window.
-        let mut found: FoundStarts = HashMap::new();
+        let mut found: FoundStarts = megu_core::hash::FastHashMap::default();
         for (x, z) in interesting {
             for start in starts_cached(g, x, z).iter() {
                 if !start.intersects_chunk(cx, cz) {
@@ -3118,7 +3118,7 @@ impl References {
                 }
                 let entry = found
                     .entry(start.structure.clone())
-                    .or_insert_with(|| (def.step, Vec::new(), HashMap::new()));
+                    .or_insert_with(|| (def.step, Vec::new(), crate::worldgen::CoordMap::default()));
                 entry.1.push(key);
                 entry.2.insert(key, cloned);
             }

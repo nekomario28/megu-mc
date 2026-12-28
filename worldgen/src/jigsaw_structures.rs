@@ -1815,13 +1815,12 @@ fn rotated_jigsaws(
     rot: Rotation,
     reg: &BReg,
 ) -> Vec<std::sync::Arc<CachedJigsaw>> {
-    type RotatedJigsawCache =
-        HashMap<(usize, u8), (std::sync::Weak<Template>, Vec<std::sync::Arc<CachedJigsaw>>)>;
+    type RotatedJigsawCache = crate::worldgen::CoordMap<(usize, u8), (std::sync::Weak<Template>, Vec<std::sync::Arc<CachedJigsaw>>)>;
     thread_local! {
         // Keyed by the template's Arc identity so an entry can never outlive a
         // reload and answer for a different template at a reused address.
         static ROTATED_JIGSAWS: std::cell::RefCell<RotatedJigsawCache> =
-            std::cell::RefCell::new(HashMap::new());
+            std::cell::RefCell::new(crate::worldgen::CoordMap::default());
     }
     let key = (std::sync::Arc::as_ptr(tpl) as usize, rot as u8);
     if let Some((weak, list)) = ROTATED_JIGSAWS.with(|c| c.borrow().get(&key).cloned()) {
@@ -1909,7 +1908,7 @@ fn pool_max_size_cached<D: JigsawData>(
     repo: &mut D,
     pool_id: &str,
     reg: &BReg,
-    memo: &mut HashMap<String, i32>,
+    memo: &mut megu_core::hash::FastHashMap<String, i32>,
 ) -> Result<i32, String> {
     if let Some(&v) = memo.get(pool_id) {
         return Ok(v);
@@ -2336,7 +2335,7 @@ fn generate_pieces_with_hm<D: JigsawData, W: JigsawWorld>(
     }
     let mut local_shapes: Vec<Option<FreeShape>> = Vec::new();
     let mut queue: PriorityQueue<(usize, ShapeSlot, i32)> = PriorityQueue::new();
-    let mut pool_max_memo: HashMap<String, i32> = HashMap::new();
+    let mut pool_max_memo: megu_core::hash::FastHashMap<String, i32> = megu_core::hash::FastHashMap::default();
 
     let mut try_place_children =
         |parent_idx: usize,
@@ -3116,7 +3115,7 @@ fn place_single_or_legacy<D: JigsawData>(
 
     let effective_ls = override_ls.unwrap_or(piece_ls);
     let apply_waterlogging = effective_ls == LiquidSettings::ApplyWaterlogging;
-    let mut fluid_sources: HashSet<Pos> = HashSet::new();
+    let mut fluid_sources: crate::worldgen::CoordSet<Pos> = crate::worldgen::CoordSet::default();
     let mut to_waterlog: Vec<Pos> = Vec::new();
     // One environment read per placement, not one per written block, and the
     // registry name lookup only when the trace is actually on.
