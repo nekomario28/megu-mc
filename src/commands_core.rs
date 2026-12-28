@@ -15340,13 +15340,13 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                             {
                                 breg().and_then(|reg| {
                                     let st = block_at_dim(dim, bx, by, bz);
-                                    let mut store = live_block_entities()
+                                    let mut store = unified_block_entities()
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner());
-                                    if let Some(LiveBlockEntity::Crafter(crafter, _)) =
+                                    if let Some(BlockEntity::Crafter(entry)) =
                                         store.at(reg, (dim, bx, by, bz), st)
                                     {
-                                        crafter.slots[s_slot as usize]
+                                        entry.crafter.slots[s_slot as usize]
                                             .as_ref()
                                             .and_then(|it| it.to_stack())
                                     } else {
@@ -15368,10 +15368,10 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                             {
                                 breg().and_then(|reg| {
                                     let st = block_at_dim(dim, bx, by, bz);
-                                    let mut store = live_block_entities()
+                                    let mut store = unified_block_entities()
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner());
-                                    if let Some(LiveBlockEntity::DecoratedPot(pot)) =
+                                    if let Some(BlockEntity::DecoratedPot(pot)) =
                                         store.at(reg, (dim, bx, by, bz), st)
                                     {
                                         pot.item.as_ref().and_then(|it| it.to_stack())
@@ -15805,13 +15805,13 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                             {
                                 breg().and_then(|reg| {
                                     let st = block_at_dim(dim, sx, sy, sz);
-                                    let mut store = live_block_entities()
+                                    let mut store = unified_block_entities()
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner());
-                                    if let Some(LiveBlockEntity::Crafter(crafter, _)) =
+                                    if let Some(BlockEntity::Crafter(entry)) =
                                         store.at(reg, (dim, sx, sy, sz), st)
                                     {
-                                        crafter.slots[s_slot as usize]
+                                        entry.crafter.slots[s_slot as usize]
                                             .as_ref()
                                             .and_then(|it| it.to_stack())
                                     } else {
@@ -15833,10 +15833,10 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                             {
                                 breg().and_then(|reg| {
                                     let st = block_at_dim(dim, sx, sy, sz);
-                                    let mut store = live_block_entities()
+                                    let mut store = unified_block_entities()
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner());
-                                    if let Some(LiveBlockEntity::DecoratedPot(pot)) =
+                                    if let Some(BlockEntity::DecoratedPot(pot)) =
                                         store.at(reg, (dim, sx, sy, sz), st)
                                     {
                                         pot.item.as_ref().and_then(|it| it.to_stack())
@@ -15889,13 +15889,13 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                         {
                             if let Some(reg) = breg() {
                                 let st = block_at_dim(dim, bx, by, bz);
-                                let mut store = live_block_entities()
+                                let mut store = unified_block_entities()
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner());
-                                if let Some(LiveBlockEntity::Crafter(crafter, _)) =
+                                if let Some(BlockEntity::Crafter(entry)) =
                                     store.at(reg, (dim, bx, by, bz), st)
                                 {
-                                    crafter.slots[dst_slot as usize] = if stack.0 == 0 || stack.1 == 0 {
+                                    entry.crafter.slots[dst_slot as usize] = if stack.0 == 0 || stack.1 == 0 {
                                         None
                                     } else {
                                         BlockEntityItem::from_stack(&stack)
@@ -15920,10 +15920,10 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                         {
                             if let Some(reg) = breg() {
                                 let st = block_at_dim(dim, bx, by, bz);
-                                let mut store = live_block_entities()
+                                let mut store = unified_block_entities()
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner());
-                                if let Some(LiveBlockEntity::DecoratedPot(pot)) =
+                                if let Some(BlockEntity::DecoratedPot(pot)) =
                                     store.at(reg, (dim, bx, by, bz), st)
                                 {
                                     pot.item = if stack.0 == 0 || stack.1 == 0 {
@@ -15994,13 +15994,13 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                         {
                             if let Some(reg) = breg() {
                                 let st = block_at_dim(dim, bx, by, bz);
-                                let mut store = live_block_entities()
+                                let mut store = unified_block_entities()
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner());
-                                if let Some(LiveBlockEntity::Crafter(crafter, _)) =
+                                if let Some(BlockEntity::Crafter(entry)) =
                                     store.at(reg, (dim, bx, by, bz), st)
                                 {
-                                    crafter.slots[slot as usize] = if item == 0 || cnt == 0 {
+                                    entry.crafter.slots[slot as usize] = if item == 0 || cnt == 0 {
                                         None
                                     } else {
                                         BlockEntityItem::from_stack(&(item, cnt, comps))
@@ -16029,10 +16029,10 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                             }
                             if let Some(reg) = breg() {
                                 let st = block_at_dim(dim, bx, by, bz);
-                                let mut store = live_block_entities()
+                                let mut store = unified_block_entities()
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner());
-                                if let Some(LiveBlockEntity::DecoratedPot(pot)) =
+                                if let Some(BlockEntity::DecoratedPot(pot)) =
                                     store.at(reg, (dim, bx, by, bz), st)
                                 {
                                     pot.item = if item == 0 || cnt == 0 {

@@ -12795,10 +12795,12 @@ mod m54_entity_proto_perf_tests {
         );
 
         // The bucket the production query now reads agrees with the frame.
-        let indexed = live_block_entities()
+        let indexed: Vec<DimBlockPos> = unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .entries_in_chunk(dim, cx, cz);
+            .iter_in_chunk(dim, cx, cz)
+            .map(|(pos, _)| pos)
+            .collect();
         assert!(
             indexed.contains(&(dim, x, y, z)),
             "the chunk index holds the cell the frame splices"

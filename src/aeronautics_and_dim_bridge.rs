@@ -2774,10 +2774,6 @@ fn adb_restore_block_entity(dim: DimId, pos: [i32; 3], payload: &[u8]) -> bool {
 /// hooks from spilling chest/furnace contents that now belong to the ship.
 fn adb_remove_block_entity_records(dim: DimId, pos: [i32; 3]) {
     let key = (dim, pos[0], pos[1], pos[2]);
-    live_block_entities()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove_entry(key);
     chests()
         .lock()
         .unwrap_or_else(|e| e.into_inner())

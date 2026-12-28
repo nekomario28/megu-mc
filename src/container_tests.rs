@@ -1486,7 +1486,7 @@ mod block_entity_helpers {
         );
     }
     struct LiveWorld {
-        store: LiveBlockEntityStore,
+        store: BlockEntityStore,
         time: u64,
         players: Vec<Arc<Client>>,
         sessions: HashMap<i32, PlayerMechanismSession>,
@@ -1500,7 +1500,7 @@ mod block_entity_helpers {
         fn new() -> Self {
             // One store per statement: a guard written into the struct literal would live
             // until the whole fixture is built, parking every store at once.
-            let store = std::mem::take(&mut *live_block_entities().lock().unwrap_or_else(|e| e.into_inner()));
+            let store = std::mem::take(&mut *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()));
             let time = TICK_IDX.swap(0, Ordering::Relaxed);
             let players = std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner()));
             let sessions = std::mem::take(&mut *player_mechanism_sessions().lock().unwrap_or_else(|e| e.into_inner()));
@@ -1531,6 +1531,8 @@ mod block_entity_helpers {
 
         fn tick_at(&self, age: u64) {
             TICK_IDX.store(age / u64::from(GAME_TICKS_PER_TICK), Ordering::Relaxed);
+            let players = client_snapshot();
+            tick_live_block_entities(&players);
             live_menu_tick();
         }
     }
@@ -1542,7 +1544,7 @@ mod block_entity_helpers {
             }
             world_rng::restore(self.rng);
             TICK_IDX.store(self.time, Ordering::Relaxed);
-            *live_block_entities().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.store);
+            *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.store);
             *clients().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.players);
             *player_mechanism_sessions().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.sessions);
             *drops().lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.drops);
@@ -1554,11 +1556,10 @@ mod block_entity_helpers {
         let key = (dim, x, y, z);
         let (snapshot_state, tag) = live_block_entity_snapshot(key).unwrap();
         let decoded = saved(&tag);
-        assert!(live_block_entities()
+        assert!(unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .entries
-            .remove(&key)
+            .remove(key)
             .is_some());
         assert!(restore_live_block_entity(key, &decoded));
         assert_eq!(
@@ -1624,11 +1625,11 @@ mod block_entity_helpers {
             let key = (DimId::Nether, 91_000 + i as i32, 220, 91_000);
             // Discovery must already have installed the entity before any use or snapshot.
             assert!(
-                live_block_entities()
+                unified_block_entities()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .entries
-                    .contains_key(&key),
+                    .get(key)
+                    .is_some(),
                 "{id}"
             );
             let tag = reload_at(key);
@@ -1680,11 +1681,11 @@ mod block_entity_helpers {
         assert!(live_block_entity_snapshot((DimId::Overworld, x, y, z)).is_none());
         set_block_dim(dim, x, y, z, 0);
         world.tick_at(40);
-        assert!(!live_block_entities()
+        assert!(unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .entries
-            .contains_key(&key));
+            .get(key)
+            .is_none());
         world.place(key, "red_banner");
         assert!(reload_at(key).get("patterns").is_none());
     }

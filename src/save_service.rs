@@ -345,11 +345,6 @@ fn clear_live_world_state_for_load() {
     live_raid_captains().lock().unwrap_or_else(|e| e.into_inner()).clear();
     live_raid_wave_totals().lock().unwrap_or_else(|e| e.into_inner()).clear();
     chests().lock().unwrap_or_else(|e| e.into_inner()).clear();
-    live_block_entities()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .entries
-        .clear();
     unified_block_entities()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -441,9 +436,6 @@ fn collect_block_entity_chunks() -> Vec<DimChunkKey> {
         out.push((dim, x >> 4, z >> 4));
     }
     out.extend(anvil_lock(unified_block_entities()).chunk_keys());
-    for &(dim, x, _, z) in anvil_lock(live_block_entities()).entries.keys() {
-        out.push((dim, x >> 4, z >> 4));
-    }
     for key in anvil_lock(chests()).keys() {
         if let ContainerKey::Block((dim, x, _, z)) = *key {
             out.push((dim, x >> 4, z >> 4));

@@ -5113,7 +5113,6 @@ fn snapshot_chunk_block_entities(dim: DimId, cx: i32, cz: i32) -> Vec<AnvilNbt> 
     // real contents.
     let mut items_at = HashSet::new();
     snapshot_unified_block_entities(dim, cx, cz, &mut by_pos, &mut items_at);
-    snapshot_live_entity_records(dim, cx, cz, &mut by_pos);
     snapshot_chest_records(dim, cx, cz, &mut by_pos, &mut items_at);
     snapshot_command_block_records(dim, cx, cz, &mut by_pos);
     // The pending pass skips those positions, so an imported tag that still
@@ -5128,33 +5127,8 @@ fn snapshot_chunk_block_entities(dim: DimId, cx: i32, cz: i32) -> Vec<AnvilNbt> 
     by_pos.into_values().collect()
 }
 
-/// Merge the live block-entity payloads (`beacon`, `lectern`, …) the export pass
-/// cannot see for one chunk into the position map.
-fn snapshot_live_entity_records(
-    dim: DimId,
-    cx: i32,
-    cz: i32,
-    by_pos: &mut std::collections::BTreeMap<(i32, i32, i32), AnvilNbt>,
-) {
-    // The keys are taken before any payload: `live_block_entity_snapshot` locks
-    // the store itself, and no guard may be held across that call.
-    let keys: Vec<DimBlockPos> = anvil_lock(live_block_entities())
-        .entries
-        .keys()
-        .copied()
-        .filter(|&(d, x, _, z)| d == dim && anvil_in_chunk(cx, cz, x, z))
-        .collect();
-    for key @ (_, x, y, z) in keys {
-        if let Some((_, tag)) = live_block_entity_snapshot(key) {
-            snapshot_put_live_record(by_pos, (x, y, z), tag);
-        }
-    }
-}
-
-/// Merge typed block entities exclusively owned by `unified_block_entities()`
-/// for one chunk into the position map. Families still co-owned by legacy
-/// persistence stores (`live_block_entities`, `snapshot_command_block_records`)
-/// stay on their own snapshot passes until remaining S5-C slices consolidate them.
+/// Merge typed block entities owned by `unified_block_entities()` for one chunk
+/// into the position map in O(chunk) time via the maintained chunk index.
 fn snapshot_unified_block_entities(
     dim: DimId,
     cx: i32,
@@ -5165,15 +5139,11 @@ fn snapshot_unified_block_entities(
     let records: Vec<((i32, i32, i32), AnvilNbt, bool, bool, bool)> = anvil_lock(unified_block_entities())
         .iter_in_chunk(dim, cx, cz)
         .filter(|(_, entity)| {
-            matches!(
+            !matches!(
                 entity,
-                BlockEntity::Bell(_)
-                    | BlockEntity::SculkCatalyst(_)
-                    | BlockEntity::Beehive(_)
-                    | BlockEntity::Conduit(_)
-                    | BlockEntity::Sign(_)
-                    | BlockEntity::BrewingStand(_)
-                    | BlockEntity::Furnace(_)
+                BlockEntity::Container(_)
+                    | BlockEntity::MobSpawner(_)
+                    | BlockEntity::CommandBlock(_)
             )
         })
         .map(|((_, x, y, z), entity)| {

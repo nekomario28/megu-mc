@@ -161,24 +161,6 @@ fn be_dim_tick_state(
     }
     lo ^= n.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     hi ^= n.wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
-    // A trial spawner's wave counts its own mobs from the same snapshot
-    // (`TrialSpawnerData.currentMobs`), so a detected one needs the scan just
-    // like an armed spawner does.
-    if !needs_mobs && !players.is_empty() {
-        needs_mobs = live_trial_spawners()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .keys()
-            .any(|&(spawner_dim, x, y, z)| {
-                spawner_dim == dim
-                    && players.iter().any(|player| {
-                        squared_distance(
-                            *player,
-                            [f64::from(x) + 0.5, f64::from(y) + 0.5, f64::from(z) + 0.5],
-                        ) <= TRIAL_SPAWNER_PLAYER_RANGE.powi(2)
-                    })
-            });
-    }
     ((u128::from(hi) << 64) | u128::from(lo), needs_mobs)
 }
 fn spawner_has_player(
@@ -3310,9 +3292,6 @@ pub(crate) enum WorldBlockEntityInteraction {
     Changed,
     ReturnedItem(String),
     CrafterPulse,
-    /// `VaultBlockEntity$Server.tryInsertKey` accepted the key: the stacks the
-    /// vault's reward table rolled, for the caller to drop at the vault.
-    VaultUnlocked(Vec<crate::chest_loot::LootItem>),
 }
 
 fn lock_world_block_entities() -> std::sync::MutexGuard<'static, BlockEntityStore> {
@@ -3334,95 +3313,110 @@ fn pot_stack_max(item: &str) -> u8 {
 pub(crate) fn register_world_block_entity(
     dim: DimId,
     pos: BlockPos,
-    entity: VanillaBlockEntity,
-) -> Option<VanillaBlockEntity> {
-    lock_world_block_entities()
-        .insert((dim, pos.0, pos.1, pos.2), BlockEntity::from(entity))
-        .and_then(|old| VanillaBlockEntity::try_from(&old).ok())
+    entity: BlockEntity,
+) -> Option<BlockEntity> {
+    lock_world_block_entities().insert((dim, pos.0, pos.1, pos.2), entity)
 }
 
 #[cfg(test)]
 pub(crate) fn remove_world_block_entity(
     dim: DimId,
     pos: BlockPos,
-) -> Option<VanillaBlockEntity> {
-    lock_world_block_entities()
-        .remove((dim, pos.0, pos.1, pos.2))
-        .and_then(|old| VanillaBlockEntity::try_from(&old).ok())
+) -> Option<BlockEntity> {
+    lock_world_block_entities().remove((dim, pos.0, pos.1, pos.2))
 }
 
 /// Read the vanilla comparator output of a stored block entity. Families that
 /// have no analog output report 0, while absent positions return None.
 pub(crate) fn comparator_signal_at_be(dim: DimId, pos: BlockPos) -> Option<u8> {
+    let live_block_id = breg().and_then(|reg| reg.block_id_of(block_at_dim(dim, pos.0, pos.1, pos.2)));
+    let key = (dim, pos.0, pos.1, pos.2);
     let store = lock_world_block_entities();
-    let be_signal = match store.get((dim, pos.0, pos.1, pos.2)) {
-        Some(BlockEntity::BrewingStand(be)) => {
-            if be.menu.slots.iter().any(|s| s.0 != 0 && s.1 > 0) {
-                let slots: Vec<(u32, u32)> = be
-                    .menu
-                    .slots
-                    .iter()
-                    .map(|s| {
-                        let c = u32::from(s.1);
-                        let m = if c == 0 { 1 } else { item_stack_max(s.0, &s.2).max(1) as u32 };
-                        (c, m)
-                    })
-                    .collect();
-                return Some(rs_comparator_signal(&RsAnalogSource::Container {
-                    slots,
-                    num_slots: 5,
-                }));
-            }
-            let stand = &be.stand;
-            let slots: [Option<BeSlotItem>; 5] = std::array::from_fn(|index| match index {
-                0..=2 => stand.bottles[index].map(|potion| {
-                    let name = match potion.form {
-                        PotionForm::Drinkable => "minecraft:potion",
-                        PotionForm::Splash => "minecraft:splash_potion",
-                        PotionForm::Lingering => "minecraft:lingering_potion",
-                    };
-                    (name.to_owned(), 1)
-                }),
-                3 => stand.ingredient.map(|(ingredient, count)| (format!("{ingredient:?}"), count)),
-                _ => (stand.blaze_powder > 0)
-                    .then(|| ("minecraft:blaze_powder".to_owned(), stand.blaze_powder)),
-            });
-            Some(be_container_signal(&slots, 64, pot_stack_max))
-        }
-        Some(BlockEntity::Crafter(be)) => Some(rs_comparator_signal(&RsAnalogSource::Crafter {
-            signal: be.comparator_signal(),
-        })),
-        Some(BlockEntity::Campfire(_)) => Some(0),
-        Some(BlockEntity::Jukebox(be)) => Some(rs_comparator_signal(&RsAnalogSource::Jukebox {
-            song_output: Some(be.comparator_signal()),
-        })),
-        Some(BlockEntity::MobSpawner(_)) => Some(0),
-        Some(BlockEntity::Lectern(be)) => Some(be.comparator_signal()),
-        Some(BlockEntity::ChiseledBookshelf(be)) => Some(be.comparator_signal()),
-        Some(BlockEntity::DecoratedPot(be)) => {
-            Some(be.comparator_signal(be.item_id.as_deref().map_or(64, pot_stack_max)))
-        }
-        Some(BlockEntity::Beacon(_)) => Some(0),
-        Some(BlockEntity::Conduit(_)) => Some(0),
-        Some(BlockEntity::Beehive(be)) => {
-            let fallback = be.comparator_signal();
-            drop(store);
-            let signal = breg()
-                .and_then(|reg| {
-                    let st = block_at_dim(dim, pos.0, pos.1, pos.2);
-                    matches!(reg.name_of(st), "minecraft:beehive" | "minecraft:bee_nest")
-                        .then(|| {
-                            reg.get_prop(st, "honey_level")
-                                .and_then(|value| value.parse::<u8>().ok())
-                                .map(|honey_level| {
-                                    rs_comparator_signal(&RsAnalogSource::Beehive { honey_level })
-                                })
+    let be_signal = match store.get(key) {
+        Some(entity) if store.block_id_of(key).is_none_or(|id| Some(id) == live_block_id) => match entity {
+            BlockEntity::BrewingStand(be) => {
+                if be.menu.slots.iter().any(|s| s.0 != 0 && s.1 > 0) {
+                    let slots: Vec<(u32, u32)> = be
+                        .menu
+                        .slots
+                        .iter()
+                        .map(|s| {
+                            let c = u32::from(s.1);
+                            let m = if c == 0 { 1 } else { item_stack_max(s.0, &s.2).max(1) as u32 };
+                            (c, m)
                         })
-                        .flatten()
-                })
-                .unwrap_or(fallback);
-            return Some(signal);
-        }
+                        .collect();
+                    return Some(rs_comparator_signal(&RsAnalogSource::Container {
+                        slots,
+                        num_slots: 5,
+                    }));
+                }
+                let stand = &be.stand;
+                let slots: [Option<BeSlotItem>; 5] = std::array::from_fn(|index| match index {
+                    0..=2 => stand.bottles[index].map(|potion| {
+                        let name = match potion.form {
+                            PotionForm::Drinkable => "minecraft:potion",
+                            PotionForm::Splash => "minecraft:splash_potion",
+                            PotionForm::Lingering => "minecraft:lingering_potion",
+                        };
+                        (name.to_owned(), 1)
+                    }),
+                    3 => stand.ingredient.map(|(ingredient, count)| (format!("{ingredient:?}"), count)),
+                    _ => (stand.blaze_powder > 0)
+                        .then(|| ("minecraft:blaze_powder".to_owned(), stand.blaze_powder)),
+                });
+                Some(be_container_signal(&slots, 64, pot_stack_max))
+            }
+            BlockEntity::Crafter(be) => Some(rs_comparator_signal(&RsAnalogSource::Crafter {
+                signal: be.crafter.comparator_signal(),
+            })),
+            BlockEntity::Campfire(_)
+            | BlockEntity::MobSpawner(_)
+            | BlockEntity::Beacon(_)
+            | BlockEntity::Conduit(_)
+            | BlockEntity::Banner(_)
+            | BlockEntity::Skull(_)
+            | BlockEntity::Brushable(_)
+            | BlockEntity::TrialSpawner(_)
+            | BlockEntity::Vault(_)
+            | BlockEntity::Jigsaw(_)
+            | BlockEntity::StructureBlock(_) => Some(0),
+            BlockEntity::Jukebox(be) => Some(rs_comparator_signal(&RsAnalogSource::Jukebox {
+                song_output: Some(be.comparator_signal(jukebox_song_for)),
+            })),
+            BlockEntity::Lectern(be) => Some(be.lectern.comparator_signal().clamp(0, 15) as u8),
+            BlockEntity::ChiseledBookshelf(be) => Some(be.comparator_signal()),
+            BlockEntity::DecoratedPot(be) => {
+                let limit = be
+                    .item
+                    .as_ref()
+                    .and_then(BlockEntityItem::to_stack)
+                    .map(|stack| stack_max_of(&stack) as u8)
+                    .or_else(|| be.item.as_ref().map(|it| pot_stack_max(&it.id.to_string())))
+                    .unwrap_or(64);
+                Some(be.comparator_signal(limit))
+            }
+            BlockEntity::Beehive(be) => {
+                let fallback = be.comparator_signal();
+                drop(store);
+                let signal = breg()
+                    .and_then(|reg| {
+                        let st = block_at_dim(dim, pos.0, pos.1, pos.2);
+                        matches!(reg.name_of(st), "minecraft:beehive" | "minecraft:bee_nest")
+                            .then(|| {
+                                reg.get_prop(st, "honey_level")
+                                    .and_then(|value| value.parse::<u8>().ok())
+                                    .map(|honey_level| {
+                                        rs_comparator_signal(&RsAnalogSource::Beehive { honey_level })
+                                    })
+                            })
+                            .flatten()
+                    })
+                    .unwrap_or(fallback);
+                return Some(signal);
+            }
+            _ => None,
+        },
         _ => None,
     };
     drop(store);
@@ -3459,88 +3453,56 @@ pub(crate) fn comparator_signal_at_be(dim: DimId, pos: BlockPos) -> Option<u8> {
 /// inserts or extracts one item per call. A crafter with None + Some(slot)
 /// toggles that slot, while Some("powered")/Some("unpowered") updates its
 /// redstone state and reports the rising-edge pulse exactly once.
-///
-/// The trial-chamber pair answers here too, before the P5e store is consulted:
-/// a `minecraft:vault` insert and a `minecraft:trial_spawner` touch both live in
-/// [`interact_trial_chamber_block`]. The acting player's UUID is `None` on this
-/// entry point, which is why the per-UUID vault gate lives on
-/// [`interact_world_block_entity_for`].
 pub(crate) fn interact_world_block_entity(
     dim: DimId,
     pos: BlockPos,
     actor_item: Option<&str>,
     slot_hint: Option<usize>,
 ) -> Option<WorldBlockEntityInteraction> {
-    interact_world_block_entity_for(dim, pos, actor_item, slot_hint, None)
-}
-
-/// [`interact_world_block_entity`] with the acting player's UUID, which a
-/// `minecraft:vault` needs: `VaultServerData.hasRewardedPlayer` refuses a second
-/// reward to the same UUID, and an insert that cannot name its player is
-/// refused rather than granted (see [`note_trial_vault_needs_player_uuid`]).
-pub(crate) fn interact_world_block_entity_for(
-    dim: DimId,
-    pos: BlockPos,
-    actor_item: Option<&str>,
-    slot_hint: Option<usize>,
-    player_uuid: Option<[u8; 16]>,
-) -> Option<WorldBlockEntityInteraction> {
-    if let Some(result) = interact_trial_chamber_block(dim, pos, player_uuid, actor_item) {
-        return Some(result);
-    }
     let mut store = lock_world_block_entities();
     let be = store.get_mut((dim, pos.0, pos.1, pos.2))?;
-    // Chiseled-bookshelf mutations rebuild every `slot_N_occupied` blockstate
-    // prop; the write happens after the registry guard drops so the world
-    // store is never taken while it is held.
     let mut bookshelf_sync = false;
     let mut beehive_harvested = false;
     let mut angered_bees: Vec<BeeOccupant> = Vec::new();
     let result = match be {
-        BlockEntity::Lectern(lectern) => match actor_item {
-            Some(book) if lectern.book_item.is_none() && matches!(
-                vanilla_id_path(book),
-                "writable_book" | "written_book"
-            ) => {
-                lectern.book_item = Some(book.to_string());
-                lectern.page = 0;
-                // Page count must come from the item's content when available.
-                lectern.total_pages = lectern.total_pages.max(1);
-                Some(WorldBlockEntityInteraction::Changed)
-            }
-            None if lectern.book_item.is_some() => {
-                if let Some(page) = slot_hint {
-                    lectern.set_page(i32::try_from(page).unwrap_or(i32::MAX))
-                        .then_some(WorldBlockEntityInteraction::Changed)
-                } else {
-                    lectern.page = 0;
-                    lectern.total_pages = 0;
-                    lectern.book_item.take().map(WorldBlockEntityInteraction::ReturnedItem)
+        BlockEntity::Lectern(entry) => {
+            let lectern = &mut entry.lectern;
+            match actor_item {
+                Some(book) => {
+                    let mut held = BlockEntityItem::new(book, 1);
+                    lectern.place(&mut held).then_some(WorldBlockEntityInteraction::Changed)
                 }
+                None if lectern.book.is_some() => {
+                    if let Some(page) = slot_hint {
+                        lectern
+                            .set_page(i32::try_from(page).unwrap_or(i32::MAX))
+                            .then_some(WorldBlockEntityInteraction::Changed)
+                    } else {
+                        lectern
+                            .take_book()
+                            .map(|b| WorldBlockEntityInteraction::ReturnedItem(b.id.to_string()))
+                    }
+                }
+                _ => None,
             }
-            _ => None,
-        },
+        }
         BlockEntity::ChiseledBookshelf(shelf) => {
             let slot = slot_hint?;
             let outcome = match actor_item {
-                Some(book) if matches!(
-                    vanilla_id_path(book),
-                    "book" | "writable_book" | "written_book" | "enchanted_book"
-                ) => shelf.insert_book(slot, book)
-                    .then_some(WorldBlockEntityInteraction::Changed),
-                None => shelf.remove_book(slot).map(WorldBlockEntityInteraction::ReturnedItem),
-                _ => None,
+                Some(book) => {
+                    let mut held = BlockEntityItem::new(book, 1);
+                    shelf
+                        .insert_book(slot, &mut held)
+                        .then_some(WorldBlockEntityInteraction::Changed)
+                }
+                None => shelf
+                    .remove_book(slot)
+                    .map(|b| WorldBlockEntityInteraction::ReturnedItem(b.id.path().to_string())),
             };
             bookshelf_sync |= outcome.is_some();
             outcome
         }
         BlockEntity::Beehive(hive) => {
-            // `BeehiveBlock.useItemOn`: shears or a glass bottle at honey
-            // level 5 harvests; the harvest calls `emptyAllLivingFromHive`,
-            // whose anger gate is `!isSedated()` — i.e.
-            // `CampfireBlock.isSmokeyPos` scanning below the hive, not just
-            // the block directly underneath. The `campfire_below` parameter
-            // of the harvest helpers receives that `isSedated` reading.
             let sedated = breg().is_some_and(|reg| hive_is_sedated(reg, dim, pos));
             let harvest = match actor_item.map(vanilla_id_path) {
                 Some("shears") => hive.harvest_shears(sedated),
@@ -3549,9 +3511,6 @@ pub(crate) fn interact_world_block_entity_for(
             };
             beehive_harvested |= harvest.is_some();
             harvest.map(|harvest| {
-                // The yield count and the released/angered occupants are part
-                // of the harvest contract; the interaction channel carries
-                // only the item id to the caller.
                 let BeehiveHarvest {
                     item,
                     count,
@@ -3568,42 +3527,36 @@ pub(crate) fn interact_world_block_entity_for(
         BlockEntity::DecoratedPot(pot) => match actor_item {
             Some(item) if !item.is_empty() => {
                 let stack_max = pot_stack_max(item);
-                if pot.item_id.as_deref().is_some_and(|stored| stored != item)
-                    || pot.item_count >= stack_max
-                {
-                    None
-                } else {
-                    pot.item_id.get_or_insert_with(|| item.to_string());
-                    pot.item_count += 1;
-                    Some(WorldBlockEntityInteraction::Changed)
-                }
-            }
-            None if pot.item_count > 0 => {
-                pot.item_count -= 1;
-                let returned = pot.item_id.clone()?;
-                if pot.item_count == 0 {
-                    pot.item_id = None;
-                }
-                Some(WorldBlockEntityInteraction::ReturnedItem(returned))
-            }
-            _ => None,
-        },
-        BlockEntity::Crafter(crafter) => match actor_item {
-            None => {
-                let slot = slot_hint?;
-                crafter.set_slot_disabled(slot, !crafter.slot_disabled(slot))
+                let mut held = BlockEntityItem::new(item, 1);
+                pot.insert(&mut held, stack_max)
                     .then_some(WorldBlockEntityInteraction::Changed)
             }
-            Some("powered" | "minecraft:powered") => crafter
-                .set_powered(true)
-                .then_some(WorldBlockEntityInteraction::CrafterPulse),
-            Some("unpowered" | "minecraft:unpowered") => {
-                let was_powered = crafter.triggered;
-                crafter.set_powered(false);
-                was_powered.then_some(WorldBlockEntityInteraction::Changed)
+            None => {
+                let taken = BlockEntityItem::take(&mut pot.item, 1)?;
+                Some(WorldBlockEntityInteraction::ReturnedItem(taken.id.to_string()))
             }
             _ => None,
         },
+        BlockEntity::Crafter(entry) => {
+            let crafter = &mut entry.crafter;
+            match actor_item {
+                None => {
+                    let slot = slot_hint?;
+                    crafter
+                        .set_slot_disabled(slot, !crafter.slot_disabled(slot))
+                        .then_some(WorldBlockEntityInteraction::Changed)
+                }
+                Some("powered" | "minecraft:powered") => crafter
+                    .set_powered(true)
+                    .map(|_| WorldBlockEntityInteraction::CrafterPulse),
+                Some("unpowered" | "minecraft:unpowered") => {
+                    let was_powered = crafter.triggered;
+                    let _ = crafter.set_powered(false);
+                    was_powered.then_some(WorldBlockEntityInteraction::Changed)
+                }
+                _ => None,
+            }
+        }
         _ => None,
     };
     drop(store);
@@ -3646,429 +3599,6 @@ pub(crate) fn interact_world_block_entity_for(
         update_neighbour_for_output_signal(dim, pos);
     }
     result
-}
-
-// ---------------------------------------------------------------------------
-// Trial chambers (1.21.1): live `minecraft:vault` and `minecraft:trial_spawner`
-// state.
-//
-// Neither family has a `VanillaBlockEntity` variant — that enum is owned by
-// `src/block_entity.rs` — so their runtime state lives in a dimension-scoped
-// registry here instead of the P5e store. It is created by
-// [`register_trial_chamber_block`] (the interaction path today; structure
-// placement and save restore next), advanced by [`tick_trial_chambers`] from
-// the same `tick_world_block_entities` pass as the P5e families, and every
-// reward stack is rolled by `chest_loot`'s loot engine.
-// ---------------------------------------------------------------------------
-
-/// `VaultBlock`'s registry name.
-const VAULT_BLOCK_ID: &str = "minecraft:vault";
-/// `TrialSpawnerBlock`'s registry name.
-const TRIAL_SPAWNER_BLOCK_ID: &str = "minecraft:trial_spawner";
-/// `TrialSpawner`'s default `requiredPlayerRange`: the radius a trial spawner
-/// detects players in.
-const TRIAL_SPAWNER_PLAYER_RANGE: f64 = 14.0;
-/// `TrialSpawnerConfig.DEFAULT` `spawnRange`: the horizontal radius a wave mob
-/// spawns in around its spawner.
-const TRIAL_SPAWNER_SPAWN_RANGE: f64 = 4.0;
-/// `TrialSpawner.MAX_MOB_TRACKING_DISTANCE`: a wave mob farther than this from
-/// its spawner is untracked (`shouldMobBeUntracked`).
-const TRIAL_SPAWNER_TRACK_DISTANCE: f64 = 47.0;
-/// `VaultConfig`'s default ranges: the vault activates for a player inside
-/// `activationRange` and deactivates once they pass `deactivationRange`.
-const VAULT_ACTIVATION_RANGE: f64 = structure_template::VAULT_DEFAULT_ACTIVATION_RANGE;
-const VAULT_DEACTIVATION_RANGE: f64 = structure_template::VAULT_DEFAULT_DEACTIVATION_RANGE;
-
-/// One live trial spawner: the wave machine plus the entity its
-/// `normal_config.spawn_potentials` names. `spawn_potential` is `None` until a
-/// caller that parsed the block entity's config registers it; such a spawner
-/// detects players and starts its wave but spawns nothing, and says so once.
-struct LiveTrialSpawner {
-    state: TrialSpawnerState,
-    spawn_potential: Option<String>,
-}
-
-/// Ceiling on each live trial-chamber store below. Both are keyed by block
-/// position and normally bounded by `register_trial_chamber_block` /
-/// `remove_trial_chamber_block` following block set/break, plus the per-tick
-/// sweep that drops positions whose block is gone; this is the defensive
-/// backstop for a world that streams more chambers than one sweep has visited.
-/// An evicted position re-registers on its next block update.
-const MAX_LIVE_TRIAL_CHAMBERS: usize = 65_536;
-
-/// Enforce [`MAX_LIVE_TRIAL_CHAMBERS`] on one trial-chamber store by evicting
-/// arbitrary excess positions (`HashMap` order is unspecified, so which one goes
-/// is not a promise).
-fn evict_excess_trial_chambers<V>(map: &mut HashMap<DimBlockPos, V>) {
-    while map.len() > MAX_LIVE_TRIAL_CHAMBERS {
-        let Some(pos) = map.keys().next().copied() else {
-            break;
-        };
-        map.remove(&pos);
-    }
-}
-
-fn live_trial_vaults(
-) -> &'static Mutex<HashMap<DimBlockPos, crate::chest_loot::TrialVaultState>> {
-    static VAULTS: OnceLock<Mutex<HashMap<DimBlockPos, crate::chest_loot::TrialVaultState>>> =
-        OnceLock::new();
-    VAULTS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn live_trial_spawners() -> &'static Mutex<HashMap<DimBlockPos, LiveTrialSpawner>> {
-    static SPAWNERS: OnceLock<Mutex<HashMap<DimBlockPos, LiveTrialSpawner>>> = OnceLock::new();
-    SPAWNERS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn squared_distance(a: [f64; 3], b: [f64; 3]) -> f64 {
-    (0..3).map(|axis| (a[axis] - b[axis]).powi(2)).sum()
-}
-
-/// `VaultBlock.OMINOUS` / `TrialSpawnerBlock.OMINOUS`: the block state property
-/// that selects the ominous key and reward table, never a field this file owns.
-fn trial_chamber_ominous(reg: &crate::block_registry::BReg, state: u32) -> bool {
-    reg.get_prop(state, "ominous").as_deref() == Some("true")
-}
-
-/// Write a trial-chamber block state property (`vault_state` /
-/// `trial_spawner_state`) back to the world when it changes, exactly as
-/// `setVaultState`/`setState` do through `ServerLevel.setBlock`.
-fn set_trial_chamber_state_prop(
-    dim: DimId,
-    (x, y, z): BlockPos,
-    reg: &crate::block_registry::BReg,
-    state: u32,
-    prop: &str,
-    value: &str,
-) {
-    if reg.get_prop(state, prop).as_deref() == Some(value) {
-        return;
-    }
-    let next = reg.with_prop(state, prop, value);
-    if next == state {
-        return;
-    }
-    set_block_dim(dim, x, y, z, next);
-    note_block_update_dim(dim, x, y, z, next);
-}
-
-/// `ServerLevel.setBlock`'s block-entity creation for the trial-chamber pair: a
-/// live state for `pos` when the block there is a vault or a trial spawner.
-///
-/// `spawn_potential` is the `normal_config.spawn_potentials` entity a structure
-/// placement or a save restore parsed. `None` leaves a trial spawner's wave
-/// unable to spawn, which [`tick_trial_chambers`] reports instead of
-/// substituting a mob of its own.
-///
-/// Returns whether `pos` holds one of the two blocks.
-pub(crate) fn register_trial_chamber_block(
-    dim: DimId,
-    (x, y, z): BlockPos,
-    spawn_potential: Option<&str>,
-) -> bool {
-    let Some(reg) = breg() else {
-        return false;
-    };
-    let key = (dim, x, y, z);
-    let state = block_at_dim(dim, x, y, z);
-    let name = reg.name_of(state);
-    if name == VAULT_BLOCK_ID {
-        {
-            let mut vaults = live_trial_vaults()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            vaults.entry(key).or_insert_with(|| {
-                crate::chest_loot::TrialVaultState::new(trial_chamber_ominous(reg, state))
-            });
-            evict_excess_trial_chambers(&mut vaults);
-        }
-        return true;
-    }
-    if name != TRIAL_SPAWNER_BLOCK_ID {
-        return false;
-    }
-    let mut spawners = live_trial_spawners()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let spawner = spawners.entry(key).or_insert_with(|| LiveTrialSpawner {
-        state: TrialSpawnerState::new(),
-        spawn_potential: None,
-    });
-    // A later registration may fill in the config a first one did not know.
-    if spawner.spawn_potential.is_none() {
-        spawner.spawn_potential = spawn_potential.map(str::to_owned);
-    }
-    evict_excess_trial_chambers(&mut spawners);
-    true
-}
-
-/// Forget a trial-chamber block (broken, or replaced by another block).
-pub(crate) fn remove_trial_chamber_block(dim: DimId, (x, y, z): BlockPos) -> bool {
-    let key = (dim, x, y, z);
-    let vault = live_trial_vaults()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&key)
-        .is_some();
-    let spawner = live_trial_spawners()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&key)
-        .is_some();
-    vault || spawner
-}
-
-/// The eject roll's seed: the block-entity clock mixed with the position, so a
-/// vault's reward needs no caller-supplied randomness and stays reproducible
-/// per (tick, vault).
-fn trial_chamber_seed(dim: DimId, (x, y, z): BlockPos) -> i64 {
-    let mut hash = (u64::from(dim.raw()) << 48) ^ 0x9E37_79B9_7F4A_7C15;
-    hash = hash.wrapping_mul(31).wrapping_add(u64::from(x as u32));
-    hash = hash.wrapping_mul(31).wrapping_add(u64::from(y as u32));
-    hash = hash.wrapping_mul(31).wrapping_add(u64::from(z as u32));
-    hash = hash
-        .wrapping_mul(31)
-        .wrapping_add(live_block_entity_time() as u64);
-    hash as i64
-}
-
-/// One line the first time a vault insert arrives without the acting player's
-/// UUID. Vanilla's gate is per-UUID (`VaultServerData.rewardedPlayers`), so an
-/// insert that cannot name its player is refused instead of being granted to
-/// everybody who asks.
-fn note_trial_vault_needs_player_uuid() {
-    static ONCE: OnceLock<()> = OnceLock::new();
-    if ONCE.set(()).is_ok() {
-        eprintln!(
-            "megu-server: vault insert without the acting player's UUID; the one-time \
-             per-player gate cannot be answered, so the key is not consumed"
-        );
-    }
-}
-
-/// One line the first time a trial spawner's wave finds no registered
-/// `spawn_potentials` entity, the structure-side fact a placement or save
-/// restore has to supply.
-fn note_trial_spawner_without_potential(pos: BlockPos) {
-    static ONCE: OnceLock<()> = OnceLock::new();
-    if ONCE.set(()).is_ok() {
-        eprintln!(
-            "megu-server: trial spawner at {pos:?} has no registered `spawn_potentials` \
-             entity; its wave tracks players but spawns nothing — register the block entity \
-             config to spawn"
-        );
-    }
-}
-
-/// `VaultBlock`'s use handler: insert `actor_item` as the vault's key for
-/// `player_uuid`.
-///
-/// Returns `Some(VaultUnlocked(stacks))` when the key matched and the reward
-/// table rolled, `Some(Changed)` for a refused insert (wrong key, or this
-/// player already took this vault's reward) and for a right-clicked trial
-/// spawner, and `None` when `pos` holds neither block.
-fn interact_trial_chamber_block(
-    dim: DimId,
-    pos: BlockPos,
-    player_uuid: Option<[u8; 16]>,
-    actor_item: Option<&str>,
-) -> Option<WorldBlockEntityInteraction> {
-    let reg = breg()?;
-    let block_state = block_at_dim(dim, pos.0, pos.1, pos.2);
-    let name = reg.name_of(block_state);
-    if name == TRIAL_SPAWNER_BLOCK_ID {
-        return register_trial_chamber_block(dim, pos, None)
-            .then_some(WorldBlockEntityInteraction::Changed);
-    }
-    if name != VAULT_BLOCK_ID {
-        return None;
-    }
-    register_trial_chamber_block(dim, pos, None);
-    // `VaultBlockEntity$Server.tick` activates a vault for any player inside
-    // `activationRange`, and `canEjectReward` refuses while the state is
-    // `inactive`. The acting player reached the block, so they are in range: the
-    // activation that tick would have written is applied before the insert.
-    set_trial_chamber_state_prop(dim, pos, reg, block_state, "vault_state", "active");
-    let Some(key) = actor_item else {
-        return Some(WorldBlockEntityInteraction::Changed);
-    };
-    let Some(player_uuid) = player_uuid else {
-        note_trial_vault_needs_player_uuid();
-        return Some(WorldBlockEntityInteraction::Changed);
-    };
-    let seed = trial_chamber_seed(dim, pos);
-    let mut vaults = live_trial_vaults()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let vault = vaults.get_mut(&(dim, pos.0, pos.1, pos.2))?;
-    Some(match vault.unlock_and_roll(player_uuid, key, seed) {
-        Some(items) => WorldBlockEntityInteraction::VaultUnlocked(items),
-        None => WorldBlockEntityInteraction::Changed,
-    })
-}
-
-/// The trial-chamber half of the block-entity tick.
-///
-/// Vaults get the activation resync `VaultBlockEntity$Server.tick` performs
-/// (`vault_state` follows the nearest player between `activationRange` and
-/// `deactivationRange`). Trial spawners run the wave: detect players, spawn up
-/// to the simultaneous cap, untrack mobs that died, and eject the wave reward
-/// through `chest_loot` once every committed mob is gone.
-///
-/// A `Spawn` event does not hand the new entity's id back to this pass, so the
-/// wave re-counts live mobs of its own type inside
-/// `MAX_MOB_TRACKING_DISTANCE` instead of holding entity ids — the same
-/// "untracked once out of range" rule vanilla applies, without per-entity
-/// identity.
-fn tick_trial_chambers(
-    dim: DimId,
-    nearby_players: &[[f64; 3]],
-    live_mobs: &[LiveMobSnapshot],
-    reg: Option<&crate::block_registry::BReg>,
-    rng: &mut WorldMechanismLcg,
-    events: &mut Vec<WorldBlockEntityEvent>,
-) {
-    let Some(reg) = reg else {
-        return;
-    };
-    // Vaults: activation resync, then drop the ones whose block is gone.
-    {
-        let vaults = live_trial_vaults()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut stale: Vec<DimBlockPos> = Vec::new();
-        for &(vault_dim, x, y, z) in vaults.keys() {
-            if vault_dim != dim {
-                continue;
-            }
-            let pos = (x, y, z);
-            let state = block_at_dim(dim, x, y, z);
-            if reg.name_of(state) != VAULT_BLOCK_ID {
-                stale.push((dim, x, y, z));
-                continue;
-            }
-            let center = [f64::from(x) + 0.5, f64::from(y) + 0.5, f64::from(z) + 0.5];
-            let nearest = nearby_players
-                .iter()
-                .map(|player| squared_distance(*player, center))
-                .fold(f64::INFINITY, f64::min);
-            let vault_state = reg.get_prop(state, "vault_state");
-            if matches!(vault_state.as_deref(), Some("unlocking" | "ejecting")) {
-                continue;
-            }
-            let active = vault_state.as_deref() != Some("inactive");
-            if !active && nearest <= VAULT_ACTIVATION_RANGE.powi(2) {
-                set_trial_chamber_state_prop(dim, pos, reg, state, "vault_state", "active");
-            } else if active && nearest > VAULT_DEACTIVATION_RANGE.powi(2) {
-                set_trial_chamber_state_prop(dim, pos, reg, state, "vault_state", "inactive");
-            }
-        }
-        drop(vaults);
-        for (stale_dim, x, y, z) in stale {
-            remove_trial_chamber_block(stale_dim, (x, y, z));
-        }
-    }
-
-    let keys: Vec<DimBlockPos> = {
-        let spawners = live_trial_spawners()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut keys: Vec<DimBlockPos> = spawners
-            .keys()
-            .copied()
-            .filter(|&(spawner_dim, ..)| spawner_dim == dim)
-            .collect();
-        // Deterministic order: the RNG draws must not follow `HashMap` order.
-        keys.sort_unstable();
-        keys
-    };
-    if keys.is_empty() {
-        return;
-    }
-    let mut spawners = live_trial_spawners()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    for key in keys {
-        let (_, x, y, z) = key;
-        let pos = (x, y, z);
-        let state = block_at_dim(dim, x, y, z);
-        if reg.name_of(state) != TRIAL_SPAWNER_BLOCK_ID {
-            spawners.remove(&key);
-            continue;
-        }
-        let center = [f64::from(x) + 0.5, f64::from(y) + 0.5, f64::from(z) + 0.5];
-        let detected = nearby_players
-            .iter()
-            .filter(|player| squared_distance(**player, center) <= TRIAL_SPAWNER_PLAYER_RANGE.powi(2))
-            .count();
-        let Some(spawner) = spawners.get_mut(&key) else {
-            continue;
-        };
-        // `TrialSpawnerData.tryDetectPlayers`: the scan replaces the detected set
-        // and an omen carrier flips the trial ominous (the `ominous` block state).
-        spawner
-            .state
-            .observe_players(detected, trial_chamber_ominous(reg, state));
-        spawner.state.tick();
-        if detected == 0 {
-            continue;
-        }
-        let Some(potential) = spawner.spawn_potential.clone() else {
-            note_trial_spawner_without_potential(pos);
-            continue;
-        };
-        // Wave mobs still inside the tracking radius are alive; the rest of the
-        // committed wave counts as killed.
-        let alive = live_mobs
-            .iter()
-            .filter(|mob| mob.alive)
-            .filter(|mob| {
-                entity_spec_by_id(mob.etype).is_some_and(|spec| spec.name == potential.as_str())
-            })
-            .filter(|mob| squared_distance(mob.pos, center) <= TRIAL_SPAWNER_TRACK_DISTANCE.powi(2))
-            .count() as u32;
-        let spawned = spawner.state.spawned_count();
-        let killed = spawned.saturating_sub(alive);
-        if killed > spawner.state.killed_count() {
-            spawner
-                .state
-                .record_killed(killed - spawner.state.killed_count());
-        }
-        if spawner.state.wave_complete() {
-            let seed = trial_chamber_seed(dim, pos);
-            let ejected = spawner.state.finish_wave(seed);
-            for (index, item) in ejected.iter().enumerate() {
-                // `Cooked` carries one item, so a stack of `count` ejects that
-                // many events (`main.rs` materializes one entity each).
-                for _ in 0..item.count.max(1) {
-                    events.push(WorldBlockEntityEvent::Cooked {
-                        pos,
-                        slot: index,
-                        item: item.item.clone(),
-                    });
-                }
-            }
-            continue;
-        }
-        let to_spawn = spawner.state.mobs_to_spawn();
-        for _ in 0..to_spawn {
-            let offset = |rng: &mut WorldMechanismLcg| {
-                let a = f64::from(rng.next_bits(24)) / f64::from(1 << 24);
-                (a * 2.0 - 1.0) * TRIAL_SPAWNER_SPAWN_RANGE
-            };
-            let location = [
-                center[0] + offset(rng),
-                f64::from(y) + f64::from(rng.next_int(3)) - 1.0,
-                center[2] + offset(rng),
-            ];
-            events.push(WorldBlockEntityEvent::Spawn {
-                pos,
-                entity_id: potential.clone(),
-                location,
-            });
-        }
-        spawner.state.record_spawned(to_spawn);
-    }
 }
 
 /// Vanilla keeps `honey_level` on the beehive/bee-nest blockstate
@@ -4157,29 +3687,24 @@ fn cached_be_tick_positions(
 
 fn tick_campfire(
     dim: DimId,
-    fire: &mut CampfireBlockEntity,
+    fire: &mut Campfire,
     lit: bool,
     pos: BlockPos,
     events: &mut Vec<WorldBlockEntityEvent>,
 ) {
-    if !lit && fire.slots.iter().flatten().all(|(_, elapsed, _)| *elapsed == 0) {
+    if !lit && fire.cooking_times.iter().all(|&elapsed| elapsed == 0) {
         return;
     }
-    for (slot, input) in fire.tick(lit) {
-        let cooked = BlockEntityItem::new(&input, 1).and_then(|item| live_campfire_result(&item));
-        if let Some(item) = cooked {
+    for (slot, output, had_recipe) in fire.tick_indexed(lit, live_campfire_result, |_| true) {
+        if had_recipe {
             events.push(WorldBlockEntityEvent::Cooked {
                 pos,
                 slot,
-                item: item.id.to_string(),
+                item: output.id.to_string(),
             });
-            continue;
-        }
-        // `CampfireBlockEntity.cookTick`: the finished stack is the recipe
-        // result when a campfire recipe exists and the raw input otherwise, and
-        // either way it is dropped as an item entity — it is never put back into
-        // the cooking slot.
-        if let Some(item) = name_to_item(&input) {
+        } else if let Some(item) = output.to_stack() {
+            // Vanilla `CampfireBlockEntity.cookTick` drops the raw item when a
+            // recipe disappeared after placement.
             drop_live_stack_dim(
                 dim,
                 (
@@ -4187,7 +3712,7 @@ fn tick_campfire(
                     f64::from(pos.1) + 0.5,
                     f64::from(pos.2) + 0.5,
                 ),
-                (item, 1, Vec::new()),
+                item,
             );
         }
     }
@@ -4582,7 +4107,7 @@ fn tick_world_block_entities_inner(
     world_tick: u64,
     nearby_players: &[[f64; 3]],
     rand_seed: u64,
-    tick_brewing: bool,
+    tick_managed: bool,
 ) -> Vec<WorldBlockEntityEvent> {
     let mut store = lock_world_block_entities();
     if store.is_empty() {
@@ -4649,13 +4174,12 @@ fn tick_world_block_entities_inner(
         let pos = (x, y, z);
         let Some(entity) = store.get_mut((dim, x, y, z)) else { continue };
         let idle = match &*entity {
-            BlockEntity::Campfire(fire) => fire.slots.iter().all(Option::is_none),
-            BlockEntity::BrewingStand(be) => !tick_brewing || brewing_inert(&be.stand),
+            BlockEntity::Campfire(fire) => !tick_managed || fire.slots.iter().all(Option::is_none),
+            BlockEntity::BrewingStand(be) => !tick_managed || brewing_inert(&be.stand),
             BlockEntity::MobSpawner(_) => nearby_players.is_empty(),
-            BlockEntity::Jukebox(jukebox) => {
-                jukebox.record_item.is_none() || jukebox.ticks_since_song_started == u64::MAX
-            }
-            BlockEntity::Beacon(_) => !world_tick.is_multiple_of(80),
+            BlockEntity::Jukebox(jukebox) => !tick_managed || !jukebox.is_playing(),
+            BlockEntity::Crafter(_) => !tick_managed,
+            BlockEntity::Beacon(_) => !tick_managed || !world_tick.is_multiple_of(80),
             BlockEntity::Conduit(_) => !ConduitState::rescan_due(world_tick as i64),
             _ => false,
         };
@@ -4714,30 +4238,21 @@ fn tick_world_block_entities_inner(
                 spawner.reset_delay(random);
             }
             BlockEntity::Jukebox(jukebox) => {
-                jukebox.ticks_since_song_started += 1;
+                let _ = jukebox.tick();
             }
-            BlockEntity::Crafter(crafter) => {
-                scratch.crafter_power.push((pos, crafter.triggered));
+            BlockEntity::Crafter(entry) => {
+                scratch.crafter_power.push((pos, entry.crafter.triggered));
             }
             BlockEntity::Beacon(beacon) => {
                 let Some(reg) = reg else { continue };
-                // `BeaconBlockEntity.updateBase`: the pyramid depth is independent
-                // of the beam, so a roofed beacon keeps its buff tier here. Only
-                // the 80-tick effect application below is gated on the beam.
-                beacon.levels = beacon_pyramid_levels(y, dim.min_y(), |dx, dy, dz| {
+                beacon.levels = i32::from(beacon_pyramid_levels(y, dim.min_y(), |dx, dy, dz| {
                     let state = block_at_dim(dim, x + dx, y + dy, z + dz);
                     beacon_base_block(reg, state)
-                });
-                if beacon.levels == 0 || beacon.primary_effect.is_none() || nearby_players.is_empty() {
+                }));
+                let Some(primary) = beacon.primary else { continue };
+                if beacon.levels == 0 || nearby_players.is_empty() {
                     continue;
                 }
-                // `BeaconBlockEntity.tick` applies the powers only while
-                // `!beamSections.isEmpty()`: the beam scan starts at the beacon
-                // block itself (a white `BeaconBeamBlock`), climbs through cells
-                // whose light block is below 15 or that are bedrock, and clears
-                // the section list on the first other opaque block. A blocked
-                // beam therefore suppresses the effect pass without touching
-                // `levels`.
                 let beam_unobstructed = (y + 1..dim.min_y() + dim.height()).all(|above| {
                     let state = block_at_dim(dim, x, above, z);
                     reg.opacity_of(state) < 15 || reg.name_of(state) == "minecraft:bedrock"
@@ -4745,25 +4260,29 @@ fn tick_world_block_entities_inner(
                 if !beam_unobstructed {
                     continue;
                 }
-                let (primary, secondary) = beacon.active_effects();
-                let radius_sq = f64::from(beacon.effect_range()).powi(2);
+                let secondary = if beacon.levels >= 4 { beacon.secondary } else { None };
+                let radius_sq = f64::from(beacon.levels.clamp(0, 4) * 10 + 10).powi(2);
+                let duration_ticks = (9 + beacon.levels.clamp(0, 4) * 2) * 20;
                 for (player, at) in nearby_players.iter().enumerate() {
                     let distance_sq = (at[0] - f64::from(x) - 0.5).powi(2)
                         + (at[1] - f64::from(y) - 0.5).powi(2)
                         + (at[2] - f64::from(z) - 0.5).powi(2);
                     if distance_sq > radius_sq { continue; }
-                    if let Some(effect) = &primary {
-                        events.push(WorldBlockEntityEvent::BeaconEffect {
-                            pos, player, effect: effect.clone(),
-                            amplifier: u8::from(secondary.as_ref() == Some(effect)),
-                            duration_ticks: beacon.effect_duration_ticks(),
-                        });
-                    }
-                    if let Some(effect) = &secondary {
-                        if primary.as_ref() != Some(effect) {
+                    events.push(WorldBlockEntityEvent::BeaconEffect {
+                        pos,
+                        player,
+                        effect: primary.id().into(),
+                        amplifier: u8::from(secondary == Some(primary)),
+                        duration_ticks,
+                    });
+                    if let Some(sec) = secondary {
+                        if sec != primary {
                             events.push(WorldBlockEntityEvent::BeaconEffect {
-                                pos, player, effect: effect.clone(), amplifier: 0,
-                                duration_ticks: beacon.effect_duration_ticks(),
+                                pos,
+                                player,
+                                effect: sec.id().into(),
+                                amplifier: 0,
+                                duration_ticks,
                             });
                         }
                     }
@@ -4969,18 +4488,6 @@ fn tick_world_block_entities_inner(
             interact_world_block_entity(dim, pos, Some(action), None);
         }
     }
-    // Trial chambers: their live registry is separate from the
-    // `VanillaBlockEntity` store, so the pass rides this tick instead of a
-    // second call site. It reads the same player and mob snapshots the P5e arms
-    // use and appends its own `Spawn`/`Cooked` events.
-    tick_trial_chambers(
-        dim,
-        nearby_players,
-        &scratch.live_mobs,
-        reg,
-        &mut rng,
-        &mut events,
-    );
     scratch.live_mobs.clear();
     scratch.crafter_power.clear();
     bound_vec_scratch(&mut scratch.live_mobs);
@@ -4989,362 +4496,63 @@ fn tick_world_block_entities_inner(
     events
 }
 
-#[cfg(all(test, megu_vanilla_data))]
-mod trial_chamber_tests {
-    use super::*;
-
-    fn uuid(seed: u8) -> [u8; 16] {
-        let mut id = [0u8; 16];
-        id[15] = seed;
-        id
-    }
-
-    /// Place `name` at `pos` and return the block state that landed there.
-    fn place_block(
-        reg: &crate::block_registry::BReg,
-        dim: DimId,
-        (x, y, z): BlockPos,
-        name: &str,
-    ) -> u32 {
-        let state = reg.state_of(name, None);
-        assert!(state != 0, "`{name}` is a registered block state");
-        set_block_dim(dim, x, y, z, state);
-        state
-    }
-
-    fn clear(dim: DimId, (x, y, z): BlockPos) {
-        set_block_dim(dim, x, y, z, 0);
-        remove_trial_chamber_block(dim, (x, y, z));
-    }
-
-    /// A dormant P5e block entity so `tick_world_block_entities` reaches its
-    /// dispatch loop (the pass returns early on an empty store).
-    fn wake_tick_loop(dim: DimId, (x, y, z): BlockPos) {
-        assert!(register_world_block_entity(
-            dim,
-            (x, y, z),
-            VanillaBlockEntity::Jukebox(JukeboxBlockEntity::default()),
-        )
-        .is_none());
-    }
-
-    /// The vault unlock is the production path: `chest_loot` rolls
-    /// `minecraft:chests/trial_chambers/reward` for the acting UUID once, and a
-    /// second player still unlocks.
-    #[test]
-    #[cfg(megu_vanilla_data)]
-    fn trial_vault_unlock_is_once_per_player_and_rolls_the_datapack_table() {
-        let _guard = world_guard();
-        let dim = DimId::Overworld;
-        let pos = (23440, 220, 23440);
-        let reg = breg().expect("block registry");
-        place_block(reg, dim, pos, "minecraft:vault");
-        assert!(register_trial_chamber_block(dim, pos, None));
-
-        let first = interact_world_block_entity_for(
-            dim,
-            pos,
-            Some("minecraft:trial_key"),
-            None,
-            Some(uuid(1)),
-        );
-        let Some(WorldBlockEntityInteraction::VaultUnlocked(items)) = first else {
-            panic!("a matching key unlocks the vault: {first:?}");
-        };
-        let table = crate::chest_loot::loot_table_body_json("minecraft:chests/trial_chambers/reward");
-        assert_eq!(
-            items.is_empty(),
-            table.is_none(),
-            "the reward table rolls at least one pool when it is mounted"
-        );
-        if let Some(table) = table {
-            let mut tables = vec![table];
-            for sub in [
-                "minecraft:chests/trial_chambers/reward_common",
-                "minecraft:chests/trial_chambers/reward_rare",
-                "minecraft:chests/trial_chambers/reward_unique",
-            ] {
-                if let Some(body) = crate::chest_loot::loot_table_body_json(sub) {
-                    tables.push(body);
-                }
-            }
-            for item in &items {
-                let needle = format!("\"{}\"", item.item);
-                assert!(
-                    tables.iter().any(|body| body.contains(&needle)),
-                    "`{}` is not in the reward table or its nested sub-tables",
-                    item.item
-                );
-            }
-        }
-
-        // The same UUID cannot take this vault's reward twice, and the refusal
-        // neither rolls nor consumes the key.
-        assert_eq!(
-            interact_world_block_entity_for(
-                dim,
-                pos,
-                Some("minecraft:trial_key"),
-                None,
-                Some(uuid(1)),
-            ),
-            Some(WorldBlockEntityInteraction::Changed)
-        );
-        // A second player is still eligible.
-        assert!(matches!(
-            interact_world_block_entity_for(
-                dim,
-                pos,
-                Some("minecraft:trial_key"),
-                None,
-                Some(uuid(2)),
-            ),
-            Some(WorldBlockEntityInteraction::VaultUnlocked(_))
-        ));
-        // Without the acting UUID the gate cannot be answered: refuse.
-        assert_eq!(
-            interact_world_block_entity_for(dim, pos, Some("minecraft:trial_key"), None, None),
-            Some(WorldBlockEntityInteraction::Changed)
-        );
-        clear(dim, pos);
-    }
-
-    /// The vault's key type comes from the `ominous` block state
-    /// (`VaultBlock.OMINOUS`): an ominous vault refuses `trial_key` and takes
-    /// `ominous_trial_key`, which rolls `reward_ominous`.
-    #[test]
-    #[cfg(megu_vanilla_data)]
-    fn trial_vault_ominous_state_selects_the_ominous_key_and_table() {
-        let _guard = world_guard();
-        let dim = DimId::Overworld;
-        let pos = (23441, 220, 23441);
-        let reg = breg().expect("block registry");
-        let state = place_block(reg, dim, pos, "minecraft:vault");
-        let ominous = reg.with_prop(state, "ominous", "true");
-        assert!(ominous != state, "the vault exposes `ominous`");
-        set_block_dim(dim, pos.0, pos.1, pos.2, ominous);
-        assert!(register_trial_chamber_block(dim, pos, None));
-
-        assert_eq!(
-            interact_world_block_entity_for(
-                dim,
-                pos,
-                Some("minecraft:trial_key"),
-                None,
-                Some(uuid(3)),
-            ),
-            Some(WorldBlockEntityInteraction::Changed),
-            "an ominous vault refuses the plain key"
-        );
-        let Some(WorldBlockEntityInteraction::VaultUnlocked(items)) =
-            interact_world_block_entity_for(
-                dim,
-                pos,
-                Some("minecraft:ominous_trial_key"),
-                None,
-                Some(uuid(3)),
-            )
-        else {
-            panic!("the ominous key unlocks the ominous vault");
-        };
-        let table =
-            crate::chest_loot::loot_table_body_json("minecraft:chests/trial_chambers/reward_ominous");
-        assert_eq!(items.is_empty(), table.is_none());
-        if let Some(table) = table {
-            let mut tables = vec![table];
-            for sub in [
-                "minecraft:chests/trial_chambers/reward_ominous_common",
-                "minecraft:chests/trial_chambers/reward_ominous_rare",
-                "minecraft:chests/trial_chambers/reward_ominous_unique",
-            ] {
-                if let Some(body) = crate::chest_loot::loot_table_body_json(sub) {
-                    tables.push(body);
-                }
-            }
-            for item in &items {
-                let needle = format!("\"{}\"", item.item);
-                // Vanilla `enchant_randomly` / `enchant_with_levels` turns a
-                // `minecraft:book` loot entry into `minecraft:enchanted_book`.
-                let enchanted_from_book = item.item == "minecraft:enchanted_book"
-                    && tables
-                        .iter()
-                        .any(|body| body.contains("\"minecraft:book\"") && body.contains("enchant"));
-                assert!(
-                    enchanted_from_book || tables.iter().any(|body| body.contains(&needle)),
-                    "`{}` is not in the ominous reward table or its nested sub-tables",
-                    item.item
-                );
-            }
-        }
-        clear(dim, pos);
-    }
-
-    /// The vault's `vault_state` follows the nearest player between
-    /// `activationRange` and `deactivationRange`, the way
-    /// `VaultBlockEntity$Server.tick` writes it.
-    #[test]
-    #[cfg(megu_vanilla_data)]
-    fn trial_vault_vault_state_follows_the_nearest_player() {
-        let _guard = world_guard();
-        let dim = DimId::Overworld;
-        let pos = (23442, 220, 23442);
-        let far = (23443, 220, 23442);
-        let reg = breg().expect("block registry");
-        place_block(reg, dim, pos, "minecraft:vault");
-        assert!(register_trial_chamber_block(dim, pos, None));
-        wake_tick_loop(dim, far);
-        let vault_state = || {
-            reg.get_prop(block_at_dim(dim, pos.0, pos.1, pos.2), "vault_state")
-                .unwrap_or_default()
-        };
-        assert_eq!(vault_state(), "inactive");
-
-        let near = [[
-            f64::from(pos.0) + 2.0,
-            f64::from(pos.1),
-            f64::from(pos.2),
-        ]];
-        let _ = tick_world_block_entities(dim, 0, &near, 11);
-        assert_eq!(vault_state(), "active", "a player in range activates it");
-
-        let away = [[
-            f64::from(pos.0) + 6.0,
-            f64::from(pos.1),
-            f64::from(pos.2),
-        ]];
-        let _ = tick_world_block_entities(dim, 1, &away, 12);
-        assert_eq!(
-            vault_state(),
-            "inactive",
-            "past `deactivationRange` the vault deactivates"
-        );
-        remove_world_block_entity(dim, far);
-        clear(dim, pos);
-    }
-
-    /// A trial spawner detected by a player commits its wave from the
-    /// registered `spawn_potentials` entity and, once the wave is gone, ejects
-    /// the mounted `spawners/trial_chamber/*` loot.
-    #[test]
-    #[cfg(megu_vanilla_data)]
-    fn trial_spawner_wave_spawns_and_ejects_the_datapack_table() {
-        let _guard = world_guard();
-        let dim = DimId::Overworld;
-        let pos = (23444, 220, 23444);
-        let far = (23445, 220, 23444);
-        let reg = breg().expect("block registry");
-        place_block(reg, dim, pos, "minecraft:trial_spawner");
-        assert!(register_trial_chamber_block(
-            dim,
-            pos,
-            Some("minecraft:zombie")
-        ));
-        wake_tick_loop(dim, far);
-        let players = [[
-            f64::from(pos.0) + 5.0,
-            f64::from(pos.1),
-            f64::from(pos.2),
-        ]];
-
-        let mut events = Vec::new();
-        for tick in 0..8 {
-            events.extend(tick_world_block_entities(dim, tick, &players, 21));
-        }
-        let spawned = events
-            .iter()
-            .filter(|event| {
-                matches!(event, WorldBlockEntityEvent::Spawn { entity_id, .. }
-                    if entity_id == "minecraft:zombie")
-            })
-            .count();
-        assert!(spawned > 0, "the wave spawns its `spawn_potentials` entity");
-        let ejected: Vec<&String> = events
-            .iter()
-            .filter_map(|event| match event {
-                WorldBlockEntityEvent::Cooked { pos: at, item, .. } if *at == pos => Some(item),
-                _ => None,
-            })
-            .collect();
-        assert!(!ejected.is_empty(), "the finished wave ejects its reward");
-        let (Some(key_table), Some(consumables)) = (
-            crate::chest_loot::loot_table_body_json("minecraft:spawners/trial_chamber/key"),
-            crate::chest_loot::loot_table_body_json("minecraft:spawners/trial_chamber/consumables"),
-        ) else {
-            remove_world_block_entity(dim, far);
-            clear(dim, pos);
-            return;
-        };
-        for item in ejected {
-            let id = format!("\"{item}\"");
-            assert!(
-                key_table.contains(&id) || consumables.contains(&id),
-                "`{item}` is not in either spawner eject table"
-            );
-        }
-        remove_world_block_entity(dim, far);
-        clear(dim, pos);
-    }
-
-    /// A spawner whose block was replaced drops out of the registry instead of
-    /// reporting a wave from a block that no longer exists.
-    #[test]
-    #[cfg(megu_vanilla_data)]
-    fn trial_chamber_entries_are_dropped_when_their_block_is_gone() {
-        let _guard = world_guard();
-        let dim = DimId::Overworld;
-        let pos = (23446, 220, 23446);
-        let far = (23447, 220, 23446);
-        let reg = breg().expect("block registry");
-        place_block(reg, dim, pos, "minecraft:trial_spawner");
-        assert!(register_trial_chamber_block(dim, pos, None));
-        wake_tick_loop(dim, far);
-        set_block_dim(dim, pos.0, pos.1, pos.2, 0);
-        let players = [[f64::from(pos.0), f64::from(pos.1), f64::from(pos.2)]];
-        let _ = tick_world_block_entities(dim, 0, &players, 31);
-        assert!(!remove_trial_chamber_block(dim, pos), "already dropped");
-        remove_world_block_entity(dim, far);
-        clear(dim, pos);
-    }
-}
-
-
 #[cfg(test)]
 mod w_be_integration_tests {
     use super::*;
 
-    fn place(dim: DimId, pos: BlockPos, entity: VanillaBlockEntity) {
+    fn place(dim: DimId, pos: BlockPos, entity: BlockEntity) {
         assert!(register_world_block_entity(dim, pos, entity).is_none());
     }
 
-    fn remove(dim: DimId, pos: BlockPos) -> VanillaBlockEntity {
+    fn remove(dim: DimId, pos: BlockPos) -> BlockEntity {
         remove_world_block_entity(dim, pos).expect("block entity registered")
+    }
+
+    fn playing_jukebox(disc: &str) -> Jukebox {
+        let mut jb = Jukebox::default();
+        let mut item = BlockEntityItem::new(disc, 1);
+        assert!(jb.insert(&mut item, jukebox_song_for));
+        jb
+    }
+
+    fn written_book(pages: usize) -> BlockEntityItem {
+        let mut book = BlockEntityItem::new("minecraft:written_book", 1).unwrap();
+        book.components.insert(
+            NbtString::text("minecraft:written_book_content"),
+            block_entity_compound([(
+                "pages",
+                block_entity_list(
+                    8,
+                    (0..pages).map(|i| block_entity_string(&format!("p{i}"))).collect(),
+                ),
+            )]),
+        );
+        book
     }
 
     #[test]
     fn w_be_registry_dimensions_and_all_comparator_families() {
         let _guard = world_guard();
         let pos = (23401, 220, 23401);
-        place(DimId::Overworld, pos, VanillaBlockEntity::Jukebox(JukeboxBlockEntity {
-            record_item: Some("minecraft:music_disc_cat".into()),
-            ..Default::default()
-        }));
-        place(DimId::Nether, pos, VanillaBlockEntity::MobSpawner(MobSpawnerBlockEntity::default()));
+        place(DimId::Overworld, pos, BlockEntity::Jukebox(playing_jukebox("minecraft:music_disc_cat")));
+        place(DimId::Nether, pos, BlockEntity::MobSpawner(MobSpawnerBlockEntity::default()));
         assert_eq!(comparator_signal_at_be(DimId::Overworld, pos), Some(2));
         assert_eq!(comparator_signal_at_be(DimId::Nether, pos), Some(0));
         assert_eq!(comparator_signal_at_be(DimId::End, pos), None);
-        assert!(matches!(remove(DimId::Overworld, pos), VanillaBlockEntity::Jukebox(_)));
-        assert!(matches!(remove(DimId::Nether, pos), VanillaBlockEntity::MobSpawner(_)));
+        assert!(matches!(remove(DimId::Overworld, pos), BlockEntity::Jukebox(_)));
+        assert!(matches!(remove(DimId::Nether, pos), BlockEntity::MobSpawner(_)));
 
         let dim = DimId::End;
         let cases = [
-            VanillaBlockEntity::BrewingStand(BrewingStand::default()),
-            VanillaBlockEntity::Crafter(CrafterBlockEntity::default()),
-            VanillaBlockEntity::Campfire(CampfireBlockEntity::default()),
-            VanillaBlockEntity::Lectern(LecternBlockEntity::default()),
-            VanillaBlockEntity::DecoratedPot(DecoratedPotBlockEntity::default()),
-            VanillaBlockEntity::Beacon(BeaconBlockEntity::default()),
-            VanillaBlockEntity::Conduit(ConduitState::default()),
-            VanillaBlockEntity::Beehive(BeehiveState::default()),
+            BlockEntity::BrewingStand(UnifiedBrewingBe::default()),
+            BlockEntity::Crafter(UnifiedCrafterBe::default()),
+            BlockEntity::Campfire(Campfire::default()),
+            BlockEntity::Lectern(UnifiedLecternBe::default()),
+            BlockEntity::DecoratedPot(DecoratedPot::default()),
+            BlockEntity::Beacon(Beacon::default()),
+            BlockEntity::Conduit(ConduitState::default()),
+            BlockEntity::Beehive(BeehiveState::default()),
+            BlockEntity::ChiseledBookshelf(ChiseledBookshelf::default()),
         ];
         for (i, entity) in cases.into_iter().enumerate() {
             let at = (pos.0 + i as i32 + 1, pos.1, pos.2);
@@ -5353,18 +4561,6 @@ mod w_be_integration_tests {
             remove(dim, at);
             assert_eq!(comparator_signal_at_be(dim, at), None);
         }
-        // `ChiseledBookShelfBlockEntity.lastInteractedSlot` defaults to `0`
-        // in 1.21.1 (`dqq.j() + 1`), so an untouched shelf reads `1`, not `0`.
-        place(
-            dim,
-            (pos.0 + 20, pos.1, pos.2),
-            VanillaBlockEntity::ChiseledBookshelf(ChiseledBookshelfBlockEntity::default()),
-        );
-        assert_eq!(
-            comparator_signal_at_be(dim, (pos.0 + 20, pos.1, pos.2)),
-            Some(1)
-        );
-        remove(dim, (pos.0 + 20, pos.1, pos.2));
     }
 
     #[test]
@@ -5374,11 +4570,15 @@ mod w_be_integration_tests {
         }
         let _guard = world_guard();
         let dim = DimId::Overworld;
-        // `minecraft:diamond` has no campfire recipe, so its finished slot
-        // drops the raw input instead of being put back.
-        let no_recipe = ("minecraft:diamond".into(), 0, 1);
-        let mut fire = CampfireBlockEntity {
-            slots: [Some(("minecraft:beef".into(), 0, 1)), Some(no_recipe), None, None],
+        let mut fire = Campfire {
+            slots: [
+                BlockEntityItem::new("minecraft:beef", 1),
+                BlockEntityItem::new("minecraft:diamond", 1),
+                None,
+                None,
+            ],
+            cooking_times: [0, 0, 0, 0],
+            cooking_total_times: [1, 1, 0, 0],
         };
         let pos = (30040, 200, 30040);
         let diamond = name_to_item("minecraft:diamond").expect("diamond item");
@@ -5398,8 +4598,6 @@ mod w_be_integration_tests {
                 item: "minecraft:cooked_beef".into(),
             }]
         );
-        // `CampfireBlockEntity.cookTick`: a finished slot is always emptied, and
-        // with no recipe the raw input is the stack that gets dropped.
         assert_eq!(fire.slots, [None, None, None, None]);
         let dropped = drops()
             .lock()
@@ -5413,30 +4611,29 @@ mod w_be_integration_tests {
     #[test]
     #[cfg(megu_vanilla_data)]
     fn w_be_campfire_cooks_four_slots_at_600_ticks_and_clears() {
-        // Writes into the shared live `world()` overlay — must
-        // not run beside other world fixtures.
         let _guard = world_guard();
         let dim = DimId::Overworld;
         let pos = (23420, 220, 23420);
         let reg = breg().expect("block registry");
         let campfire = reg.state_of("minecraft:campfire", None);
         set_block_dim(dim, pos.0, pos.1, pos.2, reg.with_prop(campfire, "lit", "true"));
-        let mut fire = CampfireBlockEntity::default();
+        let mut fire = Campfire::default();
         for item in ["beef", "chicken", "potato", "salmon"] {
-            assert!(fire.place(item, 600).is_some());
+            let mut held = BlockEntityItem::new(item, 1);
+            assert!(fire.place(&mut held, |_| Some(600)).is_some());
         }
-        let _ = register_world_block_entity(dim, pos, VanillaBlockEntity::Campfire(fire));
+        let _ = register_world_block_entity(dim, pos, BlockEntity::Campfire(fire));
         for tick in 0..599 {
-            assert!(tick_world_block_entities(dim, tick, &[], 17).is_empty());
+            assert!(tick_world_block_entities_inner(dim, tick, &[], 17, true).is_empty());
         }
-        let events = tick_world_block_entities(dim, 599, &[], 17);
+        let events = tick_world_block_entities_inner(dim, 599, &[], 17, true);
         assert_eq!(events, [
             WorldBlockEntityEvent::Cooked { pos, slot: 0, item: "minecraft:cooked_beef".into() },
             WorldBlockEntityEvent::Cooked { pos, slot: 1, item: "minecraft:cooked_chicken".into() },
             WorldBlockEntityEvent::Cooked { pos, slot: 2, item: "minecraft:baked_potato".into() },
             WorldBlockEntityEvent::Cooked { pos, slot: 3, item: "minecraft:cooked_salmon".into() },
         ]);
-        let VanillaBlockEntity::Campfire(fire) = remove(dim, pos) else { panic!("campfire") };
+        let BlockEntity::Campfire(fire) = remove(dim, pos) else { panic!("campfire") };
         assert!(fire.slots.iter().all(Option::is_none));
         set_block_dim(dim, pos.0, pos.1, pos.2, 0);
     }
@@ -5444,17 +4641,16 @@ mod w_be_integration_tests {
     #[test]
     #[cfg(megu_vanilla_data)]
     fn w_be_campfire_drops_unsupported_saved_input() {
-        // Writes into the shared live `world()` overlay — must
-        // not run beside other world fixtures.
         let _guard = world_guard();
         let dim = DimId::Overworld;
         let pos = (23425, 220, 23425);
         let reg = breg().expect("block registry");
         let campfire = reg.state_of("minecraft:campfire", None);
         set_block_dim(dim, pos.0, pos.1, pos.2, reg.with_prop(campfire, "lit", "true"));
-        let mut fire = CampfireBlockEntity::default();
-        fire.place("minecraft:diamond", 1).expect("free slot");
-        let _ = register_world_block_entity(dim, pos, VanillaBlockEntity::Campfire(fire));
+        let mut fire = Campfire::default();
+        let mut held = BlockEntityItem::new("minecraft:diamond", 1);
+        fire.place(&mut held, |_| Some(1)).expect("free slot");
+        let _ = register_world_block_entity(dim, pos, BlockEntity::Campfire(fire));
         let diamond = name_to_item("minecraft:diamond").expect("diamond item");
         let before = drops()
             .lock()
@@ -5462,8 +4658,8 @@ mod w_be_integration_tests {
             .iter()
             .filter(|drop| drop.item == diamond)
             .count();
-        assert!(tick_world_block_entities(dim, 0, &[], 17).is_empty());
-        let VanillaBlockEntity::Campfire(fire) = remove(dim, pos) else { panic!("campfire") };
+        assert!(tick_world_block_entities_inner(dim, 0, &[], 17, true).is_empty());
+        let BlockEntity::Campfire(fire) = remove(dim, pos) else { panic!("campfire") };
         assert_eq!(fire.slots[0], None);
         set_block_dim(dim, pos.0, pos.1, pos.2, 0);
         let dropped = drops()
@@ -5486,7 +4682,14 @@ mod w_be_integration_tests {
             blaze_powder: 1,
             ..Default::default()
         };
-        place(dim, pos, VanillaBlockEntity::BrewingStand(stand));
+        place(
+            dim,
+            pos,
+            BlockEntity::BrewingStand(UnifiedBrewingBe {
+                menu: BrewingMenu::default(),
+                stand,
+            }),
+        );
         assert!(tick_world_block_entities_inner(dim, 0, &[], 123, true).is_empty());
         assert!(comparator_signal_at_be(dim, pos).is_some_and(|s| s > 0));
         for tick in 1..400 {
@@ -5495,7 +4698,8 @@ mod w_be_integration_tests {
         assert_eq!(tick_world_block_entities_inner(dim, 400, &[], 123, true), [
             WorldBlockEntityEvent::Brewed { pos, ejected_glass_bottle: false }
         ]);
-        let VanillaBlockEntity::BrewingStand(stand) = remove(dim, pos) else { panic!("stand") };
+        let BlockEntity::BrewingStand(be) = remove(dim, pos) else { panic!("stand") };
+        let stand = be.stand;
         assert_eq!(stand.brew_time, 0);
         assert_eq!(stand.fuel, 19);
         assert_eq!(stand.blaze_powder, 0);
@@ -5519,7 +4723,7 @@ mod w_be_integration_tests {
         };
         let far = [[f64::from(pos.0) + 17.0, 220.5, f64::from(pos.2) + 0.5]];
         let near = [[f64::from(pos.0) + 0.5, 220.5, f64::from(pos.2) + 0.5]];
-        place(dim, pos, VanillaBlockEntity::MobSpawner(spawner.clone()));
+        place(dim, pos, BlockEntity::MobSpawner(spawner.clone()));
         assert!(tick_world_block_entities(dim, 0, &far, 33).is_empty());
         assert!(tick_world_block_entities(dim, 1, &near, 33).is_empty());
         assert!(tick_world_block_entities(dim, 2, &near, 33).is_empty());
@@ -5532,9 +4736,9 @@ mod w_be_integration_tests {
             assert!((location[0] - f64::from(pos.0) - 0.5).abs() <= 4.0);
             assert!((location[2] - f64::from(pos.2) - 0.5).abs() <= 4.0);
         }
-        let VanillaBlockEntity::MobSpawner(spawner_after) = remove(dim, pos) else { panic!("spawner") };
+        let BlockEntity::MobSpawner(spawner_after) = remove(dim, pos) else { panic!("spawner") };
         assert!((5..=10).contains(&spawner_after.delay));
-        place(dim, pos, VanillaBlockEntity::MobSpawner(MobSpawnerBlockEntity { delay: 0, ..spawner }));
+        place(dim, pos, BlockEntity::MobSpawner(MobSpawnerBlockEntity { delay: 0, ..spawner }));
         assert_eq!(tick_world_block_entities(dim, 3, &near, 33), events);
         remove(dim, pos);
     }
@@ -5544,7 +4748,7 @@ mod w_be_integration_tests {
         let _guard = world_guard();
         let dim = DimId::End;
         let pos = (23445, 220, 23445);
-        place(dim, pos, VanillaBlockEntity::MobSpawner(MobSpawnerBlockEntity {
+        place(dim, pos, BlockEntity::MobSpawner(MobSpawnerBlockEntity {
             entity_id: "minecraft:not_a_real_mob".into(),
             delay: 0,
             min_spawn_delay: 7,
@@ -5553,15 +4757,13 @@ mod w_be_integration_tests {
         }));
         let nearby = [[23445.5, 220.5, 23445.5]];
         assert!(tick_world_block_entities(dim, 0, &nearby, 0).is_empty());
-        let VanillaBlockEntity::MobSpawner(spawner) = remove(dim, pos) else { panic!("spawner") };
+        let BlockEntity::MobSpawner(spawner) = remove(dim, pos) else { panic!("spawner") };
         assert_eq!(spawner.delay, 7);
     }
 
     #[test]
     #[cfg(megu_vanilla_data)]
     fn w_be_beacon_pyramid_effect_every_80_ticks_and_radius() {
-        // Writes into the shared live `world()` overlay — must
-        // not run beside other world fixtures.
         let _guard = world_guard();
         let dim = DimId::Overworld;
         let pos = (23450, 220, 23450);
@@ -5572,28 +4774,26 @@ mod w_be_integration_tests {
                 set_block_dim(dim, pos.0 + x, pos.1 - 1, pos.2 + z, iron);
             }
         }
-        place(dim, pos, VanillaBlockEntity::Beacon(BeaconBlockEntity {
-            primary_effect: Some("minecraft:haste".into()),
-            ..Default::default()
+        place(dim, pos, BlockEntity::Beacon(Beacon {
+            primary: Some(BeaconEffect::Haste),
+            ..Beacon::default()
         }));
         let players = [
             [f64::from(pos.0) + 0.5, 220.5, f64::from(pos.2) + 0.5],
             [f64::from(pos.0) + 30.5, 220.5, f64::from(pos.2) + 0.5],
         ];
-        let events = tick_world_block_entities(dim, 80, &players, 123);
+        let events = tick_world_block_entities_inner(dim, 80, &players, 123, true);
         assert_eq!(events, [WorldBlockEntityEvent::BeaconEffect {
             pos, player: 0, effect: "minecraft:haste".into(), amplifier: 0, duration_ticks: 220,
         }]);
-        assert!(tick_world_block_entities(dim, 81, &players, 123).is_empty());
-        let VanillaBlockEntity::Beacon(beacon) = remove(dim, pos) else { panic!("beacon") };
+        assert!(tick_world_block_entities_inner(dim, 81, &players, 123, true).is_empty());
+        let BlockEntity::Beacon(beacon) = remove(dim, pos) else { panic!("beacon") };
         assert_eq!(beacon.levels, 1);
     }
 
     #[test]
     #[cfg(megu_vanilla_data)]
     fn w_be_beacon_keeps_pyramid_levels_when_the_beam_is_roofed() {
-        // Writes into the shared live `world()` overlay — must
-        // not run beside other world fixtures.
         let _guard = world_guard();
         let dim = DimId::Overworld;
         let pos = (23455, 220, 23455);
@@ -5604,23 +4804,19 @@ mod w_be_integration_tests {
                 set_block_dim(dim, pos.0 + x, pos.1 - 1, pos.2 + z, iron);
             }
         }
-        // A roof over the beacon stops the beam column.
         let stone = reg.state_of("minecraft:stone", None);
         set_block_dim(dim, pos.0, pos.1 + 1, pos.2, stone);
-        place(dim, pos, VanillaBlockEntity::Beacon(BeaconBlockEntity {
-            primary_effect: Some("minecraft:haste".into()),
-            ..Default::default()
+        place(dim, pos, BlockEntity::Beacon(Beacon {
+            primary: Some(BeaconEffect::Haste),
+            ..Beacon::default()
         }));
         let players = [[f64::from(pos.0) + 0.5, 220.5, f64::from(pos.2) + 0.5]];
-        assert!(tick_world_block_entities(dim, 80, &players, 123).is_empty());
-        // `BeaconBlockEntity.updateBase` is a pyramid measurement, so the buff
-        // tier survives the roof; only the effect pass is gated on the beam.
-        let VanillaBlockEntity::Beacon(roofed) = remove(dim, pos) else { panic!("beacon") };
+        assert!(tick_world_block_entities_inner(dim, 80, &players, 123, true).is_empty());
+        let BlockEntity::Beacon(roofed) = remove(dim, pos) else { panic!("beacon") };
         assert_eq!(roofed.levels, 1);
-        // Unroofing restores the powers without the level ever dropping to 0.
         set_block_dim(dim, pos.0, pos.1 + 1, pos.2, 0);
-        place(dim, pos, VanillaBlockEntity::Beacon(roofed));
-        let events = tick_world_block_entities(dim, 160, &players, 123);
+        place(dim, pos, BlockEntity::Beacon(roofed));
+        let events = tick_world_block_entities_inner(dim, 160, &players, 123, true);
         assert_eq!(
             events,
             [WorldBlockEntityEvent::BeaconEffect {
@@ -5631,7 +4827,7 @@ mod w_be_integration_tests {
                 duration_ticks: 220,
             }]
         );
-        let VanillaBlockEntity::Beacon(unroofed) = remove(dim, pos) else { panic!("beacon") };
+        let BlockEntity::Beacon(unroofed) = remove(dim, pos) else { panic!("beacon") };
         assert_eq!(unroofed.levels, 1);
     }
 
@@ -5640,16 +4836,13 @@ mod w_be_integration_tests {
         let _guard = world_guard();
         let dim = DimId::End;
         let pos = (23460, 220, 23460);
-        place(dim, pos, VanillaBlockEntity::Jukebox(JukeboxBlockEntity {
-            record_item: Some("minecraft:music_disc_5".into()),
-            ..Default::default()
-        }));
+        place(dim, pos, BlockEntity::Jukebox(playing_jukebox("minecraft:music_disc_5")));
         for tick in 1..=8 {
-            assert!(tick_world_block_entities(dim, tick, &[], 0).is_empty());
+            assert!(tick_world_block_entities_inner(dim, tick, &[], 0, true).is_empty());
         }
         assert_eq!(comparator_signal_at_be(dim, pos), Some(15));
-        let VanillaBlockEntity::Jukebox(jukebox) = remove(dim, pos) else { panic!("jukebox") };
-        assert_eq!(jukebox.ticks_since_song_started, 8);
+        let BlockEntity::Jukebox(jukebox) = remove(dim, pos) else { panic!("jukebox") };
+        assert_eq!(jukebox.ticks_since_song_started(), Some(8));
     }
 
     #[test]
@@ -5657,10 +4850,10 @@ mod w_be_integration_tests {
         let _guard = world_guard();
         let dim = DimId::End;
         let pos = (23470, 220, 23470);
-        place(dim, pos, VanillaBlockEntity::Lectern(LecternBlockEntity {
-            book_item: Some("minecraft:written_book".into()),
-            page: 0, total_pages: 5,
-        }));
+        let mut lectern = Lectern::default();
+        let mut held = Some(written_book(5));
+        assert!(lectern.place(&mut held));
+        place(dim, pos, BlockEntity::Lectern(UnifiedLecternBe { lectern, pulse_end: None }));
         assert_eq!(interact_world_block_entity(dim, pos, None, Some(3)), Some(WorldBlockEntityInteraction::Changed));
         assert_eq!(comparator_signal_at_be(dim, pos), Some(11));
         assert_eq!(interact_world_block_entity(dim, pos, None, None), Some(WorldBlockEntityInteraction::ReturnedItem("minecraft:written_book".into())));
@@ -5675,11 +4868,10 @@ mod w_be_integration_tests {
         let _guard = world_guard();
         let dim = DimId::End;
         let pos = (23480, 220, 23480);
-        // `set_block_dim` auto-registers the default chiseled_bookshelf BE.
         let _ = register_world_block_entity(
             dim,
             pos,
-            VanillaBlockEntity::ChiseledBookshelf(ChiseledBookshelfBlockEntity::default()),
+            BlockEntity::ChiseledBookshelf(ChiseledBookshelf::default()),
         );
         assert_eq!(interact_world_block_entity(dim, pos, Some("minecraft:book"), Some(6)), None);
         assert_eq!(interact_world_block_entity(dim, pos, Some("minecraft:enchanted_book"), Some(5)), Some(WorldBlockEntityInteraction::Changed));
@@ -5693,8 +4885,6 @@ mod w_be_integration_tests {
     #[test]
     #[cfg(megu_vanilla_data)]
     fn w_be_bookshelf_interaction_rebuilds_all_six_slot_props() {
-        // Writes into the shared live `world()` overlay — must
-        // not run beside other world fixtures.
         let _guard = world_guard();
         let reg = breg().expect("block registry");
         let dim = DimId::Overworld;
@@ -5706,11 +4896,10 @@ mod w_be_integration_tests {
             pos.2,
             reg.state_of("minecraft:chiseled_bookshelf", None),
         );
-        // `set_block_dim` auto-registers the default chiseled_bookshelf BE.
         let _ = register_world_block_entity(
             dim,
             pos,
-            VanillaBlockEntity::ChiseledBookshelf(ChiseledBookshelfBlockEntity::default()),
+            BlockEntity::ChiseledBookshelf(ChiseledBookshelf::default()),
         );
         let occupied = |slot: usize| {
             reg.get_prop(
@@ -5721,14 +4910,11 @@ mod w_be_integration_tests {
                 == Some("true")
         };
         assert!((0..6).all(|slot| !occupied(slot)));
-        // Inserting into slot 2 flips exactly that prop; the other five are
-        // rewritten false by the same rebuild.
         assert_eq!(
             interact_world_block_entity(dim, pos, Some("minecraft:book"), Some(2)),
             Some(WorldBlockEntityInteraction::Changed)
         );
         assert_eq!((0..6).filter(|&slot| occupied(slot)).collect::<Vec<_>>(), [2]);
-        // Removal flips it back off.
         assert_eq!(
             interact_world_block_entity(dim, pos, None, Some(2)),
             Some(WorldBlockEntityInteraction::ReturnedItem("book".into()))
@@ -5740,8 +4926,6 @@ mod w_be_integration_tests {
     #[test]
     #[cfg(megu_vanilla_data)]
     fn w_be_beehive_shear_and_bottle_harvest_at_full_honey() {
-        // Writes into the shared live `world()` overlay — must
-        // not run beside other world fixtures.
         let _guard = world_guard();
         let reg = breg().expect("block registry");
         let dim = DimId::Overworld;
@@ -5758,22 +4942,16 @@ mod w_be_integration_tests {
             ..BeehiveState::default()
         };
         hive.try_enter_hive("minecraft:bee", false);
-        let _ = register_world_block_entity(dim, pos, VanillaBlockEntity::Beehive(hive));
-        // Below honey level 5 nothing harvests.
+        let _ = register_world_block_entity(dim, pos, BlockEntity::Beehive(hive));
         assert_eq!(
             interact_world_block_entity(dim, pos, Some("minecraft:shears"), None),
             None
         );
-        // Restore the full hive, then shears yield honeycomb and reset the
-        // `honey_level` blockstate prop the comparator reads.
-        let VanillaBlockEntity::Beehive(hive) =
-            remove(dim, pos)
-        else {
+        let BlockEntity::Beehive(mut hive) = remove(dim, pos) else {
             panic!("beehive")
         };
-        let mut hive = hive;
         hive.honey_level = 5;
-        place(dim, pos, VanillaBlockEntity::Beehive(hive));
+        place(dim, pos, BlockEntity::Beehive(hive));
         assert_eq!(
             interact_world_block_entity(dim, pos, Some("minecraft:shears"), None),
             Some(WorldBlockEntityInteraction::ReturnedItem(
@@ -5785,12 +4963,11 @@ mod w_be_integration_tests {
             reg.get_prop(block_at_dim(dim, pos.0, pos.1, pos.2), "honey_level").as_deref(),
             Some("0")
         );
-        // A glass bottle on a re-filled hive yields one honey bottle.
-        let VanillaBlockEntity::Beehive(mut hive) = remove(dim, pos) else {
+        let BlockEntity::Beehive(mut hive) = remove(dim, pos) else {
             panic!("beehive")
         };
         hive.honey_level = 5;
-        place(dim, pos, VanillaBlockEntity::Beehive(hive));
+        place(dim, pos, BlockEntity::Beehive(hive));
         assert_eq!(
             interact_world_block_entity(dim, pos, Some("minecraft:glass_bottle"), None),
             Some(WorldBlockEntityInteraction::ReturnedItem(
@@ -5805,7 +4982,7 @@ mod w_be_integration_tests {
         let _guard = world_guard();
         let dim = DimId::Nether;
         let pos = (23490, 220, 23490);
-        place(dim, pos, VanillaBlockEntity::DecoratedPot(DecoratedPotBlockEntity::default()));
+        place(dim, pos, BlockEntity::DecoratedPot(DecoratedPot::default()));
         assert_eq!(interact_world_block_entity(dim, pos, Some("minecraft:stone"), None), Some(WorldBlockEntityInteraction::Changed));
         assert_eq!(comparator_signal_at_be(dim, pos), Some(1));
         assert_eq!(interact_world_block_entity(dim, pos, Some("minecraft:dirt"), None), None);
@@ -5824,7 +5001,7 @@ mod w_be_integration_tests {
         let _guard = world_guard();
         let dim = DimId::End;
         let pos = (23500, 220, 23500);
-        place(dim, pos, VanillaBlockEntity::Crafter(CrafterBlockEntity::default()));
+        place(dim, pos, BlockEntity::Crafter(UnifiedCrafterBe::default()));
         assert_eq!(interact_world_block_entity(dim, pos, None, Some(9)), None);
         assert_eq!(interact_world_block_entity(dim, pos, None, Some(0)), Some(WorldBlockEntityInteraction::Changed));
         assert_eq!(comparator_signal_at_be(dim, pos), Some(1));
@@ -5837,15 +5014,8 @@ mod w_be_integration_tests {
         remove(dim, pos);
     }
 
-    /// The sorted-position cache must reuse its list while the dimension's
-    /// ticking `(pos, kind)` set is unchanged and rebuild exactly once per
-    /// insert/remove — including mutations that bypass the register/remove
-    /// wrappers, like `save_v2`'s direct registry rewrite.
     #[test]
     fn w_be_position_cache_hits_until_registry_changes() {
-        // A raw dimension slot no other fixture uses, so the fingerprint
-        // sees only this test's entities; the guard keeps a concurrent
-        // save/load from wiping the registry mid-assertion.
         let _guard = world_guard();
         let dim = DimId::from_raw(0xBE01);
         let pos = (61_000, 80, 61_000);
@@ -5857,8 +5027,7 @@ mod w_be_integration_tests {
             )
         };
 
-        // A dimension with only a lectern has an empty ticking set.
-        place(dim, pos, VanillaBlockEntity::Lectern(LecternBlockEntity::default()));
+        place(dim, pos, BlockEntity::Lectern(UnifiedLecternBe::default()));
         tick_world_block_entities(dim, 0, &[], 7);
         let (r0, h0) = rebuild_hits(&counts());
         tick_world_block_entities(dim, 1, &[], 7);
@@ -5866,23 +5035,20 @@ mod w_be_integration_tests {
         assert_eq!(r1, r0, "unchanged registry must not re-sort");
         assert_eq!(h1, h0 + 1, "unchanged registry must hit the cache");
 
-        // A non-ticking entity does not change the ticking set: still a hit.
-        place(dim, (pos.0 - 1, pos.1, pos.2), VanillaBlockEntity::Lectern(LecternBlockEntity::default()));
+        place(dim, (pos.0 - 1, pos.1, pos.2), BlockEntity::Lectern(UnifiedLecternBe::default()));
         tick_world_block_entities(dim, 2, &[], 7);
         assert_eq!(rebuild_hits(&counts()).0, r0, "a lectern must not invalidate the tick list");
 
-        // A ticking insert and a direct-registry remove each invalidate once.
-        place(dim, (pos.0 + 1, pos.1, pos.2), VanillaBlockEntity::Jukebox(JukeboxBlockEntity::default()));
+        place(dim, (pos.0 + 1, pos.1, pos.2), BlockEntity::Jukebox(Jukebox::default()));
         tick_world_block_entities(dim, 3, &[], 7);
         assert_eq!(rebuild_hits(&counts()).0, r0 + 1, "insert must invalidate the cache");
         remove(dim, (pos.0 + 1, pos.1, pos.2));
         tick_world_block_entities(dim, 4, &[], 7);
         assert_eq!(rebuild_hits(&counts()).0, r0 + 2, "remove must invalidate the cache");
 
-        // A kind swap at an existing key changes the fingerprint too.
         lock_world_block_entities().insert(
             (dim, pos.0, pos.1, pos.2),
-            BlockEntity::Jukebox(JukeboxBlockEntity::default()),
+            BlockEntity::Jukebox(Jukebox::default()),
         );
         tick_world_block_entities(dim, 5, &[], 7);
         assert_eq!(rebuild_hits(&counts()).0, r0 + 3, "kind swap must invalidate the cache");
@@ -5891,67 +5057,44 @@ mod w_be_integration_tests {
         tick_world_block_entities(dim, 6, &[], 7);
     }
 
-    /// 500 idle machines plus two live ones: the idle half must skip
-    /// dispatch entirely while the brewing stand finishes its 400-tick brew
-    /// and the jukebox counts every pass — vanilla progression, zero idle
-    /// work.
     #[test]
     fn w_be_idle_machines_sleep_while_active_ones_tick() {
-        // The guard keeps a concurrent save/load or world-tick stage from
-        // touching the shared registry while the 402-tick fixture runs.
         let _guard = world_guard();
         let dim = DimId::from_raw(0xBE02);
         let base = (62_000, 80, 62_000);
         for i in 0..250 {
-            place(
-                dim,
-                (base.0 + i, base.1, base.2),
-                VanillaBlockEntity::Campfire(CampfireBlockEntity::default()),
-            );
-            place(
-                dim,
-                (base.0, base.1, base.2 + 1_000 + i),
-                VanillaBlockEntity::Jukebox(JukeboxBlockEntity::default()),
-            );
+            place(dim, (base.0 + i, base.1, base.2), BlockEntity::Campfire(Campfire::default()));
+            place(dim, (base.0, base.1, base.2 + 1_000 + i), BlockEntity::Jukebox(Jukebox::default()));
         }
         let brew_pos = (base.0, base.1, base.2 + 2_000);
+        let brew_stand = BrewingStand {
+            bottles: [Some(BrewingPotion {
+                kind: PotionKind::Water,
+                form: PotionForm::Drinkable,
+            }); 3],
+            ingredient: Some((BrewingIngredient::NetherWart, 2)),
+            blaze_powder: 1,
+            ..Default::default()
+        };
         place(
             dim,
             brew_pos,
-            VanillaBlockEntity::BrewingStand(BrewingStand {
-                bottles: [Some(BrewingPotion {
-                    kind: PotionKind::Water,
-                    form: PotionForm::Drinkable,
-                }); 3],
-                ingredient: Some((BrewingIngredient::NetherWart, 2)),
-                blaze_powder: 1,
-                ..Default::default()
+            BlockEntity::BrewingStand(UnifiedBrewingBe {
+                menu: BrewingMenu::default(),
+                stand: brew_stand,
             }),
         );
         let music_pos = (base.0 + 1, base.1, base.2 + 2_000);
-        place(
-            dim,
-            music_pos,
-            VanillaBlockEntity::Jukebox(JukeboxBlockEntity {
-                record_item: Some("minecraft:music_disc_cat".into()),
-                ..Default::default()
-            }),
-        );
+        place(dim, music_pos, BlockEntity::Jukebox(playing_jukebox("minecraft:music_disc_cat")));
 
         let counts = be_counts_for(dim);
         let dispatched = || counts.dispatched.load(Ordering::Relaxed);
         let skipped = || counts.skipped.load(Ordering::Relaxed);
         let (d0, s0) = (dispatched(), skipped());
         assert!(tick_world_block_entities_inner(dim, 0, &[], 42, true).is_empty());
-        assert_eq!(
-            dispatched() - d0,
-            2,
-            "only the brewing stand and the record jukebox may dispatch"
-        );
+        assert_eq!(dispatched() - d0, 2, "only the brewing stand and the record jukebox may dispatch");
         assert_eq!(skipped() - s0, 500, "every idle machine must skip");
 
-        // Vanilla progression: 399 quiet ticks, then the brew completes on
-        // tick 400 exactly like the single-stand fixture.
         for tick in 1..400 {
             assert!(tick_world_block_entities_inner(dim, tick, &[], 42, true).is_empty());
         }
@@ -5959,24 +5102,16 @@ mod w_be_integration_tests {
             WorldBlockEntityEvent::Brewed { pos: brew_pos, ejected_glass_bottle: false }
         ]);
 
-        // Once the brew finishes the stand goes inert and sleeps too: the
-        // next pass dispatches only the still-playing jukebox.
         let (d1, s1) = (dispatched(), skipped());
         assert!(tick_world_block_entities_inner(dim, 401, &[], 42, true).is_empty());
         assert_eq!(dispatched() - d1, 1);
         assert_eq!(skipped() - s1, 501);
 
-        // The jukebox counted every dispatched pass: ticks 0..=401 = 402.
-        let VanillaBlockEntity::Jukebox(jukebox) = remove(dim, music_pos) else {
-            panic!("jukebox")
-        };
-        assert_eq!(jukebox.ticks_since_song_started, 402);
-        // The finished stand is inert with its brew state intact.
-        let VanillaBlockEntity::BrewingStand(stand) = remove(dim, brew_pos) else {
-            panic!("stand")
-        };
-        assert_eq!(stand.brew_time, 0);
-        assert_eq!(stand.fuel, 19);
+        let BlockEntity::Jukebox(jukebox) = remove(dim, music_pos) else { panic!("jukebox") };
+        assert_eq!(jukebox.ticks_since_song_started(), Some(402));
+        let BlockEntity::BrewingStand(be) = remove(dim, brew_pos) else { panic!("stand") };
+        assert_eq!(be.stand.brew_time, 0);
+        assert_eq!(be.stand.fuel, 19);
         for i in 0..250 {
             remove(dim, (base.0 + i, base.1, base.2));
             remove(dim, (base.0, base.1, base.2 + 1_000 + i));
@@ -6026,11 +5161,11 @@ mod stage12_live_wiring_tests {
         test_reg().state_of(name, None)
     }
 
-    fn place(dim: DimId, pos: BlockPos, entity: VanillaBlockEntity) {
+    fn place(dim: DimId, pos: BlockPos, entity: BlockEntity) {
         assert!(register_world_block_entity(dim, pos, entity).is_none());
     }
 
-    fn remove(dim: DimId, pos: BlockPos) -> VanillaBlockEntity {
+    fn remove(dim: DimId, pos: BlockPos) -> BlockEntity {
         remove_world_block_entity(dim, pos).expect("block entity registered")
     }
 
@@ -6085,7 +5220,7 @@ mod stage12_live_wiring_tests {
         place(
             dim,
             pos,
-            VanillaBlockEntity::Conduit(ConduitState {
+            BlockEntity::Conduit(ConduitState {
                 active: true,
                 hunting: true,
                 frame_blocks: CONDUIT_MIN_KILL_FRAME as u16,
@@ -6103,7 +5238,7 @@ mod stage12_live_wiring_tests {
         assert_eq!(hp_of(&dry), dry_hp, "a dry Enemy is never targeted");
         assert_eq!(hp_of(&cow), cow_hp, "a wet non-Enemy is never targeted");
 
-        let VanillaBlockEntity::Conduit(conduit) = remove(dim, pos) else {
+        let BlockEntity::Conduit(conduit) = remove(dim, pos) else {
             panic!("conduit")
         };
         assert_eq!(conduit.frame_blocks, CONDUIT_MIN_KILL_FRAME as u16);
@@ -6140,7 +5275,7 @@ mod stage12_live_wiring_tests {
             assert!(hive.try_enter_hive("minecraft:bee", true));
             hive
         };
-        let _ = register_world_block_entity(dim, pos, VanillaBlockEntity::Beehive(stocked()));
+        let _ = register_world_block_entity(dim, pos, BlockEntity::Beehive(stocked()));
 
         // No Silk Touch and no fire: every occupant leaves as a live bee and
         // the colony is angered.
@@ -6163,7 +5298,7 @@ mod stage12_live_wiring_tests {
         // fixture does not depend on the default state.
         let lit_campfire = reg.with_prop(reg.state_of("minecraft:campfire", None), "lit", "true");
         set_block_dim(dim, pos.0, pos.1 - 1, pos.2, lit_campfire);
-        let _ = register_world_block_entity(dim, pos, VanillaBlockEntity::Beehive(stocked()));
+        let _ = register_world_block_entity(dim, pos, BlockEntity::Beehive(stocked()));
         let calm = break_world_beehive(dim, pos, hive_state, false).expect("hive break");
         assert_eq!(calm.released.len(), 2);
         assert!(!calm.angers_bees, "a lit campfire below calms the released bees");
@@ -6171,7 +5306,7 @@ mod stage12_live_wiring_tests {
 
         // Silk Touch moves the occupants onto the dropped item instead.
         let before = mobs().lock().unwrap_or_else(|e| e.into_inner()).len();
-        let _ = register_world_block_entity(dim, pos, VanillaBlockEntity::Beehive(stocked()));
+        let _ = register_world_block_entity(dim, pos, BlockEntity::Beehive(stocked()));
         let silk = break_world_beehive(dim, pos, hive_state, true).expect("hive break");
         assert_eq!(silk.kept.len(), 2, "silk touch preserves both occupants");
         assert!(silk.released.is_empty());
@@ -6213,23 +5348,23 @@ mod stage12_live_wiring_tests {
         let bee_at = [f64::from(pos.0) + 1.5, f64::from(pos.1) + 0.5, f64::from(pos.2) + 0.5];
         let bee = spawn("minecraft:bee", bee_at);
         let bee_hp = hp_of(&bee);
-        let _ = register_world_block_entity(dim, pos, VanillaBlockEntity::Beehive(BeehiveState::default()));
+        let _ = register_world_block_entity(dim, pos, BlockEntity::Beehive(BeehiveState::default()));
 
         // Midday and dry: the bee stays out (`BeeEnterHiveGoal` wants night or
         // rain), and the hive keeps its placeholder occupant list empty.
         assert!(tick_world_block_entities(dim, 1, &[], 3).is_empty());
         assert_eq!(hp_of(&bee), bee_hp, "the bee is untouched");
-        let VanillaBlockEntity::Beehive(hive) = remove(dim, pos) else {
+        let BlockEntity::Beehive(hive) = remove(dim, pos) else {
             panic!("beehive")
         };
         assert!(hive.occupants.is_empty(), "no admission by day");
-        place(dim, pos, VanillaBlockEntity::Beehive(hive));
+        place(dim, pos, BlockEntity::Beehive(hive));
 
         // Night: the entrance moves the bee out of the world and into the hive,
         // exactly as `tryEnterHive` does with the entity.
         WORLD_TIME.store(18_000, Ordering::Relaxed);
         assert!(tick_world_block_entities(dim, 2, &[], 3).is_empty());
-        let VanillaBlockEntity::Beehive(hive) = remove(dim, pos) else {
+        let BlockEntity::Beehive(hive) = remove(dim, pos) else {
             panic!("beehive")
         };
         assert_eq!(hive.occupants.len(), 1, "the bee entered at night");
@@ -6374,18 +5509,18 @@ mod stage12_live_wiring_tests {
         let _ = register_world_block_entity(
             dim,
             pos,
-            VanillaBlockEntity::Beehive(BeehiveState::default()),
+            BlockEntity::Beehive(BeehiveState::default()),
         );
 
         // Night, but a normal fire beside the hive: `isHiveNearFire` is true,
         // so `wantsToEnterHive` is false and the bee stays out.
         set_block_dim(dim, pos.0 + 1, pos.1, pos.2, reg.state_of("minecraft:fire", None));
         assert!(tick_world_block_entities(dim, 1, &[], 3).is_empty());
-        let VanillaBlockEntity::Beehive(hive) = remove(dim, pos) else {
+        let BlockEntity::Beehive(hive) = remove(dim, pos) else {
             panic!("beehive")
         };
         assert!(hive.occupants.is_empty(), "fire nearby blocks hive entry");
-        place(dim, pos, VanillaBlockEntity::Beehive(hive));
+        place(dim, pos, BlockEntity::Beehive(hive));
 
         // Remove the fire and light a campfire below: sedated, but not
         // fire-nearby, so the bee enters at night.
@@ -6394,7 +5529,7 @@ mod stage12_live_wiring_tests {
             reg.with_prop(reg.state_of("minecraft:campfire", None), "lit", "true");
         set_block_dim(dim, pos.0, pos.1 - 1, pos.2, lit_campfire);
         assert!(tick_world_block_entities(dim, 2, &[], 3).is_empty());
-        let VanillaBlockEntity::Beehive(hive) = remove(dim, pos) else {
+        let BlockEntity::Beehive(hive) = remove(dim, pos) else {
             panic!("beehive")
         };
         assert_eq!(
@@ -7470,7 +6605,7 @@ fn p2_plant_random_tick(
 fn wbe_default_for(name: &str) -> Option<BlockEntity> {
     Some(match name {
         "minecraft:campfire" | "minecraft:soul_campfire" => {
-            BlockEntity::Campfire(CampfireBlockEntity::default())
+            BlockEntity::Campfire(Campfire::default())
         }
         "minecraft:brewing_stand" => {
             BlockEntity::BrewingStand(UnifiedBrewingBe::default())
@@ -7478,16 +6613,14 @@ fn wbe_default_for(name: &str) -> Option<BlockEntity> {
         "minecraft:spawner" => {
             BlockEntity::MobSpawner(MobSpawnerBlockEntity::default())
         }
-        "minecraft:jukebox" => BlockEntity::Jukebox(JukeboxBlockEntity::default()),
-        "minecraft:lectern" => BlockEntity::Lectern(LecternBlockEntity::default()),
+        "minecraft:jukebox" => BlockEntity::Jukebox(Jukebox::default()),
+        "minecraft:lectern" => BlockEntity::Lectern(UnifiedLecternBe::default()),
         "minecraft:chiseled_bookshelf" => {
-            BlockEntity::ChiseledBookshelf(ChiseledBookshelfBlockEntity::default())
+            BlockEntity::ChiseledBookshelf(ChiseledBookshelf::default())
         }
-        "minecraft:decorated_pot" => {
-            BlockEntity::DecoratedPot(DecoratedPotBlockEntity::default())
-        }
-        "minecraft:beacon" => BlockEntity::Beacon(BeaconBlockEntity::default()),
-        "minecraft:crafter" => BlockEntity::Crafter(CrafterBlockEntity::default()),
+        "minecraft:decorated_pot" => BlockEntity::DecoratedPot(DecoratedPot::default()),
+        "minecraft:beacon" => BlockEntity::Beacon(Beacon::default()),
+        "minecraft:crafter" => BlockEntity::Crafter(UnifiedCrafterBe::default()),
         "minecraft:conduit" => BlockEntity::Conduit(ConduitState::default()),
         "minecraft:beehive" | "minecraft:bee_nest" => {
             BlockEntity::Beehive(BeehiveState::default())
@@ -15154,10 +14287,12 @@ mod vanilla_blocks_tests {
         let _guard = world_guard();
         let dim = DimId::Overworld;
         let campfire = || {
-            VanillaBlockEntity::Campfire(CampfireBlockEntity {
+            BlockEntity::Campfire(Campfire {
                 slots: std::array::from_fn(|i| {
-                    (i == 0).then(|| ("minecraft:beef".to_string(), 0, 1))
+                    (i == 0).then(|| BlockEntityItem::new("minecraft:beef", 1)).flatten()
                 }),
+                cooking_times: [0; 4],
+                cooking_total_times: [1, 0, 0, 0],
             })
         };
         let positions = [(25200, 210, 25200), (25201, 210, 25200), (25202, 210, 25200)];
@@ -15172,11 +14307,11 @@ mod vanilla_blocks_tests {
                     ),
                 ),
                 1 => (
-                    VanillaBlockEntity::Jukebox(JukeboxBlockEntity::default()),
+                    BlockEntity::Jukebox(Jukebox::default()),
                     reg().state_of("minecraft:jukebox", None),
                 ),
                 _ => (
-                    VanillaBlockEntity::Crafter(CrafterBlockEntity::default()),
+                    BlockEntity::Crafter(UnifiedCrafterBe::default()),
                     reg().state_of("minecraft:crafter", None),
                 ),
             };
@@ -15184,10 +14319,10 @@ mod vanilla_blocks_tests {
             set_block_dim(dim, pos.0, pos.1, pos.2, block);
         }
 
-        let first = tick_world_block_entities(dim, 7, &[], 42);
+        let first = tick_world_block_entities_inner(dim, 7, &[], 42, true);
         // Re-arm the finished campfire slot so the second tick is identical.
         register_world_block_entity(dim, positions[0], campfire());
-        let second = tick_world_block_entities(dim, 7, &[], 42);
+        let second = tick_world_block_entities_inner(dim, 7, &[], 42, true);
         assert_eq!(first, second, "reused scratch changed the tick's events");
         assert!(
             first.iter().any(|event| matches!(event, WorldBlockEntityEvent::Cooked { .. })),

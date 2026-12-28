@@ -283,10 +283,10 @@ fn play_c2s_set_beacon_effect(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayP
                 return (false, false);
             };
             let state = block_at_dim(bdim, bx, by, bz);
-            let mut store = live_block_entities()
+            let mut store = unified_block_entities()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let Some(LiveBlockEntity::Beacon(beacon)) = store.at(reg, (bdim, bx, by, bz), state)
+            let Some(BlockEntity::Beacon(beacon)) = store.at(reg, (bdim, bx, by, bz), state)
             else {
                 return (false, false);
             };

@@ -591,63 +591,26 @@ impl UnifiedBrewingBe {
         block_entity_put(&mut fields, "Fuel", Tag::Byte(self.stand.fuel as i8));
         Tag::Compound(fields)
     }
-
-    pub(crate) fn from_live_stand(stand: &BrewingStand) -> Self {
-        let mut slots: [Stack; 5] = std::array::from_fn(|_| (0, 0, Vec::new()));
-        for (slot, bottle) in slots[..3].iter_mut().zip(stand.bottles) {
-            if let Some(potion) = bottle {
-                *slot = brewing_potion_stack(potion);
-            }
-        }
-        if let Some((ingredient, count)) = stand.ingredient {
-            slots[3] = brewing_ingredient_stack(ingredient, count);
-        }
-        if stand.blaze_powder > 0 {
-            slots[4] = name_to_item("blaze_powder")
-                .map(|item| (item, stand.blaze_powder, Vec::new()))
-                .unwrap_or((0, 0, Vec::new()));
-        }
-        Self {
-            menu: BrewingMenu { slots },
-            stand: stand.clone(),
-        }
-    }
-
-    fn to_live_stand(&self) -> BrewingStand {
-        self.stand.clone()
-    }
-}
-
-fn brewing_potion_stack(potion: BrewingPotion) -> Stack {
-    let name = match potion.form {
-        PotionForm::Drinkable => "potion",
-        PotionForm::Splash => "splash_potion",
-        PotionForm::Lingering => "lingering_potion",
-    };
-    let Some(item) = name_to_item(name) else {
-        return (0, 0, Vec::new());
-    };
-    let Some(id) = LIVE_POTIONS
-        .iter()
-        .position(|&(_, kind)| kind == potion.kind)
-    else {
-        return (0, 0, Vec::new());
-    };
-    let payload = encode_potion_contents_payload(Some(id as i64), None, &[]);
-    let mut stack = (item, 1, Vec::new());
-    comp_set(&mut stack.2, COMP_POTION_CONTENTS, payload);
-    stack
-}
-
-fn brewing_ingredient_stack(ingredient: BrewingIngredient, count: u8) -> Stack {
-    let name = potion_registry_path(&format!("{ingredient:?}"));
-    name_to_item(&name)
-        .map(|item| (item, count, Vec::new()))
-        .unwrap_or((0, 0, Vec::new()))
 }
 
 fn clamp_i16(value: i32) -> i16 {
     value.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
+}
+
+/// One lectern block entity: the vanilla `Lectern` state plus the runtime
+/// page-turn pulse deadline (not persisted in NBT).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct UnifiedLecternBe {
+    pub(crate) lectern: Lectern,
+    pub(crate) pulse_end: Option<i64>,
+}
+
+/// One crafter block entity: the boxed vanilla `Crafter` state plus the runtime
+/// 4-tick craft scheduling deadline (not persisted in NBT).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct UnifiedCrafterBe {
+    pub(crate) crafter: Box<Crafter>,
+    pub(crate) craft_due: Option<i64>,
 }
 
 // ---------- Unified BlockEntity enum ----------
@@ -658,14 +621,14 @@ pub(crate) enum BlockEntity {
     Furnace(UnifiedFurnaceBe),
     Sign(UnifiedSignBe),
     BrewingStand(UnifiedBrewingBe),
-    Crafter(CrafterBlockEntity),
-    Campfire(CampfireBlockEntity),
-    Jukebox(JukeboxBlockEntity),
+    Crafter(UnifiedCrafterBe),
+    Campfire(Campfire),
+    Jukebox(Jukebox),
     MobSpawner(MobSpawnerBlockEntity),
-    Lectern(LecternBlockEntity),
-    ChiseledBookshelf(ChiseledBookshelfBlockEntity),
-    DecoratedPot(DecoratedPotBlockEntity),
-    Beacon(BeaconBlockEntity),
+    Lectern(UnifiedLecternBe),
+    ChiseledBookshelf(ChiseledBookshelf),
+    DecoratedPot(DecoratedPot),
+    Beacon(Beacon),
     Conduit(ConduitState),
     Beehive(BeehiveState),
     Banner(Banner),
@@ -728,17 +691,17 @@ impl BlockEntity {
         }
     }
 
-    pub(crate) fn to_anvil_nbt(&self, x: i32, y: i32, z: i32) -> Tag {
-        let payload = match self {
+    pub(crate) fn to_payload_nbt(&self) -> Tag {
+        match self {
             Self::Container(container) => container.encode_payload(),
             Self::Furnace(furnace) => furnace.encode_payload(),
             Self::Sign(sign) => sign.encode_payload(),
             Self::BrewingStand(stand) => stand.encode_payload(),
-            Self::Crafter(be) => be.to_nbt(),
+            Self::Crafter(be) => be.crafter.to_nbt(),
             Self::Campfire(be) => be.to_nbt(),
             Self::Jukebox(be) => be.to_nbt(),
             Self::MobSpawner(be) => be.to_nbt(),
-            Self::Lectern(be) => be.to_nbt(),
+            Self::Lectern(be) => be.lectern.to_nbt(),
             Self::ChiseledBookshelf(be) => be.to_nbt(),
             Self::DecoratedPot(be) => be.to_nbt(),
             Self::Beacon(be) => be.to_nbt(),
@@ -754,8 +717,89 @@ impl BlockEntity {
             Self::CommandBlock(be) => command_block_encode_payload(be),
             Self::Bell(be) => bell_encode_payload(be),
             Self::SculkCatalyst(be) => sculk_catalyst_encode_payload(be),
-        };
-        be_with_header(self.vanilla_id(), x, y, z, payload)
+        }
+    }
+
+    pub(crate) fn to_anvil_nbt(&self, x: i32, y: i32, z: i32) -> Tag {
+        be_with_header(self.vanilla_id(), x, y, z, self.to_payload_nbt())
+    }
+
+    pub(crate) fn load_live(reg: &BReg, state: u32, id: &str, tag: &Tag) -> Option<Self> {
+        Some(match live_block_entity_family(id)? {
+            LiveBlockEntityFamily::Beacon => Self::Beacon(Beacon::from_nbt(tag)),
+            LiveBlockEntityFamily::Campfire => Self::Campfire(Campfire::from_nbt(tag)),
+            LiveBlockEntityFamily::Lectern => Self::Lectern(UnifiedLecternBe {
+                lectern: Lectern::from_nbt(tag),
+                pulse_end: None,
+            }),
+            LiveBlockEntityFamily::ChiseledBookshelf => {
+                Self::ChiseledBookshelf(ChiseledBookshelf::from_nbt(tag))
+            }
+            LiveBlockEntityFamily::DecoratedPot => Self::DecoratedPot(DecoratedPot::from_nbt(tag)),
+            LiveBlockEntityFamily::Crafter => Self::Crafter(UnifiedCrafterBe {
+                crafter: Box::new(Crafter::from_nbt(tag)),
+                craft_due: None,
+            }),
+            LiveBlockEntityFamily::Jukebox => {
+                Self::Jukebox(Jukebox::from_nbt(tag, jukebox_song_for))
+            }
+            LiveBlockEntityFamily::Banner => Self::Banner(Banner::from_nbt(tag)),
+            LiveBlockEntityFamily::Skull => Self::Skull(Skull::from_nbt(tag)),
+            LiveBlockEntityFamily::Brushable => Self::Brushable(Brushable::from_nbt(tag)),
+            LiveBlockEntityFamily::TrialSpawner => Self::TrialSpawner(TrialSpawner::from_nbt(tag)),
+            LiveBlockEntityFamily::Jigsaw => Self::Jigsaw(JigsawBlock::from_nbt(tag)),
+            LiveBlockEntityFamily::StructureBlock => {
+                if matches!(tag, Tag::End) {
+                    let mut sb = StructureBlock::default();
+                    if let Some(mode) = reg.get_prop(state, "mode") {
+                        sb.mode = mode.to_ascii_uppercase();
+                    }
+                    Self::StructureBlock(sb)
+                } else {
+                    Self::StructureBlock(StructureBlock::from_nbt(tag))
+                }
+            }
+            LiveBlockEntityFamily::Vault => {
+                let phase = match reg.get_prop(state, "vault_state").as_deref() {
+                    Some("active") => VaultPhase::Active,
+                    Some("unlocking") => VaultPhase::Unlocking,
+                    Some("ejecting") => VaultPhase::Ejecting,
+                    _ => VaultPhase::Inactive,
+                };
+                let mut vault = Vault::from_nbt(tag, phase);
+                if tag.get("config").is_none()
+                    && reg.get_prop(state, "ominous").as_deref() == Some("true")
+                {
+                    vault.config.key_item = BlockEntityItem::new("ominous_trial_key", 1);
+                    if let Ok(loot_table) =
+                        ResourceLocation::parse("minecraft:chests/trial_chambers/reward_ominous")
+                    {
+                        vault.config.loot_table = loot_table;
+                    }
+                }
+                Self::Vault(vault)
+            }
+        })
+    }
+
+    pub(crate) fn is_live_be_family(&self) -> bool {
+        matches!(
+            self,
+            Self::Beacon(_)
+                | Self::Campfire(_)
+                | Self::Lectern(_)
+                | Self::ChiseledBookshelf(_)
+                | Self::DecoratedPot(_)
+                | Self::Crafter(_)
+                | Self::Jukebox(_)
+                | Self::Banner(_)
+                | Self::Skull(_)
+                | Self::Brushable(_)
+                | Self::TrialSpawner(_)
+                | Self::Vault(_)
+                | Self::Jigsaw(_)
+                | Self::StructureBlock(_)
+        )
     }
 
     pub(crate) fn from_anvil_nbt(tag: &Tag) -> Option<Self> {
@@ -803,18 +847,22 @@ impl BlockEntity {
             "minecraft:brewing_stand" => {
                 UnifiedBrewingBe::decode_payload(tag).map(Self::BrewingStand)
             }
-            "minecraft:crafter" => CrafterBlockEntity::from_nbt(tag).map(Self::Crafter),
-            "minecraft:campfire" => CampfireBlockEntity::from_nbt(tag).map(Self::Campfire),
-            "minecraft:jukebox" => JukeboxBlockEntity::from_nbt(tag).map(Self::Jukebox),
+            "minecraft:crafter" => Some(Self::Crafter(UnifiedCrafterBe {
+                crafter: Box::new(Crafter::from_nbt(tag)),
+                craft_due: None,
+            })),
+            "minecraft:campfire" => Some(Self::Campfire(Campfire::from_nbt(tag))),
+            "minecraft:jukebox" => Some(Self::Jukebox(Jukebox::from_nbt(tag, jukebox_song_for))),
             "minecraft:mob_spawner" => MobSpawnerBlockEntity::from_nbt(tag).map(Self::MobSpawner),
-            "minecraft:lectern" => LecternBlockEntity::from_nbt(tag).map(Self::Lectern),
+            "minecraft:lectern" => Some(Self::Lectern(UnifiedLecternBe {
+                lectern: Lectern::from_nbt(tag),
+                pulse_end: None,
+            })),
             "minecraft:chiseled_bookshelf" => {
-                ChiseledBookshelfBlockEntity::from_nbt(tag).map(Self::ChiseledBookshelf)
+                Some(Self::ChiseledBookshelf(ChiseledBookshelf::from_nbt(tag)))
             }
-            "minecraft:decorated_pot" => {
-                DecoratedPotBlockEntity::from_nbt(tag).map(Self::DecoratedPot)
-            }
-            "minecraft:beacon" => BeaconBlockEntity::from_nbt(tag).map(Self::Beacon),
+            "minecraft:decorated_pot" => Some(Self::DecoratedPot(DecoratedPot::from_nbt(tag))),
+            "minecraft:beacon" => Some(Self::Beacon(Beacon::from_nbt(tag))),
             "minecraft:conduit" => ConduitState::from_nbt(tag).map(Self::Conduit),
             "minecraft:beehive" => BeehiveState::from_nbt(tag).map(Self::Beehive),
             "minecraft:banner" => Some(Self::Banner(Banner::from_nbt(tag))),
@@ -887,42 +935,39 @@ impl BlockEntity {
                 .slots
                 .iter()
                 .flatten()
-                .filter_map(|(id, _, _)| name_to_item(id).map(|item| (item, 1u8, Vec::new())))
+                .filter_map(BlockEntityItem::to_stack)
                 .collect(),
             Self::ChiseledBookshelf(shelf) => shelf
                 .slots
                 .iter()
                 .flatten()
-                .filter_map(|id| name_to_item(id).map(|item| (item, 1u8, Vec::new())))
+                .filter_map(BlockEntityItem::to_stack)
                 .collect(),
-            Self::DecoratedPot(pot) => {
-                if pot.item_count == 0 {
-                    Vec::new()
-                } else {
-                    pot.item_id
-                        .as_deref()
-                        .and_then(name_to_item)
-                        .map(|item| vec![(item, pot.item_count, Vec::new())])
-                        .unwrap_or_default()
-                }
-            }
+            Self::DecoratedPot(pot) => pot
+                .item
+                .as_ref()
+                .and_then(BlockEntityItem::to_stack)
+                .into_iter()
+                .collect(),
             Self::Jukebox(jukebox) => jukebox
-                .record_item
-                .as_deref()
-                .and_then(name_to_item)
-                .map(|item| vec![(item, 1u8, Vec::new())])
-                .unwrap_or_default(),
+                .record
+                .as_ref()
+                .and_then(BlockEntityItem::to_stack)
+                .into_iter()
+                .collect(),
             Self::Lectern(lectern) => lectern
-                .book_item
-                .as_deref()
-                .and_then(name_to_item)
-                .map(|item| vec![(item, 1u8, Vec::new())])
-                .unwrap_or_default(),
+                .lectern
+                .book
+                .as_ref()
+                .and_then(BlockEntityItem::to_stack)
+                .into_iter()
+                .collect(),
             Self::Crafter(crafter) => crafter
-                .slots
+                .crafter
+                .slots()
                 .iter()
                 .flatten()
-                .filter_map(|(id, count)| name_to_item(id).map(|item| (item, *count, Vec::new())))
+                .filter_map(BlockEntityItem::to_stack)
                 .collect(),
             Self::Sign(_)
             | Self::MobSpawner(_)
@@ -1290,10 +1335,16 @@ pub(crate) struct RetiredBlockEntity {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct BlockEntityStore {
     entries: HashMap<DimBlockPos, BlockEntity>,
+    /// Optional owning block id for entries materialized through `at()` /
+    /// `insert_with_block()`. Same-block property writes preserve the entry;
+    /// block-identity changes evict it on sight or during `discover()`.
+    block_ids: HashMap<DimBlockPos, i32>,
     /// `entries` positions bucketed by chunk. Every mutator keeps this index
     /// exact: `insert` adds once, `remove` drops the position and prunes an
     /// empty bucket, `remove_chunk` removes the bucket, `clear` clears both.
     chunk_index: HashMap<DimChunkKey, Vec<DimBlockPos>>,
+    chunk_versions: HashMap<DimChunkKey, u64>,
+    scanned_at: u64,
     version: u64,
 }
 
@@ -1318,6 +1369,10 @@ impl BlockEntityStore {
         self.entries.get(&pos)
     }
 
+    pub(crate) fn block_id_of(&self, pos: DimBlockPos) -> Option<i32> {
+        self.block_ids.get(&pos).copied()
+    }
+
     pub(crate) fn get_mut(&mut self, pos: DimBlockPos) -> Option<&mut BlockEntity> {
         if self.entries.contains_key(&pos) {
             self.version = self.version.wrapping_add(1);
@@ -1328,6 +1383,7 @@ impl BlockEntityStore {
     }
 
     pub(crate) fn insert(&mut self, pos: DimBlockPos, entity: BlockEntity) -> Option<BlockEntity> {
+        self.block_ids.remove(&pos);
         let previous = self.entries.insert(pos, entity);
         let chunk = Self::chunk_of(pos);
         let bucket = self.chunk_index.entry(chunk).or_default();
@@ -1338,11 +1394,109 @@ impl BlockEntityStore {
         previous
     }
 
+    pub(crate) fn insert_with_block(
+        &mut self,
+        pos: DimBlockPos,
+        block_id: i32,
+        entity: BlockEntity,
+    ) -> Option<BlockEntity> {
+        let previous = self.insert(pos, entity);
+        if block_id != 0 {
+            self.block_ids.insert(pos, block_id);
+        }
+        previous
+    }
+
     pub(crate) fn remove(&mut self, pos: DimBlockPos) -> Option<BlockEntity> {
         let removed = self.entries.remove(&pos)?;
+        self.block_ids.remove(&pos);
         self.index_drop(pos);
         self.version = self.version.wrapping_add(1);
         Some(removed)
+    }
+
+    pub(crate) fn drop_chunk_version(&mut self, dim: DimId, cx: i32, cz: i32) {
+        self.chunk_versions.remove(&(dim, cx, cz));
+    }
+
+    pub(crate) fn at(&mut self, reg: &BReg, key: DimBlockPos, state: u32) -> Option<&mut BlockEntity> {
+        let block = reg.block_id_of(state)?;
+        let id = live_block_entity_id(reg.name_of(state))?;
+        let stale = match self.entries.get(&key) {
+            Some(existing) => {
+                existing.vanilla_id() != id
+                    || self.block_ids.get(&key).is_some_and(|&stored| stored != block)
+            }
+            None => false,
+        };
+        if stale {
+            self.remove(key);
+        }
+        if !self.entries.contains_key(&key) {
+            let entity = BlockEntity::load_live(reg, state, id, &Tag::End)?;
+            self.insert_with_block(key, block, entity);
+        } else {
+            self.block_ids.entry(key).or_insert(block);
+        }
+        self.version = self.version.wrapping_add(1);
+        self.entries.get_mut(&key)
+    }
+
+    pub(crate) fn discover(&mut self, reg: &BReg) {
+        let sequence = CHUNK_VERSION_SEQ.load(Ordering::Relaxed);
+        if self.scanned_at == sequence {
+            return;
+        }
+        let first_scan = self.scanned_at == 0;
+        self.scanned_at = sequence;
+        let mut changed = chunk_versions()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter_map(|(&key, &version)| {
+                (self.chunk_versions.insert(key, version) != Some(version)).then_some(key)
+            })
+            .collect::<HashSet<_>>();
+        let placements = {
+            let edits = world().read_all();
+            if first_scan {
+                changed.extend(edits.keys().copied());
+            }
+            let mut placements = Vec::new();
+            for &(dim, cx, cz) in &changed {
+                let Some(cells) = edits.get(&(dim, cx, cz)) else {
+                    continue;
+                };
+                placements.extend(cells.iter().filter_map(|(&index, &state)| {
+                    live_block_entity_id(reg.name_of(state))?;
+                    let key = (
+                        dim,
+                        (cx << 4) + (index & 15) as i32,
+                        MIN_Y + (index >> 8) as i32,
+                        (cz << 4) + ((index >> 4) & 15) as i32,
+                    );
+                    Some((key, state))
+                }));
+            }
+            placements
+        };
+        let mut drop_positions = Vec::new();
+        for (&pos @ (dim, x, y, z), entity) in &self.entries {
+            if !entity.is_live_be_family() || !changed.contains(&(dim, x >> 4, z >> 4)) {
+                continue;
+            }
+            if let Some(&tracked_block) = self.block_ids.get(&pos) {
+                if reg.block_id_of(block_at_dim(dim, x, y, z)) != Some(tracked_block) {
+                    drop_positions.push(pos);
+                }
+            }
+        }
+        for pos in drop_positions {
+            self.remove(pos);
+        }
+        for (key, state) in placements {
+            self.at(reg, key, state);
+        }
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&DimBlockPos, &BlockEntity)> {
@@ -1379,6 +1533,7 @@ impl BlockEntityStore {
         });
         if self.entries.len() != before {
             for pos in removed {
+                self.block_ids.remove(&pos);
                 self.index_drop(pos);
             }
             self.version = self.version.wrapping_add(1);
@@ -1409,6 +1564,7 @@ impl BlockEntityStore {
         };
         let mut removed = Vec::with_capacity(positions.len());
         for pos in positions {
+            self.block_ids.remove(&pos);
             if let Some(entity) = self.entries.remove(&pos) {
                 removed.push((pos, entity));
             }
@@ -1420,9 +1576,12 @@ impl BlockEntityStore {
     }
 
     pub(crate) fn clear(&mut self) {
-        if !self.entries.is_empty() || !self.chunk_index.is_empty() {
+        if !self.entries.is_empty() || !self.chunk_index.is_empty() || !self.block_ids.is_empty() {
             self.entries.clear();
+            self.block_ids.clear();
             self.chunk_index.clear();
+            self.chunk_versions.clear();
+            self.scanned_at = 0;
             self.version = self.version.wrapping_add(1);
         }
     }
@@ -1721,96 +1880,14 @@ pub(crate) fn unified_block_entities() -> &'static std::sync::Mutex<BlockEntityS
     STORE.get_or_init(|| std::sync::Mutex::new(BlockEntityStore::new()))
 }
 
-// ---------- VanillaBlockEntity bridge ----------
-
-impl From<&VanillaBlockEntity> for BlockEntity {
-    fn from(entity: &VanillaBlockEntity) -> Self {
-        match entity {
-            VanillaBlockEntity::BrewingStand(stand) => {
-                Self::BrewingStand(UnifiedBrewingBe::from_live_stand(stand))
-            }
-            VanillaBlockEntity::Crafter(be) => Self::Crafter(be.clone()),
-            VanillaBlockEntity::Campfire(be) => Self::Campfire(be.clone()),
-            VanillaBlockEntity::Jukebox(be) => Self::Jukebox(be.clone()),
-            VanillaBlockEntity::MobSpawner(be) => Self::MobSpawner(be.clone()),
-            VanillaBlockEntity::Lectern(be) => Self::Lectern(be.clone()),
-            VanillaBlockEntity::ChiseledBookshelf(be) => Self::ChiseledBookshelf(be.clone()),
-            VanillaBlockEntity::DecoratedPot(be) => Self::DecoratedPot(be.clone()),
-            VanillaBlockEntity::Beacon(be) => Self::Beacon(be.clone()),
-            VanillaBlockEntity::Conduit(be) => Self::Conduit(be.clone()),
-            VanillaBlockEntity::Beehive(be) => Self::Beehive(be.clone()),
-        }
-    }
-}
-
-impl From<VanillaBlockEntity> for BlockEntity {
-    fn from(entity: VanillaBlockEntity) -> Self {
-        match entity {
-            VanillaBlockEntity::BrewingStand(stand) => {
-                Self::BrewingStand(UnifiedBrewingBe::from_live_stand(&stand))
-            }
-            VanillaBlockEntity::Crafter(be) => Self::Crafter(be),
-            VanillaBlockEntity::Campfire(be) => Self::Campfire(be),
-            VanillaBlockEntity::Jukebox(be) => Self::Jukebox(be),
-            VanillaBlockEntity::MobSpawner(be) => Self::MobSpawner(be),
-            VanillaBlockEntity::Lectern(be) => Self::Lectern(be),
-            VanillaBlockEntity::ChiseledBookshelf(be) => Self::ChiseledBookshelf(be),
-            VanillaBlockEntity::DecoratedPot(be) => Self::DecoratedPot(be),
-            VanillaBlockEntity::Beacon(be) => Self::Beacon(be),
-            VanillaBlockEntity::Conduit(be) => Self::Conduit(be),
-            VanillaBlockEntity::Beehive(be) => Self::Beehive(be),
-        }
-    }
-}
-
-impl TryFrom<&BlockEntity> for VanillaBlockEntity {
-    type Error = ();
-
-    fn try_from(entity: &BlockEntity) -> Result<Self, Self::Error> {
-        match entity {
-            BlockEntity::BrewingStand(stand) => {
-                Ok(VanillaBlockEntity::BrewingStand(stand.to_live_stand()))
-            }
-            BlockEntity::Crafter(be) => Ok(VanillaBlockEntity::Crafter(be.clone())),
-            BlockEntity::Campfire(be) => Ok(VanillaBlockEntity::Campfire(be.clone())),
-            BlockEntity::Jukebox(be) => Ok(VanillaBlockEntity::Jukebox(be.clone())),
-            BlockEntity::MobSpawner(be) => Ok(VanillaBlockEntity::MobSpawner(be.clone())),
-            BlockEntity::Lectern(be) => Ok(VanillaBlockEntity::Lectern(be.clone())),
-            BlockEntity::ChiseledBookshelf(be) => {
-                Ok(VanillaBlockEntity::ChiseledBookshelf(be.clone()))
-            }
-            BlockEntity::DecoratedPot(be) => Ok(VanillaBlockEntity::DecoratedPot(be.clone())),
-            BlockEntity::Beacon(be) => Ok(VanillaBlockEntity::Beacon(be.clone())),
-            BlockEntity::Conduit(be) => Ok(VanillaBlockEntity::Conduit(be.clone())),
-            BlockEntity::Beehive(be) => Ok(VanillaBlockEntity::Beehive(be.clone())),
-            BlockEntity::Container(_)
-            | BlockEntity::Furnace(_)
-            | BlockEntity::Sign(_)
-            | BlockEntity::Banner(_)
-            | BlockEntity::Skull(_)
-            | BlockEntity::Brushable(_)
-            | BlockEntity::TrialSpawner(_)
-            | BlockEntity::Vault(_)
-            | BlockEntity::Jigsaw(_)
-            | BlockEntity::StructureBlock(_)
-            | BlockEntity::CommandBlock(_)
-            | BlockEntity::Bell(_)
-            | BlockEntity::SculkCatalyst(_) => Err(()),
-        }
-    }
-}
-
-// Compile-time production reachability for the unified store surface. The
-// legacy callers are switched over in Wave S4; until then this keeps every
-// public store/entity method checked and warning-free in `--bin megu` builds
-// using the same `const _: fn(...)` idiom `block_entity.rs` already uses.
+// Compile-time production reachability for the unified store surface.
 fn block_entity_store_production_surface(store: &mut BlockEntityStore, pos: DimBlockPos) {
     let _ = store.version();
     let _ = store.len();
     let _ = store.is_empty();
     let _ = store.get(pos);
     let _ = store.get_mut(pos);
-    let _ = store.insert(pos, BlockEntity::Beacon(BeaconBlockEntity::default()));
+    let _ = store.insert(pos, BlockEntity::Beacon(Beacon::default()));
     let _ = store.remove(pos);
     let _ = store.iter().count();
     let _ = store.iter_mut().count();
@@ -1828,16 +1905,12 @@ fn block_entity_store_production_surface(store: &mut BlockEntityStore, pos: DimB
         (entity, spill_items, stored_xp)
     });
     store.clear();
-    let entity = BlockEntity::Beacon(BeaconBlockEntity::default());
+    let entity = BlockEntity::Beacon(Beacon::default());
     let _ = entity.vanilla_id();
     let _ = entity.to_anvil_nbt(0, 0, 0);
     let _ = BlockEntity::from_anvil_nbt(&Tag::End);
     let _ = entity.break_spill_items();
     let _ = entity.break_stored_xp();
-    let converted = BlockEntity::from(VanillaBlockEntity::Beacon(BeaconBlockEntity::default()));
-    let _ = VanillaBlockEntity::try_from(&converted);
-    let shared = BlockEntity::from(VanillaBlockEntity::Campfire(CampfireBlockEntity::default()));
-    let _ = VanillaBlockEntity::try_from(&shared);
 }
 const _: fn(&mut BlockEntityStore, DimBlockPos) = block_entity_store_production_surface;
 
@@ -1960,67 +2033,80 @@ mod block_entity_store_tests {
                 stand: UnifiedBrewingBe::stand_from_slots(&brewing_slots, 250, 7),
                 menu: BrewingMenu { slots: brewing_slots },
             }),
-            BlockEntity::Crafter(CrafterBlockEntity {
+            BlockEntity::Crafter({
+                let mut crafter = Crafter::default();
+                crafter.set_slot(0, BlockEntityItem::new("minecraft:stick", 3));
+                crafter.set_slot(3, BlockEntityItem::new("minecraft:iron_ingot", 2));
+                crafter.set_slot_disabled(4, true);
+                crafter.triggered = true;
+                UnifiedCrafterBe {
+                    crafter: Box::new(crafter),
+                    craft_due: None,
+                }
+            }),
+            BlockEntity::Campfire(Campfire {
                 slots: [
-                    Some(("minecraft:stick".to_string(), 3)),
+                    BlockEntityItem::new("minecraft:beef", 1),
                     None,
-                    None,
-                    Some(("minecraft:iron_ingot".to_string(), 2)),
-                    None,
-                    None,
-                    None,
-                    None,
+                    BlockEntityItem::new("minecraft:cod", 1),
                     None,
                 ],
-                disabled_slots_mask: 1 << 4,
-                triggered: true,
+                cooking_times: [10, 0, 2, 0],
+                cooking_total_times: [30, 0, 30, 0],
             }),
-            BlockEntity::Campfire(CampfireBlockEntity {
-                slots: [
-                    Some(("minecraft:beef".to_string(), 10, 30)),
-                    None,
-                    Some(("minecraft:cod".to_string(), 2, 30)),
-                    None,
-                ],
-            }),
-            BlockEntity::Jukebox(JukeboxBlockEntity {
-                record_item: Some("minecraft:music_disc_cat".to_string()),
-                ticks_since_song_started: 33,
+            BlockEntity::Jukebox({
+                let mut jb = Jukebox::default();
+                let mut disc = BlockEntityItem::new("minecraft:music_disc_cat", 1);
+                jb.insert(&mut disc, jukebox_song_for);
+                if let Some((ticks, _)) = &mut jb.playback {
+                    *ticks = 33;
+                }
+                jb
             }),
             BlockEntity::MobSpawner(MobSpawnerBlockEntity {
                 entity_id: "minecraft:zombie".to_string(),
                 ..MobSpawnerBlockEntity::default()
             }),
-            BlockEntity::Lectern(LecternBlockEntity {
-                book_item: Some("minecraft:written_book".to_string()),
-                page: 2,
-                total_pages: 5,
+            BlockEntity::Lectern({
+                let mut book = BlockEntityItem::new("minecraft:written_book", 1).unwrap();
+                book.components.insert(
+                    NbtString::text("minecraft:written_book_content"),
+                    block_entity_compound([(
+                        "pages",
+                        block_entity_list(8, (0..5).map(|i| block_entity_string(&format!("p{i}"))).collect()),
+                    )]),
+                );
+                let mut lectern = Lectern::default();
+                let mut held = Some(book);
+                lectern.place(&mut held);
+                lectern.set_page(2);
+                UnifiedLecternBe {
+                    lectern,
+                    pulse_end: None,
+                }
             }),
-            BlockEntity::ChiseledBookshelf(ChiseledBookshelfBlockEntity {
-                slots: [
-                    Some("minecraft:book".to_string()),
-                    None,
-                    Some("minecraft:writable_book".to_string()),
-                    None,
-                    None,
-                    None,
-                ],
-                last_interacted_slot: 2,
+            BlockEntity::ChiseledBookshelf({
+                let mut shelf = ChiseledBookshelf::default();
+                let mut b0 = BlockEntityItem::new("minecraft:book", 1);
+                let mut b2 = BlockEntityItem::new("minecraft:writable_book", 1);
+                shelf.insert_book(0, &mut b0);
+                shelf.insert_book(2, &mut b2);
+                shelf
             }),
-            BlockEntity::DecoratedPot(DecoratedPotBlockEntity {
+            BlockEntity::DecoratedPot(DecoratedPot {
                 sherds: [
-                    "minecraft:brick".to_string(),
-                    "minecraft:archer_pottery_sherd".to_string(),
-                    "minecraft:prize_pottery_sherd".to_string(),
-                    "minecraft:brick".to_string(),
+                    None,
+                    ResourceLocation::parse("minecraft:archer_pottery_sherd").ok(),
+                    ResourceLocation::parse("minecraft:prize_pottery_sherd").ok(),
+                    None,
                 ],
-                item_id: Some("minecraft:diamond".to_string()),
-                item_count: 9,
+                item: BlockEntityItem::new("minecraft:diamond", 9),
+                loot_table: None,
             }),
-            BlockEntity::Beacon(BeaconBlockEntity {
+            BlockEntity::Beacon(Beacon {
                 levels: 3,
-                primary_effect: Some("minecraft:haste".to_string()),
-                secondary_effect: None,
+                primary: Some(BeaconEffect::Haste),
+                ..Beacon::default()
             }),
             BlockEntity::Conduit(ConduitState {
                 active: true,
@@ -2088,11 +2174,10 @@ mod block_entity_store_tests {
             BlockEntityStore::chunk_of(overworld_b),
             (DimId::Overworld, -1, -2)
         );
-        let make = |level: u8| {
-            BlockEntity::Beacon(BeaconBlockEntity {
+        let make = |level: i32| {
+            BlockEntity::Beacon(Beacon {
                 levels: level,
-                primary_effect: None,
-                secondary_effect: None,
+                ..Beacon::default()
             })
         };
         assert!(store.insert(overworld_a, make(1)).is_none());
@@ -2113,7 +2198,7 @@ mod block_entity_store_tests {
         );
         assert!(matches!(
             store.get(overworld_a),
-            Some(BlockEntity::Beacon(BeaconBlockEntity { levels: 4, .. }))
+            Some(BlockEntity::Beacon(Beacon { levels: 4, .. }))
         ));
 
         assert!(store.remove(overworld_a).is_some());
@@ -2171,10 +2256,9 @@ mod block_entity_store_tests {
         let pot_pos = (DimId::Overworld, 12, 64, 10);
         store.insert(
             pot_pos,
-            BlockEntity::DecoratedPot(DecoratedPotBlockEntity {
-                sherds: Default::default(),
-                item_id: Some("minecraft:diamond".to_string()),
-                item_count: 5,
+            BlockEntity::DecoratedPot(DecoratedPot {
+                item: BlockEntityItem::new("minecraft:diamond", 5),
+                ..DecoratedPot::default()
             }),
         );
         let mut brewing_slots: [Stack; 5] = std::array::from_fn(|_| (0, 0, Vec::new()));
@@ -2191,71 +2275,51 @@ mod block_entity_store_tests {
         let campfire_pos = (DimId::Overworld, 14, 64, 10);
         store.insert(
             campfire_pos,
-            BlockEntity::Campfire(CampfireBlockEntity {
-                slots: [
-                    Some(("minecraft:beef".to_string(), 0, 30)),
-                    None,
-                    None,
-                    None,
-                ],
+            BlockEntity::Campfire(Campfire {
+                slots: [BlockEntityItem::new("minecraft:beef", 1), None, None, None],
+                cooking_times: [0; 4],
+                cooking_total_times: [30, 0, 0, 0],
             }),
         );
         let jukebox_pos = (DimId::Overworld, 15, 64, 10);
         store.insert(
             jukebox_pos,
-            BlockEntity::Jukebox(JukeboxBlockEntity {
-                record_item: Some("minecraft:music_disc_cat".to_string()),
-                ticks_since_song_started: 0,
+            BlockEntity::Jukebox(Jukebox {
+                record: BlockEntityItem::new("minecraft:music_disc_cat", 1),
+                playback: None,
             }),
         );
         let lectern_pos = (DimId::Overworld, 16, 64, 10);
         store.insert(
             lectern_pos,
-            BlockEntity::Lectern(LecternBlockEntity {
-                book_item: Some("minecraft:written_book".to_string()),
-                page: 0,
-                total_pages: 1,
+            BlockEntity::Lectern(UnifiedLecternBe {
+                lectern: Lectern {
+                    book: BlockEntityItem::new("minecraft:written_book", 1),
+                    page: 0,
+                },
+                pulse_end: None,
             }),
         );
         let shelf_pos = (DimId::Overworld, 17, 64, 10);
         store.insert(
             shelf_pos,
-            BlockEntity::ChiseledBookshelf(ChiseledBookshelfBlockEntity {
-                slots: [
-                    Some("minecraft:book".to_string()),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                ],
-                last_interacted_slot: 0,
+            BlockEntity::ChiseledBookshelf(ChiseledBookshelf {
+                slots: [BlockEntityItem::new("minecraft:book", 1), None, None, None, None, None],
+                last_interacted_slot: Some(0),
             }),
         );
         let crafter_pos = (DimId::Overworld, 18, 64, 10);
+        let mut crafter = Crafter::default();
+        crafter.set_slot(0, BlockEntityItem::new("minecraft:stick", 3));
         store.insert(
             crafter_pos,
-            BlockEntity::Crafter(CrafterBlockEntity {
-                slots: [
-                    Some(("minecraft:stick".to_string(), 3)),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                ],
-                disabled_slots_mask: 0,
-                triggered: false,
+            BlockEntity::Crafter(UnifiedCrafterBe {
+                crafter: Box::new(crafter),
+                craft_due: None,
             }),
         );
         let beacon_pos = (DimId::Overworld, 19, 64, 10);
-        store.insert(
-            beacon_pos,
-            BlockEntity::Beacon(BeaconBlockEntity::default()),
-        );
+        store.insert(beacon_pos, BlockEntity::Beacon(Beacon::default()));
 
         let container = store.retire_at(container_pos).expect("container");
         assert_eq!(container.spill_items.len(), 2);
@@ -2293,56 +2357,5 @@ mod block_entity_store_tests {
         assert!(beacon.spill_items.is_empty());
         assert_eq!(beacon.stored_xp, 0.0);
         assert!(store.is_empty());
-    }
-
-    #[test]
-    fn vanilla_block_entity_bridge_roundtrips_shared_families() {
-        let hive = VanillaBlockEntity::Beehive(BeehiveState {
-            occupants: Vec::new(),
-            honey_level: 2,
-        });
-        let unified = BlockEntity::from(&hive);
-        let back = VanillaBlockEntity::try_from(&unified).expect("beehive is shared");
-        match back {
-            VanillaBlockEntity::Beehive(decoded) => assert_eq!(decoded.honey_level, 2),
-            other => panic!("unexpected family: {other:?}"),
-        }
-        let container = BlockEntity::Container(UnifiedContainerBe::default());
-        assert!(VanillaBlockEntity::try_from(&container).is_err());
-
-        let mut stand = BrewingStand::default();
-        stand.fuel = 6;
-        stand.brew_time = 120;
-        stand.bottles[0] = Some(BrewingPotion {
-            kind: PotionKind::Water,
-            form: PotionForm::Drinkable,
-        });
-        stand.ingredient = Some((BrewingIngredient::NetherWart, 4));
-        stand.blaze_powder = 3;
-        stand.active_ingredient = Some(BrewingIngredient::NetherWart);
-        let expected_bottle = stand.bottles[0];
-        let expected_ingredient = stand.ingredient;
-        let expected_active = stand.active_ingredient;
-        let unified = BlockEntity::from(VanillaBlockEntity::BrewingStand(stand));
-        let BlockEntity::BrewingStand(payload) = &unified else {
-            panic!("expected brewing stand");
-        };
-        assert_eq!(payload.stand.brew_time, 120);
-        assert_eq!(payload.stand.fuel, 6);
-        assert_eq!(payload.menu.slots[0].1, 1);
-        assert_eq!(payload.menu.slots[3].1, 4);
-        assert_eq!(payload.menu.slots[4].1, 3);
-        let back = VanillaBlockEntity::try_from(&unified).expect("brewing stand is shared");
-        match back {
-            VanillaBlockEntity::BrewingStand(decoded) => {
-                assert_eq!(decoded.brew_time, 120);
-                assert_eq!(decoded.fuel, 6);
-                assert_eq!(decoded.bottles[0], expected_bottle);
-                assert_eq!(decoded.ingredient, expected_ingredient);
-                assert_eq!(decoded.blaze_powder, 3);
-                assert_eq!(decoded.active_ingredient, expected_active);
-            }
-            other => panic!("unexpected family: {other:?}"),
-        }
     }
 }

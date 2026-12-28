@@ -1762,9 +1762,9 @@ fn execute_items_condition(
                 checked_special = true;
                 if let Some(reg) = breg() {
                     let st = block_at_dim(source.dimension, x, y, z);
-                    let mut store = live_block_entities().lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(LiveBlockEntity::Crafter(crafter, _)) = store.at(reg, key, st) {
-                        for (idx, item_opt) in crafter.slots.iter().enumerate() {
+                    let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(BlockEntity::Crafter(entry)) = store.at(reg, key, st) {
+                        for (idx, item_opt) in entry.crafter.slots.iter().enumerate() {
                             if want_all || want_idx == Some(idx as i16) {
                                 if let Some(stack) = item_opt.as_ref().and_then(|it| it.to_stack()) {
                                     if execute_item_matches_predicate(&stack, &item_target, &tests) {
@@ -1799,8 +1799,8 @@ fn execute_items_condition(
                 if want_all || want_idx == Some(0) {
                     if let Some(reg) = breg() {
                         let st = block_at_dim(source.dimension, x, y, z);
-                        let mut store = live_block_entities().lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(LiveBlockEntity::DecoratedPot(pot)) = store.at(reg, key, st) {
+                        let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(BlockEntity::DecoratedPot(pot)) = store.at(reg, key, st) {
                             if let Some(stack) = pot.item.as_ref().and_then(|it| it.to_stack()) {
                                 if execute_item_matches_predicate(&stack, &item_target, &tests) {
                                     total = total.saturating_add(i32::from(stack.1));

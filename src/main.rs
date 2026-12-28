@@ -20739,14 +20739,6 @@ fn retire_block_entity_dim(dim: DimId, x: i32, y: i32, z: i32, old: u32, new: u3
         .remove_sign(dbp);
     // Retire per-block-position auxiliary state tables on block identity change
     // so broken/overwritten/pushed blocks never leave ghost state behind.
-    live_trial_vaults()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&dbp);
-    live_trial_spawners()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&dbp);
     live_incubations()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -20785,16 +20777,16 @@ fn retire_block_entity_dim(dim: DimId, x: i32, y: i32, z: i32, old: u32, new: u3
     // `DecoratedPotBlock.onRemove`: `Containers.dropContentsOnDestroy` drops
     // the single stored item when the pot is replaced by a different block.
     // Capture it before `unpack_block_loot_if_needed` retires the live block
-    // entity, releasing `live_block_entities()` immediately.
+    // entity, releasing `unified_block_entities()` immediately.
     let pot_spill = if breg().is_some_and(|r| {
         r.name_of(old) == "minecraft:decorated_pot"
             && r.name_of(new) != "minecraft:decorated_pot"
     }) {
-        let store = live_block_entities()
+        let store = unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        match store.entries.get(&dbp) {
-            Some((_, LiveBlockEntity::DecoratedPot(pot))) => {
+        match store.get(dbp) {
+            Some(BlockEntity::DecoratedPot(pot)) => {
                 pot.item.as_ref().and_then(BlockEntityItem::to_stack)
             }
             _ => None,
@@ -22499,13 +22491,12 @@ impl RedstoneBlockWorld for LiveRedstoneWorld<'_> {
 
     fn jukebox_is_playing(&self, pos @ RsPos(x, y, z): RsPos) -> Option<bool> {
         self.state_at(pos);
-        live_block_entities()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .entries
-            .get(&(self.dim, x, y, z))
-            .and_then(|(_, entity)| match entity {
-                LiveBlockEntity::Jukebox(box_) => Some(box_.playback.is_some()),
+            .get((self.dim, x, y, z))
+            .and_then(|entity| match entity {
+                BlockEntity::Jukebox(box_) => Some(box_.is_playing()),
                 _ => None,
             })
     }
@@ -27229,10 +27220,10 @@ fn update_adjacent_structure_blocks(dim: DimId, x: i32, y: i32, z: i32) {
         }
         let powered = rs_neighbor_signal(&placement_world(reg, dim), RsPos(bx, by, bz), true) != 0;
         let triggered: Option<StructureBlock> = {
-            let mut store = live_block_entities()
+            let mut store = unified_block_entities()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some(LiveBlockEntity::StructureBlock(sb)) = store.at(reg, (dim, bx, by, bz), st) {
+            if let Some(BlockEntity::StructureBlock(sb)) = store.at(reg, (dim, bx, by, bz), st) {
                 if sb.powered == powered {
                     None
                 } else {
@@ -34418,6 +34409,7 @@ fn world_block_entity_tick() {
     with_save_guard(|| {
         let clients = client_snapshot();
         let world_tick = TICK_IDX.load(Ordering::Relaxed);
+        tick_live_block_entities(&clients);
         for dim in dims {
             // The beacon event's `player` indexes this slice, so the client
             // list and the position list must come from one filtered pass in
@@ -43257,7 +43249,7 @@ mod mineshaft_runtime_tests {
         save_world_in(&saved_dir).unwrap();
         *generated_content().lock().unwrap_or_else(|e| e.into_inner()) =
             generated_content::Content::default();
-        live_block_entities().lock().unwrap_or_else(|e| e.into_inner()).entries.clear();
+        unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).clear();
         load_world_in(&saved_dir).expect("generated payload save reload");
         let _ = std::fs::remove_dir_all(&saved_dir);
         let generated = generated_content().lock().unwrap_or_else(|e| e.into_inner());
@@ -44057,7 +44049,7 @@ mod dim_block_entity_invalidation_tests {
     use super::*;
 
     struct Restore {
-        store: LiveBlockEntityStore,
+        store: BlockEntityStore,
         cells: Vec<(DimBlockPos, u32)>,
         signs: Vec<DimBlockPos>,
     }
@@ -44066,7 +44058,7 @@ mod dim_block_entity_invalidation_tests {
         fn take() -> Self {
             Self {
                 store: std::mem::take(
-                    &mut *live_block_entities()
+                    &mut *unified_block_entities()
                         .lock()
                         .unwrap_or_else(|e| e.into_inner()),
                 ),
@@ -44087,7 +44079,7 @@ mod dim_block_entity_invalidation_tests {
                     store.remove_sign(key);
                 }
             }
-            *live_block_entities()
+            *unified_block_entities()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut self.store);
         }
@@ -44145,11 +44137,11 @@ mod dim_block_entity_invalidation_tests {
         // Breaking the block retires the entity and the sign text at once —
         // no discovery scan required.
         set_block_dim(dim, x, y, z, 0);
-        assert!(!live_block_entities()
+        assert!(unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .entries
-            .contains_key(&key));
+            .get(key)
+            .is_none());
         assert!(unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -44752,21 +44744,14 @@ mod w3_live_wire_tests {
             fire_pos.2,
             reg.with_prop(campfire, "lit", "true"),
         );
-        let mut fire = CampfireBlockEntity::default();
-        assert!(fire.place("beef", 1).is_some());
-        assert!(
-            register_world_block_entity(dim, fire_pos, VanillaBlockEntity::Campfire(fire),)
-                .is_none()
-        );
-        assert!(register_world_block_entity(
-            dim,
-            box_pos,
-            VanillaBlockEntity::Jukebox(JukeboxBlockEntity {
-                record_item: Some("minecraft:music_disc_cat".into()),
-                ticks_since_song_started: 0,
-            }),
-        )
-        .is_none());
+        let mut fire = Campfire::default();
+        let mut beef = BlockEntityItem::new("beef", 1);
+        assert!(fire.place(&mut beef, |_| Some(1)).is_some());
+        let _ = register_world_block_entity(dim, fire_pos, BlockEntity::Campfire(fire));
+        let mut jb = Jukebox::default();
+        let mut disc = BlockEntityItem::new("minecraft:music_disc_cat", 1);
+        assert!(jb.insert(&mut disc, jukebox_song_for));
+        let _ = register_world_block_entity(dim, box_pos, BlockEntity::Jukebox(jb));
         let base_drops = drops().lock().unwrap_or_else(|e| e.into_inner()).len();
         run_tick_stage("block_entities");
         let cooked = name_to_item("minecraft:cooked_beef").expect("item id");
@@ -44785,19 +44770,19 @@ mod w3_live_wire_tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .truncate(base_drops);
-        let VanillaBlockEntity::Jukebox(jukebox) =
+        let BlockEntity::Jukebox(jukebox) =
             remove_world_block_entity(dim, box_pos).expect("jukebox")
         else {
             panic!("jukebox must still be registered")
         };
-        let VanillaBlockEntity::Campfire(fire) =
+        let BlockEntity::Campfire(fire) =
             remove_world_block_entity(dim, fire_pos).expect("campfire")
         else {
             panic!("campfire must still be registered")
         };
         assert!(dropped, "cooked beef must appear as a live item drop");
         assert!(fire.slots.iter().all(Option::is_none));
-        assert_eq!(jukebox.ticks_since_song_started, 1);
+        assert_eq!(jukebox.ticks_since_song_started(), Some(i64::from(GAME_TICKS_PER_TICK)));
     }
 
     /// #2b: the same stage grants a beacon's effect pulse — a level-1 pyramid
@@ -44819,16 +44804,13 @@ mod w3_live_wire_tests {
             }
         }
         cells.set(dim, pos.0, pos.1, pos.2, beacon_state);
-        assert!(register_world_block_entity(
-            dim,
-            pos,
-            VanillaBlockEntity::Beacon(BeaconBlockEntity {
-                levels: 1,
-                primary_effect: Some("minecraft:haste".into()),
-                secondary_effect: None,
-            }),
-        )
-        .is_none());
+        let mut beacon = Beacon {
+            levels: 1,
+            primary: Some(BeaconEffect::Haste),
+            ..Beacon::default()
+        };
+        beacon.set_beam_clear_for_test(true);
+        let _ = register_world_block_entity(dim, pos, BlockEntity::Beacon(beacon));
         let (mut client, _receiver) = crate::effect_tests::client_pair();
         client.eid = 0x7A33;
         *client.pos.lock().unwrap_or_else(|e| e.into_inner()) = (
@@ -45527,9 +45509,9 @@ mod mega_w2_tests {
         assert!(
             matches!(
                 remove_world_block_entity(ow, bulk_pos),
-                Some(VanillaBlockEntity::Campfire(_))
+                Some(BlockEntity::Campfire(_))
             ),
-            "bulk write must register CampfireBlockEntity via shared commit pipeline"
+            "bulk write must register Campfire via shared commit pipeline"
         );
         // Re-place via bulk and overwrite with air via bulk: must retire cleanly.
         let _ = set_blocks_bulk_dim(ow, &[(bulk_pos.0, bulk_pos.1, bulk_pos.2, beehive)]);
@@ -45551,9 +45533,9 @@ mod mega_w2_tests {
         assert!(
             matches!(
                 remove_world_block_entity(nether, n_pos),
-                Some(VanillaBlockEntity::Beehive(_))
+                Some(BlockEntity::Beehive(_))
             ),
-            "Nether single-block write must register BeehiveBlockEntity"
+            "Nether single-block write must register Beehive"
         );
         set_block_dim(nether, n_pos.0, n_pos.1, n_pos.2, 0);
     }
@@ -47876,7 +47858,7 @@ mod loot_source_break_tests {
         let (dim, x, y, z) = cell.key;
         let mut state = BeehiveState::default();
         assert!(state.try_enter_hive("minecraft:bee", true));
-        register_world_block_entity(dim, (x, y, z), VanillaBlockEntity::Beehive(state));
+        register_world_block_entity(dim, (x, y, z), BlockEntity::Beehive(state));
         let silk = enchanted_tool("diamond_pickaxe", "silk_touch", 1);
         // The dig path's order: the write, then `BeehiveBlock.playerDestroy`'s
         // colony decision, then the roll — the occupants are already off the hive
@@ -49101,10 +49083,10 @@ mod w10_root_parity_main_tests {
             "south",
         );
         set_block_dim(dim, bx, by, bz, shelf_state);
-        live_block_entities()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove_entry(key);
+            .remove(key);
 
         let (c, _rx) = effect_tests::client_pair();
         *c.dim.lock().unwrap_or_else(|e| e.into_inner()) = dim;
@@ -49144,10 +49126,10 @@ mod w10_root_parity_main_tests {
         let st2 = block_at_dim(dim, bx, by, bz);
         let sig2 = comparator_analog_output_dim(dim, (bx, by, bz));
 
-        live_block_entities()
+        unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove_entry(key);
+            .remove(key);
         set_block_dim(dim, bx, by, bz, prev);
 
         assert!(ok0 && ok1, "packet-hit bookshelf clicks must succeed");
@@ -49453,7 +49435,7 @@ mod wave49_phase7_parity_tests {
         );
         let wire_after_eject = reg.get_prop(block_at_dim(dim, bx - 1, by, bz), "power");
 
-        live_block_entities().lock().unwrap_or_else(|e| e.into_inner()).remove_entry(key);
+        unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()).remove(key);
         set_block_dim(dim, bx, by, bz, air);
         set_block_dim(dim, bx - 1, by, bz, air);
         *live_redstone().lock().unwrap_or_else(|e| e.into_inner()) = old_rs;

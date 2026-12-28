@@ -1778,8 +1778,8 @@ fn live_slot_update<R>(
             Some(r)
         }
         LiveMenu::Crafter => {
-            let mut store = live_block_entities().lock().unwrap_or_else(|e| e.into_inner());
-            let (_, LiveBlockEntity::Crafter(crafter, _)) = store.entries.get_mut(&anchor?)? else { return None; };
+            let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let BlockEntity::Crafter(UnifiedCrafterBe { crafter, .. }) = store.get_mut(anchor?)? else { return None; };
             if idx >= 9 || crafter.disabled[idx] || crafter.loot_table.is_some() { return None; }
             let mut target = crafter.slots().get(idx).and_then(|i| i.as_ref()).and_then(BlockEntityItem::to_stack).unwrap_or_default();
             let (changed, r) = f(&mut target);
@@ -1842,8 +1842,8 @@ fn live_slot_limit(session: &LiveMenuSession, slot: i16, slots: i16, output: i16
         },
         LiveMenu::Crafter => {
             let Some(key) = session.anchor else { return 0; };
-            let store = live_block_entities().lock().unwrap_or_else(|e| e.into_inner());
-            let Some((_, LiveBlockEntity::Crafter(crafter, _))) = store.entries.get(&key) else { return 0; };
+            let store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let Some(BlockEntity::Crafter(UnifiedCrafterBe { crafter, .. })) = store.get(key) else { return 0; };
             if idx >= 9 || crafter.disabled[idx] || crafter.loot_table.is_some() || BlockEntityItem::from_stack(stack).is_none() { return 0; }
             stack_max_of(stack).min(VANILLA_SLOT_MAX) as u8
         }
@@ -1872,9 +1872,9 @@ fn live_result_preview(c: &Client, session: &mut LiveMenuSession) -> Stack {
         }).unwrap_or_default(),
         LiveMenu::Crafter => {
             let Some(key) = anchor else { return Stack::default(); };
-            let store = live_block_entities().lock().unwrap_or_else(|e| e.into_inner());
-            let Some((_, LiveBlockEntity::Crafter(crafter, _))) = store.entries.get(&key) else { return Stack::default(); };
-            live_crafter_recipe(crafter.slots()).and_then(|(result, _)| result.to_stack()).unwrap_or_default()
+            let store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+            let Some(BlockEntity::Crafter(entry)) = store.get(key) else { return Stack::default(); };
+            live_crafter_recipe(entry.crafter.slots()).and_then(|(result, _)| result.to_stack()).unwrap_or_default()
         }
         _ => Stack::default(),
     }

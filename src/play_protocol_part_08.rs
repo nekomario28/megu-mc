@@ -248,13 +248,12 @@ fn structure_block_scan_area(
         return None;
     }
     let corners: Vec<BlockPos> = {
-        let store = live_block_entities()
+        let store = unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         store
-            .entries
             .iter()
-            .filter_map(|(&(c_dim, cx, cy, cz), (_, entity))| {
+            .filter_map(|(&(c_dim, cx, cy, cz), entity)| {
                 if c_dim != dim {
                     return None;
                 }
@@ -264,7 +263,7 @@ fn structure_block_scan_area(
                 {
                     return None;
                 }
-                let LiveBlockEntity::StructureBlock(sb) = entity else {
+                let BlockEntity::StructureBlock(sb) = entity else {
                     return None;
                 };
                 if sb.mode == "CORNER" && sb.name == name {
@@ -510,11 +509,11 @@ fn c2s_apply_container_slot_state(me: &Arc<Client>, slot_id: i64, window_id: i64
         if live_block_entity_id(reg.name_of(state)) != Some("minecraft:crafter") {
             return false;
         }
-        let mut store = live_block_entities().lock().unwrap_or_else(|e| e.into_inner());
-        let Some(LiveBlockEntity::Crafter(crafter, _)) = store.at(reg, key, state) else {
+        let mut store = unified_block_entities().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(BlockEntity::Crafter(entry)) = store.at(reg, key, state) else {
             return false;
         };
-        crafter.set_slot_disabled(slot_id as usize, disabled)
+        entry.crafter.set_slot_disabled(slot_id as usize, disabled)
     });
     if applied {
         let mut p = vec![session_id];
@@ -839,36 +838,22 @@ fn live_chunk_block_entities(dim: DimId, cx: i32, cz: i32) -> Vec<ChunkBlockEnti
         let Some(reg) = crate::block_registry::breg() else {
             return Vec::new();
         };
-        let mut store = live_block_entities()
+        let mut store = unified_block_entities()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         store.discover(reg);
-        // Vanilla owner: `LevelChunk.getBlockEntities` returns the block
-        // entities of the one chunk asked for. Megu owner:
-        // `LiveBlockEntityStore::chunk_index`, which `insert_entry`,
-        // `remove_entry` and `discover` keep in step with `entries` for exactly
-        // this query — `entries_in_chunk` in `menus_and_items.rs` is the same
-        // lookup, but it is `#[cfg(test)]`, so its production callers were never
-        // threaded here and the `0x27` path still walked the whole world map.
-        // Every indexed position is re-read from `entries` below, so a bucket
-        // that lags can only omit a cell, never invent one, which is the
-        // invariant the accessor documents.
-        //
-        // A chunk with no block entities — the overwhelming majority — now costs
-        // one hash lookup and allocates nothing.
-        let Some(positions) = store.chunk_index.get(&(dim, cx, cz)) else {
-            return Vec::new();
-        };
-        let mut entities: Vec<ChunkBlockEntity> = Vec::with_capacity(positions.len());
-        for &(x, y, z) in positions {
-            let Some(&(block, ref entity)) = store.entries.get(&(dim, x, y, z)) else {
+        let mut entities: Vec<ChunkBlockEntity> = Vec::new();
+        for (pos @ (_, x, y, z), entity) in store.iter_in_chunk(dim, cx, cz) {
+            if !entity.is_live_be_family() {
                 continue;
-            };
+            }
             // The entry only reaches the client while the block it describes is
             // still in place.
             let state = block_at_loaded_dim(dim, x, y, z).unwrap_or(0);
-            if reg.block_id_of(state) != Some(block) {
-                continue;
+            if let Some(block) = store.block_id_of(pos) {
+                if reg.block_id_of(state) != Some(block) {
+                    continue;
+                }
             }
             if block_entity_fully_buried(dim, x, y, z) {
                 continue;
@@ -876,10 +861,13 @@ fn live_chunk_block_entities(dim: DimId, cx: i32, cz: i32) -> Vec<ChunkBlockEnti
             let Some(id) = live_block_entity_id(reg.name_of(state)) else {
                 continue;
             };
+            if entity.vanilla_id() != id {
+                continue;
+            }
             let Some(wire_id) = live_block_entity_wire_id(id) else {
                 continue;
             };
-            let Tag::Compound(fields) = entity.to_nbt() else {
+            let Tag::Compound(fields) = entity.to_payload_nbt() else {
                 continue;
             };
             let mut fields = block_entity_client_fields(fields);
@@ -1002,12 +990,13 @@ fn live_beacon_anchor(me: &Client, dim: DimId) -> Option<DimBlockPos> {
         }
     }
     let (px, py, pz, ..) = *me.pos.lock().unwrap_or_else(|e| e.into_inner());
-    live_block_entities()
+    unified_block_entities()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .entries
         .iter()
-        .filter(|(&(edim, x, y, z), _)| edim == dim && is_beacon(x, y, z))
+        .filter(|(&(edim, x, y, z), entity)| {
+            edim == dim && matches!(entity, BlockEntity::Beacon(_)) && is_beacon(x, y, z)
+        })
         .map(|(&key, _)| {
             let (_, x, y, z) = key;
             (

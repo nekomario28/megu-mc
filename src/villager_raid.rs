@@ -3598,9 +3598,7 @@ fn live_allay_jukebox_step(mob: &Arc<Mob>, at: [f64; 3], tick: u64) {
             d == mob.dim
                 && matches!(
                     be,
-                    BlockEntity::Jukebox(jukebox)
-                        if jukebox.record_item.is_some()
-                            && jukebox.ticks_since_song_started < 4_000
+                    BlockEntity::Jukebox(jukebox) if jukebox.is_playing()
                 )
                 && (f64::from(jx) + 0.5 - at[0]).powi(2)
                     + (f64::from(jy) + 0.5 - at[1]).powi(2)
@@ -15053,14 +15051,16 @@ mod parity_live_wire_utility_tests {
                     ..Default::default()
                 }),
             );
-        register_world_block_entity(
-            DimId::Overworld,
-            (32_031, 81, 32_000),
-            VanillaBlockEntity::Jukebox(JukeboxBlockEntity {
-                record_item: Some("minecraft:music_disc_cat".into()),
-                ..Default::default()
-            }),
-        );
+        {
+            let mut jb = Jukebox::default();
+            let mut disc = BlockEntityItem::new("minecraft:music_disc_cat", 1);
+            jb.insert(&mut disc, jukebox_song_for);
+            register_world_block_entity(
+                DimId::Overworld,
+                (32_031, 81, 32_000),
+                BlockEntity::Jukebox(jb),
+            );
+        }
         let mobs_before = mobs().lock().unwrap_or_else(|e| e.into_inner()).len();
         live_utility_mob_tick(10);
         assert!(

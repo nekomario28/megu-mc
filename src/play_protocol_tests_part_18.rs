@@ -1275,7 +1275,7 @@ mod gamemaster_editor_packet_tests {
     struct EditorWorld {
         clients: Vec<Arc<Client>>,
         ops: OpsRegistry,
-        block_entities: LiveBlockEntityStore,
+        block_entities: BlockEntityStore,
     }
 
     impl EditorWorld {
@@ -1284,7 +1284,7 @@ mod gamemaster_editor_packet_tests {
             let clients =
                 std::mem::take(&mut *clients().lock().unwrap_or_else(|e| e.into_inner()));
             let block_entities = std::mem::take(
-                &mut *live_block_entities().lock().unwrap_or_else(|e| e.into_inner()),
+                &mut *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()),
             );
             Self {
                 clients,
@@ -1299,7 +1299,7 @@ mod gamemaster_editor_packet_tests {
             *clients().lock().unwrap_or_else(|e| e.into_inner()) =
                 std::mem::take(&mut self.clients);
             *ops_registry().lock().unwrap_or_else(|e| e.into_inner()) = self.ops.clone();
-            *live_block_entities().lock().unwrap_or_else(|e| e.into_inner()) =
+            *unified_block_entities().lock().unwrap_or_else(|e| e.into_inner()) =
                 std::mem::take(&mut self.block_entities);
         }
     }
