@@ -614,9 +614,8 @@ struct Datapack {
     load: Vec<Arc<str>>,
     tick: Vec<Arc<str>>,
 }
-static PACKS: OnceLock<Mutex<Vec<Datapack>>> = OnceLock::new();
 fn packs() -> &'static Mutex<Vec<Datapack>> {
-    PACKS.get_or_init(|| Mutex::new(Vec::new()))
+    &datapack_reload_store().packs
 }
 
 // The extracted worldgen-only pack can be named vanilla without recipes.
@@ -4034,8 +4033,7 @@ fn gr_log_admin_commands() -> bool {
 /// `logAdminCommands` sink: `eprintln!` is the console half; a bounded ring
 /// mirrors the most recent lines for in-process tooling and tests.
 fn admin_command_log() -> &'static Mutex<std::collections::VecDeque<String>> {
-    static LOG: OnceLock<Mutex<std::collections::VecDeque<String>>> = OnceLock::new();
-    LOG.get_or_init(|| Mutex::new(std::collections::VecDeque::new()))
+    &server_admin_store().admin_command_log
 }
 
 /// Echo one operator command to the server console as `[admin] <player>: /<cmd>`.
@@ -5312,16 +5310,14 @@ fn apply_loot_funcs(st: &mut Stack, funcs: &[LootFunc]) {
 }
 // path-keyed tables for /loot (entities/* also mirror into mob_loot_tables)
 fn loot_tables() -> &'static Mutex<HashMap<String, Vec<LootPool>>> {
-    static R: OnceLock<Mutex<HashMap<String, Vec<LootPool>>>> = OnceLock::new();
-    R.get_or_init(|| Mutex::new(HashMap::new()))
+    &datapack_reload_store().loot_tables
 }
 // #197: raw `data/<ns>/loot_table[s]/**.json` bodies keyed `ns:path`, kept so
 // consumers that need fields the pool parser drops can resolve a table by
 // resource id. Replaced wholesale on every datapack publish, so /reload and
 // datapack enable/disable keep it in step with the parsed registries.
 fn raw_loot_tables() -> &'static Mutex<HashMap<String, String>> {
-    static R: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
-    R.get_or_init(|| Mutex::new(HashMap::new()))
+    &datapack_reload_store().raw_loot_tables
 }
 /// The raw JSON body of the loot table `ns:path` (a bare path reads as
 /// `minecraft:`), or `None` when no enabled datapack provides it. This is what
@@ -5343,8 +5339,7 @@ fn loot_table_json(id: &str) -> Option<String> {
 /// seam the reload test observes (and the mod-underlay publish target), so the
 /// entity-table parser stays covered; new consumers must not roll from it.
 fn mob_loot_tables() -> &'static Mutex<HashMap<i64, Vec<LootPool>>> {
-    static R: OnceLock<Mutex<HashMap<i64, Vec<LootPool>>>> = OnceLock::new();
-    R.get_or_init(|| Mutex::new(HashMap::new()))
+    &datapack_reload_store().mob_loot_tables
 }
 // item modifiers: data/<ns>/item_modifier/*.json are owned by `chest_loot`
 // (`note_item_modifier_body` / `publish_item_modifier_bodies`), not by a
@@ -5377,12 +5372,10 @@ struct AdvancementExtras {
     rewards: AdvancementRewards,
 }
 fn advancements() -> &'static Mutex<HashMap<String, Advancement>> {
-    static R: OnceLock<Mutex<HashMap<String, Advancement>>> = OnceLock::new();
-    R.get_or_init(|| Mutex::new(HashMap::new()))
+    &datapack_reload_store().advancements
 }
 fn advancement_extras() -> &'static Mutex<HashMap<String, AdvancementExtras>> {
-    static R: OnceLock<Mutex<HashMap<String, AdvancementExtras>>> = OnceLock::new();
-    R.get_or_init(|| Mutex::new(HashMap::new()))
+    &datapack_reload_store().advancement_extras
 }
 fn drop_orphaned_advancement_extras(
     extras: &mut HashMap<String, AdvancementExtras>,
@@ -8207,25 +8200,21 @@ static OPERATORS: Mutex<Operators> = Mutex::new(Operators::new());
 /// Vanilla object form. `OPERATORS` stays the plain name set the older helpers
 /// and fixtures already know; the two are written together.
 fn ops_registry() -> &'static Mutex<OpsRegistry> {
-    static OPS: OnceLock<Mutex<OpsRegistry>> = OnceLock::new();
-    OPS.get_or_init(|| Mutex::new(OpsRegistry::default()))
+    &server_admin_store().ops
 }
 
 fn ban_registry() -> &'static Mutex<BanRegistry> {
-    static BANS: OnceLock<Mutex<BanRegistry>> = OnceLock::new();
-    BANS.get_or_init(|| Mutex::new(BanRegistry::default()))
+    &server_admin_store().bans
 }
 
 fn whitelist_registry() -> &'static Mutex<WhitelistRegistry> {
-    static LIST: OnceLock<Mutex<WhitelistRegistry>> = OnceLock::new();
-    LIST.get_or_init(|| Mutex::new(WhitelistRegistry::default()))
+    &server_admin_store().whitelist
 }
 
 /// The recipe ids every loaded datapack declared (`data/<ns>/recipe/**.json`),
 /// published with the same content swap as `json_recipes`.
 fn recipe_ids() -> &'static Mutex<std::collections::BTreeSet<String>> {
-    static IDS: OnceLock<Mutex<std::collections::BTreeSet<String>>> = OnceLock::new();
-    IDS.get_or_init(|| Mutex::new(std::collections::BTreeSet::new()))
+    &datapack_reload_store().recipe_ids
 }
 
 fn valid_player_name(name: &str) -> bool {
@@ -9752,8 +9741,7 @@ struct CustomModCommandRegistry {
 }
 
 fn mod_command_registry() -> &'static Mutex<CustomModCommandRegistry> {
-    static REGISTRY: OnceLock<Mutex<CustomModCommandRegistry>> = OnceLock::new();
-    REGISTRY.get_or_init(|| Mutex::new(CustomModCommandRegistry::default()))
+    &server_admin_store().mod_commands
 }
 
 /// `true` when `literal` can serve as a Brigadier literal name: the characters vanilla's
@@ -12736,14 +12724,12 @@ fn save_survival_mods() {
 /// `[servers]` hub directory — `/server`, `/hub` and the shutdown fallback all
 /// resolve through it; `server_config_boot` fills it.
 fn hub_directory() -> &'static Mutex<HubServerDirectory> {
-    static DIRECTORY: OnceLock<Mutex<HubServerDirectory>> = OnceLock::new();
-    DIRECTORY.get_or_init(|| Mutex::new(HubServerDirectory::new()))
+    &server_admin_store().hub_directory
 }
 
 /// `[[worlds]]` managed extra worlds — `/world` and the boot config apply.
 fn managed_worlds() -> &'static Mutex<MultiWorldRegistry> {
-    static WORLDS: OnceLock<Mutex<MultiWorldRegistry>> = OnceLock::new();
-    WORLDS.get_or_init(|| Mutex::new(MultiWorldRegistry::new()))
+    &server_admin_store().managed_worlds
 }
 
 /// Vanilla 1.20.5+ `ClientboundTransferPacket` (0x73): hand a connected client
@@ -13212,8 +13198,7 @@ const MAX_MANAGED_WORLD_GENERATOR_SEEDS: usize = 4096;
 /// Which seed each managed world's generator was last installed with; see
 /// [`ensure_managed_world_generator`].
 fn managed_world_generator_seeds() -> &'static Mutex<HashMap<String, u64>> {
-    static SEEDS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
-    SEEDS.get_or_init(|| Mutex::new(HashMap::new()))
+    &server_admin_store().managed_world_seeds
 }
 
 /// Enforce [`MAX_MANAGED_WORLD_GENERATOR_SEEDS`] after an install. HashMap

@@ -151,6 +151,86 @@ pub(crate) fn anvil_imports() -> &'static AnvilImportStore {
     IMPORTS.get_or_init(AnvilImportStore::default)
 }
 
+/// Datapack-loaded registries swapped/refreshed across `/reload` and pack
+/// discovery. Fine-grained per-field `Mutex`es preserve exact lock granularity
+/// while unifying 15 standalone `OnceLock` statics under one domain root.
+#[derive(Default)]
+pub(crate) struct DatapackReloadStore {
+    packs: Mutex<Vec<Datapack>>,
+    json_recipes: Mutex<Vec<JsonRecipe>>,
+    json_smelts: Mutex<Vec<SmeltRecipe>>,
+    recipe_ids: Mutex<std::collections::BTreeSet<String>>,
+    loot_tables: Mutex<HashMap<String, Vec<LootPool>>>,
+    raw_loot_tables: Mutex<HashMap<String, String>>,
+    mob_loot_tables: Mutex<HashMap<i64, Vec<LootPool>>>,
+    advancements: Mutex<HashMap<String, Advancement>>,
+    advancement_extras: Mutex<HashMap<String, AdvancementExtras>>,
+    registry: Mutex<DatapackRegistry>,
+    custom_recipes: Mutex<Vec<CustomRecipeEntry>>,
+    biome_overrides: Mutex<BiomeOverrideMap>,
+    place_dispatches: Mutex<Vec<PlaceDispatch>>,
+    dynamic_registries: Mutex<DynamicDataRegistries>,
+    worldgen_registries: Mutex<DatapackWorldgenRegistries>,
+}
+
+pub(crate) fn datapack_reload_store() -> &'static DatapackReloadStore {
+    static STORE: OnceLock<DatapackReloadStore> = OnceLock::new();
+    STORE.get_or_init(DatapackReloadStore::default)
+}
+
+/// Server-wide operator, policy, tick-rate, and multi-world administration
+/// stores. Each field keeps its own `Mutex` to preserve lock independence.
+pub(crate) struct ServerAdminStore {
+    ops: Mutex<OpsRegistry>,
+    bans: Mutex<BanRegistry>,
+    whitelist: Mutex<WhitelistRegistry>,
+    admin_command_log: Mutex<std::collections::VecDeque<String>>,
+    mod_commands: Mutex<CustomModCommandRegistry>,
+    hub_directory: Mutex<HubServerDirectory>,
+    managed_worlds: Mutex<MultiWorldRegistry>,
+    managed_world_seeds: Mutex<HashMap<String, u64>>,
+    live_server_policy: Mutex<LiveServerPolicy>,
+    tick_controller: Mutex<TickController>,
+}
+
+impl Default for ServerAdminStore {
+    fn default() -> Self {
+        Self {
+            ops: Mutex::new(OpsRegistry::default()),
+            bans: Mutex::new(BanRegistry::default()),
+            whitelist: Mutex::new(WhitelistRegistry::default()),
+            admin_command_log: Mutex::new(std::collections::VecDeque::new()),
+            mod_commands: Mutex::new(CustomModCommandRegistry::default()),
+            hub_directory: Mutex::new(HubServerDirectory::new()),
+            managed_worlds: Mutex::new(MultiWorldRegistry::new()),
+            managed_world_seeds: Mutex::new(HashMap::new()),
+            live_server_policy: Mutex::new(LiveServerPolicy::default()),
+            tick_controller: Mutex::new(TickController::new()),
+        }
+    }
+}
+
+pub(crate) fn server_admin_store() -> &'static ServerAdminStore {
+    static STORE: OnceLock<ServerAdminStore> = OnceLock::new();
+    STORE.get_or_init(ServerAdminStore::default)
+}
+
+/// Profiling, debug-trace, and LAN-publish session state.
+#[derive(Default)]
+pub(crate) struct ServerDiagnosticsStore {
+    hotspot_profiler: Mutex<ServerHotspotProfiler>,
+    debug_session: Mutex<Option<DebugSession>>,
+    jfr_session: Mutex<Option<Instant>>,
+    perf_session: Mutex<Option<Instant>>,
+    publish_state: Mutex<Option<PublishState>>,
+    publish_lan_broadcaster: Mutex<Option<PublishLanBroadcaster>>,
+}
+
+pub(crate) fn server_diagnostics_store() -> &'static ServerDiagnosticsStore {
+    static STORE: OnceLock<ServerDiagnosticsStore> = OnceLock::new();
+    STORE.get_or_init(ServerDiagnosticsStore::default)
+}
+
 #[cfg(test)]
 mod world_domain_stores_tests {
     use super::*;

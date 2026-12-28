@@ -594,8 +594,7 @@ impl TickController {
 }
 
 fn tick_controller() -> &'static Mutex<TickController> {
-    static CTL: OnceLock<Mutex<TickController>> = OnceLock::new();
-    CTL.get_or_init(|| Mutex::new(TickController::new()))
+    &server_admin_store().tick_controller
 }
 
 /// `ClientboundTickingStatePacket` (S2C 0x71): BE f32 tick rate + frozen bool.
@@ -3066,8 +3065,7 @@ fn exec_p3b_command(ctx: &CmdCtx, cmd: &str, args: &[&str], s: &mut Option<&Clie
 /// store; `/profile` renders the same live instance, so the report a level-4
 /// operator reads always reflects real server state.
 fn live_hotspot_profiler() -> &'static Mutex<ServerHotspotProfiler> {
-    static PROFILER: OnceLock<Mutex<ServerHotspotProfiler>> = OnceLock::new();
-    PROFILER.get_or_init(|| Mutex::new(ServerHotspotProfiler::default()))
+    &server_diagnostics_store().hotspot_profiler
 }
 
 /// `/profile` is an owner-level (4) diagnostic. `required_permission_level`
@@ -6100,8 +6098,7 @@ struct DebugSession {
 }
 
 fn debug_session() -> &'static Mutex<Option<DebugSession>> {
-    static SESSION: OnceLock<Mutex<Option<DebugSession>>> = OnceLock::new();
-    SESSION.get_or_init(|| Mutex::new(None))
+    &server_diagnostics_store().debug_session
 }
 
 /// `true` while `/debug function` is tracing — Vanilla refuses a nested trace
@@ -6113,14 +6110,12 @@ static DEBUG_TRACING: AtomicBool = AtomicBool::new(false);
 /// the bounded ring inside `live_hotspot_profiler` is reset on `start` so the
 /// stop summary covers exactly this session's recorded ticks.
 fn jfr_session() -> &'static Mutex<Option<Instant>> {
-    static SESSION: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
-    SESSION.get_or_init(|| Mutex::new(None))
+    &server_diagnostics_store().jfr_session
 }
 
 /// `/perf`'s bounded capture session — same story as `/jfr`.
 fn perf_session() -> &'static Mutex<Option<Instant>> {
-    static SESSION: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
-    SESSION.get_or_init(|| Mutex::new(None))
+    &server_diagnostics_store().perf_session
 }
 
 /// The live "Open to LAN" metadata `/publish` mutates. No socket is bound:
@@ -6150,8 +6145,7 @@ impl std::fmt::Debug for PublishState {
 }
 
 fn publish_state() -> &'static Mutex<Option<PublishState>> {
-    static STATE: OnceLock<Mutex<Option<PublishState>>> = OnceLock::new();
-    STATE.get_or_init(|| Mutex::new(None))
+    &server_diagnostics_store().publish_state
 }
 
 /// The port `/publish` advertises when the argument is omitted: the configured
@@ -6262,8 +6256,7 @@ impl PublishLanBroadcaster {
 }
 
 fn publish_lan_broadcaster() -> &'static Mutex<Option<PublishLanBroadcaster>> {
-    static BROADCASTER: OnceLock<Mutex<Option<PublishLanBroadcaster>>> = OnceLock::new();
-    BROADCASTER.get_or_init(|| Mutex::new(None))
+    &server_diagnostics_store().publish_lan_broadcaster
 }
 
 fn stop_publish_lan_broadcaster() {
@@ -6752,8 +6745,7 @@ impl LiveServerPolicy {
 }
 
 fn live_server_policy() -> &'static Mutex<LiveServerPolicy> {
-    static POLICY: OnceLock<Mutex<LiveServerPolicy>> = OnceLock::new();
-    POLICY.get_or_init(|| Mutex::new(LiveServerPolicy::default()))
+    &server_admin_store().live_server_policy
 }
 
 /// Lane WIRE-MINECUT-ORBITAL-SYNC: the `(mine_all, cut_all)` trigger modes

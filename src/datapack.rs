@@ -405,8 +405,7 @@ struct DatapackRegistry {
 }
 
 fn datapack_registry() -> &'static Mutex<DatapackRegistry> {
-    static R: OnceLock<Mutex<DatapackRegistry>> = OnceLock::new();
-    R.get_or_init(|| Mutex::new(DatapackRegistry::default()))
+    &datapack_reload_store().registry
 }
 
 // DPC1 hashes the complete enabled input tree, including files the current
@@ -1505,9 +1504,8 @@ pub(crate) struct CustomRecipeEntry {
 
 /// The published non-vanilla recipes. `DatapackContent::publish` swaps the whole
 /// list, so the newest reload wins and a removed pack's types leave with it.
-static CUSTOM_RECIPES: OnceLock<Mutex<Vec<CustomRecipeEntry>>> = OnceLock::new();
 fn custom_recipes() -> &'static Mutex<Vec<CustomRecipeEntry>> {
-    CUSTOM_RECIPES.get_or_init(|| Mutex::new(Vec::new()))
+    &datapack_reload_store().custom_recipes
 }
 
 /// The retained non-vanilla recipe types and how many recipes each carries,
@@ -1688,8 +1686,7 @@ fn known_biome(id: &str) -> bool {
 type BiomeOverrideMap = HashMap<DimId, HashMap<(i32, i32, i32), String>>;
 
 fn biome_overrides() -> &'static Mutex<BiomeOverrideMap> {
-    static O: OnceLock<Mutex<BiomeOverrideMap>> = OnceLock::new();
-    O.get_or_init(|| Mutex::new(HashMap::new()))
+    &datapack_reload_store().biome_overrides
 }
 
 /// The biome a quart cell reports now: a `/fillbiome` override wins over the
@@ -1770,8 +1767,7 @@ enum PlaceKind {
 }
 
 fn place_dispatches() -> &'static Mutex<Vec<PlaceDispatch>> {
-    static D: OnceLock<Mutex<Vec<PlaceDispatch>>> = OnceLock::new();
-    D.get_or_init(|| Mutex::new(Vec::new()))
+    &datapack_reload_store().place_dispatches
 }
 
 /// `/place template`'s optional `[rotation] [mirror] [integrity] [seed]`
@@ -3246,8 +3242,7 @@ fn dyn_dir_entries(pack: &std::path::Path) -> Vec<(String, String)> {
 /// Published dynamic-registry snapshot for later configuration-sync lanes,
 /// refreshed from `datapacks/` on demand.
 fn dynamic_registries() -> &'static Mutex<DynamicDataRegistries> {
-    static R: OnceLock<Mutex<DynamicDataRegistries>> = OnceLock::new();
-    R.get_or_init(|| Mutex::new(DynamicDataRegistries::default()))
+    &datapack_reload_store().dynamic_registries
 }
 
 // ---------------------------------------------------------------------------
@@ -3489,8 +3484,7 @@ pub(crate) fn load_worldgen_registries(base: &std::path::Path) -> DatapackWorldg
 }
 
 fn worldgen_registries_store() -> &'static Mutex<DatapackWorldgenRegistries> {
-    static STORE: OnceLock<Mutex<DatapackWorldgenRegistries>> = OnceLock::new();
-    STORE.get_or_init(|| Mutex::new(DatapackWorldgenRegistries::default()))
+    &datapack_reload_store().worldgen_registries
 }
 
 /// Reload and publish all 16 datapack worldgen & dimension registries from

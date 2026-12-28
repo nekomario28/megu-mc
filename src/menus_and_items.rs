@@ -24638,13 +24638,11 @@ struct JsonRecipe {
     out_cnt: u8,
 }
 fn json_recipes() -> &'static Mutex<Vec<JsonRecipe>> {
-    static R: OnceLock<Mutex<Vec<JsonRecipe>>> = OnceLock::new();
-    R.get_or_init(|| Mutex::new(Vec::new()))
+    &datapack_reload_store().json_recipes
 }
 // datapack furnace recipes: smelting/blasting/smoking/campfire_cooking
 fn json_smelts() -> &'static Mutex<Vec<SmeltRecipe>> {
-    static R: OnceLock<Mutex<Vec<SmeltRecipe>>> = OnceLock::new();
-    R.get_or_init(|| Mutex::new(Vec::new()))
+    &datapack_reload_store().json_smelts
 }
 
 /// `ItemCooldowns` entry for `chorus_fruit`: vanilla arms a 20-tick (1 s)
