@@ -3,8 +3,8 @@
 /// matching vanilla `ServerGamePacketListenerImpl::handleSetCarriedItem`.
 fn cancel_active_item_use(me: &Client) {
     me.blocking.set(false);
-    me.eat_start.lock_unpoison().take();
-    me.bow_draw.lock_unpoison().take();
+    me.actions.lock_unpoison().eat_start.take();
+    me.actions.lock_unpoison().bow_draw.take();
     item_use_start_ticks()
         .remove(&me.eid);
     let _ = stop_active_item_use(me);
@@ -3023,8 +3023,8 @@ mod ac_hotbar_inventory_tests {
         let now = Instant::now();
         me.held.set(0);
         me.blocking.set(true);
-        *me.eat_start.lock_unpoison() = Some(now);
-        *me.bow_draw.lock_unpoison() = Some(now);
+        me.actions.lock_unpoison().eat_start = Some(now);
+        me.actions.lock_unpoison().bow_draw = Some(now);
         note_item_use_start(&me);
         start_active_item_use(&me, 0);
 
@@ -3050,8 +3050,8 @@ mod ac_hotbar_inventory_tests {
         play_c2s_held_item_slot(&mut cx, &0i16.to_be_bytes());
         assert_eq!(*cx.held_slot, 0);
         assert!(me.blocking.get());
-        assert!(me.eat_start.lock_unpoison().is_some());
-        assert!(me.bow_draw.lock_unpoison().is_some());
+        assert!(me.actions.lock_unpoison().eat_start.is_some());
+        assert!(me.actions.lock_unpoison().bow_draw.is_some());
 
         // Out-of-range hotbar indices are dropped fail-closed, never clamped.
         for bad in [-1i16, 9, i16::MIN, i16::MAX] {
@@ -3066,8 +3066,8 @@ mod ac_hotbar_inventory_tests {
         assert_eq!(*cx.held_slot, 2);
         assert_eq!(me.held.get(), 2);
         assert!(!me.blocking.get());
-        assert!(me.eat_start.lock_unpoison().is_none());
-        assert!(me.bow_draw.lock_unpoison().is_none());
+        assert!(me.actions.lock_unpoison().eat_start.is_none());
+        assert!(me.actions.lock_unpoison().bow_draw.is_none());
         assert!(!item_use_start_ticks()
             .contains_key(&me.eid));
         assert!(!use_item_hand_store()
@@ -3234,10 +3234,10 @@ fn enter_bed(me: &Client, x: i32, y: i32, z: i32) {
     if had_bed {
         set_bed_occupied(dim, (x, y, z), true);
     }
-    *me.sleeping.lock_unpoison() = Some(Sleeping {
+    me.actions.lock_unpoison().sleeping = Some(Sleeping {
         bed: (x, y, z),
         ticks: 0,
-        last_hurt: *me.last_hurt.lock_unpoison(),
+        last_hurt: me.hurt.lock_unpoison().last_hurt,
         had_bed,
     });
     broadcast_sleep_pose(me, true, (x, y, z));

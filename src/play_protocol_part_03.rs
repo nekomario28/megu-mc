@@ -468,10 +468,10 @@ fn player_respawn_target(me: &Client) -> Option<SpawnTarget> {
     {
         return Some(target);
     }
-    let (x, y, z, angle) = (*me.spawn_pt.lock_unpoison())?;
+    let (x, y, z, angle) = (me.respawn.lock_unpoison().pt)?;
     Some(SpawnTarget {
         kind: SpawnTargetKind::Legacy,
-        dim: *me.spawn_dim.lock_unpoison(),
+        dim: me.respawn.lock_unpoison().dim,
         position: (x, y, z),
         angle,
         forced: false,
@@ -1140,23 +1140,23 @@ fn broadcast_block_destroy(cls: &[Arc<Client>], dim: DimId, pos: (i32, i32, i32)
 /// the local crack animation, so it is excluded from the broadcast.
 fn dig_progress_tick(cls: &[Arc<Client>]) {
     for c in cls {
-        let Some(dig) = *c.dig.lock_unpoison() else {
+        let Some(dig) = c.actions.lock_unpoison().dig else {
             continue;
         };
         let (dim, x, y, z) = dig.pos;
         if c.is_spectator() || *c.dim.lock_unpoison() != dim {
-            *c.dig.lock_unpoison() = None;
+            c.actions.lock_unpoison().dig = None;
             broadcast_block_destroy(cls, dim, (x, y, z), c.eid, -1);
             continue;
         }
         if !can_interact_with_block(c, (x, y, z), 1.0) {
-            *c.dig.lock_unpoison() = None;
+            c.actions.lock_unpoison().dig = None;
             broadcast_block_destroy(cls, dim, (x, y, z), c.eid, -1);
             continue;
         }
         let current = block_at_dim(dim, x, y, z);
         if current != dig.state {
-            *c.dig.lock_unpoison() = None;
+            c.actions.lock_unpoison().dig = None;
             continue;
         }
         let elapsed_ticks = TICK_IDX.load(Ordering::Relaxed).saturating_sub(dig.start_tick);
@@ -1164,7 +1164,7 @@ fn dig_progress_tick(cls: &[Arc<Client>]) {
         let stage = ((elapsed_ticks as f64 / required_ticks as f64) * 10.0)
             .clamp(0.0, 9.0) as i8;
         if stage != dig.last_stage {
-            if let Some(d) = c.dig.lock_unpoison().as_mut() {
+            if let Some(d) = c.actions.lock_unpoison().dig.as_mut() {
                 d.last_stage = stage;
             }
             broadcast_block_destroy(cls, dim, (x, y, z), c.eid, stage);
@@ -1219,7 +1219,7 @@ fn flight_kick_tick(cls: &[Arc<Client>]) {
     for c in cls {
         let exempt = matches!(c.gm.get(), 1 | 3)
             || *c.hp.lock_unpoison() <= 0.0
-            || c.sleeping.lock_unpoison().is_some()
+            || c.actions.lock_unpoison().sleeping.is_some()
             || c.fall_fly.get()
             || vehicle_of(c.eid).is_some()
             || c.air.get() < air_supply;
@@ -1862,7 +1862,7 @@ fn finish_block_break_one(me: &Arc<Client>, dim: DimId, x: i32, y: i32, z: i32, 
     }
     dispatch_player_shrieker_vibration(me, (x as f64 + 0.5, y as f64 + 0.5, z as f64 + 0.5));
     if me.gm.get() != 1 {
-        *me.walk_acc.lock_unpoison() += 0.005; // block-break exhaustion
+        me.hunger.lock_unpoison().walk_acc += 0.005; // block-break exhaustion
         // `Stats.BLOCK_MINED` for the block that was there — keyed by the
         // block item registry id like every other mined stat entry.
         if let Some(reg) = crate::block_registry::breg() {

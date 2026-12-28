@@ -50,7 +50,7 @@ fn play_c2s_world_interaction_inner(
                     emit_game_event_at(use_dim, "item_interact_finish", [ix, iy, iz]);
                 }
                 me.blocking.set(false);
-                let eat0 = me.eat_start.lock_unpoison().take();
+                let eat0 = me.actions.lock_unpoison().eat_start.take();
                 if let Some(_t0) = eat0 {
                     // Vanilla `FoodProperties.eatDurationTicks`: `(int)(eatSeconds * 20.0f)`
                     // (e.g. dried_kelp = 16, honey_bottle = 40), defaulting to 32 ticks
@@ -99,9 +99,7 @@ fn play_c2s_world_interaction_inner(
                 let hand = stop_active_item_use(&me).unwrap_or(0);
                 let held_slot = if hand == 1 { OFFHAND_USE_INDEX } else { held_slot };
                 let draw_started = me
-                    .bow_draw
-                    .lock_unpoison()
-                    .take()
+                    .actions.lock_unpoison().bow_draw.take()
                     .is_some();
                 let draw_t = if draw_started {
                     take_item_use_ticks(&me).unwrap_or(0)
@@ -642,7 +640,7 @@ fn play_c2s_world_interaction_inner(
                 // aborted dig: `Level.destroyBlockProgress(-1)` clears the
                 // cracks on every viewer the stage broadcasts reached.
                 mining_progress_clear(me.eid);
-                if let Some(dig) = me.dig.lock_unpoison().take() {
+                if let Some(dig) = me.actions.lock_unpoison().dig.take() {
                     broadcast_block_destroy(
                         &client_snapshot(),
                         dig.pos.0,
@@ -781,7 +779,7 @@ fn play_c2s_world_interaction_inner(
                     } else if let Some(t) = req {
                         if status == 0 {
                             let per_tick = destroy_progress_per_tick_for_seconds(t);
-                            *me.dig.lock_unpoison() = Some(PendingDig {
+                            me.actions.lock_unpoison().dig = Some(PendingDig {
                                 pos: (dim, x, y, z),
                                 state: old,
                                 start_tick: current_tick,
@@ -813,7 +811,7 @@ fn play_c2s_world_interaction_inner(
                                 if per_tick * elapsed as f32 >= 0.7 {
                                     mining_progress_clear(me.eid);
                                     let finished_dig =
-                                        me.dig.lock_unpoison().take();
+                                        me.actions.lock_unpoison().dig.take();
                                     if let Some(dig) = finished_dig {
                                         broadcast_block_destroy(
                                             &client_snapshot(),
@@ -840,7 +838,7 @@ fn play_c2s_world_interaction_inner(
                     }
                 }
                 if break_now {
-                    *me.dig.lock_unpoison() = None;
+                    me.actions.lock_unpoison().dig = None;
                     mining_progress_clear(me.eid);
                 }
                 // Universal block-break seam: the loader-agnostic hook family
@@ -1301,8 +1299,8 @@ fn play_c2s_world_interaction_inner(
                         AnchorOutcome::RespawnSet => {
                             let angle = me.pos.lock_unpoison().3;
                             let position = (x as f64 + 0.5, y as f64 + 1.0, z as f64 + 0.5);
-                            *me.spawn_pt.lock_unpoison() = Some((position.0, position.1, position.2, angle));
-                            *me.spawn_dim.lock_unpoison() = dim;
+                            me.respawn.lock_unpoison().pt = Some((position.0, position.1, position.2, angle));
+                            me.respawn.lock_unpoison().dim = dim;
                             let inventory = me.inv.lock_unpoison().clone();
                             let mut snapshot = PlayerSave::capture(&me, client_dim_pos(&me), &inventory);
                             snapshot.respawn = Some(SpawnTarget { kind: SpawnTargetKind::Anchor, dim, position, angle, forced: false });
@@ -2135,7 +2133,7 @@ fn dig_seconds_for_can_harvest(block: i64, held: &Stack, can: bool) -> Option<f3
     Some(h * if can { 1.5 } else { 5.0 } / speed)
 }
 fn clear_dig_record_and_cracks(me: &Arc<Client>) {
-    if let Some(dig) = me.dig.lock_unpoison().take() {
+    if let Some(dig) = me.actions.lock_unpoison().dig.take() {
         broadcast_block_destroy(&client_snapshot(), dig.pos.0,
             (dig.pos.1, dig.pos.2, dig.pos.3), me.eid, -1);
     }
@@ -2208,7 +2206,7 @@ fn tick_delayed_block_destroys_in(cls: &[Arc<Client>]) {
             let current = block_at_dim(pdim, x, y, z);
             let stale = pdim != dim
                 || block_registry::breg().is_some_and(|r| r.is_air(current))
-                || c.dig.lock_unpoison().is_none();
+                || c.actions.lock_unpoison().dig.is_none();
             if stale {
                 mining_progress_clear(c.eid);
                 clear_dig_record_and_cracks(c);
@@ -2220,7 +2218,7 @@ fn tick_delayed_block_destroys_in(cls: &[Arc<Client>]) {
 /// sleeping 0.2x0.2, crouching 0.6x1.5, swimming/elytra/riptide 0.6x0.6,
 /// standing 0.6x1.8, with the headroom cascade consulting real block shapes.
 fn player_obstruction_box(client: &Client, dim: DimId, px: f64, py: f64, pz: f64) -> EntityAabb {
-    if client.sleeping.lock_unpoison().is_some() {
+    if client.actions.lock_unpoison().sleeping.is_some() {
         let dims = megu_core::pose_ray::PlayerPoseKind::Sleeping.dimensions();
         return EntityAabb::from_dimensions(px, py, pz, dims.width, dims.height);
     }
@@ -2358,7 +2356,7 @@ mod block_break_place_parity_tests {
         me.fall_fly.set(true);
         assert!((height(player_obstruction_box(&me, dim, x, y, z)) - 0.6).abs() < 1e-6);
         me.fall_fly.set(false);
-        *me.sleeping.lock_unpoison() = Some(Sleeping {
+        me.actions.lock_unpoison().sleeping = Some(Sleeping {
             bed: (0, 200, 0),
             ticks: 0,
             last_hurt: 0.0,
@@ -2366,7 +2364,7 @@ mod block_break_place_parity_tests {
         });
         let sleep = player_obstruction_box(&me, dim, x, y, z);
         assert!((height(sleep) - 0.2).abs() < 1e-6 && (width(sleep) - 0.2).abs() < 1e-6);
-        *me.sleeping.lock_unpoison() = None;
+        me.actions.lock_unpoison().sleeping = None;
         let top_slab = reg.with_prop(reg.state_of("minecraft:oak_slab", None), "type", "top");
         let old_slab = block_at_dim(dim, 0, 201, 0);
         set_block_dim(dim, 0, 201, 0, top_slab);

@@ -1680,20 +1680,14 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
         craft: Mutex::new(HashMap::new()),
         craft9: Mutex::new(HashMap::new()),
         open_table: std::sync::atomic::AtomicBool::new(false),
-        bow_draw: Mutex::new(None),
-        dig: Mutex::new(None),
-        eat_start: Mutex::new(None),
+        actions: Mutex::new(ClientActions { bow_draw: None, dig: None, eat_start: None, last_melee: Instant::now() - Duration::from_secs(10), shield_cd: Instant::now() - Duration::from_secs(10), pearl_cd: Instant::now() - Duration::from_secs(10), portal_at: None, sleeping: None }),
         blocking: std::sync::atomic::AtomicBool::new(false),
         sprinting: std::sync::atomic::AtomicBool::new(false),
         sneaking: std::sync::atomic::AtomicBool::new(false),
-        last_melee: Mutex::new(Instant::now() - Duration::from_secs(10)),
         fall_fly: std::sync::atomic::AtomicBool::new(false),
-        invulnerable: Mutex::new(0),
+        hurt: Mutex::new(ClientHurt { invulnerable: 0, last_hurt: 0.0 }),
         spawn_invulnerable: AtomicI32::new(server_ticks(60) as i32),
-        last_hurt: Mutex::new(0.0),
-        shield_cd: Mutex::new(Instant::now() - Duration::from_secs(10)),
         absorb: Mutex::new(saved_player.as_ref().map_or(0.0, |save| save.absorption)),
-        pearl_cd: Mutex::new(Instant::now() - Duration::from_secs(10)),
         seen: Mutex::new(EntityIntSet::default()),
         chunks: Mutex::new(sent),
         chunk_ack: Mutex::new(chunk_ack),
@@ -1701,13 +1695,14 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
         xp: Mutex::new(saved_player.as_ref().map_or(0, |save| save.xp_total)),
         gm: std::sync::atomic::AtomicU8::new(initial_gm),
         fall_from: Mutex::new(sy),
-        food: Mutex::new(saved_player.as_ref().map_or(20, |save| save.food)),
+        hunger: Mutex::new(ClientHunger { food: saved_player.as_ref().map_or(20, |save| save.food), sat: saved_player.as_ref().map_or(5.0, |save| save.saturation), walk_acc: saved_player.as_ref().map_or(0.0, |save| save.exhaustion) }),
         air: std::sync::atomic::AtomicI32::new(server_ticks(AIR_SUPPLY_GT) as i32),
         armor_pts: std::sync::atomic::AtomicI32::new(0),
-        sat: Mutex::new(saved_player.as_ref().map_or(5.0, |save| save.saturation)),
-        walk_acc: Mutex::new(saved_player.as_ref().map_or(0.0, |save| save.exhaustion)),
         lastp: Mutex::new((sx, sy, sz)),
-        spawn_pt: Mutex::new(saved_player.as_ref().and_then(|save| {
+        respawn: Mutex::new(ClientRespawn { dim: saved_player
+                .as_ref()
+                .and_then(|save| save.respawn.map(|point| point.dim))
+                .unwrap_or(saved_dim), pt: saved_player.as_ref().and_then(|save| {
             save.respawn.map(|point| {
                 (
                     point.position.0,
@@ -1716,17 +1711,10 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
                     point.angle,
                 )
             })
-        })),
+        }) }),
         dim: Mutex::new(saved_dim),
         view: std::sync::atomic::AtomicI32::new(view),
-        spawn_dim: Mutex::new(
-            saved_player
-                .as_ref()
-                .and_then(|save| save.respawn.map(|point| point.dim))
-                .unwrap_or(saved_dim),
-        ),
         in_portal: std::sync::atomic::AtomicBool::new(false),
-        portal_at: Mutex::new(None),
         skin: Mutex::new(login_skin.clone()),
         held: std::sync::atomic::AtomicI16::new(initial_held),
         effs: Mutex::new(saved_player.as_ref().map_or_else(Vec::new, |save| {
@@ -1737,7 +1725,6 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
         })),
         lod_v1_enabled: AtomicBool::new(false),
         underground_revealed: AtomicBool::new(!initial_occluded),
-        sleeping: Mutex::new(None),
         inv_state_id: join_inv_state,
         generic_kill_pending: AtomicBool::new(false),
         use_on_resend: Mutex::new(None),

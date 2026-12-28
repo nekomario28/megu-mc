@@ -3976,11 +3976,9 @@ fn live_parrot_utility_step(mob: &Arc<Mob>, at: [f64; 3], tick: u64) {
             in_water,
             player_flying: client.fall_fly.get(),
             player_sleeping: client
-                .sleeping
-                .lock_unpoison()
-                .is_some(),
+                .actions.lock_unpoison().sleeping.is_some(),
             in_powder_snow,
-            player_damaged: *client.invulnerable.lock_unpoison() > 0,
+            player_damaged: client.hurt.lock_unpoison().invulnerable > 0,
             // Riptide launches are not modeled in this build.
             spin_attack: false,
         };
@@ -6294,7 +6292,7 @@ fn live_villager_locations() -> Vec<VillagerLocation> {
         if village_mob_alive(mob) {
             live.push((mob.eid, mob.uuid, mob.dim, position));
         } else {
-            let hurt_tick = *mob.last_hurt_tick.lock_unpoison();
+            let hurt_tick = mob.hurt.lock_unpoison().last_hurt_tick;
             dead.push((mob.eid, mob.dim, position, hurt_tick));
         }
     }
@@ -9440,7 +9438,7 @@ fn live_special_spawn_tick(clients: &[Arc<Client>]) {
             (
                 client.uuid,
                 (x, y, z),
-                client.sleeping.lock_unpoison().is_some(),
+                client.actions.lock_unpoison().sleeping.is_some(),
             )
         })
         .collect();

@@ -23611,15 +23611,19 @@ fn apply_instant_potion_effect(
 /// `FoodData.values_after_eating` model every eat path uses.
 fn apply_instant_saturation(c: &Client, amplifier: i32) {
     let food_gain = amplifier.saturating_add(1).max(0);
-    let mut food = c.food.lock_unpoison();
-    let mut sat = c.sat.lock_unpoison();
-    let (next_food, next_sat) =
-        FoodData::values_after_eating(*food, *sat, food_gain, food_gain as f32 * 2.0);
-    let changed = (next_food, next_sat) != (*food, *sat);
-    *food = next_food;
-    *sat = next_sat;
-    drop(sat);
-    drop(food);
+    let changed = {
+        let mut hunger = c.hunger.lock_unpoison();
+        let (next_food, next_sat) = FoodData::values_after_eating(
+            hunger.food,
+            hunger.sat,
+            food_gain,
+            food_gain as f32 * 2.0,
+        );
+        let changed = (next_food, next_sat) != (hunger.food, hunger.sat);
+        hunger.food = next_food;
+        hunger.sat = next_sat;
+        changed
+    };
     if changed {
         // `ServerPlayer` syncs food and saturation through the health packet, the
         // same one the eat path in this file sends after a `values_after_eating`.
@@ -23857,14 +23861,14 @@ fn stop_active_item_use(me: &Client) -> Option<i64> {
 /// automatically once `eat_seconds * 20` game ticks have elapsed, without
 /// requiring a client `RELEASE_USE_ITEM` (`C2S_PLAYER_ACTION` status 5).
 fn tick_player_item_use(me: &Arc<Client>) {
-    if me.eat_start.lock_unpoison().is_none() {
+    if me.actions.lock_unpoison().eat_start.is_none() {
         return;
     }
     let Some(start) = item_use_start_ticks()
         .get(&me.eid)
         .copied()
     else {
-        *me.eat_start.lock_unpoison() = None;
+        me.actions.lock_unpoison().eat_start = None;
         return;
     };
     let held_slot = me.held.get();
@@ -23885,7 +23889,7 @@ fn tick_player_item_use(me: &Arc<Client>) {
             .unwrap_or(32)
     };
     if TICK_IDX.load(Ordering::Relaxed).saturating_sub(start) >= server_ticks(req_gt) {
-        me.eat_start.lock_unpoison().take();
+        me.actions.lock_unpoison().eat_start.take();
         let _ = take_item_use_ticks(me);
         air_use_item(me, held_slot, -1, None, true);
     }
@@ -25309,10 +25313,10 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
         }
         if used_item == 993 {
             // ender pearl: throw (vanilla 20t cooldown)
-            if me.pearl_cd.lock_unpoison().elapsed() < Duration::from_secs(1) {
+            if me.actions.lock_unpoison().pearl_cd.elapsed() < Duration::from_secs(1) {
                 return;
             }
-            *me.pearl_cd.lock_unpoison() = Instant::now();
+            me.actions.lock_unpoison().pearl_cd = Instant::now();
             {
                 let mut cp = Vec::new();
                 write_varint(&mut cp, 993); // itemID
@@ -25762,7 +25766,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                     if !eat_release {
                         drop(inv);
                         start_active_item_use(me, use_hand);
-                        *me.eat_start.lock_unpoison() = Some(Instant::now());
+                        me.actions.lock_unpoison().eat_start = Some(Instant::now());
                         ac_v2_note_use_item(me);
                         return;
                     }
@@ -25860,7 +25864,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                 // vanilla: milk is a 32-tick drink like food
                 drop(inv);
                 start_active_item_use(me, use_hand);
-                *me.eat_start.lock_unpoison() = Some(Instant::now());
+                me.actions.lock_unpoison().eat_start = Some(Instant::now());
                 ac_v2_note_use_item(me);
                 return;
             }
@@ -25913,7 +25917,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
         if matches!(item_to_name(used_item), Some("bow" | "crossbow" | "trident")) {
             drop(inv);
             start_active_item_use(me, use_hand);
-            *me.bow_draw.lock_unpoison() = Some(Instant::now());
+            me.actions.lock_unpoison().bow_draw = Some(Instant::now());
             ac_v2_note_use_item(me);
             return;
         }
@@ -25930,7 +25934,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                 _ => (use_slot, 0, None, (0, 0, Vec::new())),
             }
         };
-        let cur_food = *me.food.lock_unpoison();
+        let cur_food = me.hunger.lock_unpoison().food;
         // `ItemCooldowns.isOnCooldown` fails the use outright: a cooling-down
         // chorus fruit never starts the eat.
         let chorus_cd_hit =
@@ -25942,7 +25946,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
         if edible && !eat_release {
             // vanilla: eating holds use for 32 ticks; nothing consumed yet
             start_active_item_use(me, use_hand);
-            *me.eat_start.lock_unpoison() = Some(Instant::now());
+            me.actions.lock_unpoison().eat_start = Some(Instant::now());
             ac_v2_note_use_item(me);
         }
         if edible && eat_release {
@@ -25954,16 +25958,15 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                 converts_to: (0, 0, Vec::new()),
                 effects: Vec::new(),
             });
-            let mut f = me.food.lock_unpoison();
-            let mut st = me.sat.lock_unpoison();
-            (*f, *st) = FoodData::values_after_eating(
-                *f,
-                *st,
-                fc.nutrition as i32,
-                fc.saturation,
-            );
-            drop(st);
-            drop(f);
+            {
+                let mut hunger = me.hunger.lock_unpoison();
+                (hunger.food, hunger.sat) = FoodData::values_after_eating(
+                    hunger.food,
+                    hunger.sat,
+                    fc.nutrition as i32,
+                    fc.saturation,
+                );
+            }
             let remainder = (fc.converts_to.0 > 0 && fc.converts_to.1 > 0)
                 .then(|| fc.converts_to.clone());
             consume_with_remainder(me, slot, it, remainder);
@@ -34985,14 +34988,14 @@ mod surv2_trials_furnaces_potions_tests {
         let client = Arc::new(client);
         let bread = name_to_item("bread").unwrap();
         client.inv.lock_unpoison().insert(9, (bread, 1, Vec::new()));
-        *client.food.lock_unpoison() = 10;
+        client.hunger.lock_unpoison().food = 10;
         air_use_item(&client, 0, 0, Some(0), true);
         assert_eq!(
             client.inv.lock_unpoison().get(&9).map(|stack| stack.1),
             Some(1),
             "empty mainhand must not consume inventory food"
         );
-        assert_eq!(*client.food.lock_unpoison(), 10);
+        assert_eq!(client.hunger.lock_unpoison().food, 10);
 
         // The drink/splash/lingering uses below need the pinned potion registry
         // (a holder id has no meaning without it), so a checkout that carries no
@@ -35358,10 +35361,9 @@ mod jukebox_song_table_and_potion_anvil_wiring_tests {
         // the invulnerability window the previous one opened — the same
         // `invulnerableTime`/`lastHurt` pair vanilla ticks down.
         let fresh_window = || {
-            *client
-                .invulnerable
-                .lock_unpoison() = 0;
-            *client.last_hurt.lock_unpoison() = 0.0;
+            client
+                .hurt.lock_unpoison().invulnerable = 0;
+            client.hurt.lock_unpoison().last_hurt = 0.0;
         };
         potion_apply_to_player(&client, &contents(PotionKind::Healing), 1.0, 1.0);
         assert_eq!(hp(), 20.0, "a full bar clamps instant health");
@@ -35461,9 +35463,7 @@ mod jukebox_song_table_and_potion_anvil_wiring_tests {
         air_use_item(&client, 0, 1, Some(0), false);
         assert!(
             client
-                .eat_start
-                .lock_unpoison()
-                .is_some(),
+                .actions.lock_unpoison().eat_start.is_some(),
             "eating must start when C2S_USE_ITEM is received"
         );
 
@@ -35494,9 +35494,7 @@ mod jukebox_song_table_and_potion_anvil_wiring_tests {
             .collect();
         eff_ids.sort_unstable();
         let still_eating = client
-            .eat_start
-            .lock_unpoison()
-            .is_some();
+            .actions.lock_unpoison().eat_start.is_some();
 
         TICK_IDX.store(saved_tick, Ordering::Relaxed);
         assert!(consumed, "golden apple must be consumed after 32 ticks");
@@ -39042,8 +39040,8 @@ mod vp2_potion_and_entity_item_tests {
         }
         let _guard = crate::world_guard();
         let (client, _peer) = crate::effect_tests::client_pair_with_eid(42_905);
-        *client.food.lock_unpoison() = 10;
-        *client.sat.lock_unpoison() = 2.0;
+        client.hunger.lock_unpoison().food = 10;
+        client.hunger.lock_unpoison().sat = 2.0;
         let item = with_component(
             loot_item("minecraft:potion", 1),
             "minecraft:potion_contents",
@@ -39056,11 +39054,11 @@ mod vp2_potion_and_entity_item_tests {
         // distance scaling that used to drop the 1-tick row applies nothing here.
         potion_apply_to_player(&client, &contents, 0.0, 0.0);
         assert_eq!(
-            *client.food.lock_unpoison(),
+            client.hunger.lock_unpoison().food,
             12,
             "FoodData.eat(amplifier + 1 = 2, 1.0) on 10 food"
         );
-        let sat = *client.sat.lock_unpoison();
+        let sat = client.hunger.lock_unpoison().sat;
         assert!((sat - 6.0).abs() < 1e-6, "2.0 + 2 * 2.0 saturation, got {sat}");
         assert!(
             client
@@ -41465,7 +41463,7 @@ fn broadcast_leave_bed_animate(me: &Client) {
 /// restore the pose, and broadcast `0x03` Animate (`LEAVE_BED`). Returns true
 /// when the player was sleeping.
 fn wake_if_sleeping(me: &Client) -> bool {
-    if let Some(state) = me.sleeping.lock_unpoison().take() {
+    if let Some(state) = me.actions.lock_unpoison().sleeping.take() {
         let dim = *me.dim.lock_unpoison();
         set_bed_occupied(dim, state.bed, false);
         broadcast_sleep_pose(me, false, state.bed);
@@ -41582,16 +41580,16 @@ fn sleep_tick() {
     let mut any_ready = false;
     for c in &clients {
         let dim = *c.dim.lock_unpoison();
-        let mut sl = c.sleeping.lock_unpoison();
-        let Some(mut state) = *sl else {
+        let mut actions = c.actions.lock_unpoison();
+        let Some(mut state) = actions.sleeping else {
             continue;
         };
-        let last_hurt = *c.last_hurt.lock_unpoison();
+        let last_hurt = c.hurt.lock_unpoison().last_hurt;
         let bed = state.bed;
         let bed_broken = state.had_bed && !is_bed_state(block_at_dim(dim, bed.0, bed.1, bed.2));
         if last_hurt > state.last_hurt || bed_broken {
-            *sl = None;
-            drop(sl);
+            actions.sleeping = None;
+            drop(actions);
             if !bed_broken {
                 set_bed_occupied(dim, bed, false);
             }
@@ -41603,7 +41601,7 @@ fn sleep_tick() {
         if state.ticks >= 100 {
             any_ready = true;
         }
-        *sl = Some(state);
+        actions.sleeping = Some(state);
     }
     if !any_ready {
         return;
@@ -41613,7 +41611,7 @@ fn sleep_tick() {
     let (sleeping, all) = sleep_status_counts(clients.iter().map(|c| {
         let dim = *c.dim.lock_unpoison();
         let spectator = c.is_spectator();
-        let ticks = c.sleeping.lock_unpoison().map(|s| s.ticks);
+        let ticks = c.actions.lock_unpoison().sleeping.map(|s| s.ticks);
         (dim, spectator, ticks)
     }));
     if all == 0 {

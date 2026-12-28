@@ -723,9 +723,7 @@
                 etype: name_to_etype("boat").unwrap(),
                 pos: Mutex::new((40.5, 60.0, 40.5, 0.0, 0.0)),
                 hp: Mutex::new(10.0),
-                last_hit: Mutex::new(Instant::now() - Duration::from_secs(10)),
-                hurt_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
-                last_hurt_tick: Mutex::new(None),
+                hurt: Mutex::new(MobHurt { last_hit: Instant::now() - Duration::from_secs(10), hurt_at: Instant::now() - Duration::from_secs(10), last_hurt_tick: None }),
                 fuse: std::sync::atomic::AtomicI32::new(0),
                 fire_ticks: std::sync::atomic::AtomicI32::new(0),
                 love: std::sync::atomic::AtomicI32::new(0),
@@ -904,8 +902,8 @@
             *me.pos.lock_unpoison() =
                 (5.5, 61.0, 5.5, 0.0, 0.0, true);
             *me.lastp.lock_unpoison() = (5.5, 61.0, 5.5);
-            *me.spawn_dim.lock_unpoison() = DimId::Overworld;
-            *me.spawn_pt.lock_unpoison() =
+            me.respawn.lock_unpoison().dim = DimId::Overworld;
+            me.respawn.lock_unpoison().pt =
                 Some((10.5, 66.0, -20.5, 0.0));
             *me.fall_from.lock_unpoison() = 300.0;
             let mut cells = DimCells::new();
@@ -1410,7 +1408,7 @@
             saved_players()
                 .lock_unpoison()
                 .remove(&me.uuid);
-            *me.spawn_pt.lock_unpoison() = None;
+            me.respawn.lock_unpoison().pt = None;
             *me.hp.lock_unpoison() = 0.0;
             // An unforced target on a solid block: no bed, no anchor, no fallback.
             let stone = SpawnTarget {
@@ -1452,7 +1450,7 @@
                 "GameEvent 0 NO_RESPAWN_BLOCK_AVAILABLE, got {packets:?}"
             );
             assert_eq!(
-                *me.spawn_pt.lock_unpoison(),
+                me.respawn.lock_unpoison().pt,
                 None,
                 "the respawned player carries no spawn point"
             );
@@ -1526,8 +1524,8 @@
             *me.pos.lock_unpoison() =
                 (5.5, 61.0, 5.5, 0.0, 0.0, true);
             *me.lastp.lock_unpoison() = (5.5, 61.0, 5.5);
-            *me.spawn_dim.lock_unpoison() = DimId::Nether;
-            *me.spawn_pt.lock_unpoison() =
+            me.respawn.lock_unpoison().dim = DimId::Nether;
+            me.respawn.lock_unpoison().pt =
                 Some((f64::from(x) + 0.5, f64::from(y), f64::from(z) - 0.5, 0.0));
             cells.set(DimId::End, 5, 61, 5, end_portal_state());
             assert!(tick_portal(&me, 2), "the exit portal warps");
@@ -1870,7 +1868,7 @@
                 840,
                 vec![(COMP_MAX_DAMAGE, varint(100)), (COMP_DAMAGE, varint(0))],
             );
-            let walk_before = *me.walk_acc.lock_unpoison();
+            let walk_before = me.hunger.lock_unpoison().walk_acc;
             let stat_before = mined_stat(&me, reg.block_id_of(stone).unwrap_or(-1));
             finish_block_break(&me, DimId::Overworld, x, y, z, stone);
             assert_eq!(block_at(x, y, z), reg.state_of("minecraft:air", None));
@@ -1884,7 +1882,7 @@
                 "Stats.BLOCK_MINED increments once"
             );
             assert!(
-                (*me.walk_acc.lock_unpoison() - walk_before
+                (me.hunger.lock_unpoison().walk_acc - walk_before
                     - 0.005)
                     .abs()
                     < 1e-6,
@@ -1922,7 +1920,7 @@
                 "creative break spawns no drops"
             );
             assert_eq!(
-                *me.walk_acc.lock_unpoison(),
+                me.hunger.lock_unpoison().walk_acc,
                 0.0,
                 "creative break adds no exhaustion"
             );

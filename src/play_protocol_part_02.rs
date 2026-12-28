@@ -821,20 +821,14 @@ struct Client {
     craft: Mutex<HashMap<i16, Stack>>,
     craft9: Mutex<HashMap<i16, Stack>>,
     open_table: std::sync::atomic::AtomicBool,
-    bow_draw: Mutex<Option<Instant>>,
-    dig: Mutex<Option<PendingDig>>,
-    eat_start: Mutex<Option<Instant>>,
+    actions: Mutex<ClientActions>,
     blocking: std::sync::atomic::AtomicBool,
     sprinting: std::sync::atomic::AtomicBool,
     sneaking: std::sync::atomic::AtomicBool,
-    last_melee: Mutex<Instant>,
     fall_fly: std::sync::atomic::AtomicBool,
-    invulnerable: Mutex<i32>, // vanilla LivingEntity.invulnerableTime, in server ticks
+    hurt: Mutex<ClientHurt>,
     spawn_invulnerable: AtomicI32, // vanilla ServerPlayer.spawnInvulnerableTime (60 ticks on login/respawn)
-    last_hurt: Mutex<f32>,    // vanilla LivingEntity.lastHurt: the last accepted damage
-    shield_cd: Mutex<Instant>,
     absorb: Mutex<f32>,
-    pearl_cd: Mutex<Instant>,
     xp: Mutex<i64>,
     skin: Mutex<Option<(String, String)>>, // textures (value, signature) resolved from Mojang
     seen: Mutex<EntityIntSet>,             // entity ids currently spawned for this client
@@ -843,13 +837,11 @@ struct Client {
     gen_sources: Mutex<GenSources>, // generated light emitters per held chunk, for the light pass
     gm: std::sync::atomic::AtomicU8, // 0=survival 1=creative 3=spectator
     fall_from: Mutex<f64>,
-    food: Mutex<i32>,
+    hunger: Mutex<ClientHunger>,
     air: std::sync::atomic::AtomicI32,
     armor_pts: std::sync::atomic::AtomicI32,
-    sat: Mutex<f32>,
-    walk_acc: Mutex<f64>,
     lastp: Mutex<(f64, f64, f64)>,
-    spawn_pt: Mutex<Option<(f64, f64, f64, f32)>>,
+    respawn: Mutex<ClientRespawn>,
     // P2-3-S4: a player lives in one dimension at a time. Every dimension-scoped
     // audience filter (chunks, block deltas, entity visibility) reads this, and a
     // 0x47 Respawn flips it together with the chunk window. The saved spawn point
@@ -859,12 +851,10 @@ struct Client {
     // The client's effective view distance, mirrored from the connection so commands and
     // portals can rebuild a window of the same size without a stream reference.
     view: std::sync::atomic::AtomicI32,
-    spawn_dim: Mutex<DimId>,
     // Set while the client is standing inside a portal block. Cleared on arrival
     // in the destination so the freshly-materialised return portal does not bounce
     // the player straight back (a per-player, not per-block, guard).
     in_portal: std::sync::atomic::AtomicBool,
-    portal_at: Mutex<Option<Instant>>,
     held: std::sync::atomic::AtomicI16,
     effs: Mutex<Vec<Eff>>,
     // The `megu:lod_v1` opt-in from the client's `minecraft:register`
@@ -875,9 +865,6 @@ struct Client {
     // to see real chunks, `false` while they get the surface-occluded lane.
     // Flipped by `update_underground_lane`, which re-sends held chunks.
     underground_revealed: AtomicBool,
-    // `Some` while the player lies in a bed; `sleep_tick` ages it and clears it
-    // on wake, damage or a completed night skip.
-    sleeping: Mutex<Option<Sleeping>>,
     // Window-0/container stateId counter: every server-initiated full-content
     // resync bumps it so a stale client echo on 0x0e can be detected.
     inv_state_id: AtomicI32,

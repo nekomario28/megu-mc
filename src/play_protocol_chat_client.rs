@@ -489,13 +489,13 @@ fn play_c2s_client_command(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPack
         // is where the spawn point was set, with a full window rebuild.
         let (sdim, (rx, ry, rz, yaw)) = match stand {
             Some(stand) => {
-                *me.spawn_pt.lock_unpoison() = Some((
+                me.respawn.lock_unpoison().pt = Some((
                     stand.position.0,
                     stand.position.1,
                     stand.position.2,
                     stand.angle,
                 ));
-                *me.spawn_dim.lock_unpoison() = stand.dim;
+                me.respawn.lock_unpoison().dim = stand.dim;
                 (
                     stand.dim,
                     (
@@ -511,8 +511,8 @@ fn play_c2s_client_command(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPack
                 // respawn anchor was actually set and is now missing/obstructed,
                 // tell the client to print `block.minecraft.spawn.not_valid` via
                 // GameEvent 0 (`NO_RESPAWN_BLOCK_AVAILABLE`, param 0.0).
-                *me.spawn_pt.lock_unpoison() = None;
-                *me.spawn_dim.lock_unpoison() = DimId::Overworld;
+                me.respawn.lock_unpoison().pt = None;
+                me.respawn.lock_unpoison().dim = DimId::Overworld;
                 if let Some(save) = saved_players()
                     .lock_unpoison()
                     .get_mut(&me.uuid)

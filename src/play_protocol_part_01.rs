@@ -519,9 +519,7 @@ fn player_client_shared_state(
         )
     };
     let sleeping_bed = player
-        .sleeping
-        .lock_unpoison()
-        .as_ref()
+        .actions.lock_unpoison().sleeping.as_ref()
         .map(|s| s.bed);
     let (flags, pose) = player_pose_and_flags(
         sneak,

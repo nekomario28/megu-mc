@@ -1634,7 +1634,7 @@ mod tests {
 
         client.gm.set(0);
         *client.hp.lock_unpoison() = 20.0;
-        *client.invulnerable.lock_unpoison() = 0;
+        client.hurt.lock_unpoison().invulnerable = 0;
         *client.fall_from.lock_unpoison() = 80.0;
         *client.pos.lock_unpoison() = (0.5, 80.0, 0.5, 0.0, 0.0, false);
 

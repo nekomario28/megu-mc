@@ -3379,8 +3379,8 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
     );
     match entity {
         ExecuteEntity::Player(player) => {
-            let food = *player.food.lock_unpoison();
-            let sat = *player.sat.lock_unpoison();
+            let food = player.hunger.lock_unpoison().food;
+            let sat = player.hunger.lock_unpoison().sat;
             put("foodLevel", ExecTag::Int(food));
             put("foodSaturationLevel", ExecTag::Float(sat.to_bits()));
             put(
@@ -3459,10 +3459,9 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
                     player.gm.get(),
                 )),
             );
-            if let Some((sx, sy, sz, syaw)) =
-                *player.spawn_pt.lock_unpoison()
-            {
-                let sdim = *player.spawn_dim.lock_unpoison();
+            let respawn = *player.respawn.lock_unpoison();
+            if let Some((sx, sy, sz, syaw)) = respawn.pt {
+                let sdim = respawn.dim;
                 put("SpawnX", ExecTag::Int(sx.floor() as i32));
                 put("SpawnY", ExecTag::Int(sy.floor() as i32));
                 put("SpawnZ", ExecTag::Int(sz.floor() as i32));
@@ -4696,7 +4695,7 @@ fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) 
         "Invulnerable" => {
             if let ExecuteEntity::Player(player) = entity {
                 let flag = data_nbt_f64(value).is_some_and(|n| n != 0.0);
-                *player.invulnerable.lock_unpoison() = if flag { i32::MAX } else { 0 };
+                player.hurt.lock_unpoison().invulnerable = if flag { i32::MAX } else { 0 };
             }
             extra(entity, name, value);
         }
@@ -5127,7 +5126,7 @@ fn data_remove_entity_field(entity: &ExecuteEntity, name: &str) {
         },
         "Invulnerable" => {
             if let ExecuteEntity::Player(player) = entity {
-                *player.invulnerable.lock_unpoison() = 0;
+                player.hurt.lock_unpoison().invulnerable = 0;
             }
             drop_extra(entity, name);
         }
@@ -7489,9 +7488,10 @@ fn run_effect_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
                                     hide,
                                 ),
                             ));
-                            let mut f = c.food.lock_unpoison();
-                            *f = (*f + amp + 1).min(20);
-                            drop(f);
+                            {
+                                let mut hunger = c.hunger.lock_unpoison();
+                                hunger.food = (hunger.food + amp + 1).min(20);
+                            }
                             if let Ok(mut w) = c.sock.lock() {
                                 let _ = send_packet(
                                     &mut w,
@@ -11372,7 +11372,7 @@ mod p5d_parity_tests {
         clients().lock_unpoison().push(player.clone());
         let reply = p5d_run(&ctx, "/spawnpoint p5d_spawn 5 65 15 -90");
         assert_eq!(reply, "Set spawn point to 5, 65, 15 facing -90 for p5d_spawn");
-        assert_eq!(*player.spawn_pt.lock_unpoison(), Some((5.0, 65.0, 15.0, -90.0)));
+        assert_eq!(player.respawn.lock_unpoison().pt, Some((5.0, 65.0, 15.0, -90.0)));
         // executor spawnpoint without pos uses the live position and yaw 0.
         ops_registry().lock_unpoison().set("p5d_spawn", 4, false);
         *player.pos.lock_unpoison() = (7.5, 64.0, -3.5, 0.0, 0.0, true);
@@ -11381,7 +11381,7 @@ mod p5d_parity_tests {
             p5d_run(&player_ctx, "/spawnpoint"),
             "Set spawn point to 7, 64, -4 facing 0 for p5d_spawn"
         );
-        assert_eq!(*player.spawn_pt.lock_unpoison(), Some((7.0, 64.0, -4.0, 0.0)));
+        assert_eq!(player.respawn.lock_unpoison().pt, Some((7.0, 64.0, -4.0, 0.0)));
         ops_registry()
             .lock()
             .unwrap()
@@ -15925,7 +15925,7 @@ mod damage_type_tests {
         clients()
             .lock_unpoison()
             .push(victim.clone());
-        *victim.walk_acc.lock_unpoison() = 0.0;
+        victim.hunger.lock_unpoison().walk_acc = 0.0;
         let before = *victim.hp.lock_unpoison();
         assert_eq!(
             dt_run(&ctx, "/damage dt_exhaustion 2 in_fire"),
@@ -15935,7 +15935,7 @@ mod damage_type_tests {
             *victim.hp.lock_unpoison() < before,
             "the hit must land"
         );
-        let exhausted = *victim.walk_acc.lock_unpoison();
+        let exhausted = victim.hunger.lock_unpoison().walk_acc;
         // `in_fire` declares 0.1 in its registry file; a tree without the entry
         // adds nothing rather than guessing.
         assert!(

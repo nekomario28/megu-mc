@@ -1858,7 +1858,7 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                     if !vb {
                         combat_note_damage(v);
                     }
-                    *me.walk_acc.lock_unpoison() += 0.1;
+                    me.hunger.lock_unpoison().walk_acc += 0.1;
                     if *v.hp.lock_unpoison() <= 0.0 {
                         return PlayPacketControl::Skip;
                     }
@@ -2063,7 +2063,7 @@ fn play_c2s_use_entity_attack(me: &Arc<Client>, target: i32, held_slot: i16) -> 
                 return PlayPacketControl::Skip;
             }
             if fresh {
-                *me.walk_acc.lock_unpoison() += 0.1;
+                me.hunger.lock_unpoison().walk_acc += 0.1;
                 let held = {
                     let i2 = me.inv.lock_unpoison();
                     i2.get(&held_player_menu_slot(held_slot))
@@ -2859,7 +2859,7 @@ mod melee_dimension_tests {
         clients().lock_unpoison().push(Arc::clone(&victim));
         let hp = *victim.hp.lock_unpoison();
         play_c2s_use_entity_attack(&attacker, victim.eid, 0);
-        let cross_dim = (*victim.hp.lock_unpoison(), *victim.invulnerable.lock_unpoison());
+        let cross_dim = (*victim.hp.lock_unpoison(), victim.hurt.lock_unpoison().invulnerable);
         *attacker.dim.lock_unpoison() = DimId::Overworld;
         play_c2s_use_entity_attack(&attacker, victim.eid, 0);
         clients().lock_unpoison().retain(|c| c.eid != victim.eid);
@@ -2937,10 +2937,10 @@ mod melee_dimension_tests {
 
         // Dead PvP victim is skipped before applying damage or invulnerability.
         *victim.hp.lock_unpoison() = 0.0;
-        *victim.invulnerable.lock_unpoison() = 0;
+        victim.hurt.lock_unpoison().invulnerable = 0;
         play_c2s_use_entity_attack(&attacker, victim.eid, 0);
         assert_eq!(*victim.hp.lock_unpoison(), 0.0);
-        assert_eq!(*victim.invulnerable.lock_unpoison(), 0);
+        assert_eq!(victim.hurt.lock_unpoison().invulnerable, 0);
 
         clients().lock_unpoison().retain(|c| c.eid != victim.eid);
     }
@@ -2962,9 +2962,9 @@ mod melee_dimension_tests {
 
         attacker.blocking.set(true);
         let eat = Instant::now();
-        *attacker.eat_start.lock_unpoison() = Some(eat);
+        attacker.actions.lock_unpoison().eat_start = Some(eat);
         let draw = Instant::now();
-        *attacker.bow_draw.lock_unpoison() = Some(draw);
+        attacker.actions.lock_unpoison().bow_draw = Some(draw);
 
         play_c2s_use_entity_attack(&attacker, victim.eid, 0);
 
@@ -2973,12 +2973,12 @@ mod melee_dimension_tests {
             "the shield stays raised through a swing"
         );
         assert_eq!(
-            *attacker.eat_start.lock_unpoison(),
+            attacker.actions.lock_unpoison().eat_start,
             Some(eat),
             "the bite keeps the tick it started on"
         );
         assert_eq!(
-            *attacker.bow_draw.lock_unpoison(),
+            attacker.actions.lock_unpoison().bow_draw,
             Some(draw),
             "the bow keeps the tick it started on"
         );
@@ -3005,7 +3005,7 @@ mod melee_dimension_tests {
         *attacker.pos.lock_unpoison() = (0.0, 64.0, -1.0, 0.0, 0.0, true);
         *attacker.lastp.lock_unpoison() = (0.0, 64.0, -1.0);
         attacker.sprinting.set(false);
-        *attacker.last_melee.lock_unpoison() = Instant::now() - Duration::from_secs(10);
+        attacker.actions.lock_unpoison().last_melee = Instant::now() - Duration::from_secs(10);
         attack_tickers().remove(&attacker.eid);
 
         // Victim faces attacker (-Z -> yaw 180 deg) with a raised shield in offhand.
@@ -3050,8 +3050,8 @@ mod melee_dimension_tests {
 
         // 2) Unblocked hit: ignites victim with Fire Aspect I and sweeps bystander.
         victim.blocking.set(false);
-        *victim.invulnerable.lock_unpoison() = 0;
-        *attacker.last_melee.lock_unpoison() = Instant::now() - Duration::from_secs(10);
+        victim.hurt.lock_unpoison().invulnerable = 0;
+        attacker.actions.lock_unpoison().last_melee = Instant::now() - Duration::from_secs(10);
         attack_tickers().remove(&attacker.eid);
         play_c2s_use_entity_attack(&attacker, victim.eid, 0);
         assert!(*victim.hp.lock_unpoison() < 20.0, "unblocked hit must damage victim");
@@ -3069,8 +3069,8 @@ mod melee_dimension_tests {
         let longer_burn = fire_aspect_duration_ticks(2);
         player_fire_ticks().insert(victim.eid, longer_burn);
         *victim.hp.lock_unpoison() = 20.0;
-        *victim.invulnerable.lock_unpoison() = 0;
-        *attacker.last_melee.lock_unpoison() = Instant::now() - Duration::from_secs(10);
+        victim.hurt.lock_unpoison().invulnerable = 0;
+        attacker.actions.lock_unpoison().last_melee = Instant::now() - Duration::from_secs(10);
         attack_tickers().remove(&attacker.eid);
         play_c2s_use_entity_attack(&attacker, victim.eid, 0);
         assert_eq!(
@@ -3218,9 +3218,7 @@ mod animal_interaction_tests {
             etype,
             pos: Mutex::new((0.5, 64.0, 0.5, 0.0, 0.0)),
             hp: Mutex::new(10.0),
-            last_hit: Mutex::new(Instant::now() - Duration::from_secs(10)),
-            hurt_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
-            last_hurt_tick: Mutex::new(None),
+            hurt: Mutex::new(MobHurt { last_hit: Instant::now() - Duration::from_secs(10), hurt_at: Instant::now() - Duration::from_secs(10), last_hurt_tick: None }),
             fuse: std::sync::atomic::AtomicI32::new(0),
             fire_ticks: std::sync::atomic::AtomicI32::new(0),
             love: std::sync::atomic::AtomicI32::new(0),

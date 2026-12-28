@@ -9,18 +9,18 @@ fn respawn_reset_clears_transient_state_and_retains_inventory() {
     client.effs.lock_unpoison().push(Eff { id: 1, amp: 0, left: 100 });
     *client.absorb.lock_unpoison() = 4.0;
     client.air.set(0);
-    *client.invulnerable.lock_unpoison() = 10;
-    *client.last_hurt.lock_unpoison() = 5.0;
+    client.hurt.lock_unpoison().invulnerable = 10;
+    client.hurt.lock_unpoison().last_hurt = 5.0;
     client.blocking.set(true);
-    *client.food.lock_unpoison() = 2;
+    client.hunger.lock_unpoison().food = 2;
     reset_player_food(&client);
     assert!(client.effs.lock_unpoison().is_empty());
     assert_eq!(*client.absorb.lock_unpoison(), 0.0);
     assert_eq!(client.air.get(), AIR_SUPPLY_GT as i32);
-    assert_eq!(*client.invulnerable.lock_unpoison(), 0);
-    assert_eq!(*client.last_hurt.lock_unpoison(), 0.0);
+    assert_eq!(client.hurt.lock_unpoison().invulnerable, 0);
+    assert_eq!(client.hurt.lock_unpoison().last_hurt, 0.0);
     assert!(!client.blocking.get());
-    assert_eq!(*client.food.lock_unpoison(), 20);
+    assert_eq!(client.hunger.lock_unpoison().food, 20);
     assert!(client.inv.lock_unpoison().contains_key(&45));
 }
 
@@ -30,10 +30,10 @@ fn attack_speed_effects_change_live_melee_charge() {
     let (client, _receiver) = client_pair();
     let client = Arc::new(client);
     let sword = name_to_item("diamond_sword").unwrap();
-    *client.last_melee.lock_unpoison() = Instant::now() - Duration::from_millis(300);
+    client.actions.lock_unpoison().last_melee = Instant::now() - Duration::from_millis(300);
     let normal = melee_charge(&client, sword);
     client.effs.lock_unpoison().push(Eff { id: 2, amp: 1, left: 100 });
-    *client.last_melee.lock_unpoison() = Instant::now() - Duration::from_millis(300);
+    client.actions.lock_unpoison().last_melee = Instant::now() - Duration::from_millis(300);
     let haste = melee_charge(&client, sword);
     assert!(haste > normal * 1.1 && haste < 1.0);
 }
@@ -148,20 +148,14 @@ pub(super) fn client_pair_with_eid(eid: i32) -> (Client, TcpStream) {
         craft: Mutex::new(HashMap::new()),
         craft9: Mutex::new(HashMap::new()),
         open_table: std::sync::atomic::AtomicBool::new(false),
-        bow_draw: Mutex::new(None),
-        dig: Mutex::new(None),
-        eat_start: Mutex::new(None),
+        actions: Mutex::new(ClientActions { bow_draw: None, dig: None, eat_start: None, last_melee: past, shield_cd: past, pearl_cd: past, portal_at: None, sleeping: None }),
         blocking: std::sync::atomic::AtomicBool::new(false),
         sprinting: std::sync::atomic::AtomicBool::new(false),
         sneaking: std::sync::atomic::AtomicBool::new(false),
-        last_melee: Mutex::new(past),
         fall_fly: std::sync::atomic::AtomicBool::new(false),
-        invulnerable: Mutex::new(0),
+        hurt: Mutex::new(ClientHurt { invulnerable: 0, last_hurt: 0.0 }),
         spawn_invulnerable: AtomicI32::new(0),
-        last_hurt: Mutex::new(0.0),
-        shield_cd: Mutex::new(past),
         absorb: Mutex::new(0.0),
-        pearl_cd: Mutex::new(past),
         xp: Mutex::new(0),
         skin: Mutex::new(None),
         seen: Mutex::new(EntityIntSet::default()),
@@ -169,23 +163,18 @@ pub(super) fn client_pair_with_eid(eid: i32) -> (Client, TcpStream) {
         gen_sources: Mutex::new(HashMap::new()),
         gm: std::sync::atomic::AtomicU8::new(0),
         fall_from: Mutex::new(70.0),
-        food: Mutex::new(20),
+        hunger: Mutex::new(ClientHunger { food: 20, sat: 5.0, walk_acc: 0.0 }),
         air: std::sync::atomic::AtomicI32::new(60),
         armor_pts: std::sync::atomic::AtomicI32::new(0),
-        sat: Mutex::new(5.0),
-        walk_acc: Mutex::new(0.0),
         lastp: Mutex::new((0.0, 70.0, 0.0)),
-        spawn_pt: Mutex::new(None),
+        respawn: Mutex::new(ClientRespawn { dim: DimId::Overworld, pt: None }),
         dim: Mutex::new(DimId::Overworld),
-        spawn_dim: Mutex::new(DimId::Overworld),
         view: std::sync::atomic::AtomicI32::new(2),
         in_portal: std::sync::atomic::AtomicBool::new(false),
-        portal_at: Mutex::new(None),
         held: std::sync::atomic::AtomicI16::new(0),
         effs: Mutex::new(Vec::new()),
         lod_v1_enabled: AtomicBool::new(false),
         underground_revealed: AtomicBool::new(false),
-        sleeping: Mutex::new(None),
         inv_state_id: AtomicI32::new(0),
         generic_kill_pending: AtomicBool::new(false),
         use_on_resend: Mutex::new(None),
@@ -338,7 +327,7 @@ fn wither_death_protection_stops_old_effects_and_keeps_new_grants() {
     effects::tick_effects(&client);
     assert_eq!(*client.hp.lock_unpoison(), 1.0);
     assert!(!client.inv.lock_unpoison().contains_key(&45));
-    assert_eq!(*client.food.lock_unpoison(), 20);
+    assert_eq!(client.hunger.lock_unpoison().food, 20);
     assert_eq!(*client.absorb.lock_unpoison(), 8.0);
     let mut actual: Vec<_> = client
         .effs
@@ -593,8 +582,8 @@ fn v1211_creative_effects_still_tick_and_only_damage_is_refused() {
     let (client, _receiver) = client_pair();
     client.gm.set(1);
     *client.hp.lock_unpoison() = 10.0;
-    *client.food.lock_unpoison() = 10;
-    *client.sat.lock_unpoison() = 0.0;
+    client.hunger.lock_unpoison().food = 10;
+    client.hunger.lock_unpoison().sat = 0.0;
     *client.effs.lock_unpoison() = vec![
         Eff {
             id: 5,
@@ -620,7 +609,7 @@ fn v1211_creative_effects_still_tick_and_only_damage_is_refused() {
         "instant health still heals a creative player"
     );
     assert_eq!(
-        *client.food.lock_unpoison(),
+        client.hunger.lock_unpoison().food,
         11,
         "saturation still restores food"
     );
@@ -671,11 +660,11 @@ fn vulnerability_follows_vanillas_invulnerable_time_rule() {
 
     // a first hit applies in full and arms the twenty-tick window
     assert_eq!(damage_after_invulnerability(&c, 5.0), Some((5.0, true)));
-    assert_eq!(*c.invulnerable.lock_unpoison(), 20);
-    assert_eq!(*c.last_hurt.lock_unpoison(), 5.0);
+    assert_eq!(c.hurt.lock_unpoison().invulnerable, 20);
+    assert_eq!(c.hurt.lock_unpoison().last_hurt, 5.0);
 
     // nine ticks later the window is still open (20 -> 11)
-    *c.invulnerable.lock_unpoison() = 11;
+    c.hurt.lock_unpoison().invulnerable = 11;
     assert_eq!(
         damage_after_invulnerability(&c, 5.0),
         None,
@@ -692,21 +681,21 @@ fn vulnerability_follows_vanillas_invulnerable_time_rule() {
         "a stronger hit applies only the difference without a new hurt event"
     );
     assert_eq!(
-        *c.invulnerable.lock_unpoison(),
+        c.hurt.lock_unpoison().invulnerable,
         11,
         "the difference hit must not refresh the timer"
     );
     assert_eq!(
-        *c.last_hurt.lock_unpoison(),
+        c.hurt.lock_unpoison().last_hurt,
         8.0,
         "the difference hit moves the recorded amount up"
     );
 
     // at ten ticks the full-immunity window is over
-    *c.invulnerable.lock_unpoison() = 10;
+    c.hurt.lock_unpoison().invulnerable = 10;
     assert_eq!(damage_after_invulnerability(&c, 1.0), Some((1.0, true)));
-    assert_eq!(*c.invulnerable.lock_unpoison(), 20);
-    assert_eq!(*c.last_hurt.lock_unpoison(), 1.0);
+    assert_eq!(c.hurt.lock_unpoison().invulnerable, 20);
+    assert_eq!(c.hurt.lock_unpoison().last_hurt, 1.0);
 }
 
 /// A rejected hit must leave the state it is measured against untouched - the
@@ -715,10 +704,10 @@ fn vulnerability_follows_vanillas_invulnerable_time_rule() {
 fn a_rejected_hit_changes_nothing() {
     let (c, _sock) = client_pair();
     assert_eq!(damage_after_invulnerability(&c, 4.0), Some((4.0, true)));
-    *c.invulnerable.lock_unpoison() = 15;
+    c.hurt.lock_unpoison().invulnerable = 15;
     assert_eq!(damage_after_invulnerability(&c, 4.0), None);
-    assert_eq!(*c.last_hurt.lock_unpoison(), 4.0);
-    assert_eq!(*c.invulnerable.lock_unpoison(), 15);
+    assert_eq!(c.hurt.lock_unpoison().last_hurt, 4.0);
+    assert_eq!(c.hurt.lock_unpoison().invulnerable, 15);
 }
 
 #[test]
@@ -897,8 +886,8 @@ fn vanilla_food_air_levitation_and_instant_effect_formulas() {
 #[test]
 fn tick_effects_apply_saturation_water_breathing_and_regeneration() {
     let (client, _receiver) = client_pair();
-    *client.food.lock_unpoison() = 18;
-    *client.sat.lock_unpoison() = 4.0;
+    client.hunger.lock_unpoison().food = 18;
+    client.hunger.lock_unpoison().sat = 4.0;
     client.air.set(3);
     *client.hp.lock_unpoison() = 10.0;
     *client.effs.lock_unpoison() = vec![
@@ -921,8 +910,8 @@ fn tick_effects_apply_saturation_water_breathing_and_regeneration() {
 
     effects::tick_effects(&client);
 
-    assert_eq!(*client.food.lock_unpoison(), 19);
-    assert_eq!(*client.sat.lock_unpoison(), 6.0);
+    assert_eq!(client.hunger.lock_unpoison().food, 19);
+    assert_eq!(client.hunger.lock_unpoison().sat, 6.0);
     assert_eq!(client.air.get(), AIR_SUPPLY_GT as i32);
     assert_eq!(*client.hp.lock_unpoison(), 11.0);
 }

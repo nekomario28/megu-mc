@@ -162,7 +162,7 @@ fn disconnect_cleanup_with_login(
                 java_compat::S1Event::PlayerLogout(me_cleanup.eid, me_cleanup.name.clone()),
             );
         }
-        *me_cleanup.sleeping.lock_unpoison() = None;
+        me_cleanup.actions.lock_unpoison().sleeping = None;
         forget_per_eid_state(me_cleanup.eid);
         // `Entity.remove` on the leaving player: they step out of any vehicle
         // and the vehicle's trackers get the updated SetPassengers.

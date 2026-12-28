@@ -328,8 +328,8 @@ fn apply_entity_push_step(
         // `this.hurt(cramming(), 6.0F)`: the invulnerability window can reject the hit
         // outright, and a rejected hit does not stop the entity moving this tick.
         let accepted = if dmg > 0.0 {
-            let mut last = m.last_hurt_tick.lock_unpoison();
-            hurt_window_accepts(&mut last, TICK.load(Ordering::Relaxed))
+            let mut hurt = m.hurt.lock_unpoison();
+            hurt_window_accepts(&mut hurt.last_hurt_tick, TICK.load(Ordering::Relaxed))
         } else {
             false
         };
@@ -481,9 +481,7 @@ mod entity_push_tests {
             etype,
             pos: Mutex::new((x, y, z, 0.0, 0.0)),
             hp: Mutex::new(hp),
-            last_hit: Mutex::new(Instant::now() - Duration::from_secs(10)),
-            hurt_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
-            last_hurt_tick: Mutex::new(None),
+            hurt: Mutex::new(MobHurt { last_hit: Instant::now() - Duration::from_secs(10), hurt_at: Instant::now() - Duration::from_secs(10), last_hurt_tick: None }),
             vel: Mutex::new([0.0; 3]),
             fuse: std::sync::atomic::AtomicI32::new(0),
             fire_ticks: std::sync::atomic::AtomicI32::new(0),
@@ -516,20 +514,14 @@ mod entity_push_tests {
             craft: Mutex::new(HashMap::new()),
             craft9: Mutex::new(HashMap::new()),
             open_table: std::sync::atomic::AtomicBool::new(false),
-            bow_draw: Mutex::new(None),
-            dig: Mutex::new(None),
-            eat_start: Mutex::new(None),
+            actions: Mutex::new(ClientActions { bow_draw: None, dig: None, eat_start: None, last_melee: Instant::now() - Duration::from_secs(10), shield_cd: Instant::now() - Duration::from_secs(10), pearl_cd: Instant::now() - Duration::from_secs(10), portal_at: None, sleeping: None }),
             blocking: std::sync::atomic::AtomicBool::new(false),
             sprinting: std::sync::atomic::AtomicBool::new(false),
             sneaking: std::sync::atomic::AtomicBool::new(false),
-            last_melee: Mutex::new(Instant::now() - Duration::from_secs(10)),
             fall_fly: std::sync::atomic::AtomicBool::new(false),
-            invulnerable: Mutex::new(0),
+            hurt: Mutex::new(ClientHurt { invulnerable: 0, last_hurt: 0.0 }),
             spawn_invulnerable: AtomicI32::new(0),
-            last_hurt: Mutex::new(0.0),
-            shield_cd: Mutex::new(Instant::now() - Duration::from_secs(10)),
             absorb: Mutex::new(0.0),
-            pearl_cd: Mutex::new(Instant::now() - Duration::from_secs(10)),
             xp: Mutex::new(0),
             skin: Mutex::new(None),
             seen: Mutex::new(EntityIntSet::default()),
@@ -538,23 +530,18 @@ mod entity_push_tests {
             gen_sources: Mutex::new(GenSources::default()),
             gm: std::sync::atomic::AtomicU8::new(gm),
             fall_from: Mutex::new(y),
-            food: Mutex::new(20),
+            hunger: Mutex::new(ClientHunger { food: 20, sat: 5.0, walk_acc: 0.0 }),
             air: std::sync::atomic::AtomicI32::new(server_ticks(AIR_SUPPLY_GT) as i32),
             armor_pts: std::sync::atomic::AtomicI32::new(0),
-            sat: Mutex::new(5.0),
-            walk_acc: Mutex::new(0.0),
             lastp: Mutex::new((x, y, z)),
-            spawn_pt: Mutex::new(None),
+            respawn: Mutex::new(ClientRespawn { dim: DimId::Overworld, pt: None }),
             dim: Mutex::new(DimId::Overworld),
-            spawn_dim: Mutex::new(DimId::Overworld),
             view: std::sync::atomic::AtomicI32::new(2),
             in_portal: std::sync::atomic::AtomicBool::new(false),
-            portal_at: Mutex::new(None),
             held: std::sync::atomic::AtomicI16::new(0),
             effs: Mutex::new(Vec::new()),
             lod_v1_enabled: AtomicBool::new(false),
             underground_revealed: AtomicBool::new(false),
-            sleeping: Mutex::new(None),
             inv_state_id: AtomicI32::new(0),
             generic_kill_pending: AtomicBool::new(false),
             use_on_resend: Mutex::new(None),

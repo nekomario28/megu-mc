@@ -396,12 +396,12 @@ mod w3_tests {
         send_packet(&mut atk_cli, 0x16, attack.clone()).unwrap();
         std::thread::sleep(Duration::from_millis(400));
         assert_eq!(
-            *vic.last_hurt.lock_unpoison(),
+            vic.hurt.lock_unpoison().last_hurt,
             0.0,
             "pvp=false must cancel the hit before any damage is recorded"
         );
         assert_eq!(
-            *vic.invulnerable.lock_unpoison(),
+            vic.hurt.lock_unpoison().invulnerable,
             0,
             "a cancelled hit must not open the victim's hurt window"
         );
@@ -409,7 +409,7 @@ mod w3_tests {
         apply_runtime_server_config(None, None, None, Some(true), None, None);
         send_packet(&mut atk_cli, 0x16, attack).unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
-        while *vic.last_hurt.lock_unpoison() == 0.0 {
+        while vic.hurt.lock_unpoison().last_hurt == 0.0 {
             assert!(Instant::now() < deadline, "pvp=true hit never landed");
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -587,9 +587,7 @@ mod w3_tests {
             etype: name_to_etype("boat").unwrap(),
             pos: Mutex::new((px + 1.0, py, pz, 0.0, 0.0)),
             hp: Mutex::new(1.0),
-            last_hit: Mutex::new(Instant::now() - Duration::from_secs(10)),
-            hurt_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
-            last_hurt_tick: Mutex::new(None),
+            hurt: Mutex::new(MobHurt { last_hit: Instant::now() - Duration::from_secs(10), hurt_at: Instant::now() - Duration::from_secs(10), last_hurt_tick: None }),
             fuse: std::sync::atomic::AtomicI32::new(0),
             fire_ticks: std::sync::atomic::AtomicI32::new(0),
             love: std::sync::atomic::AtomicI32::new(0),
@@ -1067,9 +1065,7 @@ mod fix_tame_rejoin_tests {
             etype,
             pos: Mutex::new((pos.0, pos.1, pos.2, 0.0, 0.0)),
             hp: Mutex::new(8.0),
-            last_hit: Mutex::new(Instant::now() - Duration::from_secs(10)),
-            hurt_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
-            last_hurt_tick: Mutex::new(None),
+            hurt: Mutex::new(MobHurt { last_hit: Instant::now() - Duration::from_secs(10), hurt_at: Instant::now() - Duration::from_secs(10), last_hurt_tick: None }),
             fuse: std::sync::atomic::AtomicI32::new(0),
             fire_ticks: std::sync::atomic::AtomicI32::new(0),
             love: std::sync::atomic::AtomicI32::new(0),
@@ -1596,7 +1592,7 @@ let (mut owner, _os) = effect_tests::client_pair();
 
         // One point short of breaking: the next landed hit spends the stack and
         // clears the body slot.
-        *wolf.last_hurt_tick.lock_unpoison() = None;
+        wolf.hurt.lock_unpoison().last_hurt_tick = None;
         mob_last_hurt_amount()
             .remove(&wolf.eid);
         {
@@ -1655,7 +1651,7 @@ let (mut owner, _os) = effect_tests::client_pair();
         );
         // Dry again: no hazard at all.
         set_block_dim(DimId::Overworld, 10, 70, 10, 0);
-        *enderman.last_hurt_tick.lock_unpoison() = None;
+        enderman.hurt.lock_unpoison().last_hurt_tick = None;
         living_water_sensitivity_tick();
         assert_eq!(
             *enderman.hp.lock_unpoison(),

@@ -734,20 +734,14 @@ mod wire_mods_tests {
             craft: Mutex::new(HashMap::new()),
             craft9: Mutex::new(HashMap::new()),
             open_table: std::sync::atomic::AtomicBool::new(false),
-            bow_draw: Mutex::new(None),
-            dig: Mutex::new(None),
-            eat_start: Mutex::new(None),
+            actions: Mutex::new(ClientActions { bow_draw: None, dig: None, eat_start: None, last_melee: Instant::now() - Duration::from_secs(10), shield_cd: Instant::now() - Duration::from_secs(10), pearl_cd: Instant::now() - Duration::from_secs(10), portal_at: None, sleeping: None }),
             blocking: std::sync::atomic::AtomicBool::new(false),
             sprinting: std::sync::atomic::AtomicBool::new(false),
             sneaking: std::sync::atomic::AtomicBool::new(false),
-            last_melee: Mutex::new(Instant::now() - Duration::from_secs(10)),
             fall_fly: std::sync::atomic::AtomicBool::new(false),
-            invulnerable: Mutex::new(0),
+            hurt: Mutex::new(ClientHurt { invulnerable: 0, last_hurt: 0.0 }),
             spawn_invulnerable: AtomicI32::new(0),
-            last_hurt: Mutex::new(0.0),
-            shield_cd: Mutex::new(Instant::now() - Duration::from_secs(10)),
             absorb: Mutex::new(0.0),
-            pearl_cd: Mutex::new(Instant::now() - Duration::from_secs(10)),
             xp: Mutex::new(0),
             skin: Mutex::new(None),
             seen: Mutex::new(EntityIntSet::default()),
@@ -756,23 +750,18 @@ mod wire_mods_tests {
             gen_sources: Mutex::new(GenSources::default()),
             gm: std::sync::atomic::AtomicU8::new(0),
             fall_from: Mutex::new(65.0),
-            food: Mutex::new(20),
+            hunger: Mutex::new(ClientHunger { food: 20, sat: 5.0, walk_acc: 0.0 }),
             air: std::sync::atomic::AtomicI32::new(server_ticks(AIR_SUPPLY_GT) as i32),
             armor_pts: std::sync::atomic::AtomicI32::new(0),
-            sat: Mutex::new(5.0),
-            walk_acc: Mutex::new(0.0),
             lastp: Mutex::new((0.5, 65.0, 0.5)),
-            spawn_pt: Mutex::new(None),
+            respawn: Mutex::new(ClientRespawn { dim: DimId::Overworld, pt: None }),
             dim: Mutex::new(DimId::Overworld),
-            spawn_dim: Mutex::new(DimId::Overworld),
             view: std::sync::atomic::AtomicI32::new(2),
             in_portal: std::sync::atomic::AtomicBool::new(false),
-            portal_at: Mutex::new(None),
             held: std::sync::atomic::AtomicI16::new(0),
             effs: Mutex::new(Vec::new()),
             lod_v1_enabled: AtomicBool::new(false),
             underground_revealed: AtomicBool::new(false),
-            sleeping: Mutex::new(None),
             inv_state_id: AtomicI32::new(0),
             generic_kill_pending: AtomicBool::new(false),
             use_on_resend: Mutex::new(None),
@@ -1275,15 +1264,15 @@ mod wire_mods_tests {
         assert_eq!(sat_sent, 5.0);
 
         // Sub-epsilon drift is suppressed; a >=0.01 move emits once.
-        *me.sat.lock_unpoison() = 5.005;
+        me.hunger.lock_unpoison().sat = 5.005;
         live_mod_appleskin_sync(&me);
         assert!(lmb_silent(&mut peer), "sub-epsilon drift must stay silent");
 
         // Advance one server tick so the DistanceTier::Near coalescer's
         // 1-tick cadence allows the next changed observation to emit.
         TICK_IDX.fetch_add(1, Ordering::Relaxed);
-        *me.sat.lock_unpoison() = 4.5;
-        *me.walk_acc.lock_unpoison() = 0.25;
+        me.hunger.lock_unpoison().sat = 4.5;
+        me.hunger.lock_unpoison().walk_acc = 0.25;
         live_mod_appleskin_sync(&me);
         let mut channels = Vec::new();
         for _ in 0..2 {
@@ -1307,7 +1296,7 @@ mod wire_mods_tests {
         // An inactive suite emits nothing even with changed values.
         fresh_suite();
         let (me2, mut peer2) = lmb_client("wire_appleskin_off", 977_102);
-        *me2.sat.lock_unpoison() = 1.0;
+        me2.hunger.lock_unpoison().sat = 1.0;
         live_mod_appleskin_sync(&me2);
         assert!(lmb_silent(&mut peer2), "inactive suite must emit nothing");
     }

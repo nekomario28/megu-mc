@@ -414,9 +414,7 @@ fn anvil_killed_imported_mob_is_not_resurrected_by_the_next_entity_export() {
             etype: cow_etype,
             pos: Mutex::new((24.5, 70.0, 8.5, 0.0, 0.0)),
             hp: Mutex::new(10.0),
-            last_hit: Mutex::new(Instant::now()),
-            hurt_at: Mutex::new(Instant::now()),
-            last_hurt_tick: Mutex::new(None),
+            hurt: Mutex::new(MobHurt { last_hit: Instant::now(), hurt_at: Instant::now(), last_hurt_tick: None }),
             vel: Mutex::new([0.0; 3]),
             fuse: std::sync::atomic::AtomicI32::new(0),
             fire_ticks: std::sync::atomic::AtomicI32::new(0),
@@ -954,11 +952,11 @@ fn playerdata_export_writes_the_live_online_state_over_the_stale_snapshot() {
     *live.pos.lock_unpoison() = (100.5, 70.0, -200.5, 90.0, -5.0, true);
     *live.dim.lock_unpoison() = DimId::Nether;
     *live.hp.lock_unpoison() = 17.0;
-    *live.food.lock_unpoison() = 11;
+    live.hunger.lock_unpoison().food = 11;
     *live.absorb.lock_unpoison() = 6.0;
     live.gm.set(1);
     *live.xp.lock_unpoison() = 55;
-    *live.sat.lock_unpoison() = 3.5;
+    live.hunger.lock_unpoison().sat = 3.5;
     live.inv
         .lock_unpoison()
         .insert(36i16, (sword, 1u8, Vec::new()));

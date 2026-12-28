@@ -1419,13 +1419,14 @@ fn melee_charge(me: &Arc<Client>, item: i64) -> f32 {
     let attack_speed = speed.max(0.001);
     let now_tick = TICK_IDX.load(Ordering::Relaxed);
     let held_slot = me.held.get();
-    let mut lm = me.last_melee.lock_unpoison();
+    let mut actions = me.actions.lock_unpoison();
     let wall_ticks =
-        u64::try_from(lm.elapsed().as_millis() / u128::from(TICK_MS)).unwrap_or(u64::MAX);
+        u64::try_from(actions.last_melee.elapsed().as_millis() / u128::from(TICK_MS))
+            .unwrap_or(u64::MAX);
     let mut map = attack_tickers();
     let elapsed = match map.get(&me.eid) {
         // Ticker is live and the wall stamp is untouched: game ticks only.
-        Some(st) if st.wall == Some(*lm) => {
+        Some(st) if st.wall == Some(actions.last_melee) => {
             if st.held_slot == held_slot && st.item == item {
                 now_tick.saturating_sub(st.tick)
             } else {
@@ -1449,14 +1450,14 @@ fn melee_charge(me: &Arc<Client>, item: i64) -> f32 {
     };
     let ticker = i32::try_from(elapsed).unwrap_or(i32::MAX);
     let charge = megu_core::combat::attack_strength_scale(ticker, attack_speed, 0.5);
-    *lm = Instant::now();
+    actions.last_melee = Instant::now();
     map.insert(
         me.eid,
         AttackTicker {
             tick: now_tick,
             held_slot,
             item,
-            wall: Some(*lm),
+            wall: Some(actions.last_melee),
         },
     );
     refresh_equip_attrs(me);
@@ -3082,7 +3083,7 @@ fn shield_hit_ctx(c: &Client, attacker: [f64; 3], damage: f32) -> ShieldAttackCt
         [0.0, 0.0]
     };
     ShieldAttackCtx {
-        cooldown_active: c.shield_cd.lock_unpoison().elapsed() <= SHIELD_DISABLE_DUR,
+        cooldown_active: c.actions.lock_unpoison().shield_cd.elapsed() <= SHIELD_DISABLE_DUR,
         unblockable: !client_holds_shield(c) || !client_is_blocking(c),
         look,
         to_attacker,
@@ -3138,11 +3139,11 @@ fn mob_main_hand_is_axe(mob: &Mob) -> bool {
 /// broadcast Entity Event 30 (shield break sound/animation) to trackers.
 fn apply_shield_disable(c: &Client) {
     c.blocking.set(false);
-    c.eat_start.lock_unpoison().take();
-    c.bow_draw.lock_unpoison().take();
+    c.actions.lock_unpoison().eat_start.take();
+    c.actions.lock_unpoison().bow_draw.take();
     item_use_start_ticks().remove(&c.eid);
     let _ = stop_active_item_use(c);
-    *c.shield_cd.lock_unpoison() = Instant::now();
+    c.actions.lock_unpoison().shield_cd = Instant::now();
     if let Some(shield_id) = name_to_item("shield") {
         let mut cp = Vec::new();
         write_varint(&mut cp, shield_id);
@@ -5354,7 +5355,7 @@ fn mob_melee_mitigate(mob: &Mob, raw: f32, breach_level: i64) -> f32 {
 /// window the full amount lands. Returns the differential amount to apply.
 fn mob_melee_hurt_gate(mob: &Mob, amount: f32) -> Option<f32> {
     let now_tick = TICK_IDX.load(Ordering::Relaxed);
-    let elapsed = mob.last_hurt_tick.lock_unpoison().map(|tick| now_tick.saturating_sub(tick));
+    let elapsed = mob.hurt.lock_unpoison().last_hurt_tick.map(|tick| now_tick.saturating_sub(tick));
     let (accepted, in_window) = match elapsed {
         Some(ticks) if ticks < MOB_HURT_WINDOW_GT => {
             let last = mob_last_hurt_amount()
@@ -5369,8 +5370,8 @@ fn mob_melee_hurt_gate(mob: &Mob, amount: f32) -> Option<f32> {
         _ => (amount, false),
     };
     if !in_window {
-        *mob.last_hurt_tick.lock_unpoison() = Some(now_tick);
-        *mob.hurt_at.lock_unpoison() = Instant::now();
+        mob.hurt.lock_unpoison().last_hurt_tick = Some(now_tick);
+        mob.hurt.lock_unpoison().hurt_at = Instant::now();
     }
     mob_last_hurt_amount().insert(mob.eid, amount);
     Some(accepted)
@@ -5470,21 +5471,20 @@ fn mob_hurt_window_tick() {
                 }
             }
         }
-        let mut hurt_tick = mob.last_hurt_tick.lock_unpoison();
-        let mut hurt_at = mob.hurt_at.lock_unpoison();
-        match *hurt_tick {
+        let mut hurt = mob.hurt.lock_unpoison();
+        match hurt.last_hurt_tick {
             Some(t) if now_tick.saturating_sub(t) < MOB_HURT_WINDOW_GT => {
-                *hurt_at = now + Duration::from_secs(3600);
+                hurt.hurt_at = now + Duration::from_secs(3600);
             }
             Some(_) => {
-                if hurt_at.elapsed() < Duration::from_millis(500) {
-                    *hurt_at = now - Duration::from_millis(500);
+                if hurt.hurt_at.elapsed() < Duration::from_millis(500) {
+                    hurt.hurt_at = now - Duration::from_millis(500);
                 }
             }
             None => {
-                if hurt_at.elapsed() < Duration::from_millis(500) {
-                    *hurt_tick = Some(now_tick);
-                    *hurt_at = now + Duration::from_secs(3600);
+                if hurt.hurt_at.elapsed() < Duration::from_millis(500) {
+                    hurt.last_hurt_tick = Some(now_tick);
+                    hurt.hurt_at = now + Duration::from_secs(3600);
                 }
             }
         }
@@ -5997,8 +5997,8 @@ fn arrow_strike_mob(a: &Arrow, m: &Mob, mob_dead: &mut Vec<(i32, i64, f64, f64, 
     // the arrow or trident (neither is in `#minecraft:bypasses_wolf_armor`) and
     // the wolf keeps its health.
     let dmg = live_wolf_armor_absorb(m, if a.kind == 1 { "trident" } else { "arrow" }, dmg);
-    *m.hurt_at.lock_unpoison() = Instant::now();
-    *m.last_hurt_tick.lock_unpoison() = Some(TICK_IDX.load(Ordering::Relaxed));
+    m.hurt.lock_unpoison().hurt_at = Instant::now();
+    m.hurt.lock_unpoison().last_hurt_tick = Some(TICK_IDX.load(Ordering::Relaxed));
     let dh = {
         let mut h = m.hp.lock_unpoison();
         *h -= dmg;
@@ -8619,8 +8619,8 @@ fn damage_after_invulnerability_typed(
     bypasses_cooldown: bool,
 ) -> Option<(f32, bool)> {
     if bypasses_cooldown {
-        *c.last_hurt.lock_unpoison() = amount;
-        *c.invulnerable.lock_unpoison() = server_ticks(20) as i32;
+        c.hurt.lock_unpoison().last_hurt = amount;
+        c.hurt.lock_unpoison().invulnerable = server_ticks(20) as i32;
         return Some((amount, true));
     }
     damage_after_invulnerability(c, amount)
@@ -9310,17 +9310,13 @@ fn tick_player_food(c: &Client, hp: &mut f32, max_hp: f32, exhaustion: f32, t: u
     let Some(session) = sessions.get_mut(&c.eid) else {
         return false;
     };
-    let (mut food, mut sat, mut acc) = (
-        c.food.lock_unpoison(),
-        c.sat.lock_unpoison(),
-        c.walk_acc.lock_unpoison(),
-    );
-    let before = (*hp, *food, *sat);
+    let mut hunger = c.hunger.lock_unpoison();
+    let before = (*hp, hunger.food, hunger.sat);
     let mut data = FoodData {
-        food_level: *food,
-        last_food_level: *food,
-        saturation: *sat,
-        exhaustion: *acc as f32,
+        food_level: hunger.food,
+        last_food_level: hunger.food,
+        saturation: hunger.sat,
+        exhaustion: hunger.walk_acc as f32,
         tick_timer: session.food_timer,
     };
     data.add_exhaustion(exhaustion);
@@ -9354,11 +9350,11 @@ fn tick_player_food(c: &Client, hp: &mut f32, max_hp: f32, exhaustion: f32, t: u
             FoodTick::None => {}
         }
     }
-    *food = data.food_level;
-    *sat = data.saturation;
-    *acc = f64::from(data.exhaustion);
+    hunger.food = data.food_level;
+    hunger.sat = data.saturation;
+    hunger.walk_acc = f64::from(data.exhaustion);
     session.food_timer = data.tick_timer;
-    before != (*hp, *food, *sat)
+    before != (*hp, hunger.food, hunger.sat)
 }
 
 fn reset_player_food(c: &Client) {
@@ -9372,8 +9368,8 @@ fn reset_player_food(c: &Client) {
     }
     *c.absorb.lock_unpoison() = 0.0;
     c.air.set(server_ticks(AIR_SUPPLY_GT) as i32);
-    *c.invulnerable.lock_unpoison() = 0;
-    *c.last_hurt.lock_unpoison() = 0.0;
+    c.hurt.lock_unpoison().invulnerable = 0;
+    c.hurt.lock_unpoison().last_hurt = 0.0;
     c.generic_kill_pending.store(false, Ordering::SeqCst);
     c.blocking.set(false);
     c.sprinting.set(false);
@@ -9390,9 +9386,9 @@ fn reset_player_food(c: &Client) {
     synced_equip_attrs().lock_unpoison().remove(&c.eid);
     set_effect_max_health_bonus(&c.name, 0.0);
     let data = FoodData::default();
-    *c.food.lock_unpoison() = data.food_level;
-    *c.sat.lock_unpoison() = data.saturation;
-    *c.walk_acc.lock_unpoison() = 0.0;
+    c.hunger.lock_unpoison().food = data.food_level;
+    c.hunger.lock_unpoison().sat = data.saturation;
+    c.hunger.lock_unpoison().walk_acc = 0.0;
 }
 
 fn add_player_xp_points(xp: &mut PlayerXpState, points: i32) -> Result<(), ExperienceSetError> {
@@ -9468,7 +9464,8 @@ fn send_player_xp(
 }
 
 fn health_pkt_c(hp: f32, c: &Client) -> Vec<u8> {
-    health_pkt(hp, *c.food.lock_unpoison(), *c.sat.lock_unpoison())
+    let hunger = *c.hunger.lock_unpoison();
+    health_pkt(hp, hunger.food, hunger.sat)
 }
 // Vanilla food side-effects: `FoodProperties.effects()` of the item's `minecraft:food`
 // component. `assets/item_facts_1211.json` carries each entry as an effect registry name,
@@ -9580,18 +9577,17 @@ fn note_untraveled_food_effect_flags(effect_id: &str) {
 /// blocked hit reaches here with a zeroed amount and is rejected while
 /// `invulnerableTime > 10`.
 fn damage_after_invulnerability(c: &Client, amount: f32) -> Option<(f32, bool)> {
-    let mut invulnerable = c.invulnerable.lock_unpoison();
-    let mut last_hurt = c.last_hurt.lock_unpoison();
-    if *invulnerable > 10 {
-        if amount <= *last_hurt {
+    let mut hurt = c.hurt.lock_unpoison();
+    if hurt.invulnerable > 10 {
+        if amount <= hurt.last_hurt {
             return None;
         }
-        let difference = amount - *last_hurt;
-        *last_hurt = amount;
+        let difference = amount - hurt.last_hurt;
+        hurt.last_hurt = amount;
         return Some((difference, false));
     }
-    *last_hurt = amount;
-    *invulnerable = server_ticks(20) as i32;
+    hurt.last_hurt = amount;
+    hurt.invulnerable = server_ticks(20) as i32;
     Some((amount, true))
 }
 
@@ -9834,8 +9830,8 @@ pub(crate) fn apply_mob_damage(
         }
         *h
     };
-    *mob.hurt_at.lock_unpoison() = Instant::now();
-    *mob.last_hurt_tick.lock_unpoison() = Some(TICK_IDX.load(Ordering::Relaxed));
+    mob.hurt.lock_unpoison().hurt_at = Instant::now();
+    mob.hurt.lock_unpoison().last_hurt_tick = Some(TICK_IDX.load(Ordering::Relaxed));
     record_mob_loot_damage_source(mob.eid, source);
     if let Some(attacker) = source.cause.or(source.direct) {
         execute_note_last_attacker(mob.eid, attacker);
@@ -9989,8 +9985,8 @@ pub(crate) fn player_hurt_apply_mitigated(
     let (mut hh, exhaustion) = player_hurt_hp_write(c, &mut h, taken, source);
     if exhaustion > 0.0 {
         // `FoodData.addExhaustion` caps the accumulator at 40.
-        let mut acc = c.walk_acc.lock_unpoison();
-        *acc = (*acc + f64::from(exhaustion)).min(40.0);
+        let mut hunger = c.hunger.lock_unpoison();
+        hunger.walk_acc = (hunger.walk_acc + f64::from(exhaustion)).min(40.0);
     }
     if hh <= 0.0 {
         drop(h);
@@ -10811,9 +10807,7 @@ mod p1_combat_tests {
             etype,
             pos: Mutex::new((0.0, 64.0, 0.0, 0.0, 0.0)),
             hp: Mutex::new(20.0),
-            last_hit: Mutex::new(Instant::now() - Duration::from_secs(10)),
-            hurt_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
-            last_hurt_tick: Mutex::new(None),
+            hurt: Mutex::new(MobHurt { last_hit: Instant::now() - Duration::from_secs(10), hurt_at: Instant::now() - Duration::from_secs(10), last_hurt_tick: None }),
             fuse: std::sync::atomic::AtomicI32::new(0),
             fire_ticks: std::sync::atomic::AtomicI32::new(0),
             love: std::sync::atomic::AtomicI32::new(0),
@@ -11104,22 +11098,22 @@ mod p1_combat_tests {
         mobs().lock_unpoison().push(mob.clone());
         TICK_IDX.store(100, Ordering::Relaxed);
         // The melee gate writes only the wall stamp; the tick pass adopts it.
-        *mob.hurt_at.lock_unpoison() = Instant::now();
+        mob.hurt.lock_unpoison().hurt_at = Instant::now();
         mob_hurt_window_tick();
-        assert_eq!(*mob.last_hurt_tick.lock_unpoison(), Some(100));
+        assert_eq!(mob.hurt.lock_unpoison().last_hurt_tick, Some(100));
         assert!(
-            mob.hurt_at.lock_unpoison().elapsed() < Duration::from_millis(500),
+            mob.hurt.lock_unpoison().hurt_at.elapsed() < Duration::from_millis(500),
             "window must be shut ten ticks"
         );
         // Frozen ticks: even after the wall window would have lapsed, the gate
         // stays shut.
         std::thread::sleep(Duration::from_millis(600));
-        assert!(mob.hurt_at.lock_unpoison().elapsed() < Duration::from_millis(500));
+        assert!(mob.hurt.lock_unpoison().hurt_at.elapsed() < Duration::from_millis(500));
         // Ten game ticks later the window ends and the wall stamp is backed out
         // to the hurt instant (elapsed >= the 500ms gate).
         TICK_IDX.store(110, Ordering::Relaxed);
         mob_hurt_window_tick();
-        assert!(mob.hurt_at.lock_unpoison().elapsed() >= Duration::from_millis(500));
+        assert!(mob.hurt.lock_unpoison().hurt_at.elapsed() >= Duration::from_millis(500));
     }
 
     #[test]
@@ -11135,7 +11129,7 @@ mod p1_combat_tests {
         // last_hurt_tick (vanilla LivingEntity.hurt preserves invulnerableTime).
         TICK_IDX.store(105, Ordering::Relaxed);
         assert_eq!(mob_melee_hurt_gate(&mob, 8.0), Some(1.0));
-        assert_eq!(*mob.last_hurt_tick.lock_unpoison(), Some(100));
+        assert_eq!(mob.hurt.lock_unpoison().last_hurt_tick, Some(100));
         TICK_IDX.store(110, Ordering::Relaxed);
         assert_eq!(mob_melee_hurt_gate(&mob, 4.0), Some(4.0));
     }
@@ -11249,18 +11243,18 @@ mod p1_combat_tests {
         let mob = test_mob_etype(4242, name_to_etype("skeleton").unwrap());
         mobs().lock_unpoison().push(mob.clone());
         TICK_IDX.store(100, Ordering::Relaxed);
-        *mob.last_hurt_tick.lock_unpoison() = Some(100);
-        *mob.hurt_at.lock_unpoison() = Instant::now();
+        mob.hurt.lock_unpoison().last_hurt_tick = Some(100);
+        mob.hurt.lock_unpoison().hurt_at = Instant::now();
         mob_hurt_window_tick();
         TICK_IDX.store(109, Ordering::Relaxed);
         mob_hurt_window_tick();
         assert!(
-            mob.hurt_at.lock_unpoison().elapsed() < Duration::from_millis(500),
+            mob.hurt.lock_unpoison().hurt_at.elapsed() < Duration::from_millis(500),
             "still inside the 10-tick window at tick 109"
         );
         TICK_IDX.store(110, Ordering::Relaxed);
         mob_hurt_window_tick();
-        assert!(mob.hurt_at.lock_unpoison().elapsed() >= Duration::from_millis(500));
+        assert!(mob.hurt.lock_unpoison().hurt_at.elapsed() >= Duration::from_millis(500));
     }
 
     #[test]
@@ -11860,7 +11854,7 @@ mod p1_combat_tests {
         // 2. Warden melee deals difficulty-scaled damage (Easy 16 HP) through live_mob_melee.
         let prev_diff = DIFFICULTY.swap(1, Ordering::Relaxed);
         *client.hp.lock_unpoison() = 20.0;
-        *client.invulnerable.lock_unpoison() = 0;
+        client.hurt.lock_unpoison().invulnerable = 0;
         live_mob_melee(&warden, &client, [12.0, 80.0, 10.0], 3.0, 0.35);
         DIFFICULTY.store(prev_diff, Ordering::Relaxed);
         let hp_after = *client.hp.lock_unpoison();
@@ -12084,9 +12078,7 @@ mod p5a_parity_tests {
             etype,
             pos: Mutex::new((0.0, 64.0, 0.0, 0.0, 0.0)),
             hp: Mutex::new(20.0),
-            last_hit: Mutex::new(Instant::now() - Duration::from_secs(10)),
-            hurt_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
-            last_hurt_tick: Mutex::new(None),
+            hurt: Mutex::new(MobHurt { last_hit: Instant::now() - Duration::from_secs(10), hurt_at: Instant::now() - Duration::from_secs(10), last_hurt_tick: None }),
             fuse: std::sync::atomic::AtomicI32::new(0),
             fire_ticks: std::sync::atomic::AtomicI32::new(0),
             love: std::sync::atomic::AtomicI32::new(0),
@@ -14359,9 +14351,7 @@ mod dim_entity_tests {
             etype: name_to_etype(name).unwrap(),
             pos: Mutex::new((pos.0, pos.1, pos.2, 0.0, 0.0)),
             hp: Mutex::new(20.0),
-            last_hit: Mutex::new(past),
-            hurt_at: Mutex::new(past),
-            last_hurt_tick: Mutex::new(None),
+            hurt: Mutex::new(MobHurt { last_hit: past, hurt_at: past, last_hurt_tick: None }),
             fuse: std::sync::atomic::AtomicI32::new(0),
             fire_ticks: std::sync::atomic::AtomicI32::new(0),
             love: std::sync::atomic::AtomicI32::new(0),
@@ -15116,7 +15106,7 @@ mod dim_entity_tests {
         assert_eq!(*mob.hp.lock_unpoison(), 20.);
         let hp = *player.hp.lock_unpoison();
         assert!(hp < 20.);
-        *player.invulnerable.lock_unpoison() = 0;
+        player.hurt.lock_unpoison().invulnerable = 0;
         *player.pos.lock_unpoison() = (7.5, 200., 0.5, 0., 0., true);
         let mut trident = arrow_at(890_003, 0.5, 200.5, 0.5, 8.);
         trident.kind = 1;
@@ -15537,9 +15527,7 @@ mod audit1_mace_tests {
             etype,
             pos: Mutex::new((x, 66.0, 0.0, 0.0, 0.0)),
             hp: Mutex::new(20.0),
-            last_hit: Mutex::new(Instant::now() - Duration::from_secs(10)),
-            hurt_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
-            last_hurt_tick: Mutex::new(None),
+            hurt: Mutex::new(MobHurt { last_hit: Instant::now() - Duration::from_secs(10), hurt_at: Instant::now() - Duration::from_secs(10), last_hurt_tick: None }),
             fuse: std::sync::atomic::AtomicI32::new(0),
             fire_ticks: std::sync::atomic::AtomicI32::new(0),
             love: std::sync::atomic::AtomicI32::new(0),
@@ -15946,9 +15934,7 @@ mod fix_p0_trident_tests {
             etype,
             pos: Mutex::new((1.0, 64.0, 0.5, 0.0, 0.0)),
             hp: Mutex::new(20.0),
-            last_hit: Mutex::new(Instant::now() - Duration::from_secs(10)),
-            hurt_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
-            last_hurt_tick: Mutex::new(None),
+            hurt: Mutex::new(MobHurt { last_hit: Instant::now() - Duration::from_secs(10), hurt_at: Instant::now() - Duration::from_secs(10), last_hurt_tick: None }),
             fuse: std::sync::atomic::AtomicI32::new(0),
             fire_ticks: std::sync::atomic::AtomicI32::new(0),
             love: std::sync::atomic::AtomicI32::new(0),
@@ -16345,18 +16331,18 @@ mod fix_p0_trident_tests {
         assert!(live_env_damage(&client, 4.0, "out_of_world").is_some());
         *client.dim.lock_unpoison() = DimId::Nether;
         set_y(-63.0);
-        *client.invulnerable.lock_unpoison() = 0;
+        client.hurt.lock_unpoison().invulnerable = 0;
         assert!(
             live_env_damage(&client, 4.0, "out_of_world").is_none(),
             "the Nether floor is -64"
         );
         set_y(-65.0);
-        *client.invulnerable.lock_unpoison() = 0;
+        client.hurt.lock_unpoison().invulnerable = 0;
         assert!(live_env_damage(&client, 4.0, "out_of_world").is_some());
         // A non-void source is untouched by the floor.
         *client.dim.lock_unpoison() = DimId::Overworld;
         set_y(64.0);
-        *client.invulnerable.lock_unpoison() = 0;
+        client.hurt.lock_unpoison().invulnerable = 0;
         assert!(live_env_damage(&client, 1.0, "freeze").is_some());
     }
 
@@ -16887,8 +16873,8 @@ mod player_mechanics_parity_tests {
     }
 
     fn fresh_hurt_window(c: &Client) {
-        *c.invulnerable.lock_unpoison() = 0;
-        *c.last_hurt.lock_unpoison() = 0.0;
+        c.hurt.lock_unpoison().invulnerable = 0;
+        c.hurt.lock_unpoison().last_hurt = 0.0;
     }
 
     /// `magic`/`indirect_magic` are `#minecraft:bypasses_armor` but not
@@ -16909,7 +16895,7 @@ mod player_mechanics_parity_tests {
         assert_eq!(absorb_of(&client), 6.0, "the pool drains before hp");
         assert_eq!(hp_of(&client), 20.0);
         assert_eq!(
-            *client.walk_acc.lock_unpoison(),
+            client.hunger.lock_unpoison().walk_acc,
             0.0,
             "magic's DamageType.exhaustion is 0.0"
         );
@@ -16927,8 +16913,8 @@ mod player_mechanics_parity_tests {
     fn void_and_generic_kill_respect_hurt_cooldown() {
         let _guard = crate::world_guard();
         let (client, _receiver) = client_pair();
-        *client.invulnerable.lock_unpoison() = 20;
-        *client.last_hurt.lock_unpoison() = 4.0;
+        client.hurt.lock_unpoison().invulnerable = 20;
+        client.hurt.lock_unpoison().last_hurt = 4.0;
         assert!(!damage_type_bypasses_cooldown("out_of_world"));
         assert!(!damage_type_bypasses_cooldown("generic_kill"));
         assert!(damage_after_invulnerability_typed(&client, 4.0, false).is_none());
@@ -16971,20 +16957,17 @@ mod player_mechanics_parity_tests {
         let client = Arc::new(client);
         *client.hp.lock_unpoison() = 20.0;
         *client.absorb.lock_unpoison() = 0.5;
-        *client.walk_acc.lock_unpoison() = 0.0;
+        client.hunger.lock_unpoison().walk_acc = 0.0;
         // 1.0 mob_attack: 0.5 drains absorption, 0.5 hits hp → +0.1 exhaustion.
         live_typed_damage(&client, 1.0, "mob_attack").expect("mob_attack applies");
-        assert!(
-            (*client.walk_acc.lock_unpoison() - 0.1).abs() < 1e-6,
-            "walk_acc = {}",
-            *client.walk_acc.lock_unpoison()
-        );
+        let acc = client.hunger.lock_unpoison().walk_acc;
+        assert!((acc - 0.1).abs() < 1e-6, "walk_acc = {acc}");
         // Fully absorbed hit pays no exhaustion.
         fresh_hurt_window(&client);
         *client.absorb.lock_unpoison() = 10.0;
         live_typed_damage(&client, 2.0, "mob_attack").expect("absorbed hit applies");
         assert!(
-            (*client.walk_acc.lock_unpoison() - 0.1).abs() < 1e-6,
+            (client.hunger.lock_unpoison().walk_acc - 0.1).abs() < 1e-6,
             "absorption-covered damage pays no exhaustion"
         );
         // Magic family and starve carry exhaustion 0.0 in the 1.21.1 registry.
@@ -16994,7 +16977,7 @@ mod player_mechanics_parity_tests {
             *client.hp.lock_unpoison() = 20.0;
             live_typed_damage(&client, 1.0, ty).expect("{ty} applies");
             assert!(
-                (*client.walk_acc.lock_unpoison() - 0.1).abs() < 1e-6,
+                (client.hunger.lock_unpoison().walk_acc - 0.1).abs() < 1e-6,
                 "{ty} must not add exhaustion"
             );
         }
@@ -17677,9 +17660,7 @@ mod w41_gameplay_p2_combat_tests {
             etype: cow_etype,
             pos: Mutex::new((10.5, 64.0, 14.5, 0.0, 0.0)),
             hp: Mutex::new(10.0),
-            last_hit: Mutex::new(Instant::now() - Duration::from_secs(10)),
-            hurt_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
-            last_hurt_tick: Mutex::new(None),
+            hurt: Mutex::new(MobHurt { last_hit: Instant::now() - Duration::from_secs(10), hurt_at: Instant::now() - Duration::from_secs(10), last_hurt_tick: None }),
             fuse: std::sync::atomic::AtomicI32::new(0),
             fire_ticks: std::sync::atomic::AtomicI32::new(0),
             love: std::sync::atomic::AtomicI32::new(0),

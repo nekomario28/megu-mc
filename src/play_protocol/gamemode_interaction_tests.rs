@@ -96,7 +96,7 @@ fn creative_cannot_attack_block_items_start_no_destroy() {
         packet.push(1);
         write_varint(&mut packet, 1);
         play_c2s_world_interaction(&mut cx, 0x24, &packet);
-        me.dig.lock_unpoison().take();
+        me.actions.lock_unpoison().dig.take();
         block_at(x, y, z) == stone
     };
     for blocking in [
@@ -161,8 +161,8 @@ fn survival_sword_still_starts_a_destroy() {
     packet.push(1);
     write_varint(&mut packet, 1);
     play_c2s_world_interaction(&mut cx, 0x24, &packet);
-    let pending = me.dig.lock_unpoison().is_some();
-    *me.dig.lock_unpoison() = None;
+    let pending = me.actions.lock_unpoison().dig.is_some();
+    me.actions.lock_unpoison().dig = None;
     set_block(x, y, z, previous);
     me.inv
         .lock_unpoison()
@@ -199,14 +199,14 @@ fn survival_start_then_stop_breaks_the_block() {
 
     // START_DESTROY_BLOCK: the dig is recorded, the world is untouched.
     crate::mod_lifecycle_wire_tests::dig(&me, 0, 0, (x, y, z), 1);
-    let started = me.dig.lock_unpoison().is_some();
+    let started = me.actions.lock_unpoison().dig.is_some();
     let after_start = block_at(x, y, z);
 
     // STOP_DESTROY_BLOCK on the very next packet, long before any
     // tick-derived estimate would have elapsed.
     crate::mod_lifecycle_wire_tests::dig(&me, 0, 2, (x, y, z), 2);
     let after_stop = block_at(x, y, z);
-    let pending = me.dig.lock_unpoison().is_some();
+    let pending = me.actions.lock_unpoison().dig.is_some();
 
     set_block(x, y, z, previous);
     me.inv
@@ -255,7 +255,7 @@ fn spectator_cannot_break_blocks() {
         packet.push(1);
         write_varint(&mut packet, status + 1);
         play_c2s_world_interaction(&mut cx, 0x24, &packet);
-        assert!(me.dig.lock_unpoison().is_none());
+        assert!(me.actions.lock_unpoison().dig.is_none());
     }
     finish_block_break(&me, DimId::Overworld, x, y, z, stone);
     let actual = block_at(x, y, z);

@@ -8,6 +8,44 @@
 // compile error to add a per-player session table without cleaning it on
 // disconnect, panic unwind, or world reload.
 
+/// Cohesive hunger state (`FoodData` fields) protected by one lock so
+/// `food`, `sat` (`<= food`), and `walk_acc` can never tear across threads.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ClientHunger {
+    pub(crate) food: i32,
+    pub(crate) sat: f32,
+    pub(crate) walk_acc: f64,
+}
+
+/// Vanilla 10-tick damage-override window (`invulnerableTime` + `lastHurt`)
+/// under one lock, eliminating AB-BA lock ordering between the two fields.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ClientHurt {
+    pub(crate) invulnerable: i32,
+    pub(crate) last_hurt: f32,
+}
+
+/// Player respawn anchor (`dim` + optional bed/anchor point) under one lock so
+/// cross-dimension respawn updates are atomic.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ClientRespawn {
+    pub(crate) dim: DimId,
+    pub(crate) pt: Option<(f64, f64, f64, f32)>,
+}
+
+/// Low-contention per-player interaction timers and in-flight action states
+/// collapsed from 8 separate mutexes into one coherent sub-struct.
+pub(crate) struct ClientActions {
+    pub(crate) bow_draw: Option<Instant>,
+    pub(crate) dig: Option<PendingDig>,
+    pub(crate) eat_start: Option<Instant>,
+    pub(crate) last_melee: Instant,
+    pub(crate) shield_cd: Instant,
+    pub(crate) pearl_cd: Instant,
+    pub(crate) portal_at: Option<Instant>,
+    pub(crate) sleeping: Option<Sleeping>,
+}
+
 /// Single authoritative store for all 37 per-player session side tables.
 #[derive(Default)]
 pub(crate) struct PlayerSessionStore {

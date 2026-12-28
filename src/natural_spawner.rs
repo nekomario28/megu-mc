@@ -3091,6 +3091,7 @@ pub(crate) fn live_all_mob_despawn_tick() {
                 };
                 seen.insert(mob.eid);
                 let (x, y, z, ..) = *mob.pos.lock_unpoison();
+                let hurt = *mob.hurt.lock_unpoison();
                 let entry = states.entry(mob.eid).or_insert_with(|| AllMobDespawn {
                     no_action_time: 0,
                     rng: Lcg::new(
@@ -3100,17 +3101,11 @@ pub(crate) fn live_all_mob_despawn_tick() {
                             .wrapping_mul(0x9E37_79B9),
                     ),
                     previous_hp: hp,
-                    previous_hurt_at: *mob
-                        .hurt_at
-                        .lock_unpoison(),
-                    previous_hurt_tick: *mob
-                        .last_hurt_tick
-                        .lock_unpoison(),
+                    previous_hurt_at: hurt.hurt_at,
+                    previous_hurt_tick: hurt.last_hurt_tick,
                 });
-                let hurt_at = *mob.hurt_at.lock_unpoison();
-                let hurt_tick = *mob
-                    .last_hurt_tick
-                    .lock_unpoison();
+                let hurt_at = hurt.hurt_at;
+                let hurt_tick = hurt.last_hurt_tick;
                 // Any damage stamp resets the idle counter, like
                 // `NaturalHostile::observe_hurt` does for tracked monsters.
                 if hp < entry.previous_hp
@@ -5719,9 +5714,7 @@ fn try_spawn_mob_group(
                 etype: zombie,
                 pos: Mutex::new((0.0, 64.0, 0.0, 0.0, 0.0)),
                 hp: Mutex::new(20.0),
-                last_hit: Mutex::new(Instant::now()),
-                hurt_at: Mutex::new(Instant::now()),
-                last_hurt_tick: Mutex::new(None),
+                hurt: Mutex::new(MobHurt { last_hit: Instant::now(), hurt_at: Instant::now(), last_hurt_tick: None }),
                 vel: Mutex::new([0.0; 3]),
                 fuse: std::sync::atomic::AtomicI32::new(0),
                 fire_ticks: std::sync::atomic::AtomicI32::new(0),

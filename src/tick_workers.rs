@@ -1470,7 +1470,7 @@ pub(crate) fn mob_plans(
                     job = Some(MobJobInput {
                         mob: m.clone(),
                         pos,
-                        hurt_at: *m.hurt_at.lock_unpoison(),
+                        hurt_at: m.hurt.lock_unpoison().hurt_at,
                         eye_height: spec.eye_height,
                     });
                 }
@@ -1515,12 +1515,13 @@ pub(crate) struct MobFields {
 /// One mob's fields. The pool's compute closure and the commit's inline
 /// fallback both call this, so the two paths cannot drift apart.
 pub(crate) fn mob_fields(mob: &Mob) -> MobFields {
+    let hurt = *mob.hurt.lock_unpoison();
     MobFields {
         pos: *mob.pos.lock_unpoison(),
         hp: *mob.hp.lock_unpoison(),
-        last_hit: *mob.last_hit.lock_unpoison(),
-        hurt_at: *mob.hurt_at.lock_unpoison(),
-        last_hurt_tick: *mob.last_hurt_tick.lock_unpoison(),
+        last_hit: hurt.last_hit,
+        hurt_at: hurt.hurt_at,
+        last_hurt_tick: hurt.last_hurt_tick,
         fuse: mob.fuse.get(),
         fire_ticks: mob.fire_ticks.get(),
         love: mob.love.get(),
@@ -1545,6 +1546,7 @@ pub(crate) fn mob_field_snapshot_batch(mobs: &[Arc<Mob>]) -> TickStageBatch<Arc<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::MobHurt;
     use std::sync::atomic::AtomicUsize;
 
     fn stub_env() -> MobEnv {
@@ -1580,9 +1582,7 @@ mod tests {
             etype: 124,
             pos: Mutex::new((x, 65.0, x, 0.0, 0.0)),
             hp: Mutex::new(20.0),
-            last_hit: Mutex::new(Instant::now() - Duration::from_secs(60)),
-            hurt_at: Mutex::new(Instant::now() - Duration::from_secs(60)),
-            last_hurt_tick: Mutex::new(None),
+            hurt: Mutex::new(MobHurt { last_hit: Instant::now() - Duration::from_secs(60), hurt_at: Instant::now() - Duration::from_secs(60), last_hurt_tick: None }),
             vel: Mutex::new([0.0; 3]),
             fuse: std::sync::atomic::AtomicI32::new(0),
             fire_ticks: std::sync::atomic::AtomicI32::new(0),
@@ -2355,7 +2355,7 @@ mod tests {
         Some(MobJobInput {
             mob: mob.clone(),
             pos: (x, y, z),
-            hurt_at: *mob.hurt_at.lock_unpoison(),
+            hurt_at: mob.hurt.lock_unpoison().hurt_at,
             eye_height: spec.eye_height,
         })
     }

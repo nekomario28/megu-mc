@@ -538,9 +538,7 @@ fn use_bed(me: &Arc<Client>, dim: DimId, clicked: (i32, i32, i32)) {
         BedUseDecision::Sleep { head } => {
             let occupied = client_snapshot().iter().any(|c| {
                 c.eid != me.eid
-                    && c.sleeping
-                        .lock_unpoison()
-                        .is_some_and(|s| s.bed == head)
+                    && c.actions.lock_unpoison().sleeping.is_some_and(|s| s.bed == head)
             });
             let angle = me.pos.lock_unpoison().3;
             let position = (
@@ -548,9 +546,9 @@ fn use_bed(me: &Arc<Client>, dim: DimId, clicked: (i32, i32, i32)) {
                 f64::from(head.1) + 1.0,
                 f64::from(head.2) + 0.5,
             );
-            *me.spawn_pt.lock_unpoison() =
+            me.respawn.lock_unpoison().pt =
                 Some((position.0, position.1, position.2, angle));
-            *me.spawn_dim.lock_unpoison() = dim;
+            me.respawn.lock_unpoison().dim = dim;
             let inventory = me.inv.lock_unpoison().clone();
             let mut snapshot = PlayerSave::capture(me, client_dim_pos(me), &inventory);
             snapshot.respawn = Some(SpawnTarget {
@@ -959,11 +957,11 @@ mod survival_block_parity_tests {
         let (client, _peer) = crate::effect_tests::client_pair();
         let me = Arc::new(client);
         let sentinel: (f64, f64, f64, f32) = (1.25, 2.5, 3.75, 12.0);
-        *me.spawn_pt.lock_unpoison() = Some(sentinel);
-        *me.spawn_dim.lock_unpoison() = ow;
+        me.respawn.lock_unpoison().pt = Some(sentinel);
+        me.respawn.lock_unpoison().dim = ow;
         use_bed(&me, ow, bfoot);
         assert_eq!(
-            *me.spawn_pt.lock_unpoison(),
+            me.respawn.lock_unpoison().pt,
             Some(sentinel),
             "occupied bed must not overwrite the respawn point"
         );
@@ -1004,11 +1002,11 @@ mod survival_block_parity_tests {
             .insert(spawned.eid, villager);
         let (client, _peer) = crate::effect_tests::client_pair();
         let me = Arc::new(client);
-        *me.spawn_pt.lock_unpoison() = Some(sentinel);
-        *me.spawn_dim.lock_unpoison() = ow;
+        me.respawn.lock_unpoison().pt = Some(sentinel);
+        me.respawn.lock_unpoison().dim = ow;
         use_bed(&me, ow, vfoot);
         assert_eq!(
-            *me.spawn_pt.lock_unpoison(),
+            me.respawn.lock_unpoison().pt,
             Some(sentinel),
             "kicking a villager must not set the player's respawn point"
         );

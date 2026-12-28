@@ -3010,10 +3010,9 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
                 NbtString::text("playerGameType"),
                 ExecTag::Int(i32::from(player.gm.get())),
             );
-            if let Some((sx, sy, sz, yaw)) =
-                *player.spawn_pt.lock_unpoison()
-            {
-                let sdim = *player.spawn_dim.lock_unpoison();
+            let respawn = *player.respawn.lock_unpoison();
+            if let Some((sx, sy, sz, yaw)) = respawn.pt {
+                let sdim = respawn.dim;
                 fields.insert(NbtString::text("SpawnX"), ExecTag::Int(sx.floor() as i32));
                 fields.insert(NbtString::text("SpawnY"), ExecTag::Int(sy.floor() as i32));
                 fields.insert(NbtString::text("SpawnZ"), ExecTag::Int(sz.floor() as i32));

@@ -534,6 +534,7 @@ struct NaturalHostile {
 
 impl NaturalHostile {
     fn new(mob: &Arc<Mob>, seed: u64) -> Self {
+        let hurt = *mob.hurt.lock_unpoison();
         Self {
             mob: Arc::downgrade(mob),
             policy: despawn_policy_1211(mob.etype).unwrap_or_else(DespawnPolicy::monster_fallback),
@@ -542,16 +543,17 @@ impl NaturalHostile {
             persistent_or_passenger: false,
             rng: Lcg::new(seed),
             previous_hp: *mob.hp.lock_unpoison(),
-            previous_hurt_at: *mob.hurt_at.lock_unpoison(),
-            previous_hurt_tick: *mob.last_hurt_tick.lock_unpoison(),
+            previous_hurt_at: hurt.hurt_at,
+            previous_hurt_tick: hurt.last_hurt_tick,
         }
     }
 }
 
 impl NaturalHostile {
     fn observe_hurt(&mut self, mob: &Mob, hp: f32) {
-        let hurt_at = *mob.hurt_at.lock_unpoison();
-        let hurt_tick = *mob.last_hurt_tick.lock_unpoison();
+        let hurt = *mob.hurt.lock_unpoison();
+        let hurt_at = hurt.hurt_at;
+        let hurt_tick = hurt.last_hurt_tick;
         // Melee and cramming have hurt stamps. Other live damage paths write HP directly.
         if hp < self.previous_hp
             || hurt_at != self.previous_hurt_at
@@ -831,9 +833,7 @@ mod mob_despawn_tests {
             uuid: [0; 16],
             pos: Mutex::new((pos.0, pos.1, pos.2, 0.0, 0.0)),
             hp: Mutex::new(20.0),
-            last_hit: Mutex::new(past),
-            hurt_at: Mutex::new(past),
-            last_hurt_tick: Mutex::new(None),
+            hurt: Mutex::new(MobHurt { last_hit: past, hurt_at: past, last_hurt_tick: None }),
             vel: Mutex::new([0.0; 3]),
             fuse: std::sync::atomic::AtomicI32::new(0),
             fire_ticks: std::sync::atomic::AtomicI32::new(0),

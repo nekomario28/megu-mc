@@ -1088,8 +1088,8 @@ fn spawn_infested_silverfish(c: &Client, count: u8) {
 /// Chambers carriers.
 fn apply_effect_runtime(c: &Client, summary: &EffectRuntimeSummary) {
     let flags = effect_shared_flags(c, summary);
-    let last_hurt = *c.last_hurt.lock_unpoison();
-    let invulnerable = *c.invulnerable.lock_unpoison();
+    let last_hurt = c.hurt.lock_unpoison().last_hurt;
+    let invulnerable = c.hurt.lock_unpoison().invulnerable;
     let dead = *c.hp.lock_unpoison() <= 0.0;
     let (flag_change, hurt_edge, death_edge) = {
         let mut states = effect_runtime_states()
@@ -1317,9 +1317,7 @@ fn note_adv_effect_events(c: &Client) {
         adv_effect_set(&ef)
     };
     let sleeping = c
-        .sleeping
-        .lock_unpoison()
-        .is_some();
+        .actions.lock_unpoison().sleeping.is_some();
     let (effects_changed, started_sleeping, location_due) = {
         let mut edges = adv_effect_edges()
             .lock_unpoison();
@@ -1512,14 +1510,14 @@ pub(super) fn tick_effects(c: &Client) {
             // two saturation points, capped at the resulting food level.
             22 => {
                 drop(h);
-                let mut f = c.food.lock_unpoison();
-                let mut sat = c.sat.lock_unpoison();
-                let (next_food, next_sat) = saturation_tick_for(*f, *sat, e.amp);
-                dirty2 |= next_food != *f || next_sat != *sat;
-                *f = next_food;
-                *sat = next_sat;
-                drop(sat);
-                drop(f);
+                {
+                    let mut hunger = c.hunger.lock_unpoison();
+                    let (next_food, next_sat) =
+                        saturation_tick_for(hunger.food, hunger.sat, e.amp);
+                    dirty2 |= next_food != hunger.food || next_sat != hunger.sat;
+                    hunger.food = next_food;
+                    hunger.sat = next_sat;
+                }
                 h = c.hp.lock_unpoison();
             }
             12 | 28 => {
@@ -1974,16 +1972,16 @@ mod tests {
     #[test]
     fn p5b_parity_tick_effects_apply_amplified_saturation_live() {
         let (client, _receiver) = crate::effect_tests::client_pair();
-        *client.food.lock_unpoison() = 10;
-        *client.sat.lock_unpoison() = 0.0;
+        client.hunger.lock_unpoison().food = 10;
+        client.hunger.lock_unpoison().sat = 0.0;
         client.effs.lock_unpoison().push(Eff {
             id: 22,
             amp: 1,
             left: 20,
         });
         tick_effects(&client);
-        assert_eq!(*client.food.lock_unpoison(), 12);
-        assert_eq!(*client.sat.lock_unpoison(), 4.0);
+        assert_eq!(client.hunger.lock_unpoison().food, 12);
+        assert_eq!(client.hunger.lock_unpoison().sat, 4.0);
     }
 
     #[test]

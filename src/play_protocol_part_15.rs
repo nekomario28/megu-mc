@@ -1633,7 +1633,7 @@ const CAKE_SLICE_SATURATION: f32 = 0.4;
 /// never gets past the interaction gate above — and `needsFood` is `food < 20`.
 fn player_can_eat(me: &Client) -> bool {
     me.gm.get() == 1
-        || *me.food.lock_unpoison() < 20
+        || me.hunger.lock_unpoison().food < 20
 }
 
 /// The `minecraft:cake` state carrying `bites`. `CandleCakeBlock.useWithoutItem`
@@ -1741,10 +1741,9 @@ fn try_eat_cake(me: &Arc<Client>, dim: DimId, pos: BlockPos, state: u32) -> bool
     // resulting food level. Food is locked before saturation everywhere else in
     // the tick, and this path keeps that order.
     {
-        let mut food = me.food.lock_unpoison();
-        let mut sat = me.sat.lock_unpoison();
-        *food = (*food + CAKE_SLICE_FOOD).min(20);
-        *sat = (*sat + CAKE_SLICE_SATURATION).min((*food) as f32);
+        let mut hunger = me.hunger.lock_unpoison();
+        hunger.food = (hunger.food + CAKE_SLICE_FOOD).min(20);
+        hunger.sat = (hunger.sat + CAKE_SLICE_SATURATION).min(hunger.food as f32);
     }
     let hp = *me.hp.lock_unpoison();
     {

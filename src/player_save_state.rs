@@ -249,11 +249,11 @@ impl PlayerSave {
             )
         };
         let respawn = {
-            let dim = client.spawn_dim.lock_unpoison();
-            saved_value(&client.spawn_pt).map(|(x, y, z, angle)| {
+            let respawn = *client.respawn.lock_unpoison();
+            respawn.pt.map(|(x, y, z, angle)| {
                 let live = SpawnTarget {
                     kind: SpawnTargetKind::Legacy,
-                    dim: *dim,
+                    dim: respawn.dim,
                     position: (x, y, z),
                     angle,
                     forced: false,
@@ -291,6 +291,7 @@ impl PlayerSave {
             .iter()
             .map(|effect| (effect.id, effect.amp, effect.left))
             .collect();
+        let hunger = *client.hunger.lock_unpoison();
         Self {
             position,
             // Window 0 slots 5–8 are armor, 9–44 inventory, and 45 offhand.
@@ -299,9 +300,9 @@ impl PlayerSave {
             held: client.held.get(),
             health: saved_value(&client.hp),
             absorption: saved_value(&client.absorb),
-            food: saved_value(&client.food),
-            saturation: saved_value(&client.sat),
-            exhaustion: saved_value(&client.walk_acc),
+            food: hunger.food,
+            saturation: hunger.sat,
+            exhaustion: hunger.walk_acc,
             xp_level,
             xp_progress,
             xp_total,

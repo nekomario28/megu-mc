@@ -202,9 +202,7 @@ mod main_wire_subsystem_tests {
                 etype,
                 pos: Mutex::new((10.0, 72.0, 10.0, 0.0, 0.0)),
                 hp: Mutex::new(hp),
-                last_hit: Mutex::new(Instant::now()),
-                hurt_at: Mutex::new(Instant::now()),
-                last_hurt_tick: Mutex::new(None),
+                hurt: Mutex::new(MobHurt { last_hit: Instant::now(), hurt_at: Instant::now(), last_hurt_tick: None }),
                 fuse: std::sync::atomic::AtomicI32::new(0),
                 fire_ticks: std::sync::atomic::AtomicI32::new(0),
                 love: std::sync::atomic::AtomicI32::new(0),
@@ -682,6 +680,19 @@ fn mob_gravity_step(
 }
 
 // ---------- mobs ----------
+/// Hurt timestamps and 10-tick `LivingEntity.invulnerableTime` stamp under one
+/// lock, removing 2 mutexes per mob and eliminating AB-BA ordering between
+/// `hurt_at` and `last_hurt_tick`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MobHurt {
+    pub(crate) last_hit: Instant,
+    pub(crate) hurt_at: Instant,
+    /// `LivingEntity.invulnerableTime` (`btn.am:I`), tick-stamped: the tick of the last
+    /// accepted hurt, so `LivingEntity.hurt`'s 10-tick window (`btn.a(brk,F)`) can be
+    /// applied. Not persisted — vanilla does not keep the window across a reload either.
+    pub(crate) last_hurt_tick: Option<u64>,
+}
+
 struct Mob {
     dim: DimId,
     eid: i32,
@@ -689,12 +700,7 @@ struct Mob {
     etype: i64,
     pos: Mutex<(f64, f64, f64, f32, f32)>,
     hp: Mutex<f32>,
-    last_hit: Mutex<Instant>,
-    hurt_at: Mutex<Instant>,
-    /// `LivingEntity.invulnerableTime` (`btn.am:I`), tick-stamped: the tick of the last
-    /// accepted hurt, so `LivingEntity.hurt`'s 10-tick window (`btn.a(brk,F)`) can be
-    /// applied. Not persisted — vanilla does not keep the window across a reload either.
-    last_hurt_tick: Mutex<Option<u64>>,
+    hurt: Mutex<MobHurt>,
     fuse: std::sync::atomic::AtomicI32,
     /// `Entity.remainingFireTicks`, separate from creeper/TNT fuse timing.
     fire_ticks: std::sync::atomic::AtomicI32,
@@ -2646,8 +2652,8 @@ fn tick_environment_players(
             // ServerPlayer decrements the damage cooldown on its own tick, in
             // every mode.
             {
-                let mut invulnerable = c.invulnerable.lock_unpoison();
-                *invulnerable = (*invulnerable - 1).max(0);
+                let mut hurt = c.hurt.lock_unpoison();
+                hurt.invulnerable = (hurt.invulnerable - 1).max(0);
             }
             // Hunger is the other survival-only pass: vanilla `Player.tick`
             // feeds `causeFoodExhaustion`, which returns early for an invulnerable
@@ -5492,9 +5498,7 @@ fn new_live_mob(
         etype,
         pos: Mutex::new(pos),
         hp: Mutex::new(hp),
-        last_hit: Mutex::new(last_action),
-        hurt_at: Mutex::new(last_action),
-        last_hurt_tick: Mutex::new(None),
+        hurt: Mutex::new(MobHurt { last_hit: last_action, hurt_at: last_action, last_hurt_tick: None }),
         vel: Mutex::new([0.0; 3]),
         fuse: std::sync::atomic::AtomicI32::new(0),
         fire_ticks: std::sync::atomic::AtomicI32::new(0),
@@ -7333,11 +7337,11 @@ fn live_skeleton_shoot(
         } else {
             Duration::from_secs(3)
         };
-        let mut last_hit = mob.last_hit.lock_unpoison();
-        if last_hit.elapsed() < cadence {
+        let mut hurt = mob.hurt.lock_unpoison();
+        if hurt.last_hit.elapsed() < cadence {
             return;
         }
-        *last_hit = Instant::now();
+        hurt.last_hit = Instant::now();
     }
     let arrow = skeleton_arrow_launch(mob, pos, target, action);
     arrows()
@@ -7894,9 +7898,7 @@ fn live_mob_behavior_step(
         Vec::new()
     };
     let shot_ready = || {
-        mob.last_hit
-            .lock_unpoison()
-            .elapsed()
+        mob.hurt.lock_unpoison().last_hit.elapsed()
             >= Duration::from_secs(2)
     };
     let world = match behavior {
@@ -7948,7 +7950,7 @@ fn live_mob_behavior_step(
         .iter()
         .any(|effect| matches!(effect, MobBehaviorEffect::LaunchProjectile { .. }))
     {
-        *mob.last_hit.lock_unpoison() = Instant::now();
+        mob.hurt.lock_unpoison().last_hit = Instant::now();
     }
     let mut dragon_wing_sweep: Option<[f64; 3]> = None;
     let is_warden = matches!(behavior, MobBehaviorState::Warden(_));
@@ -8042,9 +8044,7 @@ fn tick_armadillo_roll_up(
 ) {
     let dim = mob.dim;
     let recently_hurt = mob
-        .last_hurt_tick
-        .lock_unpoison()
-        .is_some_and(|t| tick.saturating_sub(t) <= 80);
+        .hurt.lock_unpoison().last_hurt_tick.is_some_and(|t| tick.saturating_sub(t) <= 80);
     let on_fire = mob.fire_ticks.get() > 0;
     let movement_suppressed = water_or_fire || on_fire;
     let undead_horizontal_distance_sq = mobs_snap
@@ -10667,9 +10667,7 @@ fn refill_mob_work_copies(live: &[Arc<Mob>], out: &mut Vec<Mob>) {
                 etype: mob.etype,
                 pos: Mutex::new(fields.pos),
                 hp: Mutex::new(fields.hp),
-                last_hit: Mutex::new(fields.last_hit),
-                hurt_at: Mutex::new(fields.hurt_at),
-                last_hurt_tick: Mutex::new(fields.last_hurt_tick),
+                hurt: Mutex::new(MobHurt { last_hit: fields.last_hit, hurt_at: fields.hurt_at, last_hurt_tick: fields.last_hurt_tick }),
                 fuse: std::sync::atomic::AtomicI32::new(fields.fuse),
                 fire_ticks: std::sync::atomic::AtomicI32::new(fields.fire_ticks),
                 love: std::sync::atomic::AtomicI32::new(fields.love),
@@ -10685,9 +10683,11 @@ fn refill_mob_work_copies(live: &[Arc<Mob>], out: &mut Vec<Mob>) {
         slot.etype = mob.etype;
         *slot.pos.get_mut().unwrap_or_else(|e| e.into_inner()) = fields.pos;
         *slot.hp.get_mut().unwrap_or_else(|e| e.into_inner()) = fields.hp;
-        *slot.last_hit.get_mut().unwrap_or_else(|e| e.into_inner()) = fields.last_hit;
-        *slot.hurt_at.get_mut().unwrap_or_else(|e| e.into_inner()) = fields.hurt_at;
-        *slot.last_hurt_tick.get_mut().unwrap_or_else(|e| e.into_inner()) = fields.last_hurt_tick;
+        *slot.hurt.get_mut().unwrap_or_else(|e| e.into_inner()) = MobHurt {
+            last_hit: fields.last_hit,
+            hurt_at: fields.hurt_at,
+            last_hurt_tick: fields.last_hurt_tick,
+        };
         *slot.fuse.get_mut() = fields.fuse;
         *slot.fire_ticks.get_mut() = fields.fire_ticks;
         *slot.love.get_mut() = fields.love;
@@ -11036,8 +11036,8 @@ fn apply_entity_push_step_dim(
         for (idx, m) in mobs_snap.iter().enumerate() {
             let dmg = cram_dmgs[idx];
             let accepted = if dmg > 0.0 {
-                let mut last = m.last_hurt_tick.lock_unpoison();
-                hurt_window_accepts(&mut last, TICK.load(Ordering::Relaxed))
+                let mut hurt = m.hurt.lock_unpoison();
+                hurt_window_accepts(&mut hurt.last_hurt_tick, TICK.load(Ordering::Relaxed))
             } else {
                 false
             };
@@ -11944,9 +11944,7 @@ fn commit_live_mob_dimension(
         // `HurtByTargetGoal` provocation is the shared aggro memory; recent
         // hurt keeps any of these families hostile regardless of daylight.
         let provoked = m
-            .hurt_at
-            .lock_unpoison()
-            .elapsed()
+            .hurt.lock_unpoison().hurt_at.elapsed()
             < Duration::from_secs(10);
         // The pure targeting scan (nearest/attackable player pick, spider and
         // drowned daylight rules, the enderman stare, LOS ray, tempting look)
@@ -12184,9 +12182,7 @@ fn commit_live_mob_dimension(
             on_fire: matches!(reg.name_of(feet_state), "minecraft:fire" | "minecraft:soul_fire"),
             on_ground,
             recently_hurt: m
-                .hurt_at
-                .lock_unpoison()
-                .elapsed()
+                .hurt.lock_unpoison().hurt_at.elapsed()
                 < Duration::from_secs(2),
             in_love,
             target: perception
@@ -18435,8 +18431,8 @@ fn snowball_hit_mob(dim: DimId, eid: i32, dx: f64, dz: f64) -> bool {
             MobDeathMode::Env { in_lava: false },
         );
     } else {
-        *target.hurt_at.lock_unpoison() = Instant::now();
-        *target.last_hurt_tick.lock_unpoison() =
+        target.hurt.lock_unpoison().hurt_at = Instant::now();
+        target.hurt.lock_unpoison().last_hurt_tick =
             Some(TICK_IDX.load(Ordering::Relaxed));
         broadcast_seen(eid, |_| (0x24, hurt_anim(eid)));
         if let Some(body) = damage_event_packet(eid, &DamageSource::new("thrown")) {
@@ -23206,9 +23202,9 @@ fn use_redstone_component(c: &Client, (dim, x, y, z): DimBlockPos, state: u32) -
                     if !c.is_spectator() {
                         let angle = c.pos.lock_unpoison().3;
                         let position = (x as f64 + 0.5, y as f64 + 0.5, z as f64 + 0.5);
-                        *c.spawn_pt.lock_unpoison() =
+                        c.respawn.lock_unpoison().pt =
                             Some((position.0, position.1, position.2, angle));
-                        *c.spawn_dim.lock_unpoison() = dim;
+                        c.respawn.lock_unpoison().dim = dim;
                         let inventory = c.inv.lock_unpoison().clone();
                         let mut snapshot = PlayerSave::capture(c, client_dim_pos(c), &inventory);
                         snapshot.respawn = Some(SpawnTarget {
@@ -39249,9 +39245,7 @@ mod sky_tower_parity_tests {
             etype,
             pos: Mutex::new((x, y, z, 0.0, 0.0)),
             hp: Mutex::new(hp),
-            last_hit: Mutex::new(Instant::now() - Duration::from_secs(10)),
-            hurt_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
-            last_hurt_tick: Mutex::new(None),
+            hurt: Mutex::new(MobHurt { last_hit: Instant::now() - Duration::from_secs(10), hurt_at: Instant::now() - Duration::from_secs(10), last_hurt_tick: None }),
             vel: Mutex::new([0.0; 3]),
             fuse: std::sync::atomic::AtomicI32::new(0),
             fire_ticks: std::sync::atomic::AtomicI32::new(0),
@@ -41577,9 +41571,7 @@ mod mineshaft_runtime_tests {
                     etype: cave_spider,
                     pos: Mutex::new((0.5, -20.0, 0.5, 0.0, 0.0)),
                     hp: Mutex::new(12.0),
-                    last_hit: Mutex::new(Instant::now()),
-                    hurt_at: Mutex::new(Instant::now()),
-                    last_hurt_tick: Mutex::new(None),
+                    hurt: Mutex::new(MobHurt { last_hit: Instant::now(), hurt_at: Instant::now(), last_hurt_tick: None }),
                     vel: Mutex::new([0.0; 3]),
                     fuse: std::sync::atomic::AtomicI32::new(0),
                     fire_ticks: std::sync::atomic::AtomicI32::new(0),
@@ -42375,9 +42367,7 @@ mod mineshaft_runtime_tests {
                     etype: 124,
                     pos: Mutex::new((0.5, 65.0, 0.5, 0.0, 0.0)),
                     hp: Mutex::new(20.0),
-                    last_hit: Mutex::new(Instant::now()),
-                    hurt_at: Mutex::new(Instant::now()),
-                    last_hurt_tick: Mutex::new(None),
+                    hurt: Mutex::new(MobHurt { last_hit: Instant::now(), hurt_at: Instant::now(), last_hurt_tick: None }),
                     vel: Mutex::new([0.0; 3]),
                     fuse: std::sync::atomic::AtomicI32::new(0),
                     fire_ticks: std::sync::atomic::AtomicI32::new(0),
@@ -46989,9 +46979,7 @@ mod entity_ticking_window_tests {
             etype: 22,
             pos: Mutex::new((x, y, z, 0.0, 0.0)),
             hp: Mutex::new(10.0),
-            last_hit: Mutex::new(Instant::now()),
-            hurt_at: Mutex::new(Instant::now()),
-            last_hurt_tick: Mutex::new(None),
+            hurt: Mutex::new(MobHurt { last_hit: Instant::now(), hurt_at: Instant::now(), last_hurt_tick: None }),
             fuse: std::sync::atomic::AtomicI32::new(0),
             fire_ticks: std::sync::atomic::AtomicI32::new(0),
             love: std::sync::atomic::AtomicI32::new(0),
@@ -49568,9 +49556,8 @@ mod creative_environment_state_tests {
         let (survival, _peer) = player_at(970_103, 0, (x, y, z));
         // `ServerPlayer.doTick` zeroes the hurt window, so the first sample is
         // not rejected by an inherited invulnerability cooldown.
-        *survival
-            .invulnerable
-            .lock_unpoison() = 0;
+        survival
+            .hurt.lock_unpoison().invulnerable = 0;
         tick_once(&survival, 20);
         assert!(
             *survival.hp.lock_unpoison() < 20.0,

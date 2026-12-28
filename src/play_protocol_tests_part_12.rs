@@ -1028,17 +1028,17 @@ mod sleep_protocol_parity_tests {
 
         WORLD_TIME.store(13000, Ordering::Relaxed);
         enter_bed(&client, 0, 64, 0);
-        assert!(client.sleeping.lock_unpoison().is_some());
+        assert!(client.actions.lock_unpoison().sleeping.is_some());
         // Entering a bed does not skip the night immediately.
         assert_eq!(WORLD_TIME.load(Ordering::Relaxed), 13000);
         for _ in 0..99 {
             sleep_tick();
         }
         assert_eq!(WORLD_TIME.load(Ordering::Relaxed), 13000);
-        assert!(client.sleeping.lock_unpoison().is_some());
+        assert!(client.actions.lock_unpoison().sleeping.is_some());
         sleep_tick();
         assert_eq!(WORLD_TIME.load(Ordering::Relaxed), 24000);
-        assert!(client.sleeping.lock_unpoison().is_none());
+        assert!(client.actions.lock_unpoison().sleeping.is_none());
 
         // playersSleepingPercentage > 100 can never be met.
         WORLD_TIME.store(13000, Ordering::Relaxed);

@@ -1539,11 +1539,11 @@ mod block_use_parity_tests {
         for bites in 0..CAKE_MAX_BITES {
             let state = cake_state_with_bites(reg, bites);
             set_block_dim(dim, pos.0, pos.1, pos.2, state);
-            *me.food.lock_unpoison() = 19;
-            *me.sat.lock_unpoison() = 0.0;
+            me.hunger.lock_unpoison().food = 19;
+            me.hunger.lock_unpoison().sat = 0.0;
             assert!(try_eat_cake(&me, dim, pos, state), "slice {bites} must be eaten");
-            assert_eq!(*me.food.lock_unpoison(), 20);
-            let sat = *me.sat.lock_unpoison();
+            assert_eq!(me.hunger.lock_unpoison().food, 20);
+            let sat = me.hunger.lock_unpoison().sat;
             assert!((sat - CAKE_SLICE_SATURATION).abs() < 1e-6, "saturation {sat}");
             let advanced = (bites + 1).to_string();
             assert_eq!(
@@ -1555,14 +1555,14 @@ mod block_use_parity_tests {
         }
         let last = cake_state_with_bites(reg, CAKE_MAX_BITES);
         set_block_dim(dim, pos.0, pos.1, pos.2, last);
-        *me.food.lock_unpoison() = 19;
+        me.hunger.lock_unpoison().food = 19;
         assert!(try_eat_cake(&me, dim, pos, last), "the last slice is eaten");
         assert_eq!(block_at_dim(dim, pos.0, pos.1, pos.2), 0, "cake leaves air");
         // A full hunger bar refuses the slice and reports the click as unhandled
         // so the caller can fall through, exactly like `InteractionResult.PASS`.
         let again = cake_state_with_bites(reg, 0);
         set_block_dim(dim, pos.0, pos.1, pos.2, again);
-        *me.food.lock_unpoison() = 20;
+        me.hunger.lock_unpoison().food = 20;
         assert!(!try_eat_cake(&me, dim, pos, again), "full hunger cannot eat");
         assert_eq!(block_at_dim(dim, pos.0, pos.1, pos.2), again);
         set_block_dim(dim, pos.0, pos.1, pos.2, 0);
@@ -1582,10 +1582,10 @@ mod block_use_parity_tests {
         let state = reg.state_of("minecraft:red_candle_cake", None);
         assert_ne!(state, 0);
         set_block_dim(dim, pos.0, pos.1, pos.2, state);
-        *me.food.lock_unpoison() = 18;
-        *me.sat.lock_unpoison() = 0.0;
+        me.hunger.lock_unpoison().food = 18;
+        me.hunger.lock_unpoison().sat = 0.0;
         assert!(try_eat_cake(&me, dim, pos, state));
-        assert_eq!(*me.food.lock_unpoison(), 20);
+        assert_eq!(me.hunger.lock_unpoison().food, 20);
         let after = block_at_dim(dim, pos.0, pos.1, pos.2);
         assert_eq!(reg.name_of(after), "minecraft:cake");
         assert_eq!(reg.get_prop(after, "bites").as_deref(), Some("1"));

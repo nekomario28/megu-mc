@@ -350,9 +350,9 @@ fn enter_portal(
             // charge and plays no deplete sound.
             send_win_game_event(me);
             let (sdim, sx, sy, sz) = {
-                let spawn = *me.spawn_pt.lock_unpoison();
+                let spawn = me.respawn.lock_unpoison().pt;
                 if let Some(pos) = spawn {
-                    let sdim = *me.spawn_dim.lock_unpoison();
+                    let sdim = me.respawn.lock_unpoison().dim;
                     (sdim, pos.0, pos.1, pos.2)
                 } else {
                     // No respawn point: `EndPortalBlock.getPortalDestination`
@@ -513,7 +513,7 @@ fn tick_portal(me: &Arc<Client>, view: i32) -> bool {
     let portal_block = portal_link(dim).map_or(NETHER_PORTAL_BLOCK, |link| link.portal_block);
     if !portal_state_is_named(st, portal_block) && !is_end_portal_state(st) {
         me.in_portal.set(false);
-        *me.portal_at.lock_unpoison() = None;
+        me.actions.lock_unpoison().portal_at = None;
         decay_portal_game_ticks(me.uuid, TICK.load(Ordering::Relaxed));
         return false;
     }
@@ -543,7 +543,7 @@ fn tick_portal(me: &Arc<Client>, view: i32) -> bool {
     if ticks < delay_gt {
         return false;
     }
-    *me.portal_at.lock_unpoison() = None;
+    me.actions.lock_unpoison().portal_at = None;
     clear_portal_game_ticks(me.uuid);
     enter_portal(me, st, bx, by, bz, yaw, pitch, view);
     true

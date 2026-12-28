@@ -13905,8 +13905,8 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                         let p = c.pos.lock_unpoison();
                         (p.0.floor(), p.1.floor(), p.2.floor())
                     };
-                    *c.spawn_pt.lock_unpoison() = Some((x, y, z, yaw));
-                    *c.spawn_dim.lock_unpoison() = dim;
+                    c.respawn.lock_unpoison().pt = Some((x, y, z, yaw));
+                    c.respawn.lock_unpoison().dim = dim;
                     {
                         let inventory = c.inv.lock_unpoison().clone();
                         let mut snapshot = PlayerSave::capture(c, client_dim_pos(c), &inventory);
