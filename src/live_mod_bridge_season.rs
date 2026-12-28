@@ -30,8 +30,7 @@ struct LiveModSeasonalWeather {
 
 #[cfg(feature = "mod-suite")]
 fn live_mod_seasonal_weather() -> &'static Mutex<Option<LiveModSeasonalWeather>> {
-    static RULES: OnceLock<Mutex<Option<LiveModSeasonalWeather>>> = OnceLock::new();
-    RULES.get_or_init(|| Mutex::new(None))
+    &mod_suite_stores_root().live_mod_seasonal_weather
 }
 
 /// `true` while a season or snow mod has armed the seasonal weather lane.

@@ -50,8 +50,7 @@ impl LiveModAutoOptimizer {
 
 #[cfg(feature = "mod-suite")]
 fn live_auto_optimizer() -> &'static Mutex<LiveModAutoOptimizer> {
-    static OPT: OnceLock<Mutex<LiveModAutoOptimizer>> = OnceLock::new();
-    OPT.get_or_init(|| Mutex::new(LiveModAutoOptimizer::new()))
+    &mod_suite_stores_root().live_auto_optimizer
 }
 
 /// Backoff table key for the machine at `pos` — `pack_machine_key` is
@@ -272,8 +271,7 @@ struct LiveColossalAndForgeRegistry {
 
 #[cfg(feature = "mod-suite")]
 fn live_colossal_registry() -> &'static Mutex<LiveColossalAndForgeRegistry> {
-    static REG: OnceLock<Mutex<LiveColossalAndForgeRegistry>> = OnceLock::new();
-    REG.get_or_init(|| Mutex::new(LiveColossalAndForgeRegistry::default()))
+    &mod_suite_stores_root().live_colossal_registry
 }
 
 /// Snapshot matching coordinates before running work that re-enters the registry.

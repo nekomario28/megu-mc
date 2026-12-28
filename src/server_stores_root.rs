@@ -87,6 +87,14 @@ struct ServerStoresRoot {
     monster_light_rules: Mutex<HashMap<u32, Option<MonsterLightRules>>>,
     ticked_chunks_cache: Mutex<(Vec<(i32, i32)>, Vec<(i32, i32)>, Vec<(i32, i32)>)>,
     tui_saved_stty: Mutex<Option<String>>,
+    dim_fluid_owners: Mutex<HashMap<DimId, GeneratedFluidOwner>>,
+    plugin_cells: Mutex<HashMap<DimChunkKey, Vec<PluginCell>>>,
+    #[cfg(feature = "create-offload")]
+    aeronautics_bridge: Mutex<AeronauticsRuntimeBridge>,
+    #[cfg(feature = "create-offload")]
+    dimension_mod_bridge: Mutex<DimensionModRuntimeBridge>,
+    chunk_packet_cache: Mutex<connection_limits::ChunkPacketCache>,
+    live_banner_pattern_order: Mutex<(u64, Arc<[String]>)>,
 }
 
 impl ServerStoresRoot {
@@ -174,6 +182,14 @@ impl ServerStoresRoot {
             monster_light_rules: Mutex::new(HashMap::new()),
             ticked_chunks_cache: Mutex::new((Vec::new(), Vec::new(), Vec::new())),
             tui_saved_stty: Mutex::new(None),
+            dim_fluid_owners: Mutex::new(HashMap::new()),
+            plugin_cells: Mutex::new(HashMap::new()),
+            #[cfg(feature = "create-offload")]
+            aeronautics_bridge: Mutex::new(AeronauticsRuntimeBridge::new()),
+            #[cfg(feature = "create-offload")]
+            dimension_mod_bridge: Mutex::new(DimensionModRuntimeBridge::new()),
+            chunk_packet_cache: Mutex::new(connection_limits::ChunkPacketCache::new()),
+            live_banner_pattern_order: Mutex::new((u64::MAX, Arc::default())),
         }
     }
 }
@@ -181,6 +197,51 @@ impl ServerStoresRoot {
 fn server_stores_root() -> &'static ServerStoresRoot {
     static ROOT: OnceLock<ServerStoresRoot> = OnceLock::new();
     ROOT.get_or_init(ServerStoresRoot::new)
+}
+
+#[cfg(feature = "mod-suite")]
+struct ModSuiteStoresRoot {
+    live_cap_bus: Mutex<BlockCapabilityBus>,
+    live_cap_state: Mutex<LiveCapState>,
+    live_machine_catalog: Mutex<LiveMachineCatalog>,
+    live_create_state: Mutex<Option<LiveCreateRuntime>>,
+    live_magic_state: Mutex<LiveMagicState>,
+    live_auto_optimizer: Mutex<LiveModAutoOptimizer>,
+    live_colossal_registry: Mutex<LiveColossalAndForgeRegistry>,
+    live_mod_suite: Mutex<LiveModSuite>,
+    live_mod_seasonal_weather: Mutex<Option<LiveModSeasonalWeather>>,
+    live_server_perf_bridge: Mutex<LiveServerPerfBridge>,
+    #[cfg(feature = "create-offload")]
+    aeronautics_portal_endpoint_gates: Mutex<HashMap<AeronauticsPortalCellKey, Vec<u64>>>,
+}
+
+#[cfg(feature = "mod-suite")]
+impl ModSuiteStoresRoot {
+    fn new() -> Self {
+        Self {
+            live_cap_bus: Mutex::new(BlockCapabilityBus::new()),
+            live_cap_state: Mutex::new(LiveCapState::default()),
+            live_machine_catalog: Mutex::new(LiveMachineCatalog::default()),
+            live_create_state: Mutex::new(None),
+            live_magic_state: Mutex::new(LiveMagicState::default()),
+            live_auto_optimizer: Mutex::new(LiveModAutoOptimizer::new()),
+            live_colossal_registry: Mutex::new(LiveColossalAndForgeRegistry::default()),
+            live_mod_suite: Mutex::new(LiveModSuite::new()),
+            live_mod_seasonal_weather: Mutex::new(None),
+            live_server_perf_bridge: Mutex::new(LiveServerPerfBridge {
+                velocity: megu_core::server_perf_governors::VelocityViewGovernor::new(10),
+                crowd: megu_core::server_perf_governors::CrowdTickGuard::default(),
+            }),
+            #[cfg(feature = "create-offload")]
+            aeronautics_portal_endpoint_gates: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+#[cfg(feature = "mod-suite")]
+fn mod_suite_stores_root() -> &'static ModSuiteStoresRoot {
+    static ROOT: OnceLock<ModSuiteStoresRoot> = OnceLock::new();
+    ROOT.get_or_init(ModSuiteStoresRoot::new)
 }
 
 /// Records `(bucket, key)` once up to `max` entries per bucket in first-seen order.

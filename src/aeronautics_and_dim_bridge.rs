@@ -2363,8 +2363,7 @@ fn adb_ship_sw6d_record(
 static SUBWORLD_BRIDGE_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 fn aeronautics_bridge_raw() -> &'static Mutex<AeronauticsRuntimeBridge> {
-    static BRIDGE: OnceLock<Mutex<AeronauticsRuntimeBridge>> = OnceLock::new();
-    BRIDGE.get_or_init(|| Mutex::new(AeronauticsRuntimeBridge::new()))
+    &server_stores_root().aeronautics_bridge
 }
 
 /// The process-wide 6-DOF subworld bridge.
@@ -2375,8 +2374,7 @@ fn aeronautics_bridge() -> &'static Mutex<AeronauticsRuntimeBridge> {
 
 /// The process-wide dimension-mod bridge.
 fn dimension_mod_bridge() -> &'static Mutex<DimensionModRuntimeBridge> {
-    static BRIDGE: OnceLock<Mutex<DimensionModRuntimeBridge>> = OnceLock::new();
-    BRIDGE.get_or_init(|| Mutex::new(DimensionModRuntimeBridge::new()))
+    &server_stores_root().dimension_mod_bridge
 }
 
 /// Ensure a live vanilla or custom dimension is registered with the Create

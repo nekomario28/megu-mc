@@ -17015,37 +17015,16 @@ thread_local! {
     static WATERLOGGED_DEFER: std::cell::RefCell<Vec<(DimId, BlockPos)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
-// Generated springs, their scheduled ticks and the owned-cell set are
-// dimension state. The Overworld owner keeps the legacy static — and the
-// legacy byte-identical save position — because generated fluid ticks were
-// Overworld-only when both were written; the other dimensions live in
-// `DIM_GENERATED_FLUID_OWNERS` and persist through the FLD2 footer.
-static GENERATED_FLUID_OWNER: OnceLock<Mutex<GeneratedFluidOwner>> = OnceLock::new();
-fn generated_fluid_owner() -> &'static Mutex<GeneratedFluidOwner> {
-    GENERATED_FLUID_OWNER.get_or_init(|| Mutex::new(GeneratedFluidOwner::new()))
-}
-static DIM_GENERATED_FLUID_OWNERS: OnceLock<Mutex<HashMap<DimId, GeneratedFluidOwner>>> =
-    OnceLock::new();
-/// `DimId` is a closed three-variant enum, so this map can never exceed the
-/// keyspace; the constant pins that bound for the insertion path below.
-const MAX_DIM_FLUID_OWNERS: usize = 3;
+// Generated springs, their scheduled ticks and the owned-cell set are unified
+// per-dimension state (`ServerStoresRoot::dim_fluid_owners`): Overworld,
+// Nether, End and custom dimensions share one map with no Overworld special case.
 fn dim_fluid_owners() -> &'static Mutex<HashMap<DimId, GeneratedFluidOwner>> {
-    DIM_GENERATED_FLUID_OWNERS.get_or_init(|| Mutex::new(HashMap::new()))
+    &server_stores_root().dim_fluid_owners
 }
-/// The owner for one dimension: the legacy static for the Overworld, the
-/// per-dimension map for the rest. `f` runs under exactly one owner lock.
+/// The owner for one dimension. `f` runs under the dimension-owner lock.
 fn with_fluid_owner<R>(dim: DimId, f: impl FnOnce(&mut GeneratedFluidOwner) -> R) -> R {
-    if dim == DimId::Overworld {
-        let mut owner = generated_fluid_owner().lock_unpoison();
-        f(&mut owner)
-    } else {
-        let mut owners = dim_fluid_owners().lock_unpoison();
-        debug_assert!(
-            owners.len() < MAX_DIM_FLUID_OWNERS || owners.contains_key(&dim),
-            "DimId keyspace outgrew MAX_DIM_FLUID_OWNERS"
-        );
-        f(owners.entry(dim).or_insert_with(|| GeneratedFluidOwner::new_dim(dim)))
-    }
+    let mut owners = dim_fluid_owners().lock_unpoison();
+    f(owners.entry(dim).or_insert_with(|| GeneratedFluidOwner::new_dim(dim)))
 }
 
 struct GeneratedFluidOwner {
@@ -17290,8 +17269,7 @@ fn generated_fluid_tick_inner() {
         per_dim.push((dim, generated));
     }
     if per_dim.iter().all(|(_, g)| g.is_empty())
-        && GENERATED_FLUID_OWNER.get().is_none()
-        && DIM_GENERATED_FLUID_OWNERS.get().is_none()
+        && dim_fluid_owners().lock_unpoison().is_empty()
     {
         return;
     }
@@ -19198,10 +19176,9 @@ type CellKey = (DimId, usize, i32, i32, i32, u32);
 /// `PLUGIN_MAX_CELLS` is the volume cap `schedule_cell` enforces per plugin
 /// (4096 cells); it sits beside the store it bounds.
 const PLUGIN_MAX_CELLS: usize = 4096;
-static PLUGIN_CELLS: Registry<DimChunkKey, Vec<PluginCell>> = OnceLock::new();
 static PLUGINS: OnceLock<Mutex<Vec<Box<dyn Plugin>>>> = OnceLock::new();
 fn plugin_cells() -> &'static Mutex<HashMap<DimChunkKey, Vec<PluginCell>>> {
-    PLUGIN_CELLS.get_or_init(|| Mutex::new(HashMap::new()))
+    &server_stores_root().plugin_cells
 }
 fn plugin_backoff() -> &'static Mutex<HashMap<CellKey, (u64, u8)>> {
     &server_stores_root().plugin_backoff

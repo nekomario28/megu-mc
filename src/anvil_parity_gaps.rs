@@ -74,13 +74,7 @@ fn anvil_fluid_tick_name(block: u32) -> Option<&'static str> {
     }
 }
 fn anvil_has_fluid_owner(dim: DimId) -> bool {
-    if dim == DimId::Overworld {
-        GENERATED_FLUID_OWNER.get().is_some()
-    } else {
-        DIM_GENERATED_FLUID_OWNERS
-            .get()
-            .is_some_and(|owners| owners.lock_unpoison().contains_key(&dim))
-    }
+    dim_fluid_owners().lock_unpoison().contains_key(&dim)
 }
 fn anvil_live_fluid_ticks_for_chunk(dim: DimId, cx: i32, cz: i32) -> Vec<AnvilNbt> {
     if !anvil_has_fluid_owner(dim) {
@@ -2115,9 +2109,11 @@ mod anvil_parity_gaps_tests {
             &mut *block_ticks().lock_unpoison(),
             scheduled_ticks::ScheduledTicks::new(),
         ); let old_auth = anvil_block_ticks_authoritative().clone();
-        let old_fluid_auth = anvil_fluid_ticks_authoritative().clone(); let old_owner = GENERATED_FLUID_OWNER.get().map(|slot| {
-            let owner = slot.lock_unpoison(); (owner.next_order, owner.queue.clone(), owner.owned.clone())
-        }); anvil_block_ticks_authoritative().clear();
+        let old_fluid_auth = anvil_fluid_ticks_authoritative().clone();
+        let old_owner = dim_fluid_owners()
+            .lock_unpoison()
+            .get(&DimId::Overworld)
+            .map(|owner| (owner.next_order, owner.queue.clone(), owner.owned.clone())); anvil_block_ticks_authoritative().clear();
         anvil_fluid_ticks_authoritative().clear(); let (cx, cz) = (2, -1);
         let pos = (cx * 16 + 3, 64, cz * 16 + 5); let now = TICK_IDX.load(Ordering::Relaxed) as i64;
         block_ticks().lock_unpoison().schedule(

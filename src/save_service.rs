@@ -204,9 +204,10 @@ fn resolve_world_seed(requested: Option<u64>, saved: Option<u64>) -> Result<u64,
 }
 
 fn rebuild_derived_indexes() {
-    let owned = GENERATED_FLUID_OWNER
-        .get()
-        .map(|owner| owner.lock_unpoison().owned.clone())
+    let owned = dim_fluid_owners()
+        .lock_unpoison()
+        .get(&DimId::Overworld)
+        .map(|owner| owner.owned.clone())
         .unwrap_or_default();
     let lamp_on = !plugins().lock_unpoison().is_empty();
     let mut waters_new: Vec<(i32, i32, i32)> = Vec::new();

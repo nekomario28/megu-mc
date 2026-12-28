@@ -21055,11 +21055,9 @@ const BANNER_PATTERN_REGISTRY: &[&str] = &[
 /// Captured login streams preserve their numeric IDs on pack overlays;
 /// synthesized streams use the registry builder's order instead.
 fn live_banner_pattern_order() -> Arc<[String]> {
-    type BannerOrder = (u64, Arc<[String]>);
-    static ORDER: OnceLock<Mutex<BannerOrder>> = OnceLock::new();
     let revision = content_revision();
-    let mut cached = ORDER
-        .get_or_init(|| Mutex::new((u64::MAX, Arc::default())))
+    let mut cached = server_stores_root()
+        .live_banner_pattern_order
         .lock_unpoison();
     if cached.0 != revision {
         let vanilla_loaded = vanilla_datapack_loaded();

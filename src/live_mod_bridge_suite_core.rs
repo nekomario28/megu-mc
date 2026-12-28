@@ -40,13 +40,7 @@ struct LiveServerPerfBridge {
 
 #[cfg(feature = "mod-suite")]
 fn live_server_perf_bridge() -> &'static Mutex<LiveServerPerfBridge> {
-    static BRIDGE: OnceLock<Mutex<LiveServerPerfBridge>> = OnceLock::new();
-    BRIDGE.get_or_init(|| {
-        Mutex::new(LiveServerPerfBridge {
-            velocity: megu_core::server_perf_governors::VelocityViewGovernor::new(10),
-            crowd: megu_core::server_perf_governors::CrowdTickGuard::default(),
-        })
-    })
+    &mod_suite_stores_root().live_server_perf_bridge
 }
 
 /// Select the current tick's outgoing chunks, keeping forward Elytra reach.

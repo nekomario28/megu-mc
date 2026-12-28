@@ -44,8 +44,7 @@ fn live_mod_class_members(jar: &[u8]) -> Result<Vec<(String, Vec<u8>)>, &'static
 /// runs (or a test installs a suite) every surface is inert.
 #[cfg(feature = "mod-suite")]
 fn live_mod_suite() -> &'static Mutex<LiveModSuite> {
-    static SUITE: OnceLock<Mutex<LiveModSuite>> = OnceLock::new();
-    SUITE.get_or_init(|| Mutex::new(LiveModSuite::new()))
+    &mod_suite_stores_root().live_mod_suite
 }
 
 #[cfg(feature = "mod-suite")]

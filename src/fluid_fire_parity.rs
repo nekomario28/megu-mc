@@ -1235,10 +1235,7 @@ mod fluid_fire_parity_world_tests {
         let old_backoff = std::mem::take(&mut *backoff().lock_unpoison());
         let old_forced =
             std::mem::take(&mut *forceloaded());
-        let old_owner = std::mem::replace(
-            &mut *generated_fluid_owner().lock_unpoison(),
-            GeneratedFluidOwner::new(),
-        );
+        let old_owner = std::mem::take(&mut *dim_fluid_owners().lock_unpoison());
         let old_tick = TICK.swap(1, Ordering::Relaxed);
         let old_index = TICK_IDX.swap(0, Ordering::Relaxed);
         let (old_hot, old_warm) = test_region();
@@ -1283,7 +1280,7 @@ mod fluid_fire_parity_world_tests {
         water_queues().restore_dim(DimId::Overworld, old_queue);
         *backoff().lock_unpoison() = old_backoff;
         *forceloaded() = old_forced;
-        *generated_fluid_owner().lock_unpoison() = old_owner;
+        *dim_fluid_owners().lock_unpoison() = old_owner;
         WATERLOGGED_DEFER.with(|v| v.borrow_mut().clear());
         TICK.store(old_tick, Ordering::Relaxed);
         TICK_IDX.store(old_index, Ordering::Relaxed);
@@ -1300,10 +1297,7 @@ mod fluid_fire_parity_world_tests {
         let old_backoff = std::mem::take(&mut *backoff().lock_unpoison());
         let old_forced =
             std::mem::take(&mut *forceloaded());
-        let old_owner = std::mem::replace(
-            &mut *generated_fluid_owner().lock_unpoison(),
-            GeneratedFluidOwner::new(),
-        );
+        let old_owner = std::mem::take(&mut *dim_fluid_owners().lock_unpoison());
         let old_tick = TICK.swap(1, Ordering::Relaxed);
         let old_index = TICK_IDX.swap(0, Ordering::Relaxed);
         let (old_hot, old_warm) = test_region();
@@ -1367,7 +1361,7 @@ mod fluid_fire_parity_world_tests {
         lava_queues().restore_dim(DimId::Overworld, old_queue);
         *backoff().lock_unpoison() = old_backoff;
         *forceloaded() = old_forced;
-        *generated_fluid_owner().lock_unpoison() = old_owner;
+        *dim_fluid_owners().lock_unpoison() = old_owner;
         WATERLOGGED_DEFER.with(|v| v.borrow_mut().clear());
         TICK.store(old_tick, Ordering::Relaxed);
         TICK_IDX.store(old_index, Ordering::Relaxed);
@@ -1397,10 +1391,7 @@ mod fluid_fire_parity_world_tests {
         let _guard = crate::world_guard();
         let reg = breg().expect("registry");
         let dim = DimId::Overworld;
-        let old_owner = std::mem::replace(
-            &mut *generated_fluid_owner().lock_unpoison(),
-            GeneratedFluidOwner::new(),
-        );
+        let old_owner = std::mem::take(&mut *dim_fluid_owners().lock_unpoison());
         let (x, y, z) = (5280, 150, 5280);
         let mut cells = Cells::new();
         for dx in -1..=1 {
@@ -1467,7 +1458,7 @@ mod fluid_fire_parity_world_tests {
             reg.name_of(block_at_dim(dim, x + 1, y, z)),
             "minecraft:cobblestone"
         );
-        *generated_fluid_owner().lock_unpoison() = old_owner;
+        *dim_fluid_owners().lock_unpoison() = old_owner;
         WATERLOGGED_DEFER.with(|v| v.borrow_mut().clear());
     }
 

@@ -80,8 +80,7 @@ const LIVE_MAGIC_MAX_PLAYERS: usize = 1024;
 
 #[cfg(feature = "mod-suite")]
 fn live_magic_state() -> &'static Mutex<LiveMagicState> {
-    static MAGIC: OnceLock<Mutex<LiveMagicState>> = OnceLock::new();
-    MAGIC.get_or_init(|| Mutex::new(LiveMagicState::default()))
+    &mod_suite_stores_root().live_magic_state
 }
 
 #[cfg(feature = "mod-suite")]

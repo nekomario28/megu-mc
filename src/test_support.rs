@@ -299,11 +299,8 @@ pub(crate) struct WorldStateSnapshot {
     scheduled_blocks: crate::scheduled_ticks::ScheduledTicks,
     tick_idx: u64,
     block_tick_order: i64,
-    /// The Overworld owner is only parked when a test already forced it into existence: a
-    /// snapshot must not initialize a store the suite never touched.
-    generated_fluids: Option<crate::GeneratedFluidOwner>,
     dim_generated_fluids:
-        Option<std::collections::HashMap<crate::worldgen::DimId, crate::GeneratedFluidOwner>>,
+        std::collections::HashMap<crate::worldgen::DimId, crate::GeneratedFluidOwner>,
     unified_block_entities: crate::BlockEntityStore,
     entity_containers: std::collections::HashMap<crate::EntityContainerKey, crate::SlotMap>,
     generated_content: crate::generated_content::Content,
@@ -351,15 +348,8 @@ impl WorldStateSnapshot {
         );
         let tick_idx = crate::TICK_IDX.swap(0, Ordering::Relaxed);
         let block_tick_order = crate::BLOCK_TICK_ORDER.swap(0, Ordering::Relaxed);
-        let generated_fluids = crate::GENERATED_FLUID_OWNER.get().map(|owner| {
-            std::mem::replace(
-                &mut *owner.lock_unpoison(),
-                crate::GeneratedFluidOwner::new(),
-            )
-        });
-        let dim_generated_fluids = crate::DIM_GENERATED_FLUID_OWNERS.get().map(|owners| {
-            std::mem::take(&mut *owners.lock_unpoison())
-        });
+        let dim_generated_fluids =
+            std::mem::take(&mut *crate::dim_fluid_owners().lock_unpoison());
         let unified_block_entities = std::mem::take(
             &mut *crate::unified_block_entities()
                 .lock_unpoison(),
@@ -388,7 +378,6 @@ impl WorldStateSnapshot {
             scheduled_blocks,
             tick_idx,
             block_tick_order,
-            generated_fluids,
             dim_generated_fluids,
             unified_block_entities,
             entity_containers,
@@ -453,16 +442,8 @@ impl std::ops::Drop for WorldStateSnapshot {
         );
         crate::TICK_IDX.store(self.tick_idx, Ordering::Relaxed);
         crate::BLOCK_TICK_ORDER.store(self.block_tick_order, Ordering::Relaxed);
-        if let Some(owner) = crate::GENERATED_FLUID_OWNER.get() {
-            *owner.lock_unpoison() = self
-                .generated_fluids
-                .take()
-                .unwrap_or_else(crate::GeneratedFluidOwner::new);
-        }
-        if let Some(owners) = crate::DIM_GENERATED_FLUID_OWNERS.get() {
-            *owners.lock_unpoison() =
-                self.dim_generated_fluids.take().unwrap_or_default();
-        }
+        *crate::dim_fluid_owners().lock_unpoison() =
+            std::mem::take(&mut self.dim_generated_fluids);
         *crate::unified_block_entities()
             .lock_unpoison() = std::mem::take(&mut self.unified_block_entities);
         *crate::entity_containers()

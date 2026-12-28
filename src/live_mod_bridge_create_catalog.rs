@@ -273,8 +273,7 @@ struct LiveMachineCatalog {
 
 #[cfg(feature = "mod-suite")]
 fn live_machine_catalog() -> &'static Mutex<LiveMachineCatalog> {
-    static CATALOG: OnceLock<Mutex<LiveMachineCatalog>> = OnceLock::new();
-    CATALOG.get_or_init(|| Mutex::new(LiveMachineCatalog::default()))
+    &mod_suite_stores_root().live_machine_catalog
 }
 
 #[cfg(feature = "mod-suite")]
@@ -776,8 +775,7 @@ type FactoryPos = create_adapter::factory::DimBlockPos;
 
 #[cfg(feature = "mod-suite")]
 fn live_create_state() -> &'static Mutex<Option<LiveCreateRuntime>> {
-    static RT: OnceLock<Mutex<Option<LiveCreateRuntime>>> = OnceLock::new();
-    RT.get_or_init(|| Mutex::new(None))
+    &mod_suite_stores_root().live_create_state
 }
 
 #[cfg(feature = "mod-suite")]

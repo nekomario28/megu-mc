@@ -742,13 +742,9 @@ fn generated_dispatcher_fixture() {
                 worldgen::take_generated_fluid_ticks().is_empty(),
                 "dispatcher did not drain published fluids"
             );
-            GENERATED_FLUID_OWNER
-                .get()
-                .unwrap()
-                .lock()
-                .unwrap()
-                .queue
-                .collect(now, 65536, |_| true)
+            with_fluid_owner(DimId::Overworld, |owner| {
+                owner.queue.collect(now, 65536, |_| true)
+            })
         } else {
             scheduled_block_tick();
             assert!(
@@ -824,7 +820,7 @@ struct WorldSnapshot {
     forced: HashSet<(i32, i32)>,
     region: crate::RegionSets,
     scheduled_blocks: scheduled_ticks::ScheduledTicks,
-    generated_fluids: Option<GeneratedFluidOwner>,
+    generated_fluids: HashMap<DimId, GeneratedFluidOwner>,
     unified_block_entities: BlockEntityStore,
     entity_containers: HashMap<EntityContainerKey, SlotMap>,
     generated_leaves: Vec<worldgen::GeneratedTick>,
@@ -849,9 +845,7 @@ impl WorldSnapshot {
             &mut *block_ticks().lock_unpoison(),
             scheduled_ticks::ScheduledTicks::new(),
         );
-        let generated_fluids = GENERATED_FLUID_OWNER.get().map(|owner| {
-            std::mem::replace(&mut *owner.lock_unpoison(), GeneratedFluidOwner::new())
-        });
+        let generated_fluids = std::mem::take(&mut *dim_fluid_owners().lock_unpoison());
         let unified_block_entities = std::mem::take(&mut *unified_block_entities().lock_unpoison());
         let entity_containers = std::mem::take(&mut *entity_containers().lock_unpoison());
         // Park the worldgen leaf backlog alongside `block_ticks`: the next
@@ -894,12 +888,7 @@ impl std::ops::Drop for WorldSnapshot {
             &mut self.scheduled_blocks,
             scheduled_ticks::ScheduledTicks::new(),
         );
-        if let Some(owner) = GENERATED_FLUID_OWNER.get() {
-            *owner.lock_unpoison() = self
-                .generated_fluids
-                .take()
-                .unwrap_or_else(GeneratedFluidOwner::new);
-        }
+        *dim_fluid_owners().lock_unpoison() = std::mem::take(&mut self.generated_fluids);
         *unified_block_entities().lock_unpoison() =
             std::mem::take(&mut self.unified_block_entities);
         *entity_containers().lock_unpoison() =
@@ -3570,10 +3559,7 @@ fn water_spread_trace_is_stable_across_the_scheduler_migration() {
         &mut *block_ticks().lock_unpoison(),
         scheduled_ticks::ScheduledTicks::new(),
     );
-    let old_fluid_owner = std::mem::replace(
-        &mut *generated_fluid_owner().lock_unpoison(),
-        GeneratedFluidOwner::new(),
-    );
+    let old_fluid_owner = std::mem::take(&mut *dim_fluid_owners().lock_unpoison());
     let old_tick = TICK.swap(1, Ordering::Relaxed);
     let old_index = TICK_IDX.swap(0, Ordering::Relaxed);
     let (old_hot, old_warm) = test_region();
@@ -3634,7 +3620,7 @@ fn water_spread_trace_is_stable_across_the_scheduler_migration() {
     *backoff().lock_unpoison() = old_backoff;
     *forceloaded() = old_forced;
     *block_ticks().lock_unpoison() = old_block_ticks;
-    *generated_fluid_owner().lock_unpoison() = old_fluid_owner;
+    *dim_fluid_owners().lock_unpoison() = old_fluid_owner;
     TICK.store(old_tick, Ordering::Relaxed);
     TICK_IDX.store(old_index, Ordering::Relaxed);
     set_test_region(old_hot, old_warm);
@@ -3744,10 +3730,7 @@ fn lava_spread_trace_is_stable_across_the_scheduler_migration() {
     let old_lavas = std::mem::take(&mut *lavas());
     let old_lava_queue = lava_queues().take_dim(DimId::Overworld);
     let old_backoff = std::mem::take(&mut *backoff().lock_unpoison());
-    let old_fluid_owner = std::mem::replace(
-        &mut *generated_fluid_owner().lock_unpoison(),
-        GeneratedFluidOwner::new(),
-    );
+    let old_fluid_owner = std::mem::take(&mut *dim_fluid_owners().lock_unpoison());
     let old_forced = std::mem::take(&mut *forceloaded());
     let old_tick = TICK.swap(1, Ordering::Relaxed);
     let old_index = TICK_IDX.swap(0, Ordering::Relaxed);
@@ -3792,7 +3775,7 @@ fn lava_spread_trace_is_stable_across_the_scheduler_migration() {
     *lavas() = old_lavas;
     lava_queues().restore_dim(DimId::Overworld, old_lava_queue);
     *backoff().lock_unpoison() = old_backoff;
-    *generated_fluid_owner().lock_unpoison() = old_fluid_owner;
+    *dim_fluid_owners().lock_unpoison() = old_fluid_owner;
     *forceloaded() = old_forced;
     TICK.store(old_tick, Ordering::Relaxed);
     TICK_IDX.store(old_index, Ordering::Relaxed);

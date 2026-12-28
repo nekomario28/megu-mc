@@ -136,8 +136,7 @@ fn cull_chunk_light(packet: &mut Vec<u8>, dim: DimId) {
 }
 
 fn chunk_packet_cache() -> &'static Mutex<connection_limits::ChunkPacketCache> {
-    static CACHE: OnceLock<Mutex<connection_limits::ChunkPacketCache>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(connection_limits::ChunkPacketCache::new()))
+    &server_stores_root().chunk_packet_cache
 }
 
 /// FNV-1a combine step, matching `map_chunk_sig`'s combiner.

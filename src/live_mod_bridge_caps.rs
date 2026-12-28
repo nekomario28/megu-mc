@@ -43,8 +43,7 @@ fn live_mod_item_in_tag(_item: i64, _tag: &str) -> bool {
 /// per-mod glue. Poison-tolerant like every live bridge singleton.
 #[cfg(feature = "mod-suite")]
 fn live_cap_bus() -> &'static Mutex<BlockCapabilityBus> {
-    static BUS: OnceLock<Mutex<BlockCapabilityBus>> = OnceLock::new();
-    BUS.get_or_init(|| Mutex::new(BlockCapabilityBus::new()))
+    &mod_suite_stores_root().live_cap_bus
 }
 
 #[cfg(feature = "mod-suite")]
@@ -74,8 +73,7 @@ struct LiveCapState {
 
 #[cfg(feature = "mod-suite")]
 fn live_cap_state() -> &'static Mutex<LiveCapState> {
-    static STATE: OnceLock<Mutex<LiveCapState>> = OnceLock::new();
-    STATE.get_or_init(|| Mutex::new(LiveCapState::default()))
+    &mod_suite_stores_root().live_cap_state
 }
 
 /// Canonical `BlockCoord` for a world cell: vanilla dims keep their

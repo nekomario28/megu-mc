@@ -593,8 +593,7 @@ const MAX_PORTAL_ENDPOINTS: usize = 4096;
 /// so one destination frame can appear in several confirmed pairs.
 #[cfg(all(feature = "mod-suite", feature = "create-offload"))]
 fn aeronautics_portal_endpoint_gates() -> &'static Mutex<HashMap<AeronauticsPortalCellKey, Vec<u64>>> {
-    static ENDPOINTS: OnceLock<Mutex<HashMap<AeronauticsPortalCellKey, Vec<u64>>>> = OnceLock::new();
-    ENDPOINTS.get_or_init(|| Mutex::new(HashMap::new()))
+    &mod_suite_stores_root().aeronautics_portal_endpoint_gates
 }
 
 /// Vertical-aperture geometry for one scanned nether-portal interior. For an
