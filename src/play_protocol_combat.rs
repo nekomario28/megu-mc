@@ -309,9 +309,7 @@ fn creeper_flint_ignite_interact(me: &Arc<Client>, target: i32, slot: i16) -> bo
         inventory_slot_resync(me, slot);
     }
     let (x, y, z, ..) = mobs()
-        .lock_unpoison()
-        .iter()
-        .find(|m| m.eid == target)
+        .lock_unpoison().get(target)
         .map(|m| *m.pos.lock_unpoison())
         .unwrap_or((0.0, 0.0, 0.0, 0.0, 0.0));
     let sound_dim = *me.dim_guard();
@@ -993,9 +991,7 @@ fn play_c2s_use_entity_interact(
         .unwrap_or((0, 0, Vec::new()))
         .0;
     let target_mob = mobs()
-        .lock_unpoison()
-        .iter()
-        .find(|m| m.eid == target)
+        .lock_unpoison().get(target)
         .cloned();
     if is_shear_tool(held_it) && !is_merchant {
         if let Some(mob) = target_mob.as_ref() {

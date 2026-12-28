@@ -2335,9 +2335,7 @@ fn run_effect_command_parity(args: &[&str], me: Option<&Arc<Client>>) -> String 
             let mut applied: Vec<(i32, Vec<u8>)> = Vec::new();
             for eid in &mob_eids {
                 let mob = mobs()
-                    .lock_unpoison()
-                    .iter()
-                    .find(|m| m.eid == *eid)
+                    .lock_unpoison().get(*eid)
                     .cloned();
                 let Some(mob) = mob else { continue };
                 // Vanilla `EffectCommands.giveEffect`: only `LivingEntity`
@@ -2557,9 +2555,7 @@ fn run_effect_command_parity(args: &[&str], me: Option<&Arc<Client>>) -> String 
                     }
                     if Some(id) == name_to_effect("minecraft:health_boost") {
                         let mob_opt = mobs()
-                            .lock_unpoison()
-                            .iter()
-                            .find(|m| m.eid == *eid)
+                            .lock_unpoison().get(*eid)
                             .cloned();
                         if let Some(m) = mob_opt {
                             let max_hp = (attr_effective_of(
@@ -10511,7 +10507,7 @@ fn spreadplayers_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) 
         return USAGE.into();
     }
     let cls = client_snapshot();
-    let mob_snap = mobs().lock_unpoison().clone();
+    let mob_snap = mobs().lock_unpoison().to_vec();
     let mut targets: Vec<SpreadTarget> = Vec::new();
     for token in &args[idx..] {
         for eid in resolve_selector(token, me) {
@@ -12211,9 +12207,7 @@ fn run_loot_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> St
                             let Some(eq_slot) = mob_eq_slot else { continue };
                             let Some(st) = items.first().filter(|_| limit > 0) else { continue };
                             let mob = mobs()
-                                .lock_unpoison()
-                                .iter()
-                                .find(|m| m.eid == mob_eid)
+                                .lock_unpoison().get(mob_eid)
                                 .cloned();
                             let Some(mob) = mob else { continue };
                             let spec_name = entity_spec_by_id(mob.etype)
@@ -13945,8 +13939,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
             };
             for t in targets {
                 if let Some(eid) = t.strip_prefix("m:").and_then(|e| e.parse::<i32>().ok()) {
-                    let info = mobs().lock_unpoison().iter()
-                        .find(|m| m.eid == eid)
+                    let info = mobs().lock_unpoison().get(eid)
                         .map(|m| (m.etype, *m.pos.lock_unpoison()));
                     if let Some((et, (mx, my, mz, ..))) = info { kill_mob_memory_credit(eid, et, mx, my, mz); }
                     killed += 1;
@@ -15195,9 +15188,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                             {
                                 let Some(eq_slot) = mob_eq_slot else { continue };
                                 let mob = mobs()
-                                    .lock_unpoison()
-                                    .iter()
-                                    .find(|m| m.eid == mob_eid)
+                                    .lock_unpoison().get(mob_eid)
                                     .cloned();
                                 let Some(mob) = mob else { continue };
                                 let spec_name = entity_spec_by_id(mob.etype)
@@ -15310,9 +15301,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                                     t.strip_prefix("m:").and_then(|s| s.parse::<i32>().ok())
                                 {
                                     let mob = mobs()
-                                        .lock_unpoison()
-                                        .iter()
-                                        .find(|m| m.eid == mob_eid)
+                                        .lock_unpoison().get(mob_eid)
                                         .cloned();
                                     let Some(mob) = mob else { continue };
                                     let spec_name = entity_spec_by_id(mob.etype)
@@ -17618,7 +17607,7 @@ mod p5f_parity_tests {
     /// behind would be selected as one of this fixture's targets — and without the
     /// vanilla data every entity is registered `MISC` (persistent), so the
     /// despawn sweep never clears such a leftover.
-    struct LiveMobs(Vec<Arc<Mob>>);
+    struct LiveMobs(MobStore);
 
     impl LiveMobs {
         fn take() -> Self {
@@ -18024,9 +18013,7 @@ mod p5f_parity_tests {
         let zeid = mobs().lock_unpoison().last().unwrap().eid;
         assert_eq!(p5f_run(&ctx, "/tp @e[type=zombie] p5f-b"), "Teleported 1 target(s)");
         let zombie = mobs()
-            .lock_unpoison()
-            .iter()
-            .find(|m| m.eid == zeid)
+            .lock_unpoison().get(zeid)
             .cloned()
             .unwrap();
         let zp = *zombie.pos.lock_unpoison();

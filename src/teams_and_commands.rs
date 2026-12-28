@@ -4251,7 +4251,7 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
                 .passengers_of(mob.eid)
                 .to_vec();
             if !passenger_ids.is_empty() {
-                let live_mobs = mobs().lock_unpoison().clone();
+                let live_mobs = mobs().lock_unpoison().to_vec();
                 let live_clients = client_snapshot();
                 let mut plist = Vec::with_capacity(passenger_ids.len());
                 for pid in passenger_ids {
@@ -8066,9 +8066,7 @@ fn damage_attacker_name(eid: &str, cls_snap: &[Arc<Client>]) -> Option<String> {
     if let Some(raw) = eid.strip_prefix("m:") {
         let e = raw.parse::<i32>().ok()?;
         let etype = mobs()
-            .lock_unpoison()
-            .iter()
-            .find(|m| m.eid == e)
+            .lock_unpoison().get(e)
             .map(|m| m.etype)?;
         Some(
             entity_spec_by_id(etype)
@@ -8506,9 +8504,7 @@ fn run_damage_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> 
     }
     for (eid, amt) in mob_hits {
         let mob = mobs()
-            .lock_unpoison()
-            .iter()
-            .find(|m| m.eid == eid)
+            .lock_unpoison().get(eid)
             .cloned();
         if let Some(m) = mob {
             // OPS-SRE `pet_friendly_fire` gate: a player-issued `/damage` on a
@@ -8915,9 +8911,7 @@ fn run_attribute_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
         return format!("Entity {who} does not have attribute {aname}");
     }
     if let Some(eid) = key.strip_prefix("e:").and_then(|s| s.parse::<i32>().ok()) {
-        let mob_name = mobs().lock_unpoison()
-            .iter()
-            .find(|m| m.eid == eid)
+        let mob_name = mobs().lock_unpoison().get(eid)
             .and_then(|m| entity_spec_by_id(m.etype))
             .map(|spec| spec.name);
         if attr == "generic.flying_speed"
@@ -9065,7 +9059,7 @@ fn run_attribute_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
             if attr == "generic.max_health" {
                 let eff_max = (attr_effective_of(&key, &attr) as f32).max(1.0);
                 if let Some(eid) = key.strip_prefix("e:").and_then(|s| s.parse::<i32>().ok()) {
-                    let mob = mobs().lock_unpoison().iter().find(|m| m.eid == eid).cloned();
+                    let mob = mobs().lock_unpoison().get(eid).cloned();
                     if let Some(mob) = mob {
                         let mut hp = mob.hp.lock_unpoison();
                         if *hp > eff_max {
@@ -14433,7 +14427,7 @@ mod parity_51_gr_tests {
     /// than the size of the suite that ran before it.
     struct P51Entities {
         clients: Vec<Arc<Client>>,
-        mobs: Vec<Arc<Mob>>,
+        mobs: MobStore,
     }
 
     impl P51Entities {

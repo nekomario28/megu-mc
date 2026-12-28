@@ -296,9 +296,7 @@ fn mob_bucket_capture_interact(client: &Client, target: i32, slot: i16) -> bool 
         return false;
     }
     let mob = mobs()
-        .lock_unpoison()
-        .iter()
-        .find(|mob| mob.eid == target)
+        .lock_unpoison().get(target)
         .cloned();
     let Some(mob) = mob else { return false };
     if *mob.hp.lock_unpoison() <= 0.0 {
@@ -388,9 +386,7 @@ fn leash_name_tag_interact(client: &Client, target: i32, slot: i16) -> bool {
         return true;
     }
     let mob = mobs()
-        .lock_unpoison()
-        .iter()
-        .find(|m| m.eid == target)
+        .lock_unpoison().get(target)
         .cloned();
     let Some(mob) = mob else { return false };
     let held_by_player = entity_tethers()

@@ -713,9 +713,9 @@ struct Mob {
     /// non-fluid branch's friction does the same thing in vanilla.
     vel: Mutex<[f64; 3]>,
 }
-static MOBS: OnceLock<Mutex<Vec<Arc<Mob>>>> = OnceLock::new();
-fn mobs() -> &'static Mutex<Vec<Arc<Mob>>> {
-    MOBS.get_or_init(|| Mutex::new(Vec::new()))
+static MOBS: OnceLock<Mutex<MobStore>> = OnceLock::new();
+fn mobs() -> &'static Mutex<MobStore> {
+    MOBS.get_or_init(|| Mutex::new(MobStore::default()))
 }
 
 /// Hasher for the per-entity side tables, which are all keyed by the 4-byte
@@ -5504,11 +5504,9 @@ fn retire_mob_side_tables(eid: i32, _etype: i64, keep_death_context: bool) {
 
 fn remove_live_mob(eid: i32) -> Option<(Arc<Mob>, Option<LiveMobState>)> {
     let mut mobs = mobs().lock_unpoison();
-    let index = mobs.iter().position(|mob| mob.eid == eid)?;
-    let state = live_mob_states()
-        .remove(&eid);
-    let mob = mobs.remove(index);
-    shrink_if_sparse(&mut mobs);
+    let mob = mobs.remove_by_eid(eid)?;
+    let state = live_mob_states().remove(&eid);
+    mobs.shrink_if_sparse();
     drop(mobs);
     // The registry prune reads this: a mob left the list, so its side-table rows
     // must be swept on the next `mob_tick`.
@@ -5536,14 +5534,18 @@ fn remove_live_mob(eid: i32) -> Option<(Arc<Mob>, Option<LiveMobState>)> {
 fn convert_live_mob(mob: &Mob, dim: DimId, etype: i64) -> Option<Arc<Mob>> {
     let pos = *mob.pos.lock_unpoison();
     let mut mobs = mobs().lock_unpoison();
-    let slot = mobs.iter_mut().find(|entry| entry.eid == mob.eid)?;
+    if !mobs.contains_eid(mob.eid) {
+        return None;
+    }
     if *mob.hp.lock_unpoison() <= 0.0 {
         return None;
     }
     let spec = entity_spec_by_id(etype)?;
     let hp = default_mob_hp(spec.name);
     let fresh = new_live_mob(etype, dim, pos, hp, None);
-    *slot = fresh.clone();
+    if !mobs.replace_by_eid(mob.eid, fresh.clone()) {
+        return None;
+    }
     // `convertTo` is a `discard` + `addFreshEntity`: the old id leaves the live
     // set even though the slot is reused, so the prune has to run again.
     bump_mob_death_epoch();
@@ -9197,9 +9199,7 @@ fn saddle_mob_interact(client: &Client, target: i32, slot: i16) -> bool {
         return false;
     }
     let mob = mobs()
-        .lock_unpoison()
-        .iter()
-        .find(|m| m.eid == target)
+        .lock_unpoison().get(target)
         .cloned();
     let Some(mob) = mob else { return false };
     let Some(spec_name) = entity_spec_by_id(mob.etype).map(|spec| spec.name) else {
@@ -25159,7 +25159,7 @@ fn falling_tick() {
                 }
             }
         }
-        let mobs_snap: Vec<Arc<Mob>> = mobs().lock_unpoison().clone();
+        let mobs_snap: Vec<Arc<Mob>> = mobs().lock_unpoison().to_vec();
         for m in mobs_snap {
             if m.dim != dim {
                 continue;
@@ -38759,7 +38759,7 @@ mod sky_tower_parity_tests {
         entity_containers: HashMap<EntityContainerKey, HashMap<i16, Stack>>,
         drops: Vec<Drop>,
         drop_dims: HashMap<i32, DimId>,
-        mobs: Vec<Arc<Mob>>,
+        mobs: MobStore,
         clients: Vec<Arc<Client>>,
         arrows: Vec<Arrow>,
         entity_dims: HashMap<i32, DimId>,
@@ -39034,7 +39034,7 @@ mod sky_tower_parity_tests {
             mob_snap_y(&dying, &mut pos);
         }
         assert!(
-            !mobs().lock_unpoison().iter().any(|m| m.eid == dying.eid),
+            !mobs().lock_unpoison().contains_eid(dying.eid),
             "a lethal landing must route through environmental death immediately"
         );
 
@@ -39410,7 +39410,7 @@ mod mineshaft_runtime_tests {
         unified: BlockEntityStore,
         entity_containers: HashMap<EntityContainerKey, HashMap<i16, Stack>>,
         drops: Vec<Drop>,
-        mobs: Vec<Arc<Mob>>,
+        mobs: MobStore,
         clients: Vec<Arc<Client>>,
         forced: HashSet<(i32, i32)>,
         generated: generated_content::Content,
@@ -46450,7 +46450,7 @@ mod entity_ticking_window_tests {
     /// and no other fixture owns these.
     struct WindowFixture {
         clients: Vec<Arc<Client>>,
-        mobs: Vec<Arc<Mob>>,
+        mobs: MobStore,
         forced: HashSet<(i32, i32)>,
         tick: u64,
         raining: u64,
@@ -46636,7 +46636,7 @@ mod entity_ticking_window_tests {
         let (me, _peer) = player(9_604, DimId::Overworld, (0.5, 64.0, 0.5));
         *clients().lock_unpoison() = vec![me];
         *mobs().lock_unpoison() =
-            vec![near.clone(), distant.clone(), elsewhere.clone()];
+            vec![near.clone(), distant.clone(), elsewhere.clone()].into();
         refresh_hot();
         mob_tick();
 
@@ -46686,7 +46686,7 @@ mod entity_ticking_window_tests {
             ignite_mob(eid, 40);
         }
         *mobs().lock_unpoison() =
-            vec![near.clone(), distant.clone(), elsewhere.clone()];
+            vec![near.clone(), distant.clone(), elsewhere.clone()].into();
         let (me, _peer) = player(9_614, DimId::Overworld, (0.5, 64.0, 0.5));
         let players = [LiveMobPlayer::new(&me)];
         run_fire_and_persistence(&EntityTickingWindow::new(&players));
@@ -46719,7 +46719,7 @@ mod entity_ticking_window_tests {
 
         let distant = cow(9_621, DimId::Overworld, chunk_edge(far_chunk), 120.0, 0.5);
         ignite_mob(9_621, 40);
-        *mobs().lock_unpoison() = vec![distant.clone()];
+        *mobs().lock_unpoison() = vec![distant.clone()].into();
         let (me, _peer) = player(9_622, DimId::Overworld, (0.5, 64.0, 0.5));
         let players = [LiveMobPlayer::new(&me)];
 

@@ -6176,7 +6176,7 @@ fn gp2_nightly_hostiles_spawn_packs_and_stop_at_the_cap() {
             ));
         }
     }
-    let inserted: Vec<Arc<Mob>> = mobs().lock_unpoison().clone();
+    let inserted: Vec<Arc<Mob>> = mobs().lock_unpoison().to_vec();
     let mut placed = Vec::new();
     for mob in &inserted {
         let (mx, my, mz, ..) = *mob.pos.lock_unpoison();
@@ -6229,7 +6229,7 @@ fn gp2_nightly_hostiles_spawn_packs_and_stop_at_the_cap() {
     *mobs().lock_unpoison() = vec![
         test_mob(20_000, creeper, (0.5, 64.0, 0.5), 20.0),
         test_mob(20_001, creeper, (0.5, 64.0, 0.5), 20.0),
-    ];
+    ].into();
     let expected_rng = world_rng_state_after(pack_seed, 0);
     world_rng::seed(pack_seed);
     let outcome = nightly_attempt_name(&try_nightly_monster_at(
@@ -6287,7 +6287,7 @@ fn gp2_nightly_hostiles_spawn_packs_and_stop_at_the_cap() {
         .collect();
     let mut scratch = SpawnTickScratch::default();
     spawn_nightly_hostile_scratch(driver_tick, DimId::Overworld, &mut scratch);
-    let pass_mobs: Vec<Arc<Mob>> = mobs().lock_unpoison().clone();
+    let pass_mobs: Vec<Arc<Mob>> = mobs().lock_unpoison().to_vec();
     if pass_mobs.len() > cap {
         failures.push(format!(
             "one monster below the cap let the pass reach {}",
@@ -6426,7 +6426,7 @@ fn gp2_nightly_hostiles_respect_player_distance_and_dimension() {
         (
             scratch.players_xyz,
             scratch.spawn_chunks,
-            mobs().lock_unpoison().clone(),
+            mobs().lock_unpoison().to_vec(),
         )
     };
 
@@ -6670,7 +6670,7 @@ fn gp2_nightly_monster_cap_uses_the_union_of_eligible_player_chunks() {
         *clients().lock_unpoison() =
             audience.iter().map(|(client, _)| client.clone()).collect();
         let cap = MobCategory::Monster.global_cap(expected_chunks as u32) as usize;
-        *mobs().lock_unpoison() = crowd(cap, zombie);
+        *mobs().lock_unpoison() = crowd(cap, zombie).into();
         let mut scratch = SpawnTickScratch::default();
         spawn_nightly_hostile_scratch(driver_tick, DimId::Overworld, &mut scratch);
         if scratch.spawn_chunks.len() != expected_chunks {
@@ -6701,7 +6701,7 @@ fn gp2_nightly_monster_cap_uses_the_union_of_eligible_player_chunks() {
     let light_sources = GenSources::new();
     let rules = OverworldSpawnRules::vanilla();
     let attempt = |living: Vec<Arc<Mob>>| {
-        *mobs().lock_unpoison() = living;
+        *mobs().lock_unpoison() = living.into();
         world_rng::seed(NIGHTLY_CELL_SPAWN_SEED);
         let outcome = nightly_attempt_name(&try_nightly_monster_at(
             DimId::Overworld,
@@ -6912,7 +6912,7 @@ fn gp2_nightly_placement_respects_support_and_entity_collision() {
         creeper,
         (f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5),
         20.0,
-    )];
+    )].into();
     DIFFICULTY.store(1, Ordering::Relaxed);
     RAINING.store(0, Ordering::Relaxed);
     THUNDERING.store(0, Ordering::Relaxed);
@@ -9498,7 +9498,7 @@ fn travel_4d_step(
 /// leave mobs or blocks behind for the next test.
 struct Travel4dWorld {
     world: HashMap<DimChunkKey, HashMap<u32, u32>>,
-    mobs: Vec<Arc<Mob>>,
+    mobs: MobStore,
     region: Region,
     clients: Vec<Arc<Client>>,
     tick: u64,
@@ -12228,7 +12228,7 @@ mod m53_mob_tick_perf_tests {
 
         let a = test_mob(93_001, cow_t, (0.5, 70.0, 0.5), 10.0);
         let b = test_mob(93_002, cow_t, (1.5, 70.0, 0.5), 10.0);
-        *mobs().lock_unpoison() = vec![a.clone(), b.clone()];
+        *mobs().lock_unpoison() = vec![a.clone(), b.clone()].into();
         // A row the previous world left for an id no live mob carries.
         mob_fall_distances()
             .insert(93_999, 3.0);
@@ -12265,7 +12265,7 @@ mod m53_mob_tick_perf_tests {
         // `b` dies and `c` spawns in the same tick, so the length is unchanged:
         // the eid fingerprint, not the count, is what catches it.
         let c = test_mob(93_003, cow_t, (2.5, 70.0, 0.5), 10.0);
-        *mobs().lock_unpoison() = vec![a.clone(), c.clone()];
+        *mobs().lock_unpoison() = vec![a.clone(), c.clone()].into();
         mob_fall_distances()
             .insert(93_002, 5.0);
         assert!(
@@ -12304,7 +12304,7 @@ mod m53_mob_tick_perf_tests {
         let (near, far) = (93_501, 93_502);
         let near_mob = test_mob(near, zombie_t, (0.5, 120.0, 0.5), 10.0);
         let far_mob = test_mob(far, zombie_t, (400.5, 120.0, 400.5), 10.0);
-        *mobs().lock_unpoison() = vec![near_mob.clone()];
+        *mobs().lock_unpoison() = vec![near_mob.clone()].into();
         for eid in [near, far] {
             // The pickup roll is a `finalizeSpawn` draw, so pin it: the test is
             // about the work buffer, not about the RNG.

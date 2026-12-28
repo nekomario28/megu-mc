@@ -516,7 +516,7 @@ mod bot_net2_tests {
     #[cfg(megu_vanilla_data)]
     struct BotNet2World {
         clients: Vec<Arc<Client>>,
-        mobs: Vec<Arc<Mob>>,
+        mobs: MobStore,
         states: EntityIntMap<LiveMobState>,
         world: HashMap<DimChunkKey, HashMap<u32, u32>>,
         region: Region,

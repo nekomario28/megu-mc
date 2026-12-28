@@ -1921,9 +1921,7 @@
             }
         });
         let cart = mobs()
-            .lock_unpoison()
-            .iter()
-            .find(|m| m.eid == cart_eid)
+            .lock_unpoison().get(cart_eid)
             .unwrap()
             .clone();
         let cart_pos = *cart.pos.lock_unpoison();
@@ -1936,9 +1934,7 @@
             "vehicle tick must register physics state for the cart"
         );
         let boat = mobs()
-            .lock_unpoison()
-            .iter()
-            .find(|m| m.eid == boat_eid)
+            .lock_unpoison().get(boat_eid)
             .unwrap()
             .clone();
         let boat_pos = *boat.pos.lock_unpoison();
@@ -2017,9 +2013,7 @@
             "pillager must fire a live arrow from inside mob_tick"
         );
         let phantom = mobs()
-            .lock_unpoison()
-            .iter()
-            .find(|m| m.eid == phantom_eid)
+            .lock_unpoison().get(phantom_eid)
             .unwrap()
             .clone();
         let p = *phantom.pos.lock_unpoison();

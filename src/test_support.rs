@@ -540,7 +540,7 @@ pub(crate) struct WorldOwnedEntityState {
     bobbers: Vec<crate::Bobber>,
     pearls: Vec<crate::Pearl>,
     primed: Vec<crate::Primed>,
-    mobs: Vec<std::sync::Arc<crate::Mob>>,
+    mobs: crate::MobStore,
     drop_dims: std::collections::HashMap<i32, crate::DimId>,
     entity_dims: std::collections::HashMap<i32, crate::DimId>,
     entity_sides: crate::EntitySideStore,

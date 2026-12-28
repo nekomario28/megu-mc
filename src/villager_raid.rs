@@ -7959,7 +7959,7 @@ fn live_raid_step() {
                 tracked.remove(&eid);
                 if live_raid_captains().lock_unpoison().remove(&eid).is_some() {
                     if let Some(banner) = name_to_item("ominous_banner") {
-                        let pos = mobs().lock_unpoison().iter().find(|mob| mob.eid == eid)
+                        let pos = mobs().lock_unpoison().get(eid)
                             .map(|mob| *mob.pos.lock_unpoison());
                         if let Some((x, y, z, ..)) = pos {
                             drop_spawn_in_dim(dim, DropSpawn {
@@ -11945,7 +11945,7 @@ mod villager_raid_tests {
     /// neighbouring tests see their own state back afterwards.
     struct LiveRaidFixture {
         clients: Vec<Arc<Client>>,
-        mob_list: Vec<Arc<Mob>>,
+        mob_list: MobStore,
         raids: Vec<(DimId, Raid)>,
         villagers: HashMap<i32, Villager>,
         panic_states: HashMap<i32, bool>,
@@ -13350,7 +13350,7 @@ mod p2_parity_village_tests {
         };
         struct Restore(
             Vec<Arc<Client>>,
-            Vec<Arc<Mob>>,
+            MobStore,
             u64,
             u64,
             SpecialSpawnState,
@@ -13430,7 +13430,7 @@ mod p2_parity_village_tests {
         };
         struct Restore(
             Vec<Arc<Client>>,
-            Vec<Arc<Mob>>,
+            MobStore,
             u64,
             u64,
             u64,
@@ -13947,7 +13947,7 @@ mod p2_parity_village_tests {
             let mut state = special_spawn_state().lock_unpoison();
             std::mem::take(&mut *state)
         };
-        struct Restore(Vec<Arc<Mob>>, u64, u64, u64, SpecialSpawnState);
+        struct Restore(MobStore, u64, u64, u64, SpecialSpawnState);
         impl std::ops::Drop for Restore {
             fn drop(&mut self) {
                 *mobs().lock_unpoison() = std::mem::take(&mut self.0);
@@ -14196,7 +14196,7 @@ mod p2_parity_village_tests {
             let mut state = special_spawn_state().lock_unpoison();
             std::mem::take(&mut *state)
         };
-        struct Restore(Vec<Arc<Client>>, Vec<Arc<Mob>>, u64, u8, u64, SpecialSpawnState);
+        struct Restore(Vec<Arc<Client>>, MobStore, u64, u8, u64, SpecialSpawnState);
         impl std::ops::Drop for Restore {
             fn drop(&mut self) {
                 *clients().lock_unpoison() = std::mem::take(&mut self.0);
@@ -15673,9 +15673,7 @@ mod villager_raid_interact_dispatch_tests {
 
         live_zombie_villager_cure_tick();
 
-        let zombie_still_present = mobs().lock_unpoison()
-            .iter()
-            .any(|mob| mob.eid == zombie_eid);
+        let zombie_still_present = mobs().lock_unpoison().contains_eid(zombie_eid);
         assert!(!zombie_still_present, "cured zombie villager must be removed cleanly");
         assert!(
             *zombie.hp.lock_unpoison() > 0.0,

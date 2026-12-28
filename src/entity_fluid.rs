@@ -1189,7 +1189,7 @@ mod entity_fluid_tests {
 
     struct FluidTestWorldSnapshot {
         world: HashMap<DimChunkKey, HashMap<u32, u32>>,
-        mobs: Vec<Arc<Mob>>,
+        mobs: MobStore,
         region: Region,
     }
 

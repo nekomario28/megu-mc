@@ -380,8 +380,7 @@ fn live_drain_pending_trade_orbs() {
         std::mem::take(&mut *queue)
     };
     let live_mobs: Vec<Arc<Mob>> = mobs()
-        .lock_unpoison()
-        .clone();
+        .lock_unpoison().to_vec();
     for (uuid, orb) in pending {
         let Some(mob) = live_mobs
             .iter()

@@ -1509,9 +1509,7 @@ fn end_gateway_warp(me: &Arc<Client>, gateway: (i32, i32, i32)) -> (f64, f64, f6
     let vehicle = vehicle_of(me.eid);
     if let Some(v) = vehicle {
         if let Some(mob) = mobs()
-            .lock_unpoison()
-            .iter()
-            .find(|m| m.eid == v)
+            .lock_unpoison().get(v)
             .cloned()
         {
             *mob.pos.lock_unpoison() = (ex, ey, ez, yaw, pitch);

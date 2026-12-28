@@ -2441,7 +2441,7 @@ fn spin_attack_step() {
     if armed.is_empty() {
         return;
     }
-    let live_mobs = mobs().lock_unpoison().clone();
+    let live_mobs = mobs().lock_unpoison().to_vec();
     let mut mob_dead: Vec<(i32, i64, f64, f64, f64)> = Vec::new();
     for spinner in armed {
         let dim = *spinner.dim_guard();
@@ -4088,7 +4088,7 @@ fn loot_participant(eid: i32) -> (Option<String>, bool) {
     if clients().lock_unpoison().iter().any(|client| client.eid == eid) {
         return (name_to_etype("player").and_then(loot_entity_type), true);
     }
-    let mob = mobs().lock_unpoison().iter().find(|mob| mob.eid == eid).cloned();
+    let mob = mobs().lock_unpoison().get(eid).cloned();
     (mob.and_then(|mob| loot_entity_type(mob.etype)), false)
 }
 
@@ -8071,9 +8071,7 @@ fn dragon_combat_part_for_attacker(mob: &Mob, cause_eid: Option<i32>) -> DragonC
             [px, py, pz]
         })
         .or_else(|| {
-            mobs().lock_unpoison()
-                .iter()
-                .find(|m| m.eid == attacker_eid)
+            mobs().lock_unpoison().get(attacker_eid)
                 .map(|m| {
                     let (mx, my, mz, ..) = *m.pos.lock_unpoison();
                     [mx, my, mz]
@@ -8706,9 +8704,7 @@ fn sonic_boom_velocity(
 ) -> Option<Vec<u8>> {
     let head_y = cause
         .and_then(|eid| {
-            mobs().lock_unpoison()
-                .iter()
-                .find(|mob| mob.eid == eid)
+            mobs().lock_unpoison().get(eid)
                 .map(|mob| f64::from(entity_eye_height_1211(mob.etype)))
         })
         .unwrap_or(0.0);
@@ -9865,9 +9861,7 @@ fn live_mob_etype(eid: i32) -> Option<i64> {
     if eid < 0 {
         return None;
     }
-    mobs().lock_unpoison()
-        .iter()
-        .find(|mob| mob.eid == eid)
+    mobs().lock_unpoison().get(eid)
         .map(|mob| mob.etype)
 }
 
@@ -10320,9 +10314,7 @@ fn attr_instance_default(key: &str, name: &str) -> f64 {
                 .or_else(|| key.strip_prefix("m:"))
                 .and_then(|s| s.parse::<i32>().ok())
             {
-                if let Some(max_hp) = mobs().lock_unpoison()
-                    .iter()
-                    .find(|m| m.eid == eid)
+                if let Some(max_hp) = mobs().lock_unpoison().get(eid)
                     .and_then(|m| entity_spec_by_id(m.etype))
                     .map(|spec| f64::from(spec.max_health))
                     .filter(|hp| *hp > 0.0)
@@ -10336,9 +10328,7 @@ fn attr_instance_default(key: &str, name: &str) -> f64 {
                 .or_else(|| key.strip_prefix("m:"))
                 .and_then(|s| s.parse::<i32>().ok())
             {
-                if let Some(armor) = mobs().lock_unpoison()
-                    .iter()
-                    .find(|m| m.eid == eid)
+                if let Some(armor) = mobs().lock_unpoison().get(eid)
                     .and_then(|m| entity_spec_by_id(m.etype))
                     .and_then(|spec| match spec.name {
                         "minecraft:zombie"
@@ -10359,9 +10349,7 @@ fn attr_instance_default(key: &str, name: &str) -> f64 {
                 .or_else(|| key.strip_prefix("m:"))
                 .and_then(|s| s.parse::<i32>().ok())
             {
-                if let Some(kb_res) = mobs().lock_unpoison()
-                    .iter()
-                    .find(|m| m.eid == eid)
+                if let Some(kb_res) = mobs().lock_unpoison().get(eid)
                     .and_then(|m| entity_spec_by_id(m.etype))
                     .and_then(|spec| match spec.name {
                         "minecraft:iron_golem" | "minecraft:warden" => Some(1.0),
@@ -10379,9 +10367,7 @@ fn attr_instance_default(key: &str, name: &str) -> f64 {
                 .or_else(|| key.strip_prefix("m:"))
                 .and_then(|s| s.parse::<i32>().ok())
             {
-                if let Some(atk) = mobs().lock_unpoison()
-                    .iter()
-                    .find(|m| m.eid == eid)
+                if let Some(atk) = mobs().lock_unpoison().get(eid)
                     .and_then(|m| entity_spec_by_id(m.etype))
                     .and_then(|spec| match spec.name {
                         "minecraft:zombie"
@@ -14163,7 +14149,7 @@ mod dim_entity_tests {
     /// clean world.
     pub(super) struct DimWorld {
         world: HashMap<DimChunkKey, HashMap<u32, u32>>,
-        mobs: Vec<Arc<Mob>>,
+        mobs: MobStore,
         live_mob_states: EntityIntMap<LiveMobState>,
         arrows: Vec<Arrow>,
         primed: Vec<Primed>,

@@ -1979,15 +1979,13 @@ fn beehive_admission_failure_at_mob_cap_preserves_live_bee() {
     assert!(!admit_live_bee_into_hive(DimId::Overworld, pos, bee_eid, true));
     assert!(
         mobs()
-            .lock_unpoison()
-            .iter()
-            .any(|m| m.eid == bee_eid),
+            .lock_unpoison().contains_eid(bee_eid),
         "failed hive admission at MOB_CAP must never delete the live bee"
     );
 
     // Cleanup.
     lock_world_block_entities().remove(key);
-    *mobs().lock_unpoison() = prev_mobs;
+    *mobs().lock_unpoison() = prev_mobs.into();
     bump_mob_death_epoch();
 }
 
@@ -2025,7 +2023,7 @@ impl std::ops::Drop for BlockCells {
 /// fallback registry classifies every entity `MISC` (persistent), so the despawn
 /// sweep never clears the leftover.
 #[cfg(megu_vanilla_data)]
-struct LiveMobs(Vec<Arc<Mob>>);
+struct LiveMobs(MobStore);
 
 #[cfg(megu_vanilla_data)]
 impl LiveMobs {
@@ -2092,7 +2090,7 @@ fn wave1_env_probe_glass_ceiling_and_eye_height_match_vanilla() {
 
 #[test]
 fn wave1_data_entity_root_preserves_live_slime_size() {
-    let prev_mobs = mobs().lock_unpoison().clone();
+    let prev_mobs = mobs().lock_unpoison().to_vec();
     let slime_id = entity_spec_by_name("slime").expect("slime").id;
     insert_live_mob(
         slime_id,
@@ -2116,7 +2114,7 @@ fn wave1_data_entity_root_preserves_live_slime_size() {
         Some(&ExecTag::Int(1)),
         "put_default must not overwrite prefilled Slime Size=1 with 0"
     );
-    *mobs().lock_unpoison() = prev_mobs;
+    *mobs().lock_unpoison() = prev_mobs.into();
     bump_mob_death_epoch();
 }
 

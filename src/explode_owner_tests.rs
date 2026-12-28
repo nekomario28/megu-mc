@@ -18,7 +18,7 @@ use super::*;
         xps: Vec<Xp>,
         queue: std::collections::VecDeque<MegaBlastJob>,
         clients: Vec<Arc<Client>>,
-        mobs: Vec<Arc<Mob>>,
+        mobs: MobStore,
         hurt_amounts: EntityIntMap<f32>,
         extras: EntityKeyMap<ExecTag>,
         rng: u64,

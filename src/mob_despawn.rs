@@ -604,7 +604,7 @@ impl NaturalHostile {
 /// Peaceful discard — and the all-mob sweep owns everything else, bats, fish,
 /// squid, axolotls, glow squid and the `Monster`-category classes that are not
 /// `Monster` subclasses (ghast, hoglin, shulker, warden, the bosses) included.
-fn register_live_mob_for_despawn(mobs: &mut Vec<Arc<Mob>>, mob: Arc<Mob>) {
+fn register_live_mob_for_despawn(mobs: &mut MobStore, mob: Arc<Mob>) {
     let monster = despawn_policy_1211(mob.etype).is_some_and(DespawnPolicy::is_monster_subclass);
     if monster {
         push_natural_hostile(mobs, mob);
@@ -613,7 +613,7 @@ fn register_live_mob_for_despawn(mobs: &mut Vec<Arc<Mob>>, mob: Arc<Mob>) {
     }
 }
 
-fn push_natural_hostile(mobs: &mut Vec<Arc<Mob>>, mob: Arc<Mob>) {
+fn push_natural_hostile(mobs: &mut MobStore, mob: Arc<Mob>) {
     // A spawn can land before the tick that first runs the despawn pass, so
     // the tracker initialises on demand instead of dropping the entry.
     NATURAL_HOSTILES.with(|hostiles| {

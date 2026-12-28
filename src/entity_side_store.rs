@@ -733,9 +733,221 @@ store_accessors! {
     pub(crate) fn live_mob_states -> live_mob_states: EntityIntMap<LiveMobState>;
 }
 
+/// Cache-dense live mob list paired with an O(1) FxHash `eid -> slot` index.
+///
+/// `Deref<Target = [Arc<Mob>]>` preserves zero-overhead slice iteration while
+/// turning per-tick / combat / command `find(|m| m.eid == eid)` linear scans
+/// and `remove_live_mob` into O(1) operations.
+#[derive(Default, Clone)]
+pub(crate) struct MobStore {
+    list: Vec<Arc<Mob>>,
+    by_eid: EntityIntMap<usize>,
+}
+
+impl std::ops::Deref for MobStore {
+    type Target = [Arc<Mob>];
+
+    #[inline]
+    fn deref(&self) -> &[Arc<Mob>] {
+        &self.list
+    }
+}
+
+impl From<Vec<Arc<Mob>>> for MobStore {
+    fn from(list: Vec<Arc<Mob>>) -> Self {
+        let mut by_eid = EntityIntMap::with_capacity_and_hasher(list.len(), Default::default());
+        for (i, mob) in list.iter().enumerate() {
+            by_eid.insert(mob.eid, i);
+        }
+        Self { list, by_eid }
+    }
+}
+
+impl FromIterator<Arc<Mob>> for MobStore {
+    fn from_iter<I: IntoIterator<Item = Arc<Mob>>>(iter: I) -> Self {
+        let mut store = Self::default();
+        store.extend(iter);
+        store
+    }
+}
+
+impl IntoIterator for MobStore {
+    type Item = Arc<Mob>;
+    type IntoIter = std::vec::IntoIter<Arc<Mob>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.list.into_iter()
+    }
+}
+
+impl MobStore {
+    #[inline]
+    pub(crate) fn get(&self, eid: i32) -> Option<&Arc<Mob>> {
+        let &idx = self.by_eid.get(&eid)?;
+        self.list.get(idx)
+    }
+
+    #[inline]
+    pub(crate) fn contains_eid(&self, eid: i32) -> bool {
+        self.by_eid.contains_key(&eid)
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, mob: Arc<Mob>) {
+        let idx = self.list.len();
+        self.by_eid.insert(mob.eid, idx);
+        self.list.push(mob);
+    }
+
+    pub(crate) fn extend<I: IntoIterator<Item = Arc<Mob>>>(&mut self, iter: I) {
+        for mob in iter {
+            self.push(mob);
+        }
+    }
+
+    /// O(1) removal by entity id using swap-remove, keeping `by_eid` coherent.
+    pub(crate) fn remove_by_eid(&mut self, eid: i32) -> Option<Arc<Mob>> {
+        let idx = self.by_eid.remove(&eid)?;
+        if idx >= self.list.len() {
+            return None;
+        }
+        let removed = self.list.swap_remove(idx);
+        if let Some(moved) = self.list.get(idx) {
+            self.by_eid.insert(moved.eid, idx);
+        }
+        Some(removed)
+    }
+
+    /// Order-preserving indexed removal (used by chunk eviction drain loops).
+    pub(crate) fn remove(&mut self, idx: usize) -> Arc<Mob> {
+        let removed = self.list.remove(idx);
+        self.by_eid.remove(&removed.eid);
+        for (i, mob) in self.list.iter().enumerate().skip(idx) {
+            self.by_eid.insert(mob.eid, i);
+        }
+        removed
+    }
+
+    /// O(1) in-place slot replacement for `Mob.convertTo`.
+    pub(crate) fn replace_by_eid(&mut self, old_eid: i32, fresh: Arc<Mob>) -> bool {
+        let Some(idx) = self.by_eid.remove(&old_eid) else {
+            return false;
+        };
+        let Some(slot) = self.list.get_mut(idx) else {
+            return false;
+        };
+        let new_eid = fresh.eid;
+        *slot = fresh;
+        self.by_eid.insert(new_eid, idx);
+        true
+    }
+
+    pub(crate) fn retain(&mut self, f: impl FnMut(&Arc<Mob>) -> bool) {
+        let before = self.list.len();
+        self.list.retain(f);
+        if self.list.len() != before {
+            self.by_eid.clear();
+            for (i, mob) in self.list.iter().enumerate() {
+                self.by_eid.insert(mob.eid, i);
+            }
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.list.clear();
+        self.by_eid.clear();
+    }
+
+    pub(crate) fn shrink_if_sparse(&mut self) {
+        shrink_if_sparse(&mut self.list);
+        if self.by_eid.capacity() > 64 && self.by_eid.len() * 4 < self.by_eid.capacity() {
+            self.by_eid.shrink_to_fit();
+        }
+    }
+}
+
+#[cfg(test)]
+mod mob_store_test_ext {
+    use super::*;
+
+    impl MobStore {
+        #[inline]
+        pub(crate) fn as_slice(&self) -> &[Arc<Mob>] {
+            &self.list
+        }
+
+        pub(crate) fn truncate(&mut self, len: usize) {
+            if len < self.list.len() {
+                for mob in &self.list[len..] {
+                    self.by_eid.remove(&mob.eid);
+                }
+                self.list.truncate(len);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod entity_side_store_tests {
     use super::*;
+
+    #[test]
+    fn mob_store_o1_index_tracks_push_swap_remove_replace_and_retain() {
+        let make = |eid: i32| {
+            Arc::new(Mob {
+                eid,
+                uuid: [eid as u8; 16],
+                etype: 1,
+                dim: DimId::Overworld,
+                pos: Mutex::new((0.0, 64.0, 0.0, 0.0, 0.0)),
+                hp: Mutex::new(10.0),
+                hurt: Mutex::new(MobHurt {
+                    last_hit: Instant::now(),
+                    hurt_at: Instant::now(),
+                    last_hurt_tick: None,
+                }),
+                fuse: std::sync::atomic::AtomicI32::new(0),
+                fire_ticks: std::sync::atomic::AtomicI32::new(0),
+                love: std::sync::atomic::AtomicI32::new(0),
+                air: std::sync::atomic::AtomicI32::new(300),
+                vel: Mutex::new([0.0; 3]),
+            })
+        };
+        let mut store = MobStore::default();
+        for eid in [10, 20, 30, 40] {
+            store.push(make(eid));
+        }
+        assert_eq!(store.len(), 4);
+        assert!(store.contains_eid(20));
+        assert_eq!(store.get(30).map(|m| m.eid), Some(30));
+
+        // O(1) swap-remove of middle element moves 40 into index 1.
+        let removed = store.remove_by_eid(20).expect("eid 20 present");
+        assert_eq!(removed.eid, 20);
+        assert!(!store.contains_eid(20));
+        assert_eq!(store.get(40).map(|m| m.eid), Some(40));
+        assert_eq!(store.len(), 3);
+
+        // O(1) replace_by_eid swaps 40 -> 99 in place.
+        assert!(store.replace_by_eid(40, make(99)));
+        assert!(!store.contains_eid(40));
+        assert_eq!(store.get(99).map(|m| m.eid), Some(99));
+
+        // retain rebuilds index cleanly.
+        store.retain(|m| m.eid != 10);
+        assert!(!store.contains_eid(10));
+        assert_eq!(store.get(30).map(|m| m.eid), Some(30));
+        assert_eq!(store.get(99).map(|m| m.eid), Some(99));
+        assert_eq!(store.len(), 2);
+
+        // Order-preserving indexed remove updates tail indices.
+        let head = 0usize;
+        let r = store.remove(head);
+        assert!(!store.contains_eid(r.eid));
+        assert_eq!(store.len(), 1);
+        let survivor = store[0].eid;
+        assert_eq!(store.get(survivor).map(|m| m.eid), Some(survivor));
+    }
 
     #[test]
     fn park_unpark_retire_and_clear_cover_side_state_without_leaks() {

@@ -298,9 +298,7 @@ fn mod_entity_selector_matches(etype: i64, selector: &ModEntitySelector) -> bool
 /// holds `mobs()` while it drops items, plays sounds or converts the entity.
 fn live_mod_entity_mob(eid: i32) -> Option<Arc<Mob>> {
     mobs()
-        .lock_unpoison()
-        .iter()
-        .find(|mob| mob.eid == eid)
+        .lock_unpoison().get(eid)
         .cloned()
 }
 

@@ -1492,9 +1492,7 @@ fn anvil_live_entity_uuid_for_eid(eid: i32) -> Option<[u8; 16]> {
         return Some(client.uuid);
     }
     mobs()
-        .lock_unpoison()
-        .iter()
-        .find(|mob| mob.eid == eid)
+        .lock_unpoison().get(eid)
         .map(|mob| mob.uuid)
 }
 fn anvil_live_entity_eid_for_uuid(uuid: &[u8; 16]) -> Option<i32> {
@@ -1781,7 +1779,7 @@ fn anvil_live_nonmob_entities() -> Vec<(DimId, [u8; 16], AnvilNbt)> {
     out
 }
 fn anvil_export_entities() -> Vec<(DimId, AnvilNbt)> {
-    let live = mobs().lock_unpoison().clone();
+    let live = mobs().lock_unpoison().to_vec();
     let imported: std::collections::BTreeMap<(DimId, [u8; 16]), AnvilNbt> =
         anvil_entities().lock_unpoison()
             .iter()

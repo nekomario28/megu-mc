@@ -3742,9 +3742,7 @@ fn mark_mobs_in_water_or_rain(dim: DimId, mobs: &mut [LiveMobSnapshot]) {
 /// packets with no registry guard held.
 fn live_mob_arc(eid: i32) -> Option<Arc<Mob>> {
     mobs()
-        .lock_unpoison()
-        .iter()
-        .find(|mob| mob.eid == eid)
+        .lock_unpoison().get(eid)
         .cloned()
 }
 
@@ -5112,7 +5110,7 @@ mod stage12_live_wiring_tests {
 
     /// RAII snapshot of the live mob list: a test that spawns entities restores
     /// the previous contents when it returns, including on a panic.
-    struct LiveMobsGuard(Vec<Arc<Mob>>);
+    struct LiveMobsGuard(MobStore);
 
     impl LiveMobsGuard {
         fn take() -> Self {
@@ -5352,9 +5350,7 @@ mod stage12_live_wiring_tests {
         assert_eq!(hive.occupants[0].entity_id, "minecraft:bee");
         assert!(
             !mobs()
-                .lock_unpoison()
-                .iter()
-                .any(|mob| mob.eid == bee.eid),
+                .lock_unpoison().contains_eid(bee.eid),
             "an admitted bee is removed from the live world"
         );
         RAINING.store(rain, Ordering::Relaxed);
@@ -5519,9 +5515,7 @@ mod stage12_live_wiring_tests {
         );
         assert!(
             !mobs()
-                .lock_unpoison()
-                .iter()
-                .any(|mob| mob.eid == bee.eid),
+                .lock_unpoison().contains_eid(bee.eid),
             "the admitted bee left the live world"
         );
         RAINING.store(rain, Ordering::Relaxed);

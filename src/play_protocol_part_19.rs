@@ -472,9 +472,7 @@ fn utility_mob_interact(me: &Arc<Client>, target: i32, slot: i16) -> bool {
         .and_then(|st| item_to_name(st.0))
         .unwrap_or("air");
     let mob = mobs()
-        .lock_unpoison()
-        .iter()
-        .find(|m| m.eid == target)
+        .lock_unpoison().get(target)
         .cloned();
     let Some(kind) = mob
         .as_ref()

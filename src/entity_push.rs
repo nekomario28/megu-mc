@@ -385,7 +385,7 @@ mod entity_push_tests {
 
     struct PushTestWorldSnapshot {
         world: HashMap<DimChunkKey, HashMap<u32, u32>>,
-        mobs: Vec<Arc<Mob>>,
+        mobs: MobStore,
         drops: Vec<Drop>,
         region: Region,
         clients: Vec<Arc<Client>>,

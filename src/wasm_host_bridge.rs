@@ -604,9 +604,7 @@ impl MeguHost for LiveServerMeguHost {
 /// One live entity, by vanilla entity id.
 fn live_mob(entity_handle: i32) -> Option<std::sync::Arc<crate::Mob>> {
     crate::mobs()
-        .lock_unpoison()
-        .iter()
-        .find(|mob| mob.eid == entity_handle)
+        .lock_unpoison().get(entity_handle)
         .cloned()
 }
 
