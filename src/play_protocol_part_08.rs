@@ -632,7 +632,7 @@ fn sync_player_flying(eid: i32, gm: u8, requested: Option<bool>) -> Vec<u8> {
 
 /// Honor a client's flying toggle only in Creative. Spectator stays flying.
 fn c2s_apply_player_abilities(me: &Client, flags: u8) {
-    let gm = *me.gm.lock_unpoison();
+    let gm = me.gm.get();
     let packet = sync_player_flying(me.eid, gm, Some(flags & 0x02 != 0));
     let _ = send_packet(&mut me.sock.lock_unpoison(), 0x38, packet);
 }
@@ -675,7 +675,7 @@ fn c2s_spectate_teleport(me: &Arc<Client>, uuid: &[u8; 16]) {
         return;
     };
     if dim != *me.dim.lock_unpoison() {
-        let view = *me.view.lock_unpoison();
+        let view = me.view.get();
         switch_client_dimension(me, dim, (x, y, z, yaw, pitch), view);
         return;
     }
@@ -1161,7 +1161,7 @@ fn lane_probe_loop() {
 /// generation lock.
 fn evaluate_underground_lane(me: &Client) {
     let (dim, px, py, pz, ..) = client_dim_pos(me);
-    let gm = *me.gm.lock_unpoison();
+    let gm = me.gm.get();
     let surface = height_at_dim(dim, px.floor() as i32, pz.floor() as i32);
     apply_underground_lane(me, dim, py, surface, gm);
 }
@@ -1175,7 +1175,7 @@ fn evaluate_underground_lane(me: &Client) {
 /// lane as last decided.
 fn update_underground_lane(me: &Client) -> bool {
     let (dim, px, py, pz, ..) = client_dim_pos(me);
-    let gm = *me.gm.lock_unpoison();
+    let gm = me.gm.get();
     if !ac_underground_occlusion_enabled() || !dim.has_skylight() || gm == 3 {
         // `should_occlude_underground`'s own early-outs, hoisted: the surface
         // read is the only expensive input and the lane never engages without
@@ -1234,7 +1234,7 @@ fn chunk_send_for_client(client: &Client, announce_center: bool) -> bool {
     // `dim → chunks` order other readers use.
     let (dim, x, _, z, ..) = client_dim_pos(client);
     let (lx, _, lz) = *client.lastp.lock_unpoison();
-    let view = *client.view.lock_unpoison();
+    let view = client.view.get();
     let window = ChunkWindow::at(x, z, view);
     let player = (x, z);
     let allow_generate =

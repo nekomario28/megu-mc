@@ -1217,12 +1217,12 @@ fn flight_kick_tick(cls: &[Arc<Client>]) {
     }
     let air_supply = server_ticks(AIR_SUPPLY_GT) as i32;
     for c in cls {
-        let exempt = matches!(*c.gm.lock_unpoison(), 1 | 3)
+        let exempt = matches!(c.gm.get(), 1 | 3)
             || *c.hp.lock_unpoison() <= 0.0
             || c.sleeping.lock_unpoison().is_some()
-            || *c.fall_fly.lock_unpoison()
+            || c.fall_fly.get()
             || vehicle_of(c.eid).is_some()
-            || *c.air.lock_unpoison() < air_supply;
+            || c.air.get() < air_supply;
         if exempt {
             floating.remove(&c.eid);
             continue;
@@ -1385,7 +1385,7 @@ fn pick_item(me: &Arc<Client>, held_slot: &mut i16, slot: i64) {
             .expect("validated pick-item hotbar index");
         let slot = i16::from(hotbar.index());
         *held_slot = slot;
-        *me.held.lock_unpoison() = slot;
+        me.held.set(slot);
         let _ = send_packet(
             &mut me.sock.lock_unpoison(),
             0x53,
@@ -1421,7 +1421,7 @@ fn pick_item(me: &Arc<Client>, held_slot: &mut i16, slot: i64) {
         )
     };
     *held_slot = hslot;
-    *me.held.lock_unpoison() = hslot;
+    me.held.set(hslot);
     send_pick_slot(me, hslot, &st_hot);
     send_pick_slot(me, slot, &st_main);
     let _ = send_packet(
@@ -1750,12 +1750,12 @@ fn finish_block_break(me: &Arc<Client>, dim: DimId, x: i32, y: i32, z: i32, old:
 /// `mayDestroy` recheck, the progression gate, and the NeoForge break event
 /// all apply to every expanded cell exactly as they do to the origin.
 fn finish_block_break_one(me: &Arc<Client>, dim: DimId, x: i32, y: i32, z: i32, old: u32) {
-    let game_mode = *me.gm.lock_unpoison();
+    let game_mode = me.gm.get();
     if game_mode == 3 {
         return;
     }
     let held = {
-        let held_slot = *me.held.lock_unpoison();
+        let held_slot = me.held.get();
         let inv = me.inv.lock_unpoison();
         inv.get(&held_player_menu_slot(held_slot)).cloned().unwrap_or((0, 0, Vec::new()))
     };
@@ -1861,7 +1861,7 @@ fn finish_block_break_one(me: &Arc<Client>, dim: DimId, x: i32, y: i32, z: i32, 
         clear_detached_nether_portal(dim, x, y, z);
     }
     dispatch_player_shrieker_vibration(me, (x as f64 + 0.5, y as f64 + 0.5, z as f64 + 0.5));
-    if *me.gm.lock_unpoison() != 1 {
+    if me.gm.get() != 1 {
         *me.walk_acc.lock_unpoison() += 0.005; // block-break exhaustion
         // `Stats.BLOCK_MINED` for the block that was there — keyed by the
         // block item registry id like every other mined stat entry.
@@ -2107,7 +2107,7 @@ fn live_mine_cut_all_plan(
     if config.mine_all.is_off() && config.cut_all.is_off() {
         return mca::MineCutAllPlan::default();
     }
-    let sneaking = *me.sneaking.lock_unpoison();
+    let sneaking = me.sneaking.get();
     if !config.mine_all.allows(sneaking) && !config.cut_all.allows(sneaking) {
         return mca::MineCutAllPlan::default();
     }
@@ -2115,7 +2115,7 @@ fn live_mine_cut_all_plan(
         return mca::MineCutAllPlan::default();
     };
     let held = {
-        let held_slot = *me.held.lock_unpoison();
+        let held_slot = me.held.get();
         me.inv
             .lock_unpoison()
             .get(&held_player_menu_slot(held_slot))

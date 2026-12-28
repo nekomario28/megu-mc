@@ -930,7 +930,7 @@ fn live_create_block_place(
     if !reg.is_replaceable(target_old) {
         return true;
     }
-    if matches!(*c.gm.lock_unpoison(), 2 | 3) {
+    if matches!(c.gm.get(), 2 | 3) {
         return true;
     }
     let yaw = c.pos.lock_unpoison().3;
@@ -1069,7 +1069,7 @@ fn live_create_interact_block(
     clicked: u32,
     held_slot: i16,
 ) -> bool {
-    if !live_create_enabled() || *me.gm.lock_unpoison() == 3 {
+    if !live_create_enabled() || me.gm.get() == 3 {
         return false;
     }
     let held_item = me
@@ -1081,7 +1081,7 @@ fn live_create_interact_block(
     if live_create_item_name(held_item) == Some("create:wrench") {
         return false;
     }
-    let sneaking = *me.sneaking.lock_unpoison();
+    let sneaking = me.sneaking.get();
     let pos = FactoryPos::new(dim.raw() as i32, x, y, z);
     enum LiveCreateInteract {
         Inserted,
@@ -1111,8 +1111,8 @@ fn live_create_interact_block(
                 .map(i64::from)?
         };
         let mut inv = me.inv.lock_unpoison();
-        let selected = *me.held.lock_unpoison();
-        let creative = *me.gm.lock_unpoison() == 1;
+        let selected = me.held.get();
+        let creative = me.gm.get() == 1;
         let before = inv.clone();
         let mut source = (item, 1u8, Vec::new());
         let accepted = pickup_into_inventory(&mut inv, selected, creative, &mut source);

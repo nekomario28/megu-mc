@@ -835,10 +835,10 @@ mod mob_despawn_tests {
             hurt_at: Mutex::new(past),
             last_hurt_tick: Mutex::new(None),
             vel: Mutex::new([0.0; 3]),
-            fuse: Mutex::new(0),
-            fire_ticks: Mutex::new(0),
-            love: Mutex::new(0),
-            air: Mutex::new(300),
+            fuse: std::sync::atomic::AtomicI32::new(0),
+            fire_ticks: std::sync::atomic::AtomicI32::new(0),
+            love: std::sync::atomic::AtomicI32::new(0),
+            air: std::sync::atomic::AtomicI32::new(300),
         }
     }
 
@@ -935,7 +935,7 @@ mod mob_despawn_tests {
         tick_natural_hostile_despawn();
 
         let (spectator, mut receiver) = client_pair();
-        *spectator.gm.lock_unpoison() = 3;
+        spectator.gm.set(3);
         spectator.seen.lock_unpoison().insert(40);
         let spectator = Arc::new(spectator);
         let (nether_player, _) = client_pair();

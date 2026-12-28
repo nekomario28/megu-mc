@@ -3813,14 +3813,14 @@ fn live_equine_utility_step(mob: &Arc<Mob>, kind: EquineKind, at: [f64; 3], tick
 /// freshly-seen equine instead claims any pending record at its position —
 /// that is the foal receiving its bred attributes and baby age.
 fn live_equine_breed_roll(mob: &Arc<Mob>, at: [f64; 3], tick: u64) {
-    if *mob.love.lock_unpoison() > 0 {
+    if mob.love.get() > 0 {
         let mate_eid = mobs()
             .lock_unpoison()
             .iter()
             .find(|other| {
                 other.eid != mob.eid
                     && other.etype == mob.etype
-                    && *other.love.lock_unpoison() > 0
+                    && other.love.get() > 0
                     && {
                         let (ox, oy, oz, ..) =
                             *other.pos.lock_unpoison();
@@ -3974,7 +3974,7 @@ fn live_parrot_utility_step(mob: &Arc<Mob>, at: [f64; 3], tick: u64) {
             fall_distance: (*client.fall_from.lock_unpoison() - py)
                 .max(0.0) as f32,
             in_water,
-            player_flying: *client.fall_fly.lock_unpoison(),
+            player_flying: client.fall_fly.get(),
             player_sleeping: client
                 .sleeping
                 .lock_unpoison()
@@ -9354,7 +9354,7 @@ pub(crate) fn apply_sculk_shrieker_darkness(dim: DimId, shrieker_pos: BlockPos) 
         if *c.dim.lock_unpoison() != dim {
             continue;
         }
-        let gm = *c.gm.lock_unpoison();
+        let gm = c.gm.get();
         if gm == 1 || gm == 3 {
             continue;
         }

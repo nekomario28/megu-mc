@@ -641,7 +641,7 @@ fn live_progression_denies_break(me: &Client, dim: DimId, x: i32, y: i32, z: i32
             }
         }
     }
-    let creative = matches!(*me.gm.lock_unpoison(), 1 | 3);
+    let creative = matches!(me.gm.get(), 1 | 3);
     match live_check_progression_barrier(&dim_id, &biome, &advancements, creative) {
         LiveProgressionVerdict::Locked {
             block_break_blocked: true,

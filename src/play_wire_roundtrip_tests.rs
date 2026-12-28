@@ -430,7 +430,7 @@ fn c2s_chunk_batch_received_acks_through_feedback() {
     // `pump_client_chunks` inside `play_c2s_chunk_batch_received` does not
     // immediately start a second batch from process-wide warm caches left by
     // earlier tests.
-    *me.view.lock_unpoison() = 0;
+    me.view.set(0);
     // Put one batch in flight through the production select path: nine pending
     // columns at the seeded 9/tick desire resolve as a single batch.
     {
@@ -550,7 +550,7 @@ fn c2s_pick_item_selects_held_slot() {
     let control = play_c2s_pick_item(&mut cx, &body);
     assert!(matches!(control, PlayPacketControl::Handled));
     assert_eq!(held_slot, 3);
-    assert_eq!(*me.held.lock_unpoison(), 3);
+    assert_eq!(me.held.get(), 3);
 
     // Out-of-range slots drop fail-closed without touching held state.
     let mut held_slot = 5i16;
@@ -609,25 +609,25 @@ fn c2s_entity_action_sneak_sprint_flags() {
     let mut cx = st.context(&me);
     let control = play_c2s_entity_action(&mut cx, &body);
     assert!(matches!(control, PlayPacketControl::Handled));
-    assert!(*me.sneaking.lock_unpoison());
+    assert!(me.sneaking.get());
 
     let (_, body) = cwire::encode_player_command(9, 1, 7);
     let mut st = rt_state();
     let mut cx = st.context(&me);
     let _ = play_c2s_entity_action(&mut cx, &body);
-    assert!(!*me.sneaking.lock_unpoison());
+    assert!(!me.sneaking.get());
 
     let (_, body) = cwire::encode_player_command(9, 3, 7);
     let mut st = rt_state();
     let mut cx = st.context(&me);
     let _ = play_c2s_entity_action(&mut cx, &body);
-    assert!(*me.sprinting.lock_unpoison());
+    assert!(me.sprinting.get());
 
     let (_, body) = cwire::encode_player_command(9, 4, 7);
     let mut st = rt_state();
     let mut cx = st.context(&me);
     let _ = play_c2s_entity_action(&mut cx, &body);
-    assert!(!*me.sprinting.lock_unpoison());
+    assert!(!me.sprinting.get());
 }
 
 #[test]

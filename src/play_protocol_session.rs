@@ -1679,15 +1679,15 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
         open_furnace: Mutex::new(None),
         craft: Mutex::new(HashMap::new()),
         craft9: Mutex::new(HashMap::new()),
-        open_table: Mutex::new(false),
+        open_table: std::sync::atomic::AtomicBool::new(false),
         bow_draw: Mutex::new(None),
         dig: Mutex::new(None),
         eat_start: Mutex::new(None),
-        blocking: Mutex::new(false),
-        sprinting: Mutex::new(false),
-        sneaking: Mutex::new(false),
+        blocking: std::sync::atomic::AtomicBool::new(false),
+        sprinting: std::sync::atomic::AtomicBool::new(false),
+        sneaking: std::sync::atomic::AtomicBool::new(false),
         last_melee: Mutex::new(Instant::now() - Duration::from_secs(10)),
-        fall_fly: Mutex::new(false),
+        fall_fly: std::sync::atomic::AtomicBool::new(false),
         invulnerable: Mutex::new(0),
         spawn_invulnerable: AtomicI32::new(server_ticks(60) as i32),
         last_hurt: Mutex::new(0.0),
@@ -1699,11 +1699,11 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
         chunk_ack: Mutex::new(chunk_ack),
         gen_sources: Mutex::new(gen),
         xp: Mutex::new(saved_player.as_ref().map_or(0, |save| save.xp_total)),
-        gm: Mutex::new(initial_gm),
+        gm: std::sync::atomic::AtomicU8::new(initial_gm),
         fall_from: Mutex::new(sy),
         food: Mutex::new(saved_player.as_ref().map_or(20, |save| save.food)),
-        air: Mutex::new(server_ticks(AIR_SUPPLY_GT) as i32),
-        armor_pts: Mutex::new(0),
+        air: std::sync::atomic::AtomicI32::new(server_ticks(AIR_SUPPLY_GT) as i32),
+        armor_pts: std::sync::atomic::AtomicI32::new(0),
         sat: Mutex::new(saved_player.as_ref().map_or(5.0, |save| save.saturation)),
         walk_acc: Mutex::new(saved_player.as_ref().map_or(0.0, |save| save.exhaustion)),
         lastp: Mutex::new((sx, sy, sz)),
@@ -1718,17 +1718,17 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
             })
         })),
         dim: Mutex::new(saved_dim),
-        view: Mutex::new(view),
+        view: std::sync::atomic::AtomicI32::new(view),
         spawn_dim: Mutex::new(
             saved_player
                 .as_ref()
                 .and_then(|save| save.respawn.map(|point| point.dim))
                 .unwrap_or(saved_dim),
         ),
-        in_portal: Mutex::new(false),
+        in_portal: std::sync::atomic::AtomicBool::new(false),
         portal_at: Mutex::new(None),
         skin: Mutex::new(login_skin.clone()),
-        held: Mutex::new(initial_held),
+        held: std::sync::atomic::AtomicI16::new(initial_held),
         effs: Mutex::new(saved_player.as_ref().map_or_else(Vec::new, |save| {
             save.effects
                 .iter()
@@ -1887,7 +1887,7 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
     // refresh armor points from restored inventory
     {
         let iv = me.inv.lock_unpoison();
-        *me.armor_pts.lock_unpoison() = armor_pts_of(&iv);
+        me.armor_pts.set(armor_pts_of(&iv));
     }
     // Answers that landed during the configuration phase carry over: a
     // requested cookie response keyed by name and a pong probe keyed by eid,

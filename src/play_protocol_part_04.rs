@@ -165,7 +165,7 @@ fn sync_entity_interest_indexed_inner(
         return;
     }
     let (dim, px, _, pz, _, _) = client_dim_pos(client);
-    let view = *client.view.lock_unpoison();
+    let view = client.view.get();
     let player_chunk = (spatial_chunk_coord(px), spatial_chunk_coord(pz));
     let entity_chunks = index.ranges.len();
     let client_chunks = chunks.len();

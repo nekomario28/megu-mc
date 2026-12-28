@@ -242,8 +242,7 @@ mod w3_tests {
         let me = Arc::new(client);
         *me.pos.lock_unpoison() =
             (0.5, 300.0, 0.5, 0.0, 0.0, false);
-        *me.air.lock_unpoison() =
-            server_ticks(AIR_SUPPLY_GT) as i32;
+        me.air.set(server_ticks(AIR_SUPPLY_GT) as i32);
         let cls = vec![me.clone()];
         apply_runtime_server_config(None, None, None, None, Some(false), None);
         for _ in 0..79 {
@@ -266,8 +265,7 @@ mod w3_tests {
         let me2 = Arc::new(client2);
         *me2.pos.lock_unpoison() =
             (0.5, 300.0, 0.5, 0.0, 0.0, false);
-        *me2.air.lock_unpoison() =
-            server_ticks(AIR_SUPPLY_GT) as i32;
+        me2.air.set(server_ticks(AIR_SUPPLY_GT) as i32);
         let cls2 = vec![me2.clone()];
         flight_kick_tick(&cls2);
         *me2.pos.lock_unpoison() =
@@ -592,10 +590,10 @@ mod w3_tests {
             last_hit: Mutex::new(Instant::now() - Duration::from_secs(10)),
             hurt_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
             last_hurt_tick: Mutex::new(None),
-            fuse: Mutex::new(0),
-            fire_ticks: Mutex::new(0),
-            love: Mutex::new(0),
-            air: Mutex::new(300),
+            fuse: std::sync::atomic::AtomicI32::new(0),
+            fire_ticks: std::sync::atomic::AtomicI32::new(0),
+            love: std::sync::atomic::AtomicI32::new(0),
+            air: std::sync::atomic::AtomicI32::new(300),
             vel: Mutex::new([0.0; 3]),
         });
         mobs().lock_unpoison().push(boat.clone());
@@ -1072,10 +1070,10 @@ mod fix_tame_rejoin_tests {
             last_hit: Mutex::new(Instant::now() - Duration::from_secs(10)),
             hurt_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
             last_hurt_tick: Mutex::new(None),
-            fuse: Mutex::new(0),
-            fire_ticks: Mutex::new(0),
-            love: Mutex::new(0),
-            air: Mutex::new(300),
+            fuse: std::sync::atomic::AtomicI32::new(0),
+            fire_ticks: std::sync::atomic::AtomicI32::new(0),
+            love: std::sync::atomic::AtomicI32::new(0),
+            air: std::sync::atomic::AtomicI32::new(300),
             vel: Mutex::new([0.0; 3]),
         });
         mobs().lock_unpoison().push(mob.clone());

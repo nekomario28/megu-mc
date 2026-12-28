@@ -2879,8 +2879,8 @@ fn anvil_live_entity_tag(mob: &Mob) -> Option<AnvilNbt> {
     let (x, y, z, yaw, pitch) = *mob.pos.lock_unpoison();
     let health = *mob.hp.lock_unpoison();
     let motion = *mob.vel.lock_unpoison();
-    let fire = *mob.fire_ticks.lock_unpoison();
-    let air = *mob.air.lock_unpoison();
+    let fire = mob.fire_ticks.get();
+    let air = mob.air.get();
     let short = |v: i32| i16::try_from(v).unwrap_or(i16::MAX);
     Some(anvil_obj(&[
         ("id", anvil_s(spec.name)),

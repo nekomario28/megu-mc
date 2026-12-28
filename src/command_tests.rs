@@ -83,7 +83,7 @@ fn entity_selectors_include_live_non_players_and_select_nearest_or_random() {
     let (mut player, _hold) = crate::effect_tests::client_pair();
     player.eid = 4244;
     player.name = "selector-test".into();
-    *player.gm.lock_unpoison() = 1;
+    player.gm.set(1);
     *player.pos.lock_unpoison() = (0.5, 16.0, 0.5, 0.0, 0.0, false);
     let player_eid = player.eid;
     clients().lock_unpoison().push(Arc::new(player));

@@ -577,7 +577,7 @@ fn use_bed(me: &Arc<Client>, dim: DimId, clicked: (i32, i32, i32)) {
                 system_chat("Respawn point set"),
             );
             let sleep_ok = sleep_window_open();
-            let creative = *me.gm.lock_unpoison() == 1;
+            let creative = me.gm.get() == 1;
             let monsters_nearby = !creative && {
                 let (bx, by, bz) = (
                     f64::from(head.0) + 0.5,

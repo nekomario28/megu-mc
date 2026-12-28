@@ -49,7 +49,7 @@ fn play_c2s_world_interaction_inner(
                     let use_dim = *me.dim.lock_unpoison();
                     emit_game_event_at(use_dim, "item_interact_finish", [ix, iy, iz]);
                 }
-                *me.blocking.lock_unpoison() = false;
+                me.blocking.set(false);
                 let eat0 = me.eat_start.lock_unpoison().take();
                 if let Some(_t0) = eat0 {
                     // Vanilla `FoodProperties.eatDurationTicks`: `(int)(eatSeconds * 20.0f)`
@@ -162,7 +162,7 @@ fn play_c2s_world_interaction_inner(
                         // the next right-click is what fires. Multishot stores
                         // the vanilla three projectile entries.
                         let selected = held_player_menu_slot(held_slot);
-                        let creative = *me.gm.lock_unpoison() == 1;
+                        let creative = me.gm.get() == 1;
                         let ammo = arrow_slot.and_then(|slot| {
                             me.inv.lock_unpoison().get(&slot).cloned().map(|stack| (slot, stack))
                         });
@@ -213,7 +213,7 @@ fn play_c2s_world_interaction_inner(
                         return PlayPacketControl::Skip;
                     }
                     let holds_launcher = held_role == bow_item || held_role == crossbow_item;
-                    let creative = *me.gm.lock_unpoison() == 1;
+                    let creative = me.gm.get() == 1;
                     if holds_launcher && can_fire && (creative || arrow_slot.is_some()) {
                         let ammo_stack = arrow_slot
                             .and_then(|asl| {
@@ -458,7 +458,7 @@ fn play_c2s_world_interaction_inner(
                                     1.0,
                                 );
                                 broadcast_seen_packet(me.eid, 0x68, &snd);
-                                if *me.gm.lock_unpoison() != 1 {
+                                if me.gm.get() != 1 {
                                     damage_inv_slot(&me, hs);
                                     inventory_slot_resync(&me, hs);
                                 }
@@ -469,7 +469,7 @@ fn play_c2s_world_interaction_inner(
                             let chan = enchant_level(&held_st.2, 5);
                             // survival consumes the thrown trident; it lands as a
                             // pickupable drop (or returns at owner's feet w/ loyalty)
-                            if *me.gm.lock_unpoison() != 1 {
+                            if me.gm.get() != 1 {
                                 let mut inv = me.inv.lock_unpoison();
                                 if let Some(st) = inv.get_mut(&hs) {
                                     if st.1 <= 1 {
@@ -489,7 +489,7 @@ fn play_c2s_world_interaction_inner(
                             // `Pickup.CREATIVE_ONLY` (`cnd$a.c`).
                             let aim = [-yr.sin() * pr.cos(), -pr.sin(), yr.cos() * pr.cos()];
                             let [dx, dy, dz] = projectile_launch_velocity(aim, 2.5, 1.0);
-                            let pickup: u8 = if *me.gm.lock_unpoison() == 1 {
+                            let pickup: u8 = if me.gm.get() == 1 {
                                 2
                             } else {
                                 1
@@ -660,7 +660,7 @@ fn play_c2s_world_interaction_inner(
                 // Vanilla `ServerPlayerGameMode.handleBlockBreakAction`:
                 // `player.canInteractWithBlock(pos, 1.0)` (AABB nearest point).
                 let (px, py, pz, _, _, on_ground) = *me.pos.lock_unpoison();
-                let game_mode = *me.gm.lock_unpoison();
+                let game_mode = me.gm.get();
                 let gm_creative = game_mode == 1;
                 let dim = *me.dim.lock_unpoison();
                 let eye_y = client_eye_y(&me, dim, px, py, pz);
@@ -1115,7 +1115,7 @@ fn play_c2s_world_interaction_inner(
                     ac_resync_block(&me, dim, pos);
                     return false;
                 }
-                if *me.gm.lock_unpoison() == 2 {
+                if me.gm.get() == 2 {
                     // Adventure `mayPlace`: the held stack's can_place_on
                     // predicates must match the clicked block.
                     let held = me
@@ -1472,7 +1472,7 @@ fn play_c2s_world_interaction_inner(
                 if use_sign_item(&me, dim, x, y, z, held_slot, seq) {
                     return PlayPacketControl::Skip;
                 }
-                let gm = *me.gm.lock_unpoison();
+                let gm = me.gm.get();
                 let can_edit = default_block_use && matches!(gm, 0 | 1)
                     && can_player_modify_block(dim, x, z, &me.name, client_permission_level(&me));
                 if can_edit {
@@ -1512,7 +1512,7 @@ fn play_c2s_world_interaction_inner(
             // above — name-keyed, fire-charge aware, and damage-aware.
             if default_block_use && clicked == name_to_state("crafting_table").unwrap_or(u32::MAX) {
                 close_live_menu(&me, false, true);
-                *me.open_table.lock_unpoison() = true;
+                me.open_table.set(true);
                 menu_state_reset(&me, 3);
                 let mut p = Vec::new();
                 write_varint(&mut p, 3); // windowId 3
@@ -1695,7 +1695,7 @@ fn play_c2s_world_interaction_inner(
             if let Some(held_stack) = held.as_ref() {
                 let item = held_stack.0;
                 if let Some(sb) = sign_base_for_item(item) {
-                    let gm = *me.gm.lock_unpoison();
+                    let gm = me.gm.get();
                     if gm == 3 {
                         let _ = send_packet(&mut me.sock.lock_unpoison(), 0x05, ack(seq));
                         return PlayPacketControl::Skip;
@@ -1795,7 +1795,7 @@ fn play_c2s_world_interaction_inner(
                                     );
                                     if igniter == "fire_charge" {
                                         consume_one_held_item(&me, held_slot);
-                                    } else if *me.gm.lock_unpoison() != 1
+                                    } else if me.gm.get() != 1
                                     {
                                         let slot = held_player_menu_slot(held_slot);
                                         damage_inv_slot(&me, slot);
@@ -1830,7 +1830,7 @@ fn play_c2s_world_interaction_inner(
                         }
                         if igniter == "fire_charge" {
                             consume_one_held_item(&me, held_slot);
-                        } else if *me.gm.lock_unpoison() != 1 {
+                        } else if me.gm.get() != 1 {
                             damage_inv_slot(&me, held_player_menu_slot(held_slot));
                             inventory_slot_resync(&me, held_player_menu_slot(held_slot));
                         }
@@ -1914,7 +1914,7 @@ fn play_c2s_world_interaction_inner(
                 if item_to_name(item) == Some("scaffolding") {
                     if let Some(reg) = crate::block_registry::breg() {
                         let yaw = me.pos.lock_unpoison().3;
-                        let sneaking = *me.sneaking.lock_unpoison();
+                        let sneaking = me.sneaking.get();
                         let face_u = face.clamp(0, 5) as usize;
                         let target_pos = if reg.name_of(clicked) == "minecraft:scaffolding" {
                             // Vanilla `ScaffoldingBlockItem.updatePlacementContext`:
@@ -2013,7 +2013,7 @@ fn play_c2s_world_interaction_inner(
                     let st = match chest_kind(st) {
                         Some(name) => {
                             let yaw = me.pos.lock_unpoison().3;
-                            let sneaking = *me.sneaking.lock_unpoison();
+                            let sneaking = me.sneaking.get();
                             chest_placement_state_dim(
                                 dim,
                                 name,
@@ -2142,7 +2142,7 @@ fn clear_dig_record_and_cracks(me: &Arc<Client>) {
 }
 fn finish_delayed_block_break(me: &Arc<Client>, dim: DimId, (x, y, z): (i32, i32, i32), old: u32) {
     let held = {
-        let held_slot = *me.held.lock_unpoison();
+        let held_slot = me.held.get();
         let inv = me.inv.lock_unpoison();
         inv.get(&held_player_menu_slot(held_slot)).cloned().unwrap_or((0, 0, Vec::new()))
     };
@@ -2224,9 +2224,9 @@ fn player_obstruction_box(client: &Client, dim: DimId, px: f64, py: f64, pz: f64
         let dims = megu_core::pose_ray::PlayerPoseKind::Sleeping.dimensions();
         return EntityAabb::from_dimensions(px, py, pz, dims.width, dims.height);
     }
-    let sneaking = *client.sneaking.lock_unpoison();
-    let fall_flying = *client.fall_fly.lock_unpoison();
-    let sprinting = *client.sprinting.lock_unpoison();
+    let sneaking = client.sneaking.get();
+    let fall_flying = client.fall_fly.get();
+    let sprinting = client.sprinting.get();
     let swimming = sprinting && aabb_in_water_dim(dim, player_bounding_box(px, py, pz, false, false));
     let riptide = riptide_spin().get(&client.eid)
         .is_some_and(|until| *until > TICK_IDX.load(Ordering::Relaxed));
@@ -2352,12 +2352,12 @@ mod block_break_place_parity_tests {
         let width = |b: EntityAabb| b.max_x - b.min_x;
         let standing = player_obstruction_box(&me, dim, x, y, z);
         assert!((height(standing) - 1.8).abs() < 1e-6 && (width(standing) - 0.6).abs() < 1e-6);
-        *me.sneaking.lock_unpoison() = true;
+        me.sneaking.set(true);
         assert!((height(player_obstruction_box(&me, dim, x, y, z)) - 1.5).abs() < 1e-6);
-        *me.sneaking.lock_unpoison() = false;
-        *me.fall_fly.lock_unpoison() = true;
+        me.sneaking.set(false);
+        me.fall_fly.set(true);
         assert!((height(player_obstruction_box(&me, dim, x, y, z)) - 0.6).abs() < 1e-6);
-        *me.fall_fly.lock_unpoison() = false;
+        me.fall_fly.set(false);
         *me.sleeping.lock_unpoison() = Some(Sleeping {
             bed: (0, 200, 0),
             ticks: 0,

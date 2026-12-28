@@ -43,7 +43,7 @@
 
         // A zero delay enters on the same call.
         *me.dim.lock_unpoison() = DimId::Overworld;
-        *me.in_portal.lock_unpoison() = false;
+        me.in_portal.set(false);
         *me.pos.lock_unpoison() = (0.5, 65.0, 0.5, 0.0, 0.0, true);
         _rules.set("playersNetherPortalDefaultDelay", 0);
         assert!(tick_portal(&me, 2));
@@ -52,14 +52,14 @@
         // The creative rule is a separate key: a creative player still waits
         // when only the default delay is zero.
         *me.dim.lock_unpoison() = DimId::Overworld;
-        *me.in_portal.lock_unpoison() = false;
+        me.in_portal.set(false);
         *me.pos.lock_unpoison() = (0.5, 65.0, 0.5, 0.0, 0.0, true);
-        *me.gm.lock_unpoison() = 1;
+        me.gm.set(1);
         _rules.set("playersNetherPortalCreativeDelay", 5);
         assert!(!tick_portal(&me, 2));
         assert_eq!(*me.dim.lock_unpoison(), DimId::Overworld);
-        *me.gm.lock_unpoison() = 0;
-        *me.in_portal.lock_unpoison() = false;
+        me.gm.set(0);
+        me.in_portal.set(false);
     }
 
     /// `ServerPlayer.getPortalTransitionTime` keys the delay on
@@ -413,7 +413,7 @@
             let _guard = world_guard();
             let reg = crate::block_registry::breg().unwrap();
             let (me, _peer) = loopback_client("vanillaend1", 0x7a01);
-            *me.gm.lock_unpoison() = 0;
+            me.gm.set(0);
             me.inv.lock_unpoison().insert(36, (1006, 1, Vec::new()));
             let mut cells = DimCells::new();
 
@@ -726,10 +726,10 @@
                 last_hit: Mutex::new(Instant::now() - Duration::from_secs(10)),
                 hurt_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
                 last_hurt_tick: Mutex::new(None),
-                fuse: Mutex::new(0),
-                fire_ticks: Mutex::new(0),
-                love: Mutex::new(0),
-                air: Mutex::new(server_ticks(AIR_SUPPLY_GT) as i32),
+                fuse: std::sync::atomic::AtomicI32::new(0),
+                fire_ticks: std::sync::atomic::AtomicI32::new(0),
+                love: std::sync::atomic::AtomicI32::new(0),
+                air: std::sync::atomic::AtomicI32::new(server_ticks(AIR_SUPPLY_GT) as i32),
                 vel: Mutex::new([0.0; 3]),
             });
             mobs().lock_unpoison().push(boat.clone());
@@ -937,7 +937,7 @@
             *me.pos.lock_unpoison() =
                 (5.5, 61.0, 5.5, 0.0, 0.0, true);
             *me.lastp.lock_unpoison() = (5.5, 61.0, 5.5);
-            *me.in_portal.lock_unpoison() = false;
+            me.in_portal.set(false);
             assert!(tick_portal(&me, 2), "the second exit warps");
             assert_eq!(
                 win_game_events(&mut peer),
@@ -1600,8 +1600,8 @@
             comps: Vec<(i64, Vec<u8>)>,
         ) -> (Arc<Client>, std::net::TcpStream) {
             let (me, peer) = loopback_client(name, eid);
-            *me.gm.lock_unpoison() = 0;
-            let held_slot = *me.held.lock_unpoison();
+            me.gm.set(0);
+            let held_slot = me.held.get();
             me.inv
                 .lock_unpoison()
                 .insert(held_player_menu_slot(held_slot), (item, 1, comps));
@@ -1710,7 +1710,7 @@
             }
             // Diamond axe (841) — axe family is the CutAll tool family.
             let (me, _peer) = minecut_client("minecut_sneak", 0x7b03, 841, Vec::new());
-            *me.sneaking.lock_unpoison() = false;
+            me.sneaking.set(false);
             finish_block_break(&me, DimId::Overworld, 5200, 70, 5000, log);
             assert_eq!(block_at(5200, 70, 5000), air, "origin broke");
             assert_eq!(
@@ -1719,7 +1719,7 @@
                 "standing player gets vanilla single-block break"
             );
             // Replenish the origin and re-break while sneaking.
-            *me.sneaking.lock_unpoison() = true;
+            me.sneaking.set(true);
             finish_block_break(&me, DimId::Overworld, 5200, 71, 5000, log);
             assert_eq!(block_at(5200, 71, 5000), air, "sneak origin broke");
             assert_eq!(
@@ -1813,8 +1813,8 @@
             comps: Vec<(i64, Vec<u8>)>,
         ) -> (Arc<Client>, std::net::TcpStream) {
             let (me, peer) = loopback_client(name, eid);
-            *me.gm.lock_unpoison() = gm;
-            let held_slot = *me.held.lock_unpoison();
+            me.gm.set(gm);
+            let held_slot = me.held.get();
             me.inv
                 .lock_unpoison()
                 .insert(held_player_menu_slot(held_slot), (item, 1, comps));
@@ -1822,7 +1822,7 @@
         }
 
         fn held_damage(me: &Client) -> Option<i64> {
-            let held_slot = *me.held.lock_unpoison();
+            let held_slot = me.held.get();
             me.inv
                 .lock_unpoison()
                 .get(&held_player_menu_slot(held_slot))
@@ -2032,7 +2032,7 @@
                 .lock_unpoison()
                 .insert(held_player_menu_slot(slot as i16), (item, 1, Vec::new()));
         }
-        *me.gm.lock_unpoison() = 0;
+        me.gm.set(0);
         let mut cells = Cells::new();
         let dim = DimId::Overworld;
         let place = |pos: BlockPos, st: u32| {

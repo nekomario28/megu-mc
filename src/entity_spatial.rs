@@ -338,8 +338,8 @@ impl EntitySpatialGrid {
             let (x, y, z, _, _, _) = *c.pos.lock_unpoison();
             let alive = *c.hp.lock_unpoison() > 0.0;
             let no_physics = c.is_spectator();
-            let sneaking = *c.sneaking.lock_unpoison();
-            let fall_fly = *c.fall_fly.lock_unpoison();
+            let sneaking = c.sneaking.get();
+            let fall_fly = c.fall_fly.get();
             let aabb = player_bounding_box(x, y, z, sneaking, fall_fly);
             let mut row = SpatialEntity {
                 idx,
@@ -753,7 +753,7 @@ mod entity_spatial_tests {
 
         let (survivor, _survivor_peer) = crate::effect_tests::client_pair();
         let (watcher, _watcher_peer) = crate::effect_tests::client_pair_with_eid(991_340);
-        *watcher.gm.lock_unpoison() = 3;
+        watcher.gm.set(3);
         let clients = vec![Arc::new(survivor), Arc::new(watcher)];
         let grid = EntitySpatialGrid::build_mobs_and_clients(&[], &clients);
         let survival = grid

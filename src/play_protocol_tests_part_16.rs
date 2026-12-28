@@ -1140,7 +1140,7 @@ mod interest_sync_tests {
 
         let (viewer, mut viewer_peer) = tracked_client();
         let (watcher, _watcher_peer) = peer_client(991_337);
-        *watcher.gm.lock_unpoison() = 3;
+        watcher.gm.set(3);
         let entities = [player_entity(DimId::Overworld, &watcher, 16.0, 0.0)];
 
         play_wire_test_support::sync_entity_interest(&viewer, &entities);
@@ -1160,7 +1160,7 @@ mod interest_sync_tests {
         // The same row for a spectating viewer: vanilla's
         // `this.getCamera() == this` arm accepts another spectator whose
         // camera is itself.
-        *viewer.gm.lock_unpoison() = 3;
+        viewer.gm.set(3);
         play_wire_test_support::sync_entity_interest(&viewer, &entities);
         assert!(
             viewer
@@ -1197,7 +1197,7 @@ mod interest_sync_tests {
         assert!(read_packet(&mut viewer_peer, drain_until).is_some());
         while read_packet(&mut viewer_peer, drain_until).is_some() {}
 
-        *watcher.gm.lock_unpoison() = 3;
+        watcher.gm.set(3);
         play_wire_test_support::sync_entity_interest(&viewer, &entities);
         assert!(
             !viewer

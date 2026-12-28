@@ -481,10 +481,10 @@ fn materialize_imported_mobs_for_load() {
             hurt_at: Mutex::new(last_action),
             last_hurt_tick: Mutex::new(None),
             vel: Mutex::new(motion),
-            fuse: Mutex::new(0),
-            fire_ticks: Mutex::new(fire),
-            love: Mutex::new(0),
-            air: Mutex::new(air),
+            fuse: std::sync::atomic::AtomicI32::new(0),
+            fire_ticks: std::sync::atomic::AtomicI32::new(fire),
+            love: std::sync::atomic::AtomicI32::new(0),
+            air: std::sync::atomic::AtomicI32::new(air),
         }));
         spawned_keys.push((dim, uuid));
     }

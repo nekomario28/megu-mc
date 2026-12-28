@@ -536,7 +536,7 @@ fn play_reconfigure_exchange(
     // client-information view distance, cookie responses, a pong probe.
     if link.client_view != *view {
         *view = link.client_view;
-        *me.view.lock_unpoison() = link.client_view;
+        me.view.set(link.client_view);
     }
     if !link.cookies.is_empty() {
         let mut map = client_cookies()

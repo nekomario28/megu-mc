@@ -792,9 +792,9 @@ fn dig_required_ticks(seconds: f32, fraction: f64) -> u64 {
 /// client's flags and the collision shapes that would force the 1x1 pose.
 /// A hardcoded `py + 1.62` rejects real 1x1-trapdoor branch mining.
 fn client_eye_y(me: &Client, dim: DimId, px: f64, py: f64, pz: f64) -> f64 {
-    let sneaking = *me.sneaking.lock_unpoison();
-    let fall_fly = *me.fall_fly.lock_unpoison();
-    let sprinting = *me.sprinting.lock_unpoison();
+    let sneaking = me.sneaking.get();
+    let fall_fly = me.fall_fly.get();
+    let sprinting = me.sprinting.get();
     // `Player.updateSwimming`: the swim flag is `isSprinting && isInWater`.
     let swimming =
         sprinting && aabb_in_water_dim(dim, player_bounding_box(px, py, pz, false, false));
@@ -820,15 +820,15 @@ struct Client {
     open_furnace: Mutex<Option<DimBlockPos>>,
     craft: Mutex<HashMap<i16, Stack>>,
     craft9: Mutex<HashMap<i16, Stack>>,
-    open_table: Mutex<bool>,
+    open_table: std::sync::atomic::AtomicBool,
     bow_draw: Mutex<Option<Instant>>,
     dig: Mutex<Option<PendingDig>>,
     eat_start: Mutex<Option<Instant>>,
-    blocking: Mutex<bool>,
-    sprinting: Mutex<bool>,
-    sneaking: Mutex<bool>,
+    blocking: std::sync::atomic::AtomicBool,
+    sprinting: std::sync::atomic::AtomicBool,
+    sneaking: std::sync::atomic::AtomicBool,
     last_melee: Mutex<Instant>,
-    fall_fly: Mutex<bool>,
+    fall_fly: std::sync::atomic::AtomicBool,
     invulnerable: Mutex<i32>, // vanilla LivingEntity.invulnerableTime, in server ticks
     spawn_invulnerable: AtomicI32, // vanilla ServerPlayer.spawnInvulnerableTime (60 ticks on login/respawn)
     last_hurt: Mutex<f32>,    // vanilla LivingEntity.lastHurt: the last accepted damage
@@ -841,11 +841,11 @@ struct Client {
     chunks: Mutex<HashSet<(i32, i32)>>,    // chunks the client currently holds
     chunk_ack: Mutex<ChunkFeedback>,       // chunk batch pacing: the client's requested rate
     gen_sources: Mutex<GenSources>, // generated light emitters per held chunk, for the light pass
-    gm: Mutex<u8>,                  // 0=survival 1=creative 3=spectator
+    gm: std::sync::atomic::AtomicU8, // 0=survival 1=creative 3=spectator
     fall_from: Mutex<f64>,
     food: Mutex<i32>,
-    air: Mutex<i32>,
-    armor_pts: Mutex<i32>,
+    air: std::sync::atomic::AtomicI32,
+    armor_pts: std::sync::atomic::AtomicI32,
     sat: Mutex<f32>,
     walk_acc: Mutex<f64>,
     lastp: Mutex<(f64, f64, f64)>,
@@ -858,14 +858,14 @@ struct Client {
     dim: Mutex<DimId>,
     // The client's effective view distance, mirrored from the connection so commands and
     // portals can rebuild a window of the same size without a stream reference.
-    view: Mutex<i32>,
+    view: std::sync::atomic::AtomicI32,
     spawn_dim: Mutex<DimId>,
     // Set while the client is standing inside a portal block. Cleared on arrival
     // in the destination so the freshly-materialised return portal does not bounce
     // the player straight back (a per-player, not per-block, guard).
-    in_portal: Mutex<bool>,
+    in_portal: std::sync::atomic::AtomicBool,
     portal_at: Mutex<Option<Instant>>,
-    held: Mutex<i16>,
+    held: std::sync::atomic::AtomicI16,
     effs: Mutex<Vec<Eff>>,
     // The `megu:lod_v1` opt-in from the client's `minecraft:register`
     // payload. Vanilla clients never set it and must never receive a `lod_v1`
@@ -1060,15 +1060,15 @@ impl Client {
         shutdown_and_join_writer(&socket, writer, &self.name);
     }
     fn is_creative(&self) -> bool {
-        *self.gm.lock_unpoison() == 1
+        self.gm.get() == 1
     }
     fn is_spectator(&self) -> bool {
-        *self.gm.lock_unpoison() == 3
+        self.gm.get() == 3
     }
     fn touch_aabb(&self) -> EntityAabb {
         let (px, py, pz, ..) = *self.pos.lock_unpoison();
-        let sneaking = *self.sneaking.lock_unpoison();
-        let fall_fly = *self.fall_fly.lock_unpoison();
+        let sneaking = self.sneaking.get();
+        let fall_fly = self.fall_fly.get();
         player_touch_aabb(px, py, pz, sneaking, fall_fly)
     }
 }
@@ -1340,7 +1340,7 @@ fn player_info_update_body(entries: &[PlayerInfoRow<'_>]) -> Vec<u8> {
 }
 fn player_info_add(c: &Client) -> Vec<u8> {
     let skin = c.skin.lock_unpoison().clone();
-    let gamemode = *c.gm.lock_unpoison();
+    let gamemode = c.gm.get();
     player_info_update_body(&[(&c.uuid, c.name.as_str(), &skin, gamemode, true, 0)])
 }
 /// The join-burst `0x3e` the joining client receives: one packet whose entries
@@ -1350,7 +1350,7 @@ fn player_info_update_for_clients(others: &[Arc<Client>]) -> Vec<u8> {
     write_varint(&mut p, others.len() as i64);
     for c in others {
         let skin = c.skin.lock_unpoison().clone();
-        let gamemode = *c.gm.lock_unpoison();
+        let gamemode = c.gm.get();
         player_info_entry_write(&mut p, &c.uuid, &c.name, &skin, gamemode, true, 0);
     }
     p
@@ -1498,7 +1498,7 @@ fn active_cursor_menu_wid(me: &Client) -> u8 {
         1
     } else if me.open_furnace.lock_unpoison().is_some() {
         2
-    } else if *me.open_table.lock_unpoison() {
+    } else if me.open_table.get() {
         3
     } else {
         0
@@ -1695,7 +1695,7 @@ fn legacy_slot_may_place(me: &Client, wsl: i16, stack: &Stack) -> bool {
             && !shulker_menu_slot_accepts(stack.0));
     }
     if me.open_furnace.lock_unpoison().is_some() { return (3..39).contains(&wsl); }
-    if *me.open_table.lock_unpoison() { return (1..=45).contains(&wsl); }
+    if me.open_table.get() { return (1..=45).contains(&wsl); }
     (9..=45).contains(&wsl) || (1..=4).contains(&wsl)
         || ((5..=8).contains(&wsl) && armor_slot_for(stack.0) == wsl)
 }
@@ -1835,7 +1835,7 @@ fn live_slot_limit(session: &LiveMenuSession, slot: i16, slots: i16, output: i16
     }
 }
 fn live_result_preview(c: &Client, session: &mut LiveMenuSession) -> Stack {
-    let creative = *c.gm.lock_unpoison() == 1;
+    let creative = c.gm.get() == 1;
     let (anchor, window) = (session.anchor, session.id);
     match &mut session.menu {
         LiveMenu::Anvil(menu) => {
@@ -1876,7 +1876,7 @@ fn live_take_result_raw(
     match &mut session.menu {
         LiveMenu::Anvil(menu) => {
             let name = anvil_hover_name(&menu.left);
-            let creative = *c.gm.lock_unpoison() == 1;
+            let creative = c.gm.get() == 1;
             let _ = send_player_xp(c, |xp| {
                 if let Some(result) = menu.take_result(&name, xp, creative, |r| receive(r), || Some((world_rng::next_u64() >> 40) as f32 / 16_777_216.0)) {
                     out.wear_anvil = result.damage_anvil;
@@ -2017,7 +2017,7 @@ fn live_quick_craft(
     cursor: &mut Stack, slot: i16, button: i8, slots: i16, output: i16,
 ) -> LiveSlotEffects {
     let mut fx = LiveSlotEffects::default();
-    let creative = *c.gm.lock_unpoison() == 1;
+    let creative = c.gm.get() == 1;
     let (old, header, kind) = (session.quickcraft.status, quickcraft_header(i32::from(button)), quickcraft_type(i32::from(button)));
     session.quickcraft.status = header;
     if !((old == 1 && header == 2) || old == header) || cursor.1 == 0 {
@@ -2243,8 +2243,8 @@ fn live_quick_move_fallback(menu: &LiveMenu, source: &Stack, attempted: bool) ->
 }
 fn window0_swap_click(me: &Arc<Client>, slot: i16, hand_slot: i16) -> bool {
     if slot == hand_slot || !(0..=45).contains(&slot) { return false; }
-    let creative = *me.gm.lock_unpoison() == 1;
-    let selected = *me.held.lock_unpoison();
+    let creative = me.gm.get() == 1;
+    let selected = me.held.get();
     let mut inv = me.inv.lock_unpoison();
     let mut grid = me.craft.lock_unpoison();
     let (result_slot, armor_slot, grid_slot) = (slot == 0, (5..=8).contains(&slot), (1..=4).contains(&slot));
@@ -2295,7 +2295,7 @@ fn window0_swap_click(me: &Arc<Client>, slot: i16, hand_slot: i16) -> bool {
     if changed && !result_slot {
         if grid_slot { if target.1 == 0 { grid.remove(&slot); } else { grid.insert(slot, target); } }
         else if target.1 == 0 { inv.remove(&slot); } else { inv.insert(slot, target); }
-        *me.armor_pts.lock_unpoison() = armor_pts_of(&inv);
+        me.armor_pts.set(armor_pts_of(&inv));
     }
     drop(grid);
     drop(inv);

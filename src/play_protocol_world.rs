@@ -11,7 +11,7 @@ fn send_sign_editor(me: &Client, (x, y, z): BlockPos, front: bool) {
 
 fn play_c2s_update_sign(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacketControl {
     let me = cx.me;
-    if !matches!(*me.gm.lock_unpoison(), 0 | 1) {
+    if !matches!(me.gm.get(), 0 | 1) {
         return PlayPacketControl::Skip;
     }
     // update_sign: pos i64, front bool, 4 strings
@@ -125,7 +125,7 @@ fn play_c2s_set_command_block(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayP
         let dim = *me.dim.lock_unpoison();
         let _ = apply_set_command_block(
             client_permission_level(&me),
-            *me.gm.lock_unpoison(),
+            me.gm.get(),
             command_blocks_enabled(),
             dim,
             update,
@@ -142,7 +142,7 @@ fn play_c2s_set_command_minecart(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> Pl
         let dim = *me.dim.lock_unpoison();
         let _ = apply_set_command_minecart(
             client_permission_level(&me),
-            *me.gm.lock_unpoison(),
+            me.gm.get(),
             command_blocks_enabled(),
             dim,
             update,

@@ -933,10 +933,10 @@ fn effect_runtime_states() -> &'static Mutex<HashMap<i32, EffectTickState>> {
 /// pass rebroadcasts the full composition rather than its two bits alone.
 fn effect_shared_flags(c: &Client, summary: &EffectRuntimeSummary) -> u8 {
     let mut flags = 0u8;
-    if *c.sneaking.lock_unpoison() {
+    if c.sneaking.get() {
         flags |= 0x02;
     }
-    if *c.sprinting.lock_unpoison() {
+    if c.sprinting.get() {
         flags |= 0x08;
     }
     if summary.invisible {
@@ -945,7 +945,7 @@ fn effect_shared_flags(c: &Client, summary: &EffectRuntimeSummary) -> u8 {
     if summary.outlined {
         flags |= 0x40;
     }
-    if *c.fall_fly.lock_unpoison() {
+    if c.fall_fly.get() {
         flags |= 0x80;
     }
     flags
@@ -1397,7 +1397,7 @@ pub(super) fn tick_effects(c: &Client) {
     // effects still tick, still expire and still pay out. The one thing a
     // creative player cannot take is damage (`Player#isInvulnerableTo`), so
     // only the harmful arms below stand down.
-    let damage_blocked = *c.gm.lock_unpoison() == 1;
+    let damage_blocked = c.gm.get() == 1;
     for e in ef.iter_mut() {
         // `MobEffectInstance#tick` samples `shouldApplyEffectTickThisTick`
         // with the *remaining* duration and only then calls
@@ -1459,7 +1459,7 @@ pub(super) fn tick_effects(c: &Client) {
                 // effect guard is held here; do not re-lock it through totem_check.
                 if !damage_blocked && *h <= 0.0 {
                     let mut inv2 = c.inv.lock_unpoison();
-                    let hk = 36i16 + (*c.held.lock_unpoison());
+                    let hk = 36i16 + (c.held.get());
                     let mut saved = false;
                     let mut saved_k = -1i16;
                     let mut saved_now = (0i64, 0u8, Vec::new());
@@ -1526,7 +1526,7 @@ pub(super) fn tick_effects(c: &Client) {
                 // Water Breathing and Conduit Power prevent the ordinary air
                 // supply from reaching the drowning threshold.
                 drop(h);
-                *c.air.lock_unpoison() = server_ticks(AIR_SUPPLY_GT) as i32;
+                c.air.set(server_ticks(AIR_SUPPLY_GT) as i32);
                 h = c.hp.lock_unpoison();
             }
             // `BadOmenMobEffect.isDurationEffectTick` answers true, so the
@@ -2108,11 +2108,11 @@ mod tests {
         effect_runtime_states()
             .lock_unpoison()
             .clear();
-        *client.sneaking.lock_unpoison() = true;
+        client.sneaking.set(true);
         let summary = summarize_active_effects(&[(14, 0), (24, 0)]);
         assert_eq!(effect_shared_flags(&client, &summary), 0x02 | 0x20 | 0x40);
-        *client.sprinting.lock_unpoison() = true;
-        *client.fall_fly.lock_unpoison() = true;
+        client.sprinting.set(true);
+        client.fall_fly.set(true);
         assert_eq!(effect_shared_flags(&client, &summary), 0x02 | 0x08 | 0x20 | 0x40 | 0x80);
         assert_eq!(effect_shared_flags(&client, &summarize_active_effects(&[])), 0x0a | 0x80);
     }

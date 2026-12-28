@@ -76,7 +76,7 @@ mod bogged_shear_interact_tests {
         assert!(matches!(again, PlayPacketControl::Handled));
 
         // Creative mode never damages the tool.
-        *me.gm.lock_unpoison() = 1;
+        me.gm.set(1);
         set_bogged_sheared(eid, false);
         let creative = play_c2s_use_entity_interact(&me, eid, slot);
         assert!(matches!(creative, PlayPacketControl::Skip));
@@ -181,7 +181,7 @@ mod w24_block_use_and_snow_golem_shear_tests {
         assert!(!utility_mob_interact(&me, eid, slot));
 
         // Creative mode leaves shears undamaged on a fresh snow golem.
-        *me.gm.lock_unpoison() = 1;
+        me.gm.set(1);
         let golem2 = test_mob(941_011, golem_type, DimId::Overworld);
         let eid2 = golem2.eid;
         mobs()

@@ -273,7 +273,7 @@ fn parrot_state_view(pet: &PetBehavior) -> ParrotState {
 }
 
 fn consume_one_item(client: &Client, slot: i16) {
-    if *client.gm.lock_unpoison() == 1 {
+    if client.gm.get() == 1 {
         return;
     }
     let mut inv = client.inv.lock_unpoison();
@@ -361,7 +361,7 @@ fn consume_held_one(me: &Arc<Client>, slot: i16) {
 /// still-stacked input keeps the remainder and merges the result through the
 /// normal pickup path (dropping whatever does not fit).
 fn fill_held_result(me: &Client, menu_slot: i16, result: Stack) {
-    if *me.gm.lock_unpoison() == 1 {
+    if me.gm.get() == 1 {
         player_give_or_drop_dim(me, result);
         return;
     }
@@ -457,7 +457,7 @@ fn sync_panda_equipment(target: i32, stack: Stack) {
 /// watchers, and the equipment packet an allay's hand needs. Returns `true`
 /// when the click was consumed.
 fn utility_mob_interact(me: &Arc<Client>, target: i32, slot: i16) -> bool {
-    if *me.gm.lock_unpoison() == 3 {
+    if me.gm.get() == 3 {
         return false;
     }
     let held: Option<Stack> = me
@@ -494,7 +494,7 @@ fn utility_mob_interact(me: &Arc<Client>, target: i32, slot: i16) -> bool {
             drop_spawn_scattered(mob.dim, mx, my + 0.5, mz, item, count, comps, 0, None, None);
         }
         broadcast_entity_sound(target, "minecraft:entity.bogged.shear", SOUND_SOURCE_PLAYERS);
-        if *me.gm.lock_unpoison() != 1 {
+        if me.gm.get() != 1 {
             damage_inv_slot(me, slot);
             inventory_slot_resync(me, slot);
         }
@@ -512,7 +512,7 @@ fn utility_mob_interact(me: &Arc<Client>, target: i32, slot: i16) -> bool {
             broadcast_seen_packet(target, 0x58, &meta);
         }
         MobInteractOutcome::SnowGolemSheared => {
-            if *me.gm.lock_unpoison() != 1 {
+            if me.gm.get() != 1 {
                 damage_inv_slot(me, slot);
                 inventory_slot_resync(me, slot);
             }

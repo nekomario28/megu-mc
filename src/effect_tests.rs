@@ -8,18 +8,18 @@ fn respawn_reset_clears_transient_state_and_retains_inventory() {
     client.inv.lock_unpoison().insert(45, (1, 1, Vec::new()));
     client.effs.lock_unpoison().push(Eff { id: 1, amp: 0, left: 100 });
     *client.absorb.lock_unpoison() = 4.0;
-    *client.air.lock_unpoison() = 0;
+    client.air.set(0);
     *client.invulnerable.lock_unpoison() = 10;
     *client.last_hurt.lock_unpoison() = 5.0;
-    *client.blocking.lock_unpoison() = true;
+    client.blocking.set(true);
     *client.food.lock_unpoison() = 2;
     reset_player_food(&client);
     assert!(client.effs.lock_unpoison().is_empty());
     assert_eq!(*client.absorb.lock_unpoison(), 0.0);
-    assert_eq!(*client.air.lock_unpoison(), AIR_SUPPLY_GT as i32);
+    assert_eq!(client.air.get(), AIR_SUPPLY_GT as i32);
     assert_eq!(*client.invulnerable.lock_unpoison(), 0);
     assert_eq!(*client.last_hurt.lock_unpoison(), 0.0);
-    assert!(!*client.blocking.lock_unpoison());
+    assert!(!client.blocking.get());
     assert_eq!(*client.food.lock_unpoison(), 20);
     assert!(client.inv.lock_unpoison().contains_key(&45));
 }
@@ -147,15 +147,15 @@ pub(super) fn client_pair_with_eid(eid: i32) -> (Client, TcpStream) {
         open_furnace: Mutex::new(None),
         craft: Mutex::new(HashMap::new()),
         craft9: Mutex::new(HashMap::new()),
-        open_table: Mutex::new(false),
+        open_table: std::sync::atomic::AtomicBool::new(false),
         bow_draw: Mutex::new(None),
         dig: Mutex::new(None),
         eat_start: Mutex::new(None),
-        blocking: Mutex::new(false),
-        sprinting: Mutex::new(false),
-        sneaking: Mutex::new(false),
+        blocking: std::sync::atomic::AtomicBool::new(false),
+        sprinting: std::sync::atomic::AtomicBool::new(false),
+        sneaking: std::sync::atomic::AtomicBool::new(false),
         last_melee: Mutex::new(past),
-        fall_fly: Mutex::new(false),
+        fall_fly: std::sync::atomic::AtomicBool::new(false),
         invulnerable: Mutex::new(0),
         spawn_invulnerable: AtomicI32::new(0),
         last_hurt: Mutex::new(0.0),
@@ -167,21 +167,21 @@ pub(super) fn client_pair_with_eid(eid: i32) -> (Client, TcpStream) {
         seen: Mutex::new(EntityIntSet::default()),
         chunks: Mutex::new(HashSet::new()),
         gen_sources: Mutex::new(HashMap::new()),
-        gm: Mutex::new(0),
+        gm: std::sync::atomic::AtomicU8::new(0),
         fall_from: Mutex::new(70.0),
         food: Mutex::new(20),
-        air: Mutex::new(60),
-        armor_pts: Mutex::new(0),
+        air: std::sync::atomic::AtomicI32::new(60),
+        armor_pts: std::sync::atomic::AtomicI32::new(0),
         sat: Mutex::new(5.0),
         walk_acc: Mutex::new(0.0),
         lastp: Mutex::new((0.0, 70.0, 0.0)),
         spawn_pt: Mutex::new(None),
         dim: Mutex::new(DimId::Overworld),
         spawn_dim: Mutex::new(DimId::Overworld),
-        view: Mutex::new(2),
-        in_portal: Mutex::new(false),
+        view: std::sync::atomic::AtomicI32::new(2),
+        in_portal: std::sync::atomic::AtomicBool::new(false),
         portal_at: Mutex::new(None),
-        held: Mutex::new(0),
+        held: std::sync::atomic::AtomicI16::new(0),
         effs: Mutex::new(Vec::new()),
         lod_v1_enabled: AtomicBool::new(false),
         underground_revealed: AtomicBool::new(false),
@@ -591,7 +591,7 @@ fn v1211_instant_health_heals_four_per_level_not_a_full_bar() {
 #[test]
 fn v1211_creative_effects_still_tick_and_only_damage_is_refused() {
     let (client, _receiver) = client_pair();
-    *client.gm.lock_unpoison() = 1;
+    client.gm.set(1);
     *client.hp.lock_unpoison() = 10.0;
     *client.food.lock_unpoison() = 10;
     *client.sat.lock_unpoison() = 0.0;
@@ -899,7 +899,7 @@ fn tick_effects_apply_saturation_water_breathing_and_regeneration() {
     let (client, _receiver) = client_pair();
     *client.food.lock_unpoison() = 18;
     *client.sat.lock_unpoison() = 4.0;
-    *client.air.lock_unpoison() = 3;
+    client.air.set(3);
     *client.hp.lock_unpoison() = 10.0;
     *client.effs.lock_unpoison() = vec![
         Eff {
@@ -923,7 +923,7 @@ fn tick_effects_apply_saturation_water_breathing_and_regeneration() {
 
     assert_eq!(*client.food.lock_unpoison(), 19);
     assert_eq!(*client.sat.lock_unpoison(), 6.0);
-    assert_eq!(*client.air.lock_unpoison(), AIR_SUPPLY_GT as i32);
+    assert_eq!(client.air.get(), AIR_SUPPLY_GT as i32);
     assert_eq!(*client.hp.lock_unpoison(), 11.0);
 }
 

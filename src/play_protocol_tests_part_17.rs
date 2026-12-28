@@ -105,7 +105,7 @@ mod audit1_finish_tests {
         let me = Arc::new(me);
         // Creative: the break clears the cell and fans out the update, with none of the
         // survival bookkeeping the drop/durability tests cover.
-        *me.gm.lock_unpoison() = 1;
+        me.gm.set(1);
         let dim = DimId::Overworld;
         let mut restore = DimRestore::new();
         let (x, y, z) = (31_200, 70, 31_200);
@@ -133,7 +133,7 @@ mod audit1_finish_tests {
         let _guard = world_guard();
         let (me, _peer) = crate::effect_tests::client_pair();
         let me = Arc::new(me);
-        *me.gm.lock_unpoison() = 1;
+        me.gm.set(1);
         let dim = DimId::Overworld;
         let mut restore = DimRestore::new();
         let (x, y, z) = (31_240, 70, 31_240);
@@ -1283,7 +1283,7 @@ mod block_use_parity_tests {
         let pos = (32_200, 250, 32_200);
 
         // Adventure (`gm == 2`): cannot build, so all three PASS.
-        *me.gm.lock_unpoison() = 2;
+        me.gm.set(2);
         for name in ["minecraft:comparator", "minecraft:repeater", "minecraft:light"] {
             let state = reg.state_of(name, None);
             set_block_dim(dim, pos.0, pos.1, pos.2, state);
@@ -1295,7 +1295,7 @@ mod block_use_parity_tests {
         }
 
         // Survival (`gm == 0`): `light` PASSes; `comparator` and `repeater` cycle.
-        *me.gm.lock_unpoison() = 0;
+        me.gm.set(0);
         let light = reg.state_of("minecraft:light", None);
         set_block_dim(dim, pos.0, pos.1, pos.2, light);
         assert!(
@@ -1310,7 +1310,7 @@ mod block_use_parity_tests {
         // name keeps the shared fixture's own identity out of the op list.
         let (mut op_client, _op_peer) = effect_tests::client_pair_with_eid(970_301);
         op_client.name = "w1c-light-op".into();
-        *op_client.gm.lock_unpoison() = 0;
+        op_client.gm.set(0);
         *op_client.dim.lock_unpoison() = dim;
         *op_client.pos.lock_unpoison() = (
             f64::from(pos.0) + 0.5,
@@ -1329,7 +1329,7 @@ mod block_use_parity_tests {
             "an operator in survival must still PASS on minecraft:light"
         );
         assert_eq!(block_at_dim(dim, pos.0, pos.1, pos.2), light);
-        *op.gm.lock_unpoison() = 1;
+        op.gm.set(1);
         // The default light level is 15, so the first cycle wraps to 0.
         assert!(try_use_block_family(&op, dim, pos, light, 0, 1));
         let dimmed = block_at_dim(dim, pos.0, pos.1, pos.2);
@@ -1531,7 +1531,7 @@ mod block_use_parity_tests {
         let _guard = world_guard();
         let (client, _peer) = effect_tests::client_pair();
         let me = Arc::new(client);
-        *me.gm.lock_unpoison() = 0;
+        me.gm.set(0);
         let reg = breg().unwrap();
         let dim = DimId::Overworld;
         let pos = (32_000, 250, 32_000);
@@ -1575,7 +1575,7 @@ mod block_use_parity_tests {
         let _guard = world_guard();
         let (client, _peer) = effect_tests::client_pair();
         let me = Arc::new(client);
-        *me.gm.lock_unpoison() = 0;
+        me.gm.set(0);
         let reg = breg().unwrap();
         let dim = DimId::Overworld;
         let pos = (32_100, 250, 32_100);
@@ -1714,7 +1714,7 @@ mod block_use_parity_tests {
         for (x, gm, want_count) in [(32_300, 0u8, 1u8), (32_304, 1u8, 2u8)] {
             let (client, _peer) = effect_tests::client_pair();
             let me = Arc::new(client);
-            *me.gm.lock_unpoison() = gm;
+            me.gm.set(gm);
             let dandelion = name_to_item("dandelion").unwrap();
             me.inv
                 .lock_unpoison()
@@ -1788,7 +1788,7 @@ let reg = breg().unwrap();
         let _guard = world_guard();
         let (client, _peer) = effect_tests::client_pair();
         let me = Arc::new(client);
-        *me.gm.lock_unpoison() = 0;
+        me.gm.set(0);
         let reg = breg().unwrap();
         let dim = DimId::Overworld;
         let pos = (32_500, 250, 32_500);

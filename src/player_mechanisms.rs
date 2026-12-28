@@ -1658,7 +1658,7 @@ fn channeling_strikes_lightning(
 fn frost_walker_freeze(c: &Client) -> usize {
     let level = {
         let inv = c.inv.lock_unpoison();
-        let held = *c.held.lock_unpoison();
+        let held = c.held.get();
         enchant_effect_inv_slots(14, held, &[8])
             .iter()
             .filter_map(|slot| inv.get(slot))
@@ -1739,7 +1739,7 @@ const FISHING_BASE_WEIGHTS: FishingLootWeights = FishingLootWeights {
 fn apply_fishing_enchants(c: &Client) {
     let (luck, lure) = {
         let inv = c.inv.lock_unpoison();
-        let held = *c.held.lock_unpoison();
+        let held = c.held.get();
         let rod = name_to_item("fishing_rod").unwrap_or(931);
         [36 + held, 45]
             .iter()
@@ -2477,7 +2477,7 @@ mod player_mechanisms_combat_mining_durability_tests {
         assert_eq!(attr_of(&key, "player.sneaking_speed"), 0.3);
         // Swift Sneak changes movement speed only. Vanilla's exhaustion
         // hook still multiplies crouched ground movement by zero.
-        *client.sneaking.lock_unpoison() = true;
+        client.sneaking.set(true);
         let ex = player_movement_exhaustion(&client, (1.0, 70.0, 0.0));
         assert_eq!(ex, 0.0, "enchanted crouching charges no exhaustion");
         client

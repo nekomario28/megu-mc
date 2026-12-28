@@ -633,7 +633,7 @@ mod live_create_tests {
         me.inv
             .lock_unpoison()
             .insert(36, (iron, 4, Vec::new()));
-        *me.held.lock_unpoison() = 0;
+        me.held.set(0);
 
         // Right-click inserts one ingot onto the depot and consumes it.
         assert!(live_create_interact_block(

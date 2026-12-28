@@ -5820,12 +5820,12 @@ pub(crate) fn live_animal_breed_cooldown_tick() {
     let mut newborns: Vec<(i64, DimId, [f64; 3])> = Vec::new();
     for mob in mobs_guard.iter() {
         let is_new = primed && !states.contains_key(&mob.eid);
-        let love = *mob.love.lock_unpoison();
+        let love = mob.love.get();
         let state = states.entry(mob.eid).or_default();
         if state.cooldown > 0 {
             state.cooldown -= 1;
             if love > 0 {
-                *mob.love.lock_unpoison() = 0;
+                mob.love.set(0);
             }
         }
         let effective_love = if state.cooldown > 0 { 0 } else { love };
@@ -6081,7 +6081,7 @@ fn live_turtle_lay_step(mob: &Mob, dim: DimId, on_ground: bool, in_water: bool) 
         nest.dig_ticks = 0;
     }
     // `cgf.s(600)`: `setInLoveTime(600)` re-arms the love clock after laying.
-    *mob.love.lock_unpoison() = 600;
+    mob.love.set(600);
 }
 
 /// Vanilla `Zombie.aiStep` drowning conversion: eyes in water for 600 ticks

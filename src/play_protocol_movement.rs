@@ -119,7 +119,7 @@ fn play_c2s_player_movement(
         // `isFallFlying` under the gamerule.
         let checked_gnd = if riding {
             before.5
-        } else if *me.fall_fly.lock_unpoison()
+        } else if me.fall_fly.get()
             && gamerule_live_value("disableElytraMovementCheck") != 0
         {
             claimed
@@ -255,13 +255,13 @@ fn play_c2s_entity_action(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacke
     let _eid = read_varint(&mut sl);
     if let Some(act) = read_varint(&mut sl) {
         match act {
-            0 => *me.sneaking.lock_unpoison() = true,
-            1 => *me.sneaking.lock_unpoison() = false,
+            0 => me.sneaking.set(true),
+            1 => me.sneaking.set(false),
             2 => {
                 wake_if_sleeping(&me);
             }
             3 | 4 => {
-                *me.sprinting.lock_unpoison() = act == 3;
+                me.sprinting.set(act == 3);
                 // v2: sprint-while-using-item is impossible for
                 // a vanilla client — the FSM keeps the proof.
                 ac_v2_note_sprint(&me, act == 3);
@@ -278,17 +278,17 @@ fn play_c2s_entity_action(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacke
             // environment no longer supports must not stay on the wire.
             8 => {
                 if can_start_fall_flying(&me) {
-                    *me.fall_fly.lock_unpoison() = true;
+                    me.fall_fly.set(true);
                 } else if !can_glide(&me) {
-                    *me.fall_fly.lock_unpoison() = false;
+                    me.fall_fly.set(false);
                 }
             }
             _ => {}
         }
         if (0..=1).contains(&act) || (3..=4).contains(&act) || act == 8 {
-            let sneak = *me.sneaking.lock_unpoison();
-            let sprint = *me.sprinting.lock_unpoison();
-            let glide = *me.fall_fly.lock_unpoison();
+            let sneak = me.sneaking.get();
+            let sprint = me.sprinting.get();
+            let glide = me.fall_fly.get();
             let p = encode_player_pose_metadata(me.eid, sneak, sprint, glide);
             broadcast_seen_packet(me.eid, 0x58, &p);
         }

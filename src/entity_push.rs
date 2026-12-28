@@ -485,10 +485,10 @@ mod entity_push_tests {
             hurt_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
             last_hurt_tick: Mutex::new(None),
             vel: Mutex::new([0.0; 3]),
-            fuse: Mutex::new(0),
-            fire_ticks: Mutex::new(0),
-            love: Mutex::new(0),
-            air: Mutex::new(server_ticks(AIR_SUPPLY_GT) as i32),
+            fuse: std::sync::atomic::AtomicI32::new(0),
+            fire_ticks: std::sync::atomic::AtomicI32::new(0),
+            love: std::sync::atomic::AtomicI32::new(0),
+            air: std::sync::atomic::AtomicI32::new(server_ticks(AIR_SUPPLY_GT) as i32),
         })
     }
 
@@ -515,15 +515,15 @@ mod entity_push_tests {
             open_furnace: Mutex::new(None),
             craft: Mutex::new(HashMap::new()),
             craft9: Mutex::new(HashMap::new()),
-            open_table: Mutex::new(false),
+            open_table: std::sync::atomic::AtomicBool::new(false),
             bow_draw: Mutex::new(None),
             dig: Mutex::new(None),
             eat_start: Mutex::new(None),
-            blocking: Mutex::new(false),
-            sprinting: Mutex::new(false),
-            sneaking: Mutex::new(false),
+            blocking: std::sync::atomic::AtomicBool::new(false),
+            sprinting: std::sync::atomic::AtomicBool::new(false),
+            sneaking: std::sync::atomic::AtomicBool::new(false),
             last_melee: Mutex::new(Instant::now() - Duration::from_secs(10)),
-            fall_fly: Mutex::new(false),
+            fall_fly: std::sync::atomic::AtomicBool::new(false),
             invulnerable: Mutex::new(0),
             spawn_invulnerable: AtomicI32::new(0),
             last_hurt: Mutex::new(0.0),
@@ -536,21 +536,21 @@ mod entity_push_tests {
             chunks: Mutex::new(HashSet::from([(-1, -1), (-1, 0), (0, -1), (0, 0)])),
             chunk_ack: Mutex::new(ChunkFeedback::new(1)),
             gen_sources: Mutex::new(GenSources::default()),
-            gm: Mutex::new(gm),
+            gm: std::sync::atomic::AtomicU8::new(gm),
             fall_from: Mutex::new(y),
             food: Mutex::new(20),
-            air: Mutex::new(server_ticks(AIR_SUPPLY_GT) as i32),
-            armor_pts: Mutex::new(0),
+            air: std::sync::atomic::AtomicI32::new(server_ticks(AIR_SUPPLY_GT) as i32),
+            armor_pts: std::sync::atomic::AtomicI32::new(0),
             sat: Mutex::new(5.0),
             walk_acc: Mutex::new(0.0),
             lastp: Mutex::new((x, y, z)),
             spawn_pt: Mutex::new(None),
             dim: Mutex::new(DimId::Overworld),
             spawn_dim: Mutex::new(DimId::Overworld),
-            view: Mutex::new(2),
-            in_portal: Mutex::new(false),
+            view: std::sync::atomic::AtomicI32::new(2),
+            in_portal: std::sync::atomic::AtomicBool::new(false),
             portal_at: Mutex::new(None),
-            held: Mutex::new(0),
+            held: std::sync::atomic::AtomicI16::new(0),
             effs: Mutex::new(Vec::new()),
             lod_v1_enabled: AtomicBool::new(false),
             underground_revealed: AtomicBool::new(false),
@@ -741,8 +741,8 @@ mod entity_push_tests {
         // 5. Breeding cows within 3.0 blocks using EntitySpatialGrid::query_radius_xz_into.
         let breed_a = spawn_test_mob(9607, 22, 4.5, 64.0, 8.5, 10.0);
         let breed_b = spawn_test_mob(9608, 22, 7.0, 64.0, 8.5, 10.0);
-        *breed_a.love.lock_unpoison() = 20;
-        *breed_b.love.lock_unpoison() = 20;
+        breed_a.love.set(20);
+        breed_b.love.set(20);
 
         clients()
             .lock_unpoison()
@@ -792,8 +792,8 @@ mod entity_push_tests {
         assert_eq!(read_varint(&mut r), Some(9692));
 
         // Breeding must have spawned a baby cow + consumed love.
-        assert_eq!(*breed_a.love.lock_unpoison(), 0);
-        assert_eq!(*breed_b.love.lock_unpoison(), 0);
+        assert_eq!(breed_a.love.get(), 0);
+        assert_eq!(breed_b.love.get(), 0);
         assert!(
             mobs().lock_unpoison().len() >= 9,
             "breeding must spawn baby cow via spatial grid"

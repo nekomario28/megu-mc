@@ -604,13 +604,13 @@ mod decoration_placement_tests {
         assert!(live_mob(ARMOR_STAND_ENTITY_TYPE, (1, 71, 1)).is_none());
 
         set_block_dim(DimId::Overworld, 1, 72, 1, 0);
-        *me.gm.lock_unpoison() = 1;
+        me.gm.set(1);
         use_on(&me, &mut slot, floor, 1);
         assert_eq!(held_count(&me, 0), Some(2), "creative keeps the stand");
         assert!(live_mob(ARMOR_STAND_ENTITY_TYPE, (1, 71, 1)).is_some());
 
         // Face-down is `InteractionResult.FAIL` in `ArmorStandItem.useOn`.
-        *me.gm.lock_unpoison() = 0;
+        me.gm.set(0);
         set_block_dim(DimId::Overworld, 1, 71, 1, 0);
         let before = mobs().lock_unpoison().len();
         use_on(&me, &mut slot, floor, 0);
@@ -828,7 +828,7 @@ mod decoration_placement_tests {
         set_block_dim(DimId::Overworld, floor.0, floor.1, floor.2, name_to_state("stone").unwrap());
         hold(&me, 0, "armor_stand");
         *me.pos.lock_unpoison() = (0.5, 70.0, 0.5, 0.0, 0.0, true);
-        *me.sneaking.lock_unpoison() = true;
+        me.sneaking.set(true);
         let mut slot = 0;
         use_on(&me, &mut slot, floor, 1);
         assert_eq!(held_count(&me, 0), Some(2));

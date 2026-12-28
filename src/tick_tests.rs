@@ -266,10 +266,10 @@ fn d1_reload_saved_drop_eid_does_not_collide_with_mob() {
         hurt_at: Mutex::new(Instant::now()),
         last_hurt_tick: Mutex::new(None),
         vel: Mutex::new([0.0; 3]),
-        fuse: Mutex::new(0),
-        fire_ticks: Mutex::new(0),
-        love: Mutex::new(0),
-        air: Mutex::new(300),
+        fuse: std::sync::atomic::AtomicI32::new(0),
+        fire_ticks: std::sync::atomic::AtomicI32::new(0),
+        love: std::sync::atomic::AtomicI32::new(0),
+        air: std::sync::atomic::AtomicI32::new(300),
     }));
     drops().lock_unpoison().push(Drop {
         eid: 1000,
@@ -1588,7 +1588,7 @@ fn pickup_tick_drains_across_selected_offhand_then_hotbar() {
     let _snapshot = WorldSnapshot::take();
     set_test_region(HashSet::from([(0, 0)]), HashSet::new());
     let (client, _receiver) = client_pair();
-    *client.held.lock_unpoison() = 4;
+    client.held.set(4);
     let stone = name_to_item("stone").unwrap();
     *client.inv.lock_unpoison() = [9, 36, 40, 45]
         .into_iter()
@@ -1690,7 +1690,7 @@ fn pickup_tick_tries_the_next_player_but_never_inserts_a_stale_stack() {
     let stone = name_to_item("stone").unwrap();
     // With two eligible players, the live drop is consumed only once.
     for (full, creative) in [(false, false), (true, false), (true, true)] {
-        *first.gm.lock_unpoison() = u8::from(creative);
+        first.gm.set(u8::from(creative));
         first.inv.lock_unpoison().clear();
         second.inv.lock_unpoison().clear();
         if full {
@@ -2060,7 +2060,7 @@ fn pickup_tick_excludes_spectator_and_dead_players() {
     let _snapshot = WorldSnapshot::take();
     set_test_region(HashSet::from([(0, 0)]), HashSet::new());
     let (spectator, mut spectator_rx) = client_pair();
-    *spectator.gm.lock_unpoison() = 3;
+    spectator.gm.set(3);
     spectator.seen.lock_unpoison().insert(9201);
     let spectator = Arc::new(spectator);
 
@@ -2114,7 +2114,7 @@ fn pickup_tick_excludes_spectator_and_dead_players() {
     assert!(read_packet(&mut dead_rx, Instant::now() + Duration::from_secs(1)).is_none());
 
     // Switching the player back out of spectator into survival allows pickup.
-    *spectator.gm.lock_unpoison() = 0;
+    spectator.gm.set(0);
     drop_tick();
     assert!(drops().lock_unpoison().is_empty());
     assert_eq!(
@@ -2165,8 +2165,8 @@ fn pickup_tick_matches_1_21_1_player_touch_aabb_boundaries() {
     for (eid, x, y, z, sneaking, fall_fly, expect_pickup, reason) in cases {
         client.inv.lock_unpoison().clear();
         drops().lock_unpoison().clear();
-        *client.sneaking.lock_unpoison() = sneaking;
-        *client.fall_fly.lock_unpoison() = fall_fly;
+        client.sneaking.set(sneaking);
+        client.fall_fly.set(fall_fly);
         drops().lock_unpoison().push(Drop {
             eid,
             x,
@@ -3126,7 +3126,7 @@ fn air_supply_is_derived_everywhere_a_creature_is_constructed() {
         .lock()
         .unwrap()
         .iter()
-        .map(|m| *m.air.lock_unpoison())
+        .map(|m| m.air.get())
         .collect();
     *mobs().lock_unpoison() = old_mobs;
     *forceloaded().lock_unpoison() = old_forced;
@@ -3349,10 +3349,10 @@ fn profile_game_tick() {
                     hurt_at: Mutex::new(Instant::now()),
                     last_hurt_tick: Mutex::new(None),
                     vel: Mutex::new([0.0; 3]),
-                    fuse: Mutex::new(0),
-                    fire_ticks: Mutex::new(0),
-                    love: Mutex::new(0),
-                    air: Mutex::new(server_ticks(AIR_SUPPLY_GT) as i32),
+                    fuse: std::sync::atomic::AtomicI32::new(0),
+                    fire_ticks: std::sync::atomic::AtomicI32::new(0),
+                    love: std::sync::atomic::AtomicI32::new(0),
+                    air: std::sync::atomic::AtomicI32::new(server_ticks(AIR_SUPPLY_GT) as i32),
                 }));
             }
         }
@@ -5953,10 +5953,10 @@ fn arrow_sweep_outcome(target_x: f64, velocity: f64) -> (Option<f32>, Option<f64
         hurt_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
         last_hurt_tick: Mutex::new(None),
         vel: Mutex::new([0.0; 3]),
-        fuse: Mutex::new(0),
-        fire_ticks: Mutex::new(0),
-        love: Mutex::new(0),
-        air: Mutex::new(server_ticks(AIR_SUPPLY_GT) as i32),
+        fuse: std::sync::atomic::AtomicI32::new(0),
+        fire_ticks: std::sync::atomic::AtomicI32::new(0),
+        love: std::sync::atomic::AtomicI32::new(0),
+        air: std::sync::atomic::AtomicI32::new(server_ticks(AIR_SUPPLY_GT) as i32),
     }));
     game_tick(|_, tick| tick());
     let hp = mobs()
@@ -6435,7 +6435,7 @@ fn gp2_nightly_hostiles_respect_player_distance_and_dimension() {
     let player = |dim: DimId, spectator: bool, pos: (f64, f64, f64)| {
         let (client, peer) = client_pair();
         *client.dim.lock_unpoison() = dim;
-        *client.gm.lock_unpoison() = if spectator { 3 } else { 0 };
+        client.gm.set(if spectator { 3 } else { 0 });
         *client.pos.lock_unpoison() = (pos.0, pos.1, pos.2, 0.0, 0.0, true);
         (Arc::new(client), peer)
     };
@@ -6642,7 +6642,7 @@ fn gp2_nightly_monster_cap_uses_the_union_of_eligible_player_chunks() {
     let player = |dim: DimId, spectator: bool, pos: (f64, f64, f64)| {
         let (client, peer) = client_pair();
         *client.dim.lock_unpoison() = dim;
-        *client.gm.lock_unpoison() = if spectator { 3 } else { 0 };
+        client.gm.set(if spectator { 3 } else { 0 });
         *client.pos.lock_unpoison() = (pos.0, pos.1, pos.2, 0.0, 0.0, true);
         (Arc::new(client), peer)
     };
@@ -8713,10 +8713,10 @@ fn chest_contract_blocked_single_double_cat_and_unblocked_barrel() {
         hurt_at: Mutex::new(Instant::now()),
         last_hurt_tick: Mutex::new(None),
         vel: Mutex::new([0.0; 3]),
-        fuse: Mutex::new(0),
-        fire_ticks: Mutex::new(0),
-        love: Mutex::new(0),
-        air: Mutex::new(300),
+        fuse: std::sync::atomic::AtomicI32::new(0),
+        fire_ticks: std::sync::atomic::AtomicI32::new(0),
+        love: std::sync::atomic::AtomicI32::new(0),
+        air: std::sync::atomic::AtomicI32::new(300),
     });
     mobs().lock_unpoison().push(cat.clone());
     assert!(
@@ -8869,7 +8869,7 @@ fn chest_contract_recheck_openers_reach_and_lid_close() {
     // Viewer 1 interacts; Observer sits adjacent to watch 0x08 lid events.
     let (v1, mut r1) = fast_chest_viewer(201, right);
     let (obs, mut r_obs) = fast_chest_viewer(202, right);
-    *v1.gm.lock_unpoison() = 0;
+    v1.gm.set(0);
     let audience = [v1.clone(), obs.clone()];
 
     // Check exact `Player.canInteractWithBlock(pos, 4.0)` boundary:
@@ -8893,7 +8893,7 @@ fn chest_contract_recheck_openers_reach_and_lid_close() {
     assert!(frames_on(&mut r_obs).is_empty());
 
     // Move to z = 69.49: dist = sqrt(0.62^2 + 8.49^2) = 8.513 (> 8.5 survival, < 9.0 creative).
-    *v1.gm.lock_unpoison() = 1;
+    v1.gm.set(1);
     *v1.pos.lock_unpoison() = (89.5, f64::from(y), 69.49, 0.0, 0.0, true);
     chest_viewer_tick_on(&audience);
     assert!(
@@ -8902,7 +8902,7 @@ fn chest_contract_recheck_openers_reach_and_lid_close() {
     );
 
     // Switch back to survival at 8.513 -> closes window (`0x12`), drops both halves to 0 (`0x08`).
-    *v1.gm.lock_unpoison() = 0;
+    v1.gm.set(0);
     chest_viewer_tick_on(&audience);
     assert!(v1.open_chest.lock_unpoison().is_none());
     assert!(v1.chest_sync.lock_unpoison().is_none());
@@ -8932,7 +8932,7 @@ fn chest_contract_recheck_openers_reach_and_lid_close() {
 
     // Crouching eye height (1.27 vs 1.62) affects vertical reach cleanly.
     *v1.pos.lock_unpoison() = (89.5, f64::from(y) + 7.89, 60.5, 0.0, 0.0, true);
-    *v1.sneaking.lock_unpoison() = true;
+    v1.sneaking.set(true);
     open_chest_for_client(&v1, win, None, &HashMap::new(), "Chest");
     let _ = frames_on(&mut r1);
     chest_viewer_tick_on(&audience);
@@ -8940,7 +8940,7 @@ fn chest_contract_recheck_openers_reach_and_lid_close() {
         v1.open_chest.lock_unpoison().is_some(),
         "crouching eye height (y + 1.27 -> dy = 8.16 < 8.5) stays open"
     );
-    *v1.sneaking.lock_unpoison() = false;
+    v1.sneaking.set(false);
     chest_viewer_tick_on(&audience);
     assert!(
         v1.open_chest.lock_unpoison().is_none(),
@@ -9064,7 +9064,7 @@ fn chest_contract_3d_block_loot_stays_lazy_until_first_open() {
 
     // Non-spectator open unpacks deterministically once and clears pending metadata.
     let (viewer, _rx) = fast_chest_viewer(301, chest_pos);
-    *viewer.gm.lock_unpoison() = 0;
+    viewer.gm.set(0);
     open_chest_for_client(
         &viewer,
         (ContainerKey::ow(chest_pos), None),
@@ -9385,7 +9385,7 @@ fn chest_contract_3d_ender_chest_emits_block_event_and_invalidates_on_break() {
     let (spec, mut r_spec) = fast_chest_viewer(323, ender_a);
     let (other, mut r_other) = fast_chest_viewer(324, ender_b);
     let (obs, mut r_obs) = fast_chest_viewer(325, ender_a);
-    *spec.gm.lock_unpoison() = 3;
+    spec.gm.set(3);
     let audience = [v1.clone(), v2.clone(), spec.clone(), other.clone(), obs.clone()];
 
     // v1 & v2 open ender_a; other opens ender_b; spec stays out of opener count.
@@ -9584,10 +9584,10 @@ fn test_mob_in_dim(dim: DimId, eid: i32, etype: i64, pos: (f64, f64, f64), hp: f
         hurt_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
         last_hurt_tick: Mutex::new(None),
         vel: Mutex::new([0.0; 3]),
-        fuse: Mutex::new(0),
-        fire_ticks: Mutex::new(0),
-        love: Mutex::new(0),
-        air: Mutex::new(server_ticks(AIR_SUPPLY_GT) as i32),
+        fuse: std::sync::atomic::AtomicI32::new(0),
+        fire_ticks: std::sync::atomic::AtomicI32::new(0),
+        love: std::sync::atomic::AtomicI32::new(0),
+        air: std::sync::atomic::AtomicI32::new(server_ticks(AIR_SUPPLY_GT) as i32),
     })
 }
 
@@ -11274,10 +11274,10 @@ fn mob_tick_observables() -> Vec<MobObs> {
                 m.etype,
                 [p.0, p.1, p.2, f64::from(p.3), f64::from(p.4)],
                 *m.hp.lock_unpoison(),
-                *m.fire_ticks.lock_unpoison(),
-                *m.air.lock_unpoison(),
-                *m.love.lock_unpoison(),
-                *m.fuse.lock_unpoison(),
+                m.fire_ticks.get(),
+                m.air.get(),
+                m.love.get(),
+                m.fuse.get(),
                 *m.last_hurt_tick.lock_unpoison(),
                 *m.vel.lock_unpoison(),
             )
@@ -11688,7 +11688,7 @@ fn quiescent_chunk_tick_gates_random_ticks_by_player_distance_and_forceload() {
     let (client, _receiver) = client_pair();
     *client.pos.lock_unpoison() = (8.5, 64.0, 8.5, 0.0, 0.0, true);
     *client.dim.lock_unpoison() = DimId::Overworld;
-    *client.gm.lock_unpoison() = 0;
+    client.gm.set(0);
     let client = Arc::new(client);
     clients().lock_unpoison().push(client.clone());
     quiescent_chunk_tick();
@@ -11699,7 +11699,7 @@ fn quiescent_chunk_tick_gates_random_ticks_by_player_distance_and_forceload() {
     assert!(!chunks.contains(&(DimId::Nether, 0, 0)));
 
     // The same position as a spectator anchors nothing.
-    *client.gm.lock_unpoison() = 3;
+    client.gm.set(3);
     quiescent_chunk_tick();
     let chunks = quiescent_random_tick_chunks();
     assert!(!chunks.contains(&(DimId::Overworld, 0, 0)));

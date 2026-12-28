@@ -899,7 +899,7 @@ fn damage_stack(st: &mut Stack, random: f32) -> bool {
     false
 }
 fn damage_held(me: &Arc<Client>) -> bool {
-    let slot = 36 + *me.held.lock_unpoison();
+    let slot = 36 + me.held.get();
     damage_inv_slot(me, slot)
 }
 fn damage_inv_slot(me: &Client, slot: i16) -> bool {
@@ -935,7 +935,7 @@ fn inventory_slot_resync(me: &Client, slot: i16) {
 // resend the held slot to the owner after damage/break so the client
 // model stays honest
 fn held_slot_resync(me: &Client) {
-    let hs = *me.held.lock_unpoison();
+    let hs = me.held.get();
     inventory_slot_resync(me, 36 + hs);
 }
 
@@ -1258,7 +1258,7 @@ fn broadcast_drop_spawn_to_dim(dim: DimId, drop: &Drop) {
         if cdim != dim {
             continue;
         }
-        let view = *client.view.lock_unpoison();
+        let view = client.view.get();
         let in_range = {
             let chunks = client.chunks.lock_unpoison();
             !chunks.is_empty()
@@ -5358,7 +5358,7 @@ fn dispense_armor(dim: DimId, front: BlockPos, stack: &Stack) -> bool {
             }
         };
         if let Some(pts) = installed_pts {
-            *client.armor_pts.lock_unpoison() = pts;
+            client.armor_pts.set(pts);
             inventory_slot_resync(&client, player_slot);
             if let Some(pkt) = player_equipment_packet(&client) {
                 broadcast_near(dim, px, py, pz, client.eid, move |_| (0x5b, pkt.clone()));
@@ -6268,7 +6268,7 @@ fn xp_orb_take_points(eid: i32) -> Option<i32> {
 /// store has no equipment split, so the candidate set stays every carried stack
 /// and only the draw itself is pinned to the vanilla one.
 fn xp_mending_candidates(c: &Client) -> Vec<(i16, i32)> {
-    let held = *c.held.lock_unpoison();
+    let held = c.held.get();
     let equip_slots = [36 + held, 45, 5, 6, 7, 8];
     let mut cands: Vec<(i16, i32)> = c
         .inv
@@ -6526,8 +6526,8 @@ fn drop_tick() {
     }
     __t = __prof.then(std::time::Instant::now);
     for (deid, c) in taken {
-        let selected = *c.held.lock_unpoison();
-        let creative = *c.gm.lock_unpoison() == 1;
+        let selected = c.held.get();
+        let creative = c.gm.get() == 1;
         let spectator = c.is_spectator();
         let alive = *c.hp.lock_unpoison() > 0.0;
         let player_aabb = c.touch_aabb();
@@ -6591,7 +6591,7 @@ fn drop_tick() {
                 })
                 .collect();
             if changed.iter().any(|(slot, _)| (5..=8).contains(slot)) {
-                *c.armor_pts.lock_unpoison() = armor_pts_of(&inv);
+                c.armor_pts.set(armor_pts_of(&inv));
             }
             (
                 accepted || restored,
@@ -7180,7 +7180,7 @@ fn fishing_catch(rod: &Stack, owner_eid: i32, open_water: bool) -> Vec<Stack> {
 }
 
 pub(crate) fn fishing_enchant_levels(client: &Client) -> (i32, i32) {
-    let selected = *client.held.lock_unpoison();
+    let selected = client.held.get();
     let inventory = client.inv.lock_unpoison();
     let components = inventory
         .get(&(36 + selected))
@@ -10997,7 +10997,7 @@ fn chest_window_blocked(window: (ContainerKey, Option<ContainerKey>)) -> bool {
 fn client_eye_pos(c: &Client) -> (f64, f64, f64) {
     let (px, py, pz, ..) = *c.pos.lock_unpoison();
     // 1.21.1 `Player` pose eye heights (`cmx.<clinit>`): standing 1.62f, crouching 1.27f.
-    let eye_h = if *c.sneaking.lock_unpoison() {
+    let eye_h = if c.sneaking.get() {
         1.27
     } else {
         1.62
@@ -11016,7 +11016,7 @@ fn can_interact_with_block(c: &Client, pos: BlockPos, extra: f64) -> bool {
     // `double d = this.blockInteractionRange() + distance;`
     // `return new AABB(pos).distanceToSqr(this.getEyePosition()) < d * d;`
     // `Attributes.BLOCK_INTERACTION_RANGE` = 4.5, creative modifier `+0.5` -> 5.0.
-    let creative = *c.gm.lock_unpoison() == 1;
+    let creative = c.gm.get() == 1;
     let base = {
         let attr = attr_effective_of(&c.name, "generic.block_interaction_range");
         if attr > 0.0 {
@@ -11099,7 +11099,7 @@ fn chest_still_valid(
                 return false;
             };
             // `Attributes.ENTITY_INTERACTION_RANGE` = 3.0, creative modifier `+2.0` -> 5.0.
-            let base = if *c.gm.lock_unpoison() == 1 {
+            let base = if c.gm.get() == 1 {
                 5.0
             } else {
                 3.0
@@ -16620,8 +16620,8 @@ fn use_live_block_entity(
             open_live_menu(c, Some(key), LiveMenu::Lectern);
             return true;
         }
-        let creative = *c.gm.lock_unpoison() == 1;
-        let held_index = *c.held.lock_unpoison();
+        let creative = c.gm.get() == 1;
+        let held_index = c.held.get();
         let hit = || packet_hit.or_else(|| live_entity_hit(c, (x, y, z)));
         let mut inv = c.inv.lock_unpoison();
         let inv_before = inv.clone();
@@ -17042,7 +17042,7 @@ fn tick_live_trial_spawner(
         let mut ominous_visitor = false;
         for client in players.iter().filter(|client| {
             *client.dim.lock_unpoison() == dim
-                && *client.gm.lock_unpoison() == 0
+                && client.gm.get() == 0
         }) {
             let (px, py, pz, ..) = *client.pos.lock_unpoison();
             let outside = [px - center[0], py - center[1], pz - center[2]]
@@ -18851,7 +18851,7 @@ fn paint_slot(me: &Client, wsl: i16, per: u8, cur: &mut Stack) {
                 resync_slot(me, 2, wsl, st);
             }
         }
-    } else if *me.open_table.lock_unpoison() {
+    } else if me.open_table.get() {
         if (10..=45).contains(&wsl) {
             let mut inv = me.inv.lock_unpoison();
             let index = wsl - 1;
@@ -20824,7 +20824,7 @@ fn open_live_merchant(c: &Client, mob: &Mob) {
 
 #[cfg(all(test, megu_vanilla_data))]
 fn open_live_block_menu(c: &Client, key: DimBlockPos, state: u32) -> bool {
-    let held = *c.held.lock_unpoison();
+    let held = c.held.get();
     open_live_block_menu_for_hand(c, key, state, held, true)
 }
 
@@ -20972,7 +20972,7 @@ fn open_live_menu(c: &Client, anchor: Option<DimBlockPos>, menu: LiveMenu) {
         sync_chest_openers_dim(&audience, &before);
     }
     *c.open_furnace.lock_unpoison() = None;
-    if std::mem::take(&mut *c.open_table.lock_unpoison()) {
+    if c.open_table.swap_val(false) {
         let grid = std::mem::take(&mut *c.craft9.lock_unpoison());
         return_live_inputs(c, grid.into_values());
     }
@@ -21410,7 +21410,7 @@ fn sync_live_menu_mode(
             // "Too Expensive!"; only the output slot empties.
             let (level_cost, result) = menu.result_with_cost(
                 &anvil_hover_name(&menu.left),
-                *c.gm.lock_unpoison() == 1,
+                c.gm.get() == 1,
             );
             properties.extend(anvil_window_properties(level_cost));
             vec![
@@ -21744,7 +21744,7 @@ fn throw_from_player(c: &Client, stack: Stack) {
 fn return_live_inputs(c: &Client, stacks: impl IntoIterator<Item = Stack>) {
     let (x, y, z, ..) = *c.pos.lock_unpoison();
     let dim = *c.dim.lock_unpoison();
-    let selected = *c.held.lock_unpoison();
+    let selected = c.held.get();
     let mut inventory = c.inv.lock_unpoison();
     for mut stack in stacks {
         pickup_into_inventory(&mut inventory, selected, false, &mut stack);
@@ -21897,7 +21897,7 @@ fn live_enchant_button(c: &Client, window: i32, button: i32) {
     let mut enchanting_anchor = None;
     if let LiveMenu::Enchanting(menu) = &mut session.menu {
         enchanting_anchor = session.anchor;
-        let creative = *c.gm.lock_unpoison() == 1;
+        let creative = c.gm.get() == 1;
         let mut seed = connection.enchantment_seed.lock_unpoison();
         let mut rng = generation_math::Lcg::new(i64::from(*seed) as u64);
         let before = *seed;
@@ -21933,7 +21933,7 @@ fn live_lectern_button(c: &Client, key @ (dim, x, y, z): DimBlockPos, button: i3
         return;
     };
     let (lectern, pulse_end) = (&mut entry.lectern, &mut entry.pulse_end);
-    if button == 3 && matches!(*c.gm.lock_unpoison(), 0 | 1) {
+    if button == 3 && matches!(c.gm.get(), 0 | 1) {
         if let Some(book) = lectern.book.as_ref().and_then(BlockEntityItem::to_stack) {
             lectern.take_book();
             *pulse_end = None;
@@ -22411,8 +22411,8 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
         container_changed |= fx.container;
         if fx.horse.is_some() { horse_armor_sync = fx.horse; }
     } else if matches!(click, ClickType::Swap | ClickType::Clone | ClickType::Throw) {
-        let creative = *c.gm.lock_unpoison() == 1;
-        let selected = *c.held.lock_unpoison();
+        let creative = c.gm.get() == 1;
+        let selected = c.held.get();
         let mut drop_item = |stack: Stack| throw_from_player(c, stack);
         let fx = live_swap_clone_throw(c, session, slots, output_slot, &mut inventory, &mut cursor, slot, click, button, creative, selected, &mut drop_item);
         offer_changed |= fx.offer;
@@ -22475,7 +22475,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
                 } else {
                     let stack = &mut entry.menu.slots[slot as usize];
                     let before = stack.1;
-                    pickup_into_inventory(&mut inventory, *c.held.lock_unpoison(), false, stack);
+                    pickup_into_inventory(&mut inventory, c.held.get(), false, stack);
                     before != stack.1
                 };
                 // `CriteriaTriggers.BREWED_POTION`: a player taking a brewed
@@ -22515,7 +22515,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
                     } else {
                         pickup_into_inventory(
                             &mut inventory,
-                            *c.held.lock_unpoison(),
+                            c.held.get(),
                             false,
                             &mut target,
                         );
@@ -22532,7 +22532,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
             if !(0..slots_len).contains(&slot) {
                 return;
             }
-            let selected = *c.held.lock_unpoison();
+            let selected = c.held.get();
             let mut container_taken = None;
             let Some(updated) = container_menu_with_slots_mut(dim, (x, y, z), menu, |stacks| {
                 let Some(target) = stacks.get_mut(slot as usize) else {
@@ -22560,7 +22560,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
                 container_takes.push(taken);
             }
         } else if let LiveMenu::Horse { entity_id, is_llama } = session.menu {
-            let selected = *c.held.lock_unpoison();
+            let selected = c.held.get();
             let limit = live_input_limit(&session.menu, slot as usize, &cursor);
             if slot == 0 && !is_llama {
                 let mut target: Stack = if is_mob_saddled(entity_id) {
@@ -22617,7 +22617,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
             if click == ClickType::Pickup {
                 click_live_input(target, &mut cursor, button, limit);
             } else {
-                pickup_into_inventory(&mut inventory, *c.held.lock_unpoison(), false, target);
+                pickup_into_inventory(&mut inventory, c.held.get(), false, target);
             }
             drop(inputs);
             if let (LiveMenu::Stonecutter(menu), Some(before)) =
@@ -23749,7 +23749,7 @@ fn consume_with_remainder(
     expected_item: i64,
     remainder: Option<Stack>,
 ) {
-    if *me.gm.lock_unpoison() == 1 {
+    if me.gm.get() == 1 {
         return;
     }
     let rem = remainder.filter(|r| r.0 > 0 && r.1 > 0);
@@ -23780,7 +23780,7 @@ fn consume_with_remainder(
 }
 
 fn consume_exact_hand_stack(me: &Client, slot: i16, item: i64) {
-    if *me.gm.lock_unpoison() == 1 {
+    if me.gm.get() == 1 {
         return;
     }
     let mut inv = me.inv.lock_unpoison();
@@ -23802,10 +23802,10 @@ fn give_stack_or_drop(me: &Arc<Client>, stack: Stack) {
     }
     let dim = *me.dim.lock_unpoison();
     let (x, y, z, ..) = *me.pos.lock_unpoison();
-    if *me.gm.lock_unpoison() == 1 {
+    if me.gm.get() == 1 {
         return;
     }
-    let held_index = *me.held.lock_unpoison();
+    let held_index = me.held.get();
     let mut inv = me.inv.lock_unpoison();
     let before = inv.clone();
     let mut candidate = inv.clone();
@@ -23867,7 +23867,7 @@ fn tick_player_item_use(me: &Arc<Client>) {
         *me.eat_start.lock_unpoison() = None;
         return;
     };
-    let held_slot = *me.held.lock_unpoison();
+    let held_slot = me.held.get();
     let eat_hand = use_item_hand_store()
         .get(&me.eid)
         .copied()
@@ -25050,7 +25050,7 @@ fn try_use_bucket_air(me: &Arc<Client>, use_slot: i16, used_item: i64) -> bool {
     let dim = *me.dim.lock_unpoison();
     let (px, py, pz, yaw, pitch, _) = *me.pos.lock_unpoison();
     let eye_y = client_eye_y(me, dim, px, py, pz);
-    let creative = *me.gm.lock_unpoison() == 1;
+    let creative = me.gm.get() == 1;
     let reach = if creative { 5.0 } else { 4.5 };
 
     if item_name == "bucket" {
@@ -25243,7 +25243,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                     }
                     let dim = *me.dim.lock_unpoison();
                     let selected = held_player_menu_slot(held_slot);
-                    let creative = *me.gm.lock_unpoison() == 1;
+                    let creative = me.gm.get() == 1;
                     for (fish, fcnt, fcomps) in catch {
                         let mut stack: Stack = (fish, fcnt, fcomps);
                         let before = me.inv.lock_unpoison().clone();
@@ -25561,7 +25561,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                             vel[0] = -yr.sin() * 0.45;
                             vel[2] = yr.cos() * 0.45;
                         }
-                        let creative = *me.gm.lock_unpoison() == 1;
+                        let creative = me.gm.get() == 1;
                         if !creative {
                             let mut inv2 = me.inv.lock_unpoison();
                             if let Some(st) = inv2.get_mut(&use_slot) {
@@ -25593,7 +25593,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                 let dim = *me.dim.lock_unpoison();
                 let (x, y, z, yaw, pitch, _) = *me.pos.lock_unpoison();
                 let eye_y = client_eye_y(me, dim, x, y, z);
-                let creative = *me.gm.lock_unpoison() == 1;
+                let creative = me.gm.get() == 1;
                 let reach = if creative { 5.0 } else { 4.5 };
                 if let Some(hit) = fluid_pov_raycast(
                     reg,
@@ -25642,7 +25642,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                 let dim = *me.dim.lock_unpoison();
                 let (x, y, z, yaw, pitch, _) = *me.pos.lock_unpoison();
                 let eye_y = client_eye_y(me, dim, x, y, z);
-                let creative = *me.gm.lock_unpoison() == 1;
+                let creative = me.gm.get() == 1;
                 let reach = if creative { 5.0 } else { 4.5 };
                 if let Some(ray_hit) = fluid_pov_raycast(
                     reg,
@@ -25788,12 +25788,12 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
         if item_to_name(used_item) == Some("shield") {
             drop(inv);
             if !eat_release {
-                *me.blocking.lock_unpoison() = true;
+                me.blocking.set(true);
                 note_item_use_start(me);
                 start_active_item_use(me, use_hand);
                 ac_v2_note_use_item(me);
             } else {
-                *me.blocking.lock_unpoison() = false;
+                me.blocking.set(false);
             }
             return;
         }
@@ -25810,7 +25810,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             // vanilla: right-click equips armor into its slot (swaps)
             drop(inv);
             let hs = use_slot;
-            let creative = *me.gm.lock_unpoison() == 1;
+            let creative = me.gm.get() == 1;
             let mut inv2 = me.inv.lock_unpoison();
             if armor_removal_blocked(asl, inv2.get(&asl), creative) {
                 drop(inv2);
@@ -25918,7 +25918,7 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             return;
         }
     }
-    if *me.gm.lock_unpoison() != 1 {
+    if me.gm.get() != 1 {
         // Only the exact hand that started the use may feed the player. An
         // empty hand is a pass, never a search through arbitrary inventory slots.
         let (slot, it, fc, eaten) = {
@@ -28102,8 +28102,8 @@ mod qol_death_restore_tests {
         drop_tick();
         let inv = client.inv.lock_unpoison().clone();
         assert_eq!(inv.get(&8), Some(&stack(netherite, 1)));
-        assert_eq!(*client.armor_pts.lock_unpoison(), armor_pts_of(&inv));
-        assert_eq!(*client.armor_pts.lock_unpoison(), 3);
+        assert_eq!(client.armor_pts.get(), armor_pts_of(&inv));
+        assert_eq!(client.armor_pts.get(), 3);
     }
 
     /// Live path, disabled: the identical drop with the identical hint takes
@@ -30483,7 +30483,7 @@ fn block_entity_lock(key: DimBlockPos) -> Option<LockPredicate> {
 /// does not satisfy the predicate. Returns true when access is allowed.
 fn container_lock_gate(c: &Client, key: DimBlockPos) -> bool {
     let Some(pred) = block_entity_lock(key) else { return true };
-    let held_index = *c.held.lock_unpoison();
+    let held_index = c.held.get();
     let held = c
         .inv
         .lock_unpoison()
@@ -31918,7 +31918,7 @@ fn cauldron_item_interact(
         }
     }
     // Creative still transforms the cauldron but keeps the held stack.
-    if *c.gm.lock_unpoison() != 1 {
+    if c.gm.get() != 1 {
         let mut inv = c.inv.lock_unpoison();
         let cur = inv.get(&selected).cloned().unwrap_or_default();
         if cur.1 > 0 {
@@ -32154,7 +32154,7 @@ fn knowledge_book_use(me: &Arc<Client>, held_slot: i16) {
         // player's persisted `PlayerRecipeBook` and go out as one `0x41` ADD.
         unlock_named_recipes_and_sync(me, &recipes);
     }
-    if *me.gm.lock_unpoison() != 1 {
+    if me.gm.get() != 1 {
         let mut inv = me.inv.lock_unpoison();
         if let Some(st) = inv.get_mut(&selected) {
             st.1 = st.1.saturating_sub(1);
@@ -32208,7 +32208,7 @@ fn tick_elytra_firework_boosts(players: &[Arc<Client>]) {
                 continue;
             };
             if boost.left == 0
-                || !*player.fall_fly.lock_unpoison()
+                || !player.fall_fly.get()
                 || *player.dim.lock_unpoison() != boost.dim
             {
                 finished.push(*rocket);
@@ -32328,7 +32328,7 @@ fn firework_rocket_use(me: &Arc<Client>, selected: i16) {
         0,
         -1,
     );
-    if *me.fall_fly.lock_unpoison() {
+    if me.fall_fly.get() {
         let mut boosts = elytra_firework_boosts();
         boosts.retain(|_, boost| boost.left > 0);
         if boosts.len() < MAX_ELYTRA_FIREWORK_BOOSTS || boosts.contains_key(&eid) {
@@ -32344,7 +32344,7 @@ fn firework_rocket_use(me: &Arc<Client>, selected: i16) {
             );
         }
     }
-    if *me.gm.lock_unpoison() != 1 {
+    if me.gm.get() != 1 {
         let mut inv = me.inv.lock_unpoison();
         if let Some(st) = inv.get_mut(&selected) {
             st.1 = st.1.saturating_sub(1);
@@ -32442,7 +32442,7 @@ fn firework_rocket_use_on(
         0,
         -1,
     );
-    if *me.gm.lock_unpoison() != 1 {
+    if me.gm.get() != 1 {
         let mut inv = me.inv.lock_unpoison();
         if let Some(st) = inv.get_mut(&selected) {
             st.1 = st.1.saturating_sub(1);
@@ -33454,7 +33454,7 @@ mod mega_scale_xp_tests {
         client.eid = eid;
         *client.pos.lock_unpoison() =
             (pos.0, pos.1, pos.2, 0.0, 0.0, true);
-        *client.gm.lock_unpoison() = gm;
+        client.gm.set(gm);
         *client.hp.lock_unpoison() = hp;
         *client.dim.lock_unpoison() = dim;
         let client = Arc::new(client);
@@ -35077,8 +35077,8 @@ mod surv2_trials_furnaces_potions_tests {
             (name_to_item("shield").unwrap(), 1, Vec::new()),
         );
         air_use_item(&client, 0, 0, Some(1), false);
-        assert!(*client.blocking.lock_unpoison());
-        *client.blocking.lock_unpoison() = false;
+        assert!(client.blocking.get());
+        client.blocking.set(false);
 
         // Milk clears the Raid Omen effect, so its last tick never runs and
         // `Raids.createOrExtendRaid` cannot fire.
@@ -35101,7 +35101,7 @@ mod surv2_trials_furnaces_potions_tests {
 
         let rocket = name_to_item("firework_rocket").unwrap();
         client.inv.lock_unpoison().insert(45, (rocket, 1, Vec::new()));
-        *client.fall_fly.lock_unpoison() = true;
+        client.fall_fly.set(true);
         firework_rocket_use(&client, 45);
         assert!(!client.inv.lock_unpoison().contains_key(&45));
         assert!(elytra_firework_boosts()
@@ -35115,7 +35115,7 @@ mod surv2_trials_furnaces_potions_tests {
             .retain(|_, boost| boost.owner != client.eid);
         fireworks()
             .retain(|firework| firework.owner != client.eid);
-        *client.fall_fly.lock_unpoison() = false;
+        client.fall_fly.set(false);
 
         let minecart = name_to_item("minecart").unwrap();
         client.inv.lock_unpoison().insert(36, (minecart, 1, Vec::new()));
@@ -35449,8 +35449,8 @@ mod jukebox_song_table_and_potion_anvil_wiring_tests {
         let saved_tick = TICK_IDX.swap(100, Ordering::Relaxed);
         let (client, _receiver) = crate::effect_tests::client_pair();
         let client = Arc::new(client);
-        *client.gm.lock_unpoison() = 0;
-        *client.held.lock_unpoison() = 0;
+        client.gm.set(0);
+        client.held.set(0);
         let apple = name_to_item("golden_apple").expect("golden_apple item id");
         client
             .inv
@@ -41156,7 +41156,7 @@ mod w12_enchant_beacon_parity_tests {
         let client = Arc::new(client);
         let dim = DimId::Overworld;
         *client.dim.lock_unpoison() = dim;
-        *client.gm.lock_unpoison() = 0;
+        client.gm.set(0);
 
         let ax = 12_340;
         let ay = 120;
@@ -41270,7 +41270,7 @@ mod w12_enchant_beacon_parity_tests {
         let client = Arc::new(client);
         let dim = DimId::Overworld;
         *client.dim.lock_unpoison() = dim;
-        *client.gm.lock_unpoison() = 0;
+        client.gm.set(0);
 
         let campfire_lit = reg.with_prop(
             reg.with_prop(reg.state_of("minecraft:campfire", None), "lit", "true"),

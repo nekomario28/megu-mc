@@ -335,7 +335,7 @@ fn place_recipe_pick_slot(
 fn place_live_recipe(me: &Arc<Client>, place: &PlaceRecipe) {
     let grid_is_3x3 = if place.window_id == 0 {
         false
-    } else if place.window_id == 3 && *me.open_table.lock_unpoison() {
+    } else if place.window_id == 3 && me.open_table.get() {
         true
     } else {
         return;

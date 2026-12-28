@@ -79,11 +79,11 @@ fn switch_client_dimension_with_data_kept(
         id
     };
     drop(seen);
-    *me.in_portal.lock_unpoison() = false;
+    me.in_portal.set(false);
     *me.fall_from.lock_unpoison() = target.1;
     *ack = ChunkFeedback::new(VANILLA_SEED_CHUNKS_PER_TICK);
     connection_limits::set_chunk_feedback_window(&mut ack, window_batch(view));
-    let gm = *me.gm.lock_unpoison();
+    let gm = me.gm.get();
     let mut rp = spawn_info_dim(new_dim, gm);
     rp.push(data_kept);
     let abilities = sync_player_flying(me.eid, gm, None);
@@ -1072,7 +1072,7 @@ fn aeronautics_portal_transfer_tick() -> usize {
             transfer.target_eye[1] - eye_height,
             transfer.target_eye[2],
         );
-        let view = *me.view.lock_unpoison();
+        let view = me.view.get();
         switch_client_dimension(&me, target_dim, (landing.0, landing.1, landing.2, yaw, pitch), view);
         send_seamless_dim_commit(&me, target_dim, landing, entry_vel, yaw, pitch);
         committed += 1;

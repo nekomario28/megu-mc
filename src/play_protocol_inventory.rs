@@ -2,7 +2,7 @@
 /// draw, and their tick/hand tracking) when the player switches hotbar slots,
 /// matching vanilla `ServerGamePacketListenerImpl::handleSetCarriedItem`.
 fn cancel_active_item_use(me: &Client) {
-    *me.blocking.lock_unpoison() = false;
+    me.blocking.set(false);
     me.eat_start.lock_unpoison().take();
     me.bow_draw.lock_unpoison().take();
     item_use_start_ticks()
@@ -22,7 +22,7 @@ fn play_c2s_held_item_slot(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPack
                 cancel_active_item_use(&me);
             }
             held_slot = next_slot;
-            *me.held.lock_unpoison() = held_slot;
+            me.held.set(held_slot);
             sync_main_hand_attack_ticker(&me);
             // `MapItem.inventoryTick` needs no help here: the per-tick pass in
             // `map_inventory_tick` already tracks the map in this slot, and the
@@ -132,7 +132,7 @@ fn play_c2s_set_creative_slot(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayP
     let me = Arc::clone(cx.me);
     // set_creative_slot: slot i16 + slot data (alive creative only)
     if b.len() >= 3
-        && *me.gm.lock_unpoison() == 1
+        && me.gm.get() == 1
         && *me.hp.lock_unpoison() > 0.0
     {
         let Some((slot, mut st)) = slot_read_wire(b) else {
@@ -188,7 +188,7 @@ fn play_c2s_set_creative_slot(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayP
         }
         {
             let iv = me.inv.lock_unpoison();
-            *me.armor_pts.lock_unpoison() = armor_pts_of(&iv);
+            me.armor_pts.set(armor_pts_of(&iv));
         }
         // echo container set_slot (0x15): window 0 echoes carry the
         // shared inventory counter (`incrementStateId`), not 0.
@@ -285,7 +285,7 @@ fn play_c2s_set_beacon_effect(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayP
                 return (false, false);
             };
             let held_slot =
-                held_player_menu_slot(*me.held.lock_unpoison());
+                held_player_menu_slot(me.held.get());
             let stack = me
                 .inv
                 .lock_unpoison()
@@ -369,7 +369,7 @@ fn play_c2s_close_window(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacket
     *me.open_chest.lock_unpoison() = None;
     *me.chest_sync.lock_unpoison() = None;
     *me.open_furnace.lock_unpoison() = None;
-    *me.open_table.lock_unpoison() = false;
+    me.open_table.set(false);
     beacon_menu_anchors()
         .remove(&me.eid);
     {
@@ -785,7 +785,7 @@ fn play_c2s_window_click_mode0(
             } else {
                 let islot = slot + 6;
                 click_slot(&mut inv, &mut cur, islot, btn as i8);
-                *me.armor_pts.lock_unpoison() = armor_pts_of(&inv);
+                me.armor_pts.set(armor_pts_of(&inv));
             }
         }
         // Snapshot the changed slots and properties before acquiring the socket mutex.
@@ -831,7 +831,7 @@ fn play_c2s_window_click_mode0(
         }
         return PlayPacketControl::Skip;
     }
-    if *me.open_table.lock_unpoison() {
+    if me.open_table.get() {
         if slot != -999 && !(0..=45).contains(&slot) {
             return PlayPacketControl::Skip;
         }
@@ -896,7 +896,7 @@ fn play_c2s_window_click_mode0(
                 };
                 if take > 0 {
                     let overflow = consume_crafting_grid(&mut grid, 1..=9);
-                    let selected = *me.held.lock_unpoison();
+                    let selected = me.held.get();
                     let dim = *me.dim.lock_unpoison();
                     let (px, py, pz, ..) = *me.pos.lock_unpoison();
                     for mut remainder in overflow {
@@ -913,7 +913,7 @@ fn play_c2s_window_click_mode0(
             click_slot(&mut grid, &mut cur, slot, btn as i8);
         } else if (10..=45).contains(&slot) {
             click_slot(&mut inv, &mut cur, slot - 1, btn as i8);
-            *me.armor_pts.lock_unpoison() = armor_pts_of(&inv);
+            me.armor_pts.set(armor_pts_of(&inv));
         }
         // echo changed slot + result
         let (it, c, _ce) = if slot == 0 {
@@ -1096,13 +1096,13 @@ fn play_c2s_window_click_mode0(
         let mut cur = me.cursor.lock_unpoison();
         if cur.1 > 0 && armor_slot_ok(cur.0, slot) || cur.1 == 0 {
             click_slot(&mut inv, &mut cur, slot, btn as i8);
-            *me.armor_pts.lock_unpoison() = armor_pts_of(&inv);
+            me.armor_pts.set(armor_pts_of(&inv));
         }
     } else if (9..=44).contains(&slot) {
         let mut inv = me.inv.lock_unpoison();
         let mut cur = me.cursor.lock_unpoison();
         click_slot(&mut inv, &mut cur, slot, btn as i8);
-        *me.armor_pts.lock_unpoison() = armor_pts_of(&inv);
+        me.armor_pts.set(armor_pts_of(&inv));
     }
     let post_grid = me.craft.lock_unpoison().clone();
     let post_inv = me.inv.lock_unpoison().clone();
@@ -1359,7 +1359,7 @@ fn play_c2s_crafting_table_click(me: &Arc<Client>, slot: i16, button: u8, mode: 
                 &mut grid,
                 1..=9,
                 craft3_result,
-                *me.held.lock_unpoison(),
+                me.held.get(),
             );
             outgoing.extend(drops);
             crafted_takes.extend(takes);
@@ -1413,7 +1413,7 @@ fn play_c2s_crafting_table_click(me: &Arc<Client>, slot: i16, button: u8, mode: 
                         inv.insert(hand, result);
                         // `ResultSlot.onTake` remainders join the inventory
                         // first and only drop what does not fit.
-                        let selected = *me.held.lock_unpoison();
+                        let selected = me.held.get();
                         for mut remainder in consume_crafting_grid(&mut grid, 1..=9) {
                             pickup_into_inventory(&mut inv, selected, false, &mut remainder);
                             if remainder.1 > 0 {
@@ -1442,7 +1442,7 @@ fn play_c2s_crafting_table_click(me: &Arc<Client>, slot: i16, button: u8, mode: 
                 let n = if button == 0 { 1.min(result.1) } else { result.1 };
                 crafted_takes.push((result.0, n));
                 outgoing.push((result.0, n, result.2.clone()));
-                let selected = *me.held.lock_unpoison();
+                let selected = me.held.get();
                 for mut remainder in consume_crafting_grid(&mut grid, 1..=9) {
                     pickup_into_inventory(&mut inv, selected, false, &mut remainder);
                     if remainder.1 > 0 {
@@ -1566,7 +1566,7 @@ fn play_c2s_window_click_mode6(
             return PlayPacketControl::Skip;
         }
     }
-    let table_open = *me.open_table.lock_unpoison();
+    let table_open = me.open_table.get();
     let forward = button == 0;
 
     let mut cur = me.cursor.lock_unpoison();
@@ -2154,7 +2154,7 @@ fn play_c2s_window_click_mode14(
                     crafted_takes_2x2.push((result.0, n));
                     let (px, py, pz, ..) = *me.pos.lock_unpoison();
                     drop_live_stack_dim(dim, (px, py + 1.3, pz), (result.0, n, result.2.clone()));
-                    let selected = *me.held.lock_unpoison();
+                    let selected = me.held.get();
                     for mut remainder in consume_crafting_grid(&mut grid, 1..=4) {
                         pickup_into_inventory(&mut inv, selected, false, &mut remainder);
                         if remainder.1 > 0 {
@@ -2180,7 +2180,7 @@ fn play_c2s_window_click_mode14(
                 &inv.get(&slot).cloned().unwrap_or((0, 0, Vec::new())),
             );
         } else if slot == 0 {
-            let selected = *me.held.lock_unpoison();
+            let selected = me.held.get();
             let (overflow, takes) = quick_move_crafting_result_with_takes(
                 &mut inv,
                 &mut grid,
@@ -2196,7 +2196,7 @@ fn play_c2s_window_click_mode14(
         } else {
             window0_quick_move_slot(&mut inv, &mut grid, slot);
         }
-        *me.armor_pts.lock_unpoison() = armor_pts_of(&inv);
+        me.armor_pts.set(armor_pts_of(&inv));
         drop(grid);
         drop(inv);
         if !crafted_takes_2x2.is_empty() {
@@ -2347,7 +2347,7 @@ fn play_c2s_window_click(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacket
             .is_some()
         {
             2
-        } else if *me.open_table.lock_unpoison() {
+        } else if me.open_table.get() {
             3
         } else {
             0
@@ -2365,7 +2365,7 @@ fn play_c2s_window_click(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPacket
         if container_state_stale(&me, wid, click_state_id) {
             resend_container_content(&me, wid);
         }
-        let creative = *me.gm.lock_unpoison() == 1;
+        let creative = me.gm.get() == 1;
         if wid == 0 && (5..=8).contains(&slot) && matches!(mode, 0 | 1 | 4) {
             let stack = me
                 .inv
@@ -2477,7 +2477,7 @@ fn open_window_slot_stack(me: &Client, slot: i16) -> Option<Stack> {
             None => empty(),
         });
     }
-    if *me.open_table.lock_unpoison() {
+    if me.open_table.get() {
         if !(0..=45).contains(&slot) {
             return None;
         }
@@ -2805,7 +2805,7 @@ mod clone_click_tests {
 
     fn pair(creative: bool) -> Arc<Client> {
         let (me, _peer) = crate::effect_tests::client_pair();
-        *me.gm.lock_unpoison() = if creative { 1 } else { 0 };
+        me.gm.set(if creative { 1 } else { 0 });
         Arc::new(me)
     }
 
@@ -3021,8 +3021,8 @@ mod ac_hotbar_inventory_tests {
         let (me, _peer) = crate::effect_tests::client_pair();
         let me = Arc::new(me);
         let now = Instant::now();
-        *me.held.lock_unpoison() = 0;
-        *me.blocking.lock_unpoison() = true;
+        me.held.set(0);
+        me.blocking.set(true);
         *me.eat_start.lock_unpoison() = Some(now);
         *me.bow_draw.lock_unpoison() = Some(now);
         note_item_use_start(&me);
@@ -3049,7 +3049,7 @@ mod ac_hotbar_inventory_tests {
         // Re-selecting the current slot preserves active item use (no vanilla false positive).
         play_c2s_held_item_slot(&mut cx, &0i16.to_be_bytes());
         assert_eq!(*cx.held_slot, 0);
-        assert!(*me.blocking.lock_unpoison());
+        assert!(me.blocking.get());
         assert!(me.eat_start.lock_unpoison().is_some());
         assert!(me.bow_draw.lock_unpoison().is_some());
 
@@ -3057,15 +3057,15 @@ mod ac_hotbar_inventory_tests {
         for bad in [-1i16, 9, i16::MIN, i16::MAX] {
             play_c2s_held_item_slot(&mut cx, &bad.to_be_bytes());
             assert_eq!(*cx.held_slot, 0);
-            assert_eq!(*me.held.lock_unpoison(), 0);
-            assert!(*me.blocking.lock_unpoison());
+            assert_eq!(me.held.get(), 0);
+            assert!(me.blocking.get());
         }
 
         // Switching to a different valid hotbar slot cancels all active item use.
         play_c2s_held_item_slot(&mut cx, &2i16.to_be_bytes());
         assert_eq!(*cx.held_slot, 2);
-        assert_eq!(*me.held.lock_unpoison(), 2);
-        assert!(!*me.blocking.lock_unpoison());
+        assert_eq!(me.held.get(), 2);
+        assert!(!me.blocking.get());
         assert!(me.eat_start.lock_unpoison().is_none());
         assert!(me.bow_draw.lock_unpoison().is_none());
         assert!(!item_use_start_ticks()
@@ -3125,7 +3125,7 @@ mod ac_hotbar_inventory_tests {
 
         // Spectator: offhand swap rejected.
         *me.hp.lock_unpoison() = 20.0;
-        *me.gm.lock_unpoison() = 3;
+        me.gm.set(3);
         assert_eq!(
             play_c2s_window_click(&mut cx, &swap_offhand),
             PlayPacketControl::Skip
@@ -3136,7 +3136,7 @@ mod ac_hotbar_inventory_tests {
         );
 
         // Alive survival player: offhand swap succeeds.
-        *me.gm.lock_unpoison() = 0;
+        me.gm.set(0);
         assert_eq!(
             play_c2s_window_click(&mut cx, &swap_offhand),
             PlayPacketControl::Handled
@@ -3180,7 +3180,7 @@ mod ac_hotbar_inventory_tests {
         pkt.extend_from_slice(&slot_wire(&(1, 1, Vec::new())));
 
         // Survival cannot set creative slots.
-        *me.gm.lock_unpoison() = 0;
+        me.gm.set(0);
         play_c2s_set_creative_slot(&mut cx, &pkt);
         assert!(!me
             .inv
@@ -3188,7 +3188,7 @@ mod ac_hotbar_inventory_tests {
             .contains_key(&36));
 
         // Dead creative player cannot set creative slots.
-        *me.gm.lock_unpoison() = 1;
+        me.gm.set(1);
         *me.hp.lock_unpoison() = 0.0;
         play_c2s_set_creative_slot(&mut cx, &pkt);
         assert!(!me
@@ -3202,7 +3202,7 @@ mod ac_hotbar_inventory_tests {
         let _guard = crate::world_guard();
         let (me, _peer) = crate::effect_tests::client_pair();
         let me = Arc::new(me);
-        *me.gm.lock_unpoison() = 1;
+        me.gm.set(1);
         *me.cursor.lock_unpoison() = (1, 64, Vec::new());
 
         play_c2s_window_click_mode5_clone(&me, 0, true, -999, 8);

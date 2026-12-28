@@ -26,7 +26,7 @@ fn try_use_block_family(
         .map(|stack| stack.0)
         .unwrap_or(0);
     let held_name = item_to_name(held_item);
-    let gm = *me.gm.lock_unpoison();
+    let gm = me.gm.get();
     let creative = gm == 1;
     let may_build = gm == 0 || gm == 1;
     let cx = f64::from(x) + 0.5;

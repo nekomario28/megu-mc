@@ -240,7 +240,7 @@ fn can_glide(me: &Client) -> bool {
 /// Whether action 8 may start fall-flying: vanilla's
 /// `Player.tryToStartFallFlying` gate — not already gliding, and `canGlide`.
 fn can_start_fall_flying(me: &Client) -> bool {
-    if *me.fall_fly.lock_unpoison() {
+    if me.fall_fly.get() {
         return false;
     }
     can_glide(me)
@@ -259,7 +259,7 @@ fn dispatch_player_shrieker_vibration(me: &Client, at: (f64, f64, f64)) {
     if !can_summon_shrieker_near(DimId::Overworld, bx, by, bz) {
         return;
     }
-    let sneaking = *me.sneaking.lock_unpoison();
+    let sneaking = me.sneaking.get();
     let now_tick = TICK.load(Ordering::Relaxed);
     for dx in -8i32..=8 {
         for dy in -4i32..=4 {
@@ -1042,7 +1042,7 @@ fn send_window0_slot(me: &Client, slot: i16, stack: &Stack) {
 /// Consume one item from the active hotbar hand in survival-like modes and
 /// echo the hand slot. Returns false when the hand is already empty.
 fn consume_one_held_item(me: &Client, held_slot: i16) -> bool {
-    if *me.gm.lock_unpoison() == 1 {
+    if me.gm.get() == 1 {
         return true;
     }
     let key = held_player_menu_slot(held_slot);
@@ -1119,8 +1119,8 @@ fn with_inventory_resync<R>(me: &Client, f: impl FnOnce() -> R) -> R {
 /// the player's feet. Returns the inventory snapshot after the attempt.
 fn player_give_or_drop_dim(me: &Client, mut stack: Stack) {
     let dim = *me.dim.lock_unpoison();
-    let selected = *me.held.lock_unpoison();
-    let creative = *me.gm.lock_unpoison() == 1;
+    let selected = me.held.get();
+    let creative = me.gm.get() == 1;
     let before = me.inv.lock_unpoison().clone();
     {
         let mut inv = me.inv.lock_unpoison();
@@ -1408,7 +1408,7 @@ fn try_tool_block_use(
     );
     // `HoneycombItem.useOn`: consumes 1 honeycomb in survival; axe/hoe/shovel
     // transforms use `hurtAndBreak(1, ...)`. Creative takes neither.
-    if *me.gm.lock_unpoison() != 1 {
+    if me.gm.get() != 1 {
         if result.action == ToolAction::WaxCopper {
             consume_one_item(me, menu_slot);
         } else {
@@ -1489,7 +1489,7 @@ fn play_c2s_use_item_for_hand_inner(
 }
 
 fn skip_block_use(me: &Client, hotbar: i16) -> bool {
-    if !*me.sneaking.lock_unpoison() {
+    if !me.sneaking.get() {
         return false;
     }
     let inv = me.inv.lock_unpoison();
@@ -1632,7 +1632,7 @@ const CAKE_SLICE_SATURATION: f32 = 0.4;
 /// Creative is the only invulnerable mode that reaches this path — a spectator
 /// never gets past the interaction gate above — and `needsFood` is `food < 20`.
 fn player_can_eat(me: &Client) -> bool {
-    *me.gm.lock_unpoison() == 1
+    me.gm.get() == 1
         || *me.food.lock_unpoison() < 20
 }
 

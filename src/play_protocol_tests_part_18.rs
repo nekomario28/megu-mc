@@ -996,7 +996,7 @@ mod vp2_item_use_entity_component_tests {
         crate::test_support::require_vanilla_data();
         let _guard = world_guard();
         let (me, _peer) = fixture(42_432);
-        *me.gm.lock_unpoison() = 1;
+        me.gm.set(1);
         let slot = held_player_menu_slot(0);
         let water = name_to_state("water").expect("water block state");
         let previous = block_at(CELL.0, CELL.1, CELL.2);
@@ -1313,7 +1313,7 @@ mod gamemaster_editor_packet_tests {
         client.eid = eid;
         client.name = name.to_string();
         client.uuid = [0x60u8; 16];
-        *client.gm.lock_unpoison() = gamemode;
+        client.gm.set(gamemode);
         *client.dim.lock_unpoison() = DimId::Overworld;
         *client.pos.lock_unpoison() = (
             f64::from(cell.0) + 0.5,

@@ -131,7 +131,7 @@ fn execute_loot_context(
         }
         ExecuteEntity::Mob(mob) => {
             ctx.this_on_fire =
-                *mob.fire_ticks.lock_unpoison() > 0;
+                mob.fire_ticks.get() > 0;
             ctx.this_is_baby = is_baby(mob.eid);
             if let Some(ExecTag::String(name)) = execute_entity_extra_nbt()
                 .get(&mob.eid)
@@ -288,8 +288,8 @@ impl ExecuteEntity {
     fn eye_height(&self) -> f64 {
         f64::from(match self {
             Self::Player(player) => {
-                let sneaking = *player.sneaking.lock_unpoison();
-                let flying = *player.fall_fly.lock_unpoison();
+                let sneaking = player.sneaking.get();
+                let flying = player.fall_fly.get();
                 player_eye_height(sneaking, flying)
             }
             Self::Mob(mob) => entity_eye_height_1211(mob.etype),
@@ -908,7 +908,7 @@ impl ExecuteSource {
                 let (name, level, gamemode) = match entity {
                     ExecuteEntity::Player(player) => {
                         use brigadier::SelectorGameMode::*;
-                        let mode = match *player.gm.lock_unpoison() {
+                        let mode = match player.gm.get() {
                             1 => Creative,
                             2 => Adventure,
                             3 => Spectator,
@@ -1817,7 +1817,7 @@ fn execute_items_condition(
                             }
                             continue;
                         }
-                        let held = *player.held.lock_unpoison();
+                        let held = player.held.get();
                         let indices = execute_player_slot_indices(slot, held);
                         let inv = player.inv.lock_unpoison();
                         for idx in indices {
@@ -2996,7 +2996,7 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
             fields.insert(
                 NbtString::text("Air"),
                 ExecTag::Short(
-                    (*player.air.lock_unpoison()
+                    (player.air.get()
                         * GAME_TICKS_PER_TICK as i32) as i16,
                 ),
             );
@@ -3008,7 +3008,7 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
             fields.insert(NbtString::text("Fire"), ExecTag::Short(fire_gt as i16));
             fields.insert(
                 NbtString::text("playerGameType"),
-                ExecTag::Int(i32::from(*player.gm.lock_unpoison())),
+                ExecTag::Int(i32::from(player.gm.get())),
             );
             if let Some((sx, sy, sz, yaw)) =
                 *player.spawn_pt.lock_unpoison()
@@ -3024,7 +3024,7 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
                 );
                 fields.insert(NbtString::text("SpawnForced"), ExecTag::Byte(1));
             }
-            let held = *player.held.lock_unpoison();
+            let held = player.held.get();
             fields.insert(
                 NbtString::text("SelectedItemSlot"),
                 ExecTag::Int(i32::from(held)),
@@ -3110,19 +3110,19 @@ fn execute_entity_data(entity: &ExecuteEntity) -> ExecTag {
             fields.insert(
                 NbtString::text("Air"),
                 ExecTag::Short(
-                    (*mob.air.lock_unpoison()
+                    (mob.air.get()
                         * GAME_TICKS_PER_TICK as i32) as i16,
                 ),
             );
             fields.insert(
                 NbtString::text("Fire"),
                 ExecTag::Short(
-                    (*mob.fire_ticks.lock_unpoison()
+                    (mob.fire_ticks.get()
                         * GAME_TICKS_PER_TICK as i32) as i16,
                 ),
             );
             if matches!(kind, "minecraft:creeper" | "minecraft:tnt") {
-                let fuse = *mob.fuse.lock_unpoison();
+                let fuse = mob.fuse.get();
                 let fuse_val = if kind == "minecraft:creeper" && fuse == 0 {
                     30
                 } else {
@@ -3675,24 +3675,21 @@ fn execute_write_mob_data(mob: &Mob, path: &ExecuteNbtPath, value: &ExecTag) -> 
                     let number = execute_nbt_number(value)
                         .filter(|n| n.is_finite())
                         .ok_or("Invalid entity data value")?;
-                    *mob.air.lock_unpoison() =
-                        number as i16 as i32;
+                    mob.air.set(number as i16 as i32);
                     Ok(())
                 }
                 "Fire" => {
                     let number = execute_nbt_number(value)
                         .filter(|n| n.is_finite())
                         .ok_or("Invalid entity data value")?;
-                    *mob.fire_ticks.lock_unpoison() =
-                        number as i16 as i32 / GAME_TICKS_PER_TICK as i32;
+                    mob.fire_ticks.set(number as i16 as i32 / GAME_TICKS_PER_TICK as i32);
                     Ok(())
                 }
                 "Fuse" => {
                     let number = execute_nbt_number(value)
                         .filter(|n| n.is_finite())
                         .ok_or("Invalid entity data value")?;
-                    *mob.fuse.lock_unpoison() =
-                        (number as i32).clamp(0, i16::MAX as i32);
+                    mob.fuse.set((number as i32).clamp(0, i16::MAX as i32));
                     Ok(())
                 }
                 "id" | "UUID" => Err(unsupported()),

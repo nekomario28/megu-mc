@@ -3738,7 +3738,7 @@ fn run_clear_command_parity(args: &[&str], me: Option<&Arc<Client>>) -> String {
                 }
             }
             if max != Some(0) {
-                *c.armor_pts.lock_unpoison() = armor_pts_of(&inv);
+                c.armor_pts.set(armor_pts_of(&inv));
             }
             // resync window 0 so the client drops the cleared items
             let mut q = vec![0u8];
@@ -11354,7 +11354,7 @@ impl TpMover {
                 if *client.dim.lock_unpoison() != dim {
                     // A cross-dimension /tp is a real respawn, not a coordinate
                     // patch: the client needs 0x47 and a whole new window.
-                    let view = *client.view.lock_unpoison();
+                    let view = client.view.get();
                     switch_client_dimension(client, dim, (x, y, z, yaw, pitch), view);
                 } else {
                     teleport_in_dimension(
@@ -11733,7 +11733,7 @@ fn loot_source_tool(tool: Option<&str>, me: Option<&Arc<Client>>) -> Option<Stac
             let slot = if tool == "offhand" {
                 OFFHAND_MENU_SLOT
             } else {
-                held_player_menu_slot(*client.held.lock_unpoison())
+                held_player_menu_slot(client.held.get())
             };
             let stack = client
                 .inv
@@ -12012,7 +12012,7 @@ fn loot_roll_source(
                     Ok(ExecuteEntity::Mob(mob)) => {
                         let (mx, my, mz, ..) = *mob.pos.lock_unpoison();
                         let burning =
-                            *mob.fire_ticks.lock_unpoison() > 0;
+                            mob.fire_ticks.get() > 0;
                         Ok(mob_loot_from_command(
                             dim,
                             mob.etype,
@@ -12389,12 +12389,12 @@ fn run_loot_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> St
                                     None => slot_spec.to_owned(),
                                 }
                             };
-                            let Some(slot) = loot_slot_of(&spec, *c.held.lock_unpoison()) else { continue };
+                            let Some(slot) = loot_slot_of(&spec, c.held.get()) else { continue };
                             let clamped = make_clamped_stack(st.0, u32::from(st.1), st.2.clone());
                             {
                                 let mut inv = c.inv.lock_unpoison();
                                 inv.insert(slot, clamped.clone());
-                                *c.armor_pts.lock_unpoison() = armor_pts_of(&inv);
+                                c.armor_pts.set(armor_pts_of(&inv));
                             }
                             let mut p = vec![0u8];
                             write_varint(&mut p, i64::from(inv_state_next(c)));
@@ -13170,12 +13170,7 @@ fn run_hub_command(me: Option<&Arc<Client>>) -> String {
 /// tail) and the anti-xray lane that reads the new mode. `/gamemode` and
 /// managed-world entry share this one path.
 fn apply_player_gamemode(client: &Arc<Client>, mode: u8) {
-    let previous = {
-        let mut gm = client.gm.lock_unpoison();
-        let previous = *gm;
-        *gm = mode;
-        previous
-    };
+    let previous = client.gm.swap_val(mode);
     let mut packet = vec![3u8];
     packet.extend_from_slice(&f32::from(mode).to_be_bytes());
     let abilities = sync_player_flying(client.eid, mode, None);
@@ -13552,7 +13547,7 @@ fn run_world_command(ctx: &CmdCtx, args: &[&str]) -> String {
             // `GameType` is part of entering a managed world: the spawn packet
             // below carries it, so it must be set before the dimension switch.
             apply_player_gamemode(client, gamemode.vanilla_id());
-            let view = (*client.view.lock_unpoison())
+            let view = (client.view.get())
                 .clamp(2, live_view_distance());
             switch_client_dimension(client, dim, (spawn[0], spawn[1], spawn[2], 0.0, 0.0), view);
             format!(
@@ -14193,7 +14188,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                 let mut last_name = String::new();
                 for tid in &target_ids {
                     if let Some(c) = cls.iter().find(|c| c.eid.to_string() == *tid) {
-                        if *c.gm.lock_unpoison() != mode {
+                        if c.gm.get() != mode {
                             apply_player_gamemode(c, mode);
                             last_name = c.name.clone();
                             updated += 1;
@@ -14238,7 +14233,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
             } else { me.cloned() };
             match target {
                 Some(c) => {
-                    if *c.gm.lock_unpoison() == mode {
+                    if c.gm.get() == mode {
                         record_command_result(0);
                         return format!("Game mode is already {gm}");
                     }
@@ -15010,7 +15005,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                     gave_names.push(c.name.clone());
                     let max_stack = item_stack_max(item, &comps).clamp(1, i64::from(u8::MAX)) as u8;
                     let dim = *c.dim.lock_unpoison();
-                    let selected = held_player_menu_slot(*c.held.lock_unpoison());
+                    let selected = held_player_menu_slot(c.held.get());
                     let before = c.inv.lock_unpoison().clone();
                     let mut remaining = cnt;
                     let mut overflow: Vec<Stack> = Vec::new();
@@ -15112,7 +15107,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                 let cls: Vec<Arc<Client>> = client_snapshot();
                 for t in &targets {
                     let Some(c) = cls.iter().find(|c| c.eid.to_string() == *t) else { continue };
-                    let slot = 36 + *c.held.lock_unpoison();
+                    let slot = 36 + c.held.get();
                     let mut inv = c.inv.lock_unpoison();
                     let Some(st) = inv.get_mut(&slot) else { continue };
                     if !enchant_applicable(st.0, eid) { continue }
@@ -15307,7 +15302,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                                     .and_then(|c| {
                                         let sl = slot_of(
                                             s_slot_sp,
-                                            *c.held.lock_unpoison(),
+                                            c.held.get(),
                                         )?;
                                         c.inv
                                             .lock_unpoison()
@@ -15375,7 +15370,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                             };
                             let Some(slot) = slot_of(
                                 dst_slot_sp,
-                                *c.held.lock_unpoison(),
+                                c.held.get(),
                             ) else {
                                 continue;
                             };
@@ -15393,8 +15388,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                                 } else {
                                     inv.insert(slot, (item, cnt, comps.clone()));
                                 }
-                                *c.armor_pts.lock_unpoison() =
-                                    armor_pts_of(&inv);
+                                c.armor_pts.set(armor_pts_of(&inv));
                             }
                             let mut p = vec![0u8];
                             write_varint(&mut p, i64::from(inv_state_next(c)));
@@ -15615,7 +15609,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                                     done += 1;
                                     continue;
                                 }
-                                let Some(slot) = slot_of(slot_sp, *c.held.lock_unpoison()) else { continue };
+                                let Some(slot) = slot_of(slot_sp, c.held.get()) else { continue };
                                 if matches!(slot, 6..=8)
                                     && item != 0
                                     && cnt != 0
@@ -15630,7 +15624,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                                     } else {
                                         inv.insert(slot, (item, cnt, comps.clone()));
                                     }
-                                    *c.armor_pts.lock_unpoison() = armor_pts_of(&inv);
+                                    c.armor_pts.set(armor_pts_of(&inv));
                                 }
                                 {   // resync the touched slot (held fast path + generic)
                                     let mut p = vec![0u8]; write_varint(&mut p, i64::from(inv_state_next(c)));
@@ -15728,7 +15722,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                                         .map(|eq| eq.get(eq_slot).clone());
                                 }
                                 client_snapshot().into_iter().find(|c| c.eid.to_string() == *t).and_then(|c| {
-                                    let slot = slot_of(s_slot_sp, *c.held.lock_unpoison())?;
+                                    let slot = slot_of(s_slot_sp, c.held.get())?;
                                     c.inv.lock_unpoison().get(&slot).cloned()
                                 })
                             })
@@ -15947,7 +15941,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                             let cls: Vec<Arc<Client>> = client_snapshot();
                             for t in &tgts {
                                 let Some(c) = cls.iter().find(|c| c.eid.to_string() == *t) else { continue };
-                                let Some(slot) = slot_of(slot_sp, *c.held.lock_unpoison()) else { continue };
+                                let Some(slot) = slot_of(slot_sp, c.held.get()) else { continue };
                                 let current = c
                                     .inv
                                     .lock_unpoison()
@@ -15968,7 +15962,7 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
                                     } else {
                                         inv.insert(slot, next.clone());
                                     }
-                                    *c.armor_pts.lock_unpoison() = armor_pts_of(&inv);
+                                    c.armor_pts.set(armor_pts_of(&inv));
                                 }
                                 {   // resync the touched slot
                                     let mut p = vec![0u8]; write_varint(&mut p, i64::from(inv_state_next(c)));
@@ -16799,7 +16793,7 @@ fn run_clear_command_v26(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) 
             }
         }
         if max != Some(0) && player_removed > 0 {
-            *c.armor_pts.lock_unpoison() = armor_pts_of(&inv);
+            c.armor_pts.set(armor_pts_of(&inv));
             let mut q = vec![0u8];
             write_varint(&mut q, i64::from(inv_state_next(c)));
             write_varint(&mut q, 46);
@@ -18418,7 +18412,7 @@ mod p5f_parity_tests {
             p5f_run(&ctx, "/loot replace entity p5f-loot weapon.mainhand loot p5f:emerald"),
             "Replaced 1 slot(s)"
         );
-        let held = 36 + *c.held.lock_unpoison();
+        let held = 36 + c.held.get();
         assert_eq!(
             c.inv.lock_unpoison().get(&held).map(|s| (s.0, s.1)),
             Some((emerald, 1))
@@ -20557,7 +20551,7 @@ mod admin_wire_tests {
         assert!(reply.contains("Teleported to world aw_gm_world"), "{reply}");
         assert!(reply.contains("creative"), "{reply}");
         // Vanilla `GameType.CREATIVE.getId()`.
-        assert_eq!(*me.gm.lock_unpoison(), 1);
+        assert_eq!(me.gm.get(), 1);
         assert_eq!(
             *me.dim.lock_unpoison(),
             DimId::parse_dimension_id("megu:aw_gm_world").expect("registered")
@@ -21820,7 +21814,7 @@ mod gcmd2a_tests {
     fn leaving_spectator_points_the_camera_back_at_the_player() {
         let _world = world_guard();
         let (client, mut rx) = gcmd2a_client(19181, "gcmd2a_spec", [0x31u8; 16]);
-        *client.gm.lock_unpoison() = GAMEMODE_SPECTATOR;
+        client.gm.set(GAMEMODE_SPECTATOR);
         // The client had been rendering through a mob: `ServerPlayer.camera`
         // names it, and nothing used to clear that on a gamemode change.
         spectator_cameras()

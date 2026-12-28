@@ -1837,7 +1837,7 @@ fn decode_teleport_to_entity(body: &[u8]) -> Option<[u8; 16]> {
 /// section shares: `hasPermissions(2)` plus creative mode.
 fn sender_gamemaster_permitted(me: &Client) -> bool {
     client_permission_level(me) >= 2
-        && *me.gm.lock_unpoison() == 1
+        && me.gm.get() == 1
 }
 
 /// `BuiltInRegistries.BLOCK_ENTITY_TYPE` names of the two blocks whose editor

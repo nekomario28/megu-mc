@@ -776,7 +776,7 @@ fn ac_capture(me: &Client, (x, y, z): (f64, f64, f64)) -> AcMoverState {
     }
     let (soul_speed_lvl, has_riptide) = {
         let inv = me.inv.lock_unpoison();
-        let held = *me.held.lock_unpoison();
+        let held = me.held.get();
         let mut soul_lvl = 0;
         if let Some((_, _, comps)) = inv.get(&8) {
             s.depth_strider = enchant_level(comps, 7);
@@ -788,8 +788,8 @@ fn ac_capture(me: &Client, (x, y, z): (f64, f64, f64)) -> AcMoverState {
             .any(|(_, _, comps)| enchant_level(comps, 31) > 0);
         (soul_lvl, riptide)
     };
-    s.gliding = *me.fall_fly.lock_unpoison();
-    s.game_mode = *me.gm.lock_unpoison();
+    s.gliding = me.fall_fly.get();
+    s.game_mode = me.gm.get();
     let dim = *me.dim.lock_unpoison();
     let (bx, bz) = (x.floor() as i32, z.floor() as i32);
     let mut in_water = false;
@@ -1053,7 +1053,7 @@ fn ac_exemption(me: &Client) -> Option<&'static str> {
     if !c.check_ops && player_is_admin(&me.name) {
         return Some("operator");
     }
-    let gm = *me.gm.lock_unpoison();
+    let gm = me.gm.get();
     let now = Instant::now();
     let in_grace = ac_with_player(me, |ac| {
         if ac.last_game_mode != Some(gm) {
@@ -1522,7 +1522,7 @@ fn ac_entity_interaction_reach_for(creative: bool, base_range: f64) -> f64 {
 
 fn ac_entity_interaction_reach(me: &Client) -> f64 {
     let base_range = attr_of(&format!("p:{}", me.name), "player.entity_interaction_range");
-    ac_entity_interaction_reach_for(*me.gm.lock_unpoison() == 1, base_range)
+    ac_entity_interaction_reach_for(me.gm.get() == 1, base_range)
 }
 
 fn ac_check_attack(me: &Client, dim: DimId, target: [f64; 3], target_eid: i32) -> bool {
@@ -1817,7 +1817,7 @@ fn ac_has_infinite_materials(gm: u8) -> bool {
 /// resolves to window-0 slot 45. Not an exemption-aware check: an operator in survival
 /// uses up items like anyone else.
 fn ac_consume_placed_item(me: &Client, held_slot: i16) {
-    if ac_has_infinite_materials(*me.gm.lock_unpoison()) {
+    if ac_has_infinite_materials(me.gm.get()) {
         return;
     }
     let slot = 36 + held_slot;
@@ -2184,8 +2184,8 @@ where
 }
 
 fn ac_player_pose_height(me: &Client, dim: DimId, from: (f64, f64, f64), state: &AcMoverState) -> f64 {
-    let sneaking = *me.sneaking.lock_unpoison();
-    let sprinting = *me.sprinting.lock_unpoison();
+    let sneaking = me.sneaking.get();
+    let sprinting = me.sprinting.get();
     if state.gliding || state.riptide || (sprinting && state.in_fluid) {
         return 0.6;
     }
@@ -3493,7 +3493,7 @@ mod anticheat_unit_tests {
         let mut left = Vec::new();
         for gm in 0..=3u8 {
             let (client, _rx) = crate::effect_tests::client_pair_with_eid(941_000 + i32::from(gm));
-            *client.gm.lock_unpoison() = gm;
+            client.gm.set(gm);
             client
                 .inv
                 .lock_unpoison()

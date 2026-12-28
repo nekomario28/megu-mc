@@ -400,7 +400,7 @@ mod mod_lifecycle_wire_tests {
         let me = Arc::new(me);
         // Creative `START_DESTROY_BLOCK` is the insta-mine path: the first
         // packet breaks the block, so nothing here depends on dig timing.
-        *me.gm.lock_unpoison() = 1;
+        me.gm.set(1);
         let cell = (0, 70, 1);
         let stone = name_to_state("stone").unwrap();
         let previous = block_at(cell.0, cell.1, cell.2);

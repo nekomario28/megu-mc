@@ -471,7 +471,7 @@ fn drop_player_items_on_death(player: &Client) {
         }
     }
     if GR_KEEP_INVENTORY.load(Ordering::Relaxed) != 0
-        || !matches!(*player.gm.lock_unpoison(), 0 | 2)
+        || !matches!(player.gm.get(), 0 | 2)
     {
         return;
     }
@@ -487,7 +487,7 @@ fn drop_player_items_on_death(player: &Client) {
         inventory.clear();
         items
     };
-    *player.armor_pts.lock_unpoison() = 0;
+    player.armor_pts.set(0);
     let cursor = std::mem::take(&mut *player.cursor.lock_unpoison());
     if cursor.1 > 0 {
         spill.push(cursor);
@@ -947,7 +947,7 @@ fn mob_equipment_packet(mob: &Mob) -> Option<Vec<u8>> {
 /// and armor is menu slots 5..=8 in vanilla order head→feet.
 fn player_equipment(me: &Client) -> EntityEquipment {
     let inv = me.inv.lock_unpoison();
-    let held = *me.held.lock_unpoison();
+    let held = me.held.get();
     let stack = |slot: i16| inv.get(&slot).cloned().unwrap_or((0, 0, Vec::new()));
     let mut eq = EntityEquipment::default();
     eq.set(EquipmentSlot::MainHand, stack(held_player_menu_slot(held)));
@@ -1674,9 +1674,9 @@ fn player_movement_statistics(c: &Client, dim: DimId) {
         previous
     };
     let (dx, dy, dz) = (x - px, y - py, z - pz);
-    let sneaking = *c.sneaking.lock_unpoison();
-    let sprinting = *c.sprinting.lock_unpoison();
-    let fall_fly = *c.fall_fly.lock_unpoison();
+    let sneaking = c.sneaking.get();
+    let sprinting = c.sprinting.get();
+    let fall_fly = c.fall_fly.get();
     let aabb = player_bounding_box(x, y, z, sneaking, fall_fly);
     let in_water = aabb_in_water_dim(dim, aabb);
     let eye_in_water = eye_in_fluid_with(

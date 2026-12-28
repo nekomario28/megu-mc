@@ -296,7 +296,7 @@ impl PlayerSave {
             // Window 0 slots 5–8 are armor, 9–44 inventory, and 45 offhand.
             inventory: saved_slots(inventory, 5..46),
             ender_chest,
-            held: saved_value(&client.held),
+            held: client.held.get(),
             health: saved_value(&client.hp),
             absorption: saved_value(&client.absorb),
             food: saved_value(&client.food),
@@ -305,7 +305,7 @@ impl PlayerSave {
             xp_level,
             xp_progress,
             xp_total,
-            gamemode: saved_value(&client.gm),
+            gamemode: client.gm.get(),
             effects,
             respawn,
         }

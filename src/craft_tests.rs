@@ -354,7 +354,7 @@ fn crafting_table_clicks_address_table_grid_and_player_slots() {
     let _guard = world_guard();
     let (me, _peer) = crate::effect_tests::client_pair();
     let me = Arc::new(me);
-    *me.open_table.lock_unpoison() = true;
+    me.open_table.set(true);
     let stone = (name_to_item("stone").unwrap(), 2, Vec::new());
     let dirt = (name_to_item("dirt").unwrap(), 3, Vec::new());
     me.inv.lock_unpoison().insert(44, stone.clone());
@@ -755,7 +755,7 @@ mod container_click_wire_tests {
         let _guard = crate::world_guard();
         let (me, _peer) = crate::effect_tests::client_pair();
         let me = Arc::new(me);
-        *me.open_table.lock_unpoison() = true;
+        me.open_table.set(true);
         let stone = name_to_item("stone").unwrap();
         me.inv
             .lock_unpoison()

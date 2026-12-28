@@ -1045,9 +1045,7 @@ fn dispatch_entity_inside(me: &Client, step: &MoveStep, feet: u32) -> bool {
             let next_vy = bubble_column_vertical_velocity(dy, drag_down, above_is_air);
             // Vanilla refills breath inside any bubble column.
             let max_air = server_ticks(AIR_SUPPLY_GT) as i32;
-            let mut air = me.air.lock_unpoison();
-            *air = (*air + 4).min(max_air);
-            drop(air);
+            me.air.update_val(|a| (a + 4).min(max_air));
             send_player_velocity(me, dx, next_vy, dz);
             reset_fall = !above_is_air;
         }
@@ -1178,7 +1176,7 @@ fn dispatch_entity_inside(me: &Client, step: &MoveStep, feet: u32) -> bool {
         }
         "minecraft:sculk_shrieker" => {
             if step.game_mode != 1 && step.game_mode != 3 {
-                let sneaking = *me.sneaking.lock_unpoison();
+                let sneaking = me.sneaking.get();
                 if !sneaking
                     && reg.get_prop(feet, "can_summon").as_deref() == Some("true")
                     && reg.get_prop(feet, "shrieking").as_deref() != Some("true")
@@ -1193,7 +1191,7 @@ fn dispatch_entity_inside(me: &Client, step: &MoveStep, feet: u32) -> bool {
             }
         }
         "minecraft:end_portal" if end_portal_inside_target_dim(dim, false, false).is_some() => {
-            let already_in = *me.in_portal.lock_unpoison();
+            let already_in = me.in_portal.get();
             if !already_in {
                 let client_arc = clients()
                     .lock_unpoison()
@@ -1361,7 +1359,7 @@ pub(crate) fn save_player_fall_state(eid: i32, distance: f64, fall_from: f64) {
 
 pub fn player_move(me: &Arc<Client>, previous_y: f64, previous_ground: bool) {
     // A spectator's move never lands on anything (no trample/fall bookkeeping).
-    let game_mode = *me.gm.lock_unpoison();
+    let game_mode = me.gm.get();
     if !landing_reaches_the_world(game_mode) {
         return;
     }
@@ -1371,7 +1369,7 @@ pub fn player_move(me: &Arc<Client>, previous_y: f64, previous_ground: bool) {
     }
     let (lx, ly, lz) = *me.lastp.lock_unpoison();
     let (dx, dy, dz) = (x - lx, y - ly, z - lz);
-    let sneaking = *me.sneaking.lock_unpoison();
+    let sneaking = me.sneaking.get();
     let dim = *me.dim.lock_unpoison();
     let water = name_to_state("water").unwrap_or(u32::MAX);
     // Non-generating loaded-chunk lookup for a point in the player's dimension.
@@ -1389,7 +1387,7 @@ pub fn player_move(me: &Arc<Client>, previous_y: f64, previous_ground: bool) {
     };
     let feet = block_containing(x, y, z);
     let inside_resets_fall = dispatch_entity_inside(me, &step, feet);
-    let gliding = *me.fall_fly.lock_unpoison();
+    let gliding = me.fall_fly.get();
     let mut peak = me.fall_from.lock_unpoison();
     let mut fall_distance = {
         let mut states = player_fall_states().lock_unpoison();
@@ -1599,7 +1597,7 @@ mod tests {
         let (client, _peer) = crate::effect_tests::client_pair();
         let client = Arc::new(client);
         let land = |mode: u8| {
-            *client.gm.lock_unpoison() = mode;
+            client.gm.set(mode);
             *client.pos.lock_unpoison() =
                 (0.5, 70.0, 0.5, 0.0, 0.0, true);
             *client.fall_from.lock_unpoison() = 70.5;
@@ -1634,7 +1632,7 @@ mod tests {
         let stone = name_to_state("stone").unwrap_or(1);
         place_block_dim(dim, 0, 69, 0, stone);
 
-        *client.gm.lock_unpoison() = 0;
+        client.gm.set(0);
         *client.hp.lock_unpoison() = 20.0;
         *client.invulnerable.lock_unpoison() = 0;
         *client.fall_from.lock_unpoison() = 80.0;
@@ -2445,12 +2443,12 @@ mod tests {
 
         // BubbleColumnBlock.entityInside refills player air supply.
         let bubble = reg.with_prop(reg.state_of("minecraft:bubble_column", None), "drag", "false");
-        *client.air.lock_unpoison() = 100;
+        client.air.set(100);
         let above_pos = (pos.0, pos.1 + 2, pos.2);
         let orig_above = block_at_dim(DimId::Overworld, above_pos.0, above_pos.1, above_pos.2);
         set_block_dim(DimId::Overworld, above_pos.0, above_pos.1, above_pos.2, reg.state_of("minecraft:stone", None));
         assert!(dispatch_entity_inside(&client, &step, bubble));
-        assert_eq!(*client.air.lock_unpoison(), 104);
+        assert_eq!(client.air.get(), 104);
         set_block_dim(DimId::Overworld, above_pos.0, above_pos.1, above_pos.2, orig_above);
 
         // BigDripleafBlock.entityInside tilts `none` -> `unstable`.

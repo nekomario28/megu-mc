@@ -932,7 +932,7 @@ pub(crate) fn tick_mob_bubble_column(mob: &Mob, reg: &BReg) {
 /// gets the Vanilla velocity, fall-distance reset and air refresh.
 pub(crate) fn bubble_column_player_tick(c: &Client, reg: &BReg) {
     let eid = c.eid;
-    let game_mode = *c.gm.lock_unpoison();
+    let game_mode = c.gm.get();
     if game_mode == 3 {
         player_bubble_vy()
             .remove(&eid);
@@ -959,10 +959,7 @@ pub(crate) fn bubble_column_player_tick(c: &Client, reg: &BReg) {
     let (lx, _, lz) = *c.lastp.lock_unpoison();
     crate::landing::send_player_velocity(c, x - lx, step.next_vy, z - lz);
     let max_air = server_ticks(AIR_SUPPLY_GT) as i32;
-    {
-        let mut air = c.air.lock_unpoison();
-        *air = (*air + 4).min(max_air);
-    }
+    c.air.update_val(|a| (a + 4).min(max_air));
     if step.reset_fall_distance {
         *c.fall_from.lock_unpoison() = y;
         crate::landing::save_player_fall_state(eid, 0.0, y);
@@ -1584,11 +1581,11 @@ mod fluid_fire_parity_world_tests {
         *client.pos.lock_unpoison() =
             (f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5, 0.0, 0.0, false);
         *client.hp.lock_unpoison() = 20.0;
-        *client.air.lock_unpoison() = 100;
+        client.air.set(100);
         bubble_column_player_tick(&client, reg);
-        assert_eq!(*client.air.lock_unpoison(), 104);
+        assert_eq!(client.air.get(), 104);
         bubble_column_player_tick(&client, reg);
-        assert_eq!(*client.air.lock_unpoison(), 108);
+        assert_eq!(client.air.get(), 108);
         // Above-air bubble column never resets fall distance; with a ceiling
         // block above (inside column) it does.
         *client.fall_from.lock_unpoison() = 160.0;
@@ -1620,10 +1617,10 @@ mod fluid_fire_parity_world_tests {
             last_hit: Mutex::new(Instant::now()),
             hurt_at: Mutex::new(Instant::now()),
             last_hurt_tick: Mutex::new(None),
-            fuse: Mutex::new(0),
-            fire_ticks: Mutex::new(0),
-            love: Mutex::new(0),
-            air: Mutex::new(300),
+            fuse: std::sync::atomic::AtomicI32::new(0),
+            fire_ticks: std::sync::atomic::AtomicI32::new(0),
+            love: std::sync::atomic::AtomicI32::new(0),
+            air: std::sync::atomic::AtomicI32::new(300),
             vel: Mutex::new([0.0; 3]),
         });
         cells.set(dim, x, y, z, up);

@@ -3387,7 +3387,7 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
                 "Dimension",
                 ExecTag::String(NbtString::text(entity.dimension().dimension_id())),
             );
-            let air = *player.air.lock_unpoison();
+            let air = player.air.get();
             put("Air", ExecTag::Short(air.clamp(-300, 30_000) as i16));
             let frozen_ticks = w1_frozen_ticks()
                 .get(&player.eid)
@@ -3414,11 +3414,11 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
             put(
                 "FallFlying",
                 ExecTag::Byte(i8::from(
-                    *player.fall_fly.lock_unpoison(),
+                    player.fall_fly.get(),
                 )),
             );
             let inv = player.inv.lock_unpoison();
-            let held = *player.held.lock_unpoison();
+            let held = player.held.get();
             put("SelectedItemSlot", ExecTag::Int(i32::from(held)));
             if let Some(selected) = data_item_nbt(inv.get(&(36 + held))) {
                 put("SelectedItem", selected);
@@ -3456,7 +3456,7 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
             put(
                 "playerGameType",
                 ExecTag::Int(i32::from(
-                    *player.gm.lock_unpoison(),
+                    player.gm.get(),
                 )),
             );
             if let Some((sx, sy, sz, syaw)) =
@@ -3486,9 +3486,9 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
             let is_mob = is_living && entity.kind() != "minecraft:armor_stand";
             put(
                 "Air",
-                ExecTag::Short((*mob.air.lock_unpoison()).clamp(-300, 30_000) as i16),
+                ExecTag::Short((mob.air.get()).clamp(-300, 30_000) as i16),
             );
-            let fire_ticks = *mob.fire_ticks.lock_unpoison();
+            let fire_ticks = mob.fire_ticks.get();
             if fire_ticks != 0 {
                 put(
                     "Fire",
@@ -4290,7 +4290,7 @@ fn data_entity_root(entity: &ExecuteEntity) -> ExecTag {
                     _ => {}
                 }
             }
-            let love_ticks = *mob.love.lock_unpoison();
+            let love_ticks = mob.love.get();
             if love_ticks > 0 {
                 put("InLove", ExecTag::Int(love_ticks));
             }
@@ -4657,8 +4657,8 @@ fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) 
         "Air" => {
             if let Some(ticks) = data_nbt_f64(value).map(|n| n as i32) {
                 match entity {
-                    ExecuteEntity::Player(player) => *player.air.lock_unpoison() = ticks,
-                    ExecuteEntity::Mob(mob) => *mob.air.lock_unpoison() = ticks,
+                    ExecuteEntity::Player(player) => player.air.set(ticks),
+                    ExecuteEntity::Mob(mob) => mob.air.set(ticks),
                     ExecuteEntity::Other { .. } => {}
                 }
             }
@@ -4666,7 +4666,7 @@ fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) 
         "Fire" => {
             if let Some(ticks) = data_nbt_f64(value).map(|n| n as i32) {
                 match entity {
-                    ExecuteEntity::Mob(mob) => *mob.fire_ticks.lock_unpoison() = ticks,
+                    ExecuteEntity::Mob(mob) => mob.fire_ticks.set(ticks),
                     _ => extra(entity, name, value),
                 }
             }
@@ -4741,7 +4741,7 @@ fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) 
             if let ExecTag::Compound(..) = value {
                 match entity {
                     ExecuteEntity::Player(player) => {
-                        let slot = 36 + *player.held.lock_unpoison();
+                        let slot = 36 + player.held.get();
                         let mut inv = player.inv.lock_unpoison();
                         match data_item_stack(value) {
                             Some(stack) => {
@@ -4819,7 +4819,7 @@ fn data_apply_entity_field(entity: &ExecuteEntity, name: &str, value: &ExecTag) 
             if let ExecTag::List(_, entries) = value {
                 match entity {
                     ExecuteEntity::Player(player) => {
-                        let held = *player.held.lock_unpoison();
+                        let held = player.held.get();
                         let mut inv = player.inv.lock_unpoison();
                         for (idx, slot) in [36 + held, 45].into_iter().enumerate() {
                             match entries.get(idx).and_then(data_item_stack) {
@@ -5117,12 +5117,12 @@ fn data_remove_entity_field(entity: &ExecuteEntity, name: &str) {
             ExecuteEntity::Other { .. } => {}
         },
         "Air" => match entity {
-            ExecuteEntity::Player(player) => *player.air.lock_unpoison() = 300,
-            ExecuteEntity::Mob(mob) => *mob.air.lock_unpoison() = 300,
+            ExecuteEntity::Player(player) => player.air.set(300),
+            ExecuteEntity::Mob(mob) => mob.air.set(300),
             ExecuteEntity::Other { .. } => {}
         },
         "Fire" => match entity {
-            ExecuteEntity::Mob(mob) => *mob.fire_ticks.lock_unpoison() = -20,
+            ExecuteEntity::Mob(mob) => mob.fire_ticks.set(-20),
             _ => drop_extra(entity, name),
         },
         "Invulnerable" => {
@@ -5144,7 +5144,7 @@ fn data_remove_entity_field(entity: &ExecuteEntity, name: &str) {
         }
         "SelectedItem" => {
             if let ExecuteEntity::Player(player) = entity {
-                let slot = 36 + *player.held.lock_unpoison();
+                let slot = 36 + player.held.get();
                 player.inv.lock_unpoison().remove(&slot);
             }
             drop_extra(entity, name);
@@ -5186,7 +5186,7 @@ fn data_remove_entity_field(entity: &ExecuteEntity, name: &str) {
         "HandItems" => {
             match entity {
                 ExecuteEntity::Player(player) => {
-                    let held = *player.held.lock_unpoison();
+                    let held = player.held.get();
                     let mut inv = player.inv.lock_unpoison();
                     for slot in [36 + held, 45] {
                         inv.remove(&slot);
@@ -7731,7 +7731,7 @@ fn run_clear_command(args: &[&str], me: Option<&Arc<Client>>) -> String {
                 }
             }
             if max != Some(0) {
-                *c.armor_pts.lock_unpoison() = armor_pts_of(&inv);
+                c.armor_pts.set(armor_pts_of(&inv));
             }
             // resync window 0 so the client drops the cleared items
             let mut q = vec![0u8];
@@ -8508,7 +8508,7 @@ fn run_damage_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> 
             // Creative, Spectator, and post-login/respawn `spawnInvulnerableTime`
             // immunity yields only to `bypasses_invulnerability` sources
             // (`out_of_world`, `generic_kill`).
-            if (matches!(*c.gm.lock_unpoison(), 1 | 3)
+            if (matches!(c.gm.get(), 1 | 3)
                 || player_spawn_invulnerable(c, flags))
                 && !flags.bypasses_invulnerability
             {
@@ -8545,7 +8545,7 @@ fn run_damage_command(ctx: &CmdCtx, args: &[&str], me: Option<&Arc<Client>>) -> 
             // negates a non-`bypasses_shield` source outright, so the target
             // is not counted among the damaged ones.
             if !flags.bypasses_shield
-                && *c.blocking.lock_unpoison()
+                && c.blocking.get()
             {
                 continue;
             }
@@ -8883,12 +8883,12 @@ fn attr_effective_of(key: &str, name: &str) -> f64 {
         let player = client_snapshot().into_iter().find(|c| c.name == pname);
         if let Some(c) = player {
             if name == "generic.armor" {
-                add += f64::from(*c.armor_pts.lock_unpoison());
+                add += f64::from(c.armor_pts.get());
             }
             // Vanilla 1.21.1 `ServerPlayerGameMode` / `Player`: Creative mode applies
             // transient additive modifiers `minecraft:creative_mode_block_range` (+0.5)
             // and `minecraft:creative_mode_entity_range` (+2.0).
-            if *c.gm.lock_unpoison() == 1 {
+            if c.gm.get() == 1 {
                 if name == "player.block_interaction_range" {
                     add += 0.5;
                 } else if name == "player.entity_interaction_range" {
@@ -10928,7 +10928,7 @@ mod p3_parity_tests {
 
         // Spectator: target set sends the verified protocol-767 set_camera id.
         assert_eq!(SET_CAMERA_PACKET_767, 0x52);
-        *viewer.gm.lock_unpoison() = 3;
+        viewer.gm.set(3);
         assert_eq!(
             p3_run(&ctx, "/spectate p3prey p3watcher"),
             "Now spectating minecraft:player"
@@ -10959,7 +10959,7 @@ mod p3_parity_tests {
         );
         assert_eq!(p3_run(&ctx, "/spectate"), "Only players may use this command");
 
-        *viewer.gm.lock_unpoison() = 0;
+        viewer.gm.set(0);
         spectator_cameras().remove(&viewer.eid);
         clients().lock_unpoison().retain(|c| c.eid != viewer.eid && c.eid != target.eid);
     }
@@ -12111,7 +12111,7 @@ mod p6d_parity_tests {
         );
         assert_eq!(
             p6d_run(&ctx, "/data get entity p6d_data Air"),
-            format!("p6d_data has the following entity data: {}s", *player.air.lock_unpoison())
+            format!("p6d_data has the following entity data: {}s", player.air.get())
         );
         assert_eq!(
             p6d_run(&ctx, "/data get entity p6d_data Motion"),
@@ -15703,7 +15703,7 @@ mod damage_type_tests {
         // `bypasses_invulnerability`: a creative-mode target ignores `generic`
         // but `generic_kill` lands raw.
         let (victim, _rv) = dt_client(99_700, "dt_creative");
-        *victim.gm.lock_unpoison() = 1;
+        victim.gm.set(1);
         clients()
             .lock_unpoison()
             .push(victim.clone());
@@ -15723,7 +15723,7 @@ mod damage_type_tests {
         // (in Vanilla 1.21.1 `#bypasses_shield` is `#bypasses_armor` plus
         // `falling_anvil`/`falling_stalactite`, not `lava`).
         let (shield, _rs) = dt_client(99_701, "dt_shield");
-        *shield.blocking.lock_unpoison() = true;
+        shield.blocking.set(true);
         clients()
             .lock_unpoison()
             .push(shield.clone());
@@ -15742,7 +15742,7 @@ mod damage_type_tests {
         // `bypasses_armor`: `drown` ignores 20 armor points that cut
         // `mob_attack` to a fraction.
         let (armored, _ra) = dt_client(99_702, "dt_armored");
-        *armored.armor_pts.lock_unpoison() = 20;
+        armored.armor_pts.set(20);
         clients()
             .lock_unpoison()
             .push(armored.clone());
@@ -16273,7 +16273,7 @@ mod gcmd2a_teams_tests {
         clients()
             .lock_unpoison()
             .extend([viewer.clone(), target.clone()]);
-        *viewer.gm.lock_unpoison() = 3;
+        viewer.gm.set(3);
         let ctx = gcmd2a_ctx(None);
 
         assert_eq!(
@@ -16311,7 +16311,7 @@ mod gcmd2a_teams_tests {
         write_varint(&mut expected, i64::from(viewer.eid));
         assert_eq!(camera.1, expected, "the camera target is the player's own eid");
 
-        *viewer.gm.lock_unpoison() = 0;
+        viewer.gm.set(0);
         spectator_cameras()
             .remove(&viewer.eid);
         clients()

@@ -34,7 +34,7 @@ fn tamable_flags_metadata(eid: i32, flags: u8) -> Vec<u8> {
 }
 
 fn pet_collar_or_parrot_interact(client: &Client, target: i32, slot: i16) -> bool {
-    if *client.gm.lock_unpoison() == 3
+    if client.gm.get() == 3
         || !client
             .seen
             .lock_unpoison()
@@ -177,7 +177,7 @@ fn pet_collar_or_parrot_interact(client: &Client, target: i32, slot: i16) -> boo
                     "minecraft:item.armor.unequip_wolf",
                     SOUND_SOURCE_NEUTRAL,
                 );
-                if *client.gm.lock_unpoison() != 1 {
+                if client.gm.get() != 1 {
                     damage_inv_slot(client, slot);
                     inventory_slot_resync(client, slot);
                 }
@@ -285,7 +285,7 @@ fn renamed_custom_name(comps: &Comps) -> Option<String> {
 /// `stack.getItem() == Items.WATER_BUCKET` and `entity.isAlive()`; the mob's
 /// `*_bucket` item is what fixes the bucketable membership.
 fn mob_bucket_capture_interact(client: &Client, target: i32, slot: i16) -> bool {
-    if *client.gm.lock_unpoison() == 3 {
+    if client.gm.get() == 3 {
         return false;
     }
     let held = client
@@ -347,7 +347,7 @@ fn broadcast_live_mob_spawn_to_dim(mob: &Arc<Mob>) {
         if cdim != mob.dim {
             continue;
         }
-        let view = *client.view.lock_unpoison();
+        let view = client.view.get();
         let in_range = {
             let chunks = client.chunks.lock_unpoison();
             !chunks.is_empty()
@@ -381,7 +381,7 @@ fn broadcast_live_mob_spawn_to_dim(mob: &Arc<Mob>) {
 /// detaches an existing tether, and a renamed `name_tag` writes the mob's
 /// custom name (metadata slots 2 and 3) and consumes one tag outside creative.
 fn leash_name_tag_interact(client: &Client, target: i32, slot: i16) -> bool {
-    let gm = *client.gm.lock_unpoison();
+    let gm = client.gm.get();
     if gm == 3 {
         return false;
     }

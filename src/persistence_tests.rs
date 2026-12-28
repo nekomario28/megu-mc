@@ -418,10 +418,10 @@ fn anvil_killed_imported_mob_is_not_resurrected_by_the_next_entity_export() {
             hurt_at: Mutex::new(Instant::now()),
             last_hurt_tick: Mutex::new(None),
             vel: Mutex::new([0.0; 3]),
-            fuse: Mutex::new(0),
-            fire_ticks: Mutex::new(0),
-            love: Mutex::new(0),
-            air: Mutex::new(300),
+            fuse: std::sync::atomic::AtomicI32::new(0),
+            fire_ticks: std::sync::atomic::AtomicI32::new(0),
+            love: std::sync::atomic::AtomicI32::new(0),
+            air: std::sync::atomic::AtomicI32::new(300),
         }));
 
     // A save while every record still has its mob behind it writes all three chunks.
@@ -956,7 +956,7 @@ fn playerdata_export_writes_the_live_online_state_over_the_stale_snapshot() {
     *live.hp.lock_unpoison() = 17.0;
     *live.food.lock_unpoison() = 11;
     *live.absorb.lock_unpoison() = 6.0;
-    *live.gm.lock_unpoison() = 1;
+    live.gm.set(1);
     *live.xp.lock_unpoison() = 55;
     *live.sat.lock_unpoison() = 3.5;
     live.inv

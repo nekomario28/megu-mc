@@ -1237,10 +1237,10 @@ mod entity_fluid_tests {
             hurt_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
             last_hurt_tick: Mutex::new(None),
             vel: Mutex::new([0.0; 3]),
-            fuse: Mutex::new(0),
-            fire_ticks: Mutex::new(0),
-            love: Mutex::new(0),
-            air: Mutex::new(server_ticks(AIR_SUPPLY_GT) as i32),
+            fuse: std::sync::atomic::AtomicI32::new(0),
+            fire_ticks: std::sync::atomic::AtomicI32::new(0),
+            love: std::sync::atomic::AtomicI32::new(0),
+            air: std::sync::atomic::AtomicI32::new(server_ticks(AIR_SUPPLY_GT) as i32),
         })
     }
 
@@ -1756,10 +1756,10 @@ mod entity_fluid_tests {
             hurt_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
             last_hurt_tick: Mutex::new(None),
             vel: Mutex::new([0.0; 3]),
-            fuse: Mutex::new(0),
-            fire_ticks: Mutex::new(0),
-            love: Mutex::new(0),
-            air: Mutex::new(server_ticks(AIR_SUPPLY_GT) as i32),
+            fuse: std::sync::atomic::AtomicI32::new(0),
+            fire_ticks: std::sync::atomic::AtomicI32::new(0),
+            love: std::sync::atomic::AtomicI32::new(0),
+            air: std::sync::atomic::AtomicI32::new(server_ticks(AIR_SUPPLY_GT) as i32),
         });
         set_block(6, 60, 0, 80); // 1-deep water over stone at y=59
         {
@@ -1788,10 +1788,10 @@ mod entity_fluid_tests {
             hurt_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
             last_hurt_tick: Mutex::new(None),
             vel: Mutex::new([0.0; 3]),
-            fuse: Mutex::new(0),
-            fire_ticks: Mutex::new(0),
-            love: Mutex::new(0),
-            air: Mutex::new(server_ticks(AIR_SUPPLY_GT) as i32),
+            fuse: std::sync::atomic::AtomicI32::new(0),
+            fire_ticks: std::sync::atomic::AtomicI32::new(0),
+            love: std::sync::atomic::AtomicI32::new(0),
+            air: std::sync::atomic::AtomicI32::new(server_ticks(AIR_SUPPLY_GT) as i32),
         });
         {
             let mut mp = cow_dry.pos.lock_unpoison();
@@ -1833,15 +1833,15 @@ mod entity_fluid_tests {
             open_furnace: Mutex::new(None),
             craft: Mutex::new(HashMap::new()),
             craft9: Mutex::new(HashMap::new()),
-            open_table: Mutex::new(false),
+            open_table: std::sync::atomic::AtomicBool::new(false),
             bow_draw: Mutex::new(None),
             dig: Mutex::new(None),
             eat_start: Mutex::new(None),
-            blocking: Mutex::new(false),
-            sprinting: Mutex::new(false),
-            sneaking: Mutex::new(false),
+            blocking: std::sync::atomic::AtomicBool::new(false),
+            sprinting: std::sync::atomic::AtomicBool::new(false),
+            sneaking: std::sync::atomic::AtomicBool::new(false),
             last_melee: Mutex::new(Instant::now() - Duration::from_secs(10)),
-            fall_fly: Mutex::new(false),
+            fall_fly: std::sync::atomic::AtomicBool::new(false),
             invulnerable: Mutex::new(0),
             spawn_invulnerable: AtomicI32::new(0),
             last_hurt: Mutex::new(0.0),
@@ -1854,21 +1854,21 @@ mod entity_fluid_tests {
             chunks: Mutex::new(HashSet::from([(-1, -1), (-1, 0), (0, -1), (0, 0)])),
             chunk_ack: Mutex::new(ChunkFeedback::new(1)),
             gen_sources: Mutex::new(GenSources::default()),
-            gm: Mutex::new(1),
+            gm: std::sync::atomic::AtomicU8::new(1),
             fall_from: Mutex::new(65.0),
             food: Mutex::new(20),
-            air: Mutex::new(server_ticks(AIR_SUPPLY_GT) as i32),
-            armor_pts: Mutex::new(0),
+            air: std::sync::atomic::AtomicI32::new(server_ticks(AIR_SUPPLY_GT) as i32),
+            armor_pts: std::sync::atomic::AtomicI32::new(0),
             sat: Mutex::new(5.0),
             walk_acc: Mutex::new(0.0),
             lastp: Mutex::new((0.5, 65.0, 0.5)),
             spawn_pt: Mutex::new(None),
             dim: Mutex::new(DimId::Overworld),
             spawn_dim: Mutex::new(DimId::Overworld),
-            view: Mutex::new(2),
-            in_portal: Mutex::new(false),
+            view: std::sync::atomic::AtomicI32::new(2),
+            in_portal: std::sync::atomic::AtomicBool::new(false),
             portal_at: Mutex::new(None),
-            held: Mutex::new(0),
+            held: std::sync::atomic::AtomicI16::new(0),
             effs: Mutex::new(Vec::new()),
             lod_v1_enabled: AtomicBool::new(false),
             underground_revealed: AtomicBool::new(false),
@@ -1898,10 +1898,10 @@ mod entity_fluid_tests {
             hurt_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
             last_hurt_tick: Mutex::new(None),
             vel: Mutex::new([0.0; 3]),
-            fuse: Mutex::new(0),
-            fire_ticks: Mutex::new(0),
-            love: Mutex::new(0),
-            air: Mutex::new(10),
+            fuse: std::sync::atomic::AtomicI32::new(0),
+            fire_ticks: std::sync::atomic::AtomicI32::new(0),
+            love: std::sync::atomic::AtomicI32::new(0),
+            air: std::sync::atomic::AtomicI32::new(10),
         });
         // Non-fire-immune pig in lava vs fire-immune blaze in lava.
         set_block(-3, 60, -3, 102); // flowing lava
@@ -1917,10 +1917,10 @@ mod entity_fluid_tests {
             hurt_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
             last_hurt_tick: Mutex::new(None),
             vel: Mutex::new([0.0; 3]),
-            fuse: Mutex::new(0),
-            fire_ticks: Mutex::new(0),
-            love: Mutex::new(0),
-            air: Mutex::new(server_ticks(AIR_SUPPLY_GT) as i32),
+            fuse: std::sync::atomic::AtomicI32::new(0),
+            fire_ticks: std::sync::atomic::AtomicI32::new(0),
+            love: std::sync::atomic::AtomicI32::new(0),
+            air: std::sync::atomic::AtomicI32::new(server_ticks(AIR_SUPPLY_GT) as i32),
         });
         let blaze_lava = Arc::new(Mob {
             dim: DimId::Overworld,
@@ -1933,10 +1933,10 @@ mod entity_fluid_tests {
             hurt_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
             last_hurt_tick: Mutex::new(None),
             vel: Mutex::new([0.0; 3]),
-            fuse: Mutex::new(0),
-            fire_ticks: Mutex::new(0),
-            love: Mutex::new(0),
-            air: Mutex::new(server_ticks(AIR_SUPPLY_GT) as i32),
+            fuse: std::sync::atomic::AtomicI32::new(0),
+            fire_ticks: std::sync::atomic::AtomicI32::new(0),
+            love: std::sync::atomic::AtomicI32::new(0),
+            air: std::sync::atomic::AtomicI32::new(server_ticks(AIR_SUPPLY_GT) as i32),
         });
         // Zombie in daylight water clears its fire ticks (124), whereas creeper in water keeps & advances its fuse (23).
         set_block(2, 60, 3, 80);
@@ -1952,10 +1952,10 @@ mod entity_fluid_tests {
             hurt_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
             last_hurt_tick: Mutex::new(None),
             vel: Mutex::new([0.0; 3]),
-            fuse: Mutex::new(0),
-            fire_ticks: Mutex::new(5),
-            love: Mutex::new(0),
-            air: Mutex::new(server_ticks(AIR_SUPPLY_GT) as i32),
+            fuse: std::sync::atomic::AtomicI32::new(0),
+            fire_ticks: std::sync::atomic::AtomicI32::new(5),
+            love: std::sync::atomic::AtomicI32::new(0),
+            air: std::sync::atomic::AtomicI32::new(server_ticks(AIR_SUPPLY_GT) as i32),
         });
         let creeper_water = Arc::new(Mob {
             dim: DimId::Overworld,
@@ -1968,10 +1968,10 @@ mod entity_fluid_tests {
             hurt_at: Mutex::new(Instant::now() - Duration::from_secs(10)),
             last_hurt_tick: Mutex::new(None),
             vel: Mutex::new([0.0; 3]),
-            fuse: Mutex::new(7),
-            fire_ticks: Mutex::new(0),
-            love: Mutex::new(0),
-            air: Mutex::new(server_ticks(AIR_SUPPLY_GT) as i32),
+            fuse: std::sync::atomic::AtomicI32::new(7),
+            fire_ticks: std::sync::atomic::AtomicI32::new(0),
+            love: std::sync::atomic::AtomicI32::new(0),
+            air: std::sync::atomic::AtomicI32::new(server_ticks(AIR_SUPPLY_GT) as i32),
         });
         mobs().lock_unpoison().extend([
             chicken.clone(),
@@ -1988,7 +1988,7 @@ mod entity_fluid_tests {
         TICK.store(old_tick, Ordering::Relaxed);
         *clients().lock_unpoison() = old_clients;
 
-        assert_eq!(*chicken.air.lock_unpoison(), 9, "chicken air must drain in water");
+        assert_eq!(chicken.air.get(), 9, "chicken air must drain in water");
         assert!(
             chicken.pos.lock_unpoison().0 > 0.5,
             "chicken must be pushed +X by water current: {:?}",
@@ -2005,12 +2005,12 @@ mod entity_fluid_tests {
             "fire-immune blaze must take 0 lava damage"
         );
         assert_eq!(
-            *zombie_water.fire_ticks.lock_unpoison(),
+            zombie_water.fire_ticks.get(),
             0,
             "zombie daylight burn counter must clear in water"
         );
         assert_eq!(
-            *creeper_water.fuse.lock_unpoison(),
+            creeper_water.fuse.get(),
             8,
             "creeper fuse must NOT be cleared by water contact (7 -> 8, not 0 -> 1)"
         );

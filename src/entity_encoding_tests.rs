@@ -53,10 +53,10 @@ fn entity_angles_spawn_matches_native_constructors() {
         hurt_at: Mutex::new(Instant::now()),
         last_hurt_tick: Mutex::new(None),
         vel: Mutex::new([0.0; 3]),
-        fuse: Mutex::new(0),
-        fire_ticks: Mutex::new(0),
-        love: Mutex::new(0),
-        air: Mutex::new(300),
+        fuse: std::sync::atomic::AtomicI32::new(0),
+        fire_ticks: std::sync::atomic::AtomicI32::new(0),
+        love: std::sync::atomic::AtomicI32::new(0),
+        air: std::sync::atomic::AtomicI32::new(300),
     };
     for case in entity_angle_cases() {
         let (yaw, pitch) = rotations(&case);

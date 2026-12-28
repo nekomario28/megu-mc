@@ -581,7 +581,7 @@ pub(crate) fn map_inventory_tick(c: &Client) {
     let Some(facts) = map_color_facts() else {
         return;
     };
-    let held = *c.held.lock_unpoison();
+    let held = c.held.get();
     let (main, off) = {
         let inv = c.inv.lock_unpoison();
         (

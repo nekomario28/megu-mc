@@ -540,9 +540,9 @@ fn player_client_shared_state(
 /// shared flags, pose, optional sleeping position, skin customisation layers,
 /// and main hand.
 fn player_spawn_metadata_packet(player: &Client) -> Vec<u8> {
-    let sneak = *player.sneaking.lock_unpoison();
-    let sprint = *player.sprinting.lock_unpoison();
-    let glide = *player.fall_fly.lock_unpoison();
+    let sneak = player.sneaking.get();
+    let sprint = player.sprinting.get();
+    let glide = player.fall_fly.get();
     let (flags, pose, sleeping_bed) = player_client_shared_state(player, sneak, sprint, glide);
     let info = player_client_information(player);
     let mut entries = vec![

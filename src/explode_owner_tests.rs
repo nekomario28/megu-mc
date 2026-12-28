@@ -104,10 +104,10 @@ use super::*;
             last_hit: Mutex::new(past),
             hurt_at: Mutex::new(past),
             last_hurt_tick: Mutex::new(None),
-            fuse: Mutex::new(0),
-            fire_ticks: Mutex::new(0),
-            love: Mutex::new(0),
-            air: Mutex::new(server_ticks(AIR_SUPPLY_GT) as i32),
+            fuse: std::sync::atomic::AtomicI32::new(0),
+            fire_ticks: std::sync::atomic::AtomicI32::new(0),
+            love: std::sync::atomic::AtomicI32::new(0),
+            air: std::sync::atomic::AtomicI32::new(server_ticks(AIR_SUPPLY_GT) as i32),
             vel: Mutex::new([0.0; 3]),
         });
         mobs().lock_unpoison().push(Arc::clone(&mob));

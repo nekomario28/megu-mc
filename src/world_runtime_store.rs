@@ -11,6 +11,69 @@
 // reload (`clear_all`) and test isolation (`WorldStateSnapshot`) can never leak
 // stale world state across sessions.
 
+/// Ergonomic, zero-cost, lock-free accessors for `std::sync::atomic::Atomic*`
+/// scalars using `Ordering::Relaxed` (independent flags/counters on `Client`
+/// and `Mob` that have no cross-field critical section).
+pub(crate) trait AtomicVal<T: Copy + Default> {
+    fn get(&self) -> T;
+    fn set(&self, val: T);
+    fn swap_val(&self, val: T) -> T;
+    fn update_pair(&self, f: impl FnMut(T) -> T) -> (T, T);
+    #[inline]
+    fn update_val(&self, f: impl FnMut(T) -> T) -> T {
+        self.update_pair(f).1
+    }
+    #[inline]
+    fn update_prev(&self, f: impl FnMut(T) -> T) -> T {
+        self.update_pair(f).0
+    }
+}
+
+macro_rules! impl_atomic_val {
+    ($($atomic:ty => $prim:ty),+ $(,)?) => {
+        $(
+            impl AtomicVal<$prim> for $atomic {
+                #[inline]
+                fn get(&self) -> $prim {
+                    self.load(std::sync::atomic::Ordering::Relaxed)
+                }
+                #[inline]
+                fn set(&self, val: $prim) {
+                    self.store(val, std::sync::atomic::Ordering::Relaxed);
+                }
+                #[inline]
+                fn swap_val(&self, val: $prim) -> $prim {
+                    self.swap(val, std::sync::atomic::Ordering::Relaxed)
+                }
+                #[inline]
+                fn update_pair(&self, mut f: impl FnMut($prim) -> $prim) -> ($prim, $prim) {
+                    let mut next = <$prim>::default();
+                    let prev = match self.fetch_update(
+                        std::sync::atomic::Ordering::Relaxed,
+                        std::sync::atomic::Ordering::Relaxed,
+                        |old| {
+                            let n = f(old);
+                            next = n;
+                            Some(n)
+                        },
+                    ) {
+                        Ok(prev) | Err(prev) => prev,
+                    };
+                    (prev, next)
+                }
+            }
+        )+
+    };
+}
+
+impl_atomic_val!(
+    std::sync::atomic::AtomicBool => bool,
+    std::sync::atomic::AtomicU8 => u8,
+    std::sync::atomic::AtomicI16 => i16,
+    std::sync::atomic::AtomicI32 => i32,
+    std::sync::atomic::AtomicI64 => i64,
+);
+
 /// Safe field-projected mutable guard into a unified `OnceLock<Mutex<S>>` store.
 pub(crate) struct StoreGuard<S: 'static, T: 'static> {
     guard: std::sync::MutexGuard<'static, S>,

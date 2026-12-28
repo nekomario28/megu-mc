@@ -55,7 +55,7 @@ fn creative_cannot_attack_block_items_start_no_destroy() {
     }
     let (me, _peer) = crate::effect_tests::client_pair();
     let me = Arc::new(me);
-    *me.gm.lock_unpoison() = 1;
+    me.gm.set(1);
     let (x, y, z) = (0, 70, 3);
     let stone = name_to_state("stone").unwrap();
     let previous = block_at(x, y, z);
@@ -134,7 +134,7 @@ fn survival_sword_still_starts_a_destroy() {
     }
     let (me, _peer) = crate::effect_tests::client_pair();
     let me = Arc::new(me);
-    *me.gm.lock_unpoison() = 0;
+    me.gm.set(0);
     let (x, y, z) = (0, 70, 2);
     let stone = name_to_state("stone").unwrap();
     let previous = block_at(x, y, z);
@@ -186,7 +186,7 @@ fn survival_start_then_stop_breaks_the_block() {
     }
     let (me, _peer) = crate::effect_tests::client_pair();
     let me = Arc::new(me);
-    *me.gm.lock_unpoison() = 0;
+    me.gm.set(0);
     let (x, y, z) = (0, 70, 3);
     let stone = name_to_state("stone").unwrap();
     let previous = block_at(x, y, z);
@@ -230,7 +230,7 @@ fn spectator_cannot_break_blocks() {
     let _guard = world_guard();
     let (me, _peer) = crate::effect_tests::client_pair();
     let me = Arc::new(me);
-    *me.gm.lock_unpoison() = 3;
+    me.gm.set(3);
     let (x, y, z) = (0, 70, 1);
     let stone = name_to_state("stone").unwrap();
     let previous = block_at(x, y, z);
@@ -326,7 +326,7 @@ fn sneaking_skips_block_use_only_if_either_hand_has_an_item() {
     let (me, _peer) = crate::effect_tests::client_pair();
     let stack = (name_to_item("stone").unwrap(), 1, Vec::new());
     assert!(!skip_block_use(&me, 0));
-    *me.sneaking.lock_unpoison() = true;
+    me.sneaking.set(true);
     assert!(!skip_block_use(&me, 0));
     for slot in [36, OFFHAND_MENU_SLOT] {
         me.inv.lock_unpoison().insert(slot, stack.clone());
@@ -351,7 +351,7 @@ fn block_break_emits_the_2001_level_event_with_the_state_id() {
     }
     let (me, mut peer) = crate::effect_tests::client_pair();
     let me = Arc::new(me);
-    *me.gm.lock_unpoison() = 0;
+    me.gm.set(0);
     let (x, y, z) = (2, 70, 4);
     // Stand next to the cell so the 64-block `sync_local_world_event` ring
     // reaches this client.

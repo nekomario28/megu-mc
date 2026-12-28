@@ -489,8 +489,7 @@ fn enter_portal(
     let arrival_block = portal_link(target_dim).map_or(NETHER_PORTAL_BLOCK, |link| {
         link.portal_block
     });
-    *me.in_portal.lock_unpoison() =
-        portal_state_is_named(arrival, arrival_block) || is_end_portal_state(arrival);
+    me.in_portal.set(portal_state_is_named(arrival, arrival_block) || is_end_portal_state(arrival));
 }
 
 /// `ServerPlayer.getPortalTransitionTime`: the game ticks a player stands inside
@@ -513,12 +512,12 @@ fn tick_portal(me: &Arc<Client>, view: i32) -> bool {
     // rows, a mod's own block for a registered link — is what starts a transfer.
     let portal_block = portal_link(dim).map_or(NETHER_PORTAL_BLOCK, |link| link.portal_block);
     if !portal_state_is_named(st, portal_block) && !is_end_portal_state(st) {
-        *me.in_portal.lock_unpoison() = false;
+        me.in_portal.set(false);
         *me.portal_at.lock_unpoison() = None;
         decay_portal_game_ticks(me.uuid, TICK.load(Ordering::Relaxed));
         return false;
     }
-    if *me.in_portal.lock_unpoison() {
+    if me.in_portal.get() {
         return false; // arrival guard: wait until the player leaves the portal block
     }
     if is_end_portal_state(st) {
@@ -533,7 +532,7 @@ fn tick_portal(me: &Arc<Client>, view: i32) -> bool {
     // `playersNetherPortalCreativeDelay` (creative/spectator, 1 GT) are vanilla
     // game ticks of 50 ms. The gamerule read goes through the
     // `player_mechanisms` hook (MEGA-W2 §2.3).
-    let delay_gt = nether_portal_transition_ticks(*me.gm.lock_unpoison());
+    let delay_gt = nether_portal_transition_ticks(me.gm.get());
     // A zero delay disables the wait, and a 1-GT delay completes on the tick the
     // player enters (`portalTime` starts at 1), so both crossings are immediate.
     if delay_gt <= 1 {
@@ -1110,7 +1109,7 @@ fn try_insert_ender_eye(
     let eyed = reg.with_prop(clicked, "eye", "true");
     set_block_dim(dim, x, y, z, eyed);
     note_block_update_dim(dim, x, y, z, eyed);
-    if *me.gm.lock_unpoison() != 1 {
+    if me.gm.get() != 1 {
         let mut inv = me.inv.lock_unpoison();
         let hs = held_player_menu_slot(held_slot);
         if let Some((it, c, cc)) = inv.get(&hs).cloned() {
@@ -1180,7 +1179,7 @@ fn try_bind_lodestone_compass(
         1.0,
         1.0,
     );
-    let creative = *me.gm.lock_unpoison() == 1;
+    let creative = me.gm.get() == 1;
     if creative || held.1 == 1 {
         let mut bound = held;
         comp_set(&mut bound.2, COMP_LODESTONE_TRACKER, data);
@@ -1340,7 +1339,7 @@ fn try_use_ender_eye(me: &Arc<Client>, held_slot: i16, seq: i64) -> bool {
         return true;
     };
     spawn_eye_of_ender(me, tx, tz);
-    if *me.gm.lock_unpoison() != 1 {
+    if me.gm.get() != 1 {
         let mut inv = me.inv.lock_unpoison();
         let hs = held_player_menu_slot(held_slot);
         if let Some((it, c, cc)) = inv.get(&hs).cloned() {
@@ -1965,7 +1964,7 @@ fn use_sign_item(
     if !is_sign_block_state(st) {
         return false;
     }
-    let gm = *me.gm.lock_unpoison();
+    let gm = me.gm.get();
     // Spectator cannot interact with signs at all.
     if gm == 3 {
         return false;

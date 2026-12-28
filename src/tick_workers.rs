@@ -56,6 +56,7 @@ use std::time::{Duration, Instant};
 
 use crate::block_registry::{breg, BReg};
 use crate::worldgen::DimId;
+use crate::AtomicVal;
 use crate::{
     block_at_cached_dim, block_at_dim, drowned_should_hide_in_water, enderman_stared_at,
     entity_distance_sq, entity_eye_height_1211, entity_spec_by_id, height_at_dim, item_in_tag,
@@ -1520,10 +1521,10 @@ pub(crate) fn mob_fields(mob: &Mob) -> MobFields {
         last_hit: *mob.last_hit.lock_unpoison(),
         hurt_at: *mob.hurt_at.lock_unpoison(),
         last_hurt_tick: *mob.last_hurt_tick.lock_unpoison(),
-        fuse: *mob.fuse.lock_unpoison(),
-        fire_ticks: *mob.fire_ticks.lock_unpoison(),
-        love: *mob.love.lock_unpoison(),
-        air: *mob.air.lock_unpoison(),
+        fuse: mob.fuse.get(),
+        fire_ticks: mob.fire_ticks.get(),
+        love: mob.love.get(),
+        air: mob.air.get(),
         vel: *mob.vel.lock_unpoison(),
     }
 }
@@ -1583,10 +1584,10 @@ mod tests {
             hurt_at: Mutex::new(Instant::now() - Duration::from_secs(60)),
             last_hurt_tick: Mutex::new(None),
             vel: Mutex::new([0.0; 3]),
-            fuse: Mutex::new(0),
-            fire_ticks: Mutex::new(0),
-            love: Mutex::new(0),
-            air: Mutex::new(300),
+            fuse: std::sync::atomic::AtomicI32::new(0),
+            fire_ticks: std::sync::atomic::AtomicI32::new(0),
+            love: std::sync::atomic::AtomicI32::new(0),
+            air: std::sync::atomic::AtomicI32::new(300),
         })
     }
 
@@ -2064,9 +2065,9 @@ mod tests {
         };
         assert!(t.inputs_live(&players));
         // A spectator-flag flip invalidates the recorded reads.
-        *client.gm.lock_unpoison() = 3;
+        client.gm.set(3);
         assert!(!t.inputs_live(&players));
-        *client.gm.lock_unpoison() = 0;
+        client.gm.set(0);
         assert!(t.inputs_live(&players));
         // A moved player (stare pose read) invalidates too.
         let mut pos = *client.pos.lock_unpoison();

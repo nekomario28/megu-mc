@@ -178,15 +178,15 @@ mod p8a_parity_protocol_tests {
             open_furnace: Mutex::new(None),
             craft: Mutex::new(HashMap::new()),
             craft9: Mutex::new(HashMap::new()),
-            open_table: Mutex::new(false),
+            open_table: std::sync::atomic::AtomicBool::new(false),
             bow_draw: Mutex::new(None),
             dig: Mutex::new(None),
             eat_start: Mutex::new(None),
-            blocking: Mutex::new(false),
-            sprinting: Mutex::new(false),
-            sneaking: Mutex::new(false),
+            blocking: std::sync::atomic::AtomicBool::new(false),
+            sprinting: std::sync::atomic::AtomicBool::new(false),
+            sneaking: std::sync::atomic::AtomicBool::new(false),
             last_melee: Mutex::new(Instant::now() - Duration::from_secs(10)),
-            fall_fly: Mutex::new(false),
+            fall_fly: std::sync::atomic::AtomicBool::new(false),
             invulnerable: Mutex::new(0),
             spawn_invulnerable: AtomicI32::new(0),
             last_hurt: Mutex::new(0.0),
@@ -199,21 +199,21 @@ mod p8a_parity_protocol_tests {
             chunks: Mutex::new(HashSet::from([(-1, -1), (-1, 0), (0, -1), (0, 0)])),
             chunk_ack: Mutex::new(ChunkFeedback::new(1)),
             gen_sources: Mutex::new(GenSources::default()),
-            gm: Mutex::new(0),
+            gm: std::sync::atomic::AtomicU8::new(0),
             fall_from: Mutex::new(65.0),
             food: Mutex::new(20),
-            air: Mutex::new(server_ticks(AIR_SUPPLY_GT) as i32),
-            armor_pts: Mutex::new(0),
+            air: std::sync::atomic::AtomicI32::new(server_ticks(AIR_SUPPLY_GT) as i32),
+            armor_pts: std::sync::atomic::AtomicI32::new(0),
             sat: Mutex::new(5.0),
             walk_acc: Mutex::new(0.0),
             lastp: Mutex::new((0.5, 65.0, 0.5)),
             spawn_pt: Mutex::new(None),
             dim: Mutex::new(DimId::Nether),
             spawn_dim: Mutex::new(DimId::Overworld),
-            view: Mutex::new(2),
-            in_portal: Mutex::new(false),
+            view: std::sync::atomic::AtomicI32::new(2),
+            in_portal: std::sync::atomic::AtomicBool::new(false),
             portal_at: Mutex::new(None),
-            held: Mutex::new(0),
+            held: std::sync::atomic::AtomicI16::new(0),
             effs: Mutex::new(Vec::new()),
             lod_v1_enabled: AtomicBool::new(false),
             underground_revealed: AtomicBool::new(false),
@@ -830,15 +830,15 @@ mod parity_58_c2s_tests {
             open_furnace: Mutex::new(None),
             craft: Mutex::new(HashMap::new()),
             craft9: Mutex::new(HashMap::new()),
-            open_table: Mutex::new(false),
+            open_table: std::sync::atomic::AtomicBool::new(false),
             bow_draw: Mutex::new(None),
             dig: Mutex::new(None),
             eat_start: Mutex::new(None),
-            blocking: Mutex::new(false),
-            sprinting: Mutex::new(false),
-            sneaking: Mutex::new(false),
+            blocking: std::sync::atomic::AtomicBool::new(false),
+            sprinting: std::sync::atomic::AtomicBool::new(false),
+            sneaking: std::sync::atomic::AtomicBool::new(false),
             last_melee: Mutex::new(Instant::now() - Duration::from_secs(10)),
-            fall_fly: Mutex::new(false),
+            fall_fly: std::sync::atomic::AtomicBool::new(false),
             invulnerable: Mutex::new(0),
             spawn_invulnerable: AtomicI32::new(0),
             last_hurt: Mutex::new(0.0),
@@ -851,21 +851,21 @@ mod parity_58_c2s_tests {
             chunks: Mutex::new(HashSet::from([(0, 0)])),
             chunk_ack: Mutex::new(ChunkFeedback::new(1)),
             gen_sources: Mutex::new(GenSources::default()),
-            gm: Mutex::new(0),
+            gm: std::sync::atomic::AtomicU8::new(0),
             fall_from: Mutex::new(65.0),
             food: Mutex::new(20),
-            air: Mutex::new(server_ticks(AIR_SUPPLY_GT) as i32),
-            armor_pts: Mutex::new(0),
+            air: std::sync::atomic::AtomicI32::new(server_ticks(AIR_SUPPLY_GT) as i32),
+            armor_pts: std::sync::atomic::AtomicI32::new(0),
             sat: Mutex::new(5.0),
             walk_acc: Mutex::new(0.0),
             lastp: Mutex::new((0.5, 65.0, 0.5)),
             spawn_pt: Mutex::new(None),
             dim: Mutex::new(DimId::Overworld),
             spawn_dim: Mutex::new(DimId::Overworld),
-            view: Mutex::new(2),
-            in_portal: Mutex::new(false),
+            view: std::sync::atomic::AtomicI32::new(2),
+            in_portal: std::sync::atomic::AtomicBool::new(false),
             portal_at: Mutex::new(None),
-            held: Mutex::new(0),
+            held: std::sync::atomic::AtomicI16::new(0),
             effs: Mutex::new(Vec::new()),
             lod_v1_enabled: AtomicBool::new(false),
             underground_revealed: AtomicBool::new(false),
@@ -1219,7 +1219,7 @@ mod parity_58_c2s_tests {
 
         // Creative: the same request takes the flying bit.
         let (me2, mut peer2) = p58_client("P58Crea", 58003);
-        *me2.gm.lock_unpoison() = 1;
+        me2.gm.set(1);
         c2s_apply_player_abilities(&me2, 0x02);
         assert_eq!(
             client_abilities_flying()
@@ -1312,7 +1312,7 @@ mod parity_58_c2s_tests {
         *target.pos.lock_unpoison() = (10.5, 70.0, -4.5, 90.0, 10.0, true);
         clients().lock_unpoison().push(target.clone());
         let (me, mut peer) = p58_client("P58Spec", 58007);
-        *me.gm.lock_unpoison() = 3;
+        me.gm.set(3);
         clients().lock_unpoison().push(me.clone());
         let _cl = P58Clients(vec![target.eid, me.eid]);
 
@@ -1389,7 +1389,7 @@ mod parity_58_c2s_tests {
         let _guard = world_guard();
         let _keep = P58Guard::take(&["enderPearlsVanishOnDeath"]);
         let (me, _peer) = p58_client("P58Pearl", 58010);
-        *me.gm.lock_unpoison() = 3; // spectator: early return after pearl cleanup
+        me.gm.set(3); // spectator: early return after pearl cleanup
         *me.hp.lock_unpoison() = 0.0;
         pearls().lock_unpoison().push(Pearl {
             eid: 99001,

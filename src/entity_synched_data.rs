@@ -1252,7 +1252,7 @@ fn roll_mob_meta(mob: &Mob, wool_record: Option<u8>) -> MobMetaRolls {
         "dolphin" => {
             // `Dolphin.finalizeSpawn`: initialize max air supply (4800 ticks)
             // and zero pitch (`setXRot(0.0F)`).
-            *mob.air.lock_unpoison() = 4_800;
+            mob.air.set(4_800);
             mob.pos.lock_unpoison().4 = 0.0;
         }
         "hoglin" => {
@@ -3104,7 +3104,7 @@ mod tests {
             let rolls = roll_mob_meta(&mob, None);
             match name {
                 "dolphin" => {
-                    assert_eq!(*mob.air.lock_unpoison(), 4_800);
+                    assert_eq!(mob.air.get(), 4_800);
                     assert_eq!(mob.pos.lock_unpoison().4, 0.0);
                 }
                 "shulker" => {

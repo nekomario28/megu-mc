@@ -423,7 +423,7 @@ mod w15_server_spawn_exec_tests {
 
         let (client, _receiver) = crate::effect_tests::client_pair();
         let client = Arc::new(client);
-        *client.gm.lock_unpoison() = 1;
+        client.gm.set(1);
         pending_blocks()
             .lock_unpoison()
             .clear();
@@ -517,7 +517,7 @@ mod w50_p8_parity_tests {
 
         let (client, mut receiver) = crate::effect_tests::client_pair_with_eid(50_079);
         let client = Arc::new(client);
-        *client.gm.lock_unpoison() = 0;
+        client.gm.set(0);
         client
             .inv
             .lock_unpoison()
@@ -567,7 +567,7 @@ mod w50_p8_parity_tests {
         };
         let (client, mut receiver) = crate::effect_tests::client_pair_with_eid(50_083);
         let client = Arc::new(client);
-        *client.gm.lock_unpoison() = 0;
+        client.gm.set(0);
         *client.pos.lock_unpoison() = (10.5, 65.0, 12.5, 180.0, 0.0, true);
         client
             .inv

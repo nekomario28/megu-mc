@@ -346,7 +346,7 @@ fn play_c2s_client_information(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> Play
     let effective = requested.clamp(2, live_view_distance());
     if effective != *cx.view {
         *cx.view = effective;
-        *me.view.lock_unpoison() = *cx.view;
+        me.view.set(*cx.view);
         send_view_distance(
             &mut me.sock.lock_unpoison(),
             *cx.view,
@@ -558,7 +558,7 @@ fn play_c2s_client_command(cx: &mut PlayPacketContext<'_>, b: &[u8]) -> PlayPack
         let _ = send_player_xp(&me, |_| Ok(()));
         {
             let iv = me.inv.lock_unpoison();
-            *me.armor_pts.lock_unpoison() = armor_pts_of(&iv);
+            me.armor_pts.set(armor_pts_of(&iv));
         }
         let _ = send_packet(
             &mut me.sock.lock_unpoison(),

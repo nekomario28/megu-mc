@@ -7,7 +7,7 @@ use super::*;
 /// `chunk_send_pass_locked` selection. The warm pass is skipped so the
 /// fixture observes admission and delivery, not prefetch timing.
 fn send_pass(client: &Arc<Client>, dim: DimId, window: ChunkWindow) {
-    let view = *client.view.lock_unpoison();
+    let view = client.view.get();
     let mut seen = client.seen.lock_unpoison();
     let mut ack = client.chunk_ack.lock_unpoison();
     let mut sent = client.chunks.lock_unpoison();
