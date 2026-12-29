@@ -2599,7 +2599,7 @@ impl TallLighting {
         }
         for &p in patch.iter() {
             let mut level = self.source(kind, p);
-            let (chunk, index) = self.cell(p).expect("patch lies in the light window");
+            let Some((chunk, index)) = self.cell(p) else { continue; };
             let target = chunk.light_block(index);
             for (face, neighbor) in p.adjacent() {
                 if !patch_set.contains(&neighbor) {

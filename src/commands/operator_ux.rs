@@ -5670,8 +5670,6 @@ impl WorldGenerator {
     }
 }
 
-pub(crate) const WORLD_GENERATOR_USAGE: &str = "overworld|flat|void|nether|end";
-
 /// The gamemode players land in when entering a managed world.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WorldGameMode {

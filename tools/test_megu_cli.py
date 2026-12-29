@@ -30,7 +30,7 @@ class MeguCliTests(unittest.TestCase):
         rc, body = slice_target(self.idx, "src/world/world_write_funnel.rs:write_world_cell_mirrored")
         self.assertEqual(rc, 0)
         self.assertIn("fn write_world_cell_mirrored", body)
-        self.assertIn("store_patch", body)
+        self.assertIn("WorldTx::for_dim", body)
 
     def test_extract_plan_ranks_candidates(self) -> None:
         lines = compute_extract_plan(self.idx, top_n=5)

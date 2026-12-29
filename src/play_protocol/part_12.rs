@@ -2085,15 +2085,7 @@ fn sign_base_for_item(item: i64) -> Option<u32> {
         _ => return None,
     })
 }
-fn chat_nbt(text: &str) -> Vec<u8> {
-    // {"text":"..."} as anonymousNbt compound
-    let mut v = vec![10u8];
-    v.push(8); // TAG_String
-    nbt_str(&mut v, "text");
-    nbt_str(&mut v, text);
-    v.push(0);
-    v
-}
+use megu_core::nbt::chat_nbt;
 fn teleport_in_dimension(
     c: &Client,
     sock: &mut TcpStream,

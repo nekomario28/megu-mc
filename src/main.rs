@@ -173,10 +173,10 @@ include!("live_mod_bridge.rs");
 // it via `include!()`.
 use megu_server_files::directional_shadow::{
     effective_gameplay_light, sample_directional_shadow, shadow_allows_undead_burn,
-    shadow_crop_growth_multiplier, DirectionalShadowConfig, DynamicGameplayLight,
+    shadow_crop_growth_multiplier, DynamicGameplayLight,
 };
 #[cfg(test)]
-use megu_server_files::directional_shadow::ShadowSample;
+use megu_server_files::directional_shadow::{DirectionalShadowConfig, ShadowSample};
 #[cfg(test)]
 mod perf_opt_tests { use super::*; include!("tests/perf_opt_tests.rs"); }
 
@@ -29607,39 +29607,7 @@ fn chunk_data_lane_inner(
 }
 
 fn nbt_str(v: &mut Vec<u8>, s: &str) {
-    // Java writeUTF encodes NUL as C0 80 and astral scalars as two three-byte
-    // UTF-16 surrogates. Keep our bounded-prefix policy for server-authored text
-    // (not Java's overflow exception), measured in encoded bytes, never half a scalar.
-    let start = v.len();
-    v.extend_from_slice(&[0, 0]);
-    for ch in s.chars() {
-        let size = match ch as u32 {
-            0 => 2,
-            1..=0x7f => 1,
-            0x80..=0x7ff => 2,
-            0x800..=0xffff => 3,
-            _ => 6,
-        };
-        if v.len() - start - 2 + size > u16::MAX as usize {
-            break;
-        }
-        for &unit in ch.encode_utf16(&mut [0; 2]).iter() {
-            match unit {
-                1..=0x7f => v.push(unit as u8),
-                0..=0x7ff => {
-                    v.push(0xc0 | (unit >> 6) as u8);
-                    v.push(0x80 | (unit & 0x3f) as u8);
-                }
-                _ => {
-                    v.push(0xe0 | (unit >> 12) as u8);
-                    v.push(0x80 | ((unit >> 6) & 0x3f) as u8);
-                    v.push(0x80 | (unit & 0x3f) as u8);
-                }
-            }
-        }
-    }
-    let length = (v.len() - start - 2) as u16;
-    v[start..start + 2].copy_from_slice(&length.to_be_bytes());
+    megu_core::nbt::write_modified_utf8_bounded(v, s);
 }
 /// Serialize one `Heightmap.Types` array the way `ChunkSerializer` writes it:
 /// 256 nine-bit entries, seven per long, zero-padded to 37 longs, stored

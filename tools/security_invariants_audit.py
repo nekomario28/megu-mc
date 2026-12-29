@@ -28,7 +28,7 @@ NETWORK_FILES = (
     "server-files/src/claims.rs", "mod-adapter-core/src/mod_sync.rs",
 )
 FILES_STATIC = (
-    "src/server_ops.rs",
+    "server-net/src/server_ops.rs",
     "worldgen/src/nbt.rs",
     "client-app/src/integrated.rs",
     "src/main.rs",
@@ -127,7 +127,7 @@ def audit(root):
     limits = "server-net/src/connection_limits.rs"
     reliability = "server-net/src/server_reliability.rs"
     mod = "mod-adapter-core/src/mod_sync.rs"
-    ops = "src/server_ops.rs"
+    ops = "server-net/src/server_ops.rs"
     exec_rs = "wasm-mod-runtime/src/exec.rs"
     live_preplay = (
         # The pre-play session is spliced into the play module, so it is one

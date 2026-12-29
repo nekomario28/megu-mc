@@ -55,7 +55,7 @@ fn write_str(out: &mut Vec<u8>, s: &str) {
     megu_core::varint::write_mc_string(s, out);
 }
 
-fn valid_player_name(name: &str) -> bool {
+pub fn valid_player_name(name: &str) -> bool {
     (1..=16).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 // ================= AES-128 (FIPS-197) in CFB8 mode =================

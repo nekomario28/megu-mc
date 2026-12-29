@@ -562,3 +562,48 @@ pub fn write_network_nbt(tag: &Tag) -> Result<Vec<u8>, &'static str> {
     write_payload(tag, &mut out, 0)?;
     Ok(out)
 }
+
+/// Write a Java `DataOutput.writeUTF` modified-UTF-8 string with a big-endian
+/// `u16` byte-length prefix, truncating cleanly on scalar boundaries so
+/// server-authored text never overflows `u16::MAX`.
+pub fn write_modified_utf8_bounded(v: &mut Vec<u8>, s: &str) {
+    let start = v.len();
+    v.extend_from_slice(&[0, 0]);
+    for ch in s.chars() {
+        let size = match ch as u32 {
+            0 => 2,
+            1..=0x7f => 1,
+            0x80..=0x7ff => 2,
+            0x800..=0xffff => 3,
+            _ => 6,
+        };
+        if v.len() - start - 2 + size > u16::MAX as usize {
+            break;
+        }
+        for &unit in ch.encode_utf16(&mut [0; 2]).iter() {
+            match unit {
+                1..=0x7f => v.push(unit as u8),
+                0..=0x7ff => {
+                    v.push(0xc0 | (unit >> 6) as u8);
+                    v.push(0x80 | (unit & 0x3f) as u8);
+                }
+                _ => {
+                    v.push(0xe0 | (unit >> 12) as u8);
+                    v.push(0x80 | ((unit >> 6) & 0x3f) as u8);
+                    v.push(0x80 | (unit & 0x3f) as u8);
+                }
+            }
+        }
+    }
+    let length = (v.len() - start - 2) as u16;
+    v[start..start + 2].copy_from_slice(&length.to_be_bytes());
+}
+
+/// Encode `{"text": text}` as a protocol-767 anonymous NBT text component.
+pub fn chat_nbt(text: &str) -> Vec<u8> {
+    let mut v = vec![10u8, 8u8];
+    write_modified_utf8_bounded(&mut v, "text");
+    write_modified_utf8_bounded(&mut v, text);
+    v.push(0);
+    v
+}
