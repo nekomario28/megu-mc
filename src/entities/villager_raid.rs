@@ -3667,10 +3667,7 @@ struct EquineStores {
 }
 
 fn equine_stores() -> &'static EquineStores {
-    static STORES: OnceLock<EquineStores> = OnceLock::new();
-    STORES.get_or_init(|| EquineStores {
-        foals: OnceLock::new(),
-    })
+    &server_world().equine
 }
 
 
@@ -4896,8 +4893,7 @@ impl RaidStores {
 }
 
 fn raid_stores() -> &'static RaidStores {
-    static STORES: OnceLock<RaidStores> = OnceLock::new();
-    STORES.get_or_init(RaidStores::default)
+    &server_world().raid
 }
 
 /// Raid-omen origins share the player-count scale of the omen map. The cap is
@@ -6118,8 +6114,7 @@ impl VillagerStores {
 }
 
 fn villager_stores() -> &'static VillagerStores {
-    static STORES: OnceLock<VillagerStores> = OnceLock::new();
-    STORES.get_or_init(VillagerStores::default)
+    &server_world().villager
 }
 
 fn live_villager_inventories() -> &'static LockedMap<i32, Vec<Stack>> {

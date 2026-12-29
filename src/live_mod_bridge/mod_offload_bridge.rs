@@ -360,7 +360,7 @@ fn mob_vanilla_glue_block(block_id: &str) -> bool {
 /// `has_work`/`mod_blocks_active` stay false until `MEGU_MOD_OFFLOAD` (or a
 /// test) opts pieces in, keeping untouched vanilla connections and worlds at
 /// literally zero bridge cost.
-struct ModOffloadBridge {
+pub(crate) struct ModOffloadBridge {
     /// Parallel offload engine: owns the flagship `CreateFactory` (built on
     /// `enable_create`, so an empty bridge carries no registry) and the
     /// region-partitioned contraption assemblies its parallel scheduler steps.
@@ -2087,8 +2087,7 @@ fn mob_r_snapshot(bytes: &[u8], cursor: &mut usize) -> Option<ContraptionSnapsho
 static MOD_OFFLOAD_ACTIVE: AtomicBool = AtomicBool::new(true);
 
 fn mod_offload_bridge_raw() -> &'static Mutex<ModOffloadBridge> {
-    static BRIDGE: OnceLock<Mutex<ModOffloadBridge>> = OnceLock::new();
-    BRIDGE.get_or_init(|| Mutex::new(ModOffloadBridge::from_env()))
+    server_world().mod_offload_bridge.get_or_init(|| Mutex::new(ModOffloadBridge::from_env()))
 }
 
 /// The process-wide bridge, lazily armed from `MEGU_MOD_OFFLOAD`.

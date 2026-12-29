@@ -6753,8 +6753,7 @@ fn blast_compute(dim: DimId, origin: [f64; 3], power: f32, seed: u64) -> Option<
 
 #[cfg(feature = "mod-suite")]
 fn blast_engine() -> &'static Mutex<mod_offload::explosion_batch::ExplosionBatch> {
-    static E: OnceLock<Mutex<mod_offload::explosion_batch::ExplosionBatch>> = OnceLock::new();
-    E.get_or_init(|| Mutex::new(mod_offload::explosion_batch::ExplosionBatch::new()))
+    &server_world().blast_engine
 }
 
 #[cfg(not(feature = "mod-suite"))]
@@ -6772,8 +6771,7 @@ fn blast_compute(dim: DimId, origin: [f64; 3], power: f32, seed: u64) -> Option<
 
 #[cfg(not(feature = "mod-suite"))]
 fn blast_engine() -> &'static Mutex<LocalBlastCache> {
-    static E: OnceLock<Mutex<LocalBlastCache>> = OnceLock::new();
-    E.get_or_init(|| Mutex::new(LocalBlastCache::default()))
+    &server_world().blast_engine
 }
 
 // The local kernel is the same bounded snapshot + vanilla march the
@@ -6852,7 +6850,7 @@ impl LocalBlastRng {
 
 #[cfg(not(feature = "mod-suite"))]
 #[derive(Default)]
-struct LocalBlastCache {
+pub(crate) struct LocalBlastCache {
     min: [i64; 3],
     dims: [usize; 3],
     cells: Vec<BlastSample>,

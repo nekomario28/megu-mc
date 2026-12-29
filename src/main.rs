@@ -127,6 +127,7 @@ mod world_write_funnel;
 #[path = "stores/command_world_store.rs"] mod command_world_store; use command_world_store::*;
 #[path = "stores/entity_side_store.rs"] mod entity_side_store; use entity_side_store::*;
 #[path = "stores/player_session_store.rs"] mod player_session_store; use player_session_store::*;
+#[path = "stores/server_world.rs"] mod server_world; use server_world::*;
 include!("entities/mob_ai.rs");
 include!("entities/natural_spawner.rs");
 #[path = "world/redstone_host.rs"] mod redstone_host; use redstone_host::*;
@@ -3109,11 +3110,8 @@ type QuiescentRandomTickChunks = Vec<DimChunkKey>;
 type QuiescentRandomTickCache = Mutex<Option<(u64, std::sync::Arc<QuiescentRandomTickChunks>)>>;
 
 fn quiescent_random_tick_chunks_cached() -> std::sync::Arc<QuiescentRandomTickChunks> {
-    static CACHE: OnceLock<QuiescentRandomTickCache> = OnceLock::new();
     let tick = TICK_IDX.load(Ordering::Relaxed);
-    let mut guard = CACHE
-        .get_or_init(|| Mutex::new(None))
-        .lock_unpoison();
+    let mut guard = server_world().quiescent_random_cache.lock_unpoison();
     if let Some((cached_tick, chunks)) = guard.as_ref() {
         if *cached_tick == tick {
             return chunks.clone();
@@ -15698,9 +15696,8 @@ fn hidden_states() -> &'static HashSet<u32> {
         set
     })
 }
-static HIDDEN_EXTRA: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
 fn hidden_extra() -> &'static Mutex<HashSet<u32>> {
-    HIDDEN_EXTRA.get_or_init(|| {
+    server_world().hidden_extra.get_or_init(|| {
         Mutex::new(
             std::env::var("MEGU_HIDDEN_EXTRA")
                 .unwrap_or_default()
@@ -19149,7 +19146,6 @@ type CellKey = (DimId, usize, i32, i32, i32, u32);
 /// `PLUGIN_MAX_CELLS` is the volume cap `schedule_cell` enforces per plugin
 /// (4096 cells); it sits beside the store it bounds.
 const PLUGIN_MAX_CELLS: usize = 4096;
-static PLUGINS: OnceLock<Mutex<Vec<Box<dyn Plugin>>>> = OnceLock::new();
 fn plugin_cells() -> &'static Mutex<HashMap<DimChunkKey, Vec<PluginCell>>> {
     &server_stores_root().plugin_cells
 }
@@ -19157,7 +19153,7 @@ fn plugin_backoff() -> &'static Mutex<HashMap<CellKey, (u64, u8)>> {
     &server_stores_root().plugin_backoff
 }
 fn plugins() -> &'static Mutex<Vec<Box<dyn Plugin>>> {
-    PLUGINS.get_or_init(|| {
+    server_world().plugins.get_or_init(|| {
         let mut v: Vec<Box<dyn Plugin>> = Vec::new();
         let want = std::env::var("MEGU_PLUGINS").unwrap_or_default();
         if want.split(',').any(|w| w.trim() == "growthlamp") {
@@ -27288,10 +27284,8 @@ struct BandStore {
     generation: AtomicU64,
 }
 
-static OP_BANDS: OnceLock<BandStore> = OnceLock::new();
-
 fn op_bands() -> &'static BandStore {
-    OP_BANDS.get_or_init(|| BandStore {
+    server_world().op_bands.get_or_init(|| BandStore {
         map: ShardedChunks::new(),
         order: Mutex::new(std::collections::VecDeque::new()),
         generation: AtomicU64::new(current_gen_seq()),
@@ -27419,10 +27413,8 @@ struct SectionStore {
     generation: AtomicU64,
 }
 
-static SECTION_STORE: std::sync::OnceLock<SectionStore> = std::sync::OnceLock::new();
-
 fn section_store() -> &'static SectionStore {
-    SECTION_STORE.get_or_init(|| SectionStore {
+    server_world().section_store.get_or_init(|| SectionStore {
         map: ShardedChunks::new(),
         order: Mutex::new(std::collections::VecDeque::new()),
         generation: AtomicU64::new(current_gen_seq()),
@@ -27508,7 +27500,7 @@ impl SectionStore {
 /// live/gen light caches & engines, packet cache, biome cache, chunk versions)
 /// so a bulk overlay load/import or cold test reset never serves stale reads.
 fn clear_derived_chunk_caches() -> usize {
-    if let Some(all) = MAP_CHUNK_CACHE.get() {
+    if let Some(all) = server_world().map_chunk_cache.get() {
         for slot in all.shards.iter() {
             let mut shard = slot.lock.lock_unpoison();
             shard.map.clear();
@@ -27683,8 +27675,7 @@ struct PublishedEmittersStore {
 }
 
 fn published_emitters_store() -> &'static PublishedEmittersStore {
-    static STORE: OnceLock<PublishedEmittersStore> = OnceLock::new();
-    STORE.get_or_init(|| PublishedEmittersStore {
+    server_world().published_emitters.get_or_init(|| PublishedEmittersStore {
         generation: AtomicU64::new(current_gen_seq()),
         inner: Mutex::new((
             std::collections::HashMap::new(),
@@ -32058,9 +32049,6 @@ pub(crate) mod chunkprof {
 pub(crate) mod tickprof {
     use megu_core::MutexExt;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::Mutex;
-    use std::sync::OnceLock;
-    static NS: OnceLock<Mutex<Vec<(&'static str, u64)>>> = OnceLock::new();
     pub(super) static TICKS: AtomicU64 = AtomicU64::new(0);
     pub(super) static HOT_N: AtomicU64 = AtomicU64::new(0);
     pub(super) static FORCED_N: AtomicU64 = AtomicU64::new(0);
@@ -32072,8 +32060,7 @@ pub(crate) mod tickprof {
         crate::trace_env::env_flag!("MEGU_TICK_PROFILE")
     }
     pub(crate) fn add(name: &'static str, elapsed: std::time::Duration) {
-        let v = NS.get_or_init(|| Mutex::new(Vec::new()));
-        let mut v = v.lock_unpoison();
+        let mut v = crate::server_world().tick_stage_ns.lock_unpoison();
         match v.iter_mut().find(|(n, _)| *n == name) {
             Some(e) => e.1 += elapsed.as_nanos() as u64,
             None => v.push((name, elapsed.as_nanos() as u64)),
@@ -32084,9 +32071,8 @@ pub(crate) mod tickprof {
     /// magnitude.
     pub(super) fn report() {
         let n = TICKS.swap(0, Ordering::Relaxed).max(1) as f64;
-        let v = NS.get_or_init(|| Mutex::new(Vec::new()));
         let mut rows: Vec<(&str, f64)> = {
-            let mut v = v.lock_unpoison();
+            let mut v = crate::server_world().tick_stage_ns.lock_unpoison();
             let rows = v
                 .iter()
                 .map(|(name, ns)| (*name, *ns as f64 / 1e6 / n))
@@ -32225,9 +32211,8 @@ fn shutdown_requested() -> bool {
     SHUTDOWN_REQUESTED.load(Ordering::Acquire)
 }
 
-static RESTART_CONTROLLER: OnceLock<Mutex<RestartCountdownController>> = OnceLock::new();
 fn restart_controller() -> &'static Mutex<RestartCountdownController> {
-    RESTART_CONTROLLER.get_or_init(|| {
+    server_world().restart_controller.get_or_init(|| {
         let exit_code = std::env::var("MEGU_RESTART_EXIT_CODE")
             .ok()
             .and_then(|raw| raw.trim().parse::<i32>().ok())
@@ -35178,7 +35163,6 @@ fn parse_startup_flags() -> Vec<String> {
 }
 
 static CONSOLE_OPTIONS: OnceLock<ConsoleModeOptions> = OnceLock::new();
-static LIVE_TUI: OnceLock<Arc<Mutex<ServerTuiState>>> = OnceLock::new();
 
 fn console_options() -> &'static ConsoleModeOptions {
     CONSOLE_OPTIONS.get_or_init(ConsoleModeOptions::default)
@@ -35188,10 +35172,8 @@ fn resolved_console_mode() -> ServerConsoleMode {
     resolve_console_mode_env(console_options())
 }
 
-static SERVER_LIFECYCLE: OnceLock<Mutex<ServerLifecycleController>> = OnceLock::new();
-
 fn server_lifecycle() -> &'static Mutex<ServerLifecycleController> {
-    SERVER_LIFECYCLE.get_or_init(|| {
+    server_world().server_lifecycle.get_or_init(|| {
         // Precedence is owned by `server_config::resolve_lifecycle_boot`:
         // MEGU_IDLE_SLEEP_SECS / MEGU_IDLE_SHUTDOWN_SECS > `[lifecycle]` >
         // 300 s / no shutdown. Before this wiring the file table was parsed and
@@ -35671,7 +35653,7 @@ fn start_server_tui(bind: &str, port: u16, identity_mode: &str, startup_summary:
             locked.ingest_log_line(line);
         }
     }
-    let _ = LIVE_TUI.set(Arc::clone(&state));
+    let _ = server_world().live_tui.set(Arc::clone(&state));
     thread::spawn(move || {
         use std::io::Write;
         let _screen = TuiAlternateScreen::enter();
@@ -35717,7 +35699,7 @@ fn start_server_tui(bind: &str, port: u16, identity_mode: &str, startup_summary:
             thread::sleep(Duration::from_millis(60));
         }
     });
-    let input_state = LIVE_TUI.get().cloned();
+    let input_state = server_world().live_tui.get().cloned();
     if let Some(input_state) = input_state {
         thread::spawn(move || {
             use std::io::Read;

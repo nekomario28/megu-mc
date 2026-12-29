@@ -1161,15 +1161,14 @@ impl PortalStates {
     }
 }
 
-static PORTAL_STATES: OnceLock<PortalStates> = OnceLock::new();
-
 /// The portal state table, resolved the first time the block registry answers.
 fn portal_states() -> Option<&'static PortalStates> {
-    if let Some(states) = PORTAL_STATES.get() {
+    let slot = &server_world().portal_states;
+    if let Some(states) = slot.get() {
         return Some(states);
     }
     let reg = block_registry::breg()?;
-    Some(PORTAL_STATES.get_or_init(|| PortalStates::resolve(reg)))
+    Some(slot.get_or_init(|| PortalStates::resolve(reg)))
 }
 
 /// One predicate over the resolved state table, with the captured vanilla table as the

@@ -75,6 +75,73 @@ fn store_patch_many(
     col.version = col.version.wrapping_add(1);
 }
 
+/// Typed block-write transaction handle for a single dimension.
+///
+/// Every production write to the world overlay and published `SECTION_STORE`
+/// flows through `WorldTx` (enforced statically by `tools/megu refactor audit-world-writes`),
+/// guaranteeing `WORLD -> SECTION_STORE` lock order and preventing silent cache drift.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WorldTx {
+    dim: DimId,
+}
+
+impl WorldTx {
+    #[inline]
+    pub(crate) const fn for_dim(dim: DimId) -> Self {
+        Self { dim }
+    }
+
+    /// Single-cell mirrored overlay + published-section write transaction.
+    #[inline]
+    pub(crate) fn write_cell_mirrored(
+        self,
+        x: i32,
+        y: i32,
+        z: i32,
+        idx: u32,
+        pre_state: u32,
+        st: u32,
+        expected: Option<u32>,
+    ) -> Option<(u32, bool)> {
+        let key: DimChunkKey = (self.dim, x >> 4, z >> 4);
+        world().write_cell_mirrored(key, idx, pre_state, st, expected, || {
+            store_patch(self.dim, x, y, z, st);
+        })
+    }
+
+    /// Bulk per-chunk mirrored overlay + published-section write transaction.
+    #[inline]
+    pub(crate) fn write_chunk_bulk_mirrored(
+        self,
+        cx: i32,
+        cz: i32,
+        prepared: &[(i32, i32, i32, u32, u32, u32)],
+        changed: &mut Vec<(i32, i32, i32, u32, u32)>,
+        by_section: &HashMap<usize, Vec<(usize, u32)>>,
+    ) {
+        world().write_chunk_bulk_mirrored((self.dim, cx, cz), prepared, changed, || {
+            store_patch_many(self.dim, cx, cz, by_section);
+        });
+    }
+
+    /// Insert a generated structure block if no user edit exists at `pos`,
+    /// mirroring atomically into `SECTION_STORE` and patching the surface band.
+    #[inline]
+    pub(crate) fn insert_generated_if_absent(self, pos: (i32, i32, i32), state: u32) -> u32 {
+        let key: DimChunkKey = (self.dim, pos.0 >> 4, pos.2 >> 4);
+        let actual = world().insert_generated_if_absent_mirrored(
+            key,
+            local_idx(pos.0, pos.1, pos.2),
+            state,
+            || store_patch(self.dim, pos.0, pos.1, pos.2, state),
+        );
+        if actual == state {
+            band_patch_dim(self.dim, pos.0, pos.1, pos.2, state);
+        }
+        actual
+    }
+}
+
 /// Single-cell mirrored overlay + published-section write transaction.
 #[inline]
 pub(crate) fn write_world_cell_mirrored(
@@ -87,10 +154,7 @@ pub(crate) fn write_world_cell_mirrored(
     st: u32,
     expected: Option<u32>,
 ) -> Option<(u32, bool)> {
-    let key: DimChunkKey = (dim, x >> 4, z >> 4);
-    world().write_cell_mirrored(key, idx, pre_state, st, expected, || {
-        store_patch(dim, x, y, z, st);
-    })
+    WorldTx::for_dim(dim).write_cell_mirrored(x, y, z, idx, pre_state, st, expected)
 }
 
 /// Bulk per-chunk mirrored overlay + published-section write transaction.
@@ -103,9 +167,7 @@ pub(crate) fn write_world_chunk_bulk_mirrored(
     changed: &mut Vec<(i32, i32, i32, u32, u32)>,
     by_section: &HashMap<usize, Vec<(usize, u32)>>,
 ) {
-    world().write_chunk_bulk_mirrored((dim, cx, cz), prepared, changed, || {
-        store_patch_many(dim, cx, cz, by_section);
-    });
+    WorldTx::for_dim(dim).write_chunk_bulk_mirrored(cx, cz, prepared, changed, by_section);
 }
 
 /// Insert a generated structure block (e.g. dungeon spawner) if no user edit
@@ -116,15 +178,5 @@ pub(crate) fn insert_generated_world_cell_mirrored(
     pos: (i32, i32, i32),
     state: u32,
 ) -> u32 {
-    let key: DimChunkKey = (dim, pos.0 >> 4, pos.2 >> 4);
-    let actual = world().insert_generated_if_absent_mirrored(
-        key,
-        local_idx(pos.0, pos.1, pos.2),
-        state,
-        || store_patch(dim, pos.0, pos.1, pos.2, state),
-    );
-    if actual == state {
-        band_patch_dim(dim, pos.0, pos.1, pos.2, state);
-    }
-    actual
+    WorldTx::for_dim(dim).insert_generated_if_absent(pos, state)
 }

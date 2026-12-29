@@ -1329,15 +1329,14 @@ fn dispatch_step_on(me: &Client, step: &MoveStep, pos: (i32, i32, i32), state: u
 }
 
 #[derive(Clone, Copy, Default)]
-struct PlayerFallState {
+pub(crate) struct PlayerFallState {
     distance: f64,
     fall_from: f64,
     tracked: bool,
 }
 const MAX_PLAYER_FALL_STATES: usize = 4096;
-static PLAYER_FALL_STATES: OnceLock<Mutex<HashMap<i32, PlayerFallState>>> = OnceLock::new();
 fn player_fall_states() -> &'static Mutex<HashMap<i32, PlayerFallState>> {
-    PLAYER_FALL_STATES.get_or_init(Mutex::default)
+    &crate::server_world().player_fall_states
 }
 /// Real accumulated `Entity.fallDistance` (the sum of `-dy` on airborne ticks).
 pub(crate) fn player_fall_distance(c: &Client) -> f64 {

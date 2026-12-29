@@ -242,13 +242,9 @@ pub(crate) struct EntitySideStore {
     pub(crate) fox_last_mouths: HashMap<i32, Stack>,
 }
 
-static ENTITY_SIDES: OnceLock<Mutex<EntitySideStore>> = OnceLock::new();
-
 #[inline]
 pub(crate) fn entity_sides() -> std::sync::MutexGuard<'static, EntitySideStore> {
-    ENTITY_SIDES
-        .get_or_init(Mutex::default)
-        .lock_unpoison()
+    server_world().entity_sides.lock_unpoison()
 }
 
 impl EntitySideStore {

@@ -181,8 +181,9 @@ def plan_changed_scope(idx: dict[str, Any], changed: list[str]) -> tuple[list[st
     return lib_crates, need_megu, sorted(server_filters)[:12]
 
 
-def _extract_json_errors(raw: str, limit: int = 3) -> list[str]:
+def _extract_json_errors(raw: str, limit: int = 4) -> list[str]:
     errs: list[str] = []
+    warns: list[str] = []
     for l in raw.splitlines():
         if not l.startswith("{"):
             continue
@@ -190,11 +191,13 @@ def _extract_json_errors(raw: str, limit: int = 3) -> list[str]:
             o = json.loads(l)
         except Exception:
             continue
-        if o.get("reason") == "compiler-message" and o["message"]["level"] == "error":
-            errs.append(o["message"]["rendered"].strip())
-            if len(errs) >= limit:
-                break
-    return errs
+        if o.get("reason") == "compiler-message":
+            lvl = o["message"]["level"]
+            if lvl == "error" and len(errs) < limit:
+                errs.append(o["message"]["rendered"].strip())
+            elif lvl == "warning" and len(warns) < limit:
+                warns.append(o["message"]["rendered"].strip())
+    return errs if errs else warns
 
 
 def _count_json_warnings(raw: str) -> int:

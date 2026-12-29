@@ -116,8 +116,7 @@ impl DerivedChunkCaches {
 }
 
 pub(crate) fn derived_chunk_caches() -> &'static DerivedChunkCaches {
-    static CACHES: OnceLock<DerivedChunkCaches> = OnceLock::new();
-    CACHES.get_or_init(DerivedChunkCaches::default)
+    &server_world().derived_chunk_caches
 }
 
 #[derive(Default)]
@@ -147,8 +146,7 @@ impl AnvilImportStore {
 }
 
 pub(crate) fn anvil_imports() -> &'static AnvilImportStore {
-    static IMPORTS: OnceLock<AnvilImportStore> = OnceLock::new();
-    IMPORTS.get_or_init(AnvilImportStore::default)
+    &server_world().anvil_imports
 }
 
 /// HashMap wrapper that automatically bumps a monotonic `version` counter on
@@ -220,8 +218,7 @@ pub(crate) struct DatapackReloadStore {
 }
 
 pub(crate) fn datapack_reload_store() -> &'static DatapackReloadStore {
-    static STORE: OnceLock<DatapackReloadStore> = OnceLock::new();
-    STORE.get_or_init(DatapackReloadStore::default)
+    &server_world().datapack_reloads
 }
 
 /// Server-wide operator, policy, tick-rate, and multi-world administration
@@ -257,8 +254,7 @@ impl Default for ServerAdminStore {
 }
 
 pub(crate) fn server_admin_store() -> &'static ServerAdminStore {
-    static STORE: OnceLock<ServerAdminStore> = OnceLock::new();
-    STORE.get_or_init(ServerAdminStore::default)
+    &server_world().server_admin
 }
 
 /// Profiling, debug-trace, and LAN-publish session state.
@@ -273,8 +269,7 @@ pub(crate) struct ServerDiagnosticsStore {
 }
 
 pub(crate) fn server_diagnostics_store() -> &'static ServerDiagnosticsStore {
-    static STORE: OnceLock<ServerDiagnosticsStore> = OnceLock::new();
-    STORE.get_or_init(ServerDiagnosticsStore::default)
+    &server_world().server_diagnostics
 }
 
 #[cfg(test)]

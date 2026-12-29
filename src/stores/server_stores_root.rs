@@ -195,8 +195,7 @@ impl ServerStoresRoot {
 }
 
 pub(crate) fn server_stores_root() -> &'static ServerStoresRoot {
-    static ROOT: OnceLock<ServerStoresRoot> = OnceLock::new();
-    ROOT.get_or_init(ServerStoresRoot::new)
+    &server_world().stores
 }
 
 #[cfg(feature = "mod-suite")]
@@ -240,8 +239,7 @@ impl ModSuiteStoresRoot {
 
 #[cfg(feature = "mod-suite")]
 pub(crate) fn mod_suite_stores_root() -> &'static ModSuiteStoresRoot {
-    static ROOT: OnceLock<ModSuiteStoresRoot> = OnceLock::new();
-    ROOT.get_or_init(ModSuiteStoresRoot::new)
+    &server_world().mod_suite
 }
 
 /// Records `(bucket, key)` once up to `max` entries per bucket in first-seen order.

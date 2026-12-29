@@ -24566,8 +24566,7 @@ fn food_value(item: i64) -> i32 {
 }
 
 fn item_tags() -> &'static Mutex<HashMap<String, Vec<String>>> {
-    static T: OnceLock<Mutex<HashMap<String, Vec<String>>>> = OnceLock::new();
-    T.get_or_init(|| Mutex::new(builtin_item_tags()))
+    server_world().item_tags.get_or_init(|| Mutex::new(builtin_item_tags()))
 }
 /// Fallback item-tag seed derived from the loaded [`BReg`] block tags for
 /// vanilla tags whose item members mirror their block-tag counterparts

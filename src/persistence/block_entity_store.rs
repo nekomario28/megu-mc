@@ -2010,9 +2010,7 @@ impl BlockEntityStore {
 }
 
 pub(crate) fn unified_block_entities() -> &'static std::sync::Mutex<BlockEntityStore> {
-    static STORE: std::sync::OnceLock<std::sync::Mutex<BlockEntityStore>> =
-        std::sync::OnceLock::new();
-    STORE.get_or_init(|| std::sync::Mutex::new(BlockEntityStore::new()))
+    &server_world().block_entities
 }
 
 // Compile-time production reachability for the unified store surface.

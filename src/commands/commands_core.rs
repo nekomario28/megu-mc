@@ -5095,8 +5095,7 @@ fn state_is_block(reg: &crate::block_registry::BReg, st: u32, name: &str) -> boo
 // only for tags no pack defines, and its members are the 1.21.1 jar data —
 // drop them for a tag a pack resolves.
 pub(crate) fn block_tags() -> &'static Mutex<HashMap<String, Vec<String>>> {
-    static T: OnceLock<Mutex<HashMap<String, Vec<String>>>> = OnceLock::new();
-    T.get_or_init(|| Mutex::new(builtin_block_tags()))
+    server_world().block_tags.get_or_init(|| Mutex::new(builtin_block_tags()))
 }
 /// Resolve the bare (`minecraft:`-stripped) member names of a vanilla block
 /// tag directly from the loaded [`BReg`] datapack tag table (`tag_members` +
@@ -12644,8 +12643,7 @@ fn survival_mods_path() -> std::path::PathBuf {
 }
 
 fn survival_mods() -> &'static Mutex<SurvivalModRegistry> {
-    static MODS: OnceLock<Mutex<SurvivalModRegistry>> = OnceLock::new();
-    MODS.get_or_init(|| {
+    server_world().survival_mods.get_or_init(|| {
         Mutex::new(
             SurvivalModRegistry::load_json(&survival_mods_path()).unwrap_or_else(|error| {
                 eprintln!("[spine] could not load {SURVIVAL_MODS_FILE}: {error}");

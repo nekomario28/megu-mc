@@ -968,7 +968,7 @@ fn live_mod_orbital_step() {
 fn live_mod_orbital_step() {}
 
 #[cfg(feature = "mod-suite")]
-struct ServerMathOptRuntime {
+pub(crate) struct ServerMathOptRuntime {
     plan: megu_core::hw_adaptive_engine::UnifiedOptimizationPlan,
     roofline: megu_core::math_opt_engine::RooflineModel,
     mspt_p95: megu_core::math_opt_engine::P2QuantileEstimator,
@@ -980,8 +980,7 @@ struct ServerMathOptRuntime {
 
 #[cfg(feature = "mod-suite")]
 fn live_server_opt_runtime() -> &'static Mutex<ServerMathOptRuntime> {
-    static OPT: OnceLock<Mutex<ServerMathOptRuntime>> = OnceLock::new();
-    OPT.get_or_init(|| {
+    server_world().server_math_opt.get_or_init(|| {
         let profile = megu_core::hw_adaptive_engine::detect_universal_hardware_profile();
         let plan = megu_core::hw_adaptive_engine::build_unified_optimization_plan(&profile, None);
         let roofline = plan.roofline_model();

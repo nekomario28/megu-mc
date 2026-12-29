@@ -309,26 +309,10 @@ fn clear_live_world_state_for_load() {
         let _ = clear_derived_chunk_caches();
     });
     world_entities().clear_all();
-    entity_sides().clear_all();
-    player_sessions().clear_all();
-    command_world().clear_all();
-    villager_stores().clear_all();
-    raid_stores().clear_all();
+    server_world().clear_world_state();
     entity_containers().lock_unpoison().clear();
-    unified_block_entities()
-        .lock_unpoison()
-        .clear();
-    anvil_imports().clear_all();
-    world_runtime().clear_all();
-    *generated_content().lock_unpoison() =
-        generated_content::Content::default();
-    saved_players()
-        .lock_unpoison()
-        .clear();
-    player_extra_saves()
-        .lock_unpoison()
-        .clear();
-    set_end_dragon_fight_save(None);
+    saved_players().lock_unpoison().clear();
+    player_extra_saves().lock_unpoison().clear();
 }
 
 /// Save the live world into `dir` using pure Vanilla 1.21.1 Anvil persistence.

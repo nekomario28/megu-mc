@@ -265,15 +265,14 @@ struct DynamicEffectRegistry {
 }
 
 #[derive(Default)]
-struct EffectsStoresRoot {
+pub(crate) struct EffectsStoresRoot {
     dynamic_effects: Mutex<DynamicEffectRegistry>,
     runtime_states: Mutex<HashMap<i32, EffectTickState>>,
     absorption_levels: Mutex<HashMap<i32, i32>>,
     adv_effect_edges: Mutex<HashMap<i32, AdvEffectEdge>>,
 }
 fn effects_stores() -> &'static EffectsStoresRoot {
-    static ROOT: OnceLock<EffectsStoresRoot> = OnceLock::new();
-    ROOT.get_or_init(EffectsStoresRoot::default)
+    &crate::server_world().effects
 }
 
 /// Interned extension-effect names, one per registered row.

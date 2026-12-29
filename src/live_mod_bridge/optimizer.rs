@@ -193,7 +193,7 @@ fn live_auto_recipe_lookup(
 /// the bounded `HeadlessFactoryRegistry` for unloaded-chunk factory
 /// accumulation.
 #[cfg(feature = "mod-suite")]
-struct LiveLazyCatchUpState {
+pub(crate) struct LiveLazyCatchUpState {
     limits: CatchUpLimits,
     factories: HeadlessFactoryRegistry,
     /// Chunk -> tick it left the warm set; read back on re-warm as the
@@ -218,8 +218,7 @@ impl Default for LiveLazyCatchUpState {
 
 #[cfg(feature = "mod-suite")]
 fn live_lazy_catchup_state() -> &'static Mutex<LiveLazyCatchUpState> {
-    static STATE: OnceLock<Mutex<LiveLazyCatchUpState>> = OnceLock::new();
-    STATE.get_or_init(|| {
+    server_world().lazy_catchup.get_or_init(|| {
         let enabled = std::env::var("MEGU_LAZY_CATCHUP")
             .map(|v| {
                 matches!(

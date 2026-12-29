@@ -325,9 +325,8 @@ fn anvil_apply_playerdata_extensions(
 ) {
     anvil_apply_playerdata_nbt_extensions(uuid, &AnvilNbt::Compound(extras.clone()));
 }
-static ANVIL_PLAYER_NAMES: OnceLock<Mutex<HashMap<[u8; 16], String>>> = OnceLock::new();
 fn anvil_player_names() -> &'static Mutex<HashMap<[u8; 16], String>> {
-    ANVIL_PLAYER_NAMES.get_or_init(Mutex::default)
+    &server_world().anvil_player_names
 }
 fn anvil_player_name_map() -> HashMap<[u8; 16], String> {
     let mut map = anvil_player_names().lock_unpoison().clone();
@@ -729,12 +728,9 @@ fn anvil_write_advancement_json_file(
     let path = anvil_uuid_json_path(world_root, "advancements", uuid);
     anvil_write_bytes_if_changed(&path, bytes.as_bytes())
 }
-static ANVIL_PENDING_ADVANCEMENTS: OnceLock<
-    Mutex<Vec<([u8; 16], megu_core::json::JsonValue)>>,
-> = OnceLock::new();
 fn anvil_pending_advancements(
 ) -> &'static Mutex<Vec<([u8; 16], megu_core::json::JsonValue)>> {
-    ANVIL_PENDING_ADVANCEMENTS.get_or_init(Mutex::default)
+    &server_world().anvil_pending_advancements
 }
 fn anvil_apply_pending_advancements(names: &HashMap<[u8; 16], String>) {
     let pending = {

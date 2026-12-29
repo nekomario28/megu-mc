@@ -76,8 +76,6 @@ pub(crate) struct MapChunkCacheShards {
     pub(crate) shards: Box<[MapChunkShardLock; MAP_CHUNK_SHARDS]>,
 }
 
-pub(crate) static MAP_CHUNK_CACHE: OnceLock<MapChunkCacheShards> = OnceLock::new();
-
 /// Entries retained in the `map_chunk` metadata cache; scaled down on <= 2.5 GiB hosts.
 const MAP_CHUNK_CACHE_CAP: usize = 1024;
 
@@ -104,7 +102,7 @@ fn map_chunk_shard_cap() -> usize {
 /// a chunk's surface and occluded frames takes the same mutex twice, never two.
 #[inline]
 fn map_chunk_cache_shard(key: &MapChunkCacheKey) -> &'static Mutex<MapChunkShard> {
-    let all = MAP_CHUNK_CACHE.get_or_init(|| MapChunkCacheShards {
+    let all = server_world().map_chunk_cache.get_or_init(|| MapChunkCacheShards {
         shards: Box::new(std::array::from_fn(|_| MapChunkShardLock {
             lock: Mutex::new(MapChunkShard::default()),
         })),

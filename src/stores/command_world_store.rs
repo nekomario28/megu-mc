@@ -112,8 +112,7 @@ impl CommandWorldStore {
 }
 
 pub(crate) fn command_world() -> &'static CommandWorldStore {
-    static STORE: OnceLock<CommandWorldStore> = OnceLock::new();
-    STORE.get_or_init(CommandWorldStore::default)
+    &server_world().command_world
 }
 
 #[inline]

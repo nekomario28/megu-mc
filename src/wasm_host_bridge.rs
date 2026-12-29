@@ -66,7 +66,7 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 use megu_core::coords::{ChunkKey, DimIndex, SectionKey};
 use megu_core::rev::UiLayer;
@@ -723,7 +723,7 @@ pub struct Tier2Census {
 }
 
 /// Everything the live Tier-2 runtime owns.
-struct Tier2Runtime {
+pub(crate) struct Tier2Runtime {
     supervisor: PluginSupervisor,
     vm_hooks: Vec<VmHookEntry>,
     host: LiveServerMeguHost,
@@ -1466,7 +1466,6 @@ fn dispatch_vm_tick_hooks(
     }
 }
 
-static TIER2: OnceLock<Mutex<Option<Tier2Runtime>>> = OnceLock::new();
 /// `true` while at least one zero-JVM module is loaded. The one gate every
 /// dispatch seam reads first, so a vanilla server pays a single relaxed load.
 static TIER2_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -1637,7 +1636,7 @@ impl Drop for DispatchToken {
 }
 
 fn tier2_slot() -> &'static Mutex<Option<Tier2Runtime>> {
-    TIER2.get_or_init(|| Mutex::new(None))
+    &crate::server_world().wasm_tier2
 }
 
 /// `true` while a zero-JVM fleet is loaded and dispatching.

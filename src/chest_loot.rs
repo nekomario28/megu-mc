@@ -1332,7 +1332,7 @@ impl CustomLootHandlers {
 }
 
 #[derive(Default)]
-struct ChestLootStoresRoot {
+pub(crate) struct ChestLootStoresRoot {
     custom_handlers: Mutex<CustomLootHandlers>,
     predicate_bodies: Mutex<HashMap<String, String>>,
     item_modifier_bodies: Mutex<HashMap<String, String>>,
@@ -1340,8 +1340,7 @@ struct ChestLootStoresRoot {
     vanilla_table_bodies: Mutex<HashMap<String, &'static str>>,
 }
 fn chest_loot_stores() -> &'static ChestLootStoresRoot {
-    static ROOT: OnceLock<ChestLootStoresRoot> = OnceLock::new();
-    ROOT.get_or_init(ChestLootStoresRoot::default)
+    &crate::server_world().chest_loot
 }
 fn custom_loot_handlers() -> &'static Mutex<CustomLootHandlers> {
     &chest_loot_stores().custom_handlers

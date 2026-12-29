@@ -447,13 +447,9 @@ pub(crate) struct WorldRuntimeStore {
     pub(crate) furnace_due_queue: tick_queue::DueMachineQueue<DimBlockPos>,
 }
 
-pub(crate) static WORLD_RUNTIME: OnceLock<Mutex<WorldRuntimeStore>> = OnceLock::new();
-
 #[inline]
 pub(crate) fn world_runtime() -> std::sync::MutexGuard<'static, WorldRuntimeStore> {
-    WORLD_RUNTIME
-        .get_or_init(Mutex::default)
-        .lock_unpoison()
+    server_world().world_runtime.lock_unpoison()
 }
 
 impl WorldRuntimeStore {

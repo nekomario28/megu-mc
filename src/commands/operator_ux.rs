@@ -3587,8 +3587,7 @@ impl LiveClaims {
 }
 
 pub(crate) fn live_claims() -> &'static Mutex<LiveClaims> {
-    static CLAIMS: OnceLock<Mutex<LiveClaims>> = OnceLock::new();
-    CLAIMS.get_or_init(|| {
+    server_world().live_claims.get_or_init(|| {
         Mutex::new(match live_claims_store_dir() {
             Some(dir) => LiveClaims::load(dir),
             None => LiveClaims::empty(None),
