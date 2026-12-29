@@ -949,3 +949,24 @@ fn walk_stride_decays_while_airborne_swimming_and_flying() {
         );
     }
 }
+
+#[test]
+fn sprint_attack_applies_vanilla_06x_slowdown_and_clears_sprint() {
+    let (mut live, _tx, _rx) = session_with_commands();
+    live.sprinting = true;
+    live.physics_state.vel = [0.25, 0.1, -0.2];
+    // Fully charged attack (> 0.9) while sprinting slows horizontal vel by 0.6 and ends sprint.
+    live.advance_attack_strength(20);
+    live.attack_entity(42);
+    assert!(!live.sprinting);
+    assert!((live.physics_state.vel[0] - 0.15).abs() < 1.0e-9);
+    assert!((live.physics_state.vel[1] - 0.1).abs() < 1.0e-9);
+    assert!((live.physics_state.vel[2] + 0.12).abs() < 1.0e-9);
+    // Uncharged attack while sprinting does not apply sprint-knockback slowdown.
+    live.sprinting = true;
+    live.physics_state.vel = [0.25, 0.0, 0.0];
+    live.reset_attack_strength_ticker();
+    live.attack_entity(42);
+    assert!(live.sprinting);
+    assert!((live.physics_state.vel[0] - 0.25).abs() < 1.0e-9);
+}

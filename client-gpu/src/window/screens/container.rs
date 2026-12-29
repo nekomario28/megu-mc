@@ -929,7 +929,9 @@ impl GpuApp {
                     if button_id == 0
                         && self.gui_modifiers & 3 == 0
                         && self.last_container_click.is_some_and(|(at, previous)| {
-                            previous == slot_index && at.elapsed() <= Duration::from_millis(300)
+                            // Vanilla `AbstractContainerScreen.mouseClicked`:
+                            // `Util.getMillis() - this.lastClickTime < 250L`.
+                            previous == slot_index && at.elapsed() < Duration::from_millis(250)
                         })
                     {
                         self.last_container_click = None;

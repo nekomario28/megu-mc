@@ -210,12 +210,13 @@ fn creative_flight_runs_the_physics_tick_with_vanilla_fly_semantics() {
         "flight must not report a ground contact"
     );
     let moved = live.pose.expect("pose").feet;
+    let first_step = f64::from(0.05f32) * f64::from(0.98f32);
     assert!(
-        (moved[0] - (feet[0] + 0.05)).abs() < 1e-6,
-        "0.05 blocks on the first flying tick, got {moved:?}"
+        (moved[0] - (feet[0] + first_step)).abs() < 1e-6,
+        "0.05 * 0.98 blocks on the first flying tick, got {moved:?}"
     );
     assert!(
-        (live.physics_state.vel[0] - 0.0455).abs() < 1e-6,
+        (live.physics_state.vel[0] - first_step * 0.91).abs() < 1e-6,
         "the impulse is dragged by 0.91, got {:?}",
         live.physics_state.vel
     );
@@ -231,8 +232,8 @@ fn creative_flight_runs_the_physics_tick_with_vanilla_fly_semantics() {
         .expect("sprinting flight tick");
     let sprinted = live.pose.expect("pose").feet;
     assert!(
-        (sprinted[0] - (feet[0] + 0.1)).abs() < 1e-6,
-        "sprint doubles the flying speed to 0.1, got {sprinted:?}"
+        (sprinted[0] - (feet[0] + f64::from(0.1f32) * f64::from(0.98f32))).abs() < 1e-6,
+        "sprint doubles the flying speed to 0.1 * 0.98, got {sprinted:?}"
     );
 
     // Jump ascends by the `flyingSpeed * 3.0` impulse and keeps 0.6 of it.
@@ -332,12 +333,13 @@ fn creative_flight_acceleration_follows_the_synced_ability_speed() {
     live.step_local_player_physics(0.05, 0.0, 1.0, false, false, false, 180.0, 0.0)
         .expect("flying tick");
     let moved = live.pose.expect("pose").feet;
+    let step = f64::from(0.1f32) * f64::from(0.98f32);
     assert!(
-        (moved[0] - (feet[0] + 0.1)).abs() < 1e-6,
-        "the synced 0.1 flying speed must reach the kernel, got {moved:?}"
+        (moved[0] - (feet[0] + step)).abs() < 1e-6,
+        "the synced 0.1 * 0.98 flying speed must reach the kernel, got {moved:?}"
     );
     assert!(
-        (live.physics_state.vel[0] - 0.091).abs() < 1e-6,
+        (live.physics_state.vel[0] - step * 0.91).abs() < 1e-6,
         "the impulse is dragged by 0.91, got {:?}",
         live.physics_state.vel
     );
@@ -414,11 +416,12 @@ fn creative_flight_queues_at_twenty_hertz_and_accelerates_to_vanilla_speed() {
     // the rendered pose has no earlier tick to interpolate towards, so those
     // three frames hold still and every frame after the first tick advances.
     assert_eq!(still_frames, vec![0, 1, 2]);
-    // 40 ticks of `v = (v + 0.05) * 0.91`, each moving `v + 0.05`.
+    // 40 ticks of `v = (v + 0.05 * 0.98) * 0.91`, each moving `v + 0.05 * 0.98`.
+    let impulse = f64::from(0.05f32) * f64::from(0.98f32);
     let (mut velocity, mut expected) = (0.0f64, 0.5f64);
     for _ in 0..40 {
-        expected += velocity + 0.05;
-        velocity = (velocity + 0.05) * 0.91;
+        expected += velocity + impulse;
+        velocity = (velocity + impulse) * 0.91;
     }
     let travelled = live.pose.expect("pose").feet[0];
     assert!(

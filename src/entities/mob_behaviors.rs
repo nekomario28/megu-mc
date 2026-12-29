@@ -3341,23 +3341,23 @@ impl EndDragonFightController {
     /// accepted into that ritual. Completing the quartet starts the ceremony.
     /// Every other placement — including crystals placed while the dragon
     /// lives — is tracked as a live crystal that can feed the healing beam.
+    pub fn set_portal_y(&mut self, y: i32) { if y > 0 { self.portal_y = y; } }
     pub fn on_end_crystal_placed(&mut self, x: i32, y: i32, z: i32) -> bool {
         let pos = [x, y, z];
-        if !self.dragon_alive
-            && self.respawn_ticks.is_none()
-            && dragon_respawn_crystal_positions(self.portal_y).contains(&pos)
-        {
-            self.ritual_placed.insert(pos);
-            if self.ritual_placed.len() == dragon_respawn_crystal_positions(self.portal_y).len() {
-                self.ritual_placed.clear();
-                self.respawn_ticks = Some(0);
+        // `EndDragonFight.tryRespawn`: `AABB(portal.above(1).relative(dir, 2))` overlaps radius 3 rim or radius 2.
+        let rim = dragon_respawn_crystal_positions(self.portal_y).into_iter().find(|&[rx, ry, rz]| {
+            y == ry && (x == rx && z == rz || (x * 2 == rx * 3 && z == 0) || (z * 2 == rz * 3 && x == 0))
+        });
+        if !self.dragon_alive && self.respawn_ticks.is_none() {
+            if let Some(slot) = rim {
+                self.ritual_placed.insert(slot);
+                if self.ritual_placed.len() == 4 { self.ritual_placed.clear(); self.respawn_ticks = Some(0); }
+                return true;
             }
-            return true;
         }
         if !self.pillar_crystals.contains_key(&pos) && !self.extra_crystals.contains_key(&pos) {
-            let entity = self.next_crystal_entity;
+            self.extra_crystals.insert(pos, self.next_crystal_entity);
             self.next_crystal_entity += 1;
-            self.extra_crystals.insert(pos, entity);
         }
         false
     }

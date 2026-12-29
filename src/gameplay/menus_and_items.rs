@@ -25075,25 +25075,10 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                 }
             } else {
                 let (x, y, z, yaw, pitch, _g) = *me.pos_guard();
-                let yr = (yaw as f64).to_radians();
-                let pr = (pitch as f64).to_radians();
+                let (yr, pr) = ((yaw as f64).to_radians(), (pitch as f64).to_radians());
                 let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
-                let b = Bobber {
-                    eid,
-                    owner: me.eid,
-                    x,
-                    y: y + 1.5,
-                    z,
-                    dx: -yr.sin() * pr.cos() * 1.2,
-                    dy: -pr.sin() * 1.2 + 0.2,
-                    dz: yr.cos() * pr.cos() * 1.2,
-                    age: 0,
-                    bit: false,
-                    dip: 0,
-                    open_water: true,
-                    out_of_water_time: 0,
-                };
-                fb.push(b);
+                set_entity_dim(eid, *me.dim_guard());
+                fb.push(Bobber { eid, owner: me.eid, x, y: y + 1.5, z, dx: -yr.sin() * pr.cos() * 1.2, dy: -pr.sin() * 1.2 + 0.2, dz: yr.cos() * pr.cos() * 1.2, age: 0, bit: false, dip: 0, open_water: true, out_of_water_time: 0 });
                 // spawn streams via interest_tick
             }
             return;
@@ -25114,9 +25099,9 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
             }
             drop(inv);
             let (x, y, z, yaw, pitch, _g) = *me.pos_guard();
-            let yr = (yaw as f64).to_radians();
-            let pr = (pitch as f64).to_radians();
+            let (yr, pr) = ((yaw as f64).to_radians(), (pitch as f64).to_radians());
             let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
+            set_entity_dim(eid, *me.dim_guard());
             let pe = Pearl {
                 eid,
                 owner: me.eid,
@@ -25830,9 +25815,6 @@ fn air_use_item(me: &Arc<Client>, held_slot: i16, seq: i64, hand: Option<i64>, e
                         let mut w = me.sock.lock_unpoison();
                         teleport_in_dimension(me, &mut w, (nx, ny, nz, yaw, pitch));
                     }
-                    // `randomTeleport` zeroes the fall distance: the meter
-                    // re-bases at the landing so the hop arrives clean.
-                    *me.fall_from_guard() = ny;
                     // `entity.chorus_fruit.teleport` rides the entity for the
                     // trackers watching it.
                     broadcast_entity_sound(me.eid, "minecraft:entity.chorus_fruit.teleport", 7);

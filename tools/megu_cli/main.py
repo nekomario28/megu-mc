@@ -77,11 +77,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_cqa.add_argument("--e2e", action="store_true")
     p_cqa.add_argument("--profile", choices=["dev-fast", "dev-iter"], default="dev-fast")
 
-    p_sqa = sub.add_parser("survival-qa", help="End-to-end 7-act Survival playthrough detector (mining, stations, villager, combat, portals, dragon, audio)")
+    p_sqa = sub.add_parser("survival-qa", help="End-to-end 14-act Survival playthrough detector (mining, stations, villager, combat, portals, dragon, raid, wither/beacon, redstone, audio)")
     p_sqa.add_argument("--profile", choices=["dev-fast", "dev-iter"], default="dev-fast")
     p_sqa.add_argument("--acts", default=None)
     p_sqa.add_argument("--json", action="store_true")
     p_sqa.add_argument("--timeout", type=float, default=None)
+
+    p_gx = sub.add_parser("gui-xray", help="Zero-quota Vanilla 1.21.1 .java vs Megu GUI geometry, slot, texture, and click parity detector")
+    p_gx.add_argument("--strict", action="store_true")
+    p_gx.add_argument("--json", action="store_true")
+
+    p_fx = sub.add_parser("feel-xray", help="Zero-quota Vanilla 1.21.1 .java vs Megu physics, mouse, FOV, cooldown, and anticheat parity detector")
+    p_fx.add_argument("--strict", action="store_true")
+    p_fx.add_argument("--json", action="store_true")
 
     p_gate = sub.add_parser("gate", help="Diff-aware or full verification gate (10 parallel audits + 2-phase 0-warn builds + tests + parity + QA)")
     p_gate.add_argument("--changed", action="store_true", help="Auto-detect affected crates & test filters from git diff")
@@ -210,6 +218,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             as_json=args.json,
             timeout_s=args.timeout,
         )
+    if sc in ("gui-xray", "feel-xray"):
+        import subprocess
+        import sys
+        from pathlib import Path
+        script = Path(__file__).resolve().parent.parent / ("gui_parity_xray.py" if sc == "gui-xray" else "feel_parity_xray.py")
+        cmd = [sys.executable, str(script)]
+        if args.strict:
+            cmd.append("--strict")
+        if args.json:
+            cmd.append("--json")
+        return subprocess.run(cmd, check=False).returncode
     if sc == "gate":
         return run_gate(
             changed=args.changed,

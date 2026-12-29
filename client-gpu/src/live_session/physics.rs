@@ -1077,12 +1077,15 @@ impl LiveSession {
     }
 
     /// `interact` attack — left-click hit on `entity_id` (vanilla action
-    /// 1); pairs with [`Self::swing`] exactly like vanilla's
-    /// `attack()` dispatch.
+    /// 1); pairs with [`Self::swing`] like vanilla's `attack()` dispatch.
     pub fn attack_entity(&mut self, entity_id: i32) {
-        // `MultiPlayerGameMode.attack` → `Player.attack`, whose tail is
-        // `this.resetAttackStrengthTicker()`: a landed hit is the one event
-        // that restarts the charge.
+        // Vanilla `Player.attack`: a charged sprint hit (`strength > 0.9`)
+        // multiplies horizontal velocity by 0.6 and clears sprinting.
+        if self.sprinting && self.attack_strength_scale(0.5) > 0.9 {
+            self.physics_state.vel[0] *= 0.6;
+            self.physics_state.vel[2] *= 0.6;
+            self.set_sprinting(false);
+        }
         self.reset_attack_strength_ticker();
         let _ = self.send_cmd(WorkerCommand::Interact {
             target: entity_id,

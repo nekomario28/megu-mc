@@ -1903,35 +1903,51 @@ fn chunk_send_pass_locked(
     let mut forced_chunks: HashSet<(i32, i32)> = HashSet::new();
     // Picks this pass could not resolve; the next pass ages their stall episode.
     let mut unresolved: Vec<(i32, i32)> = Vec::new();
-    let batch = ack.select_batch(window.center, tick, |c| {
-        match chunk_frame_lookup(compression, gen, dim, c.0, c.1, occluded) {
-            ChunkFrameLookup::Hit(frame) => Some(frame),
-            // If live fluid/block ticks bumped `chunk_versions_3x3` between
-            // worker completion and send lookup, deliver the already-built
-            // background frame without blocking the connection thread.
-            ChunkFrameLookup::Miss(plan) => match ready_frames.get(&c) {
-                Some(frame) => Some(Arc::clone(frame)),
-                // Bounded wait exhausted: settle the 3x3 emitters the frame's
-                // light reads from the shared cache and build inline. This is
-                // the last resort that keeps `pendingChunks` draining when a
-                // neighbour's emitters never land in `gen`, and it is counted
-                // and logged rather than silent.
-                None if stalled.contains(&c) && forced_builds < CHUNK_STALL_FORCED_PER_PASS => {
-                    forced_builds += 1;
-                    forced_chunks.insert(c);
-                    CHUNK_STALL_FORCED.fetch_add(1, Ordering::Relaxed);
-                    chunk_packet_cache()
-                        .lock_unpoison()
-                        .seed_emitters(current_gen_seq(), dim, occluded, &[c], gen);
-                    Some(build_chunk_frame_inline(*plan, gen, compression))
-                }
-                None => {
-                    unresolved.push(c);
-                    None
-                }
-            },
-        }
-    });
+    let tx_budget = sock.with(|s| socket_chunk_send_budget(s));
+    let mut batch_bytes = 0usize;
+    let mut budget_hit = false;
+    let batch = if tx_budget == 0 {
+        Vec::new()
+    } else {
+        ack.select_batch(window.center, tick, |c| {
+            if budget_hit {
+                return None;
+            }
+            let frame = match chunk_frame_lookup(compression, gen, dim, c.0, c.1, occluded) {
+                ChunkFrameLookup::Hit(frame) => Some(frame),
+                // If live fluid/block ticks bumped `chunk_versions_3x3` between
+                // worker completion and send lookup, deliver the already-built
+                // background frame without blocking the connection thread.
+                ChunkFrameLookup::Miss(plan) => match ready_frames.get(&c) {
+                    Some(frame) => Some(Arc::clone(frame)),
+                    // Bounded wait exhausted: settle the 3x3 emitters the frame's
+                    // light reads from the shared cache and build inline. This is
+                    // the last resort that keeps `pendingChunks` draining when a
+                    // neighbour's emitters never land in `gen`, and it is counted
+                    // and logged rather than silent.
+                    None if stalled.contains(&c) && forced_builds < CHUNK_STALL_FORCED_PER_PASS => {
+                        forced_builds += 1;
+                        forced_chunks.insert(c);
+                        CHUNK_STALL_FORCED.fetch_add(1, Ordering::Relaxed);
+                        chunk_packet_cache()
+                            .lock_unpoison()
+                            .seed_emitters(current_gen_seq(), dim, occluded, &[c], gen);
+                        Some(build_chunk_frame_inline(*plan, gen, compression))
+                    }
+                    None => {
+                        unresolved.push(c);
+                        None
+                    }
+                },
+            }?;
+            if batch_bytes > 0 && batch_bytes.saturating_add(frame.len()) > tx_budget {
+                budget_hit = true;
+                return None;
+            }
+            batch_bytes = batch_bytes.saturating_add(frame.len());
+            Some(frame)
+        })
+    };
     chunk_stall_note_unresolved(client.eid, &unresolved, tick);
     if !batch.is_empty() {
         if sock.with(|s| send_packet(s, 0x0d, vec![])).is_err() {

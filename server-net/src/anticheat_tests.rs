@@ -450,3 +450,70 @@ fn ac_entity_interaction_reach_honors_creative_and_attribute_bonuses() {
     assert_eq!(ac_entity_interaction_reach_for(false, f64::NAN), 4.0);
     assert_eq!(ac_entity_interaction_reach_for(false, 0.0), 4.0);
 }
+
+#[test]
+fn vanilla_sprint_jump_and_blue_ice_prediction_never_triggers_rubberband() {
+    let policy = MovementCheck::policy(AcPreset::Standard).expect("standard policy");
+    let cases = [
+        ("normal_sprint_jump", 0.6_f64, 0, false, false),
+        ("headhitter_2high", 0.6_f64, 0, false, true),
+        ("speed2_sprint_jump", 0.6_f64, 2, false, false),
+        ("blue_ice_sprint_jump", 0.989_f64, 0, true, false),
+        ("blue_ice_headhitter", 0.989_f64, 0, true, true),
+    ];
+    for (label, friction, speed_level, slippery, ceiling_2high) in cases {
+        let mut mover = AcMoverState::vanilla();
+        mover.speed_level = speed_level;
+        mover.slippery = slippery;
+        let allowance = AcAllowance::from_state(&mover);
+        let mut state = AcMoveState::default();
+        let mut now = Instant::now();
+        let attr_speed = 0.1 * 1.3 * (1.0 + 0.2 * f64::from(speed_level));
+        let (mut vx, mut vy, mut y) = (0.0_f64, 0.0_f64, 0.0_f64);
+        let (mut on_ground, mut no_jump_delay) = (true, 0_u32);
+        for tick in 0..200 {
+            if no_jump_delay > 0 {
+                no_jump_delay -= 1;
+            }
+            let started_on_ground = on_ground;
+            if on_ground && no_jump_delay == 0 {
+                vy = 0.42;
+                vx += 0.2;
+                no_jump_delay = 10;
+            }
+            if started_on_ground {
+                vx += 0.98 * attr_speed * (0.21600002 / friction.powi(3));
+            } else {
+                vx += 0.98 * 0.025999999;
+            }
+            let dy_up = vy.max(0.0);
+            let dy_down = (-vy).max(0.0);
+            now += Duration::from_millis(50);
+            let excess = state.evaluate(now, &allowance, &policy, [vx.abs(), dy_up, dy_down]);
+            assert!(
+                excess.is_none(),
+                "{label} triggered false setback at tick {tick}: excess={excess:?}, vx={vx:.4}, rate={:.4}",
+                allowance.horizontal * policy.slack
+            );
+            if ceiling_2high && vy > 0.0 {
+                y = (y + vy).min(0.2);
+                if y >= 0.2 {
+                    vy = 0.0;
+                }
+            } else {
+                y += vy;
+            }
+            if y <= 0.0 {
+                y = 0.0;
+                vy = 0.0;
+                on_ground = true;
+            } else {
+                on_ground = false;
+            }
+            vx *= if started_on_ground { friction * 0.91 } else { 0.91 };
+            if !on_ground {
+                vy = (vy - 0.08) * 0.98;
+            }
+        }
+    }
+}

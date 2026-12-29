@@ -594,6 +594,11 @@ fn queued_send_result(
         }
     }
 }
+fn socket_chunk_send_budget(s: &TcpStream) -> usize {
+    wire_state(socket_key(s))
+        .and_then(|st| st.lock_unpoison().tx_queue.as_ref().map(|q| q.chunk_send_budget()))
+        .unwrap_or(usize::MAX)
+}
 fn write_frame(s: &mut TcpStream, body: &[u8], compression: Option<usize>) -> std::io::Result<()> {
     // Login/status/configuration sockets have no TX queue and keep their
     // synchronous handshake writes. Once Play is armed, all entry points use

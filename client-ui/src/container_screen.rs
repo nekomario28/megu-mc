@@ -1153,7 +1153,7 @@ const LECTERN_BUTTONS: &[MenuButtonDef] = &[
 ];
 const LOOM_BUTTONS: &[MenuButtonDef] = &[];
 const STONECUTTER_BUTTONS: &[MenuButtonDef] = &[];
-const CRAFTER_BUTTONS: &[MenuButtonDef] = &[MenuButtonDef::new(0, 134, 54, 24, 12, "auto")];
+const CRAFTER_BUTTONS: &[MenuButtonDef] = &[];
 /// `AbstractFurnaceScreen.renderBg` blit boxes: the lit flame
 /// `blit(x+56, y+36+(14-k), 176, 12-k, 14, k+1)` and the cook arrow
 /// `blit(x+79, y+34, 176, 14, l+1, 16)`.
@@ -5282,7 +5282,7 @@ impl ContainerScreenState {
         }
     }
 
-    /// Tier-gated beacon effect picker plus the confirm/cancel footer pair.
+    /// Tier-gated beacon effect picker plus confirm/cancel footer (`BeaconScreen.renderWidget`).
     fn draw_beacon_picker(
         &self,
         panel: UiRect,
@@ -5291,6 +5291,9 @@ impl ContainerScreenState {
     ) {
         let lang = self.ui_language;
         let level = self.property(0).clamp(0, 4);
+        let primary_power = self
+            .beacon_primary
+            .and_then(|id| BeaconPower::ALL.into_iter().find(|p| p.wire_id() == id));
         for cell in &BEACON_CELLS {
             let enabled = level >= cell.tier;
             let (x, y) = cell.origin();
@@ -5301,51 +5304,46 @@ impl ContainerScreenState {
             if !draw_named_sprite(out, atlas, key, rect) {
                 draw_button(out, rect, button_face(enabled), selected);
             }
-            let color = if enabled {
-                palette::TEXT_DARK
-            } else {
-                palette::BUTTON_DISABLED_TEXT
-            };
-            out.text(
-                rect.x + 2,
-                rect.y + 3,
-                1,
-                color,
-                tr(lang, cell.label.0, cell.label.1),
+            let icon_rect = UiRect::new(
+                rect.x + vm::BEACON_ICON_INSET,
+                rect.y + vm::BEACON_ICON_INSET,
+                vm::BEACON_ICON_SIZE as u32,
+                vm::BEACON_ICON_SIZE as u32,
             );
-        }
-        let confirm = self.beacon_confirm_enabled();
-        let footer = [
-            (
-                vm::BEACON_CONFIRM_CELL,
-                "container/beacon/confirm",
-                "Confirm",
-                "決定",
-                palette::ACCENT,
-                confirm,
-            ),
-            (
-                vm::BEACON_CANCEL_CELL,
-                "container/beacon/cancel",
-                "Cancel",
-                "キャンセル",
-                palette::DANGER,
-                true,
-            ),
-        ];
-        for ((x, y, w, h), key, en, ja, color, enabled) in footer {
-            let rect = content_rect(panel, x, y, w, h);
-            // The jar sprites are the ✓/✗ glyphs, so they replace the literal
-            // caption rather than sitting under it.
-            let skinned = enabled && draw_named_sprite(out, atlas, key, rect);
-            if !skinned {
-                draw_button(out, rect, button_face(enabled), false);
+            let icon_power = cell.power.or(primary_power).unwrap_or(BeaconPower::Speed);
+            let effect_slug = icon_power.vanilla_id().trim_start_matches("minecraft:");
+            let icon_key = format!("mob_effect/{effect_slug}");
+            if !draw_named_sprite(out, atlas, &icon_key, icon_rect) {
                 let color = if enabled {
-                    color
+                    palette::TEXT_DARK
                 } else {
                     palette::BUTTON_DISABLED_TEXT
                 };
-                out.text(rect.x + 2, rect.y + 3, 1, color, tr(lang, en, ja));
+                let short = tr(lang, cell.label.0, cell.label.1);
+                out.text(rect.x + 2, rect.y + 7, 1, color, clip_text(short, 18));
+            }
+        }
+        let confirm = self.beacon_confirm_enabled();
+        let footer = [
+            (vm::BEACON_CONFIRM_CELL, "container/beacon/confirm", "OK", "決", palette::ACCENT, confirm),
+            (vm::BEACON_CANCEL_CELL, "container/beacon/cancel", "X", "×", palette::DANGER, true),
+        ];
+        for ((x, y, w, h), icon_key, en, ja, color, enabled) in footer {
+            let rect = content_rect(panel, x, y, w, h);
+            let hovered = enabled && self.pointer.is_some_and(|(px, py)| rect.contains(px, py));
+            let bg_key = Self::beacon_cell_sprite_key(enabled, hovered, false);
+            if !draw_named_sprite(out, atlas, bg_key, rect) {
+                draw_button(out, rect, button_face(enabled), false);
+            }
+            let icon_rect = UiRect::new(
+                rect.x + vm::BEACON_ICON_INSET,
+                rect.y + vm::BEACON_ICON_INSET,
+                vm::BEACON_ICON_SIZE as u32,
+                vm::BEACON_ICON_SIZE as u32,
+            );
+            if !draw_named_sprite(out, atlas, icon_key, icon_rect) {
+                let fg = if enabled { color } else { palette::BUTTON_DISABLED_TEXT };
+                out.text(rect.x + 4, rect.y + 7, 1, fg, tr(lang, en, ja));
             }
         }
     }
@@ -9362,7 +9360,7 @@ mod workstation_ui_parity_tests {
         assert!(!sprites.contains(&cancel));
         assert!(painted_texts(&list)
             .iter()
-            .any(|(text, _)| *text == tr(screen.ui_language, "Cancel", "キャンセル")));
+            .any(|(text, _)| *text == tr(screen.ui_language, "X", "×")));
     }
 
     #[test]

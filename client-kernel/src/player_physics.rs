@@ -19,6 +19,12 @@ const VERTICAL_DRAG: f64 = 0.98;
 const WATER_VERTICAL_DRAG: f64 = 0.800000011920929;
 const AIR_MOVE_SPEED: f32 = 0.02;
 const BASE_MOVEMENT_SPEED: f32 = 0.1;
+// `LivingEntity.aiStep`: `Math.abs(vel.{x,y,z}) < 0.003` snaps tiny residual
+// velocity components to zero before jumping/travel.
+const MIN_MOVEMENT_DISTANCE: f64 = 0.003;
+// `LivingEntity.aiStep`: `this.xxa *= 0.98F; this.zza *= 0.98F;` right before
+// `travel()`, keeping straight walking at 4.317 m/s and preserving diagonal boost.
+const INPUT_IMPULSE_SCALE: f32 = 0.98;
 const DEG_TO_RAD: f32 = 0.017453292;
 // `LivingEntity.travel`: the slower fall while the Slow Falling effect is active.
 const SLOW_FALLING_GRAVITY: f64 = 0.01;
@@ -547,6 +553,13 @@ pub fn step_player_physics(
     }
     let forward = input.forward.clamp(-1.0, 1.0);
     let strafe = input.strafe.clamp(-1.0, 1.0);
+    // `LivingEntity.aiStep` (`MIN_MOVEMENT_DISTANCE = 0.003`): snap negligible
+    // velocity components to exact zero at tick entry so coasting stops cleanly.
+    for v in &mut state.vel {
+        if v.abs() < MIN_MOVEMENT_DISTANCE {
+            *v = 0.0;
+        }
+    }
     let yaw = input.yaw_deg.rem_euclid(360.0);
     let pitch = input.pitch_deg.clamp(-90.0, 90.0);
     let fits = |pose: PlayerPoseKind| {
@@ -708,6 +721,9 @@ pub fn step_player_physics(
     } else {
         (forward, strafe)
     };
+    // `LivingEntity.aiStep`: `this.xxa *= 0.98F; this.zza *= 0.98F;` runs after
+    // `KeyboardInput.tick` (sneaking speed) and right before `travel()`.
+    let (forward, strafe) = (forward * INPUT_IMPULSE_SCALE, strafe * INPUT_IMPULSE_SCALE);
     let bounds = state.aabb();
     let eye_height = f64::from(state.pose.dimensions().eye_height);
     // `LivingEntity.getFluidJumpThreshold` collapses to zero for poses whose eyes
@@ -1654,8 +1670,9 @@ mod creative_flight_tests {
             no_fluid,
         )
         .expect("flying tick");
-        // Yaw 0 faces +z; the air acceleration is `flying_speed`, then 0.91 drag.
-        assert!((outcome.state.vel[2] - f64::from(0.1f32) * 0.91).abs() < 1e-9);
+        // Yaw 0 faces +z; `LivingEntity.aiStep` scales `zza *= 0.98F`, then
+        // `Player.travel` adds `flying_speed` and drags by 0.91.
+        assert!((outcome.state.vel[2] - f64::from(0.1f32) * f64::from(INPUT_IMPULSE_SCALE) * 0.91).abs() < 1e-9);
         // The ascent impulse is `flying_speed * 3.0`, retained at 0.6.
         let impulse = f64::from(0.1f32 * FLY_VERTICAL_IMPULSE_SCALE);
         assert!(
@@ -1684,8 +1701,8 @@ mod creative_flight_tests {
             )
             .expect("flying tick");
             assert!(
-                (outcome.state.vel[2] - f64::from(expected as f32) * 0.91).abs() < 1e-9,
-                "sprint={sprint}: expected {expected} * 0.91, got {}",
+                (outcome.state.vel[2] - f64::from(expected as f32) * f64::from(INPUT_IMPULSE_SCALE) * 0.91).abs() < 1e-9,
+                "sprint={sprint}: expected {expected} * 0.98 * 0.91, got {}",
                 outcome.state.vel[2]
             );
         }
@@ -1713,10 +1730,10 @@ mod creative_flight_tests {
         )
         .expect("flying tick");
         // 0.6F friction cubes to the 0.21600002F numerator, so the walking
-        // acceleration stays 0.1 and only the drag changes: 0.6 * 0.91.
+        // acceleration stays `0.1 * 0.98` and only the drag changes: `0.6 * 0.91`.
         assert!(
-            (outcome.state.vel[2] - 0.1 * 0.6 * 0.91).abs() < 1e-6,
-            "expected the ground drag 0.6 * 0.91, got {}",
+            (outcome.state.vel[2] - 0.1 * f64::from(INPUT_IMPULSE_SCALE) * 0.6 * 0.91).abs() < 1e-6,
+            "expected the ground drag 0.1 * 0.98 * 0.6 * 0.91, got {}",
             outcome.state.vel[2]
         );
         assert!(
@@ -1753,6 +1770,67 @@ mod creative_flight_tests {
             (1.5f32, 1.27f32)
         );
         assert!((outcome.state.aabb().max[1] - outcome.state.pos[1] - 1.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn living_entity_aistep_input_098_scale_and_0003_velocity_zero_clamp() {
+        let floor = [Aabb {
+            min: [-64.0, -1.0, -64.0],
+            max: [64.0, 0.0, 64.0],
+        }];
+        let mut st = PlayerPhysicsState {
+            pos: [0.0, 0.0, 0.0],
+            on_ground: true,
+            ..Default::default()
+        };
+        for _ in 0..80 {
+            st = step_player_physics(
+                st,
+                PlayerInputState {
+                    forward: 1.0,
+                    ..Default::default()
+                },
+                SurfaceKind::Normal,
+                &floor,
+                no_fluid,
+            )
+            .expect("walk tick")
+            .state;
+        }
+        // Vanilla straight walking converges to 0.1 * 0.98 / (1 - 0.546) * 20 = 4.317 m/s.
+        let prev_z = st.pos[2];
+        let next = step_player_physics(
+            st,
+            PlayerInputState {
+                forward: 1.0,
+                ..Default::default()
+            },
+            SurfaceKind::Normal,
+            &floor,
+            no_fluid,
+        )
+        .expect("steady walk tick");
+        let speed_mps = (next.state.pos[2] - prev_z) * 20.0;
+        assert!(
+            (speed_mps - 4.317).abs() < 0.01,
+            "Vanilla 1.21.1 straight walk speed is 4.317 m/s, got {speed_mps}"
+        );
+        // Velocity components below MIN_MOVEMENT_DISTANCE (0.003) snap to 0 at tick entry.
+        let coast = step_player_physics(
+            PlayerPhysicsState {
+                pos: [0.0, 0.0, 0.0],
+                vel: [0.0029, 0.0, -0.0029],
+                on_ground: true,
+                ..Default::default()
+            },
+            PlayerInputState::default(),
+            SurfaceKind::Normal,
+            &floor,
+            no_fluid,
+        )
+        .expect("zero-clamp tick");
+        assert_eq!(coast.state.vel[0], 0.0);
+        assert_eq!(coast.state.vel[2], 0.0);
     }
 
     /// Vanilla's headroom cascade still runs while flying: when the desired

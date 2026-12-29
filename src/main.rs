@@ -8051,8 +8051,13 @@ fn live_dragon_portal_y(dim: DimId) -> i32 {
         });
         return surface;
     };
+    // Vanilla podium center pillar is 4 bedrock blocks (`portal_y..=portal_y+3`),
+    // optionally topped by `dragon_egg` at `portal_y+4` (so `surface - 2` is the
+    // bedrock top when the egg sits atop the pillar).
     if block_at_dim(dim, 0, surface - 1, 0) == bedrock {
         surface - 4
+    } else if block_at_dim(dim, 0, surface - 2, 0) == bedrock {
+        surface - 5
     } else {
         surface
     }
@@ -8307,63 +8312,7 @@ fn apply_live_mob_effects(
                 }
             }
             OpenEndExitPortal { spawn_egg, xp } if dim == DimId::End => {
-                let y = live_dragon_portal_y(dim);
-                // Vanilla `EnderDragon.tickDeath`: `level.globalLevelEvent(1028, pos, 0)`.
-                sync_world_event(dim, 0, y, 0, 1028, 0);
-                let Some(portal) = cached_state_id!("end_portal") else { continue };
-                let first = block_at_dim(dim, 1, y, 0) != portal;
-                let rewards = DragonFightRewards {
-                    exit_portal_base: [0, y, 0],
-                    dragon_egg: (first && spawn_egg).then_some([0, y + 4, 0]),
-                    xp: if first { xp } else { 500 },
-                };
-                rewards.place_bedrock_exit_portal(|[x, y, z], name| {
-                    if let Some(state) = name_to_state(name) {
-                        set_block_dim(dim, x, y, z, state);
-                        note_block_update_dim(dim, x, y, z, state);
-                    }
-                });
-                // Materialize the next bedrock-framed End Gateway on vanilla's
-                // 96-block ring (`EndDragonFight.spawnNewGateway`, capped at 20).
-                if let (Some(gateway), Some(bedrock), Some(air)) = (
-                    cached_state_id!("end_gateway"),
-                    cached_state_id!("bedrock"),
-                    cached_state_id!("air"),
-                ) {
-                    if let Some([gx, gy, gz]) = end_gateway_ring_positions(20, 75)
-                        .into_iter()
-                        .find(|&[gx, gy, gz]| block_at_dim(dim, gx, gy, gz) != gateway)
-                    {
-                        for dx in -1_i32..=1 {
-                            for dy in -2_i32..=2 {
-                                for dz in -1_i32..=1 {
-                                    let is_x = dx == 0;
-                                    let is_y = dy == 0;
-                                    let is_z = dz == 0;
-                                    let is_end = dy.abs() == 2;
-                                    let state = if is_x && is_y && is_z {
-                                        gateway
-                                    } else if is_y {
-                                        air
-                                    } else if (is_end && is_x && is_z)
-                                        || ((is_x || is_z) && !is_end)
-                                    {
-                                        bedrock
-                                    } else {
-                                        air
-                                    };
-                                    set_block_dim(dim, gx + dx, gy + dy, gz + dz, state);
-                                    note_block_update_dim(dim, gx + dx, gy + dy, gz + dz, state);
-                                }
-                            }
-                        }
-                    }
-                }
-                // The reward orbs belong to the End: a bare `xps()` push is an
-                // Overworld orb (the side table tags Overworld by default), which
-                // stranded the first-kill 12,000 XP in the wrong dimension.
-                xp_spawn_dim(DimId::End, 0.5, f64::from(y + 1), 0.5, rewards.xp as i16);
-                end_dragon_fight_note_kill();
+                materialize_end_exit_portal_rewards(spawn_egg, xp);
             }
             OpenEndExitPortal { .. } => {}
             WarningSignal | WardenRoar => {
@@ -13744,6 +13693,7 @@ fn end_dragon_fight_events(
                             let (x, yy, z) = (dx, y + dy, dz);
                             if block_at_dim(DimId::End, x, yy, z) == portal {
                                 set_block_dim(DimId::End, x, yy, z, air);
+                                note_block_update_dim(DimId::End, x, yy, z, air);
                             }
                         }
                     }
@@ -13802,6 +13752,7 @@ fn end_dragon_fight_tick() {
             }
         }
         let fight = slot.get_or_insert_with(|| end_dragon_fight_init(portal_y));
+        fight.controller.set_portal_y(portal_y);
         let dragon_pos = {
             let mobs = mobs().lock_unpoison();
             mobs.iter()
@@ -13815,19 +13766,18 @@ fn end_dragon_fight_tick() {
             let events = fight.controller.tick(position);
             end_dragon_fight_events(fight, events, true);
         } else {
-            // No living dragon: crystals standing on the four rim positions are
-            // a respawn ritual in progress, whoever placed them.
+            // Vanilla `EndDragonFight.tryRespawn`: `AABB(portal.above(1).relative(dir, 2))`
+            // overlaps a 2×2×2 `EndCrystal` on the bedrock rim (radius 3) or radius 2.
             let rim = dragon_respawn_crystal_positions(portal_y);
             let placed: Vec<[i32; 3]> = {
                 let mobs = mobs().lock_unpoison();
-                mobs.iter()
-                    .filter(|mob| mob.dim == DimId::End && etype_is(mob.etype, "end_crystal"))
-                    .filter_map(|mob| {
-                        let (x, y, z, ..) = *mob.pos.lock_unpoison();
-                        let block = [x.floor() as i32, y.floor() as i32, z.floor() as i32];
-                        rim.contains(&block).then_some(block)
+                rim.into_iter().filter(|&[rx, ry, rz]| {
+                    let (bx, by, bz) = (f64::from(rx), f64::from(ry), f64::from(rz));
+                    mobs.iter().any(|m| m.dim == DimId::End && etype_is(m.etype, "end_crystal") && {
+                        let (x, y, z, ..) = *m.pos.lock_unpoison();
+                        x + 1.0 > bx && x - 1.0 < bx + 1.0 && y + 2.0 > by && y < by + 1.0 && z + 1.0 > bz && z - 1.0 < bz + 1.0
                     })
-                    .collect()
+                }).collect()
             };
             for [x, y, z] in placed {
                 if fight.controller.on_end_crystal_placed(x, y, z) {
@@ -13887,6 +13837,55 @@ fn end_dragon_fight_note_kill() {
         fight.kills = fight.kills.saturating_add(1);
         fight.portal_open = true;
     }
+}
+
+/// Idempotent exit-portal, End Gateway, Dragon Egg, and XP reward owner for
+/// `EndDragonFight.setDragonKilled` (called from both combat death and `/kill`).
+fn materialize_end_exit_portal_rewards(spawn_egg: bool, xp: u32) {
+    let dim = DimId::End;
+    let y = live_dragon_portal_y(dim);
+    let Some(portal) = cached_state_id!("end_portal") else { return };
+    if block_at_dim(dim, 1, y, 0) == portal {
+        end_dragon_fight_note_kill();
+        return;
+    }
+    sync_world_event(dim, 0, y, 0, 1028, 0);
+    let rewards = DragonFightRewards {
+        exit_portal_base: [0, y, 0],
+        dragon_egg: spawn_egg.then_some([0, y + 4, 0]),
+        xp,
+    };
+    rewards.place_bedrock_exit_portal(|[x, py, z], name| {
+        if let Some(state) = name_to_state(name) {
+            set_block_dim(dim, x, py, z, state);
+            note_block_update_dim(dim, x, py, z, state);
+        }
+    });
+    if let (Some(gw), Some(bed), Some(air)) = (
+        cached_state_id!("end_gateway"),
+        cached_state_id!("bedrock"),
+        cached_state_id!("air"),
+    ) {
+        if let Some([gx, gy, gz]) = end_gateway_ring_positions(20, 75)
+            .into_iter()
+            .find(|&[gx, gy, gz]| block_at_dim(dim, gx, gy, gz) != gw)
+        {
+            for dx in -1_i32..=1 {
+                for dy in -2_i32..=2 {
+                    for dz in -1_i32..=1 {
+                        let st = if dx == 0 && dy == 0 && dz == 0 { gw }
+                            else if dy == 0 { air }
+                            else if (dy.abs() == 2 && dx == 0 && dz == 0) || ((dx == 0 || dz == 0) && dy.abs() != 2) { bed }
+                            else { air };
+                        set_block_dim(dim, gx + dx, gy + dy, gz + dz, st);
+                        note_block_update_dim(dim, gx + dx, gy + dy, gz + dz, st);
+                    }
+                }
+            }
+        }
+    }
+    xp_spawn_dim(dim, 0.5, f64::from(y + 1), 0.5, rewards.xp as i16);
+    end_dragon_fight_note_kill();
 }
 fn generated_content() -> &'static Mutex<generated_content::Content> {
     &server_stores_root().generated_content
@@ -22166,8 +22165,7 @@ fn send_moving_piston_be_update(reg: &BReg, dim: DimId, x: i32, y: i32, z: i32, 
             nbt_str(&mut nbt, &value);
         }
     }
-    nbt.push(0);
-    nbt.push(3);
+    nbt.extend_from_slice(&[0, 0, 3]); // end Properties, end blockState, TAG_Int facing
     nbt_str(&mut nbt, "facing");
     nbt.extend_from_slice(&(be.direction as i32).to_be_bytes());
     nbt.push(5);

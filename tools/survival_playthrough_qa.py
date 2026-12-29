@@ -3,8 +3,8 @@
 """End-to-End Survival Playthrough Detector for Megu (MC 1.21.1, protocol 767).
 
 Boots the real compiled `megu` binary in an isolated temp world with stdin
-console access, connects a real Survival protocol-767 client, and executes 10
-independent Survival Acts (Acts 1-6 and 8-11, with Act 7 aliased to Act 11).
+console access, connects a real Survival protocol-767 client, and executes 14
+independent Survival Acts (Acts 1-6 and 8-15, with Act 7 aliased to Act 11).
 Each Act runs inside its own try/except + timeout budget so a single run
 detects every failing Act simultaneously instead of stopping on the first
 failure.
@@ -19,6 +19,10 @@ Acts:
   8. workstations_extended       Stonecutter, Grindstone, Smithing, Loom, Cartography, Blast Furnace
   9. world_interactions          Water bucket, lever+lamp, door+chest, bonemeal, campfire+cauldron, TNT
  10. pets_vehicles_nether_extras Wolf tame+tp, boat mount+dismount, respawn anchor, jukebox
+ 12. raid                        Ominous bottle -> Bad Omen -> Raid Omen -> Raid -> kill progress
+ 13. end_gateway_dragon_respawn  End gateway pearl warp, 4-crystal dragon respawn, dragon egg tp
+ 14. wither_and_beacon           Wither build+bossbar, kill+nether_star, beacon pyramid+effect
+ 15. redstone_circuits           Sticky piston, repeater delay, comparator, observer+dispenser, hopper
  11. wire_protocol_audio_audit   Zero wire errors, Sound/LevelEvent audit, state_id sanity
 
 Usage:
@@ -72,8 +76,19 @@ ALL_ACTS = (
     "workstations_extended",
     "world_interactions",
     "pets_vehicles_nether_extras",
+    "raid",
+    "end_gateway_dragon_respawn",
+    "wither_and_beacon",
+    "redstone_circuits",
     "wire_protocol_audio_audit",
 )
+
+# Minimum wall-clock timeout budgets for Acts governed by real Vanilla 1.21.1
+# timers (e.g., Raid Omen 30s + wave countdown 15s = 45s; Wither/Beacon 80t cycles).
+ACT_MIN_TIMEOUTS: dict[str, float] = {
+    "raid": 75.0,
+    "wither_and_beacon": 45.0,
+}
 
 ACT_ALIASES = {
     "act1": "mining_place_pickup",
@@ -109,6 +124,25 @@ ACT_ALIASES = {
     "act11": "wire_protocol_audio_audit",
     "11": "wire_protocol_audio_audit",
     "wire_protocol_audio_audit": "wire_protocol_audio_audit",
+    "act12": "raid",
+    "12": "raid",
+    "raid": "raid",
+    "act_raid": "raid",
+    "act13": "end_gateway_dragon_respawn",
+    "13": "end_gateway_dragon_respawn",
+    "end_post": "end_gateway_dragon_respawn",
+    "end_gateway_dragon_respawn": "end_gateway_dragon_respawn",
+    "act_end_gateway_dragon_respawn": "end_gateway_dragon_respawn",
+    "act14": "wither_and_beacon",
+    "14": "wither_and_beacon",
+    "wither_beacon": "wither_and_beacon",
+    "wither_and_beacon": "wither_and_beacon",
+    "act_wither_and_beacon": "wither_and_beacon",
+    "act15": "redstone_circuits",
+    "15": "redstone_circuits",
+    "redstone": "redstone_circuits",
+    "redstone_circuits": "redstone_circuits",
+    "act_redstone_circuits": "redstone_circuits",
 }
 
 DEFAULT_TARGET_DIR = "/data/tmp/megu-stepD-target"
@@ -157,6 +191,11 @@ class Registries:
             self.block_prop_defs[name] = (int(entry["minStateId"]), int(entry["maxStateId"]), prop_defs)
         sound_json = json.loads((REPO_ROOT / "assets" / "sound_facts_1211.json").read_text(encoding="utf-8"))
         self.sound_events: list[str] = [f"minecraft:{s}" for s in sound_json.get("sound_events", [])]
+        potion_json = json.loads((REPO_ROOT / "assets" / "potion_facts_1211.json").read_text(encoding="utf-8"))
+        self.effect_to_id: dict[str, int] = {
+            e["id"]: int(e["registry_id"]) for e in potion_json.get("mob_effects", [])
+        }
+        self.id_to_effect: dict[int, str] = {v: k for k, v in self.effect_to_id.items()}
 
     def item_name(self, item_id: int) -> str:
         return self.items[item_id] if 0 <= item_id < len(self.items) else f"item:{item_id}"
@@ -203,6 +242,13 @@ class Registries:
         if 0 <= holder_idx < len(self.sound_events):
             return self.sound_events[holder_idx]
         return f"registry:{holder_idx}"
+
+    def effect_id(self, name: str) -> int:
+        full = name if ":" in name else f"minecraft:{name}"
+        return self.effect_to_id[full]
+
+    def effect_name(self, eff_id: int) -> str:
+        return self.id_to_effect.get(eff_id, f"effect:{eff_id}")
 
 
 # ---------------------------------------------------------------------------
@@ -251,6 +297,36 @@ def _skip_nbt(r: p767.Reader, tag: int | None = None, depth: int = 0) -> None:
         r.take(n * 8)
     else:
         raise ValueError(f"unknown NBT tag {tag}")
+
+
+def _read_nbt_text(r: p767.Reader) -> str | None:
+    """Decode a network-NBT chat component title into plain text/key without losing sync."""
+    tag = r.number("B")
+    if tag == 0:
+        return None
+    if tag == 8:
+        n = r.number(">H")
+        return r.take(n).decode("utf-8", errors="replace")
+    if tag == 10:
+        text: str | None = None
+        translate: str | None = None
+        while True:
+            t = r.number("B")
+            if t == 0:
+                return text if text is not None else translate
+            nlen = r.number(">H")
+            key = r.take(nlen).decode("utf-8", errors="replace")
+            if t == 8 and key in ("text", "translate"):
+                slen = r.number(">H")
+                val = r.take(slen).decode("utf-8", errors="replace")
+                if key == "text":
+                    text = val
+                else:
+                    translate = val
+            else:
+                _skip_nbt(r, t, 1)
+    _skip_nbt(r, tag, 0)
+    return None
 
 
 def _skip_id_set(r: p767.Reader) -> None:
@@ -572,6 +648,7 @@ class SurvivalClient:
         self.login_at = time.monotonic()
 
         self.block_updates: list[tuple[tuple[int, int, int], int, str]] = []
+        self.block_entity_updates: list[dict[str, Any]] = []
         self.add_entities: list[dict[str, Any]] = []
         self.entity_pos: dict[int, tuple[float, float, float]] = {}
         self.passengers: dict[int, list[int]] = {}
@@ -599,11 +676,13 @@ class SurvivalClient:
         self.health_updates: list[tuple[float, int, float]] = []
         self.exp_updates: list[tuple[float, int, int]] = []
         self.mob_effects: list[dict[str, Any]] = []
+        self.removed_mob_effects: list[dict[str, Any]] = []
         self.boss_events: list[dict[str, Any]] = []
         self.acks: list[int] = []
 
         self.sounds: list[dict[str, Any]] = []
         self.level_events: list[dict[str, Any]] = []
+        self.disconnect_reason: str | None = None
         self.parse_errors: list[str] = []
         self._seq = 1
 
@@ -616,8 +695,13 @@ class SurvivalClient:
         self.sock.sendall(p767.frame_packet(p767.vint(pid) + body, -1))
 
     def _recv_pkt(self) -> tuple[int, bytes]:
-        length = p767.recv_vint(self.sock)
-        buf = p767.recv_exact(self.sock, length)
+        try:
+            length = p767.recv_vint(self.sock)
+            buf = p767.recv_exact(self.sock, length)
+        except AssertionError as exc:
+            if self.disconnect_reason:
+                raise AssertionError(f"disconnected by server: {self.disconnect_reason}") from exc
+            raise
         r = p767.Reader(buf)
         pid = r.varint()
         return pid, r.take(len(r.data) - r.pos)
@@ -631,6 +715,10 @@ class SurvivalClient:
     def handle(self, pid: int, data: bytes) -> None:
         if pid == 0x26:  # keep_alive
             self.send(0x18, data)
+        elif pid == 0x1D:  # disconnect (Play S2C)
+            def _disc() -> None:
+                self.disconnect_reason = _read_nbt_text(p767.Reader(data)) or "<disconnect>"
+            self._guard(pid, _disc)
         elif pid == 0x0C:  # chunk_batch_finished
             self.send(0x08, struct.pack(">f", 25.0))
         elif pid == 0x40:  # player_position
@@ -667,6 +755,14 @@ class SurvivalClient:
                 if any(non_air > 0 for non_air, _ in sections):
                     self.dim_chunks[self.current_dim] += 1
             self._guard(pid, _chunk)
+        elif pid == 0x07:  # block_entity_data
+            def _bed() -> None:
+                r = p767.Reader(data)
+                pos = p767.unpack_position(r.take(8))
+                be_type = r.varint()
+                _skip_nbt(r)
+                self.block_entity_updates.append({"pos": pos, "type": be_type})
+            self._guard(pid, _bed)
         elif pid == 0x09:  # block_update
             def _bu() -> None:
                 pos = p767.unpack_position(data[:8])
@@ -915,18 +1011,33 @@ class SurvivalClient:
                     "flags": flags,
                 })
             self._guard(pid, _eff)
+        elif pid == 0x43:  # remove_mob_effect
+            def _rme() -> None:
+                r = p767.Reader(data)
+                eid = r.varint()
+                eff_id = r.varint()
+                self.removed_mob_effects.append({"eid": eid, "effect_id": eff_id})
+            self._guard(pid, _rme)
         elif pid == 0x0A:  # boss_event
             def _boss() -> None:
                 r = p767.Reader(data)
                 uuid = r.take(16).hex()
                 action = r.varint()
+                title: str | None = None
                 progress: float | None = None
                 if action == 0:  # ADD
-                    _skip_nbt(r)
+                    title = _read_nbt_text(r)
                     progress = r.number(">f")
                 elif action == 2:  # UPDATE_PROGRESS
                     progress = r.number(">f")
-                self.boss_events.append({"uuid": uuid, "action": action, "progress": progress})
+                elif action == 3:  # UPDATE_NAME
+                    title = _read_nbt_text(r)
+                self.boss_events.append({
+                    "uuid": uuid,
+                    "action": action,
+                    "title": title,
+                    "progress": progress,
+                })
             self._guard(pid, _boss)
         elif pid == 0x05:  # block_changed_ack
             def _ack() -> None:
@@ -1046,6 +1157,16 @@ class SurvivalClient:
 
     def select_trade(self, index: int) -> None:
         self.send(0x2D, p767.vint(index))
+
+    def set_beacon(self, primary: int | None, secondary: int | None = None) -> None:
+        body = b""
+        for eff in (primary, secondary):
+            if eff is None:
+                body += b"\x00"
+            else:
+                body += b"\x01" + p767.vint(eff)
+        # C2S 0x2E set_beacon (verified in proto/src/data_v767.rs & ServerboundSetBeaconPacket)
+        self.send(0x2E, body)
 
     def interact_entity(self, eid: int, kind: int, hand: int = 0, sneaking: bool = False) -> None:
         body = p767.vint(eid) + p767.vint(kind)
@@ -1170,9 +1291,20 @@ class SurvivalClient:
             and len(self.teleports) > tm,
             timeout,
         )
+        if self.pos is not None:
+            self.move(self.pos[0], self.pos[1], self.pos[2], True)
 
     def ensure_overworld(self, anchor: tuple[float, float, float], timeout: float = 5.0) -> None:
         self.ensure_dim("minecraft:overworld", anchor, timeout)
+
+    def restore_vitals(self, timeout: float = 1.5) -> None:
+        if self.health_updates and self.health_updates[-1][0] <= 0.0:
+            rm = len(self.respawns)
+            self.client_command(0)  # PERFORM_RESPAWN
+            self.pump_until(lambda: len(self.respawns) > rm, 3.0)
+        hm = len(self.health_updates)
+        self.console(["effect clear @a", "effect give @a minecraft:instant_health 1 10"])
+        self.pump_until(lambda: any(hp >= 19.9 for hp, _, _ in self.health_updates[hm:]), timeout)
 
     def latest_block_update(self, pos: tuple[int, int, int], marker: int = 0) -> tuple[int, str] | None:
         for p, st, name in reversed(self.block_updates[marker:]):
@@ -1181,6 +1313,8 @@ class SurvivalClient:
         return None
 
     def prepare_survival_pad(self, base: tuple[int, int, int]) -> None:
+        if self.health_updates and self.health_updates[-1][0] <= 0.0:
+            self.restore_vitals()
         bx, by, bz = base
         marker = len(self.block_updates)
         self.console([
@@ -1644,6 +1778,9 @@ def act_villager_trade(sc: SurvivalClient, anchor: tuple[int, int, int], deadlin
 def act_combat_food_effects_respawn(sc: SurvivalClient, anchor: tuple[int, int, int], deadline: float) -> list[dict[str, Any]]:
     bx, by, bz = anchor
     sc.prepare_survival_pad(anchor)
+    # Night time prevents zombies from burning in sunlight during melee/shield checks.
+    sc.console("time set 14000")
+    sc.pump_for(0.1)
     checks: list[dict[str, Any]] = []
 
     def _combat_kill() -> tuple[bool, str]:
@@ -1661,22 +1798,34 @@ def act_combat_food_effects_respawn(sc: SurvivalClient, anchor: tuple[int, int, 
         rm = len(sc.removed_eids)
         xm = len(sc.exp_orbs)
         im = len(sc.add_entities)
-        for _ in range(8):
+        for _ in range(10):
             if eid in sc.removed_eids[rm:]:
                 break
             zpos = sc.entity_pos.get(eid, (zx, zy, zz))
             if sc.pos is not None:
                 dist = math.hypot(zpos[0] - sc.pos[0], zpos[2] - sc.pos[2])
-                if dist > 2.5:
-                    # Step to within ~1.6m of the zombie after knockback
-                    scale = 1.6 / max(dist, 0.001)
-                    sc.move(zpos[0] - (zpos[0] - sc.pos[0]) * scale, float(by), zpos[2] - (zpos[2] - sc.pos[2]) * scale, True)
+                if dist > 2.2:
+                    tm_z = len(sc.teleports)
+                    tx_z = max(bx - 5.5, min(bx + 5.5, zpos[0] - 1.5))
+                    tz_z = max(bz - 5.5, min(bz + 5.5, zpos[2]))
+                    sc.console(f"tp @a {tx_z} {float(by)} {tz_z}")
+                    sc.pump_until(lambda: len(sc.teleports) > tm_z, 1.5)
+                    sc.move(tx_z, float(by), tz_z, True)
             sc.look_at(zpos[0], zpos[1] + 1.0, zpos[2])
             sc.interact_entity(eid, kind=1, sneaking=False)
-            sc.pump_for(0.6)
+            sc.pump_for(0.65)
         hurt_ok = any(h == eid for h in sc.hurt_animations[hm:]) or any(d == eid for d in sc.damage_events[dm:])
         killed = eid in sc.removed_eids[rm:]
-        loot_or_xp = len(sc.exp_orbs) > xm or any(e["name"] == "minecraft:item" for e in sc.add_entities[im:])
+        loot_or_xp = sc.pump_until(
+            lambda: len(sc.exp_orbs) > xm
+            or any(e["name"] == "minecraft:item" for e in sc.add_entities[im:]),
+            1.5,
+        )
+        # Return onto solid stone pad center so subsequent bow/eat checks never hover off-pad.
+        tm_r = len(sc.teleports)
+        sc.console(f"tp @a {bx + 0.5} {float(by)} {bz + 0.5}")
+        sc.pump_until(lambda: len(sc.teleports) > tm_r, 1.5)
+        sc.move(bx + 0.5, float(by), bz + 0.5, True)
         if not hurt_ok:
             return False, f"no HurtAnimation/DamageEvent for zombie eid={eid}"
         if not killed:
@@ -1740,23 +1889,24 @@ def act_combat_food_effects_respawn(sc: SurvivalClient, anchor: tuple[int, int, 
 
     def _shield_block() -> tuple[bool, str]:
         sc.console(["clear @a", "kill @e[type=minecraft:zombie]", "effect clear @a", "effect give @a minecraft:instant_health 1 10"])
-        sc.pump_for(0.15)
+        sc.pump_for(0.2)
         sc.give_item("minecraft:shield", "minecraft:shield", 1)
         sc.hold_item("minecraft:shield")
         sc.move(bx + 0.5, float(by), bz + 0.5, True)
-        am = len(sc.add_entities)
-        zx, zy, zz = bx + 2.0, float(by), bz + 0.5
-        sc.console(f"summon minecraft:zombie {zx} {zy} {zz}")
-        if not sc.pump_until(lambda: any(e["name"] == "minecraft:zombie" for e in sc.add_entities[am:]), 2.0):
-            return False, "summon zombie for shield_block produced no AddEntity"
-        eid = next(e["eid"] for e in reversed(sc.add_entities[am:]) if e["name"] == "minecraft:zombie")
+        zx, zy, zz = bx + 2.2, float(by), bz + 0.5
+        sc.look_at(zx, zy + 1.0, zz)
+        # Vanilla LivingEntity.isBlocking requires 5 ticks (0.25s) of shield raise before blocking.
+        sc.use_item(hand=0)
+        sc.pump_for(0.35)
         hp_before = sc.health_updates[-1][0] if sc.health_updates else 20.0
         sm = len(sc.sounds)
         hm = len(sc.health_updates)
+        am = len(sc.add_entities)
+        sc.console(f"summon minecraft:zombie {zx} {zy} {zz}")
         try:
-            zpos = sc.entity_pos.get(eid, (zx, zy, zz))
-            sc.look_at(zpos[0], zpos[1] + 1.0, zpos[2])
-            sc.use_item(hand=0)  # raise shield
+            if not sc.pump_until(lambda: any(e["name"] == "minecraft:zombie" for e in sc.add_entities[am:]), 2.0):
+                return False, "summon zombie for shield_block produced no AddEntity"
+            eid = next(e["eid"] for e in reversed(sc.add_entities[am:]) if e["name"] == "minecraft:zombie")
             deadline_s = time.monotonic() + 2.5
             while time.monotonic() < deadline_s:
                 zpos = sc.entity_pos.get(eid, (zx, zy, zz))
@@ -1959,19 +2109,11 @@ def act_end_portal_dragon(sc: SurvivalClient, anchor: tuple[int, int, int], dead
         cx, cy, cz = sc.entity_pos.get(eid, (target["x"], target["y"], target["z"]))
         rm_e = len(sc.removed_eids)
         tm_e = len(sc.teleports)
-        # Vanilla EndCrystal.hurt detonates a power-6.0 explosion; Resistance V absorbs blast damage.
-        em_r = len(sc.mob_effects)
-        sc.console("effect give @a minecraft:resistance 5 4")
-        sc.pump_until(lambda: len(sc.mob_effects) > em_r, 1.0)
-        try:
-            sc.console(f"execute in minecraft:the_end run tp @a {cx - 1.5} {cy} {cz}")
-            sc.pump_until(lambda: len(sc.teleports) > tm_e, 2.5)
-            sc.look_at(cx, cy + 0.5, cz)
-            sc.interact_entity(eid, kind=1, sneaking=False)
-            removed = sc.pump_until(lambda: eid in sc.removed_eids[rm_e:], 2.5)
-        finally:
-            sc.console("effect clear @a minecraft:resistance")
-            sc.pump_for(0.1)
+        sc.console(f"execute in minecraft:the_end run tp @a {cx - 1.5} {cy} {cz}")
+        sc.pump_until(lambda: len(sc.teleports) > tm_e, 2.5)
+        sc.look_at(cx, cy + 0.5, cz)
+        sc.interact_entity(eid, kind=1, sneaking=False)
+        removed = sc.pump_until(lambda: eid in sc.removed_eids[rm_e:], 2.5)
         return (removed, "" if removed else f"attacking end_crystal (eid={eid}) did not remove it")
 
     def _dragon_damage_bossbar() -> tuple[bool, str]:
@@ -1987,14 +2129,6 @@ def act_end_portal_dragon(sc: SurvivalClient, anchor: tuple[int, int, int], dead
         bm_e = len(sc.boss_events)
         prev_progs = [b["progress"] for b in sc.boss_events if b.get("progress") is not None]
         p_before = prev_progs[-1] if prev_progs else None
-        for _ in range(3):
-            dx, dy, dz = sc.entity_pos.get(deid, (dragon["x"], dragon["y"], dragon["z"]))
-            tm_d = len(sc.teleports)
-            sc.console(f"execute in minecraft:the_end run tp @a {dx - 2.0} {dy} {dz}")
-            sc.pump_until(lambda: len(sc.teleports) > tm_d, 2.0)
-            sc.look_at(dx, dy + 1.0, dz)
-            sc.interact_entity(deid, kind=1, sneaking=False)
-            sc.pump_for(0.6)
 
         def _has_hurt() -> bool:
             return any(h == deid for h in sc.hurt_animations[hm:]) or any(d == deid for d in sc.damage_events[dm:])
@@ -2005,8 +2139,19 @@ def act_end_portal_dragon(sc: SurvivalClient, anchor: tuple[int, int, int], dead
                 p_before is None and any(p < 0.999 for p in progs)
             )
 
-        # Bossbar progress syncs on tick; wait up to 1.5s for both hurt and bossbar drop.
-        sc.pump_until(lambda: _has_hurt() and _has_prog_drop(), 1.5)
+        for _ in range(5):
+            dx, dy, dz = sc.entity_pos.get(deid, (dragon["x"], dragon["y"], dragon["z"]))
+            tm_d = len(sc.teleports)
+            sc.console(f"execute in minecraft:the_end run tp @a {dx - 2.0} {dy} {dz}")
+            sc.pump_until(lambda: len(sc.teleports) > tm_d, 2.0)
+            sc.move(dx - 2.0, dy, dz, True)
+            cx_d, cy_d, cz_d = sc.entity_pos.get(deid, (dx, dy, dz))
+            sc.look_at(cx_d, cy_d + 1.0, cz_d)
+            sc.interact_entity(deid, kind=1, sneaking=False)
+            if sc.pump_until(lambda: _has_hurt() and _has_prog_drop(), 0.7):
+                break
+
+        sc.pump_until(lambda: _has_hurt() and _has_prog_drop(), 1.2)
         hurt = _has_hurt()
         new_progs = [b["progress"] for b in sc.boss_events[bm_e:] if b.get("progress") is not None]
         prog_drop = _has_prog_drop()
@@ -2029,12 +2174,19 @@ def act_end_portal_dragon(sc: SurvivalClient, anchor: tuple[int, int, int], dead
             return False, f"no minecraft:end_portal near (0,y,0) within 5s after killing dragon (saw={near[-6:]})"
         return True, ""
 
+    # Vanilla EndCrystal.hurt detonates at power 6.0 and the dragon deals melee hits;
+    # hold Resistance V across the End combat subchecks and clear after returning safely.
+    em_r = len(sc.mob_effects)
+    sc.console("effect give @a minecraft:resistance 30 4")
+    sc.pump_until(lambda: len(sc.mob_effects) > em_r, 1.0)
     try:
         checks.append(_run_subcheck("attack_dragon_or_crystal", _attack_target))
         checks.append(_run_subcheck("dragon_damage_bossbar", _dragon_damage_bossbar))
         checks.append(_run_subcheck("dragon_kill_exit_portal", _dragon_kill_exit_portal))
     finally:
         sc.ensure_overworld((bx + 0.5, float(by), bz + 0.5))
+        sc.console("effect clear @a minecraft:resistance")
+        sc.pump_for(0.1)
         last_hp = sc.health_updates[-1][0] if sc.health_updates else 20.0
         alive = last_hp > 0.0
         if alive and last_hp < 20.0:
@@ -2690,6 +2842,803 @@ def act_pets_vehicles_nether_extras(sc: SurvivalClient, anchor: tuple[int, int, 
 
 
 # ---------------------------------------------------------------------------
+# Act 12: Raid (Ominous Bottle -> Bad Omen -> Raid Omen -> Raid -> Kill Progress)
+# ---------------------------------------------------------------------------
+
+def act_raid(sc: SurvivalClient, anchor: tuple[int, int, int], deadline: float) -> list[dict[str, Any]]:
+    bx, by, bz = anchor
+    sc.ensure_overworld((bx + 0.5, float(by), bz + 0.5))
+    sc.prepare_survival_pad(anchor)
+    sc.console(["clear @a", "difficulty normal", "kill @e[type=minecraft:villager]"])
+    sc.restore_vitals()
+
+    bad_omen_id = sc.reg.effect_id("minecraft:bad_omen")
+    raid_omen_id = sc.reg.effect_id("minecraft:raid_omen")
+    raider_types = {
+        "minecraft:pillager",
+        "minecraft:vindicator",
+        "minecraft:evoker",
+        "minecraft:witch",
+        "minecraft:ravager",
+    }
+    checks: list[dict[str, Any]] = []
+
+    def _rem(cap: float) -> float:
+        return min(cap, max(0.5, deadline - time.monotonic()))
+
+    def _is_raid_bar(ev: dict[str, Any]) -> bool:
+        title = ev.get("title") or ""
+        return "raid" in title.lower()
+
+    bed_foot = (bx + 2, by, bz + 2)
+    bed_head = (bx + 2, by, bz + 1)
+    bell = (bx + 2, by, bz - 1)
+    bm = len(sc.block_updates)
+    am_v = len(sc.add_entities)
+    sc.console([
+        f"setblock {bed_foot[0]} {bed_foot[1]} {bed_foot[2]} minecraft:red_bed[facing=north,part=foot]",
+        f"setblock {bed_head[0]} {bed_head[1]} {bed_head[2]} minecraft:red_bed[facing=north,part=head]",
+        f"setblock {bell[0]} {bell[1]} {bell[2]} minecraft:bell[attachment=floor,facing=north]",
+        f"summon minecraft:villager {bx + 2.5} {by} {bz + 0.5}",
+    ])
+    sc.wait_blocks([bed_head, bell], bm, 2.5)
+    sc.pump_until(lambda: any(e["name"] == "minecraft:villager" for e in sc.add_entities[am_v:]), 2.5)
+    # Give villager AI ticks time to scan and claim the bed/bell village POI.
+    sc.pump_for(1.5)
+
+    try:
+        sc.move(bx + 1.5, float(by), bz + 0.5, True)
+        sc.give_item("minecraft:ominous_bottle", "minecraft:ominous_bottle", 1)
+        sc.hold_item("minecraft:ominous_bottle")
+        before_bottles = sc.total_inv_count("minecraft:ominous_bottle")
+        em = len(sc.mob_effects)
+        boss_m = len(sc.boss_events)
+        am_r = len(sc.add_entities)
+
+        # Vanilla OminousBottleItem.getUseDuration == 32 ticks (1.6s).
+        sc.use_item(hand=0)
+        sc.pump_for(1.9)
+        sc.player_action(5)
+
+        got_bad_omen = sc.pump_until(
+            lambda: any(
+                e["eid"] == sc.player_eid and e["effect_id"] == bad_omen_id
+                for e in sc.mob_effects[em:]
+            ),
+            _rem(2.0),
+        )
+        bottle_dec = sc.total_inv_count("minecraft:ominous_bottle") < before_bottles
+        checks.append(_check(
+            "ominous_bottle_bad_omen",
+            got_bad_omen and bottle_dec,
+            "" if (got_bad_omen and bottle_dec) else f"bad_omen_pkt={got_bad_omen}, bottle_dec={bottle_dec}, effects={[(sc.reg.effect_name(e['effect_id']), e['duration']) for e in sc.mob_effects[em:]]}",
+        ))
+
+        got_raid_omen = sc.pump_until(
+            lambda: any(
+                e["eid"] == sc.player_eid and e["effect_id"] == raid_omen_id
+                for e in sc.mob_effects[em:]
+            ),
+            _rem(4.0),
+        )
+        checks.append(_check(
+            "bad_omen_to_raid_omen",
+            got_raid_omen,
+            "" if got_raid_omen else f"no raid_omen (id={raid_omen_id}) packet after bad_omen near claimed bed/bell",
+        ))
+
+        # Vanilla Raid Omen lasts 600 ticks (30s) then triggers Raid.try_start
+        # with a 300-tick (15s) wave countdown (~45s total).
+        raid_bar_uuid: list[str] = []
+
+        def _raid_bar_seen() -> bool:
+            for ev in sc.boss_events[boss_m:]:
+                if ev["action"] == 0 and _is_raid_bar(ev):
+                    raid_bar_uuid[:] = [ev["uuid"]]
+                    return True
+            return False
+
+        def _raider_seen() -> bool:
+            return any(e["name"] in raider_types for e in sc.add_entities[am_r:])
+
+        got_bar = sc.pump_until(_raid_bar_seen, _rem(40.0)) if got_raid_omen else False
+        got_raider = sc.pump_until(_raider_seen, _rem(25.0)) if got_bar else False
+        checks.append(_check(
+            "raid_start_bossbar_and_raiders",
+            got_bar and got_raider,
+            "" if (got_bar and got_raider) else f"raid_bossbar={got_bar}, raiders={got_raider}, boss_titles={[e.get('title') for e in sc.boss_events[boss_m:] if e['action'] == 0]}",
+        ))
+
+        def _kill_raider_progress() -> tuple[bool, str]:
+            raiders = [e for e in sc.add_entities[am_r:] if e["name"] in raider_types]
+            if not raiders:
+                return False, "no illager raider spawned to kill"
+            if not raid_bar_uuid:
+                return False, "no raid bossbar UUID captured"
+            bar_id = raid_bar_uuid[0]
+            prev_progs = [
+                ev["progress"] for ev in sc.boss_events[boss_m:]
+                if ev["uuid"] == bar_id and ev.get("progress") is not None
+            ]
+            p_before = prev_progs[-1] if prev_progs else 1.0
+            sc.give_item("minecraft:diamond_sword", "minecraft:diamond_sword", 1)
+            sc.hold_item("minecraft:diamond_sword")
+            sc.console("effect give @a minecraft:instant_health 1 10")
+            target = raiders[0]
+            reid = target["eid"]
+            rm = len(sc.removed_eids)
+            bm_p = len(sc.boss_events)
+            for _ in range(14):
+                if reid in sc.removed_eids[rm:]:
+                    break
+                rpos = sc.entity_pos.get(reid, (target["x"], target["y"], target["z"]))
+                tm = len(sc.teleports)
+                sc.console(f"tp @a {rpos[0] - 1.5} {rpos[1]} {rpos[2]}")
+                sc.pump_until(lambda: len(sc.teleports) > tm, 1.5)
+                sc.move(rpos[0] - 1.5, rpos[1], rpos[2], True)
+                sc.look_at(rpos[0], rpos[1] + 1.0, rpos[2])
+                sc.interact_entity(reid, kind=1, sneaking=False)
+                sc.pump_for(0.65)
+            killed = reid in sc.removed_eids[rm:]
+            bar_updated = sc.pump_until(
+                lambda: any(
+                    ev["uuid"] == bar_id
+                    and (
+                        (ev["action"] == 2 and ev.get("progress") is not None and ev["progress"] < p_before - 1e-4)
+                        or ev["action"] == 1
+                    )
+                    for ev in sc.boss_events[bm_p:]
+                ),
+                _rem(3.0),
+            )
+            if not killed or not bar_updated:
+                return False, f"raider_killed={killed}, bossbar_progressed={bar_updated}, p_before={p_before}"
+            return True, ""
+
+        checks.append(_run_subcheck("raid_kill_progress", _kill_raider_progress))
+    finally:
+        for rname in ("pillager", "vindicator", "evoker", "witch", "ravager", "villager"):
+            sc.console(f"kill @e[type=minecraft:{rname}]")
+        sc.restore_vitals()
+    return checks
+
+
+# ---------------------------------------------------------------------------
+# Act 13: End Post-Dragon (End Gateway Pearl Warp, 4-Crystal Respawn, Dragon Egg)
+# ---------------------------------------------------------------------------
+
+def act_end_gateway_dragon_respawn(sc: SurvivalClient, anchor: tuple[int, int, int], deadline: float) -> list[dict[str, Any]]:
+    bx, by, bz = anchor
+    checks: list[dict[str, Any]] = []
+
+    def _rem(cap: float) -> float:
+        return min(cap, max(0.5, deadline - time.monotonic()))
+
+    try:
+        sc.ensure_dim("minecraft:the_end", (0.5, 72.0, 0.5), _rem(8.0))
+        if sc.current_dim != "minecraft:the_end":
+            return [_check("enter_the_end", False, f"failed to enter minecraft:the_end (dim={sc.current_dim})")]
+
+        def _gateway_pearl() -> tuple[bool, str]:
+            gx, gy, gz = 24, 73, 0
+            bm = len(sc.block_updates)
+            sc.console([
+                "clear @a",
+                "effect give @a minecraft:resistance 15 4",
+                f"execute in minecraft:the_end run fill {gx - 5} {gy - 1} {gz - 2} {gx + 2} {gy - 1} {gz + 2} minecraft:end_stone",
+                f"execute in minecraft:the_end run fill {gx - 5} {gy} {gz - 2} {gx + 2} {gy + 3} {gz + 2} minecraft:air",
+                f"execute in minecraft:the_end run setblock {gx} {gy} {gz} minecraft:end_gateway",
+            ])
+            sc.wait_blocks([(gx, gy, gz)], bm, 2.5)
+            tm0 = len(sc.teleports)
+            sc.console(f"execute in minecraft:the_end run tp @a {gx - 3.5} {float(gy)} {gz + 0.5}")
+            sc.pump_until(lambda: len(sc.teleports) > tm0, 2.0)
+            sc.move(gx - 3.5, float(gy), gz + 0.5, True)
+            sc.give_item("minecraft:ender_pearl", "minecraft:ender_pearl", 1)
+            sc.hold_item("minecraft:ender_pearl")
+            origin = sc.pos or (gx - 3.5, float(gy), gz + 0.5)
+            am = len(sc.add_entities)
+            tm = len(sc.teleports)
+            sc.look_at(gx + 0.5, gy + 0.5, gz + 0.5)
+            sc.use_item(hand=0)
+            pearl_ok = sc.pump_until(
+                lambda: any(e["name"] == "minecraft:ender_pearl" for e in sc.add_entities[am:]),
+                _rem(2.0),
+            )
+            warped = sc.pump_until(
+                lambda: any(
+                    math.hypot(tx - origin[0], tz - origin[2]) > 100.0
+                    for tx, _, tz, _ in sc.teleports[tm:]
+                ),
+                _rem(4.0),
+            )
+            if not pearl_ok or not warped:
+                return False, f"pearl_spawn={pearl_ok}, gateway_tp_gt_100m={warped}, tps={sc.teleports[tm:][-3:]}"
+            return True, ""
+
+        def _dragon_respawn_crystals() -> tuple[bool, str]:
+            tm0 = len(sc.teleports)
+            # Stand on a solid end_stone perch clear of the exit podium so flight_kick_tick
+            # never treats the survival test client as hovering airborne.
+            sc.console([
+                "clear @a",
+                "effect give @a minecraft:resistance 15 4",
+                "execute in minecraft:the_end run fill 5 71 5 7 71 7 minecraft:end_stone",
+                "execute in minecraft:the_end run fill 5 72 5 7 74 7 minecraft:air",
+                "execute in minecraft:the_end run tp @a 6.5 72.0 6.5",
+            ])
+            sc.pump_until(lambda: len(sc.teleports) > tm0, 2.5)
+            sc.move(6.5, 72.0, 6.5, True)
+            sc.pump_for(0.4)
+
+            def _find_portal() -> tuple[int, int, int] | None:
+                p = next(
+                    (pos for pos, _, name in reversed(sc.block_updates)
+                     if name == "minecraft:end_portal" and abs(pos[0]) <= 3 and abs(pos[2]) <= 3),
+                    None,
+                )
+                if p is not None:
+                    return p
+                if (0, 0) in sc.chunks:
+                    ep_ids = {sid for sid, nm in sc.reg.state_to_block.items() if nm == "minecraft:end_portal"}
+                    for sec_i, (_na, states) in enumerate(sc.chunks[(0, 0)]):
+                        for idx_s, st in enumerate(states):
+                            if st in ep_ids:
+                                lx, lz, ly = idx_s & 15, (idx_s >> 4) & 15, (idx_s >> 8) & 15
+                                if lx <= 3 and lz <= 3:
+                                    return (lx, sec_i * 16 + ly, lz)
+                return None
+
+            portal_pos = _find_portal()
+            portal_found = portal_pos is not None
+            if portal_pos is None:
+                bm_k = len(sc.block_updates)
+                sc.console("execute in minecraft:the_end run kill @e[type=minecraft:ender_dragon]")
+                portal_found = sc.pump_until(
+                    lambda: any(
+                        name == "minecraft:end_portal" and abs(p[0]) <= 3 and abs(p[2]) <= 3
+                        for p, _, name in sc.block_updates[bm_k:]
+                    ),
+                    _rem(4.0),
+                )
+                portal_pos = _find_portal()
+            if portal_pos is None:
+                return False, f"exit portal not observed near (0,y,0) (portal_found={portal_found})"
+            py = portal_pos[1]
+            # Vanilla 1.21.1 EndPodiumFeature places the bedrock rim at radius 3
+            # ((+-3, portal_y, 0), (0, portal_y, +-3)), and EndCrystalItem.useOn
+            # requires clicking obsidian/bedrock; EndCrystal's 2x2 AABB overlaps
+            # EndDragonFight.tryRespawn's AABB(portal.above(1).relative(dir, 2)).
+            rim_blocks = [
+                (3, py, 0),
+                (-3, py, 0),
+                (0, py, 3),
+                (0, py, -3),
+            ]
+            sc.give_item("minecraft:end_crystal", "minecraft:end_crystal", 4)
+            sc.hold_item("minecraft:end_crystal")
+            am = len(sc.add_entities)
+            bm_r = len(sc.block_updates)
+            for idx, (rx, ry, rz) in enumerate(rim_blocks):
+                tm_p = len(sc.teleports)
+                sx_i = rx + (2 if rx > 0 else (-2 if rx < 0 else 0))
+                sz_i = rz + (2 if rz > 0 else (-2 if rz < 0 else 0))
+                sc.console([
+                    f"execute in minecraft:the_end run setblock {sx_i} {ry} {sz_i} minecraft:end_stone",
+                    f"execute in minecraft:the_end run tp @a {sx_i + 0.5} {float(ry + 1)} {sz_i + 0.5}",
+                ])
+                sc.pump_until(lambda: len(sc.teleports) > tm_p, 1.5)
+                sc.move(sx_i + 0.5, float(ry + 1), sz_i + 0.5, True)
+                sc.look_at(rx + 0.5, ry + 1.0, rz + 0.5)
+                want = idx + 1
+                sc.use_item_on((rx, ry, rz), face=1)
+                if not sc.pump_until(
+                    lambda: len([e for e in sc.add_entities[am:] if e["name"] == "minecraft:end_crystal"]) >= want,
+                    1.5,
+                ):
+                    sc.move(sx_i + 0.5, float(ry + 1), sz_i + 0.5, True)
+                    sc.use_item_on((rx, ry, rz), face=1)
+                    sc.pump_until(
+                        lambda: len([e for e in sc.add_entities[am:] if e["name"] == "minecraft:end_crystal"]) >= want,
+                        1.5,
+                    )
+            crystals = [e for e in sc.add_entities[am:] if e["name"] == "minecraft:end_crystal"]
+            if len(crystals) < 4:
+                return False, f"placed {len(crystals)}/4 end_crystal entities on bedrock rim at y={py}"
+            # Respawn sequence starts by closing exit portal to air, emitting beams,
+            # or spawning a new ender_dragon after restoration.
+            respawn_started = sc.pump_until(
+                lambda: any(
+                    st in sc.reg.air_ids and abs(p[0]) <= 2 and p[1] == py and abs(p[2]) <= 2
+                    for p, st, _ in sc.block_updates[bm_r:]
+                )
+                or any(e["name"] == "minecraft:ender_dragon" for e in sc.add_entities[am:]),
+                _rem(8.0),
+            )
+            if not respawn_started:
+                return False, f"4 crystals placed on bedrock rim {rim_blocks} (y={py}) but exit portal did not close / dragon respawn did not trigger"
+            return True, ""
+
+        def _dragon_egg_tp() -> tuple[bool, str]:
+            ex, ey, ez = 42, 72, 40
+            bm = len(sc.block_updates)
+            sc.console([
+                "clear @a",
+                f"execute in minecraft:the_end run fill {ex - 4} {ey - 1} {ez - 4} {ex + 4} {ey - 1} {ez + 4} minecraft:end_stone",
+                f"execute in minecraft:the_end run fill {ex - 4} {ey} {ez - 4} {ex + 4} {ey + 4} {ez + 4} minecraft:air",
+                f"execute in minecraft:the_end run setblock {ex} {ey} {ez} minecraft:dragon_egg",
+            ])
+            sc.wait_blocks([(ex, ey, ez)], bm, 2.5)
+            tm0 = len(sc.teleports)
+            sc.console(f"execute in minecraft:the_end run tp @a {ex - 1.5} {float(ey)} {ez + 0.5}")
+            sc.pump_until(lambda: len(sc.teleports) > tm0, 2.0)
+            sc.move(ex - 1.5, float(ey), ez + 0.5, True)
+            bm2 = len(sc.block_updates)
+            sc.look_at(ex + 0.5, ey + 0.5, ez + 0.5)
+            sc.use_item_on((ex, ey, ez), face=1)
+            origin_air = sc.pump_until(
+                lambda: any(p == (ex, ey, ez) and st in sc.reg.air_ids for p, st, _ in sc.block_updates[bm2:]),
+                _rem(2.0),
+            )
+            moved_egg = sc.pump_until(
+                lambda: any(
+                    name == "minecraft:dragon_egg"
+                    and p != (ex, ey, ez)
+                    and abs(p[0] - ex) <= 15
+                    and abs(p[1] - ey) <= 7
+                    and abs(p[2] - ez) <= 15
+                    for p, _, name in sc.block_updates[bm2:]
+                ),
+                _rem(2.0),
+            )
+            if not origin_air or not moved_egg:
+                return False, f"origin_air={origin_air}, egg_teleported_nearby={moved_egg}"
+            # Also verify Vanilla DragonEggBlock.attack (survival left-click START_DESTROY_BLOCK)
+            # teleports the egg rather than mining it.
+            bm3 = len(sc.block_updates)
+            sc.console(f"execute in minecraft:the_end run setblock {ex} {ey} {ez} minecraft:dragon_egg")
+            sc.pump_until(
+                lambda: any(p == (ex, ey, ez) and nm == "minecraft:dragon_egg" for p, _, nm in sc.block_updates[bm3:]),
+                _rem(2.0),
+            )
+            sc.move(ex - 1.5, float(ey), ez + 0.5, True)
+            sc.look_at(ex + 0.5, ey + 0.5, ez + 0.5)
+            bm4 = len(sc.block_updates)
+            sc.player_action(0, (ex, ey, ez), face=1)
+            atk_air = sc.pump_until(
+                lambda: any(p == (ex, ey, ez) and st in sc.reg.air_ids for p, st, _ in sc.block_updates[bm4:]),
+                _rem(2.5),
+            )
+            if not atk_air:
+                return False, "left-click (DragonEggBlock.attack) did not teleport dragon_egg"
+            return True, ""
+
+        checks.append(_run_subcheck("dragon_respawn_crystals", _dragon_respawn_crystals))
+        checks.append(_run_subcheck("dragon_egg_teleport", _dragon_egg_tp))
+        checks.append(_run_subcheck("end_gateway_pearl_teleport", _gateway_pearl))
+    finally:
+        sc.ensure_overworld((bx + 0.5, float(by), bz + 0.5))
+        sc.move(bx + 0.5, float(by), bz + 0.5, True)
+        sc.restore_vitals()
+    return checks
+
+
+# ---------------------------------------------------------------------------
+# Act 14: Wither Build/Bossbar/Nether Star & Beacon Pyramid/Effect
+# ---------------------------------------------------------------------------
+
+def act_wither_and_beacon(sc: SurvivalClient, anchor: tuple[int, int, int], deadline: float) -> list[dict[str, Any]]:
+    bx, by, bz = anchor
+    sc.ensure_overworld((bx + 0.5, float(by), bz + 0.5))
+    sc.prepare_survival_pad(anchor)
+    sc.console(["clear @a", "difficulty normal", "kill @e[type=minecraft:wither]"])
+    sc.restore_vitals()
+    checks: list[dict[str, Any]] = []
+
+    def _rem(cap: float) -> float:
+        return min(cap, max(0.5, deadline - time.monotonic()))
+
+    wither_eid: list[int] = []
+    wither_pos: list[tuple[float, float, float]] = []
+
+    def _wither_summon() -> tuple[bool, str]:
+        wx, wy, wz = bx + 3, by, bz
+        bm = len(sc.block_updates)
+        sc.console([
+            f"fill {wx - 2} {wy} {wz - 1} {wx + 2} {wy + 3} {wz + 1} minecraft:air",
+            f"setblock {wx} {wy} {wz} minecraft:soul_sand",
+            f"setblock {wx} {wy + 1} {wz} minecraft:soul_sand",
+            f"setblock {wx - 1} {wy + 1} {wz} minecraft:soul_sand",
+            f"setblock {wx + 1} {wy + 1} {wz} minecraft:soul_sand",
+            f"setblock {wx - 1} {wy + 2} {wz} minecraft:wither_skeleton_skull",
+            f"setblock {wx} {wy + 2} {wz} minecraft:wither_skeleton_skull",
+        ])
+        sc.wait_blocks([(wx, wy + 2, wz), (wx + 1, wy + 1, wz)], bm, 2.5)
+        sc.give_item("minecraft:wither_skeleton_skull", "minecraft:wither_skeleton_skull", 1)
+        sc.hold_item("minecraft:wither_skeleton_skull")
+        sc.move(wx + 0.5, float(wy), wz - 2.0, True)
+        am = len(sc.add_entities)
+        boss_m = len(sc.boss_events)
+        sc.look_at(wx + 1.5, wy + 2.0, wz + 0.5)
+        sc.use_item_on((wx + 1, wy + 1, wz), face=1)
+        spawned = sc.pump_until(
+            lambda: any(e["name"] == "minecraft:wither" for e in sc.add_entities[am:]),
+            _rem(3.0),
+        )
+        if spawned:
+            w = next(e for e in reversed(sc.add_entities[am:]) if e["name"] == "minecraft:wither")
+            wither_eid[:] = [w["eid"]]
+            wither_pos[:] = [(w["x"], w["y"], w["z"])]
+        boss_ok = sc.pump_until(
+            lambda: any(
+                ev["action"] == 0 and "wither" in (ev.get("title") or "").lower()
+                for ev in sc.boss_events[boss_m:]
+            ),
+            _rem(3.0),
+        )
+        if not spawned or not boss_ok:
+            return False, f"wither_spawned={spawned}, wither_bossbar={boss_ok}, boss_titles={[e.get('title') for e in sc.boss_events[boss_m:] if e['action'] == 0]}"
+        return True, ""
+
+    def _wither_kill_star() -> tuple[bool, str]:
+        if not wither_eid:
+            return False, "no wither entity spawned to kill"
+        weid = wither_eid[0]
+        before_star = sc.total_inv_count("minecraft:nether_star")
+        rm = len(sc.removed_eids)
+        am = len(sc.add_entities)
+        # /kill uses genericKill damage, bypassing the 220-tick invulnerable spawn buildup.
+        sc.console("kill @e[type=minecraft:wither]")
+        removed = sc.pump_until(lambda: weid in sc.removed_eids[rm:], _rem(3.0))
+        dropped = sc.pump_until(
+            lambda: any(e["name"] == "minecraft:item" for e in sc.add_entities[am:]),
+            _rem(3.0),
+        )
+        if dropped:
+            sc.pump_for(0.35)
+            item_e = next(e for e in reversed(sc.add_entities[am:]) if e["name"] == "minecraft:item")
+            ix, iy, iz = sc.entity_pos.get(item_e["eid"], (item_e["x"], item_e["y"], item_e["z"]))
+            tm = len(sc.teleports)
+            sc.console(f"tp @a {ix} {iy} {iz}")
+            sc.pump_until(lambda: len(sc.teleports) > tm, 1.5)
+            sc.move(ix, iy, iz, True)
+        elif wither_pos:
+            wx, wy, wz = wither_pos[0]
+            tm = len(sc.teleports)
+            sc.console(f"tp @a {wx} {wy} {wz}")
+            sc.pump_until(lambda: len(sc.teleports) > tm, 1.5)
+            sc.move(wx, wy, wz, True)
+        got_star = sc.pump_until(
+            lambda: sc.total_inv_count("minecraft:nether_star") > before_star,
+            _rem(3.0),
+        )
+        if not removed or not dropped or not got_star:
+            return False, f"wither_removed={removed}, item_dropped={dropped}, nether_star_picked={got_star}"
+        return True, ""
+
+    def _beacon_pyramid() -> tuple[bool, str]:
+        sc.prepare_survival_pad(anchor)
+        sc.console(["clear @a", "effect clear @a"])
+        bcx, bcy, bcz = bx - 3, by + 1, bz
+        bm = len(sc.block_updates)
+        sc.console([
+            f"fill {bcx - 1} {bcy - 1} {bcz - 1} {bcx + 1} {bcy - 1} {bcz + 1} minecraft:iron_block",
+            f"fill {bcx - 1} {bcy} {bcz - 1} {bcx + 1} {bcy + 2} {bcz + 1} minecraft:air",
+            f"fill {bcx} {bcy + 1} {bcz} {bcx} {bcy + 64} {bcz} minecraft:air",
+            f"setblock {bcx} {bcy} {bcz} minecraft:beacon",
+        ])
+        sc.wait_blocks([(bcx, bcy, bcz), (bcx, bcy - 1, bcz)], bm, 2.5)
+        ingot_slot = sc.give_item("minecraft:iron_ingot", "minecraft:iron_ingot", 1)
+        sc.move(bcx + 1.5, float(by), bcz + 0.5, True)
+        sc.look_at(bcx + 0.5, bcy + 0.5, bcz + 0.5)
+        win = sc.open_station((bcx, bcy, bcz), "minecraft:beacon")
+        haste_id = sc.reg.effect_id("minecraft:haste")
+        try:
+            # BeaconMenu has 1 payment slot (slot 0); player inventory starts at offset 1.
+            if not sc.move_item_in_window(win, ingot_slot, 1, 0):
+                return False, "failed to move iron_ingot into beacon payment slot 0"
+            # Vanilla BeaconBlockEntity.tick recomputes pyramid level every 80 ticks (4.0s).
+            lvl_ok = sc.pump_until(
+                lambda: sc.window_data[win].get(0, 0) >= 1,
+                _rem(6.0),
+            )
+            if not lvl_ok:
+                return False, f"beacon pyramid power_level (ContainerData 0) never >= 1 (data={sc.window_data[win]})"
+            em = len(sc.mob_effects)
+            sc.set_beacon(haste_id, None)
+            paid = sc.pump_until(
+                lambda: sc.window_slots[win].get(0, {}).get("count", 0) == 0,
+                _rem(2.0),
+            )
+            sc.close_window(win)
+            sc.pump_for(0.1)
+            eff_ok = sc.pump_until(
+                lambda: any(
+                    e["eid"] == sc.player_eid and e["effect_id"] == haste_id
+                    for e in sc.mob_effects[em:]
+                ),
+                _rem(6.5),
+            )
+            if not paid or not eff_ok:
+                return False, f"payment_consumed={paid}, haste_applied={eff_ok}, effects={[(sc.reg.effect_name(e['effect_id']), e['duration']) for e in sc.mob_effects[em:]]}"
+            return True, ""
+        finally:
+            sc.close_window(win)
+            sc.pump_for(0.1)
+
+    try:
+        checks.append(_run_subcheck("wither_summon_and_bossbar", _wither_summon))
+        checks.append(_run_subcheck("wither_kill_nether_star", _wither_kill_star))
+        checks.append(_run_subcheck("beacon_pyramid_effect", _beacon_pyramid))
+    finally:
+        sc.console("kill @e[type=minecraft:wither]")
+        sc.restore_vitals()
+    return checks
+
+
+# ---------------------------------------------------------------------------
+# Act 15: Redstone Circuits (Sticky Piston, Repeater, Comparator, Observer+Dispenser, Hopper)
+# ---------------------------------------------------------------------------
+
+def act_redstone_circuits(sc: SurvivalClient, anchor: tuple[int, int, int], deadline: float) -> list[dict[str, Any]]:
+    bx, by, bz = anchor
+    sc.ensure_overworld((bx + 0.5, float(by), bz + 0.5))
+    sc.console(["clear @a", "gamemode survival @a"])
+    sc.restore_vitals()
+    checks: list[dict[str, Any]] = []
+
+    def _rem(cap: float) -> float:
+        return min(cap, max(0.5, deadline - time.monotonic()))
+
+    def _make_pad(cz: int) -> None:
+        bm = len(sc.block_updates)
+        sc.console([
+            f"fill {bx - 4} {by - 1} {cz - 2} {bx + 5} {by - 1} {cz + 2} minecraft:stone",
+            f"fill {bx - 4} {by} {cz - 2} {bx + 5} {by + 4} {cz + 2} minecraft:air",
+        ])
+        sc.wait_blocks([(bx, by - 1, cz)], bm, 2.0)
+        tm = len(sc.teleports)
+        sc.console(f"tp @a {bx + 0.5} {float(by)} {cz - 1.5}")
+        sc.pump_until(lambda: len(sc.teleports) > tm, 2.0)
+        sc.move(bx + 0.5, float(by), cz - 1.5, True)
+
+    def _sticky_piston() -> tuple[bool, str]:
+        cz = bz - 16
+        _make_pad(cz)
+        lever = (bx - 1, by, cz)
+        piston = (bx, by, cz)
+        block_a = (bx + 1, by, cz)
+        block_b = (bx + 2, by, cz)
+        bm = len(sc.block_updates)
+        sc.console([
+            f"setblock {lever[0]} {lever[1]} {lever[2]} minecraft:lever[face=floor,facing=north,powered=false]",
+            f"setblock {piston[0]} {piston[1]} {piston[2]} minecraft:sticky_piston[facing=east,extended=false]",
+            f"setblock {block_a[0]} {block_a[1]} {block_a[2]} minecraft:stone",
+            f"setblock {block_b[0]} {block_b[1]} {block_b[2]} minecraft:air",
+        ])
+        sc.wait_blocks([lever, piston, block_a], bm, 2.0)
+        sc.pump_for(0.2)
+        bm_on = len(sc.block_updates)
+        sc.look_at(lever[0] + 0.5, lever[1] + 0.2, lever[2] + 0.5)
+        sc.use_item_on(lever, face=1)
+        ext_ok = sc.pump_until(
+            lambda: any(
+                p == piston and name == "minecraft:sticky_piston" and sc.reg.block_props(st).get("extended") == "true"
+                for p, st, name in sc.block_updates[bm_on:]
+            ),
+            _rem(2.0),
+        )
+        pushed_ok = sc.pump_until(
+            lambda: any(p == block_b and name == "minecraft:stone" for p, _, name in sc.block_updates[bm_on:]),
+            _rem(2.0),
+        )
+        if not ext_ok or not pushed_ok:
+            return False, f"extended={ext_ok}, stone_pushed={pushed_ok}"
+        bm_off = len(sc.block_updates)
+        sc.use_item_on(lever, face=1)
+        ret_ok = sc.pump_until(
+            lambda: any(
+                p == piston and name == "minecraft:sticky_piston" and sc.reg.block_props(st).get("extended") == "false"
+                for p, st, name in sc.block_updates[bm_off:]
+            ),
+            _rem(2.0),
+        )
+        pulled_ok = sc.pump_until(
+            lambda: any(p == block_a and name == "minecraft:stone" for p, _, name in sc.block_updates[bm_off:])
+            and any(p == block_b and st in sc.reg.air_ids for p, st, _ in sc.block_updates[bm_off:]),
+            _rem(2.0),
+        )
+        if not ret_ok or not pulled_ok:
+            return False, f"retracted={ret_ok}, stone_pulled_back={pulled_ok}"
+        return True, ""
+
+    def _repeater_delay() -> tuple[bool, str]:
+        cz = bz - 8
+        _make_pad(cz)
+        lever = (bx - 2, by, cz)
+        wire = (bx - 1, by, cz)
+        rep = (bx, by, cz)
+        lamp = (bx + 1, by, cz)
+        bm = len(sc.block_updates)
+        sc.console([
+            f"setblock {lever[0]} {lever[1]} {lever[2]} minecraft:lever[face=floor,facing=west,powered=false]",
+            f"setblock {wire[0]} {wire[1]} {wire[2]} minecraft:redstone_wire",
+            # DiodeBlock facing points toward input (west), outputting east into lamp.
+            f"setblock {rep[0]} {rep[1]} {rep[2]} minecraft:repeater[facing=west,delay=4,powered=false]",
+            f"setblock {lamp[0]} {lamp[1]} {lamp[2]} minecraft:redstone_lamp[lit=false]",
+        ])
+        sc.wait_blocks([lever, wire, rep, lamp], bm, 2.0)
+        sc.pump_for(0.2)
+        bm_on = len(sc.block_updates)
+        t_on = time.monotonic()
+        sc.look_at(lever[0] + 0.5, lever[1] + 0.2, lever[2] + 0.5)
+        sc.use_item_on(lever, face=1)
+        lit_on = sc.pump_until(
+            lambda: any(
+                p == lamp and name == "minecraft:redstone_lamp" and sc.reg.block_props(st).get("lit") == "true"
+                for p, st, name in sc.block_updates[bm_on:]
+            ),
+            _rem(2.5),
+        )
+        delay_s = time.monotonic() - t_on
+        if not lit_on:
+            return False, f"repeater delay=4 did not light lamp (elapsed={delay_s:.2f}s)"
+        # Vanilla delay=4 is 8 game ticks (0.40s); guard against instant 0-tick bypass.
+        if delay_s < 0.25:
+            return False, f"lamp lit too quickly for delay=4 ({delay_s:.3f}s < 0.25s)"
+        bm_off = len(sc.block_updates)
+        sc.use_item_on(lever, face=1)
+        lit_off = sc.pump_until(
+            lambda: any(
+                p == lamp and name == "minecraft:redstone_lamp" and sc.reg.block_props(st).get("lit") == "false"
+                for p, st, name in sc.block_updates[bm_off:]
+            ),
+            _rem(2.5),
+        )
+        if not lit_off:
+            return False, "lamp did not turn lit=false after repeater unpowered"
+        return True, f"delay_s={delay_s:.2f}"
+
+    def _comparator_read() -> tuple[bool, str]:
+        cz = bz
+        _make_pad(cz)
+        chest = (bx - 1, by, cz)
+        comp = (bx, by, cz)
+        wire = (bx + 1, by, cz)
+        bm = len(sc.block_updates)
+        sc.console([
+            "clear @a",
+            f"setblock {chest[0]} {chest[1]} {chest[2]} minecraft:chest",
+            # DiodeBlock facing points toward input chest (west), outputting east to wire.
+            f"setblock {comp[0]} {comp[1]} {comp[2]} minecraft:comparator[facing=west,mode=compare,powered=false]",
+            f"setblock {wire[0]} {wire[1]} {wire[2]} minecraft:redstone_wire",
+        ])
+        sc.wait_blocks([chest, comp, wire], bm, 2.0)
+        cobble_slot = sc.give_item("minecraft:cobblestone", "minecraft:cobblestone", 64)
+        bm_in = len(sc.block_updates)
+        sc.look_at(chest[0] + 0.5, chest[1] + 0.5, chest[2] + 0.5)
+        win = sc.open_station(chest, "minecraft:generic_9x3")
+        try:
+            if not sc.move_item_in_window(win, cobble_slot, 27, 0):
+                return False, "failed to deposit cobblestone stack into chest"
+        finally:
+            sc.close_window(win)
+            sc.pump_for(0.1)
+        comp_on = sc.pump_until(
+            lambda: any(
+                p == comp and name == "minecraft:comparator" and sc.reg.block_props(st).get("powered") == "true"
+                for p, st, name in sc.block_updates[bm_in:]
+            ),
+            _rem(2.0),
+        )
+        wire_power = 0
+
+        def _wire_powered() -> bool:
+            nonlocal wire_power
+            for p, st, name in reversed(sc.block_updates[bm_in:]):
+                if p == wire and name == "minecraft:redstone_wire":
+                    wire_power = int(sc.reg.block_props(st).get("power", "0"))
+                    return wire_power > 0
+            return False
+
+        wire_ok = sc.pump_until(_wire_powered, _rem(2.0))
+        if not comp_on or not wire_ok:
+            return False, f"comparator_powered={comp_on}, wire_power={wire_power}"
+        return True, f"wire_power={wire_power}"
+
+    def _observer_dispenser() -> tuple[bool, str]:
+        cz = bz + 8
+        _make_pad(cz)
+        lever = (bx - 1, by, cz)
+        obs = (bx, by, cz)
+        disp = (bx + 1, by, cz)
+        bm = len(sc.block_updates)
+        sc.console([
+            "clear @a",
+            f"setblock {lever[0]} {lever[1]} {lever[2]} minecraft:lever[face=floor,facing=west,powered=false]",
+            # Observer facing west watches lever at bx-1 and outputs pulse east into dispenser.
+            f"setblock {obs[0]} {obs[1]} {obs[2]} minecraft:observer[facing=west,powered=false]",
+            f"setblock {disp[0]} {disp[1]} {disp[2]} minecraft:dispenser[facing=east,triggered=false]",
+            f"fill {bx + 2} {by} {cz} {bx + 5} {by} {cz} minecraft:air",
+        ])
+        sc.wait_blocks([lever, obs, disp], bm, 2.0)
+        arrow_slot = sc.give_item("minecraft:arrow", "minecraft:arrow", 4)
+        sc.look_at(disp[0] + 0.5, disp[1] + 0.5, disp[2] + 0.5)
+        win = sc.open_station(disp, "minecraft:generic_3x3")
+        try:
+            if not sc.move_item_in_window(win, arrow_slot, 9, 0):
+                return False, "failed to load arrows into dispenser slot 0"
+        finally:
+            sc.close_window(win)
+            sc.pump_for(0.15)
+        am = len(sc.add_entities)
+        sc.look_at(lever[0] + 0.5, lever[1] + 0.2, lever[2] + 0.5)
+        sc.use_item_on(lever, face=1)
+        fired = sc.pump_until(
+            lambda: any(e["name"] == "minecraft:arrow" for e in sc.add_entities[am:]),
+            _rem(2.5),
+        )
+        if not fired:
+            return False, "observer pulse did not trigger dispenser to fire minecraft:arrow"
+        return True, ""
+
+    def _hopper_transfer() -> tuple[bool, str]:
+        cz = bz + 16
+        _make_pad(cz)
+        bot = (bx, by, cz)
+        hop = (bx, by + 1, cz)
+        top = (bx, by + 2, cz)
+        bm = len(sc.block_updates)
+        sc.console([
+            "clear @a",
+            f"setblock {bot[0]} {bot[1]} {bot[2]} minecraft:chest",
+            f"setblock {hop[0]} {hop[1]} {hop[2]} minecraft:hopper[facing=down]",
+            f"setblock {top[0]} {top[1]} {top[2]} minecraft:chest",
+        ])
+        sc.wait_blocks([bot, hop, top], bm, 2.0)
+        ingot_slot = sc.give_item("minecraft:iron_ingot", "minecraft:iron_ingot", 4)
+        sc.look_at(top[0] + 0.5, top[1] + 0.5, top[2] + 0.5)
+        win_top = sc.open_station(top, "minecraft:generic_9x3")
+        try:
+            if not sc.move_item_in_window(win_top, ingot_slot, 27, 0):
+                return False, "failed to deposit iron_ingot into top chest"
+        finally:
+            sc.close_window(win_top)
+        # Wait >16 game ticks (0.8s) so items transfer top chest -> hopper -> bottom chest.
+        sc.pump_for(2.0)
+        sc.look_at(bot[0] + 0.5, bot[1] + 0.5, bot[2] + 0.5)
+        win_bot = sc.open_station(bot, "minecraft:generic_9x3")
+        try:
+            bot_count = sum(
+                st["count"] for s, st in sc.window_slots[win_bot].items()
+                if 0 <= s < 27 and st["name"] == "minecraft:iron_ingot"
+            )
+        finally:
+            sc.close_window(win_bot)
+            sc.pump_for(0.1)
+        if bot_count < 1:
+            sc.look_at(hop[0] + 0.5, hop[1] + 0.5, hop[2] + 0.5)
+            win_hop = sc.open_station(hop, "minecraft:hopper")
+            try:
+                hop_count = sum(
+                    st["count"] for s, st in sc.window_slots[win_hop].items()
+                    if 0 <= s < 5 and st["name"] == "minecraft:iron_ingot"
+                )
+            finally:
+                sc.close_window(win_hop)
+                sc.pump_for(0.1)
+            return False, f"bottom_chest iron_ingot={bot_count}, hopper={hop_count} after 2.0s"
+        return True, f"bottom_chest={bot_count}"
+
+    checks.append(_run_subcheck("sticky_piston_push_pull", _sticky_piston))
+    checks.append(_run_subcheck("repeater_delay_lamp", _repeater_delay))
+    checks.append(_run_subcheck("comparator_container_read", _comparator_read))
+    checks.append(_run_subcheck("observer_dispenser_arrow", _observer_dispenser))
+    checks.append(_run_subcheck("hopper_transfer", _hopper_transfer))
+    return checks
+
+
+# ---------------------------------------------------------------------------
 # Act 11: Wire Protocol & Audio Audit (Sound, SoundEntity, LevelEvent, state_id)
 # ---------------------------------------------------------------------------
 
@@ -2719,6 +3668,10 @@ ACT_FUNCS: dict[str, Callable[[SurvivalClient, tuple[int, int, int], float], lis
     "workstations_extended": act_workstations_extended,
     "world_interactions": act_world_interactions,
     "pets_vehicles_nether_extras": act_pets_vehicles_nether_extras,
+    "raid": act_raid,
+    "end_gateway_dragon_respawn": act_end_gateway_dragon_respawn,
+    "wither_and_beacon": act_wither_and_beacon,
+    "redstone_circuits": act_redstone_circuits,
     "wire_protocol_audio_audit": act_wire_protocol_audio_audit,
 }
 
@@ -2795,6 +3748,9 @@ def run_qa(server_bin: pathlib.Path, acts: list[str], act_timeout: float, as_jso
     reg = Registries()
     results: list[dict[str, Any]] = []
     parse_errors: list[str] = []
+    disconnect_reason: str | None = None
+    proc_rc_before_stop: int | None = None
+    stderr_lines: list[str] = []
     with tempfile.TemporaryDirectory(prefix="megu-survival-qa-") as td_str:
         td = pathlib.Path(td_str)
         for name in ("assets", "datapacks", "config_packets.bin"):
@@ -2812,7 +3768,6 @@ def run_qa(server_bin: pathlib.Path, acts: list[str], act_timeout: float, as_jso
             stderr=subprocess.PIPE,
             text=True,
         )
-        stderr_lines: list[str] = []
         stderr_t = threading.Thread(
             target=lambda: stderr_lines.extend(proc.stderr or ()),
             daemon=True,
@@ -2835,7 +3790,8 @@ def run_qa(server_bin: pathlib.Path, acts: list[str], act_timeout: float, as_jso
             for idx, act_name in enumerate(acts):
                 anchor = (base_anchor[0] + idx * 16, base_anchor[1], base_anchor[2])
                 t_act = time.monotonic()
-                deadline = t_act + act_timeout
+                eff_timeout = max(act_timeout, ACT_MIN_TIMEOUTS.get(act_name, 0.0))
+                deadline = t_act + eff_timeout
                 try:
                     checks = ACT_FUNCS[act_name](sc, anchor, deadline)
                 except Exception as exc:
@@ -2849,6 +3805,8 @@ def run_qa(server_bin: pathlib.Path, acts: list[str], act_timeout: float, as_jso
                     "checks": checks,
                 })
             parse_errors = list(sc.parse_errors)
+            disconnect_reason = sc.disconnect_reason
+            proc_rc_before_stop = proc.poll()
         finally:
             if sc is not None:
                 try:
@@ -2866,9 +3824,20 @@ def run_qa(server_bin: pathlib.Path, acts: list[str], act_timeout: float, as_jso
 
     overall_ok = all(r["ok"] for r in results) and len(parse_errors) == 0
     if as_json:
-        print(json.dumps({"ok": overall_ok, "acts": results, "parse_errors": parse_errors}, indent=2))
+        out: dict[str, Any] = {"ok": overall_ok, "acts": results, "parse_errors": parse_errors}
+        if not overall_ok:
+            out["disconnect_reason"] = disconnect_reason
+            out["server_rc"] = proc_rc_before_stop
+            out["stderr_tail"] = "".join(stderr_lines)[-1200:]
+        print(json.dumps(out, indent=2))
     else:
         print_table(results, parse_errors)
+        if not overall_ok:
+            if disconnect_reason or proc_rc_before_stop is not None:
+                print(f"DIAGNOSTICS: disconnect_reason={disconnect_reason!r} server_rc={proc_rc_before_stop}")
+            tail = "".join(stderr_lines)[-1200:].strip()
+            if tail:
+                print(f"SERVER STDERR TAIL:\n{tail}")
     return 0 if overall_ok else 1
 
 
@@ -2883,7 +3852,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--acts",
         default=None,
-        help="Comma-separated subset of acts (names or act1..act11; act7 aliases act11)",
+        help="Comma-separated subset of acts (names or act1..act15; act7 aliases act11)",
     )
     ap.add_argument("--json", action="store_true", help="Emit structured JSON report")
     ap.add_argument("--timeout", type=float, default=25.0, help="Per-act timeout in seconds")

@@ -773,7 +773,15 @@ fn play_c2s_world_interaction_inner(
                         || item_to_name(held.0)
                             .is_none_or(item_can_attack_block_in_creative);
                     let current_tick = TICK_IDX.load(Ordering::Relaxed);
-                    if creative_may_attack && status == 0 && (gm_creative || instant) {
+                    // `DragonEggBlock.attack`: survival/adventure left-click teleports
+                    // the egg immediately instead of starting a dig.
+                    if status == 0
+                        && !gm_creative
+                        && block_registry::breg()
+                            .is_some_and(|reg| reg.name_of(old) == "minecraft:dragon_egg")
+                    {
+                        teleport_dragon_egg(dim, x, y, z, old);
+                    } else if creative_may_attack && status == 0 && (gm_creative || instant) {
                         break_now = true;
                     } else if let Some(t) = req {
                         if status == 0 {
@@ -867,7 +875,12 @@ fn play_c2s_world_interaction_inner(
                 // `ServerPlayerGameMode.handleBlockBreakAction`).
                 if break_cancelled {
                     ac_resync_block(&me, dim, (x, y, z));
-                } else if !break_now && !dig_started && !delayed_scheduled && old != 0 {
+                } else if !break_now
+                    && !dig_started
+                    && !delayed_scheduled
+                    && old != 0
+                    && block_at_dim(dim, x, y, z) == old
+                {
                     note_block_update_dim(dim, x, y, z, old);
                 }
                 if break_now {

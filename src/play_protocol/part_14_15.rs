@@ -509,6 +509,8 @@ fn live_end_dragon_fight_controller(
             ),
             None => EndDragonFightController::new(seed, portal_y),
         });
+    } else if let Some(fight) = slot.as_mut() {
+        fight.set_portal_y(live_dragon_portal_y(DimId::End));
     }
     slot
 }
@@ -585,6 +587,10 @@ fn live_end_dragon_fight_arrival() {
 /// live dragon entity. The combat behavior owns damage/death rewards; this
 /// controller owns fight state, crystal inventory and respawn sequencing.
 fn live_end_dragon_fight_tick() {
+    let end_present = client_snapshot().iter().any(|c| *c.dim_guard() == DimId::End);
+    if !end_present && end_dragon_fight_controller().lock_unpoison().is_none() {
+        return;
+    }
     let dragon = mobs()
         .lock_unpoison()
         .iter()
@@ -600,23 +606,22 @@ fn live_end_dragon_fight_tick() {
         let (x, y, z, ..) = *mob.pos.lock_unpoison();
         [x, y, z]
     });
-    let mut killed = false;
+    let mut killed_reward = None;
     let events = {
         let mut slot = live_end_dragon_fight_controller();
         let Some(fight) = slot.as_mut() else { return };
         if fight.dragon_alive() && dragon.is_none() && end_dragon_fight_live_seen().swap(false, Ordering::Relaxed) {
-            fight.on_dragon_killed();
-            killed = true;
+            killed_reward = Some(fight.on_dragon_killed());
         }
         fight.tick(dragon_pos.unwrap_or([0.0, 128.0, 0.0]))
     };
-    apply_end_dragon_fight_events(events);
-    if killed {
-        let slot = live_end_dragon_fight_controller();
-        if let Some(fight) = slot.as_ref() {
+    if let Some(reward) = killed_reward {
+        materialize_end_exit_portal_rewards(reward.dragon_egg.is_some(), reward.xp);
+        if let Some(fight) = live_end_dragon_fight_controller().as_ref() {
             persist_end_dragon_fight(fight);
         }
     }
+    apply_end_dragon_fight_events(events);
 }
 
 /// Upper bound for transient use-item sessions; normal entries are consumed

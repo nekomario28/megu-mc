@@ -2422,12 +2422,9 @@ impl VanillaContainerTextureId {
         }
     }
 
-    /// Vanilla menu registry ID to background mapping; `u32::MAX` is
-    /// the client's window-0 player inventory screen.
-    ///
-    /// Menu 17 is `None` on purpose: `LecternScreen` is a
-    /// `BookViewScreen`, so it paints the 192×192 `book.png` page frame and
-    /// *no* container panel — the jar has no `container/lectern.png`.
+    /// Vanilla menu registry ID (`0..=24`), mount sentinel (`1000..=1005`), or
+    /// `u32::MAX` (window-0 player inventory). Menu 17 (`LecternScreen`) is
+    /// `None` on purpose: it paints the 192×192 `book.png` page frame.
     pub const fn for_menu_id(menu_id: u32) -> Option<Self> {
         match menu_id {
             0..=5 => Some(Self::Generic54),
@@ -2449,6 +2446,8 @@ impl VanillaContainerTextureId {
             22 => Some(Self::Smoker),
             23 => Some(Self::CartographyTable),
             24 => Some(Self::Stonecutter),
+            crate::container_screen::MOUNT_MENU_ID_BASE
+                ..=crate::container_screen::MOUNT_MENU_ID_MAX => Some(Self::Horse),
             u32::MAX => Some(Self::Inventory),
             _ => None,
         }

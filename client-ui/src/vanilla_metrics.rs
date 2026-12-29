@@ -786,34 +786,52 @@ pub const fn enchant_cost_x(row: usize, text_w: i32) -> i32 {
 // Beacon (`BeaconScreen`)
 // ---------------------------------------------------------------------------
 
-/// Left column's x inside the `230 × 219` beacon panel.
-pub const BEACON_CELL_X: i32 = 24;
-/// First power row's y — the four `BeaconBlockEntity.BEACON_EFFECTS` tiers
-/// stack from here.
-pub const BEACON_CELL_Y: i32 = 54;
-/// Horizontal distance between the primary (left) and secondary (right)
-/// power columns.
-pub const BEACON_CELL_COL_PITCH: i32 = 48;
-/// Vertical distance between two pyramid tiers.
-pub const BEACON_CELL_ROW_PITCH: i32 = 18;
-/// Power cell width.
-pub const BEACON_CELL_W: i32 = 44;
-/// Power cell height.
-pub const BEACON_CELL_H: i32 = 14;
+/// `BeaconScreen.BeaconScreenButton` edge (`22 × 22`) — every power button as
+/// well as Confirm and Cancel shares this square sprite frame.
+pub const BEACON_CELL_W: i32 = 22;
+/// Height of one `BeaconScreenButton`.
+pub const BEACON_CELL_H: i32 = 22;
+/// Inset of the 18×18 `mob_effect/*` / `confirm` / `cancel` icon inside the
+/// 22×22 button frame (`BeaconScreen.renderIcon`: `x + 2, y + 2, 18, 18`).
+pub const BEACON_ICON_INSET: i32 = 2;
+/// Edge of the icon drawn inside every beacon button.
+pub const BEACON_ICON_SIZE: i32 = 18;
+/// Leftmost primary button x (for compatibility with row callers).
+pub const BEACON_CELL_X: i32 = 53;
+/// First primary tier's y (`BeaconScreen.init`: `topPos + 22`).
+pub const BEACON_CELL_Y: i32 = 22;
+/// Horizontal pitch between two 22 px beacon buttons (`22 + 2`).
+pub const BEACON_CELL_COL_PITCH: i32 = 24;
+/// Vertical pitch between primary pyramid tiers (`BeaconScreen.init`: `25`).
+pub const BEACON_CELL_ROW_PITCH: i32 = 25;
 
-/// Panel-local origin of the power cell for pyramid `tier` (`1..=4`) in
-/// `column` (`0` = primary, `1` = secondary).
+/// Panel-local origin of one `BeaconScreen.init` power button (`22 × 22`) for
+/// pyramid `tier` (`1..=4`) and `column` (`0..=1`), aligned pixel-for-pixel
+/// with `textures/gui/container/beacon.png`:
+/// - Primary tiers 1–2 (2 buttons, centered at `x = 76`): `(53, 22)`, `(77, 22)`,
+///   `(53, 47)`, `(77, 47)`.
+/// - Primary tier 3 (1 button, centered at `x = 76`): `(65, 72)`.
+/// - Secondary tier 4 (2 buttons, centered at `x = 167`): `(144, 47)`, `(168, 47)`.
 pub const fn beacon_cell_origin(tier: i16, column: i16) -> (i32, i32) {
-    (
-        BEACON_CELL_X + BEACON_CELL_COL_PITCH * column as i32,
-        BEACON_CELL_Y + BEACON_CELL_ROW_PITCH * (tier as i32 - 1),
-    )
+    match (tier, column) {
+        (1, 0) => (53, 22),
+        (1, 1) => (77, 22),
+        (2, 0) => (53, 47),
+        (2, 1) => (77, 47),
+        (3, 0) => (65, 72),
+        (4, 0) => (144, 47),
+        (4, 1) => (168, 47),
+        _ => (
+            BEACON_CELL_X + BEACON_CELL_COL_PITCH * column as i32,
+            BEACON_CELL_Y + BEACON_CELL_ROW_PITCH * (tier as i32 - 1),
+        ),
+    }
 }
 
-/// `BeaconScreen`'s confirm (`container/beacon/confirm`) cell, bottom right.
-pub const BEACON_CONFIRM_CELL: (i32, i32, i32, i32) = (158, 72, 30, 14);
-/// `BeaconScreen`'s cancel (`container/beacon/cancel`) cell, below confirm.
-pub const BEACON_CANCEL_CELL: (i32, i32, i32, i32) = (158, 90, 30, 14);
+/// `BeaconScreen.init`: `BeaconConfirmButton(leftPos + 164, topPos + 107)`, 22×22.
+pub const BEACON_CONFIRM_CELL: (i32, i32, i32, i32) = (164, 107, 22, 22);
+/// `BeaconScreen.init`: `BeaconCancelButton(leftPos + 190, topPos + 107)`, 22×22.
+pub const BEACON_CANCEL_CELL: (i32, i32, i32, i32) = (190, 107, 22, 22);
 
 #[cfg(test)]
 mod tests {
@@ -1139,18 +1157,25 @@ mod tests {
 
     #[test]
     fn beacon_cells_are_the_two_column_tier_grid() {
-        // `BeaconBlockEntity.BEACON_EFFECTS`'s four tiers, two columns.
-        assert_eq!(beacon_cell_origin(1, 0), (24, 54));
-        assert_eq!(beacon_cell_origin(1, 1), (72, 54));
-        assert_eq!(beacon_cell_origin(2, 0), (24, 72));
-        assert_eq!(beacon_cell_origin(2, 1), (72, 72));
-        assert_eq!(beacon_cell_origin(3, 0), (24, 90));
-        assert_eq!(beacon_cell_origin(4, 0), (24, 108));
-        assert_eq!(beacon_cell_origin(4, 1), (72, 108));
-        // No two cells collide, and the footer pair clears the last row.
-        assert_eq!(BEACON_CELL_Y + BEACON_CELL_ROW_PITCH * 4, 126);
-        assert_eq!(BEACON_CONFIRM_CELL.1, 72);
-        const { assert!(BEACON_CELL_W + BEACON_CELL_X <= BEACON_CELL_X + BEACON_CELL_COL_PITCH) };
-        assert_eq!(BEACON_CANCEL_CELL.1, BEACON_CONFIRM_CELL.1 + 18);
+        // `BeaconScreen.init` exact 22×22 coordinates aligned to `beacon.png`.
+        assert_eq!(BEACON_CELL_W, 22);
+        assert_eq!(BEACON_CELL_H, 22);
+        assert_eq!(beacon_cell_origin(1, 0), (53, 22));
+        assert_eq!(beacon_cell_origin(1, 1), (77, 22));
+        assert_eq!(beacon_cell_origin(2, 0), (53, 47));
+        assert_eq!(beacon_cell_origin(2, 1), (77, 47));
+        assert_eq!(beacon_cell_origin(3, 0), (65, 72));
+        assert_eq!(beacon_cell_origin(4, 0), (144, 47));
+        assert_eq!(beacon_cell_origin(4, 1), (168, 47));
+        assert_eq!(BEACON_CONFIRM_CELL, (164, 107, 22, 22));
+        assert_eq!(BEACON_CANCEL_CELL, (190, 107, 22, 22));
+        const { assert!(BEACON_CELL_W <= BEACON_CELL_COL_PITCH) };
+        const { assert!(BEACON_CELL_H <= BEACON_CELL_ROW_PITCH) };
+        for id in crate::container_screen::MOUNT_MENU_ID_BASE..=crate::container_screen::MOUNT_MENU_ID_MAX {
+            assert_eq!(
+                crate::draw::VanillaContainerTextureId::for_menu_id(id),
+                Some(crate::draw::VanillaContainerTextureId::Horse)
+            );
+        }
     }
 }

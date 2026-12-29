@@ -1932,7 +1932,7 @@ mod tests {
             )
             .expect("fast fly step");
         assert!(
-            (fast_fly.vel[2] - f64::from(0.1f32) * 0.91).abs() < 1e-6,
+            (fast_fly.vel[2] - f64::from(0.1f32) * f64::from(0.98f32) * 0.91).abs() < 1e-6,
             "Abilities.flyingSpeed=0.1 must reach step_player_physics, got {}",
             fast_fly.vel[2]
         );

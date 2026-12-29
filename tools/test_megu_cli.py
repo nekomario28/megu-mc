@@ -100,6 +100,12 @@ class MeguCliTests(unittest.TestCase):
         self.assertEqual(sqa_opts.acts, "act1,act2")
         self.assertTrue(sqa_opts.json)
         self.assertEqual(sqa_opts.timeout, 15.0)
+        gx = ap.parse_args(["gui-xray", "--strict", "--json"])
+        self.assertTrue(gx.strict)
+        self.assertTrue(gx.json)
+        fx = ap.parse_args(["feel-xray", "--strict"])
+        self.assertTrue(fx.strict)
+        self.assertFalse(fx.json)
 
     def test_cargo_env_and_json_diagnostics(self) -> None:
         env = cargo_env({"RUSTFLAGS": "-D warnings", "MEGU_WG_PROFILE": "1", "KEEP": "yes"})

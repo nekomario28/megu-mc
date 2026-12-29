@@ -1067,3 +1067,24 @@ fn s2c_chat_completion_and_delete_roundtrip() {
         other => panic!("expected DeleteChat, got {other:?}"),
     }
 }
+
+#[test]
+fn teleport_in_dimension_resets_fall_from_lastp_and_fall_distance() {
+    let _guard = crate::world_guard();
+    let (me, _peer) = crate::effect_tests::client_pair();
+    {
+        let mut t = me.transform.lock_unpoison();
+        t.pos = (0.5, 120.0, 0.5, 0.0, 0.0, false);
+        t.fall_from = 120.0;
+        t.lastp = (0.5, 120.0, 0.5);
+    }
+    crate::landing::save_player_fall_state(me.eid, 42.0, 120.0);
+    assert_eq!(crate::landing::player_fall_distance(&me), 42.0);
+    {
+        let mut sock = me.sock.lock_unpoison();
+        crate::teleport_in_dimension(&me, &mut sock, (10.5, 64.0, -5.5, 90.0, 0.0));
+    }
+    assert_eq!(*me.fall_from_guard(), 64.0);
+    assert_eq!(*me.lastp_guard(), (10.5, 64.0, -5.5));
+    assert_eq!(crate::landing::player_fall_distance(&me), 0.0);
+}

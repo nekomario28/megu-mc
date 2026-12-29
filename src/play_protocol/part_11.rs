@@ -74,8 +74,10 @@ fn switch_client_dimension_with_data_kept(
         t.dim = new_dim;
         t.pos = (target.0, target.1, target.2, target.3, target.4, true);
         t.fall_from = target.1;
+        t.lastp = (target.0, target.1, target.2);
         id
     };
+    landing::save_player_fall_state(me.eid, 0.0, target.1);
     drop(seen);
     me.in_portal.set(false);
     *ack = ChunkFeedback::new(VANILLA_SEED_CHUNKS_PER_TICK);

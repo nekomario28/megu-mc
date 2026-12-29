@@ -1537,7 +1537,6 @@ fn end_gateway_warp(me: &Arc<Client>, gateway: (i32, i32, i32)) -> (f64, f64, f6
         let mut w = me.sock.lock_unpoison();
         teleport_in_dimension(me, &mut w, (tx, ty, tz, yaw, pitch));
     }
-    *me.fall_from_guard() = ty;
     (ex, ey, ez)
 }
 
@@ -2091,12 +2090,19 @@ fn teleport_in_dimension(
     sock: &mut TcpStream,
     (x, y, z, yaw, pitch): (f64, f64, f64, f32, f32),
 ) {
-    let mut teleport = c.teleport.lock_unpoison();
-    let id = teleport.begin();
-    ac_expect_teleport(c.eid);
-    ac_note_tx_grant(c.eid, i64::from(id), megu_core::anticheat_v2::TxKind::Teleport);
-    *c.pos_guard() = (x, y, z, yaw, pitch, true);
-    send_prepared_teleport(sock, &mut teleport, (x, y, z, yaw, pitch), id);
+    {
+        let mut teleport = c.teleport.lock_unpoison();
+        let id = teleport.begin();
+        ac_expect_teleport(c.eid);
+        ac_note_tx_grant(c.eid, i64::from(id), megu_core::anticheat_v2::TxKind::Teleport);
+        let mut t = c.transform.lock_unpoison();
+        t.pos = (x, y, z, yaw, pitch, true);
+        t.fall_from = y;
+        t.lastp = (x, y, z);
+        drop(t);
+        send_prepared_teleport(sock, &mut teleport, (x, y, z, yaw, pitch), id);
+    }
+    landing::save_player_fall_state(c.eid, 0.0, y);
 }
 
 /// The server tick, narrowed to the `i64` the teleport bookkeeping counts in

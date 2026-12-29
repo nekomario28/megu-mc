@@ -1013,28 +1013,25 @@ impl OutboundFrame {
 }
 
 impl ClientTxQueue {
-    /// The default per-client budget: 4 MiB of outbound frames. Generous
-    /// enough that a healthy client never sees it; small enough that a
-    /// dead socket is cut before it becomes a memory problem.
+    /// Default 4 MiB outbound byte cap: generous for live peers, bounded for dead sockets.
     pub const DEFAULT_MAX_QUEUED_BYTES: usize = 4 * 1024 * 1024;
 
     pub fn new(max_queued_bytes: usize) -> Self {
-        Self {
-            inner: Mutex::new(TxQueueInner::default()),
-            wake: Condvar::new(),
-            max_queued_bytes,
-        }
+        Self { inner: Mutex::new(TxQueueInner::default()), wake: Condvar::new(), max_queued_bytes }
     }
 
-    /// Queue `frame` for the writer thread without ever blocking. Fails fast
-    /// — rather than stalling the caller — when the byte budget would be
-    /// exceeded or the queue is closed.
+    /// Remaining bytes available for deferrable chunk-stream batches (capped at
+    /// half the queue so gameplay, keepalives, and broadcasts keep headroom).
+    pub fn chunk_send_budget(&self) -> usize {
+        (self.max_queued_bytes / 2).saturating_sub(lock(&self.inner).queued_bytes)
+    }
+
+    /// Queue a frame without blocking; fails fast when full or closed.
     pub fn try_enqueue(&self, frame: Vec<u8>) -> Result<(), TxQueueError> {
         self.enqueue(OutboundFrame::Owned(frame))
     }
 
-    /// Queue a cached/shared frame by refcount bump only; the cached bytes
-    /// remain in the same allocation and are never copied per recipient.
+    /// Queue a shared frame by refcount bump with zero per-recipient copies.
     pub fn try_enqueue_arc(&self, frame: Arc<[u8]>) -> Result<(), TxQueueError> {
         self.enqueue(OutboundFrame::Shared(frame))
     }
@@ -1047,9 +1044,7 @@ impl ClientTxQueue {
         if inner.queued_bytes.saturating_add(frame.len()) > self.max_queued_bytes {
             return Err(TxQueueError::BackpressureSlowClient);
         }
-        // Notify only on the empty→non-empty transition: the writer sleeps
-        // only while the queue is empty, and a non-empty queue is drained by
-        // the batch it is already about to take.
+        // Notify only on empty→non-empty; a woken writer drains the full batch.
         let wake_writer = inner.queue.is_empty();
         inner.queued_bytes += frame.len();
         inner.queue.push_back(frame);
@@ -3258,9 +3253,11 @@ mod tests {
         queue.try_enqueue_arc(Arc::clone(&shared)).unwrap();
         queue.try_enqueue(vec![5, 6]).unwrap();
         assert_eq!(queue.queued_bytes(), 7);
+        assert_eq!(queue.chunk_send_budget(), 9);
         let mut out = Vec::new();
         queue.drain_batch(&mut out);
         assert_eq!(queue.queued_bytes(), 0);
+        assert_eq!(queue.chunk_send_budget(), 16);
         assert!(matches!(&out[1], OutboundFrame::Shared(frame) if Arc::ptr_eq(frame, &shared_ptr)));
         let mut bytes = Vec::new();
         for frame in &out {

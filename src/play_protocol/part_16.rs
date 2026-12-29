@@ -1,5 +1,35 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
+/// `DragonEggBlock.teleport`: moves the egg to a random air cell within
+/// `±15 x/z`, `±7 y` inside the dimension's build height (`min_y..min_y+height`).
+fn teleport_dragon_egg(dim: DimId, x: i32, y: i32, z: i32, state: u32) {
+    let (min_y, max_y) = (dim.min_y(), dim.min_y() + dim.height());
+    for attempt in 0..1000u64 {
+        let rx = (use_random(dim, x, y, z, 0xD161 ^ attempt) % 31) as i32 - 15;
+        let ry = (use_random(dim, x, y, z, 0xE66 ^ (attempt.wrapping_mul(0x9E37))) % 15) as i32 - 7;
+        let rz = (use_random(dim, x, y, z, 0x691 ^ (attempt.wrapping_mul(0x517C))) % 31) as i32 - 15;
+        let (tx, ty, tz) = (x + rx, y + ry, z + rz);
+        if !(min_y..max_y).contains(&ty) || block_at_dim(dim, tx, ty, tz) != 0 {
+            continue;
+        }
+        set_block_dim(dim, tx, ty, tz, state);
+        note_block_update_dim(dim, tx, ty, tz, state);
+        set_block_dim(dim, x, y, z, 0);
+        note_block_update_dim(dim, x, y, z, 0);
+        play_world_sound(
+            dim,
+            "block.dragon_egg.teleport",
+            SOUND_SOURCE_BLOCKS,
+            x as f64 + 0.5,
+            y as f64 + 0.5,
+            z as f64 + 0.5,
+            1.0,
+            1.0,
+        );
+        break;
+    }
+}
+
 /// `useItemOn`/`useWithoutItem` handlers for the block families whose vanilla
 /// click is a state flip, a harvest, a prime, or a teleport — dispatched by
 /// the registry block name so no numeric state-id range is ever consulted.
@@ -472,25 +502,9 @@ fn try_use_block_family(
         note_block_update_dim(dim, x, y, z, 0);
         return true;
     }
-    // `DragonEggBlock.useWithoutItem`: teleport the egg to a random air cell
-    // within ±15 x/z and ±7 y of the click, inside the world border; the scan
-    // gives up after 1000 tries exactly like `DragonEggBlock.teleport`.
+    // `DragonEggBlock.useWithoutItem`: teleport on right-click.
     if name == "minecraft:dragon_egg" {
-        for attempt in 0..1000u64 {
-            let rx = (use_random(dim, x, y, z, 0xD161 ^ attempt) % 31) as i32 - 15;
-            let ry = (use_random(dim, x, y, z, 0xE66 ^ (attempt.wrapping_mul(0x9E37))) % 15) as i32 - 7;
-            let rz = (use_random(dim, x, y, z, 0x691 ^ (attempt.wrapping_mul(0x517C))) % 31) as i32 - 15;
-            let (tx, ty, tz) = (x + rx, y + ry, z + rz);
-            if !(MIN_Y..MIN_Y + 384).contains(&ty) || block_at_dim(dim, tx, ty, tz) != 0 {
-                continue;
-            }
-            set_block_dim(dim, tx, ty, tz, clicked);
-            note_block_update_dim(dim, tx, ty, tz, clicked);
-            set_block_dim(dim, x, y, z, 0);
-            note_block_update_dim(dim, x, y, z, 0);
-            play_world_sound(dim, "block.dragon_egg.teleport", SOUND_SOURCE_BLOCKS, cx, cy, cz, 1.0, 1.0);
-            break;
-        }
+        teleport_dragon_egg(dim, x, y, z, clicked);
         return true;
     }
     // `RedStoneWireBlock.useWithoutItem`: `mayBuild` gate; an isolated wire
