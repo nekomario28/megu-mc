@@ -96,15 +96,6 @@
 //! entry is the suggestion text plus an optional component tooltip; only the absent tooltip is
 //! implemented here (see [`SuggestionTooltip`]).
 
-// The allowance is module-wide for the same reason as `crate::brigadier`'s: the packet
-// bodies are live (`commands_payload` fills the `0x11` packet from `play_protocol_session`,
-// `parse_command_suggestions_request` answers the `0x0b` one from `commands_core`), while the
-// four framing wrappers and `commands_packet_named` are reached only from
-// `brigadier_wire_tests.rs` and the session tests. Deleting them would delete the framing
-// assertions that pin the length prefix and packet id, and per-item `#[cfg(test)]` gates are
-// what `tools/cfg_fork_audit.py` forbids here (this file's ceiling is 0).
-#![allow(dead_code)]
-
 use crate::brigadier::{ArgumentTypeInfo, CommandNode, StringType, Suggestions};
 use std::collections::HashMap;
 use std::fmt;
@@ -367,6 +358,21 @@ impl ResourceLocation {
 
     pub fn new(namespace: &str, path: &str) -> Result<Self, WireError> {
         Self::checked(namespace, path, &format!("{namespace}:{path}"))
+    }
+
+    /// Construct a `ResourceLocation` from compile-time-known static segments.
+    pub fn from_static(namespace: &'static str, path: &'static str) -> Self {
+        debug_assert!(
+            !namespace.is_empty()
+                && !path.is_empty()
+                && namespace.chars().all(valid_namespace_char)
+                && path.chars().all(valid_path_char),
+            "invalid static ResourceLocation {namespace}:{path}"
+        );
+        Self {
+            namespace: namespace.to_string(),
+            path: path.to_string(),
+        }
     }
 
     /// Vanilla's `validNamespaceChar`/`validPathChar` rule, with the caller's own spelling of the

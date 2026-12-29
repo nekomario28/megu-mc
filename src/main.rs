@@ -7335,9 +7335,9 @@ struct LiveMobProjectile {
 }
 
 impl LiveMobProjectile {
-    fn entity_type(self) -> i64 {
+    fn entity_type(self) -> Option<i64> {
         if self.snowball {
-            return 97;
+            return Some(97);
         }
         let name = match self.kind {
             MobProjectileKind::SmallFireball => "small_fireball",
@@ -7347,24 +7347,17 @@ impl LiveMobProjectile {
             MobProjectileKind::WitchSplash(_) => "potion",
             MobProjectileKind::WitherSkull { .. } => "wither_skull",
         };
-        name_to_etype(name).expect("behavior projectile type in protocol registry")
+        let etype = name_to_etype(name);
+        if etype.is_none() { eprintln!("[mob] missing projectile type '{name}'"); }
+        etype
     }
 }
 
-
 fn live_mob_projectile_packets(projectile: LiveMobProjectile) -> Vec<(i64, Vec<u8>)> {
+    let Some(etype) = projectile.entity_type() else { return Vec::new(); };
     let [x, y, z] = projectile.pos;
     let [vx, vy, vz] = projectile.velocity.map(|axis| (axis * 8000.0) as i16);
-    let mut spawn = spawn_entity_pkt(
-        projectile.eid,
-        projectile.entity_type() as u32,
-        x,
-        y,
-        z,
-        0.0,
-        0.0,
-        i64::from(projectile.owner),
-    );
+    let mut spawn = spawn_entity_pkt(projectile.eid, etype as u32, x, y, z, 0.0, 0.0, i64::from(projectile.owner));
     let offset = spawn.len() - 6;
     spawn[offset..]
         .copy_from_slice(&[vx.to_be_bytes(), vy.to_be_bytes(), vz.to_be_bytes()].concat());
@@ -7765,6 +7758,8 @@ fn live_mob_behavior_step(
     crystals: &[DragonCrystal],
     players: &[LiveMobPlayer<'_>],
 ) -> Vec<MobBehaviorEffect> {
+    let is_pet = live_mob_states().get(&mob.eid).is_some_and(|s| matches!(s.behavior, Some(MobBehaviorState::Wolf(_) | MobBehaviorState::Cat(_) | MobBehaviorState::Parrot(_))));
+    let (pet_leashed, pet_passenger) = if is_pet { (entity_tethers().contains_key(&mob.eid), mounts().lock_unpoison().registry.vehicle_of.contains_key(&mob.eid)) } else { (false, false) };
     let mut states = live_mob_states();
     let state = states
         .entry(mob.eid)
@@ -7796,11 +7791,10 @@ fn live_mob_behavior_step(
             liquid: reg.fluid_name(id) != "minecraft:empty",
         }
     };
-    let mut can_occupy = |[x, y, z]: [f64; 3]| {
-        let (width, height) = entity_dimensions_1211(mob.etype);
-        let bounds = EntityAabb::from_dimensions(x, y, z, width, height);
-        live_mob_block_boxes(ctx.dim, reg, bounds.min(), bounds.max()).is_empty()
-    };
+    let mut can_occupy_enderman = |[x, y, z]: [f64; 3]| { let (w, h) = entity_dimensions_1211(mob.etype); let b = EntityAabb::from_dimensions(x, y, z, w, h); live_mob_block_boxes(ctx.dim, reg, b.min(), b.max()).is_empty() };
+    let mut pet_path_world: Option<LiveWorldPathAdapter<'_>> = None;
+    let mut pet_path_type = |[x, y, z]: [i32; 3]| pet_path_world.get_or_insert_with(|| LiveWorldPathAdapter::new(ctx.dim, reg)).path_type(x, y, z);
+    let mut pet_collision_free = |[dx, dy, dz]: [i32; 3]| { let (w, h) = entity_dimensions_1211(mob.etype); let b = EntityAabb::from_dimensions(ctx.pos[0] + f64::from(dx), ctx.pos[1] + f64::from(dy), ctx.pos[2] + f64::from(dz), w, h); live_mob_block_boxes(ctx.dim, reg, b.min(), b.max()).is_empty() };
     let active_effects: Vec<_> = state.potions.iter().map(|&(effect, _)| effect).collect();
     let target_effects = if matches!(behavior, MobBehaviorState::Witch(_)) {
         target.map_or_else(Vec::new, |target| {
@@ -7832,8 +7826,20 @@ fn live_mob_behavior_step(
         }
         MobBehaviorState::Enderman => MobBehaviorWorldTick::Enderman {
             block_at: &mut block_at,
-            can_occupy: &mut can_occupy,
+            can_occupy: &mut can_occupy_enderman,
         },
+        MobBehaviorState::Wolf(pet) | MobBehaviorState::Cat(pet) | MobBehaviorState::Parrot(pet) => {
+            if let Some(owner) = pet.owner.and_then(|id| players.iter().find(|p| p.client.uuid == id && p.dim == ctx.dim)) {
+                MobBehaviorWorldTick::Pet {
+                    owner_pos: [owner.pos.0, owner.pos.1, owner.pos.2],
+                    access: PetOwnerAccess { passenger: pet_passenger, leashed: pet_leashed, owner_spectator: owner.client.is_spectator() },
+                    path_type: &mut pet_path_type,
+                    collision_free: &mut pet_collision_free,
+                }
+            } else {
+                MobBehaviorWorldTick::Basic
+            }
+        }
         MobBehaviorState::Witch { .. } => MobBehaviorWorldTick::Witch {
             eid: mob.eid,
             active_effects: &active_effects,
@@ -31069,36 +31075,27 @@ fn live_light_engines() -> &'static Mutex<HashMap<DimId, LiveLightEngine>> {
 /// `block_updates` flush just as long. The worker serializes passes itself,
 /// so this stage call is a single nonblocking send.
 fn apply_queued_light_updates() {
-    if pending_light_edits()
-        .lock_unpoison()
-        .is_empty()
-    {
-        return;
-    }
-    let _ = light_worker().send(());
+    if pending_light_edits().lock_unpoison().is_empty() { return; }
+    if let Some(tx) = light_worker() { let _ = tx.send(()); } else { light_pass_once(); }
 }
 
-fn light_worker() -> &'static std::sync::mpsc::Sender<()> {
-    static KICK: OnceLock<std::sync::mpsc::Sender<()>> = OnceLock::new();
+fn light_worker() -> Option<&'static std::sync::mpsc::Sender<()>> {
+    static KICK: OnceLock<Option<std::sync::mpsc::Sender<()>>> = OnceLock::new();
     KICK.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<()>();
-        thread::Builder::new()
-            .name("spine-light".into())
-            .spawn(move || {
-                while rx.recv().is_ok() {
-                    while !pending_light_edits()
-                        .lock_unpoison()
-                        .is_empty()
-                    {
-                        light_pass_once();
-                    }
-                    // Kicks that arrived during the pass carry no extra work.
-                    while rx.try_recv().is_ok() {}
+        match thread::Builder::new().name("spine-light".into()).spawn(move || {
+            while rx.recv().is_ok() {
+                while !pending_light_edits().lock_unpoison().is_empty() {
+                    light_pass_once();
                 }
-            })
-            .expect("light worker");
-        tx
+                while rx.try_recv().is_ok() {}
+            }
+        }) {
+            Ok(_) => Some(tx),
+            Err(e) => { eprintln!("[light] failed to spawn spine-light worker: {e}"); None }
+        }
     })
+    .as_ref()
 }
 
 /// Per-dimension plan for one light pass: which edits to apply and which
@@ -36420,9 +36417,9 @@ fn main() {
     }
     // datapack worldgen uses the saved seed by default. An explicit environment seed may only
     // select a new world's seed or confirm the existing one.
-    let requested_seed = std::env::var("MEGU_SEED").ok().map(|v| {
-        worldgen::parse_world_seed(&v)
-            .expect("MEGU_SEED must be a signed long or its unsigned bit pattern")
+    let requested_seed = std::env::var("MEGU_SEED").ok().map(|v| match worldgen::parse_world_seed(&v) {
+        Ok(seed) => seed,
+        Err(e) => { eprintln!("[spine] invalid MEGU_SEED '{v}': {e}"); std::process::exit(1); }
     });
     let save_dir = world_save_dir();
     let level_dat_path = save_dir.join("level.dat");
@@ -36699,13 +36696,8 @@ fn main() {
     // signal-hook is a Unix-only dependency; Windows exits via the stdin
     // `/stop` / SHUTDOWN console loop spawned below instead.
     #[cfg(unix)]
-    {
-        let mut sigs = signal_hook::iterator::Signals::new([
-            signal_hook::consts::SIGTERM,
-            signal_hook::consts::SIGINT,
-        ])
-        .expect("signal hook");
-        thread::spawn(move || {
+    match signal_hook::iterator::Signals::new([signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT]) {
+        Ok(mut sigs) => { thread::spawn(move || {
             if sigs.forever().next().is_some() {
                 SHUTDOWN_REQUESTED.store(true, Ordering::Release);
                 restore_tui_terminal();
@@ -36719,7 +36711,8 @@ fn main() {
                 }
                 std::process::exit(0);
             }
-        });
+        }); }
+        Err(e) => { eprintln!("[spine] failed to install signal handler: {e}"); std::process::exit(1); }
     }
     // Daemon stdin console (live server mode only — every tool/probe/dump mode
     // has already returned). Lines run as level-4 console commands; `stop` ends

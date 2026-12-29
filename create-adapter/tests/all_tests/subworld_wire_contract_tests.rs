@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
-use create_adapter::aeronautics::{SubWorldHelmInput, SubWorldSyncFrame, SubWorldSyncKind};
-
-#[allow(dead_code)]
-#[path = "../../../proto/src/subworld_wire.rs"]
-mod canonical;
+use create_adapter::aeronautics::{
+    subworld_wire as canonical, SubWorldHelmInput, SubWorldSyncFrame, SubWorldSyncKind,
+};
 
 fn server_frame(kind: SubWorldSyncKind, voxels: Vec<([i16; 3], u32)>) -> SubWorldSyncFrame {
     SubWorldSyncFrame {

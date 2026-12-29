@@ -214,9 +214,10 @@ count_prod_unwraps() {
   ' "${files[@]}"
 }
 
+# 10 -> 0: Stage 5 retired all remaining production .unwrap()/.expect() calls in src/.
 report "production .unwrap()/.expect() calls in src/" \
-  "$(count_prod_unwraps)" 10 \
-  "Production paths should handle None/Err gracefully rather than panicking; lower this ceiling as sites are retired."
+  "$(count_prod_unwraps)" 0 \
+  "Production paths should handle None/Err gracefully rather than panicking; frozen at zero."
 
 # Workspace-wide ratchets. These count every .rs in the repo — root src/ plus
 # all standalone crates and tools/ — so a regression cannot hide in a crate the
@@ -290,7 +291,8 @@ report "production .unwrap()/.expect() calls in src/" \
 # one-line wire at `src/play_protocol.rs:1476` (still a literal `64 * 1024` there).
 # 11 -> 10: W5-A retired the stale `#[allow(dead_code)]` on `Actor.eid`.
 # 10 -> 9: Wave P2-B moved `LiveProgressionVerdict` into `megu-mod-bridge` and retired its `allow(dead_code)`.
-ratchet_ws "allow(dead_code) attributes (workspace)" 'allow\(dead_code\)' 9 \
+# 9 -> 4: Stage 5 removed 5 workspace allow(dead_code) sites across command, create-adapter, and mob_behaviors.
+ratchet_ws "allow(dead_code) attributes (workspace)" 'allow\(dead_code\)' 4 \
   "Dead code should be deleted or wired, not silenced. A new allowance needs an explicit decision."
 
 # SHA-256 keeps being re-implemented per crate (mod-adapter-core, proto,

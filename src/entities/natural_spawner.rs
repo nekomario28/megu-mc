@@ -1393,20 +1393,17 @@ impl OverworldMonsterLight {
     }
 
     fn vanilla() -> Self {
-        match crate::structure_transform::pinned_data_bytes(
+        let defaults = Self { block_limit: 0, min: 0, max: 7 };
+        let Some(bytes) = crate::structure_transform::pinned_data_bytes(
             "datapacks/vanilla/data/minecraft/dimension_type/overworld.json",
-        ) {
-            Some(bytes) => Self::from_dimension_type(&bytes)
-                .expect("pinned Overworld dimension type must have valid monster spawn light rules"),
-            // A scratch run with no `datapacks/` tree (the wire-test
-            // `local_server` layout) still spawns by the pinned 1.21.1
-            // values: block-light limit 0, uniform light level 0..=7.
-            None => Self {
-                block_limit: 0,
-                min: 0,
-                max: 7,
-            },
-        }
+        ) else {
+            // A scratch run with no `datapacks/` tree still uses pinned 1.21.1 values.
+            return defaults;
+        };
+        Self::from_dimension_type(&bytes).unwrap_or_else(|| {
+            eprintln!("[spawn] invalid Overworld monster spawn light rules; using 1.21.1 defaults");
+            defaults
+        })
     }
 }
 

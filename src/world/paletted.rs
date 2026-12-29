@@ -30,7 +30,10 @@ impl PalettedSectionWireExt for PalettedSection {
 }
 
 pub(crate) fn run_paletted_bench() {
-    let reg = crate::block_registry::breg().expect("block registry");
+    let Some(reg) = crate::block_registry::breg() else {
+        eprintln!("[paletted-bench] block registry unavailable");
+        std::process::exit(1);
+    };
     let hidden = hidden_states();
     let is_opaque = |st: u32| reg.opacity_of(st) == 15;
     let is_hid = |st: u32| hidden.contains(&st);
@@ -51,8 +54,10 @@ pub(crate) fn run_paletted_bench() {
     let mut wire = Vec::with_capacity(16384);
 
     for (label, preset, side, expected_secs) in specs {
-        let mut gen = worldgen::Gen::load_preset(4242, crate::name_to_state, preset)
-            .expect("load worldgen preset");
+        let Some(mut gen) = worldgen::Gen::load_preset(4242, crate::name_to_state, preset) else {
+            eprintln!("[paletted-bench] failed to load worldgen preset {label}");
+            std::process::exit(1);
+        };
         let lo = gen.data.world_min_y;
         let hi = lo + gen.data.world_height - 1;
         let mut count = 0usize;

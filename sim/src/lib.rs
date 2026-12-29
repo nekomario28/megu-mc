@@ -9,6 +9,7 @@ pub mod chest_loot;
 pub mod datapack_helpers;
 #[cfg(any(test, feature = "test-support"))]
 pub mod datapack_loot_ast;
+pub mod effects;
 pub mod entity_registry;
 pub mod flowing_fluid;
 pub mod generated_content;

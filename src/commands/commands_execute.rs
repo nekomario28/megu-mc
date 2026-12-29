@@ -629,7 +629,7 @@ fn execute_entities() -> Vec<ExecuteEntity> {
             .iter()
             .map(|projectile| ExecuteEntity::Other {
                 id: projectile.eid,
-                kind: entity_spec_by_id(projectile.entity_type())
+                kind: projectile.entity_type().and_then(entity_spec_by_id)
                     .map_or("minecraft:unknown", |spec| spec.name),
                 pos: projectile.pos,
                 owner: Some(projectile.owner),

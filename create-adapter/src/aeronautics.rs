@@ -24,12 +24,11 @@ use crate::factory::{Axis, CreateFactory, DimBlockPos};
 use crate::subworld_physics_data::{self, SubworldPhysicsData};
 
 // The canonical codec lives in `proto`, but this crate intentionally has no
-// proto dependency in the alpha5 lane ownership contract. Compiling the same
+// proto dependency in the alpha5 lane ownership contract. Exposing the same
 // dependency-free source here keeps server and client byte-for-byte identical
-// without copying the implementation.
-#[allow(dead_code)]
+// without copying the implementation and lets integration tests reuse it.
 #[path = "../../proto/src/subworld_wire.rs"]
-mod subworld_wire;
+pub mod subworld_wire;
 
 /// Deterministic binary snapshot magic (`"AERO"`).
 pub const AERO_MAGIC: [u8; 4] = *b"AERO";

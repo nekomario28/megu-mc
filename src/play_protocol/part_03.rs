@@ -860,10 +860,13 @@ fn interest_tick() {
         );
     }
     for &projectile in live_mob_projectiles().iter() {
+        let Some(etype) = projectile.entity_type() else {
+            continue;
+        };
         let [x, _y, z] = projectile.pos;
         queue(
             projectile.dim,
-            projectile.entity_type(),
+            etype,
             projectile.eid,
             x,
             z,

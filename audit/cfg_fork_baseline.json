@@ -21,7 +21,6 @@
     "src/commands/commands_core.rs": 7,
     "src/commands/operator_ux.rs": 29,
     "src/commands/teams_and_commands.rs": 9,
-    "src/effects.rs": 12,
     "src/entities/combat_and_health.rs": 12,
     "src/entities/entity_collision.rs": 3,
     "src/entities/entity_fluid.rs": 7,

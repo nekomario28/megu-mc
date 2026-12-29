@@ -106,18 +106,22 @@ pub struct NetherSpawnRulesCore {
 impl NetherSpawnRulesCore {
     pub fn vanilla() -> Self {
         Self {
-            light: match pinned_data_bytes(
+            light: pinned_data_bytes(
                 "datapacks/vanilla/data/minecraft/dimension_type/the_nether.json",
-            ) {
-                Some(bytes) => NetherMonsterLight::from_dimension_type(&bytes)
-                    .expect("pinned Nether dimension type must have valid monster spawn light rules"),
-                // No `datapacks/` tree at all: the pinned 1.21.1 file's own
-                // values - block-light limit 15, constant light level 7.
-                None => NetherMonsterLight {
-                    block_limit: 15,
-                    spawn_limit: 7,
-                },
-            },
+            )
+            .and_then(|bytes| match NetherMonsterLight::from_dimension_type(&bytes) {
+                Some(light) => Some(light),
+                None => {
+                    eprintln!("[nether_spawn_rules] invalid pinned Nether dimension_type; using 1.21.1 defaults");
+                    None
+                }
+            })
+            // No `datapacks/` tree (or malformed pinned JSON): the pinned 1.21.1
+            // file's own values - block-light limit 15, constant light level 7.
+            .unwrap_or(NetherMonsterLight {
+                block_limit: 15,
+                spawn_limit: 7,
+            }),
             fortress_spawners: fortress_spawners(),
         }
     }

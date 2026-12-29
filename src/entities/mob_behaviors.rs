@@ -2426,10 +2426,7 @@ pub(crate) enum MobBehaviorWorldTick<'a> {
     },
     /// Owner-relative pet tick: the owner's exact position, the
     /// `unableToMoveToOwner` facts the pet record does not keep, and the two
-    /// world queries `TamableAnimal.canTeleportTo` runs. `live_mob_behavior_step`
-    /// still answers `Basic` for pets, so this snapshot is supplied from outside
-    /// this file.
-    #[allow(dead_code)]
+    /// world queries `TamableAnimal.canTeleportTo` runs.
     Pet {
         owner_pos: [f64; 3],
         access: PetOwnerAccess,

@@ -15337,15 +15337,13 @@ fn trial_spawner_config_loot_table(
 }
 
 fn trial_spawner_fallback_loot_table(ominous: bool, roll: u64) -> ResourceLocation {
-    let base = if ominous {
-        "minecraft:spawners/ominous/trial_chamber"
-    } else {
-        "minecraft:spawners/trial_chamber"
+    let path = match (ominous, roll.is_multiple_of(2)) {
+        (true, true) => "spawners/ominous/trial_chamber/key",
+        (true, false) => "spawners/ominous/trial_chamber/consumables",
+        (false, true) => "spawners/trial_chamber/key",
+        (false, false) => "spawners/trial_chamber/consumables",
     };
-    // Vanilla's built-in configuration contains one consumables entry and one
-    // key entry, both at weight 1.
-    let path = if roll.is_multiple_of(2) { "key" } else { "consumables" };
-    ResourceLocation::parse(&format!("{base}/{path}")).expect("built-in trial loot table")
+    ResourceLocation::from_static("minecraft", path)
 }
 
 #[derive(Debug, PartialEq)]
@@ -15580,8 +15578,7 @@ fn block_entity_double_field(tag: &Tag, key: &str) -> Option<f64> {
 impl Default for VaultConfig {
     fn default() -> Self {
         Self {
-            loot_table: ResourceLocation::new("minecraft", "chests/trial_chambers/reward")
-                .expect("valid built-in resource"),
+            loot_table: ResourceLocation::from_static("minecraft", "chests/trial_chambers/reward"),
             activation_range: structure_template::VAULT_DEFAULT_ACTIVATION_RANGE,
             deactivation_range: structure_template::VAULT_DEFAULT_DEACTIVATION_RANGE,
             key_item: BlockEntityItem::new("minecraft:trial_key", 1),

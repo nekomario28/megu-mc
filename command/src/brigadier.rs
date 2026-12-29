@@ -51,16 +51,6 @@
 //!   vanilla `execute ... run` flow), `CommandNode.findAmbiguities`, and the Commands tree
 //!   packet builder. They are named here so a later slice does not mistake their absence for
 //!   an oversight.
-//
-// The allowance is module-wide because this is a whole library port, not a slice of one.
-// `commands_core` and `commands_execute` drive the tree, the dispatcher and the reader; the
-// surface no live caller reads yet belongs to the remaining argument types and the staged
-// `.mcfunction` / `execute ... run` slices: the integer/long/float/double `get_*` getters,
-// `get_all_usage`/`get_smart_usage`, `execute_reader`, the `*ArgumentBuilder` aliases.
-// Pruning it one item at a time would have to delete the `brigadier_tests.rs` assertions that
-// pin each one, and per-item `#[cfg(test)]` gates are what `tools/cfg_fork_audit.py` forbids
-// here (this file's ceiling is 0). Delete the allowance with the slice that consumes the rest.
-#![allow(dead_code)]
 
 use std::any::Any;
 use std::cmp::Ordering;
@@ -4579,8 +4569,6 @@ enum BuilderKind<S> {
         argument_type: Box<dyn ArgumentType<S>>,
         suggestions: Option<SuggestionProvider<S>>,
     },
-    /// A node that already exists (Java's `then(CommandNode)` and `createBuilder` paths).
-    Existing(CommandNode<S>),
 }
 
 /// `com.mojang.brigadier.builder.ArgumentBuilder`, with `LiteralArgumentBuilder` and
@@ -4611,10 +4599,6 @@ impl<S> ArgumentBuilder<S> {
             argument_type,
             suggestions: None,
         })
-    }
-
-    fn from_existing(node: CommandNode<S>) -> Self {
-        Self::new(BuilderKind::Existing(node))
     }
 
     fn new(kind: BuilderKind<S>) -> Self {
@@ -4746,7 +4730,6 @@ impl<S> ArgumentBuilder<S> {
 
     pub fn build(self) -> CommandNode<S> {
         let node = match self.kind {
-            BuilderKind::Existing(node) => node,
             BuilderKind::Literal(literal) => CommandNode::from_parts(
                 {
                     let lower = literal.to_lowercase();

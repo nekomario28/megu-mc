@@ -164,10 +164,9 @@ pub fn short(tag: &Tag, key: &str) -> i32 {
 }
 
 fn set_delay(tag: &mut Tag, value: i32) {
-    let Tag::Compound(fields) = tag else {
-        unreachable!()
-    };
-    fields.insert(NbtString::text("Delay"), Tag::Short(value as i16));
+    if let Tag::Compound(fields) = tag {
+        fields.insert(NbtString::text("Delay"), Tag::Short(value as i16));
+    }
 }
 
 fn reset(tag: &mut Tag, random: &mut Lcg) {

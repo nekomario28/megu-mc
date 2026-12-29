@@ -470,9 +470,9 @@ fn spawn_typed_pkt(eid: i32, etype: i64, x: f64, y: f64, z: f64) -> Vec<u8> {
 }
 
 fn read_varint_at(b: &[u8], p: usize) -> (i64, usize) {
-    let (v, n) = megu_core::varint::read_varlong_i64(&b[p..])
-        .expect("read_varint_at: malformed varint");
-    (v, p + n)
+    let Some((v, n)) = b.get(p..).and_then(|s| megu_core::varint::read_varlong_i64(s).ok()) else {
+        eprintln!("[proto] read_varint_at: malformed varint at {p} (len {})", b.len()); return (0, b.len());
+    }; (v, p + n)
 }
 
 fn velocity_pkt(eid: i32, vx: i16, vy: i16, vz: i16) -> Vec<u8> {
