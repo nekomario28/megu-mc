@@ -15618,12 +15618,6 @@ fn base_state_h(x: i32, y: i32, z: i32, h: i32) -> u32 {
 // AND defeats x-ray, since buried ore never reaches the wire.
 static HIDDEN: OnceLock<HashSet<u32>> = OnceLock::new();
 static EMPTY_HIDDEN: OnceLock<HashSet<u32>> = OnceLock::new();
-fn anti_xray_value_enabled(value: &str) -> bool {
-    !matches!(
-        value.trim().to_ascii_lowercase().as_str(),
-        "0" | "false" | "off" | "no"
-    )
-}
 /// `[anticheat] antixray` in `server.toml` (default: on); `MEGU_ANTI_XRAY` overrides.
 fn anti_xray_enabled() -> bool {
     ac_anti_xray_enabled()

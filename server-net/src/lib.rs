@@ -3,6 +3,7 @@
 //! chunk-batch pacing, ingress guard, tick telemetry, and structured log
 //! filtering extracted from the root server crate.
 
+pub mod anticheat;
 pub mod async_chunk_delivery;
 pub mod chunk_ack;
 pub mod chunk_window;
@@ -14,6 +15,7 @@ pub mod server_config;
 pub mod server_ops;
 pub mod server_reliability;
 pub mod tick_stats;
+pub mod voice_bridge;
 
 #[cfg(test)]
 mod test_lock {

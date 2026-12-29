@@ -372,7 +372,7 @@ fn anvil_compress(compression: u8, nbt: &[u8]) -> Result<Vec<u8>, String> {
 /// reader.
 #[cfg(test)]
 fn read_region_file(path: &std::path::Path) -> Result<AnvilRegion, String> {
-    read_region_file_impl(path, false).map(|(region, _)| region)
+    megu_state_store::region::read_region_file_impl_core(path, false, &anvil_decompress).map(|(r, _)| raw_to_anvil_region(r))
 }
 
 /// Write `region` to `path`, which must be named `r.<rx>.<rz>.mca` for the chunk

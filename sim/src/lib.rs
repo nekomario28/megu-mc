@@ -3,15 +3,22 @@
 //! root server crate so they can be compiled, tested, and reused independently
 //! of live socket/session glue.
 
+pub mod block_sound_facts;
 pub mod cached_lookup;
+pub mod chest_loot;
+pub mod datapack_helpers;
+#[cfg(any(test, feature = "test-support"))]
+pub mod datapack_loot_ast;
 pub mod entity_registry;
 pub mod flowing_fluid;
 pub mod generated_content;
 pub mod item_registry;
 pub mod landing_types;
 pub mod minecart;
+pub mod nether_spawn_rules;
 pub mod recipes_and_stats;
 pub mod scheduled_ticks;
+pub mod spawner;
 pub mod tick_queue;
 pub mod world_overlay;
 pub mod xp_orbs;

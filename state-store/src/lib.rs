@@ -114,6 +114,7 @@
 pub mod anvil_codecs;
 pub mod anvil_inspect;
 pub mod audit_log;
+pub mod block_entity_nbt;
 pub mod chunk_packet_cache;
 pub mod datafix;
 pub mod delta_world;
@@ -122,6 +123,7 @@ pub mod lz4_region;
 pub mod migrate;
 pub mod namespace_guard;
 pub mod pregen;
+pub mod region;
 pub mod region_tick;
 pub mod saved_data;
 pub mod sharded;

@@ -49,54 +49,13 @@ impl WorldgenPackEntriesExt for DatapackWorldgenRegistries {
 // need the same resource-location normalization.
 // ---------------------------------------------------------------------------
 
-/// `key` as a string, or `default` when absent/non-string.
-fn dpj_str_or(j: &J, key: &str, default: &str) -> String {
-    j.get(key)
-        .map_or_else(|| default.to_owned(), |v| v.str().to_owned())
-}
-
-/// `key` as a string (`""` when absent/non-string).
-fn dpj_str(j: &J, key: &str) -> String {
-    dpj_str_or(j, key, "")
-}
-
-/// `key` as a namespace-stripped id string (`""` when absent).
-#[cfg(test)]
-fn dpj_ns_id(j: &J, key: &str) -> String {
-    dp_bare_id(&dpj_str(j, key)).to_owned()
-}
-
-/// Numeric `key` (`0.0` when absent/non-numeric, matching `J::num`).
-fn dpj_f64(j: &J, key: &str) -> f64 {
-    j.get(key).map_or(0.0, J::num)
-}
-
-/// Integral `key`.
-fn dpj_i64(j: &J, key: &str) -> i64 {
-    dpj_f64(j, key) as i64
-}
-
-/// 32-bit integral `key`.
-fn dpj_i32(j: &J, key: &str) -> i32 {
-    dpj_f64(j, key) as i32
-}
-
-/// The array at `key` mapped through `f` (`[]` when absent or not an array).
-#[cfg(test)]
-fn dpj_map<T>(j: &J, key: &str, f: impl FnMut(&J) -> T) -> Vec<T> {
-    j.get(key)
-        .and_then(J::as_arr)
-        .map_or(&[][..], |a| a.as_slice())
-        .iter()
-        .map(f)
-        .collect()
-}
-
-/// The optional node as an array (`[]` when absent or not an array).
-#[cfg(test)]
-fn dpj_opt_arr(j: Option<&J>) -> &[J] {
-    j.and_then(J::as_arr).map_or(&[], |a| a.as_slice())
-}
+pub(crate) use megu_sim::datapack_helpers::{
+    dpc1_cache_path, dpc1_configured_cache_dir, dpc1_map_into, dpc1_string_into,
+    dpc1_strings_into, dpc1_u32_into, dpj_i32, dpj_str, dyn_banner_pattern, dyn_chat_type,
+    dyn_damage_type, dyn_enchantment, dyn_instrument, dyn_jukebox_song, dyn_jukebox_song_usable,
+    dyn_jstr_list, dyn_painting_variant, dyn_trim_material, dyn_trim_pattern, dyn_wolf_variant,
+    Dpc1Reader, DPC1_HEADER_LEN, DPC1_MAGIC, DPC1_MAX_PAYLOAD, DPC1_VERSION,
+};
 
 // ---------------------------------------------------------------------------
 // DatapackContent impl — tag loading + optional-entry resolution.
@@ -412,15 +371,6 @@ fn datapack_registry() -> &'static Mutex<DatapackRegistry> {
 // loader does not parse. That makes metadata and new resource types part of
 // invalidation as well. The snapshot reader below never trusts cache lengths.
 
-const DPC1_MAGIC: &[u8; 4] = b"DPC1";
-// v3: the cached registry stores only pack-resolved tags; the built-in tag
-// fallback is applied after the snapshot loads, so a v2 snapshot (which baked
-// the built-ins into pack-defined tags) must not be reused.
-const DPC1_VERSION: u32 = 3;
-const DPC1_HEADER_LEN: usize = 4 + 4 + 32 + 8 + 4;
-const DPC1_MAX_PAYLOAD: usize = 64 * 1024 * 1024;
-const DPC1_MAX_ENTRIES: usize = 1_000_000;
-const DPC1_MAX_STRING: usize = 8 * 1024 * 1024;
 static DPC1_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Hash each enabled pack in its specified priority order. Directory
@@ -516,9 +466,6 @@ fn dpc1_checksum(body: &[u8]) -> u32 {
     crc.sum()
 }
 
-fn dpc1_cache_path(cache_dir: &std::path::Path) -> std::path::PathBuf {
-    cache_dir.join("datapacks.dpc1")
-}
 
 fn dpc1_read_payload(path: &std::path::Path, expected: &[u8; 32]) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
@@ -593,46 +540,12 @@ struct Dpc1Snapshot {
     pub custom_recipes: Vec<CustomRecipeEntry>,
 }
 
-struct Dpc1Reader<'a> {
-    bytes: &'a [u8],
-    offset: usize,
+trait Dpc1ReaderExt {
+    fn ingredients(&mut self) -> Option<Vec<Ingr>>;
+    fn smithing(&mut self) -> Option<SmithingRecipe>;
 }
 
-impl<'a> Dpc1Reader<'a> {
-    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
-        let end = self.offset.checked_add(len)?;
-        let data = self.bytes.get(self.offset..end)?;
-        self.offset = end;
-        Some(data)
-    }
-
-    fn byte(&mut self) -> Option<u8> {
-        Some(*self.take(1)?.first()?)
-    }
-    fn u32(&mut self) -> Option<u32> {
-        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
-    }
-    fn i64(&mut self) -> Option<i64> {
-        Some(i64::from_le_bytes(self.take(8)?.try_into().ok()?))
-    }
-    fn u64(&mut self) -> Option<u64> {
-        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
-    }
-    fn len(&mut self) -> Option<usize> {
-        let n = self.u32()? as usize;
-        (n <= DPC1_MAX_ENTRIES).then_some(n)
-    }
-    fn string(&mut self) -> Option<String> {
-        let n = self.u32()? as usize;
-        if n > DPC1_MAX_STRING {
-            return None;
-        }
-        Some(std::str::from_utf8(self.take(n)?).ok()?.to_owned())
-    }
-    fn strings(&mut self) -> Option<Vec<String>> {
-        let n = self.len()?;
-        (0..n).map(|_| self.string()).collect()
-    }
+impl Dpc1ReaderExt for Dpc1Reader<'_> {
     fn ingredients(&mut self) -> Option<Vec<Ingr>> {
         let n = self.len()?;
         (0..n)
@@ -659,33 +572,8 @@ impl<'a> Dpc1Reader<'a> {
             result,
         })
     }
-    fn map(&mut self) -> Option<std::collections::BTreeMap<String, String>> {
-        let n = self.len()?;
-        let mut map = std::collections::BTreeMap::new();
-        for _ in 0..n {
-            if map.insert(self.string()?, self.string()?).is_some() {
-                return None;
-            }
-        }
-        Some(map)
-    }
 }
 
-fn dpc1_u32_into(out: &mut Vec<u8>, v: usize) {
-    out.extend_from_slice(&(v as u32).to_le_bytes());
-}
-
-fn dpc1_string_into(out: &mut Vec<u8>, value: &str) {
-    dpc1_u32_into(out, value.len());
-    out.extend_from_slice(value.as_bytes());
-}
-
-fn dpc1_strings_into(out: &mut Vec<u8>, list: &[String]) {
-    dpc1_u32_into(out, list.len());
-    for entry in list {
-        dpc1_string_into(out, entry);
-    }
-}
 
 fn dpc1_ingredients_into(out: &mut Vec<u8>, list: &[Ingr]) {
     dpc1_u32_into(out, list.len());
@@ -716,13 +604,6 @@ fn dpc1_smithing_into(out: &mut Vec<u8>, recipe: &SmithingRecipe) {
     }
 }
 
-fn dpc1_map_into(out: &mut Vec<u8>, map: &std::collections::BTreeMap<String, String>) {
-    dpc1_u32_into(out, map.len());
-    for (key, value) in map {
-        dpc1_string_into(out, key);
-        dpc1_string_into(out, value);
-    }
-}
 
 fn dpc1_encode(snapshot: &Dpc1Snapshot) -> Option<Vec<u8>> {
     let mut out = Vec::new();
@@ -981,11 +862,6 @@ where
     Ok((snapshot, false))
 }
 
-fn dpc1_configured_cache_dir() -> Option<std::path::PathBuf> {
-    std::env::var_os("MEGU_DATAPACK_CACHE_DIR")
-        .filter(|value| !value.is_empty())
-        .map(std::path::PathBuf::from)
-}
 
 #[cfg(test)]
 mod bot_boot_cache_tests {
@@ -1890,907 +1766,92 @@ fn place_template_live(
 //        uniform_bonus_count: `count + nextInt(level * bonusMultiplier + 1)`.
 // ---------------------------------------------------------------------------
 
-/// `evy`/`daj` number provider: a constant, a uniform range, or a
-/// level-based value (`linear`, `clamped`, `fraction`, `levels_squared`)
-/// evaluated at an enchantment level.
 #[cfg(test)]
-#[derive(Clone, Debug)]
-enum LootNum {
-    Constant(f64),
-    Uniform(f64, f64),
-    Linear { base: f64, per_level: f64 },
-    Clamped(Box<LootNum>, f64, f64),
-    Fraction(Box<LootNum>, Box<LootNum>),
-    LevelsSquared(f64),
-    /// An unrecognized provider — fail closed as zero.
-    Unsupported,
-}
-
+pub(crate) use loot_table_cross_check::{
+    loot_apply_function, loot_condition, loot_condition_holds, loot_entry_node, loot_expand_entry,
+    loot_function,
+};
 #[cfg(test)]
-impl LootNum {
-    fn f32(&self, ctx: &mut LootEvalContext, level: i32) -> f32 {
-        match self {
-            LootNum::Constant(v) => *v as f32,
-            LootNum::Uniform(lo, hi) => (*lo + (*hi - *lo) * ctx.rng.next_f32() as f64) as f32,
-            LootNum::Linear { base, per_level } => {
-                (*base + *per_level * (level - 1) as f64) as f32
-            }
-            LootNum::Clamped(inner, lo, hi) => {
-                inner.f32(ctx, level).clamp(*lo as f32, *hi as f32)
-            }
-            LootNum::Fraction(num, den) => {
-                let d = den.f32(ctx, level);
-                if d == 0.0 {
-                    0.0
-                } else {
-                    num.f32(ctx, level) / d
-                }
-            }
-            LootNum::LevelsSquared(added) => (level * level) as f32 + *added as f32,
-            LootNum::Unsupported => 0.0,
-        }
-    }
-
-    /// `evy.a(LootContext)`: integral uniform bounds use the
-    /// `nextInt(max - min + 1) + min` draw; fractional bounds floor a float.
-    fn i32(&self, ctx: &mut LootEvalContext, level: i32) -> i32 {
-        match self {
-            LootNum::Uniform(lo, hi) if lo.fract() == 0.0 && hi.fract() == 0.0 => {
-                let (lo, hi) = (*lo as i64, *hi as i64);
-                if lo >= hi {
-                    lo as i32
-                } else {
-                    (ctx.rng.next_bound((hi - lo + 1).min(i32::MAX as i64) as i32) as i64 + lo)
-                        as i32
-                }
-            }
-            _ => self.f32(ctx, level).floor() as i32,
-        }
-    }
-}
-
-/// Number provider parse: scalar, `{"type":"uniform","min","max"}`,
-/// `{"type":"constant","value"}`, `{"type":"linear",...}`, `clamped`,
-/// `fraction`, `levels_squared`, or a `{min,max}` shorthand for uniform.
-#[cfg(test)]
-fn loot_num(j: Option<&J>, default: LootNum) -> LootNum {
-    let Some(j) = j else { return default };
-    match j {
-        J::Num(n) => LootNum::Constant(*n),
-        J::Obj(_) => {
-            let bare = |k: &str| dpj_f64(j, k);
-            match dpj_ns_id(j, "type").as_str() {
-                "uniform" => LootNum::Uniform(bare("min"), bare("max")),
-                "constant" => LootNum::Constant(bare("value")),
-                "linear" => LootNum::Linear {
-                    base: bare("base"),
-                    per_level: bare("per_level_above_first"),
-                },
-                "clamped" => LootNum::Clamped(
-                    Box::new(loot_num(j.get("value"), LootNum::Unsupported)),
-                    bare("min"),
-                    bare("max"),
-                ),
-                "fraction" => LootNum::Fraction(
-                    Box::new(loot_num(j.get("numerator"), LootNum::Unsupported)),
-                    Box::new(loot_num(j.get("denominator"), LootNum::Unsupported)),
-                ),
-                "levels_squared" => LootNum::LevelsSquared(bare("added")),
-                _ if j.get("min").is_some() || j.get("max").is_some() => {
-                    LootNum::Uniform(bare("min"), bare("max"))
-                }
-                _ => LootNum::Unsupported,
-            }
-        }
-        _ => LootNum::Unsupported,
-    }
-}
-
-/// `true`/`1` JSON boolean.
-#[cfg(test)]
-fn loot_jbool(j: &J, key: &str) -> bool {
-    match j.get(key) {
-        Some(J::Num(n)) => *n != 0.0,
-        Some(J::Str(s)) => s == "true",
-        _ => false,
-    }
-}
-
-/// One `match_tool` `items` element: a plain id or a `#tag`.
-#[cfg(test)]
-#[derive(Clone, Debug)]
-enum LootItemMatcher {
-    Id(String),
-    Tag(String),
-}
-
-/// One `match_tool` enchantment predicate: ids set + optional level bounds.
-#[cfg(test)]
-#[derive(Clone, Debug)]
-struct MatchToolEnchant {
-    ids: Vec<String>,
-    min: Option<i32>,
-    max: Option<i32>,
-}
-
-/// The implemented `minecraft:` loot conditions (`evc` registry subset).
-/// `Unsupported` is the fail-closed bucket: an unknown condition type can
-/// never turn a drop on.
-#[cfg(test)]
-#[derive(Clone, Debug)]
-enum LootCondition {
-    SurvivesExplosion,
-    RandomChance(LootNum),
-    RandomChanceEnchantedBonus {
-        enchantment: String,
-        unenchanted: f32,
-        enchanted: LootNum,
-    },
-    KilledByPlayer,
-    Inverted(Box<LootCondition>),
-    AnyOf(Vec<LootCondition>),
-    AllOf(Vec<LootCondition>),
-    MatchTool {
-        items: Option<Vec<LootItemMatcher>>,
-        enchantments: Vec<MatchToolEnchant>,
-    },
-    Unsupported,
-}
-
-/// `HolderSet` spelling: `"id"`, `"#tag"`, or a list of ids (tags allowed).
-#[cfg(test)]
-fn loot_item_matchers(j: Option<&J>) -> Option<Vec<LootItemMatcher>> {
-    let j = j?;
-    let push = |v: &J, out: &mut Vec<LootItemMatcher>| {
-        let s = v.str();
-        if let Some(t) = s.strip_prefix('#') {
-            out.push(LootItemMatcher::Tag(t.to_owned()));
-        } else if !s.is_empty() {
-            out.push(LootItemMatcher::Id(s.to_owned()));
-        }
-    };
-    let mut out = Vec::new();
-    match j {
-        J::Str(_) => push(j, &mut out),
-        J::Arr(a) => {
-            for v in a {
-                push(v, &mut out);
-            }
-        }
-        _ => return None,
-    }
-    Some(out)
-}
-
-/// `{"enchantments": id|[ids], "levels": n|{"min","max"}}` entries.
-#[cfg(test)]
-fn loot_match_tool_enchants(j: Option<&J>) -> Vec<MatchToolEnchant> {
-    let mut out = Vec::new();
-    for e in dpj_opt_arr(j) {
-        // Exact parity with the original reader: only bare strings count, and
-        // an array element that is not a string contributes `""` (kept, so a
-        // non-empty list still yields an entry).
-        let ids: Vec<String> = match e.get("enchantments").or_else(|| e.get("enchantment")) {
-            Some(J::Str(s)) => vec![s.clone()],
-            Some(J::Arr(a)) => a.iter().map(|v| v.str().to_owned()).collect(),
-            _ => Vec::new(),
-        };
-        if ids.is_empty() {
-            continue;
-        }
-        let (mut min, mut max) = (None, None);
-        match e.get("levels") {
-            Some(J::Num(n)) => {
-                min = Some(*n as i32);
-                max = Some(*n as i32);
-            }
-            Some(levels) => {
-                min = levels.get("min").map(|v| v.num() as i32);
-                max = levels.get("max").map(|v| v.num() as i32);
-            }
-            None => {}
-        }
-        out.push(MatchToolEnchant { ids, min, max });
-    }
-    out
-}
-
-#[cfg(test)]
-fn loot_condition(j: &J) -> LootCondition {
-    let id = dpj_ns_id(j, "condition");
-    match id.as_str() {
-        "survives_explosion" => LootCondition::SurvivesExplosion,
-        "random_chance" => {
-            LootCondition::RandomChance(loot_num(j.get("chance"), LootNum::Unsupported))
-        }
-        "random_chance_with_enchanted_bonus" => LootCondition::RandomChanceEnchantedBonus {
-            enchantment: dpj_str(j, "enchantment"),
-            unenchanted: j
-                .get("unenchanted_chance")
-                .or_else(|| j.get("base_chance"))
-                .map_or(0.0, J::num) as f32,
-            enchanted: loot_num(j.get("enchanted_chance"), LootNum::Unsupported),
-        },
-        "killed_by_player" => LootCondition::KilledByPlayer,
-        "inverted" => j.get("term").map_or(LootCondition::Unsupported, |t| {
-            LootCondition::Inverted(Box::new(loot_condition(t)))
-        }),
-        "any_of" | "all_of" => {
-            let Some(terms) = j.get("terms").and_then(J::as_arr) else {
-                return LootCondition::Unsupported;
-            };
-            let terms = terms.iter().map(loot_condition).collect::<Vec<_>>();
-            if id == "any_of" {
-                LootCondition::AnyOf(terms)
-            } else {
-                LootCondition::AllOf(terms)
-            }
-        }
-        "match_tool" => {
-            let pred = j.get("predicate").cloned().unwrap_or(J::Obj(Vec::new()));
-            LootCondition::MatchTool {
-                items: loot_item_matchers(pred.get("items").or_else(|| pred.get("item"))),
-                enchantments: loot_match_tool_enchants(pred.get("enchantments")),
-            }
-        }
-        _ => LootCondition::Unsupported,
-    }
-}
-
-#[cfg(test)]
-fn loot_conditions(j: Option<&J>) -> Vec<LootCondition> {
-    dpj_opt_arr(j).iter().map(loot_condition).collect()
-}
-
-/// `apply_bonus` formula id + parameters.
-#[cfg(test)]
-#[derive(Clone, Debug)]
-enum ApplyBonusFormula {
-    OreDrops,
-    UniformBonusCount { bonus_multiplier: i32 },
-    BinomialWithBonusCount { extra: i32, probability: f32 },
-}
-
-/// The implemented `minecraft:` loot functions (`eth` registry subset).
-/// `Unsupported` functions are parse-time kept but evaluation no-ops.
-#[cfg(test)]
-#[derive(Clone, Debug)]
-enum LootFunction {
-    SetCount { provider: LootNum, add: bool },
-    ApplyBonus { enchantment: String, formula: ApplyBonusFormula },
-    ExplosionDecay,
-    FurnaceSmelt,
-    LimitCount { min: Option<LootNum>, max: Option<LootNum> },
-    SetDamage { provider: LootNum, add: bool },
-    /// `minecraft:sequence` — runs each child function in order.
-    Sequence(Vec<LootFuncNode>),
-    Unsupported,
-}
-
-/// A function plus the `conditions` array gating it.
-#[cfg(test)]
-#[derive(Clone, Debug)]
-struct LootFuncNode {
-    func: LootFunction,
-    conditions: Vec<LootCondition>,
-}
-
-#[cfg(test)]
-fn loot_function(j: &J) -> LootFunction {
-    let id = dpj_ns_id(j, "function");
-    match id.as_str() {
-        "set_count" => LootFunction::SetCount {
-            provider: loot_num(j.get("count"), LootNum::Constant(0.0)),
-            add: loot_jbool(j, "add"),
-        },
-        "apply_bonus" => {
-            let params = j.get("parameters");
-            let formula = match dpj_ns_id(j, "formula").as_str() {
-                "ore_drops" => ApplyBonusFormula::OreDrops,
-                "uniform_bonus_count" => ApplyBonusFormula::UniformBonusCount {
-                    bonus_multiplier: params.map_or(0, |p| dpj_i32(p, "bonusMultiplier")),
-                },
-                "binomial_with_bonus_count" => ApplyBonusFormula::BinomialWithBonusCount {
-                    extra: params.map_or(0, |p| dpj_i32(p, "extra")),
-                    probability: params.map_or(0.0, |p| dpj_f64(p, "probability")) as f32,
-                },
-                _ => return LootFunction::Unsupported,
-            };
-            LootFunction::ApplyBonus {
-                enchantment: dpj_str(j, "enchantment"),
-                formula,
-            }
-        }
-        "explosion_decay" => LootFunction::ExplosionDecay,
-        "furnace_smelt" => LootFunction::FurnaceSmelt,
-        "limit_count" => {
-            let (mut min, mut max) = (None, None);
-            match j.get("limit") {
-                Some(J::Num(_)) => {
-                    let v = loot_num(j.get("limit"), LootNum::Unsupported);
-                    min = Some(v.clone());
-                    max = Some(v);
-                }
-                Some(limit) => {
-                    min = limit
-                        .get("min")
-                        .map(|v| loot_num(Some(v), LootNum::Unsupported));
-                    max = limit
-                        .get("max")
-                        .map(|v| loot_num(Some(v), LootNum::Unsupported));
-                }
-                None => {}
-            }
-            LootFunction::LimitCount { min, max }
-        }
-        "set_damage" => LootFunction::SetDamage {
-            provider: loot_num(j.get("damage"), LootNum::Constant(0.0)),
-            add: loot_jbool(j, "add"),
-        },
-        "sequence" => LootFunction::Sequence(loot_func_nodes(j.get("functions"))),
-        _ => LootFunction::Unsupported,
-    }
-}
-
-#[cfg(test)]
-fn loot_func_nodes(j: Option<&J>) -> Vec<LootFuncNode> {
-    dpj_opt_arr(j)
-        .iter()
-        .map(|f| LootFuncNode {
-            func: loot_function(f),
-            conditions: loot_conditions(f.get("conditions")),
-        })
-        .collect()
-}
-
-/// `esf` LootPoolEntries: every kind a pool or composite child can be.
-#[cfg(test)]
-#[derive(Clone, Debug)]
-enum LootEntryKind {
-    Item,
-    /// `expand`: the vanilla two-mode tag entry (see `esm`).
-    Tag { expand: bool },
-    /// `minecraft:loot_table` — NestedLootTable, resolved through
-    /// `loot_table_json` with the context's visited-set cycle guard.
-    Table,
-    Alternatives,
-    Group,
-    Sequence,
-    Empty,
-}
-
-/// One parsed pool/composite entry.
-#[cfg(test)]
-#[derive(Clone, Debug)]
-struct LootEntryNode {
-    kind: LootEntryKind,
-    /// Item id, tag id, or nested table id depending on `kind`.
-    name: String,
-    weight: i32,
-    quality: i32,
-    conditions: Vec<LootCondition>,
-    functions: Vec<LootFuncNode>,
-    children: Vec<LootEntryNode>,
-}
-
-#[cfg(test)]
-fn loot_entry_node(j: &J) -> LootEntryNode {
-    let kind = match dpj_ns_id(j, "type").as_str() {
-        "item" => LootEntryKind::Item,
-        "tag" => LootEntryKind::Tag {
-            expand: loot_jbool(j, "expand"),
-        },
-        "loot_table" => LootEntryKind::Table,
-        "alternatives" => LootEntryKind::Alternatives,
-        "group" => LootEntryKind::Group,
-        "sequence" => LootEntryKind::Sequence,
-        // `empty`, `dynamic`, `slot` and unknown kinds: never emit.
-        _ => LootEntryKind::Empty,
-    };
-    LootEntryNode {
-        kind,
-        name: dpj_str(j, "name"),
-        weight: j.get("weight").map_or(1, |v| v.num() as i32),
-        quality: dpj_i32(j, "quality"),
-        conditions: loot_conditions(j.get("conditions")),
-        functions: loot_func_nodes(j.get("functions")),
-        children: dpj_map(j, "children", loot_entry_node),
-    }
-}
-
-#[cfg(test)]
-struct LootPoolDef {
-    rolls: LootNum,
-    bonus_rolls: LootNum,
-    conditions: Vec<LootCondition>,
-    entries: Vec<LootEntryNode>,
-    functions: Vec<LootFuncNode>,
-}
-
-#[cfg(test)]
-struct LootTableDef {
-    pools: Vec<LootPoolDef>,
-    functions: Vec<LootFuncNode>,
-}
-
-#[cfg(test)]
-fn loot_table_def(j: &J) -> LootTableDef {
-    LootTableDef {
-        pools: dpj_map(j, "pools", |p| LootPoolDef {
-            rolls: loot_num(p.get("rolls"), LootNum::Constant(1.0)),
-            bonus_rolls: loot_num(p.get("bonus_rolls"), LootNum::Constant(0.0)),
-            conditions: loot_conditions(p.get("conditions")),
-            entries: dpj_map(p, "entries", loot_entry_node),
-            functions: loot_func_nodes(p.get("functions")),
-        }),
-        functions: loot_func_nodes(j.get("functions")),
-    }
-}
-
-/// One stack produced by the evaluator.
-#[cfg(test)]
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct LootDrop {
-    /// Namespaced item id (`minecraft:diamond`).
-    item: String,
-    count: i32,
-    /// Damage value; `0` is undamaged.
-    damage: i32,
-}
-
-/// The tool the roll attributes `match_tool` / `enchantment` lookups to
-/// (vanilla's `TOOL` loot-context parameter).
-#[cfg(test)]
-#[derive(Clone, Debug, Default)]
-struct LootTool {
-    /// Item id, any namespace spelling.
-    item: String,
-    /// Enchantment id → level; both `silk_touch` and `minecraft:silk_touch`
-    /// spellings resolve.
-    enchantments: std::collections::BTreeMap<String, i32>,
-}
-
-/// Non-parser state for one `evaluate_loot_table*` call. `rng` is Java's
-/// `java.util.Random` stream (`crate::generation_math::Lcg`), so the same
-/// seed replays the same draws.
-#[cfg(test)]
-struct LootEvalContext {
-    rng: crate::generation_math::Lcg,
-    /// `luck` attribute (entity/generic.luck) feeding `quality` and
-    /// `bonus_rolls`.
-    luck: f32,
-    killed_by_player: bool,
-    tool: Option<LootTool>,
-    /// `EXPLOSION_RADIUS` loot-context parameter; `None` means no explosion.
-    explosion_radius: Option<f32>,
-    depth: usize,
-    visiting: HashSet<String>,
-}
-
-#[cfg(test)]
-impl LootEvalContext {
-    fn seeded(seed: u64) -> Self {
-        LootEvalContext {
-            rng: crate::generation_math::Lcg::new(seed),
-            luck: 0.0,
-            killed_by_player: false,
-            tool: None,
-            explosion_radius: None,
-            depth: 0,
-            visiting: HashSet::new(),
-        }
-    }
-
-    /// Enchantment level on the tool, both `id` and `minecraft:id` spellings.
-    fn tool_level(&self, id: &str) -> i32 {
-        let Some(tool) = &self.tool else {
-            return 0;
-        };
-        let bare = dp_bare_id(id);
-        tool.enchantments
-            .get(id)
-            .or_else(|| tool.enchantments.get(bare))
-            .copied()
-            .unwrap_or(0)
-    }
-}
-
-/// Expanded member list of an item tag via the datapack registry, normalized
-/// to namespaced ids.
-#[cfg(test)]
-fn loot_item_tag_members(tag: &str) -> Vec<String> {
-    datapack_tag_members("item", &dp_norm_id(tag))
-        .into_iter()
-        .map(|m| dp_norm_id(&m))
-        .collect()
-}
-
-/// `#tag` membership test that accepts both the builtin bare members and the
-/// datapack-loaded namespaced ones.
-#[cfg(test)]
-fn loot_item_in_tag(tag: &str, item: &str) -> bool {
-    let tag = dp_norm_id(tag);
-    let item = dp_norm_id(item);
-    datapack_tag_contains("item", &tag, &item)
-        || datapack_tag_contains("item", &tag, dp_bare_id(&item))
-}
-
-#[cfg(test)]
-fn loot_match_tool(items: &Option<Vec<LootItemMatcher>>, enchants: &[MatchToolEnchant], ctx: &LootEvalContext) -> bool {
-    // Vanilla `evj`: no TOOL parameter means the condition fails even with an
-    // empty predicate.
-    let Some(tool) = &ctx.tool else {
-        return false;
-    };
-    if let Some(matchers) = items {
-        let tool_item = dp_norm_id(&tool.item);
-        if !matchers.iter().any(|m| match m {
-            LootItemMatcher::Id(id) => dp_norm_id(id) == tool_item,
-            LootItemMatcher::Tag(tag) => loot_item_in_tag(tag, &tool_item),
-        }) {
-            return false;
-        }
-    }
-    enchants.iter().all(|e| {
-        let lvl = e
-            .ids
-            .iter()
-            .map(|id| ctx.tool_level(id))
-            .max()
-            .unwrap_or(0);
-        lvl > 0 && e.min.is_none_or(|m| lvl >= m) && e.max.is_none_or(|m| lvl <= m)
-    })
-}
-
-#[cfg(test)]
-fn loot_condition_holds(c: &LootCondition, ctx: &mut LootEvalContext) -> bool {
-    match c {
-        LootCondition::SurvivesExplosion => match ctx.explosion_radius {
-            Some(r) => ctx.rng.next_f32() <= 1.0 / r.max(1.0e-6),
-            None => true,
-        },
-        LootCondition::RandomChance(provider) => {
-            let chance = provider.f32(ctx, 0);
-            ctx.rng.next_f32() < chance
-        }
-        LootCondition::RandomChanceEnchantedBonus {
-            enchantment,
-            unenchanted,
-            enchanted,
-        } => {
-            let level = ctx.tool_level(enchantment);
-            let chance = if level > 0 {
-                enchanted.f32(ctx, level)
-            } else {
-                *unenchanted
-            };
-            ctx.rng.next_f32() < chance
-        }
-        LootCondition::KilledByPlayer => ctx.killed_by_player,
-        LootCondition::Inverted(term) => !loot_condition_holds(term, ctx),
-        LootCondition::AnyOf(terms) => terms.iter().any(|t| loot_condition_holds(t, ctx)),
-        LootCondition::AllOf(terms) => terms.iter().all(|t| loot_condition_holds(t, ctx)),
-        LootCondition::MatchTool { items, enchantments } => {
-            loot_match_tool(items, enchantments, ctx)
-        }
-        LootCondition::Unsupported => false,
-    }
-}
-
-#[cfg(test)]
-fn loot_conditions_pass(conditions: &[LootCondition], ctx: &mut LootEvalContext) -> bool {
-    conditions.iter().all(|c| loot_condition_holds(c, ctx))
-}
-
-/// A weighted candidate emitted by `loot_expand_entry` (`esg` LootPoolEntry).
-/// `member` is set only for `expand: true` tag members — those emit their
-/// item directly and skip the entry's functions (the `esm$1` quirk).
-#[cfg(test)]
-struct LootCandidate<'a> {
-    node: &'a LootEntryNode,
-    member: Option<String>,
-}
-
-/// `esh.expand`: conditions first, then emit candidates through the consumer.
-/// Returns whether the container expanded (what alternatives/sequence read).
-#[cfg(test)]
-fn loot_expand_entry<'a>(
-    node: &'a LootEntryNode,
-    ctx: &mut LootEvalContext,
-    out: &mut Vec<LootCandidate<'a>>,
-) -> bool {
-    if !loot_conditions_pass(&node.conditions, ctx) {
-        return false;
-    }
-    match &node.kind {
-        LootEntryKind::Empty
-        | LootEntryKind::Item
-        | LootEntryKind::Table
-        | LootEntryKind::Tag { expand: false } => {
-            out.push(LootCandidate {
-                node,
-                member: None,
-            });
-            true
-        }
-        LootEntryKind::Tag { expand: true } => {
-            for member in loot_item_tag_members(&node.name) {
-                out.push(LootCandidate {
-                    node,
-                    member: Some(member),
-                });
-            }
-            true
-        }
-        LootEntryKind::Alternatives => node
-            .children
-            .iter()
-            .any(|c| loot_expand_entry(c, ctx, out)),
-        LootEntryKind::Group => {
-            for c in &node.children {
-                loot_expand_entry(c, ctx, out);
-            }
-            true
-        }
-        LootEntryKind::Sequence => node
-            .children
-            .iter()
-            .all(|c| loot_expand_entry(c, ctx, out)),
-    }
-}
-
-/// `esj$c.a(F)`: effective weight `max(0, floor(weight + quality * luck))`.
-#[cfg(test)]
-fn loot_eff_weight(node: &LootEntryNode, luck: f32) -> i32 {
-    (node.weight as f32 + node.quality as f32 * luck)
-        .floor()
-        .max(0.0) as i32
-}
-
-/// `furnace_smelt`: the first smelting recipe whose ingredient matches.
-#[cfg(test)]
-fn loot_smelt_result(item: &str) -> Option<String> {
-    let item_id = name_to_item(dp_bare_id(item))?;
-    smelt_out(item_id).and_then(|(output, _)| item_to_name(output)).map(dp_norm_id)
-}
-
-#[cfg(test)]
-fn loot_apply_func_nodes(drop: &mut LootDrop, nodes: &[LootFuncNode], ctx: &mut LootEvalContext) {
-    for node in nodes {
-        if loot_conditions_pass(&node.conditions, ctx) {
-            loot_apply_function(drop, &node.func, ctx);
-        }
-    }
-}
-
-#[cfg(test)]
-fn loot_apply_function(drop: &mut LootDrop, func: &LootFunction, ctx: &mut LootEvalContext) {
-    match func {
-        LootFunction::SetCount { provider, add } => {
-            let v = provider.i32(ctx, 0);
-            drop.count = if *add { drop.count + v } else { v };
-        }
-        LootFunction::ApplyBonus { enchantment, formula } => {
-            let level = ctx.tool_level(enchantment).clamp(0, 1 << 20);
-            drop.count = match formula {
-                ApplyBonusFormula::OreDrops => {
-                    // Draws even at level 0 (vanilla calls nextInt unconditionally).
-                    let roll = ctx.rng.next_bound(level + 2) - 1;
-                    drop.count * (roll.max(0) + 1)
-                }
-                ApplyBonusFormula::UniformBonusCount { bonus_multiplier } => {
-                    drop.count + ctx.rng.next_bound(level * bonus_multiplier + 1)
-                }
-                ApplyBonusFormula::BinomialWithBonusCount { extra, probability } => {
-                    let mut count = drop.count;
-                    for _ in 0..(level + extra).max(0) {
-                        if ctx.rng.next_f32() < *probability {
-                            count += 1;
-                        }
-                    }
-                    count
-                }
-            };
-        }
-        LootFunction::ExplosionDecay => {
-            if let Some(radius) = ctx.explosion_radius {
-                let p = 1.0 / radius.max(1.0e-6);
-                let mut keep = 0;
-                for _ in 0..drop.count.max(0) {
-                    if ctx.rng.next_f32() <= p {
-                        keep += 1;
-                    }
-                }
-                drop.count = keep;
-            }
-        }
-        LootFunction::FurnaceSmelt => {
-            if let Some(item) = loot_smelt_result(&drop.item) {
-                drop.item = item;
-            }
-        }
-        LootFunction::LimitCount { min, max } => {
-            let lo = min
-                .as_ref()
-                .map(|p| p.i32(ctx, 0))
-                .unwrap_or(i32::MIN);
-            let hi = max
-                .as_ref()
-                .map(|p| p.i32(ctx, 0))
-                .unwrap_or(i32::MAX);
-            drop.count = drop.count.clamp(lo, hi);
-        }
-        LootFunction::SetDamage { provider, add } => {
-            let Some(id) = name_to_item(&drop.item) else {
-                return;
-            };
-            let Some(max_damage) = tool_max_damage(id).or_else(|| armor_max_damage(id))
-            else {
-                return;
-            };
-            if max_damage <= 0 {
-                return;
-            }
-            let base = if *add {
-                1.0 - drop.damage as f32 / max_damage as f32
-            } else {
-                0.0
-            };
-            let requested = provider.f32(ctx, 0) + base;
-            drop.damage = ((1.0 - requested.clamp(0.0, 1.0)) * max_damage as f32).floor() as i32;
-        }
-        LootFunction::Sequence(children) => loot_apply_func_nodes(drop, children, ctx),
-        LootFunction::Unsupported => {}
-    }
-}
-
-/// `esj$1`: one emitted stack — the entry's composed functions run on it and a
-/// non-positive count drops it. Shared by every candidate source below.
-#[cfg(test)]
-fn loot_emit(
-    mut drop: LootDrop,
-    node: &LootEntryNode,
-    ctx: &mut LootEvalContext,
-    out: &mut Vec<LootDrop>,
-) {
-    loot_apply_func_nodes(&mut drop, &node.functions, ctx);
-    if drop.count > 0 {
-        out.push(drop);
-    }
-}
-
-/// `esj$c.a(F)`: the picked candidate emits stacks through the entry's composed
-/// functions (except expanded tag members, which skip them).
-#[cfg(test)]
-fn loot_candidate_generate(
-    candidate: &LootCandidate,
-    ctx: &mut LootEvalContext,
-    out: &mut Vec<LootDrop>,
-) {
-    if let Some(member) = &candidate.member {
-        out.push(LootDrop {
-            item: member.clone(),
-            count: 1,
-            damage: 0,
-        });
-        return;
-    }
-    let node = candidate.node;
-    let stack = |item: String| LootDrop {
-        item,
-        count: 1,
-        damage: 0,
-    };
-    match &node.kind {
-        LootEntryKind::Item => loot_emit(stack(dp_norm_id(&node.name)), node, ctx, out),
-        LootEntryKind::Tag { expand: false } => {
-            for member in loot_item_tag_members(&node.name) {
-                loot_emit(stack(member), node, ctx, out);
-            }
-        }
-        LootEntryKind::Table => {
-            for drop in loot_table_cross_check::evaluate_loot_table(&node.name, ctx) {
-                loot_emit(drop, node, ctx, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// `erv.b` — ONE roll: expand every entry (conditions evaluated now), keep
-/// positive-weight candidates, weighted pick.
-#[cfg(test)]
-fn loot_pool_roll<'a>(pool: &'a LootPoolDef, ctx: &mut LootEvalContext, out: &mut Vec<LootDrop>) {
-    let mut candidates: Vec<LootCandidate<'a>> = Vec::new();
-    for entry in &pool.entries {
-        loot_expand_entry(entry, ctx, &mut candidates);
-    }
-    candidates.retain(|c| loot_eff_weight(c.node, ctx.luck) > 0);
-    if candidates.is_empty() {
-        return;
-    }
-    if candidates.len() == 1 {
-        loot_candidate_generate(&candidates[0], ctx, out);
-        return;
-    }
-    let total: i32 = candidates
-        .iter()
-        .map(|c| loot_eff_weight(c.node, ctx.luck))
-        .sum();
-    let mut pick = ctx.rng.next_bound(total);
-    for candidate in &candidates {
-        pick -= loot_eff_weight(candidate.node, ctx.luck);
-        if pick < 0 {
-            loot_candidate_generate(candidate, ctx, out);
-            return;
-        }
-    }
-}
-
-#[cfg(test)]
-fn loot_eval_table_def(def: &LootTableDef, ctx: &mut LootEvalContext) -> Vec<LootDrop> {
-    let mut out = Vec::new();
-    for pool in &def.pools {
-        // `erv.a`: pool conditions gate the whole pool, then
-        // `rolls + floor(bonus_rolls * luck)` independent rolls.
-        if !loot_conditions_pass(&pool.conditions, ctx) {
-            continue;
-        }
-        let rolls = pool.rolls.i32(ctx, 0)
-            + (pool.bonus_rolls.f32(ctx, 0) * ctx.luck).floor() as i32;
-        let mut produced = Vec::new();
-        for _ in 0..rolls.max(0) {
-            loot_pool_roll(pool, ctx, &mut produced);
-        }
-        for mut drop in produced {
-            loot_apply_func_nodes(&mut drop, &pool.functions, ctx);
-            if drop.count > 0 {
-                out.push(drop);
-            }
-        }
-    }
-    for drop in out.iter_mut() {
-        loot_apply_func_nodes(drop, &def.functions, ctx);
-    }
-    out.retain(|d| d.count > 0);
-    out
-}
+pub(crate) use megu_sim::datapack_loot_ast::{LootDrop, LootEvalContext, LootTool};
 
 /// The `loot_table` cross-check: a second, dependency-free evaluator the
-/// fixtures run beside `chest_loot` to pin the same drops. Test-only.
+/// fixtures run beside `chest_loot` to pin the same drops. Core AST lives in
+/// `megu_sim::datapack_loot_ast`. Test-only.
 #[cfg(test)]
 mod loot_table_cross_check {
     use super::*;
+    use megu_sim::datapack_loot_ast::{
+        evaluate_loot_table_json_with, evaluate_loot_table_with, LootAstHooks,
+    };
 
-    /// The nesting/cycle guard for `minecraft:loot_table` entries: the context's
-    /// visited set mirrors vanilla's "Detected infinite loop" skip, and the depth
-    /// cap stops non-cyclic runaway nesting.
-    pub(super) const LOOT_EVAL_MAX_DEPTH: usize = 64;
-
-    /// Evaluate the loot table `id` (a datapack `loot_table` JSON looked up via
-    /// `loot_table_json`; a bare path reads as `minecraft:`). Unknown tables and
-    /// cyclic references evaluate to nothing — never panics.
-    pub(super) fn evaluate_loot_table(id: &str, ctx: &mut LootEvalContext) -> Vec<LootDrop> {
-        let id = dp_norm_id(id);
-        if ctx.depth >= LOOT_EVAL_MAX_DEPTH || !ctx.visiting.insert(id.clone()) {
-            return Vec::new();
-        }
-        ctx.depth += 1;
-        let out = loot_table_json(&id)
-            .and_then(|body| jparse(body.as_bytes()))
-            .map(|j| loot_eval_table_def(&loot_table_def(&j), ctx))
-            .unwrap_or_default();
-        ctx.depth -= 1;
-        ctx.visiting.remove(&id);
-        out
+    fn loot_item_tag_members(tag: &str) -> Vec<String> {
+        datapack_tag_members("item", &dp_norm_id(tag))
+            .into_iter()
+            .map(|m| dp_norm_id(&m))
+            .collect()
     }
 
-    /// Evaluate a loot-table JSON body directly (same pipeline as
-    /// `evaluate_loot_table`, but the table need not come from a datapack).
-    pub(super) fn evaluate_loot_table_json(json_str: &str, ctx: &mut LootEvalContext) -> Vec<LootDrop> {
-        jparse(json_str.as_bytes())
-            .map(|j| loot_eval_table_def(&loot_table_def(&j), ctx))
-            .unwrap_or_default()
+    fn loot_item_in_tag(tag: &str, item: &str) -> bool {
+        let tag = dp_norm_id(tag);
+        let item = dp_norm_id(item);
+        datapack_tag_contains("item", &tag, &item)
+            || datapack_tag_contains("item", &tag, dp_bare_id(&item))
+    }
+
+    fn loot_smelt_result(item: &str) -> Option<String> {
+        let item_id = name_to_item(dp_bare_id(item))?;
+        smelt_out(item_id)
+            .and_then(|(output, _)| item_to_name(output))
+            .map(dp_norm_id)
+    }
+
+    fn loot_max_damage(item: &str) -> Option<i64> {
+        let id = name_to_item(item)?;
+        tool_max_damage(id).or_else(|| armor_max_damage(id))
+    }
+
+    const HOOKS: LootAstHooks = LootAstHooks {
+        item_tag_members: loot_item_tag_members,
+        item_tag_contains: loot_item_in_tag,
+        smelt_result: loot_smelt_result,
+        max_damage: loot_max_damage,
+        table_json: loot_table_json,
+    };
+
+    pub(super) fn evaluate_loot_table(id: &str, ctx: &mut LootEvalContext) -> Vec<LootDrop> {
+        evaluate_loot_table_with(id, ctx, &HOOKS)
+    }
+
+    pub(super) fn evaluate_loot_table_json(
+        json_str: &str,
+        ctx: &mut LootEvalContext,
+    ) -> Vec<LootDrop> {
+        evaluate_loot_table_json_with(json_str, ctx, &HOOKS)
+    }
+
+    pub(super) use megu_sim::datapack_loot_ast::{
+        loot_condition, loot_entry_node, loot_function, LootCandidate, LootCondition,
+        LootEntryNode, LootFunction,
+    };
+
+    pub(super) fn loot_condition_holds(c: &LootCondition, ctx: &mut LootEvalContext) -> bool {
+        megu_sim::datapack_loot_ast::loot_condition_holds(c, ctx, &HOOKS)
+    }
+
+    pub(super) fn loot_expand_entry<'a>(
+        node: &'a LootEntryNode,
+        ctx: &mut LootEvalContext,
+        out: &mut Vec<LootCandidate<'a>>,
+    ) -> bool {
+        megu_sim::datapack_loot_ast::loot_expand_entry(node, ctx, &HOOKS, out)
+    }
+
+    pub(super) fn loot_apply_function(
+        drop: &mut LootDrop,
+        func: &LootFunction,
+        ctx: &mut LootEvalContext,
+    ) {
+        megu_sim::datapack_loot_ast::loot_apply_function(drop, func, ctx, &HOOKS)
     }
 }
 
@@ -2805,35 +1866,6 @@ mod loot_table_cross_check {
 // every other datapack map here.
 // ---------------------------------------------------------------------------
 
-/// A text component: `{text}` / `{translate}` object or a bare string.
-fn dyn_jtext(j: &J, key: &str) -> String {
-    match j.get(key) {
-        Some(d @ J::Obj(_)) => {
-            d.get("text")
-                .or_else(|| d.get("translate"))
-                .map_or_else(String::new, |v| v.str().to_owned())
-        }
-        Some(v) => v.str().to_owned(),
-        None => String::new(),
-    }
-}
-
-/// A field that is a bare string or a list of strings (objects contribute
-/// their `id`, the tag-entry `required:false` form datapacks reuse here).
-fn dyn_jstr_list(j: &J, key: &str) -> Vec<String> {
-    match j.get(key) {
-        Some(J::Str(s)) => vec![s.clone()],
-        Some(J::Arr(a)) => a
-            .iter()
-            .map(|v| match v {
-                J::Obj(_) => dpj_str(v, "id"),
-                other => other.str().to_owned(),
-            })
-            .filter(|s| !s.is_empty())
-            .collect(),
-        _ => Vec::new(),
-    }
-}
 
 /// One loaded `enchantment` entry (`ns:path` or a bare path, `minecraft:`
 /// implied). `None` when no enabled pack defines it.
@@ -3014,144 +2046,6 @@ impl DynamicDataRegistries {
     }
 }
 
-/// The per-registry field readers. Every one keeps the file body verbatim in
-/// `raw` so a later RegistryData-sync lane can emit byte-faithful entries
-/// instead of reserializing typed fields. Missing fields keep the same
-/// zero/empty defaults the inline reader used.
-fn dyn_enchantment(body: &str, j: &J) -> DatapackEnchantment {
-    let level_cost = |key: &str| {
-        j.get(key).map_or((0, 0), |cost| {
-            (dpj_i32(cost, "base"), dpj_i32(cost, "per_level_above_first"))
-        })
-    };
-    DatapackEnchantment {
-        raw: body.to_owned(),
-        description: dyn_jtext(j, "description"),
-        supported_items: dyn_jstr_list(j, "supported_items"),
-        primary_items: j
-            .get("primary_items")
-            .map(|_| dyn_jstr_list(j, "primary_items")),
-        exclusive_set: dyn_jstr_list(j, "exclusive_set"),
-        weight: dpj_i64(j, "weight"),
-        max_level: dpj_i64(j, "max_level"),
-        min_cost: level_cost("min_cost"),
-        max_cost: level_cost("max_cost"),
-        anvil_cost: dpj_i64(j, "anvil_cost"),
-        slots: dyn_jstr_list(j, "slots"),
-    }
-}
-
-fn dyn_damage_type(body: &str, j: &J) -> DatapackDamageType {
-    DatapackDamageType {
-        raw: body.to_owned(),
-        message_id: dpj_str(j, "message_id"),
-        exhaustion: dpj_f64(j, "exhaustion"),
-        scaling: dpj_str_or(j, "scaling", "when_caused_by_living_non_player"),
-        effects: j.get("effects").map(|v| v.str().to_owned()),
-    }
-}
-
-fn dyn_decoration(j: &J, key: &str) -> Option<ChatDecoration> {
-    j.get(key).map(|d| ChatDecoration {
-        translation_key: dpj_str(d, "translation_key"),
-        parameters: dyn_jstr_list(d, "parameters"),
-    })
-}
-
-fn dyn_chat_type(body: &str, j: &J) -> DatapackChatType {
-    DatapackChatType {
-        raw: body.to_owned(),
-        chat: dyn_decoration(j, "chat"),
-        narration: dyn_decoration(j, "narration"),
-    }
-}
-
-fn dyn_wolf_variant(body: &str, j: &J) -> DatapackWolfVariant {
-    DatapackWolfVariant {
-        raw: body.to_owned(),
-        wild_texture: dpj_str(j, "wild_texture"),
-        tame_texture: dpj_str(j, "tame_texture"),
-        angry_texture: dpj_str(j, "angry_texture"),
-        biomes: dyn_jstr_list(j, "biomes"),
-    }
-}
-
-fn dyn_painting_variant(body: &str, j: &J) -> DatapackPaintingVariant {
-    DatapackPaintingVariant {
-        raw: body.to_owned(),
-        asset_id: dpj_str(j, "asset_id"),
-        width: dpj_i64(j, "width"),
-        height: dpj_i64(j, "height"),
-    }
-}
-
-fn dyn_banner_pattern(body: &str, j: &J) -> DatapackBannerPattern {
-    DatapackBannerPattern {
-        raw: body.to_owned(),
-        asset_id: dpj_str(j, "asset_id"),
-        translation_key: dpj_str(j, "translation_key"),
-    }
-}
-
-fn dyn_jukebox_song(body: &str, j: &J) -> DatapackJukeboxSong {
-    DatapackJukeboxSong {
-        raw: body.to_owned(),
-        sound_event: dpj_str(j, "sound_event"),
-        description: dyn_jtext(j, "description"),
-        length_in_seconds: dpj_f64(j, "length_in_seconds"),
-        comparator_output: dpj_i64(j, "comparator_output"),
-    }
-}
-
-/// Codec floor for `jukebox_song`: `sound_event` is required and may be a
-/// bare id or an inline sound-event object (only the string form lands in
-/// the typed field), `length_in_seconds` must be positive, and
-/// `comparator_output` is the codec's 0–15 redstone range.
-fn dyn_jukebox_song_usable(entry: &DatapackJukeboxSong, j: &J) -> bool {
-    let sound_ok = match j.get("sound_event") {
-        Some(J::Str(_)) => !entry.sound_event.is_empty(),
-        Some(J::Obj(_)) => true,
-        _ => false,
-    };
-    sound_ok
-        && entry.length_in_seconds.is_finite()
-        && entry.length_in_seconds > 0.0
-        && (0..=15).contains(&entry.comparator_output)
-}
-
-fn dyn_trim_material(body: &str, j: &J) -> DatapackTrimMaterial {
-    DatapackTrimMaterial {
-        raw: body.to_owned(),
-        asset_name: dpj_str(j, "asset_name"),
-        ingredient: dpj_str(j, "ingredient"),
-    }
-}
-
-fn dyn_trim_pattern(body: &str, j: &J) -> DatapackTrimPattern {
-    DatapackTrimPattern {
-        raw: body.to_owned(),
-        asset_id: dpj_str(j, "asset_id"),
-        template_item: dpj_str(j, "template_item"),
-        // `decal` has no consumer yet and a missing one is visually inert, so an
-        // absent key reads as `false` instead of dropping the entry.
-        decal: dpj_i64(j, "decal") != 0,
-    }
-}
-
-fn dyn_instrument(body: &str, j: &J) -> DatapackInstrument {
-    // `Holder<SoundEvent>` decodes either as a bare id or as `{sound_id, range}`;
-    // both name the same event, so the object form is reduced to its id.
-    let sound_event = match j.get("sound_event") {
-        Some(event) if matches!(event, J::Obj(_)) => dpj_str(event, "sound_id"),
-        _ => dpj_str(j, "sound_event"),
-    };
-    DatapackInstrument {
-        raw: body.to_owned(),
-        sound_event,
-        use_duration: dpj_f64(j, "use_duration"),
-        range: dpj_f64(j, "range"),
-    }
-}
 
 /// Scan `base` (the `datapacks/` directory) the same way `reload_datapacks`
 /// does — alphabetical sources, disabled packs skipped, `.zip` packs through
@@ -3385,56 +2279,7 @@ pub(crate) fn datapack_custom_biomes() -> std::collections::BTreeMap<String, Dat
 // pack-order merge + fail-closed codec-floor structural validation.
 // ---------------------------------------------------------------------------
 
-fn worldgen_pack_dir_entries(pack: &std::path::Path, overlays: &[String]) -> Vec<(String, String)> {
-    let mut roots = vec![pack.join("data")];
-    for overlay in overlays {
-        if !overlay.is_empty() && !overlay.contains("..") {
-            roots.push(pack.join(overlay).join("data"));
-        }
-    }
-    let mut files = Vec::new();
-    while let Some(dir) = roots.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            let path = entry.path();
-            if kind.is_dir() {
-                roots.push(path);
-            } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "json") {
-                files.push(path);
-            }
-        }
-    }
-    files.sort_unstable();
-    files
-        .into_iter()
-        .filter_map(|file| {
-            let rel = file.strip_prefix(pack).ok()?.to_str()?.replace('\\', "/");
-            let body = std::fs::read_to_string(&file).ok()?;
-            Some((rel, body))
-        })
-        .collect()
-}
-
-fn worldgen_pack_zip_entries(path: &std::path::Path) -> Vec<(String, String)> {
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .and_then(|file| file.take(ZIP_MAX_BYTES as u64 + 1).read_to_end(&mut bytes))
-        .ok()
-        .filter(|&len| len <= ZIP_MAX_BYTES)
-        .and_then(|_| zip_datapack_entries(&bytes))
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|(path, body)| {
-            let body = std::str::from_utf8(&body).ok()?.to_owned();
-            Some((path, body))
-        })
-        .collect()
-}
+use megu_sim::datapack_helpers::{worldgen_pack_dir_entries, worldgen_pack_zip_entries};
 
 /// Scan `base` (`datapacks/`) in explicit `datapack_order` rank, skipping
 /// `disabled_datapacks`, and merge all 16 worldgen & dimension registries with
@@ -5319,8 +4164,7 @@ mod d2_d3_pack_layer_tests {
 // here so the flat crate-root callers keep their spelling, and the generation modules
 // (`feature`, `structure_template`) reach them through `crate::block_registry`.
 pub(crate) use crate::block_registry::{
-    behaviour_fact_key, behaviour_number, behaviour_text, block_behaviour_facts, leak_str,
-    versioned_facts_path, ItemBehaviourFact, PlacementFacing, StewEffect, WalkPathLand,
+    block_behaviour_facts, ItemBehaviourFact, PlacementFacing, StewEffect, WalkPathLand,
 };
 
 /// Test hook: `true` when the pinned artifact loaded, `false` (with one line naming the
@@ -5352,339 +4196,11 @@ pub(crate) fn block_behaviour_facts_test_ready() -> bool {
 // registries and writes `assets/block_sound_facts_1211.json`; this loader is the
 // only reader. Rows are keyed by bare registry name (`oak_planks`, not
 // `minecraft:oak_planks`), the spelling every consumer here already has.
-static BLOCK_SOUND_FACTS: OnceLock<Option<BlockSoundFacts>> = OnceLock::new();
-
-/// The generator, pinned in the artifact header so a hand-written or stale file is
-/// rejected instead of being read as data.
-const SOUND_FACTS_GENERATOR: &str = "tools/block_sound_facts.py";
-const BLOCK_SOUND_FACTS_FORMAT: u64 = 1;
-const SOUND_FACTS_EXTRACTOR_VERSION: u64 = 2;
-/// The 1.21.1 server jar every fact was read from, the same digest
-/// `tools/vanilla_java.py` pins.
-const BLOCK_SOUND_FACTS_JAR_SHA1: &str = "59353fb40c36d304f2035d51e7d6e6baa98dc05c";
-const BLOCK_SOUND_FACTS_MINECRAFT: &str = "1.21.1";
-const SOUND_FACTS_STEM: &str = "block_sound_facts";
-
-/// One distinct `SoundType` signature: the volume/pitch scalars and the five
-/// event names in vanilla's semantic order (break, place, step, hit, fall).
-/// `assets/block_sound_facts_1211.json`'s `groups` rows are keyed by list index.
-pub(crate) struct BlockSoundGroupFact {
-    /// `SoundType.volume` — the group volume every consumer multiplies by its own
-    /// factor (place `(vol+1)/2`, step `vol*0.15`, block-fall `vol*0.5`).
-    pub(crate) volume: f32,
-    /// `SoundType.pitch` — multiplied the same way (place `pitch*0.8`,
-    /// block-fall `pitch*0.75`).
-    pub(crate) pitch: f32,
-    /// `getBreakSound()` — played client-side for level event 2001.
-    pub(crate) break_sound: &'static str,
-    /// `getPlaceSound()` — played server-side on block placement.
-    pub(crate) place_sound: &'static str,
-    /// `getStepSound()` — played for footsteps.
-    pub(crate) step_sound: &'static str,
-    /// `getHitSound()` — the mining-crack sound the client derives locally.
-    pub(crate) hit_sound: &'static str,
-    /// `getFallSound()` — the block-thud played when an entity lands on it.
-    pub(crate) fall_sound: &'static str,
-}
-
-/// The loaded artifact: deduplicated group table plus the per-block index.
-pub(crate) struct BlockSoundFacts {
-    groups: Vec<BlockSoundGroupFact>,
-    /// bare block name -> index into `groups`.
-    blocks: std::collections::HashMap<&'static str, u16>,
-}
-
-impl BlockSoundFacts {
-    /// The sound group for a block id, bare or `minecraft:`-prefixed. A name
-    /// outside the `minecraft` namespace is a modded block and has no vanilla
-    /// fact.
-    pub(crate) fn group_of(&self, name: &str) -> Option<&BlockSoundGroupFact> {
-        self.blocks
-            .get(behaviour_fact_key(name)?)
-            .and_then(|index| self.groups.get(*index as usize))
-    }
-
-    /// Parse one artifact document. Header fields are checked here, not at the
-    /// call site, so every consumer gets the same fail-closed answer.
-    fn parse(bytes: &[u8]) -> Result<BlockSoundFacts, String> {
-        let doc = jparse(bytes).ok_or("not a JSON document")?;
-        if crate::json::jnum(&doc, "format") != Some(BLOCK_SOUND_FACTS_FORMAT as f64) {
-            return Err(format!(
-                "format {:?} != {BLOCK_SOUND_FACTS_FORMAT}",
-                crate::json::jnum(&doc, "format")
-            ));
-        }
-        if crate::json::jnum(&doc, "extractor_version")
-            != Some(SOUND_FACTS_EXTRACTOR_VERSION as f64)
-        {
-            return Err(format!(
-                "extractor_version {:?} != {SOUND_FACTS_EXTRACTOR_VERSION}",
-                crate::json::jnum(&doc, "extractor_version")
-            ));
-        }
-        if crate::json::jstr(&doc, "generated_by").as_deref() != Some(SOUND_FACTS_GENERATOR) {
-            return Err(format!(
-                "generated_by {:?} != {SOUND_FACTS_GENERATOR}",
-                crate::json::jstr(&doc, "generated_by")
-            ));
-        }
-        if crate::json::jstr(&doc, "minecraft").as_deref() != Some(BLOCK_SOUND_FACTS_MINECRAFT) {
-            return Err(format!(
-                "minecraft {:?} != {BLOCK_SOUND_FACTS_MINECRAFT}",
-                crate::json::jstr(&doc, "minecraft")
-            ));
-        }
-        if crate::json::jstr(&doc, "jar_sha1").as_deref() != Some(BLOCK_SOUND_FACTS_JAR_SHA1) {
-            return Err("jar_sha1 is not the pinned 1.21.1 server jar".to_string());
-        }
-        let group_rows = crate::json::jarr(&doc, "groups").ok_or("no groups array")?;
-        let mut groups = Vec::with_capacity(group_rows.len());
-        for row in group_rows {
-            let volume = behaviour_number(row, "volume").ok_or("group row without volume")? as f32;
-            let pitch = behaviour_number(row, "pitch").ok_or("group row without pitch")? as f32;
-            // Vanilla's SoundType fields are plain floats; a negative or NaN
-            // volume would emit a packet the client clamps anyway, but a row
-            // that carries one is a broken extraction, not data.
-            if !(0.0..=8.0).contains(&volume) || !volume.is_finite() {
-                return Err(format!("group volume {volume} out of range"));
-            }
-            if !(0.0..=4.0).contains(&pitch) || !pitch.is_finite() {
-                return Err(format!("group pitch {pitch} out of range"));
-            }
-            groups.push(BlockSoundGroupFact {
-                volume,
-                pitch,
-                break_sound: leak_str(sound_fact_text(row, "break")?),
-                place_sound: leak_str(sound_fact_text(row, "place")?),
-                step_sound: leak_str(sound_fact_text(row, "step")?),
-                hit_sound: leak_str(sound_fact_text(row, "hit")?),
-                fall_sound: leak_str(sound_fact_text(row, "fall")?),
-            });
-        }
-        if groups.is_empty()
-            || groups.iter().any(|g| {
-                g.break_sound.is_empty() || g.step_sound.is_empty() || g.hit_sound.is_empty()
-            })
-        {
-            return Err("artifact groups section is empty or incomplete".to_string());
-        }
-        let mut blocks = std::collections::HashMap::new();
-        for row in crate::json::jarr(&doc, "blocks").ok_or("no blocks array")? {
-            let name = behaviour_text(row, "name").ok_or("block row without a name")?;
-            let index = behaviour_number(row, "group").ok_or("block row without group")? as usize;
-            if index >= groups.len() {
-                return Err(format!("{name}: group index {index} out of range"));
-            }
-            if blocks.insert(leak_str(name), index as u16).is_some() {
-                return Err("artifact repeats a block name".to_string());
-            }
-        }
-        if blocks.is_empty() {
-            return Err("artifact blocks section is empty".to_string());
-        }
-        Ok(BlockSoundFacts { groups, blocks })
-    }
-}
-
-/// A required sound-name field. The extractor strips the `minecraft:` namespace,
-/// so a value that still carries a namespace or a path separator is a broken row.
-fn sound_fact_text(row: &J, key: &str) -> Result<String, String> {
-    let value = behaviour_text(row, key).ok_or_else(|| format!("group row without {key}"))?;
-    if value.is_empty() || value.contains(':') || value.contains('/') {
-        return Err(format!(
-            "group {key} sound {value:?} is not a bare event name"
-        ));
-    }
-    Ok(value)
-}
-
-fn sound_facts_path() -> Option<std::path::PathBuf> {
-    versioned_facts_path(SOUND_FACTS_STEM)
-}
-
-fn install_block_sound_facts() -> &'static Option<BlockSoundFacts> {
-    BLOCK_SOUND_FACTS.get_or_init(|| {
-        let Some(path) = sound_facts_path() else {
-            eprintln!("megu-server: block sound facts: no block pack directory");
-            return None;
-        };
-        let bytes = match std::fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                eprintln!(
-                    "megu-server: block sound facts: {}: {error} (run \
-                     `python3 {SOUND_FACTS_GENERATOR} --write`); block sounds are skipped",
-                    path.display()
-                );
-                return None;
-            }
-        };
-        match BlockSoundFacts::parse(&bytes) {
-            Ok(facts) => Some(facts),
-            Err(error) => {
-                eprintln!(
-                    "megu-server: block sound facts: {}: {error}; block sounds are skipped",
-                    path.display()
-                );
-                None
-            }
-        }
-    })
-}
-
-/// The pinned sound-group facts, or `None` when the artifact is absent or fails
-/// its header (already logged). Callers skip the sound in that case.
-pub(crate) fn block_sound_facts() -> Option<&'static BlockSoundFacts> {
-    install_block_sound_facts().as_ref()
-}
+pub(crate) use megu_sim::block_sound_facts::{block_sound_facts, BlockSoundGroupFact};
 
 #[cfg(test)]
 pub(crate) mod block_sound_facts_tests {
-    use super::*;
-
-    /// Test hook: `true` when the pinned artifact loaded, `false` (with one line
-    /// naming the generator) when this checkout has no generated data.
-    pub(crate) fn block_sound_facts_test_ready() -> bool {
-        if block_sound_facts().is_some() {
-            return true;
-        }
-        eprintln!(
-            "skipping a sound-facts assertion: run `python3 {SOUND_FACTS_GENERATOR}          --write` to generate the pinned artifact"
-        );
-        false
-    }
-
-    /// A minimal provenance-valid document with two groups and three blocks.
-    fn fixture() -> String {
-        r#"{"format":1,"extractor_version":2,
-            "generated_by":"tools/block_sound_facts.py","minecraft":"1.21.1",
-            "jar_sha1":"59353fb40c36d304f2035d51e7d6e6baa98dc05c",
-            "groups":[
-              {"volume":1.0,"pitch":1.0,"break":"block.stone.break",
-               "place":"block.stone.place","step":"block.stone.step",
-               "hit":"block.stone.hit","fall":"block.stone.fall"},
-              {"volume":0.9,"pitch":0.8,"break":"block.sand.break",
-               "place":"block.sand.place","step":"block.sand.step",
-               "hit":"block.sand.hit","fall":"block.sand.fall"}],
-            "blocks":[
-              {"name":"stone","group":0},
-              {"name":"sand","group":1},
-              {"name":"oak_planks","group":0}]}"#
-            .to_string()
-    }
-
-    #[test]
-    fn sound_facts_loader_reads_groups_and_rejects_a_foreign_document() {
-        let facts = BlockSoundFacts::parse(fixture().as_bytes()).expect("fixture parses");
-        let stone = facts.group_of("stone").expect("stone row");
-        assert_eq!(stone.break_sound, "block.stone.break");
-        assert_eq!(stone.place_sound, "block.stone.place");
-        assert_eq!(stone.step_sound, "block.stone.step");
-        assert_eq!(stone.hit_sound, "block.stone.hit");
-        assert_eq!(stone.fall_sound, "block.stone.fall");
-        assert_eq!(stone.volume, 1.0);
-        let sand = facts
-            .group_of("minecraft:sand")
-            .expect("namespaced sand row");
-        assert_eq!(sand.volume, 0.9);
-        assert_eq!(sand.pitch, 0.8);
-        assert_eq!(sand.break_sound, "block.sand.break");
-        // `oak_planks` shares group 0 with `stone` in this fixture.
-        assert_eq!(
-            facts.group_of("oak_planks").map(|g| g.break_sound),
-            Some("block.stone.break")
-        );
-        assert!(
-            facts.group_of("create:sand").is_none(),
-            "modded ids have no vanilla fact"
-        );
-
-        let edited = fixture().replace(
-            "59353fb40c36d304f2035d51e7d6e6baa98dc05c",
-            "0000000000000000000000000000000000000000",
-        );
-        assert!(
-            BlockSoundFacts::parse(edited.as_bytes()).is_err(),
-            "a document from another jar is not read as data"
-        );
-        let edited = fixture().replace("tools/block_sound_facts.py", "hand-written");
-        assert!(
-            BlockSoundFacts::parse(edited.as_bytes()).is_err(),
-            "a hand-written table is not read as data"
-        );
-    }
-
-    #[test]
-    fn sound_facts_loader_rejects_broken_rows() {
-        // A group index outside the groups array.
-        let edited = fixture().replace("\"group\":1}", "\"group\":7}");
-        assert!(BlockSoundFacts::parse(edited.as_bytes()).is_err());
-        // A sound name that kept its namespace or carries a path separator.
-        let edited = fixture().replace("block.stone.break", "minecraft:block.stone.break");
-        assert!(BlockSoundFacts::parse(edited.as_bytes()).is_err());
-        let edited = fixture().replace("block.stone.break", "block/stone/break");
-        assert!(BlockSoundFacts::parse(edited.as_bytes()).is_err());
-        // A duplicated block row.
-        let edited = fixture().replace(
-            "{\"name\":\"oak_planks\",\"group\":0}",
-            "{\"name\":\"stone\",\"group\":0}",
-        );
-        assert!(BlockSoundFacts::parse(edited.as_bytes()).is_err());
-    }
-
-    #[test]
-    fn pinned_artifact_carries_the_jar_answers() {
-        if !block_sound_facts_test_ready() {
-            return;
-        }
-        let facts = block_sound_facts().expect("artifact loaded");
-        for (block, sound) in [
-            ("stone", "block.stone.break"),
-            ("oak_planks", "block.wood.break"),
-            ("sand", "block.sand.break"),
-            ("gravel", "block.gravel.break"),
-            ("glass", "block.glass.break"),
-            ("white_wool", "block.wool.break"),
-            ("slime_block", "block.slime_block.break"),
-            ("honey_block", "block.honey_block.break"),
-            ("netherrack", "block.netherrack.break"),
-            ("soul_sand", "block.soul_sand.break"),
-            ("ice", "block.glass.break"),
-            ("packed_ice", "block.glass.break"),
-        ] {
-            let group = facts
-                .group_of(block)
-                .unwrap_or_else(|| panic!("{block} row"));
-            assert_eq!(group.break_sound, sound, "{block} break");
-        }
-        // The place column is the family's own event, not a copy of break.
-        assert_eq!(
-            facts.group_of("stone").map(|g| g.place_sound),
-            Some("block.stone.place")
-        );
-        assert_eq!(
-            facts.group_of("oak_planks").map(|g| g.fall_sound),
-            Some("block.wood.fall")
-        );
-    }
-
-    #[test]
-    fn sound_facts_path_follows_the_pack_tag() {
-        let path = sound_facts_path().expect("pack path");
-        let name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or_default();
-        assert!(name.starts_with(SOUND_FACTS_STEM), "{name}");
-        assert!(name.ends_with(".json"), "{name}");
-        assert_eq!(
-            path.parent(),
-            crate::block_registry::VersionAssetPaths::resolve()
-                .blocks
-                .parent(),
-            "the artifact lives beside the block pack it is ordered like"
-        );
-    }
+    pub(crate) use megu_sim::block_sound_facts::block_sound_facts_test_ready;
 }
 
 #[cfg(test)]

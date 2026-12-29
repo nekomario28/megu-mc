@@ -1016,6 +1016,7 @@ version = "0.1.0"
 dependencies = [
  "flate2",
  "megu-core",
+ "megu-proto",
  "megu-server-files",
  "megu-worldgen",
  "rand",
@@ -1029,6 +1030,7 @@ version = "0.1.0"
 dependencies = [
  "megu-core",
  "megu-proto",
+ "megu-server-files",
  "megu-worldgen",
 ]
 

@@ -1978,7 +1978,6 @@ impl LiveSession {
             }
             Err(_) => {}
         }
-        let rebuild_start = Instant::now();
         let mut ordered_rebuilt = 0usize;
         // Strict inline wall-clock guard: if P0 already spent >= 2 ms on the
         // render thread, hand the streaming tail straight to background
@@ -1995,30 +1994,28 @@ impl LiveSession {
         ) {
             Ok(rebuilt) => {
                 ordered_rebuilt = rebuilt;
-                self.terrain_dirty |= rebuilt != 0 || had_pending;
+                self.terrain_dirty |= p0_rebuilt != 0 || rebuilt != 0 || had_pending;
                 self.ordered_rebuilds_count += rebuilt as u64;
-                if rebuilt != 0 {
-                    // Feed the measured per-batch mesh-build duration
-                    // into the kernel autotuner — a real timed edge, not
-                    // a synthetic sample (`max(1)` guards a sub-ns clock
-                    // so `observe_sample` never discards it as empty).
-                    // The sample credits the mode the poll actually
-                    // dispatched under — incumbent or probed challenger —
-                    // and the D-UCB arm whose drain profile ran it.
-                    let elapsed_ns =
-                        (rebuild_start.elapsed().as_nanos().min(u64::MAX as u128) as u64).max(1);
-                    self.kernel_autotuner
-                        .observe_sample(kernel_mode, elapsed_ns);
-                    self.ducb.observe(self.ducb_arm_selected, elapsed_ns);
-                    self.ducb_sample_count += 1;
-                    self.autotuner_sample_count += 1;
-                }
             }
             Err(error) if !matches!(self.status, SessionStatus::Disconnected(_)) => {
                 self.status = SessionStatus::Failed(format!("mesh: {error}"));
                 return;
             }
             Err(_) => {}
+        }
+        if p0_rebuilt != 0 || ordered_rebuilt != 0 {
+            // Feed the measured inline mesh-build duration (P0 and ordered
+            // lanes) into the kernel autotuner — `max(1)` guards a sub-ns
+            // clock so `observe_sample` never discards real work as empty.
+            // P0 alone can drain small batches or trigger the 2 ms guard
+            // above, so gating only on `ordered_rebuilt` dropped real samples.
+            let elapsed_ns =
+                (mesh_phase_start.elapsed().as_nanos().min(u64::MAX as u128) as u64).max(1);
+            self.kernel_autotuner
+                .observe_sample(kernel_mode, elapsed_ns);
+            self.ducb.observe(self.ducb_arm_selected, elapsed_ns);
+            self.ducb_sample_count += 1;
+            self.autotuner_sample_count += 1;
         }
         self.mesh_build_ms_last_poll = mesh_phase_start.elapsed().as_secs_f64() * 1000.0;
         if p0_rebuilt != 0 || ordered_rebuilt != 0 {

@@ -572,11 +572,26 @@ fn sky_kind_matches_the_render_sky_dimension_branch() {
         ..VanillaAtmosphereInput::default()
     });
     assert_eq!(water.sky_kind, VanillaSkyKind::Normal);
+    // Vanilla `FogRenderer.setupColor` lifts underwater fog by
+    // `min(1/r, 1/g, 1/b)` weighted by `LocalPlayer.getWaterVision()`
+    // (default `1.0`, wired in f3b1111e4): `5/255, 5/255, 51/255` × `5.0`.
+    let base = megu_kernel::VANILLA_PLAINS_WATER_FOG_RGB;
+    let lift = (1.0 / base[0]).min(1.0 / base[1]).min(1.0 / base[2]);
     close_rgb(
         water.fog_rgb,
-        megu_kernel::VANILLA_PLAINS_WATER_FOG_RGB,
+        [base[0] * lift, base[1] * lift, base[2] * lift],
         1.0e-5,
     );
+    // With `water_vision == 0.0` (just entered water) the raw biome fog shows.
+    let water_entry = resolve_vanilla_sky(VanillaAtmosphereInput {
+        fog_override: VanillaFogOverride::Underwater {
+            biome_tint: [0.2, 0.45, 0.8],
+            depth_blocks: 12.0,
+        },
+        water_vision: 0.0,
+        ..VanillaAtmosphereInput::default()
+    });
+    close_rgb(water_entry.fog_rgb, base, 1.0e-5);
 }
 
 #[test]

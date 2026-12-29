@@ -14,6 +14,7 @@ neoforge-events = []
 [dependencies]
 megu-core = { path = "../core" }
 megu-proto = { path = "../proto" }
+megu-server-files = { path = "../server-files" }
 megu-worldgen = { path = "../worldgen" }
 
 [dev-dependencies]

@@ -429,10 +429,10 @@ fn registry_overlay_replays_the_vanilla_capture_byte_identically() {
 #[test]
 fn anti_xray_environment_switch_accepts_false_values_and_defaults_on() {
     for value in ["0", "false", "OFF", " no "] {
-        assert!(!anti_xray_value_enabled(value), "{value}");
+        assert!(!ac_env_bool(value), "{value}");
     }
     for value in ["1", "true", "on", "", "unexpected"] {
-        assert!(anti_xray_value_enabled(value), "{value}");
+        assert!(ac_env_bool(value), "{value}");
     }
 }
 

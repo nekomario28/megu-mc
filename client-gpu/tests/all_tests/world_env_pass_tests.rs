@@ -200,15 +200,17 @@ fn gpu_passes_construct_and_encode_without_validation_errors() {
         ..CelestialWeatherFrame::default()
     };
     let stats = environment_pass.encode(&mut encoder, &color_view, &depth_view, &frame);
-    // Vanilla `renderSnowAndRain` walks the fancy `21×21` column window, so this
-    // is 1 cloud deck + 441 precipitation columns, and 444 quads once the
-    // two additive sun/moon billboards are counted (`(441 + 1 + 2) * 4`).
+    // Vanilla `renderSnowAndRain` walks the fancy `21×21` column window (441),
+    // and `encode()` defaults to Vanilla 1.21.1 Fancy `buildClouds` (f8f283af4):
+    // at camera `y = 0` below `cloud_height = 192.33`, 64 bottom faces +
+    // 4×5×8×8 = 1280 internal X/Z slices = 1344 cloud quads (1344 + 441 = 1785),
+    // plus 2 additive sun/moon billboards (`(1785 + 2) * 4 = 7148`).
     assert_eq!(stats.precipitation_quads, 441);
     assert_eq!(stats.rain_quads, 441);
     assert_eq!(stats.snow_quads, 0);
-    assert_eq!(stats.alpha_quads, 442);
+    assert_eq!(stats.alpha_quads, 1785);
     assert_eq!(stats.additive_quads, 2);
-    assert_eq!(stats.written_vertices, 1776);
+    assert_eq!(stats.written_vertices, 7148);
 
     let end_stats = environment_pass.encode(
         &mut encoder,

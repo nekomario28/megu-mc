@@ -261,6 +261,9 @@ fn dirty_section_uploads_drain_through_chunk_upload_budget() {
     };
     // Deterministic 1-upload-per-frame budget regardless of host strategy.
     renderer.set_upload_budget(ChunkUploadBudget::with_limits(1, usize::MAX, u64::MAX));
+    // Place the player outside the ±2-section Priority-0 near-player bypass
+    // (expanded in 0e0ba7686) so all three chunks drain through the budget ring.
+    renderer.set_player_position([0.0, 20.0, 96.0]);
 
     assert_eq!(renderer.update_live_terrain(&live.world), 3);
     assert_eq!(renderer.pending_upload_count(), 3);

@@ -68,7 +68,8 @@ fn missing_local_assets_build_a_diagnostic_fallback_bundle() {
     let bundle = VanillaRuntimeAssets::load_runtime_assets(None, None, None, &[], "ja_jp");
     let summary = bundle.summary();
     assert_eq!(summary.locale, "ja_jp");
-    assert_eq!(summary.world_textures, 28);
+    // 29 catalogued assets after Wave P3 (15f543bf2) added `VanillaMiscOverlay::NetherPortal`.
+    assert_eq!(summary.world_textures, 29);
     assert!(!bundle.mob_effect_uvs.is_empty());
     assert!(bundle.gui_textures.width >= 256);
     assert!(summary.notes > 0);
