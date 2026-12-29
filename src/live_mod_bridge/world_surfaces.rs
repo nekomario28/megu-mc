@@ -7,28 +7,12 @@
 // routes through instead of bespoke per-mod handlers.
 // ---------------------------------------------------------------------------
 
-/// What [`live_mod_block_on_use`] resolved for the clicked cell.
 #[cfg(feature = "mod-suite")]
-#[derive(Clone, Debug, PartialEq)]
-pub enum LiveModUseOutcome {
-    /// A `*cooking_pot` workstation took `held_item` into its input slots;
-    /// `gui` is the ready-to-send `megu:gui_v1` widget batch.
-    CookingPot { accepted: u32, gui: Vec<u8> },
-    /// A `*cutting_board`-style workstation ran `held_item` under
-    /// `held_tool` through the shared cutting-recipe table.
-    Cutting(CuttingOutcome),
-    /// The cell's generic capability endpoint accepted `held_item`
-    /// through the shared bus.
-    CapabilityFeed { accepted: u32 },
-    /// A fluid endpoint exchanged `held_item` (a `*_bucket` or plain
-    /// `bucket`) for `fluid_mb` of `fluid_id`.
-    FluidExchange {
-        /// mB moved into (`fill`) or out of (`drain`) the endpoint.
-        fluid_mb: u64,
-        /// Namespaced fluid id exchanged, when known.
-        fluid_id: Option<String>,
-    },
-}
+pub use megu_mod_bridge::world_surfaces::{
+    live_mod_chest_holiday_variant, live_mod_roll_halloween_headgear,
+    live_mod_try_qol_right_click_harvest, LiveMagicCast, LiveMagicError, LiveMagicTick,
+    LiveModUseOutcome,
+};
 
 /// Resolve the canonical block name for any live state id — JAR plan
 /// blocks first, then the vanilla/Create-aware registry table.
@@ -200,18 +184,6 @@ fn live_lifted_bindings(verdict: &MixinLiftVerdict) -> &[LiftedBinding] {
         MixinLiftVerdict::FullyLiftable(bindings) => bindings,
         MixinLiftVerdict::RequiresFallback { lifted, .. } => lifted,
     }
-}
-
-/// Filename-stem fallback for a JAR the adapter reported without a mod id:
-/// the bare name lowercased, the same shape the old inferred-id fallback
-/// produced.
-#[cfg(feature = "mod-suite")]
-fn live_mod_file_stem(file_name: &str) -> String {
-    file_name
-        .rsplit_once('.')
-        .map(|(stem, _)| stem)
-        .unwrap_or(file_name)
-        .to_lowercase()
 }
 
 /// `custom_payload` S2C body: `write_str(channel) + raw payload` — the same
@@ -725,61 +697,6 @@ pub fn live_mod_emit_season_sync(cid: u64, world_ticks: u64, biome_temp: f32) ->
     sent
 }
 
-#[cfg(feature = "mod-suite")]
-pub fn live_mod_roll_halloween_headgear(
-    entity_id: &str,
-    month: u8,
-    day: u8,
-    roll: f32,
-) -> Option<(&'static str, f32)> {
-    let date = CalendarDate::new(month, day)?;
-    let headgear = roll_halloween_headgear(entity_id, date, &HolidayConfig::default(), roll)?;
-    let id = match headgear.kind {
-        HalloweenHeadgearKind::JackOLantern => "minecraft:jack_o_lantern",
-        HalloweenHeadgearKind::CarvedPumpkin => "minecraft:carved_pumpkin",
-    };
-    Some((id, headgear.head_drop_chance))
-}
-
-#[cfg(feature = "mod-suite")]
-pub fn live_mod_chest_holiday_variant(block_id: &str, month: u8, day: u8) -> &'static str {
-    let Some(date) = CalendarDate::new(month, day) else {
-        return "standard";
-    };
-    match chest_holiday_variant(block_id, date, &HolidayConfig::default()) {
-        ChestVisualVariant::Standard => "standard",
-        ChestVisualVariant::ChristmasPresent => "christmas_present",
-    }
-}
-
-#[cfg(feature = "mod-suite")]
-#[allow(clippy::too_many_arguments)]
-pub fn live_mod_try_qol_right_click_harvest(
-    enabled: bool,
-    block_id: &str,
-    age: u8,
-    max_age: u8,
-    drop_item: &str,
-    seed_item: &str,
-    raw_drops: u32,
-    seed_drops: u32,
-) -> Option<(u8, u32, u32)> {
-    let config = QuarkCompatQolConfig {
-        right_click_harvest: enabled,
-        ..Default::default()
-    };
-    let plan = evaluate_right_click_harvest(block_id, age, max_age, &config)?;
-    // Replanting consumes an actual seed from the loot. If seeds are also
-    // represented by the main drop, deduct from that bucket instead.
-    if seed_drops >= plan.seeds_deducted {
-        Some((plan.reset_age, raw_drops, seed_drops - plan.seeds_deducted))
-    } else if drop_item == seed_item && raw_drops >= plan.seeds_deducted {
-        Some((plan.reset_age, raw_drops - plan.seeds_deducted, seed_drops))
-    } else {
-        None
-    }
-}
-
 // === Consolidated from live_mod_bridge_magic.rs ===
 
 /// Uncompressed protocol-767 Play packet frame: VarInt length, packet id
@@ -878,40 +795,6 @@ impl LiveMagicState {
     }
 }
 
-#[cfg(feature = "mod-suite")]
-#[derive(Debug, PartialEq)]
-pub enum LiveMagicError {
-    PlayerLimit,
-    CooldownLimit,
-    Silenced,
-    InvalidSpell(lmb_magic::SpellValidationError),
-    Cast(lmb_magic::CastError),
-    Execute(lmb_magic::SpellExecutionError),
-    UnknownStatus,
-    ApplyStatus(lmb_magic::ApplyStatusError),
-}
-
-/// Events and effect plans are returned to the server host for application.
-/// `frame` is a complete uncompressed protocol-767 0x19 packet, if changed.
-#[cfg(feature = "mod-suite")]
-#[derive(Debug, Default)]
-pub struct LiveMagicTick {
-    pub cast_events: Vec<lmb_magic::CastEvent>,
-    pub spell_plans: Vec<lmb_magic::SpellExecutionResult>,
-    pub execution_errors: Vec<lmb_magic::SpellExecutionError>,
-    pub statuses: lmb_magic::StatusTickReport,
-    pub crowd_control: lmb_magic::CcFlags,
-    pub mana_delta: f32,
-    pub cooldowns_changed: bool,
-    pub frame: Option<Vec<u8>>,
-}
-
-#[cfg(feature = "mod-suite")]
-#[derive(Debug, Default)]
-pub struct LiveMagicCast {
-    pub events: Vec<lmb_magic::CastEvent>,
-    pub spell_plans: Vec<lmb_magic::SpellExecutionResult>,
-}
 
 /// Configure a player without wiping casts, cooldowns, or statuses on repeat
 /// calls. Current mana is clamped to the new maximum.

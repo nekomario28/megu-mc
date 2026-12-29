@@ -289,7 +289,8 @@ report "production .unwrap()/.expect() calls in src/" \
 # whole or another lane owns, and `connection_limits::MAX_PRELOGIN_FRAME_BYTES` waits on the
 # one-line wire at `src/play_protocol.rs:1476` (still a literal `64 * 1024` there).
 # 11 -> 10: W5-A retired the stale `#[allow(dead_code)]` on `Actor.eid`.
-ratchet_ws "allow(dead_code) attributes (workspace)" 'allow\(dead_code\)' 10 \
+# 10 -> 9: Wave P2-B moved `LiveProgressionVerdict` into `megu-mod-bridge` and retired its `allow(dead_code)`.
+ratchet_ws "allow(dead_code) attributes (workspace)" 'allow\(dead_code\)' 9 \
   "Dead code should be deleted or wired, not silenced. A new allowance needs an explicit decision."
 
 # SHA-256 keeps being re-implemented per crate (mod-adapter-core, proto,

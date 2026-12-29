@@ -30,142 +30,15 @@
 // path returns immediately and never takes a mutex.
 // ---------------------------------------------------------------------------
 
-/// Verdict word: no mod is interested, the vanilla interaction runs.
-pub const LIVE_ENTITY_INTERACT_PASS: u8 = 0;
-/// Verdict word: a mod consumed the right-click, so no vanilla interaction may
-/// run for it.
-pub const LIVE_ENTITY_INTERACT_CONSUME: u8 = 1;
-/// Verdict word: a mod cancelled the right-click outright.
-pub const LIVE_ENTITY_INTERACT_CANCEL: u8 = 2;
-
-/// Verdict word: the attack continues into the vanilla damage formula.
-pub const LIVE_ENTITY_ATTACK_PASS: u8 = 0;
-/// Verdict word: a mod cancelled the attack before any damage was computed.
-pub const LIVE_ENTITY_ATTACK_CANCEL: u8 = 1;
-
-/// Registered right-click rules. Bounded so a hostile or buggy adapter cannot
-/// grow the per-interaction scan without limit.
-pub const MAX_MOD_ENTITY_INTERACT_RULES: usize = 128;
-/// Registered interceptors plus attack hooks, one shared bound.
-pub const MAX_MOD_ENTITY_HOOKS: usize = 64;
-/// Declared members across every mod entity tag.
-pub const MAX_MOD_ENTITY_TAG_MEMBERS: usize = 4096;
-
-/// Which entity a rule or hook is armed for.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ModEntitySelector {
-    /// A namespaced entity type id (`"mymod:fluffy_alpaca"`).
-    Entity(String),
-    /// An entity tag (`"#c:milkable"`, `"#c:shearable"`).
-    Tag(String),
-}
-
-/// Which held stack a rule answers.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ModToolMatcher {
-    /// Exactly this item id.
-    Item(String),
-    /// Any item in this item tag.
-    Tag(String),
-    /// The runtime's shear-tool predicate: vanilla shears plus the common
-    /// mod/datapack shear tags a datapack or mod JAR declares.
-    ShearTool,
-    /// The runtime's empty-bucket predicate.
-    EmptyBucket,
-    /// Any held stack, including an empty hand.
-    Any,
-}
-
-/// What a matching rule does with the interaction.
-#[derive(Clone, Debug, PartialEq)]
-pub enum ModEntityInteractOutcome {
-    /// One held item becomes `output_item` — the
-    /// `ItemUtils.createFilledResult` shape a milkable or drinkable mob uses.
-    TransformHeldItem {
-        output_item: String,
-        /// Entity-attached sound in the `neutral` source, played before the
-        /// exchange.
-        sound: Option<String>,
-    },
-    /// `IShearable`-style drops: `min_count..=max_count` copies of `drop_item`
-    /// land in the entity's own dimension, with the optional tool damage,
-    /// sheared marking and entity conversion the vanilla shear paths perform.
-    ShearDrops {
-        drop_item: String,
-        min_count: u8,
-        max_count: u8,
-        /// Entity id the sheared entity becomes — `MushroomCow.shear`'s
-        /// mooshroom-to-cow shape.
-        convert_to_entity: Option<String>,
-        damage_tool: bool,
-        /// Refuse the rule once the entity is marked, like `Sheep.shear`'s
-        /// `!isSheared()` gate.
-        mark_sheared: bool,
-        /// Entity-attached sound in the `players` source, played before the
-        /// drops.
-        sound: Option<String>,
-    },
-    /// A callback that only needs the dispatch: the `hook_id` fire is recorded
-    /// in the callback ledger and the interaction is consumed.
-    CustomEvent {
-        hook_id: String,
-        consume_item: bool,
-    },
-}
-
-/// One registered right-click rule.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ModEntityInteractRule {
-    /// Entity the rule answers.
-    pub target: ModEntitySelector,
-    /// Held stack the rule answers.
-    pub tool: ModToolMatcher,
-    /// What the rule does when both predicates match.
-    pub outcome: ModEntityInteractOutcome,
-}
-
-/// What an entity-interaction interceptor answers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ModInteractVerdict {
-    /// The mod observed the interaction and let vanilla handle it.
-    Pass,
-    /// The mod handled the interaction itself; vanilla must not run.
-    Consume,
-    /// The mod rejects the interaction outright.
-    Cancel,
-}
-
-/// What an entity-attack hook answers.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum ModAttackVerdict {
-    /// The mod observed the attack and let vanilla handle it.
-    Pass,
-    /// The mod cancels the hit.
-    Cancel,
-    /// The damage multiplier the mod applies to the vanilla formula: `1.0`
-    /// keeps it, `0.5` halves it, `0.0` makes the hit harmless.
-    ModifyDamage(f32),
-}
-
-/// One registered interaction interceptor: Fabric's `UseEntityCallback` or
-/// NeoForge's `PlayerInteractEvent.EntityInteract`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ModEntityInteractInterceptor {
-    pub target: ModEntitySelector,
-    /// Callback key the dispatch is recorded under.
-    pub hook_id: String,
-    pub verdict: ModInteractVerdict,
-}
-
-/// One registered attack hook: Fabric's `AttackEntityCallback` or NeoForge's
-/// `AttackEntityEvent`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ModEntityAttackHook {
-    pub target: ModEntitySelector,
-    /// Callback key the dispatch is recorded under.
-    pub hook_id: String,
-    pub verdict: ModAttackVerdict,
-}
+pub use megu_mod_bridge::lifecycle_hooks::{
+    LiveRespawnPosition, ModAttackVerdict, ModEntityAttackHook, ModEntityInteractInterceptor,
+    ModEntityInteractOutcome, ModEntityInteractRule, ModEntitySelector, ModInteractVerdict,
+    ModRespawnBlockRoleRule, ModRespawnPointVerdict, ModRespawnVerdict, ModToolMatcher,
+    LIVE_ENTITY_ATTACK_CANCEL, LIVE_ENTITY_ATTACK_PASS, LIVE_ENTITY_INTERACT_CANCEL,
+    LIVE_ENTITY_INTERACT_CONSUME, LIVE_ENTITY_INTERACT_PASS, MAX_MOD_ENTITY_HOOKS,
+    MAX_MOD_ENTITY_INTERACT_RULES, MAX_MOD_ENTITY_TAG_MEMBERS,
+};
+pub(crate) use megu_mod_bridge::lifecycle_hooks::canonical_resource_id;
 
 /// The registry's state. Built lazily, so a process that never loads a mod
 /// never allocates it.
@@ -218,19 +91,6 @@ fn mod_entity_interact_publish(registry: &ModEntityInteractRegistry) {
 /// server.
 pub fn mod_entity_interact_pending() -> u64 {
     MOD_ENTITY_INTERACT_STATE.load(Ordering::Relaxed)
-}
-
-/// Registry spelling of an id or tag reference: one leading `#` dropped and an
-/// absent namespace defaulted to `minecraft:` (`"shears"` ->
-/// `"minecraft:shears"`, `"#c:milkable"` -> `"c:milkable"`).
-fn canonical_resource_id(id: &str) -> String {
-    let bare = id.trim();
-    let bare = bare.strip_prefix('#').unwrap_or(bare);
-    if bare.contains(':') {
-        bare.to_string()
-    } else {
-        format!("minecraft:{bare}")
-    }
 }
 
 /// The live entity type's canonical registry name (`"minecraft:sheep"`), or
@@ -1738,16 +1598,6 @@ pub const MAX_MOD_RESPAWN_HOOKS: usize = 64;
 /// spawn position — so it is the payload both respawn seams exchange instead of
 /// a loader event object, and `yaw` uses the same degree convention the stand-up
 /// search takes.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct LiveRespawnPosition {
-    /// Dimension the respawn lands in.
-    pub dim: DimId,
-    /// Block position the player lands on.
-    pub pos: (i32, i32, i32),
-    /// Yaw the player faces, in degrees.
-    pub yaw: f32,
-}
-
 /// The block a respawn point is being derived from.
 ///
 /// Three views of one block, because the two halves of the seam need different
@@ -1766,17 +1616,6 @@ pub struct ModRespawnBlock<'a> {
     pub tags: &'a [&'a str],
 }
 
-/// What a `RespawnPoint` hook answers for the point the search derived.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum ModRespawnPointVerdict {
-    /// Keep the point as it stands and let the next hook see it.
-    Keep,
-    /// Refuse this point, so the caller falls back to the world spawn.
-    Deny,
-    /// Substitute this point; later hooks see the replacement.
-    Replace(LiveRespawnPosition),
-}
-
 /// One registered respawn-point hook: the loader's `PlayerRespawnPositionEvent`
 /// / `PlayerSetSpawnEvent` veto-and-replace slot.
 #[derive(Clone, Debug, PartialEq)]
@@ -1789,16 +1628,6 @@ pub struct ModRespawnPointHook {
     pub verdict: ModRespawnPointVerdict,
 }
 
-/// What a `Respawn` hook answers once the point is final.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum ModRespawnVerdict {
-    /// Let the respawn happen where the caller put it.
-    Keep,
-    /// Land the player here instead. v1 keeps the caller's dimension, so a hook
-    /// moves the player within the dimension they are respawning into.
-    Move { x: i32, y: i32, z: i32, yaw: f32 },
-}
-
 /// One registered respawn hook: the loader's post-respawn observer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModRespawnHook {
@@ -1808,23 +1637,6 @@ pub struct ModRespawnHook {
     pub hook_id: String,
     /// What the hook does with the respawn it is shown.
     pub verdict: ModRespawnVerdict,
-}
-
-/// One `RespawnPoint` data row: the role a block or block tag plays in
-/// respawn-point resolution.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ModRespawnBlockRoleRule {
-    /// Canonical `namespace:path` block id, or `#namespace:path` for a tag.
-    pub target: String,
-    /// What the block is: a bed, a respawn anchor or an extension order, plus
-    /// whether the block hosts a point on its primary half and spends a charge
-    /// per use.
-    pub role: megu_core::world_cycle::RespawnBlockRole,
-    /// Datapack or mod id the row came from, so a reload can undo exactly it.
-    pub source: Option<String>,
-    /// Precedence; lower wins, [`megu_core::ext_gate::VANILLA_PRIORITY`] is the
-    /// spine's own slot.
-    pub priority: i32,
 }
 
 /// The respawn registry's state. Built lazily, so a process that never loads a

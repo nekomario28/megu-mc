@@ -2,31 +2,15 @@
 
 // === Consolidated from live_mod_bridge_suite_core.rs ===
 
-/// Protocol 767 Play-phase clientbound Custom Payload packet id — the
-/// verified `proto/src/data_v767.rs` entry `(Play, Clientbound,
-/// "custom_payload", 0x19)`. Kept as a named constant so every emit site
-/// reads the contract instead of a bare literal.
-const LIVE_MOD_S2C_CUSTOM_PAYLOAD_ID: i64 = 0x19;
-
-/// Feature-independent mirror of
-/// `mod_adapter_core::world_extensions::ProgressionVerdict`, so
-/// `live_check_progression_barrier` keeps one signature (and one return
-/// type) with or without `mod-suite`.
-#[allow(dead_code)]
-#[derive(Clone, Debug, PartialEq)]
-enum LiveProgressionVerdict {
-    /// No locked rule matched — the player may act freely.
-    Allowed,
-    /// A rule's advancement predicate is unmet; the area stays sealed.
-    Locked {
-        rule_id: String,
-        missing_advancements: Vec<String>,
-        block_break_blocked: bool,
-        block_place_blocked: bool,
-        effects: Vec<(String, u32, u8)>,
-        periodic_damage: Option<(f32, u32)>,
-    },
-}
+pub use megu_mod_bridge::suite_runtime::{
+    LiveModExplosion, LiveProgressionVerdict, LIVE_MOD_S2C_CUSTOM_PAYLOAD_ID,
+};
+#[cfg(feature = "mod-suite")]
+pub(crate) use megu_mod_bridge::suite_runtime::{
+    live_json_escape, live_loot_table_id_from_path, live_missing_dependency_plan_json,
+    live_mod_adoption_rank, live_mod_class_members, live_mod_file_stem, live_mod_flagship_ids,
+    live_mod_mod_load_order, live_namespaced_item_name, AutoAdaptedModSummary, LiveModJarReport,
+};
 
 // Performance governors are opt-in and retain one bounded crowd density map
 // for the server. Callers gate only idle AI with the crowd result; movement,
@@ -147,8 +131,7 @@ use mod_adapter_core::culinary_adapter::{
 #[cfg(feature = "mod-suite")]
 use mod_adapter_core::ecosystem_compat::{
     plan_dual_loader_mods_dir, AccessoryError, AccessoryInventory, AccessoryItem, AttributeTotals,
-    DualLoaderPlan, MissingDependencyPlan, ModDependencyKind, ModDependencyOrdering,
-    ModEnvironment,
+    DualLoaderPlan, MissingDependencyPlan, ModDependencyKind, ModEnvironment,
 };
 #[cfg(feature = "mod-suite")]
 use mod_adapter_core::live_registry_bridge::{
@@ -184,11 +167,6 @@ use mod_adapter_core::unified_bundle::{DeclarativeModBundle, UnifiedModRuntime};
 #[cfg(feature = "mod-suite")]
 use mod_adapter_core::unified_tags::{canonical_common_tag_id, TagDomain, UnifiedTagIndex};
 #[cfg(feature = "mod-suite")]
-use mod_adapter_core::vanilla_qol_and_holidays::{
-    chest_holiday_variant, evaluate_right_click_harvest, roll_halloween_headgear, CalendarDate,
-    ChestVisualVariant, HalloweenHeadgearKind, HolidayConfig, QuarkCompatQolConfig,
-};
-#[cfg(feature = "mod-suite")]
 use mod_adapter_core::version_compat::McVersion;
 #[cfg(feature = "mod-suite")]
 use mod_adapter_core::world_extensions::{
@@ -197,8 +175,8 @@ use mod_adapter_core::world_extensions::{
 };
 #[cfg(feature = "mod-suite")]
 use mod_offload::auto_optimizer::{
-    fingerprint_item_slots, pack_machine_key, AdaptivePollBackoff, AutoBulkSectionBatcher,
-    AutoDeltaCoalescer, AutoRecipeMemoizer, BulkSectionBatch, DistanceTier, EmitDecision,
+    pack_machine_key, AdaptivePollBackoff, AutoBulkSectionBatcher, AutoDeltaCoalescer,
+    AutoRecipeMemoizer, BulkSectionBatch, DistanceTier, EmitDecision,
 };
 #[cfg(feature = "mod-suite")]
 use mod_offload::lazy_catchup::{
@@ -224,25 +202,6 @@ const _: () = assert!(
 );
 #[cfg(feature = "mod-suite")]
 const LIVE_MOD_MC_TARGET: McVersion = McVersion::V1_21_1;
-
-/// Mod ids a native adapter installed beside this bridge owns, read from the
-/// adapter's own declared block catalog rather than a privileged id list here.
-///
-/// The adapter owns which blocks it simulates; the bridge only needs the
-/// namespaces that catalog covers so `auto_adapt` can tell a JAR with a native
-/// surface from a purely generic one. An adapter that ships no block
-/// declarations contributes nothing, so this can never name a mod the installed
-/// adapters do not handle.
-#[cfg(feature = "mod-suite")]
-fn live_mod_flagship_ids() -> BTreeSet<String> {
-    let mut namespaces = BTreeSet::new();
-    for def in create_adapter::blockstates::core_create_block_defs() {
-        if let Some((namespace, _)) = def.id.split_once(':') {
-            namespaces.insert(namespace.to_string());
-        }
-    }
-    namespaces
-}
 
 /// `MRS1` item-id base for generic `MEGU_MODS_DIR` mod entries, above every
 /// other id space merged into one frame so no two registries can alias an
@@ -517,59 +476,11 @@ mod live_server_perf_bridge_tests {
 }
 
 /// Audit record for one scanned mod JAR: the `auto_adapter` verdict and the
-/// plain-language diagnostic the startup report prints.
-#[cfg(feature = "mod-suite")]
-#[derive(Clone, Debug)]
-struct LiveModJarReport {
-    file_name: String,
-    mod_id: String,
-    tier: AdaptationTier,
-    diagnostic: String,
-    classes_scanned: usize,
-    mixin_sites: usize,
-    skipped_client_mixins: usize,
-}
-
 #[cfg(feature = "mod-suite")]
 type LiveAdaptedJar = (String, Result<JarAdaptationResult, String>);
 
 #[cfg(feature = "mod-suite")]
 type LiveLootSourceTexts = BTreeMap<(String, String), String>;
-
-#[cfg(feature = "mod-suite")]
-impl LiveModJarReport {
-    fn from_result(file_name: &str, result: &JarAdaptationResult, diagnostic: String) -> Self {
-        let scan = result.mixin_scan.as_ref();
-        Self {
-            file_name: file_name.to_string(),
-            mod_id: result
-                .mod_id()
-                .map_or_else(|| live_mod_file_stem(file_name), str::to_string),
-            tier: result.tier,
-            diagnostic,
-            classes_scanned: scan.map_or(0, |s| s.classes_scanned),
-            mixin_sites: scan.map_or(0, |s| s.sites.len()),
-            skipped_client_mixins: scan.map_or(0, |s| s.skipped_client_mixins),
-        }
-    }
-}
-
-/// What was automatically onboarded from a JAR. Lifted bindings are installed
-/// only for a fully verified [`AdaptationTier::Tier2LiftedShim`]
-/// classification; Tier 3 is diagnostic and auto-skipped JARs record no
-/// summary at all.
-#[cfg(feature = "mod-suite")]
-#[derive(Clone, Debug)]
-struct AutoAdaptedModSummary {
-    file_name: String,
-    mod_id: String,
-    tier: AdaptationTier,
-    lifted_hooks: Vec<LiftedBinding>,
-    cooking_recipes: usize,
-    cutting_recipes: usize,
-    tag_files: usize,
-    tag_values: usize,
-}
 
 /// Everything the live mod suite owns at runtime. `active` stays false until
 /// `live_mod_suite_boot` (or a test) arms a surface — an unarmed suite is a
@@ -777,137 +688,7 @@ fn strict_dependency_admission(
 /// and a file can never move itself ahead of a declared dependency. Names are
 /// resolved through `declared_mod_ids`, so a mod that declares its id under
 /// nested metadata still orders correctly.
-///
-/// `BEFORE` constrains ordering even for an optional edge; an unordered edge
-/// contributes only when the solver requires it; an `AFTER` edge is the reverse
-/// edge. Config-conditional, incompatible and client-side edges never order a
-/// dedicated server, exactly as in the admission graph.
-#[cfg(feature = "mod-suite")]
-fn live_mod_mod_load_order(plan: &DualLoaderPlan) -> Vec<String> {
-    let mut provider: BTreeMap<&str, &str> = BTreeMap::new();
-    for planned in &plan.unified_mods {
-        for declared in &planned.declared_mod_ids {
-            provider.entry(declared.as_str()).or_insert(planned.mod_id.as_str());
-        }
-    }
-    let mut graph: BTreeMap<String, BTreeSet<String>> = plan
-        .unified_mods
-        .iter()
-        .map(|planned| (planned.mod_id.clone(), BTreeSet::new()))
-        .collect();
-    for planned in &plan.unified_mods {
-        for dependency in &planned.dependencies {
-            if dependency.condition.is_some()
-                || dependency.kind == ModDependencyKind::Incompatible
-                || dependency.side == ModEnvironment::Client
-            {
-                continue;
-            }
-            let Some(dependency_owner) = provider.get(dependency.mod_id.as_str()) else {
-                continue;
-            };
-            let required = dependency.solver_required();
-            match dependency.ordering {
-                // The dependency loads first, whatever its own name.
-                ModDependencyOrdering::Before => {
-                    if let Some(edges) = graph.get_mut(*dependency_owner) {
-                        edges.insert(planned.mod_id.clone());
-                    }
-                }
-                ModDependencyOrdering::None if required => {
-                    if let Some(edges) = graph.get_mut(*dependency_owner) {
-                        edges.insert(planned.mod_id.clone());
-                    }
-                }
-                // `after = [...]`: this mod loads before the named one.
-                ModDependencyOrdering::After => {
-                    if let Some(edges) = graph.get_mut(&planned.mod_id) {
-                        edges.insert((*dependency_owner).to_string());
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    let mut indegree: BTreeMap<String, usize> = graph.keys().map(|id| (id.clone(), 0)).collect();
-    for edges in graph.values() {
-        for target in edges {
-            if let Some(degree) = indegree.get_mut(target) {
-                *degree += 1;
-            }
-        }
-    }
-    let mut ready: BTreeSet<String> = indegree
-        .iter()
-        .filter(|(_, degree)| **degree == 0)
-        .map(|(id, _)| id.clone())
-        .collect();
-    let mut order = Vec::with_capacity(indegree.len());
-    while let Some(node) = ready.iter().next().cloned() {
-        ready.remove(&node);
-        for target in graph.get(&node).into_iter().flatten() {
-            if let Some(degree) = indegree.get_mut(target) {
-                *degree -= 1;
-                if *degree == 0 {
-                    ready.insert(target.clone());
-                }
-            }
-        }
-        order.push(node);
-    }
-    // Real cycles keep the orderable prefix and stay visible: the members are
-    // sorted by mod id so the tail is as deterministic as the head, and
-    // `DualLoaderPlan::dependency_cycles` already reports them separately.
-    let mut cyclic: Vec<String> = indegree
-        .into_iter()
-        .filter(|(id, degree)| *degree > 0 && !order.contains(id))
-        .map(|(id, _)| id)
-        .collect();
-    cyclic.sort();
-    order.extend(cyclic);
-    order
-}
-
-/// Adoption rank for one adapted JAR: its position in the dependency order,
-/// then its own mod id, so two rows that resolve to the same position still
-/// sort by id rather than by file name.
-#[cfg(feature = "mod-suite")]
-fn live_mod_adoption_rank(
-    result: Option<&JarAdaptationResult>,
-    file_name: &str,
-    positions: &BTreeMap<String, usize>,
-) -> (usize, String) {
-    let mod_id = result
-        .and_then(JarAdaptationResult::mod_id)
-        .map_or_else(|| live_mod_file_stem(file_name), str::to_string);
-    let position = positions.get(&mod_id).copied().unwrap_or(positions.len());
-    (position, mod_id)
-}
-
 // === Consolidated from live_mod_bridge_loot.rs ===
-
-#[cfg(feature = "mod-suite")]
-fn live_loot_table_id_from_path(path: &str) -> Option<String> {
-    let parts: Vec<&str> = path.split('/').collect();
-    if parts.len() < 4 || parts[0] != "data" {
-        return None;
-    }
-    if parts[2] != "loot_table" && parts[2] != "loot_tables" {
-        return None;
-    }
-    let stem = parts[3..].join("/");
-    let stem = stem.strip_suffix(".json")?;
-    Some(format!("{}:{stem}", parts[1]))
-}
-
-#[cfg(feature = "mod-suite")]
-fn live_namespaced_item_name(name: &str) -> String {
-    if name.contains(':') {
-        name.to_string()
-    } else {
-        format!("minecraft:{name}")
-    }
-}
 
 #[cfg(feature = "mod-suite")]
 fn live_mod_with_registry_plan<R>(
@@ -1110,62 +891,6 @@ fn apply_live_mod_loot_modifiers(
 }
 
 #[cfg(feature = "mod-suite")]
-fn live_json_escape(value: &str) -> String {
-    let mut out = String::with_capacity(value.len() + 2);
-    out.push('"');
-    for ch in value.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c < ' ' => out.push_str(&format!("\\u{:04x}", u32::from(c))),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-#[cfg(feature = "mod-suite")]
-fn live_missing_dependency_plan_json(report: &MissingDependencyPlan) -> String {
-    fn strings(values: &[String]) -> String {
-        format!(
-            "[{}]",
-            values
-                .iter()
-                .map(|v| live_json_escape(v))
-                .collect::<Vec<_>>()
-                .join(",")
-        )
-    }
-    let missing = report
-        .missing_required
-        .iter()
-        .map(|m| {
-            format!(
-                "{{\"mod_id\":{},\"required_mod_id\":{},\"version_range\":{}}}",
-                live_json_escape(&m.mod_id),
-                live_json_escape(&m.required_mod_id),
-                m.version_range
-                    .as_deref()
-                    .map(live_json_escape)
-                    .unwrap_or_else(|| "null".into())
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(",");
-    format!(
-        "{{\"admitted\":{},\"missing_required\":[{}],\"client_only_skipped\":{},\"modrinth_candidates\":{}}}",
-        strings(&report.admitted),
-        missing,
-        strings(&report.client_only_skipped),
-        report.modrinth_candidates.len()
-    )
-}
-
-#[cfg(feature = "mod-suite")]
 fn live_provenance_diff_json() -> String {
     let suite = live_mod_suite().lock_unpoison();
     let diff = suite.loot_reload_diff;
@@ -1211,46 +936,6 @@ fn live_provenance_diff_json() -> String {
 }
 
 // === Consolidated from live_mod_bridge_runtime.rs ===
-
-/// A bounded ZIP central-directory reader for `.class` member bytes. The
-/// adapter's public manifest scanner validates the mod archive separately.
-/// This reader accepts STORE and DEFLATE, checks size and CRC, and never
-/// executes or loads a JVM class.
-#[cfg(feature = "mod-suite")]
-fn live_mod_class_members(jar: &[u8]) -> Result<Vec<(String, Vec<u8>)>, &'static str> {
-    const MAX_CLASSES: usize = 8192;
-    const MAX_CLASS_BYTES: usize = 2 * 1024 * 1024;
-    const MAX_TOTAL_CLASS_BYTES: usize = 64 * 1024 * 1024;
-
-    let index = megu_core::zip_archive::ZipSliceIndex::open_filtered(jar, |name| {
-        name.ends_with(".class")
-    })
-    .map_err(|_| "invalid zip archive")?;
-    let mut decoded_total = 0usize;
-    let mut classes = Vec::new();
-    for meta in index.entries() {
-        if meta.archive_id != 0 {
-            continue;
-        }
-        if classes.len() >= MAX_CLASSES || meta.uncompressed_size > MAX_CLASS_BYTES as u64 {
-            return Err("class count or size bound exceeded");
-        }
-        let decoded = index
-            .read_entry(&meta.name, MAX_CLASS_BYTES)
-            .map_err(|_| "invalid class zip member")?;
-        decoded_total = decoded_total
-            .checked_add(decoded.len())
-            .ok_or("class total size overflow")?;
-        if decoded.len() as u64 != meta.uncompressed_size || decoded_total > MAX_TOTAL_CLASS_BYTES {
-            return Err("class expanded size mismatch or total bound exceeded");
-        }
-        if megu_core::hash::crc32_ieee(&decoded) != meta.crc32 {
-            return Err("class crc mismatch");
-        }
-        classes.push((meta.name.clone(), decoded));
-    }
-    Ok(classes)
-}
 
 /// The process-wide suite. Constructed empty: until `live_mod_suite_boot`
 /// runs (or a test installs a suite) every surface is inert.
@@ -1578,21 +1263,6 @@ fn live_mod_dispatch_neoforge_living_damage_pre(amount: f32) -> Option<f32> {
 /// explosive is not allowed to hand-pick a `BlockInteraction` or a griefing
 /// boolean. `owner` is the entity the damage source credits, `direct` the
 /// projectile/entity that caused it.
-#[derive(Clone, Copy, Debug)]
-pub struct LiveModExplosion {
-    /// Raw dimension slot ([`DimId::raw`]).
-    pub dim: u32,
-    pub x: f64,
-    pub y: f64,
-    pub z: f64,
-    pub power: f32,
-    pub fire: bool,
-    pub interaction: &'static str,
-    pub owner: Option<i32>,
-    pub direct: Option<i32>,
-    pub damage_type: &'static str,
-}
-
 /// The bounded mod-facing explosion entry: `Level.explode` with the blast's own
 /// argument shape, routed through the same owner vanilla TNT uses — the block
 /// ray, the drop-decay gamerule mapping, entity damage (players and mobs), the

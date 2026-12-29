@@ -4,4 +4,8 @@
 pub mod caps_and_gui;
 pub mod create_catalog;
 pub mod jar_adapt;
+pub mod lifecycle_hooks;
 pub mod mod_runtime_select;
+pub mod optimizer;
+pub mod suite_runtime;
+pub mod world_surfaces;

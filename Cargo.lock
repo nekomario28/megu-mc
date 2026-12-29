@@ -889,6 +889,7 @@ dependencies = [
  "megu-client",
  "megu-command",
  "megu-core",
+ "megu-mod-bridge",
  "megu-proto",
  "megu-redstone",
  "megu-server-files",
@@ -967,6 +968,17 @@ version = "0.1.0"
 dependencies = [
  "megu-command",
  "megu-core",
+]
+
+[[package]]
+name = "megu-mod-bridge"
+version = "0.1.0-beta.21"
+dependencies = [
+ "create-adapter",
+ "megu-core",
+ "megu-worldgen",
+ "mod-adapter-core",
+ "mod-offload",
 ]
 
 [[package]]

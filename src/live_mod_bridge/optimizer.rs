@@ -110,19 +110,8 @@ fn live_auto_machine_wake_positions(positions: &[FactoryPos]) {
         .wake_neighbors(&keys);
 }
 
-/// Stable fingerprint of a held-slot item multiset: `BTreeMap` ordering
-/// makes equal contents hash equal regardless of seat order.
 #[cfg(feature = "mod-suite")]
-fn live_fingerprint_held_items(items: &[i64]) -> u64 {
-    let mut counts: BTreeMap<u32, u32> = BTreeMap::new();
-    for &item in items {
-        if let Ok(id) = u32::try_from(item) {
-            *counts.entry(id).or_insert(0) += 1;
-        }
-    }
-    let slots: Vec<(u32, u32)> = counts.into_iter().collect();
-    fingerprint_item_slots(&slots)
-}
+pub(crate) use megu_mod_bridge::optimizer::{live_fingerprint_held_items, LiveAutoOptimizerStats};
 
 /// `live_create_ingredient_matches` resolved against a pinned flat tag
 /// snapshot instead of the suite lock — the lock-free variant the
@@ -351,30 +340,6 @@ fn live_block_probe(dim: DimId, pos: [i32; 3]) -> Option<BlockProbe> {
 // when their event arrives (an unloaded chunk returning, a forge block
 // forming, a colossal entity being ray-tested).
 // ---------------------------------------------------------------------------
-
-/// Point-in-time diagnostic snapshot of the live auto-optimizer —
-/// memoizer, backoff, coalescer and batcher counters in one read so
-/// a single probe shows whether the optimizer is saving work or just
-/// costing hash-map lookups.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg(feature = "mod-suite")]
-pub(crate) struct LiveAutoOptimizerStats {
-    pub memo_hits: u64,
-    pub memo_negative_hits: u64,
-    pub memo_misses: u64,
-    pub memo_evictions: u64,
-    pub memo_len: usize,
-    pub backoff_tracked: u64,
-    pub backoff_sleeping: u64,
-    pub backoff_ticks_saved: u64,
-    pub coalesce_sent: u64,
-    pub coalesce_dropped_duplicate: u64,
-    pub coalesce_throttled: u64,
-    pub bulk_raw_writes: u64,
-    pub bulk_coalesced_writes: u64,
-    pub bulk_cancelled_writes: u64,
-    pub bulk_sections_touched: u64,
-}
 
 /// Combined counters across all four auto-optimizer subsystems.
 #[cfg(feature = "mod-suite")]
