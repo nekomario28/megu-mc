@@ -7831,15 +7831,18 @@ fn live_raid_area_entity_ticking(
 /// raid, spawn waves, grant Hero of the Village on victory, and keep the
 /// bossbar mirroring the raid.
 fn live_raid_step() {
+    static RAID_AUX_NONEMPTY: AtomicBool = AtomicBool::new(true);
     let raid_dims = {
         let raids = saved_raids().lock_unpoison();
         (!raids.is_empty()).then(|| raids.iter().map(|(dim, _)| *dim).collect::<HashSet<_>>())
     };
     if raid_dims.is_none() {
-        live_raid_mobs().lock_unpoison().clear();
-        live_raid_captains().lock_unpoison().clear();
-        live_raid_wave_totals().lock_unpoison().clear();
-    }
+        if RAID_AUX_NONEMPTY.swap(false, Ordering::Relaxed) {
+            live_raid_mobs().lock_unpoison().clear();
+            live_raid_captains().lock_unpoison().clear();
+            live_raid_wave_totals().lock_unpoison().clear();
+        }
+    } else { RAID_AUX_NONEMPTY.store(true, Ordering::Relaxed); }
     let now = TICK.load(Ordering::Relaxed);
     {
         let mut glowing = live_raid_glowing().lock_unpoison();
@@ -7851,21 +7854,14 @@ fn live_raid_step() {
     let Some(raid_dims) = raid_dims else { return };
     let clients = client_snapshot();
     for dim in raid_dims {
-        for bell in live_consume_powered_bells(dim) {
-            live_apply_bell_glowing(dim, bell, now);
-        }
+        for bell in live_consume_powered_bells(dim) { live_apply_bell_glowing(dim, bell, now); }
     }
     // `Raid.tick`'s `active` recomputation: a raid whose village is not
     // entity-ticking is held still, and `Raid.updateRaiders` does not run, so
     // members that are merely out of sight keep their wave slot.
     let ticking: HashMap<(DimId, BlockPos), bool> = saved_raids().lock_unpoison()
         .iter()
-        .map(|(dim, raid)| {
-            (
-                (*dim, raid.center),
-                live_raid_area_entity_ticking(&clients, *dim, raid.center),
-            )
-        })
+        .map(|(dim, raid)| ((*dim, raid.center), live_raid_area_entity_ticking(&clients, *dim, raid.center)))
         .collect();
     let paused = |dim: DimId, center: BlockPos| -> bool {
         // A raider whose raid is gone keeps the old disposition: it is still

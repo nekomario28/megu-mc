@@ -5809,10 +5809,18 @@ pub(crate) struct AnimalBreedState {
 /// `setAge(6000)` lockout — while cooling down, love the feed path grants is
 /// suppressed exactly like `isReadyToBreed == false` refuses `setInLove`.
 pub(crate) fn live_animal_breed_cooldown_tick() {
+    thread_local! {
+        static BREED_ALIVE: std::cell::RefCell<HashSet<i32>> = std::cell::RefCell::new(HashSet::new());
+    }
     let mobs_guard = mobs().lock_unpoison();
-    let alive: HashSet<i32> = mobs_guard.iter().map(|mob| mob.eid).collect();
     let mut states = live_animal_breed_states();
-    states.retain(|eid, _| alive.contains(eid));
+    if mobs_guard.is_empty() && states.is_empty() { return; }
+    BREED_ALIVE.with(|cell| {
+        let mut alive = cell.borrow_mut();
+        alive.clear();
+        alive.extend(mobs_guard.iter().map(|mob| mob.eid));
+        states.retain(|eid, _| alive.contains(eid));
+    });
     // On the very first pass every mob looks newborn; breed detection only
     // makes sense once the tracker has seen a previous tick.
     let primed = !states.is_empty();
@@ -5824,9 +5832,7 @@ pub(crate) fn live_animal_breed_cooldown_tick() {
         let state = states.entry(mob.eid).or_default();
         if state.cooldown > 0 {
             state.cooldown -= 1;
-            if love > 0 {
-                mob.love.set(0);
-            }
+            if love > 0 { mob.love.set(0); }
         }
         let effective_love = if state.cooldown > 0 { 0 } else { love };
         if state.last_love > 0 && effective_love == 0 {
@@ -5841,23 +5847,13 @@ pub(crate) fn live_animal_breed_cooldown_tick() {
     }
     // Only a consumed parent with a same-species newborn beside it actually
     // bred — a love timer expiring on its own earns no cooldown.
-    if !primed {
-        return;
-    }
+    if !primed { return; }
     for &(eid, etype, dim, pos) in &consumed {
-        let bred = newborns.iter().any(|&(netype, ndim, npos)| {
-            netype == etype
-                && ndim == dim
-                && (npos[0] - pos[0]).powi(2)
-                    + (npos[1] - pos[1]).powi(2)
-                    + (npos[2] - pos[2]).powi(2)
-                    <= ANIMAL_BREED_BABY_RADIUS_SQ
+        let bred = newborns.iter().any(|&(ne, nd, np)| {
+            ne == etype && nd == dim
+                && (np[0] - pos[0]).powi(2) + (np[1] - pos[1]).powi(2) + (np[2] - pos[2]).powi(2) <= ANIMAL_BREED_BABY_RADIUS_SQ
         });
-        if bred {
-            if let Some(state) = states.get_mut(&eid) {
-                state.cooldown = ANIMAL_BREED_COOLDOWN_TICKS;
-            }
-        }
+        if bred { if let Some(s) = states.get_mut(&eid) { s.cooldown = ANIMAL_BREED_COOLDOWN_TICKS; } }
     }
 }
 

@@ -31,26 +31,25 @@ struct Arena<T> {
     free: Vec<(usize, usize)>,
 }
 
-impl<T: Copy> Arena<T> {
-    fn upload(&mut self, data: &[T]) -> u32 {
-        if data.is_empty() {
-            return 0;
+impl<T: Copy + Default> Arena<T> {
+    fn alloc_mut(&mut self, count: usize) -> (u32, &mut [T]) {
+        if count == 0 {
+            return (0, &mut []);
         }
         for i in 0..self.free.len() {
             let (offset, len) = self.free[i];
-            if len >= data.len() {
-                if len == data.len() {
+            if len >= count {
+                if len == count {
                     self.free.remove(i);
                 } else {
-                    self.free[i] = (offset + data.len(), len - data.len());
+                    self.free[i] = (offset + count, len - count);
                 }
-                self.buf[offset..offset + data.len()].copy_from_slice(data);
-                return offset as u32;
+                return (offset as u32, &mut self.buf[offset..offset + count]);
             }
         }
         let offset = self.buf.len();
-        self.buf.extend_from_slice(data);
-        offset as u32
+        self.buf.resize(offset + count, T::default());
+        (offset as u32, &mut self.buf[offset..offset + count])
     }
 
     fn release(&mut self, offset: usize, len: usize) {
@@ -200,13 +199,6 @@ impl RenderRegion {
         if quads.iter().any(|quad| !is_packable(quad)) {
             return false;
         }
-        let mut vertices = Vec::with_capacity(quads.len() * 4);
-        let mut indices = Vec::with_capacity(quads.len() * 6);
-        for (q, quad) in quads.iter().enumerate() {
-            vertices.extend(pack_quad(quad));
-            let base = q as u32 * 4;
-            indices.extend(quad.indices().map(|corner| base + u32::from(corner)));
-        }
         if let Some(old) = self.slots[index].take() {
             self.vertices
                 .release(old.vertex_offset as usize, old.vertices as usize);
@@ -214,13 +206,26 @@ impl RenderRegion {
                 .release(old.index_offset as usize, old.indices as usize);
             self.occupied -= 1;
         }
-        let vertex_offset = self.vertices.upload(&vertices);
-        let index_offset = self.indices.upload(&indices);
+        let vcount = quads.len() * 4;
+        let icount = quads.len() * 6;
+        let (vertex_offset, vslice) = self.vertices.alloc_mut(vcount);
+        let (index_offset, islice) = self.indices.alloc_mut(icount);
+        for (q, quad) in quads.iter().enumerate() {
+            let vbase = q * 4;
+            let packed = pack_quad(quad);
+            vslice[vbase..vbase + 4].copy_from_slice(&packed);
+            let ibase = q * 6;
+            let base = vbase as u32;
+            let idx = quad.indices();
+            for k in 0..6 {
+                islice[ibase + k] = base + u32::from(idx[k]);
+            }
+        }
         self.slots[index] = Some(SectionSlab {
             vertex_offset,
-            vertices: vertices.len() as u32,
+            vertices: vcount as u32,
             index_offset,
-            indices: indices.len() as u32,
+            indices: icount as u32,
         });
         self.occupied += 1;
         true

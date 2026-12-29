@@ -151,7 +151,7 @@ def main() -> int:
             return 1
 
     # Clean up any world scratch dropped by direct test runs
-    for junk in ("level.dat", "level.dat_old", "world_session.lock"):
+    for junk in ("level.dat", "level.dat_old", "level.dat_new", "world_session.lock"):
         p = ROOT / junk
         if p.exists():
             p.unlink()

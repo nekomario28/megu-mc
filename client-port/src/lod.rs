@@ -113,13 +113,79 @@ fn lod_sample_light_above(views: &[SectionView<'_>], si: usize, x: usize, y: usi
 /// (16). Writes `edge * edge` cells into `out` in x-fastest, z-major order
 /// matching `section_index`'s X/Z layout. Performs no heap allocation and
 /// stops scanning sections once every column has found its top.
+#[inline]
+fn section_has_renderable(blocks: &[Block; crate::section::SECTION_CELLS]) -> bool {
+    const MASK: u8 = OPAQUE | CUTOUT | crate::section::TRANSLUCENT;
+    for chunk in blocks.chunks_exact(8) {
+        let any = ((chunk[0].flags & MASK) | chunk[0].fluid_kind)
+            | ((chunk[1].flags & MASK) | chunk[1].fluid_kind)
+            | ((chunk[2].flags & MASK) | chunk[2].fluid_kind)
+            | ((chunk[3].flags & MASK) | chunk[3].fluid_kind)
+            | ((chunk[4].flags & MASK) | chunk[4].fluid_kind)
+            | ((chunk[5].flags & MASK) | chunk[5].fluid_kind)
+            | ((chunk[6].flags & MASK) | chunk[6].fluid_kind)
+            | ((chunk[7].flags & MASK) | chunk[7].fluid_kind);
+        if any != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn summarize_column(views: &[SectionView<'_>], edge: usize, out: &mut [LodCell]) {
     assert!(matches!(edge, LOD_COARSE | LOD_FINE));
     assert!(out.len() >= edge * edge);
+    if edge == LOD_COARSE {
+        out[..LOD_COARSE * LOD_COARSE].fill(LodCell::EMPTY);
+        let mut open_coarse = u16::MAX;
+        let foot = EDGE / LOD_COARSE;
+        'coarse: for (si, view) in views.iter().enumerate().rev() {
+            if !section_has_renderable(view.blocks) {
+                continue;
+            }
+            for y in (0..EDGE).rev() {
+                let slice = &view.blocks[y * FACE_CELLS..y * FACE_CELLS + FACE_CELLS];
+                let top_y = (si * EDGE + y).min(i16::MAX as usize) as i16;
+                let mut mask = open_coarse;
+                while mask != 0 {
+                    let bit = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let cz = bit >> 2;
+                    let cx = bit & 3;
+                    let z0 = cz * foot;
+                    let x0 = cx * foot;
+                    'cell: for bz in 0..foot {
+                        let row = &slice[(z0 + bz) * EDGE + x0..(z0 + bz) * EDGE + x0 + foot];
+                        for (bx, &block) in row.iter().enumerate() {
+                            if block.renderable() && !lod_is_thin_flora(block) {
+                                let light = lod_sample_light_above(views, si, x0 + bx, y, z0 + bz);
+                                out[bit] = LodCell {
+                                    state_id: block.state_id,
+                                    tint: lod_tint(block),
+                                    top_y,
+                                    light,
+                                    reserved: [0; 5],
+                                };
+                                open_coarse &= !(1u16 << bit);
+                                if open_coarse == 0 {
+                                    break 'coarse;
+                                }
+                                break 'cell;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
     let mut tops = [LodCell::EMPTY; FACE_CELLS];
     let mut found = [0u64; FACE_CELLS / 64];
     let mut remaining = FACE_CELLS;
     'sections: for (si, view) in views.iter().enumerate().rev() {
+        if !section_has_renderable(view.blocks) {
+            continue;
+        }
         for y in (0..EDGE).rev() {
             let slice_base = y * FACE_CELLS;
             let top_y = (si * EDGE + y).min(i16::MAX as usize) as i16;
@@ -156,25 +222,7 @@ pub fn summarize_column(views: &[SectionView<'_>], edge: usize, out: &mut [LodCe
             }
         }
     }
-    if edge == LOD_FINE {
-        out[..FACE_CELLS].copy_from_slice(&tops);
-        return;
-    }
-    let foot = EDGE / edge;
-    for cz in 0..edge {
-        for cx in 0..edge {
-            let mut best = LodCell::EMPTY;
-            for bz in 0..foot {
-                for bx in 0..foot {
-                    let cell = tops[(cz * foot + bz) * EDGE + cx * foot + bx];
-                    if cell.top_y > best.top_y {
-                        best = cell;
-                    }
-                }
-            }
-            out[cz * edge + cx] = best;
-        }
-    }
+    out[..FACE_CELLS].copy_from_slice(&tops);
 }
 
 /// Owning buffer for `summarize_column`; `update` reuses its allocation, so

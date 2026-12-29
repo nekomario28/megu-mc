@@ -7465,13 +7465,9 @@ fn live_mob_projectile_impact(
                         } else {
                             "fire"
                         };
-                        place_block_dim(
-                            projectile.dim,
-                            x,
-                            y,
-                            z,
-                            name_to_state(fire_name).expect("block registry has fire"),
-                        );
+                        if let Some(fire_st) = name_to_state(fire_name) {
+                            place_block_dim(projectile.dim, x, y, z, fire_st);
+                        }
                         // vanilla: a fireball-lit fire inside a complete obsidian
                         // frame ignites the portal (ghast re-light works the same).
                         if let Some(reg) = crate::block_registry::breg() {
@@ -8310,7 +8306,7 @@ fn apply_live_mob_effects(
                 let y = live_dragon_portal_y(dim);
                 // Vanilla `EnderDragon.tickDeath`: `level.globalLevelEvent(1028, pos, 0)`.
                 sync_world_event(dim, 0, y, 0, 1028, 0);
-                let portal = cached_state_id!("end_portal").expect("block registry has end_portal");
+                let Some(portal) = cached_state_id!("end_portal") else { continue };
                 let first = block_at_dim(dim, 1, y, 0) != portal;
                 let rewards = DragonFightRewards {
                     exit_portal_base: [0, y, 0],
@@ -13826,9 +13822,8 @@ fn end_dragon_fight_tick() {
             if !end_live {
                 return;
             }
-            *slot = Some(end_dragon_fight_init(portal_y));
         }
-        let fight = slot.as_mut().expect("fight initialized above");
+        let fight = slot.get_or_insert_with(|| end_dragon_fight_init(portal_y));
         let dragon_pos = {
             let mobs = mobs().lock_unpoison();
             mobs.iter()
@@ -14058,7 +14053,7 @@ fn materialize_generation_payloads_with_states(
             crate::generation_payload::GenerationPayload::Spawner => {
                 // The one-shot flag cannot reconstruct this block after cache
                 // eviction. Preserve it in the world, but never undo a user edit.
-                let state = cached_state_id!("spawner").expect("block registry has spawner");
+                let Some(state) = cached_state_id!("spawner") else { continue };
                 let actual =
                     world_write_funnel::insert_generated_world_cell_mirrored(dim, pos, state);
                 if actual == state {
@@ -14070,7 +14065,7 @@ fn materialize_generation_payloads_with_states(
                 }
             }
             crate::generation_payload::GenerationPayload::SpawnerEntity(entity_id) => {
-                let state = cached_state_id!("spawner").expect("block registry has spawner");
+                let Some(state) = cached_state_id!("spawner") else { continue };
                 let actual =
                     world_write_funnel::insert_generated_world_cell_mirrored(dim, pos, state);
                 if actual == state {

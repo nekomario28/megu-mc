@@ -85,6 +85,39 @@ impl SectionVis {
         blocks: &[Block; SECTION_CELLS],
         mut neighbor: impl FnMut(Direction, [usize; 3]) -> Block,
     ) -> Self {
+        let first = blocks[0];
+        if blocks.iter().all(|b| *b == first) {
+            if !first.renderable() {
+                return SectionVis {
+                    boundary_faces: 0,
+                    interior_faces: false,
+                    uniform_air: true,
+                };
+            }
+            let interior_faces = Direction::ALL
+                .into_iter()
+                .any(|dir| face_can_emit(first, first, dir));
+            let mut boundary_faces = 0u8;
+            for dir in Direction::ALL {
+                let mut emitted = false;
+                match dir {
+                    Direction::Down => 'f: for z in 0..EDGE { for x in 0..EDGE { if face_can_emit(first, neighbor(dir, [x, 0, z]), dir) { emitted = true; break 'f; } } },
+                    Direction::Up => 'f: for z in 0..EDGE { for x in 0..EDGE { if face_can_emit(first, neighbor(dir, [x, EDGE - 1, z]), dir) { emitted = true; break 'f; } } },
+                    Direction::North => 'f: for y in 0..EDGE { for x in 0..EDGE { if face_can_emit(first, neighbor(dir, [x, y, 0]), dir) { emitted = true; break 'f; } } },
+                    Direction::South => 'f: for y in 0..EDGE { for x in 0..EDGE { if face_can_emit(first, neighbor(dir, [x, y, EDGE - 1]), dir) { emitted = true; break 'f; } } },
+                    Direction::West => 'f: for y in 0..EDGE { for z in 0..EDGE { if face_can_emit(first, neighbor(dir, [0, y, z]), dir) { emitted = true; break 'f; } } },
+                    Direction::East => 'f: for y in 0..EDGE { for z in 0..EDGE { if face_can_emit(first, neighbor(dir, [EDGE - 1, y, z]), dir) { emitted = true; break 'f; } } },
+                }
+                if emitted {
+                    boundary_faces |= dir.bit();
+                }
+            }
+            return SectionVis {
+                boundary_faces,
+                interior_faces,
+                uniform_air: false,
+            };
+        }
         let mut vis = SectionVis::default();
         let mut any_renderable = false;
         for y in 0..EDGE {

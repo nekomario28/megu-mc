@@ -204,34 +204,36 @@ pub(crate) fn run_worldgen_cli_probes(probe_args: &[String]) -> Result<bool, Str
         for (name, bytes) in sets {
             let config = jparse(&bytes).cli_ok("structure-set JSON")?;
             let p = config.get("placement").cli_ok("structure-set placement")?;
-            let integer = |field| match p.get(field) {
-                Some(J::Num(v))
-                    if v.fract() == 0.0 && *v >= i32::MIN as f64 && *v <= i32::MAX as f64 =>
-                {
-                    *v as i32
+            let integer = |field| -> Result<i32, String> {
+                match p.get(field) {
+                    Some(J::Num(v))
+                        if v.fract() == 0.0 && *v >= i32::MIN as f64 && *v <= i32::MAX as f64 =>
+                    {
+                        Ok(*v as i32)
+                    }
+                    _ => Err(format!("invalid {field} in {name}")),
                 }
-                _ => panic!("invalid {field} in {name}"),
             };
             match p.get("type").map(J::str) {
                 Some("minecraft:random_spread") => {}
                 Some("minecraft:concentric_rings") => {
                     let points = structure_placement::concentric_rings(
                         seed,
-                        integer("distance"),
-                        integer("spread"),
-                        integer("count"),
+                        integer("distance")?,
+                        integer("spread")?,
+                        integer("count")?,
                         |_, _| None,
                     )
                     .cli_ok("valid concentric rings")?;
                     println!("{name}\t{points:?}\tpreferred_biome_relocation_unchecked=true\tbiome_and_pieces_unchecked=true");
                     continue;
                 }
-                other => panic!("unsupported placement type {other:?} in {name}"),
+                other => return Err(format!("unsupported placement type {other:?} in {name}")),
             }
             let spread = match p.get("spread_type").map(J::str).unwrap_or("linear") {
                 "linear" => structure_placement::Spread::Linear,
                 "triangular" => structure_placement::Spread::Triangular,
-                other => panic!("unknown spread type {other} in {name}"),
+                other => return Err(format!("unknown spread type {other} in {name}")),
             };
             let method = match p
                 .get("frequency_reduction_method")
@@ -242,17 +244,17 @@ pub(crate) fn run_worldgen_cli_probes(probe_args: &[String]) -> Result<bool, Str
                 "legacy_type_1" => structure_placement::FrequencyReduction::LegacyType1,
                 "legacy_type_2" => structure_placement::FrequencyReduction::LegacyType2,
                 "legacy_type_3" => structure_placement::FrequencyReduction::LegacyType3,
-                other => panic!("unknown frequency method {other} in {name}"),
+                other => return Err(format!("unknown frequency method {other} in {name}")),
             };
             let frequency = match p.get("frequency") {
                 None => 1.0,
                 Some(J::Num(v)) if (0.0..=1.0).contains(v) => *v as f32,
-                _ => panic!("invalid placement frequency in {name}"),
+                _ => return Err(format!("invalid placement frequency in {name}")),
             };
-            let salt = integer("salt");
+            let salt = integer("salt")?;
             let placement = structure_placement::RandomSpread::new(
-                integer("spacing"),
-                integer("separation"),
+                integer("spacing")?,
+                integer("separation")?,
                 salt,
                 spread,
             )
