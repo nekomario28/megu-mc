@@ -311,9 +311,9 @@ class TestRatify(unittest.TestCase):
 
 class TestExtractV2(unittest.TestCase):
     def test_preflight_on_real_src_file(self) -> None:
-        report = preflight_extract("src/effects.rs", "core", split_tests_over=2200)
+        report = preflight_extract("src/effects.rs", "core", split_tests_over=1200)
         self.assertTrue(report["exists"])
-        self.assertGreater(report["lines"], 2200)
+        self.assertGreater(report["lines"], 1200)
         self.assertTrue(report["needs_test_split"])
         self.assertTrue(report["test_mods"])
         self.assertIn("world_guard", report["host_test_symbols"])

@@ -140,6 +140,15 @@ SCENES: Dict[str, Dict[str, object]] = {
         },
         "max": {},
     },
+    "offscreen_nether_portal_overlay_idle_and_active": {
+        "min": {
+            "portal_diff_px": 50000.0,
+            "portal_purple_px": 50000.0,
+        },
+        "max": {
+            "idle_diff_px": 0.0,
+        },
+    },
 }
 
 

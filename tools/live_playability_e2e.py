@@ -567,7 +567,8 @@ def wait_for_integrated_servers(pids, timeout):
 
 def run_session(*, label, mode, client_bin, server_bin_arg, run_cwd, game_dir,
                 world, username, ticks, view_distance, seed, join_timeout,
-                exit_timeout, save_timeout, env_extra=None):
+                exit_timeout, save_timeout, env_extra=None,
+                runtime_root=None):
     """Drive one real `megu-client --headless --quickPlaySingleplayer`
     session: integrated server spawn, join-marker timing, stderr capture,
     graceful exit, then the Vanilla Anvil level.dat + region/r.0.0.mca wait."""
@@ -595,6 +596,8 @@ def run_session(*, label, mode, client_bin, server_bin_arg, run_cwd, game_dir,
     result.cwd = str(run_cwd)
     env = _scrub_env(env_extra)
     env["MEGU_CHUNK_PROFILE"] = "1"
+    if runtime_root is not None:
+        env.setdefault("MEGU_RUNTIME_DIR", str(runtime_root))
 
     t0 = time.monotonic()
     try:
@@ -725,7 +728,8 @@ def run_session(*, label, mode, client_bin, server_bin_arg, run_cwd, game_dir,
     return result
 
 
-def run_gpu_probe(gpu_bin, run_cwd, timeout, env_extra=None, game_dir=None):
+def run_gpu_probe(gpu_bin, run_cwd, timeout, env_extra=None, game_dir=None,
+                  runtime_root=None):
     """`megu-client-gpu --headless-probe`: adapters enumerate and exit 0
     even on headless machines. Returns a SessionResult-shaped record."""
     result = SessionResult(label="gpu-probe", mode="gpu")
@@ -734,10 +738,13 @@ def run_gpu_probe(gpu_bin, run_cwd, timeout, env_extra=None, game_dir=None):
         cmd += ["--gameDir", str(game_dir)]
     result.cmd = cmd
     result.cwd = str(run_cwd)
+    env = _scrub_env(env_extra)
+    if runtime_root is not None:
+        env.setdefault("MEGU_RUNTIME_DIR", str(runtime_root))
     t0 = time.monotonic()
     try:
         proc = subprocess.run(
-            cmd, cwd=str(run_cwd), env=_scrub_env(env_extra),
+            cmd, cwd=str(run_cwd), env=env,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, text=True, timeout=timeout,
         )
@@ -1109,6 +1116,7 @@ def _run_mode(gate, mode, base_dir, cfg):
         view_distance=cfg["view_distance"], seed=cfg["seed"],
         join_timeout=cfg["join_timeout"], exit_timeout=cfg["exit_timeout"],
         save_timeout=cfg["save_timeout"],
+        runtime_root=cfg["runtime_root"],
         env_extra=({"MEGU_ENABLE_CREATE": "1",
                     "MEGU_DEBUG_SEED_MOBS": "1"} if mode == "modded" else None))
     gate.sessions.append(first)
@@ -1131,6 +1139,7 @@ def _run_mode(gate, mode, base_dir, cfg):
         view_distance=cfg["view_distance"], seed=cfg["seed"],
         join_timeout=cfg["join_timeout"], exit_timeout=cfg["exit_timeout"],
         save_timeout=cfg["save_timeout"],
+        runtime_root=cfg["runtime_root"],
         env_extra=({"MEGU_ENABLE_CREATE": "1",
                     "MEGU_DEBUG_SEED_MOBS": "1"} if mode == "modded" else None))
     gate.sessions.append(restart)
@@ -1144,7 +1153,7 @@ def _run_mode(gate, mode, base_dir, cfg):
         if cfg["gpu_client_bin"] is not None:
             gpu_probe = run_gpu_probe(
                 cfg["gpu_client_bin"], cfg["run_cwd"], timeout=60.0,
-                game_dir=game_dir)
+                game_dir=game_dir, runtime_root=cfg["runtime_root"])
             gate.sessions.append(gpu_probe)
         gate.add(check_create_live(first, restart, create_jar, gpu_probe))
 
@@ -1293,7 +1302,8 @@ def main(argv=None):
             probe = next((s for s in gate.sessions
                           if s.label == "gpu-probe" and s.mode == "gpu"), None)
             if probe is None:
-                probe = run_gpu_probe(gpu_bin, run_cwd, timeout=60.0)
+                probe = run_gpu_probe(
+                    gpu_bin, run_cwd, timeout=60.0, runtime_root=runtime_root)
                 gate.sessions.append(probe)
             gate.add(check_gpu_probe(probe))
     finally:

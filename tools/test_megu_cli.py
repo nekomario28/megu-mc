@@ -84,6 +84,12 @@ class MeguCliTests(unittest.TestCase):
         self.assertEqual(ts.threads, 2)
         cq = ap.parse_args(["client-qa", "--live"])
         self.assertTrue(cq.live)
+        self.assertFalse(cq.e2e)
+        self.assertEqual(cq.profile, "dev-fast")
+        cq_e2e = ap.parse_args(["client-qa", "--live", "--e2e", "--profile", "dev-iter"])
+        self.assertTrue(cq_e2e.live)
+        self.assertTrue(cq_e2e.e2e)
+        self.assertEqual(cq_e2e.profile, "dev-iter")
 
     def test_cargo_env_and_json_diagnostics(self) -> None:
         env = cargo_env({"RUSTFLAGS": "-D warnings", "MEGU_WG_PROFILE": "1", "KEEP": "yes"})

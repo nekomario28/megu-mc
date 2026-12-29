@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -271,9 +272,10 @@ def run_cargo_test(
     return 0 if failed == 0 else 1
 
 
-def run_client_qa(live: bool = False) -> int:
-    """Run static client playability audits (plus optional live visual smoke check)."""
+def run_client_qa(live: bool = False, e2e: bool = False, profile: str = "dev-fast") -> int:
+    """Run static client playability audits (plus optional --live visual QA and --e2e)."""
     all_ok = True
+    env = cargo_env()
 
     rep = scan_playability(ROOT)
     for line in format_playability_report(rep, limit=6):
@@ -303,10 +305,17 @@ def run_client_qa(live: bool = False) -> int:
                     for line in out.splitlines()[-10:]:
                         print(line)
 
-    if live:
+    if live or e2e:
         smoke = ROOT / "tools" / "client_visual_smoke.py"
         if smoke.is_file():
-            rc, out, dt = run_cmd_timed(["python3", str(smoke), "--run"], 180, cargo_env())
+            smoke_dir = Path("/data/tmp/megu-client-qa-smoke")
+            if smoke_dir.exists():
+                shutil.rmtree(smoke_dir)
+            rc, out, dt = run_cmd_timed(
+                ["python3", str(smoke), "--run", "--report-dir", str(smoke_dir)],
+                600,
+                env,
+            )
             if rc == 0:
                 print(f"CLIENT_QA [client_visual_smoke]: PASS ({dt:.1f}s)")
             else:
@@ -317,5 +326,107 @@ def run_client_qa(live: bool = False) -> int:
         else:
             all_ok = False
             print("CLIENT_QA [client_visual_smoke]: MISSING tools/client_visual_smoke.py")
+
+        offscreen = ROOT / "tools" / "offscreen_visual_qa.py"
+        if offscreen.is_file():
+            offscreen_dir = Path("/data/tmp/megu-client-qa-offscreen")
+            if offscreen_dir.exists():
+                shutil.rmtree(offscreen_dir)
+            offscreen_dir.mkdir(parents=True, exist_ok=True)
+            rc, out, dt = run_cmd_timed(
+                [
+                    "python3",
+                    str(offscreen),
+                    "--run",
+                    "--profile",
+                    profile,
+                    "--out-dir",
+                    str(offscreen_dir),
+                ],
+                600,
+                env,
+            )
+            if rc == 0:
+                print(f"CLIENT_QA [offscreen_visual_qa]: PASS ({dt:.1f}s)")
+            else:
+                all_ok = False
+                print(f"CLIENT_QA [offscreen_visual_qa]: FAIL rc={rc} ({dt:.1f}s)")
+                for line in out.splitlines()[-15:]:
+                    print(line)
+        else:
+            all_ok = False
+            print("CLIENT_QA [offscreen_visual_qa]: MISSING tools/offscreen_visual_qa.py")
+
+    if e2e:
+        target_dir = Path(env["CARGO_TARGET_DIR"]) / profile
+        server_bin = target_dir / "megu"
+        client_bin = target_dir / "megu-client"
+        gpu_bin = target_dir / "megu-client-gpu"
+        build_specs: list[tuple[str, Path, list[str]]] = [
+            (
+                "megu",
+                server_bin,
+                [
+                    "cargo", "build", "--profile", profile, "--offline",
+                    "--bin", "megu", "--features", "mod-suite",
+                ],
+            ),
+            (
+                "megu-client",
+                client_bin,
+                [
+                    "cargo", "build", "--profile", profile, "--offline",
+                    "-p", "megu-client", "--bin", "megu-client",
+                ],
+            ),
+            (
+                "megu-client-gpu",
+                gpu_bin,
+                [
+                    "cargo", "build", "--profile", profile, "--offline",
+                    "-p", "megu-client-gpu", "--bin", "megu-client-gpu",
+                ],
+            ),
+        ]
+        e2e_ready = True
+        for name, bin_path, build_cmd in build_specs:
+            # Always ensure `megu` has `--features mod-suite` linked (a prior
+            # vanilla `gate` build leaves a non-mod-suite binary at the same path).
+            if name == "megu" or not bin_path.is_file():
+                rc, out, dt = run_cargo_offline(build_cmd, 600, env)
+                if rc != 0 or not bin_path.is_file():
+                    all_ok = False
+                    e2e_ready = False
+                    print(f"CLIENT_QA [build:{name}]: FAIL rc={rc} ({dt:.1f}s)")
+                    for line in out.splitlines()[-15:]:
+                        print(line)
+                else:
+                    print(f"CLIENT_QA [build:{name}]: OK ({dt:.1f}s)")
+
+        e2e_script = ROOT / "tools" / "live_playability_e2e.py"
+        if not e2e_script.is_file():
+            all_ok = False
+            print("CLIENT_QA [live_playability_e2e]: MISSING tools/live_playability_e2e.py")
+        elif e2e_ready:
+            rc, out, dt = run_cmd_timed(
+                [
+                    "python3",
+                    str(e2e_script),
+                    "--mode", "all",
+                    "--strict",
+                    "--server-bin", str(server_bin),
+                    "--client-bin", str(client_bin),
+                    "--gpu-client-bin", str(gpu_bin),
+                ],
+                600,
+                env,
+            )
+            if rc == 0:
+                print(f"CLIENT_QA [live_playability_e2e]: PASS ({dt:.1f}s)")
+            else:
+                all_ok = False
+                print(f"CLIENT_QA [live_playability_e2e]: FAIL rc={rc} ({dt:.1f}s)")
+                for line in out.splitlines()[-25:]:
+                    print(line)
 
     return 0 if all_ok else 1

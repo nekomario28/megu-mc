@@ -2135,3 +2135,85 @@ fn offscreen_entity_death_tilt_and_hurt_overlay() {
         meta.adapter.as_str(),
     );
 }
+
+#[test]
+fn offscreen_nether_portal_overlay_idle_and_active() {
+    use megu_client_gpu::renderer::GameplayScreenOverlay;
+    use megu_ui::screen_effects::portal_overlay_alpha;
+
+    let Some(ctx) = gpu_device_for_test(RenderBackendPreference::Auto) else {
+        return;
+    };
+    let mut renderer = GpuRenderer::new(ctx, OFFSCREEN_FORMAT);
+    let camera = Camera {
+        position: [0.0, 80.0, 0.0],
+        yaw_deg: 0.0,
+        pitch_deg: 0.0,
+        ..Camera::default()
+    };
+
+    // Baseline clean sky frame with zero overlays.
+    renderer.set_gameplay_screen_overlay(GameplayScreenOverlay::default());
+    let (baseline_px, _) = capture_rgba(&mut renderer, FRAME_W, FRAME_H, &camera);
+
+    // Idle frame outside a Nether portal (`spinning == 0.0`) must resolve to
+    // alpha 0.0 and leave the framebuffer bit-identical to baseline (guards
+    // against permanent purple-tint regressions).
+    let idle_alpha = portal_overlay_alpha(0.0, false);
+    assert_eq!(idle_alpha, 0.0, "idle portal_overlay_alpha must be 0.0");
+    renderer.set_gameplay_screen_overlay(GameplayScreenOverlay {
+        portal_alpha: idle_alpha,
+        ..GameplayScreenOverlay::default()
+    });
+    let (idle_px, _) = capture_rgba(&mut renderer, FRAME_W, FRAME_H, &camera);
+    let mut idle_diff_px = 0usize;
+    for i in 0..(FRAME_W * FRAME_H) as usize {
+        if pixel_at(&idle_px, i) != pixel_at(&baseline_px, i) {
+            idle_diff_px += 1;
+        }
+    }
+    assert_eq!(
+        idle_diff_px, 0,
+        "idle frame outside portal must not tint any pixel (got {idle_diff_px})"
+    );
+
+    // Active Nether-portal frame (`spinning == 0.95`, `OVL-2`) must draw the
+    // textured purple portal swirl across the viewport.
+    let active_alpha = portal_overlay_alpha(0.95, false);
+    assert!(active_alpha > 0.8, "active portal alpha expected >0.8, got {active_alpha}");
+    renderer.set_gameplay_screen_overlay(GameplayScreenOverlay {
+        portal_alpha: active_alpha,
+        time_secs: 1.25,
+        ..GameplayScreenOverlay::default()
+    });
+    let (portal_px, meta) = capture_rgba(&mut renderer, FRAME_W, FRAME_H, &camera);
+    let mut portal_diff_px = 0usize;
+    let mut portal_purple_px = 0usize;
+    for i in 0..(FRAME_W * FRAME_H) as usize {
+        let p = pixel_at(&portal_px, i);
+        let b = pixel_at(&baseline_px, i);
+        if p[0].abs_diff(b[0]) > 10 || p[1].abs_diff(b[1]) > 10 || p[2].abs_diff(b[2]) > 10 {
+            portal_diff_px += 1;
+        }
+        if p[0] > p[1].saturating_add(10) && p[2] > p[1].saturating_add(20) {
+            portal_purple_px += 1;
+        }
+    }
+    assert!(
+        portal_diff_px >= 50_000 && portal_purple_px >= 50_000,
+        "Scene 14 must render active Nether-portal swirl across viewport (diff={portal_diff_px}, purple={portal_purple_px})"
+    );
+
+    write_scene_artifacts(
+        "offscreen_nether_portal_overlay_idle_and_active",
+        FRAME_W,
+        FRAME_H,
+        &portal_px,
+        &[
+            ("idle_diff_px", idle_diff_px as f64),
+            ("portal_diff_px", portal_diff_px as f64),
+            ("portal_purple_px", portal_purple_px as f64),
+        ],
+        meta.adapter.as_str(),
+    );
+}

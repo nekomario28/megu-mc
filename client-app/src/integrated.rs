@@ -537,9 +537,23 @@ fn push_runtime_root_candidate(candidates: &mut Vec<PathBuf>, candidate: PathBuf
 /// server binary keeps the ancestor-first development/bundle fallback, then
 /// `<gameDir>/bin`, `<gameDir>`, and sorted direct bundle children.
 fn runtime_root_candidates(server_bin: &Path, game_dir: &Path) -> Vec<PathBuf> {
+    let explicit = env::var_os("MEGU_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty());
+    runtime_root_candidates_with_override(server_bin, game_dir, explicit.as_deref())
+}
+
+fn runtime_root_candidates_with_override(
+    server_bin: &Path,
+    game_dir: &Path,
+    explicit_runtime_dir: Option<&Path>,
+) -> Vec<PathBuf> {
     let resolved_bin = absolute_path_best_effort(server_bin);
     let game_dir = absolute_path_best_effort(game_dir);
     let mut candidates = Vec::new();
+    if let Some(dir) = explicit_runtime_dir {
+        push_runtime_root_candidate(&mut candidates, absolute_path_best_effort(dir));
+    }
     let bin_inside_game = resolved_bin.starts_with(&game_dir);
     if let Some(dir) = resolved_bin.parent() {
         for ancestor in dir.ancestors().filter(|path| !path.as_os_str().is_empty()) {
@@ -1986,6 +2000,34 @@ mod tests {
             !game_dir.join("saves").exists(),
             "launch must fail before creating or spawning in the world directory"
         );
+    }
+
+    #[test]
+    fn explicit_runtime_dir_override_resolves_out_of_tree_server_binary() {
+        let root = synthetic_root("explicit-runtime-dir");
+        let runtime_dir = root.join("runtime");
+        let game_dir = root.join("game");
+        let out_of_tree_bin = root.join("external-target").join("megu");
+        write_complete_runtime(&runtime_dir);
+        fs::create_dir_all(&game_dir).unwrap();
+        fs::create_dir_all(out_of_tree_bin.parent().unwrap()).unwrap();
+        fs::write(&out_of_tree_bin, b"stub").unwrap();
+
+        assert!(
+            runtime_root_candidates_with_override(&out_of_tree_bin, &game_dir, None)
+                .into_iter()
+                .find(|dir| missing_runtime_root_parts(dir).is_empty())
+                .is_none(),
+            "without MEGU_RUNTIME_DIR, out-of-tree binary must not guess an unrelated sibling dir"
+        );
+        let found = runtime_root_candidates_with_override(
+            &out_of_tree_bin,
+            &game_dir,
+            Some(&runtime_dir),
+        )
+        .into_iter()
+        .find(|dir| missing_runtime_root_parts(dir).is_empty());
+        assert_eq!(found, Some(absolute_path_best_effort(&runtime_dir)));
     }
 
     #[test]

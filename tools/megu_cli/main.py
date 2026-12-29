@@ -72,8 +72,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_tst.add_argument("--profile", choices=["dev-iter", "dev-fast"], default="dev-iter")
     p_tst.add_argument("--threads", type=int, default=None)
 
-    p_cqa = sub.add_parser("client-qa", help="Fast static client playability QA (plus optional --live visual smoke)")
+    p_cqa = sub.add_parser("client-qa", help="Fast static client playability QA (plus optional --live visual QA and --e2e)")
     p_cqa.add_argument("--live", action="store_true")
+    p_cqa.add_argument("--e2e", action="store_true")
+    p_cqa.add_argument("--profile", choices=["dev-fast", "dev-iter"], default="dev-fast")
 
     p_gate = sub.add_parser("gate", help="Diff-aware or full verification gate (10 parallel audits + 2-phase 0-warn builds + tests + parity + QA)")
     p_gate.add_argument("--changed", action="store_true", help="Auto-detect affected crates & test filters from git diff")
@@ -194,7 +196,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             threads=args.threads,
         )
     if sc == "client-qa":
-        return run_client_qa(live=args.live)
+        return run_client_qa(live=args.live, e2e=args.e2e, profile=args.profile)
     if sc == "gate":
         return run_gate(
             changed=args.changed,
