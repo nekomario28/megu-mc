@@ -877,7 +877,10 @@ fn join_game_and_respawn_propagate_creative_game_mode_to_hud() {
     }))
     .unwrap();
     assert_eq!(live.game_mode, 1, "JoinGame must carry Creative mode");
-    assert_eq!(live.hud.game_mode, 1, "HUD must hide survival vitals in Creative");
+    assert_eq!(
+        live.hud.game_mode, 1,
+        "HUD must hide survival vitals in Creative"
+    );
 
     live.apply_event(ClientPlayEvent::Play(PlayEvent::Respawn {
         dimension: DimensionMeta::default(),
@@ -903,4 +906,92 @@ fn seeded_dispatcher_omits_non_vanilla_navigation_commands() {
             "seeded dispatcher must not invent /{cmd}"
         );
     }
+}
+
+#[test]
+fn add_experience_orb_wires_position_value_rig_and_remove_prunes_value() {
+    let (mut live, _tx) = session();
+    live.apply_event(ClientPlayEvent::Play(PlayEvent::AddExperienceOrb {
+        eid: 42,
+        x: 10.5,
+        y: 65.0,
+        z: -3.25,
+        amount: 17,
+    }))
+    .unwrap();
+    assert_eq!(live.entity_positions.get(&42), Some(&[10.5, 65.0, -3.25]));
+    assert_eq!(live.experience_orb_value(42), Some(17));
+    assert_eq!(
+        live.entity_rigs.get(&42).map(|spec| spec.entity_type_id),
+        Some(megu_client_mesh::entity_rig::EXPERIENCE_ORB_ENTITY_TYPE_ID)
+    );
+    live.apply_event(ClientPlayEvent::Play(PlayEvent::RemoveEntities {
+        eids: vec![42],
+    }))
+    .unwrap();
+    assert_eq!(live.experience_orb_value(42), None);
+    assert!(!live.entity_rigs.contains_key(&42));
+}
+
+#[test]
+fn merchant_offers_bump_hud_revision_only_for_matching_open_window() {
+    let (mut live, _tx) = session();
+    live.apply_event(ClientPlayEvent::Play(PlayEvent::OpenScreen {
+        window_id: 5,
+        menu_type: 19,
+        title_nbt: Vec::new(),
+    }))
+    .unwrap();
+    let before = live.hud_revision;
+    live.apply_event(ClientPlayEvent::Play(PlayEvent::MerchantOffers {
+        window_id: 9,
+        offers: Vec::new(),
+        villager_level: 1,
+        villager_xp: 0,
+        show_progress: true,
+        can_restock: false,
+    }))
+    .unwrap();
+    assert_eq!(live.hud_revision, before);
+    live.apply_event(ClientPlayEvent::Play(PlayEvent::MerchantOffers {
+        window_id: 5,
+        offers: Vec::new(),
+        villager_level: 2,
+        villager_xp: 10,
+        show_progress: true,
+        can_restock: true,
+    }))
+    .unwrap();
+    assert!(live.hud_revision > before);
+    assert_eq!(
+        live.world.merchant_panels.get(&5).map(|p| p.villager_level),
+        Some(2)
+    );
+}
+
+#[test]
+fn set_entity_link_detaches_on_zero_and_prunes_removed_holder() {
+    let (mut live, _tx) = session();
+    live.apply_event(ClientPlayEvent::Play(PlayEvent::SetEntityLink {
+        source: 10,
+        destination: 20,
+    }))
+    .unwrap();
+    assert_eq!(live.world.entity_links.get(&10), Some(&20));
+    live.apply_event(ClientPlayEvent::Play(PlayEvent::SetEntityLink {
+        source: 10,
+        destination: 0,
+    }))
+    .unwrap();
+    assert!(!live.world.entity_links.contains_key(&10));
+    live.apply_event(ClientPlayEvent::Play(PlayEvent::SetEntityLink {
+        source: 11,
+        destination: 20,
+    }))
+    .unwrap();
+    live.apply_event(ClientPlayEvent::Play(PlayEvent::RemoveEntities {
+        eids: vec![20],
+    }))
+    .unwrap();
+    assert!(!live.world.entity_links.contains_key(&11));
 }

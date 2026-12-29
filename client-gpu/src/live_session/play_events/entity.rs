@@ -46,6 +46,7 @@ impl LiveSession {
         for eid in &eids {
             self.entity_positions.remove(eid);
             self.audio.remove_entity_position(*eid);
+            self.experience_orb_values.remove(eid);
             self.entity_rigs.remove(eid);
             self.entity_equipment.retain(|(e, _), _| e != eid);
             self.entity_metadata.remove(eid);
@@ -316,5 +317,56 @@ impl LiveSession {
             .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
             .unwrap_or([0.0; 3]);
         self.emit_effect_sound("minecraft:entity.item.pickup", 7, 0.2, 1.0, pos);
+    }
+
+    pub(in crate::live_session) fn on_play_add_experience_orb(
+        &mut self,
+        eid: i32,
+        x: f64,
+        y: f64,
+        z: f64,
+        amount: i32,
+    ) {
+        if x.is_finite() && y.is_finite() && z.is_finite() {
+            self.set_entity_position(eid, [x, y, z]);
+        }
+        self.set_experience_orb_value(eid, amount);
+        if let Some(spec) =
+            classify_entity_rig(megu_client_mesh::entity_rig::EXPERIENCE_ORB_ENTITY_TYPE_ID)
+        {
+            self.entity_rigs.insert(eid, spec);
+        }
+    }
+
+    pub(in crate::live_session) fn on_play_animate(&mut self, eid: i32, animation: u8) {
+        // `WorldState` already owns arm-swing ticks (0/3). Vanilla
+        // `ClientPacketListener.handleAnimate` emits tracking crit/enchanted-hit
+        // particles for actions 4 and 5.
+        let particle_name = match animation {
+            4 => "minecraft:crit",
+            5 => "minecraft:enchanted_hit",
+            _ => return,
+        };
+        let Some(&pos) = self.entity_positions.get(&eid) else {
+            return;
+        };
+        if !self.within_simulation_distance(pos[0], pos[2]) {
+            return;
+        }
+        let Some(id) = protocol_table().registry_id("minecraft:particle_type", particle_name)
+        else {
+            return;
+        };
+        let Ok(protocol_id) = u8::try_from(id) else {
+            return;
+        };
+        let seed = self.next_particle_seed(pos);
+        self.vanilla_particles.spawn_protocol(
+            protocol_id,
+            [pos[0] as f32, pos[1] as f32, pos[2] as f32],
+            [0.0; 3],
+            seed,
+            VanillaParticlePayload::None,
+        );
     }
 }

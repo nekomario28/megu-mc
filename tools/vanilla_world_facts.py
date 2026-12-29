@@ -115,7 +115,7 @@ ASSET = ROOT / "assets/vanilla_world_facts_1211.json"
 PIN = ROOT / "tools/vanilla_world_facts.pin.json"
 PACK = ROOT / "datapacks/vanilla"
 EXTRACTOR = "tools/vanilla_world_facts.py"
-EXTRACTOR_VERSION = 4
+EXTRACTOR_VERSION = 5
 SCHEMA_FORMAT = 1
 MC_VERSION = "1.21.1"
 CLIENT_JAR_SHA1 = "30c73b1c5da787909b2f73340419fdf13b9def88"
@@ -132,6 +132,8 @@ TEXTURES = ASSETS + "textures/"
 BIOME_MEMBERS = "data/minecraft/worldgen/biome/"
 BIOME_PACK = "data/minecraft/worldgen/biome"
 WOLF_VARIANT_MEMBERS = "data/minecraft/wolf_variant/"
+TRIM_PATTERN_MEMBERS = "data/minecraft/trim_pattern/"
+PARTICLE_DEF_MEMBERS = "assets/minecraft/particles/"
 
 # The classes the bytecode tier reads, by the official name the mappings resolve.
 # Nothing below pins an obfuscated name: `resolve_classes` inverts the pinned
@@ -169,6 +171,7 @@ CLASSES = {
     "boat_type": "net.minecraft.world.entity.vehicle.Boat$Type",
     "entity_renderers": "net.minecraft.client.renderer.entity.EntityRenderers",
     "entity_renderer": "net.minecraft.client.renderer.entity.EntityRenderer",
+    "texture_atlas": "net.minecraft.client.renderer.texture.TextureAtlas",
     "resource_location": "net.minecraft.resources.ResourceLocation",
     "resource_key": "net.minecraft.resources.ResourceKey",
     "items": "net.minecraft.world.item.Items",
@@ -225,10 +228,13 @@ VARIANT_FAMILIES = VARIANT_REGISTRIES + VARIANT_ENUMS
 # so the run fails instead of shipping a table nobody re-derived.
 EXPECTED = {
     "biomes": 64,
+    "trim_patterns": 18,
+    "particle_definitions": 99,
     "map_decorations": 35,
     "entity_types": 130,
     "entity_shadow_radii": 130,
     "entity_default_textures": 130,
+    "entity_blocks_atlas": 22,
     "creative_tabs": 14,
     "variants": {"wolf": 9, "cat": 11, "frog": 3, "parrot": 5, "fox": 2,
                  "rabbit": 7, "axolotl": 5, "horse": 7, "boat": 9},
@@ -288,6 +294,12 @@ DERIVATION = {
     "biome_visuals": "resource: the jar's own data/minecraft/worldgen/biome/*.json, "
                      "cross-checked against datapacks/vanilla when that local pack "
                      "is installed",
+    "trim_patterns": "resource: the jar's own data/minecraft/trim_pattern/*.json in "
+                     "datapack path order, with each asset_id's armor and leggings "
+                     "model sheets checked against the jar",
+    "particle_definitions": "resource: the jar's own assets/minecraft/particles/*.json "
+                            "in definition name order, with each sprite checked "
+                            "against textures/particle/ in the jar",
     "map_decorations": "bytecode: MapDecorationTypes.<clinit>, each registration "
                        "resolved through its own helper into the MapDecorationType "
                        "record components the mappings name, with the sprite member "
@@ -311,7 +323,9 @@ DERIVATION = {
     "entity_default_textures": "bytecode: each renderer's getTextureLocation, "
                                "resolved through the ResourceLocation constant it "
                                "returns or the static table it selects from; a "
-                               "renderer that picks by entity state reports state",
+                               "renderer that picks by entity state reports state, "
+                               "and blocks_atlas records when the method returns "
+                               "TextureAtlas.LOCATION_BLOCKS",
     "creative_tabs": "bytecode: CreativeModeTabs.bootstrap builder chains and "
                      "each tab's display-items method, with every "
                      "CreativeModeTab$Output.accept item resolved through "
@@ -2239,6 +2253,24 @@ def trim_texture(path):
     return path[len("textures/"):-len(".png")]
 
 
+def texture_atlas_blocks_field(mappings, obf):
+    """The obfuscated field name of `TextureAtlas.LOCATION_BLOCKS`."""
+    owner = obf["texture_atlas"]
+    fields = [name for name, mapped in mappings.fields.get(owner, {}).items()
+              if "LOCATION_BLOCKS" in mapped]
+    if len(fields) != 1:
+        fail(f"{CLASSES['texture_atlas']}.LOCATION_BLOCKS did not resolve uniquely: "
+             f"{fields}")
+    return owner, fields[0]
+
+
+def returns_blocks_atlas(klass, body, blocks_field):
+    """True when `getTextureLocation` loads `TextureAtlas.LOCATION_BLOCKS` and returns it."""
+    if len(body) != 2 or body[0][0] != "getstatic" or body[1][0] != "areturn":
+        return False
+    return field_ref(body[0][1], klass) == blocks_field
+
+
 def entity_renderer_facts(bytecode, mappings, obf):
     """The shadow radius and the default texture of every registered entity."""
     providers, player = renderer_providers(bytecode, mappings, obf)
@@ -2249,6 +2281,7 @@ def entity_renderer_facts(bytecode, mappings, obf):
     if len({provider[0] for provider in player}) > 1:
         fail(f"the player renderer map names "
              f"{sorted({provider[0] for provider in player})}")
+    blocks_field = texture_atlas_blocks_field(mappings, obf)
     shadows = []
     textures = []
     for field, identifier in order:
@@ -2273,7 +2306,8 @@ def entity_renderer_facts(bytecode, mappings, obf):
                "renderer": named,
                "constant": mappings.named_class(klass) or klass,
                "source": source,
-               "texture": trim_texture(paths[0]) if len(paths) == 1 else None}
+               "texture": trim_texture(paths[0]) if len(paths) == 1 else None,
+               "blocks_atlas": returns_blocks_atlas(klass, body, blocks_field)}
         if len(paths) > 1:
             row["candidates"] = [trim_texture(path) for path in paths]
         textures.append(row)
@@ -3518,6 +3552,69 @@ def reduce_biome(payload):
     return entry
 
 
+def trim_patterns(jar):
+    """Every `data/minecraft/trim_pattern/*.json` entry in datapack path order."""
+    entries = []
+    for member in jar.json_members(TRIM_PATTERN_MEMBERS):
+        stem = member[len(TRIM_PATTERN_MEMBERS):-len(".json")]
+        payload = jar.json(member)
+        raw_asset = payload.get("asset_id")
+        if not isinstance(raw_asset, str) or not raw_asset:
+            fail(f"trim_pattern {stem} has no asset_id")
+        asset_id = raw_asset.removeprefix("minecraft:")
+        if not re.fullmatch(r"[a-z0-9_]+", asset_id):
+            fail(f"trim_pattern {stem} has malformed asset_id {raw_asset!r}")
+        for suffix in ("", "_leggings"):
+            sheet = f"{TEXTURES}trims/models/armor/{asset_id}{suffix}.png"
+            if not jar.has(sheet):
+                fail(f"trim_pattern {stem} references missing sheet {sheet}")
+        template = payload.get("template_item")
+        if not isinstance(template, str) or not template.startswith("minecraft:"):
+            fail(f"trim_pattern {stem} has no namespaced template_item")
+        decal = payload.get("decal")
+        if not isinstance(decal, bool):
+            fail(f"trim_pattern {stem} has non-boolean decal")
+        entries.append({
+            "id": "minecraft:" + stem,
+            "asset_id": asset_id,
+            "template_item": template,
+            "decal": decal,
+        })
+    if not entries:
+        fail(f"the jar carries no {TRIM_PATTERN_MEMBERS} member")
+    return {"count": len(entries), "entries": entries}
+
+
+def particle_definitions(jar):
+    """Every `assets/minecraft/particles/*.json` sprite sequence in name order."""
+    entries = {}
+    for member in jar.json_members(PARTICLE_DEF_MEMBERS):
+        name = member[len(PARTICLE_DEF_MEMBERS):-len(".json")]
+        if not re.fullmatch(r"[a-z0-9_]+", name):
+            fail(f"particle definition has malformed name {name!r}")
+        payload = jar.json(member)
+        textures = payload.get("textures")
+        if not isinstance(textures, list) or not textures:
+            fail(f"particle definition {name} has no texture list")
+        sprites = []
+        for raw in textures:
+            if not isinstance(raw, str) or not raw:
+                fail(f"particle definition {name} has non-string texture {raw!r}")
+            sprite = raw.removeprefix("minecraft:")
+            if ":" in sprite:
+                fail(f"particle definition {name} references foreign namespace {raw!r}")
+            if not re.fullmatch(r"[a-z0-9_/.-]+", sprite):
+                fail(f"particle definition {name} has malformed sprite {raw!r}")
+            sheet = f"{TEXTURES}particle/{sprite}.png"
+            if not jar.has(sheet):
+                fail(f"particle definition {name} references missing sprite {sheet}")
+            sprites.append(sprite)
+        entries[name] = sprites
+    if not entries:
+        fail(f"the jar carries no {PARTICLE_DEF_MEMBERS} member")
+    return {"count": len(entries), "entries": entries}
+
+
 # --- entity sounds ---------------------------------------------------------
 
 # The members a living entity's vocalisation resolves through, by official
@@ -4760,10 +4857,14 @@ def build(jar_path, mappings_path, pack=None):
             "them through the pinned official mappings. Nothing here is copied from "
             "another implementation or from memory."),
         "biome_visuals": None,
+        "trim_patterns": None,
+        "particle_definitions": None,
         "derivation": DERIVATION,
     }
     visuals, pack_state = biome_visuals(jar, pack)
     facts["biome_visuals"] = visuals
+    facts["trim_patterns"] = trim_patterns(jar)
+    facts["particle_definitions"] = particle_definitions(jar)
     if mappings_path is None:
         for section in BYTECODE_SECTIONS:
             facts[section] = {"unavailable": "bytecode tier skipped (--no-mappings)"}
@@ -4853,6 +4954,35 @@ def validate(facts):
             fail(f"artifact biome {frozen_id} must have temperature_modifier 'frozen'")
     if biomes["entries"].get("minecraft:plains", {}).get("temperature_modifier") != "none":
         fail("artifact biome minecraft:plains must have temperature_modifier 'none'")
+    trims = facts["trim_patterns"]
+    if trims["count"] != EXPECTED["trim_patterns"] \
+            or len(trims["entries"]) != EXPECTED["trim_patterns"]:
+        fail(f"artifact carries {len(trims['entries'])} trim patterns, expected "
+             f"{EXPECTED['trim_patterns']}")
+    seen_trims = set()
+    for row in trims["entries"]:
+        if row["id"] in seen_trims or not row["id"].startswith("minecraft:"):
+            fail(f"artifact trim_pattern has invalid or duplicate id {row['id']!r}")
+        seen_trims.add(row["id"])
+        if not re.fullmatch(r"[a-z0-9_]+", row["asset_id"]):
+            fail(f"artifact trim_pattern {row['id']} has malformed asset_id "
+                 f"{row['asset_id']!r}")
+        if not isinstance(row["decal"], bool):
+            fail(f"artifact trim_pattern {row['id']} has non-boolean decal")
+    particles = facts["particle_definitions"]
+    if particles["count"] != EXPECTED["particle_definitions"] \
+            or len(particles["entries"]) != EXPECTED["particle_definitions"]:
+        fail(f"artifact carries {len(particles['entries'])} particle definitions, "
+             f"expected {EXPECTED['particle_definitions']}")
+    for name, sprites in particles["entries"].items():
+        if not re.fullmatch(r"[a-z0-9_]+", name):
+            fail(f"artifact particle definition has malformed name {name!r}")
+        if not isinstance(sprites, list) or not sprites:
+            fail(f"artifact particle definition {name} has empty sprite list")
+        for sprite in sprites:
+            if not re.fullmatch(r"[a-z0-9_/.-]+", sprite):
+                fail(f"artifact particle definition {name} has malformed sprite "
+                     f"{sprite!r}")
     decorations = facts["map_decorations"]
     if len(decorations) != EXPECTED["map_decorations"]:
         fail(f"artifact carries {len(decorations)} map decorations, expected "
@@ -5013,6 +5143,7 @@ def validate(facts):
         if shadow_by_id.get(eid) != expected_opacity:
             fail(f"artifact shadow opacity for {eid} is {shadow_by_id.get(eid)!r}, "
                  f"expected {expected_opacity}")
+    blocks_atlas_count = 0
     for row in facts["entity_default_textures"]:
         # `constant` is the one answer the method returns; `choice` is a table it
         # selects from, and `state` is a method with no constant at all.
@@ -5021,6 +5152,13 @@ def validate(facts):
         if (row["texture"] is None) != (row["source"] != "constant"):
             fail(f"artifact texture {row['id']} carries a texture its source cannot "
                  f"justify ({row['source']})")
+        if not isinstance(row.get("blocks_atlas"), bool):
+            fail(f"artifact texture {row['id']} has non-boolean blocks_atlas")
+        if row["blocks_atlas"]:
+            blocks_atlas_count += 1
+            if row["source"] != "state":
+                fail(f"artifact texture {row['id']} returns LOCATION_BLOCKS but is "
+                     f"marked {row['source']}")
         if row["source"] == "choice" and len(row.get("candidates", [])) < 2:
             fail(f"artifact texture {row['id']} chooses between fewer than two paths")
         if row["source"] == "state" and row.get("candidates"):
@@ -5028,6 +5166,9 @@ def validate(facts):
         for path in [row["texture"]] + row.get("candidates", []):
             if path is not None and not re.fullmatch(r"[a-z0-9_/]+", path):
                 fail(f"artifact texture {row['id']} carries a malformed path: {path}")
+    if blocks_atlas_count != EXPECTED["entity_blocks_atlas"]:
+        fail(f"artifact has {blocks_atlas_count} LOCATION_BLOCKS renderers, expected "
+             f"{EXPECTED['entity_blocks_atlas']}")
     tabs = facts["creative_tabs"]
     if tabs["count"] != EXPECTED["creative_tabs"] or len(tabs["tabs"]) != tabs["count"]:
         fail(f"artifact carries {len(tabs['tabs'])} creative tabs, expected "

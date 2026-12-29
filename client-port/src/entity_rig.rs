@@ -4850,19 +4850,15 @@ fn humanoid_arm_width(spec: EntityRigSpec, pose: EntityRigPose, limb_w: f32) -> 
 /// pixels**, so one pixel is `1/16` block in this rig's units.
 pub const ARMOR_INFLATE_OUTER: f32 = 1.0 / 16.0;
 
-/// `LayerDefinitions.<clinit>` (`fyh` offsets 24-34): `new CubeDeformation(0.5f)`
-/// is the **inner** armor model (`fyh` field `c`, fed to `HumanoidArmorModel.a`
-/// at offsets 53-66) — the leggings model `gol.b(bsy)` selects for
-/// `EquipmentSlot.LEGS`. Half the outer dilation, exactly as the jar has it.
+/// `LayerDefinitions.<clinit>` (`fyh` 24-34): `CubeDeformation(0.5f)` inner
+/// leggings model (`gol.b(bsy)` selects it for `EquipmentSlot.LEGS`).
 pub const ARMOR_INFLATE_INNER: f32 = 0.5 / 16.0;
 
-/// The `renderTrim` overlay's extra stand-off over the base armor shell.
-///
-/// Debt: vanilla draws `HumanoidArmorLayer.renderTrim` (`gol.a(jm,…)` offsets
-/// 0-74) on the **same** model with the **same** dilation — the trim render type
-/// carries the polygon offset, which this rig cannot express. The `+0.002` is
-/// the substitute depth bias, so it is a renderer limitation rather than a
-/// vanilla fact.
+/// `RenderStateShard.VIEW_OFFSET_Z_LAYERING` (`gfg` 147-156): model-view scale
+/// applied by `Sheets.armorTrimsSheet` (`gfo` 104-106) for `renderTrim`.
+pub const VANILLA_VIEW_OFFSET_Z_SCALE: f32 = 4095.0 / 4096.0;
+/// Substitute stand-off for `renderTrim` until the overlay lane applies
+/// [`VANILLA_VIEW_OFFSET_Z_SCALE`] directly (`gol` 122-126 reuses the base model).
 pub const ARMOR_TRIM_SHELL_OFFSET: f32 = 0.002;
 
 /// The per-slot armor dilation `HumanoidArmorLayer.getArmorModel` (`gol.a(bsy)`
@@ -8646,11 +8642,15 @@ mod modded_classifier_tests {
             );
         }
 
-        // No trim facts -> no trim quads at all.
+        // `VIEW_OFFSET_Z_LAYERING` scales by `4095/4096 == 0.99975586f`.
+        assert_eq!(VANILLA_VIEW_OFFSET_Z_SCALE, 0.999_755_86_f32);
+        assert_eq!(armor_shell_inflate(ARMOR_SLOT_LEGS), ARMOR_INFLATE_INNER);
+        assert_eq!(armor_shell_inflate(ARMOR_SLOT_HEAD), ARMOR_INFLATE_OUTER);
         let mut bare = pose;
         bare.armor_trim_slots = 0;
-        let bare_mesh = build_entity_rig_mesh_with_pose(spec, bare);
-        assert!(armor_trim_mesh(&bare_mesh).quads.is_empty());
+        assert!(armor_trim_mesh(&build_entity_rig_mesh_with_pose(spec, bare))
+            .quads
+            .is_empty());
     }
 }
 

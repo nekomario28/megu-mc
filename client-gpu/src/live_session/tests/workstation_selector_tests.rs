@@ -181,6 +181,48 @@ fn banner_pattern_tag_documents_keep_member_order() {
 }
 
 #[test]
+fn banner_pattern_loader_reports_missing_and_malformed_entries() {
+    use crate::live_session::data::banner::{
+        load_banner_pattern_catalog_with_warning, parse_banner_pattern_entries,
+    };
+    let (empty, warn) = load_banner_pattern_catalog_with_warning(None);
+    assert!(!empty.is_loaded());
+    assert!(warn.is_some());
+
+    let missing_jar = Path::new("/nonexistent/megu-missing-1.21.1.jar");
+    let (missing, warn) = load_banner_pattern_catalog_with_warning(Some(missing_jar));
+    assert!(!missing.is_loaded());
+    assert!(warn.is_some());
+
+    let entries = vec![
+        crate::vanilla_jar::JarEntry {
+            name: "data/minecraft/tags/banner_pattern/no_item_required.json".to_owned(),
+            bytes: br#"{"values":["minecraft:base"]}"#.to_vec(),
+        },
+        crate::vanilla_jar::JarEntry {
+            name: "data/minecraft/tags/banner_pattern/bad_json.json".to_owned(),
+            bytes: b"{not valid".to_vec(),
+        },
+        crate::vanilla_jar::JarEntry {
+            name: "data/minecraft/tags/banner_pattern/bad_utf8.json".to_owned(),
+            bytes: vec![0xff, 0xfe],
+        },
+    ];
+    let (parsed, bad) = parse_banner_pattern_entries(Path::new("test:1.21.1.jar"), &entries);
+    assert_eq!(
+        parsed.expanded_members("no_item_required"),
+        vec!["minecraft:base".to_owned()]
+    );
+    assert_eq!(
+        bad,
+        vec![
+            "bad_json (invalid JSON)".to_owned(),
+            "bad_utf8 (non-UTF-8)".to_owned()
+        ]
+    );
+}
+
+#[test]
 fn bob_view_offsets_match_the_vanilla_bob_view_formula() {
     /// Field-wise comparison, so the assertion is about the formula and not
     /// about float bit equality.

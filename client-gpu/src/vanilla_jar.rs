@@ -1534,30 +1534,22 @@ const FIREBALL_SHEET_ITEM: &str = "fire_charge";
 const EYE_OF_ENDER_SHEET_ITEM: &str = "ender_eye";
 const TROPICAL_FISH_DEFAULT_SHAPE: char = 'a';
 
-/// Entities whose vanilla renderer binds no entity sheet at all: dropped and
-/// displayed items draw their item model, the display/marker/interaction
-/// entities are logical only, lightning and the area-effect cloud are
-/// procedural, and the falling block renders its block state.
-///
-/// This is a renderer-architecture fact (which `EntityRenderer` never binds a
-/// texture), not a texture-path table — and the artifact cannot express it yet:
-/// these rows are `state` with no texture, exactly like a state-driven sheet
-/// (`axolotl`, `player`), so `entity_default_textures` alone cannot tell "no
-/// sheet" from "sheet chosen by state". DEBT: `tools/vanilla_world_facts.py`
-/// must emit that distinction (whether the resolved `getTextureLocation`
-/// returns a texture at all) and this list must then be deleted.
-const ENTITY_NAMES_WITHOUT_FIXED_TEXTURE: &[&str] = &[
-    "area_effect_cloud",
-    "block_display",
-    "falling_block",
-    "interaction",
-    "item",
-    "item_display",
-    "lightning_bolt",
-    "marker",
-    "ominous_item_spawner",
-    "text_display",
-];
+/// True when `blocks_atlas` is set outside the four stand-in renderers.
+fn entity_binds_no_entity_texture(name: &str) -> bool {
+    let Some(facts) = world_facts::active() else {
+        return false;
+    };
+    facts.entity_returns_blocks_atlas(name) == Some(true)
+        && !matches!(
+            facts.entity_renderer_class(name),
+            Some(
+                "net.minecraft.client.renderer.entity.ThrownItemRenderer"
+                    | "net.minecraft.client.renderer.entity.FireworkEntityRenderer"
+                    | "net.minecraft.client.renderer.entity.ItemFrameRenderer"
+                    | "net.minecraft.client.renderer.entity.TntRenderer"
+            )
+        )
+}
 
 /// Vanilla's default variant file stem inside an entity's own texture
 /// directory, consulted only when the directory fallback would otherwise
@@ -1703,18 +1695,8 @@ fn state_gap_alias_member(name: &str) -> Option<&'static str> {
     Some(intern_texture_path(&format!("{TEXTURE_ROOT}{member}.png")))
 }
 
-/// Whether vanilla binds no entity sheet for this type at all — the
-/// renderer-architecture exception list, not a texture path (see
-/// [`ENTITY_NAMES_WITHOUT_FIXED_TEXTURE`]).
-fn entity_binds_no_entity_texture(name: &str) -> bool {
-    ENTITY_NAMES_WITHOUT_FIXED_TEXTURE.contains(&name)
-}
-
-/// Last-resort member name when the index has not been scanned yet or no
-/// member matched: the conventional `entity/<name>/<name>.png` layout. The
-/// loader records this provisional path for texture-bearing entities so an
-/// empty/partial pack still yields a stable atlas slot; only the
-/// [`ENTITY_NAMES_WITHOUT_FIXED_TEXTURE`] set records `None`.
+/// Whether vanilla binds no entity sheet for this type at all (see
+/// [`entity_binds_no_entity_texture`]).
 fn provisional_entity_texture_member(name: &str) -> String {
     format!("assets/minecraft/textures/entity/{name}/{name}.png")
 }
@@ -1727,9 +1709,9 @@ fn provisional_entity_texture_member(name: &str) -> String {
 /// artifact's `entity_default_textures` constant for the entity (available
 /// before any atlas load); the state-gap alias; the conventional
 /// `entity/<name>/<name>.png` layout, so an empty or partial pack still yields
-/// a stable slot. `None` is reserved for the entities with no fixed vanilla
-/// texture (item, displays, marker, lightning, ...) — see
-/// [`ENTITY_NAMES_WITHOUT_FIXED_TEXTURE`].
+/// a stable slot. `None` is reserved for the entities whose renderer returns
+/// `TextureAtlas.LOCATION_BLOCKS` with no stand-in sheet (see
+/// [`entity_binds_no_entity_texture`]).
 pub fn entity_texture_path_for_id(entity_type_id: u16) -> Option<&'static str> {
     use megu_client_mesh::entity_rig::classify_entity_rig;
     let name = classify_entity_rig(entity_type_id)?
@@ -2523,28 +2505,10 @@ const GENERIC_PARTICLE_FAMILY: &str = "generic";
 /// Vanilla's authority for a particle's sprite sequence is its definition in
 /// the pack stack — `assets/<ns>/particles/<id>.json`, whose `textures` array
 /// [`parse_particle_frames`] reads and [`load_particle_atlas`] lays over this
-/// answer. What is left here is the no-definition fallback: the sprite family
-/// `vanilla_graphics_facts_1211.json`'s `atlas_sources/particles` carries under
-/// the particle's own name (`explosion` -> `explosion_0..15`, `flame` ->
-/// `flame`), in frame order, else the `generic` set vanilla registers for its
-/// simple particles, else — with no atlas facts at all — the one sprite the
-/// kind is named after. The frame sets are the jar's, so a particle the atlas
-/// grows needs no edit here.
-///
-/// DEBT: the sprite-set *name* per `ParticleTypes` entry is a bytecode fact
-/// (`ParticleTypes.<clinit>`'s `spriteSet` argument, which `particles/*.json`
-/// mirrors) and no extracted section carries it yet, so the kinds whose set
-/// name is not their registry name — `enchant` (`sga`), `explosion_emitter`
-/// (`explosion`), `gust_emitter_*` (`gust`), `wax_on`/`wax_off` (`glitter`),
-/// `crit`/`damage_indicator` (`critical_hit`), `electric_spark`/`enchanted_hit`/
-/// `end_rod` (`spark`), `firework` (`spark`, reversed), `small_flame` (`flame`),
-/// `bubble_column_up` (`bubble`), `instant_effect`/`entity_effect` (`effect`),
-/// `cherry_leaves` (`cherry`), `glow` (`glitter`) and the
-/// `dripping_*`/`falling_*`/`landing_*` groups (`drip_hang`/`drip_fall`/
-/// `drip_land`) — answer the `generic` set or their own sprite here until
-/// `tools/vanilla_graphics_facts.py` emits that section. A jar that ships
-/// definitions — vanilla's and every modded pack's — overrides this answer, so
-/// the gap only shows in the no-JAR placeholder atlas.
+/// answer. The fallback reads the extracted `particle_definitions` section of
+/// `assets/vanilla_world_facts_1211.json` first (exact jar frame order for all
+/// 99 JSON-defined particles), then the `atlas_sources/particles` sprite
+/// family under the particle's name, then `generic`, else one placeholder.
 pub fn particle_texture_paths_for_id(particle_id: u16) -> &'static [&'static str] {
     particle_fallback_frames()
         .get(usize::from(particle_id))
@@ -2573,6 +2537,17 @@ fn particle_fallback_frame(members: &[String], particle_id: u16) -> &'static [&'
     let Some(kind) = VanillaParticleKind::from_protocol_id(id) else {
         return &[];
     };
+    // Exact jar particle definition JSON first (`particle_definitions`).
+    for def_name in [particle_definition_name(id), Some(kind.registry_name())] {
+        let Some(sprites) = def_name.and_then(world_facts::particle_definition_sprites) else {
+            continue;
+        };
+        let frames: Vec<String> = sprites
+            .iter()
+            .map(|s| format!("assets/minecraft/textures/{PARTICLE_SPRITE_DIRECTORY}{s}.png"))
+            .collect();
+        return intern_particle_frames(&frames);
+    }
     // The kind's own name first, then the name its definition is filed under:
     // `trial_spawner_detected_player`'s sheets are `trial_spawner_detection_*`.
     for family in [Some(kind.registry_name()), particle_definition_name(id)] {
@@ -3830,6 +3805,30 @@ mod tests {
         }
         assert_eq!(state_gap_sheet_member("allay"), None);
         assert_eq!(state_gap_alias_member("allay"), None);
+    }
+
+    #[test]
+    #[cfg(megu_vanilla_data)]
+    fn stage3b_blocks_atlas_and_particle_definitions_wire_through() {
+        for name in [
+            "area_effect_cloud",
+            "block_display",
+            "falling_block",
+            "interaction",
+            "item",
+            "item_display",
+            "lightning_bolt",
+            "marker",
+            "ominous_item_spawner",
+            "text_display",
+        ] {
+            assert!(entity_binds_no_entity_texture(name), "{name}");
+        }
+        assert!(!entity_binds_no_entity_texture("tnt") && !entity_binds_no_entity_texture("allay"));
+        let id = megu_client_mesh::ber_instancing::VanillaParticleKind::Enchant.protocol_id();
+        let enchant = particle_texture_paths_for_id(u16::from(id));
+        assert_eq!(enchant.len(), 26);
+        assert_eq!(enchant[0], "assets/minecraft/textures/particle/sga_a.png");
     }
 
     /// The packed block-entity palette is the artifact's, not a retyped list:

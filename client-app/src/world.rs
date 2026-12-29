@@ -7289,12 +7289,14 @@ impl WorldState {
             PlayEvent::SetEntityLink {
                 source,
                 destination,
-            } => bounded_insert(
-                &mut self.entity_links,
-                *source,
-                *destination,
-                MAX_TRACKED_ENTITIES,
-            ),
+            } => {
+                // `ClientboundSetEntityLinkPacket`: destId <= 0 detaches.
+                if *destination <= 0 {
+                    self.entity_links.remove(source);
+                } else {
+                    bounded_insert(&mut self.entity_links, *source, *destination, MAX_TRACKED_ENTITIES);
+                }
+            }
             PlayEvent::SetEquipment { eid, entries } => {
                 if let Some(entity) = self.entities.get_mut(eid) {
                     for entry in entries {
@@ -7324,9 +7326,7 @@ impl WorldState {
                 self.container_properties.retain(|(id, _), _| *id == 0);
             }
             PlayEvent::HorseScreenOpen { .. } => {
-                // Mount (horse/donkey/mule/llama) inventories open through
-                // the same window machinery as `open_screen`: drop stale
-                // merchant panels and non-zero-window properties identically.
+                // Mount inventories share `open_screen` window cleanup.
                 self.merchant_panels.clear();
                 self.container_properties.retain(|(id, _), _| *id == 0);
             }
@@ -7959,7 +7959,7 @@ impl WorldState {
         self.mob_effects.retain(|(entity, _), _| *entity != eid);
         self.entity_attributes.remove(&eid);
         self.passengers.remove(&eid);
-        self.entity_links.remove(&eid);
+        self.entity_links.retain(|src, dest| *src != eid && *dest != eid);
         for passengers in self.passengers.values_mut() {
             passengers.retain(|&passenger| passenger != eid);
         }

@@ -311,21 +311,30 @@ impl LiveSession {
             PlayEvent::ChunkBatchFinished(_) => self.on_play_chunk_batch_finished(),
             PlayEvent::PongResponse { id } => self.on_play_pong_response(id),
             PlayEvent::KeepAlive(..) => {}
+            // `WorldState::apply_play_event` owns `head_yaw_deg`; no extra session state.
             PlayEvent::RotateHead { .. } => {}
             PlayEvent::SetTime { .. } => {}
             PlayEvent::BlockEntityData { .. } => {}
-            PlayEvent::Animate { .. } => {}
+            PlayEvent::Animate { eid, animation } => self.on_play_animate(eid, animation),
             PlayEvent::SetSimulationDistance(..) => {}
+            // `WorldState::apply_play_event` owns `entity_links` (attach and detach on <= 0).
             PlayEvent::SetEntityLink { .. } => {}
             PlayEvent::UpdateAttributes { .. } => {}
+            // `WorldState::apply_play_event` owns `camera_entity_id` per `handleSetCamera`.
             PlayEvent::SetCamera { .. } => {}
             PlayEvent::TagQuery { .. } => {}
             PlayEvent::SetProjectilePower { .. } => {}
             PlayEvent::CustomReportDetails(..) => {}
             PlayEvent::ServerLinks(..) => {}
-            PlayEvent::MerchantOffers { .. } => {}
+            PlayEvent::MerchantOffers { window_id, .. } => self.on_play_merchant_offers(window_id),
             PlayEvent::ChunksBiomes { .. } => {}
-            PlayEvent::AddExperienceOrb { .. } => {}
+            PlayEvent::AddExperienceOrb {
+                eid,
+                x,
+                y,
+                z,
+                amount,
+            } => self.on_play_add_experience_orb(eid, x, y, z, i32::from(amount)),
             PlayEvent::BundleDelimiter => {}
             PlayEvent::StartConfiguration => {}
             PlayEvent::UpdateTags { .. } => {}

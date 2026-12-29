@@ -7,8 +7,8 @@ pub(in crate::live_session) mod banner;
 pub(in crate::live_session) mod biome_audio;
 pub(in crate::live_session) mod block_mining_rows;
 pub(in crate::live_session) mod jukebox;
-pub(in crate::live_session) use banner::loom_pattern_tag_for_item;
 pub use banner::{banner_pattern_catalog, BannerPatternCatalog};
+pub(in crate::live_session) use banner::loom_pattern_tag_for_item;
 pub(in crate::live_session) use biome_audio::srgb_normalized;
 pub use biome_audio::{
     biome_audio_catalog, BiomeAudioCatalog, BiomeAudioSpec, BiomeMoodSpec, BiomeMusicSpec,

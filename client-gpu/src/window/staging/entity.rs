@@ -896,34 +896,43 @@ pub(in crate::window) fn armor_trim_for(stack: &ItemStackComponents) -> Option<A
     decode_armor_trim(&patch.data)
 }
 
-/// `ArmorTrim.STREAM_CODEC`'s payload: a `TrimMaterial` holder, a `TrimPattern`
-/// holder, then `show_in_tooltip`.
-///
-/// A holder is `VarInt id + 1` for a synced registry entry
-/// (`RegistryFriendlyByteBuf.writeId`), or `VarInt 0` followed by the inline
-/// definition. Only the registry form is decoded: an inline `TrimMaterial`
-/// carries a `Component` description whose NBT walker this crate does not have,
-/// and skipping it wrongly would desync the pattern holder behind it. An inline
-/// holder therefore answers `None` — the piece keeps its armor and renders no
-/// trim overlay, which is the observable soft skip rather than a guessed
-/// sprite. (Vanilla servers send registry ids; the inline form only appears when
-/// the two sides' `trim_material`/`trim_pattern` registries disagree, in which
-/// case this client has no catalog entry for the value either.)
+/// `ArmorTrim.STREAM_CODEC` payload decoded through the canonical
+/// [`crate::entity_appearance::decode_armor_trim_wire`] reader (handles synced
+/// registry holders; inline holders resolve when an appearance atlas is present).
 pub(in crate::window) fn decode_armor_trim(data: &[u8]) -> Option<ArmorTrim> {
-    let mut offset = 0usize;
-    let material = decode_trim_holder(data, &mut offset)?;
-    let pattern = decode_trim_holder(data, &mut offset)?;
-    Some(ArmorTrim { material, pattern })
+    let decoded = crate::entity_appearance::decode_armor_trim_wire(data)?;
+    match (decoded.material, decoded.pattern) {
+        (
+            megu_core::wire_holder::HolderWireRef::Registry(m),
+            megu_core::wire_holder::HolderWireRef::Registry(p),
+        ) => Some(ArmorTrim {
+            material: i32::try_from(m.get()).ok()?,
+            pattern: i32::try_from(p.get()).ok()?,
+        }),
+        _ => None,
+    }
 }
 
-pub(in crate::window) fn decode_trim_holder(data: &[u8], offset: &mut usize) -> Option<i32> {
-    let (raw, read) = megu_core::varint::read_varint_i32(data.get(*offset..)?).ok()?;
-    *offset = offset.checked_add(read)?;
-    // `0` is the inline form; a registry id N >= 0 is written as N + 1.
-    if raw <= 0 {
-        return None;
+pub(in crate::window) fn live_entity_armor_trims_resolved(
+    live: &LiveSession,
+    eid: i32,
+    appearance: &RuntimeEntityAppearanceAtlas,
+) -> EntityArmorTrims {
+    let trim = |wire: u8| {
+        let stack = live.entity_equipment_stack(eid, wire)?;
+        if stack.removed.contains(&COMPONENT_TRIM) {
+            return None;
+        }
+        let patch = stack.added.iter().find(|p| p.type_id == COMPONENT_TRIM)?;
+        let decoded = crate::entity_appearance::decode_armor_trim_wire(&patch.data)?;
+        appearance.resolve_decoded_armor_trim(&decoded)
+    };
+    EntityArmorTrims {
+        head: trim(EQUIPMENT_SLOT_HEAD),
+        chest: trim(EQUIPMENT_SLOT_CHEST),
+        legs: trim(EQUIPMENT_SLOT_LEGS),
+        feet: trim(EQUIPMENT_SLOT_FEET),
     }
-    Some(raw - 1)
 }
 
 /// Vanilla equipment wire slots, in `ClientboundSetEquipmentPacket` order.
@@ -1963,7 +1972,7 @@ pub(in crate::window) fn stage_refresh_armor_trims(
         if !entity_passes_camera_gate(live, eid, camera_detached) {
             return 0usize;
         }
-        let trims = live_entity_armor_trims(live, eid);
+        let trims = live_entity_armor_trims_resolved(live, eid, appearance);
         if trims.is_empty() {
             return 0usize;
         }

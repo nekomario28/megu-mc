@@ -19,26 +19,6 @@ const ASSET_PREFIX: &str = "assets/minecraft/textures/";
 const MAX_TEXTURE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_TEXTURES: usize = 4096;
 
-const TRIM_PATTERNS: &[&str] = &[
-    "bolt",
-    "flow",
-    "coast",
-    "dune",
-    "eye",
-    "host",
-    "raiser",
-    "rib",
-    "sentry",
-    "shaper",
-    "silence",
-    "snout",
-    "spire",
-    "tide",
-    "vex",
-    "ward",
-    "wayfinder",
-    "wild",
-];
 const EMPTY_SLOTS: &[(&str, &str)] = &[
     ("armor", "item/empty_armor_slot_chestplate.png"),
     ("helmet", "item/empty_armor_slot_helmet.png"),
@@ -66,6 +46,15 @@ const EMPTY_SLOTS: &[(&str, &str)] = &[
 // Brewing stand bottle and fuel silhouettes are drawn into the screen sheet.
 const BREWING_SHEET: &str = "gui/container/brewing_stand.png";
 const BREWING_SLOTS: &[(&str, u32, u32)] = &[("brewing_stand", 56, 51), ("brewing_fuel", 17, 17)];
+
+/// Provenance of one entry stored in [`VanillaAtlasExtras`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AtlasExtraSource {
+    /// Decoded from a resource pack or the client JAR.
+    Loaded,
+    /// Deterministic placeholder synthesized by [`VanillaAtlasExtras::fallback`].
+    ProceduralFallback,
+}
 
 /// Loaded sprite collection. Images are keyed by their path below the
 /// `textures/` directory, including the `.png` suffix.
@@ -166,12 +155,9 @@ impl VanillaAtlasExtras {
         }
         // Armor-trim *models* (`trims/models/armor/<pattern>[_leggings].png`) are
         // bound by the trim model pipeline, not by an atlas member, so
-        // `atlas_sources` cannot enumerate them. DEBT: no extracted fact carries
-        // the `trim_pattern` registry yet — `tools/vanilla_graphics_facts.py`
-        // emits no `trim_patterns` section — so this id list is the one
-        // remaining pattern catalogue here and should be replaced by that
-        // section once the extractor carries it.
-        for id in TRIM_PATTERNS {
+        // `atlas_sources` cannot enumerate them; their ids come from the
+        // extracted `trim_patterns` section of `vanilla_world_facts_1211.json`.
+        for id in world_facts::trim_patterns() {
             for suffix in ["", "_leggings"] {
                 add(format!("trims/models/armor/{id}{suffix}.png"), id);
             }
@@ -264,6 +250,16 @@ impl VanillaAtlasExtras {
     /// Count of available procedural fallback images.
     pub fn fallback_count(&self) -> usize {
         self.images.len().saturating_sub(self.loaded_paths.len())
+    }
+    /// Provenance of one sprite key (a path below `textures/`, including `.png`).
+    pub fn source_of(&self, key: &str) -> Option<AtlasExtraSource> {
+        if self.loaded_paths.contains_key(key) {
+            Some(AtlasExtraSource::Loaded)
+        } else if self.images.contains_key(key) {
+            Some(AtlasExtraSource::ProceduralFallback)
+        } else {
+            None
+        }
     }
     /// Generic texture lookup using a path below `textures/`.
     pub fn texture(&self, relative_path: &str) -> Option<&RgbaImage> {
@@ -481,4 +477,22 @@ pub fn recolor_armor_trim(
         out.push(((alpha * u16::from(material[3]) + 127) / 255) as u8);
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_of_reports_loaded_fallback_and_missing() {
+        let mut extras = VanillaAtlasExtras::fallback();
+        let bg = "map/map_background.png";
+        assert_eq!(
+            extras.source_of(bg),
+            Some(AtlasExtraSource::ProceduralFallback)
+        );
+        assert_eq!(extras.source_of("trims/models/armor/nonexistent.png"), None);
+        extras.loaded_paths.insert(bg.to_owned(), ());
+        assert_eq!(extras.source_of(bg), Some(AtlasExtraSource::Loaded));
+    }
 }

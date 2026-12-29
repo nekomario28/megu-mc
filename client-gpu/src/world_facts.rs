@@ -19,7 +19,11 @@
 //! - `entity_default_textures` — each renderer's `getTextureLocation`: the one
 //!   atlas member it returns, the ordered candidates it selects between, or
 //!   `state` when the answer is entity state the bytecode carries no constant
-//!   for
+//!   for, plus `blocks_atlas` when it returns `TextureAtlas.LOCATION_BLOCKS`
+//! - `trim_patterns` — `data/minecraft/trim_pattern/*.json` asset ids in
+//!   datapack path order
+//! - `particle_definitions` — `assets/minecraft/particles/*.json` sprite
+//!   sequences in definition name order
 //!
 //! Two rules keep this reader honest:
 //!
@@ -54,7 +58,8 @@ const FORMAT: u64 = 1;
 /// carries them, and an epoch-2 document missing either is refused.
 const EXTRACTOR_VERSION: u64 = 1;
 const EXTRACTOR_VERSION_WITH_ENTITY_FACTS: u64 = 2;
-const EXTRACTOR_VERSION_MAX: u64 = 4;
+const EXTRACTOR_VERSION_WITH_STAGE3B_FACTS: u64 = 5;
+const EXTRACTOR_VERSION_MAX: u64 = 5;
 const MINECRAFT: &str = "1.21.1";
 /// The pinned 1.21.1 client jar `tools/vanilla_world_facts.py` and
 /// `tools/vanilla_graphics_facts.py` both extract from.
@@ -125,6 +130,8 @@ struct EntityTextureRow {
     /// Official renderer class the row was extracted from.
     renderer: String,
     source: EntityTextureSource,
+    /// True when `getTextureLocation` returns `TextureAtlas.LOCATION_BLOCKS`.
+    blocks_atlas: bool,
 }
 
 #[derive(Debug)]
@@ -133,6 +140,8 @@ pub struct WorldFacts {
     mob_variants: BTreeMap<String, Vec<MobVariantEntry>>,
     entity_textures: BTreeMap<String, EntityTextureRow>,
     entity_shadow_radii: BTreeMap<String, (f32, f32)>,
+    trim_patterns: Vec<String>,
+    particle_definitions: BTreeMap<String, Vec<String>>,
     /// Both entity sections were present in the document. An epoch-1 artifact
     /// predates them, so this is false rather than a load failure.
     entity_sections: bool,
@@ -268,11 +277,25 @@ impl WorldFacts {
         } else {
             BTreeMap::new()
         };
+        let stage3b_required = extractor >= EXTRACTOR_VERSION_WITH_STAGE3B_FACTS;
+        let trim_patterns = if stage3b_required || doc.get("trim_patterns").is_some() {
+            parse_trim_patterns(doc)?
+        } else {
+            Vec::new()
+        };
+        let particle_definitions = if stage3b_required || doc.get("particle_definitions").is_some()
+        {
+            parse_particle_definitions(doc)?
+        } else {
+            BTreeMap::new()
+        };
         Ok(Self {
             biome_visuals,
             mob_variants,
             entity_textures,
             entity_shadow_radii,
+            trim_patterns,
+            particle_definitions,
             entity_sections: entity_sections_present,
         })
     }
@@ -348,6 +371,27 @@ impl WorldFacts {
         self.entity_textures
             .get(entity_key(entity))
             .map(|row| row.renderer.as_str())
+    }
+
+    /// True when the entity renderer's `getTextureLocation` returns
+    /// `TextureAtlas.LOCATION_BLOCKS` instead of an entity texture sheet.
+    pub fn entity_returns_blocks_atlas(&self, entity: &str) -> Option<bool> {
+        self.entity_textures
+            .get(entity_key(entity))
+            .map(|row| row.blocks_atlas)
+    }
+
+    /// Bare `asset_id`s from `data/minecraft/trim_pattern/*.json` in datapack
+    /// path order.
+    pub fn trim_patterns(&self) -> &[String] {
+        self.trim_patterns.as_slice()
+    }
+
+    /// Ordered bare sprite names from `assets/minecraft/particles/<name>.json`.
+    pub fn particle_definition_sprites(&self, name: &str) -> Option<&[String]> {
+        self.particle_definitions
+            .get(entity_key(name))
+            .map(Vec::as_slice)
     }
 }
 
@@ -429,12 +473,24 @@ fn parse_entity_default_textures(
                 ));
             }
         };
+        let blocks_atlas = match row.get("blocks_atlas") {
+            Some(value) => value.as_bool().ok_or_else(|| {
+                format!("entity_default_textures.{name}.blocks_atlas is not bool")
+            })?,
+            None => false,
+        };
+        if blocks_atlas && !matches!(source, EntityTextureSource::State) {
+            return Err(format!(
+                "entity_default_textures.{name} returns LOCATION_BLOCKS but is not state-driven"
+            ));
+        }
         if out
             .insert(
                 name.to_owned(),
                 EntityTextureRow {
                     renderer: renderer.to_owned(),
                     source,
+                    blocks_atlas,
                 },
             )
             .is_some()
@@ -443,6 +499,56 @@ fn parse_entity_default_textures(
         }
     }
     Ok(())
+}
+
+fn parse_trim_patterns(doc: &JsonValue) -> Result<Vec<String>, String> {
+    let entries = doc
+        .get("trim_patterns")
+        .and_then(|section| section.get("entries"))
+        .and_then(JsonValue::as_array)
+        .ok_or("trim_patterns.entries is not an array")?;
+    if entries.is_empty() {
+        return Err("trim_patterns.entries is empty".to_owned());
+    }
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let asset_id = entry
+            .get_str("asset_id")
+            .filter(|id| !id.is_empty() && !id.contains(':') && !id.contains('/'))
+            .ok_or("trim_patterns entry has no bare asset_id")?;
+        out.push(asset_id.to_owned());
+    }
+    Ok(out)
+}
+
+fn parse_particle_definitions(doc: &JsonValue) -> Result<BTreeMap<String, Vec<String>>, String> {
+    let entries = doc
+        .get("particle_definitions")
+        .and_then(|section| section.get("entries"))
+        .and_then(JsonValue::as_object)
+        .ok_or("particle_definitions.entries is not an object")?;
+    if entries.is_empty() {
+        return Err("particle_definitions.entries is empty".to_owned());
+    }
+    let mut out = BTreeMap::new();
+    for (name, value) in entries {
+        let list = value
+            .as_array()
+            .ok_or_else(|| format!("particle_definitions.{name} is not an array"))?;
+        if list.is_empty() {
+            return Err(format!("particle_definitions.{name} is empty"));
+        }
+        let mut sprites = Vec::with_capacity(list.len());
+        for item in list {
+            let sprite = item
+                .as_str()
+                .filter(|s| !s.is_empty() && !s.contains(':'))
+                .ok_or_else(|| format!("particle_definitions.{name} has invalid sprite"))?;
+            sprites.push(sprite.to_owned());
+        }
+        out.insert(name.clone(), sprites);
+    }
+    Ok(out)
 }
 
 fn parse_entity_shadow_radii(doc: &JsonValue) -> Result<BTreeMap<String, (f32, f32)>, String> {
@@ -541,6 +647,22 @@ pub fn atlas_texture_members(atlas: &str) -> &'static [String] {
         Some(facts) => facts.atlas_texture_members(atlas),
         None => EMPTY,
     }
+}
+
+/// Bare `asset_id`s from `trim_patterns` in the active world-facts artifact;
+/// empty when the artifact is absent or predates `extractor_version` 5.
+pub fn trim_patterns() -> &'static [String] {
+    static EMPTY: &[String] = &[];
+    match active() {
+        Some(facts) => facts.trim_patterns(),
+        None => EMPTY,
+    }
+}
+
+/// Ordered bare sprite names from `particle_definitions` for one particle
+/// definition id (`minecraft:` prefix optional).
+pub fn particle_definition_sprites(name: &str) -> Option<&'static [String]> {
+    active()?.particle_definition_sprites(name)
 }
 
 /// `paletted_permutations` suffixes of one atlas — the armor-trim material
@@ -838,5 +960,71 @@ mod tests {
                 "mob_variants": {}}"#,
         );
         assert!(epoch_two_without_sections.is_err());
+    }
+
+    #[test]
+    fn stage3b_sections_and_blocks_atlas_load_and_validate() {
+        let doc = r#"{
+  "format": 1,
+  "extractor_version": 5,
+  "minecraft": "1.21.1",
+  "jar_sha1": "30c73b1c5da787909b2f73340419fdf13b9def88",
+  "biome_visuals": {"entries": {"plains": {"sky_color": 7907327,
+    "fog_color": 12638463, "water_fog_color": 329011}}},
+  "mob_variants": {},
+  "trim_patterns": {"count": 2, "entries": [
+    {"id": "minecraft:bolt", "asset_id": "bolt", "template_item": "minecraft:bolt_armor_trim_smithing_template", "decal": false},
+    {"id": "minecraft:flow", "asset_id": "flow", "template_item": "minecraft:flow_armor_trim_smithing_template", "decal": false}
+  ]},
+  "particle_definitions": {"count": 1, "entries": {
+    "firework": ["spark_7", "spark_0"]
+  }},
+  "entity_default_textures": [
+    {"id": "minecraft:item", "renderer": "net.minecraft.client.renderer.entity.ItemEntityRenderer",
+     "source": "state", "texture": null, "blocks_atlas": true},
+    {"id": "minecraft:allay", "renderer": "net.minecraft.client.renderer.entity.AllayRenderer",
+     "source": "constant", "texture": "entity/allay/allay", "blocks_atlas": false}
+  ],
+  "entity_shadow_radii": [
+    {"id": "minecraft:item", "origin": "ItemEntityRenderer", "radius": 0.15, "opacity": 0.75},
+    {"id": "minecraft:allay", "origin": "LivingEntityRenderer", "radius": 0.4, "opacity": 1.0}
+  ]
+}"#;
+        let facts = parse(doc).expect("epoch-5 fixture loads");
+        assert_eq!(facts.trim_patterns(), ["bolt", "flow"]);
+        assert_eq!(
+            facts.particle_definition_sprites("firework"),
+            Some(["spark_7".to_owned(), "spark_0".to_owned()].as_slice())
+        );
+        assert_eq!(facts.particle_definition_sprites("missing"), None);
+        assert_eq!(facts.entity_returns_blocks_atlas("item"), Some(true));
+        assert_eq!(facts.entity_returns_blocks_atlas("allay"), Some(false));
+        assert_eq!(facts.entity_returns_blocks_atlas("zombie"), None);
+
+        let epoch_five_missing_stage3b = parse(
+            r#"{"format": 1, "extractor_version": 5, "minecraft": "1.21.1",
+                "jar_sha1": "30c73b1c5da787909b2f73340419fdf13b9def88",
+                "biome_visuals": {"entries": {}},
+                "mob_variants": {},
+                "entity_default_textures": [
+                  {"id": "minecraft:allay", "renderer": "r", "source": "constant",
+                   "texture": "entity/allay/allay", "blocks_atlas": false}],
+                "entity_shadow_radii": [
+                  {"id": "minecraft:allay", "origin": "r", "radius": 0.4}]}"#,
+        );
+        assert!(epoch_five_missing_stage3b.is_err());
+
+        let bad_blocks_atlas = parse(
+            r#"{"format": 1, "extractor_version": 4, "minecraft": "1.21.1",
+                "jar_sha1": "30c73b1c5da787909b2f73340419fdf13b9def88",
+                "biome_visuals": {"entries": {}},
+                "mob_variants": {},
+                "entity_default_textures": [
+                  {"id": "minecraft:allay", "renderer": "r", "source": "constant",
+                   "texture": "entity/allay/allay", "blocks_atlas": true}],
+                "entity_shadow_radii": [
+                  {"id": "minecraft:allay", "origin": "r", "radius": 0.4}]}"#,
+        );
+        assert!(bad_blocks_atlas.is_err());
     }
 }

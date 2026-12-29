@@ -252,4 +252,16 @@ impl LiveSession {
             };
         }
     }
+
+    pub(in crate::live_session) fn on_play_merchant_offers(&mut self, window_id: i32) {
+        // Vanilla `ClientPacketListener.handleMerchantOffers`: only refresh when
+        // the packet targets the currently open container window.
+        if self
+            .open_screen
+            .as_ref()
+            .is_some_and(|screen| screen.window_id == window_id)
+        {
+            self.bump_hud_revision();
+        }
+    }
 }

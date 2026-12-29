@@ -101,28 +101,79 @@ pub fn banner_pattern_catalog(paths: &SessionPaths) -> Arc<BannerPatternCatalog>
 
 /// Read every `data/minecraft/tags/banner_pattern/**/*.json` document out of
 /// `jar`. A JAR that cannot be opened, or that carries no `banner_pattern`
-/// tags, is reported once and yields an empty catalog instead of a silent
+/// tags, is reported and yields an empty catalog instead of a silent
 /// "vanilla offers no patterns".
 pub(in crate::live_session) fn load_banner_pattern_catalog(
     jar: Option<&Path>,
 ) -> BannerPatternCatalog {
+    let (catalog, warning) = load_banner_pattern_catalog_with_warning(jar);
+    if let Some(reason) = warning {
+        note_missing_banner_pattern_data(&reason);
+    }
+    catalog
+}
+
+/// Core loader returning the parsed catalog plus any observable warning reason
+/// for missing, unreadable, or malformed tag documents.
+pub(in crate::live_session) fn load_banner_pattern_catalog_with_warning(
+    jar: Option<&Path>,
+) -> (BannerPatternCatalog, Option<String>) {
     let Some(jar) = jar else {
-        note_missing_banner_pattern_data("no 1.21.1 client JAR resolves for this session");
-        return BannerPatternCatalog::default();
+        return (
+            BannerPatternCatalog::default(),
+            Some("no 1.21.1 client JAR resolves for this session".to_owned()),
+        );
     };
     let entries = match crate::vanilla_jar::read_selected_entries(jar, |name| {
         name.starts_with(BANNER_PATTERN_TAG_ROOT)
     }) {
         Ok((entries, _report)) => entries,
         Err(error) => {
-            note_missing_banner_pattern_data(&format!("{}: {error}", jar.display()));
-            return BannerPatternCatalog::default();
+            return (
+                BannerPatternCatalog::default(),
+                Some(format!("{}: {error}", jar.display())),
+            );
         }
     };
+    let (catalog, bad_entries) = parse_banner_pattern_entries(jar, &entries);
+    let warning = if catalog.tags.is_empty() {
+        Some(if bad_entries.is_empty() {
+            format!(
+                "{} carries no data/minecraft/tags/banner_pattern documents",
+                jar.display()
+            )
+        } else {
+            format!(
+                "{} yielded no valid banner_pattern tags ({} malformed: {})",
+                jar.display(),
+                bad_entries.len(),
+                bad_entries.join(", ")
+            )
+        })
+    } else if !bad_entries.is_empty() {
+        Some(format!(
+            "{} skipped {} malformed banner_pattern tag(s): {}",
+            jar.display(),
+            bad_entries.len(),
+            bad_entries.join(", ")
+        ))
+    } else {
+        None
+    };
+    (catalog, warning)
+}
+
+/// Parse selected JAR entries into a catalog, collecting any malformed or
+/// non-UTF-8 tag paths so callers report them instead of dropping them silently.
+pub(in crate::live_session) fn parse_banner_pattern_entries(
+    source: &Path,
+    entries: &[crate::vanilla_jar::JarEntry],
+) -> (BannerPatternCatalog, Vec<String>) {
     let mut catalog = BannerPatternCatalog {
         tags: BTreeMap::new(),
-        source: Some(jar.to_path_buf()),
+        source: Some(source.to_path_buf()),
     };
+    let mut bad_entries = Vec::new();
     for entry in entries {
         let Some(path) = entry.name.strip_prefix(BANNER_PATTERN_TAG_ROOT) else {
             continue;
@@ -131,19 +182,16 @@ pub(in crate::live_session) fn load_banner_pattern_catalog(
             continue;
         };
         let Ok(text) = std::str::from_utf8(&entry.bytes) else {
+            bad_entries.push(format!("{tag} (non-UTF-8)"));
             continue;
         };
         if let Some(members) = banner_pattern_tag_members(text) {
             catalog.tags.insert(tag.to_owned(), members);
+        } else {
+            bad_entries.push(format!("{tag} (invalid JSON)"));
         }
     }
-    if catalog.tags.is_empty() {
-        note_missing_banner_pattern_data(&format!(
-            "{} carries no data/minecraft/tags/banner_pattern documents",
-            jar.display()
-        ));
-    }
-    catalog
+    (catalog, bad_entries)
 }
 
 /// `values` of one tag document, namespaced and in document order. Both the
@@ -180,12 +228,19 @@ pub(in crate::live_session) fn banner_pattern_tag_members(text: &str) -> Option<
     )
 }
 
-/// One line per process when the loom has no resolvable banner-pattern data.
+/// One line per distinct reason when the loom has missing or malformed
+/// banner-pattern data (a changed JAR error is still reported instead of being
+/// swallowed by an earlier missing-JAR warning).
 pub(in crate::live_session) fn note_missing_banner_pattern_data(reason: &str) {
-    static NOTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if NOTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    static LAST_REASON: OnceLock<std::sync::Mutex<Option<String>>> = OnceLock::new();
+    let mut last = LAST_REASON
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if last.as_deref() == Some(reason) {
         return;
     }
+    *last = Some(reason.to_owned());
     eprintln!(
         "megu-client: loom patterns: {reason}; the loom offers no shapes until a JAR with \
          data/minecraft/tags/banner_pattern is readable"
