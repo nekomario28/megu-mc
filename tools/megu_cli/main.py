@@ -10,6 +10,7 @@ from .gate import detect_changed_files, run_gate
 from .index import compute_extract_plan, load_or_update_index, locate_symbols, slice_target
 from .oracle import run_catalog, run_doctor, run_oracle
 from .perf import run_perf
+from .playability_xray import run_playability_xray
 from .ratify import run_ratify
 from .refactor import run_refactor
 
@@ -97,6 +98,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_cat.add_argument("--cat", choices=["oracle", "extractor", "audit", "qa/parity", "bench", "utility"])
 
     sub.add_parser("doctor", help="1-second workspace architecture, debt, and hygiene report")
+
+    p_px = sub.add_parser("playability-xray", help="Sub-second scan for visual/gameplay debts, observable drops, and silent PlayEvent no-ops")
+    p_px.add_argument("--crate", dest="crate_filter", default=None)
+    p_px.add_argument("--limit", type=int, default=8)
+    p_px.add_argument("--json", action="store_true")
     return ap
 
 
@@ -183,4 +189,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return run_catalog(query=args.query, category=args.cat)
     if sc == "doctor":
         return run_doctor()
+    if sc == "playability-xray":
+        return run_playability_xray(
+            crate_filter=args.crate_filter,
+            limit=args.limit,
+            as_json=args.json,
+        )
     return 1

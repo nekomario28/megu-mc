@@ -17,6 +17,7 @@ from megu_cli.autofix import (
     compute_test_map,
 )
 from megu_cli.extract_v2 import format_preflight_report, preflight_extract
+from megu_cli.playability_xray import format_playability_report, scan_playability
 from megu_cli.ratify import (
     parse_debt_ratchet_downs,
     ratify_debt_ratchet,
@@ -356,6 +357,69 @@ class TestExtractV2(unittest.TestCase):
             r_ok = preflight_extract("src/mod_a.rs", "dst", split_tests_over=2200, root=root)
             self.assertTrue(r_ok["dst_has_megu_vanilla_data"])
             self.assertEqual(r_ok["vanilla_data_blockers"], [])
+
+
+class TestPlayabilityXray(unittest.TestCase):
+    def test_scan_playability_synthetic(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pe_dir = root / "client-gpu/src/live_session/play_events"
+            pe_dir.mkdir(parents=True)
+            app_dir = root / "client-app/src"
+            app_dir.mkdir(parents=True)
+            (app_dir / "world.rs").write_text(
+                "\n".join(
+                    [
+                        "fn handle(ev: PlayEvent) {",
+                        "    match ev {",
+                        "        PlayEvent::Handled { .. } => self.do_work(),",
+                        "        PlayEvent::EmptyInWorld { .. } => {}",
+                        "        _ => {}",
+                        "    }",
+                        "}",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (pe_dir / "mod.rs").write_text(
+                "\n".join(
+                    [
+                        "// DEBT: missing overlay pass (OVL-9)",
+                        "fn dispatch(ev: PlayEvent) {",
+                        "    let _ = note_banner_pattern_layers(1);",
+                        "    match ev {",
+                        "        PlayEvent::Handled { .. } => {}",
+                        "        PlayEvent::OrphanEvent { .. } => {}",
+                        "        PlayEvent::EmptyInWorld { .. } => {}",
+                        "    }",
+                        "}",
+                        "#[cfg(test)]",
+                        "mod tests {",
+                        "    // TODO(ignore-in-test): should not count",
+                        "    fn t() { let _ = EntityMetaValue::Skipped; }",
+                        "}",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            rep = scan_playability(root)
+            self.assertEqual(rep["counts"]["debt_markers"], 1)
+            self.assertEqual(rep["counts"]["observable_drops"], 1)
+            self.assertEqual(
+                [x["variant"] for x in rep["silent_play_event_noops"]],
+                ["OrphanEvent", "EmptyInWorld"],
+            )
+            formatted = format_playability_report(rep, limit=8)
+            self.assertLessEqual(len(formatted), 35)
+            self.assertTrue(formatted[0].startswith("playability-xray:"))
+
+    def test_scan_playability_real_repo_smoke(self) -> None:
+        rep = scan_playability()
+        self.assertGreater(rep["files_scanned"], 100)
+        self.assertLess(rep["elapsed_ms"], 10000.0)
+        self.assertLessEqual(len(format_playability_report(rep)), 35)
 
 
 if __name__ == "__main__":
