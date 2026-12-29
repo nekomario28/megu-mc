@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import subprocess
 from collections import defaultdict
@@ -95,6 +96,68 @@ def run_rustc_machine_fix(cargo_cmd: str, apply: bool = False) -> tuple[int, lis
     return 0, lines
 
 
+def run_prep_extract(src_rel: str, dst_rel: str, strip_world_guard: bool = False) -> tuple[int, list[str]]:
+    """Copy a root src/ module to a library crate target, promoting pub(crate)->pub and stripping dead-code #[cfg(test)] forks."""
+    src = ROOT / src_rel
+    dst = ROOT / dst_rel
+    if not src.exists():
+        return 1, [f"prep-extract: missing source {src_rel}"]
+    lines = src.read_text(encoding="utf-8").splitlines(keepends=True)
+
+    # Identify all #[cfg(test)] mod ... { ... } spans via brace depth so mid-file test mods stay intact
+    # while production items both before and after them get pub-promoted and dead-code #[cfg(test)] stripped.
+    in_test_mod = [False] * len(lines)
+    i = 0
+    while i < len(lines):
+        if lines[i].strip() == "#[cfg(test)]":
+            j = i + 1
+            while j < len(lines) and (lines[j].strip() == "" or lines[j].strip().startswith("#[") or lines[j].strip().startswith("///")):
+                j += 1
+            if j < len(lines) and re.match(r"^(?:pub(?:\([^)]*\))?\s+)?mod\s+[A-Za-z0-9_]+\s*\{", lines[j].strip()):
+                depth = 0
+                k = j
+                while k < len(lines):
+                    # Strip line comments for brace counting
+                    code = lines[k].split("//", 1)[0]
+                    depth += code.count("{") - code.count("}")
+                    in_test_mod[k] = True
+                    if depth <= 0 and k >= j:
+                        break
+                    k += 1
+                for m in range(i, j):
+                    in_test_mod[m] = True
+                i = k + 1
+                continue
+        i += 1
+
+    out: list[str] = []
+    pub_promoted = 0
+    cfg_forks_removed = 0
+    wg_removed = 0
+    for idx, line in enumerate(lines):
+        if not in_test_mod[idx] and line.strip() == "#[cfg(test)]":
+            cfg_forks_removed += 1
+            continue
+        if not in_test_mod[idx] and "pub(crate)" in line:
+            pub_promoted += line.count("pub(crate)")
+            line = line.replace("pub(crate)", "pub")
+        if strip_world_guard and in_test_mod[idx] and re.match(r"^\s*let\s+_guard\s*=\s*(?:crate::(?:test_support::)?)?(?:world_guard|global_world_test_guard)\(\);\s*$", line):
+            wg_removed += 1
+            continue
+        out.append(line)
+
+    text = "".join(out)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.write_text(text, encoding="utf-8")
+    crate_refs = sorted(set(re.findall(r"crate::([A-Za-z0-9_:]+)", text)))
+    super_refs = sorted(set(re.findall(r"super::([A-Za-z0-9_*]+)", text)))
+    return 0, [
+        f"prep-extract: {src_rel} -> {dst_rel} ({len(out)}L, pub_promoted={pub_promoted}, cfg_forks_stripped={cfg_forks_removed}, world_guard_stripped={wg_removed})",
+        f"  remaining crate:: ({len(crate_refs)}): {crate_refs[:20]}",
+        f"  remaining super:: ({len(super_refs)}): {super_refs[:15]}",
+    ]
+
+
 def run_refactor(args: Any) -> int:
     idx, _ = load_or_update_index()
     op = args.op
@@ -113,6 +176,14 @@ def run_refactor(args: Any) -> int:
         for l in compute_extract_plan(idx, target=args.path, top_n=15):
             print(l)
         return 0
+    if op == "prep-extract":
+        if not args.path or not args.dst:
+            print("prep-extract requires --path <src> --dst <dst>")
+            return 2
+        rc, lines = run_prep_extract(args.path, args.dst, strip_world_guard=args.strip_world_guard)
+        for l in lines:
+            print(l)
+        return rc
     if op == "rustc-fix":
         rc, lines = run_rustc_machine_fix(args.cargo_cmd, apply=args.apply)
         for l in lines:

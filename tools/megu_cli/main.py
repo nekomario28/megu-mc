@@ -46,9 +46,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_gate.add_argument("--skip-qa", action="store_true")
 
     p_ref = sub.add_parser("refactor", help="Architectural audits & compiler-guided mechanical refactors")
-    p_ref.add_argument("op", choices=["audit-world-writes", "audit-oncelocks", "check-extract", "rustc-fix"])
+    p_ref.add_argument("op", choices=["audit-world-writes", "audit-oncelocks", "check-extract", "prep-extract", "rustc-fix"])
     p_ref.add_argument("--strict", action="store_true")
     p_ref.add_argument("--path", default=None)
+    p_ref.add_argument("--dst", default=None)
+    p_ref.add_argument("--strip-world-guard", action="store_true")
     p_ref.add_argument("--cargo-cmd", default="cargo check --profile dev-fast --bin megu")
     p_ref.add_argument("--apply", action="store_true")
 

@@ -176,10 +176,7 @@ fn with_spatial_query_scratch<R>(
     })
 }
 
-#[inline]
-pub(crate) fn spatial_chunk_coord(v: f64) -> i32 {
-    (v.floor() as i32) >> 4
-}
+pub(crate) use megu_server_net::chunk_window::spatial_chunk_coord;
 
 #[inline]
 fn mob_type_is_pushable(etype: i64) -> bool {

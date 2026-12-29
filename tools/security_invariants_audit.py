@@ -24,7 +24,7 @@ NETWORK_FILES = (
     "src/play_protocol_movement.rs", "src/play_protocol_world.rs",
     "src/play_protocol_inventory.rs", "src/play_protocol_combat.rs",
     "src/play_protocol_chat_client.rs", "src/play_protocol_channels.rs",
-    "src/connection_limits.rs", "src/ingress_guard.rs", "src/server_reliability.rs",
+    "server-net/src/connection_limits.rs", "src/ingress_guard.rs", "server-net/src/server_reliability.rs",
     "server-files/src/claims.rs", "mod-adapter-core/src/mod_sync.rs",
 )
 FILES_STATIC = (
@@ -124,8 +124,8 @@ def audit(root):
         return bool(re.search(pattern, sources[path], re.S))
 
     play = PLAY
-    limits = "src/connection_limits.rs"
-    reliability = "src/server_reliability.rs"
+    limits = "server-net/src/connection_limits.rs"
+    reliability = "server-net/src/server_reliability.rs"
     mod = "mod-adapter-core/src/mod_sync.rs"
     ops = "src/server_ops.rs"
     exec_rs = "wasm-mod-runtime/src/exec.rs"

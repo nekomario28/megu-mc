@@ -5,9 +5,12 @@
 
 pub mod async_chunk_delivery;
 pub mod chunk_ack;
+pub mod chunk_window;
+pub mod connection_limits;
 pub mod ingress_guard;
 pub mod log_filter;
 pub mod net_reactor;
+pub mod server_reliability;
 pub mod tick_stats;
 
 #[cfg(test)]

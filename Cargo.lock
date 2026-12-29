@@ -1002,7 +1002,12 @@ dependencies = [
 name = "megu-server-net"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "megu-core",
+ "megu-worldgen",
+ "rand",
+ "rsa",
+ "ureq",
 ]
 
 [[package]]

@@ -125,9 +125,9 @@ opt-level = 2
 [features]
 # Opt-in CI-only Java fixtures; tests hard-fail without native files.
 native-oracle = []
-java-compat = ["dep:jni"]
+java-compat = ["dep:jni", "megu-sim/java-compat"]
 fabric-probe = ["java-compat"]
-neoforge-events = ["java-compat"]
+neoforge-events = ["java-compat", "megu-sim/neoforge-events"]
 # Opt-in production bridge to the local mod adapters (`src/mod_offload_bridge.rs`,
 # `include!`d behind this cfg). All three crates are path-local with zero
 # crates-io dependencies, so default builds keep an unchanged dependency graph.

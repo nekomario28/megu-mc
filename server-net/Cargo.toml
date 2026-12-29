@@ -10,4 +10,9 @@ description = "Server networking, reactor, chunk pacing, admission guard, and st
 test-support = []
 
 [dependencies]
+flate2 = { version = "1.1.10", default-features = false, features = ["rust_backend"] }
 megu-core = { path = "../core" }
+megu-worldgen = { path = "../worldgen" }
+rand = "=0.8.8"
+rsa = "=0.9.10"
+ureq = { version = "3.4.2", features = ["rustls"] }

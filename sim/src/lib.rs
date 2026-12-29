@@ -8,6 +8,7 @@ pub mod entity_registry;
 pub mod flowing_fluid;
 pub mod generated_content;
 pub mod item_registry;
+pub mod landing_types;
 pub mod minecart;
 pub mod scheduled_ticks;
 pub mod tick_queue;

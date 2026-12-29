@@ -8,6 +8,8 @@ description = "Pure Vanilla 1.21.1 world and entity simulation engines for megu 
 
 [features]
 test-support = []
+java-compat = []
+neoforge-events = []
 
 [dependencies]
 megu-core = { path = "../core" }

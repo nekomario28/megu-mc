@@ -32377,38 +32377,6 @@ static WAL_BATCH_FLUSHES: AtomicU64 = AtomicU64::new(0);
 /// Telemetry: coalesced `BlockSet` records emitted across all batch flushes.
 static WAL_COALESCED_WRITES: AtomicU64 = AtomicU64::new(0);
 
-impl DeltaWalJournal {
-    /// §5.2③ batch append: frame every record, then land them as ONE
-    /// contiguous `write_all` + ONE `sync_data` — the tick-end coalesced
-    /// flush pays one fsync for the whole batch instead of one per edit.
-    /// The sequence counter only advances on a successful flush, matching
-    /// `append_and_flush`'s never-skip-a-seq discipline.
-    fn append_batch_and_flush(&mut self, records: &[DeltaWalRecord]) -> Result<(), String> {
-        if records.is_empty() {
-            return Ok(());
-        }
-        let mut batch = Vec::new();
-        let mut seq = self.next_seq;
-        for record in records {
-            let payload = record.encode();
-            if payload.len() > MAX_WAL_RECORD_BYTES {
-                return Err(format!(
-                    "delta WAL: record payload {} over cap",
-                    payload.len()
-                ));
-            }
-            batch.extend_from_slice(&dwal_frame_bytes(seq, &payload));
-            seq += 1;
-        }
-        self.file
-            .write_all(&batch)
-            .and_then(|_| self.file.sync_data())
-            .map_err(|e| format!("delta WAL: batch append {}: {e}", self.path.display()))?;
-        self.next_seq = seq;
-        Ok(())
-    }
-}
-
 /// Drain the coalesced buffer into the journal: sorted-key order, one batch
 /// frame set, one flush. Runs at the end of every dirty `game_tick`, before
 /// a checkpointed save's snapshot so pending frames precede the compaction

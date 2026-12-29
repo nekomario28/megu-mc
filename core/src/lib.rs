@@ -511,6 +511,7 @@ pub mod intern;
 pub mod jmath;
 pub mod json;
 pub mod landlock_sandbox;
+pub mod lighting;
 pub mod linux_desktop;
 pub mod local_transport;
 pub mod lz4;
