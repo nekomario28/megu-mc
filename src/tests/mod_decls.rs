@@ -56,6 +56,9 @@ mod primitives_tests;
 #[path = "registry_tests.rs"]
 mod registry_tests;
 #[cfg(test)]
+#[path = "registry_schema_tests.rs"]
+mod registry_schema_tests;
+#[cfg(test)]
 #[path = "test_support.rs"]
 mod test_support;
 #[cfg(all(test, megu_vanilla_data))]

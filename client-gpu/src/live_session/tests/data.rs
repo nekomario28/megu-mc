@@ -289,7 +289,7 @@ fn goggles_display_name_uses_loaded_mod_lang_table() {
         payload.extend_from_slice(&value.to_be_bytes());
     }
     payload.push(0);
-    live.apply_event(framed(CHANNEL_CREATE_KINETIC_SYNC, &payload))
+    live.apply_event(framed("create:kinetic_sync_v1", &payload))
         .unwrap();
 
     let telemetry = live.block_inspector_telemetry_at((7, 64, 3)).unwrap();

@@ -82,6 +82,22 @@ pub const TRUSTED_MSY1_CDN_HOSTS: &[&str] = &[
 /// distribution manifests.
 pub const MOD_MANIFEST_CHANNEL: &str = "megu:mod_manifest_v1";
 
+/// Canonical path suffixes for kinetic sync/update custom payload channels,
+/// matching any mod namespace that speaks the `KNT1` wire contract.
+pub const KINETIC_SYNC_CHANNEL_PATH: &str = "kinetic_sync_v1";
+pub const KINETIC_UPDATE_CHANNEL_PATH: &str = "kinetic_update_v1";
+
+/// Namespace-generic predicate: `true` when `channel` is
+/// `<namespace>:kinetic_sync_v1` or `<namespace>:kinetic_update_v1` with a
+/// valid non-empty namespace.
+pub fn is_kinetic_channel_id(channel: &str) -> bool {
+    let Some((namespace, path)) = channel.split_once(':') else {
+        return false;
+    };
+    !namespace.is_empty()
+        && matches!(path, KINETIC_SYNC_CHANNEL_PATH | KINETIC_UPDATE_CHANNEL_PATH)
+}
+
 pub const MMT1_MAGIC: [u8; 4] = *b"MMT1";
 pub const MAX_MMT1_ENTRIES: usize = 512;
 pub const MAX_MMT1_ID_LEN: usize = 128;

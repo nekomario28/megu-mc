@@ -778,7 +778,7 @@ fn dynamic_blocks_drive_family_templates_and_goggles_names() {
         }
         payload.push(0);
     }
-    live.apply_event(framed(CHANNEL_CREATE_KINETIC_SYNC, &payload))
+    live.apply_event(framed("create:kinetic_sync_v1", &payload))
         .unwrap();
 
     // The block name picks the family and the MRS1 `axis` property
@@ -836,7 +836,7 @@ fn kinetic_parts_render_the_jar_block_model_for_an_arbitrary_modded_block() {
         payload.extend_from_slice(&value.to_be_bytes());
     }
     payload.push(0);
-    live.apply_event(framed(CHANNEL_CREATE_KINETIC_SYNC, &payload))
+    live.apply_event(framed("create:kinetic_sync_v1", &payload))
         .unwrap();
 
     // The part owns the JAR template, so nothing took the fallback.

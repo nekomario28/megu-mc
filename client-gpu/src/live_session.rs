@@ -16,8 +16,8 @@ use megu_client::audio_out::{
     SOUND_CATEGORY_AMBIENT, SOUND_CATEGORY_MASTER, SOUND_CATEGORY_RECORD, SOUND_CATEGORY_WEATHER,
 };
 use megu_client::kinetic_sync::{
-    decode_kinetic_sync_payload, KineticSyncPayload, KineticSyncReassembler, KineticSyncRecord,
-    KineticSyncStore, CHANNEL_CREATE_KINETIC_SYNC, CHANNEL_CREATE_KINETIC_UPDATE,
+    decode_kinetic_sync_payload, is_kinetic_channel_id, KineticSyncPayload,
+    KineticSyncReassembler, KineticSyncRecord, KineticSyncStore,
 };
 use megu_client::mod_assets_meta::{
     decode_mrs1_frame, ClientModRegistry, ModMetaReport, ModTranslationTable,

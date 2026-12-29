@@ -168,13 +168,15 @@ class MeguCliTests(unittest.TestCase):
             ok, msgs = run_parallel_audits(self.idx)
 
         joined = " ".join(" ".join(c) for c in seen_cmds)
-        self.assertEqual(len(seen_cmds), 10)
+        self.assertEqual(len(seen_cmds), 12)
         self.assertIn("security_invariants_audit.py", joined)
         self.assertIn("docs_link_audit.py", joined)
+        self.assertIn("playability-xray", joined)
+        self.assertIn("vanilla_world_facts.py", joined)
         self.assertFalse(ok)
         self.assertTrue(any("self-health: missing " in m and "[security]" in m for m in msgs), msgs)
 
-        # Clean pass reports 12/12.
+        # Clean pass reports 14/14.
         def fake_clean_cmd(cmd: list[str], timeout_s: int = 60, env: dict | None = None) -> tuple[int, str, float]:
             return 0, "PASS", 0.01
 
@@ -186,7 +188,7 @@ class MeguCliTests(unittest.TestCase):
         ):
             ok_clean, msgs_clean = run_parallel_audits(self.idx)
         self.assertTrue(ok_clean)
-        self.assertTrue(any("AUDITS 12/12 PASS" in m for m in msgs_clean), msgs_clean)
+        self.assertTrue(any("AUDITS 14/14 PASS" in m for m in msgs_clean), msgs_clean)
 
     def test_preflight_parallel_and_self_health(self) -> None:
         import io
@@ -208,8 +210,8 @@ class MeguCliTests(unittest.TestCase):
         self.assertEqual(rc, 1)
         payload = json.loads(buf.getvalue())
         self.assertFalse(payload["ok"])
-        self.assertEqual(payload["passed"], 8)
-        self.assertEqual(payload["total"], 9)
+        self.assertEqual(payload["passed"], 10)
+        self.assertEqual(payload["total"], 11)
         fx_cmd = next(c for c in seen_cmds if "visual_fx_xray.py" in c[1])
         self.assertIn("--strict", fx_cmd)
         fx_row = next(r for r in payload["checks"] if r["name"] == "fx_xray")
@@ -224,7 +226,7 @@ class MeguCliTests(unittest.TestCase):
         ):
             rc_ok = run_preflight(strict_fx=False, as_json=False)
         self.assertEqual(rc_ok, 0)
-        self.assertIn("PREFLIGHT: 9/9 PASS", buf_ok.getvalue())
+        self.assertIn("PREFLIGHT: 11/11 PASS", buf_ok.getvalue())
         fx_call = next(call.args[0] for call in mock_run.call_args_list if "visual_fx_xray.py" in call.args[0][1])
         self.assertNotIn("--strict", fx_call)
 
@@ -286,6 +288,24 @@ class MeguCliTests(unittest.TestCase):
         )
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("self-test passed", p.stdout)
+
+    def test_playability_strict_debt_and_world_facts_pin(self) -> None:
+        p1 = subprocess.run(
+            ["python3", "tools/megu", "playability-xray", "--strict-debt"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(p1.returncode, 0, p1.stdout + p1.stderr)
+        self.assertIn("debt=0", p1.stdout)
+        p2 = subprocess.run(
+            ["python3", "tools/vanilla_world_facts.py", "--verify-pin"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
+        self.assertIn("world_facts_pin: PASS", p2.stdout)
 
 
 if __name__ == "__main__":

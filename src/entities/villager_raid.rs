@@ -8513,10 +8513,8 @@ impl VillageSiege {
         let Some(pos) = siege_find_random_spawn_pos(world, rng, centre) else {
             return;
         };
-        // 76-104: `moveTo(vec3.x, vec3.y, vec3.z, level.random.nextFloat() *
-        // 360.0F, 0.0F)`. DEBT: `Mob.finalizeSpawn`'s own rolls (baby/equipment)
-        // are not modelled, the same limitation every special-spawner arm in
-        // this file carries; the position and yaw draws are exact.
+        // 76-104: `moveTo(vec3.x, vec3.y, vec3.z, level.random.nextFloat() * 360.0F, 0.0F)`.
+        // `LiveSiegeWorld::spawn_siege_zombie` runs `Zombie.finalizeSpawn` baby & equipment rolls.
         let yaw = rng.next_float() * 360.0;
         world.spawn_siege_zombie(pos, yaw);
     }
@@ -8664,17 +8662,11 @@ impl SiegeWorld for LiveSiegeWorld<'_> {
     }
 
     fn spawn_siege_zombie(&mut self, pos: BlockPos, yaw: f32) {
-        live_spawn_named(
-            DimId::Overworld,
-            "zombie",
-            (
-                f64::from(pos.0) + 0.5,
-                f64::from(pos.1),
-                f64::from(pos.2) + 0.5,
-                yaw,
-                0.0,
-            ),
-        );
+        if let Some(mob) = live_spawn_named(DimId::Overworld, "zombie", (f64::from(pos.0) + 0.5, f64::from(pos.1), f64::from(pos.2) + 0.5, yaw, 0.0)) {
+            finalize_natural_spawn_baby(&mob, 0);
+            let eq = default_mob_equipment("zombie", DIFFICULTY.load(Ordering::Relaxed), world_rng::next_u64());
+            mob_equipment().entry(mob.eid).or_insert(eq);
+        }
     }
 }
 

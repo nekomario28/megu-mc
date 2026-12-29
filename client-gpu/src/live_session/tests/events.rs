@@ -180,7 +180,7 @@ fn kinetic_wire_parts_rotate_independently_feed_goggles_and_evict() {
         payload.push(u8::from(x == 5));
     }
     tx.send(WorkerMessage::Play(framed(
-        CHANNEL_CREATE_KINETIC_SYNC,
+        "create:kinetic_sync_v1",
         &payload,
     )))
     .unwrap();

@@ -1,7 +1,5 @@
 {
-  "counts": {
-    "client-app/src/kinetic_sync.rs": 2
-  },
+  "counts": {},
   "namespace_traps": {},
   "vanilla_registry_tables": {
     "worldgen/src/block_registry.rs": 1,

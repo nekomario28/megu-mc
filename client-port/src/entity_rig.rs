@@ -300,10 +300,8 @@ const WORLD_FACTS_FORMAT: u64 = 1;
 const WORLD_FACTS_MINECRAFT: &str = "1.21.1";
 /// The pinned 1.21.1 client jar every `*_1211.json` artifact is extracted from.
 const WORLD_FACTS_JAR_SHA1: &str = "30c73b1c5da787909b2f73340419fdf13b9def88";
-/// `tools/vanilla_world_facts.py`'s extractor revision. The `entity_types` row
-/// shape has remained backwards-compatible from 1 through 5, matching
-/// `client-gpu`'s world-facts reader window.
-const WORLD_FACTS_EXTRACTOR_VERSION: (u64, u64) = (1, 5);
+/// `tools/vanilla_world_facts.py`'s extractor revision (backwards-compatible 1..=6).
+const WORLD_FACTS_EXTRACTOR_VERSION: (u64, u64) = (1, 6);
 const WORLD_FACTS_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// One `entity_types` row: the `EntityType.Builder` values that define one
 /// registration. Field-for-field the row `megu_client::visual_facts` parses, so
@@ -343,6 +341,8 @@ pub struct EntityTypeFacts {
 pub struct EntityRigFacts {
     /// One slot per protocol id; `None` where the artifact carries no row.
     rows: Vec<Option<EntityTypeFacts>>,
+    /// Descending `ExperienceOrb.getIcon()` XP thresholds from `vanilla_world_facts_1211.json`.
+    experience_orb_icon_thresholds: Vec<i32>,
     source: PathBuf,
 }
 impl EntityRigFacts {
@@ -432,10 +432,16 @@ impl EntityRigFacts {
                 None => {}
             }
         }
-        Ok(Self {
-            rows,
-            source: source.to_path_buf(),
-        })
+        let experience_orb_icon_thresholds = match document.get("experience_orb_icon_thresholds") {
+            Some(val) => val.as_array()
+                .ok_or_else(|| fail("experience_orb_icon_thresholds is not an array".to_owned()))?
+                .iter().map(|v| v.as_f64().filter(|n| n.fract() == 0.0 && *n > 0.0).map(|n| n as i32)
+                    .ok_or_else(|| fail("experience_orb_icon_thresholds invalid int".to_owned())))
+                .collect::<Result<Vec<_>, _>>()?,
+            None if extractor >= 6 => return Err(fail("v6 misses experience_orb_icon_thresholds".to_owned())),
+            None => Vec::new(),
+        };
+        Ok(Self { rows, experience_orb_icon_thresholds, source: source.to_path_buf() })
     }
     /// The row for one protocol-767 entity-type id.
     pub fn entity(&self, entity_type_id: u16) -> Option<&EntityTypeFacts> {
@@ -6930,24 +6936,11 @@ pub const EXPERIENCE_ORB_ALPHA: u8 = 128;
 /// an orb is visibly brighter than the block it floats in.
 pub const EXPERIENCE_ORB_LIGHT_BONUS: u8 = 7;
 
-/// `ExperienceOrb.getIcon()` (`btc.s()`) — the descending XP-value ladder that
-/// selects one of the sheet's eleven authored frames. Read straight off the
-/// bytecode (`sipush 2477` … `iconst_3`), and the same ladder the server's
-/// owning module pins (`src/xp_orbs.rs` `LADDER`), so the two cannot drift.
-///
-/// Debt: the ladder is the `getIcon` algorithm itself (it is a threshold
-/// chain, not a content table), but it still lives in code. The data path
-/// would be an `experience_orb_frames` section in
-/// `assets/vanilla_world_facts_1211.json`; that extractor
-/// (`tools/vanilla_world_facts.py`) is outside this module's ownership.
-const EXPERIENCE_ORB_ICON_THRESHOLDS: [i32; 10] = [2477, 1237, 617, 307, 149, 73, 37, 17, 7, 3];
-
-/// `ExperienceOrb.getIcon()`: the frame index `0..=10` for one orb value.
+/// `ExperienceOrb.getIcon()`: frame `0..=N` from `vanilla_world_facts_1211.json`.
 pub fn experience_orb_icon(value: i32) -> u8 {
-    for (index, threshold) in EXPERIENCE_ORB_ICON_THRESHOLDS.iter().enumerate() {
-        if value >= *threshold {
-            return (10 - index) as u8;
-        }
+    let Some(thresholds) = entity_rig_facts().map(|f| f.experience_orb_icon_thresholds.as_slice()) else { return 0; };
+    for (index, &threshold) in thresholds.iter().enumerate() {
+        if value >= threshold { return (thresholds.len() - index) as u8; }
     }
     0
 }

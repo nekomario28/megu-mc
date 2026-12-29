@@ -28,8 +28,7 @@ use crate::audio_qol::{AudioLimiter, SoundAdmission, SoundKey};
 use crate::cli::CliConfig;
 use crate::crash_reporter::ReportEnv;
 use crate::kinetic_sync::{
-    CHANNEL_CREATE_KINETIC_SYNC, CHANNEL_CREATE_KINETIC_UPDATE, KineticSyncRecord,
-    KineticSyncStore, decode_kinetic_sync_batch,
+    is_kinetic_channel_id, KineticSyncRecord, KineticSyncStore, decode_kinetic_sync_batch,
 };
 use crate::online_auth::OnlineAuthOptions;
 use crate::protocol::{
@@ -171,10 +170,7 @@ impl ClientSession {
     /// channels fail closed with `false` and leave session state untouched.
     pub fn handle_megu_custom_payload(&mut self, channel: &str, data: &[u8]) -> bool {
         self.instant_replay.push_packet(data);
-        if matches!(
-            channel,
-            CHANNEL_CREATE_KINETIC_SYNC | CHANNEL_CREATE_KINETIC_UPDATE
-        ) {
+        if is_kinetic_channel_id(channel) {
             return decode_kinetic_sync_batch(data)
                 .map(|batch| {
                     self.kinetic_sync.apply_batch(batch);
@@ -1882,7 +1878,7 @@ mod tests {
             payload.extend_from_slice(&value.to_be_bytes());
         }
         payload.push(1);
-        assert!(session.handle_megu_custom_payload(CHANNEL_CREATE_KINETIC_SYNC, &payload));
+        assert!(session.handle_megu_custom_payload("create:kinetic_sync_v1", &payload));
         assert_eq!(session.kinetic_node_at(17, 64, -1).unwrap().speed_rpm, 24.0);
         let (updates, removals) = session.drain_kinetic_updates();
         assert_eq!(updates.len(), 1);
@@ -1891,7 +1887,7 @@ mod tests {
         assert!(session.kinetic_node_at(17, 64, -1).is_none());
         assert_eq!(session.drain_kinetic_updates().1, vec![(17, 64, -1)]);
 
-        assert!(session.handle_megu_custom_payload(CHANNEL_CREATE_KINETIC_UPDATE, &payload));
+        assert!(session.handle_megu_custom_payload("create:kinetic_update_v1", &payload));
         session.handle_kinetic_chunk_unload(1, -1);
         assert_eq!(session.drain_kinetic_updates().1, vec![(17, 64, -1)]);
     }

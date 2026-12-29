@@ -1513,13 +1513,10 @@ const GAME_EVENT_FREQUENCY_COUNT: usize = 55;
 /// The only producer whose artifact is read as data (`src/datapack.rs` rejects
 /// any other `generated_by`), recorded in the header.
 const BEHAVIOUR_FACTS_GENERATOR: &str = "tools/block_behaviour_facts.py";
-/// Pinned extractor versions checked by the installer's runtime validators.
-/// Unit tests parse `EXTRACTOR_VERSION = N` from the embedded Python sources
-/// and assert exact equality so an extractor bump can never ship an installer
-/// that rejects its own generated output.
+/// Pinned extractor versions checked by runtime validators and unit tests.
 const BEHAVIOUR_FACTS_EXTRACTOR_VERSION: u64 = 8;
 const GRAPHICS_FACTS_EXTRACTOR_VERSION: u64 = 4;
-const WORLD_FACTS_EXTRACTOR_VERSION: u64 = 5;
+const WORLD_FACTS_EXTRACTOR_VERSION: u64 = 6;
 /// The `BLOCK_ENTITY_TYPE` registry size and the number of protocol states that
 /// carry a block-entity row in the pinned 1.21.1 build. `src/block_registry.rs`
 /// reads the same table, and a short one installs and silently drops block
@@ -3755,13 +3752,13 @@ fn world_facts_asset_valid(path: &Path) -> bool {
             return false;
         }
     }
-    let Some(variants) = finalise.get("tropical_fish_common_variants").and_then(Json::as_array)
-    else {
-        return false;
-    };
-    variants.len() == 22
+    let Some(variants) = finalise.get("tropical_fish_common_variants").and_then(Json::as_array) else { return false; };
+    let orb_ok = asset.get("experience_orb_icon_thresholds").and_then(Json::as_array).is_some_and(|a| a.len() == 10 && a.iter().all(|v| json_u64(v).is_some_and(|n| n > 0)));
+    let armor_ok = finalise.get("zombie_baby_odds").and_then(json_number).is_some_and(|v| v > 0.0 && v < 1.0)
+        && finalise.get("mob_armor_equipment").and_then(|a| a.get("slots")).and_then(Json::as_object).is_some_and(|s| s.len() == 4);
+    variants.len() == 22 && orb_ok && armor_ok
         && asset.get("obf").and_then(|table| table.as_object()).is_some()
-        && asset.get("derivation").and_then(Json::as_object).is_some()
+        && asset.get("derivation").and_then(|table| table.as_object()).is_some()
 }
 
 fn runtime_asset_file_valid(path: &Path, rel: &str) -> bool {
@@ -8148,7 +8145,7 @@ mod tests {
         let entity_ids = world_entity_ids();
         let mut out = String::from(
             "{\"format\":1,\"minecraft\":\"1.21.1\",\"generated_by\":\
-             \"tools/vanilla_world_facts.py\",\"extractor_version\":5,\"jar_sha1\":\"",
+             \"tools/vanilla_world_facts.py\",\"extractor_version\":6,\"jar_sha1\":\"",
         );
         out.push_str(VANILLA_CLIENT_JAR_SHA1);
         out.push_str("\",\"mappings_sha256\":\"");
@@ -8278,7 +8275,7 @@ mod tests {
         }
         out.push_str("],\"mobs\":{\"minecraft:zombie\":{\"baby_rule\":\"own_roll\",\"declaring_class\":\"net.minecraft.world.entity.Mob\",\"finalize_chain\":[{\"class\":\"net.minecraft.world.entity.Mob\",\"baby_rule\":\"own_roll\"}]}},\"tropical_fish_common_variants\":[");
         out.push_str(&vec!["0"; 22].join(","));
-        out.push_str("]},\"obf\":{},\"derivation\":{}}");
+        out.push_str("],\"zombie_baby_odds\":0.05,\"mob_armor_equipment\":{\"slots\":{\"head\":[],\"chest\":[],\"legs\":[],\"feet\":[]}}},\"experience_orb_icon_thresholds\":[2477,1237,617,307,149,73,37,17,7,3],\"obf\":{},\"derivation\":{}}");
         out
     }
 
@@ -9753,7 +9750,7 @@ mod tests {
             ),
             // Missing mob-variant family.
             world_good.replacen("\"mob_variants\"", "\"mob_variants_x\"", 1),
-            world_good.replacen("\"extractor_version\":5", "\"extractor_version\":4", 1),
+            world_good.replacen("\"extractor_version\":6", "\"extractor_version\":5", 1),
         ] {
             std::fs::write(&world, broken).unwrap();
             assert!(

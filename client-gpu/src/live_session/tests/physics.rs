@@ -556,7 +556,7 @@ fn kinetic_fallback_template_is_used_only_without_a_jar_block_model() {
         payload.extend_from_slice(&value.to_be_bytes());
     }
     payload.push(0);
-    live.apply_event(framed(CHANNEL_CREATE_KINETIC_SYNC, &payload))
+    live.apply_event(framed("create:kinetic_sync_v1", &payload))
         .unwrap();
 
     assert_eq!(live.kinetic_template_source_counts(), (0, 1));

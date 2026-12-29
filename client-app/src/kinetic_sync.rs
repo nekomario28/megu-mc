@@ -5,36 +5,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::protocol::WireReader;
 
-/// Canonical path suffixes for kinetic sync/update custom payload channels,
-/// matching any mod namespace that speaks the `KNT1` wire contract.
-pub const KINETIC_SYNC_CHANNEL_PATH: &str = "kinetic_sync_v1";
-pub const KINETIC_UPDATE_CHANNEL_PATH: &str = "kinetic_update_v1";
-
-/// Namespace-generic predicate: `true` when `channel` is `<namespace>:kinetic_sync_v1`
-/// or `<namespace>:kinetic_update_v1` with a valid non-empty namespace.
-pub fn is_kinetic_channel_id(channel: &str) -> bool {
-    let Some((namespace, path)) = channel.split_once(':') else {
-        return false;
-    };
-    !namespace.is_empty()
-        && matches!(path, KINETIC_SYNC_CHANNEL_PATH | KINETIC_UPDATE_CHANNEL_PATH)
-}
-
-/// Custom-payload channel the Create adapter streams kinetic snapshots on.
-///
-/// TODO(hardcode-guard): the `create:` namespace belongs to the adapter that
-/// owns Create's wire contract — `create-adapter::neoforge_wire` declares these
-/// same two ids — but `client-app` is platform tier and `create-adapter` is
-/// extras tier, so the dependency that would let this module *import* them is a
-/// layering rejection (`tools/layers.json`). The names are therefore repeated
-/// here as the client's dispatch keys. Retiring them needs either the channel
-/// ids moved down into a shared engine-tier constant (e.g. `proto`) or the mod
-/// sync handshake to hand this store its channel names at runtime; neither
-/// exists, so the pair stays as the build-time dispatch key, and
-/// `client-app/src/session.rs` uses these constants rather than literals.
-pub const CHANNEL_CREATE_KINETIC_SYNC: &str = "create:kinetic_sync_v1";
-/// Custom-payload channel Create streams per-tick kinetic deltas on.
-pub const CHANNEL_CREATE_KINETIC_UPDATE: &str = "create:kinetic_update_v1";
+/// Canonical kinetic sync/update channel path suffixes and namespace-generic
+/// matcher from engine-tier [`megu_proto::mod_wire`].
+pub use megu_proto::mod_wire::{
+    is_kinetic_channel_id, KINETIC_SYNC_CHANNEL_PATH, KINETIC_UPDATE_CHANNEL_PATH,
+};
 const MAX_RECORDS: usize = 4096;
 const MAX_PENDING_SNAPSHOTS: usize = 64;
 pub const KINETIC_BATCH_MAGIC: [u8; 4] = *b"KNT1";
@@ -521,8 +496,8 @@ mod tests {
     #[test]
     fn channel_dispatch_supports_arbitrary_namespaces_and_handshake_registration() {
         let mut store = KineticSyncStore::default();
-        assert!(store.accepts_channel(CHANNEL_CREATE_KINETIC_SYNC));
-        assert!(store.accepts_channel(CHANNEL_CREATE_KINETIC_UPDATE));
+        assert!(store.accepts_channel("create:kinetic_sync_v1"));
+        assert!(store.accepts_channel("create:kinetic_update_v1"));
         assert!(store.accepts_channel("zzzmod:kinetic_sync_v1"));
         assert!(store.accepts_channel("zzzmod:kinetic_update_v1"));
         assert!(!store.accepts_channel("zzzmod:unrelated"));

@@ -151,6 +151,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_px.add_argument("--crate", dest="crate_filter", default=None)
     p_px.add_argument("--limit", type=int, default=8)
     p_px.add_argument("--json", action="store_true")
+    p_px.add_argument("--strict-debt", action="store_true", help="Exit non-zero if any debt_markers exist")
     return ap
 
 
@@ -309,5 +310,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             crate_filter=args.crate_filter,
             limit=args.limit,
             as_json=args.json,
+            strict_debt=args.strict_debt,
         )
     return 1

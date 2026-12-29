@@ -977,45 +977,21 @@ pub(crate) fn decode_set_equipment(b: &[u8]) -> Option<(i32, Vec<(u8, Stack)>)> 
 //   `MAX_PICKUP_LOOT_CHANCE 0.55F`, `MAX_ENCHANTED_ARMOR_CHANCE 0.5F`,
 //   `MAX_ENCHANTED_WEAPON_CHANCE 0.25F`, `DEFAULT_EQUIPMENT_DROP_CHANCE 0.085F`.
 // * Per-class main-hand overrides, each called from its class's
-//   `finalizeSpawn`: `AbstractSkeleton` (`cjl`) bow, `Zombie` (`ckw`)
-//   `nextFloat() < (HARD ? 0.05F : 0.01F)` then `nextInt(3)` — `0` is the iron
-//   sword, `1..=2` the iron shovel, `Drowned` (`cjr`) `nextFloat() > 0.9F` then
-//   `nextInt(16) < 10` trident else fishing rod (and *no* `super` call, so no
-//   armour), `Vindicator` (`cks`) iron axe while `getCurrentRaid() == null`,
-//   `Pillager` (`ckg`) crossbow, `WitherSkeleton` (`cku`) stone sword,
-//   `ZombifiedPiglin` (`cky`) golden sword, `Piglin` (`cln`) adult
-//   `nextFloat() < 0.5F ? crossbow : golden sword` plus a golden armour set,
-//   `PiglinBrute` (`clq`) golden axe, `Vex` (`ckr`) iron sword.
-//
-// DEBT (AGENTS.md exception): the armour roll is not implemented and no natural
-// mob spawns with armour. Two facts are missing rather than misplaced: the tier
-// ladder (`Mob.getEquipmentForSlot`, `btp.a(Lbsy;I)Lcul;` — leather → golden →
-// chainmail → iron → diamond for the four `HUMANOID_ARMOR` slots) is a content
-// table with no datapack JSON, so it needs a `tools/mob_equipment_oracle.py`
-// oracle; and `DifficultyInstance.getSpecialMultiplier()` (`bqp.d()`) is the
-// clamped local difficulty over world day, per-chunk inhabited time and moon
-// phase, which this server does not model at all. The `super` call is likewise
-// what gives skeletons, zombies, adult piglins and vexes their armour — the
-// weapon rows below are their overrides only. [`note_mob_armor_spawn_debt`]
-// reports the gap once per process so the missing armour is never silent.
+#[path = "mob_spawn_armor.rs"]
+mod mob_spawn_armor;
+
 pub(crate) fn default_mob_equipment(entity_name: &str, difficulty: u8, roll: u64) -> EntityEquipment {
     let mut eq = EntityEquipment::default();
     let name = entity_name.trim_start_matches("minecraft:");
     let Some((weapon, calls_base_roll)) = mob_spawn_main_hand(name, difficulty, roll) else {
         return eq;
     };
-    // A class that calls `super.populateDefaultEquipmentSlots` also rolls armour
-    // in vanilla, and this build cannot: say so once instead of spawning a
-    // silently under-equipped mob.
     if calls_base_roll {
-        note_mob_armor_spawn_debt(name);
+        mob_spawn_armor::roll_mob_spawn_armor(&mut eq, difficulty, roll, name);
     }
     if let Some(item) = weapon {
         eq.set(EquipmentSlot::MainHand, (item, 1u8, Vec::new()));
     }
-    // `Drowned.finalizeSpawn`: after `Zombie.finalizeSpawn`, an empty offhand
-    // takes a nautilus shell on `nextFloat() < 0.03F` (the guaranteed-drop
-    // flag has no equipment field yet).
     if name == "drowned" && (roll >> 44) % 1_000 < 30 {
         if let Some(item) = cached_item_id!("nautilus_shell") {
             eq.set(EquipmentSlot::OffHand, (item, 1u8, Vec::new()));
@@ -1098,17 +1074,9 @@ fn mob_spawn_main_hand(name: &str, difficulty: u8, roll: u64) -> Option<(Option<
     }
 }
 
-/// One line per class per process for the missing armour roll (see the debt note
-/// above [`default_mob_equipment`]): a mob that spawned with a weapon and no
-/// armour must not look like a complete vanilla spawn.
 fn note_mob_armor_spawn_debt(class: &str) {
     if diag_note_once("mob_armor_spawn_debt", class, MAX_NOTICE_KEYS) {
-        eprintln!(
-            "megu-server: mob equipment: `{class}` spawned without the vanilla \
-             `Mob.populateDefaultEquipmentSlots` armour roll (no `getEquipmentForSlot` ladder \
-             oracle and no `DifficultyInstance.getSpecialMultiplier` model yet), so natural \
-             spawns carry their weapon only"
-        );
+        eprintln!("megu-server: mob equipment: `{class}` skipped armour roll (`vanilla_world_facts_1211.json` unavailable)");
     }
 }
 
@@ -2805,6 +2773,20 @@ mod workstations_and_mounts_tests {
             (0, 0, Vec::new())
         );
         assert_eq!(main("drowned", 3, 32 << 44), item("trident"));
+        // Vanilla `Mob.populateDefaultEquipmentSlots` armour roll from `vanilla_world_facts_1211.json`:
+        // across 512 Hard-difficulty zombie spawns, mobs roll vanilla armour pieces (always boots first).
+        let prev_diff = DIFFICULTY.swap(3, Ordering::Relaxed);
+        let prev_time = WORLD_TIME.swap(24_000 * 60, Ordering::Relaxed);
+        let mut armored = 0usize;
+        for seed in 0u64..512 {
+            let eq = default_mob_equipment("zombie", 3, seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            if eq.get(EquipmentSlot::Feet).1 > 0 {
+                armored += 1;
+            }
+        }
+        DIFFICULTY.store(prev_diff, Ordering::Relaxed);
+        WORLD_TIME.store(prev_time, Ordering::Relaxed);
+        assert!(armored > 0 && armored < 256, "expected realistic vanilla armor spawns on Hard, got {armored}/512");
     }
 
     #[test]

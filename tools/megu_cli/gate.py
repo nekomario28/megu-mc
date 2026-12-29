@@ -76,6 +76,8 @@ def run_preflight(*, strict_fx: bool = False, as_json: bool = False) -> int:
         ("gui_xray", ["python3", "tools/gui_parity_xray.py", "--strict"]),
         ("feel_xray", ["python3", "tools/feel_parity_xray.py", "--strict"]),
         ("fx_xray", fx_cmd),
+        ("play_debt", ["python3", "tools/megu", "playability-xray", "--strict-debt"]),
+        ("world_pin", ["python3", "tools/vanilla_world_facts.py", "--verify-pin"]),
     ]
     t0 = time.monotonic()
     raw_results: dict[str, dict[str, Any]] = {}
@@ -165,6 +167,8 @@ def run_parallel_audits(idx: dict[str, Any]) -> tuple[bool, list[str]]:
         ("lock_nest", ["python3", "tools/lock_nest_audit.py"]),
         ("security", ["python3", "tools/security_invariants_audit.py"]),
         ("docs_link", ["python3", "tools/docs_link_audit.py"]),
+        ("play_debt", ["python3", "tools/megu", "playability-xray", "--strict-debt"]),
+        ("world_pin", ["python3", "tools/vanilla_world_facts.py", "--verify-pin"]),
     ]
     total = len(audits) + 2
     t0 = time.monotonic()

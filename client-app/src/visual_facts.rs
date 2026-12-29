@@ -2217,7 +2217,7 @@ pub const WORLD_GENERATOR: &str = "tools/vanilla_world_facts.py";
 /// Generator epoch this reader understands for the world-facts artifact. The
 /// extractor bumps it on a section shape change, so an artifact from another
 /// epoch fails closed instead of being misread.
-pub const SUPPORTED_WORLD_EXTRACTOR_VERSION: u64 = 5;
+pub const SUPPORTED_WORLD_EXTRACTOR_VERSION: u64 = 6;
 
 /// The four world sections this reader needs. Each must name its derivation in
 /// the artifact, exactly like the graphics sections do: the whole point of the
@@ -3720,7 +3720,7 @@ mod tests {
             (r#""format":1"#, r#""format":99"#),
             (MINECRAFT, "1.21.0"),
             (WORLD_GENERATOR, "tools/other.py"),
-            (r#""extractor_version":5"#, r#""extractor_version":99"#),
+            (r#""extractor_version":6"#, r#""extractor_version":99"#),
             // A section that lost its derivation tier.
             (r#""biome_visuals":"resource""#, r#""biome_visuals":"""#),
             // A section that is no longer present.

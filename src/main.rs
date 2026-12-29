@@ -3915,42 +3915,41 @@ fn finalize_spawn_baby_rules() -> &'static HashMap<String, FinalizeSpawnBabyRule
         let Some(root) = jparse(&bytes) else {
             return out;
         };
-        let Some(J::Obj(mobs)) = root.get("finalize_spawn").and_then(|fs| fs.get("mobs")) else {
-            return out;
-        };
+        let Some(fs) = root.get("finalize_spawn") else { return out; };
+        let zombie_baby_odds = fs.get("zombie_baby_odds").and_then(|v| match v {
+            J::Num(n) if *n > 0.0 && *n < 1.0 => Some(*n as f32),
+            _ => None,
+        });
+        let Some(J::Obj(mobs)) = fs.get("mobs") else { return out; };
         for (id, entry) in mobs {
-            if out.len() >= MAX_FINALIZE_SPAWN_BABY_RULES {
-                break;
-            }
-            let Some(J::Num(chance)) = entry.get("baby_chance") else {
-                continue;
-            };
+            if out.len() >= MAX_FINALIZE_SPAWN_BABY_RULES { break; }
             let rule = entry.get("baby_rule").map(J::str).unwrap_or("");
-            let min_group_index = match rule {
-                "flat_roll" => None,
-                "group_data" | "size_threshold" => match entry.get("min_group_index_for_baby") {
-                    Some(J::Num(idx)) if *idx >= 0.0 => Some(*idx as usize),
-                    _ => Some(1),
-                },
-                _ => continue,
-            };
             let bare = id.strip_prefix("minecraft:").unwrap_or(id);
-            out.insert(
-                bare.to_owned(),
-                FinalizeSpawnBabyRule {
-                    baby_chance: *chance as f32,
-                    min_group_index,
-                },
-            );
+            if let Some(J::Num(chance)) = entry.get("baby_chance") {
+                let min_group_index = match rule {
+                    "flat_roll" => None,
+                    "group_data" | "size_threshold" => match entry.get("min_group_index_for_baby") {
+                        Some(J::Num(idx)) if *idx >= 0.0 => Some(*idx as usize),
+                        _ => Some(1),
+                    },
+                    _ => continue,
+                };
+                out.insert(bare.to_owned(), FinalizeSpawnBabyRule { baby_chance: *chance as f32, min_group_index });
+            } else if rule == "own_roll" {
+                let is_zombie_family = matches!(entry.get("finalize_chain"), Some(J::Arr(steps)) if steps.iter().any(|s| s.get("class").map(J::str) == Some("net.minecraft.world.entity.monster.Zombie")));
+                if is_zombie_family {
+                    if let Some(odds) = zombie_baby_odds {
+                        out.insert(bare.to_owned(), FinalizeSpawnBabyRule { baby_chance: odds, min_group_index: None });
+                    }
+                }
+            }
         }
         out
     })
 }
 
-/// `AgeableMob.AgeableMobGroupData` and `finalizeSpawn` baby chance for a
-/// natural spawn, read from `assets/vanilla_world_facts_1211.json#finalize_spawn.mobs`
-/// with the non-`AgeableMob` `Zombie.getSpawnAsBabyOdds` override for `own_roll`
-/// undead mobs.
+/// `AgeableMob.AgeableMobGroupData`, `flat_roll`, and `Zombie.getSpawnAsBabyOdds`
+/// baby chance read from `assets/vanilla_world_facts_1211.json#finalize_spawn`.
 fn natural_baby_odds(short_name: &str, pack_index: usize) -> f32 {
     if let Some(rule) = finalize_spawn_baby_rules().get(short_name) {
         return match rule.min_group_index {
@@ -3959,18 +3958,7 @@ fn natural_baby_odds(short_name: &str, pack_index: usize) -> f32 {
             Some(_) => 0.0,
         };
     }
-    natural_baby_override_odds(short_name)
-}
-
-/// `Zombie.getSpawnAsBabyOdds` (`nextFloat() < 0.05F`, inherited by husk,
-/// drowned, zombie villager and zombified piglin), which `finalize_spawn.mobs`
-/// marks `baby_rule = "own_roll"` because the 5% constant lives in a helper
-/// method rather than `AgeableMobGroupData`.
-fn natural_baby_override_odds(short_name: &str) -> f32 {
-    match short_name {
-        "zombie" | "husk" | "drowned" | "zombie_villager" | "zombified_piglin" => 0.05,
-        _ => 0.0,
-    }
+    0.0
 }
 
 /// `Slime.finalizeSpawn` (`ckm.a`, inherited by `MagmaCube`): `size =

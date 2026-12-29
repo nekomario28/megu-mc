@@ -115,17 +115,37 @@ ASSET = ROOT / "assets/vanilla_world_facts_1211.json"
 PIN = ROOT / "tools/vanilla_world_facts.pin.json"
 PACK = ROOT / "datapacks/vanilla"
 EXTRACTOR = "tools/vanilla_world_facts.py"
-EXTRACTOR_VERSION = 5
+EXTRACTOR_VERSION = 6
 SCHEMA_FORMAT = 1
 MC_VERSION = "1.21.1"
 CLIENT_JAR_SHA1 = "30c73b1c5da787909b2f73340419fdf13b9def88"
 
-DEFAULT_JAR = Path(os.environ.get(
+def _first_existing_path(env_key, candidates):
+    if env_key in os.environ and os.environ[env_key]:
+        return Path(os.environ[env_key])
+    for cand in candidates:
+        p = Path(cand).expanduser()
+        if p.is_file():
+            return p
+    return Path(candidates[0]).expanduser()
+
+
+DEFAULT_JAR = _first_existing_path(
     "MEGU_VANILLA_CLIENT_JAR",
-    str(Path.home() / ".minecraft/versions/megu-1.21.1/megu-1.21.1.jar")))
-DEFAULT_MAPPINGS = Path(os.environ.get(
+    (
+        "~/.minecraft/versions/megu-1.21.1/megu-1.21.1.jar",
+        "/data/mcaudit/1.21.1.jar",
+        "~/.local/share/PrismLauncher/libraries/com/mojang/minecraft/1.21.1/minecraft-1.21.1-client.jar",
+    ),
+)
+DEFAULT_MAPPINGS = _first_existing_path(
     "MEGU_VANILLA_MAPPINGS",
-    str(Path.home() / ".cache/megu-audit/client-1.21.1.txt")))
+    (
+        "~/.cache/megu-audit/client-1.21.1.txt",
+        "~/.minecraft/megu-runtime/client-mappings-1.21.1.txt",
+        "/data/mcaudit/client-mappings-1.21.1.txt",
+    ),
+)
 
 ASSETS = "assets/minecraft/"
 TEXTURES = ASSETS + "textures/"
@@ -149,6 +169,10 @@ CLASSES = {
     "monster": "net.minecraft.world.entity.monster.Monster",
     "enemy": "net.minecraft.world.entity.monster.Enemy",
     "living_entity": "net.minecraft.world.entity.LivingEntity",
+    "experience_orb": "net.minecraft.world.entity.ExperienceOrb",
+    "zombie": "net.minecraft.world.entity.monster.Zombie",
+    "equipment_slot": "net.minecraft.world.entity.EquipmentSlot",
+    "difficulty": "net.minecraft.world.Difficulty",
     "sound_events": "net.minecraft.sounds.SoundEvents",
     "sound_source": "net.minecraft.sounds.SoundSource",
     "sound_type": "net.minecraft.world.level.block.SoundType",
@@ -255,6 +279,9 @@ EXPECTED = {
     "finalize_spawn_overrides": 46,
     "finalize_spawn_mobs": 82,
     "tropical_fish_common_variants": 22,
+    "experience_orb_icon_thresholds": 10,
+    "mob_armor_slots": 4,
+    "mob_armor_tiers": 5,
     # `entity_sounds` answers for every registered type; the row count is the
     # entity registry's own, so a moved hierarchy fails the same way
     # `entity_behaviour` does.
@@ -346,7 +373,12 @@ DERIVATION = {
                       "that type; the tropical fish triples are "
                       "TropicalFish.<clinit>'s COMMON_VARIANTS, packed with "
                       "TropicalFish$Pattern.<init>'s base shape and index and "
-                      "DyeColor.<init>'s dye id",
+                      "DyeColor.<init>'s dye id; mob_armor_equipment reads "
+                      "Mob.populateDefaultEquipmentSlots and Mob.getEquipmentForSlot "
+                      "through Mob$1.<clinit> and Items.<clinit>; zombie_baby_odds "
+                      "reads Zombie.getSpawnAsBabyOdds",
+    "experience_orb_icon_thresholds": "bytecode: descending XP-value thresholds in "
+                                      "ExperienceOrb.getIcon()I",
     "entity_sounds": "bytecode: every entity type's class chain resolved for "
                      "getSoundSource, getSoundVolume, getVoicePitch, "
                      "getAmbientSoundInterval, getAmbientSound, "
@@ -362,7 +394,7 @@ DERIVATION = {
 BYTECODE_SECTIONS = ("map_decorations", "entity_types", "mob_variants",
                      "entity_shadow_radii", "entity_default_textures",
                      "creative_tabs", "spawn_placements", "finalize_spawn",
-                     "entity_sounds")
+                     "experience_orb_icon_thresholds", "entity_sounds")
 
 LOAD_KINDS = ("aload", "iload", "fload", "lload", "dload")
 STORE_KINDS = ("astore", "istore", "fstore", "lstore", "dstore")
@@ -3105,6 +3137,195 @@ def spawn_baby_facts(bytecode, mappings, obf, klass, where):
     return rules
 
 
+def experience_orb_icon_thresholds(bytecode, mappings, obf):
+    """Extract the descending XP threshold ladder from `ExperienceOrb.getIcon()I`."""
+    klass = obf["experience_orb"]
+    member = mappings.method_obf(klass, "getIcon")
+    bodies = [body for printed, body in bytecode.methods(klass).items()
+              if printed.split("(")[0].split()[-1] == member
+              and signature_descriptor(printed) == "()I"]
+    if len(bodies) != 1:
+        fail(f"ExperienceOrb.getIcon: expected 1 body, found {len(bodies)}")
+    instructions = list(bodies[0])
+    thresholds = []
+    for index in range(1, len(instructions)):
+        opcode, _ = instructions[index]
+        if opcode != "if_icmplt":
+            continue
+        value = pushed_value(instructions[index - 1])
+        if value is None or value[0] != "int":
+            fail(f"ExperienceOrb.getIcon: unexpected threshold operand {instructions[index - 1]}")
+        thresholds.append(value[1])
+    if len(thresholds) != EXPECTED["experience_orb_icon_thresholds"]:
+        fail(f"ExperienceOrb.getIcon: {len(thresholds)} thresholds, "
+             f"expected {EXPECTED['experience_orb_icon_thresholds']}")
+    if any(thresholds[i] <= thresholds[i + 1] for i in range(len(thresholds) - 1)):
+        fail(f"ExperienceOrb.getIcon: thresholds not strictly descending: {thresholds}")
+    return thresholds
+
+
+def zombie_baby_odds(bytecode, mappings, obf):
+    """Extract `Zombie.getSpawnAsBabyOdds(RandomSource)Z` float probability."""
+    klass = obf["zombie"]
+    member = mappings.method_obf(klass, "getSpawnAsBabyOdds")
+    sig = f"(L{obf['random_source']};)Z"
+    bodies = [body for printed, body in bytecode.methods(klass).items()
+              if printed.split("(")[0].split()[-1] == member
+              and signature_descriptor(printed) == sig]
+    if len(bodies) != 1:
+        fail(f"Zombie.getSpawnAsBabyOdds: expected 1 body, found {len(bodies)}")
+    instructions = list(bodies[0])
+    for index in range(len(instructions) - 2):
+        value = pushed_value(instructions[index])
+        if value is not None and value[0] == "float" and instructions[index + 1][0] in ("fcmpg", "fcmpl"):
+            return round(float(value[1]), 6)
+    fail("Zombie.getSpawnAsBabyOdds: float odds constant not found")
+
+
+def mob_armor_equipment(bytecode, mappings, obf):
+    """Extract `Mob.populateDefaultEquipmentSlots` probabilities and `Mob.getEquipmentForSlot` tier table."""
+    mob_cls = obf["mob"]
+    eq_cls = obf["equipment_slot"]
+    diff_cls = obf["difficulty"]
+    item_cls = obf["item"]
+    items_cls = obf["items"]
+    resolve_item = registry_resolver(bytecode, mappings, obf)
+
+    # 1. Probabilities & tier roll constants from `Mob.populateDefaultEquipmentSlots`.
+    pop_member = mappings.method_obf(mob_cls, "populateDefaultEquipmentSlots")
+    pop_sig = f"(L{obf['random_source']};L{obf['difficulty_instance']};)V"
+    pop_bodies = [body for printed, body in bytecode.methods(mob_cls).items()
+                  if printed.split("(")[0].split()[-1] == pop_member
+                  and signature_descriptor(printed) == pop_sig]
+    if len(pop_bodies) != 1:
+        fail(f"Mob.populateDefaultEquipmentSlots: expected 1 body, found {len(pop_bodies)}")
+    p_ins = list(pop_bodies[0])
+    base_chance = None
+    initial_tier_bound = None
+    stop_chance_hard = None
+    stop_chance_normal = None
+    upgrade_chances = []
+    hard_field = next((obf_f for obf_f, names in mappings.fields.get(diff_cls, {}).items()
+                       if "HARD" in names), None)
+    if hard_field is None:
+        fail("Difficulty.HARD field not found in mappings")
+    for i, (op, operand) in enumerate(p_ins):
+        if base_chance is None and op == "fmul" and i >= 3:
+            for back in (3, 2, 1):
+                val = pushed_value(p_ins[i - back])
+                if val is not None and val[0] == "float":
+                    base_chance = round(float(val[1]), 6)
+                    break
+        if initial_tier_bound is None and op.startswith("invoke") and i >= 1:
+            ref = call_ref(operand, mob_cls)
+            if ref is not None and ref[0] == obf["random_source"] and ref[2] == "(I)I":
+                val = pushed_value(p_ins[i - 1])
+                if val is not None and val[0] == "int":
+                    initial_tier_bound = val[1]
+        if stop_chance_hard is None and op == "getstatic":
+            fref = field_ref(operand, mob_cls)
+            if fref is not None and fref[0] == diff_cls and fref[1] == hard_field:
+                floats = []
+                for j in range(i + 1, min(i + 8, len(p_ins))):
+                    val = pushed_value(p_ins[j])
+                    if val is not None and val[0] == "float":
+                        floats.append(round(float(val[1]), 6))
+                if len(floats) >= 2:
+                    stop_chance_hard, stop_chance_normal = floats[0], floats[1]
+        if op == "iinc" and operand.strip().startswith("3,") and i >= 3:
+            val = pushed_value(p_ins[i - 3])
+            if val is not None and val[0] == "float":
+                upgrade_chances.append(round(float(val[1]), 6))
+    if (base_chance is None or initial_tier_bound is None
+            or stop_chance_hard is None or stop_chance_normal is None
+            or not upgrade_chances or len(set(upgrade_chances)) != 1):
+        fail(f"Mob.populateDefaultEquipmentSlots: incomplete constants: "
+             f"base={base_chance} bound={initial_tier_bound} hard={stop_chance_hard} "
+             f"normal={stop_chance_normal} upgrades={upgrade_chances}")
+
+    # 2. Switch-case -> EquipmentSlot mapping from `Mob$1.<clinit>`.
+    switch_cls = f"{mob_cls}$1"
+    s_ins = list(static_body(bytecode, switch_cls, "Mob$1"))
+    eq_field_names = {obf_f: names[0].lower()
+                      for obf_f, names in mappings.fields.get(eq_cls, {}).items() if names}
+    case_to_slot = {}
+    for i in range(len(s_ins) - 3):
+        if s_ins[i][0] == "getstatic" and s_ins[i + 3][0] == "iastore":
+            fref = field_ref(s_ins[i][1], switch_cls)
+            cval = pushed_value(s_ins[i + 2])
+            if (fref is not None and fref[0] == eq_cls and fref[1] in eq_field_names
+                    and cval is not None and cval[0] == "int"):
+                case_to_slot[cval[1]] = eq_field_names[fref[1]]
+    if len(case_to_slot) != EXPECTED["mob_armor_slots"]:
+        fail(f"Mob$1 switch map: found {len(case_to_slot)} slots ({case_to_slot}), "
+             f"expected {EXPECTED['mob_armor_slots']}")
+
+    # 3. Tier -> item table from `Mob.getEquipmentForSlot(EquipmentSlot, int)Item`.
+    # Parse raw javap text directly so the multi-line `tableswitch` block is preserved.
+    get_member = mappings.method_obf(mob_cls, "getEquipmentForSlot")
+    raw_lines = bytecode.text(mob_cls).splitlines()
+    header_pat = re.compile(rf"\b{re.escape(item_cls)}\s+{re.escape(get_member)}\s*\(\s*{re.escape(eq_cls)}\s*,\s*int\s*\)")
+    start_idx = next((idx for idx, line in enumerate(raw_lines) if header_pat.search(line)), None)
+    if start_idx is None:
+        fail(f"Mob.getEquipmentForSlot: header not found in javap output for {mob_cls}")
+    g_ins = []
+    ins_pat = re.compile(r"^\s*(\d+):\s+([a-z0-9_]+)(?:\s+(.*))?$")
+    for line in raw_lines[start_idx + 1:]:
+        if line and not line[0].isspace():
+            break
+        if line.strip().startswith("}") and not g_ins:
+            continue
+        m = ins_pat.match(line)
+        if m:
+            g_ins.append((m.group(2), (m.group(3) or "").strip()))
+        elif g_ins and line.strip() == "":
+            break
+    # Collect `(tier, item_id)` entries per switch block in case order 1..=4.
+    slot_tables = []
+    cur = {}
+    for i, (op, operand) in enumerate(g_ins):
+        if op == "getstatic" and i + 1 < len(g_ins) and g_ins[i + 1][0] == "areturn":
+            fref = field_ref(operand, mob_cls)
+            if fref is None or fref[0] != items_cls:
+                continue
+            if i >= 2 and g_ins[i - 1][0] == "ifne" and g_ins[i - 2][0] == "iload_1":
+                tier = 0
+                if cur:
+                    slot_tables.append(cur)
+                    cur = {}
+            elif i >= 3 and g_ins[i - 1][0] == "if_icmpne" and g_ins[i - 3][0] == "iload_1":
+                tval = pushed_value(g_ins[i - 2])
+                if tval is None or tval[0] != "int":
+                    fail(f"Mob.getEquipmentForSlot: unexpected tier constant {g_ins[i - 2]}")
+                tier = tval[1]
+            else:
+                fail(f"Mob.getEquipmentForSlot: unrecognized tier test before {operand}")
+            raw_id = resolve_item(items_cls, fref[1])
+            cur[tier] = raw_id if ":" in raw_id else f"minecraft:{raw_id}"
+    if cur:
+        slot_tables.append(cur)
+    if len(slot_tables) != EXPECTED["mob_armor_slots"]:
+        fail(f"Mob.getEquipmentForSlot: found {len(slot_tables)} slot blocks, "
+             f"expected {EXPECTED['mob_armor_slots']}")
+    slots = {}
+    for case_num, table in zip(sorted(case_to_slot), slot_tables):
+        slot_name = case_to_slot[case_num]
+        tiers = [table.get(t) for t in range(EXPECTED["mob_armor_tiers"])]
+        if any(item is None for item in tiers):
+            fail(f"Mob.getEquipmentForSlot: incomplete tiers for {slot_name}: {table}")
+        slots[slot_name] = tiers
+
+    return {
+        "base_chance": base_chance,
+        "initial_tier_bound": initial_tier_bound,
+        "stop_chance_hard": stop_chance_hard,
+        "stop_chance_normal": stop_chance_normal,
+        "tier_upgrade_chance": upgrade_chances[0],
+        "tier_upgrade_rolls": len(upgrade_chances),
+        "slots": slots,
+    }
+
+
 def finalize_spawn(bytecode, mappings, obf, types):
     """Every `finalizeSpawn` override and the baby rule each mob resolves to.
 
@@ -3176,6 +3397,8 @@ def finalize_spawn(bytecode, mappings, obf, types):
         "overrides": overrides,
         "mobs": mobs,
         "tropical_fish_common_variants": tropical_fish_variants(bytecode, obf),
+        "zombie_baby_odds": zombie_baby_odds(bytecode, mappings, obf),
+        "mob_armor_equipment": mob_armor_equipment(bytecode, mappings, obf),
     }
 
 
@@ -4889,6 +5112,8 @@ def build(jar_path, mappings_path, pack=None):
         facts["spawn_placements"] = spawn_placements(bytecode, mappings, obf,
                                                      identifiers)
         facts["finalize_spawn"] = finalize_spawn(bytecode, mappings, obf, types)
+        facts["experience_orb_icon_thresholds"] = experience_orb_icon_thresholds(
+            bytecode, mappings, obf)
         facts["entity_sounds"] = entity_sounds(bytecode, mappings, obf, types)
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -5290,6 +5515,32 @@ def validate(facts):
         if row["pattern_packed"] >> 8 > 11 or row["base_id"] > 15 \
                 or row["pattern_color_id"] > 15:
             fail(f"artifact tropical fish variant {row['pattern']} is out of range")
+    zb_odds = finalise.get("zombie_baby_odds")
+    if not isinstance(zb_odds, float) or not (0.0 < zb_odds < 1.0):
+        fail(f"artifact zombie_baby_odds out of range: {zb_odds}")
+    armor = finalise.get("mob_armor_equipment")
+    if not isinstance(armor, dict):
+        fail("artifact finalize_spawn misses mob_armor_equipment")
+    for key in ("base_chance", "stop_chance_hard", "stop_chance_normal", "tier_upgrade_chance"):
+        val = armor.get(key)
+        if not isinstance(val, float) or not (0.0 < val < 1.0):
+            fail(f"artifact mob_armor_equipment.{key} out of range: {val}")
+    if armor.get("initial_tier_bound") != 2 or armor.get("tier_upgrade_rolls") != 3:
+        fail(f"artifact mob_armor_equipment roll counts moved: {armor}")
+    armor_slots = armor.get("slots", {})
+    if sorted(armor_slots) != ["chest", "feet", "head", "legs"]:
+        fail(f"artifact mob_armor_equipment slots moved: {sorted(armor_slots)}")
+    for slot_name, tiers in armor_slots.items():
+        if len(tiers) != EXPECTED["mob_armor_tiers"] or any(
+                not isinstance(it, str) or not it.startswith("minecraft:") for it in tiers):
+            fail(f"artifact mob_armor_equipment.slots.{slot_name} invalid: {tiers}")
+    orb_thresholds = facts.get("experience_orb_icon_thresholds")
+    if (not isinstance(orb_thresholds, list)
+            or len(orb_thresholds) != EXPECTED["experience_orb_icon_thresholds"]
+            or any(not isinstance(v, int) or v <= 0 for v in orb_thresholds)
+            or any(orb_thresholds[i] <= orb_thresholds[i + 1]
+                   for i in range(len(orb_thresholds) - 1))):
+        fail(f"artifact experience_orb_icon_thresholds invalid: {orb_thresholds}")
     sounds = facts["entity_sounds"]
     sound_rows = sounds["types"]
     if len(sound_rows) != EXPECTED["entity_sounds"]:
@@ -5352,13 +5603,32 @@ def main(argv=None):
                         help="regenerate the local artifact and the tracked pin")
     parser.add_argument("--verify", action="store_true",
                         help="regenerate in memory and compare with the tracked artifact")
+    parser.add_argument("--verify-pin", action="store_true",
+                        help="fast (<10ms) pin manifest and local artifact sha256 verification")
     parser.add_argument("--allow-missing-oracle", action="store_true",
                         help="with --verify: pass when the bytecode tier could not run")
     parser.add_argument("--dump", metavar="SECTION", help="print one section and exit")
     args = parser.parse_args(argv)
-    if not (args.write or args.verify or args.dump):
-        parser.error("one of --write, --verify or --dump is required")
+    if not (args.write or args.verify or args.verify_pin or args.dump):
+        parser.error("one of --write, --verify, --verify-pin or --dump is required")
     try:
+        if args.verify_pin:
+            if not PIN.is_file():
+                fail(f"missing {PIN.relative_to(ROOT)}")
+            pinned = json.loads(PIN.read_text())
+            if pinned.get("extractor_version") != EXTRACTOR_VERSION:
+                fail(f"pin extractor_version={pinned.get('extractor_version')} != {EXTRACTOR_VERSION}")
+            if pinned.get("format") != SCHEMA_FORMAT or pinned.get("jar_sha1") != CLIENT_JAR_SHA1:
+                fail("pin metadata mismatches generator constants")
+            if ASSET.is_file():
+                actual_sha = sha256_file(ASSET)
+                if actual_sha != pinned.get("artifact_sha256"):
+                    fail(f"{ASSET.relative_to(ROOT)} sha256 mismatch vs {PIN.relative_to(ROOT)}; rerun --write")
+                validate(json.loads(ASSET.read_text()))
+                print(f"world_facts_pin: PASS (v{EXTRACTOR_VERSION}, sha256={actual_sha[:12]})")
+            else:
+                print(f"world_facts_pin: PASS (pin-only v{EXTRACTOR_VERSION}, local artifact absent)")
+            return 0
         if not args.jar.is_file():
             fail(f"missing client jar: {args.jar} (set MEGU_VANILLA_CLIENT_JAR)")
         mappings = None if args.no_mappings else args.mappings

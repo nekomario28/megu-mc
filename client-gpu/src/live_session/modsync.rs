@@ -306,10 +306,7 @@ impl LiveSession {
             }
             ClientCustomChannelEvent::Season(sync) => self.apply_season_sync(&sync),
             ClientCustomChannelEvent::Unknown { channel, payload }
-                if matches!(
-                    channel.as_str(),
-                    CHANNEL_CREATE_KINETIC_SYNC | CHANNEL_CREATE_KINETIC_UPDATE
-                ) =>
+                if is_kinetic_channel_id(channel.as_str()) =>
             {
                 self.ingest_kinetic_payload(&payload);
             }

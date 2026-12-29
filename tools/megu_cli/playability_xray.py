@@ -214,11 +214,16 @@ def run_playability_xray(
     crate_filter: str | None = None,
     limit: int = 8,
     as_json: bool = False,
+    strict_debt: bool = False,
 ) -> int:
     report = scan_playability(ROOT, crate_filter=crate_filter)
+    debt_count = report["counts"]["debt_markers"]
     if as_json:
         print(json.dumps(report, indent=2))
-        return 0
+        return 1 if (strict_debt and debt_count > 0) else 0
     for line in format_playability_report(report, limit=limit):
         print(line)
+    if strict_debt and debt_count > 0:
+        print(f"FAIL: playability-xray --strict-debt found {debt_count} debt marker(s)")
+        return 1
     return 0

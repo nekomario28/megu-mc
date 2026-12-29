@@ -1502,32 +1502,113 @@ fn registry_wire_entries(mut input: &[u8]) -> Option<Vec<(&str, &[u8])>> {
     input.is_empty().then_some(entries)
 }
 
+/// Per-registry NBT field-path type schema built from every vanilla reference
+/// payload of one synced registry (`0x07`), so a datapack adding a
+/// codec-optional field (for example `effects.particle` on a biome vanilla
+/// leaves particle-free) inherits the exact `NbtOps` wire tag from sibling
+/// entries without guessing.
+#[derive(Clone, Debug)]
+enum RegistryFieldSchema {
+    Compound(BTreeMap<nbt::NbtString, RegistryFieldSchema>),
+    List(u8, Option<Box<RegistryFieldSchema>>),
+    Leaf(nbt::Tag),
+}
+
+impl RegistryFieldSchema {
+    fn from_tag(tag: &nbt::Tag) -> Self {
+        match tag {
+            nbt::Tag::Compound(fields) => {
+                let mut map = BTreeMap::new();
+                for (key, value) in fields {
+                    map.insert(key.clone(), Self::from_tag(value));
+                }
+                Self::Compound(map)
+            }
+            nbt::Tag::List(kind, elems) => {
+                let mut elem_schema: Option<Self> = None;
+                for elem in elems {
+                    match &mut elem_schema {
+                        Some(existing) => existing.merge_tag(elem),
+                        None => elem_schema = Some(Self::from_tag(elem)),
+                    }
+                }
+                Self::List(*kind, elem_schema.map(Box::new))
+            }
+            other => Self::Leaf(other.clone()),
+        }
+    }
+
+    fn merge_tag(&mut self, tag: &nbt::Tag) {
+        match (self, tag) {
+            (Self::Compound(fields), nbt::Tag::Compound(other)) => {
+                for (key, value) in other {
+                    if let Some(existing) = fields.get_mut(key) {
+                        existing.merge_tag(value);
+                    } else {
+                        fields.insert(key.clone(), Self::from_tag(value));
+                    }
+                }
+            }
+            (Self::List(kind, elem_schema), nbt::Tag::List(other_kind, elems)) => {
+                if *kind == 0 && *other_kind != 0 {
+                    *kind = *other_kind;
+                }
+                for elem in elems {
+                    match elem_schema {
+                        Some(existing) => existing.merge_tag(elem),
+                        None => *elem_schema = Some(Box::new(Self::from_tag(elem))),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn field(&self, key: &nbt::NbtString) -> Option<&Self> {
+        match self {
+            Self::Compound(fields) => fields.get(key),
+            _ => None,
+        }
+    }
+}
+
+fn build_registry_field_schema(entries: &[(&str, Vec<u8>)]) -> Option<RegistryFieldSchema> {
+    let mut schema: Option<RegistryFieldSchema> = None;
+    for (_, payload) in entries {
+        let Some((&1, mut body)) = payload.split_first() else {
+            continue;
+        };
+        let Ok(tag) = nbt::read_network_nbt(&mut body) else {
+            continue;
+        };
+        match &mut schema {
+            Some(existing) => existing.merge_tag(&tag),
+            None => schema = Some(RegistryFieldSchema::from_tag(&tag)),
+        }
+    }
+    schema
+}
+
 /// One registry entry payload (`[has-data][network NBT]`) re-encoded against
-/// the reference payload the official server sent for the same registry entry.
+/// the reference payload the official server sent for the same registry entry
+/// and the per-registry field-path type schema merged from all sibling vanilla
+/// entries of that registry.
 ///
 /// Vanilla packs a synced registry with each element's codec bound to `NbtOps`
 /// (`RegistrySynchronization.packRegistry`), so a field's NBT tag *is* the
 /// codec's type — `Codec.FLOAT` writes TAG_Float (`ambient_light`,
 /// `temperature`, `downfall`, `particle.probability`), `Codec.LONG` writes
 /// TAG_Long (`fixed_time`) — and a JSON key the codec never declares is
-/// ignored. A datapack JSON object carries no types at all: `RegistryJson`
-/// has to guess from the literal, which writes a synced `0.95` as TAG_Double
-/// and `18000` as TAG_Int. The reference payload is the type oracle, so every
-/// field it declares keeps the reference tag and takes only its value from the
-/// overlay, and an overlay field the reference does not declare is dropped
-/// exactly as the codec would ignore it. A field the overlay omits keeps the
-/// reference value: an entry a pack did not touch is then the reference byte
-/// for byte, and a pack cannot unset a codec-optional field vanilla's own entry
-/// carried. Entries the reference does not define
-/// (a pack's own registry additions) keep the builder's JSON shape, which is
-/// the only shape available for them.
-///
-/// Debt: a pack that adds a field vanilla's own entry for that id did not carry
-/// (say `effects.particle` on a biome vanilla leaves particle-free) has no
-/// reference tag to inherit, so the field is dropped and named in the log
-/// instead of being typed from a guess. Giving it a type needs a per-registry
-/// field-path type index built from every reference payload of the registry.
-fn overlay_registry_entry(reference: &[u8], overlay: &[u8], entry: &str) -> Option<Vec<u8>> {
+/// ignored. A field the pack adds that this specific vanilla entry omitted
+/// inherits its NBT type from `registry_schema` when another vanilla entry in
+/// the same registry declares that field path; truly unknown fields are logged
+/// and dropped rather than guessed.
+fn overlay_registry_entry(
+    reference: &[u8],
+    overlay: &[u8],
+    registry_schema: Option<&RegistryFieldSchema>,
+    entry: &str,
+) -> Option<Vec<u8>> {
     let (Some((&1, reference_body)), Some((&1, overlay_body))) =
         (reference.split_first(), overlay.split_first())
     else {
@@ -1539,7 +1620,13 @@ fn overlay_registry_entry(reference: &[u8], overlay: &[u8], entry: &str) -> Opti
     let mut input = overlay_body;
     let overlay_tag = nbt::read_network_nbt(&mut input).ok()?;
     let mut undeclared = Vec::new();
-    let merged = overlay_onto_reference(&reference_tag, &overlay_tag, entry, &mut undeclared);
+    let merged = overlay_onto_reference(
+        &reference_tag,
+        &overlay_tag,
+        registry_schema,
+        entry,
+        &mut undeclared,
+    );
     if !undeclared.is_empty() {
         eprintln!(
             "[spine] registry overlay for {entry} supplies fields the vanilla payload does not declare: {undeclared:?}"
@@ -1568,36 +1655,7 @@ fn nbt_number(value: &nbt::Tag) -> Option<f64> {
     }
 }
 
-/// `overlay`'s values carried in `reference`'s NBT types. Overlay fields the
-/// reference does not declare are appended to `undeclared` (`trail/field`), so
-/// a caller can report a pack field it could not type instead of dropping it
-/// silently.
-fn overlay_onto_reference(
-    reference: &nbt::Tag,
-    overlay: &nbt::Tag,
-    trail: &str,
-    undeclared: &mut Vec<String>,
-) -> nbt::Tag {
-    if let (nbt::Tag::Compound(base), nbt::Tag::Compound(over)) = (reference, overlay) {
-        let mut out = base.clone();
-        for (key, value) in over {
-            let path = format!("{trail}/{}", key.to_utf8().unwrap_or_default());
-            match base.get(key) {
-                Some(existing) => {
-                    out.insert(
-                        key.clone(),
-                        overlay_onto_reference(existing, value, &path, undeclared),
-                    );
-                }
-                None => undeclared.push(path),
-            }
-        }
-        return nbt::Tag::Compound(out);
-    }
-    // JSON has no byte/int/long array syntax. As with scalar numbers, the
-    // reference payload owns the container type while the overlay owns the
-    // values; vanilla uses integer arrays for block-position offsets in
-    // `frost_walker` even though the datapack JSON writes ordinary lists.
+fn coerce_leaf_tag(reference: &nbt::Tag, overlay: &nbt::Tag) -> nbt::Tag {
     if let (nbt::Tag::ByteArray(_), nbt::Tag::List(_, over)) = (reference, overlay) {
         let values: Option<Vec<u8>> = over.iter().map(|v| nbt_number(v).map(|n| n as i8 as u8)).collect();
         if let Some(values) = values {
@@ -1616,25 +1674,6 @@ fn overlay_onto_reference(
             return nbt::Tag::LongArray(values);
         }
     }
-    if let (nbt::Tag::List(kind, base), nbt::Tag::List(_, over)) = (reference, overlay) {
-        if base.len() == over.len() {
-            // Datapack JSON cannot express the difference between float and
-            // double lists (both are decimal literals), so the element kind
-            // cannot be part of the match. The reference list owns the wire
-            // type and each element coerces through the same numeric rule as
-            // a scalar field; `wind_burst`'s lookup values are the load-bearing
-            // vanilla case (`1.2`/`2.2` are float32 in the codec).
-            return nbt::Tag::List(
-                *kind,
-                base.iter()
-                    .zip(over)
-                    .map(|(existing, value)| {
-                        overlay_onto_reference(existing, value, trail, undeclared)
-                    })
-                    .collect(),
-            );
-        }
-    }
     let Some(number) = nbt_number(overlay) else {
         return overlay.clone();
     };
@@ -1647,6 +1686,100 @@ fn overlay_onto_reference(
         nbt::Tag::Double(_) => nbt::Tag::Double(number.to_bits()),
         _ => overlay.clone(),
     }
+}
+
+fn coerce_to_schema(
+    schema: &RegistryFieldSchema,
+    overlay: &nbt::Tag,
+    trail: &str,
+    undeclared: &mut Vec<String>,
+) -> nbt::Tag {
+    match (schema, overlay) {
+        (RegistryFieldSchema::Compound(fields), nbt::Tag::Compound(over)) => {
+            let mut out = BTreeMap::new();
+            for (key, value) in over {
+                let path = format!("{trail}/{}", key.to_utf8().unwrap_or_default());
+                match fields.get(key) {
+                    Some(field_schema) => {
+                        out.insert(
+                            key.clone(),
+                            coerce_to_schema(field_schema, value, &path, undeclared),
+                        );
+                    }
+                    None => undeclared.push(path),
+                }
+            }
+            nbt::Tag::Compound(out)
+        }
+        (RegistryFieldSchema::List(kind, elem_schema), nbt::Tag::List(over_kind, over)) => {
+            let target_kind = if *kind != 0 { *kind } else { *over_kind };
+            let items = over
+                .iter()
+                .map(|value| match elem_schema {
+                    Some(es) => coerce_to_schema(es, value, trail, undeclared),
+                    None => value.clone(),
+                })
+                .collect();
+            nbt::Tag::List(target_kind, items)
+        }
+        (RegistryFieldSchema::Leaf(reference), over) => coerce_leaf_tag(reference, over),
+        _ => overlay.clone(),
+    }
+}
+
+/// `overlay`'s values carried in `reference`'s NBT types, falling back to the
+/// per-registry `schema` for codec-optional fields omitted by this specific
+/// vanilla entry. Fields absent from both are appended to `undeclared`.
+fn overlay_onto_reference(
+    reference: &nbt::Tag,
+    overlay: &nbt::Tag,
+    schema: Option<&RegistryFieldSchema>,
+    trail: &str,
+    undeclared: &mut Vec<String>,
+) -> nbt::Tag {
+    if let (nbt::Tag::Compound(base), nbt::Tag::Compound(over)) = (reference, overlay) {
+        let mut out = base.clone();
+        for (key, value) in over {
+            let path = format!("{trail}/{}", key.to_utf8().unwrap_or_default());
+            let child_schema = schema.and_then(|s| s.field(key));
+            match base.get(key) {
+                Some(existing) => {
+                    out.insert(
+                        key.clone(),
+                        overlay_onto_reference(existing, value, child_schema, &path, undeclared),
+                    );
+                }
+                None => match child_schema {
+                    Some(field_schema) => {
+                        out.insert(
+                            key.clone(),
+                            coerce_to_schema(field_schema, value, &path, undeclared),
+                        );
+                    }
+                    None => undeclared.push(path),
+                },
+            }
+        }
+        return nbt::Tag::Compound(out);
+    }
+    if let (nbt::Tag::List(kind, base), nbt::Tag::List(_, over)) = (reference, overlay) {
+        if base.len() == over.len() {
+            let elem_schema = match schema {
+                Some(RegistryFieldSchema::List(_, es)) => es.as_deref(),
+                _ => None,
+            };
+            return nbt::Tag::List(
+                *kind,
+                base.iter()
+                    .zip(over)
+                    .map(|(existing, value)| {
+                        overlay_onto_reference(existing, value, elem_schema, trail, undeclared)
+                    })
+                    .collect(),
+            );
+        }
+    }
+    coerce_leaf_tag(reference, overlay)
 }
 
 fn merge_registry_overlays(config: &mut [(i64, Vec<u8>)], overlays: &[Vec<u8>]) -> Option<()> {
@@ -1667,9 +1800,15 @@ fn merge_registry_overlays(config: &mut [(i64, Vec<u8>)], overlays: &[Vec<u8>]) 
             .into_iter()
             .map(|(id, payload)| (id, payload.to_vec()))
             .collect();
+        let schema = build_registry_field_schema(&ordered);
         for (id, payload) in &mut ordered {
             if let Some(replacement) = overrides.remove(id) {
-                let Some(merged) = overlay_registry_entry(payload.as_slice(), replacement, id)
+                let Some(merged) = overlay_registry_entry(
+                    payload.as_slice(),
+                    replacement,
+                    schema.as_ref(),
+                    id,
+                )
                 else {
                     eprintln!(
                         "[spine] registry overlay for {name}/{} does not decode against the reference payload",
