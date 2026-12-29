@@ -1,0 +1,14 @@
+{
+  "notes": "Pinned 2-core (taskset -c 0,1) low-spec performance guardrails on dev-fast profile (measured at commit 8307f3cc1). Generous headroom avoids host-load flakiness while catching real algorithmic regressions.",
+  "client_2core_dev_fast": {
+    "section_vis_scan_us": { "ref": 6.04, "max": 18.0 },
+    "lod_4x4_us": { "ref": 21.30, "max": 45.0 },
+    "lod_16x16_us": { "ref": 23.61, "max": 48.0 },
+    "s4_upload_evict_us": { "ref": 4606.59, "max": 6800.0 }
+  },
+  "server_2core_dev_fast": {
+    "min_tps": 19.5,
+    "max_avg_work_ms": 10.0,
+    "max_over_budget": 3
+  }
+}

@@ -1,0 +1,382 @@
+"""Diff-aware intelligent verification gate + Audit #9 (world_tx_audit)."""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import hashlib
+import json
+import os
+import subprocess
+import time
+from pathlib import Path
+from typing import Any
+
+from .index import ROOT, load_or_update_index
+
+LOG_PATH = Path("/data/tmp/megu-gate.log")
+SHA256_PARITY = {
+    8: ("428cfa4f5da7cfe029855552c81643f7a541d788aca4231beb4632bceb79ba0d", 25_165_824),
+    16: ("ebec0e925b84bcd243dd8294a9a370d886ad53d9fe46ba8b574ba55453354633", 100_663_296),
+    32: ("f4339a5d4fdc9009a7f2ffd8a5b09a849c859d6724e6376df3bc8dc6ae11cba4", 402_653_184),
+}
+
+# Sealed production world().write*/insert/remove/clear owners.
+WORLD_TX_ALLOWED_FILES = {
+    "src/world/world_write_funnel.rs",
+    "src/persistence/save_service.rs",
+    "sim/src/world_overlay.rs",
+}
+
+# Temporary grandfathered prod sites (to be retired to 0 in Wave E2).
+WORLD_TX_GRANDFATHERED: dict[str, int] = {}
+
+
+def run_cmd(cmd: list[str], timeout_s: int = 120, env: dict[str, str] | None = None) -> tuple[int, str, float]:
+    t0 = time.monotonic()
+    proc = subprocess.run(
+        ["timeout", "-k", "3", str(timeout_s)] + cmd,
+        cwd=ROOT,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    return proc.returncode, proc.stdout, time.monotonic() - t0
+
+
+def audit_world_tx(idx: dict[str, Any]) -> tuple[bool, list[str], list[dict[str, Any]]]:
+    """Audit #9: verify zero production bypasses of the sealed world write funnel."""
+    bypasses: list[dict[str, Any]] = []
+    funnel_count = 0
+    test_count = 0
+    for rel, meta in sorted(idx["files"].items()):
+        if not rel.startswith("src/"):
+            continue
+        for w in meta.get("world_writes", []):
+            if w["is_test"] or meta["is_test_file"]:
+                test_count += 1
+                continue
+            if rel in WORLD_TX_ALLOWED_FILES:
+                funnel_count += 1
+            else:
+                bypasses.append({"file": rel, **w})
+
+    lines = [
+        f"world_tx_audit: funnel={funnel_count}, prod_bypasses={len(bypasses)}, test_only={test_count}"
+    ]
+    for b in bypasses[:20]:
+        lines.append(f"  BYPASS {b['file']}:{b['line']} ({b['method']}): {b['text']}")
+    return len(bypasses) == 0, lines, bypasses
+
+
+def run_parallel_audits(idx: dict[str, Any]) -> tuple[bool, list[str]]:
+    audits = [
+        ("file_size", ["python3", "tools/file_size_ratchet.py"]),
+        ("debt", ["bash", "tools/debt_ratchet.sh"]),
+        ("defect", ["python3", "tools/general_defect_audit.py", "--strict"]),
+        ("hardcode", ["python3", "tools/hardcode_guard_audit.py"]),
+        ("payload", ["python3", "tools/payload_wiring_audit.py", "--strict"]),
+        ("cfg_fork", ["python3", "tools/cfg_fork_audit.py"]),
+        ("layers", ["python3", "tools/check_layers.py", "tiers"]),
+        ("lock_nest", ["python3", "tools/lock_nest_audit.py"]),
+    ]
+    t0 = time.monotonic()
+    ok = True
+    failed: list[str] = []
+
+    wtx_ok, wtx_lines, _ = audit_world_tx(idx)
+    if not wtx_ok:
+        ok = False
+        failed.append("FAIL [world_tx]:\n" + "\n".join(wtx_lines[:10]))
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        futs = {ex.submit(run_cmd, cmd, 60): name for name, cmd in audits}
+        for fut in as_completed(futs):
+            name = futs[fut]
+            rc, out, _ = fut.result()
+            if rc != 0:
+                ok = False
+                tail = "\n".join(out.strip().splitlines()[-8:])
+                failed.append(f"FAIL [{name}]:\n{tail}")
+    dt = time.monotonic() - t0
+    if ok:
+        return True, [f"AUDITS 9/9 PASS ({dt:.1f}s parallel, world_tx=0 bypasses)"]
+    return False, failed
+
+
+def detect_changed_files() -> list[str]:
+    changed: set[str] = set()
+    for cmd in (
+        ["git", "diff", "--name-only", "HEAD"],
+        ["git", "diff", "--name-only", "--cached"],
+        ["git", "ls-files", "--others", "--exclude-standard"],
+    ):
+        p = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+        if p.returncode == 0:
+            for l in p.stdout.splitlines():
+                if l.strip():
+                    changed.add(l.strip())
+    return sorted(changed)
+
+
+def crate_map_from_cargo() -> tuple[dict[str, str], dict[str, set[str]]]:
+    """Return (dir_prefix -> crate_name, crate_name -> direct+transitive workspace dependents)."""
+    raw = subprocess.check_output(
+        ["cargo", "metadata", "--no-deps", "--format-version", "1"], cwd=ROOT, text=True
+    )
+    meta = json.loads(raw)
+    dir_to_crate: dict[str, str] = {}
+    ws_names = {p["name"] for p in meta["packages"]}
+    rev_deps: dict[str, set[str]] = {n: set() for n in ws_names}
+    for p in meta["packages"]:
+        manifest_dir = Path(p["manifest_path"]).parent.relative_to(ROOT).as_posix()
+        prefix = "src" if manifest_dir == "." else manifest_dir
+        dir_to_crate[prefix] = p["name"]
+        for dep in p["dependencies"]:
+            if dep["name"] in ws_names:
+                rev_deps[dep["name"]].add(p["name"])
+    # Transitive closure
+    trans: dict[str, set[str]] = {}
+    for n in ws_names:
+        seen = set()
+        stack = list(rev_deps[n])
+        while stack:
+            cur = stack.pop()
+            if cur not in seen:
+                seen.add(cur)
+                stack.extend(rev_deps.get(cur, ()))
+        trans[n] = seen
+    return dir_to_crate, trans
+
+
+def plan_changed_scope(idx: dict[str, Any], changed: list[str]) -> tuple[list[str], bool, list[str]]:
+    """Map changed files -> (lib_crates_to_test, need_megu_bin, server_test_filters)."""
+    dir_to_crate, trans = crate_map_from_cargo()
+    touched_crates: set[str] = set()
+    server_filters: set[str] = set()
+    for rel in changed:
+        if not rel.endswith(".rs") and not rel.endswith("Cargo.toml"):
+            continue
+        matched = None
+        for prefix, cname in sorted(dir_to_crate.items(), key=lambda kv: -len(kv[0])):
+            if rel == prefix or rel.startswith(prefix + "/") or (prefix == "src" and rel == "Cargo.toml"):
+                matched = cname
+                break
+        if matched:
+            touched_crates.add(matched)
+            if matched == "megu" and rel in idx["files"]:
+                stem = Path(rel).stem
+                if stem not in ("main", "lib", "mod"):
+                    server_filters.add(stem)
+                for t in idx["files"][rel].get("tests", []):
+                    first_mod = t["name"].split("::")[0]
+                    if first_mod:
+                        server_filters.add(first_mod)
+
+    need_megu = "megu" in touched_crates or any("megu" in trans.get(c, ()) for c in touched_crates)
+    lib_crates = sorted(c for c in touched_crates if c != "megu")
+    if need_megu and not server_filters:
+        server_filters = {"persistence_tests", "main_rs_ops_tests"}
+    elif need_megu:
+        server_filters.add("persistence_tests")
+    return lib_crates, need_megu, sorted(server_filters)[:12]
+
+
+def _extract_json_errors(raw: str, limit: int = 3) -> list[str]:
+    errs: list[str] = []
+    for l in raw.splitlines():
+        if not l.startswith("{"):
+            continue
+        try:
+            o = json.loads(l)
+        except Exception:
+            continue
+        if o.get("reason") == "compiler-message" and o["message"]["level"] == "error":
+            errs.append(o["message"]["rendered"].strip())
+            if len(errs) >= limit:
+                break
+    return errs
+
+
+def _count_json_warnings(raw: str) -> int:
+    n = 0
+    for l in raw.splitlines():
+        if not l.startswith("{"):
+            continue
+        try:
+            o = json.loads(l)
+        except Exception:
+            continue
+        if o.get("reason") == "compiler-message" and o["message"]["level"] == "warning":
+            n += 1
+    return n
+
+
+def build_megu_and_tests(env: dict[str, str], check_mod_suite: bool) -> tuple[bool, str, str, list[str]]:
+    logs: list[str] = []
+    rc, out, dt = run_cmd(["cargo", "build", "--profile", "dev-fast", "--bin", "megu", "--message-format=json"], 300, env)
+    bin_exe = ""
+    for l in out.splitlines():
+        if l.startswith("{"):
+            o = json.loads(l)
+            if o.get("reason") == "compiler-artifact" and o.get("target", {}).get("name") == "megu" and not o.get("profile", {}).get("test"):
+                bin_exe = o.get("executable") or bin_exe
+    warns = _count_json_warnings(out)
+    if rc != 0 or warns > 0 or not bin_exe:
+        LOG_PATH.write_text(out, encoding="utf-8")
+        return False, "", "", [f"FAIL build bin rc={rc} warns={warns} (see {LOG_PATH})"] + _extract_json_errors(out)
+    logs.append(f"BUILD bin: OK 0 warn ({dt:.1f}s)")
+
+    if check_mod_suite:
+        rc2, out2, dt2 = run_cmd(["cargo", "check", "--profile", "dev-fast", "--bin", "megu", "--features", "mod-suite", "--message-format=json"], 240, env)
+        w2 = _count_json_warnings(out2)
+        if rc2 != 0 or w2 > 0:
+            LOG_PATH.write_text(out2, encoding="utf-8")
+            return False, "", "", [f"FAIL mod-suite rc={rc2} warns={w2} (see {LOG_PATH})"] + _extract_json_errors(out2)
+        logs.append(f"CHECK mod-suite: OK 0 warn ({dt2:.1f}s)")
+
+    rc3, out3, dt3 = run_cmd(["cargo", "test", "--profile", "dev-fast", "--bin", "megu", "--no-run", "--message-format=json"], 300, env)
+    test_exe = ""
+    for l in out3.splitlines():
+        if l.startswith("{"):
+            o = json.loads(l)
+            if o.get("reason") == "compiler-artifact" and o.get("target", {}).get("name") == "megu" and o.get("profile", {}).get("test"):
+                test_exe = o.get("executable") or test_exe
+    w3 = _count_json_warnings(out3)
+    if rc3 != 0 or w3 > 0 or not test_exe:
+        LOG_PATH.write_text(out3, encoding="utf-8")
+        return False, "", "", [f"FAIL build tests rc={rc3} warns={w3} (see {LOG_PATH})"] + _extract_json_errors(out3)
+    logs.append(f"BUILD tests: OK 0 warn ({dt3:.1f}s)")
+    return True, bin_exe, test_exe, logs
+
+
+def verify_parity(bin_exe: str, env: dict[str, str], sizes: list[int]) -> tuple[bool, list[str]]:
+    logs: list[str] = []
+    for n in sizes:
+        exp_sha, exp_bytes = SHA256_PARITY[n]
+        dump_path = Path(f"/data/tmp/megu-gate-{n}x{n}.bin")
+        dump_path.unlink(missing_ok=True)
+        p_env = env.copy()
+        p_env.update({
+            "MEGU_SEED": "4242",
+            "MEGU_M3_JOBS": "14",
+            "MEGU_POP_JOBS": "14",
+            "MEGU_WG_PROFILE": "0",
+            "MEGU_WG_DUMP_N": str(n),
+            "MEGU_WG_DUMP": str(dump_path),
+        })
+        rc, _, dt = run_cmd([bin_exe], 180, p_env)
+        if rc != 0 or not dump_path.exists():
+            return False, logs + [f"FAIL parity {n}x{n}: rc={rc}"]
+        sz = dump_path.stat().st_size
+        h = hashlib.sha256(dump_path.read_bytes()).hexdigest()
+        dump_path.unlink(missing_ok=True)
+        if h != exp_sha or sz != exp_bytes:
+            return False, logs + [f"FAIL parity {n}x{n}: sha={h} size={sz} (exp {exp_sha} / {exp_bytes})"]
+        logs.append(f"PARITY {n}x{n}: EXACT ({sz} B, {dt:.1f}s)")
+    return True, logs
+
+
+def cleanup_test_junk() -> None:
+    for junk in ("level.dat", "level.dat_old", "level.dat_new", "world_session.lock"):
+        p = ROOT / junk
+        if p.exists():
+            p.unlink()
+
+
+def run_gate(
+    *,
+    changed: bool = False,
+    full: bool = False,
+    audits_only: bool = False,
+    filters: list[str] | None = None,
+    crates: list[str] | None = None,
+    skip_mod_suite: bool = False,
+    skip_parity: bool = False,
+    skip_qa: bool = False,
+) -> int:
+    idx, _ = load_or_update_index()
+    ok, msgs = run_parallel_audits(idx)
+    for m in msgs:
+        print(m)
+    if not ok or audits_only:
+        return 0 if ok else 1
+
+    env = os.environ.copy()
+    env.setdefault("TMPDIR", "/data/tmp")
+    env.setdefault("CARGO_TARGET_DIR", "/data/tmp/megu-stepD-target")
+    env.pop("MEGU_WG_PROFILE", None)
+
+    need_megu = True
+    target_crates = list(crates or [])
+    target_filters = list(filters or [])
+
+    if full:
+        dir_to_crate, _ = crate_map_from_cargo()
+        target_crates = sorted(c for c in dir_to_crate.values() if c != "megu")
+        if not target_filters:
+            target_filters = ["persistence_tests", "main_rs_ops_tests", "mineshaft_runtime_tests"]
+    elif changed:
+        diff_files = detect_changed_files()
+        auto_crates, need_megu, auto_filters = plan_changed_scope(idx, diff_files)
+        target_crates = sorted(set(target_crates) | set(auto_crates))
+        if not target_filters:
+            target_filters = auto_filters
+        print(f"SCOPE (--changed): {len(diff_files)} files -> crates={target_crates}, megu={need_megu}, filters={target_filters}")
+        if not target_crates and not need_megu:
+            print("MEGU_GATE: ALL PASS (no Rust crates modified)")
+            return 0
+    elif not target_filters:
+        target_filters = ["persistence_tests", "main_rs_ops_tests"]
+
+    # 1. Workspace library crates first (fast fail!)
+    for crate in target_crates:
+        rc, out, dt = run_cmd(
+            ["cargo", "test", "--profile", "dev-fast", "-p", crate, "--lib", "--", "--test-threads=4"],
+            180,
+            env,
+        )
+        summary = next((l for l in reversed(out.splitlines()) if "test result:" in l), f"rc={rc}")
+        warns = sum(1 for l in out.splitlines() if l.startswith("warning:"))
+        print(f"CRATE [{crate}]: {summary} warn={warns} ({dt:.1f}s)")
+        if rc != 0 or warns > 0:
+            LOG_PATH.write_text(out, encoding="utf-8")
+            print("\n".join(out.splitlines()[-20:]))
+            return 1
+
+    # 2. Root megu binary + tests + parity + live QA
+    if need_megu:
+        ok, bin_exe, test_exe, msgs = build_megu_and_tests(env, not skip_mod_suite)
+        for m in msgs:
+            print(m)
+        if not ok:
+            return 1
+
+        for pat in target_filters:
+            rc, out, dt = run_cmd([test_exe, pat, "--test-threads=1"], 120, env)
+            summary = next((l for l in reversed(out.splitlines()) if "test result:" in l), f"rc={rc}")
+            print(f"TEST [{pat}]: {summary} ({dt:.1f}s)")
+            if rc != 0:
+                LOG_PATH.write_text(out, encoding="utf-8")
+                print("\n".join(out.splitlines()[-20:]))
+                cleanup_test_junk()
+                return 1
+        cleanup_test_junk()
+
+        if not skip_parity:
+            sizes = [8, 16, 32] if full else [8]
+            pok, plogs = verify_parity(bin_exe, env, sizes)
+            for l in plogs:
+                print(l)
+            if not pok:
+                return 1
+
+        if not skip_qa:
+            rc, out, dt = run_cmd(["python3", "tools/live_invariants_qa.py", "--server-bin", bin_exe], 60, env)
+            last = next((l for l in reversed(out.splitlines()) if "live_invariants_qa:" in l), f"rc={rc}")
+            print(f"QA: {last} ({dt:.1f}s)")
+            if rc != 0:
+                print("\n".join(out.splitlines()[-15:]))
+                return 1
+
+    print("MEGU_GATE: ALL PASS")
+    return 0

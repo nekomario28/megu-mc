@@ -26,6 +26,7 @@ logs/
 /scratch/
 /evidence/**/scratch/
 /evidence/**/tmp/
+/.megu-index/
 
 # ---- local world / saves written by the server ---------------------------------------------
 # The server writes ./world_overlay.bin (+ .tmp while writing and .bak, the retained previous save),

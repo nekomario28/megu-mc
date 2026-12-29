@@ -1,0 +1,122 @@
+"""Compiler-grade audit, OnceLock/WorldTx diagnostics, and machine-applicable rustc fixer."""
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import subprocess
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
+
+from .gate import WORLD_TX_ALLOWED_FILES, audit_world_tx
+from .index import ROOT, compute_extract_plan, load_or_update_index
+
+
+def classify_oncelock(rel: str, item: dict[str, Any]) -> str:
+    sig = item["sig"]
+    if any(k in sig for k in ("StoresRoot", "WorldStore", "RuntimeStore", "SideStore", "SessionStore", "DomainStores", "BlockEntityStore", "EquineStores", "RaidStores", "VillagerStores", "DerivedChunkCaches", "AnvilImportStore", "DatapackReloadStore", "ServerAdminStore", "ServerDiagnosticsStore", "MapChunkCacheShards", "BandStore", "SectionStore", "PublishedEmittersStore", "PortalStates", "QuiescentRandomTickCache")):
+        return "domain-root"
+    if any(k in sig for k in ("Atomic", "Cache", "CACHE", "FALLBACK")):
+        return "cache/atomic"
+    return "leaf-mutex"
+
+
+def audit_oncelocks(idx: dict[str, Any]) -> tuple[int, list[str]]:
+    by_cat: dict[str, list[tuple[str, dict[str, Any]]]] = defaultdict(list)
+    for rel, meta in sorted(idx["files"].items()):
+        if not rel.startswith("src/") or meta["is_test_file"]:
+            continue
+        for o in meta.get("mut_oncelocks", []):
+            by_cat[classify_oncelock(rel, o)].append((rel, o))
+
+    total = sum(len(v) for v in by_cat.values())
+    lines = [
+        f"=== ONCELOCK AUDIT (non-test src/): total={total} "
+        f"[domain-root={len(by_cat['domain-root'])}, leaf-mutex={len(by_cat['leaf-mutex'])}, cache/atomic={len(by_cat['cache/atomic'])}] ==="
+    ]
+    for cat in ("leaf-mutex", "cache/atomic", "domain-root"):
+        lines.append(f"  -- {cat} ({len(by_cat[cat])}) --")
+        for rel, o in by_cat[cat]:
+            lines.append(f"    {rel}:{o['line']}  {o['name']}  | {o['sig'][:90]}")
+    return 0, lines
+
+
+def run_rustc_machine_fix(cargo_cmd: str, apply: bool = False) -> tuple[int, list[str]]:
+    """Run a cargo check/build command with --message-format=json and apply MachineApplicable fixes."""
+    parts = shlex.split(cargo_cmd)
+    if "--message-format=json" not in parts:
+        parts.append("--message-format=json")
+    env = os.environ.copy()
+    env.setdefault("TMPDIR", "/data/tmp")
+    env.setdefault("CARGO_TARGET_DIR", "/data/tmp/megu-stepD-target")
+    proc = subprocess.run(parts, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+    # Collect non-overlapping byte-span replacements per file
+    edits_by_file: dict[str, list[tuple[int, int, str, str]]] = defaultdict(list)
+    for line in proc.stdout.splitlines():
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        if obj.get("reason") != "compiler-message":
+            continue
+        msg = obj["message"]
+        for child in msg.get("children", []):
+            for sp in child.get("spans", []):
+                if sp.get("suggestion_applicability") == "MachineApplicable" and sp.get("suggested_replacement") is not None:
+                    edits_by_file[sp["file_name"]].append(
+                        (sp["byte_start"], sp["byte_end"], sp["suggested_replacement"], msg.get("message", ""))
+                    )
+
+    lines = [f"rustc-fix: cargo rc={proc.returncode}, candidate files={len(edits_by_file)} (apply={apply})"]
+    total_applied = 0
+    for fpath, raw_edits in sorted(edits_by_file.items()):
+        # Deduplicate & sort descending by byte_start, skip overlaps
+        uniq = sorted(set(raw_edits), key=lambda e: (e[0], e[1]), reverse=True)
+        chosen: list[tuple[int, int, str, str]] = []
+        last_start = 1 << 60
+        for s, e, rep, reason in uniq:
+            if e <= last_start:
+                chosen.append((s, e, rep, reason))
+                last_start = s
+        lines.append(f"  {fpath}: {len(chosen)} edit(s)")
+        if apply and chosen:
+            full = ROOT / fpath
+            raw_bytes = full.read_bytes()
+            for s, e, rep, _ in chosen:
+                raw_bytes = raw_bytes[:s] + rep.encode("utf-8") + raw_bytes[e:]
+            full.write_bytes(raw_bytes)
+            total_applied += len(chosen)
+    if apply:
+        lines.append(f"rustc-fix: applied {total_applied} machine-applicable edit(s)")
+    return 0, lines
+
+
+def run_refactor(args: Any) -> int:
+    idx, _ = load_or_update_index()
+    op = args.op
+    if op == "audit-world-writes":
+        ok, lines, _ = audit_world_tx(idx)
+        for l in lines:
+            print(l)
+        print(f"  allowed funnel files: {sorted(WORLD_TX_ALLOWED_FILES)}")
+        return 0 if (ok or not args.strict) else 1
+    if op == "audit-oncelocks":
+        rc, lines = audit_oncelocks(idx)
+        for l in lines:
+            print(l)
+        return rc
+    if op == "check-extract":
+        for l in compute_extract_plan(idx, target=args.path, top_n=15):
+            print(l)
+        return 0
+    if op == "rustc-fix":
+        rc, lines = run_rustc_machine_fix(args.cargo_cmd, apply=args.apply)
+        for l in lines:
+            print(l)
+        return rc
+    print(f"unknown refactor op: {op}")
+    return 1
