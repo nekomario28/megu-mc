@@ -4,17 +4,20 @@ from __future__ import annotations
 import argparse
 from typing import Sequence
 
-from .gate import run_gate
+from .autofix import compute_test_map, run_fix, run_ship
+from .extract_v2 import format_preflight_report, preflight_extract
+from .gate import detect_changed_files, run_gate
 from .index import compute_extract_plan, load_or_update_index, locate_symbols, slice_target
 from .oracle import run_catalog, run_doctor, run_oracle
 from .perf import run_perf
+from .ratify import run_ratify
 from .refactor import run_refactor
 
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="tools/megu",
-        description="Megu unified engineering control plane (index, locate, slice, extract-plan, gate, refactor, perf, oracle, catalog, doctor).",
+        description="Megu unified engineering control plane (index, locate, slice, extract-plan, test-map, gate, fix, ratify, ship, refactor, perf, oracle, catalog, doctor).",
     )
     sub = ap.add_subparsers(dest="subcmd", required=True)
 
@@ -35,21 +38,41 @@ def build_parser() -> argparse.ArgumentParser:
     p_ep.add_argument("target", nargs="?")
     p_ep.add_argument("--top", type=int, default=15)
 
-    p_gate = sub.add_parser("gate", help="Diff-aware or full verification gate (9 parallel audits + 0-warn builds + tests + parity + QA)")
+    p_tm = sub.add_parser("test-map", help="Map changed or given .rs files to targeted crates and megu test filters")
+    p_tm.add_argument("files", nargs="*")
+
+    p_rat = sub.add_parser("ratify", help="Tighten downward ratchets (debt_ratchet, file_size, cfg_fork)")
+    p_rat.add_argument("--apply", action="store_true")
+
+    p_fix = sub.add_parser("fix", help="Run cargo check JSON and apply MachineApplicable rustc fixes")
+    p_fix.add_argument("--crates", nargs="*")
+    p_fix.add_argument("--profile", default="dev-iter")
+    p_fix.add_argument("--dry-run", action="store_true")
+    p_fix.add_argument("--max-passes", type=int, default=2)
+
+    p_ship = sub.add_parser("ship", help="Guard forbidden files, DCO commit, and push origin main")
+    p_ship.add_argument("message")
+    p_ship.add_argument("--dry-run", action="store_true")
+    p_ship.add_argument("--clean-tmp", action="store_true")
+
+    p_gate = sub.add_parser("gate", help="Diff-aware or full verification gate (10 parallel audits + 2-phase 0-warn builds + tests + parity + QA)")
     p_gate.add_argument("--changed", action="store_true", help="Auto-detect affected crates & test filters from git diff")
     p_gate.add_argument("--full", action="store_true", help="Full 20-crate + 8/16/32 parity + live QA gate")
     p_gate.add_argument("--audits-only", action="store_true")
     p_gate.add_argument("--filters", nargs="*")
     p_gate.add_argument("--crates", nargs="*")
+    p_gate.add_argument("--profile", choices=["dev-iter", "dev-fast"], default=None)
+    p_gate.add_argument("--skip-tests-build", action="store_true")
     p_gate.add_argument("--skip-mod-suite", action="store_true")
     p_gate.add_argument("--skip-parity", action="store_true")
     p_gate.add_argument("--skip-qa", action="store_true")
 
     p_ref = sub.add_parser("refactor", help="Architectural audits & compiler-guided mechanical refactors")
-    p_ref.add_argument("op", choices=["audit-world-writes", "audit-oncelocks", "check-extract", "prep-extract", "rustc-fix"])
+    p_ref.add_argument("op", choices=["audit-world-writes", "audit-oncelocks", "check-extract", "prep-extract", "preflight-extract", "rustc-fix"])
     p_ref.add_argument("--strict", action="store_true")
     p_ref.add_argument("--path", default=None)
     p_ref.add_argument("--dst", default=None)
+    p_ref.add_argument("--split-tests-over", type=int, default=2200)
     p_ref.add_argument("--strip-world-guard", action="store_true")
     p_ref.add_argument("--cargo-cmd", default="cargo check --profile dev-fast --bin megu")
     p_ref.add_argument("--apply", action="store_true")
@@ -101,6 +124,28 @@ def main(argv: Sequence[str] | None = None) -> int:
         for l in compute_extract_plan(idx, target=args.target, top_n=args.top):
             print(l)
         return 0
+    if sc == "test-map":
+        idx, _ = load_or_update_index()
+        files = args.files if args.files else detect_changed_files()
+        tmap = compute_test_map(idx, files)
+        print(f"crates: {', '.join(tmap['crates']) if tmap['crates'] else '(none)'}")
+        print(f"skip_megu: {tmap['skip_megu']}")
+        print(f"megu_filters: {', '.join(tmap['megu_filters']) if tmap['megu_filters'] else '(none)'}")
+        return 0
+    if sc == "ratify":
+        rc, lines = run_ratify(apply=args.apply)
+        for l in lines:
+            print(l)
+        return rc
+    if sc == "fix":
+        return run_fix(
+            crates=args.crates,
+            profile=args.profile,
+            apply=not args.dry_run,
+            max_passes=args.max_passes,
+        )
+    if sc == "ship":
+        return run_ship(message=args.message, dry_run=args.dry_run, clean_tmp=args.clean_tmp)
     if sc == "gate":
         return run_gate(
             changed=args.changed,
@@ -108,11 +153,25 @@ def main(argv: Sequence[str] | None = None) -> int:
             audits_only=args.audits_only,
             filters=args.filters,
             crates=args.crates,
+            profile=args.profile,
+            skip_tests_build=args.skip_tests_build,
             skip_mod_suite=args.skip_mod_suite,
             skip_parity=args.skip_parity,
             skip_qa=args.skip_qa,
         )
     if sc == "refactor":
+        if args.op == "preflight-extract":
+            if not args.path or not args.dst:
+                print("preflight-extract requires --path <src> --dst <dst_crate_dir>")
+                return 2
+            report = preflight_extract(
+                args.path,
+                args.dst,
+                split_tests_over=args.split_tests_over,
+            )
+            for l in format_preflight_report(report):
+                print(l)
+            return 0 if report.get("exists") else 1
         return run_refactor(args)
     if sc == "perf":
         if not (args.client or args.server or args.worldgen or args.all):

@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .autofix import check_forbidden_files, compute_test_map
 from .index import ROOT, load_or_update_index
 
 LOG_PATH = Path("/data/tmp/megu-gate.log")
@@ -88,6 +89,11 @@ def run_parallel_audits(idx: dict[str, Any]) -> tuple[bool, list[str]]:
         ok = False
         failed.append("FAIL [world_tx]:\n" + "\n".join(wtx_lines[:10]))
 
+    forbidden = check_forbidden_files(detect_changed_files())
+    if forbidden:
+        ok = False
+        failed.append("FAIL [forbidden_files]:\n  " + "\n  ".join(forbidden[:10]))
+
     with ThreadPoolExecutor(max_workers=8) as ex:
         futs = {ex.submit(run_cmd, cmd, 60): name for name, cmd in audits}
         for fut in as_completed(futs):
@@ -99,7 +105,7 @@ def run_parallel_audits(idx: dict[str, Any]) -> tuple[bool, list[str]]:
                 failed.append(f"FAIL [{name}]:\n{tail}")
     dt = time.monotonic() - t0
     if ok:
-        return True, [f"AUDITS 9/9 PASS ({dt:.1f}s parallel, world_tx=0 bypasses)"]
+        return True, [f"AUDITS 10/10 PASS ({dt:.1f}s parallel, world_tx=0 bypasses, forbidden=0)"]
     return False, failed
 
 
@@ -214,41 +220,98 @@ def _count_json_warnings(raw: str) -> int:
     return n
 
 
-def build_megu_and_tests(env: dict[str, str], check_mod_suite: bool) -> tuple[bool, str, str, list[str]]:
-    logs: list[str] = []
-    rc, out, dt = run_cmd(["cargo", "build", "--profile", "dev-fast", "--bin", "megu", "--message-format=json"], 300, env)
-    bin_exe = ""
-    for l in out.splitlines():
-        if l.startswith("{"):
-            o = json.loads(l)
-            if o.get("reason") == "compiler-artifact" and o.get("target", {}).get("name") == "megu" and not o.get("profile", {}).get("test"):
-                bin_exe = o.get("executable") or bin_exe
-    warns = _count_json_warnings(out)
-    if rc != 0 or warns > 0 or not bin_exe:
-        LOG_PATH.write_text(out, encoding="utf-8")
-        return False, "", "", [f"FAIL build bin rc={rc} warns={warns} (see {LOG_PATH})"] + _extract_json_errors(out)
-    logs.append(f"BUILD bin: OK 0 warn ({dt:.1f}s)")
+def _run_cargo_offline(cmd: list[str], timeout_s: int, env: dict[str, str]) -> tuple[int, str, float]:
+    """Run a cargo command with --offline, retrying once online only if a crate is missing."""
+    rc, out, dt = run_cmd(cmd, timeout_s, env)
+    if rc != 0 and "--offline" in cmd:
+        low = out.lower()
+        if any(
+            tok in low
+            for tok in ("cannot resolve", "no matching package", "failed to get", "not available offline", "attempting to download")
+        ):
+            retry_cmd = [a for a in cmd if a != "--offline"]
+            rc2, out2, dt2 = run_cmd(retry_cmd, timeout_s, env)
+            return rc2, out2, dt + dt2
+    return rc, out, dt
 
+
+def build_megu_and_tests(
+    env: dict[str, str],
+    check_mod_suite: bool,
+    profile: str = "dev-fast",
+    skip_tests_build: bool = False,
+    need_bin: bool = True,
+) -> tuple[bool, str, str, list[str]]:
+    """True 2-phase fail-fast build: cargo check (bin+tests+mod-suite) before LLVM codegen/link."""
+    logs: list[str] = []
+
+    # Phase 1a: fast type/borrow/warning check for both bin and tests before linking.
+    rc_chk, out_chk, dt_chk = _run_cargo_offline(
+        ["cargo", "check", "--profile", profile, "--offline", "--bin", "megu", "--tests", "--message-format=json"],
+        240,
+        env,
+    )
+    w_chk = _count_json_warnings(out_chk)
+    if rc_chk != 0 or w_chk > 0:
+        LOG_PATH.write_text(out_chk, encoding="utf-8")
+        return False, "", "", [f"FAIL check bin+tests ({profile}) rc={rc_chk} warns={w_chk} (see {LOG_PATH})"] + _extract_json_errors(out_chk)
+    logs.append(f"CHECK bin+tests ({profile}): OK 0 warn ({dt_chk:.1f}s)")
+
+    # Phase 1b: mod-suite feature check before paying for LLVM codegen/link.
     if check_mod_suite:
-        rc2, out2, dt2 = run_cmd(["cargo", "check", "--profile", "dev-fast", "--bin", "megu", "--features", "mod-suite", "--message-format=json"], 240, env)
+        rc2, out2, dt2 = _run_cargo_offline(
+            ["cargo", "check", "--profile", profile, "--offline", "--bin", "megu", "--features", "mod-suite", "--message-format=json"],
+            240,
+            env,
+        )
         w2 = _count_json_warnings(out2)
         if rc2 != 0 or w2 > 0:
             LOG_PATH.write_text(out2, encoding="utf-8")
-            return False, "", "", [f"FAIL mod-suite rc={rc2} warns={w2} (see {LOG_PATH})"] + _extract_json_errors(out2)
-        logs.append(f"CHECK mod-suite: OK 0 warn ({dt2:.1f}s)")
+            return False, "", "", [f"FAIL mod-suite ({profile}) rc={rc2} warns={w2} (see {LOG_PATH})"] + _extract_json_errors(out2)
+        logs.append(f"CHECK mod-suite ({profile}): OK 0 warn ({dt2:.1f}s)")
 
-    rc3, out3, dt3 = run_cmd(["cargo", "test", "--profile", "dev-fast", "--bin", "megu", "--no-run", "--message-format=json"], 300, env)
+    # Phase 2a: build server binary (skipped if neither parity nor QA needs it).
+    bin_exe = ""
+    if need_bin:
+        rc, out, dt = _run_cargo_offline(
+            ["cargo", "build", "--profile", profile, "--offline", "--bin", "megu", "--message-format=json"],
+            300,
+            env,
+        )
+        for l in out.splitlines():
+            if l.startswith("{"):
+                o = json.loads(l)
+                if o.get("reason") == "compiler-artifact" and o.get("target", {}).get("name") == "megu" and not o.get("profile", {}).get("test"):
+                    bin_exe = o.get("executable") or bin_exe
+        warns = _count_json_warnings(out)
+        if rc != 0 or warns > 0 or not bin_exe:
+            LOG_PATH.write_text(out, encoding="utf-8")
+            return False, "", "", [f"FAIL build bin ({profile}) rc={rc} warns={warns} (see {LOG_PATH})"] + _extract_json_errors(out)
+        logs.append(f"BUILD bin ({profile}): OK 0 warn ({dt:.1f}s)")
+    else:
+        logs.append(f"BUILD bin ({profile}): SKIPPED (--skip-parity --skip-qa)")
+
+    # Phase 2b: build test harness binary unless skipped.
     test_exe = ""
-    for l in out3.splitlines():
-        if l.startswith("{"):
-            o = json.loads(l)
-            if o.get("reason") == "compiler-artifact" and o.get("target", {}).get("name") == "megu" and o.get("profile", {}).get("test"):
-                test_exe = o.get("executable") or test_exe
-    w3 = _count_json_warnings(out3)
-    if rc3 != 0 or w3 > 0 or not test_exe:
-        LOG_PATH.write_text(out3, encoding="utf-8")
-        return False, "", "", [f"FAIL build tests rc={rc3} warns={w3} (see {LOG_PATH})"] + _extract_json_errors(out3)
-    logs.append(f"BUILD tests: OK 0 warn ({dt3:.1f}s)")
+    if not skip_tests_build:
+        rc3, out3, dt3 = _run_cargo_offline(
+            ["cargo", "test", "--profile", profile, "--offline", "--bin", "megu", "--no-run", "--message-format=json"],
+            300,
+            env,
+        )
+        for l in out3.splitlines():
+            if l.startswith("{"):
+                o = json.loads(l)
+                if o.get("reason") == "compiler-artifact" and o.get("target", {}).get("name") == "megu" and o.get("profile", {}).get("test"):
+                    test_exe = o.get("executable") or test_exe
+        w3 = _count_json_warnings(out3)
+        if rc3 != 0 or w3 > 0 or not test_exe:
+            LOG_PATH.write_text(out3, encoding="utf-8")
+            return False, "", "", [f"FAIL build tests ({profile}) rc={rc3} warns={w3} (see {LOG_PATH})"] + _extract_json_errors(out3)
+        logs.append(f"BUILD tests ({profile}): OK 0 warn ({dt3:.1f}s)")
+    else:
+        logs.append(f"BUILD tests ({profile}): SKIPPED (--skip-tests-build)")
+
     return True, bin_exe, test_exe, logs
 
 
@@ -293,6 +356,8 @@ def run_gate(
     audits_only: bool = False,
     filters: list[str] | None = None,
     crates: list[str] | None = None,
+    profile: str | None = None,
+    skip_tests_build: bool = False,
     skip_mod_suite: bool = False,
     skip_parity: bool = False,
     skip_qa: bool = False,
@@ -303,6 +368,8 @@ def run_gate(
         print(m)
     if not ok or audits_only:
         return 0 if ok else 1
+
+    eff_profile = profile or ("dev-iter" if changed and not full else "dev-fast")
 
     env = os.environ.copy()
     env.setdefault("TMPDIR", "/data/tmp")
@@ -321,9 +388,10 @@ def run_gate(
     elif changed:
         diff_files = detect_changed_files()
         auto_crates, need_megu, auto_filters = plan_changed_scope(idx, diff_files)
+        tmap = compute_test_map(idx, diff_files)
         target_crates = sorted(set(target_crates) | set(auto_crates))
         if not target_filters:
-            target_filters = auto_filters
+            target_filters = sorted(set(auto_filters) | set(tmap["megu_filters"]))[:12]
         print(f"SCOPE (--changed): {len(diff_files)} files -> crates={target_crates}, megu={need_megu}, filters={target_filters}")
         if not target_crates and not need_megu:
             print("MEGU_GATE: ALL PASS (no Rust crates modified)")
@@ -331,10 +399,13 @@ def run_gate(
     elif not target_filters:
         target_filters = ["persistence_tests", "main_rs_ops_tests"]
 
+    if target_crates or need_megu:
+        print(f"PROFILE: {eff_profile}")
+
     # 1. Workspace library crates first (fast fail!)
     for crate in target_crates:
-        rc, out, dt = run_cmd(
-            ["cargo", "test", "--profile", "dev-fast", "-p", crate, "--lib", "--", "--test-threads=4"],
+        rc, out, dt = _run_cargo_offline(
+            ["cargo", "test", "--profile", eff_profile, "--offline", "-p", crate, "--lib", "--", "--test-threads=4"],
             180,
             env,
         )
@@ -348,22 +419,29 @@ def run_gate(
 
     # 2. Root megu binary + tests + parity + live QA
     if need_megu:
-        ok, bin_exe, test_exe, msgs = build_megu_and_tests(env, not skip_mod_suite)
+        ok, bin_exe, test_exe, msgs = build_megu_and_tests(
+            env,
+            not skip_mod_suite,
+            profile=eff_profile,
+            skip_tests_build=skip_tests_build,
+            need_bin=not (skip_parity and skip_qa),
+        )
         for m in msgs:
             print(m)
         if not ok:
             return 1
 
-        for pat in target_filters:
-            rc, out, dt = run_cmd([test_exe, pat, "--test-threads=1"], 120, env)
-            summary = next((l for l in reversed(out.splitlines()) if "test result:" in l), f"rc={rc}")
-            print(f"TEST [{pat}]: {summary} ({dt:.1f}s)")
-            if rc != 0:
-                LOG_PATH.write_text(out, encoding="utf-8")
-                print("\n".join(out.splitlines()[-20:]))
-                cleanup_test_junk()
-                return 1
-        cleanup_test_junk()
+        if test_exe:
+            for pat in target_filters:
+                rc, out, dt = run_cmd([test_exe, pat, "--test-threads=1"], 120, env)
+                summary = next((l for l in reversed(out.splitlines()) if "test result:" in l), f"rc={rc}")
+                print(f"TEST [{pat}]: {summary} ({dt:.1f}s)")
+                if rc != 0:
+                    LOG_PATH.write_text(out, encoding="utf-8")
+                    print("\n".join(out.splitlines()[-20:]))
+                    cleanup_test_junk()
+                    return 1
+            cleanup_test_junk()
 
         if not skip_parity:
             sizes = [8, 16, 32] if full else [8]
@@ -374,7 +452,12 @@ def run_gate(
                 return 1
 
         if not skip_qa:
-            rc, out, dt = run_cmd(["python3", "tools/live_invariants_qa.py", "--server-bin", bin_exe], 60, env)
+            qa_cmd = ["python3", "tools/live_invariants_qa.py", "--server-bin", bin_exe]
+            if eff_profile == "dev-iter":
+                # opt-level=0 Anvil chunk compression takes ~1.9s vs ~31ms in dev-fast;
+                # dev-fast / --full keep the strict 1000ms SLA.
+                qa_cmd.extend(["--max-save-ms", "5000"])
+            rc, out, dt = run_cmd(qa_cmd, 60, env)
             last = next((l for l in reversed(out.splitlines()) if "live_invariants_qa:" in l), f"rc={rc}")
             print(f"QA: {last} ({dt:.1f}s)")
             if rc != 0:
