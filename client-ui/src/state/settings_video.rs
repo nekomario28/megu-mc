@@ -145,13 +145,10 @@ pub struct VideoBundle {
     pub lod: LodMode,
 }
 
-/// Far-plane/haze tier beyond full-detail view distance.
+/// Distant-horizon LOD tier beyond full-detail view distance.
 ///
-/// TODO(W12-LOD): this currently only widens `camera.far` (and the
-/// matching haze falloff) — it draws no LOD geometry. Real LOD columns
-/// should come from `client-port/src/lod.rs` `summarize_column` output
-/// (already summarized by `client-app`'s `LodManager`); wire those cells
-/// into the renderer before re-advertising this as "LOD".
+/// Widens the far plane and drives `LodManager` fine/coarse radii (`16x16` and
+/// `4x4` summaries) plus `megu:lod_v1` `REQ1` horizon streaming in `client-gpu`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LodMode {
     /// No extended far plane.

@@ -169,10 +169,8 @@ def apply_machine_applicable_from_json(
 
 
 def _cargo_env() -> dict[str, str]:
-    env = os.environ.copy()
-    env.setdefault("TMPDIR", "/data/tmp")
-    env.setdefault("CARGO_TARGET_DIR", "/data/tmp/megu-stepD-target")
-    return env
+    from .cargo_ops import cargo_env
+    return cargo_env()
 
 
 def run_fix(
@@ -350,8 +348,13 @@ def _clean_tmp_megu_files() -> int:
     return removed
 
 
-def run_ship(message: str, dry_run: bool = False, clean_tmp: bool = False) -> int:
-    """Validate clean forbidden-file state, commit with DCO signoff, and push origin main."""
+def run_ship(
+    message: str,
+    dry_run: bool = False,
+    clean_tmp: bool = False,
+    skip_gate: bool = False,
+) -> int:
+    """Validate clean forbidden-file state, optionally run gate, DCO commit, and push origin main."""
     st = subprocess.run(
         ["git", "status", "--porcelain"],
         cwd=ROOT,
@@ -377,10 +380,17 @@ def run_ship(message: str, dry_run: bool = False, clean_tmp: bool = False) -> in
 
     if dry_run:
         print(f"ship: DRY-RUN — {message}")
-        print(f"  files: {len(paths)} changed, forbidden=0")
+        print(f"  files: {len(paths)} changed, forbidden=0, gate={'skipped' if skip_gate else 'would run --changed'}")
         print("  push: origin main (skipped: dry-run)")
         print(f"  tmp: {'would clean /data/tmp/megu-* files' if clean_tmp else 'kept'}")
         return 0
+
+    if not skip_gate:
+        from .gate import run_gate
+        gate_rc = run_gate(changed=True)
+        if gate_rc != 0:
+            print(f"ship: BLOCKED — gate --changed failed (rc={gate_rc})")
+            return gate_rc
 
     commit = subprocess.run(
         ["git", "commit", "-s", "-m", message],

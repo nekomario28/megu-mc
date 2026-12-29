@@ -216,43 +216,45 @@ fn cross_plant_section() -> Section {
     section
 }
 
-fn wait_for_mesh(pool: &MeshJobPool) -> megu_client_mesh::BuiltSectionMesh {
-    let mut built = None;
+fn wait_for_mesh(
+    pool: &MeshJobPool,
+) -> (
+    megu_client_mesh::BuiltSectionMesh,
+    Option<megu_client_gpu::mesh_pool::BakedSectionMeshResult>,
+) {
+    let mut out = None;
     for _ in 0..500 {
         pool.drain(|result| {
-            if let MeshResult::SectionMesh { built: mesh } = result {
-                built = Some(mesh);
+            if let MeshResult::SectionMesh { built, baked } = result {
+                out = Some((built, baked));
             }
         });
-        if built.is_some() {
+        if out.is_some() {
             break;
         }
         std::thread::sleep(Duration::from_millis(2));
     }
-    built.expect("worker returned a section mesh")
+    out.expect("worker returned a section mesh")
 }
 
-fn drain_baked_faces(pool: &MeshJobPool) -> Vec<megu_client_mesh::BakedTerrainFace> {
-    let mut faces = Vec::new();
-    pool.drain_baked(|result| faces.extend(result.faces));
-    faces
+fn baked_faces(
+    baked: Option<megu_client_gpu::mesh_pool::BakedSectionMeshResult>,
+) -> Vec<megu_client_mesh::BakedTerrainFace> {
+    baked.map(|r| r.faces).unwrap_or_default()
 }
 
 /// Both shaped-terrain sidecars one worker run produced: official model faces
 /// and the fallback quads the packed stream cannot represent.
-fn drain_shaped(
-    pool: &MeshJobPool,
+fn split_shaped(
+    baked: Option<megu_client_gpu::mesh_pool::BakedSectionMeshResult>,
 ) -> (
     Vec<megu_client_mesh::BakedTerrainFace>,
     Vec<megu_client_mesh::Quad>,
 ) {
-    let mut faces = Vec::new();
-    let mut unpacked = Vec::new();
-    pool.drain_baked(|result| {
-        faces.extend(result.faces);
-        unpacked.extend(result.unpacked);
-    });
-    (faces, unpacked)
+    match baked {
+        Some(r) => (r.faces, r.unpacked),
+        None => (Vec::new(), Vec::new()),
+    }
 }
 
 fn block_table() -> BlockTable {
@@ -393,8 +395,8 @@ fn mesh_pool_emits_baked_stair_and_fence_geometry_when_catalog_is_attached() {
         input: snapshot_input(),
     }));
 
-    let built = wait_for_mesh(&pool);
-    let baked = drain_baked_faces(&pool);
+    let (built, baked_res) = wait_for_mesh(&pool);
+    let baked = baked_faces(baked_res);
 
     assert_eq!(built.coord, COORD);
     assert_eq!(built.revision, 7);
@@ -437,8 +439,8 @@ fn mesh_pool_draws_cross_plants_from_the_official_cross_model() {
         input: snapshot_input_for(cross_plant_section()),
     }));
 
-    let built = wait_for_mesh(&pool);
-    let (faces, unpacked) = drain_shaped(&pool);
+    let (built, baked_res) = wait_for_mesh(&pool);
+    let (faces, unpacked) = split_shaped(baked_res);
 
     assert_eq!(
         faces.len(),
@@ -489,8 +491,8 @@ fn mesh_pool_ships_a_catalog_missing_cross_plant_as_unpacked_geometry() {
         input: snapshot_input_for(cross_plant_section()),
     }));
 
-    let built = wait_for_mesh(&pool);
-    let (faces, unpacked) = drain_shaped(&pool);
+    let (built, baked_res) = wait_for_mesh(&pool);
+    let (faces, unpacked) = split_shaped(baked_res);
 
     assert!(
         faces.is_empty(),
@@ -526,9 +528,9 @@ fn mesh_pool_stone_fast_path_is_identical_with_and_without_catalog() {
     assert!(baked_pool.try_submit(MeshJob::SectionMesh {
         input: snapshot_input_for(stone_only_section()),
     }));
-    let with_catalog = wait_for_mesh(&baked_pool);
+    let (with_catalog, baked_res) = wait_for_mesh(&baked_pool);
     assert!(
-        drain_baked_faces(&baked_pool).is_empty(),
+        baked_faces(baked_res).is_empty(),
         "certified stone cube emitted no replacement faces"
     );
 
@@ -536,7 +538,7 @@ fn mesh_pool_stone_fast_path_is_identical_with_and_without_catalog() {
     assert!(plain_pool.try_submit(MeshJob::SectionMesh {
         input: snapshot_input_for(stone_only_section()),
     }));
-    let without_catalog = wait_for_mesh(&plain_pool);
+    let (without_catalog, _) = wait_for_mesh(&plain_pool);
 
     assert_eq!(with_catalog.opaque_packed, without_catalog.opaque_packed);
     assert_eq!(with_catalog.occluder_quads, without_catalog.occluder_quads);
@@ -553,9 +555,9 @@ fn mesh_pool_without_catalog_uses_plain_fallback_and_emits_no_baked_sidecar() {
         input: snapshot_input(),
     }));
 
-    let built = wait_for_mesh(&pool);
+    let (built, baked_res) = wait_for_mesh(&pool);
     assert!(!built.opaque_packed.is_empty());
-    assert!(drain_baked_faces(&pool).is_empty());
+    assert!(baked_faces(baked_res).is_empty());
 }
 
 #[test]
@@ -1023,8 +1025,8 @@ fn worker_output(input: megu_client_mesh::SectionMeshInput) -> WorkerOutput {
     let mut pool = MeshJobPool::new(1);
     pool.set_block_model_catalog(Some(Arc::new(corpus_catalog())), corpus_state_names());
     assert!(pool.try_submit(MeshJob::SectionMesh { input }));
-    let built = wait_for_mesh(&pool);
-    let (faces, unpacked) = drain_shaped(&pool);
+    let (built, baked_res) = wait_for_mesh(&pool);
+    let (faces, unpacked) = split_shaped(baked_res);
     WorkerOutput {
         built,
         faces,

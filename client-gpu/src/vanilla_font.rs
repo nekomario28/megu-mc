@@ -2053,19 +2053,20 @@ mod tests {
         );
     }
 
+    fn text_metrics_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn install_publishes_the_table_to_draw_glyph_advance() {
-        // Ink columns 0..=1 advance int(0.5 + 2) + 1 = 3 px, one pixel wider
-        // than the built-in estimate for the same glyph.
+        let _guard = text_metrics_lock();
         let png = ink_png(1, 8, &[&[0, 1]]);
         let font = bitmap_font_json(8, 7, "i");
-        let metrics = metrics_from_jar(
-            "metrics-install",
-            &[
-                ("assets/minecraft/font/default.json", font.as_bytes()),
-                ("assets/minecraft/textures/font/ascii.png", &png),
-            ],
-        );
+        let metrics = metrics_from_jar("metrics-install", &[
+            ("assets/minecraft/font/default.json", font.as_bytes()),
+            ("assets/minecraft/textures/font/ascii.png", &png),
+        ]);
         assert_eq!(metrics.install_text_metrics(), 2);
         assert_eq!(megu_ui::draw::glyph_advance('i'), 3);
         assert_eq!(megu_ui::draw::text_width("ii", 1), 6);
@@ -2154,29 +2155,24 @@ mod tests {
         std::fs::create_dir_all(&idx_dir).unwrap();
         std::fs::write(idx_dir.join("17.json"), index).unwrap();
 
-        let atlas = try_load_fonts_from_detailed(
-            &fake_paths(root),
-            &[root.join("assets")],
-            Some(&jar_dir.join("1.21.1.jar")),
-        )
-        .expect("synthetic install should produce an atlas")
-        .into_atlas();
+        let _guard = text_metrics_lock();
+        let atlas = try_load_fonts_from_detailed(&fake_paths(root), &[root.join("assets")], Some(&jar_dir.join("1.21.1.jar")))
+            .expect("synthetic install should produce an atlas")
+            .into_atlas();
+        megu_ui::draw::clear_text_metrics();
         assert!(atlas.has_ascii_bitmap());
         assert_eq!(atlas.ascii_glyph('0').unwrap()[0], 0xff);
         let g = atlas.unifont_glyph('\u{30ab}').expect("katakana glyph");
-        assert_eq!(g.cells, 2);
-        assert_eq!(g.rows[0], 0xffff);
+        assert_eq!((g.cells, g.rows[0]), (2, 0xffff));
     }
 
     #[test]
     fn missing_install_never_panics() {
+        let _guard = text_metrics_lock();
         let tmp = TempDir::new("empty");
-        // The unified resolver intentionally sees the host's own launcher
-        // caches when present — that is the Prism/`.minecraft` zero-setup
-        // path. The empty tempdir itself contributes nothing, so the result
-        // is host-dependent; the contract is fail-closed silence and never
-        // a panic either way.
+        // Fail-closed silence (never panics) whether host launcher caches exist or not.
         let _ = try_load_fonts_from_detailed(&fake_paths(&tmp.0), &[tmp.0.join("assets")], None);
+        megu_ui::draw::clear_text_metrics();
     }
 
     /// Write `entries` into a synthetic `versions/1.21.1/1.21.1.jar` under a
@@ -2441,6 +2437,7 @@ mod tests {
         )
         .unwrap();
 
+        let _guard = text_metrics_lock();
         let load = try_load_fonts_from_detailed(&fake_paths(&tmp.0), &[], None)
             .expect("the provider chain supplies the art");
         assert!(load.unifont_loaded);
@@ -2606,6 +2603,7 @@ mod tests {
         )
         .unwrap();
 
+        let _guard = text_metrics_lock();
         let load = try_load_fonts_from_detailed(&fake_paths(&tmp.0), &[], None)
             .expect("a mixed-class hex archive loads");
         assert!(load.unifont_loaded);

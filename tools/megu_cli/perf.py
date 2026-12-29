@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from .cargo_ops import cargo_env
 from .gate import verify_parity
 from .index import ROOT
 
@@ -20,9 +21,7 @@ def _load_baselines() -> dict[str, Any]:
 
 def run_client_perf(check: bool, profile: str) -> tuple[bool, list[str]]:
     base = _load_baselines()["client_2core_dev_fast"]
-    env = os.environ.copy()
-    env.setdefault("TMPDIR", "/data/tmp")
-    env.setdefault("CARGO_TARGET_DIR", "/data/tmp/megu-stepD-target")
+    env = cargo_env()
     p = subprocess.run(
         ["python3", "tools/client_lowspec_bench.py", profile],
         cwd=ROOT,
@@ -61,9 +60,7 @@ def run_client_perf(check: bool, profile: str) -> tuple[bool, list[str]]:
 
 def run_server_perf(check: bool, bin_path: str | None) -> tuple[bool, list[str]]:
     base = _load_baselines()["server_2core_dev_fast"]
-    env = os.environ.copy()
-    env.setdefault("TMPDIR", "/data/tmp")
-    env.setdefault("CARGO_TARGET_DIR", "/data/tmp/megu-stepD-target")
+    env = cargo_env()
     target_bin = bin_path or str(Path(env["CARGO_TARGET_DIR"]) / "dev-fast" / "megu")
     if not Path(target_bin).exists():
         rc = subprocess.run(["cargo", "build", "--profile", "dev-fast", "--bin", "megu"], cwd=ROOT, env=env).returncode
@@ -114,9 +111,7 @@ def run_perf(args: Any) -> int:
             print(l)
         all_ok &= ok
     if args.worldgen or args.all:
-        env = os.environ.copy()
-        env.setdefault("TMPDIR", "/data/tmp")
-        env.setdefault("CARGO_TARGET_DIR", "/data/tmp/megu-stepD-target")
+        env = cargo_env()
         target_bin = args.bin or str(Path(env["CARGO_TARGET_DIR"]) / "dev-fast" / "megu")
         ok, lines = verify_parity(target_bin, env, [8, 16])
         for l in lines:

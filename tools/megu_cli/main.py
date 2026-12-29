@@ -5,6 +5,7 @@ import argparse
 from typing import Sequence
 
 from .autofix import compute_test_map, run_fix, run_ship
+from .cargo_ops import run_cargo_check, run_cargo_test, run_client_qa
 from .extract_v2 import format_preflight_report, preflight_extract
 from .gate import detect_changed_files, run_gate
 from .index import compute_extract_plan, load_or_update_index, locate_symbols, slice_target
@@ -55,9 +56,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_ship.add_argument("message")
     p_ship.add_argument("--dry-run", action="store_true")
     p_ship.add_argument("--clean-tmp", action="store_true")
+    p_ship.add_argument("--skip-gate", action="store_true", help="Skip re-running gate --changed when it already just passed")
+
+    p_chk = sub.add_parser("check", help="Fast 0-warning cargo check (lld-preserving, no RUSTFLAGS)")
+    p_chk.add_argument("--crates", nargs="*")
+    p_chk.add_argument("--bin", dest="bin_megu", action="store_true")
+    p_chk.add_argument("--mod-suite", action="store_true")
+    p_chk.add_argument("--client", action="store_true")
+    p_chk.add_argument("--profile", choices=["dev-iter", "dev-fast"], default="dev-iter")
+
+    p_tst = sub.add_parser("test", help="0-warning cargo test (--no-run JSON check + test runner)")
+    p_tst.add_argument("--crates", nargs="*")
+    p_tst.add_argument("--filter", dest="filt", default=None)
+    p_tst.add_argument("--features", default=None)
+    p_tst.add_argument("--profile", choices=["dev-iter", "dev-fast"], default="dev-iter")
+    p_tst.add_argument("--threads", type=int, default=None)
+
+    p_cqa = sub.add_parser("client-qa", help="Fast static client playability QA (plus optional --live visual smoke)")
+    p_cqa.add_argument("--live", action="store_true")
 
     p_gate = sub.add_parser("gate", help="Diff-aware or full verification gate (10 parallel audits + 2-phase 0-warn builds + tests + parity + QA)")
     p_gate.add_argument("--changed", action="store_true", help="Auto-detect affected crates & test filters from git diff")
+    p_gate.add_argument("--fast", action="store_true", help="Ultra-fast mid-task gate: 10 audits + changed lib tests + megu Phase-1 check only (dev-iter)")
     p_gate.add_argument("--full", action="store_true", help="Full 20-crate + 8/16/32 parity + live QA gate")
     p_gate.add_argument("--audits-only", action="store_true")
     p_gate.add_argument("--filters", nargs="*")
@@ -151,10 +171,34 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_passes=args.max_passes,
         )
     if sc == "ship":
-        return run_ship(message=args.message, dry_run=args.dry_run, clean_tmp=args.clean_tmp)
+        return run_ship(
+            message=args.message,
+            dry_run=args.dry_run,
+            clean_tmp=args.clean_tmp,
+            skip_gate=args.skip_gate,
+        )
+    if sc == "check":
+        return run_cargo_check(
+            crates=args.crates,
+            bin_megu=args.bin_megu,
+            mod_suite=args.mod_suite,
+            client=args.client,
+            profile=args.profile,
+        )
+    if sc == "test":
+        return run_cargo_test(
+            crates=args.crates,
+            filt=args.filt,
+            features=args.features,
+            profile=args.profile,
+            threads=args.threads,
+        )
+    if sc == "client-qa":
+        return run_client_qa(live=args.live)
     if sc == "gate":
         return run_gate(
             changed=args.changed,
+            fast=args.fast,
             full=args.full,
             audits_only=args.audits_only,
             filters=args.filters,

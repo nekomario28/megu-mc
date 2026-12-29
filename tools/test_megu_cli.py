@@ -11,6 +11,12 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 
 from megu_cli.autofix import check_forbidden_files
+from megu_cli.cargo_ops import (
+    cargo_env,
+    count_json_errors,
+    count_json_warnings,
+    extract_json_diagnostics,
+)
 from megu_cli.gate import audit_world_tx
 from megu_cli.index import compute_extract_plan, load_or_update_index, locate_symbols, slice_target
 from megu_cli.main import build_parser
@@ -64,6 +70,41 @@ class MeguCliTests(unittest.TestCase):
         r = ap.parse_args(["ratify", "--apply"])
         self.assertTrue(r.apply)
         self.assertEqual(check_forbidden_files(["world/level.dat", "src/main.rs"]), ["world/level.dat"])
+        gf = ap.parse_args(["gate", "--fast"])
+        self.assertTrue(gf.fast)
+        ss = ap.parse_args(["ship", "feat: x", "--skip-gate"])
+        self.assertTrue(ss.skip_gate)
+        ck = ap.parse_args(["check", "--client", "--mod-suite", "--profile", "dev-fast"])
+        self.assertTrue(ck.client)
+        self.assertTrue(ck.mod_suite)
+        self.assertEqual(ck.profile, "dev-fast")
+        ts = ap.parse_args(["test", "--crates", "megu-core", "--filter", "foo", "--threads", "2"])
+        self.assertEqual(ts.crates, ["megu-core"])
+        self.assertEqual(ts.filt, "foo")
+        self.assertEqual(ts.threads, 2)
+        cq = ap.parse_args(["client-qa", "--live"])
+        self.assertTrue(cq.live)
+
+    def test_cargo_env_and_json_diagnostics(self) -> None:
+        env = cargo_env({"RUSTFLAGS": "-D warnings", "MEGU_WG_PROFILE": "1", "KEEP": "yes"})
+        self.assertNotIn("RUSTFLAGS", env)
+        self.assertNotIn("MEGU_WG_PROFILE", env)
+        self.assertEqual(env["TMPDIR"], "/data/tmp")
+        self.assertEqual(env["CARGO_TARGET_DIR"], "/data/tmp/megu-stepD-target")
+        self.assertEqual(env["KEEP"], "yes")
+
+        sample = "\n".join(
+            [
+                '{"reason":"compiler-message","message":{"level":"warning","rendered":"warn: unused x"}}',
+                '{"reason":"compiler-message","message":{"level":"error","rendered":"err: bad type"}}',
+                '{"reason":"compiler-artifact","target":{"name":"megu"}}',
+            ]
+        )
+        self.assertEqual(count_json_warnings(sample), 1)
+        self.assertEqual(count_json_errors(sample), 1)
+        self.assertEqual(extract_json_diagnostics(sample), ["err: bad type"])
+        warn_only = '{"reason":"compiler-message","message":{"level":"warning","rendered":"warn: only"}}'
+        self.assertEqual(extract_json_diagnostics(warn_only), ["warn: only"])
 
     def test_cli_ratify_dry_run(self) -> None:
         p = subprocess.run(["python3", "tools/megu", "ratify"], cwd=ROOT, capture_output=True, text=True)

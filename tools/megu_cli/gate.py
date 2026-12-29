@@ -11,6 +11,13 @@ from pathlib import Path
 from typing import Any
 
 from .autofix import check_forbidden_files, compute_test_map
+from .cargo_ops import (
+    cargo_env,
+    count_json_warnings as _count_json_warnings,
+    extract_json_diagnostics as _extract_json_errors,
+    run_cargo_offline as _run_cargo_offline,
+    run_cmd_timed as run_cmd,
+)
 from .index import ROOT, load_or_update_index
 
 LOG_PATH = Path("/data/tmp/megu-gate.log")
@@ -29,19 +36,6 @@ WORLD_TX_ALLOWED_FILES = {
 
 # Temporary grandfathered prod sites (to be retired to 0 in Wave E2).
 WORLD_TX_GRANDFATHERED: dict[str, int] = {}
-
-
-def run_cmd(cmd: list[str], timeout_s: int = 120, env: dict[str, str] | None = None) -> tuple[int, str, float]:
-    t0 = time.monotonic()
-    proc = subprocess.run(
-        ["timeout", "-k", "3", str(timeout_s)] + cmd,
-        cwd=ROOT,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
-    return proc.returncode, proc.stdout, time.monotonic() - t0
 
 
 def audit_world_tx(idx: dict[str, Any]) -> tuple[bool, list[str], list[dict[str, Any]]]:
@@ -187,60 +181,13 @@ def plan_changed_scope(idx: dict[str, Any], changed: list[str]) -> tuple[list[st
     return lib_crates, need_megu, sorted(server_filters)[:12]
 
 
-def _extract_json_errors(raw: str, limit: int = 4) -> list[str]:
-    errs: list[str] = []
-    warns: list[str] = []
-    for l in raw.splitlines():
-        if not l.startswith("{"):
-            continue
-        try:
-            o = json.loads(l)
-        except Exception:
-            continue
-        if o.get("reason") == "compiler-message":
-            lvl = o["message"]["level"]
-            if lvl == "error" and len(errs) < limit:
-                errs.append(o["message"]["rendered"].strip())
-            elif lvl == "warning" and len(warns) < limit:
-                warns.append(o["message"]["rendered"].strip())
-    return errs if errs else warns
-
-
-def _count_json_warnings(raw: str) -> int:
-    n = 0
-    for l in raw.splitlines():
-        if not l.startswith("{"):
-            continue
-        try:
-            o = json.loads(l)
-        except Exception:
-            continue
-        if o.get("reason") == "compiler-message" and o["message"]["level"] == "warning":
-            n += 1
-    return n
-
-
-def _run_cargo_offline(cmd: list[str], timeout_s: int, env: dict[str, str]) -> tuple[int, str, float]:
-    """Run a cargo command with --offline, retrying once online only if a crate is missing."""
-    rc, out, dt = run_cmd(cmd, timeout_s, env)
-    if rc != 0 and "--offline" in cmd:
-        low = out.lower()
-        if any(
-            tok in low
-            for tok in ("cannot resolve", "no matching package", "failed to get", "not available offline", "attempting to download")
-        ):
-            retry_cmd = [a for a in cmd if a != "--offline"]
-            rc2, out2, dt2 = run_cmd(retry_cmd, timeout_s, env)
-            return rc2, out2, dt + dt2
-    return rc, out, dt
-
-
 def build_megu_and_tests(
     env: dict[str, str],
     check_mod_suite: bool,
     profile: str = "dev-fast",
     skip_tests_build: bool = False,
     need_bin: bool = True,
+    check_only: bool = False,
 ) -> tuple[bool, str, str, list[str]]:
     """True 2-phase fail-fast build: cargo check (bin+tests+mod-suite) before LLVM codegen/link."""
     logs: list[str] = []
@@ -269,6 +216,9 @@ def build_megu_and_tests(
             LOG_PATH.write_text(out2, encoding="utf-8")
             return False, "", "", [f"FAIL mod-suite ({profile}) rc={rc2} warns={w2} (see {LOG_PATH})"] + _extract_json_errors(out2)
         logs.append(f"CHECK mod-suite ({profile}): OK 0 warn ({dt2:.1f}s)")
+
+    if check_only:
+        return True, "", "", logs
 
     # Phase 2a: build server binary (skipped if neither parity nor QA needs it).
     bin_exe = ""
@@ -352,6 +302,7 @@ def cleanup_test_junk() -> None:
 def run_gate(
     *,
     changed: bool = False,
+    fast: bool = False,
     full: bool = False,
     audits_only: bool = False,
     filters: list[str] | None = None,
@@ -362,6 +313,13 @@ def run_gate(
     skip_parity: bool = False,
     skip_qa: bool = False,
 ) -> int:
+    if fast:
+        changed = True
+        if profile is None:
+            profile = "dev-iter"
+        skip_parity = True
+        skip_qa = True
+
     idx, _ = load_or_update_index()
     ok, msgs = run_parallel_audits(idx)
     for m in msgs:
@@ -370,11 +328,7 @@ def run_gate(
         return 0 if ok else 1
 
     eff_profile = profile or ("dev-iter" if changed and not full else "dev-fast")
-
-    env = os.environ.copy()
-    env.setdefault("TMPDIR", "/data/tmp")
-    env.setdefault("CARGO_TARGET_DIR", "/data/tmp/megu-stepD-target")
-    env.pop("MEGU_WG_PROFILE", None)
+    env = cargo_env()
 
     need_megu = True
     target_crates = list(crates or [])
@@ -425,6 +379,7 @@ def run_gate(
             profile=eff_profile,
             skip_tests_build=skip_tests_build,
             need_bin=not (skip_parity and skip_qa),
+            check_only=fast,
         )
         for m in msgs:
             print(m)

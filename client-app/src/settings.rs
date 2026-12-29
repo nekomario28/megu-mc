@@ -838,13 +838,10 @@ pub enum QualityPreset {
     Custom,
 }
 
-/// Far-plane/haze distance tier beyond the full-detail view distance.
+/// Distant-horizon LOD tier beyond the full-detail view distance.
 ///
-/// TODO(W12-LOD): in the shipped GPU client this only widens the camera
-/// far plane — no LOD geometry is drawn. Real LOD columns should come
-/// from `client-port/src/lod.rs` `summarize_column` (the `LodManager`
-/// below already stores summaries for stats); wire them into the
-/// renderer before treating this as a true LOD control.
+/// Drives `LodConfig` (`fine_lod_radius` / `coarse_lod_radius`), GPU LOD mesh
+/// staging (`LodTerrainPass`), and `megu:lod_v1` horizon column streaming.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DistantHorizon {
     /// No extended far plane; the world ends at `view_distance`.
