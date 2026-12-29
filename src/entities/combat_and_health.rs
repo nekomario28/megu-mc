@@ -2558,7 +2558,7 @@ fn firework_damage_base(explosions: i64) -> f32 {
 /// Vanilla `FireworkRocketEntity.explode`: `5 + 2 * stars` damage inside
 /// a five-block radius, scaled by distance and requiring collision visibility
 /// to the feet or midpoint. Fireworks never break blocks.
-fn firework_explode(dim: DimId, x: f64, y: f64, z: f64, explosions: i64, owner: i32) {
+pub(crate) fn firework_explode(dim: DimId, x: f64, y: f64, z: f64, explosions: i64, owner: i32) {
     // `FireworkRocketEntity.explode` builds its `ClientboundExplodePacket` by
     // hand rather than through `Level.explode` (it applies the star damage
     // itself), with power 5.0 and `ExplosionInteraction.NONE` — the `KEEP`
@@ -2627,10 +2627,8 @@ fn firework_explode(dim: DimId, x: f64, y: f64, z: f64, explosions: i64, owner: 
             player_hurt_apply(cl, accepted, &source, Some(raw));
         }
     }
-    for mob in mobs().lock_unpoison().iter() {
-        if mob.dim != dim {
-            continue;
-        }
+    let dim_mobs: Vec<Arc<Mob>> = mobs().lock_unpoison().iter().filter(|m| m.dim == dim).cloned().collect();
+    for mob in &dim_mobs {
         let (mx, my, mz, ..) = *mob.pos.lock_unpoison();
         let dd = ((mx - x).powi(2) + (my - y).powi(2) + (mz - z).powi(2)).sqrt();
         let (_, mob_height) = entity_dimensions_1211(mob.etype);
@@ -5382,30 +5380,13 @@ pub(crate) fn living_water_sensitivity_tick() {
     }
 }
 
-fn mob_hurt_window_tick() {
+pub(crate) fn mob_hurt_window_tick() {
     let now_tick = TICK_IDX.load(Ordering::Relaxed);
     let now = Instant::now();
-    let reg = breg();
+    let mut burning = Vec::new();
     for mob in mobs().lock_unpoison().iter() {
-        // `LayeredCauldronBlock.entityInside`: a burning entity standing in a
-        // water or powder-snow cauldron is extinguished; water drops a level
-        // (level 1 empties) and powder snow becomes water at the same level.
         if mob.fire_ticks.get() > 0 {
-            if let Some(reg) = reg {
-                let (mx, my, mz, ..) = *mob.pos.lock_unpoison();
-                let (bx, by, bz) = (mx.floor() as i32, my.floor() as i32, mz.floor() as i32);
-                let st = block_at_dim(mob.dim, bx, by, bz);
-                if let Some(state) = cauldron_state_of(reg, st) {
-                    let quenched = cauldron_extinguish(state);
-                    if quenched != state {
-                        if let Some(next) = quenched.to_state(reg) {
-                            set_block_dim(mob.dim, bx, by, bz, next);
-                            note_block_update_dim(mob.dim, bx, by, bz, next);
-                        }
-                        mob.fire_ticks.set(0);
-                    }
-                }
-            }
+            burning.push(mob.clone());
         }
         let mut hurt = mob.hurt.lock_unpoison();
         match hurt.last_hurt_tick {
@@ -5421,6 +5402,24 @@ fn mob_hurt_window_tick() {
                 if hurt.hurt_at.elapsed() < Duration::from_millis(500) {
                     hurt.last_hurt_tick = Some(now_tick);
                     hurt.hurt_at = now + Duration::from_secs(3600);
+                }
+            }
+        }
+    }
+    // `LayeredCauldronBlock.entityInside`: extinguish outside `mobs()` lock.
+    if let Some(reg) = (!burning.is_empty()).then(breg).flatten() {
+        for mob in burning {
+            let (mx, my, mz, ..) = *mob.pos.lock_unpoison();
+            let (bx, by, bz) = (mx.floor() as i32, my.floor() as i32, mz.floor() as i32);
+            let st = block_at_dim(mob.dim, bx, by, bz);
+            if let Some(state) = cauldron_state_of(reg, st) {
+                let quenched = cauldron_extinguish(state);
+                if quenched != state {
+                    if let Some(next) = quenched.to_state(reg) {
+                        set_block_dim(mob.dim, bx, by, bz, next);
+                        note_block_update_dim(mob.dim, bx, by, bz, next);
+                    }
+                    mob.fire_ticks.set(0);
                 }
             }
         }

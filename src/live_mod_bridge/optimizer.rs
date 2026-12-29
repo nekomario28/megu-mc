@@ -929,19 +929,22 @@ fn live_mod_sync_cooking_pots(
     // A pot one cell above heats from the written block.
     let above_key = (dim, x, y + 1, z);
     let above_is_pot = live_mod_cooking_pot_name(block_at_dim(dim, x, y + 1, z));
+    let below_name = (is_pot || above_is_pot)
+        .then(|| live_mod_block_name_of(block_at_dim(dim, x, y - 1, z)));
+    let below2_name = is_pot.then(|| live_mod_block_name_of(block_at_dim(dim, x, y - 2, z)));
+    let self_name = above_is_pot.then(|| live_mod_block_name_of(block_at_dim(dim, x, y, z)));
     let (pot_set, pot_remove, above_set) = {
         let suite = live_mod_suite().lock_unpoison();
         if !suite.active {
             return;
         }
-        let heat_below = |px: i32, py: i32, pz: i32| {
-            let below = live_mod_block_name_of(block_at_dim(dim, px, py - 1, pz));
-            let below2 = live_mod_block_name_of(block_at_dim(dim, px, py - 2, pz));
-            is_heated(&below, Some(&below2), &suite.culinary.tags)
-        };
         let key = (dim, x, y, z);
         let pot_set = if is_pot {
-            let heated = heat_below(x, y, z);
+            let heated = is_heated(
+                below_name.as_deref().unwrap_or(""),
+                below2_name.as_deref(),
+                &suite.culinary.tags,
+            );
             match suite.cooking_pots.get(&key) {
                 Some(adapter) => {
                     let guard = adapter.lock_unpoison();
@@ -962,7 +965,11 @@ fn live_mod_sync_cooking_pots(
         };
         let pot_remove = !is_pot && was_pot && suite.cooking_pots.contains_key(&key);
         let above_set = if above_is_pot && suite.cooking_pots.contains_key(&above_key) {
-            let heated = heat_below(x, y + 1, z);
+            let heated = is_heated(
+                self_name.as_deref().unwrap_or(""),
+                below_name.as_deref(),
+                &suite.culinary.tags,
+            );
             suite.cooking_pots.get(&above_key).and_then(|adapter| {
                 let guard = adapter.lock_unpoison();
                 let mut pot = guard.pot().clone();
@@ -1030,14 +1037,15 @@ fn live_stamp_cold_chunks(left_warm: &HashSet<(i32, i32)>, now_tick: u64) {
     if left_warm.is_empty() {
         return;
     }
-    let mut cold = live_lazy_catchup_state()
-        .lock_unpoison();
-    for &chunk in left_warm {
-        cold.cold_since.entry(chunk).or_insert(now_tick);
+    {
+        let mut cold = live_lazy_catchup_state().lock_unpoison();
+        for &chunk in left_warm {
+            cold.cold_since.entry(chunk).or_insert(now_tick);
+        }
     }
-    // Create depots/basins inside the leaving chunks get a headless
-    // endpoint record so their buffered throughput survives the unload.
-    if let Some(nodes) = live_create_with(|rt| {
+    // Create depots/basins leaving the warm set get a headless endpoint record
+    // outside the `live_lazy_catchup_state` lock so registration never re-enters.
+    let Some(nodes) = live_create_with(|rt| {
         rt.held
             .iter()
             .filter(|(pos, _)| left_warm.contains(&(pos.x.div_euclid(16), pos.z.div_euclid(16))))
@@ -1053,12 +1061,20 @@ fn live_stamp_cold_chunks(left_warm: &HashSet<(i32, i32)>, now_tick: u64) {
                 carry_milli: 0,
             })
             .collect::<Vec<_>>()
-    }) {
-        for node in nodes {
-            let chunk = (node.cx, node.cz);
-            if live_mod_headless_factory_register(node) {
-                cold.factory_chunks.insert(node.node_id, chunk);
-            }
+    }) else {
+        return;
+    };
+    let mut registered = Vec::new();
+    for node in nodes {
+        let (node_id, chunk) = (node.node_id, (node.cx, node.cz));
+        if live_mod_headless_factory_register(node) {
+            registered.push((node_id, chunk));
+        }
+    }
+    if !registered.is_empty() {
+        let mut cold = live_lazy_catchup_state().lock_unpoison();
+        for (node_id, chunk) in registered {
+            cold.factory_chunks.insert(node_id, chunk);
         }
     }
 }
@@ -1146,37 +1162,41 @@ fn live_catchup_crops(cx: i32, cz: i32, delta: u64) {
 /// Settle buffered throughput once, then return the chunk to live ticking.
 #[cfg(feature = "mod-suite")]
 fn live_settle_headless_chunk(cx: i32, cz: i32, delta: u64) {
-    let mut settled_cycles = 0u64;
-    {
-        let mut cold = live_lazy_catchup_state()
-            .lock_unpoison();
+    let pending: Vec<(u64, Option<HeadlessFactoryNode>)> = {
+        let mut cold = live_lazy_catchup_state().lock_unpoison();
         let ids: Vec<u64> = cold
             .factory_chunks
             .iter()
             .filter(|(_, chunk)| **chunk == (cx, cz))
             .map(|(id, _)| *id)
             .collect();
-        for id in ids {
-            cold.factory_chunks.remove(&id);
-            let node = cold.factories.get(id).copied();
-            if live_mod_headless_factory_remove(id) {
-                if let Some(node) = node {
-                    let ticks_per_cycle =
-                        (MILLI_PER_ITEM / u64::from(node.rate_per_tick_milli).max(1)).max(1);
-                    let report = live_mod_lazy_catchup_machine(
-                        &MachineCatchUpState {
-                            input_count: node.input_buffer,
-                            energy: 0,
-                            energy_per_cycle: 0,
-                            ticks_per_cycle,
-                            cycle_progress: (node.carry_milli * ticks_per_cycle) / MILLI_PER_ITEM,
-                            output_count: node.output_buffer,
-                            output_space: node.max_buffer.saturating_sub(node.output_buffer),
-                        },
-                        delta,
-                    );
-                    settled_cycles += report.cycles_completed;
-                }
+        ids.into_iter()
+            .map(|id| {
+                cold.factory_chunks.remove(&id);
+                let node = cold.factories.get(id).copied();
+                (id, node)
+            })
+            .collect()
+    };
+    let mut settled_cycles = 0u64;
+    for (id, node) in pending {
+        if live_mod_headless_factory_remove(id) {
+            if let Some(node) = node {
+                let ticks_per_cycle =
+                    (MILLI_PER_ITEM / u64::from(node.rate_per_tick_milli).max(1)).max(1);
+                let report = live_mod_lazy_catchup_machine(
+                    &MachineCatchUpState {
+                        input_count: node.input_buffer,
+                        energy: 0,
+                        energy_per_cycle: 0,
+                        ticks_per_cycle,
+                        cycle_progress: (node.carry_milli * ticks_per_cycle) / MILLI_PER_ITEM,
+                        output_count: node.output_buffer,
+                        output_space: node.max_buffer.saturating_sub(node.output_buffer),
+                    },
+                    delta,
+                );
+                settled_cycles += report.cycles_completed;
             }
         }
     }

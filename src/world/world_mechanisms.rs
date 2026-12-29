@@ -12904,18 +12904,15 @@ pub(crate) fn note_block_play_effect_dim(dim: DimId, pos: BlockPos) -> bool {
     // override; the server never sends a sound packet for a note block.
     broadcast_block_event_dim(&client_snapshot(), dim, pos, 0, 0);
     let tick = TICK.load(Ordering::Relaxed);
-    for mob in mobs().lock_unpoison().iter() {
-        if Some(mob.etype) != name_to_etype("allay") {
-            continue;
-        }
+    let allay_etype = name_to_etype("allay");
+    let allay_eids: Vec<i32> = mobs().lock_unpoison().iter().filter_map(|mob| {
+        if mob.dim != dim || Some(mob.etype) != allay_etype { return None; }
         let (mx, my, mz, ..) = *mob.pos.lock_unpoison();
-        let near = (mx - f64::from(pos.0)).powi(2)
-            + (my - f64::from(pos.1)).powi(2)
-            + (mz - f64::from(pos.2)).powi(2)
-            <= 48.0_f64.powi(2);
-        if mob.dim == dim && near {
-            live_allay_note(mob.eid, pos, tick);
-        }
+        let d2 = (mx - f64::from(pos.0)).powi(2) + (my - f64::from(pos.1)).powi(2) + (mz - f64::from(pos.2)).powi(2);
+        (d2 <= 48.0 * 48.0).then_some(mob.eid)
+    }).collect();
+    for eid in allay_eids {
+        live_allay_note(eid, pos, tick);
     }
     true
 }

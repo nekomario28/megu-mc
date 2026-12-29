@@ -16806,6 +16806,7 @@ fn tick_live_trial_spawner(
     now: i64,
     players: &[Arc<Client>],
     items: &mut Vec<BlockEntityItem>,
+    despawn_eids: &mut Vec<i32>,
 ) -> u32 {
     let property = "trial_spawner_state";
     let mut state = state;
@@ -16845,13 +16846,7 @@ fn tick_live_trial_spawner(
                     .map(|mob| mob.eid)
                     .collect()
             };
-            for eid in removed_eids {
-                if remove_live_mob(eid).is_some() {
-                    live_mount_forget(eid);
-                    mob_equipment().remove(&eid);
-                    broadcast_seen_destroy(eid);
-                }
-            }
+            despawn_eids.extend(removed_eids);
             spawner.reset_for_ominous_trial(world_rng::next_u64());
             phase = reg.get_prop(state, property);
         }
@@ -17022,9 +17017,10 @@ pub(crate) fn tick_live_block_entities(players: &[Arc<Client>]) {
                 .map(|key| (key, live_crafter_powered(reg, key, game_time)))
                 .collect()
         };
-        let updates = {
+        let (updates, despawn_eids) = {
             let mut store = unified_block_entities().lock_unpoison();
             let mut updates = Vec::new();
+            let mut despawn_eids = Vec::new();
             for (&key @ (dim, x, y, z), entity) in store.iter_mut() {
                 if !matches!(
                     entity,
@@ -17134,7 +17130,7 @@ pub(crate) fn tick_live_block_entities(players: &[Arc<Client>]) {
                         }
                         BlockEntity::TrialSpawner(spawner) => {
                             after = tick_live_trial_spawner(
-                                spawner, reg, key, after, now, players, &mut items,
+                                spawner, reg, key, after, now, players, &mut items, &mut despawn_eids,
                             );
                         }
                         BlockEntity::Vault(vault) => {
@@ -17152,14 +17148,18 @@ pub(crate) fn tick_live_block_entities(players: &[Arc<Client>]) {
                     updates.push((key, state, after, items, pulse, event));
                 }
             }
-            updates
+            (updates, despawn_eids)
         };
+        for eid in despawn_eids {
+            if remove_live_mob(eid).is_some() {
+                live_mount_forget(eid);
+                mob_equipment().remove(&eid);
+                broadcast_seen_destroy(eid);
+            }
+        }
         for (key, state, after, items, pulse, event) in updates {
             update_live_block_entity_state(key, state, after);
-            // Contents or comparator-visible state changed on this entity
-            // (crafter output, campfire cook, jukebox, lectern, bookshelf,
-            // vault...): vanilla `setChanged` wakes output-signal neighbours.
-            // The store guard was dropped before this loop.
+            // Vanilla `setChanged` wakes comparator neighbours outside `store`.
             if after != state || !items.is_empty() || pulse.is_some() || event.is_some() {
                 wake_comparator_output_signal(key.0, (key.1, key.2, key.3));
                 if reg.name_of(state) == "minecraft:jukebox" && event == Some((1011, 0)) {

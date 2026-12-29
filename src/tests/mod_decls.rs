@@ -22,6 +22,9 @@ mod container_tests;
 #[cfg(test)]
 #[path = "craft_tests.rs"]
 mod craft_tests;
+#[cfg(all(test, megu_vanilla_data))]
+#[path = "deadlock_regression_tests.rs"]
+mod deadlock_regression_tests;
 #[cfg(test)]
 #[path = "effect_tests.rs"]
 mod effect_tests;

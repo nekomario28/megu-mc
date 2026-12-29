@@ -3258,8 +3258,8 @@ fn tick_environment_bobbers(region: &Region, env_clients: &[Arc<Client>]) {
 }
 
 fn tick_environment_pearls(region: &Region, env_clients: &[Arc<Client>]) {
-    {
-        // thrown pearls: fly, on expiry teleport owner
+    // thrown pearls: fly, on expiry teleport owner (release locks before impact side effects)
+    let done = {
         let mut pl = pearls().lock_unpoison();
         let mut flights = ProjectileFlights::begin(&server_stores_root().flights_pearls);
         if pl.is_empty() {
@@ -3297,43 +3297,46 @@ fn tick_environment_pearls(region: &Region, env_clients: &[Arc<Client>]) {
                 (0x70, entity_teleport(eid, ax, ay, az, 0.0, 0.0, true))
             });
         }
-        for (eid, owner, pdim, tx, ty, tz, hit) in done {
-            pl.retain(|p0| p0.eid != eid);
-            broadcast_seen_destroy(eid);
-            clear_entity_dim(eid);
-            if let Some(c) = env_clients
-                .iter()
-                .find(|c| c.eid == owner && *c.dim_guard() == pdim)
+        if !done.is_empty() {
+            pl.retain(|p0| !done.iter().any(|d| d.0 == p0.eid));
+        }
+        done
+    };
+    for (eid, owner, pdim, tx, ty, tz, hit) in done {
+        broadcast_seen_destroy(eid);
+        clear_entity_dim(eid);
+        if let Some(c) = env_clients
+            .iter()
+            .find(|c| c.eid == owner && *c.dim_guard() == pdim)
+        {
+            if let Some(ProjectileContact::Block {
+                cell: [x, y, z], ..
+            }) = hit.map(|h| h.contact)
             {
-                if let Some(ProjectileContact::Block {
-                    cell: [x, y, z], ..
-                }) = hit.map(|h| h.contact)
-                {
-                    let _ = shatter_decorated_pot_on_projectile_hit(pdim, (x, y, z));
-                    if is_end_gateway_state(block_at_dim(pdim, x, y, z)) {
-                        end_gateway_warp(c, (x, y, z));
-                        continue;
-                    }
+                let _ = shatter_decorated_pot_on_projectile_hit(pdim, (x, y, z));
+                if is_end_gateway_state(block_at_dim(pdim, x, y, z)) {
+                    end_gateway_warp(c, (x, y, z));
+                    continue;
                 }
-                // The endermite appears where the player was standing when the
-                // pearl landed — vanilla rolls it before the teleport happens.
-                let (pre_x, pre_y, pre_z) = {
-                    let p = c.pos_guard();
-                    (p.0, p.1, p.2)
-                };
-                let (_, _, _, yaw, pitch, _) = *c.pos_guard();
-                if let Ok(mut w) = c.sock.lock() {
-                    teleport_in_dimension(c, &mut w, (tx, ty, tz, yaw, pitch));
+            }
+            // The endermite appears where the player was standing when the
+            // pearl landed — vanilla rolls it before the teleport happens.
+            let (pre_x, pre_y, pre_z) = {
+                let p = c.pos_guard();
+                (p.0, p.1, p.2)
+            };
+            let (_, _, _, yaw, pitch, _) = *c.pos_guard();
+            if let Ok(mut w) = c.sock.lock() {
+                teleport_in_dimension(c, &mut w, (tx, ty, tz, yaw, pitch));
+            }
+            if let Some(hp) = live_env_damage(c, 5.0, "ender_pearl") {
+                if hp <= 0.0 {
+                    drop_player_items_on_death(c);
+                    player_death_broadcast(&c.name, "ender_pearl");
                 }
-                if let Some(hp) = live_env_damage(c, 5.0, "ender_pearl") {
-                    if hp <= 0.0 {
-                        drop_player_items_on_death(c);
-                        player_death_broadcast(&c.name, "ender_pearl");
-                    }
-                }
-                if hit.is_some() {
-                    pearl_landed_endermite(pdim, pre_x, pre_y, pre_z, world_rng::next_u64());
-                }
+            }
+            if hit.is_some() {
+                pearl_landed_endermite(pdim, pre_x, pre_y, pre_z, world_rng::next_u64());
             }
         }
     }
@@ -8802,6 +8805,8 @@ fn w1_arrow_tick_inner(before: &mut HashMap<i32, ([f64; 6], bool)>) {
     let Some(reg) = breg() else { return };
     let mut burning_cells: Vec<(DimId, [i32; 3])> = Vec::new();
     let mut wooden_button_hits: Vec<(DimId, [i32; 3])> = Vec::new();
+    let mut landed_hits: Vec<(DimId, [f64; 3], [f64; 3], Option<i32>)> = Vec::new();
+    let mut broken_cells: Vec<(DimId, [i32; 3])> = Vec::new();
     {
         let after = arrows().lock_unpoison();
         for a in after.iter() {
@@ -8852,8 +8857,7 @@ fn w1_arrow_tick_inner(before: &mut HashMap<i32, ([f64; 6], bool)>) {
             }
         }
         for (eid, (prev, was_stuck)) in before.drain() {
-            // `landed` covers the plain-arrow stick and the trident path, which
-            // dies on block impact and leaves the list entirely.
+            // `landed` covers plain-arrow stick and trident block impact.
             let live = after.iter().find(|a| a.eid == eid);
             let landed = live
                 .map(|a| a.stuck && !was_stuck)
@@ -8878,40 +8882,10 @@ fn w1_arrow_tick_inner(before: &mut HashMap<i32, ([f64; 6], bool)>) {
             if !landed {
                 continue;
             }
-            // `Projectile.onHit` -> `gameEvent(GameEvent.PROJECTILE_LAND,
-            // pos, owner)` where the arrow came to rest.
-            emit_game_event_at(dim, "projectile_land", at);
-            let cell = at.map(|coord| coord.floor() as i32);
-            if is_target_name(reg.name_of(block_at_dim(dim, cell[0], cell[1], cell[2]))) {
-                w1_live_target_projectile_hit(
-                    dim,
-                    RsPos(cell[0], cell[1], cell[2]),
-                    at,
-                    w1_dominant_axis([prev[3], prev[4], prev[5]]),
-                    true,
-                );
-                // `AbstractArrow.onHitBlock`'s target branch ->
-                // `CriteriaTriggers.TARGET_HIT` for the arrow's owner when that
-                // owner is a live player (a skeleton's arrow has a mob owner and
-                // no client to award).
-                if let Some(owner) = live.map(|a| a.owner).filter(|&owner| owner >= 0) {
-                    let shooter = client_snapshot()
-                        .into_iter()
-                        .find(|c| c.eid == owner)
-                        .map(|c| c.name.clone());
-                    if let Some(shooter) = shooter {
-                        adv_event(&shooter, "target_hit", None);
-                    }
-                }
-            }
+            let owner = live.map(|a| a.owner).filter(|&owner| owner >= 0);
+            landed_hits.push((dim, at, [prev[3], prev[4], prev[5]], owner));
         }
-        // `projectilesCanBreakBlocks`: a still-flying arrow or trident shatters the
-        // fragile cells vanilla registers `onProjectileHit` for — chorus flower,
-        // pointed dripstone, decorated pot — and keeps flying. With the rule off
-        // the block survives (and a solid one still sticks the projectile). Vanilla
-        // gates a wind-charge burst's break of the same cells under this rule too;
-        // this lane has no live wind-charge thrower, so arrows and tridents carry
-        // the live gate.
+        // `projectilesCanBreakBlocks`: flying arrows/tridents shatter fragile cells.
         if gamerule_live_value("projectilesCanBreakBlocks") != 0 {
             for a in after.iter().filter(|a| !a.stuck) {
                 let cell = [a.x, a.y, a.z].map(|coord| coord.floor() as i32);
@@ -8922,11 +8896,36 @@ fn w1_arrow_tick_inner(before: &mut HashMap<i32, ([f64; 6], bool)>) {
                         | "minecraft:pointed_dripstone"
                         | "minecraft:decorated_pot"
                 ) {
-                    set_block_dim(dim, cell[0], cell[1], cell[2], 0);
-                    note_block_update_dim(dim, cell[0], cell[1], cell[2], 0);
+                    broken_cells.push((dim, cell));
                 }
             }
         }
+    }
+    for (dim, at, vel, owner) in landed_hits {
+        emit_game_event_at(dim, "projectile_land", at);
+        let cell = at.map(|coord| coord.floor() as i32);
+        if is_target_name(reg.name_of(block_at_dim(dim, cell[0], cell[1], cell[2]))) {
+            w1_live_target_projectile_hit(
+                dim,
+                RsPos(cell[0], cell[1], cell[2]),
+                at,
+                w1_dominant_axis(vel),
+                true,
+            );
+            if let Some(owner) = owner {
+                let shooter = client_snapshot()
+                    .into_iter()
+                    .find(|c| c.eid == owner)
+                    .map(|c| c.name.clone());
+                if let Some(shooter) = shooter {
+                    adv_event(&shooter, "target_hit", None);
+                }
+            }
+        }
+    }
+    for (dim, cell) in broken_cells {
+        set_block_dim(dim, cell[0], cell[1], cell[2], 0);
+        note_block_update_dim(dim, cell[0], cell[1], cell[2], 0);
     }
     for (dim, cell) in burning_cells {
         ignite_block_from_burning_projectile(reg, dim, cell[0], cell[1], cell[2]);
@@ -10593,10 +10592,8 @@ fn mob_fire_and_persistence_tick(live: &[Arc<Mob>], work: &mut Vec<Mob>) {
             broadcast_seen_destroy(eid);
         }
         for pickup in outcome.pickups {
-            if let Some(item) = mob_picked_up_items()
-                .get(&pickup.mob_eid)
-                .copied()
-            {
+            let picked = mob_picked_up_items().get(&pickup.mob_eid).copied();
+            if let Some(item) = picked {
                 let mut equipment = EntityEquipment::default();
                 equipment.set(EquipmentSlot::MainHand, (i64::from(item), 1, Vec::new()));
                 let packet = encode_set_equipment(pickup.mob_eid, &equipment);

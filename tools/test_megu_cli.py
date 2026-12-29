@@ -277,6 +277,16 @@ class MeguCliTests(unittest.TestCase):
         self.assertIn("preflight: src/effects.rs -> sim", p.stdout)
         self.assertLessEqual(len(p.stdout.strip().splitlines()), 25)
 
+    def test_lock_nest_audit_self_test(self) -> None:
+        p = subprocess.run(
+            ["python3", "tools/lock_nest_audit.py", "--self-test"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("self-test passed", p.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
