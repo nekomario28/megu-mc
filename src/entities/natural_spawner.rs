@@ -3066,9 +3066,8 @@ pub(crate) fn live_all_mob_despawn_tick() {
     });
     let mut lighting: HashMap<(i32, i32), DespawnChunkLight> = HashMap::new();
     let mut discarded: HashMap<i32, Arc<Mob>> = HashMap::new();
-    // Sampled before the mob list lock: the raid step takes `live_raid_mobs()`
-    // before `mobs()`, and a despawn sweep must never invert that order.
     let raid_raiders = live_raid_raider_eids();
+    let region = (!clients.is_empty()).then(region_guard);
     {
         let mobs_guard = mobs().lock_unpoison();
         ALL_MOB_DESPAWN.with(|cell| {
@@ -3137,7 +3136,7 @@ pub(crate) fn live_all_mob_despawn_tick() {
                 }
                 // `updateNoActionTime` only advances while the mob's chunk
                 // ticks; the bright-light bonus is Monster-only.
-                if !clients.is_empty() && region_guard().is_hot(x as i32, z as i32) {
+                if region.as_ref().is_some_and(|r| r.is_hot(x as i32, z as i32)) {
                     let bright = policy.bright_idle_bonus() && {
                         let (bx, by, bz) = (
                             x.floor() as i32,

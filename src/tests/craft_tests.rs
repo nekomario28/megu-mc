@@ -209,7 +209,7 @@ impl AdvancementRegistrySnapshot {
 
 impl std::ops::Drop for AdvancementRegistrySnapshot {
     fn drop(&mut self) {
-        *advancements().lock_unpoison() = std::mem::take(&mut self.0);
+        advancements().lock_unpoison().replace(std::mem::take(&mut self.0));
     }
 }
 

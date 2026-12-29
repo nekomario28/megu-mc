@@ -4573,42 +4573,22 @@ fn live_village_golem_tick(_tick: u64) {
 /// The shared server tick drives hydrated axolotls and snow-golem weather and
 /// trails even when no player interaction packet is in flight.
 fn live_utility_mob_tick(tick: u64) {
-    let axolotl_type = name_to_etype("axolotl");
-    let snow_type = name_to_etype("snow_golem");
-    let fox_type = name_to_etype("fox");
-    let allay_type = name_to_etype("allay");
-    let camel_type = name_to_etype("camel");
-    let golem_type = name_to_etype("iron_golem");
-    let parrot_type = name_to_etype("parrot");
-    let panda_type = name_to_etype("panda");
-    let relevant: Vec<Arc<Mob>> = mobs()
-        .lock_unpoison()
-        .iter()
-        .filter(|mob| {
-            [
-                axolotl_type,
-                snow_type,
-                fox_type,
-                allay_type,
-                camel_type,
-                golem_type,
-                parrot_type,
-                panda_type,
-            ]
-            .contains(&Some(mob.etype))
-                || equine_kind_of(mob.etype).is_some()
-        })
-        .cloned()
-        .collect();
-    let alive = tick.is_multiple_of(400).then(|| {
-        mobs().lock_unpoison()
-            .iter().map(|mob| mob.eid).collect::<HashSet<i32>>()
-    });
-    if let Some(alive) = alive {
-        live_native_utility_states()
-            .retain(|eid, _| alive.contains(eid));
+    let relevant: Vec<Arc<Mob>> = mobs().lock_unpoison().iter().filter(|mob| {
+        entity_spec_by_id(mob.etype).is_some_and(|s| matches!(
+            s.name,
+            "minecraft:axolotl" | "minecraft:snow_golem" | "minecraft:fox" | "minecraft:allay"
+                | "minecraft:camel" | "minecraft:iron_golem" | "minecraft:parrot" | "minecraft:panda"
+        )) || equine_kind_of(mob.etype).is_some()
+    }).cloned().collect();
+    if tick.is_multiple_of(400) {
+        let alive: HashSet<i32> = mobs().lock_unpoison().iter().map(|mob| mob.eid).collect();
+        live_native_utility_states().retain(|eid, _| alive.contains(eid));
     }
     if relevant.is_empty() { return; }
+    let (axolotl_type, snow_type, fox_type, allay_type, camel_type, golem_type, parrot_type, panda_type) = (
+        name_to_etype("axolotl"), name_to_etype("snow_golem"), name_to_etype("fox"), name_to_etype("allay"),
+        name_to_etype("camel"), name_to_etype("iron_golem"), name_to_etype("parrot"), name_to_etype("panda"),
+    );
     let Some(reg) = crate::block_registry::breg() else { return };
     for mob in relevant {
         if *mob.hp.lock_unpoison() <= 0.0 { continue; }
@@ -7279,36 +7259,41 @@ fn raid_omen_expire_tick(client: &Client, amplifier: i32) {
 /// build-up, then tracks `getHealth()/getMaxHealth`.
 fn live_wither_bossbar_tick() {
     let wither_etype = name_to_etype("wither");
-    let clients = client_snapshot();
     let mut live: Vec<(i32, i64, DimId, BlockPos, f32)> = Vec::new();
     {
         let mob_list = mobs().lock_unpoison();
-        let states = live_mob_states();
-        for mob in mob_list.iter() {
-            if Some(mob.etype) != wither_etype {
-                continue;
+        if mob_list.iter().any(|mob| Some(mob.etype) == wither_etype) {
+            let states = live_mob_states();
+            for mob in mob_list.iter() {
+                if Some(mob.etype) != wither_etype {
+                    continue;
+                }
+                let Some(MobBehaviorState::Wither(wither)) = states
+                    .get(&mob.eid)
+                    .and_then(|state| state.behavior.as_ref())
+                else {
+                    continue;
+                };
+                let hp = *mob.hp.lock_unpoison();
+                if hp <= 0.0 {
+                    continue;
+                }
+                live.push((
+                    mob.eid,
+                    mob.etype,
+                    mob.dim,
+                    village_mob_block_pos(mob),
+                    wither.boss_bar_progress(hp),
+                ));
             }
-            let Some(MobBehaviorState::Wither(wither)) = states
-                .get(&mob.eid)
-                .and_then(|state| state.behavior.as_ref())
-            else {
-                continue;
-            };
-            let hp = *mob.hp.lock_unpoison();
-            if hp <= 0.0 {
-                continue;
-            }
-            live.push((
-                mob.eid,
-                mob.etype,
-                mob.dim,
-                village_mob_block_pos(mob),
-                wither.boss_bar_progress(hp),
-            ));
         }
     }
     let mut bars = bossbars();
     let prefix = "megu:wither-";
+    if live.is_empty() && !bars.keys().any(|id| id.starts_with(prefix)) {
+        return;
+    }
+    let clients = client_snapshot();
     let live_ids: HashSet<String> =
         live.iter().map(|(eid, ..)| format!("{prefix}{eid}")).collect();
     let stale: Vec<String> = bars
@@ -7400,7 +7385,6 @@ fn live_ender_dragon_bossbar_tick() {
     const DRAGON_BAR_ID: &str = "megu:ender-dragon";
     const DRAGON_AUDIENCE_RADIUS_SQ: f64 = 192.0 * 192.0;
     let dragon_etype = name_to_etype("ender_dragon");
-    let clients = client_snapshot();
     let live_progress: Option<f32> = dragon_etype.and_then(|etype| {
         let mob_list = mobs().lock_unpoison();
         let max_hp = default_mob_hp("ender_dragon").max(1.0);
@@ -7416,6 +7400,7 @@ fn live_ender_dragon_bossbar_tick() {
     let mut bars = bossbars();
     let Some(progress) = live_progress else {
         if let Some(bar) = bars.remove(DRAGON_BAR_ID) {
+            let clients = client_snapshot();
             let pkt = bossbar_pkt(DRAGON_BAR_ID, 1, Some(&bar));
             for client in clients
                 .iter()
@@ -7428,6 +7413,7 @@ fn live_ender_dragon_bossbar_tick() {
         }
         return;
     };
+    let clients = client_snapshot();
     let audience: Vec<Arc<Client>> = clients
         .iter()
         .filter(|client| {
@@ -9503,15 +9489,13 @@ fn live_special_spawn_tick(clients: &[Arc<Client>]) {
     // locks the trader and mob stores, and nesting them under it is the ABBA
     // this sweep used to carry.
     drop(state);
-    {
+    if !live_wandering_traders().lock_unpoison().is_empty() {
         let live_eids: HashSet<i32> = {
             let mobs_guard = mobs().lock_unpoison();
             mobs_guard.iter().map(|mob| mob.eid).collect()
         };
         let mut traders = live_wandering_traders().lock_unpoison();
-        if !traders.is_empty() {
-            traders.retain(|eid, _| live_eids.contains(eid));
-        }
+        traders.retain(|eid, _| live_eids.contains(eid));
         let mut expired = Vec::new();
         for (&eid, trader) in traders.iter_mut() {
             if trader.customer.is_some() {
@@ -9522,8 +9506,6 @@ fn live_special_spawn_tick(clients: &[Arc<Client>]) {
             if done { expired.push(eid); }
         }
         if !expired.is_empty() {
-            // Retire from a mob snapshot so the trader store is never held while
-            // the registry is locked.
             let retiring: Vec<Arc<Mob>> = {
                 let mob_list = mobs().lock_unpoison();
                 expired

@@ -168,6 +168,9 @@ pub(crate) fn classify_name_tag_easter_egg(
 /// Live lookup for AI targeting: a vindicator carrying the "Johnny" custom
 /// name is hostile to every non-illager entity (vanilla `Vindicator` JOHNNY).
 pub(crate) fn vindicator_is_johnny(eid: i32, etype: i64) -> bool {
+    if !etype_is(etype, "vindicator") {
+        return false;
+    }
     mob_custom_names()
         .get(&eid)
         .is_some_and(|name| {
@@ -218,6 +221,14 @@ pub(crate) fn evaluate_mob_item_pickups(
 ) -> Vec<MobPickupAccepted> {
     let mut accepted = Vec::new();
     if !(pickup_radius.is_finite() && pickup_radius > 0.0) {
+        return accepted;
+    }
+    if dropped_items.is_empty() {
+        for mob in mobs.iter_mut() {
+            if mob_type_uses_spawn_pickup_roll(mob.etype) {
+                let _ = mob_meta_rolls_for(mob);
+            }
+        }
         return accepted;
     }
     let reach_sq = pickup_radius * pickup_radius;

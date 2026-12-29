@@ -50,18 +50,14 @@ fn stage_end_crystal(placement: EndCrystalPlacement) {
     }
 }
 
-/// Drain every generated End crystal exactly once, in generation order.
 pub fn take_staged_end_crystals() -> Vec<EndCrystalPlacement> {
-    let mut queue = generated_end_crystals()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut queue = generated_end_crystals().lock().unwrap_or_else(|e| e.into_inner());
     queue.1.clear();
     std::mem::take(&mut queue.0)
 }
-
-/// Alias named for the live-world drain site.
-pub fn drain_generated_end_crystals() -> Vec<EndCrystalPlacement> {
-    take_staged_end_crystals()
+pub fn drain_generated_end_crystals() -> Vec<EndCrystalPlacement> { take_staged_end_crystals() }
+pub fn has_staged_end_crystals() -> bool {
+    !generated_end_crystals().lock().unwrap_or_else(|e| e.into_inner()).0.is_empty()
 }
 
 #[cfg(all(test, megu_vanilla_data))]

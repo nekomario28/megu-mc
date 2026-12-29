@@ -151,6 +151,52 @@ pub(crate) fn anvil_imports() -> &'static AnvilImportStore {
     IMPORTS.get_or_init(AnvilImportStore::default)
 }
 
+/// HashMap wrapper that automatically bumps a monotonic `version` counter on
+/// every mutable borrow (`DerefMut` / `replace`), letting read-side caches
+/// detect mutations in O(1) without hashing keys on every tick.
+#[derive(Clone, Debug)]
+pub(crate) struct VersionedMap<K, V> {
+    map: HashMap<K, V>,
+    version: u64,
+}
+
+impl<K, V> Default for VersionedMap<K, V> {
+    fn default() -> Self {
+        Self {
+            map: HashMap::new(),
+            version: 0,
+        }
+    }
+}
+
+impl<K, V> VersionedMap<K, V> {
+    #[inline]
+    pub(crate) fn version(&self) -> u64 {
+        self.version
+    }
+
+    pub(crate) fn replace(&mut self, map: HashMap<K, V>) {
+        self.map = map;
+        self.version = self.version.wrapping_add(1);
+    }
+}
+
+impl<K, V> std::ops::Deref for VersionedMap<K, V> {
+    type Target = HashMap<K, V>;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
+impl<K, V> std::ops::DerefMut for VersionedMap<K, V> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.version = self.version.wrapping_add(1);
+        &mut self.map
+    }
+}
+
 /// Datapack-loaded registries swapped/refreshed across `/reload` and pack
 /// discovery. Fine-grained per-field `Mutex`es preserve exact lock granularity
 /// while unifying 15 standalone `OnceLock` statics under one domain root.
@@ -163,7 +209,7 @@ pub(crate) struct DatapackReloadStore {
     pub(crate) loot_tables: Mutex<HashMap<String, Vec<LootPool>>>,
     pub(crate) raw_loot_tables: Mutex<HashMap<String, String>>,
     pub(crate) mob_loot_tables: Mutex<HashMap<i64, Vec<LootPool>>>,
-    pub(crate) advancements: Mutex<HashMap<String, Advancement>>,
+    pub(crate) advancements: Mutex<VersionedMap<String, Advancement>>,
     pub(crate) advancement_extras: Mutex<HashMap<String, AdvancementExtras>>,
     pub(crate) registry: Mutex<DatapackRegistry>,
     pub(crate) custom_recipes: Mutex<Vec<CustomRecipeEntry>>,
@@ -281,5 +327,22 @@ mod world_domain_stores_tests {
         assert!(imports.entity_chunks.lock_unpoison().is_empty());
         assert!(imports.entity_tombstones.lock_unpoison().is_empty());
         assert!(imports.entity_spawns.lock_unpoison().is_empty());
+    }
+
+    #[test]
+    fn versioned_map_bumps_only_on_mutation() {
+        let mut map: VersionedMap<String, i32> = VersionedMap::default();
+        assert_eq!(map.version(), 0);
+        assert!(map.is_empty());
+        assert_eq!(map.get("a"), None);
+        assert_eq!(map.version(), 0, "Deref reads must not bump version");
+        map.insert("a".to_string(), 1);
+        let v1 = map.version();
+        assert!(v1 > 0);
+        assert_eq!(map.get("a"), Some(&1));
+        assert_eq!(map.version(), v1);
+        map.replace(HashMap::from([("b".to_string(), 2)]));
+        assert!(map.version() > v1);
+        assert_eq!(map.get("b"), Some(&2));
     }
 }

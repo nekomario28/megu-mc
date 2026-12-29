@@ -828,7 +828,7 @@ impl DatapackContent {
         drop_orphaned_advancement_extras(&mut self.advancement_extras, &self.advancements);
         {
             let mut store = advancements().lock_unpoison();
-            *store = self.advancements;
+            store.replace(self.advancements);
         }
         {
             let mut store = advancement_extras().lock_unpoison();
@@ -5368,7 +5368,7 @@ struct AdvancementExtras {
     /// tables and a function hook.
     rewards: AdvancementRewards,
 }
-fn advancements() -> &'static Mutex<HashMap<String, Advancement>> {
+fn advancements() -> &'static Mutex<VersionedMap<String, Advancement>> {
     &datapack_reload_store().advancements
 }
 fn advancement_extras() -> &'static Mutex<HashMap<String, AdvancementExtras>> {
@@ -6068,55 +6068,22 @@ mod w26_scoreboard_bossbar_tests {
 /// The rest of the scan only exists to find advancements whose criteria all hold; an
 /// advancement can only newly complete on an event that matches one of its criteria, so
 /// visiting the matching ones is equivalent. The index follows the datapack revision.
-type AdvancementEventIndex = HashMap<String, Vec<(String, String)>>;
+type AdvancementEventIndex = HashMap<String, std::sync::Arc<Vec<(String, String)>>>;
 
-/// Cached view of what an `adv_event(pname, "tick", None)` call can touch,
-/// rebuilt lazily when the advancement set moves.
 struct TickAdvIndex {
-    /// `content_revision()` at the last re-derivation.
     revision: u64,
-    /// `adv_key_fingerprint(advancements())` then: a republish bumps
-    /// `revision`, but the tests that edit the map directly
-    /// (`advancements().insert`, a whole-map snapshot swap) do not — the id-set
-    /// fingerprint still betrays insert/remove/rename, even a same-length
-    /// swap a `len()` check cannot see.
-    advs_fp: u64,
-    /// `(advancement id, criteria the etype=None call can record, all criteria)`
-    /// for every advancement holding at least one recordable criterion — the
-    /// only advancements the call can `touched`-mark and therefore grant. The
-    /// full criterion list decides whether a replay would grant: an
-    /// advancement whose criteria already all sit in `adv_prog` but not in
-    /// `adv_done` (a revoked one) is granted again by the next call.
+    advs_version: u64,
     candidates: Vec<(String, Vec<String>, Vec<String>)>,
-    /// Whether any advancement carries a "tick" criterion at all — including
-    /// etype-typed ones an `etype=None` call can never record. When none do,
-    /// the full path returns before its `adv_prog` row creation and so must
-    /// this verdict.
     any_tick: bool,
 }
 
 static TICK_ADV_INDEX: Mutex<TickAdvIndex> = Mutex::new(TickAdvIndex {
     revision: u64::MAX,
-    advs_fp: u64::MAX,
+    advs_version: u64::MAX,
     candidates: Vec::new(),
     any_tick: false,
 });
 
-/// Order-independent FNV-1a fingerprint of the advancement id set: an
-/// insert/remove/rename changes it with or without a `content_revision()`
-/// bump and regardless of the map length, so a same-length swap cannot hide
-/// from the index the way `len()` would. `0` for an empty map.
-fn adv_key_fingerprint(advs: &HashMap<String, Advancement>) -> u64 {
-    advs.keys().fold(0u64, |acc, id| {
-        acc ^ megu_core::hash::fnv1a64_str(id)
-    })
-}
-
-/// The `(id, recordable criteria, all criteria)` triples an `etype=None`
-/// "tick" event can mark for each advancement that has any — exactly the
-/// `tr == event && (want.is_none() || *want == etype)` match the full path
-/// applies — plus whether "tick" appears at all (etype-typed criteria
-/// included).
 type TickAdvCandidates = (Vec<(String, Vec<String>, Vec<String>)>, bool);
 
 fn tick_adv_candidates(
@@ -6149,30 +6116,18 @@ fn tick_adv_candidates(
     (candidates, any_tick)
 }
 
-/// Fast verdict for the per-player-per-tick `adv_event(pname, "tick", None)`
-/// call. Returns `true` only when replaying the full path could not record a
-/// criterion or grant anything for this player: either no advancement can
-/// fire on "tick" at all, or every tick criterion the call could record is
-/// already in `adv_prog` (and every grantable advancement already in
-/// `adv_done`). The verdict reads the same tables the full path does on every
-/// call — `content_revision()` plus the id-set fingerprint for
-/// `advancements()`, and `adv_prog()`/`adv_done()` directly — so
-/// `/advancement grant|revoke`, a
-/// datapack republish, a save load or a direct test-side mutation is seen on
-/// the very next call.
 fn tick_adv_settled(pname: &str) -> bool {
     let revision = content_revision();
     let mut index = TICK_ADV_INDEX.lock_unpoison();
     let advs = match advancements().try_lock() {
         Ok(advs) => advs,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        // The map is being republished under us; take the full path.
         Err(std::sync::TryLockError::WouldBlock) => return false,
     };
-    let advs_fp = adv_key_fingerprint(&advs);
-    if index.revision != revision || advs_fp != index.advs_fp {
+    let advs_version = advs.version();
+    if index.revision != revision || advs_version != index.advs_version {
         index.revision = revision;
-        index.advs_fp = advs_fp;
+        index.advs_version = advs_version;
         (index.candidates, index.any_tick) = tick_adv_candidates(&advs);
     }
     if !index.any_tick {
@@ -6390,34 +6345,38 @@ struct AdvPlayerFacts {
 }
 
 impl AdvPlayerFacts {
-    fn capture(pname: &str) -> Self {
-        let Some(client) = client_snapshot()
-            .into_iter()
-            .find(|client| client.name == pname)
-        else {
+    fn capture(pname: &str, capture_items: bool) -> Self {
+        let client = {
+            let guard = clients().lock_unpoison();
+            guard.iter().find(|c| c.name == pname).cloned()
+        };
+        let Some(client) = client else {
             return Self::default();
         };
-        let dim = *client.dim_guard();
-        let (x, y, z, ..) = *client.pos_guard();
+        let (dim, (x, y, z, ..)) = {
+            let t = client.transform.lock_unpoison();
+            (t.dim, t.pos)
+        };
         let mut items: HashMap<i64, i32> = HashMap::new();
-        for stack in client
-            .inv_guard()
-            .values()
-        {
-            if stack.1 > 0 {
-                let count = items.entry(stack.0).or_insert(0);
-                *count = count.saturating_add(i32::from(stack.1));
+        if capture_items {
+            for stack in client.inv_guard().values() {
+                if stack.1 > 0 {
+                    let count = items.entry(stack.0).or_insert(0);
+                    *count = count.saturating_add(i32::from(stack.1));
+                }
             }
         }
-        // `Eff.id` is the internal (registry id - 1) form; the criteria name
-        // registry ids, which is what the loaded effect registry answers.
-        let effects = client
-            .effs
-            .lock_unpoison()
-            .iter()
-            .filter(|effect| effect.left != 0)
-            .filter_map(|effect| effects::effect_registry_id_of_internal(effect.id))
-            .collect();
+        let effects = {
+            let ef = client.effs.lock_unpoison();
+            if ef.is_empty() {
+                HashSet::new()
+            } else {
+                ef.iter()
+                    .filter(|effect| effect.left != 0)
+                    .filter_map(|effect| effects::effect_registry_id_of_internal(effect.id))
+                    .collect()
+            }
+        };
         Self {
             dim: Some(dim),
             pos: Some((x, y, z)),
@@ -6886,40 +6845,37 @@ fn advancement_criterion_matches(
     advancement_conditions_match(facts, event, etype, item, conditions)
 }
 
-/// The `(advancement id, criterion)` pairs an `event` trigger can fire, read
-/// from a one-entry cache keyed by the datapack revision and the id-set
-/// fingerprint. The cache guard lives inside this helper so `adv_event` never
-/// holds it across `adv_done`/`adv_prog`/`advancement_extras`.
 fn adv_event_candidates(
-    advs: &HashMap<String, Advancement>,
+    advs: &VersionedMap<String, Advancement>,
     event: &str,
-) -> Option<Vec<(String, String)>> {
+) -> Option<std::sync::Arc<Vec<(String, String)>>> {
     static INDEX: Mutex<Option<(u64, u64, AdvancementEventIndex)>> = Mutex::new(None);
     let revision = content_revision();
+    let advs_version = advs.version();
     let mut index = INDEX.lock_unpoison();
-    // A datapack republish bumps `revision`; tests and command paths that
-    // edit the map directly do not, so the id-set fingerprint is the
-    // second key — an insert/remove/rename at any length still re-derives.
-    let advs_fp = adv_key_fingerprint(advs);
     if index
         .as_ref()
-        .is_none_or(|(cached, fp, _)| *cached != revision || *fp != advs_fp)
+        .is_none_or(|(cached, ver, _)| *cached != revision || *ver != advs_version)
     {
-        let mut by_event = AdvancementEventIndex::new();
+        let mut grouped: HashMap<String, Vec<(String, String)>> = HashMap::new();
         for (id, advancement) in advs.iter() {
             for (criterion, trigger, _) in &advancement.criteria {
-                by_event
+                grouped
                     .entry(trigger.clone())
                     .or_default()
                     .push((id.clone(), criterion.clone()));
             }
         }
-        *index = Some((revision, advs_fp, by_event));
+        let by_event: AdvancementEventIndex = grouped
+            .into_iter()
+            .map(|(k, v)| (k, std::sync::Arc::new(v)))
+            .collect();
+        *index = Some((revision, advs_version, by_event));
     }
     index
         .as_ref()
         .and_then(|(_, _, by_event)| by_event.get(event))
-        .cloned()
+        .map(std::sync::Arc::clone)
 }
 
 fn adv_event(pname: &str, event: &str, etype: Option<i64>) {
@@ -6949,26 +6905,27 @@ fn adv_event_with(pname: &str, event: &str, etype: Option<i64>, item: Option<i64
         }
         return;
     }
-    // Events with no loaded criterion return before the player facts are read:
-    // the tick path pays nothing for a tree that cannot fire on it.
-    {
+    let (first_ver, candidates) = {
         let advs = advancements().lock_unpoison();
-        if adv_event_candidates(&advs, event).is_none() {
+        let Some(cands) = adv_event_candidates(&advs, event) else {
             if let Some(t) = __t {
                 tickprof::add("adv/total", t.elapsed());
             }
             return;
-        }
-    }
-    // The live facts a criterion's JSON `conditions` are evaluated against are
-    // captured up front, so the matcher never nests the client table, the world
-    // generator or the datapack tag maps inside the advancement store locks.
-    let facts = AdvPlayerFacts::capture(pname);
+        };
+        (advs.version(), cands)
+    };
+    let facts = AdvPlayerFacts::capture(pname, event == "inventory_changed");
     let mut grants: Vec<String> = Vec::new();
     {
         let advs = advancements().lock_unpoison();
-        let Some(candidates) = adv_event_candidates(&advs, event) else {
-            return;
+        let candidates = if advs.version() == first_ver {
+            candidates
+        } else {
+            let Some(cands) = adv_event_candidates(&advs, event) else {
+                return;
+            };
+            cands
         };
         if adv_done()
             .get(pname)
@@ -6983,15 +6940,10 @@ fn adv_event_with(pname: &str, event: &str, etype: Option<i64>, item: Option<i64
         let mut adv_state = lock_advancement_progress();
         let AdvancementProgressState { prog, done, .. } = &mut *adv_state;
         let pp = prog.entry(pname.to_string()).or_default();
-        // Only the advancements that can fire on this event: their criteria are the
-        // only ones this call can complete. The completion test still walks *all* of an
-        // advancement's criteria, so a partially satisfied one is judged as before.
         let granted = done.get(pname);
-        // (advancement id -> the criteria this event satisfied), so an advancement
-        // reached by several criteria is only walked once.
         let extras = advancement_extras().lock_unpoison();
         let mut touched: HashMap<&str, ()> = HashMap::new();
-        for (id, cn) in &candidates {
+        for (id, cn) in candidates.iter() {
             if granted.is_some_and(|g| g.contains(id)) {
                 continue;
             }
@@ -20702,7 +20654,7 @@ mod audit1_advancement_tests {
         let conditions = crate::json::jparse(
             br#"{"items":[{"items":"minecraft:stone"}]}"#,
         ).expect("item predicate parses");
-        let offline = AdvPlayerFacts::capture("NoSuchPlayer");
+        let offline = AdvPlayerFacts::capture("NoSuchPlayer", true);
         assert!(
             !advancement_criterion_matches(
                 &offline,
@@ -20720,7 +20672,7 @@ mod audit1_advancement_tests {
             (name_to_item("stone").unwrap(), 1, Vec::new()),
         );
         clients().lock_unpoison().push(Arc::new(client));
-        let facts = AdvPlayerFacts::capture("totem-test");
+        let facts = AdvPlayerFacts::capture("totem-test", true);
         assert!(advancement_criterion_matches(
             &facts,
             "inventory_changed",
@@ -21024,7 +20976,7 @@ mod audit1_advancement_tests {
             }
             adv_event(pname, "effects_changed", None);
             assert!(!granted(id, pname), "one effect is not all seventeen");
-            let facts = AdvPlayerFacts::capture(pname);
+            let facts = AdvPlayerFacts::capture(pname, false);
             let single = crate::json::jparse(br#"{"minecraft:speed":{}}"#)
                 .expect("effect predicate parses");
             assert!(

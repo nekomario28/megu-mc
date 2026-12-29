@@ -252,10 +252,11 @@ impl ContainerBeKind {
         }
     }
 
+    pub(crate) fn from_block_state(state: u32) -> Self {
+        breg().map(|reg| Self::from_block_name(reg.name_of(state))).unwrap_or(Self::Chest)
+    }
     pub(crate) fn from_live_block(pos: DimBlockPos) -> Self {
-        breg()
-            .map(|reg| Self::from_block_name(reg.name_of(block_at_cached_dim(pos.0, pos.1, pos.2, pos.3))))
-            .unwrap_or(Self::Chest)
+        Self::from_block_state(block_at_cached_dim(pos.0, pos.1, pos.2, pos.3))
     }
 
     pub(crate) fn vanilla_id(self) -> &'static str {
@@ -1923,6 +1924,12 @@ impl BlockEntityStore {
     }
 
     pub(crate) fn container_items_or_insert(&mut self, pos: DimBlockPos) -> &mut SlotMap {
+        self.container_items_or_insert_with_kind(pos, None)
+    }
+    pub(crate) fn container_items_or_insert_with_state(&mut self, pos: DimBlockPos, state: u32) -> &mut SlotMap {
+        self.container_items_or_insert_with_kind(pos, Some(ContainerBeKind::from_block_state(state)))
+    }
+    fn container_items_or_insert_with_kind(&mut self, pos: DimBlockPos, kind: Option<ContainerBeKind>) -> &mut SlotMap {
         self.version = self.version.wrapping_add(1);
         let prev_kind = match self.entries.remove(&pos) {
             Some(BlockEntity::Container(existing)) => Some(existing.kind),
@@ -1932,11 +1939,9 @@ impl BlockEntityStore {
             self.block_ids.remove(&pos);
             self.index_add(pos);
         }
-        &mut self
-            .containers
-            .entry(pos)
-            .or_insert_with(|| (prev_kind.unwrap_or_else(|| ContainerBeKind::from_live_block(pos)), SlotMap::default()))
-            .1
+        &mut self.containers.entry(pos).or_insert_with(|| {
+            (prev_kind.or(kind).unwrap_or_else(|| ContainerBeKind::from_live_block(pos)), SlotMap::default())
+        }).1
     }
 
     pub(crate) fn insert_container_items(&mut self, pos: DimBlockPos, items: SlotMap) -> Option<SlotMap> {
@@ -1955,8 +1960,8 @@ impl BlockEntityStore {
         Some(items)
     }
 
-    pub(crate) fn set_pending_loot(&mut self, pos: DimBlockPos, kind: crate::generation_payload::ContainerKind, table: String, seed: Option<i64>) {
-        let be_kind = ContainerBeKind::from_live_block(pos);
+    pub(crate) fn set_pending_loot_with_state(&mut self, pos: DimBlockPos, state: u32, kind: crate::generation_payload::ContainerKind, table: String, seed: Option<i64>) {
+        let be_kind = ContainerBeKind::from_block_state(state);
         self.insert(pos, BlockEntity::Container(UnifiedContainerBe { kind: be_kind, contents: ContainerContents::PendingLoot { kind, table, seed } }));
     }
 

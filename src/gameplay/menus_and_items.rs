@@ -16063,30 +16063,22 @@ fn live_block_entity_snapshot(key @ (dim, x, y, z): DimBlockPos) -> Option<(u32,
     })
 }
 
-fn restore_live_block_entity(key @ (dim, x, y, z): DimBlockPos, tag: &Tag) -> bool {
+fn restore_live_block_entity_with_state(key @ (dim, x, y, z): DimBlockPos, state: u32, tag: &Tag) -> bool {
     with_save_guard(|| {
         let Some(reg) = breg() else { return false };
-        let state = block_at_dim(dim, x, y, z);
-        let Some(block) = reg.block_id_of(state) else {
-            return false;
-        };
+        let Some(block) = reg.block_id_of(state) else { return false; };
         if is_sign_block_state(state) {
             return restore_sign_block_entity(dim, x, y, z, state, tag);
         }
-        let Some(id) = live_block_entity_id(reg.name_of(state)) else {
-            return false;
-        };
-        if block_entity_str_field(tag, "id").as_deref() != Some(id) {
-            return false;
-        }
-        let Some(entity) = BlockEntity::load_live(reg, state, id, tag) else {
-            return false;
-        };
-        unified_block_entities()
-            .lock_unpoison()
-            .insert_with_block(key, block, entity);
+        let Some(id) = live_block_entity_id(reg.name_of(state)) else { return false; };
+        if block_entity_str_field(tag, "id").as_deref() != Some(id) { return false; }
+        let Some(entity) = BlockEntity::load_live(reg, state, id, tag) else { return false; };
+        unified_block_entities().lock_unpoison().insert_with_block(key, block, entity);
         true
     })
+}
+fn restore_live_block_entity(key @ (dim, x, y, z): DimBlockPos, tag: &Tag) -> bool {
+    restore_live_block_entity_with_state(key, block_at_dim(dim, x, y, z), tag)
 }
 
 /// The `BLOCK_ENTITY` loot parameter of a block whose block entity is already

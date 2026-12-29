@@ -94,17 +94,19 @@ fn env_flag(name: &str, default: bool) -> bool {
 
 fn parallel_env_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| env_flag("MEGU_TICK_PARALLEL", true))
+    *ENABLED.get_or_init(|| {
+        env_flag("MEGU_TICK_PARALLEL", std::thread::available_parallelism().is_ok_and(|n| n.get() >= 4))
+    })
 }
 
 /// -1 = env decides, 0 = force serial, 1 = force parallel (test hook).
 static PARALLEL_OVERRIDE: AtomicI8 = AtomicI8::new(-1);
 
-fn parallel_enabled() -> bool {
+fn parallel_enabled(stage: TickStage, len: usize) -> bool {
     match PARALLEL_OVERRIDE.load(Ordering::Relaxed) {
         0 => false,
         1 => true,
-        _ => parallel_env_enabled(),
+        _ => len >= match stage { TickStage::MobProbe => 64, TickStage::MobFireSnapshot => 512 } && parallel_env_enabled(),
     }
 }
 
@@ -113,20 +115,10 @@ pub(crate) fn set_parallel_override(v: Option<bool>) {
     PARALLEL_OVERRIDE.store(v.map(i8::from).unwrap_or(-1), Ordering::Relaxed);
 }
 
-/// Stage jobs one worker task computes and commits as a single batch. A range
-/// worker still computes each job independently — identical inputs, identical
-/// output — but lands up to this many results under one `results` lock and one
-/// condvar wake instead of one task/lock/notify per job.
 const STAGE_BATCH_SIZE: usize = 32;
-
-/// -1 = `STAGE_BATCH_SIZE`, otherwise the fixed range size (test hook).
 static STAGE_BATCH_OVERRIDE: AtomicI64 = AtomicI64::new(-1);
-
 fn stage_batch_size() -> usize {
-    match STAGE_BATCH_OVERRIDE.load(Ordering::Relaxed) {
-        n if n > 0 => n as usize,
-        _ => STAGE_BATCH_SIZE,
-    }
+    match STAGE_BATCH_OVERRIDE.load(Ordering::Relaxed) { n if n > 0 => n as usize, _ => STAGE_BATCH_SIZE }
 }
 
 #[cfg(all(test, megu_vanilla_data))]
@@ -537,8 +529,8 @@ pub(crate) fn env_probe(dim: DimId, _reg: &BReg, etype: i64, pos: (f64, f64, f64
         in_lava: mob_in_lava_dim(dim, etype, pos.0, pos.1, pos.2),
         submerged: mob_drowning_submerged_dim(dim, etype, pos.0, pos.1, pos.2),
         cell_solid: mob_cell_solid_dim(dim, pos.0, pos.1 + eye_h, pos.2),
-        sky_height: height_at_dim(dim, bx, bz),
-        below_block: block_at_dim(dim, bx, by - 1, bz),
+        sky_height: if crate::etype_is(etype, "spider") { height_at_dim(dim, bx, bz) } else { 0 },
+        below_block: if crate::etype_is(etype, "sheep") { block_at_dim(dim, bx, by - 1, bz) } else { 0 },
     }
 }
 
@@ -986,7 +978,7 @@ where
 {
     let len = inputs.len();
     let mut batch = TickStageBatch::empty(stage, len, validate_epoch);
-    if len == 0 || !parallel_enabled() {
+    if len == 0 || !parallel_enabled(stage, len) {
         return batch;
     }
     let pool = pool();

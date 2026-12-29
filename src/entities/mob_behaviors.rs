@@ -6128,27 +6128,25 @@ pub(crate) fn live_zombie_drown_tick() {
     let mut converted: Vec<(i32, DimId, MobPos, &'static str)> = Vec::new();
     {
         let mobs_guard = mobs().lock_unpoison();
-        let alive: HashSet<i32> = mobs_guard.iter().map(|mob| mob.eid).collect();
         let mut sides = entity_sides();
         let EntitySideStore {
             zombie_drown_states: states,
             skeleton_stray_states: stray_states,
             ..
         } = &mut *sides;
-        states.retain(|eid, _| alive.contains(eid));
-        stray_states.retain(|eid, _| alive.contains(eid));
+        if !states.is_empty() || !stray_states.is_empty() {
+            let alive: HashSet<i32> = mobs_guard.iter().map(|mob| mob.eid).collect();
+            states.retain(|eid, _| alive.contains(eid));
+            stray_states.retain(|eid, _| alive.contains(eid));
+        }
         for mob in mobs_guard.iter() {
-            if mob_has_no_ai(mob.eid) {
-                continue;
-            }
             let spec_name = entity_spec_by_id(mob.etype).map(|spec| spec.name);
             if spec_name == Some("minecraft:skeleton") {
                 if let Some(rem) = stray_states.get_mut(&mob.eid) {
-                    if *rem > 0 {
+                    if !mob_has_no_ai(mob.eid) && *rem > 0 {
                         *rem -= 1;
                         if *rem == 0 {
-                            let pos = *mob.pos.lock_unpoison();
-                            converted.push((mob.eid, mob.dim, pos, "stray"));
+                            converted.push((mob.eid, mob.dim, *mob.pos.lock_unpoison(), "stray"));
                         }
                     }
                 }
@@ -6159,6 +6157,7 @@ pub(crate) fn live_zombie_drown_tick() {
                 Some("minecraft:husk") => "zombie",
                 _ => continue,
             };
+            if mob_has_no_ai(mob.eid) { continue; }
             let (x, y, z, yaw, pitch) = *mob.pos.lock_unpoison();
             let state = states.entry(mob.eid).or_insert(ZombieDrownState {
                 submerged: 0,

@@ -897,7 +897,7 @@ fn section_pool() -> &'static SectionPool {
         // Section packing + emitter collection is ~1-2ms/chunk vs ~150ms for
         // terrain noise; capping section workers avoids oversubscribing cores
         // alongside `streamgen-w*` and `chunk-delivery-w*`.
-        let workers = (stream_gen_jobs() / 2).clamp(2, 6);
+        let workers = (stream_gen_jobs() / 2).clamp(1, 6);
         SectionPool::new(workers, STREAM_GEN_CAP, run_section_task)
     })
 }

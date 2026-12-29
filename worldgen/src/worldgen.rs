@@ -13429,29 +13429,29 @@ static PER_DIM_EFFECT_QUEUES: std::sync::LazyLock<Mutex<HashMap<DimId, Generatio
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn generation_effects_dim(dim: DimId) -> Option<GenerationEffectsHandle> {
-    PER_DIM_EFFECT_QUEUES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&dim)
-        .cloned()
+    PER_DIM_EFFECT_QUEUES.lock().unwrap_or_else(|e| e.into_inner()).get(&dim).cloned()
 }
-
-/// Drain completed generation payloads for one dimension without waiting for terrain or
-/// feature generation. The queue only receives a chunk's effects after that chunk's
-/// placement commit, so draining it cannot observe a half-written placement.
 pub fn take_generation_payloads_for_dim(dim: DimId) -> GenerationPayloads {
-    let Some(handle) = generation_effects_dim(dim) else {
-        return Vec::new();
-    };
-    let mut effects = handle.lock().unwrap_or_else(|e| e.into_inner());
-    std::mem::take(&mut effects.staged_payloads)
+    let Some(handle) = generation_effects_dim(dim) else { return Vec::new(); };
+    let out = std::mem::take(&mut handle.lock().unwrap_or_else(|e| e.into_inner()).staged_payloads);
+    out
 }
-
-pub type GenerationEffectsSaveSnapshot = (
-    GenerationPayloads,
-    HashSet<(i32, i32)>,
-    HashSet<(i32, i32, usize)>,
-);
+pub fn has_pending_generation_payloads(dim: DimId) -> bool {
+    generation_effects_dim(dim).is_some_and(|h| !h.lock().unwrap_or_else(|e| e.into_inner()).staged_payloads.is_empty())
+}
+pub fn peek_generation_payload_block_positions(dim: DimId) -> Vec<(i32, i32, i32)> {
+    let Some(handle) = generation_effects_dim(dim) else { return Vec::new(); };
+    use crate::generation_payload::GenerationPayload as Gp;
+    let out = handle.lock().unwrap_or_else(|e| e.into_inner()).staged_payloads.iter().filter_map(|(pos, p)| {
+        matches!(p, Gp::Sign(_) | Gp::BlockEntityNbt(_) | Gp::LootContainer { .. } | Gp::Container { .. }).then_some(*pos)
+    }).collect();
+    out
+}
+pub fn requeue_generation_payloads_for_dim(dim: DimId, items: GenerationPayloads) {
+    if items.is_empty() { return; }
+    if let Some(h) = generation_effects_dim(dim) { h.lock().unwrap_or_else(|e| e.into_inner()).staged_payloads.extend(items); }
+}
+pub type GenerationEffectsSaveSnapshot = (GenerationPayloads, HashSet<(i32, i32)>, HashSet<(i32, i32, usize)>);
 
 #[cfg(all(any(test, feature = "test-support"), megu_vanilla_data))]
 type GenerationEffectsIsolationEntry = (

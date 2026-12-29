@@ -1519,166 +1519,125 @@ fn emit_plate_transition_sound(
 type ActiveTripwireSet = HashSet<DimBlockPos>;
 
 
-/// Pressure plates and tripwire contact scan: gathers players (excluding
-/// spectators), mobs, and dropped items per cell, updates both boolean and
-/// weighted pressure plates, and triggers tripwire hook re-evaluation when
-/// entities enter or leave `minecraft:tripwire` cells.
 fn pressure_plate_tick() {
+    thread_local! {
+        static PLATE_SPOTS: std::cell::RefCell<Vec<(DimChunkKey, DimBlockPos, PlateOccupancy)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
     let __prof = tickprof::enabled();
     let __tspots = __prof.then(std::time::Instant::now);
-    let mut spots: std::collections::HashMap<DimBlockPos, PlateOccupancy> =
-        std::collections::HashMap::new();
-    {
+    PLATE_SPOTS.with(|cell| {
+        let mut raw = cell.borrow_mut();
+        raw.clear();
+        let mut push_spot = |dim: DimId, fx: f64, fy: f64, fz: f64, living: u32| {
+            let (x, y, z) = (fx.floor() as i32, fy.floor() as i32, fz.floor() as i32);
+            raw.push(((dim, x >> 4, z >> 4), (dim, x, y, z), PlateOccupancy { living, total: 1 }));
+        };
         for c in clients().lock_unpoison().iter() {
-            // `BasePressurePlateBlock.getSignalStrength` counts the entities in
-            // its touch box with `Level.getEntitiesOfClass`, whose default
-            // selector is `EntitySelector.NO_SPECTATORS`. A spectator therefore
-            // never presses a plate, and it also has no collision with the
-            // world, so it can stand inside the plate's cell unmoved.
-            if c.is_spectator() {
-                continue;
-            }
-            let dim = *c.dim_guard();
-            let p = c.pos_guard();
-            let entry = spots
-                .entry((dim, p.0.floor() as i32, p.1.floor() as i32, p.2.floor() as i32))
-                .or_default();
-            entry.living = entry.living.saturating_add(1);
-            entry.total = entry.total.saturating_add(1);
+            if !c.is_spectator() { let t = *c.transform.lock_unpoison(); push_spot(t.dim, t.pos.0, t.pos.1, t.pos.2, 1); }
         }
-    }
-    {
-        for m in mobs()
-            .lock_unpoison()
-            .iter()
-        {
-            let p = m.pos.lock_unpoison();
-            let entry = spots
-                .entry((m.dim, p.0.floor() as i32, p.1.floor() as i32, p.2.floor() as i32))
-                .or_default();
-            entry.living = entry.living.saturating_add(1);
-            entry.total = entry.total.saturating_add(1);
+        for m in mobs().lock_unpoison().iter() {
+            let p = m.pos.lock_unpoison(); push_spot(m.dim, p.0, p.1, p.2, 1);
         }
-    }
-    {
         let dp = drops().lock_unpoison();
-        let dims = drop_dims().lock_unpoison();
-        for d in dp.iter() {
-            let dim = drop_dim_in(&dims, d.eid);
-            let entry = spots
-                .entry((dim, d.x.floor() as i32, d.y.floor() as i32, d.z.floor() as i32))
-                .or_default();
-            entry.total = entry.total.saturating_add(1);
+        if !dp.is_empty() {
+            let dims = drop_dims().lock_unpoison();
+            for d in dp.iter() { push_spot(drop_dim_in(&dims, d.eid), d.x, d.y, d.z, 0); }
         }
-    }
-    if let Some(t) = __tspots {
-        tickprof::add("plates/spot_gather", t.elapsed());
-    }
-    let __tloop = __prof.then(std::time::Instant::now);
-    let mut pw = powered_plates().lock_unpoison();
-    if __prof {
-        use std::sync::atomic::Ordering;
-        tickprof::PLATE_SPOTS.fetch_add(spots.len() as u64, Ordering::Relaxed);
-    }
-    let reg = breg();
-    let mut tripwire_wakes: Vec<(DimId, RsPos)> = Vec::new();
-    let mut tw_active = active_tripwires();
-    for (&(dim, x, y, z), &occ) in spots.iter() {
-        // A pressure plate or tripwire the server can power was placed by a player,
-        // so it is in the overlay. Reading the overlay only keeps this loop off
-        // the worldgen path entirely.
-        let st = overlay_block_dim(dim, x, y, z).unwrap_or(0);
-        if st == 0 {
-            continue;
+        drop(dp);
+        raw.sort_unstable_by_key(|&(ck, pos, _)| (ck, pos));
+        let mut w = 0usize;
+        for i in 0..raw.len() {
+            if w > 0 && raw[w - 1].1 == raw[i].1 {
+                raw[w - 1].2.living = raw[w - 1].2.living.saturating_add(raw[i].2.living);
+                raw[w - 1].2.total = raw[w - 1].2.total.saturating_add(raw[i].2.total);
+            } else {
+                raw[w] = raw[i];
+                w += 1;
+            }
         }
+        raw.truncate(w);
+        if let Some(t) = __tspots { tickprof::add("plates/spot_gather", t.elapsed()); }
+        let __tloop = __prof.then(std::time::Instant::now);
+        if __prof { tickprof::PLATE_SPOTS.fetch_add(raw.len() as u64, std::sync::atomic::Ordering::Relaxed); }
+        let reg = breg();
+        let mut tripwire_wakes: Vec<(DimId, RsPos)> = Vec::new();
+        let mut plate_on_writes: Vec<(DimBlockPos, u32, u32, bool, bool)> = Vec::new();
+        let mut pw_updates: Vec<(DimBlockPos, bool)> = Vec::new();
+        let mut tw_inserts: Vec<DimBlockPos> = Vec::new();
+        let mut i = 0usize;
+        while i < raw.len() {
+            let ck = raw[i].0;
+            let mut end = i + 1;
+            while end < raw.len() && raw[end].0 == ck { end += 1; }
+            if let Some(reg) = reg {
+                let shard = world().read(&ck);
+                if let Some(chunk) = shard.get(&ck) {
+                    for &(_, pos @ (dim, x, y, z), occ) in &raw[i..end] {
+                        let Some(&st) = chunk.get(&local_idx(x, y, z)) else { continue };
+                        if st == 0 { continue; }
+                        if let Some((next, active)) = plate_state_for_occupancy(reg, st, occ) {
+                            if next != st { plate_on_writes.push((pos, st, next, plate_is_powered(reg, st), active)); }
+                            pw_updates.push((pos, active));
+                        } else if reg.name_of(st) == "minecraft:tripwire" {
+                            tw_inserts.push(pos);
+                            if reg.get_prop(st, "powered").as_deref() != Some("true") { tripwire_wakes.push((dim, RsPos(x, y, z))); }
+                        }
+                    }
+                }
+            }
+            i = end;
+        }
+        let apply_plate = |reg: &_, (dim, x, y, z): DimBlockPos, st: u32, next: u32, was_active: bool, active: bool| {
+            set_block_dim(dim, x, y, z, next);
+            note_block_update_dim(dim, x, y, z, next);
+            emit_plate_transition_sound(reg, dim, RsPos(x, y, z), st, was_active, active);
+        };
         if let Some(reg) = reg {
-            if let Some((next, active)) = plate_state_for_occupancy(reg, st, occ) {
-                let was_active = plate_is_powered(reg, st);
-                if next != st {
-                    if __prof {
-                        tickprof::PLATE_ON.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    set_block_dim(dim, x, y, z, next);
-                    note_block_update_dim(dim, x, y, z, next);
-                    emit_plate_transition_sound(
-                        reg,
-                        dim,
-                        RsPos(x, y, z),
-                        st,
-                        was_active,
-                        active,
-                    );
-                }
-                if active {
-                    if pw.len() < MAX_POWERED_PLATES || pw.contains(&(dim, x, y, z)) {
-                        pw.insert((dim, x, y, z));
-                    }
-                } else {
-                    pw.remove(&(dim, x, y, z));
-                }
-            } else if reg.name_of(st) == "minecraft:tripwire" {
-                tw_active.insert((dim, x, y, z));
-                if reg.get_prop(st, "powered").as_deref() != Some("true") {
-                    tripwire_wakes.push((dim, RsPos(x, y, z)));
+            for (pos, st, next, was_active, active) in plate_on_writes {
+                if __prof { tickprof::PLATE_ON.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+                apply_plate(reg, pos, st, next, was_active, active);
+            }
+        }
+        if let Some(t) = __tloop { tickprof::add("plates/on_loop", t.elapsed()); }
+        let __toff = __prof.then(std::time::Instant::now);
+        let has_spot = |key: &DimBlockPos| {
+            let ck = (key.0, key.1 >> 4, key.3 >> 4);
+            raw.binary_search_by_key(&(ck, *key), |&(c, p, _)| (c, p)).is_ok()
+        };
+        let off: Vec<DimBlockPos> = {
+            let mut pw = powered_plates().lock_unpoison();
+            for (pos, active) in pw_updates {
+                if active { if pw.len() < MAX_POWERED_PLATES || pw.contains(&pos) { pw.insert(pos); } } else { pw.remove(&pos); }
+            }
+            let off: Vec<DimBlockPos> = pw.iter().filter(|k| !has_spot(k)).copied().collect();
+            for k in &off { pw.remove(k); }
+            off
+        };
+        if let Some(reg) = reg {
+            for pos @ (dim, x, y, z) in off {
+                let st = overlay_block_dim(dim, x, y, z).unwrap_or(0);
+                if let Some((released, active)) = plate_state_for_occupancy(reg, st, PlateOccupancy::default()) {
+                    if released != st { apply_plate(reg, pos, st, released, plate_is_powered(reg, st), active); }
                 }
             }
         }
-    }
-    if let Some(t) = __tloop {
-        tickprof::add("plates/on_loop", t.elapsed());
-    }
-    let __toff = __prof.then(std::time::Instant::now);
-    let off: Vec<DimBlockPos> = pw
-        .iter()
-        .filter(|&&key| !spots.contains_key(&key))
-        .copied()
-        .collect();
-    for (dim, x, y, z) in off {
-        let st = overlay_block_dim(dim, x, y, z).unwrap_or(0);
-        if let Some(reg) = reg {
-            if let Some((released, active)) =
-                plate_state_for_occupancy(reg, st, PlateOccupancy::default())
-            {
-                let was_active = plate_is_powered(reg, st);
-                if released != st {
-                    set_block_dim(dim, x, y, z, released);
-                    note_block_update_dim(dim, x, y, z, released);
-                    emit_plate_transition_sound(
-                        reg,
-                        dim,
-                        RsPos(x, y, z),
-                        st,
-                        was_active,
-                        active,
-                    );
-                }
+        let tw_off: Vec<DimBlockPos> = {
+            let mut tw_active = active_tripwires();
+            for pos in tw_inserts { tw_active.insert(pos); }
+            let tw_off: Vec<DimBlockPos> = tw_active.iter().filter(|k| !has_spot(k)).copied().collect();
+            for k in &tw_off { tw_active.remove(k); }
+            tw_off
+        };
+        for (dim, x, y, z) in tw_off {
+            let st = overlay_block_dim(dim, x, y, z).unwrap_or(0);
+            if reg.is_some_and(|r| r.name_of(st) == "minecraft:tripwire" && r.get_prop(st, "powered").as_deref() == Some("true")) {
+                tripwire_wakes.push((dim, RsPos(x, y, z)));
             }
         }
-        pw.remove(&(dim, x, y, z));
-    }
-    drop(pw);
-    let tw_off: Vec<DimBlockPos> = tw_active
-        .iter()
-        .filter(|&&key| !spots.contains_key(&key))
-        .copied()
-        .collect();
-    for (dim, x, y, z) in tw_off {
-        tw_active.remove(&(dim, x, y, z));
-        let st = overlay_block_dim(dim, x, y, z).unwrap_or(0);
-        if reg.is_some_and(|reg| {
-            reg.name_of(st) == "minecraft:tripwire"
-                && reg.get_prop(st, "powered").as_deref() == Some("true")
-        }) {
-            tripwire_wakes.push((dim, RsPos(x, y, z)));
-        }
-    }
-    drop(tw_active);
-    for (dim, pos) in tripwire_wakes {
-        with_redstone_origins(|| run_redstone_pass(dim, pos, None));
-    }
-    if let Some(t) = __toff {
-        tickprof::add("plates/off_loop", t.elapsed());
-    }
+        for (dim, pos) in tripwire_wakes { with_redstone_origins(|| run_redstone_pass(dim, pos, None)); }
+        if let Some(t) = __toff { tickprof::add("plates/off_loop", t.elapsed()); }
+    });
 }
 
 fn environment_time_tick() {
@@ -3493,8 +3452,12 @@ fn tick_environment_snowballs(region: &Region, env_clients: &[Arc<Client>]) {
                 });
             }
         }
-        for (dim, seid, hit, pdx, pdz, kind, ix, iy, iz) in done {
+        for &(_, seid, ..) in &done {
             sl2.retain(|p0| p0.eid != seid);
+        }
+        drop(flights);
+        drop(sl2);
+        for (dim, seid, hit, pdx, pdz, kind, ix, iy, iz) in done {
             broadcast_seen_destroy(seid);
             clear_entity_dim(seid);
             match kind {
@@ -11414,13 +11377,9 @@ fn commit_live_mob_dimension(
     for (idx, mob) in mobs_snap.iter().enumerate() {
         by_eid.entry(mob.eid).or_insert(idx);
     }
-    // One registry snapshot for the whole pass: every `NoAI`/`Invulnerable`/
-    // helmet/leather/attack-damage row the loop reads is resolved here instead
-    // of one lock and one `e:<eid>` lookup per mob per fact.
     let facts = MobTickFactsBuf::acquire(mobs_snap);
-    // `LivingEntity.getTicksFrozen` — the same ramp `Entity.setTicksFrozen`
-    // drives. The table is reachable from this pass and nowhere else, so one
-    // guard spans the loop instead of one acquisition per mob.
+    let has_villagers = mobs_snap.iter().any(|m| etype_is(m.etype, "villager"));
+    let mut has_ages = !live_mob_ages().is_empty();
     const MAX_MOB_TICKS_FROZEN: usize = 8192;
     let mut mob_ticks_frozen = server_stores_root().mob_ticks_frozen.lock_unpoison();
     for (mob_idx, m) in mobs_snap.iter().enumerate() {
@@ -11683,68 +11642,57 @@ fn commit_live_mob_dimension(
                 "frog",
             ],
         ) {
-            let wb_id = name_to_effect("water_breathing");
-            let cp_id = name_to_effect("conduit_power");
-            let has_water_breathing = (wb_id.is_some() || cp_id.is_some())
-                && mob_effects().get(&m.eid).is_some_and(|rows| {
-                    rows.iter()
-                        .any(|e| e.left > 0 && (Some(e.id) == wb_id || Some(e.id) == cp_id))
-                });
             if !submerged {
                 m.air.set(server_ticks(AIR_SUPPLY_GT) as i32);
-            } else if has_water_breathing {
-                // Vanilla `LivingEntity.baseTick`: `canBreatheUnderwater` / `hasWaterBreathing`
-                // keeps air supply intact and prevents drowning damage.
-            } else if m.air.get() > 0 {
-                m.air.update_val(|a| a - 1);
-            } else if tick.is_multiple_of(server_ticks(20)) {
-                damage += 2.0;
+            } else {
+                let wb_id = name_to_effect("water_breathing");
+                let cp_id = name_to_effect("conduit_power");
+                let has_water_breathing = (wb_id.is_some() || cp_id.is_some())
+                    && mob_effects().get(&m.eid).is_some_and(|rows| {
+                        rows.iter()
+                            .any(|e| e.left > 0 && (Some(e.id) == wb_id || Some(e.id) == cp_id))
+                    });
+                if has_water_breathing {
+                } else if m.air.get() > 0 {
+                    m.air.update_val(|a| a - 1);
+                } else if tick.is_multiple_of(server_ticks(20)) {
+                    damage += 2.0;
+                }
             }
         }
-        {
-            // `Mob.isSunBurnTick`: live eye-cell magic brightness > 0.5, the
-            // live sky-visible check, and the water/rain/powder-snow veto. A
-            // non-empty HEAD stack wears instead of igniting.
+        if !skip_sun_burn && day && etype_any(
+            m.etype,
+            &[
+                "skeleton", "stray", "bogged", "phantom", "zombie", "drowned",
+                "zombie_villager",
+            ],
+        ) {
             let (mx, my, mz) = (mp.0, mp.1, mp.2);
             let eye_cell = [
                 mx.floor() as i32,
                 (my + f64::from(spec.eye_height)).floor() as i32,
                 mz.floor() as i32,
             ];
-            let in_powder_snow = reg.name_of(feet_state) == "minecraft:powder_snow";
-            let was_powder = mob_ticks_frozen
-                .get(&m.eid)
-                .copied()
-                .unwrap_or(mf.ticks_frozen)
-                > 0;
-            let in_rain = live_entity_in_rain(dim, reg, mx, my, mz, f64::from(spec.height));
-            let in_bubble = reg.name_of(feet_state) == "minecraft:bubble_column";
-            let wet_or_powder =
-                in_water || in_rain || in_powder_snow || was_powder || in_bubble;
-            let can_sun_burn_species = etype_any(
-                m.etype,
-                &[
-                    "skeleton", "stray", "bogged", "phantom", "zombie", "drowned",
-                    "zombie_villager",
-                ],
-            );
-            let (sky_visible, magic) = if !skip_sun_burn && day && can_sun_burn_species {
-                live_sky_and_magic_at(dim, eye_cell[0], eye_cell[1], eye_cell[2])
-            } else {
-                (false, 0.0)
-            };
+            let (sky_visible, magic) =
+                live_sky_and_magic_at(dim, eye_cell[0], eye_cell[1], eye_cell[2]);
             let mut sun_burn = false;
             if magic > 0.5 {
+                let in_powder_snow = reg.name_of(feet_state) == "minecraft:powder_snow";
+                let was_powder = mob_ticks_frozen
+                    .get(&m.eid)
+                    .copied()
+                    .unwrap_or(mf.ticks_frozen)
+                    > 0;
+                let in_rain = live_entity_in_rain(dim, reg, mx, my, mz, f64::from(spec.height));
+                let in_bubble = reg.name_of(feet_state) == "minecraft:bubble_column";
+                let wet_or_powder =
+                    in_water || in_rain || in_powder_snow || was_powder || in_bubble;
                 let roll = (world_rng::next_u64() >> 40) as f32 / (1u32 << 24) as f32;
                 sun_burn = sun_burn_roll_passes(day, sky_visible, magic, wet_or_powder, roll);
             }
             if sun_burn && !etype_is(m.etype, "phantom") && damage_sun_burning_helmet(m.eid) {
                 sun_burn = false;
             }
-            // SERVER-DIRECTIONAL-SHADOW-GAMEPLAY: while the opt-in lane is on,
-            // vanilla's "sky visible" verdict is not enough — the sun ray the
-            // client renders must actually reach the mob's head cell. A zombie
-            // sheltering in a wall or cliff shadow does not catch fire.
             if sun_burn && dim == DimId::Overworld && directional_shadow_light_enabled() {
                 let cfg = directional_shadow_cfg();
                 if cfg.affect_undead_burn {
@@ -12026,9 +11974,7 @@ fn commit_live_mob_dimension(
             note_block_update_dim(dim, bx, by - 1, bz, cached_state_id!("dirt").unwrap_or(0));
         }
 
-        // `AgeableMob.ageUp`: a bred baby ages one tick per tick until it
-        // reaches 0, when `DATA_BABY_ID` flips off for every tracker.
-        let grew_up = {
+        let grew_up = if has_ages {
             let mut ages = live_mob_ages();
             let matured = match ages.get_mut(&m.eid) {
                 Some(age) if *age < 0 => {
@@ -12040,7 +11986,10 @@ fn commit_live_mob_dimension(
             if matured {
                 ages.remove(&m.eid);
             }
+            has_ages = !ages.is_empty();
             matured
+        } else {
+            false
         };
         if grew_up {
             let eid = m.eid;
@@ -12085,10 +12034,10 @@ fn commit_live_mob_dimension(
         } else {
             None
         };
-        // Keep immediate breeding for already-nearby animals, including cramming fixtures.
         if let Some((mate, p)) = mate {
             if entity_distance_sq(position, p.position) <= 9.0 {
                 live_mob_breed(m, mate, dim, position, p.position);
+                has_ages = true;
                 continue;
             }
         }
@@ -12238,6 +12187,7 @@ fn commit_live_mob_dimension(
         if let Some((mate, p)) = mate {
             if result.breed_target == Some(p.entity_id) {
                 live_mob_breed(m, mate, dim, position, p.position);
+                has_ages = true;
             }
         }
         let sitting = etype_any(m.etype, &["cat", "wolf"])
@@ -12305,7 +12255,7 @@ fn commit_live_mob_dimension(
                 );
             }
         }
-        if etype_any(m.etype, &["zombie", "husk", "drowned", "zombie_villager"]) {
+        if has_villagers && etype_any(m.etype, &["zombie", "husk", "drowned", "zombie_villager"]) {
             let mut nearest_v: Option<(&Arc<Mob>, [f64; 3], f64)> = None;
             for other in mobs_snap {
                 if other.eid == m.eid
@@ -13636,21 +13586,46 @@ fn generated_spawner_chunk_entities(dim: DimId, cx: i32, cz: i32) -> Vec<ChunkBl
         })
         .collect()
 }
-/// Safe tick/chunk boundary: keep ownership transitions under save -> gen ->
-/// runtime, never take SAVE_LOCK from a block read holding a mob/player lock
-/// and never broadcast to `Client` locks while holding `SAVE_LOCK`.
 fn materialize_pending_generation() {
-    let spawned = with_save_guard(|| {
-        for dim in DimId::ALL {
-            let pending = worldgen::take_generation_payloads_for_dim(dim);
-            materialize_generation_payloads_for_dim(dim, pending);
+    let outer_unlocked = !in_save_guard();
+    if outer_unlocked
+        && !DimId::ALL.iter().any(|&d| worldgen::has_pending_generation_payloads(d))
+        && !feature::has_staged_end_crystals()
+    {
+        return;
+    }
+    let mut pre_states: HashMap<DimBlockPos, u32> = HashMap::new();
+    let mut spawned: Vec<Arc<Mob>> = Vec::new();
+    for _ in 0..8 {
+        if outer_unlocked {
+            for dim in DimId::ALL {
+                for (x, y, z) in worldgen::peek_generation_payload_block_positions(dim) {
+                    let key = (dim, x, y, z);
+                    if !pre_states.contains_key(&key) && block_at_loaded_dim(dim, x, y, z).is_none() {
+                        pre_states.insert(key, block_at_dim(dim, x, y, z));
+                    }
+                }
+            }
         }
-        materialize_generated_end_crystals()
-    });
-    if !in_save_guard() {
-        for mob in spawned {
-            broadcast_live_mob_spawn_to_dim(&mob);
-        }
+        let mut requeued = false;
+        let batch = with_save_guard(|| {
+            for dim in DimId::ALL {
+                let pending = worldgen::take_generation_payloads_for_dim(dim);
+                if !pending.is_empty() {
+                    let deferred = materialize_generation_payloads_with_states(dim, pending, &pre_states, outer_unlocked);
+                    if !deferred.is_empty() {
+                        worldgen::requeue_generation_payloads_for_dim(dim, deferred);
+                        requeued = true;
+                    }
+                }
+            }
+            materialize_generated_end_crystals()
+        });
+        spawned.extend(batch);
+        if !requeued { break; }
+    }
+    if outer_unlocked {
+        for mob in spawned { broadcast_live_mob_spawn_to_dim(&mob); }
     }
 }
 
@@ -14001,72 +13976,80 @@ fn apply_template_entity_nbt(
 }
 fn materialize_generation_payloads_for_dim(
     dim: DimId,
-    staged: Vec<(
-        (i32, i32, i32),
-        crate::generation_payload::GenerationPayload,
-    )>,
+    staged: Vec<((i32, i32, i32), crate::generation_payload::GenerationPayload)>,
 ) {
+    let _ = materialize_generation_payloads_with_states(dim, staged, &HashMap::new(), false);
+}
+fn materialize_generation_payloads_with_states(
+    dim: DimId,
+    staged: Vec<((i32, i32, i32), crate::generation_payload::GenerationPayload)>,
+    pre_states: &HashMap<DimBlockPos, u32>,
+    defer_unloaded: bool,
+) -> Vec<((i32, i32, i32), crate::generation_payload::GenerationPayload)> {
+    let mut deferred = Vec::new();
     for (pos, payload) in staged {
         match payload {
             crate::generation_payload::GenerationPayload::LootContainer {
                 kind,
                 loot_table,
                 loot_seed,
-                ..
+                record,
             } if !matches!(kind, crate::generation_payload::ContainerKind::Furnace) => {
-                // `RandomizableContainerBlockEntity` preserves `LootTable`/`LootTableSeed`
-                // on placed chests/barrels/pots/dispensers/hoppers until first non-spectator
-                // open, automation access, or destruction.
-                unified_block_entities()
-                    .lock_unpoison()
-                    .set_pending_loot((dim, pos.0, pos.1, pos.2), kind, loot_table, loot_seed);
+                let state = block_at_loaded_dim(dim, pos.0, pos.1, pos.2)
+                    .or_else(|| pre_states.get(&(dim, pos.0, pos.1, pos.2)).copied());
+                let Some(state) = state.or_else(|| (!defer_unloaded).then(|| block_at_cached_dim(dim, pos.0, pos.1, pos.2))) else {
+                    deferred.push((pos, crate::generation_payload::GenerationPayload::LootContainer {
+                        kind, loot_table, loot_seed, record,
+                    }));
+                    continue;
+                };
+                unified_block_entities().lock_unpoison().set_pending_loot_with_state(
+                    (dim, pos.0, pos.1, pos.2), state, kind, loot_table, loot_seed,
+                );
             }
             crate::generation_payload::GenerationPayload::Container { .. }
             | crate::generation_payload::GenerationPayload::LootContainer { .. } => {
                 use crate::generation_payload::ContainerKind;
-                let (kind, container_slots): (ContainerKind, Vec<(i16, Stack)>) = match payload {
-                    crate::generation_payload::GenerationPayload::Container {
-                        kind, slots, ..
-                    } => (
-                        kind,
-                        slots
-                            .into_iter()
-                            .map(|(slot, item, count)| (slot, (item, count, Vec::new())))
-                            .collect(),
-                    ),
-                    crate::generation_payload::GenerationPayload::LootContainer {
-                        kind,
-                        loot_table,
-                        loot_seed,
-                        ..
-                    } => {
-                        let rolled_slots = roll_loot_container_slots(kind, &loot_table, loot_seed);
-                        (kind, rolled_slots.into_iter().collect())
+                let (is_non_furnace, pre_state) = match &payload {
+                    crate::generation_payload::GenerationPayload::Container { kind, .. }
+                    | crate::generation_payload::GenerationPayload::LootContainer { kind, .. }
+                        if !matches!(kind, ContainerKind::Furnace) =>
+                    {
+                        let st = block_at_loaded_dim(dim, pos.0, pos.1, pos.2)
+                            .or_else(|| pre_states.get(&(dim, pos.0, pos.1, pos.2)).copied())
+                            .or_else(|| (!defer_unloaded).then(|| block_at_cached_dim(dim, pos.0, pos.1, pos.2)));
+                        (true, st)
                     }
+                    _ => (false, None),
+                };
+                if is_non_furnace && pre_state.is_none() {
+                    deferred.push((pos, payload));
+                    continue;
+                }
+                let (kind, container_slots): (ContainerKind, Vec<(i16, Stack)>) = match payload {
+                    crate::generation_payload::GenerationPayload::Container { kind, slots, .. } => (
+                        kind,
+                        slots.into_iter().map(|(slot, item, count)| (slot, (item, count, Vec::new()))).collect(),
+                    ),
+                    crate::generation_payload::GenerationPayload::LootContainer { kind, loot_table, loot_seed, .. } => (
+                        kind,
+                        roll_loot_container_slots(kind, &loot_table, loot_seed).into_iter().collect(),
+                    ),
                     _ => unreachable!(),
                 };
                 match kind {
                     ContainerKind::Chest | ContainerKind::BlockContainer(_) => {
                         let mut store = unified_block_entities().lock_unpoison();
-                        let entry = store.container_items_or_insert((dim, pos.0, pos.1, pos.2));
-                        for (slot, stack) in container_slots {
-                            entry.insert(slot, stack);
-                        }
+                        let entry = store.container_items_or_insert_with_state((dim, pos.0, pos.1, pos.2), pre_state.unwrap_or(0));
+                        for (slot, stack) in container_slots { entry.insert(slot, stack); }
                     }
                     ContainerKind::Furnace => {
-                        unified_block_entities()
-                            .lock_unpoison()
-                            .with_furnace_mut((dim, pos.0, pos.1, pos.2), |furnace| {
-                                for (slot, stack) in container_slots {
-                                    match slot {
-                                        0 => furnace.input = stack,
-                                        1 => furnace.fuel = stack,
-                                        2 => furnace.output = stack,
-                                        _ => {}
-                                    }
-                                }
-                                furnace.dirty = true;
-                            });
+                        unified_block_entities().lock_unpoison().with_furnace_mut((dim, pos.0, pos.1, pos.2), |furnace| {
+                            for (slot, stack) in container_slots {
+                                match slot { 0 => furnace.input = stack, 1 => furnace.fuel = stack, 2 => furnace.output = stack, _ => {} }
+                            }
+                            furnace.dirty = true;
+                        });
                         wake_furnace_at(dim, pos.0, pos.1, pos.2);
                     }
                 }
@@ -14158,27 +14141,33 @@ fn materialize_generation_payloads_for_dim(
                 ));
             }
             crate::generation_payload::GenerationPayload::Sign(lines) => {
-                let hanging = is_hanging_sign_block_state(block_at_dim(dim, pos.0, pos.1, pos.2));
-                unified_block_entities()
-                    .lock_unpoison()
-                    .with_sign_mut((dim, pos.0, pos.1, pos.2), hanging, |sign| {
-                        sign.front_lines = lines;
-                    });
+                let state = block_at_loaded_dim(dim, pos.0, pos.1, pos.2)
+                    .or_else(|| pre_states.get(&(dim, pos.0, pos.1, pos.2)).copied());
+                let Some(state) = state.or_else(|| (!defer_unloaded).then(|| block_at_dim(dim, pos.0, pos.1, pos.2))) else {
+                    deferred.push((pos, crate::generation_payload::GenerationPayload::Sign(lines)));
+                    continue;
+                };
+                unified_block_entities().lock_unpoison().with_sign_mut((dim, pos.0, pos.1, pos.2), is_hanging_sign_block_state(state), |sign| {
+                    sign.front_lines = lines;
+                });
             }
             crate::generation_payload::GenerationPayload::Brushable { loot_table, loot_seed } => {
                 materialize_generated_brushable(dim, pos, &loot_table, loot_seed);
             }
             crate::generation_payload::GenerationPayload::BlockEntityNbt(bytes) => {
-                // Trial spawner / vault: the verbatim template NBT becomes the
-                // live block entity at the placed position, so a generated
-                // trial chamber spawns its configured breeze/zombie/bogged
-                // instead of an inert default spawner.
+                let state = block_at_loaded_dim(dim, pos.0, pos.1, pos.2)
+                    .or_else(|| pre_states.get(&(dim, pos.0, pos.1, pos.2)).copied());
+                let Some(state) = state.or_else(|| (!defer_unloaded).then(|| block_at_dim(dim, pos.0, pos.1, pos.2))) else {
+                    deferred.push((pos, crate::generation_payload::GenerationPayload::BlockEntityNbt(bytes)));
+                    continue;
+                };
                 if let Ok((_, tag)) = crate::nbt::read_named(&bytes) {
-                    restore_live_block_entity((dim, pos.0, pos.1, pos.2), &tag);
+                    restore_live_block_entity_with_state((dim, pos.0, pos.1, pos.2), state, &tag);
                 }
             }
         }
     }
+    deferred
 }
 /// Last resort: the legacy entry roll for a `chest minecart` on an install that
 /// mounts no `minecraft:chests/abandoned_mineshaft` document (bare boot, no
@@ -16483,79 +16472,64 @@ fn schedule_leaf_neighbors(x: i32, y: i32, z: i32, changed_state: u32) {
 /// The value per position is what `block_at` would return: the overlay wins, and
 /// `block_state_at` (the primitive `base_state` uses) supplies the generated state.
 fn read_states_batched(positions: &[(i32, i32, i32)]) -> Vec<u32> {
+    let mut out = vec![0u32; positions.len()];
+    if positions.is_empty() {
+        return out;
+    }
+    // Authoritative published `LiveColumn`s already fold `WORLD` edits on publish
+    // and on every write via `world_write_funnel`, so snapshotting each touched
+    // chunk once resolves nearly 100% of due leaf/block ticks without touching
+    // `WORLD`, `OP_BANDS`, or per-cell shard locks.
+    let mut unresolved: Vec<usize> = Vec::new();
+    let store = section_store();
+    if store_is_current(store) {
+        let mut cols: HashMap<(i32, i32), Option<LiveColumn>> = HashMap::new();
+        for (i, &(x, y, z)) in positions.iter().enumerate() {
+            let ck = (x >> 4, z >> 4);
+            let col = cols
+                .entry(ck)
+                .or_insert_with(|| store.map.get_cloned(&(DimId::Overworld, ck.0, ck.1)));
+            if let Some(sec) = section_index_dim(DimId::Overworld, y & !15)
+                .and_then(|idx| col.as_ref()?.get(idx))
+                .and_then(|slot| slot.as_ref())
+            {
+                out[i] = sec.get(
+                    (((y & 15) as usize) << 8) | (((z & 15) as usize) << 4) | ((x & 15) as usize),
+                );
+            } else {
+                unresolved.push(i);
+            }
+        }
+    } else {
+        unresolved.extend(0..positions.len());
+    }
+    if unresolved.is_empty() { return out; }
     let mut overlays: HashMap<(i32, i32), HashMap<u32, u32>> = HashMap::new();
-    for &(x, _, z) in positions {
+    let mut need_gen: Vec<usize> = Vec::new();
+    let (bands, wg_on) = (op_bands(), worldgen::enabled());
+    let mut per_band: HashMap<(i32, i32), Option<std::sync::Arc<OpBand>>> = HashMap::new();
+    for i in unresolved {
+        let (x, y, z) = positions[i];
         let key = (x >> 4, z >> 4);
         if let std::collections::hash_map::Entry::Vacant(e) = overlays.entry(key) {
-            if let Some(col) = overworld_edits(
-                &world().read(&(DimId::Overworld, key.0, key.1)),
-                key.0,
-                key.1,
-            ) {
+            if let Some(col) = overworld_edits(&world().read(&(DimId::Overworld, key.0, key.1)), key.0, key.1) {
                 e.insert(col.clone());
             }
         }
-    }
-    let mut out = vec![0u32; positions.len()];
-    // The chunk band first: it is the states `chunk_data` already evaluated, so a leaf's
-    // neighbours cost an array read instead of a worldgen evaluation. Falls back to the
-    // live overlay, then to a batched worldgen pass for cells the band does not cover.
-    // `band_state` takes the band-cache lock and clones the `Arc` per cell; this
-    // loop resolves ~28k cells per tick, so the lock and the map lookup are
-    // taken once per touched chunk instead.
-    let mut unresolved: Vec<usize> = Vec::new();
-    if !worldgen::enabled() {
-        unresolved.extend(0..positions.len());
-    } else {
-        let bands = op_bands();
-        let mut per_chunk: HashMap<(i32, i32), Option<std::sync::Arc<OpBand>>> = HashMap::new();
-        for (i, &(x, y, z)) in positions.iter().enumerate() {
-            let key = (x >> 4, z >> 4);
-            let band = per_chunk
-                .entry(key)
-                .or_insert_with(|| bands.get((DimId::Overworld, key.0, key.1)));
-            match band
-                .as_ref()
-                .and_then(|band| band.get(y, (x & 15) as usize, (z & 15) as usize))
-            {
-                Some(st) => out[i] = st,
-                None => unresolved.push(i),
-            }
+        if let Some(&st) = overlays.get(&key).and_then(|c| c.get(&local_idx(x, y, z))) { out[i] = st; continue; }
+        if wg_on {
+            let band = per_band.entry(key).or_insert_with(|| bands.get((DimId::Overworld, key.0, key.1)));
+            if let Some(st) = band.as_ref().and_then(|b| b.get(y, (x & 15) as usize, (z & 15) as usize)) { out[i] = st; continue; }
         }
+        need_gen.push(i);
     }
-    let generated: Vec<usize> = unresolved
-        .into_iter()
-        .filter(|&i| {
-            let (x, y, z) = positions[i];
-            overlays
-                .get(&(x >> 4, z >> 4))
-                .is_none_or(|c| !c.contains_key(&local_idx(x, y, z)))
-        })
-        .filter(|&i| {
-            let (x, y, z) = positions[i];
-            match stored_state(DimId::Overworld, x, y, z) {
-                Some(st) => {
-                    out[i] = st;
-                    false
-                }
-                None => true,
-            }
-        })
-        .collect();
-    if !generated.is_empty() && !worldgen::on_tick_thread() {
+    if !need_gen.is_empty() && !worldgen::on_tick_thread() {
         crate::worldgen::with_gen(|g| {
-            for &i in &generated {
+            for &i in &need_gen {
                 let (x, y, z) = positions[i];
                 out[i] = g.block_state_at(x, y, z, crate::feature::populate);
             }
         });
-    }
-    for (i, &(x, y, z)) in positions.iter().enumerate() {
-        if let Some(col) = overlays.get(&(x >> 4, z >> 4)) {
-            if let Some(&st) = col.get(&local_idx(x, y, z)) {
-                out[i] = st;
-            }
-        }
     }
     out
 }
@@ -16642,7 +16616,8 @@ fn scheduled_block_tick_prelude() -> ScheduledBlockReadPrelude {
         }
     }
     let read = read_states_batched(&positions);
-    let states = positions.into_iter().zip(read).collect();
+    let mut states = HashMap::with_capacity(positions.len());
+    states.extend(positions.into_iter().zip(read));
     ScheduledBlockReadPrelude {
         epoch,
         states,
@@ -16651,13 +16626,27 @@ fn scheduled_block_tick_prelude() -> ScheduledBlockReadPrelude {
 }
 
 fn scheduled_block_tick() {
-    let prelude = scheduled_block_tick_prelude();
-    if prelude.none_due {
-        return;
-    }
-    with_save_guard(|| scheduled_block_tick_inner(prelude));
+    let __prof = tickprof::enabled();
+    let prelude = if worldgen::on_tick_thread() {
+        let now = TICK_IDX.load(Ordering::Relaxed) as i64;
+        if worldgen::peek_generated_leaf_ticks().is_empty() && !block_ticks().lock_unpoison().has_any_due(now) {
+            return;
+        }
+        None
+    } else {
+        let __tp = __prof.then(std::time::Instant::now);
+        let p = scheduled_block_tick_prelude();
+        if let Some(t) = __tp { tickprof::add("sched/prelude", t.elapsed()); }
+        if p.none_due { return; }
+        Some(p)
+    };
+    let __tw = __prof.then(std::time::Instant::now);
+    with_save_guard(|| {
+        if let Some(t) = __tw { tickprof::add("sched/save_wait", t.elapsed()); }
+        scheduled_block_tick_inner(prelude)
+    });
 }
-fn scheduled_block_tick_inner(prelude: ScheduledBlockReadPrelude) {
+fn scheduled_block_tick_inner(prelude: Option<ScheduledBlockReadPrelude>) {
     let __prof = tickprof::enabled();
     let mut __t = __prof.then(std::time::Instant::now);
     let now = TICK_IDX.load(Ordering::Relaxed) as i64;
@@ -16709,25 +16698,15 @@ fn scheduled_block_tick_inner(prelude: ScheduledBlockReadPrelude) {
             positions.push((x + dx, y + dy, z + dz));
         }
     }
-    let states = if prelude.epoch == WORLD_PERSIST_DIRTY_EPOCH.load(Ordering::Acquire) {
-        // No committed block write raced the unlocked prelude, so those reads
-        // are exactly the states this transaction would read now. Any entries
-        // absent because brand-new generated ticks arrived are the only cells
-        // still resolved here; in the common shutdown path there are none.
-        let missing: Vec<(i32, i32, i32)> = positions
-            .iter()
-            .copied()
-            .filter(|pos| !prelude.states.contains_key(pos))
-            .collect();
-        let extra = read_states_batched(&missing);
-        let mut resolved = prelude.states;
-        resolved.extend(missing.into_iter().zip(extra));
-        positions
-            .iter()
-            .map(|pos| resolved[pos])
-            .collect::<Vec<u32>>()
-    } else {
-        read_states_batched(&positions)
+    let states = match prelude {
+        Some(prelude) if prelude.epoch == WORLD_PERSIST_DIRTY_EPOCH.load(Ordering::Acquire) => {
+            let missing: Vec<(i32, i32, i32)> = positions.iter().copied().filter(|pos| !prelude.states.contains_key(pos)).collect();
+            let extra = read_states_batched(&missing);
+            let mut resolved = prelude.states;
+            resolved.extend(missing.into_iter().zip(extra));
+            positions.iter().map(|pos| resolved[pos]).collect::<Vec<u32>>()
+        }
+        _ => read_states_batched(&positions),
     };
     if let Some(t) = __t {
         tickprof::add("sched/read_batch", t.elapsed());
@@ -26568,7 +26547,7 @@ fn block_light_sections_from_dim(
     cx: i32,
     cz: i32,
     sources: &[((i32, i32, i32), u8)],
-    cell_light: impl Fn(i32, i32, i32) -> LightBlock,
+    mut cell_light: impl FnMut(i32, i32, i32) -> LightBlock,
 ) -> Vec<[u8; 2048]> {
     type BlockLightQueue = std::collections::VecDeque<((i32, i32, i32), u8)>;
     /// The block-light spread's reusable buffers: transmission, per-cell light,
@@ -26879,39 +26858,30 @@ fn block_light_sections_dim(dim: DimId, cx: i32, cz: i32, gen: &GenSources) -> V
         }
         height_at_dim(dim, x, z)
     };
-    let out = block_light_sections_from_dim(dim, cx, cz, &sources, |x, y, z| {
-        let st = w
-            .get(&(dim, x >> 4, z >> 4))
-            .and_then(|c| c.get(&local_idx(x, y, z)).copied())
-            .or_else(|| {
-                let dcx = (x >> 4) - cx + 1;
-                let dcz = (z >> 4) - cz + 1;
-                if (0..=2).contains(&dcx) && (0..=2).contains(&dcz) {
-                    let idx = section_index_dim(dim, y & !15)?;
-                    let sec = sec_grid[(dcx * 3 + dcz) as usize]
-                        .as_ref()?
-                        .get(idx)?
-                        .as_ref()?;
-                    Some(sec.get(
-                        (((y & 15) as usize) << 8)
-                            | (((z & 15) as usize) << 4)
-                            | ((x & 15) as usize),
-                    ))
-                } else {
-                    None
-                }
+    let all_published = sec_grid.iter().all(|c| c.is_some());
+    let grid_state = |x: i32, y: i32, z: i32| -> Option<u32> {
+        w.get(&(dim, x >> 4, z >> 4)).and_then(|c| c.get(&local_idx(x, y, z)).copied()).or_else(|| {
+            let (dcx, dcz) = ((x >> 4) - cx + 1, (z >> 4) - cz + 1);
+            if !(0..=2).contains(&dcx) || !(0..=2).contains(&dcz) { return None; }
+            let idx = section_index_dim(dim, y & !15)?;
+            let sec = sec_grid[(dcx * 3 + dcz) as usize].as_ref()?.get(idx)?.as_ref()?;
+            Some(sec.get((((y & 15) as usize) << 8) | (((z & 15) as usize) << 4) | ((x & 15) as usize)))
+        })
+    };
+    let out = if !all_published && worldgen::enabled() && !worldgen::on_tick_thread() {
+        worldgen::with_gen_dim(dim, |g| {
+            block_light_sections_from_dim(dim, cx, cz, &sources, |x, y, z| {
+                light_properties(reg, grid_state(x, y, z).unwrap_or_else(|| dim_gen_state(dim, g, x, y, z)))
             })
-            .unwrap_or_else(|| {
-                if dim == DimId::Overworld {
-                    base_state_h(x, y, z, height_of(x, z))
-                } else {
-                    base_state_dim(dim, x, y, z)
-                }
+        }).unwrap_or_else(|| block_light_sections_from_dim(dim, cx, cz, &sources, |x, y, z| light_properties(reg, grid_state(x, y, z).unwrap_or(0))))
+    } else {
+        block_light_sections_from_dim(dim, cx, cz, &sources, |x, y, z| {
+            let st = grid_state(x, y, z).unwrap_or_else(|| {
+                if dim == DimId::Overworld { base_state_h(x, y, z, height_of(x, z)) } else { base_state_dim(dim, x, y, z) }
             });
-        // The shared `LightBlock` keeps the occlusion shape, so the spread's
-        // `transmitted` step seals slab/stair faces exactly like live light.
-        light_properties(reg, st)
-    });
+            light_properties(reg, st)
+        })
+    };
     // Same store contract as the sky half, plus the emitter signature: the
     // arrays are a function of the 3x3 opacity versions and of exactly the
     // `gen` lists this call was given.
@@ -27075,184 +27045,178 @@ fn sky_spill(
     cx: i32,
     cz: i32,
     floor_of: impl Fn(i32, i32) -> i32,
-    light: impl Fn(i32, i32, i32) -> LightBlock,
+    mut light: impl FnMut(i32, i32, i32) -> LightBlock,
 ) -> SkySpill {
+    type SkySpillScratch = (Vec<i32>, Vec<LightBlock>, Vec<bool>, std::collections::VecDeque<(u32, u8)>);
+    thread_local! {
+        static SKY_SPILL_SCRATCH: std::cell::RefCell<SkySpillScratch> =
+            const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new(), std::collections::VecDeque::new())) };
+    }
     let (x0, x1) = (cx * 16 - 15, cx * 16 + 30);
     let (z0, z1) = (cz * 16 - 15, cz * 16 + 30);
     let (w, d) = ((x1 - x0 + 1) as usize, (z1 - z0 + 1) as usize);
     let min_y = dim.min_y();
     let max_y = dim.min_y() + dim.height() - 1;
-    // Cache every column's sky floor across the 46x46 spill window (strictly inside the 3x3
-    // neighborhood `f9` covers) so both vertical downward entry into translucent roofs and
-    // horizontal spillover from every sunlit column cell `y > floor_of(x, z)` — including from
-    // neighbor chunks — seed the BFS in a single pass.
-    let mut floors_box = vec![i32::MIN; w * d];
-    let (mut smin, mut smax) = (i32::MAX, i32::MIN);
-    for zi in 0..d {
-        let z = z0 + zi as i32;
-        for xi in 0..w {
-            let x = x0 + xi as i32;
-            let f = floor_of(x, z);
-            floors_box[zi * w + xi] = f;
-            if f != i32::MIN {
-                smin = smin.min(f);
-                smax = smax.max(f);
+    SKY_SPILL_SCRATCH.with(|cell| {
+        let (floors_box, blocks, seen, queue) = &mut *cell.borrow_mut();
+        floors_box.clear();
+        floors_box.resize(w * d, i32::MIN);
+        let (mut smin, mut smax) = (i32::MAX, i32::MIN);
+        for zi in 0..d {
+            let z = z0 + zi as i32;
+            for xi in 0..w {
+                let x = x0 + xi as i32;
+                let f = floor_of(x, z);
+                floors_box[zi * w + xi] = f;
+                if f != i32::MIN {
+                    smin = smin.min(f);
+                    smax = smax.max(f);
+                }
             }
         }
-    }
-    if smin > smax {
-        return SkySpill::default();
-    }
-    // Dark cells in the window exist only at or below `smax` (`y <= floor_of`), and sky light
-    // entering at `smin` can reach at most 14 blocks further down.
-    let y0 = smin.saturating_sub(14).max(min_y);
-    let y1 = smax.min(max_y);
-    if y0 > y1 {
-        return SkySpill::default();
-    }
-    let h = (y1 - y0 + 1) as usize;
-    let mut grid = SkySpill {
-        x0,
-        z0,
-        y0,
-        w,
-        d,
-        #[cfg(all(test, megu_vanilla_data))]
-        h,
-        light: vec![0u8; w * d * h],
-        lit: Vec::new(),
-    };
-    let mut queue: std::collections::VecDeque<(u32, u8)> = std::collections::VecDeque::new();
-    let cells_n = w * d * h;
-    let mut blocks = vec![LightBlock::default(); cells_n];
-    let mut seen = vec![false; cells_n];
-    let (bx0, bz0, by0, bw, bd) = (x0, z0, y0, w, d);
-    let flat = |x: i32, y: i32, z: i32| {
-        (((y - by0) as usize) * bd + (z - bz0) as usize) * bw + (x - bx0) as usize
-    };
-    let mut lb_at = |x: i32, y: i32, z: i32| -> LightBlock {
-        let i = flat(x, y, z);
-        if !seen[i] {
-            blocks[i] = light(x, y, z);
-            seen[i] = true;
+        if smin > smax {
+            return SkySpill::default();
         }
-        blocks[i]
-    };
-    // Seed every dark cell directly adjacent to a sunlit (`sky == 15`) cell:
-    // 1. Directly beneath `f + 1` (entering translucent blocks like leaves/water from above).
-    // 2. Horizontally adjacent to any sunlit column `(x, z)` at every `y` in `(f + 1)..=nf`
-    //    where a neighbor column has a higher floor `nf > f` (overhangs, canopies, cave mouths).
-    for zi in 0..d {
-        let z = z0 + zi as i32;
-        for xi in 0..w {
-            let x = x0 + xi as i32;
-            let f = floors_box[zi * w + xi];
-            if f == i32::MIN {
-                continue;
+        let y0 = smin.saturating_sub(14).max(min_y);
+        let y1 = smax.min(max_y);
+        if y0 > y1 {
+            return SkySpill::default();
+        }
+        let h = (y1 - y0 + 1) as usize;
+        let mut grid = SkySpill {
+            x0,
+            z0,
+            y0,
+            w,
+            d,
+            #[cfg(all(test, megu_vanilla_data))]
+            h,
+            light: vec![0u8; w * d * h],
+            lit: Vec::new(),
+        };
+        let cells_n = w * d * h;
+        blocks.resize(cells_n, LightBlock::default());
+        seen.clear();
+        seen.resize(cells_n, false);
+        queue.clear();
+        let (bx0, bz0, by0, bw, bd) = (x0, z0, y0, w, d);
+        let flat = |x: i32, y: i32, z: i32| {
+            (((y - by0) as usize) * bd + (z - bz0) as usize) * bw + (x - bx0) as usize
+        };
+        let mut lb_at = |x: i32, y: i32, z: i32| -> LightBlock {
+            if y < by0 || y > y1 {
+                return light(x, y, z);
             }
-            if f >= y0 && f <= y1 && f < max_y {
-                let from = if f < y1 {
-                    lb_at(x, f + 1, z)
-                } else {
-                    light(x, f + 1, z)
-                };
-                let nl = from.transmitted(Face::Down, lb_at(x, f, z), 15);
-                if nl > 0 {
-                    let i = grid.index(x, f, z);
-                    if grid.light[i] < nl {
-                        grid.light[i] = nl;
-                        grid.lit.push((i as u32, nl));
-                        queue.push_back((i as u32, nl));
+            let i = flat(x, y, z);
+            if !seen[i] {
+                blocks[i] = light(x, y, z);
+                seen[i] = true;
+            }
+            blocks[i]
+        };
+        for zi in 0..d {
+            let z = z0 + zi as i32;
+            for xi in 0..w {
+                let x = x0 + xi as i32;
+                let f = floors_box[zi * w + xi];
+                if f == i32::MIN {
+                    continue;
+                }
+                if f >= y0 && f <= y1 && f < max_y {
+                    let from = lb_at(x, f + 1, z);
+                    let nl = from.transmitted(Face::Down, lb_at(x, f, z), 15);
+                    if nl > 0 {
+                        let i = grid.index(x, f, z);
+                        if grid.light[i] < nl {
+                            grid.light[i] = nl;
+                            grid.lit.push((i as u32, nl));
+                            queue.push_back((i as u32, nl));
+                        }
                     }
                 }
-            }
-            for (dx, dz) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)] {
-                let (nxi, nzi) = (xi as i32 + dx, zi as i32 + dz);
-                if !(0..w as i32).contains(&nxi) || !(0..d as i32).contains(&nzi) {
-                    continue;
-                }
-                let nf = floors_box[nzi as usize * w + nxi as usize];
-                if nf == i32::MIN || nf <= f {
-                    continue;
-                }
-                let (nx, nz) = (x + dx, z + dz);
-                let face = Face::along(dx, 0, dz);
-                let lo = (f + 1).max(y0);
-                let hi = nf.min(y1);
-                for y in lo..=hi {
-                    let nl = lb_at(x, y, z).transmitted(face, lb_at(nx, y, nz), 15);
-                    if nl == 0 {
+                for (dx, dz) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)] {
+                    let (nxi, nzi) = (xi as i32 + dx, zi as i32 + dz);
+                    if !(0..w as i32).contains(&nxi) || !(0..d as i32).contains(&nzi) {
                         continue;
                     }
-                    let i = grid.index(nx, y, nz);
-                    if grid.light[i] < nl {
-                        grid.light[i] = nl;
-                        grid.lit.push((i as u32, nl));
-                        queue.push_back((i as u32, nl));
+                    let nf = floors_box[nzi as usize * w + nxi as usize];
+                    if nf == i32::MIN || nf <= f {
+                        continue;
+                    }
+                    let (nx, nz) = (x + dx, z + dz);
+                    let face = Face::along(dx, 0, dz);
+                    let lo = (f + 1).max(y0);
+                    let hi = nf.min(y1);
+                    for y in lo..=hi {
+                        let nl = lb_at(x, y, z).transmitted(face, lb_at(nx, y, nz), 15);
+                        if nl == 0 {
+                            continue;
+                        }
+                        let i = grid.index(nx, y, nz);
+                        if grid.light[i] < nl {
+                            grid.light[i] = nl;
+                            grid.lit.push((i as u32, nl));
+                            queue.push_back((i as u32, nl));
+                        }
                     }
                 }
             }
         }
-    }
-    while let Some((at, level)) = queue.pop_front() {
-        if level <= 1 {
-            continue;
+        while let Some((at, level)) = queue.pop_front() {
+            if level <= 1 {
+                continue;
+            }
+            let at = at as usize;
+            let x = x0 + (at % w) as i32;
+            let z = z0 + ((at / w) % d) as i32;
+            let y = y0 + (at / (w * d)) as i32;
+            let from = lb_at(x, y, z);
+            for (dx, dy, dz) in [
+                (1, 0, 0),
+                (-1, 0, 0),
+                (0, 1, 0),
+                (0, -1, 0),
+                (0, 0, 1),
+                (0, 0, -1),
+            ] {
+                let (qx, qy, qz) = (x + dx, y + dy, z + dz);
+                if !(x0..=x1).contains(&qx)
+                    || !(z0..=z1).contains(&qz)
+                    || !(y0..=y1).contains(&qy)
+                    || !(min_y..=max_y).contains(&qy)
+                {
+                    continue;
+                }
+                let qf = floors_box[(qz - z0) as usize * w + (qx - x0) as usize];
+                if qf == i32::MIN || qy > qf {
+                    continue;
+                }
+                let nl = from.transmitted(Face::along(dx, dy, dz), lb_at(qx, qy, qz), level);
+                if nl == 0 {
+                    continue;
+                }
+                let i = grid.index(qx, qy, qz);
+                if grid.light[i] >= nl {
+                    continue;
+                }
+                grid.light[i] = nl;
+                grid.lit.push((i as u32, nl));
+                queue.push_back((i as u32, nl));
+            }
         }
-        let at = at as usize;
-        let x = x0 + (at % w) as i32;
-        let z = z0 + ((at / w) % d) as i32;
-        let y = y0 + (at / (w * d)) as i32;
-        let from = lb_at(x, y, z);
-        for (dx, dy, dz) in [
-            (1, 0, 0),
-            (-1, 0, 0),
-            (0, 1, 0),
-            (0, -1, 0),
-            (0, 0, 1),
-            (0, 0, -1),
-        ] {
-            let (qx, qy, qz) = (x + dx, y + dy, z + dz);
-            if !(x0..=x1).contains(&qx)
-                || !(z0..=z1).contains(&qz)
-                || !(y0..=y1).contains(&qy)
-                || !(min_y..=max_y).contains(&qy)
-            {
-                continue;
-            }
-            let qf = floors_box[(qz - z0) as usize * w + (qx - x0) as usize];
-            if qf == i32::MIN || qy > qf {
-                continue;
-            }
-            let nl = from.transmitted(Face::along(dx, dy, dz), lb_at(qx, qy, qz), level);
-            if nl == 0 {
-                continue;
-            }
-            let i = grid.index(qx, qy, qz);
-            if grid.light[i] >= nl {
-                continue;
-            }
-            grid.light[i] = nl;
-            grid.lit.push((i as u32, nl));
-            queue.push_back((i as u32, nl));
-        }
-    }
-    grid
+        grid
+    })
 }
 
-/// Build the spill and raise it into an already-packed centre chunk, without a map in between.
 fn sky_spill_apply(
     dim: DimId,
     cx: i32,
     cz: i32,
     floor_of: impl Fn(i32, i32) -> i32,
-    light: impl Fn(i32, i32, i32) -> LightBlock,
+    light: impl FnMut(i32, i32, i32) -> LightBlock,
     out: &mut [[u8; 2048]],
 ) {
     let spill = sky_spill(dim, cx, cz, floor_of, light);
-    // The type is pinned on its own line rather than at the call. `tools/mutation_check.sh`
-    // replaces the line above with `Default::default()` and requires the light assembly test to
-    // go red; a `default()` whose type is only fixed by a method call on it is an inference
-    // error (E0282), and a mutant that does not build proves nothing.
     let grid: SkySpill = spill;
     grid.raise_into(dim, cx, cz, out);
 }
@@ -28776,34 +28740,21 @@ fn sky_light_sections_dim(dim: DimId, cx: i32, cz: i32) -> Vec<[u8; 2048]> {
     }
     let min_y = dim.min_y();
     let max_y_excl = min_y + dim.height();
-    let lb = |x: i32, y: i32, z: i32| -> LightBlock {
-        if y < min_y || y >= max_y_excl {
-            return LightBlock::default();
-        }
+    let sec_lb = |x: i32, y: i32, z: i32| -> Option<LightBlock> {
         let dcx = (x >> 4) - cx + 1;
         let dcz = (z >> 4) - cz + 1;
-        if (0..=2).contains(&dcx) && (0..=2).contains(&dcz) {
-            if let Some(sec) = sec_grid[(dcx * 3 + dcz) as usize]
-                .as_ref()
-                .and_then(|cols| cols.get(((y - min_y) >> 4) as usize))
-                .and_then(|slot| slot.as_ref())
-            {
-                return match sec.light_class() {
-                    SectionLightClass::Empty => LightBlock::default(),
-                    SectionLightClass::Opaque => LightBlock::new(15, 0),
-                    SectionLightClass::Mixed => {
-                        let idx = (((y & 15) as usize) << 8)
-                            | (((z & 15) as usize) << 4)
-                            | ((x & 15) as usize);
-                        light_properties(reg, sec.get(idx))
-                    }
-                };
-            }
-        }
-        light_block_windowed_dim(dim, x, y, z)
+        if !(0..=2).contains(&dcx) || !(0..=2).contains(&dcz) { return None; }
+        let sec = sec_grid[(dcx * 3 + dcz) as usize].as_ref()?.get(((y - min_y) >> 4) as usize)?.as_ref()?;
+        Some(match sec.light_class() {
+            SectionLightClass::Empty => LightBlock::default(),
+            SectionLightClass::Opaque => LightBlock::new(15, 0),
+            SectionLightClass::Mixed => light_properties(reg, sec.get((((y & 15) as usize) << 8) | (((z & 15) as usize) << 4) | ((x & 15) as usize))),
+        })
     };
-    // Floors for the 3x3 window: a margin cell (a neighbour chunk) must be tested against its own
-    // column, not wrapped onto the centre chunk's, or the BFS routes through cells that are not dark.
+    let lb = |x: i32, y: i32, z: i32| -> LightBlock {
+        if y < min_y || y >= max_y_excl { return LightBlock::default(); }
+        sec_lb(x, y, z).unwrap_or_else(|| light_block_windowed_dim(dim, x, y, z))
+    };
     let mut f9 = [[0i32; 256]; 9];
     for dx in -1..=1i32 {
         for dz in -1..=1i32 {
@@ -28812,17 +28763,44 @@ fn sky_light_sections_dim(dim: DimId, cx: i32, cz: i32) -> Vec<[u8; 2048]> {
     }
     let floors = f9[4];
     let floor_of = |x: i32, z: i32| -> i32 {
-        let dx = (x >> 4) - cx + 1;
-        let dz = (z >> 4) - cz + 1;
-        if !(0..=2).contains(&dx) || !(0..=2).contains(&dz) {
-            return i32::MIN;
-        }
+        let (dx, dz) = ((x >> 4) - cx + 1, (z >> 4) - cz + 1);
+        if !(0..=2).contains(&dx) || !(0..=2).contains(&dz) { return i32::MIN; }
         f9[(dx * 3 + dz) as usize][(((z & 15) as usize) << 4) | (x & 15) as usize]
     };
-    // The spill raises only the cells the column rule left dark, so it composes onto the packed
-    // columns instead of replacing them; a map is never built.
     let mut out = sky_light_sections_from_dim(dim, cx, cz, &floors);
-    sky_spill_apply(dim, cx, cz, floor_of, lb, &mut out);
+    if !sec_grid.iter().all(|c| c.is_some()) && worldgen::enabled() && !worldgen::on_tick_thread() {
+        let mut band_grid: [Option<std::sync::Arc<OpBand>>; 9] = std::array::from_fn(|_| None);
+        let mut ov_grid: [Option<HashMap<u32, u32>>; 9] = std::array::from_fn(|_| None);
+        for dx in -1..=1i32 {
+            for dz in -1..=1i32 {
+                let slot = ((dx + 1) * 3 + (dz + 1)) as usize;
+                if sec_grid[slot].is_none() {
+                    band_grid[slot] = band_for(dim, cx + dx, cz + dz);
+                    let key = (dim, cx + dx, cz + dz);
+                    ov_grid[slot] = timed_world_read(&key).get(&key).cloned();
+                }
+            }
+        }
+        let ran = worldgen::with_gen_dim(dim, |g| {
+            sky_spill_apply(dim, cx, cz, floor_of, |x, y, z| {
+                if y < min_y || y >= max_y_excl { return LightBlock::default(); }
+                if let Some(b) = sec_lb(x, y, z) { return b; }
+                let (dcx, dcz) = ((x >> 4) - cx + 1, (z >> 4) - cz + 1);
+                if (0..=2).contains(&dcx) && (0..=2).contains(&dcz) {
+                    let slot = (dcx * 3 + dcz) as usize;
+                    if let Some(st) = band_grid[slot].as_ref().and_then(|b| b.get(y, (x & 15) as usize, (z & 15) as usize))
+                        .or_else(|| ov_grid[slot].as_ref()?.get(&local_idx(x, y, z)).copied())
+                    {
+                        return light_properties(reg, st);
+                    }
+                }
+                light_properties(reg, dim_gen_state(dim, g, x, y, z))
+            }, &mut out);
+        }).is_some();
+        if !ran { sky_spill_apply(dim, cx, cz, floor_of, lb, &mut out); }
+    } else {
+        sky_spill_apply(dim, cx, cz, floor_of, lb, &mut out);
+    }
     // Store only when the input versions did not move during the pass and the
     // generated layer is settled: a mid-compute write would otherwise pin
     // mixed cells to a version tuple they do not describe, and an unsettled
@@ -29948,16 +29926,7 @@ fn build_map_chunk_lane(
     let published_meta = published_chunk_height_meta(dim, cx, cz);
     if let Some((c, feature)) = published_meta.or_else(|| {
         let c = worldgen::chunk_cols_dim(dim, cx, cz)?;
-        // WORLD_SURFACE bounds, per column: `wtop` only tracks solid-or-fluid
-        // terrain, so the scan start must also cover the feature layer's
-        // highest non-air write (`feature_height(x,z,0)` is that write's y+1)
-        // and any live edit that raised the column — both are scan bounds,
-        // not answers, because an overlay air cell may sit above them.
         let feature = worldgen::with_gen_dim(dim, |g| {
-            // `feat_hm` fills when pending writers flush, so the bound is only
-            // complete after this chunk is decorated: `ensure_populated` runs
-            // the 3x3 writer box that can touch these cells, otherwise the
-            // first packet build scans from `wtop` alone and misses canopies.
             g.ensure_populated(cx, cz, crate::feature::populate, worldgen::PopulateMode::Parallel);
             let mut v = [i32::MIN; 256];
             for lz in 0..16usize {
@@ -29973,30 +29942,44 @@ fn build_map_chunk_lane(
     }) {
         let edit_tops = overlay_column_tops(reg, &overlay);
         let mut max_ws_y = min_y;
-        for lz in 0..16usize {
-            for lx in 0..16usize {
-                let i = lz * 16 + lx;
-                let (bx, bz) = (cx * 16 + lx as i32, cz * 16 + lz as i32);
-                let bound = c
-                    .wtop(lx, lz)
-                    .max(feature[i].saturating_sub(1))
-                    .max(edit_tops[i]);
-                let ws_y = scan_ws(bx, bz, bound);
-                ws_tops[i] = ws_y + 1;
-                max_ws_y = max_ws_y.max(ws_y);
-                // MOTION_BLOCKING gets the same live treatment WORLD_SURFACE just
-                // got: it used to be `wtop + 1`, the generated column's top, so a
-                // roof a player placed — live or restored from disk — never moved
-                // it. The scan bound is the WORLD_SURFACE top, which is an upper
-                // bound for every motion-blocking block (they are all non-air),
-                // so the walk finds the highest block the predicate counts.
-                let m = scan_mb(bx, bz, bound.max(ws_tops[i] - 1));
-                tops[i] = m + 1;
+        let run_batched = snap_sections.is_none() && worldgen::enabled() && !worldgen::on_tick_thread();
+        let did_batch = run_batched
+            && worldgen::with_gen_dim(dim, |g| {
+                for lz in 0..16usize {
+                    for lx in 0..16usize {
+                        let i = lz * 16 + lx;
+                        let (bx, bz) = (cx * 16 + lx as i32, cz * 16 + lz as i32);
+                        let bound = c.wtop(lx, lz).max(feature[i].saturating_sub(1)).max(edit_tops[i]);
+                        let cell = |y: i32, g: &mut worldgen::Gen| {
+                            if let Some(&st) = overlay.get(&local_idx(bx, y, bz)) { return st; }
+                            if let Some(st) = snap_band.as_deref().and_then(|b| b.get(y, lx, lz)) { return st; }
+                            dim_gen_state(dim, g, bx, y, bz)
+                        };
+                        let mut y = bound.min(max_y);
+                        while y >= min_y && !reg.is_some_and(|r| r.heightmap_counts(cell(y, g), HeightmapKind::WorldSurface)) { y -= 1; }
+                        ws_tops[i] = y + 1;
+                        max_ws_y = max_ws_y.max(y);
+                        let mut my = bound.max(ws_tops[i] - 1).min(max_y);
+                        while my >= min_y && !reg.is_some_and(|r| r.heightmap_counts(cell(my, g), HeightmapKind::MotionBlocking)) { my -= 1; }
+                        tops[i] = my + 1;
+                    }
+                }
+            })
+            .is_some();
+        if !did_batch {
+            for lz in 0..16usize {
+                for lx in 0..16usize {
+                    let i = lz * 16 + lx;
+                    let (bx, bz) = (cx * 16 + lx as i32, cz * 16 + lz as i32);
+                    let bound = c.wtop(lx, lz).max(feature[i].saturating_sub(1)).max(edit_tops[i]);
+                    let ws_y = scan_ws(bx, bz, bound);
+                    ws_tops[i] = ws_y + 1;
+                    max_ws_y = max_ws_y.max(ws_y);
+                    let m = scan_mb(bx, bz, bound.max(ws_tops[i] - 1));
+                    tops[i] = m + 1;
+                }
             }
         }
-        // Matches `compute_world_surface_chunk(...).iter().max()` exactly when
-        // `breg()` is present (both scan with `HeightmapKind::WorldSurface`
-        // and clamp an all-air chunk to `min_y`).
         if reg.is_some() {
             top_block_y = Some(max_ws_y);
         }
@@ -31056,8 +31039,18 @@ fn pre_edit_light_chunk(
             height_at_dim(dim, cx * 16 + (i & 15) as i32, cz * 16 + (i >> 4) as i32)
         })
     });
-    for sy in (min_y..max_y).step_by(16) {
-        if let Some(section) = stored_section(dim, cx, cz, sy) {
+    let snap_col = {
+        let store = section_store();
+        store_is_current(store).then(|| store.map.get_cloned(&(dim, cx, cz))).flatten()
+    };
+    let all_stored = snap_col.as_ref().is_some_and(|c| c.len() >= ((max_y - min_y) / 16) as usize && c.iter().all(|s| s.is_some()));
+    let gen_batch = if !all_stored && flat_heights.is_none() {
+        worldgen::terrain_column_batch_dim(dim, cx, cz, min_y, max_y, feature::populate).map(|b| b.into_parts().0)
+    } else {
+        None
+    };
+    for (sec_idx, sy) in (min_y..max_y).step_by(16).enumerate() {
+        if let Some(section) = snap_col.as_ref().and_then(|c| c.get(sec_idx)).and_then(|s| s.as_ref()) {
             match section.map_cells(|st| cached(reg, props, st)) {
                 MappedSection::Uniform(lb) => input.push_uniform(lb),
                 MappedSection::Dense(cells) => input.push_dense(cells),
@@ -31070,12 +31063,8 @@ fn pre_edit_light_chunk(
                 *state = column_state(x, sy + (i >> 8) as i32, z, heights[i & 255]);
             }
             input.push_states(&rows, |state| cached(reg, props, state));
-        } else if let Some(terrain) =
-            worldgen::terrain_section_dim(dim, cx, sy, cz, feature::populate)
-        {
-            // `&terrain` rather than a copy: the rows are either an owned box or
-            // a shared cached `Arc`, and `push_states` reads them in place.
-            input.push_states(&terrain, |state| cached(reg, props, state));
+        } else if let Some((_, terrain)) = gen_batch.as_ref().and_then(|v| v.get(sec_idx).filter(|(y, _)| *y == sy)) {
+            input.push_states(terrain, |state| cached(reg, props, state));
         } else {
             input.push_uniform(cached(reg, props, 0));
         }
@@ -31302,7 +31291,7 @@ fn light_pass_once() {
         }
         for plan in &plans {
             for &chunk @ (cx, cz) in &plan.needed {
-                let version = chunk_version_dim(plan.dim, cx, cz);
+                let version = chunk_opacity_version_dim(plan.dim, cx, cz);
                 if terrain
                     .get(&(plan.dim, cx, cz))
                     .is_some_and(|(v, _)| *v == version)
@@ -31318,7 +31307,7 @@ fn light_pass_once() {
                 plan.needed.iter().all(|&(cx, cz)| {
                     terrain
                         .get(&(plan.dim, cx, cz))
-                        .is_some_and(|(v, _)| *v == chunk_version_dim(plan.dim, cx, cz))
+                        .is_some_and(|(v, _)| *v == chunk_opacity_version_dim(plan.dim, cx, cz))
                 })
             });
             if ok {
@@ -31343,22 +31332,26 @@ fn light_pass_once() {
             break;
         }
         if attempt == 5 {
-            // The world kept moving under the read; fall back to a locked
-            // snapshot, but hold SAVE_LOCK for only one ~98k-cell chunk read
-            // at a time so writers interleave between chunks instead of
-            // waiting behind the whole neighbour set. Each (version, terrain)
-            // pair is still self-consistent: writers bump the version under
-            // the same lock.
             for plan in &plans {
                 for &chunk @ (cx, cz) in &plan.needed {
+                    let (min_y, max_y) = (plan.dim.min_y(), plan.dim.min_y() + plan.dim.height());
+                    let need_warm = worldgen::enabled() && {
+                        let store = section_store();
+                        !store_is_current(store)
+                            || store.map.read(&(plan.dim, cx, cz)).get(&(plan.dim, cx, cz)).is_none_or(|c| c.iter().any(|s| s.is_none()))
+                    };
+                    if need_warm {
+                        if let Some(batch) = worldgen::terrain_column_batch_dim(plan.dim, cx, cz, min_y, max_y, feature::populate) {
+                            for (sy, rows) in batch.into_parts().0 {
+                                publish_section(plan.dim, cx, cz, sy, std::sync::Arc::new(pack_section(&rows)));
+                            }
+                        }
+                    }
                     with_save_guard(|| {
-                        let version = chunk_version_dim(plan.dim, cx, cz);
+                        let version = chunk_opacity_version_dim(plan.dim, cx, cz);
                         let input = pre_edit_light_chunk(plan.dim, chunk, reg, &mut props, &plan.old);
                         terrain.insert((plan.dim, cx, cz), (version, input));
                     });
-                    // A bare unlock re-acquires almost immediately on this
-                    // thread; the tiny sleep is what actually lets a queued
-                    // writer take SAVE_LOCK between chunk reads.
                     thread::sleep(Duration::from_millis(1));
                 }
             }
