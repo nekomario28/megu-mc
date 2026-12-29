@@ -79,7 +79,13 @@ def build_and_get_test_bin(env: dict[str, str], check_mod_suite: bool) -> tuple[
             bin_warns += 1
     if rc != 0 or bin_warns > 0 or not bin_exe:
         LOG_PATH.write_text(out, encoding="utf-8")
-        return False, "", "", [f"FAIL build bin rc={rc} warns={bin_warns} (see {LOG_PATH})"]
+        errs = [
+            json.loads(l)["message"]["rendered"].strip()
+            for l in out.splitlines()
+            if l.startswith("{") and json.loads(l).get("reason") == "compiler-message"
+            and json.loads(l)["message"]["level"] == "error"
+        ][:3]
+        return False, "", "", [f"FAIL build bin rc={rc} warns={bin_warns} (see {LOG_PATH})"] + errs
     logs.append(f"BUILD bin: OK 0 warn ({dt:.1f}s)")
 
     # 2. Optional mod-suite feature check (0 warnings)

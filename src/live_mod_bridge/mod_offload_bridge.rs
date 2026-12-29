@@ -895,7 +895,7 @@ impl ModOffloadBridge {
             return Vec::new();
         }
         self.enable_create();
-        let factory = self.offload.factory_mut().expect("enable_create just ran");
+        let Some(factory) = self.offload.factory_mut() else { return Vec::new(); };
         // The offload trailer is name-based. A universal/addon high-range
         // state that is not in the Create registry can never be encoded or
         // restored here, so it must not enter either authoritative map.

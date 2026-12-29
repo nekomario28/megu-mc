@@ -4684,7 +4684,7 @@ pub(crate) fn totem_effects(ef: &mut Vec<Eff>) {
         ("absorption", 1, 100),
         ("fire_resistance", 0, 800),
     ] {
-        let id = name_to_effect(name).expect("totem effect must exist in the effect registry");
+        let Some(id) = name_to_effect(name) else { continue; };
         ef.push(Eff {
             id,
             amp,
@@ -12756,9 +12756,8 @@ mod vanilla_combat2_tests {
             p.2 = 1.5; // 1.5 blocks north of the burst
         }
         let c = Arc::new(c);
-        clients().lock_unpoison()
-            .push(c.clone());
-        wind_charge_burst(DimId::Overworld, WindChargeKind::Player, [0.0, 70.0, 0.0], 4242);
+        { let mut cl = clients().lock_unpoison(); cl.retain(|e| e.eid != c.eid); cl.push(c.clone()); }
+        wind_charge_burst(DimId::Overworld, WindChargeKind::Player, [0.0, 70.0, 0.0], c.eid);
         // Thrower fall baseline snapped to the burst Y.
         assert_eq!(
             *c.fall_from_guard(),

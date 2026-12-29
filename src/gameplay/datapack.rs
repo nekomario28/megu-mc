@@ -160,8 +160,8 @@ impl DatapackContent {
             if keep {
                 self.registry
                     .tags
-                    .get_mut(&category)
-                    .expect("read_tag_entry seeds the category")
+                    .entry(category)
+                    .or_default()
                     .entry(tag)
                     .or_default()
                     .push(member);

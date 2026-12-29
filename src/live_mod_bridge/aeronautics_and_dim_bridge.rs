@@ -478,7 +478,7 @@ impl AeronauticsRuntimeBridge {
     fn combined_propulsion_profile(&self) -> Option<CreateAddonProfile> {
         let mut iter = self.addons.iter().filter(|a| a.propulsion.is_some());
         let mut combined = iter.next()?.clone();
-        let base = combined.propulsion.as_mut().expect("filtered Some");
+        let base = combined.propulsion.as_mut()?;
         for addon in iter {
             let Some(prop) = &addon.propulsion else {
                 continue;
@@ -591,7 +591,7 @@ impl AeronauticsRuntimeBridge {
             subworld_id,
             parent_dim,
             cells,
-            self.registry.as_ref().expect("ensure_registry just ran"),
+            self.registry.as_ref().ok_or_else(|| "aeronautics registry unavailable".to_string())?,
             addon,
             block_mass,
         )
@@ -1344,7 +1344,7 @@ impl AeronauticsRuntimeBridge {
         }
         // Connectivity preflight: face-connected 6-neighbor flood fill over
         // local cells. Air pockets are fine; disjoint assemblies are not.
-        let first = *positions.iter().next().expect("nonempty checked");
+        let Some(&first) = positions.iter().next() else { return Err("empty ship assembly".into()); };
         let mut seen = BTreeSet::from([first]);
         let mut queue = VecDeque::from([first]);
         while let Some(pos) = queue.pop_front() {
@@ -1584,7 +1584,7 @@ impl AeronauticsRuntimeBridge {
             return Err(err("ship count out of range"));
         }
         self.ensure_registry()?;
-        let registry = self.registry.as_ref().expect("ensure_registry just ran");
+        let registry = self.registry.as_ref().ok_or_else(|| err("aeronautics registry unavailable"))?;
         let mut restored: BTreeMap<u64, RigidBodySubWorld> = BTreeMap::new();
         for _ in 0..count {
             let id = adb_r_u64(bytes, &mut cursor).ok_or_else(|| err("truncated ship id"))?;
@@ -2796,11 +2796,7 @@ fn aeronautics_bridge_assemble_ship(
         .lock()
         .map_err(|_| "aeronautics bridge lock poisoned".to_string())?;
     bridge.ensure_registry()?;
-    let registry = bridge
-        .registry
-        .as_ref()
-        .expect("ensure_registry just ran")
-        .clone();
+    let registry = bridge.registry.as_ref().ok_or_else(|| "aeronautics registry unavailable".to_string())?.clone();
     let mut cells = BTreeMap::new();
     let mut assembly_cells = Vec::with_capacity(blocks.len());
     let mut voxels = Vec::with_capacity(blocks.len());

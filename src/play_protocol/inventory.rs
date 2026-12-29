@@ -1192,14 +1192,9 @@ fn play_c2s_window_click_mode2(me: &Arc<Client>, slot: i16, btn: u8) -> PlayPack
                 .get(&hand_slot)
                 .is_some_and(|st| st.1 > 0 && !shulker_menu_slot_accepts(st.0))
         {
-            let (pos, index) = if slot < 27 {
-                (first, slot)
-            } else {
-                (
-                    second.expect("double chest's second half"),
-                    slot - 27,
-                )
-            };
+            let (pos, index) = if slot < 27 { (first, slot) }
+                else if let Some(second) = second { (second, slot - 27) }
+                else { return PlayPacketControl::Skip; };
             let clicked = all
                 .get(pos)
                 .and_then(|m| m.get(&index))
@@ -1217,11 +1212,9 @@ fn play_c2s_window_click_mode2(me: &Arc<Client>, slot: i16, btn: u8) -> PlayPack
             return PlayPacketControl::Handled;
         }
         let clicked = if slot < rows {
-            let (pos, index) = if slot < 27 {
-                (first, slot)
-            } else {
-                (second.expect("double chest's second half"), slot - 27)
-            };
+            let (pos, index) = if slot < 27 { (first, slot) }
+                else if let Some(second) = second { (second, slot - 27) }
+                else { return PlayPacketControl::Skip; };
             let Some(chest) = all.or_default(pos) else {
                 return PlayPacketControl::Skip;
             };

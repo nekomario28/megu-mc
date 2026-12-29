@@ -60,6 +60,10 @@ impl<V> ShardsRead<'_, V> {
         self.guards.iter().map(|g| g.len()).sum()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.guards.iter().all(|g| g.is_empty())
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (&DimChunkKey, &V)> + '_ {
         self.guards.iter().flat_map(|g| g.iter())
     }

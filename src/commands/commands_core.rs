@@ -9611,24 +9611,21 @@ fn command_dispatcher_at_level(
     // parses. A level-0 tree gains nothing unless a mod explicitly registers for it.
     for (name, required) in mod_command_literals() {
         if required <= level {
-            dispatcher
-                .register(
-                    PlayCommandBuilder::literal(name)
-                        .executes(|_| Ok(0))
-                        .then(completion_argument(
-                            "arguments",
-                            brigadier::StringArgumentType::greedy_string(),
-                            None,
-                        )),
-                )
-                .expect("registered mod command literal");
+            let _ = dispatcher.register(
+                PlayCommandBuilder::literal(name)
+                    .executes(|_| Ok(0))
+                    .then(completion_argument(
+                        "arguments",
+                        brigadier::StringArgumentType::greedy_string(),
+                        None,
+                    )),
+            );
         }
     }
     #[cfg(feature = "neoforge-events")]
     if let Some(runtime) = java_compat::NEOFORGE.get() {
         for name in &runtime.commands {
-            dispatcher.register(PlayCommandBuilder::literal(name))
-                .expect("validated NeoForge command literal");
+            let _ = dispatcher.register(PlayCommandBuilder::literal(name));
         }
     }
     dispatcher
@@ -9917,9 +9914,7 @@ fn native_command_dispatcher(
         );
     }
     let register = |node: PlayCommandBuilder| {
-        dispatcher
-            .register(node)
-            .expect("play command is a literal");
+        let _ = dispatcher.register(node);
     };
     // Every literal below this point obeys Vanilla's per-command
     // `hasPermission(level)` gate, so a level-2 operator never sees the

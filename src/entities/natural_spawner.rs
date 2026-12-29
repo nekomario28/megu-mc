@@ -1750,7 +1750,7 @@ fn nightly_spawn_obstructed(dim: DimId, bounds: EntityAabb) -> bool {
             }
         }
     }
-    let cart_type = entity_spec_by_name("chest_minecart").expect("registered chest minecart");
+    let Some(cart_type) = entity_spec_by_name("chest_minecart") else { return false; };
     generated_content()
         .lock_unpoison()
         .carts
@@ -2168,8 +2168,7 @@ fn spawn_nightly_hostile_scratch_bounded(
                 });
                 match OverworldSpawnMob::from_id(&entry.kind) {
                     Some(mob) => {
-                        let etype =
-                            name_to_etype(&entry.kind).expect("registered nightly monster");
+                        let Some(etype) = name_to_etype(&entry.kind) else { continue; };
                         match try_nightly_monster_at(
                             dim, pos, mob, etype, cap, light_sources, rules,
                         ) {

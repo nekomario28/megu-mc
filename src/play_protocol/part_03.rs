@@ -553,11 +553,12 @@ impl SpawnDescriptor {
     fn packets(&self) -> Vec<(i64, Vec<u8>)> {
         SPAWN_DESCRIPTOR_MATERIALIZATIONS.with(|count| count.set(count.get() + 1));
         match self {
-            Self::Cart(cart) => vec![(0x01, spawn_generated_cart(cart))],
-            Self::Frame(frame) => vec![
-                (0x01, spawn_generated_frame(frame)),
-                (0x58, frame_meta_pkt(frame)),
-            ],
+            Self::Cart(cart) => spawn_generated_cart(cart)
+                .map(|pkt| vec![(0x01, pkt)])
+                .unwrap_or_default(),
+            Self::Frame(frame) => spawn_generated_frame(frame)
+                .map(|pkt| vec![(0x01, pkt), (0x58, frame_meta_pkt(frame))])
+                .unwrap_or_default(),
             Self::Mob(mob) if mob.etype == PAINTING_ENTITY_TYPE => {
                 let mut packets = vec![(0x01, spawn_live_painting(mob))];
                 // `HangingEntity`'s variant holder rides the same spawn

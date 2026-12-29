@@ -13427,16 +13427,15 @@ fn overworld_edits<S: std::hash::BuildHasher>(
     w.get(&(DimId::Overworld, cx, cz))
 }
 /// Chest-minecart spawn packet; the tracker owns visibility, not mob AI.
-fn spawn_generated_cart(cart: &generated_content::Cart) -> Vec<u8> {
-    let [x, y, z] = cart.pos().expect("validated generated cart");
+fn spawn_generated_cart(cart: &generated_content::Cart) -> Option<Vec<u8>> {
+    let [x, y, z] = cart.pos().ok()?;
+    let uuid = cart.uuid().ok()?;
+    let etype = name_to_etype("chest_minecart")?;
     let m = cart.motion();
     let mut out = Vec::new();
     write_varint(&mut out, cart.eid as i64);
-    out.extend_from_slice(&cart.uuid().expect("validated cart UUID"));
-    write_varint(
-        &mut out,
-        name_to_etype("chest_minecart").expect("entity registry has chest_minecart"),
-    );
+    out.extend_from_slice(&uuid);
+    write_varint(&mut out, etype);
     for v in [x, y, z] {
         out.extend_from_slice(&v.to_be_bytes());
     }
@@ -13446,7 +13445,7 @@ fn spawn_generated_cart(cart: &generated_content::Cart) -> Vec<u8> {
         let q = (v.clamp(-3.9, 3.9) * 8000.0) as i16;
         out.extend_from_slice(&q.to_be_bytes());
     }
-    out
+    Some(out)
 }
 /// `HangingEntity.setDirection`'s yaw: `Direction.get2DDataValue() * 90` (`south` 0,
 /// `west` 90, `north` 180, `east` 270). The facing itself travels as the spawn
@@ -13464,25 +13463,25 @@ fn frame_yaw(facing: u8) -> f32 {
 /// `spawn_entity` for a generated hanging entity. The object data is the facing's
 /// `Direction.get3DDataValue()` (`ItemFrame.getAddEntityPacket` passes exactly that
 /// to `ClientboundAddEntityPacket`; the client rebuilds the direction from it).
-fn spawn_generated_frame(frame: &generated_content::Frame) -> Vec<u8> {
-    let [x, y, z] = frame.pos().expect("validated generated frame");
-    let facing = frame.facing().expect("validated frame facing");
+fn spawn_generated_frame(frame: &generated_content::Frame) -> Option<Vec<u8>> {
+    let [x, y, z] = frame.pos().ok()?;
+    let facing = frame.facing().ok()?;
     let etype = if frame.glow() {
         name_to_etype("glow_item_frame")
     } else {
         name_to_etype("item_frame")
-    }
-    .expect("item frame entity type");
-    spawn_entity_pkt(
+    }?;
+    let etype = u32::try_from(etype).ok()?;
+    Some(spawn_entity_pkt(
         frame.eid,
-        u32::try_from(etype).expect("item frame entity type fits"),
+        etype,
         x,
         y,
         z,
         frame_yaw(facing),
         0.0,
         i64::from(facing),
-    )
+    ))
 }
 /// The frame's `Item` NBT as a wire `Stack`. Generation entries store
 /// `{id,count}` while player inserts keep the `stack_to_nbt` shape
@@ -13570,8 +13569,9 @@ fn generated_spawner_chunk_entities(dim: DimId, cx: i32, cz: i32) -> Vec<ChunkBl
             if pos.0 >> 4 != cx || pos.2 >> 4 != cz {
                 return None;
             }
-            let mut bytes = crate::nbt::write_named(&crate::nbt::NbtString::text(""), tag)
-                .expect("owned spawner NBT");
+            let Ok(mut bytes) = crate::nbt::write_named(&crate::nbt::NbtString::text(""), tag) else {
+                return None;
+            };
             bytes.drain(1..3); // anonymous network NBT omits the root name length.
             // mob_spawner's registry id comes from the pinned table; 9 is the
             // vanilla id the oracle anchors, kept only for a pack without it.
@@ -16657,8 +16657,7 @@ fn scheduled_block_tick_inner(prelude: Option<ScheduledBlockReadPrelude>) {
     __t = __prof.then(std::time::Instant::now);
     if !generated.is_empty() {
         block_ticks()
-            .lock()
-            .unwrap()
+            .lock_unpoison()
             .unpack_generated(generated, now);
     }
     if let Some(t) = __t {
@@ -29335,13 +29334,13 @@ fn chunk_data_lane_inner(
             // `section_encode` would choose. Its wire can be written verbatim: no 4096-cell
             // scan, no hidden loop, no second palette build. An overlay or a `set()` patch
             // (which leaves stale palette entries behind) forces the legacy path below.
-            let zero_repack = sec_overlay_empty
-                && base
-                    .as_ref()
-                    .is_some_and(|s| !s.has_hidden() && s.is_clean_wire());
+            let zero_repack_sec = if sec_overlay_empty {
+                base.as_ref().filter(|s| !s.has_hidden() && s.is_clean_wire())
+            } else {
+                None
+            };
             let has_base = base.is_some();
-            if zero_repack {
-                let sec = base.as_ref().expect("zero_repack requires a section");
+            if let Some(sec) = zero_repack_sec {
                 if let Some(reg) = reg {
                     // `any_palette_entry` avoids a 4096-cell scan in the vast majority of
                     // sections. When emitters exist, keep the exact (ly, lz, lx) order so
@@ -29578,12 +29577,9 @@ fn chunk_data_lane_inner(
                 chunkprof::add(&chunkprof::ENCODE, t);
             }
             let __tl = chunkprof::enabled().then(std::time::Instant::now);
-            if zero_repack {
+            if let Some(sec) = zero_repack_sec {
                 // Byte-identical to `section_encode_into(&arr, &biomes)` for the states
                 // `pack_section` was given, but written straight from the stored palette.
-                let sec = base
-                    .as_ref()
-                    .expect("zero_repack requires a section");
                 // `arr` is never materialized on this path, so the BE scan asks
                 // the palette first and only unpacks the rare section that can
                 // hold a block entity (a stronghold chest, a sculk patch).

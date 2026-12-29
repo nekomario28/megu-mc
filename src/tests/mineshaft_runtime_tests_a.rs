@@ -1960,7 +1960,7 @@ fn cart_runtime_tick_motion_collision_comparator_tracker_and_persistence() {
         .clone();
     assert_eq!(reloaded.pos().unwrap(), pos1);
     assert_eq!(reloaded.motion(), vel1);
-    let spawn_bytes = spawn_generated_cart(&reloaded);
+    let spawn_bytes = spawn_generated_cart(&reloaded).unwrap();
     assert_eq!(
         &spawn_bytes[spawn_bytes.len() - 6..spawn_bytes.len() - 4],
         &((vel1[0].clamp(-3.9, 3.9) * 8000.0) as i16).to_be_bytes()

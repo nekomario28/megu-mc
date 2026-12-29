@@ -49,7 +49,7 @@ fn item_frame_payloads_materialize_spawn_and_survive_a_save() {
     assert_eq!(frames[1].item(), None);
 
     // `spawn_entity`: ... x/y/z doubles, pitch/yaw/head bytes, then the object data.
-    let spawn = spawn_generated_frame(&frames[0]);
+    let spawn = spawn_generated_frame(&frames[0]).unwrap();
     let (eid, p) = read_varint_at(&spawn, 0);
     assert_eq!(eid, i64::from(frames[0].eid));
     let (etype, after) = read_varint_at(&spawn, p + 16);

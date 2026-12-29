@@ -4074,10 +4074,11 @@ fn live_golem_formation_tick(tick: u64) {
     if !tick.is_multiple_of(20) {
         return;
     }
+    let overlay = world().read_all();
+    if overlay.is_empty() { return; }
     let Some(reg) = crate::block_registry::breg() else { return };
     let clients = client_snapshot();
     let mut candidates = HashSet::new();
-    let overlay = world().read_all();
     for client in clients.iter().filter(|c| !c.is_spectator()) {
         let (dim, x, y, z, ..) = client_dim_pos(client);
         let (cx, cy, cz) = (x.floor() as i32, y.floor() as i32, z.floor() as i32);
@@ -4573,17 +4574,18 @@ fn live_village_golem_tick(_tick: u64) {
 /// The shared server tick drives hydrated axolotls and snow-golem weather and
 /// trails even when no player interaction packet is in flight.
 fn live_utility_mob_tick(tick: u64) {
-    let relevant: Vec<Arc<Mob>> = mobs().lock_unpoison().iter().filter(|mob| {
-        entity_spec_by_id(mob.etype).is_some_and(|s| matches!(
-            s.name,
-            "minecraft:axolotl" | "minecraft:snow_golem" | "minecraft:fox" | "minecraft:allay"
+    let relevant: Vec<Arc<Mob>> = {
+        let mobs_guard = mobs().lock_unpoison();
+        if tick.is_multiple_of(400) {
+            let mut states = live_native_utility_states();
+            if !states.is_empty() { let alive: HashSet<i32> = mobs_guard.iter().map(|m| m.eid).collect(); states.retain(|eid, _| alive.contains(eid)); }
+        }
+        if mobs_guard.is_empty() { return; }
+        mobs_guard.iter().filter(|m| entity_spec_by_id(m.etype).is_some_and(|s| matches!(
+            s.name, "minecraft:axolotl" | "minecraft:snow_golem" | "minecraft:fox" | "minecraft:allay"
                 | "minecraft:camel" | "minecraft:iron_golem" | "minecraft:parrot" | "minecraft:panda"
-        )) || equine_kind_of(mob.etype).is_some()
-    }).cloned().collect();
-    if tick.is_multiple_of(400) {
-        let alive: HashSet<i32> = mobs().lock_unpoison().iter().map(|mob| mob.eid).collect();
-        live_native_utility_states().retain(|eid, _| alive.contains(eid));
-    }
+        )) || equine_kind_of(m.etype).is_some()).cloned().collect()
+    };
     if relevant.is_empty() { return; }
     let (axolotl_type, snow_type, fox_type, allay_type, camel_type, golem_type, parrot_type, panda_type) = (
         name_to_etype("axolotl"), name_to_etype("snow_golem"), name_to_etype("fox"), name_to_etype("allay"),
