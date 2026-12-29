@@ -8586,12 +8586,11 @@ struct LiveSiegeWorld<'a> {
 
 impl SiegeWorld for LiveSiegeWorld<'_> {
     fn is_day(&self) -> bool {
-        // `Level.isDay()` (`dcw.R()`): `!dimensionType().hasFixedTime() &&
-        // skyDarken < 4`. The Overworld's `dimension_type` declares no
-        // `fixed_time`, so the sky-darken test is the whole predicate in the
-        // only dimension a siege runs in. DEBT: `worldgen::dimension_facts`
-        // does not carry `fixed_time` yet; when it does, the gate belongs here.
-        current_sky_darken() < 4
+        // `Level.isDay()` (`dcw.R()`): `!dimensionType().hasFixedTime() && skyDarken < 4`.
+        worldgen::dimension_facts(DimId::Overworld)
+            .fixed_time
+            .is_none()
+            && current_sky_darken() < 4
     }
 
     fn time_of_day(&self) -> f32 {

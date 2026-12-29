@@ -132,7 +132,7 @@ pub struct WorldFacts {
     biome_visuals: Vec<BiomeVisual>,
     mob_variants: BTreeMap<String, Vec<MobVariantEntry>>,
     entity_textures: BTreeMap<String, EntityTextureRow>,
-    entity_shadow_radii: BTreeMap<String, f32>,
+    entity_shadow_radii: BTreeMap<String, (f32, f32)>,
     /// Both entity sections were present in the document. An epoch-1 artifact
     /// predates them, so this is false rather than a load failure.
     entity_sections: bool,
@@ -330,7 +330,13 @@ impl WorldFacts {
     /// float the constructor chain stores. `None` without an entity section or
     /// row; a `0.0` radius is a fact, not an absence.
     pub fn entity_shadow_radius(&self, entity: &str) -> Option<f32> {
-        self.entity_shadow_radii.get(entity_key(entity)).copied()
+        self.entity_shadow_radii.get(entity_key(entity)).map(|&(r, _)| r)
+    }
+
+    /// `EntityRenderer.shadowStrength` (opacity) for one entity id or registry
+    /// name (`0.75` for dropped items & XP orbs, `1.0` default).
+    pub fn entity_shadow_opacity(&self, entity: &str) -> Option<f32> {
+        self.entity_shadow_radii.get(entity_key(entity)).map(|&(_, o)| o)
     }
 
     /// The official renderer class one `entity_default_textures` row was
@@ -439,7 +445,7 @@ fn parse_entity_default_textures(
     Ok(())
 }
 
-fn parse_entity_shadow_radii(doc: &JsonValue) -> Result<BTreeMap<String, f32>, String> {
+fn parse_entity_shadow_radii(doc: &JsonValue) -> Result<BTreeMap<String, (f32, f32)>, String> {
     let rows = doc
         .get("entity_shadow_radii")
         .and_then(JsonValue::as_array)
@@ -466,7 +472,17 @@ fn parse_entity_shadow_radii(doc: &JsonValue) -> Result<BTreeMap<String, f32>, S
                 "entity_shadow_radii.{name} has an unusable radius {radius}"
             ));
         }
-        if out.insert(name.to_owned(), radius).is_some() {
+        let opacity = row
+            .get("opacity")
+            .and_then(JsonValue::as_f64)
+            .map(|v| v as f32)
+            .unwrap_or(1.0);
+        if !opacity.is_finite() || opacity <= 0.0 || opacity > 1.0 {
+            return Err(format!(
+                "entity_shadow_radii.{name} has an unusable opacity {opacity}"
+            ));
+        }
+        if out.insert(name.to_owned(), (radius, opacity)).is_some() {
             return Err(format!("entity_shadow_radii lists {name} twice"));
         }
     }

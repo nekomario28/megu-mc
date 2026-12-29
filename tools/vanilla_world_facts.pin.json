@@ -1,7 +1,7 @@
 {
   "artifact": "assets/vanilla_world_facts_1211.json",
-  "artifact_bytes": 595283,
-  "artifact_sha256": "ada41a4a8a35502642cda2144265609f24343a7b316ae8cbf76de1cb7ee5daf2",
+  "artifact_bytes": 601709,
+  "artifact_sha256": "0970d98544c30dacf0f0e88d392a9e5ae2829d3a9419feefbea37e579da9c089",
   "extractor": "tools/vanilla_world_facts.py",
   "extractor_version": 4,
   "format": 1,

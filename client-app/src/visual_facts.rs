@@ -2249,6 +2249,8 @@ pub struct BiomeVisual {
     pub grass_color_modifier: String,
     /// `temperature`.
     pub temperature: f32,
+    /// `temperature_modifier` (`"none"` or `"frozen"`).
+    pub temperature_modifier: String,
     /// `downfall`.
     pub downfall: f32,
     /// `has_precipitation`.
@@ -2582,12 +2584,9 @@ fn parse_biome_visuals(section: &JsonValue) -> Result<BTreeMap<String, BiomeVisu
             water_fog_color: signed(entry, "water_fog_color")?,
             grass_color_override: optional_signed(entry, "grass_color_override"),
             foliage_color_override: optional_signed(entry, "foliage_color_override"),
-            grass_color_modifier: entry
-                .get("grass_color_modifier")
-                .and_then(JsonValue::as_str)
-                .unwrap_or("none")
-                .to_owned(),
+            grass_color_modifier: entry.get("grass_color_modifier").and_then(JsonValue::as_str).unwrap_or("none").to_owned(),
             temperature: float(entry, "temperature")?,
+            temperature_modifier: entry.get("temperature_modifier").and_then(JsonValue::as_str).unwrap_or("none").to_owned(),
             downfall: float(entry, "downfall")?,
             has_precipitation: flag_field(entry, "has_precipitation")?,
         };

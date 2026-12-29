@@ -7,7 +7,7 @@
     "client-app/src/settings.rs": 4029,
     "client-app/src/sound_assets.rs": 2566,
     "client-app/src/spatial_audio.rs": 5304,
-    "client-app/src/visual_facts.rs": 3824,
+    "client-app/src/visual_facts.rs": 3823,
     "client-app/src/world.rs": 12361,
     "client-app/src/zsh_command_bar.rs": 4076,
     "client-gpu/src/atmosphere.rs": 4371,
@@ -34,7 +34,7 @@
     "client-port/src/vanilla_plus_nature.rs": 5107,
     "client-port/src/vfx_engine.rs": 2549,
     "client-ui/src/container_screen.rs": 9398,
-    "client-ui/src/creative_screen.rs": 4535,
+    "client-ui/src/creative_screen.rs": 4534,
     "client-ui/src/draw.rs": 5337,
     "client-ui/src/font_cjk.rs": 7555,
     "client-ui/src/hud_widgets.rs": 3695,
@@ -83,7 +83,7 @@
     "src/entities/mob_ai.rs": 8076,
     "src/entities/mob_behaviors.rs": 11470,
     "src/entities/natural_spawner.rs": 6390,
-    "src/entities/villager_raid.rs": 15712,
+    "src/entities/villager_raid.rs": 15711,
     "src/gameplay/datapack.rs": 5888,
     "src/gameplay/menus_and_items.rs": 41240,
     "src/gameplay/player_mechanisms.rs": 7018,
@@ -120,6 +120,6 @@
     "worldgen/src/structure_pipeline.rs": 7110,
     "worldgen/src/template_structures.rs": 10539,
     "worldgen/src/tree.rs": 5325,
-    "worldgen/src/worldgen.rs": 35054
+    "worldgen/src/worldgen.rs": 35037
   }
 }

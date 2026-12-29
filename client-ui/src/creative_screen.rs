@@ -296,17 +296,9 @@ impl CreativeTab {
     /// panel texture. Megu owner: this table.
     ///
     /// Each row carries the vanilla tab id it mirrors, so
-    /// `assets/vanilla_world_facts_1211.json` `creative_tabs.tabs[]` can be
-    /// checked against it — the `tab_layout_matches_the_vanilla_facts` test
-    /// fails when either side drifts.
-    ///
-    /// Debt: that artifact emits `row`/`column` only. `aligned_right` and the
-    /// panel texture are read from `ctb.<clinit>`'s builder chains
-    /// (`.alignedRight()` on hotbar/search/op_blocks/inventory,
-    /// `.backgroundTexture(tab_item_search | tab_inventory)`), so they cannot
-    /// be artifact-checked yet; extending
-    /// `tools/vanilla_world_facts.py::creative_tabs` to emit them would let this
-    /// table disappear.
+    /// `assets/vanilla_world_facts_1211.json` `creative_tabs.tabs[]` checks
+    /// `row`, `column`, `icon`, `aligned_right`, and `background_texture` in
+    /// `tab_layout_matches_the_vanilla_facts` whenever either side drifts.
     const fn layout(self) -> TabLayout {
         match self {
             Self::BuildingBlocks => TabLayout::top("minecraft:building_blocks", 0),
@@ -3416,8 +3408,15 @@ mod tests {
                 layout.column as i64,
                 "{vanilla_id}"
             );
-            // The icon each tab draws is the supplier `ctb.<clinit>` passes.
+            // The icon, right-alignment, and panel texture match `ctb.<clinit>`.
             assert_eq!(fact.get_str("icon"), Some(tab.icon()), "{vanilla_id}");
+            assert_eq!(fact.get_bool("aligned_right", false), layout.aligned_right, "{vanilla_id}");
+            let expected_bg = match layout.panel {
+                CreativePanelTexture::Items => "items",
+                CreativePanelTexture::ItemSearch => "item_search",
+                CreativePanelTexture::Inventory => "inventory",
+            };
+            assert_eq!(fact.get_str("background_texture"), Some(expected_bg), "{vanilla_id}");
         }
         let unmodelled: Vec<&str> = tabs
             .iter()

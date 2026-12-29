@@ -482,6 +482,7 @@ pub struct DimensionFacts {
     pub bed_works: bool,
     pub respawn_anchor_works: bool,
     pub coordinate_scale: f64,
+    pub fixed_time: Option<i64>,
 }
 
 /// A custom dimension's `dimension_type` plus its generator choice — everything the
@@ -539,6 +540,7 @@ impl DimensionSpec {
             bed_works: self.bed_works,
             respawn_anchor_works: self.respawn_anchor_works,
             coordinate_scale: self.coordinate_scale,
+            fixed_time: self.fixed_time,
         }
     }
 }
@@ -767,6 +769,7 @@ const OVERWORLD_DIMENSION_FACTS: DimensionFacts = DimensionFacts {
     bed_works: true,
     respawn_anchor_works: false,
     coordinate_scale: 1.0,
+    fixed_time: None,
 };
 
 /// The Nether's `dimension_type` facts (`the_nether.json`): a 0..255 window with a
@@ -781,6 +784,7 @@ const NETHER_DIMENSION_FACTS: DimensionFacts = DimensionFacts {
     bed_works: false,
     respawn_anchor_works: true,
     coordinate_scale: 8.0,
+    fixed_time: Some(18_000),
 };
 
 /// The End's `dimension_type` facts (`the_end.json`): a 0..255 window with no sky
@@ -794,6 +798,7 @@ const END_DIMENSION_FACTS: DimensionFacts = DimensionFacts {
     bed_works: false,
     respawn_anchor_works: false,
     coordinate_scale: 1.0,
+    fixed_time: Some(6_000),
 };
 
 /// What an unregistered slot answers, matching the pre-registry defaults every accessor
@@ -807,6 +812,7 @@ const UNREGISTERED_DIMENSION_FACTS: DimensionFacts = DimensionFacts {
     bed_works: false,
     respawn_anchor_works: false,
     coordinate_scale: 1.0,
+    fixed_time: None,
 };
 
 /// The built-in `dimension_type` row of a pinned vanilla slot — the Overworld, the
@@ -868,7 +874,7 @@ fn builtin_dimension_spec(dim: DimId) -> Option<DimensionSpec> {
         natural: true,
         coordinate_scale: facts.coordinate_scale,
         ambient_light,
-        fixed_time: None,
+        fixed_time: facts.fixed_time,
         piglin_safe: false,
         has_raids,
         bed_works: facts.bed_works,
@@ -3155,30 +3161,7 @@ impl BiomeWeather {
     }
 
     fn at(self, x: i32, y: i32, z: i32) -> f32 {
-        static NOISES: std::sync::OnceLock<(OSimp, OSimp, OSimp)> = std::sync::OnceLock::new();
-        let mut base = self.temperature;
-        if self.frozen || y > 80 {
-            let (height, frozen, info) = NOISES.get_or_init(|| {
-                (
-                    OSimp::new_l(&mut Lcg::new(1234), &[0]),
-                    OSimp::new_l(&mut Lcg::new(3456), &[-2, -1, 0]),
-                    OSimp::new_l(&mut Lcg::new(2345), &[0]),
-                )
-            });
-            let (dx, dz) = (x as f64, z as f64);
-            if self.frozen
-                && frozen.sample(dx * 0.05, dz * 0.05) * 7.0 + info.sample(dx * 0.2, dz * 0.2) < 0.3
-                && info.sample(dx * 0.09, dz * 0.09) < 0.8
-            {
-                base = 0.2;
-            }
-            if y > 80 {
-                let variation =
-                    (height.sample((x as f32 / 8.0) as f64, (z as f32 / 8.0) as f64) * 8.0) as f32;
-                base -= (variation + y as f32 - 80.0) * 0.05 / 40.0;
-            }
-        }
-        base
+        megu_core::biome_climate::biome_temperature_at(self.temperature, self.frozen, x, y, z)
     }
 
     fn cold(self, x: i32, y: i32, z: i32) -> bool {

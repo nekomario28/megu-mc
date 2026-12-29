@@ -219,20 +219,10 @@ const SHADOW_KERNEL_SUBDIVISIONS: usize = 8;
 
 /// `render()`'s shadow gate arithmetic: `(1 - dist²/256) * shadowOpacity`,
 /// `<= 0` meaning vanilla draws nothing. `shadow_opacity` is the renderer's
-/// `shadowOpacity` field — `EntityRenderer.f`, which is **not** `1.0`
-/// everywhere: the base ctor stores `1.0F`, while `ItemEntityRenderer`
-/// (`glf.<init>` offsets 20-29) and `ExperienceOrbRenderer` (`gkn.<init>`
-/// offsets 5-14) both overwrite it with `0.75F` next to a `0.15F` shadow
-/// radius. A dropped item or an XP orb therefore casts a quarter weaker shadow
-/// than a mob of the same radius.
-///
-/// Debt: the fact has no data path yet. `entity_shadow_radii` in
-/// `assets/vanilla_world_facts_1211.json` carries the radius per renderer but
-/// not the opacity, so a consumer that hard-codes `1.0` (the staging loop
-/// today) overstates exactly those two renderers. The extractor
-/// (`tools/vanilla_world_facts.py`) owes an `opacity` field beside `radius`;
-/// until it lands, this parameter is the only honest seam and callers must
-/// thread the renderer's own value through it rather than assume `1.0`.
+/// `EntityRenderer.shadowStrength` field extracted into
+/// `assets/vanilla_world_facts_1211.json` (`entity_shadow_radii[].opacity`:
+/// `1.0` base default, `0.75` on `ItemEntityRenderer` and
+/// `ExperienceOrbRenderer`).
 pub fn entity_shadow_opacity(distance_sqr: f64, shadow_opacity: f32) -> f32 {
     ((1.0 - distance_sqr / ENTITY_SHADOW_DISTANCE_FADE_SQR) * f64::from(shadow_opacity)) as f32
 }

@@ -79,6 +79,15 @@ pub(in crate::live_session) fn vanilla_entity_shadow_radius(entity: &str) -> Opt
     crate::world_facts::active()?.entity_shadow_radius(entity)
 }
 
+/// Vanilla `EntityRenderer.shadowStrength` (opacity) from
+/// `entity_shadow_radii[].opacity` in `assets/vanilla_world_facts_1211.json`
+/// (`0.75` for dropped items and XP orbs, `1.0` default).
+pub(in crate::live_session) fn vanilla_entity_shadow_opacity(entity: &str) -> f32 {
+    crate::world_facts::active()
+        .and_then(|facts| facts.entity_shadow_opacity(entity))
+        .unwrap_or(1.0)
+}
+
 /// Only ChatFormatting IDs 0–15 tint names; styles and RESET do not.
 pub(in crate::live_session) fn vanilla_team_color(id: u32) -> Option<[u8; 3]> {
     const COLORS: [u32; 16] = [
@@ -267,7 +276,9 @@ impl LiveSession {
                 .entity_attribute(eid, "minecraft:generic.scale")
                 .map(|value| value as f32)
                 .unwrap_or(1.0);
-            let Some(scan) = entity_shadow_scan(pos, camera, base_radius * scale, 1.0) else {
+            let shadow_opacity = vanilla_entity_shadow_opacity(rig.name);
+            let Some(scan) = entity_shadow_scan(pos, camera, base_radius * scale, shadow_opacity)
+            else {
                 continue;
             };
             let mut cells = 0usize;

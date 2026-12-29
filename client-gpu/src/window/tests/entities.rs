@@ -429,6 +429,10 @@ pub(in crate::window) fn entity_texture_and_shadow_facts_come_from_the_artifact(
     assert_eq!(facts.entity_shadow_radius("armor_stand"), Some(0.0));
     assert_eq!(facts.entity_shadow_radius("minecraft:allay"), Some(0.4));
     assert_eq!(facts.entity_shadow_radius("minecraft:not_an_entity"), None);
+    assert_eq!(facts.entity_shadow_opacity("item"), Some(0.75));
+    assert_eq!(facts.entity_shadow_opacity("experience_orb"), Some(0.75));
+    assert_eq!(facts.entity_shadow_opacity("zombie"), Some(1.0));
+    assert_eq!(facts.entity_shadow_opacity("minecraft:not_an_entity"), None);
 }
 
 /// `slim_arms` follows the same UUID parity `resolve_player`/

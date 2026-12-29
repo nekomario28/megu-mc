@@ -1745,7 +1745,7 @@ def same_field(reference, owner, wanted):
     return reference[0] == owner and reference[1] == wanted[1]
 
 
-def constructor_events(body, owner, where, shadow):
+def constructor_events(body, owner, where, shadow, opacity_field=None):
     """([(kind, payload)], branches) for one constructor's super call and stores.
 
     The values the machine keeps are symbolic so a radius can be followed up the
@@ -1757,7 +1757,8 @@ def constructor_events(body, owner, where, shadow):
     A conditional is a no-op here: a renderer constructor uses one to choose a
     model layer, and the values it leaves behind sit below the arguments the
     next call consumes. The caller still refuses a class that hides a
-    `shadowRadius` store behind one, so a branching radius cannot slip through.
+    `shadowRadius` or `shadowStrength` store behind one, so a branching shadow
+    cannot slip through.
     """
     stack = []
     events = []
@@ -1802,8 +1803,12 @@ def constructor_events(body, owner, where, shadow):
             if not stack:
                 fail(f"{where}: getfield {operand} on an empty stack")
             stack.pop()
-            stack.append(("shadow",) if same_field(reference, owner, shadow)
-                         else ("other",))
+            if same_field(reference, owner, shadow):
+                stack.append(("shadow",))
+            elif opacity_field is not None and same_field(reference, owner, opacity_field):
+                stack.append(("opacity",))
+            else:
+                stack.append(("other",))
             continue
         if opcode in ARITHMETIC:
             if len(stack) < 2:
@@ -1820,6 +1825,8 @@ def constructor_events(body, owner, where, shadow):
             stack.pop()
             if same_field(reference, owner, shadow):
                 events.append(("store", stored))
+            elif opacity_field is not None and same_field(reference, owner, opacity_field):
+                events.append(("store_opacity", stored))
             continue
         if opcode.startswith("invoke"):
             ref = call_ref(operand, owner)
@@ -1839,7 +1846,7 @@ def constructor_events(body, owner, where, shadow):
     return events, branches
 
 
-def float_of(expression, bound, running):
+def float_of(expression, bound, running, running_opacity=None):
     """The float a symbolic value stands for, or None when it is not a constant.
 
     `bound` holds the floats each constructor's parameters are known to receive,
@@ -1850,42 +1857,44 @@ def float_of(expression, bound, running):
         return expression[1]
     if kind == "shadow":
         return running
+    if kind == "opacity":
+        return running_opacity
     if kind == "param":
         return bound.get(expression[1])
     if kind == "arith":
-        left = float_of(expression[2], bound, running)
-        right = float_of(expression[3], bound, running)
+        left = float_of(expression[2], bound, running, running_opacity)
+        right = float_of(expression[3], bound, running, running_opacity)
         if left is None or right is None:
             return None
         return ARITHMETIC[expression[1]](left, right)
     return None
 
 
-def resolve_value(expression, bound, running, where):
+def resolve_value(expression, bound, running, where, running_opacity=None, label="shadowRadius"):
     """The float a shadow store's value stands for, or a fail-closed error."""
-    value = float_of(expression, bound, running)
+    value = float_of(expression, bound, running, running_opacity)
     if value is None:
         if expression == ("shadow",) and running is None:
-            fail(f"{where} reads shadowRadius before any constructor stores it")
-        fail(f"{where} shadows from {expression}, which the provider does not "
+            fail(f"{where} reads {label} before any constructor stores it")
+        if expression == ("opacity",) and running_opacity is None:
+            fail(f"{where} reads {label} before any constructor stores it")
+        fail(f"{where} shadows {label} from {expression}, which the provider does not "
              "fix to a constant")
     return value
 
 
 def shadow_radius(bytecode, mappings, renderer, descriptor, obf, where, seed=()):
-    """(radius, origin) for one renderer, following its constructor chain.
+    """(radius, origin, opacity) for one renderer, following its constructor chain.
 
-    The radius is not a field store on the renderer: vanilla passes it to
-    `LivingEntityRenderer.<init>`, which stores it in `EntityRenderer`. So the
-    chain is walked leaf to base to bind each constructor's arguments, then base
-    to leaf to evaluate the stores in the order the JVM performs them.
-
-    `seed` is what the provider factory hands the leaf constructor: a renderer
-    that takes its radius as a parameter (`GiantMobRenderer(ctx, 6.0f)`) has no
-    other place to get it from.
+    The radius/opacity are not always field stores on the leaf renderer: vanilla
+    passes radius to `LivingEntityRenderer.<init>`, which stores it in
+    `EntityRenderer`, and `EntityRenderer.<init>` initializes `shadowStrength`
+    to `1.0f` (`ItemEntityRenderer`/`ExperienceOrbRenderer` override to `0.75f`).
     """
     shadow = (obf["entity_renderer"],
               field_obf(mappings, obf["entity_renderer"], "shadowRadius"))
+    opacity_field = (obf["entity_renderer"],
+                     field_obf(mappings, obf["entity_renderer"], "shadowStrength"))
     frames = []
     klass = renderer
     call = descriptor
@@ -1904,9 +1913,11 @@ def shadow_radius(bytecode, mappings, renderer, descriptor, obf, where, seed=())
         if parent == "java/lang/Object":
             parent = None
         body = constructor(bytecode, klass, named, call)
-        events, branches = constructor_events(body, klass, f"{named}.<init>", shadow)
-        if branches and any(event[0] == "store" for event in events):
-            fail(f"{named}.<init> stores shadowRadius behind {branches} branch(es)")
+        events, branches = constructor_events(
+            body, klass, f"{named}.<init>", shadow, opacity_field
+        )
+        if branches and any(event[0] in ("store", "store_opacity") for event in events):
+            fail(f"{named}.<init> stores shadowRadius/shadowStrength behind {branches} branch(es)")
         # `this(...)` picks another constructor of the same class; the radius
         # lives in the one it delegates to, not in the thin one.
         delegation = next((event for event in events
@@ -1938,20 +1949,26 @@ def shadow_radius(bytecode, mappings, renderer, descriptor, obf, where, seed=())
                 bound[position + 1] = value
         bindings.append(bound)
     radius = None
+    opacity = None
     origin = "default"
     for index in range(len(frames) - 1, -1, -1):
         klass, events = frames[index][0], frames[index][1]
         named = mappings.named_class(klass) or klass
         for event in events:
-            if event[0] != "store":
-                continue
             bound = bindings[index] if index < len(bindings) else {}
-            radius = resolve_value(event[1], bound, radius, f"{named}.<init>")
-            origin = named.rsplit(".", 1)[-1]
+            if event[0] == "store":
+                radius = resolve_value(event[1], bound, radius, f"{named}.<init>", opacity, "shadowRadius")
+                origin = named.rsplit(".", 1)[-1]
+            elif event[0] == "store_opacity":
+                opacity = resolve_value(event[1], bound, radius, f"{named}.<init>", opacity, "shadowStrength")
     # A scaled radius (`0.8f * 0.7f`) is a float product, so the double product
     # carries digits the JVM never had: rounded to six places it is the number
     # vanilla stores, and every unscaled radius passes through unchanged.
-    return round(0.0 if radius is None else radius, 6), origin
+    return (
+        round(0.0 if radius is None else radius, 6),
+        origin,
+        round(1.0 if opacity is None else opacity, 6),
+    )
 
 
 def renderer_providers(bytecode, mappings, obf):
@@ -2242,11 +2259,12 @@ def entity_renderer_facts(bytecode, mappings, obf):
             provider = player[0]
         renderer, descriptor, seed = provider
         named = mappings.named_class(renderer) or renderer
-        radius, origin = shadow_radius(bytecode, mappings, renderer, descriptor, obf,
-                                       f"{CLASSES['entity_renderers']}.{identifier}", seed)
+        radius, origin, opacity = shadow_radius(bytecode, mappings, renderer, descriptor, obf,
+                                                f"{CLASSES['entity_renderers']}.{identifier}", seed)
         shadows.append({"id": "minecraft:" + identifier,
                         "renderer": named,
                         "radius": radius,
+                        "opacity": opacity,
                         "origin": origin})
         klass, body = texture_location(bytecode, mappings, renderer, obf)
         paths = texture_paths(bytecode, klass, body)
@@ -3300,11 +3318,45 @@ def tab_contents(bytecode, mappings, obf, body, item_id, where):
     return ordered, generators
 
 
+def creative_tab_background_fields(bytecode, mappings, owner, tab_owner):
+    """Map `CreativeModeTabs` static background-texture field -> texture stem."""
+    create_names = mappings.declared_methods(tab_owner).get("createTextureLocation", set())
+    bg_fields = {}
+    pending_str = None
+    pending_bg = None
+    for opcode, operand in bytecode.methods(owner).get("static {}", ()):
+        if opcode in LOADS:
+            kind, value = constant(operand)
+            if kind == "string" and value is not None:
+                pending_str = value
+            continue
+        if opcode == "invokestatic":
+            ref = call_ref(operand, owner)
+            if ref is not None and ref[0] == tab_owner and ref[1] in create_names and descriptor_arity(ref[2]) == 1:
+                if pending_str is not None:
+                    pending_bg = pending_str
+                    pending_str = None
+            continue
+        if opcode == "putstatic":
+            ref = field_ref(operand, owner)
+            if ref is not None and ref[0] == owner and pending_bg is not None:
+                bg_fields[ref[1]] = pending_bg
+                pending_bg = None
+    return bg_fields
+
+
 def creative_tabs(bytecode, mappings, obf):
     """Every `CreativeModeTabs.bootstrap` registration with its ordered items."""
     owner = obf["creative_mode_tabs"]
     named = CLASSES["creative_mode_tabs"]
+    tab_owner = obf["creative_mode_tab"]
+    builder_owner = obf["creative_mode_tab_builder"]
     keys = key_fields(bytecode, mappings, owner, named, obf["resource_key"])
+    bg_fields = creative_tab_background_fields(bytecode, mappings, owner, tab_owner)
+    aligned_right_names = mappings.declared_methods(builder_owner).get("alignedRight", set())
+    bg_method_names = mappings.declared_methods(builder_owner).get("backgroundTexture", set())
+    aligned_right_desc = f"()L{builder_owner};"
+    bg_method_desc = f"(L{obf['resource_location']};)L{builder_owner};"
     handles = bootstrap_handles(bytecode.verbose(owner))
     display = "L" + obf["display_items_generator"] + ";"
     icon = "()Ljava/util/function/Supplier;"
@@ -3312,6 +3364,7 @@ def creative_tabs(bytecode, mappings, obf):
     tabs = []
     current = None
     column_pending = False
+    pending_bg = None
     previous = None
     for opcode, operand in tab_bootstrap_body(bytecode, mappings, obf):
         was = previous
@@ -3325,16 +3378,32 @@ def creative_tabs(bytecode, mappings, obf):
             if reference[1] in keys and was == "aload_0":
                 current = {"id": "minecraft:" + keys[reference[1]],
                            "constant": mappings.named_field(owner, reference[1]),
+                           "aligned_right": False,
+                           "background_texture": "items",
                            "items": [],
                            "generators": []}
                 tabs.append(current)
                 column_pending = False
+                pending_bg = None
                 continue
             if current is None:
                 continue
             if reference[0] == obf["creative_mode_tab_row"]:
                 current["row"] = mappings.named_field(reference[0], reference[1])
                 column_pending = True
+            elif reference[0] == owner and reference[1] in bg_fields:
+                pending_bg = bg_fields[reference[1]]
+            continue
+        if opcode == "invokevirtual" and current is not None:
+            ref = call_ref(operand, owner)
+            if ref is not None and ref[0] == builder_owner:
+                if ref[1] in aligned_right_names and ref[2] == aligned_right_desc:
+                    current["aligned_right"] = True
+                elif ref[1] in bg_method_names and ref[2] == bg_method_desc:
+                    if pending_bg is None:
+                        fail(f"{named} {current['id']} calls backgroundTexture without a known static field")
+                    current["background_texture"] = pending_bg
+                    pending_bg = None
             continue
         if opcode in ICONST or opcode in ("bipush", "sipush"):
             value = pushed_value((opcode, operand))
@@ -3407,6 +3476,7 @@ def biome_visuals(jar, pack):
             entry[field] = payload[field]
         if not isinstance(entry["has_precipitation"], bool):
             fail(f"biome {identifier} has a non-boolean has_precipitation")
+        entry["temperature_modifier"] = payload.get("temperature_modifier", "none")
         entries["minecraft:" + identifier] = entry
     if not entries:
         fail(f"the jar carries no {BIOME_MEMBERS} member")
@@ -3444,6 +3514,7 @@ def reduce_biome(payload):
     entry["grass_color_modifier"] = effects.get("grass_color_modifier", "none")
     for field in BIOME_CLIMATE_FIELDS:
         entry[field] = payload.get(field)
+    entry["temperature_modifier"] = payload.get("temperature_modifier", "none")
     return entry
 
 
@@ -4774,6 +4845,14 @@ def validate(facts):
                 fail(f"artifact biome {identifier} has a non-integer {field}")
         if not isinstance(entry["has_precipitation"], bool):
             fail(f"artifact biome {identifier} has a non-boolean has_precipitation")
+        if entry.get("temperature_modifier") not in ("none", "frozen"):
+            fail(f"artifact biome {identifier} has unknown temperature_modifier "
+                 f"{entry.get('temperature_modifier')!r}")
+    for frozen_id in ("minecraft:frozen_ocean", "minecraft:deep_frozen_ocean"):
+        if biomes["entries"].get(frozen_id, {}).get("temperature_modifier") != "frozen":
+            fail(f"artifact biome {frozen_id} must have temperature_modifier 'frozen'")
+    if biomes["entries"].get("minecraft:plains", {}).get("temperature_modifier") != "none":
+        fail("artifact biome minecraft:plains must have temperature_modifier 'none'")
     decorations = facts["map_decorations"]
     if len(decorations) != EXPECTED["map_decorations"]:
         fail(f"artifact carries {len(decorations)} map decorations, expected "
@@ -4917,12 +4996,23 @@ def validate(facts):
         for row in rows:
             if not row["renderer"].startswith("net.minecraft."):
                 fail(f"artifact {section} {row['id']} names no renderer class")
+    shadow_by_id = {}
     for row in facts["entity_shadow_radii"]:
         radius = row["radius"]
         if not isinstance(radius, (int, float)) or not radius >= 0:
             fail(f"artifact shadow radius {row['id']} is not a non-negative number")
+        opacity = row.get("opacity")
+        if not isinstance(opacity, (int, float)) or not (0.0 < opacity <= 1.0):
+            fail(f"artifact shadow opacity {row['id']} is not in (0, 1]: {opacity!r}")
         if not row["origin"]:
             fail(f"artifact shadow radius {row['id']} names no origin")
+        shadow_by_id[row["id"]] = opacity
+    for eid, expected_opacity in (("minecraft:item", 0.75),
+                                  ("minecraft:experience_orb", 0.75),
+                                  ("minecraft:zombie", 1.0)):
+        if shadow_by_id.get(eid) != expected_opacity:
+            fail(f"artifact shadow opacity for {eid} is {shadow_by_id.get(eid)!r}, "
+                 f"expected {expected_opacity}")
     for row in facts["entity_default_textures"]:
         # `constant` is the one answer the method returns; `choice` is a table it
         # selects from, and `state` is a method with no constant at all.
@@ -4958,6 +5048,10 @@ def validate(facts):
             fail(f"artifact creative tab {tab['id']} carries no translation key")
         if not isinstance(tab["column"], int) or tab["column"] < 0:
             fail(f"artifact creative tab {tab['id']} has no column")
+        if not isinstance(tab.get("aligned_right"), bool):
+            fail(f"artifact creative tab {tab['id']} has non-boolean aligned_right")
+        if not isinstance(tab.get("background_texture"), str) or not tab["background_texture"]:
+            fail(f"artifact creative tab {tab['id']} has no background_texture")
         positions = [marker["after"] for marker in tab["generators"]]
         if positions != sorted(positions) or any(position > tab["count"]
                                                  for position in positions):
@@ -4966,6 +5060,19 @@ def validate(facts):
         for marker in tab["generators"]:
             if not marker.get("generator"):
                 fail(f"artifact creative tab {tab['id']} has a nameless generator")
+    tabs_by_id = {tab["id"]: tab for tab in tabs["tabs"]}
+    for right_id in ("minecraft:search", "minecraft:inventory",
+                     "minecraft:op_blocks", "minecraft:hotbar"):
+        if tabs_by_id.get(right_id, {}).get("aligned_right") is not True:
+            fail(f"artifact creative tab {right_id} must have aligned_right=true")
+    if tabs_by_id.get("minecraft:building_blocks", {}).get("aligned_right") is not False:
+        fail("artifact creative tab minecraft:building_blocks must have aligned_right=false")
+    for bg_id, expected_bg in (("minecraft:search", "item_search"),
+                               ("minecraft:inventory", "inventory"),
+                               ("minecraft:building_blocks", "items")):
+        if tabs_by_id.get(bg_id, {}).get("background_texture") != expected_bg:
+            fail(f"artifact creative tab {bg_id} has background_texture "
+                 f"{tabs_by_id.get(bg_id, {}).get('background_texture')!r}, expected {expected_bg!r}")
     placements = facts["spawn_placements"]
     if (placements["count"] != EXPECTED["spawn_placements"]
             or len(placements["rows"]) != placements["count"]):

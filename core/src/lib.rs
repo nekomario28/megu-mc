@@ -476,6 +476,7 @@
 pub mod anticheat_v2;
 pub mod attributes;
 pub mod autostart_service;
+pub mod biome_climate;
 pub mod bits;
 pub mod bloom;
 pub mod bounded;

@@ -116,27 +116,20 @@ pub struct PrecipitationColumnFacts {
 
 /// Vanilla `Biome.getPrecipitationAt(BlockPos)` (`ddw.a(jd)`): `NONE` unless
 /// the biome's `climateSettings.hasPrecipitation()` is set, then `SNOW` when
-/// `getTemperature(pos) < 0.15` (`ddw.c(jd)` is the `>= 0.15` rain test,
-/// `ldc_w float 0.15f`) and `RAIN` otherwise.
+/// `getHeightAdjustedTemperature(pos) < 0.15` (`temperature_modifier` and
+/// `y > 80` altitude cooling evaluated through `megu_core::biome_climate`) and
+/// `RAIN` otherwise.
 ///
-/// The registry id is the chunk palette's biome index, which for the 64
-/// built-in 1.21.1 biomes is the alphabetical datapack/registry order the
-/// `vanilla_world_facts_1211.json` `biome_visuals` entries are emitted in —
-/// the same order `VANILLA_BIOME_CLIMATES_1_21_1` pins ids for. A biome id
-/// outside the artifact, or a build without the artifact, reads `NONE`
-/// (no precipitation) and is counted by the renderer rather than guessed.
-///
-/// Debt: vanilla evaluates `getTemperature(pos)` (`temperature_modifier`
-/// applied); the artifact carries the biome's base `temperature`. Every
-/// vanilla biome with a modifier (`frozen_ocean`, `deep_frozen_ocean`) is
-/// already below `0.15`, so the rain/snow split is identical, but a modded
-/// `temperature_modifier` would need the modifier carried too.
+/// The registry id is the chunk palette's biome index, matching the
+/// alphabetical datapack/registry order `vanilla_world_facts_1211.json`
+/// `biome_visuals` emits. A missing biome or artifact answers `NONE`.
 pub(in crate::live_session) fn column_precipitation(
     biome_id: u32,
+    x: i32,
+    y: i32,
+    z: i32,
 ) -> crate::world_env_pass::ColumnPrecipitation {
     use crate::world_env_pass::ColumnPrecipitation;
-    /// `Biome.coldEnoughToSnow`: `getTemperature(pos) < 0.15f`.
-    const COLD_ENOUGH_TO_SNOW: f32 = 0.15;
     let Some(facts) = megu_client::visual_facts::active_world_facts() else {
         return ColumnPrecipitation::None;
     };
@@ -146,7 +139,13 @@ pub(in crate::live_session) fn column_precipitation(
     if !biome.has_precipitation {
         return ColumnPrecipitation::None;
     }
-    if biome.temperature < COLD_ENOUGH_TO_SNOW {
+    if megu_core::biome_climate::cold_enough_to_snow(
+        biome.temperature,
+        biome.temperature_modifier == "frozen",
+        x,
+        y,
+        z,
+    ) {
         ColumnPrecipitation::Snow
     } else {
         ColumnPrecipitation::Rain
@@ -318,7 +317,7 @@ impl LiveSession {
         let biome_id = section.biomes[(local_y / 4) * 16 + (local_z / 4) * 4 + local_x / 4];
         Some(PrecipitationColumnFacts {
             surface_y,
-            kind: column_precipitation(biome_id),
+            kind: column_precipitation(biome_id, x, sample_y, z),
             block_light: section.block_light.nibble(cell),
             sky_light: section.sky_light.nibble(cell),
         })
