@@ -181,6 +181,13 @@ fn live_mod_state_for_arg(_arg: &str) -> Option<u32> {
     None
 }
 
+#[cfg(feature = "mod-suite")]
+pub(crate) use megu_mod_bridge::create_catalog::{
+    live_duct_kind_for_def, live_machine_convention_matches, live_machine_kind_key,
+    live_recipe_operand_count, live_recipe_operand_item, LiveCreateHeld, LiveCreateIngredient,
+    LiveCreateRecipe, LiveDuctKind, LIVE_CREATE_PROCESS_TICKS,
+};
+
 /// Water check used by the wheel rule: the block registry's own name for the
 /// state, so `water`/`flowing_water` (and any fluid rename) answers from the
 /// vanilla table instead of a numeric state window.
@@ -207,37 +214,6 @@ fn live_create_is_water(st: u32) -> bool {
             false
         }
     }
-}
-
-/// Processing duration in ticks at `REFERENCE_RPM` — progress accrues in
-/// rpm·tick units so a faster shaft finishes proportionally sooner. Used for a
-/// machine recipe that declares no `processing_time` of its own; a declared
-/// duration always wins.
-#[cfg(feature = "mod-suite")]
-const LIVE_CREATE_PROCESS_TICKS: u32 = 40;
-
-/// One processing ingredient: an exact item id, or a `#tag` membership
-/// probe resolved live against the shared cross-mod tag index so
-/// `#c:ingots/iron` and `#forge:ingots/iron` (and a mod JAR's nested
-/// equivalents) match uniformly.
-#[cfg(feature = "mod-suite")]
-#[derive(Clone, Debug)]
-enum LiveCreateIngredient {
-    Item(u32),
-    Tag(String),
-}
-
-/// One resolved live machine recipe, in the runtime's ingredient vocabulary.
-/// `id` is assigned once over the whole catalog, so the `active` pin on
-/// [`LiveCreateHeld`] identifies a row unambiguously across every recipe type
-/// one machine can process.
-#[cfg(feature = "mod-suite")]
-#[derive(Clone, Debug)]
-struct LiveCreateRecipe {
-    id: u32,
-    base_ticks: u32,
-    inputs: Vec<(LiveCreateIngredient, u32)>,
-    outputs: Vec<(u32, u32)>,
 }
 
 /// Every machine recipe and machine binding the mounted mod datapacks declared,
@@ -407,28 +383,6 @@ impl LiveMachineCatalog {
     }
 }
 
-/// `true` when `recipe_type` and `block_id` share a namespace and the recipe
-/// type's stem names the block (`create:pressing` -> `press`,
-/// `zzzmod:compacting` -> `compact`).
-///
-/// This is the compatibility convention Create-family mods follow, and it is
-/// only ever consulted for a recipe type no extracted fact bound; every block
-/// it classifies is recorded as a `NameFallback` block in the catalog's profile
-/// set.
-#[cfg(feature = "mod-suite")]
-fn live_machine_convention_matches(recipe_type: &str, block_id: &str) -> bool {
-    let (Some((recipe_ns, recipe_path)), Some((block_ns, block_path))) =
-        (recipe_type.split_once(':'), block_id.split_once(':'))
-    else {
-        return false;
-    };
-    if recipe_ns != block_ns {
-        return false;
-    }
-    let stem = recipe_path.strip_suffix("ing").unwrap_or(recipe_path);
-    stem.len() >= 3 && (block_path.contains(stem) || stem.contains(block_path))
-}
-
 /// Block ids the adapter classifies as processors — the only blocks the
 /// compatibility convention may bind a recipe type to. Read from the one
 /// authoritative modded table, so an addon processor is included and a casing,
@@ -528,52 +482,6 @@ fn live_recipe_operand_ingredient(
     }
 }
 
-/// The item id one recipe output operand names, plus its amount.
-#[cfg(feature = "mod-suite")]
-fn live_recipe_operand_item(
-    operand: &mod_adapter_core::data_loader::JsonValue,
-) -> Option<(String, u32)> {
-    use mod_adapter_core::data_loader::JsonValue;
-    let count = live_recipe_operand_count(operand);
-    match operand {
-        JsonValue::String(name) => Some((name.clone(), count)),
-        JsonValue::Object(fields) => {
-            for key in ["item", "id", "result", "output", "name"] {
-                if let Some(JsonValue::String(name)) = fields.get(key) {
-                    return Some((name.clone(), count));
-                }
-            }
-            for key in ["items", "results", "outputs", "value"] {
-                if let Some(nested) = fields.get(key) {
-                    if let Some(found) = live_recipe_operand_item(nested) {
-                        return Some(found);
-                    }
-                }
-            }
-            None
-        }
-        JsonValue::Array(items) => items.iter().find_map(live_recipe_operand_item),
-        _ => None,
-    }
-}
-
-/// The `count`/`amount` one recipe operand declares, defaulting to one item.
-#[cfg(feature = "mod-suite")]
-fn live_recipe_operand_count(operand: &mod_adapter_core::data_loader::JsonValue) -> u32 {
-    if let Some(fields) = operand.as_object() {
-        for key in ["count", "amount"] {
-            if let Some(count) = fields
-                .get(key)
-                .and_then(|value| value.as_u64())
-                .filter(|&count| count > 0)
-            {
-                return u32::try_from(count).unwrap_or(u32::MAX);
-            }
-        }
-    }
-    1
-}
-
 /// An operand name resolved into an exact item id or a `#tag` probe.
 #[cfg(feature = "mod-suite")]
 fn live_recipe_ingredient_named(name: &str) -> Option<LiveCreateIngredient> {
@@ -589,24 +497,6 @@ fn live_recipe_ingredient_named(name: &str) -> Option<LiveCreateIngredient> {
     }
 }
 
-/// Memoizer key for one machine: the recipe types it processes, hashed so two
-/// machines with the same binding set share a memo space and two with different
-/// bindings never cross-hit.
-#[cfg(feature = "mod-suite")]
-fn live_machine_kind_key(recipe_types: &[String]) -> u32 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for recipe_type in recipe_types {
-        for byte in recipe_type.as_bytes() {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        hash ^= u64::from(b':');
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    (hash ^ (hash >> 32)) as u32
-}
-
-
 /// `true` when the tracked item satisfies `ingredient`: exact ids compare
 /// numerically; `#tag` inputs probe the shared unified index through the
 /// live item name so a mod JAR's `#c:`/`#forge:` table decides.
@@ -616,114 +506,6 @@ fn live_create_ingredient_matches(ingredient: &LiveCreateIngredient, item: i64) 
         LiveCreateIngredient::Item(id) => u32::try_from(item).ok() == Some(*id),
         LiveCreateIngredient::Tag(tag) => item_to_name(item)
             .is_some_and(|name| live_unified_tag_matches(TagDomain::Item, tag, name)),
-    }
-}
-
-/// Items resting in a held-slot terminal. `progress` accrues rpm·ticks while a
-/// powered machine two blocks above has a recipe type bound to it that matches
-/// `items`; `active` pins the accruing row's catalog id so a changed match
-/// restarts cleanly.
-#[cfg(feature = "mod-suite")]
-#[derive(Default)]
-struct LiveCreateHeld {
-    items: Vec<i64>,
-    progress: f64,
-    active: Option<u32>,
-}
-
-/// The item-transport contract one tracked block carries through the live
-/// `SleepingTransport` layer. Moving ducts (belts, chutes, funnels) shift items
-/// between cells; held-slot terminals (depot, basin) own the slots the rest of
-/// the runtime (`held`, machine processing) understands.
-#[cfg(feature = "mod-suite")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LiveDuctKind {
-    Belt,
-    Chute,
-    Funnel,
-    BeltFunnel,
-    Depot,
-    Basin,
-}
-
-#[cfg(feature = "mod-suite")]
-impl LiveDuctKind {
-    /// `SleepingTransport` machine capacity for this duct — input and
-    /// output FIFOs each hold at most this many item ids. A held terminal
-    /// mirrors its slot count.
-    fn capacity(self) -> u32 {
-        match self {
-            Self::Belt => 1,
-            Self::Chute => 4,
-            Self::Funnel | Self::BeltFunnel | Self::Depot => 1,
-            Self::Basin => 9,
-        }
-    }
-
-    fn uses_held_slots(self) -> bool {
-        matches!(self, Self::Depot | Self::Basin)
-    }
-
-    /// Capacity of the `held` slot overlay — only a terminal owns one.
-    fn held_capacity(self) -> usize {
-        match self {
-            Self::Basin => 9,
-            _ => 1,
-        }
-    }
-}
-
-/// The item-transport role one block carries, derived from the facts the one
-/// authoritative modded table transports for it rather than from its id.
-///
-/// Two independent fact sources decide it, both carried in the [`BlockDef`]:
-/// the adapter's structural role (itself inferred from the JAR's blockstate
-/// table, never from a name table here) and the property vocabulary the block's
-/// own blockstate declares. A block the table does not hold — a kinetic part, a
-/// casing, a processor — answers `None` and never becomes a duct.
-///
-/// The property reads are the transport vocabulary itself, not a block list:
-/// `extracting` is the insert/extract mode a funnel state machine declares,
-/// `shape` distinguishes a belt funnel's belt-side state machine
-/// (`pulling`/`pushing`) from a chute's casing shape, `facing` is the mouth a
-/// chute or funnel pushes through, and a held terminal is the processor whose
-/// own `facing` can point down (it is the container, not the machine above it).
-///
-/// DEBT (AGENTS.md exception): the terminal's exact slot count belongs to its
-/// block entity (`ContainerFacts.slot_count`), which the bytecode extractor
-/// reports as `None` today, so [`LiveDuctKind::held_capacity`] keeps the
-/// transport contract's slot count. The missing piece is a `container_slots`
-/// column in `assets/block_behaviour_facts_*.json`'s block-entity rows.
-#[cfg(feature = "mod-suite")]
-fn live_duct_kind_for_def(
-    def: &create_adapter::blockstates::BlockDef<create_adapter::blockstates::CreateBlockRole>,
-) -> Option<LiveDuctKind> {
-    use create_adapter::blockstates::CreateBlockRole as Role;
-    let property = |name: &str| def.properties.iter().find(|prop| prop.name == name);
-    match def.role {
-        Role::Belt => Some(LiveDuctKind::Belt),
-        Role::Transport => {
-            if property("extracting").is_some() {
-                return Some(LiveDuctKind::Funnel);
-            }
-            let belt_side_state_machine = property("shape").is_some_and(|shape| {
-                shape
-                    .values
-                    .iter()
-                    .any(|value| value.starts_with("pulling") || value.starts_with("pushing"))
-            });
-            if belt_side_state_machine {
-                return Some(LiveDuctKind::BeltFunnel);
-            }
-            if property("facing").is_some() {
-                return Some(LiveDuctKind::Chute);
-            }
-            Some(LiveDuctKind::Depot)
-        }
-        Role::Processor => property("facing")
-            .filter(|facing| facing.values.iter().any(|value| value == "down"))
-            .map(|_| LiveDuctKind::Basin),
-        _ => None,
     }
 }
 

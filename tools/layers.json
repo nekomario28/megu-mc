@@ -75,6 +75,10 @@
       "package": "mod-offload",
       "tier": "platform"
     },
+    "mod-bridge": {
+      "package": "megu-mod-bridge",
+      "tier": "platform"
+    },
     "wasm-mod-runtime": {
       "package": "megu-wasm-mod-runtime",
       "tier": "platform"
@@ -114,6 +118,11 @@
       "from": "worldgen",
       "to": "create-adapter",
       "reason": "Feature-gated `mod-suite` optional dependency for modded block/item registry slots; default builds have zero dependency on `create-adapter`."
+    },
+    {
+      "from": "mod-bridge",
+      "to": "create-adapter",
+      "reason": "Feature-gated `create-offload`/`mod-suite` optional dependency for pure Create catalog types; default builds have zero dependency on `create-adapter`."
     }
   ],
   "megu_only_symbols": [

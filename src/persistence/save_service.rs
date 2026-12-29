@@ -350,10 +350,16 @@ fn save_world_in_guarded(
             return Ok(false);
         }
     }
-    let epoch_at_save = WORLD_PERSIST_DIRTY_EPOCH.load(Ordering::Acquire);
+    let mut epoch_at_save = WORLD_PERSIST_DIRTY_EPOCH.load(Ordering::Acquire);
     let _session_lock = lock_world_save_dir(dir).map_err(std::io::Error::other)?;
     with_save_guard(|| {
         materialize_pending_generation();
+        // Materializing pending terrain writes blocks before `live_anvil_save_dir`
+        // captures its snapshot, so sample the dirty epoch after materialization
+        // (and before the snapshot reads world state); otherwise an overlapping
+        // SIGTERM sees the post-materialization epoch as unsaved and performs a
+        // full duplicate Anvil write.
+        epoch_at_save = WORLD_PERSIST_DIRTY_EPOCH.load(Ordering::Acquire);
         live_anvil_save_dir(dir).map_err(std::io::Error::other)?;
         if let Some(bytes) = live_create_serialize() {
             write_atomic_file(&dir.join("create_factory.bin"), &bytes)
@@ -361,9 +367,11 @@ fn save_world_in_guarded(
         }
         Ok::<(), std::io::Error>(())
     })?;
-    if let Some(min_epoch) = dirty_gate {
-        note_world_saved_through(epoch_at_save.max(min_epoch));
-    }
+    let covered = match dirty_gate {
+        Some(min_epoch) => epoch_at_save.max(min_epoch),
+        None => epoch_at_save,
+    };
+    note_world_saved_through(covered);
     Ok(true)
 }
 

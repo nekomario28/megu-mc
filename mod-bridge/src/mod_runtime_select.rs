@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+//! Pure mod-runtime selection policy (`MEGU_MOD_RUNTIME`: `auto` | `jvm` | `wasm`).
+
+/// `MEGU_MOD_RUNTIME` as the operator spelled it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModRuntimeChoice {
+    Auto,
+    Jvm,
+    Wasm,
+}
+
+impl ModRuntimeChoice {
+    /// The spelling this choice was requested with, for the boot log.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Jvm => "jvm",
+            Self::Wasm => "wasm",
+        }
+    }
+}
+
+/// The runtime this boot will actually run. `None` is a legitimate answer: a
+/// build with neither runtime armed still serves vanilla worlds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModRuntime {
+    Jvm,
+    Wasm,
+    None,
+}
+
+impl ModRuntime {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Jvm => "jvm",
+            Self::Wasm => "wasm",
+            Self::None => "none",
+        }
+    }
+}
+
+/// Parse the selector. Only the three documented spellings are accepted: a typo
+/// is a refused boot rather than a silent `auto`, because the whole point of the
+/// variable is that the operator's choice is honored.
+pub fn parse_mod_runtime_choice(raw: Option<&str>) -> Result<ModRuntimeChoice, String> {
+    let Some(raw) = raw else {
+        return Ok(ModRuntimeChoice::Auto);
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => Ok(ModRuntimeChoice::Auto),
+        "jvm" => Ok(ModRuntimeChoice::Jvm),
+        "wasm" => Ok(ModRuntimeChoice::Wasm),
+        other => Err(format!(
+            "MEGU_MOD_RUNTIME={other} is not a mod runtime; use auto, jvm or wasm"
+        )),
+    }
+}
+
+/// The selector as the environment states it.
+pub fn mod_runtime_choice() -> Result<ModRuntimeChoice, String> {
+    let Some(raw) = std::env::var_os("MEGU_MOD_RUNTIME") else {
+        return Ok(ModRuntimeChoice::Auto);
+    };
+    let Some(raw) = raw.to_str() else {
+        return Err("MEGU_MOD_RUNTIME is not valid UTF-8; use auto, jvm or wasm".to_string());
+    };
+    parse_mod_runtime_choice(Some(raw))
+}
+
+/// The decision table itself, with every input passed in, so the precedence is
+/// provable without touching the process environment.
+///
+/// `java` is the loader adapter a classpath names, when this build can serve it.
+/// `wasm_built` says whether this build carries the Tier-2 bridge at all.
+pub fn resolve_mod_runtime(
+    choice: ModRuntimeChoice,
+    java: Option<&str>,
+    wasm_built: bool,
+) -> Result<ModRuntime, String> {
+    match choice {
+        ModRuntimeChoice::Jvm => match java {
+            Some(_) => Ok(ModRuntime::Jvm),
+            None => Err(
+                "MEGU_MOD_RUNTIME=jvm needs an armed loader adapter: set \
+                 MEGU_NEOFORGE_CLASSPATH (or MEGU_FABRIC_CLASSPATH) and build with \
+                 --features neoforge-events (or fabric-probe)"
+                    .to_string(),
+            ),
+        },
+        ModRuntimeChoice::Wasm => {
+            if wasm_built {
+                Ok(ModRuntime::Wasm)
+            } else {
+                Err("MEGU_MOD_RUNTIME=wasm needs a build with --features mod-suite".to_string())
+            }
+        }
+        ModRuntimeChoice::Auto => {
+            if java.is_some() {
+                Ok(ModRuntime::Jvm)
+            } else if wasm_built {
+                Ok(ModRuntime::Wasm)
+            } else {
+                Ok(ModRuntime::None)
+            }
+        }
+    }
+}
+
+/// The one-line reason that rides beside the decision in the boot log.
+pub fn mod_runtime_reason(runtime: ModRuntime, java: Option<&str>, wasm_built: bool) -> String {
+    match (runtime, java) {
+        (ModRuntime::Jvm, Some(loader)) => {
+            format!("{loader} classpath armed; tier-2 wasm disabled")
+        }
+        (ModRuntime::Wasm, Some(loader)) => {
+            format!("{loader} classpath armed but overridden; JVM not booted")
+        }
+        (ModRuntime::Wasm, None) => "no loader classpath armed".to_string(),
+        (ModRuntime::None, _) if wasm_built => "no loader classpath armed".to_string(),
+        (ModRuntime::None, _) => {
+            "no loader classpath and this build has no tier-2 runtime".to_string()
+        }
+        (ModRuntime::Jvm, None) => "loader classpath armed".to_string(),
+    }
+}
+
+/// Whether the zero-JVM Tier-2 bridge owns this boot's mods.
+///
+/// Only an explicit `Wasm` decision arms the bridge. The embedded JVM runs the
+/// mod's own bytecode, so it owns every mod when it is selected and a lifted
+/// hook beside it would execute one JAR in two engines. `live_mod_suite_boot`
+/// and `main`'s `wasm_host_bridge::boot` arm both read this predicate, which is
+/// what keeps them from drifting apart.
+#[cfg(feature = "mod-suite")]
+pub fn mod_runtime_wasm_owns_mods(runtime: ModRuntime) -> bool {
+    matches!(runtime, ModRuntime::Wasm)
+}
+
+#[cfg(test)]
+mod mod_runtime_select_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_documented_spellings_are_accepted() {
+        assert_eq!(
+            parse_mod_runtime_choice(None),
+            Ok(ModRuntimeChoice::Auto),
+            "an unset variable means auto"
+        );
+        assert_eq!(
+            parse_mod_runtime_choice(Some("  ")),
+            Ok(ModRuntimeChoice::Auto)
+        );
+        assert_eq!(
+            parse_mod_runtime_choice(Some("AUTO")),
+            Ok(ModRuntimeChoice::Auto)
+        );
+        assert_eq!(
+            parse_mod_runtime_choice(Some(" Jvm ")),
+            Ok(ModRuntimeChoice::Jvm)
+        );
+        assert_eq!(
+            parse_mod_runtime_choice(Some("wasm")),
+            Ok(ModRuntimeChoice::Wasm)
+        );
+        let error = parse_mod_runtime_choice(Some("jave")).unwrap_err();
+        assert!(error.contains("jave"), "{error}");
+        assert!(error.contains("auto, jvm or wasm"), "{error}");
+    }
+
+    #[test]
+    fn auto_prefers_the_embedded_jvm_then_falls_back_to_wasm() {
+        assert_eq!(
+            resolve_mod_runtime(ModRuntimeChoice::Auto, Some("neoforge"), true),
+            Ok(ModRuntime::Jvm),
+            "an armed classpath means the JVM owns every mod"
+        );
+        assert_eq!(
+            resolve_mod_runtime(ModRuntimeChoice::Auto, None, true),
+            Ok(ModRuntime::Wasm)
+        );
+        assert_eq!(
+            resolve_mod_runtime(ModRuntimeChoice::Auto, None, false),
+            Ok(ModRuntime::None),
+            "neither runtime armed is a vanilla-capable boot, not an error"
+        );
+    }
+
+    #[test]
+    fn an_explicit_choice_overrides_the_other_runtime() {
+        assert_eq!(
+            resolve_mod_runtime(ModRuntimeChoice::Wasm, Some("neoforge"), true),
+            Ok(ModRuntime::Wasm)
+        );
+        assert_eq!(
+            resolve_mod_runtime(ModRuntimeChoice::Jvm, Some("fabric"), true),
+            Ok(ModRuntime::Jvm)
+        );
+    }
+
+    #[test]
+    fn a_request_this_build_or_environment_cannot_serve_is_refused() {
+        let jvm = resolve_mod_runtime(ModRuntimeChoice::Jvm, None, true).unwrap_err();
+        assert!(jvm.contains("MEGU_NEOFORGE_CLASSPATH"), "{jvm}");
+        let wasm = resolve_mod_runtime(ModRuntimeChoice::Wasm, None, false).unwrap_err();
+        assert!(wasm.contains("mod-suite"), "{wasm}");
+    }
+
+    #[test]
+    #[cfg(feature = "mod-suite")]
+    fn only_the_tier_two_runtime_owns_the_bridge_boot() {
+        assert!(!mod_runtime_wasm_owns_mods(ModRuntime::Jvm));
+        assert!(mod_runtime_wasm_owns_mods(ModRuntime::Wasm));
+        assert!(!mod_runtime_wasm_owns_mods(ModRuntime::None));
+        assert!(!mod_runtime_wasm_owns_mods(
+            resolve_mod_runtime(ModRuntimeChoice::Jvm, Some("neoforge"), true).unwrap()
+        ));
+        assert!(!mod_runtime_wasm_owns_mods(
+            resolve_mod_runtime(ModRuntimeChoice::Auto, Some("neoforge"), true).unwrap()
+        ));
+        assert!(mod_runtime_wasm_owns_mods(
+            resolve_mod_runtime(ModRuntimeChoice::Auto, None, true).unwrap()
+        ));
+        assert!(mod_runtime_wasm_owns_mods(
+            resolve_mod_runtime(ModRuntimeChoice::Wasm, Some("fabric"), true).unwrap()
+        ));
+    }
+
+    #[test]
+    fn the_boot_log_names_the_runtime_and_why() {
+        assert_eq!(
+            mod_runtime_reason(ModRuntime::Jvm, Some("neoforge"), true),
+            "neoforge classpath armed; tier-2 wasm disabled"
+        );
+        assert_eq!(
+            mod_runtime_reason(ModRuntime::Wasm, Some("fabric"), true),
+            "fabric classpath armed but overridden; JVM not booted"
+        );
+        assert_eq!(
+            mod_runtime_reason(ModRuntime::Wasm, None, true),
+            "no loader classpath armed"
+        );
+        assert_eq!(
+            mod_runtime_reason(ModRuntime::None, None, false),
+            "no loader classpath and this build has no tier-2 runtime"
+        );
+    }
+}

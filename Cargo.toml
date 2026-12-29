@@ -12,6 +12,7 @@ members = [
     "state-store",
     "server-files",
     "mod-offload",
+    "mod-bridge",
     "mod-adapter-core",
     "create-adapter",
     "wasm-mod-runtime",
@@ -131,7 +132,7 @@ neoforge-events = ["java-compat", "megu-sim/neoforge-events"]
 # Opt-in production bridge to the local mod adapters (`src/mod_offload_bridge.rs`,
 # `include!`d behind this cfg). All three crates are path-local with zero
 # crates-io dependencies, so default builds keep an unchanged dependency graph.
-create-offload = ["dep:mod-adapter-core", "dep:create-adapter"]
+create-offload = ["dep:mod-adapter-core", "dep:create-adapter", "megu-mod-bridge/create-offload"]
 # Opt-in live root integration bridge (`src/live_mod_bridge.rs`, `include!`d
 # unconditionally; every symbol inside is `#[cfg]`-gated so default builds keep
 # an unchanged dependency graph) plus the zero-JVM Tier-2 runtime
@@ -145,6 +146,7 @@ mod-suite = [
     "dep:mod-offload",
     "dep:megu-wasm-mod-runtime",
     "megu-worldgen/mod-suite",
+    "megu-mod-bridge/mod-suite",
 ]
 
 [dependencies]
@@ -164,6 +166,7 @@ megu-server-net = { path = "server-net" }
 megu-server-files = { path = "server-files" }
 megu-state-store = { path = "state-store" }
 mod-offload = { path = "mod-offload", optional = true }
+megu-mod-bridge = { path = "mod-bridge" }
 # Zero-JVM Tier-2 execution: `src/wasm_host_bridge.rs` implements the host ABI
 # and owns the plugin supervisor at the live tick/event seams. Path-local with
 # zero crates-io dependencies (its only edge is `megu-core`), so `mod-suite`
