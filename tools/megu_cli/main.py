@@ -7,7 +7,7 @@ from typing import Sequence
 from .autofix import compute_test_map, run_fix, run_ship
 from .cargo_ops import run_cargo_check, run_cargo_test, run_client_qa, run_survival_qa
 from .extract_v2 import format_preflight_report, preflight_extract
-from .gate import detect_changed_files, run_gate
+from .gate import detect_changed_files, run_gate, run_preflight
 from .index import compute_extract_plan, load_or_update_index, locate_symbols, slice_target
 from .oracle import run_catalog, run_doctor, run_oracle
 from .perf import run_perf
@@ -86,14 +86,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_gx = sub.add_parser("gui-xray", help="Zero-quota Vanilla 1.21.1 .java vs Megu GUI geometry, slot, texture, and click parity detector")
     p_gx.add_argument("--strict", action="store_true")
     p_gx.add_argument("--json", action="store_true")
+    p_gx.add_argument("--only-diffs", action="store_true")
 
     p_fx = sub.add_parser("feel-xray", help="Zero-quota Vanilla 1.21.1 .java vs Megu physics, mouse, FOV, cooldown, and anticheat parity detector")
     p_fx.add_argument("--strict", action="store_true")
     p_fx.add_argument("--json", action="store_true")
+    p_fx.add_argument("--only-diffs", action="store_true")
 
-    p_gate = sub.add_parser("gate", help="Diff-aware or full verification gate (10 parallel audits + 2-phase 0-warn builds + tests + parity + QA)")
+    p_fxx = sub.add_parser("fx-xray", help="Zero-quota Vanilla 1.21.1 .java vs Megu visual FX parity detector")
+    p_fxx.add_argument("--strict", action="store_true")
+    p_fxx.add_argument("--json", action="store_true")
+    p_fxx.add_argument("--only-diffs", action="store_true")
+    p_fxx.add_argument("--domain", default=None)
+
+    p_pre = sub.add_parser("preflight", help="Fast (<3s, zero-cargo) parallel workspace checks with Audit Self-Health Guard")
+    p_pre.add_argument("--strict-fx", action="store_true")
+    p_pre.add_argument("--json", action="store_true")
+
+    p_gate = sub.add_parser("gate", help="Diff-aware or full verification gate (12 parallel audits + 2-phase 0-warn builds + tests + parity + QA)")
     p_gate.add_argument("--changed", action="store_true", help="Auto-detect affected crates & test filters from git diff")
-    p_gate.add_argument("--fast", action="store_true", help="Ultra-fast mid-task gate: 10 audits + changed lib tests + megu Phase-1 check only (dev-iter)")
+    p_gate.add_argument("--fast", action="store_true", help="Ultra-fast mid-task gate: 12 audits + changed lib tests + megu Phase-1 check only (dev-iter)")
     p_gate.add_argument("--full", action="store_true", help="Full 20-crate + 8/16/32 parity + live QA gate")
     p_gate.add_argument("--audits-only", action="store_true")
     p_gate.add_argument("--filters", nargs="*")
@@ -218,17 +230,42 @@ def main(argv: Sequence[str] | None = None) -> int:
             as_json=args.json,
             timeout_s=args.timeout,
         )
-    if sc in ("gui-xray", "feel-xray"):
+    if sc in ("gui-xray", "feel-xray", "fx-xray"):
+        import re
         import subprocess
         import sys
         from pathlib import Path
-        script = Path(__file__).resolve().parent.parent / ("gui_parity_xray.py" if sc == "gui-xray" else "feel_parity_xray.py")
+        script_map = {
+            "gui-xray": "gui_parity_xray.py",
+            "feel-xray": "feel_parity_xray.py",
+            "fx-xray": "visual_fx_xray.py",
+        }
+        script = Path(__file__).resolve().parent.parent / script_map[sc]
+        if not script.is_file():
+            print(f"{sc}: missing script {script}", file=sys.stderr)
+            return 1
         cmd = [sys.executable, str(script)]
         if args.strict:
             cmd.append("--strict")
         if args.json:
             cmd.append("--json")
+        if sc == "fx-xray":
+            if args.only_diffs:
+                cmd.append("--only-diffs")
+            if args.domain:
+                cmd.extend(["--domain", args.domain])
+        elif args.only_diffs:
+            txt = script.read_text(encoding="utf-8", errors="replace")
+            if re.search(r"""add_argument\([^)]*['"]--only-diffs['"]""", txt):
+                cmd.append("--only-diffs")
+            elif not args.json:
+                print(
+                    f"note: {script.name} does not define --only-diffs (already prints findings only)",
+                    file=sys.stderr,
+                )
         return subprocess.run(cmd, check=False).returncode
+    if sc == "preflight":
+        return run_preflight(strict_fx=args.strict_fx, as_json=args.json)
     if sc == "gate":
         return run_gate(
             changed=args.changed,

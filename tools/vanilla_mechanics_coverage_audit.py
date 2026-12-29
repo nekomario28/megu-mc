@@ -385,17 +385,18 @@ class Source:
 
 def load_sources(root):
     sources = []
-    src = root / "src"
-    if not src.is_dir():
-        return sources
-    for path in sorted(src.rglob("*.rs")):
-        if path.name.endswith("_tests.rs"):
+    for base in (root / "src", root / "sim" / "src"):
+        if not base.is_dir():
             continue
-        try:
-            raw = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        sources.append(Source(path, str(path.relative_to(root)), raw))
+        for path in sorted(base.rglob("*.rs")):
+            rel_parts = path.relative_to(base).parts
+            if "tests" in rel_parts or path.name.endswith("_tests.rs"):
+                continue
+            try:
+                raw = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            sources.append(Source(path, str(path.relative_to(root)), raw))
     return sources
 
 

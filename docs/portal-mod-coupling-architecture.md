@@ -19,7 +19,7 @@ roadmap, so:
 |---|---|---|
 | independent `portal_link` kernels (`PortalLinkTable`, `evaluate_body_crossing`, `PassengerEyeCrossing`, `aperture_fit`, `PLK1` persistence) | **shipped**, no dependencies, unit-pinned as math | `mod-offload` (platform tier) |
 | `MSP1` wire codec (`RegisterGate` / `RemoveGate` / `PortalChunkSlice` / `PrefetchHint` / `PrefetchCancel` / `CommitTransfer`) | **shipped**, shared by server and client | [`proto/src/seamless_portal.rs`](../proto/src/seamless_portal.rs) (engine tier) |
-| `megu:portal_seamless_v1` C2S `0x12` / S2C `0x19` dispatch | **shipped in default builds** — `custom_payload_c2s` answers the channel unconditionally, in a vanilla build and a `mod-suite` build alike | [`src/lod_protocol.rs`](../src/lod_protocol.rs) |
+| `megu:portal_seamless_v1` C2S `0x12` / S2C `0x19` dispatch | **shipped in default builds** — `custom_payload_c2s` answers the channel unconditionally, in a vanilla build and a `mod-suite` build alike | [`src/net/lod_protocol.rs`](../src/net/lod_protocol.rs) |
 | `PortalProximityTracker` server-side proximity producer | **shipped** | [`src/play_protocol.rs`](../src/play_protocol.rs) |
 | client gate cache + prefetch handling | **shipped** | [`client-gpu/src/window.rs`](../client-gpu/src/window.rs) |
 | a mod adapter contributing gate links to a non-vanilla block network | **not shipped as a generic API** — the shipped producer consumes resolved portal frames, and adapters still own their own content half | `create-adapter` / future per-mod crates |

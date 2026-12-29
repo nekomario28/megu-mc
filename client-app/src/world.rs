@@ -4664,6 +4664,7 @@ pub struct WorldState {
     pub entity_poses: BTreeMap<i32, i32>,
     /// Remaining swing/animation ticks by entity id.
     pub entity_animation_ticks: BTreeMap<i32, u8>,
+    pub entity_fx_anim: BTreeMap<i32, crate::vanilla_fx_facts::EntityFxAnim>,
     /// Active potion effects keyed by (entity id, registry effect id).
     pub mob_effects: BTreeMap<(i32, i32), TrackedMobEffect>,
     /// Last server-synced attributes per tracked entity.
@@ -5078,6 +5079,7 @@ impl WorldState {
             entity_equipment: BTreeMap::new(),
             entity_poses: BTreeMap::new(),
             entity_animation_ticks: BTreeMap::new(),
+            entity_fx_anim: BTreeMap::new(),
             mob_effects: BTreeMap::new(),
             entity_attributes: BTreeMap::new(),
             passengers: BTreeMap::new(),
@@ -5327,6 +5329,7 @@ impl WorldState {
         self.entity_equipment.clear();
         self.entity_poses.clear();
         self.entity_animation_ticks.clear();
+        self.entity_fx_anim.clear();
         self.mob_effects.clear();
         self.entity_attributes.clear();
         self.passengers.clear();
@@ -7059,23 +7062,11 @@ impl WorldState {
         )
     }
 
-    /// Queue the sound one `level_event` starts, resolved through
-    /// `assets/level_event_sounds_1211.json`.
-    ///
-    /// Vanilla owner: the `LevelRenderer.levelEvent`/`globalLevelEvent` switch
-    /// case for this id, which pushes the `SoundEvents` entry (or reads the
-    /// destroyed state's `SoundType`), the `SoundSource` and the two floats
-    /// `SoundManager.play` receives. Megu owner: this queue — the row for the
-    /// id, projected onto the block the packet named — so no consumer carries a
-    /// per-id table, and an id the pinned jar does not dispatch queues nothing.
+    /// Queue the sound one `level_event` starts via `assets/level_event_sounds_1211.json`.
     fn push_level_event_sound_cue(&mut self, event: i32, pos: [i32; 3], data: i32, global: bool) {
-        let Some(facts) = crate::level_event_sounds::active() else {
-            return;
-        };
-        let Some(cue) = facts.cue(event, pos, data, global) else {
-            return;
-        };
-        push_bounded(&mut self.level_event_sound_cues, cue, 64);
+        if let Some(cue) = crate::level_event_sounds::active().and_then(|f| f.cue(event, pos, data, global)) {
+            push_bounded(&mut self.level_event_sound_cues, cue, 64);
+        }
     }
 
     /// Project a retained `level_event` into the typed visual enum.
@@ -7619,10 +7610,14 @@ impl WorldState {
     /// boss bars and item pickups.
     fn apply_combat_play_event(&mut self, event: &PlayEvent) -> Result<bool, String> {
         match event {
-            // `entity_event` status 2 is the vanilla hurt flash; other
-            // statuses carry no tracked state.
             PlayEvent::EntityEvent { eid, status } if *status == 2 => self.flash_hurt(*eid),
-            PlayEvent::EntityEvent { .. } => {}
+            PlayEvent::EntityEvent { eid, status } => {
+                if let Some(fx) = crate::vanilla_fx_facts::vanilla_fx_facts().and_then(|f| f.entity_event(*status)) {
+                    if fx.anim_kind != "none" {
+                        self.entity_fx_anim.entry(*eid).or_default().apply_anim_kind(&fx.anim_kind);
+                    }
+                }
+            }
             // `damage_event` (1.19.4+) reports the same hurt the legacy
             // `hurt_animation` carried — flash the victim identically.
             PlayEvent::HurtAnimation { eid, .. } => self.flash_hurt(*eid),
@@ -7954,6 +7949,7 @@ impl WorldState {
         self.entity_metadata.remove(&eid);
         self.entity_poses.remove(&eid);
         self.entity_animation_ticks.remove(&eid);
+        self.entity_fx_anim.remove(&eid);
         self.entity_equipment
             .retain(|(entity, _), _| *entity != eid);
         self.mob_effects.retain(|(entity, _), _| *entity != eid);
@@ -8324,6 +8320,7 @@ impl WorldState {
             *ticks = ticks.saturating_sub(1);
             *ticks != 0
         });
+        self.entity_fx_anim.retain(|_, anim| anim.tick());
         self.mob_effects.retain(|_, effect| {
             if effect.duration > 0 {
                 effect.duration -= 1;

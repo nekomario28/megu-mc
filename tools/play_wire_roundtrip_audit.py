@@ -4,7 +4,7 @@
 
 Fails closed when a play packet gains production codecs on both sides of the
 wire without a matching round-trip registration in
-``src/play_wire_roundtrip_tests.rs``. The audit is grep-level by design:
+``src/tests/play_wire_roundtrip_tests.rs``. The audit is grep-level by design:
 
 * the 767 packet table (``proto/src/data_v767.rs``) enumerates every play
   packet name, direction and id;
@@ -167,7 +167,7 @@ S2C_BASELINE = frozenset({
     "update_mob_effect",
 })
 
-TEST_FILE = "src/play_wire_roundtrip_tests.rs"
+TEST_FILE = "src/tests/play_wire_roundtrip_tests.rs"
 CLIENT_PROTOCOL = "client-app/src/protocol.rs"
 SERVER_PACKET_TABLE = "proto/src/data_v767.rs"
 
@@ -332,7 +332,7 @@ def findings(root: Path):
             if name not in covered_c2s and name not in C2S_BASELINE:
                 problems.append(
                     f"serverbound {name}: production codecs on both sides but no "
-                    "round-trip registration in src/play_wire_roundtrip_tests.rs"
+                    "round-trip registration in src/tests/play_wire_roundtrip_tests.rs"
                 )
             if name in covered_c2s and not (has_encoder and has_decoder):
                 problems.append(f"serverbound {name}: stale round-trip registration")
@@ -347,7 +347,7 @@ def findings(root: Path):
             if name not in covered_s2c and name not in S2C_BASELINE:
                 problems.append(
                     f"clientbound {name}: production codecs on both sides but no "
-                    "round-trip registration in src/play_wire_roundtrip_tests.rs"
+                    "round-trip registration in src/tests/play_wire_roundtrip_tests.rs"
                 )
         if name in covered_s2c and not (has_encoder and has_decoder):
             problems.append(f"clientbound {name}: stale round-trip registration")

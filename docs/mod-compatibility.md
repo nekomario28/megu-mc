@@ -81,7 +81,7 @@ hopes, but none of them can corrupt a world.
 
 Two runtimes can execute a mod's code, and a boot arms exactly one of them.
 `MEGU_MOD_RUNTIME` (`auto` | `jvm` | `wasm`, default `auto`) is the one
-switch; [`src/mod_runtime_select.rs`](../src/mod_runtime_select.rs) owns the
+switch; [`src/live_mod_bridge/mod_runtime_select.rs`](../src/live_mod_bridge/mod_runtime_select.rs) owns the
 decision, [`landing`](../src/landing.rs) owns the loader adapters it asks
 about, and [`src/main.rs`](../src/main.rs) is the only place the two arms are
 started.
@@ -164,7 +164,7 @@ and `discover_create_addon_profile` classifies arbitrary Create addon JARs
 without a JVM. Aeronautics sub-worlds are simulated as 6-DOF rigid bodies
 ([`create-adapter/src/aeronautics.rs`](../create-adapter/src/aeronautics.rs))
 and wired into the live server by
-[`src/aeronautics_and_dim_bridge.rs`](../src/aeronautics_and_dim_bridge.rs):
+[`src/live_mod_bridge/aeronautics_and_dim_bridge.rs`](../src/live_mod_bridge/aeronautics_and_dim_bridge.rs):
 each attached passenger receives its exact carried-motion delta (no rubber
 banding, no NoFall false positives), and multi-airship state round-trips through
 a deterministic Save v2 blob. The rigid-body solver those sub-worlds run on, the
@@ -279,7 +279,7 @@ Mod interop does not only flow through `megu:mod_sync_v1`. A client and server
 also exchange native Megu play channels on the ordinary **custom-payload**
 packets — **C2S `0x12`** for client→server frames and **S2C `0x19`** for
 server→client frames — and the important guarantee is *which build handles
-them*: [`src/lod_protocol.rs`](../src/lod_protocol.rs)'s `custom_payload_c2s`
+them*: [`src/net/lod_protocol.rs`](../src/net/lod_protocol.rs)'s `custom_payload_c2s`
 dispatches every native `megu:*` channel **unconditionally**, so a default
 (vanilla-only) build and a `mod-suite` build answer them identically. A
 `megu:*` channel nothing consumes is counted and reported instead of vanishing,
@@ -291,8 +291,8 @@ and every other namespace keeps flowing to the mod runtime when
 | `megu:claims_v1` | **bidirectional** | claims wire ([`claims_wire`](../proto/src/claims_wire.rs)) | default builds | Claim snapshot S2C (`0x19`, tag-1 chunk records for one dimension) and claim-GUI actions C2S (`0x12`): the claims store is the one owner of claim state, and drained revision deltas reach the roster each tick — real two-way sync, not a stub |
 | `megu:portal_seamless_v1` | **bidirectional** | `MSP1` ([`proto/src/seamless_portal.rs`](../proto/src/seamless_portal.rs)) | default builds | `RegisterGate` / `RemoveGate` / `PortalChunkSlice` / `PrefetchHint` / `PrefetchCancel` / `CommitTransfer` S2C, and the corresponding C2S frames — see [portal-mod-coupling-architecture.md](portal-mod-coupling-architecture.md) |
 | `megu:chunk_hash_sync_v1` | bidirectional | `CKH1` ([`proto/src/chunk_hash_sync.rs`](../proto/src/chunk_hash_sync.rs)) | default builds | Section/chunk revision hashes so a client re-requests only divergent sections; a malformed C2S frame is a *counted rejection*, not a silent drop |
-| `megu:lod_v1` | bidirectional | `LOD_V1` ([`src/lod_protocol.rs`](../src/lod_protocol.rs)) | default builds (opt-in per connection) | GPU Distant LOD request/echo contract |
-| `megu:voice_v1` | UDP datagrams, not a plugin channel | `VCR1` ([`src/voice_bridge.rs`](../src/voice_bridge.rs)) | **opt-in only** | Proximity voice positions; armed solely by `MEGU_VOICE_PORT`, so an unarmed server opens no socket and logs nothing |
+| `megu:lod_v1` | bidirectional | `LOD_V1` ([`src/net/lod_protocol.rs`](../src/net/lod_protocol.rs)) | default builds (opt-in per connection) | GPU Distant LOD request/echo contract |
+| `megu:voice_v1` | UDP datagrams, not a plugin channel | `VCR1` ([`server-net/src/voice_bridge.rs`](../server-net/src/voice_bridge.rs)) | **opt-in only** | Proximity voice positions; armed solely by `MEGU_VOICE_PORT`, so an unarmed server opens no socket and logs nothing |
 
 `megu:voice_v1` is the one entry that is *not* a default-build plugin channel:
 it is spliced into the composition root but stays inert unless the operator sets
@@ -304,7 +304,7 @@ Vanilla deletes registry entries it no longer knows on load, so removing a mod
 is normally one-way data loss. Megu keeps the bytes:
 
 - **Unknown NBT is preserved verbatim.** The Anvil codec
-  ([`src/anvil_io.rs`](../src/anvil_io.rs)) imports and exports both first-class
+  ([`src/persistence/anvil_io.rs`](../src/persistence/anvil_io.rs)) imports and exports both first-class
   targets — 1.21.1 (`DataVersion` 3955, the native write format) and 26.3
   (`DataVersion` 5023). Per chunk, a palette cell whose block the registry
   cannot interpret is kept as an exact NBT tombstone and merged back on
@@ -605,7 +605,7 @@ never goes stale: each `[features]` entry in the root
 | `java-compat` | JNI bridge to one pinned JVM owner ([`src/java_compat.rs`](../src/java_compat.rs)) for the guarded Fabric/NeoForge probes (`src/landing.rs`). | optional `jni` dependency |
 | `fabric-probe` | Fabric-flavoured Java-side probe set used by compat validation (`cargo check --locked --features fabric-probe` in CI). | `java-compat` |
 | `neoforge-events` | NeoForge event-surface batches (S3/S4 payload codecs in [`src/play_protocol.rs`](../src/play_protocol.rs) and [`src/java_compat.rs`](../src/java_compat.rs)) that back the Tier-2 lift validation. | `java-compat` |
-| `create-offload` | Production bridge to the mod adapters ([`src/mod_offload_bridge.rs`](../src/mod_offload_bridge.rs), `include!`d behind this cfg), plus the Aeronautics/dimension bridge. | optional path deps `mod-adapter-core`, `create-adapter` |
+| `create-offload` | Production bridge to the mod adapters ([`src/live_mod_bridge/mod_offload_bridge.rs`](../src/live_mod_bridge/mod_offload_bridge.rs), `include!`d behind this cfg), plus the Aeronautics/dimension bridge. | optional path deps `mod-adapter-core`, `create-adapter` |
 | `mod-suite` | Full live root integration ([`src/live_mod_bridge.rs`](../src/live_mod_bridge.rs), every symbol inside `#[cfg]`-gated) plus the zero-JVM Tier-2 runtime ([`src/wasm_host_bridge.rs`](../src/wasm_host_bridge.rs)). | all four optional path deps: `mod-adapter-core`, `create-adapter`, `mod-offload`, `megu-wasm-mod-runtime` |
 
 `java-compat`, `fabric-probe`, `neoforge-events` and `native-oracle` are

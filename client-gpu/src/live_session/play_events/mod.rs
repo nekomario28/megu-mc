@@ -344,10 +344,63 @@ impl LiveSession {
     }
 
     pub(in crate::live_session) fn on_play_entity_event(&mut self, eid: i32, status: i8) {
-        if Some(eid) == self.player_entity_id && (24..=28).contains(&status) {
+        let is_local = Some(eid) == self.player_entity_id;
+        if is_local && (24..=28).contains(&status) {
             self.permission_level = (status - 24) as u8;
-        } else if status == FIREWORK_EXPLODE_STATUS {
+            return;
+        }
+        if status == FIREWORK_EXPLODE_STATUS {
             self.spawn_firework_explosion(eid);
+            return;
+        }
+        let Some(fx) = megu_client::vanilla_fx_facts::vanilla_fx_facts()
+            .and_then(|facts| facts.entity_event(status))
+        else {
+            return;
+        };
+        if fx.overlay == "totem_activate" && is_local {
+            self.screen_effects.display_item_activation();
+        }
+        let entity_pos = self
+            .world
+            .entities
+            .get(&eid)
+            .map(|entity| entity.pos)
+            .or_else(|| is_local.then(|| self.pose.map(|pose| pose.feet)).flatten());
+        if let Some(sound) = fx.sound.as_deref() {
+            let full = if sound.contains(':') {
+                sound.to_owned()
+            } else {
+                format!("minecraft:{sound}")
+            };
+            if is_local {
+                self.emit_global_effect_sound(
+                    &full,
+                    megu_client::audio_out::SOUND_CATEGORY_PLAYERS,
+                    1.0,
+                    1.0,
+                );
+            } else if let Some(pos) = entity_pos {
+                self.emit_effect_sound(
+                    &full,
+                    megu_client::audio_out::SOUND_CATEGORY_NEUTRAL,
+                    1.0,
+                    1.0,
+                    pos.map(|axis| axis as f32),
+                );
+            }
+        }
+        if let (Some(particle), Some(pos)) = (fx.particle.as_deref(), entity_pos) {
+            if fx.particle_count > 0 {
+                self.spawn_fx_particle_burst(
+                    particle,
+                    pos,
+                    fx.particle_count,
+                    fx.spread,
+                    VanillaParticlePayload::None,
+                    None,
+                );
+            }
         }
     }
 

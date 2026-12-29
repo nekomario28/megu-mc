@@ -3858,28 +3858,28 @@ fn kill_mob_with_credit(
     } else {
         mob_loot_hits().remove(&deid);
     }
-    // spawn streams via interest_tick
 }
 
 pub(crate) fn mob_env_die(deid: i32, etype: i64, mx: f64, my: f64, mz: f64, burning: bool) {
     extinguish_mob_fire(deid);
-    // environmental death (suffocation/drowning/fall): drops but no XP —
-    // vanilla only drops XP when recently hurt by a player
+    // Vanilla `LivingEntity.dropExperience` (`lastHurtByPlayerTime > 0`) & `SculkCatalystBlockEntity.handleGameEvent`.
+    let now = TICK_IDX.load(Ordering::Relaxed);
+    let hurt_by_player = mob_loot_hits()
+        .get(&deid)
+        .is_some_and(|h| h.attacker_is_player && now.saturating_sub(h.tick) <= MOB_LOOT_HIT_WINDOW_TICKS);
     let mut facts = mob_loot_facts(deid, burning);
     let Some((mob, state)) = remove_live_mob(deid) else { return };
     facts.size = mob_state_size(&state);
     live_mob_death(&mob, state, [mx, my, mz]);
     broadcast_seen_destroy(deid);
-    // The environmental lane has no killing `DamageSource`, so only the
-    // `lastHurtByPlayer` memory (`killed_by_player`) is provable here.
-    mob_death_drops(
-        deid,
-        mob.dim,
-        etype,
-        [mx, my, mz],
-        facts,
-        MobLootCredit::MemoryOnly,
-    );
+    mob_death_drops(deid, mob.dim, etype, [mx, my, mz], facts, MobLootCredit::MemoryOnly);
+    if !facts.baby {
+        let xp = mob_xp(etype);
+        if !notify_sculk_catalyst_mob_death(mob.dim, [mx, my, mz], xp)
+            && hurt_by_player
+            && GR_MOB_LOOT.load(Ordering::Relaxed) == 1
+        { xp_spawn_dim(mob.dim, mx, my, mz, xp); }
+    }
 }
 pub(crate) fn roll_loot_seeded(pools: &[LootPool], seed: i64) -> Vec<Stack> {
     let mut rng = crate::generation_math::Lcg::new(seed as u64);

@@ -117,7 +117,7 @@ WORLDGEN_FILES = (
     'worldgen/src/mineshaft_piece.rs',
     'worldgen/src/single_piece_structures.rs',
     'worldgen/src/template_structures.rs',
-    'src/anvil_io.rs',
+    'src/persistence/anvil_io.rs',
 )
 
 RULE_CHANCE = 'inverted_float_chance_compare'

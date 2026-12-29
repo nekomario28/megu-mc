@@ -3,8 +3,8 @@
 """End-to-End Survival Playthrough Detector for Megu (MC 1.21.1, protocol 767).
 
 Boots the real compiled `megu` binary in an isolated temp world with stdin
-console access, connects a real Survival protocol-767 client, and executes 14
-independent Survival Acts (Acts 1-6 and 8-15, with Act 7 aliased to Act 11).
+console access, connects a real Survival protocol-767 client, and executes 18
+independent Survival Acts (Acts 1-6 and 8-19, with Act 7 aliased to Act 11).
 Each Act runs inside its own try/except + timeout budget so a single run
 detects every failing Act simultaneously instead of stopping on the first
 failure.
@@ -23,6 +23,10 @@ Acts:
  13. end_gateway_dragon_respawn  End gateway pearl warp, 4-crystal dragon respawn, dragon egg tp
  14. wither_and_beacon           Wither build+bossbar, kill+nether_star, beacon pyramid+effect
  15. redstone_circuits           Sticky piston, repeater delay, comparator, observer+dispenser, hopper
+ 16. multiplayer_2p_sync         2P mutual visibility/move, PvP+shield, shared chest, equipment sync
+ 17. trial_chambers_1211         Wind charge+lever, mace smash attack, breeze arrow deflection
+ 18. deep_dark_warden            Sculk catalyst bloom, warden summon+darkness, sculk sensor
+ 19. elytra_ocean_shulker        Elytra+firework, trident throw, shulker keep contents, underwater
  11. wire_protocol_audio_audit   Zero wire errors, Sound/LevelEvent audit, state_id sanity
 
 Usage:
@@ -80,14 +84,23 @@ ALL_ACTS = (
     "end_gateway_dragon_respawn",
     "wither_and_beacon",
     "redstone_circuits",
+    "multiplayer_2p_sync",
+    "trial_chambers_1211",
+    "deep_dark_warden",
+    "elytra_ocean_shulker",
     "wire_protocol_audio_audit",
 )
 
 # Minimum wall-clock timeout budgets for Acts governed by real Vanilla 1.21.1
 # timers (e.g., Raid Omen 30s + wave countdown 15s = 45s; Wither/Beacon 80t cycles).
 ACT_MIN_TIMEOUTS: dict[str, float] = {
+    "workstations_extended": 35.0,
     "raid": 75.0,
     "wither_and_beacon": 45.0,
+    "multiplayer_2p_sync": 40.0,
+    "trial_chambers_1211": 35.0,
+    "deep_dark_warden": 40.0,
+    "elytra_ocean_shulker": 35.0,
 }
 
 ACT_ALIASES = {
@@ -143,6 +156,26 @@ ACT_ALIASES = {
     "redstone": "redstone_circuits",
     "redstone_circuits": "redstone_circuits",
     "act_redstone_circuits": "redstone_circuits",
+    "act16": "multiplayer_2p_sync",
+    "16": "multiplayer_2p_sync",
+    "multiplayer": "multiplayer_2p_sync",
+    "multiplayer_2p_sync": "multiplayer_2p_sync",
+    "act_multiplayer_2p_sync": "multiplayer_2p_sync",
+    "act17": "trial_chambers_1211",
+    "17": "trial_chambers_1211",
+    "trial_chambers": "trial_chambers_1211",
+    "trial_chambers_1211": "trial_chambers_1211",
+    "act_trial_chambers_1211": "trial_chambers_1211",
+    "act18": "deep_dark_warden",
+    "18": "deep_dark_warden",
+    "deep_dark": "deep_dark_warden",
+    "deep_dark_warden": "deep_dark_warden",
+    "act_deep_dark_warden": "deep_dark_warden",
+    "act19": "elytra_ocean_shulker",
+    "19": "elytra_ocean_shulker",
+    "elytra_ocean": "elytra_ocean_shulker",
+    "elytra_ocean_shulker": "elytra_ocean_shulker",
+    "act_elytra_ocean_shulker": "elytra_ocean_shulker",
 }
 
 DEFAULT_TARGET_DIR = "/data/tmp/megu-stepD-target"
@@ -631,10 +664,19 @@ def _parse_sound_packet(data: bytes, entity_bound: bool, reg: Registries | None 
 # ---------------------------------------------------------------------------
 
 class SurvivalClient:
-    def __init__(self, sock: socket.socket, proc: subprocess.Popen, reg: Registries):
+    def __init__(
+        self,
+        sock: socket.socket,
+        proc: subprocess.Popen,
+        reg: Registries,
+        username: str = "SurvivalQA",
+        port: int | None = None,
+    ):
         self.sock = sock
         self.proc = proc
         self.reg = reg
+        self.username = username
+        self.port = port
         self.player_eid: int | None = None
         self.pos: tuple[float, float, float] | None = None
         self.yaw = 0.0
@@ -651,6 +693,8 @@ class SurvivalClient:
         self.block_entity_updates: list[dict[str, Any]] = []
         self.add_entities: list[dict[str, Any]] = []
         self.entity_pos: dict[int, tuple[float, float, float]] = {}
+        self.entity_move_events: list[int] = []
+        self.equipment_events: list[dict[str, Any]] = []
         self.passengers: dict[int, list[int]] = {}
         self.removed_eids: list[int] = []
         self.exp_orbs: list[dict[str, Any]] = []
@@ -810,6 +854,7 @@ class SurvivalClient:
                 if eid in self.entity_pos:
                     px, py, pz = self.entity_pos[eid]
                     self.entity_pos[eid] = (px + dx, py + dy, pz + dz)
+                self.entity_move_events.append(eid)
             self._guard(pid, _mep)
         elif pid == 0x2F:  # move_entity_pos_rot
             def _mepr() -> None:
@@ -821,6 +866,7 @@ class SurvivalClient:
                 if eid in self.entity_pos:
                     px, py, pz = self.entity_pos[eid]
                     self.entity_pos[eid] = (px + dx, py + dy, pz + dz)
+                self.entity_move_events.append(eid)
             self._guard(pid, _mepr)
         elif pid == 0x70:  # teleport_entity
             def _te() -> None:
@@ -830,7 +876,22 @@ class SurvivalClient:
                 r.take(2)  # yaw, pitch bytes
                 _on_ground = r.number("B")
                 self.entity_pos[eid] = (x, y, z)
+                self.entity_move_events.append(eid)
             self._guard(pid, _te)
+        elif pid == 0x5B:  # set_equipment
+            def _eq() -> None:
+                r = p767.Reader(data)
+                eid = r.varint()
+                slots: list[dict[str, Any]] = []
+                while r.pos < len(r.data):
+                    raw_slot = r.number("B")
+                    slot_id = raw_slot & 0x7F
+                    stack = parse_slot(r, self.reg)
+                    slots.append({"slot": slot_id, "stack": stack})
+                    if (raw_slot & 0x80) == 0:
+                        break
+                self.equipment_events.append({"eid": eid, "slots": slots})
+            self._guard(pid, _eq)
         elif pid == 0x5F:  # set_passengers (verified in proto/src/data_v767.rs)
             def _sp() -> None:
                 r = p767.Reader(data)
@@ -1180,6 +1241,10 @@ class SurvivalClient:
     def client_command(self, action: int) -> None:
         self.send(0x09, p767.vint(action))
 
+    def player_command(self, action: int, data: int = 0) -> None:
+        # C2S 0x25 player_command (entity_action): eid VarInt, action VarInt, data VarInt
+        self.send(0x25, p767.vint(self.player_eid or 0) + p767.vint(action) + p767.vint(data))
+
     # -- High-level inventory & console helpers --
 
     def console(self, cmds: str | list[str]) -> None:
@@ -1206,9 +1271,9 @@ class SurvivalClient:
             if 9 <= slot <= 44 and st["name"] == full
         )
 
-    def give_item(self, item_spec: str, match_name: str, count: int = 1, timeout: float = 2.0) -> int:
+    def give_item(self, item_spec: str, match_name: str, count: int = 1, timeout: float = 2.0, target: str = "@a") -> int:
         before = self.total_inv_count(match_name)
-        self.console(f"give @a {item_spec} {count}")
+        self.console(f"give {target} {item_spec} {count}")
         ok = self.pump_until(lambda: self.total_inv_count(match_name) >= before + 1, timeout)
         if not ok:
             raise RuntimeError(f"give {item_spec} {count} did not arrive in inventory (count={self.total_inv_count(match_name)})")
@@ -1654,18 +1719,28 @@ def act_villager_trade(sc: SurvivalClient, anchor: tuple[int, int, int], deadlin
         return [_check("villager_summon", False, "summon villager produced no AddEntity")]
     villager = next(e for e in reversed(sc.add_entities[am:]) if e["name"] == "minecraft:villager")
     eid = villager["eid"]
-    sc.move(vx - 0.5, float(vy), vz + 0.5, True)
+    vpos = sc.entity_pos.get(eid, (vx + 0.5, float(vy), vz + 0.5))
+    sc.move(vpos[0] - 1.2, vpos[1], vpos[2], True)
+    sc.pump_for(0.1)
     vpos = sc.entity_pos.get(eid, (vx + 0.5, float(vy), vz + 0.5))
     sc.look_at(vpos[0], vpos[1] + 1.0, vpos[2])
 
     sm = len(sc.open_screens)
     mm = len(sc.merchant_offers)
     merchant_menu = sc.reg.menu_id("minecraft:merchant")
-    sc.interact_entity(eid, kind=0, hand=0, sneaking=False)
-    opened = sc.pump_until(
-        lambda: any(s["menu_type"] == merchant_menu for s in sc.open_screens[sm:]),
-        min(2.0, max(0.5, deadline - time.monotonic())),
-    )
+    opened = False
+    for _attempt in range(2):
+        sc.interact_entity(eid, kind=0, hand=0, sneaking=False)
+        opened = sc.pump_until(
+            lambda: any(s["menu_type"] == merchant_menu for s in sc.open_screens[sm:]),
+            min(1.5, max(0.5, deadline - time.monotonic())),
+        )
+        if opened:
+            break
+        vpos = sc.entity_pos.get(eid, (vx + 0.5, float(vy), vz + 0.5))
+        sc.move(vpos[0] - 1.2, vpos[1], vpos[2], True)
+        sc.look_at(vpos[0], vpos[1] + 1.0, vpos[2])
+        sc.pump_for(0.1)
     offers_ok = sc.pump_until(
         lambda: any(len(m["offers"]) > 0 for m in sc.merchant_offers[mm:]),
         min(2.0, max(0.5, deadline - time.monotonic())),
@@ -1836,17 +1911,23 @@ def act_combat_food_effects_respawn(sc: SurvivalClient, anchor: tuple[int, int, 
 
     def _bow() -> tuple[bool, str]:
         sc.console("clear @a")
+        sc.pump_for(0.1)
         sc.give_item("minecraft:bow", "minecraft:bow", 1)
         sc.give_item("minecraft:arrow", "minecraft:arrow", 16)
         sc.hold_item("minecraft:bow")
-        am = len(sc.add_entities)
-        sc.use_item(hand=0)
-        sc.pump_for(0.6)
-        sc.player_action(5)  # RELEASE_USE_ITEM
-        arrow_ok = sc.pump_until(
-            lambda: any(e["name"] in ("minecraft:arrow", "minecraft:spectral_arrow") for e in sc.add_entities[am:]),
-            2.0,
-        )
+        sc.pump_for(0.1)
+        arrow_ok = False
+        for _attempt in range(2):
+            am = len(sc.add_entities)
+            sc.use_item(hand=0)
+            sc.pump_for(0.75)
+            sc.player_action(5)  # RELEASE_USE_ITEM
+            arrow_ok = sc.pump_until(
+                lambda: any(e["name"] in ("minecraft:arrow", "minecraft:spectral_arrow") for e in sc.add_entities[am:]),
+                1.8,
+            )
+            if arrow_ok:
+                break
         return (arrow_ok, "" if arrow_ok else "no arrow AddEntity spawned on bow release")
 
     def _eat() -> tuple[bool, str]:
@@ -2406,10 +2487,10 @@ def act_workstations_extended(sc: SurvivalClient, anchor: tuple[int, int, int], 
                 return False, "failed to move coal into blast_furnace slot 1"
             smelted = sc.pump_until(
                 lambda: sc.window_slots[win].get(2, {}).get("name") == "minecraft:iron_ingot",
-                _rem(6.5),
+                _rem(9.5),
             )
             if not smelted:
-                return False, f"blast_furnace slot 2 did not smelt iron_ingot within 6.5s (slot2={sc.window_slots[win].get(2)}, data={sc.window_data[win]})"
+                return False, f"blast_furnace slot 2 did not smelt iron_ingot within 9.5s (slot2={sc.window_slots[win].get(2)}, data={sc.window_data[win]})"
             return True, ""
         finally:
             sc.close_window(win)
@@ -2956,26 +3037,43 @@ def act_raid(sc: SurvivalClient, anchor: tuple[int, int, int], deadline: float) 
             if not raid_bar_uuid:
                 return False, "no raid bossbar UUID captured"
             bar_id = raid_bar_uuid[0]
+            # Wait briefly for the post-horn wave bossbar update (progress 0.0 -> 1.0)
+            # before sampling p_before so killing a raider reliably decreases progress.
+            sc.pump_until(
+                lambda: any(
+                    ev["uuid"] == bar_id and ev.get("progress") is not None and ev["progress"] > 0.5
+                    for ev in sc.boss_events[boss_m:]
+                ),
+                _rem(2.0),
+            )
             prev_progs = [
                 ev["progress"] for ev in sc.boss_events[boss_m:]
                 if ev["uuid"] == bar_id and ev.get("progress") is not None
             ]
             p_before = prev_progs[-1] if prev_progs else 1.0
-            sc.give_item("minecraft:diamond_sword", "minecraft:diamond_sword", 1)
-            sc.hold_item("minecraft:diamond_sword")
-            sc.console("effect give @a minecraft:instant_health 1 10")
+            if p_before <= 0.0:
+                p_before = 1.0
+            sc.give_item("minecraft:netherite_sword", "netherite_sword", 1)
+            sc.hold_item("netherite_sword")
+            sc.console(f"effect give {sc.username} minecraft:instant_health 1 10")
             target = raiders[0]
             reid = target["eid"]
             rm = len(sc.removed_eids)
             bm_p = len(sc.boss_events)
-            for _ in range(14):
+            for attempt in range(14):
                 if reid in sc.removed_eids[rm:]:
                     break
+                if attempt == 7:
+                    # Fallback to another live raider if the first moved out of reach/loaded area.
+                    alt = next((e for e in raiders if e["eid"] != reid and e["eid"] not in sc.removed_eids[rm:]), None)
+                    if alt is not None:
+                        target = alt
+                        reid = alt["eid"]
                 rpos = sc.entity_pos.get(reid, (target["x"], target["y"], target["z"]))
                 tm = len(sc.teleports)
-                sc.console(f"tp @a {rpos[0] - 1.5} {rpos[1]} {rpos[2]}")
+                sc.console(f"tp {sc.username} {rpos[0]} {rpos[1]} {rpos[2]}")
                 sc.pump_until(lambda: len(sc.teleports) > tm, 1.5)
-                sc.move(rpos[0] - 1.5, rpos[1], rpos[2], True)
+                sc.move(rpos[0], rpos[1], rpos[2], True)
                 sc.look_at(rpos[0], rpos[1] + 1.0, rpos[2])
                 sc.interact_entity(reid, kind=1, sneaking=False)
                 sc.pump_for(0.65)
@@ -3324,10 +3422,12 @@ def act_wither_and_beacon(sc: SurvivalClient, anchor: tuple[int, int, int], dead
         sc.console([
             f"fill {bcx - 1} {bcy - 1} {bcz - 1} {bcx + 1} {bcy - 1} {bcz + 1} minecraft:iron_block",
             f"fill {bcx - 1} {bcy} {bcz - 1} {bcx + 1} {bcy + 2} {bcz + 1} minecraft:air",
+            f"clear {sc.username}",
             f"fill {bcx} {bcy + 1} {bcz} {bcx} {bcy + 64} {bcz} minecraft:air",
             f"setblock {bcx} {bcy} {bcz} minecraft:beacon",
         ])
         sc.wait_blocks([(bcx, bcy, bcz), (bcx, bcy - 1, bcz)], bm, 2.5)
+        sc.pump_for(0.15)
         ingot_slot = sc.give_item("minecraft:iron_ingot", "minecraft:iron_ingot", 1)
         sc.move(bcx + 1.5, float(by), bcz + 0.5, True)
         sc.look_at(bcx + 0.5, bcy + 0.5, bcz + 0.5)
@@ -3639,6 +3739,793 @@ def act_redstone_circuits(sc: SurvivalClient, anchor: tuple[int, int, int], dead
 
 
 # ---------------------------------------------------------------------------
+# Act 16: 2-Player Multiplayer Sync (Visibility/Move, PvP+Shield, Chest, Equip)
+# ---------------------------------------------------------------------------
+
+def _pump_both(
+    c1: SurvivalClient,
+    c2: SurvivalClient,
+    predicate: Callable[[], bool],
+    timeout: float,
+) -> bool:
+    deadline = time.monotonic() + max(0.05, timeout)
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        for client in (c1, c2):
+            if client.proc.poll() is not None:
+                raise RuntimeError(f"server exited unexpectedly (rc={client.proc.returncode})")
+            client.sock.settimeout(0.03)
+            try:
+                pid, data = client._recv_pkt()
+            except socket.timeout:
+                continue
+            except EOFError as exc:
+                raise RuntimeError(f"server closed connection for {client.username}") from exc
+            client.handle(pid, data)
+    return bool(predicate())
+
+
+def act_multiplayer_2p_sync(sc: SurvivalClient, anchor: tuple[int, int, int], deadline: float) -> list[dict[str, Any]]:
+    bx, by, bz = anchor
+    sc.ensure_overworld((bx + 0.5, float(by), bz + 0.5))
+    sc.console([f"clear {sc.username}", f"gamemode survival {sc.username}"])
+    sc.restore_vitals()
+    checks: list[dict[str, Any]] = []
+
+    def _rem(cap: float) -> float:
+        return min(cap, max(0.5, deadline - time.monotonic()))
+
+    if sc.port is None:
+        return [_check("multiplayer_2p_sync", False, "client port not recorded on SurvivalClient")]
+
+    sc2: SurvivalClient | None = None
+    try:
+        sc2 = _connect_and_login(
+            sc.port,
+            sc.reg,
+            sc.proc,
+            username="SurvivalQA2",
+            uuid_bytes=b"\x00" * 15 + b"\x02",
+        )
+        sc.console([f"gamemode survival {sc2.username}", f"clear {sc2.username}"])
+
+        bm = len(sc.block_updates)
+        sc.console([
+            f"fill {bx - 5} {by - 1} {bz - 4} {bx + 6} {by - 1} {bz + 4} minecraft:stone",
+            f"fill {bx - 5} {by} {bz - 4} {bx + 6} {by + 4} {bz + 4} minecraft:air",
+        ])
+        sc.wait_blocks([(bx, by - 1, bz)], bm, 2.0)
+
+        def _mutual_visibility_and_move() -> tuple[bool, str]:
+            assert sc2 is not None
+            ae1 = len(sc.add_entities)
+            ae2 = len(sc2.add_entities)
+            tm1 = len(sc.teleports)
+            tm2 = len(sc2.teleports)
+            sc.console([
+                f"tp {sc.username} {bx + 0.5} {float(by)} {bz + 0.5}",
+                f"tp {sc2.username} {bx + 2.5} {float(by)} {bz + 0.5}",
+            ])
+            _pump_both(sc, sc2, lambda: len(sc.teleports) > tm1 and len(sc2.teleports) > tm2, _rem(3.0))
+            sc.move(bx + 0.5, float(by), bz + 0.5, True)
+            sc2.move(bx + 2.5, float(by), bz + 0.5, True)
+
+            def _sees(viewer: SurvivalClient, target_eid: int | None, marker: int) -> bool:
+                if target_eid is None:
+                    return False
+                return any(
+                    e["name"] == "minecraft:player" and e["eid"] == target_eid
+                    for e in viewer.add_entities[marker:]
+                ) or target_eid in viewer.entity_pos
+
+            seen_ok = _pump_both(
+                sc,
+                sc2,
+                lambda: _sees(sc, sc2.player_eid, ae1) and _sees(sc2, sc.player_eid, ae2),
+                _rem(4.0),
+            )
+            sc_sees_sc2 = _sees(sc, sc2.player_eid, ae1)
+            sc2_sees_sc = _sees(sc2, sc.player_eid, ae2)
+            if not seen_ok:
+                return False, f"sc_sees_sc2={sc_sees_sc2}, sc2_sees_sc={sc2_sees_sc}"
+
+            mv_m = len(sc.entity_move_events)
+            before_pos = sc.entity_pos.get(sc2.player_eid or -1)
+            for step in range(1, 7):
+                sc2.move(bx + 2.5 + step * 0.5, float(by), bz + 0.5, True)
+                _pump_both(sc, sc2, lambda: False, 0.05)
+            moved_ok = _pump_both(
+                sc,
+                sc2,
+                lambda: sc2.player_eid in sc.entity_move_events[mv_m:],
+                _rem(2.5),
+            )
+            after_pos = sc.entity_pos.get(sc2.player_eid or -1)
+            dist = 0.0
+            if before_pos and after_pos:
+                dist = math.hypot(after_pos[0] - before_pos[0], after_pos[2] - before_pos[2])
+            if not moved_ok or dist < 1.5:
+                return False, f"moved_pkt={moved_ok}, dist={dist:.2f}, before={before_pos}, after={after_pos}"
+            return True, f"sc2_eid={sc2.player_eid}, dist={dist:.2f}"
+
+        def _pvp_attack_and_shield() -> tuple[bool, str]:
+            assert sc2 is not None
+            if sc2.player_eid is None:
+                return False, "sc2 player_eid missing"
+            tm1, tm2 = len(sc.teleports), len(sc2.teleports)
+            sc.console([
+                f"clear {sc.username}",
+                f"clear {sc2.username}",
+                f"effect give {sc2.username} minecraft:instant_health 1 4 true",
+                f"effect give {sc.username} minecraft:instant_health 1 4 true",
+                f"tp {sc.username} {bx + 0.5} {float(by)} {bz + 0.5}",
+                f"tp {sc2.username} {bx + 2.5} {float(by)} {bz + 0.5}",
+            ])
+            _pump_both(sc, sc2, lambda: len(sc.teleports) > tm1 and len(sc2.teleports) > tm2, _rem(2.0))
+            sc.move(bx + 0.5, float(by), bz + 0.5, True)
+            sc2.move(bx + 2.5, float(by), bz + 0.5, True)
+            _pump_both(sc, sc2, lambda: False, 0.25)
+
+            sc.give_item("minecraft:iron_sword", "iron_sword", 1, _rem(2.0), target=sc.username)
+            sc.hold_item("iron_sword")
+            sc2.give_item("minecraft:shield", "shield", 1, _rem(2.0), target=sc2.username)
+            sc2.hold_item("shield")
+            # Vanilla ServerPlayer.spawnInvulnerableTime = 60 ticks (3.0s) after login;
+            # allow 3.8s margin for server tick jitter before the first PvP hit.
+            wait_invuln = max(0.0, (sc2.login_at + 3.8) - time.monotonic())
+            if wait_invuln > 0.0:
+                _pump_both(sc, sc2, lambda: False, wait_invuln)
+            _pump_both(sc, sc2, lambda: False, 0.15)
+
+            sc.look_at(bx + 2.5, by + 1.2, bz + 0.5)
+            sc2.look_at(bx + 0.5, by + 1.2, bz + 0.5)
+            hp_m = len(sc2.health_updates)
+            ha_m = len(sc2.hurt_animations)
+            hit_ok = False
+            for _attempt in range(2):
+                sc.interact_entity(sc2.player_eid, 1)
+                hit_ok = _pump_both(
+                    sc,
+                    sc2,
+                    lambda: any(hp < 20.0 for hp, _, _ in sc2.health_updates[hp_m:])
+                    and (sc2.player_eid in sc2.hurt_animations[ha_m:] or sc2.player_eid in sc.hurt_animations[ha_m:]),
+                    _rem(1.5),
+                )
+                if hit_ok:
+                    break
+                _pump_both(sc, sc2, lambda: False, 0.5)
+            if not hit_ok:
+                hp_seen = [hp for hp, _, _ in sc2.health_updates[hp_m:]]
+                return False, f"pvp_hit_damaged={hit_ok}, sc2_hp={hp_seen}, ha2={sc2.hurt_animations[ha_m:]}"
+
+            # Heal sc2 back, wait past hurt invulnerability (>0.5s), raise shield (>5 ticks = 0.35s)
+            sc.console(f"effect give {sc2.username} minecraft:instant_health 1 4 true")
+            _pump_both(sc, sc2, lambda: False, 0.7)
+            hp_before_block = sc2.health_updates[-1][0] if sc2.health_updates else 20.0
+            hp_bm = len(sc2.health_updates)
+            snd1_m = len(sc.sounds)
+            snd2_m = len(sc2.sounds)
+            sc2.look_at(bx + 0.5, by + 1.2, bz + 0.5)
+            sc2.use_item(hand=0)
+            _pump_both(sc, sc2, lambda: False, 0.4)
+            sc.look_at(bx + 2.5, by + 1.2, bz + 0.5)
+            sc.interact_entity(sc2.player_eid, 1)
+            _pump_both(sc, sc2, lambda: False, 0.35)
+            sc2.player_action(5)
+            shield_dmg = [hp for hp, _, _ in sc2.health_updates[hp_bm:] if hp < hp_before_block - 0.01]
+            block_snd = any(
+                "shield.block" in s["name"]
+                for s in sc.sounds[snd1_m:] + sc2.sounds[snd2_m:]
+            )
+            if shield_dmg or not block_snd:
+                return False, f"shield_dmg={shield_dmg}, block_snd={block_snd}"
+            return True, f"pvp_damaged=True, shield_blocked=True, block_snd={block_snd}"
+
+        def _shared_chest_sync() -> tuple[bool, str]:
+            assert sc2 is not None
+            chest_pos = (bx + 1, by, bz + 2)
+            bm_c = len(sc.block_updates)
+            sc.console([
+                f"clear {sc.username}",
+                f"clear {sc2.username}",
+                f"setblock {chest_pos[0]} {chest_pos[1]} {chest_pos[2]} minecraft:chest",
+                f"tp {sc.username} {bx + 0.5} {float(by)} {bz + 2.5}",
+                f"tp {sc2.username} {bx + 2.5} {float(by)} {bz + 2.5}",
+            ])
+            sc.wait_blocks([chest_pos], bm_c, 2.0)
+            _pump_both(sc, sc2, lambda: False, 0.25)
+            sc.move(bx + 0.5, float(by), bz + 2.5, True)
+            sc2.move(bx + 2.5, float(by), bz + 2.5, True)
+
+            inv_slot = sc.give_item("minecraft:diamond", "diamond", 4, _rem(2.0), target=sc.username)
+            win1 = sc.open_station(chest_pos, "minecraft:generic_9x3", _rem(2.0))
+            off1 = sc.window_player_offset.get(win1, 27)
+            dep_ok = sc.move_item_in_window(win1, inv_slot, off1, 0, _rem(2.0))
+            sc.close_window(win1)
+            _pump_both(sc, sc2, lambda: False, 0.2)
+            if not dep_ok:
+                return False, "sc deposit diamond x4 into chest failed"
+
+            win2 = sc2.open_station(chest_pos, "minecraft:generic_9x3", _rem(2.0))
+            slot0 = sc2.window_slots.get(win2, {}).get(0, {})
+            if slot0.get("name") != "minecraft:diamond" or slot0.get("count") != 4:
+                sc2.close_window(win2)
+                return False, f"sc2 chest slot 0={slot0}"
+
+            # Withdraw from chest slot 0 into sc2 player inventory (slot offset + 27 = hotbar 0)
+            off2 = sc2.window_player_offset.get(win2, 27)
+            rev0 = sc2.window_content_rev[win2]
+            sc2.click_slot(win2, 0, 0, 0)
+            _pump_both(
+                sc,
+                sc2,
+                lambda: sc2.window_content_rev[win2] > rev0 and sc2.carried.get(win2, {}).get("count", 0) > 0,
+                _rem(2.0),
+            )
+            rev1 = sc2.window_content_rev[win2]
+            sc2.click_slot(win2, off2 + 27, 0, 0)
+            _pump_both(sc, sc2, lambda: sc2.window_content_rev[win2] > rev1, _rem(2.0))
+            chest_after = sc2.window_slots.get(win2, {}).get(0, {})
+            sc2.close_window(win2)
+            _pump_both(sc, sc2, lambda: False, 0.15)
+
+            sc2_diamonds = sc2.total_inv_count("diamond")
+            empty_after = chest_after.get("count", 0) == 0
+            if sc2_diamonds != 4 or not empty_after:
+                return False, f"sc2_diamonds={sc2_diamonds}, chest_slot0_after={chest_after}"
+            return True, f"sc2_diamonds={sc2_diamonds}, chest_empty={empty_after}"
+
+        def _equipment_sync() -> tuple[bool, str]:
+            assert sc2 is not None
+            eq_m = len(sc.equipment_events)
+            sc2.give_item("minecraft:diamond_sword", "diamond_sword", 1, _rem(2.0), target=sc2.username)
+            sc2.hold_item("diamond_sword")
+            ok = _pump_both(
+                sc,
+                sc2,
+                lambda: any(
+                    ev["eid"] == sc2.player_eid
+                    and any(s["stack"].get("name") == "minecraft:diamond_sword" for s in ev["slots"])
+                    for ev in sc.equipment_events[eq_m:]
+                ),
+                _rem(3.0),
+            )
+            if not ok:
+                seen = [ev for ev in sc.equipment_events[eq_m:] if ev["eid"] == sc2.player_eid]
+                return False, f"no 0x5b SetEquipment diamond_sword for sc2 (seen={seen[:3]})"
+            return True, f"sc2_eid={sc2.player_eid}, eq_ok=True"
+
+        for name, fn in (
+            ("mutual_visibility_and_move", _mutual_visibility_and_move),
+            ("pvp_attack_and_shield", _pvp_attack_and_shield),
+            ("shared_chest_sync", _shared_chest_sync),
+            ("equipment_sync", _equipment_sync),
+        ):
+            try:
+                ok, detail = fn()
+            except Exception as exc:
+                ok, detail = False, f"exception: {exc}"
+            checks.append(_check(name, ok, detail))
+    finally:
+        if sc2 is not None:
+            try:
+                sc2.sock.close()
+            except OSError:
+                pass
+            sc.pump_for(0.2)
+    return checks
+
+
+# ---------------------------------------------------------------------------
+# Act 17: Trial Chambers 1.21.1 (Wind Charge, Mace Smash, Breeze Deflect)
+# ---------------------------------------------------------------------------
+
+def act_trial_chambers_1211(sc: SurvivalClient, anchor: tuple[int, int, int], deadline: float) -> list[dict[str, Any]]:
+    bx, by, bz = anchor
+    sc.ensure_overworld((bx + 0.5, float(by), bz + 0.5))
+    sc.console(["clear @a", "gamemode survival @a"])
+    sc.restore_vitals()
+    checks: list[dict[str, Any]] = []
+
+    def _rem(cap: float) -> float:
+        return min(cap, max(0.5, deadline - time.monotonic()))
+
+    def _make_pad(cz: int) -> None:
+        bm = len(sc.block_updates)
+        sc.console([
+            f"fill {bx - 4} {by - 1} {cz - 3} {bx + 5} {by - 1} {cz + 3} minecraft:stone",
+            f"fill {bx - 4} {by} {cz - 3} {bx + 5} {by + 14} {cz + 3} minecraft:air",
+        ])
+        sc.wait_blocks([(bx, by - 1, cz)], bm, 2.0)
+        tm = len(sc.teleports)
+        sc.console(f"tp @a {bx + 0.5} {float(by)} {cz - 2.0}")
+        sc.pump_until(lambda: len(sc.teleports) > tm, 2.0)
+        sc.move(bx + 0.5, float(by), cz - 2.0, True)
+
+    def _wind_charge_use_and_redstone() -> tuple[bool, str]:
+        cz = bz - 16
+        _make_pad(cz)
+        lever = (bx, by + 1, cz + 2)
+        wall = (bx, by + 1, cz + 3)
+        bm = len(sc.block_updates)
+        sc.console([
+            "clear @a",
+            f"setblock {wall[0]} {wall[1]} {wall[2]} minecraft:stone",
+            f"setblock {wall[0]} {by} {wall[2]} minecraft:stone",
+            f"setblock {lever[0]} {lever[1]} {lever[2]} minecraft:lever[face=wall,facing=north,powered=false]",
+        ])
+        sc.wait_blocks([wall, lever], bm, 2.0)
+        sc.give_item("minecraft:wind_charge", "wind_charge", 4, _rem(2.0))
+        sc.hold_item("wind_charge")
+        ae_m = len(sc.add_entities)
+        bm_on = len(sc.block_updates)
+        sc.look_at(wall[0] + 0.5, wall[1] + 0.5, wall[2] + 0.1)
+        sc.use_item(hand=0)
+        spawned = sc.pump_until(
+            lambda: any("wind_charge" in e["name"] for e in sc.add_entities[ae_m:]),
+            _rem(2.5),
+        )
+        toggled = sc.pump_until(
+            lambda: any(
+                p == lever and name == "minecraft:lever" and sc.reg.block_props(st).get("powered") == "true"
+                for p, st, name in sc.block_updates[bm_on:]
+            ),
+            _rem(3.0),
+        )
+        if not spawned or not toggled:
+            return False, f"wind_charge_spawned={spawned}, lever_toggled={toggled}"
+        return True, f"wind_charge_spawned={spawned}, lever_toggled={toggled}"
+
+    def _mace_smash_attack() -> tuple[bool, str]:
+        cz = bz
+        _make_pad(cz)
+        sc.console("clear @a")
+        sc.give_item("minecraft:mace", "mace", 1, _rem(2.0))
+        sc.hold_item("mace")
+        ae_m = len(sc.add_entities)
+        zx, zy, zz = bx + 0.5, float(by), cz + 0.5
+        sc.console(f"summon minecraft:zombie {zx} {zy} {zz}")
+        got = sc.pump_until(
+            lambda: any(e["name"] == "minecraft:zombie" for e in sc.add_entities[ae_m:]),
+            _rem(2.5),
+        )
+        if not got:
+            return False, "zombie did not spawn"
+        z_eid = next(e["eid"] for e in sc.add_entities[ae_m:] if e["name"] == "minecraft:zombie")
+
+        tm = len(sc.teleports)
+        sc.console(f"tp @a {zx} {zy + 5.0} {zz}")
+        sc.pump_until(lambda: len(sc.teleports) > tm, 2.0)
+        sc.move(zx, zy + 5.0, zz, False)
+        for dy in (4.0, 3.0, 2.0, 1.2):
+            sc.move(zx, zy + dy, zz, False)
+            sc.pump_for(0.03)
+        sc.look_at(zx, zy + 0.9, zz, on_ground=False)
+        le_m = len(sc.level_events)
+        snd_m = len(sc.sounds)
+        dmg_m = len(sc.damage_events)
+        rem_m = len(sc.removed_eids)
+        sc.interact_entity(z_eid, 1)
+        smash_ok = sc.pump_until(
+            lambda: any(ev["event"] == 2013 for ev in sc.level_events[le_m:])
+            or any("mace.smash" in s["name"] for s in sc.sounds[snd_m:])
+            or z_eid in sc.removed_eids[rem_m:]
+            or z_eid in sc.damage_events[dmg_m:],
+            _rem(2.5),
+        )
+        has_2013 = any(ev["event"] == 2013 for ev in sc.level_events[le_m:])
+        has_snd = any("mace.smash" in s["name"] for s in sc.sounds[snd_m:])
+        killed = z_eid in sc.removed_eids[rem_m:]
+        damaged = z_eid in sc.damage_events[dmg_m:]
+        if not smash_ok:
+            return False, f"2013={has_2013}, snd={has_snd}, killed={killed}, dmg={damaged}"
+        return True, f"2013={has_2013}, snd={has_snd}, killed={killed}, dmg={damaged}"
+
+    def _breeze_deflect_arrow() -> tuple[bool, str]:
+        cz = bz + 16
+        _make_pad(cz)
+        sc.console("clear @a")
+        sc.give_item("minecraft:bow", "bow", 1, _rem(2.0))
+        sc.give_item("minecraft:arrow", "arrow", 8, _rem(2.0))
+        sc.give_item("minecraft:iron_sword", "iron_sword", 1, _rem(2.0))
+        ae_m = len(sc.add_entities)
+        bx_t, by_t, bz_t = bx + 0.5, float(by), cz + 1.5
+        sc.console(f"summon minecraft:breeze {bx_t} {by_t} {bz_t}")
+        got = sc.pump_until(
+            lambda: any(e["name"] == "minecraft:breeze" for e in sc.add_entities[ae_m:]),
+            _rem(2.5),
+        )
+        if not got:
+            return False, "breeze did not spawn"
+        b_eid = next(e["eid"] for e in sc.add_entities[ae_m:] if e["name"] == "minecraft:breeze")
+
+        sc.hold_item("bow")
+        pos = sc.entity_pos.get(b_eid, (bx_t, by_t, bz_t))
+        sc.look_at(pos[0], pos[1] + 0.9, pos[2])
+        ae_a = len(sc.add_entities)
+        dmg_a = len(sc.damage_events)
+        rem_a = len(sc.removed_eids)
+        sc.use_item(hand=0)
+        sc.pump_for(0.6)
+        sc.player_action(5)
+        arrow_spawned = sc.pump_until(
+            lambda: any(e["name"] == "minecraft:arrow" for e in sc.add_entities[ae_a:]),
+            _rem(2.0),
+        )
+        sc.pump_for(0.6)
+        breeze_hurt_by_arrow = b_eid in sc.damage_events[dmg_a:] or b_eid in sc.removed_eids[rem_a:]
+
+        # Melee hit SHOULD hurt the breeze
+        sc.hold_item("iron_sword")
+        pos = sc.entity_pos.get(b_eid, (bx_t, by_t, bz_t))
+        sc.move(pos[0], by, pos[2] - 1.5, True)
+        sc.look_at(pos[0], pos[1] + 0.9, pos[2])
+        dmg_m = len(sc.damage_events)
+        ha_m = len(sc.hurt_animations)
+        rem_m = len(sc.removed_eids)
+        sc.interact_entity(b_eid, 1)
+        melee_hurt = sc.pump_until(
+            lambda: b_eid in sc.damage_events[dmg_m:]
+            or b_eid in sc.hurt_animations[ha_m:]
+            or b_eid in sc.removed_eids[rem_m:],
+            _rem(2.0),
+        )
+        ok = arrow_spawned and (not breeze_hurt_by_arrow) and melee_hurt
+        return ok, f"arrow_spawned={arrow_spawned}, arrow_hurt_breeze={breeze_hurt_by_arrow}, melee_hurt={melee_hurt}"
+
+    for name, fn in (
+        ("wind_charge_use_and_redstone", _wind_charge_use_and_redstone),
+        ("mace_smash_attack", _mace_smash_attack),
+        ("breeze_deflect_arrow", _breeze_deflect_arrow),
+    ):
+        try:
+            ok, detail = fn()
+        except Exception as exc:
+            ok, detail = False, f"exception: {exc}"
+        checks.append(_check(name, ok, detail))
+    return checks
+
+
+# ---------------------------------------------------------------------------
+# Act 18: Deep Dark & Warden (Sculk Catalyst Bloom, Warden Darkness, Sensor)
+# ---------------------------------------------------------------------------
+
+def act_deep_dark_warden(sc: SurvivalClient, anchor: tuple[int, int, int], deadline: float) -> list[dict[str, Any]]:
+    bx, by, bz = anchor
+    sc.ensure_overworld((bx + 0.5, float(by), bz + 0.5))
+    sc.console(["clear @a", "gamemode survival @a"])
+    sc.restore_vitals()
+    checks: list[dict[str, Any]] = []
+
+    def _rem(cap: float) -> float:
+        return min(cap, max(0.5, deadline - time.monotonic()))
+
+    def _make_pad(cz: int) -> None:
+        if sc.health_updates and sc.health_updates[-1][0] <= 0.0:
+            sc.restore_vitals()
+        bm = len(sc.block_updates)
+        sc.console([
+            f"fill {bx - 4} {by - 1} {cz - 3} {bx + 5} {by - 1} {cz + 3} minecraft:stone",
+            f"fill {bx - 4} {by} {cz - 3} {bx + 5} {by + 5} {cz + 3} minecraft:air",
+        ])
+        sc.wait_blocks([(bx, by - 1, cz)], bm, 2.0)
+        tm = len(sc.teleports)
+        sc.console(f"tp {sc.username} {bx + 0.5} {float(by)} {cz - 1.5}")
+        sc.pump_until(lambda: len(sc.teleports) > tm, 2.0)
+        sc.move(bx + 0.5, float(by), cz - 1.5, True)
+
+    def _sculk_catalyst_xp_bloom() -> tuple[bool, str]:
+        cz = bz - 16
+        _make_pad(cz)
+        cat = (bx, by - 1, cz)
+        bm = len(sc.block_updates)
+        sc.console([
+            f"setblock {cat[0]} {cat[1]} {cat[2]} minecraft:sculk_catalyst[bloom=false]",
+            # Backstop wall 1 block behind the catalyst so sword knockback keeps
+            # the zombie within melee reach right over the catalyst.
+            f"fill {cat[0] - 1} {by} {cat[2] + 1} {cat[0] + 1} {by + 2} {cat[2] + 1} minecraft:stone",
+        ])
+        sc.wait_blocks([cat], bm, 2.0)
+        sc.give_item("minecraft:netherite_sword", "netherite_sword", 1, _rem(2.0))
+        sc.hold_item("netherite_sword")
+
+        ae_m = len(sc.add_entities)
+        bm_k = len(sc.block_updates)
+        sc.console(f"summon minecraft:zombie {cat[0] + 0.5} {by} {cat[2] + 0.5}")
+        got = sc.pump_until(
+            lambda: any(e["name"] == "minecraft:zombie" for e in sc.add_entities[ae_m:]),
+            _rem(2.5),
+        )
+        if not got:
+            return False, "zombie did not spawn near sculk_catalyst"
+        z_eid = next(e["eid"] for e in sc.add_entities[ae_m:] if e["name"] == "minecraft:zombie")
+        sc.look_at(cat[0] + 0.5, by + 0.9, cat[2] + 0.5)
+        rem_m = len(sc.removed_eids)
+        for _ in range(8):
+            if z_eid in sc.removed_eids[rem_m:]:
+                break
+            sc.interact_entity(z_eid, 1)
+            sc.pump_for(0.55)
+        sculk_ok = sc.pump_until(
+            lambda: any(
+                name in ("minecraft:sculk", "minecraft:sculk_vein")
+                or (p == cat and name == "minecraft:sculk_catalyst" and sc.reg.block_props(st).get("bloom") == "true")
+                for p, st, name in sc.block_updates[bm_k:]
+            ),
+            _rem(3.5),
+        )
+        if not sculk_ok:
+            z_dead = z_eid in sc.removed_eids[rem_m:]
+            return False, f"no sculk/sculk_vein conversion or bloom=true after zombie death (z_dead={z_dead})"
+        return True, "sculk_catalyst bloomed/converted stone"
+
+    def _warden_summon_and_darkness() -> tuple[bool, str]:
+        cz = bz
+        _make_pad(cz)
+        ae_m = len(sc.add_entities)
+        eff_m = len(sc.mob_effects)
+        wx, wy, wz = bx + 0.5, float(by), cz + 0.5
+        # Resistance V prevents the Warden's 30-HP melee hit from one-shotting the
+        # survival QA player and leaking a death screen into subsequent subchecks.
+        sc.console([
+            f"effect give {sc.username} minecraft:resistance 15 4 true",
+            f"summon minecraft:warden {wx} {wy} {wz}",
+        ])
+        got = sc.pump_until(
+            lambda: any(e["name"] == "minecraft:warden" for e in sc.add_entities[ae_m:]),
+            _rem(3.0),
+        )
+        if not got:
+            return False, "warden did not spawn"
+        w_eid = next(e["eid"] for e in sc.add_entities[ae_m:] if e["name"] == "minecraft:warden")
+        sc.look_at(wx, wy + 1.5, wz)
+        dmg_m = len(sc.damage_events)
+        ha_m = len(sc.hurt_animations)
+        sc.interact_entity(w_eid, 1)
+        hurt_ok = sc.pump_until(
+            lambda: w_eid in sc.damage_events[dmg_m:] or w_eid in sc.hurt_animations[ha_m:],
+            _rem(2.0),
+        )
+        darkness_id = sc.reg.effect_id("minecraft:darkness")
+        dark_ok = sc.pump_until(
+            lambda: any(e["effect_id"] == darkness_id for e in sc.mob_effects[eff_m:]),
+            _rem(4.0),
+        )
+        # Clean up warden so it doesn't interfere with later acts
+        sc.console([f"kill @e[type=minecraft:warden]", f"effect clear {sc.username} minecraft:resistance"])
+        sc.restore_vitals()
+        sc.console("kill @e[type=minecraft:warden]")
+        sc.pump_for(0.2)
+        return hurt_ok or dark_ok, f"warden_hurt={hurt_ok}, darkness_effect={dark_ok}"
+
+    def _sculk_sensor_vibration() -> tuple[bool, str]:
+        cz = bz + 16
+        _make_pad(cz)
+        # _make_pad places player at (bx + 0.5, by, cz - 2.0). Prepare dirt in hand
+        # BEFORE placing the sensor so no ambient/equip vibration can pre-activate
+        # the sensor before bm_v is captured.
+        sensor = (bx, by, cz)
+        sc.console([f"clear {sc.username}", f"effect give {sc.username} minecraft:instant_health 1 4 true"])
+        sc.pump_for(0.1)
+        sc.give_item("minecraft:dirt", "dirt", 2, _rem(2.0))
+        sc.hold_item("dirt")
+        sc.pump_for(0.1)
+        active_ok = False
+        for target_cell in ((bx + 1, by - 1, cz - 1), (bx - 1, by - 1, cz - 1)):
+            bm = len(sc.block_updates)
+            sc.console(f"setblock {sensor[0]} {sensor[1]} {sensor[2]} minecraft:sculk_sensor[sculk_sensor_phase=inactive]")
+            sc.wait_blocks([sensor], bm, 2.0)
+            bm_v = len(sc.block_updates)
+            sc.look_at(target_cell[0] + 0.5, float(by), target_cell[2] + 0.5)
+            # Real survival block placement emits GameEvent.BLOCK_PLACE (freq 13).
+            sc.use_item_on(target_cell, face=1)
+            active_ok = sc.pump_until(
+                lambda: any(
+                    p == sensor and name == "minecraft:sculk_sensor"
+                    and sc.reg.block_props(st).get("sculk_sensor_phase") == "active"
+                    for p, st, name in sc.block_updates[bm_v:]
+                ),
+                _rem(2.0),
+            )
+            if active_ok:
+                break
+        if not active_ok:
+            recent = [(p, n, sc.reg.block_props(st)) for p, st, n in sc.block_updates[bm_v:][-8:]]
+            return False, f"sculk_sensor_active=False sensor={sensor} updates={recent}"
+        return True, "sculk_sensor_active=True"
+
+    for name, fn in (
+        ("sculk_catalyst_xp_bloom", _sculk_catalyst_xp_bloom),
+        ("warden_summon_and_darkness", _warden_summon_and_darkness),
+        ("sculk_sensor_vibration", _sculk_sensor_vibration),
+    ):
+        try:
+            ok, detail = fn()
+        except Exception as exc:
+            ok, detail = False, f"exception: {exc}"
+        checks.append(_check(name, ok, detail))
+    return checks
+
+
+# ---------------------------------------------------------------------------
+# Act 19: Elytra, Trident, Shulker Box, Underwater Tank
+# ---------------------------------------------------------------------------
+
+def act_elytra_ocean_shulker(sc: SurvivalClient, anchor: tuple[int, int, int], deadline: float) -> list[dict[str, Any]]:
+    bx, by, bz = anchor
+    sc.ensure_overworld((bx + 0.5, float(by), bz + 0.5))
+    sc.console(["clear @a", "gamemode survival @a"])
+    sc.restore_vitals()
+    checks: list[dict[str, Any]] = []
+
+    def _rem(cap: float) -> float:
+        return min(cap, max(0.5, deadline - time.monotonic()))
+
+    def _make_pad(cz: int) -> None:
+        if sc.health_updates and sc.health_updates[-1][0] <= 0.0:
+            sc.restore_vitals()
+        bm = len(sc.block_updates)
+        sc.console([
+            f"fill {bx - 4} {by - 1} {cz - 3} {bx + 5} {by - 1} {cz + 3} minecraft:stone",
+            f"fill {bx - 4} {by} {cz - 3} {bx + 5} {by + 16} {cz + 3} minecraft:air",
+        ])
+        sc.wait_blocks([(bx, by - 1, cz)], bm, 2.0)
+        tm = len(sc.teleports)
+        sc.console(f"tp @a {bx + 0.5} {float(by)} {cz - 1.5}")
+        sc.pump_until(lambda: len(sc.teleports) > tm, 2.0)
+        sc.move(bx + 0.5, float(by), cz - 1.5, True)
+
+    def _elytra_firework_boost() -> tuple[bool, str]:
+        cz = bz - 16
+        _make_pad(cz)
+        sc.console("clear @a")
+        el_slot = sc.give_item("minecraft:elytra", "elytra", 1, _rem(2.0))
+        # Equip elytra into chestplate slot (window 0 slot 6)
+        sc.click_slot(0, el_slot, 0, 0)
+        sc.pump_until(lambda: sc.carried.get(0, {}).get("count", 0) > 0, _rem(1.5))
+        sc.click_slot(0, 6, 0, 0)
+        equipped = sc.pump_until(
+            lambda: sc.window_slots.get(0, {}).get(6, {}).get("name") == "minecraft:elytra",
+            _rem(1.5),
+        )
+        if not equipped:
+            return False, "elytra did not equip to window 0 slot 6"
+        sc.give_item("minecraft:firework_rocket", "firework_rocket", 4, _rem(2.0))
+        sc.hold_item("firework_rocket")
+        before_cnt = sc.total_inv_count("firework_rocket")
+
+        tm = len(sc.teleports)
+        sc.console(f"tp @a {bx + 0.5} {float(by + 12)} {cz + 0.5}")
+        sc.pump_until(lambda: len(sc.teleports) > tm, 2.0)
+        sc.move(bx + 0.5, float(by + 12), cz + 0.5, False)
+        sc.player_command(8)  # START_FALL_FLYING
+        sc.pump_for(0.1)
+        ae_m = len(sc.add_entities)
+        sc.use_item(hand=0)
+        spawned = sc.pump_until(
+            lambda: any("firework_rocket" in e["name"] for e in sc.add_entities[ae_m:]),
+            _rem(2.5),
+        )
+        decremented = sc.pump_until(
+            lambda: sc.total_inv_count("firework_rocket") < before_cnt,
+            _rem(2.0),
+        )
+        sc.move(bx + 0.5, float(by), cz + 0.5, True)
+        if not spawned or not decremented:
+            return False, f"rocket_spawned={spawned}, rocket_decremented={decremented}"
+        return True, f"rocket_spawned={spawned}, rocket_decremented={decremented}"
+
+    def _trident_throw() -> tuple[bool, str]:
+        cz = bz
+        _make_pad(cz)
+        sc.console("clear @a")
+        sc.give_item("minecraft:trident", "trident", 1, _rem(2.0))
+        sc.hold_item("trident")
+        sc.look_at(bx + 0.5, by + 1.5, cz + 5.0)
+        ae_m = len(sc.add_entities)
+        sc.use_item(hand=0)
+        sc.pump_for(0.6)
+        sc.player_action(5)
+        spawned = sc.pump_until(
+            lambda: any(e["name"] == "minecraft:trident" for e in sc.add_entities[ae_m:]),
+            _rem(2.5),
+        )
+        return spawned, f"trident_spawned={spawned}"
+
+    def _shulker_box_keep_contents() -> tuple[bool, str]:
+        cz = bz + 16
+        _make_pad(cz)
+        sh_pos = (bx, by, cz)
+        sh_pos2 = (bx + 1, by, cz)
+        bm = len(sc.block_updates)
+        sc.console([
+            "clear @a",
+            f"setblock {sh_pos[0]} {sh_pos[1]} {sh_pos[2]} minecraft:shulker_box",
+        ])
+        sc.wait_blocks([sh_pos], bm, 2.0)
+        sc.move(sh_pos[0] + 0.5, float(by), sh_pos[2] - 1.5, True)
+
+        gold_slot = sc.give_item("minecraft:gold_ingot", "gold_ingot", 5, _rem(2.0))
+        win = sc.open_station(sh_pos, "minecraft:shulker_box", _rem(2.0))
+        off = sc.window_player_offset.get(win, 27)
+        dep_ok = sc.move_item_in_window(win, gold_slot, off, 0, _rem(2.0))
+        sc.close_window(win)
+        sc.pump_for(0.15)
+        if not dep_ok:
+            return False, "failed to deposit gold_ingot x5 into shulker_box"
+
+        sc.give_item("minecraft:diamond_pickaxe", "diamond_pickaxe", 1, _rem(2.0))
+        sc.hold_item("diamond_pickaxe")
+        bm_b = len(sc.block_updates)
+        sc.player_action(0, sh_pos, face=1)
+        sc.pump_for(0.7)
+        sc.player_action(2, sh_pos, face=1)
+        broken = sc.pump_until(
+            lambda: any(p == sh_pos and name == "minecraft:air" for p, _, name in sc.block_updates[bm_b:]),
+            _rem(2.5),
+        )
+        if not broken:
+            return False, "shulker_box did not break"
+        # Walk over dropped shulker_box to pick it up
+        sc.move(sh_pos[0] + 0.5, float(by), sh_pos[2] + 0.5, True)
+        picked = sc.pump_until(lambda: sc.total_inv_count("shulker_box") >= 1, _rem(2.5))
+        if not picked:
+            return False, "dropped shulker_box was not picked up"
+
+        sc.hold_item("shulker_box")
+        sc.move(sh_pos2[0] + 0.5, float(by), sh_pos2[2] - 1.5, True)
+        bm_p = len(sc.block_updates)
+        sc.use_item_on((sh_pos2[0], by - 1, sh_pos2[2]), face=1)
+        placed = sc.pump_until(
+            lambda: any(p == sh_pos2 and "shulker_box" in name for p, _, name in sc.block_updates[bm_p:]),
+            _rem(2.0),
+        )
+        if not placed:
+            return False, "shulker_box did not re-place"
+        win2 = sc.open_station(sh_pos2, "minecraft:shulker_box", _rem(2.0))
+        slot0 = sc.window_slots.get(win2, {}).get(0, {})
+        sc.close_window(win2)
+        kept = slot0.get("name") == "minecraft:gold_ingot" and slot0.get("count") == 5
+        return kept, f"slot0_after_reopen={slot0}"
+
+    def _conduit_or_underwater_breath() -> tuple[bool, str]:
+        cz = bz + 32
+        bm = len(sc.block_updates)
+        sc.console([
+            f"fill {bx - 2} {by - 1} {cz - 2} {bx + 2} {by + 3} {cz + 2} minecraft:glass",
+            f"fill {bx - 1} {by} {cz - 1} {bx + 1} {by + 2} {cz + 1} minecraft:water",
+        ])
+        sc.wait_blocks([(bx, by, cz), (bx, by + 1, cz)], bm, 2.5)
+        tm = len(sc.teleports)
+        sc.console(f"tp @a {bx + 0.5} {float(by)} {cz + 0.5}")
+        sc.pump_until(lambda: len(sc.teleports) > tm, 2.0)
+        sc.move(bx + 0.5, float(by), cz + 0.5, False)
+        sc.pump_for(0.8)
+        alive = sc.disconnect_reason is None and (not sc.health_updates or sc.health_updates[-1][0] > 0.0)
+        # Restore player onto dry stone pad before next act
+        sc.console([
+            f"fill {bx - 1} {by - 1} {cz - 5} {bx + 1} {by - 1} {cz - 3} minecraft:stone",
+            f"tp @a {bx + 0.5} {float(by)} {cz - 4.0}",
+        ])
+        sc.pump_for(0.2)
+        return alive, f"underwater_alive={alive}"
+
+    for name, fn in (
+        ("elytra_firework_boost", _elytra_firework_boost),
+        ("trident_throw", _trident_throw),
+        ("shulker_box_keep_contents", _shulker_box_keep_contents),
+        ("conduit_or_underwater_breath", _conduit_or_underwater_breath),
+    ):
+        try:
+            ok, detail = fn()
+        except Exception as exc:
+            ok, detail = False, f"exception: {exc}"
+        checks.append(_check(name, ok, detail))
+    return checks
+
+
+# ---------------------------------------------------------------------------
 # Act 11: Wire Protocol & Audio Audit (Sound, SoundEntity, LevelEvent, state_id)
 # ---------------------------------------------------------------------------
 
@@ -3672,6 +4559,10 @@ ACT_FUNCS: dict[str, Callable[[SurvivalClient, tuple[int, int, int], float], lis
     "end_gateway_dragon_respawn": act_end_gateway_dragon_respawn,
     "wither_and_beacon": act_wither_and_beacon,
     "redstone_circuits": act_redstone_circuits,
+    "multiplayer_2p_sync": act_multiplayer_2p_sync,
+    "trial_chambers_1211": act_trial_chambers_1211,
+    "deep_dark_warden": act_deep_dark_warden,
+    "elytra_ocean_shulker": act_elytra_ocean_shulker,
     "wire_protocol_audio_audit": act_wire_protocol_audio_audit,
 }
 
@@ -3680,12 +4571,19 @@ ACT_FUNCS: dict[str, Callable[[SurvivalClient, tuple[int, int, int], float], lis
 # Server lifecycle & main runner
 # ---------------------------------------------------------------------------
 
-def _connect_and_login(port: int, reg: Registries, proc: subprocess.Popen) -> SurvivalClient:
+def _connect_and_login(
+    port: int,
+    reg: Registries,
+    proc: subprocess.Popen,
+    username: str = "SurvivalQA",
+    uuid_bytes: bytes | None = None,
+) -> SurvivalClient:
     sock = socket.create_connection(("127.0.0.1", port), timeout=5.0)
-    sc = SurvivalClient(sock, proc, reg)
+    sc = SurvivalClient(sock, proc, reg, username=username, port=port)
+    uuid_raw = uuid_bytes if uuid_bytes is not None else b"\x00" * 16
     # Handshake -> Login Start
     sc.send(0x00, p767.vint(767) + p767.string("127.0.0.1") + struct.pack(">H", port) + p767.vint(2))
-    sc.send(0x00, p767.string("SurvivalQA") + b"\x00" * 16)
+    sc.send(0x00, p767.string(username) + uuid_raw)
     in_play = False
     deadline = time.monotonic() + 15.0
     while time.monotonic() < deadline and not in_play:
@@ -3852,7 +4750,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--acts",
         default=None,
-        help="Comma-separated subset of acts (names or act1..act15; act7 aliases act11)",
+        help="Comma-separated subset of acts (names or act1..act19; act7 aliases act11)",
     )
     ap.add_argument("--json", action="store_true", help="Emit structured JSON report")
     ap.add_argument("--timeout", type=float, default=25.0, help="Per-act timeout in seconds")

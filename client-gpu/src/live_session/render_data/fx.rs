@@ -657,12 +657,6 @@ impl LiveSession {
             pos[2] as f32 + 0.5,
         ];
         if event == 2001 {
-            // Block break: `data` is the destroyed block-state id.
-            // `ClientLevel.addDestroyBlockEffect` is a one-liner into
-            // `ParticleEngine.destroy(pos, state)`: the state's own shape boxes
-            // seed a `0.25`-block lattice of `TerrainParticle`s. Megu spawned a
-            // fixed `OreOrStone` spark burst here instead
-            // (`audit/gfx-particles-effects-jar-audit-20261129.md` BP-1).
             let state = data.max(0) as u32;
             let mut boxes = Vec::new();
             self.world
@@ -672,8 +666,6 @@ impl LiveSession {
                 let shapes: Vec<[f64; 6]> = boxes
                     .iter()
                     .map(|aabb| {
-                        // `VoxelShape.forAllBoxes` yields block-space boxes; the
-                        // table returns them already offset by `pos`.
                         let origin = [pos[0] as f64, pos[1] as f64, pos[2] as f64];
                         [
                             aabb.min[0] - origin[0],
@@ -692,9 +684,49 @@ impl LiveSession {
                         .spawn_terrain_destroy(state, pos, &shapes, sprite, seed);
                 }
             }
-            // The break sound is the case's own, played whether or not the
-            // scattered state has a shape to draw (a state with no boxes is
-            // air, and vanilla's `forAllBoxes` visits nothing).
+        } else if let Some(fx) = megu_client::vanilla_fx_facts::vanilla_fx_facts()
+            .and_then(|facts| facts.level_event(event))
+        {
+            if let Some(particle) = fx.particle.as_deref() {
+                if fx.particle_count > 0
+                    && self.within_simulation_distance(f64::from(pos[0]), f64::from(pos[2]))
+                {
+                    let payload = if fx.color_from_data {
+                        let rgb = [
+                            ((data >> 16) & 0xff) as f32 / 255.0,
+                            ((data >> 8) & 0xff) as f32 / 255.0,
+                            (data & 0xff) as f32 / 255.0,
+                        ];
+                        VanillaParticlePayload::EntityEffect {
+                            rgba: [rgb[0], rgb[1], rgb[2], 1.0],
+                        }
+                    } else if megu_client::vanilla_fx_facts::vanilla_fx_facts()
+                        .and_then(|f| f.special_particle_sprite(particle))
+                        .is_some_and(|s| s.dynamic_kind == "block_state_particle_icon")
+                        || particle == "block"
+                    {
+                        VanillaParticlePayload::BlockState(data.max(0) as u32)
+                    } else {
+                        VanillaParticlePayload::None
+                    };
+                    let direction = fx.direction_from_data.then(|| match data {
+                        0 => [0.0, -1.0, 0.0],
+                        1 => [0.0, 1.0, 0.0],
+                        2 => [0.0, 0.0, -1.0],
+                        3 => [0.0, 0.0, 1.0],
+                        4 => [-1.0, 0.0, 0.0],
+                        _ => [1.0, 0.0, 0.0],
+                    });
+                    self.spawn_fx_particle_burst(
+                        particle,
+                        center.map(f64::from),
+                        fx.particle_count,
+                        fx.spread,
+                        payload,
+                        direction,
+                    );
+                }
+            }
         }
         if matches!(event, 1505 | 2005) {
             self.on_tree_shake(center, None, (data.max(1) as f32 / 20.0).clamp(0.2, 1.0));
@@ -708,7 +740,7 @@ impl LiveSession {
                 seed_tick: tick,
             });
         }
-        self.play_level_event_sound(event);
+        self.play_level_event_sound_at(event, Some(pos), data);
     }
 
     /// `block_event` → the one client-side sound a block's own
@@ -842,6 +874,82 @@ impl LiveSession {
         sprite_uv_rect(meta, &sprite)
     }
 
+    /// Resolve a `special_particle_sprites` texture rect from the terrain/block
+    /// atlas (`assets/vanilla_fx_facts_1211.json`), covering fixed item particles
+    /// (`item_slime`, `item_cobweb`, `item_snowball`) and block-state particles
+    /// (`block_marker`, `dust_pillar`).
+    pub(in crate::live_session) fn special_particle_sprite_uv(
+        &self,
+        kind: VanillaParticleKind,
+        payload: VanillaParticlePayload,
+    ) -> Option<[f32; 4]> {
+        let spec = megu_client::vanilla_fx_facts::vanilla_fx_facts()
+            .and_then(|facts| facts.special_particle_sprite(kind.registry_name()));
+        match payload {
+            VanillaParticlePayload::BlockState(state)
+                if kind.canonical() == VanillaParticleKind::Block
+                    || spec.is_some_and(|s| s.dynamic_kind == "block_state_particle_icon") =>
+            {
+                self.block_particle_sprite(state)
+            }
+            VanillaParticlePayload::ItemStack(item_id) => {
+                let meta = self.atlas_meta.as_ref()?;
+                let raw = crate::recipe_ingest::item_name_for_id(item_id);
+                let bare = raw.strip_prefix("minecraft:").unwrap_or(&raw);
+                for candidate in [format!("item/{bare}"), format!("block/{bare}")] {
+                    if let Some(uv) = sprite_uv_rect(meta, &candidate) {
+                        return Some(uv);
+                    }
+                }
+                None
+            }
+            _ => {
+                let texture = spec?.texture.as_deref()?;
+                let meta = self.atlas_meta.as_ref()?;
+                sprite_uv_rect(meta, texture)
+            }
+        }
+    }
+
+    /// Spawn a data-driven Vanilla particle burst sourced from
+    /// `assets/vanilla_fx_facts_1211.json`.
+    pub(in crate::live_session) fn spawn_fx_particle_burst(
+        &mut self,
+        particle_name: &str,
+        pos: [f64; 3],
+        count: u16,
+        spread: f32,
+        payload: VanillaParticlePayload,
+        direction: Option<[f32; 3]>,
+    ) {
+        let Some(kind) = VanillaParticleKind::from_registry_name(particle_name) else {
+            return;
+        };
+        let sprite = self.special_particle_sprite_uv(kind, payload);
+        let origin = match direction {
+            Some(dir) => [
+                pos[0] + f64::from(dir[0]) * 0.55,
+                pos[1] + f64::from(dir[1]) * 0.55,
+                pos[2] + f64::from(dir[2]) * 0.55,
+            ],
+            None => pos,
+        };
+        let max_speed = if direction.is_some() { 0.12 } else { 0.08 };
+        let seed = self.next_particle_seed(origin);
+        self.vanilla_particles.spawn_level_particle_with_sprite(
+            VanillaLevelParticleBurst {
+                protocol_id: kind.protocol_id(),
+                pos: origin,
+                spread: [spread, spread, spread],
+                max_speed,
+                count: i32::from(count),
+                seed,
+                payload,
+            },
+            sprite,
+        );
+    }
+
     /// `level_particles` → the bounded billboard particle store, with
     /// vanilla `ClientPacketListener.handleParticleEvent` semantics, plus
     /// the tactile spark burst for the combat/blast families.
@@ -878,17 +986,11 @@ impl LiveSession {
         let Some(kind) = VanillaParticleKind::from_protocol_id(protocol_id) else {
             return;
         };
-        // A `block` packet particle is a vanilla `TerrainParticle`: its UVs
-        // come from the block's own `particle` sprite, not the particle sheet
-        // (IO-1). Every other kind has no block sprite to resolve.
-        let block_sprite = match payload {
-            VanillaParticlePayload::BlockState(state)
-                if kind.canonical() == VanillaParticleKind::Block =>
-            {
-                self.block_particle_sprite(state)
-            }
-            _ => None,
-        };
+        // Block/item terrain-sheet particles resolve their UVs from the block
+        // atlas via `assets/vanilla_fx_facts_1211.json` (`block`,
+        // `block_marker`, `dust_pillar`, `item`, `item_slime`, `item_cobweb`,
+        // `item_snowball`).
+        let block_sprite = self.special_particle_sprite_uv(kind, payload);
         // One advancing stream per packet: vanilla draws from the shared
         // client `RandomSource`, so two identical packets still differ.
         let seed = self.next_particle_seed(pos);

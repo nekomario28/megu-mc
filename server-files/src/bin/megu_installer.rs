@@ -1519,7 +1519,7 @@ const BEHAVIOUR_FACTS_GENERATOR: &str = "tools/block_behaviour_facts.py";
 /// that rejects its own generated output.
 const BEHAVIOUR_FACTS_EXTRACTOR_VERSION: u64 = 8;
 const GRAPHICS_FACTS_EXTRACTOR_VERSION: u64 = 4;
-const WORLD_FACTS_EXTRACTOR_VERSION: u64 = 4;
+const WORLD_FACTS_EXTRACTOR_VERSION: u64 = 5;
 /// The `BLOCK_ENTITY_TYPE` registry size and the number of protocol states that
 /// carry a block-entity row in the pinned 1.21.1 build. `src/block_registry.rs`
 /// reads the same table, and a short one installs and silently drops block
@@ -8148,7 +8148,7 @@ mod tests {
         let entity_ids = world_entity_ids();
         let mut out = String::from(
             "{\"format\":1,\"minecraft\":\"1.21.1\",\"generated_by\":\
-             \"tools/vanilla_world_facts.py\",\"extractor_version\":4,\"jar_sha1\":\"",
+             \"tools/vanilla_world_facts.py\",\"extractor_version\":5,\"jar_sha1\":\"",
         );
         out.push_str(VANILLA_CLIENT_JAR_SHA1);
         out.push_str("\",\"mappings_sha256\":\"");
@@ -9753,7 +9753,7 @@ mod tests {
             ),
             // Missing mob-variant family.
             world_good.replacen("\"mob_variants\"", "\"mob_variants_x\"", 1),
-            world_good.replacen("\"extractor_version\":4", "\"extractor_version\":3", 1),
+            world_good.replacen("\"extractor_version\":5", "\"extractor_version\":4", 1),
         ] {
             std::fs::write(&world, broken).unwrap();
             assert!(

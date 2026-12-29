@@ -375,13 +375,19 @@ pub(crate) mod sky_tower_parity_tests {
 
         let dying = sky_mob(121002, 124, 21.5, 224.0, 20.5, 20.0);
         mobs().lock_unpoison().push(dying.clone());
-        {
+        let (dx, dy, dz) = {
             let mut pos = dying.pos.lock_unpoison();
             mob_snap_y(&dying, &mut pos);
-        }
+            (pos.0, pos.1, pos.2)
+        };
+        assert!(
+            *dying.hp.lock_unpoison() <= 0.0,
+            "a lethal landing must drop HP to <= 0 while deferring mob_env_die outside m.pos lock"
+        );
+        mob_env_die(dying.eid, dying.etype, dx, dy, dz, dying.fire_ticks.get() > 0);
         assert!(
             !mobs().lock_unpoison().contains_eid(dying.eid),
-            "a lethal landing must route through environmental death immediately"
+            "deferred environmental death outside m.pos lock must remove the mob"
         );
 
         for (eid, etype) in [(121003, 57), (121004, 19)] {

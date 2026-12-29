@@ -13862,9 +13862,8 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
             };
             for t in targets {
                 if let Some(eid) = t.strip_prefix("m:").and_then(|e| e.parse::<i32>().ok()) {
-                    let info = mobs().lock_unpoison().get(eid)
-                        .map(|m| (m.etype, *m.pos.lock_unpoison()));
-                    if let Some((et, (mx, my, mz, ..))) = info { kill_mob_memory_credit(eid, et, mx, my, mz); }
+                    let mob = mobs().lock_unpoison().get(eid).cloned();
+                    if let Some(m) = mob { let (mx, my, mz, ..) = *m.pos.lock_unpoison(); kill_mob_memory_credit(eid, m.etype, mx, my, mz); }
                     killed += 1;
                 } else if let Some(eid) = t.strip_prefix("d:").and_then(|e| e.parse::<i32>().ok()) {
                     drops().lock_unpoison().retain(|d| d.eid != eid);

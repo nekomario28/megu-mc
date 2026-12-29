@@ -1751,7 +1751,11 @@ pub(in crate::window) fn stage_live_entity(
         let mut mesh = vanilla_main
             .clone()
             .unwrap_or_else(|| build_entity_rig_mesh_with_pose(spec, pose));
-        if is_block_state_object {
+        if let Some(display) = super::display_entity::stage_display_entity_mesh(
+            live, appearance, white_texel_uv(appearance, &mut cache.white_texel_uv), eid, spec.entity_type_id, pos,
+        ) {
+            mesh = display;
+        } else if is_block_state_object {
             let fuse = pose
                 .primed_fuse
                 .unwrap_or(megu_client_mesh::entity_rig::PRIMED_TNT_DEFAULT_FUSE);

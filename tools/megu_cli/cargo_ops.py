@@ -429,6 +429,25 @@ def run_client_qa(live: bool = False, e2e: bool = False, profile: str = "dev-fas
                 for line in out.splitlines()[-25:]:
                     print(line)
 
+        if e2e_ready:
+            auto_env = dict(env)
+            auto_env["MEGU_SERVER_BIN"] = str(server_bin)
+            rc, out, dt = run_cargo_offline(
+                [
+                    "cargo", "test", "--profile", profile, "--offline",
+                    "-p", "megu-client-gpu", "--test", "client_live_automation_tests",
+                ],
+                600,
+                auto_env,
+            )
+            if rc == 0:
+                print(f"CLIENT_QA [client_live_automation_tests]: PASS ({dt:.1f}s)")
+            else:
+                all_ok = False
+                print(f"CLIENT_QA [client_live_automation_tests]: FAIL rc={rc} ({dt:.1f}s)")
+                for line in out.splitlines()[-25:]:
+                    print(line)
+
     return 0 if all_ok else 1
 
 
@@ -466,7 +485,7 @@ def run_survival_qa(
         cmd.append("--json")
     if timeout_s is not None:
         cmd.extend(["--timeout", str(timeout_s)])
-    rc, out, _dt = run_cmd_timed(cmd, 300, env)
+    rc, out, _dt = run_cmd_timed(cmd, 420, env)
     if out:
         print(out, end="" if out.endswith("\n") else "\n")
     return rc

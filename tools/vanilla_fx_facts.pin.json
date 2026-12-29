@@ -1,0 +1,12 @@
+{
+  "artifact": "assets/vanilla_fx_facts_1211.json",
+  "artifact_bytes": 42670,
+  "artifact_sha256": "ee20b0eca33ccbbc912679c1698a745119776e506d10a4fc68afe7690e1d81e9",
+  "extractor": "tools/vanilla_fx_facts.py",
+  "extractor_version": 1,
+  "format": 1,
+  "jar_sha1": "30c73b1c5da787909b2f73340419fdf13b9def88",
+  "mappings_sha256": "140c47931cccc8fc9e4c22d7603e2d714d1a953a146f51ea7397d95c955536ec",
+  "minecraft": "1.21.1",
+  "note": "Digests only: the generated artifact itself is a local output that .gitignore keeps out of the index, the same as every other assets/**/*_1211* table. tools/vanilla_fx_facts.py --verify regenerates from the pinned Vanilla 1.21.1 source tree and fails when either the artifact or this manifest no longer matches the generator."
+}

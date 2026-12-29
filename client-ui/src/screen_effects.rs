@@ -67,6 +67,10 @@ pub const DARKNESS_EFFECT_SCALE_DEFAULT: f32 = 1.0;
 /// `LivingEntity.getTicksRequiredToFreeze()` — the powder-snow divisor.
 pub const TICKS_REQUIRED_TO_FREEZE: i32 = 140;
 
+/// `GameRenderer.displayItemActivation`: duration of the Totem of Undying
+/// screen-activation animation in 20 Hz game ticks (`40` ticks = 2.0 s).
+pub const TOTEM_ACTIVATION_TICKS: u16 = 40;
+
 /// Per-20 Hz-tick inputs for [`ScreenEffectsState`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ScreenEffectInput {
@@ -97,11 +101,13 @@ pub fn vignette_target_from_brightness(brightness: f32) -> f32 {
     level(1.0 - level(brightness))
 }
 
-/// `LocalPlayer.spinningEffectIntensity` and `Gui.vignetteBrightness`.
+/// `LocalPlayer.spinningEffectIntensity`, `Gui.vignetteBrightness`, and
+/// `GameRenderer.itemActivationTicks`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ScreenEffectsState {
     spinning_effect_intensity: f32,
     vignette_brightness: f32,
+    totem_activation_ticks: u16,
 }
 
 impl ScreenEffectsState {
@@ -129,6 +135,40 @@ impl ScreenEffectsState {
         self.vignette_brightness =
             (self.vignette_brightness + (target - self.vignette_brightness) * VIGNETTE_BRIGHTNESS_STEP)
                 .clamp(0.0, 1.0);
+        self.totem_activation_ticks = self.totem_activation_ticks.saturating_sub(1);
+    }
+
+    /// Trigger Vanilla `GameRenderer.displayItemActivation` (40 ticks).
+    pub fn display_item_activation(&mut self) {
+        self.totem_activation_ticks = TOTEM_ACTIVATION_TICKS;
+    }
+
+    /// Remaining `GameRenderer.itemActivationTicks` (`0..=40`).
+    pub fn totem_activation_ticks(&self) -> u16 {
+        self.totem_activation_ticks
+    }
+
+    /// Exact Vanilla `GameRenderer.renderItemActivationAnimation` curve:
+    /// returns `Some((alpha, scale))` while the totem activation overlay is
+    /// active, or `None` when inactive.
+    pub fn totem_activation_alpha_and_scale(&self, partial_tick: f32) -> Option<(f32, f32)> {
+        if self.totem_activation_ticks == 0 {
+            return None;
+        }
+        let partial = if partial_tick.is_finite() {
+            partial_tick.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let elapsed = (TOTEM_ACTIVATION_TICKS.saturating_sub(self.totem_activation_ticks)) as f32;
+        let t = (elapsed + partial) / TOTEM_ACTIVATION_TICKS as f32;
+        let t2 = t * t;
+        let t3 = t * t2;
+        let curve = 10.25 * t3 * t2 - 24.95 * t2 * t2 + 25.5 * t3 - 13.8 * t2 + 4.0 * t;
+        let theta = curve * std::f32::consts::PI;
+        let scale = 50.0 + 175.0 * theta.sin();
+        let alpha = (1.0 - t).clamp(0.0, 1.0);
+        Some((alpha, scale))
     }
 
     /// `LocalPlayer.spinningEffectIntensity`, `0.0..=1.0`.
@@ -583,5 +623,31 @@ mod accessibility_scale_tests {
         assert_eq!(scaled_vignette_darken_amount(0.8, 0.5, 1.0), full);
         assert_eq!(scaled_vignette_darken_amount(0.8, 0.5, 0.0), 0.0);
         assert_eq!(scaled_vignette_darken_amount(0.8, 0.5, 0.5), full * 0.5);
+    }
+
+    #[test]
+    fn totem_activation_ticks_and_curve_follow_game_renderer() {
+        let mut state = ScreenEffectsState::default();
+        assert_eq!(state.totem_activation_ticks(), 0);
+        assert!(state.totem_activation_alpha_and_scale(0.0).is_none());
+
+        state.display_item_activation();
+        assert_eq!(state.totem_activation_ticks(), TOTEM_ACTIVATION_TICKS);
+        let start = state.totem_activation_alpha_and_scale(0.0);
+        assert_eq!(start, Some((1.0, 50.0)));
+
+        let input = ScreenEffectInput::default();
+        state.tick(20, &input);
+        assert_eq!(state.totem_activation_ticks(), 20);
+        let mid = state.totem_activation_alpha_and_scale(0.0);
+        assert!(mid.is_some());
+        if let Some((alpha, scale)) = mid {
+            assert!((alpha - 0.5).abs() < 1e-6);
+            assert!(scale > 50.0 && scale <= 225.0);
+        }
+
+        state.tick(20, &input);
+        assert_eq!(state.totem_activation_ticks(), 0);
+        assert!(state.totem_activation_alpha_and_scale(0.0).is_none());
     }
 }

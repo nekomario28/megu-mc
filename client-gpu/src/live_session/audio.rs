@@ -1291,14 +1291,23 @@ impl LiveSession {
     /// the listener with no distance falloff, a jukebox case starts or stops a
     /// record on the `RECORDS` bus, and both are decided by the packet's own
     /// fields rather than by a sound name.
-    pub(in crate::live_session) fn play_level_event_sound(&mut self, event: i32) {
-        let cue = loop {
+    pub(in crate::live_session) fn play_level_event_sound_at(
+        &mut self,
+        event: i32,
+        pos: Option<[i32; 3]>,
+        data: i32,
+    ) {
+        let queued_cue = loop {
             let Some(queued) = self.world.level_event_sound_cues.pop_front() else {
-                return;
+                break None;
             };
             if queued.event == event {
-                break queued;
+                break Some(queued);
             }
+        };
+        let Some(cue) = queued_cue else {
+            self.play_fallback_fx_level_event_sound(event, pos, data, None);
+            return;
         };
         // `LevelEvent.SOUND_PLAY_JUKEBOX_SONG` / `SOUND_STOP_JUKEBOX_SONG`: the
         // `data` field is the `minecraft:jukebox_song` registry id (id `0` is
@@ -1349,6 +1358,12 @@ impl LiveSession {
             _ => None,
         };
         let Some(name) = name else {
+            self.play_fallback_fx_level_event_sound(
+                event,
+                pos,
+                cue.data,
+                Some((cue.center, cue.source_id.map(i32::from), cue.global)),
+            );
             return;
         };
         // A row that names a sound also names the source it plays on; the
@@ -1374,6 +1389,59 @@ impl LiveSession {
             self.emit_global_effect_sound(&name, category, volume, pitch);
         } else {
             self.emit_effect_sound(&name, category, volume, pitch, cue.center);
+        }
+    }
+
+    fn play_fallback_fx_level_event_sound(
+        &mut self,
+        event: i32,
+        pos: Option<[i32; 3]>,
+        data: i32,
+        cue_ctx: Option<([f32; 3], Option<i32>, bool)>,
+    ) {
+        let Some(fx) = megu_client::vanilla_fx_facts::vanilla_fx_facts()
+            .and_then(|facts| facts.level_event(event))
+        else {
+            return;
+        };
+        let use_alt = fx.alt_sound.is_some()
+            && ((event == 1500 && data == 0)
+                || (event == 3008
+                    && state_block_name(&self.world, self.mod_registry.as_ref(), data.max(0) as u32)
+                        .is_some_and(|name| name.contains("gravel"))));
+        let Some(raw_sound) = (if use_alt {
+            fx.alt_sound.as_deref()
+        } else {
+            fx.sound.as_deref()
+        }) else {
+            return;
+        };
+        let name = if raw_sound.contains(':') {
+            raw_sound.to_owned()
+        } else {
+            format!("minecraft:{raw_sound}")
+        };
+        let (center, category, global) = match (cue_ctx, pos) {
+            (Some((center, cat, global)), _) => (
+                center,
+                cat.unwrap_or(megu_client::audio_out::SOUND_CATEGORY_BLOCK),
+                global,
+            ),
+            (None, Some(pos)) => (
+                [
+                    pos[0] as f32 + 0.5,
+                    pos[1] as f32 + 0.5,
+                    pos[2] as f32 + 0.5,
+                ],
+                megu_client::audio_out::SOUND_CATEGORY_BLOCK,
+                false,
+            ),
+            (None, None) => return,
+        };
+        if global {
+            self.emit_global_effect_sound(&name, category, fx.volume, fx.pitch);
+        } else {
+            self.emit_effect_sound(&name, category, fx.volume, fx.pitch, center);
         }
     }
 

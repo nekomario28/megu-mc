@@ -4713,7 +4713,7 @@ impl VanillaParticleQuad {
     /// which is a different bind than the particle sheet every other quad
     /// samples.
     pub fn is_terrain_sheet(&self) -> bool {
-        self.kind.canonical() == VanillaParticleKind::Block
+        matches!(self.kind.canonical(), VanillaParticleKind::Block | VanillaParticleKind::BlockMarker | VanillaParticleKind::DustPillar | VanillaParticleKind::Item | VanillaParticleKind::ItemSlime | VanillaParticleKind::ItemCobweb | VanillaParticleKind::ItemSnowball)
     }
 }
 impl VanillaParticle {
@@ -5197,7 +5197,7 @@ impl VanillaParticleWorld {
         let Some(kind) = VanillaParticleKind::from_protocol_id(protocol_id) else {
             return false;
         };
-        if kind.canonical() == VanillaParticleKind::Block {
+        if matches!(kind.canonical(), VanillaParticleKind::Block | VanillaParticleKind::BlockMarker | VanillaParticleKind::DustPillar) {
             if let VanillaParticlePayload::BlockState(state) = payload {
                 return self.spawn_block_particle(
                     protocol_id,
@@ -5209,7 +5209,7 @@ impl VanillaParticleWorld {
                 );
             }
         }
-        if kind.canonical() == VanillaParticleKind::Item {
+        if matches!(kind.canonical(), VanillaParticleKind::Item | VanillaParticleKind::ItemSlime | VanillaParticleKind::ItemCobweb | VanillaParticleKind::ItemSnowball) {
             return self.spawn_breaking_item_particle(
                 pos.map(f64::from),
                 vel.map(f64::from),
@@ -5579,7 +5579,7 @@ impl VanillaParticleWorld {
         let Some(kind) = VanillaParticleKind::from_protocol_id(protocol_id) else {
             return false;
         };
-        if kind.canonical() != VanillaParticleKind::Block
+        if !matches!(kind.canonical(), VanillaParticleKind::Block | VanillaParticleKind::BlockMarker | VanillaParticleKind::DustPillar)
             || !pos.iter().chain(vel.iter()).all(|value| value.is_finite())
         {
             return false;

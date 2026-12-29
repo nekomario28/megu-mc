@@ -311,10 +311,12 @@ def _read_expanded(root, relative, seen=frozenset()):
 
 
 def _module_consts(root):
-    """Every integer `const` a production `src/*.rs` file declares, by name."""
+    """Every integer `const` a production `src/**/*.rs` file declares, by name."""
     consts = {}
-    for path in sorted((Path(root) / "src").glob("*.rs")):
-        if not path.is_file() or SRC_TEST_FILE.search(path.name):
+    src_dir = Path(root) / "src"
+    for path in sorted(src_dir.rglob("*.rs")):
+        rel_parts = path.relative_to(src_dir).parts
+        if not path.is_file() or "tests" in rel_parts or SRC_TEST_FILE.search(path.name):
             continue
         for found in CONST_DECL.finditer(rust_code(path.read_text(encoding="utf-8"))):
             consts[found.group(1)] = _number(found.group(2))
@@ -798,12 +800,13 @@ def _owner_phase(hint, number, phase_ids):
 
 
 def _crate_emissions(root, phase_ids):
-    """Union of S2C (phase, id) evidence and PlayName calls across src/*.rs."""
+    """Union of S2C (phase, id) evidence and PlayName calls across src/**/*.rs."""
     src_dir = Path(root) / "src"
     files = []
     consts = {}
-    for _index, path in enumerate(sorted(src_dir.glob("*.rs"))):
-        if not path.is_file() or SRC_TEST_FILE.search(path.name):
+    for _index, path in enumerate(sorted(src_dir.rglob("*.rs"))):
+        rel_parts = path.relative_to(src_dir).parts
+        if not path.is_file() or "tests" in rel_parts or SRC_TEST_FILE.search(path.name):
             continue
         code = rust_code(path.read_text(encoding="utf-8"))
         for found in CONST_DECL.finditer(code):
@@ -1201,7 +1204,7 @@ def _server_menus(root, items_code, module, packets, consts):
     # play_protocol.rs.
     for text in (rust_code(items_code), rust_code(module)):
         ids |= _open_screen_ids(text, _crate_functions(text), open_id, consts)
-    workstation_source = _read(root, "src/workstations_and_mounts.rs")
+    workstation_source = _read(root, "src/gameplay/workstations_and_mounts.rs")
     workstation_code = rust_code(workstation_source)
     menu_constants = {match.group(1): _number(match.group(2)) for match in re.finditer(
         r'\bconst\s+(WM_MENU_[A-Z_]+)\s*:\s*i64\s*=\s*(' + INTEGER + r')\s*;', workstation_code)}
@@ -1225,7 +1228,7 @@ def _registry_evidence(root, packets, registries, module, consts):
     blocks = registries["block"]
     items = registries["item"]
     proto = _read(root, "proto/src/table.rs")
-    server_items = _read(root, "src/menus_and_items.rs")
+    server_items = _read(root, "src/gameplay/menus_and_items.rs")
     if re.search(r'\bRegistry::from_dense_names\s*\(\s*&V767_BLOCKS\s*\)', rust_code(proto)):
         evidence["block"]["client"].update(range(len(blocks)))
     if re.search(r'\bRegistry::from_dense_names\s*\(\s*&V767_ITEMS\s*\)', rust_code(proto)):
@@ -1278,7 +1281,7 @@ def _registry_evidence(root, packets, registries, module, consts):
     except AuditError as exc:
         errors.append(str(exc))
 
-    entity_source = _read(root, "src/entity_registry.rs")
+    entity_source = _read(root, "sim/src/entity_registry.rs")
     client_entity = _read(root, "client-port/src/entity_rig.rs")
     if re.search(r'\bfn\s+loaded_entity_registry\b', rust_code(entity_source)) and "assets/vanilla_world_facts_1211.json" in entity_source:
         world_facts_path = Path(root) / "assets/vanilla_world_facts_1211.json"
@@ -1309,7 +1312,7 @@ def _registry_evidence(root, packets, registries, module, consts):
     # Natural spawning handles a subset of entity types. Check its explicit
     # dispatch names against the authority without requiring every entity to
     # be naturally spawnable (e.g. projectiles and display entities).
-    natural_spawner = _read(root, "src/natural_spawner.rs")
+    natural_spawner = _read(root, "src/entities/natural_spawner.rs")
     if natural_spawner:
         spawn_names = _literal_arms(_function(natural_spawner, "from_id"), r'id')
         registered_names = {entry["name"] for entry in registries["entity_type"]}

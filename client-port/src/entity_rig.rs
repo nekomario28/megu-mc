@@ -300,10 +300,10 @@ const WORLD_FACTS_FORMAT: u64 = 1;
 const WORLD_FACTS_MINECRAFT: &str = "1.21.1";
 /// The pinned 1.21.1 client jar every `*_1211.json` artifact is extracted from.
 const WORLD_FACTS_JAR_SHA1: &str = "30c73b1c5da787909b2f73340419fdf13b9def88";
-/// `tools/vanilla_world_facts.py`'s extractor revision. The pin records 2 and
-/// the `entity_types` row shape has not moved since 1, which is the window
-/// `client-gpu`'s world-facts reader accepts as well.
-const WORLD_FACTS_EXTRACTOR_VERSION: (u64, u64) = (1, 4);
+/// `tools/vanilla_world_facts.py`'s extractor revision. The `entity_types` row
+/// shape has remained backwards-compatible from 1 through 5, matching
+/// `client-gpu`'s world-facts reader window.
+const WORLD_FACTS_EXTRACTOR_VERSION: (u64, u64) = (1, 5);
 const WORLD_FACTS_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// One `entity_types` row: the `EntityType.Builder` values that define one
 /// registration. Field-for-field the row `megu_client::visual_facts` parses, so
@@ -7130,24 +7130,19 @@ fn add_vanilla_fishing_bobber(mesh: &mut ExtrudedMesh, spec: EntityRigSpec, pose
         [w * 0.08, h * 0.42, w * 0.08], [0.0, h * 0.45, 0.0], [0.0, 0.0, 0.45], 0.0, 90);
 }
 
-/// Tiny visible placeholder for logical zero-size entities (display entities,
-/// interaction, marker). These are deliberately small translucent frames so
-/// debug/freecam inspection can distinguish them without pretending that the
-/// entities have a Vanilla creature model.
-fn add_vanilla_logic_placeholder(
-    mesh: &mut ExtrudedMesh,
-    spec: EntityRigSpec,
-    pose: EntityRigPose,
-) {
+/// Tiny visible placeholder for logical zero-size entities (interaction, marker, leash_knot).
+fn add_vanilla_logic_placeholder(mesh: &mut ExtrudedMesh, spec: EntityRigSpec, pose: EntityRigPose) {
+    let center = [0.0, 0.11_f32, 0.0];
+    add_cube_frame(mesh, spec, pose, center, [0.22; 3], center, [0.0, pose.base.age_ticks * 0.2, 0.0], 91);
+}
+/// Dedicated base geometry for `block_display` (9), `item_display` (59), and `text_display` (105).
+/// Live metadata-driven transforms/states/items/panels replace this in `display_entity.rs`.
+fn add_vanilla_display_rig(mesh: &mut ExtrudedMesh, spec: EntityRigSpec, pose: EntityRigPose) {
     use EntityRigPart::*;
-    let size = 0.22_f32;
-    let center = [0.0, size * 0.5, 0.0];
-    if spec.entity_type_id == 105 {
-        add_tinted(mesh, spec, pose, Other, center, [size * 1.8, size, size * 0.08], center,
-            [0.0; 3], 0.0, 91);
-    } else {
-        add_cube_frame(mesh, spec, pose, center, [size, size, size], center,
-            [0.0, pose.base.age_ticks * 0.2, 0.0], 91);
+    match spec.entity_type_id {
+        9 => add_cube_frame(mesh, spec, pose, [0.0, 0.5, 0.0], [1.0; 3], [0.0; 3], [0.0; 3], 9),
+        59 => add_tinted(mesh, spec, pose, Other, [0.0, 0.5, 0.0], [1.0, 1.0, 0.06], [0.0; 3], [0.0; 3], 0.0, 59),
+        _ => add_tinted(mesh, spec, pose, Other, [0.0, 0.2, 0.0], [1.25, 0.3, 0.04], [0.0; 3], [0.0; 3], 0.0, 105),
     }
 }
 
@@ -7256,7 +7251,8 @@ fn build_dedicated_vanilla_rig(
         6 => add_vanilla_bat(mesh, spec, pose),
         7 => add_vanilla_bee(mesh, spec, pose),
         8 => add_vanilla_blaze(mesh, spec, pose),
-        9 | 56 | 59 | 63 | 68 | 105 => add_vanilla_logic_placeholder(mesh, spec, pose),
+        9 | 59 | 105 => add_vanilla_display_rig(mesh, spec, pose),
+        56 | 63 | 68 => add_vanilla_logic_placeholder(mesh, spec, pose),
         10 | 17 => add_vanilla_boat(mesh, spec, pose),
         12 => add_vanilla_breeze(mesh, spec, pose),
         13 | 26 | 28 | 32 | 37 | 39 | 62 | 66 | 82 | 89 | 94 | 97 | 117 => {

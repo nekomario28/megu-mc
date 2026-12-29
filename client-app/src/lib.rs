@@ -35,6 +35,7 @@ pub mod shutdown;
 pub mod sim;
 pub mod sound_assets;
 pub mod spatial_audio;
+pub mod vanilla_fx_facts;
 pub mod visual_facts;
 pub mod voice_client;
 pub mod world;

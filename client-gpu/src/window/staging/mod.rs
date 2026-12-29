@@ -2,6 +2,7 @@
 //! Mesh staging owners: entities, block entities and particles/ambience.
 
 pub(in crate::window) mod ber;
+pub(in crate::window) mod display_entity;
 pub(in crate::window) mod entity;
 pub(in crate::window) mod fx;
 pub(in crate::window) mod world_items;

@@ -37,6 +37,96 @@ WORLD_TX_ALLOWED_FILES = {
 # Temporary grandfathered prod sites (to be retired to 0 in Wave E2).
 WORLD_TX_GRANDFATHERED: dict[str, int] = {}
 
+AUDIT_SELF_HEALTH_MARKERS = (
+    "No such file or directory",
+    "missing src/",
+    "missing worldgen module",
+    "INTEGRITY:",
+    "scanned only 0",
+)
+
+
+def check_audit_self_health(output: str) -> list[str]:
+    """Return silent-corruption / missing-file markers found in audit output."""
+    return [m for m in AUDIT_SELF_HEALTH_MARKERS if m in output]
+
+
+def _extract_failing_lines(output: str, health_hits: list[str], limit: int = 6) -> list[str]:
+    """Pick compact, high-signal failing lines for preflight output."""
+    non_empty = [l.rstrip() for l in output.splitlines() if l.strip()]
+    needles = ("FAIL", "ERROR", "UNRESOLVED", "BYPASS", "Traceback") + tuple(health_hits)
+    flagged = [l for l in non_empty if any(n in l for n in needles)]
+    if flagged:
+        return flagged[:limit]
+    return non_empty[-min(limit, 5) :]
+
+
+def run_preflight(*, strict_fx: bool = False, as_json: bool = False) -> int:
+    """Run all fast (<3s, zero-cargo) workspace checks in parallel with self-health guard."""
+    fx_cmd = ["python3", "tools/visual_fx_xray.py"]
+    if strict_fx:
+        fx_cmd.append("--strict")
+    checks = [
+        ("file_size", ["python3", "tools/file_size_ratchet.py"]),
+        ("cfg_fork", ["python3", "tools/cfg_fork_audit.py"]),
+        ("debt", ["bash", "tools/debt_ratchet.sh"]),
+        ("lock_nest", ["python3", "tools/lock_nest_audit.py"]),
+        ("security", ["python3", "tools/security_invariants_audit.py"]),
+        ("docs_link", ["python3", "tools/docs_link_audit.py"]),
+        ("gui_xray", ["python3", "tools/gui_parity_xray.py", "--strict"]),
+        ("feel_xray", ["python3", "tools/feel_parity_xray.py", "--strict"]),
+        ("fx_xray", fx_cmd),
+    ]
+    t0 = time.monotonic()
+    raw_results: dict[str, dict[str, Any]] = {}
+    with ThreadPoolExecutor(max_workers=len(checks)) as ex:
+        futs = {ex.submit(run_cmd, cmd, 60): name for name, cmd in checks}
+        for fut in as_completed(futs):
+            name = futs[fut]
+            rc, out, dt = fut.result()
+            health_hits = check_audit_self_health(out)
+            ok = rc == 0 and not health_hits
+            raw_results[name] = {
+                "name": name,
+                "ok": ok,
+                "rc": rc,
+                "elapsed_ms": round(dt * 1000.0, 1),
+                "self_health_hits": health_hits,
+                "failing_lines": [] if ok else _extract_failing_lines(out, health_hits),
+            }
+    elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
+    ordered = [raw_results[name] for name, _ in checks]
+    passed = sum(1 for r in ordered if r["ok"])
+    all_ok = passed == len(ordered)
+
+    if as_json:
+        print(
+            json.dumps(
+                {
+                    "ok": all_ok,
+                    "passed": passed,
+                    "total": len(ordered),
+                    "elapsed_ms": elapsed_ms,
+                    "checks": ordered,
+                },
+                indent=2,
+            )
+        )
+        return 0 if all_ok else 1
+
+    for r in ordered:
+        status = "PASS" if r["ok"] else "FAIL"
+        extra = ""
+        if r["self_health_hits"]:
+            extra = f"  [self-health: {', '.join(r['self_health_hits'])}]"
+        elif not r["ok"]:
+            extra = f"  [rc={r['rc']}]"
+        print(f"{status:<4}  {r['name']:<10}  {r['elapsed_ms']:>6.0f}ms{extra}")
+        for line in r["failing_lines"]:
+            print(f"      {line}")
+    print(f"PREFLIGHT: {passed}/{len(ordered)} PASS ({elapsed_ms:.0f}ms parallel)")
+    return 0 if all_ok else 1
+
 
 def audit_world_tx(idx: dict[str, Any]) -> tuple[bool, list[str], list[dict[str, Any]]]:
     """Audit #9: verify zero production bypasses of the sealed world write funnel."""
@@ -73,7 +163,10 @@ def run_parallel_audits(idx: dict[str, Any]) -> tuple[bool, list[str]]:
         ("cfg_fork", ["python3", "tools/cfg_fork_audit.py"]),
         ("layers", ["python3", "tools/check_layers.py", "tiers"]),
         ("lock_nest", ["python3", "tools/lock_nest_audit.py"]),
+        ("security", ["python3", "tools/security_invariants_audit.py"]),
+        ("docs_link", ["python3", "tools/docs_link_audit.py"]),
     ]
+    total = len(audits) + 2
     t0 = time.monotonic()
     ok = True
     failed: list[str] = []
@@ -88,18 +181,20 @@ def run_parallel_audits(idx: dict[str, Any]) -> tuple[bool, list[str]]:
         ok = False
         failed.append("FAIL [forbidden_files]:\n  " + "\n  ".join(forbidden[:10]))
 
-    with ThreadPoolExecutor(max_workers=8) as ex:
+    with ThreadPoolExecutor(max_workers=len(audits)) as ex:
         futs = {ex.submit(run_cmd, cmd, 60): name for name, cmd in audits}
         for fut in as_completed(futs):
             name = futs[fut]
             rc, out, _ = fut.result()
-            if rc != 0:
+            health_hits = check_audit_self_health(out)
+            if rc != 0 or health_hits:
                 ok = False
                 tail = "\n".join(out.strip().splitlines()[-8:])
-                failed.append(f"FAIL [{name}]:\n{tail}")
+                reason = f" [self-health: {', '.join(health_hits)}]" if health_hits else ""
+                failed.append(f"FAIL [{name}]{reason}:\n{tail}")
     dt = time.monotonic() - t0
     if ok:
-        return True, [f"AUDITS 10/10 PASS ({dt:.1f}s parallel, world_tx=0 bypasses, forbidden=0)"]
+        return True, [f"AUDITS {total}/{total} PASS ({dt:.1f}s parallel, world_tx=0 bypasses, forbidden=0)"]
     return False, failed
 
 

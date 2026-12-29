@@ -271,9 +271,18 @@ fn block_quads_are_the_terrain_sheet() {
         uv: [[0.0; 2]; 4],
         color: [1.0; 4],
     };
-    assert!(quad(VanillaParticleKind::Block).is_terrain_sheet());
     for kind in [
+        VanillaParticleKind::Block,
         VanillaParticleKind::BlockMarker,
+        VanillaParticleKind::DustPillar,
+        VanillaParticleKind::Item,
+        VanillaParticleKind::ItemSlime,
+        VanillaParticleKind::ItemCobweb,
+        VanillaParticleKind::ItemSnowball,
+    ] {
+        assert!(quad(kind).is_terrain_sheet(), "{kind:?}");
+    }
+    for kind in [
         VanillaParticleKind::Dust,
         VanillaParticleKind::Flame,
         VanillaParticleKind::PotionSwirl,

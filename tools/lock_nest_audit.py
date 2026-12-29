@@ -23,6 +23,12 @@ GUARD_BIND_RE = re.compile(
     r"\blet\s+(?:mut\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\s*(?::[^=]+)?=\s*"
     r"([a-zA-Z_][a-zA-Z0-9_]*)\s*\(\s*\)(?:\.lock_unpoison\(\s*\))?\s*;"
 )
+IF_LET_LOCK_RE = re.compile(
+    r"\b(?:if|while)\s+let\b[^={]*=\s*\*?([a-zA-Z_][a-zA-Z0-9_]*)\s*\(\s*\)\.lock_unpoison\(\s*\)"
+)
+STANDALONE_MUTEX_FN_RE = re.compile(
+    r"\bfn\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(\s*\)\s*->\s*&'static\s+(?:std::sync::)?Mutex<"
+)
 DROP_RE = re.compile(r"\bdrop\s*\(\s*([a-zA-Z0-9_]+)\s*\)")
 FN_HEADER_RE = re.compile(
     r"^(\s*)(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([a-zA-Z0-9_]+)\b"
@@ -64,7 +70,10 @@ def strip_line_comment_and_strings(line: str) -> str:
     return "".join(out)
 
 
-def parse_store_groups() -> dict[str, set[str]]:
+CORE_STANDALONE_MUTEXES = ("mobs", "clients", "drops")
+
+
+def parse_store_groups(all_mutexes: bool = False) -> dict[str, set[str]]:
     groups: dict[str, set[str]] = {}
     for p in sorted((ROOT / "src" / "stores").glob("*.rs")):
         txt = p.read_text(encoding="utf-8", errors="ignore")
@@ -77,6 +86,19 @@ def parse_store_groups() -> dict[str, set[str]]:
             s = groups.setdefault(lock_fn, {lock_fn})
             for fm in re.finditer(r"\bfn\s+([a-zA-Z0-9_]+)\s*->", m.group(3)):
                 s.add(fm.group(1))
+    if all_mutexes:
+        for p in sorted((ROOT / "src").rglob("*.rs")):
+            if is_test_file(p.relative_to(ROOT).as_posix()):
+                continue
+            txt = p.read_text(encoding="utf-8", errors="ignore")
+            for m in STANDALONE_MUTEX_FN_RE.finditer(txt):
+                fn_name = m.group(1)
+                if fn_name not in groups and not any(fn_name in s for s in groups.values()):
+                    groups[fn_name] = {fn_name}
+    else:
+        for fn_name in CORE_STANDALONE_MUTEXES:
+            if fn_name not in groups and not any(fn_name in s for s in groups.values()):
+                groups[fn_name] = {fn_name}
     return groups
 
 
@@ -152,9 +174,10 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--max-hops", type=int, default=16, help="Max transitive call depth (default 16)")
     ap.add_argument("--include-tests", action="store_true", help="Also report holds inside #[cfg(test)] functions")
+    ap.add_argument("--all-mutexes", action="store_true", help="Also scan all standalone &'static Mutex<_> accessors")
     args = ap.parse_args()
 
-    groups = parse_store_groups()
+    groups = parse_store_groups(all_mutexes=args.all_mutexes)
     fns = extract_functions()
 
     # Build production reverse call graph once (callee -> set of callers)
@@ -248,6 +271,10 @@ def main() -> int:
                     gm = GUARD_BIND_RE.search(code)
                     if gm and gm.group(2) in accs:
                         guards.append((depth, gm.group(1), gm.group(2), ln + offset))
+                    else:
+                        im = IF_LET_LOCK_RE.search(code)
+                        if im and im.group(1) in accs and "{" in code:
+                            guards.append((depth + 1, "<if-let-tmp>", im.group(1), ln + offset))
 
                 rest = code.lstrip()[leading_closes:]
                 for ch in rest:

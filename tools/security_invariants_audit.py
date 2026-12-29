@@ -13,22 +13,24 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PLAY = "src/play_protocol.rs"
-SESSION = "src/play_protocol_session.rs"
+SESSION = "src/play_protocol/session.rs"
 # Keep the network source scan over the code split out of play_protocol.rs. The
 # play module is *also* expanded from `src/play_protocol.rs` at audit time, so a
-# further split into `src/play_protocol_*.rs` `include!` siblings is covered
+# further split into `src/play_protocol/*.rs` `include!` siblings is covered
 # instead of being silently dropped; this tuple is the floor a stripped fixture
 # tree must still provide.
 NETWORK_FILES = (
     PLAY, SESSION,
-    "src/play_protocol_movement.rs", "src/play_protocol_world.rs",
-    "src/play_protocol_inventory.rs", "src/play_protocol_combat.rs",
-    "src/play_protocol_chat_client.rs", "src/play_protocol_channels.rs",
-    "server-net/src/connection_limits.rs", "src/ingress_guard.rs", "server-net/src/server_reliability.rs",
+    "src/play_protocol/movement.rs", "src/play_protocol/world.rs",
+    "src/play_protocol/inventory.rs", "src/play_protocol/combat.rs",
+    "src/play_protocol/chat_client.rs", "src/play_protocol/channels.rs",
+    "server-net/src/connection_limits.rs", "server-net/src/ingress_guard.rs", "server-net/src/server_reliability.rs",
     "server-files/src/claims.rs", "mod-adapter-core/src/mod_sync.rs",
 )
 FILES_STATIC = (
     "server-net/src/server_ops.rs",
+    "core/src/crypto.rs",
+    "core/src/nbt.rs",
     "worldgen/src/nbt.rs",
     "client-app/src/integrated.rs",
     "src/main.rs",
@@ -125,14 +127,17 @@ def audit(root):
 
     play = PLAY
     limits = "server-net/src/connection_limits.rs"
+    ingress = "server-net/src/ingress_guard.rs"
     reliability = "server-net/src/server_reliability.rs"
+    crypto = "core/src/crypto.rs"
+    core_nbt = "core/src/nbt.rs"
     mod = "mod-adapter-core/src/mod_sync.rs"
     ops = "server-net/src/server_ops.rs"
     exec_rs = "wasm-mod-runtime/src/exec.rs"
     live_preplay = (
         # The pre-play session is spliced into the play module, so it is one
         # logical scope; ask the expanded module whether it is there instead of
-        # pinning one `include!("play_protocol_session.rs");` spelling.
+        # pinning one `include!("play_protocol/session.rs");` spelling.
         SESSION in play_module
         and has(play, r"move \|\| handle_inner\(s, live_eid\)")
         and has(play, r"fn handle_inner\([^\n]*\)\s*\{\s*"
@@ -147,16 +152,26 @@ def audit(root):
             and has(play, r"MEGU_ALLOW_INSECURE_OFFLINE_PUBLIC=1")
             and has("src/main.rs", r"if let Err\(why\)\s*=\s*offline_public_bind_check\([^;]*env_flag\(\"MEGU_ALLOW_INSECURE_OFFLINE_PUBLIC\"\)")),
         "constant-time Velocity HMAC": (
-            has(reliability, r"fn ct_tag_eq\([\s\S]*?\.zip\(b\.iter\(\)\)\s*\.fold\(0u8,\s*\|acc,\s*\(x, y\)\|\s*acc\s*\|\s*\(x\s*\^\s*y\)\)")
+            (
+                has(reliability, r"fn ct_tag_eq\([\s\S]*?\.zip\(b\.iter\(\)\)\s*\.fold\(0u8,\s*\|acc,\s*\(x, y\)\|\s*acc\s*\|\s*\(x\s*\^\s*y\)\)")
+                or (
+                    has(reliability, r"pub use megu_core::crypto::\{[^}]*\bct_eq\s+as\s+ct_tag_eq\b[^}]*\bhmac_sha256\b")
+                    and has(crypto, r"fn ct_eq\([\s\S]*?\.zip\(b\.iter\(\)\)\s*\.fold\(0u8,\s*\|acc,\s*\(x, y\)\|\s*acc\s*\|\s*\(x\s*\^\s*y\)\)\s*==\s*0")
+                )
+            )
             and has(reliability, r"if\s+!ct_tag_eq\(tag,\s*&hmac_sha256\(secret,\s*body\)\)")),
         "constant-time RCON comparison": (
             has(limits, r"fn ct_eq\([\s\S]*?diff\s*\|=\s*a\.get\(i\)[^;]*\^\s*b\.get\(i\)[^;]*;\s*\}\s*std::hint::black_box\(diff\)\s*==\s*0")
             and has("src/main.rs", r"connection_limits::ct_eq\(cmd\.as_bytes\(\),\s*pass\.as_bytes\(\)\)")),
         "bounded play frame before allocation": (
-            has("src/ingress_guard.rs", r"const MAX_PLAY_FRAME:\s*usize\s*=\s*2\s*\*\s*1024\s*\*\s*1024\s*-\s*1\s*;")
+            has(ingress, r"const MAX_PLAY_FRAME:\s*usize\s*=\s*2\s*\*\s*1024\s*\*\s*1024\s*-\s*1\s*;")
             and has(play, r"if len == 0 \|\| len as usize > ingress_guard::MAX_PLAY_FRAME\s*\{")),
         "exact bounded decompression": has(limits, r"fn inflate_exact\([\s\S]*?reserve_spare\(length\.saturating_add\(1\)\)[\s\S]*?status\s*!=\s*Status::StreamEnd\s*\|\|\s*self\.inflate\.total_out\(\)\s*!=\s*length as u64\s*\|\|\s*self\.inflate\.total_in\(\)\s*!=\s*body\.len\(\) as u64"),
-        "NBT container depth cap": len(re.findall(r"if depth >= 512\s*\{\s*return Err\(\"NBT exceeds container depth\"\)", sources["worldgen/src/nbt.rs"])) >= 4,
+        "NBT container depth cap": (
+            has(core_nbt, r"MAX_NBT_DEPTH:\s*usize\s*=\s*512\s*;")
+            and has(core_nbt, r'NBT_DEPTH_ERROR:\s*&str\s*=\s*"NBT exceeds container depth"\s*;')
+            and len(re.findall(r"if depth >= MAX_NBT_DEPTH\s*\{\s*return Err\(NBT_DEPTH_ERROR\)", sources[core_nbt])) >= 4
+            and has("worldgen/src/nbt.rs", r'if depth >= 512\s*\{\s*return Err\("registry JSON exceeds NBT container depth"\)')),
         "server push rejects JARs": has(mod, r"if is_server_push_url\(&entry\.download_url\)\s*\{\s*if !has_suffix_ci\(&entry\.file_name, \"\.mmod\"\)\s*\{\s*return Err\([^;]*;\s*\}\s*validate_mmod_file_name\(&entry\.file_name\)\?;\s*return Ok\(\(ModSourceKind::ServerDeclarativeMmod, true\)\)"),
         "integrated loopback ephemeral port": has("client-app/src/integrated.rs", r"INTEGRATED_BIND_IP:\s*Ipv4Addr\s*=\s*Ipv4Addr::LOCALHOST\s*;") and has("client-app/src/integrated.rs", r"TcpListener::bind\(\(INTEGRATED_BIND_IP,\s*0\)\)"),
         "canonical protocol 767 frame cap": (

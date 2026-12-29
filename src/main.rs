@@ -583,18 +583,11 @@ fn mob_apply_fall_landing(
     if damage <= 0.0 {
         return;
     }
-    if let Some(next_hp) = apply_mob_damage(
-        m,
-        damage,
-        &DamageSource::new("fall"),
-        None,
-        MobDeathMode::Defer,
-    ) {
-        if next_hp <= 0.0 {
-            let burning = m.fire_ticks.get() > 0;
-            mob_env_die(m.eid, m.etype, x, y, z, burning);
-        }
-    }
+    // Lock-order invariant: callers (`mob_gravity_step`/`mob_collide_move*`) hold
+    // `m.pos`, while the canonical hierarchy is `mobs() -> m.pos`. Apply lethal
+    // fall damage with `MobDeathMode::Defer` and let the caller run `mob_env_die`
+    // only after releasing `m.pos` (preventing `m.pos -> mobs()` AB-BA deadlocks).
+    let _ = apply_mob_damage(m, damage, &DamageSource::new("fall"), None, MobDeathMode::Defer);
 }
 
 /// Vanilla 1.21.1 `LivingEntity.travel` continuous per-tick gravity step:
@@ -7236,6 +7229,7 @@ fn live_mob_move(
     }
     let (x, y, z, yaw, pitch) = *pos;
     drop(pos);
+    if *mob.hp.lock_unpoison() <= 0.0 { mob_env_die(mob.eid, mob.etype, x, y, z, mob.fire_ticks.get() > 0); return; }
     if old != (x, y, z, yaw, pitch) {
         let grounded = !flying && mob_has_support_dim(dim, mob.etype, x, y, z);
         broadcast_seen(mob.eid, |_| {
@@ -9861,6 +9855,7 @@ fn w1_hostile_mob_tick(tick: W1HostileTick<'_, '_>) -> bool {
                     mp.4 = pitch;
                     (old, *mp)
                 };
+                if *m.hp.lock_unpoison() <= 0.0 { mob_env_die(m.eid, m.etype, next.0, next.1, next.2, m.fire_ticks.get() > 0); return true; }
                 if old != next {
                     let grounded = mob_has_support_dim(dim, m.etype, next.0, next.1, next.2);
                     broadcast_seen(m.eid, |_| {

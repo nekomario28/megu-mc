@@ -133,7 +133,7 @@ present in this tree at `v0.1.0-beta.19` (2026-12-23), on Minecraft `1.21.1`
 ## Operations and reporting
 
 Proximity voice is opt-in and off by default.
-[`src/voice_bridge.rs`](../src/voice_bridge.rs) arms the embedded `VCR1` UDP
+[`src/voice_bridge.rs`](../server-net/src/voice_bridge.rs) arms the embedded `VCR1` UDP
 relay only when `MEGU_VOICE_PORT` is a real port, binds loopback unless
 `MEGU_ALLOW_PUBLIC_BIND` opts in, and sends a `VCFG` `VoiceConfigNotice` with
 the per-session secret on `megu:voice_v1` at Play join. With the variable unset
@@ -142,7 +142,7 @@ Module profiles are read from `megu-modules.toml`
 ([`modules_config`](../server-files/src/modules_config.rs)) rather than from
 per-mod branches.
 
-The server exposes level-4 [`/megu policy`](../src/teams_and_commands.rs)
+The server exposes level-4 [`/megu policy`](../src/commands/teams_and_commands.rs)
 `list|get|set|reset` for map fair-play and opt-in bulk actions. Five map
 controls include `player_radar_scope=party_only`; current policy state is
 in-memory. [`website/functions/api/report.js`](../website/functions/api/report.js)

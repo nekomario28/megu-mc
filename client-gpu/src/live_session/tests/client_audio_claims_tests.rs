@@ -215,7 +215,7 @@ fn level_event_global_flag_marks_cue_non_attenuated() {
     live.world
         .level_event_sound_cues
         .push_back(cue(true, "minecraft:entity.wither.spawn"));
-    live.play_level_event_sound(1023);
+    live.play_level_event_sound_at(1023, None, 0);
     live.pump_audio_frames(64);
     let global_voice = live
         .audio
@@ -233,7 +233,7 @@ fn level_event_global_flag_marks_cue_non_attenuated() {
     live.world
         .level_event_sound_cues
         .push_back(cue(false, "minecraft:entity.ender_dragon.death"));
-    live.play_level_event_sound(1023);
+    live.play_level_event_sound_at(1023, None, 0);
     live.pump_audio_frames(64);
     let positional = live
         .audio
