@@ -787,10 +787,12 @@ fn interest_tick() {
     };
     for cart in generated_content().lock_unpoison().carts.iter() {
         let cart = cart.clone();
-        let pos = cart.pos().expect("validated generated cart");
+        let (Some(pos), Some(etype)) = (cart.pos().ok(), name_to_etype("chest_minecart")) else {
+            continue;
+        };
         queue(
             cart.dim(),
-            name_to_etype("chest_minecart").unwrap(),
+            etype,
             cart.eid,
             pos[0],
             pos[2],
@@ -799,15 +801,17 @@ fn interest_tick() {
     }
     for frame in generated_content().lock_unpoison().frames.iter() {
         let frame = frame.clone();
-        let pos = frame.pos().expect("validated generated frame");
+        let Ok(pos) = frame.pos() else { continue };
+        let Some(etype) = name_to_etype(if frame.glow() {
+            "glow_item_frame"
+        } else {
+            "item_frame"
+        }) else {
+            continue;
+        };
         queue(
             frame.dim(),
-            name_to_etype(if frame.glow() {
-                "glow_item_frame"
-            } else {
-                "item_frame"
-            })
-            .unwrap(),
+            etype,
             frame.eid,
             pos[0],
             pos[2],
@@ -838,9 +842,10 @@ fn interest_tick() {
             pos.1 as f64 + 0.5,
             pos.2 as f64 + 0.5,
         );
+        let Some(etype) = name_to_etype("leash_knot") else { continue };
         queue(
             dim,
-            name_to_etype("leash_knot").unwrap(),
+            etype,
             knot_eid,
             x,
             z,
@@ -890,6 +895,11 @@ fn interest_tick() {
     {
         let drop_pool = drops().lock_unpoison();
         let drop_dim_index = drop_dims().lock_unpoison();
+        let Some(item_etype) = name_to_etype("item") else {
+            drop(drop_dim_index);
+            drop(drop_pool);
+            return;
+        };
         for d in drop_pool.iter() {
             let (eid, x, y, z, item, cnt, comps) =
                 (d.eid, d.x, d.y, d.z, d.item, d.cnt, d.comps.clone());
@@ -898,7 +908,7 @@ fn interest_tick() {
                     .get(&eid)
                     .copied()
                     .unwrap_or_else(|| entity_dim_of(eid)),
-                name_to_etype("item").unwrap(),
+                item_etype,
                 eid,
                 x,
                 z,
@@ -1025,24 +1035,26 @@ fn interest_tick() {
             },
         );
     }
-    for f in falling().lock_unpoison().iter() {
-        let (eid, x, y, z, state) = (f.eid, f.x, f.y, f.z, f.state);
-        queue(
-            entity_dim_of(eid),
-            name_to_etype("falling_block").unwrap(),
-            eid,
-            x,
-            z,
-            SpawnDescriptor::Falling {
+    if let Some(falling_etype) = name_to_etype("falling_block") {
+        for f in falling().lock_unpoison().iter() {
+            let (eid, x, y, z, state) = (f.eid, f.x, f.y, f.z, f.state);
+            queue(
+                entity_dim_of(eid),
+                falling_etype,
                 eid,
-                state,
                 x,
-                y,
                 z,
-            },
-        );
+                SpawnDescriptor::Falling {
+                    eid,
+                    state,
+                    x,
+                    y,
+                    z,
+                },
+            );
+        }
     }
-    {
+    if let Some(orb_etype) = name_to_etype("experience_orb") {
         let xs = xps().lock_unpoison();
         // The wire value is `ExperienceOrb.value`, which the row only carries
         // while the orb is one unit; the model table has the rest.
@@ -1055,7 +1067,7 @@ fn interest_tick() {
                 .unwrap_or(o.val);
             queue(
                 entity_dim_of(eid),
-                name_to_etype("experience_orb").unwrap(),
+                orb_etype,
                 eid,
                 x,
                 z,
@@ -1304,7 +1316,7 @@ fn held_player_menu_slot(held_index: i16) -> i16 {
     if held_index == OFFHAND_USE_INDEX {
         OFFHAND_MENU_SLOT
     } else {
-        hotbar_menu_index(held_index).expect("held hotbar slot is validated")
+        hotbar_menu_index(held_index).unwrap_or(36)
     }
 }
 
@@ -1315,18 +1327,20 @@ fn player_hotbar_menu_slots() -> std::ops::RangeInclusive<i16> {
 
 fn suitable_hotbar_slot(inv: &SlotMap, held: i16) -> i16 {
     for i in 0..9i16 {
-        let cand = (held + i) % 9;
+        let cand = (held + i).rem_euclid(9);
+        let Some(menu_slot) = hotbar_menu_index(cand) else { continue };
         let empty = inv
-            .get(&hotbar_menu_index(cand).expect("wrapped hotbar index"))
+            .get(&menu_slot)
             .is_none_or(|st| st.0 == 0 || st.1 == 0);
         if empty {
             return cand;
         }
     }
     for i in 0..9i16 {
-        let cand = (held + i) % 9;
+        let cand = (held + i).rem_euclid(9);
+        let Some(menu_slot) = hotbar_menu_index(cand) else { continue };
         let enchanted = inv
-            .get(&hotbar_menu_index(cand).expect("wrapped hotbar index"))
+            .get(&menu_slot)
             .is_some_and(|st| !enchantments_get(&st.2).is_empty());
         if !enchanted {
             return cand;
@@ -1362,8 +1376,9 @@ fn pick_item(me: &Arc<Client>, held_slot: &mut i16, slot: i64) {
     if slot < 9 {
         // Hotbar index: select it — the same visible result the vanilla
         // client produces locally for a hotbar match.
-        let hotbar = megu_core::slot_coords::HotbarSlot::try_from(slot as u8)
-            .expect("validated pick-item hotbar index");
+        let Ok(hotbar) = megu_core::slot_coords::HotbarSlot::try_from(slot as u8) else {
+            return;
+        };
         let slot = i16::from(hotbar.index());
         *held_slot = slot;
         me.held.set(slot);
@@ -1379,8 +1394,9 @@ fn pick_item(me: &Arc<Client>, held_slot: &mut i16, slot: i64) {
         suitable_hotbar_slot(&inv, *held_slot)
     };
     // items index -> menu slot: hotbar i -> 36+i, main i -> i
-    let hotbar = megu_core::slot_coords::HotbarSlot::try_from(hslot as u8)
-        .expect("selected hotbar slot is valid");
+    let Ok(hotbar) = megu_core::slot_coords::HotbarSlot::try_from(hslot as u8) else {
+        return;
+    };
     let hot_menu = i16::from(player_menu_hotbar_slot(hotbar).index());
     let (st_hot, st_main) = {
         let mut inv = me.inv_guard();

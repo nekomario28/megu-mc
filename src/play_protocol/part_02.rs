@@ -677,7 +677,13 @@ fn broadcast_frame<'c>(
             frame: connection_limits::SharedBroadcastFrame::new(id, payload),
         });
     }
-    &mut cache.as_mut().expect("populated above").frame
+    &mut cache
+        .get_or_insert_with(|| BroadcastFrameCache {
+            id,
+            payload: payload.into(),
+            frame: connection_limits::SharedBroadcastFrame::new(id, payload),
+        })
+        .frame
 }
 /// `send_packet` for the broadcast loops: the per-recipient work — the
 /// anti-cheat note and the pose-tracking `update_packet` gate — still runs on

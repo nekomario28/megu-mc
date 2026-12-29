@@ -6801,17 +6801,16 @@ pub(crate) fn wbe_reconcile_change(
     if !touches_wbe && !touches_bell && !touches_catalyst {
         return;
     }
-    let mut removed_beehive = None;
+    let mut removed_payload = None;
     let mut removed_brewing_slots: Option<[Stack; 5]> = None;
     {
         let mut store = lock_world_block_entities();
         if touches_wbe {
             match store.reconcile_world_entity(key, new_default) {
-                Some(BlockEntity::Beehive(hive)) => removed_beehive = Some(hive),
-                Some(BlockEntity::BrewingStand(stand)) => {
-                    removed_brewing_slots = Some(stand.menu.slots);
-                }
-                _ => {}
+                Some(BlockEntity::Beehive(hive)) => removed_payload = Some(hive.to_nbt()),
+                Some(BlockEntity::BrewingStand(stand)) => removed_brewing_slots = Some(stand.menu.slots),
+                Some(other) => removed_payload = Some(other.to_payload_nbt()),
+                None => {}
             }
             if matches!(new_name, "minecraft:beehive" | "minecraft:bee_nest") {
                 if let Some(hl) = reg
@@ -6842,9 +6841,9 @@ pub(crate) fn wbe_reconcile_change(
             );
         }
     }
-    if let Some(hive) = removed_beehive {
+    if let Some(payload) = removed_payload {
         if let Some(old_block) = reg.block_id_of(old) {
-            park_destroyed_block_entity(key, old_block, hive.to_nbt());
+            park_destroyed_block_entity(key, old_block, payload);
         }
     }
 }

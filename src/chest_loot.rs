@@ -17,83 +17,9 @@ pub(crate) type LootBlockState = (String, BTreeMap<String, String>);
 /// `(content_revision, table id)`, with `None` caching "no such table".
 type ParsedLootTableCache = OnceLock<Mutex<HashMap<(u64, String), Option<std::sync::Arc<J>>>>>;
 
-// Minimal JSON value + parser for the generic loot evaluator. The
-// module-layer ratchet forbids adding a `chest_loot -> json` source edge, so
-// the canonical `megu_core::json` reader is used directly and lowered into
-// the private `J` shape below. It accepts the subset vanilla loot tables use:
-// objects, arrays, strings (with basic escapes), numbers and the
-// true/false/null literals.
-#[derive(Clone, Debug)]
-pub(crate) enum J {
-    Null,
-    Num(f64),
-    Str(String),
-    Arr(Vec<J>),
-    Obj(Vec<(String, J)>),
-}
-
-impl J {
-    pub(crate) fn num(&self) -> f64 {
-        match self {
-            J::Num(n) => *n,
-            _ => 0.0,
-        }
-    }
-    pub(crate) fn str(&self) -> &str {
-        match self {
-            J::Str(s) => s,
-            _ => "",
-        }
-    }
-    pub(crate) fn as_arr(&self) -> Option<&Vec<J>> {
-        match self {
-            J::Arr(a) => Some(a),
-            _ => None,
-        }
-    }
-    pub(crate) fn get(&self, key: &str) -> Option<&J> {
-        match self {
-            J::Obj(fields) => fields.iter().find(|(k, _)| k == key).map(|(_, v)| v),
-            _ => None,
-        }
-    }
-}
-
-/// Bounds for loot-table documents: operator-supplied datapack JSON, so
-/// node/byte ceilings stay off; the depth cap keeps the canonical recursive
-/// reader fail-closed where the retired cursor recursed unbounded.
-const LOOT_JSON_LIMITS: megu_core::json::JsonLimits = megu_core::json::JsonLimits {
-    max_depth: 128,
-    max_nodes: usize::MAX,
-    max_bytes: usize::MAX,
-};
-
-/// Lower the canonical [`megu_core::json::JsonValue`] tree into `J`.
-/// `true`/`false` surface as `Num(1.0)`/`Num(0.0)` exactly as the retired
-/// cursor spelled them, so `jbool`/`jnum` callers see no change.
-fn lower_json(value: megu_core::json::JsonValue) -> J {
-    use megu_core::json::JsonValue as Core;
-    match value {
-        Core::Null => J::Null,
-        Core::Bool(b) => J::Num(if b { 1.0 } else { 0.0 }),
-        Core::Number(n) => J::Num(n),
-        Core::String(s) => J::Str(s),
-        Core::Array(items) => J::Arr(items.into_iter().map(lower_json).collect()),
-        Core::Object(pairs) => J::Obj(
-            pairs
-                .into_iter()
-                .map(|(k, v)| (k, lower_json(v)))
-                .collect(),
-        ),
-    }
-}
-
-pub(crate) fn jparse(bytes: &[u8]) -> Option<J> {
-    let text = std::str::from_utf8(bytes).ok()?;
-    megu_core::json::parse_json_with_limits(text, LOOT_JSON_LIMITS, false)
-        .ok()
-        .map(lower_json)
-}
+// Reuse the canonical workspace JSON value (`megu_worldgen::json::{J, jparse}`,
+// backed by `megu_core::json`) rather than maintaining a second `J` enum.
+pub(crate) use crate::json::{jparse, J};
 
 pub(crate) fn js<'a>(j: &'a J, key: &str) -> Option<&'a J> {
     j.get(key)

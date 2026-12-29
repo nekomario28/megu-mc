@@ -2685,23 +2685,23 @@ const JSON_LIMITS: JsonLimits = JsonLimits {
 
 fn parse_recipe_json(src: &str) -> Option<Json> {
     let value = parse_json_with_limits(src, JSON_LIMITS, false).ok()?;
-    Some(json_value_to_json(&value))
+    Some(json_value_to_json(value))
 }
 
 /// Fold the canonical [`JsonValue`] tree into this module's [`Json`]:
 /// document-ordered members collapse into a `BTreeMap` with
-/// last-duplicate-key wins, exactly like the retired parser's `insert`.
-fn json_value_to_json(value: &JsonValue) -> Json {
+/// last-duplicate-key wins, moving strings without cloning.
+fn json_value_to_json(value: JsonValue) -> Json {
     match value {
         JsonValue::Null => Json::Null,
-        JsonValue::Bool(b) => Json::Bool(*b),
-        JsonValue::Number(n) => Json::Num(*n),
-        JsonValue::String(s) => Json::Str(s.clone()),
-        JsonValue::Array(items) => Json::Arr(items.iter().map(json_value_to_json).collect()),
+        JsonValue::Bool(b) => Json::Bool(b),
+        JsonValue::Number(n) => Json::Num(n),
+        JsonValue::String(s) => Json::Str(s),
+        JsonValue::Array(items) => Json::Arr(items.into_iter().map(json_value_to_json).collect()),
         JsonValue::Object(members) => {
             let mut map = BTreeMap::new();
             for (key, member) in members {
-                map.insert(key.clone(), json_value_to_json(member));
+                map.insert(key, json_value_to_json(member));
             }
             Json::Obj(map)
         }

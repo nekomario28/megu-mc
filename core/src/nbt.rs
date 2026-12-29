@@ -409,6 +409,23 @@ pub fn read_network_nbt(input: &mut &[u8]) -> Result<Tag, &'static str> {
     Ok(tag)
 }
 
+/// Read any anonymous network NBT value (including `TAG_End`, `TAG_String`, or
+/// `TAG_Compound`) from a packet stream cursor, advancing `input` past the
+/// decoded value while enforcing [`MAX_NBT_DEPTH`] and [`MAX_NBT_TAGS`].
+pub fn read_network_nbt_value(input: &mut &[u8]) -> Result<Tag, &'static str> {
+    let Some((&id, rest)) = input.split_first() else {
+        return Err("truncated NBT");
+    };
+    if id == 0 {
+        *input = rest;
+        return Ok(Tag::End);
+    }
+    let mut reader = Reader::new(rest);
+    let tag = reader.tag(id, 0)?;
+    *input = reader.input;
+    Ok(tag)
+}
+
 fn write_string(value: &NbtString, out: &mut Vec<u8>) -> Result<(), &'static str> {
     let mut bytes = Vec::new();
     for &unit in &value.0 {

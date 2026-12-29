@@ -569,7 +569,7 @@ fn apply_end_dragon_fight_events(events: Vec<EndDragonFightEvent>) {
 fn live_end_dragon_fight_arrival() {
     let events = {
         let mut slot = live_end_dragon_fight_controller();
-        let fight = slot.as_mut().expect("controller initialized");
+        let Some(fight) = slot.as_mut() else { return };
         let mut events = fight.ensure_dragon_fight_initialized();
         events.extend(fight.materialize_end_pillar_crystals());
         events

@@ -619,9 +619,6 @@ impl CustomPayloadInbox {
         self.bytes = 0;
     }
 }
-const MAX_NBT_DEPTH: usize = 64;
-const MAX_NBT_ARRAY: usize = 1_048_576;
-const MAX_NBT_TAGS: usize = 262_144;
 /// Upper bound on the section count a `level_chunk_with_light` /
 /// `light_update` packet may claim. The count derives from server-sent
 /// `dimension_type` NBT (`height / 16`), so it is attacker-controlled:
@@ -640,16 +637,11 @@ const MIN_WIRE_SECTION_BYTES: usize = 8;
 pub struct WireReader<'a> {
     data: &'a [u8],
     pos: usize,
-    remaining_tags: usize,
 }
 
 impl<'a> WireReader<'a> {
     pub fn new(data: &'a [u8]) -> Self {
-        Self {
-            data,
-            pos: 0,
-            remaining_tags: MAX_NBT_TAGS,
-        }
+        Self { data, pos: 0 }
     }
 
     pub fn remaining(&self) -> usize {
@@ -874,147 +866,36 @@ impl<'a> WireReader<'a> {
     }
 
     pub fn read_nbt(&mut self) -> Result<NbtValue, String> {
-        let tag = self.read_u8()?;
-        self.read_nbt_payload(tag, 0)
+        let mut cursor = self.rest();
+        let before = cursor.len();
+        match megu_core::nbt::read_network_nbt_value(&mut cursor) {
+            Ok(tag) => { self.pos += before - cursor.len(); Ok(lower_core_nbt(tag)) }
+            Err(e) => { self.pos += (before - cursor.len()).max(usize::from(before > 0)); Err(e.to_string()) }
+        }
     }
+}
 
-    fn read_nbt_string(&mut self) -> Result<String, String> {
-        let len = usize::from(self.read_u16()?);
-        let raw = self.take(len)?;
-        if let Ok(text) = std::str::from_utf8(raw) {
-            return Ok(text.to_owned());
-        }
-
-        // Java's DataInput.readUTF encodes UTF-16 units separately, including
-        // surrogate pairs and the two-byte representation of NUL.
-        fn continuation(byte: u8) -> Result<u16, String> {
-            if byte & 0xc0 != 0x80 {
-                return Err("invalid modified UTF-8 continuation".to_string());
-            }
-            Ok(u16::from(byte & 0x3f))
-        }
-        let mut bytes = WireReader::new(raw);
-        let mut units = Vec::with_capacity(raw.len());
-        while bytes.remaining() != 0 {
-            let lead = bytes.read_u8()?;
-            let unit = match lead {
-                0x00..=0x7f => u16::from(lead),
-                0xc0..=0xdf => (u16::from(lead & 0x1f) << 6) | continuation(bytes.read_u8()?)?,
-                0xe0..=0xef => {
-                    (u16::from(lead & 0x0f) << 12)
-                        | (continuation(bytes.read_u8()?)? << 6)
-                        | continuation(bytes.read_u8()?)?
-                }
-                _ => return Err("invalid modified UTF-8 lead byte".to_string()),
-            };
-            units.push(unit);
-        }
-        Ok(String::from_utf16_lossy(&units))
-    }
-
-    fn consume_nbt_tag_budget(&mut self) -> Result<(), String> {
-        if self.remaining_tags == 0 {
-            return Err("NBT tag budget exceeded".to_string());
-        }
-        self.remaining_tags -= 1;
-        Ok(())
-    }
-
-    fn read_nbt_array_len(
-        &mut self,
-        element_size: usize,
-        label: &str,
-    ) -> Result<(usize, usize), String> {
-        let raw_len = self.read_i32()?;
-        if raw_len < 0 {
-            return Err(format!("negative NBT {label} length"));
-        }
-        let len = raw_len as usize;
-        if len > MAX_NBT_ARRAY {
-            return Err(format!("NBT {label} length exceeds bound"));
-        }
-        let bytes = len
-            .checked_mul(element_size)
-            .ok_or_else(|| format!("NBT {label} length overflow"))?;
-        if bytes > self.remaining() {
-            return Err(format!(
-                "NBT {label} requires {bytes} bytes, {} remain",
-                self.remaining()
-            ));
-        }
-        Ok((len, bytes))
-    }
-
-    fn read_nbt_payload(&mut self, tag: u8, depth: usize) -> Result<NbtValue, String> {
-        if depth >= MAX_NBT_DEPTH {
-            return Err("NBT nesting depth exceeded".to_string());
-        }
-        self.consume_nbt_tag_budget()?;
-        match tag {
-            0 => Ok(NbtValue::End),
-            1 => Ok(NbtValue::Byte(self.read_u8()? as i8)),
-            2 => Ok(NbtValue::Short(self.read_i16()?)),
-            3 => Ok(NbtValue::Int(self.read_i32()?)),
-            4 => Ok(NbtValue::Long(self.read_i64()?)),
-            5 => Ok(NbtValue::Float(self.read_f32()?)),
-            6 => Ok(NbtValue::Double(self.read_f64()?)),
-            7 => {
-                let (len, bytes) = self.read_nbt_array_len(1, "byte array")?;
-                let _ = self.take(bytes)?;
-                Ok(NbtValue::ArrayLen(len))
-            }
-            8 => Ok(NbtValue::String(self.read_nbt_string()?)),
-            9 => {
-                let elem_tag = self.read_u8()?;
-                let len = usize::try_from(self.read_i32()?)
-                    .map_err(|_| "negative NBT list".to_string())?;
-                if len > MAX_NBT_ARRAY {
-                    return Err("NBT list exceeds bound".to_string());
-                }
-                if elem_tag == 0 && len != 0 {
-                    return Err(format!(
-                        "NBT list declares TAG_End elements with non-zero length {len}"
-                    ));
-                }
-                if elem_tag > 12 {
-                    return Err(format!("invalid NBT list element tag {elem_tag}"));
-                }
-                if len > self.remaining() {
-                    return Err(format!(
-                        "NBT list length {len} exceeds {} remaining bytes",
-                        self.remaining()
-                    ));
-                }
-                let mut items = Vec::with_capacity(len.min(self.remaining()).min(4096));
-                for _ in 0..len {
-                    items.push(self.read_nbt_payload(elem_tag, depth + 1)?);
-                }
-                Ok(NbtValue::List(items))
-            }
-            10 => {
-                let mut map = HashMap::new();
-                loop {
-                    let child = self.read_u8()?;
-                    if child == 0 {
-                        return Ok(NbtValue::Compound(map));
-                    }
-                    let key = self.read_nbt_string()?;
-                    let value = self.read_nbt_payload(child, depth + 1)?;
-                    map.insert(key, value);
-                }
-            }
-            11 => {
-                let (len, bytes) = self.read_nbt_array_len(4, "int array")?;
-                let _ = self.take(bytes)?;
-                Ok(NbtValue::ArrayLen(len))
-            }
-            12 => {
-                let (len, bytes) = self.read_nbt_array_len(8, "long array")?;
-                let _ = self.take(bytes)?;
-                Ok(NbtValue::ArrayLen(len))
-            }
-            other => Err(format!("unknown NBT tag {other}")),
-        }
+fn lower_core_nbt(tag: megu_core::nbt::Tag) -> NbtValue {
+    use megu_core::nbt::Tag as Core;
+    match tag {
+        Core::End => NbtValue::End,
+        Core::Byte(v) => NbtValue::Byte(v),
+        Core::Short(v) => NbtValue::Short(v),
+        Core::Int(v) => NbtValue::Int(v),
+        Core::Long(v) => NbtValue::Long(v),
+        Core::Float(bits) => NbtValue::Float(f32::from_bits(bits)),
+        Core::Double(bits) => NbtValue::Double(f64::from_bits(bits)),
+        Core::ByteArray(v) => NbtValue::ArrayLen(v.len()),
+        Core::String(s) => NbtValue::String(String::from_utf16_lossy(s.units())),
+        Core::List(_, items) => NbtValue::List(items.into_iter().map(lower_core_nbt).collect()),
+        Core::Compound(entries) => NbtValue::Compound(
+            entries
+                .into_iter()
+                .map(|(k, v)| (String::from_utf16_lossy(k.units()), lower_core_nbt(v)))
+                .collect(),
+        ),
+        Core::IntArray(v) => NbtValue::ArrayLen(v.len()),
+        Core::LongArray(v) => NbtValue::ArrayLen(v.len()),
     }
 }
 

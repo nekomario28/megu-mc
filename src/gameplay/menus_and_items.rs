@@ -16077,7 +16077,7 @@ fn restore_live_block_entity_with_state(key @ (dim, x, y, z): DimBlockPos, state
         true
     })
 }
-fn restore_live_block_entity(key @ (dim, x, y, z): DimBlockPos, tag: &Tag) -> bool {
+pub(crate) fn restore_live_block_entity(key @ (dim, x, y, z): DimBlockPos, tag: &Tag) -> bool {
     restore_live_block_entity_with_state(key, block_at_dim(dim, x, y, z), tag)
 }
 
@@ -17133,7 +17133,7 @@ fn tick_live_trial_spawner(
     reg.with_prop(state, property, "active")
 }
 
-fn tick_live_block_entities(players: &[Arc<Client>]) {
+pub(crate) fn tick_live_block_entities(players: &[Arc<Client>]) {
     let Some(reg) = breg() else { return };
     with_save_guard(|| {
         let game_time = live_block_entity_time();

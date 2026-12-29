@@ -1220,7 +1220,7 @@ fn enter_play_session(preplay: PreplaySession, live_eid: Arc<AtomicI32>) -> Opti
     // P2-3-S4: read the saved dimension BEFORE 0x2b so Join Game and the first chunk
     // window both name the world the player actually logged out in. The 0x2b payload and
     // the camera position must agree or the client asks for chunks from the wrong generator.
-    let player_uuid: [u8; 16] = uuid.as_slice().try_into().unwrap();
+    let Ok(player_uuid): Result<[u8; 16], _> = uuid.as_slice().try_into() else { return None; };
     let saved_player = saved_players()
         .lock_unpoison()
         .get(&player_uuid)

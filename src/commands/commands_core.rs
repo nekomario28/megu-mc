@@ -13221,14 +13221,14 @@ fn ensure_managed_world_generator(
     Ok(())
 }
 
-fn managed_world_spawn(ctx: &CmdCtx) -> [f64; 3] {
+pub(crate) fn managed_world_spawn(ctx: &CmdCtx) -> [f64; 3] {
     [ctx.x, ctx.y, ctx.z]
 }
 
 /// One `/world list` row snapshotted out of the registry lock, because
 /// `effective_pvp_enabled` takes the same lock and formatting under it would
 /// deadlock: `(id, generator, seed, default gamemode, spawn)`.
-type ManagedWorldRow = (String, WorldGenerator, Option<u64>, WorldGameMode, [f64; 3]);
+pub(crate) type ManagedWorldRow = (String, WorldGenerator, Option<u64>, WorldGameMode, [f64; 3]);
 
 /// `/world list|create <name> [overworld|flat|void|nether|end]|tp <name>|setspawn [<name>]`
 /// — the `[[worlds]]` managed-world surface, level 2 (gamemaster) like every

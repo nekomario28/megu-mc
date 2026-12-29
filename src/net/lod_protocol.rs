@@ -507,8 +507,8 @@ pub(crate) fn lod_v1_request(client: &Client, payload: &[u8]) {
     if !matches!(resolution, LOD_RES_COARSE | LOD_RES_FINE) {
         return;
     }
-    let cx = i32::from_le_bytes(payload[5..9].try_into().expect("request cx"));
-    let cz = i32::from_le_bytes(payload[9..13].try_into().expect("request cz"));
+    let cx = i32::from_le_bytes([payload[5], payload[6], payload[7], payload[8]]);
+    let cz = i32::from_le_bytes([payload[9], payload[10], payload[11], payload[12]]);
     let (px, _, pz, ..) = *client.pos_guard();
     let near = (i64::from(cx) - i64::from(px.floor() as i32 >> 4))
         .abs()

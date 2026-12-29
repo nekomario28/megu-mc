@@ -4,16 +4,16 @@
 // `include!`d into `main.rs`; everything here speaks to admins and clients, so
 // the strings are plain language — no internal tuning vocabulary ever leaves
 // these functions.
-
+use super::*;
 // -------------------------------------------------------------- safe spawn
 
 /// How far out the spawn search may wander, in blocks, and the lattice it walks.
-const SPAWN_SEARCH_RADIUS: i32 = 256;
+pub(crate) const SPAWN_SEARCH_RADIUS: i32 = 256;
 const SPAWN_SEARCH_STEP: i32 = 4;
 
 /// What the ground/space cell at a candidate means for a spawning player.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SpawnCell {
+pub(crate) enum SpawnCell {
     /// Standable headroom: any of the three air states.
     Air,
     /// Water, lava, bubble columns and waterlogged states: never spawnable.
@@ -38,7 +38,7 @@ const SPAWN_DANGER: &[&str] = &[
     "minecraft:sweet_berry_bush",
 ];
 
-fn spawn_cell_class(st: u32) -> SpawnCell {
+pub(crate) fn spawn_cell_class(st: u32) -> SpawnCell {
     if st == 0 {
         return SpawnCell::Air;
     }
@@ -177,7 +177,7 @@ fn safe_spawn_or_fallback_with_relaxed(
 }
 
 #[cfg(all(test, megu_vanilla_data))]
-fn safe_spawn_or_fallback(
+pub(crate) fn safe_spawn_or_fallback(
     surface: &dyn Fn(i32, i32) -> i32,
     block: &dyn Fn(i32, i32, i32) -> u32,
     min_feet_y: i32,
@@ -197,7 +197,7 @@ fn safe_spawn_or_fallback(
 /// cells of headroom, no fluids or contact-damage blocks, and at or above the
 /// Overworld's reasonable-elevation floor of y 62 (other dimensions only have
 /// to be inside their own vertical bounds).
-fn find_safe_world_spawn(dim: DimId) -> (f64, f64, f64) {
+pub(crate) fn find_safe_world_spawn(dim: DimId) -> (f64, f64, f64) {
     let min_feet_y = if dim == DimId::Overworld {
         62
     } else {
@@ -254,7 +254,7 @@ fn respawn_heightmap_tops(dim: DimId, x: i32, z: i32) -> [i32; 3] {
 /// `PlayerRespawnLogic.getOverworldRespawnPos`: the first block below the
 /// motion-blocking top whose collision shape has a full top face, refused
 /// when the column's top is a fluid surface or a fluid comes first.
-fn overworld_respawn_pos(dim: DimId, x: i32, z: i32) -> Option<(i32, i32, i32)> {
+pub(crate) fn overworld_respawn_pos(dim: DimId, x: i32, z: i32) -> Option<(i32, i32, i32)> {
     let reg = breg()?;
     let min_y = dim.min_y();
     let [motion_blocking, world_surface, ocean_floor] = respawn_heightmap_tops(dim, x, z);
@@ -290,7 +290,7 @@ fn spawn_pos_in_chunk(dim: DimId, cx: i32, cz: i32) -> Option<(i32, i32, i32)> {
 /// the generator's spawn height, and an 11x11 chunk spiral takes the first
 /// `getSpawnPosInChunk` answer. `None` when the dimension has no vanilla
 /// generator, so the caller keeps its own fallback.
-fn vanilla_initial_world_spawn(dim: DimId) -> Option<(i32, i32, i32)> {
+pub(crate) fn vanilla_initial_world_spawn(dim: DimId) -> Option<(i32, i32, i32)> {
     // `MinecraftServer.setInitialSpawn`: `WorldData.isDebugWorld()` short-
     // circuits to `BlockPos.ZERO.above(80)` — above the debug palette plane.
     if dim == DimId::Overworld && worldgen::world_is_debug() {
@@ -365,7 +365,7 @@ fn base64_encode(data: &[u8]) -> String {
 /// The `favicon` payload for the server list, or `None` when no
 /// `server-icon.png` sits next to the server. Errors are operator-readable:
 /// wrong size, wrong dimensions and unreadable files say so in words.
-fn load_server_icon_favicon(path: &std::path::Path) -> Result<Option<String>, String> {
+pub(crate) fn load_server_icon_favicon(path: &std::path::Path) -> Result<Option<String>, String> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -421,7 +421,7 @@ fn status_json_string(s: &str) -> String {
 
 /// `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` — the lowercase hyphenated form the
 /// vanilla `players.sample` entries carry in `id`.
-fn uuid_text(u: &[u8; 16]) -> String {
+pub(crate) fn uuid_text(u: &[u8; 16]) -> String {
     let mut s = String::with_capacity(36);
     for (i, b) in u.iter().enumerate() {
         if matches!(i, 4 | 6 | 8 | 10) {
@@ -435,7 +435,7 @@ fn uuid_text(u: &[u8; 16]) -> String {
 /// The vanilla 1.21.1 (protocol 767) server-list ping body: version, player
 /// counts, the hover `sample` (sorted by name, capped at 12 so the list stays
 /// readable), the motd, and the icon when one loaded.
-fn build_status_json_rich(
+pub(crate) fn build_status_json_rich(
     motd: &str,
     max_players: usize,
     online_players: &[(String, [u8; 16])],
@@ -485,13 +485,13 @@ fn format_lan_announcement(motd: &str, port: u16) -> String {
 
 /// Background thread multicasting the LAN payload until `stop()`ed. Sending is
 /// best-effort — a network without a multicast route must not kill the pinger.
-struct LanAnnouncer {
+pub(crate) struct LanAnnouncer {
     halt: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
 impl LanAnnouncer {
-    fn start(motd: &str, port: u16) -> std::io::Result<Self> {
+    pub(crate) fn start(motd: &str, port: u16) -> std::io::Result<Self> {
         let sock = std::net::UdpSocket::bind(("0.0.0.0", 0))?;
         let halt = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&halt);
@@ -517,7 +517,7 @@ impl LanAnnouncer {
     }
 
     /// Signal the thread and wait for it to finish. Idempotent via `Drop`.
-    fn stop(mut self) {
+    pub(crate) fn stop(mut self) {
         self.halt.store(true, Ordering::Relaxed);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -538,24 +538,24 @@ impl std::ops::Drop for LanAnnouncer {
 
 /// Everything the `status` reply needs, already gathered — the formatter reads
 /// fields, it does not interrogate the server.
-struct OperatorHealthSnapshot {
+pub(crate) struct OperatorHealthSnapshot {
     /// Rolling mean tick time in milliseconds.
-    mspt_ms: f64,
+    pub(crate) mspt_ms: f64,
     /// Observed ticks per second.
-    tps: f64,
-    players_online: usize,
-    players_max: usize,
-    player_names: Vec<String>,
-    loaded_chunks: usize,
+    pub(crate) tps: f64,
+    pub(crate) players_online: usize,
+    pub(crate) players_max: usize,
+    pub(crate) player_names: Vec<String>,
+    pub(crate) loaded_chunks: usize,
     /// `Some` pins the reported figure; `None` reads the live process memory.
-    memory_mb: Option<u64>,
-    native_mods: usize,
-    compat_mods: usize,
+    pub(crate) memory_mb: Option<u64>,
+    pub(crate) native_mods: usize,
+    pub(crate) compat_mods: usize,
 }
 
 /// The plain-language band an admin reads off one number. The thresholds are
 /// the same bands the load smoother watches, phrased as words.
-fn health_label(mspt_ms: f64) -> &'static str {
+pub(crate) fn health_label(mspt_ms: f64) -> &'static str {
     if mspt_ms <= 35.0 {
         "Smooth"
     } else if mspt_ms <= 48.0 {
@@ -566,7 +566,7 @@ fn health_label(mspt_ms: f64) -> &'static str {
 }
 
 /// Observed TPS implied by a mean tick time: 20.0 while there is headroom.
-fn tps_of(mspt_ms: f64) -> f64 {
+pub(crate) fn tps_of(mspt_ms: f64) -> f64 {
     if mspt_ms <= 0.0 {
         return 20.0;
     }
@@ -574,7 +574,7 @@ fn tps_of(mspt_ms: f64) -> f64 {
 }
 
 /// Resident memory from `/proc/self/statm` (Linux); `None` anywhere else.
-fn memory_usage_mb() -> Option<u64> {
+pub(crate) fn memory_usage_mb() -> Option<u64> {
     let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
     let resident_pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
     // Linux reports statm in 4 KiB pages on every arch this crate targets.
@@ -590,7 +590,7 @@ fn memory_line(mem: Option<u64>) -> String {
 
 /// The multi-line console/RCON `status` reply. Numbers are stated in their
 /// everyday units (TPS, ms/tick, MB); nothing internal leaks through.
-fn format_operator_status(s: &OperatorHealthSnapshot) -> String {
+pub(crate) fn format_operator_status(s: &OperatorHealthSnapshot) -> String {
     let mut lines = Vec::new();
     lines.push(format!(
         "Status: {} ({:.1} TPS, {:.1} ms/tick)",
@@ -627,18 +627,18 @@ fn format_operator_status(s: &OperatorHealthSnapshot) -> String {
 /// `mob_spawn_scale` multiply the background work rates; `entity_activation_range`
 /// is a block distance; `extra_view_trim` is chunks shaved off the view edge.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct LoadBudget {
-    chunk_send_scale: f64,
-    mob_spawn_scale: f64,
-    entity_activation_range: i32,
-    extra_view_trim: i32,
+pub(crate) struct LoadBudget {
+    pub(crate) chunk_send_scale: f64,
+    pub(crate) mob_spawn_scale: f64,
+    pub(crate) entity_activation_range: i32,
+    pub(crate) extra_view_trim: i32,
 }
 
 /// Gentlest-to-tightest stages. The first two only starve work players never
 /// watch (chunk stream rate, distant mob spawns); the last two reach what a
 /// player could notice — view distance and activation range — and only run
 /// while the server is genuinely overloaded.
-const LOAD_BUDGETS: [LoadBudget; 5] = [
+pub(crate) const LOAD_BUDGETS: [LoadBudget; 5] = [
     LoadBudget {
         chunk_send_scale: 1.0,
         mob_spawn_scale: 1.0,
@@ -672,13 +672,13 @@ const LOAD_BUDGETS: [LoadBudget; 5] = [
 ];
 
 impl LoadBudget {
-    const FULL: LoadBudget = LOAD_BUDGETS[0];
+    pub(crate) const FULL: LoadBudget = LOAD_BUDGETS[0];
 }
 
 /// Weight given to the newest tick in the rolling mean: the average settles
 /// over roughly the last ~15 ticks rather than jumping on one spike.
 const LOAD_EWMA_ALPHA: f64 = 0.15;
-const LOAD_STAGE_MAX: u8 = 4;
+pub(crate) const LOAD_STAGE_MAX: u8 = 4;
 /// Over 48 ms/tick the server is overloaded; under 32 ms there is room to give
 /// work back. Between 32 and 48 the current stage holds — that deadband is what
 /// keeps the budget from flapping.
@@ -695,14 +695,14 @@ const LOAD_CATASTROPHE_MS: f64 = 150.0;
 
 /// Always-on throttle: feed it one tick's work and read the budget back. No
 /// knobs, no wall clock — the caller passes `Duration`s.
-struct AutoLoadBalancer {
+pub(crate) struct AutoLoadBalancer {
     ewma_ms: f64,
     primed: bool,
     stage: u8,
 }
 
 impl AutoLoadBalancer {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             ewma_ms: 0.0,
             primed: false,
@@ -713,7 +713,7 @@ impl AutoLoadBalancer {
     /// Record one tick and return the budget now in force. One tick moves at
     /// most one stage in one direction, which is what makes the adaptation
     /// smooth rather than oscillating.
-    fn observe(&mut self, work: Duration) -> LoadBudget {
+    pub(crate) fn observe(&mut self, work: Duration) -> LoadBudget {
         let ms = work.as_secs_f64() * 1000.0;
         self.ewma_ms = if self.primed {
             self.ewma_ms + (ms - self.ewma_ms) * LOAD_EWMA_ALPHA
@@ -739,11 +739,11 @@ impl AutoLoadBalancer {
         LOAD_BUDGETS[self.stage as usize]
     }
 
-    fn stage(&self) -> u8 {
+    pub(crate) fn stage(&self) -> u8 {
         self.stage
     }
 
-    fn mspt(&self) -> f64 {
+    pub(crate) fn mspt(&self) -> f64 {
         self.ewma_ms
     }
 }
@@ -774,7 +774,7 @@ const GS4_CHALLENGE_CAP: usize = 4096;
 /// Everything a stat reply reports, gathered by the caller — the handler never
 /// reaches into live server state itself.
 #[derive(Clone, Debug, Default, PartialEq)]
-struct Gs4StatusSnapshot {
+pub(crate) struct Gs4StatusSnapshot {
     /// Server MOTD; the `hostname` key of the full reply.
     motd: String,
     /// Vanilla reports "SMP" for survival multiplayer.
@@ -796,7 +796,7 @@ struct Gs4StatusSnapshot {
 
 /// A vanilla-flavoured snapshot: gametype "SMP", game_id "MINECRAFT", no
 /// plugins — the three fields a pure-vanilla server never varies.
-fn gs4_vanilla_snapshot(
+pub(crate) fn gs4_vanilla_snapshot(
     motd: String,
     map: String,
     players: Vec<String>,
@@ -1042,7 +1042,7 @@ fn gs4_runner_salt() -> u64 {
 /// bind asked for `:0` — and the thread's join handle. The socket polls the
 /// flag every ~50 ms so `stop` lands promptly; send errors never kill the
 /// listener, exactly as the LAN announcer treats its multicast route.
-fn spawn_gs4_query_thread(
+pub(crate) fn spawn_gs4_query_thread(
     bind_addr: &str,
     snapshot_fn: Arc<dyn Fn() -> Gs4StatusSnapshot + Send + Sync>,
     stop_flag: Arc<AtomicBool>,
@@ -1834,7 +1834,7 @@ mod operator_ux_tests {
 // so `/perf` style output can name the chunk that is actually eating the tick.
 
 /// Ring capacity: 1,200 ticks is a 60-second window at the 20 TPS target.
-const PROFILER_RING_CAPACITY: usize = 1_200;
+pub(crate) const PROFILER_RING_CAPACITY: usize = 1_200;
 
 /// Bound on the per-chunk accumulator. A server can touch more chunks than
 /// this in a minute; when the map is full the coldest entry is evicted for a
@@ -1845,7 +1845,7 @@ const PROFILER_MAX_CHUNKS: usize = 8_192;
 /// Subsystems chunk work is attributed to. The label is what operators see —
 /// plain words, no internal names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum ProfilerSubsystem {
+pub(crate) enum ProfilerSubsystem {
     Hoppers,
     Villagers,
     Worldgen,
@@ -1900,14 +1900,14 @@ struct ChunkWorkLedger {
 /// microseconds attributed in the window, the mean cost per recorded tick,
 /// and the subsystem that dominates it.
 #[derive(Clone, Debug)]
-struct ChunkHotspot {
+pub(crate) struct ChunkHotspot {
     dim: DimId,
-    chunk_x: i32,
-    chunk_z: i32,
+    pub(crate) chunk_x: i32,
+    pub(crate) chunk_z: i32,
     block_x: i32,
     block_z: i32,
     total_us: u64,
-    ms_per_tick: f64,
+    pub(crate) ms_per_tick: f64,
     dominant: ProfilerSubsystem,
 }
 
@@ -1916,23 +1916,23 @@ struct ChunkHotspot {
 /// hottest chunks. `format_human` is the console/report rendering; `to_json`
 /// is the same data for tooling.
 #[derive(Clone, Debug)]
-struct ProfilerReport {
-    ticks_recorded: usize,
-    tps: f64,
-    mspt_mean: f64,
-    mspt_p50: f64,
-    mspt_p95: f64,
-    mspt_p99: f64,
+pub(crate) struct ProfilerReport {
+    pub(crate) ticks_recorded: usize,
+    pub(crate) tps: f64,
+    pub(crate) mspt_mean: f64,
+    pub(crate) mspt_p50: f64,
+    pub(crate) mspt_p95: f64,
+    pub(crate) mspt_p99: f64,
     mspt_max: f64,
     /// `(subsystem, window microseconds, share of attributed work)` per
     /// subsystem, in `ProfilerSubsystem::ALL` order.
     subsystem_us: [(ProfilerSubsystem, u64, f64); 8],
-    top_chunks: Vec<ChunkHotspot>,
+    pub(crate) top_chunks: Vec<ChunkHotspot>,
 }
 
 /// What an operator reads for a dimension: the friendly vanilla names, the
 /// registry id for custom dimensions.
-fn profiler_dim_name(dim: DimId) -> String {
+pub(crate) fn profiler_dim_name(dim: DimId) -> String {
     match dim {
         DimId::Overworld => "Overworld".to_string(),
         DimId::Nether => "Nether".to_string(),
@@ -1945,7 +1945,7 @@ impl ProfilerReport {
     /// Jargon-free operator output: one status line, one subsystem line, then
     /// the hottest chunks as `Overworld chunk (12, -4) [x=200, z=-56]:
     /// 14.2 ms/tick (hoppers)`.
-    fn format_human(&self) -> String {
+    pub(crate) fn format_human(&self) -> String {
         let mut out = format!(
             "TPS {:.1} | MSPT mean {:.1} ms, p50 {:.1}, p95 {:.1}, p99 {:.1}, max {:.1} ms ({} ticks)\n",
             self.tps,
@@ -2038,11 +2038,11 @@ impl ProfilerReport {
 /// per-chunk work map. `record_*` calls are the only inputs; `summary` turns
 /// the window into a report. All times are microseconds — `Instant`-side
 /// callers convert once at the edge.
-struct ServerHotspotProfiler {
+pub(crate) struct ServerHotspotProfiler {
     /// `ring[..ring_len]` is the valid window; before the first wrap that is
     /// `0..ring_next`, after it the whole array is valid.
-    ring: Vec<u32>,
-    ring_next: usize,
+    pub(crate) ring: Vec<u32>,
+    pub(crate) ring_next: usize,
     ring_len: usize,
     chunks: HashMap<DimChunkKey, ChunkWorkLedger>,
 }
@@ -2060,7 +2060,7 @@ impl Default for ServerHotspotProfiler {
 
 impl ServerHotspotProfiler {
     /// One tick's duration, in microseconds.
-    fn record_tick_us(&mut self, us: u32) {
+    pub(crate) fn record_tick_us(&mut self, us: u32) {
         self.ring[self.ring_next] = us;
         self.ring_next = (self.ring_next + 1) % PROFILER_RING_CAPACITY;
         self.ring_len = (self.ring_len + 1).min(PROFILER_RING_CAPACITY);
@@ -2069,7 +2069,7 @@ impl ServerHotspotProfiler {
     /// Attribute `us` microseconds of work inside `(dim, cx, cz)` to
     /// `subsystem`. Over the bound, the coldest chunk is evicted for a new key.
     #[cfg(test)]
-    fn record_chunk_work(
+    pub(crate) fn record_chunk_work(
         &mut self,
         dim: DimId,
         cx: i32,
@@ -2094,7 +2094,7 @@ impl ServerHotspotProfiler {
     }
 
     /// Drop everything: fresh ring, empty chunk map.
-    fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.ring.fill(0);
         self.ring_next = 0;
         self.ring_len = 0;
@@ -2142,7 +2142,7 @@ impl ServerHotspotProfiler {
     /// Snapshot the window. Percentiles are nearest-rank over the recorded
     /// ticks — `p`% of ticks were at or under `pP`. TPS is `1e6 / mean_us`
     /// clamped to the 20 TPS ceiling; an empty or zero-cost window reads 20.
-    fn summary(&self, top_n: usize) -> ProfilerReport {
+    pub(crate) fn summary(&self, top_n: usize) -> ProfilerReport {
         let mut ticks: Vec<u32> = self.ring[..self.ring_len].to_vec();
         ticks.sort_unstable();
         let n = ticks.len();
@@ -2658,7 +2658,7 @@ mod perf1_profiler_tests {
 
 #[cfg(test)]
 mod ops_sre_tests {
-    use super::*;
+    pub(crate) use super::*;
 
     fn prometheus_gauge_value<'a>(text: &'a str, name: &str) -> &'a str {
         assert!(text.contains(&format!("# TYPE {name} gauge\n")), "{name} missing TYPE");
@@ -2947,18 +2947,18 @@ const LIVE_BLOCK_AUDIT_CAP: usize = 8_192;
 /// One recorded block transition. `old_state`/`new_state` are registry state
 /// ids, exactly what `block_at_dim`/`set_block_dim` speak.
 #[derive(Clone, Debug)]
-struct LiveBlockAuditEntry {
-    dim: DimId,
-    x: i32,
-    y: i32,
-    z: i32,
-    actor: String,
-    old_state: u32,
-    new_state: u32,
-    tick: u64,
+pub(crate) struct LiveBlockAuditEntry {
+    pub(crate) dim: DimId,
+    pub(crate) x: i32,
+    pub(crate) y: i32,
+    pub(crate) z: i32,
+    pub(crate) actor: String,
+    pub(crate) old_state: u32,
+    pub(crate) new_state: u32,
+    pub(crate) tick: u64,
 }
 
-fn live_block_audit() -> &'static Mutex<std::collections::VecDeque<LiveBlockAuditEntry>> {
+pub(crate) fn live_block_audit() -> &'static Mutex<std::collections::VecDeque<LiveBlockAuditEntry>> {
     &server_stores_root().live_block_audit
 }
 
@@ -2966,7 +2966,7 @@ fn live_block_audit() -> &'static Mutex<std::collections::VecDeque<LiveBlockAudi
 /// (`/setblock`, `/fill`, `/clone`) with the executor's name — or `"Server"`
 /// for console/RCON frames — so `/megu audit` and `/megu rollback` always see
 /// who changed the world and when (server tick, never a wall clock).
-fn record_live_block_audit(
+pub(crate) fn record_live_block_audit(
     dim: DimId,
     pos: (i32, i32, i32),
     actor: &str,
@@ -2999,15 +2999,15 @@ fn record_live_block_audit(
 /// `center`/`radius` is a 3-D Euclidean bound around a block position in
 /// `center_dim`; `dim` alone restricts the dimension without a radius.
 #[derive(Default)]
-struct LiveBlockAuditQuery {
-    actor: Option<String>,
-    dim: Option<DimId>,
-    center: Option<DimBlockPos>,
-    radius: i32,
-    since_tick: Option<u64>,
+pub(crate) struct LiveBlockAuditQuery {
+    pub(crate) actor: Option<String>,
+    pub(crate) dim: Option<DimId>,
+    pub(crate) center: Option<DimBlockPos>,
+    pub(crate) radius: i32,
+    pub(crate) since_tick: Option<u64>,
 }
 
-fn query_live_block_audit(query: &LiveBlockAuditQuery) -> Vec<LiveBlockAuditEntry> {
+pub(crate) fn query_live_block_audit(query: &LiveBlockAuditQuery) -> Vec<LiveBlockAuditEntry> {
     let audit = live_block_audit().lock_unpoison();
     let radius_sq = i64::from(query.radius.max(0)) * i64::from(query.radius.max(0));
     audit
@@ -3045,35 +3045,35 @@ fn query_live_block_audit(query: &LiveBlockAuditQuery) -> Vec<LiveBlockAuditEntr
         .collect()
 }
 
-fn live_block_audit_len() -> usize {
+pub(crate) fn live_block_audit_len() -> usize {
     live_block_audit().lock_unpoison().len()
 }
 
 /// What one `/megu rollback` pass did, persisted so operators can audit the
 /// audit tool itself.
 #[derive(Clone, Debug)]
-struct LiveRollbackSummary {
-    tick: u64,
-    op: String,
-    target: String,
-    dim: DimId,
-    x: i32,
-    y: i32,
-    z: i32,
-    radius: i32,
-    matched: usize,
-    restored: usize,
-    skipped: usize,
-    truncated: bool,
+pub(crate) struct LiveRollbackSummary {
+    pub(crate) tick: u64,
+    pub(crate) op: String,
+    pub(crate) target: String,
+    pub(crate) dim: DimId,
+    pub(crate) x: i32,
+    pub(crate) y: i32,
+    pub(crate) z: i32,
+    pub(crate) radius: i32,
+    pub(crate) matched: usize,
+    pub(crate) restored: usize,
+    pub(crate) skipped: usize,
+    pub(crate) truncated: bool,
 }
 
-const LIVE_ROLLBACK_CAP: usize = 256;
+pub(crate) const LIVE_ROLLBACK_CAP: usize = 256;
 
-fn live_rollback_log() -> &'static Mutex<std::collections::VecDeque<LiveRollbackSummary>> {
+pub(crate) fn live_rollback_log() -> &'static Mutex<std::collections::VecDeque<LiveRollbackSummary>> {
     &server_stores_root().live_rollback_log
 }
 
-fn record_live_rollback_summary(summary: LiveRollbackSummary) {
+pub(crate) fn record_live_rollback_summary(summary: LiveRollbackSummary) {
     let mut log = live_rollback_log().lock_unpoison();
     if log.len() >= LIVE_ROLLBACK_CAP {
         log.pop_front();
@@ -3081,7 +3081,7 @@ fn record_live_rollback_summary(summary: LiveRollbackSummary) {
     log.push_back(summary);
 }
 
-fn live_rollback_summaries() -> Vec<LiveRollbackSummary> {
+pub(crate) fn live_rollback_summaries() -> Vec<LiveRollbackSummary> {
     live_rollback_log().lock_unpoison()
         .iter()
         .cloned()
@@ -3092,7 +3092,7 @@ fn live_rollback_summaries() -> Vec<LiveRollbackSummary> {
 /// touched (`matched`/`restored`/`skipped`, plus `truncated` when the
 /// `max_blocks` cap cut it short), and how old it is. The age is server ticks,
 /// so a frozen server does not age entries by wall clock.
-fn rollback_summary_line(summary: &LiveRollbackSummary, now_tick: u64) -> String {
+pub(crate) fn rollback_summary_line(summary: &LiveRollbackSummary, now_tick: u64) -> String {
     let age_secs = now_tick.saturating_sub(summary.tick) / u64::from(TICKS_PER_SECOND);
     format!(
         "tick {} ({}s ago) {} -> {}: at ({}, {}, {}) in {}, radius {}, matched {}, \
@@ -3115,7 +3115,7 @@ fn rollback_summary_line(summary: &LiveRollbackSummary, now_tick: u64) -> String
 
 /// Rollback audit totals for `/megu status`: passes recorded, blocks restored
 /// and skipped, truncation count, and the newest pass's target/radius.
-fn rollback_audit_totals_line() -> String {
+pub(crate) fn rollback_audit_totals_line() -> String {
     let summaries = live_rollback_summaries();
     let Some(newest) = summaries.last() else {
         return "Rollbacks: 0 recorded".to_owned();
@@ -3143,7 +3143,7 @@ fn rollback_audit_totals_line() -> String {
 /// than clobbered, which is what makes reverse-chronological rollback safe
 /// against interleaved grief. Returns `(restored, skipped, applied)` where
 /// `applied` counts the entries actually considered (bounded by `max_blocks`).
-fn rollback_live_block_entries(
+pub(crate) fn rollback_live_block_entries(
     entries_newest_first: &[LiveBlockAuditEntry],
     max_blocks: usize,
 ) -> (usize, usize, usize) {
@@ -3180,17 +3180,17 @@ fn rollback_live_block_entries(
 
 // ------------------------------------------------------------- land claims
 
-use megu_server_files::claims::{
+pub(crate) use megu_server_files::claims::{
     ClaimAction, ClaimChunkKey, ClaimOwner, ClaimPermissionSet, ClaimsWorld, SubClaimId,
 };
 
 /// One chunk's claim: who owns it, who the owner trusts, and when (server
 /// tick) the claim was staked. Keyed `(dim, chunk_x, chunk_z)`.
 #[derive(Clone)]
-struct LiveClaimRecord {
-    owner: String,
-    trusted: std::collections::BTreeSet<String>,
-    created_tick: u64,
+pub(crate) struct LiveClaimRecord {
+    pub(crate) owner: String,
+    pub(crate) trusted: std::collections::BTreeSet<String>,
+    pub(crate) created_tick: u64,
 }
 
 /// The live claim store: the name-keyed per-chunk view `/megu claim` and the
@@ -3200,9 +3200,9 @@ struct LiveClaimRecord {
 /// save) and the richer OpenPAC-style enforcement matrix the cross-border
 /// helpers below consult. Every mutation through this type mirrors into the
 /// world and persists, so a restart restores exactly what was claimed.
-struct LiveClaims {
+pub(crate) struct LiveClaims {
     records: HashMap<DimChunkKey, LiveClaimRecord>,
-    world: ClaimsWorld,
+    pub(crate) world: ClaimsWorld,
     /// The directory claims persist into; `None` under `cfg(test)` so unit
     /// tests never write claim files into the checkout — persistence itself
     /// is exercised through `LiveClaims::load` on a scratch dir.
@@ -3225,7 +3225,7 @@ fn live_claims_store_dir() -> Option<std::path::PathBuf> {
 
 /// The [`ClaimChunkKey`] for the map key `(dim, cx, cz)`, or `None` when the
 /// dimension cannot be named (`DimId` slots no datapack registered).
-fn live_claim_world_key(dim: DimId, cx: i32, cz: i32) -> Option<ClaimChunkKey> {
+pub(crate) fn live_claim_world_key(dim: DimId, cx: i32, cz: i32) -> Option<ClaimChunkKey> {
     ClaimChunkKey::new(dim.dimension_id(), cx, cz).ok()
 }
 
@@ -3277,7 +3277,7 @@ fn claim_perm_bit_allows(perms: &ClaimPermissionSet, index: u8) -> bool {
 }
 
 /// The claim-GUI bit mask `perms` implies, for the `megu:claims_v1` roster.
-fn claim_perm_bits_of(perms: &ClaimPermissionSet) -> u8 {
+pub(crate) fn claim_perm_bits_of(perms: &ClaimPermissionSet) -> u8 {
     let mut bits = 0u8;
     for index in 0..megu_proto::claims_wire::CLAIM_PERM_COUNT {
         if claim_perm_bit_allows(perms, index) {
@@ -3298,7 +3298,7 @@ impl LiveClaims {
 
     /// Load the persistent world from `dir` (a missing file is an empty
     /// store, never a crash) and rebuild the live map from it.
-    fn load(dir: std::path::PathBuf) -> Self {
+    pub(crate) fn load(dir: std::path::PathBuf) -> Self {
         let world = match ClaimsWorld::load_from_dir(&dir) {
             Ok(world) => world,
             Err(error) => {
@@ -3396,15 +3396,15 @@ impl LiveClaims {
         }
     }
 
-    fn get(&self, key: &DimChunkKey) -> Option<&LiveClaimRecord> {
+    pub(crate) fn get(&self, key: &DimChunkKey) -> Option<&LiveClaimRecord> {
         self.records.get(key)
     }
 
-    fn values(&self) -> impl Iterator<Item = &LiveClaimRecord> {
+    pub(crate) fn values(&self) -> impl Iterator<Item = &LiveClaimRecord> {
         self.records.values()
     }
 
-    fn insert(
+    pub(crate) fn insert(
         &mut self,
         key: DimChunkKey,
         record: LiveClaimRecord,
@@ -3415,7 +3415,7 @@ impl LiveClaims {
         old
     }
 
-    fn remove(&mut self, key: &DimChunkKey) -> Option<LiveClaimRecord> {
+    pub(crate) fn remove(&mut self, key: &DimChunkKey) -> Option<LiveClaimRecord> {
         let old = self.records.remove(key);
         if old.is_some() {
             if let Some(wkey) = live_claim_world_key(key.0, key.1, key.2) {
@@ -3429,7 +3429,7 @@ impl LiveClaims {
     /// Set or clear `name`'s per-chunk trust; mirrored into the world as a
     /// full-access per-player override and persisted. `false` when the chunk
     /// is unclaimed.
-    fn set_trusted(&mut self, key: &DimChunkKey, name: &str, trusted: bool) -> bool {
+    pub(crate) fn set_trusted(&mut self, key: &DimChunkKey, name: &str, trusted: bool) -> bool {
         let Some(record) = self.records.get_mut(key) else {
             return false;
         };
@@ -3458,7 +3458,7 @@ impl LiveClaims {
     /// Test resets empty the whole store — map and world together — so no
     /// claim or roster entry can leak between fixtures.
     #[cfg(test)]
-    fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.records.clear();
         self.world = ClaimsWorld::new();
         self.persist();
@@ -3540,7 +3540,7 @@ impl LiveClaims {
     /// Mutate the backing world for an operation the map does not mirror
     /// (permission matrices, party create/join/leave, forceload), then
     /// persist — the one door that keeps every state change durable.
-    fn update_world(&mut self, f: impl FnOnce(&mut ClaimsWorld)) {
+    pub(crate) fn update_world(&mut self, f: impl FnOnce(&mut ClaimsWorld)) {
         f(&mut self.world);
         self.persist();
     }
@@ -3586,7 +3586,7 @@ impl LiveClaims {
     }
 }
 
-fn live_claims() -> &'static Mutex<LiveClaims> {
+pub(crate) fn live_claims() -> &'static Mutex<LiveClaims> {
     static CLAIMS: OnceLock<Mutex<LiveClaims>> = OnceLock::new();
     CLAIMS.get_or_init(|| {
         Mutex::new(match live_claims_store_dir() {
@@ -3598,9 +3598,9 @@ fn live_claims() -> &'static Mutex<LiveClaims> {
 
 /// Per-player claim quota in chunks. Generous enough for a normal base,
 /// bounded so one player cannot wall off the world.
-static LIVE_CLAIM_QUOTA: AtomicUsize = AtomicUsize::new(256);
+pub(crate) static LIVE_CLAIM_QUOTA: AtomicUsize = AtomicUsize::new(256);
 
-fn live_claim_quota() -> usize {
+pub(crate) fn live_claim_quota() -> usize {
     LIVE_CLAIM_QUOTA.load(Ordering::Relaxed)
 }
 
@@ -3621,7 +3621,7 @@ const CLAIMS_SNAPSHOT_BATCH: usize = 4096;
 /// player stakes is the one shown as free. The cost itself is
 /// `WireCostPreview::Free`, because this server's claim mode is a quota, not a
 /// price.
-const CLAIMS_STARTER_FREE_CHUNKS: u32 = 1;
+pub(crate) const CLAIMS_STARTER_FREE_CHUNKS: u32 = 1;
 
 /// Claim-GUI permission grants that the durable matrix cannot represent (bit
 /// 5, Explosions) are reported once per process rather than silently dropped.
@@ -3761,7 +3761,7 @@ fn claims_ui_metadata(
 /// makes them a roster row for every owner's GUI — and every payload is built
 /// before the socket lock is taken, so no claim-store lock is ever held across
 /// a write.
-fn send_claims_snapshot_to_client(client: &Client, dim: DimId) {
+pub(crate) fn send_claims_snapshot_to_client(client: &Client, dim: DimId) {
     let online = client_snapshot();
     let mut payloads = Vec::new();
     {
@@ -3901,7 +3901,7 @@ fn claims_c2s_revoke_player(client: &Client, target_uuid: &str) {
 /// snapshot. A malformed payload fails closed — counted and reported, never a
 /// disconnect — because the channel is additive and a version mismatch must not
 /// cost a player their session.
-fn handle_claims_c2s(client: &Client, payload: &[u8]) {
+pub(crate) fn handle_claims_c2s(client: &Client, payload: &[u8]) {
     let action = match megu_proto::claims_wire::decode_claims_c2s(payload) {
         Ok(action) => action,
         Err(error) => {
@@ -3945,11 +3945,11 @@ fn handle_claims_c2s(client: &Client, payload: &[u8]) {
 static SPAWN_PROTECT_RADIUS: AtomicI32 = AtomicI32::new(0);
 const SPAWN_PROTECT_RADIUS_MAX: i32 = 1024;
 
-fn live_spawn_protect_radius() -> i32 {
+pub(crate) fn live_spawn_protect_radius() -> i32 {
     SPAWN_PROTECT_RADIUS.load(Ordering::Relaxed)
 }
 
-fn set_live_spawn_protect_radius(radius: i32) -> Result<(), String> {
+pub(crate) fn set_live_spawn_protect_radius(radius: i32) -> Result<(), String> {
     if !(0..=SPAWN_PROTECT_RADIUS_MAX).contains(&radius) {
         return Err(format!(
             "spawn protection radius must be in 0..={SPAWN_PROTECT_RADIUS_MAX}"
@@ -3959,7 +3959,7 @@ fn set_live_spawn_protect_radius(radius: i32) -> Result<(), String> {
     Ok(())
 }
 
-fn claim_chunk_key(dim: DimId, x: i32, z: i32) -> DimChunkKey {
+pub(crate) fn claim_chunk_key(dim: DimId, x: i32, z: i32) -> DimChunkKey {
     (dim, x.div_euclid(16), z.div_euclid(16))
 }
 
@@ -4007,7 +4007,7 @@ fn is_under_spawn_protection(dim: DimId, x: i32, z: i32, op_level: u8) -> bool {
 /// grant from the claim GUI (`SetPlayerPermission` on the Build row) lives only
 /// in that matrix, so it rides the same fall-through rather than being refused
 /// by the record's short `trusted` set.
-fn can_player_modify_block(
+pub(crate) fn can_player_modify_block(
     dim: DimId,
     x: i32,
     z: i32,
@@ -4339,7 +4339,7 @@ fn backup_rotation_prune(existing: &[String], max_backups: usize) -> Result<Vec<
 /// what the next generation would be named, which oldest files it would
 /// prune, and whether the disk guard passes. Every number comes from the
 /// real backup directory and filesystem, never a guess.
-fn format_backup_plan_report() -> String {
+pub(crate) fn format_backup_plan_report() -> String {
     let policy = RollingBackupPolicy::default();
     let state = backup_directory_state();
     let existing = &state.existing;
@@ -4378,7 +4378,7 @@ fn format_backup_plan_report() -> String {
 
 /// `/megu backup status` — policy bounds plus the live directory state, so an
 /// operator sees retention config and reality in one reply.
-fn format_backup_status_report() -> String {
+pub(crate) fn format_backup_status_report() -> String {
     let policy = RollingBackupPolicy::default();
     let state = backup_directory_state();
     let existing = &state.existing;
@@ -4410,7 +4410,7 @@ fn format_backup_status_report() -> String {
 /// `/megu metrics` — a live Prometheus text exposition built from the same
 /// sources `/status` and `/profile` read: the hotspot profiler's tick
 /// percentiles, the online player list, the hot chunk set and process RSS.
-fn live_operator_metrics_prometheus() -> String {
+pub(crate) fn live_operator_metrics_prometheus() -> String {
     let report = live_hotspot_profiler().lock_unpoison().summary(0);
     let health = operator_health_snapshot();
     OperatorMetricsSnapshot {
@@ -4465,7 +4465,7 @@ admin_core_items! {
 
 /// Exit code a megu process returns when the operator asked for a restart
 /// rather than a halt: the wrapper/supervisor relaunches immediately.
-const MEGU_RESTART_EXIT_CODE: i32 = 42;
+pub(crate) const MEGU_RESTART_EXIT_CODE: i32 = 42;
 
 /// The MOTD the minimal sleeping listener answers pings with.
 #[cfg(test)]
@@ -4473,7 +4473,7 @@ const SLEEPING_LISTEN_MOTD: &str = "Sleeping — Join to wake!";
 
 /// Where the world server sits in its power lifecycle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LifecycleState {
+pub(crate) enum LifecycleState {
     /// World is loaded and ticking normally.
     Running,
     /// World saved and RAM released; a minimal listener keeps the slot
@@ -4486,7 +4486,7 @@ enum LifecycleState {
 /// What the supervisor must do after a lifecycle observation. Decisions
 /// stay here; the filesystem/network side effects belong to the caller.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LifecycleAction {
+pub(crate) enum LifecycleAction {
     /// Nothing to do.
     None,
     /// Save the world, release chunk RAM, keep the sleep listener.
@@ -4503,7 +4503,7 @@ enum LifecycleAction {
 /// timer runs: past `idle_sleep` the server hibernates, past the optional
 /// `idle_shutdown` (measured from the same empty start) it stops. Any
 /// player count above zero resets the clock.
-struct ServerLifecycleController {
+pub(crate) struct ServerLifecycleController {
     state: LifecycleState,
     idle_sleep: Duration,
     idle_shutdown: Option<Duration>,
@@ -4511,7 +4511,7 @@ struct ServerLifecycleController {
 }
 
 impl ServerLifecycleController {
-    fn new(idle_sleep_secs: u64, idle_shutdown_secs: Option<u64>) -> Self {
+    pub(crate) fn new(idle_sleep_secs: u64, idle_shutdown_secs: Option<u64>) -> Self {
         Self {
             state: LifecycleState::Running,
             idle_sleep: Duration::from_secs(idle_sleep_secs),
@@ -4520,7 +4520,7 @@ impl ServerLifecycleController {
         }
     }
 
-    fn state(&self) -> LifecycleState {
+    pub(crate) fn state(&self) -> LifecycleState {
         self.state
     }
 
@@ -4532,7 +4532,7 @@ impl ServerLifecycleController {
 
     /// Feed one observation of the online count. Call it once per tick or
     /// per supervisor pass; `now` is the caller's monotonic clock.
-    fn update(&mut self, now: Instant, online_players: usize) -> LifecycleAction {
+    pub(crate) fn update(&mut self, now: Instant, online_players: usize) -> LifecycleAction {
         if online_players > 0 {
             self.empty_since = None;
             if self.state == LifecycleState::Sleeping {
@@ -4564,7 +4564,7 @@ impl ServerLifecycleController {
     /// A login packet arrived (at the normal or the sleep listener). A
     /// non-whitelisted name is refused without waking anything; an
     /// authorized one pulls the world back up when sleeping.
-    fn on_incoming_login_attempt(
+    pub(crate) fn on_incoming_login_attempt(
         &mut self,
         _player_name: &str,
         whitelist_allowed: bool,
@@ -5358,7 +5358,7 @@ fn remote_control_loop(mut server: RemoteControlServer) {
 
 /// Boot the opt-in admin listener when `[remote_control]` resolves. A no-op
 /// otherwise, so a server without the table never opens a port.
-fn start_remote_control() {
+pub(crate) fn start_remote_control() {
     let Some(server) = remote_control_bind(operator_tables().remote_control.as_ref()) else {
         return;
     };
@@ -5396,7 +5396,7 @@ const SURVIVAL_MOD_ALLOWED_MEGU: &[&str] = &["audit", "status"];
 /// `xp`, `effect`, `op`, `deop`, `stop`, `save-all` — no item dupes and
 /// no world mutation from this role, ever. A leading `/` and extra
 /// arguments are accepted; comparison is case-insensitive.
-fn survival_mod_allows_command(cmd_name: &str) -> bool {
+pub(crate) fn survival_mod_allows_command(cmd_name: &str) -> bool {
     let cmd = cmd_name.trim().trim_start_matches('/').trim();
     let mut parts = cmd.split_whitespace();
     let Some(head) = parts.next() else {
@@ -5419,38 +5419,38 @@ fn survival_mod_allows_command(cmd_name: &str) -> bool {
 /// Persistent set of Survival Moderator player names — the zero-cheat
 /// moderation role, deliberately separate from Vanilla OP levels 0–4.
 /// Serializes as `{"players":[…]}` through the shared crate JSON codec.
-struct SurvivalModRegistry {
+pub(crate) struct SurvivalModRegistry {
     players: BTreeSet<String>,
 }
 
 impl SurvivalModRegistry {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             players: BTreeSet::new(),
         }
     }
 
-    fn add(&mut self, name: &str) -> bool {
+    pub(crate) fn add(&mut self, name: &str) -> bool {
         self.players.insert(name.to_string())
     }
 
-    fn remove(&mut self, name: &str) -> bool {
+    pub(crate) fn remove(&mut self, name: &str) -> bool {
         self.players.remove(name)
     }
 
-    fn contains(&self, name: &str) -> bool {
+    pub(crate) fn contains(&self, name: &str) -> bool {
         self.players.contains(name)
     }
 
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.players.len()
     }
 
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.players.is_empty()
     }
 
-    fn names(&self) -> impl Iterator<Item = &str> {
+    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
         self.players.iter().map(String::as_str)
     }
 
@@ -5478,13 +5478,13 @@ impl SurvivalModRegistry {
         Some(registry)
     }
 
-    fn save_json(&self, path: &std::path::Path) -> std::io::Result<()> {
+    pub(crate) fn save_json(&self, path: &std::path::Path) -> std::io::Result<()> {
         std::fs::write(path, self.to_json())
     }
 
     /// Missing file means an empty registry; a malformed one is an error
     /// the operator sees instead of a silently dropped roster.
-    fn load_json(path: &std::path::Path) -> std::io::Result<Self> {
+    pub(crate) fn load_json(path: &std::path::Path) -> std::io::Result<Self> {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -5504,21 +5504,21 @@ impl SurvivalModRegistry {
 // --------------------------------------------------- hub & worlds ----
 
 /// One `[servers]` row: a friendly name pointing at host:port.
-struct HubServerEntry {
-    host: String,
-    port: u16,
+pub(crate) struct HubServerEntry {
+    pub(crate) host: String,
+    pub(crate) port: u16,
 }
 
 /// The hub `[servers]` directory. On `/stop` or `/megu restart` the
 /// `fallback_server` names where online players are transferred before
 /// the socket drops — typically the hub itself.
-struct HubServerDirectory {
-    servers: BTreeMap<String, HubServerEntry>,
+pub(crate) struct HubServerDirectory {
+    pub(crate) servers: BTreeMap<String, HubServerEntry>,
     fallback_server: Option<String>,
 }
 
 impl HubServerDirectory {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             servers: BTreeMap::new(),
             fallback_server: None,
@@ -5527,7 +5527,7 @@ impl HubServerDirectory {
 
     /// Register or replace a server. Validation fails closed: bad names,
     /// bad hosts and port 0 are errors, never silently stored.
-    fn add_server(&mut self, name: &str, host: &str, port: u16) -> Result<(), String> {
+    pub(crate) fn add_server(&mut self, name: &str, host: &str, port: u16) -> Result<(), String> {
         if !valid_directory_name(name) {
             return Err(format!(
                 "server name {name:?} must be 1-32 of [a-z0-9_-]"
@@ -5550,7 +5550,7 @@ impl HubServerDirectory {
     }
 
     #[cfg(test)]
-    fn remove_server(&mut self, name: &str) -> bool {
+    pub(crate) fn remove_server(&mut self, name: &str) -> bool {
         let removed = self.servers.remove(name).is_some();
         if self.fallback_server.as_deref() == Some(name) {
             self.fallback_server = None;
@@ -5559,12 +5559,12 @@ impl HubServerDirectory {
     }
 
     /// `(host, port)` for a friendly name.
-    fn resolve(&self, name: &str) -> Option<(&str, u16)> {
+    pub(crate) fn resolve(&self, name: &str) -> Option<(&str, u16)> {
         self.servers.get(name).map(|e| (e.host.as_str(), e.port))
     }
 
     /// `(name, host, port)` players are transferred to on stop/restart.
-    fn fallback(&self) -> Option<(&str, &str, u16)> {
+    pub(crate) fn fallback(&self) -> Option<(&str, &str, u16)> {
         let name = self.fallback_server.as_deref()?;
         let (host, port) = self.resolve(name)?;
         Some((name, host, port))
@@ -5572,7 +5572,7 @@ impl HubServerDirectory {
 
     /// The fallback must reference a registered server — a typo here would
     /// otherwise only surface while players are being kicked.
-    fn set_fallback(&mut self, name: &str) -> Result<(), String> {
+    pub(crate) fn set_fallback(&mut self, name: &str) -> Result<(), String> {
         if !self.servers.contains_key(name) {
             return Err(format!("no server named {name:?} is registered"));
         }
@@ -5580,14 +5580,14 @@ impl HubServerDirectory {
         Ok(())
     }
 
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.servers.len()
     }
 }
 
 /// `[a-z0-9_-]{1,32}` — the friendly-name shape for `[servers]` rows and
 /// managed world ids alike.
-fn valid_directory_name(name: &str) -> bool {
+pub(crate) fn valid_directory_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 32
         && name
@@ -5620,7 +5620,7 @@ fn valid_remote_host(host: &str) -> bool {
 /// (`min_y`, `height`, ceiling, skylight), which is why the preset names both
 /// facts rather than only a terrain generator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WorldGenerator {
+pub(crate) enum WorldGenerator {
     Overworld,
     Flat,
     Void,
@@ -5632,7 +5632,7 @@ impl WorldGenerator {
     /// The `[[worlds]] generator` / `/world create <name> <generator>` spelling.
     /// One parser for both config producers; anything else is rejected by the
     /// caller with `WORLD_GENERATOR_USAGE`.
-    fn parse(name: &str) -> Option<Self> {
+    pub(crate) fn parse(name: &str) -> Option<Self> {
         match name {
             "overworld" => Some(Self::Overworld),
             "flat" => Some(Self::Flat),
@@ -5643,7 +5643,7 @@ impl WorldGenerator {
         }
     }
 
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Overworld => "overworld",
             Self::Flat => "flat",
@@ -5656,7 +5656,7 @@ impl WorldGenerator {
     /// The vanilla noise preset whose terrain this managed generator re-uses.
     /// `Flat`/`Void` answer the Overworld preset because their cells come from
     /// `custom_dim_state`, not from a noise field.
-    fn vanilla_preset(self) -> crate::worldgen::NoisePreset {
+    pub(crate) fn vanilla_preset(self) -> crate::worldgen::NoisePreset {
         match self {
             Self::Overworld | Self::Flat | Self::Void => crate::worldgen::NoisePreset::Overworld,
             Self::Nether => crate::worldgen::NoisePreset::Nether,
@@ -5666,16 +5666,16 @@ impl WorldGenerator {
 
     /// `true` when the dimension's terrain comes from a real noise generator,
     /// so it carries a seed worth installing (`Flat`/`Void` do not).
-    fn has_noise_generator(self) -> bool {
+    pub(crate) fn has_noise_generator(self) -> bool {
         !matches!(self, Self::Flat | Self::Void)
     }
 }
 
-const WORLD_GENERATOR_USAGE: &str = "overworld|flat|void|nether|end";
+pub(crate) const WORLD_GENERATOR_USAGE: &str = "overworld|flat|void|nether|end";
 
 /// The gamemode players land in when entering a managed world.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WorldGameMode {
+pub(crate) enum WorldGameMode {
     Survival,
     Creative,
     Adventure,
@@ -5685,7 +5685,7 @@ enum WorldGameMode {
 impl WorldGameMode {
     /// Vanilla `GameType.getId()`: the id the 0x22/0x38 packets carry and the
     /// value `Client.gm` stores.
-    fn vanilla_id(self) -> u8 {
+    pub(crate) fn vanilla_id(self) -> u8 {
         match self {
             Self::Survival => 0,
             Self::Creative => 1,
@@ -5696,7 +5696,7 @@ impl WorldGameMode {
 
     /// The `[[worlds]] gamemode` spelling, which is also the operator-facing
     /// name in `/world list` and `/world tp`.
-    fn parse(name: &str) -> Option<Self> {
+    pub(crate) fn parse(name: &str) -> Option<Self> {
         match name {
             "survival" => Some(Self::Survival),
             "creative" => Some(Self::Creative),
@@ -5706,7 +5706,7 @@ impl WorldGameMode {
         }
     }
 
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Survival => "survival",
             Self::Creative => "creative",
@@ -5719,24 +5719,24 @@ impl WorldGameMode {
 /// One `[[worlds]]` row. Worlds are plain dimensions on disk — the save
 /// layout is the standard Vanilla/NeoForge
 /// `dimensions/megu/<id>/region` tree, no custom format.
-struct ManagedWorld {
-    id: String,
-    generator: WorldGenerator,
+pub(crate) struct ManagedWorld {
+    pub(crate) id: String,
+    pub(crate) generator: WorldGenerator,
     /// The generator seed this world was configured with. `None` means "the
     /// live world seed", resolved at generation time (`managed_world_seed`),
     /// not snapshotted at parse time.
-    seed: Option<u64>,
+    pub(crate) seed: Option<u64>,
     /// Per-world PvP. `None` follows the live global `pvp` setting
     /// (`effective_pvp_enabled`), so `/megu policy`-style live changes keep
     /// applying to worlds that never opted out.
-    pvp: Option<bool>,
-    default_gamemode: WorldGameMode,
-    spawn: [f64; 3],
+    pub(crate) pvp: Option<bool>,
+    pub(crate) default_gamemode: WorldGameMode,
+    pub(crate) spawn: [f64; 3],
 }
 
 /// The seed a managed world's generator is installed with: its own explicit
 /// seed when configured, the live world seed otherwise.
-fn managed_world_seed(configured: Option<u64>) -> u64 {
+pub(crate) fn managed_world_seed(configured: Option<u64>) -> u64 {
     configured.unwrap_or_else(|| WORLD_SEED.load(Ordering::Relaxed))
 }
 
@@ -5746,7 +5746,7 @@ fn managed_world_seed(configured: Option<u64>) -> u64 {
 /// `dim_key` is the canonical dimension id (`"megu:farm"`), exactly what
 /// `DimId::dimension_id()` emits. Managed worlds are always registered under
 /// the `megu:` namespace, so that prefix is the only lookup shape.
-fn effective_pvp_enabled(dim_key: &str) -> bool {
+pub(crate) fn effective_pvp_enabled(dim_key: &str) -> bool {
     if let Some(id) = dim_key.strip_prefix("megu:") {
         let live = live_pvp_enabled();
         let worlds = managed_worlds()
@@ -5773,19 +5773,19 @@ impl ManagedWorld {
 }
 
 /// Declared extra worlds, keyed by id.
-struct MultiWorldRegistry {
-    worlds: BTreeMap<String, ManagedWorld>,
+pub(crate) struct MultiWorldRegistry {
+    pub(crate) worlds: BTreeMap<String, ManagedWorld>,
 }
 
 impl MultiWorldRegistry {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             worlds: BTreeMap::new(),
         }
     }
 
     /// Register a world. Duplicate or malformed ids are rejected.
-    fn add(&mut self, world: ManagedWorld) -> Result<(), String> {
+    pub(crate) fn add(&mut self, world: ManagedWorld) -> Result<(), String> {
         if !valid_directory_name(&world.id) {
             return Err(format!(
                 "world id {:?} must be 1-32 of [a-z0-9_-]",
@@ -5800,11 +5800,11 @@ impl MultiWorldRegistry {
     }
 
     #[cfg(test)]
-    fn remove(&mut self, id: &str) -> bool {
+    pub(crate) fn remove(&mut self, id: &str) -> bool {
         self.worlds.remove(id).is_some()
     }
 
-    fn get(&self, id: &str) -> Option<&ManagedWorld> {
+    pub(crate) fn get(&self, id: &str) -> Option<&ManagedWorld> {
         self.worlds.get(id)
     }
 
@@ -5813,7 +5813,7 @@ impl MultiWorldRegistry {
         self.worlds.len()
     }
 
-    fn iter(&self) -> impl Iterator<Item = &ManagedWorld> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &ManagedWorld> {
         self.worlds.values()
     }
 }
@@ -5822,23 +5822,23 @@ impl MultiWorldRegistry {
 
 /// Everything the one-screen `/megu status` and the startup summary need,
 /// gathered by the caller.
-struct OperatorStatusSummary {
-    tps: f64,
-    mspt_p50: f64,
-    mspt_p95: f64,
-    players_online: usize,
-    players_max: usize,
-    loaded_chunks: usize,
-    rss_mb: Option<u64>,
-    active_worlds: usize,
-    hub_servers: usize,
-    survival_mods: usize,
+pub(crate) struct OperatorStatusSummary {
+    pub(crate) tps: f64,
+    pub(crate) mspt_p50: f64,
+    pub(crate) mspt_p95: f64,
+    pub(crate) players_online: usize,
+    pub(crate) players_max: usize,
+    pub(crate) loaded_chunks: usize,
+    pub(crate) rss_mb: Option<u64>,
+    pub(crate) active_worlds: usize,
+    pub(crate) hub_servers: usize,
+    pub(crate) survival_mods: usize,
 }
 
 /// The one-screen operator summary: TPS, MSPT p50/p95, players, chunks,
 /// RSS, worlds, hub servers and the Survival-Mod count. Plain units, no
 /// internal vocabulary.
-fn format_operator_status_summary(s: &OperatorStatusSummary) -> String {
+pub(crate) fn format_operator_status_summary(s: &OperatorStatusSummary) -> String {
     let rss = memory_line(s.rss_mb);
     format!(
         "TPS: {:.1}   MSPT p50/p95: {:.1}/{:.1} ms\n\

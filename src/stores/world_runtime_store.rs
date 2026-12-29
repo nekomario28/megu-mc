@@ -10,7 +10,7 @@
 // coordinate-indexed tick registries behind a single resettable root so world
 // reload (`clear_all`) and test isolation (`WorldStateSnapshot`) can never leak
 // stale world state across sessions.
-
+use super::*;
 /// Ergonomic, zero-cost, lock-free accessors for `std::sync::atomic::Atomic*`
 /// scalars using `Ordering::Relaxed` (independent flags/counters on `Client`
 /// and `Mob` that have no cross-field critical section).
@@ -122,8 +122,8 @@ macro_rules! store_accessors {
     ($store_ty:ty, $lock_fn:ident; $( $vis:vis fn $fn_name:ident -> $field:ident : $ty:ty ; )*) => {
         $(
             #[inline]
-            $vis fn $fn_name() -> StoreGuard<'static, $store_ty, $ty> {
-                StoreGuard::new($lock_fn(), |s| &s.$field, |s| &mut s.$field)
+            $vis fn $fn_name() -> $crate::StoreGuard<'static, $store_ty, $ty> {
+                $crate::StoreGuard::new($lock_fn(), |s| &s.$field, |s| &mut s.$field)
             }
         )*
     };
@@ -157,7 +157,7 @@ impl<V> Default for EntityKeyMap<V> {
     }
 }
 
-enum ParsedEntityKey<'a> {
+pub(crate) enum ParsedEntityKey<'a> {
     Entity(i32),
     MobAttr(i32),
     Drop(i32),
@@ -166,7 +166,7 @@ enum ParsedEntityKey<'a> {
 }
 
 #[inline]
-fn parse_entity_key(key: &str) -> ParsedEntityKey<'_> {
+pub(crate) fn parse_entity_key(key: &str) -> ParsedEntityKey<'_> {
     if let Some(rest) = key.strip_prefix("e:m:") {
         if let Ok(eid) = rest.parse::<i32>() {
             return ParsedEntityKey::MobAttr(eid);
@@ -447,7 +447,7 @@ pub(crate) struct WorldRuntimeStore {
     pub(crate) furnace_due_queue: tick_queue::DueMachineQueue<DimBlockPos>,
 }
 
-static WORLD_RUNTIME: OnceLock<Mutex<WorldRuntimeStore>> = OnceLock::new();
+pub(crate) static WORLD_RUNTIME: OnceLock<Mutex<WorldRuntimeStore>> = OnceLock::new();
 
 #[inline]
 pub(crate) fn world_runtime() -> std::sync::MutexGuard<'static, WorldRuntimeStore> {

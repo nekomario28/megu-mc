@@ -22,9 +22,11 @@
 //!   [`SCHEMATIC_MAX_BLOCKS`], and every `state` index is validated against
 //!   the decoded palette before it lands in the result.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use megu_core::hash::crc32_ieee;
+use megu_core::nbt::{read_named, NbtString, Tag};
 use megu_core::zip_archive::{inflate_raw_rfc1951_with_consumed, ZipError};
 
 /// Maximum decompressed byte size of one schematic (16 MiB).
@@ -33,14 +35,6 @@ pub const SCHEMATIC_MAX_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
 pub const SCHEMATIC_MAX_BLOCKS: usize = 262_144;
 /// Maximum entries accepted in the `palette` list.
 pub const SCHEMATIC_MAX_PALETTE_ENTRIES: usize = 16_384;
-/// Nesting ceiling for the NBT walk (the root compound is depth 1).
-const NBT_MAX_DEPTH: usize = 64;
-/// Aggregate number of NBT values one parse may materialize. Bounded anyway
-/// by the decompression cap (~1.4 M tiny compounds per 16 MiB), the budget
-/// keeps a defensive ceiling that cannot be argued above by padding.
-const NBT_MAX_TAGS: usize = 4_000_000;
-/// One `TAG_String` may not exceed 32 KiB — real structure names are short.
-const NBT_MAX_STRING_BYTES: usize = 32 * 1024;
 
 /// One decoded palette entry: the block id plus its property map.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -398,203 +392,20 @@ fn gunzip(input: &[u8]) -> Result<Vec<u8>, SchematicError> {
 }
 
 // ---------------------------------------------------------------------------
-// Bounded NBT DOM reader
+// Bounded NBT DOM reader — delegates directly to `megu_core::nbt::read_named`
+// (single canonical binary NBT codec across the workspace).
 // ---------------------------------------------------------------------------
-
-#[derive(Clone, Debug, PartialEq)]
-enum Tag {
-    Byte(i8),
-    Short(i16),
-    Int(i32),
-    Long(i64),
-    Float(f32),
-    Double(f64),
-    ByteArray(Vec<u8>),
-    String(String),
-    List(Vec<Tag>),
-    Compound(Vec<(String, Tag)>),
-    IntArray(Vec<i32>),
-    LongArray(Vec<i64>),
-}
-
-struct NbtReader<'a> {
-    input: &'a [u8],
-    pos: usize,
-    depth: usize,
-    tags_left: usize,
-}
-
-impl<'a> NbtReader<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8], SchematicError> {
-        if self.input.len().saturating_sub(self.pos) < n {
-            return Err(SchematicError::Nbt("input truncated"));
-        }
-        let out = &self.input[self.pos..self.pos + n];
-        self.pos += n;
-        Ok(out)
-    }
-
-    fn fixed<const N: usize>(&mut self) -> Result<[u8; N], SchematicError> {
-        self.take(N)?
-            .try_into()
-            .map_err(|_| SchematicError::Nbt("input truncated"))
-    }
-
-    fn u8(&mut self) -> Result<u8, SchematicError> {
-        Ok(self.take(1)?[0])
-    }
-
-    fn u16(&mut self) -> Result<u16, SchematicError> {
-        Ok(u16::from_be_bytes(self.fixed::<2>()?))
-    }
-
-    fn i32(&mut self) -> Result<i32, SchematicError> {
-        Ok(i32::from_be_bytes(self.fixed::<4>()?))
-    }
-
-    fn i64(&mut self) -> Result<i64, SchematicError> {
-        Ok(i64::from_be_bytes(self.fixed::<8>()?))
-    }
-
-    fn string(&mut self) -> Result<String, SchematicError> {
-        let len = usize::from(self.u16()?);
-        if len > NBT_MAX_STRING_BYTES {
-            return Err(SchematicError::Nbt("string exceeds length cap"));
-        }
-        let bytes = self.take(len)?;
-        String::from_utf8(bytes.to_vec()).map_err(|_| SchematicError::Nbt("invalid UTF-8 string"))
-    }
-
-    /// Read one value payload of `tag`. Every value spends one unit of the
-    /// aggregate tag budget; containers recurse under the depth ceiling.
-    fn payload(&mut self, tag: u8) -> Result<Tag, SchematicError> {
-        if self.tags_left == 0 {
-            return Err(SchematicError::Nbt("tag budget exhausted"));
-        }
-        self.tags_left -= 1;
-        match tag {
-            1 => Ok(Tag::Byte(self.u8()? as i8)),
-            2 => Ok(Tag::Short(i16::from_be_bytes(self.fixed::<2>()?))),
-            3 => Ok(Tag::Int(self.i32()?)),
-            4 => Ok(Tag::Long(self.i64()?)),
-            5 => Ok(Tag::Float(f32::from_be_bytes(self.fixed::<4>()?))),
-            6 => Ok(Tag::Double(f64::from_be_bytes(self.fixed::<8>()?))),
-            7 => {
-                let len = self.array_len(tag)?;
-                Ok(Tag::ByteArray(self.take(len)?.to_vec()))
-            }
-            8 => Ok(Tag::String(self.string()?)),
-            9 => {
-                let elem = self.u8()?;
-                let len = self.array_len(tag)?;
-                if elem == 0 {
-                    if len != 0 {
-                        return Err(SchematicError::Nbt("list of TAG_End with elements"));
-                    }
-                    return Ok(Tag::List(Vec::new()));
-                }
-                if elem > 12 {
-                    return Err(SchematicError::Nbt("invalid list element tag"));
-                }
-                // Every element occupies at least one byte of input, so a
-                // declared length past the remaining input cannot decode.
-                if len > self.input.len().saturating_sub(self.pos) {
-                    return Err(SchematicError::Nbt("list length exceeds input"));
-                }
-                if self.depth >= NBT_MAX_DEPTH {
-                    return Err(SchematicError::Nbt("depth ceiling exceeded"));
-                }
-                self.depth += 1;
-                let mut items = Vec::with_capacity(len.min(1024));
-                for _ in 0..len {
-                    items.push(self.payload(elem)?);
-                }
-                self.depth -= 1;
-                Ok(Tag::List(items))
-            }
-            10 => {
-                if self.depth >= NBT_MAX_DEPTH {
-                    return Err(SchematicError::Nbt("depth ceiling exceeded"));
-                }
-                self.depth += 1;
-                let mut entries = Vec::new();
-                loop {
-                    let child = self.u8()?;
-                    if child == 0 {
-                        break;
-                    }
-                    if child > 12 {
-                        return Err(SchematicError::Nbt("invalid compound entry tag"));
-                    }
-                    let name = self.string()?;
-                    entries.push((name, self.payload(child)?));
-                }
-                self.depth -= 1;
-                Ok(Tag::Compound(entries))
-            }
-            11 => {
-                let len = self.array_len(tag)?;
-                let bytes = len
-                    .checked_mul(4)
-                    .ok_or(SchematicError::Nbt("int array length overflow"))?;
-                let raw = self.take(bytes)?;
-                Ok(Tag::IntArray(
-                    raw.as_chunks::<4>()
-                        .0
-                        .iter()
-                        .map(|&c| i32::from_be_bytes(c))
-                        .collect(),
-                ))
-            }
-            12 => {
-                let len = self.array_len(tag)?;
-                let bytes = len
-                    .checked_mul(8)
-                    .ok_or(SchematicError::Nbt("long array length overflow"))?;
-                let raw = self.take(bytes)?;
-                Ok(Tag::LongArray(
-                    raw.as_chunks::<8>()
-                        .0
-                        .iter()
-                        .map(|&c| i64::from_be_bytes(c))
-                        .collect(),
-                ))
-            }
-            _ => Err(SchematicError::Nbt("invalid tag id")),
-        }
-    }
-
-    fn array_len(&mut self, _tag: u8) -> Result<usize, SchematicError> {
-        let len = self.i32()?;
-        if len < 0 {
-            return Err(SchematicError::Nbt("negative length"));
-        }
-        let len = len as usize;
-        if len > self.input.len().saturating_sub(self.pos) {
-            return Err(SchematicError::Nbt("declared length exceeds input"));
-        }
-        Ok(len)
-    }
-}
 
 /// Read one named-root NBT document, requiring a `TAG_Compound` root and
 /// full input consumption.
-fn read_root_compound(input: &[u8]) -> Result<Vec<(String, Tag)>, SchematicError> {
-    let mut reader = NbtReader {
-        input,
-        pos: 0,
-        depth: 0,
-        tags_left: NBT_MAX_TAGS,
-    };
-    let root_tag = reader.u8()?;
-    if root_tag != 10 {
-        return Err(SchematicError::Malformed("root tag is not TAG_Compound"));
-    }
-    let _name = reader.string()?;
-    let root = reader.payload(root_tag)?;
-    if reader.pos != input.len() {
-        return Err(SchematicError::TrailingBytes);
-    }
+fn read_root_compound(input: &[u8]) -> Result<BTreeMap<NbtString, Tag>, SchematicError> {
+    let (_name, root) = read_named(input).map_err(|e| {
+        if e.contains("trailing") {
+            SchematicError::TrailingBytes
+        } else {
+            SchematicError::Nbt(e)
+        }
+    })?;
     match root {
         Tag::Compound(entries) => Ok(entries),
         _ => Err(SchematicError::Malformed("root tag is not TAG_Compound")),
@@ -605,11 +416,8 @@ fn read_root_compound(input: &[u8]) -> Result<Vec<(String, Tag)>, SchematicError
 // Structure extraction
 // ---------------------------------------------------------------------------
 
-fn find<'a>(entries: &'a [(String, Tag)], name: &str) -> Option<&'a Tag> {
-    entries
-        .iter()
-        .find(|(key, _)| key == name)
-        .map(|(_, tag)| tag)
+fn find<'a>(entries: &'a BTreeMap<NbtString, Tag>, name: &str) -> Option<&'a Tag> {
+    entries.get(&NbtString::text(name))
 }
 
 /// `size`/`pos` decode: `TAG_List` of three `TAG_Int` or a `TAG_IntArray`
@@ -617,7 +425,7 @@ fn find<'a>(entries: &'a [(String, Tag)], name: &str) -> Option<&'a Tag> {
 fn int3(tag: &Tag) -> Option<[i32; 3]> {
     match tag {
         Tag::IntArray(v) if v.len() == 3 => Some([v[0], v[1], v[2]]),
-        Tag::List(items) if items.len() == 3 => match (&items[0], &items[1], &items[2]) {
+        Tag::List(_, items) if items.len() == 3 => match (&items[0], &items[1], &items[2]) {
             (Tag::Int(x), Tag::Int(y), Tag::Int(z)) => Some([*x, *y, *z]),
             _ => None,
         },
@@ -625,17 +433,23 @@ fn int3(tag: &Tag) -> Option<[i32; 3]> {
     }
 }
 
+fn nbt_str(s: &NbtString) -> Result<String, SchematicError> {
+    s.to_utf8()
+        .map_err(|_| SchematicError::Nbt("invalid UTF-8 string"))
+}
+
 fn convert_nbt(tag: &Tag, path: &str, unsupported: &mut Vec<String>) -> SchematicNbt {
     match tag {
+        Tag::End => SchematicNbt::Byte(0),
         Tag::Byte(v) => SchematicNbt::Byte(*v),
         Tag::Short(v) => SchematicNbt::Short(*v),
         Tag::Int(v) => SchematicNbt::Int(*v),
         Tag::Long(v) => SchematicNbt::Long(*v),
-        Tag::Float(v) => SchematicNbt::Float(*v),
-        Tag::Double(v) => SchematicNbt::Double(*v),
+        Tag::Float(bits) => SchematicNbt::Float(f32::from_bits(*bits)),
+        Tag::Double(bits) => SchematicNbt::Double(f64::from_bits(*bits)),
         Tag::ByteArray(v) => SchematicNbt::ByteArray(v.clone()),
-        Tag::String(v) => SchematicNbt::String(v.clone()),
-        Tag::List(items) => {
+        Tag::String(v) => SchematicNbt::String(String::from_utf16_lossy(v.units())),
+        Tag::List(_, items) => {
             if items.is_empty() {
                 unsupported.push(format!("{path}: empty list element type is not recoverable"));
             }
@@ -651,10 +465,9 @@ fn convert_nbt(tag: &Tag, path: &str, unsupported: &mut Vec<String>) -> Schemati
             entries
                 .iter()
                 .map(|(name, item)| {
-                    (
-                        name.clone(),
-                        convert_nbt(item, &format!("{path}.{name}"), unsupported),
-                    )
+                    let key = String::from_utf16_lossy(name.units());
+                    let child = convert_nbt(item, &format!("{path}.{key}"), unsupported);
+                    (key, child)
                 })
                 .collect(),
         ),
@@ -684,7 +497,7 @@ pub fn parse_nbt_schematic(input: &[u8]) -> Result<SchematicStructure, Schematic
     }
 
     let palette_tag = find(&root, "palette").ok_or(SchematicError::MissingField("palette"))?;
-    let Tag::List(palette_entries) = palette_tag else {
+    let Tag::List(_, palette_entries) = palette_tag else {
         return Err(SchematicError::MissingField("palette"));
     };
     if palette_entries.len() > SCHEMATIC_MAX_PALETTE_ENTRIES {
@@ -698,19 +511,22 @@ pub fn parse_nbt_schematic(input: &[u8]) -> Result<SchematicStructure, Schematic
         let Some(Tag::String(raw_name)) = find(fields, "Name") else {
             return Err(SchematicError::MissingField("palette Name"));
         };
+        let raw_name = nbt_str(raw_name)?;
         let name = if raw_name.contains(':') {
-            raw_name.clone()
+            raw_name
         } else {
             format!("minecraft:{raw_name}")
         };
         let mut properties: Vec<(String, String)> = match find(fields, "Properties") {
-            Some(Tag::Compound(props)) => props
-                .iter()
-                .filter_map(|(key, value)| match value {
-                    Tag::String(v) => Some((key.clone(), v.clone())),
-                    _ => None,
-                })
-                .collect(),
+            Some(Tag::Compound(props)) => {
+                let mut out = Vec::with_capacity(props.len());
+                for (key, value) in props {
+                    if let Tag::String(v) = value {
+                        out.push((nbt_str(key)?, nbt_str(v)?));
+                    }
+                }
+                out
+            }
             Some(_) => return Err(SchematicError::MissingField("palette Properties")),
             None => Vec::new(),
         };
@@ -725,7 +541,7 @@ pub fn parse_nbt_schematic(input: &[u8]) -> Result<SchematicStructure, Schematic
     }
 
     let blocks_tag = find(&root, "blocks").ok_or(SchematicError::MissingField("blocks"))?;
-    let Tag::List(block_entries) = blocks_tag else {
+    let Tag::List(_, block_entries) = blocks_tag else {
         return Err(SchematicError::MissingField("blocks"));
     };
     if block_entries.len() > SCHEMATIC_MAX_BLOCKS {

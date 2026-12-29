@@ -1,5 +1,5 @@
 // Chunk residency, eviction tickets, and parked chunk archives.
-use super::*;
+pub(crate) use super::*;
 /// One sweep's eviction bounds: the most unticketed chunks it may unload and
 /// how many ticks a chunk keeps its residency after it was last covered by a
 /// player view window, the spawn ring, or a `/forceload` ticket.
