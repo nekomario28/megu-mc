@@ -4297,28 +4297,7 @@ fn dispense_kind_for(item: &str) -> DispenseKind {
 /// Routed directly into canonical `primed()` so `@e[type=minecraft:tnt]`,
 /// `/kill`, `/data`, and `primed_tick()` share one single source of truth.
 fn dispense_spawn_primed_tnt(dim: DimId, x: f64, y: f64, z: f64) {
-    let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
-    set_entity_dim(eid, dim);
-    primed()
-        .lock_unpoison()
-        .push(Primed {
-            eid,
-            x,
-            y,
-            z,
-            left: 80,
-        });
-    broadcast_simple_entity_spawn(dim, eid, "tnt", [x, y, z], [0.0, 0.0, 0.0], 80);
-    play_world_sound(
-        dim,
-        "entity.tnt.primed",
-        SOUND_SOURCE_BLOCKS,
-        x,
-        y,
-        z,
-        1.0,
-        1.0,
-    );
+    spawn_primed_tnt(dim, [x, y, z], [0.0, 0.0, 0.0], 80, true, None);
 }
 
 /// Write `remaining` back into the dispenser/dropper slot, removing it when
@@ -20573,9 +20552,6 @@ fn open_live_merchant(c: &Client, mob: &Mob) {
         open_live_menu(c, None, LiveMenu::Merchant(mob.eid, MerchantMenu::default()));
         return;
     }
-    if dim != DimId::Overworld {
-        return;
-    }
     // Bind a nearby workstation before the table opens: claiming it assigns
     // the site profession and its real trade rows. Unemployed and nitwit
     // villagers refuse to open a trade window (vanilla 1.21.1).
@@ -22183,6 +22159,8 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
         (inv, cursor)
     };
     let mut offer_changed = false;
+    let mut merchant_xp_orbs: Vec<i16> = Vec::new();
+    let mut merchant_sound: Option<&'static str> = None;
     let mut wear_anvil = false;
     let mut anvil_used = false;
     let mut brewing_changed = false;
@@ -22204,6 +22182,8 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
             if menu.input.0 != before { menu.selected_recipe = None; }
         }
         offer_changed |= fx.offer;
+        merchant_xp_orbs.extend(fx.merchant_xp_orbs);
+        if let Some(s) = fx.merchant_sound { merchant_sound = Some(s); }
         wear_anvil |= fx.wear_anvil;
         anvil_used |= fx.anvil_used;
         crafted_takes.extend(fx.crafted);
@@ -22217,6 +22197,8 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
         let mut drop_item = |stack: Stack| throw_from_player(c, stack);
         let fx = live_swap_clone_throw(c, session, slots, output_slot, &mut inventory, &mut cursor, slot, click, button, creative, selected, &mut drop_item);
         offer_changed |= fx.offer;
+        merchant_xp_orbs.extend(fx.merchant_xp_orbs);
+        if let Some(s) = fx.merchant_sound { merchant_sound = Some(s); }
         wear_anvil |= fx.wear_anvil;
         anvil_used |= fx.anvil_used;
         crafted_takes.extend(fx.crafted);
@@ -22227,6 +22209,8 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
     } else if click == ClickType::PickupAll {
         let fx = live_pickup_all_live(c, session, slots, output_slot, &mut inventory, &mut cursor, slot, button);
         offer_changed |= fx.offer;
+        merchant_xp_orbs.extend(fx.merchant_xp_orbs);
+        if let Some(s) = fx.merchant_sound { merchant_sound = Some(s); }
         wear_anvil |= fx.wear_anvil;
         anvil_used |= fx.anvil_used;
         crafted_takes.extend(fx.crafted);
@@ -22240,7 +22224,7 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
             if click == ClickType::QuickMove {
                 let mut trial = inventory.clone();
                 let mut remainder = result.clone();
-                if move_item_stack_to(&mut trial, &mut remainder, LIVE_PLAYER_SLOTS, true) {
+                if move_item_stack_to(&mut trial, &mut remainder, LIVE_PLAYER_SLOTS, true) && remainder.1 == 0 {
                     quick_move_inventory = Some(trial);
                     return true;
                 }
@@ -22253,6 +22237,8 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
         };
         let take = live_take_result_raw(c, session, &inventory, click == ClickType::QuickMove, &mut receive);
         offer_changed |= take.offer;
+        merchant_xp_orbs.extend(take.merchant_xp_orbs);
+        if let Some(s) = take.merchant_sound { merchant_sound = Some(s); }
         wear_anvil |= take.wear_anvil;
         anvil_used |= take.anvil_used;
         crafted_takes.extend(take.crafted.iter().cloned());
@@ -22633,8 +22619,13 @@ fn live_menu_click(c: &Client, window: u8, slot: i16, button: i8, mode: i64) {
         }
     }
     if offer_changed {
-        let (x, y, z, ..) = *c.pos_guard();
-        xp_spawn(x, y + 1.0, z, (3 + world_rng::next_u64() % 4) as i16);
+        let (dim, x, y, z, ..) = client_dim_pos(c);
+        for orb in merchant_xp_orbs {
+            if orb > 0 { xp_spawn_dim(dim, x, y + 0.5, z, orb); }
+        }
+        if let Some(snd) = merchant_sound {
+            play_world_sound(dim, snd, SOUND_SOURCE_NEUTRAL, x, y, z, 1.0, 1.0);
+        }
     }
 }
 
@@ -33032,7 +33023,8 @@ mod mega_scale_xp_tests {
         for i in 0..N {
             // A tight farm cluster: every award lands inside the one-block
             // merge query and the 1.6-block pickup reach.
-            xp_spawn(
+            xp_spawn_dim(
+                DimId::Overworld,
                 at.0 + (i % 4) as f64 * 0.1,
                 at.1,
                 at.2 + ((i / 4) % 4) as f64 * 0.1,
@@ -33148,8 +33140,8 @@ mod mega_scale_xp_tests {
         let _w = MegaXpWorld::take();
         let at = (0.0, 70.0, 0.0);
         let client = xp_client(881_001, at, 0, 20.0, DimId::Overworld, 0);
-        xp_spawn(at.0 + 1.0, at.1, at.2, 3);
-        xp_spawn(at.0 - 1.0, at.1, at.2, 3);
+        xp_spawn_dim(DimId::Overworld, at.0 + 1.0, at.1, at.2, 3);
+        xp_spawn_dim(DimId::Overworld, at.0 - 1.0, at.1, at.2, 3);
         drop_tick();
         assert_eq!(
             xps().lock_unpoison().len(),
@@ -33187,7 +33179,7 @@ mod mega_scale_xp_tests {
             // A live player in another dimension, at the same coordinates.
             xp_client(880_003, at, 0, 20.0, DimId::Nether, 0),
         ];
-        xp_spawn(at.0, at.1, at.2, 7);
+        xp_spawn_dim(DimId::Overworld, at.0, at.1, at.2, 7);
         for _ in 0..8 {
             drop_tick();
         }
@@ -33230,7 +33222,7 @@ mod mega_scale_xp_tests {
             .inv_guard()
             .insert(36, (name_to_item("diamond_pickaxe").unwrap(), 1, comps));
         // One orb worth exactly the seven points the take spends.
-        xp_spawn(at.0, at.1, at.2, 7);
+        xp_spawn_dim(DimId::Overworld, at.0, at.1, at.2, 7);
         assert_eq!(xps().lock_unpoison()[0].val, 7);
         drop_tick();
         assert!(
@@ -33262,7 +33254,7 @@ mod mega_scale_xp_tests {
         // A level past the range in which the bar and its next level both fit in
         // an `i32` is what `add_player_xp_points` refuses.
         let client = xp_client(883_001, at, 0, 20.0, DimId::Overworld, i32::MAX);
-        xp_spawn(at.0, at.1, at.2, 7);
+        xp_spawn_dim(DimId::Overworld, at.0, at.1, at.2, 7);
         drop_tick();
         assert_eq!(
             xps().lock_unpoison().len(),

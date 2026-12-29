@@ -395,17 +395,14 @@ fn try_use_block_family(
         }
         set_block_dim(dim, x, y, z, 0);
         note_block_update_dim(dim, x, y, z, 0);
-        let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
-        primed().lock_unpoison().push(Primed {
-            eid,
-            x: cx,
-            y: f64::from(y) + 0.5,
-            z: cz,
-            left: server_ticks(TNT_FUSE_GT) as i32,
-        });
-        play_world_sound(dim, "entity.tnt.primed", SOUND_SOURCE_BLOCKS, cx, cy, cz, 1.0, 1.0);
-        // `TntBlock.prime` -> `gameEvent(GameEvent.PRIME_FUSE, pos)`.
-        emit_game_event(dim, "prime_fuse", x, y, z);
+        let _ = spawn_primed_tnt(
+            dim,
+            [cx, f64::from(y), cz],
+            [0.0, 0.2, 0.0],
+            server_ticks(TNT_FUSE_GT) as i32,
+            true,
+            Some([x, y, z]),
+        );
         if held_name == Some("fire_charge") {
             consume_one_held_item(me, held_slot);
         } else if !creative {

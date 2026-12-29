@@ -5,7 +5,7 @@ import argparse
 from typing import Sequence
 
 from .autofix import compute_test_map, run_fix, run_ship
-from .cargo_ops import run_cargo_check, run_cargo_test, run_client_qa
+from .cargo_ops import run_cargo_check, run_cargo_test, run_client_qa, run_survival_qa
 from .extract_v2 import format_preflight_report, preflight_extract
 from .gate import detect_changed_files, run_gate
 from .index import compute_extract_plan, load_or_update_index, locate_symbols, slice_target
@@ -76,6 +76,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_cqa.add_argument("--live", action="store_true")
     p_cqa.add_argument("--e2e", action="store_true")
     p_cqa.add_argument("--profile", choices=["dev-fast", "dev-iter"], default="dev-fast")
+
+    p_sqa = sub.add_parser("survival-qa", help="End-to-end 7-act Survival playthrough detector (mining, stations, villager, combat, portals, dragon, audio)")
+    p_sqa.add_argument("--profile", choices=["dev-fast", "dev-iter"], default="dev-fast")
+    p_sqa.add_argument("--acts", default=None)
+    p_sqa.add_argument("--json", action="store_true")
+    p_sqa.add_argument("--timeout", type=float, default=None)
 
     p_gate = sub.add_parser("gate", help="Diff-aware or full verification gate (10 parallel audits + 2-phase 0-warn builds + tests + parity + QA)")
     p_gate.add_argument("--changed", action="store_true", help="Auto-detect affected crates & test filters from git diff")
@@ -197,6 +203,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     if sc == "client-qa":
         return run_client_qa(live=args.live, e2e=args.e2e, profile=args.profile)
+    if sc == "survival-qa":
+        return run_survival_qa(
+            profile=args.profile,
+            acts=args.acts,
+            as_json=args.json,
+            timeout_s=args.timeout,
+        )
     if sc == "gate":
         return run_gate(
             changed=args.changed,

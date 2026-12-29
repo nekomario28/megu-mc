@@ -430,3 +430,43 @@ def run_client_qa(live: bool = False, e2e: bool = False, profile: str = "dev-fas
                     print(line)
 
     return 0 if all_ok else 1
+
+
+def run_survival_qa(
+    profile: str = "dev-fast",
+    acts: str | None = None,
+    as_json: bool = False,
+    timeout_s: float | None = None,
+) -> int:
+    """Build megu incrementally via cargo_env() and run tools/survival_playthrough_qa.py."""
+    env = cargo_env()
+    server_bin = Path(env["CARGO_TARGET_DIR"]) / profile / "megu"
+    rc, out, dt = run_cargo_offline(
+        ["cargo", "build", "--profile", profile, "--offline", "--bin", "megu"],
+        600,
+        env,
+    )
+    if rc != 0 or not server_bin.is_file():
+        print(f"SURVIVAL_QA [build:megu]: FAIL rc={rc} ({dt:.1f}s)", file=sys.stderr if as_json else sys.stdout)
+        for line in out.splitlines()[-15:]:
+            print(line, file=sys.stderr if as_json else sys.stdout)
+        return 1
+    if not as_json:
+        print(f"SURVIVAL_QA [build:megu]: OK ({dt:.1f}s)")
+
+    script = ROOT / "tools" / "survival_playthrough_qa.py"
+    if not script.is_file():
+        print("SURVIVAL_QA: MISSING tools/survival_playthrough_qa.py")
+        return 1
+
+    cmd = ["python3", str(script), "--server-bin", str(server_bin)]
+    if acts:
+        cmd.extend(["--acts", acts])
+    if as_json:
+        cmd.append("--json")
+    if timeout_s is not None:
+        cmd.extend(["--timeout", str(timeout_s)])
+    rc, out, _dt = run_cmd_timed(cmd, 300, env)
+    if out:
+        print(out, end="" if out.endswith("\n") else "\n")
+    return rc

@@ -1724,6 +1724,7 @@ fn drag_paint_click(me: &Client, slot: i16, button: i32) {
 struct LiveSlotEffects {
     brewing: bool, crafter: bool, container: bool, horse: Option<(i32, Stack)>,
     offer: bool, wear_anvil: bool, anvil_used: bool, crafted: Vec<Stack>,
+    merchant_xp_orbs: Vec<i16>, merchant_sound: Option<&'static str>,
 }
 fn live_slot_update<R>(
     session: &mut LiveMenuSession, slot: i16, slots: i16, fx: &mut LiveSlotEffects,
@@ -1848,7 +1849,7 @@ fn live_result_preview(c: &Client, session: &mut LiveMenuSession) -> Stack {
 struct LiveResultTake {
     output: Option<Stack>, inventory: Option<SlotMap>, offer: bool,
     wear_anvil: bool, anvil_used: bool, grind_xp: i64, carto_state: Option<MapState>,
-    crafted: Vec<Stack>,
+    crafted: Vec<Stack>, merchant_xp_orbs: Vec<i16>, merchant_sound: Option<&'static str>,
 }
 fn live_take_result_raw(
     c: &Client, session: &mut LiveMenuSession, inventory: &SlotMap,
@@ -1928,26 +1929,53 @@ fn live_take_result_raw(
             }
         }
         LiveMenu::Merchant(id, menu) => {
-            let mut traders = live_wandering_traders().lock_unpoison();
             let items = MerchantItems(&merchant_item_comps);
-            let result = if let Some(trader) = traders.get_mut(id) {
-                menu.active_offer(&trader.offers, &items).and_then(|index| {
-                    let offer = &mut trader.offers[index];
-                    if trader.customer != Some(c.uuid) || !receive(&offer.result) { return None; }
-                    offer.take(&mut menu.payments, &items).ok()?;
-                    Some(offer.result.clone())
-                })
+            let mut traders = live_wandering_traders().lock_unpoison();
+            let (mut trial, mut first_item, mut last_result) = (inventory.clone(), None, None);
+            let try_fit = |t: &SlotMap, res: &Stack, first: Option<i64>| -> Option<SlotMap> {
+                if first.is_some_and(|want| res.0 != want) { return None; }
+                let (mut next, mut rem) = (t.clone(), res.clone());
+                (move_item_stack_to(&mut next, &mut rem, LIVE_PLAYER_SLOTS, true) && rem.1 == 0).then_some(next)
+            };
+            let is_trader = if let Some(trader) = traders.get_mut(id) {
+                if trader.customer == Some(c.uuid) {
+                    while let Some(index) = menu.active_offer(&trader.offers, &items) {
+                        let next_trial = if quick_move {
+                            let Some(next) = try_fit(&trial, &trader.offers[index].result, first_item) else { break; };
+                            Some(next)
+                        } else if receive(&trader.offers[index].result) { None } else { break; };
+                        let offer = &mut trader.offers[index];
+                        if offer.take(&mut menu.payments, &items).is_err() { break; }
+                        let taken = offer.result.clone();
+                        if offer.xp_reward > 0 { out.merchant_xp_orbs.push((3 + world_rng::next_u64() % 4) as i16); }
+                        first_item = Some(taken.0); last_result = Some(taken);
+                        if let Some(next) = next_trial { trial = next; } else { break; }
+                    }
+                }
+                true
             } else {
                 drop(traders);
                 let mut villagers = live_villagers().lock_unpoison();
-                villagers.get_mut(id).and_then(|villager| {
-                    let index = menu.active_offer(&villager.offers, &items)?;
-                    receive(&villager.offers[index].result).then_some(())?;
-                    villager.trade(c.uuid, menu, &items).map(|trade| trade.result)
-                })
+                if let Some(villager) = villagers.get_mut(id) {
+                    while let Some(index) = menu.active_offer(&villager.offers, &items) {
+                        let next_trial = if quick_move {
+                            let Some(next) = try_fit(&trial, &villager.offers[index].result, first_item) else { break; };
+                            Some(next)
+                        } else if receive(&villager.offers[index].result) { None } else { break; };
+                        let Some(trade) = villager.trade(c.uuid, menu, &items) else { break; };
+                        // `Villager::reward_trade_xp` already queues the dimensional XP orb in `live_pending_trade_orbs()`.
+                        first_item = Some(trade.result.0); last_result = Some(trade.result);
+                        if let Some(next) = next_trial { trial = next; } else { break; }
+                    }
+                }
+                false
             };
-            out.offer = result.is_some();
-            out.output = result;
+            if last_result.is_some() {
+                if quick_move { out.inventory = Some(trial); }
+                out.offer = true;
+                out.merchant_sound = Some(if is_trader { "entity.wandering_trader.yes" } else { "entity.villager.yes" });
+            }
+            out.output = last_result;
         }
         _ => {}
     }
@@ -1976,6 +2004,8 @@ fn take_live_result_into_effects(
     fx.wear_anvil |= take.wear_anvil;
     fx.anvil_used |= take.anvil_used;
     fx.crafted.extend(take.crafted.iter().cloned());
+    fx.merchant_xp_orbs.extend(take.merchant_xp_orbs);
+    if take.merchant_sound.is_some() { fx.merchant_sound = take.merchant_sound; }
     apply_live_result_world(c, session, take.grind_xp, take.carto_state.as_ref());
     take.output
 }

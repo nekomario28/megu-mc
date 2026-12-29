@@ -8804,29 +8804,7 @@ fn ignite_block_from_burning_projectile(
     if reg.name_of(st) == "minecraft:tnt" {
         if set_block_if_dim(dim, x, y, z, 0, Some(st)) {
             note_block_update_dim(dim, x, y, z, 0);
-            let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
-            primed()
-                .lock_unpoison()
-                .push(Primed {
-                    eid,
-                    x: f64::from(x) + 0.5,
-                    y: f64::from(y),
-                    z: f64::from(z) + 0.5,
-                    left: server_ticks(TNT_FUSE_GT) as i32,
-                });
-            set_entity_dim(eid, dim);
-            play_world_sound(
-                dim,
-                "entity.tnt.primed",
-                SOUND_SOURCE_BLOCKS,
-                f64::from(x) + 0.5,
-                f64::from(y),
-                f64::from(z) + 0.5,
-                1.0,
-                1.0,
-            );
-            // `TntBlock.onProjectileHit` -> `prime` -> `gameEvent(PRIME_FUSE)`.
-            emit_game_event(dim, "prime_fuse", x, y, z);
+            let _ = spawn_primed_tnt(dim, [f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5], [0.0, 0.2, 0.0], server_ticks(TNT_FUSE_GT) as i32, true, Some([x, y, z]));
             return true;
         }
         return false;
@@ -13865,13 +13843,37 @@ fn end_dragon_fight_tick() {
 /// `remove_live_mob` hook: a dying End crystal leaves the fight's healing
 /// linkage and, while the ritual is restoring pillars, the rim set.
 fn end_dragon_fight_crystal_destroyed(x: f64, y: f64, z: f64) {
-    let mut slot = end_dragon_fight().lock_unpoison();
-    if let Some(fight) = slot.as_mut() {
+    let linked_damage = {
+        let mut slot = end_dragon_fight().lock_unpoison();
+        let Some(fight) = slot.as_mut() else {
+            return;
+        };
+        let hp_before = fight.controller.dragon_hp();
         fight.controller.on_end_crystal_destroyed([
             x.floor() as i32,
             y.floor() as i32,
             z.floor() as i32,
         ]);
+        (hp_before - fight.controller.dragon_hp()).max(0.0)
+    };
+    if linked_damage <= 0.0 {
+        return;
+    }
+    let dragon = {
+        let mobs = mobs().lock_unpoison();
+        mobs.iter()
+            .find(|mob| mob.dim == DimId::End && etype_is(mob.etype, "ender_dragon"))
+            .cloned()
+    };
+    if let Some(dragon) = dragon {
+        let source = DamageSource::new("explosion");
+        let _ = apply_mob_damage(
+            &dragon,
+            linked_damage,
+            &source,
+            None,
+            MobDeathMode::Kill(MobLootCredit::MemoryOnly),
+        );
     }
 }
 
@@ -21522,30 +21524,7 @@ fn commit_live_redstone_effects(
         // `TntBlock.explode`: the cell is already air (the staged write
         // committed above); spawn `PrimedTnt(level, x+0.5, y, z+0.5, null)`,
         // play `entity.tnt.primed`, and key the entity to this dimension.
-        let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
-        primed()
-            .lock_unpoison()
-            .push(Primed {
-                eid,
-                x: f64::from(x) + 0.5,
-                y: f64::from(y),
-                z: f64::from(z) + 0.5,
-                left: server_ticks(TNT_FUSE_GT) as i32,
-            });
-        set_entity_dim(eid, dim);
-        play_world_sound(
-            dim,
-            "entity.tnt.primed",
-            SOUND_SOURCE_BLOCKS,
-            f64::from(x) + 0.5,
-            f64::from(y),
-            f64::from(z) + 0.5,
-            1.0,
-            1.0,
-        );
-        // `TntBlock.prime` -> `gameEvent(GameEvent.PRIME_FUSE, pos)`, the
-        // vibration frequency 10 row.
-        emit_game_event(dim, "prime_fuse", x, y, z);
+        let _ = spawn_primed_tnt(dim, [f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5], [0.0, 0.2, 0.0], server_ticks(TNT_FUSE_GT) as i32, true, Some([x, y, z]));
     }
     for RsPos(x, y, z) in note_blocks {
         if note_block_play_effect_dim(dim, (x, y, z)) {

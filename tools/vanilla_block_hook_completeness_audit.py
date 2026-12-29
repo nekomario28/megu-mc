@@ -65,6 +65,16 @@ import sys
 import zipfile
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+SOURCE_ROOTS = (
+    "src",
+    "core/src",
+    "sim/src",
+    "state-store/src",
+    "server-net/src",
+    "server-files/src",
+    "redstone/src",
+    "command/src",
+)
 MANIFEST_REL = "assets/vanilla_block_hook_inventory_1211.json"
 SCHEMA = "megu-vanilla-block-hook-inventory/1"
 MC_VERSION = "1.21.1"
@@ -510,13 +520,15 @@ def production_code(text, guard):
 
 
 class Sources:
-    """Live production ``src/`` text, keyed by repository-relative path."""
+    """Live production source text across workspace crates, keyed by repo-relative path."""
 
     def __init__(self, root, guard):
         self.root = Path(root)
         self.code = {}
-        base = self.root / "src"
-        if base.is_dir():
+        for relative in SOURCE_ROOTS:
+            base = self.root / relative
+            if not base.is_dir():
+                continue
             for path in sorted(base.rglob("*.rs")):
                 try:
                     raw = path.read_text(encoding="utf-8", errors="replace")

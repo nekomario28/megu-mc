@@ -518,23 +518,30 @@ mod w50_p8_parity_tests {
         let (client, mut receiver) = crate::effect_tests::client_pair_with_eid(50_079);
         let client = Arc::new(client);
         client.gm.set(0);
+        *client.pos_guard() = (f64::from(x) + 0.5, f64::from(y), f64::from(z) + 2.5, 0.0, 0.0, true);
         client
             .inv_guard()
             .insert(36, (flint, 1, Vec::new()));
+        clients().lock_unpoison().push(Arc::clone(&client));
         let primed_before = primed().lock_unpoison().len();
 
         let handled = try_use_block_family(&client, DimId::Overworld, (x, y, z), clicked, 0, 3);
+        clients().lock_unpoison().remove_by_eid(client.eid);
         let after_block = block_at_dim(DimId::Overworld, x, y, z);
         let slot_after = client
             .inv_guard()
             .get(&36)
             .cloned();
         let primed_after = primed().lock_unpoison().len();
+        let spawned_eid = primed().lock_unpoison().last().map(|p| p.eid);
 
         set_block_dim(DimId::Overworld, x, y, z, prev);
         primed()
             .lock_unpoison()
             .truncate(primed_before);
+        if let Some(eid) = spawned_eid {
+            clear_entity_dim(eid);
+        }
 
         let packets = drain_packets(&mut receiver);
         assert!(handled, "TNT flint_and_steel right-click must be handled");
@@ -543,6 +550,10 @@ mod w50_p8_parity_tests {
             primed_after,
             primed_before + 1,
             "primed TNT entity must spawn"
+        );
+        assert!(
+            packets.iter().any(|(id, _)| *id == 0x01),
+            "S2C_ADD_ENTITY (0x01) must broadcast for primed TNT"
         );
         let st = slot_after.expect("flint_and_steel remains in hotbar slot 36");
         assert_eq!(
@@ -553,6 +564,111 @@ mod w50_p8_parity_tests {
         assert!(
             packets.iter().any(|(id, _)| *id == 0x15),
             "S2C_CONTAINER_SET_SLOT (0x15) must sync damaged flint_and_steel to client"
+        );
+    }
+
+    #[cfg(megu_vanilla_data)]
+    #[test]
+    fn tnt_flint_and_steel_in_nether_sets_dim_and_broadcasts_spawn() {
+        let _guard = world_guard();
+        let Some(reg) = breg() else { return };
+        let Some(flint) = name_to_item("flint_and_steel") else {
+            return;
+        };
+        let (x, y, z) = (41_132, 64, 41_132);
+        let prev = block_at_dim(DimId::Nether, x, y, z);
+        let tnt = reg.state_of("minecraft:tnt", None);
+        set_block_dim(DimId::Nether, x, y, z, tnt);
+        let clicked = block_at_dim(DimId::Nether, x, y, z);
+
+        let (client, mut receiver) = crate::effect_tests::client_pair_with_eid(50_081);
+        let client = Arc::new(client);
+        client.gm.set(0);
+        *client.dim_guard() = DimId::Nether;
+        *client.pos_guard() = (f64::from(x) + 0.5, f64::from(y), f64::from(z) + 2.5, 0.0, 0.0, true);
+        client.inv_guard().insert(36, (flint, 1, Vec::new()));
+        clients().lock_unpoison().push(Arc::clone(&client));
+        let primed_before = primed().lock_unpoison().len();
+
+        let handled = try_use_block_family(&client, DimId::Nether, (x, y, z), clicked, 0, 3);
+        clients().lock_unpoison().remove_by_eid(client.eid);
+        let spawned = primed().lock_unpoison().get(primed_before).copied();
+        let spawned_dim = spawned.map(|p| entity_dim_of(p.eid));
+
+        set_block_dim(DimId::Nether, x, y, z, prev);
+        primed().lock_unpoison().truncate(primed_before);
+        if let Some(p) = spawned {
+            clear_entity_dim(p.eid);
+        }
+
+        let packets = drain_packets(&mut receiver);
+        assert!(handled, "Nether TNT flint_and_steel right-click must be handled");
+        assert_eq!(spawned_dim, Some(DimId::Nether), "primed TNT must inherit Nether dimension");
+        assert!(
+            packets.iter().any(|(id, _)| *id == 0x01),
+            "S2C_ADD_ENTITY (0x01) must broadcast for Nether primed TNT"
+        );
+    }
+
+    #[test]
+    fn end_crystal_linked_destruction_damages_live_ender_dragon() {
+        let _guard = world_guard();
+        let old_fight = end_dragon_fight().lock_unpoison().take();
+        let mut controller = EndDragonFightController::new(1234, 64);
+        let init_events = controller.ensure_dragon_fight_initialized();
+        let crystal_anchor = init_events
+            .into_iter()
+            .find_map(|ev| match ev {
+                EndDragonFightEvent::MaterializeCrystal { position } => Some(position),
+                _ => None,
+            })
+            .expect("initial fight must materialize at least one pillar crystal");
+        let Some(dragon) = insert_live_mob_entity(
+            31,
+            DimId::End,
+            (crystal_anchor[0], crystal_anchor[1], crystal_anchor[2], 0.0, 0.0),
+            200.0,
+            None,
+        ) else {
+            *end_dragon_fight().lock_unpoison() = old_fight;
+            return;
+        };
+        let mut linked = false;
+        for _ in 0..200 {
+            if controller
+                .tick(crystal_anchor)
+                .iter()
+                .any(|ev| matches!(ev, EndDragonFightEvent::CrystalBeam { .. }))
+            {
+                linked = true;
+                break;
+            }
+        }
+        assert!(linked, "dragon hovering at crystal anchor must establish healing beam");
+        *end_dragon_fight().lock_unpoison() = Some(LiveDragonFight {
+            controller,
+            kills: 0,
+            portal_open: false,
+        });
+
+        end_dragon_fight_crystal_destroyed(
+            crystal_anchor[0],
+            crystal_anchor[1],
+            crystal_anchor[2],
+        );
+        let dragon_hp_after = *dragon.hp.lock_unpoison();
+        let controller_hp_after = end_dragon_fight()
+            .lock_unpoison()
+            .as_ref()
+            .map(|f| f.controller.dragon_hp());
+
+        *end_dragon_fight().lock_unpoison() = old_fight;
+        let _ = remove_live_mob(dragon.eid);
+
+        assert_eq!(controller_hp_after, Some(190.0));
+        assert!(
+            (dragon_hp_after - 190.0).abs() < 1e-4,
+            "destroying linked End crystal must deal 10.0 damage to live Ender Dragon, got {dragon_hp_after}"
         );
     }
 

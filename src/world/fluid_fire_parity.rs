@@ -621,28 +621,14 @@ fn fire_write(reg: &BReg, dim: DimId, x: i32, y: i32, z: i32, state: u32) {
 }
 
 fn fire_prime_tnt(dim: DimId, x: i32, y: i32, z: i32) {
-    let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
-    primed()
-        .lock_unpoison()
-        .push(Primed {
-            eid,
-            x: f64::from(x) + 0.5,
-            y: f64::from(y),
-            z: f64::from(z) + 0.5,
-            left: server_ticks(TNT_FUSE_GT) as i32,
-        });
-    set_entity_dim(eid, dim);
-    play_world_sound(
+    let _ = spawn_primed_tnt(
         dim,
-        "entity.tnt.primed",
-        SOUND_SOURCE_BLOCKS,
-        f64::from(x) + 0.5,
-        f64::from(y),
-        f64::from(z) + 0.5,
-        1.0,
-        1.0,
+        [f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5],
+        [0.0, 0.2, 0.0],
+        server_ticks(TNT_FUSE_GT) as i32,
+        true,
+        Some([x, y, z]),
     );
-    emit_game_event(dim, "prime_fuse", x, y, z);
 }
 
 /// `FireBlock.checkBurnOut`: the outer burn roll always consumes one

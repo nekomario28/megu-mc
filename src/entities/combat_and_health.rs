@@ -64,6 +64,15 @@ pub(crate) struct Primed {
 pub(crate) fn primed() -> &'static Mutex<Vec<Primed>> {
     &world_entities().primed
 }
+pub(crate) fn spawn_primed_tnt(dim: DimId, pos: [f64; 3], velocity: [f64; 3], fuse_ticks: i32, play_sound: bool, emit_event: Option<[i32; 3]>) -> i32 {
+    let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
+    set_entity_dim(eid, dim);
+    primed().lock_unpoison().push(Primed { eid, x: pos[0], y: pos[1], z: pos[2], left: fuse_ticks });
+    broadcast_simple_entity_spawn(dim, eid, "tnt", pos, velocity, i64::from(fuse_ticks.max(0)));
+    if play_sound { play_world_sound(dim, "entity.tnt.primed", SOUND_SOURCE_BLOCKS, pos[0], pos[1], pos[2], 1.0, 1.0); }
+    if let Some([ex, ey, ez]) = emit_event { emit_game_event(dim, "prime_fuse", ex, ey, ez); }
+    eid
+}
 
 pub struct Bobber {
     pub(crate) eid: i32,
@@ -536,12 +545,6 @@ pub(crate) fn xp_spawn_owned_dim(
     owner: xp_orbs::PlayerId,
 ) -> i32 {
     xp_award_dim(dim, x, y, z, amount, Some(owner))
-}
-
-/// `xp_spawn` for callers that predate per-entity dimensions: the orb lands in
-/// the Overworld, the dimension they always assumed.
-pub(crate) fn xp_spawn(x: f64, y: f64, z: f64, val: i16) -> i32 {
-    xp_spawn_dim(DimId::Overworld, x, y, z, val)
 }
 
 /// Retired seam. Fresh orbs used to collapse here once the pool outgrew a floor,
@@ -6323,25 +6326,7 @@ pub(crate) fn arrow_tick() {
                     {
                         set_block_dim(adim, cell[0], cell[1], cell[2], 0);
                         note_block_update_dim(adim, cell[0], cell[1], cell[2], 0);
-                        let teid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
-                        primed().lock_unpoison().push(Primed {
-                            eid: teid,
-                            x: f64::from(cell[0]) + 0.5,
-                            y: f64::from(cell[1]),
-                            z: f64::from(cell[2]) + 0.5,
-                            left: server_ticks(TNT_FUSE_GT) as i32,
-                        });
-                        set_entity_dim(teid, adim);
-                        play_world_sound(
-                            adim,
-                            "entity.tnt.primed",
-                            SOUND_SOURCE_BLOCKS,
-                            f64::from(cell[0]) + 0.5,
-                            f64::from(cell[1]),
-                            f64::from(cell[2]) + 0.5,
-                            1.0,
-                            1.0,
-                        );
+                        let _ = spawn_primed_tnt(adim, [f64::from(cell[0]) + 0.5, f64::from(cell[1]), f64::from(cell[2]) + 0.5], [0.0, 0.2, 0.0], server_ticks(TNT_FUSE_GT) as i32, true, None);
                         a.ttl = 0;
                         break;
                     }
@@ -7231,17 +7216,9 @@ pub(crate) fn apply_blast_slice(dim: DimId, base: [i32; 3], removals: &[BlastRem
         ));
     }
     for [tx, ty, tz] in primed_new {
-        let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
         let jitter = ((tx.wrapping_mul(31) ^ tz.wrapping_mul(17) ^ ty) & 0x3ff) as u64;
-        primed().lock_unpoison().push(Primed {
-            eid,
-            x: tx as f64 + 0.5,
-            y: ty as f64,
-            z: tz as f64 + 0.5,
-            left: chain_fuse_left(jitter) as i32,
-        });
         // A chained TNT stays in the dimension its block was destroyed in.
-        set_entity_dim(eid, dim);
+        let _ = spawn_primed_tnt(dim, [tx as f64 + 0.5, ty as f64, tz as f64 + 0.5], [0.0, 0.2, 0.0], chain_fuse_left(jitter) as i32, false, None);
     }
     // One item entity per full stack, at the first destroyed cell of its
     // item, instead of one entity per block.
@@ -15345,8 +15322,7 @@ mod dim_entity_pure_tests {
         assert_eq!(entity_dim_of(eid), DimId::Nether);
         let eid = xp_spawn_dim(DimId::from_raw(3), 1.0, 60.0, 1.0, 7);
         assert_eq!(entity_dim_of(eid), DimId::from_raw(3));
-        // The compatibility wrapper keeps landing orbs in the Overworld.
-        let eid = xp_spawn(1.0, 60.0, 1.0, 7);
+        let eid = xp_spawn_dim(DimId::Overworld, 1.0, 60.0, 1.0, 7);
         assert_eq!(entity_dim_of(eid), DimId::Overworld);
         assert!(entity_dims().read_unpoison()
             .get(&eid)

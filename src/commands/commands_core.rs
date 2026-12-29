@@ -14327,14 +14327,12 @@ fn run_command_ctx(ctx: &CmdCtx, msg: &str, s: &mut Option<&Client>) -> String {
             };
             let dim = cmd_dim(ctx);
             if etype == 106 {
-                let eid = NEXT_EID.fetch_add(1, Ordering::SeqCst);
-                set_entity_dim(eid, dim);
                 let fuse = nbt
                     .as_ref()
                     .and_then(|tag| tag.get("fuse").or_else(|| tag.get("Fuse")))
                     .and_then(data_nbt_f64)
                     .map_or(TNT_FUSE_GT, |v| v.max(0.0) as u64);
-                primed().lock_unpoison().push(Primed { eid, x, y, z, left: server_ticks(fuse) as i32 });
+                let eid = spawn_primed_tnt(dim, [x, y, z], [0.0, 0.0, 0.0], server_ticks(fuse) as i32, false, None);
                 if let Some(ExecTag::Compound(fields)) = &nbt {
                     let entity = ExecuteEntity::Other {
                         id: eid,

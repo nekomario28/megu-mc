@@ -3362,15 +3362,9 @@ impl EndDragonFightController {
         false
     }
 
-    /// Remove a destroyed crystal. Destroying the crystal currently linked by a
-    /// healing beam deals vanilla's 10 damage to the dragon; destroying an
-    /// unlinked crystal merely removes it. Returns whether a tracked fight
-    /// crystal was consumed.
+    /// Remove a destroyed crystal (linked crystal deals vanilla's 10 damage).
     pub fn on_end_crystal_destroyed(&mut self, pos: [i32; 3]) -> bool {
-        let entity = self
-            .pillar_crystals
-            .remove(&pos)
-            .or_else(|| self.extra_crystals.remove(&pos));
+        let entity = self.pillar_crystals.remove(&pos).or_else(|| self.extra_crystals.remove(&pos));
         if let Some(entity) = entity {
             if self.linked_crystal == Some(entity) {
                 self.dragon.crystal_destroyed(entity);
