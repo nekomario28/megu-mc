@@ -592,3 +592,47 @@ fn synthesized_sound_tables_cover_the_vanilla_ids() {
     assert!(demo_hint_line(104).is_some());
     assert!(demo_hint_line(55).is_none());
 }
+
+#[test]
+fn custom_head_note_block_resolves_skull_nbt_sound_above_pos() {
+    fn encode_skull_nbt(sound: Option<&str>) -> Vec<u8> {
+        let mut out = vec![0x0a]; // TAG_Compound (unnamed network root)
+        let write_str = |buf: &mut Vec<u8>, k: &str, v: &str| {
+            buf.push(0x08);
+            buf.extend_from_slice(&(k.len() as u16).to_be_bytes());
+            buf.extend_from_slice(k.as_bytes());
+            buf.extend_from_slice(&(v.len() as u16).to_be_bytes());
+            buf.extend_from_slice(v.as_bytes());
+        };
+        write_str(&mut out, "id", "minecraft:skull");
+        if let Some(s) = sound {
+            write_str(&mut out, "note_block_sound", s);
+        }
+        out.push(0x00); // TAG_End
+        out
+    }
+
+    let (mut live, _tx) = session();
+    let note_pos = [4, 64, -2];
+    let head_pos = [4, 65, -2];
+    assert_eq!(live.note_block_custom_head_sound(note_pos), None);
+
+    live.apply_event(ClientPlayEvent::Play(PlayEvent::BlockEntityData {
+        pos: head_pos,
+        kind: 15,
+        nbt_bytes: encode_skull_nbt(Some("entity.warden.ambient")),
+    }))
+    .unwrap();
+    assert_eq!(
+        live.note_block_custom_head_sound(note_pos).as_deref(),
+        Some("minecraft:entity.warden.ambient")
+    );
+
+    live.apply_event(ClientPlayEvent::Play(PlayEvent::BlockEntityData {
+        pos: head_pos,
+        kind: 15,
+        nbt_bytes: encode_skull_nbt(None),
+    }))
+    .unwrap();
+    assert_eq!(live.note_block_custom_head_sound(note_pos), None);
+}

@@ -701,6 +701,20 @@ fn vanilla_preset_drops_only_the_invented_hurt_vignette() {
         &gated_natural,
         0.0
     ));
+    // A Nether-portal frame (`portal_alpha > 0`) activates the overlay pass
+    // under Vanilla as well, while an idle frame stays inactive.
+    let portal_only = GameplayScreenOverlay {
+        portal_alpha: 0.45,
+        ..GameplayScreenOverlay::default()
+    };
+    assert!(crate::world_env_pass::overlay_effects_active(
+        &gameplay_overlay_for_style(VisualStylePreset::Vanilla, portal_only),
+        0.0
+    ));
+    assert!(!crate::world_env_pass::overlay_effects_active(
+        &GameplayScreenOverlay::default(),
+        0.0
+    ));
 }
 
 /// The renderer's published overlay — the exact value

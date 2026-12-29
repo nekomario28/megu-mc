@@ -1796,10 +1796,7 @@ impl LiveSession {
     }
 
     /// This frame's `HudScreenOverlay` from the session's real state. Every
-    /// field has a production writer; the one vanilla channel that still has
-    /// no live source is pinned to its documented zero rather than faked: the
-    /// portal alpha curve needs `PortalProcessor` (absent — audit OVL-2, so
-    /// the portal channel is driven off the sampled portal block instead).
+    /// field has a production writer driven from live player/world state.
     pub(in crate::live_session) fn hud_screen_overlay(&self) -> megu_ui::state::HudScreenOverlay {
         let flags = self
             .player_entity_id

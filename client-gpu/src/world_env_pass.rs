@@ -427,7 +427,7 @@ fn fs_cloud_depth(input: VertexOutput) -> @location(0) vec4<f32> {
 /// (`underwater`, `pumpkin`, `powder_snow`, `spyglass`) are decoded here instead
 /// — they feed `overlay_mix` against a linear frame.
 pub const TEXTURED_OVERLAY_WGSL: &str = megu_client_mesh::wgsl_with_srgb_decode!(r#"
-// `effects_a`: hurt, fire, underwater, (reserved: portal-alpha, deferred).
+// `effects_a`: hurt, fire, underwater, portal-alpha.
 // `effects_b`: freezing, pumpkin, vignette darkening, spyglass.
 // `screen`: width, height, time, confusion intensity.
 struct OverlayUniform {
@@ -444,6 +444,7 @@ struct OverlayUniform {
 @group(0) @binding(5) var vignette_texture: texture_2d<f32>;
 @group(0) @binding(6) var spyglass_texture: texture_2d<f32>;
 @group(0) @binding(7) var overlay_sampler: sampler;
+@group(0) @binding(8) var portal_texture: texture_2d<f32>;
 
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -552,10 +553,6 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let darkening = clamp(vignette.r * overlay.effects_b.z, 0.0, 1.0);
     color = vec4<f32>(color.rgb * (1.0 - darkening), color.a);
 
-    // The Nether-portal overlay is not drawn: its alpha needs `PortalProcessor`
-    // state and its sprite is the nether-portal particle icon, neither of which
-    // the session carries yet (audit OVL-2). Everything below is the ordinary
-    // camera-overlay order.
     color = overlay_mix(
         color,
         powder_snow_rgb,
@@ -566,6 +563,25 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
         pumpkin_rgb,
         pumpkin.a * overlay.effects_b.y,
     );
+
+    // `Gui.renderPortalOverlay`: blit the animated `nether_portal` block
+    // sprite (vertical 16x512 strip = 32 frames at 20 Hz) across the viewport
+    // with the quartic alpha computed by `megu_ui::screen_effects::portal_overlay_alpha`.
+    if overlay.effects_a.w > 0.0 {
+        let portal_dims = textureDimensions(portal_texture);
+        let frame_size = max(portal_dims.x, 1u);
+        let frame_count = max(portal_dims.y / frame_size, 1u);
+        let frame_idx = u32(floor(max(time, 0.0) * 20.0)) % frame_count;
+        let half_texel = 0.5 / f32(frame_size);
+        let frame_v = clamp(uv.y, half_texel, 1.0 - half_texel);
+        let portal_uv = vec2<f32>(uv.x, (frame_v + f32(frame_idx)) / f32(frame_count));
+        let portal = textureSampleLevel(portal_texture, overlay_sampler, portal_uv, 0.0);
+        color = overlay_mix(
+            color,
+            srgb_to_linear_rgb(portal.rgb),
+            portal.a * overlay.effects_a.w,
+        );
+    }
 
     let edge = max(abs(centered.x), abs(centered.y));
     let hurt_mask = smoothstep(0.68, 0.73, edge) * overlay.effects_a.x;
@@ -761,14 +777,12 @@ pub fn precipitation_scroll(time_secs: f32, snowy: bool) -> [f32; 2] {
 }
 
 /// Whether any textured gameplay overlay or the spyglass matte is visible.
-///
-/// `portal_alpha` is deliberately not a trigger: the Nether-portal blit is
-/// deferred (audit OVL-2), so the shader paints nothing for it.
 pub fn overlay_effects_active(overlay: &GameplayScreenOverlay, spyglass_alpha: f32) -> bool {
     [
         overlay.hurt_alpha,
         overlay.fire_alpha,
         overlay.underwater_alpha,
+        overlay.portal_alpha,
         overlay.freezing_alpha,
         overlay.pumpkin_alpha,
         overlay.vignette_alpha,
@@ -870,7 +884,7 @@ fn upload_texture_or_fallback(
     texture
 }
 
-fn create_texture_views(textures: &[wgpu::Texture; 6]) -> [wgpu::TextureView; 6] {
+fn create_texture_views<const N: usize>(textures: &[wgpu::Texture; N]) -> [wgpu::TextureView; N] {
     std::array::from_fn(|index| {
         textures[index].create_view(&wgpu::TextureViewDescriptor::default())
     })
@@ -929,58 +943,30 @@ fn uniform_layout_entry(binding: u32, size: usize) -> wgpu::BindGroupLayoutEntry
     }
 }
 
-fn textured_pass_layout_entries(uniform_size: usize) -> [wgpu::BindGroupLayoutEntry; 8] {
-    [
-        uniform_layout_entry(0, uniform_size),
-        texture_layout_entry(1),
-        texture_layout_entry(2),
-        texture_layout_entry(3),
-        texture_layout_entry(4),
-        texture_layout_entry(5),
-        texture_layout_entry(6),
-        sampler_layout_entry(7),
-    ]
+fn textured_pass_layout_entries<const TOTAL: usize>(
+    uniform_size: usize,
+) -> [wgpu::BindGroupLayoutEntry; TOTAL] {
+    std::array::from_fn(|i| match i {
+        0 => uniform_layout_entry(0, uniform_size),
+        7 => sampler_layout_entry(7),
+        _ => texture_layout_entry(i as u32),
+    })
 }
 
-fn textured_pass_bind_entries<'a>(
+fn textured_pass_bind_entries<'a, const TEX: usize, const TOTAL: usize>(
     uniform_buffer: &'a wgpu::Buffer,
-    texture_views: &'a [wgpu::TextureView; 6],
+    texture_views: &'a [wgpu::TextureView; TEX],
     sampler: &'a wgpu::Sampler,
-) -> [wgpu::BindGroupEntry<'a>; 8] {
-    [
-        wgpu::BindGroupEntry {
-            binding: 0,
-            resource: uniform_buffer.as_entire_binding(),
-        },
-        wgpu::BindGroupEntry {
-            binding: 1,
-            resource: wgpu::BindingResource::TextureView(&texture_views[0]),
-        },
-        wgpu::BindGroupEntry {
-            binding: 2,
-            resource: wgpu::BindingResource::TextureView(&texture_views[1]),
-        },
-        wgpu::BindGroupEntry {
-            binding: 3,
-            resource: wgpu::BindingResource::TextureView(&texture_views[2]),
-        },
-        wgpu::BindGroupEntry {
-            binding: 4,
-            resource: wgpu::BindingResource::TextureView(&texture_views[3]),
-        },
-        wgpu::BindGroupEntry {
-            binding: 5,
-            resource: wgpu::BindingResource::TextureView(&texture_views[4]),
-        },
-        wgpu::BindGroupEntry {
-            binding: 6,
-            resource: wgpu::BindingResource::TextureView(&texture_views[5]),
-        },
-        wgpu::BindGroupEntry {
-            binding: 7,
-            resource: wgpu::BindingResource::Sampler(sampler),
-        },
-    ]
+) -> [wgpu::BindGroupEntry<'a>; TOTAL] {
+    std::array::from_fn(|i| {
+        let resource = match i {
+            0 => uniform_buffer.as_entire_binding(),
+            7 => wgpu::BindingResource::Sampler(sampler),
+            1..=6 => wgpu::BindingResource::TextureView(&texture_views[i - 1]),
+            _ => wgpu::BindingResource::TextureView(&texture_views[i - 2]),
+        };
+        wgpu::BindGroupEntry { binding: i as u32, resource }
+    })
 }
 
 fn standard_alpha_blend() -> wgpu::BlendState {
@@ -2325,7 +2311,7 @@ impl TexturedCelestialWeatherPass {
         }
 
         let layout_entries =
-            textured_pass_layout_entries(std::mem::size_of::<EnvironmentUniform>());
+            textured_pass_layout_entries::<8>(std::mem::size_of::<EnvironmentUniform>());
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("world-env-bind-layout"),
             entries: &layout_entries,
@@ -2333,7 +2319,7 @@ impl TexturedCelestialWeatherPass {
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("world-env-bind-group"),
             layout: &bind_group_layout,
-            entries: &textured_pass_bind_entries(&uniform_buffer, &texture_views, &sampler),
+            entries: &textured_pass_bind_entries::<6, 8>(&uniform_buffer, &texture_views, &sampler),
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("world-env-pipeline-layout"),
@@ -2662,8 +2648,8 @@ pub struct TexturedGameplayOverlayPass {
     uniform_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     _sampler: wgpu::Sampler,
-    _textures: [wgpu::Texture; 6],
-    _texture_views: [wgpu::TextureView; 6],
+    _textures: [wgpu::Texture; 7],
+    _texture_views: [wgpu::TextureView; 7],
 }
 
 impl TexturedGameplayOverlayPass {
@@ -2710,6 +2696,11 @@ impl TexturedGameplayOverlayPass {
                 "overlay-spyglass-scope",
                 [0, 0, 0, 208],
             ),
+            (
+                VanillaMiscOverlay::NetherPortal,
+                "overlay-nether-portal",
+                [124, 34, 188, 200],
+            ),
         ]
         .map(|(key, label, fallback)| {
             upload_texture_or_fallback(
@@ -2734,7 +2725,8 @@ impl TexturedGameplayOverlayPass {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let layout_entries = textured_pass_layout_entries(std::mem::size_of::<OverlayUniform>());
+        let layout_entries =
+            textured_pass_layout_entries::<9>(std::mem::size_of::<OverlayUniform>());
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("gameplay-overlay-bind-layout"),
             entries: &layout_entries,
@@ -2742,7 +2734,7 @@ impl TexturedGameplayOverlayPass {
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("gameplay-overlay-bind-group"),
             layout: &bind_group_layout,
-            entries: &textured_pass_bind_entries(&uniform_buffer, &texture_views, &sampler),
+            entries: &textured_pass_bind_entries::<7, 9>(&uniform_buffer, &texture_views, &sampler),
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("gameplay-overlay-pipeline-layout"),

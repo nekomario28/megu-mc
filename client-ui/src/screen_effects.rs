@@ -199,6 +199,9 @@ pub fn portal_overlay_alpha(spinning_effect_intensity: f32, has_confusion: bool)
         return 0.0;
     }
     let alpha = level(spinning_effect_intensity);
+    if alpha <= 0.0 {
+        return 0.0;
+    }
     if alpha >= 1.0 {
         return 1.0;
     }
@@ -482,8 +485,17 @@ mod tests {
 
     #[test]
     fn portal_alpha_follows_the_quartic_curve_with_a_twenty_percent_floor() {
-        // Entry is dominated by the 0.2 floor, saturation is alpha 1.0.
-        assert!((portal_overlay_alpha(0.0, false) - PORTAL_OVERLAY_ALPHA_MIN).abs() < 1e-6);
+        // Vanilla `Gui.renderCameraOverlays` gates `renderPortalOverlay` on
+        // `intensity > 0.0f`; outside a portal the overlay stays off (`0.0`).
+        assert_eq!(portal_overlay_alpha(0.0, false), 0.0);
+        // Entry (`intensity > 0`) starts at the 0.2 floor; saturation is 1.0.
+        let entry = 0.01f32;
+        assert!(
+            (portal_overlay_alpha(entry, false)
+                - (entry.powi(4) * PORTAL_OVERLAY_ALPHA_SPAN + PORTAL_OVERLAY_ALPHA_MIN))
+                .abs()
+                < 1e-6
+        );
         assert!((portal_overlay_alpha(0.5, false) - (0.0625 * 0.8 + 0.2)).abs() < 1e-6);
         assert!((portal_overlay_alpha(1.0, false) - 1.0).abs() < 1e-6);
         assert!((portal_overlay_alpha(2.0, false) - 1.0).abs() < 1e-6);

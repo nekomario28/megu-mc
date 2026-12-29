@@ -1860,14 +1860,24 @@ pub(in crate::window) fn banner_pattern_layers_are_counted_not_silently_dropped(
         &inputs,
         identity,
     );
-    assert!(matches!(
-        state,
-        Some(VanillaBerExtendedState::Banner { wall: false, .. })
-    ));
+    match state {
+        Some(VanillaBerExtendedState::BannerPatterns {
+            wall: false,
+            patterns,
+            ..
+        }) => {
+            assert_eq!(
+                patterns.layers().len(),
+                2,
+                "both pattern layers must reach BannerPatterns BER state"
+            );
+        }
+        other => panic!("expected BannerPatterns with 2 layers, got {other:?}"),
+    }
     assert_eq!(
         banner_pattern_layers_unrendered() - before,
-        2,
-        "both pattern layers must be counted"
+        0,
+        "patterned banners must no longer drop pattern layers"
     );
 
     // A plain banner adds nothing.

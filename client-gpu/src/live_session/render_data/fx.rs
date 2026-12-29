@@ -748,23 +748,52 @@ impl LiveSession {
         let Some(instrument) = note_block_instrument(&self.world, state) else {
             return;
         };
-        let Some(name) = self.note_block_sound_for_instrument(&instrument) else {
+        let is_custom_head = instrument == "custom_head";
+        let Some(name) = (if is_custom_head {
+            self.note_block_custom_head_sound(pos)
+        } else {
+            self.note_block_sound_for_instrument(&instrument)
+        }) else {
             return;
         };
-        // `NoteBlock.triggerEvent`: `SoundSource.RECORD`, volume `3.0F`, and
-        // `2^((note - 12) / 12)` for the wire's note index.
+        // `NoteBlock.triggerEvent`: `SoundSource.RECORD`, volume `3.0F`.
+        // Only `NoteBlockInstrument.isTunable()` (Type.BASE_BLOCK) scales pitch
+        // by `2^((note - 12) / 12)`; mob-head (`imitate.*`) and `custom_head`
+        // instruments always play at pitch `1.0F`.
+        let is_tunable = !is_custom_head && !name.contains("block.note_block.imitate.");
+        let pitch = if is_tunable {
+            note_block_pitch(parameter)
+        } else {
+            1.0
+        };
         let center = [
             pos[0] as f32 + 0.5,
             pos[1] as f32 + 0.5,
             pos[2] as f32 + 0.5,
         ];
-        self.emit_effect_sound(
-            &name,
-            SOUND_CATEGORY_RECORD,
-            3.0,
-            note_block_pitch(parameter),
-            center,
-        );
+        self.emit_effect_sound(&name, SOUND_CATEGORY_RECORD, 3.0, pitch, center);
+    }
+
+    /// `NoteBlock.getCustomSoundId(level, pos)`: reads `note_block_sound` from
+    /// the `SkullBlockEntity` directly above `pos`.
+    pub(in crate::live_session) fn note_block_custom_head_sound(
+        &self,
+        pos: [i32; 3],
+    ) -> Option<String> {
+        let above = [pos[0], pos[1].checked_add(1)?, pos[2]];
+        match self.world.block_entity_visual_snapshot(above)? {
+            megu_client::world::BlockEntityVisualSnapshot::Skull {
+                note_block_sound: Some(sound),
+                ..
+            } if !sound.is_empty() => {
+                if sound.contains(':') {
+                    Some(sound)
+                } else {
+                    Some(format!("minecraft:{sound}"))
+                }
+            }
+            _ => None,
+        }
     }
 
     /// The `SoundEvents` entry one `NoteBlockInstrument` plays.

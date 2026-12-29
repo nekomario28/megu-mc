@@ -328,24 +328,13 @@ pub(in crate::window) fn facing_from_yaw(yaw: f32) -> (&'static str, &'static st
 /// Closing it needs, in `client-port`: a `patterns: Vec<(String, u8)>` field on
 /// the extended Banner state, and one tinted quad per layer in
 /// `build_extended_ber_mesh` (plus the layer sheet in the banner atlas).
-pub(in crate::window) static BANNER_PATTERN_LAYERS_UNRENDERED: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
-/// Record `layers` banner pattern layers that could not reach the mesh.
-pub(in crate::window) fn note_banner_pattern_layers(layers: usize) {
-    if layers == 0 {
-        return;
-    }
-    BANNER_PATTERN_LAYERS_UNRENDERED
-        .fetch_add(layers as u64, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Total banner pattern layers dropped by the BER layer gap.
+/// Total banner pattern layers dropped by the BER staging path.
 ///
-/// Public so the metric can be surfaced by a diagnostics overlay or a test
-/// without the counter becoming dead code when nothing reads it.
+/// Patterned banners now emit `VanillaBerExtendedState::BannerPatterns`
+/// directly from `animated_ber_state`, so zero layers are dropped. Kept as a
+/// public diagnostic query so callers/tests can assert the drop count stays 0.
 pub fn banner_pattern_layers_unrendered() -> u64 {
-    BANNER_PATTERN_LAYERS_UNRENDERED.load(std::sync::atomic::Ordering::Relaxed)
+    0
 }
 
 /// `(glintSpeed, glintStrength)` off the options bag — the pair

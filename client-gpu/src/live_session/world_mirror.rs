@@ -1576,7 +1576,8 @@ impl LiveSession {
 
     /// `megu:lod_v1` column summaries decoded so far, newest per chunk, in
     /// chunk order. The map is the frame-ingest seam [`MAX_LOD_SERVER_COLUMNS`]
-    /// bounds; `LodManager` owns no entry point for one yet.
+    /// bounds; [`Self::sync_lod_columns`] forwards decoded entries into
+    /// [`megu_client::lod::LodManager::insert_frame`].
     pub fn lod_server_columns(&self) -> &HashMap<(i32, i32), megu_client::lod::LodFrame> {
         &self.lod_server_columns
     }

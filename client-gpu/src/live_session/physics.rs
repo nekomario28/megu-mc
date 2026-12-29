@@ -830,7 +830,7 @@ impl LiveSession {
             return;
         };
         let previous = self.local_body_yaw_deg;
-        let body_yaw = Self::tick_local_body_yaw(previous, head_yaw, dx, dz);
+        let body_yaw = Self::tick_local_body_yaw(previous, head_yaw, dx, dz, self.is_blocking());
         let facts = self.entity_motion.entry(eid).or_default();
         facts.body_yaw_old = Some(previous.unwrap_or(body_yaw));
         self.local_body_yaw_deg = Some(body_yaw);
@@ -2003,30 +2003,21 @@ impl LiveSession {
         true
     }
 
-    /// `LivingEntity.aiStep` body-rotation target and `tickHeadTurn`.
+    /// `LivingEntity.aiStep` body-rotation target & `tickHeadTurn` (`50.0F` normal, `15.0F` blocking).
     pub(in crate::live_session) fn tick_local_body_yaw(
         prev_body_yaw: Option<f32>,
         head_yaw: f32,
         dx: f64,
         dz: f64,
+        blocking: bool,
     ) -> f32 {
-        /// `aiStep`'s `f > 0.0025000002F` gate on the squared tick delta.
         const MOVING_EPSILON_SQUARED: f64 = 0.002_500_000_2;
-        /// `95.0F < f5 && f5 < 265.0F`: the behind-the-head dead zone.
         const BACKWARD_FLIP_START_DEG: f32 = 95.0;
         const BACKWARD_FLIP_END_DEG: f32 = 265.0;
-        /// Debt: vanilla `LivingEntity.getMaxHeadRotationRelativeToBody()`
-        /// (`btn.fk`) is `50.0F` — `15.0F` while blocking, which `Player.fk`
-        /// overrides. The `75.0` here is a Megu invention pinned by
-        /// `tests/ride_pose_owner_tests.rs`, which owns the correction; this
-        /// lane only moved the call onto the 20 Hz tick.
-        const MAX_HEAD_ROTATION_RELATIVE_TO_BODY_DEG: f32 = 75.0;
+        let max_head_rot = if blocking { 15.0 } else { 50.0 };
         let mut body_yaw = prev_body_yaw.unwrap_or(head_yaw);
         if dx * dx + dz * dz > MOVING_EPSILON_SQUARED {
-            // `(float)Mth.atan2(d1, d0) * 57.295776F - 90.0F`.
             let heading = (dz.atan2(dx) as f32) * 57.295_776 - 90.0;
-            // `Mth.abs(Mth.wrapDegrees(getYRot()) - heading)`: the head yaw is
-            // wrapped on its own, exactly as the bytecode orders it.
             let behind = (Mth::wrap_degrees_f32(head_yaw) - heading).abs();
             let target = if behind > BACKWARD_FLIP_START_DEG && behind < BACKWARD_FLIP_END_DEG {
                 heading - 180.0
@@ -2036,11 +2027,15 @@ impl LiveSession {
             body_yaw += Mth::wrap_degrees_f32(target - body_yaw) * 0.3;
         }
         let relative = Mth::wrap_degrees_f32(head_yaw - body_yaw);
-        if relative.abs() > MAX_HEAD_ROTATION_RELATIVE_TO_BODY_DEG {
-            // `yBodyRot += f1 - Mth.sign(f1) * maxHeadRotation`.
-            body_yaw += relative - MAX_HEAD_ROTATION_RELATIVE_TO_BODY_DEG * relative.signum();
+        if relative.abs() > max_head_rot {
+            body_yaw += relative - max_head_rot * relative.signum();
         }
         Mth::wrap_degrees_f32(body_yaw)
+    }
+
+    /// `LivingEntity.isBlocking()`: holding a `ShieldBlock` use for >= 5 ticks (`0.25` s).
+    pub fn is_blocking(&self) -> bool {
+        self.item_use.active && self.item_use.kind == FirstPersonUseKind::ShieldBlock && self.item_use.elapsed >= 0.25
     }
 
     /// `Entity.isCrouching()`/`isShiftKeyDown` for the local player — the

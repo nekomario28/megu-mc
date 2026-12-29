@@ -21,7 +21,7 @@
     "client-gpu/src/vanilla_font.rs": 2792,
     "client-gpu/src/vanilla_jar.rs": 4923,
     "client-gpu/src/viewmodel_pass.rs": 5154,
-    "client-gpu/src/world_env_pass.rs": 3767,
+    "client-gpu/src/world_env_pass.rs": 3759,
     "client-port/src/ber_instancing.rs": 7037,
     "client-port/src/builtin_shadow_wgsl.rs": 4506,
     "client-port/src/cache.rs": 2625,

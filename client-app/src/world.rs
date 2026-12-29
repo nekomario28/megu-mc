@@ -4057,9 +4057,8 @@ pub enum BlockEntityVisualSnapshot {
         /// upward order; empty for the plain white beam.
         beam_sections: Vec<(i32, [f32; 3])>,
     },
-    /// `SkullBlock`/`WallSkullBlock`: type token, wall flag, and standing
-    /// `ROTATION` (`0..=15`) or wall `FACING` (2D data order).
-    Skull { skull_type: String, wall: bool, rotation: u8 },
+    /// `SkullBlock`/`WallSkullBlock`: type token, wall flag, rotation/facing, and optional `note_block_sound`.
+    Skull { skull_type: String, wall: bool, rotation: u8, note_block_sound: Option<String> },
 }
 
 /// Block-entity type ids the snapshot lane needs that the BER-family table does
@@ -4298,7 +4297,8 @@ fn block_entity_snapshot_from(
             let wall = base.ends_with("_wall_skull") || base.ends_with("_wall_head");
             let bare = base.rsplit(':').next().unwrap_or(base);
             let skull_type = ["_wall_skull", "_wall_head", "_skull", "_head"].iter().copied().find_map(|suffix| bare.strip_suffix(suffix)).unwrap_or(bare).to_owned();
-            BlockEntityVisualSnapshot::Skull { skull_type, wall, rotation: if wall { horizontal_facing(state_name, "facing") } else { state_u8(state_name, "rotation").unwrap_or(0) } }
+            let note_block_sound = nbt.and_then(|v| nbt_string(v, "note_block_sound")).filter(|s| !s.is_empty()).map(str::to_owned);
+            BlockEntityVisualSnapshot::Skull { skull_type, wall, rotation: if wall { horizontal_facing(state_name, "facing") } else { state_u8(state_name, "rotation").unwrap_or(0) }, note_block_sound }
         }
         _ => return None,
     })

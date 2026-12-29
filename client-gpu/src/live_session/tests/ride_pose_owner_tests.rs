@@ -239,25 +239,39 @@ fn the_ride_camera_interpolates_the_seat_once_per_tick() {
 }
 
 #[test]
-fn tick_local_body_yaw_clamps_within_75_deg_and_flips_backward_walk() {
+fn tick_local_body_yaw_clamps_to_vanilla_50_and_15_blocking_deg_and_flips_backward_walk() {
     // Walking straight backward (head facing +Z yaw=0, velocity along -Z):
     // torso stays aligned forward instead of twisting 180 deg backwards.
-    let body = LiveSession::tick_local_body_yaw(Some(0.0), 0.0, 0.0, -0.2);
+    let body = LiveSession::tick_local_body_yaw(Some(0.0), 0.0, 0.0, -0.2, false);
     assert!(
         body.abs() <= 1.0,
         "backward walk must keep torso facing head yaw, got {body}"
     );
 
-    // Turning head sharply while idle clamps body yaw within ±75 deg of head yaw.
-    let clamped_pos = LiveSession::tick_local_body_yaw(Some(0.0), 140.0, 0.0, 0.0);
+    // Turning head sharply while idle clamps body yaw within ±50 deg of head
+    // yaw (`LivingEntity.getMaxHeadRotationRelativeToBody()`).
+    let clamped_pos = LiveSession::tick_local_body_yaw(Some(0.0), 140.0, 0.0, 0.0, false);
     assert!(
-        (140.0 - clamped_pos - 75.0).abs() < 1e-3,
-        "body yaw must trail head by at most 75 deg, got {clamped_pos}"
+        (140.0 - clamped_pos - 50.0).abs() < 1e-3,
+        "body yaw must trail head by at most 50 deg, got {clamped_pos}"
     );
-    let clamped_neg = LiveSession::tick_local_body_yaw(Some(0.0), -140.0, 0.0, 0.0);
+    let clamped_neg = LiveSession::tick_local_body_yaw(Some(0.0), -140.0, 0.0, 0.0, false);
     assert!(
-        (-140.0 - clamped_neg + 75.0).abs() < 1e-3,
-        "body yaw must lead head by at most 75 deg, got {clamped_neg}"
+        (-140.0 - clamped_neg + 50.0).abs() < 1e-3,
+        "body yaw must lead head by at most 50 deg, got {clamped_neg}"
+    );
+
+    // While shield-blocking (`Player.getMaxHeadRotationRelativeToBody()`),
+    // the clamp tightens to ±15 deg.
+    let block_pos = LiveSession::tick_local_body_yaw(Some(0.0), 140.0, 0.0, 0.0, true);
+    assert!(
+        (140.0 - block_pos - 15.0).abs() < 1e-3,
+        "blocking body yaw must trail head by at most 15 deg, got {block_pos}"
+    );
+    let block_neg = LiveSession::tick_local_body_yaw(Some(0.0), -140.0, 0.0, 0.0, true);
+    assert!(
+        (-140.0 - block_neg + 15.0).abs() < 1e-3,
+        "blocking body yaw must lead head by at most 15 deg, got {block_neg}"
     );
 }
 

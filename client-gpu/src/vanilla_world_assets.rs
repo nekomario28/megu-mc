@@ -101,10 +101,14 @@ pub enum VanillaMiscOverlay {
     /// jar/pack layer decodes, and because the entity overlay lane binds it
     /// standalone (it never joins the block or entity atlas).
     EntityShadow,
+    /// `textures/block/nether_portal.png` — animated vertical sprite strip
+    /// blitted by `Gui.renderPortalOverlay` via `Blocks.NETHER_PORTAL`'s
+    /// particle sprite.
+    NetherPortal,
 }
 
 impl VanillaMiscOverlay {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::EnchantedGlintItem,
         Self::EnchantedGlintEntity,
         Self::Vignette,
@@ -115,6 +119,7 @@ impl VanillaMiscOverlay {
         Self::Underwater,
         Self::Forcefield,
         Self::EntityShadow,
+        Self::NetherPortal,
     ];
 
     pub const fn path(self) -> &'static str {
@@ -131,6 +136,7 @@ impl VanillaMiscOverlay {
             Self::Underwater => "assets/minecraft/textures/misc/underwater.png",
             Self::Forcefield => "assets/minecraft/textures/misc/forcefield.png",
             Self::EntityShadow => "assets/minecraft/textures/misc/shadow.png",
+            Self::NetherPortal => "assets/minecraft/textures/block/nether_portal.png",
         }
     }
 }
@@ -175,7 +181,7 @@ fn destroy_stage_path(stage: u8) -> &'static str {
     paths[usize::from(stage).min(DESTROY_STAGE_COUNT - 1)]
 }
 
-const ALL_ASSETS: [AssetKey; 28] = [
+const ALL_ASSETS: [AssetKey; 29] = [
     AssetKey::Environment(VanillaEnvTexture::Sun),
     AssetKey::Environment(VanillaEnvTexture::MoonPhases),
     AssetKey::Environment(VanillaEnvTexture::Clouds),
@@ -194,6 +200,7 @@ const ALL_ASSETS: [AssetKey; 28] = [
     AssetKey::Overlay(VanillaMiscOverlay::Underwater),
     AssetKey::Overlay(VanillaMiscOverlay::Forcefield),
     AssetKey::Overlay(VanillaMiscOverlay::EntityShadow),
+    AssetKey::Overlay(VanillaMiscOverlay::NetherPortal),
     AssetKey::DestroyStage(0),
     AssetKey::DestroyStage(1),
     AssetKey::DestroyStage(2),
@@ -431,6 +438,9 @@ fn procedural_texture(key: AssetKey) -> DecodedRgbaTexture {
                     [0, 0, 0],
                     entity_shadow_disc_alpha(x, y, width / 2, height / 2),
                 ),
+                AssetKey::Overlay(VanillaMiscOverlay::NetherPortal) => {
+                    ([124, 34, 188], if checker { 215 } else { 155 })
+                }
                 AssetKey::Overlay(_) => ([110, 145, 170], if checker { 110 } else { 30 }),
                 AssetKey::DestroyStage(stage) => (
                     [180, 180, 180],

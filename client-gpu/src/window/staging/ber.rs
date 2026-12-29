@@ -655,23 +655,27 @@ pub(in crate::window) fn animated_ber_state_oriented(
                     wall: banner_wall,
                     patterns,
                 }) => {
-                    // Vanilla `BannerRenderer` draws the base quad plus one
-                    // tinted layer per `BannerPatternLayer`, in application
-                    // order. `VanillaBerExtendedState::Banner` (in
-                    // `client-port/src/ber_instancing.rs`) has no layer field,
-                    // so those layers cannot reach the mesh from here: count
-                    // them instead of swallowing them in a `..`, which keeps the
-                    // gap observable rather than silent.
-                    note_banner_pattern_layers(patterns.len());
-                    VanillaBerExtendedState::Banner {
-                        wall: *banner_wall,
-                        sway_rad,
-                        facing_yaw: if *banner_wall {
-                            VanillaBerFacing::from_two_d_data_value(i32::from(*rotation)).yaw_rad()
-                        } else {
-                            -(*rotation as f32 * 22.5).to_radians()
-                        },
-                        dye,
+                    let facing_yaw = if *banner_wall {
+                        VanillaBerFacing::from_two_d_data_value(i32::from(*rotation)).yaw_rad()
+                    } else {
+                        -(*rotation as f32 * 22.5).to_radians()
+                    };
+                    let pattern_set = BannerPatternSet::from_slice(patterns);
+                    if pattern_set.is_empty() {
+                        VanillaBerExtendedState::Banner {
+                            wall: *banner_wall,
+                            sway_rad,
+                            facing_yaw,
+                            dye,
+                        }
+                    } else {
+                        VanillaBerExtendedState::BannerPatterns {
+                            wall: *banner_wall,
+                            sway_rad,
+                            facing_yaw,
+                            dye,
+                            patterns: pattern_set,
+                        }
                     }
                 }
                 _ => VanillaBerExtendedState::Banner {
@@ -686,7 +690,7 @@ pub(in crate::window) fn animated_ber_state_oriented(
         // it; the lectern keeps no client-only visual state of its own, so
         // this arm fires on the snapshot alone.
         V::Generic => match inputs.snapshot {
-            Some(S::Skull { skull_type, wall, rotation }) => VanillaBerExtendedState::Skull {
+            Some(S::Skull { skull_type, wall, rotation, .. }) => VanillaBerExtendedState::Skull {
                 skull: skull_kind_from_type_name(skull_type)?,
                 wall: *wall,
                 yaw_deg: skull_yaw_deg(*wall, *rotation)?,
