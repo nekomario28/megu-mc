@@ -9196,7 +9196,7 @@ mod world_mechanisms_tests {
         assert_eq!(read_packet_translate(packet), display.description);
         assert_eq!(take_packet_bytes(packet, 1), &[1]); // Icon stack count.
         let icon = i32::try_from(read_varint(packet).unwrap()).unwrap();
-        assert_eq!(item_id(display.icon), Some(icon), "{} icon", display.title);
+        assert_eq!(item_registry_host_id_tests::item_id(display.icon), Some(icon), "{} icon", display.title);
         assert_eq!(read_varint(packet), Some(0)); // No added components.
         assert_eq!(read_varint(packet), Some(0)); // No removed components.
         assert_eq!(read_varint(packet), Some(display.frame.wire_id()));
@@ -9681,7 +9681,7 @@ mod world_mechanisms_tests {
                 definition.id
             );
             assert!(
-                item_id(display.icon).is_some(),
+                item_registry_host_id_tests::item_id(display.icon).is_some(),
                 "{} icon {}",
                 definition.id,
                 display.icon
@@ -9805,7 +9805,7 @@ mod world_mechanisms_tests {
 
     #[test]
     fn advancement_display_icon_matches_the_item_stack_stream_codec() {
-        assert_eq!(item_id("stone"), Some(1), "registry id this test pins");
+        assert_eq!(item_registry_host_id_tests::item_id("stone"), Some(1), "registry id this test pins");
         let mut icon = Vec::new();
         write_display_icon(&mut icon, "minecraft:stone");
         assert_eq!(

@@ -4,8 +4,10 @@
 //! of live socket/session glue.
 
 pub mod cached_lookup;
+pub mod entity_registry;
 pub mod flowing_fluid;
 pub mod generated_content;
+pub mod item_registry;
 pub mod minecart;
 pub mod scheduled_ticks;
 pub mod tick_queue;
@@ -17,7 +19,7 @@ pub const MAX_DELAY_TICKS: usize = 4 * 20;
 
 // Crate-internal path aliases keep extracted source spellings (`crate::worldgen::DimId`,
 // `crate::generation_math::...`, `crate::nbt::...`) intact.
-pub(crate) use megu_worldgen::{generation_math, nbt, worldgen};
+pub(crate) use megu_worldgen::{generation_math, json, nbt, structure_transform, worldgen};
 
 #[cfg(test)]
 pub(crate) use megu_worldgen::world_guard;

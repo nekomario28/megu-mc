@@ -1010,6 +1010,7 @@ name = "megu-sim"
 version = "0.1.0"
 dependencies = [
  "megu-core",
+ "megu-proto",
  "megu-worldgen",
 ]
 

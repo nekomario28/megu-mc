@@ -9365,6 +9365,7 @@ fn w1_vehicle_tick() {
     let mut occupied_rails: HashSet<DimBlockPos> = HashSet::new();
     let mut rider_updates: Vec<(i32, [f64; 3])> = Vec::new();
     let mut tnt_carts: Vec<(i32, DimId, [f64; 3])> = Vec::new();
+    let mut hopper_carts: Vec<(DimId, [u8; 16], [f64; 3])> = Vec::new();
     let mut fueled_furnace_carts: Vec<i32> = Vec::new();
     let mut activator_eject_vehicles: Vec<i32> = Vec::new();
     for (mob, kind) in &snap {
@@ -9650,7 +9651,7 @@ fn w1_vehicle_tick() {
         *mob.pos.lock_unpoison() =
             (new_pos[0], new_pos[1], new_pos[2], new_yaw, pitch);
         if entity_spec_by_id(mob.etype).is_some_and(|spec| spec.name == "minecraft:hopper_minecart") {
-            hopper_minecart_suck(dim, mob.uuid, new_pos);
+            hopper_carts.push((dim, mob.uuid, new_pos));
         }
         if entity_spec_by_id(mob.etype).is_some_and(|spec| spec.name == "minecraft:tnt_minecart") {
             tnt_carts.push((mob.eid, dim, new_pos));
@@ -9679,20 +9680,15 @@ fn w1_vehicle_tick() {
                 ac_note_carried_motion(passenger, delta);
             }
         }
-        // The rider registry is written after the physics pass releases its
-        // guard, so the two stores are never held together.
+        // Rider registry is written after physics releases its guard.
         rider_updates.push((mob.eid, new_pos));
         broadcast_seen(mob.eid, |_| {
-            (
-                0x70,
-                entity_teleport(
-                    mob.eid, new_pos[0], new_pos[1], new_pos[2], new_yaw, pitch, true,
-                ),
-            )
+            (0x70, entity_teleport(mob.eid, new_pos[0], new_pos[1], new_pos[2], new_yaw, pitch, true))
         });
     }
     drop(phys);
     drop(region);
+    for (dim, uuid, pos) in hopper_carts { hopper_minecart_suck(dim, uuid, pos); }
     if !fueled_furnace_carts.is_empty() {
         let mut ran_out_eids = Vec::new();
         {

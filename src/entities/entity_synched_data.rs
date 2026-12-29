@@ -608,71 +608,8 @@ pub(crate) fn biome_in_tag(biome: Option<&str>, tag: &str) -> bool {
 /// `assets/**/*_1211*` table out of the index), so a stripped checkout has no
 /// rows at all. That case is reported once, loudly, and every lookup answers
 /// `None` — an absent artefact must never look like "vanilla says no".
-fn entity_type_fact_rows() -> Option<&'static [J]> {
-    static FACTS: OnceLock<Option<J>> = OnceLock::new();
-    let facts = FACTS
-        .get_or_init(|| {
-            let parsed = crate::structure_transform::pinned_data_bytes(
-                "assets/vanilla_world_facts_1211.json",
-            )
-            .and_then(|bytes| jparse(&bytes));
-            if parsed.is_none() {
-                eprintln!(
-                    "[entity-facts] assets/vanilla_world_facts_1211.json is absent; the \
-                     per-type Mob and attribute facts are unavailable and every lookup \
-                     answers None. Regenerate with `python3 tools/vanilla_world_facts.py \
-                     --write`."
-                );
-            }
-            parsed
-        })
-        .as_ref()?;
-    let rows = facts.get("entity_types")?.as_arr()?;
-    if rows.is_empty() {
-        eprintln!(
-            "[entity-facts] assets/vanilla_world_facts_1211.json carries no entity_types \
-             rows; regenerate with `python3 tools/vanilla_world_facts.py --write`."
-        );
-        return None;
-    }
-    Some(rows.as_slice())
-}
-
-/// Ceiling on the entity-type fact index. The pinned artifact registers ~130
-/// types; a table past this is a malformed or swapped artifact, so the index
-/// stops at the first rows in artifact order (deterministic, never `HashMap`
-/// order) and every type after the ceiling answers `None` like an unregistered
-/// one.
-const MAX_ENTITY_TYPE_FACT_ROWS: usize = 65_536;
-
-/// The `entity_types` rows indexed by their canonical id, built once: the
-/// despawn and pickup paths ask this per mob per tick, so the lookup is a single
-/// map probe rather than a walk over the 130 registrations.
-fn entity_type_fact_index() -> Option<&'static HashMap<&'static str, &'static J>> {
-    static INDEX: OnceLock<Option<HashMap<&'static str, &'static J>>> = OnceLock::new();
-    INDEX
-        .get_or_init(|| {
-            let rows = entity_type_fact_rows()?;
-            let mut index = HashMap::with_capacity(rows.len().min(MAX_ENTITY_TYPE_FACT_ROWS));
-            for row in rows {
-                if index.len() >= MAX_ENTITY_TYPE_FACT_ROWS {
-                    break;
-                }
-                // A row without an id would make every lookup above it wrong, so
-                // the whole index fails closed instead of skipping it.
-                index.insert(row.get("id")?.str(), row);
-            }
-            Some(index)
-        })
-        .as_ref()
-}
-
-/// The raw fact row of one `minecraft:<name>` entity type, or `None` when the
-/// artefact is absent or the type is not registered.
-pub(crate) fn entity_type_fact_row(name: &str) -> Option<&'static J> {
-    let id = dp_norm_id(name);
-    entity_type_fact_index()?.get(id.as_str()).copied()
-}
+// `entity_type_fact_rows` / `entity_type_fact_row` live in `megu_sim::entity_registry`
+// and are re-exported into crate root via `src/entities/entity_registry.rs`.
 
 /// Bootstrap-registry variant ids in wire order, read from
 /// `assets/vanilla_world_facts_1211.json` `mob_variants.<kind>` — the pinned

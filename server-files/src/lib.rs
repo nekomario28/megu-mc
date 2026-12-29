@@ -98,6 +98,7 @@ pub mod directory;
 pub mod directional_shadow;
 pub mod eula;
 pub mod installer;
+pub mod jar_datapack;
 pub mod json;
 pub mod lists;
 pub mod modrinth_sync;

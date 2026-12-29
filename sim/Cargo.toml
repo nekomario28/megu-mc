@@ -11,6 +11,7 @@ test-support = []
 
 [dependencies]
 megu-core = { path = "../core" }
+megu-proto = { path = "../proto" }
 megu-worldgen = { path = "../worldgen" }
 
 [dev-dependencies]
