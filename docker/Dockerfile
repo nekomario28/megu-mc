@@ -22,32 +22,48 @@ WORKDIR /build
 ARG CARGO_FEATURES="mod-suite,create-offload"
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY src ./src
-COPY core/Cargo.toml core/Cargo.lock core/
+COPY core/Cargo.toml core/
 COPY core/src core/src
-COPY command/Cargo.toml command/Cargo.lock command/
+COPY command/Cargo.toml command/
 COPY command/src command/src
-COPY proto/Cargo.toml proto/Cargo.lock proto/
+COPY proto/Cargo.toml proto/
 COPY proto/src proto/src
-COPY state-store/Cargo.toml state-store/Cargo.lock state-store/
+COPY worldgen/Cargo.toml worldgen/build.rs worldgen/
+COPY worldgen/src worldgen/src
+COPY redstone/Cargo.toml redstone/build.rs redstone/
+COPY redstone/src redstone/src
+COPY sim/Cargo.toml sim/build.rs sim/
+COPY sim/src sim/src
+COPY server-net/Cargo.toml server-net/
+COPY server-net/src server-net/src
+COPY state-store/Cargo.toml state-store/
 COPY state-store/src state-store/src
-COPY server-files/Cargo.toml server-files/Cargo.lock server-files/
+COPY server-files/Cargo.toml server-files/
 COPY server-files/src server-files/src
-COPY wasm-mod-runtime/Cargo.toml wasm-mod-runtime/Cargo.lock wasm-mod-runtime/
+COPY wasm-mod-runtime/Cargo.toml wasm-mod-runtime/
 COPY wasm-mod-runtime/src wasm-mod-runtime/src
-COPY mod-adapter-core/Cargo.toml mod-adapter-core/Cargo.lock mod-adapter-core/
+COPY mod-adapter-core/Cargo.toml mod-adapter-core/
 COPY mod-adapter-core/src mod-adapter-core/src
-COPY mod-offload/Cargo.toml mod-offload/Cargo.lock mod-offload/
+COPY mod-offload/Cargo.toml mod-offload/
 COPY mod-offload/src mod-offload/src
-COPY create-adapter/Cargo.toml create-adapter/Cargo.lock create-adapter/
+COPY mod-bridge/Cargo.toml mod-bridge/
+COPY mod-bridge/src mod-bridge/src
+COPY create-adapter/Cargo.toml create-adapter/
 COPY create-adapter/src create-adapter/src
-# Root `[dev-dependencies]` references `client-app` (and its path deps);
-# Cargo parses dev-dependency manifests even during `--release` builds.
-COPY client-app/Cargo.toml client-app/Cargo.lock client-app/
+COPY client-app/Cargo.toml client-app/
 COPY client-app/src client-app/src
-COPY client-kernel/Cargo.toml client-kernel/Cargo.lock client-kernel/
+COPY client-kernel/Cargo.toml client-kernel/
+COPY client-kernel/include client-kernel/include
 COPY client-kernel/src client-kernel/src
-COPY client-port/Cargo.toml client-port/Cargo.lock client-port/
+COPY client-port/Cargo.toml client-port/
+COPY client-port/include client-port/include
 COPY client-port/src client-port/src
+COPY client-ui/Cargo.toml client-ui/
+COPY client-ui/src client-ui/src
+COPY client-gpu/Cargo.toml client-gpu/build.rs client-gpu/
+COPY client-gpu/src client-gpu/src
+COPY sdk/megu-mod-sdk/Cargo.toml sdk/megu-mod-sdk/
+COPY sdk/megu-mod-sdk/src sdk/megu-mod-sdk/src
 
 # Compile-time oracle/shim inputs embedded by include_str! in the crates
 # above. These are source facts, not Mojang runtime data; copy exactly the
@@ -103,9 +119,9 @@ RUN groupadd --gid 10001 megu \
     && chown megu:megu /data
 
 COPY --from=builder /build/target/release/megu /usr/local/bin/megu
-COPY --from=builder /build/server-files/target/release/megu-init /usr/local/bin/megu-init
-COPY --from=builder /build/state-store/target/release/megu-world-migrate /usr/local/bin/megu-world-migrate
-COPY --from=builder /build/mod-adapter-core/target/release/megu-mod-check /usr/local/bin/megu-mod-check
+COPY --from=builder /build/target/release/megu-init /usr/local/bin/megu-init
+COPY --from=builder /build/target/release/megu-world-migrate /usr/local/bin/megu-world-migrate
+COPY --from=builder /build/target/release/megu-mod-check /usr/local/bin/megu-mod-check
 
 # The same payload the release bundle ships: licence texts plus the tools a
 # public user needs (modpack pre-flight, vanilla-data regeneration).

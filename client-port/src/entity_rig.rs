@@ -8647,11 +8647,32 @@ mod modded_classifier_tests {
 mod experience_orb_renderer_tests {
     use super::*;
 
+    /// On a clean-room checkout without `assets/vanilla_world_facts_1211.json`,
+    /// install a minimal v6 fixture carrying the Vanilla 1.21.1 orb icon ladder
+    /// so the unit tests stay self-contained.
+    fn ensure_experience_orb_facts() {
+        if entity_rig_facts().is_none() {
+            let doc = r#"{
+                "format": 1,
+                "extractor_version": 6,
+                "minecraft": "1.21.1",
+                "generated_by": "tools/vanilla_world_facts.py",
+                "jar_sha1": "30c73b1c5da787909b2f73340419fdf13b9def88",
+                "entity_types": [
+                    {"id":"minecraft:experience_orb","width":0.5,"height":0.5,"eye_height":null,"category":"misc","fire_immune":false,"client_tracking_range":6,"max_health":null}
+                ],
+                "experience_orb_icon_thresholds": [2477, 1237, 617, 307, 149, 73, 37, 17, 7, 3]
+            }"#;
+            let _ = install_entity_rig_facts_from_json(doc);
+        }
+    }
+
     /// `ExperienceOrb.getIcon()` (`btc.s()`): eleven frames over the descending
     /// ladder `[2477, 1237, 617, 307, 149, 73, 37, 17, 7, 3]`, frame `0` below
     /// three points.
     #[test]
     fn experience_orb_icon_walks_the_vanilla_value_ladder() {
+        ensure_experience_orb_facts();
         let bands = [
             (0, 0),
             (2, 0),
@@ -8747,6 +8768,7 @@ mod experience_orb_renderer_tests {
         );
 
         let mut pose = orb_pose(7, None);
+        ensure_experience_orb_facts();
         pose.base.age_ticks = 0.0;
         let mesh = build_entity_rig_mesh_with_pose(spec, pose);
         assert_eq!(mesh.quads.len(), 1, "`gkn` emits one quad and no model");

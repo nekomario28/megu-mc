@@ -246,9 +246,9 @@ jobs:
         run: |
           suffix=''
           if [[ "$RUNNER_OS" == Windows ]]; then suffix='.exe'; fi
-          probe="client-gpu/target/release/megu-client-gpu$suffix"
+          probe="target/release/megu-client-gpu$suffix"
           if [[ -n "$RUST_TARGET" ]]; then
-            probe="client-gpu/target/$RUST_TARGET/release/megu-client-gpu$suffix"
+            probe="target/$RUST_TARGET/release/megu-client-gpu$suffix"
           fi
           if [[ -f "$probe" ]]; then
             # A cross-compiled probe (x86_64 macOS on an ARM64 runner) cannot
@@ -355,8 +355,8 @@ jobs:
           # byte-for-byte, and no staging debris may be left behind.
           # MEGU_NO_AUTO_FETCH=1 keeps the run fully offline.
           "$PY" tools/native_launcher_qa.py \
-            --installer "server-files/target/$rel_dir/megu-installer$suffix" \
-            --client-bin "client-gpu/target/$rel_dir/megu-client-gpu$suffix" \
+            --installer "target/$rel_dir/megu-installer$suffix" \
+            --client-bin "target/$rel_dir/megu-client-gpu$suffix" \
             --server-bin "target/$rel_dir/megu$suffix" \
             --bootstrap-jar "launcher-qa/megu-bootstrapper.jar" \
             --sandbox "launcher-qa/sandbox"
@@ -384,7 +384,7 @@ jobs:
           elif [[ "$MATRIX_KIND" == musl || "$MATRIX_KIND" == bsd || "$MATRIX_KIND" == riscv ]]; then
             "$PY" tools/release_bundle.py build \
               --binary "target/$RUST_TARGET/release/megu$suffix" \
-              --extra-binary "server-files/target/$RUST_TARGET/release/megu-installer$suffix" \
+              --extra-binary "target/$RUST_TARGET/release/megu-installer$suffix" \
               --out-dir "$out_dir" --version "$RELEASE_VERSION" --target "$RELEASE_TARGET"
           else
             # Cross builds (--target via CARGO_BUILD_TARGET) land under
@@ -393,8 +393,8 @@ jobs:
             if [[ -n "$RUST_TARGET" ]]; then rel_dir="$RUST_TARGET/release"; fi
             "$PY" tools/release_bundle.py build \
               --binary "target/$rel_dir/megu$suffix" \
-              --extra-binary "client-gpu/target/$rel_dir/megu-client-gpu$suffix" \
-              --extra-binary "server-files/target/$rel_dir/megu-installer$suffix" \
+              --extra-binary "target/$rel_dir/megu-client-gpu$suffix" \
+              --extra-binary "target/$rel_dir/megu-installer$suffix" \
               --out-dir "$out_dir" --version "$RELEASE_VERSION" --target "$RELEASE_TARGET"
           fi
           "$PY" tools/release_bundle.py verify \

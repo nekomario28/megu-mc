@@ -1060,7 +1060,7 @@ fn aeronautics_portal_transfer_tick() -> usize {
             // transfer already moved the rider out of the aperture's source side.
             continue;
         }
-        let (px, py, pz, _, _, _) = *me.pos.lock_unpoison();
+        let (px, py, pz, _, _, _) = me.transform.lock_unpoison().pos;
         let (lx, ly, lz) = *me.lastp_guard();
         let entry_vel = [px - lx, py - ly, pz - lz];
         let eye_height = client_eye_y(&me, current_dim, px, py, pz) - py;

@@ -217,7 +217,7 @@ class ReleaseWorkflowTest(unittest.TestCase):
         # musl/FreeBSD/RISC-V lanes.
         self.assertEqual(job.count("--extra-binary"), 3)
         self.assertIn(
-            '--extra-binary "server-files/target/$rel_dir/megu-installer$suffix"',
+            '--extra-binary "target/$rel_dir/megu-installer$suffix"',
             job,
         )
         self.assertIn('$rel_dir', job)
@@ -254,7 +254,7 @@ class ReleaseWorkflowTest(unittest.TestCase):
             ' --bin megu-installer --target "$RUST_TARGET"',
             job,
         )
-        self.assertIn('server-files/target/$RUST_TARGET/release/megu-installer$suffix', job)
+        self.assertIn('target/$RUST_TARGET/release/megu-installer$suffix', job)
         self.assertIn('target/$RUST_TARGET/release/megu$suffix', job)
         # glibc runners stay on the 2.35 baseline (Ubuntu 22.04) for
         # Debian 12+ compatibility; the plan never uses ubuntu-latest for
@@ -461,7 +461,7 @@ class ReleaseWorkflowTest(unittest.TestCase):
         )
         self.assertIn('if [[ -f "$probe" ]]', job)
         self.assertIn(
-            '--extra-binary "client-gpu/target/$rel_dir/megu-client-gpu$suffix"',
+            '--extra-binary "target/$rel_dir/megu-client-gpu$suffix"',
             job,
         )
         self.assertIn("'megu-client-gpu'", self.jobs["publish-release"])

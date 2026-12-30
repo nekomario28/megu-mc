@@ -168,7 +168,7 @@ count_prod_unwraps() {
   local f
   while IFS= read -r -d '' f; do
     case "$f" in
-      *test*|*/tests/*) continue ;;
+      *test*) continue ;;
     esac
     files+=("$f")
   done < <(find src -name '*.rs' -print0 | sort -z)

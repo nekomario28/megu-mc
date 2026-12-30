@@ -90,9 +90,9 @@ pub(crate) struct ServerStoresRoot {
     pub(crate) dim_fluid_owners: Mutex<HashMap<DimId, GeneratedFluidOwner>>,
     pub(crate) plugin_cells: Mutex<HashMap<DimChunkKey, Vec<PluginCell>>>,
     #[cfg(feature = "create-offload")]
-    aeronautics_bridge: Mutex<AeronauticsRuntimeBridge>,
+    pub(crate) aeronautics_bridge: Mutex<AeronauticsRuntimeBridge>,
     #[cfg(feature = "create-offload")]
-    dimension_mod_bridge: Mutex<DimensionModRuntimeBridge>,
+    pub(crate) dimension_mod_bridge: Mutex<DimensionModRuntimeBridge>,
     pub(crate) chunk_packet_cache: Mutex<connection_limits::ChunkPacketCache>,
     pub(crate) live_banner_pattern_order: Mutex<(u64, Arc<[String]>)>,
 }
@@ -211,7 +211,7 @@ pub(crate) struct ModSuiteStoresRoot {
     pub(crate) live_mod_seasonal_weather: Mutex<Option<LiveModSeasonalWeather>>,
     pub(crate) live_server_perf_bridge: Mutex<LiveServerPerfBridge>,
     #[cfg(feature = "create-offload")]
-    aeronautics_portal_endpoint_gates: Mutex<HashMap<AeronauticsPortalCellKey, Vec<u64>>>,
+    pub(crate) aeronautics_portal_endpoint_gates: Mutex<HashMap<AeronauticsPortalCellKey, Vec<u64>>>,
 }
 
 #[cfg(feature = "mod-suite")]

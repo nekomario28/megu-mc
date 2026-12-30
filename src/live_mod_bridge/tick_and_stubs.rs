@@ -939,7 +939,7 @@ fn live_mod_orbital_step() {
             else {
                 continue;
             };
-            let (_, _, _, yaw, pitch, _) = *me.pos.lock_unpoison();
+            let (_, _, _, yaw, pitch, _) = me.transform.lock_unpoison().pos;
             let view = me.view.get();
             let [x, y, z] = passenger.new_pos;
             switch_client_dimension(me, target_dim, (x, y, z, yaw, pitch), view);

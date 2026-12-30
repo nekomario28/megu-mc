@@ -364,11 +364,11 @@ pub(crate) struct ModOffloadBridge {
     /// Parallel offload engine: owns the flagship `CreateFactory` (built on
     /// `enable_create`, so an empty bridge carries no registry) and the
     /// region-partitioned contraption assemblies its parallel scheduler steps.
-    offload: OffloadBridge,
+    pub(crate) offload: OffloadBridge,
     /// Declarative universal runtime, present iff profiles loaded cleanly.
     universal: Option<UniversalModRuntime>,
     /// Profiles `load_profiles` accepted (kept for config payload parity).
-    profiles: Vec<ModOffloadProfile>,
+    pub(crate) profiles: Vec<ModOffloadProfile>,
     /// Extracted per-block behaviour facts for every loaded block, derived from
     /// the registries' own property tables when this bridge classifies them.
     behavior: BlockBehaviorProfileSet,
@@ -854,7 +854,7 @@ impl ModOffloadBridge {
     }
 
     /// Custom mod block space is live: config-phase payloads exist only now.
-    fn mod_blocks_active(&self) -> bool {
+    pub(crate) fn mod_blocks_active(&self) -> bool {
         self.offload.factory().is_some() || self.universal.is_some()
     }
 
@@ -886,7 +886,7 @@ impl ModOffloadBridge {
     /// Place a Create block through the bridge so Save v2 can rebuild the same
     /// kinetic network after a reload. The returned UpdateTags wake exactly the
     /// regions whose topology changed; untouched regions stay fingerprint-gated.
-    fn place_create_block(
+    pub(crate) fn place_create_block(
         &mut self,
         pos: ModBlockPos,
         state_id: u32,
@@ -908,7 +908,7 @@ impl ModOffloadBridge {
         factory.place_block(pos, state_id)
     }
 
-    fn remove_create_block(&mut self, pos: ModBlockPos) -> Vec<KineticUpdateTag> {
+    pub(crate) fn remove_create_block(&mut self, pos: ModBlockPos) -> Vec<KineticUpdateTag> {
         self.placed_create.remove(&pos);
         match self.offload.factory_mut() {
             Some(factory) => factory.remove_block(pos),

@@ -37,8 +37,9 @@ use create_adapter::addon_profile::{
 };
 use create_adapter::aeronautics::{
     decode_aeronautics_snapshot, encode_aeronautics_snapshot, BuiltinContactSolver,
-    RigidBodySubWorld, SubWorldHelmInput, DEFAULT_BLOCK_MASS, SEA_LEVEL_AIR_DENSITY,
+    RigidBodySubWorld, DEFAULT_BLOCK_MASS, SEA_LEVEL_AIR_DENSITY,
 };
+pub(crate) use create_adapter::aeronautics::SubWorldHelmInput;
 use create_adapter::orbital::{OrbitalDimension, OrbitalTransitionRouter};
 use create_adapter::subworld_physics_data::{
     install_global as install_subworld_physics_global, SubworldPhysicsData,
@@ -2615,7 +2616,7 @@ fn adb_decode_block_entity(payload: &[u8]) -> Option<Vec<AdbCapturedBlockEntity>
                 if !(0..=256).contains(&slots_len) {
                     return None;
                 }
-                let mut slots = HashMap::new();
+                let mut slots = megu_core::slot_grid::SlotGrid::new();
                 for _ in 0..slots_len {
                     if q + 2 > body.len() {
                         return None;
@@ -2783,7 +2784,7 @@ fn adb_exact_world_state_arg(state: u32, registry: &CreateBlockRegistry) -> Opti
 
 /// Assemble a live airship from world-space block coordinates and queue its
 /// complete S2C spawn snapshot. Every input block is a `(position,state_id,id)` tuple.
-fn aeronautics_bridge_assemble_ship(
+pub(crate) fn aeronautics_bridge_assemble_ship(
     dim: DimId,
     origin: [i32; 3],
     blocks: &[([i32; 3], u32, &str)],

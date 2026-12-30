@@ -9506,7 +9506,6 @@ fn df_pure_slice_valid(slice: &[Op], base_sp: usize, init_rel: usize) -> bool {
 /// `target`: `ops[pc+1 .. target-1]` ends with `Op::Jump(join)` and both arms
 /// (`ops[pc+1 .. target-1]` and `ops[target .. join]`) are pure vector ops producing one
 /// value at `st[base_sp]` without touching `st[..base_sp]`. Returns `Some(join)` on match.
-#[cfg(target_arch = "x86_64")]
 fn df_pure_diamond_join(
     ops: &[Op],
     pc: usize,
