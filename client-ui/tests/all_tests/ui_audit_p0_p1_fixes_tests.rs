@@ -298,11 +298,15 @@ fn beacon_initializes_from_properties_gates_payment_and_cancel_closes() {
     state.set_property(1, 0); // synchronized active primary: speed
     assert_eq!(state.beacon_primary, Some(0));
 
+    // Vanilla BeaconScreen 22x22 Confirm (164, 107) and Cancel (190, 107) centers (+4 content inset).
+    let (confirm_x, confirm_y) = (4 + 164 + 11, 4 + 107 + 11);
+    let (cancel_x, cancel_y) = (4 + 190 + 11, 4 + 107 + 11);
+
     // Explicitly synchronized empty and non-payment items both keep Confirm off.
     state.set_slot(0, UiItemStack::empty());
     assert!(!state.beacon_payment_valid());
     assert!(!state.beacon_confirm_enabled());
-    assert_eq!(click_container_pos(&mut state, 173, 79), None);
+    assert_eq!(click_container_pos(&mut state, confirm_x, confirm_y), None);
     state.set_slot(0, UiItemStack::new(807, 1).with_namespaced_id("minecraft:lapis_lazuli"));
     assert!(!state.beacon_payment_valid());
     assert!(!state.beacon_confirm_enabled());
@@ -311,12 +315,12 @@ fn beacon_initializes_from_properties_gates_payment_and_cancel_closes() {
     assert!(state.beacon_payment_valid());
     assert!(state.beacon_confirm_enabled());
     assert_eq!(
-        click_container_pos(&mut state, 173, 79),
+        click_container_pos(&mut state, confirm_x, confirm_y),
         Some(WorkstationAction::SetBeacon { primary: Some(0), secondary: None })
     );
 
     assert_eq!(
-        click_container_pos(&mut state, 173, 97),
+        click_container_pos(&mut state, cancel_x, cancel_y),
         Some(WorkstationAction::ClickButton(-9)),
         "Cancel uses the backward-compatible close sentinel"
     );
@@ -326,8 +330,8 @@ fn beacon_initializes_from_properties_gates_payment_and_cancel_closes() {
     state.set_ui_language(UiLang::Ja);
     let mut draw = UiDrawList::new();
     state.render(800.0, 600.0, &mut draw);
-    assert!(text_commands(&draw).any(|(_, _, _, text)| text == "決定"));
-    assert!(text_commands(&draw).any(|(_, _, _, text)| text == "キャンセル"));
+    assert!(text_commands(&draw).any(|(_, _, _, text)| text == "決"));
+    assert!(text_commands(&draw).any(|(_, _, _, text)| text == "×"));
 }
 
 #[test]

@@ -336,7 +336,8 @@ fn beacon_selection_is_tier_gated_and_confirm_emits_selection() {
     let mut state = ContainerScreenState::new(schema, 2, 3, "Beacon");
     let p = state.panel_rect(854.0, 480.0);
     let point = |x: i32, y: i32| (p.x + 4 + x + 2, p.y + 4 + y + 2);
-    let (x, y) = point(24, 54);
+    // Vanilla BeaconScreen.init 22x22 button origins: tier 1 (53, 22), tier 4 (144, 47), confirm (164, 107).
+    let (x, y) = point(53, 22);
     state.click_at(x, y, 854.0, 480.0);
     assert_eq!(
         state.beacon_primary, None,
@@ -345,7 +346,7 @@ fn beacon_selection_is_tier_gated_and_confirm_emits_selection() {
     state.set_property(0, 3);
     state.click_at(x, y, 854.0, 480.0);
     assert_eq!(state.beacon_primary, Some(0));
-    let (x, y) = point(24, 108);
+    let (x, y) = point(144, 47);
     state.click_at(x, y, 854.0, 480.0);
     assert_eq!(
         state.beacon_secondary, None,
@@ -354,7 +355,7 @@ fn beacon_selection_is_tier_gated_and_confirm_emits_selection() {
     state.set_property(0, 4);
     state.click_at(x, y, 854.0, 480.0);
     assert_eq!(state.beacon_secondary, Some(9));
-    let (x, y) = point(158, 72);
+    let (x, y) = point(164, 107);
     assert_eq!(
         state.click_at(x, y, 854.0, 480.0),
         Some(WorkstationAction::SetBeacon {
