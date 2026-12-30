@@ -9460,13 +9460,11 @@ fn trilinear_x8_avx512(
 }
 
 /// Maximum instructions per arm to predicate and blend inline on a divergent SIMD branch.
-#[cfg(target_arch = "x86_64")]
 const DF_MAX_PREDICATE_OPS: usize = 16;
 
 /// Check whether `slice` is a short, pure vector-arithmetic sequence whose stack depth
 /// starts at `base_sp + init_rel`, never reads below `base_sp`, never exceeds `DF4_SLOTS`,
 /// and ends at `base_sp + 1`.
-#[cfg(target_arch = "x86_64")]
 fn df_pure_slice_valid(slice: &[Op], base_sp: usize, init_rel: usize) -> bool {
     let mut rel = init_rel;
     for &op in slice {
