@@ -18,7 +18,6 @@ import argparse
 import json
 import pathlib
 import re
-import sys
 from dataclasses import dataclass, asdict
 from typing import Any
 
@@ -198,7 +197,7 @@ def _vanilla_container_slots(menu_key: str) -> list[tuple[int, int, int]]:
     if menu_key == "enchantment":
         txt = _read_vanilla("net/minecraft/world/inventory/EnchantmentMenu.java")
         slots = []
-        for i, m in enumerate(re.finditer(r"addSlot\(new Slot\(this,\s*this\.enchantSlots,\s*(\d+),\s*(\d+),\s*(\d+)\)", txt)):
+        for m in re.finditer(r"addSlot\(new Slot\(this,\s*this\.enchantSlots,\s*(\d+),\s*(\d+),\s*(\d+)\)", txt):
             slots.append((int(m.group(1)), int(m.group(2)), int(m.group(3))))
         return slots
 

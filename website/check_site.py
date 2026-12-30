@@ -1286,6 +1286,7 @@ def check_client_website_links():
     instead.
     """
     window_rs = ROOT / "client-gpu" / "src" / "window.rs"
+    title_rs = ROOT / "client-gpu" / "src" / "window" / "title.rs"
     index = WEBSITE / "index.html"
     app = WEBSITE / "app.js"
     config = WEBSITE / "site-config.js"
@@ -1293,6 +1294,8 @@ def check_client_website_links():
         if not path.is_file():
             return [f"{path.relative_to(ROOT)} is missing"]
     window = window_rs.read_text(encoding="utf-8")
+    if title_rs.is_file():
+        window += "\n" + title_rs.read_text(encoding="utf-8")
     markup = index.read_text(encoding="utf-8")
     script = app.read_text(encoding="utf-8")
     cfg = config.read_text(encoding="utf-8")

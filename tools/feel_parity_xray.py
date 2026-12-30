@@ -18,10 +18,8 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import pathlib
 import re
-import sys
 from dataclasses import dataclass, asdict
 from typing import Any
 
@@ -368,10 +366,9 @@ def run_xray() -> dict[str, Any]:
     if "minor_horizontal_collision" not in gp_text:
         findings.append(Finding("3_INPUT", "sprint", "minor_horizontal_collision_preserve_sprint", True, False, gp_rel))
 
-    # Check if `RightClickDelay` resets on button release (Vanilla Minecraft.java: if (!keyUse.isDown()) rightClickDelay = 0 — wait: let's check Vanilla!)
-    # Check Vanilla Minecraft.handleKeybinds() for rightClickDelay behavior!
-    m_v_rcd_rel = re.search(r"keyUse\.isDown\(\).*?rightClickDelay", mc_java, re.S)
-    # In Vanilla Minecraft.tick(): rightClickDelay decrements once per tick regardless of press, AND startUseItem sets it to 4 ONLY when called.
+    # Check if `RightClickDelay` resets on button release (Vanilla Minecraft.java:
+    # in Minecraft.tick(), rightClickDelay decrements once per tick regardless of press,
+    # and startUseItem sets it to 4 ONLY when called).
     # Wait: on a fresh press (`while (options.keyUse.consumeClick()) startUseItem()`), Vanilla does NOT check `rightClickDelay == 0`!
     # Check whether Megu's fresh press checks `rightClickDelay` or fires immediately (it calls start_use_item() immediately - good!).
     # Wait: what about held right-click timing? In Megu `window/input.rs`:

@@ -9,6 +9,9 @@ version = "0.1.0"
 [[package]]
 name = "mod-offload"
 version = "0.1.0"
+dependencies = [
+ "megu-core",
+]
 
 [[package]]
 name = "offload-ffi-probe"

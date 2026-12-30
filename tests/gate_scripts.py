@@ -719,7 +719,7 @@ STRUCTURAL_REGISTRY_PASS = {
 STRUCTURAL_SERVER_FILES_PASS = {
     rel: (ROOT / rel).read_text()
     for rel in [
-        "src/server_config.rs",
+        "server-net/src/server_config.rs",
         "server-files/src/properties.rs",
         "server-files/src/json.rs",
     ]

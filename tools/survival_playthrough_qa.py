@@ -1884,7 +1884,7 @@ def act_combat_food_effects_respawn(sc: SurvivalClient, anchor: tuple[int, int, 
                     tx_z = max(bx - 5.5, min(bx + 5.5, zpos[0] - 1.5))
                     tz_z = max(bz - 5.5, min(bz + 5.5, zpos[2]))
                     sc.console(f"tp @a {tx_z} {float(by)} {tz_z}")
-                    sc.pump_until(lambda: len(sc.teleports) > tm_z, 1.5)
+                    sc.pump_until(lambda tm_z=tm_z: len(sc.teleports) > tm_z, 1.5)
                     sc.move(tx_z, float(by), tz_z, True)
             sc.look_at(zpos[0], zpos[1] + 1.0, zpos[2])
             sc.interact_entity(eid, kind=1, sneaking=False)
@@ -1923,7 +1923,7 @@ def act_combat_food_effects_respawn(sc: SurvivalClient, anchor: tuple[int, int, 
             sc.pump_for(0.75)
             sc.player_action(5)  # RELEASE_USE_ITEM
             arrow_ok = sc.pump_until(
-                lambda: any(e["name"] in ("minecraft:arrow", "minecraft:spectral_arrow") for e in sc.add_entities[am:]),
+                lambda am=am: any(e["name"] in ("minecraft:arrow", "minecraft:spectral_arrow") for e in sc.add_entities[am:]),
                 1.8,
             )
             if arrow_ok:
@@ -2224,7 +2224,7 @@ def act_end_portal_dragon(sc: SurvivalClient, anchor: tuple[int, int, int], dead
             dx, dy, dz = sc.entity_pos.get(deid, (dragon["x"], dragon["y"], dragon["z"]))
             tm_d = len(sc.teleports)
             sc.console(f"execute in minecraft:the_end run tp @a {dx - 2.0} {dy} {dz}")
-            sc.pump_until(lambda: len(sc.teleports) > tm_d, 2.0)
+            sc.pump_until(lambda tm_d=tm_d: len(sc.teleports) > tm_d, 2.0)
             sc.move(dx - 2.0, dy, dz, True)
             cx_d, cy_d, cz_d = sc.entity_pos.get(deid, (dx, dy, dz))
             sc.look_at(cx_d, cy_d + 1.0, cz_d)
@@ -3072,7 +3072,7 @@ def act_raid(sc: SurvivalClient, anchor: tuple[int, int, int], deadline: float) 
                 rpos = sc.entity_pos.get(reid, (target["x"], target["y"], target["z"]))
                 tm = len(sc.teleports)
                 sc.console(f"tp {sc.username} {rpos[0]} {rpos[1]} {rpos[2]}")
-                sc.pump_until(lambda: len(sc.teleports) > tm, 1.5)
+                sc.pump_until(lambda tm=tm: len(sc.teleports) > tm, 1.5)
                 sc.move(rpos[0], rpos[1], rpos[2], True)
                 sc.look_at(rpos[0], rpos[1] + 1.0, rpos[2])
                 sc.interact_entity(reid, kind=1, sneaking=False)
@@ -3225,19 +3225,19 @@ def act_end_gateway_dragon_respawn(sc: SurvivalClient, anchor: tuple[int, int, i
                     f"execute in minecraft:the_end run setblock {sx_i} {ry} {sz_i} minecraft:end_stone",
                     f"execute in minecraft:the_end run tp @a {sx_i + 0.5} {float(ry + 1)} {sz_i + 0.5}",
                 ])
-                sc.pump_until(lambda: len(sc.teleports) > tm_p, 1.5)
+                sc.pump_until(lambda tm_p=tm_p: len(sc.teleports) > tm_p, 1.5)
                 sc.move(sx_i + 0.5, float(ry + 1), sz_i + 0.5, True)
                 sc.look_at(rx + 0.5, ry + 1.0, rz + 0.5)
                 want = idx + 1
                 sc.use_item_on((rx, ry, rz), face=1)
                 if not sc.pump_until(
-                    lambda: len([e for e in sc.add_entities[am:] if e["name"] == "minecraft:end_crystal"]) >= want,
+                    lambda want=want: len([e for e in sc.add_entities[am:] if e["name"] == "minecraft:end_crystal"]) >= want,
                     1.5,
                 ):
                     sc.move(sx_i + 0.5, float(ry + 1), sz_i + 0.5, True)
                     sc.use_item_on((rx, ry, rz), face=1)
                     sc.pump_until(
-                        lambda: len([e for e in sc.add_entities[am:] if e["name"] == "minecraft:end_crystal"]) >= want,
+                        lambda want=want: len([e for e in sc.add_entities[am:] if e["name"] == "minecraft:end_crystal"]) >= want,
                         1.5,
                     )
             crystals = [e for e in sc.add_entities[am:] if e["name"] == "minecraft:end_crystal"]
@@ -4293,7 +4293,7 @@ def act_deep_dark_warden(sc: SurvivalClient, anchor: tuple[int, int, int], deadl
             _rem(4.0),
         )
         # Clean up warden so it doesn't interfere with later acts
-        sc.console([f"kill @e[type=minecraft:warden]", f"effect clear {sc.username} minecraft:resistance"])
+        sc.console(["kill @e[type=minecraft:warden]", f"effect clear {sc.username} minecraft:resistance"])
         sc.restore_vitals()
         sc.console("kill @e[type=minecraft:warden]")
         sc.pump_for(0.2)
@@ -4321,7 +4321,7 @@ def act_deep_dark_warden(sc: SurvivalClient, anchor: tuple[int, int, int], deadl
             # Real survival block placement emits GameEvent.BLOCK_PLACE (freq 13).
             sc.use_item_on(target_cell, face=1)
             active_ok = sc.pump_until(
-                lambda: any(
+                lambda bm_v=bm_v: any(
                     p == sensor and name == "minecraft:sculk_sensor"
                     and sc.reg.block_props(st).get("sculk_sensor_phase") == "active"
                     for p, st, name in sc.block_updates[bm_v:]

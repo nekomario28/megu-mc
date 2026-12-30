@@ -46,7 +46,7 @@ import sys
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
-CONFIG_FILE = "src/server_config.rs"
+CONFIG_FILE = "server-net/src/server_config.rs"
 PROPERTIES_FILE = "server-files/src/properties.rs"
 JSON_FILE = "server-files/src/json.rs"
 SERVER_FILES_SRC = "server-files/src"

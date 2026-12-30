@@ -682,7 +682,7 @@ def audit(root, baseline):
         literal = re.fullmatch(rb'\\b([A-Za-z_]\w*)\\b', symbol)
         literal = literal.group(1) if literal else None
 
-        def uses_in(file_rel):
+        def uses_in(file_rel, symbol=symbol, literal=literal):
             if file_rel in masked:
                 return non_decl_uses(masked[file_rel]['arr'], symbol, literal)
             raw = (root / file_rel).read_bytes()

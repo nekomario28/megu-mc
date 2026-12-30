@@ -654,7 +654,7 @@ def extract_entity_events(
         spread = 0.0
 
         # Extract sound and particle facts from snippets in priority order.
-        for cls, code, full_txt in snips:
+        for _cls, code, full_txt in snips:
             if sound is None:
                 m_si = re.search(r"new\s+([A-Za-z0-9_]+SoundInstance)\s*\(", code)
                 if m_si:

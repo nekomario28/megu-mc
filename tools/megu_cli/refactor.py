@@ -7,7 +7,6 @@ import re
 import shlex
 import subprocess
 from collections import defaultdict
-from pathlib import Path
 from typing import Any
 
 from .gate import WORLD_TX_ALLOWED_FILES, audit_world_tx

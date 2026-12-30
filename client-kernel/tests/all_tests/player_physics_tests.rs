@@ -63,7 +63,16 @@ fn flat_walk_stays_on_floor_and_diagonal_normalizes() {
         assert_eq!(walking.pos[1], 0.0);
     }
     assert!(walking.pos[2] > 2.0);
-    assert!((diagonal.pos[0].hypot(diagonal.pos[2]) - walking.pos[2]).abs() < 1e-5);
+    // Vanilla `LivingEntity.aiStep` scales inputs by 0.98f before `Entity.getInputVector`:
+    // straight input has length 0.98 (<= 1.0, unnormalized), while diagonal (0.98, 0.98)
+    // has squared length 1.9208 > 1.0 and normalizes to length 1.0 (the 1.0/0.98 diagonal ratio).
+    assert!(
+        (diagonal.pos[0].hypot(diagonal.pos[2]) - walking.pos[2] / 0.98).abs() < 1e-4,
+        "diagonal={} walking={} expected_ratio={}",
+        diagonal.pos[0].hypot(diagonal.pos[2]),
+        walking.pos[2],
+        1.0 / 0.98
+    );
 }
 
 #[test]
@@ -552,25 +561,28 @@ fn ground_walk_steady_state_matches_vanilla_1211() {
     );
     let walk_mps = walk * 20.0;
     let sprint_mps = sprint * 20.0;
+    // Vanilla 1.21.1 `LivingEntity.aiStep` multiplies `xxa`/`zza` by `0.98F`:
+    // walk = 0.98 * 0.1 / (1 - 0.546) = 0.2158590 blocks/tick (4.317 m/s),
+    // sprint = 0.98 * 0.13 / (1 - 0.546) = 0.2806167 blocks/tick (5.612 m/s).
     assert!(
-        (walk - 0.1 / (1.0 - GROUND_DRAG)).abs() < 1e-6,
+        (walk - 0.98 * 0.1 / (1.0 - GROUND_DRAG)).abs() < 1e-6,
         "walk per tick = {walk}"
     );
-    assert!((walk - 0.220_264_3).abs() < 1e-6, "walk per tick = {walk}");
-    assert!((walk_mps - 4.405_287).abs() < 1e-3, "walk = {walk_mps} m/s");
+    assert!((walk - 0.215_859_0).abs() < 1e-6, "walk per tick = {walk}");
+    assert!((walk_mps - 4.317_181).abs() < 1e-3, "walk = {walk_mps} m/s");
     assert!(
-        (sprint - 0.13 / (1.0 - GROUND_DRAG)).abs() < 1e-6,
+        (sprint - 0.98 * 0.13 / (1.0 - GROUND_DRAG)).abs() < 1e-6,
         "sprint per tick = {sprint}"
     );
-    assert!((sprint_mps - 5.726_872).abs() < 1e-3, "sprint = {sprint_mps} m/s");
+    assert!((sprint_mps - 5.612_335).abs() < 1e-3, "sprint = {sprint_mps} m/s");
     // The drag-cubed regression walked 0.2923 blocks/tick; keep it extinct.
     assert!(walk < 0.23, "walk per tick regressed to {walk}");
 }
 
 #[test]
 fn ice_and_blue_ice_keep_vanilla_slipperiness() {
-    // Raw friction feeds the acceleration, so slipperiness makes ice *faster*, and
-    // the following drag is f * 0.91 for the same raw f.
+    // Raw friction feeds the acceleration (scaled by `LivingEntity.aiStep`'s 0.98f),
+    // and the following drag is f * 0.91 for the same raw f.
     for (surface, friction) in [
         (SurfaceKind::Normal, 0.6),
         (SurfaceKind::Ice, 0.98),
@@ -579,7 +591,7 @@ fn ice_and_blue_ice_keep_vanilla_slipperiness() {
         (SurfaceKind::Slime, 0.8),
     ] {
         let speed = steady_forward_speed(surface, walk_input());
-        let expected = 0.1 * (0.21600002 / (friction * friction * friction))
+        let expected = 0.98 * 0.1 * (0.21600002 / (friction * friction * friction))
             / (1.0 - friction * 0.91);
         // Blue ice friction is 0.989, so the f32 multiply inside the kernel leaves
         // a ~1.5e-5 residue against the f64 closed form.
@@ -597,12 +609,12 @@ fn soul_sand_and_honey_scale_velocity_after_the_move() {
     // only damped through the carried velocity, not by shrinking the input speed.
     for surface in [SurfaceKind::SoulSand, SurfaceKind::Honey] {
         let speed = steady_forward_speed(surface, walk_input());
-        let expected = 0.1 / (1.0 - 0.4 * GROUND_DRAG);
+        let expected = 0.98 * 0.1 / (1.0 - 0.4 * GROUND_DRAG);
         assert!(
             (speed - expected).abs() < 1e-6,
             "{surface:?} per tick = {speed}, expected {expected}"
         );
-        assert!((speed - 0.127_942_7).abs() < 1e-6, "{surface:?} = {speed}");
+        assert!((speed - 0.125_383_8).abs() < 1e-6, "{surface:?} = {speed}");
     }
     // The two blocks differ only in jump factor and in honey's slide clamp.
     let honey = steady_forward_speed(SurfaceKind::Honey, walk_input());
@@ -974,17 +986,17 @@ fn depth_strider_and_dolphins_grace_blend_the_water_drag() {
     let plain = run(0.0, false);
     let enchanted = run(1.0, false);
     let grace = run(1.0, true);
-    assert!((plain.vel[2] - 0.02 * 0.8).abs() < 1e-9);
+    assert!((plain.vel[2] - 0.98 * 0.02 * 0.8).abs() < 1e-7);
     // Airborne efficiency halves: 1.0 -> 0.5.
     let amount = 0.02 + (0.1 - 0.02) * 0.5;
     let drag = 0.8 + (0.54600006 - 0.8) * 0.5;
     assert!(
-        (enchanted.vel[2] - amount * drag).abs() < 1e-6,
-        "expected {amount} * {drag}, got {}",
+        (enchanted.vel[2] - 0.98 * amount * drag).abs() < 1e-6,
+        "expected 0.98 * {amount} * {drag}, got {}",
         enchanted.vel[2]
     );
     assert!(
-        (grace.vel[2] - amount * 0.96).abs() < 1e-6,
+        (grace.vel[2] - 0.98 * amount * 0.96).abs() < 1e-6,
         "dolphins grace should drag 0.96, got {}",
         grace.vel[2]
     );

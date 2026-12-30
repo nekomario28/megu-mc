@@ -5,10 +5,10 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any
 
 from .index import ROOT
 from .playability_xray import format_playability_report, scan_playability

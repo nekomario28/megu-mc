@@ -45,19 +45,19 @@ SRC_FILES = [
     "proto/src/data_v767.rs",
     "src/play_protocol.rs",
     "src/main.rs",
-    "src/commands_core.rs",
-    "src/teams_and_commands.rs",
-    "src/menus_and_items.rs",
-    "src/mob_behaviors.rs",
+    "src/commands/commands_core.rs",
+    "src/commands/teams_and_commands.rs",
+    "src/gameplay/menus_and_items.rs",
+    "src/entities/mob_behaviors.rs",
 ]
 
 MECHANISM_FILES = [
-    "src/commands_core.rs",
-    "src/mob_behaviors.rs",
-    "src/menus_and_items.rs",
-    "src/teams_and_commands.rs",
-    "src/block_registry.rs",
-    "src/world_mechanisms.rs",
+    "src/commands/commands_core.rs",
+    "src/entities/mob_behaviors.rs",
+    "src/gameplay/menus_and_items.rs",
+    "src/commands/teams_and_commands.rs",
+    "worldgen/src/block_registry.rs",
+    "src/world/world_mechanisms.rs",
 ]
 
 VANILLA_REGISTRIES = {
@@ -642,7 +642,7 @@ def _live_src_texts(repo):
 
 
 def audit_gamerules(repo, texts):
-    cc = (repo / "src/commands_core.rs").read_text()
+    cc = (repo / "src/commands/commands_core.rs").read_text()
     cc_live = live_text(cc)
     cc_skel = code_skeleton(cc)
 
@@ -696,7 +696,7 @@ def audit_gamerules(repo, texts):
                 span = fn_body_span(sk, fname)
                 if span:
                     spans.append(span)
-        if rel == "src/commands_core.rs":
+        if rel == "src/commands/commands_core.rs":
             # defaults table: find it in this file's stripped skeleton
             dm = re.search(r"COMMAND_GAMERULE_DEFAULTS[^=]*=\s*&?\s*\[", sk)
             if dm:
@@ -780,13 +780,13 @@ def _top_level_then_spans(skel, start, end):
 
 
 def audit_commands(repo):
-    raw = (repo / "src/commands_core.rs").read_text()
+    raw = (repo / "src/commands/commands_core.rs").read_text()
     skel = code_skeleton(raw)
     live = live_text(raw)
 
     span = fn_body_span(skel, "native_command_dispatcher")
     if not span:
-        raise AuditError("native_command_dispatcher not found in src/commands_core.rs")
+        raise AuditError("native_command_dispatcher not found in src/commands/commands_core.rs")
     s, e = span
     region_skel = skel[s:e]
     region_live = live[s:e]
@@ -1614,7 +1614,7 @@ def mode_a(repo):
     # consistency: V767 entity table vs entity_registry (same protocol ids)
     d767 = (repo / "proto/src/data_v767.rs").read_text()
     v767_entities = parse_v767_name_table(d767, "V767_ENTITY_TYPES") or []
-    ent = parse_entity_specs((repo / "src/entity_registry.rs").read_text(), repo=repo)
+    ent = parse_entity_specs((repo / "sim/src/entity_registry.rs").read_text(), repo=repo)
     mism = []
     for i, name in enumerate(v767_entities):
         if ent.get(i) != name:
@@ -1856,7 +1856,7 @@ def audit_vanilla(repo, report_offline, data, source):
     ours_tables = {
         "minecraft:entity_type": [
             ("entity_registry", {i: n for i, n in parse_entity_specs(
-                (repo / "src/entity_registry.rs").read_text(), repo=repo).items()}),
+                (repo / "sim/src/entity_registry.rs").read_text(), repo=repo).items()}),
             ("v767_entity_types", {i: n for i, n in enumerate(
                 parse_v767_name_table(d767, "V767_ENTITY_TYPES") or [])}),
         ],

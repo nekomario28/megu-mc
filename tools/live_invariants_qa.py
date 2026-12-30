@@ -552,8 +552,8 @@ def pump_packets(session: PlaySession, deadline: float) -> None:
             pid, data = recv_pkt(session.sock)
         except socket.timeout:
             continue
-        except EOFError:
-            raise RuntimeError("connection closed by server during gameplay")
+        except EOFError as err:
+            raise RuntimeError("connection closed by server during gameplay") from err
         session.handle(pid, data)
 
 
@@ -581,8 +581,8 @@ def pump_until(
             pid, data = recv_pkt(session.sock)
         except socket.timeout:
             continue
-        except EOFError:
-            raise RuntimeError("connection closed by server during gameplay")
+        except EOFError as err:
+            raise RuntimeError("connection closed by server during gameplay") from err
         session.handle(pid, data)
     return bool(predicate())
 

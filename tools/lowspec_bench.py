@@ -11,8 +11,6 @@ zombies, sheep, skeletons) around the player, runs ~120 game ticks (~6s), and re
 """
 from __future__ import annotations
 
-import os
-import re
 import signal
 import socket
 import subprocess
