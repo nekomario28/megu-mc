@@ -112,7 +112,7 @@
       <dl class="fact-strip">
         <div>
           <dt data-i18n="fact_ram_k">Server RAM</dt>
-          <dd><strong>331 MiB</strong> <span data-i18n="fact_ram_v">(vs 1,122 MiB Vanilla · ~122 MiB idle)</span></dd>
+          <dd><strong>380 MiB</strong> <span data-i18n="fact_ram_v">(vs 1,143 MiB Vanilla · ~200 MiB idle)</span></dd>
         </div>
         <div>
           <dt data-i18n="fact_gpu_k">Graphics</dt>
@@ -182,19 +182,19 @@
     <section id="benchmarks" class="band">
       <div class="sec-head">
         <h2 data-i18n="bench_title">Measured footprint</h2>
-        <span class="mono-note">Linux x86_64 · seed 0 · rd 4 · −70% RAM · −37% CPU</span>
+        <span class="mono-note">Linux x86_64 · seed 0 · rd 4 · −67% RAM · −40% CPU</span>
       </div>
 
       <div class="bench-box">
         <div class="bench-row">
           <span class="bench-label">Megu</span>
-          <div class="bar-track"><div class="bar-fill megu" style="width:29.5%;"></div></div>
-          <span class="bench-val" id="valMegu">331 MiB</span>
+          <div class="bar-track"><div class="bar-fill megu" style="width:33.2%;"></div></div>
+          <span class="bench-val" id="valMegu">380 MiB</span>
         </div>
         <div class="bench-row">
           <span class="bench-label muted">Vanilla 1.21.1</span>
           <div class="bar-track"><div class="bar-fill vanilla"></div></div>
-          <span class="bench-val muted" id="valVanilla">1,122 MiB</span>
+          <span class="bench-val muted" id="valVanilla">1,143 MiB</span>
         </div>
 
         <div class="bench-footer">
@@ -203,12 +203,12 @@
             <strong id="instanceCount">1</strong>
             <input type="range" id="instanceSlider" min="1" max="8" value="1">
           </label>
-          <span class="bench-saved" id="benchDiff">−791 MiB</span>
+          <span class="bench-saved" id="benchDiff">−763 MiB</span>
         </div>
       </div>
 
       <p class="footnote" data-i18n="bench_cond">
-        WARM=1 bash tools/load_compare.sh 20 0 · 20s moving-viewer load (3.42 s vs 5.39 s CPU, 16 vs 66 threads, ~122 MiB idle) · v0.1.0-beta.4. Megu is a beta implementing fewer vanilla subsystems, so part of the gap reflects less work rather than strictly cheaper work.
+        WARM=1 bash tools/load_compare.sh 20 0 · 20s moving-viewer load, 3-run median (2.03 s vs 3.39 s CPU, 11.95 vs 19.70 ms/chunk, ~200 MiB idle, 88 ms cold start) · v0.1.0-beta.22. Megu is a beta implementing fewer vanilla subsystems, so part of the gap reflects less work rather than strictly cheaper work.
       </p>
     </section>
 
@@ -627,7 +627,7 @@ tar -xzf "${ARCHIVE}"
       hero_cta_gh: "GitHub で見る ↗",
       hero_cta_check: "Modpack を検査する →",
       fact_ram_k: "サーバー RAM",
-      fact_ram_v: "（Vanilla 1,122 MiB 比 · アイドル約 122 MiB）",
+      fact_ram_v: "（Vanilla 1,143 MiB 比 · アイドル約 200 MiB）",
       fact_gpu_k: "描画 API",
       fact_lic_k: "ライセンス",
       p1_title: "ネイティブ wgpu クライアント",
@@ -645,7 +645,7 @@ tar -xzf "${ARCHIVE}"
       parity_audio_body: "バイオーム／水中 BGM、洞窟・水中・雨の環境音、NoteBlock 全 23 楽器、ローカライズされた方向性字幕に対応。近接ボイス（VCR1）は追加依存なしのオプトインで、既定はオフのまま Vanilla 経路から隔離されます。",
       bench_title: "実測フットプリント",
       bench_instances: "台数",
-      bench_cond: "WARM=1 bash tools/load_compare.sh 20 0 · 20 秒移動負荷（CPU 3.42 秒 vs 5.39 秒、スレッド 16 vs 66、アイドル約 122 MiB）· v0.1.0-beta.4。未実装サブシステムが残る Beta 版のため、差の一部は処理対象が少ないことにも由来します。",
+      bench_cond: "WARM=1 bash tools/load_compare.sh 20 0 · 20 秒移動負荷・3 回中央値（CPU 2.03 秒 vs 3.39 秒、11.95 vs 19.70 ms/チャンク、アイドル約 200 MiB、コールド起動 88 ms）· v0.1.0-beta.22。未実装サブシステムが残る Beta 版のため、差の一部は処理対象が少ないことにも由来します。",
       dl_title: "ダウンロード",
       dl_tabs_aria: "配布ターゲットを選択",
       tab_client: "クライアント",
@@ -750,12 +750,12 @@ tar -xzf "${ARCHIVE}"
     function updateBenchmark() {
       if (!instanceSlider) return;
       var n = Number(instanceSlider.value) || 1;
-      var meguTotal = 331 * n;
-      var vanillaTotal = 1122 * n;
+      var meguTotal = 380 * n;
+      var vanillaTotal = 1143 * n;
       instanceCount.textContent = String(n);
-      valMegu.textContent = n === 1 ? "331 MiB" : formatMem(meguTotal);
-      valVanilla.textContent = n === 1 ? "1,122 MiB" : formatMem(vanillaTotal);
-      benchDiff.textContent = n === 1 ? "−791 MiB" : "−" + formatMem(vanillaTotal - meguTotal);
+      valMegu.textContent = n === 1 ? "380 MiB" : formatMem(meguTotal);
+      valVanilla.textContent = n === 1 ? "1,143 MiB" : formatMem(vanillaTotal);
+      benchDiff.textContent = n === 1 ? "−763 MiB" : "−" + formatMem(vanillaTotal - meguTotal);
     }
     if (instanceSlider) {
       instanceSlider.addEventListener("input", updateBenchmark);

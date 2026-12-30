@@ -29,16 +29,25 @@ Megu is an open-source, clean-room reimplementation of **Minecraft: Java Edition
 
 ## Measured Performance
 
-`WARM=1 bash tools/load_compare.sh 20 0` — 20-second moving-viewer load test on Linux x86_64 (Vanilla 1.21.1 `server.jar` vs `megu`):
+Measured on **`v0.1.0-beta.22`** (Linux x86_64, AMD Ryzen 7 9800X3D, Rust `1.98.0` `--release` vs Vanilla 1.21.1 `server.jar` on OpenJDK 27.0.1.1).
 
-| Metric | **Megu** | Vanilla 1.21.1 | Δ |
+### Server vs. Vanilla 1.21.1
+
+| Workload / Metric | **Megu** | Vanilla 1.21.1 | Δ |
 | :--- | ---: | ---: | ---: |
-| CPU time | **3.42 s** | 5.39 s | **−37%** |
-| CPU ms per delivered chunk | **20.60 ms/chunk** | 32.87 ms/chunk | **−37%** |
-| Memory (VmRSS) | **331 MiB** | 1,122 MiB | **−70%** |
-| Threads | **16** | 66 | **−76%** |
+| Moving-viewer CPU time (20 s, median of 3) | **2.03 s** | 3.39 s | **−40%** |
+| CPU ms per delivered chunk (median of 3) | **11.95 ms/chunk** | 19.70 ms/chunk | **−39%** |
+| Moving-viewer memory (VmRSS, median of 3) | **380 MiB** | 1,143 MiB | **−67%** |
+| Idle memory (VmRSS, 12 s, 0 players) | **200 MiB** | 1,047 MiB | **−81%** |
+| Idle CPU time (12 s, 0 players) | **0.00 s** | 1.00 s | **−100%** |
+| Cold start to port-ready (5-run median vs `Done`) | **88 ms** | 2,009 ms | **~23× faster** |
 
-<sub>Same seed (`0`), `level-type=minecraft:normal`, view distance `4` / simulation distance `5`, identical movement script, compression `-1`, and `MEGU_ANTICHEAT=off`. Idle `megu` sits at ~122 MiB. Megu is a beta implementing fewer vanilla subsystems, so part of the gap reflects less work rather than strictly cheaper work.</sub>
+### Low-Spec 2-Core Benchmarks (`taskset -c 0,1`)
+
+- **Live server (`tools/lowspec_bench.py`, non-AVX2 `MEGU_DF4=portable`, view distance `8`, 60 live mobs)**: **19.98 TPS** over 100 ticks (**2.85 ms** avg tick work out of 50 ms budget, `0/100` over-budget ticks), **330 MiB** peak RSS (`VmHWM`), **90 ms** initial 49-chunk stream.
+- **Client meshing &amp; LOD (`tools/client_lowspec_bench.py release`)**: **153.2 µs/column** Overworld `-64..319` mesh + pack (1,896 quads), **8.46 µs/column** sealed-section culling (**−92.8%**), **12.5 µs** (`4×4`) / **14.3 µs** (`16×16`) distant LOD build, **3.88 µs/iter** multi-draw batching (495 draws → 16 commands).
+
+<sub>Reproduce with `WARM=1 bash tools/load_compare.sh 20 0` (seed `0`, `level-type=minecraft:normal`, view distance `4` / simulation distance `5`, identical movement script, compression `-1`, `MEGU_ANTICHEAT=off`; threads: 64 vs 62–66 due to parallel worldgen/streaming worker pools), `bash tools/idle_compare.sh 12 0`, and `python3 tools/startup_bench.py --cold --runs 5` (warm median: 78 ms). Megu is a beta with some vanilla subsystems still in progress, so part of the gap reflects less work rather than strictly cheaper work.</sub>
 
 ## Quick Start
 
